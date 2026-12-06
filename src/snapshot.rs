@@ -367,6 +367,66 @@ pub struct Snapshot {
     /// that reads a global sees the snapshot's value, not the target's. Empty
     /// for a realm-level [`capture`] (a bare realm has no global environment).
     pub globals: Vec<SnapGlobal>,
+    /// Pending host timers (`setTimeout` / `setInterval`), in firing order —
+    /// present only when the host opted in
+    /// (`kataan::host::timers::snapshot_with_timers`); written as an optional
+    /// section behind the envelope flag [`FLAG_TIMERS`], so a snapshot without
+    /// timers is byte-for-byte what earlier builds wrote and read.
+    pub timers: Vec<SnapTimer>,
+}
+
+/// One pending host timer captured with the heap (see [`Snapshot::timers`]).
+/// Times are *relative*: what was left of its delay when the snapshot was
+/// taken, so the restore re-arms it against the target's own clock.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapTimer {
+    /// The id `setTimeout` / `setInterval` returned (kept on restore, so a
+    /// `clearTimeout(id)` the restored code makes still names it).
+    pub id: u64,
+    /// Milliseconds until it was due (`>= 0`; `0` for one already due).
+    pub remaining: f64,
+    /// Its (clamped) delay, for `refresh()`.
+    pub delay: f64,
+    /// `Some(ms)` for an interval.
+    pub period: Option<f64>,
+    /// Whether it keeps the event loop alive (`unref()` clears it).
+    pub refed: bool,
+    /// The callback.
+    pub callback: SnapVal,
+    /// Its extra arguments.
+    pub args: Vec<SnapVal>,
+}
+
+/// A pending host timer as live values: what a host hands
+/// [`capture_full`] and gets back from [`restore_full`] (fields as in
+/// [`SnapTimer`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostTimer {
+    /// The timer id.
+    pub id: u64,
+    /// Milliseconds until it is due.
+    pub remaining: f64,
+    /// Its (clamped) delay.
+    pub delay: f64,
+    /// `Some(ms)` for an interval.
+    pub period: Option<f64>,
+    /// Whether it keeps the loop alive.
+    pub refed: bool,
+    /// The callback.
+    pub callback: NanBox,
+    /// Its extra arguments.
+    pub args: Vec<NanBox>,
+}
+
+/// The `KSNP` envelope flag of a snapshot carrying a [`Snapshot::timers`]
+/// section after its globals. Older builds reject the flag (`BadHeader`:
+/// re-snapshot) rather than misread the section.
+pub const FLAG_TIMERS: u32 = 1;
+
+/// Whether a timer's times are ones a restore can arm.
+fn timer_times_ok(remaining: f64, delay: f64, period: Option<f64>) -> bool {
+    let ok = |v: f64| v.is_finite() && v >= 0.0;
+    ok(remaining) && ok(delay) && period.is_none_or(ok)
 }
 
 /// Why a snapshot could not be taken, read, or restored.
@@ -860,6 +920,24 @@ pub fn capture_with_globals(
     globals: &[(String, NanBox, u8)],
     ctx: &CaptureCtx,
 ) -> Result<Snapshot, SnapError> {
+    capture_full(realm, roots, globals, &[], ctx)
+}
+
+/// [`capture_with_globals`], also capturing the pending host timers `timers`
+/// (in firing order) into [`Snapshot::timers`]; their callbacks' and
+/// arguments' graphs join the snapshot like the roots'.
+///
+/// # Errors
+/// As [`capture_with_globals`]; a timer whose callback or argument names a
+/// dead handle, or whose times are negative or not finite, is
+/// [`SnapError::BadValue`].
+pub fn capture_full(
+    realm: &mut Realm,
+    roots: &[Handle],
+    globals: &[(String, NanBox, u8)],
+    timers: &[HostTimer],
+    ctx: &CaptureCtx,
+) -> Result<Snapshot, SnapError> {
     let mut cap = Cap {
         ctx,
         index_of: BTreeMap::new(),
@@ -887,6 +965,28 @@ pub fn capture_with_globals(
             kind: *kind,
         });
     }
+    let mut snap_timers = Vec::with_capacity(timers.len());
+    for t in timers {
+        if !timer_times_ok(t.remaining, t.delay, t.period) {
+            return Err(SnapError::BadValue("timer time"));
+        }
+        for v in core::iter::once(&t.callback).chain(&t.args) {
+            if let Some(raw) = v.as_handle()
+                && realm.snap_kind(Handle::from_raw(raw)).is_none()
+            {
+                return Err(SnapError::BadValue("timer holds a dead handle"));
+            }
+        }
+        snap_timers.push(SnapTimer {
+            id: t.id,
+            remaining: t.remaining,
+            delay: t.delay,
+            period: t.period,
+            refed: t.refed,
+            callback: cap.val(t.callback),
+            args: t.args.iter().map(|a| cap.val(*a)).collect(),
+        });
+    }
     let mut cells = Vec::new();
     let mut pos = 0;
     while pos < cap.order.len() {
@@ -898,6 +998,7 @@ pub fn capture_with_globals(
         cells,
         roots: root_indices,
         globals: snap_globals,
+        timers: snap_timers,
     })
 }
 
@@ -1000,6 +1101,15 @@ pub fn verify(snap: &Snapshot) -> Result<(), SnapError> {
             return Err(SnapError::BadValue("global binding kind"));
         }
         chk(&g.value)?;
+    }
+    for t in &snap.timers {
+        if !timer_times_ok(t.remaining, t.delay, t.period) {
+            return Err(SnapError::BadValue("timer time"));
+        }
+        chk(&t.callback)?;
+        for a in &t.args {
+            chk(a)?;
+        }
     }
     for c in &snap.cells {
         match c {
@@ -1155,6 +1265,10 @@ pub struct Restored {
     /// `(name, value, GLOBAL_*)`. The realm has no global environment, so
     /// installing them is the caller's (`Interp::restore_snapshot` does).
     pub globals: Vec<(String, NanBox, u8)>,
+    /// The captured host timers with their restored callbacks and arguments,
+    /// in firing order. Arming them is the host's
+    /// (`kataan::host::timers::restore_with_timers` does).
+    pub timers: Vec<HostTimer>,
 }
 
 /// [`restore_with`], also returning the restored values of the snapshot's
@@ -1534,7 +1648,30 @@ pub fn restore_full(
         .iter()
         .map(|g| Ok((g.name.clone(), rs.val(&g.value)?, g.kind)))
         .collect::<Result<Vec<_>, SnapError>>()?;
-    Ok(Restored { roots, globals })
+    let timers = snap
+        .timers
+        .iter()
+        .map(|t| {
+            Ok(HostTimer {
+                id: t.id,
+                remaining: t.remaining,
+                delay: t.delay,
+                period: t.period,
+                refed: t.refed,
+                callback: rs.val(&t.callback)?,
+                args: t
+                    .args
+                    .iter()
+                    .map(|a| rs.val(a))
+                    .collect::<Result<Vec<_>, SnapError>>()?,
+            })
+        })
+        .collect::<Result<Vec<_>, SnapError>>()?;
+    Ok(Restored {
+        roots,
+        globals,
+        timers,
+    })
 }
 
 /// The private-name brand remapping of one restore (see [`restore_full`]).
@@ -1721,6 +1858,7 @@ const MAGIC: &[u8; 4] = b"KSNP";
 /// | 4 | tag 5 (tree-walker AST closures) retired |
 /// | 5 | the common artifact envelope (byte order, flags, length, checksum); every cell kind round-trips or is refused; property attributes, prototypes and integrity on every object-like cell; Symbol keys; holes/TDZ; suspended frames; pending reactions; weak collections; shared buffers; intrinsic paths |
 /// | 6 | a **globals** section after the cells: `u32` count, then per binding its name, kind (`GLOBAL_*`) and value ([`Snapshot::globals`]) |
+/// | 6 + flag 1 | [`FLAG_TIMERS`]: a **timers** section after the globals: `u32` count, then per timer its id (`u64`), remaining ms and delay (`f64`s), period (`u8` tag + `f64`), ref'd (`u8`), callback value and argument values ([`Snapshot::timers`]); additive — written only when there are timers |
 const VERSION: u16 = 6;
 
 struct W {
@@ -1740,6 +1878,9 @@ impl W {
     }
     fn u32(&mut self, v: u32) {
         self.out.extend_from_slice(&self.order.u32_bytes(v));
+    }
+    fn u64(&mut self, v: u64) {
+        self.out.extend_from_slice(&self.order.u64_bytes(v));
     }
     fn f64(&mut self, v: f64) {
         self.out
@@ -2052,7 +2193,27 @@ pub fn serialize_in(snap: &Snapshot, order: ByteOrder) -> Vec<u8> {
         w.u8(g.kind);
         w.val(&g.value);
     }
-    artifact::seal(MAGIC, order, VERSION, 0, &w.out)
+    let mut flags = 0;
+    if !snap.timers.is_empty() {
+        flags |= FLAG_TIMERS;
+        w.u32(snap.timers.len() as u32);
+        for t in &snap.timers {
+            w.u64(t.id);
+            w.f64(t.remaining);
+            w.f64(t.delay);
+            match t.period {
+                Some(p) => {
+                    w.u8(1);
+                    w.f64(p);
+                }
+                None => w.u8(0),
+            }
+            w.bool(t.refed);
+            w.val(&t.callback);
+            w.vals(&t.args);
+        }
+    }
+    artifact::seal(MAGIC, order, VERSION, flags, &w.out)
 }
 
 /// A cursor that reads fields in the artifact's byte order, erroring on
@@ -2097,11 +2258,14 @@ impl R<'_> {
         let b = self.take(4)?;
         Ok(o.read_u32([b[0], b[1], b[2], b[3]]))
     }
-    fn f64(&mut self) -> Result<f64, SnapError> {
+    fn u64(&mut self) -> Result<u64, SnapError> {
         let o = self.order;
         let mut a = [0u8; 8];
         a.copy_from_slice(self.take(8)?);
-        Ok(f64::from_bits(o.read_u64(a)))
+        Ok(o.read_u64(a))
+    }
+    fn f64(&mut self) -> Result<f64, SnapError> {
+        Ok(f64::from_bits(self.u64()?))
     }
     fn count(&mut self) -> Result<usize, SnapError> {
         Ok(self.u32()? as usize)
@@ -2180,8 +2344,8 @@ impl R<'_> {
 /// [`SnapError`] for a bad header, corruption, truncation, a bad tag, or a
 /// dangling reference.
 pub fn deserialize(bytes: &[u8]) -> Result<Snapshot, SnapError> {
-    let (h, payload) = artifact::open(bytes, MAGIC, VERSION, 0)?;
-    let snap = decode_payload(payload, h.order)?;
+    let (h, payload) = artifact::open(bytes, MAGIC, VERSION, FLAG_TIMERS)?;
+    let snap = decode_payload(payload, h.order, h.flags)?;
     verify(&snap)?;
     Ok(snap)
 }
@@ -2191,10 +2355,10 @@ pub fn deserialize(bytes: &[u8]) -> Result<Snapshot, SnapError> {
 /// # Errors
 /// [`SnapError`] when the envelope is not a readable `KSNP` one.
 pub fn artifact_order(bytes: &[u8]) -> Result<ByteOrder, SnapError> {
-    Ok(artifact::open(bytes, MAGIC, VERSION, 0)?.0.order)
+    Ok(artifact::open(bytes, MAGIC, VERSION, FLAG_TIMERS)?.0.order)
 }
 
-fn decode_payload(payload: &[u8], order: ByteOrder) -> Result<Snapshot, SnapError> {
+fn decode_payload(payload: &[u8], order: ByteOrder, flags: u32) -> Result<Snapshot, SnapError> {
     let mut r = R {
         b: payload,
         p: 0,
@@ -2387,6 +2551,34 @@ fn decode_payload(payload: &[u8], order: ByteOrder) -> Result<Snapshot, SnapErro
         let value = r.val()?;
         globals.push(SnapGlobal { name, value, kind });
     }
+    let mut timers = Vec::new();
+    if flags & FLAG_TIMERS != 0 {
+        let n = r.count()?;
+        // Each timer is at least 30 bytes (id, two times, tags, a value).
+        timers.reserve(n.min(r.remaining() / 30));
+        for _ in 0..n {
+            let id = r.u64()?;
+            let remaining = r.f64()?;
+            let delay = r.f64()?;
+            let period = match r.u8()? {
+                0 => None,
+                1 => Some(r.f64()?),
+                t => return Err(SnapError::BadTag(t)),
+            };
+            let refed = r.bool()?;
+            let callback = r.val()?;
+            let args = r.vals()?;
+            timers.push(SnapTimer {
+                id,
+                remaining,
+                delay,
+                period,
+                refed,
+                callback,
+                args,
+            });
+        }
+    }
     if r.remaining() != 0 {
         return Err(SnapError::TrailingBytes);
     }
@@ -2394,6 +2586,7 @@ fn decode_payload(payload: &[u8], order: ByteOrder) -> Result<Snapshot, SnapErro
         cells,
         roots,
         globals,
+        timers,
     })
 }
 
@@ -2895,6 +3088,58 @@ mod tests {
             Some(a2.to_raw()),
             "map value rejoins the cycle"
         );
+    }
+
+    #[test]
+    fn timers_section_round_trips_behind_its_flag() {
+        let snap = Snapshot {
+            cells: alloc::vec![SnapCell::Str(b"cb".to_vec())],
+            roots: alloc::vec![0],
+            timers: alloc::vec![
+                SnapTimer {
+                    id: 7,
+                    remaining: 12.5,
+                    delay: 20.0,
+                    period: Some(20.0),
+                    refed: false,
+                    callback: SnapVal::Ref(0),
+                    args: alloc::vec![SnapVal::Number(1.0), SnapVal::Ref(0)],
+                },
+                SnapTimer {
+                    id: u64::MAX,
+                    remaining: 0.0,
+                    delay: 1.0,
+                    period: None,
+                    refed: true,
+                    callback: SnapVal::Ref(0),
+                    args: Vec::new(),
+                },
+            ],
+            ..Snapshot::default()
+        };
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let bytes = serialize_in(&snap, order);
+            let (h, _) = artifact::open(&bytes, MAGIC, VERSION, FLAG_TIMERS).unwrap();
+            assert_eq!(h.flags, FLAG_TIMERS);
+            assert_eq!(deserialize(&bytes).unwrap(), snap);
+        }
+        // No timers: no flag, the bytes earlier builds wrote.
+        let plain = Snapshot {
+            timers: Vec::new(),
+            ..snap.clone()
+        };
+        let bytes = serialize(&plain);
+        assert_eq!(artifact::peek(&bytes, MAGIC).unwrap().0.flags, 0);
+        // A forged time or a dangling callback is refused.
+        let mut bad = snap.clone();
+        bad.timers[0].remaining = f64::NAN;
+        assert_eq!(
+            deserialize(&serialize(&bad)),
+            Err(SnapError::BadValue("timer time"))
+        );
+        let mut bad = snap;
+        bad.timers[1].callback = SnapVal::Ref(9);
+        assert_eq!(deserialize(&serialize(&bad)), Err(SnapError::BadRef(9)));
     }
 
     #[test]

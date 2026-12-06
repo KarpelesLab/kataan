@@ -17,8 +17,8 @@ use crate::nanbox::NanBox;
 use crate::realm::Realm;
 use crate::realm::snap_access::SnapKind;
 use crate::snapshot::{
-    CaptureCtx, FnInfo, GLOBAL_CONST, GLOBAL_LET, GLOBAL_VAR, PathSeg, RestoreHost, SnapError,
-    capture_with, capture_with_globals, realm_roots, resolve_path,
+    CaptureCtx, FnInfo, GLOBAL_CONST, GLOBAL_LET, GLOBAL_VAR, HostTimer, PathSeg, RestoreHost,
+    SnapError, capture_full, capture_with, realm_roots, resolve_path,
 };
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
@@ -278,13 +278,38 @@ impl Interp {
     /// own binding stays.
     ///
     /// Take it at quiescence: queued promise jobs are not part of a heap
-    /// snapshot.
+    /// snapshot. Neither are the **host's** pending timers (`setTimeout` /
+    /// `setInterval` of `crate::host::timers`, which live in the host's
+    /// event-loop store, not in the heap): this snapshot leaves them out
+    /// without an error — the restored heap holds only what the roots and
+    /// globals reach, and the target's loop has none of the source's timers.
+    /// A host that wants them captured opts in with
+    /// `crate::host::timers::snapshot_with_timers` (or hands its own to
+    /// [`snapshot_with_timers`](Self::snapshot_with_timers)).
     ///
     /// # Errors
     /// [`SnapError::PendingJobs`] while promise jobs are queued;
     /// [`SnapError::Unsupported`] when the graph reaches a cell no snapshot can
     /// carry (a direct-`eval`/`with` scope, an embedder function, …).
     pub fn snapshot(&mut self, roots: &[NanBox]) -> Result<Vec<u8>, SnapError> {
+        self.snapshot_with_timers(roots, &[])
+    }
+
+    /// [`snapshot`](Self::snapshot), also capturing the pending host timers
+    /// `timers` (in firing order) into the snapshot's optional timers section
+    /// ([`crate::snapshot::Snapshot::timers`]): each callback and its
+    /// arguments join the captured graph, so a callback must be a value a
+    /// snapshot can carry (a script closure, not an embedder function). An
+    /// empty `timers` writes exactly what [`snapshot`](Self::snapshot) does.
+    ///
+    /// # Errors
+    /// As [`snapshot`](Self::snapshot); a timer reaching a cell no snapshot
+    /// can carry is [`SnapError::Unsupported`].
+    pub fn snapshot_with_timers(
+        &mut self,
+        roots: &[NanBox],
+        timers: &[HostTimer],
+    ) -> Result<Vec<u8>, SnapError> {
         if !self.microtasks.is_empty() {
             return Err(SnapError::PendingJobs);
         }
@@ -294,7 +319,7 @@ impl Interp {
             .filter_map(|v| v.as_handle().map(Handle::from_raw))
             .collect();
         let mut globals = self.user_globals(&ctx);
-        let snap = match capture_with_globals(&mut self.realm, &handles, &globals, &ctx) {
+        let snap = match capture_full(&mut self.realm, &handles, &globals, timers, &ctx) {
             Ok(snap) => snap,
             Err(_) => {
                 // Some global reaches a cell no snapshot carries (a host
@@ -305,7 +330,7 @@ impl Interp {
                         capture_with(&mut self.realm, &[Handle::from_raw(raw)], &ctx).is_ok()
                     })
                 });
-                capture_with_globals(&mut self.realm, &handles, &globals, &ctx)?
+                capture_full(&mut self.realm, &handles, &globals, timers, &ctx)?
             }
         };
         Ok(crate::snapshot::serialize(&snap))
@@ -337,6 +362,22 @@ impl Interp {
         &mut self,
         snap: &crate::snapshot::Snapshot,
     ) -> Result<Vec<NanBox>, SnapError> {
+        Ok(self.restore_parsed_snapshot_with_timers(snap)?.0)
+    }
+
+    /// [`restore_parsed_snapshot`](Self::restore_parsed_snapshot), also
+    /// returning the snapshot's host timers
+    /// ([`crate::snapshot::Snapshot::timers`]) with their restored callbacks
+    /// and arguments, in firing order — for the host to arm in its event loop
+    /// (`crate::host::timers::restore_with_timers` does). The plain restore
+    /// drops them: a host that did not opt in gets no timers.
+    ///
+    /// # Errors
+    /// As [`restore_snapshot`](Self::restore_snapshot).
+    pub fn restore_parsed_snapshot_with_timers(
+        &mut self,
+        snap: &crate::snapshot::Snapshot,
+    ) -> Result<(Vec<NanBox>, Vec<HostTimer>), SnapError> {
         self.ensure_lazy_intrinsics();
         let roots = self.intrinsic_roots();
         let table = self.vm_newest_table();
@@ -351,11 +392,12 @@ impl Interp {
         };
         let restored = crate::snapshot::restore_full(&mut self.realm, snap, &mut host)?;
         self.install_snapshot_globals(&restored.globals);
-        Ok(restored
+        let roots = restored
             .roots
             .into_iter()
             .map(|h| NanBox::handle(h.to_raw()))
-            .collect())
+            .collect();
+        Ok((roots, restored.timers))
     }
 
     /// Writes a snapshot's global bindings into this interpreter's global
