@@ -21434,8 +21434,8 @@ impl Compiler {
     /// the iterator closed afterwards unless exhausted, and closed quietly
     /// before an exception from a default, a nested pattern or a target
     /// propagates (a throwing `next` itself leaves it unclosed).
-    /// `[a, b, …] = [x, y, …];` as a statement, every target a bare name and
-    /// every source element a plain item: the elements are evaluated, in
+    /// `[a, b, …] = [x, y, …];` as a statement, every target a bare name or a
+    /// (non-`super`) member and every source element a plain item: the elements are evaluated, in
     /// order, into fresh registers, then — when destructuring a fresh array
     /// runs no code ([`Op::FreshArrayIterPlain`]: the built-in `@@iterator`
     /// and `next`, no reachable `return`) — each target is assigned its
@@ -21468,9 +21468,16 @@ impl Compiler {
             || lhs.is_empty()
             || lhs.len() > MAX
             || rhs.len() > MAX
-            || !lhs
-                .iter()
-                .all(|el| matches!(el, ArrayElement::Item(Expr::Ident(_))))
+            || !lhs.iter().all(|el| match el {
+                ArrayElement::Item(Expr::Ident(_)) => true,
+                // `o.k` / `o[k]`: its object and key are evaluated just
+                // before its store, as the iterator form does them just
+                // before the (here unobservable) step.
+                ArrayElement::Item(Expr::Member {
+                    object, optional, ..
+                }) => !optional && !matches!(&**object, Expr::Super(_)),
+                _ => false,
+            })
             || !rhs.iter().all(|el| matches!(el, ArrayElement::Item(_)))
         {
             return Ok(None);
