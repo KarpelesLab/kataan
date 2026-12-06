@@ -343,7 +343,7 @@ impl Format {
 pub fn looks_like_esm(source: &str) -> bool {
     if !["import", "export", "await"]
         .iter()
-        .any(|k| source.contains(k))
+        .any(|k| has_keyword_candidate(source, k))
     {
         return false;
     }
@@ -351,6 +351,33 @@ pub fn looks_like_esm(source: &str) -> bool {
         Ok(program) => program.source_type == crate::ast::SourceType::Module,
         Err(_) => crate::parser::Parser::parse_module(source).is_ok(),
     }
+}
+
+/// Whether `kw` occurs in `source` where it could be that keyword token: not
+/// inside a longer ASCII identifier (`exports`, `imported`) and not as a
+/// property name after a single `.` (`module.exports`) — the cheap test that
+/// spares a CommonJS file the parse. Anything else (a comment, a string, a
+/// non-ASCII neighbour) counts, and the parse decides.
+fn has_keyword_candidate(source: &str, kw: &str) -> bool {
+    let b = source.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    let mut from = 0;
+    while let Some(i) = source[from..].find(kw) {
+        let at = from + i;
+        let end = at + kw.len();
+        from = at + 1;
+        let before = at.checked_sub(1).map(|j| b[j]);
+        let after = b.get(end).copied();
+        if before.is_some_and(ident) || after.is_some_and(ident) {
+            continue;
+        }
+        // `x.import` is a property name; `...await x` (a spread) is not.
+        if before == Some(b'.') && (at < 2 || b[at - 2] != b'.') {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 /// The TypeScript file a missing `.js` / `.mjs` / `.cjs` path stands for —
@@ -925,6 +952,28 @@ pub fn path_of_file_url(rest: &str) -> String {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn syntax_detection_skips_commonjs_spellings() {
+        for cjs in [
+            "module.exports = 1;",
+            "exports.imported = require('x'); var awaiting;",
+            "const a = { exports: 1 }; a.import = 2;",
+        ] {
+            assert!(!looks_like_esm(cjs), "{cjs}");
+        }
+        for esm in [
+            "export const x = 1;",
+            "import x from 'y';",
+            "const v = [...await p];",
+            "console.log(import.meta.url);",
+            "x = 1; export\n{ x };",
+        ] {
+            assert!(looks_like_esm(esm), "{esm}");
+        }
+        // A keyword only in a comment or string still parses (as a script).
+        assert!(!looks_like_esm("// import x\nvar s = 'export';"));
+    }
 
     #[test]
     fn json_keeps_key_order() {
