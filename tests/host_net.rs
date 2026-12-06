@@ -66,6 +66,17 @@ fn net_sockets_and_servers() {
     assert_eq!(run("net.js"), expected("net.js"));
 }
 
+/// Unix-domain sockets: `listen(path)` / `connect(path)` / `{ path }`,
+/// `server.address()` as the path, the socket file removed on `close`,
+/// `ENOENT` / `EADDRINUSE`, many clients, and HTTP over a socket path
+/// (`listen(path)` + `http.request({ socketPath })`). (Windows has no
+/// Unix-domain sockets in std; there `ERR_NOT_SUPPORTED` stands.)
+#[cfg(unix)]
+#[test]
+fn net_unix_domain_sockets() {
+    assert_eq!(run("unix.js"), expected("unix.js"));
+}
+
 /// A paused reader stops an 8 MiB transfer (`write()` returns `false`,
 /// `drain` follows) and every byte arrives intact once it resumes.
 #[test]

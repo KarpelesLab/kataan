@@ -209,9 +209,7 @@ Socket.prototype.connect = function connect() {
   if (this.destroyed) {
     this._readableState.destroyed = this._writableState.destroyed = false;
   }
-  if (opts.path !== undefined && opts.path !== null) {
-    throw codeError(Error, "kataan: IPC (Unix-domain / named-pipe) sockets are not supported", "ERR_NOT_SUPPORTED");
-  }
+  if (opts.path !== undefined && opts.path !== null) return this._connectPath(opts, cb);
   var port = validatePort(opts.port);
   if (opts.port === undefined || opts.port === null) {
     throw codeError(TypeError, 'The "options.port" property must be one of type number or string. Received ' + describe(opts.port), "ERR_INVALID_ARG_TYPE");
@@ -225,6 +223,30 @@ Socket.prototype.connect = function connect() {
   this._startNative(host, port);
   return this;
 };
+
+// A Unix-domain socket client (`connect(path)` / `connect({ path })`).
+Socket.prototype._connectPath = function (opts, cb) {
+  var p = opts.path;
+  if (typeof p !== "string") {
+    throw codeError(TypeError, 'The "options.path" property must be of type string. Received ' + describe(p), "ERR_INVALID_ARG_TYPE");
+  }
+  pipesSupported("sockets");
+  if (typeof opts.timeout === "number") this.setTimeout(opts.timeout);
+  if (typeof cb === "function") this.once(this._connectEvent || "connect", cb);
+  this.connecting = true;
+  this._pipe = true;
+  this._id = h.netConnectPath(p, this._onNative.bind(this));
+  if (this._unrefed) h.refSource(this._id, false);
+  return this;
+};
+
+// Unix-domain sockets exist on Unix only: Windows named pipes would need OS
+// bindings std does not expose.
+function pipesSupported(what) {
+  if (!h.netHasPipes()) {
+    throw codeError(Error, "kataan: IPC (named-pipe) " + what + " are not supported on Windows", "ERR_NOT_SUPPORTED");
+  }
+}
 
 Socket.prototype._clearTimer = function () {
   if (this._timer) { g.clearTimeout(this._timer); this._timer = null; }
@@ -366,9 +388,7 @@ Server.prototype.listen = function listen() {
   if (this.listening) {
     throw codeError(Error, "Listen method has been called more than once without closing.", "ERR_SERVER_ALREADY_LISTEN");
   }
-  if (opts.path !== undefined && opts.path !== null) {
-    throw codeError(Error, "kataan: IPC (Unix-domain / named-pipe) servers are not supported", "ERR_NOT_SUPPORTED");
-  }
+  if (opts.path !== undefined && opts.path !== null) return this._listenPath(String(opts.path), cb);
   var port = validatePort(opts.port, "options.port");
   if (cb) this.once("listening", cb);
   var res = h.netListen(opts.host ? String(opts.host) : "", port, this._onNative.bind(this));
@@ -380,6 +400,25 @@ Server.prototype.listen = function listen() {
   this._id = res.id;
   this._native = true;
   this._address = { address: res.address, family: res.family, port: res.port };
+  this.listening = true;
+  if (this._unrefed) h.refSource(this._id, false);
+  tick(function () { if (self.listening) self.emit("listening"); });
+  return this;
+};
+
+// A Unix-domain socket server on `p`; `address()` is then the path.
+Server.prototype._listenPath = function (p, cb) {
+  pipesSupported("servers");
+  if (cb) this.once("listening", cb);
+  var res = h.netListenPath(p, this._onNative.bind(this));
+  var self = this;
+  if (res.error) {
+    tick(function () { self.emit("error", res.error); });
+    return this;
+  }
+  this._id = res.id;
+  this._native = true;
+  this._address = p;
   this.listening = true;
   if (this._unrefed) h.refSource(this._id, false);
   tick(function () { if (self.listening) self.emit("listening"); });
@@ -442,6 +481,7 @@ Server.prototype.close = function close(cb) {
 };
 Server.prototype.address = function address() {
   if (!this.listening || !this._address) return null;
+  if (typeof this._address === "string") return this._address;
   return { address: this._address.address, family: this._address.family, port: this._address.port };
 };
 Server.prototype.getConnections = function getConnections(cb) {

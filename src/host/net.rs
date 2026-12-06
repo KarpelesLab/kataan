@@ -66,6 +66,84 @@ const PLAIN_STACK: usize = 128 * 1024;
 /// bignum arithmetic).
 const TLS_STACK: usize = 1024 * 1024;
 
+// ------------------------------------------------------------- streams
+
+/// A connected socket: TCP, or (on Unix) a Unix-domain stream socket.
+/// Connections of both kinds share the reader / writer / TLS machinery.
+enum NetStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl NetStream {
+    fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::Tcp(s) => s.try_clone().map(Self::Tcp),
+            #[cfg(unix)]
+            Self::Unix(s) => s.try_clone().map(Self::Unix),
+        }
+    }
+
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.shutdown(how),
+            #[cfg(unix)]
+            Self::Unix(s) => s.shutdown(how),
+        }
+    }
+
+    /// `TCP_NODELAY` (nothing to do for a Unix-domain socket).
+    fn set_nodelay(&self, on: bool) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_nodelay(on),
+            #[cfg(unix)]
+            Self::Unix(_) => {
+                let _ = on;
+                Ok(())
+            }
+        }
+    }
+
+    /// The local and peer addresses of a TCP socket (`None` for a
+    /// Unix-domain one: Node reports no addresses for those).
+    fn ends(&self) -> Option<Ends> {
+        match self {
+            Self::Tcp(s) => Some((s.local_addr().ok()?, s.peer_addr().ok()?)),
+            #[cfg(unix)]
+            Self::Unix(_) => None,
+        }
+    }
+}
+
+impl Read for NetStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for NetStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
 // ------------------------------------------------------------- errors
 
 /// A socket error, Node-shaped on the loop thread ([`error_value`]).
@@ -102,6 +180,13 @@ impl NetError {
         self
     }
 
+    /// The error of an operation on the socket path `path`.
+    #[cfg(unix)]
+    fn at_path(mut self, path: &str) -> Self {
+        self.address = Some(path.to_string());
+        self
+    }
+
     fn plain(code: &str, desc: &str) -> Self {
         Self {
             code: code.to_string(),
@@ -131,6 +216,7 @@ fn uv_errno(code: &str) -> i32 {
         "ENETUNREACH" => -4062,
         "EACCES" => -4092,
         "EINVAL" => -4071,
+        "ENOENT" => -4058,
         "ENOTFOUND" => -3008,
         _ => -4094,
     };
@@ -148,6 +234,7 @@ fn uv_errno(code: &str) -> i32 {
         "ENETUNREACH" => -51,
         "EACCES" => -13,
         "EINVAL" => -22,
+        "ENOENT" => -2,
         "ENOTFOUND" => -3008,
         _ => -4094,
     };
@@ -165,6 +252,7 @@ fn uv_errno(code: &str) -> i32 {
         "ENETUNREACH" => -101,
         "EACCES" => -13,
         "EINVAL" => -22,
+        "ENOENT" => -2,
         "ENOTFOUND" => -3008,
         _ => -4094,
     };
@@ -187,6 +275,7 @@ fn classify(e: &io::Error) -> (&'static str, i32, String) {
         K::NetworkUnreachable => ("ENETUNREACH", "network is unreachable"),
         K::PermissionDenied => ("EACCES", "permission denied"),
         K::InvalidInput => ("EINVAL", "invalid argument"),
+        K::NotFound => ("ENOENT", "no such file or directory"),
         _ => return ("UNKNOWN", -4094, e.to_string()),
     };
     (code, uv_errno(code), desc.to_string())
@@ -439,6 +528,8 @@ struct SecureInfo {
 /// What a connection's threads report.
 enum Ev {
     Connect(Box<Ends>),
+    /// A Unix-domain socket connected (it has no addresses).
+    ConnectPipe,
     Secure(Box<SecureInfo>),
     Data(Vec<u8>),
     End,
@@ -461,7 +552,7 @@ enum WMsg {
 struct Shared {
     /// A handle on the socket for the loop thread (`setNoDelay`,
     /// `destroy`), once connected; `dead` once destroyed.
-    ctl: Mutex<(Option<TcpStream>, bool)>,
+    ctl: Mutex<(Option<NetStream>, bool)>,
     /// Bytes queued for the writer and not yet written.
     out: AtomicUsize,
     /// Whether the loop side waits for a `Drain`.
@@ -480,7 +571,7 @@ impl Shared {
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, (Option<TcpStream>, bool)> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Option<NetStream>, bool)> {
         self.ctl
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -492,7 +583,7 @@ impl Shared {
 
     /// Records the connected stream; `false` if the socket was destroyed
     /// meanwhile (the stream is then shut down).
-    fn attach(&self, s: &TcpStream) -> bool {
+    fn attach(&self, s: &NetStream) -> bool {
         let mut g = self.lock();
         if g.1 {
             let _ = s.shutdown(Shutdown::Both);
@@ -512,16 +603,25 @@ struct Sock {
 
 /// An accepted connection waiting to be adopted.
 struct Accepted {
-    stream: TcpStream,
-    local: SocketAddr,
-    remote: SocketAddr,
+    stream: NetStream,
+    /// Local and remote addresses (TCP only).
+    ends: Option<Ends>,
 }
 
 /// A listening server's control.
 struct ServerCtl {
     closed: Arc<AtomicBool>,
     /// Where to connect to wake the accepting thread.
-    wake: SocketAddr,
+    wake: Wake,
+}
+
+/// How to wake a server's accepting thread: a connection to itself.
+enum Wake {
+    Tcp(SocketAddr),
+    /// A Unix-domain server's socket path (removed once it is closed, as
+    /// libuv does).
+    #[cfg(unix)]
+    Unix(std::path::PathBuf),
 }
 
 std::thread_local! {
@@ -703,10 +803,10 @@ fn signing_key(pem: &str) -> Option<purecrypto::tls::SigningKey> {
 
 /// Runs a TLS handshake to completion over `s`.
 /// `host`: the name a client checks the server's certificate against.
-fn handshake(eng: &mut Eng, s: &mut TcpStream, host: Option<&str>) -> Result<(), NetError> {
+fn handshake(eng: &mut Eng, s: &mut NetStream, host: Option<&str>) -> Result<(), NetError> {
     use purecrypto::tls::HandshakeStatus;
     let mut buf = alloc::vec![0u8; 16 * 1024];
-    let fail = |eng: &mut Eng, s: &mut TcpStream, e: &purecrypto::tls::Error| {
+    let fail = |eng: &mut Eng, s: &mut NetStream, e: &purecrypto::tls::Error| {
         // Tell the peer why (the engine queued an alert), best effort.
         if let Ok(out) = eng.take_out() {
             let _ = s.write_all(&out);
@@ -847,19 +947,20 @@ fn connect_thread(host: &str, port: u16, mode: Mode, c: Conn) {
         }
         return;
     };
-    run_conn(stream, mode, c);
+    run_conn(NetStream::Tcp(stream), mode, c);
 }
 
 /// Runs a connected socket: report it, handshake when TLS, start the writer,
 /// then read until the end.
-fn run_conn(mut stream: TcpStream, mode: Mode, c: Conn) {
+fn run_conn(mut stream: NetStream, mode: Mode, c: Conn) {
     let _ = stream.set_nodelay(true);
     if !c.shared.attach(&stream) {
         return;
     }
-    if let (Ok(l), Ok(r)) = (stream.local_addr(), stream.peer_addr()) {
-        c.ev.send(Box::new(Ev::Connect(Box::new((l, r)))));
-    }
+    match stream.ends() {
+        Some(ends) => c.ev.send(Box::new(Ev::Connect(Box::new(ends)))),
+        None => c.ev.send(Box::new(Ev::ConnectPipe)),
+    };
     let report = |ev: &LoopSender, e: NetError| {
         ev.send(Box::new(Ev::Error(Box::new(e))));
     };
@@ -930,7 +1031,7 @@ fn run_conn(mut stream: TcpStream, mode: Mode, c: Conn) {
 
 /// Reads until the end of the stream, one credit per chunk.
 fn reader(
-    mut s: TcpStream,
+    mut s: NetStream,
     tls: Option<&Tls>,
     ev: &LoopSender,
     credit: &Receiver<()>,
@@ -1017,13 +1118,13 @@ fn reader(
 
 /// Writes the queue to the socket until it is shut down or closed.
 fn writer(
-    mut s: TcpStream,
+    mut s: NetStream,
     tls: Option<&Tls>,
     rx: &Receiver<WMsg>,
     shared: &Shared,
     ev: &LoopSender,
 ) {
-    let wire = |s: &mut TcpStream, tls: Option<&Tls>, data: Option<&[u8]>, close: bool| {
+    let wire = |s: &mut NetStream, tls: Option<&Tls>, data: Option<&[u8]>, close: bool| {
         let bytes = match tls {
             None => return data.map_or(Ok(()), |d| s.write_all(d)),
             Some(t) => {
@@ -1163,6 +1264,10 @@ fn open_conn(cx: &mut Ctx<'_>, cb: NanBox) -> (u64, Conn) {
                         let l = addr_value(cx, &ends.0);
                         let r = addr_value(cx, &ends.1);
                         alloc::vec![k, l, r]
+                    }
+                    Ev::ConnectPipe => {
+                        let k = cx.string("connect");
+                        alloc::vec![k, NanBox::undefined(), NanBox::undefined()]
                     }
                     Ev::Secure(info) => {
                         let k = cx.string("secure");
@@ -1324,7 +1429,6 @@ fn net_start(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         TLS_STACK
     };
     let (id, conn) = open_conn(cx, arg(args, 2));
-    let _ = (acc.local, acc.remote);
     let ev = conn.ev.clone();
     let stream = acc.stream;
     if spawn(stack, move || run_conn(stream, mode, conn)).is_err() {
@@ -1514,8 +1618,10 @@ fn net_listen(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
                 };
                 let aid = next_id();
                 let k = cx.string("connection");
-                let l = addr_value(cx, &acc.local);
-                let r = addr_value(cx, &acc.remote);
+                let (l, r) = match &acc.ends {
+                    Some((l, r)) => (addr_value(cx, l), addr_value(cx, r)),
+                    None => (NanBox::undefined(), NanBox::undefined()),
+                };
                 ACCEPTED.with(|m| m.borrow_mut().insert(aid, *acc));
                 alloc::vec![k, NanBox::number(aid as f64), l, r]
             }
@@ -1533,7 +1639,7 @@ fn net_listen(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
             id,
             ServerCtl {
                 closed: closed.clone(),
-                wake: wake_addr(local),
+                wake: Wake::Tcp(wake_addr(local)),
             },
         );
     });
@@ -1546,9 +1652,8 @@ fn net_listen(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
                     }
                     let local = stream.local_addr().unwrap_or(local);
                     let acc = Accepted {
-                        stream,
-                        local,
-                        remote,
+                        stream: NetStream::Tcp(stream),
+                        ends: Some((local, remote)),
                     };
                     if !ev.send(Box::new(acc)) {
                         break;
@@ -1582,16 +1687,139 @@ fn net_listen(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     Ok(res)
 }
 
+/// `netConnectPath(path, onEvent)` — connects to the Unix-domain socket at
+/// `path` (on the socket's reader thread) and returns the socket's id.
+#[cfg(unix)]
+fn net_connect_path(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let path = cx.to_string(arg(args, 0))?;
+    let (id, conn) = open_conn(cx, arg(args, 1));
+    let ev = conn.ev.clone();
+    let started = spawn(PLAIN_STACK, move || {
+        match std::os::unix::net::UnixStream::connect(&path) {
+            Ok(s) => run_conn(NetStream::Unix(s), Mode::Plain, conn),
+            Err(e) => {
+                let err = NetError::io(&e, "connect").at_path(&path);
+                conn.ev.send(Box::new(Ev::Error(Box::new(err))));
+            }
+        }
+    });
+    if started.is_err() {
+        ev.send(Box::new(Ev::Error(Box::new(NetError::plain(
+            "EAGAIN",
+            "cannot start a thread",
+        )))));
+    }
+    Ok(NanBox::number(id as f64))
+}
+
+/// `netListenPath(path, onEvent)` — a Unix-domain server on `path`: `{ id }`
+/// or `{ error }`; events as [`net_listen`]'s, without addresses.
+#[cfg(unix)]
+fn net_listen_path(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    use std::os::unix::net::UnixListener;
+    let path = cx.to_string(arg(args, 0))?;
+    let res = cx.new_object();
+    let listener = match UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            let v = error_value(cx, &NetError::io(&e, "listen").at_path(&path));
+            cx.set(res, "error", v);
+            return Ok(res);
+        }
+    };
+    let slot = cx.persist(arg(args, 1));
+    let ev = super::timers::open_source(move |cx, e| {
+        let f = cx.persistent(slot);
+        let call = match e {
+            SourceEvent::Data(b) => {
+                let Ok(acc) = b.downcast::<Accepted>() else {
+                    return Ok(());
+                };
+                let aid = next_id();
+                let k = cx.string("connection");
+                ACCEPTED.with(|m| m.borrow_mut().insert(aid, *acc));
+                alloc::vec![
+                    k,
+                    NanBox::number(aid as f64),
+                    NanBox::undefined(),
+                    NanBox::undefined()
+                ]
+            }
+            SourceEvent::Closed => {
+                cx.release_persistent(slot);
+                alloc::vec![cx.string("close")]
+            }
+        };
+        cx.call(f, NanBox::undefined(), &call).map(|_| ())
+    });
+    let id = ev.id();
+    let closed = Arc::new(AtomicBool::new(false));
+    SERVERS.with(|m| {
+        m.borrow_mut().insert(
+            id,
+            ServerCtl {
+                closed: closed.clone(),
+                wake: Wake::Unix(std::path::PathBuf::from(&path)),
+            },
+        );
+    });
+    let started = spawn(PLAIN_STACK, move || {
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let acc = Accepted {
+                        stream: NetStream::Unix(stream),
+                        ends: None,
+                    };
+                    if !ev.send(Box::new(acc)) {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if e.kind() != io::ErrorKind::Interrupted
+                        && e.kind() != io::ErrorKind::ConnectionAborted
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+    });
+    if started.is_err() {
+        let v = error_value(cx, &NetError::plain("EAGAIN", "cannot start a thread"));
+        cx.set(res, "error", v);
+        return Ok(res);
+    }
+    cx.set(res, "id", NanBox::number(id as f64));
+    Ok(res)
+}
+
 /// `netServerClose(id)` — stops accepting (the server's `close` event
 /// follows once its thread is gone).
 fn net_server_close(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let id = id_arg(cx, args)?;
     if let Some(ctl) = SERVERS.with(|m| m.borrow_mut().remove(&id)) {
         ctl.closed.store(true, Ordering::Release);
-        let wake = ctl.wake;
-        let _ = spawn(PLAIN_STACK, move || {
-            let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(2));
-        });
+        match ctl.wake {
+            Wake::Tcp(wake) => {
+                let _ = spawn(PLAIN_STACK, move || {
+                    let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(2));
+                });
+            }
+            #[cfg(unix)]
+            Wake::Unix(path) => {
+                // (Synchronous: a local connect does not block, and the file
+                // must be gone when `close` is reported.)
+                let _ = std::os::unix::net::UnixStream::connect(&path);
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
     Ok(NanBox::undefined())
 }
@@ -1718,7 +1946,7 @@ fn dns_lookup(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 /// one of the networking modules).
 pub(super) fn install(cx: &mut Ctx<'_>, h: Handle) {
     type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> Result<NanBox, NanBox>;
-    let prims: [(&str, u32, Prim); 13] = [
+    let prims: [(&str, u32, Prim); 14] = [
         ("netConnect", 4, net_connect),
         ("netStart", 3, net_start),
         ("netDiscard", 1, net_discard),
@@ -1732,10 +1960,24 @@ pub(super) fn install(cx: &mut Ctx<'_>, h: Handle) {
         ("tlsContext", 1, tls_context),
         ("dnsLookup", 3, dns_lookup),
         ("netHasTls", 0, |_, _| Ok(NanBox::boolean(true))),
+        // Unix-domain sockets (`listen(path)` / `connect({ path })`); Windows
+        // named pipes would need OS bindings std does not expose.
+        ("netHasPipes", 0, |_, _| Ok(NanBox::boolean(cfg!(unix)))),
     ];
     let h = NanBox::handle(h.to_raw());
     for (name, len, f) in prims {
         let v = cx.register_fn(name, len, move |cx, _t, args| f(cx, args));
         cx.set(h, name, v);
+    }
+    #[cfg(unix)]
+    {
+        let pipes: [(&str, u32, Prim); 2] = [
+            ("netConnectPath", 2, net_connect_path),
+            ("netListenPath", 2, net_listen_path),
+        ];
+        for (name, len, f) in pipes {
+            let v = cx.register_fn(name, len, move |cx, _t, args| f(cx, args));
+            cx.set(h, name, v);
+        }
     }
 }

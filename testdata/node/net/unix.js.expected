@@ -1,0 +1,23 @@
+## echo round trip
+listening true string
+socket file exists true true
+server: connection undefined undefined
+server: end
+client: end echo:hello | at connect:   {}
+client: close false
+server closed; socket file exists false
+## connect with options object and path option
+bytes counted by server 100000
+## errors
+connect error ENOENT connect true true
+listen error EADDRINUSE listen true
+## many clients
+all 10 clients done
+## http over a socket path
+http listening true
+http server: POST /hello?x=1 localhost
+http client: 200 text/plain
+http body: via unix socket
+http server: GET /again localhost
+second request 200
+done

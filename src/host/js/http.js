@@ -978,6 +978,7 @@ Agent.prototype.getName = function getName(options) {
   name += ":";
   if (options.localAddress) name += options.localAddress;
   if (options.family === 4 || options.family === 6) name += ":" + options.family;
+  if (options.socketPath) name += ":" + options.socketPath;
   return name;
 };
 function removeFrom(map, name, s) {
@@ -1011,6 +1012,9 @@ Agent.prototype._track = function (name, s) {
 Agent.prototype._newSocket = function (req, options, name) {
   var self = this;
   var o = Object.assign({}, options, this.options);
+  // (`path` is the request's, cleared by the agent's options; a Unix-domain
+  // socket path travels as `socketPath`.)
+  if (o.socketPath) o.path = o.socketPath;
   var s = this.createConnection(o);
   if (!s) return;
   this._track(name, s);
