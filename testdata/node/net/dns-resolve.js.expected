@@ -1,0 +1,42 @@
+getServers ["127.0.0.1:PORT"]
+resolve4 ["192.0.2.1","192.0.2.2"]
+resolve4 ttl [{"address":"192.0.2.1","ttl":300},{"address":"192.0.2.2","ttl":60}]
+resolve6 ["2001:db8::1"]
+resolve6 ttl [{"address":"2001:db8::1","ttl":120}]
+resolve ["192.0.2.1","192.0.2.2"]
+resolve alias A ["192.0.2.1"]
+resolveCname ["a.test"]
+resolveMx [{"exchange":"mail1.test","priority":10},{"exchange":"mail2.test","priority":20}]
+resolveTxt [["v=spf1 -all"],["part1","part2"]]
+resolveSrv [{"name":"sip.test","port":5060,"priority":0,"weight":5}]
+resolveNs ["ns1.test","ns2.test"]
+resolveSoa {"nsname":"ns1.test","hostmaster":"hostmaster.test","serial":2024010101,"refresh":7200,"retry":3600,"expire":1209600,"minttl":300}
+resolveCaa [{"critical":0,"issue":"ca.example"}]
+resolveNaptr [{"flags":"S","service":"SIP+D2U","regexp":"","replacement":"_sip._udp.test","order":100,"preference":10}]
+resolvePtr ["host.test"]
+resolve MX [{"exchange":"mail1.test","priority":10},{"exchange":"mail2.test","priority":20}]
+reverse ["host.test"]
+big.test 20 records, first ["record number 00 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"]
+nx error: Error | queryA ENOTFOUND nx.test | ENOTFOUND | queryA | nx.test | undefined
+nodata error: Error | queryA ENODATA empty.test | ENODATA | queryA | empty.test | undefined
+nodata mx error: Error | queryMx ENODATA a.test | ENODATA | queryMx | a.test | undefined
+servfail error: Error | queryA ESERVFAIL fail.test | ESERVFAIL | queryA | fail.test | undefined
+refused error: Error | queryTxt EREFUSED refused.test | EREFUSED | queryTxt | refused.test | undefined
+bad rrtype ERR_INVALID_ARG_VALUE TypeError
+bad hostname ERR_INVALID_ARG_TYPE TypeError
+reverse invalid EINVAL getHostByAddr EINVAL not-an-ip
+timeout error: Error | queryA ETIMEOUT slow.test | ETIMEOUT | queryA | slow.test | undefined
+resolver servers ["127.0.0.1","[::1]:5353","192.0.2.53:8053"]
+resolver mx [{"exchange":"mail1.test","priority":10},{"exchange":"mail2.test","priority":20}]
+cancelled ECANCELLED queryA ECANCELLED slow.test
+setServers ERR_INVALID_IP_ADDRESS TypeError
+setServers type ERR_INVALID_ARG_TYPE
+promise ["192.0.2.1","192.0.2.2"]
+promise [{"exchange":"mail1.test","priority":10},{"exchange":"mail2.test","priority":20}]
+promise [["v=spf1 -all"],["part1","part2"]]
+promise ["host.test"]
+promise [{"address":"192.0.2.9","ttl":300,"type":"A"},{"entries":["any txt"],"type":"TXT"}]
+promise error Error | queryA ENOTFOUND nx.test | ENOTFOUND | queryA | nx.test | undefined
+promise Resolver [{"name":"sip.test","port":5060,"priority":0,"weight":5}]
+resolveAny [{"address":"192.0.2.9","ttl":300,"type":"A"},{"entries":["any txt"],"type":"TXT"}]
+ENODATA,ENOTFOUND,ESERVFAIL,EREFUSED,ETIMEOUT,ECANCELLED,EBADNAME

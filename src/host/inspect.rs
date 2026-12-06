@@ -39,7 +39,11 @@ pub(crate) fn api(cx: &mut Ctx<'_>) -> Result<NanBox, NanBox> {
         return Ok(v);
     }
     let nat = probes(cx.interp_mut());
-    let factory = run_prelude(cx.interp_mut(), "util/inspect", include_str!("js/inspect.js"));
+    let factory = run_prelude(
+        cx.interp_mut(),
+        "util/inspect",
+        include_str!("js/inspect.js"),
+    );
     let api = cx.call(factory, NanBox::undefined(), &[nat])?;
     cx.interp_mut()
         .realm_mut()
@@ -105,7 +109,9 @@ fn probes(interp: &mut Interp) -> NanBox {
             None => Ok(NanBox::undefined()),
         }
     });
-    interp.realm_mut().set_property(nat, "iteratorPreview", preview);
+    interp
+        .realm_mut()
+        .set_property(nat, "iteratorPreview", preview);
     NanBox::handle(nat.to_raw())
 }
 
@@ -156,7 +162,11 @@ fn console_options(cx: &mut Ctx<'_>, to_err: bool) -> NanBox {
 ///
 /// # Errors
 /// What a custom inspector, getter or `toString` throws.
-pub(crate) fn format_log(cx: &mut Ctx<'_>, args: &[NanBox], to_err: bool) -> Result<String, NanBox> {
+pub(crate) fn format_log(
+    cx: &mut Ctx<'_>,
+    args: &[NanBox],
+    to_err: bool,
+) -> Result<String, NanBox> {
     if let Some(s) = format_fast(cx, args) {
         return Ok(s);
     }
@@ -173,7 +183,11 @@ pub(crate) fn format_log(cx: &mut Ctx<'_>, args: &[NanBox], to_err: bool) -> Res
 ///
 /// # Errors
 /// What a custom inspector or getter throws.
-pub(crate) fn inspect_for_dir(cx: &mut Ctx<'_>, v: NanBox, extra: NanBox) -> Result<String, NanBox> {
+pub(crate) fn inspect_for_dir(
+    cx: &mut Ctx<'_>,
+    v: NanBox,
+    extra: NanBox,
+) -> Result<String, NanBox> {
     let api = api(cx)?;
     let inspect = cx.get(api, "inspect")?;
     let o = cx.new_object();
@@ -196,7 +210,11 @@ pub(crate) fn inspect_for_dir(cx: &mut Ctx<'_>, v: NanBox, extra: NanBox) -> Res
 ///
 /// # Errors
 /// What inspecting a cell throws.
-pub(crate) fn table(cx: &mut Ctx<'_>, data: NanBox, props: NanBox) -> Result<Option<String>, NanBox> {
+pub(crate) fn table(
+    cx: &mut Ctx<'_>,
+    data: NanBox,
+    props: NanBox,
+) -> Result<Option<String>, NanBox> {
     if !cx.is_object(data) {
         return Ok(None);
     }

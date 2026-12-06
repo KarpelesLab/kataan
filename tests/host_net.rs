@@ -163,3 +163,212 @@ fn lazy_export_lists_match_the_modules() {
     }
     assert_eq!(stdout, want);
 }
+
+// ------------------------------------------------------------------ DNS
+
+/// A tiny authoritative DNS responder for the `resolve*` fixture: a fixed
+/// zone over UDP and TCP on one `127.0.0.1` port (no external network).
+mod dns_responder {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, UdpSocket};
+
+    fn name_bytes(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for l in name.split('.').filter(|l| !l.is_empty()) {
+            out.push(l.len() as u8);
+            out.extend_from_slice(l.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    fn strs(parts: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for p in parts {
+            out.push(p.len() as u8);
+            out.extend_from_slice(p.as_bytes());
+        }
+        out
+    }
+
+    type Answer = (u16, u32, Vec<u8>);
+
+    /// The answers (type, ttl, rdata) for a question, or the rcode to send
+    /// (0x80: truncated, 0xff: no reply at all).
+    fn zone(name: &str, qtype: u16, tcp: bool) -> Result<Vec<Answer>, u8> {
+        let a = |o: [u8; 4], ttl| (1u16, ttl, o.to_vec());
+        let n = name.to_ascii_lowercase();
+        Ok(match (n.as_str(), qtype) {
+            ("a.test", 1) => vec![a([192, 0, 2, 1], 300), a([192, 0, 2, 2], 60)],
+            ("a.test", 28) => {
+                let mut v = vec![0x20, 0x01, 0x0d, 0xb8];
+                v.extend_from_slice(&[0; 11]);
+                v.push(1);
+                vec![(28, 120, v)]
+            }
+            ("alias.test", 1) => vec![(5, 30, name_bytes("a.test")), a([192, 0, 2, 1], 300)],
+            ("alias.test", 5) => vec![(5, 30, name_bytes("a.test"))],
+            ("mx.test", 15) => {
+                let mut m1 = vec![0, 10];
+                m1.extend(name_bytes("mail1.test"));
+                let mut m2 = vec![0, 20];
+                m2.extend(name_bytes("mail2.test"));
+                vec![(15, 300, m1), (15, 300, m2)]
+            }
+            ("txt.test", 16) => vec![
+                (16, 300, strs(&["v=spf1 -all"])),
+                (16, 300, strs(&["part1", "part2"])),
+            ],
+            ("srv.test", 33) => {
+                let mut v = vec![0, 0, 0, 5, 0x13, 0xc4];
+                v.extend(name_bytes("sip.test"));
+                vec![(33, 300, v)]
+            }
+            ("ns.test", 2) => vec![
+                (2, 300, name_bytes("ns1.test")),
+                (2, 300, name_bytes("ns2.test")),
+            ],
+            ("soa.test", 6) => {
+                let mut v = name_bytes("ns1.test");
+                v.extend(name_bytes("hostmaster.test"));
+                for x in [2_024_010_101u32, 7200, 3600, 1_209_600, 300] {
+                    v.extend_from_slice(&x.to_be_bytes());
+                }
+                vec![(6, 300, v)]
+            }
+            ("caa.test", 257) => {
+                let mut v = vec![0, 5];
+                v.extend_from_slice(b"issue");
+                v.extend_from_slice(b"ca.example");
+                vec![(257, 300, v)]
+            }
+            ("naptr.test", 35) => {
+                let mut v = vec![0, 100, 0, 10];
+                v.extend(strs(&["S", "SIP+D2U", ""]));
+                v.extend(name_bytes("_sip._udp.test"));
+                vec![(35, 300, v)]
+            }
+            ("1.2.0.192.in-addr.arpa", 12) => vec![(12, 300, name_bytes("host.test"))],
+            ("any.test", 255) => vec![a([192, 0, 2, 9], 300), (16, 300, strs(&["any txt"]))],
+            ("big.test", 16) if !tcp => return Err(0x80),
+            ("big.test", 16) => (0..20)
+                .map(|i| {
+                    let text = format!("record number {i:02} {}", "x".repeat(40));
+                    (16u16, 300u32, strs(&[text.as_str()]))
+                })
+                .collect(),
+            ("nx.test", _) => return Err(3),
+            ("fail.test", _) => return Err(2),
+            ("refused.test", _) => return Err(5),
+            ("slow.test", _) => return Err(0xff),
+            _ => vec![],
+        })
+    }
+
+    /// The reply to `q`, or `None` to stay silent.
+    fn answer(q: &[u8], tcp: bool) -> Option<Vec<u8>> {
+        let mut at = 12;
+        let mut labels = Vec::new();
+        while *q.get(at)? != 0 {
+            let n = q[at] as usize;
+            labels.push(String::from_utf8_lossy(q.get(at + 1..at + 1 + n)?).into_owned());
+            at += 1 + n;
+        }
+        let qend = at + 5;
+        let qtype = u16::from_be_bytes([*q.get(at + 1)?, *q.get(at + 2)?]);
+        let name = labels.join(".");
+        let mut r = q.get(..qend)?.to_vec();
+        r[2] = 0x84 | (q[2] & 1); // QR, AA, RD copied
+        r[3] = 0x80; // RA
+        match zone(&name, qtype, tcp) {
+            Err(0xff) => return None,
+            Err(0x80) => r[2] |= 0x02,
+            Err(rcode) => r[3] |= rcode,
+            Ok(answers) => {
+                r[6..8].copy_from_slice(&(answers.len() as u16).to_be_bytes());
+                for (t, ttl, data) in answers {
+                    r.extend_from_slice(&[0xc0, 12]);
+                    r.extend_from_slice(&t.to_be_bytes());
+                    r.extend_from_slice(&[0, 1]);
+                    r.extend_from_slice(&ttl.to_be_bytes());
+                    r.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                    r.extend_from_slice(&data);
+                }
+            }
+        }
+        Some(r)
+    }
+
+    /// Starts the responder; returns its port.
+    pub fn start() -> u16 {
+        loop {
+            let tcp = TcpListener::bind("127.0.0.1:0").expect("bind tcp");
+            let port = tcp.local_addr().expect("addr").port();
+            let Ok(udp) = UdpSocket::bind(("127.0.0.1", port)) else {
+                continue;
+            };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 512];
+                while let Ok((n, from)) = udp.recv_from(&mut buf) {
+                    if let Some(r) = answer(&buf[..n], false) {
+                        let _ = udp.send_to(&r, from);
+                    }
+                }
+            });
+            std::thread::spawn(move || {
+                for mut s in tcp.incoming().flatten() {
+                    let mut len = [0u8; 2];
+                    if s.read_exact(&mut len).is_err() {
+                        continue;
+                    }
+                    let mut q = vec![0u8; u16::from_be_bytes(len) as usize];
+                    if s.read_exact(&mut q).is_err() {
+                        continue;
+                    }
+                    if let Some(r) = answer(&q, true) {
+                        let mut framed = (r.len() as u16).to_be_bytes().to_vec();
+                        framed.extend_from_slice(&r);
+                        let _ = s.write_all(&framed);
+                    }
+                }
+            });
+            return port;
+        }
+    }
+}
+
+/// `dns.resolve*` / `reverse` / `Resolver` / `dns.promises` against the
+/// local responder: every record type, CNAME chains, TTLs, `ANY`, a
+/// truncated answer retried over TCP, NXDOMAIN / NODATA / SERVFAIL /
+/// REFUSED / timeout errors, `setServers` / `getServers`, `cancel`.
+/// (`KATAAN_RECORD_DNS=1` re-records the expected output with `node`.)
+#[test]
+fn dns_resolve_queries() {
+    let port = dns_responder::start().to_string();
+    let path = fixture("dns-resolve.js");
+    let record = std::env::var_os("KATAAN_RECORD_DNS").is_some();
+    let mut cmd = if record {
+        Command::new("node")
+    } else {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_kataan"));
+        c.arg("run");
+        c
+    };
+    let out = cmd
+        .arg(&path)
+        .arg(&port)
+        .current_dir(std::env::temp_dir())
+        .output()
+        .expect("spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if record {
+        std::fs::write(fixture("dns-resolve.js.expected"), &stdout).expect("record");
+    }
+    assert_eq!(stdout, expected("dns-resolve.js"));
+}

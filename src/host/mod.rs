@@ -11,6 +11,8 @@ mod child;
 #[cfg(feature = "module")]
 pub mod cjs;
 pub mod cjs_lexer;
+#[cfg(feature = "net")]
+mod dns;
 #[cfg(feature = "fetch")]
 pub mod fetch;
 #[cfg(feature = "module")]

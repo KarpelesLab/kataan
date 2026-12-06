@@ -1,7 +1,9 @@
 // node:dns (ROADMAP §4.5): `lookup` through the system resolver (std's
-// address lookup, on the I/O pool — src/host/net.rs) and its promise form.
-// The c-ares query functions (`resolve*`, `reverse`, `Resolver`) are not
-// provided. Loaded on first use.
+// address lookup, on the I/O pool — src/host/net.rs), and the query
+// functions Node runs over c-ares — `resolve*`, `reverse`, `Resolver`,
+// `getServers` / `setServers` — over kataan's own stub resolver
+// (src/host/dns.rs: UDP, TCP for truncated answers), with their promise
+// forms. Loaded on first use.
 (function (lib, h) {
 "use strict";
 var g = globalThis;
@@ -88,6 +90,313 @@ function setDefaultResultOrder(o) {
 }
 function getDefaultResultOrder() { return order; }
 
+// ------------------------------------------------------------ queries
+
+var CODES = {
+  NODATA: "ENODATA", FORMERR: "EFORMERR", SERVFAIL: "ESERVFAIL", NOTFOUND: "ENOTFOUND",
+  NOTIMP: "ENOTIMP", REFUSED: "EREFUSED", BADQUERY: "EBADQUERY", BADNAME: "EBADNAME",
+  BADFAMILY: "EBADFAMILY", BADRESP: "EBADRESP", CONNREFUSED: "ECONNREFUSED",
+  TIMEOUT: "ETIMEOUT", EOF: "EOF", FILE: "EFILE", NOMEM: "ENOMEM", DESTRUCTION: "EDESTRUCTION",
+  BADSTR: "EBADSTR", BADFLAGS: "EBADFLAGS", NONAME: "ENONAME", BADHINTS: "EBADHINTS",
+  NOTINITIALIZED: "ENOTINITIALIZED", LOADIPHLPAPI: "ELOADIPHLPAPI",
+  ADDRGETNETWORKPARAMS: "EADDRGETNETWORKPARAMS", CANCELLED: "ECANCELLED"
+};
+
+function dnsException(code, syscall, hostname) {
+  var e = new Error(syscall + " " + code + (hostname ? " " + hostname : ""));
+  e.errno = undefined;
+  e.code = code;
+  e.syscall = syscall;
+  if (hostname) e.hostname = hostname;
+  return e;
+}
+
+function invalidArg(name, value) {
+  var e = new TypeError("The argument '" + name + "' is invalid. Received " + JSON.stringify(value).replace(/"/g, "'"));
+  e.code = "ERR_INVALID_ARG_VALUE";
+  return e;
+}
+
+// `[address, port]` pairs of the system's servers, read on first use.
+var systemServers = null;
+function defaultServers() {
+  if (systemServers === null) systemServers = h.dnsSystemServers();
+  return systemServers.map(function (p) { return [p[0], p[1]]; });
+}
+
+// "1.2.3.4", "1.2.3.4:53", "::1", "[::1]:53" -> [address, port]
+function parseServer(s) {
+  if (typeof s !== "string") throw typeErr("servers[0]", "of type string", s);
+  var m, addr, port = 53;
+  if ((m = /^\[([^\]]+)\](?::(\d+))?$/.exec(s))) { addr = m[1]; if (m[2]) port = Number(m[2]); }
+  else if ((m = /^([^:]+):(\d+)$/.exec(s))) { addr = m[1]; port = Number(m[2]); }
+  else addr = s;
+  if (!net.isIP(addr) || port < 0 || port > 65535) {
+    var e = new TypeError("Invalid IP address: " + s);
+    e.code = "ERR_INVALID_IP_ADDRESS";
+    throw e;
+  }
+  return [addr, port];
+}
+
+function formatServer(p) {
+  if (p[1] === 53) return p[0];
+  return net.isIPv6(p[0]) ? "[" + p[0] + "]:" + p[1] : p[0] + ":" + p[1];
+}
+
+// The syscall names Node's errors carry, per record type.
+var SYSCALLS = {
+  A: "queryA", AAAA: "queryAaaa", ANY: "queryAny", CAA: "queryCaa", CNAME: "queryCname",
+  MX: "queryMx", NAPTR: "queryNaptr", NS: "queryNs", PTR: "queryPtr", SOA: "querySoa",
+  SRV: "querySrv", TXT: "queryTxt"
+};
+
+function caaValue(r) {
+  var o = { critical: r.critical };
+  o[r.tag] = r.value;
+  return o;
+}
+
+// The records of `type` among `records`, shaped as Node returns them.
+function shape(type, records, ttl) {
+  var out = [];
+  for (var i = 0; i < records.length; i++) {
+    var r = records[i];
+    if (type !== "ANY" && r.type !== type) continue;
+    switch (type) {
+      case "A": case "AAAA":
+        out.push(ttl ? { address: r.address, ttl: r.ttl } : r.address);
+        break;
+      case "CNAME": case "NS": case "PTR":
+        out.push(r.value);
+        break;
+      case "MX": out.push({ exchange: r.exchange, priority: r.priority }); break;
+      case "TXT": out.push(r.entries); break;
+      case "SRV": out.push({ name: r.name, port: r.port, priority: r.priority, weight: r.weight }); break;
+      case "CAA": out.push(caaValue(r)); break;
+      case "NAPTR":
+        out.push({ flags: r.flags, service: r.service, regexp: r.regexp, replacement: r.replacement,
+          order: r.order, preference: r.preference });
+        break;
+      case "SOA":
+        return { nsname: r.nsname, hostmaster: r.hostmaster, serial: r.serial, refresh: r.refresh,
+          retry: r.retry, expire: r.expire, minttl: r.minttl };
+      case "ANY": {
+        var a = anyValue(r);
+        if (a) out.push(a);
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+function anyValue(r) {
+  switch (r.type) {
+    case "A": case "AAAA": return { address: r.address, ttl: r.ttl, type: r.type };
+    case "CNAME": case "NS": case "PTR": return { value: r.value, type: r.type };
+    case "MX": return { exchange: r.exchange, priority: r.priority, type: "MX" };
+    case "TXT": return { entries: r.entries, type: "TXT" };
+    case "SRV": return { name: r.name, port: r.port, priority: r.priority, weight: r.weight, type: "SRV" };
+    case "NAPTR":
+      return { flags: r.flags, service: r.service, regexp: r.regexp, replacement: r.replacement,
+        order: r.order, preference: r.preference, type: "NAPTR" };
+    case "SOA":
+      return { nsname: r.nsname, hostmaster: r.hostmaster, serial: r.serial, refresh: r.refresh,
+        retry: r.retry, expire: r.expire, minttl: r.minttl, type: "SOA" };
+    case "CAA": { var o = caaValue(r); o.type = "CAA"; return o; }
+  }
+  return null;
+}
+
+function Resolver(options) {
+  if (!(this instanceof Resolver)) return new Resolver(options);
+  options = options || {};
+  var t = options.timeout === undefined ? -1 : options.timeout;
+  if (typeof t !== "number" || t % 1 !== 0 || t < -1) {
+    var e = new RangeError('The value of "options.timeout" is out of range. It must be >= -1 && <= 2147483647. Received ' + String(t));
+    e.code = "ERR_OUT_OF_RANGE";
+    throw e;
+  }
+  this._timeout = t === -1 ? 2000 : t;
+  this._tries = options.tries === undefined ? 4 : options.tries;
+  this._servers = null;
+  this._pending = [];
+}
+Resolver.prototype.getServers = function getServers() {
+  return (this._servers || defaultServers()).map(formatServer);
+};
+Resolver.prototype.setServers = function setServers(servers) {
+  if (!Array.isArray(servers)) throw typeErr("servers", "an instance of Array", servers);
+  this._servers = servers.map(parseServer);
+};
+Resolver.prototype.setLocalAddress = function setLocalAddress() {};
+Resolver.prototype.cancel = function cancel() {
+  var list = this._pending;
+  this._pending = [];
+  for (var i = 0; i < list.length; i++) {
+    var q = list[i];
+    q.cancelled = true;
+    if (q.id !== undefined) h.refSource(q.id, false);
+    tick(q.callback, dnsException("ECANCELLED", q.syscall, q.name));
+  }
+};
+// Runs one query; `callback(err, records)` with Node's error on failure.
+Resolver.prototype._query = function (name, type, syscall, callback) {
+  var self = this;
+  var q = { cancelled: false, callback: callback, syscall: syscall, name: name };
+  this._pending.push(q);
+  q.id = h.dnsQuery(name, type, this._servers || defaultServers(), this._timeout, this._tries, function (code, records) {
+    var at = self._pending.indexOf(q);
+    if (at !== -1) self._pending.splice(at, 1);
+    if (q.cancelled) return;
+    if (code) callback(dnsException(code, syscall, name));
+    else callback(null, records);
+  });
+};
+
+function checkName(name) {
+  if (typeof name !== "string") throw typeErr("name", "of type string", name);
+}
+function checkCallback(cb) {
+  if (typeof cb !== "function") throw typeErr("callback", "of type function", cb);
+}
+
+// The `resolveX(name[, options], callback)` method for record type `type`.
+function resolver(type) {
+  return function (name, options, callback) {
+    if (typeof options === "function") { callback = options; options = undefined; }
+    checkName(name);
+    checkCallback(callback);
+    var ttl = !!(options && options.ttl);
+    var syscall = SYSCALLS[type];
+    this._query(name, type, syscall, function (err, records) {
+      if (err) { callback(err); return; }
+      var out = shape(type, records, ttl);
+      if (type !== "SOA" ? out.length === 0 : !out || Array.isArray(out)) {
+        callback(dnsException("ENODATA", syscall, name));
+        return;
+      }
+      callback(null, out);
+    });
+    return {};
+  };
+}
+
+var TYPES = ["A", "AAAA", "ANY", "CAA", "CNAME", "MX", "NAPTR", "NS", "PTR", "SOA", "SRV", "TXT"];
+var METHOD = {
+  A: "resolve4", AAAA: "resolve6", ANY: "resolveAny", CAA: "resolveCaa", CNAME: "resolveCname",
+  MX: "resolveMx", NAPTR: "resolveNaptr", NS: "resolveNs", PTR: "resolvePtr", SOA: "resolveSoa",
+  SRV: "resolveSrv", TXT: "resolveTxt"
+};
+TYPES.forEach(function (t) { Resolver.prototype[METHOD[t]] = resolver(t); });
+Resolver.prototype.resolve = function resolve(name, rrtype, callback) {
+  if (typeof rrtype === "function") { callback = rrtype; rrtype = "A"; }
+  else if (rrtype === undefined) rrtype = "A";
+  if (typeof rrtype !== "string") throw typeErr("rrtype", "of type string", rrtype);
+  if (TYPES.indexOf(rrtype) < 0) throw invalidArg("rrtype", rrtype);
+  return this[METHOD[rrtype]](name, callback);
+};
+Resolver.prototype.reverse = function reverse(ip, callback) {
+  checkCallback(callback);
+  var qname = typeof ip === "string" ? h.dnsReverseName(ip) : null;
+  if (qname === null) throw dnsException("EINVAL", "getHostByAddr", String(ip));
+  this._query(qname, "PTR", "getHostByAddr", function (err, records) {
+    if (err) { err.hostname = ip; err.message = "getHostByAddr " + err.code + " " + ip; callback(err); return; }
+    callback(null, shape("PTR", records, false));
+  });
+  return {};
+};
+
+// The module-level functions share one default resolver.
+var defaultResolver = new Resolver();
+function bindDefault(name) {
+  var f = function () { return Resolver.prototype[name].apply(defaultResolver, arguments); };
+  Object.defineProperty(f, "name", { value: name });
+  return f;
+}
+
+// --------------------------------------------------------- lookupService
+
+// The system's hosts and services databases (getnameinfo's sources).
+var ETC = g.process.platform === "win32" ? (g.process.env.SystemRoot || "C:\\Windows") + "\\System32\\drivers\\etc\\" : "/etc/";
+function readEtc(name) {
+  try { return lib.fs.readFileSync(ETC + name, "latin1"); } catch (e) { return ""; }
+}
+function hostsName(address) {
+  var lines = readEtc("hosts").split(/\r?\n/);
+  for (var i = 0; i < lines.length; i++) {
+    var w = lines[i].replace(/#.*/, "").trim().split(/\s+/);
+    if (w.length > 1 && w[0] === address) return w[1];
+  }
+  return null;
+}
+function serviceName(port) {
+  var lines = readEtc("services").split(/\r?\n/);
+  for (var i = 0; i < lines.length; i++) {
+    var w = lines[i].replace(/#.*/, "").trim().split(/\s+/);
+    if (w.length > 1 && w[1] === port + "/tcp") return w[0];
+  }
+  return String(port);
+}
+
+function lookupService(address, port, callback) {
+  if (arguments.length !== 3) {
+    var me = new TypeError('The "address", "port", and "callback" arguments must be specified');
+    me.code = "ERR_MISSING_ARGS";
+    throw me;
+  }
+  if (!net.isIP(address)) throw invalidArg("address", address);
+  if (typeof port !== "number" || port % 1 !== 0 || port < 0 || port > 65535) {
+    var pe = new RangeError("Port should be >= 0 and < 65536. Received " + (typeof port === "number" ? "type number (" + port + ")" : typeof port) + ".");
+    pe.code = "ERR_SOCKET_BAD_PORT";
+    throw pe;
+  }
+  checkCallback(callback);
+  var svc = serviceName(port);
+  var host = hostsName(address);
+  if (host) { tick(callback, null, host, svc); return {}; }
+  defaultResolver.reverse(address, function (err, names) {
+    callback(null, !err && names.length ? names[0] : address, svc);
+  });
+  return {};
+}
+
+// The promise API: the same queries, settled instead of called back.
+function PromiseResolver(options) {
+  if (!(this instanceof PromiseResolver)) return new PromiseResolver(options);
+  this._resolver = new Resolver(options);
+}
+["getServers", "setServers", "setLocalAddress", "cancel"].forEach(function (n) {
+  PromiseResolver.prototype[n] = function () { return this._resolver[n].apply(this._resolver, arguments); };
+});
+TYPES.map(function (t) { return METHOD[t]; }).concat(["resolve", "reverse"]).forEach(function (n) {
+  PromiseResolver.prototype[n] = function () {
+    var r = this._resolver, args = Array.prototype.slice.call(arguments);
+    return new Promise(function (resolve, reject) {
+      args.push(function (err, v) { if (err) reject(err); else resolve(v); });
+      try { r[n].apply(r, args); } catch (e) { reject(e); }
+    });
+  };
+});
+// (`resolve(name)` defaults to A; the callback form's argument shuffle
+// needs the explicit type here.)
+PromiseResolver.prototype.resolve = function (name, rrtype) {
+  var r = this._resolver;
+  return new Promise(function (resolve, reject) {
+    try {
+      r.resolve(name, rrtype === undefined ? "A" : rrtype, function (err, v) { if (err) reject(err); else resolve(v); });
+    } catch (e) { reject(e); }
+  });
+};
+var defaultPromiseResolver = new PromiseResolver();
+defaultPromiseResolver._resolver = defaultResolver;
+function bindPromise(name) {
+  var f = function () { return PromiseResolver.prototype[name].apply(defaultPromiseResolver, arguments); };
+  Object.defineProperty(f, "name", { value: name });
+  return f;
+}
+
 var promises = {
   lookup: function lookup(hostname, options) {
     if (hostname && typeof hostname !== "string") return Promise.reject(typeErr("hostname", "of type string", hostname));
@@ -103,16 +412,34 @@ var promises = {
     });
   },
   setDefaultResultOrder: setDefaultResultOrder,
-  getDefaultResultOrder: getDefaultResultOrder
+  getDefaultResultOrder: getDefaultResultOrder,
+  Resolver: PromiseResolver
 };
+promises.lookupService = function lookupService(address, port) {
+  return new Promise(function (resolve, reject) {
+    try {
+      api.lookupService(address, port, function (err, hostname, service) {
+        if (err) reject(err); else resolve({ hostname: hostname, service: service });
+      });
+    } catch (e) { reject(e); }
+  });
+};
+var QUERY_FNS = TYPES.map(function (t) { return METHOD[t]; }).concat(["resolve", "reverse", "getServers", "setServers"]);
+QUERY_FNS.forEach(function (n) { promises[n] = bindPromise(n); });
+Object.keys(CODES).forEach(function (k) { promises[k] = CODES[k]; });
 
-return {
+var api = {
   ADDRCONFIG: LINUX ? 32 : 1024,
   ALL: LINUX ? 16 : 256,
   V4MAPPED: LINUX ? 8 : 2048,
   getDefaultResultOrder: getDefaultResultOrder,
   lookup: lookup,
+  lookupService: lookupService,
   promises: promises,
-  setDefaultResultOrder: setDefaultResultOrder
+  setDefaultResultOrder: setDefaultResultOrder,
+  Resolver: Resolver
 };
+QUERY_FNS.forEach(function (n) { api[n] = bindDefault(n); });
+Object.keys(CODES).forEach(function (k) { api[k] = CODES[k]; });
+return api;
 })

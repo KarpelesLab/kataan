@@ -130,13 +130,21 @@ impl Interp {
         let st = self.realm.array_elements(state)?;
         let kind = st.first().and_then(|k| k.as_number()).unwrap_or(1.0) as u8;
         let cursor = st.get(1).and_then(|c| c.as_number()).unwrap_or(0.0) as usize;
-        let done = self.realm.get_property(h, GEN_DONE).is_some_and(|d| self.realm.truthy(d));
+        let done = self
+            .realm
+            .get_property(h, GEN_DONE)
+            .is_some_and(|d| self.realm.truthy(d));
         let is_set = self.realm.collection_is_set(coll) == Some(true);
         let mut out = Vec::new();
         if done {
             return Some((out, kind == 2));
         }
-        for (k, val) in self.realm.collection_entries(coll)?.into_iter().skip(cursor) {
+        for (k, val) in self
+            .realm
+            .collection_entries(coll)?
+            .into_iter()
+            .skip(cursor)
+        {
             match kind {
                 0 => out.push(k),
                 2 => {

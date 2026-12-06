@@ -1694,15 +1694,16 @@ fn net_connect_path(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox>
     let path = cx.to_string(arg(args, 0))?;
     let (id, conn) = open_conn(cx, arg(args, 1));
     let ev = conn.ev.clone();
-    let started = spawn(PLAIN_STACK, move || {
-        match std::os::unix::net::UnixStream::connect(&path) {
+    let started = spawn(
+        PLAIN_STACK,
+        move || match std::os::unix::net::UnixStream::connect(&path) {
             Ok(s) => run_conn(NetStream::Unix(s), Mode::Plain, conn),
             Err(e) => {
                 let err = NetError::io(&e, "connect").at_path(&path);
                 conn.ev.send(Box::new(Ev::Error(Box::new(err))));
             }
-        }
-    });
+        },
+    );
     if started.is_err() {
         ev.send(Box::new(Ev::Error(Box::new(NetError::plain(
             "EAGAIN",
@@ -1946,7 +1947,7 @@ fn dns_lookup(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 /// one of the networking modules).
 pub(super) fn install(cx: &mut Ctx<'_>, h: Handle) {
     type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> Result<NanBox, NanBox>;
-    let prims: [(&str, u32, Prim); 14] = [
+    let prims: [(&str, u32, Prim); 17] = [
         ("netConnect", 4, net_connect),
         ("netStart", 3, net_start),
         ("netDiscard", 1, net_discard),
@@ -1959,6 +1960,9 @@ pub(super) fn install(cx: &mut Ctx<'_>, h: Handle) {
         ("netServerClose", 1, net_server_close),
         ("tlsContext", 1, tls_context),
         ("dnsLookup", 3, dns_lookup),
+        ("dnsQuery", 6, super::dns::dns_query),
+        ("dnsSystemServers", 0, super::dns::dns_system_servers),
+        ("dnsReverseName", 1, super::dns::dns_reverse_name),
         ("netHasTls", 0, |_, _| Ok(NanBox::boolean(true))),
         // Unix-domain sockets (`listen(path)` / `connect({ path })`); Windows
         // named pipes would need OS bindings std does not expose.
