@@ -11,15 +11,20 @@
 //! - `kataan run X.ktbc` loads either kind **lazily** (proto headers verified
 //!   at load, each body decoded and verified on its first call).
 //! - With a code cache — `--cache-dir DIR` or `KATAAN_CACHE_DIR` — `kataan run
-//!   FILE` for a plain script looks its text up in a content-addressed store
-//!   (`kataan::artifact::store`) under `DIR`: a hit runs the cached bytecode
-//!   without parsing or compiling; a miss compiles, runs, and caches.
+//!   FILE` looks the text of every unit it loads up in a content-addressed
+//!   store (`kataan::artifact::cache::DirCodeCache`) under `DIR`: the entry
+//!   script, and through the module loader each ES module and CommonJS module
+//!   (TypeScript keyed by its stripped text). A hit runs the cached bytecode
+//!   without parsing or compiling; a miss compiles, runs, and caches. Entries
+//!   are relocatable and name no path, so one entry serves every runtime and
+//!   every copy of the same file.
 
-use kataan::artifact::script::{self, CompiledScript};
-use kataan::artifact::store::{ArtifactStore, DiskTrust};
-use kataan::artifact::{SharedBytes, host_tag};
+use kataan::artifact::SharedBytes;
+use kataan::artifact::cache::{CodeCache, DirCodeCache};
+use kataan::artifact::script::{self, CompiledScript, UnitKind};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 /// A script ready to run: parsed, or compiled ahead.
@@ -68,12 +73,12 @@ pub(crate) fn cache_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// The function-table length a script starts with in the CLI's runtime (what
-/// `run_script` sets up): the `base` its ids are compiled against.
-fn runtime_base() -> u32 {
-    let mut interp = kataan::nbexec::Interp::new_with_limits(kataan::limits::Limits::default());
-    let _ = kataan::host::lazy::install(&mut interp, true);
-    interp.vm_table_len()
+/// The code cache of this run (`--cache-dir` / `KATAAN_CACHE_DIR`), opened
+/// for this build of the engine; `None` without one, or when its directory
+/// cannot be created (the run then just compiles).
+pub(crate) fn open_cache() -> Option<Rc<DirCodeCache>> {
+    let dir = cache_dir()?;
+    DirCodeCache::open(&dir, build_tag()).ok().map(Rc::new)
 }
 
 /// `kataan compile FILE -o OUT [--bare] [--no-source]`.
@@ -116,8 +121,7 @@ pub(crate) fn compile_cmd(args: &[&str]) -> ExitCode {
     let artifact = if bare {
         kataan::nbvm::compile_program(&program).map(|p| kataan::bytecode::serialize(&p))
     } else {
-        let base = runtime_base();
-        script::compile(&program, base)
+        script::compile(&program, 0)
             .map(|s| script::serialize(&s, with_source.then_some(source.as_str())))
     };
     let artifact = match artifact {
@@ -205,53 +209,18 @@ fn build_tag() -> u64 {
     tag
 }
 
-/// A second, independent fingerprint of the source (length and a
-/// multiply-rotate hash over 8-byte words), stored in the entry and checked on
-/// a hit: a content-key collision then misses instead of running another
-/// script's code.
-fn fingerprint(source: &[u8]) -> [u8; 16] {
-    let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
-    let (words, rest) = source.as_chunks::<8>();
-    for w in words {
-        h = (h ^ u64::from_le_bytes(*w))
-            .wrapping_mul(0xff51_afd7_ed55_8ccd)
-            .rotate_left(29);
-    }
-    for &b in rest {
-        h = (h ^ u64::from(b)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    }
-    let mut out = [0u8; 16];
-    out[..8].copy_from_slice(&(source.len() as u64).to_le_bytes());
-    out[8..].copy_from_slice(&h.to_le_bytes());
-    out
-}
-
-/// The script `source` (from the file `origin`) for the runtime `interp`,
-/// through the code cache in `dir`: the cached compile when there is a usable
-/// one, else a fresh compile, cached for the next run. A broken or stale
-/// entry (another build, another table base, a corrupt file) is replaced. A
-/// cache that cannot be opened or written only costs the caching.
+/// The script `source` (from the file `origin`) through the code cache
+/// `cache`: the cached compile when there is a usable one, else a fresh
+/// compile, cached for the next run. A broken or stale entry (another build,
+/// a corrupt file) is replaced. A cache that cannot be written only costs the
+/// caching.
 pub(crate) fn cached_script(
-    dir: &std::path::Path,
+    cache: &DirCodeCache,
     source: &str,
     origin: &str,
-    interp: &kataan::nbexec::Interp,
 ) -> Result<Prepared, ExitCode> {
-    let base = interp.vm_table_len();
-    let key = kataan::artifact::store::content_key(source.as_bytes()) ^ build_tag();
-    let fp = fingerprint(source.as_bytes());
-    let mut store = ArtifactStore::open_dir(dir, DiskTrust::Checksum).ok();
-    if let Some(bytes) = store.as_mut().and_then(|s| s.get(key, host_tag()))
-        && bytes.get(..16) == Some(&fp[..])
-    {
-        // The entry is `fingerprint ++ script artifact`; its bodies are
-        // decoded (and verified) lazily from the shared buffer.
-        if let Ok(s) = script::deserialize_at(&bytes, 16, Some(source))
-            && s.base == base
-        {
-            trace("hit");
-            return Ok(Prepared::Compiled(s));
-        }
+    if let Some(s) = cache.get(UnitKind::Script, source) {
+        return Ok(Prepared::Compiled(s));
     }
     let program = match kataan::parser::Parser::parse_program(source) {
         Ok(p) => p,
@@ -260,26 +229,14 @@ pub(crate) fn cached_script(
             return Err(ExitCode::FAILURE);
         }
     };
-    match script::compile(&program, base) {
+    match script::compile(&program, 0) {
         Ok(s) => {
-            if let Some(store) = store.as_mut() {
-                let mut entry = fp.to_vec();
-                entry.extend_from_slice(&script::serialize(&s, None));
-                store.insert(key, host_tag(), &entry);
-            }
-            trace("miss");
+            cache.put(UnitKind::Script, source, &s);
             // Run what was cached, so a hit and a miss run the same code.
             Ok(Prepared::Compiled(s))
         }
-        // Not cacheable (a module, a refused construct): the ordinary path
-        // reports it as `kataan run` always has.
+        // Not cacheable (a refused construct): the ordinary path reports it
+        // as `kataan run` always has.
         Err(_) => Ok(Prepared::Program(Box::leak(Box::new(program)))),
-    }
-}
-
-/// `KATAAN_CACHE_TRACE=1`: report each code-cache lookup on stderr.
-fn trace(what: &str) {
-    if std::env::var_os("KATAAN_CACHE_TRACE").is_some_and(|v| v == "1") {
-        eprintln!("kataan: code cache {what}");
     }
 }

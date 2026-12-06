@@ -1,13 +1,17 @@
-//! The **hosted script artifact** (`KTSC`): a Script compiled for the hosted
-//! VM tier, runnable inside an interpreter without its AST — what `kataan
-//! compile` writes and `kataan run x.ktbc` / the CLI's code cache
-//! (`--cache-dir`) load.
+//! The **compiled unit artifact** (`KTSC`): a Script, a Module body or a
+//! `Function` body (a CommonJS module's wrapper) compiled for the hosted VM
+//! tier, runnable inside an interpreter without its AST — what `kataan
+//! compile` writes, `kataan run x.ktbc` loads, and the code cache
+//! (`--cache-dir`, [`CodeCache`]) keeps for scripts, ES modules and CommonJS
+//! modules.
 //!
 //! A hosted script needs, besides its function table, the declaration lists
 //! of its `GlobalDeclarationInstantiation` (the interpreter otherwise reads
-//! them from the AST): [`ScriptDecls`]. This artifact carries both, so a
-//! loaded script runs the full language on the hosted tier — exactly the code
-//! `Interp::run` would have compiled — rather than the bare tier's subset.
+//! them from the AST): [`ScriptDecls`]. A module needs its static import /
+//! export records and binding names, which the module loader serializes
+//! itself into the unit's [`extra`](CompiledUnit::extra) bytes. This artifact
+//! carries them next to the code, so a loaded unit runs exactly the code the
+//! interpreter would have compiled.
 //!
 //! # Layout
 //!
@@ -19,10 +23,14 @@
 //! The metadata payload (integers in the envelope's byte order):
 //!
 //! ```text
-//! u32 base           function-table length the ids were compiled against
-//! u32 main           the top-level body's id, relative to `base`
-//! decls              u8 strict; lexical, vars, check_fns, fns (string lists);
-//!                    u32 n + n × (string, u32 start, u32 end) block functions
+//! u8  kind           0 Script, 1 Module, 2 Function (see UnitKind)
+//! u32 main           the unit's entry function (relative id)
+//! u32 aux            Module: the init function (relative id);
+//!                    Function: bit 0 strict, bits 1.. the `length`
+//! decls              Script only: u8 strict; lexical, vars, check_fns, fns
+//!                    (string lists); u32 n + n × (string, u32 start,
+//!                    u32 end) block functions
+//! bytes extra        u32 length + bytes, the loader's own (Module records)
 //! u32 n              then n × (u8 bits [, u32 start, u32 end]) per function:
 //!                    bit 0 `legacy`, bit 1 has a source span
 //! string source      only with FLAG_SOURCE: the program text
@@ -34,10 +42,16 @@
 //! now, each body decoded and verified on its first call — and no byte is
 //! hashed twice.
 //!
-//! Function ids are absolute table indices, so a script runs only in an
-//! interpreter whose table holds exactly `base` functions when it starts
-//! (`Interp::run_compiled` checks; a fresh runtime's is the length the script
-//! was compiled against in a fresh runtime of the same build).
+//! # Relocatable
+//!
+//! The table holds the unit's functions only, with **relative** ids (the
+//! unit's first function is id 0), template sites in their in-unit form, a
+//! module's index 0 and a `Function` body's `import()` referrer unset — and
+//! no script origin (path), so an artifact does not depend on where, or
+//! under which path, it was compiled. [`CompiledUnit::relocate`] moves the
+//! code to where it joins a runtime's function table
+//! ([`crate::nbvm::body::Reloc`]; a lazily loaded body is relocated as it is
+//! decoded), whatever that table held before.
 //!
 //! `Function.prototype.toString` needs the program text: an artifact either
 //! embeds it ([`FLAG_SOURCE`]) or the loader passes it (a code cache keyed by
@@ -45,32 +59,79 @@
 
 use super::{ByteOrder, SharedBytes};
 use crate::nbexec::ScriptDecls;
-use crate::nbvm::{CompileError, FnProto, FnSource};
+use crate::nbvm::body::{ModuleMap, Reloc};
+use crate::nbvm::{CompileError, FnProto, FnSource, Op};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub use super::cache::CodeCache;
+
 /// The artifact's magic.
 pub const MAGIC: &[u8; 4] = b"KTSC";
-/// Format version.
-const VERSION: u16 = 1;
+/// Format version (2: relocatable units of every kind).
+const VERSION: u16 = 2;
 /// Envelope flag: the metadata ends with the program text.
 pub const FLAG_SOURCE: u32 = 1;
 
-/// A Script compiled for the hosted tier (see the module docs).
-#[derive(Clone, Debug)]
-pub struct CompiledScript {
-    /// The function-table length its ids were compiled against.
-    pub base: u32,
-    /// The top-level body's id, relative to `base`.
-    pub main: u32,
-    /// The script's functions (ids `base..`).
-    pub protos: Vec<FnProto>,
-    /// Its global declaration lists.
-    pub decls: ScriptDecls,
+/// What a compiled unit is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitKind {
+    /// A Script (`Interp::run_compiled`).
+    Script,
+    /// An ES module body (the module loader).
+    Module,
+    /// A `Function` body built from source — a CommonJS module's wrapper.
+    /// Its last function is the code that creates the closure: it runs once
+    /// and joins no table.
+    Function,
 }
 
-/// Why a script artifact did not load.
+impl UnitKind {
+    fn tag(self) -> u8 {
+        match self {
+            UnitKind::Script => 0,
+            UnitKind::Module => 1,
+            UnitKind::Function => 2,
+        }
+    }
+
+    fn from_tag(t: u8) -> Option<Self> {
+        Some(match t {
+            0 => UnitKind::Script,
+            1 => UnitKind::Module,
+            2 => UnitKind::Function,
+            _ => return None,
+        })
+    }
+}
+
+/// A unit compiled for the hosted tier (see the module docs).
+#[derive(Clone, Debug)]
+pub struct CompiledUnit {
+    /// What it is.
+    pub kind: UnitKind,
+    /// The function id its first function has in its code as it stands: the
+    /// table length it was compiled against, `0` once loaded from an artifact
+    /// (see [`relocate`](Self::relocate)).
+    pub base: u32,
+    /// The entry function's id, relative to `base`.
+    pub main: u32,
+    /// Kind-specific: a Module's init function (relative); a Function's
+    /// strictness (bit 0) and `length` (bits 1..).
+    pub aux: u32,
+    /// The unit's functions (ids `base..`).
+    pub protos: Vec<FnProto>,
+    /// A Script's global declaration lists (empty for other kinds).
+    pub decls: ScriptDecls,
+    /// The loader's own metadata (a Module's static records).
+    pub extra: Vec<u8>,
+}
+
+/// The pre-v2 name of a compiled unit.
+pub type CompiledScript = CompiledUnit;
+
+/// Why a unit artifact did not load.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScriptError {
     /// The metadata envelope (magic, version, flags, length, checksum).
@@ -81,20 +142,56 @@ pub enum ScriptError {
     Bytecode(crate::bytecode::DecodeError),
 }
 
-/// Whether `bytes` starts like a hosted script artifact.
+/// Whether `bytes` starts like a compiled unit artifact.
 #[must_use]
 pub fn is_script_artifact(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC)
 }
 
+/// Checks that `protos` (ids `base..`) can be stored relocatably: every
+/// function id their code names is one of theirs, and no constant is a heap
+/// handle (neither would mean anything in another runtime).
+///
+/// # Errors
+/// [`CompileError::Unsupported`] naming what cannot be stored.
+pub fn check_relocatable(protos: &[FnProto], base: u32) -> Result<(), CompileError> {
+    let end = u64::from(base) + protos.len() as u64;
+    let own = |f: u32| u64::from(f) >= u64::from(base) && u64::from(f) < end;
+    for p in protos {
+        for op in p.ops.iter() {
+            match op {
+                Op::Call { func, .. }
+                | Op::LoadFunc { func, .. }
+                | Op::MakeClosure { func, .. }
+                | Op::TailCall { func, .. }
+                | Op::CallCtor { ctor: func, .. }
+                    if !own(*func) =>
+                {
+                    return Err(CompileError::Unsupported(
+                        "a function outside the unit in a compiled artifact",
+                    ));
+                }
+                Op::LoadConst { value, .. }
+                    if matches!(value.unpack(), crate::nanbox::Unpacked::Handle(_)) =>
+                {
+                    return Err(CompileError::Unsupported(
+                        "heap constant in a compiled artifact",
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compiles the parsed Script `program` for the hosted tier, its ids from
-/// `base` on (the length of the function table of the interpreter it will
-/// run in).
+/// `base` on (any table position: the unit relocates when it runs).
 ///
 /// # Errors
 /// [`CompileError`] for a program the compiler refuses — a Module (it has
 /// `import` / `export`), or a construct the VM does not handle.
-pub fn compile(program: &crate::ast::Program, base: u32) -> Result<CompiledScript, CompileError> {
+pub fn compile(program: &crate::ast::Program, base: u32) -> Result<CompiledUnit, CompileError> {
     if program.source_type == crate::ast::SourceType::Module {
         return Err(CompileError::Unsupported(
             "module code in a script artifact",
@@ -103,25 +200,35 @@ pub fn compile(program: &crate::ast::Program, base: u32) -> Result<CompiledScrip
     let mut tail = crate::nbvm::ProtoVec::after(base as usize);
     let main = crate::nbvm::compile_program_tail(program, true, &mut tail)?;
     let protos = tail.into_tail();
-    // A heap handle never appears as a compile-time constant; refuse rather
-    // than persist one if it ever did.
-    let handle_const = protos.iter().any(|p| {
-        p.ops.iter().any(|op| {
-            matches!(op, crate::nbvm::Op::LoadConst { value, .. }
-                if matches!(value.unpack(), crate::nanbox::Unpacked::Handle(_)))
-        })
-    });
-    if handle_const {
-        return Err(CompileError::Unsupported(
-            "heap constant in a script artifact",
-        ));
-    }
-    Ok(CompiledScript {
+    check_relocatable(&protos, base)?;
+    Ok(CompiledUnit {
+        kind: UnitKind::Script,
         base,
         main: main - base,
+        aux: 0,
         protos,
         decls: ScriptDecls::of(program),
+        extra: Vec::new(),
     })
+}
+
+impl CompiledUnit {
+    /// Moves the unit's code so its first function takes id `to`, remapping
+    /// a module index or `import()` referrer per `module` (see
+    /// [`Reloc`]); lazily loaded bodies are relocated as they are decoded.
+    pub fn relocate(&mut self, to: u32, module: Option<ModuleMap>) {
+        let r = Reloc {
+            from: self.base,
+            to,
+            module,
+        };
+        if !r.is_identity() {
+            for p in &mut self.protos {
+                p.ops.relocate(r);
+            }
+        }
+        self.base = to;
+    }
 }
 
 struct W {
@@ -137,9 +244,12 @@ impl W {
         let b = self.order.u32_bytes(v);
         self.buf.extend_from_slice(&b);
     }
+    fn bytes(&mut self, b: &[u8]) {
+        self.u32(b.len() as u32);
+        self.buf.extend_from_slice(b);
+    }
     fn str(&mut self, s: &str) {
-        self.u32(s.len() as u32);
-        self.buf.extend_from_slice(s.as_bytes());
+        self.bytes(s.as_bytes());
     }
     fn strs(&mut self, v: &[String]) {
         self.u32(v.len() as u32);
@@ -172,9 +282,12 @@ impl<'a> R<'a> {
         let b = self.take(4)?;
         Ok(self.order.read_u32([b[0], b[1], b[2], b[3]]))
     }
-    fn str(&mut self) -> Result<String, ScriptError> {
+    fn bytes(&mut self) -> Result<&'a [u8], ScriptError> {
         let n = self.u32()? as usize;
-        let b = self.take(n)?;
+        self.take(n)
+    }
+    fn str(&mut self) -> Result<String, ScriptError> {
+        let b = self.bytes()?;
         String::from_utf8(b.to_vec()).map_err(|_| ScriptError::Malformed)
     }
     /// A count of items each at least `min` bytes long, bounded by the input.
@@ -191,31 +304,38 @@ impl<'a> R<'a> {
     }
 }
 
-/// Serializes `script` in this host's byte order, embedding the program text
-/// `source` when given (see the module docs).
+/// Serializes `unit` in this host's byte order, embedding the program text
+/// `source` when given (see the module docs). The function table is written
+/// relativized (the unit's first function id 0) and without script origins;
+/// a unit whose code names functions outside it (see [`check_relocatable`])
+/// must not be serialized — every producer here checks.
 #[must_use]
-pub fn serialize(script: &CompiledScript, source: Option<&str>) -> Vec<u8> {
+pub fn serialize(unit: &CompiledUnit, source: Option<&str>) -> Vec<u8> {
     let order = ByteOrder::native();
     let mut w = W {
         buf: Vec::new(),
         order,
     };
-    w.u32(script.base);
-    w.u32(script.main);
-    let d = &script.decls;
-    w.u8(u8::from(d.strict));
-    w.strs(&d.lexical);
-    w.strs(&d.vars);
-    w.strs(&d.check_fns);
-    w.strs(&d.fns);
-    w.u32(d.block_fns.len() as u32);
-    for (name, start, end) in &d.block_fns {
-        w.str(name);
-        w.u32(*start);
-        w.u32(*end);
+    w.u8(unit.kind.tag());
+    w.u32(unit.main);
+    w.u32(unit.aux);
+    if unit.kind == UnitKind::Script {
+        let d = &unit.decls;
+        w.u8(u8::from(d.strict));
+        w.strs(&d.lexical);
+        w.strs(&d.vars);
+        w.strs(&d.check_fns);
+        w.strs(&d.fns);
+        w.u32(d.block_fns.len() as u32);
+        for (name, start, end) in &d.block_fns {
+            w.str(name);
+            w.u32(*start);
+            w.u32(*end);
+        }
     }
-    w.u32(script.protos.len() as u32);
-    for p in &script.protos {
+    w.bytes(&unit.extra);
+    w.u32(unit.protos.len() as u32);
+    for p in &unit.protos {
         let span = p.source.as_ref().map(FnSource::span);
         w.u8(u8::from(p.legacy) | if span.is_some() { 2 } else { 0 });
         if let Some((start, end)) = span {
@@ -230,21 +350,31 @@ pub fn serialize(script: &CompiledScript, source: Option<&str>) -> Vec<u8> {
         0
     };
     let mut out = super::seal(MAGIC, order, VERSION, flags, &w.buf);
-    // Function ids are absolute table indices: `base` empty placeholders
-    // ahead of the script's functions keep every id inside the `KTBC`
-    // table, as its verifier requires.
-    let mut table: Vec<FnProto> = (0..script.base)
-        .map(|_| crate::nbvm::placeholder_proto())
+    let to_zero = Reloc {
+        from: unit.base,
+        to: 0,
+        module: None,
+    };
+    let table: Vec<FnProto> = unit
+        .protos
+        .iter()
+        .map(|p| {
+            let mut p = p.clone();
+            p.ops.relocate(to_zero);
+            // The running path is stamped when the unit is installed.
+            p.origin = None;
+            p
+        })
         .collect();
-    table.extend(script.protos.iter().cloned());
     out.extend_from_slice(&crate::bytecode::serialize_in(&table, order));
     out
 }
 
-/// Loads a script artifact: the metadata now, the function table lazily
+/// Loads a unit artifact: the metadata now, the function table lazily
 /// (headers verified now, each body decoded and verified on first use).
 /// Each function's source text comes from the embedded program text, else
 /// from `source` (the text the artifact was compiled from), else is left out.
+/// The unit comes back relative (`base` 0).
 ///
 /// # Errors
 /// [`ScriptError`] for a bad envelope, malformed metadata, or a function
@@ -252,13 +382,13 @@ pub fn serialize(script: &CompiledScript, source: Option<&str>) -> Vec<u8> {
 pub fn deserialize(
     shared: &SharedBytes,
     source: Option<&str>,
-) -> Result<CompiledScript, ScriptError> {
+) -> Result<CompiledUnit, ScriptError> {
     deserialize_at(shared, 0, source)
 }
 
-/// [`deserialize`] of the script artifact filling `shared` from offset `at`
-/// on (one stored behind a header of the caller's, as in a code-cache
-/// entry): the lazy bodies read `shared` in place, with no copy.
+/// [`deserialize`] of the unit artifact filling `shared` from offset `at` on
+/// (one stored behind a header of the caller's, as in a code-cache entry):
+/// the lazy bodies read `shared` in place, with no copy.
 ///
 /// # Errors
 /// As [`deserialize`].
@@ -266,7 +396,7 @@ pub fn deserialize_at(
     shared: &SharedBytes,
     at: usize,
     source: Option<&str>,
-) -> Result<CompiledScript, ScriptError> {
+) -> Result<CompiledUnit, ScriptError> {
     let bytes: &[u8] = shared.get(at..).ok_or(ScriptError::Malformed)?;
     if bytes.len() < super::HEADER_LEN {
         return Err(ScriptError::Envelope(super::EnvelopeError::Truncated));
@@ -290,22 +420,36 @@ pub fn deserialize_at(
         pos: 0,
         order: h.order,
     };
-    let base = r.u32()?;
+    let kind = UnitKind::from_tag(r.u8()?).ok_or(ScriptError::Malformed)?;
     let main = r.u32()?;
-    let strict = match r.u8()? {
-        0 => false,
-        1 => true,
-        _ => return Err(ScriptError::Malformed),
+    let aux = r.u32()?;
+    let decls = if kind == UnitKind::Script {
+        let strict = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(ScriptError::Malformed),
+        };
+        let lexical = r.strs()?;
+        let vars = r.strs()?;
+        let check_fns = r.strs()?;
+        let fns = r.strs()?;
+        let n = r.count(12)?;
+        let mut block_fns = Vec::with_capacity(n);
+        for _ in 0..n {
+            block_fns.push((r.str()?, r.u32()?, r.u32()?));
+        }
+        ScriptDecls {
+            strict,
+            lexical,
+            vars,
+            check_fns,
+            fns,
+            block_fns,
+        }
+    } else {
+        ScriptDecls::default()
     };
-    let lexical = r.strs()?;
-    let vars = r.strs()?;
-    let check_fns = r.strs()?;
-    let fns = r.strs()?;
-    let n = r.count(12)?;
-    let mut block_fns = Vec::with_capacity(n);
-    for _ in 0..n {
-        block_fns.push((r.str()?, r.u32()?, r.u32()?));
-    }
+    let extra = r.bytes()?.to_vec();
     let n = r.count(1)?;
     let mut meta_fns = Vec::with_capacity(n);
     for _ in 0..n {
@@ -328,17 +472,15 @@ pub fn deserialize_at(
     if r.pos != meta.len() {
         return Err(ScriptError::Malformed);
     }
-    let mut protos = crate::bytecode::deserialize_lazy_at(shared.clone(), at + split)
-        .map_err(ScriptError::Bytecode)?;
-    // The table starts with `base` placeholders standing for the runtime's
-    // own functions (see `serialize`), dropped here: the script's functions
-    // join the runtime's table right after its first `base`.
-    if protos.len() != (base as usize).saturating_add(meta_fns.len())
-        || main as usize >= meta_fns.len()
-    {
+    let in_range = |i: u32| (i as usize) < meta_fns.len();
+    if !in_range(main) || (kind == UnitKind::Module && !in_range(aux)) {
         return Err(ScriptError::Malformed);
     }
-    protos.drain(..base as usize);
+    let mut protos = crate::bytecode::deserialize_lazy_at(shared.clone(), at + split)
+        .map_err(ScriptError::Bytecode)?;
+    if protos.len() != meta_fns.len() {
+        return Err(ScriptError::Malformed);
+    }
     let text: Option<Rc<str>> = embedded.as_deref().or(source).map(Rc::from);
     for (p, (legacy, span)) in protos.iter_mut().zip(meta_fns) {
         p.legacy = legacy;
@@ -346,18 +488,14 @@ pub fn deserialize_at(
             p.source = FnSource::new(Rc::clone(text), start, end);
         }
     }
-    Ok(CompiledScript {
-        base,
+    Ok(CompiledUnit {
+        kind,
+        base: 0,
         main,
+        aux,
         protos,
-        decls: ScriptDecls {
-            strict,
-            lexical,
-            vars,
-            check_fns,
-            fns,
-            block_fns,
-        },
+        decls,
+        extra,
     })
 }
 
@@ -365,8 +503,8 @@ pub fn deserialize_at(
 /// artifact path: parsed, compiled for the hosted tier, serialized, loaded
 /// back lazily and run with `Interp::run_compiled` — so a conformance suite
 /// run through it checks that a script runs from its artifact exactly as
-/// from source. Each script is compiled just before it runs (its ids follow
-/// whatever the scripts before it added to the table), not all up front.
+/// from source. Each script compiles relative (at id 0) and is relocated to
+/// wherever the table stands when it runs, as a cached artifact would be.
 ///
 /// # Errors
 /// [`Thrown`](crate::nbexec::Thrown) for the first script that fails to
@@ -391,8 +529,7 @@ pub fn execute_scripts_typed(
     let mut interp = crate::nbexec::Interp::new_with_limits(limits);
     let mut completion = String::new();
     for (program, source) in programs.iter().zip(sources) {
-        let script = compile(program, interp.vm_table_len())
-            .map_err(|e| crate::nbvm::compile_refused(&e))?;
+        let script = compile(program, 0).map_err(|e| crate::nbvm::compile_refused(&e))?;
         let bytes = SharedBytes::from(serialize(&script, None));
         let script = deserialize(&bytes, Some(source)).map_err(|e| {
             crate::nbvm::internal_error(&alloc::format!("script artifact failed to load: {e:?}"))
@@ -421,9 +558,9 @@ pub fn execute_scripts_typed(
 mod tests {
     use super::*;
 
-    fn compiled(src: &str) -> CompiledScript {
+    fn compiled(src: &str, base: u32) -> CompiledUnit {
         let p = crate::parser::Parser::parse_program(src).expect("parse");
-        compile(&p, 0).expect("compile")
+        compile(&p, base).expect("compile")
     }
 
     #[test]
@@ -431,7 +568,7 @@ mod tests {
         for f in ["semantics", "elements", "contexts"] {
             let path = alloc::format!("{}/testdata/decorators/{f}.js", env!("CARGO_MANIFEST_DIR"));
             let src = std::fs::read_to_string(path).unwrap();
-            let s = compiled(&src);
+            let s = compiled(&src, 0);
             let bytes = crate::bytecode::serialize(&s.protos);
             let back = crate::bytecode::deserialize(&bytes).expect("decode");
             if let Err(e) = crate::bytecode::verify(&back) {
@@ -446,6 +583,56 @@ mod tests {
                     "{f}: function {i}"
                 );
             }
+        }
+    }
+
+    /// A unit compiled at one table position, stored, and loaded at another
+    /// runs the same code as one compiled there: function ids and template
+    /// sites relocate (lazily, as each body decodes), and the bytes do not
+    /// depend on the position it was compiled at.
+    #[test]
+    fn units_relocate() {
+        let src = "function f(x) { return g(x) + 1 } function g(y) { return t`a${y}b` }
+                   function t(s) { return s } class C { m() { return f(2) } } new C().m()";
+        let at7 = compiled(src, 7);
+        let at40 = compiled(src, 40);
+        let a = serialize(&at7, None);
+        let b = serialize(&at40, None);
+        assert_eq!(a, b, "the artifact is position independent");
+        let mut lazy = deserialize(&SharedBytes::from(a), None).expect("load");
+        lazy.relocate(40, None);
+        assert!(lazy.protos.iter().all(|p| !p.ops.is_loaded()));
+        for (i, (x, y)) in lazy.protos.iter().zip(&at40.protos).enumerate() {
+            assert_eq!(
+                alloc::format!("{:?}", *x.ops),
+                alloc::format!("{:?}", *y.ops),
+                "function {i}"
+            );
+        }
+        // A loaded unit runs in a runtime whatever its table held before
+        // (here: another script's functions), template identity included.
+        let mut interp = crate::nbexec::Interp::new();
+        let pre = crate::parser::Parser::parse_program(
+            "function p1() { return 1 } function p2() { return p1() + 1 } var pre = p2();",
+        )
+        .expect("parse");
+        interp.run(&pre).expect("pre");
+        let art = SharedBytes::from(serialize(&at7, None));
+        let unit = deserialize(&art, Some(src)).expect("load");
+        let v = interp.run_compiled(unit).expect("run");
+        assert_eq!(interp.display(v), "a,b1");
+        let check =
+            crate::parser::Parser::parse_program("g(1) === g(2) && pre === 2").expect("parse");
+        let v = interp.run(&check).expect("check");
+        assert_eq!(interp.display(v), "true");
+        // Relocating a decoded unit rewrites it in place.
+        let mut eager = at7.clone();
+        eager.relocate(40, None);
+        for (x, y) in eager.protos.iter().zip(&at40.protos) {
+            assert_eq!(
+                alloc::format!("{:?}", *x.ops),
+                alloc::format!("{:?}", *y.ops)
+            );
         }
     }
 }

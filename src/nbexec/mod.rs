@@ -1051,12 +1051,20 @@ impl<'c> Ctx<'c> {
         body: &str,
         referrer: &str,
     ) -> Result<NanBox, NanBox> {
+        let index = self.interp.register_import_referrer(referrer);
+        // Through the code cache, when there is one (`unit_cache`).
+        if let Some(cache) = self.interp.modules.code_cache.clone()
+            && let Some(r) = self
+                .interp
+                .cached_dynamic_function(&*cache, params, body, index)
+        {
+            return r.map_err(|e| self.interp.exec_error_value(e));
+        }
         let mut args = Vec::with_capacity(params.len() + 1);
         for p in params {
             args.push(self.interp.new_str(p));
         }
         args.push(self.interp.new_str(body));
-        let index = self.interp.register_import_referrer(referrer);
         let saved = self.interp.dyn_import_referrer.replace(index);
         let r =
             self.interp
@@ -3221,6 +3229,8 @@ mod temporal_plaintime;
 mod temporal_plainyearmonth;
 mod temporal_zoneddatetime;
 mod typed_array;
+#[cfg(all(feature = "module", feature = "std"))]
+mod unit_cache;
 mod vm_env;
 mod wasm;
 
@@ -6369,9 +6379,8 @@ impl Interp {
         }));
     }
 
-    /// The length of this interpreter's function table: the `base` a script
-    /// compiled for it ([`crate::artifact::script::compile`]) takes its ids
-    /// from.
+    /// The length of this interpreter's function table: where the next unit
+    /// compiled or loaded into it ([`crate::artifact::script`]) starts.
     #[must_use]
     pub fn vm_table_len(&self) -> u32 {
         self.vm_newest_table().map_or(0, |t| t.len() as u32)
@@ -6380,21 +6389,23 @@ impl Interp {
     /// Runs a Script compiled for the hosted tier
     /// ([`crate::artifact::script`]) — what [`run`](Self::run) does for a
     /// parsed program, with the compile already done: the script's functions
-    /// join the function table, its global declarations are instantiated from
-    /// its declaration lists, and its body runs.
+    /// are relocated to the end of the function table and join it, its global
+    /// declarations are instantiated from its declaration lists, and its body
+    /// runs. A compiled unit loads whatever the table held before.
     ///
     /// # Errors
-    /// A `TypeError` when the script was compiled against another table
-    /// length (see [`vm_table_len`](Self::vm_table_len)); else what the
-    /// script throws, as [`run`](Self::run).
+    /// A `TypeError` for a unit that is not a Script; else what the script
+    /// throws, as [`run`](Self::run).
     pub fn run_compiled(
         &mut self,
         script: crate::artifact::script::CompiledScript,
     ) -> Result<NanBox, ExecError> {
-        let old = self.vm_newest_table().unwrap_or_default();
-        if old.len() != script.base as usize {
-            return Err(self.type_error("compiled script: function table length mismatch"));
+        if script.kind != crate::artifact::script::UnitKind::Script {
+            return Err(self.type_error("compiled unit: not a script"));
         }
+        let old = self.vm_newest_table().unwrap_or_default();
+        let mut script = script;
+        script.relocate(old.len() as u32, None);
         let main = script.base + script.main;
         let mut protos = script.protos;
         // As `run`: the named script's location goes on its functions — those

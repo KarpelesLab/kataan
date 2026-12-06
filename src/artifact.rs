@@ -34,6 +34,7 @@
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
+pub mod cache;
 #[cfg(all(feature = "std", target_os = "linux", target_arch = "x86_64"))]
 pub mod mmap;
 pub mod script;

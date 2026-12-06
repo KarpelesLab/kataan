@@ -297,3 +297,254 @@ fn cached_scripts_name_their_path_in_stack_traces() {
         assert!(!r.stdout.contains("<anonymous>"), "{}", r.stdout);
     }
 }
+
+/// How many module and CommonJS units a traced run reported as `what`
+/// (`hit` / `miss`): the bundled `node:` modules, also cached (as scripts),
+/// are left out.
+fn units(trace: &str, what: &str) -> usize {
+    ["Module", "Function"]
+        .iter()
+        .map(|k| trace.matches(&format!("code cache {what} ({k})")).count())
+        .sum()
+}
+
+/// Runs `args` (a `kataan run` invocation) uncached, then twice through the
+/// code cache `cache`: every run prints the same, the first misses (and
+/// files) `want_miss` module units and the second hits them all.
+fn cached_twice(args: &[&str], cache: &Path, want_miss: usize) -> String {
+    let plain = kataan(args, &[]);
+    assert!(plain.ok, "{}", plain.stderr);
+    let envs = [("KATAAN_CACHE_TRACE", "1"), ("KATAAN_CACHE_DIR", s(cache))];
+    let run = |what: &str| {
+        let r = Command::new(env!("CARGO_BIN_EXE_kataan"))
+            .args(args)
+            .envs(envs)
+            .output()
+            .expect("spawn kataan");
+        let stdout = String::from_utf8_lossy(&r.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&r.stderr).into_owned();
+        assert!(r.status.success(), "{what}: {stderr}");
+        assert_eq!(stdout, plain.stdout, "{what}: {stderr}");
+        stderr
+    };
+    let first = run("first");
+    assert_eq!(units(&first, "miss"), want_miss, "{first}");
+    let second = run("second");
+    assert_eq!(second.matches("code cache miss").count(), 0, "{second}");
+    // (Units an earlier run cached hit in both.)
+    assert_eq!(
+        units(&second, "hit"),
+        units(&first, "hit") + want_miss,
+        "{second}"
+    );
+    plain.stdout
+}
+
+/// ES modules and CommonJS modules go through the code cache too: each
+/// module's compiled form is filed by its text, and a cached run prints what
+/// the source run prints — imports and re-exports, live bindings, top-level
+/// `await`, `import.meta`, dynamic `import()` from either kind, tagged
+/// templates, `toString`, `require`, `__filename`, a script given arguments
+/// (which runs as CommonJS), TypeScript (by its stripped text).
+#[test]
+fn modules_and_commonjs_go_through_the_cache() {
+    let dir = scratch("modules");
+    let cache = dir.join("cache");
+    let w = |name: &str, text: &str| std::fs::write(dir.join(name), text).expect("write");
+    w(
+        "lib.mjs",
+        "export let count = 0;\nexport function bump() { count++; return count; }\n\
+         export default class Box { constructor(v) { this.v = v; } get twice() { return this.v * 2; } }\n\
+         export const tag = (s, ...v) => s;\n\
+         export const site = () => tag`a${1}b`;\n\
+         export const where = import.meta.url.split('/').pop();\n",
+    );
+    w(
+        "re.mjs",
+        "export * from './lib.mjs';\nexport { default as Box2 } from './lib.mjs';\n",
+    );
+    w("dyn.mjs", "export const late = 'dynamic';\n");
+    w(
+        "main.mjs",
+        "import Box, { bump, count, site, where } from './lib.mjs';\nimport * as re from './re.mjs';\n\
+         const before = count; bump(); bump();\n\
+         console.log(before, count, re.count, new Box(21).twice, new re.Box2(1).twice, where);\n\
+         console.log(site() === site(), site().raw.join('|'), bump.toString());\n\
+         const d = await import('./dyn.mjs');\nconsole.log(d.late);\n",
+    );
+    let main = dir.join("main.mjs");
+    let out = cached_twice(&["run", s(&main)], &cache, 4);
+    assert_eq!(
+        out,
+        "0 2 2 42 2 lib.mjs\ntrue a|b function bump() { count++; return count; }\ndynamic\n"
+    );
+
+    w(
+        "b.cjs",
+        "const path = require('path');\nexports.name = path.basename(__filename);\n\
+         exports.hello = function hello(x) { return `hi ${x}`; };\n\
+         exports.load = () => import('./dyn.mjs');\n",
+    );
+    w(
+        "main.cjs",
+        "const b = require('./b.cjs');\nconsole.log(b.name, b.hello('there'), b.hello.toString().length);\n\
+         b.load().then(m => console.log(m.late, process.argv.slice(2).join(',')));\n",
+    );
+    let main = dir.join("main.cjs");
+    // Two CommonJS bodies (the module `import()` loads was cached above).
+    let out = cached_twice(&["run", s(&main), "x", "y"], &cache, 2);
+    assert_eq!(out, "b.cjs hi there 39\ndynamic x,y\n");
+
+    // A plain script given arguments runs as CommonJS: cached as such.
+    w("plain.js", "console.log('plain', process.argv.length);\n");
+    let plain = dir.join("plain.js");
+    let out = cached_twice(&["run", s(&plain), "arg"], &cache, 1);
+    assert_eq!(out, "plain 3\n");
+
+    // TypeScript is cached by its stripped text.
+    w(
+        "t.ts",
+        "interface P { x: number }\nconst p: P = { x: 4 };\nconsole.log((p.x as number) * 2);\n",
+    );
+    let ts = dir.join("t.ts");
+    let out = cached_twice(&["run", s(&ts)], &cache, 1);
+    assert_eq!(out, "8\n");
+}
+
+/// A cached unit is relocatable: the same module text loads into a run that
+/// compiled other code first (another table position, another module index),
+/// and two modules with the same text — one cache entry — are still two
+/// modules, with their own template objects and bindings.
+#[test]
+fn cached_modules_load_anywhere() {
+    let dir = scratch("relocate");
+    let cache = dir.join("cache");
+    let w = |name: &str, text: &str| std::fs::write(dir.join(name), text).expect("write");
+    let shared = "export const t = () => ((s) => s)`same`;\nlet n = 0;\n\
+                  export function inc() { return ++n; }\n\
+                  export class K { m() { return 'k' + n; } }\n";
+    w("s1.mjs", shared);
+    w("s2.mjs", shared);
+    w(
+        "first.mjs",
+        "import { t, inc, K } from './s1.mjs';\ninc();\nconsole.log(t() === t(), new K().m());\n",
+    );
+    w(
+        "pad.mjs",
+        "export function a() { return 1; }\nexport function b() { return a() + 1; }\n\
+         export const c = class { d() { return b(); } };\n",
+    );
+    w(
+        "second.mjs",
+        "import { c } from './pad.mjs';\nimport * as x from './s1.mjs';\nimport * as y from './s2.mjs';\n\
+         x.inc(); x.inc(); y.inc();\n\
+         console.log(new c().d(), x.t() === x.t(), x.t() !== y.t(), new x.K().m(), new y.K().m());\n",
+    );
+    let trace = [("KATAAN_CACHE_TRACE", "1")];
+    let first = kataan(
+        &["run", "--cache-dir", s(&cache), s(&dir.join("first.mjs"))],
+        &trace,
+    );
+    assert_eq!(first.stdout, "true k1\n", "{}", first.stderr);
+    let want = kataan(&["run", s(&dir.join("second.mjs"))], &[]);
+    assert_eq!(want.stdout, "2 true true k2 k1\n", "{}", want.stderr);
+    for _ in 0..2 {
+        let r = kataan(
+            &["run", "--cache-dir", s(&cache), s(&dir.join("second.mjs"))],
+            &trace,
+        );
+        assert_eq!(r.stdout, want.stdout, "{}", r.stderr);
+        // s1 and s2 both load the entry `first.mjs` filed.
+        assert!(units(&r.stderr, "hit") >= 2, "{}", r.stderr);
+    }
+}
+
+/// Cached module and CommonJS frames name the file that runs now: a cache
+/// entry is keyed by content and holds no path.
+#[test]
+fn cached_modules_name_their_path_in_stack_traces() {
+    let dir = scratch("modstack");
+    let cache = dir.join("cache");
+    let cjs = "function f() {\n  return new Error('x').stack;\n}\nmodule.exports = f;\n";
+    let esm = "export function g() {\n  return new Error('y').stack;\n}\n";
+    for d in ["one", "two"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+        std::fs::write(dir.join(d).join("f.cjs"), cjs).unwrap();
+        std::fs::write(dir.join(d).join("g.mjs"), esm).unwrap();
+        std::fs::write(
+            dir.join(d).join("main.mjs"),
+            "import f from './f.cjs';\nimport { g } from './g.mjs';\nconsole.log(f());\nconsole.log(g());\n",
+        )
+        .unwrap();
+    }
+    let sep = std::path::MAIN_SEPARATOR;
+    for d in ["one", "one", "two"] {
+        let r = kataan(
+            &[
+                "run",
+                "--cache-dir",
+                s(&cache),
+                s(&dir.join(d).join("main.mjs")),
+            ],
+            &[],
+        );
+        assert!(r.ok, "{}", r.stderr);
+        assert!(
+            r.stdout.contains(&format!("{d}{sep}f.cjs:2:10)")),
+            "{d}: {}",
+            r.stdout
+        );
+        assert!(
+            r.stdout.contains(&format!("{d}/g.mjs:2:10)")),
+            "{d}: {}",
+            r.stdout
+        );
+    }
+}
+
+/// Processes running at once on one empty cache all print the right thing
+/// (entries are written by rename: a reader sees a whole entry or none), and
+/// what they filed serves a later run.
+#[test]
+fn concurrent_runs_share_a_cache() {
+    let dir = scratch("concurrent");
+    let cache = dir.join("cache");
+    for i in 0..20 {
+        let next = if i < 19 {
+            format!("require('./m{}.cjs')", i + 1)
+        } else {
+            "0".to_string()
+        };
+        std::fs::write(
+            dir.join(format!("m{i}.cjs")),
+            format!("const t = (s) => s.raw[0];\nmodule.exports = {i} + t`x`.length + {next};\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(dir.join("main.cjs"), "console.log(require('./m0.cjs'));\n").unwrap();
+    let main = dir.join("main.cjs");
+    let want = kataan(&["run", s(&main)], &[]).stdout;
+    assert_eq!(want, "210\n");
+    let kids: Vec<_> = (0..8)
+        .map(|_| {
+            Command::new(env!("CARGO_BIN_EXE_kataan"))
+                .args(["run", "--cache-dir", s(&cache), s(&main)])
+                .env_remove("KATAAN_CACHE_DIR")
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn kataan")
+        })
+        .collect();
+    for k in kids {
+        let out = k.wait_with_output().expect("wait");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+    }
+    let r = kataan(
+        &["run", "--cache-dir", s(&cache), s(&main)],
+        &[("KATAAN_CACHE_TRACE", "1")],
+    );
+    assert_eq!(r.stdout, want);
+    assert_eq!(units(&r.stderr, "miss"), 0, "{}", r.stderr);
+    assert_eq!(units(&r.stderr, "hit"), 21, "{}", r.stderr);
+}

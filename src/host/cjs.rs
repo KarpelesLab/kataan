@@ -476,16 +476,22 @@ fn compile_wrapper(cx: &mut Ctx<'_>, src: &str, file: &str) -> Result<NanBox, Na
 }
 
 /// Parses and runs `source` as a script on `interp` (its AST is leaked: the
-/// closures it creates outlive this call).
+/// closures it creates outlive this call) — through the interpreter's code
+/// cache when it has one (`Interp::set_code_cache`), so the bundled `node:`
+/// modules are not compiled again on every run.
 pub(super) fn run_source(interp: &mut Interp, source: &str) -> Result<NanBox, ExecError> {
-    let program = crate::parser::Parser::parse_program(source)
-        .map_err(|_| ExecError::Unsupported("a host-generated script failed to parse"))?;
-    let program: &'static crate::ast::Program =
-        alloc::boxed::Box::leak(alloc::boxed::Box::new(program));
     // (A script name set for the run to come is kept for it.)
     let pending = interp.script_origin.take();
     interp.set_script_origin("node:internal", crate::nbvm::srcpos::OriginKind::Internal);
-    let r = interp.run(program);
+    let r = match interp.run_script_cached(source) {
+        Some(r) => r,
+        None => match crate::parser::Parser::parse_program(source) {
+            Ok(program) => interp.run(alloc::boxed::Box::leak(alloc::boxed::Box::new(program))),
+            Err(_) => Err(ExecError::Unsupported(
+                "a host-generated script failed to parse",
+            )),
+        },
+    };
     interp.script_origin = pending;
     r
 }

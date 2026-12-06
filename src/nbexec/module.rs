@@ -26,12 +26,14 @@ use super::{
     DYN_DEFER, DYN_KEY, DYN_PROMISE, DYN_TYPE, ExecError, Interp, N_ERROR_BASE, N_REFERENCE_ERROR,
     N_SYNTAX_ERROR, NanBox, SAFE_ALL_REMAINING, SAFE_ALL_TARGET, Thrown,
 };
-use crate::ast::{ExportDecl, ImportSpecifier, ModuleExportName, Program, Stmt};
+use crate::ast::{ExportDecl, ModuleExportName, Program, Stmt};
 use crate::env::Scope;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+
+mod cache;
 
 /// A host hook that resolves a module specifier (relative to its referrer) to a
 /// canonical key and loads the corresponding source text. The runner and CLI
@@ -370,6 +372,7 @@ enum ModuleKind {
 }
 
 /// A single binding introduced by an import declaration.
+#[derive(Clone)]
 enum ImportBind {
     /// `import x from "m"` — bind the local name to `m`'s default export.
     Default(String),
@@ -492,6 +495,16 @@ struct ModuleRecord {
     vm: Option<(u32, crate::nbvm::ModuleProtos)>,
     /// Whether compiling for the VM was already attempted.
     vm_tried: bool,
+    /// `var` names of the module environment (start `undefined`).
+    vars: Vec<String>,
+    /// Lexical names of the module environment (start in their TDZ).
+    tdz: Vec<String>,
+    /// The module's compiled code from the code cache, installed in place of
+    /// a compile (its record then has no AST).
+    precompiled: Option<crate::artifact::script::CompiledUnit>,
+    /// With a code cache: the module's static records, encoded for the entry
+    /// its fresh compile is filed under.
+    cache_extra: Option<Vec<u8>>,
 }
 
 /// The set of loaded modules, keyed by resolved key, plus the active host.
@@ -526,6 +539,9 @@ pub struct ModuleRegistry {
     /// resolves and loads through; `None` means [`FileModuleHost`]. Set by an
     /// embedder with its own resolution scheme (`Interp::set_module_host`).
     host: Option<Rc<dyn ModuleHost>>,
+    /// The code cache modules and CommonJS bodies compile through
+    /// (`Interp::set_code_cache`).
+    pub(super) code_cache: Option<Rc<dyn crate::artifact::cache::CodeCache>>,
 }
 
 /// A VM module's environment: its scope and its import alias table.
@@ -550,6 +566,7 @@ impl ModuleRegistry {
             vm_fault: false,
             vm_pending: Vec::new(),
             host: None,
+            code_cache: None,
         }
     }
 
@@ -782,15 +799,7 @@ impl Interp {
         kind: ModuleKind,
         value: Option<NanBox>,
     ) -> ModuleRecord {
-        // A leaked empty program so the record's `&'static Program` invariant
-        // holds (link/instantiate iterate an empty body — no-ops).
-        let empty = Program {
-            body: Vec::new(),
-            source_type: crate::ast::SourceType::Module,
-            span: crate::common::Span::new(0, 0),
-            source: alloc::boxed::Box::from(""),
-        };
-        let program: &'static Program = alloc::boxed::Box::leak(alloc::boxed::Box::new(empty));
+        let program = empty_module_program();
         let mut local_exports = BTreeMap::new();
         local_exports.insert("default".to_string(), DEFAULT_LOCAL.to_string());
         ModuleRecord {
@@ -820,6 +829,10 @@ impl Interp {
             top_level_capability: None,
             vm: None,
             vm_tried: true,
+            vars: Vec::new(),
+            tdz: Vec::new(),
+            precompiled: None,
+            cache_extra: None,
         }
     }
 
@@ -830,79 +843,89 @@ impl Interp {
     }
 
     /// Parses one module source into a [`ModuleRecord`], resolving each import /
-    /// re-export specifier to its dependency key via the host.
+    /// re-export specifier to its dependency key via the host. With a code
+    /// cache holding the text's compile, the module is not parsed at all: its
+    /// record is built from the cached static records and its code installed
+    /// from the cached unit.
     fn parse_module(
         &mut self,
         key: &str,
         source: &str,
         host: &dyn ModuleHost,
     ) -> Result<ModuleRecord, ExecError> {
+        use crate::artifact::script::UnitKind;
+        let code_cache = self.modules.code_cache.clone();
+        if let Some(c) = &code_cache
+            && let Some(unit) = c.get(UnitKind::Module, source)
+            && let Some(st) = cache::decode(&unit.extra)
+        {
+            let mut record = self.module_record(key, empty_module_program(), st, host)?;
+            record.precompiled = Some(unit);
+            return Ok(record);
+        }
         let program = crate::parser::Parser::parse_module(source)
             .map_err(|e| self.syntax_error(&alloc::format!("{e}")))?;
         // A source with no import/export is still a valid module (a script-shaped
         // module). Leak it like the eval cache so its AST is `'static`/`'a`.
         let program: &'static Program = alloc::boxed::Box::leak(alloc::boxed::Box::new(program));
+        let st = cache::scan(program);
+        let extra = code_cache.is_some().then(|| cache::encode(&st));
+        let mut record = self.module_record(key, program, st, host)?;
+        record.cache_extra = extra;
+        Ok(record)
+    }
 
+    /// The record of the JavaScript module `key` with the static records
+    /// `st`, each request's specifier resolved to its dependency key via the
+    /// host.
+    fn module_record(
+        &mut self,
+        key: &str,
+        program: &'static Program,
+        st: cache::ModuleStatic,
+        host: &dyn ModuleHost,
+    ) -> Result<ModuleRecord, ExecError> {
         let mut imports: Vec<ImportEntry> = Vec::new();
         let mut reexports: Vec<ReExport> = Vec::new();
         let mut requested: Vec<(String, bool)> = Vec::new();
         let mut local_exports: BTreeMap<String, String> = BTreeMap::new();
 
-        let resolve = |spec: &str, this: &mut Self| -> Result<String, ExecError> {
+        let resolve = |spec: &str, type_attr: Option<&str>, this: &mut Self| {
             host.resolve(spec, Some(key))
+                .map(|dep| module_map_key(&dep, type_attr))
                 .map_err(|e| this.syntax_error(&e))
         };
 
-        for stmt in &program.body {
-            match stmt {
-                Stmt::Import(decl) => {
-                    let dep = resolve(&decl.source, self)?;
-                    let type_attr = attr_type(&decl.attributes);
-                    let dep = module_map_key(&dep, type_attr.as_deref());
-                    let mut binds = Vec::new();
-                    for s in &decl.specifiers {
-                        match s {
-                            ImportSpecifier::Default(id) => {
-                                binds.push(ImportBind::Default(id.name.to_string()));
-                            }
-                            ImportSpecifier::Namespace(id) => {
-                                binds.push(ImportBind::Namespace(id.name.to_string()));
-                            }
-                            ImportSpecifier::Named { imported, local } => {
-                                binds.push(ImportBind::Named {
-                                    imported: export_name(imported),
-                                    local: local.name.to_string(),
-                                });
-                            }
-                            ImportSpecifier::Source(id) => {
-                                binds.push(ImportBind::Source(id.name.to_string()));
-                            }
-                        }
-                    }
-                    requested.push((dep.clone(), decl.deferred));
+        for entry in st.entries {
+            match entry {
+                cache::StaticEntry::Import {
+                    spec,
+                    type_attr,
+                    deferred,
+                    binds,
+                } => {
+                    let dep = resolve(&spec, type_attr.as_deref(), self)?;
+                    requested.push((dep.clone(), deferred));
                     imports.push(ImportEntry {
                         key: dep,
                         specifiers: binds,
-                        deferred: decl.deferred,
+                        deferred,
                         type_attr,
                     });
                 }
-                Stmt::Export(ExportDecl::Named {
-                    specifiers,
-                    source: Some(src),
-                    attributes,
-                    ..
-                }) => {
-                    let dep = resolve(src, self)?;
-                    let type_attr = attr_type(attributes);
-                    let dep = module_map_key(&dep, type_attr.as_deref());
+                cache::StaticEntry::ReexportNamed {
+                    spec,
+                    type_attr,
+                    pairs,
+                } => {
+                    let dep = resolve(&spec, type_attr.as_deref(), self)?;
                     requested.push((dep.clone(), false));
                     // An *empty* named re-export (`export {} from "mod"`) still
                     // contributes "mod" to [[RequestedModules]] — the module is
                     // loaded, parsed, and evaluated (so an early error in it
                     // surfaces) but re-exports nothing. Model it as a bare
                     // load-only import (like `import "mod"`).
-                    if specifiers.is_empty() {
+                    if pairs.is_empty() {
                         imports.push(ImportEntry {
                             key: dep.clone(),
                             specifiers: Vec::new(),
@@ -910,38 +933,26 @@ impl Interp {
                             type_attr: type_attr.clone(),
                         });
                     }
-                    for sp in specifiers {
+                    for (local, exported) in pairs {
                         reexports.push(ReExport::Named {
                             key: dep.clone(),
-                            local: export_name(&sp.local),
-                            exported: export_name(&sp.exported),
+                            local,
+                            exported,
                             type_attr: type_attr.clone(),
                         });
                     }
                 }
-                Stmt::Export(ExportDecl::Named {
-                    specifiers,
-                    source: None,
-                    ..
-                }) => {
-                    for sp in specifiers {
-                        local_exports.insert(export_name(&sp.exported), export_name(&sp.local));
-                    }
-                }
-                Stmt::Export(ExportDecl::All {
+                cache::StaticEntry::ExportAll {
+                    spec,
+                    type_attr,
                     exported,
-                    source: src,
-                    attributes,
-                    ..
-                }) => {
-                    let dep = resolve(src, self)?;
-                    let type_attr = attr_type(attributes);
-                    let dep = module_map_key(&dep, type_attr.as_deref());
+                } => {
+                    let dep = resolve(&spec, type_attr.as_deref(), self)?;
                     requested.push((dep.clone(), false));
                     match exported {
                         Some(name) => reexports.push(ReExport::StarAs {
                             key: dep,
-                            exported: export_name(name),
+                            exported: name,
                             type_attr,
                         }),
                         None => reexports.push(ReExport::Star {
@@ -950,25 +961,10 @@ impl Interp {
                         }),
                     }
                 }
-                Stmt::Export(ExportDecl::Default { declaration, .. }) => {
-                    // A *named* `export default function f`/`class C` exports the
-                    // `f`/`C` binding itself (so a later reassignment of `f` inside
-                    // the function is observed through the `default` export — a live
-                    // binding). An anonymous default binds the synthetic
-                    // `*default*` slot.
-                    let local = decl_name(declaration).map_or_else(
-                        || DEFAULT_LOCAL.to_string(),
-                        alloc::string::ToString::to_string,
-                    );
-                    local_exports.insert("default".to_string(), local);
-                }
-                Stmt::Export(ExportDecl::Decl { declaration, .. }) => {
-                    for name in declared_names(declaration) {
-                        local_exports.insert(name.clone(), name);
-                    }
-                }
-                _ => {}
             }
+        }
+        for (exported, local) in st.local_exports {
+            local_exports.insert(exported, local);
         }
 
         Ok(ModuleRecord {
@@ -988,7 +984,7 @@ impl Interp {
             kind: ModuleKind::JavaScript,
             module_source: None,
             default_value: None,
-            has_tla: module_body_has_await(&program.body),
+            has_tla: st.has_tla,
             dfs_index: 0,
             dfs_ancestor_index: 0,
             pending_async_deps: 0,
@@ -998,6 +994,10 @@ impl Interp {
             top_level_capability: None,
             vm: None,
             vm_tried: false,
+            vars: st.vars,
+            tdz: st.tdz,
+            precompiled: None,
+            cache_extra: None,
         })
     }
 
@@ -2772,6 +2772,15 @@ impl Interp {
         self.modules.host = Some(host);
     }
 
+    /// Sets the code cache (`None` for none) that ES modules and CommonJS
+    /// module bodies loaded by this interpreter compile through
+    /// ([`crate::artifact::cache`]): a module whose text the cache holds is
+    /// neither parsed nor compiled, and a fresh compile is filed for the next
+    /// run. Cached code is relocated to wherever it joins the function table.
+    pub fn set_code_cache(&mut self, cache: Option<Rc<dyn crate::artifact::cache::CodeCache>>) {
+        self.modules.code_cache = cache;
+    }
+
     /// The host dynamic `import()` uses (see [`Self::set_module_host`]).
     fn module_host(&self) -> Rc<dyn ModuleHost> {
         match &self.modules.host {
@@ -2835,6 +2844,7 @@ impl Interp {
         }
         pending.sort_unstable();
         pending.dedup();
+        let code_cache = self.modules.code_cache.clone();
         let old = self.module_vm_table().unwrap_or_default();
         let mut table = crate::nbvm::ProtoVec::after(old.len());
         for key in pending {
@@ -2846,7 +2856,14 @@ impl Interp {
             };
             r.vm_tried = true;
             let first = table.len();
-            match crate::nbvm::compile_module_into(r.program, index, r.has_tla, &mut table) {
+            let cached = r.precompiled.take();
+            let fresh = cached.is_none();
+            let compiled = match cached {
+                // A cached module's code, relocated to here and to its index.
+                Some(unit) => Ok(install_cached_module(unit, index, &mut table)),
+                None => crate::nbvm::compile_module_into(r.program, index, r.has_tla, &mut table),
+            };
+            match compiled {
                 Ok(protos) => {
                     r.vm = Some((index, protos));
                     let origin = Some(alloc::rc::Rc::new(crate::nbvm::srcpos::ScriptOrigin {
@@ -2856,6 +2873,17 @@ impl Interp {
                     }));
                     for p in &mut table[first..] {
                         p.origin.clone_from(&origin);
+                    }
+                    if fresh && let (Some(c), Some(extra)) = (&code_cache, r.cache_extra.take()) {
+                        cache_module(
+                            &**c,
+                            r.program,
+                            &table[first..],
+                            first,
+                            index,
+                            protos,
+                            extra,
+                        );
                     }
                 }
                 Err(e) => {
@@ -2877,46 +2905,16 @@ impl Interp {
         key: &str,
         protos: crate::nbvm::ModuleProtos,
     ) -> Result<(), ExecError> {
-        let (scope, program) = {
-            let r = &self.modules.records[key];
-            (r.scope.clone(), r.program)
-        };
-        let mut vars = Vec::new();
-        super::collect_var_names(&program.body, &mut vars);
-        for name in vars {
+        let r = &self.modules.records[key];
+        let scope = r.scope.clone();
+        for name in &r.vars {
             if !scope.has_local(name) {
                 scope.declare(name, NanBox::undefined());
             }
         }
-        for stmt in &program.body {
-            let inner = match stmt {
-                Stmt::Export(
-                    ExportDecl::Decl { declaration, .. } | ExportDecl::Default { declaration, .. },
-                ) => &**declaration,
-                other => other,
-            };
-            let lexical = match inner {
-                Stmt::Var(d) => matches!(
-                    d.kind,
-                    crate::ast::VarDeclKind::Let | crate::ast::VarDeclKind::Const
-                ),
-                Stmt::Class(c) => c.id.is_some(),
-                _ => false,
-            };
-            let mut names = if lexical {
-                declared_names(inner)
-            } else {
-                Vec::new()
-            };
-            if matches!(stmt, Stmt::Export(ExportDecl::Default { .. }))
-                && decl_name(inner).is_none()
-            {
-                names.push(DEFAULT_LOCAL.to_string());
-            }
-            for name in names {
-                if !scope.has_local(&name) {
-                    scope.declare(&name, NanBox::tdz());
-                }
+        for name in &r.tdz {
+            if !scope.has_local(name) {
+                scope.declare(name, NanBox::tdz());
             }
         }
         self.vm_call_proto(protos.init).map(|_| ())
@@ -3629,4 +3627,77 @@ fn module_url_of(key: &str) -> String {
     } else {
         file_url_of_path(key)
     }
+}
+
+/// The leaked empty program of a module record without an AST (a synthetic
+/// JSON / text / bytes module, or one installed from the code cache), so the
+/// record's `&'static Program` invariant holds.
+fn empty_module_program() -> &'static Program {
+    let empty = Program {
+        body: Vec::new(),
+        source_type: crate::ast::SourceType::Module,
+        span: crate::common::Span::new(0, 0),
+        source: alloc::boxed::Box::from(""),
+    };
+    alloc::boxed::Box::leak(alloc::boxed::Box::new(empty))
+}
+
+/// Appends a module's cached code (a relative unit) to `table`, relocated to
+/// its position there and to VM module number `index`.
+fn install_cached_module(
+    mut unit: crate::artifact::script::CompiledUnit,
+    index: u32,
+    table: &mut crate::nbvm::ProtoVec,
+) -> crate::nbvm::ModuleProtos {
+    let first = table.len() as u32;
+    unit.relocate(
+        first,
+        Some(crate::nbvm::body::ModuleMap {
+            from: 0,
+            to: index,
+            names: true,
+        }),
+    );
+    table.extend(unit.protos);
+    crate::nbvm::ModuleProtos {
+        main: first + unit.main,
+        init: first + unit.aux,
+    }
+}
+
+/// Files the module `program` just compiled (its functions `protos`, ids
+/// `first..`, as VM module `index`) in `cache`, relativized, with its encoded
+/// static records `extra`.
+fn cache_module(
+    cache: &dyn crate::artifact::cache::CodeCache,
+    program: &Program,
+    protos: &[crate::nbvm::FnProto],
+    first: usize,
+    index: u32,
+    entry: crate::nbvm::ModuleProtos,
+    extra: Vec<u8>,
+) {
+    use crate::artifact::script::{CompiledUnit, UnitKind, check_relocatable};
+    let base = first as u32;
+    if check_relocatable(protos, base).is_err() {
+        return;
+    }
+    let mut unit = CompiledUnit {
+        kind: UnitKind::Module,
+        base,
+        main: entry.main - base,
+        aux: entry.init - base,
+        protos: protos.to_vec(),
+        decls: super::ScriptDecls::default(),
+        extra,
+    };
+    unit.relocate(
+        0,
+        Some(crate::nbvm::body::ModuleMap {
+            from: index,
+            to: 0,
+            names: true,
+        }),
+    );
+    cache.put(UnitKind::Module, &program.source, &unit);
 }

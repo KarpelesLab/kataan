@@ -238,12 +238,16 @@ impl ArtifactStore {
 
     /// Caches `bytes` under `(key, host)` in memory and, with a directory, on
     /// disk (written to a temporary name, then renamed into place, so a reader
-    /// never sees a torn file).
+    /// never sees a torn file). The temporary name is unique to the process
+    /// and the write, so concurrent writers — processes, or threads of one —
+    /// never share one; the last rename wins with a whole file.
     pub fn insert(&mut self, key: u64, host: u32, bytes: &[u8]) {
         self.mem.insert((key, host), SharedBytes::from(bytes));
         #[cfg(feature = "std")]
         if let Some(p) = self.path(key, host) {
-            let tmp = p.with_extension(alloc::format!("tmp{}", std::process::id()));
+            static WRITES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            let n = WRITES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let tmp = p.with_extension(alloc::format!("tmp{}-{n}", std::process::id()));
             if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
                 self.stats.disk_writes += 1;
             } else {

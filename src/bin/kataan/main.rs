@@ -261,10 +261,11 @@ fn run_script(source: &str, origin: &str) -> ExitCode {
     // With a code cache (`--cache-dir` / `KATAAN_CACHE_DIR`), a script file
     // runs from cached bytecode when its text was compiled before.
     if origin != "<argv>"
-        && let Some(cache) = ktbc::cache_dir()
+        && let Some(cache) = ktbc::open_cache()
     {
         return run_script_prepared(origin, &[], |interp| {
-            ktbc::cached_script(&cache, source, origin, interp)
+            interp.set_code_cache(Some(cache.clone()));
+            ktbc::cached_script(&cache, source, origin)
         });
     }
     run_script_prepared(origin, &[], |_| match Parser::parse_program(source) {
@@ -284,7 +285,7 @@ fn run_script(source: &str, origin: &str) -> ExitCode {
 fn run_script_prepared(
     origin: &str,
     rest: &[&str],
-    prepare: impl FnOnce(&kataan::nbexec::Interp) -> Result<ktbc::Prepared, ExitCode>,
+    prepare: impl FnOnce(&mut kataan::nbexec::Interp) -> Result<ktbc::Prepared, ExitCode>,
 ) -> ExitCode {
     use kataan::host::stdio;
     stdio::enable_streaming();
@@ -300,7 +301,7 @@ fn run_script_prepared(
         interp.set_script_name(&key);
         interp.set_script_import_base(Some(key));
     }
-    let script = match prepare(&interp) {
+    let script = match prepare(&mut interp) {
         Ok(s) => s,
         Err(code) => return code,
     };
@@ -456,6 +457,12 @@ fn run_node(path: &str, kind: Entry, rest: &[&str]) -> ExitCode {
     // Output streams as the program runs (as in Node), not at exit.
     stdio::enable_streaming();
     let mut interp = kataan::nbexec::Interp::new_with_limits(cli_limits());
+    // The code cache (`--cache-dir` / `KATAAN_CACHE_DIR`): the bundled
+    // `node:` modules, and every module and CommonJS module the run loads,
+    // go through it.
+    if let Some(cache) = ktbc::open_cache() {
+        interp.set_code_cache(Some(cache));
+    }
     let _ = kataan::host::lazy::install(&mut interp, false);
     let host = kataan::host::cjs::install(&mut interp);
     let exe = std::env::current_exe()
