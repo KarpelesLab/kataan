@@ -1143,56 +1143,99 @@ impl<'src> Parser<'src> {
     // --- decorators -----------------------------------------------------
 
     /// Parses a `DecoratorList` — a run of `@ Decorator` prefixes on a class or
-    /// class element. The decorator expressions are parsed (and validated for
-    /// grammatical shape) but *not* retained: no test exercises decorator
-    /// application at runtime, so they are evaluated as no-ops. Returns the
-    /// number of decorators consumed.
-    pub(super) fn parse_decorators(&mut self) -> Result<usize> {
-        let mut count = 0;
+    /// class element — returning the decorators in source order.
+    pub(super) fn parse_decorators(&mut self) -> Result<Vec<crate::ast::Decorator>> {
+        let mut out = Vec::new();
         while self.at(TokenKind::At) {
-            self.parse_decorator()?;
-            count += 1;
+            out.push(self.parse_decorator()?);
         }
-        Ok(count)
+        Ok(out)
     }
 
     /// Parses a single `Decorator`:
     ///   `@ DecoratorMemberExpression`
     ///   `@ DecoratorParenthesizedExpression`  (`@ ( Expression )`)
     ///   `@ DecoratorCallExpression`           (member expr + `Arguments`)
-    fn parse_decorator(&mut self) -> Result<()> {
-        self.expect(TokenKind::At)?;
+    fn parse_decorator(&mut self) -> Result<crate::ast::Decorator> {
+        let start = self.expect(TokenKind::At)?.span;
         // `@ ( Expression )` — a fully parenthesized expression.
         if self.at(TokenKind::LParen) {
             self.bump();
-            self.without_no_in(Self::parse_expression)?;
+            let expr = self.without_no_in(Self::parse_expression)?;
             self.expect(TokenKind::RParen)?;
-            return Ok(());
+            return Ok(crate::ast::Decorator {
+                expr,
+                span: start.to(self.prev_span()),
+            });
         }
         // `DecoratorMemberExpression` — an IdentifierReference followed by a
         // chain of `.IdentifierName` / `.PrivateIdentifier` (no computed `[…]`).
-        match self.peek() {
-            TokenKind::Identifier | TokenKind::Keyword(_) => self.bump(),
-            other => return Err(self.err(format!("expected a decorator, found {other:?}"))),
+        // The head is an IdentifierReference: what `parse_primary` makes an
+        // `Expr::Ident` of (with its contextual `yield` / `await` checks).
+        let head_ok = match self.peek() {
+            TokenKind::Identifier => true,
+            TokenKind::Keyword(kw) => {
+                kw.is_contextual()
+                    || matches!(
+                        kw,
+                        Kw::Let
+                            | Kw::Static
+                            | Kw::Implements
+                            | Kw::Interface
+                            | Kw::Package
+                            | Kw::Private
+                            | Kw::Protected
+                            | Kw::Public
+                            | Kw::Yield
+                            | Kw::Await
+                    )
+            }
+            _ => false,
         };
+        let mut expr = if head_ok {
+            self.parse_primary()?
+        } else {
+            let other = self.peek();
+            return Err(self.err(format!("expected a decorator, found {other:?}")));
+        };
+        if !matches!(expr, Expr::Ident(_)) {
+            return Err(self.err("expected an identifier reference after `@`"));
+        }
         while self.at(TokenKind::Dot) {
             self.bump();
-            match self.peek() {
+            let tok = self.peek_tok();
+            let property = match tok.kind {
                 // `.IdentifierName` (any name, reserved words allowed) or
                 // `.#PrivateIdentifier`.
-                TokenKind::Identifier | TokenKind::Keyword(_) | TokenKind::PrivateName => {
-                    self.bump();
-                }
+                TokenKind::Identifier => PropertyKey::Ident(self.ident_name(tok).into()),
+                TokenKind::Keyword(kw) => PropertyKey::Ident(kw.as_str().into()),
+                TokenKind::PrivateName => PropertyKey::Private(self.private_name(tok)),
                 other => {
                     return Err(self.err(format!("expected a property name, found {other:?}")));
                 }
-            }
+            };
+            self.bump();
+            expr = Expr::Member {
+                object: Box::new(expr),
+                property,
+                optional: false,
+                span: start.to(self.prev_span()),
+            };
         }
         // An optional trailing `Arguments` makes this a `DecoratorCallExpression`.
         if self.at(TokenKind::LParen) {
-            self.parse_arguments()?;
+            let arguments = self.parse_arguments()?;
+            expr = Expr::Call {
+                callee: Box::new(expr),
+                arguments,
+                optional: false,
+                span: start.to(self.prev_span()),
+            };
         }
-        Ok(())
+        Ok(crate::ast::Decorator {
+            expr,
+            span: start.to(self.prev_span()),
+        })
     }
 
     // --- primary --------------------------------------------------------
@@ -1398,11 +1441,15 @@ impl<'src> Parser<'src> {
             TokenKind::LBrace => self.parse_object(),
             TokenKind::Keyword(Kw::Function) => self.parse_function_expr(false, tok.span),
             TokenKind::Keyword(Kw::Class) => self.parse_class_expr(),
-            // `@dec … class { … }` — a decorated class expression. The
-            // decorators are parsed and discarded (applied as no-ops).
+            // `@dec … class { … }` — a decorated class expression.
             TokenKind::At => {
-                self.parse_decorators()?;
-                self.parse_class_expr()
+                let decorators = self.parse_decorators()?;
+                let mut class = self.parse_class_expr()?;
+                if let Expr::Class(c) = &mut class {
+                    c.decorators = decorators;
+                    c.span = tok.span.to(c.span);
+                }
+                Ok(class)
             }
             // A bare `#x` — only valid as the left of `#x in obj` (brand check).
             TokenKind::PrivateName => {

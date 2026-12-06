@@ -3593,9 +3593,12 @@ fn key_has_await(k: &crate::ast::PropertyKey) -> bool {
 /// their own contexts / left to the eager fallback, so only the member keys are
 /// examined here.
 fn class_computed_key_has_await(c: &crate::ast::Class) -> bool {
-    c.body.iter().any(|m| match m {
-        crate::ast::ClassMember::Method(m) => key_has_await(&m.key),
-        crate::ast::ClassMember::Field(f) => key_has_await(&f.key),
-        crate::ast::ClassMember::StaticBlock { .. } => false,
-    })
+    // Decorator expressions, like computed keys, run in the enclosing context.
+    let decs = |d: &[crate::ast::Decorator]| d.iter().any(|d| expr_has_await(&d.expr));
+    decs(&c.decorators)
+        || c.body.iter().any(|m| match m {
+            crate::ast::ClassMember::Method(m) => decs(&m.decorators) || key_has_await(&m.key),
+            crate::ast::ClassMember::Field(f) => decs(&f.decorators) || key_has_await(&f.key),
+            crate::ast::ClassMember::StaticBlock { .. } => false,
+        })
 }

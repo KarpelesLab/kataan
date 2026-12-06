@@ -1760,6 +1760,7 @@ impl Interp {
                     | "unscopables"
                     | "dispose"
                     | "asyncDispose"
+                    | "metadata"
             )
         {
             // The name is the well-known symbol's key.
@@ -1778,6 +1779,7 @@ impl Interp {
                 "split" => "split",
                 "dispose" => "dispose",
                 "asyncDispose" => "asyncDispose",
+                "metadata" => "metadata",
                 _ => "unscopables",
             };
             return Ok(self.well_known_symbol(key));

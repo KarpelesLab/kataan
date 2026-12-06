@@ -1043,6 +1043,12 @@ impl Validator {
         let mut cls_ctx = Ctx::top(true);
         cls_ctx.in_field_init = ctx.in_field_init;
 
+        // 0. The class's own decorators are evaluated before the class scope
+        //    exists (enclosing private names, no class binding).
+        for d in &c.decorators {
+            self.expr(&d.expr, &cls_ctx)?;
+        }
+
         // 1. The heritage clause is checked with the *enclosing* private scope —
         //    the class's own private environment is not yet active there.
         if let Some(sc) = &c.super_class {
@@ -1071,6 +1077,11 @@ impl Validator {
                         self.check_private_dup(&mut seen, name, m.is_static, pk, m.span)?;
                     }
                     if matches!(m.kind, MethodKind::Constructor) {
+                        if !m.decorators.is_empty() {
+                            return Err(
+                                self.err(m.span, "a class constructor may not be decorated")
+                            );
+                        }
                         ctor_count += 1;
                         if ctor_count > 1 {
                             return Err(self.err(m.span, "a class may have only one constructor"));
@@ -1139,6 +1150,11 @@ impl Validator {
         for member in &c.body {
             match member {
                 ClassMember::Method(m) => {
+                    // Element decorators run in the class scope (its private
+                    // names are visible), ahead of the element's key.
+                    for d in &m.decorators {
+                        self.expr(&d.expr, ctx)?;
+                    }
                     if let PropertyKey::Computed(e) = &m.key {
                         self.expr(e, ctx)?;
                     }
@@ -1155,6 +1171,9 @@ impl Validator {
                     self.method_function(&m.value, ctx, allow_super_call)?;
                 }
                 ClassMember::Field(field) => {
+                    for d in &field.decorators {
+                        self.expr(&d.expr, ctx)?;
+                    }
                     if let PropertyKey::Computed(e) = &field.key {
                         self.expr(e, ctx)?;
                     }

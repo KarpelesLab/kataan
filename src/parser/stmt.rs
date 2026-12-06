@@ -287,11 +287,25 @@ impl<'src> Parser<'src> {
                 self.parse_function_declaration()
             }
             TokenKind::Keyword(Kw::Class) => self.parse_class_declaration(),
-            // `@dec … class C { … }` — a decorated class declaration. The
-            // decorators are parsed and discarded (applied as no-ops).
+            // `@dec … class C { … }` — a decorated class declaration (or, in
+            // a module, `@dec export class C {}` / `@dec export default class
+            // {}`: the decorators before `export` belong to the class).
             TokenKind::At => {
-                self.parse_decorators()?;
-                self.parse_class_declaration()
+                let start = self.cur_span();
+                let decorators = self.parse_decorators()?;
+                if self.at(TokenKind::Keyword(Kw::Export)) {
+                    let mut stmt = self.parse_export()?;
+                    if !attach_decorators(&mut stmt, decorators) {
+                        return Err(self.err_at(start, "decorators must precede a class"));
+                    }
+                    return Ok(stmt);
+                }
+                let mut stmt = self.parse_class_declaration()?;
+                if let Stmt::Class(c) = &mut stmt {
+                    c.decorators = decorators;
+                    c.span = start.to(c.span);
+                }
+                Ok(stmt)
             }
             // `import(` / `import.` are expression forms (dynamic import /
             // import.meta), handled as expressions, not import declarations.
@@ -1360,5 +1374,29 @@ fn var_kind(kind: TokenKind) -> Option<VarDeclKind> {
         TokenKind::Keyword(Kw::Let) => Some(VarDeclKind::Let),
         TokenKind::Keyword(Kw::Const) => Some(VarDeclKind::Const),
         _ => None,
+    }
+}
+
+/// Hands the decorators written before `export` to the class an `export
+/// class …` / `export default class …` declares, unless the class carries its
+/// own (`@a export @b class` is a SyntaxError). Returns whether they found a
+/// class.
+fn attach_decorators(stmt: &mut Stmt, decorators: Vec<crate::ast::Decorator>) -> bool {
+    use crate::ast::ExportDecl;
+    let class = match stmt {
+        Stmt::Export(
+            ExportDecl::Decl { declaration, .. } | ExportDecl::Default { declaration, .. },
+        ) => match &mut **declaration {
+            Stmt::Class(c) => Some(c),
+            _ => None,
+        },
+        _ => None,
+    };
+    match class {
+        Some(c) if c.decorators.is_empty() => {
+            c.decorators = decorators;
+            true
+        }
+        _ => false,
     }
 }

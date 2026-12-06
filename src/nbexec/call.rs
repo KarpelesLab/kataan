@@ -531,6 +531,9 @@ impl Interp {
         }
         // A bound native (promise resolve/reject) carries its target.
         if let Some((id, target)) = self.realm.bound_native_at(handle) {
+            if (N_DEC_ADD_INIT..=N_DEC_ACCESS_HAS).contains(&id) {
+                return self.decorator_native(id, target, args);
+            }
             if id == N_FOR_IN_LIVE {
                 let key = args.get(1).copied().unwrap_or_else(NanBox::undefined);
                 return self.for_in_key_live(target, key);

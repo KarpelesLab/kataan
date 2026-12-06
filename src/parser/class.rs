@@ -3,8 +3,8 @@
 
 use super::{Parser, cook};
 use crate::ast::{
-    AssignOp, BindingTarget, Class, ClassField, ClassMember, ClassMethod, Expr, Function, Ident,
-    MethodKind, Param, PropertyKey, Stmt,
+    AssignOp, AutoAccessor, BindingTarget, Class, ClassField, ClassMember, ClassMethod, Decorator,
+    Expr, Function, Ident, MethodKind, Param, PropertyKey, Stmt,
 };
 use crate::common::Span;
 use crate::error::Result;
@@ -85,6 +85,7 @@ impl<'src> Parser<'src> {
             id,
             super_class,
             body,
+            decorators: Vec::new(),
             span: start.to(end),
         })
     }
@@ -92,12 +93,12 @@ impl<'src> Parser<'src> {
     fn parse_class_member(&mut self) -> Result<Vec<ClassMember>> {
         let start = self.cur_span();
 
-        // A `DecoratorList` may prefix any class element. Decorators are parsed
-        // (validated for shape) but discarded — no test exercises decorator
-        // application at runtime, so they act as no-ops.
-        if self.at(TokenKind::At) {
-            self.parse_decorators()?;
-        }
+        // A `DecoratorList` may prefix any class element but a static block.
+        let decorators = if self.at(TokenKind::At) {
+            self.parse_decorators()?
+        } else {
+            Vec::new()
+        };
 
         // `static` — a modifier, unless it is itself the member name or begins
         // a static initialization block.
@@ -108,6 +109,9 @@ impl<'src> Parser<'src> {
                 // identifier), so parse with the async flag set. It is not a
                 // generator, so `yield` remains an ordinary identifier.
                 TokenKind::LBrace => {
+                    if !decorators.is_empty() {
+                        return Err(self.err("a static block may not be decorated"));
+                    }
                     self.bump(); // `static`
                     let body = self.in_function_context(false, true, Self::parse_block_body)?;
                     return Ok(alloc::vec![ClassMember::StaticBlock {
@@ -146,7 +150,7 @@ impl<'src> Parser<'src> {
             };
             self.semicolon()?;
             let span = start.to(self.prev_span());
-            return Ok(self.desugar_auto_accessor(key, value, is_static, span));
+            return Ok(self.desugar_auto_accessor(key, value, is_static, decorators, span));
         }
 
         // A method's span is its MethodDefinition (its `[[SourceText]]`), which
@@ -199,6 +203,8 @@ impl<'src> Parser<'src> {
                 kind,
                 value,
                 is_static,
+                decorators,
+                auto_accessor: AutoAccessor::No,
                 span: def_start.to(self.prev_span()),
             })]);
         }
@@ -221,6 +227,8 @@ impl<'src> Parser<'src> {
             key,
             value,
             is_static,
+            decorators,
+            auto_accessor: false,
             span: start.to(self.prev_span()),
         })])
     }
@@ -237,6 +245,7 @@ impl<'src> Parser<'src> {
         key: PropertyKey,
         value: Option<Expr>,
         is_static: bool,
+        decorators: Vec<Decorator>,
         span: Span,
     ) -> Vec<ClassMember> {
         let backing: Box<str> = format!("0acc{}", span.start).into();
@@ -293,6 +302,8 @@ impl<'src> Parser<'src> {
                 kind: MethodKind::Get,
                 value: getter,
                 is_static,
+                decorators,
+                auto_accessor: AutoAccessor::Getter,
                 span,
             }),
             ClassMember::Method(ClassMethod {
@@ -300,12 +311,16 @@ impl<'src> Parser<'src> {
                 kind: MethodKind::Set,
                 value: setter,
                 is_static,
+                decorators: Vec::new(),
+                auto_accessor: AutoAccessor::Setter,
                 span,
             }),
             ClassMember::Field(ClassField {
                 key: PropertyKey::Private(backing),
                 value,
                 is_static,
+                decorators: Vec::new(),
+                auto_accessor: true,
                 span,
             }),
         ]

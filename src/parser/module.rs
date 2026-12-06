@@ -266,9 +266,15 @@ impl<'src> Parser<'src> {
                 self.parse_default_class()?
             } else if self.at(TokenKind::At) {
                 // `export default @dec … class { … }` — a decorated default
-                // class. Decorators are parsed and discarded (no-op).
-                self.parse_decorators()?;
-                self.parse_default_class()?
+                // class.
+                let dstart = self.cur_span();
+                let decorators = self.parse_decorators()?;
+                let mut stmt = self.parse_default_class()?;
+                if let Stmt::Class(c) = &mut stmt {
+                    c.decorators = decorators;
+                    c.span = dstart.to(c.span);
+                }
+                stmt
             } else {
                 let expr = self.parse_assignment()?;
                 let espan = expr.span();

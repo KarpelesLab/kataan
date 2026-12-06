@@ -18,7 +18,7 @@ mod module;
 mod pattern;
 mod stmt;
 
-pub use class::{Class, ClassField, ClassMember, ClassMethod, MethodKind};
+pub use class::{AutoAccessor, Class, ClassField, ClassMember, ClassMethod, Decorator, MethodKind};
 pub use expr::{
     Argument, ArrayElement, Expr, ObjectMember, PropertyKey, TemplateElement, TemplateLiteral,
 };

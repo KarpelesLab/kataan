@@ -67,12 +67,15 @@ const VERSION: u16 = 5;
 //
 // Extended sub-ops (u16):
 //   0        Op::CallSpreadMid
-//   1-65535  free (allocate upward, one per op; record it on this line)
+//   1        Op::Decorator
+//   2-65535  free (allocate upward, one per op; record it on this line)
 
 /// The primary tag that introduces an extended (`EXT` + `u16`) opcode.
 const EXT: u8 = 255;
 /// Extended sub-opcode of `Op::CallSpreadMid`.
 const EXT_CALL_SPREAD_MID: u16 = 0;
+/// Extended sub-opcode of `Op::Decorator`.
+const EXT_DECORATOR: u16 = 1;
 
 /// Why a bytecode artifact failed to load.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1010,6 +1013,10 @@ fn verify_op_with(
             reg(*key)?;
             reg(*getter)?;
             reg(*setter)
+        }
+        Op::Decorator { dst, args, .. } => {
+            reg(*dst)?;
+            regs(args)
         }
         Op::CallSpread {
             dst,
@@ -2404,6 +2411,18 @@ fn write_op(op: &Op, out: &mut Out) {
             w_reg(*iter, out);
             w_reg(*next, out);
         }
+        Op::Decorator {
+            mode,
+            flags,
+            dst,
+            args,
+        } => {
+            w_ext(EXT_DECORATOR, out);
+            w_u8(*mode, out);
+            w_u8(*flags, out);
+            w_reg(*dst, out);
+            w_regs(args, out);
+        }
         Op::CallSpreadMid {
             dst,
             callee,
@@ -3379,6 +3398,12 @@ fn read_ext_op(sub: u16, r: &mut Reader) -> Result<Op, DecodeError> {
             src: r.reg()?,
             after: r.regs()?,
             ok: r.reg()?,
+        },
+        EXT_DECORATOR => Op::Decorator {
+            mode: r.u8()?,
+            flags: r.u8()?,
+            dst: r.reg()?,
+            args: r.regs()?,
         },
         s => return Err(DecodeError::BadExtTag(s)),
     })

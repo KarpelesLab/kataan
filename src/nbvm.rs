@@ -59,6 +59,7 @@ pub(crate) use global_mirror::plan_body as plan_global_mirrors;
 mod await_fast;
 mod coll_from;
 mod coll_hof;
+mod decorate;
 mod dstr_fast;
 mod gen_fast;
 mod iter_fast;
@@ -414,6 +415,17 @@ pub enum Op {
         key: Reg,
         getter: Reg,
         setter: Reg,
+    },
+    /// A step of decorator application (the decorators proposal; hosted
+    /// runs only, see [`VmHost::decorator_op`]). `mode` is one of the
+    /// `DEC_*` constants, which say what `args` hold and whether `dst` is
+    /// written; `flags` qualifies [`DEC_APPLY`] (the element kind and its
+    /// static / private bits).
+    Decorator {
+        mode: u8,
+        flags: u8,
+        dst: Reg,
+        args: Vec<Reg>,
     },
     /// `dst = yield src` in a generator: suspends the frame.
     Yield { dst: Reg, src: Reg },
@@ -1007,6 +1019,42 @@ pub enum Op {
     /// which never reaches it.
     InlineLeave,
 }
+
+/// [`Op::Decorator`] step: apply one element's (or the class's) decorators.
+/// `args`: `[value, key, decorators, metadata, extra initializers]`; `flags`:
+/// a `DK_*` kind, plus [`DF_STATIC`] / [`DF_PRIVATE`]. See the host's
+/// `Interp::dec_apply` for what `dst` receives per kind.
+pub(crate) const DEC_APPLY: u8 = 0;
+/// [`Op::Decorator`] step: `dst` = the initializer list `args[0]` folded over
+/// `args[2]`, each called with `this` = `args[1]` and the value so far.
+pub(crate) const DEC_RUN_CHAIN: u8 = 1;
+/// [`Op::Decorator`] step: call each function of the list `args[0]` with
+/// `this` = `args[1]` and no arguments (extra initializers).
+pub(crate) const DEC_RUN_EXTRA: u8 = 2;
+/// [`Op::Decorator`] step: `dst` = a fresh metadata object inheriting from
+/// `args[0][Symbol.metadata]` (no `args`, or a non-object: from `null`).
+pub(crate) const DEC_META_NEW: u8 = 3;
+/// [`Op::Decorator`] step: define `args[0][Symbol.metadata]` = `args[1]`.
+pub(crate) const DEC_META_SET: u8 = 4;
+/// A [`DEC_APPLY`] kind: a class decorator.
+pub(crate) const DK_CLASS: u8 = 0;
+/// A [`DEC_APPLY`] kind: a method.
+pub(crate) const DK_METHOD: u8 = 1;
+/// A [`DEC_APPLY`] kind: a getter.
+pub(crate) const DK_GETTER: u8 = 2;
+/// A [`DEC_APPLY`] kind: a setter.
+pub(crate) const DK_SETTER: u8 = 3;
+/// A [`DEC_APPLY`] kind: a field.
+pub(crate) const DK_FIELD: u8 = 4;
+/// A [`DEC_APPLY`] kind: an `accessor` auto-accessor.
+pub(crate) const DK_ACCESSOR: u8 = 5;
+/// A [`DEC_APPLY`] flag: the element is `static`.
+pub(crate) const DF_STATIC: u8 = 0x10;
+/// A [`DEC_APPLY`] flag: the element's key is a private name.
+pub(crate) const DF_PRIVATE: u8 = 0x20;
+/// An [`Op::DefineMethod`] `kind` bit: define the function as it is, without
+/// SetFunctionName (a decorated method, named before its decorators ran).
+pub(crate) const DEFINE_KEEP_NAME: u8 = 8;
 
 // `Op::ValueBin` op codes.
 pub(crate) const VB_POW: u8 = 0;
@@ -1606,6 +1654,18 @@ pub trait VmHost {
         func: NanBox,
         kind: u8,
     ) -> Result<(), HostError>;
+    /// One step of decorator application ([`Op::Decorator`]): `mode` is a
+    /// `DEC_*` constant naming the step and what `args` hold; the result is
+    /// the op's destination value (`undefined` for the steps that write
+    /// none).
+    ///
+    /// # Errors
+    /// What the step throws: a decorator's (or an initializer's) own throw,
+    /// or the proposal's `TypeError`s (a non-callable decorator or result).
+    fn decorator_op(&mut self, mode: u8, flags: u8, args: &[NanBox]) -> Result<NanBox, HostError> {
+        let _ = (mode, flags, args);
+        Err(HostError::Fault)
+    }
     /// `DefinePropertyOrThrow(obj, key, {value, ...attrs})` — `attrs` bits:
     /// 1 writable, 2 enumerable, 4 configurable (7 = CreateDataPropertyOrThrow,
     /// a class field).
@@ -10737,6 +10797,21 @@ fn run_frame_at_ic(
                     handle_throw!(e);
                 }
             }
+            Op::Decorator {
+                mode,
+                flags,
+                dst,
+                args,
+            } => {
+                let argv: Vec<NanBox> = args.iter().map(|a| regs[*a as usize]).collect();
+                // (A plain crossing: the user code a step calls never collects,
+                // so the values the host holds across it stay put.)
+                match with_host(ctx, |h| h.decorator_op(*mode, *flags, &argv)) {
+                    Some(Ok(v)) => regs[*dst as usize] = v,
+                    Some(Err(e)) => handle_throw!(VmError::from(e)),
+                    None => return Err(VmError::Unsupported),
+                }
+            }
             Op::AsyncIterOpen {
                 iter,
                 next,
@@ -17580,12 +17655,20 @@ fn refs_class_inner_w(
     w: &mut Writes,
 ) {
     use crate::ast::ClassMember;
+    // Decorator expressions run inline in the enclosing function, as the
+    // heritage and computed keys do.
+    for d in &c.decorators {
+        refs_expr_w(&d.expr, direct, nested, w);
+    }
     if let Some(sup) = &c.super_class {
         refs_expr_w(sup, direct, nested, w);
     }
     for m in &c.body {
         match m {
             ClassMember::Method(m) => {
+                for d in &m.decorators {
+                    refs_expr_w(&d.expr, direct, nested, w);
+                }
                 if let PropertyKey::Computed(e) = &m.key {
                     refs_expr_w(e, direct, nested, w);
                 }
@@ -17593,6 +17676,9 @@ fn refs_class_inner_w(
                 nested_writes(&m.value.params, &m.value.body, w);
             }
             ClassMember::Field(f) => {
+                for d in &f.decorators {
+                    refs_expr_w(&d.expr, direct, nested, w);
+                }
                 if let PropertyKey::Computed(e) = &f.key {
                     refs_expr_w(e, direct, nested, w);
                 }
@@ -17999,6 +18085,9 @@ fn scan_class<'a>(
     jobs: &mut Vec<ClassJob<'a>>,
 ) -> Result<ClassInfo, CompileError> {
     use crate::ast::{ClassMember, Expr, MethodKind};
+    if class.has_decorators() {
+        return Err(CompileError::Unsupported("decorated class"));
+    }
     for m in &class.body {
         if let ClassMember::Method(m) = m {
             refuse_generator(&m.value, false)?;
@@ -18404,6 +18493,9 @@ impl<'p, 'f> ClosureSpec<'p, 'f> {
 struct FieldDef<'a> {
     key: FieldKey,
     init: Option<&'a Expr>,
+    /// A decorated field's hidden cells: its decorators' initializers and its
+    /// extra initializers (see `decorate`).
+    dec: Option<(String, String)>,
 }
 
 /// Where a class field's key comes from.
@@ -18419,6 +18511,9 @@ enum FieldKey {
     PrivateMethod(String, String),
     /// A private accessor: its name's binding and the getter/setter cells.
     PrivateAccessor(String, Option<String>, Option<String>),
+    /// Not a field: the hidden cell of a decorated class's instance-method
+    /// extra initializers, run here (see `decorate`).
+    Extra(String),
 }
 
 /// A member assignment target evaluated ahead of its value: the object
@@ -20106,6 +20201,14 @@ impl Compiler {
     /// private method/accessor) on `this`.
     fn emit_field_defs(&mut self, field_defs: &[FieldDef<'_>]) -> Result<(), CompileError> {
         for fd in field_defs {
+            if let FieldKey::Extra(n) = &fd.key {
+                self.dec_field_extras(n)?;
+                continue;
+            }
+            if let Some((inits, extras)) = &fd.dec {
+                self.emit_decorated_field_def(fd, inits, extras)?;
+                continue;
+            }
             let read = |c: &mut Compiler, n: &str| -> Result<Reg, CompileError> {
                 let b = c
                     .lookup(n)
@@ -20118,6 +20221,8 @@ impl Compiler {
                 FieldKey::Static(k) if plain_field_key(k) => Reg::MAX,
                 FieldKey::Static(k) => self.key_constant(k),
                 FieldKey::Hidden(n) => read(self, n)?,
+                // (Handled above.)
+                FieldKey::Extra(_) => continue,
                 FieldKey::Private(n) => {
                     let key = read(self, n)?;
                     let v = match fd.init {
@@ -27296,11 +27401,26 @@ impl Compiler {
         class: &crate::ast::Class,
         name_hint: &str,
     ) -> Result<Reg, CompileError> {
-        use crate::ast::{ClassMember, MethodKind};
+        use crate::ast::{AutoAccessor, ClassMember, MethodKind};
+        use decorate::{DEC_INSTANCE_EXTRAS, DecEl, DecFn};
         let span = crate::common::Span::point(0);
         let name_key = self.next_class_name_key.take();
         let saved_strict = self.strict;
         self.strict = true;
+        // A decorated class (see `decorate`): its own decorators are
+        // evaluated first, before the class scope exists.
+        let decorated = class.has_decorators();
+        let class_decs = if decorated {
+            match self.decorator_values(&class.decorators) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.strict = saved_strict;
+                    return Err(e);
+                }
+            }
+        } else {
+            Vec::new()
+        };
         self.scopes.push(alloc::collections::BTreeMap::new());
         let r = (|| -> Result<Reg, CompileError> {
             let inner = class.id.as_ref().map(|id| String::from(&*id.name));
@@ -27405,11 +27525,22 @@ impl Compiler {
             // ordinary constructor call (no step of its own between creating
             // `this` and the body). Not under dynamic scoping in the
             // constructor, whose bindings the host's environments hold.
-            let has_instance_elems = class.body.iter().any(|m| match m {
-                ClassMember::Field(fd) => !fd.is_static,
-                ClassMember::Method(m) => !m.is_static && matches!(m.key, PropertyKey::Private(_)),
-                _ => false,
-            });
+            // (A decorated instance method / getter / setter may add extra
+            // initializers, which run in the field initializer.)
+            let inst_method_decs = decorated
+                && class.body.iter().any(|m| {
+                    matches!(m, ClassMember::Method(m) if !m.is_static
+                        && m.auto_accessor == AutoAccessor::No
+                        && !m.decorators.is_empty())
+                });
+            let has_instance_elems = inst_method_decs
+                || class.body.iter().any(|m| match m {
+                    ClassMember::Field(fd) => !fd.is_static,
+                    ClassMember::Method(m) => {
+                        !m.is_static && matches!(m.key, PropertyKey::Private(_))
+                    }
+                    _ => false,
+                });
             // Every class binds the cell (`undefined` without instance
             // elements), so that a `super()` in a nested class's constructor
             // never reaches an enclosing class's. Without instance elements
@@ -27448,10 +27579,15 @@ impl Compiler {
             // Elements, in order. Static fields and blocks run after all of
             // them; instance fields are gathered into the initializer.
             enum Static<'c> {
-                // The key register, the initializer, and the key's name when it
-                // is not computed.
-                Field(Reg, Option<&'c Expr>, Option<String>),
-                PrivateField(String, Option<&'c Expr>),
+                // The key register, the initializer, the key's name when it
+                // is not computed, and a decorated field's cells.
+                Field(
+                    Reg,
+                    Option<&'c Expr>,
+                    Option<String>,
+                    Option<(String, String)>,
+                ),
+                PrivateField(String, Option<&'c Expr>, Option<(String, String)>),
                 Block(&'c [Stmt]),
             }
             // Private methods/accessors (name binding + method cells), installed
@@ -27461,7 +27597,35 @@ impl Compiler {
             let mut statics: Vec<Static<'_>> = Vec::new();
             let mut fields: Vec<FieldDef<'_>> = Vec::new();
             let mut field_free: BTreeSet<String> = BTreeSet::new();
+            // A decorated class's elements awaiting the application phase,
+            // and the cells a decorated auto-accessor hands its backing field.
+            let mut dec_els: Vec<DecEl> = Vec::new();
+            let mut pending_backing: Option<(String, String)> = None;
+            let mut dec_cells = 0usize;
+            let mut new_dec_cells = |c: &mut Compiler| -> Result<(String, String), CompileError> {
+                let n = dec_cells;
+                dec_cells += 1;
+                let inits = alloc::format!("\0dfi{n}");
+                let extras = alloc::format!("\0dfx{n}");
+                c.dec_bind_list(&inits)?;
+                c.dec_bind_list(&extras)?;
+                Ok((inits, extras))
+            };
+            if inst_method_decs {
+                self.dec_bind_list(DEC_INSTANCE_EXTRAS)?;
+            }
+            // An auto-accessor's computed key, evaluated once for its getter
+            // and setter.
+            let mut accessor_key: Option<Reg> = None;
             for m in &class.body {
+                // A decorated class element's decorators, ahead of its key.
+                let decs = match m {
+                    ClassMember::Method(mm) if decorated => {
+                        self.decorator_values(&mm.decorators)?
+                    }
+                    ClassMember::Field(fd) if decorated => self.decorator_values(&fd.decorators)?,
+                    _ => Vec::new(),
+                };
                 match m {
                     ClassMember::Method(m) if !m.is_static && m.kind == MethodKind::Constructor => {
                     }
@@ -27505,6 +27669,39 @@ impl Compiler {
                         let cb = self.bind_hidden_cell(&cell, true, false)?;
                         self.write_var(cb, func);
                         let pb = private_binding(n);
+                        if decorated && !decs.is_empty() {
+                            let key = self.read_hidden(&pb)?;
+                            if m.auto_accessor == AutoAccessor::Getter {
+                                let (inits, extras) = new_dec_cells(self)?;
+                                pending_backing = Some((inits.clone(), extras.clone()));
+                                let set_cell = alloc::format!(
+                                    "\0pm{}set #{n}",
+                                    if m.is_static { "s" } else { "i" }
+                                );
+                                dec_els.push(DecEl::Accessor {
+                                    is_static: m.is_static,
+                                    private: true,
+                                    key,
+                                    get: DecFn::Cell(cell.clone()),
+                                    set: Some(DecFn::Cell(set_cell)),
+                                    decs,
+                                    inits,
+                                    extras,
+                                });
+                            } else {
+                                dec_els.push(DecEl::PrivateMethod {
+                                    is_static: m.is_static,
+                                    kind: match m.kind {
+                                        MethodKind::Get => 1,
+                                        MethodKind::Set => 2,
+                                        _ => 0,
+                                    },
+                                    key,
+                                    cell: cell.clone(),
+                                    decs,
+                                });
+                            }
+                        }
                         let list = if m.is_static {
                             &mut static_private
                         } else {
@@ -27531,7 +27728,13 @@ impl Compiler {
                         }
                     }
                     ClassMember::Method(m) => {
-                        let key = self.class_key(&m.key)?;
+                        let key = match (m.auto_accessor, accessor_key.take()) {
+                            (AutoAccessor::Setter, Some(k)) => k,
+                            _ => self.class_key(&m.key)?,
+                        };
+                        if m.auto_accessor == AutoAccessor::Getter {
+                            accessor_key = Some(key);
+                        }
                         let (obj, home) = if m.is_static {
                             (f, CTOR_NAME)
                         } else {
@@ -27558,43 +27761,140 @@ impl Compiler {
                             MethodKind::Set => 2,
                             _ => 0,
                         };
-                        self.ops.push(Op::DefineMethod {
-                            obj,
-                            key,
-                            func,
-                            kind,
-                        });
+                        if !decorated {
+                            self.ops.push(Op::DefineMethod {
+                                obj,
+                                key,
+                                func,
+                                kind,
+                            });
+                        } else if m.auto_accessor == AutoAccessor::Getter && !decs.is_empty() {
+                            let (inits, extras) = new_dec_cells(self)?;
+                            pending_backing = Some((inits.clone(), extras.clone()));
+                            dec_els.push(DecEl::Accessor {
+                                is_static: m.is_static,
+                                private: false,
+                                key,
+                                get: DecFn::Reg(func),
+                                set: None,
+                                decs,
+                                inits,
+                                extras,
+                            });
+                        } else if let (
+                            AutoAccessor::Setter,
+                            Some(DecEl::Accessor {
+                                set: set @ None, ..
+                            }),
+                        ) = (m.auto_accessor, dec_els.last_mut())
+                        {
+                            *set = Some(DecFn::Reg(func));
+                        } else {
+                            dec_els.push(DecEl::Method {
+                                is_static: m.is_static,
+                                kind,
+                                key,
+                                func,
+                                decs,
+                            });
+                        }
                     }
                     ClassMember::Field(fd) if fd.is_static => {
+                        // A decorated field, or a decorated accessor's backing
+                        // field: its cells.
+                        let dec = if fd.auto_accessor {
+                            pending_backing.take()
+                        } else if !decs.is_empty() {
+                            Some(new_dec_cells(self)?)
+                        } else {
+                            None
+                        };
                         if let PropertyKey::Private(n) = &fd.key {
-                            statics
-                                .push(Static::PrivateField(String::from(&**n), fd.value.as_ref()));
+                            if let (Some((inits, extras)), false) = (&dec, fd.auto_accessor) {
+                                let key = self.read_hidden(&private_binding(n))?;
+                                dec_els.push(DecEl::Field {
+                                    is_static: true,
+                                    private: true,
+                                    key,
+                                    decs,
+                                    inits: inits.clone(),
+                                    extras: extras.clone(),
+                                });
+                            }
+                            statics.push(Static::PrivateField(
+                                String::from(&**n),
+                                fd.value.as_ref(),
+                                dec,
+                            ));
                         } else {
                             let key = self.class_key(&fd.key)?;
                             let name = match &fd.key {
                                 PropertyKey::Computed(_) => None,
                                 other => Some(static_key(other)?),
                             };
-                            statics.push(Static::Field(key, fd.value.as_ref(), name));
+                            if let Some((inits, extras)) = &dec {
+                                dec_els.push(DecEl::Field {
+                                    is_static: true,
+                                    private: false,
+                                    key,
+                                    decs,
+                                    inits: inits.clone(),
+                                    extras: extras.clone(),
+                                });
+                            }
+                            statics.push(Static::Field(key, fd.value.as_ref(), name, dec));
                         }
                     }
                     ClassMember::Field(fd) => {
+                        let dec = if fd.auto_accessor {
+                            pending_backing.take()
+                        } else if !decs.is_empty() {
+                            Some(new_dec_cells(self)?)
+                        } else {
+                            None
+                        };
+                        // (The decorated field's key, for its decorators.)
+                        let mut dec_key = None;
                         let key = match &fd.key {
                             PropertyKey::Private(n) => {
                                 let b = private_binding(n);
+                                if dec.is_some() && !fd.auto_accessor {
+                                    dec_key = Some((self.read_hidden(&b)?, true));
+                                }
                                 field_free.insert(b.clone());
                                 FieldKey::Private(b)
                             }
                             PropertyKey::Computed(_) => {
                                 let k = self.class_key(&fd.key)?;
+                                dec_key = Some((k, false));
                                 let name = alloc::format!("\0fk{}", fields.len());
                                 let b = self.bind_hidden_cell(&name, true, false)?;
                                 self.write_var(b, k);
                                 field_free.insert(name.clone());
                                 FieldKey::Hidden(name)
                             }
-                            other => FieldKey::Static(static_key(other)?),
+                            other => {
+                                let k = static_key(other)?;
+                                if dec.is_some() {
+                                    dec_key = Some((self.key_constant(&k), false));
+                                }
+                                FieldKey::Static(k)
+                            }
                         };
+                        if let Some((inits, extras)) = &dec {
+                            field_free.insert(inits.clone());
+                            field_free.insert(extras.clone());
+                            if let (Some((key, private)), false) = (dec_key, fd.auto_accessor) {
+                                dec_els.push(DecEl::Field {
+                                    is_static: false,
+                                    private,
+                                    key,
+                                    decs,
+                                    inits: inits.clone(),
+                                    extras: extras.clone(),
+                                });
+                            }
+                        }
                         if let Some(e) = &fd.value {
                             let mut d = BTreeSet::new();
                             let mut n = BTreeSet::new();
@@ -27605,6 +27905,7 @@ impl Compiler {
                         fields.push(FieldDef {
                             key,
                             init: fd.value.as_ref(),
+                            dec,
                         });
                     }
                     ClassMember::StaticBlock { body, .. } => statics.push(Static::Block(body)),
@@ -27626,10 +27927,37 @@ impl Compiler {
                     }
                     _ => {}
                 }
-                init_defs.push(FieldDef { key: k, init: None });
+                init_defs.push(FieldDef {
+                    key: k,
+                    init: None,
+                    dec: None,
+                });
+            }
+            // A decorated class's instance-method extra initializers, after
+            // the private methods and before the fields.
+            if inst_method_decs {
+                field_free.insert(String::from(DEC_INSTANCE_EXTRAS));
+                init_defs.push(FieldDef {
+                    key: FieldKey::Extra(String::from(DEC_INSTANCE_EXTRAS)),
+                    init: None,
+                    dec: None,
+                });
             }
             init_defs.extend(fields);
             let fields = init_defs;
+            // A decorated class's application phase (every element evaluated):
+            // the metadata object, then each element's decorators and
+            // definition.
+            let mut dec_state: Option<(Reg, Reg)> = None;
+            if decorated {
+                let meta = match sup {
+                    Some(sp) => self.dec_step(DEC_META_NEW, alloc::vec![sp]),
+                    None => self.dec_step(DEC_META_NEW, Vec::new()),
+                };
+                let static_extras = self.dec_new_list();
+                self.dec_apply_elements(&dec_els, f, proto, meta, static_extras)?;
+                dec_state = Some((meta, static_extras));
+            }
             // Static private methods/accessors go on the constructor now.
             for k in &static_private {
                 match k {
@@ -27688,15 +28016,41 @@ impl Compiler {
                     });
                 }
             }
+            // A decorated class: its class decorators (whose result is the
+            // class from here on: the binding, the static elements'
+            // receiver), then `Symbol.metadata`.
+            let mut class_extras = None;
+            let recv = match dec_state {
+                Some((meta, _)) => {
+                    let nf = if class_decs.is_empty() {
+                        f
+                    } else {
+                        let name = match (&inner, name_key) {
+                            (Some(n), _) => self.constant_str(n),
+                            (None, Some(k)) => k,
+                            (None, None) => self.constant_str(name_hint),
+                        };
+                        let ce = self.dec_new_list();
+                        class_extras = Some(ce);
+                        self.dec_apply_op(DK_CLASS, f, name, &class_decs, meta, ce)
+                    };
+                    self.dec_step(DEC_META_SET, alloc::vec![nf, meta]);
+                    nf
+                }
+                None => f,
+            };
             if let Some(b) = inner_b {
-                self.write_var(Binding { tdz: false, ..b }, f);
+                self.write_var(Binding { tdz: false, ..b }, recv);
                 if self.dyn_fn
                     && let Some(n) = &inner
                     && let Some(envb) = self.scopes.last().and_then(|s| s.get(ENV_NAME)).copied()
                 {
                     let env = self.read_var(envb);
-                    self.env_op(EK_INIT, 0, alloc::vec![env, f], n, ENV_INIT_CONST);
+                    self.env_op(EK_INIT, 0, alloc::vec![env, recv], n, ENV_INIT_CONST);
                 }
+            }
+            if let Some((_, static_extras)) = dec_state {
+                self.dec_step(DEC_RUN_EXTRA, alloc::vec![static_extras, recv]);
             }
             for st in statics {
                 // `static C = class { static { … } }` under a non-computed key:
@@ -27708,26 +28062,36 @@ impl Compiler {
                 // field's does).
                 let anon_class =
                     |e: &Option<&Expr>| matches!(e, Some(Expr::Class(c)) if c.id.is_none());
+                // (So does a decorated field: its definition steps are the
+                // field initializer's.)
                 let one_field = match &st {
-                    Static::Field(_, e, Some(name)) if anon_class(e) => {
-                        Some((FieldKey::Static(name.clone()), *e))
+                    Static::Field(_, e, Some(name), dec) if anon_class(e) || dec.is_some() => {
+                        Some((FieldKey::Static(name.clone()), *e, dec.clone()))
                     }
-                    Static::Field(key, e, None) if anon_class(e) => {
+                    Static::Field(key, e, None, dec) if anon_class(e) || dec.is_some() => {
                         // A computed key: hand its value to the initializer
                         // through a hidden cell.
                         let b = self.bind_hidden_cell(STATIC_FIELD_KEY, true, false)?;
                         self.write_var(b, *key);
-                        Some((FieldKey::Hidden(String::from(STATIC_FIELD_KEY)), *e))
+                        Some((
+                            FieldKey::Hidden(String::from(STATIC_FIELD_KEY)),
+                            *e,
+                            dec.clone(),
+                        ))
                     }
-                    Static::PrivateField(n, e) if anon_class(e) => {
-                        Some((FieldKey::Private(private_binding(n)), *e))
+                    Static::PrivateField(n, e, dec) if anon_class(e) || dec.is_some() => {
+                        Some((FieldKey::Private(private_binding(n)), *e, dec.clone()))
                     }
                     _ => None,
                 };
-                if let Some((key, init)) = one_field {
+                if let Some((key, init, dec)) = one_field {
                     let mut free = BTreeSet::new();
                     if let FieldKey::Private(b) | FieldKey::Hidden(b) = &key {
                         free.insert(b.clone());
+                    }
+                    if let Some((inits, extras)) = &dec {
+                        free.insert(inits.clone());
+                        free.insert(extras.clone());
                     }
                     if let Some(e) = init {
                         let mut d = BTreeSet::new();
@@ -27736,7 +28100,7 @@ impl Compiler {
                     }
                     free.remove(THIS_NAME);
                     free.remove(NT_NAME);
-                    let defs = [FieldDef { key, init }];
+                    let defs = [FieldDef { key, init, dec }];
                     let init = self.class_element_closure(
                         CTOR_NAME,
                         ClosureSpec::class_element(&[], &[], "", None, &defs, free),
@@ -27747,7 +28111,7 @@ impl Compiler {
                     self.ops.push(Op::CallSpread {
                         dst: v,
                         callee: init,
-                        this: f,
+                        this: recv,
                         args: none,
                         name: None,
                     });
@@ -27757,17 +28121,17 @@ impl Compiler {
                 // field (SetFunctionName once the value exists).
                 let named = matches!(
                     &st,
-                    Static::Field(_, Some(e), _) | Static::PrivateField(_, Some(e))
+                    Static::Field(_, Some(e), _, _) | Static::PrivateField(_, Some(e), _)
                         if is_anonymous_fn_def(e)
                 );
                 let body: Vec<Stmt> = match &st {
-                    Static::Field(_, Some(e), _) | Static::PrivateField(_, Some(e)) => {
+                    Static::Field(_, Some(e), _, _) | Static::PrivateField(_, Some(e), _) => {
                         alloc::vec![Stmt::Return {
                             argument: Some(Box::new((*e).clone())),
                             span,
                         }]
                     }
-                    Static::Field(_, None, _) | Static::PrivateField(_, None) => Vec::new(),
+                    Static::Field(_, None, _, _) | Static::PrivateField(_, None, _) => Vec::new(),
                     Static::Block(b) => b.to_vec(),
                 };
                 let thunk = self.class_element_closure(
@@ -27780,25 +28144,25 @@ impl Compiler {
                 self.ops.push(Op::CallSpread {
                     dst: v,
                     callee: thunk,
-                    this: f,
+                    this: recv,
                     args: none,
                     name: None,
                 });
                 match st {
-                    Static::Field(key, _, _) if named => self.ops.push(Op::DefineMethod {
-                        obj: f,
+                    Static::Field(key, _, _, _) if named => self.ops.push(Op::DefineMethod {
+                        obj: recv,
                         key,
                         func: v,
                         kind: 4,
                     }),
-                    Static::Field(key, _, _) => self.ops.push(Op::DefineData {
-                        obj: f,
+                    Static::Field(key, _, _, _) => self.ops.push(Op::DefineData {
+                        obj: recv,
                         key,
                         src: v,
                         attrs: 7,
                         cache: Default::default(),
                     }),
-                    Static::PrivateField(n, _) => {
+                    Static::PrivateField(n, _, _) => {
                         if named {
                             // Name it `#n` (defined on a scratch object).
                             let scratch = self.alloc();
@@ -27814,7 +28178,7 @@ impl Compiler {
                         }
                         let key = self.private_key(&n)?;
                         self.ops.push(Op::PrivateDefine {
-                            obj: f,
+                            obj: recv,
                             key,
                             src: v,
                             cache: Default::default(),
@@ -27823,7 +28187,10 @@ impl Compiler {
                     Static::Block(_) => {}
                 }
             }
-            Ok(f)
+            if let Some(ce) = class_extras {
+                self.dec_step(DEC_RUN_EXTRA, alloc::vec![ce, recv]);
+            }
+            Ok(recv)
         })();
         self.scopes.pop();
         self.strict = saved_strict;

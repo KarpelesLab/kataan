@@ -1771,6 +1771,14 @@ const N_WASM_EXCEPTION: u16 = 1507;
 /// `WebAssembly.Exception.prototype.getArg` / `.is`.
 const N_WASM_EXN_GETARG: u16 = 1508;
 const N_WASM_EXN_IS: u16 = 1509;
+/// A decorator context's `addInitializer` (bound to its state object).
+const N_DEC_ADD_INIT: u16 = 1510;
+/// A decorator access object's `get` (bound to its state object).
+const N_DEC_ACCESS_GET: u16 = 1511;
+/// A decorator access object's `set`.
+const N_DEC_ACCESS_SET: u16 = 1512;
+/// A decorator access object's `has`.
+const N_DEC_ACCESS_HAS: u16 = 1513;
 /// `WebAssembly.compileStreaming(source)` / `instantiateStreaming(source, imports)`.
 const N_WASM_COMPILE_STREAMING: u16 = 1500;
 const N_WASM_INSTANTIATE_STREAMING: u16 = 1501;
@@ -3119,6 +3127,7 @@ mod base64;
 mod call;
 pub(crate) use call::sort_binary_insertion;
 mod convert;
+mod decorate;
 mod expr;
 mod gc;
 #[cfg(test)]
@@ -5293,6 +5302,7 @@ impl Interp {
                 "unscopables",
                 "dispose",
                 "asyncDispose",
+                "metadata",
             ] {
                 let sym = self.well_known_symbol(name);
                 self.realm.set_property(sym_ctor, name, sym);
@@ -10287,6 +10297,8 @@ impl crate::nbvm::VmHost for Interp {
         };
         // Bit 4: an object literal's (enumerable) definition.
         let enumerable = kind & 4 != 0;
+        // Bit 8: a decorated method, defined as it is (no SetFunctionName).
+        let keep_name = kind & crate::nbvm::DEFINE_KEEP_NAME != 0;
         let kind = kind & 3;
         // The property key and (SetFunctionName: a symbol key names the
         // function `[description]`) the function's name, each evaluation of
@@ -10307,12 +10319,13 @@ impl crate::nbvm::VmHost for Interp {
         let (name, fname): (&str, &[u8]) = (&name, &fname);
         // A closure whose synthesized `name` already reads `fname` (a
         // method compiled under its static key's name) keeps it as it is.
-        let named = self
-            .realm
-            .vm_fn_meta_value(f, "name")
-            .and_then(|m| m.as_handle())
-            .and_then(|m| self.realm.string_leaf_bytes(Handle::from_raw(m)))
-            .is_some_and(|b| b == fname);
+        let named = keep_name
+            || self
+                .realm
+                .vm_fn_meta_value(f, "name")
+                .and_then(|m| m.as_handle())
+                .and_then(|m| self.realm.string_leaf_bytes(Handle::from_raw(m)))
+                .is_some_and(|b| b == fname);
         let nv = if named {
             None
         } else {
@@ -10321,20 +10334,22 @@ impl crate::nbvm::VmHost for Interp {
         if self.define_method_fast(o, f, name, nv, kind, enumerable) {
             return Ok(());
         }
-        let nv = match nv {
-            Some(v) => v,
-            None => self.new_str_bytes(fname.to_vec()),
-        };
-        let nd = self.realm.new_object();
-        self.realm.set_property(nd, "value", nv);
-        self.realm
-            .set_property(nd, "writable", NanBox::boolean(false));
-        self.realm
-            .set_property(nd, "enumerable", NanBox::boolean(false));
-        self.realm
-            .set_property(nd, "configurable", NanBox::boolean(true));
-        self.apply_descriptor(f, "name", nd, true)
-            .map_err(exec_to_host)?;
+        if !keep_name {
+            let nv = match nv {
+                Some(v) => v,
+                None => self.new_str_bytes(fname.to_vec()),
+            };
+            let nd = self.realm.new_object();
+            self.realm.set_property(nd, "value", nv);
+            self.realm
+                .set_property(nd, "writable", NanBox::boolean(false));
+            self.realm
+                .set_property(nd, "enumerable", NanBox::boolean(false));
+            self.realm
+                .set_property(nd, "configurable", NanBox::boolean(true));
+            self.apply_descriptor(f, "name", nd, true)
+                .map_err(exec_to_host)?;
+        }
         let desc = self.realm.new_object();
         match kind {
             1 => {
@@ -10362,6 +10377,15 @@ impl crate::nbvm::VmHost for Interp {
             return Err(exec_to_host(e));
         }
         Ok(())
+    }
+
+    fn decorator_op(
+        &mut self,
+        mode: u8,
+        flags: u8,
+        args: &[NanBox],
+    ) -> Result<NanBox, crate::nbvm::HostError> {
+        self.decorator_step(mode, flags, args).map_err(exec_to_host)
     }
 
     fn define_data(
