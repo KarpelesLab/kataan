@@ -1821,8 +1821,8 @@ through `kataan run` by `tests/host_cjs.rs`).
   directory, and may import `.json` without `with { type: "json" }`.
 - **Left**: synchronous `require(esm)`; `.wasm` imports; import maps;
   `NODE_PATH`/global folders; `require.extensions`/`Module._load` hooks;
-  source-map remapping of runtime stacks (runtime frames carry the module
-  file's own positions since 2026-12-06: §4.6).
+  source maps beyond stack traces (`--enable-source-maps` maps stack frames
+  since 2026-12-07: §4.6).
 
 ### 4.3 Web platform globals — **largely landed**
 
@@ -2580,16 +2580,61 @@ positions are the module file's own (the wrapper's two lines subtracted);
 TS stripping keeps columns. Uncaught errors print the source line, a caret
 and the stack. Cost: `new Error()` in a hot loop ~1.3–1.45× and
 `try { throw new Error } catch {}` ~1.35× of before; `bench/run.sh`
-unchanged. Tests: `tests/stack_traces.rs` over `testdata/stack/` (user
-frames line-for-line against Node 22, interpreted / default / eager).
-Gaps: no `at async f` frames for awaiting callers (only the resumed
-function's own), no built-in frames (`at Array.map (<anonymous>)`), the
-`eval at …` origin of eval frames, a binary operator's own column
-(`1n + 1` reports the statement), V8's `Module` receiver name, a native
-call chain more than one compiled activation deep with no handed-back op
-between (its middle frames are not seen), and source maps.
+unchanged. Tests: `tests/stack_traces.rs` over `testdata/stack/` (frames
+line-for-line against Node 22, interpreted / default / eager).
 
-Still open: source-map-aware stack traces, a permission model, JSX.
+**Stack traces, the V8 gaps closed (2026-12-07).**
+- *Async frames*: a promise job that resumes an async function notes its
+  frame cell (`Realm::vm_resumed`); a capture follows the cell's result
+  promise to the one `await` registered on it (`at async f`, at that
+  `await`, with the method's receiver: `at async K.n`), on through
+  `Promise.all` / `allSettled` / `any` element reactions (`at async
+  Promise.all (index i)`) and promises resolved with another (an async
+  function returning a promise). Reads only reactions: nothing runs.
+- *Built-in frames*: a built-in called while VM code runs gets a `NATIVE`
+  frame record — the host's call / construct dispatch, the VM's own loops
+  (array higher-order methods, Map/Set `forEach`, `replace`, `Array.from`,
+  `new Set`, `JSON.*`, `Object.keys/values/entries`, `String`) and every
+  generator resumption (`at g.next`) — rendered as V8's (`at Array.map
+  (<anonymous>)`, `at new Promise`, `at JSON.parse`, `Function.from`,
+  `String.replace`); none for `call` / `apply`, `Reflect.apply/construct`,
+  the `Error` constructors, `new Array` or operators (`+x`, a template).
+- *Eval origin*: eval and `Function(…)` code records where it was compiled
+  (`at eval (eval at f (file:l:c), <anonymous>:l:c)`, nested evals naming
+  the outer origin; `CallSite.getEvalOrigin`), cached per call site.
+- *Columns*: a binary operator / `in` / `instanceof` and an assignment at
+  the operator token (`srcpos::SEEK_OP`), a template substitution at the
+  substitution, a unary operator at itself, `GetIterator` at the iterable
+  and a for-of step at its binding, an object pattern's check at its first
+  property, a class heritage at the heritage, a reserved-word method call
+  at its paren; ops that may run user code without being calls note their
+  site, so a callee's caller no longer shows a stale position.
+- *Compiled call chains*: a compiled property site's get / set helper notes
+  its inline cache (site word tagged `0b11`), so a getter / setter it runs
+  — and a caller compiled code entered natively — keep their positions;
+  the aarch64 baseline body's own site tables now answer `call_pcs_to` /
+  `cache_site_pc` (macOS arm64 lost those frames). Bench instruction counts
+  unchanged.
+- *Uncaught errors*: a plain script's (the CLI fast path) print Node's
+  report too; the caret goes under the throw (`Realm::vm_throw_at`, a
+  rethrow's included; a module's, as Node, under the error's first frame);
+  a namespace receiver is `Module` (`@@toStringTag` naming).
+- *Source maps*: `kataan run --enable-source-maps` (also from
+  `NODE_OPTIONS`) maps frames through a script's `//# sourceMappingURL=`
+  map (beside it or an inline `data:` URL; revision 3, Base64 VLQ,
+  `nbvm::source_map`), and an uncaught error's source line too.
+Cost: `new Error()` / throw–catch loops +2.6% instructions; `bench/run.sh`
+unchanged. Fixtures: `async`, `builtins`, `eval`, `columns`, `compiled`,
+`uncaught/`, `sourcemap/` under `testdata/stack/`.
+Gaps: an inlined method frame has no name or receiver (`at file:l:c` for
+V8's `at P.b`); a plain script's top level is `at file:l:c`, not Node's
+CommonJS `Object.<anonymous>`; a compiled body without a pc map (an
+optimized one) can misplace a spread's frame; destructuring steps are at
+the initializer, not each element; index source maps (`sections`) and
+`sourcesContent` are not read; error *messages* still differ from V8's
+in places (`o.nope is not a function`, `Cannot mix BigInt …`).
+
+Still open: a permission model, JSX.
 
 ---
 
