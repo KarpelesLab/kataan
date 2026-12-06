@@ -3988,6 +3988,21 @@ impl NumGen {
                     self.int_keep_check = true;
                 }
             }
+            // (A string switch's case pick, `set_int_clobbers`.)
+            GenericOp::Interp { .. }
+                if self.int_clobbers(pc) != super::GPR_ALL
+                    && self.in_spec(pc)
+                    && self.copy_label(pc).is_some()
+                    && self
+                        .live_int_gprs(pc)
+                        .iter()
+                        .all(|&(_, i)| self.int_clobbers(pc) & (1 << i) == 0) =>
+            {
+                if int_keep_check() {
+                    self.int_save(a, pc);
+                    self.int_keep_check = true;
+                }
+            }
             _ => {
                 self.int_save(a, pc);
                 self.int_saved = true;

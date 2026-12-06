@@ -308,6 +308,70 @@ const WANT_SWITCH: &str =
     "6800|bad op 1|bad op NaN|bad op 1.5|bad op [object Object]|-391596|72500\n";
 
 #[test]
+fn switch_dispatch_leaves() {
+    // A speculative interpreter loop whose default case constructs what it
+    // throws (the `new` leaves the fast version), and string switches over
+    // global arrays read through copies, replaced and grown between runs.
+    let source = r#"
+        const log = [];
+        // An interpreter loop whose default case throws a fresh error (the `new`
+        // leaves the fast version), constructors with side effects and that throw.
+        let made = 0;
+        class BadOp extends Error { constructor(m) { super(m); made++; } }
+        class Loud { constructor(x) { log.push('loud ' + x); if (x > 7) throw new RangeError('in ctor ' + x); this.x = x; } }
+        function run(code, kind) {
+          const st = [0, 0, 0, 0];
+          let sp = 0, pc = 0, acc = 0;
+          for (;;) {
+            const op = code[pc++];
+            switch (op) {
+              case 0: st[sp++] = code[pc++]; break;
+              case 1: { const b = st[--sp]; st[sp - 1] = (st[sp - 1] + b) | 0; break; }
+              case 2: acc = (acc + st[sp - 1]) | 0; break;
+              case 3: if (--st[sp - 1] > 0) pc = 2; break;
+              case 4: return acc;
+              default:
+                if (kind === 1) throw new BadOp('bad ' + op);
+                if (kind === 2) throw new Loud(op);
+                throw new Error('op ' + op);
+            }
+          }
+        }
+        let t = 0;
+        for (let r = 0; r < 3000; r++) {
+          const prog = r % 500 === 499 ? [0, 50, 2, 3, 9] : [0, 40, 2, 3, 4];
+          try { t = (t + run(prog, r % 3)) | 0; } catch (e) { log.push(e.constructor.name + ':' + e.message); }
+        }
+        log.push(t, made);
+        // A string switch over a global array read through a copy, the array
+        // replaced and grown mid-loop.
+        let words = ['a', 'bb', 'ccc', 'a', 'zz'];
+        function cls(w) { switch (w) { case 'a': return 1; case 'bb': return 2; case 'ccc': return 3; case 'dd': return 4; default: return 0; } }
+        let c = 0;
+        for (let i = 0; i < 20000; i++) {
+          c += cls(words[i % words.length]);
+          if (i === 9000) words = ['dd', 'ccc'];
+          if (i === 15000) words.push(1.5, undefined, 'bb');
+        }
+        log.push(c);
+        const lists = [['a', 'bb'], ['ccc', 'zz', 'dd', 'a'], [, 'bb', 'a'], ['dd']];
+        let g = lists[0];
+        let d = 0;
+        for (let k = 0; k < 8; k++) {
+          for (let i = 0; i < 3000; i++) d += cls(g[i % g.length]);
+          g = lists[k & 3];
+          if (k === 5) lists[3][1] = 'a';
+        }
+        log.push(d);
+        console.log(log.join('|'));
+    "#;
+    same_everywhere(
+        source,
+        "BadOp:bad 9|Error:op 9|loud 9|RangeError:in ctor 9|BadOp:bad 9|Error:op 9|loud 9|RangeError:in ctor 9|2455080|2|42597|43500\n",
+    );
+}
+
+#[test]
 fn for_in_enumeration() {
     let source = r#"
         const log = [];

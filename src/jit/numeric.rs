@@ -1870,6 +1870,31 @@ fn const_int32_bits<'a>(
     found
 }
 
+/// Whether op `pc` is a `new` that only ever makes what a `throw` right
+/// after it throws (`default: throw new Error('bad op ' + op)` in an
+/// interpreter loop's `switch`): a `Construct` no inlined guard serves,
+/// then, straight on (no branch, handler or other call between), a `throw`.
+/// In a speculative region's fast version it leaves for the plain copy
+/// before doing anything, as that `throw` would (`jit::compile_generic`):
+/// it is no call there, and changes nothing.
+pub(super) fn throw_tail(ops: &[GenericOp], bytecode: &[Op], pc: usize) -> bool {
+    if !matches!(ops.get(pc), Some(GenericOp::Construct { .. }))
+        || ops
+            .iter()
+            .any(|o| matches!(o, GenericOp::InlineGuard { call, .. } if *call as usize == pc))
+    {
+        return false;
+    }
+    for q in pc + 1..(pc + 8).min(ops.len()) {
+        match (&ops[q], bytecode.get(q)) {
+            (GenericOp::Interp { .. }, Some(Op::Throw { .. })) => return true,
+            (GenericOp::Const { .. } | GenericOp::Move { .. } | GenericOp::Nop, _) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Whether region op `op` may run arbitrary code (a call that is not an
 /// inline `Math` function): a speculative version needs a call-free body.
 /// In a loop nest's region (`nest`), an
@@ -8093,6 +8118,9 @@ pub(super) const GPR_ALL: u8 = 0x1f;
 /// [`NumGen::set_int_clobbers`]'s bit of `r10` (`int32::GPRS`' last).
 pub(super) const GPR_R10: u8 = 0x10;
 
+/// [`NumGen::set_int_clobbers`]'s bit of `r9` (`int32::GPRS`' fourth).
+pub(super) const GPR_R9: u8 = 0x08;
+
 /// Whether a Number's truncation (`to_int32`: the bitwise operators' and
 /// `~x`'s) is tested for the "indefinite" integer against the code's constant
 /// word, one instruction (`KATAAN_JIT_INTCONST=0` turns it off, read once per
@@ -8807,6 +8835,7 @@ fn plan_regions_sa(
                 in_arm(pc)
                     || !generic_region_op(&ops[pc], &bytecode[pc], sa_at(sa, pc))
                     || spec_int_op(&ops[pc], &bytecode[pc], sa_at(sa, pc))
+                    || throw_tail(ops, bytecode, pc)
             })
             // (Nor a loop with an inlined `new` or `super(…)`: its fresh
             // adds take their values from the register file, which an
@@ -9006,6 +9035,7 @@ fn plan_regions_sa(
             && !(head..=end).any(|pc| {
                 !in_arm(pc)
                     && region_call_in(&ops[pc], &bytecode[pc], sa_at(sa, pc), !loops.is_empty())
+                    && !throw_tail(ops, bytecode, pc)
             }) {
             let target = |q: usize| {
                 ops.iter()
@@ -11140,7 +11170,9 @@ fn plan_nests(
         (numnest_enabled()
             || (h..=e).any(|pc| generic_region_op(&ops[pc], &bytecode[pc], sa_at(sa, pc))))
             && !(h..=e).any(|pc| {
-                region_call_in(&ops[pc], &bytecode[pc], sa_at(sa, pc), true) && !push_arm(pc)
+                region_call_in(&ops[pc], &bytecode[pc], sa_at(sa, pc), true)
+                    && !push_arm(pc)
+                    && !throw_tail(ops, bytecode, pc)
             })
     };
     // Per back-edge (as in `backs`): the inner back-edges of the nest it heads.
@@ -11785,7 +11817,9 @@ fn plan_spec_sa(
         if r.is_cold(pc) {
             continue;
         }
-        if region_call_in(op, &bytecode[pc], sa_at(sa, pc), !r.loops.is_empty()) {
+        if region_call_in(op, &bytecode[pc], sa_at(sa, pc), !r.loops.is_empty())
+            && !throw_tail(ops, bytecode, pc)
+        {
             if specalloc_log() {
                 std::eprintln!(
                     "[specalloc] region {head}..={end}: no spec, op {pc} calls: {op:?} / {:?}",
@@ -11952,6 +11986,8 @@ fn plain_views_ok(r: &Region, ops: &[GenericOp], bytecode: &[Op]) -> bool {
                 reads = true;
                 true
             }
+            // (A `new` whose object a `throw` throws: a leave.)
+            (GenericOp::Construct { .. }, _) if throw_tail(ops, bytecode, pc) => true,
             // (A return leaves the region.)
             (GenericOp::Ret { .. }, _) => true,
             (GenericOp::CallWithMethod { .. }, bc) => super::inline_math_got(bc).is_some(),
@@ -11984,6 +12020,17 @@ fn plain_views_ok(r: &Region, ops: &[GenericOp], bytecode: &[Op]) -> bool {
                 | Op::Neg { .. }
                 | Op::BitNot { .. }
                 | Op::RequireObjectCoercible { .. },
+            ) => true,
+            // A string switch's case pick, a compare with a short literal,
+            // a literal's word, a `throw`: inline reads, every other path
+            // (a helper, the interpreter's op) a leave in the fast version
+            // (`generic_region_op`).
+            (
+                GenericOp::Interp { .. },
+                Op::SwitchStr { .. }
+                | Op::StrEqConst { .. }
+                | Op::NewString { .. }
+                | Op::Throw { .. },
             ) => true,
             (
                 GenericOp::Const { .. }
@@ -12196,6 +12243,27 @@ fn plan_views(
                     hit
                 })
         });
+        // (Copies of one register that only reads of one global binding
+        // write: their reads, as far as the binding goes, `ViewSrc::Global`.)
+        let copied_global = writers.first().and_then(|&w| copied(w)).and_then(|s| {
+            if !writers.iter().all(|&w| copied(w) == Some(s)) {
+                return None;
+            }
+            let mut loads = (r.head..=r.end).filter(|&pc| {
+                let mut hit = false;
+                for_each_write(&bytecode[pc], &mut |d| hit |= d == s);
+                hit || written_reg(&bytecode[pc]) == Some(s)
+            });
+            let first = loads.next()?;
+            let Op::LoadGlobal { name: n, dst, .. } = &bytecode[first] else {
+                return None;
+            };
+            (*dst == s
+                && loads.all(|pc| {
+                    matches!(&bytecode[pc], Op::LoadGlobal { name, dst, .. } if name == n && *dst == s)
+                }))
+            .then_some(first)
+        });
         let src = match (writers.first(), alias) {
             (None, _) => ViewSrc::Fixed,
             (Some(_), Some(s)) => ViewSrc::Alias(s),
@@ -12205,6 +12273,14 @@ fn plan_views(
                 let name = |pc: usize| match &bytecode[pc] {
                     Op::LoadGlobal { name, .. } => Some(name.as_str()),
                     _ => None,
+                };
+                let first = copied_global.unwrap_or(first);
+                let writers: Vec<usize> = match copied_global {
+                    Some(_) => (r.head..=r.end)
+                        .filter(|&pc| matches!(&bytecode[pc], Op::LoadGlobal { .. }))
+                        .filter(|&pc| name(pc) == name(first))
+                        .collect(),
+                    None => writers,
                 };
                 match name(first) {
                     Some(n)

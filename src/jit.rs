@@ -11850,6 +11850,18 @@ impl JitFunction {
         num.set_int_clobbers(
             (0..ops.len())
                 .map(|i| {
+                    // A string switch's case pick in a fast version: its
+                    // memo read (`p_switch_memo`, the arena pinned) takes
+                    // `rax`, `rcx`, `rdx`, `r9`, `r10` and `r11`; its miss
+                    // leaves the version.
+                    if matches!(bytecode.get(i), Some(crate::nbvm::Op::SwitchStr { .. }))
+                        && matches!(ops[i], GenericOp::Interp { .. })
+                        && numeric::int_keep_enabled()
+                        && num.in_spec(i)
+                        && a.pinned()
+                    {
+                        return numeric::GPR_R9 | numeric::GPR_R10;
+                    }
                     let GenericOp::GetProp { obj, site, .. } = ops[i] else {
                         return numeric::GPR_ALL;
                     };
@@ -20152,13 +20164,24 @@ impl JitFunction {
                     site,
                     cache,
                     pc,
-                } => {
+                } => 'construct: {
                     let args = call_args.get(site as usize)?;
                     if !ok(dst) || !ok(ctor) || args.iter().any(|&r| !ok(r)) {
                         return None;
                     }
                     if pc as usize != op_idx {
                         return None;
+                    }
+                    // A `new` whose object a `throw` throws, in a speculative
+                    // loop's fast version (which makes no call): a leave,
+                    // the plain copy constructs and throws.
+                    if num.in_region(op_idx)
+                        && num.in_spec(op_idx)
+                        && numeric::throw_tail(ops, bytecode, op_idx)
+                    {
+                        let bail = num.spec_bail(&mut a, op_idx)?;
+                        a.jmp(bail);
+                        break 'construct;
                     }
                     let site_ptr = *call_sites.get(cache as usize)?;
                     let slow = a.new_label();
