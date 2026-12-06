@@ -1016,11 +1016,37 @@ between it and the JS it calls back into. Tested by `nbexec::gc_tests`
 (persisted values intact after minor and full collections, values a host call
 holds across heavy re-entry, finalizers before teardown; also under
 `KATAAN_GC_THRESHOLD=256 KATAAN_GC_VERIFY=panic` and `KATAAN_GC_MINOR=0`) and by
-`tests/ffi_smoke.c` (`kt_wrap` finalizers run by a collection). **Remaining for
+`tests/ffi_smoke.c` (`kt_wrap` finalizers run by a collection). **The Rust
+handle scope has landed — collection inside a long host call:**
+`Interp::register_scoped_fn` / `register_scoped_constructor` (and the
+`register_global_*` forms, `HostScope::register_fn`, `Interp::with_scope`) take a
+closure over a `HostScope` (`src/nbexec/host_scope.rs`, the
+`napi_handle_scope` analog) that never holds a bare value: `this`, the arguments
+and everything it obtains are `Local`s — indices into the realm's handle stack
+(`HostRoots::handles`), a root of every collection and forwarded by the
+compacting one; immediates live in the `Local` itself. Locals are branded with
+their scope's lifetime (`for<'s>` closures, invariant brand), so one cannot
+outlive its scope (compile-fail doctests); nested scopes (`scope`,
+`scope_escape`, `adopt` for slices that mix scopes) release a loop iteration's
+slots; `with_ctx` bridges to the bare `Ctx` API with collection off. The
+existing `register_fn` / `Ctx` API is unchanged (its closures still run
+uncollectable). A scoped call that is the first host call since a linked VM
+crossing (or a built-in relayed to it) runs under an active root scope over that
+crossing: its `call` / `construct` of a VM function enters it with collection
+on, and the host frame is itself a safepoint before each such call (the linked
+contexts' frames + root/handle stacks + interpreter roots), so a host loop
+calling a loop-free JS allocator collects. Tested by `nbexec::gc_tests`: a
+scoped host function calling a JS allocator 1,000,000 times peaks at ~17k live
+objects (1.8M before) with every held value (an object graph, a string, kept
+results, its arguments) intact, also from a `forEach` callback and nested inside
+another scoped call; construct/throw/panic paths leave no handle or root-scope
+state; under `KATAAN_GC_VERIFY=panic KATAAN_GC_THRESHOLD=256`, `KATAAN_GC_MINOR=0`
+and `KATAAN_JIT=eager|0`. `examples/embed_host_fn.rs` shows it. **Remaining for
 §4.0:** `nbvm` host-native fault-through (only reachable once the VM is the
-primary path); collection *inside* a long host call that loops calling back into
-JS (it waits until the call returns; it would need the host frame's values
-rooted — a Rust handle scope — and the call armed as a root scope); and
+primary path); the C ABI's callbacks hold only persistent slots and could run
+scoped the same way (their `kt_call`/`kt_construct` through the scoped call
+path) but still run uncollectable; `new` of a scoped host constructor does not
+collect inside (its call is numbered second after the crossing); and
 migrating a sentinel builtin onto the registry. GC no longer blocks that, but
 it is not free: a registry builtin would be a `Cell::HostFn` in every realm
 `install_globals` builds, held outside the heap (snapshots drop the closures),

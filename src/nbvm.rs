@@ -9985,12 +9985,19 @@ fn vm_safepoint(ctx: &mut Ctx, funcs: &[FnProto], program: &[Op], regs: &[NanBox
 /// microtasks. (Its compiled windows are on this thread's register stack,
 /// which every collection roots whole: `jit_stack_collection_roots`.)
 fn link_roots(ctx: &Ctx, roots: &mut Vec<Handle>) {
+    link_roots_of(&ctx.realm.host_roots.links, roots);
+}
+
+/// [`link_roots`] of the crossings `links` (the realm's
+/// `host_roots.links`), for a collection the host starts itself: a scoped
+/// host function's safepoint (`crate::nbexec::HostScope`).
+pub(crate) fn link_roots_of(links: &[crate::realm::host_roots::HostLink], roots: &mut Vec<Handle>) {
     fn push(roots: &mut Vec<Handle>, v: NanBox) {
         if let Some(raw) = v.as_handle() {
             roots.push(Handle::from_raw(raw));
         }
     }
-    for &link in &ctx.realm.host_roots.links {
+    for &link in links {
         let addr = link.ctx;
         // SAFETY: a link names a context that crossed into the host and is
         // suspended in that crossing (`with_host`) until the link is popped,

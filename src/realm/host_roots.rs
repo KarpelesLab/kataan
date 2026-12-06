@@ -64,7 +64,10 @@
 //!   property) goes through `Interp::audit_hold`.
 //!
 //! The collector does not move objects, so a copy of a value is as good a
-//! root as the original, and nothing needs updating afterwards.
+//! root as the original, and nothing needs updating afterwards. (Scoped host
+//! functions, `crate::nbexec::HostScope`, go one step further: their values
+//! live only in [`handles`](HostRoots::handles), which the compacting
+//! collector forwards, and they reach them by index.)
 
 use crate::nanbox::NanBox;
 use alloc::vec::Vec;
@@ -94,6 +97,11 @@ pub(crate) struct HostLink {
 pub(crate) struct HostRoots {
     /// Values host frames hold across a re-entry: roots of every collection.
     pub(crate) vals: Vec<NanBox>,
+    /// The handle stack of scoped host code (`crate::nbexec::HostScope`):
+    /// each heap value a `Local` names, by index. Roots of every collection,
+    /// and forwarded by the compacting one (a `Local` is an index, so it
+    /// follows its value).
+    pub(crate) handles: Vec<NanBox>,
     /// VM-to-host crossings currently on the Rust stack.
     pub(crate) crossings: u32,
     /// The crossings among them made from a fully published context,

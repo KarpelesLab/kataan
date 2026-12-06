@@ -53,8 +53,25 @@
 //!   "first called since the crossing", and no root scope can become active
 //!   — nothing can be armed — anywhere between it and the code it re-enters;
 //!   a VM run it re-enters is not the outermost, so collection is off there.
-//!   (So a host function that loops calling back into JS does not collect
-//!   until it returns.)
+//!   (So a host function registered this way that loops calling back into JS
+//!   does not collect until it returns.)
+//! - **Scoped host functions** (`Interp::register_scoped_fn`, `HostScope`)
+//!   hold no bare values at all: `this`, the arguments and everything they
+//!   obtain are `Local`s, indices into the realm's handle stack
+//!   (`HostRoots::handles`, a root of every collection, forwarded by the
+//!   compacting one). When such a call is the first host call since a
+//!   linked crossing (or a built-in relayed to it) — exactly when a
+//!   built-in's root scope would be active — it runs under an active scope
+//!   over that crossing: its `call` / `construct` of a VM function enters it
+//!   with collection on, and the host frame is itself a safepoint before each
+//!   one (`host_scope_safepoint`: the linked contexts' frames, the root
+//!   stack, the handle stack and the interpreter's own roots), so even a loop
+//!   of calls to a loop-free JS function collects. The frames between the
+//!   crossing and the closure (`call_with_this`, `call_host_fn`) use nothing
+//!   they hold after it returns but the result. (`new` of a scoped host
+//!   constructor does not qualify: `construct` numbers itself before it
+//!   calls the closure, so that call is not the first since the crossing and
+//!   collects nothing inside — conservative, not required.)
 //! - **Top-level `Interp::with_ctx` values** are bare handles valid until the
 //!   next collecting run (`Interp::run`): an embedder persists what it keeps.
 

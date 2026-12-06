@@ -9563,11 +9563,13 @@ impl Realm {
         r.extend(self.symbols_by_id.values().copied());
         r.extend(self.unit_strings.iter().flatten().copied());
         r.extend(self.literal_ropes.iter().flatten().map(|(_, _, h)| *h));
-        // Host persistent handles keep their (object) values alive across calls.
+        // Host persistent handles keep their (object) values alive across calls,
+        // and scoped host code's handle stack its values within one.
         r.extend(
             self.host_persistent
                 .iter()
                 .flatten()
+                .chain(self.host_roots.handles.iter())
                 .filter_map(|nb| nb.as_handle().map(Handle::from_raw)),
         );
         // Forward-safety JIT shadow roots (empty today — see `jit_shadow_roots`).
@@ -9687,6 +9689,7 @@ impl Realm {
                 .flatten()
                 .chain(self.jit_shadow_roots.iter())
                 .chain(self.host_roots.vals.iter())
+                .chain(self.host_roots.handles.iter())
                 .filter_map(|nb| nb.as_handle().map(Handle::from_raw)),
         );
         // Register files VM frames lent to an accessor they run.
@@ -10590,6 +10593,7 @@ impl Realm {
             intl_protos,
             host_persistent,
             host_native_state,
+            host_roots,
             typed_len_protos,
             owed_fn_protos,
             coll_default,
@@ -10646,7 +10650,11 @@ impl Realm {
             }
             // Host persistent handles: forward each pinned *object* value so the
             // slot the embedder reads through stays valid after relocation.
-            for slot in host_persistent.iter_mut().flatten() {
+            for slot in host_persistent
+                .iter_mut()
+                .flatten()
+                .chain(host_roots.handles.iter_mut())
+            {
                 if let Some(raw) = slot.as_handle() {
                     *slot = NanBox::handle(forward(Handle::from_raw(raw)).to_raw());
                 }

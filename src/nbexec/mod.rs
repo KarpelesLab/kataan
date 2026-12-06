@@ -739,7 +739,7 @@ struct AtomicsWaiter {
 pub struct HostFn {
     name: String,
     length: u32,
-    call: HostCallback,
+    call: HostCall,
     /// Whether `new f(...)` is allowed: `register_constructor` sets this, so the
     /// closure runs as a `[[Construct]]` (with a fresh `this`); a plain
     /// `register_fn` leaves it `false` and `new f()` is a `TypeError`.
@@ -754,15 +754,25 @@ pub struct HostFn {
 pub type HostCallback =
     alloc::boxed::Box<dyn FnMut(&mut Ctx<'_>, NanBox, &[NanBox]) -> Result<NanBox, NanBox>>;
 
+/// A host function's closure: over bare values ([`Interp::register_fn`]) or
+/// over [`Local`]s in a [`HostScope`] ([`Interp::register_scoped_fn`]).
+enum HostCall {
+    Raw(HostCallback),
+    Scoped(host_scope::ScopedCallback),
+}
+
 /// The context handle a registered host function ([`Interp::register_fn`]) uses
 /// to talk back to the engine: construct values, read/write properties, throw
 /// JS errors, coerce arguments, and re-enter JS by calling other functions
 /// (`ROADMAP.md` §4.0). It borrows the interpreter for the duration of one host
 /// call; values it hands out are ordinary [`NanBox`] handles that stay valid
-/// while the call runs — no collection happens while a host closure is on the
-/// stack — but **not** across calls: the collector runs whenever the program
-/// allocates enough, host functions registered or not, so a value the host
-/// keeps for later goes through [`persist`](Self::persist).
+/// while the call runs — no collection happens while a closure registered
+/// with [`Interp::register_fn`] is on the stack — but **not** across calls: the
+/// collector runs whenever the program allocates enough, host functions
+/// registered or not, so a value the host keeps for later goes through
+/// [`persist`](Self::persist). (A host function that loops calling back into
+/// JS, and should let that JS collect, is a scoped one instead:
+/// [`Interp::register_scoped_fn`], [`HostScope`].)
 pub struct Ctx<'c> {
     interp: &'c mut Interp,
 }
@@ -3097,6 +3107,8 @@ mod gc;
 mod gc_tests;
 mod generator;
 mod host_roots;
+mod host_scope;
+pub use host_scope::{HostScope, Local};
 mod intl_aliases;
 mod intl_fmt;
 mod iter_plain;
@@ -5793,14 +5805,19 @@ impl Interp {
         F: FnMut(&mut Ctx<'_>, NanBox, &[NanBox]) -> Result<NanBox, NanBox> + 'static,
     {
         let ctor = self.register_host_fn(name, length, true, f);
-        // Give it a `prototype` object with a back-reference `constructor`.
+        self.give_host_ctor_prototype(ctor);
+        ctor
+    }
+
+    /// Gives the host constructor `ctor` a `prototype` object with a
+    /// back-reference `constructor`.
+    fn give_host_ctor_prototype(&mut self, ctor: NanBox) {
         if let Some(ch) = ctor.as_handle().map(Handle::from_raw) {
             let proto = self.realm.new_object();
             self.realm.set_hidden_property(proto, "constructor", ctor);
             self.realm
                 .set_property(ch, "prototype", NanBox::handle(proto.to_raw()));
         }
-        ctor
     }
 
     /// [`register_constructor`](Self::register_constructor) plus
@@ -5819,11 +5836,26 @@ impl Interp {
     where
         F: FnMut(&mut Ctx<'_>, NanBox, &[NanBox]) -> Result<NanBox, NanBox> + 'static,
     {
+        self.register_host_call(
+            name,
+            length,
+            is_constructor,
+            HostCall::Raw(alloc::boxed::Box::new(f)),
+        )
+    }
+
+    fn register_host_call(
+        &mut self,
+        name: &str,
+        length: u32,
+        is_constructor: bool,
+        call: HostCall,
+    ) -> NanBox {
         let id = self.host_fns.len() as u32;
         self.host_fns.push(Some(HostFn {
             name: String::from(name),
             length,
-            call: alloc::boxed::Box::new(f),
+            call,
             is_constructor,
         }));
         let h = self.realm.new_host_fn(id);
@@ -5946,26 +5978,40 @@ impl Interp {
         // `call_with_this` gave this call: then no root scope opened on its
         // behalf (by a built-in it reaches without a numbered call) can count
         // as "the first host call since the crossing", so nothing between it
-        // and the code it re-enters is ever armed to collect — the values its
-        // Rust frame holds (`this`, `args`, its locals) need no rooting (see
-        // "Host functions" in `gc`).
+        // and the code it re-enters is ever armed to collect — the values a
+        // bare closure's Rust frame holds (`this`, `args`, its locals) need no
+        // rooting (see "Host functions" in `gc`). A scoped closure holds
+        // nothing but rooted locals: when its own call (numbered before the
+        // bump) is the first since a linked crossing, it runs in an active
+        // scope over it, and the VM functions it calls may collect.
+        let active = match hf.call {
+            HostCall::Scoped(_) => self.realm.host_roots.activation(self.call_serial),
+            HostCall::Raw(_) => 0,
+        };
         let outer_serial = self.call_serial;
         let hr = &mut self.realm.host_roots;
         hr.serial = hr.serial.wrapping_add(1);
         self.call_serial = hr.serial;
+        let saved = self.scoped_saved();
         let caught = {
-            let mut ctx = Ctx { interp: self };
+            let interp = &mut *self;
+            #[cfg_attr(feature = "std", allow(unused_mut))]
+            let mut run = || match &mut hf.call {
+                HostCall::Raw(f) => f(&mut Ctx { interp }, this, args),
+                HostCall::Scoped(f) => interp.run_scoped_host_fn(f, active, this, args),
+            };
             #[cfg(feature = "std")]
             {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    (hf.call)(&mut ctx, this, args)
-                }))
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
             }
             #[cfg(not(feature = "std"))]
             {
-                Ok::<Result<NanBox, NanBox>, ()>((hf.call)(&mut ctx, this, args))
+                Ok::<Result<NanBox, NanBox>, ()>(run())
             }
         };
+        if caught.is_err() {
+            self.unwind_scoped_host_fn(saved);
+        }
         // The `&mut self` borrow is free; restore the closure to its slot.
         self.call_serial = outer_serial;
         self.host_fns[id as usize] = Some(hf);

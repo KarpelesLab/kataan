@@ -8,9 +8,14 @@
 //! calling a script-supplied callback or `construct`ing a class, introspecting
 //! values (`type_of`/`is_array`/`array_get`/`own_keys`), and attaching opaque
 //! Rust state to a JS object with `set_native_state`/`native_state` (napi_wrap).
+//!
+//! Then the scoped form, `register_scoped_fn`: the closure holds `Local`s in a
+//! `HostScope` (napi_handle_scope) instead of bare values, so a host function
+//! that loops calling back into JS lets that JS's garbage be collected while
+//! it runs.
 
 use kataan::parser::Parser;
-use kataan::{Ctx, Interp, NanBox};
+use kataan::{Ctx, HostScope, Interp, Local, NanBox};
 
 fn main() {
     let mut interp = Interp::new();
@@ -95,6 +100,35 @@ fn main() {
         Ok(cx.number(f64::from(next)))
     });
 
+    // 7. A scoped host function: `reduceCalls(f, n, init)` folds `f(acc, i)`
+    // over `0..n`. Every value it touches is a `Local` rooted in its scope, so
+    // the collector may run inside each `f` call (it would not under a plain
+    // `register_fn` closure); a nested scope per iteration releases the
+    // iteration's locals.
+    interp.register_global_scoped_fn("reduceCalls", 3, |s, _this, args| {
+        let f = args.first().copied().unwrap_or(s.undefined());
+        let n = s.to_number(args.get(1).copied().unwrap_or(s.undefined()))? as u32;
+        let mut acc = args.get(2).copied().unwrap_or(s.undefined());
+        for i in 0..n {
+            acc = s.scope_escape(|s| {
+                let idx = s.number(f64::from(i));
+                let undef = s.undefined();
+                // (`adopt`: the outer scope's `acc` in a slice of this scope's.)
+                s.call(f, undef, &[s.adopt(acc), idx])
+            })?;
+        }
+        Ok(acc)
+    });
+    // A helper over locals: generic in the scope's brand.
+    fn label<'s>(s: &mut HostScope<'s>, v: Local<'_>) -> Result<Local<'s>, Local<'s>> {
+        let text = format!("<{}>", s.to_string(v)?);
+        Ok(s.string(&text))
+    }
+    interp.register_global_scoped_fn("label", 1, |s, _this, args| {
+        let v = args.first().copied().unwrap_or(s.undefined());
+        label(s, v)
+    });
+
     let src = r#"
         var out = [];
         out.push("hypot(3,4) = " + hypot(3, 4));
@@ -108,6 +142,10 @@ fn main() {
         out.push("originOf(Point) = " + originOf(Point));
         var c = makeCounter();
         out.push("counter = " + bump(c) + "," + bump(c) + "," + bump(c));
+        var big = reduceCalls(function (acc, i) {
+            return { n: acc.n + i, junk: new Array(16).fill(i) };
+        }, 200000, { n: 0 });
+        out.push("reduceCalls = " + big.n + " " + label(big.junk.length));
         out.join("\n");
     "#;
 

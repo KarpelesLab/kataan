@@ -860,3 +860,224 @@ fn native_state_finalizer_runs_at_collection_not_teardown() {
     drop(interp);
     assert_eq!(fin.get(), 51);
 }
+
+// --- scoped host functions: collection inside a long host call (`HostScope`) ---
+
+/// An interpreter with scoped host functions: `pump(f, n)` calls `f(i)` for
+/// `i` in `0..n` (each call in a nested scope), checking every result, while
+/// holding values it made before the loop, its arguments, and every
+/// [`keep_every`]th result; it records the most live objects it saw into `peak` and
+/// returns a summary of what it held, re-read after the loop.
+/// How often `pump` keeps a result: every 100,000th, or every 1,000th under
+/// `KATAAN_GC_VERIFY` (whose kept-alive swept objects make a million calls
+/// with a tiny trigger quadratic), with the call counts scaled to match.
+fn keep_every() -> usize {
+    if verifying() { 1_000 } else { 100_000 }
+}
+
+fn scoped_interp(peak: &alloc::rc::Rc<core::cell::Cell<usize>>) -> Interp {
+    use super::{HostScope, Local};
+    let mut interp = Interp::new();
+    let pk = peak.clone();
+    interp.register_global_scoped_fn("pump", 2, move |s, _this, args| {
+        let f = args.first().copied().unwrap_or(s.undefined());
+        let n = match args.get(1) {
+            Some(&v) => s.to_number(v)? as usize,
+            None => 0,
+        };
+        // Held across every call: an object graph, a string, an array of kept
+        // results, and the arguments themselves.
+        let held = s.new_object();
+        let tag = s.string("held-tag");
+        s.set(held, "tag", tag);
+        let one = s.number(1.0);
+        let x = s.string("x".repeat(40).as_str());
+        let inner = s.new_array(&[one, x]);
+        s.set(held, "inner", inner);
+        let kept = s.new_array(&[]);
+        let mut bad = 0usize;
+        for i in 0..n {
+            let r = s.scope_escape(|s: &mut HostScope<'_>| {
+                let arg = s.number(i as f64);
+                let undef = s.undefined();
+                let r = s.call(f, undef, &[arg])?;
+                let got = s.get(r, "i")?;
+                Ok(s.boolean(got.as_number() == Some(i as f64)))
+            })?;
+            if r.as_boolean() != Some(true) {
+                bad += 1;
+            }
+            if i % keep_every() == 0 {
+                // Keep this one (called again: the nested scope's is gone).
+                let arg = s.number(i as f64);
+                let undef = s.undefined();
+                let v = s.call(f, undef, &[arg])?;
+                let len = s.array_len(kept).unwrap_or(0);
+                s.array_set(kept, len, v);
+                pk.set(pk.get().max(s.live_objects()));
+            }
+        }
+        // Everything held is intact (and the slots did not pile up).
+        let tag = s.get(held, "tag")?;
+        let tag = s.to_string(tag)?;
+        let inner = s.get(held, "inner")?;
+        let x = s.array_get(inner, 1);
+        let x = s.to_string(x)?;
+        let mut kept_ok = 0;
+        for k in 0..s.array_len(kept).unwrap_or(0) {
+            let v = s.array_get(kept, k);
+            let i = s.get(v, "i")?;
+            let sv = s.get(v, "s")?;
+            let sv = s.to_string(sv)?;
+            let want = k * keep_every();
+            if i.as_number() == Some(want as f64) && sv == format!("v{want}") {
+                kept_ok += 1;
+            }
+        }
+        let still_callable = s.is_callable(f);
+        let summary = format!(
+            "{tag},{},{bad},{kept_ok},{still_callable},{}",
+            x.len(),
+            s.slots()
+        );
+        Ok(s.string(&summary))
+    });
+    // `twice(f, x)`: `f(f(x))`, through `scope_escape`.
+    interp.register_global_scoped_fn("twice", 2, |s, _this, args| {
+        let (f, x) = (args[0], args[1]);
+        let undef = s.undefined();
+        let once = s.scope_escape(|s| s.call(f, undef, &[x]))?;
+        s.call(f, undef, &[once])
+    });
+    interp.register_global_scoped_constructor("Box2", 1, |s, this, args| {
+        let v = args.first().copied().unwrap_or(s.undefined());
+        s.set(this, "v", v);
+        if v.is_null() {
+            return Err(s.type_error("null box"));
+        }
+        Ok(s.undefined())
+    });
+    interp.register_global_scoped_fn("make", 2, |s, _this, args| {
+        let (c, v) = (args[0], args[1]);
+        s.construct(c, &[v])
+    });
+    interp.register_global_scoped_fn(
+        "boom",
+        0,
+        |_s, _this, _args| -> Result<Local<'_>, Local<'_>> {
+            panic!("scoped host function panics")
+        },
+    );
+    interp
+}
+
+#[test]
+fn scoped_host_function_collects_while_it_loops_calling_js() {
+    let peak = alloc::rc::Rc::new(core::cell::Cell::new(0));
+    let mut interp = scoped_interp(&peak);
+    // A million calls, each allocating an object and a string: 2M heap cells
+    // if nothing were collected before `pump` returns (it holds ~17k at most).
+    let k = keep_every();
+    let v = run_on(
+        &mut interp,
+        &format!(
+            "pump(function (i) {{ return {{ i: i, s: 'v' + i }}; }}, {})",
+            10 * k
+        ),
+    );
+    assert_eq!(v, "held-tag,40,0,10,true,39");
+    assert!(
+        verifying() || peak.get() < 300_000,
+        "the host call's callees were not collected: peak {} live objects",
+        peak.get()
+    );
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+    // From a callback a built-in calls (relayed to), and from inside
+    // another scoped call.
+    let v = run_on(
+        &mut interp,
+        &format!(
+            "var out = [];
+             [3, 4].forEach(function (k) {{
+               out.push(pump(function (i) {{ return {{ i: i, s: 'v' + i, k: k }}; }}, {}));
+             }});
+             out.push(twice(function (x) {{
+               return pump(function (i) {{ return {{ i: i, s: 'v' + i }}; }}, {}) + '|' + x;
+             }}, 'a'));
+             out.join(';')",
+            k + k / 2 + 1,
+            k + 1
+        ),
+    );
+    assert_eq!(
+        v,
+        "held-tag,40,0,2,true,15;held-tag,40,0,2,true,15;\
+         held-tag,40,0,2,true,15|held-tag,40,0,2,true,15|a"
+    );
+    assert!(
+        verifying() || peak.get() < 300_000,
+        "peak {} live objects",
+        peak.get()
+    );
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+}
+
+#[test]
+fn scoped_host_functions_construct_throw_and_unwind() {
+    let peak = alloc::rc::Rc::new(core::cell::Cell::new(0));
+    let mut interp = scoped_interp(&peak);
+    let v = run_on(
+        &mut interp,
+        "var b = new Box2(5);
+         var r = [b.v, b instanceof Box2, make(Box2, 'm').v];
+         try { new Box2(null); } catch (e) { r.push(e instanceof TypeError, e.message); }
+         try { make(Box2, null); } catch (e) { r.push(e.message); }
+         try { twice(function (x) { throw new RangeError('in ' + x); }, 'cb'); } catch (e) { r.push(e.message); }
+         try { boom(); } catch (e) { r.push(e.message); }
+         function C(x) { this.x = x; for (var z = 0; z < 50000; z++) { var t = { z: z }; } }
+         r.push(make(C, 9).x, twice(function (x) { return x + 1; }, 1));
+         r.join()",
+    );
+    assert_eq!(
+        v,
+        "5,true,m,true,null box,null box,in cb,host function panicked,9,3"
+    );
+    // A panicking scoped call left no slots or root-scope state behind.
+    let hr = &interp.realm().host_roots;
+    assert!(hr.handles.is_empty() && hr.vals.is_empty() && hr.scope == 0);
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+}
+
+#[test]
+fn with_scope_reads_and_builds_values_at_top_level() {
+    let mut interp = Interp::new();
+    let slot = interp.with_scope(|s| {
+        let o = s.new_object();
+        let name = s.string("kept");
+        s.set(o, "name", name);
+        let n = s.number(2.5);
+        let arr = s.new_array(&[o, n]);
+        let first = s.array_get(arr, 0);
+        assert!(s.is_array(arr) && s.strict_equals(o, first));
+        assert_eq!(s.slots(), 4);
+        s.scope(|inner| {
+            let tmp = inner.new_object();
+            assert_eq!(inner.slots(), 1);
+            assert!(!inner.strict_equals(tmp, o));
+        });
+        assert_eq!(s.slots(), 4);
+        s.persist(arr)
+    });
+    assert!(interp.realm().host_roots.handles.is_empty());
+    let v = run_on(&mut interp, &format!("{CHURN} 0"));
+    assert_eq!(v, "0");
+    let got = interp.with_scope(|s| {
+        let a = s.persistent(slot);
+        let o = s.array_get(a, 0);
+        let name = s.get(o, "name").expect("name");
+        let name = s.to_string(name).expect("string");
+        let n = s.array_get(a, 1).as_number();
+        format!("{name},{n:?}")
+    });
+    assert_eq!(got, "kept,Some(2.5)");
+}

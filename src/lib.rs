@@ -262,8 +262,9 @@ pub use error::{Error, Result};
 pub use limits::{Limits, WasmLimits};
 pub use nanbox::NanBox;
 // The embedding surface (`ROADMAP.md` §4.0): register Rust closures as JS
-// functions (`Interp::register_fn`) and talk back to the engine through `Ctx`.
-pub use nbexec::{Ctx, HostCallback, Interp};
+// functions (`Interp::register_fn`) and talk back to the engine through `Ctx`,
+// or through a `HostScope` of rooted `Local`s (`Interp::register_scoped_fn`).
+pub use nbexec::{Ctx, HostCallback, HostScope, Interp, Local};
 
 /// The crate version, from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
