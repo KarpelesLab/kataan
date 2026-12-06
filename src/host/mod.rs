@@ -17,6 +17,8 @@ pub mod fetch;
 pub mod fs;
 pub mod lazy;
 pub mod messaging;
+#[cfg(feature = "net")]
+mod net;
 pub mod node;
 #[cfg(feature = "module")]
 pub mod nodelib;

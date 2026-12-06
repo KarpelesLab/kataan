@@ -10,6 +10,12 @@
 //! ([`super::cjs`]) exposes as `node:` builtins to both `require` and
 //! `import`.
 //!
+//! The networking modules (`net`, `tls`, `http`, `https`, `dns`) and
+//! `readline` are **lazy** ([`LAZY`]): the registry holds a getter for each
+//! that evaluates the module (and, for the networking ones, registers the
+//! native primitives of `super::net`) on first use, so they cost a
+//! program that never touches them nothing.
+//!
 //! **No sandbox**: `fs` and `child_process` are unrestricted, as in Node
 //! without `--permission` (the CLI has no permission model yet).
 
@@ -30,6 +36,129 @@ const LIBS: [(&str, &str); 10] = [
     // A no-op without the `wasi` feature (no native primitives).
     ("wasi", include_str!("js/wasi.js")),
 ];
+
+/// A module evaluated on first use: its name, its source (a function of
+/// `(lib, host)` returning its exports), the export names an ES module
+/// `import` of it sees, and whether it needs the networking primitives.
+pub(super) type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
+
+/// The lazy modules (see the module docs). A test checks each export list
+/// against what the module returns.
+pub(super) const LAZY: [LazyLib; 8] = [
+    (
+        "net",
+        include_str!("js/net.js"),
+        &[
+            "BlockList", "Server", "Socket", "SocketAddress", "Stream", "connect",
+            "createConnection", "createServer", "getDefaultAutoSelectFamily",
+            "getDefaultAutoSelectFamilyAttemptTimeout", "isIP", "isIPv4", "isIPv6",
+            "setDefaultAutoSelectFamily", "setDefaultAutoSelectFamilyAttemptTimeout",
+        ],
+        true,
+    ),
+    (
+        "tls",
+        include_str!("js/tls.js"),
+        &[
+            "CLIENT_RENEG_LIMIT", "CLIENT_RENEG_WINDOW", "DEFAULT_CIPHERS", "DEFAULT_ECDH_CURVE",
+            "DEFAULT_MAX_VERSION", "DEFAULT_MIN_VERSION", "SecureContext", "Server", "TLSSocket",
+            "checkServerIdentity", "connect", "createSecureContext", "createServer", "getCiphers",
+            "rootCertificates",
+        ],
+        true,
+    ),
+    (
+        "http",
+        include_str!("js/http.js"),
+        &[
+            "Agent", "ClientRequest", "IncomingMessage", "METHODS", "OutgoingMessage",
+            "STATUS_CODES", "Server", "ServerResponse", "createServer", "get", "globalAgent",
+            "maxHeaderSize", "request", "setMaxIdleHTTPParsers", "validateHeaderName",
+            "validateHeaderValue",
+        ],
+        true,
+    ),
+    (
+        "https",
+        include_str!("js/https.js"),
+        &["Agent", "Server", "createServer", "get", "globalAgent", "request"],
+        true,
+    ),
+    (
+        "dns",
+        include_str!("js/dns.js"),
+        &[
+            "ADDRCONFIG", "ALL", "V4MAPPED", "getDefaultResultOrder", "lookup", "promises",
+            "setDefaultResultOrder",
+        ],
+        true,
+    ),
+    (
+        "dns/promises",
+        "(function (lib) { return lib.dns.promises; })",
+        &["getDefaultResultOrder", "lookup", "setDefaultResultOrder"],
+        true,
+    ),
+    (
+        "readline",
+        include_str!("js/readline.js"),
+        &[
+            "Interface", "clearLine", "clearScreenDown", "createInterface", "cursorTo",
+            "emitKeypressEvents", "moveCursor", "promises",
+        ],
+        false,
+    ),
+    (
+        "readline/promises",
+        "(function (lib) { return lib.readline.promises; })",
+        &["Interface", "Readline", "createInterface"],
+        false,
+    ),
+];
+
+/// Defines the getters of the [`LAZY`] modules on the registry `lib`.
+fn define_lazy(interp: &mut Interp, lib: crate::heap::Handle, host: NanBox) {
+    let lib_slot = interp.persist(NanBox::handle(lib.to_raw()));
+    let host_slot = interp.persist(host);
+    for (i, &(name, ..)) in LAZY.iter().enumerate() {
+        let get = interp.register_fn(name, 0, move |cx, _this, _args| {
+            load_lazy(cx, i, lib_slot, host_slot)
+        });
+        interp
+            .realm_mut()
+            .define_fresh_accessor(lib, name, (get, NanBox::undefined()), false);
+    }
+}
+
+/// Evaluates lazy module `i` and replaces its getter with its exports.
+fn load_lazy(
+    cx: &mut crate::nbexec::Ctx<'_>,
+    i: usize,
+    lib_slot: u32,
+    host_slot: u32,
+) -> Result<NanBox, NanBox> {
+    let (name, src, _, net) = LAZY[i];
+    let lib = cx.persistent(lib_slot);
+    let host = cx.persistent(host_slot);
+    #[cfg(feature = "net")]
+    if net
+        && !cx.has_own(host, "netConnect")
+        && let Some(h) = host.as_handle()
+    {
+        super::net::install(cx, crate::heap::Handle::from_raw(h));
+    }
+    #[cfg(not(feature = "net"))]
+    let _ = net;
+    let factory = match super::cjs::run_source(cx.interp_mut(), src) {
+        Ok(f) => f,
+        Err(crate::nbexec::ExecError::Throw(v)) => return Err(v),
+        Err(_) => return Err(cx.error(&alloc::format!("node:{name} failed to load"))),
+    };
+    let exports = cx.call(factory, NanBox::undefined(), &[lib, host])?;
+    cx.delete(lib, name);
+    cx.set(lib, name, exports);
+    Ok(exports)
+}
 
 /// Runs the module sources on `interp` and returns the registry object
 /// (`{ events, stream, fs, … }`, keyed by builtin name).
@@ -63,5 +192,8 @@ pub fn install(interp: &mut Interp) -> NanBox {
     }
     interp.realm_mut().delete_property(g, "__kataan_lib");
     interp.realm_mut().delete_property(g, "__kataan_lib_host");
+    if let Some(l) = lib.as_handle() {
+        define_lazy(interp, crate::heap::Handle::from_raw(l), host);
+    }
     lib
 }

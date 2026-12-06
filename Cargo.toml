@@ -38,7 +38,7 @@ required-features = ["cli"]
 # `crypto` is in the default set so `Math.random` is seeded from real OS entropy
 # (purecrypto's CSPRNG); the no_std core drops it and falls back to a best-effort
 # entropy mix (cycle counter + clock + ASLR), never a fixed seed.
-default = ["std", "regex", "intl", "intl-tz-names", "module", "host", "cli", "crypto", "fetch", "compression", "jit", "pool-alloc", "wasi"]
+default = ["std", "regex", "intl", "intl-tz-names", "module", "host", "cli", "crypto", "fetch", "net", "compression", "jit", "pool-alloc", "wasi"]
 std = ["alloc"]
 alloc = []
 
@@ -62,6 +62,10 @@ host = ["std"]
 # WHATWG `fetch` (+ `Headers`/`Request`/`Response`, ROADMAP.md §4.4) over the
 # pure-Rust `rsurl` HTTP(S) client on its `purecrypto` TLS backend.
 fetch = ["host", "dep:rsurl", "dep:compcol"]
+# `node:net` / `node:http` / `node:https` / `node:tls` / `node:dns` (TCP over
+# std sockets on threads completing into the event loop; TLS over the
+# pure-Rust `purecrypto` stack, client and server, with its embedded CA roots).
+net = ["host", "module", "dep:purecrypto", "purecrypto/tls", "purecrypto/embedded-roots"]
 # `CompressionStream` / `DecompressionStream` (gzip / deflate / deflate-raw /
 # brotli)
 # over the pure-Rust `compcol` codecs (already in the tree through `rsurl`).

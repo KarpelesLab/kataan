@@ -154,7 +154,7 @@ function makeRequire(mod) {
     return id.slice(0, 5) === "node:" ? id : k.slice(5);
   };
   resolve.paths = function paths(id) {
-    if (id.slice(0, 5) === "node:" || builtins[id] !== undefined) return null;
+    if (id.slice(0, 5) === "node:" || id in builtins) return null;
     return mod ? mod.paths.slice() : nodeModulePaths(hCwd());
   };
   require.resolve = resolve;
@@ -197,6 +197,17 @@ if (g.Buffer) addBuiltin("buffer", { Buffer: g.Buffer, atob: g.atob, btoa: g.bto
 if (g.URL) addBuiltin("url", { URL: g.URL, URLSearchParams: g.URLSearchParams, fileURLToPath: fileURLToPath, pathToFileURL: pathToFileURL });
 var lib = h.lib || {};
 keys(lib).forEach(function (n) { addBuiltin(n, lib[n]); });
+// The lazy modules (`nodelib::LAZY`) load on first use: their registry
+// getter runs only when `require` / `import` reads them.
+var lazy = h.lazy || {};
+keys(lazy).forEach(function (n) {
+  defProp(builtins, n, { configurable: true, enumerable: true, get: function () {
+    var v = lib[n];
+    defProp(builtins, n, { value: v, writable: true, configurable: true, enumerable: true });
+    return v;
+  } });
+  hAdd(n, lazy[n]);
+});
 if (g.setTimeout) {
   var t = {};
   ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate"].forEach(function (n) { if (g[n]) t[n] = g[n]; });
@@ -247,7 +258,7 @@ Module.builtinModules = keys(builtins).concat(["module"]).sort();
 Module.isBuiltin = function isBuiltin(id) {
   var n = String(id);
   if (n.slice(0, 5) === "node:") n = n.slice(5);
-  return n === "module" || builtins[n] !== undefined;
+  return n === "module" || n in builtins;
 };
 addBuiltin("module", Module);
 
@@ -305,6 +316,17 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
     let lib = super::nodelib::install(interp);
     let h = interp.realm_mut().new_object();
     interp.realm_mut().set_property(h, "lib", lib);
+    let lazy = interp.realm_mut().new_object();
+    for (name, _, exports, _) in super::nodelib::LAZY {
+        let arr = interp.with_ctx(|cx| {
+            let names: Vec<NanBox> = exports.iter().map(|n| cx.string(n)).collect();
+            cx.new_array(names)
+        });
+        interp.realm_mut().set_property(lazy, name, arr);
+    }
+    interp
+        .realm_mut()
+        .set_property(h, "lazy", NanBox::handle(lazy.to_raw()));
     let r = resolver.clone();
     let resolve = interp.register_fn("resolve", 3, move |cx, _t, args| {
         let spec = str_arg(cx, args, 0)?;

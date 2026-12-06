@@ -1,0 +1,1509 @@
+//! TCP sockets and servers for `node:net`, TLS for `node:tls` /
+//! `node:https`, and `dns.lookup` — ROADMAP §4.5.
+//!
+//! Everything here is std sockets (no `unsafe`, no libc) on threads that
+//! complete into the event loop through sources
+//! ([`super::timers::open_source`]):
+//!
+//! - a **connection** owns two threads: a *reader* (which first resolves and
+//!   connects, for a client, and runs the TLS handshake when there is one)
+//!   that reads a chunk, posts it, and waits for a **credit** before reading
+//!   the next — the JavaScript socket grants credits while its readable
+//!   buffer is under the high-water mark, so a paused socket stops reading
+//!   and TCP flow control pushes back on the peer — and a *writer* draining
+//!   a queue the loop thread fills. A write is accepted at once while less
+//!   than [`WRITE_HIGH`] bytes are queued; above it the JavaScript side holds
+//!   the write's callback until the writer has drained the queue to
+//!   [`WRITE_LOW`] (a `drain` event), which is what makes `socket.write`
+//!   return `false` under backpressure;
+//! - a **server** owns one thread blocked in `accept`; accepted connections
+//!   wait in a table until the JavaScript side adopts them (`netStart`), so
+//!   no byte is read before a `Socket` exists. `close` wakes the thread with
+//!   a connection to itself.
+//!
+//! The threads have small stacks (address space is reserved lazily anyway),
+//! so thousands of connections are practical; a readiness reactor
+//! (epoll/kqueue/IOCP) needs OS bindings std does not offer without
+//! `unsafe`.
+//!
+//! **TLS** runs `purecrypto`'s sans-IO engine: the handshake on the reader
+//! thread, then the engine behind a mutex the reader feeds (outside the
+//! lock while blocked in a socket read) and the writer encrypts with. Only
+//! the writer ever writes wire bytes, so records leave in sequence order (the
+//! reader nudges the writer to flush records the engine queued while
+//! reading, such as key updates). Client certificates are verified against
+//! purecrypto's embedded CA roots (or the `ca` given); a server needs `key`
+//! and `cert` PEMs (RSA, ECDSA or Ed25519 keys).
+
+use super::node::make_buffer;
+use crate::heap::Handle;
+use crate::nanbox::NanBox;
+use crate::nbexec::Ctx;
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
+
+use super::timers::{LoopSender, SourceEvent};
+
+/// The largest chunk one socket read delivers.
+const READ_CHUNK: usize = 64 * 1024;
+/// A write is accepted at once while fewer bytes than this are queued.
+const WRITE_HIGH: usize = 64 * 1024;
+/// A held write callback is released once the queue drains to this.
+const WRITE_LOW: usize = 16 * 1024;
+/// Stack size of a plain connection's threads.
+const PLAIN_STACK: usize = 128 * 1024;
+/// Stack size of a TLS connection's threads (handshake signatures and
+/// bignum arithmetic).
+const TLS_STACK: usize = 1024 * 1024;
+
+// ------------------------------------------------------------- errors
+
+/// A socket error, Node-shaped on the loop thread ([`error_value`]).
+struct NetError {
+    code: String,
+    /// libuv's (negative) error number; 0 for none (TLS errors).
+    errno: i32,
+    desc: String,
+    /// `connect`, `listen`, `read`, `write`, `getaddrinfo`, or empty (a TLS
+    /// error: the message is `desc`).
+    syscall: &'static str,
+    address: Option<String>,
+    port: Option<u16>,
+    hostname: Option<String>,
+}
+
+impl NetError {
+    fn io(e: &io::Error, syscall: &'static str) -> Self {
+        let (code, errno, desc) = classify(e);
+        Self {
+            code: code.to_string(),
+            errno,
+            desc,
+            syscall,
+            address: None,
+            port: None,
+            hostname: None,
+        }
+    }
+
+    fn at(mut self, addr: &SocketAddr) -> Self {
+        self.address = Some(addr.ip().to_string());
+        self.port = Some(addr.port());
+        self
+    }
+
+    fn plain(code: &str, desc: &str) -> Self {
+        Self {
+            code: code.to_string(),
+            errno: 0,
+            desc: desc.to_string(),
+            syscall: "",
+            address: None,
+            port: None,
+            hostname: None,
+        }
+    }
+}
+
+/// libuv's error number for `code` on this platform (negative).
+fn uv_errno(code: &str) -> i32 {
+    #[cfg(windows)]
+    let n = match code {
+        "ECONNREFUSED" => -4078,
+        "ECONNRESET" => -4077,
+        "EADDRINUSE" => -4091,
+        "EADDRNOTAVAIL" => -4090,
+        "EPIPE" => -4047,
+        "ETIMEDOUT" => -4039,
+        "ECONNABORTED" => -4079,
+        "ENOTCONN" => -4053,
+        "EHOSTUNREACH" => -4065,
+        "ENETUNREACH" => -4062,
+        "EACCES" => -4092,
+        "EINVAL" => -4071,
+        "ENOTFOUND" => -3008,
+        _ => -4094,
+    };
+    #[cfg(target_vendor = "apple")]
+    let n = match code {
+        "ECONNREFUSED" => -61,
+        "ECONNRESET" => -54,
+        "EADDRINUSE" => -48,
+        "EADDRNOTAVAIL" => -49,
+        "EPIPE" => -32,
+        "ETIMEDOUT" => -60,
+        "ECONNABORTED" => -53,
+        "ENOTCONN" => -57,
+        "EHOSTUNREACH" => -65,
+        "ENETUNREACH" => -51,
+        "EACCES" => -13,
+        "EINVAL" => -22,
+        "ENOTFOUND" => -3008,
+        _ => -4094,
+    };
+    #[cfg(not(any(windows, target_vendor = "apple")))]
+    let n = match code {
+        "ECONNREFUSED" => -111,
+        "ECONNRESET" => -104,
+        "EADDRINUSE" => -98,
+        "EADDRNOTAVAIL" => -99,
+        "EPIPE" => -32,
+        "ETIMEDOUT" => -110,
+        "ECONNABORTED" => -103,
+        "ENOTCONN" => -107,
+        "EHOSTUNREACH" => -113,
+        "ENETUNREACH" => -101,
+        "EACCES" => -13,
+        "EINVAL" => -22,
+        "ENOTFOUND" => -3008,
+        _ => -4094,
+    };
+    n
+}
+
+/// The libuv code, errno and description of a socket error.
+fn classify(e: &io::Error) -> (&'static str, i32, String) {
+    use io::ErrorKind as K;
+    let (code, desc) = match e.kind() {
+        K::ConnectionRefused => ("ECONNREFUSED", "connection refused"),
+        K::ConnectionReset => ("ECONNRESET", "connection reset by peer"),
+        K::AddrInUse => ("EADDRINUSE", "address already in use"),
+        K::AddrNotAvailable => ("EADDRNOTAVAIL", "address not available"),
+        K::BrokenPipe => ("EPIPE", "broken pipe"),
+        K::TimedOut => ("ETIMEDOUT", "connection timed out"),
+        K::ConnectionAborted => ("ECONNABORTED", "software caused connection abort"),
+        K::NotConnected => ("ENOTCONN", "socket is not connected"),
+        K::HostUnreachable => ("EHOSTUNREACH", "host is unreachable"),
+        K::NetworkUnreachable => ("ENETUNREACH", "network is unreachable"),
+        K::PermissionDenied => ("EACCES", "permission denied"),
+        K::InvalidInput => ("EINVAL", "invalid argument"),
+        _ => return ("UNKNOWN", -4094, e.to_string()),
+    };
+    (code, uv_errno(code), desc.to_string())
+}
+
+/// The JavaScript error for `e`, with Node's message shape per syscall
+/// (`connect ECONNREFUSED 127.0.0.1:1`, `listen EADDRINUSE: address
+/// already in use :::80`, `getaddrinfo ENOTFOUND host`, `read ECONNRESET`).
+fn error_value(cx: &mut Ctx<'_>, e: &NetError) -> NanBox {
+    let target = match (&e.address, e.port) {
+        (Some(a), Some(p)) => alloc::format!(" {a}:{p}"),
+        (Some(a), None) => alloc::format!(" {a}"),
+        _ => String::new(),
+    };
+    let msg = match e.syscall {
+        "" => e.desc.clone(),
+        "listen" => alloc::format!("listen {}: {}{}", e.code, e.desc, target),
+        "getaddrinfo" => alloc::format!(
+            "getaddrinfo {} {}",
+            e.code,
+            e.hostname.as_deref().unwrap_or("")
+        ),
+        s => alloc::format!("{s} {}{}", e.code, target),
+    };
+    let err = cx.error(&msg);
+    if e.errno != 0 {
+        cx.set(err, "errno", NanBox::number(f64::from(e.errno)));
+    }
+    let c = cx.string(&e.code);
+    cx.set(err, "code", c);
+    if !e.syscall.is_empty() {
+        let s = cx.string(e.syscall);
+        cx.set(err, "syscall", s);
+    }
+    if let Some(h) = &e.hostname {
+        let v = cx.string(h);
+        cx.set(err, "hostname", v);
+    }
+    if let Some(a) = &e.address {
+        let v = cx.string(a);
+        cx.set(err, "address", v);
+    }
+    if let Some(p) = e.port {
+        cx.set(err, "port", NanBox::number(f64::from(p)));
+    }
+    err
+}
+
+/// A TLS engine error as Node / OpenSSL name it.
+fn tls_error(e: &purecrypto::tls::Error) -> NetError {
+    use purecrypto::tls::Error as E;
+    let (code, desc) = match e {
+        E::UnknownIssuer => (
+            "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+            "unable to get local issuer certificate",
+        ),
+        E::CertificateExpired => ("CERT_HAS_EXPIRED", "certificate has expired"),
+        E::CertificateRevoked => ("CERT_REVOKED", "certificate revoked"),
+        E::BadCertificate => ("CERT_REJECTED", "certificate rejected"),
+        E::AlertReceived(a) => {
+            return NetError::plain(
+                "ERR_SSL_TLSV1_ALERT",
+                &alloc::format!("TLS alert received from the peer: {a:?}"),
+            );
+        }
+        other => {
+            return NetError::plain(
+                "ERR_SSL_HANDSHAKE_FAILURE",
+                &alloc::format!("TLS handshake failed: {other:?}"),
+            );
+        }
+    };
+    NetError::plain(code, desc)
+}
+
+// ------------------------------------------------------------- events
+
+/// Addresses of a connected socket: (local, remote).
+type Ends = (SocketAddr, SocketAddr);
+
+/// What a negotiated TLS session reports.
+struct SecureInfo {
+    protocol: &'static str,
+    alpn: Option<String>,
+    cipher: Option<&'static str>,
+    /// The peer's leaf certificate (DER).
+    peer_cert: Option<Vec<u8>>,
+    /// The server name the client asked for (server side).
+    servername: Option<String>,
+}
+
+/// What a connection's threads report.
+enum Ev {
+    Connect(Box<Ends>),
+    Secure(Box<SecureInfo>),
+    Data(Vec<u8>),
+    End,
+    Drain,
+    /// The write side shut down after everything queued was written.
+    Finish,
+    Error(Box<NetError>),
+}
+
+/// The writer thread's queue.
+enum WMsg {
+    Data(Vec<u8>),
+    /// Write whatever records the TLS engine has queued.
+    Flush,
+    /// Shut the write side down once everything before it is written.
+    Shutdown,
+}
+
+/// What both the loop thread and a connection's threads see.
+struct Shared {
+    /// A handle on the socket for the loop thread (`setNoDelay`,
+    /// `destroy`), once connected; `dead` once destroyed.
+    ctl: Mutex<(Option<TcpStream>, bool)>,
+    /// Bytes queued for the writer and not yet written.
+    out: AtomicUsize,
+    /// Whether the loop side waits for a `Drain`.
+    want_drain: AtomicBool,
+}
+
+impl Shared {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            ctl: Mutex::new((None, false)),
+            out: AtomicUsize::new(0),
+            want_drain: AtomicBool::new(false),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Option<TcpStream>, bool)> {
+        self.ctl.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn dead(&self) -> bool {
+        self.lock().1
+    }
+
+    /// Records the connected stream; `false` if the socket was destroyed
+    /// meanwhile (the stream is then shut down).
+    fn attach(&self, s: &TcpStream) -> bool {
+        let mut g = self.lock();
+        if g.1 {
+            let _ = s.shutdown(Shutdown::Both);
+            return false;
+        }
+        g.0 = s.try_clone().ok();
+        true
+    }
+}
+
+/// The loop thread's side of a connection.
+struct Sock {
+    tx: Option<Sender<WMsg>>,
+    credit: Option<Sender<()>>,
+    shared: Arc<Shared>,
+}
+
+/// An accepted connection waiting to be adopted.
+struct Accepted {
+    stream: TcpStream,
+    local: SocketAddr,
+    remote: SocketAddr,
+}
+
+/// A listening server's control.
+struct ServerCtl {
+    closed: Arc<AtomicBool>,
+    /// Where to connect to wake the accepting thread.
+    wake: SocketAddr,
+}
+
+std::thread_local! {
+    static SOCKS: RefCell<HashMap<u64, Sock>> = RefCell::new(HashMap::new());
+    static ACCEPTED: RefCell<HashMap<u64, Accepted>> = RefCell::new(HashMap::new());
+    static SERVERS: RefCell<HashMap<u64, ServerCtl>> = RefCell::new(HashMap::new());
+    static CONTEXTS: RefCell<HashMap<u64, Arc<purecrypto::tls::Config>>> = RefCell::new(HashMap::new());
+    static NEXT: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+fn next_id() -> u64 {
+    NEXT.with(|n| {
+        n.set(n.get() + 1);
+        n.get()
+    })
+}
+
+// ------------------------------------------------------------- TLS
+
+/// A TLS engine shared by a connection's reader and writer.
+struct Tls {
+    eng: Mutex<Eng>,
+}
+
+struct Eng {
+    conn: purecrypto::tls::Connection,
+    /// Wire bytes the engine did not take yet.
+    pending: Vec<u8>,
+}
+
+impl Tls {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Eng> {
+        self.eng.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+type TlsResult<T> = Result<T, purecrypto::tls::Error>;
+
+impl Eng {
+    /// Everything the engine wants to send.
+    fn take_out(&mut self) -> TlsResult<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            let rec = self.conn.pop()?;
+            if rec.is_empty() {
+                return Ok(out);
+            }
+            out.extend_from_slice(&rec);
+        }
+    }
+
+    /// Feeds `wire` to the engine (it may take a prefix per call).
+    fn feed(&mut self, wire: &[u8]) -> TlsResult<()> {
+        self.pending.extend_from_slice(wire);
+        let mut taken = 0;
+        while taken < self.pending.len() {
+            let n = self.conn.feed(&self.pending[taken..])?;
+            if n == 0 {
+                break;
+            }
+            taken += n;
+        }
+        self.pending.drain(..taken);
+        Ok(())
+    }
+
+    /// All the application data decrypted so far.
+    fn take_plain(&mut self) -> TlsResult<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            let app = self.conn.recv()?;
+            if app.is_empty() {
+                return Ok(out);
+            }
+            out.extend_from_slice(&app);
+        }
+    }
+}
+
+/// How a connection speaks.
+enum Mode {
+    Plain,
+    Client(Box<ClientTls>),
+    Server(Arc<purecrypto::tls::Config>),
+}
+
+/// A TLS client's options.
+struct ClientTls {
+    servername: String,
+    verify: bool,
+    /// Trust anchors (DER) replacing the embedded roots.
+    ca: Option<Vec<Vec<u8>>>,
+    alpn: Vec<Vec<u8>>,
+}
+
+/// purecrypto's embedded CA roots, parsed once per process.
+fn embedded_roots() -> purecrypto::tls::RootCertStore {
+    static ROOTS: std::sync::OnceLock<purecrypto::tls::RootCertStore> = std::sync::OnceLock::new();
+    ROOTS
+        .get_or_init(purecrypto::tls::RootCertStore::with_embedded_roots)
+        .clone()
+}
+
+fn client_config(t: &ClientTls) -> Result<purecrypto::tls::Config, NetError> {
+    use purecrypto::tls::{Config, RootCertStore};
+    let roots = if !t.verify {
+        RootCertStore::new()
+    } else if let Some(ca) = &t.ca {
+        let mut r = RootCertStore::new();
+        for der in ca {
+            r.add_der(der.clone())
+                .map_err(|_| NetError::plain("ERR_TLS_INVALID_CA", "invalid CA certificate"))?;
+        }
+        r
+    } else {
+        embedded_roots()
+    };
+    // (An IP literal is no SNI; without verification it need not be named.)
+    let is_ip = t.servername.parse::<IpAddr>().is_ok();
+    let name = if is_ip && !t.verify {
+        String::new()
+    } else {
+        t.servername.clone()
+    };
+    let mut b = Config::builder()
+        .tls_only()
+        .roots(roots)
+        .server_name(name)
+        .verify_certificates(t.verify)
+        .rng(Arc::new(purecrypto::rng::OsRng));
+    if !t.alpn.is_empty() {
+        b = b.alpn(t.alpn.clone());
+    }
+    Ok(b.build())
+}
+
+/// The DER bodies of the PEM blocks labelled `label` in `pem`.
+fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
+    let begin = alloc::format!("-----BEGIN {label}-----");
+    let end = alloc::format!("-----END {label}-----");
+    let mut out = Vec::new();
+    let mut rest = pem;
+    while let Some(i) = rest.find(&begin) {
+        let after = &rest[i + begin.len()..];
+        let Some(j) = after.find(&end) else { break };
+        let body: String = after[..j].chars().filter(|c| !c.is_whitespace()).collect();
+        if let Some(der) = super::support::b64_decode(&body) {
+            out.push(der);
+        }
+        rest = &after[j + end.len()..];
+    }
+    out
+}
+
+/// A PEM private key (PKCS#8, SEC1 or PKCS#1) as a handshake signing key.
+fn signing_key(pem: &str) -> Option<purecrypto::tls::SigningKey> {
+    use purecrypto::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
+    use purecrypto::rsa::BoxedRsaPrivateKey;
+    use purecrypto::tls::SigningKey;
+    if let Ok(k) = Ed25519PrivateKey::from_pkcs8_pem(pem) {
+        return Some(SigningKey::Ed25519(k));
+    }
+    if let Ok(k) = BoxedEcdsaPrivateKey::from_sec1_pem(pem) {
+        return Some(SigningKey::Ecdsa(k));
+    }
+    if let Ok(k) = BoxedEcdsaPrivateKey::from_pkcs8_pem(pem) {
+        return Some(SigningKey::Ecdsa(k));
+    }
+    if let Ok(k) = BoxedRsaPrivateKey::from_pkcs1_pem(pem) {
+        return Some(SigningKey::Rsa(k));
+    }
+    if let Ok(k) = BoxedRsaPrivateKey::from_pkcs8_pem(pem) {
+        return Some(SigningKey::Rsa(k));
+    }
+    None
+}
+
+/// Runs a TLS handshake to completion over `s`.
+fn handshake(eng: &mut Eng, s: &mut TcpStream) -> Result<(), NetError> {
+    use purecrypto::tls::HandshakeStatus;
+    let mut buf = alloc::vec![0u8; 16 * 1024];
+    let fail = |eng: &mut Eng, s: &mut TcpStream, e: &purecrypto::tls::Error| {
+        // Tell the peer why (the engine queued an alert), best effort.
+        if let Ok(out) = eng.take_out() {
+            let _ = s.write_all(&out);
+        }
+        tls_error(e)
+    };
+    loop {
+        let out = eng.take_out().map_err(|e| tls_error(&e))?;
+        if !out.is_empty() {
+            s.write_all(&out).map_err(|e| NetError::io(&e, "write"))?;
+        }
+        match eng.conn.handshake() {
+            Err(e) => return Err(fail(eng, s, &e)),
+            Ok(HandshakeStatus::Complete) => {
+                let out = eng.take_out().map_err(|e| tls_error(&e))?;
+                if !out.is_empty() {
+                    s.write_all(&out).map_err(|e| NetError::io(&e, "write"))?;
+                }
+                return Ok(());
+            }
+            Ok(HandshakeStatus::WantWrite) => {}
+            Ok(HandshakeStatus::WantRead) => {
+                let n = match s.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => 0,
+                };
+                if n == 0 {
+                    return Err(NetError::plain(
+                        "ECONNRESET",
+                        "Client network socket disconnected before secure TLS connection was established",
+                    ));
+                }
+                if let Err(e) = eng.feed(&buf[..n]) {
+                    return Err(fail(eng, s, &e));
+                }
+            }
+        }
+    }
+}
+
+fn secure_info(conn: &purecrypto::tls::Connection) -> SecureInfo {
+    let protocol = match conn.negotiated_version() {
+        Some(purecrypto::tls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
+        Some(_) => "TLSv1.2",
+        None => "unknown",
+    };
+    SecureInfo {
+        protocol,
+        alpn: conn
+            .alpn_selected()
+            .map(|a| String::from_utf8_lossy(a).into_owned()),
+        cipher: conn.negotiated_cipher_suite_name(),
+        peer_cert: conn.peer_certificates().first().cloned(),
+        servername: conn.peer_server_name().map(ToString::to_string),
+    }
+}
+
+// ------------------------------------------------------------- threads
+
+fn spawn(stack: usize, f: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("kataan-net".into())
+        .stack_size(stack)
+        .spawn(f)
+        .map(|_| ())
+}
+
+/// Everything a connection's reader thread needs.
+struct Conn {
+    ev: LoopSender,
+    rx: Receiver<WMsg>,
+    /// The reader's handle on the writer's queue (TLS flush nudges).
+    nudge: Sender<WMsg>,
+    credit: Receiver<()>,
+    shared: Arc<Shared>,
+}
+
+/// Resolves `host`: an IP literal as is, else through the system resolver.
+fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, NetError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(alloc::vec![SocketAddr::new(ip, port)]);
+    }
+    let not_found = || NetError {
+        hostname: Some(host.to_string()),
+        ..NetError::io(&io::Error::other("lookup"), "getaddrinfo")
+    };
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| NetError {
+            code: "ENOTFOUND".into(),
+            errno: uv_errno("ENOTFOUND"),
+            ..not_found()
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(NetError {
+            code: "ENOTFOUND".into(),
+            errno: uv_errno("ENOTFOUND"),
+            ..not_found()
+        });
+    }
+    Ok(addrs)
+}
+
+/// A client connection's reader thread: connect, then [`run_conn`].
+fn connect_thread(host: &str, port: u16, mode: Mode, c: Conn) {
+    let addrs = match resolve(host, port) {
+        Ok(a) => a,
+        Err(e) => {
+            c.ev.send(Box::new(Ev::Error(Box::new(e))));
+            return;
+        }
+    };
+    let mut last = None;
+    let mut stream = None;
+    for a in &addrs {
+        if c.shared.dead() {
+            return;
+        }
+        match TcpStream::connect(a) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last = Some(NetError::io(&e, "connect").at(a)),
+        }
+    }
+    let Some(stream) = stream else {
+        if let Some(e) = last {
+            c.ev.send(Box::new(Ev::Error(Box::new(e))));
+        }
+        return;
+    };
+    run_conn(stream, mode, c);
+}
+
+/// Runs a connected socket: report it, handshake when TLS, start the writer,
+/// then read until the end.
+fn run_conn(mut stream: TcpStream, mode: Mode, c: Conn) {
+    let _ = stream.set_nodelay(true);
+    if !c.shared.attach(&stream) {
+        return;
+    }
+    if let (Ok(l), Ok(r)) = (stream.local_addr(), stream.peer_addr()) {
+        c.ev.send(Box::new(Ev::Connect(Box::new((l, r)))));
+    }
+    let report = |ev: &LoopSender, e: NetError| {
+        ev.send(Box::new(Ev::Error(Box::new(e))));
+    };
+    let tls = match mode {
+        Mode::Plain => None,
+        Mode::Client(t) => {
+            let cfg = match client_config(&t) {
+                Ok(cfg) => cfg,
+                Err(e) => return report(&c.ev, e),
+            };
+            match purecrypto::tls::Connection::client(&cfg) {
+                Ok(conn) => Some(conn),
+                Err(e) => return report(&c.ev, tls_error(&e)),
+            }
+        }
+        Mode::Server(cfg) => match purecrypto::tls::Connection::server(&cfg) {
+            Ok(conn) => Some(conn),
+            Err(e) => return report(&c.ev, tls_error(&e)),
+        },
+    };
+    let tls = match tls {
+        None => None,
+        Some(conn) => {
+            let mut eng = Eng {
+                conn,
+                pending: Vec::new(),
+            };
+            if let Err(e) = handshake(&mut eng, &mut stream) {
+                if !c.shared.dead() {
+                    report(&c.ev, e);
+                }
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
+            c.ev.send(Box::new(Ev::Secure(Box::new(secure_info(&eng.conn)))));
+            Some(Arc::new(Tls {
+                eng: Mutex::new(eng),
+            }))
+        }
+    };
+    let Ok(wstream) = stream.try_clone() else {
+        return report(&c.ev, NetError::plain("EMFILE", "too many open files"));
+    };
+    let (ev, shared, wtls) = (c.ev.clone(), c.shared.clone(), tls.clone());
+    let rx = c.rx;
+    let stack = if tls.is_some() { TLS_STACK } else { PLAIN_STACK };
+    if spawn(stack, move || writer(wstream, wtls.as_deref(), &rx, &shared, &ev)).is_err() {
+        return report(&c.ev, NetError::plain("EAGAIN", "cannot start a thread"));
+    }
+    let nudge = if tls.is_some() { Some(c.nudge) } else { None };
+    reader(stream, tls.as_deref(), &c.ev, &c.credit, nudge.as_ref(), &c.shared);
+}
+
+/// Reads until the end of the stream, one credit per chunk.
+fn reader(
+    mut s: TcpStream,
+    tls: Option<&Tls>,
+    ev: &LoopSender,
+    credit: &Receiver<()>,
+    nudge: Option<&Sender<WMsg>>,
+    shared: &Shared,
+) {
+    let mut buf = alloc::vec![0u8; READ_CHUNK];
+    let mut paced = true;
+    let mut eof = false;
+    let deliver = |bytes: Vec<u8>, paced: &mut bool| -> bool {
+        if !ev.send(Box::new(Ev::Data(bytes))) {
+            return false;
+        }
+        // Wait until the socket wants more (a dropped credit sender: unpaced
+        // from now on).
+        if *paced && credit.recv().is_err() {
+            *paced = false;
+        }
+        true
+    };
+    loop {
+        if let Some(t) = tls {
+            let plain = t.lock().take_plain();
+            match plain {
+                Ok(p) if !p.is_empty() => {
+                    if !deliver(p, &mut paced) {
+                        return;
+                    }
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let notify = t.lock().conn.received_close_notify();
+                    if !notify && !shared.dead() {
+                        ev.send(Box::new(Ev::Error(Box::new(tls_error(&e)))));
+                        return;
+                    }
+                    eof = true;
+                }
+            }
+            if !eof && t.lock().conn.received_close_notify() {
+                eof = true;
+            }
+        }
+        if eof {
+            ev.send(Box::new(Ev::End));
+            return;
+        }
+        let n = match s.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if !shared.dead() {
+                    ev.send(Box::new(Ev::Error(Box::new(NetError::io(&e, "read")))));
+                }
+                return;
+            }
+        };
+        if n == 0 {
+            eof = true;
+            continue;
+        }
+        match tls {
+            None => {
+                if !deliver(buf[..n].to_vec(), &mut paced) {
+                    return;
+                }
+            }
+            Some(t) => {
+                if let Err(e) = t.lock().feed(&buf[..n]) {
+                    if !shared.dead() {
+                        ev.send(Box::new(Ev::Error(Box::new(tls_error(&e)))));
+                    }
+                    return;
+                }
+                if let Some(n) = nudge {
+                    let _ = n.send(WMsg::Flush);
+                }
+            }
+        }
+    }
+}
+
+/// Writes the queue to the socket until it is shut down or closed.
+fn writer(mut s: TcpStream, tls: Option<&Tls>, rx: &Receiver<WMsg>, shared: &Shared, ev: &LoopSender) {
+    let wire = |s: &mut TcpStream, tls: Option<&Tls>, data: Option<&[u8]>, close: bool| {
+        let bytes = match tls {
+            None => return data.map_or(Ok(()), |d| s.write_all(d)),
+            Some(t) => {
+                let mut e = t.lock();
+                let r = (|| -> TlsResult<Vec<u8>> {
+                    if let Some(d) = data {
+                        e.conn.send(d)?;
+                    }
+                    if close {
+                        e.conn.close()?;
+                    }
+                    e.take_out()
+                })();
+                r.map_err(|e| io::Error::other(alloc::format!("{e:?}")))?
+            }
+        };
+        if bytes.is_empty() {
+            Ok(())
+        } else {
+            s.write_all(&bytes)
+        }
+    };
+    for msg in rx {
+        let r = match msg {
+            WMsg::Data(b) => {
+                let r = wire(&mut s, tls, Some(&b), false);
+                let left = shared.out.fetch_sub(b.len(), Ordering::AcqRel) - b.len();
+                if left <= WRITE_LOW && shared.want_drain.swap(false, Ordering::AcqRel) {
+                    ev.send(Box::new(Ev::Drain));
+                }
+                r
+            }
+            WMsg::Flush => wire(&mut s, tls, None, false),
+            WMsg::Shutdown => {
+                let r = wire(&mut s, tls, None, true);
+                if r.is_ok() {
+                    let _ = s.shutdown(Shutdown::Write);
+                    ev.send(Box::new(Ev::Finish));
+                    return;
+                }
+                r
+            }
+        };
+        if let Err(e) = r {
+            if !shared.dead() {
+                ev.send(Box::new(Ev::Error(Box::new(NetError::io(&e, "write")))));
+            }
+            return;
+        }
+    }
+}
+
+// ------------------------------------------------------------- JS glue
+
+fn arg(args: &[NanBox], i: usize) -> NanBox {
+    args.get(i).copied().unwrap_or(NanBox::undefined())
+}
+
+fn id_arg(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<u64, NanBox> {
+    Ok(cx.to_number(arg(args, 0))? as u64)
+}
+
+fn opt(cx: &mut Ctx<'_>, o: NanBox, k: &str) -> NanBox {
+    if cx.is_object(o) {
+        cx.get(o, k).unwrap_or(NanBox::undefined())
+    } else {
+        NanBox::undefined()
+    }
+}
+
+fn family(a: &SocketAddr) -> &'static str {
+    if a.is_ipv4() { "IPv4" } else { "IPv6" }
+}
+
+/// `{ address, family, port }` of `a`.
+fn addr_value(cx: &mut Ctx<'_>, a: &SocketAddr) -> NanBox {
+    let o = cx.new_object();
+    let ip = cx.string(&a.ip().to_string());
+    cx.set(o, "address", ip);
+    let f = cx.string(family(a));
+    cx.set(o, "family", f);
+    cx.set(o, "port", NanBox::number(f64::from(a.port())));
+    o
+}
+
+/// Opens the event source of a connection whose events go to `cb` (on the
+/// loop thread) as `(kind, …)`: `("connect", local, remote)`, `("secure",
+/// info)`, `("data", buffer)`, `("end")`, `("drain")`, `("finish")`,
+/// `("error", err)` and, once its threads are gone, `("close")`.
+fn open_conn(cx: &mut Ctx<'_>, cb: NanBox) -> (u64, Conn) {
+    let slot = cx.persist(cb);
+    let ev = super::timers::open_source(move |cx, e| {
+        let f = cx.persistent(slot);
+        let u = NanBox::undefined();
+        let call: Vec<NanBox> = match e {
+            SourceEvent::Data(b) => {
+                let Ok(e) = b.downcast::<Ev>() else {
+                    return Ok(());
+                };
+                match *e {
+                    Ev::Connect(ends) => {
+                        let k = cx.string("connect");
+                        let l = addr_value(cx, &ends.0);
+                        let r = addr_value(cx, &ends.1);
+                        alloc::vec![k, l, r]
+                    }
+                    Ev::Secure(info) => {
+                        let k = cx.string("secure");
+                        let o = cx.new_object();
+                        let p = cx.string(info.protocol);
+                        cx.set(o, "protocol", p);
+                        if let Some(a) = &info.alpn {
+                            let v = cx.string(a);
+                            cx.set(o, "alpn", v);
+                        }
+                        if let Some(c) = info.cipher {
+                            let v = cx.string(c);
+                            cx.set(o, "cipher", v);
+                        }
+                        if let Some(s) = &info.servername {
+                            let v = cx.string(s);
+                            cx.set(o, "servername", v);
+                        }
+                        if let Some(der) = info.peer_cert {
+                            let v = make_buffer(cx, der)?;
+                            cx.set(o, "cert", v);
+                        }
+                        alloc::vec![k, o]
+                    }
+                    Ev::Data(bytes) => {
+                        let k = cx.string("data");
+                        let buf = make_buffer(cx, bytes)?;
+                        alloc::vec![k, buf]
+                    }
+                    Ev::End => alloc::vec![cx.string("end")],
+                    Ev::Drain => alloc::vec![cx.string("drain")],
+                    Ev::Finish => alloc::vec![cx.string("finish")],
+                    Ev::Error(err) => {
+                        let k = cx.string("error");
+                        let v = error_value(cx, &err);
+                        alloc::vec![k, v]
+                    }
+                }
+            }
+            SourceEvent::Closed => {
+                cx.release_persistent(slot);
+                alloc::vec![cx.string("close")]
+            }
+        };
+        cx.call(f, u, &call).map(|_| ())
+    });
+    let id = ev.id();
+    let (tx, rx) = mpsc::channel();
+    let (ctx, crx) = mpsc::channel();
+    let shared = Shared::new();
+    SOCKS.with(|m| {
+        m.borrow_mut().insert(
+            id,
+            Sock {
+                tx: Some(tx.clone()),
+                credit: Some(ctx),
+                shared: shared.clone(),
+            },
+        );
+    });
+    (
+        id,
+        Conn {
+            ev,
+            rx,
+            nudge: tx,
+            credit: crx,
+            shared,
+        },
+    )
+}
+
+/// The TLS client options in `o` (`{ servername, rejectUnauthorized, ca,
+/// alpn }`), or `None` without TLS.
+fn client_tls(cx: &mut Ctx<'_>, o: NanBox) -> Result<Option<Box<ClientTls>>, NanBox> {
+    if !cx.is_object(o) {
+        return Ok(None);
+    }
+    let servername = opt(cx, o, "servername");
+    let servername = cx.to_string(servername)?;
+    let verify = opt(cx, o, "rejectUnauthorized");
+    let verify = verify.is_undefined() || cx.to_boolean(verify);
+    let ca_v = opt(cx, o, "ca");
+    let ca = if ca_v.is_undefined() || ca_v.is_null() {
+        None
+    } else {
+        let mut ders = Vec::new();
+        for i in 0..cx.array_len(ca_v).unwrap_or(0) {
+            let pem = cx.array_get(ca_v, i);
+            let pem = cx.to_string(pem)?;
+            ders.extend(pem_blocks(&pem, "CERTIFICATE"));
+        }
+        Some(ders)
+    };
+    let alpn_v = opt(cx, o, "alpn");
+    let mut alpn = Vec::new();
+    for i in 0..cx.array_len(alpn_v).unwrap_or(0) {
+        let p = cx.array_get(alpn_v, i);
+        alpn.push(cx.to_string(p)?.into_bytes());
+    }
+    Ok(Some(Box::new(ClientTls {
+        servername,
+        verify,
+        ca,
+        alpn,
+    })))
+}
+
+/// `netConnect(host, port, tls, onEvent)` — starts connecting (resolution,
+/// connection and the TLS handshake run on the socket's reader thread) and
+/// returns the socket's id.
+fn net_connect(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let host = cx.to_string(arg(args, 0))?;
+    let port = cx.to_number(arg(args, 1))? as u16;
+    let mode = match client_tls(cx, arg(args, 2))? {
+        Some(t) => Mode::Client(t),
+        None => Mode::Plain,
+    };
+    let stack = if matches!(mode, Mode::Plain) {
+        PLAIN_STACK
+    } else {
+        TLS_STACK
+    };
+    let (id, conn) = open_conn(cx, arg(args, 3));
+    let ev = conn.ev.clone();
+    if spawn(stack, move || connect_thread(&host, port, mode, conn)).is_err() {
+        ev.send(Box::new(Ev::Error(Box::new(NetError::plain(
+            "EAGAIN",
+            "cannot start a thread",
+        )))));
+    }
+    Ok(NanBox::number(id as f64))
+}
+
+/// `netStart(acceptId, ctx, onEvent)` — adopts an accepted connection (a TLS
+/// server's when `ctx` names a secure context) and returns its socket id.
+fn net_start(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let aid = id_arg(cx, args)?;
+    let Some(acc) = ACCEPTED.with(|m| m.borrow_mut().remove(&aid)) else {
+        return Ok(NanBox::null());
+    };
+    let ctx = arg(args, 1);
+    let mode = if ctx.is_undefined() || ctx.is_null() {
+        Mode::Plain
+    } else {
+        let cid = cx.to_number(ctx)? as u64;
+        match CONTEXTS.with(|m| m.borrow().get(&cid).cloned()) {
+            Some(cfg) => Mode::Server(cfg),
+            None => Mode::Plain,
+        }
+    };
+    let stack = if matches!(mode, Mode::Plain) {
+        PLAIN_STACK
+    } else {
+        TLS_STACK
+    };
+    let (id, conn) = open_conn(cx, arg(args, 2));
+    let _ = (acc.local, acc.remote);
+    let ev = conn.ev.clone();
+    let stream = acc.stream;
+    if spawn(stack, move || run_conn(stream, mode, conn)).is_err() {
+        ev.send(Box::new(Ev::Error(Box::new(NetError::plain(
+            "EAGAIN",
+            "cannot start a thread",
+        )))));
+    }
+    Ok(NanBox::number(id as f64))
+}
+
+/// `netDiscard(acceptId)` — drops an accepted connection nobody adopts.
+fn net_discard(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let aid = id_arg(cx, args)?;
+    if let Some(acc) = ACCEPTED.with(|m| m.borrow_mut().remove(&aid)) {
+        let _ = acc.stream.shutdown(Shutdown::Both);
+    }
+    Ok(NanBox::undefined())
+}
+
+/// `netWrite(id, bytes)` — queues bytes; `true` when the caller may go on at
+/// once, `false` when it should wait for the `drain` event.
+fn net_write(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let id = id_arg(cx, args)?;
+    let v = arg(args, 1);
+    let data = if cx.type_of(v) == "string" {
+        cx.to_string(v)?.into_bytes()
+    } else {
+        super::node::read_bytes(cx, v)
+    };
+    let len = data.len();
+    let ok = SOCKS.with(|m| {
+        let m = m.borrow();
+        let Some(s) = m.get(&id) else { return true };
+        let Some(tx) = &s.tx else { return true };
+        let sh = &s.shared;
+        let total = sh.out.fetch_add(len, Ordering::AcqRel) + len;
+        if tx.send(WMsg::Data(data)).is_err() {
+            sh.out.fetch_sub(len, Ordering::AcqRel);
+            return true;
+        }
+        if total <= WRITE_HIGH {
+            return true;
+        }
+        sh.want_drain.store(true, Ordering::Release);
+        // (The writer may have drained meanwhile.)
+        !(sh.out.load(Ordering::Acquire) > WRITE_LOW
+            || !sh.want_drain.swap(false, Ordering::AcqRel))
+    });
+    Ok(NanBox::boolean(ok))
+}
+
+/// `netShutdown(id)` — shuts the write side down once the queue is written
+/// (a `finish` event follows).
+fn net_shutdown(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let id = id_arg(cx, args)?;
+    SOCKS.with(|m| {
+        if let Some(s) = m.borrow_mut().get_mut(&id)
+            && let Some(tx) = s.tx.take()
+        {
+            let _ = tx.send(WMsg::Shutdown);
+        }
+    });
+    Ok(NanBox::undefined())
+}
+
+/// `netFlow(id, more)` — `more`: let the reader read its next chunk;
+/// otherwise stop pacing it.
+fn net_flow(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let id = id_arg(cx, args)?;
+    let more = cx.to_boolean(arg(args, 1));
+    SOCKS.with(|m| {
+        if let Some(s) = m.borrow_mut().get_mut(&id) {
+            if more {
+                if let Some(c) = &s.credit
+                    && c.send(()).is_err()
+                {
+                    s.credit = None;
+                }
+            } else {
+                s.credit = None;
+            }
+        }
+    });
+    Ok(NanBox::undefined())
+}
+
+/// `netDestroy(id)` — closes the socket at once (both directions; queued
+/// writes are dropped). Its source no longer keeps the loop alive.
+fn net_destroy(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let id = id_arg(cx, args)?;
+    if let Some(s) = SOCKS.with(|m| m.borrow_mut().remove(&id)) {
+        let mut g = s.shared.lock();
+        g.1 = true;
+        if let Some(st) = g.0.take() {
+            let _ = st.shutdown(Shutdown::Both);
+        }
+    }
+    super::timers::set_source_ref(id, false);
+    Ok(NanBox::undefined())
+}
+
+/// `netNoDelay(id, on)` — `TCP_NODELAY`.
+fn net_no_delay(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let id = id_arg(cx, args)?;
+    let on = cx.to_boolean(arg(args, 1));
+    SOCKS.with(|m| {
+        if let Some(s) = m.borrow().get(&id)
+            && let Some(st) = &s.shared.lock().0
+        {
+            let _ = st.set_nodelay(on);
+        }
+    });
+    Ok(NanBox::undefined())
+}
+
+/// The address a server bound to `addr` can be reached at locally.
+fn wake_addr(addr: SocketAddr) -> SocketAddr {
+    let ip = match addr.ip() {
+        IpAddr::V4(v) if v.is_unspecified() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v) if v.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    SocketAddr::new(ip, addr.port())
+}
+
+/// `netListen(host, port, onEvent)` — binds and listens; returns `{ id,
+/// address, family, port }` or `{ error }`. `onEvent` gets
+/// `("connection", acceptId, local, remote)` and, once the server has
+/// stopped accepting, `("close")`. `host` empty: every interface (`::`
+/// where IPv6 is available and dual-stack by default, else `0.0.0.0`).
+fn net_listen(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let host = cx.to_string(arg(args, 0))?;
+    let port = cx.to_number(arg(args, 1))? as u16;
+    let bound = if host.is_empty() {
+        // (Windows sockets are IPv6-only by default: `::` would not take
+        // IPv4 clients there.)
+        let any6 = if cfg!(windows) {
+            Err(io::Error::other("v6only"))
+        } else {
+            TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, port))
+        };
+        any6.or_else(|_| TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port)))
+            .map_err(|e| {
+                let a = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), port);
+                NetError::io(&e, "listen").at(&a)
+            })
+    } else {
+        match resolve(&host, port) {
+            Err(e) => Err(e),
+            Ok(addrs) => {
+                let mut r = Err(NetError::plain("EADDRNOTAVAIL", "address not available"));
+                for a in &addrs {
+                    match TcpListener::bind(a) {
+                        Ok(l) => {
+                            r = Ok(l);
+                            break;
+                        }
+                        Err(e) => r = Err(NetError::io(&e, "listen").at(a)),
+                    }
+                }
+                r
+            }
+        }
+    };
+    let res = cx.new_object();
+    let listener = match bound.and_then(|l| {
+        l.local_addr()
+            .map(|a| (l, a))
+            .map_err(|e| NetError::io(&e, "listen"))
+    }) {
+        Ok(l) => l,
+        Err(e) => {
+            let v = error_value(cx, &e);
+            cx.set(res, "error", v);
+            return Ok(res);
+        }
+    };
+    let (listener, local) = listener;
+    let slot = cx.persist(arg(args, 2));
+    let ev = super::timers::open_source(move |cx, e| {
+        let f = cx.persistent(slot);
+        let call = match e {
+            SourceEvent::Data(b) => {
+                let Ok(acc) = b.downcast::<Accepted>() else {
+                    return Ok(());
+                };
+                let aid = next_id();
+                let k = cx.string("connection");
+                let l = addr_value(cx, &acc.local);
+                let r = addr_value(cx, &acc.remote);
+                ACCEPTED.with(|m| m.borrow_mut().insert(aid, *acc));
+                alloc::vec![k, NanBox::number(aid as f64), l, r]
+            }
+            SourceEvent::Closed => {
+                cx.release_persistent(slot);
+                alloc::vec![cx.string("close")]
+            }
+        };
+        cx.call(f, NanBox::undefined(), &call).map(|_| ())
+    });
+    let id = ev.id();
+    let closed = Arc::new(AtomicBool::new(false));
+    SERVERS.with(|m| {
+        m.borrow_mut().insert(
+            id,
+            ServerCtl {
+                closed: closed.clone(),
+                wake: wake_addr(local),
+            },
+        );
+    });
+    let started = spawn(PLAIN_STACK, move || {
+        loop {
+            match listener.accept() {
+                Ok((stream, remote)) => {
+                    if closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let local = stream.local_addr().unwrap_or(local);
+                    let acc = Accepted {
+                        stream,
+                        local,
+                        remote,
+                    };
+                    if !ev.send(Box::new(acc)) {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if e.kind() != io::ErrorKind::Interrupted
+                        && e.kind() != io::ErrorKind::ConnectionAborted
+                    {
+                        // (Out of descriptors, say: back off a little.)
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+    });
+    if started.is_err() {
+        let v = error_value(cx, &NetError::plain("EAGAIN", "cannot start a thread"));
+        cx.set(res, "error", v);
+        return Ok(res);
+    }
+    cx.set(res, "id", NanBox::number(id as f64));
+    let ip = cx.string(&local.ip().to_string());
+    cx.set(res, "address", ip);
+    let f = cx.string(family(&local));
+    cx.set(res, "family", f);
+    cx.set(res, "port", NanBox::number(f64::from(local.port())));
+    Ok(res)
+}
+
+/// `netServerClose(id)` — stops accepting (the server's `close` event
+/// follows once its thread is gone).
+fn net_server_close(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let id = id_arg(cx, args)?;
+    if let Some(ctl) = SERVERS.with(|m| m.borrow_mut().remove(&id)) {
+        ctl.closed.store(true, Ordering::Release);
+        let wake = ctl.wake;
+        let _ = spawn(PLAIN_STACK, move || {
+            let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(2));
+        });
+    }
+    Ok(NanBox::undefined())
+}
+
+/// `tlsContext({ key, cert, alpn })` — a server's secure context (its id);
+/// throws on a key or certificate that does not parse.
+fn tls_context(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let o = arg(args, 0);
+    let fail = |cx: &mut Ctx<'_>, msg: &str, code: &str| {
+        let e = cx.error(msg);
+        let c = cx.string(code);
+        cx.set(e, "code", c);
+        e
+    };
+    let key = opt(cx, o, "key");
+    let cert = opt(cx, o, "cert");
+    if key.is_undefined() || cert.is_undefined() {
+        return Err(fail(
+            cx,
+            "A TLS server needs both a key and a certificate",
+            "ERR_TLS_MISSING_IDENTITY",
+        ));
+    }
+    let key = cx.to_string(key)?;
+    let cert = cx.to_string(cert)?;
+    let Some(sk) = signing_key(&key) else {
+        return Err(fail(
+            cx,
+            "error:1E08010C:DECODER routines::unsupported",
+            "ERR_OSSL_UNSUPPORTED",
+        ));
+    };
+    let chain = pem_blocks(&cert, "CERTIFICATE");
+    if chain.is_empty() {
+        return Err(fail(
+            cx,
+            "error:0480006C:PEM routines::no start line",
+            "ERR_OSSL_PEM_NO_START_LINE",
+        ));
+    }
+    let mut b = purecrypto::tls::Config::builder()
+        .tls_only()
+        .rng(Arc::new(purecrypto::rng::OsRng));
+    b = match b.try_identity(chain, sk) {
+        Ok(b) => b,
+        Err(_) => {
+            return Err(fail(
+                cx,
+                "error:05800074:x509 certificate routines::key values mismatch",
+                "ERR_OSSL_X509_KEY_VALUES_MISMATCH",
+            ));
+        }
+    };
+    let alpn_v = opt(cx, o, "alpn");
+    let mut alpn = Vec::new();
+    for i in 0..cx.array_len(alpn_v).unwrap_or(0) {
+        let p = cx.array_get(alpn_v, i);
+        alpn.push(cx.to_string(p)?.into_bytes());
+    }
+    if !alpn.is_empty() {
+        b = b.alpn(alpn);
+    }
+    let id = next_id();
+    CONTEXTS.with(|m| m.borrow_mut().insert(id, Arc::new(b.build())));
+    Ok(NanBox::number(id as f64))
+}
+
+/// `dnsLookup(host, family, onDone)` — resolves `host` on the I/O pool;
+/// `onDone(err, [[address, family], …])` (family 0: any).
+fn dns_lookup(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let host = cx.to_string(arg(args, 0))?;
+    let fam = cx.to_number(arg(args, 1)).unwrap_or(0.0) as u8;
+    let slot = cx.persist(arg(args, 2));
+    super::timers::spawn_blocking(
+        move || {
+            resolve(&host, 0).map(|v| {
+                let mut out: Vec<IpAddr> = Vec::new();
+                for a in v {
+                    let ip = a.ip();
+                    let ok = match fam {
+                        4 => ip.is_ipv4(),
+                        6 => ip.is_ipv6(),
+                        _ => true,
+                    };
+                    if ok && !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+                (out, host)
+            })
+        },
+        move |cx, r| {
+            let f = cx.persistent(slot);
+            cx.release_persistent(slot);
+            let args = match r {
+                Ok((list, host)) if list.is_empty() => {
+                    let e = NetError {
+                        code: "ENOTFOUND".into(),
+                        errno: uv_errno("ENOTFOUND"),
+                        hostname: Some(host),
+                        ..NetError::io(&io::Error::other("lookup"), "getaddrinfo")
+                    };
+                    alloc::vec![error_value(cx, &e)]
+                }
+                Ok((list, _)) => {
+                    let arr = cx.new_array(Vec::new());
+                    for (i, ip) in list.iter().enumerate() {
+                        let a = cx.string(&ip.to_string());
+                        let fam = NanBox::number(if ip.is_ipv4() { 4.0 } else { 6.0 });
+                        let pair = cx.new_array(alloc::vec![a, fam]);
+                        cx.array_set(arr, i, pair);
+                    }
+                    alloc::vec![NanBox::null(), arr]
+                }
+                Err(e) => alloc::vec![error_value(cx, &e)],
+            };
+            cx.call(f, NanBox::undefined(), &args).map(|_| ())
+        },
+    );
+    Ok(NanBox::undefined())
+}
+
+/// Adds the networking primitives to the host object `h` (on first use of
+/// one of the networking modules).
+pub(super) fn install(cx: &mut Ctx<'_>, h: Handle) {
+    type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> Result<NanBox, NanBox>;
+    let prims: [(&str, u32, Prim); 13] = [
+        ("netConnect", 4, net_connect),
+        ("netStart", 3, net_start),
+        ("netDiscard", 1, net_discard),
+        ("netWrite", 2, net_write),
+        ("netShutdown", 1, net_shutdown),
+        ("netFlow", 2, net_flow),
+        ("netDestroy", 1, net_destroy),
+        ("netNoDelay", 2, net_no_delay),
+        ("netListen", 3, net_listen),
+        ("netServerClose", 1, net_server_close),
+        ("tlsContext", 1, tls_context),
+        ("dnsLookup", 3, dns_lookup),
+        ("netHasTls", 0, |_, _| Ok(NanBox::boolean(true))),
+    ];
+    let h = NanBox::handle(h.to_raw());
+    for (name, len, f) in prims {
+        let v = cx.register_fn(name, len, move |cx, _t, args| f(cx, args));
+        cx.set(h, name, v);
+    }
+}
