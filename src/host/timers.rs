@@ -1,10 +1,11 @@
 //! §4.1 — the event loop & timer scheduling (`ROADMAP.md` §4.1).
 //!
-//! This is the **macrotask / timer** layer of the host runtime, built entirely
-//! on the §4.0 embedding API ([`Interp::register_global_fn`], `Ctx`, and the
-//! `Ctx::persist` / [`Interp::persistent`] / [`Interp::release_persistent`]
-//! handle-scope so a moving GC cannot drop a pinned callback). The engine
-//! already owns a Promise **microtask** queue; here we add:
+//! This is the **macrotask / timer / I/O** layer of the host runtime, built
+//! entirely on the §4.0 embedding API ([`Interp::register_global_fn`], `Ctx`,
+//! and the `Ctx::persist` / [`Interp::persistent`] /
+//! [`Interp::release_persistent`] handle-scope so a moving GC cannot drop a
+//! pinned callback). The engine already owns a Promise **microtask** queue;
+//! here we add:
 //!
 //! * `setTimeout` / `setInterval` / `setImmediate` (returning a numeric id) and
 //!   `clearTimeout` / `clearInterval` / `clearImmediate` (cancel by id),
@@ -12,28 +13,57 @@
 //!   `Promise.resolve().then(cb)` — the same queue promise reactions use),
 //! * `process.nextTick` (a separate queue drained *before* microtasks each turn),
 //! * `AbortController` / `AbortSignal` (with `AbortSignal.timeout` / `.abort`),
+//! * **event sources** ([`open_source`], [`spawn_blocking`]): work running on
+//!   other threads (file I/O on a small pool, child processes, watchers, an
+//!   embedder's own network code) completes *into* the loop, whose thread runs
+//!   the JavaScript callbacks,
 //!
 //! and the drain loop [`run_event_loop`].
 //!
-//! # The loop model (single-threaded)
+//! # The loop model
 //!
 //! A `TimerStore` lives in a thread-local (the engine is single-threaded, so a
 //! thread-local is a natural side table keyed by the running thread's `Interp`).
 //! Each scheduled callback and its extra arguments are pinned with
 //! `Ctx::persist`, so the store holds only stable `u32` persistent-handle
-//! indices — never a bare `NanBox` the GC could relocate. One-shot timers and
-//! `nextTick` entries release their handles when they fire; intervals keep theirs
-//! until cleared.
+//! indices — never a bare `NanBox` the GC could relocate.
 //!
-//! [`run_event_loop`] advances a **virtual clock** (no real sleeping — callbacks
-//! fire in due order): it repeatedly drains the nextTick queue, then the
-//! microtask queue, then — if timers remain — pops the earliest-due timer,
-//! advances the clock to its due time, fires it, and re-drains, stopping only
-//! when nextTick + microtasks + timers are all empty (a clean drain). Every
-//! callback is invoked through the engine's own call path, so the engine's
+//! Time is real (a monotonic clock): [`run_event_loop`] turns like Node's
+//! loop, one iteration being
+//!
+//! 1. **timers** — every timer due by the iteration's (cached) loop time, in
+//!    due order;
+//! 2. **poll** — wait for an event from a source (no longer than until the
+//!    next timer is due; not at all when immediates are pending), then run
+//!    the callbacks of every event that arrived;
+//! 3. **check** — the `setImmediate` callbacks queued before this phase began.
+//!
+//! After every callback, the `process.nextTick` queue and then the microtask
+//! queue run to a joint fixpoint (nextTick first). The loop ends when no
+//! *ref'd* timer, immediate or source is left (`unref` lets a program exit
+//! with a timer or watcher still pending, as in Node). Every callback is
+//! invoked through the engine's own call path, so the engine's
 //! `max_call_depth` limit guard applies unchanged.
+//!
+//! # Event sources (for host modules)
+//!
+//! [`open_source`] registers a handler that runs on the loop thread and
+//! returns a [`LoopSender`] that any thread may use to [`LoopSender::send`]
+//! payloads to it. The source keeps the loop alive (while ref'd, see
+//! [`set_source_ref`]) until every clone of its sender is dropped, after which
+//! the handler sees [`SourceEvent::Closed`] once and is dropped, or until the
+//! loop thread calls [`close_source`]. [`spawn_blocking`] is the one-shot form:
+//! run a closure on the I/O pool, then a completion on the loop thread.
 
 use crate::nbexec::{ExecError, Interp};
+
+#[cfg(feature = "std")]
+pub(crate) use imp::{Completion, IoSender, io_begin};
+#[cfg(feature = "std")]
+pub use imp::{
+    LoopSender, SourceEvent, close_source, is_alive, open_source, refresh_timer, run_ticks,
+    set_source_ref, set_timer_ref, spawn_blocking, spawn_pool, timer_has_ref,
+};
 
 /// Installs the timer / event-loop globals (and `AbortController` /
 /// `AbortSignal`, `process.nextTick`) into `interp`. Additive: an existing
@@ -45,10 +75,10 @@ pub fn install(interp: &mut Interp) {
     let _ = interp;
 }
 
-/// Runs the host event loop to a clean drain: nextTick jobs, then microtasks,
-/// then the earliest-due timer (virtual clock), repeating until every queue is
-/// empty. Intervals are rescheduled; a runaway (never-cleared) interval is
-/// bounded by an internal safety cap.
+/// Runs the host event loop until nothing ref'd is left: nextTick jobs and
+/// microtasks after every callback; timers by the real clock; I/O completions
+/// from event sources; `setImmediate` callbacks. Intervals are rescheduled; a
+/// runaway (never-cleared) interval is bounded by an internal safety cap.
 ///
 /// # Errors
 /// Propagates the first uncaught [`ExecError`] a callback throws (mirroring an
@@ -71,29 +101,52 @@ mod imp {
     use crate::NanBox;
     use crate::nbexec::Ctx;
     use crate::parser::Parser;
+    use alloc::boxed::Box;
     use alloc::collections::{BTreeMap, VecDeque};
+    use alloc::sync::Arc;
     use alloc::vec::Vec;
+    use core::any::Any;
     use core::cell::RefCell;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::time::{Duration, Instant};
 
     /// A guard against a never-cleared `setInterval` hanging the loop forever.
-    /// Far above any realistic test/program's macrotask count; a conformant loop
-    /// with a live interval genuinely never terminates, so this is a safety valve
-    /// (like a fuel budget), not a semantic limit.
+    /// Far above any realistic program's macrotask count; a conformant loop
+    /// with a live interval genuinely never terminates, so this is a safety
+    /// valve (like a fuel budget), not a semantic limit.
     const SAFETY_CAP: u64 = 50_000_000;
 
-    /// A scheduled timer: `setTimeout` (`period == None`), `setInterval`
-    /// (`period == Some(ms)`), or `setImmediate` (a `period == None`, `due == now`
-    /// entry). `cb` / `args` are persistent-handle indices (`Ctx::persist`).
+    /// At most this many source events run per poll phase, so a flood of
+    /// completions cannot starve timers and immediates.
+    const POLL_BATCH: usize = 1024;
+
+    /// A scheduled timer: `setTimeout` (`period == None`) or `setInterval`
+    /// (`period == Some(ms)`). `cb` / `args` are persistent-handle indices
+    /// (`Ctx::persist`).
     struct TimerEntry {
         id: u64,
-        /// Virtual-clock time at which the callback becomes due.
+        /// Loop time (ms since the store's origin) at which it is due.
         due: f64,
         /// Insertion order, breaking ties between equal-`due` timers (FIFO).
         seq: u64,
         cb: u32,
         args: Vec<u32>,
-        /// `Some(ms)` for an interval (reschedule `due += ms` after firing).
+        /// The (clamped) delay, for `refresh()`.
+        delay: f64,
+        /// `Some(ms)` for an interval (rescheduled `ms` after it fires).
         period: Option<f64>,
+        /// Whether it keeps the loop alive (`unref()` clears it).
+        refed: bool,
+    }
+
+    /// A queued `setImmediate` callback.
+    struct Immediate {
+        cb: u32,
+        args: Vec<u32>,
+        refed: bool,
     }
 
     /// A queued `process.nextTick` callback (persistent-handle indices).
@@ -102,20 +155,112 @@ mod imp {
         args: Vec<u32>,
     }
 
+    /// What a source's handler receives on the loop thread.
+    pub enum SourceEvent {
+        /// A payload some thread sent with [`LoopSender::send`].
+        Data(Box<dyn Any + Send>),
+        /// Every sender is gone: the last event, after which the handler is
+        /// dropped.
+        Closed,
+    }
+
+    type Handler = Box<dyn FnMut(&mut Ctx<'_>, SourceEvent) -> Result<(), NanBox>>;
+
+    struct Source {
+        /// `None` while the handler is running (it is taken out of the table so
+        /// it may itself open or close sources).
+        handler: Option<Handler>,
+        refed: bool,
+        closed: Arc<AtomicBool>,
+    }
+
+    /// One message on the loop's channel.
+    enum Wake {
+        Data(u64, Box<dyn Any + Send>),
+        Closed(u64),
+        /// A completion of a pending operation (`super::pending`), and
+        /// whether it is the operation's last.
+        Io(Option<Completion>, bool),
+    }
+
+    /// Work a pending operation runs on the loop thread.
+    pub(crate) type Completion = Box<dyn FnOnce(&mut Interp) -> Result<(), ExecError> + Send>;
+
+    /// The sending side of one pending operation (see `super::pending`).
+    pub(crate) struct IoSender(Sender<Wake>);
+
+    impl IoSender {
+        /// Queues `run` (if any) for the loop thread; `last` retires the
+        /// operation.
+        pub(crate) fn send(&self, run: Option<Completion>, last: bool) {
+            let _ = self.0.send(Wake::Io(run, last));
+        }
+    }
+
+    /// Registers a pending operation that keeps the loop alive until its last
+    /// completion arrives.
+    pub(crate) fn io_begin() -> IoSender {
+        with_store(|s| {
+            s.pending_io += 1;
+            IoSender(s.tx.clone())
+        })
+    }
+
     /// The host timer store — a side table for the running thread's interpreter.
-    #[derive(Default)]
     struct TimerStore {
         /// Monotonic timer-id source (ids start at 1; 0 is never handed out).
         next_id: u64,
         /// Monotonic insertion counter for equal-`due` tie-breaking.
         seq: u64,
-        /// The virtual clock (advanced to each fired timer's due time).
-        clock: f64,
+        /// The clock's origin.
+        origin: Instant,
+        /// The cached loop time (ms since `origin`), refreshed at the start of
+        /// each iteration and after each poll, as libuv's loop time is.
+        now: f64,
         /// Pending timers by id (so clearing one is O(log n)).
         timers: BTreeMap<u64, TimerEntry>,
         /// The same timers in firing order: `(due, seq)` to id.
         order: BTreeMap<DueKey, u64>,
+        /// How many pending timers are ref'd.
+        refed_timers: usize,
+        /// Pending immediates by id, and their FIFO order.
+        immediates: BTreeMap<u64, Immediate>,
+        immediate_order: VecDeque<u64>,
+        refed_immediates: usize,
         ticks: VecDeque<Tick>,
+        /// Event sources by id.
+        sources: HashMap<u64, Source>,
+        refed_sources: usize,
+        next_source: u64,
+        /// Pending operations of `super::pending` (always ref'd).
+        pending_io: usize,
+        tx: Sender<Wake>,
+        rx: Receiver<Wake>,
+    }
+
+    impl Default for TimerStore {
+        fn default() -> Self {
+            let (tx, rx) = mpsc::channel();
+            Self {
+                next_id: 0,
+                seq: 0,
+                origin: Instant::now(),
+                now: 0.0,
+                timers: BTreeMap::new(),
+                order: BTreeMap::new(),
+                refed_timers: 0,
+                immediates: BTreeMap::new(),
+                immediate_order: VecDeque::new(),
+                refed_immediates: 0,
+                ticks: VecDeque::new(),
+                sources: HashMap::new(),
+                refed_sources: 0,
+                next_source: 0,
+                pending_io: 0,
+                tx,
+                rx,
+            }
+        }
     }
 
     /// A timer's place in firing order: earliest `due`, ties by `seq`.
@@ -156,6 +301,9 @@ mod imp {
                 },
                 t.id,
             );
+            if t.refed {
+                self.refed_timers += 1;
+            }
             self.timers.insert(t.id, t);
         }
 
@@ -165,12 +313,46 @@ mod imp {
                 due: t.due,
                 seq: t.seq,
             });
+            if t.refed {
+                self.refed_timers -= 1;
+            }
             Some(t)
         }
 
-        /// The id of the timer due first.
-        fn first(&self) -> Option<u64> {
-            self.order.first_key_value().map(|(_, id)| *id)
+        fn remove_immediate(&mut self, id: u64) -> Option<Immediate> {
+            let i = self.immediates.remove(&id)?;
+            if i.refed {
+                self.refed_immediates -= 1;
+            }
+            Some(i)
+        }
+
+        /// The id and due time of the timer due first.
+        fn first(&self) -> Option<(u64, f64)> {
+            self.order.first_key_value().map(|(k, id)| (*id, k.due))
+        }
+
+        /// The real time now, in ms since the origin.
+        fn real_now(&self) -> f64 {
+            self.origin.elapsed().as_secs_f64() * 1000.0
+        }
+
+        fn update_now(&mut self) {
+            self.now = self.real_now();
+        }
+
+        fn next_seq(&mut self) -> u64 {
+            let s = self.seq;
+            self.seq += 1;
+            s
+        }
+
+        /// Whether anything ref'd is pending.
+        fn alive(&self) -> bool {
+            self.refed_timers > 0
+                || self.refed_immediates > 0
+                || self.refed_sources > 0
+                || self.pending_io > 0
         }
     }
 
@@ -178,11 +360,255 @@ mod imp {
         static STORE: RefCell<TimerStore> = RefCell::new(TimerStore::default());
     }
 
+    fn with_store<R>(f: impl FnOnce(&mut TimerStore) -> R) -> R {
+        STORE.with(|s| f(&mut s.borrow_mut()))
+    }
+
+    // ------------------------------------------------------------- sources
+
+    /// The sending side of an event source: `Send` and cheap to clone, so any
+    /// number of threads may feed one source. The source closes when the last
+    /// clone is dropped.
+    #[derive(Clone)]
+    pub struct LoopSender {
+        inner: Arc<SenderInner>,
+    }
+
+    struct SenderInner {
+        id: u64,
+        tx: Sender<Wake>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl Drop for SenderInner {
+        fn drop(&mut self) {
+            let _ = self.tx.send(Wake::Closed(self.id));
+        }
+    }
+
+    impl LoopSender {
+        /// The source's id (for [`set_source_ref`] / [`close_source`] on the
+        /// loop thread).
+        #[must_use]
+        pub fn id(&self) -> u64 {
+            self.inner.id
+        }
+
+        /// Queues `payload` for the source's handler. Returns `false` once the
+        /// loop side has closed the source (the payload is then dropped), so a
+        /// producer thread knows to stop.
+        pub fn send(&self, payload: Box<dyn Any + Send>) -> bool {
+            if self.is_closed() {
+                return false;
+            }
+            self.inner
+                .tx
+                .send(Wake::Data(self.inner.id, payload))
+                .is_ok()
+        }
+
+        /// Whether the loop side closed the source ([`close_source`]).
+        #[must_use]
+        pub fn is_closed(&self) -> bool {
+            self.inner.closed.load(Ordering::Acquire)
+        }
+    }
+
+    /// Opens an event source on this (the loop's) thread: `handler` runs on
+    /// the loop thread for each payload sent through the returned
+    /// [`LoopSender`], then once with [`SourceEvent::Closed`]. A ref'd source
+    /// (the default) keeps [`run_event_loop`] running until it closes.
+    pub fn open_source<F>(handler: F) -> LoopSender
+    where
+        F: FnMut(&mut Ctx<'_>, SourceEvent) -> Result<(), NanBox> + 'static,
+    {
+        let closed = Arc::new(AtomicBool::new(false));
+        with_store(|s| {
+            s.next_source += 1;
+            let id = s.next_source;
+            s.sources.insert(
+                id,
+                Source {
+                    handler: Some(Box::new(handler)),
+                    refed: true,
+                    closed: closed.clone(),
+                },
+            );
+            s.refed_sources += 1;
+            LoopSender {
+                inner: Arc::new(SenderInner {
+                    id,
+                    tx: s.tx.clone(),
+                    closed,
+                }),
+            }
+        })
+    }
+
+    /// Sets whether source `id` keeps the loop alive (`ref()` / `unref()`).
+    pub fn set_source_ref(id: u64, refed: bool) {
+        with_store(|s| {
+            if let Some(src) = s.sources.get_mut(&id)
+                && src.refed != refed
+            {
+                src.refed = refed;
+                if refed {
+                    s.refed_sources += 1;
+                } else {
+                    s.refed_sources -= 1;
+                }
+            }
+        });
+    }
+
+    /// Closes source `id` from the loop thread: its handler is dropped at once
+    /// (it sees no further events) and its senders report
+    /// [`LoopSender::is_closed`].
+    pub fn close_source(id: u64) {
+        let gone = with_store(|s| {
+            let src = s.sources.remove(&id)?;
+            src.closed.store(true, Ordering::Release);
+            if src.refed {
+                s.refed_sources -= 1;
+            }
+            Some(src)
+        });
+        drop(gone);
+    }
+
+    /// Runs `work` on the I/O thread pool, then `done` with its result on the
+    /// loop thread (as a ref'd source, so the loop waits for it).
+    pub fn spawn_blocking<T, W, D>(work: W, done: D)
+    where
+        T: Send + 'static,
+        W: FnOnce() -> T + Send + 'static,
+        D: FnOnce(&mut Ctx<'_>, T) -> Result<(), NanBox> + 'static,
+    {
+        let mut done = Some(done);
+        let sender = open_source(move |cx, ev| match ev {
+            SourceEvent::Data(b) => match (b.downcast::<T>(), done.take()) {
+                (Ok(v), Some(d)) => d(cx, *v),
+                _ => Ok(()),
+            },
+            SourceEvent::Closed => Ok(()),
+        });
+        spawn_pool(move || {
+            let v = work();
+            sender.send(Box::new(v));
+        });
+    }
+
+    // ---------------------------------------------------------- the pool
+
+    type Job = Box<dyn FnOnce() + Send>;
+
+    /// The I/O pool: a few worker threads sharing one job queue (like libuv's
+    /// threadpool, 4 threads), started on first use.
+    static POOL: Mutex<Option<Sender<Job>>> = Mutex::new(None);
+    const POOL_THREADS: usize = 4;
+
+    /// Runs `job` on the shared I/O thread pool (for short blocking work: a
+    /// job that may block indefinitely — waiting on a child process, a
+    /// socket — wants a thread of its own).
+    pub fn spawn_pool(job: impl FnOnce() + Send + 'static) {
+        let mut guard = match POOL.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard.is_none() {
+            let (tx, rx) = mpsc::channel::<Job>();
+            let rx = Arc::new(Mutex::new(rx));
+            for i in 0..POOL_THREADS {
+                let rx = rx.clone();
+                let _ = std::thread::Builder::new()
+                    .name(alloc::format!("kataan-io-{i}"))
+                    .spawn(move || {
+                        loop {
+                            let job = match rx.lock() {
+                                Ok(r) => r.recv(),
+                                Err(_) => return,
+                            };
+                            match job {
+                                Ok(job) => job(),
+                                Err(_) => return,
+                            }
+                        }
+                    });
+            }
+            *guard = Some(tx);
+        }
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(Box::new(job));
+        }
+    }
+
+    // ------------------------------------------------------ timer controls
+
+    /// Sets whether timer / immediate `id` keeps the loop alive. Returns
+    /// whether `id` names a pending one.
+    pub fn set_timer_ref(id: u64, refed: bool) -> bool {
+        with_store(|s| {
+            if let Some(t) = s.timers.get_mut(&id) {
+                if t.refed != refed {
+                    t.refed = refed;
+                    if refed {
+                        s.refed_timers += 1;
+                    } else {
+                        s.refed_timers -= 1;
+                    }
+                }
+                return true;
+            }
+            if let Some(i) = s.immediates.get_mut(&id) {
+                if i.refed != refed {
+                    i.refed = refed;
+                    if refed {
+                        s.refed_immediates += 1;
+                    } else {
+                        s.refed_immediates -= 1;
+                    }
+                }
+                return true;
+            }
+            false
+        })
+    }
+
+    /// Whether timer / immediate `id` is pending and ref'd.
+    #[must_use]
+    pub fn timer_has_ref(id: u64) -> bool {
+        with_store(|s| {
+            s.timers
+                .get(&id)
+                .map(|t| t.refed)
+                .or_else(|| s.immediates.get(&id).map(|i| i.refed))
+                .unwrap_or(false)
+        })
+    }
+
+    /// `timeout.refresh()`: reschedules pending timer `id` its delay from
+    /// now. Returns whether it was pending.
+    pub fn refresh_timer(id: u64) -> bool {
+        with_store(|s| {
+            let Some(mut t) = s.remove(id) else {
+                return false;
+            };
+            t.due = s.real_now().max(s.now) + t.delay;
+            t.seq = s.next_seq();
+            s.insert(t);
+            true
+        })
+    }
+
+    /// Whether the loop has anything ref'd left (a timer, an immediate, an
+    /// open source) or a queued nextTick.
+    #[must_use]
+    pub fn is_alive() -> bool {
+        with_store(|s| s.alive() || !s.ticks.is_empty())
+    }
+
     /// The `AbortController` / `AbortSignal` classes and the `process.nextTick`
-    /// wiring, expressed in JS over the host primitives installed below
-    /// (`setTimeout`, `__kataan_next_tick`). Runs once at [`install`] time; it
-    /// assigns onto `globalThis` (additively for `process`) so the bindings
-    /// survive as ordinary global properties.
+    /// wiring, expressed in JS over the host primitives installed below.
     const PRELUDE: &str = r#"
 (function () {
   var g = globalThis;
@@ -191,6 +617,11 @@ mod imp {
   var proc = g.process;
   if (!proc || typeof proc !== 'object') { proc = {}; g.process = proc; }
   proc.nextTick = g.__kataan_next_tick;
+  // Runs the queued nextTicks now (the CommonJS loader calls it once the main
+  // module returns, so they run before that script's microtasks, as in Node).
+  Object.defineProperty(proc, Symbol.for('kataan.runTicks'), {
+    value: g.__kataan_run_ticks, configurable: true
+  });
 
   function makeError(msg, name) {
     if (typeof g.DOMException === 'function') return new g.DOMException(msg, name);
@@ -251,15 +682,16 @@ mod imp {
 
   g.AbortSignal = AbortSignal;
   g.AbortController = AbortController;
-  try { delete g.__kataan_next_tick; } catch (e) {}
+  try { delete g.__kataan_next_tick; delete g.__kataan_run_ticks; } catch (e) {}
 })();
 "#;
 
     pub(super) fn install(interp: &mut Interp) {
         // Fresh store per install: persistent-handle indices are only valid for
         // the interpreter that minted them, so never carry them across installs.
-        STORE.with(|s| *s.borrow_mut() = TimerStore::default());
-        crate::host::pending::reset();
+        // (Sources of an earlier interpreter on this thread are dropped too.)
+        let old = STORE.with(|s| core::mem::take(&mut *s.borrow_mut()));
+        drop(old);
 
         interp.register_global_fn("setTimeout", 1, |cx, _this, args| {
             schedule_timer(cx, args, false)
@@ -279,18 +711,32 @@ mod imp {
         interp.register_global_fn("__kataan_next_tick", 1, |cx, _this, args| {
             next_tick(cx, args)
         });
+        interp.register_global_fn("__kataan_run_ticks", 0, |cx, _this, _args| {
+            run_ticks(cx)?;
+            Ok(NanBox::undefined())
+        });
 
         // Wire process.nextTick + install AbortController/AbortSignal in JS. The
         // parsed program is leaked to `'static` (the interpreter stores `&'a`
         // references into the class/function AST it defines) — a one-time cost,
         // like the engine's own `eval`/`Function` program cache.
-        let boxed = alloc::boxed::Box::new(
-            Parser::parse_program(PRELUDE).expect("kataan timers prelude must parse"),
-        );
-        let leaked = alloc::boxed::Box::leak(boxed);
+        let boxed =
+            Box::new(Parser::parse_program(PRELUDE).expect("kataan timers prelude must parse"));
+        let leaked = Box::leak(boxed);
         interp
             .run(leaked)
             .expect("kataan timers prelude must evaluate");
+    }
+
+    /// A delay as Node clamps it: at least 1ms, and one that is not a number
+    /// in (0, 2^31 - 1] is 1ms (so `setTimeout(a, 1); setTimeout(b, 0)` runs
+    /// `a` first).
+    fn clamp_delay(delay: f64) -> f64 {
+        if (1.0..=2_147_483_647.0).contains(&delay) {
+            delay
+        } else {
+            1.0
+        }
     }
 
     /// `setTimeout(cb, delay?, ...args)` / `setInterval(cb, delay?, ...args)`.
@@ -310,57 +756,52 @@ mod imp {
             Some(v) => cx.to_number(v)?,
             None => 0.0,
         };
-        // As in Node, every delay is at least 1ms, and one that is not a
-        // number in (0, 2^31 - 1] is 1ms: `setTimeout(a, 1); setTimeout(b, 0)`
-        // runs `a` first, and a 0ms interval still advances the virtual clock.
-        let delay = if (1.0..=2_147_483_647.0).contains(&delay) {
-            delay
-        } else {
-            1.0
-        };
+        let delay = clamp_delay(delay);
         let period = if is_interval { Some(delay) } else { None };
         let extra: Vec<u32> = args.iter().skip(2).map(|v| cx.persist(*v)).collect();
         let cb_idx = cx.persist(cb);
-        let id = STORE.with(|s| {
-            let mut s = s.borrow_mut();
+        let id = with_store(|s| {
             s.next_id += 1;
             let id = s.next_id;
-            let seq = s.seq;
-            s.seq += 1;
-            let due = s.clock + delay;
+            let seq = s.next_seq();
+            // Counted from the loop's cached time, as Node counts it.
+            let due = s.now + delay;
             s.insert(TimerEntry {
                 id,
                 due,
                 seq,
                 cb: cb_idx,
                 args: extra,
+                delay,
                 period,
+                refed: true,
             });
             id
         });
         Ok(cx.number(id as f64))
     }
 
-    /// `setImmediate(cb, ...args)` — a zero-delay one-shot macrotask.
+    /// `setImmediate(cb, ...args)` — runs in the loop's check phase.
     fn schedule_immediate(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         let cb = args.first().copied().unwrap_or_else(|| cx.undefined());
+        if !cx.is_callable(cb) {
+            return Err(cx.type_error("The immediate callback must be a function"));
+        }
         let extra: Vec<u32> = args.iter().skip(1).map(|v| cx.persist(*v)).collect();
         let cb_idx = cx.persist(cb);
-        let id = STORE.with(|s| {
-            let mut s = s.borrow_mut();
+        let id = with_store(|s| {
             s.next_id += 1;
             let id = s.next_id;
-            let seq = s.seq;
-            s.seq += 1;
-            let due = s.clock;
-            s.insert(TimerEntry {
+            s.immediates.insert(
                 id,
-                due,
-                seq,
-                cb: cb_idx,
-                args: extra,
-                period: None,
-            });
+                Immediate {
+                    cb: cb_idx,
+                    args: extra,
+                    refed: true,
+                },
+            );
+            s.refed_immediates += 1;
+            s.immediate_order.push_back(id);
             id
         });
         Ok(cx.number(id as f64))
@@ -372,18 +813,19 @@ mod imp {
         let Some(id) = args.first().and_then(|v| v.as_number()) else {
             return Ok(cx.undefined());
         };
-        let removed = STORE.with(|s| {
-            let mut s = s.borrow_mut();
-            // Ids are small positive integers: any other number names no timer.
-            if (0.0..9_007_199_254_740_992.0).contains(&id) && (id as u64) as f64 == id {
-                s.remove(id as u64)
-            } else {
-                None
-            }
+        // Ids are small positive integers: any other number names no timer.
+        if !((0.0..9_007_199_254_740_992.0).contains(&id) && (id as u64) as f64 == id) {
+            return Ok(cx.undefined());
+        }
+        let id = id as u64;
+        let removed = with_store(|s| {
+            s.remove(id)
+                .map(|t| (t.cb, t.args))
+                .or_else(|| s.remove_immediate(id).map(|i| (i.cb, i.args)))
         });
-        if let Some(t) = removed {
-            cx.release_persistent(t.cb);
-            for a in t.args {
+        if let Some((cb, args)) = removed {
+            cx.release_persistent(cb);
+            for a in args {
                 cx.release_persistent(a);
             }
         }
@@ -413,8 +855,8 @@ mod imp {
         }
         let extra: Vec<u32> = args.iter().skip(1).map(|v| cx.persist(*v)).collect();
         let cb_idx = cx.persist(cb);
-        STORE.with(|s| {
-            s.borrow_mut().ticks.push_back(Tick {
+        with_store(|s| {
+            s.ticks.push_back(Tick {
                 cb: cb_idx,
                 args: extra,
             });
@@ -422,90 +864,186 @@ mod imp {
         Ok(cx.undefined())
     }
 
-    pub(super) fn run_event_loop(interp: &mut Interp) -> Result<(), ExecError> {
-        let mut budget = 0u64;
-        loop {
-            // 1. nextTick jobs, then microtasks — to a joint fixpoint.
-            drain_jobs(interp)?;
-
-            // 2. Completions of off-thread host I/O (`fetch`) that are ready.
-            if crate::host::pending::poll(interp)? {
-                continue;
-            }
-
-            // 3. The earliest-due timer, if any remain.
-            let Some(id) = STORE.with(|s| s.borrow().first()) else {
-                // No timers: sleep until pending I/O completes, or finish.
-                if crate::host::pending::wait(interp, None)? {
-                    continue;
-                }
-                break;
-            };
-
-            // While I/O is in flight the virtual clock follows real time: wait
-            // for a completion at most until this timer is due, and charge the
-            // time actually slept to the clock (so an abort timeout races the
-            // transfer it guards instead of firing at once).
-            if crate::host::pending::has_pending() {
-                let (due, clock) = STORE.with(|s| {
-                    let s = s.borrow();
-                    (s.timers.get(&id).map_or(s.clock, |t| t.due), s.clock)
-                });
-                let wait_ms = (due - clock).max(0.0);
-                let started = std::time::Instant::now();
-                let ran = crate::host::pending::wait(
-                    interp,
-                    Some(std::time::Duration::from_micros((wait_ms * 1000.0) as u64)),
-                )?;
-                let slept = started.elapsed().as_secs_f64() * 1000.0;
-                STORE.with(|s| {
-                    let mut s = s.borrow_mut();
-                    s.clock = (s.clock + slept).min(due.max(s.clock));
-                });
-                if ran {
-                    continue;
-                }
-            }
-
-            // Advance the virtual clock and pull the callback out. An interval is
-            // rescheduled *in place* before firing, so a `clearInterval(id)` from
-            // within the callback (which removes the entry) wins over the reschedule.
-            let (cb, arg_idxs, one_shot) = STORE.with(|s| {
-                let mut s = s.borrow_mut();
-                let mut entry = s.remove(id).expect("first timer is pending");
-                let due = entry.due;
-                if s.clock < due {
-                    s.clock = due;
-                }
-                match entry.period {
-                    Some(period) => {
-                        let seq = s.seq;
-                        s.seq += 1;
-                        entry.due = due + period;
-                        entry.seq = seq;
-                        let out = (entry.cb, entry.args.clone(), false);
-                        s.insert(entry);
-                        out
-                    }
-                    None => (entry.cb, entry.args, true),
-                }
-            });
-
-            let callee = interp.persistent(cb).unwrap_or_else(NanBox::undefined);
-            let call_args: Vec<NanBox> = arg_idxs
-                .iter()
-                .map(|i| interp.persistent(*i).unwrap_or_else(NanBox::undefined))
-                .collect();
-            let outcome = interp.call_with_this(callee, NanBox::undefined(), &call_args);
-            // Release a one-shot's pinned handles once it has fired (an interval
-            // keeps its handles for the next tick; `clearInterval` frees them).
-            if one_shot {
-                interp.release_persistent(cb);
-                for i in &arg_idxs {
-                    interp.release_persistent(*i);
-                }
+    /// Runs the queued `process.nextTick` callbacks (and the ones they queue)
+    /// from inside a host call — without draining microtasks.
+    ///
+    /// # Errors
+    /// The first value a callback throws.
+    pub fn run_ticks(cx: &mut Ctx<'_>) -> Result<(), NanBox> {
+        while let Some(tick) = with_store(|s| s.ticks.pop_front()) {
+            let callee = cx.persistent(tick.cb);
+            let call_args: Vec<NanBox> = tick.args.iter().map(|i| cx.persistent(*i)).collect();
+            let outcome = cx.call(callee, NanBox::undefined(), &call_args);
+            cx.release_persistent(tick.cb);
+            for i in &tick.args {
+                cx.release_persistent(*i);
             }
             outcome?;
+        }
+        Ok(())
+    }
+
+    /// Calls the pinned `cb` with the pinned `args`, releasing them afterwards
+    /// when `release` (a one-shot).
+    fn fire(interp: &mut Interp, cb: u32, args: &[u32], release: bool) -> Result<(), ExecError> {
+        let callee = interp.persistent(cb).unwrap_or_else(NanBox::undefined);
+        let call_args: Vec<NanBox> = args
+            .iter()
+            .map(|i| interp.persistent(*i).unwrap_or_else(NanBox::undefined))
+            .collect();
+        let outcome = interp.call_with_this(callee, NanBox::undefined(), &call_args);
+        if release {
+            interp.release_persistent(cb);
+            for i in args {
+                interp.release_persistent(*i);
+            }
+        }
+        outcome.map(|_| ())
+    }
+
+    /// Runs every timer due by the cached loop time (each followed by the
+    /// nextTick / microtask checkpoint). Returns how many fired.
+    fn run_timers(interp: &mut Interp) -> Result<u64, ExecError> {
+        let now = with_store(|s| s.now);
+        let mut fired = 0;
+        loop {
+            // Pull the earliest due timer out. An interval is rescheduled *in
+            // place* before firing, so a `clearInterval(id)` from within the
+            // callback (which removes the entry) wins over the reschedule.
+            let next = with_store(|s| {
+                let (id, due) = s.first()?;
+                if due > now {
+                    return None;
+                }
+                let mut entry = s.remove(id)?;
+                match entry.period {
+                    Some(period) => {
+                        // From when it ran (not when it was due), as Node does.
+                        entry.due = now.max(due) + period;
+                        entry.seq = s.next_seq();
+                        let out = (entry.cb, entry.args.clone(), false);
+                        s.insert(entry);
+                        Some(out)
+                    }
+                    None => Some((entry.cb, entry.args, true)),
+                }
+            });
+            let Some((cb, args, one_shot)) = next else {
+                break;
+            };
+            fire(interp, cb, &args, one_shot)?;
+            drain_jobs(interp)?;
+            fired += 1;
+            if fired >= SAFETY_CAP {
+                break;
+            }
+        }
+        Ok(fired)
+    }
+
+    /// Runs the immediates queued before the check phase began.
+    fn run_immediates(interp: &mut Interp) -> Result<u64, ExecError> {
+        let batch = with_store(|s| s.immediate_order.len());
+        let mut fired = 0;
+        for _ in 0..batch {
+            let next = with_store(|s| {
+                let id = s.immediate_order.pop_front()?;
+                Some(s.remove_immediate(id))
+            });
+            let Some(next) = next else { break };
+            // `None`: it was cleared.
+            let Some(imm) = next else { continue };
+            fire(interp, imm.cb, &imm.args, true)?;
+            drain_jobs(interp)?;
+            fired += 1;
+        }
+        Ok(fired)
+    }
+
+    /// Delivers one source event to its handler (then the checkpoint).
+    fn dispatch(interp: &mut Interp, wake: Wake) -> Result<(), ExecError> {
+        let (id, ev) = match wake {
+            Wake::Data(id, b) => (id, SourceEvent::Data(b)),
+            Wake::Closed(id) => (id, SourceEvent::Closed),
+            Wake::Io(run, last) => {
+                if last {
+                    with_store(|s| s.pending_io = s.pending_io.saturating_sub(1));
+                }
+                if let Some(f) = run {
+                    f(interp)?;
+                }
+                return drain_jobs(interp);
+            }
+        };
+        let closing = matches!(ev, SourceEvent::Closed);
+        let handler = with_store(|s| {
+            let src = s.sources.get_mut(&id)?;
+            let h = src.handler.take();
+            if closing {
+                let src = s.sources.remove(&id)?;
+                if src.refed {
+                    s.refed_sources -= 1;
+                }
+            }
+            h
+        });
+        let Some(mut handler) = handler else {
+            return Ok(());
+        };
+        let r = interp.with_ctx(|cx| handler(cx, ev));
+        if !closing {
+            // Put it back unless the handler closed its own source.
+            with_store(|s| {
+                if let Some(src) = s.sources.get_mut(&id) {
+                    src.handler = Some(handler);
+                }
+            });
+        }
+        r.map_err(ExecError::Throw)?;
+        drain_jobs(interp)
+    }
+
+    pub(super) fn run_event_loop(interp: &mut Interp) -> Result<(), ExecError> {
+        let mut budget = 0u64;
+        drain_jobs(interp)?;
+        loop {
+            // 1. timers
+            with_store(TimerStore::update_now);
+            budget += run_timers(interp)?;
+
+            // 2. poll: wait for I/O (no longer than the next timer; not at all
+            // with immediates pending), then run what arrived.
+            let wait = with_store(|s| {
+                if !s.alive() {
+                    return None;
+                }
+                if !s.immediate_order.is_empty() {
+                    return Some(Some(0.0));
+                }
+                match s.first() {
+                    Some((_, due)) => Some(Some((due - s.real_now()).max(0.0))),
+                    None => Some(None),
+                }
+            });
+            let Some(wait) = wait else { break };
+            let first = with_store(|s| match wait {
+                Some(ms) if ms <= 0.0 => s.rx.try_recv().ok(),
+                Some(ms) => s.rx.recv_timeout(Duration::from_secs_f64(ms / 1000.0)).ok(),
+                None => s.rx.recv().ok(),
+            });
+            with_store(TimerStore::update_now);
+            if let Some(w) = first {
+                dispatch(interp, w)?;
+                for _ in 1..POLL_BATCH {
+                    let Some(w) = with_store(|s| s.rx.try_recv().ok()) else {
+                        break;
+                    };
+                    dispatch(interp, w)?;
+                }
+            }
+
+            // 3. check
+            budget += run_immediates(interp)?;
 
             budget += 1;
             if budget >= SAFETY_CAP {
@@ -522,24 +1060,13 @@ mod imp {
     fn drain_jobs(interp: &mut Interp) -> Result<(), ExecError> {
         loop {
             // All currently-queued nextTicks (draining ones they enqueue too).
-            while let Some(tick) = STORE.with(|s| s.borrow_mut().ticks.pop_front()) {
-                let callee = interp.persistent(tick.cb).unwrap_or_else(NanBox::undefined);
-                let call_args: Vec<NanBox> = tick
-                    .args
-                    .iter()
-                    .map(|i| interp.persistent(*i).unwrap_or_else(NanBox::undefined))
-                    .collect();
-                let outcome = interp.call_with_this(callee, NanBox::undefined(), &call_args);
-                interp.release_persistent(tick.cb);
-                for i in &tick.args {
-                    interp.release_persistent(*i);
-                }
-                outcome?;
+            while let Some(tick) = with_store(|s| s.ticks.pop_front()) {
+                fire(interp, tick.cb, &tick.args, true)?;
             }
             // Then the promise-job (microtask) queue.
             interp.drain_microtasks()?;
             // If a microtask enqueued a nextTick, loop; otherwise we are quiescent.
-            if STORE.with(|s| s.borrow().ticks.is_empty()) {
+            if with_store(|s| s.ticks.is_empty()) {
                 break;
             }
         }

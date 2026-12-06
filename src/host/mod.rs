@@ -18,6 +18,7 @@ pub mod node;
 pub mod nodelib;
 pub(crate) mod pending;
 pub mod resolve;
+pub mod stdio;
 #[cfg(feature = "crypto")]
 pub mod subtle;
 pub(crate) mod support;

@@ -460,8 +460,11 @@ pub fn js_string(s: &str) -> String {
 /// # Errors
 /// The module's uncaught throw (or a resolution / read failure).
 pub fn run_main(interp: &mut Interp, path: &str) -> Result<NanBox, ExecError> {
+    // The main module's nextTicks run before its promise reactions (which the
+    // script run drains on return), as Node runs them after a CommonJS main.
     let src = alloc::format!(
-        "globalThis[Symbol.for(\"kataan.cjs\")].runMain({});",
+        "globalThis[Symbol.for(\"kataan.cjs\")].runMain({});\n\
+         (function () {{ var p = globalThis.process, t = p && p[Symbol.for(\"kataan.runTicks\")]; if (t) t(); }})();",
         js_string(path)
     );
     run_source(interp, &src)
@@ -645,11 +648,24 @@ impl ModuleHost for NodeModuleHost {
     }
 }
 
-/// Ends a Node-style run: emits `process`'s `exit` event (once) and returns
-/// the exit code — `process.exitCode`, or 0.
+/// Emits `process`'s `beforeExit` event (when it has listeners) once the
+/// event loop has drained; its listeners may schedule more work.
 ///
 /// # Errors
-/// What an `exit` listener throws.
+/// What a `beforeExit` listener throws.
+pub fn before_exit(interp: &mut Interp) -> Result<(), ExecError> {
+    run_source(
+        interp,
+        "(function () { var p = globalThis.process; if (p && typeof p.emit === \"function\" && p.listenerCount && p.listenerCount(\"beforeExit\")) p.emit(\"beforeExit\", p.exitCode === undefined ? 0 : Number(p.exitCode) | 0); })()",
+    )
+    .map(|_| ())
+}
+
+/// Ends a program that finished on its own: emits `process`'s `exit` event
+/// and returns the exit code (`process.exitCode`, else 0).
+///
+/// # Errors
+/// A throw from an `exit` listener.
 pub fn finish(interp: &mut Interp) -> Result<i32, ExecError> {
     let v = run_source(
         interp,

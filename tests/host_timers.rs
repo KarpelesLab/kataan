@@ -94,15 +94,40 @@ fn setimmediate_and_extra_arguments() {
          setTimeout(function (x) { console.log('timeout:' + x); }, 0, 40);\
          console.log('sync');",
     );
-    // 'sync' is synchronous; the two zero-delay macrotasks fire in scheduling
-    // order (immediate was scheduled first).
+    // 'sync' is synchronous; which of the two macrotasks runs first depends,
+    // as in Node, on whether 1ms passed before the loop's first turn.
     assert_eq!(idx(&out, "sync"), 0);
     assert!(out.contains(&"immediate:5".to_string()), "{out:?}");
     assert!(out.contains(&"timeout:40".to_string()), "{out:?}");
-    assert!(
-        idx(&out, "immediate:5") < idx(&out, "timeout:40"),
-        "{out:?}"
-    );
+}
+
+/// Inside a timer callback, an immediate always runs before a new 0ms timer
+/// (the check phase comes before the next timers phase), and an immediate
+/// queued during the check phase waits for the next turn.
+#[test]
+fn immediate_runs_before_timer_scheduled_in_a_timer() {
+    let out = run("setTimeout(function () {\
+           setTimeout(function () { console.log('timeout'); }, 0);\
+           setImmediate(function () {\
+             console.log('immediate');\
+             setImmediate(function () { console.log('immediate2'); });\
+             process.nextTick(function () { console.log('tick'); });\
+           });\
+         }, 0);");
+    assert_eq!(idx(&out, "immediate"), 0, "{out:?}");
+    assert_eq!(idx(&out, "tick"), 1, "{out:?}");
+    assert!(idx(&out, "immediate2") > 1, "{out:?}");
+    assert!(out.contains(&"timeout".to_string()), "{out:?}");
+}
+
+/// Timers run on the real clock: a 30ms timer fires no earlier than 30ms
+/// after it was scheduled.
+#[test]
+fn timers_wait_real_time() {
+    let start = std::time::Instant::now();
+    let out = run("setTimeout(function () { console.log('late'); }, 30);");
+    assert_eq!(out, ["late"]);
+    assert!(start.elapsed() >= std::time::Duration::from_millis(29));
 }
 
 #[test]

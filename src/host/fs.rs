@@ -700,24 +700,46 @@ fn p_mkdtemp(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 
 fn p_stderr(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let s = data_arg(cx, arg(args, 0))?;
-    let mut err = io::stderr();
-    let _ = err.write_all(&s);
-    let _ = err.flush();
+    write_stderr(cx, &s);
     Ok(NanBox::undefined())
 }
 
 fn p_stdout(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let s = data_arg(cx, arg(args, 0))?;
-    cx.write_output(&String::from_utf8_lossy(&s));
+    write_stdout(cx, &s);
     Ok(NanBox::undefined())
 }
 
-/// Moves the captured program output to the real stdout.
+/// Program output to stdout: streamed when the host streams its stdio,
+/// otherwise captured with `console.log`'s.
+fn write_stdout(cx: &mut Ctx<'_>, s: &[u8]) {
+    if super::stdio::is_streaming() {
+        super::stdio::write_stdout(s);
+    } else {
+        cx.write_output(&String::from_utf8_lossy(s));
+    }
+}
+
+/// Program output to stderr (after the stdout written so far).
+fn write_stderr(cx: &mut Ctx<'_>, s: &[u8]) {
+    if super::stdio::is_streaming() {
+        // Captured output (from the engine's own `console.log`) goes first.
+        let pending = cx.take_output();
+        super::stdio::write_stdout(pending.as_bytes());
+        super::stdio::write_stderr(s);
+    } else {
+        let mut err = io::stderr();
+        let _ = err.write_all(s);
+        let _ = err.flush();
+    }
+}
+
+/// Moves the captured program output to the real stdout, and writes out what
+/// is buffered there.
 fn flush_output(cx: &mut Ctx<'_>) {
     let out = cx.take_output();
-    let mut so = io::stdout();
-    let _ = so.write_all(out.as_bytes());
-    let _ = so.flush();
+    super::stdio::write_stdout(out.as_bytes());
+    super::stdio::flush();
 }
 
 fn p_exit(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
@@ -983,10 +1005,13 @@ fn install_fds(interp: &mut Interp, h: crate::heap::Handle) {
         let pos = num_arg(cx, args, 2).filter(|&p| p >= 0.0).map(|p| p as u64);
         let r = match fd {
             1 => {
-                cx.write_output(&String::from_utf8_lossy(&data));
+                write_stdout(cx, &data);
                 Ok(())
             }
-            2 => io::stderr().write_all(&data),
+            2 => {
+                write_stderr(cx, &data);
+                Ok(())
+            }
             _ => {
                 let mut t = t.borrow_mut();
                 let Some(f) = t.files.get_mut(&fd) else {

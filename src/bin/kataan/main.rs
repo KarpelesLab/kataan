@@ -327,8 +327,10 @@ fn uses_commonjs(source: &str) -> bool {
 /// `Buffer`, web globals, timers, `require` and the `node:` builtins), then
 /// drives the event loop to quiescence.
 fn run_node(path: &str, kind: Entry) -> ExitCode {
-    use std::io::Write;
+    use kataan::host::stdio;
     let key = script_key(path);
+    // Output streams as the program runs (as in Node), not at exit.
+    stdio::enable_streaming();
     let mut interp = kataan::nbexec::Interp::new_with_limits(cli_limits());
     kataan::host::install_all(&mut interp);
     let host = kataan::host::cjs::install(&mut interp);
@@ -341,27 +343,38 @@ fn run_node(path: &str, kind: Entry) -> ExitCode {
             .map(|_| ())
             .map_err(|e| interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime))
     };
+    // The loop, then `beforeExit` (whose listeners may schedule more work),
+    // until both leave nothing behind.
     let outcome = outcome.and_then(|()| {
-        kataan::host::timers::run_event_loop(&mut interp)
-            .map_err(|e| interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime))
+        loop {
+            kataan::host::timers::run_event_loop(&mut interp)
+                .map_err(|e| interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime))?;
+            kataan::host::cjs::before_exit(&mut interp)
+                .map_err(|e| interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime))?;
+            if !kataan::host::timers::is_alive() {
+                return Ok(());
+            }
+        }
     });
     // The `exit` event, and `process.exitCode`.
     let outcome = outcome.and_then(|()| {
         kataan::host::cjs::finish(&mut interp)
             .map_err(|e| interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime))
     });
-    print!("{}", interp.output());
+    // What the engine's own `console.log` captured (outside the host console).
+    stdio::write_stdout(interp.output().as_bytes());
     let code = match outcome {
         Ok(code) => code,
         Err(t) => {
-            eprintln!("kataan: {path}: uncaught {}", thrown_text(&t));
+            stdio::write_stderr(
+                format!("kataan: {path}: uncaught {}\n", thrown_text(&t)).as_bytes(),
+            );
             1
         }
     };
     // The process ends here: let the exit reclaim the heap at once rather
     // than freeing it object by object.
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
+    stdio::flush();
     std::process::exit(code);
 }
 

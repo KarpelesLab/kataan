@@ -1537,9 +1537,10 @@ fn install_console(interp: &mut Interp) {
     // via the persisted native logger.
     for name in ["log", "info", "warn", "error", "debug"] {
         let st = state.clone();
+        let to_err = matches!(name, "warn" | "error");
         add_method(interp, console, name, 0, move |cx, _this, args| {
             let line = format_console(cx, args);
-            emit(cx, log_idx, st.borrow().indent, &line);
+            emit_to(cx, log_idx, st.borrow().indent, &line, to_err);
             Ok(NanBox::undefined())
         });
     }
@@ -1557,7 +1558,7 @@ fn install_console(interp: &mut Interp) {
     add_method(interp, console, "trace", 0, move |cx, _this, args| {
         let line = format_console(cx, args);
         let indent = st.borrow().indent;
-        emit(cx, log_idx, indent, &format!("Trace: {line}"));
+        emit_to(cx, log_idx, indent, &format!("Trace: {line}"), true);
         Ok(NanBox::undefined())
     });
 
@@ -1574,7 +1575,7 @@ fn install_console(interp: &mut Interp) {
             } else {
                 format!("Assertion failed: {msg}")
             };
-            emit(cx, log_idx, indent, &line);
+            emit_to(cx, log_idx, indent, &line, true);
         }
         Ok(NanBox::undefined())
     });
@@ -1699,11 +1700,27 @@ fn install_console(interp: &mut Interp) {
 
 /// Write `line` (indented) through the persisted native `console.log`.
 fn emit(cx: &mut Ctx, log_idx: u32, indent: usize, line: &str) {
-    let prefixed = if indent > 0 {
+    emit_to(cx, log_idx, indent, line, false);
+}
+
+/// [`emit`], or — when the host streams its stdio (the CLI, see
+/// [`super::stdio`]) — a line written straight to stdout, or to stderr when
+/// `to_err` (`console.error` / `warn` / `trace` / `assert`, as in Node).
+fn emit_to(cx: &mut Ctx, log_idx: u32, indent: usize, line: &str, to_err: bool) {
+    let mut prefixed = if indent > 0 {
         format!("{}{}", "  ".repeat(indent), line)
     } else {
         line.to_string()
     };
+    if super::stdio::is_streaming() {
+        prefixed.push('\n');
+        if to_err {
+            super::stdio::write_stderr(prefixed.as_bytes());
+        } else {
+            super::stdio::write_stdout(prefixed.as_bytes());
+        }
+        return;
+    }
     let logv = cx.persistent(log_idx);
     let s = cx.string(&prefixed);
     let _ = cx.call(logv, NanBox::undefined(), &[s]);
