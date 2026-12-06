@@ -275,10 +275,10 @@ fn ipc_serve(
     rx: &Receiver<Vec<u8>>,
 ) {
     let stream = loop {
-        if gone.load(Ordering::Acquire) {
-            s.send(Box::new(ChildEvent::Disconnect));
-            return;
-        }
+        // (`gone` is checked only once no connection is pending: a child
+        // that connects, sends and exits within one poll interval still has
+        // its messages read.)
+        let exited = gone.load(Ordering::Acquire);
         match listener.accept() {
             Ok(st) => {
                 st.set_blocking();
@@ -299,6 +299,10 @@ fn ipc_serve(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if exited {
+                    s.send(Box::new(ChildEvent::Disconnect));
+                    return;
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(_) => {
