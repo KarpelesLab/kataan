@@ -507,7 +507,9 @@ pub(super) fn system_servers() -> Vec<SocketAddr> {
 }
 
 /// The `nameserver` lines of a resolv.conf (a zone index on a link-local
-/// IPv6 address is dropped: std cannot parse it).
+/// IPv6 address is dropped: std cannot parse it). Read on Unix only; the
+/// parser is unit-tested everywhere.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(super) fn parse_resolv_conf(text: &str) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     for line in text.lines() {
