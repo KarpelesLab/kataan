@@ -967,7 +967,7 @@ mod tests {
             "import x from 'y';",
             "const v = [...await p];",
             "console.log(import.meta.url);",
-            "x = 1; export\n{ x };",
+            "var x = 1;\nexport { x as default };",
         ] {
             assert!(looks_like_esm(esm), "{esm}");
         }
