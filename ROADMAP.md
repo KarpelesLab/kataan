@@ -674,7 +674,9 @@ moving GC. "Complete" means *any* live heap snapshots, reloads zero-copy, and
   no panics.
 - **Heap-snapshot startup — application level.** `examples/snapshot_startup.rs`
   boots an app from a snapshot of its initialized heap (run the code, restore the
-  heap, skip the init). **Remaining:** snapshot the *realm itself* (the built-in
+  heap, skip the init): a 60k-entry index app boots in 18.5 ms from a 1.3 MiB
+  snapshot vs 70.7 ms cold (release, x86-64; `Interp::new` alone is 3.2 ms).
+  **Remaining:** snapshot the *realm itself* (the built-in
   library and interpreter tables) so `Interp::new` is skipped too.
 
 Exit: an arbitrary initialized heap snapshots, reloads zero-copy (or via one-time
