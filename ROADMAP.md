@@ -1968,6 +1968,59 @@ over `purecrypto`.
   thread** — RSA key generation, RSA private-key operations (sign, OAEP
   decrypt), PBKDF2, and digests of 64 KiB or more run on a worker and settle
   their promise through a pending-I/O completion, so other JS keeps running.
+- **`node:crypto`** (2026-12-07; `src/host/crypto.rs` + `src/host/crypto/*.rs`
+  native primitives over `purecrypto`, `src/host/js/crypto.js` for Node's API
+  shape; a lazy module — `require('crypto')` / `import 'node:crypto'` install
+  the primitives on first use, so startup is unchanged). Hashing:
+  `createHash` / `hash()` for every digest in Node's `getHashes()` that
+  purecrypto has (MD5, SHA-1, SHA-2 incl. 512/224 and 512/256, SHA-3,
+  SHAKE128/256 with `outputLength`, RIPEMD-160, BLAKE2b512/2s256, SM3, the
+  `RSA-*` / `*WithRSAEncryption` aliases), `.copy()`, encodings, the
+  Transform-stream face (lazily built, as in Node); `createHmac`. KDFs:
+  `pbkdf2`, `scrypt` (Node's `N`/`r`/`p`/`maxmem` checks), `hkdf`, sync and
+  async (worker thread). Ciphers: `createCipheriv` / `createDecipheriv` for
+  AES / ARIA / Camellia / SM4 in ECB, CBC, CTR, CFB, CFB8, OFB, AES / ARIA
+  GCM (any IV length, `setAAD`, tags 4–16 bytes; GHASH computed here in
+  constant time so messages stream unbuffered), 3DES (EDE2/EDE3) ECB / CBC /
+  CFB / OFB, ChaCha20 and ChaCha20-Poly1305 — OpenSSL's `update()` output
+  sizes and padding errors, `setAutoPadding`, string decoding across chunks,
+  `getCiphers` / `getCipherInfo`. Keys: `KeyObject` (secret / public /
+  private; `KeyObject.from(cryptoKey)` shares WebCrypto's key material),
+  `createSecretKey` / `createPublicKey` (also from a private key or a
+  certificate) / `createPrivateKey` from PEM, DER (PKCS#8 — plain or PBES2
+  encrypted —, PKCS#1, SEC1, SPKI, traditional `Proc-Type: ENCRYPTED` PEM)
+  and JWK, with `export` to all of those (OpenSSL's byte layouts, so exports
+  equal Node's), `asymmetricKeyDetails`, `equals`; RSA, RSA-PSS (with its
+  parameter restrictions), EC (P-256/384/521, secp256k1, brainpool r1),
+  Ed25519, X25519. `generateKeyPair(Sync)` / `generateKey(Sync)` (keygen on
+  a worker for the async forms). Signatures: `sign` / `verify` and
+  `createSign` / `createVerify` — RSA PKCS#1 v1.5 and PSS (any digest, salt
+  length constants, MGF1 digest) encoded here over purecrypto's raw RSA,
+  ECDSA (DER or IEEE P1363), Ed25519. `publicEncrypt` / `privateDecrypt` /
+  `privateEncrypt` / `publicDecrypt` (OAEP with any digest and label,
+  PKCS#1 v1.5 with implicit rejection, raw). Agreement: `createECDH` (point
+  formats, `convertKey`), `diffieHellman()` (EC, X25519), finite-field
+  `createDiffieHellman` / `getDiffieHellman` (RFC 3526 MODP 14–18).
+  `checkPrime` / `generatePrime` (Miller–Rabin, safe primes).
+  `X509Certificate` (names, SANs, `infoAccess`, dates, serial, fingerprints,
+  `keyUsage`, `ca`, `publicKey`, `checkHost` / `checkIP` / `checkEmail`,
+  `checkIssued`, `checkPrivateKey`, `verify`, `toLegacyObject`). `random*`,
+  `randomUUID`, `getRandomValues`, `timingSafeEqual`, `constants`,
+  `webcrypto` / `subtle` (the global object), FIPS / engine stubs. Errors
+  carry Node's codes and, where Node passes OpenSSL's through, its
+  `error:…:library::reason` text with `library` / `reason`.
+  `tests/host_node_crypto.rs` runs ten fixtures (`testdata/node/crypto/`) —
+  FIPS 180-4 / 202, RFC 1321 / 2202 / 4231 / 6070 / 7914 / 5869 / 5903 /
+  7748 / 8032 / 8439, SP 800-38A and GCM-spec vectors, plus Node's
+  deterministic outputs over fixed keys (`keys.json`); Node's randomized
+  signatures and ciphertexts are verified / decrypted — against `.expected`
+  files recorded from Node 22. **Left:** AES-CCM / OCB / XTS / key wrap,
+  `aes-*-cbc-hmac-*`, `cfb1`, ChaCha20-Poly1305 nonces other than 12 bytes
+  are left-padded (as OpenSSL); DSA, DH and Ed448 / X448 `KeyObject`s;
+  SPKAC (`Certificate`); `generatePrime` `add` / `rem`; PKCS#1 v1.5
+  implicit rejection returns a different pseudo-random message than
+  OpenSSL's for a bad ciphertext; `keyObject.toCryptoKey`; `Sign` / `Verify`
+  buffer the message (one-shot signing under the hood).
 - **Tests:** `tests/host_fetch.rs` (local `127.0.0.1:0` server: methods,
   bodies, redirects, streaming while timers run, abort before/mid-head/
   mid-body/timeout, schemes, download backpressure measured at the server,
@@ -2001,7 +2054,10 @@ over `purecrypto`.
   `CERT_HAS_EXPIRED`, `ERR_TLS_CERT_ALTNAME_INVALID` with Node's message).
   Details under §4.5.
 
-### 4.5 Node-compat builtins — **core I/O and networking modules landed** (fs, events, stream, assert, child_process, worker_threads, net, http(s), tls, dns, readline)
+### 4.5 Node-compat builtins — **core I/O and networking modules landed** (fs, events, stream, assert, child_process, worker_threads, net, http(s), tls, dns, readline, crypto)
+
+(`node:crypto` — lazy, over `purecrypto` — is described with the WebCrypto
+global under §4.4.)
 
 A useful, documented subset, `node:`-prefixed: `fs` (sync + promises),
 `path`, `os`, `url`, `util` (`inspect`/`promisify`/`TextEncoder`), `events`

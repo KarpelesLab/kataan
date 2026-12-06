@@ -61,14 +61,18 @@ fn dir_string(tag: u8, v: &[u8]) -> String {
     match tag {
         0x1e => {
             let units: Vec<u16> = v
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
                 .collect();
             String::from_utf16_lossy(&units)
         }
         0x1c => v
-            .chunks_exact(4)
-            .filter_map(|c| char::from_u32(u32::from_be_bytes([c[0], c[1], c[2], c[3]])))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter_map(|c| char::from_u32(u32::from_be_bytes(*c)))
             .collect(),
         0x14 => v.iter().map(|&b| char::from(b)).collect(),
         _ => String::from_utf8_lossy(v).into_owned(),
@@ -185,8 +189,10 @@ fn ip_text(b: &[u8]) -> String {
     match b.len() {
         4 => alloc::format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]),
         16 => b
-            .chunks_exact(2)
-            .map(|c| alloc::format!("{:X}", u16::from_be_bytes([c[0], c[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| alloc::format!("{:X}", u16::from_be_bytes(*c)))
             .collect::<Vec<_>>()
             .join(":"),
         _ => String::from("<invalid>"),
@@ -396,7 +402,7 @@ fn pem_decode(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     Ok(cx.new_array(out))
 }
 
-pub(super) const PRIMS: &[(&str, fn(&mut Ctx<'_>, &[NanBox]) -> R)] = &[
+pub(super) const PRIMS: &[(&str, super::Prim)] = &[
     ("x509Parse", x509_parse),
     ("x509Verify", x509_verify),
     ("pemDecode", pem_decode),

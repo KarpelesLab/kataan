@@ -494,7 +494,7 @@ fn scrypt(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     })
 }
 
-pub(super) const PRIMS: &[(&str, fn(&mut Ctx<'_>, &[NanBox]) -> R)] = &[
+pub(super) const PRIMS: &[(&str, super::Prim)] = &[
     ("hashNew", hash_new),
     ("hashUpdate", hash_update),
     ("hashDigest", hash_digest),

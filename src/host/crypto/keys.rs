@@ -114,7 +114,16 @@ fn hash_name(h: HashAlgorithm) -> &'static str {
 }
 
 /// The named curves: id, Node's name, aliases, OID, JWK `crv`.
-const CURVES: &[(CurveId, &str, &[&str], &[u64], &str)] = &[
+/// One named curve: id, Node's name, aliases, OID, JWK `crv`.
+type CurveRow = (
+    CurveId,
+    &'static str,
+    &'static [&'static str],
+    &'static [u64],
+    &'static str,
+);
+
+const CURVES: &[CurveRow] = &[
     (
         CurveId::P256,
         "prime256v1",
@@ -177,15 +186,7 @@ fn curve_by_oid(oid: &[u64]) -> Option<CurveId> {
     CURVES.iter().find(|c| c.3 == oid).map(|c| c.0)
 }
 
-fn curve_entry(
-    c: CurveId,
-) -> &'static (
-    CurveId,
-    &'static str,
-    &'static [&'static str],
-    &'static [u64],
-    &'static str,
-) {
+fn curve_entry(c: CurveId) -> &'static CurveRow {
     CURVES.iter().find(|e| e.0 == c).unwrap_or(&CURVES[0])
 }
 
@@ -532,7 +533,9 @@ fn pbkdf2(h: HashAlgorithm, pass: &[u8], salt: &[u8], iter: u32, len: usize) -> 
 
 /// Decrypts a PBES2 (PBKDF2 + CBC) `EncryptedPrivateKeyInfo`.
 fn pbes2_decrypt(der: &[u8], pass: &[u8]) -> Result<Vec<u8>, NodeError> {
-    let parse = || -> Option<(HashAlgorithm, Vec<u8>, u32, &'static str, Vec<u8>, Vec<u8>)> {
+    // (PRF, salt, iterations, cipher, IV, ciphertext)
+    type Parsed = (HashAlgorithm, Vec<u8>, u32, &'static str, Vec<u8>, Vec<u8>);
+    let parse = || -> Option<Parsed> {
         let mut r = Reader::new(der);
         let mut epki = r.read_sequence().ok()?;
         let mut alg = epki.read_sequence().ok()?;
@@ -627,7 +630,7 @@ fn bytes_to_key(pass: &[u8], salt: &[u8], len: usize) -> Secret {
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len())
@@ -1391,7 +1394,7 @@ fn key_generate(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     match typ.as_str() {
         "rsa" | "rsa-pss" => {
             if !(exp.is_finite() && exp >= 3.0 && exp.fract() == 0.0 && exp <= 4_294_967_295.0)
-                || (exp as u64) % 2 == 0
+                || (exp as u64).is_multiple_of(2)
             {
                 return Err(NodeError::ossl(
                     "ERR_OSSL_BN_BAD_PRIME",
@@ -2385,7 +2388,7 @@ fn prime_generate(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     })
 }
 
-pub(super) const PRIMS: &[(&str, fn(&mut Ctx<'_>, &[NanBox]) -> R)] = &[
+pub(super) const PRIMS: &[(&str, super::Prim)] = &[
     ("primeCheck", prime_check),
     ("primeGenerate", prime_generate),
     ("keySecret", key_secret),

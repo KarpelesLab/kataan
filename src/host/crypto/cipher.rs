@@ -422,13 +422,10 @@ impl Ghash {
             self.acc = gf_mul(self.acc ^ u128::from_be_bytes(self.buf), self.h);
             self.n = 0;
         }
-        let mut chunks = data.chunks_exact(16);
-        for c in &mut chunks {
-            let mut b = [0u8; 16];
-            b.copy_from_slice(c);
-            self.acc = gf_mul(self.acc ^ u128::from_be_bytes(b), self.h);
+        let (blocks, rest) = data.as_chunks::<16>();
+        for b in blocks {
+            self.acc = gf_mul(self.acc ^ u128::from_be_bytes(*b), self.h);
         }
-        let rest = chunks.remainder();
         self.buf[..rest.len()].copy_from_slice(rest);
         self.n = rest.len();
     }
@@ -1064,7 +1061,7 @@ fn cipher_info(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     Ok(cx.new_array(parts))
 }
 
-pub(super) const PRIMS: &[(&str, fn(&mut Ctx<'_>, &[NanBox]) -> R)] = &[
+pub(super) const PRIMS: &[(&str, super::Prim)] = &[
     ("cipherNew", cipher_new),
     ("cipherUpdate", cipher_update),
     ("cipherFinal", cipher_final),

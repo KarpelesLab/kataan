@@ -34,6 +34,9 @@ mod x509;
 
 type R = Result<NanBox, NanBox>;
 
+/// A native primitive: `(cx, args) -> result`.
+type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> R;
+
 /// The JS constructor a [`NodeError`] is built with.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -263,7 +266,6 @@ fn timing_safe_equal(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
 /// Installs the primitives as the `crypto` object of the module registry's
 /// host object `h`.
 pub(super) fn install(cx: &mut Ctx<'_>, h: Handle) {
-    type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> R;
     let mut prims: Vec<(&str, Prim)> = alloc::vec![
         ("randomFill", random_fill as Prim),
         ("timingSafeEqual", timing_safe_equal),
