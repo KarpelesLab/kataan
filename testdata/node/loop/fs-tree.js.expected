@@ -12,7 +12,7 @@ dereference false top
 force false keeps changed
 force overwrites top
 errorOnExist sync SystemError ERR_FS_CP_EEXIST "Target already exists: cp returned EEXIST (<tmp>/sync/a/b/h.txt already exists) <tmp>/sync/a/b/h.txt"
-errorOnExist SystemError ERR_FS_CP_EEXIST "Target already exists: cp returned EEXIST (<tmp>/sync/f.txt already exists) <tmp>/sync/f.txt" 17 cp <tmp>/sync/f.txt
+errorOnExist SystemError ERR_FS_CP_EEXIST "Target already exists: cp returned EEXIST (<tmp>/sync/f.txt already exists) <tmp>/sync/f.txt" pos cp <tmp>/sync/f.txt
 preserveTimestamps 2001-02-03T04:05:06.000Z
 filter sync a/ a/g.txt=mid c/ f.txt=top link@
 filter saw <tmp>/src,<tmp>/src/a,<tmp>/src/a/b,<tmp>/src/a/g.txt,<tmp>/src/c,<tmp>/src/c/skip.log,<tmp>/src/f.txt,<tmp>/src/link

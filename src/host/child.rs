@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
@@ -178,7 +178,7 @@ impl IpcListener {
     fn bind() -> std::io::Result<(Self, String)> {
         #[cfg(unix)]
         {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let name = alloc::format!(
                 "kataan-ipc-{}-{}-{:x}.sock",
                 std::process::id(),

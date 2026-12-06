@@ -54,7 +54,7 @@ async function main() {
   fs.cpSync(p('src', 'f.txt'), p('sync', 'f.txt'));
   console.log('force overwrites', fs.readFileSync(p('sync', 'f.txt'), 'utf8'));
   try { fs.cpSync(p('src'), p('sync'), { recursive: true, force: false, errorOnExist: true }); } catch (e) { console.log('errorOnExist sync', show(e)); }
-  try { await fsp.cp(p('src', 'f.txt'), p('sync', 'f.txt'), { force: false, errorOnExist: true }); } catch (e) { console.log('errorOnExist', show(e), e.errno, e.syscall, rel(e.path)); }
+  try { await fsp.cp(p('src', 'f.txt'), p('sync', 'f.txt'), { force: false, errorOnExist: true }); } catch (e) { console.log('errorOnExist', show(e), e.errno > 0 ? 'pos' : 'neg', e.syscall, rel(e.path)); }
 
   // preserveTimestamps.
   const old = new Date('2001-02-03T04:05:06Z');
