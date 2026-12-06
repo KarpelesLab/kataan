@@ -1,0 +1,5 @@
+Error: in generator
+    at gen (<dir>/async.cjs:17:34)
+    at Object.<anonymous> (<dir>/async.cjs:20:22)
+Error: after await
+    at af (<dir>/async.cjs:15:41)

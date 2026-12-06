@@ -4441,7 +4441,7 @@ impl Interp {
                     }
                     _ => None,
                 };
-                let err = self.make_error_ctor(id, msg);
+                let err = self.make_error_ctor(id, msg, None);
                 if let Some(opts) = opts_arg.and_then(|v| v.as_handle()).map(Handle::from_raw)
                     && let Some(cause) = self.realm.get_property(opts, "cause")
                     && let Some(eh) = err.as_handle()

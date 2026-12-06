@@ -1,0 +1,97 @@
+--- nested calls
+Error: plain
+    at f (<dir>/basic.cjs:21:23)
+    at g (<dir>/basic.cjs:22:28)
+    at Object.<anonymous> (<dir>/basic.cjs:23:22)
+--- object method
+Error: plain
+    at f (<dir>/basic.cjs:21:23)
+    at g (<dir>/basic.cjs:22:28)
+    at Object.m (<dir>/basic.cjs:25:27)
+    at Object.<anonymous> (<dir>/basic.cjs:26:25)
+--- getter
+Error: getter
+    at get acc (<dir>/basic.cjs:25:54)
+    at Object.<anonymous> (<dir>/basic.cjs:27:18)
+--- spaced member call
+Error: plain
+    at f (<dir>/basic.cjs:21:23)
+    at g (<dir>/basic.cjs:22:28)
+    at Object.m (<dir>/basic.cjs:25:27)
+    at Object.<anonymous> (<dir>/basic.cjs:28:34)
+--- constructor
+Error: ctor
+    at new K (<dir>/basic.cjs:31:28)
+    at Object.<anonymous> (<dir>/basic.cjs:35:21)
+--- static method
+Error: static
+    at K.s (<dir>/basic.cjs:32:23)
+    at Object.<anonymous> (<dir>/basic.cjs:36:25)
+--- instance method
+Error: method
+    at K.meth (<dir>/basic.cjs:33:19)
+    at Object.<anonymous> (<dir>/basic.cjs:37:33)
+--- error subclass
+MyError: subclass
+    at failing (<dir>/basic.cjs:42:28)
+    at Object.<anonymous> (<dir>/basic.cjs:43:7)
+--- engine TypeError
+TypeError: Cannot read properties of null (reading 'foo')
+    at Object.<anonymous> (<dir>/basic.cjs:45:12)
+--- call on undefined
+TypeError: Cannot read properties of undefined (reading 'bar')
+    at Object.<anonymous> (<dir>/basic.cjs:46:30)
+--- ReferenceError
+ReferenceError: undefinedVar is not defined
+    at Object.<anonymous> (<dir>/basic.cjs:47:7)
+--- callback
+TypeError: in callback
+    at cb (<dir>/basic.cjs:48:37)
+    at Object.<anonymous> (<dir>/basic.cjs:48:11)
+--- arrow IIFE
+Error: arrow
+    at <dir>/basic.cjs:49:22
+    at Object.<anonymous> (<dir>/basic.cjs:49:44)
+--- JSON.parse SyntaxError
+SyntaxError: bad JSON
+    at Object.<anonymous> (<dir>/basic.cjs:50:12)
+--- stackTraceLimit 10 (default)
+Error: deep
+    at deep (<dir>/basic.cjs:52:40)
+    at deep (<dir>/basic.cjs:52:66)
+    at deep (<dir>/basic.cjs:52:66)
+    at deep (<dir>/basic.cjs:52:66)
+    at deep (<dir>/basic.cjs:52:66)
+    at deep (<dir>/basic.cjs:52:66)
+    at deep (<dir>/basic.cjs:52:66)
+    at deep (<dir>/basic.cjs:52:66)
+    at deep (<dir>/basic.cjs:52:66)
+    at deep (<dir>/basic.cjs:52:66)
+--- stackTraceLimit 2
+Error: deep
+    at deep (<dir>/basic.cjs:52:40)
+    at deep (<dir>/basic.cjs:52:66)
+--- stackTraceLimit 0
+Error: deep
+--- stack overflow
+RangeError: Maximum call stack size exceeded true
+--- captureStackTrace(obj, fn)
+Error
+    at makeThing (<dir>/basic.cjs:69:31)
+    at Object.<anonymous> (<dir>/basic.cjs:70:36)
+--- captureStackTrace(obj)
+Error
+    at capture (<dir>/basic.cjs:72:29)
+    at Object.<anonymous> (<dir>/basic.cjs:72:57)
+--- stack fixed at first read
+Error: first
+    at Object.<anonymous> (<dir>/basic.cjs:75:13)
+--- frozen error
+Error: frozen
+    at Object.<anonymous> (<dir>/basic.cjs:79:30)
+--- assigned custom stack
+--- prepareStackTrace
+viaPrepare,,90,32,false,true,false,false | ,Object,92,13,false,false,false,false
+meth,K,33,19,false,false,false,false | ,Object,93,21,false,false,false,false
+--- eval
+true

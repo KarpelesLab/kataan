@@ -108,6 +108,28 @@ impl Interp {
         }
     }
 
+    /// [`capture_error_stack`](Self::capture_error_stack) for an `Error`
+    /// constructor's error: positioned at the constructing call, and below
+    /// the innermost frame of `skip` (a subclass constructor) when it runs.
+    pub(crate) fn capture_error_stack_ctor(&mut self, skip: Option<u32>) -> NanBox {
+        if self.realm.vm_frames.is_empty() {
+            return NanBox::boolean(true);
+        }
+        let Some(limit) = self.stack_trace_limit() else {
+            return NanBox::boolean(true);
+        };
+        let skip = skip.filter(|&f| {
+            self.realm
+                .vm_frames
+                .iter()
+                .any(|r| r.func == f && r.flags & crate::realm::FrameRec::EVAL == 0)
+        });
+        match stack_trace::capture(&mut self.realm, limit, skip, None) {
+            Some(a) => NanBox::handle(a.to_raw()),
+            None => NanBox::boolean(true),
+        }
+    }
+
     /// An error's `stack` header: `name: message` as `Error.prototype.toString`
     /// renders it.
     fn error_stack_header(&mut self, h: Handle) -> Result<String, ExecError> {

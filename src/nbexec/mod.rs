@@ -512,6 +512,10 @@ pub struct Interp {
     /// While `Error.prepareStackTrace` runs: a stack it reads renders in the
     /// default format (no recursion into the hook).
     pub(crate) in_prepare_stack: bool,
+    /// Set by [`Interp::make_error_ctor`] for the error it makes: capture an
+    /// `Error` constructor's stack, skipping the frames up to the innermost
+    /// one of this function (a subclass constructor), if any.
+    pub(crate) error_ctor_skip: Option<Option<u32>>,
     /// A base "referrer" key for dynamic `import()` evaluated from *script* code
     /// (which has no enclosing module). Lets a script's `import("./x.js")`
     /// resolve relative to the script file rather than the process cwd. `None`
@@ -3362,6 +3366,7 @@ impl Interp {
             import_meta: None,
             script_origin: None,
             in_prepare_stack: false,
+            error_ctor_skip: None,
             #[cfg(all(feature = "module", feature = "std"))]
             script_import_base: None,
             #[cfg(all(feature = "module", feature = "std"))]
@@ -7469,22 +7474,32 @@ impl Interp {
         // `[[ErrorData]]` brand, not an own data property of each instance.
         // Stamp the `[[ErrorData]]` brand (hidden; see `ERROR_DATA`) so
         // `Error.isError` recognizes this as a genuine Error instance.
-        let data = self.capture_error_stack(obj, false);
+        let data = match self.error_ctor_skip.take() {
+            Some(skip) => self.capture_error_stack_ctor(skip),
+            None => self.capture_error_stack(obj, false),
+        };
         self.realm.set_hidden_property(obj, ERROR_DATA, data);
         NanBox::handle(obj.to_raw())
     }
 
     /// [`make_error`](Self::make_error) for an `Error` constructor's call:
     /// its stack starts at the call (noted by the calling op) rather than at
-    /// an op that throws.
-    pub(crate) fn make_error_ctor(&mut self, id: u16, message: Option<NanBox>) -> NanBox {
+    /// an op that throws — or, for `super(…)` from a subclass constructor
+    /// (`new_target` a VM function), below that constructor's frames, as V8
+    /// leaves them out.
+    pub(crate) fn make_error_ctor(
+        &mut self,
+        id: u16,
+        message: Option<NanBox>,
+        new_target: Option<NanBox>,
+    ) -> NanBox {
+        let skip = new_target
+            .and_then(|v| v.as_handle())
+            .and_then(|f| self.realm.vm_function(Handle::from_raw(f)))
+            .map(|(id, _)| id);
+        self.error_ctor_skip = Some(skip);
         let err = self.make_error(id, message);
-        if let Some(h) = err.as_handle().map(Handle::from_raw) {
-            let raw = self.realm.vm_stack_patch.map(|(r, _)| r);
-            if raw == Some(h.to_raw()) {
-                self.realm.vm_stack_patch = None;
-            }
-        }
+        self.error_ctor_skip = None;
         err
     }
 

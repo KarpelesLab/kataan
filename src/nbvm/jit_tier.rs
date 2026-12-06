@@ -2542,6 +2542,53 @@ pub(crate) fn jit_helper_typeof_test(
 }
 }
 
+/// Places the innermost frame of the engine-thrown error `e` (made while a
+/// compiled property helper ran the op whose inline cache is at `cache`) at
+/// that op — the interpreter's unwinding does as much for its own ops.
+#[cold]
+pub(crate) fn patch_cache_throw(ctx: &mut Ctx, funcs: &[FnProto], cache: usize, e: &VmError) {
+    let VmError::Thrown(v) = e else {
+        return;
+    };
+    if ctx.realm.vm_stack_patch.is_none() {
+        return;
+    }
+    let Some(proto) = ctx
+        .realm
+        .vm_frames
+        .last()
+        .and_then(|f| funcs.get(f.func as usize))
+    else {
+        return;
+    };
+    for j in proto.tier.bodies() {
+        if let Some(body_pc) = j.cache_site_pc(cache) {
+            let pc = j.orig_pc(body_pc);
+            if pc != usize::MAX {
+                ctx.realm
+                    .patch_stack_site(*v, crate::realm::FrameRec::pc_site(pc));
+            }
+            return;
+        }
+    }
+}
+
+/// [`note_jit_site`] from a helper's raw context, before the helper takes
+/// its own borrow of it.
+fn note_jit_site_raw(ctx: *mut core::ffi::c_void, op: &Op) {
+    // SAFETY: the helper's live `Ctx`, not otherwise borrowed: this borrow
+    // ends before the helper takes its own.
+    #[allow(unsafe_code)]
+    let ctx = unsafe { &mut *(ctx as *mut Ctx) };
+    let Some(funcs) = ctx.jit_funcs else {
+        return;
+    };
+    // SAFETY: `jit_funcs` outlives this call (borrowed down the call tree).
+    #[allow(unsafe_code)]
+    let funcs = unsafe { &*funcs };
+    note_jit_site(ctx, funcs, op);
+}
+
 /// Notes the op `op` compiled code hands back as where the innermost
 /// activation is (`Realm::vm_site`), for the stack an error it makes (or an
 /// op's throw) captures: its pc in the function's own bytecode. The body
@@ -3436,6 +3483,8 @@ pub(super) fn call_compiled_with(
             .vm_function(handle)
             .and_then(|(_, c)| (c.len() >= proto.n_captures).then_some(c.as_ptr()))
     {
+        // (The callee's stack-trace record.)
+        let frame = ctx.realm.push_frame(fid, 0, this, callee_val);
         // SAFETY: `jit` is the callee's compiled body with a native-call entry
         // over its own register count; `caps` points at the closure's
         // captures, which the callee value (held by the caller) keeps alive.
@@ -3452,6 +3501,7 @@ pub(super) fn call_compiled_with(
                 args,
             )
         };
+        ctx.realm.pop_frame(frame);
         if let Some(r) = r {
             ctx.frames_published = published;
             ctx.frame_shadow.truncate(mark);
@@ -3524,7 +3574,9 @@ pub(super) fn call_compiled_with(
         ctx.frame_shadow.extend(made.map(|m| m.1));
     }
     proto.tier.bump();
+    let frame = ctx.realm.push_frame(fid, 0, this, callee_val);
     let outcome = run_compiled_fresh(ctx, funcs, &jit, &mut cregs);
+    ctx.realm.pop_frame(frame);
     ctx.realm.vm_callee_stack.truncate(callee_mark);
     ctx.realm.sync_callee_mark();
     ctx.realm.vm_callee_args.truncate(callee_mark);
@@ -3789,20 +3841,23 @@ impl DirectCallee {
             let e = vm_error(ctx, "RangeError", "Maximum call stack size exceeded");
             return Some(Err(VmError::Thrown(e)));
         }
-        let (_, caps) = ctx
+        let (fid, caps) = ctx
             .realm
             .vm_function(Handle::from_raw(callee.as_handle()?))?;
         if caps.len() < self.n_caps {
             return None;
         }
         let caps = caps.as_ptr();
+        // (The callee's stack-trace record.)
+        let frame = ctx.realm.push_frame(fid, 0, this, callee);
         // SAFETY: `jit` is the callee's compiled body with a native-call
         // entry over `n_regs` registers; `caps` points at the closure's
         // captures, which the callee value (rooted by the caller) keeps
         // alive, and nothing runs between taking it and the entry copying
-        // them (as `call_hosted`).
+        // them (as `call_hosted`). (Pushing the frame record above touched
+        // only the realm's record stack.)
         #[allow(unsafe_code)]
-        unsafe {
+        let r = unsafe {
             enter_native(
                 ctx,
                 funcs,
@@ -3813,7 +3868,9 @@ impl DirectCallee {
                 this,
                 args,
             )
-        }
+        };
+        ctx.realm.pop_frame(frame);
+        r
     }
 }
 
@@ -3915,10 +3972,18 @@ impl CompiledCallback {
             let e = vm_error(ctx, "RangeError", "Maximum call stack size exceeded");
             return Err(VmError::Thrown(e));
         }
-        if let Some(n_regs) = self.native_regs
-            && let Some(r) = self.call_native(ctx, funcs, n_regs, this, args)
-        {
-            return r;
+        if let Some(n_regs) = self.native_regs {
+            let frame = ctx.realm.push_frame(
+                u32::try_from(self.id).unwrap_or(u32::MAX),
+                0,
+                this,
+                self.callee,
+            );
+            let r = self.call_native(ctx, funcs, n_regs, this, args);
+            ctx.realm.pop_frame(frame);
+            if let Some(r) = r {
+                return r;
+            }
         }
         self.call_framed(ctx, funcs, this, args)
     }
@@ -4012,7 +4077,14 @@ impl CompiledCallback {
             ctx.frame_shadow.extend(made.map(|m| m.1));
         }
         proto.tier.bump();
+        let frame = ctx.realm.push_frame(
+            u32::try_from(self.id).unwrap_or(u32::MAX),
+            0,
+            this,
+            self.callee,
+        );
         let outcome = run_compiled_fresh(ctx, funcs, &self.jit, &mut regs);
+        ctx.realm.pop_frame(frame);
         self.regs = regs;
         ctx.realm.vm_callee_stack.truncate(callee_mark);
         ctx.realm.sync_callee_mark();
@@ -4151,6 +4223,7 @@ pub(crate) fn jit_helper_call_method(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
+    note_jit_site_raw(ctx_raw, op);
     if let Op::CallMethod {
         dst,
         recv,
@@ -4314,6 +4387,7 @@ pub(crate) fn jit_helper_coll_call(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
+    note_jit_site_raw(ctx_raw, op);
     let Op::CallMethod {
         dst, recv, args, ..
     } = op
@@ -4363,6 +4437,7 @@ pub(crate) fn jit_helper_hof_call(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
+    note_jit_site_raw(ctx_raw, op);
     let Op::CallMethod {
         dst, recv, args, ..
     } = op
@@ -4423,6 +4498,7 @@ pub(crate) fn jit_helper_concat(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
+    note_jit_site_raw(ctx_raw, op);
     let Op::Concat { dst, parts } = op else {
         return 1;
     };
@@ -4470,6 +4546,7 @@ pub(crate) fn jit_helper_str_call(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
+    note_jit_site_raw(ctx_raw, op);
     let (dst, recv, args) = match op {
         Op::CallMethod {
             dst, recv, args, ..
@@ -4582,6 +4659,7 @@ pub(crate) fn jit_helper_gen_native_finish(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
+    note_jit_site_raw(ctx_raw, op);
     // SAFETY: see the function contract.
     #[allow(unsafe_code)]
     let ctx = unsafe { &mut *(ctx_raw as *mut Ctx) };
@@ -4709,6 +4787,7 @@ fn gen_call(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
+    note_jit_site_raw(ctx_raw, op);
     let Op::CallMethod {
         dst, recv, args, ..
     } = op
@@ -4807,6 +4886,7 @@ pub(crate) fn jit_helper_call_with_method(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
+    note_jit_site_raw(ctx_raw, op);
     let Op::CallWithMethod {
         dst,
         callee,
@@ -4922,6 +5002,8 @@ pub(crate) fn jit_helper_call_native_got(
         // SAFETY: see the function contract (as `jit_helper_exec_op`).
         #[allow(unsafe_code)]
         let op = unsafe { &*op_raw };
+        note_jit_site_raw(ctx_raw, op);
+    note_jit_site_raw(ctx_raw, op);
         let Op::CallWithMethod {
             dst,
             callee,
@@ -5064,6 +5146,7 @@ pub(crate) fn jit_helper_call_value(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
+    note_jit_site_raw(ctx_raw, op);
     if let Op::CallValue {
         callee, dst, args, ..
     } = op
@@ -5185,6 +5268,7 @@ pub(crate) fn jit_helper_tail_call(
     // SAFETY: `op` points into the `JitProto`'s owned bytecode.
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
+    note_jit_site_raw(ctx_raw, op);
     let hand_back = !deep.is_null() && regs_addr == ctx.jit_rt.exit_regs;
     // A tail call guard (`Op::TailCallGuard` and kin, always on its deep
     // path): `this` is the call's receiver, and a callee that is not a VM
@@ -5443,6 +5527,7 @@ pub(crate) fn jit_helper_construct(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
+    note_jit_site_raw(ctx_raw, op);
     if let Op::Construct { dst, ctor, args } = op {
         // SAFETY: see the function contract.
         #[allow(unsafe_code)]
@@ -5541,6 +5626,7 @@ pub(crate) fn jit_helper_call_spread(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
+    note_jit_site_raw(ctx_raw, op);
     if let Op::CallSpreadPlain { callee, src, .. } = op {
         // SAFETY: see the function contract.
         #[allow(unsafe_code)]
@@ -5578,6 +5664,7 @@ pub(crate) fn jit_helper_super_call(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
+    note_jit_site_raw(ctx_raw, op);
     if let Op::SuperCallArgs { ctor, .. } | Op::SuperCall { ctor, .. } = op {
         // SAFETY: see the function contract.
         #[allow(unsafe_code)]

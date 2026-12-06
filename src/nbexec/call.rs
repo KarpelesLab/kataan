@@ -2685,7 +2685,7 @@ impl Interp {
             // "%…Error.prototype%")`, whose `Get(newTarget, "prototype")` is
             // therefore observable **before** `ToString(message)` — a
             // `prototype`-trapping proxy newTarget sees its `get` run first.
-            let err = self.make_error_ctor(id, None);
+            let err = self.make_error_ctor(id, None, Some(native_new_target));
             if native_new_target.as_handle() != callee.as_handle()
                 && let Some(eh) = err.as_handle().map(Handle::from_raw)
             {

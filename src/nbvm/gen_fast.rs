@@ -258,7 +258,16 @@ fn resume_state(
     v: NanBox,
 ) -> Result<GenOut, VmError> {
     let at = FrameAt::read(ctx, fh).ok_or(VmError::NotAnObject)?;
-    resume_state_at(ctx, funcs, fh, at, mode, v)
+    // The generator's frame in a stack trace.
+    let frame = ctx.realm.push_frame(
+        u32::try_from(at.id).unwrap_or(u32::MAX),
+        0,
+        NanBox::undefined(),
+        NanBox::undefined(),
+    );
+    let r = resume_state_at(ctx, funcs, fh, at, mode, v);
+    ctx.realm.pop_frame(frame);
+    r
 }
 
 /// What a resumption reads of a generator's frame cell before it runs.

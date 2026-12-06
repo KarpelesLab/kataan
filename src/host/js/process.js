@@ -155,7 +155,9 @@ function fatal(err, code) {
   if (typeof proc[kOnFatal] === "function") proc[kOnFatal](err, code);
   var text;
   try {
-    text = sourceContext(err) + inspect(err);
+    // An error prints as its stack (`Name: message` and its frames), as
+    // Node's inspect of an error does.
+    text = sourceContext(err) + (isErrorLike(err) ? err.stack : inspect(err));
     // Own properties an error carries (`code`, …), as Node shows them.
     if (isErrorLike(err) && text.indexOf("\n}") < 0) {
       var extra = Object.keys(err).filter(function (k) { return k !== "stack" && k !== "message"; });

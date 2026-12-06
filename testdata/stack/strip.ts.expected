@@ -1,0 +1,7 @@
+Error: at 1,2
+    at make (<dir>/strip.ts:13:42)
+    at outer (<dir>/strip.ts:14:55)
+    at Object.<anonymous> (<dir>/strip.ts:15:19)
+TypeError: square
+    at Shape.fail (<dir>/strip.ts:19:25)
+    at Object.<anonymous> (<dir>/strip.ts:21:27)

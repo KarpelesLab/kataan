@@ -6058,6 +6058,26 @@ impl JitProto {
         })
     }
 
+    /// The body pc of the property site whose inline cache is at address
+    /// `cache` (one of this body's `GetProp`/`SetProp` sites), if it is one
+    /// (a stack trace maps a property helper's throw to its op).
+    #[must_use]
+    pub(crate) fn cache_site_pc(&self, cache: usize) -> Option<usize> {
+        let s = self.sites.as_ref()?;
+        let start = s.caches.as_ptr() as usize;
+        let size = core::mem::size_of::<core::cell::UnsafeCell<crate::ic::PropertyCache>>();
+        let i = cache.checked_sub(start)? / size;
+        if i >= s.caches.len() || (cache - start) % size != 0 {
+            return None;
+        }
+        let i = u16::try_from(i).ok()?;
+        s.tier_up
+            .site_pcs
+            .iter()
+            .find(|&&(_, site)| site == i)
+            .map(|&(pc, _)| pc)
+    }
+
     /// The function's own pc of the body's pc `pc` (`usize::MAX` inside an
     /// inlined body).
     #[must_use]

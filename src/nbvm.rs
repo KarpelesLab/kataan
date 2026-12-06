@@ -6776,7 +6776,7 @@ fn note_tail_frame(ctx: &mut Ctx, id: usize, this: NanBox, callee: Option<NanBox
 
 /// How many callers a run of proper tail calls keeps in a trace
 /// ([`note_tail_frame`]).
-const TAIL_FRAMES: usize = 8;
+const TAIL_FRAMES: usize = 64;
 
 fn call_with_inner(
     ctx: &mut Ctx,
@@ -8719,6 +8719,7 @@ pub(crate) fn jit_helper_get_prop(
     match r {
         Ok(v) => v.to_bits(),
         Err(e) => {
+            jit_tier::patch_cache_throw(ctx, funcs, core::ptr::from_mut(cache) as usize, &e);
             ctx.jit_pending_fault = Some(e);
             NanBox::jit_throw_bits()
         }
@@ -8849,6 +8850,7 @@ fn jit_set_prop_impl(
     match r {
         Ok(()) => NanBox::undefined().to_bits(),
         Err(e) => {
+            jit_tier::patch_cache_throw(ctx, funcs, core::ptr::from_mut(cache) as usize, &e);
             ctx.jit_pending_fault = Some(e);
             NanBox::jit_throw_bits()
         }
@@ -12699,6 +12701,8 @@ fn run_frame_at_ic(
                 }
             }
             Op::GetProp { dst, obj, key } => {
+                // (A getter's caller.)
+                note_site!();
                 let recv = regs[*obj as usize];
                 let cache = site_cache!(site);
                 // Shared with the generic-JIT helper via `vm_get_prop` so the two
