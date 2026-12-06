@@ -135,3 +135,50 @@ fn own_accessors_in_loops() {
 }
 const WANT_OWN_ACC: &str =
     "g|s4|g|g|s4|g|g|s4|g|g|s4|g|18424021|10503|5|side|side|side|21003|168000|z|trap z|5998|40\n";
+
+#[test]
+fn derived_class_construction() {
+    let source = r#"
+        const log = [];
+        class Shape { constructor(id) { this.id = id; this.tag = 1; } area() { return 0; } }
+        class Rect extends Shape { constructor(id, w, h) { super(id); this.w = w; this.h = h; } area() { return this.w * this.h; } }
+        class Square extends Rect { constructor(id, s) { super(id, s, s); this.kind = 2; } }
+        class Circle extends Shape { r = 0; q = this.id * 2; constructor(id, r) { super(id); this.r = r; } area() { return 3 * this.r * this.r + this.q; } }
+        class Plain extends Rect {}
+        class Ret extends Shape { constructor(id) { super(id); if (id % 1000 === 999) return { id: -1, tag: 0, area() { return 7; } }; } }
+        class Arrow extends Shape { constructor(id) { const f = () => super(id); f(); this.z = new.target === Arrow; } area() { return this.z ? 1 : 0; } }
+        class Outer extends Shape { constructor(id) { super(id); class In extends Shape { #p = 5; get p() { return this.#p; } } this.inner = new In(id).p; } area() { return this.inner; } }
+        function make(i) {
+            switch (i % 7) {
+                case 0: return new Rect(i, i & 7, 3);
+                case 1: return new Square(i, i & 15);
+                case 2: return new Circle(i, i & 3);
+                case 3: return new Plain(i, 2, i & 5);
+                case 4: return new Ret(i);
+                case 5: return new Arrow(i);
+                default: return new Outer(i);
+            }
+        }
+        let sum = 0;
+        for (let i = 0; i < 7000; i++) {
+            const s = make(i);
+            sum = (sum + s.area() + s.tag + (s.id & 1) + Object.keys(s).length) | 0;
+            if (i === 5000) Object.defineProperty(Shape.prototype, 'tag', { set(v) { log.push('tag setter'); }, get() { return 9; }, configurable: true });
+            if (i === 5001) delete Shape.prototype.tag;
+            if (i === 6000) Object.setPrototypeOf(Rect, class Other { constructor(id) { this.id = id * 2; this.tag = 3; } });
+        }
+        log.push(sum);
+        // A throwing base constructor, `this` before `super()`, another new.target.
+        class Bad extends Shape { constructor(id) { if (id === 77) this.x = 1; super(id); } }
+        for (let i = 0; i < 100; i++) { try { new Bad(i); } catch (e) { log.push(e.constructor.name); } }
+        class Thrower { constructor(x) { if (x === 50) throw new RangeError('base'); this.x = x; } }
+        class Child extends Thrower { constructor(x) { super(x); this.y = x; } }
+        let c = 0;
+        for (let i = 0; i < 100; i++) { try { c += new Child(i).y; } catch (e) { log.push(e.message); } }
+        const viaReflect = Reflect.construct(Rect, [1, 2, 3], Square);
+        log.push(c, Object.getPrototypeOf(viaReflect) === Square.prototype, Object.keys(viaReflect).join());
+        console.log(log.join('|'));
+    "#;
+    same_everywhere(source, WANT_DERIVED);
+}
+const WANT_DERIVED: &str = "tag setter|7142671|ReferenceError|base|4900|true|id,tag,w,h\n";

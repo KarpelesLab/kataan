@@ -27346,8 +27346,10 @@ impl Compiler {
             });
             // Every class binds the cell (`undefined` without instance
             // elements), so that a `super()` in a nested class's constructor
-            // never reaches an enclosing class's.
-            let finit_b = self.bind_hidden_cell(FINIT_NAME, true, false)?;
+            // never reaches an enclosing class's. Without instance elements
+            // nothing ever writes it: a constant binding, whose `undefined`
+            // a `super()` need not read and test (`call_field_init`).
+            let finit_b = self.bind_hidden_cell(FINIT_NAME, !has_instance_elems, false)?;
             let dyn_ctor = uses_dynamic_scope(cparams, cbody);
             let mut ctor_free = BTreeSet::new();
             if has_instance_elems && !derived && !dyn_ctor {
@@ -28860,11 +28862,16 @@ impl Compiler {
     /// `this`, when the cell holds one (it holds `undefined` for a class
     /// without instance elements, and for one whose initializer the
     /// constructor's `\0fields` slot keeps instead). `false` when no such
-    /// cell is in scope (nothing emitted).
+    /// cell is in scope (nothing emitted); nothing emitted either for a
+    /// class without instance elements, whose cell is a constant
+    /// `undefined` (`class_value`).
     fn call_field_init(&mut self, this: Reg) -> bool {
         let Some(b) = self.lookup(FINIT_NAME).filter(|b| b.cell) else {
             return false;
         };
+        if b.konst {
+            return true;
+        }
         let callee = self.read_var(b);
         let skip = self.emit_jump_if_false(callee);
         let dst = self.alloc();
