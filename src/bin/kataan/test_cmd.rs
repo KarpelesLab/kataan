@@ -11,7 +11,8 @@
 //! `process.exit` or crash cannot affect another) with `KATAAN_TEST_CHILD=1`:
 //! its `node:test` tests print their result lines and end with a one-line
 //! machine-readable summary, which this command removes from the output and
-//! sums. A file that fails without reporting (a syntax error, an uncaught
+//! sums (`--test-reporter=tap`: each file's tests print as TAP, renumbered
+//! here into one TAP stream). A file that fails without reporting (a syntax error, an uncaught
 //! throw at load) counts as one failed test; a file that exits cleanly
 //! without using `node:test` counts as one passing test, as in Node. The exit
 //! status is 1 when anything failed.
@@ -38,6 +39,9 @@ fn print_help() {
          --filter <PATTERN>              run only tests whose name matches (a regex, or /re/flags);\n    \
          --test-name-pattern <PATTERN>   same as --filter (repeatable; any match selects)\n    \
          --test-skip-pattern <PATTERN>   skip tests whose name matches\n    \
+         --test-only                     run only tests and suites marked `only` (test.only,\n    \
+                                         describe.only, {{ only: true }}); others are skipped\n    \
+         --test-reporter <spec|tap>      the output format: spec (default) or TAP version 13\n    \
          -h, --help                      show this help"
     );
 }
@@ -54,11 +58,28 @@ struct Totals {
     errors: u64,
 }
 
+/// The output format (`--test-reporter`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reporter {
+    Spec,
+    Tap,
+}
+
+/// The options every child gets.
+struct Opts {
+    names: Vec<String>,
+    skips: Vec<String>,
+    only: bool,
+    reporter: Reporter,
+}
+
 /// Runs `kataan test ARGS…`.
 pub(crate) fn run_tests(args: &[&str]) -> ExitCode {
     let mut names: Vec<String> = Vec::new();
     let mut skips: Vec<String> = Vec::new();
     let mut paths: Vec<String> = Vec::new();
+    let mut only = false;
+    let mut reporter = Reporter::Spec;
     let mut i = 0;
     while i < args.len() {
         let a = args[i];
@@ -70,6 +91,24 @@ pub(crate) fn run_tests(args: &[&str]) -> ExitCode {
             "-h" | "--help" => {
                 print_help();
                 return ExitCode::SUCCESS;
+            }
+            "--test-only" if inline.is_none() => only = true,
+            "--test-reporter" => {
+                let v = match inline {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        args.get(i).copied().unwrap_or("")
+                    }
+                };
+                reporter = match v {
+                    "spec" => Reporter::Spec,
+                    "tap" => Reporter::Tap,
+                    _ => {
+                        eprintln!("kataan test: unknown reporter {v:?} (spec or tap)");
+                        return ExitCode::FAILURE;
+                    }
+                };
             }
             "--filter" | "--test-name-pattern" | "--test-skip-pattern" => {
                 let v = match inline {
@@ -129,13 +168,26 @@ pub(crate) fn run_tests(args: &[&str]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let opts = Opts {
+        names,
+        skips,
+        only,
+        reporter,
+    };
     let started = std::time::Instant::now();
     let mut totals = Totals::default();
     let mut broken: Vec<String> = Vec::new();
+    let mut tap_count = 0u64;
+    if reporter == Reporter::Tap {
+        println!("TAP version 13");
+    }
     for file in &files {
-        run_file(&exe, file, &names, &skips, &mut totals, &mut broken);
+        run_file(&exe, file, &opts, &mut totals, &mut broken, &mut tap_count);
     }
     let ms = started.elapsed().as_secs_f64() * 1000.0;
+    if reporter == Reporter::Tap {
+        return tap_summary(&totals, &broken, tap_count, ms);
+    }
     println!("\u{2139} tests {}", totals.tests);
     println!("\u{2139} suites {}", totals.suites);
     println!("\u{2139} pass {}", totals.pass);
@@ -158,15 +210,70 @@ pub(crate) fn run_tests(args: &[&str]) -> ExitCode {
     }
 }
 
+/// The TAP plan and totals that end a `--test-reporter=tap` run.
+fn tap_summary(totals: &Totals, broken: &[String], tap_count: u64, ms: f64) -> ExitCode {
+    println!("1..{tap_count}");
+    println!("# tests {}", totals.tests);
+    println!("# suites {}", totals.suites);
+    println!("# pass {}", totals.pass);
+    println!("# fail {}", totals.fail);
+    println!("# cancelled {}", totals.cancelled);
+    println!("# skipped {}", totals.skipped);
+    println!("# todo {}", totals.todo);
+    println!("# duration_ms {ms:.3}");
+    if totals.fail + totals.cancelled + totals.errors > 0 || !broken.is_empty() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// A file's own TAP entry (it did not report through `node:test`): `ok` when
+/// it ran cleanly, else `not ok` with its stderr as the error.
+fn tap_file_entry(shown: &str, ok: bool, ms: f64, stderr: &str, tap_count: &mut u64) {
+    *tap_count += 1;
+    println!("# Subtest: {shown}");
+    let not = if ok { "" } else { "not " };
+    println!("{not}ok {tap_count} - {shown}");
+    println!("  ---");
+    println!("  duration_ms: {ms:.3}");
+    if !ok {
+        println!("  failureType: 'testCodeFailure'");
+        println!("  error: |-");
+        for line in stderr.lines() {
+            println!("    {line}");
+        }
+    }
+    println!("  ...");
+}
+
+/// `line` with a top-level TAP test point (`ok N - …` / `not ok N - …`)
+/// renumbered from the run-wide count, which it advances.
+fn tap_renumber(line: &str, tap_count: &mut u64) -> Option<String> {
+    let (head, rest) = if let Some(r) = line.strip_prefix("not ok ") {
+        ("not ok", r)
+    } else {
+        ("ok", line.strip_prefix("ok ")?)
+    };
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    *tap_count += 1;
+    Some(format!("{head} {tap_count}{}", &rest[digits..]))
+}
+
 /// Runs one test file in a child process and adds its results to `totals`.
 fn run_file(
     exe: &Path,
     file: &Path,
-    names: &[String],
-    skips: &[String],
+    opts: &Opts,
     totals: &mut Totals,
     broken: &mut Vec<String>,
+    tap_count: &mut u64,
 ) {
+    let (names, skips) = (&opts.names, &opts.skips);
+    let tap = opts.reporter == Reporter::Tap;
     let shown = file.display().to_string();
     let started = std::time::Instant::now();
     let mut cmd = Command::new(exe);
@@ -177,8 +284,21 @@ fn run_file(
     if !skips.is_empty() {
         cmd.env("KATAAN_TEST_SKIP_PATTERN", skips.join("\n"));
     }
+    if opts.only {
+        cmd.env("KATAAN_TEST_ONLY", "1");
+    }
+    if tap {
+        cmd.env("KATAAN_TEST_REPORTER", "tap");
+    }
     let output = match cmd.output() {
         Ok(o) => o,
+        Err(e) if tap => {
+            tap_file_entry(&shown, false, 0.0, &format!("cannot run: {e}"), tap_count);
+            totals.tests += 1;
+            totals.fail += 1;
+            broken.push(shown);
+            return;
+        }
         Err(e) => {
             println!("\u{2716} {shown}");
             println!("  cannot run: {e}");
@@ -194,12 +314,21 @@ fn run_file(
     for line in stdout.split_inclusive('\n') {
         match line.strip_prefix(MARKER) {
             Some(json) => summary = Some(json.trim_end().to_string()),
-            None => text.push_str(line),
+            None => match tap_renumber(line, tap_count).filter(|_| tap) {
+                Some(l) => text.push_str(&l),
+                None => text.push_str(line),
+            },
         }
     }
     print!("{text}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     let ms = started.elapsed().as_secs_f64() * 1000.0;
+    if tap {
+        tap_tally(
+            &shown, &output, summary, &stderr, ms, totals, broken, tap_count,
+        );
+        return;
+    }
     match summary {
         Some(json) => {
             let n = |k: &str| json_number(&json, k);
@@ -232,6 +361,65 @@ fn run_file(
             totals.tests += 1;
             totals.fail += 1;
             broken.push(shown);
+        }
+    }
+}
+
+/// [`run_file`]'s tally for the TAP reporter: as the spec one, with a file
+/// that did not report through `node:test` as a TAP test point of its own.
+#[allow(clippy::too_many_arguments)]
+fn tap_tally(
+    shown: &str,
+    output: &std::process::Output,
+    summary: Option<String>,
+    stderr: &str,
+    ms: f64,
+    totals: &mut Totals,
+    broken: &mut Vec<String>,
+    tap_count: &mut u64,
+) {
+    let ok = output.status.success();
+    match summary {
+        Some(json) => {
+            let n = |k: &str| json_number(&json, k);
+            for k in [
+                "tests",
+                "suites",
+                "pass",
+                "fail",
+                "cancelled",
+                "skipped",
+                "todo",
+            ] {
+                let v = n(k);
+                match k {
+                    "tests" => totals.tests += v,
+                    "suites" => totals.suites += v,
+                    "pass" => totals.pass += v,
+                    "fail" => totals.fail += v,
+                    "cancelled" => totals.cancelled += v,
+                    "skipped" => totals.skipped += v,
+                    _ => totals.todo += v,
+                }
+            }
+            totals.errors += n("errors");
+            if !ok && n("fail") + n("cancelled") + n("errors") == 0 {
+                tap_file_entry(shown, false, ms, stderr, tap_count);
+                broken.push(shown.to_string());
+            } else {
+                eprint!("{stderr}");
+            }
+        }
+        None => {
+            tap_file_entry(shown, ok, ms, stderr, tap_count);
+            totals.tests += 1;
+            if ok {
+                eprint!("{stderr}");
+                totals.pass += 1;
+            } else {
+                totals.fail += 1;
+                broken.push(shown.to_string());
+            }
         }
     }
 }

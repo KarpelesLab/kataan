@@ -3,8 +3,11 @@
 // afterEach hooks, skip / todo (as options, `.skip` / `.todo` variants and
 // `t.skip()` / `t.todo()`), subtests (`t.test`), async and callback-style
 // tests, timeouts, `t.plan` + `t.assert`, `t.diagnostic`, a small `mock`
-// (fn / method), and a name filter. Results are printed in the shape of
-// Node's `spec` reporter; a failure sets `process.exitCode = 1`.
+// (fn / method), a name filter, and `only` (`test.only`, `describe.only`,
+// `{ only: true }`, `t.runOnly()`) with Node's `--test-only` filtering.
+// Results are printed in the shape of Node's `spec` reporter, or of its
+// `tap` reporter (TAP version 13) with KATAAN_TEST_REPORTER=tap; a failure
+// sets `process.exitCode = 1`.
 //
 // Tests run one at a time, in registration order, starting on the microtask
 // after the first registration (so every test a file declares synchronously
@@ -18,6 +21,10 @@ var proc = g.process;
 var env = (proc && proc.env) || {};
 var childMode = env.KATAAN_TEST_CHILD === "1";
 var util = g.util;
+// `--test-only`: tests and suites without `only` are skipped (see `onlyGate`).
+var testOnly = env.KATAAN_TEST_ONLY === "1";
+var tap = env.KATAAN_TEST_REPORTER === "tap";
+var ONLY_SKIP = "'only' option not set";
 var assertLib = lib.assert;
 
 function nowMs() { return typeof g.performance === "object" && g.performance.now ? g.performance.now() : Date.now(); }
@@ -53,6 +60,13 @@ function Node(kind, name, opts, fn, parent) {
   this.hooks = { before: [], after: [], beforeEach: [], afterEach: [] };
   this.skip = opts.skip;
   this.todo = opts.todo;
+  this.only = !!opts.only;
+  // Under --test-only: whether every child runs (decided when the node
+  // starts; the root filters its children).
+  this.runAll = !testOnly;
+  this.onlySubtests = false; // `t.runOnly(true)`
+  this.tapStarted = false;
+  this.tapCount = 0;          // TAP: children reported so far
   this.timeout = typeof opts.timeout === "number" && isFinite(opts.timeout) ? opts.timeout : Infinity;
   this.headerShown = false;
   this.collected = null;      // a suite's (async) body promise
@@ -86,7 +100,91 @@ Node.prototype.selected = function () {
 var root = new Node("root", "<root>", {}, null, null);
 var collecting = root;  // where describe/it register while a suite body runs
 
+// Whether a child of `node` (or a suite under it) sets `only`.
+function hasOnlyBelow(node) {
+  for (var i = 0; i < node.children.length; i++) {
+    var c = node.children[i];
+    if (c.only || (c.kind === "suite" && hasOnlyBelow(c))) return true;
+  }
+  return false;
+}
+// Under --test-only, whether `node` runs (else it is skipped with
+// ONLY_SKIP), by Node's rules: a parent that runs all its children (an
+// `only` suite with no `only` below it, an `only` test, anything inside
+// those) runs them all; otherwise a child runs when it sets `only` or is a
+// suite holding an `only` descendant. A running node passes "run all" on
+// when it inherited it or set `only` itself, unless an `only` sits below it.
+// `t.runOnly(true)` makes a test's subtests run only when they set `only`.
+function onlyGate(node) {
+  var parent = node.parent;
+  if (parent.kind === "test") {
+    if (parent.onlySubtests && !node.only) return false;
+    node.runAll = true;
+    return true;
+  }
+  if (!testOnly) return true;
+  if (!parent.runAll && !node.only && !(node.kind === "suite" && hasOnlyBelow(node))) return false;
+  node.runAll = node.kind === "test"
+    ? true
+    : (parent.runAll || node.only) && !hasOnlyBelow(node);
+  return true;
+}
+
+// TAP (Node's `tap` reporter shape): `# Subtest: name` when a node starts,
+// its children four spaces in, then its plan, its `ok` line and a YAML block.
+function tapIndent(node) { var s = ""; for (var i = 0; i < node.depth; i++) s += "    "; return s; }
+function tapStart(node) {
+  if (!tap || !node || node.kind === "root" || node.tapStarted) return;
+  tapStart(node.parent);
+  node.tapStarted = true;
+  out(tapIndent(node) + "# Subtest: " + node.name);
+}
+// A YAML single-quoted scalar, or null for a multi-line string.
+function yamlStr(s) {
+  s = String(s);
+  if (s.indexOf("\n") >= 0) return null;
+  return "'" + s.replace(/'/g, "''") + "'";
+}
+function tapReport(node, status, ms, detail) {
+  tapStart(node);
+  var pad = tapIndent(node);
+  if (node.tapCount) out(pad + "    1.." + node.tapCount);
+  var num = ++node.parent.tapCount;
+  var line = (status === "fail" || status === "cancelled" ? "not ok " : "ok ") + num + " - " + node.name;
+  if (status === "skip") line += " # SKIP" + (detail ? " " + detail : "");
+  else if (status === "todo") line += " # TODO" + (detail ? " " + detail : "");
+  out(pad + line);
+  var y = pad + "  ";
+  out(y + "---");
+  out(y + "duration_ms: " + Math.round(ms * 1000) / 1000);
+  if (node.kind === "suite") out(y + "type: 'suite'");
+  if (status === "cancelled") {
+    out(y + "failureType: 'cancelledByParent'");
+    out(y + "error: 'test did not finish before its parent and was cancelled'");
+    out(y + "code: 'ERR_TEST_FAILURE'");
+  } else if (status === "fail") {
+    var err = detail;
+    var type = "testCodeFailure";
+    if (isSubtestFailure(err)) type = "subtestsFailed";
+    else if (err && err.failureType) type = err.failureType;
+    out(y + "failureType: '" + type + "'");
+    var msg = err && typeof err === "object" && "message" in err ? String(err.message) : errorText(err);
+    var q = yamlStr(msg);
+    if (q !== null) out(y + "error: " + q);
+    else {
+      out(y + "error: |-");
+      msg.split("\n").forEach(function (l) { out(y + "  " + l); });
+    }
+    if (err && typeof err === "object") {
+      if (err.code !== undefined) out(y + "code: " + yamlStr(err.code));
+      if (err.name !== undefined && type === "testCodeFailure") out(y + "name: " + yamlStr(err.name));
+    }
+  }
+  out(y + "...");
+}
+
 function showHeader(node) {
+  if (tap) return;
   if (!node || node.kind === "root" || node.headerShown) return;
   showHeader(node.parent);
   node.headerShown = true;
@@ -112,6 +210,21 @@ function isSubtestFailure(e) {
 }
 
 function report(node, status, ms, detail) {
+  if (tap) tapReport(node, status, ms, detail);
+  else specReport(node, status, ms, detail);
+  if (node.kind === "suite") {
+    counts.suites++;
+    return;
+  }
+  counts.tests++;
+  if (status === "pass") counts.pass++;
+  else if (status === "fail") { counts.fail++; failures.push({ node: node, err: detail }); }
+  else if (status === "skip") counts.skipped++;
+  else if (status === "todo") counts.todo++;
+  else if (status === "cancelled") counts.cancelled++;
+}
+
+function specReport(node, status, ms, detail) {
   showHeader(node.parent);
   var pad = indent(node.depth);
   var dur = " " + fmtMs(ms);
@@ -128,16 +241,6 @@ function report(node, status, ms, detail) {
     out(pad + "✖ " + node.name + dur);
     if (!isSubtestFailure(detail)) printError(node.depth + 1, detail);
   }
-  if (node.kind === "suite") {
-    counts.suites++;
-    return;
-  }
-  counts.tests++;
-  if (status === "pass") counts.pass++;
-  else if (status === "fail") { counts.fail++; failures.push({ node: node, err: detail }); }
-  else if (status === "skip") counts.skipped++;
-  else if (status === "todo") counts.todo++;
-  else if (status === "cancelled") counts.cancelled++;
 }
 
 // ------------------------------------------------------------------ args
@@ -233,7 +336,7 @@ TestContext.prototype.diagnostic = function (msg) {
   (this._diag || (this._diag = [])).push(String(msg));
 };
 TestContext.prototype.plan = function (n) { this._plan = n; };
-TestContext.prototype.runOnly = function () {};
+TestContext.prototype.runOnly = function (v) { this._node.onlySubtests = !!v; };
 TestContext.prototype.before = function (fn) { this._node.hooks.before.push(fn); };
 TestContext.prototype.after = function (fn) { this._node.hooks.after.push(fn); };
 TestContext.prototype.beforeEach = function (fn) { this._node.hooks.beforeEach.push(fn); };
@@ -258,6 +361,10 @@ function runHooks(list, ctx) {
 
 function runTest(node) {
   if (!node.selected()) return Promise.resolve();
+  if (!onlyGate(node)) {
+    report(node, "skip", 0, ONLY_SKIP);
+    return Promise.resolve();
+  }
   var t0 = nowMs();
   if (node.skip || (!node.fn && !node.todo)) {
     report(node, "skip", 0, typeof node.skip === "string" ? node.skip : undefined);
@@ -265,6 +372,7 @@ function runTest(node) {
   }
   // A todo test without a body still runs its hooks, as in Node.
   if (!node.fn) node.fn = function () {};
+  tapStart(node);
   var ctx = new TestContext(node);
   var chain = ancestorsOf(node);
   var each = [];
@@ -302,7 +410,7 @@ function runTest(node) {
       } else {
         report(node, "pass", ms);
       }
-      if (ctx._diag) ctx._diag.forEach(function (d) { out(indent(node.depth) + "ℹ " + d); });
+      if (ctx._diag) ctx._diag.forEach(function (d) { out(tap ? tapIndent(node) + "# " + d : indent(node.depth) + "ℹ " + d); });
     });
 }
 
@@ -314,6 +422,12 @@ function countFailed(node) {
 
 function runSuite(node) {
   if (!node.selected()) return Promise.resolve();
+  if (node.kind !== "root" && !onlyGate(node)) {
+    // (Its body already ran, at registration, as in Node.)
+    return Promise.resolve(node.collected).then(undefined, function () {}).then(function () {
+      report(node, "skip", 0, ONLY_SKIP);
+    });
+  }
   var t0 = nowMs();
   if (node.skip || node.todo) {
     report(node, node.todo ? "todo" : "skip", 0, typeof node.skip === "string" ? node.skip : undefined);
@@ -321,6 +435,7 @@ function runSuite(node) {
   }
   var error;
   var ctx = { name: node.name, fullName: node.fullName(), signal: undefined };
+  tapStart(node);
   return Promise.resolve(node.collected)
     .then(function () { return runHooks(node.hooks.before, ctx); })
     .then(function () {
@@ -355,6 +470,8 @@ var runPromise = null;
 function schedule() {
   if (runPromise) return runPromise;
   runPromise = Promise.resolve().then(function () {
+    // (`kataan test` prints the TAP header once, for every file.)
+    if (tap && !childMode) out("TAP version 13");
     // Top-level tests keep running as more are registered (by a test that
     // registers others, or a module that awaits one before declaring more).
     var i = 0;
@@ -366,7 +483,11 @@ function schedule() {
     return Promise.resolve(root.collected).then(function () { return runHooks(root.hooks.before, {}); })
       .then(next)
       .then(function () { return runHooks(root.hooks.after, {}); })
-      .then(undefined, function (e) { suiteErrors++; out("✖ root hook failed"); printError(1, e); })
+      .then(undefined, function (e) {
+        suiteErrors++;
+        if (tap) out("# root hook failed: " + errorText(e).split("\n").join(" "));
+        else { out("✖ root hook failed"); printError(1, e); }
+      })
       .then(finish);
   });
   return runPromise;
@@ -381,6 +502,12 @@ function finish() {
       tests: counts.tests, suites: counts.suites, pass: counts.pass, fail: counts.fail,
       cancelled: counts.cancelled, skipped: counts.skipped, todo: counts.todo, errors: suiteErrors
     }));
+    return;
+  }
+  if (tap) {
+    out("1.." + root.tapCount);
+    ["tests", "suites", "pass", "fail", "cancelled", "skipped", "todo"].forEach(function (k) { out("# " + k + " " + counts[k]); });
+    out("# duration_ms " + Math.round(ms * 1000) / 1000);
     return;
   }
   out("ℹ tests " + counts.tests);
@@ -409,6 +536,7 @@ function register(kind, args, extra) {
     opts = Object.assign({}, opts);
     if (extra.skip && opts.skip === undefined) opts.skip = true;
     if (extra.todo && opts.todo === undefined) opts.todo = true;
+    if (extra.only && opts.only === undefined) opts.only = true;
   }
   var parent = collecting;
   var node = new Node(kind, a.name, opts, a.fn, parent);
@@ -437,7 +565,7 @@ function variants(kind) {
   var f = function () { return register(kind, arguments); };
   f.skip = function () { return register(kind, arguments, { skip: true }); };
   f.todo = function () { return register(kind, arguments, { todo: true }); };
-  f.only = function () { return register(kind, arguments); };
+  f.only = function () { return register(kind, arguments, { only: true }); };
   return f;
 }
 
