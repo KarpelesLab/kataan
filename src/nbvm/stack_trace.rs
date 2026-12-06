@@ -325,7 +325,7 @@ pub fn frames_of(realm: &Realm, raw: Handle, global: Option<Handle>) -> Vec<Fram
     };
     let num = |v: NanBox| v.as_number().unwrap_or(-1.0);
     let mut out = Vec::with_capacity(vals.len() / SLOTS);
-    for c in vals.chunks_exact(SLOTS) {
+    for c in vals.as_chunks::<SLOTS>().0 {
         let flags = num(c[2]) as u32;
         let this = c[3];
         let is_toplevel = match this.as_handle() {

@@ -2681,7 +2681,8 @@ fn registered_body(a: usize) -> Option<(usize, usize, u32, Rc<crate::jit::JitPro
         let b = b.borrow();
         let (&lo, (hi, id, w)) = b.range(..=a).next_back()?;
         let j = w.upgrade()?;
-        ((lo..*hi).contains(&a) && j.bytecode_span() == Some((lo, *hi))).then(|| (lo, *hi, *id, j))
+        ((lo..*hi).contains(&a) && j.bytecode_span() == Some((lo, *hi)))
+            .then_some((lo, *hi, *id, j))
     })
 }
 

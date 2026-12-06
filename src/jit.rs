@@ -6141,7 +6141,7 @@ impl JitProto {
         let start = s.caches.as_ptr() as usize;
         let size = core::mem::size_of::<core::cell::UnsafeCell<crate::ic::PropertyCache>>();
         let i = cache.checked_sub(start)? / size;
-        if i >= s.caches.len() || (cache - start) % size != 0 {
+        if i >= s.caches.len() || !(cache - start).is_multiple_of(size) {
             return None;
         }
         let i = u16::try_from(i).ok()?;
