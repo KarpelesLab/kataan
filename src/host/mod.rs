@@ -28,6 +28,8 @@ pub(crate) mod support;
 pub mod timers;
 pub mod web;
 pub mod winpath;
+#[cfg(feature = "module")]
+mod worker;
 
 /// Install the full host-runtime surface into `interp` (web globals, timers /
 /// event-loop scheduling primitives, and the `node:`-compat builtins).

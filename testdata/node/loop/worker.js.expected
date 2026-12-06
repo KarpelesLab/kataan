@@ -1,0 +1,23 @@
+main true null null 0
+workerData seen by worker {"workerData":{"hello":"from main","n":42},"isMainThread":false,"threadIdIsNumber":true}
+nums 0,-0,NaN,Infinity,-Infinity,1.5
+big 12345678901234567890n str true null undefined true
+date 1970-01-01T00:00:00.000Z re /a+b/gi
+map [1,"one"] ["k",{"v":2}] set 1,two
+bytes Uint8Array 104,105
+f64 Float64Array 1.5,-2
+ab true 7,8,9
+err true bad range string
+shared ref kept true cycle kept true
+array 3 false x
+DataCloneError () => {} could not be cloned.
+DataCloneError Symbol(s) could not be cloned.
+events online exit 0
+error event true true
+exit after error 1
+exit code 7 argv a1,exit event 7
+terminate resolved 1
+esm says 2+4+6
+esm exit 0
+ERR_WORKER_PATH
+done

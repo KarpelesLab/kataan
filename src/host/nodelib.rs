@@ -1,6 +1,6 @@
 //! The I/O-facing `node:` core modules (ROADMAP §4.5): `events`,
 //! `string_decoder`, `stream` (+ `stream/promises`), `fs` (+ `fs/promises`),
-//! `assert` (+ `assert/strict`), `child_process`, `test` (the `node:test`
+//! `assert` (+ `assert/strict`), `child_process`, `worker_threads`, `test` (the `node:test`
 //! runner API, ROADMAP §4.6), and the EventEmitter /
 //! stdio / `exit` side of `process`.
 //!
@@ -17,7 +17,7 @@ use crate::nanbox::NanBox;
 use crate::nbexec::Interp;
 
 /// The module sources, in dependency order (each may use the ones before).
-const LIBS: [(&str, &str); 8] = [
+const LIBS: [(&str, &str); 9] = [
     ("events", include_str!("js/events.js")),
     ("string_decoder", include_str!("js/string_decoder.js")),
     ("stream", include_str!("js/stream.js")),
@@ -26,6 +26,7 @@ const LIBS: [(&str, &str); 8] = [
     ("assert", include_str!("js/assert.js")),
     ("child_process", include_str!("js/child_process.js")),
     ("test", include_str!("js/test.js")),
+    ("worker_threads", include_str!("js/worker_threads.js")),
 ];
 
 /// Runs the module sources on `interp` and returns the registry object
@@ -37,6 +38,9 @@ pub fn install(interp: &mut Interp) -> NanBox {
     let lib = interp.realm_mut().new_object();
     let lib = NanBox::handle(lib.to_raw());
     let host = super::fs::primitives(interp);
+    if let Some(h) = host.as_handle() {
+        super::worker::install(interp, crate::heap::Handle::from_raw(h));
+    }
     let g = interp.global_object().expect("global object");
     interp.realm_mut().set_property(g, "__kataan_lib", lib);
     interp

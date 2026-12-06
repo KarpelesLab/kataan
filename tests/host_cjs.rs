@@ -322,6 +322,17 @@ fn transform_backpressure() {
     );
 }
 
+/// `worker_threads`: a `Worker` runs a file (CommonJS, ES module, or a
+/// `file:` URL) on its own thread; `workerData` and messages arrive as
+/// structured clones (shared / cyclic references, `-0`, BigInt, `Map`,
+/// `Set`, typed arrays, errors); `DataCloneError`; an uncaught error is
+/// `error` then `exit` 1; `process.exit` ends only the worker;
+/// `terminate()` stops a busy loop.
+#[test]
+fn worker_threads_basics() {
+    assert_eq!(run("loop/worker.js"), expected("loop/worker.js"));
+}
+
 /// Output streams while the program runs: the first line arrives before the
 /// program, which waits for a line on its stdin, can finish.
 #[test]
