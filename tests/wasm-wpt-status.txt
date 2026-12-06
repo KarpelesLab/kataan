@@ -16,11 +16,6 @@ wasm/jsapi/function/constructor.tentative.any.js :: fail to construct with non-c
 wasm/jsapi/function/table.tentative.any.js :: Test insertion into table
 wasm/jsapi/function/type.tentative.any.js :: Check empty results and parameters
 wasm/jsapi/function/type.tentative.any.js :: Check all types
-wasm/jsapi/gc/exported-object.tentative.any.js :: property assignment (non-strict mode)
-wasm/jsapi/gc/exported-object.tentative.any.js :: delete (strict mode)
-wasm/jsapi/gc/exported-object.tentative.any.js :: delete (non-strict mode)
-wasm/jsapi/gc/exported-object.tentative.any.js :: preventExtensions
-wasm/jsapi/gc/exported-object.tentative.any.js :: sealing
 wasm/jsapi/jspi/js-promise-integration.any.js :: Promising function always entered
 wasm/jsapi/jspi/js-promise-integration.any.js :: Promising with no return
 wasm/jsapi/jspi/js-promise-integration.any.js :: Always get a Promise

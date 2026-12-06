@@ -164,6 +164,9 @@ pub(crate) struct WasmState {
     /// Nesting depth of JS API operations that may hold freshly made
     /// `externref` tokens not yet stored (no sweep may run meanwhile).
     marshaling: u32,
+    /// The proxy handler shared by every GC object's JS object (made on
+    /// first use; always a GC root).
+    gc_handler: Option<Handle>,
 }
 
 impl WasmState {
@@ -193,6 +196,7 @@ impl WasmState {
             lent: Vec::new(),
             depth: 0,
             marshaling: 0,
+            gc_handler: None,
         }
     }
 
@@ -204,6 +208,7 @@ impl WasmState {
     /// (No collection runs while wasm is busy; should one, everything is
     /// rooted.)
     pub(crate) fn gc_roots(&self, out: &mut Vec<Handle>) {
+        out.extend(self.gc_handler);
         if !self.busy() {
             return;
         }
@@ -678,24 +683,53 @@ impl Interp {
         Err(self.wasm_type_error("value is not of the expected reference type"))
     }
 
-    /// The JS object for GC object `a` (one per address): an opaque, frozen
-    /// object without a prototype.
+    /// The JS object for GC object `a` (one per address): an opaque exotic
+    /// object without a prototype or properties, per the GC JS API — a
+    /// proxy over a frozen, prototype-less target whose handler throws a
+    /// `TypeError` on every write, `delete`, `defineProperty`,
+    /// `preventExtensions` (so `seal`/`freeze` too) and `setPrototypeOf`,
+    /// in sloppy code as well. Reads find nothing; it is not extensible.
     fn wasm_gc_object(&mut self, a: u32) -> Handle {
         if let Some(h) = self.wasm.obj_wrappers.get(&a) {
             return *h;
         }
-        let o = self.realm.new_object_with_proto(None);
+        let target = self.realm.new_object_with_proto(None);
         self.realm
-            .set_hidden_property(o, WASM_OBJ_ADDR, NanBox::number(f64::from(a)));
-        self.realm.freeze_object(o);
+            .set_hidden_property(target, WASM_OBJ_ADDR, NanBox::number(f64::from(a)));
+        self.realm.freeze_object(target);
+        let handler = self.wasm_gc_handler();
+        let o = self.realm.new_proxy(target, handler);
         self.wasm.obj_wrappers.insert(a, o);
         o
+    }
+
+    /// The proxy handler of GC objects' JS objects (see
+    /// [`wasm_gc_object`](Self::wasm_gc_object)).
+    fn wasm_gc_handler(&mut self) -> Handle {
+        if let Some(h) = self.wasm.gc_handler {
+            return h;
+        }
+        let h = self.realm.new_object_with_proto(None);
+        for trap in [
+            "set",
+            "deleteProperty",
+            "defineProperty",
+            "preventExtensions",
+            "setPrototypeOf",
+        ] {
+            let f = self.realm.new_bound_native(N_WASM_GC_TRAP, h);
+            self.realm.set_property(h, trap, NanBox::handle(f.to_raw()));
+        }
+        self.realm.freeze_object(h);
+        self.wasm.gc_handler = Some(h);
+        h
     }
 
     /// The GC object behind `v` if it is one's JS object.
     fn wasm_gc_object_of(&self, v: NanBox) -> Option<u32> {
         let h = Handle::from_raw(v.as_handle()?);
-        let a = self.wasm_obj_addr(h, WASM_OBJ_ADDR)?;
+        let (target, _) = self.realm.proxy_at(h)?;
+        let a = self.wasm_obj_addr(target, WASM_OBJ_ADDR)?;
         (self.wasm.obj_wrappers.get(&a) == Some(&h)).then_some(a)
     }
 

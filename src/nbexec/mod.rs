@@ -1788,6 +1788,10 @@ const N_WASM_GLOBAL_TYPE: u16 = 1900;
 const N_WASM_MEM_TYPE: u16 = 1901;
 const N_WASM_TABLE_TYPE: u16 = 1902;
 const N_WASM_TAG_TYPE: u16 = 1903;
+/// The traps of a GC object's JS object (a proxy over a frozen,
+/// prototype-less target): every write, `delete`, `defineProperty`,
+/// `preventExtensions` and `setPrototypeOf` throws a `TypeError`.
+const N_WASM_GC_TRAP: u16 = 1904;
 /// A decorator context's `addInitializer` (bound to its state object).
 const N_DEC_ADD_INIT: u16 = 1510;
 /// A decorator access object's `get` (bound to its state object).

@@ -1366,6 +1366,9 @@ impl Interp {
             if id == N_WASM_CALL {
                 return self.call_wasm_export(target, args);
             }
+            if id == N_WASM_GC_TRAP {
+                return Err(self.type_error("WebAssembly GC objects are immutable from JavaScript"));
+            }
             if id == N_WASM_STREAM_RESPONSE || id == N_WASM_STREAM_BYTES {
                 return self.wasm_stream_step(id, target, args);
             }
