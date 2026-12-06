@@ -312,10 +312,12 @@ static void context_api_checks(void) {
 
     /* Registered host functions do not stop the collector: wrapped instances
      * that become unreachable are finalized by a collection while the context
-     * is alive, and reachable ones (globals, kt_values) are left alone. */
+     * is alive, and reachable ones (globals, kt_values) are left alone. (The
+     * instances are made inside a function: a dead temporary still in a
+     * running frame's registers may keep the last one alive.) */
     CHECK(finalized == 0, "finalized early (%d)", finalized);
     expect_eval(ctx,
-                "for (var i = 0; i < 40; i++) new Counter(i).inc(); "
+                "(function () { for (var i = 0; i < 40; i++) new Counter(i).inc(); })(); "
                 "for (var i = 0; i < 400000; i++) { var t = { i: i }; } "
                 "[c.inc(), c2.inc()].join()",
                 "15,2");
