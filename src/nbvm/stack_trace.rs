@@ -125,7 +125,7 @@ fn frame_vals(
 
 /// A built-in the VM runs itself, without its function value at hand (an
 /// array's `map` loop, `JSON.parse`): a [`FrameRec::NATIVE`] record's
-/// `callee` is its code as a Number, naming it by [`NativeName::parts`].
+/// `callee` is its code as a Number ([`NativeName::code`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum NativeName {

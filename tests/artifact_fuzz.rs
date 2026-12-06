@@ -185,6 +185,7 @@ fn name_origin(protos: &mut [kataan::nbvm::FnProto], name: &str) {
         name: name.to_string(),
         line_offset: 2,
         kind: kataan::nbvm::srcpos::OriginKind::CommonJs,
+        ..Default::default()
     });
     for p in protos {
         p.origin = Some(o.clone());

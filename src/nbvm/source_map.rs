@@ -11,15 +11,18 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// One mapping: `(generated line, generated column, source, original line,
+/// original column)`, all 0-based.
+type Entry = (u32, u32, u32, u32, u32);
+
 /// A parsed source map: its sources (joined with `sourceRoot`, not yet
 /// resolved against the map's location) and its mappings, sorted by
 /// generated position.
 #[derive(Clone, Debug, Default)]
 pub struct SourceMap {
     sources: Vec<String>,
-    /// `(generated line, generated column, source, original line, original
-    /// column)`, all 0-based.
-    entries: Vec<(u32, u32, u32, u32, u32)>,
+    /// Its mappings ([`Entry`]).
+    entries: Vec<Entry>,
 }
 
 impl SourceMap {
@@ -100,7 +103,7 @@ impl SourceMap {
 }
 
 /// Decodes a `mappings` string into sorted entries (`None` when malformed).
-fn decode_mappings(m: &str) -> Option<Vec<(u32, u32, u32, u32, u32)>> {
+fn decode_mappings(m: &str) -> Option<Vec<Entry>> {
     let mut out = Vec::new();
     let (mut src, mut ol, mut oc) = (0i64, 0i64, 0i64);
     for (line, group) in m.split(';').enumerate() {

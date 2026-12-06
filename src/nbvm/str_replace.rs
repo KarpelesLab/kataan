@@ -166,6 +166,7 @@ pub(super) fn try_lean(
 }
 
 /// [`try_lean`] once the built-in's frame is entered.
+#[cfg(all(feature = "jit", jit_native))]
 fn try_lean_unframed(
     ctx: &mut Ctx,
     funcs: &[FnProto],
