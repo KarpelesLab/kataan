@@ -1869,9 +1869,20 @@ overload signatures (bodiless functions and methods), type-only namespaces.
 `test/`; `.js/.mjs/.cjs/.ts/.mts/.cts`; skipping `node_modules` and
 dot-directories), runs each in its own process, sums the per-file summaries,
 and exits 1 on any failure; `--filter` / `--test-name-pattern` /
-`--test-skip-pattern` select tests by name. Tests: `tests/cli_test_runner.rs`
-over `testdata/testrunner/`. Gaps: `only` runs everything (no `--test-only`);
-no TAP / JUnit reporters, coverage, watch mode, snapshot testing,
+`--test-skip-pattern` select tests by name. `--test-only` follows Node:
+`test.only` / `it.only` / `describe.only` / `suite.only` / `{ only: true }`
+(without the flag they run like any test); with it, top-level tests and
+suites without `only` are skipped (`# 'only' option not set`), an `only`
+suite runs all its tests unless some set `only`, a suite holding an `only`
+test runs just those, and an `only` test runs all its subtests unless it
+calls `t.runOnly(true)`. `--test-reporter=tap` (or `tap` after a space;
+`spec` is the default) prints Node's TAP version 13 layout — `# Subtest:`,
+indented subtests with their plans, `ok N - name # SKIP/TODO`, YAML blocks
+(`duration_ms`, `type: 'suite'`, `failureType`, `error`, `code`), the
+top-level points of every file renumbered into one stream, and the `# tests`
+… `# duration_ms` totals (`KATAAN_TEST_REPORTER=tap` for a file run
+directly). Tests: `tests/cli_test_runner.rs` over `testdata/testrunner/`.
+Gaps: no JUnit / dot reporters, coverage, watch mode, snapshot testing,
 `mock.timers` / `mock.module`, or parallel files; a test's uncaught
 asynchronous error (outside its promise) is not attributed to it.
 
