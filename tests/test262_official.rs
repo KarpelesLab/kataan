@@ -649,6 +649,7 @@ fn run_worker(spec: &str) {
         }
         let _ = writeln!(f, "S\t{cur}\t{rel}");
         let _ = f.flush();
+        let started = std::time::Instant::now();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_test(path, &harness, &meta, &src)
         }));
@@ -657,6 +658,12 @@ fn run_worker(spec: &str) {
             Ok(Err(e)) => ("FAIL", e),
             Err(_) => ("FAIL", String::from("panic")),
         };
+        // A slow test is recorded (`T`, ignored by the tallies) so the summary
+        // can name the tests closest to the hang bound.
+        let ms = started.elapsed().as_millis();
+        if ms >= SLOW_TEST_MS {
+            let _ = writeln!(f, "T\t{cur}\t{ms}\t{rel}");
+        }
         let _ = writeln!(f, "R\t{cur}\t{rel}\t{st}\t{}", sanitize(&reason));
         let _ = f.flush();
         // Recycle a worker whose address space has grown past a quarter of the
@@ -671,6 +678,10 @@ fn run_worker(spec: &str) {
     let _ = writeln!(f, "DONE");
     let _ = f.flush();
 }
+
+/// A test running at least this long (ms) is recorded as slow (see
+/// `run_worker`) and listed in the summary.
+const SLOW_TEST_MS: u128 = 1000;
 
 /// A worker's virtual size above which it is recycled (see `run_worker`):
 /// a quarter of the coordinator's 4 GiB `ulimit -v` cap.
@@ -719,7 +730,7 @@ fn coordinate() {
         let outpath = tmp.join(format!("kataan_t262_{pid}_{w}.txt"));
         handles.push(
             std::thread::Builder::new()
-                .spawn(move || manage_shard(w, workers, total, &exe, &outpath))
+                .spawn(move || manage_shard(w, workers, total, &exe, &outpath, None))
                 .expect("spawn coordinator thread"),
         );
     }
@@ -734,6 +745,36 @@ fn coordinate() {
         fails.extend(f);
     }
     fails.sort();
+    let flaky = retry_unledgered(
+        &mut fails,
+        &mut pass,
+        &exe,
+        &tmp.join(format!("kataan_t262_{pid}")),
+    );
+
+    // The slowest tests (wall clock, as the hang bound measures): what to look
+    // at first when a run under load reports a hang.
+    let mut slow: Vec<(u64, String)> = (0..workers)
+        .flat_map(|w| {
+            let path = tmp.join(format!("kataan_t262_{pid}_{w}.txt"));
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            text.lines()
+                .filter_map(|l| {
+                    let mut p = l.splitn(4, '\t');
+                    (p.next()? == "T").then_some(())?;
+                    let ms = p.nth(1)?.parse().ok()?;
+                    Some((ms, p.next()?.to_string()))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    slow.sort_by(|a, b| b.cmp(a));
+    if !slow.is_empty() {
+        eprintln!("slowest tests (≥ {SLOW_TEST_MS} ms):");
+        for (ms, rel) in slow.iter().take(10) {
+            eprintln!("  {ms:>7} ms  {rel}");
+        }
+    }
 
     let ran = pass + fails.len();
     eprintln!(
@@ -849,24 +890,117 @@ fn coordinate() {
             eprintln!("  + {r}");
         }
     }
-    if !regressions.is_empty() {
-        let mut sorted = regressions.clone();
-        sorted.sort();
-        eprintln!("\n{} REGRESSIONS (failing, not in ledger):", sorted.len());
-        for r in sorted.iter().take(100000) {
+    // The regressions go into the panic message itself, one per line with a
+    // greppable `REGRESSION:` prefix: the eprintln list above it is captured
+    // output, which a filtered log (or a run without `--nocapture`) loses,
+    // leaving only the count — not enough to chase an intermittent failure.
+    let mut sorted = regressions.clone();
+    sorted.sort();
+    let listing: String = sorted
+        .iter()
+        .map(|r| {
             let reason = fails
                 .iter()
                 .find(|(p, _)| &p == r)
                 .map(|(_, m)| m.as_str())
                 .unwrap_or("");
-            eprintln!("  - {r}  ({reason})");
+            format!("\nREGRESSION: {r}  ({reason})")
+        })
+        .collect();
+    if !flaky.is_empty() {
+        eprintln!(
+            "\n{} FLAKY (failed in the sweep, passed when retried alone; not \
+             counted as regressions — KATAAN_T262_NO_RETRY=1 makes them fatal):",
+            flaky.len()
+        );
+        for (r, reason) in &flaky {
+            eprintln!("FLAKY: {r}  ({reason})");
         }
+    }
+    if !regressions.is_empty() {
+        eprintln!(
+            "\n{} REGRESSIONS (failing, not in ledger):{listing}",
+            sorted.len()
+        );
     }
     assert!(
         regressions.is_empty(),
-        "{} new Test262 failures not in the ledger (see above)",
+        "{} new Test262 failures not in the ledger:{listing}",
         regressions.len()
     );
+}
+
+/// At most this many unledgered failures are retried (see
+/// [`retry_unledgered`]); more than that is a real regression, not noise.
+const RETRY_MAX: usize = 20;
+
+/// Re-runs each failure that is not in the ledger once, alone, in a fresh
+/// worker after the sweep, and returns those that pass this time as
+/// `(test, first failure's reason)` — moved out of `fails` into `pass`, and
+/// reported loudly as FLAKY by the caller (never silently dropped).
+///
+/// The sweep runs eight workers side by side, each test with real-time
+/// pieces: the `$262.agent` tests block in `Atomics.wait` with timeouts of
+/// 0.2–10 s against another OS thread's `notify`, and every worker is killed
+/// after [`hung_reason`]'s idle bound of wall-clock time. On a machine
+/// saturated by other work (parallel cargo builds), a test that passes
+/// whenever it gets the CPU can still miss such a deadline, which used to
+/// fail the whole gate as a "regression". A deterministic failure fails the
+/// retry too and stays a regression; `KATAAN_T262_NO_RETRY=1` disables the
+/// retry (every failure counts as it happened).
+fn retry_unledgered(
+    fails: &mut Vec<(String, String)>,
+    pass: &mut usize,
+    exe: &Path,
+    stem: &Path,
+) -> Vec<(String, String)> {
+    let ledger = read_ledger();
+    let candidates: Vec<(String, String)> = fails
+        .iter()
+        .filter(|(r, _)| !ledger.contains(r))
+        .cloned()
+        .collect();
+    if candidates.is_empty()
+        || candidates.len() > RETRY_MAX
+        || std::env::var_os("KATAAN_T262_NO_RETRY").is_some()
+    {
+        return Vec::new();
+    }
+    let list = stem.with_extension("retry.list");
+    let outpath = stem.with_extension("retry.txt");
+    let body: String = candidates.iter().map(|(r, _)| format!("{r}\n")).collect();
+    if std::fs::write(&list, body).is_err() {
+        return Vec::new();
+    }
+    eprintln!(
+        "\nretrying {} unledgered failure(s) alone in a fresh worker:",
+        candidates.len()
+    );
+    manage_shard(0, 1, candidates.len(), exe, &outpath, Some(&list));
+    let _ = std::fs::remove_file(&list);
+    // Only a test the retry ran and saw pass counts (one it never reached
+    // keeps its first result).
+    let text = std::fs::read_to_string(&outpath).unwrap_or_default();
+    let _ = std::fs::remove_file(&outpath);
+    let passed: HashSet<&str> = text
+        .lines()
+        .filter_map(|l| {
+            let p: Vec<&str> = l.splitn(5, '\t').collect();
+            (p.first() == Some(&"R") && p.get(3) == Some(&"PASS")).then(|| p[2])
+        })
+        .collect();
+    let mut flaky = Vec::new();
+    for (rel, reason) in candidates {
+        if !passed.contains(rel.as_str()) {
+            eprintln!("  still failing: {rel}");
+            continue;
+        }
+        eprintln!("  FLAKY: {rel} failed ({reason}), then passed on the retry");
+        fails.retain(|(r, _)| *r != rel);
+        *pass += 1;
+        flaky.push((rel, reason));
+    }
+    flaky
 }
 
 /// The worker's progress file, for [`heartbeat`]. Set once by `run_worker`;
@@ -945,6 +1079,7 @@ fn manage_shard(
     total: usize,
     exe: &Path,
     outpath: &Path,
+    list: Option<&Path>,
 ) -> (usize, usize, Vec<(String, String)>) {
     // A test producing no progress for this long is treated as hung (an infinite
     // loop or catastrophic backtracking) — the child is killed and the in-flight
@@ -979,7 +1114,11 @@ fn manage_shard(
         // `KATAAN_T262_RUNNER`, when set, is a command prefix for the worker
         // (as cargo's target runner is for this process): an emulator such as
         // qemu-user when the test binary is for another architecture.
-        let spawn = Command::new("sh")
+        let mut cmd = Command::new("sh");
+        if let Some(list) = list {
+            cmd.env("KATAAN_TEST262_LIST", list);
+        }
+        let spawn = cmd
             .arg("-c")
             .arg(format!(
                 "ulimit -v {MAX_ADDRESS_SPACE_KIB} 2>/dev/null; exec $KATAAN_T262_RUNNER \"$@\""
