@@ -644,6 +644,52 @@ impl<'s> HostScope<'s> {
             .and_then(|h| self.interp.realm.native_state::<T>(Handle::from_raw(h)))
     }
 
+    /// A fresh `ArrayBuffer` holding `bytes` (a `Vec<u8>` is moved in, not
+    /// copied; see [`Ctx::new_array_buffer`]).
+    pub fn new_array_buffer(&mut self, bytes: impl Into<Vec<u8>>) -> Local<'s> {
+        let v = self.cx().new_array_buffer(bytes);
+        self.local(v)
+    }
+
+    /// A fresh `Uint8Array` holding `bytes` (see [`Ctx::new_uint8_array`]).
+    pub fn new_uint8_array(&mut self, bytes: impl Into<Vec<u8>>) -> Local<'s> {
+        let v = self.cx().new_uint8_array(bytes);
+        self.local(v)
+    }
+
+    /// Which kind of `BufferSource` `v` is (see [`Ctx::buffer_kind`]).
+    #[must_use]
+    pub fn buffer_kind(&self, v: Local<'_>) -> Option<super::BufferKind> {
+        self.interp.byte_window(self.value(v)).map(|w| w.kind)
+    }
+
+    /// How many bytes `v` exposes (see [`Ctx::byte_length`]).
+    #[must_use]
+    pub fn byte_length(&self, v: Local<'_>) -> Option<usize> {
+        self.interp.byte_window(self.value(v)).map(|w| w.len)
+    }
+
+    /// Runs `f` over the bytes `v` exposes (see [`Ctx::with_bytes`]). The
+    /// scope is borrowed while `f` runs, so nothing can collect or run JS —
+    /// the slice never spans a safepoint.
+    pub fn with_bytes<R>(&mut self, v: Local<'_>, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let v = self.value(v);
+        self.cx().with_bytes(v, f)
+    }
+
+    /// Runs `f` over the bytes `v` exposes, mutably (see
+    /// [`Ctx::with_bytes_mut`]).
+    pub fn with_bytes_mut<R>(&mut self, v: Local<'_>, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+        let v = self.value(v);
+        self.cx().with_bytes_mut(v, f)
+    }
+
+    /// A copy of the bytes `v` exposes (see [`Ctx::copy_bytes`]).
+    pub fn copy_bytes(&mut self, v: Local<'_>) -> Option<Vec<u8>> {
+        let v = self.value(v);
+        self.cx().copy_bytes(v)
+    }
+
     /// Appends `text` to the captured program output.
     pub fn write_output(&mut self, text: &str) {
         self.interp.output.push_str(text);

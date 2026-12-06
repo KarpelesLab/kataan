@@ -994,7 +994,7 @@ impl Interp {
     }
 
     /// Links `buf` to `%ArrayBuffer.prototype%` (no-op if it is not yet installed).
-    fn link_array_buffer_proto(&mut self, buf: Handle) {
+    pub(super) fn link_array_buffer_proto(&mut self, buf: Handle) {
         if let Some(proto) = self.array_buffer_proto() {
             self.realm.set_object_proto(buf, Some(proto));
         }

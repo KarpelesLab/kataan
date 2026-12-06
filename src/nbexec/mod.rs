@@ -3115,6 +3115,8 @@ mod gc;
 #[cfg(test)]
 mod gc_tests;
 mod generator;
+mod host_bytes;
+pub use host_bytes::BufferKind;
 mod host_roots;
 mod host_scope;
 pub use host_scope::{HostScope, Local};
