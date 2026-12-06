@@ -13,7 +13,9 @@
 //!   threads (shared memories, atomic accesses, `memory.atomic.wait`/`notify`
 //!   — blocking is the host's, through special host-call ids such as
 //!   [`HOST_ATOMIC_WAIT`](crate::wasm_rt::HOST_ATOMIC_WAIT)) and multi-memory
-//!   (behind `WasmLimits::multi_memory`, on by default),
+//!   (behind `WasmLimits::multi_memory`, on by default), relaxed SIMD, typed
+//!   function references and GC (recursion groups, declared subtypes,
+//!   structs/arrays, casts — see `types`),
 //!   which at the same time lowers each function body into a compact internal
 //!   instruction array with resolved branch targets;
 //! * `exec` — a [`Store`](crate::wasm_rt::Store) holding every function, table, memory, global and
