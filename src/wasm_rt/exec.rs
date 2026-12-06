@@ -63,6 +63,26 @@ pub(crate) struct ElemInst {
     pub(crate) items: Vec<u64>,
 }
 
+/// A suspended caller frame of the interpreter.
+struct Frame {
+    inst: u32,
+    code: u32,
+    pc: u32,
+    fp: u32,
+}
+
+/// One activation of the interpreter (an `invoke`): the frame stack plus the
+/// current frame's position, kept as indices so it survives a host call that
+/// changes the store.
+struct ExecState {
+    frames: Vec<Frame>,
+    inst: u32,
+    code: u32,
+    pc: u32,
+    fp: u32,
+    fuel: u64,
+}
+
 /// The address maps of one module instance.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct InstData {
@@ -90,6 +110,14 @@ impl HostMemories<'_> {
 /// A host-call dispatcher that may also access the store's memories.
 pub type MemHost<'a> =
     &'a mut dyn FnMut(usize, &[Val], &mut HostMemories) -> Result<Vec<Val>, WasmRtError>;
+
+/// A re-entrant host-call dispatcher: it receives the whole store, so a host
+/// function may inspect or change any entity, instantiate further modules, or
+/// call back into wasm (including the instance that called it) with
+/// [`Store::invoke_reentrant`]. The suspended caller keeps only indices, so it
+/// resumes correctly over whatever the store looks like afterwards.
+pub type StoreHost<'a, M> =
+    &'a mut dyn FnMut(usize, &[Val], &mut Store<M>) -> Result<Vec<Val>, WasmRtError>;
 
 /// An external value: the store address of a function, table, memory or global
 /// (what an import is satisfied with, and what an export resolves to).
@@ -532,6 +560,22 @@ impl<M: Deref<Target = Module>> Store<M> {
         imports: &[Extern],
         host: MemHost,
     ) -> Result<u32, InstantiateError> {
+        let mut h =
+            |i: usize, a: &[Val], s: &mut Store<M>| host(i, a, &mut HostMemories(&mut s.mems));
+        self.instantiate_reentrant(module, imports, &mut h)
+    }
+
+    /// [`instantiate`](Self::instantiate) with a re-entrant host dispatcher
+    /// (see [`StoreHost`]).
+    ///
+    /// # Errors
+    /// As [`instantiate`](Self::instantiate).
+    pub fn instantiate_reentrant(
+        &mut self,
+        module: M,
+        imports: &[Extern],
+        host: StoreHost<M>,
+    ) -> Result<u32, InstantiateError> {
         let m: &Module = &module;
         if imports.len() != m.imports.len() {
             return Err(InstantiateError::Link(WasmRtError("import count mismatch")));
@@ -643,7 +687,7 @@ impl<M: Deref<Target = Module>> Store<M> {
         }
         if let Some(s) = start {
             let addr = self.instances[inst as usize].funcs[s as usize];
-            self.invoke_with_memories(addr, &[], host)
+            self.invoke_reentrant(addr, &[], host)
                 .map_err(InstantiateError::Trap)?;
         }
         Ok(inst)
@@ -715,6 +759,22 @@ impl<M: Deref<Target = Module>> Store<M> {
         args: &[Val],
         host: MemHost,
     ) -> Result<Vec<Val>, WasmRtError> {
+        let mut h =
+            |i: usize, a: &[Val], s: &mut Store<M>| host(i, a, &mut HostMemories(&mut s.mems));
+        self.invoke_reentrant(addr, args, &mut h)
+    }
+
+    /// [`invoke`](Self::invoke) with a re-entrant host dispatcher (see
+    /// [`StoreHost`]): a host function may call back into this store.
+    ///
+    /// # Errors
+    /// A type mismatch, or a trap.
+    pub fn invoke_reentrant(
+        &mut self,
+        addr: u32,
+        args: &[Val],
+        host: StoreHost<M>,
+    ) -> Result<Vec<Val>, WasmRtError> {
         let ty = self
             .funcs
             .get(addr as usize)
@@ -743,14 +803,72 @@ impl<M: Deref<Target = Module>> Store<M> {
     }
 
     /// Runs function `entry` whose arguments are on top of `stack`, leaving
-    /// its results there.
-    #[allow(clippy::too_many_lines)]
+    /// its results there. The interpreter loop ([`run`](Self::run)) returns to
+    /// this driver for every host call, so the host gets the whole store and
+    /// may re-enter it; the suspended activation is plain indices.
     fn execute(
         &mut self,
         entry: u32,
         stack: &mut Vec<u64>,
-        host: MemHost,
+        host: StoreHost<M>,
     ) -> Result<(), WasmRtError> {
+        let (inst, code) = match &self.funcs[entry as usize] {
+            FuncInst::Host { id, ty } => {
+                let (id, ty) = (*id, ty.clone());
+                return call_host(id, &ty, stack, host, self);
+            }
+            FuncInst::Wasm { inst, code, .. } => (*inst, *code),
+        };
+        let c = &self.modules[inst as usize].code[code as usize];
+        if stack.len() + c.locals.len() > MAX_STACK_SLOTS {
+            return trap("call stack exhausted");
+        }
+        let fp = (stack.len() - c.n_params as usize) as u32;
+        for t in &c.locals {
+            stack.push(Val::default_of(*t).to_slot());
+        }
+        let mut st = ExecState {
+            frames: Vec::new(),
+            inst,
+            code,
+            pc: 0,
+            fp,
+            fuel: self.limits.fuel.unwrap_or(u64::MAX),
+        };
+        loop {
+            let callee = self.run(&mut st, stack)?;
+            let Some((addr, tail)) = callee else {
+                return Ok(());
+            };
+            let FuncInst::Host { id, ty } = &self.funcs[addr as usize] else {
+                return trap("not a host function");
+            };
+            let (id, ty) = (*id, ty.clone());
+            call_host(id, &ty, stack, host, self)?;
+            // A tail call to a host function: its results are this frame's.
+            if tail {
+                match st.frames.pop() {
+                    None => return Ok(()),
+                    Some(f) => {
+                        st.inst = f.inst;
+                        st.code = f.code;
+                        st.pc = f.pc;
+                        st.fp = f.fp;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The interpreter loop: runs the activation `st` until it returns
+    /// (`Ok(None)`) or calls a host function (`Ok(Some((addr, tail)))`, with
+    /// the arguments on top of `stack` and `st` saved for resumption).
+    #[allow(clippy::too_many_lines)]
+    fn run(
+        &mut self,
+        st: &mut ExecState,
+        stack: &mut Vec<u64>,
+    ) -> Result<Option<(u32, bool)>, WasmRtError> {
         let Store {
             modules,
             instances,
@@ -764,35 +882,16 @@ impl<M: Deref<Target = Module>> Store<M> {
         } = self;
         let limits = *limits;
         let metered = limits.fuel.is_some();
-        let mut fuel = limits.fuel.unwrap_or(u64::MAX);
+        let mut fuel = st.fuel;
         let max_depth = limits.max_call_depth.max(1) as usize;
-
-        let (mut inst, mut code_idx) = match &funcs[entry as usize] {
-            FuncInst::Host { id, ty } => {
-                return call_host(*id, ty, stack, host, &mut HostMemories(mems));
-            }
-            FuncInst::Wasm { inst, code, .. } => (*inst as usize, *code as usize),
-        };
-
-        struct Frame {
-            inst: u32,
-            code: u32,
-            pc: u32,
-            fp: u32,
-        }
-        let mut frames: Vec<Frame> = Vec::new();
-
+        let frames = &mut st.frames;
+        let mut inst = st.inst as usize;
+        let mut code_idx = st.code as usize;
         let mut module: &Module = &modules[inst];
         let mut code = &module.code[code_idx];
         let mut idata = &instances[inst];
-        let mut fp = stack.len() - code.n_params as usize;
-        if stack.len() + code.locals.len() > MAX_STACK_SLOTS {
-            return trap("call stack exhausted");
-        }
-        for t in &code.locals {
-            stack.push(Val::default_of(*t).to_slot());
-        }
-        let mut pc = 0usize;
+        let mut fp = st.fp as usize;
+        let mut pc = st.pc as usize;
 
         macro_rules! pop {
             () => {
@@ -855,7 +954,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                     }
                     stack.truncate(fp + n);
                     match frames.pop() {
-                        None => return Ok(()),
+                        None => return Ok(None),
                         Some(f) => {
                             inst = f.inst as usize;
                             code_idx = f.code as usize;
@@ -905,23 +1004,13 @@ impl<M: Deref<Target = Module>> Store<M> {
                         stack.truncate(fp + n);
                     }
                     match &funcs[addr as usize] {
-                        FuncInst::Host { id, ty } => {
-                            call_host(*id, ty, stack, host, &mut HostMemories(mems))?;
-                            if tail {
-                                // The host's results are this frame's results.
-                                match frames.pop() {
-                                    None => return Ok(()),
-                                    Some(f) => {
-                                        inst = f.inst as usize;
-                                        code_idx = f.code as usize;
-                                        module = &modules[inst];
-                                        code = &module.code[code_idx];
-                                        idata = &instances[inst];
-                                        pc = f.pc as usize;
-                                        fp = f.fp as usize;
-                                    }
-                                }
-                            }
+                        FuncInst::Host { .. } => {
+                            st.inst = inst as u32;
+                            st.code = code_idx as u32;
+                            st.pc = pc as u32;
+                            st.fp = fp as u32;
+                            st.fuel = fuel;
+                            return Ok(Some((addr, tail)));
                         }
                         FuncInst::Wasm {
                             inst: ni, code: nc, ..
@@ -1194,12 +1283,12 @@ fn memory_init(m: &mut MemInst, data: &[u8], d: u32, s: u32, n: u32) -> Result<(
 
 /// Calls host function `id` with the top `ty.params.len()` slots of `stack`
 /// as arguments, replacing them with its (type-checked) results.
-fn call_host(
+fn call_host<M: Deref<Target = Module>>(
     id: u32,
     ty: &FuncType,
     stack: &mut Vec<u64>,
-    host: MemHost,
-    mems: &mut HostMemories,
+    host: StoreHost<M>,
+    store: &mut Store<M>,
 ) -> Result<(), WasmRtError> {
     let n = ty.params.len();
     let base = stack.len() - n;
@@ -1210,7 +1299,7 @@ fn call_host(
         .map(|(t, s)| Val::from_slot(*s, *t))
         .collect();
     stack.truncate(base);
-    let res = host(id as usize, &args, mems)?;
+    let res = host(id as usize, &args, store)?;
     if res.len() != ty.results.len() || res.iter().zip(&ty.results).any(|(v, t)| v.val_type() != *t)
     {
         return trap("host function returned the wrong result types");

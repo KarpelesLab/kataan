@@ -28,7 +28,7 @@ mod num;
 mod validate;
 
 pub use compat::{HostFunc, Instance, InstanceState};
-pub use exec::{Extern, HostMemories, InstantiateError, MemHost, Store};
+pub use exec::{Extern, HostMemories, InstantiateError, MemHost, Store, StoreHost};
 
 /// A decode, validation, link or execution error (a static description).
 #[derive(Debug, Clone, PartialEq, Eq)]
