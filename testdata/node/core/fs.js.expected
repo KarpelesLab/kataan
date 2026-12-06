@@ -3,35 +3,35 @@ hello world 11 68656c6c6f20776f726c64
 true aGVsbG8gd29ybGQ=
 [ 0, 255, 128 ]
 true false 11 true number false
-ENOENT | -2 | open | nope |  | ENOENT: no such file or directory, open '<base>/nope'
-ENOENT | -2 | stat | nope |  | ENOENT: no such file or directory, stat '<base>/nope'
+ENOENT | neg | open | nope |  | ENOENT: no such file or directory, open '<base>/nope'
+ENOENT | neg | stat | nope |  | ENOENT: no such file or directory, stat '<base>/nope'
 undefined
 true false
 true
 undefined
-EEXIST | -17 | mkdir | d1 |  | EEXIST: file already exists, mkdir '<base>/d1'
-ENOENT | -2 | mkdir | x/y |  | ENOENT: no such file or directory, mkdir '<base>/x/y'
+EEXIST | neg | mkdir | d1 |  | EEXIST: file already exists, mkdir '<base>/d1'
+ENOENT | neg | mkdir | x/y |  | ENOENT: no such file or directory, mkdir '<base>/x/y'
 [ 'd2', 'f1' ]
 [ 'd2:false:true:d1', 'f1:true:false:d1' ]
 [ 'd2', 'd2/d3', 'd2/f2', 'f1' ]
-ENOENT | -2 | scandir | nope |  | ENOENT: no such file or directory, scandir '<base>/nope'
-ENOTEMPTY | -39 | rmdir | d1 |  | ENOTEMPTY: directory not empty, rmdir '<base>/d1'
+ENOENT | neg | scandir | nope |  | ENOENT: no such file or directory, scandir '<base>/nope'
+ENOTEMPTY | neg | rmdir | d1 |  | ENOTEMPTY: directory not empty, rmdir '<base>/d1'
 ERR_FS_EISDIR | 21 | rm | d1 |  | Path is a directory: rm returned EISDIR (is a directory) <base>/d1
-ENOENT | -2 | unlink | nope |  | ENOENT: no such file or directory, unlink '<base>/nope'
-ENOENT | -2 | rename | nope | other | ENOENT: no such file or directory, rename '<base>/nope' -> '<base>/other'
+ENOENT | neg | unlink | nope |  | ENOENT: no such file or directory, unlink '<base>/nope'
+ENOENT | neg | rename | nope | other | ENOENT: no such file or directory, rename '<base>/nope' -> '<base>/other'
 false hello world
-EEXIST | -17 | copyfile | b.txt | c.txt | EEXIST: file already exists, copyfile '<base>/b.txt' -> '<base>/c.txt'
+EEXIST | neg | copyfile | b.txt | c.txt | EEXIST: file already exists, copyfile '<base>/b.txt' -> '<base>/c.txt'
 true
 no error
-ENOENT | -2 | access | zz |  | ENOENT: no such file or directory, access '<base>/zz'
-EEXIST | -17 | open | c.txt |  | EEXIST: file already exists, open '<base>/c.txt'
+ENOENT | neg | access | zz |  | ENOENT: no such file or directory, access '<base>/zz'
+EEXIST | neg | open | c.txt |  | EEXIST: file already exists, open '<base>/c.txt'
 true true c.txt
 number 6 2
 6 aXYdef 6
-EBADF | -9 | close |  |  | EBADF: bad file descriptor, close
-EISDIR | -21 | read |  |  | EISDIR: illegal operation on a directory, read
+EBADF | neg | close |  |  | EBADF: bad file descriptor, close
+EISDIR | neg | read |  |  | EISDIR: illegal operation on a directory, read
 false
-ENOENT | -2 | lstat | nope |  | ENOENT: no such file or directory, lstat '<base>/nope'
+ENOENT | neg | lstat | nope |  | ENOENT: no such file or directory, lstat '<base>/nope'
 ERR_INVALID_ARG_TYPE |  |  |  |  | The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (42)
 ERR_INVALID_ARG_TYPE |  |  |  |  | The "path" argument must be of type string or an instance of Buffer or URL. Received type number (42.5)
 sync end

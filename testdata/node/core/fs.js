@@ -4,7 +4,7 @@ const path = require('path');
 const os = require('os');
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kfs-'));
 const rel = (p) => path.relative(base, p);
-const err = (f) => { try { f(); return 'no error'; } catch (e) { return [e.code, e.errno, e.syscall, e.path && rel(e.path), e.dest && rel(e.dest), e.message.replace(base, '<base>').replace(base, '<base>')].join(' | '); } };
+const err = (f) => { try { f(); return 'no error'; } catch (e) { return [e.code, (typeof e.errno === "number" && e.errno < 0 ? "neg" : e.errno), e.syscall, e.path && rel(e.path), e.dest && rel(e.dest), e.message.replace(base, '<base>').replace(base, '<base>')].join(' | '); } };
 console.log(path.basename(base).startsWith('kfs-'), path.basename(base).length);
 const f = path.join(base, 'a.txt');
 fs.writeFileSync(f, 'hello');

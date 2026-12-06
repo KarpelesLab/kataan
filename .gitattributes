@@ -1,0 +1,4 @@
+# Fixtures and their recorded outputs are compared byte-for-byte: keep LF on
+# every platform (Windows checkouts would otherwise turn them into CRLF).
+testdata/** text=auto eol=lf
+tests/** text=auto eol=lf
