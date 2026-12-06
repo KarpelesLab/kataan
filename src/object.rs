@@ -76,7 +76,7 @@ enum Mode {
 /// which is exactly the spec's "a re-created property is chronologically
 /// new". Enumeration skips tombstones without consulting the map, and
 /// `compact_order` drops them once they outnumber the live keys.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct DictData {
     order: Vec<Option<DictKey>>,
     map: BTreeMap<DictKey, DictSlot>,
@@ -305,6 +305,7 @@ pub(crate) fn proto_epoch_addr() -> usize {
 /// (always the shape's length in shaped mode, `0` in dictionary mode);
 /// inline entries at or past it are unused (never read or traced).
 #[repr(C)] // compiled code reads the fields at probed offsets; `mode` must be first (the niche)
+#[derive(Clone)]
 pub struct Object {
     /// Shaped or dictionary storage. First, so `Cell` can use its niche.
     mode: Mode,
@@ -346,6 +347,7 @@ const _: () = assert!(core::mem::size_of::<Object>() == 64);
 /// order: spilled value `i` (slot `INLINE_SLOTS + i`) is `near[i]` for
 /// `i < SPILL_NEAR`, else `far[i - SPILL_NEAR]`. `near` entries at or past
 /// `n` are unused (never read or traced).
+#[derive(Clone)]
 struct Spill {
     /// The first [`SPILL_NEAR`] spilled values, in the `extra` allocation
     /// itself (compiled code reads them at a fixed offset from it).
@@ -439,6 +441,7 @@ impl Default for Spill {
 
 /// The out-of-line part of an [`Object`]: everything an ordinary data object
 /// leaves empty. Allocated on first use (see `Object::extra_mut`).
+#[derive(Clone)]
 struct ObjectExtra {
     /// Slot values past the inline room (shaped mode).
     spill: Spill,
@@ -547,7 +550,7 @@ const ATTR_SCAN_MAX: usize = 8;
 ///
 /// The lists stay the source of truth (compiled code reads their lengths,
 /// and the accessor list by position); this mirrors them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct AttrIndex {
     map: BTreeMap<Box<str>, AttrEntry>,
 }

@@ -33,6 +33,7 @@ mod concat_fast;
 pub(crate) mod date_fields;
 mod fn_chain;
 mod forin_cache;
+mod fork;
 pub use fn_chain::FnChain;
 #[cfg(all(feature = "jit", jit_native))]
 pub(crate) use forin_cache::{ForInSite, KeyTable, NO_SLOT};
@@ -894,7 +895,7 @@ pub struct Realm {
 /// reach the live external bytes that collection left (at least
 /// [`GC_EXTERNAL_MIN`]) — so peak external memory stays proportional to the
 /// live set.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ExternalMemory {
     /// External bytes allocated since the last full collection.
     since_gc: usize,

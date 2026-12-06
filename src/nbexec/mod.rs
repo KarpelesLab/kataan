@@ -3162,6 +3162,8 @@ pub mod module;
 mod native_dispatch;
 mod object;
 pub(crate) mod promise;
+#[cfg(feature = "std")]
+pub mod realm_boot;
 mod regexp;
 mod resource;
 mod snapshot_host;
@@ -3217,7 +3219,40 @@ impl Interp {
     /// A fresh interpreter with the given resource [`Limits`](crate::limits::Limits).
     #[must_use]
     pub fn new_with_limits(limits: crate::limits::Limits) -> Self {
-        let mut interp = Self {
+        // A runtime booted from this thread's realm template (a copy of an
+        // initialized interpreter, see `realm_boot`) when the policy says so;
+        // otherwise, and as the fallback, the intrinsics are built afresh.
+        #[cfg(feature = "std")]
+        if let Some(interp) = realm_boot::boot(limits) {
+            return interp;
+        }
+        Self::new_fresh(limits)
+    }
+
+    /// A fresh interpreter whose intrinsics are all built now (`install_globals`):
+    /// what [`new_with_limits`](Self::new_with_limits) does without a realm
+    /// template.
+    pub(crate) fn new_fresh(limits: crate::limits::Limits) -> Self {
+        let mut interp = Self::bare(limits);
+        // The constructor's `current` IS the root scope; capture it as the global
+        // scope before `install_globals` populates it, so indirect eval can run
+        // against it later.
+        interp.global_scope = interp.current.clone();
+        interp.var_scope = interp.current.clone();
+        interp.install_globals();
+        // Anchor the main realm's globals so a cross-realm swap can restore them
+        // when execution returns to a main-realm function (`cur_realm` = `None`).
+        interp.main_global_this = interp.global_this;
+        interp.main_global_scope = interp.global_scope.clone();
+        interp.main_intrinsics = interp.realm.intrinsics_snapshot();
+        interp.main_regexp_proto = interp.regexp_proto;
+        interp
+    }
+
+    /// An interpreter with every field in its initial state and no intrinsics
+    /// yet (the starting point of `new_fresh` and of a realm-template fork).
+    fn bare(limits: crate::limits::Limits) -> Self {
+        Self {
             json_lone_base: 0,
             realm: alloc::boxed::Box::new(Realm::with_limits(limits)),
             realm_spares: Vec::new(),
@@ -3340,20 +3375,7 @@ impl Interp {
             vm_eval_home: None,
             vm_eval_privates: Vec::new(),
             vm_eval_derived: None,
-        };
-        // The constructor's `current` IS the root scope; capture it as the global
-        // scope before `install_globals` populates it, so indirect eval can run
-        // against it later.
-        interp.global_scope = interp.current.clone();
-        interp.var_scope = interp.current.clone();
-        interp.install_globals();
-        // Anchor the main realm's globals so a cross-realm swap can restore them
-        // when execution returns to a main-realm function (`cur_realm` = `None`).
-        interp.main_global_this = interp.global_this;
-        interp.main_global_scope = interp.global_scope.clone();
-        interp.main_intrinsics = interp.realm.intrinsics_snapshot();
-        interp.main_regexp_proto = interp.regexp_proto;
-        interp
+        }
     }
 
     /// The accumulated `console.log` output.

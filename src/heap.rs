@@ -567,6 +567,54 @@ impl<T> Heap<T> {
         }
     }
 
+    /// An exact copy of this heap — every slot at its index with its
+    /// generation, age and remembered-set state, the free list, the
+    /// collector's counters — with each live value copied by `copy`. So every
+    /// handle into this heap names the same value in the copy (the realm boot
+    /// template, `Realm::fork`). `None` when `copy` refuses a value, or in
+    /// GC-verification mode (its poison records are not copied).
+    pub(crate) fn try_clone_with(&self, copy: impl Fn(&T) -> Option<T>) -> Option<Self> {
+        if self.poison.is_some() {
+            return None;
+        }
+        let mut slots = Vec::with_capacity(self.slots.capacity());
+        for s in &self.slots {
+            let value = match &s.value {
+                Some(v) => Some(copy(v)?),
+                None => None,
+            };
+            slots.push(Slot {
+                value,
+                generation: s.generation,
+                age: s.age,
+                occupied: s.occupied,
+                dirty: s.dirty,
+                scan_lo: s.scan_lo,
+                scan_hi: s.scan_hi,
+            });
+        }
+        Some(Self {
+            slots,
+            free: self.free.clone(),
+            live: self.live,
+            counted: self.counted,
+            compact_gen: self.compact_gen,
+            free_top: self.free_top,
+            young_floor: self.young_floor,
+            remembered: self.remembered.clone(),
+            allocs_since_gc: self.allocs_since_gc,
+            poison: None,
+            extra_pool: crate::object::ExtraPool::default(),
+            epoch: self.epoch,
+            pins: alloc::boxed::Box::new(Pins {
+                ckpt: self.pins.ckpt,
+                pinned: self.pins.pinned.clone(),
+                inserted: self.pins.inserted,
+                sweeps: self.pins.sweeps,
+            }),
+        })
+    }
+
     /// The allocation state now (see [`AllocMark`]).
     #[inline]
     fn alloc_mark(&self) -> AllocMark {

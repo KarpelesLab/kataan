@@ -1564,6 +1564,103 @@ pub(crate) fn jit_cell_layout() -> CellLayout {
 }
 
 impl Cell {
+    /// An exact copy of this cell for a forked realm (the realm boot
+    /// template, `Realm::fork`): handles are copied as they are (the fork keeps
+    /// every slot index), shared immutable parts (`Rc` shapes, rope nodes,
+    /// regex sources) are shared, and per-cell caches (a collection's lookup
+    /// index, a regex's compiled program) are left to be rebuilt. `None` for a
+    /// cell that holds per-runtime state no copy may share — a direct-`eval`
+    /// scope, an embedder function, a suspended frame, a promise, a byte
+    /// store — so the fork is refused rather than made wrong.
+    #[must_use]
+    pub fn try_clone(&self) -> Option<Cell> {
+        Some(match self {
+            Cell::Object(o) => Cell::Object(o.clone()),
+            Cell::Str(r) => Cell::Str(r.clone()),
+            Cell::Array(a) => Cell::Array(a.clone()),
+            Cell::Box(v) => Cell::Box(*v),
+            Cell::TypedArray {
+                buffer,
+                array_buffer,
+                byte_offset,
+                length,
+                kind,
+            } => Cell::TypedArray {
+                buffer: *buffer,
+                array_buffer: *array_buffer,
+                byte_offset: *byte_offset,
+                length: *length,
+                kind: *kind,
+            },
+            Cell::VmFunction {
+                func,
+                owes_proto,
+                captures,
+            } => Cell::VmFunction {
+                func: *func,
+                owes_proto: *owes_proto,
+                captures: captures.clone(),
+            },
+            Cell::Native(id) => Cell::Native(*id),
+            Cell::BoundNative { id, target } => Cell::BoundNative {
+                id: *id,
+                target: *target,
+            },
+            Cell::Date(ms) => Cell::Date(*ms),
+            Cell::TemporalData(d) => Cell::TemporalData(alloc::rc::Rc::clone(d)),
+            Cell::RegExp {
+                source,
+                flags,
+                last_index,
+                ..
+            } => Cell::RegExp {
+                source: alloc::rc::Rc::clone(source),
+                flags: alloc::rc::Rc::clone(flags),
+                last_index: *last_index,
+                #[cfg(feature = "regex")]
+                compiled: core::cell::RefCell::new(None),
+            },
+            Cell::Collection {
+                is_set,
+                is_weak,
+                default_proto,
+                entries,
+                live,
+                iters,
+                epoch,
+                remaps,
+                ..
+            } => Cell::Collection {
+                is_set: *is_set,
+                is_weak: *is_weak,
+                default_proto: *default_proto,
+                entries: entries.clone(),
+                live: *live,
+                iters: *iters,
+                epoch: *epoch,
+                remaps: remaps.clone(),
+                index: None,
+            },
+            Cell::Symbol { description, id } => Cell::Symbol {
+                description: description.clone(),
+                id: *id,
+            },
+            Cell::BigInt(n) => Cell::BigInt(n.clone()),
+            Cell::Proxy {
+                target,
+                handler,
+                revoked,
+            } => Cell::Proxy {
+                target: *target,
+                handler: *handler,
+                revoked: *revoked,
+            },
+            Cell::Bytes(_) | Cell::Env(_) | Cell::HostFn(_) | Cell::Promise(_) | Cell::Frame(_) => {
+                return None;
+            }
+        })
+    }
+
     /// The object, if this cell is one.
     #[must_use]
     pub fn as_object(&self) -> Option<&Object> {

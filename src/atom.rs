@@ -54,7 +54,7 @@ impl Atom {
 
 /// A deduplicating string interner: distinct strings get distinct atoms, equal
 /// strings share one.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct AtomTable {
     /// Atom index → its WTF-8 key bytes.
     strings: Vec<Box<[u8]>>,

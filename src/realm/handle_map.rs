@@ -25,6 +25,7 @@ use alloc::vec::Vec;
 
 /// A map keyed by raw handles, plus a slot-index bitset that answers most
 /// misses without probing the table.
+#[derive(Clone)]
 pub(crate) struct HandleKeyedMap<V> {
     /// Bit `i` set ⇒ some key with slot index `i` may be present.
     bits: Vec<u64>,

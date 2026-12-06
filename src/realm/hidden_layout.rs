@@ -23,6 +23,7 @@ use alloc::rc::Rc;
 
 /// A fixed hidden-state layout: a shape and the slots of `N` keys under it
 /// (see the module docs).
+#[derive(Clone)]
 pub(crate) struct HiddenLayout<const N: usize> {
     shape: Rc<Shape>,
     slots: [u32; N],

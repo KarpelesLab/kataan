@@ -93,7 +93,7 @@ pub(crate) struct HostLink {
 }
 
 /// See the module docs.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub(crate) struct HostRoots {
     /// Values host frames hold across a re-entry: roots of every collection.
     pub(crate) vals: Vec<NanBox>,

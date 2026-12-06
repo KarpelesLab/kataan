@@ -292,6 +292,45 @@ impl ScopeData {
 }
 
 impl Scope {
+    /// An independent copy of this **root** scope — same names, slots and
+    /// flags, its own storage — for a forked realm (the realm boot template):
+    /// the values are copied as they are, which is right because the fork
+    /// keeps every heap handle. The copy takes a fresh generation on first use
+    /// (so no inline cache filled against this frame validates against it),
+    /// and its write log asks the next minor collection to walk every binding.
+    /// `None` for a frame with a parent, a `with` object or module bindings.
+    pub(crate) fn fork_root(&self) -> Option<Scope> {
+        let d = self.0.borrow();
+        if d.parent.is_some()
+            || d.with_obj.is_some()
+            || d.module_imports.is_some()
+            || d.module_meta.is_some()
+        {
+            return None;
+        }
+        let log = d.log.as_ref().map(|l| {
+            alloc::boxed::Box::new(WriteLog {
+                slots: l.slots.clone(),
+                jit: BTreeMap::new(),
+                all: true,
+            })
+        });
+        Some(Scope(Rc::new(RefCell::new(ScopeData {
+            names: d.names.clone(),
+            slots: d.slots.clone(),
+            free: d.free.clone(),
+            generation: 0,
+            parent: None,
+            deletable: d.deletable.clone(),
+            catch_scope: d.catch_scope,
+            with_obj: None,
+            module_imports: None,
+            module_meta: None,
+            lexical: d.lexical.clone(),
+            log,
+        }))))
+    }
+
     /// A new root scope (no parent). It keeps a write log from the start (see
     /// [`WriteLog`]), so no write, and no write address handed to compiled
     /// code, ever goes unlisted.
