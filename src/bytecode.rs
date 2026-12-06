@@ -41,6 +41,7 @@ const MAGIC: &[u8; 4] = b"KTBC";
 /// | 5 | the common [`crate::artifact`] envelope (byte order, flags, payload length, FNV-1a checksum) replaces `magic + u16 LE version`; integers in the writer's byte order; each proto record gains a `kind` byte (generator / class constructor / derived constructor) after `is_async`; trailing bytes are an error |
 /// | 5 + flag 1 | [`FLAG_BODY_INDEX`]: a `u32` body byte length after each record's op count, for lazy loading ([`deserialize_lazy`]); additive — flagless v5 artifacts still load, and older builds reject the flag (`BadFlags` → recompile) |
 /// | 6 | each proto record ends, after its body (outside the body length, so a lazy loader reads it with the header, eagerly), with its debug section: its source positions (a length-prefixed [`crate::nbvm::srcpos::Positions`] table, checked when read) and its script origin (`0` none, `1` the previous record's, `2` a new one: name, line offset `u32`, kind `u8`), for stack traces; v5 artifacts are rejected (`BadVersion` → recompile) |
+/// | 6 + value tags 5-7 | a `LoadConst` of the hole / empty-completion / TDZ sentinel keeps its identity (it decoded as `undefined` before); additive — older builds reject the tag (`BadTag` → recompile) |
 const VERSION: u16 = 6;
 
 // --- opcode tag allocation ---------------------------------------------------
@@ -195,6 +196,19 @@ fn w_strs(xs: &[String], out: &mut Out) {
 
 /// Encodes a `LoadConst` value by its primitive kind.
 fn w_value(v: NanBox, out: &mut Out) {
+    // The internal sentinels unpack as `undefined` but are not it: the TDZ
+    // marker a `let` / `const` / `class` binding starts with (a read throws a
+    // ReferenceError), the array hole and the empty completion. Value tags
+    // 5-7 (additive: an older build rejects them as `BadTag` and recompiles).
+    if v.is_hole() {
+        return w_u8(5, out);
+    }
+    if v.is_empty_completion() {
+        return w_u8(6, out);
+    }
+    if v.is_tdz() {
+        return w_u8(7, out);
+    }
     match v.unpack() {
         Unpacked::Undefined => w_u8(0, out),
         Unpacked::Null => w_u8(1, out),
@@ -311,6 +325,9 @@ impl<'a> Reader<'a> {
             1 => Ok(NanBox::null()),
             2 => Ok(NanBox::boolean(self.boolean()?)),
             3 => Ok(NanBox::number(f64::from_bits(self.u64()?))),
+            5 => Ok(NanBox::hole()),
+            6 => Ok(NanBox::empty_completion()),
+            7 => Ok(NanBox::tdz()),
             // (4, a heap handle, names an object of the run that wrote it, not
             // of this one: no compiler makes such a constant, and the
             // collector relies on there being none — `nbvm::vm_safepoint`.)
@@ -1513,14 +1530,30 @@ fn read_ops(r: &mut Reader, n_ops: usize) -> Result<Vec<Op>, DecodeError> {
 /// [`DecodeError`] for a bad envelope, a malformed header or a header failing
 /// verification ([`DecodeError::Unverified`]).
 pub fn deserialize_lazy(bytes: crate::artifact::SharedBytes) -> Result<Vec<FnProto>, DecodeError> {
+    deserialize_lazy_at(bytes, 0)
+}
+
+/// [`deserialize_lazy`] of the `KTBC` artifact that fills `bytes` from
+/// offset `at` on (one embedded at the end of a container such as the hosted
+/// script artifact, [`crate::artifact::script`]): the bodies read the shared
+/// buffer in place, with no copy of the embedded artifact.
+///
+/// # Errors
+/// As [`deserialize_lazy`]; [`DecodeError::Truncated`] when `at` is past the
+/// end.
+pub fn deserialize_lazy_at(
+    bytes: crate::artifact::SharedBytes,
+    at: usize,
+) -> Result<Vec<FnProto>, DecodeError> {
     crate::legacy_reach::note();
-    let (h, payload) = crate::artifact::open(&bytes, MAGIC, VERSION, FLAG_BODY_INDEX)?;
+    let art = bytes.get(at..).ok_or(DecodeError::Truncated)?;
+    let (h, payload) = crate::artifact::open(art, MAGIC, VERSION, FLAG_BODY_INDEX)?;
     if h.flags & FLAG_BODY_INDEX == 0 {
-        let protos = deserialize(&bytes)?;
+        let protos = deserialize(art)?;
         verify(&protos)?;
         return Ok(protos);
     }
-    let base = crate::artifact::HEADER_LEN;
+    let base = at + crate::artifact::HEADER_LEN;
     let mut r = Reader {
         bytes: payload,
         pos: 0,
