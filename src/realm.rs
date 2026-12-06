@@ -2313,6 +2313,21 @@ impl Realm {
         );
     }
 
+    /// See [`Object::init_hidden_dictionary`](crate::object::Object::init_hidden_dictionary)
+    /// (`false` for any other cell).
+    pub fn init_hidden_dictionary(&mut self, handle: Handle, entries: &[(&str, NanBox)]) -> bool {
+        let Some(o) = self.heap.get_mut(handle).and_then(Cell::as_object_mut) else {
+            return false;
+        };
+        if !o.init_hidden_dictionary(entries) {
+            return false;
+        }
+        for (_, value) in entries {
+            self.write_barrier(handle, *value);
+        }
+        true
+    }
+
     /// Sets [`Object::jit_flags`](crate::object::Object::jit_flags) bits on the
     /// object at `handle` (a no-op for any other cell): compiled code then
     /// leaves its property reads ([`JIT_FLAG_EXOTIC`](crate::object::JIT_FLAG_EXOTIC))

@@ -144,6 +144,9 @@ pub struct Shape {
     index: OnceCell<Box<ShapeIndex>>,
     /// Chain-walk lookups served so far (drives building `index`).
     probes: Cell<u32>,
+    /// [`key_hash`] of `key` (0 for the root): a long layout's chain walk
+    /// compares these before any key bytes.
+    hash: u32,
     /// Which internal brand keys ([`BRAND_KEYS`]) the layout holds, one bit
     /// each, so "is this a wrapper / `[[IsHTMLDDA]]` object" needs no lookup.
     brands: u8,
@@ -404,6 +407,7 @@ impl Shape {
             transitions: RefCell::new(Transitions::default()),
             index: OnceCell::new(),
             probes: Cell::new(0),
+            hash: 0,
             brands: 0,
             any: Cell::new(0),
             for_in_hint: Cell::new(0),
@@ -666,6 +670,7 @@ impl Shape {
             transitions: RefCell::new(Transitions::default()),
             index: OnceCell::new(),
             probes: Cell::new(0),
+            hash: key_hash(&key),
             brands: (self.brands & !IMPLIED_ATTRS_BITS) | key_bits(&key),
             // What may be anything in the parent's slots may be here too:
             // an object that adds a key keeps its other values.
@@ -696,6 +701,7 @@ impl Shape {
             transitions: RefCell::new(Transitions::default()),
             index: OnceCell::new(),
             probes: Cell::new(0),
+            hash: key_hash("name"),
             brands: (length.brands & !IMPLIED_ATTRS_BITS) | IMPLIED_FN_ATTRS_BIT,
             any: Cell::new(length.any.get()),
             for_in_hint: Cell::new(0),
@@ -733,6 +739,7 @@ impl Shape {
             transitions: RefCell::new(Transitions::default()),
             index: OnceCell::new(),
             probes: Cell::new(0),
+            hash: key_hash(&key),
             brands: parent.brands | key_bits(&key) | IMPLIED_CTOR_ATTRS_BIT,
             key: Some(key),
             any: Cell::new(parent.any.get()),
@@ -794,7 +801,26 @@ impl Shape {
                 .get_or_init(|| Box::new(ShapeIndex::build(self)))
                 .find(key);
         }
-        self.walk_lookup(key)
+        self.walk_lookup_hashed(key)
+    }
+
+    /// [`walk_lookup`](Self::walk_lookup) by hash first: a layout this long
+    /// is usually walked while an object is still being built key by key
+    /// (each new layout looked up once, for the next key's presence, so
+    /// never indexed), and comparing a word per node beats comparing keys,
+    /// many of a length.
+    fn walk_lookup_hashed(&self, key: &str) -> Option<u32> {
+        let h = key_hash(key);
+        let mut node = self;
+        loop {
+            if node.hash == h
+                && let Some(k) = &node.key
+                && k.as_ref() == key
+            {
+                return Some(node.slot);
+            }
+            node = node.parent.as_deref()?;
+        }
     }
 
     /// The parent-chain walk behind [`lookup`](Self::lookup).

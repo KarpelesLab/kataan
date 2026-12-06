@@ -99,7 +99,11 @@ fn check(got: &str) {
         return;
     }
     let (g, w): (Vec<_>, Vec<_>) = (got.lines().collect(), want.lines().collect());
-    let first = g.iter().zip(&w).position(|(a, b)| a != b).unwrap_or(g.len().min(w.len()));
+    let first = g
+        .iter()
+        .zip(&w)
+        .position(|(a, b)| a != b)
+        .unwrap_or(g.len().min(w.len()));
     let from = first.saturating_sub(3);
     panic!(
         "the global object graph changed at line {} (listing {} lines, pinned {}):\n\

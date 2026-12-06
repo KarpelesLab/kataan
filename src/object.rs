@@ -570,10 +570,10 @@ struct AttrEntry {
 impl AttrIndex {
     /// The entry for `key`, created empty if absent.
     fn entry(&mut self, key: &str) -> &mut AttrEntry {
-        if !self.map.contains_key(key) {
-            self.map.insert(Box::from(key), AttrEntry::default());
+        if self.map.contains_key(key) {
+            return self.map.get_mut(key).expect("present");
         }
-        self.map.get_mut(key).expect("just inserted")
+        self.map.entry(Box::from(key)).or_default()
     }
 
     /// The entry for `key`, if any.
@@ -782,19 +782,56 @@ impl ObjectExtra {
     #[cold]
     #[inline(never)]
     fn build_index(&mut self) {
-        let mut ix = AttrIndex::default();
+        // Every (key, one fact about it) pair, sorted by key and merged per
+        // key, then bulk-loaded: one sort instead of a tree insert (and its
+        // key allocation) per entry of every list.
+        let mut all: Vec<(&str, AttrEntry)> = Vec::new();
         for m in [Mark::Readonly, Mark::Hidden, Mark::NonConfigurable] {
             for (i, k) in self.marks(m).iter().enumerate() {
-                ix.entry(k).marks[m as usize] = i as u32 + 1;
+                let mut e = AttrEntry::default();
+                e.marks[m as usize] = i as u32 + 1;
+                all.push((k, e));
             }
         }
         for (i, (k, _, _)) in self.accessors.iter().enumerate() {
-            ix.entry(k).acc = i as u32 + 1;
+            all.push((
+                k,
+                AttrEntry {
+                    acc: i as u32 + 1,
+                    ..AttrEntry::default()
+                },
+            ));
         }
         for k in self.key_order.iter().flat_map(|o| o.iter()) {
-            ix.entry(k).ordered = true;
+            all.push((
+                k,
+                AttrEntry {
+                    ordered: true,
+                    ..AttrEntry::default()
+                },
+            ));
         }
-        self.index = Some(Box::new(ix));
+        all.sort_by(|a, b| a.0.cmp(b.0));
+        let mut merged: Vec<(Box<str>, AttrEntry)> = Vec::with_capacity(all.len());
+        for (k, e) in all {
+            match merged.last_mut() {
+                Some((last, m)) if **last == *k => {
+                    for i in 0..3 {
+                        if e.marks[i] != 0 {
+                            m.marks[i] = e.marks[i];
+                        }
+                    }
+                    if e.acc != 0 {
+                        m.acc = e.acc;
+                    }
+                    m.ordered |= e.ordered;
+                }
+                _ => merged.push((Box::from(k), e)),
+            }
+        }
+        self.index = Some(Box::new(AttrIndex {
+            map: merged.into_iter().collect(),
+        }));
     }
 }
 
@@ -2657,6 +2694,52 @@ impl Object {
         for d in map.values_mut() {
             d.pos = renumber[d.pos];
         }
+    }
+
+    /// Gives an object that has no properties yet the non-enumerable,
+    /// writable, configurable data properties `entries`, in that order —
+    /// what adding each key and then marking it hidden does — built
+    /// directly as a dictionary with its attribute index: for an object
+    /// with more keys than the dictionary threshold (the global object),
+    /// so no shape chain is grown only to be discarded at the threshold and
+    /// no mark list is searched key by key. `false`, having changed
+    /// nothing, if the object already has a property, an attribute or a
+    /// key-order log, is not extensible, or `entries` repeats a key.
+    pub fn init_hidden_dictionary(&mut self, entries: &[(&str, NanBox)]) -> bool {
+        let x = self.ex();
+        if self.len() != 0
+            || !self.is_extensible()
+            || self.is_frozen()
+            || !(x.only_spill() && x.spill.is_empty())
+        {
+            return false;
+        }
+        let order: Vec<DictKey> = entries.iter().map(|(k, _)| DictKey::from(*k)).collect();
+        let mut sorted: Vec<(DictKey, DictSlot)> = order
+            .iter()
+            .zip(entries)
+            .enumerate()
+            .map(|(pos, (k, (_, value)))| (DictKey::clone(k), DictSlot { value: *value, pos }))
+            .collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        if sorted.windows(2).any(|w| w[0].0 == w[1].0) {
+            return false;
+        }
+        let map: BTreeMap<DictKey, DictSlot> = sorted.into_iter().collect();
+        self.len = 0;
+        self.inline = [NanBox::undefined(); INLINE_SLOTS];
+        let x = self.extra_mut();
+        x.hidden = entries.iter().map(|(k, _)| Box::from(*k)).collect();
+        x.dict = Some(Box::new(DictData {
+            order: order.into_iter().map(Some).collect(),
+            map,
+        }));
+        x.build_index();
+        self.layout_changed();
+        self.shape = Shape::root();
+        self.mode = Mode::Dict;
+        self.bump_key_epoch();
+        true
     }
 
     fn convert_to_dict(&mut self) {

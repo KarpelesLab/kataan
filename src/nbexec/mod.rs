@@ -5749,12 +5749,28 @@ impl Interp {
             crate::object::JIT_FLAG_NO_INLINE_SET | crate::object::JIT_FLAG_GLOBAL,
         );
         let bindings = self.global_scope.local_bindings();
+        // Each binding, and each object's intrinsic copy: some 150
+        // non-enumerable keys, past the dictionary threshold, so the object
+        // is built as the dictionary it would become.
+        let intrinsic: Vec<(String, NanBox)> = bindings
+            .iter()
+            .filter(|(_, value, _)| self.is_object_value(*value))
+            .map(|(name, value, _)| (alloc::format!("{INTRINSIC_GLOBAL_PREFIX}{name}"), *value))
+            .collect();
+        let mut entries: Vec<(&str, NanBox)> = Vec::with_capacity(bindings.len() + intrinsic.len());
+        let mut copies = intrinsic.iter();
         for (name, value, _is_const) in &bindings {
-            self.realm.set_property(global, name, *value);
-            self.realm.mark_hidden(global, name);
-            if self.is_object_value(*value) {
-                let key = alloc::format!("{INTRINSIC_GLOBAL_PREFIX}{name}");
-                self.realm.set_hidden_property(global, &key, *value);
+            entries.push((name, *value));
+            if self.is_object_value(*value)
+                && let Some((key, v)) = copies.next()
+            {
+                entries.push((key, *v));
+            }
+        }
+        if !self.realm.init_hidden_dictionary(global, &entries) {
+            for (key, value) in entries {
+                self.realm.set_property(global, key, value);
+                self.realm.mark_hidden(global, key);
             }
         }
         // `NaN`, `Infinity`, `undefined` are `{ writable: false, enumerable: false,
