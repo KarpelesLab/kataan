@@ -619,6 +619,16 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
   cooperatively (one store; a thread runs when waited for or when a wait would
   block, until someone notifies), a deterministic sequentially consistent
   interleaving the scripts' checks admit.
+- **A shared Memory across agents** (tests
+  `tests/wasm_shared_memory_agents.rs`): `$262.agent.broadcast(memory)` of a
+  shared `WebAssembly.Memory` itself (not its `buffer`) hands each worker a
+  `WebAssembly.Memory` of its own over the same Shared Data Block (the
+  broadcast carries the block and the maximum), so a worker instantiates the
+  same module over it and wasm on two threads runs over one memory — atomic
+  RMWs, `memory.atomic.wait` in the worker woken by the main agent's wasm
+  `notify`, growth seen by both. `structuredClone(sharedMemory)` gives a new
+  Memory over the same block (the JS API makes shared memories
+  serializable); an unshared Memory is a `DataCloneError`.
 - **Multi-memory:** any number of memories per module, memory indices on
   loads/stores (memarg flag bit 6), SIMD and atomic accesses, `memory.size`/
   `grow`/`fill`/`copy` (across two memories)/`init`, active data segments; the
@@ -699,10 +709,10 @@ Remaining:
 
 - **Post-MVP proposals (prioritized):** relaxed SIMD, then function
   references / GC types, memory64.
-- **Threads edges:** a shared `WebAssembly.Memory` cannot itself be sent to a
-  worker (`$262.agent.broadcast` carries its `SharedArrayBuffer`, which JS
-  `Atomics` use; there is no `postMessage` to re-materialize the Memory and
-  instantiate over it in the worker); an old `SharedArrayBuffer` of a grown
+- **Threads edges:** `node:worker_threads` `postMessage` does not carry a
+  shared `WebAssembly.Memory` yet (its wire encoder is string-based; the
+  engine side is ready — `Interp::wasm_shared_memory_parts` /
+  `wasm_memory_over_shared` — for the worker-messaging work to use); an old `SharedArrayBuffer` of a grown
   shared memory reports the new length (its length is the block's); a wait in
   a lone agent (no pool) times out at once instead of sleeping; without a
   pool, a wasm notify does not see JS `Atomics.waitAsync` waiters (those are

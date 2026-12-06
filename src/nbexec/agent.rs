@@ -221,12 +221,19 @@ impl Interp {
         if let Some(pool) = self.agent.pool.clone() {
             // Hand over the buffer's Shared Data Block, not the object: each agent
             // builds its own `SharedArrayBuffer` over the same bytes.
-            if let Some(block) = sab
-                .as_handle()
-                .map(Handle::from_raw)
-                .and_then(|h| self.shared_block_of_buffer(h))
-            {
-                pool.broadcast(&block);
+            // A shared `WebAssembly.Memory` travels as its block plus its
+            // maximum: each worker gets a Memory of its own over the bytes.
+            let h = sab.as_handle().map(Handle::from_raw);
+            if let Some((block, max)) = h.and_then(|h| self.wasm_shared_memory_parts(h)) {
+                pool.broadcast(&super::agent_pool::Broadcast {
+                    block,
+                    wasm_memory_max: Some(max),
+                });
+            } else if let Some(block) = h.and_then(|h| self.shared_block_of_buffer(h)) {
+                pool.broadcast(&super::agent_pool::Broadcast {
+                    block,
+                    wasm_memory_max: None,
+                });
             }
             // Give the workers a first slice immediately, so the usual
             // `waitUntil(…)` spin that follows has something to observe.
@@ -264,10 +271,13 @@ impl Interp {
     #[cfg(feature = "std")]
     pub(crate) fn agent_receive_block(
         &mut self,
-        block: alloc::sync::Arc<crate::cell::SharedBlock>,
+        msg: super::agent_pool::Broadcast,
     ) -> Result<(), ExecError> {
-        let buf = self.make_array_buffer_over_shared(block);
-        let arg = NanBox::handle(buf.to_raw());
+        let obj = match msg.wasm_memory_max {
+            Some(max) => self.wasm_memory_over_shared(msg.block, max),
+            None => self.make_array_buffer_over_shared(msg.block),
+        };
+        let arg = NanBox::handle(obj.to_raw());
         for (_, cb) in core::mem::take(&mut self.agent.broadcasts) {
             // As above: a worker's throw is not the main agent's to observe.
             match self.call(cb, &[arg]) {

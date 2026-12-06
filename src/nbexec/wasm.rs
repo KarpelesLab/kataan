@@ -1285,6 +1285,36 @@ impl Interp {
         buf
     }
 
+    /// The Shared Data Block and maximum page count of `h` when it is a
+    /// shared `WebAssembly.Memory` — what crosses to another agent (a
+    /// `$262.agent` broadcast, a structured clone) to rebuild it there.
+    pub(crate) fn wasm_shared_memory_parts(
+        &self,
+        h: Handle,
+    ) -> Option<(alloc::sync::Arc<crate::cell::SharedBlock>, u32)> {
+        let addr = self.realm.get_property(h, WASM_MEM_ADDR)?.as_number()? as u32;
+        if self.wasm.mem_objs.get(&addr) != Some(&h) {
+            return None;
+        }
+        let block = self.wasm.store.memory_shared_block(addr)?;
+        // A shared memory always declares a maximum.
+        let max = self.wasm.store.memory_max(addr)?;
+        Some((block, max))
+    }
+
+    /// A `WebAssembly.Memory` over an existing shared memory's Shared Data
+    /// Block (adopted from another agent, or a structured clone): wasm and
+    /// JS here and there see the same bytes, and growth anywhere is seen
+    /// everywhere.
+    pub(crate) fn wasm_memory_over_shared(
+        &mut self,
+        block: alloc::sync::Arc<crate::cell::SharedBlock>,
+        max: u32,
+    ) -> Handle {
+        let addr = self.wasm.store.alloc_shared_memory(block, Some(max));
+        self.wasm_memory_object(addr)
+    }
+
     /// The `WebAssembly.Memory` for memory `addr` (created on first export:
     /// the bytes move from the store into its `ArrayBuffer`; a shared
     /// memory's stay in its Shared Data Block, which a `SharedArrayBuffer`

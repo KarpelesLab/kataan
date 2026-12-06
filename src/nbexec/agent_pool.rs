@@ -53,6 +53,16 @@ use std::time::{Duration, Instant};
 /// A `SharedArrayBuffer`'s data block as it travels between agents.
 pub(crate) type Block = Arc<crate::cell::SharedBlock>;
 
+/// What a `$262.agent.broadcast` carries: the Shared Data Block, and — when
+/// the broadcast value was a shared `WebAssembly.Memory` rather than a
+/// `SharedArrayBuffer` — the memory's maximum page count, so the receiver
+/// re-materializes a `WebAssembly.Memory` over the same block.
+#[derive(Clone)]
+pub(crate) struct Broadcast {
+    pub(crate) block: Block,
+    pub(crate) wasm_memory_max: Option<u32>,
+}
+
 /// A JS millisecond count as a [`Duration`], clamped to a day.
 ///
 /// `Duration::from_secs_f64` *panics* past `u64::MAX` seconds, and a JS timeout
@@ -136,7 +146,7 @@ struct PoolState {
     /// Per-agent status, indexed by agent id (0 is the main agent).
     agents: Vec<Status>,
     /// Per-agent queue of broadcast blocks not yet picked up.
-    inbox: Vec<VecDeque<Block>>,
+    inbox: Vec<VecDeque<Broadcast>>,
     /// The shared FIFO report queue (`report` pushes, `getReport` pops).
     reports: VecDeque<String>,
     /// Every waiter list, flattened; order within a `(block, byte_index)` group
@@ -297,7 +307,7 @@ impl AgentPool {
     // --- broadcast ---
 
     /// `$262.agent.broadcast(sab)` — deliver `block` to every *worker* agent.
-    pub(crate) fn broadcast(&self, block: &Block) {
+    pub(crate) fn broadcast(&self, block: &Broadcast) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for (id, inbox) in s.inbox.iter_mut().enumerate() {
             if id != 0 {
@@ -309,7 +319,7 @@ impl AgentPool {
 
     /// A worker waits for its next broadcast, releasing the baton meanwhile.
     /// `None` means the pool is shutting down and the worker should exit.
-    pub(crate) fn recv_broadcast(&self, agent: usize) -> Option<Block> {
+    pub(crate) fn recv_broadcast(&self, agent: usize) -> Option<Broadcast> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // Shutdown wins over a queued broadcast: a teardown must not start new
         // work in an agent whose thread is being wound down.

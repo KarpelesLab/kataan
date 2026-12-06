@@ -213,6 +213,14 @@ impl Interp {
             self.sc_properties(h, arr, true, st)?;
             return Ok(c);
         }
+        // A shared `WebAssembly.Memory` is serializable (the JS API): the
+        // clone is a new Memory over the same Shared Data Block. An unshared
+        // one falls through to the `DataCloneError` below.
+        if let Some((block, max)) = self.wasm_shared_memory_parts(h) {
+            let c = NanBox::handle(self.wasm_memory_over_shared(block, max).to_raw());
+            st.memory.insert(raw, c);
+            return Ok(c);
+        }
         // An object with an internal slot the algorithm does not know (a
         // promise, generator, iterator, `arguments`, WeakRef, Intl object, …)
         // is not cloneable; only private fields and symbol keys may be stored
