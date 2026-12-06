@@ -61,7 +61,7 @@ module = []
 host = ["std"]
 # WHATWG `fetch` (+ `Headers`/`Request`/`Response`, ROADMAP.md §4.4) over the
 # pure-Rust `rsurl` HTTP(S) client on its `purecrypto` TLS backend.
-fetch = ["host", "dep:rsurl"]
+fetch = ["host", "dep:rsurl", "dep:compcol"]
 # `crypto.getRandomValues` / `randomUUID` / WebCrypto `crypto.subtle` over the
 # pure-Rust `purecrypto` crate.
 crypto = ["host", "dep:purecrypto"]
@@ -87,6 +87,9 @@ purecrypto = { version = "0.10.6", optional = true, default-features = false, fe
 # Pure-Rust HTTP/1.1 + HTTP/2 client (TLS over purecrypto) behind `fetch`. The
 # default features add SSH / BitTorrent / IDN stacks `fetch` does not use.
 rsurl = { version = "0.1.22", optional = true, default-features = false, features = ["purecrypto-tls"] }
+# Pure-Rust streaming codecs (already in the tree through `rsurl`): `fetch`'s
+# own HTTP/1.1 path for streamed uploads decodes `Content-Encoding` with it.
+compcol = { version = "0.7.6", optional = true, default-features = false, features = ["std", "gzip", "zlib", "deflate", "brotli"] }
 # Pure-Rust, no_std Unicode/Intl primitives (a pure-Rust ICU analog). `full`
 # selects supplementary planes so JS strings (full Unicode) are covered.
 # 0.5 gates each formatter behind its own feature (the 0.4 `full` no longer

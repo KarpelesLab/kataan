@@ -4,7 +4,7 @@
 // absent). Evaluates to a factory taking the host primitives from
 // src/host/fetch.rs. Written against the WHATWG Fetch / Streams / File API
 // specifications.
-(function (start, abortTransfer, dataUrl, utf8Encode, utf8Decode) {
+(function (start, abortTransfer, resumeTransfer, uploadChunk, dataUrl, utf8Encode, utf8Decode) {
   'use strict';
   var g = globalThis;
   var EMPTY = new Uint8Array(0);
@@ -802,7 +802,8 @@
     }
   }
   function cloneBody(st) {
-    var copy = { bytes: null, stream: null, used: false, nullBody: st.nullBody, headers: null };
+    var copy = { bytes: null, stream: null, used: false, nullBody: st.nullBody, headers: null,
+      streamed: st.streamed };
     if (st.nullBody) return copy;
     if (isUsed(st) || (st.stream && st.stream.locked)) {
       throw new TypeError('Body has already been consumed.');
@@ -918,15 +919,26 @@
         }
         enumOpt(init, 'duplex', 'half');
         if (ex.type && !headers.has('content-type')) headers.append('content-type', ex.type);
-        st = { bytes: ex.bytes, stream: ex.stream, used: false, nullBody: false };
+        st = { bytes: ex.bytes, stream: ex.stream, used: false, nullBody: false, streamed: !!ex.stream };
       } else if (srcBody && init.body === undefined) {
         var sst = BODY.get(input);
         if (isUsed(sst) || (sst.stream && sst.stream.locked)) {
           throw new TypeError('Cannot construct a Request with a Request object that has already been used.');
         }
-        st = { bytes: sst.bytes, stream: sst.stream, used: false, nullBody: false };
-        // The body moves to the new request; the input's is now used.
-        if (sst.stream) STREAM.get(sst.stream).disturbed = true;
+        // The body moves to the new request (a stream through a proxy that
+        // reads the input's); the input's is now used.
+        var moved = null;
+        if (sst.stream) {
+          var from = sst.stream.getReader();
+          moved = new RS({
+            pull: function (c) {
+              return from.read().then(function (x) { if (x.done) c.close(); else c.enqueue(x.value); });
+            },
+            cancel: function (why) { return from.cancel(why); }
+          }, { highWaterMark: 0 });
+          STREAM.get(sst.stream).disturbed = true;
+        }
+        st = { bytes: sst.bytes, stream: moved, used: false, nullBody: false, streamed: sst.streamed };
         sst.used = true;
       } else {
         st = { bytes: null, stream: null, used: false, nullBody: true };
@@ -1094,15 +1106,40 @@
       return Promise.reject(fetchFailed('unknown scheme'));
     }
     var st = BODY.get(request);
+    if (!st.nullBody && st.streamed) {
+      // A stream body is uploaded chunk by chunk as it is read, never buffered.
+      if (isUsed(st) || (st.stream && st.stream.locked)) {
+        return Promise.reject(new TypeError('Body is unusable: Body has already been read'));
+      }
+      var upload;
+      try { upload = getBody(st).getReader(); } catch (e) { return Promise.reject(e); }
+      return transfer(request, r, null, upload);
+    }
     var bodyP = st.nullBody ? Promise.resolve(null) : consumeBytes(request);
     return bodyP.then(function (body) {
-      return transfer(request, r, body);
+      return transfer(request, r, body, null);
     });
   }
 
-  function transfer(request, r, body) {
+  // The body stream of a network response: `pull` is called when the consumer
+  // wants more (and returns a promise settled once more data arrived), `cancel`
+  // when it gives up. Returns the stream and its controller.
+  function responseStream(pull, cancel) {
+    var controller;
+    var stream = new RS({
+      start: function (c) { controller = c; },
+      pull: pull,
+      cancel: cancel
+    }, { highWaterMark: 0 });
+    return { stream: stream, controller: controller };
+  }
+
+  function transfer(request, r, body, upload) {
     var signal = r.signal;
-    if (signal.aborted) return Promise.reject(signal.reason);
+    if (signal.aborted) {
+      if (upload) upload.cancel(signal.reason).catch(function () {});
+      return Promise.reject(signal.reason);
+    }
     var headers = HEADERS.get(BODY.get(request).headers).list.map(function (e) { return [e[0], e[1]]; });
     var method = r.method;
     var current = r.url;
@@ -1112,9 +1149,20 @@
     var finished = false;
     var response = null;
     var controller = null;
+    var pullWaiter = null;
     var resolveP, rejectP;
     var promise = new Promise(function (res, rej) { resolveP = res; rejectP = rej; });
 
+    function wake() {
+      if (pullWaiter) { var w = pullWaiter; pullWaiter = null; w(); }
+    }
+    function dropUpload(reason) {
+      if (upload) {
+        var u = upload;
+        upload = null;
+        u.cancel(reason).catch(function () {});
+      }
+    }
     function finish() {
       finished = true;
       signal.removeEventListener('abort', onAbort);
@@ -1123,8 +1171,10 @@
       if (finished) return;
       finish();
       abortTransfer(currentId);
+      dropUpload(err);
       if (!response) rejectP(err);
       else if (controller) { try { controller.error(err); } catch (e) { void e; } }
+      wake();
     }
     function onAbort() { fail(signal.reason); }
     signal.addEventListener('abort', onAbort);
@@ -1132,7 +1182,28 @@
     function issue() {
       var mine = ++hop;
       var headSeen = false;
-      currentId = start(method, stripFragment(current), headers, body,
+      var id = 0;
+      var onPull;
+      if (upload) {
+        var reader = upload;
+        onPull = function () {
+          if (mine !== hop || finished) return;
+          reader.read().then(function (res) {
+            if (mine !== hop || finished) return;
+            if (res.done) { uploadChunk(id, null); return; }
+            if (!(res.value instanceof Uint8Array)) {
+              fail(new TypeError('fetch failed', { cause: new TypeError('Received non-Uint8Array chunk') }));
+              return;
+            }
+            uploadChunk(id, res.value);
+          }, function (e) {
+            if (mine !== hop) return;
+            upload = null;
+            fail(new TypeError('fetch failed', { cause: e }));
+          });
+        };
+      }
+      id = currentId = start(method, stripFragment(current), headers, body,
         function onHead(status, statusText, list) {
           if (mine !== hop || finished || headSeen) return;
           headSeen = true;
@@ -1140,6 +1211,9 @@
           for (var i = 0; i < list.length; i++) if (list[i][0] === 'location') { loc = list[i][1]; break; }
           if (REDIRECT.indexOf(status) >= 0 && loc !== null && r.redirect !== 'manual') {
             if (r.redirect === 'error') return fail(fetchFailed('unexpected redirect'));
+            if (upload && status !== 303) {
+              return fail(fetchFailed('cannot follow a redirect with a streamed request body'));
+            }
             var next;
             try { next = new g.URL(loc, current); } catch (e) {
               return fail(fetchFailed('invalid redirect location ' + loc));
@@ -1152,6 +1226,7 @@
                 (status === 303 && method !== 'GET' && method !== 'HEAD')) {
               method = 'GET';
               body = null;
+              upload = null;
               headers = headers.filter(function (e) { return BODY_HEADERS.indexOf(e[0]) < 0; });
             }
             if (new g.URL(current).origin !== next.origin) {
@@ -1162,17 +1237,28 @@
             issue();
             return;
           }
+          upload = null;
           var hasBody = method !== 'HEAD' && NULL_BODY.indexOf(status) < 0;
-          var stream = hasBody ? new RS({
-            start: function (c) { controller = c; },
-            cancel: function () { if (!finished) { finish(); abortTransfer(currentId); } }
-          }) : null;
+          var stream = null;
+          if (hasBody) {
+            var made = responseStream(function () {
+              if (finished) return;
+              resumeTransfer(currentId);
+              return new Promise(function (res) { pullWaiter = res; });
+            }, function () {
+              if (!finished) { finish(); abortTransfer(currentId); }
+              wake();
+            });
+            stream = made.stream;
+            controller = made.controller;
+          }
           response = networkResponse(status, statusText, list, stream, stripFragment(current), hops > 0);
           resolveP(response);
         },
         function onChunk(bytes) {
           if (mine !== hop || finished || !controller) return;
           try { controller.enqueue(bytes); } catch (e) { void e; }
+          wake();
         },
         function onDone(err) {
           if (mine !== hop || finished) return;
@@ -1180,7 +1266,9 @@
           finish();
           if (!response) rejectP(fetchFailed('no response'));
           else if (controller) { try { controller.close(); } catch (e) { void e; } }
-        });
+          wake();
+        },
+        onPull);
     }
     issue();
     return promise;

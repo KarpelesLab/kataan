@@ -5,9 +5,11 @@
 //! captured `console.log` output.
 #![cfg(feature = "fetch")]
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -29,6 +31,38 @@ fn base() -> &'static str {
         });
         format!("http://127.0.0.1:{port}")
     })
+}
+
+/// Upload keys whose first body chunk the server has received.
+fn flags() -> &'static Mutex<HashSet<String>> {
+    static FLAGS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    FLAGS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Size of the `/big` body, and how many of its bytes the server has written.
+const BIG: usize = 24 << 20;
+static BIG_WRITTEN: AtomicUsize = AtomicUsize::new(0);
+
+/// `text` gzip-compressed (with `compcol`, already a `fetch` dependency).
+fn gzip(text: &[u8]) -> Vec<u8> {
+    use compcol::Encoder;
+    let mut enc = compcol::gzip::Encoder::new();
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut input = text;
+    while !input.is_empty() {
+        let (p, _) = enc.encode(input, &mut buf).unwrap();
+        out.extend_from_slice(&buf[..p.written]);
+        input = &input[p.consumed..];
+    }
+    loop {
+        let (p, s) = enc.finish(&mut buf).unwrap();
+        out.extend_from_slice(&buf[..p.written]);
+        if s == compcol::Status::StreamEnd {
+            break;
+        }
+    }
+    out
 }
 
 struct Req {
@@ -57,13 +91,43 @@ fn read_request(conn: &TcpStream) -> std::io::Result<Req> {
             headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
         }
     }
-    let len = headers
+    let chunked = headers
         .iter()
-        .find(|(k, _)| k == "content-length")
-        .and_then(|(_, v)| v.parse().ok())
-        .unwrap_or(0);
-    let mut body = vec![0; len];
-    r.read_exact(&mut body)?;
+        .any(|(k, v)| k == "transfer-encoding" && v.eq_ignore_ascii_case("chunked"));
+    let mut body = Vec::new();
+    if chunked {
+        // De-chunk; `/upload-signal?k=K` records K once the first chunk is in.
+        let mut first = true;
+        loop {
+            let mut size = String::new();
+            r.read_line(&mut size)?;
+            let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+            if n == 0 {
+                let mut end = String::new();
+                r.read_line(&mut end)?;
+                break;
+            }
+            let mut chunk = vec![0; n];
+            r.read_exact(&mut chunk)?;
+            let mut crlf = [0u8; 2];
+            r.read_exact(&mut crlf)?;
+            body.extend_from_slice(&chunk);
+            if first {
+                first = false;
+                if let Some(k) = path.strip_prefix("/upload-signal?k=") {
+                    flags().lock().unwrap().insert(k.to_string());
+                }
+            }
+        }
+    } else {
+        let len = headers
+            .iter()
+            .find(|(k, _)| k == "content-length")
+            .and_then(|(_, v)| v.parse().ok())
+            .unwrap_or(0);
+        body = vec![0; len];
+        r.read_exact(&mut body)?;
+    }
     Ok(Req {
         method,
         path,
@@ -118,7 +182,49 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
             &[("Content-Type", "application/json")],
             br#"{"a":1,"b":[true,null]}"#,
         ),
-        "/echo" => {
+        "/flag" => {
+            let k = _query.strip_prefix("k=").unwrap_or("");
+            let seen = flags().lock().unwrap().contains(k);
+            respond(&mut conn, "200 OK", &[], if seen { b"yes" } else { b"no" })
+        }
+        "/big-progress" => {
+            let n = BIG_WRITTEN.load(Ordering::SeqCst).to_string();
+            respond(&mut conn, "200 OK", &[], n.as_bytes())
+        }
+        // A large body (byte i = i % 251), counting what the socket accepted.
+        "/big" => {
+            BIG_WRITTEN.store(0, Ordering::SeqCst);
+            conn.write_all(
+                format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {BIG}\r\n\r\n")
+                    .as_bytes(),
+            )?;
+            let piece = 64 * 1024;
+            let mut off = 0;
+            while off < BIG {
+                let chunk: Vec<u8> = (off..off + piece).map(|i| (i % 251) as u8).collect();
+                conn.write_all(&chunk)?;
+                off += piece;
+                BIG_WRITTEN.store(off, Ordering::SeqCst);
+            }
+            conn.flush()
+        }
+        // A gzip-encoded, chunked response.
+        "/gz" => {
+            let mut text = format!("{} ", req.body.len()).into_bytes();
+            text.extend_from_slice(&b"compressed hello ".repeat(100));
+            let z = gzip(&text);
+            conn.write_all(
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )?;
+            for part in z.chunks(100) {
+                conn.write_all(format!("{:x}\r\n", part.len()).as_bytes())?;
+                conn.write_all(part)?;
+                conn.write_all(b"\r\n")?;
+            }
+            conn.write_all(b"0\r\n\r\n")?;
+            conn.flush()
+        }
+        "/echo" | "/upload-signal" => {
             let hs: Vec<String> = req
                 .headers
                 .iter()
@@ -519,5 +625,151 @@ fn readable_stream_and_blob_basics() {
         console.log(file.name, file.lastModified, file.size, file instanceof Blob, Object.prototype.toString.call(file));
         "#,
         "0,1,2 false\nx,y x,y\n1,2\n6 2 lo true\nn.txt 5 3 true [object File]\n",
+    );
+}
+
+#[test]
+fn download_backpressure_pauses_the_socket() {
+    let out = run(r#"
+        const r = await fetch(BASE + '/big');
+        const reader = r.body.getReader();
+        const first = await reader.read();
+        let total = first.value.length, ok = first.value[0] === 0;
+        await new Promise(res => setTimeout(res, 300));
+        const a = Number(await (await fetch(BASE + '/big-progress')).text());
+        await new Promise(res => setTimeout(res, 200));
+        const b = Number(await (await fetch(BASE + '/big-progress')).text());
+        console.log('paused', a, b);
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value[0] !== total % 251 || value[value.length - 1] !== (total + value.length - 1) % 251) ok = false;
+          total += value.length;
+        }
+        console.log('total', total, ok);
+        "#);
+    let mut lines = out.lines();
+    let paused: Vec<usize> = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .skip(1)
+        .map(|n| n.parse().unwrap())
+        .collect();
+    // The server stalls (socket buffers + the 64 KiB window), well short of
+    // the whole body, and makes no progress while the consumer waits.
+    assert!(paused[0] < BIG / 2, "server wrote {} of {BIG}", paused[0]);
+    assert_eq!(paused[0], paused[1], "no progress while paused");
+    assert_eq!(lines.next().unwrap(), format!("total {BIG} true"));
+}
+
+#[test]
+fn unread_body_does_not_keep_the_loop_alive() {
+    check(
+        r#"
+        const r = await fetch(BASE + '/big');
+        console.log(r.status, r.bodyUsed);
+        "#,
+        "200 false\n",
+    );
+}
+
+#[test]
+fn streamed_upload_is_chunked() {
+    check(
+        r#"
+        const te = new TextEncoder();
+        const parts = ['alpha,', 'beta,', '', 'gamma'];
+        let i = 0;
+        const rs = new ReadableStream({
+          pull(c) { if (i < parts.length) c.enqueue(te.encode(parts[i++])); else c.close(); },
+        });
+        const r = await fetch(BASE + '/echo', {
+          method: 'POST', body: rs, duplex: 'half', headers: { 'content-type': 'text/x' },
+        });
+        const e = await r.json();
+        const h = Object.fromEntries(e.headers);
+        console.log(e.method, e.body, h['transfer-encoding'], h['content-length'], h['content-type'], rs.locked);
+        const req = new Request(BASE + '/echo', {
+          method: 'PUT', duplex: 'half',
+          body: ReadableStream.from([te.encode('x'), te.encode('y')]),
+        });
+        const e2 = await (await fetch(req)).json();
+        console.log(e2.method, e2.body, req.bodyUsed);
+        const gz = await fetch(BASE + '/gz', { method: 'POST', duplex: 'half', body: ReadableStream.from([te.encode('12345')]) });
+        const text = await gz.text();
+        console.log(gz.headers.get('content-encoding'), text.length, text.slice(0, 24));
+        const plain = await (await fetch(BASE + '/gz', { method: 'POST', body: '1234' })).text();
+        console.log(plain.length, plain.slice(0, 5));
+        "#,
+        "POST alpha,beta,gamma chunked undefined text/x true\nPUT xy true\n\
+         gzip 1702 5 compressed hello compr\n1702 4 com\n",
+    );
+}
+
+#[test]
+fn streamed_upload_reaches_the_server_before_the_body_ends() {
+    check(
+        r#"
+        const te = new TextEncoder();
+        const K = 'k' + Math.random().toString(36).slice(2);
+        let step = 0;
+        const rs = new ReadableStream({
+          async pull(c) {
+            if (step === 0) { step++; c.enqueue(te.encode('first')); return; }
+            if (step === 1) {
+              step++;
+              let seen = false;
+              for (let n = 0; n < 200 && !seen; n++) {
+                seen = (await (await fetch(BASE + '/flag?k=' + K)).text()) === 'yes';
+                if (!seen) await new Promise(res => setTimeout(res, 10));
+              }
+              console.log('server had the first chunk before the last was produced:', seen);
+              c.enqueue(te.encode('-last'));
+              return;
+            }
+            c.close();
+          },
+        }, { highWaterMark: 0 });
+        const r = await fetch(BASE + '/upload-signal?k=' + K, { method: 'POST', body: rs, duplex: 'half' });
+        console.log((await r.json()).body);
+        "#,
+        "server had the first chunk before the last was produced: true\nfirst-last\n",
+    );
+}
+
+#[test]
+fn streamed_upload_errors_abort_and_redirects() {
+    check(
+        r#"
+        const te = new TextEncoder();
+        const boom = new ReadableStream({
+          start(c) { c.enqueue(te.encode('x')); },
+          pull(c) { c.error(new Error('boom')); },
+        });
+        try { await fetch(BASE + '/echo', { method: 'POST', body: boom, duplex: 'half' }); }
+        catch (e) { console.log(e.name, e.message, e.cause.message); }
+        const bad = new ReadableStream({ start(c) { c.enqueue('not bytes'); c.close(); } });
+        try { await fetch(BASE + '/echo', { method: 'POST', body: bad, duplex: 'half' }); }
+        catch (e) { console.log(e.name, e.cause.message); }
+        const ac = new AbortController();
+        let cancelled = null;
+        const endless = new ReadableStream({
+          start(c) { c.enqueue(te.encode('x')); },
+          pull() { return new Promise(() => {}); },
+          cancel(reason) { cancelled = reason && reason.name; },
+        });
+        setTimeout(() => ac.abort(), 50);
+        try { await fetch(BASE + '/echo', { method: 'POST', body: endless, duplex: 'half', signal: ac.signal }); }
+        catch (e) { console.log('abort', e.name, cancelled); }
+        try {
+          await fetch(BASE + '/r307', { method: 'POST', duplex: 'half', body: ReadableStream.from([te.encode('a')]) });
+        } catch (e) { console.log(e.message, e.cause.message); }
+        const r = await fetch(BASE + '/r303', { method: 'POST', duplex: 'half', body: ReadableStream.from([te.encode('a')]) });
+        const e = await r.json();
+        console.log(r.redirected, e.method, JSON.stringify(e.body));
+        "#,
+        "TypeError fetch failed boom\nTypeError Received non-Uint8Array chunk\nabort AbortError AbortError\n\
+         fetch failed cannot follow a redirect with a streamed request body\ntrue GET \"\"\n",
     );
 }
