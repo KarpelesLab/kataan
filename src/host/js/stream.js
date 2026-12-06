@@ -647,6 +647,9 @@ function finishMaybe(stream, state) {
     }
     stream.emit("prefinish");
   }
+  // (A pending `_final` finishes the stream from its callback: a later
+  // write callback must not make it finish before then.)
+  if (state.pendingcb > 0) return;
   tick(finish, stream);
 }
 
