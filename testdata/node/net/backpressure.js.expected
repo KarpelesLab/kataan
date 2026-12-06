@@ -1,0 +1,4 @@
+client: paused, nothing delivered meanwhile true isPaused true
+client: received 8388608 intact true
+server: wrote 8388608 write() returned false true drains true
+done

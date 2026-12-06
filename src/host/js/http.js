@@ -810,15 +810,18 @@ function serveConnection(server, socket) {
   var conn = { socket: socket, queue: [], reading: false, req: null, requests: 0, upgraded: false };
   server._httpConns.add(conn);
   var parser = new Parser("request");
-  if (server.timeout) {
-    socket.setTimeout(server.timeout, function () {
-      if (!server.emit("timeout", socket)) socket.destroy();
-    });
-  }
+  // One idle timer per connection: between requests it is the keep-alive
+  // timeout, during one the server's `timeout`.
+  var idleMode = true;
+  socket.on("timeout", function () {
+    if (idleMode || !server.emit("timeout", socket)) socket.destroy();
+  });
   var idle = function () {
-    if (server.keepAliveTimeout > 0) socket.setTimeout(server.keepAliveTimeout, function () { socket.destroy(); });
+    idleMode = true;
+    socket.setTimeout(server.keepAliveTimeout > 0 ? server.keepAliveTimeout : 0);
   };
   var busy = function () {
+    idleMode = false;
     socket.setTimeout(server.timeout || 0);
   };
   parser.onHead = function (info) {
@@ -1180,6 +1183,12 @@ function ClientRequest(input, options, cb) {
     this.setHeader("Authorization", "Basic " + Buf.from(String(options.auth)).toString("base64"));
   }
   if (typeof cb === "function") this.once("response", cb);
+  // (With `Expect: 100-continue` the head goes at once: the body waits
+  // for the server's go-ahead.)
+  if (this.hasHeader("expect")) {
+    this._implicitHeader();
+    this._send("", "latin1");
+  }
   var self = this;
   if (options.signal) {
     var signal = options.signal;

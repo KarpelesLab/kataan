@@ -1019,8 +1019,10 @@ fn writer(mut s: TcpStream, tls: Option<&Tls>, rx: &Receiver<WMsg>, shared: &Sha
             WMsg::Shutdown => {
                 let r = wire(&mut s, tls, None, true);
                 if r.is_ok() {
-                    let _ = s.shutdown(Shutdown::Write);
+                    // (Reported before the peer can see the end, so it
+                    // precedes anything the peer sends in reply.)
                     ev.send(Box::new(Ev::Finish));
+                    let _ = s.shutdown(Shutdown::Write);
                     return;
                 }
                 r

@@ -1,0 +1,29 @@
+STATUS_CODES OK Not Found I'm a Teapot
+METHODS 35 true ACL
+GET 200 OK 1.1 text/plain [ 'a=1', 'b=2' ] 115 keep-alive timeout=5
+  {"method":"GET","url":"/echo","v":"1.1","body":"","te":null,"cl":null,"custom":"yes","host":"string","trailers":{}}
+ raw header names Content-Type,Set-Cookie,Set-Cookie,Date,Connection,Keep-Alive,Content-Length
+POST with length {"method":"POST","url":"/echo","v":"1.1","body":"a body","te":null,"cl":"6","custom":null,"host":"string","trailers":{}}
+PUT chunked {"method":"PUT","url":"/echo","v":"1.1","body":"abc","te":"chunked","cl":null,"custom":null,"host":"string","trailers":{}}
+chunked response chunked chunked "one,two,three"
+204 204 Nothing "" undefined undefined
+HEAD 200 5 ""
+404 404 Nope missing /nowhere
+keep-alive reused true,true,true sockets 1
+agent false close
+http.get(url) /echo?q=1
+continue event
+after continue sent after 100
+"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nDate: <date>\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\nhelloHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nDate: <date>\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nContent-Length: 142\r\n\r\n{\"method\":\"POST\",\"url\":\"/echo\",\"v\":\"1.1\",\"body\":\"abcde\",\"te\":\"chunked\",\"cl\":null,\"custom\":\"a, b\",\"host\":\"string\",\"trailers\":{\"x-trailer\":\"t\"}}HTTP/1.1 204 Nothing\r\nDate: <date>\r\nConnection: close\r\n\r\n"
+"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nDate: <date>\r\nConnection: close\r\n\r\n{\"method\":\"GET\",\"url\":\"/echo\",\"v\":\"1.0\",\"body\":\"\",\"te\":null,\"cl\":null,\"custom\":null,\"host\":\"undefined\",\"trailers\":{}}"
+"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
+headers sent: ERR_HTTP_HEADERS_SENT: Cannot set headers after they are sent to the client
+TypeError ERR_INVALID_HTTP_TOKEN Header name must be a valid HTTP token ["Bad Name"]
+TypeError ERR_INVALID_HTTP_TOKEN Method must be a valid HTTP token ["G E T"]
+RangeError ERR_HTTP_INVALID_STATUS_CODE Invalid status code: 1000
+big response 4194304 paused once true
+client upgrade 101 echo
+upgraded stream "hello;echo:ping"
+request error ECONNREFUSED connect
+request close
+server closed promptly true

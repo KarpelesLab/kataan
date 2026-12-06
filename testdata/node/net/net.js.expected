@@ -1,0 +1,27 @@
+isIP 4,6,6,6,0,0,0,0,0
+isIPv4 true false isIPv6 true false
+listening 127.0.0.1 IPv4 number true
+connecting true opening true
+client: connect 127.0.0.1 true open false
+client: write returned true bytesWritten 11
+client: ready
+client: end callback (finished) true
+client: end "reply:HELLO WORLD" bytesRead 17
+client: close false true closed
+server: connection 127.0.0.1 true IPv4
+server: local 127.0.0.1 true
+server: end, got "hello world"
+server: close false
+server closed false null
+half-open reply "late reply"
+client: timeout fired 30 false
+connect error ECONNREFUSED connect 127.0.0.1 true true true
+refused socket close true
+listen error EADDRINUSE listen 127.0.0.1 true true
+close when not listening ERR_SERVER_NOT_RUNNING Server is not running.
+RangeError ERR_SOCKET_BAD_PORT Port should be >= 0 and < 65536. Received type number (-1).
+RangeError ERR_SOCKET_BAD_PORT options.port should be >= 0 and < 65536. Received type number (70000).
+write after end callback ERR_STREAM_WRITE_AFTER_END
+write after end error ERR_STREAM_WRITE_AFTER_END
+50 concurrent echo connections ok 50 open now 0
+done
