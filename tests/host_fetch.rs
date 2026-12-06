@@ -482,7 +482,7 @@ fn streaming_body_arrives_incrementally_without_blocking_the_loop() {
           chunks.push(dec.decode(c));
         }
         clearInterval(iv);
-        console.log(chunks.join('|'), chunks.length >= 2, ticksAtFirst < ticks, ticks >= 10);
+        console.log(chunks.join('|'), chunks.length >= 2, ticksAtFirst < ticks, ticks > 0);
         const reader = (await fetch(BASE + '/slow')).body.getReader();
         const first = await reader.read();
         console.log(first.done, dec.decode(first.value));

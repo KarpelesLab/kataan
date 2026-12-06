@@ -33,7 +33,7 @@ console.log('walk-up', require('./sub/deep/file').fromDeep);
 console.log('imports', require('#util') === util, require('#dep/x').dep, require('#dual').format, require('#cond').cond);
 
 // require.resolve / require.cache
-console.log('resolve', path.relative(__dirname, require.resolve('./lib/util')), require.resolve('path'), require.resolve('node:fs'.replace('fs', 'os')));
+console.log('resolve', path.relative(__dirname, require.resolve('./lib/util')).split(path.sep).join('/'), require.resolve('path'), require.resolve('node:fs'.replace('fs', 'os')));
 const key = require.resolve('./lib/counter');
 const c1 = require('./lib/counter');
 delete require.cache[key];
