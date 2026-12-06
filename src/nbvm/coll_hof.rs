@@ -34,11 +34,9 @@ pub(super) fn for_each(
     args: &[NanBox],
 ) -> Option<Result<NanBox, VmError>> {
     // (The built-in's activation, for stack traces: `at Map.forEach`.)
-    let frame = ctx.realm.push_native_frame(
-        super::stack_trace::NativeName::ForEach.code(),
-        recv,
-        false,
-    );
+    let frame =
+        ctx.realm
+            .push_native_frame(super::stack_trace::NativeName::ForEach.code(), recv, false);
     let r = for_each_unframed(ctx, funcs, regs, recv, h, set, args);
     ctx.realm.pop_native_frame(frame);
     r

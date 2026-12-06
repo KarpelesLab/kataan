@@ -157,11 +157,9 @@ pub(super) fn try_lean(
     recv_h: Handle,
     args: &[Reg],
 ) -> Option<Result<NanBox, VmError>> {
-    let frame = ctx.realm.push_native_frame(
-        super::stack_trace::NativeName::Replace.code(),
-        recv,
-        false,
-    );
+    let frame =
+        ctx.realm
+            .push_native_frame(super::stack_trace::NativeName::Replace.code(), recv, false);
     let r = try_lean_unframed(ctx, funcs, regs, recv, recv_h, args);
     ctx.realm.pop_native_frame(frame);
     r

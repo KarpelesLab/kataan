@@ -4556,9 +4556,9 @@ fn vm_agen_enqueue_at(
             1 => stack_trace::NativeName::GenThrow,
             _ => stack_trace::NativeName::GenReturn,
         };
-        let native = ctx
-            .realm
-            .push_native_frame(name.code(), NanBox::handle(st.state.to_raw()), false);
+        let native =
+            ctx.realm
+                .push_native_frame(name.code(), NanBox::handle(st.state.to_raw()), false);
         let r = agen_drain(ctx, funcs, generator, st.state);
         ctx.realm.pop_native_frame(native);
         ctx.frame_shadow.truncate(mark);
@@ -16962,11 +16962,42 @@ fn expr_pos(e: &Expr) -> Option<u32> {
     fn reserved(n: &str) -> bool {
         matches!(
             n,
-            "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger"
-                | "default" | "delete" | "do" | "else" | "enum" | "export" | "extends"
-                | "false" | "finally" | "for" | "function" | "if" | "import" | "in"
-                | "instanceof" | "new" | "null" | "return" | "super" | "switch" | "this"
-                | "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with"
+            "break"
+                | "case"
+                | "catch"
+                | "class"
+                | "const"
+                | "continue"
+                | "debugger"
+                | "default"
+                | "delete"
+                | "do"
+                | "else"
+                | "enum"
+                | "export"
+                | "extends"
+                | "false"
+                | "finally"
+                | "for"
+                | "function"
+                | "if"
+                | "import"
+                | "in"
+                | "instanceof"
+                | "new"
+                | "null"
+                | "return"
+                | "super"
+                | "switch"
+                | "this"
+                | "throw"
+                | "true"
+                | "try"
+                | "typeof"
+                | "var"
+                | "void"
+                | "while"
+                | "with"
         )
     }
     match e {

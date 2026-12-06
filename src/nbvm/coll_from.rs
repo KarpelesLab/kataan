@@ -59,9 +59,7 @@ pub(super) fn new_set_from_gen(
     args: &[NanBox],
 ) -> Option<Result<NanBox, VmError>> {
     // (The constructor's activation, for stack traces: `at new Set`.)
-    let frame = ctx
-        .realm
-        .push_native_frame(ctor, NanBox::undefined(), true);
+    let frame = ctx.realm.push_native_frame(ctor, NanBox::undefined(), true);
     let r = new_set_from_gen_unframed(ctx, funcs, regs, ctor, args);
     ctx.realm.pop_native_frame(frame);
     r

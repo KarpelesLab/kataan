@@ -37,11 +37,11 @@
 //! protocol as a JS-to-JS call), so a collection inside a callback sees every
 //! value the loop still holds.
 
+use super::stack_trace::NativeName;
 use super::{
     Ctx, FnProto, HostError, Realm, VmError, call_closure, host_get, host_get_str, vm_error,
     with_host,
 };
-use super::stack_trace::NativeName;
 use crate::heap::Handle;
 use crate::nanbox::NanBox;
 use crate::nbexec::{N_ARRAY_PROTO_FN, N_BASE_ARRAY, N_TYPED_ARRAY_SPECIES};

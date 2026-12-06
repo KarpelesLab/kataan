@@ -632,19 +632,16 @@ fn native_type_name(realm: &Realm, this: NanBox, tag_key: Option<&str>) -> Strin
         return String::from("Function");
     }
     // (A generator, or its frame cell.)
-    if let Some(f) = realm
-        .vm_frame(h)
-        .or_else(|| {
-            realm
-                .get_property(h, super::VM_GEN)
-                .or_else(|| realm.get_property(h, super::VM_AGEN))
-                .and_then(|v| v.as_handle())
-                .and_then(|c| realm.vm_frame(Handle::from_raw(c)))
-        })
-        && let Some(name) = realm
-            .vm_fn_name(f.func)
-            .and_then(|n| realm.string_value(n))
-            .filter(|s| !s.is_empty())
+    if let Some(f) = realm.vm_frame(h).or_else(|| {
+        realm
+            .get_property(h, super::VM_GEN)
+            .or_else(|| realm.get_property(h, super::VM_AGEN))
+            .and_then(|v| v.as_handle())
+            .and_then(|c| realm.vm_frame(Handle::from_raw(c)))
+    }) && let Some(name) = realm
+        .vm_fn_name(f.func)
+        .and_then(|n| realm.string_value(n))
+        .filter(|s| !s.is_empty())
     {
         return name;
     }

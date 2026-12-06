@@ -2099,7 +2099,9 @@ impl Interp {
         // A built-in constructor called while VM code runs: an activation in
         // stack traces (`at new Promise (<anonymous>)`).
         if !self.realm.vm_frames.is_empty() && self.builtin_has_frame(callee) {
-            let mark = self.realm.push_native_frame(callee, NanBox::undefined(), true);
+            let mark = self
+                .realm
+                .push_native_frame(callee, NanBox::undefined(), true);
             let r = self.construct_serial_framed(callee, args);
             self.realm.pop_native_frame(mark);
             return r;

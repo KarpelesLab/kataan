@@ -404,7 +404,11 @@ impl Interp {
             col,
             NanBox::number(f64::from(flags)),
             // (A built-in's receiver may be an engine-internal cell.)
-            if f.is_native { NanBox::undefined() } else { f.this },
+            if f.is_native {
+                NanBox::undefined()
+            } else {
+                f.this
+            },
             s(self, Some(&text)),
             f.promise_index
                 .map_or(NanBox::null(), |i| NanBox::number(f64::from(i))),
