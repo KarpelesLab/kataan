@@ -1,0 +1,49 @@
+randomBytes true 32
+randomBytes 0 0
+randomBytes differ true
+randomBytes -1 throws RangeError ERR_OUT_OF_RANGE The value of "size" is out of range. It must be >= 0 && <= 2147483647. Received -1
+randomBytes str throws TypeError ERR_INVALID_ARG_TYPE The "size" argument must be of type number. Received type string ('1')
+randomBytes 1.5 1
+randomBytes huge throws RangeError ERR_OUT_OF_RANGE The value of "size" is out of range. It must be >= 0 && <= 2147483647. Received 2147483648
+pseudo entropy 256
+randomFillSync true 00000000 00000000 true
+randomFillSync typed 0 0 true
+randomFillSync arraybuffer 8
+randomFillSync dataview 8
+randomFillSync overflow throws RangeError ERR_OUT_OF_RANGE The value of "size + offset" is out of range. It must be <= 4. Received 6
+randomFillSync bad offset throws RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 && <= 4. Received 5
+randomFillSync bad buf throws TypeError ERR_INVALID_ARG_TYPE The "buf" argument must be an instance of ArrayBuffer or ArrayBufferView. Received type string ('abc')
+randomInt range 3,4,5,6
+randomInt max only true
+randomInt negative true
+randomInt bad range throws RangeError ERR_OUT_OF_RANGE The value of "max" is out of range. It must be greater than the value of "min" (10). Received 5
+randomInt equal throws RangeError ERR_OUT_OF_RANGE The value of "max" is out of range. It must be greater than the value of "min" (5). Received 5
+randomInt float throws TypeError ERR_INVALID_ARG_TYPE The "max" argument must be a safe integer. Received type number (1.5)
+randomInt too wide throws RangeError ERR_OUT_OF_RANGE The value of "max" is out of range. It must be <= 281474976710655. Received 281_474_976_710_657
+randomInt min max wide throws RangeError ERR_OUT_OF_RANGE The value of "max - min" is out of range. It must be <= 281474976710655. Received 281_474_976_710_657
+randomUUID true
+randomUUID options 36
+randomUUID bad throws TypeError ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received type number (5)
+getRandomValues true
+getRandomValues float throws TypeMismatchError 17 The data argument must be an integer-type TypedArray
+getRandomValues big QuotaExceededError
+timingSafeEqual true false true true
+timingSafeEqual length throws RangeError ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH Input buffers must have the same byte length
+timingSafeEqual type throws TypeError ERR_INVALID_ARG_TYPE The "buf1" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.
+same module true
+webcrypto true
+subtle true
+keys true
+constants [1,4,-2,2,772,false]
+createDiffieHellmanGroup alias true
+getFips 0
+setFips false undefined
+setEngine throws Error ERR_CRYPTO_ENGINE_UNKNOWN Engine "foo" was not found
+secureHeapUsed {"total":0,"used":0,"utilization":0,"min":0}
+Hash instances [true,true,true]
+KeyObject classes [true,"PublicKeyObject","PrivateKeyObject","SecretKeyObject","[object KeyObject]"]
+async start
+async end
+randomBytes cb null 8
+randomFill cb null true 0
+randomInt cb undefined true

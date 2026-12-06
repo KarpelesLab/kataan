@@ -141,7 +141,7 @@ fn job(
         }
         let u = cx.undefined();
         let args = match v {
-            Ok(v) => [u, v],
+            Ok(v) => [cx.null(), v],
             Err(e) => [e, u],
         };
         cx.call(cb, u, &args)?;
@@ -159,7 +159,7 @@ fn job(
                     cx.release_persistent(cbh);
                     let u = cx.undefined();
                     let args = match r.map(|f| f(cx)) {
-                        Ok(Ok(v)) => [u, v],
+                        Ok(Ok(v)) => [cx.null(), v],
                         Ok(Err(e)) => [e, u],
                         Err(e) => [e.throw(cx), u],
                     };

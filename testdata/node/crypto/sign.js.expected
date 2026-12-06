@@ -1,0 +1,101 @@
+rsa pkcs1 sha1 7d022837828b3b8c3f90e718578e2dc128ae860b5b5fc0d4b21f9bcde06d57ac
+rsa pkcs1 sha224 ae5fc03d3518691564392c13f1eff236d2eb5f74c6c4e0e924b2da4c6603b3a5
+rsa pkcs1 sha256 3d914550f8bebc6749a67e68232b2819fed64a4697923039ee7b392cb00f9696
+rsa pkcs1 sha384 f25560c37150d4cbd2be88b9110f372b82f0353c6b0ba12f94cf90c1f28c6d28
+rsa pkcs1 sha512 a8c73c73854ea5d48d5624ceff50c89b34860688bf915362a78f7028f5fe2c45
+rsa pkcs1 sha512-256 d3f6f0e0ad15d8e7bc1e29775c7d517c989bff9e305a922c6b1221754d71344b
+rsa pkcs1 sha3-256 111a61ebc9a5266cc1b5838ab05dd2c9883de8d0cab5ee61cb05886f90c6d584
+rsa pkcs1 md5 db3ec881899895d5e75dc44f7dc125c5eec73ae3a51939a4f3f0cb8dc8f63431
+rsa pkcs1 ripemd160 6dee20f3dea143c13d973067b7b56a45035f7fd6b1bbbabdd03059d5752f876d
+rsa default digest true
+rsa verify true
+rsa verify other false
+rsa verify wrong hash false
+rsa verify with private true
+rsa verify pem string true
+rsa verify short sig false
+rsa sign hex cjUQLEVFN2XfWb1NU5Dz/u1G
+pss node sig true
+pss node sig auto salt true
+pss node sig wrong salt false
+pss node sig max true
+pss node sig as pkcs1 false
+pss roundtrip salt undefined 256,true,false
+pss roundtrip salt -1 256,true,false
+pss roundtrip salt -2 256,true,false
+pss roundtrip salt 0 256,true,false
+pss roundtrip salt 17 256,true,false
+pss salt too big throws Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+pss createSign true
+pss key node sig true
+pss key roundtrip true
+pss key wrong digest throws Error ERR_OSSL_DIGEST_NOT_ALLOWED error:1C8000AE:Provider routines::digest not allowed
+pss key salt below min throws Error ERR_OSSL_PSS_SALTLEN_TOO_SMALL error:1C8000AC:Provider routines::pss saltlen too small
+pss plain key true
+ecdsa node der true
+ecdsa node der other false
+ecdsa node p1363 true
+ecdsa p1363 as der false
+ecdsa node p384 true
+ecdsa node secp256k1 true
+ecdsa roundtrip p256 sha1 true,64,true,true,false
+ecdsa roundtrip p256 sha256 true,64,true,true,false
+ecdsa roundtrip p256 sha512 true,64,true,true,false
+ecdsa roundtrip p256 sha3-256 true,64,true,true,false
+ecdsa roundtrip p384 sha1 true,96,true,true,false
+ecdsa roundtrip p384 sha256 true,96,true,true,false
+ecdsa roundtrip p384 sha512 true,96,true,true,false
+ecdsa roundtrip p384 sha3-256 true,96,true,true,false
+ecdsa roundtrip k1 sha1 true,64,true,true,false
+ecdsa roundtrip k1 sha256 true,64,true,true,false
+ecdsa roundtrip k1 sha512 true,64,true,true,false
+ecdsa roundtrip k1 sha3-256 true,64,true,true,false
+ecdsa default digest true
+ecdsa bad encoding throws TypeError ERR_INVALID_ARG_VALUE The property 'options.dsaEncoding' is invalid. Received 'nope'
+ecdsa garbage sig false
+ed25519 sig buf:4ce328852aa88520fc859cfeaba1e6f873daf7f9f4918dc5653c0a1721eb059dab3874faf7ec6ceb8be27183049317c6eb667e41a101e2209c5f22530f568d0e
+ed25519 verify true
+ed25519 verify other false
+ed25519 digest throws Error ERR_OSSL_INVALID_DIGEST error:1C80007A:Provider routines::invalid digest
+ed25519 createSign throws Error ERR_CRYPTO_UNSUPPORTED_OPERATION Unsupported crypto operation
+ed25519 bad sig len false
+rfc8032 test1 buf:e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b
+rfc8032 test1 pub 11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo
+stream sign/verify true true
+verify hex sig true
+sign instanceof true
+sign no key throws Error ERR_CRYPTO_SIGN_KEY_REQUIRED No key provided to sign
+sign public key throws TypeError ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE Invalid key object type public, expected private.
+sign secret key throws TypeError ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE Invalid key object type secret, expected private.
+sign bad data buf:a77e4e471080b5ac8b00047ec09df3b67407bea967fa0c2dacaa7dbdbb8d18b0abe1c6397b9ec391d4bd568ebfc7e98e60908d62707d6caf5178ace72a3d6e448fc763ee82cbe581b426d5f6180676b678918548403fd795ad721c2561661b1939fb002bc2044be1c186c55b4790fe93ebe3537338ee6d8fdcd03ad06e40fc7de8569524f6b3e6bea2e1f6c073a974d8c9c99060238017d97a56ff2183042812c0f332cb299efa0a16448a76989a044ccc457d91a7c855d6d6cbb9f3eea565311c5eba3aa89c1d910e843daad86479baf953cb6fa2cc02b3ba751852cafca9d298b08a26eb2412c96c74f271f96d8b76cb344cb616ac54c1d2a70a5c1b5d6982
+sign bad digest throws TypeError ERR_CRYPTO_INVALID_DIGEST Invalid digest: nope
+sign x25519 throws Error ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE error:03000096:digital envelope routines::operation not supported for this keytype
+createSign bad digest throws TypeError ERR_CRYPTO_INVALID_DIGEST Invalid digest
+createSign garbage key throws Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+verify bad sig type throws TypeError ERR_INVALID_ARG_TYPE The "signature" argument must be an instance of Buffer, TypedArray, or DataView. Received type string ('sig')
+oaep sha1 node oaep sha1 secret
+oaep sha256 label node oaep sha256 secret
+oaep wrong label throws Error ERR_OSSL_RSA_OAEP_DECODING_ERROR error:02000079:rsa routines::oaep decoding error
+oaep wrong hash throws Error ERR_OSSL_RSA_OAEP_DECODING_ERROR error:02000079:rsa routines::oaep decoding error
+pkcs1 node pkcs1 secret
+oaep roundtrip undefined 256 round trip
+oaep roundtrip sha1 256 round trip
+oaep roundtrip sha256 256 round trip
+oaep roundtrip sha512 256 round trip
+oaep roundtrip from private x
+pkcs1 roundtrip pkcs1
+privateEncrypt 9391881181fc76f93bf8ae4df5afa91336760007f7466bc563e1e30d165ea008
+publicDecrypt signed
+no padding true
+no padding short throws Error ERR_OSSL_RSA_DATA_TOO_SMALL_FOR_KEY_SIZE error:0200007A:rsa routines::data too small for key size
+oaep too long throws Error ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE error:0200006E:rsa routines::data too large for key size
+oaep max 256
+oaep bad ct throws Error ERR_OSSL_RSA_OAEP_DECODING_ERROR error:02000079:rsa routines::oaep decoding error
+pkcs1 bad ct true
+publicDecrypt garbage throws Error ERR_OSSL_RSA_INVALID_PADDING error:0200008A:rsa routines::invalid padding
+privateDecrypt public key throws TypeError ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE Invalid key object type public, expected private.
+publicEncrypt ec throws Error ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE error:03000096:digital envelope routines::operation not supported for this keytype
+publicEncrypt bad padding throws Error ERR_OSSL_RSA_UNKNOWN_PADDING_TYPE error:02000076:rsa routines::unknown padding type
+oaep string data a string
+async sign null true
+async verify null true

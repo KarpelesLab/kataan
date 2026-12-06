@@ -266,10 +266,8 @@ function getCurves() { return (curveList || (curveList = C.curves())).slice(); }
 var MAX_RANDOM = 2147483647;
 function randomBytes(size, callback) {
   if (typeof size !== "number") throw argType("size", "of type number", size);
-  if (!(size >= 0 && size <= MAX_RANDOM) || !Number.isInteger(size)) {
-    if (Number.isNaN(size) || !Number.isInteger(size)) throw outOfRange("size", "an integer", size);
-    throw outOfRange("size", ">= 0 && <= " + MAX_RANDOM, size);
-  }
+  if (!(size >= 0 && size <= MAX_RANDOM)) throw outOfRange("size", ">= 0 && <= " + MAX_RANDOM, size);
+  size = Math.floor(size);
   if (callback !== undefined) validateFunction(callback, "callback");
   var buf = Buf.alloc(size);
   if (size > 0) C.randomFill(buf, 0, size);
@@ -332,7 +330,7 @@ function randomInt(min, max, callback) {
   } while (n >= limit);
   var r = min + (n % range);
   if (isSync) return r;
-  later(function () { callback(null, r); });
+  later(function () { callback(undefined, r); });
 }
 function randomUUID(options) {
   if (options !== undefined) validateObject(options, "options");
@@ -881,7 +879,7 @@ function keygenArgs(type, options) {
   switch (type) {
     case "rsa":
     case "rsa-pss": {
-      validateUint32(o.modulusLength, "options.modulusLength", true);
+      validateUint32(o.modulusLength, "options.modulusLength");
       var e = o.publicExponent === undefined ? 0x10001 : o.publicExponent;
       validateUint32(e, "options.publicExponent");
       var hashName, mgf1, salt;
@@ -933,7 +931,7 @@ function secretKeygenArgs(type, options) {
       throw codeError(TypeError, "The property 'options.length' must be one of: 128, 192, 256. Received " + describe(length).replace(/^type number \((.*)\)$/, "$1"), "ERR_INVALID_ARG_VALUE");
     }
   } else {
-    throw codeError(TypeError, "The argument 'type' must be one of: 'hmac', 'aes'. Received '" + type + "'", "ERR_INVALID_ARG_VALUE");
+    throw codeError(TypeError, "The argument 'type' must be a supported key type. Received '" + type + "'", "ERR_INVALID_ARG_VALUE");
   }
   return length >>> 3;
 }
@@ -969,11 +967,17 @@ function verifyKeyHandle(key) {
   }
   return parseKeyInput(key, "any");
 }
+function checkDigest(algorithm) {
+  if (algorithm === undefined || algorithm === null) return;
+  validateString(algorithm, "algorithm");
+  if (C.hashInfo(algorithm) === null) throw codeError(TypeError, "Invalid digest: " + algorithm, "ERR_CRYPTO_INVALID_DIGEST");
+}
 function sign(algorithm, data, key, callback) {
-  if (algorithm !== undefined && algorithm !== null) validateString(algorithm, "algorithm");
+  checkDigest(algorithm);
   if (callback !== undefined) validateFunction(callback, "callback");
-  if (!isView(data)) throw argType("data", "an instance of Buffer, TypedArray, or DataView", data);
-  if (key === undefined || key === null) throw codeError(TypeError, "No key provided to sign", "ERR_CRYPTO_SIGN_KEY_REQUIRED");
+  if (typeof data === "string") data = Buf.from(data);
+  else if (!isView(data)) throw argType("data", "an instance of Buffer, TypedArray, or DataView", data);
+  if (key === undefined || key === null) throw codeError(Error, "No key provided to sign", "ERR_CRYPTO_SIGN_KEY_REQUIRED");
   var o = sigOptions(key);
   var hdl = signKeyHandle(key);
   if (callback === undefined) return B(C.sign(hdl, data, algorithm, o[0], o[1], o[2]));
@@ -983,11 +987,12 @@ function sign(algorithm, data, key, callback) {
   });
 }
 function verify(algorithm, data, key, signature, callback) {
-  if (algorithm !== undefined && algorithm !== null) validateString(algorithm, "algorithm");
+  checkDigest(algorithm);
   if (callback !== undefined) validateFunction(callback, "callback");
-  if (!isView(data)) throw argType("data", "an instance of ArrayBuffer, Buffer, TypedArray, or DataView", data);
-  if (!isView(signature)) throw argType("signature", "an instance of ArrayBuffer, Buffer, TypedArray, or DataView", signature);
-  if (key === undefined || key === null) throw codeError(TypeError, "No key provided to sign", "ERR_CRYPTO_SIGN_KEY_REQUIRED");
+  if (typeof data === "string") data = Buf.from(data);
+  else if (!isView(data)) throw argType("data", "an instance of Buffer, TypedArray, or DataView", data);
+  if (!isView(signature)) throw argType("signature", "an instance of Buffer, TypedArray, or DataView", signature);
+  if (key === undefined || key === null) throw codeError(Error, "No key provided to sign", "ERR_CRYPTO_SIGN_KEY_REQUIRED");
   var o = sigOptions(key);
   var hdl = verifyKeyHandle(key);
   if (callback === undefined) return C.verify(hdl, data, signature, algorithm, o[0], o[1], o[2]);
@@ -1179,9 +1184,16 @@ function DiffieHellman(sizeOrKey, keyEncoding, generator, genEncoding) {
   }
   this[kState] = dhState(prime, gen);
   var bad = 0;
+  if (bitLength(prime) < 512) bad |= 0x80;
   if (!C.primeCheck(prime, 32)) bad |= 1;
   else if (!C.primeCheck(shiftRight1(prime), 32)) bad |= 2;
   this[kState].verifyError = bad;
+}
+function bitLength(b) {
+  for (var i = 0; i < b.length; i++) {
+    if (b[i]) return (b.length - i) * 8 - Math.clz32(b[i]) + 24;
+  }
+  return 0;
 }
 function shiftRight1(b) {
   var out = new U8(b.length), carry = 0;
@@ -1238,8 +1250,9 @@ DiffieHellman.prototype.setPrivateKey = function setPrivateKey(key, encoding) {
   var b = bytesOf(key, encoding);
   if (b === undefined) throw argType("key", "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView", key);
   var s = this[kState];
+  // (Like Node, the public key is derived by the next generateKeys().)
   s.priv = new U8(b);
-  s.pub = C.dhCompute(s.p, s.g, s.priv);
+  s.pub = null;
   return this;
 };
 function DiffieHellmanGroup(name) {
@@ -1274,7 +1287,7 @@ function primeCandidate(candidate) {
     return bigToBytes(candidate);
   }
   var b = isAnyBuf(candidate) ? bytesOf(candidate) : undefined;
-  if (b === undefined) throw argType("candidate", "of type bigint or an instance of ArrayBuffer, Buffer, TypedArray, or DataView", candidate);
+  if (b === undefined) throw argType("candidate", "of type bigint or an instance of ArrayBuffer, TypedArray, Buffer, or DataView", candidate);
   return b;
 }
 function primeChecks(options) {
@@ -1290,7 +1303,10 @@ function checkPrimeSync(candidate, options) {
 function checkPrime(candidate, options, callback) {
   if (typeof options === "function") { callback = options; options = undefined; }
   validateFunction(callback, "callback");
-  C.primeCheck(primeCandidate(candidate), primeChecks(options), callback);
+  C.primeCheck(primeCandidate(candidate), primeChecks(options), function (err, ok) {
+    if (err) callback(err);
+    else callback(undefined, ok);
+  });
 }
 function primeArgs(size, options) {
   validateInt32(size, "size", 1);
@@ -1317,7 +1333,7 @@ function generatePrime(size, options, callback) {
   var o = primeArgs(size, options);
   C.primeGenerate(size, !!o.safe, function (err, p) {
     if (err) callback(err);
-    else callback(null, primeOut(p, o.bigint));
+    else callback(undefined, primeOut(p, o.bigint));
   });
 }
 
@@ -1328,12 +1344,19 @@ function X509Certificate(buffer) {
     throw codeError(TypeError, "Class constructor X509Certificate cannot be invoked without 'new'", "ERR_CONSTRUCT_CALL_REQUIRED");
   }
   var b = typeof buffer === "string" ? Buf.from(buffer) : bytesOf(buffer);
-  if (b === undefined) throw argType("buffer", "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView", buffer);
+  if (b === undefined) throw argType("buffer", "of type string or an instance of Buffer, TypedArray, or DataView", buffer);
   var der = b;
   var txt = B(new U8(b)).toString("latin1");
   if (txt.indexOf("-----BEGIN CERTIFICATE-----") >= 0) {
     var blocks = C.pemDecode(txt, "CERTIFICATE");
     if (blocks.length) der = blocks[0];
+  }
+  if (der === b && b[0] !== 0x30) {
+    var e = new Error("error:0480006C:PEM routines::no start line");
+    e.library = "PEM routines";
+    e.reason = "no start line";
+    e.code = "ERR_OSSL_PEM_NO_START_LINE";
+    throw e;
   }
   var info = C.x509Parse(der);
   info.raw = Buf.from(new U8(der));
@@ -1365,7 +1388,7 @@ X.toString = function toString() {
 X.toJSON = function toJSON() { return this.toString(); };
 function hostMatches(pattern, host, wildcards) {
   pattern = pattern.toLowerCase();
-  host = host.toLowerCase().replace(/\.$/, "");
+  host = host.toLowerCase();
   if (pattern === host) return true;
   if (wildcards === false || pattern.slice(0, 2) !== "*.") return false;
   var dot = host.indexOf(".");
@@ -1397,15 +1420,19 @@ X.checkEmail = function checkEmail(email, options) {
   validateString(email, "email");
   var o = checkOpts(options);
   var names = x(this).names, saw = false;
-  var lc = email.toLowerCase();
+  // The local part compares exactly, the domain case-insensitively.
+  var same = function (a) {
+    var i = a.lastIndexOf("@"), j = email.lastIndexOf("@");
+    return i >= 0 && j >= 0 && a.slice(0, i) === email.slice(0, j) && a.slice(i).toLowerCase() === email.slice(j).toLowerCase();
+  };
   for (var i = 0; i < names.length; i++) {
     if (names[i][0] !== 1) continue;
     saw = true;
-    if (names[i][1].toLowerCase() === lc) return names[i][1];
+    if (same(names[i][1])) return names[i][1];
   }
   if (o.subject === "always" || (o.subject === "default" && !saw)) {
     var m = /(?:^|\n)emailAddress=([^\n]*)/.exec(x(this).subject);
-    if (m && m[1].toLowerCase() === lc) return m[1];
+    if (m && same(m[1])) return m[1];
   }
   return undefined;
 };
@@ -1421,7 +1448,7 @@ function normIp(ip) {
 }
 X.checkIP = function checkIP(ip) {
   validateString(ip, "ip");
-  if (!lib.net || !lib.net.isIP(ip)) throw argValue("ip", ip, "must be a valid IP address");
+  if (!lib.net || !lib.net.isIP(ip)) throw codeError(TypeError, "Invalid IP", "ERR_INVALID_ARG_VALUE");
   var want = normIp(ip);
   var names = x(this).names;
   for (var i = 0; i < names.length; i++) {
@@ -1440,7 +1467,10 @@ X.checkPrivateKey = function checkPrivateKey(pkey) {
 };
 X.verify = function verifyCert(pkey) {
   if (!(pkey instanceof KeyObject)) throw argType("pkey", "an instance of KeyObject", pkey);
-  if (pkey.type !== "public") throw codeError(TypeError, "Invalid key object type " + pkey.type + ", expected public.", "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE");
+  if (pkey.type !== "public") {
+    throw codeError(TypeError, "The argument 'pkey' is invalid. Received " + pkey.constructor.name +
+      " [KeyObject] { [Symbol(kKeyType)]: '" + pkey.type + "' }", "ERR_INVALID_ARG_VALUE");
+  }
   return C.x509Verify(x(this).raw, B(C.keyExport(pkey[kHandle], "der", "spki")));
 };
 function nameObject(text) {
@@ -1461,7 +1491,14 @@ X.toLegacyObject = function toLegacyObject() {
   var i = x(this);
   var o = { subject: nameObject(i.subject), issuer: nameObject(i.issuer) };
   if (i.subjectAltName !== undefined) o.subjectaltname = i.subjectAltName;
-  if (i.infoAccess !== undefined) o.infoAccess = nameObject(i.infoAccess.replace(/ - /g, "="));
+  if (i.infoAccess !== undefined) {
+    o.infoAccess = {};
+    i.infoAccess.split("\n").forEach(function (line) {
+      var m = /^(.* - [^:]+):(.*)$/.exec(line);
+      if (!m) return;
+      (o.infoAccess[m[1]] || (o.infoAccess[m[1]] = [])).push(m[2]);
+    });
+  }
   o.ca = i.ca;
   var pk = this.publicKey;
   if (pk.asymmetricKeyType === "rsa") {
@@ -1506,8 +1543,8 @@ Certificate.prototype.verifySpkac = spkacUnsupported;
 
 // ------------------------------------------------------------- misc / FIPS
 function timingSafeEqual(buf1, buf2) {
-  if (!isAnyBuf(buf1)) throw argType("buf1", "an instance of ArrayBuffer, Buffer, TypedArray, or DataView", buf1);
-  if (!isAnyBuf(buf2)) throw argType("buf2", "an instance of ArrayBuffer, Buffer, TypedArray, or DataView", buf2);
+  if (!isAnyBuf(buf1)) throw codeError(TypeError, 'The "buf1" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.', "ERR_INVALID_ARG_TYPE");
+  if (!isAnyBuf(buf2)) throw codeError(TypeError, 'The "buf2" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.', "ERR_INVALID_ARG_TYPE");
   if (buf1.byteLength !== buf2.byteLength) {
     throw codeError(RangeError, "Input buffers must have the same byte length", "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH");
   }
@@ -1550,7 +1587,6 @@ var constants = {
   POINT_CONVERSION_COMPRESSED: 2, POINT_CONVERSION_UNCOMPRESSED: 4, POINT_CONVERSION_HYBRID: 6,
   defaultCipherList: CIPHER_LIST
 };
-Object.freeze(constants);
 
 var exports = {
   checkPrime: checkPrime,

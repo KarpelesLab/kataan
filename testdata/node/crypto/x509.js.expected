@@ -1,0 +1,138 @@
+self subject "C=US\nST=CA\nO=Kataan Test\nOU=Eng + OU=Ops\nCN=example.com\nemailAddress=admin@example.com"
+self issuer "C=US\nST=CA\nO=Kataan Test\nOU=Eng + OU=Ops\nCN=example.com\nemailAddress=admin@example.com"
+self subjectAltName "DNS:example.com, DNS:*.example.org, IP Address:127.0.0.1, IP Address:0:0:0:0:0:0:0:1, email:a@example.com, URI:https://example.com/x"
+self infoAccess "OCSP - URI:http://ocsp.example.com\nCA Issuers - URI:http://ca.example.com/ca.crt"
+self validFrom "Dec  6 15:38:35 2026 GMT"
+self validTo "Dec  3 15:38:35 2036 GMT"
+self validFromDate date:2026-12-06T15:38:35.000Z
+self validToDate date:2036-12-03T15:38:35.000Z
+self serialNumber "A1B2C3D4"
+self fingerprint "19:43:2E:05:52:DC:9C:CA:AB:CF:7D:45:AC:D1:8F:2F:13:13:08:A8"
+self fingerprint256 "3A:2F:42:0D:4F:CA:0D:B1:81:CC:25:9A:F9:2E:F7:78:5C:59:CB:39:60:4B:EC:1B:6F:9A:8F:B9:48:25:85:73"
+self fingerprint512 "1C:16:1A:66:7E:EC:6C:37:8E:30:5B:AD:07:D7:1D:0A:95:B7:25:3B:3A:EB:83:33:F0:0C:8F:A8:9B:C3:DB:1C:5C:52:D4:BF:94:81:6A:03:1B:FE:8E:DC:71:F8:F7:B8:E5:15:88:61:F2:91:BA:78:A2:7A:28:2F:A8:F9:FB:E0"
+self keyUsage ["1.3.6.1.5.5.7.3.1","1.3.6.1.5.5.7.3.2"]
+self ca true
+self issuerCertificate undefined
+self raw buf:823
+self publicKey "public ec {\"namedCurve\":\"prime256v1\"}"
+self toString true
+ca subject "C=FR\nO=Kataan CA\nCN=Kataan Root"
+ca issuer "C=FR\nO=Kataan CA\nCN=Kataan Root"
+ca subjectAltName undefined
+ca infoAccess undefined
+ca validFrom "Dec  6 15:46:26 2026 GMT"
+ca validTo "Dec  1 15:46:26 2046 GMT"
+ca validFromDate date:2026-12-06T15:46:26.000Z
+ca validToDate date:2046-12-01T15:46:26.000Z
+ca serialNumber "01"
+ca fingerprint "D1:FE:8E:3D:83:63:BC:CA:0C:58:60:E7:C7:88:CC:BD:F9:AF:C0:E4"
+ca fingerprint256 "77:01:95:A0:70:CC:15:52:57:82:65:0D:98:0F:E3:09:02:7B:97:66:AA:5A:8A:B4:41:CB:E9:6C:F8:44:D6:00"
+ca fingerprint512 "8D:4E:72:27:A5:26:EC:5F:4A:D3:AB:53:A8:D3:75:56:91:40:94:78:F9:DA:D1:5D:3D:EA:AA:1A:5A:7B:4D:91:5C:B0:7A:9A:56:A7:F3:E2:A0:00:75:5C:6D:63:1F:D8:63:44:79:7B:3A:CE:1E:AD:85:66:95:6E:B6:AA:97:A8"
+ca keyUsage undefined
+ca ca true
+ca issuerCertificate undefined
+ca raw buf:832
+ca publicKey "public rsa {\"modulusLength\":2048,\"publicExponent\":\"65537n\"}"
+ca toString true
+leaf subject "CN=leaf.test\nDC=test\nDC=kataan"
+leaf issuer "C=FR\nO=Kataan CA\nCN=Kataan Root"
+leaf subjectAltName "DNS:leaf.test, DNS:www.leaf.test, IP Address:10.0.0.1"
+leaf infoAccess undefined
+leaf validFrom "Dec  6 15:46:26 2026 GMT"
+leaf validTo "Dec  3 15:46:26 2036 GMT"
+leaf validFromDate date:2026-12-06T15:46:26.000Z
+leaf validToDate date:2036-12-03T15:46:26.000Z
+leaf serialNumber "0102030405060708090A0B0C0D0E0F"
+leaf fingerprint "B3:7B:0E:E7:8F:62:6C:4D:88:95:1B:E9:A3:11:DE:0B:3F:B5:C2:19"
+leaf fingerprint256 "08:E8:2C:DA:5A:77:1B:CE:3E:E9:C6:2C:9C:D8:45:DF:FE:22:A8:BF:2F:2C:98:2E:CA:73:2F:DE:03:C6:B2:AA"
+leaf fingerprint512 "73:CD:3E:7B:6E:03:36:87:4E:FB:98:20:B9:B4:E0:43:5B:86:D7:47:B1:28:96:96:DD:B5:DB:BB:E1:20:4F:B1:AE:0A:5A:53:8D:E5:EA:13:51:60:96:C9:BA:32:3B:BC:27:94:9C:38:E4:B7:B4:8D:1C:0B:6E:23:9A:31:DD:2E"
+leaf keyUsage undefined
+leaf ca false
+leaf issuerCertificate undefined
+leaf raw buf:720
+leaf publicKey "public ec {\"namedCurve\":\"secp384r1\"}"
+leaf toString true
+testCa subject "CN=Kataan Test CA"
+testCa issuer "CN=Kataan Test CA"
+testCa subjectAltName undefined
+testCa infoAccess undefined
+testCa validFrom "Dec  6 14:39:06 2026 GMT"
+testCa validTo "Nov 12 14:39:06 2126 GMT"
+testCa validFromDate date:2026-12-06T14:39:06.000Z
+testCa validToDate date:2126-11-12T14:39:06.000Z
+testCa serialNumber "1E8A63D0530447F0C75201A63E30EA33E627CA86"
+testCa fingerprint "C6:DA:AB:9A:B4:E1:98:B9:A6:A4:DD:95:3B:85:10:53:90:17:AE:C8"
+testCa fingerprint256 "0D:50:E0:BE:B8:40:DE:89:34:00:1B:8B:5A:3D:26:60:02:78:96:4C:09:2C:86:69:7B:FE:8D:B7:C6:A5:EE:04"
+testCa fingerprint512 "74:7F:3C:7B:27:4C:D2:F8:00:54:10:A1:F8:36:3F:9C:59:0C:4D:AD:5D:61:73:B9:C6:72:BF:0B:CE:E8:01:DC:43:A7:9E:69:3A:15:67:90:5B:72:CD:82:64:C1:C4:06:46:68:0D:A8:03:EE:D3:77:3C:70:33:45:32:00:F6:0B"
+testCa keyUsage undefined
+testCa ca true
+testCa issuerCertificate undefined
+testCa raw buf:414
+testCa publicKey "public ec {\"namedCurve\":\"prime256v1\"}"
+testCa toString true
+testLeaf subject "CN=localhost"
+testLeaf issuer "CN=Kataan Test CA"
+testLeaf subjectAltName "DNS:localhost, IP Address:127.0.0.1"
+testLeaf infoAccess undefined
+testLeaf validFrom "Dec  6 14:39:06 2026 GMT"
+testLeaf validTo "Nov 12 14:39:06 2126 GMT"
+testLeaf validFromDate date:2026-12-06T14:39:06.000Z
+testLeaf validToDate date:2126-11-12T14:39:06.000Z
+testLeaf serialNumber "50B9C47C80B9E73EF9AF9B43C2BCD84AD3732EED"
+testLeaf fingerprint "15:8E:70:63:14:60:79:83:12:52:6D:25:46:65:8E:F6:31:E5:18:BC"
+testLeaf fingerprint256 "AD:D3:E0:0B:1B:DA:7E:76:75:AB:D5:E4:1F:1F:05:05:60:EE:0D:38:03:A2:79:EA:2C:F1:8D:EF:E9:16:EF:EF"
+testLeaf fingerprint512 "E9:73:10:94:CA:B7:1C:D6:5A:E2:7C:B0:B3:81:EC:57:39:29:C2:4C:41:ED:CD:D4:4F:19:0E:BB:4B:1E:E0:47:1D:FE:37:1E:AD:51:20:68:FB:77:85:5C:31:0A:93:81:38:AA:03:C2:48:57:A3:7F:A9:36:3C:C0:1F:10:8D:59"
+testLeaf keyUsage ["1.3.6.1.5.5.7.3.1"]
+testLeaf ca false
+testLeaf issuerCertificate undefined
+testLeaf raw buf:450
+testLeaf publicKey "public ec {\"namedCurve\":\"prime256v1\"}"
+testLeaf toString true
+pem roundtrip true
+der input true
+checkHost example.com "example.com"
+checkHost EXAMPLE.com "example.com"
+checkHost foo.example.org "*.example.org"
+checkHost a.b.example.org undefined
+checkHost example.org undefined
+checkHost nope.com undefined
+checkHost example.com. undefined
+checkHost no wildcards undefined
+checkHost subject always "example.com"
+checkHost leaf ["leaf.test","www.leaf.test",null]
+checkHost bad option throws TypeError ERR_INVALID_ARG_VALUE The property 'options.subject' is invalid. Received 'sometimes'
+checkHost bad name throws TypeError ERR_INVALID_ARG_TYPE The "name" argument must be of type string. Received type number (5)
+checkIP 127.0.0.1 ["127.0.0.1",null]
+checkIP ::1 ["::1",null]
+checkIP 0:0:0:0:0:0:0:1 ["0:0:0:0:0:0:0:1",null]
+checkIP 10.0.0.1 [null,"10.0.0.1"]
+checkIP 1.2.3.4 [null,null]
+checkIP invalid throws TypeError ERR_INVALID_ARG_VALUE Invalid IP
+checkEmail a@example.com "a@example.com"
+checkEmail A@EXAMPLE.COM undefined
+checkEmail admin@example.com undefined
+checkEmail x@example.com undefined
+checkEmail subject always "admin@example.com"
+leaf issued by ca true
+ca issued by leaf false
+self issued by self true
+test chain issued true
+verify leaf with ca key true
+verify leaf with own key false
+verify self true
+verify test leaf true
+verify ca true
+checkPrivateKey true
+checkPrivateKey other false
+test leaf key true
+verify private key throws TypeError ERR_INVALID_ARG_VALUE The argument 'pkey' is invalid. Received PrivateKeyObject [KeyObject] { [Symbol(kKeyType)]: 'private' }
+checkIssued bad throws TypeError ERR_INVALID_ARG_TYPE The "otherCert" argument must be an instance of X509Certificate. Received an instance of Object
+legacy keys ["subject","issuer","subjectaltname","infoAccess","ca","bits","pubkey","asn1Curve","nistCurve","valid_from","valid_to","fingerprint","fingerprint256","fingerprint512","ext_key_usage","serialNumber","raw"]
+legacy subject {"C":"US","ST":"CA","O":"Kataan Test","OU":["Eng","Ops"],"CN":"example.com","emailAddress":"admin@example.com"}
+legacy infoAccess {"OCSP - URI":["http://ocsp.example.com"],"CA Issuers - URI":["http://ca.example.com/ca.crt"]}
+legacy misc ["DNS:example.com, DNS:*.example.org, IP Address:127.0.0.1, IP Address:0:0:0:0:0:0:0:1, email:a@example.com, URI:https://example.com/x",256,"prime256v1","P-256","Dec  6 15:38:35 2026 GMT","A1B2C3D4",["1.3.6.1.5.5.7.3.1","1.3.6.1.5.5.7.3.2"],true]
+legacy pubkey "048376811a15fc6e9eb6ba974d94d36e5d7ad596d16652a7c187bb2104147ed948950d609db54220664bc4e488e8ea3412c86f68b205e6a1a2b7b5e84e7cdeffaf"
+legacy rsa [2048,"0x10001",512,{"C":"FR","O":"Kataan CA","CN":"Kataan Root"}]
+garbage throws Error ERR_OSSL_PEM_NO_START_LINE error:0480006C:PEM routines::no start line
+bad type throws TypeError ERR_INVALID_ARG_TYPE The "buffer" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (5)
+instanceof true

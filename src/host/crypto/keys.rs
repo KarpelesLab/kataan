@@ -1353,22 +1353,25 @@ fn key_generate(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
         None
     };
     let curve = opt_string(cx, arg(a, 6))?;
-    let digest = |cx: &mut Ctx<'_>, n: &Option<String>| -> Result<Option<HashAlgorithm>, NanBox> {
+    let digest = |cx: &mut Ctx<'_>,
+                  n: &Option<String>,
+                  what: &str|
+     -> Result<Option<HashAlgorithm>, NanBox> {
         match n {
             None => Ok(None),
             Some(n) => match resolve(n) {
                 Some(Alg::Fixed(h)) if hash_oid(h).is_some() => Ok(Some(h)),
                 _ => Err(NodeError::type_err(
                     "ERR_CRYPTO_INVALID_DIGEST",
-                    alloc::format!("Invalid MGF1 digest: {n}"),
+                    alloc::format!("Invalid {what}digest: {n}"),
                 )
                 .throw(cx)),
             },
         }
     };
     let pss = if typ == "rsa-pss" {
-        let h = digest(cx, &hash)?;
-        let m = digest(cx, &mgf1)?;
+        let h = digest(cx, &hash, "")?;
+        let m = digest(cx, &mgf1, "MGF1 ")?;
         Some(Pss {
             hash: h,
             mgf1: m.or(h),
@@ -1395,6 +1398,14 @@ fn key_generate(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
                     "0280007C",
                     "bignum routines",
                     "bad e value",
+                )
+                .throw(cx));
+            }
+            if bits < 512 {
+                return Err(NodeError::new(
+                    super::Kind::Error,
+                    None,
+                    "error:1C8000AB:Provider routines::key size too small",
                 )
                 .throw(cx));
             }
@@ -1646,7 +1657,15 @@ fn sign_inner(k: &NodeKey, data: &[u8], o: &SigOpts) -> Result<Vec<u8>, NodeErro
                     Some(s) if s >= 0 => s as usize,
                     _ => return Err(invalid_salt()),
                 };
-                if salt < min || salt > max {
+                if salt < min {
+                    return Err(NodeError::ossl(
+                        "ERR_OSSL_PSS_SALTLEN_TOO_SMALL",
+                        "1C8000AC",
+                        "Provider routines",
+                        "pss saltlen too small",
+                    ));
+                }
+                if salt > max {
                     return Err(invalid_salt());
                 }
                 pss_encode(h, mg, &m_hash, salt, bits).ok_or_else(invalid_salt)?
@@ -1987,7 +2006,7 @@ fn rsa_cipher(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
             }
             ("privateDecrypt", RSA_PKCS1_PADDING) => {
                 let sk = sk.ok_or_else(unsupported)?;
-                sk.decrypt_pkcs1v15(&data.0).map_err(|_| {
+                sk.decrypt_pkcs1v15_implicit(&data.0).map_err(|_| {
                     rsa_err(
                         "02000072",
                         "padding check failed",
@@ -2015,27 +2034,30 @@ fn rsa_cipher(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
                     Some(i) if ok && em[i] == 0 && i >= 10 => em[i + 1..].to_vec(),
                     _ => {
                         return Err(rsa_err(
-                            "02000072",
-                            "padding check failed",
-                            "ERR_OSSL_RSA_PADDING_CHECK_FAILED",
+                            "0200008A",
+                            "invalid padding",
+                            "ERR_OSSL_RSA_INVALID_PADDING",
                         ));
                     }
                 }
             }
             (_, RSA_NO_PADDING) => {
-                if data.0.len() != len {
+                if data.0.len() > len {
+                    return Err(if decrypting {
+                        rsa_err(
+                            "0200006C",
+                            "data greater than mod len",
+                            "ERR_OSSL_RSA_DATA_GREATER_THAN_MOD_LEN",
+                        )
+                    } else {
+                        too_large()
+                    });
+                }
+                if data.0.len() < len {
                     return Err(rsa_err(
-                        if decrypting { "0200006C" } else { "0200006E" },
-                        if decrypting {
-                            "data greater than mod len"
-                        } else {
-                            "data too large for key size"
-                        },
-                        if decrypting {
-                            "ERR_OSSL_RSA_DATA_GREATER_THAN_MOD_LEN"
-                        } else {
-                            "ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE"
-                        },
+                        "0200007A",
+                        "data too small for key size",
+                        "ERR_OSSL_RSA_DATA_TOO_SMALL_FOR_KEY_SIZE",
                     ));
                 }
                 if private_op {
@@ -2074,9 +2096,18 @@ fn diffie_hellman(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
         return Err(NodeError::err("ERR_CRYPTO_INCOMPATIBLE_KEY", msg).throw(cx));
     }
     let r = match (&mine.m, &theirs.m) {
-        (Material::EcPrivate { curve, d, .. }, Material::EcPublic { curve: c2, point })
-            if curve == c2 =>
+        (Material::EcPrivate { curve, .. }, Material::EcPublic { curve: c2, .. })
+            if curve != c2 =>
         {
+            return Err(NodeError::ossl(
+                "ERR_OSSL_MISMATCHING_DOMAIN_PARAMETERS",
+                "1C8000CB",
+                "Provider routines",
+                "mismatching domain parameters",
+            )
+            .throw(cx));
+        }
+        (Material::EcPrivate { curve, d, .. }, Material::EcPublic { point, .. }) => {
             ecdh(*curve, &d.0, point).ok()
         }
         (
@@ -2236,7 +2267,7 @@ fn dh_compute(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let pm1 = pm.sub(&one);
     if b.bit_len() < 2 || !b.lt(&pm1) {
         return Err(
-            NodeError::err("ERR_CRYPTO_INVALID_KEYLEN", "Supplied key is too small").throw(cx),
+            NodeError::range("ERR_CRYPTO_INVALID_KEYLEN", "Supplied key is too small").throw(cx),
         );
     }
     let r = purecrypto::bignum::BoxedMontModulus::new(&pm).pow(&b, &BoxedUint::from_be_bytes(&x.0));
@@ -2255,7 +2286,8 @@ fn is_probable_prime(n: &BoxedUint, rounds: usize) -> bool {
     let bits = n.bit_len();
     if bits <= 7 {
         let v = n.to_be_bytes(1)[0];
-        return SMALL.contains(&u64::from(v));
+        let v = u64::from(v);
+        return v >= 2 && (SMALL.contains(&v) || SMALL.iter().all(|p| v % p != 0));
     }
     for p in SMALL {
         let (_, r) = n.divrem(&BoxedUint::from_u64(p));

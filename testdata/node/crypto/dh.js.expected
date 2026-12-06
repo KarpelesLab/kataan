@@ -1,0 +1,63 @@
+rfc5903 gi 04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3
+rfc5903 gr compressed 03d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf63
+rfc5903 hybrid buf:07d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf6356fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab
+rfc5903 shared d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de
+rfc5903 shared other way d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de
+private back c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433
+convertKey 03dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c3772581180
+convertKey back 04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3
+bad peer throws Error ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY Public key is not valid for specified curve
+bad format throws TypeError ERR_CRYPTO_ECDH_INVALID_FORMAT Invalid ECDH format: sideways
+setPublicKey true
+ecdh secp384r1 0243b05b3c2ae1aa59fe1d64f599c29e31432427dd8258f0773faa58bbc9d1f514c15169082d99f7736264c05dab95d9a2 4c4d7f97871d38911e9036ca2811b00931394ac79c956efa047df8283d5745b3f5c8ff001450ccdab13bec6eb788ac8b true
+ecdh secp521r1 03009c3381f9820cde66a8fdfd05df9e48ff92cc9e36e3264ffdaac3b9da59691928394e7cb57d2f7d1507d5736ccdde3f43baa7aeb401a95e032a0b55b76b940813d6 01b848d049bc70fb60d58c58f3b7df611359d140bd91fb3d51e775165d77bbd5f15b04b268fcb6ba88f1e7585fe401a74a11106c110eb7749c44851f12135d35f41f true
+ecdh secp256k1 03ca77a417ccafb556dbe7ce6a13f3fc5ee9a2a3a36ebf755becacc8852a075762 c2073fd4ec94e92685d12e2c8a7e9278294e28b41df017ed37c536d6a118c73f true
+ecdh brainpoolP256r1 026b85e0e5e2fa3b0a592e0068b4b2803898b3630e268cbe5f9f8cc663d44e2760 0ba991850bb51b6544a03aa0fd7e941f1bd50b064edb486c5aa0bdf94e523265 true
+generateKeys 65 44 true
+no keys yet throws Error ERR_CRYPTO_OPERATION_FAILED Failed to get ECDH public key
+no private yet throws Error ERR_CRYPTO_OPERATION_FAILED Failed to get ECDH private key
+bad curve throws TypeError ERR_CRYPTO_INVALID_CURVE Invalid EC curve name
+bad curve type throws TypeError ERR_INVALID_ARG_TYPE The "curve" argument must be of type string. Received type number (5)
+curves true
+x25519 alice pub hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo
+x25519 shared buf:4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742
+x25519 shared rev buf:4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742
+ec shared true
+mismatched types throws Error ERR_CRYPTO_INCOMPATIBLE_KEY Incompatible key types for Diffie-Hellman: ec and x25519
+mismatched curves throws Error ERR_OSSL_MISMATCHING_DOMAIN_PARAMETERS error:1C8000CB:Provider routines::mismatching domain parameters
+public as private throws TypeError ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE Invalid key object type public, expected private.
+no options throws TypeError ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received undefined
+modp14 pub before generateKeys throws Error ERR_CRYPTO_INVALID_STATE No public key - did you forget to generate one?
+group setPrivateKey undefined
+group class true
+modp14 prime d66436f79bbd6b2e38c0ffbd079be904d2641415e2e67140e09448be9a60890e
+modp14 generator 02
+modp14 verifyError 0
+modp14 pub f282cf5ff7d90d4de10d3cf341d43b8508d67b81aec8730c81377dfdb2712ad2
+modp14 shared 1147de10b2359ec98876a6a6ecbf2b41cce805499b074095ddf703d9d41c4213
+modp14 agree true
+modp14 generateKeys 256 true
+modp14 bad peer throws RangeError ERR_CRYPTO_INVALID_KEYLEN Supplied key is too small
+modp no keys throws Error ERR_CRYPTO_INVALID_STATE No public key - did you forget to generate one?
+unknown group throws Error ERR_CRYPTO_UNKNOWN_DH_GROUP Unknown DH group
+explicit hex 02
+explicit verifyError 130
+not prime verifyError 129
+checkPrime 2 true
+checkPrime 3 true
+checkPrime 4 false
+checkPrime 97 true
+checkPrime 561 false
+checkPrime 7919 true
+checkPrime 2305843009213693951 true
+checkPrime 18446744073709551617 false
+checkPrime 170141183460469231731687303715884105727 true
+checkPrime buffer true
+checkPrime checks true
+checkPrime bad throws TypeError ERR_INVALID_ARG_TYPE The "candidate" argument must be of type bigint or an instance of ArrayBuffer, TypedArray, Buffer, or DataView. Received type string ('7')
+generatePrime true true true
+generatePrime safe 32 true true
+generatePrime buffer true
+generatePrime bad throws RangeError ERR_OUT_OF_RANGE The value of "size" is out of range. It must be >= 1 && <= 2147483647. Received 0
+async checkPrime undefined true
+async generatePrime undefined bigint 40

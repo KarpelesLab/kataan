@@ -90,3 +90,45 @@ fn ciphers() {
 fn key_objects() {
     check("keys.js");
 }
+
+/// RSA PKCS#1 v1.5 / PSS, ECDSA (DER, P1363), Ed25519 signatures; Node's
+/// signatures and ciphertexts verified / decrypted; OAEP, PKCS#1 and raw
+/// RSA encryption; `createSign` / `createVerify`; errors.
+#[test]
+fn signatures_and_rsa_encryption() {
+    check("sign.js");
+}
+
+/// `generateKeyPair(Sync)` / `generateKey(Sync)` for every key type, with
+/// encodings, async callbacks and option validation.
+#[test]
+fn key_generation() {
+    check("keygen.js");
+}
+
+/// ECDH (RFC 5903), point formats, `diffieHellman()` (RFC 7748 X25519),
+/// MODP Diffie-Hellman, `checkPrime` / `generatePrime`.
+#[test]
+fn key_agreement_and_primes() {
+    check("dh.js");
+}
+
+/// `X509Certificate`: names, alternative names, dates, fingerprints,
+/// host / IP / e-mail checks, issuance and signature verification.
+#[test]
+fn x509_certificates() {
+    check("x509.js");
+}
+
+/// Randomness (shapes and ranges), `timingSafeEqual`, the module surface
+/// and `webcrypto` identity.
+#[test]
+fn randomness_and_surface() {
+    check("random.js");
+}
+
+/// `import` of `node:crypto` / `crypto`: named and default exports.
+#[test]
+fn esm_import() {
+    check("esm.mjs");
+}
