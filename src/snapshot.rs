@@ -327,6 +327,26 @@ pub enum SnapCell {
     Intrinsic(Vec<PathSeg>),
 }
 
+/// [`SnapGlobal::kind`]: a `var` / function declaration or a property of the
+/// global object (a binding of the global object record).
+pub const GLOBAL_VAR: u8 = 0;
+/// [`SnapGlobal::kind`]: a global `let` / `class` (a lexical binding of the
+/// global declarative record).
+pub const GLOBAL_LET: u8 = 1;
+/// [`SnapGlobal::kind`]: a global `const`.
+pub const GLOBAL_CONST: u8 = 2;
+
+/// One global binding captured with the heap (see [`Snapshot::globals`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapGlobal {
+    /// the binding's name
+    pub name: String,
+    /// its value (a `Tdz` for a lexical binding not yet initialized)
+    pub value: SnapVal,
+    /// `GLOBAL_VAR`, `GLOBAL_LET` or `GLOBAL_CONST`
+    pub kind: u8,
+}
+
 /// A captured object graph: the reachable cells (index-addressed) plus the
 /// root indices.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -335,6 +355,13 @@ pub struct Snapshot {
     pub cells: Vec<SnapCell>,
     /// The roots, as indices into `cells` (primitive roots are dropped).
     pub roots: Vec<usize>,
+    /// The script's global bindings (KSNP v6): what the global environment
+    /// held when the snapshot was taken — names a pristine interpreter does
+    /// not bind, or binds to something else now. `Interp::restore_snapshot`
+    /// writes them into the target's global environment, so a restored closure
+    /// that reads a global sees the snapshot's value, not the target's. Empty
+    /// for a realm-level [`capture`] (a bare realm has no global environment).
+    pub globals: Vec<SnapGlobal>,
 }
 
 /// Why a snapshot could not be taken, read, or restored.
@@ -812,6 +839,22 @@ pub fn capture_with(
     roots: &[Handle],
     ctx: &CaptureCtx,
 ) -> Result<Snapshot, SnapError> {
+    capture_with_globals(realm, roots, &[], ctx)
+}
+
+/// [`capture_with`], also capturing the global bindings `globals`
+/// (`(name, value, GLOBAL_*)`) into [`Snapshot::globals`]; their values'
+/// graphs join the snapshot like the roots'.
+///
+/// # Errors
+/// As [`capture_with`]; a global kind outside `GLOBAL_*` or a value naming a
+/// dead handle is [`SnapError::BadValue`].
+pub fn capture_with_globals(
+    realm: &mut Realm,
+    roots: &[Handle],
+    globals: &[(String, NanBox, u8)],
+    ctx: &CaptureCtx,
+) -> Result<Snapshot, SnapError> {
     let mut cap = Cap {
         ctx,
         index_of: BTreeMap::new(),
@@ -823,6 +866,22 @@ pub fn capture_with(
             root_indices.push(cap.intern(*r));
         }
     }
+    let mut snap_globals = Vec::with_capacity(globals.len());
+    for (name, value, kind) in globals {
+        if *kind > GLOBAL_CONST {
+            return Err(SnapError::BadValue("global binding kind"));
+        }
+        if let Some(raw) = value.as_handle()
+            && realm.snap_kind(Handle::from_raw(raw)).is_none()
+        {
+            return Err(SnapError::BadValue("global bound to a dead handle"));
+        }
+        snap_globals.push(SnapGlobal {
+            name: name.clone(),
+            value: cap.val(*value),
+            kind: *kind,
+        });
+    }
     let mut cells = Vec::new();
     let mut pos = 0;
     while pos < cap.order.len() {
@@ -833,6 +892,7 @@ pub fn capture_with(
     Ok(Snapshot {
         cells,
         roots: root_indices,
+        globals: snap_globals,
     })
 }
 
@@ -930,6 +990,12 @@ pub fn verify(snap: &Snapshot) -> Result<(), SnapError> {
             return Err(SnapError::BadRef(*r));
         }
     }
+    for g in &snap.globals {
+        if g.kind > GLOBAL_CONST {
+            return Err(SnapError::BadValue("global binding kind"));
+        }
+        chk(&g.value)?;
+    }
     for c in &snap.cells {
         match c {
             SnapCell::Str(_)
@@ -1009,6 +1075,7 @@ pub fn verify(snap: &Snapshot) -> Result<(), SnapError> {
 
 struct Rest<'a> {
     handles: &'a [Handle],
+    brands: &'a BrandRemap,
 }
 
 impl Rest<'_> {
@@ -1071,12 +1138,46 @@ pub fn restore_with(
     snap: &Snapshot,
     host: &mut dyn RestoreHost,
 ) -> Result<Vec<Handle>, SnapError> {
+    Ok(restore_full(realm, snap, host)?.roots)
+}
+
+/// What [`restore_full`] rebuilt.
+#[derive(Clone, Debug, Default)]
+pub struct Restored {
+    /// The restored roots, in capture order.
+    pub roots: Vec<Handle>,
+    /// The captured global bindings with their restored values:
+    /// `(name, value, GLOBAL_*)`. The realm has no global environment, so
+    /// installing them is the caller's (`Interp::restore_snapshot` does).
+    pub globals: Vec<(String, NanBox, u8)>,
+}
+
+/// [`restore_with`], also returning the restored values of the snapshot's
+/// global bindings ([`Snapshot::globals`]).
+///
+/// Private names (`#x` brands, engine-internal `"\0#x@v<id>…"` strings) are
+/// **remapped**: every brand id the snapshot mentions is replaced by a fresh
+/// one from this process's counter, consistently across the whole snapshot,
+/// so a restored brand can never collide with one this process minted (or
+/// will mint) for an unrelated class.
+///
+/// # Errors
+/// As [`restore_with`].
+pub fn restore_full(
+    realm: &mut Realm,
+    snap: &Snapshot,
+    host: &mut dyn RestoreHost,
+) -> Result<Restored, SnapError> {
     verify(snap)?;
+    let brands = BrandRemap::for_snapshot(snap);
     // Pass 1: a handle per cell.
     let mut handles: Vec<Handle> = Vec::with_capacity(snap.cells.len());
     for c in &snap.cells {
         let h = match c {
-            SnapCell::Str(s) => realm.new_string_wtf8(s.clone()),
+            SnapCell::Str(s) => match brands.bytes(s) {
+                Some(renamed) => realm.new_string_wtf8(renamed),
+                None => realm.new_string_wtf8(s.clone()),
+            },
             SnapCell::Date { ms, .. } => realm.new_date(*ms),
             SnapCell::BigInt(s) => {
                 let bi = crate::bignum::BigInt::from_str_radix(s, 10)
@@ -1182,7 +1283,10 @@ pub fn restore_with(
         handles.push(h);
     }
 
-    let rs = Rest { handles: &handles };
+    let rs = Rest {
+        handles: &handles,
+        brands: &brands,
+    };
     let kind_of = |realm: &Realm, v: &SnapVal| -> Option<SnapKind> {
         match v {
             SnapVal::Ref(i) => handles.get(*i).and_then(|h| realm.snap_kind(*h)),
@@ -1415,7 +1519,103 @@ pub fn restore_with(
     }
     crate::object::bump_proto_epoch();
 
-    snap.roots.iter().map(|i| rs.handle_at(*i)).collect()
+    let roots = snap
+        .roots
+        .iter()
+        .map(|i| rs.handle_at(*i))
+        .collect::<Result<Vec<_>, _>>()?;
+    let globals = snap
+        .globals
+        .iter()
+        .map(|g| Ok((g.name.clone(), rs.val(&g.value)?, g.kind)))
+        .collect::<Result<Vec<_>, SnapError>>()?;
+    Ok(Restored { roots, globals })
+}
+
+/// The private-name brand remapping of one restore (see [`restore_full`]).
+struct BrandRemap {
+    /// snapshot brand id → this process's fresh id
+    map: BTreeMap<u64, u64>,
+}
+
+/// Splits a private-name storage string `"\0#name@v<id><rest>"` into its
+/// prefix (through `@v`), brand id and the rest (kind tag, accessor suffix).
+fn private_name_parts(s: &str) -> Option<(&str, u64, &str)> {
+    if !s.starts_with("\0#") {
+        return None;
+    }
+    let at = s.rfind("@v")?;
+    let tail = &s[at + 2..];
+    let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || digits > 20 {
+        return None;
+    }
+    let id = tail[..digits].parse().ok()?;
+    Some((&s[..at + 2], id, &tail[digits..]))
+}
+
+impl BrandRemap {
+    fn for_snapshot(snap: &Snapshot) -> Self {
+        let mut ids = alloc::collections::BTreeSet::new();
+        let mut note = |s: &str| {
+            if let Some((_, id, _)) = private_name_parts(s) {
+                ids.insert(id);
+            }
+        };
+        for c in &snap.cells {
+            if let SnapCell::Str(b) = c
+                && let Ok(t) = core::str::from_utf8(b)
+            {
+                note(t);
+            }
+            if let Some(e) = cell_ext(c) {
+                for p in &e.props {
+                    if let SnapKey::Str(k) = &p.key {
+                        note(k);
+                    }
+                }
+            }
+        }
+        BrandRemap {
+            map: ids
+                .into_iter()
+                .map(|id| (id, crate::nbvm::fresh_private_name_id()))
+                .collect(),
+        }
+    }
+
+    /// `s` with its brand id remapped, when it is a private name.
+    fn text(&self, s: &str) -> Option<String> {
+        let (prefix, id, rest) = private_name_parts(s)?;
+        let new = self.map.get(&id)?;
+        Some(alloc::format!("{prefix}{new}{rest}"))
+    }
+
+    /// [`text`](Self::text) over WTF-8 string-cell bytes.
+    fn bytes(&self, b: &[u8]) -> Option<Vec<u8>> {
+        if self.map.is_empty() {
+            return None;
+        }
+        self.text(core::str::from_utf8(b).ok()?)
+            .map(String::into_bytes)
+    }
+}
+
+/// The object part of a cell, if it has one.
+fn cell_ext(c: &SnapCell) -> Option<&Ext> {
+    match c {
+        SnapCell::Object(e)
+        | SnapCell::Date { ext: e, .. }
+        | SnapCell::Native { ext: e, .. }
+        | SnapCell::RegExp { ext: e, .. }
+        | SnapCell::Array { ext: e, .. }
+        | SnapCell::VmFunction { ext: e, .. }
+        | SnapCell::BoundNative { ext: e, .. }
+        | SnapCell::Collection { ext: e, .. }
+        | SnapCell::Promise { ext: e, .. }
+        | SnapCell::TypedArray { ext: e, .. } => Some(e),
+        _ => None,
+    }
 }
 
 /// Applies an [`Ext`] (own properties and prototype) to the restored `h`.
@@ -1432,7 +1632,7 @@ fn fill_ext(
             .ok_or(SnapError::BadValue("properties on a cell that holds none"))?;
         for p in &ext.props {
             let key = match &p.key {
-                SnapKey::Str(s) => s.clone(),
+                SnapKey::Str(s) => rs.brands.text(s).unwrap_or_else(|| s.clone()),
                 SnapKey::Sym(i) => {
                     let sh = rs.handle_at(*i)?;
                     let (_, id) = realm
@@ -1515,7 +1715,8 @@ const MAGIC: &[u8; 4] = b"KSNP";
 /// | 2 | a `func_count` bound in the header (SNAP-2) |
 /// | 4 | tag 5 (tree-walker AST closures) retired |
 /// | 5 | the common artifact envelope (byte order, flags, length, checksum); every cell kind round-trips or is refused; property attributes, prototypes and integrity on every object-like cell; Symbol keys; holes/TDZ; suspended frames; pending reactions; weak collections; shared buffers; intrinsic paths |
-const VERSION: u16 = 5;
+/// | 6 | a **globals** section after the cells: `u32` count, then per binding its name, kind (`GLOBAL_*`) and value ([`Snapshot::globals`]) |
+const VERSION: u16 = 6;
 
 struct W {
     out: Vec<u8>,
@@ -1840,6 +2041,12 @@ pub fn serialize_in(snap: &Snapshot, order: ByteOrder) -> Vec<u8> {
             }
         }
     }
+    w.u32(snap.globals.len() as u32);
+    for g in &snap.globals {
+        w.str(&g.name);
+        w.u8(g.kind);
+        w.val(&g.value);
+    }
     artifact::seal(MAGIC, order, VERSION, 0, &w.out)
 }
 
@@ -2163,10 +2370,26 @@ fn decode_payload(payload: &[u8], order: ByteOrder) -> Result<Snapshot, SnapErro
         };
         cells.push(cell);
     }
+    let n_globals = r.count()?;
+    // Each binding is at least a 4-byte name length, a kind and a value tag.
+    let mut globals = Vec::with_capacity(n_globals.min(r.remaining() / 6));
+    for _ in 0..n_globals {
+        let name = r.string()?;
+        let kind = r.u8()?;
+        if kind > GLOBAL_CONST {
+            return Err(SnapError::BadTag(kind));
+        }
+        let value = r.val()?;
+        globals.push(SnapGlobal { name, value, kind });
+    }
     if r.remaining() != 0 {
         return Err(SnapError::TrailingBytes);
     }
-    Ok(Snapshot { cells, roots })
+    Ok(Snapshot {
+        cells,
+        roots,
+        globals,
+    })
 }
 
 /// Rewrites a `KSNP` artifact in this host's byte order (a no-op copy when it
@@ -2366,6 +2589,60 @@ mod mmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The brand id of a private-name string.
+    fn brand_of(s: &str) -> u64 {
+        private_name_parts(s).expect("a private name").1
+    }
+
+    #[test]
+    fn private_brands_are_remapped_on_restore() {
+        // A snapshot from another process carries a brand id this process has
+        // not minted yet — and would, a few classes from now.
+        let future = crate::nbvm::fresh_private_name_id() + 5;
+        let name = alloc::format!("\0#x@v{future}f");
+        let getter = alloc::format!("\0#m@v{future}a:g");
+        let snap = Snapshot {
+            cells: alloc::vec![
+                SnapCell::Str(name.clone().into_bytes()),
+                SnapCell::Object(Ext {
+                    props: alloc::vec![
+                        SnapProp {
+                            key: SnapKey::Str(name.clone()),
+                            value: PropVal::Data(SnapVal::Number(1.0)),
+                            flags: PROP_HIDDEN,
+                        },
+                        SnapProp {
+                            key: SnapKey::Str(getter.clone()),
+                            value: PropVal::Data(SnapVal::Null),
+                            flags: PROP_HIDDEN,
+                        },
+                    ],
+                    ..Ext::default()
+                }),
+            ],
+            roots: alloc::vec![0, 1],
+            ..Snapshot::default()
+        };
+        let mut r = Realm::new();
+        let roots = restore(&mut r, &snap).expect("restore");
+        let renamed = r.to_display_string(NanBox::handle(roots[0].to_raw()));
+        let id = brand_of(&renamed);
+        assert_ne!(id, future, "the brand was not remapped");
+        assert!(renamed.starts_with("\0#x@v") && renamed.ends_with('f'));
+        // The object's keys (the accessor part's suffix included) follow the
+        // string: one consistent remapping.
+        let o = r.snap_props(roots[1]).expect("object");
+        assert!(o.get(&renamed).is_some() && o.get(&name).is_none());
+        assert!(o.get(&alloc::format!("\0#m@v{id}a:g")).is_some());
+        // The new id is spent: nothing this process mints later reuses it.
+        for _ in 0..16 {
+            assert_ne!(crate::nbvm::fresh_private_name_id(), id);
+        }
+        // Not a private name: untouched.
+        assert_eq!(private_name_parts("\0#x"), None);
+        assert_eq!(private_name_parts("x@v1"), None);
+    }
 
     #[test]
     fn round_trips_a_byte_store() {
@@ -2744,6 +3021,7 @@ mod tests {
                 callee: SnapVal::Undefined,
             }))],
             roots: alloc::vec![0],
+            ..Snapshot::default()
         };
         let mut r = Realm::new();
         assert!(restore_with(&mut r, &frame(3, 1, alloc::vec![(5, 2)]), &mut Table(1)).is_ok());
@@ -2766,6 +3044,7 @@ mod tests {
         let dangling = Snapshot {
             cells: alloc::vec![SnapCell::Box(SnapVal::Ref(7))],
             roots: alloc::vec![0],
+            ..Snapshot::default()
         };
         assert_eq!(restore(&mut r, &dangling), Err(SnapError::BadRef(7)));
         let cycle = Snapshot {
@@ -2780,6 +3059,7 @@ mod tests {
                 }),
             ],
             roots: alloc::vec![0],
+            ..Snapshot::default()
         };
         assert_eq!(restore(&mut r, &cycle), Err(SnapError::ProtoCycle));
     }

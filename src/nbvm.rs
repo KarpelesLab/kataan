@@ -1249,6 +1249,17 @@ pub(crate) fn placeholder_proto() -> FnProto {
     }
 }
 
+/// The process-wide private-name brand counter (`Op::NewPrivateName`).
+static NEXT_PRIVATE_NAME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A fresh, process-unique brand id for a private name (`#x`): what a class
+/// evaluation stamps into its private names' storage keys, and what a heap
+/// snapshot restore remaps a captured brand to (`crate::snapshot`), so a
+/// restored brand never collides with one minted here.
+pub fn fresh_private_name_id() -> u64 {
+    NEXT_PRIVATE_NAME.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
 /// A compiled function: its instruction stream, register-file size, and the
 /// number of leading registers that receive call arguments.
 #[derive(Clone, Debug)]
@@ -10767,8 +10778,7 @@ fn run_frame_at_ic(
                 };
             }
             Op::NewPrivateName { dst, name, kind } => {
-                static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-                let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                let id = fresh_private_name_id();
                 let k = alloc::format!("\0#{name}@v{id}{}", char::from(*kind));
                 regs[*dst as usize] = NanBox::handle(ctx.realm.new_string(&k).to_raw());
             }

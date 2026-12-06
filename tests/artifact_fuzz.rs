@@ -308,6 +308,11 @@ fn snapshot_corpus() -> Vec<(&'static str, Vec<u8>)> {
         "(() => { class P { #x = 1; static s = 2; get x() { return this.#x; } } \
           const p = new Proxy({ a: 1 }, {}); return { P, i: new P(), p, \
           [Symbol.for('reg')]: 1 }; })()",
+        // The globals section (KSNP v6): var / let / const / class bindings, a
+        // global-object property, private brands to remap.
+        "var counter = 3; let names = ['a']; const cfg = { k: 1 }; \
+         class K { #p = 2; get p() { return this.#p; } } globalThis.extra = new K(); \
+         function bump() { return ++counter + names.length + cfg.k + extra.p; } bump",
     ];
     PROGRAMS
         .iter()
@@ -329,6 +334,14 @@ fn restore_and_poke(src: &'static str, bytes: &[u8]) -> bool {
     let Ok(roots) = i.restore_snapshot(bytes) else {
         return false;
     };
+    // Restored globals must be readable through ordinary code.
+    let probe = Box::leak(Box::new(
+        Parser::parse_program(
+            "[typeof counter, typeof names, typeof cfg, typeof extra, typeof it]",
+        )
+        .expect("parse"),
+    ));
+    let _ = i.run(probe);
     // A mutated frame may resume into a loop: bound the poking.
     let dog = Watchdog::arm();
     i.realm_mut().interrupt = Some(dog.flag.clone());

@@ -17,7 +17,8 @@ use crate::nanbox::NanBox;
 use crate::realm::Realm;
 use crate::realm::snap_access::SnapKind;
 use crate::snapshot::{
-    CaptureCtx, FnInfo, PathSeg, RestoreHost, SnapError, capture_with, realm_roots, resolve_path,
+    CaptureCtx, FnInfo, GLOBAL_CONST, GLOBAL_LET, GLOBAL_VAR, PathSeg, RestoreHost, SnapError,
+    capture_with, capture_with_globals, realm_roots, resolve_path,
 };
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
@@ -34,6 +35,13 @@ const ITER_TAGS: [&str; 5] = [
 
 /// One intrinsic: its path and its cell kind in a pristine realm.
 type IntrinsicEntry = (Vec<PathSeg>, SnapKind);
+
+/// What a pristine interpreter of this build looks like: its intrinsics and
+/// the names its global environment binds.
+struct Pristine {
+    intrinsics: Vec<IntrinsicEntry>,
+    global_names: BTreeSet<String>,
+}
 
 /// Whether a cell of kind `k` can be a built-in referenced by path (strings
 /// and bigints are values; engine-internal cells are never built-ins).
@@ -127,19 +135,26 @@ impl Interp {
         out
     }
 
-    /// The intrinsic table of a pristine interpreter of this build (computed
-    /// once per process where `std` is available).
-    fn pristine_intrinsics() -> alloc::rc::Rc<Vec<IntrinsicEntry>> {
-        fn compute() -> Vec<IntrinsicEntry> {
+    /// The intrinsic table and global names of a pristine interpreter of this
+    /// build (computed once per thread where `std` is available).
+    fn pristine() -> alloc::rc::Rc<Pristine> {
+        fn compute() -> Pristine {
             let mut p = Interp::new();
             p.ensure_lazy_intrinsics();
-            p.walk_intrinsics()
+            let global_names = p
+                .global_binding_names()
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect();
+            Pristine {
+                intrinsics: p.walk_intrinsics(),
+                global_names,
+            }
         }
         #[cfg(feature = "std")]
         {
             std::thread_local! {
-                static TABLE: alloc::rc::Rc<Vec<IntrinsicEntry>> =
-                    alloc::rc::Rc::new(compute());
+                static TABLE: alloc::rc::Rc<Pristine> = alloc::rc::Rc::new(compute());
             }
             TABLE.with(alloc::rc::Rc::clone)
         }
@@ -149,11 +164,84 @@ impl Interp {
         }
     }
 
+    /// Every name the global environment binds, with its kind: the global
+    /// scope's bindings (a `var` also owns a global-object property; a `let` /
+    /// `const` / `class` does not) and the global object's own string-keyed
+    /// properties.
+    fn global_binding_names(&self) -> Vec<(String, u8)> {
+        let g = self.global_object();
+        let owns = |name: &str| {
+            g.and_then(|g| self.realm.snap_props(g))
+                .is_some_and(|o| o.get(name).is_some() || o.accessor(name).is_some())
+        };
+        let mut out: BTreeMap<String, u8> = BTreeMap::new();
+        for (name, _, is_const) in self.global_scope.local_bindings() {
+            let kind = if owns(&name) {
+                GLOBAL_VAR
+            } else if is_const {
+                GLOBAL_CONST
+            } else {
+                GLOBAL_LET
+            };
+            out.insert(name, kind);
+        }
+        if let Some(o) = g.and_then(|g| self.realm.snap_props(g)) {
+            for k in o.all_keys() {
+                if !k.starts_with('\0') && !k.starts_with(crate::shape::SYMBOL_KEY_PREFIX) {
+                    out.entry(String::from(k)).or_insert(GLOBAL_VAR);
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// The script's global bindings worth capturing: every global data
+    /// binding except those still holding what a pristine interpreter binds
+    /// there (an untouched built-in, `undefined`/`NaN`/`Infinity`).
+    fn user_globals(&self, ctx: &CaptureCtx) -> Vec<(String, NanBox, u8)> {
+        let pristine = Self::pristine();
+        let g = self.global_object();
+        let mut out = Vec::new();
+        for (name, kind) in self.global_binding_names() {
+            let value = match self.global_scope.get(&name) {
+                Some(v) if self.global_scope.has_local(&name) => v,
+                _ => {
+                    // A property only (no scope binding): its data value; an
+                    // accessor property is the global object's, captured with
+                    // it if anything reaches it.
+                    match g
+                        .and_then(|g| self.realm.snap_props(g))
+                        .and_then(|o| o.get(&name))
+                    {
+                        Some(v) => v,
+                        None => continue,
+                    }
+                }
+            };
+            if pristine.global_names.contains(&name) {
+                let untouched = match value.as_handle() {
+                    None => true,
+                    Some(raw) => ctx.intrinsics.get(&Handle::from_raw(raw)).is_some_and(|p| {
+                        matches!(p.as_slice(), [PathSeg::Root(r)] if r == "global")
+                            || matches!(p.as_slice(),
+                                [PathSeg::Root(r), PathSeg::Key(k)] if r == "global" && *k == name)
+                    }),
+                };
+                if untouched {
+                    continue;
+                }
+            }
+            out.push((name, value, kind));
+        }
+        out
+    }
+
     /// The capture context of this interpreter: its built-ins by path, and its
     /// `Symbol.for` registry.
     pub fn snapshot_ctx(&mut self) -> CaptureCtx {
         self.ensure_lazy_intrinsics();
-        let table = Self::pristine_intrinsics();
+        let pristine = Self::pristine();
+        let table = &pristine.intrinsics;
         let roots = self.intrinsic_roots();
         let root = |n: &str| roots.iter().find(|(name, _)| name == n).map(|(_, h)| *h);
         let mut ctx = CaptureCtx::default();
@@ -180,6 +268,15 @@ impl Interp {
     /// the same code (see [`restore_snapshot`](Self::restore_snapshot)).
     /// Built-ins are referenced, not copied.
     ///
+    /// The **global environment** comes along (KSNP v6): every global binding
+    /// the script made or changed (`var`, function, `let` / `const` / `class`,
+    /// properties put on the global object) is captured with its value, and
+    /// [`restore_snapshot`](Self::restore_snapshot) writes it into the
+    /// target's globals — so a restored closure reading a global sees the
+    /// snapshot's value. A global whose value no snapshot can carry (an
+    /// embedder's host object such as `console`) is left out: the target's
+    /// own binding stays.
+    ///
     /// Take it at quiescence: queued promise jobs are not part of a heap
     /// snapshot.
     ///
@@ -196,7 +293,21 @@ impl Interp {
             .iter()
             .filter_map(|v| v.as_handle().map(Handle::from_raw))
             .collect();
-        let snap = capture_with(&mut self.realm, &handles, &ctx)?;
+        let mut globals = self.user_globals(&ctx);
+        let snap = match capture_with_globals(&mut self.realm, &handles, &globals, &ctx) {
+            Ok(snap) => snap,
+            Err(_) => {
+                // Some global reaches a cell no snapshot carries (a host
+                // object): keep the globals that capture on their own, and let
+                // the roots decide whether the snapshot can be taken at all.
+                globals.retain(|(_, v, _)| {
+                    v.as_handle().is_none_or(|raw| {
+                        capture_with(&mut self.realm, &[Handle::from_raw(raw)], &ctx).is_ok()
+                    })
+                });
+                capture_with_globals(&mut self.realm, &handles, &globals, &ctx)?
+            }
+        };
         Ok(crate::snapshot::serialize(&snap))
     }
 
@@ -238,11 +349,49 @@ impl Interp {
             registry: &mut self.symbol_registry,
             registry_keys: &mut self.symbol_registry_keys,
         };
-        let handles = crate::snapshot::restore_with(&mut self.realm, snap, &mut host)?;
-        Ok(handles
+        let restored = crate::snapshot::restore_full(&mut self.realm, snap, &mut host)?;
+        self.install_snapshot_globals(&restored.globals);
+        Ok(restored
+            .roots
             .into_iter()
             .map(|h| NanBox::handle(h.to_raw()))
             .collect())
+    }
+
+    /// Writes a snapshot's global bindings into this interpreter's global
+    /// environment: an existing binding is assigned (a `const` included — the
+    /// snapshot's value *is* its initialization), a missing one is declared
+    /// with the captured kind, and a `var` also lands on the global object.
+    fn install_snapshot_globals(&mut self, globals: &[(String, NanBox, u8)]) {
+        if globals.is_empty() {
+            return;
+        }
+        let scope = self.global_scope.clone();
+        let g = self.global_object();
+        for (name, value, kind) in globals {
+            let bound = scope.has_local(name);
+            if bound {
+                scope.set(name, *value);
+            }
+            match *kind {
+                GLOBAL_VAR => {
+                    if let Some(g) = g {
+                        self.realm.set_property(g, name, *value);
+                    }
+                }
+                k if !bound => {
+                    if k == GLOBAL_CONST {
+                        scope.declare_const(name, *value);
+                    } else {
+                        scope.declare(name, *value);
+                    }
+                    scope.mark_lexical(name);
+                }
+                _ => {}
+            }
+        }
+        // Compiled code validated global binding addresses under the epoch.
+        crate::env::bump_global_binding_epoch();
     }
 }
 

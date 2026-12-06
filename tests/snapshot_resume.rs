@@ -241,3 +241,104 @@ fn a_snapshot_needs_the_same_code() {
     let mut b = Interp::new();
     assert!(b.restore_snapshot(&bytes).is_err());
 }
+
+#[test]
+fn global_bindings_restore_with_the_heap() {
+    // Runtime A runs the program, then moves its globals on: a `var`, a
+    // `let`, a `const` object mutated in place, a function, a global made
+    // after the definitions, and a property put on the global object.
+    let defs = "var counter = 0; let hits = 0; const cfg = { k: 1 };
+                function inc() { hits++; return ++counter; }";
+    let mut a = Interp::new();
+    run(&mut a, defs);
+    let inc = run(
+        &mut a,
+        "inc(); counter = 40; hits = 7; cfg.k = 9; var late = 'made later';
+         globalThis.prop = [1, 2]; inc",
+    );
+    let bytes = a.snapshot(&[inc]).expect("snapshot");
+    drop(a);
+
+    // Runtime B holds the same code but its own (fresh) global state.
+    let mut b = Interp::new();
+    run(&mut b, defs);
+    let restored = b.restore_snapshot(&bytes).expect("restore");
+    b.declare_global("snap", restored[0]);
+    // The restored closure reads the snapshot's globals, not B's.
+    assert_eq!(show(&mut b, "snap()"), "41");
+    assert_eq!(show(&mut b, "counter + ' ' + hits"), "41 8");
+    // B's own `inc` (same code) sees them too: the globals were replaced.
+    assert_eq!(show(&mut b, "inc()"), "42");
+    assert_eq!(show(&mut b, "cfg.k + ' ' + late"), "9 made later");
+    assert_eq!(
+        show(&mut b, "prop.join() + ' ' + globalThis.prop.length"),
+        "1,2 2"
+    );
+    // Kinds survive: `cfg` is still `const`, `late` a global-object property.
+    assert_eq!(
+        show(&mut b, "try { cfg = 1; 'assigned' } catch (e) { e.name }"),
+        "TypeError"
+    );
+    assert_eq!(
+        show(
+            &mut b,
+            "Object.getOwnPropertyNames(globalThis).includes('late')"
+        ),
+        "true"
+    );
+    // Untouched built-ins are not captured (the target keeps its own).
+    assert_eq!(
+        show(&mut b, "typeof Math.max + ' ' + (NaN !== NaN)"),
+        "function true"
+    );
+}
+
+#[test]
+fn globals_restore_into_a_runtime_with_other_values() {
+    let src = "let total = 5; const names = ['a', 'b'];
+               var add = function (n) { return total += n; }; add";
+    let mut a = Interp::new();
+    let v = run(&mut a, src);
+    run(&mut a, "add(100); names.push('c')");
+    let bytes = a.snapshot(&[v]).expect("snapshot");
+    let mut b = Interp::new();
+    // The function ids must exist: compile the same code (its own state is
+    // then replaced by the snapshot's).
+    run(&mut b, src);
+    b.restore_snapshot(&bytes).expect("restore");
+    assert_eq!(show(&mut b, "add(10) + ' ' + names.join('')"), "115 abc");
+}
+
+#[test]
+fn private_brands_restore_consistently() {
+    let defs = "class Box { #v; constructor(v) { this.#v = v; }
+                  get() { return this.#v; } static has(o) { return #v in o; } }";
+    let mut a = Interp::new();
+    run(&mut a, defs);
+    let pair = run(&mut a, "[Box, new Box(17)]");
+    let bytes = a.snapshot(&[pair]).expect("snapshot");
+    let mut b = Interp::new();
+    run(&mut b, defs);
+    // An unrelated class minted in B before the restore.
+    run(
+        &mut b,
+        "class Other { #v = 1; static has(o) { return #v in o; } }",
+    );
+    let restored = b.restore_snapshot(&bytes).expect("restore");
+    b.declare_global("snap", restored[0]);
+    // The restored class and instance agree on their (remapped) brand ...
+    assert_eq!(show(&mut b, "snap[1].get()"), "17");
+    assert_eq!(show(&mut b, "snap[0].has(snap[1])"), "true");
+    // ... which is no other class's: not `Other`, not a class made after the
+    // restore. (`Box` itself is the restored class now — the global was
+    // captured — so B's `new Box` is the snapshot's brand.)
+    assert_eq!(show(&mut b, "Other.has(snap[1])"), "false");
+    assert_eq!(
+        show(
+            &mut b,
+            "class Late { #v = 0; static has(o) { return #v in o; } }; Late.has(snap[1])"
+        ),
+        "false"
+    );
+    assert_eq!(show(&mut b, "Box === snap[0]"), "true");
+}
