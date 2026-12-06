@@ -2517,10 +2517,7 @@ impl Interp {
             return Ok(match op {
                 UnaryOp::Plus => NanBox::number(self.realm.to_number(p)),
                 UnaryOp::Minus => self.realm.neg(p),
-                #[cfg(feature = "std")]
                 UnaryOp::BitNot => self.realm.bit_not(p),
-                #[cfg(not(feature = "std"))]
-                UnaryOp::BitNot => return Err(ExecError::Unsupported("~ needs std")),
                 _ => unreachable!(),
             });
         }
@@ -3012,28 +3009,13 @@ impl Interp {
             BinaryOp::NotEq => NanBox::boolean(!self.realm.loose_equals(a, b)),
             BinaryOp::EqEqEq => NanBox::boolean(self.realm.strict_equals(a, b)),
             BinaryOp::NotEqEq => NanBox::boolean(!self.realm.strict_equals(a, b)),
-            #[cfg(feature = "std")]
             BinaryOp::Exp => self.realm.pow(a, b),
-            #[cfg(feature = "std")]
             BinaryOp::Shl => self.realm.shl(a, b),
-            #[cfg(feature = "std")]
             BinaryOp::Shr => self.realm.shr(a, b),
-            #[cfg(feature = "std")]
             BinaryOp::Ushr => self.realm.ushr(a, b),
-            #[cfg(feature = "std")]
             BinaryOp::BitAnd => self.realm.bit_and(a, b),
-            #[cfg(feature = "std")]
             BinaryOp::BitOr => self.realm.bit_or(a, b),
-            #[cfg(feature = "std")]
             BinaryOp::BitXor => self.realm.bit_xor(a, b),
-            #[cfg(not(feature = "std"))]
-            BinaryOp::Exp
-            | BinaryOp::Shl
-            | BinaryOp::Shr
-            | BinaryOp::Ushr
-            | BinaryOp::BitAnd
-            | BinaryOp::BitOr
-            | BinaryOp::BitXor => return Err(ExecError::Unsupported("** / bitwise need std")),
             BinaryOp::In => {
                 // The right operand must be an object (a primitive is a TypeError).
                 if !self.is_object_value(b) {
@@ -3163,8 +3145,8 @@ impl Interp {
     /// `OrdinaryHasInstance(C, O)` for `Function.prototype[Symbol.hasInstance]`:
     /// `false` if `C` is not callable; a bound function defers to its target;
     /// otherwise walk `O`'s `[[Prototype]]` chain for `C.prototype`. `instance_of`
-    /// already implements this (and skips the default `@@hasInstance` to avoid
-    /// recursion), so delegate with the arguments in instanceof order.
+    /// shares these steps (`ordinary_instance_of`) after its `@@hasInstance`
+    /// lookup; delegate there with the arguments in instanceof order.
     pub(crate) fn ordinary_has_instance(
         &mut self,
         c: NanBox,
@@ -3179,7 +3161,10 @@ impl Interp {
         if !self.is_callable(ch) {
             return Ok(false);
         }
-        self.instance_of(o, c)
+        // Not `instance_of`: that is InstanceofOperator, which would look up
+        // `C[@@hasInstance]` again — a user method that calls this one would
+        // recurse forever.
+        self.ordinary_instance_of(o, c)
     }
 
     pub(crate) fn instance_of(&mut self, obj: NanBox, ctor: NanBox) -> Result<bool, ExecError> {
@@ -3215,6 +3200,14 @@ impl Interp {
                 return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
             }
         }
+        self.ordinary_instance_of(obj, ctor)
+    }
+
+    /// The steps of `instanceof` after `GetMethod(C, @@hasInstance)` found no
+    /// user method: OrdinaryHasInstance(`ctor`, `obj`), which never consults
+    /// `@@hasInstance` itself (only a bound function's target goes back through
+    /// InstanceofOperator).
+    fn ordinary_instance_of(&mut self, obj: NanBox, ctor: NanBox) -> Result<bool, ExecError> {
         // The RHS must be a callable object (without a `[Symbol.hasInstance]`); a
         // primitive or a non-constructor object is a TypeError.
         let Some(ch) = ctor.as_handle().map(Handle::from_raw) else {

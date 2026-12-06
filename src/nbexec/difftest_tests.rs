@@ -2846,6 +2846,43 @@ fn instanceof_script_ctor_fast_path_keeps_observable_steps() {
     );
 }
 
+/// `Function.prototype[@@hasInstance]` is OrdinaryHasInstance, which never
+/// looks `@@hasInstance` up again: a user method that defers to it (on a
+/// function or a class) answers instead of recursing until the stack
+/// overflows. A bound function is the exception — OrdinaryHasInstance on one
+/// is InstanceofOperator on its target, so the target's method does run.
+#[test]
+fn default_has_instance_called_from_a_user_has_instance_does_not_recurse() {
+    let src = r#"
+        var r = [];
+        function F() {}
+        Object.defineProperty(F, Symbol.hasInstance, {
+            value(v) { return Function.prototype[Symbol.hasInstance].call(this, v); }
+        });
+        r.push(new F() instanceof F, ({}) instanceof F, 1 instanceof F);
+        class C { static [Symbol.hasInstance](v) { return Function.prototype[Symbol.hasInstance].call(this, v); } }
+        class D extends C {}
+        r.push(new C() instanceof C, new D() instanceof C, new C() instanceof D, 1 instanceof C);
+        r.push(new F() instanceof F.bind(null));
+        var calls = 0;
+        function G() {}
+        Object.defineProperty(G, Symbol.hasInstance, {
+            value(v) { calls++; return Function.prototype[Symbol.hasInstance].call(this, v); }
+        });
+        var bound = G.bind(null);
+        r.push(Function.prototype[Symbol.hasInstance].call(bound, new G()), calls);
+        r.push(Function.prototype[Symbol.hasInstance].call(G, new G()), calls);
+        var hot = 0;
+        for (var i = 0; i < 3000; i++) if (new F() instanceof F && !({} instanceof F)) hot++;
+        r.push(hot);
+        r.join()
+    "#;
+    assert_eq!(
+        run(src),
+        "true,false,false,true,true,false,false,true,true,1,true,1,3000"
+    );
+}
+
 /// An anonymous function under a static key of an object literal is named
 /// after the key (NamedEvaluation), with the same `name` descriptor, order of
 /// definition, and accessor replacement as the run-time naming path.

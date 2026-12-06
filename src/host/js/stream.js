@@ -788,11 +788,7 @@ Object.getOwnPropertyNames(W).forEach(function (k) {
 // `duplex instanceof Writable` holds, as in Node.
 Object.defineProperty(Writable, Symbol.hasInstance, {
   value: function (obj) {
-    // OrdinaryHasInstance, spelled out.
-    if (obj === null || (typeof obj !== "object" && typeof obj !== "function")) return false;
-    for (var p = Object.getPrototypeOf(obj); p !== null; p = Object.getPrototypeOf(p)) {
-      if (p === this.prototype) return true;
-    }
+    if (Function.prototype[Symbol.hasInstance].call(this, obj)) return true;
     if (this !== Writable) return false;
     return !!(obj && obj._writableState && obj instanceof Duplex);
   }

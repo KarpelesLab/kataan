@@ -280,3 +280,39 @@ fn forced_deopt_exits_match_the_interpreter() {
         assert_eq!(got, want, "{envs:?}: stderr: {err}");
     }
 }
+
+/// A user `@@hasInstance` that calls `Function.prototype[@@hasInstance]`
+/// (OrdinaryHasInstance, which must not consult `@@hasInstance` again)
+/// answers on every tier instead of overflowing the stack, hot loops
+/// included.
+#[test]
+fn default_has_instance_from_a_user_method_on_every_tier() {
+    let source = r#"
+        function F() {}
+        Object.defineProperty(F, Symbol.hasInstance, {
+            value(v) { return Function.prototype[Symbol.hasInstance].call(this, v); }
+        });
+        class C { static [Symbol.hasInstance](v) { return Function.prototype[Symbol.hasInstance].call(this, v); } }
+        class D extends C {}
+        const bf = F.bind(null);
+        let n = 0;
+        for (let i = 0; i < 5000; i++) {
+            const f = new F(), d = new D();
+            if (f instanceof F) n++;
+            if (!({} instanceof F)) n++;
+            if (d instanceof C && !(new C() instanceof D)) n++;
+            if (f instanceof bf) n++;
+        }
+        console.log(n);
+    "#;
+    for jit in ["0", "eager"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_kataan"))
+            .args(["run", "-e", source])
+            .env("KATAAN_JIT", jit)
+            .output()
+            .expect("spawn kataan");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stdout.trim(), "20000", "KATAAN_JIT={jit}: stderr: {stderr}");
+    }
+}
