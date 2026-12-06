@@ -472,23 +472,29 @@ on, deopt round-trips proven, no GC-safety holes under fuzz.
 
 ### 2.2 A conformant WASM engine + the full upstream suite
 
-**Status (2026-12-06): the official spec suite — SIMD and exception handling
-included — is wired in and fully passes; the JS API boundary is live, with
-real interface objects; the shared store is garbage-collected.**
+**Status (2026-12-06): the official spec suite — SIMD, exception handling,
+threads and multi-memory included — is wired in and fully passes; the JS API
+boundary is live, with real interface objects and shared memories that work
+across `$262.agent` workers; the shared store is garbage-collected, and linear
+memory counts as memory pressure.**
 `tests/wasm_spec_suite.rs` runs the WebAssembly spec repository's core suite at
 tag `wg-2.0` (vendored unmodified, Apache-2.0, in `testdata/wasm-spec/core/`,
 now with its `simd/` directory) plus the tail-call, extended-const and
 exception-handling proposal tests (`testdata/wasm-spec/proposals/`; EH: the
 proposal's `tag`/`throw`/`throw_ref`/`try_table` core tests and its legacy
-`throw`/`rethrow`/`try_catch`/`try_delegate` tests, commit `af287a73`). Every
-command — each module, `register`, action and assertion, with trap messages
-checked — is a gated test against the ledger `tests/wasm-spec-status.txt`,
-which is **empty: 54,597 / 54,597 commands pass** (148 core files incl. 58
-SIMD + 13 proposal files). It runs in about two seconds in debug, so it is
-part of the normal `cargo test`. Per proposal (a command counts under every
-feature its module uses, `mvp` when it uses none): mvp 18,052 · SIMD 25,356 ·
-bulk memory 8,837 · reference types 2,788 · multi-value 777 · sign-ext 760 ·
-sat-conversion 595 · tail-call 176 · exceptions 170 · extended-const 79 — all
+`throw`/`rethrow`/`try_catch`/`try_delegate` tests, commit `af287a73`), the
+threads proposal's tests (commit `cc535ada`: `atomic.wast`, the
+multi-threaded `thread`/`wait` scripts, and its `memory`/`exports`/`binary`
+files) and the multi-memory proposal's 37 test files (commit `cf8b5aa2`).
+Every command — each module, `register`, action and assertion, with trap
+messages checked — is a gated test against the ledger
+`tests/wasm-spec-status.txt`, which is **empty: 56,267 / 56,267 commands
+pass** (148 core files incl. 58 SIMD + 66 proposal files). It runs in about
+two seconds in debug, so it is part of the normal `cargo test`. Per proposal
+(a command counts under every feature its module uses, `mvp` when it uses
+none): mvp 18,440 · SIMD 25,356 · bulk memory 9,474 · reference types 2,792 ·
+multi-value 777 · sign-ext 760 · multi-memory 744 · sat-conversion 595 ·
+threads 465 · tail-call 176 · exceptions 170 · extended-const 79 — all
 passing.
 
 What it took (the engine was rebuilt; `src/wasm_rt/`):
@@ -587,7 +593,47 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
   an import travels through wasm as a `JSTag` exception — catchable there, and
   itself again when uncaught (`tests/wasm_exceptions.rs`). Chosen over
   multi-memory as the larger user-facing gap (toolchains emit it for C++
-  exceptions and `setjmp`/`longjmp`); multi-memory is next.
+  exceptions and `setjmp`/`longjmp`).
+- **Threads** (`src/wasm_rt/exec.rs`, `nbexec/wasm.rs`, tests
+  `tests/wasm_threads.rs`): shared memories (`(memory 1 2 shared)`, limits
+  flag `0x03`, a maximum required, matched exactly on import), every `0xfe`
+  instruction — atomic loads/stores and `rmw` add/sub/and/or/xor/xchg/cmpxchg
+  at every width, `memory.atomic.notify`/`wait32`/`wait64`, `atomic.fence` —
+  with natural-only alignment (`unaligned atomic` traps; `wait` on an unshared
+  memory traps). A shared memory's bytes are a `cell::SharedBlock`, the same
+  audited primitive as a `SharedArrayBuffer` (it gained `from_vec` and a
+  fallible `try_resize`; growth is in place). The interpreter stays `no_std`:
+  a wait that must block, a notify on a shared memory and a scheduling point
+  every 1,024 shared atomic accesses leave through special host-call ids
+  (`HOST_ATOMIC_WAIT`/`NOTIFY`/`YIELD`; a host without agents gets
+  `lone_agent_atomic`'s answers). JS API: `new WebAssembly.Memory({initial,
+  maximum, shared: true})` and exported shared memories have a frozen
+  `SharedArrayBuffer` `buffer` over the same block (a new one after growth, the
+  old one not detached). Wait/notify go through the `$262.agent` pool's waiter
+  lists keyed by (block, byte index) — so `memory.atomic.wait` is woken by a
+  worker's `Atomics.notify` and vice versa — and the scheduling point hands the
+  baton over, so a wasm spin loop on an atomic load lets the worker it waits
+  for run. The `.wast` runner runs the scripts' `thread`/`wait` commands
+  cooperatively (one store; a thread runs when waited for or when a wait would
+  block, until someone notifies), a deterministic sequentially consistent
+  interleaving the scripts' checks admit.
+- **Multi-memory:** any number of memories per module, memory indices on
+  loads/stores (memarg flag bit 6), SIMD and atomic accesses, `memory.size`/
+  `grow`/`fill`/`copy` (across two memories)/`init`, active data segments; the
+  WAT encoder takes the index forms. It changes 2.0 rules the other suites
+  check, so it is a switch (`WasmLimits::multi_memory`, on by default — the JS
+  API has it), off for the 2.0 files in the gate.
+- **External memory pressure** (`Realm::adjust_external_memory`,
+  `src/realm.rs`; test `external_memory_pressure_schedules_collections`): the
+  collector schedules by allocation count, which never saw linear memory or
+  large `ArrayBuffer`s. Every byte-store constructor, the store's memory
+  allocation/growth and `WebAssembly.Memory`/`grow` now report bytes; once the
+  bytes allocated since the last full collection reach the live external
+  bytes it left (at least 32 MiB) the next safepoint runs a full collection,
+  which recounts them (heap byte stores + the store's own memories). Peak RSS
+  over 20,000 iterations, before → after: 1-page instances 240 → 65 MB,
+  `new ArrayBuffer(65536)` 473 → 82 MB, `new WebAssembly.Memory({initial: 1})`
+  276 → 109 MB — flat at 100,000 iterations.
 - **Robustness:** `tests/wasm_fuzz.rs` mutates every module of the vendored
   suite (~4,000, valid and invalid) with a seeded PRNG — bit flips, interesting
   bytes, LEB128 blow-ups, insertions, deletions, truncations, splices — and
@@ -598,18 +644,27 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
 
 Remaining:
 
-- **Post-MVP proposals (prioritized):** multi-memory, threads + `Atomics` on
-  shared memory, relaxed SIMD, then function references / GC types.
+- **Post-MVP proposals (prioritized):** relaxed SIMD, then function
+  references / GC types, memory64.
+- **Threads edges:** a shared `WebAssembly.Memory` cannot itself be sent to a
+  worker (`$262.agent.broadcast` carries its `SharedArrayBuffer`, which JS
+  `Atomics` use; there is no `postMessage` to re-materialize the Memory and
+  instantiate over it in the worker); an old `SharedArrayBuffer` of a grown
+  shared memory reports the new length (its length is the block's); a wait in
+  a lone agent (no pool) times out at once instead of sleeping; without a
+  pool, a wasm notify does not see JS `Atomics.waitAsync` waiters (those are
+  then kept on the agent's own list).
 - **JS API edges:** the WPT `wasm/jsapi` suite is not vendored yet (BSD-3;
   would need its `wasm-module-builder.js` harness); `Table`/`Global`/`Memory`
   descriptor members of later proposals (`index`, `address`, `shared`), type
   reflection (`Tag.prototype.type`, …); `validate`/`Module` still accept a
   plain array of bytes (an extension kept for existing callers);
   `Exception`'s `stack` is a placeholder string.
-- **Store lifetime:** collection follows the JS collector's schedule
-  (allocation count), which does not see the bytes of store memories; a
-  minor collection frees only entities whose wrappers died young. Exceptions
-  thrown inside one long wasm call accumulate until the next collection.
+- **Store lifetime:** a minor collection frees only entities whose wrappers
+  died young (external pressure always forces a full one). Exceptions thrown
+  inside one long wasm call accumulate until the next collection; memory
+  freed outside a collection (a detached `ArrayBuffer`) is only noticed at
+  the next full collection's recount.
 - **Compiling tier:** lower validated WASM through the shared backend (2.1) for a
   real baseline/optimizing WASM tier on the shared GC + heap.
 - **Fuzzing:** a coverage-guided `cargo-fuzz` target on top of the
@@ -617,8 +672,8 @@ Remaining:
 - **WASI** (`wasi_snapshot_preview1` core) for running real `.wasm` CLIs.
 
 Exit: the upstream spec suite passes for MVP + reference-types + bulk-memory +
-multi-value + sign-ext + sat-conversion (**met**, plus SIMD, tail-call, exception handling and
-extended-const); JS↔WASM round-trips real modules (**met** for live
+multi-value + sign-ext + sat-conversion (**met**, plus SIMD, tail-call, exception handling,
+threads, multi-memory and extended-const); JS↔WASM round-trips real modules (**met** for live
 tables/globals/memories, externref and re-entrancy); validator rejects
 malformed modules under fuzz (**met** — deterministic mutation, no panics).
 
