@@ -9,7 +9,10 @@
 //!   non-trapping float-to-int, multi-value, bulk memory, reference types and
 //!   fixed-width SIMD) plus tail calls, extended-const and exception handling
 //!   (tags, `throw`/`throw_ref`/`try_table`, and the legacy `try`/`catch`/
-//!   `delegate`/`rethrow`, lowered to per-function handler regions),
+//!   `delegate`/`rethrow`, lowered to per-function handler regions) and
+//!   threads (shared memories, atomic accesses, `memory.atomic.wait`/`notify`
+//!   — blocking is the host's, through special host-call ids such as
+//!   [`HOST_ATOMIC_WAIT`](crate::wasm_rt::HOST_ATOMIC_WAIT)),
 //!   which at the same time lowers each function body into a compact internal
 //!   instruction array with resolved branch targets;
 //! * `exec` — a [`Store`](crate::wasm_rt::Store) holding every function, table, memory, global and
@@ -23,7 +26,9 @@
 //! * `compat` — the single-instance [`Instance`](crate::wasm_rt::Instance) façade the JS `WebAssembly`
 //!   builtin is written against.
 //!
-//! Pure, safe `alloc`-only Rust; no foreign code.
+//! Pure, safe `alloc`-only Rust; no foreign code. A shared memory's bytes are
+//! a [`SharedBlock`](crate::cell::SharedBlock), the audited primitive behind
+//! `SharedArrayBuffer`.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -38,7 +43,9 @@ mod validate;
 
 pub use compat::{HostFunc, Instance, InstanceState};
 pub use exec::{
-    EXCEPTION, Extern, HOST_MEMORY_FAULT, HostMemories, InstantiateError, MemHost, Store, StoreHost,
+    ATOMIC_YIELD_INTERVAL, EXCEPTION, Extern, HOST_ATOMIC_NOTIFY, HOST_ATOMIC_WAIT,
+    HOST_ATOMIC_YIELD, HOST_MEMORY_FAULT, HostMemories, InstantiateError, MemHost, Store,
+    StoreHost, lone_agent_atomic,
 };
 pub use gc::{Reach, Reached, StoreStats};
 
@@ -75,6 +82,9 @@ pub const FEATURE_SIMD: u32 = 128;
 /// Feature bit: exception handling (tags, `throw`, `throw_ref`, `try_table`,
 /// and the legacy `try`/`catch`/`catch_all`/`delegate`/`rethrow`).
 pub const FEATURE_EXCEPTIONS: u32 = 256;
+/// Feature bit: threads (shared memories, atomic memory accesses,
+/// `memory.atomic.wait`/`notify`, `atomic.fence`).
+pub const FEATURE_THREADS: u32 = 512;
 
 /// The bit pattern of a null reference in the engine's untyped value slots.
 pub(crate) const NULL_REF: u64 = u64::MAX;
@@ -333,6 +343,10 @@ pub struct MemType {
     pub min: u32,
     /// Maximum size in pages, if declared.
     pub max: Option<u32>,
+    /// A shared memory (threads proposal): its bytes may be accessed by
+    /// several agents at once, it never moves or detaches, and it must
+    /// declare a maximum.
+    pub shared: bool,
 }
 
 /// A global type: value type + mutability.
@@ -569,6 +583,9 @@ pub(crate) enum Op {
         lane: u8,
         offset: u32,
     },
+    /// A threads-proposal atomic memory access, by its `0xfe` sub-opcode
+    /// (`atomic.fence` lowers to nothing).
+    Atomic(MemArg),
 }
 
 /// A validated, lowered function body.

@@ -11,8 +11,8 @@ use super::decode::{MAX_PAGES, RawBody, Reader, ref_type, val_type};
 use super::{
     BrTarget, Code, ConstExpr, ConstOp, DataMode, ElemMode, ExternKind, FEATURE_BULK,
     FEATURE_EXCEPTIONS, FEATURE_EXTENDED_CONST, FEATURE_MULTI_VALUE, FEATURE_REF_TYPES,
-    FEATURE_SAT, FEATURE_SIGN_EXT, FEATURE_SIMD, FEATURE_TAIL_CALL, FuncType, Handler, ImportDesc,
-    MemArg, Module, Op, Region, Val, ValType, WasmRtError, simd,
+    FEATURE_SAT, FEATURE_SIGN_EXT, FEATURE_SIMD, FEATURE_TAIL_CALL, FEATURE_THREADS, FuncType,
+    Handler, ImportDesc, MemArg, Module, Op, Region, Val, ValType, WasmRtError, simd,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -54,6 +54,9 @@ pub(crate) fn validate_module(m: &mut Module, bodies: &[RawBody]) -> Result<(), 
             && max < mt.min
         {
             return err("size minimum must not be greater than maximum");
+        }
+        if mt.shared && mt.max.is_none() {
+            return err("shared memory must have maximum");
         }
         if mt.min > m.limits.max_mem_pages {
             return err("memory size exceeds limit");
@@ -201,6 +204,9 @@ pub(crate) fn validate_module(m: &mut Module, bodies: &[RawBody]) -> Result<(), 
         })
     {
         feats |= FEATURE_SIMD;
+    }
+    if m.mems.iter().any(|t| t.shared) {
+        feats |= FEATURE_THREADS;
     }
     let mut code = Vec::with_capacity(bodies.len());
     for (i, body) in bodies.iter().enumerate() {
@@ -1439,8 +1445,75 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
             }
         }
         0xfd => simd_step(c, r)?,
+        0xfe => atomic_step(c, r)?,
         _ => return err("illegal opcode"),
     }
+    Ok(())
+}
+
+/// `(log2 natural alignment, value type)` of the atomic access with `0xfe`
+/// sub-opcode `sub` (`0x00..=0x02`, `0x10..=0x4e`).
+fn atomic_info(sub: u32) -> Option<(u32, ValType)> {
+    Some(match sub {
+        0 | 1 => (2, I32),
+        2 => (3, I64),
+        0x10..=0x4e => [
+            (2, I32),
+            (3, I64),
+            (0, I32),
+            (1, I32),
+            (0, I64),
+            (1, I64),
+            (2, I64),
+        ][((sub - 0x10) % 7) as usize],
+        _ => return None,
+    })
+}
+
+/// Validates and lowers one `0xfe`-prefixed (threads) instruction.
+fn atomic_step(c: &mut Checker, r: &mut Reader) -> Result<(), WasmRtError> {
+    c.features |= FEATURE_THREADS;
+    let sub = r.u32()?;
+    if sub == 3 {
+        // `atomic.fence`: every access is sequentially consistent here.
+        return Checker::zero_byte(r);
+    }
+    let (natural, t) = atomic_info(sub).ok_or(WasmRtError("illegal opcode"))?;
+    let align = r.u32()?;
+    let offset = r.u32()?;
+    if c.m.mems.is_empty() {
+        return err("unknown memory");
+    }
+    if align != natural {
+        return err("atomic alignment must be natural");
+    }
+    match sub {
+        0 => {
+            c.pop_many(&[I32, I32])?;
+            c.push(I32);
+        }
+        1 | 2 => {
+            c.pop_many(&[I32, t, I64])?;
+            c.push(I32);
+        }
+        0x10..=0x16 => {
+            c.pop_expect(I32)?;
+            c.push(t);
+        }
+        0x17..=0x1d => c.pop_many(&[I32, t])?,
+        0x48..=0x4e => {
+            c.pop_many(&[I32, t, t])?;
+            c.push(t);
+        }
+        _ => {
+            c.pop_many(&[I32, t])?;
+            c.push(t);
+        }
+    }
+    c.emit(Op::Atomic(MemArg {
+        op: sub as u8,
+        offset,
+    }));
     Ok(())
 }
 

@@ -200,6 +200,15 @@ impl SharedBlock {
         }
     }
 
+    /// A block holding `data` (no copy) — e.g. a WebAssembly shared memory's
+    /// initial pages.
+    #[must_use]
+    pub fn from_vec(data: Vec<u8>) -> Self {
+        SharedBlock {
+            data: core::cell::UnsafeCell::new(data),
+        }
+    }
+
     /// A read view of the block.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
@@ -228,6 +237,21 @@ impl SharedBlock {
         unsafe {
             (*self.data.get()).resize(new_len, 0);
         }
+    }
+
+    /// [`resize`](Self::resize) that reports an allocation failure (`false`,
+    /// the block unchanged) instead of aborting — a WebAssembly shared
+    /// memory's `memory.grow` fails with `-1` then.
+    #[must_use]
+    pub fn try_resize(&self, new_len: usize) -> bool {
+        // SAFETY: the baton grants the calling agent exclusive access (type docs).
+        #[allow(unsafe_code)]
+        let v = unsafe { &mut *self.data.get() };
+        if new_len > v.len() && v.try_reserve_exact(new_len - v.len()).is_err() {
+            return false;
+        }
+        v.resize(new_len, 0);
+        true
     }
 }
 

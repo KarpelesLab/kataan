@@ -389,6 +389,7 @@ impl<M: Deref<Target = Module>> Store<M> {
         for i in 0..self.mems.len() {
             if dead(&r.mems, &self.slots.mems, i) {
                 self.mems[i].data = Vec::new();
+                self.mems[i].shared = None;
                 self.mems[i].external = false;
                 self.slots.mems.release(i);
                 n += 1;
@@ -466,7 +467,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             globals: s.globals.live(),
             tags: s.tags.live(),
             exceptions: s.exns.live(),
-            memory_bytes: self.mems.iter().map(|m| m.data.len()).sum(),
+            memory_bytes: self.mems.iter().map(super::exec::MemInst::len).sum(),
             slots: self.instances.len()
                 + self.funcs.len()
                 + self.tables.len()

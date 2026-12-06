@@ -12,6 +12,7 @@ use super::{
     ConstExpr, ConstOp, DataMode, ElemMode, ExternKind, FuncType, GlobalType, ImportDesc,
     ImportHost, MemType, Module, NULL_REF, Op, PAGE_SIZE, TableType, Val, ValType, WasmRtError,
 };
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Deref;
@@ -47,12 +48,55 @@ pub(crate) struct TableInst {
 /// A linear-memory instance.
 #[derive(Debug, Clone)]
 pub(crate) struct MemInst {
+    /// The bytes of an unshared memory (empty for a shared one).
     pub(crate) data: Vec<u8>,
     pub(crate) max: Option<u32>,
     /// The host holds this memory's bytes (`data` is empty meanwhile): code
     /// of an instance using it must first ask the host for them with a
     /// [`HOST_MEMORY_FAULT`] call (see [`Store::set_memory_external`]).
     pub(crate) external: bool,
+    /// A shared memory's bytes: a Shared Data Block other agents (and JS
+    /// `SharedArrayBuffer`s) may hold too. Never external, never moved out.
+    pub(crate) shared: Option<SharedMem>,
+}
+
+/// The data block of a shared memory (threads proposal) — the same
+/// [`SharedBlock`](crate::cell::SharedBlock) a JS `SharedArrayBuffer` and
+/// the `$262.agent` scheduler use, so its accesses follow that type's
+/// contract (one agent runs at a time; each handoff orders them).
+#[derive(Clone)]
+pub(crate) struct SharedMem(pub(crate) Arc<crate::cell::SharedBlock>);
+
+impl core::fmt::Debug for SharedMem {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "SharedMem({} bytes)", self.0.as_slice().len())
+    }
+}
+
+impl MemInst {
+    /// The memory's bytes.
+    #[inline]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match &self.shared {
+            None => &self.data,
+            Some(b) => b.0.as_slice(),
+        }
+    }
+
+    /// The memory's bytes, mutable.
+    #[inline]
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+        match &self.shared {
+            None => &mut self.data,
+            Some(b) => b.0.as_mut_slice(),
+        }
+    }
+
+    /// The memory's size in bytes.
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.bytes().len()
+    }
 }
 
 /// A global instance.
@@ -92,6 +136,10 @@ enum Suspend {
     Host(u32, bool),
     /// The current instance's memory is held by the host.
     Fault,
+    /// A shared-memory wait/notify (or a scheduling yield) for the host: a
+    /// special host id ([`HOST_ATOMIC_WAIT`], …) and its arguments; an
+    /// `i32` result (if the id has one) is pushed when the host returns.
+    Atomic(usize, Vec<Val>),
 }
 
 /// The host-function id of a memory fault: the interpreter needs the bytes
@@ -99,6 +147,57 @@ enum Suspend {
 /// The one argument is the memory's address (as an `i32`); the host must put
 /// the bytes back and clear the mark before returning (no results).
 pub const HOST_MEMORY_FAULT: usize = usize::MAX;
+
+/// The host-function id of a `memory.atomic.wait32/64` that must block: the
+/// memory is shared and holds the expected value. Arguments: the memory's
+/// address and the effective byte address (`i32`s) and the timeout in
+/// nanoseconds (`i64`, negative: none). The host suspends the calling agent
+/// until a notify for that location (result `i32` 0, "ok") or the timeout
+/// (2, "timed-out"). The value check and the enqueueing are one critical
+/// section: the interpreter checks while it runs, so the host must enqueue
+/// before letting another agent run.
+pub const HOST_ATOMIC_WAIT: usize = usize::MAX - 1;
+
+/// The host-function id of a `memory.atomic.notify` on a shared memory:
+/// arguments the memory's address, the effective byte address and the
+/// maximum count (`i32`s; the count is unsigned); result the number of
+/// waiters woken (`i32`).
+pub const HOST_ATOMIC_NOTIFY: usize = usize::MAX - 2;
+
+/// The host-function id of a scheduling point: every
+/// [`ATOMIC_YIELD_INTERVAL`]th atomic access to a shared memory gives the
+/// host a chance to let other agents run (a spin loop over an atomic load
+/// must not starve the agent it waits for). No arguments, no results.
+pub const HOST_ATOMIC_YIELD: usize = usize::MAX - 3;
+
+/// Atomic accesses to shared memories between two [`HOST_ATOMIC_YIELD`]s.
+pub const ATOMIC_YIELD_INTERVAL: u32 = 1024;
+
+/// What a host without other agents answers for the special atomic host ids
+/// ([`HOST_ATOMIC_WAIT`], [`HOST_ATOMIC_NOTIFY`], [`HOST_ATOMIC_YIELD`]):
+/// nobody can notify a waiter, so a wait times out at once (an unbounded
+/// one too — the answer an infinitely patient host would reach, as the
+/// `$262.agent` deadlock breaker does), and a notify wakes nobody. `None`
+/// for any other id.
+#[must_use]
+pub fn lone_agent_atomic(id: usize) -> Option<Vec<Val>> {
+    match id {
+        HOST_ATOMIC_WAIT => Some(alloc::vec![Val::I32(2)]),
+        HOST_ATOMIC_NOTIFY => Some(alloc::vec![Val::I32(0)]),
+        HOST_ATOMIC_YIELD => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+/// The byte width of the atomic memory access with `0xfe` sub-opcode `sub`.
+#[inline]
+pub(crate) fn atomic_size(sub: u8) -> usize {
+    match sub {
+        0 | 1 => 4,
+        2 => 8,
+        _ => [4, 8, 1, 2, 1, 2, 4][usize::from(sub.wrapping_sub(0x10) % 7)],
+    }
+}
 
 /// The error message of an execution that ended with an uncaught wasm
 /// exception; the exception itself is the store's
@@ -211,6 +310,9 @@ struct ExecState {
     /// An exception a host function threw at the current position, to be
     /// raised there when the loop resumes.
     throwing: Option<u32>,
+    /// Atomic accesses to shared memories since the last
+    /// [`HOST_ATOMIC_YIELD`].
+    atomics: u32,
 }
 
 /// The address maps of one module instance.
@@ -234,7 +336,10 @@ pub struct HostMemories<'a>(&'a mut Vec<MemInst>);
 impl HostMemories<'_> {
     /// The bytes of memory `addr`.
     pub fn memory_mut(&mut self, addr: u32) -> Option<&mut Vec<u8>> {
-        self.0.get_mut(addr as usize).map(|m| &mut m.data)
+        self.0
+            .get_mut(addr as usize)
+            .filter(|m| m.shared.is_none())
+            .map(|m| &mut m.data)
     }
 }
 
@@ -319,7 +424,7 @@ fn trap<T>(m: &'static str) -> Result<T, WasmRtError> {
 /// Grows `data` by `delta` pages within `max` (and the 4 GiB / configured
 /// caps), returning the old page count or `None` on failure.
 fn grow_memory(m: &mut MemInst, delta: u32, limits: &crate::limits::WasmLimits) -> Option<u32> {
-    let old = (m.data.len() / PAGE_SIZE) as u32;
+    let old = (m.len() / PAGE_SIZE) as u32;
     let new = old.checked_add(delta)?;
     let cap = m
         .max
@@ -330,6 +435,10 @@ fn grow_memory(m: &mut MemInst, delta: u32, limits: &crate::limits::WasmLimits) 
         return None;
     }
     let bytes = (new as usize).checked_mul(PAGE_SIZE)?;
+    if let Some(b) = &m.shared {
+        // A shared memory grows in place: every agent's view sees it.
+        return b.0.try_resize(bytes).then_some(old);
+    }
     let extra = bytes - m.data.len();
     if m.data.try_reserve_exact(extra).is_err() {
         return None;
@@ -368,10 +477,15 @@ fn new_memory(ty: MemType, limits: &crate::limits::WasmLimits) -> Result<MemInst
     data.try_reserve_exact(bytes)
         .map_err(|_| WasmRtError("out of memory"))?;
     data.resize(bytes, 0);
+    let shared = ty.shared.then(|| {
+        let d = core::mem::take(&mut data);
+        SharedMem(Arc::new(crate::cell::SharedBlock::from_vec(d)))
+    });
     Ok(MemInst {
         data,
         max: ty.max,
         external: false,
+        shared,
     })
 }
 
@@ -503,7 +617,7 @@ impl<M: Deref<Target = Module>> Store<M> {
     /// If the size exceeds the caps or cannot be allocated.
     pub fn alloc_memory(&mut self, ty: MemType) -> Result<u32, WasmRtError> {
         let m = new_memory(ty, &self.limits)?;
-        self.mem_allocated += m.data.len();
+        self.mem_allocated += m.len();
         Ok(super::gc::place(&mut self.mems, &mut self.slots.mems, m))
     }
 
@@ -514,8 +628,35 @@ impl<M: Deref<Target = Module>> Store<M> {
             data: bytes,
             max,
             external: false,
+            shared: None,
         };
         super::gc::place(&mut self.mems, &mut self.slots.mems, m)
+    }
+
+    /// Allocates a shared memory over an existing Shared Data Block (whose
+    /// length should be a multiple of the page size) — how a host adopts a
+    /// shared memory another agent created.
+    pub fn alloc_shared_memory(
+        &mut self,
+        block: Arc<crate::cell::SharedBlock>,
+        max: Option<u32>,
+    ) -> u32 {
+        let m = MemInst {
+            data: Vec::new(),
+            max,
+            external: false,
+            shared: Some(SharedMem(block)),
+        };
+        super::gc::place(&mut self.mems, &mut self.slots.mems, m)
+    }
+
+    /// The Shared Data Block of memory `addr`, if it is a shared memory.
+    #[must_use]
+    pub fn memory_shared_block(&self, addr: u32) -> Option<Arc<crate::cell::SharedBlock>> {
+        self.mems
+            .get(addr as usize)
+            .and_then(|m| m.shared.as_ref())
+            .map(|b| b.0.clone())
     }
 
     /// Allocates a global of `ty` holding `val`.
@@ -645,12 +786,21 @@ impl<M: Deref<Target = Module>> Store<M> {
     /// The bytes of memory `addr`.
     #[must_use]
     pub fn memory(&self, addr: u32) -> Option<&[u8]> {
-        self.mems.get(addr as usize).map(|m| m.data.as_slice())
+        self.mems.get(addr as usize).map(MemInst::bytes)
     }
 
-    /// The bytes of memory `addr`, mutable.
+    /// The owned bytes of unshared memory `addr`, mutable (`None` for a
+    /// shared memory: see [`memory_bytes_mut`](Self::memory_bytes_mut)).
     pub fn memory_mut(&mut self, addr: u32) -> Option<&mut Vec<u8>> {
-        self.mems.get_mut(addr as usize).map(|m| &mut m.data)
+        self.mems
+            .get_mut(addr as usize)
+            .filter(|m| m.shared.is_none())
+            .map(|m| &mut m.data)
+    }
+
+    /// The bytes of memory `addr` (shared or not), mutable.
+    pub fn memory_bytes_mut(&mut self, addr: u32) -> Option<&mut [u8]> {
+        self.mems.get_mut(addr as usize).map(MemInst::bytes_mut)
     }
 
     /// Takes the count of linear-memory bytes allocated (new memories and
@@ -815,8 +965,8 @@ impl<M: Deref<Target = Module>> Store<M> {
             }
             (ImportDesc::Memory(mt), Extern::Memory(a)) => {
                 let mm = self.mems.get(a as usize).ok_or(bad.clone())?;
-                let pages = (mm.data.len() / PAGE_SIZE) as u32;
-                if !limits_ok(pages, mm.max, mt.min, mt.max) {
+                let pages = (mm.len() / PAGE_SIZE) as u32;
+                if mm.shared.is_some() != mt.shared || !limits_ok(pages, mm.max, mt.min, mt.max) {
                     return Err(bad);
                 }
             }
@@ -886,8 +1036,10 @@ impl<M: Deref<Target = Module>> Store<M> {
         imports: &[Extern],
         host: MemHost,
     ) -> Result<u32, InstantiateError> {
-        let mut h =
-            |i: usize, a: &[Val], s: &mut Store<M>| host(i, a, &mut HostMemories(&mut s.mems));
+        let mut h = |i: usize, a: &[Val], s: &mut Store<M>| match lone_agent_atomic(i) {
+            Some(r) => Ok(r),
+            None => host(i, a, &mut HostMemories(&mut s.mems)),
+        };
         self.instantiate_reentrant(module, imports, &mut h)
     }
 
@@ -954,7 +1106,7 @@ impl<M: Deref<Target = Module>> Store<M> {
         }
         for mt in &m.mems[m.n_mem_imports..] {
             let mem = new_memory(*mt, &self.limits).map_err(InstantiateError::Trap)?;
-            self.mem_allocated += mem.data.len();
+            self.mem_allocated += mem.len();
             d.mems
                 .push(super::gc::place(&mut self.mems, &mut self.slots.mems, mem));
         }
@@ -1119,8 +1271,10 @@ impl<M: Deref<Target = Module>> Store<M> {
         args: &[Val],
         host: MemHost,
     ) -> Result<Vec<Val>, WasmRtError> {
-        let mut h =
-            |i: usize, a: &[Val], s: &mut Store<M>| host(i, a, &mut HostMemories(&mut s.mems));
+        let mut h = |i: usize, a: &[Val], s: &mut Store<M>| match lone_agent_atomic(i) {
+            Some(r) => Ok(r),
+            None => host(i, a, &mut HostMemories(&mut s.mems)),
+        };
         self.invoke_reentrant(addr, args, &mut h)
     }
 
@@ -1195,6 +1349,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             fp,
             fuel: self.limits.fuel.unwrap_or(u64::MAX),
             throwing: None,
+            atomics: 0,
         };
         loop {
             let (addr, tail) = match self.run(&mut st, stack)? {
@@ -1204,6 +1359,15 @@ impl<M: Deref<Target = Module>> Store<M> {
                     let mems = self.instances[st.inst as usize].mems.clone();
                     for a in mems {
                         self.fault_in(a, host)?;
+                    }
+                    continue;
+                }
+                Suspend::Atomic(id, args) => {
+                    let r = host(id, &args, self)?;
+                    match (id, r.as_slice()) {
+                        (HOST_ATOMIC_YIELD, _) => {}
+                        (_, [Val::I32(v)]) => stack.push(u64::from(*v as u32)),
+                        _ => return trap("host function returned the wrong result types"),
                     }
                     continue;
                 }
@@ -1567,7 +1731,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                 }
                 Op::Load(ma) => {
                     let base = pop!() as u32;
-                    let data = &mem!().data;
+                    let data = mems[idata.mems[0] as usize].bytes();
                     let ea = u64::from(base) + u64::from(ma.offset);
                     let size: u64 = match ma.op {
                         0x29 | 0x2b => 8,
@@ -1595,7 +1759,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                 Op::Store(ma) => {
                     let v = pop!();
                     let base = pop!() as u32;
-                    let data = &mut mem!().data;
+                    let data = mem!().bytes_mut();
                     let ea = u64::from(base) + u64::from(ma.offset);
                     let size: usize = match ma.op {
                         0x37 | 0x39 => 8,
@@ -1609,8 +1773,117 @@ impl<M: Deref<Target = Module>> Store<M> {
                     let a = ea as usize;
                     data[a..a + size].copy_from_slice(&v.to_le_bytes()[..size]);
                 }
+                Op::Atomic(ma) => {
+                    let sub = ma.op;
+                    let size = atomic_size(sub);
+                    // Operands above the address: wait (expected, timeout),
+                    // cmpxchg (expected, replacement), loads none, the rest
+                    // one (notify's count, the stored/operand value).
+                    let (b, c) = match sub {
+                        1 | 2 | 0x48..=0x4e => {
+                            let c = pop!();
+                            (pop!(), c)
+                        }
+                        0x10..=0x16 => (0, 0),
+                        _ => (pop!(), 0),
+                    };
+                    let base = pop!() as u32;
+                    let mem_addr = idata.mems[0];
+                    let m = &mut mems[mem_addr as usize];
+                    let ea = u64::from(base) + u64::from(ma.offset);
+                    if ea % size as u64 != 0 {
+                        return trap("unaligned atomic");
+                    }
+                    if ea + size as u64 > m.len() as u64 {
+                        return trap("out of bounds memory access");
+                    }
+                    let a = ea as usize;
+                    let shared = m.shared.is_some();
+                    let data = m.bytes_mut();
+                    let mut buf = [0u8; 8];
+                    buf[..size].copy_from_slice(&data[a..a + size]);
+                    let old = u64::from_le_bytes(buf);
+                    let mask = if size == 8 {
+                        u64::MAX
+                    } else {
+                        (1u64 << (size * 8)) - 1
+                    };
+                    let new = match sub {
+                        // memory.atomic.notify: nobody can wait on an
+                        // unshared memory.
+                        0 => {
+                            if shared && b as u32 != 0 {
+                                save!();
+                                return Ok(Suspend::Atomic(
+                                    HOST_ATOMIC_NOTIFY,
+                                    alloc::vec![
+                                        Val::I32(mem_addr as i32),
+                                        Val::I32(ea as u32 as i32),
+                                        Val::I32(b as u32 as i32),
+                                    ],
+                                ));
+                            }
+                            stack.push(0);
+                            None
+                        }
+                        // memory.atomic.wait32/64: 1 "not-equal", 2
+                        // "timed-out" (a zero timeout), else the host blocks.
+                        1 | 2 => {
+                            if !shared {
+                                return trap("expected shared memory");
+                            }
+                            if old != b & mask {
+                                stack.push(1);
+                            } else if c == 0 {
+                                stack.push(2);
+                            } else {
+                                save!();
+                                return Ok(Suspend::Atomic(
+                                    HOST_ATOMIC_WAIT,
+                                    alloc::vec![
+                                        Val::I32(mem_addr as i32),
+                                        Val::I32(ea as u32 as i32),
+                                        Val::I64(c as i64),
+                                    ],
+                                ));
+                            }
+                            None
+                        }
+                        0x10..=0x16 => {
+                            stack.push(old);
+                            None
+                        }
+                        0x17..=0x1d => Some(b),
+                        0x48..=0x4e => {
+                            stack.push(old);
+                            (old == b & mask).then_some(c)
+                        }
+                        _ => {
+                            stack.push(old);
+                            Some(match (sub - 0x1e) / 7 {
+                                0 => old.wrapping_add(b),
+                                1 => old.wrapping_sub(b),
+                                2 => old & b,
+                                3 => old | b,
+                                4 => old ^ b,
+                                _ => b,
+                            })
+                        }
+                    };
+                    if let Some(v) = new {
+                        data[a..a + size].copy_from_slice(&(v & mask).to_le_bytes()[..size]);
+                    }
+                    if shared {
+                        st.atomics += 1;
+                        if st.atomics >= ATOMIC_YIELD_INTERVAL {
+                            st.atomics = 0;
+                            save!();
+                            return Ok(Suspend::Atomic(HOST_ATOMIC_YIELD, Vec::new()));
+                        }
+                    }
+                }
                 Op::MemorySize => {
-                    stack.push((mem!().data.len() / PAGE_SIZE) as u64);
+                    stack.push((mems[idata.mems[0] as usize].len() / PAGE_SIZE) as u64);
                 }
                 Op::MemoryGrow => {
                     let delta = pop!() as u32;
@@ -1655,7 +1928,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                     let n = pop!() as u32 as u64;
                     let s = pop!() as u32 as u64;
                     let d = pop!() as u32 as u64;
-                    let data = &mut mem!().data;
+                    let data = mem!().bytes_mut();
                     let len = data.len() as u64;
                     if s + n > len || d + n > len {
                         return trap("out of bounds memory access");
@@ -1666,7 +1939,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                     let n = pop!() as u32 as u64;
                     let v = pop!() as u8;
                     let d = pop!() as u32 as u64;
-                    let data = &mut mem!().data;
+                    let data = mem!().bytes_mut();
                     if d + n > data.len() as u64 {
                         return trap("out of bounds memory access");
                     }
@@ -1799,7 +2072,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                     let lane_op = (84..=91).contains(&op);
                     let v = if store || lane_op { pop128(stack) } else { 0 };
                     let base = pop!() as u32;
-                    let data = &mut mem!().data;
+                    let data = mem!().bytes_mut();
                     let ea = u64::from(base) + u64::from(offset);
                     if ea + size as u64 > data.len() as u64 {
                         return trap("out of bounds memory access");
@@ -1847,10 +2120,11 @@ fn table_init(t: &mut TableInst, e: &ElemInst, d: u32, s: u32, n: u32) -> Result
 
 fn memory_init(m: &mut MemInst, data: &[u8], d: u32, s: u32, n: u32) -> Result<(), WasmRtError> {
     let (d, s, n) = (u64::from(d), u64::from(s), u64::from(n));
-    if s + n > data.len() as u64 || d + n > m.data.len() as u64 {
+    if s + n > data.len() as u64 || d + n > m.len() as u64 {
         return trap("out of bounds memory access");
     }
-    m.data[d as usize..(d + n) as usize].copy_from_slice(&data[s as usize..(s + n) as usize]);
+    m.bytes_mut()[d as usize..(d + n) as usize]
+        .copy_from_slice(&data[s as usize..(s + n) as usize]);
     Ok(())
 }
 

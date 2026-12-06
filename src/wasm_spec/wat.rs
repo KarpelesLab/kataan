@@ -30,6 +30,59 @@ pub const F_REF_TYPES: u32 = crate::wasm_rt::FEATURE_REF_TYPES;
 pub const F_SIMD: u32 = crate::wasm_rt::FEATURE_SIMD;
 /// Feature bit: exception handling.
 pub const F_EXCEPTIONS: u32 = crate::wasm_rt::FEATURE_EXCEPTIONS;
+/// Feature bit: threads (shared memories, atomics).
+pub const F_THREADS: u32 = crate::wasm_rt::FEATURE_THREADS;
+
+/// The `0xfe` sub-opcode and natural alignment (log2) of the threads
+/// proposal's memory instruction `kw` (`atomic.fence` excluded).
+fn atomic_op(kw: &str) -> Option<(u32, u32)> {
+    match kw {
+        "memory.atomic.notify" => return Some((0, 2)),
+        "memory.atomic.wait32" => return Some((1, 2)),
+        "memory.atomic.wait64" => return Some((2, 3)),
+        _ => {}
+    }
+    // Seven access shapes per group, in opcode order.
+    const SHAPES: [(&str, &str, u32); 7] = [
+        ("i32", "", 2),
+        ("i64", "", 3),
+        ("i32", "8", 0),
+        ("i32", "16", 1),
+        ("i64", "8", 0),
+        ("i64", "16", 1),
+        ("i64", "32", 2),
+    ];
+    let (ty, rest) = kw.split_once(".atomic.")?;
+    let (group, suffix) = if let Some(w) = rest.strip_prefix("load") {
+        (0, w)
+    } else if let Some(w) = rest.strip_prefix("store") {
+        (1, w)
+    } else {
+        let rest = rest.strip_prefix("rmw")?;
+        let (w, op) = rest.split_once('.')?;
+        let (op, unsigned) = match op.strip_suffix("_u") {
+            Some(o) => (o, true),
+            None => (op, false),
+        };
+        if unsigned == w.is_empty() {
+            return None;
+        }
+        let g = ["add", "sub", "and", "or", "xor", "xchg", "cmpxchg"]
+            .iter()
+            .position(|n| *n == op)?;
+        (2 + g as u32, w)
+    };
+    // Loads of a narrower width carry `_u`; stores and rmw widths do not.
+    let width = if group == 0 && !suffix.is_empty() {
+        suffix.strip_suffix("_u")?
+    } else {
+        suffix
+    };
+    let k = SHAPES
+        .iter()
+        .position(|(t, w, _)| *t == ty && *w == width)?;
+    Some((0x10 + group * 7 + k as u32, SHAPES[k].2))
+}
 
 type R<T> = Result<T, String>;
 
@@ -1135,6 +1188,18 @@ impl Ctx {
         Ok(())
     }
 
+    /// A memory type's limits, with the threads proposal's `shared` flag.
+    fn mem_limits(&mut self, c: &mut Cur, out: &mut Vec<u8>) -> R<()> {
+        let at = out.len();
+        Self::limits(c, out)?;
+        if c.peek_atom() == Some("shared") {
+            c.next();
+            out[at] |= 2;
+            self.features |= F_THREADS;
+        }
+        Ok(())
+    }
+
     fn global_type(&mut self, c: &mut Cur, out: &mut Vec<u8>) -> R<()> {
         let (t, m) = match c.next() {
             Some(Sx::Atom(a)) => (val_type(a)?, 0),
@@ -1175,7 +1240,7 @@ impl Ctx {
             }
             "memory" => {
                 out.push(2);
-                Self::limits(c, out)?;
+                self.mem_limits(c, out)?;
             }
             "global" => {
                 out.push(3);
@@ -1283,7 +1348,7 @@ impl Ctx {
             return Ok(());
         }
         let mut b = Vec::new();
-        Self::limits(c, &mut b)?;
+        self.mem_limits(c, &mut b)?;
         c.end()?;
         mems.add(|o| o.extend_from_slice(&b));
         Ok(())
@@ -1924,6 +1989,17 @@ impl Ctx {
         if let Some(i) = MEMORY.iter().position(|(n, _)| *n == kw) {
             out.push(0x28 + i as u8);
             return Self::memarg(c, MEMORY[i].1, out);
+        }
+        if kw == "atomic.fence" {
+            self.features |= F_THREADS;
+            out.extend_from_slice(&[0xfe, 0x03, 0x00]);
+            return Ok(());
+        }
+        if let Some((sub, natural)) = atomic_op(kw) {
+            self.features |= F_THREADS;
+            out.push(0xfe);
+            leb_u(u64::from(sub), out);
+            return Self::memarg(c, natural, out);
         }
         if let Some(&(_, sub)) = SIMD_PLAIN.iter().find(|(n, _)| *n == kw) {
             self.features |= F_SIMD;

@@ -5,7 +5,8 @@
 //! interleaved with commands — `register`, `invoke`/`get` actions and the
 //! assertions `assert_return`, `assert_trap`, `assert_exhaustion`,
 //! `assert_invalid`, `assert_malformed`, `assert_unlinkable` and
-//! `assert_uninstantiable` (and `assert_exception`). [`run_script`](crate::wasm_spec::run_script) executes a whole script against one
+//! `assert_uninstantiable` (and `assert_exception`), plus the threads
+//! proposal's `thread`/`wait` (threads run cooperatively, see `Runner`). [`run_script`](crate::wasm_spec::run_script) executes a whole script against one
 //! shared store (with the suite's `spectest` host module registered) and
 //! reports the outcome of every command, so a test gate can track exactly which
 //! assertions pass. Text modules are compiled by a complete WAT encoder
@@ -29,7 +30,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use sexpr::Sx;
 
-pub use wat::{F_BULK, F_EXCEPTIONS, F_MULTI_VALUE, F_REF_TYPES, F_SAT, F_SIGN_EXT, F_SIMD};
+pub use wat::{
+    F_BULK, F_EXCEPTIONS, F_MULTI_VALUE, F_REF_TYPES, F_SAT, F_SIGN_EXT, F_SIMD, F_THREADS,
+};
 
 /// A spec-test command over a single instantiated module.
 #[derive(Clone, Debug, PartialEq)]
@@ -314,6 +317,16 @@ impl ModErr {
 
 /// The script interpreter state: one store shared by every module, the
 /// registry of named export sets, and the current/named instances.
+///
+/// Threads (`(thread $T (shared (module $M))* command*)`, the threads
+/// proposal's scripts) run in the same store with a registry and names of
+/// their own (only the `shared` modules and `spectest` are visible). They are
+/// scheduled cooperatively and deterministically: a thread runs, to
+/// completion, when a `(wait $T)` asks for it or when a running
+/// `memory.atomic.wait` would block — then every not-yet-started thread
+/// runs in turn until one notifies the waiter (else the wait times out).
+/// Every sequentially consistent interleaving this produces is one the
+/// scripts' checks admit.
 struct Runner {
     store: Store<Rc<Module>>,
     registry: BTreeMap<String, Vec<(String, Extern)>>,
@@ -321,11 +334,23 @@ struct Runner {
     current: Option<u32>,
     features: BTreeMap<u32, u32>,
     limits: crate::limits::WasmLimits,
+    /// Every thread the script declared, in declaration order.
+    threads: Vec<Thread>,
+    /// Blocked `memory.atomic.wait`s: `(id, memory, byte address, woken)`.
+    waiters: Vec<(u64, u32, u32, bool)>,
+    next_waiter: u64,
+    /// Outcomes of thread commands not yet handed to the caller.
+    pending: Vec<Outcome>,
 }
 
-/// Host functions of the `spectest` module: every `print*` is a no-op.
-fn host(_id: usize, _args: &[Val]) -> Result<Vec<Val>, crate::wasm_rt::WasmRtError> {
-    Ok(Vec::new())
+/// A script thread: its commands, its own registry and names, and whether
+/// it has started (`Some(false)`: running) or finished (`Some(true)`).
+struct Thread {
+    name: String,
+    cmds: Vec<Sx>,
+    registry: BTreeMap<String, Vec<(String, Extern)>>,
+    named: BTreeMap<String, u32>,
+    state: Option<bool>,
 }
 
 impl Runner {
@@ -337,9 +362,140 @@ impl Runner {
             current: None,
             features: BTreeMap::new(),
             limits,
+            threads: Vec::new(),
+            waiters: Vec::new(),
+            next_waiter: 0,
+            pending: Vec::new(),
         };
         r.register_spectest()?;
         Ok(r)
+    }
+
+    /// Runs `f` over the store with this runner as the re-entrant host: the
+    /// store is moved out for the call and handed back to the runner around
+    /// each host call (so a blocking wait can run other threads in it).
+    fn with_store<T>(
+        &mut self,
+        f: impl FnOnce(&mut Store<Rc<Module>>, crate::wasm_rt::StoreHost<Rc<Module>>) -> T,
+    ) -> T {
+        let mut store = core::mem::replace(&mut self.store, Store::new(self.limits));
+        let r = {
+            let me: &mut Self = self;
+            let mut host = |id: usize, args: &[Val], st: &mut Store<Rc<Module>>| {
+                core::mem::swap(st, &mut me.store);
+                let r = me.host_call(id, args);
+                core::mem::swap(st, &mut me.store);
+                r
+            };
+            f(&mut store, &mut host)
+        };
+        self.store = store;
+        r
+    }
+
+    /// The host functions: `spectest`'s `print*` (no-ops) and the threads
+    /// proposal's wait/notify.
+    fn host_call(
+        &mut self,
+        id: usize,
+        args: &[Val],
+    ) -> Result<Vec<Val>, crate::wasm_rt::WasmRtError> {
+        let arg = |i: usize| match args.get(i) {
+            Some(Val::I32(v)) => *v as u32,
+            _ => 0,
+        };
+        match id {
+            crate::wasm_rt::HOST_ATOMIC_NOTIFY => {
+                let (mem, ea, mut count) = (arg(0), arg(1), arg(2));
+                let mut woken = 0;
+                for w in &mut self.waiters {
+                    if count == 0 {
+                        break;
+                    }
+                    if !w.3 && w.1 == mem && w.2 == ea {
+                        w.3 = true;
+                        count -= 1;
+                        woken += 1;
+                    }
+                }
+                Ok(vec![Val::I32(woken)])
+            }
+            crate::wasm_rt::HOST_ATOMIC_WAIT => {
+                let me = self.next_waiter;
+                self.next_waiter += 1;
+                self.waiters.push((me, arg(0), arg(1), false));
+                let ok = loop {
+                    if self.waiters.iter().any(|w| w.0 == me && w.3) {
+                        break true;
+                    }
+                    let Some(t) = self.threads.iter().position(|t| t.state.is_none()) else {
+                        break false;
+                    };
+                    self.run_thread(t);
+                };
+                self.waiters.retain(|w| w.0 != me);
+                Ok(vec![Val::I32(if ok { 0 } else { 2 })])
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Runs thread `t` to completion in its own context.
+    fn run_thread(&mut self, t: usize) {
+        self.threads[t].state = Some(false);
+        let cmds = core::mem::take(&mut self.threads[t].cmds);
+        let registry = core::mem::replace(
+            &mut self.registry,
+            core::mem::take(&mut self.threads[t].registry),
+        );
+        let named =
+            core::mem::replace(&mut self.named, core::mem::take(&mut self.threads[t].named));
+        let current = self.current.take();
+        for c in &cmds {
+            let o = self.command(c);
+            self.pending.push(o);
+        }
+        self.threads[t].registry = core::mem::replace(&mut self.registry, registry);
+        self.threads[t].named = core::mem::replace(&mut self.named, named);
+        self.current = current;
+        self.threads[t].state = Some(true);
+    }
+
+    /// `(thread $T (shared (module $M))* command*)`: declares the thread
+    /// (it runs when waited for, or when a wait would block).
+    fn declare_thread(&mut self, l: &[Sx]) -> R<()> {
+        let name = l
+            .get(1)
+            .and_then(Sx::atom)
+            .filter(|a| a.starts_with('$'))
+            .ok_or("expected a thread name")?;
+        let mut named = BTreeMap::new();
+        let mut i = 2;
+        while let Some(sh) = l.get(i).filter(|x| x.head() == Some("shared")) {
+            for m in &sh.list().unwrap_or(&[])[1..] {
+                let id = m
+                    .list()
+                    .filter(|ml| ml.first().and_then(Sx::atom) == Some("module"))
+                    .and_then(|ml| ml.get(1))
+                    .and_then(Sx::atom)
+                    .ok_or("expected (module $name)")?;
+                let inst = self.instance(Some(id))?;
+                named.insert(String::from(id), inst);
+            }
+            i += 1;
+        }
+        let mut registry = BTreeMap::new();
+        if let Some(st) = self.registry.get("spectest") {
+            registry.insert(String::from("spectest"), st.clone());
+        }
+        self.threads.push(Thread {
+            name: String::from(name),
+            cmds: l[i..].to_vec(),
+            registry,
+            named,
+            state: None,
+        });
+        Ok(())
     }
 
     fn register_spectest(&mut self) -> R<()> {
@@ -401,6 +557,7 @@ impl Runner {
             .alloc_memory(MemType {
                 min: 1,
                 max: Some(2),
+                shared: false,
             })
             .map_err(e)?;
         ex.push((String::from("memory"), Extern::Memory(m)));
@@ -482,9 +639,9 @@ impl Runner {
                 })?;
             imports.push(ext);
         }
+        let m = Rc::new(m);
         let inst = self
-            .store
-            .instantiate(Rc::new(m), &imports, &mut host)
+            .with_store(|st, host| st.instantiate_reentrant(m, &imports, host))
             .map_err(|e| match e {
                 InstantiateError::Link(x) => ModErr::Link(String::from(x.0)),
                 InstantiateError::Trap(x) => ModErr::Trap(String::from(x.0)),
@@ -532,8 +689,7 @@ impl Runner {
                     return Err(format!("no exported function {name}"));
                 };
                 let r = self
-                    .store
-                    .invoke(f, &args, &mut host)
+                    .with_store(|st, host| st.invoke_reentrant(f, &args, host))
                     .map_err(|e| String::from(e.0));
                 // (An uncaught exception is reported by its message.)
                 self.store.take_exception();
@@ -569,6 +725,8 @@ impl Runner {
             "assert_unlinkable" => "assert_unlinkable",
             "assert_uninstantiable" => "assert_uninstantiable",
             "assert_exception" => "assert_exception",
+            "thread" => "thread",
+            "wait" => "wait",
             _ => "unknown",
         };
         let mut out = Outcome {
@@ -694,6 +852,22 @@ impl Runner {
                         Ok(_) => Err(String::from("module linked")),
                     }
                 }
+                "thread" => self.declare_thread(l),
+                "wait" => {
+                    let name = l.get(1).and_then(Sx::atom).ok_or("expected a thread")?;
+                    let t = self
+                        .threads
+                        .iter()
+                        .rposition(|t| t.name == name)
+                        .ok_or_else(|| format!("unknown thread {name}"))?;
+                    match self.threads[t].state {
+                        None => self.run_thread(t),
+                        // Waiting for a thread blocked further up this stack.
+                        Some(false) => return Err(format!("thread {name} cannot finish")),
+                        Some(true) => {}
+                    }
+                    Ok(())
+                }
                 _ => Err(format!("unknown command {head}")),
             }
         })();
@@ -728,7 +902,13 @@ pub fn run_script(src: &str, limits: &crate::limits::WasmLimits) -> Result<Vec<O
         cmds = vec![Sx::List(items, line)];
     }
     let mut r = Runner::new(*limits)?;
-    Ok(cmds.iter().map(|c| r.command(c)).collect())
+    let mut out = Vec::with_capacity(cmds.len());
+    for c in &cmds {
+        let o = r.command(c);
+        out.append(&mut r.pending);
+        out.push(o);
+    }
+    Ok(out)
 }
 
 /// The binary of every module a `.wast` script defines or asserts about
@@ -772,7 +952,7 @@ pub fn run_wast(src: &str) -> Result<usize, String> {
         if !o.passed {
             return Err(format!("line {}: {} failed: {}", o.line, o.kind, o.detail));
         }
-        if !matches!(o.kind, "module" | "register") {
+        if !matches!(o.kind, "module" | "register" | "thread" | "wait") {
             n += 1;
         }
     }

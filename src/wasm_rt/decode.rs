@@ -202,27 +202,30 @@ pub(crate) fn ref_type(b: u8) -> Result<ValType, WasmRtError> {
     }
 }
 
-fn limits(s: &mut Reader, cap: u32) -> Result<(u32, Option<u32>), WasmRtError> {
+/// Reads limits; `shareable` admits the threads proposal's shared flag
+/// (bit 1: `0x02` shared without a maximum — rejected by validation —
+/// and `0x03` shared with one). Returns `(min, max, shared)`.
+fn limits(s: &mut Reader, shareable: bool) -> Result<(u32, Option<u32>, bool), WasmRtError> {
     let flag = s.byte()?;
-    let min = s.u32()?;
-    let max = match flag {
-        0x00 => None,
-        0x01 => Some(s.u32()?),
+    let shared = match flag {
+        0x00 | 0x01 => false,
+        0x02 | 0x03 if shareable => true,
         _ => return err("integer too large"),
     };
-    let _ = cap;
-    Ok((min, max))
+    let min = s.u32()?;
+    let max = if flag & 1 == 1 { Some(s.u32()?) } else { None };
+    Ok((min, max, shared))
 }
 
 fn table_type(s: &mut Reader) -> Result<TableType, WasmRtError> {
     let elem = ref_type(s.byte()?)?;
-    let (min, max) = limits(s, u32::MAX)?;
+    let (min, max, _) = limits(s, false)?;
     Ok(TableType { elem, min, max })
 }
 
 fn mem_type(s: &mut Reader) -> Result<MemType, WasmRtError> {
-    let (min, max) = limits(s, MAX_PAGES)?;
-    Ok(MemType { min, max })
+    let (min, max, shared) = limits(s, true)?;
+    Ok(MemType { min, max, shared })
 }
 
 fn global_type(s: &mut Reader) -> Result<GlobalType, WasmRtError> {

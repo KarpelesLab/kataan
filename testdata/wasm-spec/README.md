@@ -24,6 +24,14 @@ copied from each proposal's repository (same layout, same license):
   instruction set's `throw.wast`, `rethrow.wast`, `try_catch.wast`,
   `try_delegate.wast` from that repository's `test/legacy/exceptions/core/`
   (commit `af287a73d8f3bf7ea216c10592f9e350b947c4f2`).
+- `proposals/threads/` — the threads proposal (shared memories, atomic
+  memory accesses, `memory.atomic.wait`/`notify`, `atomic.fence`) from
+  <https://github.com/WebAssembly/threads> (commit
+  `cc535ada1aa21cfaa3cabf3ac73b89acef78a0a0`): every `test/core/threads/*.wast`
+  (`atomic.wast` and the multi-threaded `thread`/`wait` scripts) in
+  `proposals/threads/threads/`, and that repository's `test/core/`
+  `memory.wast`, `exports.wast` and `binary.wast` (their `shared` memory
+  limits).
 
 The files are unmodified. They are licensed under the Apache License 2.0 (the
 license of the spec and proposal repositories' `test/` trees); see `LICENSE` in this

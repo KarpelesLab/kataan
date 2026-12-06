@@ -15,7 +15,7 @@
 //! encoder), and under `mvp` when it uses none.
 
 use kataan::wasm_rt::{
-    FEATURE_EXCEPTIONS, FEATURE_EXTENDED_CONST, FEATURE_SIMD, FEATURE_TAIL_CALL,
+    FEATURE_EXCEPTIONS, FEATURE_EXTENDED_CONST, FEATURE_SIMD, FEATURE_TAIL_CALL, FEATURE_THREADS,
 };
 use kataan::wasm_spec::{
     F_BULK, F_MULTI_VALUE, F_REF_TYPES, F_SAT, F_SIGN_EXT, Outcome, run_script,
@@ -40,7 +40,7 @@ fn read_ledger() -> BTreeSet<String> {
         .collect()
 }
 
-const PROPOSALS: [(&str, u32); 9] = [
+const PROPOSALS: [(&str, u32); 10] = [
     ("sign-ext", F_SIGN_EXT),
     ("sat-conversion", F_SAT),
     ("multi-value", F_MULTI_VALUE),
@@ -50,6 +50,7 @@ const PROPOSALS: [(&str, u32); 9] = [
     ("tail-call", FEATURE_TAIL_CALL),
     ("simd", FEATURE_SIMD),
     ("exceptions", FEATURE_EXCEPTIONS),
+    ("threads", FEATURE_THREADS),
 ];
 
 /// Every `.wast` under `dir`, recursively, as `(path relative to base, path)`.

@@ -607,6 +607,13 @@ impl Interp {
         let result = {
             let me: &mut Self = self;
             let mut host = |id: usize, wargs: &[Val], store: &mut Store<Rc<Module>>| {
+                // Shared-memory waits, notifies and scheduling points.
+                if let Some(r) = me.wasm_atomic_host(id, wargs, store) {
+                    return r.map_err(|e| {
+                        thrown = Some(e);
+                        WasmRtError("host import threw")
+                    });
+                }
                 // Code about to run needs a JS-visible memory: lend it.
                 if id == crate::wasm_rt::HOST_MEMORY_FAULT {
                     if let Some(Val::I32(a)) = wargs.first() {
@@ -649,6 +656,63 @@ impl Interp {
             return Err(e);
         }
         Ok(result)
+    }
+
+    /// The threads proposal's host side: `memory.atomic.wait`/`notify` on a
+    /// shared memory and the interpreter's scheduling points
+    /// ([`HOST_ATOMIC_WAIT`](crate::wasm_rt::HOST_ATOMIC_WAIT), …), served by
+    /// the `$262.agent` pool — the same waiter lists `Atomics.wait`/`notify`
+    /// use, keyed by the memory's Shared Data Block and byte index, so wasm
+    /// and JS on any agent wake each other. Without a pool (one agent) a wait
+    /// times out at once and a notify wakes nobody. `None` for other ids.
+    fn wasm_atomic_host(
+        &mut self,
+        id: usize,
+        wargs: &[Val],
+        store: &mut Store<Rc<Module>>,
+    ) -> Option<Result<Vec<Val>, ExecError>> {
+        use crate::wasm_rt::{HOST_ATOMIC_NOTIFY, HOST_ATOMIC_WAIT, HOST_ATOMIC_YIELD};
+        if !matches!(
+            id,
+            HOST_ATOMIC_WAIT | HOST_ATOMIC_NOTIFY | HOST_ATOMIC_YIELD
+        ) {
+            return None;
+        }
+        #[cfg(feature = "std")]
+        if let Some(pool) = self.agent.pool.clone() {
+            let arg = |i: usize| match wargs.get(i) {
+                Some(Val::I32(v)) => i64::from(*v as u32),
+                Some(Val::I64(v)) => *v,
+                _ => 0,
+            };
+            let block = store.memory_shared_block(arg(0) as u32);
+            let key = block.as_ref().map(super::agent_pool::block_id);
+            let ea = arg(1) as usize;
+            return Some(match (id, key) {
+                (HOST_ATOMIC_YIELD, _) => self.agent_tick().map(|()| Vec::new()),
+                (HOST_ATOMIC_NOTIFY, Some(k)) => {
+                    let n = pool.notify(k, ea, arg(2) as f64);
+                    Ok(alloc::vec![Val::I32(n as i32)])
+                }
+                (HOST_ATOMIC_WAIT, Some(k)) => {
+                    let ns = arg(2);
+                    let ms = if ns < 0 {
+                        f64::INFINITY
+                    } else {
+                        ns as f64 / 1e6
+                    };
+                    let (outcome, elapsed) = pool.wait(self.agent.id, k, ea, ms);
+                    self.virtual_now += elapsed;
+                    Ok(alloc::vec![Val::I32(match outcome {
+                        super::agent_pool::WaitOutcome::Ok => 0,
+                        super::agent_pool::WaitOutcome::TimedOut => 2,
+                    })])
+                }
+                _ => Ok(crate::wasm_rt::lone_agent_atomic(id).unwrap_or_default()),
+            });
+        }
+        let _ = (wargs, store);
+        Some(Ok(crate::wasm_rt::lone_agent_atomic(id).unwrap_or_default()))
     }
 
     /// Calls the JS function behind host function `id` with wasm arguments,
@@ -1060,6 +1124,13 @@ impl Interp {
         let initial = member(self, "initial")?
             .ok_or_else(|| self.wasm_type_error("WebAssembly.Memory: missing initial size"))?;
         let maximum = member(self, "maximum")?;
+        let shared = match dh {
+            Some(h) => {
+                let v = self.read_member(h, "shared")?;
+                self.realm.truthy(v)
+            }
+            None => false,
+        };
         const MAX_PAGES: u32 = 65536;
         if initial > MAX_PAGES || maximum.is_some_and(|m| m > MAX_PAGES) {
             return Err(self.wasm_range_error("WebAssembly.Memory: size exceeds 65536 pages"));
@@ -1069,6 +1140,28 @@ impl Interp {
         }
         if initial > self.realm.limits.wasm.max_mem_pages {
             return Err(self.wasm_range_error("WebAssembly.Memory: size exceeds the memory limit"));
+        }
+        if shared {
+            if maximum.is_none() {
+                return Err(
+                    self.wasm_type_error("WebAssembly.Memory: a shared memory needs a maximum")
+                );
+            }
+            self.wasm_sync_limits();
+            let ty = crate::wasm_rt::MemType {
+                min: initial,
+                max: maximum,
+                shared: true,
+            };
+            let addr = self
+                .wasm
+                .store
+                .alloc_memory(ty)
+                .map_err(|_| self.wasm_range_error("WebAssembly.Memory: out of memory"))?;
+            let grown = self.wasm.store.take_memory_allocated();
+            self.realm.adjust_external_memory(grown as isize);
+            let mo = self.wasm_memory_object(addr);
+            return Ok(NanBox::handle(mo.to_raw()));
         }
         let mut bytes = Vec::new();
         let len = initial as usize * WASM_PAGE;
@@ -1090,6 +1183,23 @@ impl Interp {
     /// as the JS API requires; the bytes move without a copy.
     fn wasm_mem_grow(&mut self, mo: Handle, delta: NanBox) -> Result<NanBox, ExecError> {
         let delta = self.wasm_index_arg(delta, "delta")?;
+        // A shared memory grows in place in its Shared Data Block (every
+        // agent's view sees it); `buffer` becomes a new, longer
+        // `SharedArrayBuffer`, and the old one is not detached.
+        if let Some(addr) = self.wasm_obj_addr(mo, WASM_MEM_ADDR)
+            && self.wasm.store.memory_shared_block(addr).is_some()
+        {
+            self.wasm_sync_limits();
+            let old = self.wasm.store.grow_memory(addr, delta).ok_or_else(|| {
+                self.wasm_range_error("WebAssembly.Memory.grow: exceeds the maximum")
+            })?;
+            let grown = self.wasm.store.take_memory_allocated();
+            self.realm.adjust_external_memory(grown as isize);
+            self.realm
+                .set_hidden_property(mo, WASM_MEM_PAGES, NanBox::number(-1.0));
+            self.wasm_shared_buffer_refresh(mo, addr);
+            return Ok(NanBox::number(f64::from(old)));
+        }
         let old_pages = self
             .realm
             .get_property(mo, WASM_MEM_PAGES)
@@ -1130,17 +1240,67 @@ impl Interp {
         self.realm
             .set_hidden_property(mo, WASM_MEM_ADDR, NanBox::number(f64::from(addr)));
         self.wasm.mem_objs.insert(addr, mo);
-        // The bytes live in the `ArrayBuffer`; wasm faults them in.
-        self.wasm.store.set_memory_external(addr, true);
+        // The bytes live in the `ArrayBuffer`; wasm faults them in. (A
+        // shared memory's live in its Shared Data Block, for both.)
+        if self.wasm.store.memory_shared_block(addr).is_none() {
+            self.wasm.store.set_memory_external(addr, true);
+        }
+    }
+
+    /// A frozen `SharedArrayBuffer` over shared memory `addr`'s Shared Data
+    /// Block, at its current length (the JS API's buffer of a shared memory).
+    fn wasm_shared_buffer(&mut self, block: alloc::sync::Arc<crate::cell::SharedBlock>) -> Handle {
+        let buf = self.make_array_buffer_over_shared(block);
+        self.realm.freeze_object(buf);
+        buf
+    }
+
+    /// Installs a fresh `SharedArrayBuffer` as shared memory `mo`'s `buffer`
+    /// when the memory's size changed since the current one was made (wasm
+    /// or `grow` grew it): a shared memory's old buffer is never detached,
+    /// it just keeps its length. Returns the current buffer.
+    fn wasm_shared_buffer_refresh(&mut self, mo: Handle, addr: u32) -> NanBox {
+        let cur = self.realm.get_property(mo, WASM_MEM_BUFFER);
+        let pages = self
+            .realm
+            .get_property(mo, WASM_MEM_PAGES)
+            .and_then(|v| v.as_number())
+            .unwrap_or(0.0) as usize;
+        let len = self.wasm.store.memory(addr).map_or(0, <[u8]>::len);
+        if let Some(cur) = cur
+            && len == pages * WASM_PAGE
+        {
+            return cur;
+        }
+        let Some(block) = self.wasm.store.memory_shared_block(addr) else {
+            return cur.unwrap_or(NanBox::undefined());
+        };
+        let buf = NanBox::handle(self.wasm_shared_buffer(block).to_raw());
+        self.realm.set_hidden_property(mo, WASM_MEM_BUFFER, buf);
+        self.realm.set_hidden_property(
+            mo,
+            WASM_MEM_PAGES,
+            NanBox::number((len / WASM_PAGE) as f64),
+        );
+        buf
     }
 
     /// The `WebAssembly.Memory` for memory `addr` (created on first export:
-    /// the bytes move from the store into its `ArrayBuffer`).
+    /// the bytes move from the store into its `ArrayBuffer`; a shared
+    /// memory's stay in its Shared Data Block, which a `SharedArrayBuffer`
+    /// views).
     fn wasm_memory_object(&mut self, addr: u32) -> Handle {
         if let Some(mo) = self.wasm.mem_objs.get(&addr) {
             return *mo;
         }
         let max = self.wasm.store.memory_max(addr).map(|m| m as usize);
+        if let Some(block) = self.wasm.store.memory_shared_block(addr) {
+            let pages = block.as_slice().len() / WASM_PAGE;
+            let buf = self.wasm_shared_buffer(block);
+            let mo = self.make_wasm_memory_object(buf, pages, max);
+            self.wasm_register_memory(mo, addr);
+            return mo;
+        }
         let bytes = self
             .wasm
             .store
@@ -1883,10 +2043,17 @@ impl Interp {
                 }
                 self.wasm_global_set(h, arg0)
             }
-            N_WASM_MEM_BUFFER_GET => Ok(self
-                .realm
-                .get_property(h, WASM_MEM_BUFFER)
-                .unwrap_or(NanBox::undefined())),
+            N_WASM_MEM_BUFFER_GET => {
+                if let Some(addr) = self.wasm_obj_addr(h, WASM_MEM_ADDR)
+                    && self.wasm.store.memory_shared_block(addr).is_some()
+                {
+                    return Ok(self.wasm_shared_buffer_refresh(h, addr));
+                }
+                Ok(self
+                    .realm
+                    .get_property(h, WASM_MEM_BUFFER)
+                    .unwrap_or(NanBox::undefined()))
+            }
             N_WASM_MEM_GROW => self.wasm_mem_grow(h, arg0),
             N_WASM_EXN_GETARG | N_WASM_EXN_IS => {
                 let exn = self.wasm_obj_addr(h, WASM_EXN_ADDR).unwrap_or(0);
