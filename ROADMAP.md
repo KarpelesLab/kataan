@@ -473,20 +473,24 @@ on, deopt round-trips proven, no GC-safety holes under fuzz.
 
 ### 2.2 A conformant WASM engine + the full upstream suite
 
-**Status (2026-12-06): the official spec suite — SIMD included — is wired in
-and fully passes; the JS API boundary is live.**
+**Status (2026-12-06): the official spec suite — SIMD and exception handling
+included — is wired in and fully passes; the JS API boundary is live, with
+real interface objects; the shared store is garbage-collected.**
 `tests/wasm_spec_suite.rs` runs the WebAssembly spec repository's core suite at
 tag `wg-2.0` (vendored unmodified, Apache-2.0, in `testdata/wasm-spec/core/`,
-now with its `simd/` directory) plus the tail-call and extended-const proposal
-tests (`testdata/wasm-spec/proposals/`). Every command — each module,
-`register`, action and assertion, with trap messages checked — is a gated test
-against the ledger `tests/wasm-spec-status.txt`, which is **empty: 54,415 /
-54,415 commands pass** (148 core files incl. 58 SIMD + 5 proposal files). It
-runs in about two seconds in debug, so it is part of the normal `cargo test`.
-Per proposal (a command counts under every feature its module uses, `mvp`
-when it uses none): mvp 18,041 · SIMD 25,355 · bulk memory 8,837 · reference
-types 2,731 · sign-ext 760 · multi-value 713 · sat-conversion 595 · tail-call
-84 · extended-const 79 — all passing.
+now with its `simd/` directory) plus the tail-call, extended-const and
+exception-handling proposal tests (`testdata/wasm-spec/proposals/`; EH: the
+proposal's `tag`/`throw`/`throw_ref`/`try_table` core tests and its legacy
+`throw`/`rethrow`/`try_catch`/`try_delegate` tests, commit `af287a73`). Every
+command — each module, `register`, action and assertion, with trap messages
+checked — is a gated test against the ledger `tests/wasm-spec-status.txt`,
+which is **empty: 54,597 / 54,597 commands pass** (148 core files incl. 58
+SIMD + 13 proposal files). It runs in about two seconds in debug, so it is
+part of the normal `cargo test`. Per proposal (a command counts under every
+feature its module uses, `mvp` when it uses none): mvp 18,052 · SIMD 25,356 ·
+bulk memory 8,837 · reference types 2,788 · multi-value 777 · sign-ext 760 ·
+sat-conversion 595 · tail-call 176 · exceptions 170 · extended-const 79 — all
+passing.
 
 What it took (the engine was rebuilt; `src/wasm_rt/`):
 
@@ -533,10 +537,11 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
   again (tested to depth 10 with memory/table growth inside the nested call),
   instantiate modules or throw through wasm; unbounded JS↔wasm recursion ends in
   a catchable error. `Memory.buffer` stays a live view (bytes swapped into the
-  store for a call and back around each import; grows detach). `i64` ↔ BigInt
-  (`ToBigInt64`), multi-value results ↔ arrays, `v128` never crosses
-  (`TypeError`, per the JS API). The collector no longer bails out once a wasm
-  object exists: the WebAssembly world is fully enumerated as roots.
+  store when wasm touches the memory and back around each import; grows
+  detach). `i64` ↔ BigInt (`ToBigInt64`), multi-value results ↔ arrays,
+  `v128`/`exnref` never cross (`TypeError`, per the JS API). The collector no
+  longer bails out once a wasm object exists, and the store is traced with
+  the JS heap (see *Store lifetime* below).
 - **Streaming:** `WebAssembly.compileStreaming` / `instantiateStreaming` accept
   a `Response` or a promise of one. There is no `fetch`/`Response` in the
   engine yet (`src/host/web.rs` has none), so a Response is recognized by
@@ -544,6 +549,46 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
   ok), `bodyUsed`, `headers.get("Content-Type")` (must be `application/wasm`,
   when `headers` is present) and `arrayBuffer()`; anything else rejects with a
   `TypeError`, bad bytes with a `CompileError`. A future `fetch` plugs in as is.
+- **Store lifetime** (`wasm_rt/gc.rs`, `nbexec/wasm.rs` `WasmGc`, tests
+  `tests/wasm_store_gc.rs`): store entities are collected with their JS
+  wrappers. The collector's ephemeron fixpoint marks the store from every live
+  wrapper (Exported Function, `Memory`/`Table`/`Global`/`Tag`/`Exception`),
+  following the spec's edges (instance → its entities, function → its
+  instance, `funcref`/`exnref` → function/exception, exception → tag and
+  payload); a reached entity keeps its wrapper (identity is stable while it
+  lives), the JS function behind a host function and its `externref` values.
+  The rest is freed and its slot reused (addresses never move, so nothing is
+  rewritten). Creating and dropping 5,000 stateful instances (memory, table,
+  global, data/elem segments) leaves 8 alive and 512 KiB of store memory;
+  20,000 leave ≤ 45 instances and a slot high-water mark within ~1.1× that of
+  2,000 runs; survivors (and state reachable only through other instances'
+  imports and tables) stay intact. **Memories are lent lazily:** a JS-visible
+  memory is *external* in the store and faulted in (`HOST_MEMORY_FAULT`) only
+  when code of an instance using it runs, so a call costs the memories it
+  touches — 20,000 calls with 5,000 unrelated live `Memory` objects run as
+  fast as with none.
+- **JS API interface objects:** `Module`/`Instance`/`Memory`/`Table`/`Global`/
+  `Tag`/`Exception` have real prototypes (`constructor`, `Symbol.toStringTag`
+  `"WebAssembly.X"`, WebIDL attributes as accessors and operations as methods
+  on the prototype, receiver-checked), construct with `new.target`'s
+  prototype (subclassable), throw without `new`; `instanceof` is the ordinary
+  prototype walk. `Instance.prototype.exports` is a frozen null-prototype
+  object; Exported Functions have `name` (function index) and `length`
+  (arity). A `Module` keeps its decoded module, so instantiation never
+  re-decodes or re-validates; `Module.exports`/`imports`/`customSections`.
+  `Memory` descriptors and `grow` follow WebIDL `[EnforceRange]`.
+- **Exception handling:** tags, `exnref`, `throw`/`throw_ref`/`try_table` and
+  the legacy `try`/`catch`/`catch_all`/`delegate`/`rethrow`. Each try body is
+  a handler region (op range, clauses, next region: the enclosing one or a
+  `delegate` target); throwing unwinds frames in the non-recursive interpreter
+  across instances; a legacy `catch` keeps its exception in a hidden operand
+  slot for `rethrow`. JS API: `WebAssembly.Tag`, `WebAssembly.Exception`
+  (`getArg`, `is`, `traceStack`), `WebAssembly.JSTag`; wasm exceptions reach
+  JS as `Exception` objects (one per exception), and a JS exception thrown by
+  an import travels through wasm as a `JSTag` exception — catchable there, and
+  itself again when uncaught (`tests/wasm_exceptions.rs`). Chosen over
+  multi-memory as the larger user-facing gap (toolchains emit it for C++
+  exceptions and `setjmp`/`longjmp`); multi-memory is next.
 - **Robustness:** `tests/wasm_fuzz.rs` mutates every module of the vendored
   suite (~4,000, valid and invalid) with a seeded PRNG — bit flips, interesting
   bytes, LEB128 blow-ups, insertions, deletions, truncations, splices — and
@@ -554,16 +599,18 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
 
 Remaining:
 
-- **Post-MVP proposals (prioritized):** threads + `Atomics` on shared memory,
-  multi-memory, relaxed SIMD, then GC types and exception handling.
-- **JS API polish:** `Module`/`Instance`/`Table`/`Global`/`Memory` as real
-  classes with prototypes (`instanceof` currently uses marker slots), frozen
-  null-prototype `exports`, Exported Function `name`/`length`, a decoded-module
-  cache per `WebAssembly.Module` (instantiation re-decodes), `Memory`-typed
-  `WebAssembly.Table`/`Global` descriptor edge cases (`index`, `address`).
-- **Store lifetime:** the shared store grows with every instantiation and is
-  never compacted (instances are not collected; JS-visible memories are swapped
-  in per call, cost linear in their number).
+- **Post-MVP proposals (prioritized):** multi-memory, threads + `Atomics` on
+  shared memory, relaxed SIMD, then function references / GC types.
+- **JS API edges:** the WPT `wasm/jsapi` suite is not vendored yet (BSD-3;
+  would need its `wasm-module-builder.js` harness); `Table`/`Global`/`Memory`
+  descriptor members of later proposals (`index`, `address`, `shared`), type
+  reflection (`Tag.prototype.type`, …); `validate`/`Module` still accept a
+  plain array of bytes (an extension kept for existing callers);
+  `Exception`'s `stack` is a placeholder string.
+- **Store lifetime:** collection follows the JS collector's schedule
+  (allocation count), which does not see the bytes of store memories; a
+  minor collection frees only entities whose wrappers died young. Exceptions
+  thrown inside one long wasm call accumulate until the next collection.
 - **Compiling tier:** lower validated WASM through the shared backend (2.1) for a
   real baseline/optimizing WASM tier on the shared GC + heap.
 - **Fuzzing:** a coverage-guided `cargo-fuzz` target on top of the
@@ -571,7 +618,7 @@ Remaining:
 - **WASI** (`wasi_snapshot_preview1` core) for running real `.wasm` CLIs.
 
 Exit: the upstream spec suite passes for MVP + reference-types + bulk-memory +
-multi-value + sign-ext + sat-conversion (**met**, plus SIMD, tail-call and
+multi-value + sign-ext + sat-conversion (**met**, plus SIMD, tail-call, exception handling and
 extended-const); JS↔WASM round-trips real modules (**met** for live
 tables/globals/memories, externref and re-entrancy); validator rejects
 malformed modules under fuzz (**met** — deterministic mutation, no panics).

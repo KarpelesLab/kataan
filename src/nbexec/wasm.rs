@@ -1751,8 +1751,13 @@ impl Interp {
             self.realm.set_non_configurable_property(ctor, "prototype");
             if name == "Tag" {
                 // `WebAssembly.JSTag`: the tag of JS values thrown through wasm.
+                // (One object for the interpreter: a later realm shares the
+                // first realm's.)
+                let fresh = !self.wasm.tag_objs.contains_key(&self.wasm.js_tag);
                 let jt = self.wasm_tag_object(self.wasm.js_tag);
-                self.realm.set_object_proto(jt, Some(proto));
+                if fresh {
+                    self.realm.set_object_proto(jt, Some(proto));
+                }
                 self.realm
                     .set_property(ns, "JSTag", NanBox::handle(jt.to_raw()));
                 self.realm.mark_hidden(ns, "JSTag");
