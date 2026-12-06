@@ -1883,3 +1883,217 @@ pub unsafe extern "C" fn kt_reject_deferred(
 ) -> c_int {
     settle(ctx, deferred, reason, false)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::String;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    fn eval(ctx: *mut KtCtx, src: &str) -> Result<String, c_int> {
+        let mut v: kt_value = ptr::null_mut();
+        // SAFETY: live context; `src` covers its length; `v` writable.
+        let rc = unsafe { kt_eval_in(ctx, src.as_ptr().cast(), src.len(), &mut v) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(text(ctx, v))
+    }
+
+    fn text(ctx: *mut KtCtx, v: kt_value) -> String {
+        let mut buf = [0u8; 256];
+        let mut len = buf.len();
+        // SAFETY: `buf` holds `len` bytes.
+        let rc = unsafe { kt_get_utf8(ctx, v, buf.as_mut_ptr().cast(), &mut len) };
+        assert_eq!(rc, 0);
+        String::from_utf8(buf[..len].to_vec()).unwrap()
+    }
+
+    unsafe extern "C" fn cb_sum(
+        ctx: *mut KtCtx,
+        _this: kt_value,
+        argc: c_int,
+        argv: *const kt_value,
+        _ud: *mut c_void,
+    ) -> kt_value {
+        let mut s = 0.0;
+        for i in 0..usize::try_from(argc).unwrap() {
+            let mut n = 0.0;
+            // SAFETY: the engine passes `argc` live handles.
+            if unsafe { kt_to_number(ctx, *argv.add(i), &mut n) } != 0 {
+                return ptr::null_mut();
+            }
+            s += n;
+        }
+        // SAFETY: live context.
+        unsafe { kt_new_number(ctx, s) }
+    }
+
+    /// Inside a callback: registers a global, refuses to close the caller's
+    /// scope (its id arrives as the argument), and evaluates (indirect eval).
+    unsafe extern "C" fn cb_nested(
+        ctx: *mut KtCtx,
+        _this: kt_value,
+        _argc: c_int,
+        argv: *const kt_value,
+        _ud: *mut c_void,
+    ) -> kt_value {
+        let src = "21 * 2";
+        let mut v: kt_value = ptr::null_mut();
+        // SAFETY: live context and valid buffers throughout.
+        unsafe {
+            assert_eq!(
+                kt_register_function(ctx, c"late".as_ptr(), Some(cb_sum), ptr::null_mut()),
+                0
+            );
+            let mut n = 0.0;
+            assert_eq!(kt_get_number(ctx, *argv, &mut n), 0);
+            assert_eq!(
+                kt_close_handle_scope(ctx, token_ptr(n as usize)),
+                KtStatus::InvalidHandle as c_int
+            );
+            let mut inner: kt_handle_scope = ptr::null_mut();
+            assert_eq!(kt_open_handle_scope(ctx, &mut inner), 0); // left open on purpose
+            if kt_eval_in(ctx, src.as_ptr().cast(), src.len(), &mut v) != 0 {
+                return ptr::null_mut();
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn register_call_throw_and_scopes() {
+        let ctx = kt_ctx_new();
+        assert!(!ctx.is_null());
+        // SAFETY: live context and valid arguments throughout.
+        unsafe {
+            assert_eq!(
+                kt_register_function(ctx, c"sum".as_ptr(), Some(cb_sum), ptr::null_mut()),
+                0
+            );
+            assert_eq!(eval(ctx, "sum(1, 2, 3)").unwrap(), "6");
+            // A valueOf throw inside the callback's coercion propagates to JS.
+            assert_eq!(
+                eval(
+                    ctx,
+                    "try { sum({ valueOf() { throw 'x' } }) } catch (e) { 'caught ' + e }"
+                )
+                .unwrap(),
+                "caught x"
+            );
+            assert_eq!(
+                eval(ctx, "throw new TypeError('t')"),
+                Err(KtStatus::PendingException as c_int)
+            );
+            let mut e: kt_value = ptr::null_mut();
+            assert_eq!(kt_get_and_clear_exception(ctx, &mut e), 0);
+            assert_eq!(text(ctx, e), "TypeError: t");
+
+            // Scopes release values; a stale scope token is rejected.
+            let mut s: kt_handle_scope = ptr::null_mut();
+            let before = kt_handle_count(ctx);
+            assert_eq!(kt_open_handle_scope(ctx, &mut s), 0);
+            let o = kt_new_object(ctx);
+            assert!(!o.is_null());
+            assert_eq!(kt_handle_count(ctx), before + 1);
+            assert_eq!(kt_close_handle_scope(ctx, s), 0);
+            assert_eq!(kt_handle_count(ctx), before);
+            assert_eq!(
+                kt_close_handle_scope(ctx, s),
+                KtStatus::InvalidHandle as c_int
+            );
+            assert_eq!(kt_typeof(ctx, o), KtType::Invalid as c_int);
+
+            // Callback-side eval, registration, and scope-frame isolation.
+            assert_eq!(kt_open_handle_scope(ctx, &mut s), 0);
+            let mut nested: kt_value = ptr::null_mut();
+            assert_eq!(
+                kt_new_function(
+                    ctx,
+                    c"nested".as_ptr(),
+                    1,
+                    Some(cb_nested),
+                    ptr::null_mut(),
+                    &mut nested
+                ),
+                0
+            );
+            let arg = kt_new_number(ctx, s.addr() as f64);
+            let mut r: kt_value = ptr::null_mut();
+            assert_eq!(kt_call(ctx, nested, ptr::null_mut(), 1, &arg, &mut r), 0);
+            assert_eq!(text(ctx, r), "42");
+            assert_eq!(kt_close_handle_scope(ctx, s), 0);
+            assert_eq!(kt_handle_count(ctx), before);
+            assert_eq!(eval(ctx, "late(40, 2)").unwrap(), "42");
+            kt_ctx_free(ctx);
+        }
+    }
+
+    static FINALIZED: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn fin(data: *mut c_void, _hint: *mut c_void) {
+        // SAFETY: `data` is the `Box<u32>` leaked by the test.
+        drop(unsafe { Box::from_raw(data.cast::<u32>()) });
+        FINALIZED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn wrap_finalizer_and_deferred() {
+        let ctx = kt_ctx_new();
+        // SAFETY: live context and valid arguments throughout.
+        unsafe {
+            let o = kt_new_object(ctx);
+            let data = Box::into_raw(Box::new(7u32)).cast::<c_void>();
+            assert_eq!(kt_wrap(ctx, o, data, Some(fin), ptr::null_mut()), 0);
+            assert_eq!(
+                kt_wrap(ctx, o, data, Some(fin), ptr::null_mut()),
+                KtStatus::InvalidInput as c_int
+            );
+            let mut back: *mut c_void = ptr::null_mut();
+            assert_eq!(kt_unwrap(ctx, o, &mut back), 0);
+            assert_eq!(*back.cast::<u32>(), 7);
+
+            let mut d: kt_deferred = ptr::null_mut();
+            let mut p: kt_value = ptr::null_mut();
+            assert_eq!(kt_new_deferred(ctx, &mut d, &mut p), 0);
+            assert!(kt_is_promise(ctx, p));
+            let g = kt_global(ctx);
+            assert_eq!(kt_set_property(ctx, g, c"p".as_ptr(), p), 0);
+            assert_eq!(
+                eval(ctx, "var out = 'wait'; p.then(v => { out = v }); out").unwrap(),
+                "wait"
+            );
+            let s = kt_new_string_utf8(ctx, c"done".as_ptr(), 4);
+            assert_eq!(kt_resolve_deferred(ctx, d, s), 0);
+            assert_eq!(eval(ctx, "out").unwrap(), "done");
+            assert_eq!(
+                kt_reject_deferred(ctx, d, s),
+                KtStatus::InvalidHandle as c_int
+            );
+            let before = FINALIZED.load(Ordering::SeqCst);
+            kt_ctx_free(ctx);
+            assert_eq!(FINALIZED.load(Ordering::SeqCst), before + 1);
+        }
+    }
+
+    #[test]
+    fn null_context_and_bad_input_are_rejected() {
+        // SAFETY: null / invalid inputs are part of the contract.
+        unsafe {
+            assert!(kt_new_object(ptr::null_mut()).is_null());
+            assert_eq!(
+                kt_eval_in(ptr::null_mut(), ptr::null(), 0, ptr::null_mut()),
+                KtStatus::NullPointer as c_int
+            );
+            kt_ctx_free(ptr::null_mut());
+            let ctx = kt_ctx_new();
+            assert!(kt_new_string_utf8(ctx, c"\xff".as_ptr(), 1).is_null());
+            assert_eq!(
+                kt_get_number(ctx, token_ptr(12345), &mut 0.0),
+                KtStatus::InvalidHandle as c_int
+            );
+            assert_eq!(kt_abi_version(), KT_ABI_VERSION);
+            kt_ctx_free(ctx);
+        }
+    }
+}

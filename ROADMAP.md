@@ -848,10 +848,30 @@ resolve/reject are pinned (persistent) until settled. **Host-backed native state
 wrap opaque Rust state onto a JS object (à la `napi_wrap`) via a weak
 `host_native_state` table — pruned in `ephemeron_prune` when the object is
 collected (running the state's Rust `Drop` as its finalizer) and forwarded on
-compaction. See `examples/embed_host_fn.rs`. **Remaining for §4.0:** the **C ABI**
-mirror (a full N-API-shaped FFI surface), `nbvm` host-native fault-through (only
-reachable once the VM is the primary path), and migrating a sentinel builtin onto
-the registry. The Rust embedding API is otherwise feature-complete.
+compaction. See `examples/embed_host_fn.rs`. **The C ABI mirror has landed**
+(`src/ffi/ctx.rs`, `include/kataan.h`, `KT_ABI_VERSION` 1): an opaque `kt_ctx`
+owning an engine (the same pointer reaches every callback) and opaque `kt_value`s
+that index a handle table of persistent handles — GC-rooted and forwarded on
+relocation, released by LIFO handle scopes (`kt_open/close_handle_scope`, with
+escape) and by an implicit scope per callback; `kt_ref` for long-lived values.
+`kt_register_function`/`kt_register_constructor`/`kt_new_function` with the fixed
+`kt_value (*)(kt_ctx*, kt_value this_, int argc, const kt_value* argv, void*
+userdata)` callback, value constructors/accessors, property/element access,
+`kt_call`/`kt_construct`/`kt_eval_in`, `kt_throw*` with an N-API pending-exception
+model (JS throws never unwind; every entry point catches Rust panics),
+`kt_wrap`/`kt_unwrap` native state with C finalizers, and deferred promises
+(`kt_new_deferred`/`kt_resolve_deferred`). Built on `Interp::with_ctx` +
+`Ctx`, no duplicated engine logic; `tests/ffi_smoke.c` (CI, valgrind-clean
+locally) and `examples/embed_host_fn.c` exercise it, and CI checks the header
+declares every exported symbol. **Remaining for §4.0:** `nbvm` host-native
+fault-through (only reachable once the VM is the primary path); migrating a
+sentinel builtin onto the registry is **blocked** on GC: `gc_world_is_simple`
+declines to collect while *any* host function is registered (host closures are
+an untraced root source), so a registry-backed builtin would disable collection
+for every program — and C/Rust hosts that register functions today never collect
+until the context is dropped (`kt_wrap` finalizers then run at `kt_ctx_free`).
+Lifting that bail-out (host closures hold no engine handles except through
+persistents, which are already roots) is the prerequisite.
 
 ### 4.1 Event loop & scheduling — **landed** (cooperative)
 

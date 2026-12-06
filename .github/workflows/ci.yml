@@ -95,9 +95,24 @@ jobs:
 
       - name: Compile and run the C smoke test
         run: |
-          cc tests/ffi_smoke.c -I include target/release/libkataan.a \
+          cc -Wall -Wextra -Werror tests/ffi_smoke.c -I include target/release/libkataan.a \
              -lpthread -ldl -lm -o ffi_smoke
           ./ffi_smoke
+
+      - name: Compile and run the C embedding example
+        run: |
+          cc -Wall -Wextra -Werror examples/embed_host_fn.c -I include target/release/libkataan.a \
+             -lpthread -ldl -lm -o embed_host_fn
+          ./embed_host_fn
+
+      - name: Header declares every exported kt_* symbol
+        run: |
+          grep -ohE 'extern "C" fn kt_[a-z0-9_]+' src/ffi/*.rs | sed 's/.*fn //' | sort -u > rs_syms.txt
+          grep -oE '\bkt_[a-z0-9_]+\(' include/kataan.h | tr -d '(' | sort -u > h_syms.txt
+          diff rs_syms.txt h_syms.txt
+
+      - name: Header compiles as C++
+        run: echo '#include "kataan.h"' | c++ -x c++ -fsyntax-only -Wall -Werror -I include -
 
   docs:
     name: Docs build (warnings denied)

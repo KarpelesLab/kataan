@@ -98,6 +98,15 @@ int kt_version_copy(char *buf, size_t *len);
 int kt_eval(const char *source, size_t source_len, char *out, size_t *out_len);
 
 /*
+ * Pipeline-stage dumps of `source` into `out` (in/out length convention): the
+ * token stream (one token per line) and the abstract syntax tree - the same
+ * text the `kataan lex` / `kataan parse` subcommands print. Return KT_OK, or
+ * KT_INVALID_INPUT with the error message in `out`.
+ */
+int kt_lex(const char *source, size_t source_len, char *out, size_t *out_len);
+int kt_parse(const char *source, size_t source_len, char *out, size_t *out_len);
+
+/*
  * Evaluates `source`, capturing BOTH what the script printed and its completion
  * value. kt_eval() reports only the completion value, which loses everything a
  * script wrote with console.log.
