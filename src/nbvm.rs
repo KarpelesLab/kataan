@@ -6873,11 +6873,34 @@ fn call_with_inner(
             return Err(VmError::Thrown(e));
         };
         if proto.class_ctor && new_target.is_none() {
-            let e = vm_error(
-                ctx,
-                "TypeError",
-                "Class constructor cannot be invoked without 'new'",
-            );
+            // (Thrown at the call, as V8 places it: the constructor's own
+            // record is set aside while the error captures its stack.)
+            let own = ctx
+                .realm
+                .vm_frames
+                .last()
+                .is_some_and(|f| f.func as usize == id)
+                .then(|| ctx.realm.vm_frames.pop())
+                .flatten();
+            let site = ctx.realm.vm_site;
+            if own.is_some()
+                && let Some(caller) = ctx.realm.vm_frames.last()
+            {
+                ctx.realm.vm_site = caller.site;
+            }
+            let msg = if proto.name.is_empty() {
+                String::from("Class constructor cannot be invoked without 'new'")
+            } else {
+                alloc::format!(
+                    "Class constructor {} cannot be invoked without 'new'",
+                    proto.name
+                )
+            };
+            let e = vm_error(ctx, "TypeError", &msg);
+            if let Some(f) = own {
+                ctx.realm.vm_frames.push(f);
+            }
+            ctx.realm.vm_site = site;
             return Err(VmError::Thrown(e));
         }
         // A hot function with Int/Float-tier native code runs on its
@@ -7803,17 +7826,17 @@ fn vm_call_native(
         NB_OBJECT_VALUES => stack_trace::NativeName::ObjectValues,
         NB_OBJECT_ENTRIES => stack_trace::NativeName::ObjectEntries,
         // (A conversion of a primitive other than a Symbol or BigInt runs
-        // no code and cannot throw: no frame for that hot case.)
-        NB_STRING | NB_NUMBER
-            if !args
+        // no code and cannot throw: no frame for that hot case. `+x` is the
+        // same op as `Number(x)`, and V8 shows no frame for an operator: a
+        // `Number` call gets none either.)
+        NB_STRING
+            if args
                 .first()
                 .and_then(|a| a.as_handle())
                 .is_some_and(|h| !ctx.realm.is_string_handle(Handle::from_raw(h))) =>
         {
-            return vm_call_native_unframed(ctx, funcs, native, args, regs);
+            stack_trace::NativeName::String
         }
-        NB_STRING => stack_trace::NativeName::String,
-        NB_NUMBER => stack_trace::NativeName::Number,
         _ => return vm_call_native_unframed(ctx, funcs, native, args, regs),
     };
     let frame = ctx
@@ -10537,6 +10560,7 @@ fn run_frame_at_ic(
             // `toString` is honored first via `to_primitive`. Shared with the
             // generic-JIT helper via `vm_arith` so the two tiers can't diverge.
             Op::Sub { dst, a, b } => {
+                note_site!();
                 match vm_arith(
                     ctx,
                     funcs,
@@ -10550,6 +10574,7 @@ fn run_frame_at_ic(
                 }
             }
             Op::Mul { dst, a, b } => {
+                note_site!();
                 match vm_arith(
                     ctx,
                     funcs,
@@ -10563,6 +10588,7 @@ fn run_frame_at_ic(
                 }
             }
             Op::Div { dst, a, b } => {
+                note_site!();
                 match vm_arith(
                     ctx,
                     funcs,
@@ -10576,6 +10602,7 @@ fn run_frame_at_ic(
                 }
             }
             Op::Mod { dst, a, b } => {
+                note_site!();
                 match vm_arith(
                     ctx,
                     funcs,
@@ -10742,6 +10769,7 @@ fn run_frame_at_ic(
                 regs[*iter as usize] = NanBox::number(0.0);
             }
             Op::IterOpen { iter, next, src } => {
+                note_site!();
                 let v = regs[*src as usize];
                 // A string over the built-in String Iterator: by code point
                 // (see `iter_fast`).
@@ -10789,10 +10817,14 @@ fn run_frame_at_ic(
                 done,
                 iter,
                 next,
-            } => match vm_iter_step(ctx, funcs, regs, *done, *iter, *next) {
-                Ok(v) => regs[*dst as usize] = v.unwrap_or(NanBox::undefined()),
-                Err(e) => handle_throw!(e),
-            },
+            } => {
+                // (A step may run code: where this activation is.)
+                note_site!();
+                match vm_iter_step(ctx, funcs, regs, *done, *iter, *next) {
+                    Ok(v) => regs[*dst as usize] = v.unwrap_or(NanBox::undefined()),
+                    Err(e) => handle_throw!(e),
+                }
+            }
             Op::IterNextEntry {
                 dst,
                 fused,
@@ -10802,6 +10834,7 @@ fn run_frame_at_ic(
                 iter,
                 next,
             } => {
+                note_site!();
                 if let Some(step) = iter_fast::entry_step(ctx, regs, *done, *iter, *next) {
                     regs[*fused as usize] = NanBox::boolean(true);
                     match step {
@@ -10834,6 +10867,7 @@ fn run_frame_at_ic(
                 iter,
                 next,
             } => {
+                note_site!();
                 let mut out = Vec::new();
                 let mut failed = None;
                 if regs[*iter as usize].is_number() {
@@ -10923,6 +10957,7 @@ fn run_frame_at_ic(
                 None => return Err(VmError::Unsupported),
             },
             Op::ToStr { dst, src } => {
+                note_site!();
                 let v = regs[*src as usize];
                 let is_string = v
                     .as_handle()
@@ -10941,6 +10976,7 @@ fn run_frame_at_ic(
                 }
             }
             Op::ToStrLazy { dst, src } => {
+                note_site!();
                 let v = regs[*src as usize];
                 if let Some(h) = v.as_handle()
                     && !ctx.realm.is_string_handle(Handle::from_raw(h))
@@ -10954,10 +10990,14 @@ fn run_frame_at_ic(
                     regs[*dst as usize] = v;
                 }
             }
-            Op::Concat { dst, parts } => match vm_concat(ctx, funcs, regs, parts) {
-                Ok(v) => regs[*dst as usize] = v,
-                Err(e) => handle_throw!(e),
-            },
+            Op::Concat { dst, parts } => {
+                // (A part's `toString` may run: where this activation is.)
+                note_site!();
+                match vm_concat(ctx, funcs, regs, parts) {
+                    Ok(v) => regs[*dst as usize] = v,
+                    Err(e) => handle_throw!(e),
+                }
+            }
             Op::RequireObjectCoercible { src, key } => {
                 if matches!(
                     regs[*src as usize].unpack(),
@@ -11070,6 +11110,7 @@ fn run_frame_at_ic(
                 sync,
                 src,
             } => {
+                note_site!();
                 let v = regs[*src as usize];
                 match with_host(ctx, |h| h.get_async_iterator(v)) {
                     Some(Ok((i, n, sy))) => {
@@ -11087,6 +11128,7 @@ fn run_frame_at_ic(
                 next,
                 sync,
             } => {
+                note_site!();
                 if let Err(e) = async_iter_step(ctx, funcs, regs, *dst, *iter, *next, *sync) {
                     handle_throw!(e);
                 }
@@ -11509,6 +11551,7 @@ fn run_frame_at_ic(
                 }
             }
             Op::Compare { dst, op, a, b } => {
+                note_site!();
                 let (x, y) = (regs[*a as usize], regs[*b as usize]);
                 if let (Some(p), Some(q)) = (x.as_number(), y.as_number()) {
                     regs[*dst as usize] = NanBox::boolean(match op {
@@ -12205,6 +12248,7 @@ fn run_frame_at_ic(
                 regs[*dst as usize] = ctx.realm.bit_not(x);
             }
             Op::ValueBin { dst, op, a, b } => {
+                note_site!();
                 // Shared with the generic-JIT helper via `vm_value_bin`.
                 match vm_value_bin(
                     ctx,
@@ -12243,6 +12287,7 @@ fn run_frame_at_ic(
             }
             Op::Move { dst, src } => regs[*dst as usize] = regs[*src as usize],
             Op::Lt { dst, a, b } => {
+                note_site!();
                 // Use the realm's relational comparison so strings and objects
                 // (ToPrimitive) work natively instead of erroring into a fallback.
                 // Shared with the generic-JIT helper via `vm_lt`.
@@ -12252,6 +12297,7 @@ fn run_frame_at_ic(
                 }
             }
             Op::AddValue { dst, a, b } => {
+                note_site!();
                 // The general `+`: ToPrimitive each operand then string-concat or
                 // numeric add. Shared with the generic-JIT helper via `vm_add` so
                 // the two tiers can never diverge.
@@ -12411,6 +12457,7 @@ fn run_frame_at_ic(
                 vm_cell_set(ctx, handle, regs[*src as usize]);
             }
             Op::GetElem { dst, arr, index } => {
+                note_site!();
                 let handle = object_handle(regs[*arr as usize])?;
                 let i = num(regs[*index as usize])? as usize;
                 // A plain Array's element keys are [0, 2**32−1); the boundary value
@@ -12437,6 +12484,7 @@ fn run_frame_at_ic(
                 }
             }
             Op::SetElem { arr, index, src } => {
+                note_site!();
                 let handle = object_handle(regs[*arr as usize])?;
                 let fi = num(regs[*index as usize])?;
                 // A non-canonical numeric index on an array (negative or fractional,
@@ -12687,6 +12735,7 @@ fn run_frame_at_ic(
                 ctx.realm.set_element(handle, len, regs[*src as usize]);
             }
             Op::ArrayExtend { arr, src } => {
+                note_site!();
                 let handle = object_handle(regs[*arr as usize])?;
                 // A spread of any built-in iterable (array / typed array / string
                 // / Map / Set); a user iterable faults to the interpreter, which
@@ -12787,6 +12836,7 @@ fn run_frame_at_ic(
                 regs[*dst as usize] = NanBox::handle(handle.to_raw());
             }
             Op::SetProp { obj, key, src } => {
+                note_site!();
                 let recv = regs[*obj as usize];
                 let value = regs[*src as usize];
                 let cache = site_cache!(site);
@@ -12799,6 +12849,7 @@ fn run_frame_at_ic(
                 }
             }
             Op::SetPropStrict { obj, key, src } => {
+                note_site!();
                 let recv = regs[*obj as usize];
                 let value = regs[*src as usize];
                 let cache = site_cache!(site);
@@ -17065,7 +17116,11 @@ fn expr_pos(e: &Expr) -> Option<u32> {
         | Expr::TaggedTemplate { span, .. }
         | Expr::Await { span, .. }
         | Expr::Yield { span, .. } => Some(span.start),
-        Expr::Assign { target, .. } if matches!(**target, Expr::Member { .. }) => expr_pos(target),
+        // An assignment's store (and a binary `in` / `instanceof`) at its
+        // operator; a unary operator at itself.
+        Expr::Assign { target, .. } => Some(target.span().end | srcpos::SEEK_OP),
+        Expr::Binary { left, .. } => Some(left.span().end | srcpos::SEEK_OP),
+        Expr::Unary { span, .. } => Some(span.start),
         _ => None,
     }
 }
@@ -18724,6 +18779,15 @@ struct Binding {
 enum ForBind<'a> {
     Decl(&'a crate::ast::VarDeclKind, &'a BindingTarget),
     Target(&'a Expr),
+}
+
+/// Where a binding target starts in the source.
+fn binding_start(t: &BindingTarget) -> u32 {
+    match t {
+        BindingTarget::Ident(id) => id.span.start,
+        BindingTarget::Array(p) => p.span.start,
+        BindingTarget::Object(p) => p.span.start,
+    }
 }
 
 /// The declaration kind and the two names of a `for (let|const [a, b] of …)`
@@ -21921,10 +21985,18 @@ impl Compiler {
                 Ok(())
             }
             BindingTarget::Object(pat) => {
+                // (At the pattern's first property, as V8 places it.)
+                let saved = self.cur_pos;
+                self.mark_pos(
+                    pat.properties
+                        .first()
+                        .map_or(pat.span.start, |p| p.span.start),
+                );
                 self.ops.push(Op::RequireObjectCoercible {
                     src: value_reg,
                     key: None,
                 });
+                self.mark_pos(saved);
                 let mut named: Vec<String> = Vec::new();
                 let mut dyn_keys: Vec<Reg> = Vec::new();
                 for prop in &pat.properties {
@@ -23275,7 +23347,14 @@ impl Compiler {
                     };
                     let init_end = self.ops.len();
                     let saved_kind = self.decl_kind.replace(decl.kind);
+                    // (An array pattern's `GetIterator` is at the initializer,
+                    // as V8 places it.)
+                    let saved_pos = self.cur_pos;
+                    if let (BindingTarget::Array(_), Some(e)) = (&d.target, &d.init) {
+                        self.mark_pos(e.span().start);
+                    }
                     let bound = self.bind_pattern(&d.target, value);
+                    self.mark_pos(saved_pos);
                     self.decl_kind = saved_kind;
                     bound?;
                     if matches!(decl.kind, crate::ast::VarDeclKind::Const) {
@@ -24052,10 +24131,14 @@ impl Compiler {
         }
         // `"lit" === x`: the literal's evaluation has no effect, so `x` alone
         // is evaluated and compared with it (`Op::StrEqConst`).
+        // Where the left operand ends: each operator's op is placed at the
+        // operator token after it (`srcpos::SEEK_OP`), as V8 places it.
+        let mut left_end = leftmost.span().end;
         let mut a = match (leftmost, rights.last()) {
             (Expr::Str { value, .. }, Some(&(op, right))) if str_eq_kind(op).is_some() => {
                 rights.pop();
                 let src = self.expr(right)?;
+                left_end = right.span().end;
                 self.emit_str_eq_const(op, src, value)
             }
             _ => self.expr_any(leftmost)?,
@@ -24065,11 +24148,16 @@ impl Compiler {
                 && str_eq_kind(op).is_some()
             {
                 a = self.emit_str_eq_const(op, a, value);
+                left_end = right.span().end;
                 continue;
             }
             let pinned = self.pin_operand(a, may_assign(right));
             let b = self.expr(right)?;
+            let saved = self.cur_pos;
+            self.mark_pos(left_end | srcpos::SEEK_OP);
             a = self.emit_binop(op, pinned, b)?;
+            self.mark_pos(saved);
+            left_end = right.span().end;
         }
         Ok(a)
     }
@@ -24614,7 +24702,12 @@ impl Compiler {
                         }
                         ArrayElement::Spread(e) if self.hosted => {
                             let s = self.expr(e)?;
-                            let rest = self.iterate_to_array(s)?;
+                            // (At the spread's argument, as V8 places it.)
+                            let saved = self.cur_pos;
+                            self.mark_pos(e.span().start);
+                            let rest = self.iterate_to_array(s);
+                            self.mark_pos(saved);
+                            let rest = rest?;
                             self.ops.push(Op::ArrayExtend {
                                 arr: dst,
                                 src: rest,
@@ -26246,11 +26339,18 @@ impl Compiler {
                         let lone = parts.is_empty()
                             && i + 1 == t.expressions.len()
                             && cooked(t.quasis.get(i + 1)).is_empty();
+                        // (A substitution's conversion is at the substitution,
+                        // as V8 places it — a lone one's, at the template.)
+                        let saved = self.cur_pos;
+                        if !lone {
+                            self.mark_pos(e.span().start);
+                        }
                         self.ops.push(if lone {
                             Op::ToStr { dst: s, src: v }
                         } else {
                             Op::ToStrLazy { dst: s, src: v }
                         });
+                        self.mark_pos(saved);
                         parts.push(s);
                         let q = cooked(t.quasis.get(i + 1));
                         if !q.is_empty() {
@@ -28005,7 +28105,13 @@ impl Compiler {
                 ClosureSpec::class_element(cparams, cbody, &fname, Some(derived), &[], ctor_free),
             )?;
             let proto = self.alloc();
+            // (The heritage's check is at the heritage, as V8 places it.)
+            let saved = self.cur_pos;
+            if let Some(h) = class.super_class.as_deref() {
+                self.mark_pos(h.span().start);
+            }
             self.ops.push(Op::MakeClass { dst: proto, f, sup });
+            self.mark_pos(saved);
             // SetFunctionName from a runtime key (NamedEvaluation), on a
             // scratch object, before any element is defined.
             if let Some(k) = name_key
@@ -29894,7 +30000,16 @@ impl Compiler {
         self.scopes.push(alloc::collections::BTreeMap::new());
         let src = self.for_head_expr(&bind, right)?;
         let (iter, next, done) = (self.alloc(), self.alloc(), self.alloc());
+        // (V8 places `GetIterator` at the iterable, each step at the
+        // binding.)
+        let saved = self.cur_pos;
+        self.mark_pos(right.span().start);
         self.ops.push(Op::IterOpen { iter, next, src });
+        self.mark_pos(saved);
+        let step_at = match &bind {
+            ForBind::Decl(_, t) => binding_start(t),
+            ForBind::Target(e) => e.span().start,
+        };
         let f = self.constant(NanBox::boolean(false))?;
         self.ops.push(Op::Move { dst: done, src: f });
         self.enter_loop();
@@ -29920,6 +30035,8 @@ impl Compiler {
             .push((self.break_sites.len() - 1, Vec::new()));
         let cur = self.alloc();
         let entry = entry_pair_head(&bind);
+        let saved = self.cur_pos;
+        self.mark_pos(step_at);
         let pair = if entry.is_some() {
             let (fused, key, val) = (self.alloc(), self.alloc(), self.alloc());
             self.ops.push(Op::IterNextEntry {
@@ -29941,6 +30058,7 @@ impl Compiler {
             });
             None
         };
+        self.mark_pos(saved);
         let not_done = self.alloc();
         self.ops.push(Op::Not {
             dst: not_done,
@@ -29989,12 +30107,20 @@ impl Compiler {
         self.scopes.push(alloc::collections::BTreeMap::new());
         let src = self.for_head_expr(&bind, right)?;
         let (iter, next, sync) = (self.alloc(), self.alloc(), self.alloc());
+        // (`GetIterator` at the iterable, each step at the binding.)
+        let saved = self.cur_pos;
+        self.mark_pos(right.span().start);
         self.ops.push(Op::AsyncIterOpen {
             iter,
             next,
             sync,
             src,
         });
+        self.mark_pos(saved);
+        let step_at = match &bind {
+            ForBind::Decl(_, t) => binding_start(t),
+            ForBind::Target(e) => e.span().start,
+        };
         self.enter_loop();
         if let Some(fr) = self.loop_frames.last_mut() {
             fr.iter = Some((iter, sync));
@@ -30002,12 +30128,15 @@ impl Compiler {
         }
         let top = self.ops.len();
         let p = self.alloc();
+        let saved = self.cur_pos;
+        self.mark_pos(step_at);
         self.ops.push(Op::AsyncIterStep {
             dst: p,
             iter,
             next,
             sync,
         });
+        self.mark_pos(saved);
         let res = self.alloc();
         self.ops.push(Op::Await { dst: res, src: p });
         self.ops.push(Op::CheckObject { src: res });

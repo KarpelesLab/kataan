@@ -95,6 +95,13 @@ fn eval_origins_match_node() {
     check("eval.cjs");
 }
 
+/// The columns V8 gives throwing expressions: operators, assignments,
+/// template substitutions, iteration, destructuring, class heritage.
+#[test]
+fn columns_match_node() {
+    check("columns.cjs");
+}
+
 /// Errors made in hot code: compiled bodies, callees they inlined or
 /// entered by a compiled call.
 #[test]

@@ -36,6 +36,55 @@ fn seek_paren(source: &[u8], off: u32) -> u32 {
         .map_or(start, |i| start + i) as u32
 }
 
+/// A compile-time mark offset with this bit set names the operator token
+/// after the offset (the end of a binary operator's or an assignment's left
+/// side): the first character past whitespace, comments and `)` (the AST
+/// records no operator's position; V8 places such an op at its operator).
+pub(crate) const SEEK_OP: u32 = 1 << 30;
+
+/// The offset a `SEEK_OP` mark names in `source` (the mark's own offset when
+/// nothing follows within a short distance).
+fn seek_op(source: &[u8], off: u32) -> u32 {
+    let start = (off & !SEEK_OP) as usize;
+    let mut i = start;
+    let end = source.len().min(start + 4096);
+    while i < end {
+        match source[i] {
+            b' ' | b'\t' | b'\n' | b'\r' | b')' => i += 1,
+            b'/' if source.get(i + 1) == Some(&b'/') => {
+                while i < end && source[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if source.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < end && !(source[i] == b'*' && source[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 2;
+            }
+            // (A non-ASCII space or line terminator: NBSP, U+2028, …)
+            b if b >= 0x80 => {
+                let n = match b {
+                    0xc0..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    _ => 4,
+                };
+                match source
+                    .get(i..i + n)
+                    .and_then(|c| core::str::from_utf8(c).ok())
+                    .and_then(|c| c.chars().next())
+                {
+                    Some(c) if c.is_whitespace() => i += n,
+                    _ => return u32::try_from(i).unwrap_or(off & !SEEK_OP),
+                }
+            }
+            _ => return u32::try_from(i).unwrap_or(off & !SEEK_OP),
+        }
+    }
+    start as u32
+}
+
 /// What kind of code a function belongs to: how a stack trace names its
 /// frames' locations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -272,8 +321,12 @@ fn decode_bytes(bytes: &[u8]) -> Option<Vec<(u32, u32, u32)>> {
 pub(crate) fn resolve(protos: &mut [super::FnProto], source: &str) {
     for p in protos.iter_mut() {
         if let Positions::Offsets(marks) = &mut p.positions {
-            for m in marks.iter_mut().filter(|m| m.1 & SEEK_PAREN != 0) {
-                m.1 = seek_paren(source.as_bytes(), m.1);
+            for m in marks.iter_mut() {
+                if m.1 & SEEK_PAREN != 0 {
+                    m.1 = seek_paren(source.as_bytes(), m.1);
+                } else if m.1 & SEEK_OP != 0 {
+                    m.1 = seek_op(source.as_bytes(), m.1);
+                }
             }
         }
     }
