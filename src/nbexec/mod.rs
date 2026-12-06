@@ -286,20 +286,10 @@ pub struct Interp {
     /// length:2})` skips the absent index 0). `None` for a dense real array (no
     /// holes are tracked — the dense fast path is unchanged).
     array_like_present: Option<alloc::vec::Vec<bool>>,
-    /// Every live WASM instance (its own store + instance index), keyed by an
-    /// instance id stored on the instance's export wrappers. Checked out for
-    /// the duration of an export call (so the import dispatcher can borrow the
-    /// engine mutably) and put back afterwards.
-    wasm_insts: alloc::collections::BTreeMap<u32, wasm::WasmInst>,
-    /// The JS-visible `WebAssembly.Memory` of each live WASM instance whose
-    /// memory is exported or imported, keyed by instance id. While wasm is idle
-    /// its `ArrayBuffer` owns the linear-memory bytes; during a call they are
-    /// swapped (zero-copy) into the instance's store, and handed back to JS
-    /// around every import call — so views over `Memory.buffer` are live
-    /// whenever JS can run. A wasm `memory.grow` detaches the old buffer.
-    wasm_mem_objs: alloc::collections::BTreeMap<u32, crate::heap::Handle>,
-    /// Next WASM-instance id to hand out.
-    wasm_next_id: u32,
+    /// The interpreter's WebAssembly world: one shared store holding every
+    /// instance, plus the JS objects and values bridged into it (see
+    /// [`wasm::WasmState`]).
+    wasm: alloc::boxed::Box<wasm::WasmState>,
     /// The `Symbol.for` global registry: shared symbols keyed by string.
     symbol_registry: alloc::collections::BTreeMap<String, NanBox>,
     /// The registry the other way round, keyed by the symbol's value bits
@@ -1697,25 +1687,14 @@ const N_WASM_MODULE_EXPORTS: u16 = 202;
 const N_WASM_MODULE_IMPORTS: u16 = 203;
 // Hidden slots on a WASM export wrapper's data object.
 const WASM_BYTES: &str = "\u{0}wbytes";
-const WASM_EXPORT: &str = "\u{0}wexport";
-const WASM_IMPORTS: &str = "\u{0}wimports";
 /// Marks an object built by `new WebAssembly.Module(...)`.
 const WASM_IS_MODULE: &str = "\u{0}wmodule";
-/// The instance id on a WASM export wrapper's data object (keys `wasm_states`, so
-/// memory/globals persist across calls of the same instance).
+/// Marks a `WebAssembly.Instance` object (its instance index in the store).
 const WASM_INSTANCE_ID: &str = "\u{0}winst";
-/// Hidden slots on a `WebAssembly.Global`: its current value, value type, and
-/// mutability.
-const WASM_GLOBAL_VALUE: &str = "\u{0}gval";
-const WASM_GLOBAL_TYPE: &str = "\u{0}gtype";
-const WASM_GLOBAL_MUTABLE: &str = "\u{0}gmut";
 /// Hidden slots on a `WebAssembly.Memory`: its `ArrayBuffer`, page count, and max.
 const WASM_MEM_BUFFER: &str = "\u{0}mbuf";
 const WASM_MEM_PAGES: &str = "\u{0}mpages";
 const WASM_MEM_MAX: &str = "\u{0}mmax";
-/// Hidden slots on a `WebAssembly.Table`: its element (function-ref) array and max.
-const WASM_TABLE_ELEMS: &str = "\u{0}telems";
-const WASM_TABLE_MAX: &str = "\u{0}tmax";
 // `Object.prototype.*` methods (the receiver arrives as `this`). (Moved off 179
 // to a free id so the 12th typed-array kind, `Float16Array`, can take
 // `N_TYPED_ARRAY_BASE + 11 = 179` and keep the kind ids contiguous.)
@@ -3176,9 +3155,7 @@ impl Interp {
             json_out_hint: 64,
             json_parse_memo: None,
             array_like_present: None,
-            wasm_insts: alloc::collections::BTreeMap::new(),
-            wasm_mem_objs: alloc::collections::BTreeMap::new(),
-            wasm_next_id: 0,
+            wasm: alloc::boxed::Box::new(wasm::WasmState::new(limits.wasm)),
             symbol_registry: alloc::collections::BTreeMap::new(),
             symbol_registry_keys: alloc::collections::BTreeMap::new(),
             well_known_symbols: alloc::collections::BTreeMap::new(),

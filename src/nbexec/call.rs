@@ -1365,29 +1365,11 @@ impl Interp {
             }
             // `WebAssembly.Global` `.value` getter / setter (bound to the global).
             if id == N_WASM_GLOBAL_GET {
-                return Ok(self
-                    .realm
-                    .get_property(target, WASM_GLOBAL_VALUE)
-                    .unwrap_or(NanBox::undefined()));
+                return self.wasm_global_get(target);
             }
             if id == N_WASM_GLOBAL_SET {
-                if !self
-                    .realm
-                    .get_property(target, WASM_GLOBAL_MUTABLE)
-                    .is_some_and(|v| self.realm.truthy(v))
-                {
-                    return Err(self.wasm_type_error("WebAssembly.Global is immutable"));
-                }
-                let new_val = args.first().copied().unwrap_or(NanBox::undefined());
-                let ty = self
-                    .realm
-                    .get_property(target, WASM_GLOBAL_TYPE)
-                    .map(|v| self.realm.to_display_string(v))
-                    .unwrap_or_default();
-                let coerced = self.wasm_coerce_global(&ty, new_val);
-                self.realm
-                    .set_hidden_property(target, WASM_GLOBAL_VALUE, coerced);
-                return Ok(NanBox::undefined());
+                let v = args.first().copied().unwrap_or(NanBox::undefined());
+                return self.wasm_global_set(target, v);
             }
             // `WebAssembly.Memory.prototype.buffer` getter.
             if id == N_WASM_MEM_BUFFER_GET {
@@ -1446,62 +1428,12 @@ impl Interp {
                 return Ok(NanBox::number(old_pages as f64));
             }
             // `WebAssembly.Table` `.length` getter and `get`/`set`/`grow` methods
-            // (bound to the table `target`), over its function-ref element array.
+            // (bound to the table `target`), over its store table.
             if matches!(
                 id,
                 N_WASM_TABLE_LEN | N_WASM_TABLE_GET | N_WASM_TABLE_SET | N_WASM_TABLE_GROW
             ) {
-                let Some(elems) = self
-                    .realm
-                    .get_property(target, WASM_TABLE_ELEMS)
-                    .and_then(|v| v.as_handle())
-                    .map(Handle::from_raw)
-                else {
-                    return Ok(NanBox::undefined());
-                };
-                let len = self.realm.array_length(elems).unwrap_or(0);
-                let idx = self
-                    .realm
-                    .to_number(args.first().copied().unwrap_or(NanBox::undefined()));
-                match id {
-                    N_WASM_TABLE_LEN => return Ok(NanBox::number(len as f64)),
-                    N_WASM_TABLE_GET | N_WASM_TABLE_SET => {
-                        if idx < 0.0 || idx as usize >= len {
-                            let m = self.new_str("WebAssembly.Table index out of bounds");
-                            return Err(ExecError::Throw(
-                                self.make_error(N_ERROR_BASE + 2, Some(m)),
-                            ));
-                        }
-                        let i = idx as usize;
-                        if id == N_WASM_TABLE_GET {
-                            return Ok(self.realm.get_element(elems, i));
-                        }
-                        let v = args.get(1).copied().unwrap_or(NanBox::null());
-                        self.realm.set_element(elems, i, v);
-                        return Ok(NanBox::undefined());
-                    }
-                    _ => {
-                        // grow(delta, init?) → prior length.
-                        let new_len = len + idx.max(0.0) as usize;
-                        if let Some(max) = self
-                            .realm
-                            .get_property(target, WASM_TABLE_MAX)
-                            .and_then(|v| v.as_number())
-                            && new_len as f64 > max
-                        {
-                            let m =
-                                self.new_str("WebAssembly.Table.grow exceeds the declared maximum");
-                            return Err(ExecError::Throw(
-                                self.make_error(N_ERROR_BASE + 2, Some(m)),
-                            ));
-                        }
-                        let init = args.get(1).copied().unwrap_or(NanBox::null());
-                        for i in len..new_len {
-                            self.realm.set_element(elems, i, init);
-                        }
-                        return Ok(NanBox::number(len as f64));
-                    }
-                }
+                return self.wasm_table_native(id, target, args);
             }
             let arg0 = args.first().copied().unwrap_or(NanBox::undefined());
             match id {
@@ -2471,21 +2403,10 @@ impl Interp {
             let instance = self.build_wasm_instance(bytes_arr, imports)?;
             return Ok(instance);
         }
-        // `new WebAssembly.Global({ value: "i32"|…, mutable }, init)` — a typed
-        // value cell exposing a `.value` accessor (settable only if mutable).
+        // `new WebAssembly.Global({ value: "i32"|…, mutable }, init)` — a live
+        // store global exposing a `.value` accessor (settable only if mutable).
         if id == N_WASM_GLOBAL {
-            let desc = args.first().copied().unwrap_or(NanBox::undefined());
-            let dh = desc.as_handle().map(Handle::from_raw);
-            let ty = dh
-                .and_then(|h| self.realm.get_property(h, "value"))
-                .map(|v| self.realm.to_display_string(v))
-                .unwrap_or_else(|| String::from("i32"));
-            let mutable = dh
-                .and_then(|h| self.realm.get_property(h, "mutable"))
-                .is_some_and(|v| self.realm.truthy(v));
-            let init = args.get(1).copied().unwrap_or(NanBox::undefined());
-            let value = self.wasm_coerce_global(&ty, init);
-            return Ok(self.make_wasm_global(value, &ty, mutable));
+            return self.wasm_construct_global(args);
         }
         // `new Proxy(target, handler)`.
         if id == N_PROXY {
@@ -3124,29 +3045,13 @@ impl Interp {
                 self.validate_alloc_len(initial_raw * WASM_PAGE as f64, "Invalid memory size")?;
             let initial = (initial_raw.max(0.0)) as usize;
             let buf = self.make_array_buffer(byte_len);
-            let mem = self.make_wasm_memory_object(buf, initial, maximum);
+            let mem = self.wasm_new_memory(buf, initial, maximum);
             return Ok(NanBox::handle(mem.to_raw()));
         }
-        // `new WebAssembly.Table({ element, initial, maximum? }, init?)` — a fixed
-        // table of function references, exposing `.length` + `get`/`set`/`grow`.
+        // `new WebAssembly.Table({ element, initial, maximum? }, init?)` — a store
+        // table of `funcref`/`externref`, exposing `.length` + `get`/`set`/`grow`.
         if id == N_WASM_TABLE {
-            let dh = args
-                .first()
-                .copied()
-                .and_then(|v| v.as_handle())
-                .map(Handle::from_raw);
-            let initial_raw = dh
-                .and_then(|h| self.realm.get_property(h, "initial"))
-                .map_or(0.0, |v| self.realm.to_number(v));
-            let initial = self.validate_alloc_len(initial_raw, "Invalid table length")?;
-            let maximum = dh
-                .and_then(|h| self.realm.get_property(h, "maximum"))
-                .map(|v| self.realm.to_number(v).max(0.0) as usize);
-            // Slots start at the init value (a function) or null.
-            let init = args.get(1).copied().unwrap_or(NanBox::null());
-            let elems = self.realm.new_array(alloc::vec![init; initial]);
-            let table = self.make_wasm_table_object(elems, maximum);
-            return Ok(NanBox::handle(table.to_raw()));
+            return self.wasm_construct_table(args);
         }
         // `new DataView(buffer, byteOffset?)` — a view onto an ArrayBuffer.
         if id == N_DATA_VIEW {

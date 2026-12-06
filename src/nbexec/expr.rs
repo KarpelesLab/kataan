@@ -3273,9 +3273,9 @@ impl Interp {
             // `Object.setPrototypeOf(ta, null)`.
             // The `WebAssembly.*` boundary objects match by their marker slot.
             let wasm_marker = match id {
-                N_WASM_GLOBAL => Some(WASM_GLOBAL_VALUE),
+                N_WASM_GLOBAL => Some(wasm::WASM_GLOBAL_ADDR),
                 N_WASM_MEMORY => Some(WASM_MEM_BUFFER),
-                N_WASM_TABLE => Some(WASM_TABLE_ELEMS),
+                N_WASM_TABLE => Some(wasm::WASM_TABLE_ADDR),
                 N_WASM_MODULE => Some(WASM_IS_MODULE),
                 N_WASM_INSTANCE => Some(WASM_INSTANCE_ID),
                 _ => None,

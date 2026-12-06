@@ -61,6 +61,7 @@ pub(crate) struct GlobalInst {
 #[derive(Debug, Clone)]
 pub(crate) struct ElemInst {
     pub(crate) items: Vec<u64>,
+    pub(crate) ty: ValType,
 }
 
 /// A suspended caller frame of the interpreter.
@@ -241,6 +242,44 @@ impl<M: Deref<Target = Module>> Store<M> {
             elems: Vec::new(),
             datas: Vec::new(),
             limits,
+        }
+    }
+
+    /// Replaces the execution limits (call depth, fuel, growth caps) used by
+    /// later calls.
+    pub fn set_limits(&mut self, limits: crate::limits::WasmLimits) {
+        self.limits = limits;
+    }
+
+    /// The host id of function `addr`, or `None` for a wasm function.
+    #[must_use]
+    pub fn host_func_id(&self, addr: u32) -> Option<u32> {
+        match self.funcs.get(addr as usize)? {
+            FuncInst::Host { id, .. } => Some(*id),
+            FuncInst::Wasm { .. } => None,
+        }
+    }
+
+    /// Calls `f` with every non-null `externref` value held by the store (in
+    /// tables, globals and element segments) — what a host that maps
+    /// `externref` tokens to its own objects must keep alive while the store
+    /// is idle.
+    pub fn for_each_externref(&self, f: &mut dyn FnMut(u64)) {
+        let live = |s: &u64| *s != NULL_REF;
+        for t in self.tables.iter().filter(|t| t.ty == ValType::ExternRef) {
+            t.elems.iter().filter(|s| live(s)).for_each(|s| f(*s));
+        }
+        for g in self
+            .globals
+            .iter()
+            .filter(|g| g.ty.ty == ValType::ExternRef)
+        {
+            if live(&g.val) {
+                f(g.val);
+            }
+        }
+        for e in self.elems.iter().filter(|e| e.ty == ValType::ExternRef) {
+            e.items.iter().filter(|s| live(s)).for_each(|s| f(*s));
         }
     }
 
@@ -628,7 +667,7 @@ impl<M: Deref<Target = Module>> Store<M> {
         }
         for e in &m.elems {
             let items = e.items.iter().map(|x| self.eval_const(&d, x)).collect();
-            self.elems.push(ElemInst { items });
+            self.elems.push(ElemInst { items, ty: e.ty });
             d.elems.push((self.elems.len() - 1) as u32);
         }
         for ds in &m.datas {

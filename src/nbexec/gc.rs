@@ -68,6 +68,9 @@ impl Interp {
         if minor && self.realm.gc_verify() {
             self.verify_scope_logs();
         }
+        // `externref` tokens the wasm store dropped no longer keep their JS
+        // values alive.
+        self.wasm_sweep_externs();
         let mut roots: Vec<Handle> = extra.to_vec();
         self.gc_roots(&mut roots, minor);
         // `arg_maps` and `fn_realm` are keyed by an object handle and are **weak**:
@@ -146,9 +149,10 @@ impl Interp {
         {
             return false;
         }
-        // Host closures capture Rust state the collector cannot see; WASM
-        // instances alias linear memory through a handle-keyed table.
-        if !self.host_fns.is_empty() || !self.wasm_mem_objs.is_empty() {
+        // Host closures capture Rust state the collector cannot see. (The
+        // WebAssembly world is fully enumerated — see `WasmState::gc_roots` —
+        // but a wasm call in flight holds `externref` tokens on its stack.)
+        if !self.host_fns.is_empty() || self.wasm.busy() {
             return false;
         }
         // `$262.agent`: reports, broadcasts and waiters are cross-agent state.
@@ -294,7 +298,7 @@ impl Interp {
             out.push(proto);
         }
         out.extend(self.temporal_protos.iter().copied().flatten());
-        out.extend(self.wasm_mem_objs.values().copied());
+        self.wasm.gc_roots(out);
 
         // --- interned/registry values ---
         for v in self

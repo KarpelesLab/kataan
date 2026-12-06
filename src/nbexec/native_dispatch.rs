@@ -4277,14 +4277,7 @@ impl Interp {
                         } else {
                             let result = self.realm.new_object();
                             self.realm.set_property(result, "instance", instance);
-                            let module = self.realm.new_object();
-                            self.realm.set_property(module, WASM_BYTES, arg(0));
-                            self.realm.mark_hidden(module, WASM_BYTES);
-                            self.realm.set_hidden_property(
-                                module,
-                                WASM_IS_MODULE,
-                                NanBox::boolean(true),
-                            );
+                            let module = self.wasm_module_object(arg(0));
                             self.realm.set_property(
                                 result,
                                 "module",
