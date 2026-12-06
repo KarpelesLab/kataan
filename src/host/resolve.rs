@@ -1,0 +1,881 @@
+//! Node-style module **resolution** (ROADMAP §4.2): how a specifier written in
+//! `require(…)` or `import … from "…"` names a file, and which module format
+//! that file has.
+//!
+//! - `node:x` (and a bare `x` that is a builtin's name) is a builtin module.
+//! - A relative / absolute path (`./a`, `../b`, `/c`, `file://…`) is a file.
+//!   `require` probes `""`, `.js`, `.json`, `.node`, then a directory's
+//!   `package.json` `main` and `index.*`; an ESM import uses the exact path
+//!   and falls back to the same probing (Node would reject the extensionless
+//!   form — accepting it is a deliberate leniency, as Bun does).
+//! - `#name` is looked up in the nearest `package.json` `imports` map.
+//! - Anything else is a package: a self-reference (the nearest `package.json`
+//!   has that `name` and an `exports` map), or `node_modules/<name>` found by
+//!   walking up from the referrer's directory. A package with an `exports`
+//!   map is reachable *only* through it (conditional exports with the
+//!   `require` / `import`, `node` and `default` conditions, `*` subpath
+//!   patterns, `null` exclusions); one without falls back to `main` / plain
+//!   subpaths.
+//!
+//! The format of a file follows its extension (`.mjs` ESM, `.cjs` CommonJS,
+//! `.json`, `.node` addon); a `.js` (or other) file follows the `type` of the
+//! nearest `package.json`, and with no `type` its syntax decides (module
+//! syntax ⇒ ESM, as Node's syntax detection does).
+//!
+//! This is original code written from the behaviour Node documents; it holds no
+//! engine state and only reads the filesystem.
+
+use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use std::path::{Path, PathBuf};
+
+// ---------------------------------------------------------------------------
+// A minimal JSON reader for package.json (object key order is kept: it is the
+// priority order of conditional exports).
+// ---------------------------------------------------------------------------
+
+/// A parsed JSON value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Json {
+    /// `null`
+    Null,
+    /// `true` / `false`
+    Bool(bool),
+    /// A number.
+    Num(f64),
+    /// A string.
+    Str(String),
+    /// An array.
+    Arr(Vec<Json>),
+    /// An object, in source key order.
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    /// Parses a complete JSON text (`None` if it is malformed).
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Json> {
+        let mut p = JsonParser {
+            s: text.trim_start_matches('\u{feff}').as_bytes(),
+            i: 0,
+        };
+        let v = p.value(0)?;
+        p.ws();
+        (p.i == p.s.len()).then_some(v)
+    }
+
+    /// The member `key` of an object (the last one, if repeated).
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(m) => m.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// The string value, if this is a string.
+    #[must_use]
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl JsonParser<'_> {
+    fn ws(&mut self) {
+        while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, b: u8) -> bool {
+        self.ws();
+        if self.s.get(self.i) == Some(&b) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn lit(&mut self, word: &str, v: Json) -> Option<Json> {
+        if self.s[self.i..].starts_with(word.as_bytes()) {
+            self.i += word.len();
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    fn value(&mut self, depth: u32) -> Option<Json> {
+        if depth > 256 {
+            return None;
+        }
+        self.ws();
+        match *self.s.get(self.i)? {
+            b'n' => self.lit("null", Json::Null),
+            b't' => self.lit("true", Json::Bool(true)),
+            b'f' => self.lit("false", Json::Bool(false)),
+            b'"' => self.string().map(Json::Str),
+            b'[' => {
+                self.i += 1;
+                let mut items = Vec::new();
+                if self.eat(b']') {
+                    return Some(Json::Arr(items));
+                }
+                loop {
+                    items.push(self.value(depth + 1)?);
+                    if self.eat(b']') {
+                        return Some(Json::Arr(items));
+                    }
+                    if !self.eat(b',') {
+                        return None;
+                    }
+                }
+            }
+            b'{' => {
+                self.i += 1;
+                let mut members = Vec::new();
+                if self.eat(b'}') {
+                    return Some(Json::Obj(members));
+                }
+                loop {
+                    self.ws();
+                    let k = self.string()?;
+                    if !self.eat(b':') {
+                        return None;
+                    }
+                    let v = self.value(depth + 1)?;
+                    members.push((k, v));
+                    if self.eat(b'}') {
+                        return Some(Json::Obj(members));
+                    }
+                    if !self.eat(b',') {
+                        return None;
+                    }
+                }
+            }
+            _ => self.number(),
+        }
+    }
+
+    fn number(&mut self) -> Option<Json> {
+        let start = self.i;
+        while self.i < self.s.len()
+            && matches!(
+                self.s[self.i],
+                b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
+            )
+        {
+            self.i += 1;
+        }
+        let text = core::str::from_utf8(&self.s[start..self.i]).ok()?;
+        text.parse::<f64>().ok().map(Json::Num)
+    }
+
+    fn hex4(&mut self) -> Option<u32> {
+        let h = self.s.get(self.i..self.i + 4)?;
+        self.i += 4;
+        u32::from_str_radix(core::str::from_utf8(h).ok()?, 16).ok()
+    }
+
+    fn string(&mut self) -> Option<String> {
+        if self.s.get(self.i) != Some(&b'"') {
+            return None;
+        }
+        self.i += 1;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let b = *self.s.get(self.i)?;
+            self.i += 1;
+            match b {
+                b'"' => return String::from_utf8(out).ok(),
+                b'\\' => {
+                    let e = *self.s.get(self.i)?;
+                    self.i += 1;
+                    let c = match e {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => {
+                            let mut cp = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&cp)
+                                && self.s.get(self.i..self.i + 2) == Some(b"\\u")
+                            {
+                                self.i += 2;
+                                let lo = self.hex4()?;
+                                cp = 0x10000
+                                    + ((cp - 0xD800) << 10)
+                                    + (lo.wrapping_sub(0xDC00) & 0x3FF);
+                            }
+                            char::from_u32(cp).unwrap_or('\u{fffd}')
+                        }
+                        _ => return None,
+                    };
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
+                _ => out.push(b),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// package.json
+// ---------------------------------------------------------------------------
+
+/// The fields of a `package.json` that resolution reads.
+#[derive(Debug)]
+pub struct PackageJson {
+    /// The directory holding the `package.json`.
+    pub dir: PathBuf,
+    /// `name`
+    pub name: Option<String>,
+    /// `main`
+    pub main: Option<String>,
+    /// `type` (`"module"` / `"commonjs"`)
+    pub ty: Option<String>,
+    /// `exports`
+    pub exports: Option<Json>,
+    /// `imports`
+    pub imports: Option<Json>,
+}
+
+/// Which loader asks: it picks the condition set (`require` vs `import`) and
+/// the file-probing rules.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// `require(…)` / `require.resolve(…)`.
+    Require,
+    /// A static or dynamic ESM `import`.
+    Import,
+}
+
+impl Kind {
+    fn conditions(self) -> &'static [&'static str] {
+        match self {
+            Kind::Require => &["require", "node", "default"],
+            Kind::Import => &["import", "node", "default"],
+        }
+    }
+}
+
+/// What a specifier names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Resolved {
+    /// A builtin module (`node:path`, or bare `path`), by its bare name.
+    Builtin(String),
+    /// A file, by its canonical absolute path.
+    File(PathBuf),
+}
+
+/// A resolution failure, with Node's error `code`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolveError {
+    /// `MODULE_NOT_FOUND`, `ERR_PACKAGE_PATH_NOT_EXPORTED`, …
+    pub code: &'static str,
+    /// A readable message.
+    pub message: String,
+}
+
+impl ResolveError {
+    fn not_found(spec: &str, base: &Path) -> Self {
+        ResolveError {
+            code: "MODULE_NOT_FOUND",
+            message: alloc::format!("Cannot find module '{spec}' from '{}'", base.display()),
+        }
+    }
+}
+
+/// A module's format.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Format {
+    /// CommonJS (`require` / `module.exports`).
+    CommonJs,
+    /// An ECMAScript module.
+    Module,
+    /// A JSON document.
+    Json,
+    /// A native addon (`.node`) — not loadable by this pure-Rust runtime.
+    Addon,
+}
+
+impl Format {
+    /// The name the CommonJS loader prelude switches on.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Format::CommonJs => "commonjs",
+            Format::Module => "module",
+            Format::Json => "json",
+            Format::Addon => "addon",
+        }
+    }
+}
+
+/// Whether `source` reads as ES-module code: a top-level `import`/`export`
+/// declaration, or it fails to parse as a script but parses as a module
+/// (top-level `await`, `import.meta`). This is the syntax detection Node applies
+/// to a file with no explicit format.
+#[must_use]
+pub fn looks_like_esm(source: &str) -> bool {
+    if !["import", "export", "await"]
+        .iter()
+        .any(|k| source.contains(k))
+    {
+        return false;
+    }
+    match crate::parser::Parser::parse_program(source) {
+        Ok(program) => program.source_type == crate::ast::SourceType::Module,
+        Err(_) => crate::parser::Parser::parse_module(source).is_ok(),
+    }
+}
+
+/// The resolver: the set of builtin module names plus caches of the
+/// `package.json` files and file formats it has looked at.
+#[derive(Default)]
+pub struct Resolver {
+    /// Builtin module names → their export names (for the ESM facade).
+    builtins: RefCell<BTreeMap<String, Vec<String>>>,
+    packages: RefCell<BTreeMap<PathBuf, Option<Rc<PackageJson>>>>,
+    formats: RefCell<BTreeMap<PathBuf, Format>>,
+}
+
+/// Canonicalises `p` (falling back to `p` itself).
+fn canonical(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+impl Resolver {
+    /// A resolver with no builtins registered yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers builtin `name` with its export names.
+    pub fn add_builtin(&self, name: &str, exports: Vec<String>) {
+        self.builtins.borrow_mut().insert(name.to_string(), exports);
+    }
+
+    /// The export names of builtin `name`, if it is one.
+    #[must_use]
+    pub fn builtin_exports(&self, name: &str) -> Option<Vec<String>> {
+        self.builtins.borrow().get(name).cloned()
+    }
+
+    /// Whether `name` is a registered builtin.
+    #[must_use]
+    pub fn is_builtin(&self, name: &str) -> bool {
+        self.builtins.borrow().contains_key(name)
+    }
+
+    /// The registered builtin names, sorted.
+    #[must_use]
+    pub fn builtin_names(&self) -> Vec<String> {
+        self.builtins.borrow().keys().cloned().collect()
+    }
+
+    /// The parsed `package.json` in `dir`, if there is a readable one.
+    pub fn read_package(&self, dir: &Path) -> Option<Rc<PackageJson>> {
+        if let Some(hit) = self.packages.borrow().get(dir) {
+            return hit.clone();
+        }
+        let parsed = std::fs::read_to_string(dir.join("package.json"))
+            .ok()
+            .and_then(|t| Json::parse(&t))
+            .map(|j| {
+                let s = |k: &str| j.get(k).and_then(Json::as_str).map(String::from);
+                Rc::new(PackageJson {
+                    dir: dir.to_path_buf(),
+                    name: s("name"),
+                    main: s("main"),
+                    ty: s("type"),
+                    exports: j.get("exports").cloned(),
+                    imports: j.get("imports").cloned(),
+                })
+            });
+        self.packages
+            .borrow_mut()
+            .insert(dir.to_path_buf(), parsed.clone());
+        parsed
+    }
+
+    /// The package scope of `dir`: the nearest `package.json` at or above it,
+    /// not looking past a `node_modules` directory.
+    pub fn nearest_package(&self, dir: &Path) -> Option<Rc<PackageJson>> {
+        let mut cur = Some(dir);
+        while let Some(d) = cur {
+            if d.file_name().is_some_and(|n| n == "node_modules") {
+                return None;
+            }
+            if let Some(p) = self.read_package(d) {
+                return Some(p);
+            }
+            cur = d.parent();
+        }
+        None
+    }
+
+    /// The format of the file at `path` (see the module docs).
+    pub fn format_of(&self, path: &Path) -> Format {
+        if let Some(f) = self.formats.borrow().get(path) {
+            return *f;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let f = match ext {
+            "mjs" => Format::Module,
+            "cjs" => Format::CommonJs,
+            "json" => Format::Json,
+            "node" => Format::Addon,
+            _ => {
+                let scope = path.parent().and_then(|d| self.nearest_package(d));
+                match scope.as_ref().and_then(|p| p.ty.as_deref()) {
+                    Some("module") => Format::Module,
+                    Some("commonjs") => Format::CommonJs,
+                    _ => match std::fs::read_to_string(path) {
+                        Ok(src) if looks_like_esm(&src) => Format::Module,
+                        _ => Format::CommonJs,
+                    },
+                }
+            }
+        };
+        self.formats.borrow_mut().insert(path.to_path_buf(), f);
+        f
+    }
+
+    /// Whether the nearest package scope of `path` declares a `type` explicitly.
+    #[must_use]
+    pub fn declared_type(&self, path: &Path) -> Option<String> {
+        path.parent()
+            .and_then(|d| self.nearest_package(d))
+            .and_then(|p| p.ty.clone())
+    }
+
+    /// Resolves `spec` as written in a module whose directory is `base`.
+    ///
+    /// # Errors
+    /// A [`ResolveError`] when nothing matches.
+    pub fn resolve(&self, spec: &str, base: &Path, kind: Kind) -> Result<Resolved, ResolveError> {
+        if let Some(name) = spec.strip_prefix("node:") {
+            return if self.is_builtin(name) {
+                Ok(Resolved::Builtin(name.to_string()))
+            } else {
+                Err(ResolveError {
+                    code: "ERR_UNKNOWN_BUILTIN_MODULE",
+                    message: alloc::format!("No such built-in module: {spec}"),
+                })
+            };
+        }
+        if self.is_builtin(spec) {
+            return Ok(Resolved::Builtin(spec.to_string()));
+        }
+        if let Some(rest) = spec.strip_prefix("file://") {
+            let p = PathBuf::from(path_of_file_url(rest));
+            return self
+                .load_path(&p, kind)
+                .ok_or_else(|| ResolveError::not_found(spec, base));
+        }
+        if spec.starts_with('/')
+            || spec.starts_with("./")
+            || spec.starts_with("../")
+            || spec == "."
+            || spec == ".."
+        {
+            let p = base.join(spec);
+            return self
+                .load_path(&p, kind)
+                .ok_or_else(|| ResolveError::not_found(spec, base));
+        }
+        if spec.starts_with('#') {
+            return self.imports_resolve(spec, base, kind);
+        }
+        self.package_resolve(spec, base, kind)
+    }
+
+    /// A file (or directory) path to the file it loads.
+    fn load_path(&self, p: &Path, kind: Kind) -> Option<Resolved> {
+        if kind == Kind::Import && p.is_file() {
+            return Some(Resolved::File(canonical(p)));
+        }
+        self.load_as_file(p)
+            .or_else(|| self.load_as_directory(p))
+            .map(Resolved::File)
+    }
+
+    fn load_as_file(&self, p: &Path) -> Option<PathBuf> {
+        if p.is_file() {
+            return Some(canonical(p));
+        }
+        let s = p.as_os_str().to_string_lossy();
+        for ext in [".js", ".json", ".node"] {
+            let c = PathBuf::from(alloc::format!("{s}{ext}"));
+            if c.is_file() {
+                return Some(canonical(&c));
+            }
+        }
+        None
+    }
+
+    fn load_index(&self, p: &Path) -> Option<PathBuf> {
+        ["index.js", "index.json", "index.node"]
+            .iter()
+            .map(|f| p.join(f))
+            .find(|c| c.is_file())
+            .map(|c| canonical(&c))
+    }
+
+    fn load_as_directory(&self, p: &Path) -> Option<PathBuf> {
+        if !p.is_dir() {
+            return None;
+        }
+        if let Some(main) = self.read_package(p).and_then(|pkg| pkg.main.clone()) {
+            let m = p.join(main);
+            if let Some(f) = self.load_as_file(&m).or_else(|| self.load_index(&m)) {
+                return Some(f);
+            }
+        }
+        self.load_index(p)
+    }
+
+    /// A bare specifier: a self-reference, then `node_modules` walk-up.
+    fn package_resolve(
+        &self,
+        spec: &str,
+        base: &Path,
+        kind: Kind,
+    ) -> Result<Resolved, ResolveError> {
+        let (name, sub) = split_package_name(spec).ok_or_else(|| ResolveError {
+            code: "ERR_INVALID_MODULE_SPECIFIER",
+            message: alloc::format!("Invalid module specifier '{spec}'"),
+        })?;
+        let subpath = alloc::format!(".{sub}");
+        if let Some(pkg) = self.nearest_package(base)
+            && pkg.name.as_deref() == Some(name)
+            && let Some(exports) = &pkg.exports
+        {
+            return self.exports_resolve(&pkg.dir, exports, &subpath, kind, spec);
+        }
+        let mut cur = Some(base);
+        while let Some(d) = cur {
+            if d.file_name().is_none_or(|n| n != "node_modules") {
+                let dir = d.join("node_modules").join(name);
+                if dir.is_dir() {
+                    let pkg = self.read_package(&dir);
+                    if let Some(exports) = pkg.as_ref().and_then(|p| p.exports.as_ref()) {
+                        return self.exports_resolve(&dir, exports, &subpath, kind, spec);
+                    }
+                    let found = if sub.is_empty() {
+                        self.load_as_file(&dir)
+                            .or_else(|| self.load_as_directory(&dir))
+                    } else {
+                        let p = dir.join(&sub[1..]);
+                        self.load_as_file(&p).or_else(|| self.load_as_directory(&p))
+                    };
+                    if let Some(f) = found {
+                        return Ok(Resolved::File(f));
+                    }
+                }
+            }
+            cur = d.parent();
+        }
+        Err(ResolveError::not_found(spec, base))
+    }
+
+    /// `PACKAGE_EXPORTS_RESOLVE`: `subpath` (`.` or `./x`) through `exports`.
+    fn exports_resolve(
+        &self,
+        pkg_dir: &Path,
+        exports: &Json,
+        subpath: &str,
+        kind: Kind,
+        spec: &str,
+    ) -> Result<Resolved, ResolveError> {
+        let is_subpath_map =
+            matches!(exports, Json::Obj(m) if m.first().is_some_and(|(k, _)| k.starts_with('.')));
+        let found = if is_subpath_map {
+            self.map_resolve(pkg_dir, exports, subpath, kind, false)?
+        } else if subpath == "." {
+            self.target_resolve(pkg_dir, exports, None, kind, false)?
+        } else {
+            None
+        };
+        match found {
+            Some(r) => Ok(r),
+            None => Err(ResolveError {
+                code: "ERR_PACKAGE_PATH_NOT_EXPORTED",
+                message: if subpath == "." {
+                    alloc::format!(
+                        "No \"exports\" main defined in {}/package.json (resolving '{spec}')",
+                        pkg_dir.display()
+                    )
+                } else {
+                    alloc::format!(
+                        "Package subpath '{subpath}' is not defined by \"exports\" in {}/package.json (resolving '{spec}')",
+                        pkg_dir.display()
+                    )
+                },
+            }),
+        }
+    }
+
+    /// `PACKAGE_IMPORTS_RESOLVE`: a `#name` through the scope's `imports`.
+    fn imports_resolve(
+        &self,
+        spec: &str,
+        base: &Path,
+        kind: Kind,
+    ) -> Result<Resolved, ResolveError> {
+        let not_defined = || ResolveError {
+            code: "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+            message: alloc::format!(
+                "Package import specifier '{spec}' is not defined (from '{}')",
+                base.display()
+            ),
+        };
+        if spec == "#" || spec.starts_with("#/") {
+            return Err(not_defined());
+        }
+        let pkg = self.nearest_package(base).ok_or_else(not_defined)?;
+        let Some(imports @ Json::Obj(_)) = &pkg.imports else {
+            return Err(not_defined());
+        };
+        self.map_resolve(&pkg.dir, imports, spec, kind, true)?
+            .ok_or_else(not_defined)
+    }
+
+    /// Looks `key` up in an exports/imports map: an exact (star-free) key
+    /// first, then the best-matching `*` pattern (longest prefix wins, then the
+    /// longer key).
+    fn map_resolve(
+        &self,
+        pkg_dir: &Path,
+        map: &Json,
+        key: &str,
+        kind: Kind,
+        imports: bool,
+    ) -> Result<Option<Resolved>, ResolveError> {
+        let Json::Obj(members) = map else {
+            return Ok(None);
+        };
+        if let Some((_, target)) = members
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key && !k.contains('*'))
+        {
+            return self.target_resolve(pkg_dir, target, None, kind, imports);
+        }
+        let mut best: Option<(&str, &Json, String)> = None;
+        for (k, target) in members {
+            let Some((prefix, suffix)) = k.split_once('*') else {
+                continue;
+            };
+            if suffix.contains('*') {
+                continue;
+            }
+            if key.starts_with(prefix)
+                && key != prefix
+                && key.len() >= k.len()
+                && key.ends_with(suffix)
+            {
+                let better = match &best {
+                    None => true,
+                    Some((bk, _, _)) => {
+                        let bp = bk.find('*').unwrap_or(bk.len());
+                        prefix.len() > bp || (prefix.len() == bp && k.len() > bk.len())
+                    }
+                };
+                if better {
+                    let matched = key[prefix.len()..key.len() - suffix.len()].to_string();
+                    best = Some((k, target, matched));
+                }
+            }
+        }
+        match best {
+            Some((_, target, matched)) => {
+                self.target_resolve(pkg_dir, target, Some(&matched), kind, imports)
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// `PACKAGE_TARGET_RESOLVE`: a target string / array / condition object.
+    /// `Ok(None)` means "no match here" (a `null` target, or no condition
+    /// applied), which lets an enclosing array or condition object go on.
+    fn target_resolve(
+        &self,
+        pkg_dir: &Path,
+        target: &Json,
+        pattern: Option<&str>,
+        kind: Kind,
+        imports: bool,
+    ) -> Result<Option<Resolved>, ResolveError> {
+        match target {
+            Json::Str(t) => {
+                let t = match pattern {
+                    Some(m) => t.replace('*', m),
+                    None => t.clone(),
+                };
+                if let Some(rest) = t.strip_prefix("./") {
+                    if rest
+                        .split(['/', '\\'])
+                        .any(|seg| seg == ".." || seg == "." || seg == "node_modules")
+                    {
+                        return Err(invalid_target(&t, pkg_dir));
+                    }
+                    let p = pkg_dir.join(rest);
+                    if p.is_file() {
+                        Ok(Some(Resolved::File(canonical(&p))))
+                    } else {
+                        Err(ResolveError {
+                            code: "MODULE_NOT_FOUND",
+                            message: alloc::format!("Cannot find module '{}'", p.display()),
+                        })
+                    }
+                } else if imports
+                    && !t.starts_with('/')
+                    && !t.starts_with("../")
+                    && !t.contains(':')
+                {
+                    // An `imports` target may name another package.
+                    self.package_resolve(&t, pkg_dir, kind).map(Some)
+                } else if imports && t.starts_with("node:") {
+                    self.resolve(&t, pkg_dir, kind).map(Some)
+                } else {
+                    Err(invalid_target(&t, pkg_dir))
+                }
+            }
+            Json::Arr(items) => {
+                let mut last_err = None;
+                for item in items {
+                    match self.target_resolve(pkg_dir, item, pattern, kind, imports) {
+                        Ok(Some(r)) => return Ok(Some(r)),
+                        Ok(None) => {}
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                last_err.map_or(Ok(None), Err)
+            }
+            Json::Obj(conds) => {
+                for (cond, sub) in conds {
+                    if cond != "default" && !kind.conditions().contains(&cond.as_str()) {
+                        continue;
+                    }
+                    if let Some(r) = self.target_resolve(pkg_dir, sub, pattern, kind, imports)? {
+                        return Ok(Some(r));
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+fn invalid_target(t: &str, pkg_dir: &Path) -> ResolveError {
+    ResolveError {
+        code: "ERR_INVALID_PACKAGE_TARGET",
+        message: alloc::format!(
+            "Invalid package target '{t}' in {}/package.json",
+            pkg_dir.display()
+        ),
+    }
+}
+
+/// Splits a bare specifier into its package name and the subpath after it
+/// (`""` or `"/x/y"`): `lodash/fp` → (`lodash`, `/fp`), `@s/p/x` → (`@s/p`, `/x`).
+fn split_package_name(spec: &str) -> Option<(&str, &str)> {
+    let end = if spec.starts_with('@') {
+        let slash = spec.find('/')?;
+        spec[slash + 1..]
+            .find('/')
+            .map_or(spec.len(), |i| slash + 1 + i)
+    } else {
+        spec.find('/').unwrap_or(spec.len())
+    };
+    let name = &spec[..end];
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains('\\')
+        || name.contains('%')
+        || name.ends_with('/')
+    {
+        return None;
+    }
+    Some((name, &spec[end..]))
+}
+
+/// The path a `file:` URL names (`rest` follows `file://`), with `%XX`
+/// escapes decoded.
+#[must_use]
+pub fn path_of_file_url(rest: &str) -> String {
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |c: u8| char::from(c).to_digit(16);
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn json_keeps_key_order() {
+        let j = Json::parse(r#"{"b":1,"a":[true,null,"xA"],"c":{"d":-1.5e1}}"#).unwrap();
+        let Json::Obj(m) = &j else { panic!() };
+        assert_eq!(
+            m.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["b", "a", "c"]
+        );
+        assert_eq!(
+            j.get("a"),
+            Some(&Json::Arr(vec![
+                Json::Bool(true),
+                Json::Null,
+                Json::Str("xA".into())
+            ]))
+        );
+        assert!(Json::parse("{,}").is_none());
+    }
+
+    #[test]
+    fn package_names_split() {
+        assert_eq!(split_package_name("lodash"), Some(("lodash", "")));
+        assert_eq!(split_package_name("lodash/fp/x"), Some(("lodash", "/fp/x")));
+        assert_eq!(split_package_name("@s/p"), Some(("@s/p", "")));
+        assert_eq!(split_package_name("@s/p/x"), Some(("@s/p", "/x")));
+        assert_eq!(split_package_name("@s"), None);
+    }
+}
