@@ -10,8 +10,13 @@
 //! kataan parse [-e] SOURCE|FILE   # dump the AST
 //! kataan run   [-e] SOURCE|FILE   # evaluate (alias: eval)
 //! kataan repl                     # interactive REPL
+//! kataan strip FILE.ts            # print TypeScript with its types erased
+//! kataan test [PATHS..]           # built-in test runner (node:test)
 //! kataan --version
 //! ```
+
+mod test_cmd;
+mod ts;
 
 use kataan::lexer::{Lexer, TokenKind};
 use kataan::parser::Parser;
@@ -108,9 +113,15 @@ fn run_main() -> ExitCode {
             // "module"` package, or module syntax, as Node detects it) runs as
             // the entry of a Node-resolved module graph; a CommonJS file runs
             // through the CommonJS loader; anything else is a plain script.
-            Ok(bytes) => match entry_kind(path, &String::from_utf8_lossy(&bytes)) {
-                Entry::Script => run_eval_nb(&String::from_utf8_lossy(&bytes), path),
-                kind => run_node(path, kind),
+            // A TypeScript file runs type-stripped (`ts.rs`).
+            Ok(bytes) => match ts::source_for(path, &bytes) {
+                Ok(source) => match entry_kind(path, &source) {
+                    Entry::Script if !ts::is_ts(path) => run_eval_nb(&source, path),
+                    // TypeScript is module code (CommonJS when not ESM), as in Node.
+                    Entry::Script => run_node(path, Entry::CommonJs),
+                    kind => run_node(path, kind),
+                },
+                Err(code) => code,
             },
             Err(e) => {
                 eprintln!("kataan: cannot read {path}: {e}");
@@ -147,6 +158,8 @@ fn run_main() -> ExitCode {
             }
         },
         ["repl"] => run_repl(),
+        ["strip", path] => ts::run_strip(path),
+        ["test", rest @ ..] => test_cmd::run_tests(rest),
         _ => {
             eprintln!("kataan: unrecognized arguments: {}", args.join(" "));
             eprintln!("try `kataan --help`");
@@ -274,12 +287,13 @@ enum Entry {
 /// - otherwise a plain script, as before modules existed: it keeps its
 ///   global-scope semantics and its printed completion value.
 fn entry_kind(path: &str, source: &str) -> Entry {
-    if path.ends_with(".cjs") {
+    if path.ends_with(".cjs") || path.ends_with(".cts") {
         return Entry::CommonJs;
     }
     let resolver = kataan::host::resolve::Resolver::new();
     let declared = resolver.declared_type(std::path::Path::new(&script_key(path)));
     if path.ends_with(".mjs")
+        || path.ends_with(".mts")
         || declared.as_deref() == Some("module")
         || kataan::host::resolve::looks_like_esm(source)
     {
@@ -553,11 +567,13 @@ fn print_usage() {
          kataan lex -e <SOURCE>    tokenize a source string\n    \
          kataan parse <FILE>       parse a program and dump its AST\n    \
          kataan parse -e <SOURCE>  parse a source string and dump its AST\n    \
-         kataan run <FILE>         run a script, an ES or CommonJS module, or a .ktbc file\n    \
+         kataan run <FILE>         run a script, an ES / CommonJS / TypeScript module, or a .ktbc file\n    \
          kataan run -e <SOURCE>    run a source string\n    \
          kataan eval <FILE>        alias for `run`\n    \
          kataan eval -e <SOURCE>   alias for `run -e`\n    \
          kataan repl               start an interactive REPL\n    \
+         kataan strip <FILE.ts>    print a TypeScript file with its types stripped\n    \
+         kataan test [PATHS..]     run test files (node:test); see `kataan test --help`\n    \
          kataan compile <FILE> -o <OUT.ktbc>  compile JS to a bytecode artifact\n    \
          kataan hostrun <FILE>     run with the host runtime (timers / event loop)\n    \
          kataan hostrun -e <SRC>   run a source string with the host event loop\n    \
