@@ -454,6 +454,8 @@ struct Shared {
     out: AtomicUsize,
     /// Whether the loop side waits for a `Drain`.
     want_drain: AtomicBool,
+    /// The reader has seen the end of the peer's data.
+    read_done: AtomicBool,
 }
 
 impl Shared {
@@ -462,6 +464,7 @@ impl Shared {
             ctl: Mutex::new((None, false)),
             out: AtomicUsize::new(0),
             want_drain: AtomicBool::new(false),
+            read_done: AtomicBool::new(false),
         })
     }
 
@@ -942,6 +945,7 @@ fn reader(
             }
         }
         if eof {
+            shared.read_done.store(true, Ordering::Release);
             ev.send(Box::new(Ev::End));
             return;
         }
@@ -992,11 +996,12 @@ fn writer(mut s: TcpStream, tls: Option<&Tls>, rx: &Receiver<WMsg>, shared: &Sha
                         e.conn.send(d)?;
                     }
                     if close {
-                        e.conn.close()?;
+                        // (Best effort: the peer may have closed already.)
+                        let _ = e.conn.close();
                     }
                     e.take_out()
                 })();
-                r.map_err(|e| io::Error::other(alloc::format!("{e:?}")))?
+                r.map_err(|e| io::Error::other(alloc::format!("TLS: {e:?}")))?
             }
         };
         if bytes.is_empty() {
@@ -1017,7 +1022,11 @@ fn writer(mut s: TcpStream, tls: Option<&Tls>, rx: &Receiver<WMsg>, shared: &Sha
             }
             WMsg::Flush => wire(&mut s, tls, None, false),
             WMsg::Shutdown => {
-                let r = wire(&mut s, tls, None, true);
+                // A TLS `close_notify` ends the whole session for the
+                // engine (no half-close), so it goes out only once the peer
+                // is done sending too; a half-close is a bare TCP one.
+                let full = shared.read_done.load(Ordering::Acquire);
+                let r = wire(&mut s, tls, None, full);
                 if r.is_ok() {
                     // (Reported before the peer can see the end, so it
                     // precedes anything the peer sends in reply.)

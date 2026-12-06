@@ -45,7 +45,7 @@ function Interface(input, output, completer, terminal) {
   this.history = [];
   this.line = "";
   this.cursor = 0;
-  this.closed = false;
+  // (`closed` stays undefined until `close()`, as in Node.)
   this.paused = false;
   this._prompt = opts.prompt === undefined ? "> " : String(opts.prompt);
   this._oldPrompt = null;
@@ -145,6 +145,7 @@ Interface.prototype.question = function question(query, options, cb) {
       if (self._questionCb === wrapped) {
         self._questionCb = null;
         self.setPrompt(self._oldPrompt);
+        self._writeToOutput("\r\n");
       }
     };
     signal.addEventListener("abort", onAbort, { once: true });
@@ -225,7 +226,8 @@ Interface.prototype[Symbol.asyncIterator] = function () {
       self.removeListener("line", onLine);
       self.removeListener("close", onClose);
       done = true;
-      self.close();
+      // (As in Node 22 the interface stays open; its input stops.)
+      self.pause();
       return Promise.resolve({ value: undefined, done: true });
     }
   };

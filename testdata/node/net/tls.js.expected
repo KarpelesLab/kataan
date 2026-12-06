@@ -1,0 +1,27 @@
+defaults TLSv1.2 TLSv1.3 function function
+secureConnect authorized=true protocol=TLSv1.3 alpn=kataan-test encrypted=true
+  peer localhost / Kataan Test CA / DNS:localhost, IP Address:127.0.0.1 / true true
+  reply echo[ping]
+secureConnect authorized=true protocol=TLSv1.3 alpn=false encrypted=true
+  peer localhost / Kataan Test CA / DNS:localhost, IP Address:127.0.0.1 / true true
+  reply echo[by name]
+large echo 200006
+client error UNABLE_TO_VERIFY_LEAF_SIGNATURE unable to verify the first certificate
+client error ERR_TLS_CERT_ALTNAME_INVALID Hostname/IP does not match certificate's altnames: Host: example.com. is not in the cert's altnames: DNS:localhost, IP Address:127.0.0.1
+client error UNABLE_TO_VERIFY_LEAF_SIGNATURE unable to verify the first certificate
+secureConnect authorized=false protocol=TLSv1.3 alpn=false encrypted=true
+  peer localhost / Kataan Test CA / DNS:localhost, IP Address:127.0.0.1 / true true
+  reply echo[unchecked]
+https GET [200,"application/json","{\"method\":\"GET\",\"url\":\"/a?b=c\",\"body\":\"\",\"secure\":true}",false]
+https POST [200,"application/json","{\"method\":\"POST\",\"url\":\"/post\",\"body\":\"payload\",\"secure\":true}",true]
+https again [200,"application/json","{\"method\":\"GET\",\"url\":\"/again\",\"body\":\"\",\"secure\":true}",true]
+https untrusted ["error","UNABLE_TO_VERIFY_LEAF_SIGNATURE"]
+https.get(url) 200 /url
+server: secureConnection encrypted=true alpn=false protocol=TLSv1.3
+server: secureConnection encrypted=true alpn=false protocol=TLSv1.3
+server: secureConnection encrypted=true alpn=false protocol=TLSv1.3
+server: secureConnection encrypted=true alpn=kataan-test protocol=TLSv1.3
+server: tlsClientError
+server: tlsClientError
+server: tlsClientError
+done

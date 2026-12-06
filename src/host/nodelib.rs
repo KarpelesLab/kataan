@@ -40,11 +40,11 @@ const LIBS: [(&str, &str); 10] = [
 /// A module evaluated on first use: its name, its source (a function of
 /// `(lib, host)` returning its exports), the export names an ES module
 /// `import` of it sees, and whether it needs the networking primitives.
-pub(super) type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
+pub type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
 
 /// The lazy modules (see the module docs). A test checks each export list
 /// against what the module returns.
-pub(super) const LAZY: [LazyLib; 8] = [
+pub const LAZY: [LazyLib; 8] = [
     (
         "net",
         include_str!("js/net.js"),

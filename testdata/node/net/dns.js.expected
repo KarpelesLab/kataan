@@ -1,0 +1,13 @@
+literal v4 ["127.0.0.1",4]
+literal v6 ["::1",6]
+localhost/4 ["127.0.0.1",4]
+localhost/4 opts ["127.0.0.1",4]
+all [[{"address":"127.0.0.1","family":4}],null]
+empty [null,4]
+promises {"address":"127.0.0.1","family":4}
+promises all [{"address":"::1","family":6}]
+TypeError ERR_INVALID_ARG_VALUE The property 'options.family' must be one of: 0, 4, 6. Received 5
+TypeError ERR_INVALID_ARG_TYPE
+order verbatim
+order ipv4first ipv4first
+ERR_INVALID_ARG_VALUE

@@ -8,6 +8,8 @@ var g = globalThis;
 var net = lib.net;
 var tick = function (f, a, b, c) { g.process.nextTick(f, a, b, c); };
 var order = "verbatim";
+// (getaddrinfo hint values: glibc's on Linux, the BSD / Windows ones elsewhere.)
+var LINUX = g.process.platform === "linux";
 var ORDERS = ["ipv4first", "ipv6first", "verbatim"];
 
 function typeErr(name, expected, v) {
@@ -105,9 +107,9 @@ var promises = {
 };
 
 return {
-  ADDRCONFIG: 1024,
-  ALL: 256,
-  V4MAPPED: 2048,
+  ADDRCONFIG: LINUX ? 32 : 1024,
+  ALL: LINUX ? 16 : 256,
+  V4MAPPED: LINUX ? 8 : 2048,
   getDefaultResultOrder: getDefaultResultOrder,
   lookup: lookup,
   promises: promises,

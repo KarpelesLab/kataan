@@ -1,0 +1,10 @@
+lines ["alpha","beta","gamma","delta","epsilon €","last line without newline"] closed true
+prompt ">> "
+answers ["Ada","42","line:rest"] output "Name? Age? >> " prompt restored ">> "
+after close ERR_USE_AFTER_CLOSE readline was closed
+for await ["one","two","three"]
+break closes undefined
+promises blue AbortError ABORT_ERR "Color? Never answered? \r\n"
+Readline.commit "\u001b[4G\u001b[1D\u001b[2B\u001b[2K\u001b[0J"
+escapes "\u001b[5G\u001b[3;2H\u001b[3C\u001b[1A\u001b[2D\u001b[4B\u001b[1K\u001b[0K\u001b[2K\u001b[0J"
+Interface is a class function true
