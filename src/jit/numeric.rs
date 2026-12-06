@@ -1885,8 +1885,8 @@ pub(super) fn throw_tail(ops: &[GenericOp], bytecode: &[Op], pc: usize) -> bool 
     {
         return false;
     }
-    for q in pc + 1..(pc + 8).min(ops.len()) {
-        match (&ops[q], bytecode.get(q)) {
+    for (o, b) in ops.iter().zip(bytecode).take(pc + 8).skip(pc + 1) {
+        match (o, Some(b)) {
             (GenericOp::Interp { .. }, Some(Op::Throw { .. })) => return true,
             (GenericOp::Const { .. } | GenericOp::Move { .. } | GenericOp::Nop, _) => {}
             _ => return false,
