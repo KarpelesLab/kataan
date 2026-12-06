@@ -262,6 +262,152 @@ fn tls_error(e: &purecrypto::tls::Error) -> NetError {
     NetError::plain(code, desc)
 }
 
+/// A client's certificate verification failure, refined by the chain the
+/// server sent and the name it was checked against (OpenSSL's codes).
+fn cert_error(e: &purecrypto::tls::Error, chain: &[Vec<u8>], host: &str) -> NetError {
+    use purecrypto::tls::Error as E;
+    use purecrypto::x509::Certificate;
+    let self_issued = |der: &Vec<u8>| {
+        Certificate::from_der(der.clone()).is_ok_and(|c| {
+            matches!((c.subject(), c.issuer()), (Ok(s), Ok(i)) if alloc::format!("{s:?}") == alloc::format!("{i:?}"))
+        })
+    };
+    match e {
+        E::UnknownIssuer => {
+            let (code, desc) = match chain {
+                [leaf] if self_issued(leaf) => ("DEPTH_ZERO_SELF_SIGNED_CERT", "self-signed certificate"),
+                [_] | [] => (
+                    "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+                    "unable to verify the first certificate",
+                ),
+                [.., top] if self_issued(top) => (
+                    "SELF_SIGNED_CERT_IN_CHAIN",
+                    "self-signed certificate in certificate chain",
+                ),
+                _ => (
+                    "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+                    "unable to get local issuer certificate",
+                ),
+            };
+            NetError::plain(code, desc)
+        }
+        E::BadCertificate => {
+            if let Some(leaf) = chain.first().and_then(|d| Certificate::from_der(d.clone()).ok())
+                && !host.is_empty()
+                && !name_matches(&leaf, host)
+            {
+                let alt = alt_names(&leaf);
+                let msg = if host.parse::<IpAddr>().is_ok() {
+                    let ips: Vec<&str> = alt
+                        .split(", ")
+                        .filter_map(|s| s.strip_prefix("IP Address:"))
+                        .collect();
+                    alloc::format!(
+                        "Hostname/IP does not match certificate's altnames: IP: {host} is not in the cert's list: {}",
+                        ips.join(", ")
+                    )
+                } else {
+                    alloc::format!(
+                        "Hostname/IP does not match certificate's altnames: Host: {host}. is not in the cert's altnames: {alt}"
+                    )
+                };
+                return NetError::plain("ERR_TLS_CERT_ALTNAME_INVALID", &msg);
+            }
+            tls_error(e)
+        }
+        _ => tls_error(e),
+    }
+}
+
+/// The certificate's subject alternative names, as OpenSSL prints them
+/// (`DNS:localhost, IP Address:127.0.0.1`).
+fn alt_names(c: &purecrypto::x509::Certificate) -> String {
+    let mut out: Vec<String> = c
+        .subject_alt_names()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| alloc::format!("DNS:{n}"))
+        .collect();
+    for ip in c.subject_alt_ips().unwrap_or_default() {
+        let ip = match ip {
+            purecrypto::x509::SanIp::V4(b) => IpAddr::from(b),
+            purecrypto::x509::SanIp::V6(b) => IpAddr::from(b),
+        };
+        out.push(alloc::format!("IP Address:{ip}"));
+    }
+    out.join(", ")
+}
+
+/// Whether `host` is one the certificate names (an IP against its IP
+/// addresses, a DNS name against its DNS names with one-label wildcards).
+fn name_matches(c: &purecrypto::x509::Certificate, host: &str) -> bool {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return c.subject_alt_ips().unwrap_or_default().into_iter().any(|s| {
+            let s = match s {
+                purecrypto::x509::SanIp::V4(b) => IpAddr::from(b),
+                purecrypto::x509::SanIp::V6(b) => IpAddr::from(b),
+            };
+            s == ip
+        });
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    c.subject_alt_names().unwrap_or_default().iter().any(|n| {
+        let n = n.to_ascii_lowercase();
+        match n.strip_prefix("*.") {
+            Some(rest) => host
+                .split_once('.')
+                .is_some_and(|(first, tail)| !first.is_empty() && tail == rest),
+            None => n == host,
+        }
+    })
+}
+
+/// What `getPeerCertificate()` shows of a certificate.
+struct CertInfo {
+    subject: Vec<(&'static str, String)>,
+    issuer: Vec<(&'static str, String)>,
+    alt: String,
+    valid_from: Option<u64>,
+    valid_to: Option<u64>,
+    fingerprint256: String,
+}
+
+fn cert_info(der: &[u8]) -> Option<CertInfo> {
+    use purecrypto::hash::{Digest, Sha256};
+    let c = purecrypto::x509::Certificate::from_der(der.to_vec()).ok()?;
+    let dn = |d: purecrypto::x509::DistinguishedName| {
+        let mut v = Vec::new();
+        for (k, f) in [
+            ("C", d.country),
+            ("O", d.organization),
+            ("OU", d.organizational_unit),
+            ("CN", d.common_name),
+            ("emailAddress", d.email_address),
+        ] {
+            if let Some(f) = f {
+                v.push((k, f));
+            }
+        }
+        v
+    };
+    let validity = c.validity().ok();
+    let digest = Sha256::digest(der);
+    let fingerprint256 = digest
+        .as_ref()
+        .iter()
+        .map(|b| alloc::format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    Some(CertInfo {
+        subject: c.subject().map(dn).unwrap_or_default(),
+        issuer: c.issuer().map(dn).unwrap_or_default(),
+        alt: alt_names(&c),
+        valid_from: validity.as_ref().and_then(|v| v.not_before.to_unix_checked()),
+        valid_to: validity.as_ref().and_then(|v| v.not_after.to_unix_checked()),
+        fingerprint256,
+    })
+}
+
 // ------------------------------------------------------------- events
 
 /// Addresses of a connected socket: (local, remote).
@@ -272,8 +418,8 @@ struct SecureInfo {
     protocol: &'static str,
     alpn: Option<String>,
     cipher: Option<&'static str>,
-    /// The peer's leaf certificate (DER).
-    peer_cert: Option<Vec<u8>>,
+    /// The peer's leaf certificate (DER) and what it says.
+    peer_cert: Option<(Vec<u8>, Option<CertInfo>)>,
     /// The server name the client asked for (server side).
     servername: Option<String>,
 }
@@ -537,7 +683,8 @@ fn signing_key(pem: &str) -> Option<purecrypto::tls::SigningKey> {
 }
 
 /// Runs a TLS handshake to completion over `s`.
-fn handshake(eng: &mut Eng, s: &mut TcpStream) -> Result<(), NetError> {
+/// `host`: the name a client checks the server's certificate against.
+fn handshake(eng: &mut Eng, s: &mut TcpStream, host: Option<&str>) -> Result<(), NetError> {
     use purecrypto::tls::HandshakeStatus;
     let mut buf = alloc::vec![0u8; 16 * 1024];
     let fail = |eng: &mut Eng, s: &mut TcpStream, e: &purecrypto::tls::Error| {
@@ -545,7 +692,10 @@ fn handshake(eng: &mut Eng, s: &mut TcpStream) -> Result<(), NetError> {
         if let Ok(out) = eng.take_out() {
             let _ = s.write_all(&out);
         }
-        tls_error(e)
+        match host {
+            Some(h) => cert_error(e, eng.conn.peer_certificates(), h),
+            None => tls_error(e),
+        }
     };
     loop {
         let out = eng.take_out().map_err(|e| tls_error(&e))?;
@@ -594,7 +744,10 @@ fn secure_info(conn: &purecrypto::tls::Connection) -> SecureInfo {
             .alpn_selected()
             .map(|a| String::from_utf8_lossy(a).into_owned()),
         cipher: conn.negotiated_cipher_suite_name(),
-        peer_cert: conn.peer_certificates().first().cloned(),
+        peer_cert: conn
+            .peer_certificates()
+            .first()
+            .map(|d| (d.clone(), cert_info(d))),
         servername: conn.peer_server_name().map(ToString::to_string),
     }
 }
@@ -699,23 +852,23 @@ fn run_conn(mut stream: TcpStream, mode: Mode, c: Conn) {
                 Err(e) => return report(&c.ev, e),
             };
             match purecrypto::tls::Connection::client(&cfg) {
-                Ok(conn) => Some(conn),
+                Ok(conn) => Some((conn, Some(t.servername))),
                 Err(e) => return report(&c.ev, tls_error(&e)),
             }
         }
         Mode::Server(cfg) => match purecrypto::tls::Connection::server(&cfg) {
-            Ok(conn) => Some(conn),
+            Ok(conn) => Some((conn, None)),
             Err(e) => return report(&c.ev, tls_error(&e)),
         },
     };
     let tls = match tls {
         None => None,
-        Some(conn) => {
+        Some((conn, host)) => {
             let mut eng = Eng {
                 conn,
                 pending: Vec::new(),
             };
-            if let Err(e) = handshake(&mut eng, &mut stream) {
+            if let Err(e) = handshake(&mut eng, &mut stream, host.as_deref()) {
                 if !c.shared.dead() {
                     report(&c.ev, e);
                 }
@@ -915,6 +1068,33 @@ fn addr_value(cx: &mut Ctx<'_>, a: &SocketAddr) -> NanBox {
     o
 }
 
+/// `{ subject, issuer, subjectaltname, valid_from, valid_to,
+/// fingerprint256 }` (the dates as Unix seconds).
+fn cert_value(cx: &mut Ctx<'_>, d: &CertInfo) -> NanBox {
+    let o = cx.new_object();
+    for (k, dn) in [("subject", &d.subject), ("issuer", &d.issuer)] {
+        let n = cx.new_object();
+        for (a, v) in dn {
+            let v = cx.string(v);
+            cx.set(n, a, v);
+        }
+        cx.set(o, k, n);
+    }
+    if !d.alt.is_empty() {
+        let v = cx.string(&d.alt);
+        cx.set(o, "subjectaltname", v);
+    }
+    if let Some(t) = d.valid_from {
+        cx.set(o, "valid_from", NanBox::number(t as f64));
+    }
+    if let Some(t) = d.valid_to {
+        cx.set(o, "valid_to", NanBox::number(t as f64));
+    }
+    let f = cx.string(&d.fingerprint256);
+    cx.set(o, "fingerprint256", f);
+    o
+}
+
 /// Opens the event source of a connection whose events go to `cb` (on the
 /// loop thread) as `(kind, …)`: `("connect", local, remote)`, `("secure",
 /// info)`, `("data", buffer)`, `("end")`, `("drain")`, `("finish")`,
@@ -953,9 +1133,13 @@ fn open_conn(cx: &mut Ctx<'_>, cb: NanBox) -> (u64, Conn) {
                             let v = cx.string(s);
                             cx.set(o, "servername", v);
                         }
-                        if let Some(der) = info.peer_cert {
+                        if let Some((der, details)) = info.peer_cert {
                             let v = make_buffer(cx, der)?;
                             cx.set(o, "cert", v);
+                            if let Some(d) = details {
+                                let v = cert_value(cx, &d);
+                                cx.set(o, "certInfo", v);
+                            }
                         }
                         alloc::vec![k, o]
                     }
