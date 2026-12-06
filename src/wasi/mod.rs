@@ -2,18 +2,18 @@
 //! interface real `.wasm` command-line programs (compiled by `rustc --target
 //! wasm32-wasip1`, wasi-sdk's clang, AssemblyScript, …) import.
 //!
-//! [`Wasi`] is one program's view of the system — its arguments, environment,
-//! descriptor table and standard streams — and [`Wasi::call`] performs one
+//! [`Wasi`](crate::wasi::Wasi) is one program's view of the system — its arguments, environment,
+//! descriptor table and standard streams — and [`Wasi::call`](crate::wasi::Wasi::call) performs one
 //! preview1 call against a linear memory given as a byte slice. That keeps
 //! the implementation independent of who owns the memory: the
-//! [`run`] driver calls it from the engine's own store (the `kataan wasm`
+//! [`run`](crate::wasi::run) driver calls it from the engine's own store (the `kataan wasm`
 //! command), and `node:wasi` calls it from JS host functions over a
 //! `WebAssembly.Memory`'s buffer.
 //!
 //! # Capabilities
 //!
 //! A program reaches only what it is given: the arguments and environment in
-//! its [`WasiConfig`] (never the host's), its three standard streams, and the
+//! its [`WasiConfig`](crate::wasi::WasiConfig) (never the host's), its three standard streams, and the
 //! directories explicitly preopened (`--dir host::guest`). Paths resolve
 //! beneath a directory descriptor only — absolute paths, `..` past the
 //! descriptor, and symbolic links pointing outside are refused with

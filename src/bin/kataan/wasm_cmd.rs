@@ -33,6 +33,7 @@ fn is_wasm_file(a: &str) -> bool {
     a.ends_with(".wasm") || a.ends_with(".wat")
 }
 
+#[cfg(feature = "wasi")]
 fn usage() -> ExitCode {
     eprintln!(
         "usage: kataan wasm [--dir HOST[::GUEST]]... [--env NAME[=VALUE]]... FILE.wasm [ARGS...]"

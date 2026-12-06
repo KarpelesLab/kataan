@@ -191,7 +191,12 @@ mod tests {
         let dir = std::env::temp_dir();
         assert_eq!(resolve(&dir, "/etc", true).unwrap_err(), ENOTCAPABLE);
         assert_eq!(resolve(&dir, "..", true).unwrap_err(), ENOTCAPABLE);
-        assert_eq!(resolve(&dir, "a/../..", true).unwrap_err(), ENOTCAPABLE);
+        assert_eq!(resolve(&dir, ".//..", true).unwrap_err(), ENOTCAPABLE);
+        // A missing intermediate directory is reported before the climb.
+        assert_eq!(
+            resolve(&dir, "kataan-missing/../..", true).unwrap_err(),
+            ENOENT
+        );
         assert_eq!(resolve(&dir, "", true).unwrap_err(), ENOENT);
         assert!(resolve(&dir, ".", true).unwrap().is_root());
     }
