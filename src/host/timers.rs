@@ -62,7 +62,7 @@ pub(crate) use imp::{Completion, IoSender, io_begin};
 #[cfg(feature = "std")]
 pub use imp::{
     LoopSender, SourceEvent, close_source, is_alive, open_source, refresh_timer, run_ticks,
-    set_source_ref, set_timer_ref, spawn_blocking, spawn_pool, timer_has_ref,
+    set_source_ref, set_timer_ref, set_virtual_time, spawn_blocking, spawn_pool, timer_has_ref,
 };
 
 /// Installs the timer / event-loop globals (and `AbortController` /
@@ -214,6 +214,10 @@ mod imp {
         seq: u64,
         /// The clock's origin.
         origin: Instant,
+        /// Virtual time added to the clock ([`set_virtual_time`]).
+        skew: f64,
+        /// Whether idle waits for a timer jump the clock instead of sleeping.
+        virtual_time: bool,
         /// The cached loop time (ms since `origin`), refreshed at the start of
         /// each iteration and after each poll, as libuv's loop time is.
         now: f64,
@@ -245,6 +249,8 @@ mod imp {
                 next_id: 0,
                 seq: 0,
                 origin: Instant::now(),
+                skew: 0.0,
+                virtual_time: false,
                 now: 0.0,
                 timers: BTreeMap::new(),
                 order: BTreeMap::new(),
@@ -334,7 +340,7 @@ mod imp {
 
         /// The real time now, in ms since the origin.
         fn real_now(&self) -> f64 {
-            self.origin.elapsed().as_secs_f64() * 1000.0
+            self.origin.elapsed().as_secs_f64() * 1000.0 + self.skew
         }
 
         fn update_now(&mut self) {
@@ -598,6 +604,15 @@ mod imp {
             s.insert(t);
             true
         })
+    }
+
+    /// Opts this thread's loop into **virtual time** (for tests and embedders
+    /// that want timers without the wait): when the loop would sleep only for
+    /// a timer — no event source or pending operation in flight — its clock
+    /// jumps to that timer instead. Timers still fire in due order. Off by
+    /// default (real time, as in Node); [`install`](super::install) resets it.
+    pub fn set_virtual_time(enabled: bool) {
+        with_store(|s| s.virtual_time = enabled);
     }
 
     /// Whether the loop has anything ref'd left (a timer, an immediate, an
@@ -1028,6 +1043,11 @@ mod imp {
             let Some(wait) = wait else { break };
             let first = with_store(|s| match wait {
                 Some(ms) if ms <= 0.0 => s.rx.try_recv().ok(),
+                // Virtual time with nothing else in flight: jump to the timer.
+                Some(ms) if s.virtual_time && s.refed_sources == 0 && s.pending_io == 0 => {
+                    s.skew += ms;
+                    s.rx.try_recv().ok()
+                }
                 Some(ms) => s.rx.recv_timeout(Duration::from_secs_f64(ms / 1000.0)).ok(),
                 None => s.rx.recv().ok(),
             });

@@ -225,3 +225,22 @@ fn delays_clamp_like_node_and_callbacks_are_checked() {
          setTimeout(function () { console.log(log.join(' ') + ' ' + ok); }, 10);");
     assert_eq!(out, ["one zero big two true"]);
 }
+
+/// An embedder may opt into virtual time: long timers fire at once, still in
+/// due order.
+#[test]
+fn virtual_time_is_opt_in() {
+    let program = Parser::parse_program(
+        "setTimeout(function () { console.log('b'); }, 60000);\
+         setTimeout(function () { console.log('a'); }, 30000);",
+    )
+    .expect("parse");
+    let mut interp = Interp::new();
+    timers::install(&mut interp);
+    timers::set_virtual_time(true);
+    let start = std::time::Instant::now();
+    interp.run(&program).expect("run");
+    timers::run_event_loop(&mut interp).expect("loop");
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(interp.output(), "a\nb\n");
+}

@@ -266,3 +266,95 @@ fn cjs_syntax_error_position() {
     );
     assert!(!ok);
 }
+
+// ------------------------------------------------------------ event loop
+
+/// Event-loop ordering as Node makes it deterministic: nextTicks before a
+/// CommonJS main module's promise jobs, the nextTick / microtask checkpoint
+/// after every callback, immediates before timers inside I/O and timer
+/// callbacks, intervals, `Timeout` objects, `unref`, `beforeExit`.
+#[test]
+fn loop_ordering_commonjs() {
+    assert_eq!(run("loop/order.cjs"), expected("loop/order.cjs"));
+}
+
+/// In an ES module the body is a promise job: its reactions come before its
+/// nextTicks; top-level `await` on timers and `timers/promises`.
+#[test]
+fn loop_ordering_esm() {
+    assert_eq!(run("loop/order.mjs"), expected("loop/order.mjs"));
+}
+
+/// `node:fs` callback / promise forms run off the main thread; FileHandle,
+/// file streams, `opendir`, bigint stats, `watch` / `watchFile` (in a temp
+/// directory the fixture removes).
+#[cfg(unix)]
+#[test]
+fn fs_async_forms() {
+    assert_eq!(run("loop/fs-async.js"), expected("loop/fs-async.js"));
+}
+
+/// `child_process.spawn` streams while timers keep running; stdin, kill,
+/// a missing program, `exec` / `execFile` (errors, timeout, maxBuffer,
+/// promisified).
+#[cfg(unix)]
+#[test]
+fn child_process_async() {
+    assert_eq!(run("loop/child.js"), expected("loop/child.js"));
+}
+
+/// A `Transform` applies backpressure from its readable side; a pipeline
+/// through a slow consumer ends in Node's event order.
+#[test]
+fn transform_backpressure() {
+    assert_eq!(
+        run("loop/backpressure.js"),
+        expected("loop/backpressure.js")
+    );
+}
+
+/// Output streams while the program runs: the first line arrives before the
+/// program, which waits for a line on its stdin, can finish.
+#[test]
+fn output_streams_before_exit() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kataan"))
+        .args([
+            "run",
+            fixture("loop/stream.cjs").to_str().expect("utf-8 path"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kataan");
+    let pid = child.id();
+    // A watchdog: buffered output would deadlock the read below.
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = done.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        if !flag.load(std::sync::atomic::Ordering::SeqCst) {
+            #[cfg(unix)]
+            let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+            #[cfg(windows)]
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F"])
+                .status();
+        }
+    });
+    let mut out = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut line = String::new();
+    out.read_line(&mut line).expect("first line");
+    assert_eq!(line, "ready\n");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"go\n").expect("write stdin");
+    drop(stdin);
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut out, &mut rest).expect("rest");
+    let status = child.wait().expect("wait");
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(rest, "got go\n");
+    assert!(status.success());
+}

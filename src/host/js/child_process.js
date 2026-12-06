@@ -270,8 +270,11 @@ function execFile(file, args, opts, cb) {
   var out = [], err = [], sizes = [0, 0], failure = null, finished = false;
   var collect = function (which, list) {
     return function (chunk) {
+      var had = sizes[which];
       sizes[which] += chunk.length;
       if (sizes[which] > opts.maxBuffer) {
+        // What fits is kept, as Node keeps it.
+        if (had < opts.maxBuffer) list.push(chunk.subarray(0, opts.maxBuffer - had));
         if (!failure) {
           failure = new RangeError((which ? "stderr" : "stdout") + " maxBuffer length exceeded");
           failure.code = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";

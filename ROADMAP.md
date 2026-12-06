@@ -1028,13 +1028,35 @@ and called through the interpreter's slower host-call path from the VM. It
 waits for a builtin whose spec surface (`name`/`length`/`toString`/realm
 checks) the host-function cell already matches.
 
-### 4.1 Event loop & scheduling — **landed** (cooperative)
+### 4.1 Event loop & scheduling — **landed** (real time, I/O on threads)
 
 A complete in-house loop (readiness-based I/O or std threads): `setTimeout`/
 `setInterval`/`setImmediate` + `clear*`, `queueMicrotask`, `process.nextTick`,
 the microtask/macrotask checkpoint integrated with the Promise job queue,
 `AbortController`/`AbortSignal`, unref/ref semantics, and a clean exit when the
 loop drains.
+
+**Status (2026-12-06).** `src/host/timers.rs` runs Node's phases on a
+monotonic clock: **timers** due by the cached loop time (cached as libuv
+caches it, so timer starts count from the loop's time), **poll** (wait for
+an event — no longer than the next timer, not at all with immediates
+pending — then run what arrived), **check** (the immediates queued before
+the phase). After every callback the nextTick queue, then microtasks, run to
+a joint fixpoint; after a CommonJS main module its nextTicks run before its
+promise reactions, and in an ES module (a promise job) the reverse, as in
+Node. The loop ends when no *ref'd* timer, immediate, source or pending
+operation is left; `process` gets `beforeExit` (which may schedule more
+work). On the Node path timers return `Timeout` / `Immediate` objects
+(`ref`/`unref`/`hasRef`/`refresh`/`close`, the id as primitive value),
+`util.promisify(setTimeout)` and `timers/promises` (`ref: false`) work.
+
+Off-thread work completes into the loop through a small, stable interface
+(`timers::open_source` → a `Send` `LoopSender` any thread feeds, handler on
+the loop thread, `close_source` / `set_source_ref`; `spawn_blocking` on a
+4-thread I/O pool; and `host::pending` completions, which `fetch` uses).
+Verified by `tests/host_timers.rs` and by ordering fixtures recorded from
+Node 22 (`testdata/node/loop/order.cjs`, `order.mjs`; only orders Node
+makes deterministic). `hostrun` and embedders get the same loop.
 
 ### 4.2 Module system & package resolution (with §3.1)
 
@@ -1190,7 +1212,8 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   `errorMonitor`, `captureRejections`), `events.once` (promise, `signal`),
   `events.on` (async iterator), `defaultMaxListeners`. Works with `class
   extends` and `util.inherits`.
-- **`fs`**: sync, callback and `fs/promises` forms of `readFile`,
+- **`fs`**: sync, callback and `fs/promises` forms (the latter two run on
+  the event loop's I/O thread pool and complete into the loop) of `readFile`,
   `writeFile`, `appendFile`, `readdir` (`withFileTypes`, `recursive`),
   `stat`/`lstat`/`fstat` (`Stats` with `isFile`/`isDirectory`/…, `Date`s,
   `throwIfNoEntry`), `mkdir` (`recursive`, returns the first created dir),
@@ -1199,8 +1222,13 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   `readlink`/`symlink`/`link`, `chmod`, `truncate`, `utimes`, `mkdtemp`;
   file descriptors (`open`/`close`/`read`/`write`/`fsync`/`ftruncate`, flags
   as strings or `O_*` numbers), `FileHandle` (`fs.promises.open`),
-  `createReadStream` / `createWriteStream`, encodings, paths as string /
-  Buffer / `file:` URL. Errors are Node-shaped: `ENOENT: no such file or
+  `createReadStream` / `createWriteStream` (async open / read / write),
+  `opendir` / `fs.Dir` (+ async iteration), `{ bigint: true }` stats
+  (`BigIntStats` with `*Ns`), `fs.watch` (`rename` / `change`, `recursive`,
+  `persistent`, `signal`) and `watchFile` / `unwatchFile` — both by polling
+  on a thread, no inotify / kqueue — encodings, paths as string / Buffer /
+  `file:` URL (by the platform's rules). `readdir` is byte-sorted as libuv
+  sorts it. Errors are Node-shaped: `ENOENT: no such file or
   directory, open '/x'` with `code`, negative `errno`, `syscall`, `path`,
   `dest`; `ERR_FS_EISDIR`, `ERR_INVALID_ARG_TYPE`.
 - **`stream`**: standalone classic streams — `Readable` (flowing / paused /
@@ -1210,7 +1238,8 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   `Duplex` (`instanceof Writable` holds), `Transform`, `PassThrough`,
   `destroy` with `error`/`close`, `pipeline` (streams, iterables,
   async-generator stages, callback) and `finished`; `stream/promises`;
-  `string_decoder`.
+  `string_decoder`. A `Transform` holds its write callback while its
+  readable side is full, so backpressure reaches the writer.
 - **`assert`** / **`assert/strict`**: `ok`, `equal`/`notEqual`,
   `strictEqual`/`notStrictEqual`, `deepEqual`/`deepStrictEqual` (+ `not`
   forms; Map/Set/Date/RegExp/Error/typed arrays/boxed primitives/cycles),
@@ -1219,29 +1248,46 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   `AssertionError` — with Node's generated messages, including the `+ actual
   - expected` line diff. `util.isDeepStrictEqual`.
 - **`child_process`**: `spawnSync`, `execSync`, `execFileSync` (`cwd`,
-  `env`, `input`, `encoding`, `stdio` pipe/inherit/ignore, `shell`), and
-  `exec`/`execFile` as a blocking run with an asynchronous callback.
+  `env`, `input`, `encoding`, `stdio` pipe/inherit/ignore, `shell`);
+  `spawn` runs alongside the program (`src/host/child.rs`: reader / writer
+  / waiter threads feeding a loop source) — `stdout`/`stderr` as streams as
+  data arrives, writable `stdin`, `spawn` / `exit` / `close` / `error`
+  events, `kill(signal)` (via the `kill` utility, `taskkill` on Windows),
+  `ref`/`unref`, `timeout`, `signal`; `exec` / `execFile` on top of it
+  (`encoding`, `maxBuffer`, `timeout` / `killSignal`, Node's error shape,
+  `util.promisify` → `{ stdout, stderr }`).
 - **`process`**: an `EventEmitter`; `stdout`/`stderr` streams (`write`
-  without a newline, ordered with `console.log`), `stdin` (read whole on
-  first use), `exit()` (runs `exit` listeners, flushes output), `exitCode`,
+  without a newline, ordered with `console.log`; `isTTY` on a terminal),
+  `stdin` (chunks as they arrive, read on the I/O pool), `exit()` (runs
+  `exit` listeners, flushes output), `exitCode`, `beforeExit`,
   the `exit` event on a natural finish, `emitWarning`, `hrtime`
   (+ `.bigint`), `uptime`, real `pid`. `console.log` / `util.inspect` print a
   Buffer as `<Buffer 68 69>`.
+- **Streaming stdio** (`src/host/stdio.rs`): `kataan run` writes
+  `console.log` / `process.stdout` as the program runs — through at once on
+  a terminal, and on a pipe or file batched by a flusher thread within ~2ms
+  (a 100k-line `console.log` loop costs about the same as before, ~2x faster
+  than `node`); `console.error` / `warn` / `trace` / `assert` and
+  `process.stderr` go to stderr after flushing stdout, so the two stay in
+  program order. Embedders keep the captured `Interp::output`.
+- **Windows**: `path` is `path.win32` there (both flavours always exist),
+  `file:` URLs convert by Windows rules (`file:///C:/x`, UNC hosts), and
+  `canonicalize`'s verbatim `\\?\` prefix is dropped
+  (`src/host/winpath.rs`, unit-tested with Windows inputs on every host).
 - **No sandbox**: the CLI has no permission model yet (§4.6), so `fs` and
   `child_process` reach the whole filesystem and may run programs — exactly
   like Node without `--permission`. An embedder that wants a sandbox installs
   `host::install_all` without `host::cjs` / `host::nodelib`.
-- **Gaps**: the I/O is synchronous underneath — callback / promise forms
-  complete on a later event-loop turn (`setImmediate`) but block while they
-  run; no `fs.watch`/`watchFile`, `opendir`, `fs.Dir`, `bigint` stats;
-  `access` is approximated from the permission bits; streaming
-  `child_process.spawn`/`fork` throw `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`;
-  a `Transform` does not apply backpressure from its readable side; stream
-  event ordering can differ from Node's by a tick; after the main module,
-  pending promise reactions run before `process.nextTick` callbacks (Node
-  runs nextTicks first); output (`console.log`, `process.stdout`) is
-  buffered and flushed at exit (or before `exit()` / an inheriting child);
-  `net`/`http`/`crypto`/`zlib`/`worker_threads` are not started.
+- **Gaps**: `fork` (no IPC channel) throws
+  `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`; a child's stdout is not paused
+  when its stream is (no backpressure towards the child); `fs.cp` and
+  recursive `readdir` in callback / promise form run on the loop thread;
+  `fs.watch` polls (50ms) rather than using OS notifications, and
+  `opendir` reads the whole directory at open; `access` is approximated
+  from the permission bits; Buffers cross the host boundary byte by byte
+  (large reads are slow); a plain script (no `require` / `import`) still
+  prints its output at exit; no `uncaughtException` / `unhandledRejection`
+  events; `net`/`http`/`zlib`/`worker_threads` are not started.
 
 ### 4.6 CLI / runtime ergonomics (the Bun/Deno bar)
 

@@ -812,15 +812,25 @@ inherit(Transform, Duplex);
 Transform.prototype._transform = function () {
   throw codeError(Error, "The _transform() method is not implemented", "ERR_METHOD_NOT_IMPLEMENTED");
 };
+// Backpressure from the readable side: while the transformed output has
+// filled the readable buffer, the write's callback waits for the consumer to
+// read (`_read`), so the writable side buffers and `write()` returns false.
 Transform.prototype._write = function (chunk, encoding, cb) {
-  var self = this;
+  var self = this, rs = this._readableState;
   this._transform(chunk, encoding, function (err, data) {
     if (err) { cb(err); return; }
     if (data !== undefined && data !== null) self.push(data);
-    cb();
+    if (rs.ended || rs.length < rs.highWaterMark) cb();
+    else self._kPendingWrite = cb;
   });
 };
-Transform.prototype._read = function () {};
+Transform.prototype._read = function () {
+  var cb = this._kPendingWrite;
+  if (cb) {
+    this._kPendingWrite = null;
+    cb();
+  }
+};
 Transform.prototype._final = function (cb) {
   var self = this;
   var done = function (err, data) {

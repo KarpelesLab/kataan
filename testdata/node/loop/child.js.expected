@@ -1,0 +1,18 @@
+"one\ntwo\n" "oops\n" spawn | exit 3 null | close 3 null
+timers ran meanwhile true pid number exitCode 3
+cat 0 "piped input\n"
+kill true true
+killed null SIGTERM SIGTERM
+kill after exit false
+missing error ENOENT spawn definitely-not-a-command-xyz | close -2 null undefined
+inherited
+inherit null spawn | exit 0 null | close 0 null
+shell "from-env\n/\n"
+exec null "hi\n" "err\n"
+exec fail 4 false null exit 4 "Command failed: exit 4\n"
+execFile null a-b
+execFile missing ENOENT spawn definitely-not-a-command-xyz definitely-not-a-command-xyz
+exec timeout true SIGTERM null
+maxBuffer ERR_CHILD_PROCESS_STDIO_MAXBUFFER 10
+promisified exec {"stdout":"promised\n","stderr":""}
+promisified fail 2 "out\n"

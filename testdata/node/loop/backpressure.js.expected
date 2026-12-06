@@ -1,0 +1,4 @@
+write results true,true,false,false,false,false,false,false transformed 2
+unread: transformed 2 readable 2 writable 7
+drained 0 10 20 30 40 50 60 70 transformed 8
+pass end | sink finish | pipeline undefined

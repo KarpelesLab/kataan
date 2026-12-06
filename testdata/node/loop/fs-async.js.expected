@@ -1,0 +1,31 @@
+writeFile cb ok async: true
+readFile alpha
+readFile missing ENOENT open
+stat 5 true
+promisified stat 5
+readdir a,b,e,z
+readdir types a,b,e/,z
+readdir recursive a,b,e,e/f,z
+appended aaa+
+copy zzz
+rm dir ERR_FS_EISDIR
+access ENOENT access
+realpath a.txt
+bigint bigint 5n bigint true true
+bigint promise 5n
+fh read 5 world
+fh stat 11
+fh after close hello
+fd write 6
+fd read 3 cde
+fd close ok
+fd close again EBADF close
+ws bytes 39
+rs chunks 5 7
+rs range "0\nline 1"
+rs error ENOENT
+opendir a,b,e/,x,y
+dir closed 5 ERR_DIR_CLOSED
+watch true
+watchFile 5 -> 14
+cleaned false
