@@ -7,6 +7,7 @@
 //! configured call depth, never by the native stack.
 
 use super::num;
+use super::simd;
 use super::{
     ConstExpr, ConstOp, DataMode, ElemMode, ExternKind, FuncType, GlobalType, ImportDesc,
     ImportHost, MemType, Module, NULL_REF, Op, PAGE_SIZE, TableType, Val, ValType, WasmRtError,
@@ -53,7 +54,8 @@ pub(crate) struct MemInst {
 /// A global instance.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GlobalInst {
-    pub(crate) val: u64,
+    /// The value's bits (a `v128` uses all 128; other types the low 64).
+    pub(crate) val: u128,
     pub(crate) ty: GlobalType,
 }
 
@@ -274,8 +276,8 @@ impl<M: Deref<Target = Module>> Store<M> {
             .iter()
             .filter(|g| g.ty.ty == ValType::ExternRef)
         {
-            if live(&g.val) {
-                f(g.val);
+            if live(&(g.val as u64)) {
+                f(g.val as u64);
             }
         }
         for e in self.elems.iter().filter(|e| e.ty == ValType::ExternRef) {
@@ -335,7 +337,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             return trap("type mismatch");
         }
         self.globals.push(GlobalInst {
-            val: val.to_slot(),
+            val: val.to_wide(),
             ty,
         });
         Ok((self.globals.len() - 1) as u32)
@@ -352,7 +354,7 @@ impl<M: Deref<Target = Module>> Store<M> {
     pub fn global(&self, addr: u32) -> Option<(GlobalType, Val)> {
         self.globals
             .get(addr as usize)
-            .map(|g| (g.ty, Val::from_slot(g.val, g.ty.ty)))
+            .map(|g| (g.ty, Val::from_wide(g.val, g.ty.ty)))
     }
 
     /// Overwrites global `addr` (regardless of mutability — host access).
@@ -367,7 +369,7 @@ impl<M: Deref<Target = Module>> Store<M> {
         if g.ty.ty != v.val_type() {
             return trap("type mismatch");
         }
-        g.val = v.to_slot();
+        g.val = v.to_wide();
         Ok(())
     }
 
@@ -550,18 +552,20 @@ impl<M: Deref<Target = Module>> Store<M> {
         Ok(())
     }
 
-    fn eval_const(&self, d: &InstData, e: &ConstExpr) -> u64 {
-        let mut st: Vec<u64> = Vec::with_capacity(2);
+    fn eval_const(&self, d: &InstData, e: &ConstExpr) -> u128 {
+        let mut st: Vec<u128> = Vec::with_capacity(2);
         for op in &e.0 {
             match *op {
                 ConstOp::Const(_, v) => st.push(v),
-                ConstOp::RefNull(_) => st.push(NULL_REF),
-                ConstOp::RefFunc(f) => st.push(u64::from(d.funcs[f as usize])),
+                ConstOp::RefNull(_) => st.push(u128::from(NULL_REF)),
+                ConstOp::RefFunc(f) => st.push(u128::from(d.funcs[f as usize])),
                 ConstOp::GlobalGet(g) => st.push(self.globals[d.globals[g as usize] as usize].val),
                 ConstOp::Arith(op) => {
                     let b = st.pop().unwrap_or(0);
                     let a = st.pop().unwrap_or(0);
-                    st.push(num::binary(op, a, b).unwrap_or(0));
+                    st.push(u128::from(
+                        num::binary(op, a as u64, b as u64).unwrap_or(0),
+                    ));
                 }
             }
         }
@@ -666,7 +670,11 @@ impl<M: Deref<Target = Module>> Store<M> {
             d.globals.push((self.globals.len() - 1) as u32);
         }
         for e in &m.elems {
-            let items = e.items.iter().map(|x| self.eval_const(&d, x)).collect();
+            let items = e
+                .items
+                .iter()
+                .map(|x| self.eval_const(&d, x) as u64)
+                .collect();
             self.elems.push(ElemInst { items, ty: e.ty });
             d.elems.push((self.elems.len() - 1) as u32);
         }
@@ -826,19 +834,16 @@ impl<M: Deref<Target = Module>> Store<M> {
         if args.iter().zip(&ty.params).any(|(a, t)| a.val_type() != *t) {
             return trap("argument type mismatch");
         }
-        let mut stack: Vec<u64> = args.iter().map(|a| a.to_slot()).collect();
+        let mut stack: Vec<u64> = Vec::with_capacity(args.len());
+        for a in args {
+            a.push_slots(&mut stack);
+        }
         self.execute(addr, &mut stack, host)?;
-        let n = ty.results.len();
+        let n: usize = ty.results.iter().map(|t| t.width()).sum();
         if stack.len() < n {
             return trap("missing results");
         }
-        let base = stack.len() - n;
-        Ok(ty
-            .results
-            .iter()
-            .zip(&stack[base..])
-            .map(|(t, s)| Val::from_slot(*s, *t))
-            .collect())
+        Ok(vals_from_slots(&ty.results, &stack[stack.len() - n..]))
     }
 
     /// Runs function `entry` whose arguments are on top of `stack`, leaving
@@ -859,13 +864,11 @@ impl<M: Deref<Target = Module>> Store<M> {
             FuncInst::Wasm { inst, code, .. } => (*inst, *code),
         };
         let c = &self.modules[inst as usize].code[code as usize];
-        if stack.len() + c.locals.len() > MAX_STACK_SLOTS {
+        if stack.len() + c.local_init.len() > MAX_STACK_SLOTS {
             return trap("call stack exhausted");
         }
         let fp = (stack.len() - c.n_params as usize) as u32;
-        for t in &c.locals {
-            stack.push(Val::default_of(*t).to_slot());
-        }
+        stack.extend_from_slice(&c.local_init);
         let mut st = ExecState {
             frames: Vec::new(),
             inst,
@@ -1035,7 +1038,12 @@ impl<M: Deref<Target = Module>> Store<M> {
                     if tail {
                         // Drop the current frame: slide the callee's arguments
                         // down to this frame's base.
-                        let n = funcs[addr as usize].ty().params.len();
+                        let n: usize = funcs[addr as usize]
+                            .ty()
+                            .params
+                            .iter()
+                            .map(|t| t.width())
+                            .sum();
                         let len = stack.len();
                         if n != 0 && fp + n != len {
                             stack.copy_within(len - n..len, fp);
@@ -1059,12 +1067,10 @@ impl<M: Deref<Target = Module>> Store<M> {
                             module = &modules[inst];
                             code = &module.code[code_idx];
                             idata = &instances[inst];
-                            if stack.len() + code.locals.len() > MAX_STACK_SLOTS {
+                            if stack.len() + code.local_init.len() > MAX_STACK_SLOTS {
                                 return trap("call stack exhausted");
                             }
-                            for t in &code.locals {
-                                stack.push(if t.is_ref() { NULL_REF } else { 0 });
-                            }
+                            stack.extend_from_slice(&code.local_init);
                             pc = 0;
                         }
                         FuncInst::Wasm {
@@ -1085,12 +1091,10 @@ impl<M: Deref<Target = Module>> Store<M> {
                             code = &module.code[code_idx];
                             idata = &instances[inst];
                             fp = stack.len() - code.n_params as usize;
-                            if stack.len() + code.locals.len() > MAX_STACK_SLOTS {
+                            if stack.len() + code.local_init.len() > MAX_STACK_SLOTS {
                                 return trap("call stack exhausted");
                             }
-                            for t in &code.locals {
-                                stack.push(if t.is_ref() { NULL_REF } else { 0 });
-                            }
+                            stack.extend_from_slice(&code.local_init);
                             pc = 0;
                         }
                     }
@@ -1119,10 +1123,12 @@ impl<M: Deref<Target = Module>> Store<M> {
                     let v = *stack.last().unwrap_or(&0);
                     stack[fp + i as usize] = v;
                 }
-                Op::GlobalGet(i) => stack.push(globals[idata.globals[i as usize] as usize].val),
+                Op::GlobalGet(i) => {
+                    stack.push(globals[idata.globals[i as usize] as usize].val as u64);
+                }
                 Op::GlobalSet(i) => {
                     let v = pop!();
-                    globals[idata.globals[i as usize] as usize].val = v;
+                    globals[idata.globals[i as usize] as usize].val = u128::from(v);
                 }
                 Op::TableGet(t) => {
                     let i = pop!() as u32;
@@ -1287,6 +1293,95 @@ impl<M: Deref<Target = Module>> Store<M> {
                     let tb = &tables[idata.tables[t as usize] as usize];
                     stack.push(tb.elems.len() as u64);
                 }
+                Op::Drop2 => {
+                    stack.pop();
+                    stack.pop();
+                }
+                Op::Select128 => {
+                    let c = pop!() as u32;
+                    let b_hi = pop!();
+                    let b_lo = pop!();
+                    if c == 0 {
+                        let n = stack.len();
+                        stack[n - 2] = b_lo;
+                        stack[n - 1] = b_hi;
+                    }
+                }
+                Op::LocalGet128(i) => {
+                    let at = fp + i as usize;
+                    let (lo, hi) = (stack[at], stack[at + 1]);
+                    stack.push(lo);
+                    stack.push(hi);
+                }
+                Op::LocalSet128(i) => {
+                    let hi = pop!();
+                    let lo = pop!();
+                    let at = fp + i as usize;
+                    stack[at] = lo;
+                    stack[at + 1] = hi;
+                }
+                Op::LocalTee128(i) => {
+                    let n = stack.len();
+                    let at = fp + i as usize;
+                    stack[at] = stack[n - 2];
+                    stack[at + 1] = stack[n - 1];
+                }
+                Op::GlobalGet128(i) => {
+                    let v = globals[idata.globals[i as usize] as usize].val;
+                    push128(stack, v);
+                }
+                Op::GlobalSet128(i) => {
+                    let v = pop128(stack);
+                    globals[idata.globals[i as usize] as usize].val = v;
+                }
+                Op::V128Const(k) => push128(stack, code.v128s[k as usize]),
+                Op::Shuffle(k) => {
+                    let b = pop128(stack);
+                    let a = pop128(stack);
+                    push128(stack, simd::shuffle(a, b, code.v128s[k as usize]));
+                }
+                Op::Simd(o) => simd_exec(u32::from(o), stack),
+                Op::SimdLane { op, lane } => {
+                    let op = u32::from(op);
+                    if matches!(op, 21 | 22 | 24 | 25 | 27 | 29 | 31 | 33) {
+                        let v = pop128(stack);
+                        stack.push(simd::extract(op, lane, v));
+                    } else {
+                        let x = pop!();
+                        let v = pop128(stack);
+                        push128(stack, simd::replace(op, lane, v, x));
+                    }
+                }
+                Op::SimdMem { op, lane, offset } => {
+                    let op = u32::from(op);
+                    let (_, size) = simd::mem_info(op).unwrap_or((0, 16));
+                    let size = size as usize;
+                    let store = op == 11 || (88..=91).contains(&op);
+                    let lane_op = (84..=91).contains(&op);
+                    let v = if store || lane_op { pop128(stack) } else { 0 };
+                    let base = pop!() as u32;
+                    let data = &mut mem!().data;
+                    let ea = u64::from(base) + u64::from(offset);
+                    if ea + size as u64 > data.len() as u64 {
+                        return trap("out of bounds memory access");
+                    }
+                    let a = ea as usize;
+                    if op == 11 {
+                        data[a..a + 16].copy_from_slice(&v.to_le_bytes());
+                    } else if store {
+                        let x = simd::store_lane(op, lane, v);
+                        data[a..a + size].copy_from_slice(&x.to_le_bytes()[..size]);
+                    } else if op == 0 {
+                        let mut buf = [0u8; 16];
+                        buf.copy_from_slice(&data[a..a + 16]);
+                        push128(stack, u128::from_le_bytes(buf));
+                    } else {
+                        let mut buf = [0u8; 8];
+                        buf[..size].copy_from_slice(&data[a..a + size]);
+                        let raw = u64::from_le_bytes(buf);
+                        push128(stack, simd::load(op, raw, v, lane));
+                    }
+                }
                 Op::TableFill(t) => {
                     let n = pop!() as u32 as u64;
                     let v = pop!();
@@ -1329,20 +1424,80 @@ fn call_host<M: Deref<Target = Module>>(
     host: StoreHost<M>,
     store: &mut Store<M>,
 ) -> Result<(), WasmRtError> {
-    let n = ty.params.len();
+    let n: usize = ty.params.iter().map(|t| t.width()).sum();
     let base = stack.len() - n;
-    let args: Vec<Val> = ty
-        .params
-        .iter()
-        .zip(&stack[base..])
-        .map(|(t, s)| Val::from_slot(*s, *t))
-        .collect();
+    let args = vals_from_slots(&ty.params, &stack[base..]);
     stack.truncate(base);
     let res = host(id as usize, &args, store)?;
     if res.len() != ty.results.len() || res.iter().zip(&ty.results).any(|(v, t)| v.val_type() != *t)
     {
         return trap("host function returned the wrong result types");
     }
-    stack.extend(res.iter().map(|v| v.to_slot()));
+    for v in &res {
+        v.push_slots(stack);
+    }
     Ok(())
+}
+
+#[inline]
+fn push128(stack: &mut Vec<u64>, v: u128) {
+    stack.push(v as u64);
+    stack.push((v >> 64) as u64);
+}
+
+#[inline]
+fn pop128(stack: &mut Vec<u64>) -> u128 {
+    let hi = stack.pop().unwrap_or_default();
+    let lo = stack.pop().unwrap_or_default();
+    u128::from(lo) | (u128::from(hi) << 64)
+}
+
+/// Runs a SIMD instruction without immediates (sub-opcode `o`) over the
+/// operand stack.
+fn simd_exec(o: u32, stack: &mut Vec<u64>) {
+    match o {
+        15..=20 => {
+            let x = stack.pop().unwrap_or_default();
+            push128(stack, simd::splat(o, x));
+        }
+        82 => {
+            let c = pop128(stack);
+            let b = pop128(stack);
+            let a = pop128(stack);
+            push128(stack, simd::bitselect(a, b, c));
+        }
+        83 | 99 | 100 | 131 | 132 | 163 | 164 | 195 | 196 => {
+            let a = pop128(stack);
+            stack.push(u64::from(simd::test(o, a)));
+        }
+        107..=109 | 139..=141 | 171..=173 | 203..=205 => {
+            let s = stack.pop().unwrap_or_default() as u32;
+            let a = pop128(stack);
+            push128(stack, simd::shift(o, a, s));
+        }
+        _ => match simd::sig(o) {
+            Some((ins, _)) if ins.len() == 2 => {
+                let b = pop128(stack);
+                let a = pop128(stack);
+                push128(stack, simd::binop(o, a, b));
+            }
+            _ => {
+                let a = pop128(stack);
+                push128(stack, simd::unop(o, a));
+            }
+        },
+    }
+}
+
+/// Reads values of `types` laid out consecutively in `slots`.
+fn vals_from_slots(types: &[ValType], slots: &[u64]) -> Vec<Val> {
+    let mut at = 0;
+    types
+        .iter()
+        .map(|t| {
+            let v = Val::from_slots(&slots[at..], *t);
+            at += t.width();
+            v
+        })
+        .collect()
 }

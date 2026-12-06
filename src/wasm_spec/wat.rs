@@ -101,6 +101,7 @@ fn vt_byte(t: ValType) -> u8 {
         ValType::F64 => 0x7c,
         ValType::FuncRef => 0x70,
         ValType::ExternRef => 0x6f,
+        ValType::V128 => 0x7b,
     }
 }
 

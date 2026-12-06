@@ -25,6 +25,7 @@ mod compat;
 mod decode;
 mod exec;
 mod num;
+mod simd;
 mod validate;
 
 pub use compat::{HostFunc, Instance, InstanceState};
@@ -58,6 +59,8 @@ pub const FEATURE_REF_TYPES: u32 = 16;
 pub const FEATURE_EXTENDED_CONST: u32 = 32;
 /// Feature bit: tail calls (`return_call`, `return_call_indirect`).
 pub const FEATURE_TAIL_CALL: u32 = 64;
+/// Feature bit: fixed-width SIMD (`v128`).
+pub const FEATURE_SIMD: u32 = 128;
 
 /// The bit pattern of a null reference in the engine's untyped value slots.
 pub(crate) const NULL_REF: u64 = u64::MAX;
@@ -81,6 +84,8 @@ pub enum Val {
     /// An `externref`: `Some(host_id)` (an opaque token the host maps to a JS
     /// value) or `None` for `ref.null extern`.
     ExternRef(Option<u64>),
+    /// A 128-bit vector (lane 0 in the least significant bits).
+    V128(u128),
 }
 
 impl Val {
@@ -94,6 +99,7 @@ impl Val {
             Val::F64(_) => ValType::F64,
             Val::FuncRef(_) => ValType::FuncRef,
             Val::ExternRef(_) => ValType::ExternRef,
+            Val::V128(_) => ValType::V128,
         }
     }
 
@@ -113,10 +119,52 @@ impl Val {
             ValType::F64 => Val::F64(0.0),
             ValType::FuncRef => Val::FuncRef(None),
             ValType::ExternRef => Val::ExternRef(None),
+            ValType::V128 => Val::V128(0),
         }
     }
 
-    /// This value as an untyped 64-bit slot (the interpreter's representation).
+    /// Pushes this value's untyped slot(s) — one, or two for a `v128` (low
+    /// half first) — onto an interpreter stack.
+    pub(crate) fn push_slots(self, out: &mut Vec<u64>) {
+        match self {
+            Val::V128(v) => {
+                out.push(v as u64);
+                out.push((v >> 64) as u64);
+            }
+            v => out.push(v.to_slot()),
+        }
+    }
+
+    /// Reads a value of type `t` from the start of `s` (its
+    /// [`width`](ValType::width) slots).
+    pub(crate) fn from_slots(s: &[u64], t: ValType) -> Val {
+        match t {
+            ValType::V128 => Val::V128(
+                u128::from(s.first().copied().unwrap_or(0))
+                    | (u128::from(s.get(1).copied().unwrap_or(0)) << 64),
+            ),
+            t => Val::from_slot(s.first().copied().unwrap_or(0), t),
+        }
+    }
+
+    /// This value as one 128-bit cell (how globals store any type).
+    pub(crate) fn to_wide(self) -> u128 {
+        match self {
+            Val::V128(v) => v,
+            v => u128::from(v.to_slot()),
+        }
+    }
+
+    /// Reinterprets a 128-bit cell as a value of type `t`.
+    pub(crate) fn from_wide(w: u128, t: ValType) -> Val {
+        match t {
+            ValType::V128 => Val::V128(w),
+            t => Val::from_slot(w as u64, t),
+        }
+    }
+
+    /// This value as an untyped 64-bit slot (the interpreter's representation;
+    /// a `v128` keeps only its low half — see [`push_slots`](Self::push_slots)).
     pub(crate) fn to_slot(self) -> u64 {
         match self {
             Val::I32(v) => u64::from(v as u32),
@@ -125,6 +173,7 @@ impl Val {
             Val::F64(v) => v.to_bits(),
             Val::FuncRef(f) => f.map_or(NULL_REF, u64::from),
             Val::ExternRef(e) => e.unwrap_or(NULL_REF),
+            Val::V128(v) => v as u64,
         }
     }
 
@@ -137,6 +186,7 @@ impl Val {
             ValType::F64 => Val::F64(f64::from_bits(s)),
             ValType::FuncRef => Val::FuncRef(if s == NULL_REF { None } else { Some(s as u32) }),
             ValType::ExternRef => Val::ExternRef(if s == NULL_REF { None } else { Some(s) }),
+            ValType::V128 => Val::V128(u128::from(s)),
         }
     }
 
@@ -153,6 +203,8 @@ impl Val {
             // them via the host-id side table, so a bare `to_nanbox` maps every
             // reference (null or not) to `null` as a safe fallback.
             Val::FuncRef(_) | Val::ExternRef(_) => crate::nanbox::NanBox::null(),
+            // A `v128` never crosses the JS boundary (the JS API throws).
+            Val::V128(_) => crate::nanbox::NanBox::undefined(),
         }
     }
 
@@ -163,6 +215,9 @@ impl Val {
     #[must_use]
     pub fn from_nanbox(v: crate::nanbox::NanBox, ty: ValType) -> Option<Val> {
         use crate::nanbox::Unpacked;
+        if ty == ValType::V128 {
+            return None;
+        }
         if ty.is_ref() {
             return match v.unpack() {
                 Unpacked::Null => Some(Val::default_of(ty)),
@@ -179,7 +234,7 @@ impl Val {
             ValType::I64 => Val::I64(n as i64),
             ValType::F32 => Val::F32(n as f32),
             ValType::F64 => Val::F64(n),
-            ValType::FuncRef | ValType::ExternRef => return None,
+            ValType::FuncRef | ValType::ExternRef | ValType::V128 => return None,
         })
     }
 }
@@ -199,6 +254,8 @@ pub enum ValType {
     FuncRef,
     /// `externref` (an opaque host reference, or null)
     ExternRef,
+    /// `v128` (a 128-bit SIMD vector)
+    V128,
 }
 
 impl ValType {
@@ -211,7 +268,13 @@ impl ValType {
     /// Whether this is a numeric type.
     #[must_use]
     pub fn is_num(self) -> bool {
-        !self.is_ref()
+        !self.is_ref() && self != ValType::V128
+    }
+
+    /// The number of 64-bit interpreter slots a value of this type occupies.
+    #[must_use]
+    pub fn width(self) -> usize {
+        if self == ValType::V128 { 2 } else { 1 }
     }
 }
 
@@ -305,8 +368,8 @@ pub struct Export {
 /// offsets and element items).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ConstOp {
-    /// A numeric constant (`i32/i64/f32/f64.const`) as its type + untyped slot.
-    Const(ValType, u64),
+    /// A numeric constant (`i32/i64/f32/f64/v128.const`) as its type + bits.
+    Const(ValType, u128),
     /// `ref.null t`.
     RefNull(ValType),
     /// `ref.func x`.
@@ -439,17 +502,48 @@ pub(crate) enum Op {
     TableGrow(u32),
     TableSize(u32),
     TableFill(u32),
+    /// `drop` of a `v128` (two slots).
+    Drop2,
+    /// `select` over `v128` operands.
+    Select128,
+    /// `local.get/set/tee` of a `v128` local at the given *slot* offset.
+    LocalGet128(u32),
+    LocalSet128(u32),
+    LocalTee128(u32),
+    /// `global.get/set` of a `v128` global.
+    GlobalGet128(u32),
+    GlobalSet128(u32),
+    /// `v128.const`: an index into the function's `v128s` pool.
+    V128Const(u32),
+    /// `i8x16.shuffle`: the lane mask's index into the `v128s` pool.
+    Shuffle(u32),
+    /// A SIMD instruction without immediates, by its `0xfd` sub-opcode.
+    Simd(u8),
+    /// A lane extract/replace: sub-opcode and lane index.
+    SimdLane {
+        op: u8,
+        lane: u8,
+    },
+    /// A SIMD load/store (lane forms carry their lane index).
+    SimdMem {
+        op: u8,
+        lane: u8,
+        offset: u32,
+    },
 }
 
 /// A validated, lowered function body.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Code {
-    /// Declared locals beyond the parameters, in order.
-    pub(crate) locals: Vec<ValType>,
-    /// Parameter count.
+    /// The initial slots of the declared locals beyond the parameters (a
+    /// `v128` local takes two).
+    pub(crate) local_init: Vec<u64>,
+    /// Parameter slots (a `v128` counts two).
     pub(crate) n_params: u32,
-    /// Result count.
+    /// Result slots (a `v128` counts two).
     pub(crate) n_results: u32,
+    /// The `v128` constants and shuffle masks referenced by the code.
+    pub(crate) v128s: Vec<u128>,
     /// The lowered instructions.
     pub(crate) ops: Vec<Op>,
     /// `br_table` target lists, referenced by [`Op::BrTable`].

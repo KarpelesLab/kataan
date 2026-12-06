@@ -46,6 +46,15 @@ const WASM_MEM_ADDR: &str = "\u{0}maddr";
 const WASM_STREAM_MODE: &str = "\u{0}wsmode";
 const WASM_STREAM_IMPORTS: &str = "\u{0}wsimports";
 
+/// The JS API's refusal to marshal a `v128`.
+const V128_JS: &str = "a v128 value cannot be passed between JavaScript and WebAssembly";
+
+/// Whether a function type mentions `v128` (such a function is not callable
+/// across the JS boundary).
+fn has_v128(ty: &FuncType) -> bool {
+    ty.params.iter().chain(&ty.results).any(|t| *t == ValType::V128)
+}
+
 /// The interpreter's WebAssembly world.
 pub(crate) struct WasmState {
     /// The one store every instance lives in. Moved out for the duration of a
@@ -284,6 +293,7 @@ impl Interp {
                 Val::F64(self.realm.to_number(n))
             }
             ValType::I64 => Val::I64(self.wasm_to_bigint64(v)?),
+            ValType::V128 => return Err(self.wasm_type_error(V128_JS)),
             ValType::ExternRef => {
                 if v.is_null() {
                     Val::ExternRef(None)
@@ -405,6 +415,9 @@ impl Interp {
         let Some((func, ty)) = self.wasm.host_fns.get(id).cloned() else {
             return Err(self.wasm_runtime_error("missing host function for import"));
         };
+        if has_v128(&ty) {
+            return Err(self.wasm_type_error(V128_JS));
+        }
         let nbargs: Vec<NanBox> = wargs.iter().map(|v| self.wasm_to_js(*v)).collect();
         let r = self.call(func, &nbargs)?;
         match ty.results.len() {
@@ -450,6 +463,9 @@ impl Interp {
             .func_type(addr)
             .cloned()
             .ok_or_else(|| self.wasm_runtime_error("no such function"))?;
+        if has_v128(&ty) {
+            return Err(self.wasm_type_error(V128_JS));
+        }
         self.wasm_maybe_sweep();
         // Missing arguments are `undefined`, extra ones are ignored. All JS
         // coercion happens before wasm starts.
@@ -666,6 +682,9 @@ impl Interp {
             .and_then(|a| self.wasm.store.global(a))
             .map(|(_, v)| v)
             .ok_or_else(|| self.wasm_type_error("not a WebAssembly.Global"))?;
+        if v.val_type() == ValType::V128 {
+            return Err(self.wasm_type_error(V128_JS));
+        }
         Ok(self.wasm_to_js(v))
     }
 
@@ -951,6 +970,7 @@ impl Interp {
                         ValType::I64 => is_big,
                         ValType::I32 | ValType::F32 | ValType::F64 => v.as_number().is_some(),
                         ValType::FuncRef | ValType::ExternRef => true,
+                        ValType::V128 => false,
                     };
                     if !ok {
                         return Err(self

@@ -169,6 +169,16 @@ impl<'a> Reader<'a> {
     }
 }
 
+impl Reader<'_> {
+    /// A 16-byte little-endian `v128` immediate.
+    pub(crate) fn v128(&mut self) -> Result<u128, WasmRtError> {
+        let b = self.bytes(16)?;
+        let mut a = [0u8; 16];
+        a.copy_from_slice(b);
+        Ok(u128::from_le_bytes(a))
+    }
+}
+
 pub(crate) fn val_type(b: u8) -> Result<ValType, WasmRtError> {
     Ok(match b {
         0x7f => ValType::I32,
@@ -177,6 +187,7 @@ pub(crate) fn val_type(b: u8) -> Result<ValType, WasmRtError> {
         0x7c => ValType::F64,
         0x70 => ValType::FuncRef,
         0x6f => ValType::ExternRef,
+        0x7b => ValType::V128,
         _ => return err("malformed value type"),
     })
 }
@@ -230,10 +241,16 @@ pub(crate) fn const_expr(s: &mut Reader) -> Result<ConstExpr, WasmRtError> {
         let op = s.byte()?;
         ops.push(match op {
             0x0b => return Ok(ConstExpr(ops)),
-            0x41 => ConstOp::Const(ValType::I32, u64::from(s.i32()? as u32)),
-            0x42 => ConstOp::Const(ValType::I64, s.i64()? as u64),
-            0x43 => ConstOp::Const(ValType::F32, u64::from(s.f32_bits()?)),
-            0x44 => ConstOp::Const(ValType::F64, s.f64_bits()?),
+            0x41 => ConstOp::Const(ValType::I32, u128::from(s.i32()? as u32)),
+            0x42 => ConstOp::Const(ValType::I64, u128::from(s.i64()? as u64)),
+            0x43 => ConstOp::Const(ValType::F32, u128::from(s.f32_bits()?)),
+            0x44 => ConstOp::Const(ValType::F64, u128::from(s.f64_bits()?)),
+            0xfd => {
+                if s.u32()? != 12 {
+                    return err("constant expression required");
+                }
+                ConstOp::Const(ValType::V128, s.v128()?)
+            }
             0xd0 => ConstOp::RefNull(ref_type(s.byte()?)?),
             0xd2 => ConstOp::RefFunc(s.u32()?),
             0x23 => ConstOp::GlobalGet(s.u32()?),

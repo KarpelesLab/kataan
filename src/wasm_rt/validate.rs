@@ -9,9 +9,10 @@
 
 use super::decode::{MAX_PAGES, RawBody, Reader, ref_type, val_type};
 use super::{
-    BrTarget, Code, ConstExpr, ConstOp, DataMode, ElemMode, ExternKind, FEATURE_BULK,
+    Val, BrTarget, Code, ConstExpr, ConstOp, DataMode, ElemMode, ExternKind, FEATURE_BULK,
     FEATURE_EXTENDED_CONST, FEATURE_MULTI_VALUE, FEATURE_REF_TYPES, FEATURE_SAT, FEATURE_SIGN_EXT,
-    FEATURE_TAIL_CALL, FuncType, ImportDesc, MemArg, Module, Op, ValType, WasmRtError,
+    FEATURE_SIMD, FEATURE_TAIL_CALL, FuncType, ImportDesc, MemArg, Module, Op, ValType,
+    WasmRtError, simd,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -264,6 +265,9 @@ struct Ctrl {
     start: Vec<ValType>,
     end: Vec<ValType>,
     height: usize,
+    /// The operand stack's height in interpreter slots at entry (a `v128`
+    /// takes two slots).
+    slot_height: usize,
     unreachable: bool,
     /// For a loop: its head pc.
     head: u32,
@@ -279,7 +283,15 @@ struct Checker<'m> {
     m: &'m Module,
     refs: &'m [bool],
     locals: Vec<ValType>,
+    /// The slot offset of each local in the frame.
+    local_slots: Vec<u32>,
+    /// The frame's total local slots (parameters included).
+    n_local_slots: u32,
     vals: Vec<Opd>,
+    /// The operand stack's height in slots (an unknown operand counts one).
+    slots: usize,
+    /// The `v128` constant pool of the function being lowered.
+    v128s: Vec<u128>,
     ctrls: Vec<Ctrl>,
     ops: Vec<Op>,
     targets: Vec<BrTarget>,
@@ -288,7 +300,12 @@ struct Checker<'m> {
 
 impl Checker<'_> {
     fn push(&mut self, t: ValType) {
-        self.vals.push(Some(t));
+        self.push_opd(Some(t));
+    }
+
+    fn push_opd(&mut self, t: Opd) {
+        self.slots += t.map_or(1, ValType::width);
+        self.vals.push(t);
     }
 
     fn pop(&mut self) -> Result<Opd, WasmRtError> {
@@ -299,7 +316,9 @@ impl Checker<'_> {
             }
             return err("type mismatch");
         }
-        Ok(self.vals.pop().flatten())
+        let t = self.vals.pop().flatten();
+        self.slots -= t.map_or(1, ValType::width);
+        Ok(t)
     }
 
     fn pop_expect(&mut self, t: ValType) -> Result<Opd, WasmRtError> {
@@ -332,6 +351,7 @@ impl Checker<'_> {
 
     fn push_ctrl(&mut self, kind: Kind, start: Vec<ValType>, end: Vec<ValType>) {
         let height = self.vals.len();
+        let slot_height = self.slots;
         let head = self.ops.len() as u32;
         self.push_many(&start);
         self.ctrls.push(Ctrl {
@@ -339,6 +359,7 @@ impl Checker<'_> {
             start,
             end,
             height,
+            slot_height,
             unreachable: false,
             head,
             if_op: None,
@@ -364,6 +385,7 @@ impl Checker<'_> {
     fn set_unreachable(&mut self) {
         if let Some(c) = self.ctrls.last_mut() {
             self.vals.truncate(c.height);
+            self.slots = c.slot_height;
             c.unreachable = true;
         }
     }
@@ -387,15 +409,18 @@ impl Checker<'_> {
     /// The branch target for label `depth`, registering a fixup `fx` when it
     /// is a forward label.
     fn target(&mut self, depth: u32, fx: Fixup) -> Result<BrTarget, WasmRtError> {
-        let n_locals = self.locals.len() as u32;
+        let n_locals = self.n_local_slots;
         let n = self.ctrls.len();
         let c = &mut self.ctrls[n - 1 - depth as usize];
         let keep = if c.kind == Kind::Loop {
-            c.start.len()
+            &c.start
         } else {
-            c.end.len()
-        } as u32;
-        let height = n_locals + c.height as u32;
+            &c.end
+        }
+        .iter()
+        .map(|t| t.width())
+        .sum::<usize>() as u32;
+        let height = n_locals + c.slot_height as u32;
         let pc = if c.kind == Kind::Loop {
             c.head
         } else {
@@ -506,11 +531,21 @@ fn lower_body(
 ) -> Result<(Code, u32), WasmRtError> {
     let mut locals = ty.params.clone();
     locals.extend_from_slice(&body.locals);
+    let mut local_slots = Vec::with_capacity(locals.len());
+    let mut at = 0u32;
+    for t in &locals {
+        local_slots.push(at);
+        at += t.width() as u32;
+    }
     let mut c = Checker {
         m,
         refs,
         locals,
+        local_slots,
+        n_local_slots: at,
         vals: Vec::new(),
+        slots: 0,
+        v128s: Vec::new(),
         ctrls: Vec::new(),
         ops: Vec::new(),
         targets: Vec::new(),
@@ -519,11 +554,15 @@ fn lower_body(
     if c.locals.iter().any(|t| t.is_ref()) {
         c.features |= FEATURE_REF_TYPES;
     }
+    if c.locals.contains(&ValType::V128) {
+        c.features |= FEATURE_SIMD;
+    }
     c.ctrls.push(Ctrl {
         kind: Kind::Func,
         start: Vec::new(),
         end: ty.results.clone(),
         height: 0,
+        slot_height: 0,
         unreachable: false,
         head: 0,
         if_op: None,
@@ -544,11 +583,17 @@ fn lower_body(
         return err("section size mismatch");
     }
     let features = c.features;
+    let width = |ts: &[ValType]| ts.iter().map(|t| t.width()).sum::<usize>() as u32;
+    let mut local_init = Vec::with_capacity(body.locals.len());
+    for t in &body.locals {
+        Val::default_of(*t).push_slots(&mut local_init);
+    }
     Ok((
         Code {
-            locals: body.locals.clone(),
-            n_params: ty.params.len() as u32,
-            n_results: ty.results.len() as u32,
+            local_init,
+            n_params: width(&ty.params),
+            n_results: width(&ty.results),
+            v128s: c.v128s,
             ops: c.ops,
             targets: c.targets,
         },
@@ -691,10 +736,12 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
                 *p = else_pc;
             }
             let height = c.vals.len();
+            let slot_height = c.slots;
             c.push_many(&f.start);
             c.ctrls.push(Ctrl {
                 kind: Kind::Else,
                 height,
+                slot_height,
                 unreachable: false,
                 ..f
             });
@@ -761,7 +808,7 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
                     popped.push(c.pop_expect(*t)?);
                 }
                 for t in popped.into_iter().rev() {
-                    c.vals.push(t);
+                    c.push_opd(t);
                 }
             }
             let types = Checker::label_types(c.label(default)?).to_vec();
@@ -841,8 +888,12 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
             c.set_unreachable();
         }
         0x1a => {
-            c.pop()?;
-            c.emit(Op::Drop);
+            let t = c.pop()?;
+            c.emit(if t == Some(ValType::V128) {
+                Op::Drop2
+            } else {
+                Op::Drop
+            });
         }
         0x1b => {
             c.pop_expect(I32)?;
@@ -856,8 +907,13 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
             {
                 return err("type mismatch");
             }
-            c.vals.push(t1.or(t2));
-            c.emit(Op::Select);
+            let t = t1.or(t2);
+            c.push_opd(t);
+            c.emit(if t == Some(ValType::V128) {
+                Op::Select128
+            } else {
+                Op::Select
+            });
         }
         0x1c => {
             let n = r.u32()?;
@@ -869,7 +925,11 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
             c.pop_expect(t)?;
             c.pop_expect(t)?;
             c.push(t);
-            c.emit(Op::Select);
+            c.emit(if t == ValType::V128 {
+                Op::Select128
+            } else {
+                Op::Select
+            });
         }
         0x20..=0x22 => {
             let i = r.u32()?;
@@ -877,19 +937,33 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
                 .locals
                 .get(i as usize)
                 .ok_or(WasmRtError("unknown local"))?;
+            let at = c.local_slots[i as usize];
+            let wide = t == ValType::V128;
             match op {
                 0x20 => {
                     c.push(t);
-                    c.emit(Op::LocalGet(i));
+                    c.emit(if wide {
+                        Op::LocalGet128(at)
+                    } else {
+                        Op::LocalGet(at)
+                    });
                 }
                 0x21 => {
                     c.pop_expect(t)?;
-                    c.emit(Op::LocalSet(i));
+                    c.emit(if wide {
+                        Op::LocalSet128(at)
+                    } else {
+                        Op::LocalSet(at)
+                    });
                 }
                 _ => {
                     c.pop_expect(t)?;
                     c.push(t);
-                    c.emit(Op::LocalTee(i));
+                    c.emit(if wide {
+                        Op::LocalTee128(at)
+                    } else {
+                        Op::LocalTee(at)
+                    });
                 }
             }
         }
@@ -899,15 +973,24 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
                 *c.m.globals
                     .get(i as usize)
                     .ok_or(WasmRtError("unknown global"))?;
+            let wide = g.ty == ValType::V128;
             if op == 0x23 {
                 c.push(g.ty);
-                c.emit(Op::GlobalGet(i));
+                c.emit(if wide {
+                    Op::GlobalGet128(i)
+                } else {
+                    Op::GlobalGet(i)
+                });
             } else {
                 if !g.mutable {
                     return err("global is immutable");
                 }
                 c.pop_expect(g.ty)?;
-                c.emit(Op::GlobalSet(i));
+                c.emit(if wide {
+                    Op::GlobalSet128(i)
+                } else {
+                    Op::GlobalSet(i)
+                });
             }
         }
         0x25 | 0x26 => {
@@ -1088,6 +1171,93 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
                 }
                 _ => return err("illegal opcode"),
             }
+        }
+        0xfd => simd_step(c, r)?,
+        _ => return err("illegal opcode"),
+    }
+    Ok(())
+}
+
+/// Validates and lowers one `0xfd`-prefixed (SIMD) instruction.
+fn simd_step(c: &mut Checker, r: &mut Reader) -> Result<(), WasmRtError> {
+    use ValType::V128;
+    c.features |= FEATURE_SIMD;
+    let sub = r.u32()?;
+    if let Some((ins, out)) = simd::sig(sub) {
+        c.pop_many(ins)?;
+        c.push(out);
+        c.emit(Op::Simd(sub as u8));
+        return Ok(());
+    }
+    match sub {
+        12 => {
+            let v = r.v128()?;
+            c.push(V128);
+            c.v128s.push(v);
+            c.emit(Op::V128Const((c.v128s.len() - 1) as u32));
+        }
+        13 => {
+            let v = r.v128()?;
+            if v.to_le_bytes().iter().any(|l| *l >= 32) {
+                return err("invalid lane index");
+            }
+            c.pop_many(&[V128, V128])?;
+            c.push(V128);
+            c.v128s.push(v);
+            c.emit(Op::Shuffle((c.v128s.len() - 1) as u32));
+        }
+        21..=34 => {
+            let lane = r.byte()?;
+            let n = simd::lane_count(sub).ok_or(WasmRtError("illegal opcode"))?;
+            if lane >= n {
+                return err("invalid lane index");
+            }
+            let scalar = match sub {
+                21..=28 => I32,
+                29 | 30 => I64,
+                31 | 32 => F32,
+                _ => F64,
+            };
+            if matches!(sub, 21 | 22 | 24 | 25 | 27 | 29 | 31 | 33) {
+                c.pop_expect(V128)?;
+                c.push(scalar);
+            } else {
+                c.pop_many(&[V128, scalar])?;
+                c.push(V128);
+            }
+            c.emit(Op::SimdLane {
+                op: sub as u8,
+                lane,
+            });
+        }
+        0..=11 | 84..=93 => {
+            let (natural, _) = simd::mem_info(sub).ok_or(WasmRtError("illegal opcode"))?;
+            let offset = c.memarg(r, natural)?;
+            let mut lane = 0;
+            if (84..=91).contains(&sub) {
+                lane = r.byte()?;
+                let n = simd::lane_count(sub).ok_or(WasmRtError("illegal opcode"))?;
+                if lane >= n {
+                    return err("invalid lane index");
+                }
+            }
+            match sub {
+                11 => c.pop_many(&[I32, V128])?,
+                84..=87 => {
+                    c.pop_many(&[I32, V128])?;
+                    c.push(V128);
+                }
+                88..=91 => c.pop_many(&[I32, V128])?,
+                _ => {
+                    c.pop_expect(I32)?;
+                    c.push(V128);
+                }
+            }
+            c.emit(Op::SimdMem {
+                op: sub as u8,
+                lane,
+                offset,
+            });
         }
         _ => return err("illegal opcode"),
     }
