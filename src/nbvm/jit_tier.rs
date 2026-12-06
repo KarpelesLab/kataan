@@ -314,6 +314,22 @@ unsafe fn reserve(st: *mut JitStack, words: usize) -> usize {
     }
 }
 
+/// Mirrors `crate::legacy_reach::reachable` turning on into this thread's
+/// register stack ([`JitStack::legacy`]), if it has one yet.
+pub(crate) fn note_legacy_reachable() {
+    let p = STACK_PTR.with(core::cell::Cell::get);
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: `p` is this thread's live stack (`STACK_PTR` is cleared when
+    // its owner drops); compiled code only reads this word, and what of it
+    // runs on this thread is suspended below this Rust code.
+    #[allow(unsafe_code)]
+    unsafe {
+        (*p).legacy = 1;
+    }
+}
+
 /// Before a collection — **every** collection on this thread, whatever
 /// path asked for it (a VM safepoint, the host's event loop between two
 /// jobs, a host built-in): zeroes what finished activations left in the
@@ -389,6 +405,7 @@ impl StackOwner {
             // Made on the thread's first compiled call, after the thread
             // declared its stack (`crate::stack::set_thread_stack_size`).
             sp_limit: crate::stack::limit_address(),
+            legacy: usize::from(crate::legacy_reach::reachable()),
         }));
         STACK_PTR.with(|c| c.set(stack));
         Self { stack }
@@ -7316,7 +7333,7 @@ fn inline_candidate_key(
     key: u64,
 ) -> Option<crate::jit::inline::Candidate<'_>> {
     let fid = (key & 0xffff_ffff) as usize;
-    if fid == caller || !inline_enabled() {
+    if (fid == caller && !self_inline_enabled()) || !inline_enabled() {
         return None;
     }
     let proto = funcs.get(fid)?;
@@ -7364,6 +7381,15 @@ fn inline_candidate_key(
         demote,
         kinds: crate::jit::typed::merge_kinds(kinds, &super::tier_elem_kinds(proto)),
     })
+}
+
+/// Whether a function's calls of itself may be inlined into its own body
+/// (one level: the spliced copy's own calls of it stay calls, see
+/// [`nested_candidates`]; `KATAAN_JIT_SELFINL=0` turns it off, read once
+/// per process).
+fn self_inline_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_SELFINL").is_none_or(|v| v != "0"))
 }
 
 /// Whether `KATAAN_JIT_LOG` is set: report, per function, whether the JIT

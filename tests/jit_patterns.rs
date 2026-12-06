@@ -620,3 +620,48 @@ fn polymorphic_inherited_method_memos() {
     let want = "18800|815|43|35|43|2035|2|9504|boom 1502\n";
     same_everywhere_gc(source, want);
 }
+
+/// The legacy `f.caller` across compiled activations that keep no record:
+/// strict callees (entered headerless, counted only lazily, before they
+/// run Rust code or push a header: `call_seq::HIDDEN_BYTE`), functions
+/// inlined into themselves whose calls leave the inlined activation pending
+/// (`call_seq::hl_from_inlined_enabled`), and sloppy recursion reading
+/// `caller` at the bottom. A sloppy function called from a strict one sees
+/// `null`, from a sloppy one that function — as the interpreter answers.
+#[test]
+fn legacy_caller_across_headerless_activations() {
+    let source = r#"
+        const log = [];
+        function probe() { return probe.caller === null ? 'null' : probe.caller.name; }
+        function strictRec(n) { 'use strict'; return n < 1 ? probe() : strictRec(n - 1); }
+        function strictHelp(n) { 'use strict'; const a = [n].map(x => x + 1); return n < 1 ? probe() + a[0] : strictHelp(n - 1); }
+        function sloppyRec(n) { return n < 1 ? probe() : sloppyRec(n - 1); }
+        function viaStrict(n) { return strictRec(n); }
+        function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+        function sfib(n) { 'use strict'; return n < 2 ? (n === 1 && probe() === 'null' ? 1 : 0) : sfib(n - 1) + sfib(n - 2); }
+        function mixed(n) { return n < 1 ? probe() : (n & 1 ? strictMid(n - 1) : mixed(n - 1)); }
+        function strictMid(n) { 'use strict'; return mixed(n); }
+        function deep(n) { 'use strict'; return n < 1 ? sloppyRec(2) : deep(n - 1); }
+        function selfProbe(n) { return n < 1 ? probe() + ':' + (selfProbe.caller === null ? 'null' : selfProbe.caller.name) : selfProbe(n - 1); }
+        const out = new Map();
+        for (let r = 0; r < 300; r++) {
+          const row = [strictRec(r & 7), strictHelp(r & 3), sloppyRec(r & 7), viaStrict(r & 3),
+            fib(12), sfib(10), mixed(r & 7), deep(r & 3), selfProbe(r & 3), probe()];
+          const k = row.join(',');
+          out.set(k, (out.get(k) || 0) + 1);
+        }
+        for (const [k, v] of out) log.push(k + ' x' + v);
+        console.log(log.join('\n'));
+    "#;
+    let want = "null,null1,sloppyRec,null,144,55,mixed,sloppyRec,selfProbe:null,null x75\n\
+                null,null1,sloppyRec,null,144,55,mixed,sloppyRec,selfProbe:selfProbe,null x225\n";
+    same_everywhere_gc(source, want);
+    for envs in [
+        &[("KATAAN_JIT", "eager"), ("KATAAN_JIT_LAZYHID", "0")][..],
+        &[("KATAAN_JIT", "eager"), ("KATAAN_JIT_HLINL", "0")][..],
+        &[("KATAAN_JIT", "eager"), ("KATAAN_JIT_SELFINL", "0")][..],
+    ] {
+        let (got, err) = run(source, envs);
+        assert_eq!(got, want, "{envs:?}: stderr: {err}");
+    }
+}

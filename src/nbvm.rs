@@ -10258,6 +10258,13 @@ pub(crate) fn jit_stack_collection_roots(roots: &mut Vec<Handle>) {
     let _ = roots;
 }
 
+/// Notes in the thread's JIT register stack that legacy `f.caller` /
+/// `f.arguments` reads became reachable (`crate::legacy_reach::note`).
+pub(crate) fn jit_stack_note_legacy() {
+    #[cfg(all(feature = "jit", jit_native))]
+    jit_tier::note_legacy_reachable();
+}
+
 /// Executes one function body (`program`) against the register file `regs`.
 /// Returns `Some(value)` on `Return`, `None` if control falls off the end.
 /// `Call` ops dispatch into `funcs` via [`call`] (a fresh register window per

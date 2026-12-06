@@ -77,6 +77,7 @@ pub fn reachable() -> bool {
 pub fn note() {
     #[cfg(feature = "std")]
     if !REACHABLE.with(|r| r.replace(true)) {
+        crate::nbvm::jit_stack_note_legacy();
         #[cfg(all(feature = "jit", jit_native))]
         crate::jit::legacy_hl::invalidate();
     }

@@ -123,6 +123,12 @@ pub struct JitStack {
     /// interpreter's call, whose native-stack check throws the catchable
     /// `RangeError`.
     pub sp_limit: usize,
+    /// Nonzero once this thread's code may read a sloppy function's legacy
+    /// `f.caller` / `f.arguments` (`crate::legacy_reach::reachable`,
+    /// mirrored here when it turns on): a call from an inlined body whose
+    /// pending activation is a sloppy function's may then not leave that
+    /// activation unrecorded (see `emit_enter`).
+    pub legacy: usize,
 }
 
 /// [`JitStack::top`]'s offset.
@@ -135,6 +141,8 @@ pub(crate) const STACK_FRAMES: i32 = 16;
 pub(crate) const STACK_BASE: i32 = 24;
 /// [`JitStack::sp_limit`]'s offset.
 pub(crate) const STACK_SP_LIMIT: i32 = 40;
+/// [`JitStack::legacy`]'s offset.
+pub(crate) const STACK_LEGACY: i32 = 48;
 const _: () = {
     use core::mem::offset_of;
     assert!(offset_of!(JitStack, top) == STACK_TOP as usize);
@@ -142,6 +150,7 @@ const _: () = {
     assert!(offset_of!(JitStack, frames) == STACK_FRAMES as usize);
     assert!(offset_of!(JitStack, base) == STACK_BASE as usize);
     assert!(offset_of!(JitStack, sp_limit) == STACK_SP_LIMIT as usize);
+    assert!(offset_of!(JitStack, legacy) == STACK_LEGACY as usize);
 };
 /// Words in a native-call header (see [`JitStack::frames`]).
 pub const FRAME_HEADER: usize = 5;
@@ -1617,9 +1626,21 @@ pub(crate) fn emit_native_entry(
     let n_params = n_params.min(n_regs);
     let copy = a.new_label();
     let args_done = a.new_label();
+    // (Each entry stores its [`ACT_OK`]: a direct one marks a headerless
+    // activation, see [`HIDDEN_BYTE`].)
+    let hidden = a.hidden_lazy.is_some();
+    let act_ok = |a: &mut X64Assembler, direct: bool| {
+        let v = if direct && hidden {
+            i32::from(HIDDEN_UNCOUNTED) << 16
+        } else {
+            0
+        };
+        a.g_store_imm32(RBP, ACT_OK, v);
+    };
     a.bind(native);
     native_prologue(a)?;
     a.bind(pinned);
+    act_ok(a, false);
     a.mov_rbx_rsi(); // pin the window
     a.pin_enter(); // the caller's `r12`/`r13` (see `pin`)
     if n_params > 0 {
@@ -1656,12 +1677,14 @@ pub(crate) fn emit_native_entry(
     // The exact-count entries.
     a.bind(exact);
     native_prologue(a)?;
+    act_ok(a, false);
     a.mov_rbx_rsi();
     a.pin_enter();
     if let Some(exact_pinned) = exact_pinned {
         a.jmp(copy);
         a.bind(exact_pinned);
         native_prologue(a)?;
+        act_ok(a, false);
         a.mov_rbx_rsi();
     }
     a.bind(copy);
@@ -1677,12 +1700,14 @@ pub(crate) fn emit_native_entry(
         a.jmp(args_done);
         a.bind(direct);
         native_prologue(a)?;
+        act_ok(a, true);
         a.mov_rbx_rsi();
         a.pin_enter();
         if let Some(direct_pinned) = direct_pinned {
             a.jmp(args_done);
             a.bind(direct_pinned);
             native_prologue(a)?;
+            act_ok(a, true);
             a.mov_rbx_rsi();
         }
     }
@@ -1793,7 +1818,6 @@ pub(crate) fn emit_native_entry(
     if let Some(countdown) = countdown {
         a.mov_frame8_imm32(countdown, 1); // poll at the first back-edge
     }
-    a.g_store_imm32(RBP, ACT_OK, 0);
     if let Some((word, helper)) = entry_poll {
         // Count the call down; at zero, ask the helper (which may have the
         // function recompiled for its later calls, and sets the next
@@ -1969,6 +1993,8 @@ pub(crate) fn emit_handler_entry(a: &mut X64Assembler, helper: u64, inner: Label
     // caller's segment and the result.
     const ARGS: [u8; 6] = [r::RDI, r::RSI, r::RDX, r::RCX, r::R8, r::R9];
     let slot = |i: i32| -24 - 8 * i;
+    // (Its own frame, which no activation runs in: no `HIDDEN_BYTE`.)
+    let hidden = a.hidden_lazy.take();
     a.frame_prologue(64);
     for (i, &reg) in ARGS.iter().enumerate() {
         a.g_store(RBP, slot(i as i32), reg);
@@ -1990,6 +2016,7 @@ pub(crate) fn emit_handler_entry(a: &mut X64Assembler, helper: u64, inner: Label
     a.g_call_rax();
     a.g_load(r::RAX, RBP, slot(7));
     a.frame_epilogue();
+    a.hidden_lazy = hidden;
 }
 
 /// `rbp`'s register number.
@@ -2069,6 +2096,46 @@ pub(crate) struct SpreadArgs {
 /// tests (see [`emit_act_ok`]).
 pub(crate) const ACT_OK: i32 = -32;
 
+/// The byte of [`ACT_OK`]'s slot (its third) that says whether the running
+/// activation is a **headerless** one ([`emit_headerless`]) and whether it
+/// counts in the realm's hidden-activation count yet (the high half of
+/// `vm_mark`): `0` for any other activation, [`HIDDEN_UNCOUNTED`] as its
+/// direct entry stores it, [`HIDDEN_COUNTED`] once counted.
+///
+/// The count only matters to a record of a visible activation made while
+/// the headerless one runs — a native-call header, or the realm's record of
+/// an activation Rust code enters — which compares it with its
+/// predecessor's to tell whether something unrecorded lies between them
+/// (a legacy `f.caller` then answers `null`). Such a record is only ever
+/// made by Rust code running inside the activation (or above it) or by a
+/// call sequence of its body pushing a header; a headerless activation
+/// above it counts itself in turn. So the body counts itself lazily, right
+/// before its first `call` of Rust code ([`X64Assembler::hidden_hook`],
+/// emitted by every `call_rax`) or header push, and its epilogue takes the
+/// count back if it made it ([`X64Assembler::hidden_unhook`]): a call of a
+/// callee that runs no Rust code — a recursive `fib` — costs no
+/// read-modify-write of the count at all.
+pub(crate) const HIDDEN_BYTE: i32 = ACT_OK + 2;
+/// [`HIDDEN_BYTE`] in a headerless activation not counted yet.
+pub(crate) const HIDDEN_UNCOUNTED: u8 = 1;
+/// [`HIDDEN_BYTE`] in a headerless activation that counts.
+pub(crate) const HIDDEN_COUNTED: u8 = 2;
+
+/// Whether headerless activations are counted lazily ([`HIDDEN_BYTE`];
+/// `KATAAN_JIT_LAZYHID=0` counts each at its call instead, read once per
+/// process).
+pub(crate) fn lazy_hidden_enabled() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("KATAAN_JIT_LAZYHID").map_or(true, |v| v != "0"))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        true
+    }
+}
+
 /// `jit_falloff_bits - undefined`, which byte 1 of [`ACT_OK`] holds for an
 /// interpreter-entered activation.
 const FALLOFF_DELTA: i32 = {
@@ -2147,6 +2214,71 @@ fn emit_limit_checks_deep(a: &mut X64Assembler, l: &CallLayout, extra: i32, fail
     a.g_load(r::R10, r::R15, l.stack);
     a.g_cmp_mem(r::RSP, r::R10, STACK_SP_LIMIT);
     a.g_jcc(cc::B, fail);
+}
+
+/// The byte of [`ACT_OK`]'s slot (its fourth) that says the running
+/// activation's call sequences proved the limits they share
+/// ([`emit_limit_checks_shared`]): `0` from every entry (each stores the
+/// whole slot), `1` once proved.
+pub(crate) const LIMITS_BYTE: i32 = ACT_OK + 3;
+
+/// The most inlined activations a call sequence may count in the depth with
+/// its callee's ([`InlineCtx`] has at most three levels, pending or
+/// materialized).
+const MAX_INLINE_LEVELS: i32 = 3;
+
+/// Whether a body's call sequences share their limit proofs
+/// ([`emit_limit_checks_shared`]; `KATAAN_JIT_LIMSHARE=0` checks them all
+/// at every call, read once per process).
+pub(crate) fn shared_limits_enabled() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("KATAAN_JIT_LIMSHARE").map_or(true, |v| v != "0"))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        true
+    }
+}
+
+/// [`emit_limit_checks_deep`] for a call sequence, whose activation is
+/// `proved` levels below the deepest one it lays out (its callee's
+/// inlined activations), sharing what it proves with the activation's
+/// other call sequences: three of the checks hold for the activation's
+/// whole life once one call passed them — [`ACT_OK`] is decided at entry;
+/// `rsp` is the same at every call site of the body (and the thread's
+/// stack limit fixed while it runs); and the realm's depth, which every
+/// call restores before it returns, is at most the activation's own plus
+/// the [`MAX_INLINE_LEVELS`] of its inlined activations materialized or
+/// pending at any site, so one check for that many levels covers every
+/// site. The first sequence to pass makes the full checks (the depth for
+/// the most levels: a site needing fewer may go to `fail` a few levels
+/// early, where the interpreter's call makes the exact check) and notes the
+/// proof in [`LIMITS_BYTE`]; later ones test that byte and check only the
+/// realm count, which a callee may have changed (`multi_realm` only ever
+/// turns on). Leaves `r10` = the register stack, `r9` = the realm;
+/// clobbers `rax`.
+fn emit_limit_checks_shared(a: &mut X64Assembler, l: &CallLayout, proved: i32, fail: Label) {
+    if !shared_limits_enabled() {
+        emit_limit_checks_deep(a, l, proved, fail);
+        return;
+    }
+    let full = a.new_label();
+    let done = a.new_label();
+    a.g_cmp_byte_imm(RBP, LIMITS_BYTE, 1);
+    a.g_jcc(cc::NE, full);
+    a.g_load(r::R9, r::R15, l.realm);
+    a.g_cmp_byte_imm(r::R9, l.multi_realm, 0);
+    a.g_jcc(cc::NE, fail);
+    a.g_load(r::R10, r::R15, l.stack);
+    let cold = a.cold_begin_after();
+    a.bind(full);
+    emit_limit_checks_deep(a, l, MAX_INLINE_LEVELS + proved, fail);
+    a.g_store_byte_imm(RBP, LIMITS_BYTE, 1);
+    a.jmp(done);
+    a.cold_end(cold);
+    a.bind(done);
 }
 
 /// [`emit_limit_checks_deep`] for an activation directly above the running
@@ -3021,6 +3153,7 @@ pub(crate) fn emit_call(a: &mut X64Assembler, e: &CallEmit<'_>) -> Option<()> {
         emit_enter(a, e, (callee_base, callee_disp), &c.acts)?;
         a.jmp(entered);
         a.bind(hook);
+        a.hidden_hook();
         a.g_mem(false, &[0xff], 2, RBP, c.pend); // call [rbp+pend]
         a.bind(plain);
     } else {
@@ -3061,6 +3194,11 @@ pub(crate) struct PendingAct {
     pub args: alloc::vec::Vec<u16>,
     /// A `new`'s constructor register (its `new.target`).
     pub new_target: Option<u16>,
+    /// Whether the inlined callee is a sloppy ordinary function, whose
+    /// activation a legacy `f.caller` / `f.arguments` may look for
+    /// (`crate::legacy_reach`): a headerless call from its body leaves it
+    /// pending only while [`JitStack::legacy`] is off.
+    pub legacy: bool,
 }
 
 /// The inlined activations enclosing an op (`super::inline`), outer first,
@@ -3126,20 +3264,26 @@ fn emit_enter(
     } else {
         0
     };
-    emit_limit_checks_deep(a, l, levels + proved, e.slow);
+    debug_assert!(levels <= MAX_INLINE_LEVELS);
+    emit_limit_checks_shared(a, l, proved, e.slow);
     // 2b. A headerless call, when the way allows one (see `emit_headerless`);
     //     else (to `header`, out of line) the call with its header.
+    //     From an inlined body whose activations are all pending, they stay
+    //     pending: like the callee, nothing records them (`hl_from_inlined`).
     let popped = a.new_label();
-    let saved = a
-        .call_saved_top
-        .filter(|_| !a.call_hdr_only && acts.is_empty() && e.spread.is_none());
+    let saved = a.call_saved_top.filter(|_| {
+        !a.call_hdr_only && e.spread.is_none() && (acts.is_empty() || hl_from_inlined_enabled())
+    });
     let mut cold = None;
     if let Some(saved) = saved {
         let header = a.new_label();
-        emit_headerless(a, e, saved, header)?;
+        emit_headerless(a, e, saved, header, acts)?;
         cold = Some(a.cold_begin());
         a.bind(header);
     }
+    // (A headerless activation counts itself before its headers record
+    // the count: `HIDDEN_BYTE`.)
+    a.hidden_hook();
     // 3. Room for the headers, the arguments and the callee's window:
     //    rcx = the first header, rsi = window, rax = new top. (From a
     //    headerless try, `rcx` is the top already.)
@@ -3329,6 +3473,7 @@ fn emit_headerless(
     e: &CallEmit<'_>,
     saved: i32,
     header: Label,
+    acts: &[PendingAct],
 ) -> Option<()> {
     use crate::nanbox::NanBox;
     let l = e.layout;
@@ -3336,6 +3481,12 @@ fn emit_headerless(
     // rcx = the window (the stack top), rax = its end. A way without a
     // direct entry asks for more room than any stack has.
     a.g_load(r::RCX, r::R10, STACK_TOP);
+    if acts.iter().any(|x| x.legacy) {
+        // (A sloppy pending activation stays unrecorded only while no
+        // legacy read can look for it.)
+        a.g_cmp_byte_imm(r::R10, STACK_LEGACY, 0);
+        a.g_jcc(cc::NE, header);
+    }
     a.g_mov(r::RAX, r::RCX);
     a.g_add_mem(r::RAX, r::R11, SITE_HL_FRAME);
     a.g_cmp_mem(r::RAX, r::R10, STACK_LIMIT);
@@ -3347,8 +3498,19 @@ fn emit_headerless(
     }
     a.g_store(RBP, saved, r::RCX);
     a.g_store(r::R10, STACK_TOP, r::RAX);
-    a.g_inc_mem(r::R9, l.total_depth);
-    a.g_mem(false, &[0xff], 0, r::R9, l.hl + 4); // inc dword: one more hidden
+    // (The pending activations count in the depth too, as their headers
+    // would: `emit_enter`'s limit checks made room for them.)
+    let levels = i32::try_from(acts.len()).ok()?;
+    if acts.is_empty() {
+        a.g_inc_mem(r::R9, l.total_depth);
+    } else {
+        a.g_add_mem_imm8(r::R9, l.total_depth, levels + 1);
+    }
+    // (Counted by the callee itself when it must be: `HIDDEN_BYTE`.)
+    let eager = !lazy_hidden_enabled();
+    if eager {
+        a.g_mem(false, &[0xff], 0, r::R9, l.hl + 4); // inc dword: one more hidden
+    }
     // direct(ctx, window, _, _, caps, this), `ctx` in `r15`, the stack in
     // `r10` (for the entry's inlined calls' room).
     a.g_mov(r::RSI, r::RCX);
@@ -3367,9 +3529,35 @@ fn emit_headerless(
     a.g_load(r::RCX, RBP, saved);
     a.g_store(r::R10, STACK_TOP, r::RCX);
     a.g_load(r::R9, r::R15, l.realm);
-    a.g_dec_mem(r::R9, l.total_depth);
-    a.g_mem(false, &[0xff], 1, r::R9, l.hl + 4); // dec dword
+    if acts.is_empty() {
+        a.g_dec_mem(r::R9, l.total_depth);
+    } else {
+        a.g_add_mem_imm8(r::R9, l.total_depth, -(levels + 1));
+    }
+    if eager {
+        a.g_mem(false, &[0xff], 1, r::R9, l.hl + 4); // dec dword
+    }
     Some(())
+}
+
+/// Whether a call from an inlined body whose activations are all still
+/// pending may be headerless (`emit_enter`; `KATAAN_JIT_HLINL=0` turns it
+/// off, read once per process). The pending activations then stay pending
+/// across the call — unrecorded, like the callee itself, so a legacy
+/// `f.caller` read inside it sees past them as past any headerless
+/// activation (the realm's hidden count, which the callee bumps, differs) —
+/// and count in the depth for as long as it runs. A sloppy one only while
+/// no legacy read is reachable ([`JitStack::legacy`]).
+pub(crate) fn hl_from_inlined_enabled() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("KATAAN_JIT_HLINL").map_or(true, |v| v != "0"))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        true
+    }
 }
 
 /// Step 8 of [`emit_call`]: the callee's result in `rax` (a throw, falling
@@ -4189,7 +4377,14 @@ pub(crate) fn emit_inline_guard(a: &mut X64Assembler, e: &InlineEmit<'_>) -> Opt
         // (With two levels, room and depth for both activations, either of
         // which this one may be: a guard that cannot tell takes the call.)
         let levels = e.slots.levels();
-        emit_limit_checks_deep(a, l, i32::try_from(levels - 1).ok()?, lookup_miss);
+        // (Shared with the body's call sequences, `emit_limit_checks_shared`,
+        // which prove as many levels as any guard needs.)
+        let above = i32::try_from(levels - 1).ok()?;
+        if above <= MAX_INLINE_LEVELS {
+            emit_limit_checks_shared(a, l, 0, lookup_miss);
+        } else {
+            emit_limit_checks_deep(a, l, above, lookup_miss);
+        }
         a.g_load(r::RAX, r::R10, STACK_TOP);
         a.g_lea(
             r::RAX,
@@ -5399,6 +5594,50 @@ impl X64Assembler {
     pub(crate) fn set_inline_pend(&mut self, slot: Option<i32>, clear: alloc::vec::Vec<i32>) {
         self.inline_pend = slot;
         self.inline_clear = clear;
+    }
+
+    /// Before Rust code runs in a body a headerless call may enter (or a
+    /// call sequence pushes a native-call header): a headerless activation
+    /// not counted yet counts itself (see [`HIDDEN_BYTE`]), out of line.
+    /// Changes no register (the flags it does).
+    pub(crate) fn hidden_hook(&mut self) {
+        let Some((realm, hl)) = self.hidden_lazy else {
+            return;
+        };
+        let count = self.new_label();
+        let back = self.new_label();
+        self.g_cmp_byte_imm(RBP, HIDDEN_BYTE, HIDDEN_UNCOUNTED);
+        self.g_jcc(cc::E, count);
+        self.bind(back);
+        let cold = self.cold_begin_after();
+        self.bind(count);
+        self.code.push(0x50); // push rax
+        self.g_load(r::RAX, r::R15, realm);
+        self.g_mem(false, &[0xff], 0, r::RAX, hl + 4); // inc dword: one more hidden
+        self.code.push(0x58); // pop rax
+        self.g_store_byte_imm(RBP, HIDDEN_BYTE, HIDDEN_COUNTED);
+        self.jmp(back);
+        self.cold_end(cold);
+    }
+
+    /// At the body's epilogue (`rax` its result, kept): a headerless
+    /// activation that counted itself ([`hidden_hook`](Self::hidden_hook))
+    /// takes the count back. Changes no register but `r11` (and the flags).
+    pub(crate) fn hidden_unhook(&mut self) {
+        let Some((realm, hl)) = self.hidden_lazy else {
+            return;
+        };
+        let uncount = self.new_label();
+        let back = self.new_label();
+        self.g_cmp_byte_imm(RBP, HIDDEN_BYTE, HIDDEN_COUNTED);
+        self.g_jcc(cc::E, uncount);
+        self.bind(back);
+        let cold = self.cold_begin_after();
+        self.bind(uncount);
+        self.g_load(r::R11, r::R15, realm);
+        self.g_mem(false, &[0xff], 1, r::R11, hl + 4); // dec dword
+        self.jmp(back);
+        self.cold_end(cold);
     }
 
     /// Before a `call` in a body that inlines calls: `if [rbp + pend] !=
