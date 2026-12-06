@@ -6,6 +6,8 @@ use alloc::vec;
 
 use purecrypto::rng::{OsRng, RngCore};
 
+mod prims;
+
 use super::support::{Bridge, run_prelude};
 use crate::nanbox::NanBox;
 use crate::nbexec::Interp;
@@ -89,7 +91,29 @@ pub fn install(interp: &mut Interp) {
     install_subtle(interp, bridge, crypto);
 }
 
-/// Install `crypto.subtle` (WebCrypto) onto the `crypto` object.
+/// Install `crypto.subtle` (WebCrypto) onto the `crypto` object, plus the
+/// `SubtleCrypto` and `CryptoKey` globals.
 fn install_subtle(interp: &mut Interp, bridge: Bridge, crypto: NanBox) {
-    let _ = (interp, bridge, crypto);
+    let crypto = interp.with_ctx(|cx| cx.persist(crypto));
+    let dom = interp.with_ctx(|cx| {
+        let g = cx.global();
+        let ctor = cx.get(g, "DOMException").unwrap_or_else(|_| cx.undefined());
+        cx.persist(ctor)
+    });
+    let prims = prims::build(interp, prims::St { bridge, dom });
+    let prims = interp.with_ctx(|cx| cx.persist(prims));
+    let factory = run_prelude(interp, "subtle", SUBTLE_PRELUDE);
+    let r = interp.with_ctx(|cx| {
+        let p = cx.persistent(prims);
+        let c = cx.persistent(crypto);
+        let u = cx.undefined();
+        let r = cx.call(factory, u, &[p, c]);
+        cx.release_persistent(prims);
+        cx.release_persistent(crypto);
+        r
+    });
+    r.expect("kataan subtle prelude must install");
 }
+
+/// The JS half of `crypto.subtle` (see `prelude.js`).
+const SUBTLE_PRELUDE: &str = include_str!("prelude.js");
