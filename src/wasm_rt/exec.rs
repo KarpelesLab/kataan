@@ -1469,8 +1469,8 @@ impl<M: Deref<Target = Module>> Store<M> {
             };
         }
         macro_rules! mem {
-            () => {
-                &mut mems[idata.mems[0] as usize]
+            ($m:expr) => {
+                &mut mems[idata.mems[$m as usize] as usize]
             };
         }
         macro_rules! branch {
@@ -1731,7 +1731,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                 }
                 Op::Load(ma) => {
                     let base = pop!() as u32;
-                    let data = mems[idata.mems[0] as usize].bytes();
+                    let data = mems[idata.mems[ma.mem as usize] as usize].bytes();
                     let ea = u64::from(base) + u64::from(ma.offset);
                     let size: u64 = match ma.op {
                         0x29 | 0x2b => 8,
@@ -1759,7 +1759,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                 Op::Store(ma) => {
                     let v = pop!();
                     let base = pop!() as u32;
-                    let data = mem!().bytes_mut();
+                    let data = mem!(ma.mem).bytes_mut();
                     let ea = u64::from(base) + u64::from(ma.offset);
                     let size: usize = match ma.op {
                         0x37 | 0x39 => 8,
@@ -1788,7 +1788,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                         _ => (pop!(), 0),
                     };
                     let base = pop!() as u32;
-                    let mem_addr = idata.mems[0];
+                    let mem_addr = idata.mems[ma.mem as usize];
                     let m = &mut mems[mem_addr as usize];
                     let ea = u64::from(base) + u64::from(ma.offset);
                     if ea % size as u64 != 0 {
@@ -1882,12 +1882,12 @@ impl<M: Deref<Target = Module>> Store<M> {
                         }
                     }
                 }
-                Op::MemorySize => {
-                    stack.push((mems[idata.mems[0] as usize].len() / PAGE_SIZE) as u64);
+                Op::MemorySize(m) => {
+                    stack.push((mems[idata.mems[m as usize] as usize].len() / PAGE_SIZE) as u64);
                 }
-                Op::MemoryGrow => {
+                Op::MemoryGrow(m) => {
                     let delta = pop!() as u32;
-                    let r = grow_memory(mem!(), delta, &limits).unwrap_or(u32::MAX);
+                    let r = grow_memory(mem!(m), delta, &limits).unwrap_or(u32::MAX);
                     if r != u32::MAX {
                         *mem_allocated += delta as usize * PAGE_SIZE;
                     }
@@ -1914,32 +1914,40 @@ impl<M: Deref<Target = Module>> Store<M> {
                     stack.push(u64::from(v == NULL_REF));
                 }
                 Op::RefFunc(f) => stack.push(u64::from(idata.funcs[f as usize])),
-                Op::MemoryInit(x) => {
+                Op::MemoryInit { data: x, mem } => {
                     let n = pop!() as u32;
                     let s = pop!() as u32;
                     let d = pop!() as u32;
                     let da = idata.datas[x as usize] as usize;
-                    memory_init(mem!(), &datas[da], d, s, n)?;
+                    memory_init(mem!(mem), &datas[da], d, s, n)?;
                 }
                 Op::DataDrop(x) => {
                     datas[idata.datas[x as usize] as usize] = Vec::new();
                 }
-                Op::MemoryCopy => {
+                Op::MemoryCopy { dst, src } => {
                     let n = pop!() as u32 as u64;
                     let s = pop!() as u32 as u64;
                     let d = pop!() as u32 as u64;
-                    let data = mem!().bytes_mut();
-                    let len = data.len() as u64;
-                    if s + n > len || d + n > len {
+                    let (da, sa) = (
+                        idata.mems[dst as usize] as usize,
+                        idata.mems[src as usize] as usize,
+                    );
+                    if s + n > mems[sa].len() as u64 || d + n > mems[da].len() as u64 {
                         return trap("out of bounds memory access");
                     }
-                    data.copy_within(s as usize..(s + n) as usize, d as usize);
+                    let (s, d, n) = (s as usize, d as usize, n as usize);
+                    if same_bytes(&mems[da], &mems[sa]) {
+                        mems[da].bytes_mut().copy_within(s..s + n, d);
+                    } else if n != 0 {
+                        let (dm, sm) = pair_mut(mems, da, sa);
+                        dm.bytes_mut()[d..d + n].copy_from_slice(&sm.bytes()[s..s + n]);
+                    }
                 }
-                Op::MemoryFill => {
+                Op::MemoryFill(m) => {
                     let n = pop!() as u32 as u64;
                     let v = pop!() as u8;
                     let d = pop!() as u32 as u64;
-                    let data = mem!().bytes_mut();
+                    let data = mem!(m).bytes_mut();
                     if d + n > data.len() as u64 {
                         return trap("out of bounds memory access");
                     }
@@ -2064,7 +2072,12 @@ impl<M: Deref<Target = Module>> Store<M> {
                         push128(stack, simd::replace(op, lane, v, x));
                     }
                 }
-                Op::SimdMem { op, lane, offset } => {
+                Op::SimdMem {
+                    op,
+                    lane,
+                    offset,
+                    mem,
+                } => {
                     let op = u32::from(op);
                     let (_, size) = simd::mem_info(op).unwrap_or((0, 16));
                     let size = size as usize;
@@ -2072,7 +2085,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                     let lane_op = (84..=91).contains(&op);
                     let v = if store || lane_op { pop128(stack) } else { 0 };
                     let base = pop!() as u32;
-                    let data = mem!().bytes_mut();
+                    let data = mem!(mem).bytes_mut();
                     let ea = u64::from(base) + u64::from(offset);
                     if ea + size as u64 > data.len() as u64 {
                         return trap("out of bounds memory access");
@@ -2116,6 +2129,26 @@ fn table_init(t: &mut TableInst, e: &ElemInst, d: u32, s: u32, n: u32) -> Result
     }
     t.elems[d as usize..(d + n) as usize].copy_from_slice(&e.items[s as usize..(s + n) as usize]);
     Ok(())
+}
+
+/// Whether two memories are the same bytes (the same instance, or two
+/// instances over one Shared Data Block).
+fn same_bytes(a: &MemInst, b: &MemInst) -> bool {
+    match (&a.shared, &b.shared) {
+        (Some(x), Some(y)) => Arc::ptr_eq(&x.0, &y.0),
+        _ => core::ptr::eq(a, b),
+    }
+}
+
+/// Memory `a` mutably and memory `b` (a different slot) at once.
+fn pair_mut(mems: &mut [MemInst], a: usize, b: usize) -> (&mut MemInst, &MemInst) {
+    if a < b {
+        let (lo, hi) = mems.split_at_mut(b);
+        (&mut lo[a], &hi[0])
+    } else {
+        let (lo, hi) = mems.split_at_mut(a);
+        (&mut hi[0], &lo[b])
+    }
 }
 
 fn memory_init(m: &mut MemInst, data: &[u8], d: u32, s: u32, n: u32) -> Result<(), WasmRtError> {

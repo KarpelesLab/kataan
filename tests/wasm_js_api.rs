@@ -713,3 +713,49 @@ fn memory_descriptor_and_grow_follow_webidl() {
         "TypeError,TypeError,TypeError,RangeError,RangeError,TypeError,ok,1,0,131072,2,131072,RangeError,TypeError"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Multi-memory
+// ---------------------------------------------------------------------------
+
+#[test]
+fn several_memories_per_instance_are_live_both_ways() {
+    // One imported memory and two defined, exported ones; copies between
+    // them, and JS writes through each buffer seen by wasm (each memory is
+    // lent to the call that touches it).
+    let m = r#"(module
+        (memory $a (import "env" "a") 1)
+        (memory $b (export "b") 1 2)
+        (memory $c (export "c") 1)
+        (data (memory $c) (i32.const 16) "\2a")
+        (func (export "sum") (param i32) (result i32)
+          (i32.add (i32.add (i32.load8_u $a (local.get 0)) (i32.load8_u $b (local.get 0)))
+                   (i32.load8_u $c (local.get 0))))
+        (func (export "copy") (param i32 i32)
+          (memory.copy $b $c (local.get 0) (local.get 1) (i32.const 4)))
+        (func (export "fill") (param i32) (memory.fill $a (local.get 0) (i32.const 9) (i32.const 2)))
+        (func (export "grow_b") (result i32) (memory.grow $b (i32.const 1)))
+        (func (export "sizes") (result i32)
+          (i32.add (i32.mul (memory.size $b) (i32.const 10)) (memory.size $c))))"#;
+    assert_eq!(
+        run(
+            &[m],
+            &format!(
+                "const a = new WebAssembly.Memory({{ initial: 1 }});
+                 const e = {}.exports;
+                 new Uint8Array(a.buffer)[0] = 1;
+                 new Uint8Array(e.b.buffer)[0] = 20;
+                 new Uint8Array(e.c.buffer)[0] = 300 & 255;
+                 const r = [e.sum(0)];
+                 e.copy(100, 16);
+                 r.push(new Uint8Array(e.b.buffer)[100]);
+                 e.fill(5);
+                 r.push(new Uint8Array(a.buffer)[6]);
+                 r.push(e.grow_b(), e.sizes(), e.b.buffer.byteLength);
+                 r.join()",
+                inst(0, "{ env: { a } }")
+            )
+        ),
+        "65,42,9,1,21,131072"
+    );
+}

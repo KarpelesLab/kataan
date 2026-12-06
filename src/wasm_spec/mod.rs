@@ -31,7 +31,8 @@ use alloc::vec::Vec;
 use sexpr::Sx;
 
 pub use wat::{
-    F_BULK, F_EXCEPTIONS, F_MULTI_VALUE, F_REF_TYPES, F_SAT, F_SIGN_EXT, F_SIMD, F_THREADS,
+    F_BULK, F_EXCEPTIONS, F_MULTI_MEMORY, F_MULTI_VALUE, F_REF_TYPES, F_SAT, F_SIGN_EXT, F_SIMD,
+    F_THREADS,
 };
 
 /// A spec-test command over a single instantiated module.

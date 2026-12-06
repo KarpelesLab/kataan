@@ -10,9 +10,10 @@
 use super::decode::{MAX_PAGES, RawBody, Reader, ref_type, val_type};
 use super::{
     BrTarget, Code, ConstExpr, ConstOp, DataMode, ElemMode, ExternKind, FEATURE_BULK,
-    FEATURE_EXCEPTIONS, FEATURE_EXTENDED_CONST, FEATURE_MULTI_VALUE, FEATURE_REF_TYPES,
-    FEATURE_SAT, FEATURE_SIGN_EXT, FEATURE_SIMD, FEATURE_TAIL_CALL, FEATURE_THREADS, FuncType,
-    Handler, ImportDesc, MemArg, Module, Op, Region, Val, ValType, WasmRtError, simd,
+    FEATURE_EXCEPTIONS, FEATURE_EXTENDED_CONST, FEATURE_MULTI_MEMORY, FEATURE_MULTI_VALUE,
+    FEATURE_REF_TYPES, FEATURE_SAT, FEATURE_SIGN_EXT, FEATURE_SIMD, FEATURE_TAIL_CALL,
+    FEATURE_THREADS, FuncType, Handler, ImportDesc, MemArg, Module, Op, Region, Val, ValType,
+    WasmRtError, simd,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -43,7 +44,7 @@ pub(crate) fn validate_module(m: &mut Module, bodies: &[RawBody]) -> Result<(), 
             return err("table size exceeds limit");
         }
     }
-    if m.mems.len() > 1 {
+    if m.mems.len() > 1 && !m.limits.multi_memory {
         return err("multiple memories");
     }
     for mt in &m.mems {
@@ -207,6 +208,9 @@ pub(crate) fn validate_module(m: &mut Module, bodies: &[RawBody]) -> Result<(), 
     }
     if m.mems.iter().any(|t| t.shared) {
         feats |= FEATURE_THREADS;
+    }
+    if m.mems.len() > 1 {
+        feats |= FEATURE_MULTI_MEMORY;
     }
     let mut code = Vec::with_capacity(bodies.len());
     for (i, body) in bodies.iter().enumerate() {
@@ -519,24 +523,51 @@ impl Checker<'_> {
         };
     }
 
-    fn memarg(&mut self, r: &mut Reader, natural_log2: u32) -> Result<u32, WasmRtError> {
-        let align = r.u32()?;
+    /// A memory immediate: `(log2 alignment, memory index, offset)`. With
+    /// multi-memory, flag bit 6 says a memory index follows the flags.
+    fn memarg_raw(&mut self, r: &mut Reader) -> Result<(u32, u32, u32), WasmRtError> {
+        let flags = r.u32()?;
+        let (align, mem) = if flags & 0x40 != 0 && self.m.limits.multi_memory {
+            (flags & !0x40, r.u32()?)
+        } else {
+            (flags, 0)
+        };
         let offset = r.u32()?;
-        if self.m.mems.is_empty() {
+        if mem as usize >= self.m.mems.len() {
             return err("unknown memory");
         }
+        if mem != 0 {
+            self.features |= FEATURE_MULTI_MEMORY;
+        }
+        Ok((align, mem, offset))
+    }
+
+    /// A memory immediate whose alignment may not exceed `natural_log2`:
+    /// `(memory index, offset)`.
+    fn memarg(&mut self, r: &mut Reader, natural_log2: u32) -> Result<(u32, u32), WasmRtError> {
+        let (align, mem, offset) = self.memarg_raw(r)?;
         if align > natural_log2 {
             return err("alignment must not be larger than natural");
         }
-        Ok(offset)
+        Ok((mem, offset))
     }
 
-    fn need_mem(&self) -> Result<(), WasmRtError> {
-        if self.m.mems.is_empty() {
-            err("unknown memory")
+    /// The memory index immediate of `memory.size`/`grow`/`fill`/`copy`/
+    /// `init` (a zero byte before multi-memory).
+    fn mem_idx(&mut self, r: &mut Reader) -> Result<u32, WasmRtError> {
+        let mem = if self.m.limits.multi_memory {
+            r.u32()?
         } else {
-            Ok(())
+            Checker::zero_byte(r)?;
+            0
+        };
+        if mem as usize >= self.m.mems.len() {
+            return err("unknown memory");
         }
+        if mem != 0 {
+            self.features |= FEATURE_MULTI_MEMORY;
+        }
+        Ok(mem)
     }
 
     fn zero_byte(r: &mut Reader) -> Result<(), WasmRtError> {
@@ -1280,28 +1311,27 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
         }
         0x28..=0x35 => {
             let (al, t) = load_info(op);
-            let offset = c.memarg(r, al)?;
+            let (mem, offset) = c.memarg(r, al)?;
             c.pop_expect(I32)?;
             c.push(t);
-            c.emit(Op::Load(MemArg { op, offset }));
+            c.emit(Op::Load(MemArg { op, offset, mem }));
         }
         0x36..=0x3e => {
             let (al, t) = store_info(op);
-            let offset = c.memarg(r, al)?;
+            let (mem, offset) = c.memarg(r, al)?;
             c.pop_expect(t)?;
             c.pop_expect(I32)?;
-            c.emit(Op::Store(MemArg { op, offset }));
+            c.emit(Op::Store(MemArg { op, offset, mem }));
         }
         0x3f | 0x40 => {
-            Checker::zero_byte(r)?;
-            c.need_mem()?;
+            let mem = c.mem_idx(r)?;
             if op == 0x3f {
                 c.push(I32);
-                c.emit(Op::MemorySize);
+                c.emit(Op::MemorySize(mem));
             } else {
                 c.pop_expect(I32)?;
                 c.push(I32);
-                c.emit(Op::MemoryGrow);
+                c.emit(Op::MemoryGrow(mem));
             }
         }
         0x41 => {
@@ -1368,11 +1398,10 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
                 }
                 8 => {
                     let d = r.u32()?;
-                    Checker::zero_byte(r)?;
-                    c.need_mem()?;
+                    let mem = c.mem_idx(r)?;
                     c.need_data(d)?;
                     c.pop_many(&[I32, I32, I32])?;
-                    c.emit(Op::MemoryInit(d));
+                    c.emit(Op::MemoryInit { data: d, mem });
                 }
                 9 => {
                     let d = r.u32()?;
@@ -1380,17 +1409,15 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
                     c.emit(Op::DataDrop(d));
                 }
                 10 => {
-                    Checker::zero_byte(r)?;
-                    Checker::zero_byte(r)?;
-                    c.need_mem()?;
+                    let dst = c.mem_idx(r)?;
+                    let src = c.mem_idx(r)?;
                     c.pop_many(&[I32, I32, I32])?;
-                    c.emit(Op::MemoryCopy);
+                    c.emit(Op::MemoryCopy { dst, src });
                 }
                 11 => {
-                    Checker::zero_byte(r)?;
-                    c.need_mem()?;
+                    let mem = c.mem_idx(r)?;
                     c.pop_many(&[I32, I32, I32])?;
-                    c.emit(Op::MemoryFill);
+                    c.emit(Op::MemoryFill(mem));
                 }
                 12 => {
                     let elem = r.u32()?;
@@ -1479,11 +1506,7 @@ fn atomic_step(c: &mut Checker, r: &mut Reader) -> Result<(), WasmRtError> {
         return Checker::zero_byte(r);
     }
     let (natural, t) = atomic_info(sub).ok_or(WasmRtError("illegal opcode"))?;
-    let align = r.u32()?;
-    let offset = r.u32()?;
-    if c.m.mems.is_empty() {
-        return err("unknown memory");
-    }
+    let (align, mem, offset) = c.memarg_raw(r)?;
     if align != natural {
         return err("atomic alignment must be natural");
     }
@@ -1513,6 +1536,7 @@ fn atomic_step(c: &mut Checker, r: &mut Reader) -> Result<(), WasmRtError> {
     c.emit(Op::Atomic(MemArg {
         op: sub as u8,
         offset,
+        mem,
     }));
     Ok(())
 }
@@ -1571,7 +1595,7 @@ fn simd_step(c: &mut Checker, r: &mut Reader) -> Result<(), WasmRtError> {
         }
         0..=11 | 84..=93 => {
             let (natural, _) = simd::mem_info(sub).ok_or(WasmRtError("illegal opcode"))?;
-            let offset = c.memarg(r, natural)?;
+            let (mem, offset) = c.memarg(r, natural)?;
             let mut lane = 0;
             if (84..=91).contains(&sub) {
                 lane = r.byte()?;
@@ -1596,6 +1620,7 @@ fn simd_step(c: &mut Checker, r: &mut Reader) -> Result<(), WasmRtError> {
                 op: sub as u8,
                 lane,
                 offset,
+                mem,
             });
         }
         _ => return err("illegal opcode"),

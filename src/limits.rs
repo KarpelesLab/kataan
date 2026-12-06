@@ -129,6 +129,12 @@ pub struct WasmLimits {
     pub max_table_elems: u32,
     /// Maximum declared locals per function.
     pub max_locals: u32,
+    /// Whether the multi-memory proposal (WebAssembly 3.0) is enabled: more
+    /// than one memory per module and memory indices on memory instructions.
+    /// On by default; off, modules are held to the 2.0 rules (one memory,
+    /// zero bytes where 3.0 has memory indices) — what the 2.0 spec suite
+    /// checks.
+    pub multi_memory: bool,
 }
 
 impl Default for WasmLimits {
@@ -139,6 +145,7 @@ impl Default for WasmLimits {
             max_mem_pages: DEFAULT_WASM_MAX_MEM_PAGES,
             max_table_elems: DEFAULT_WASM_MAX_TABLE_ELEMS,
             max_locals: DEFAULT_WASM_MAX_LOCALS,
+            multi_memory: true,
         }
     }
 }
@@ -219,6 +226,7 @@ impl Default for Limits {
                 max_mem_pages: DEFAULT_WASM_MAX_MEM_PAGES,
                 max_table_elems: DEFAULT_WASM_MAX_TABLE_ELEMS,
                 max_locals: DEFAULT_WASM_MAX_LOCALS,
+                multi_memory: true,
             },
             test262_host_hooks: false,
         }

@@ -32,6 +32,14 @@ copied from each proposal's repository (same layout, same license):
   `proposals/threads/threads/`, and that repository's `test/core/`
   `memory.wast`, `exports.wast` and `binary.wast` (their `shared` memory
   limits).
+- `proposals/multi-memory/` — the multi-memory proposal's own tests
+  (`test/core/multi-memory/*.wast`) from
+  <https://github.com/WebAssembly/multi-memory> (commit
+  `cf8b5aa27257311b8eac80ae83f4ba22ee308064`). Multi-memory changes 2.0 rules
+  the other files check (a second memory is "multiple memories", memory
+  instructions carry a zero byte), so the gate enables it
+  (`WasmLimits::multi_memory`, on by default in the engine) for these files
+  only.
 
 The files are unmodified. They are licensed under the Apache License 2.0 (the
 license of the spec and proposal repositories' `test/` trees); see `LICENSE` in this

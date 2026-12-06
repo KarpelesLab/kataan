@@ -12,7 +12,8 @@
 //!   `delegate`/`rethrow`, lowered to per-function handler regions) and
 //!   threads (shared memories, atomic accesses, `memory.atomic.wait`/`notify`
 //!   — blocking is the host's, through special host-call ids such as
-//!   [`HOST_ATOMIC_WAIT`](crate::wasm_rt::HOST_ATOMIC_WAIT)),
+//!   [`HOST_ATOMIC_WAIT`](crate::wasm_rt::HOST_ATOMIC_WAIT)) and multi-memory
+//!   (behind `WasmLimits::multi_memory`, on by default),
 //!   which at the same time lowers each function body into a compact internal
 //!   instruction array with resolved branch targets;
 //! * `exec` — a [`Store`](crate::wasm_rt::Store) holding every function, table, memory, global and
@@ -85,6 +86,9 @@ pub const FEATURE_EXCEPTIONS: u32 = 256;
 /// Feature bit: threads (shared memories, atomic memory accesses,
 /// `memory.atomic.wait`/`notify`, `atomic.fence`).
 pub const FEATURE_THREADS: u32 = 512;
+/// Feature bit: multi-memory (several memories, memory indices on memory
+/// instructions).
+pub const FEATURE_MULTI_MEMORY: u32 = 1024;
 
 /// The bit pattern of a null reference in the engine's untyped value slots.
 pub(crate) const NULL_REF: u64 = u64::MAX;
@@ -479,6 +483,8 @@ pub(crate) struct BrTarget {
 pub(crate) struct MemArg {
     pub(crate) op: u8,
     pub(crate) offset: u32,
+    /// The memory index (multi-memory; `0` otherwise).
+    pub(crate) mem: u32,
 }
 
 /// The lowered instruction set the interpreter executes. Structured control
@@ -522,8 +528,9 @@ pub(crate) enum Op {
     TableSet(u32),
     Load(MemArg),
     Store(MemArg),
-    MemorySize,
-    MemoryGrow,
+    /// `memory.size`/`memory.grow` of the given memory index.
+    MemorySize(u32),
+    MemoryGrow(u32),
     Const(u64),
     /// A numeric instruction, by its single-byte opcode (`0x45..=0xc4`).
     Num(u8),
@@ -532,10 +539,16 @@ pub(crate) enum Op {
     RefNull,
     RefIsNull,
     RefFunc(u32),
-    MemoryInit(u32),
+    MemoryInit {
+        data: u32,
+        mem: u32,
+    },
     DataDrop(u32),
-    MemoryCopy,
-    MemoryFill,
+    MemoryCopy {
+        dst: u32,
+        src: u32,
+    },
+    MemoryFill(u32),
     TableInit {
         table: u32,
         elem: u32,
@@ -582,6 +595,7 @@ pub(crate) enum Op {
         op: u8,
         lane: u8,
         offset: u32,
+        mem: u32,
     },
     /// A threads-proposal atomic memory access, by its `0xfe` sub-opcode
     /// (`atomic.fence` lowers to nothing).

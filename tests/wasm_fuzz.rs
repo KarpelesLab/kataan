@@ -157,6 +157,7 @@ fn mutated_modules_never_panic() {
         max_mem_pages: 4,
         max_table_elems: 10_000,
         max_locals: 10_000,
+        multi_memory: true,
     };
     let corpus = corpus();
     assert!(corpus.len() > 1000, "corpus too small: {}", corpus.len());

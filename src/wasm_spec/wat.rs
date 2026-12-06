@@ -32,6 +32,8 @@ pub const F_SIMD: u32 = crate::wasm_rt::FEATURE_SIMD;
 pub const F_EXCEPTIONS: u32 = crate::wasm_rt::FEATURE_EXCEPTIONS;
 /// Feature bit: threads (shared memories, atomics).
 pub const F_THREADS: u32 = crate::wasm_rt::FEATURE_THREADS;
+/// Feature bit: multi-memory.
+pub const F_MULTI_MEMORY: u32 = crate::wasm_rt::FEATURE_MULTI_MEMORY;
 
 /// The `0xfe` sub-opcode and natural alignment (log2) of the threads
 /// proposal's memory instruction `kw` (`atomic.fence` excluded).
@@ -689,6 +691,15 @@ impl<'a> Cur<'a> {
             }
             _ => None,
         }
+    }
+    /// Whether another index atom follows the next one, past any
+    /// `offset=`/`align=` (so the next one is a memory index, not a lane).
+    fn later_index(&self) -> bool {
+        self.items[self.pos + 1..]
+            .iter()
+            .map_while(Sx::atom)
+            .find(|a| !a.starts_with("offset=") && !a.starts_with("align="))
+            .is_some_and(is_idx)
     }
     /// Consumes an index (number or `$id`) atom if present.
     fn idx(&mut self) -> Option<&'a str> {
@@ -1951,7 +1962,24 @@ impl Ctx {
         Ok(())
     }
 
-    fn memarg(c: &mut Cur, natural: u32, out: &mut Vec<u8>) -> R<()> {
+    /// A memory immediate: an optional memory index (multi-memory), then
+    /// `offset=`/`align=`. `lane` says a lane index follows, so a lone
+    /// number is that lane rather than a memory index.
+    fn memarg(&mut self, c: &mut Cur, natural: u32, lane: bool, out: &mut Vec<u8>) -> R<()> {
+        let mem = match c.peek_atom() {
+            Some(a) if is_id(a) => {
+                c.next();
+                self.mems.resolve(a)?
+            }
+            Some(a) if is_idx(a) && (!lane || c.later_index()) => {
+                c.next();
+                parse_u32(a)?
+            }
+            _ => 0,
+        };
+        if mem != 0 {
+            self.features |= F_MULTI_MEMORY;
+        }
         let mut offset = 0u32;
         let mut align = natural;
         if let Some(a) = c.peek_atom()
@@ -1970,9 +1998,26 @@ impl Ctx {
             }
             align = n.trailing_zeros();
         }
-        leb_u(u64::from(align), out);
+        if mem == 0 {
+            leb_u(u64::from(align), out);
+        } else {
+            leb_u(u64::from(align | 0x40), out);
+            leb_u(u64::from(mem), out);
+        }
         leb_u(u64::from(offset), out);
         Ok(())
+    }
+
+    /// An optional memory index (`memory.size`, `memory.fill`, …).
+    fn opt_mem(&mut self, c: &mut Cur) -> R<u32> {
+        let m = match c.idx() {
+            Some(a) => self.mems.resolve(a)?,
+            None => 0,
+        };
+        if m != 0 {
+            self.features |= F_MULTI_MEMORY;
+        }
+        Ok(m)
     }
 
     /// A plain instruction `kw` with its immediates from `c`.
@@ -1988,7 +2033,7 @@ impl Ctx {
         }
         if let Some(i) = MEMORY.iter().position(|(n, _)| *n == kw) {
             out.push(0x28 + i as u8);
-            return Self::memarg(c, MEMORY[i].1, out);
+            return self.memarg(c, MEMORY[i].1, false, out);
         }
         if kw == "atomic.fence" {
             self.features |= F_THREADS;
@@ -1999,7 +2044,7 @@ impl Ctx {
             self.features |= F_THREADS;
             out.push(0xfe);
             leb_u(u64::from(sub), out);
-            return Self::memarg(c, natural, out);
+            return self.memarg(c, natural, false, out);
         }
         if let Some(&(_, sub)) = SIMD_PLAIN.iter().find(|(n, _)| *n == kw) {
             self.features |= F_SIMD;
@@ -2019,7 +2064,7 @@ impl Ctx {
             self.features |= F_SIMD;
             out.push(0xfd);
             leb_u(u64::from(sub), out);
-            Self::memarg(c, natural, out)?;
+            self.memarg(c, natural, (84..=91).contains(&sub), out)?;
             if (84..=91).contains(&sub) {
                 out.push(lane_index(c.atom()?)?);
             }
@@ -2202,23 +2247,43 @@ impl Ctx {
                 out.extend_from_slice(&[0xfc, 13]);
                 leb_u(u64::from(el), out);
             }
-            "memory.size" => out.extend_from_slice(&[0x3f, 0x00]),
-            "memory.grow" => out.extend_from_slice(&[0x40, 0x00]),
+            "memory.size" | "memory.grow" => {
+                let m = self.opt_mem(c)?;
+                out.push(if kw == "memory.size" { 0x3f } else { 0x40 });
+                leb_u(u64::from(m), out);
+            }
             "memory.copy" => {
                 self.features |= F_BULK;
-                out.extend_from_slice(&[0xfc, 10, 0, 0]);
+                let d = self.opt_mem(c)?;
+                let s = if c.peek_atom().is_some_and(is_idx) {
+                    self.opt_mem(c)?
+                } else {
+                    d
+                };
+                out.extend_from_slice(&[0xfc, 10]);
+                leb_u(u64::from(d), out);
+                leb_u(u64::from(s), out);
             }
             "memory.fill" => {
                 self.features |= F_BULK;
-                out.extend_from_slice(&[0xfc, 11, 0]);
+                let m = self.opt_mem(c)?;
+                out.extend_from_slice(&[0xfc, 11]);
+                leb_u(u64::from(m), out);
             }
             "memory.init" => {
                 self.features |= F_BULK;
                 self.uses_data_ops = true;
-                let d = self.datas.resolve(need(c)?)?;
+                let a = need(c)?;
+                let (m, d) = match c.idx() {
+                    Some(b) => (self.mems.resolve(a)?, self.datas.resolve(b)?),
+                    None => (0, self.datas.resolve(a)?),
+                };
+                if m != 0 {
+                    self.features |= F_MULTI_MEMORY;
+                }
                 out.extend_from_slice(&[0xfc, 8]);
                 leb_u(u64::from(d), out);
-                out.push(0);
+                leb_u(u64::from(m), out);
             }
             "data.drop" => {
                 self.features |= F_BULK;

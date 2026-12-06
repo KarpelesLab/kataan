@@ -15,7 +15,8 @@
 //! encoder), and under `mvp` when it uses none.
 
 use kataan::wasm_rt::{
-    FEATURE_EXCEPTIONS, FEATURE_EXTENDED_CONST, FEATURE_SIMD, FEATURE_TAIL_CALL, FEATURE_THREADS,
+    FEATURE_EXCEPTIONS, FEATURE_EXTENDED_CONST, FEATURE_MULTI_MEMORY, FEATURE_SIMD,
+    FEATURE_TAIL_CALL, FEATURE_THREADS,
 };
 use kataan::wasm_spec::{
     F_BULK, F_MULTI_VALUE, F_REF_TYPES, F_SAT, F_SIGN_EXT, Outcome, run_script,
@@ -40,7 +41,7 @@ fn read_ledger() -> BTreeSet<String> {
         .collect()
 }
 
-const PROPOSALS: [(&str, u32); 10] = [
+const PROPOSALS: [(&str, u32); 11] = [
     ("sign-ext", F_SIGN_EXT),
     ("sat-conversion", F_SAT),
     ("multi-value", F_MULTI_VALUE),
@@ -51,6 +52,7 @@ const PROPOSALS: [(&str, u32); 10] = [
     ("simd", FEATURE_SIMD),
     ("exceptions", FEATURE_EXCEPTIONS),
     ("threads", FEATURE_THREADS),
+    ("multi-memory", FEATURE_MULTI_MEMORY),
 ];
 
 /// Every `.wast` under `dir`, recursively, as `(path relative to base, path)`.
@@ -103,6 +105,12 @@ fn wasm_spec_suite() {
             continue;
         }
         let src = std::fs::read_to_string(path).expect("read .wast");
+        // Multi-memory (WebAssembly 3.0) changes 2.0 rules the other suites
+        // check ("multiple memories", zero bytes): on for its own tests only.
+        let limits = kataan::limits::WasmLimits {
+            multi_memory: name.starts_with("proposals/multi-memory/"),
+            ..limits
+        };
         let outcomes: Vec<Outcome> = match run_script(&src, &limits) {
             Ok(o) => o,
             Err(e) => {
