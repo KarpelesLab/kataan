@@ -1345,8 +1345,11 @@ These runs are short and whole-process, so they include node's slower startup an
 further behind: with the main loop scaled 4x (890ae8b3, best of 3, kataan/node, node run as plain `node FILE`),
 map_set 0.72x, loop_arith 0.91x, regex 0.95x, json 0.95x, method_calls 0.97x, prop_access 1.0x, array_ops 1.0x,
 string_build 1.1x, closures 1.3x, nbody_like 1.75x, richards_like 2.2x. (objects_alloc, 0.34x, no longer measures
-allocation: its objects are scalar-replaced.) Pattern programs still well behind: `switch` dispatch 5.3x,
-derived-class construction 5.0x, array-destructuring swap 4.5x, accessor-heavy loops 3.3x, `for…in` 2.4x.
+allocation: its objects are scalar-replaced.) Pattern programs (`bench/run4.sh`, the clean-room `bench/js4`
+programs scaled so steady state dominates; db75d57f, best of 5; the 890ae8b3 figures before each arrow came from
+earlier pattern programs): derived-class construction 5.0x → 5.1x (still well behind: allocation and per-add cost,
+and the default derived constructor is not inlined), array-destructuring swap 4.5x → 2.6x, `switch` dispatch
+5.3x → 2.2x, `for…in` 2.4x → 0.6x, accessor-heavy loops 3.3x → 0.4x.
 
 The main contributors, by landing order:
 - number fast paths;
