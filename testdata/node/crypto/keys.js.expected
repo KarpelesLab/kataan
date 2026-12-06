@@ -1,0 +1,191 @@
+rsa private public rsa {"modulusLength":2048,"publicExponent":"65537n"} {"modulusLength":2048,"publicExponent":"65537n"}
+rsa priv pem pkcs8 2af77dccd7336e6a
+rsa priv der pkcs8 a0e466dfded682a8
+rsa priv reimport pkcs8 true
+rsa priv pem pkcs1 bd967265fd530d38
+rsa priv der pkcs1 f5e98078a2a85731
+rsa priv reimport pkcs1 true
+rsa pub pem spki -----BEGIN PUBLIC KEY----- 7d3cdde3f2c605fe
+rsa pub der spki 58646278bd4336db
+rsa pub reimport spki true
+rsa pub pem pkcs1 -----BEGIN RSA PUBLIC KEY----- 302ebd5ac4c98c2a
+rsa pub der pkcs1 726e0c9e051a0b16
+rsa pub reimport pkcs1 true
+rsa jwk priv 9b834e6b03f32005
+rsa jwk pub {"kty":"RSA","n":"qzp6iHpxlm6eVsE1IWA7jTzZvhcALlvekQhg5XhzpbWp42yW8b3DQbMeaHy2Yy_bQwkCcZBnPRgPcvxPDrhNZf3DTmNpvXyEl2rICiNF_KKY2p0REB1M8ZnKkN-BftklwErJpQRlp0ZpHlYHE5DgHRFNqeqoqHnT5GtG-ODuKIVL1HDcX9S5ILxCr74kEn5ctYBEw_aSGY34p3VNfK_FEloYypRYsuXTb28s4XHUeQ2BRIJGQzF-XFvtDCb_g1EdbH50jz9ClTo4c-iVHmvlPkp0C-UdCoFWg8qCyAXCWMvUGthVajJrYOp3wbrPZWQpJ9OkqlvN1gGf6OmDdXlLNQ","e":"AQAB"}
+rsa jwk reimport true
+rsa jwk pub reimport true
+rsa public from pem true
+rsa equals self true
+rsa priv != pub false
+ec p256 private public ec {"namedCurve":"prime256v1"} {"namedCurve":"prime256v1"}
+ec p256 priv pem pkcs8 a4afb1c2835bae55
+ec p256 priv der pkcs8 b28831f5c727425b
+ec p256 priv reimport pkcs8 true
+ec p256 priv pem sec1 af8adfee5038c036
+ec p256 priv der sec1 614f15c626175ab3
+ec p256 priv reimport sec1 true
+ec p256 pub pem spki -----BEGIN PUBLIC KEY----- 4979febb0a227d2d
+ec p256 pub der spki 7e28d573159145b6
+ec p256 pub reimport spki true
+ec p256 jwk priv 1ac54d20db5994fd
+ec p256 jwk pub {"kty":"EC","x":"UhBkPv8p2V9r0q81tP0uOlPSYWogVYMIvY42xqD70r8","y":"Fr_hviSFYG-KztOWOMK314oEm0HIo9MryAumdQFYWis","crv":"P-256"}
+ec p256 jwk reimport true
+ec p256 jwk pub reimport true
+ec p256 public from pem true
+ec p256 equals self true
+ec p256 priv != pub false
+ec p384 private public ec {"namedCurve":"secp384r1"} {"namedCurve":"secp384r1"}
+ec p384 priv pem pkcs8 f2235c6712d1fc4c
+ec p384 priv der pkcs8 d44eeca5a1f8ebf9
+ec p384 priv reimport pkcs8 true
+ec p384 priv pem sec1 7e9103f2735c7ff9
+ec p384 priv der sec1 e77879e7938bf121
+ec p384 priv reimport sec1 true
+ec p384 pub pem spki -----BEGIN PUBLIC KEY----- 18000b16941f92e0
+ec p384 pub der spki 5673c9450633507c
+ec p384 pub reimport spki true
+ec p384 jwk priv 7a50c53b604f6ac4
+ec p384 jwk pub {"kty":"EC","x":"HT-FQ8i_6mepNfckyPHVH7F_13MwMIFB26zBxoR8QWwq7Ku3PS0rvlwShpRfENPg","y":"m5QX4bktSMx4UfPGa7OyaGzdRRwl4kEkwnLZmwgnEa_eLuqJwBUiW6j4Q660IMTr","crv":"P-384"}
+ec p384 jwk reimport true
+ec p384 jwk pub reimport true
+ec p384 public from pem true
+ec p384 equals self true
+ec p384 priv != pub false
+ec k1 private public ec {"namedCurve":"secp256k1"} {"namedCurve":"secp256k1"}
+ec k1 priv pem pkcs8 8a675f5ea5cb8540
+ec k1 priv der pkcs8 3da06c0c5a7ac449
+ec k1 priv reimport pkcs8 true
+ec k1 priv pem sec1 ed8044b4a15683ca
+ec k1 priv der sec1 49764840f5b3c9cd
+ec k1 priv reimport sec1 true
+ec k1 pub pem spki -----BEGIN PUBLIC KEY----- ac813d76c1aab057
+ec k1 pub der spki 90095d1e4ab63dae
+ec k1 pub reimport spki true
+ec k1 jwk priv e462955f12608b71
+ec k1 jwk pub {"kty":"EC","x":"BzYVDTyUSSkvJ6-G2gz4Zgx_wFromVj6KZgLSBM0954","y":"YVLQ84tnh4RbuzOUVFaYhLuPHe55INC_SwUA4dUrzNg","crv":"secp256k1"}
+ec k1 jwk reimport true
+ec k1 jwk pub reimport true
+ec k1 public from pem true
+ec k1 equals self true
+ec k1 priv != pub false
+ed25519 private public ed25519 {} {}
+ed25519 priv pem pkcs8 5407abb264d8b900
+ed25519 priv der pkcs8 e2ae3919a46aa4a3
+ed25519 priv reimport pkcs8 true
+ed25519 pub pem spki -----BEGIN PUBLIC KEY----- 5ec0f8824d3f6855
+ed25519 pub der spki cf9b8472d852663a
+ed25519 pub reimport spki true
+ed25519 jwk priv 6b00980b3d15bd90
+ed25519 jwk pub {"crv":"Ed25519","x":"u--0rUsERddKe-pTaKM2llI8pvbHGddH0tBfUag-Mlw","kty":"OKP"}
+ed25519 jwk reimport true
+ed25519 jwk pub reimport true
+ed25519 public from pem true
+ed25519 equals self true
+ed25519 priv != pub false
+x25519 private public x25519 {} {}
+x25519 priv pem pkcs8 f9a88ef9d21cb8ce
+x25519 priv der pkcs8 e775a90b10bee285
+x25519 priv reimport pkcs8 true
+x25519 pub pem spki -----BEGIN PUBLIC KEY----- 1d9c32f55ead1227
+x25519 pub der spki 00d35b23ae6ecfa6
+x25519 pub reimport spki true
+x25519 jwk priv 980ba82bdcc1d77f
+x25519 jwk pub {"crv":"X25519","x":"maDWUydc2w-rltR83ViyAlq0TdzTNmEjFdfv_ClppWk","kty":"OKP"}
+x25519 jwk reimport true
+x25519 jwk pub reimport true
+x25519 public from pem true
+x25519 equals self true
+x25519 priv != pub false
+rsa-pss private public rsa-pss {"modulusLength":2048,"publicExponent":"65537n","hashAlgorithm":"sha256","mgf1HashAlgorithm":"sha256","saltLength":20} {"modulusLength":2048,"publicExponent":"65537n","hashAlgorithm":"sha256","mgf1HashAlgorithm":"sha256","saltLength":20}
+rsa-pss priv pem pkcs8 c29b6f84a1201908
+rsa-pss priv der pkcs8 db47ecf90bd6c0eb
+rsa-pss priv reimport pkcs8 true
+rsa-pss pub pem spki -----BEGIN PUBLIC KEY----- aab0518260e39f2f
+rsa-pss pub der spki 3564e8fb2521b351
+rsa-pss pub reimport spki true
+rsa-pss jwk priv throws Error ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE Unsupported JWK Key Type.
+rsa-pss jwk pub throws Error ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE Unsupported JWK Key Type.
+rsa-pss jwk reimport throws Error ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE Unsupported JWK Key Type.
+rsa-pss jwk pub reimport throws Error ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE Unsupported JWK Key Type.
+rsa-pss public from pem true
+rsa-pss equals self true
+rsa-pss priv != pub false
+rsa-pss plain private public rsa-pss {"modulusLength":1024,"publicExponent":"65537n"} {"modulusLength":1024,"publicExponent":"65537n"}
+rsa-pss plain priv pem pkcs8 3ce50022bd38222e
+rsa-pss plain priv der pkcs8 ee83f3fffba405c1
+rsa-pss plain priv reimport pkcs8 true
+rsa-pss plain pub pem spki -----BEGIN PUBLIC KEY----- b918f46252a5a2ef
+rsa-pss plain pub der spki c552d079e6035c02
+rsa-pss plain pub reimport spki true
+rsa-pss plain jwk priv throws Error ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE Unsupported JWK Key Type.
+rsa-pss plain jwk pub throws Error ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE Unsupported JWK Key Type.
+rsa-pss plain jwk reimport throws Error ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE Unsupported JWK Key Type.
+rsa-pss plain jwk pub reimport throws Error ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE Unsupported JWK Key Type.
+rsa-pss plain public from pem true
+rsa-pss plain equals self true
+rsa-pss plain priv != pub false
+pkcs8 aes-256-cbc true
+pkcs8 buffer passphrase private
+pkcs8 no passphrase throws Error ERR_OSSL_CRYPTO_INTERRUPTED_OR_CANCELLED error:07880109:common libcrypto routines::interrupted or cancelled
+pkcs8 wrong passphrase throws Error ERR_OSSL_BAD_DECRYPT error:1C800064:Provider routines::bad decrypt
+pkcs8 der encrypted rsa
+pkcs1 legacy pem true
+pkcs1 legacy no pass throws Error ERR_OSSL_CRYPTO_INTERRUPTED_OR_CANCELLED error:07880109:common libcrypto routines::interrupted or cancelled
+sec1 legacy 3des true
+public from encrypted public
+export pkcs8 aes-128-cbc -----BEGIN ENCRYPTED PRIVATE KEY----- true
+export sec1 aes-128-cbc -----BEGIN EC PRIVATE KEY-----|Proc-Type: 4,ENCRYPTED true
+export pkcs8 aes-256-cbc -----BEGIN ENCRYPTED PRIVATE KEY----- true
+export sec1 aes-256-cbc -----BEGIN EC PRIVATE KEY-----|Proc-Type: 4,ENCRYPTED true
+export pkcs8 des-ede3-cbc -----BEGIN ENCRYPTED PRIVATE KEY----- true
+export sec1 des-ede3-cbc -----BEGIN EC PRIVATE KEY-----|Proc-Type: 4,ENCRYPTED true
+export der pkcs8 encrypted true
+export der sec1 encrypted throws Error ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS The selected key encoding sec1 does not support encryption.
+export bad passphrase throws TypeError ERR_INVALID_ARG_VALUE The property 'options.passphrase' is invalid. Received undefined
+public from cert 178
+public from cert = key true
+private from cert throws Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+der pkcs1 private true
+der pkcs1 public 2048
+der pkcs1 private as public public
+der missing type throws TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received undefined
+der bad format throws TypeError ERR_INVALID_ARG_VALUE The property 'options.format' is invalid. Received 'nope'
+pem string buffer ed25519
+pem in object ed25519
+pem public label x25519
+pss spki {"modulusLength":1024,"publicExponent":"65537n"}
+secret secret 16 undefined 0123456789abcdef {"kty":"oct","k":"MDEyMzQ1Njc4OWFiY2RlZg"}
+secret encoding buf:00ff
+secret equals true false
+secret jwk import {"kty":"oct","k":"YWJj"}
+secret export bad throws TypeError ERR_INVALID_ARG_VALUE The property 'options.format' must be one of: undefined, 'buffer', 'jwk'. Received 'pem'
+secret bad throws TypeError ERR_INVALID_ARG_TYPE The "key" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (5)
+secret instanceof true
+secret vs public false
+export no options throws TypeError ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received undefined
+export no type throws TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received undefined
+export spki private throws TypeError ERR_INVALID_ARG_VALUE The property 'options.type' is invalid. Received 'spki'
+export pkcs1 ec throws Error ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS The selected key encoding pkcs1 can only be used for RSA keys.
+export sec1 rsa throws Error ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS The selected key encoding sec1 can only be used for EC keys.
+export bad format throws TypeError ERR_INVALID_ARG_VALUE The property 'options.format' is invalid. Received 'xx'
+export der pkcs1 cipher throws Error ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS The selected key encoding pkcs1 does not support encryption.
+export pss jwk throws Error ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE Unsupported JWK Key Type.
+export pss pkcs1 throws Error ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS The selected key encoding pkcs1 can only be used for RSA keys.
+garbage private throws Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+garbage public throws Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+empty der throws Error ERR_OSSL_ASN1_FIELD_MISSING error:06800079:asn1 encoding routines::field missing
+public as private throws Error ERR_OSSL_UNSUPPORTED error:1E08010C:DECODER routines::unsupported
+keyobject to createPrivateKey throws TypeError ERR_INVALID_ARG_TYPE The "key" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received an instance of PublicKeyObject
+public keyobject to createPublicKey throws TypeError ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE Invalid key object type public, expected private.
+bad key type throws TypeError ERR_INVALID_ARG_TYPE The "key" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (5)
+bad jwk throws TypeError ERR_INVALID_ARG_VALUE The property 'key.kty' must be one of: 'RSA', 'EC', 'OKP'. Received 'nope'
+jwk ec bad crv throws TypeError ERR_INVALID_ARG_VALUE The property 'key.crv' must be one of: 'P-256', 'secp256k1', 'P-384', 'P-521'. Received 'P-999'
+jwk okp no d throws TypeError ERR_INVALID_ARG_TYPE The "key.d" property must be of type string. Received undefined
+KeyObject.from bad throws TypeError ERR_INVALID_ARG_TYPE The "key" argument must be an instance of CryptoKey. Received an instance of Object
+KeyObject new throws TypeError ERR_INVALID_ARG_TYPE The "handle" argument must be of type object. Received an instance of Object
+from CryptoKey secret 16 0123456789abcdef
+hmac with CryptoKey 68f4d9c04881bab754f229e82dee00ccf8d9f6a7cf98125ac5e8254d6cd3cc3f
+from CryptoKey pair private public {"namedCurve":"secp384r1"}
+cross verify true
+spki equal true

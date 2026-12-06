@@ -42,10 +42,10 @@ function describe(v) {
   }
   if (typeof v === "bigint") return "type bigint (" + v + "n)";
   if (typeof v === "symbol") return "type symbol (" + String(v) + ")";
-  return "type " + typeof v + " (" + fmtNum(v) + ")";
+  return "type " + typeof v + " (" + String(v) + ")";
 }
 function fmtNum(v) {
-  if (typeof v !== "number" || !Number.isInteger(v) || Math.abs(v) < 1000) return String(v);
+  if (typeof v !== "number" || !Number.isInteger(v) || Math.abs(v) <= 4294967296) return String(v);
   var s = String(Math.abs(v)), out = "";
   while (s.length > 3) { out = "_" + s.slice(-3) + out; s = s.slice(0, -3); }
   return (v < 0 ? "-" : "") + s + out;
@@ -186,7 +186,7 @@ function Hash(algorithm, options) {
     e.code = "ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH";
     throw e;
   }
-  this[kState] = { h: st, len: xofLen === undefined ? (copyFrom ? copyFrom[kState].len : st.len) : xofLen, done: false };
+  this[kState] = { h: st, len: xofLen === undefined ? st.len : xofLen, done: false };
   LazyTransform.call(this, options);
 }
 inherit(Hash, LazyTransform);
@@ -250,6 +250,7 @@ function hash(algorithm, input, outputEncoding) {
   }
   if (outputEncoding === undefined) outputEncoding = "hex";
   else validateString(outputEncoding, "outputEncoding");
+  if (C.hashInfo(algorithm) === null) throw new Error("Digest method " + algorithm + " is not supported");
   var out = C.hashOnce(algorithm, input);
   return encodeOut(out, outputEncoding);
 }
@@ -379,7 +380,7 @@ function scryptArgs(password, salt, keylen, options) {
   if (options && options !== SCRYPT_DEFAULTS) {
     var has = function (a, b) {
       if (options[a] !== undefined && options[b] !== undefined) {
-        throw codeError(TypeError, "The properties 'options." + a + "' and 'options." + b + "' are mutually exclusive.", "ERR_INCOMPATIBLE_OPTION_PAIR");
+        throw codeError(Error, "Invalid scrypt parameter", "ERR_CRYPTO_SCRYPT_INVALID_PARAMETER");
       }
       return options[a] !== undefined ? options[a] : options[b];
     };
@@ -416,7 +417,7 @@ function hkdfArgs(digest, ikm, salt, info, keylen) {
     ikm = C.keySecretBytes(ikm[kHandle]);
   } else {
     var k = bytesOf(ikm);
-    if (k === undefined) throw argType("ikm", "of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, or KeyObject", ikm);
+    if (k === undefined) throw argType("ikm", "of type string or an instance of SecretKeyObject, ArrayBuffer, TypedArray, DataView, or Buffer", ikm);
     ikm = k;
   }
   salt = bufArg(salt, "salt");
@@ -566,7 +567,7 @@ function createDecipheriv(cipher, key, iv, options) { return new Decipheriv(ciph
 
 function getCipherInfo(nameOrNid, options) {
   if (typeof nameOrNid !== "string" && typeof nameOrNid !== "number") {
-    throw argType("nameOrNid", "of type string or number", nameOrNid);
+    throw argType("nameOrNid", "one of type string or number", nameOrNid);
   }
   var keyLength, ivLength;
   if (options !== undefined) {
@@ -700,7 +701,7 @@ function exportAsym(key, options, priv) {
       validateString(cipher, "options.cipher");
       pass = options.passphrase;
       if (typeof pass === "string") pass = Buf.from(pass, options.encoding || "utf8");
-      else if (!isAnyBuf(pass)) throw argType("options.passphrase", "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView", pass);
+      else if (!isAnyBuf(pass)) throw argValue("options.passphrase", pass);
       if (format === "der" && type !== "pkcs8") {
         throw codeError(Error, "The selected key encoding " + type + " does not support encryption.", "ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS");
       }
@@ -717,24 +718,35 @@ inherit(PrivateKeyObject, AsymmetricKeyObject);
 PrivateKeyObject.prototype.export = function exportKey(options) { return exportAsym(this, options, true); };
 
 var JWK_RSA = ["n", "e", "d", "p", "q", "dp", "dq", "qi"];
+function oneOf(v, name, list) {
+  if (list.indexOf(v) < 0) {
+    var shown = typeof v === "string" ? "'" + v + "'" : describe(v);
+    throw codeError(TypeError, "The property '" + name + "' must be one of: " +
+      list.map(function (x) { return "'" + x + "'"; }).join(", ") + ". Received " + shown, "ERR_INVALID_ARG_VALUE");
+  }
+}
 function importJwk(jwk, isPublic) {
   validateObject(jwk, "key.key");
   var kty = jwk.kty;
-  if (kty !== "RSA" && kty !== "EC" && kty !== "OKP") {
-    throw codeError(TypeError, "The property 'key.key.kty' must be one of: 'RSA', 'EC', 'OKP'. Received " + describe(kty), "ERR_INVALID_ARG_VALUE");
-  }
-  var b64 = function (v) {
-    if (v === undefined) return undefined;
-    if (typeof v !== "string") throw codeError(TypeError, "Invalid JWK " + kty + " key", "ERR_CRYPTO_INVALID_JWK");
-    return Buf.from(v, "base64url");
+  oneOf(kty, "key.kty", ["RSA", "EC", "OKP"]);
+  var priv = !isPublic || jwk.d !== undefined;
+  var str = function (k) {
+    if (typeof jwk[k] !== "string") throw argType("key." + k, "of type string", jwk[k]);
+    return Buf.from(jwk[k], "base64url");
   };
+  var opt = function (k) { return priv ? str(k) : undefined; };
   var comps;
-  if (kty === "RSA") comps = JWK_RSA.map(function (k) { return b64(jwk[k]); });
-  else if (kty === "EC") comps = [b64(jwk.x), b64(jwk.y), b64(jwk.d)];
-  else comps = [b64(jwk.x), b64(jwk.d)];
-  var priv = kty === "RSA" ? jwk.d !== undefined : jwk.d !== undefined;
-  if (!isPublic && !priv) throw codeError(TypeError, "Invalid JWK " + kty + " key", "ERR_CRYPTO_INVALID_JWK");
-  return C.keyJwk(kty, jwk.crv, comps, !!isPublic);
+  if (kty === "RSA") {
+    comps = [str("n"), str("e")];
+    if (priv) JWK_RSA.slice(2).forEach(function (k) { comps.push(str(k)); });
+  } else if (kty === "EC") {
+    oneOf(jwk.crv, "key.crv", ["P-256", "secp256k1", "P-384", "P-521"]);
+    comps = [str("x"), str("y"), opt("d")];
+  } else {
+    oneOf(jwk.crv, "key.crv", ["Ed25519", "Ed448", "X25519", "X448"]);
+    comps = [str("x"), opt("d")];
+  }
+  return C.keyJwk(kty, jwk.crv, comps, !priv);
 }
 function passphraseOf(o) {
   var p = o.passphrase;
@@ -756,10 +768,10 @@ function parseKeyInput(input, kind, name) {
     enc = input.encoding;
     if (data instanceof KeyObject || isCryptoKey(data)) return keyObjectHandle(data, kind);
     if (format === "jwk") return importJwk(data, kind !== "private");
-    if (format !== "pem" && format !== "der") throw argValue("key.format", format);
+    if (format !== "pem" && format !== "der") throw argValue("options.format", format);
     if (format === "der") {
       var types = kind === "private" ? ["pkcs1", "pkcs8", "sec1"] : ["pkcs1", "spki", "pkcs8", "sec1"];
-      if (types.indexOf(type) < 0) throw argValue("key.type", type);
+      if (types.indexOf(type) < 0) throw argValue("options.type", type);
     }
   }
   var bytes = typeof data === "string" ? Buf.from(data, enc || "utf8") : bytesOf(data);
@@ -800,7 +812,7 @@ function keyObjectHandle(k, kind) {
 
 function createSecretKey(key, encoding) {
   var b = bytesOf(key, encoding);
-  if (b === undefined) throw argType("key", "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView", key);
+  if (b === undefined) throw argType("key", "an instance of ArrayBuffer, Buffer, TypedArray, or DataView", key);
   return wrapKey(C.keySecret(b));
 }
 function secretBytes(key, name, enc) {

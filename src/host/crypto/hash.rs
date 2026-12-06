@@ -391,8 +391,8 @@ fn pbkdf2(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     };
     job(cx, arg(a, 5), move || {
         let mut out = vec![0u8; keylen];
-        let ok = keylen == 0
-            || pbkdf2_into(
+        let ok = keylen > 0
+            && pbkdf2_into(
                 alg,
                 &pass,
                 &salt,
@@ -403,7 +403,7 @@ fn pbkdf2(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
         if ok {
             Ok(bytes_out(out))
         } else {
-            Err(NodeError::plain("PBKDF2 failed"))
+            Err(NodeError::plain("Deriving bits failed"))
         }
     })
 }
@@ -471,7 +471,7 @@ fn scrypt(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
         let msg = if n_ok && r_ok && p_ok && rel_ok {
             "Invalid scrypt params: error:030000AC:digital envelope routines::memory limit exceeded"
         } else {
-            "Invalid scrypt params: error:03000082:digital envelope routines::invalid key length"
+            "Invalid scrypt params"
         };
         return Err(NodeError::range("ERR_CRYPTO_INVALID_SCRYPT_PARAMS", msg).throw(cx));
     }

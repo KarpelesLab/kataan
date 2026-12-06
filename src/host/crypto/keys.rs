@@ -376,6 +376,14 @@ fn okp_private(kind: Okp, mut seed: [u8; 32]) -> NodeKey {
 fn parse_pkcs8(der: &[u8]) -> Result<NodeKey, NodeError> {
     let mut r = Reader::new(der);
     let mut seq = r.read_sequence().map_err(|_| unsupported())?;
+    if seq.is_empty() {
+        return Err(NodeError::ossl(
+            "ERR_OSSL_ASN1_FIELD_MISSING",
+            "06800079",
+            "asn1 encoding routines",
+            "field missing",
+        ));
+    }
     let _version = seq.read_integer_bytes().map_err(|_| unsupported())?;
     let (oid, params) = read_algid(&mut seq)?;
     let body = seq.read_octet_string().map_err(|_| unsupported())?;
@@ -761,26 +769,26 @@ fn import(
         found.unwrap_or_else(|| Err(unsupported()))?
     } else {
         match typ {
-            "pkcs8" => match pass {
-                // An encrypted PKCS#8 DER needs its passphrase; a plain one
-                // parses as is.
-                _ if parse_pkcs8(data).is_ok() => parse_pkcs8(data)?,
-                Some(pw) => {
-                    let mut d = pbes2_decrypt(data, pw)?;
-                    let k = parse_pkcs8(&d);
-                    d.zeroize();
-                    k?
-                }
-                None if pbes2_decrypt(data, b"").is_err()
-                    && Reader::new(data)
+            "pkcs8" => match parse_pkcs8(data) {
+                Ok(k) => k,
+                // An `EncryptedPrivateKeyInfo` (its first element a
+                // SEQUENCE) needs its passphrase.
+                Err(e) => {
+                    let encrypted = Reader::new(data)
                         .read_sequence()
                         .ok()
-                        .and_then(|mut s| s.read_sequence().ok())
-                        .is_some() =>
-                {
-                    return Err(missing_passphrase());
+                        .is_some_and(|s| s.peek_tag() == Some(0x30));
+                    match pass {
+                        Some(pw) if encrypted => {
+                            let mut d = pbes2_decrypt(data, pw)?;
+                            let k = parse_pkcs8(&d);
+                            d.zeroize();
+                            k?
+                        }
+                        None if encrypted => return Err(missing_passphrase()),
+                        _ => return Err(e),
+                    }
                 }
-                None => return Err(unsupported()),
             },
             "pkcs1" => {
                 if public {
@@ -875,9 +883,26 @@ fn pkcs8_der(k: &NodeKey) -> Option<Secret> {
                 )
             }
         },
-        Material::EcPrivate { curve, d, .. } => BoxedEcdsaPrivateKey::from_bytes(*curve, &d.0)
-            .ok()?
-            .to_pkcs8_der(),
+        Material::EcPrivate { curve, d, point } => {
+            // RFC 5915 inside RFC 5208, the curve named only in the outer
+            // AlgorithmIdentifier (OpenSSL's layout).
+            let mut scalar = d.0.clone();
+            while scalar.len() < curve.order_len() {
+                scalar.insert(0, 0);
+            }
+            let inner = Secret(encode_sequence(
+                &[
+                    encode_integer(&[1]),
+                    encode_octet_string(&scalar),
+                    encode_context(1, &encode_bit_string(point)),
+                ]
+                .concat(),
+            ));
+            scalar.zeroize();
+            let algid =
+                encode_sequence(&[oid_tlv(EC_OID), oid_tlv(curve_entry(*curve).3)].concat());
+            encode_sequence(&[encode_integer(&[0]), algid, encode_octet_string(&inner.0)].concat())
+        }
         Material::Okp {
             kind,
             private: Some(d),

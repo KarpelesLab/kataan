@@ -1,0 +1,50 @@
+pbkdf2 sha1 c=1 buf:0c60c80f961f0e71f3a9b524af6012062fe037a6
+pbkdf2 sha1 c=2 buf:ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957
+pbkdf2 sha1 c=4096 buf:4b007901b765489abead49d926f721d065a429c1
+pbkdf2 sha1 long buf:3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038
+pbkdf2 sha1 nul buf:56fa6aa75548099dcc37d7f03425e0c3
+pbkdf2 sha256 buf:c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a
+pbkdf2 sha512 buf:afe6c5530785b6cc6b1c6453384731bd5ee432ee549fd42fb6695779ad8a1c5bf59de69c48f774efc4007d5298f9033c0241d5ab69305e7b64eceeb8d834cfec
+pbkdf2 SHA384 upper buf:e03f8ca570b98475a9bcd7f73442f3990c3ec87f8815478954ceb62ac2f3d709891aadcb5f5c9485c13e79e20a46a146
+pbkdf2 sha3-256 buf:30a385e047f4ef78f3f9a1713b0dd4117b75f418fc1f90b0649c38b6f0dacac4268c5c59fdc57a26
+pbkdf2 md5 buf:d77d26f3ce166f9dc607a5de3a00718c
+pbkdf2 keylen 0 throws Error undefined Deriving bits failed
+pbkdf2 buffers buf:ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957
+pbkdf2 arraybuffer buf:cec91693c9918563
+pbkdf2 bad digest throws TypeError ERR_CRYPTO_INVALID_DIGEST Invalid digest: nope
+pbkdf2 no digest throws TypeError ERR_INVALID_ARG_TYPE The "digest" argument must be of type string. Received undefined
+pbkdf2 iterations 0 throws RangeError ERR_OUT_OF_RANGE The value of "iterations" is out of range. It must be >= 1 && <= 2147483647. Received 0
+pbkdf2 iterations 1.5 throws RangeError ERR_OUT_OF_RANGE The value of "iterations" is out of range. It must be an integer. Received 1.5
+pbkdf2 keylen -1 throws RangeError ERR_OUT_OF_RANGE The value of "keylen" is out of range. It must be >= 0 && <= 2147483647. Received -1
+pbkdf2 keylen str throws TypeError ERR_INVALID_ARG_TYPE The "keylen" argument must be of type number. Received type string ('16')
+pbkdf2 bad password throws TypeError ERR_INVALID_ARG_TYPE The "password" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (1)
+pbkdf2 bad salt throws TypeError ERR_INVALID_ARG_TYPE The "salt" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received null
+pbkdf2 no callback throws TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received undefined
+scrypt tc1 buf:77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442fcd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906
+scrypt tc2 buf:fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b3731622eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640
+scrypt aliases buf:fdbabe1c9d3472007856e7190d01e9fe
+scrypt defaults buf:745731af4484f323968969eda289aeee005b5903ac561e64a5aca121797bf773
+scrypt N not pow2 throws RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS Invalid scrypt params
+scrypt N huge throws RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS Invalid scrypt params: error:030000AC:digital envelope routines::memory limit exceeded
+scrypt maxmem 16
+scrypt both N cost throws Error ERR_CRYPTO_SCRYPT_INVALID_PARAMETER Invalid scrypt parameter
+scrypt bad keylen throws RangeError ERR_OUT_OF_RANGE The value of "keylen" is out of range. It must be >= 0 && <= 2147483647. Received -1
+scrypt keylen 0 buf:
+hkdf tc1 ab:3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865
+hkdf tc2 ab:b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87
+hkdf tc3 ab:8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8
+hkdf sha1 ab:085a01ea1b10f36933068b56efa5ad81a4f14b822f5b091568a9cdd4f155fda2c22e422478d305f3f896
+hkdf keyobject ab:f68aca3a3afd2c6f291f1e9c48105455
+hkdf max len 8160
+hkdf too long throws RangeError ERR_CRYPTO_INVALID_KEYLEN Invalid key length
+hkdf bad digest throws TypeError ERR_CRYPTO_INVALID_DIGEST Invalid digest: nope
+hkdf info 1025 throws RangeError ERR_OUT_OF_RANGE The value of "info" is out of range. It must be must not contain more than 1024 bytes. Received 1025
+hkdf bad ikm throws TypeError ERR_INVALID_ARG_TYPE The "ikm" argument must be of type string or an instance of SecretKeyObject, ArrayBuffer, TypedArray, DataView, or Buffer. Received type number (5)
+async start
+pbkdf2 async bad digest throws TypeError ERR_CRYPTO_INVALID_DIGEST Invalid digest: nope
+async end
+pbkdf2 cb null ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957
+scrypt cb null 77d6576238657b203b19ca42c18a0497
+scrypt default cb null 8
+hkdf cb null true de7387f74207b9e97806df0a7b39f85d
+pbkdf2 keylen 0 cb Deriving bits failed undefined
