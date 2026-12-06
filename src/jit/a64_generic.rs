@@ -102,6 +102,12 @@ pub(crate) struct Helpers {
     pub construct_info: u64,
     /// `jit_helper_construct_result(ctx, result, this) -> value | throw`.
     pub construct_result: u64,
+    /// `jit_helper_make_rest(ctx, argc, argv, fixed) -> array` (never
+    /// throws): a native-call entry's rest-parameter array.
+    pub make_rest: u64,
+    /// `jit_helper_make_arguments(ctx, argc, argv, mapped) -> object`
+    /// (never throws): a native-call entry's `arguments` object.
+    pub make_arguments: u64,
 }
 
 /// The heap layout the inline property read walks (every offset from the
@@ -376,13 +382,19 @@ fn slot(r: u16) -> i64 {
 /// [`resume_pcs`]). `None` when an operand does not encode.
 #[must_use]
 /// The register-window layout a body's native-call entry builds (see
-/// [`compile`]): its parameter and capture counts, and the register it
-/// reads `new.target` into, if any.
+/// [`compile`]): its parameter and capture counts, the register it reads
+/// `new.target` into, if any, and the objects it makes from the call's
+/// arguments, as `call_with_inner` binds them (the x86-64 entry's
+/// `call_seq::MadeArgs`): a rest parameter's array (`rest`: the count of
+/// fixed parameters before it, which is also its register) and the
+/// `arguments` object (`arguments`: its register and whether it is mapped).
 #[derive(Clone, Copy)]
 pub(crate) struct NativeShape {
     pub n_params: usize,
     pub n_caps: usize,
     pub new_target: Option<usize>,
+    pub rest: Option<usize>,
+    pub arguments: Option<(usize, bool)>,
 }
 
 /// With `native`, the code also gets a **native-call entry** (its offset
@@ -392,7 +404,9 @@ pub(crate) struct NativeShape {
 /// out as `call_with_inner` does — arguments `0..n_params` (missing ones
 /// `undefined`), captures after them, `this` after those, `new.target`
 /// (the header word just below `argv`) in its register, every other
-/// register `undefined` — and runs the body from pc 0.
+/// register `undefined` — then makes the rest parameter's array and the
+/// `arguments` object the shape names (from every argument passed and, for
+/// the latter, the callee the header names), and runs the body from pc 0.
 pub(crate) fn compile(
     ops: &[Op],
     n_regs: usize,
@@ -1399,6 +1413,35 @@ pub(crate) fn compile(
             a.ldr(10, 3, -8);
             a.str(10, REGS, 8 * nt as i64);
         }
+        // The objects made from every argument passed (x2 = argc, x3 =
+        // argv, kept on the native stack across the helper calls), each
+        // stored over its register once the window is complete: a rest
+        // parameter's array over the parameter register the copy above
+        // filled, then the `arguments` object over its `undefined`. The
+        // helpers never collect or run user code, and the body reads the
+        // heap arena afresh from the context wherever it needs it.
+        let made = [
+            ns.rest.map(|fixed| (fixed, fixed as u64, h.make_rest)),
+            ns.arguments
+                .map(|(dst, mapped)| (dst, u64::from(mapped), h.make_arguments)),
+        ];
+        if made.iter().any(Option::is_some) {
+            a.stp_pre(2, 3, SP, -16);
+            for (k, &(dst, arg, helper)) in made.iter().flatten().enumerate() {
+                if k > 0 {
+                    a.ldp(2, 3, SP, 0);
+                }
+                a.mov(0, CTX);
+                a.mov(1, 2);
+                a.mov(2, 3);
+                a.mov_imm(3, arg);
+                a.call_abs(helper);
+                if dst < n_regs {
+                    a.str(0, REGS, 8 * dst as i64);
+                }
+            }
+            a.add_imm(SP, SP, 16);
+        }
         a.b(labels[0]);
         at
     });
@@ -1733,31 +1776,43 @@ pub(crate) fn enabled() -> bool {
 /// handler stack segment the entry would have to open), or one whose
 /// `new.target` register is not past the inputs (as the x86-64 tier's rule).
 ///
-/// Nor a body with a rest parameter or an `arguments` object: this entry
-/// lays out only the parameters, captures and `this`, not the objects the
-/// x86-64 entry makes from the arguments (`call_seq::MadeArgs`), so such a
-/// body is entered through `call_compiled_with`'s framed call, which binds
-/// them as `call_with_inner` does. (Entered here, a rest parameter held the
-/// first argument past the fixed ones and `arguments` was `undefined`: a
-/// runaway `f(...a, 1)` threw a TypeError instead of a RangeError.)
+/// A rest parameter's array and an `arguments` object (only as the body's
+/// first op, where the compiler puts it: the op itself compiles to nothing)
+/// are made by the entry, as the x86-64 entry makes them
+/// (`call_seq::MadeArgs`): the rest parameter's register is among the
+/// parameters, the `arguments` object's past `this`. (Before the entry made
+/// them, a rest parameter held the first argument past the fixed ones and
+/// `arguments` was `undefined`: a runaway `f(...a, 1)` threw a TypeError
+/// instead of a RangeError.)
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 fn native_shape(proto: &crate::nbvm::FnProto) -> Option<NativeShape> {
     let new_target = proto.ops.iter().take(2).find_map(|o| match o {
         Op::LoadNewTarget { dst } => Some(*dst as usize),
         _ => None,
     });
+    let this_at = proto.n_params + proto.n_captures;
+    let arguments = match proto.ops.first() {
+        Some(Op::MakeArguments { dst, mapped }) => Some((*dst as usize, *mapped)),
+        _ => None,
+    };
+    let other_ops_ok = !proto
+        .ops
+        .iter()
+        .skip(1)
+        .any(|o| matches!(o, Op::MakeArguments { .. } | Op::PushHandler { .. }));
     (!proto.is_async
         && !proto.is_generator
-        && proto.rest_from.is_none()
-        && !proto
-            .ops
-            .iter()
-            .any(|o| matches!(o, Op::MakeArguments { .. } | Op::PushHandler { .. }))
-        && new_target.is_none_or(|nt| nt > proto.n_params + proto.n_captures))
+        && other_ops_ok
+        && !matches!(proto.ops.first(), Some(Op::PushHandler { .. }))
+        && proto.rest_from.is_none_or(|fixed| fixed < proto.n_params)
+        && arguments.is_none_or(|(dst, _)| dst > this_at)
+        && new_target.is_none_or(|nt| nt > this_at))
     .then_some(NativeShape {
         n_params: proto.n_params,
         n_caps: proto.n_captures,
         new_target,
+        rest: proto.rest_from,
+        arguments,
     })
 }
 
@@ -1807,6 +1862,8 @@ impl super::JitProto {
             add: helpers.add as usize as u64,
             arith: helpers.arith as usize as u64,
             value_bin: helpers.value_bin as usize as u64,
+            make_rest: helpers.make_rest as usize as u64,
+            make_arguments: helpers.make_arguments as usize as u64,
         };
         let jl = super::compute_jit_layout();
         let (heap_ptr, heap_len) = (jl.props.heap_ptr, jl.props.heap_len);
@@ -1932,6 +1989,8 @@ mod tests {
         add: 0x1_4000,
         arith: 0x1_5000,
         value_bin: 0x1_6000,
+        make_rest: 0x1_b000,
+        make_arguments: 0x1_c000,
     };
 
     const L: Layout = Layout {
@@ -1993,11 +2052,7 @@ mod tests {
             if eligible(&p.ops, p.is_async, p.is_generator) {
                 let entries = osr_entries(&p.ops);
                 let sites = Sites::for_ops(&p.ops);
-                let native = Some(NativeShape {
-                    n_params: p.n_params,
-                    n_caps: p.n_captures,
-                    new_target: None,
-                });
+                let native = native_shape(p);
                 let code = compile(
                     &p.ops,
                     p.n_regs,
@@ -2029,24 +2084,41 @@ mod tests {
         assert_eq!(refusal(&[Op::PopHandler], false, false), None);
     }
 
-    /// The native-call entry lays out only parameters, captures and `this`,
-    /// so a body binding a rest parameter or an `arguments` object gets none
-    /// (it is entered through the framed call, which makes them).
+    /// A body binding a rest parameter or an `arguments` object gets a
+    /// native-call entry that makes them (`call_with_inner`'s binding), and
+    /// it encodes; a body with `try` regions gets none.
     #[test]
-    fn rest_and_arguments_bodies_get_no_native_entry() {
+    fn rest_and_arguments_bodies_get_a_making_native_entry() {
         let funcs = protos(
             "function plain(a, b) { return a + b; }
              function rest(a, ...r) { return r.length + a; }
              function onlyrest(...r) { return rest(r[0], 1); }
              function args() { return arguments.length; }
              function both(...r) { return arguments.length + r.length; }
-             plain; rest; onlyrest; args; both;",
+             function guarded(...r) { try { return r[0]; } catch (e) { return 0; } }
+             plain; rest; onlyrest; args; both; guarded;",
         );
-        let shape =
-            |name: &str| native_shape(funcs.iter().find(|p| p.name == name).expect(name)).is_some();
-        assert!(shape("plain"));
-        for name in ["rest", "onlyrest", "args", "both"] {
-            assert!(!shape(name), "{name} has no native-call entry");
+        let find = |name: &str| funcs.iter().find(|p| p.name == name).expect(name);
+        let shape = |name: &str| native_shape(find(name));
+        let plain = shape("plain").expect("plain");
+        assert!(plain.rest.is_none() && plain.arguments.is_none());
+        assert_eq!(shape("rest").and_then(|s| s.rest), Some(1));
+        assert_eq!(shape("onlyrest").and_then(|s| s.rest), Some(0));
+        assert!(shape("args").and_then(|s| s.arguments).is_some());
+        let both = shape("both").expect("both");
+        assert!(both.rest == Some(0) && both.arguments.is_some());
+        assert!(shape("guarded").is_none(), "try regions: no native entry");
+        for name in ["plain", "rest", "onlyrest", "args", "both"] {
+            let p = find(name);
+            let code = compile(
+                &p.ops,
+                p.n_regs,
+                (false, false),
+                &osr_entries(&p.ops),
+                (&H, &L, &Sites::for_ops(&p.ops)),
+                native_shape(p),
+            );
+            assert!(code.is_some_and(|(_, at)| at.is_some()), "{name} encodes");
         }
     }
 
