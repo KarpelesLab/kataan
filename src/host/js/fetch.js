@@ -11,6 +11,9 @@
   var EMPTY = new Uint8Array(0);
 
   function define(name, value) {
+    // (A global the script defined before a deferred install keeps its own
+    // value: src/host/lazy.rs.)
+    if (Object.prototype.hasOwnProperty.call(g, name)) return;
     Object.defineProperty(g, name, { value: value, writable: true, configurable: true });
   }
   function tag(cls, name) {

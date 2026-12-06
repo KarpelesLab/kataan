@@ -661,6 +661,11 @@
   Object.defineProperty(Object.getPrototypeOf(crypto), 'subtle', {
     get: function () { return subtle; }, enumerable: true, configurable: true
   });
-  Object.defineProperty(g, 'SubtleCrypto', { value: SubtleCrypto, writable: true, configurable: true });
-  Object.defineProperty(g, 'CryptoKey', { value: CryptoKey, writable: true, configurable: true });
+  // (A global the script defined before a deferred install keeps its own
+  // value: src/host/lazy.rs.)
+  var own = Object.prototype.hasOwnProperty;
+  if (!own.call(g, 'SubtleCrypto'))
+    Object.defineProperty(g, 'SubtleCrypto', { value: SubtleCrypto, writable: true, configurable: true });
+  if (!own.call(g, 'CryptoKey'))
+    Object.defineProperty(g, 'CryptoKey', { value: CryptoKey, writable: true, configurable: true });
 })

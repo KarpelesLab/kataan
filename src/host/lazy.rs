@@ -4,25 +4,28 @@
 //! globals, `process` / `Buffer` / `path` / ..., timers, `crypto` (with
 //! `crypto.subtle`), `fetch` and the web streams, and the Node shape of
 //! `process` (an EventEmitter with `stdout` / `stderr` / `exit` / ...). The
-//! cheap pieces install eagerly. The ones that evaluate a large JS prelude —
-//! `crypto`, `fetch` and the streams, and the `node:` core modules behind
-//! `process` — would multiply the startup of a short script, so they are
-//! *deferred*:
+//! cheap pieces install eagerly. The ones that evaluate a JS prelude —
+//! `crypto`, `fetch` and the streams, `DOMException`, and the `node:` core
+//! modules behind `process` — would multiply the startup of a short script,
+//! so they are *deferred*:
 //!
-//! - each global such a group defines starts as a configurable accessor on
-//!   the global object; reading or assigning any of them installs the group
-//!   (which replaces the accessors with the real bindings) and then performs
-//!   the read or the assignment;
+//! - each global such a group defines starts as a configurable accessor on a
+//!   *trigger object* spliced into the global object's prototype chain (an
+//!   accessor on the global object itself would cost more to define than the
+//!   rest of the install); reading or assigning any of them installs the
+//!   group (which defines the real globals and drops its accessors) and then
+//!   performs the read or the assignment;
 //! - `process`'s Node half sits behind a `Proxy` spliced into `process`'s
 //!   prototype chain: the first lookup that misses `process`'s own eager
 //!   properties (`process.on`, `process.stdout`, `process.exitCode = 1`, ...)
 //!   installs it. `process.argv` / `env` / `platform` / ... never do.
 //!
-//! What a script observes differs from an eager install only in property
-//! descriptors read before first use (`Object.getOwnPropertyDescriptor
-//! (globalThis, "fetch")` shows the accessor) and in timer handles, which are
-//! numbers until the `process` group (whose `Timeout` objects wrap them) is
-//! installed.
+//! What a script observes differs from an eager install only before first
+//! use, in reflection (`Object.getOwnPropertyNames(globalThis)` does not list
+//! the deferred names; `"fetch" in globalThis` is true), in the global
+//! object's prototype chain (one extra ordinary object), and in timer
+//! handles, which are numbers until the `process` group (whose `Timeout`
+//! objects wrap them) is installed.
 
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -34,7 +37,7 @@ use crate::nbexec::{Ctx, Interp};
 
 /// The globals of each deferred group, in [`Group`] order. A test checks the
 /// lists against what the installers define.
-pub const DEFERRED_GLOBALS: [&[&str]; 2] = [
+pub const DEFERRED_GLOBALS: [&[&str]; 5] = [
     &["Crypto", "crypto", "SubtleCrypto", "CryptoKey"],
     &[
         "ReadableStream",
@@ -48,6 +51,10 @@ pub const DEFERRED_GLOBALS: [&[&str]; 2] = [
         "Response",
         "fetch",
     ],
+    // (`Group::Process` defines no globals.)
+    &[],
+    &["DOMException"],
+    &["AbortSignal", "AbortController"],
 ];
 
 /// A deferred group.
@@ -61,9 +68,20 @@ pub enum Group {
     /// The `node:` core modules and the EventEmitter / stdio side of
     /// `process`.
     Process = 2,
+    /// `DOMException` (a class whose prelude costs as much as the rest of the
+    /// eager web globals).
+    Dom = 3,
+    /// `AbortController` / `AbortSignal`.
+    Abort = 4,
 }
 
-const GROUPS: [Group; 3] = [Group::Crypto, Group::Fetch, Group::Process];
+const GROUPS: [Group; 5] = [
+    Group::Crypto,
+    Group::Fetch,
+    Group::Process,
+    Group::Dom,
+    Group::Abort,
+];
 
 /// A global trigger: its group, name and getter (a persistent slot).
 type Trigger = (Group, &'static str, u32);
@@ -72,10 +90,12 @@ type Trigger = (Group, &'static str, u32);
 /// closures).
 #[derive(Clone, Debug, Default)]
 pub struct Deferred {
-    loaded: Rc<[Cell<bool>; 3]>,
+    loaded: Rc<[Cell<bool>; 5]>,
     /// Each global trigger: its group, name and getter (a persistent slot),
     /// so installing a group removes only accessors that are still ours.
     triggers: Rc<RefCell<Vec<Trigger>>>,
+    /// The trigger object (a persistent slot).
+    holder: Rc<Cell<Option<u32>>>,
 }
 
 impl Deferred {
@@ -92,9 +112,6 @@ impl Deferred {
 /// CommonJS loader needs the core modules at once, and passes `false`). The
 /// triggers are host functions and a `Proxy` built from Rust: no JS runs.
 pub fn install(interp: &mut Interp, defer_process: bool) -> Deferred {
-    super::web::install(interp);
-    super::node::install(interp);
-    super::timers::install(interp);
     let deferred = Deferred::default();
     let defer_process = defer_process && cfg!(feature = "module");
     for g in GROUPS {
@@ -102,42 +119,62 @@ pub fn install(interp: &mut Interp, defer_process: bool) -> Deferred {
             Group::Crypto => cfg!(feature = "crypto"),
             Group::Fetch => cfg!(feature = "fetch"),
             Group::Process => defer_process,
+            Group::Dom | Group::Abort => true,
         };
         deferred.loaded[g as usize].set(!on);
     }
     let Some(global) = interp.global_object() else {
         return deferred;
     };
-    for g in [Group::Crypto, Group::Fetch] {
-        if deferred.is_loaded(g) {
-            continue;
-        }
-        for &name in DEFERRED_GLOBALS[g as usize] {
-            let st = deferred.clone();
-            let get = interp.register_fn(name, 0, move |cx, _this, _args| {
-                load_group(cx, &st, g)?;
-                let g = cx.global();
-                cx.get(g, name)
-            });
-            let st = deferred.clone();
-            let set = interp.register_fn(name, 1, move |cx, _this, args| {
-                load_group(cx, &st, g)?;
-                let g = cx.global();
-                let v = args.first().copied().unwrap_or(NanBox::undefined());
-                cx.set_property(g, name, v)?;
-                Ok(NanBox::undefined())
-            });
-            interp
-                .realm_mut()
-                .define_fresh_accessor(global, name, (get, set), false);
-            let slot = interp.persist(get);
-            deferred.triggers.borrow_mut().push((g, name, slot));
-        }
-    }
+    // The trigger object: between the global object and its prototype.
+    let holder = interp.realm_mut().new_object();
+    let proto = interp.realm().object_proto(global);
+    interp.realm_mut().set_object_proto(holder, proto);
+    interp.realm_mut().set_object_proto(global, Some(holder));
+    let slot = interp.persist(NanBox::handle(holder.to_raw()));
+    deferred.holder.set(Some(slot));
+    // The `DOMException` trigger goes in first: the web installer then finds
+    // the name taken and leaves it to the trigger.
+    define_triggers(interp, holder, &deferred, Group::Dom);
+    super::web::install(interp);
+    super::node::install(interp);
+    super::timers::install_without_abort(interp);
+    define_triggers(interp, holder, &deferred, Group::Abort);
+    define_triggers(interp, holder, &deferred, Group::Crypto);
+    define_triggers(interp, holder, &deferred, Group::Fetch);
     if defer_process {
         defer_node_process(interp, &deferred);
     }
     deferred
+}
+
+/// Defines the accessor triggers of `group`'s globals on the trigger object
+/// `holder` (none if the group is not deferred).
+fn define_triggers(interp: &mut Interp, holder: Handle, deferred: &Deferred, group: Group) {
+    if deferred.is_loaded(group) {
+        return;
+    }
+    for &name in DEFERRED_GLOBALS[group as usize] {
+        let st = deferred.clone();
+        let get = interp.register_fn(name, 0, move |cx, _this, _args| {
+            load_group(cx, &st, group)?;
+            let g = cx.global();
+            cx.get(g, name)
+        });
+        let st = deferred.clone();
+        let set = interp.register_fn(name, 1, move |cx, _this, args| {
+            load_group(cx, &st, group)?;
+            let g = cx.global();
+            let v = args.first().copied().unwrap_or(NanBox::undefined());
+            cx.set_property(g, name, v)?;
+            Ok(NanBox::undefined())
+        });
+        interp
+            .realm_mut()
+            .define_fresh_accessor(holder, name, (get, set), false);
+        let slot = interp.persist(get);
+        deferred.triggers.borrow_mut().push((group, name, slot));
+    }
 }
 
 /// Splices a `Proxy` between `process` and its prototype whose `get` / `set`
@@ -203,8 +240,11 @@ pub fn load_group(cx: &mut Ctx<'_>, state: &Deferred, group: Group) -> Result<()
         return Ok(());
     }
     // Remove the group's triggers — those still in place (a script may have
-    // redefined a name by now).
-    let g = cx.global();
+    // redefined a name on the trigger object by now).
+    let g = match state.holder.get() {
+        Some(slot) => cx.persistent(slot),
+        None => cx.global(),
+    };
     let mine: Vec<(&str, u32)> = {
         let mut t = state.triggers.borrow_mut();
         let (mine, rest) = t.drain(..).partition(|(tg, ..)| *tg == group);
@@ -224,6 +264,14 @@ pub fn load_group(cx: &mut Ctx<'_>, state: &Deferred, group: Group) -> Result<()
             cx.delete(g, name);
         }
     }
+    // Their installers construct `DOMException`s (and `fetch` wires
+    // `AbortSignal`s).
+    if matches!(group, Group::Crypto | Group::Fetch) {
+        load_group(cx, state, Group::Dom)?;
+    }
+    if group == Group::Fetch {
+        load_group(cx, state, Group::Abort)?;
+    }
     let interp = cx.interp_mut();
     match group {
         #[cfg(feature = "crypto")]
@@ -234,6 +282,8 @@ pub fn load_group(cx: &mut Ctx<'_>, state: &Deferred, group: Group) -> Result<()
         Group::Process => {
             let _ = super::nodelib::install(interp);
         }
+        Group::Dom => super::support::install_dom_exception(interp),
+        Group::Abort => super::timers::install_abort(interp),
         #[allow(unreachable_patterns)]
         _ => {}
     }

@@ -37,6 +37,9 @@ pub(crate) fn run_prelude(interp: &mut Interp, what: &str, src: &str) -> NanBox 
 const PRELUDE: &str = r#"
 (function () {
   var g = globalThis;
+  // (A global the script defined before a deferred install keeps its own
+  // value: src/host/lazy.rs.)
+  if (Object.prototype.hasOwnProperty.call(g, 'DOMException')) return;
   var CODES = {
     IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4,
     InvalidCharacterError: 5, NoModificationAllowedError: 7, NotFoundError: 8,
@@ -56,11 +59,19 @@ const PRELUDE: &str = r#"
   }
   Object.defineProperty(DOMException.prototype, Symbol.toStringTag,
     { value: 'DOMException', configurable: true });
-  var names = Object.keys(CODES);
-  for (var i = 0; i < names.length; i++) {
-    var constName = names[i].replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase()
-      .replace(/_ERROR$/, '_ERR');
-    Object.defineProperty(DOMException, constName, { value: CODES[names[i]], enumerable: true });
+  var CONSTS = [
+    'INDEX_SIZE_ERR', 1, 'DOMSTRING_SIZE_ERR', 2, 'HIERARCHY_REQUEST_ERR', 3,
+    'WRONG_DOCUMENT_ERR', 4, 'INVALID_CHARACTER_ERR', 5, 'NO_DATA_ALLOWED_ERR', 6,
+    'NO_MODIFICATION_ALLOWED_ERR', 7, 'NOT_FOUND_ERR', 8, 'NOT_SUPPORTED_ERR', 9,
+    'INUSE_ATTRIBUTE_ERR', 10, 'INVALID_STATE_ERR', 11, 'SYNTAX_ERR', 12,
+    'INVALID_MODIFICATION_ERR', 13, 'NAMESPACE_ERR', 14, 'INVALID_ACCESS_ERR', 15,
+    'VALIDATION_ERR', 16, 'TYPE_MISMATCH_ERR', 17, 'SECURITY_ERR', 18,
+    'NETWORK_ERR', 19, 'ABORT_ERR', 20, 'URL_MISMATCH_ERR', 21,
+    'QUOTA_EXCEEDED_ERR', 22, 'TIMEOUT_ERR', 23, 'INVALID_NODE_TYPE_ERR', 24,
+    'DATA_CLONE_ERR', 25
+  ];
+  for (var i = 0; i < CONSTS.length; i += 2) {
+    Object.defineProperty(DOMException, CONSTS[i], { value: CONSTS[i + 1], enumerable: true });
   }
   Object.defineProperty(g, 'DOMException',
     { value: DOMException, writable: true, configurable: true });
@@ -73,16 +84,16 @@ const PRELUDE: &str = r#"
 pub(crate) struct Bridge;
 
 impl Bridge {
-    /// Installs `DOMException` (if absent) and returns the helpers.
+    /// Installs `DOMException` (unless the global object has a property of
+    /// that name — a deferred trigger counts, `super::lazy`) and returns the
+    /// helpers.
     pub(crate) fn install(interp: &mut Interp) -> Bridge {
-        let present = interp.global_object().is_some_and(|g| {
-            interp
-                .realm()
-                .get_property(g, "DOMException")
-                .is_some_and(|v| !v.is_undefined())
+        let present = interp.with_ctx(|cx| {
+            let g = cx.global();
+            cx.has(g, "DOMException")
         });
         if !present {
-            run_prelude(interp, "support", PRELUDE);
+            install_dom_exception(interp);
         }
         Bridge
     }
@@ -118,6 +129,11 @@ impl Bridge {
     pub(crate) fn array_buffer(self, cx: &mut Ctx<'_>, bytes: &[u8]) -> Result<NanBox, NanBox> {
         Ok(cx.new_array_buffer(bytes))
     }
+}
+
+/// Defines the `DOMException` global (unconditionally).
+pub(crate) fn install_dom_exception(interp: &mut Interp) {
+    run_prelude(interp, "support", PRELUDE);
 }
 
 /// Decodes standard or URL-safe base64, padded or not; `None` on bad input

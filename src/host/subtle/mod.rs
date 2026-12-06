@@ -62,8 +62,13 @@ const PRELUDE: &str = r#"
     { value: getRandomValues, writable: true, enumerable: true, configurable: true });
   Object.defineProperty(crypto, 'randomUUID',
     { value: randomUUID, writable: true, enumerable: true, configurable: true });
-  Object.defineProperty(g, 'Crypto', { value: Crypto, writable: true, configurable: true });
-  Object.defineProperty(g, 'crypto', { value: crypto, writable: true, enumerable: true, configurable: true });
+  // (A global the script defined before a deferred install keeps its own
+  // value: src/host/lazy.rs.)
+  var own = Object.prototype.hasOwnProperty;
+  if (!own.call(g, 'Crypto'))
+    Object.defineProperty(g, 'Crypto', { value: Crypto, writable: true, configurable: true });
+  if (!own.call(g, 'crypto'))
+    Object.defineProperty(g, 'crypto', { value: crypto, writable: true, enumerable: true, configurable: true });
   return crypto;
 })
 "#;

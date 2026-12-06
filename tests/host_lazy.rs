@@ -62,7 +62,13 @@ fn deferred_lists_match_the_installers() {
 fn groups_install_on_first_use() {
     let mut i = Interp::new();
     let d = lazy::install(&mut i, true);
-    for g in [Group::Crypto, Group::Fetch, Group::Process] {
+    for g in [
+        Group::Crypto,
+        Group::Fetch,
+        Group::Process,
+        Group::Dom,
+        Group::Abort,
+    ] {
         assert!(!d.is_loaded(g), "{g:?} installed eagerly");
     }
     // Eager surface and `process`'s own properties do not install anything.
@@ -85,7 +91,8 @@ fn groups_install_on_first_use() {
         ),
         "function,function,function"
     );
-    assert!(d.is_loaded(Group::Fetch) && !d.is_loaded(Group::Crypto));
+    // (`fetch`'s installer needs `DOMException`.)
+    assert!(d.is_loaded(Group::Fetch) && d.is_loaded(Group::Dom) && !d.is_loaded(Group::Crypto));
     assert_eq!(
         eval(&mut i, "new Response('hi').status + ',' + typeof fetch"),
         "200,function"
@@ -126,6 +133,41 @@ fn process_assignment_and_in_install_the_node_half() {
     let mut i = Interp::new();
     let d = lazy::install(&mut i, false);
     assert!(d.is_loaded(Group::Process));
+}
+
+/// Declarations and strict assignments of deferred names behave as for any
+/// global: a `var` makes an own binding without installing anything.
+#[test]
+fn declarations_and_strict_assignment() {
+    let mut i = Interp::new();
+    let d = lazy::install(&mut i, true);
+    assert_eq!(eval(&mut i, "var Headers = 3; Headers"), "3");
+    assert!(!d.is_loaded(Group::Fetch));
+    assert_eq!(
+        eval(
+            &mut i,
+            "'use strict'; crypto = 7; [crypto, typeof CryptoKey].join()"
+        ),
+        "7,function"
+    );
+    assert!(d.is_loaded(Group::Crypto));
+    assert_eq!(eval(&mut i, "typeof fetch + ',' + Headers"), "function,3");
+}
+
+/// `DOMException` installs on first use, also from an aborted signal.
+#[test]
+fn dom_exception_on_first_use() {
+    let mut i = Interp::new();
+    let d = lazy::install(&mut i, true);
+    assert_eq!(
+        eval(
+            &mut i,
+            "var c = new AbortController(); c.abort(); [c.signal.reason instanceof DOMException,\
+             c.signal.reason.name, DOMException.ABORT_ERR, DOMException.URL_MISMATCH_ERR].join()"
+        ),
+        "true,AbortError,20,21"
+    );
+    assert!(d.is_loaded(Group::Dom) && d.is_loaded(Group::Abort) && !d.is_loaded(Group::Fetch));
 }
 
 /// A global the script redefined before its group installed stays its own.

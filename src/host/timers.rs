@@ -71,9 +71,26 @@ pub use imp::{
 /// `process` object is extended, not replaced.
 pub fn install(interp: &mut Interp) {
     #[cfg(feature = "std")]
-    imp::install(interp);
+    {
+        imp::install(interp);
+        imp::install_abort(interp);
+    }
     #[cfg(not(feature = "std"))]
     let _ = interp;
+}
+
+/// [`install`] without `AbortController` / `AbortSignal` (which
+/// [`install_abort`] adds): the CLI installs those on first use
+/// (`super::lazy`).
+#[cfg(feature = "std")]
+pub(crate) fn install_without_abort(interp: &mut Interp) {
+    imp::install(interp);
+}
+
+/// Defines the `AbortController` / `AbortSignal` globals.
+#[cfg(feature = "std")]
+pub(crate) fn install_abort(interp: &mut Interp) {
+    imp::install_abort(interp);
 }
 
 /// Runs the host event loop until nothing ref'd is left: nextTick jobs and
@@ -641,8 +658,8 @@ mod imp {
         with_store(|s| s.alive() || !s.ticks.is_empty())
     }
 
-    /// The `AbortController` / `AbortSignal` classes and the `process.nextTick`
-    /// wiring, expressed in JS over the host primitives installed below.
+    /// The `process.nextTick` wiring, in JS over the host primitives
+    /// installed below.
     const PRELUDE: &str = r#"
 (function () {
   var g = globalThis;
@@ -661,6 +678,14 @@ mod imp {
   Object.defineProperty(proc, Symbol.for('kataan.loopHooks'), {
     value: g.__kataan_loop_hooks, configurable: true
   });
+  try { delete g.__kataan_next_tick; delete g.__kataan_run_ticks; delete g.__kataan_loop_hooks; } catch (e) {}
+})();
+"#;
+
+    /// The `AbortController` / `AbortSignal` classes.
+    const ABORT_PRELUDE: &str = r#"
+(function () {
+  var g = globalThis;
 
   function makeError(msg, name) {
     if (typeof g.DOMException === 'function') return new g.DOMException(msg, name);
@@ -719,11 +744,23 @@ mod imp {
     abort(reason) { this.signal._signalAbort(reason); }
   }
 
-  g.AbortSignal = AbortSignal;
-  g.AbortController = AbortController;
-  try { delete g.__kataan_next_tick; delete g.__kataan_run_ticks; delete g.__kataan_loop_hooks; } catch (e) {}
+  // (A global the script defined before a deferred install keeps its own
+  // value: src/host/lazy.rs.)
+  var own = Object.prototype.hasOwnProperty;
+  if (!own.call(g, 'AbortSignal')) g.AbortSignal = AbortSignal;
+  if (!own.call(g, 'AbortController')) g.AbortController = AbortController;
 })();
 "#;
+
+    pub(super) fn install_abort(interp: &mut Interp) {
+        let boxed = Box::new(
+            Parser::parse_program(ABORT_PRELUDE).expect("kataan abort prelude must parse"),
+        );
+        let leaked = Box::leak(boxed);
+        interp
+            .run(leaked)
+            .expect("kataan abort prelude must evaluate");
+    }
 
     pub(super) fn install(interp: &mut Interp) {
         // Fresh store per install: persistent-handle indices are only valid for
@@ -775,7 +812,7 @@ mod imp {
             Ok(NanBox::undefined())
         });
 
-        // Wire process.nextTick + install AbortController/AbortSignal in JS. The
+        // Wire process.nextTick in JS. The
         // parsed program is leaked to `'static` (the interpreter stores `&'a`
         // references into the class/function AST it defines) — a one-time cost,
         // like the engine's own `eval`/`Function` program cache.

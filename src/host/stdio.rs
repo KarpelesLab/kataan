@@ -14,6 +14,8 @@
 //!   streams while the program runs, yet a tight `console.log` loop costs one
 //!   `write(2)` per batch rather than per line. A buffer past 1 MiB is
 //!   written by the writer itself (backpressure, as a blocking pipe would).
+//!   The flusher starts with the first write, so a program that prints
+//!   nothing never pays for the thread.
 //!
 //! Stderr is written through immediately, after first flushing what is
 //! buffered for stdout, so the two interleave in program order.
@@ -27,7 +29,7 @@ mod imp {
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicBool, Ordering};
     use std::io::{IsTerminal, Write};
-    use std::sync::{Condvar, Mutex, MutexGuard};
+    use std::sync::{Condvar, Mutex, MutexGuard, Once};
     use std::time::Duration;
 
     /// Past this many buffered bytes the writer flushes synchronously.
@@ -43,6 +45,8 @@ mod imp {
     static READY: Condvar = Condvar::new();
     /// Serialises the actual writes, so batches reach the fd in order.
     static IO: Mutex<()> = Mutex::new(());
+    /// Starts the flusher thread (on the first buffered write).
+    static FLUSHER: Once = Once::new();
 
     fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
         m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -55,11 +59,6 @@ mod imp {
         }
         let tty = std::io::stdout().is_terminal();
         TTY.store(tty, Ordering::Release);
-        if !tty {
-            let _ = std::thread::Builder::new()
-                .name("kataan-stdout".into())
-                .spawn(flusher);
-        }
     }
 
     /// Whether [`enable_streaming`] was called.
@@ -101,6 +100,11 @@ mod imp {
             let _ = out.flush();
             return;
         }
+        FLUSHER.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("kataan-stdout".into())
+                .spawn(flusher);
+        });
         let mut b = lock(&BUF);
         let was_empty = b.is_empty();
         b.extend_from_slice(bytes);
