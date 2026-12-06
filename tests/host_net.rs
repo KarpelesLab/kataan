@@ -300,7 +300,7 @@ mod dns_responder {
     }
 
     /// Starts the responder; returns its port.
-    pub fn start() -> u16 {
+    pub(crate) fn start() -> u16 {
         loop {
             let tcp = TcpListener::bind("127.0.0.1:0").expect("bind tcp");
             let port = tcp.local_addr().expect("addr").port();

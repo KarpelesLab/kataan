@@ -131,6 +131,10 @@ pub(super) struct Record {
 /// A failed query, by c-ares' (Node's) error code.
 pub(super) type QueryError = &'static str;
 
+/// A parsed reply: its answers and whether it was truncated, or the error
+/// its response code means.
+pub(super) type Reply = Result<(Vec<Record>, bool), QueryError>;
+
 /// `name` as a query name, or `EBADNAME`.
 fn encode_name(name: &str, out: &mut Vec<u8>) -> Result<(), QueryError> {
     let trimmed = name.strip_suffix('.').unwrap_or(name);
@@ -323,12 +327,7 @@ impl Msg<'_> {
 /// Parses the reply `b` to query `id` for (`name`, `qtype`): the answer
 /// records, or the error its response code means. `None`: not a reply to
 /// this query (ignored).
-pub(super) fn parse_reply(
-    b: &[u8],
-    id: u16,
-    name: &str,
-    qtype: u16,
-) -> Option<Result<(Vec<Record>, bool), QueryError>> {
+pub(super) fn parse_reply(b: &[u8], id: u16, name: &str, qtype: u16) -> Option<Reply> {
     let m = Msg { b };
     if m.u16(0)? != id {
         return None;
@@ -397,7 +396,7 @@ fn ask_udp(
     name: &str,
     qtype: u16,
     timeout: Duration,
-) -> io::Result<Option<Result<(Vec<Record>, bool), QueryError>>> {
+) -> io::Result<Option<Reply>> {
     let bind: SocketAddr = if server.is_ipv4() {
         (Ipv4Addr::UNSPECIFIED, 0).into()
     } else {
@@ -442,7 +441,7 @@ fn ask_tcp(
     name: &str,
     qtype: u16,
     timeout: Duration,
-) -> io::Result<Option<Result<(Vec<Record>, bool), QueryError>>> {
+) -> io::Result<Option<Reply>> {
     let mut s = TcpStream::connect_timeout(&server, timeout)?;
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(timeout))?;

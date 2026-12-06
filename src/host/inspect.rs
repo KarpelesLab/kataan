@@ -11,7 +11,7 @@
 //! (an object's internal-slot kind, a proxy's target, a promise's state, a
 //! wrapper's primitive, a live Map / Set iterator's remaining items).
 //!
-//! [`format_log`] has a native fast path for the common `console.log` of
+//! `format_log` has a native fast path for the common `console.log` of
 //! strings, numbers, booleans, `undefined` and `null`, which never loads
 //! the prelude.
 
