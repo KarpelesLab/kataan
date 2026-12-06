@@ -244,6 +244,63 @@ impl Sites {
     }
 }
 
+impl Sites {
+    /// The pc in `ops` (the body's bytecode) of the property op whose inline
+    /// cache is at address `cache`, if it is one of these (a stack trace
+    /// maps a property helper's throw to its op).
+    pub(crate) fn cache_site_pc(&self, ops: &[Op], cache: usize) -> Option<usize> {
+        let start = self.caches.as_ptr() as usize;
+        let size = core::mem::size_of::<core::cell::UnsafeCell<crate::ic::PropertyCache>>();
+        let off = cache.checked_sub(start)?;
+        let i = off / size;
+        if i >= self.caches.len() || !off.is_multiple_of(size) {
+            return None;
+        }
+        ops.iter()
+            .enumerate()
+            .filter(|(_, op)| cache_op(op))
+            .nth(i)
+            .map(|(pc, _)| pc)
+    }
+
+    /// The pcs in `ops` (the body's bytecode) of the call sites — calls,
+    /// constructions, a method load's getter call — whose native call
+    /// sequence has entered function `func` (a stack trace places a caller
+    /// that entered it with no record of its own there).
+    pub(crate) fn call_pcs_to(&self, ops: &[Op], func: u32) -> Vec<usize> {
+        let enters = |c: &core::cell::UnsafeCell<super::CallSite>| {
+            // SAFETY: a read of the site's cached callees while the body is
+            // suspended in a call (single-threaded: nothing writes it now).
+            #[allow(unsafe_code)]
+            let c = unsafe { &*c.get() };
+            c.targets
+                .iter()
+                .any(|t| t.key != super::CallSite::EMPTY && (t.key & 0xffff_ffff) as u32 == func)
+        };
+        let calls = ops.iter().enumerate().filter(|(_, op)| {
+            matches!(
+                op,
+                Op::CallValue { .. } | Op::CallWithMethod { .. } | Op::Construct { .. }
+            )
+        });
+        let getters = ops
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| matches!(op, Op::GetMethod { .. }));
+        calls
+            .zip(self.calls.iter())
+            .filter(|(_, c)| enters(c))
+            .map(|((pc, _), _)| pc)
+            .chain(
+                getters
+                    .zip(self.methods.iter())
+                    .filter(|(_, (_, c))| enters(c))
+                    .map(|((pc, _), _)| pc),
+            )
+            .collect()
+    }
+}
+
 /// Whether `op` reads or writes a global binding through a [`Sites`] pair.
 fn global_op(op: &Op) -> bool {
     matches!(op, Op::LoadGlobal { .. } | Op::StoreGlobal { .. })

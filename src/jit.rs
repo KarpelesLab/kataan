@@ -6112,7 +6112,11 @@ impl JitProto {
     #[must_use]
     pub(crate) fn call_pcs_to(&self, func: u32) -> Vec<usize> {
         let Some(s) = self.sites.as_ref() else {
-            return Vec::new();
+            // (The aarch64 baseline body keeps its sites apart.)
+            return match (&self.a64, self.bytecode.as_deref()) {
+                (Some(a), Some(ops)) => a.call_pcs_to(ops, func),
+                _ => Vec::new(),
+            };
         };
         s.call_pcs
             .iter()
@@ -6137,7 +6141,13 @@ impl JitProto {
     /// (a stack trace maps a property helper's throw to its op).
     #[must_use]
     pub(crate) fn cache_site_pc(&self, cache: usize) -> Option<usize> {
-        let s = self.sites.as_ref()?;
+        let Some(s) = self.sites.as_ref() else {
+            // (The aarch64 baseline body keeps its sites apart.)
+            return self
+                .a64
+                .as_ref()
+                .and_then(|a| a.cache_site_pc(self.bytecode.as_deref()?, cache));
+        };
         let start = s.caches.as_ptr() as usize;
         let size = core::mem::size_of::<core::cell::UnsafeCell<crate::ic::PropertyCache>>();
         let i = cache.checked_sub(start)? / size;
