@@ -421,7 +421,7 @@ fn spawn_async(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
             let call_args = match *ev {
                 ChildEvent::Data(fd, bytes) => {
                     let kind = cx.string("data");
-                    let buf = make_buffer(cx, &bytes)?;
+                    let buf = make_buffer(cx, bytes)?;
                     alloc::vec![kind, NanBox::number(f64::from(fd)), buf]
                 }
                 ChildEvent::End(fd) => {

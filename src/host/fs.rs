@@ -491,7 +491,7 @@ fn out_to_js(cx: &mut Ctx<'_>, out: Out) -> Result<NanBox, NanBox> {
         Out::Bool(b) => Ok(NanBox::boolean(b)),
         Out::Num(n) => Ok(NanBox::number(n)),
         Out::Str(s) => Ok(cx.string(&s)),
-        Out::Bytes(b) => make_buffer(cx, &b),
+        Out::Bytes(b) => make_buffer(cx, b),
         Out::Stat(s, bigint) => Ok(s.to_js(cx, bigint)),
         Out::Names(v) => {
             let vals = v.iter().map(|n| cx.string(n)).collect();
@@ -1738,7 +1738,7 @@ fn p_exit(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 fn p_stdin(cx: &mut Ctx<'_>, _args: &[NanBox]) -> Result<NanBox, NanBox> {
     let mut v = Vec::new();
     match io::stdin().read_to_end(&mut v) {
-        Ok(_) => make_buffer(cx, &v),
+        Ok(_) => make_buffer(cx, v),
         Err(e) => Err(sys_error(cx, &e, "read", None, None)),
     }
 }
@@ -1852,9 +1852,9 @@ fn p_spawn(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         None => NanBox::null(),
     };
     cx.set(res, "signal", sig);
-    let so = make_buffer(cx, &out.stdout)?;
+    let so = make_buffer(cx, out.stdout)?;
     cx.set(res, "stdout", so);
-    let se = make_buffer(cx, &out.stderr)?;
+    let se = make_buffer(cx, out.stderr)?;
     cx.set(res, "stderr", se);
     Ok(res)
 }

@@ -308,19 +308,12 @@ fn attach_overrides(cx: &mut Ctx<'_>, buf: NanBox) -> Result<(), NanBox> {
 }
 
 /// Build a `Buffer` (a `Uint8Array` whose `[[Prototype]]` is `Buffer.prototype`)
-/// that owns a fresh copy of `bytes`.
-pub(crate) fn make_buffer(cx: &mut Ctx<'_>, bytes: &[u8]) -> Result<NanBox, NanBox> {
-    let nums: Vec<NanBox> = bytes
-        .iter()
-        .map(|&b| NanBox::number(f64::from(b)))
-        .collect();
-    let inner = cx.new_array(nums);
-    let (construct, u8, bctor) = buffer_ctors(cx)?;
-    let arglist = cx.new_array(vec![inner]);
-    let u = cx.undefined();
-    let buf = cx.call(construct, u, &[u8, arglist, bctor])?;
-    attach_overrides(cx, buf)?;
-    Ok(buf)
+/// over a fresh `ArrayBuffer` whose store is `bytes` itself (moved, not
+/// copied).
+pub(crate) fn make_buffer(cx: &mut Ctx<'_>, bytes: Vec<u8>) -> Result<NanBox, NanBox> {
+    let len = bytes.len();
+    let ab = cx.new_array_buffer(bytes);
+    make_buffer_view(cx, ab, 0, len)
 }
 
 /// Build a `Buffer` *view* sharing an existing `ArrayBuffer`'s memory
@@ -343,8 +336,13 @@ fn make_buffer_view(
     Ok(buf)
 }
 
-/// Read every byte of a `Buffer`/`Uint8Array`/array-like `this` value.
+/// Read every byte of a `Buffer`/`Uint8Array`/array-like `this` value: a
+/// `BufferSource`'s viewed bytes straight from its store, an array-like
+/// element by element.
 pub(crate) fn read_bytes(cx: &mut Ctx<'_>, v: NanBox) -> Vec<u8> {
+    if let Some(b) = cx.copy_bytes(v) {
+        return b;
+    }
     let len = cx
         .get(v, "length")
         .ok()
@@ -365,9 +363,36 @@ fn get_num(cx: &mut Ctx<'_>, obj: NanBox, key: &str) -> Result<f64, NanBox> {
     cx.to_number(v)
 }
 
-/// Write `byte` at index `i` of the typed-array `buf` (routes through `[[Set]]`).
-fn write_byte(cx: &mut Ctx<'_>, buf: NanBox, i: usize, byte: u8) {
-    let _ = cx.set_property(buf, &i.to_string(), NanBox::number(f64::from(byte)));
+/// Write `src` into `buf` from byte `at`, as far as `buf` reaches; returns
+/// how many bytes were written. A `BufferSource` is written in place; any
+/// other object element by element through `[[Set]]`.
+fn write_bytes_at(cx: &mut Ctx<'_>, buf: NanBox, at: usize, src: &[u8]) -> usize {
+    if let Some(n) = cx.with_bytes_mut(buf, |dst| {
+        let n = src.len().min(dst.len().saturating_sub(at));
+        if n > 0 {
+            dst[at..at + n].copy_from_slice(&src[..n]);
+        }
+        n
+    }) {
+        return n;
+    }
+    for (k, &b) in src.iter().enumerate() {
+        let _ = cx.set_property(buf, &(at + k).to_string(), NanBox::number(f64::from(b)));
+    }
+    src.len()
+}
+
+/// The byte at `i` of `buf` — `None` past its end — read from the store of a
+/// `BufferSource`, or through `[[Get]]` for anything else.
+fn byte_at(cx: &mut Ctx<'_>, buf: NanBox, i: usize) -> Result<Option<u8>, NanBox> {
+    if let Some(b) = cx.with_bytes(buf, |b| b.get(i).copied()) {
+        return Ok(b);
+    }
+    let v = cx.get(buf, &i.to_string())?;
+    if v.is_undefined() {
+        return Ok(None);
+    }
+    Ok(Some(cx.to_number(v)? as u8))
 }
 
 /// Whether `v` looks like an `ArrayBuffer` (has `byteLength`, no `length`).
@@ -382,7 +407,7 @@ fn install_buffer(interp: &mut Interp) {
         let a0 = arg(args, 0);
         if a0.is_number() {
             let n = cx.to_number(a0)? as usize;
-            return make_buffer(cx, &vec![0u8; n]);
+            return make_buffer(cx, vec![0u8; n]);
         }
         buffer_from(cx, args)
     });
@@ -425,17 +450,17 @@ fn install_buffer(interp: &mut Interp) {
                 }
             }
         }
-        make_buffer(cx, &bytes)
+        make_buffer(cx, bytes)
     });
     set_fn(interp, bctor, "allocUnsafe", 1, |cx, _t, args| {
         // We cannot expose uninitialized memory safely, so this zero-fills like
         // `alloc` (a deliberate divergence — the bytes are defined, not garbage).
         let n = num_arg(cx, args, 0, 0.0).max(0.0) as usize;
-        make_buffer(cx, &vec![0u8; n])
+        make_buffer(cx, vec![0u8; n])
     });
     set_fn(interp, bctor, "allocUnsafeSlow", 1, |cx, _t, args| {
         let n = num_arg(cx, args, 0, 0.0).max(0.0) as usize;
-        make_buffer(cx, &vec![0u8; n])
+        make_buffer(cx, vec![0u8; n])
     });
     set_fn(interp, bctor, "concat", 2, |cx, _t, args| {
         let list = arg(args, 0);
@@ -443,14 +468,16 @@ fn install_buffer(interp: &mut Interp) {
         let mut all: Vec<u8> = Vec::new();
         for i in 0..n {
             let item = cx.array_get(list, i);
-            all.extend_from_slice(&read_bytes(cx, item));
+            if cx.with_bytes(item, |b| all.extend_from_slice(b)).is_none() {
+                all.extend_from_slice(&read_bytes(cx, item));
+            }
         }
         // Optional totalLength: truncate or zero-pad.
         if let Some(total) = args.get(1).copied().filter(|v| !v.is_undefined()) {
             let t = cx.to_number(total)?.max(0.0) as usize;
             all.resize(t, 0);
         }
-        make_buffer(cx, &all)
+        make_buffer(cx, all)
     });
     set_fn(interp, bctor, "isBuffer", 1, |cx, _t, args| {
         let v = arg(args, 0);
@@ -466,7 +493,10 @@ fn install_buffer(interp: &mut Interp) {
         let v = arg(args, 0);
         if cx.is_object(v) {
             // A Buffer / typed array / array-like: its element count.
-            let len = read_bytes(cx, v).len();
+            let len = match cx.byte_length(v) {
+                Some(n) => n,
+                None => read_bytes(cx, v).len(),
+            };
             return Ok(NanBox::number(len as f64));
         }
         let enc = enc_arg(cx, arg(args, 1))?;
@@ -503,7 +533,7 @@ fn buffer_from(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         "string" => {
             let enc = enc_arg(cx, arg(args, 1))?;
             let bytes = decode_string(&cx.to_string(a0)?, enc);
-            make_buffer(cx, &bytes)
+            make_buffer(cx, bytes)
         }
         _ if is_array_buffer(cx, a0) => {
             // Share the backing store (Node semantics for `Buffer.from(arrayBuffer)`).
@@ -518,7 +548,7 @@ fn buffer_from(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         _ if cx.is_object(a0) => {
             // Array / typed array / Buffer / array-like: copy the bytes.
             let bytes = read_bytes(cx, a0);
-            make_buffer(cx, &bytes)
+            make_buffer(cx, bytes)
         }
         _ => Err(cx.type_error(
             "The first argument must be of type string, Buffer, ArrayBuffer, Array, or Array-like",
@@ -543,16 +573,27 @@ fn norm_index(cx: &mut Ctx<'_>, args: &[NanBox], i: usize, len: usize, default: 
 
 fn install_buffer_proto(interp: &mut Interp, proto: Handle) {
     set_fn(interp, proto, "toString", 3, |cx, this, args| {
-        let bytes = read_bytes(cx, this);
         let enc = enc_arg(cx, arg(args, 0))?;
-        let start = norm_index(cx, args, 1, bytes.len(), 0);
-        let end = norm_index(cx, args, 2, bytes.len(), bytes.len());
-        let slice = if start < end && end <= bytes.len() {
-            &bytes[start..end]
-        } else {
-            &[][..]
+        let len = match cx.byte_length(this) {
+            Some(n) => n,
+            None => read_bytes(cx, this).len(),
         };
-        Ok(cx.string(&encode_bytes(slice, enc)))
+        let start = norm_index(cx, args, 1, len, 0);
+        let end = norm_index(cx, args, 2, len, len);
+        let pick = |bytes: &[u8]| {
+            let slice = if start < end && end <= bytes.len() {
+                &bytes[start..end]
+            } else {
+                &[][..]
+            };
+            encode_bytes(slice, enc)
+        };
+        // Encoded straight from the store (the arguments are coerced first).
+        let text = match cx.with_bytes(this, pick) {
+            Some(t) => t,
+            None => pick(&read_bytes(cx, this)),
+        };
+        Ok(cx.string(&text))
     });
     set_fn(interp, proto, "toJSON", 0, |cx, this, _args| {
         let bytes = read_bytes(cx, this);
@@ -580,9 +621,13 @@ fn install_buffer_proto(interp: &mut Interp, proto: Handle) {
         });
     }
     set_fn(interp, proto, "equals", 1, |cx, this, args| {
-        let a = read_bytes(cx, this);
-        let b = read_bytes(cx, arg(args, 0));
-        Ok(NanBox::boolean(a == b))
+        let other = arg(args, 0);
+        let b = read_bytes(cx, other);
+        let same = match cx.with_bytes(this, |a| a == b.as_slice()) {
+            Some(same) => same,
+            None => read_bytes(cx, this) == b,
+        };
+        Ok(NanBox::boolean(same))
     });
     set_fn(interp, proto, "write", 4, |cx, this, args| {
         let s = str_arg(cx, args, 0)?;
@@ -597,9 +642,7 @@ fn install_buffer_proto(interp: &mut Interp, proto: Handle) {
         let max = num_arg(cx, args, 2, (len.saturating_sub(offset)) as f64).max(0.0) as usize;
         let bytes = decode_string(&s, enc);
         let n = bytes.len().min(max).min(len.saturating_sub(offset));
-        for (k, &b) in bytes.iter().take(n).enumerate() {
-            write_byte(cx, this, offset + k, b);
-        }
+        let n = write_bytes_at(cx, this, offset, &bytes[..n]);
         Ok(NanBox::number(n as f64))
     });
     set_fn(interp, proto, "fill", 3, |cx, this, args| {
@@ -613,10 +656,12 @@ fn install_buffer_proto(interp: &mut Interp, proto: Handle) {
         };
         let start = norm_index(cx, args, 1, len, 0);
         let end = norm_index(cx, args, 2, len, len);
-        if !bytes.is_empty() {
-            for i in start..end.min(len) {
-                write_byte(cx, this, i, bytes[(i - start) % bytes.len()]);
-            }
+        let end = end.min(len);
+        if !bytes.is_empty() && start < end {
+            let run: Vec<u8> = (start..end)
+                .map(|i| bytes[(i - start) % bytes.len()])
+                .collect();
+            write_bytes_at(cx, this, start, &run);
         }
         Ok(this)
     });
@@ -628,37 +673,38 @@ fn install_buffer_proto(interp: &mut Interp, proto: Handle) {
         let src_start = num_arg(cx, args, 2, 0.0).max(0.0) as usize;
         let src_end = num_arg(cx, args, 3, src.len() as f64).max(0.0) as usize;
         let src_end = src_end.min(src.len());
-        let mut n = 0usize;
-        let mut i = src_start;
-        while i < src_end && target_start + n < target_len {
-            write_byte(cx, target, target_start + n, src[i]);
-            i += 1;
-            n += 1;
-        }
+        let n = src_end
+            .saturating_sub(src_start)
+            .min(target_len.saturating_sub(target_start));
+        let n = if n == 0 {
+            0
+        } else {
+            write_bytes_at(cx, target, target_start, &src[src_start..src_start + n])
+        };
         Ok(NanBox::number(n as f64))
     });
 
     // A representative set of fixed-width numeric accessors.
     set_fn(interp, proto, "readUInt8", 1, |cx, this, args| {
         let off = num_arg(cx, args, 0, 0.0) as usize;
-        let b = cx.get(this, &off.to_string())?;
-        Ok(NanBox::number(cx.to_number(b).unwrap_or(0.0)))
+        let b = byte_at(cx, this, off)?;
+        Ok(NanBox::number(b.map_or(f64::NAN, f64::from)))
     });
     set_fn(interp, proto, "readInt8", 1, |cx, this, args| {
         let off = num_arg(cx, args, 0, 0.0) as usize;
-        let b = get_num(cx, this, &off.to_string())? as u8;
+        let b = byte_at(cx, this, off)?.unwrap_or(0);
         Ok(NanBox::number(f64::from(b as i8)))
     });
     set_fn(interp, proto, "writeUInt8", 2, |cx, this, args| {
         let val = cx.to_number(arg(args, 0))? as u8;
         let off = num_arg(cx, args, 1, 0.0) as usize;
-        write_byte(cx, this, off, val);
+        write_bytes_at(cx, this, off, &[val]);
         Ok(NanBox::number((off + 1) as f64))
     });
     set_fn(interp, proto, "writeInt8", 2, |cx, this, args| {
         let val = cx.to_number(arg(args, 0))? as i32 as u8;
         let off = num_arg(cx, args, 1, 0.0) as usize;
-        write_byte(cx, this, off, val);
+        write_bytes_at(cx, this, off, &[val]);
         Ok(NanBox::number((off + 1) as f64))
     });
     // 16-bit.
@@ -699,7 +745,7 @@ fn read_uint(
     let off = num_arg(cx, args, 0, 0.0) as usize;
     let mut val: u64 = 0;
     for k in 0..width {
-        let b = get_num(cx, this, &(off + k).to_string())? as u64 & 0xff;
+        let b = u64::from(byte_at(cx, this, off + k)?.unwrap_or(0));
         let shift = if le { k } else { width - 1 - k } * 8;
         val |= b << shift;
     }
@@ -715,10 +761,13 @@ fn write_uint(
 ) -> Result<NanBox, NanBox> {
     let val = cx.to_number(arg(args, 0))? as u64;
     let off = num_arg(cx, args, 1, 0.0) as usize;
-    for k in 0..width {
-        let shift = if le { k } else { width - 1 - k } * 8;
-        write_byte(cx, this, off + k, ((val >> shift) & 0xff) as u8);
-    }
+    let bytes: Vec<u8> = (0..width)
+        .map(|k| {
+            let shift = if le { k } else { width - 1 - k } * 8;
+            ((val >> shift) & 0xff) as u8
+        })
+        .collect();
+    write_bytes_at(cx, this, off, &bytes);
     Ok(NanBox::number((off + width) as f64))
 }
 

@@ -29,7 +29,7 @@ use crate::nbexec::{Ctx, Interp};
 
 /// Install the §4.3 web-platform globals into `interp`.
 pub fn install(interp: &mut Interp) {
-    // `DOMException` (and the host byte bridge, unused here).
+    // `DOMException`.
     let _ = super::support::Bridge::install(interp);
     install_encoding(interp);
     install_base64(interp);
@@ -135,31 +135,31 @@ fn install_encoding(interp: &mut Interp) {
             } else {
                 cx.to_string(arg(args, 0))?
             };
-            Ok(bytes_to_u8array(cx, s.as_bytes()))
+            Ok(cx.new_uint8_array(s.into_bytes()))
         });
         add_method(interp, proto, "encodeInto", 2, |cx, _this, args| {
             let src = cx.to_string(arg(args, 0))?;
             let dest = arg(args, 1);
-            let cap = cx
-                .get(dest, "length")
-                .ok()
-                .and_then(|l| cx.to_number(l).ok())
-                .unwrap_or(0.0) as usize;
-            let mut written = 0usize;
-            let mut read = 0usize; // UTF-16 code units consumed
-            for ch in src.chars() {
-                let mut buf = [0u8; 4];
-                let bytes = ch.encode_utf8(&mut buf).as_bytes();
-                if written + bytes.len() > cap {
-                    break;
+            // Encoded straight into the destination's bytes.
+            let counts = cx.with_bytes_mut(dest, |out| {
+                let mut written = 0usize;
+                let mut read = 0usize; // UTF-16 code units consumed
+                for ch in src.chars() {
+                    let n = ch.len_utf8();
+                    if written + n > out.len() {
+                        break;
+                    }
+                    ch.encode_utf8(&mut out[written..written + n]);
+                    written += n;
+                    read += ch.len_utf16();
                 }
-                for &b in bytes {
-                    let _ =
-                        cx.set_property(dest, &written.to_string(), NanBox::number(f64::from(b)));
-                    written += 1;
-                }
-                read += ch.len_utf16();
-            }
+                (read, written)
+            });
+            let Some((read, written)) = counts else {
+                return Err(
+                    cx.type_error("The \"dest\" argument must be an instance of Uint8Array.")
+                );
+            };
             let out = cx.new_object();
             let r = NanBox::number(read as f64);
             let w = NanBox::number(written as f64);
@@ -290,58 +290,22 @@ fn decode_bytes(
     }
 }
 
-/// Build a `Uint8Array` holding `bytes` (via the JS `Uint8Array` constructor).
-fn bytes_to_u8array(cx: &mut Ctx, bytes: &[u8]) -> NanBox {
-    let ctor = global_get(cx, "Uint8Array");
-    let nums: Vec<NanBox> = bytes
-        .iter()
-        .map(|&b| NanBox::number(f64::from(b)))
-        .collect();
-    let arr = cx.new_array(nums);
-    cx.construct(ctor, &[arr]).unwrap_or(arr)
-}
-
-/// Read the raw bytes of any BufferSource (ArrayBuffer / typed array / DataView)
-/// by normalizing to a `Uint8Array` and reading each element.
+/// Read the raw bytes of any BufferSource (ArrayBuffer / typed array /
+/// DataView — the viewed window), straight from its store. Anything else is
+/// converted with the `Uint8Array` constructor first (an array-like of
+/// numbers); `null`/`undefined` read as no bytes.
 fn read_bytes(cx: &mut Ctx, v: NanBox) -> Vec<u8> {
     if is_nullish(v) {
         return Vec::new();
     }
-    let u8ctor = global_get(cx, "Uint8Array");
-    let view = if cx.has(v, "buffer") {
-        // A typed-array view or DataView: wrap its viewed region.
-        let buffer = cx.get(v, "buffer").unwrap_or_else(|_| NanBox::undefined());
-        let off = cx
-            .get(v, "byteOffset")
-            .ok()
-            .and_then(|x| cx.to_number(x).ok())
-            .unwrap_or(0.0);
-        let len = cx
-            .get(v, "byteLength")
-            .ok()
-            .and_then(|x| cx.to_number(x).ok())
-            .unwrap_or(0.0);
-        cx.construct(u8ctor, &[buffer, NanBox::number(off), NanBox::number(len)])
-            .unwrap_or(v)
-    } else {
-        // Assume an ArrayBuffer.
-        cx.construct(u8ctor, &[v]).unwrap_or(v)
-    };
-    let n = cx
-        .get(view, "length")
-        .ok()
-        .and_then(|l| cx.to_number(l).ok())
-        .unwrap_or(0.0) as usize;
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let b = cx
-            .get(view, &i.to_string())
-            .ok()
-            .and_then(|e| cx.to_number(e).ok())
-            .unwrap_or(0.0);
-        out.push(b as u8);
+    if let Some(b) = cx.copy_bytes(v) {
+        return b;
     }
-    out
+    let u8ctor = global_get(cx, "Uint8Array");
+    cx.construct(u8ctor, &[v])
+        .ok()
+        .and_then(|u| cx.copy_bytes(u))
+        .unwrap_or_default()
 }
 
 // ===========================================================================

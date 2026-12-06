@@ -124,9 +124,9 @@ pub fn install(interp: &mut Interp) {
 pub fn install_with_streams(interp: &mut Interp, streams: NanBox) {
     let streams = interp.with_ctx(|cx| cx.persist(streams));
     INFLIGHT.with(|m| *m.borrow_mut() = (0, HashMap::new()));
-    let bridge = Bridge::install(interp);
+    Bridge::install(interp);
     let prims = [
-        interp.register_fn("start", 8, move |cx, _this, args| start(cx, bridge, args)),
+        interp.register_fn("start", 8, |cx, _this, args| start(cx, args)),
         interp.register_fn("abort", 1, |cx, _this, args| {
             let id = cx.to_number(arg(args, 0))?;
             let t = INFLIGHT.with(|m| m.borrow_mut().1.remove(&(id as u64)));
@@ -158,9 +158,9 @@ pub fn install_with_streams(interp: &mut Interp, streams: NanBox) {
             }
             Ok(cx.undefined())
         }),
-        interp.register_fn("uploadChunk", 2, move |cx, _this, args| {
+        interp.register_fn("uploadChunk", 2, |cx, _this, args| {
             let id = cx.to_number(arg(args, 0))?;
-            let item = match bridge.try_bytes(cx, arg(args, 1))? {
+            let item = match cx.copy_bytes(arg(args, 1)) {
                 Some(b) => Upload::Data(b),
                 None => Upload::End,
             };
@@ -170,26 +170,31 @@ pub fn install_with_streams(interp: &mut Interp, streams: NanBox) {
             }
             Ok(cx.undefined())
         }),
-        interp.register_fn("dataUrl", 1, move |cx, _this, args| {
+        interp.register_fn("dataUrl", 1, |cx, _this, args| {
             let url = cx.to_string(arg(args, 0))?;
             match parse_data_url(&url) {
                 Some((mime, body)) => {
                     let m = cx.string(&mime);
-                    let b = bridge.u8array(cx, &body)?;
+                    let b = cx.new_uint8_array(body);
                     Ok(cx.new_array(alloc::vec![m, b]))
                 }
                 None => Ok(cx.null()),
             }
         }),
-        interp.register_fn("utf8Encode", 1, move |cx, _this, args| {
+        interp.register_fn("utf8Encode", 1, |cx, _this, args| {
             let s = cx.to_string(arg(args, 0))?;
-            bridge.u8array(cx, s.as_bytes())
+            Ok(cx.new_uint8_array(s.into_bytes()))
         }),
-        interp.register_fn("utf8Decode", 1, move |cx, _this, args| {
-            let bytes = bridge.bytes(cx, arg(args, 0), "data")?;
-            let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-            let s = String::from_utf8_lossy(bytes);
-            Ok(cx.string(&s))
+        interp.register_fn("utf8Decode", 1, |cx, _this, args| {
+            // Decoded straight from the buffer's store (no intermediate copy).
+            let text = cx.with_bytes(arg(args, 0), |bytes| {
+                let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+                String::from_utf8_lossy(bytes).into_owned()
+            });
+            match text {
+                Some(s) => Ok(cx.string(&s)),
+                None => Err(cx.type_error("data must be an ArrayBuffer, TypedArray or DataView")),
+            }
         }),
     ];
     let factory = run_prelude(interp, "fetch", include_str!("js/fetch.js"));
@@ -230,7 +235,7 @@ struct Exchange {
 /// message string on failure. With an `onPull` function the request body is
 /// streamed instead: `onPull()` asks for the next chunk, which JS hands over
 /// with `uploadChunk(id, bytes)` (`null` ends the body).
-fn start(cx: &mut Ctx<'_>, bridge: Bridge, args: &[NanBox]) -> Result<NanBox, NanBox> {
+fn start(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let method = cx.to_string(arg(args, 0))?;
     let url = cx.to_string(arg(args, 1))?;
     let hv = arg(args, 2);
@@ -242,7 +247,7 @@ fn start(cx: &mut Ctx<'_>, bridge: Bridge, args: &[NanBox]) -> Result<NanBox, Na
         let v = cx.array_get(pair, 1);
         headers.push((cx.to_string(k)?, cx.to_string(v)?));
     }
-    let body = bridge.try_bytes(cx, arg(args, 3))?;
+    let body = cx.copy_bytes(arg(args, 3));
     let streamed = matches!(cx.type_of(arg(args, 7)), "function");
     let on_head = cx.persist(arg(args, 4));
     let on_chunk = cx.persist(arg(args, 5));
@@ -253,7 +258,6 @@ fn start(cx: &mut Ctx<'_>, bridge: Bridge, args: &[NanBox]) -> Result<NanBox, Na
         on_chunk,
         on_done,
         on_pull,
-        bridge,
     };
 
     let token = rsurl::CancelToken::new();
@@ -312,7 +316,6 @@ struct Callbacks {
     on_chunk: u32,
     on_done: u32,
     on_pull: Option<u32>,
-    bridge: Bridge,
 }
 
 fn throw(e: NanBox) -> ExecError {
@@ -357,7 +360,8 @@ impl Callbacks {
         Box::new(move |interp: &mut Interp| {
             interp.with_ctx(|cx| {
                 let f = cx.persistent(self.on_chunk);
-                let b = self.bridge.u8array(cx, &bytes).map_err(throw)?;
+                // The chunk's buffer becomes the array's store: no copy.
+                let b = cx.new_uint8_array(bytes);
                 let u = cx.undefined();
                 cx.call(f, u, &[b]).map(|_| ()).map_err(throw)
             })
