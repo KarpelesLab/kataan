@@ -6044,6 +6044,20 @@ impl JitProto {
         }
     }
 
+    /// The address range of the bytecode a generic body was lowered from,
+    /// which the ops it hands back to the interpreter point into (a stack
+    /// trace maps such an op to its pc: `nbvm::jit_tier::note_jit_site`).
+    #[must_use]
+    pub(crate) fn bytecode_span(&self) -> Option<(usize, usize)> {
+        self.bytecode.as_ref().map(|b| {
+            let start = b.as_ptr() as usize;
+            (
+                start,
+                start + core::mem::size_of_val::<[crate::nbvm::Op]>(b),
+            )
+        })
+    }
+
     /// The function's own pc of the body's pc `pc` (`usize::MAX` inside an
     /// inlined body).
     #[must_use]

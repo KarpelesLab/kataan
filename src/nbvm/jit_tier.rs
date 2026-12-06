@@ -2542,6 +2542,58 @@ pub(crate) fn jit_helper_typeof_test(
 }
 }
 
+/// Notes the op `op` compiled code hands back as where the innermost
+/// activation is (`Realm::vm_site`), for the stack an error it makes (or an
+/// op's throw) captures: its pc in the function's own bytecode. The body
+/// the op belongs to is the innermost frame record's function's (one of its
+/// compiled bodies), remembered for the next op (`Ctx::jit_site_memo`). An
+/// op of an inlined callee reports the call it was inlined for.
+fn note_jit_site(ctx: &mut Ctx, funcs: &[FnProto], op: &Op) {
+    let a = core::ptr::from_ref(op) as usize;
+    let size = core::mem::size_of::<Op>();
+    let pc_of = |j: &crate::jit::JitProto, lo: usize| -> usize {
+        let mut body_pc = (a - lo) / size;
+        loop {
+            let own = j.orig_pc(body_pc);
+            if own != usize::MAX || body_pc == 0 {
+                return own;
+            }
+            body_pc -= 1;
+        }
+    };
+    let site = |pc: usize| {
+        if pc == usize::MAX {
+            0
+        } else {
+            crate::realm::FrameRec::pc_site(pc)
+        }
+    };
+    if let Some((lo, hi, j)) = &ctx.jit_site_memo
+        && (*lo..*hi).contains(&a)
+    {
+        ctx.realm.vm_site = site(pc_of(j, *lo));
+        return;
+    }
+    ctx.realm.vm_site = 0;
+    let Some(proto) = ctx
+        .realm
+        .vm_frames
+        .last()
+        .and_then(|f| funcs.get(f.func as usize))
+    else {
+        return;
+    };
+    for j in proto.tier.bodies() {
+        if let Some((lo, hi)) = j.bytecode_span()
+            && (lo..hi).contains(&a)
+        {
+            ctx.realm.vm_site = site(pc_of(&j, lo));
+            ctx.jit_site_memo = Some((lo, hi, j));
+            return;
+        }
+    }
+}
+
 /// Whether compiled code's handed-back `Op::DefineMethod` runs its
 /// interpreter arm directly, without a one-op frame
 /// (`KATAAN_DIRECT_DEFINE=0` turns it off, read once per process).
@@ -2584,6 +2636,9 @@ pub(crate) fn jit_helper_exec_op(
     // code runs.
     #[allow(unsafe_code)]
     let op = unsafe { &*op };
+    if !matches!(op, Op::LoadGlobal { .. } | Op::StoreGlobal { .. }) {
+        note_jit_site(ctx, funcs, op);
+    }
     // Direct forms of the hottest handed-back ops — each exactly its
     // interpreter arm, without setting up a one-op frame.
     let direct = match op {
@@ -7564,6 +7619,7 @@ mod direct_memo_tests {
             pending_callee: None,
             pending_new_target: None,
             exec_op_ic: Vec::new(),
+            jit_site_memo: None,
             exec_op_ics: alloc::collections::BTreeMap::new(),
             in_realm: None,
         }

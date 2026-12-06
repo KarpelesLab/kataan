@@ -3624,7 +3624,8 @@ fn class_computed_key_has_await(c: &crate::ast::Class) -> bool {
 /// for a file path (as V8 shows an ES module), the key itself otherwise.
 fn module_url_of(key: &str) -> String {
     let b = key.as_bytes();
-    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let drive =
+        b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
     if key.starts_with('/') {
         alloc::format!("file://{key}")
     } else if drive {

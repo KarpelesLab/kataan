@@ -260,7 +260,12 @@ impl Interp {
             .iter()
             .chain(self.realm.vm_callee_stack.iter())
             .chain(self.realm.vm_args_buf.iter())
-            .chain(self.realm.vm_frames.iter().flat_map(|f| [&f.this, &f.callee]))
+            .chain(
+                self.realm
+                    .vm_frames
+                    .iter()
+                    .flat_map(|f| [&f.this, &f.callee]),
+            )
         {
             if let Some(raw) = v.as_handle() {
                 roots.push(Handle::from_raw(raw));

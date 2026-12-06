@@ -215,6 +215,8 @@ impl FrameRec {
     pub const ASYNC: u32 = 2;
     /// An eval code body (no function id: see [`Realm::vm_eval_pos`]).
     pub const EVAL: u32 = 4;
+    /// The callee of a proper tail call, above the caller it replaced.
+    pub const TAIL: u32 = 8;
 
     /// The site word of bytecode pc `pc`.
     #[inline(always)]

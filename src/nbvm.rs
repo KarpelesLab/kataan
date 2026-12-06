@@ -2277,6 +2277,8 @@ fn hosted_ctx_in<'a>(realm: Box<Realm>, host: Option<&'a mut dyn VmHost>) -> Ctx
         #[cfg(all(feature = "jit", jit_native))]
         exec_op_ic: Vec::new(),
         #[cfg(all(feature = "jit", jit_native))]
+        jit_site_memo: None,
+        #[cfg(all(feature = "jit", jit_native))]
         exec_op_ics: alloc::collections::BTreeMap::new(),
         in_realm: None,
     }
@@ -6203,6 +6205,11 @@ struct Ctx<'a> {
     exec_op_ics: alloc::collections::BTreeMap<usize, (u8, String, PropertyCache)>,
     #[cfg(all(feature = "jit", jit_native))]
     exec_op_ic: Vec<PropertyCache>,
+    /// The compiled body whose handed-back ops were last mapped to their pc
+    /// for a stack trace (`jit_tier::note_jit_site`): its bytecode's address
+    /// range and the body.
+    #[cfg(all(feature = "jit", jit_native))]
+    jit_site_memo: Option<(usize, usize, alloc::rc::Rc<crate::jit::JitProto>)>,
     /// The host realm (a `$262.createRealm()` index) this run executes in,
     /// when not the main one: closures it creates belong to that realm.
     in_realm: Option<usize>,
@@ -6456,6 +6463,8 @@ pub fn run_program(
             #[cfg(all(feature = "jit", jit_native))]
             exec_op_ic: Vec::new(),
             #[cfg(all(feature = "jit", jit_native))]
+            jit_site_memo: None,
+            #[cfg(all(feature = "jit", jit_native))]
             exec_op_ics: alloc::collections::BTreeMap::new(),
             in_realm: None,
         };
@@ -6509,6 +6518,8 @@ pub fn run_program_capturing(
             pending_new_target: None,
             #[cfg(all(feature = "jit", jit_native))]
             exec_op_ic: Vec::new(),
+            #[cfg(all(feature = "jit", jit_native))]
+            jit_site_memo: None,
             #[cfg(all(feature = "jit", jit_native))]
             exec_op_ics: alloc::collections::BTreeMap::new(),
             in_realm: None,
@@ -6733,17 +6744,39 @@ fn note_tail_legacy(
     }
 }
 
-/// A proper tail call's callee `id` took over the running activation: its
-/// stack-trace record names it now.
+/// A proper tail call's callee `id` took over the running activation. V8
+/// makes no tail calls, so its traces show the callers a tail call
+/// replaced: the callee gets a stack-trace record of its own above them —
+/// up to [`TAIL_FRAMES`] in a row, after which (a long tail recursion, which
+/// must run in constant space) it replaces the newest.
 fn note_tail_frame(ctx: &mut Ctx, id: usize, this: NanBox, callee: Option<NanBox>) {
-    if let Some(f) = ctx.realm.vm_frames.last_mut() {
-        f.func = u32::try_from(id).unwrap_or(u32::MAX);
-        f.flags = 0;
-        f.this = this;
-        f.callee = callee.unwrap_or(NanBox::undefined());
+    let func = u32::try_from(id).unwrap_or(u32::MAX);
+    let callee = callee.unwrap_or(NanBox::undefined());
+    let tails = ctx
+        .realm
+        .vm_frames
+        .iter()
+        .rev()
+        .take_while(|f| f.flags & crate::realm::FrameRec::TAIL != 0)
+        .count();
+    if tails >= TAIL_FRAMES {
+        if let Some(f) = ctx.realm.vm_frames.last_mut() {
+            f.func = func;
+            f.this = this;
+            f.callee = callee;
+        }
+        ctx.realm.vm_site = 0;
+    } else {
+        // (Popped with the activation's own record, by `call_with`.)
+        let _ = ctx
+            .realm
+            .push_frame(func, crate::realm::FrameRec::TAIL, this, callee);
     }
-    ctx.realm.vm_site = 0;
 }
+
+/// How many callers a run of proper tail calls keeps in a trace
+/// ([`note_tail_frame`]).
+const TAIL_FRAMES: usize = 8;
 
 fn call_with_inner(
     ctx: &mut Ctx,
@@ -7398,6 +7431,8 @@ pub fn run(realm: &mut Realm, program: &[Op], register_count: usize) -> Result<N
             pending_new_target: None,
             #[cfg(all(feature = "jit", jit_native))]
             exec_op_ic: Vec::new(),
+            #[cfg(all(feature = "jit", jit_native))]
+            jit_site_memo: None,
             #[cfg(all(feature = "jit", jit_native))]
             exec_op_ics: alloc::collections::BTreeMap::new(),
             in_realm: None,
@@ -10099,7 +10134,12 @@ fn vm_safepoint(ctx: &mut Ctx, funcs: &[FnProto], program: &[Op], regs: &[NanBox
         .chain(ctx.top_frame_roots.iter())
         .chain(ctx.realm.vm_callee_stack.iter())
         .chain(ctx.realm.vm_args_buf.iter())
-        .chain(ctx.realm.vm_frames.iter().flat_map(|f| [&f.this, &f.callee]))
+        .chain(
+            ctx.realm
+                .vm_frames
+                .iter()
+                .flat_map(|f| [&f.this, &f.callee]),
+        )
     {
         push(&mut roots, *r);
     }
@@ -23537,6 +23577,9 @@ impl Compiler {
                 optional,
                 ..
             } if !*optional => {
+                if let Some(at) = expr_pos(e) {
+                    self.mark_pos(at);
+                }
                 if (self.hosted && is_import_form(e))
                     || !self.try_emit_tail_call(callee, arguments)?
                 {
@@ -33386,6 +33429,8 @@ mod generic_jit_tests {
             pending_new_target: None,
             #[cfg(all(feature = "jit", jit_native))]
             exec_op_ic: Vec::new(),
+            #[cfg(all(feature = "jit", jit_native))]
+            jit_site_memo: None,
             #[cfg(all(feature = "jit", jit_native))]
             exec_op_ics: alloc::collections::BTreeMap::new(),
             in_realm: None,
