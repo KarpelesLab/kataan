@@ -12,9 +12,13 @@
  *     KT_BUFFER_TOO_SMALL, the required) length. Call with *len == 0 to query.
  *   - Opaque handles are created and freed by the library.
  *
- * This header tracks the current surface (version + status codes + one-shot
- * eval). Persistent context/value handles are added as the engine grows; see
- * ROADMAP.md.
+ * Two layers:
+ *   - one-shot entry points (kt_eval, kt_compile, ...) that each run a fresh
+ *     engine and return text;
+ *   - the context API (kt_ctx / kt_value, below): an N-API-shaped, versioned
+ *     mirror of the Rust embedding API (ROADMAP.md section 4.0) - host
+ *     functions and constructors, handle scopes, exceptions, native state with
+ *     finalizers, and deferred promises.
  */
 #ifndef KATAAN_H
 #define KATAAN_H
@@ -33,6 +37,8 @@ typedef enum {
     KT_NULL_POINTER = -1,
     KT_BUFFER_TOO_SMALL = -2,
     KT_INVALID_INPUT = -3,
+    KT_PENDING_EXCEPTION = -4, /* a JS exception is pending on the kt_ctx */
+    KT_INVALID_HANDLE = -5,    /* a stale/unknown kt_value, kt_ref, ... */
     KT_INTERNAL = -100
 } KtStatus;
 
@@ -187,8 +193,8 @@ int kt_restore(const char *snapshot, size_t snapshot_len, char *out, size_t *out
  *
  * KtValue is an ABI-stable JavaScript value passed by copy (the engine's NaN-box
  * encoding). Construct and inspect it only through these functions; the numeric
- * layout is opaque. These are pure (they touch no engine state). The context and
- * function-registration bridge builds on this layer.
+ * layout is opaque. These are pure (they touch no engine state) and can only
+ * describe primitives; heap values go through the context API's kt_value.
  */
 typedef struct { uint64_t bits; } KtValue;
 
@@ -204,6 +210,166 @@ bool   kt_value_as_boolean(KtValue v);
 bool   kt_value_is_undefined(KtValue v);
 bool   kt_value_is_null(KtValue v);
 bool   kt_value_is_object(KtValue v);
+
+/*
+ * --- Context API (ABI-versioned) ---------------------------------------------
+ *
+ * KT_ABI_VERSION is bumped on any incompatible change to the declarations in
+ * this section; compare it with kt_abi_version() at startup.
+ *
+ * Model (after N-API):
+ *   - kt_ctx owns one engine. The SAME kt_ctx* is passed to every callback, and
+ *     every function below works both at top level and inside a callback.
+ *     A kt_ctx is single-threaded and must not be used from a kt_wrap
+ *     finalizer.
+ *   - kt_value is an opaque handle to a JS value. The engine's collector moves
+ *     and frees objects, so a kt_value is an entry in the context's handle
+ *     table that keeps its value alive (never a raw pointer into the heap).
+ *     It stays valid until the handle scope it was created in is closed. Every
+ *     callback runs in an implicit scope closed when it returns, so values
+ *     created there (and its this_/argv) must not be kept; at top level, open
+ *     scopes around loops to bound the table. NULL is never a valid value.
+ *   - kt_ref is a persistent reference that survives scopes and callbacks
+ *     until kt_ref_delete.
+ *   - Errors: functions that can fail return a KtStatus. A JS throw becomes the
+ *     context's pending exception (KT_PENDING_EXCEPTION); fetch it with
+ *     kt_get_and_clear_exception. Functions that may run JS refuse to start
+ *     while an exception is pending. A callback that returns with an
+ *     exception pending (e.g. after kt_throw) throws it into JS.
+ *   - Value constructors (kt_new_*, kt_undefined, ...) return the value, or
+ *     NULL on a NULL/unusable context or invalid input.
+ *   - Rust panics never unwind into C: they surface as KT_INTERNAL (or NULL).
+ */
+#define KT_ABI_VERSION 1u
+
+typedef struct kt_ctx kt_ctx;
+typedef struct kt_value_s *kt_value;
+typedef struct kt_ref_s *kt_ref;
+typedef struct kt_deferred_s *kt_deferred;
+typedef struct kt_handle_scope_s *kt_handle_scope;
+
+/* Host-function callback. Return NULL for undefined. */
+typedef kt_value (*kt_callback)(kt_ctx *ctx, kt_value this_, int argc,
+                                const kt_value *argv, void *userdata);
+
+/* kt_wrap finalizer: runs once when the wrapped object is collected or the
+ * context is freed. Must not call into the engine. */
+typedef void (*kt_finalize)(void *data, void *hint);
+
+/* kt_typeof results. */
+typedef enum {
+    KT_TYPE_INVALID = -1,
+    KT_TYPE_UNDEFINED = 0,
+    KT_TYPE_NULL = 1,
+    KT_TYPE_BOOLEAN = 2,
+    KT_TYPE_NUMBER = 3,
+    KT_TYPE_STRING = 4,
+    KT_TYPE_SYMBOL = 5,
+    KT_TYPE_BIGINT = 6,
+    KT_TYPE_OBJECT = 7,
+    KT_TYPE_FUNCTION = 8
+} KtType;
+
+uint32_t kt_abi_version(void);
+
+/* Lifecycle. kt_ctx_free drops the engine (running pending finalizers); it is
+ * refused (no-op) from inside a callback. */
+kt_ctx *kt_ctx_new(void);
+void    kt_ctx_free(kt_ctx *ctx);
+
+/* Evaluate a Script in the context's global scope; *out (may be NULL) gets the
+ * completion value. At top level the event loop runs to quiescence; inside a
+ * callback this is an indirect eval. */
+int kt_eval_in(kt_ctx *ctx, const char *source, size_t source_len, kt_value *out);
+
+/* Handle scopes (strictly nested). Closing releases every value created since
+ * the scope opened; the _escape variant carries one value to the enclosing
+ * scope. kt_handle_count reports the live table size (diagnostics). */
+int    kt_open_handle_scope(kt_ctx *ctx, kt_handle_scope *out);
+int    kt_close_handle_scope(kt_ctx *ctx, kt_handle_scope scope);
+int    kt_close_handle_scope_escape(kt_ctx *ctx, kt_handle_scope scope,
+                                    kt_value value, kt_value *out);
+size_t kt_handle_count(kt_ctx *ctx);
+
+/* Persistent references. */
+int kt_ref_new(kt_ctx *ctx, kt_value value, kt_ref *out);
+int kt_ref_get(kt_ctx *ctx, kt_ref ref, kt_value *out);
+int kt_ref_delete(kt_ctx *ctx, kt_ref ref);
+
+/* Value constructors (strings are UTF-8; messages NUL-terminated). */
+kt_value kt_undefined(kt_ctx *ctx);
+kt_value kt_null(kt_ctx *ctx);
+kt_value kt_global(kt_ctx *ctx);
+kt_value kt_new_boolean(kt_ctx *ctx, bool b);
+kt_value kt_new_number(kt_ctx *ctx, double n);
+kt_value kt_new_string_utf8(kt_ctx *ctx, const char *s, size_t len);
+kt_value kt_new_object(kt_ctx *ctx);
+kt_value kt_new_array(kt_ctx *ctx);
+kt_value kt_new_error(kt_ctx *ctx, const char *msg);
+kt_value kt_new_type_error(kt_ctx *ctx, const char *msg);
+kt_value kt_new_range_error(kt_ctx *ctx, const char *msg);
+
+/* Inspection. kt_get_number / kt_get_bool do not coerce (KT_INVALID_INPUT on
+ * a type mismatch); kt_to_* coerce and kt_to_number / kt_to_string may run JS.
+ * kt_get_utf8 copies ToString(value) per the in/out length convention (no NUL
+ * written; a String reads without side effects). */
+int  kt_typeof(kt_ctx *ctx, kt_value value); /* a KtType */
+bool kt_is_array(kt_ctx *ctx, kt_value value);
+bool kt_is_function(kt_ctx *ctx, kt_value value);
+bool kt_is_promise(kt_ctx *ctx, kt_value value);
+int  kt_get_number(kt_ctx *ctx, kt_value value, double *out);
+int  kt_get_bool(kt_ctx *ctx, kt_value value, bool *out);
+int  kt_to_number(kt_ctx *ctx, kt_value value, double *out);
+int  kt_to_boolean(kt_ctx *ctx, kt_value value, bool *out);
+int  kt_to_string(kt_ctx *ctx, kt_value value, kt_value *out);
+int  kt_get_utf8(kt_ctx *ctx, kt_value value, char *buf, size_t *len);
+
+/* Properties (keys are NUL-terminated UTF-8). kt_set_property is a full
+ * [[Set]] (setters run). kt_get/set_element index arrays or any object. */
+int kt_get_property(kt_ctx *ctx, kt_value obj, const char *key, kt_value *out);
+int kt_set_property(kt_ctx *ctx, kt_value obj, const char *key, kt_value value);
+int kt_has_property(kt_ctx *ctx, kt_value obj, const char *key, bool *out);
+int kt_delete_property(kt_ctx *ctx, kt_value obj, const char *key, bool *out);
+int kt_array_length(kt_ctx *ctx, kt_value arr, uint32_t *out);
+int kt_get_element(kt_ctx *ctx, kt_value obj, uint32_t index, kt_value *out);
+int kt_set_element(kt_ctx *ctx, kt_value obj, uint32_t index, kt_value value);
+
+/* Calls (re-enter JS). this_ may be NULL (undefined); out may be NULL. */
+int kt_call(kt_ctx *ctx, kt_value func, kt_value this_, int argc,
+            const kt_value *argv, kt_value *out);
+int kt_construct(kt_ctx *ctx, kt_value ctor, int argc, const kt_value *argv,
+                 kt_value *out);
+
+/* Exceptions. kt_throw* set the pending exception and return KT_OK. */
+int  kt_throw(kt_ctx *ctx, kt_value value);
+int  kt_throw_error(kt_ctx *ctx, const char *msg);
+int  kt_throw_type_error(kt_ctx *ctx, const char *msg);
+int  kt_throw_range_error(kt_ctx *ctx, const char *msg);
+bool kt_is_exception_pending(kt_ctx *ctx);
+int  kt_get_and_clear_exception(kt_ctx *ctx, kt_value *out); /* undefined if none */
+
+/* Host functions. kt_register_* bind a global named `name`; kt_new_* only
+ * create the value. A constructor's callback gets a fresh `this` whose
+ * prototype is Ctor.prototype; the result is `this` unless the callback
+ * returns another object. A host function is not re-entrant onto itself (a
+ * recursive call throws a TypeError). */
+int kt_register_function(kt_ctx *ctx, const char *name, kt_callback cb, void *userdata);
+int kt_register_constructor(kt_ctx *ctx, const char *name, kt_callback cb, void *userdata);
+int kt_new_function(kt_ctx *ctx, const char *name, uint32_t length, kt_callback cb,
+                    void *userdata, kt_value *out);
+int kt_new_constructor(kt_ctx *ctx, const char *name, uint32_t length, kt_callback cb,
+                       void *userdata, kt_value *out);
+
+/* Native state (napi_wrap). An object can be wrapped once; finalize (may be
+ * NULL) runs when it is collected or at kt_ctx_free at the latest. */
+int kt_wrap(kt_ctx *ctx, kt_value obj, void *data, kt_finalize finalize, void *hint);
+int kt_unwrap(kt_ctx *ctx, kt_value obj, void **out);
+
+/* Deferred promises: hand *promise to JS, settle later (e.g. from an I/O
+ * completion). At top level, settling also runs the promise reactions. */
+int kt_new_deferred(kt_ctx *ctx, kt_deferred *deferred, kt_value *promise);
+int kt_resolve_deferred(kt_ctx *ctx, kt_deferred deferred, kt_value value);
+int kt_reject_deferred(kt_ctx *ctx, kt_deferred deferred, kt_value reason);
 
 #ifdef __cplusplus
 }

@@ -20,13 +20,21 @@
 //! `cargo rustc --lib --release --features ffi --crate-type staticlib`
 //! (or `--crate-type cdylib`).
 //!
-//! The surface here is the Phase-A seed (version + status codes + a
-//! length-convention string copy); the runtime/context/value entry points
-//! arrive with the VM in later phases (see `ROADMAP.md` §6).
+//! Two layers: one-shot entry points (`kt_eval`, `kt_compile`, …) that each
+//! run a fresh engine, and the context-based embedding API (`kt_ctx_new`, …) — an
+//! N-API-shaped, versioned ([`KT_ABI_VERSION`]) mirror of the Rust
+//! [`Interp`](crate::Interp)/[`Ctx`](crate::Ctx) API (`ROADMAP.md` §4.0).
 #![allow(unsafe_code)]
 #![allow(unreachable_pub)]
 
 use core::ffi::{c_char, c_int};
+
+// The context-based, N-API-shaped surface (`kt_ctx`, `kt_value`, host
+// functions, handle scopes, native state, deferred promises).
+#[cfg(feature = "std")]
+mod ctx;
+#[cfg(feature = "std")]
+pub use ctx::*;
 
 /// Status codes returned across the C ABI. `0` is success; negatives are
 /// errors. The numeric values are part of the ABI and must stay stable.
@@ -42,6 +50,13 @@ pub enum KtStatus {
     BufferTooSmall = -2,
     /// The input was not valid (e.g. not valid UTF-8, or a malformed script).
     InvalidInput = -3,
+    /// A JavaScript exception is pending on the context (see
+    /// `kt_get_and_clear_exception`); the operation did not complete, or was
+    /// refused because an earlier exception is still unhandled.
+    PendingException = -4,
+    /// A `kt_value` / `kt_ref` / `kt_deferred` / `kt_handle_scope` handle was
+    /// not valid (never issued, already released, or from a closed scope).
+    InvalidHandle = -5,
     /// An internal engine error or a caught Rust panic.
     Internal = -100,
 }

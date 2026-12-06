@@ -1123,6 +1123,24 @@ impl<'c> Ctx<'c> {
             .and_then(|h| self.interp.realm.native_state::<T>(h))
     }
 
+    /// Registers a host function from inside a host call (or [`Interp::with_ctx`])
+    /// — the [`Ctx`] counterpart of [`Interp::register_fn`].
+    pub fn register_fn<F>(&mut self, name: &str, length: u32, f: F) -> NanBox
+    where
+        F: FnMut(&mut Ctx<'_>, NanBox, &[NanBox]) -> Result<NanBox, NanBox> + 'static,
+    {
+        self.interp.register_fn(name, length, f)
+    }
+
+    /// Registers a host constructor — the [`Ctx`] counterpart of
+    /// [`Interp::register_constructor`].
+    pub fn register_constructor<F>(&mut self, name: &str, length: u32, f: F) -> NanBox
+    where
+        F: FnMut(&mut Ctx<'_>, NanBox, &[NanBox]) -> Result<NanBox, NanBox> + 'static,
+    {
+        self.interp.register_constructor(name, length, f)
+    }
+
     /// Full `[[Set]]` of `obj[key] = value` (`OrdinarySet`): invokes an own or
     /// inherited accessor **setter**, honors non-writable data properties, and
     /// runs a proxy `set` trap — unlike [`set`](Self::set), which writes an own
@@ -5842,6 +5860,16 @@ impl Interp {
         }
         self.drain_microtasks()
             .map_err(|e| self.exec_error_value(e))
+    }
+
+    /// Runs `f` with a [`Ctx`] over this interpreter **outside** any host call —
+    /// the same value-building / property / call surface a registered closure
+    /// gets, for host-side setup and for driving the engine between runs (the
+    /// C ABI's top-level `kt_ctx` operations go through it). Values `f` obtains
+    /// are bare handles valid until the next allocation-triggered collection;
+    /// [`Ctx::persist`] any that must outlive `f`.
+    pub fn with_ctx<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>) -> R) -> R {
+        f(&mut Ctx { interp: self })
     }
 
     /// Whether the host function with registry index `id` was registered as a
