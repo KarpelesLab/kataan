@@ -73,7 +73,7 @@ impl Interp {
             None => Some(None),
             Some(v) => v
                 .as_number()
-                .filter(|n| *n >= 0.0 && n.fract() == 0.0)
+                .filter(|&n| n >= 0.0 && (n as usize as f64) == n)
                 .map(|n| Some(n as usize)),
         }
     }

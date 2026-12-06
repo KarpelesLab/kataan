@@ -1128,8 +1128,26 @@ objects (1.8M before) with every held value (an object graph, a string, kept
 results, its arguments) intact, also from a `forEach` callback and nested inside
 another scoped call; construct/throw/panic paths leave no handle or root-scope
 state; under `KATAAN_GC_VERIFY=panic KATAAN_GC_THRESHOLD=256`, `KATAAN_GC_MINOR=0`
-and `KATAAN_JIT=eager|0`. `examples/embed_host_fn.rs` shows it. **Remaining for
-§4.0:** `nbvm` host-native fault-through (only reachable once the VM is the
+and `KATAAN_JIT=eager|0`. `examples/embed_host_fn.rs` shows it. **Byte-level
+access has landed** (`src/nbexec/host_bytes.rs`, 2026-12-06):
+`Ctx::new_array_buffer` / `new_uint8_array` take `impl Into<Vec<u8>>` — a `Vec`
+*becomes* the buffer's store (no copy), a slice is copied once;
+`Ctx::with_bytes` / `with_bytes_mut` lend the bytes a `BufferSource` exposes
+(the whole `ArrayBuffer` / `SharedArrayBuffer`, or a typed array's /
+`DataView`'s `[byteOffset, +byteLength)` window, read from the internal slots so
+patched getters do not matter) to a closure, so the slice can neither outlive it
+nor span a safepoint (the closure cannot re-enter the engine); detached buffers
+and out-of-bounds views lend nothing, length-tracking views their current
+extent, and immutable buffers refuse `with_bytes_mut`; plus `copy_bytes`,
+`byte_length`, `buffer_kind`, mirrored on `HostScope`. The C ABI mirrors it:
+`kt_new_arraybuffer` / `kt_new_uint8array` (copying), `kt_get_buffer_info`
+(pointer + length + kind + writability, valid until the next `kt_*` call) and
+`kt_copy_buffer_data` (in/out length convention), exercised by
+`tests/ffi_smoke.c`. The host runtime moves all its bytes this way (the base64
+bridge is gone). **Remaining for
+§4.0:** a zero-copy *external* `ArrayBuffer` from C (`Interp::
+array_buffer_from_external` exists in Rust; its free hook takes no hint, so
+`kt_finalize` cannot ride on it yet); `nbvm` host-native fault-through (only reachable once the VM is the
 primary path); the C ABI's callbacks hold only persistent slots and could run
 scoped the same way (their `kt_call`/`kt_construct` through the scoped call
 path) but still run uncollectable; `new` of a scoped host constructor does not
@@ -1229,8 +1247,9 @@ through `kataan run` by `tests/host_cjs.rs`).
   or a file using `require`/`module`/`exports`/`__filename`/`__dirname` →
   CommonJS main; `.mjs`, `"type": "module"`, or module syntax → Node-resolved
   ESM graph; both with the full host runtime + event loop. Any other file stays
-  a plain script (global scope, printed completion), so benchmarks are
-  unaffected.
+  a plain script (global scope, printed completion) — with the same full host
+  runtime, event loop and streaming stdio since 2026-12-06 (`src/host/lazy.rs`
+  defers the costly parts, so a plain script starts as fast as before).
 - **Leniencies beyond Node**: ESM imports may omit the extension / name a
   directory, and may import `.json` without `with { type: "json" }`.
 - **Left**: synchronous `require(esm)`; `.wasm` imports; import maps;
@@ -1342,10 +1361,11 @@ over `purecrypto`.
   proxy, no HTTP/2) and there is no `duplex: 'full'`; rsurl itself buffers a
   compressed body that is chunked, `deflate`-coded or multi-layer, so for
   those the socket is drained before backpressure applies; no cookies, cache
-  modes or CORS;
-  `kataan run` of a *plain script* (not an ESM/CommonJS entry) installs only
-  the timers, so `fetch`/`crypto` are available to module and CommonJS entries
-  and embedders calling `host::install_all`. No Ed448/X448, AES-KWP
+  modes or CORS. (Every `kataan run` entry, plain scripts included, has
+  `fetch` / `crypto`; the CLI installs them on first use — `src/host/lazy.rs`.)
+  Bodies, chunks, uploads and stream codecs cross the host boundary through
+  the byte API (§4.0) with one copy or none (a fetched chunk's `Vec` becomes
+  its `Uint8Array`'s store). No Ed448/X448, AES-KWP
   (RFC 5649, not a WebCrypto algorithm), or private RSA JWKs without CRT
   parameters.
 
@@ -1502,9 +1522,7 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   only (`serialization: 'advanced'` and handle passing are not supported),
   and Node's `'close'`-after-parent-`disconnect()` quirk is not
   reproduced; `fs.watch` polls (50ms) rather than using OS notifications;
-  `access` is approximated from the permission bits; Buffers cross the
-  host boundary byte by byte (large reads are slow); a plain script (no
-  `require` / `import`) still prints its output at exit; inside `fs.cp`,
+  `access` is approximated from the permission bits; inside `fs.cp`,
   FIFOs, sockets and devices fail as `ERR_FS_CP_UNKNOWN`, `mode` is
   ignored; an unclosed `fs.Dir` is not closed on GC; `worker_threads` has
   no `eval: true`, `MessageChannel` / `MessagePort` transfer,
@@ -1512,6 +1530,11 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   `stdout` / `stderr` options or environment-data passing, and code may run
   briefly after a worker's `process.exit()` until the next interrupt check;
   `net`/`http`/`zlib` are not started.
+- **Bytes** (2026-12-06): Buffers and file / child-process data cross the host
+  boundary through the byte API (§4.0) with one copy or none: a 50 MB
+  `readFileSync` takes ~16 ms (Node 22 ~17 ms; 1.1–1.9 s before),
+  `writeFileSync` ~42 ms (Node ~25 ms; 3.3 s before — what remains is the
+  copy a pool job needs to own its data).
 
 ### 4.6 CLI / runtime ergonomics (the Bun/Deno bar)
 
@@ -1519,6 +1542,21 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
 stdin, source-map-aware stack traces, a permissions/sandbox story, a
 **built-in test runner** and TS/JSX transpile-on-load (Bun/Deno's
 differentiators).
+
+**Status (2026-12-06) — one host for every entry.** `kataan run` (and its
+`eval` / `nbrun` / `hostrun` aliases, files and `-e`) gives a plain script the
+same host as a module entry: web globals, `process` / `Buffer` / `path` / ...,
+timers, `fetch` + web streams, `crypto`, the Node half of `process`, the event
+loop with `beforeExit` / `exit`, `process.exitCode`, and streaming stdout /
+stderr (`src/host/stdio.rs`) — output appears as it is written, not at exit.
+Startup is unchanged (`kataan run empty.js` ~2.7 ms before and after) because
+`src/host/lazy.rs` defers the groups that evaluate large JS preludes: the
+`crypto` and `fetch` globals start as accessors that install their group on
+first read or write, and `process`'s Node half sits behind a `Proxy` in its
+prototype chain that installs the core modules on the first lookup missing
+`process`'s own eager properties. CommonJS / ESM entries defer `crypto` /
+`fetch` the same way (startup ~26 → ~20 ms). Divergence: timer handles are
+numbers in a plain script until `process`'s Node half is installed.
 
 **Landed — TypeScript type stripping on load** (`src/ts_strip.rs`, alloc-only,
 so the `no_std` core has it too). Node's "erasable syntax" model: type syntax

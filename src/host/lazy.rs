@@ -65,6 +65,9 @@ pub enum Group {
 
 const GROUPS: [Group; 3] = [Group::Crypto, Group::Fetch, Group::Process];
 
+/// A global trigger: its group, name and getter (a persistent slot).
+type Trigger = (Group, &'static str, u32);
+
 /// Which deferred groups have been installed (shared with the trigger
 /// closures).
 #[derive(Clone, Debug, Default)]
@@ -72,7 +75,7 @@ pub struct Deferred {
     loaded: Rc<[Cell<bool>; 3]>,
     /// Each global trigger: its group, name and getter (a persistent slot),
     /// so installing a group removes only accessors that are still ours.
-    triggers: Rc<RefCell<Vec<(Group, &'static str, u32)>>>,
+    triggers: Rc<RefCell<Vec<Trigger>>>,
 }
 
 impl Deferred {
