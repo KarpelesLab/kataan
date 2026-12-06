@@ -1214,7 +1214,11 @@ moving GC. "Complete" means *any* live heap snapshots, reloads zero-copy, and
   and a key string allocated per add; ~13% of the process is the dynamic
   loader applying 50,621 relative relocations, of which RELR packing,
   `-z pack-relative-relocs`, saves ~0.1M instructions but needs glibc 2.36
-  to run). The in-process fork, the floor for any restore (it clones cells
+  to run). Wall and CPU time did not move measurably (~2.3 ms of CPU per
+  run on a loaded machine, base and new within 2% over 200 interleaved
+  runs): the process is mostly kernel time — a run takes ~350 more minor
+  page faults than `kataan --version` (~670 vs ~320), so pages touched, not
+  instructions, are the next startup lever. The in-process fork, the floor for any restore (it clones cells
   instead of decoding them), costs 0.8M (`KATAAN_REALM_BOOT=template`: 6.49M
   = fresh + fork), so an image could save at most ~2.7M instructions (~0.4
   ms) of a ~2 ms process, against serializing every `Cell` variant, the shape
