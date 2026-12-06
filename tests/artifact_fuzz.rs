@@ -171,9 +171,68 @@ fn bytecode_corpus() -> Vec<Vec<u8>> {
         let p = Parser::parse_program(&src).expect("parse");
         let mut protos = Vec::new();
         kataan::nbvm::compile_program_into(&p, true, &mut protos).expect("hosted compile");
+        // A named origin too, so mutants reach the debug section's origin
+        // records (new, repeated) as well as its position tables.
+        name_origin(&mut protos, name);
         out.push(kataan::bytecode::serialize(&protos));
     }
     out
+}
+
+/// Gives every function of `protos` the script origin `name`.
+fn name_origin(protos: &mut [kataan::nbvm::FnProto], name: &str) {
+    let o = std::rc::Rc::new(kataan::nbvm::srcpos::ScriptOrigin {
+        name: name.to_string(),
+        line_offset: 2,
+        kind: kataan::nbvm::srcpos::OriginKind::CommonJs,
+    });
+    for p in protos {
+        p.origin = Some(o.clone());
+    }
+}
+
+/// Reads every position a loaded artifact's tables hold (a mutant's must
+/// answer or decline, never panic).
+fn poke_positions(protos: &[kataan::nbvm::FnProto]) {
+    for p in protos {
+        let _ = p.positions.decode();
+        for pc in 0..p.ops.len().min(4096) + 1 {
+            let _ = p.positions.lookup(pc as u32);
+        }
+        let _ = p.origin.as_ref().map(|o| o.name.len());
+    }
+}
+
+/// The debug section (VERSION 6: each record's position table and script
+/// origin, after its body) survives a round trip through both loaders, and
+/// real code carries positions.
+#[test]
+fn position_sections_round_trip() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/conformance/");
+    let src = std::fs::read_to_string(format!("{dir}language.js")).expect("fixture");
+    let p = Parser::parse_program(&src).expect("parse");
+    let mut protos = Vec::new();
+    kataan::nbvm::compile_program_into(&p, true, &mut protos).expect("hosted compile");
+    name_origin(&mut protos, "language.js");
+    assert!(protos.iter().any(|p| !p.positions.decode().is_empty()));
+    let bytes = kataan::bytecode::serialize(&protos);
+    let eager = kataan::bytecode::deserialize_verified(&bytes).expect("eager");
+    let lazy =
+        kataan::bytecode::deserialize_lazy(kataan::artifact::SharedBytes::from(bytes.clone()))
+            .expect("lazy");
+    for loaded in [&eager, &lazy] {
+        assert_eq!(loaded.len(), protos.len());
+        for (a, b) in protos.iter().zip(loaded.iter()) {
+            assert_eq!(a.positions.decode(), b.positions.decode());
+            assert_eq!(a.origin.as_deref(), b.origin.as_deref());
+        }
+    }
+    // The other byte order too.
+    let swapped = kataan::bytecode::serialize_in(&protos, ByteOrder::native().swapped());
+    let back = kataan::bytecode::deserialize_verified(&swapped).expect("swapped");
+    for (a, b) in protos.iter().zip(back.iter()) {
+        assert_eq!(a.positions.decode(), b.positions.decode());
+    }
 }
 
 /// Every artifact the compiler makes passes the verifier (no false
@@ -279,6 +338,9 @@ fn mutated_bytecode_never_panics() {
                 };
                 if let Ok(protos) = r {
                     loaded += 1;
+                    if catch_unwind(AssertUnwindSafe(|| poke_positions(&protos))).is_err() {
+                        crash(&bytes, "reading positions");
+                    }
                     if may_run && ran < 400 {
                         ran += 1;
                         if catch_unwind(AssertUnwindSafe(|| run_guarded(&protos))).is_err() {
@@ -297,6 +359,9 @@ fn mutated_bytecode_never_panics() {
                 };
                 if let Ok(protos) = r {
                     lazy_loaded += 1;
+                    if catch_unwind(AssertUnwindSafe(|| poke_positions(&protos))).is_err() {
+                        crash(&bytes, "reading lazily loaded positions");
+                    }
                     if may_run && lazy_ran < 400 {
                         lazy_ran += 1;
                         if catch_unwind(AssertUnwindSafe(|| run_guarded(&protos))).is_err() {

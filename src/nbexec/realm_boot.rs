@@ -255,6 +255,10 @@ impl Interp {
             vm_eval_home: _,
             vm_eval_privates: _,
             vm_eval_derived: _,
+            // Per-run stack-trace state: a fork starts with none.
+            script_origin: _,
+            in_prepare_stack: _,
+            error_ctor_skip: _,
         } = self;
 
         // What a pristine interpreter never holds; refuse rather than share.
