@@ -4,7 +4,7 @@
 //!
 //! - `node:x` (and a bare `x` that is a builtin's name) is a builtin module.
 //! - A relative / absolute path (`./a`, `../b`, `/c`, `file://…`) is a file.
-//!   `require` probes `""`, `.js`, `.json`, `.node`, then a directory's
+//!   `require` probes `""`, `.js`, `.json`, `.node`, `.ts`, `.mts`, `.cts`, then a directory's
 //!   `package.json` `main` and `index.*`; an ESM import uses the exact path
 //!   and falls back to the same probing (Node would reject the extensionless
 //!   form — accepting it is a deliberate leniency, as Bun does).
@@ -17,10 +17,16 @@
 //!   patterns, `null` exclusions); one without falls back to `main` / plain
 //!   subpaths.
 //!
-//! The format of a file follows its extension (`.mjs` ESM, `.cjs` CommonJS,
-//! `.json`, `.node` addon); a `.js` (or other) file follows the `type` of the
-//! nearest `package.json`, and with no `type` its syntax decides (module
-//! syntax ⇒ ESM, as Node's syntax detection does).
+//! The format of a file follows its extension (`.mjs` / `.mts` ESM, `.cjs` /
+//! `.cts` CommonJS, `.json`, `.node` addon); a `.js` / `.ts` (or other) file
+//! follows the `type` of the nearest `package.json`, and with no `type` its
+//! syntax decides (module syntax ⇒ ESM, as Node's syntax detection does).
+//!
+//! TypeScript files (ROADMAP §4.6) take part like JavaScript ones: probing
+//! also tries `.ts` / `.mts` / `.cts` (and `index.ts`), and a missing
+//! `x.js` / `x.mjs` / `x.cjs` falls back to `x.ts` / `x.mts` / `x.cts`, the
+//! way TypeScript sources name their siblings. [`read_source`] serves their
+//! type-stripped text.
 //!
 //! This is original code written from the behaviour Node documents; it holds no
 //! engine state and only reads the filesystem.
@@ -347,6 +353,59 @@ pub fn looks_like_esm(source: &str) -> bool {
     }
 }
 
+/// The TypeScript file a missing `.js` / `.mjs` / `.cjs` path stands for —
+/// `./a.js` written in TypeScript source names `./a.ts` (`.mts`, `.cts`), as
+/// `tsc`'s module resolution has it.
+fn ts_sibling(p: &Path) -> Option<PathBuf> {
+    let s = p.as_os_str().to_str()?;
+    let (stem, ext) = [(".js", ".ts"), (".mjs", ".mts"), (".cjs", ".cts")]
+        .iter()
+        .find_map(|(js, ts)| s.strip_suffix(js).map(|stem| (stem, *ts)))?;
+    let c = PathBuf::from(alloc::format!("{stem}{ext}"));
+    c.is_file().then(|| canonical(&c))
+}
+
+/// Why [`read_source`] failed.
+#[derive(Debug)]
+pub enum SourceError {
+    /// The file could not be read.
+    Io(std::io::Error),
+    /// A TypeScript file whose type syntax could not be stripped (the
+    /// message carries `path:line:column`).
+    Syntax(String),
+}
+
+impl core::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            SourceError::Io(e) => write!(f, "{e}"),
+            SourceError::Syntax(m) => f.write_str(m),
+        }
+    }
+}
+
+/// The JavaScript text of the module file at `path`: the file itself, or —
+/// for a TypeScript file (`.ts`, `.mts`, `.cts`) — the file with its type
+/// syntax erased ([`crate::ts_strip`]). A `.tsx` file is refused (JSX is not
+/// supported).
+///
+/// # Errors
+/// A read failure, or a TypeScript file that cannot be stripped.
+pub fn read_source(path: &Path) -> Result<String, SourceError> {
+    let p = path.to_string_lossy();
+    if p.ends_with(".tsx") {
+        return Err(SourceError::Syntax(alloc::format!(
+            "{p}: .tsx files (TypeScript with JSX) are not supported"
+        )));
+    }
+    let text = std::fs::read_to_string(path).map_err(SourceError::Io)?;
+    if !crate::ts_strip::is_ts_path(&p) {
+        return Ok(text);
+    }
+    crate::ts_strip::strip_types(&text)
+        .map_err(|e| SourceError::Syntax(alloc::format!("{p}:{e} (TypeScript)")))
+}
+
 /// The resolver: the set of builtin module names plus caches of the
 /// `package.json` files and file formats it has looked at.
 #[derive(Default)]
@@ -440,8 +499,8 @@ impl Resolver {
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         let f = match ext {
-            "mjs" => Format::Module,
-            "cjs" => Format::CommonJs,
+            "mjs" | "mts" => Format::Module,
+            "cjs" | "cts" => Format::CommonJs,
             "json" => Format::Json,
             "node" => Format::Addon,
             _ => {
@@ -449,7 +508,8 @@ impl Resolver {
                 match scope.as_ref().and_then(|p| p.ty.as_deref()) {
                     Some("module") => Format::Module,
                     Some("commonjs") => Format::CommonJs,
-                    _ => match std::fs::read_to_string(path) {
+                    // A `.ts` file's syntax is detected on its stripped text.
+                    _ => match read_source(path) {
                         Ok(src) if looks_like_esm(&src) => Format::Module,
                         _ => Format::CommonJs,
                     },
@@ -483,7 +543,8 @@ impl Resolver {
                 })
             };
         }
-        if self.is_builtin(spec) {
+        // `node:test` is reachable only with its scheme, as in Node.
+        if self.is_builtin(spec) && spec != "test" {
             return Ok(Resolved::Builtin(spec.to_string()));
         }
         if let Some(rest) = spec.strip_prefix("file://") {
@@ -511,8 +572,13 @@ impl Resolver {
 
     /// A file (or directory) path to the file it loads.
     fn load_path(&self, p: &Path, kind: Kind) -> Option<Resolved> {
-        if kind == Kind::Import && p.is_file() {
-            return Some(Resolved::File(canonical(p)));
+        if kind == Kind::Import {
+            if p.is_file() {
+                return Some(Resolved::File(canonical(p)));
+            }
+            if let Some(ts) = ts_sibling(p) {
+                return Some(Resolved::File(ts));
+            }
         }
         self.load_as_file(p)
             .or_else(|| self.load_as_directory(p))
@@ -524,17 +590,17 @@ impl Resolver {
             return Some(canonical(p));
         }
         let s = p.as_os_str().to_string_lossy();
-        for ext in [".js", ".json", ".node"] {
+        for ext in [".js", ".json", ".node", ".ts", ".mts", ".cts"] {
             let c = PathBuf::from(alloc::format!("{s}{ext}"));
             if c.is_file() {
                 return Some(canonical(&c));
             }
         }
-        None
+        ts_sibling(p)
     }
 
     fn load_index(&self, p: &Path) -> Option<PathBuf> {
-        ["index.js", "index.json", "index.node"]
+        ["index.js", "index.json", "index.node", "index.ts"]
             .iter()
             .map(|f| p.join(f))
             .find(|c| c.is_file())

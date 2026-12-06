@@ -315,8 +315,15 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
     });
     let read = interp.register_fn("read", 1, |cx, _t, args| {
         let p = str_arg(cx, args, 0)?;
-        match std::fs::read_to_string(&p) {
+        // A TypeScript file is served type-stripped (ROADMAP §4.6).
+        match super::resolve::read_source(Path::new(&p)) {
             Ok(s) => Ok(cx.string(&s)),
+            Err(super::resolve::SourceError::Syntax(m)) => {
+                let g = cx.global();
+                let ctor = cx.get(g, "SyntaxError")?;
+                let m = cx.string(&m);
+                Err(cx.construct(ctor, &[m]).unwrap_or(m))
+            }
             Err(e) => Err(coded_error(
                 cx,
                 &alloc::format!("cannot read {p}: {e}"),
@@ -523,7 +530,7 @@ impl NodeModuleHost {
         for spec in found.reexports {
             match self.resolver.resolve(&spec, dir, Kind::Require) {
                 Ok(Resolved::File(p)) if self.resolver.format_of(&p) == Format::CommonJs => {
-                    if let Ok(src) = std::fs::read_to_string(&p) {
+                    if let Ok(src) = super::resolve::read_source(&p) {
                         self.cjs_names(&p, &src, depth + 1, seen, out);
                     }
                 }
@@ -611,8 +618,10 @@ impl ModuleHost for NodeModuleHost {
             return self.builtin_facade(name);
         }
         let read = || {
-            std::fs::read_to_string(key)
-                .map_err(|e| alloc::format!("cannot load module {key}: {e}"))
+            super::resolve::read_source(Path::new(key)).map_err(|e| match e {
+                super::resolve::SourceError::Syntax(m) => m,
+                e => alloc::format!("cannot load module {key}: {e}"),
+            })
         };
         if type_attr.is_some() {
             return read();

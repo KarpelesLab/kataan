@@ -1,0 +1,22 @@
+3 8 1 1 1
+s 2
+5 true false true true
+1
+16 15 false 2
+g 1:- true true false
+2 2
+10 80 2 6 2
+template true 2
+2 true 1
+9 9
+shape 4 label,name,secret,side,x false
+2
+1
+a|b|c2
+42
+5 x
+loop 0
+loop 1
+e
+of 1
+async 7

@@ -229,6 +229,11 @@ pub mod nbexec;
 #[cfg(feature = "host")]
 pub mod host;
 
+/// TypeScript type stripping: erases type syntax so `.ts` files run as
+/// JavaScript with their line/column positions intact (ROADMAP §4.6).
+#[cfg(feature = "alloc")]
+pub mod ts_strip;
+
 /// Pure-logic ISO-8601 calendar/time/duration core shared by the `Temporal.*`
 /// native types (no engine coupling — plain structs + functions, unit-testable).
 #[doc(hidden)]
