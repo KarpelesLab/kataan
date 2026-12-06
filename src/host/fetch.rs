@@ -1,6 +1,7 @@
 //! §4.4 — WHATWG `fetch` with `Headers`, `Request`, `Response`, plus the
-//! `Blob` / `File` / `FormData` / `ReadableStream` subset its bodies need
-//! (each installed only if the global is absent).
+//! `Blob` / `File` / `FormData` subset its bodies need (each installed only
+//! if the global is absent). Bodies are byte streams from
+//! [`super::streams`].
 //!
 //! The API surface is a JS prelude (`js/fetch.js`); the transport is the
 //! pure-Rust `rsurl` crate on its `purecrypto` TLS backend. Each network
@@ -109,7 +110,7 @@ fn transfer_flow(id: f64) -> Option<(rsurl::CancelToken, Flow)> {
 }
 
 /// Install `fetch`, `Headers`, `Request`, `Response` (and, where absent,
-/// `Blob`, `File`, `FormData`, `ReadableStream`) into `interp`.
+/// `Blob`, `File`, `FormData`) into `interp`.
 ///
 /// Installs the streams globals first ([`super::streams::install`]); use
 /// [`install_with_streams`] when they are already installed.
