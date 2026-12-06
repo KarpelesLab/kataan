@@ -1160,6 +1160,35 @@ through `kataan run` by `tests/host_cjs.rs`).
 `FormData`, `EventTarget`/`Event`, `MessageChannel`/`MessagePort`, `WebSocket`,
 `btoa` + base64 helpers, timers as globals.
 
+**Streams — landed (2026-12-06).** `src/host/streams.rs` + `js/streams.js`
+implement the WHATWG Streams Living Standard step by step (abstract
+operations by their spec names over internal records; intrinsics captured so
+patched globals do not leak in): `ReadableStream` with default **and byte**
+controllers, default and **BYOB** readers (`read(view, { min })`,
+`byobRequest.respond`/`respondWithNewView`, `autoAllocateChunkSize`), `tee`
+(incl. the byte-stream tee), `pipeTo` with `preventClose`/`preventAbort`/
+`preventCancel`/`signal`, `pipeThrough`, async iteration (`values`,
+`preventCancel`), `ReadableStream.from` (async and sync iterables);
+`WritableStream` + writer (backpressure, `ready`, abort with
+`controller.signal`); `TransformStream` (incl. `cancel`); `ByteLength`/
+`CountQueuingStrategy`; `TextEncoderStream`/`TextDecoderStream` (UTF-8/UTF-16,
+split code points and BOMs across chunks, `fatal`); and, with the new
+`compression` feature (default on), `CompressionStream`/`DecompressionStream`
+for `gzip`, `deflate`, `deflate-raw` and `brotli` over the pure-Rust `compcol`
+streaming codecs (already in the tree via `rsurl`; one native encoder/decoder
+per stream, so memory is bounded by the chunk, not the stream). `fetch`
+bodies are byte streams from this module. **Conformance:** the WPT
+`streams/`, `compression/` and `encoding/streams/` `*.any.js` files are
+vendored in `testdata/wpt/` (upstream commit + BSD-3 license recorded) and run
+by `tests/host_streams.rs` under an original minimal `testharness.js`:
+**1578/1626 subtests pass** (piping, transform and writable streams 100 %);
+the 48 known failures (`tests/wpt-status.txt`) need things outside streams —
+a WPT `/media` server, `MessageChannel`/`VideoFrame`, shared or
+non-transferable `WebAssembly.Memory` buffers, legacy `TextDecoder`
+encodings, the tentative `type: 'owning'`, brotli large windows. Left:
+transferable streams (`postMessage`), and `TextDecoderStream` inherits
+`TextDecoder`'s UTF-8/UTF-16-only label set.
+
 ### 4.4 `fetch` + crypto (own crates) — **landed**
 
 `fetch` (+ `Headers`/`Request`/`Response`/`Blob`/`FormData`, redirects, abort,
@@ -1181,36 +1210,57 @@ over `purecrypto`.
   (`src/host/pending.rs`); the loop sleeps on them, bounded by the next timer,
   and while I/O is in flight the virtual timer clock follows real time (so
   `AbortSignal.timeout` races the transfer). `response.body` is a
-  `ReadableStream` fed while the download runs. Redirects follow the Fetch
+  byte `ReadableStream` (§4.3; BYOB readers work) fed while the download
+  runs, with **backpressure**: a worker runs at most 64 KiB ahead of the
+  consumer, then stops reading the socket (TCP flow control) until the stream
+  pulls again; a parked transfer does not keep the event loop alive, so an
+  unread body does not hang the process. **Streamed uploads:** a
+  `ReadableStream` request body (`duplex: 'half'`) is sent as
+  `Transfer-Encoding: chunked`, pulled chunk by chunk from JS over fetch's own
+  small HTTP/1.1 client (TCP, TLS via `rsurl::tls`, `Content-Encoding` decoded
+  with `compcol`) — never buffered whole; only a 303 redirect is followed with
+  a stream body (as the Fetch spec requires), and stream errors or aborts
+  reject the fetch. Redirects follow the Fetch
   spec (`follow`/`error`/`manual`, 20 hops, 301/302 POST and 303 → GET with
   body headers dropped, credentials dropped cross-origin, non-HTTP(S) targets
   rejected); `redirected`/`url` reflect the chain. `AbortSignal` rejects with
   its reason and tears down the socket (`rsurl::CancelToken`), also mid-body.
   `data:` URLs decode in-process; `file:` and other schemes reject like Node
   (`TypeError: fetch failed` + `cause`). HTTPS + gzip/br decoding via rsurl.
-  Also defined where absent: `ReadableStream` (default readers, `tee`,
-  async iteration, `from`), `Blob`, `File`, `FormData`, `DOMException`
+  Also defined where absent: `Blob`, `File`, `FormData`, `DOMException`
   (`AbortSignal` reasons are now `DOMException`s).
 - **`crypto`** (`src/host/subtle/`): `getRandomValues` (integer typed arrays,
   65536-byte quota), `randomUUID`, and `crypto.subtle` — `digest` (SHA-1/256/
   384/512), HMAC, AES-GCM/CBC/CTR/KW, PBKDF2, HKDF, ECDSA + ECDH (P-256/384/
   521), RSASSA-PKCS1-v1_5, RSA-PSS, RSA-OAEP; `generateKey`, `importKey`/
   `exportKey` (raw, jwk, spki, pkcs8 as applicable), `deriveBits`/`deriveKey`,
-  `wrapKey`/`unwrapKey`. `CryptoKey` (not script-constructible) keeps key
-  material in Rust native state; errors are spec-named `DOMException`s.
+  `wrapKey`/`unwrapKey`; Secure Curves **Ed25519** (sign/verify) and
+  **X25519** (`deriveBits`/`deriveKey`, all-zero secrets rejected) with
+  `generateKey` and raw/spki/pkcs8/jwk (OKP) import/export. `CryptoKey` (not
+  script-constructible) keeps key material in Rust native state; errors are
+  spec-named `DOMException`s. Expensive operations run **off the loop
+  thread** — RSA key generation, RSA private-key operations (sign, OAEP
+  decrypt), PBKDF2, and digests of 64 KiB or more run on a worker and settle
+  their promise through a pending-I/O completion, so other JS keeps running.
 - **Tests:** `tests/host_fetch.rs` (local `127.0.0.1:0` server: methods,
   bodies, redirects, streaming while timers run, abort before/mid-head/
-  mid-body/timeout, schemes) and `tests/host_crypto.rs` (FIPS 180 / RFC 4231 /
-  RFC 5869 / PBKDF2 / GCM / RFC 3394 vectors and Node-generated fixtures for
-  RSA, EC and AES, embedded — no node at runtime).
-- **Left:** request bodies from a `ReadableStream` are buffered first; no
-  backpressure (the worker pushes chunks as they arrive); no byte streams /
-  BYOB readers / `pipeTo` / `pipeThrough`; no cookies, cache modes or CORS;
+  mid-body/timeout, schemes, download backpressure measured at the server,
+  chunked streamed uploads reaching the server before the body ends, upload
+  errors/aborts/redirects, byte-stream bodies) and `tests/host_crypto.rs`
+  (FIPS 180 / RFC 4231 / RFC 5869 / PBKDF2 / GCM / RFC 3394 / RFC 8032 /
+  RFC 7748 vectors and Node-generated fixtures for RSA, EC, AES and the
+  25519 key formats, embedded — no node at runtime; a test proves timers and
+  microtasks run while RSA keygen and PBKDF2 are in flight).
+- **Left:** streamed uploads always use a direct HTTP/1.1 connection (no
+  proxy, no HTTP/2) and there is no `duplex: 'full'`; rsurl itself buffers a
+  compressed body that is chunked, `deflate`-coded or multi-layer, so for
+  those the socket is drained before backpressure applies; no cookies, cache
+  modes or CORS;
   `kataan run` of a *plain script* (not an ESM/CommonJS entry) installs only
   the timers, so `fetch`/`crypto` are available to module and CommonJS entries
-  and embedders calling `host::install_all`. WebCrypto runs synchronously
-  (a settled promise), so large RSA `generateKey` stalls the loop; no
-  Ed25519/X25519, AES-KWP, or private RSA JWKs without CRT parameters.
+  and embedders calling `host::install_all`. No Ed448/X448, AES-KWP
+  (RFC 5649, not a WebCrypto algorithm), or private RSA JWKs without CRT
+  parameters.
 
 ### 4.5 Node-compat builtins — **core I/O modules landed** (fs, events, stream, assert, child_process)
 
