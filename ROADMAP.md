@@ -1065,12 +1065,57 @@ through `kataan run` by `tests/host_cjs.rs`).
 `FormData`, `EventTarget`/`Event`, `MessageChannel`/`MessagePort`, `WebSocket`,
 `btoa` + base64 helpers, timers as globals.
 
-### 4.4 `fetch` + crypto (own crates)
+### 4.4 `fetch` + crypto (own crates) — **landed**
 
 `fetch` (+ `Headers`/`Request`/`Response`/`Blob`/`FormData`, redirects, abort,
 streaming bodies) over `rsurl` with `purecrypto` TLS; **`crypto`**
-(`getRandomValues`/`randomUUID` done; `subtle` digest/HMAC/AES/RSA/ECDSA/keys)
+(`getRandomValues`/`randomUUID`; `subtle` digest/HMAC/AES/RSA/ECDSA/keys)
 over `purecrypto`.
+
+**Status (2026-12-06).** Features `fetch` (`dep:rsurl`, HTTP-only build on its
+`purecrypto-tls` backend; now in the default set) and `crypto`.
+
+- **`fetch`** (`src/host/fetch.rs` + `js/fetch.js`): `Headers` (validation,
+  sorted/combined iteration, `getSetCookie`, immutable guard on fetched
+  responses), `Request` (method normalization/forbidden methods, enums,
+  `signal` following, body moved from an input request, `clone`), `Response`
+  (`error`/`redirect`/`json`, null-body statuses, `clone` via `tee`), the body
+  mixin (`text`/`json`/`arrayBuffer`/`bytes`/`blob`/`formData` — URL-encoded
+  and multipart — `body`, `bodyUsed`). Each HTTP exchange runs on a worker
+  thread posting head → chunks → outcome as completions into the event loop
+  (`src/host/pending.rs`); the loop sleeps on them, bounded by the next timer,
+  and while I/O is in flight the virtual timer clock follows real time (so
+  `AbortSignal.timeout` races the transfer). `response.body` is a
+  `ReadableStream` fed while the download runs. Redirects follow the Fetch
+  spec (`follow`/`error`/`manual`, 20 hops, 301/302 POST and 303 → GET with
+  body headers dropped, credentials dropped cross-origin, non-HTTP(S) targets
+  rejected); `redirected`/`url` reflect the chain. `AbortSignal` rejects with
+  its reason and tears down the socket (`rsurl::CancelToken`), also mid-body.
+  `data:` URLs decode in-process; `file:` and other schemes reject like Node
+  (`TypeError: fetch failed` + `cause`). HTTPS + gzip/br decoding via rsurl.
+  Also defined where absent: `ReadableStream` (default readers, `tee`,
+  async iteration, `from`), `Blob`, `File`, `FormData`, `DOMException`
+  (`AbortSignal` reasons are now `DOMException`s).
+- **`crypto`** (`src/host/subtle/`): `getRandomValues` (integer typed arrays,
+  65536-byte quota), `randomUUID`, and `crypto.subtle` — `digest` (SHA-1/256/
+  384/512), HMAC, AES-GCM/CBC/CTR/KW, PBKDF2, HKDF, ECDSA + ECDH (P-256/384/
+  521), RSASSA-PKCS1-v1_5, RSA-PSS, RSA-OAEP; `generateKey`, `importKey`/
+  `exportKey` (raw, jwk, spki, pkcs8 as applicable), `deriveBits`/`deriveKey`,
+  `wrapKey`/`unwrapKey`. `CryptoKey` (not script-constructible) keeps key
+  material in Rust native state; errors are spec-named `DOMException`s.
+- **Tests:** `tests/host_fetch.rs` (local `127.0.0.1:0` server: methods,
+  bodies, redirects, streaming while timers run, abort before/mid-head/
+  mid-body/timeout, schemes) and `tests/host_crypto.rs` (FIPS 180 / RFC 4231 /
+  RFC 5869 / PBKDF2 / GCM / RFC 3394 vectors and Node-generated fixtures for
+  RSA, EC and AES, embedded — no node at runtime).
+- **Left:** request bodies from a `ReadableStream` are buffered first; no
+  backpressure (the worker pushes chunks as they arrive); no byte streams /
+  BYOB readers / `pipeTo` / `pipeThrough`; no cookies, cache modes or CORS;
+  `kataan run` of a *plain script* (not an ESM/CommonJS entry) installs only
+  the timers, so `fetch`/`crypto` are available to module and CommonJS entries
+  and embedders calling `host::install_all`. WebCrypto runs synchronously
+  (a settled promise), so large RSA `generateKey` stalls the loop; no
+  Ed25519/X25519, AES-KWP, or private RSA JWKs without CRT parameters.
 
 ### 4.5 Node-compat builtins — **core I/O modules landed** (fs, events, stream, assert, child_process)
 

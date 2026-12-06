@@ -153,7 +153,6 @@ impl Bridge {
     }
 
     /// A fresh `ArrayBuffer` holding a copy of `bytes`.
-    #[allow(dead_code)]
     pub(crate) fn array_buffer(self, cx: &mut Ctx<'_>, bytes: &[u8]) -> Result<NanBox, NanBox> {
         let u = self.u8array(cx, bytes)?;
         cx.get(u, "buffer")
