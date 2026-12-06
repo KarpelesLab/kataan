@@ -867,10 +867,16 @@ impl<M: Deref<Target = Module>> Store<M> {
                         }
                     }
                 }
-                Op::Call(_) | Op::CallIndirect { .. } => {
-                    let addr = if let Op::Call(f) = op {
+                Op::Call(_)
+                | Op::CallIndirect { .. }
+                | Op::ReturnCall(_)
+                | Op::ReturnCallIndirect { .. } => {
+                    let tail = matches!(op, Op::ReturnCall(_) | Op::ReturnCallIndirect { .. });
+                    let addr = if let Op::Call(f) | Op::ReturnCall(f) = op {
                         idata.funcs[f as usize]
-                    } else if let Op::CallIndirect { ty, table } = op {
+                    } else if let Op::CallIndirect { ty, table }
+                    | Op::ReturnCallIndirect { ty, table } = op
+                    {
                         let i = pop!() as u32;
                         let t = &tables[idata.tables[table as usize] as usize];
                         let slot = *t
@@ -888,9 +894,50 @@ impl<M: Deref<Target = Module>> Store<M> {
                     } else {
                         0
                     };
+                    if tail {
+                        // Drop the current frame: slide the callee's arguments
+                        // down to this frame's base.
+                        let n = funcs[addr as usize].ty().params.len();
+                        let len = stack.len();
+                        if n != 0 && fp + n != len {
+                            stack.copy_within(len - n..len, fp);
+                        }
+                        stack.truncate(fp + n);
+                    }
                     match &funcs[addr as usize] {
                         FuncInst::Host { id, ty } => {
                             call_host(*id, ty, stack, host, &mut HostMemories(mems))?;
+                            if tail {
+                                // The host's results are this frame's results.
+                                match frames.pop() {
+                                    None => return Ok(()),
+                                    Some(f) => {
+                                        inst = f.inst as usize;
+                                        code_idx = f.code as usize;
+                                        module = &modules[inst];
+                                        code = &module.code[code_idx];
+                                        idata = &instances[inst];
+                                        pc = f.pc as usize;
+                                        fp = f.fp as usize;
+                                    }
+                                }
+                            }
+                        }
+                        FuncInst::Wasm {
+                            inst: ni, code: nc, ..
+                        } if tail => {
+                            inst = *ni as usize;
+                            code_idx = *nc as usize;
+                            module = &modules[inst];
+                            code = &module.code[code_idx];
+                            idata = &instances[inst];
+                            if stack.len() + code.locals.len() > MAX_STACK_SLOTS {
+                                return trap("call stack exhausted");
+                            }
+                            for t in &code.locals {
+                                stack.push(if t.is_ref() { NULL_REF } else { 0 });
+                            }
+                            pc = 0;
                         }
                         FuncInst::Wasm {
                             inst: ni, code: nc, ..

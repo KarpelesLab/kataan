@@ -1,8 +1,10 @@
 //! The official WebAssembly spec test suite (`testdata/wasm-spec/core/*.wast`,
-//! tag `wg-2.0`) run through Kataan's WebAssembly engine as a regression gate.
+//! tag `wg-2.0`, plus `proposals/<name>/*.wast` for implemented post-2.0
+//! proposals) run through Kataan's WebAssembly engine as a regression gate.
 //!
 //! Every command of every script (each `module`, `register`, action and
-//! assertion) is one test, identified as `core/<file>.wast:<line>`. The
+//! assertion) is one test, identified by its path under `testdata/wasm-spec/`
+//! and line, e.g. `core/<file>.wast:<line>`. The
 //! known-failing ones are listed in `tests/wasm-spec-status.txt`; the gate
 //! fails when a command outside the ledger fails (a regression) **or** when a
 //! ledgered command now passes (so a fix is locked in by removing its line).
@@ -12,6 +14,7 @@
 //! under every post-MVP feature its module uses (as recorded by the WAT
 //! encoder), and under `mvp` when it uses none.
 
+use kataan::wasm_rt::{FEATURE_EXTENDED_CONST, FEATURE_TAIL_CALL};
 use kataan::wasm_spec::{
     F_BULK, F_MULTI_VALUE, F_REF_TYPES, F_SAT, F_SIGN_EXT, Outcome, run_script,
 };
@@ -35,22 +38,42 @@ fn read_ledger() -> BTreeSet<String> {
         .collect()
 }
 
-const PROPOSALS: [(&str, u32); 5] = [
+const PROPOSALS: [(&str, u32); 7] = [
     ("sign-ext", F_SIGN_EXT),
     ("sat-conversion", F_SAT),
     ("multi-value", F_MULTI_VALUE),
     ("bulk-memory", F_BULK),
     ("reference-types", F_REF_TYPES),
+    ("extended-const", FEATURE_EXTENDED_CONST),
+    ("tail-call", FEATURE_TAIL_CALL),
 ];
+
+/// Every `.wast` under `dir`, recursively, as `(path relative to base, path)`.
+fn collect(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.filter_map(Result::ok) {
+        let p = e.path();
+        if p.is_dir() {
+            collect(base, &p, out);
+        } else if p.extension().is_some_and(|x| x == "wast") {
+            let rel = p
+                .strip_prefix(base)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, p));
+        }
+    }
+}
 
 #[test]
 fn wasm_spec_suite() {
-    let dir = root().join("testdata/wasm-spec/core");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .expect("testdata/wasm-spec/core is vendored")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "wast"))
-        .collect();
+    let base = root().join("testdata/wasm-spec");
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    collect(&base, &base.join("core"), &mut files);
+    collect(&base, &base.join("proposals"), &mut files);
     files.sort();
     assert!(!files.is_empty(), "no .wast files found");
 
@@ -67,8 +90,8 @@ fn wasm_spec_suite() {
     let mut per_file: Vec<(String, usize, usize)> = Vec::new();
     let mut per_prop: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     let mut total = (0usize, 0usize);
-    for path in &files {
-        let name = format!("core/{}", path.file_name().unwrap().to_string_lossy());
+    for (name, path) in &files {
+        let name = name.clone();
         if let Some(f) = &filter
             && !name.contains(f.as_str())
         {
@@ -115,7 +138,7 @@ fn wasm_spec_suite() {
         per_file.push((name, pass, outcomes.len()));
     }
 
-    eprintln!("\nWebAssembly spec suite (wg-2.0 core), per file:");
+    eprintln!("\nWebAssembly spec suite (wg-2.0 core + proposals), per file:");
     for (n, p, t) in &per_file {
         if p != t {
             eprintln!("  {n:40} {p:6}/{t:<6}");
@@ -131,8 +154,8 @@ fn wasm_spec_suite() {
 
     if std::env::var("KATAAN_WASM_SPEC_BLESS").is_ok_and(|v| v == "1") {
         let mut out = String::from(
-            "# WebAssembly spec-suite known-failures ledger (testdata/wasm-spec/, tag wg-2.0).\n\
-             # One `core/<file>.wast:<line>` per failing command. Regenerate with\n\
+            "# WebAssembly spec-suite known-failures ledger (paths under testdata/wasm-spec/).\n\
+             # One `<dir>/<file>.wast:<line>` per failing command. Regenerate with\n\
              # KATAAN_WASM_SPEC_BLESS=1 cargo test --test wasm_spec_suite. Target: empty.\n",
         );
         for (id, why) in &fails {

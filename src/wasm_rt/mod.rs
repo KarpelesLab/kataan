@@ -54,6 +54,10 @@ pub const FEATURE_MULTI_VALUE: u32 = 4;
 pub const FEATURE_BULK: u32 = 8;
 /// Feature bit: reference types.
 pub const FEATURE_REF_TYPES: u32 = 16;
+/// Feature bit: extended constant expressions (`i32/i64.add/sub/mul`).
+pub const FEATURE_EXTENDED_CONST: u32 = 32;
+/// Feature bit: tail calls (`return_call`, `return_call_indirect`).
+pub const FEATURE_TAIL_CALL: u32 = 64;
 
 /// The bit pattern of a null reference in the engine's untyped value slots.
 pub(crate) const NULL_REF: u64 = u64::MAX;
@@ -388,6 +392,13 @@ pub(crate) enum Op {
     Return,
     Call(u32),
     CallIndirect {
+        ty: u32,
+        table: u32,
+    },
+    /// `return_call`: a call that replaces the current frame.
+    ReturnCall(u32),
+    /// `return_call_indirect`.
+    ReturnCallIndirect {
         ty: u32,
         table: u32,
     },

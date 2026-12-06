@@ -1,3 +1,3 @@
-# WebAssembly spec-suite known-failures ledger (testdata/wasm-spec/, tag wg-2.0).
-# One `core/<file>.wast:<line>` per failing command. Regenerate with
+# WebAssembly spec-suite known-failures ledger (paths under testdata/wasm-spec/).
+# One `<dir>/<file>.wast:<line>` per failing command. Regenerate with
 # KATAAN_WASM_SPEC_BLESS=1 cargo test --test wasm_spec_suite. Target: empty.

@@ -1528,7 +1528,12 @@ impl Ctx {
                 out.push(0x10);
                 leb_u(u64::from(f), out);
             }
-            "call_indirect" => {
+            "return_call" => {
+                let f = self.funcs.resolve(need(c)?)?;
+                out.push(0x12);
+                leb_u(u64::from(f), out);
+            }
+            "call_indirect" | "return_call_indirect" => {
                 let t = match c.idx() {
                     Some(a) => self.tables.resolve(a)?,
                     None => 0,
@@ -1538,7 +1543,7 @@ impl Ctx {
                 }
                 let tu = parse_typeuse(c, false, true)?;
                 let ti = self.resolve_typeuse(&tu)?;
-                out.push(0x11);
+                out.push(if kw == "call_indirect" { 0x11 } else { 0x13 });
                 leb_u(u64::from(ti), out);
                 leb_u(u64::from(t), out);
             }

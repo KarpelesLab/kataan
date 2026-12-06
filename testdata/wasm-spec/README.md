@@ -7,8 +7,18 @@ specification repository, <https://github.com/WebAssembly/spec>, directory
 (MVP, sign-extension, non-trapping float-to-int, multi-value, bulk memory,
 reference types). The `simd/` subdirectory is not vendored yet.
 
+`proposals/` holds the new tests of post-2.0 proposals the engine implements,
+copied from each proposal's repository (same layout, same license):
+
+- `proposals/tail-call/` — `return_call.wast`, `return_call_indirect.wast` from
+  <https://github.com/WebAssembly/tail-call> `test/core/` (commit
+  `a6003d06aefef41e20a3e36fe2e500062555c895`);
+- `proposals/extended-const/` — `global.wast`, `data.wast`, `elem.wast` from
+  <https://github.com/WebAssembly/extended-const> `test/core/` (commit
+  `8d4f6aa2b00a8e7c0174410028625c6a176db8a1`).
+
 The files are unmodified. They are licensed under the Apache License 2.0 (the
-license of the spec repository's `test/` tree); see `LICENSE` in this
+license of the spec and proposal repositories' `test/` trees); see `LICENSE` in this
 directory.
 
 The gate that runs them is `tests/wasm_spec_suite.rs`, with the known-failure

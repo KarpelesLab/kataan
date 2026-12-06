@@ -10,8 +10,8 @@
 use super::decode::{MAX_PAGES, RawBody, Reader, ref_type, val_type};
 use super::{
     BrTarget, Code, ConstExpr, ConstOp, DataMode, ElemMode, ExternKind, FEATURE_BULK,
-    FEATURE_MULTI_VALUE, FEATURE_REF_TYPES, FEATURE_SAT, FEATURE_SIGN_EXT, FuncType, ImportDesc,
-    MemArg, Module, Op, ValType, WasmRtError,
+    FEATURE_EXTENDED_CONST, FEATURE_MULTI_VALUE, FEATURE_REF_TYPES, FEATURE_SAT, FEATURE_SIGN_EXT,
+    FEATURE_TAIL_CALL, FuncType, ImportDesc, MemArg, Module, Op, ValType, WasmRtError,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -89,6 +89,15 @@ pub(crate) fn validate_module(m: &mut Module, bodies: &[RawBody]) -> Result<(), 
     }
 
     // Globals: initializers see only the imported globals.
+    let uses_arith = |e: &ConstExpr| e.0.iter().any(|o| matches!(o, ConstOp::Arith(_)));
+    let extended = m.global_inits.iter().any(uses_arith)
+        || m.elems.iter().any(|e| {
+            e.items.iter().any(uses_arith)
+                || matches!(&e.mode, ElemMode::Active { offset, .. } if uses_arith(offset))
+        })
+        || m.datas
+            .iter()
+            .any(|d| matches!(&d.mode, DataMode::Active { offset, .. } if uses_arith(offset)));
     for (i, init) in m.global_inits.iter().enumerate() {
         let gt = m.globals[m.n_global_imports + i];
         check_const(m, init, gt.ty, m.n_global_imports)?;
@@ -149,7 +158,7 @@ pub(crate) fn validate_module(m: &mut Module, bodies: &[RawBody]) -> Result<(), 
         }
     }
 
-    let mut feats = 0u32;
+    let mut feats = if extended { FEATURE_EXTENDED_CONST } else { 0 };
     if m.types.iter().any(|t| t.results.len() > 1) {
         feats |= FEATURE_MULTI_VALUE;
     }
@@ -212,7 +221,20 @@ fn check_const(
                 }
                 stack.push(gt.ty);
             }
-            ConstOp::Arith(_) => return err("constant expression required"),
+            ConstOp::Arith(op) => {
+                // Extended constant expressions: i32/i64 add, sub, mul.
+                let t = if op <= 0x6c {
+                    ValType::I32
+                } else {
+                    ValType::I64
+                };
+                let b = stack.pop();
+                let a = stack.pop();
+                if a != Some(t) || b != Some(t) {
+                    return err("type mismatch");
+                }
+                stack.push(t);
+            }
         }
     }
     if stack.len() != 1 || stack[0] != expect {
@@ -785,6 +807,38 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
             c.pop_many(&p)?;
             c.push_many(&res);
             c.emit(Op::CallIndirect { ty, table });
+        }
+        0x12 => {
+            let f = r.u32()?;
+            let ty = c.m.func_type(f).ok_or(WasmRtError("unknown function"))?;
+            let (p, res) = (ty.params.clone(), ty.results.clone());
+            if res != c.ctrls[0].end {
+                return err("type mismatch");
+            }
+            c.pop_many(&p)?;
+            c.features |= FEATURE_TAIL_CALL;
+            c.emit(Op::ReturnCall(f));
+            c.set_unreachable();
+        }
+        0x13 => {
+            let ty = r.u32()?;
+            let table = r.u32()?;
+            if c.table_elem(table)? != ValType::FuncRef {
+                return err("type mismatch");
+            }
+            let ft =
+                c.m.types
+                    .get(ty as usize)
+                    .ok_or(WasmRtError("unknown type"))?;
+            let (p, res) = (ft.params.clone(), ft.results.clone());
+            if res != c.ctrls[0].end {
+                return err("type mismatch");
+            }
+            c.pop_expect(I32)?;
+            c.pop_many(&p)?;
+            c.features |= FEATURE_TAIL_CALL;
+            c.emit(Op::ReturnCallIndirect { ty, table });
+            c.set_unreachable();
         }
         0x1a => {
             c.pop()?;
