@@ -1486,13 +1486,14 @@ fn emit_call_value(
 }
 
 /// `new C(args…)` (`Construct`) as a native call sequence: the x86-64
-/// tier's leaf `jit_construct_info` checks the constructor against the site
-/// and makes the `this` `[[Construct]]` starts with (only a plain one is
-/// taken here: a derived constructor's unbound `this`, or a constructor
-/// whose body is another function's, a forwarding default constructor's,
-/// is the slow path); the header then marks a construct and carries
-/// `new.target` (the constructor); a returned heap value goes through
-/// `jit_helper_construct_result` (an object is the result, else `this`).
+/// tier's leaf `jit_construct_info` checks the constructor against the site,
+/// makes the `this` `[[Construct]]` starts with (a fresh object, or a
+/// derived constructor's unbound sentinel) and reports the function whose
+/// body runs (past forwarding default constructors) and its captures; the
+/// header then marks a construct and carries `new.target` (the
+/// constructor); a returned heap value — or any value, with `this` unbound —
+/// goes through `jit_helper_construct_result` (an object is the result,
+/// else `this`; a derived constructor's checks).
 /// The slow path is `jit_helper_construct`, which fills the site.
 fn emit_construct(
     a: &mut A64Assembler,
@@ -1555,15 +1556,21 @@ fn emit_native_call(
         a.mov_imm(9, u64::MAX);
         a.cmp(0, 9);
         a.b_cond(Cond::Eq, slow_free);
-        a.mov(8, 0);
-        // (A plain `this`: a heap object, not a derived constructor's
-        // unbound sentinel.)
-        a.ldr(9, SP, 0);
-        a.mov_imm(10, NanBox::handle(0).to_bits());
-        a.cmp(9, 10);
-        a.b_cond(Cond::Lo, slow_free);
+        // The callee: the function whose body runs (the constructor's
+        // own, or past forwarding default constructors the one they
+        // forward to) — its key (x10) and captures (x12) as the leaf
+        // reported them; x9 the constructor value (the header's callee and
+        // `new.target`). `this` is what `[[Construct]]` starts with: a
+        // fresh object, or a derived constructor's unbound sentinel.
+        a.mov(10, 0);
+        a.mov(12, 1);
+        a.ldr(9, REGS, slot(callee));
     }
     let slow = slow_at;
+    let decoded = a.new_label();
+    if construct.is_some() {
+        a.b(decoded);
+    }
     // The callee: a VM closure's key (x10) and captures (x12).
     a.ldr(9, REGS, slot(callee));
     a.mov_imm(10, NanBox::handle(0).to_bits());
@@ -1592,11 +1599,7 @@ fn emit_native_call(
     a.bind(have_caps);
     a.ldr_w(10, 14, i64::from(l.off_vmfn_func));
     a.add_shifted(10, 10, 11, Shift::Lsl, 32);
-    if construct.is_some() {
-        // (The constructor runs its own body: not a forwarding one's.)
-        a.cmp(10, 8);
-        a.b_cond(Cond::Ne, slow);
-    }
+    a.bind(decoded);
     // A way of the site holding it: x15 = the entry, x17 = the window size
     // (not x16: a load whose displacement does not encode computes its
     // address there, and the depth checks below read `Realm` fields at
@@ -1706,8 +1709,11 @@ fn emit_native_call(
     if let Some((_, result)) = construct {
         // `this` unless the body returned an object (a heap value: the
         // helper decides); the slot released first.
+        // A derived constructor's (`this` started unbound) is the helper's
+        // to validate whatever it is.
         let use_this = a.new_label();
         let have = a.new_label();
+        let check = a.new_label();
         a.ldr(1, SP, 0);
         a.add_imm(SP, SP, 16);
         a.mov_imm(9, NanBox::jit_throw_bits());
@@ -1716,6 +1722,7 @@ fn emit_native_call(
         a.mov_imm(9, NanBox::handle(0).to_bits());
         a.cmp(0, 9);
         a.b_cond(Cond::Lo, use_this); // (also the fall-off sentinel)
+        a.bind(check);
         a.mov(2, 1);
         a.mov(1, 0);
         a.mov(0, CTX);
@@ -1725,6 +1732,9 @@ fn emit_native_call(
         a.b_cond(Cond::Eq, thrown);
         a.b(have);
         a.bind(use_this);
+        a.mov_imm(9, NanBox::tdz().to_bits());
+        a.cmp(1, 9);
+        a.b_cond(Cond::Eq, check);
         a.mov(0, 1);
         a.bind(have);
         a.str(0, REGS, slot(dst));

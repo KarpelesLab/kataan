@@ -1654,6 +1654,9 @@ pub(super) fn generic_region_op(op: &GenericOp, bc: &Op, sa: u8) -> bool {
         | GenericOp::CallKey { .. } => true,
         // An inlined call's guard and end (`super::inline`): no call.
         GenericOp::InlineGuard { .. } | GenericOp::InlineLeave => true,
+        // A literal's or a class field's define: its transition cache's add
+        // inline, else its helper (a call, `region_call_in`).
+        GenericOp::InitProp { .. } => true,
         // A guard's type test (inline, its slow path a pure check).
         GenericOp::PlainPrims { .. } => true,
         // `!x` (a boolean or Number inline) and an array iteration's step in
@@ -1887,6 +1890,8 @@ fn region_call_in(op: &GenericOp, bc: &Op, sa: u8, nest: bool) -> bool {
         // (`jit::emit_got_math`).
         GenericOp::CallWithMethod { .. } => super::inline_math_got(bc).is_none(),
         GenericOp::CallValue { .. } | GenericOp::CallKey { .. } => true,
+        // (A define's helper: it may grow or convert the object.)
+        GenericOp::InitProp { .. } => true,
         // A captured binding's read: its fast path is loads, and its slow
         // path leaves a fast version for the plain copy (`spec_bail`).
         GenericOp::CellGet { .. } => false,
