@@ -2277,8 +2277,6 @@ fn hosted_ctx_in<'a>(realm: Box<Realm>, host: Option<&'a mut dyn VmHost>) -> Ctx
         #[cfg(all(feature = "jit", jit_native))]
         exec_op_ic: Vec::new(),
         #[cfg(all(feature = "jit", jit_native))]
-        jit_site_memo: None,
-        #[cfg(all(feature = "jit", jit_native))]
         exec_op_ics: alloc::collections::BTreeMap::new(),
         in_realm: None,
     }
@@ -6205,11 +6203,6 @@ struct Ctx<'a> {
     exec_op_ics: alloc::collections::BTreeMap<usize, (u8, String, PropertyCache)>,
     #[cfg(all(feature = "jit", jit_native))]
     exec_op_ic: Vec<PropertyCache>,
-    /// The compiled body whose handed-back ops were last mapped to their pc
-    /// for a stack trace (`jit_tier::note_jit_site`): its bytecode's address
-    /// range and the body.
-    #[cfg(all(feature = "jit", jit_native))]
-    jit_site_memo: Option<(usize, usize, alloc::rc::Rc<crate::jit::JitProto>)>,
     /// The host realm (a `$262.createRealm()` index) this run executes in,
     /// when not the main one: closures it creates belong to that realm.
     in_realm: Option<usize>,
@@ -6463,8 +6456,6 @@ pub fn run_program(
             #[cfg(all(feature = "jit", jit_native))]
             exec_op_ic: Vec::new(),
             #[cfg(all(feature = "jit", jit_native))]
-            jit_site_memo: None,
-            #[cfg(all(feature = "jit", jit_native))]
             exec_op_ics: alloc::collections::BTreeMap::new(),
             in_realm: None,
         };
@@ -6518,8 +6509,6 @@ pub fn run_program_capturing(
             pending_new_target: None,
             #[cfg(all(feature = "jit", jit_native))]
             exec_op_ic: Vec::new(),
-            #[cfg(all(feature = "jit", jit_native))]
-            jit_site_memo: None,
             #[cfg(all(feature = "jit", jit_native))]
             exec_op_ics: alloc::collections::BTreeMap::new(),
             in_realm: None,
@@ -7339,6 +7328,9 @@ fn ensure_jit(
         };
         jit_tier::jit_log(id, &funcs[id], &what);
     }
+    if let Some(j) = &compiled {
+        jit_tier::register_body(id, j);
+    }
     funcs[id].tier.set_jit(compiled.clone());
     cache.insert(id, compiled.clone());
     compiled
@@ -7431,8 +7423,6 @@ pub fn run(realm: &mut Realm, program: &[Op], register_count: usize) -> Result<N
             pending_new_target: None,
             #[cfg(all(feature = "jit", jit_native))]
             exec_op_ic: Vec::new(),
-            #[cfg(all(feature = "jit", jit_native))]
-            jit_site_memo: None,
             #[cfg(all(feature = "jit", jit_native))]
             exec_op_ics: alloc::collections::BTreeMap::new(),
             in_realm: None,
@@ -33433,8 +33423,6 @@ mod generic_jit_tests {
             pending_new_target: None,
             #[cfg(all(feature = "jit", jit_native))]
             exec_op_ic: Vec::new(),
-            #[cfg(all(feature = "jit", jit_native))]
-            jit_site_memo: None,
             #[cfg(all(feature = "jit", jit_native))]
             exec_op_ics: alloc::collections::BTreeMap::new(),
             in_realm: None,

@@ -1322,6 +1322,7 @@ fn recompile(
     }
     // The old code stays alive with the function: compiled callers may hold
     // its address.
+    register_body(id, &new);
     proto.tier.replace_jit(Rc::clone(&new));
     if let Some(d) = ctx.jit_rt.direct.get_mut(id)
         && let Some(prev) = d.as_mut()
@@ -2553,23 +2554,22 @@ pub(crate) fn patch_cache_throw(ctx: &mut Ctx, funcs: &[FnProto], cache: usize, 
     if ctx.realm.vm_stack_patch.is_none() {
         return;
     }
-    let Some(proto) = ctx
+    // The body owning the cache: the innermost record's function's, or one
+    // a compiled caller entered with no record.
+    let own = ctx
         .realm
         .vm_frames
         .last()
         .and_then(|f| funcs.get(f.func as usize))
-    else {
-        return;
-    };
-    for j in proto.tier.bodies() {
-        if let Some(body_pc) = j.cache_site_pc(cache) {
-            let pc = j.orig_pc(body_pc);
-            if pc != usize::MAX {
-                ctx.realm
-                    .patch_stack_site(*v, crate::realm::FrameRec::pc_site(pc));
-            }
-            return;
-        }
+        .map(|p| p.tier.bodies())
+        .unwrap_or_default();
+    let found = own
+        .into_iter()
+        .chain(live_bodies())
+        .find_map(|j| Some((j.cache_site_pc(cache)?, j.bytecode_span()?.0)));
+    if let Some((body_pc, lo)) = found {
+        let op = lo + body_pc * core::mem::size_of::<Op>();
+        ctx.realm.patch_stack_site(*v, (op as u64) | 1);
     }
 }
 
@@ -2590,55 +2590,99 @@ fn note_jit_site_raw(ctx: *mut core::ffi::c_void, op: &Op) {
 }
 
 /// Notes the op `op` compiled code hands back as where the innermost
-/// activation is (`Realm::vm_site`), for the stack an error it makes (or an
-/// op's throw) captures: its pc in the function's own bytecode. The body
-/// the op belongs to is the innermost frame record's function's (one of its
-/// compiled bodies), remembered for the next op (`Ctx::jit_site_memo`). An
-/// op of an inlined callee reports the call it was inlined for.
-fn note_jit_site(ctx: &mut Ctx, funcs: &[FnProto], op: &Op) {
-    let a = core::ptr::from_ref(op) as usize;
-    let size = core::mem::size_of::<Op>();
-    let pc_of = |j: &crate::jit::JitProto, lo: usize| -> usize {
-        let mut body_pc = (a - lo) / size;
-        loop {
-            let own = j.orig_pc(body_pc);
-            if own != usize::MAX || body_pc == 0 {
-                return own;
-            }
-            body_pc -= 1;
-        }
-    };
-    let site = |pc: usize| {
-        if pc == usize::MAX {
-            0
-        } else {
-            crate::realm::FrameRec::pc_site(pc)
-        }
-    };
-    if let Some((lo, hi, j)) = &ctx.jit_site_memo
-        && (*lo..*hi).contains(&a)
-    {
-        ctx.realm.vm_site = site(pc_of(j, *lo));
-        return;
+/// activation is (`Realm::vm_site`): its address, tagged (see
+/// [`crate::realm::FrameRec::site`]), which a stack capture maps to the
+/// function and pc — and the inlined activations — it belongs to through
+/// the bodies registered as they were compiled ([`resolve_op_site`]).
+#[inline]
+fn note_jit_site(ctx: &mut Ctx, _funcs: &[FnProto], op: &Op) {
+    ctx.realm.vm_site = (core::ptr::from_ref(op) as usize as u64) | 1;
+}
+
+/// The activations an op of compiled code at address `addr` (a tagged site
+/// word's) runs in, innermost first, as `(function id, pc)`: the inlined
+/// callees whose op it is, then the function whose body it is. `None` for
+/// an op of no registered body.
+pub(crate) fn resolve_op_site(addr: usize) -> Option<alloc::vec::Vec<(u32, usize)>> {
+    let (lo, _, func, j) = registered_body(addr)?;
+    let mut chain = j.inline_chain((addr - lo) / core::mem::size_of::<Op>());
+    if let Some(last) = chain.last_mut() {
+        last.0 = func;
     }
-    ctx.realm.vm_site = 0;
-    let Some(proto) = ctx
-        .realm
-        .vm_frames
-        .last()
-        .and_then(|f| funcs.get(f.func as usize))
-    else {
+    Some(chain)
+}
+
+std::thread_local! {
+    /// The compiled generic bodies of this thread by their bytecode's
+    /// address range (start → end, function id, body), for
+    /// [`resolve_op_site`].
+    #[allow(clippy::type_complexity)]
+    static BODIES: core::cell::RefCell<
+        alloc::collections::BTreeMap<usize, (usize, u32, alloc::rc::Weak<crate::jit::JitProto>)>,
+    > = const { core::cell::RefCell::new(alloc::collections::BTreeMap::new()) };
+}
+
+/// Registers `j`, a compiled body of function `id`, for [`resolve_op_site`]
+/// (a stack trace maps its handed-back ops to their function and pc). The
+/// entries of bodies freed since are dropped as the registry grows.
+pub(super) fn register_body(id: usize, j: &Rc<crate::jit::JitProto>) {
+    let Some((lo, hi)) = j.bytecode_span() else {
         return;
     };
-    for j in proto.tier.bodies() {
-        if let Some((lo, hi)) = j.bytecode_span()
-            && (lo..hi).contains(&a)
+    let id = u32::try_from(id).unwrap_or(u32::MAX);
+    BODIES.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.get(&lo)
+            .is_some_and(|e| e.1 == id && e.0 == hi && e.2.strong_count() > 0)
         {
-            ctx.realm.vm_site = site(pc_of(&j, lo));
-            ctx.jit_site_memo = Some((lo, hi, j));
             return;
         }
+        if b.len() >= 64 && b.len().is_power_of_two() {
+            b.retain(|_, e| e.2.strong_count() > 0);
+        }
+        b.insert(lo, (hi, id, Rc::downgrade(j)));
+    });
+}
+
+/// Where an activation of function `caller` is that entered function
+/// `callee` with a compiled native call (which notes no site): the pc of
+/// its one compiled call site that has entered `callee` (`None` when there
+/// is no such site, or several).
+pub(crate) fn caller_site_of(caller: u32, callee: u32) -> Option<usize> {
+    let bodies: alloc::vec::Vec<Rc<crate::jit::JitProto>> = BODIES.with(|b| {
+        b.borrow()
+            .values()
+            .filter(|e| e.1 == caller)
+            .filter_map(|e| e.2.upgrade())
+            .collect()
+    });
+    let mut found = None;
+    for j in bodies {
+        for body_pc in j.call_pcs_to(callee) {
+            let pc = j.orig_pc(body_pc);
+            if pc == usize::MAX || found.is_some_and(|f| f != pc) {
+                return None;
+            }
+            found = Some(pc);
+        }
     }
+    found
+}
+
+/// Every registered body still alive.
+fn live_bodies() -> alloc::vec::Vec<Rc<crate::jit::JitProto>> {
+    BODIES.with(|b| b.borrow().values().filter_map(|e| e.2.upgrade()).collect())
+}
+
+/// The registered body whose bytecode holds address `a`: its range, its
+/// function id and the body.
+fn registered_body(a: usize) -> Option<(usize, usize, u32, Rc<crate::jit::JitProto>)> {
+    BODIES.with(|b| {
+        let b = b.borrow();
+        let (&lo, (hi, id, w)) = b.range(..=a).next_back()?;
+        let j = w.upgrade()?;
+        ((lo..*hi).contains(&a) && j.bytecode_span() == Some((lo, *hi))).then(|| (lo, *hi, *id, j))
+    })
 }
 
 /// Whether compiled code's handed-back `Op::DefineMethod` runs its
@@ -3646,6 +3690,7 @@ pub(super) fn call_hosted(
     }
     let caps = caps.as_ptr();
     let jit = direct_target(proto)?;
+    register_body(fid as usize, &jit);
     let n_regs = jit.n_regs();
     if jit.native_entry().is_none() || n_regs < proto.n_regs {
         return None;
@@ -5116,6 +5161,7 @@ fn direct_jit(ctx: &mut Ctx, proto: &FnProto, id: usize) -> Option<Rc<crate::jit
         Some(Some(j)) => Some(Rc::clone(j)),
         _ => {
             let j = direct_target(proto)?;
+            register_body(id, &j);
             if ctx.jit_rt.direct.len() <= id {
                 ctx.jit_rt.direct.resize(id + 1, None);
             }
@@ -7706,7 +7752,6 @@ mod direct_memo_tests {
             pending_callee: None,
             pending_new_target: None,
             exec_op_ic: Vec::new(),
-            jit_site_memo: None,
             exec_op_ics: alloc::collections::BTreeMap::new(),
             in_realm: None,
         }

@@ -6058,6 +6058,80 @@ impl JitProto {
         })
     }
 
+    /// The activations that body pc `pc` runs in, innermost first, as
+    /// `(function id, pc)` — the inlined callees whose op it is (from their
+    /// `Op::InlineGuard`s outward), each at its own pc — ending with
+    /// `(u32::MAX, own pc)` for the function's own. Just that last entry for a
+    /// body that inlined nothing. (Stack traces: `nbvm::stack_trace`.)
+    #[must_use]
+    pub(crate) fn inline_chain(&self, pc: usize) -> Vec<(u32, usize)> {
+        let (Some(m), Some(ops)) = (&self.pc_map, self.bytecode.as_deref()) else {
+            return alloc::vec![(u32::MAX, pc)];
+        };
+        let mut chain = Vec::new();
+        let mut p = pc;
+        loop {
+            match m.2.get(p).copied() {
+                Some(src) if src != inline::NO_SRC => {
+                    chain.push(((src >> 32) as u32, (src & 0xffff_ffff) as usize));
+                }
+                _ => {
+                    chain.push((u32::MAX, self.orig_pc(p)));
+                    return chain;
+                }
+            }
+            // The guard that opened the inlined activation `p` runs in (the
+            // caller's op): the nearest one before it not closed since.
+            let mut depth = 0usize;
+            let mut q = p;
+            let guard = loop {
+                if q == 0 || chain.len() > 64 {
+                    break None;
+                }
+                q -= 1;
+                match ops.get(q) {
+                    Some(crate::nbvm::Op::InlineLeave) => depth += 1,
+                    Some(crate::nbvm::Op::InlineGuard { .. }) if depth == 0 => break Some(q),
+                    Some(crate::nbvm::Op::InlineGuard { .. }) => depth -= 1,
+                    _ => {}
+                }
+            };
+            match guard {
+                Some(g) => p = g,
+                None => {
+                    chain.push((u32::MAX, usize::MAX));
+                    return chain;
+                }
+            }
+        }
+    }
+
+    /// The body pcs of the call sites whose native call sequence may have
+    /// entered function `func` (one of their cached callees): where an
+    /// activation of this body that called it natively is (stack traces).
+    #[must_use]
+    pub(crate) fn call_pcs_to(&self, func: u32) -> Vec<usize> {
+        let Some(s) = self.sites.as_ref() else {
+            return Vec::new();
+        };
+        s.call_pcs
+            .iter()
+            .filter(|&&(_, site)| {
+                s.calls.get(usize::from(site)).is_some_and(|c| {
+                    // SAFETY: a read of the site's cached callees while the
+                    // body is suspended in a call (single-threaded: nothing
+                    // writes the cache meanwhile).
+                    #[allow(unsafe_code)]
+                    let c = unsafe { &*c.get() };
+                    c.targets
+                        .iter()
+                        .any(|t| t.key != CallSite::EMPTY && (t.key & 0xffff_ffff) as u32 == func)
+                })
+            })
+            .map(|&(pc, _)| pc as usize)
+            .collect()
+    }
+
     /// The body pc of the property site whose inline cache is at address
     /// `cache` (one of this body's `GetProp`/`SetProp` sites), if it is one
     /// (a stack trace maps a property helper's throw to its op).

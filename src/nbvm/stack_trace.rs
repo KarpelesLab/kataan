@@ -15,9 +15,8 @@
 //! `at async f (…)`, or `at file:line:col` for top-level code.
 //!
 //! An engine-thrown error (a `TypeError` an op raises) does not know, when it
-//! is made, which op of the innermost activation raises it: the capture
-//! leaves that position to the unwinding (`Realm::patch_stack_site`), which
-//! calls [`patch_innermost`] with the throwing op's pc.
+//! is made, which op of the innermost activation raises it: the unwinding
+//! captures it again from the throwing op (`Realm::patch_stack_site`).
 //!
 //! Pure, safe `alloc`-only Rust.
 
@@ -61,8 +60,58 @@ const SLOTS: usize = 6;
 pub const DEFAULT_LIMIT: usize = 10;
 
 /// The bytecode pc a frame-record site word names (`None`: unknown).
-fn site_pc(site: usize) -> Option<u32> {
-    (site >= 2).then(|| u32::try_from((site >> 1) - 1).unwrap_or(u32::MAX))
+fn site_pc(site: u64) -> Option<u32> {
+    (site >= 2 && site & 1 == 0).then(|| u32::try_from((site >> 1) - 1).unwrap_or(u32::MAX))
+}
+
+/// The activations a compiled-code site word (an odd `op address | 1`)
+/// names, innermost first, as `(function id, pc)`: the inlined callees whose
+/// op it is, then the function whose body it is. `None` when it names none.
+fn op_site_chain(site: u64) -> Option<Vec<(u32, usize)>> {
+    if site & 1 == 0 {
+        return None;
+    }
+    #[cfg(all(feature = "jit", jit_native))]
+    {
+        super::jit_tier::resolve_op_site(usize::try_from(site & !1).ok()?)
+    }
+    #[cfg(not(all(feature = "jit", jit_native)))]
+    {
+        None
+    }
+}
+
+/// The pc of an activation of `caller` that entered `callee` by a compiled
+/// native call (which notes no site), when its compiled body has one call
+/// site that did.
+fn hidden_caller_pc(caller: u32, callee: u32) -> Option<u32> {
+    #[cfg(all(feature = "jit", jit_native))]
+    {
+        super::jit_tier::caller_site_of(caller, callee).and_then(|p| u32::try_from(p).ok())
+    }
+    #[cfg(not(all(feature = "jit", jit_native)))]
+    {
+        let _ = (caller, callee);
+        None
+    }
+}
+
+/// The raw-array values of frame `func` at `pc` (`None`: unknown).
+fn frame_vals(
+    func: u32,
+    pc: Option<u32>,
+    flags: u32,
+    this: NanBox,
+    callee: NanBox,
+) -> [NanBox; SLOTS] {
+    [
+        NanBox::number(f64::from(func)),
+        NanBox::number(pc.map_or(-1.0, f64::from)),
+        NanBox::number(f64::from(flags)),
+        this,
+        NanBox::number(0.0),
+        callee,
+    ]
 }
 
 /// Captures at most `limit` of the live activations, innermost first, into
@@ -100,7 +149,39 @@ pub fn capture(
         if vals.len() >= limit * SLOTS {
             break;
         }
-        let pc = site_pc(site);
+        let mut pc = site_pc(site);
+        // A compiled-code site: the activations its op runs in. Those of
+        // inlined callees (and of a compiled activation a compiled caller
+        // entered with no record of its own) come before the record's.
+        if let Some(chain) = op_site_chain(site) {
+            let (own, own_pc) = chain.last().copied().unwrap_or((u32::MAX, usize::MAX));
+            let ours = own == f.func && !is_eval;
+            let extra = if ours {
+                &chain[..chain.len() - 1]
+            } else {
+                &chain[..]
+            };
+            for &(func, p) in extra {
+                if vals.len() >= limit * SLOTS {
+                    break;
+                }
+                vals.extend_from_slice(&frame_vals(
+                    func,
+                    u32::try_from(p).ok(),
+                    0,
+                    NanBox::undefined(),
+                    NanBox::undefined(),
+                ));
+            }
+            pc = if ours {
+                u32::try_from(own_pc).ok()
+            } else {
+                hidden_caller_pc(f.func, own)
+            };
+            if vals.len() >= limit * SLOTS {
+                break;
+            }
+        }
         if is_eval {
             let (line, col) = realm
                 .vm_eval_pos
@@ -116,14 +197,7 @@ pub fn capture(
                 f.callee,
             ]);
         } else {
-            vals.extend_from_slice(&[
-                NanBox::number(f64::from(f.func)),
-                NanBox::number(pc.map_or(-1.0, f64::from)),
-                NanBox::number(f64::from(f.flags)),
-                f.this,
-                NanBox::number(0.0),
-                f.callee,
-            ]);
+            vals.extend_from_slice(&frame_vals(f.func, pc, f.flags, f.this, f.callee));
         }
     }
     if vals.is_empty() {
@@ -131,40 +205,9 @@ pub fn capture(
     }
     let arr = realm.new_array(vals);
     if let Some(e) = provisional {
-        realm.vm_stack_patch = Some((e.to_raw(), n));
+        realm.vm_stack_patch = Some((e.to_raw(), n, limit));
     }
     Some(arr)
-}
-
-/// Places the innermost captured frame of `err` at the op `site` (a frame
-/// record site word) — see the module documentation.
-pub fn patch_innermost(realm: &mut Realm, err: Handle, site: usize) {
-    let Some(pc) = site_pc(site) else {
-        return;
-    };
-    let Some(arr) = realm
-        .get_property(err, crate::nbexec::ERROR_DATA)
-        .and_then(|v| v.as_handle())
-        .map(Handle::from_raw)
-    else {
-        return;
-    };
-    let Some(first) = realm.array_elements(arr).and_then(|e| e.first().copied()) else {
-        return;
-    };
-    if first.as_number() == Some(-1.0) {
-        let Some((line, col)) = realm
-            .vm_eval_pos
-            .last()
-            .and_then(|d| d.positions.lookup(pc))
-        else {
-            return;
-        };
-        realm.set_element(arr, 1, NanBox::number(f64::from(line)));
-        realm.set_element(arr, 4, NanBox::number(f64::from(col)));
-    } else {
-        realm.set_element(arr, 1, NanBox::number(f64::from(pc)));
-    }
 }
 
 /// One rendered frame of a stack trace (what a `CallSite` reports).
@@ -326,8 +369,13 @@ pub fn frames_of(realm: &Realm, raw: Handle, global: Option<Handle>) -> Vec<Fram
             .filter(|s| !s.is_empty());
         let debug = realm.vm_fn_pos.get(id as usize);
         let origin = debug.and_then(|d| d.origin.as_deref());
+        // (An activation whose position nobody noted shows none.)
         let pc = num(c[1]);
-        let line_col = debug.and_then(|d| d.positions.lookup(if pc < 0.0 { 0 } else { pc as u32 }));
+        let line_col = if pc < 0.0 {
+            None
+        } else {
+            debug.and_then(|d| d.positions.lookup(pc as u32))
+        };
         let line_offset = origin.map_or(0, |o| o.line_offset);
         info.line_col = line_col.map(|(l, c)| (l.saturating_sub(line_offset).max(1), c));
         if let Some(o) = origin {

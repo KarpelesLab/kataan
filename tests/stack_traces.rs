@@ -4,8 +4,9 @@
 //! the frames of its own files (the runtime's are left out, the directory
 //! stripped) and is compared with `<fixture>.expected`, recorded from Node 22:
 //! user frames name the same functions at the same lines and columns. Every
-//! fixture runs interpreted (`KATAAN_JIT=0`) and with every function compiled
-//! on its first call (`KATAAN_JIT=eager`), which must give the same stacks.
+//! fixture runs interpreted (`KATAAN_JIT=0`), with the default tiering, and
+//! with every function compiled on its first call (`KATAAN_JIT=eager`), which
+//! must all give the same stacks.
 #![cfg(feature = "cli")]
 
 use std::path::PathBuf;
@@ -45,7 +46,7 @@ fn expected(rel: &str) -> String {
 /// The fixture's output matches Node's, interpreted and compiled alike.
 fn check(rel: &str) {
     let want = expected(rel);
-    for jit in ["0", "eager"] {
+    for jit in ["0", "1", "eager"] {
         let (stdout, stderr, code) = run(rel, jit);
         assert_eq!(code, Some(0), "{rel} (KATAAN_JIT={jit}) failed: {stderr}");
         assert_eq!(stdout, want, "{rel} (KATAAN_JIT={jit})\nstderr: {stderr}");
@@ -70,6 +71,13 @@ fn typescript_keeps_positions() {
 #[test]
 fn resumed_frames_match_node() {
     check("async.cjs");
+}
+
+/// Errors made in hot code: compiled bodies, callees they inlined or
+/// entered by a compiled call.
+#[test]
+fn compiled_frames_match_node() {
+    check("hot.cjs");
 }
 
 /// An uncaught error is printed as Node prints it: the throwing line with a

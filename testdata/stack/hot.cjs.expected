@@ -1,0 +1,19 @@
+Error: hot
+    at leaf (<dir>/hot.cjs:13:43)
+    at mid (<dir>/hot.cjs:14:29)
+    at outer (<dir>/hot.cjs:15:31)
+    at Object.<anonymous> (<dir>/hot.cjs:17:44)
+TypeError: Cannot read properties of null (reading 'x')
+    at thrower (<dir>/hot.cjs:21:44)
+    at wrap (<dir>/hot.cjs:22:30)
+    at Object.<anonymous> (<dir>/hot.cjs:23:40)
+RangeError: acc
+    at Acc.add (<dir>/hot.cjs:28:47)
+    at Object.<anonymous> (<dir>/hot.cjs:31:42)
+Error: down
+    at down (<dir>/hot.cjs:33:53)
+    at down (<dir>/hot.cjs:33:86)
+    at down (<dir>/hot.cjs:33:86)
+    at down (<dir>/hot.cjs:33:86)
+    at down (<dir>/hot.cjs:33:86)
+    at Object.<anonymous> (<dir>/hot.cjs:35:44)

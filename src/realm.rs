@@ -197,10 +197,12 @@ pub struct FrameRec {
     pub flags: u32,
     /// Where the activation is, noted when it called out (valid while it is
     /// not the innermost one; the innermost one's is [`Realm::vm_site`]):
-    /// `0` unknown, an even `(pc + 1) << 1` for a bytecode pc, or an odd
-    /// `op address | 1` for an op compiled code handed back (resolved
-    /// against the function's bodies when a stack is captured).
-    pub site: usize,
+    /// `0` unknown, an even `(pc + 1) << 1` for its bytecode pc (see
+    /// [`FrameRec::pc_site`]), or an odd `op address | 1` for an op compiled
+    /// code handed back, mapped to its function, pc and inlined activations
+    /// when a stack is captured (it may be an activation's a compiled
+    /// caller entered with no record of its own).
+    pub site: u64,
     /// The activation's `this` (a trace names a method's receiver type).
     pub this: NanBox,
     /// The function value called, when the call site knew it (`undefined`
@@ -221,8 +223,8 @@ impl FrameRec {
     /// The site word of bytecode pc `pc`.
     #[inline(always)]
     #[must_use]
-    pub const fn pc_site(pc: usize) -> usize {
-        (pc + 1) << 1
+    pub const fn pc_site(pc: usize) -> u64 {
+        (pc as u64 + 1) << 1
     }
 }
 
@@ -876,12 +878,12 @@ pub struct Realm {
     /// Where the innermost activation is: the call-out site its last call
     /// op noted, encoded as [`FrameRec::site`] (`0`: none noted since it
     /// was entered).
-    pub vm_site: usize,
+    pub vm_site: u64,
     /// An engine-thrown error whose innermost frame's position is the op
     /// that throws it (unknown when it was made): the error's raw handle and
     /// the [`Self::vm_frames`] depth of that frame. The frame's unwinding
     /// fills the position in ([`Realm::patch_stack_site`]).
-    pub vm_stack_patch: Option<(u64, usize)>,
+    pub vm_stack_patch: Option<(u64, usize, usize)>,
     /// The frame cells of the sync generators whose compiled body runs on
     /// the register file left in its cell (`nbvm::gen_fast`), innermost
     /// last. Compiled code stores into those registers under no write
@@ -1294,7 +1296,7 @@ impl Realm {
         flags: u32,
         this: NanBox,
         callee: NanBox,
-    ) -> (usize, usize) {
+    ) -> (usize, u64) {
         let site = self.vm_site;
         let mark = self.vm_frames.len();
         if let Some(l) = self.vm_frames.last_mut() {
@@ -1314,17 +1316,18 @@ impl Realm {
     /// Leaves the activation [`Self::push_frame`] entered (and any above
     /// it): the caller is innermost again, at the site it called from.
     #[inline(always)]
-    pub fn pop_frame(&mut self, (mark, site): (usize, usize)) {
+    pub fn pop_frame(&mut self, (mark, site): (usize, u64)) {
         self.vm_frames.truncate(mark);
         self.vm_site = site;
     }
 
     /// Fills in the innermost frame position of the engine-thrown error
     /// `thrown` (see [`Self::vm_stack_patch`]) with the site of the op that
-    /// throws it, when that op runs in the frame the error was made in.
+    /// throws it, when that op runs in the frame the error was made in: the
+    /// stack is captured again from there.
     #[cold]
-    pub fn patch_stack_site(&mut self, thrown: NanBox, site: usize) {
-        let Some((raw, depth)) = self.vm_stack_patch else {
+    pub fn patch_stack_site(&mut self, thrown: NanBox, site: u64) {
+        let Some((raw, depth, limit)) = self.vm_stack_patch else {
             return;
         };
         if thrown.as_handle() != Some(raw) {
@@ -1337,7 +1340,14 @@ impl Realm {
             return;
         }
         self.vm_stack_patch = None;
-        crate::nbvm::stack_trace::patch_innermost(self, Handle::from_raw(raw), site);
+        self.vm_site = site;
+        if let Some(arr) = crate::nbvm::stack_trace::capture(self, limit, None, None) {
+            self.set_hidden_property(
+                Handle::from_raw(raw),
+                crate::nbexec::ERROR_DATA,
+                NanBox::handle(arr.to_raw()),
+            );
+        }
     }
 
     /// Notes [`Self::vm_callee_stack`]'s length in [`Self::vm_mark`].
