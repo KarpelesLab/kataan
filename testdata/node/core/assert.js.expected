@@ -1,0 +1,46 @@
+["AssertionError","ERR_ASSERTION","Expected values to be strictly equal:\n\n1 !== 2\n","strictEqual",true]
+["AssertionError","ERR_ASSERTION","Expected values to be strictly equal:\n\n'a' !== 'b'\n","strictEqual",true]
+["AssertionError","ERR_ASSERTION","1 == 2","==",true]
+["AssertionError","ERR_ASSERTION","Expected \"actual\" to be strictly unequal to: 1","notStrictEqual",true]
+["AssertionError","ERR_ASSERTION","1 != 1","!=",true]
+["AssertionError","ERR_ASSERTION","Expected values to be strictly deep-equal:\n+ actual - expected\n\n  {\n+   a: 1\n-   a: 2\n  }\n","deepStrictEqual",true]
+["AssertionError","ERR_ASSERTION","Expected values to be strictly deep-equal:\n+ actual - expected\n\n  [\n    1,\n+   2\n-   3\n  ]\n","deepStrictEqual",true]
+["AssertionError","ERR_ASSERTION","Expected values to be loosely deep-equal:\n\n{\n  a: 1\n}\n\nshould loosely deep-equal\n\n{\n  a: 2\n}","deepEqual",true]
+["AssertionError","ERR_ASSERTION","Expected \"actual\" not to be strictly deep-equal to:\n\n{\n  a: 1\n}\n","notDeepStrictEqual",true]
+["AssertionError","ERR_ASSERTION","The expression evaluated to a falsy value:\n\n  assert.ok(false)\n","==",true]
+["AssertionError","ERR_ASSERTION","The expression evaluated to a falsy value:\n\n  assert(0)\n","==",true]
+["AssertionError","ERR_ASSERTION","custom","==",false]
+["AssertionError","ERR_ASSERTION","No value argument passed to `assert.ok()`","==",true]
+["AssertionError","ERR_ASSERTION","Missing expected exception.","throws",false]
+["AssertionError","ERR_ASSERTION","The input did not match the regular expression /x/. Input:\n\n'Error: y'\n","throws",true]
+["AssertionError","ERR_ASSERTION","The error is expected to be an instance of \"TypeError\". Received \"Error\"\n\nError message:\n\ny","throws",true]
+["AssertionError","ERR_ASSERTION","Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n+   message: 'y'\n-   message: 'z'\n  }\n","throws",true]
+["AssertionError","ERR_ASSERTION","Got unwanted exception.\nActual message: \"y\"","doesNotThrow",false]
+["AssertionError","ERR_ASSERTION","Failed","fail",true]
+["AssertionError","ERR_ASSERTION","boom","fail",false]
+["AssertionError","ERR_ASSERTION","The input did not match the regular expression /x/. Input:\n\n'abc'\n","match",true]
+["AssertionError","ERR_ASSERTION","ifError got unwanted exception: e","ifError",false]
+["AssertionError","ERR_ASSERTION","ifError got unwanted exception: 'e'","ifError",false]
+["AssertionError","ERR_ASSERTION","msg\n\n1 !== 2\n","strictEqual",false]
+["AssertionError","ERR_ASSERTION","Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Map(1) {\n+   1 => 2\n-   1 => 3\n  }\n","deepStrictEqual",true]
+["AssertionError","ERR_ASSERTION","Expected values to be strictly deep-equal:\n\n1 !== '1'\n","deepStrictEqual",true]
+["AssertionError","ERR_ASSERTION","Values have same structure but are not reference-equal:\n\n{\n  a: 1\n}\n","strictEqual",true]
+no throw
+no throw
+no throw
+no throw
+no throw
+["AssertionError","ERR_ASSERTION","Expected values to be strictly deep-equal:\n+ actual - expected\n\n+ [Object: null prototype] {}\n- {}\n","deepStrictEqual",true]
+no throw
+["AssertionError","ERR_ASSERTION","Expected values to be strictly deep-equal:\n+ actual - expected\n\n  [\n    1,\n+   <1 empty item>,\n-   undefined,\n    3\n  ]\n","deepStrictEqual",true]
+["AssertionError","ERR_ASSERTION","Expected values to be loosely deep-equal:\n\n{\n  a: undefined\n}\n\nshould loosely deep-equal\n\n{}","deepEqual",true]
+no throw
+["AssertionError","ERR_ASSERTION","Expected values to be strictly deep-equal:\n+ actual - expected\n\n+ [Error: a]\n- [Error: b]\n","deepStrictEqual",true]
+["AssertionError","ERR_ASSERTION","Expected values to be strictly deep-equal:\n+ actual - expected\n\n+ /a/g\n- /a/i\n","deepStrictEqual",true]
+function true AssertionError
+"Expected values to be strictly equal:\n\n1 !== 2\n" AssertionError ERR_ASSERTION [ 'generatedMessage', 'code', 'actual', 'expected', 'operator' ]
+true
+["Missing expected rejection."]
+rejects ok
+rejects fn ok
+["Got unwanted rejection.\nActual message: \"dr\""]

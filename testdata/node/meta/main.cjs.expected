@@ -1,0 +1,8 @@
+nested sub
+entry top
+filename meta.mjs true
+dirname meta true
+resolve true
+resolve-missing true
+resolve-builtin node:fs node:path
+resolve-error ERR_MODULE_NOT_FOUND

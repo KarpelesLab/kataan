@@ -156,3 +156,105 @@ fn hostrun_uses_the_loader() {
     );
     assert!(ok);
 }
+
+/// Runs `kataan run <fixture>` and returns (stdout, stderr, exit code).
+fn run_code(rel: &str) -> (String, String, Option<i32>) {
+    let out = Command::new(env!("CARGO_BIN_EXE_kataan"))
+        .args(["run", fixture(rel).to_str().expect("utf-8 path")])
+        .current_dir(std::env::temp_dir())
+        .output()
+        .expect("spawn kataan");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code(),
+    )
+}
+
+/// The `<fixture>.expected` output, recorded from Node 22 (`node <fixture>
+/// > <fixture>.expected`); the tests compare against it without needing
+/// `node` installed.
+fn expected(rel: &str) -> String {
+    std::fs::read_to_string(fixture(&format!("{rel}.expected"))).expect("expected output")
+}
+
+/// `node:fs`: sync, callback and promise forms, `Stats` / `Dirent`,
+/// Node-shaped errors (`code`, `errno`, `syscall`, `path`, `dest`), file
+/// descriptors and file streams — in a fresh temp directory the fixture
+/// removes at the end.
+#[test]
+fn node_fs() {
+    assert_eq!(run("core/fs.js"), expected("core/fs.js"));
+}
+
+/// `node:events`: EventEmitter ordering, `once` / `prepend*`, `error`
+/// semantics, `newListener` / `removeListener`, subclassing (class and
+/// `util.inherits`), `events.once` / `events.on`, the max-listeners warning.
+#[test]
+fn node_events() {
+    let (stdout, stderr, code) = run_code("core/events.js");
+    assert_eq!(stdout, expected("core/events.js"), "stderr: {stderr}");
+    assert!(
+        stderr.contains(
+            "MaxListenersExceededWarning: Possible EventEmitter memory leak detected. \
+             2 z listeners added to [EventEmitter]."
+        ),
+        "stderr: {stderr}"
+    );
+    assert_eq!(code, Some(0));
+}
+
+/// `node:assert`: the equality family with Node's generated messages (diffs
+/// included), deep equality, throws / rejects, `assert.strict`.
+#[test]
+fn node_assert() {
+    assert_eq!(run("core/assert.js"), expected("core/assert.js"));
+}
+
+/// `node:stream`: Readable.from, pipe, Transform, pipeline (callback and
+/// promise, with an async-generator stage and error propagation),
+/// backpressure / `drain`, `finished`, paused-mode `read()`, destroy.
+#[test]
+fn node_stream() {
+    assert_eq!(run("core/stream.js"), expected("core/stream.js"));
+}
+
+/// `process` is an EventEmitter; `stdout.write` (no newline), `exit()` runs
+/// the `exit` event and ends the process with the code.
+#[test]
+fn node_process_exit() {
+    let (stdout, stderr, code) = run_code("core/process.cjs");
+    assert_eq!(stdout, expected("core/process.cjs"), "stderr: {stderr}");
+    assert_eq!(code, Some(7));
+}
+
+/// The new builtins through ESM `import` (default + named, bare and
+/// `node:`), shared with `require`; `child_process` sync forms;
+/// `process.exitCode`.
+#[cfg(unix)]
+#[test]
+fn node_builtins_from_esm() {
+    let (stdout, stderr, code) = run_code("core/esm.mjs");
+    assert_eq!(stdout, expected("core/esm.mjs"), "stderr: {stderr}");
+    assert_eq!(code, Some(3));
+}
+
+/// A relative `import()` in a nested CommonJS module resolves against that
+/// module; `import.meta.filename` / `dirname` / `resolve`.
+#[test]
+fn import_meta_and_nested_dynamic_import() {
+    assert_eq!(run("meta/main.cjs"), expected("meta/main.cjs"));
+}
+
+/// A syntax error in a required file is reported at its own line and
+/// column, not the wrapper's.
+#[test]
+fn cjs_syntax_error_position() {
+    let (stdout, stderr, ok) = run_mode("run", "meta/syntax.cjs");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("SyntaxError") && stderr.contains("bad.cjs:3:13"),
+        "stderr: {stderr}"
+    );
+    assert!(!ok);
+}

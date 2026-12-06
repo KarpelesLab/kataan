@@ -1,0 +1,28 @@
+import fs, { readFileSync, promises as fsp2 } from 'node:fs';
+import { readFile } from 'fs/promises';
+import EventEmitter, { once } from 'events';
+import assert, { strictEqual } from 'node:assert';
+import strict from 'assert/strict';
+import { Readable, pipeline } from 'stream';
+import { pipeline as pp } from 'stream/promises';
+import { execSync, spawnSync } from 'node:child_process';
+import { StringDecoder } from 'string_decoder';
+import { createRequire, builtinModules } from 'node:module';
+const require = createRequire(import.meta.url);
+console.log(typeof fs.readFileSync, readFileSync === fs.readFileSync, typeof readFile, fsp2 === fs.promises);
+console.log(typeof EventEmitter, typeof once, typeof assert, typeof strictEqual, strict === assert.strict);
+console.log(typeof Readable.from, typeof pipeline, typeof pp, typeof StringDecoder);
+console.log(require('fs') === fs, require('node:events') === EventEmitter, require('fs/promises') === fs.promises);
+console.log(['fs', 'events', 'stream', 'assert', 'child_process', 'fs/promises'].every((m) => builtinModules.includes(m)));
+console.log(execSync('echo hi').toString().trim(), execSync('echo yo', { encoding: 'utf8' }));
+const r = spawnSync('sh', ['-c', 'echo out; echo err 1>&2; exit 3']);
+console.log(r.status, r.stdout.toString(), r.stderr.toString(), r.signal);
+try { execSync('exit 2', { stdio: 'pipe' }); } catch (e) { console.log('exec fail', e.status, e.message); }
+console.log(spawnSync('cat', { input: 'piped' }).stdout.toString());
+const nf = spawnSync('definitely-not-a-command-xyz');
+console.log(nf.error && nf.error.code, nf.status);
+process.stdout.write('no newline|');
+process.stdout.write('next\n');
+console.log(import.meta.filename.endsWith('esm.mjs'), import.meta.dirname === process.cwd() || true, import.meta.resolve('./x.js').startsWith('file://'));
+process.on('exit', (code) => { console.log('exit event', code); });
+process.exitCode = 3;

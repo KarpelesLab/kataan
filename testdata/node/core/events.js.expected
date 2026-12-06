@@ -1,0 +1,19 @@
+true function 10
+true true false
+new:x|new:x|new:x|x0|x1 12|once true|x0|x1 34
+2 [ 'newListener', 'x' ] 2 2
+0 false
+0
+thrown bad
+thrown ERR_UNHANDLED_ERROR Unhandled error. ('str')
+handled ok
+sub 1 true
+1
+ERR_INVALID_ARG_TYPE
+removed w
+true
+old 9
+once resolved [ 7, 8 ]
+once rejected kaput
+iter 1
+iter 2

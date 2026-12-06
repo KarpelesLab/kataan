@@ -1,0 +1,21 @@
+data 1
+data 2
+data 3
+end
+close
+sink finish chunk1,chunk2,chunk3
+pipeline done undefined ABC
+async iter xy
+promises pipeline 10,20,30
+pipeline error boom
+passthrough string:€;string:!;
+write ret true false
+drain
+finished cb 
+toArray 4,5
+read abcd
+instanceof true true false
+destroy error gone
+destroy close
+wae ERR_STREAM_WRITE_AFTER_END
+counter 1,2
