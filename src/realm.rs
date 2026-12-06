@@ -198,8 +198,9 @@ pub struct FrameRec {
     /// Where the activation is, noted when it called out (valid while it is
     /// not the innermost one; the innermost one's is [`Realm::vm_site`]):
     /// `0` unknown, an even `(pc + 1) << 1` for its bytecode pc (see
-    /// [`FrameRec::pc_site`]), or an odd `op address | 1` for an op compiled
-    /// code handed back, mapped to its function, pc and inlined activations
+    /// [`FrameRec::pc_site`]), an `op address | 0b01` for an op compiled
+    /// code handed back, or a `cache address | 0b11` for the property site
+    /// of compiled code whose inline cache that is (both mapped likewise), mapped to its function, pc and inlined activations
     /// when a stack is captured (it may be an activation's a compiled
     /// caller entered with no record of its own).
     pub site: u64,

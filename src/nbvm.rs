@@ -4129,6 +4129,26 @@ fn resume_parked(
     resume_async_general(ctx, table, controller, Some(fh), true, v)
 }
 
+/// Notes where the throw of `v` leaves its first frame (the innermost
+/// record's function, at its bytecode pc `site` — or, for a one-op frame
+/// (`!own_pc`), the site its compiled caller noted), unless the same value
+/// is propagating already (`Realm::vm_throw_at`). Out of line: the unwinding
+/// path expands it at every throwing op.
+#[cold]
+#[inline(never)]
+fn note_throw_at(ctx: &mut Ctx, v: NanBox, own_pc: bool, site: usize) {
+    if ctx.realm.vm_throw_at.0 == v.to_bits() {
+        return;
+    }
+    let func = ctx.realm.vm_frames.last().map_or(u32::MAX, |f| f.func);
+    let at = if own_pc {
+        crate::realm::FrameRec::pc_site(site)
+    } else {
+        ctx.realm.vm_site
+    };
+    ctx.realm.vm_throw_at = (v.to_bits(), func, at);
+}
+
 /// What [`push_resumed_frame`] entered, for [`pop_resumed_frame`].
 type ResumedFrame = ((usize, u64), Option<(usize, NanBox)>);
 
@@ -8832,6 +8852,8 @@ pub(crate) fn jit_helper_get_prop(
     // other reference to it is live while the native body runs.
     #[allow(unsafe_code)]
     let cache = unsafe { &mut *(cache as *mut PropertyCache) };
+    // (A getter it runs is called from here.)
+    jit_tier::note_cache_site(ctx, core::ptr::from_mut(cache) as usize);
     // A VM getter with a compiled body is entered directly (`jit_tier`).
     let lent = jit_lent(ctx);
     let r = match jit_tier::compiled_getter(ctx, funcs, NanBox::from_bits(obj), key, cache, lent) {
@@ -8946,6 +8968,8 @@ fn jit_set_prop_impl(
         unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(key_ptr, key_len)) };
     #[allow(unsafe_code)]
     let cache = unsafe { &mut *(cache as *mut PropertyCache) };
+    // (A setter it runs is called from here.)
+    jit_tier::note_cache_site(ctx, core::ptr::from_mut(cache) as usize);
     // A VM setter with a compiled body is entered directly (`jit_tier`).
     let lent = jit_lent(ctx);
     let r = match jit_tier::compiled_setter(
@@ -10503,15 +10527,7 @@ fn run_frame_at_ic(
                     None => {
                         // Where an uncaught throw happened (the host prints
                         // that line): the first frame it leaves.
-                        if ctx.realm.vm_throw_at.0 != v.to_bits() {
-                            let func = ctx.realm.vm_frames.last().map_or(u32::MAX, |f| f.func);
-                            let at = if program.len() > 1 {
-                                crate::realm::FrameRec::pc_site(site)
-                            } else {
-                                ctx.realm.vm_site
-                            };
-                            ctx.realm.vm_throw_at = (v.to_bits(), func, at);
-                        }
+                        note_throw_at(ctx, v, program.len() > 1, site);
                         return Err(VmError::Thrown(v));
                     }
                 },
@@ -13325,15 +13341,7 @@ fn run_frame_at_ic(
                     }
                     None => {
                         // (Where it was thrown: see `handle_throw!`.)
-                        if ctx.realm.vm_throw_at.0 != v.to_bits() {
-                            let func = ctx.realm.vm_frames.last().map_or(u32::MAX, |f| f.func);
-                            let at = if program.len() > 1 {
-                                crate::realm::FrameRec::pc_site(site)
-                            } else {
-                                ctx.realm.vm_site
-                            };
-                            ctx.realm.vm_throw_at = (v.to_bits(), func, at);
-                        }
+                        note_throw_at(ctx, v, program.len() > 1, site);
                         return Err(VmError::Thrown(v));
                     }
                 }

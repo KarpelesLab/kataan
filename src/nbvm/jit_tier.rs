@@ -2699,6 +2699,35 @@ pub(crate) fn caller_site_of(caller: u32, callee: u32) -> Option<usize> {
 }
 
 /// Every registered body still alive.
+/// Notes the property site whose inline cache is at `cache` as where the
+/// innermost activation is (`Realm::vm_site`): its address tagged `0b11`
+/// (an op's is tagged `0b1`; both are aligned), which a stack capture maps
+/// to its op through the registered bodies ([`resolve_cache_site`]) — a
+/// getter or setter that site runs is then called from there.
+#[inline(always)]
+pub(crate) fn note_cache_site(ctx: &mut Ctx, cache: usize) {
+    ctx.realm.vm_site = (cache as u64) | 3;
+}
+
+/// The activations the property site whose inline cache is at `cache` runs
+/// in (as [`resolve_op_site`]'s): the registered body owning that cache,
+/// at the site's op. `None` for a cache of no registered body.
+pub(crate) fn resolve_cache_site(cache: usize) -> Option<alloc::vec::Vec<(u32, usize)>> {
+    let bodies: alloc::vec::Vec<(u32, Rc<crate::jit::JitProto>)> = BODIES.with(|b| {
+        b.borrow()
+            .values()
+            .filter_map(|e| Some((e.1, e.2.upgrade()?)))
+            .collect()
+    });
+    bodies.into_iter().find_map(|(func, j)| {
+        let mut chain = j.inline_chain(j.cache_site_pc(cache)?);
+        if let Some(last) = chain.last_mut() {
+            last.0 = func;
+        }
+        Some(chain)
+    })
+}
+
 fn live_bodies() -> alloc::vec::Vec<Rc<crate::jit::JitProto>> {
     BODIES.with(|b| b.borrow().values().filter_map(|e| e.2.upgrade()).collect())
 }
@@ -7720,6 +7749,10 @@ pub(crate) fn jit_helper_get_prop_site(
     // SAFETY: the calling `JitProto`'s site, touched only by this helper.
     #[allow(unsafe_code)]
     let site = unsafe { &mut *site };
+    // (A getter it runs is called from here.)
+    // SAFETY: as `jit_helper_get_prop`; this borrow ends here.
+    #[allow(unsafe_code)]
+    note_cache_site(unsafe { &mut *(ctx_raw as *mut Ctx) }, site.cache as usize);
     let key = site.key();
     // `re.lastIndex` of a RegExp with no auxiliary object: its slot, with
     // nothing for the site to learn (`Realm::regexp_lean_last_index`).

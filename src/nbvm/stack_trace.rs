@@ -77,6 +77,11 @@ fn op_site_chain(site: u64) -> Option<Vec<(u32, usize)>> {
     }
     #[cfg(all(feature = "jit", jit_native))]
     {
+        // (`0b11`: a property site's inline cache, see
+        // `jit_tier::note_cache_site`.)
+        if site & 3 == 3 {
+            return super::jit_tier::resolve_cache_site(usize::try_from(site & !3).ok()?);
+        }
         super::jit_tier::resolve_op_site(usize::try_from(site & !1).ok()?)
     }
     #[cfg(not(all(feature = "jit", jit_native)))]

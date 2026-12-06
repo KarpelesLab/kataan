@@ -95,6 +95,13 @@ fn eval_origins_match_node() {
     check("eval.cjs");
 }
 
+/// Deep native call chains of compiled code, two call sites of one callee,
+/// getters and setters entered from compiled code.
+#[test]
+fn deep_compiled_frames_match_node() {
+    check("compiled.cjs");
+}
+
 /// The columns V8 gives throwing expressions: operators, assignments,
 /// template substitutions, iteration, destructuring, class heritage.
 #[test]

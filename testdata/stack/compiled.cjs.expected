@@ -1,0 +1,30 @@
+Error: deep5
+    at l5 (<dir>/compiled.cjs:7:41)
+    at l4 (<dir>/compiled.cjs:8:28)
+    at l3 (<dir>/compiled.cjs:9:28)
+    at l2 (<dir>/compiled.cjs:10:28)
+    at l1 (<dir>/compiled.cjs:11:28)
+    at Object.<anonymous> (<dir>/compiled.cjs:13:44)
+Error: two sites
+    at leaf (<dir>/compiled.cjs:16:43)
+    at two (<dir>/compiled.cjs:17:52)
+    at top2 (<dir>/compiled.cjs:18:27)
+    at Object.<anonymous> (<dir>/compiled.cjs:19:44)
+Error: getter
+    at get g (<dir>/compiled.cjs:22:51)
+    at readG (<dir>/compiled.cjs:23:42)
+    at callRead (<dir>/compiled.cjs:24:34)
+    at Object.<anonymous> (<dir>/compiled.cjs:25:44)
+RangeError: setter
+    at set v (<dir>/compiled.cjs:28:46)
+    at writeV (<dir>/compiled.cjs:29:26)
+    at Object.<anonymous> (<dir>/compiled.cjs:30:40)
+Error: pingpong
+    at ping (<dir>/compiled.cjs:33:53)
+    at pong (<dir>/compiled.cjs:34:33)
+    at ping (<dir>/compiled.cjs:33:90)
+    at pong (<dir>/compiled.cjs:34:33)
+    at ping (<dir>/compiled.cjs:33:90)
+    at pong (<dir>/compiled.cjs:34:33)
+    at ping (<dir>/compiled.cjs:33:90)
+    at Object.<anonymous> (<dir>/compiled.cjs:35:44)
