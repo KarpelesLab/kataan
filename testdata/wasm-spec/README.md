@@ -41,6 +41,12 @@ copied from each proposal's repository (same layout, same license):
   (`WasmLimits::multi_memory`, on by default in the engine) for these files
   only.
 
+- `proposals/relaxed-simd/` — the relaxed SIMD proposal's tests
+  (`test/core/relaxed-simd/*.wast`) from the spec repository's `main`
+  branch, where the proposal has been merged (commit
+  `4be0857b2e017869ed4c1e7e834a08bdada5caf8`). Their `(either …)` results
+  admit every allowed outcome; the engine always picks the same one.
+
 The files are unmodified. They are licensed under the Apache License 2.0 (the
 license of the spec and proposal repositories' `test/` trees); see `LICENSE` in this
 directory.

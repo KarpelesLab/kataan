@@ -1783,6 +1783,11 @@ const N_WASM_EXCEPTION: u16 = 1507;
 /// `WebAssembly.Exception.prototype.getArg` / `.is`.
 const N_WASM_EXN_GETARG: u16 = 1508;
 const N_WASM_EXN_IS: u16 = 1509;
+/// `WebAssembly.{Global,Memory,Table,Tag}.prototype.type()` (type reflection).
+const N_WASM_GLOBAL_TYPE: u16 = 1900;
+const N_WASM_MEM_TYPE: u16 = 1901;
+const N_WASM_TABLE_TYPE: u16 = 1902;
+const N_WASM_TAG_TYPE: u16 = 1903;
 /// A decorator context's `addInitializer` (bound to its state object).
 const N_DEC_ADD_INIT: u16 = 1510;
 /// A decorator access object's `get` (bound to its state object).
@@ -5328,6 +5333,21 @@ impl Interp {
         self.install_ctor_species("ArrayBuffer");
         // …and `get SharedArrayBuffer[Symbol.species]` (25.2.4.2), likewise.
         self.install_ctor_species("SharedArrayBuffer");
+        // `SharedArrayBuffer.prototype` was made before `Object.prototype`
+        // existed: link it now (its `[[Prototype]]` is %Object.prototype%).
+        if let Some(sab_proto) = self
+            .current
+            .get("SharedArrayBuffer")
+            .and_then(|v| v.as_handle())
+            .map(Handle::from_raw)
+            .and_then(|c| self.realm.get_property(c, "prototype"))
+            .and_then(|p| p.as_handle())
+            .map(Handle::from_raw)
+            && self.realm.object_proto(sab_proto).is_none()
+        {
+            let op = self.object_prototype();
+            self.realm.set_object_proto(sab_proto, op);
+        }
         self.install_temporal();
         self.install_proto_to_string_tag("WeakMap", "WeakMap");
         self.install_proto_to_string_tag("WeakSet", "WeakSet");

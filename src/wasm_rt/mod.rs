@@ -90,6 +90,10 @@ pub const FEATURE_THREADS: u32 = 512;
 /// instructions).
 pub const FEATURE_MULTI_MEMORY: u32 = 1024;
 
+/// Feature bit: relaxed SIMD (the `0xfd 0x100..=0x113` instructions, each
+/// with one fixed, deterministic choice among its allowed results).
+pub const FEATURE_RELAXED_SIMD: u32 = 2048;
+
 /// The bit pattern of a null reference in the engine's untyped value slots.
 pub(crate) const NULL_REF: u64 = u64::MAX;
 
@@ -584,7 +588,7 @@ pub(crate) enum Op {
     /// `i8x16.shuffle`: the lane mask's index into the `v128s` pool.
     Shuffle(u32),
     /// A SIMD instruction without immediates, by its `0xfd` sub-opcode.
-    Simd(u8),
+    Simd(u16),
     /// A lane extract/replace: sub-opcode and lane index.
     SimdLane {
         op: u8,

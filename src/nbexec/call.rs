@@ -1384,6 +1384,10 @@ impl Interp {
                     | N_WASM_INSTANCE_EXPORTS
                     | N_WASM_EXN_GETARG
                     | N_WASM_EXN_IS
+                    | N_WASM_GLOBAL_TYPE
+                    | N_WASM_MEM_TYPE
+                    | N_WASM_TABLE_TYPE
+                    | N_WASM_TAG_TYPE
             ) {
                 return self.wasm_proto_call(id, this_val, args);
             }

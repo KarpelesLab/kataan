@@ -575,7 +575,7 @@ impl Interp {
     /// `@@toStringTag` accessor getter returning the receiver's
     /// `[[ModuleSourceClassName]]` — always `undefined` here, since the module
     /// sources this engine can produce carry no class name).
-    fn module_source_intrinsic(&mut self) -> (Handle, Handle) {
+    pub(crate) fn module_source_intrinsic(&mut self) -> (Handle, Handle) {
         if let Some(pair) = self.module_source_intrinsic {
             return pair;
         }

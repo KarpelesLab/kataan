@@ -1,20 +1,5 @@
 # Known-failing WPT wasm/jsapi subtests (tests/wasm_wpt.rs). Regenerate with
 # `WPT_BLESS=1 cargo test --test wasm_wpt`.
-wasm/jsapi/constructor/compile.any.js :: Invalid arguments
-wasm/jsapi/constructor/instantiate-bad-imports.any.js :: WebAssembly.instantiate(module): Non-object module: ""
-wasm/jsapi/constructor/instantiate-bad-imports.any.js :: WebAssembly.instantiate(module): Non-object module: Symbol()
-wasm/jsapi/constructor/instantiate-bad-imports.any.js :: WebAssembly.instantiate(buffer): Non-object module: ""
-wasm/jsapi/constructor/instantiate-bad-imports.any.js :: WebAssembly.instantiate(buffer): Non-object module: Symbol()
-wasm/jsapi/constructor/instantiate.any.js :: Invalid arguments
-wasm/jsapi/constructor/instantiate.any.js :: getter order for imports object: BufferSource argument
-wasm/jsapi/constructor/instantiate.any.js :: getter order for imports object: Module argument
-wasm/jsapi/constructor/instantiate.any.js :: import with function that takes and returns i64: BufferSource argument
-wasm/jsapi/constructor/instantiate.any.js :: import with function that takes and returns i64: Module argument
-wasm/jsapi/constructor/instantiate.any.js :: Synchronous options handling: Buffer argument
-wasm/jsapi/constructor/instantiate.any.js :: Synchronous options handling: Module argument
-wasm/jsapi/constructor/multi-value.any.js :: multiple return values from js to wasm
-wasm/jsapi/constructor/validate.any.js :: Invalid arguments
-wasm/jsapi/exception/getArg.tentative.any.js :: Getting out-of-range argument
 wasm/jsapi/function/call.tentative.any.js :: test calling function
 wasm/jsapi/function/call.tentative.any.js :: test constructing function
 wasm/jsapi/function/constructor.tentative.any.js :: name
@@ -34,33 +19,6 @@ wasm/jsapi/function/type.tentative.any.js :: Check all types
 wasm/jsapi/gc/casts.tentative.any.js :: (file)
 wasm/jsapi/gc/exported-object.tentative.any.js :: (file)
 wasm/jsapi/gc/i31.tentative.any.js :: (file)
-wasm/jsapi/global/constructor.any.js :: Order of evaluation
-wasm/jsapi/global/constructor.any.js :: Explicit value object with toString returning string for type i64
-wasm/jsapi/global/constructor.any.js :: Explicit value object with valueOf returning string for type i64
-wasm/jsapi/global/constructor.any.js :: Explicit value object with toString returning bigint for type i64
-wasm/jsapi/global/constructor.any.js :: Explicit value object with valueOf returning bigint for type i64
-wasm/jsapi/global/type.tentative.any.js :: i32, mutable
-wasm/jsapi/global/type.tentative.any.js :: i32, immutable
-wasm/jsapi/global/type.tentative.any.js :: i64, mutable
-wasm/jsapi/global/type.tentative.any.js :: i64, immutable
-wasm/jsapi/global/type.tentative.any.js :: f32, mutable
-wasm/jsapi/global/type.tentative.any.js :: f32, immutable
-wasm/jsapi/global/type.tentative.any.js :: f64, mutable
-wasm/jsapi/global/type.tentative.any.js :: f64, immutable
-wasm/jsapi/global/type.tentative.any.js :: externref, mutable
-wasm/jsapi/global/type.tentative.any.js :: externref, immutable
-wasm/jsapi/global/type.tentative.any.js :: funcref, mutable
-wasm/jsapi/global/type.tentative.any.js :: funcref, immutable
-wasm/jsapi/global/type.tentative.any.js :: key ordering
-wasm/jsapi/global/value-get-set.any.js :: Mutable i32 (true on prototype)
-wasm/jsapi/global/value-get-set.any.js :: Mutable i64 (true on prototype)
-wasm/jsapi/global/value-get-set.any.js :: Mutable f32 (true on prototype)
-wasm/jsapi/global/value-get-set.any.js :: Mutable f64 (true on prototype)
-wasm/jsapi/global/value-get-set.any.js :: Calling setter without argument
-wasm/jsapi/instance/constructor-bad-imports.any.js :: new WebAssembly.Instance(module): Non-object module: ""
-wasm/jsapi/instance/constructor-bad-imports.any.js :: new WebAssembly.Instance(module): Non-object module: Symbol()
-wasm/jsapi/instance/constructor.any.js :: getter order for imports object
-wasm/jsapi/instance/constructor.any.js :: import with function that takes and returns i64
 wasm/jsapi/js-string/basic.any.js :: (file)
 wasm/jsapi/js-string/basic.any.js :: (file)
 wasm/jsapi/js-string/constants.any.js :: undefined (#5)
@@ -117,10 +75,6 @@ wasm/jsapi/jspi/rejects.any.js :: Throw before suspending
 wasm/jsapi/jspi/rejects.any.js :: Throw and propagate via Promise
 wasm/jsapi/jspi/rejects.any.js :: Stack overflow
 wasm/jsapi/jspi/rejects.any.js :: Try to suspend JS
-wasm/jsapi/memory/constructor-shared.tentative.any.js :: Shared memory
-wasm/jsapi/memory/constructor-types.tentative.any.js :: Initializing with both initial and minimum
-wasm/jsapi/memory/constructor-types.tentative.any.js :: Zero minimum
-wasm/jsapi/memory/constructor-types.tentative.any.js :: Non-zero minimum
 wasm/jsapi/memory/grow.any.js :: Growing shared memory does not detach old buffer
 wasm/jsapi/memory/to-fixed-length-buffer-shared.any.js :: toFixedLengthBuffer caching behavior
 wasm/jsapi/memory/to-fixed-length-buffer.any.js :: API surface
@@ -133,28 +87,3 @@ wasm/jsapi/memory/to-resizable-buffer.any.js :: toResizableBuffer caching behavi
 wasm/jsapi/memory/to-resizable-buffer.any.js :: toResizableBuffer max size
 wasm/jsapi/memory/to-resizable-buffer.any.js :: Resizing a Memory's resizable buffer
 wasm/jsapi/memory/to-resizable-buffer.any.js :: Resizable buffers from Memory cannot be detached by JS
-wasm/jsapi/memory/type.tentative.any.js :: Zero initial, no maximum
-wasm/jsapi/memory/type.tentative.any.js :: Non-zero initial, no maximum
-wasm/jsapi/memory/type.tentative.any.js :: Zero maximum
-wasm/jsapi/memory/type.tentative.any.js :: None-zero maximum
-wasm/jsapi/memory/type.tentative.any.js :: non-shared memory
-wasm/jsapi/memory/type.tentative.any.js :: shared memory
-wasm/jsapi/module/constructor.any.js :: Invalid arguments
-wasm/jsapi/module/customSections.any.js :: Missing arguments
-wasm/jsapi/module/customSections.any.js :: Custom sections with U+FFFD
-wasm/jsapi/module/moduleSource.tentative.any.js :: AbstractModuleSource intrinsic
-wasm/jsapi/module/moduleSource.tentative.any.js :: AbstractModuleSourceProto intrinsic
-wasm/jsapi/module/moduleSource.tentative.any.js :: AbstractModuleSourceProto toStringTag brand check
-wasm/jsapi/table/constructor-types.tentative.any.js :: Initializing with both initial and minimum
-wasm/jsapi/table/constructor-types.tentative.any.js :: Zero minimum
-wasm/jsapi/table/constructor-types.tentative.any.js :: Non-zero minimum
-wasm/jsapi/table/constructor.any.js :: Proxy descriptor
-wasm/jsapi/table/constructor.any.js :: Order of evaluation for descriptor
-wasm/jsapi/table/get-set.any.js :: Setting non-function
-wasm/jsapi/table/type.tentative.any.js :: Zero initial, no maximum
-wasm/jsapi/table/type.tentative.any.js :: Non-zero initial, no maximum
-wasm/jsapi/table/type.tentative.any.js :: Zero maximum
-wasm/jsapi/table/type.tentative.any.js :: Non-zero maximum
-wasm/jsapi/tag/type.tentative.any.js :: []
-wasm/jsapi/tag/type.tentative.any.js :: [i32 i64]
-wasm/jsapi/tag/type.tentative.any.js :: [i32 i64 f32 f64]

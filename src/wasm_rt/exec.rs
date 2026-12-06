@@ -2333,6 +2333,13 @@ fn simd_exec(o: u32, stack: &mut Vec<u64>) {
             let a = pop128(stack);
             push128(stack, simd::shift(o, a, s));
         }
+        simd::RELAXED_FIRST.. => {
+            let n = simd::sig(o).map_or(0, |(ins, _)| ins.len());
+            let c = if n == 3 { pop128(stack) } else { 0 };
+            let b = if n >= 2 { pop128(stack) } else { 0 };
+            let a = pop128(stack);
+            push128(stack, simd::relaxed(o, a, b, c));
+        }
         _ => match simd::sig(o) {
             Some((ins, _)) if ins.len() == 2 => {
                 let b = pop128(stack);

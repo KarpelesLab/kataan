@@ -365,6 +365,26 @@ const MEMORY: [(&str, u32); 23] = [
 
 /// SIMD instructions without immediates: `(name, 0xfd sub-opcode)`.
 const SIMD_PLAIN: &[(&str, u32)] = &[
+    ("i8x16.relaxed_swizzle", 0x100),
+    ("i32x4.relaxed_trunc_f32x4_s", 0x101),
+    ("i32x4.relaxed_trunc_f32x4_u", 0x102),
+    ("i32x4.relaxed_trunc_f64x2_s_zero", 0x103),
+    ("i32x4.relaxed_trunc_f64x2_u_zero", 0x104),
+    ("f32x4.relaxed_madd", 0x105),
+    ("f32x4.relaxed_nmadd", 0x106),
+    ("f64x2.relaxed_madd", 0x107),
+    ("f64x2.relaxed_nmadd", 0x108),
+    ("i8x16.relaxed_laneselect", 0x109),
+    ("i16x8.relaxed_laneselect", 0x10a),
+    ("i32x4.relaxed_laneselect", 0x10b),
+    ("i64x2.relaxed_laneselect", 0x10c),
+    ("f32x4.relaxed_min", 0x10d),
+    ("f32x4.relaxed_max", 0x10e),
+    ("f64x2.relaxed_min", 0x10f),
+    ("f64x2.relaxed_max", 0x110),
+    ("i16x8.relaxed_q15mulr_s", 0x111),
+    ("i16x8.relaxed_dot_i8x16_i7x16_s", 0x112),
+    ("i32x4.relaxed_dot_i8x16_i7x16_add_s", 0x113),
     ("i8x16.swizzle", 14),
     ("i8x16.splat", 15),
     ("i16x8.splat", 16),
@@ -2048,6 +2068,9 @@ impl Ctx {
         }
         if let Some(&(_, sub)) = SIMD_PLAIN.iter().find(|(n, _)| *n == kw) {
             self.features |= F_SIMD;
+            if sub >= 0x100 {
+                self.features |= crate::wasm_rt::FEATURE_RELAXED_SIMD;
+            }
             out.push(0xfd);
             leb_u(u64::from(sub), out);
             return Ok(());

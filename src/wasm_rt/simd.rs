@@ -9,6 +9,9 @@
 use super::ValType;
 use super::num;
 
+/// The first relaxed-SIMD sub-opcode (`i8x16.relaxed_swizzle`, `0x100`).
+pub(crate) const RELAXED_FIRST: u32 = 0x100;
+
 /// `(operand types, result type)` of a SIMD opcode without immediates, or
 /// `None` for one that takes immediates (or is unassigned).
 pub(crate) fn sig(op: u32) -> Option<(&'static [ValType], ValType)> {
@@ -70,6 +73,10 @@ pub(crate) fn sig(op: u32) -> Option<(&'static [ValType], ValType)> {
         83 | 99 | 100 | 131 | 132 | 163 | 164 | 195 | 196 => (V, I32),
         // shifts
         107..=109 | 139..=141 | 171..=173 | 203..=205 => (VI, V128),
+        // relaxed SIMD
+        256 | 269..=274 => (VV, V128),
+        257..=260 => (V, V128),
+        261..=268 | 275 => (VVV, V128),
         15..=17 => (&[I32], V128),
         18 => (&[I64], V128),
         19 => (&[F32], V128),
@@ -669,4 +676,67 @@ pub(crate) fn store_lane(op: u32, lane: u8, v: u128) -> u64 {
         90 => extract(27, lane, v),
         _ => extract(29, lane, v),
     }
+}
+
+/// Relaxed SIMD (sub-opcodes `0x100..=0x113`). Each instruction may give
+/// any of several results; this engine always gives one fixed choice, the
+/// same on every host:
+///
+/// - `relaxed_swizzle` = `swizzle` (an out-of-range index selects 0);
+/// - `relaxed_trunc*` = the saturating `trunc_sat` conversions (NaN → 0);
+/// - `relaxed_madd`/`nmadd` = unfused `±(a × b) + c`, each step rounded;
+/// - `relaxed_laneselect` = `bitselect`;
+/// - `relaxed_min`/`max` = `min`/`max` (NaN-propagating, `-0 < +0`);
+/// - `relaxed_q15mulr_s` = `q15mulr_sat_s`;
+/// - `relaxed_dot_i8x16_i7x16_s` treats both operands as signed and adds
+///   each lane pair with 16-bit wrapping; the `_add_s` form sums those
+///   pairs (sign-extended) and adds the accumulator, wrapping in 32 bits.
+pub(crate) fn relaxed(op: u32, a: u128, b: u128, c: u128) -> u128 {
+    const F32_SIGN: u32 = 0x8000_0000;
+    const F64_SIGN: u64 = 0x8000_0000_0000_0000;
+    let madd32 = |x: u32, y: u32, z: u32| fb32(0x92, fb32(0x94, x, y), z);
+    let madd64 = |x: u64, y: u64, z: u64| fb64(0xa0, fb64(0xa2, x, y), z);
+    match op {
+        256 => binop(14, a, b),
+        257 => unop(248, a),
+        258 => unop(249, a),
+        259 => unop(252, a),
+        260 => unop(253, a),
+        261 | 262 => {
+            let (x, y, z) = (b32(a), b32(b), b32(c));
+            let neg = if op == 262 { F32_SIGN } else { 0 };
+            from_b32(core::array::from_fn(|i| madd32(x[i] ^ neg, y[i], z[i])))
+        }
+        263 | 264 => {
+            let (x, y, z) = (b64(a), b64(b), b64(c));
+            let neg = if op == 264 { F64_SIGN } else { 0 };
+            from_b64(core::array::from_fn(|i| madd64(x[i] ^ neg, y[i], z[i])))
+        }
+        265..=268 => bitselect(a, b, c),
+        269 => binop(232, a, b),
+        270 => binop(233, a, b),
+        271 => binop(244, a, b),
+        272 => binop(245, a, b),
+        273 => binop(130, a, b),
+        274 => dot_i8_i7(a, b),
+        275 => {
+            let d = b16(dot_i8_i7(a, b));
+            let acc = b32(c);
+            from_b32(core::array::from_fn(|i| {
+                let pair = i32::from(d[2 * i] as i16) + i32::from(d[2 * i + 1] as i16);
+                pair.wrapping_add(acc[i] as i32) as u32
+            }))
+        }
+        _ => 0,
+    }
+}
+
+/// `i16x8.relaxed_dot_i8x16_i7x16_s` (signed × signed, 16-bit wrapping sum
+/// of each lane pair).
+fn dot_i8_i7(a: u128, b: u128) -> u128 {
+    let (x, y) = (b8(a), b8(b));
+    let p = |i: usize| i32::from(x[i] as i8) * i32::from(y[i] as i8);
+    from_b16(core::array::from_fn(|i| {
+        p(2 * i).wrapping_add(p(2 * i + 1)) as u16
+    }))
 }

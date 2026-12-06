@@ -3544,7 +3544,14 @@ impl Interp {
             // receiver's `[[ModuleSourceClassName]]`, or `undefined` when the
             // receiver is not an object or lacks that internal slot. No object
             // carries that slot yet (no loadable module sources), so: undefined.
-            N_ABSTRACT_MODULE_SOURCE_TAG_GET => NanBox::undefined(),
+            // `[[ModuleSourceClassName]]`: only a `WebAssembly.Module` has one.
+            N_ABSTRACT_MODULE_SOURCE_TAG_GET => {
+                if self.wasm_module_of(self.this_val).is_some() {
+                    self.new_str("WebAssembly.Module")
+                } else {
+                    NanBox::undefined()
+                }
+            }
             // `realm.evalScript(src)` — evaluate `src` in the receiver realm.
             N_262_EVAL_SCRIPT => return self.eval_script_in_realm(arg(0)),
             N_262_EVAL_SCRIPT_MAIN => return self.eval_script_current_realm(arg(0)),
@@ -4163,6 +4170,11 @@ impl Interp {
             }
             // `WebAssembly.Module.exports/imports/customSections(module, …)`.
             N_WASM_MODULE_EXPORTS | N_WASM_MODULE_IMPORTS | N_WASM_MODULE_CUSTOM_SECTIONS => {
+                if id == N_WASM_MODULE_CUSTOM_SECTIONS && args.len() < 2 {
+                    return Err(self.wasm_type_error(
+                        "WebAssembly.Module.customSections: a section name is required",
+                    ));
+                }
                 self.wasm_module_static(id, arg(0), arg(1))?
             }
             // `WebAssembly.instantiate(source | module, importObject)`.

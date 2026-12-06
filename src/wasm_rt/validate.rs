@@ -11,9 +11,9 @@ use super::decode::{MAX_PAGES, RawBody, Reader, ref_type, val_type};
 use super::{
     BrTarget, Code, ConstExpr, ConstOp, DataMode, ElemMode, ExternKind, FEATURE_BULK,
     FEATURE_EXCEPTIONS, FEATURE_EXTENDED_CONST, FEATURE_MULTI_MEMORY, FEATURE_MULTI_VALUE,
-    FEATURE_REF_TYPES, FEATURE_SAT, FEATURE_SIGN_EXT, FEATURE_SIMD, FEATURE_TAIL_CALL,
-    FEATURE_THREADS, FuncType, Handler, ImportDesc, MemArg, Module, Op, Region, Val, ValType,
-    WasmRtError, simd,
+    FEATURE_REF_TYPES, FEATURE_RELAXED_SIMD, FEATURE_SAT, FEATURE_SIGN_EXT, FEATURE_SIMD,
+    FEATURE_TAIL_CALL, FEATURE_THREADS, FuncType, Handler, ImportDesc, MemArg, Module, Op, Region,
+    Val, ValType, WasmRtError, simd,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -1547,9 +1547,12 @@ fn simd_step(c: &mut Checker, r: &mut Reader) -> Result<(), WasmRtError> {
     c.features |= FEATURE_SIMD;
     let sub = r.u32()?;
     if let Some((ins, out)) = simd::sig(sub) {
+        if sub >= simd::RELAXED_FIRST {
+            c.features |= FEATURE_RELAXED_SIMD;
+        }
         c.pop_many(ins)?;
         c.push(out);
-        c.emit(Op::Simd(sub as u8));
+        c.emit(Op::Simd(sub as u16));
         return Ok(());
     }
     match sub {

@@ -335,6 +335,20 @@ impl<'a> WasmGc<'a> {
     }
 }
 
+/// The JS API's name of a value type (type reflection).
+fn val_type_name(t: ValType) -> &'static str {
+    match t {
+        ValType::I32 => "i32",
+        ValType::I64 => "i64",
+        ValType::F32 => "f32",
+        ValType::F64 => "f64",
+        ValType::V128 => "v128",
+        ValType::FuncRef => "funcref",
+        ValType::ExternRef => "externref",
+        ValType::ExnRef => "exnref",
+    }
+}
+
 /// Parses a JS API value-type string (`"anyfunc"` is the legacy `funcref`).
 fn parse_val_type(s: &str) -> Option<ValType> {
     Some(match s {
@@ -538,28 +552,7 @@ impl Interp {
     /// `ToBigInt64`: a `BigInt` (or boolean / numeric string) wrapped to 64
     /// bits; a Number is a `TypeError`, as in `ToBigInt`.
     fn wasm_to_bigint64(&mut self, v: NanBox) -> Result<i64, ExecError> {
-        if let Some(b) = v
-            .as_handle()
-            .map(Handle::from_raw)
-            .and_then(|h| self.realm.bigint_at(h))
-        {
-            return Ok(b.to_u64_wrapping() as i64);
-        }
-        if let Some(b) = v.as_boolean() {
-            return Ok(i64::from(b));
-        }
-        if let Some(h) = v.as_handle().map(Handle::from_raw)
-            && let Some(s) = self.realm.string_value(h)
-        {
-            let t = s.trim();
-            let t = if t.is_empty() { "0" } else { t };
-            if let Some(b) = crate::bignum::BigInt::from_str_radix(t, 10) {
-                return Ok(b.to_u64_wrapping() as i64);
-            }
-            let m = self.new_str("cannot convert string to a BigInt");
-            return Err(ExecError::Throw(self.make_error(N_SYNTAX_ERROR, Some(m))));
-        }
-        Err(self.wasm_type_error("cannot convert value to a BigInt (i64)"))
+        Ok(self.coerce_to_bigint(v)?.to_u64_wrapping() as i64)
     }
 
     /// `DefaultValue(t)`: zero, `ref.null func`, or — for `externref` — the
@@ -582,6 +575,21 @@ impl Interp {
         match args.get(i) {
             Some(v) if !v.is_undefined() => self.js_to_wasm(*v, t),
             _ => Ok(self.wasm_default_value(t)),
+        }
+    }
+
+    /// `args[i]` converted to `t` when it is passed at all (an explicit
+    /// `undefined` included), `DefaultValue(t)` when it is missing — the
+    /// `Table` operations' optional `value`.
+    fn wasm_arg_or_default_present(
+        &mut self,
+        args: &[NanBox],
+        i: usize,
+        t: ValType,
+    ) -> Result<Val, ExecError> {
+        match args.get(i) {
+            Some(v) => self.js_to_wasm(*v, t),
+            None => Ok(self.wasm_default_value(t)),
         }
     }
 
@@ -744,20 +752,13 @@ impl Interp {
             0 => Ok(Vec::new()),
             1 => Ok(alloc::vec![self.js_to_wasm(r, ty.results[0])?]),
             n => {
-                let h = r
-                    .as_handle()
-                    .map(Handle::from_raw)
-                    .ok_or_else(|| self.wasm_type_error("import must return an iterable"))?;
-                let len = self
-                    .realm
-                    .get_property(h, "length")
-                    .map_or(0.0, |v| self.realm.to_number(v));
-                if len as usize != n {
+                // Iterate the result fully first, then convert each value.
+                let vals = self.wasm_sequence(r, "an import's results")?;
+                if vals.len() != n {
                     return Err(self.wasm_type_error("import returned the wrong number of results"));
                 }
                 let mut out = Vec::with_capacity(n);
-                for (k, t) in ty.results.iter().enumerate() {
-                    let v = self.realm.get_element(h, k);
+                for (v, t) in vals.into_iter().zip(&ty.results) {
                     out.push(self.js_to_wasm(v, *t)?);
                 }
                 Ok(out)
@@ -922,12 +923,49 @@ impl Interp {
         Ok(NanBox::handle(self.wasm_tag_object(addr).to_raw()))
     }
 
-    /// The elements of an iterable (a WebIDL `sequence<T>`).
+    /// The elements of an iterable (a WebIDL `sequence<T>`): `GetMethod(v,
+    /// @@iterator)`, call it, read `next` once, then step until `done`.
     fn wasm_sequence(&mut self, v: NanBox, what: &str) -> Result<Vec<NanBox>, ExecError> {
-        if !self.is_object_value(v) {
-            return Err(self.wasm_type_error(&alloc::format!("{what} must be a sequence")));
+        let not_seq =
+            |me: &mut Self| me.wasm_type_error(&alloc::format!("{what} must be a sequence"));
+        let Some(h) = v
+            .as_handle()
+            .map(Handle::from_raw)
+            .filter(|_| self.is_object_value(v))
+        else {
+            return Err(not_seq(self));
+        };
+        let sym = self.well_known_symbol("iterator");
+        let key = self.member_key(sym);
+        let method = self.read_member(h, &key)?;
+        if !self.is_callable_value(method) {
+            return Err(not_seq(self));
         }
-        self.iterate_values(v)
+        let iter = self.call_with_this(method, v, &[])?;
+        let Some(ih) = iter
+            .as_handle()
+            .map(Handle::from_raw)
+            .filter(|_| self.is_object_value(iter))
+        else {
+            return Err(self.wasm_type_error("iterator is not an object"));
+        };
+        let next = self.read_member(ih, "next")?;
+        let mut out = Vec::new();
+        loop {
+            let r = self.call_with_this(next, iter, &[])?;
+            let Some(rh) = r
+                .as_handle()
+                .map(Handle::from_raw)
+                .filter(|_| self.is_object_value(r))
+            else {
+                return Err(self.wasm_type_error("iterator result is not an object"));
+            };
+            let done = self.read_member(rh, "done")?;
+            if self.realm.truthy(done) {
+                return Ok(out);
+            }
+            out.push(self.read_member(rh, "value")?);
+        }
     }
 
     /// `new WebAssembly.Exception(tag, payload, options?)`.
@@ -971,8 +1009,27 @@ impl Interp {
             .map_err(|e| self.wasm_type_error(e.0))?;
         let o = self.wasm_exn_object(exn);
         if trace {
-            let s = self.new_str("WebAssembly.Exception\n    at <wasm>");
-            self.realm.set_property(o, "stack", s);
+            // `traceStack`: the engine's own stack trace at construction (the
+            // one an `Error` made here would carry), headed by the
+            // exception's name. A writable, configurable own data property.
+            let e = self.make_error(N_ERROR_BASE, None);
+            let st = match e.as_handle().map(Handle::from_raw) {
+                Some(eh) => self.read_member(eh, "stack")?,
+                None => NanBox::undefined(),
+            };
+            let text = if st.is_undefined() {
+                String::new()
+            } else {
+                self.coerce_to_string(st)?
+            };
+            let frames = text.split_once('\n').map_or("", |(_, rest)| rest);
+            let full = if frames.is_empty() {
+                String::from("WebAssembly.Exception")
+            } else {
+                alloc::format!("WebAssembly.Exception\n{frames}")
+            };
+            let sv = self.new_str(&full);
+            self.realm.set_property(o, "stack", sv);
             self.realm.mark_hidden(o, "stack");
         }
         Ok(NanBox::handle(o.to_raw()))
@@ -992,7 +1049,10 @@ impl Interp {
         if !same {
             return Err(self.wasm_type_error("WebAssembly.Exception.getArg: tag mismatch"));
         }
-        let i = self.wasm_index_arg(arg(1), "index")? as usize;
+        if args.len() < 2 {
+            return Err(self.wasm_type_error("WebAssembly.Exception.getArg: missing index"));
+        }
+        let i = self.wasm_index_or_range_error(arg(1))? as usize;
         let vals = self.wasm.store.exception_args(exn).unwrap_or_default();
         let Some(v) = vals.get(i).copied() else {
             return Err(self.wasm_range_error("WebAssembly.Exception.getArg: index out of range"));
@@ -1118,33 +1178,16 @@ impl Interp {
     /// sizes beyond 65,536 pages, the configured cap or `maximum` are a
     /// `RangeError`.
     fn wasm_construct_memory(&mut self, desc: NanBox) -> Result<NanBox, ExecError> {
-        let dh = match desc.as_handle().map(Handle::from_raw) {
-            Some(h) if self.is_object_value(desc) => Some(h),
-            _ if desc.is_undefined() || desc.is_null() => None,
-            _ => {
-                return Err(
-                    self.wasm_type_error("WebAssembly.Memory: descriptor must be an object")
-                );
-            }
-        };
-        let member = |me: &mut Self, name: &str| -> Result<Option<u32>, ExecError> {
-            let Some(h) = dh else { return Ok(None) };
-            let v = me.read_member(h, name)?;
-            if v.is_undefined() {
-                return Ok(None);
-            }
-            Ok(Some(me.wasm_index_arg(v, name)?))
-        };
-        let initial = member(self, "initial")?
-            .ok_or_else(|| self.wasm_type_error("WebAssembly.Memory: missing initial size"))?;
-        let maximum = member(self, "maximum")?;
-        let shared = match dh {
-            Some(h) => {
-                let v = self.read_member(h, "shared")?;
-                self.realm.truthy(v)
-            }
-            None => false,
-        };
+        const WHAT: &str = "WebAssembly.Memory";
+        let dh = self.wasm_descriptor(desc, WHAT)?;
+        // Dictionary members in lexicographic order.
+        self.wasm_address_member(dh, WHAT)?;
+        let initial = self.wasm_u32_member(dh, "initial")?;
+        let maximum = self.wasm_u32_member(dh, "maximum")?;
+        let minimum = self.wasm_u32_member(dh, "minimum")?;
+        let sv = self.read_member(dh, "shared")?;
+        let shared = self.realm.truthy(sv);
+        let initial = self.wasm_initial_or_minimum(initial, minimum, WHAT)?;
         const MAX_PAGES: u32 = 65536;
         if initial > MAX_PAGES || maximum.is_some_and(|m| m > MAX_PAGES) {
             return Err(self.wasm_range_error("WebAssembly.Memory: size exceeds 65536 pages"));
@@ -1423,24 +1466,18 @@ impl Interp {
     }
 
     fn wasm_construct_global_inner(&mut self, args: &[NanBox]) -> Result<NanBox, ExecError> {
-        let dh = args
-            .first()
-            .and_then(|v| v.as_handle())
-            .map(Handle::from_raw)
-            .ok_or_else(|| {
-                self.wasm_type_error("WebAssembly.Global: descriptor must be an object")
-            })?;
-        let mutable = self
-            .realm
-            .get_property(dh, "mutable")
-            .is_some_and(|v| self.realm.truthy(v));
-        let tv = self
-            .realm
-            .get_property(dh, "value")
-            .unwrap_or(NanBox::undefined());
+        let desc = args.first().copied().unwrap_or(NanBox::undefined());
+        let dh = self.wasm_descriptor(desc, "WebAssembly.Global")?;
+        // Dictionary members in lexicographic order: `mutable`, `value`.
+        let mv = self.read_member(dh, "mutable")?;
+        let mutable = self.realm.truthy(mv);
+        let tv = self.read_member(dh, "value")?;
         let ts = self.coerce_to_string(tv)?;
         let ty = parse_val_type(&ts)
             .ok_or_else(|| self.wasm_type_error("WebAssembly.Global: invalid value type"))?;
+        if js_opaque(ty) {
+            return Err(self.wasm_type_error(V128_JS));
+        }
         let val = self.wasm_arg_or_default(args, 1, ty)?;
         self.wasm_sync_limits();
         let addr = self
@@ -1449,6 +1486,62 @@ impl Interp {
             .alloc_global(GlobalType { ty, mutable }, val)
             .map_err(|e| self.wasm_type_error(e.0))?;
         Ok(NanBox::handle(self.wasm_global_object(addr).to_raw()))
+    }
+
+    /// A WebIDL dictionary argument: an object (`null`/`undefined` are not
+    /// accepted where the dictionary has required members).
+    fn wasm_descriptor(&mut self, desc: NanBox, what: &str) -> Result<Handle, ExecError> {
+        desc.as_handle()
+            .map(Handle::from_raw)
+            .filter(|_| self.is_object_value(desc))
+            .ok_or_else(|| {
+                self.wasm_type_error(&alloc::format!("{what}: descriptor must be an object"))
+            })
+    }
+
+    /// The `address` member of a memory/table descriptor (memory64's
+    /// `AddressType`, `index` in earlier drafts): `"i32"` or absent. A
+    /// 64-bit address space is not supported (`TypeError`).
+    fn wasm_address_member(&mut self, dh: Handle, what: &str) -> Result<(), ExecError> {
+        let v = self.read_member(dh, "address")?;
+        if v.is_undefined() {
+            return Ok(());
+        }
+        let s = self.coerce_to_string(v)?;
+        if s != "i32" {
+            return Err(
+                self.wasm_type_error(&alloc::format!("{what}: unsupported address type \"{s}\""))
+            );
+        }
+        Ok(())
+    }
+
+    /// The `initial` and `minimum` members (read by the caller in order):
+    /// exactly one of them must be present.
+    fn wasm_initial_or_minimum(
+        &mut self,
+        initial: Option<u32>,
+        minimum: Option<u32>,
+        what: &str,
+    ) -> Result<u32, ExecError> {
+        match (initial, minimum) {
+            (Some(n), None) | (None, Some(n)) => Ok(n),
+            (Some(_), Some(_)) => {
+                Err(self.wasm_type_error(&alloc::format!("{what}: both initial and minimum given")))
+            }
+            (None, None) => {
+                Err(self.wasm_type_error(&alloc::format!("{what}: missing initial size")))
+            }
+        }
+    }
+
+    /// An optional `[EnforceRange] unsigned long` dictionary member.
+    fn wasm_u32_member(&mut self, dh: Handle, name: &str) -> Result<Option<u32>, ExecError> {
+        let v = self.read_member(dh, name)?;
+        if v.is_undefined() {
+            return Ok(None);
+        }
+        Ok(Some(self.wasm_index_arg(v, name)?))
     }
 
     // ----- tables -----------------------------------------------------------
@@ -1478,6 +1571,22 @@ impl Interp {
         };
         if !(0.0..=f64::from(u32::MAX)).contains(&t) {
             return Err(self.wasm_type_error(&alloc::format!("WebAssembly: invalid {what}")));
+        }
+        Ok(t as u32)
+    }
+
+    /// An index argument whose every out-of-range value (NaN, infinities,
+    /// negative, ≥ 2^32) is a `RangeError` — `Exception.getArg`'s index.
+    fn wasm_index_or_range_error(&mut self, v: NanBox) -> Result<u32, ExecError> {
+        let n = self.coerce_to_number(v)?;
+        let n = self.realm.to_number(n);
+        let t = if n.is_finite() {
+            crate::common::FloatExt::trunc(n)
+        } else {
+            n
+        };
+        if !(0.0..=f64::from(u32::MAX)).contains(&t) {
+            return Err(self.wasm_range_error("WebAssembly: index out of range"));
         }
         Ok(t as u32)
     }
@@ -1522,7 +1631,7 @@ impl Interp {
                 if i >= len {
                     return Err(self.wasm_range_error("WebAssembly.Table.set: index out of bounds"));
                 }
-                let v = self.wasm_arg_or_default(args, 1, elem)?;
+                let v = self.wasm_arg_or_default_present(args, 1, elem)?;
                 self.wasm
                     .store
                     .table_set(addr, i, v)
@@ -1531,7 +1640,7 @@ impl Interp {
             }
             _ => {
                 let delta = self.wasm_index_arg(arg0, "delta")?;
-                let init = self.wasm_arg_or_default(args, 1, elem)?;
+                let init = self.wasm_arg_or_default_present(args, 1, elem)?;
                 self.wasm_sync_limits();
                 match self.wasm.store.grow_table(addr, delta, init) {
                     Some(old) => Ok(NanBox::number(f64::from(old))),
@@ -1549,37 +1658,27 @@ impl Interp {
     }
 
     fn wasm_construct_table_inner(&mut self, args: &[NanBox]) -> Result<NanBox, ExecError> {
-        let dh = args
-            .first()
-            .and_then(|v| v.as_handle())
-            .map(Handle::from_raw)
-            .ok_or_else(|| {
-                self.wasm_type_error("WebAssembly.Table: descriptor must be an object")
-            })?;
-        let ev = self
-            .realm
-            .get_property(dh, "element")
-            .unwrap_or(NanBox::undefined());
+        const WHAT: &str = "WebAssembly.Table";
+        let desc = args.first().copied().unwrap_or(NanBox::undefined());
+        let dh = self.wasm_descriptor(desc, WHAT)?;
+        // Dictionary members in lexicographic order.
+        self.wasm_address_member(dh, WHAT)?;
+        let ev = self.read_member(dh, "element")?;
+        if ev.is_undefined() {
+            return Err(self.wasm_type_error("WebAssembly.Table: missing element type"));
+        }
         let es = self.coerce_to_string(ev)?;
         let elem = parse_val_type(&es)
             .filter(|t| t.is_ref())
             .ok_or_else(|| self.wasm_type_error("WebAssembly.Table: invalid element type"))?;
-        let iv = self
-            .realm
-            .get_property(dh, "initial")
-            .unwrap_or(NanBox::undefined());
-        if iv.is_undefined() {
-            return Err(self.wasm_type_error("WebAssembly.Table: missing initial size"));
-        }
-        let initial = self.wasm_index_arg(iv, "initial size")?;
-        let maximum = match self.realm.get_property(dh, "maximum") {
-            Some(v) if !v.is_undefined() => Some(self.wasm_index_arg(v, "maximum size")?),
-            _ => None,
-        };
+        let initial = self.wasm_u32_member(dh, "initial")?;
+        let maximum = self.wasm_u32_member(dh, "maximum")?;
+        let minimum = self.wasm_u32_member(dh, "minimum")?;
+        let initial = self.wasm_initial_or_minimum(initial, minimum, WHAT)?;
         if maximum.is_some_and(|m| m < initial) {
             return Err(self.wasm_range_error("WebAssembly.Table: initial exceeds maximum"));
         }
-        let init = self.wasm_arg_or_default(args, 1, elem)?;
+        let init = self.wasm_arg_or_default_present(args, 1, elem)?;
         self.wasm_sync_limits();
         let tt = TableType {
             elem,
@@ -1596,31 +1695,29 @@ impl Interp {
 
     // ----- modules and instances --------------------------------------------
 
-    /// `importObject[module][field]`, or `undefined`.
+    /// `importObject[module][field]` through `[[Get]]` (getters and proxies
+    /// run, in import order); `importObject[module]` must be an object.
     fn wasm_import_value(
         &mut self,
         imports_obj: NanBox,
         m: &str,
         f: &str,
     ) -> Result<NanBox, ExecError> {
-        let Some(ns) = imports_obj
+        let not_object = |me: &mut Self| {
+            me.wasm_type_error(&alloc::format!("import module \"{m}\" is not an object"))
+        };
+        let Some(ih) = imports_obj.as_handle().map(Handle::from_raw) else {
+            return Err(not_object(self));
+        };
+        let ns = self.read_member(ih, m)?;
+        let Some(nh) = ns
             .as_handle()
             .map(Handle::from_raw)
-            .and_then(|h| self.realm.get_property(h, m))
+            .filter(|_| self.is_object_value(ns))
         else {
-            return Err(
-                self.wasm_type_error(&alloc::format!("import module \"{m}\" is not an object"))
-            );
+            return Err(not_object(self));
         };
-        let Some(nh) = ns.as_handle().map(Handle::from_raw) else {
-            return Err(
-                self.wasm_type_error(&alloc::format!("import module \"{m}\" is not an object"))
-            );
-        };
-        Ok(self
-            .realm
-            .get_property(nh, f)
-            .unwrap_or(NanBox::undefined()))
+        self.read_member(nh, f)
     }
 
     /// Resolves one import of `module` against the import object into a store
@@ -1738,7 +1835,7 @@ impl Interp {
     }
 
     /// The decoded module behind `v` if it is a `WebAssembly.Module`.
-    fn wasm_module_of(&self, v: NanBox) -> Option<Rc<Module>> {
+    pub(crate) fn wasm_module_of(&self, v: NanBox) -> Option<Rc<Module>> {
         let h = Handle::from_raw(v.as_handle()?);
         self.realm.native_state::<Rc<Module>>(h).cloned()
     }
@@ -1831,23 +1928,38 @@ impl Interp {
         source: NanBox,
         imports: NanBox,
     ) -> Result<NanBox, ExecError> {
+        // Bytes: copied now, compiled — and the import object read — in a
+        // later job (the JS API compiles asynchronously), through the same
+        // reaction the streaming entry points end with.
+        if self.wasm_module_of(source).is_none()
+            && let Some(bytes) = self.wasm_bytes(source)
+        {
+            let data = self.realm.new_object();
+            self.realm
+                .set_hidden_property(data, WASM_STREAM_MODE, NanBox::boolean(true));
+            self.realm
+                .set_hidden_property(data, WASM_STREAM_IMPORTS, imports);
+            let ab = self.array_buffer_from_bytes(&bytes);
+            let p0 = self.promise_resolve(NanBox::handle(ab.to_raw()));
+            let on_bytes = self.realm.new_bound_native(N_WASM_STREAM_BYTES, data);
+            let p = self.register_then(
+                p0,
+                NanBox::handle(on_bytes.to_raw()),
+                NanBox::undefined(),
+                false,
+            );
+            return Ok(NanBox::handle(p.to_raw()));
+        }
         let p = self.fresh_promise();
         let r = (|| -> Result<NanBox, ExecError> {
             let inst_proto = self.wasm_interface_proto("Instance");
-            if let Some(m) = self.wasm_module_of(source) {
-                let i = self.wasm_instance_object(m, imports, inst_proto)?;
-                return Ok(NanBox::handle(i.to_raw()));
-            }
-            let m = self.wasm_compile(source)?;
-            let mod_proto = self.wasm_interface_proto("Module");
-            let module = self.wasm_module_object(m.clone(), mod_proto);
-            let instance = self.wasm_instance_object(m, imports, inst_proto)?;
-            let result = self.realm.new_object();
-            self.realm
-                .set_property(result, "module", NanBox::handle(module.to_raw()));
-            self.realm
-                .set_property(result, "instance", NanBox::handle(instance.to_raw()));
-            Ok(NanBox::handle(result.to_raw()))
+            let m = self.wasm_module_of(source).ok_or_else(|| {
+                self.wasm_type_error(
+                    "WebAssembly.instantiate: argument must be a BufferSource or a WebAssembly.Module",
+                )
+            })?;
+            let i = self.wasm_instance_object(m, imports, inst_proto)?;
+            Ok(NanBox::handle(i.to_raw()))
         })();
         match r {
             Ok(v) => self.settle(p, v, true),
@@ -1902,7 +2014,7 @@ impl Interp {
         type Method = (&'static str, u16, u32);
         let ifaces: [(&str, &[Accessor], &[Method]); 7] = [
             ("Module", &[], &[]),
-            ("Tag", &[], &[]),
+            ("Tag", &[], &[("type", N_WASM_TAG_TYPE, 0)]),
             (
                 "Exception",
                 &[],
@@ -1916,7 +2028,7 @@ impl Interp {
             (
                 "Memory",
                 &[("buffer", N_WASM_MEM_BUFFER_GET, None)],
-                &[("grow", N_WASM_MEM_GROW, 1)],
+                &[("grow", N_WASM_MEM_GROW, 1), ("type", N_WASM_MEM_TYPE, 0)],
             ),
             (
                 "Table",
@@ -1925,12 +2037,16 @@ impl Interp {
                     ("get", N_WASM_TABLE_GET, 1),
                     ("set", N_WASM_TABLE_SET, 1),
                     ("grow", N_WASM_TABLE_GROW, 1),
+                    ("type", N_WASM_TABLE_TYPE, 0),
                 ],
             ),
             (
                 "Global",
                 &[("value", N_WASM_GLOBAL_GET, Some(N_WASM_GLOBAL_SET))],
-                &[("valueOf", N_WASM_GLOBAL_GET, 0)],
+                &[
+                    ("valueOf", N_WASM_GLOBAL_GET, 0),
+                    ("type", N_WASM_GLOBAL_TYPE, 0),
+                ],
             ),
         ];
         for (name, accessors, methods) in ifaces {
@@ -1986,6 +2102,12 @@ impl Interp {
                 self.install_fn_name_length(ctor, "Exception", 2);
             }
             if name == "Module" {
+                // Source phase imports: `WebAssembly.Module` extends
+                // `%AbstractModuleSource%` (whose `@@toStringTag` getter
+                // answers "WebAssembly.Module" for a module).
+                let (ams, ams_proto) = self.module_source_intrinsic();
+                self.realm.set_object_proto(ctor, Some(ams));
+                self.realm.set_object_proto(proto, Some(ams_proto));
                 for (s, id, len) in [
                     ("exports", N_WASM_MODULE_EXPORTS, 1),
                     ("imports", N_WASM_MODULE_IMPORTS, 1),
@@ -2061,8 +2183,11 @@ impl Interp {
         args: &[NanBox],
     ) -> Result<NanBox, ExecError> {
         let (slot, what) = match id {
-            N_WASM_GLOBAL_GET | N_WASM_GLOBAL_SET => (WASM_GLOBAL_ADDR, "Global"),
-            N_WASM_MEM_BUFFER_GET | N_WASM_MEM_GROW => (WASM_MEM_ADDR, "Memory"),
+            N_WASM_GLOBAL_GET | N_WASM_GLOBAL_SET | N_WASM_GLOBAL_TYPE => {
+                (WASM_GLOBAL_ADDR, "Global")
+            }
+            N_WASM_MEM_BUFFER_GET | N_WASM_MEM_GROW | N_WASM_MEM_TYPE => (WASM_MEM_ADDR, "Memory"),
+            N_WASM_TAG_TYPE => (WASM_TAG_ADDR, "Tag"),
             N_WASM_INSTANCE_EXPORTS => (WASM_INSTANCE_EXPORTS, "Instance"),
             N_WASM_EXN_GETARG | N_WASM_EXN_IS => (WASM_EXN_ADDR, "Exception"),
             _ => (WASM_TABLE_ADDR, "Table"),
@@ -2079,13 +2204,9 @@ impl Interp {
         let arg0 = args.first().copied().unwrap_or(NanBox::undefined());
         match id {
             N_WASM_GLOBAL_GET => self.wasm_global_get(h),
-            N_WASM_GLOBAL_SET => {
-                if args.is_empty() {
-                    return Err(
-                        self.wasm_type_error("WebAssembly.Global: value setter needs an argument")
-                    );
-                }
-                self.wasm_global_set(h, arg0)
+            N_WASM_GLOBAL_SET => self.wasm_global_set(h, arg0),
+            N_WASM_GLOBAL_TYPE | N_WASM_MEM_TYPE | N_WASM_TABLE_TYPE | N_WASM_TAG_TYPE => {
+                Ok(self.wasm_type_reflect(id, h))
             }
             N_WASM_MEM_BUFFER_GET => {
                 if let Some(addr) = self.wasm_obj_addr(h, WASM_MEM_ADDR)
@@ -2109,6 +2230,79 @@ impl Interp {
                 .unwrap_or(NanBox::undefined())),
             _ => self.wasm_table_native(id, h, args),
         }
+    }
+
+    /// The type reflection proposal's `type()`: a fresh descriptor object,
+    /// members in lexicographic order — `{ mutable, value }` for a `Global`,
+    /// `{ maximum?, minimum, shared }` for a `Memory` (its current size),
+    /// `{ element, maximum?, minimum }` for a `Table`, `{ parameters }` for a
+    /// `Tag`.
+    fn wasm_type_reflect(&mut self, id: u16, h: Handle) -> NanBox {
+        let obj = self.realm.new_object();
+        let set_num = |me: &mut Self, k: &str, n: u32| {
+            me.realm.set_property(obj, k, NanBox::number(f64::from(n)));
+        };
+        let set_str = |me: &mut Self, k: &str, v: &str| {
+            let sv = me.new_str(v);
+            me.realm.set_property(obj, k, sv);
+        };
+        match id {
+            N_WASM_GLOBAL_TYPE => {
+                if let Some((gt, _)) = self
+                    .wasm_obj_addr(h, WASM_GLOBAL_ADDR)
+                    .and_then(|a| self.wasm.store.global(a))
+                {
+                    self.realm
+                        .set_property(obj, "mutable", NanBox::boolean(gt.mutable));
+                    set_str(self, "value", val_type_name(gt.ty));
+                }
+            }
+            N_WASM_MEM_TYPE => {
+                let addr = self.wasm_obj_addr(h, WASM_MEM_ADDR).unwrap_or(u32::MAX);
+                let shared = self.wasm.store.memory_shared_block(addr);
+                let pages = match &shared {
+                    Some(b) => b.len() / WASM_PAGE,
+                    None => self
+                        .realm
+                        .get_property(h, WASM_MEM_PAGES)
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0) as usize,
+                };
+                if let Some(m) = self.wasm.store.memory_max(addr) {
+                    set_num(self, "maximum", m);
+                }
+                set_num(self, "minimum", pages as u32);
+                self.realm
+                    .set_property(obj, "shared", NanBox::boolean(shared.is_some()));
+            }
+            N_WASM_TABLE_TYPE => {
+                if let Some((elem, len, max)) = self
+                    .wasm_obj_addr(h, WASM_TABLE_ADDR)
+                    .and_then(|a| self.wasm.store.table_info(a))
+                {
+                    set_str(self, "element", val_type_name(elem));
+                    if let Some(m) = max {
+                        set_num(self, "maximum", m);
+                    }
+                    set_num(self, "minimum", len);
+                }
+            }
+            _ => {
+                let params = self
+                    .wasm_obj_addr(h, WASM_TAG_ADDR)
+                    .and_then(|a| self.wasm.store.tag_type(a))
+                    .map(|t| t.params.clone())
+                    .unwrap_or_default();
+                let names: Vec<NanBox> = params
+                    .iter()
+                    .map(|t| self.new_str(val_type_name(*t)))
+                    .collect();
+                let arr = self.realm.new_array(names);
+                self.realm
+                    .set_property(obj, "parameters", NanBox::handle(arr.to_raw()));
+            }
+        }
+        NanBox::handle(obj.to_raw())
     }
 
     /// `WebAssembly.Module.exports(m)` / `imports(m)` /
@@ -2154,7 +2348,13 @@ impl Interp {
                 }
             }
             _ => {
-                let name = self.coerce_to_string(name)?;
+                // Compared as code units: a lone surrogate matches nothing
+                // (section names are well-formed UTF-8).
+                let name = self.coerce_to_string_bytes(name)?;
+                let Ok(name) = core::str::from_utf8(&name) else {
+                    return Ok(NanBox::handle(self.realm.new_array(out).to_raw()));
+                };
+                let name = String::from(name);
                 for bytes in module.custom_sections(&name) {
                     let ab = self.array_buffer_from_bytes(bytes);
                     out.push(NanBox::handle(ab.to_raw()));
@@ -2287,24 +2487,22 @@ impl Interp {
         Ok(NanBox::handle(result.to_raw()))
     }
 
-    /// Extracts a byte vector from a JS `BufferSource`-ish value for the WASM
-    /// builtins, in priority order:
-    /// (a) an `ArrayBuffer` object → the bytes of its `Cell::Bytes` store;
-    /// (b) a typed-array view → the underlying buffer's bytes over the view's span
-    ///     `[byte_offset .. byte_offset + length * elem_size]` (module sources are a
-    ///     `Uint8Array`, so this reproduces the bytes exactly);
-    /// (c) a raw `Cell::Bytes` store directly;
-    /// (d) a plain JS array of byte numbers.
-    /// Returns `None` if `v` isn't byte-like.
+    /// The bytes of a JS `BufferSource` (WebIDL: an `ArrayBuffer` or an
+    /// `ArrayBufferView` — a typed array or a `DataView` — over the view's
+    /// span), copied out as the JS API's "get a copy of the buffer source".
+    /// `None` for anything else (a plain array of numbers included).
     pub(crate) fn wasm_bytes(&self, v: NanBox) -> Option<Vec<u8>> {
         let h = Handle::from_raw(v.as_handle()?);
-        // (a) An ArrayBuffer object → the bytes of its backing store.
-        if let Some(bytes_h) = self.array_buffer_bytes(h)
-            && let Some(bytes) = self.realm.bytes_at(bytes_h)
-        {
-            return Some(bytes.to_vec_all());
+        // An ArrayBuffer object → the bytes of its backing store.
+        if let Some(bytes_h) = self.array_buffer_bytes(h) {
+            return Some(
+                self.realm
+                    .bytes_at(bytes_h)
+                    .map(|b| b.to_vec_all())
+                    .unwrap_or_default(),
+            );
         }
-        // (b) A typed-array view → the underlying buffer's bytes for the view's span.
+        // A typed-array view → the underlying buffer's bytes for the view's span.
         if let Some(kind) = self.realm.typed_kind(h) {
             let buffer = self.realm.typed_buffer(h)?;
             let off = self.realm.typed_byte_offset(h).unwrap_or(0);
@@ -2313,17 +2511,25 @@ impl Interp {
             let bytes = self.realm.bytes_at(buffer)?;
             return Some(bytes.to_vec(off, span).unwrap_or_default());
         }
-        // (c) A raw byte store directly.
-        if let Some(bytes) = self.realm.bytes_at(h) {
-            return Some(bytes.to_vec_all());
+        // A DataView → its window of the buffer (a length-tracking view runs
+        // to the buffer's end).
+        if let Some(buf) = self
+            .realm
+            .get_property(h, DATA_VIEW_BUF)
+            .and_then(|b| b.as_handle())
+            .map(Handle::from_raw)
+        {
+            let bytes = self.realm.bytes_at(self.array_buffer_bytes(buf)?)?;
+            let num = |slot| {
+                self.realm
+                    .get_property(h, slot)
+                    .and_then(|n| n.as_number())
+                    .map(|n| n as usize)
+            };
+            let off = num(DATA_VIEW_OFF).unwrap_or(0).min(bytes.len());
+            let end = num(DATA_VIEW_LEN).map_or(bytes.len(), |l| (off + l).min(bytes.len()));
+            return Some(bytes.to_vec(off, end - off).unwrap_or_default());
         }
-        // (d) A plain JS array of byte numbers.
-        let elems = self.realm.array_elements(h)?;
-        Some(
-            elems
-                .iter()
-                .map(|e| e.as_number().unwrap_or(0.0) as u8)
-                .collect(),
-        )
+        None
     }
 }
