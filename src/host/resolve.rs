@@ -968,9 +968,14 @@ mod tests {
             "const v = [...await p];",
             "console.log(import.meta.url);",
             "var x = 1;\nexport { x as default };",
+            // A line break after `export` is no ASI point.
+            "var x = 1; export\n{ x };",
         ] {
             assert!(looks_like_esm(esm), "{esm}");
         }
+        // Exporting an undeclared name is an early error in a module (and
+        // `export` is reserved in a script), so neither goal accepts it.
+        assert!(!looks_like_esm("x = 1; export\n{ x };"));
         // A keyword only in a comment or string still parses (as a script).
         assert!(!looks_like_esm("// import x\nvar s = 'export';"));
     }

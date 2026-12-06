@@ -1330,6 +1330,51 @@ fn dynamic_import_and_import_meta_parse() {
 }
 
 #[test]
+fn export_after_a_line_break_is_still_an_export_declaration() {
+    use crate::ast::SourceType;
+    // No line terminator restriction follows `export`, so a newline before
+    // the clause is no ASI point: the unit is a module either way.
+    let m = Parser::parse_program("var x = 1; export\n{ x };").expect("module");
+    assert_eq!(m.source_type, SourceType::Module);
+    let m = Parser::parse_program("export\nvar y = 1;").expect("module");
+    assert_eq!(m.source_type, SourceType::Module);
+    // Exporting a name the module never declares is an early error, so
+    // this is neither a script nor a module.
+    assert!(Parser::parse_program("x = 1; export\n{ x };").is_err());
+    assert!(Parser::parse_module("x = 1; export\n{ x };").is_err());
+    // `export` is a reserved word, never an identifier.
+    for src in [
+        "var export = 1;",
+        "export = 1;",
+        "export;",
+        "({ export }) => 0;",
+    ] {
+        assert!(Parser::parse_program(src).is_err(), "{src}");
+    }
+    // Only at a module's top level.
+    assert!(Parser::parse_program("{ export\n{ x } }").is_err());
+    assert!(Parser::parse_program("function f() { var x; export\n{ x } }").is_err());
+    // Eval code has the Script goal.
+    assert!(
+        Parser::parse_eval_program(
+            b"var x; export\n{ x }",
+            false,
+            false,
+            false,
+            false,
+            &[],
+            false
+        )
+        .is_err()
+    );
+    // `import` on its own line before `(` is still a dynamic import (a
+    // script); before `.meta` it is a module-only meta-property.
+    let s = Parser::parse_program("import\n('m');").expect("script");
+    assert_eq!(s.source_type, SourceType::Script);
+    assert!(Parser::parse_program("import\n.meta;").is_err());
+}
+
+#[test]
 fn yield_and_await_as_identifiers_outside_generator_async() {
     // Sloppy, non-generator/non-async: `yield`/`await` are ordinary identifiers.
     assert!(Parser::parse_program("var yield = 1; yield + 1;").is_ok());
