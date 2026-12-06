@@ -1,8 +1,9 @@
-// node:fs and node:fs/promises (ROADMAP §4.5) over the synchronous host
-// primitives in src/host/fs.rs. The callback and promise forms run the same
-// synchronous work on a later turn of the event loop (`setImmediate`), so
-// their results arrive asynchronously as in Node, though the I/O itself
-// blocks. No sandbox: like Node, fs reaches the whole filesystem.
+// node:fs and node:fs/promises (ROADMAP §4.5) over the host primitives in
+// src/host/fs.rs. Each operation is written once over a runner (see
+// "operations" below): the Sync form runs its primitive inline, while the
+// callback and promise forms run it on the event loop's I/O thread pool and
+// complete on the loop thread, so timers and other JavaScript run meanwhile.
+// No sandbox: like Node, fs reaches the whole filesystem.
 (function (lib, h) {
 "use strict";
 var g = globalThis;
@@ -37,11 +38,9 @@ function toPath(p, name) {
   if (p instanceof Uint8Array) return Buf.from(p).toString();
   if (p && typeof p === "object" && typeof p.href === "string" && p.protocol !== undefined) {
     if (p.protocol !== "file:") throw codeError(TypeError, "The URL must be of scheme file", "ERR_INVALID_URL_SCHEME");
-    if (p.hostname && p.hostname !== "localhost") {
-      throw codeError(TypeError, 'File URL host must be "localhost" or empty on ' + g.process.platform, "ERR_INVALID_FILE_URL_HOST");
-    }
-    if (/%2f/i.test(p.pathname)) throw codeError(TypeError, "File URL path must not include encoded / characters", "ERR_INVALID_FILE_URL_PATH");
-    return decodeURIComponent(p.pathname);
+    // By this platform's rules (src/host/winpath.rs): on Windows
+    // `file:///C:/x` is `C:\x` and `file://host/share` a UNC path.
+    return h.urlToPath(p.href);
   }
   throw argType(name || "path", "of type string or an instance of Buffer or URL", p);
 }
@@ -113,7 +112,31 @@ function Dirent(name, type, parent) {
   Dirent.prototype[m] = function () { return Stats.prototype[m].call({ mode: this[kMode] }); };
 });
 
-// -------------------------------------------------------------- sync forms
+// BigIntStats (`{ bigint: true }`): the same fields as BigInts, the times
+// also in nanoseconds (`atimeNs`, …).
+function BigIntStats(a) {
+  var B = BigInt;
+  this.dev = B(a[0]); this.mode = B(a[1]); this.nlink = B(a[2]); this.uid = B(a[3]); this.gid = B(a[4]);
+  this.rdev = B(a[5]); this.blksize = B(a[6]); this.ino = B(a[7]); this.size = B(a[8]); this.blocks = B(a[9]);
+  this.atimeMs = B(a[10]) / 1000000n; this.mtimeMs = B(a[11]) / 1000000n;
+  this.ctimeMs = B(a[12]) / 1000000n; this.birthtimeMs = B(a[13]) / 1000000n;
+  this.atimeNs = B(a[10]); this.mtimeNs = B(a[11]); this.ctimeNs = B(a[12]); this.birthtimeNs = B(a[13]);
+  this.atime = new Date(Number(this.atimeMs)); this.mtime = new Date(Number(this.mtimeMs));
+  this.ctime = new Date(Number(this.ctimeMs)); this.birthtime = new Date(Number(this.birthtimeMs));
+}
+["isFile", "isDirectory", "isSymbolicLink", "isFIFO", "isSocket", "isCharacterDevice", "isBlockDevice"].forEach(function (m) {
+  BigIntStats.prototype[m] = function () { return Stats.prototype[m].call({ mode: Number(this.mode) }); };
+});
+function makeStats(a, bigint) { return bigint ? new BigIntStats(a) : new Stats(a); }
+
+// ---------------------------------------------------------------- operations
+//
+// Each operation is written once over a *runner*: `run(prim, args, post)`
+// performs host primitive `prim` and maps its result through `post`. The
+// synchronous runner returns the result (or throws); an asynchronous runner
+// runs the primitive on the event loop's I/O pool and reports to a
+// completion `done(err, value)`. `run.local(f)` is for work spanning several
+// primitives: run here, delivered asynchronously on a later turn.
 function joinPath(dir, name) { return dir.charAt(dir.length - 1) === "/" ? dir + name : dir + "/" + name; }
 
 var fs = {};
@@ -127,6 +150,32 @@ fs.constants = {
 Object.keys(h.oflags).forEach(function (k) { fs.constants[k] = h.oflags[k]; });
 fs.F_OK = 0; fs.R_OK = 4; fs.W_OK = 2; fs.X_OK = 1;
 
+function SYNC(name, args, post) {
+  var r = h[name].apply(h, args);
+  return post ? post(r) : r;
+}
+SYNC.local = function (f) { return f(); };
+SYNC.sync = true;
+
+function asyncRunner(done) {
+  var run = function (name, args, post) {
+    h.async[name].apply(h, args.concat([function (err, r) {
+      if (err) { done(err); return; }
+      var v = r;
+      if (post) {
+        try { v = post(r); } catch (e) { done(e); return; }
+      }
+      done(null, v);
+    }]));
+  };
+  run.local = function (f) {
+    var v, err = null;
+    try { v = f(); } catch (e) { err = e; }
+    defer(function () { if (err) done(err); else done(null, v); });
+  };
+  return run;
+}
+
 function readFd(fd) {
   var parts = [], total = 0;
   for (;;) {
@@ -137,41 +186,59 @@ function readFd(fd) {
   }
   return Buf.concat(parts, total);
 }
+// The whole rest of `fd`, read chunk by chunk on the I/O pool.
+function readFdAsync(fd, done) {
+  var parts = [], total = 0;
+  var next = function () {
+    h.async.read(fd, 65536, null, function (err, chunk) {
+      if (err) { done(err); return; }
+      if (chunk.length === 0) { done(null, Buf.concat(parts, total)); return; }
+      parts.push(chunk);
+      total += chunk.length;
+      next();
+    });
+  };
+  next();
+}
 
-fs.readFileSync = function readFileSync(path, opts) {
+var ops = {};
+ops.readFile = function (run, path, opts) {
   var o = options(opts, { encoding: null, flag: "r" });
   checkEncoding(o.encoding);
-  if (isFd(path)) return encodeOut(readFd(path), o.encoding);
+  if (isFd(path)) {
+    if (run.sync) return encodeOut(readFd(path), o.encoding);
+    readFdAsync(path, function (err, b) { run.done(err, err ? undefined : encodeOut(b, o.encoding)); });
+    return;
+  }
   var p = toPath(path);
-  if (isUtf8(o.encoding)) return h.readFile(p, true);
-  return encodeOut(h.readFile(p, false), o.encoding);
+  if (isUtf8(o.encoding)) return run("readFile", [p, true]);
+  return run("readFile", [p, false], function (b) { return encodeOut(b, o.encoding); });
 };
-fs.writeFileSync = function writeFileSync(path, data, opts) {
-  var o = options(opts, { encoding: "utf8", mode: 0o666, flag: "w" });
-  var bytes = dataBytes(data, o.encoding);
-  if (isFd(path)) { h.write(path, bytes, null); return; }
-  h.writeFile(toPath(path), bytes, o.flag, modeArg(o.mode, 0o666));
+function writeOp(flag) {
+  return function (run, path, data, opts) {
+    var o = options(opts, { encoding: "utf8", mode: 0o666, flag: flag });
+    var bytes = dataBytes(data, o.encoding);
+    if (isFd(path)) return run("write", [path, bytes, null], function () { return undefined; });
+    return run("writeFile", [toPath(path), bytes, o.flag, modeArg(o.mode, 0o666)]);
+  };
+}
+ops.writeFile = writeOp("w");
+ops.appendFile = writeOp("a");
+function statOp(follow) {
+  return function (run, path, opts) {
+    var o = options(opts, { throwIfNoEntry: true, bigint: false });
+    return run("stat", [toPath(path), follow, o.throwIfNoEntry === false, !!o.bigint], function (a) {
+      return a === undefined ? undefined : makeStats(a, o.bigint);
+    });
+  };
+}
+ops.stat = statOp(true);
+ops.lstat = statOp(false);
+ops.fstat = function (run, fd, opts) {
+  var o = options(opts, { bigint: false });
+  return run("fstat", [fdArg(fd), !!o.bigint], function (a) { return makeStats(a, o.bigint); });
 };
-fs.appendFileSync = function appendFileSync(path, data, opts) {
-  var o = options(opts, { encoding: "utf8", mode: 0o666, flag: "a" });
-  var bytes = dataBytes(data, o.encoding);
-  if (isFd(path)) { h.write(path, bytes, null); return; }
-  h.writeFile(toPath(path), bytes, o.flag, modeArg(o.mode, 0o666));
-};
-fs.statSync = function statSync(path, opts) {
-  var o = options(opts, { throwIfNoEntry: true });
-  var a = h.stat(toPath(path), true, o.throwIfNoEntry === false);
-  return a === undefined ? undefined : new Stats(a);
-};
-fs.lstatSync = function lstatSync(path, opts) {
-  var o = options(opts, { throwIfNoEntry: true });
-  var a = h.stat(toPath(path), false, o.throwIfNoEntry === false);
-  return a === undefined ? undefined : new Stats(a);
-};
-fs.fstatSync = function fstatSync(fd) { return new Stats(h.fstat(fdArg(fd))); };
-fs.readdirSync = function readdirSync(path, opts) {
-  var o = options(opts, { encoding: "utf8", withFileTypes: false, recursive: false });
-  var p = toPath(path);
+function readdirWalk(p, o) {
   var out = [];
   var walk = function (dir, prefix) {
     var ents = h.readdir(dir, true);
@@ -182,30 +249,44 @@ fs.readdirSync = function readdirSync(path, opts) {
       if (o.recursive && type === 2) walk(joinPath(dir, name), prefix + name + "/");
     }
   };
-  if (o.recursive || o.withFileTypes) walk(p, "");
-  else out = h.readdir(p, false);
-  if (!o.withFileTypes && o.encoding === "buffer") return out.map(function (n) { return Buf.from(n); });
+  walk(p, "");
   return out;
+}
+ops.readdir = function (run, path, opts) {
+  var o = options(opts, { encoding: "utf8", withFileTypes: false, recursive: false });
+  var p = toPath(path);
+  var enc = function (names) {
+    return !o.withFileTypes && o.encoding === "buffer" ? names.map(function (n) { return Buf.from(n); }) : names;
+  };
+  if (o.recursive) return run.local(function () { return enc(readdirWalk(p, o)); });
+  if (o.withFileTypes) {
+    return run("readdir", [p, true], function (ents) {
+      return ents.map(function (e) { return new Dirent(e[0], e[1], p); });
+    });
+  }
+  return run("readdir", [p, false], enc);
 };
-fs.mkdirSync = function mkdirSync(path, opts) {
+ops.mkdir = function (run, path, opts) {
   var o = typeof opts === "number" || typeof opts === "string" ? { mode: opts } : options(opts, {});
-  return h.mkdir(toPath(path), !!o.recursive, modeArg(o.mode, 0o777));
+  return run("mkdir", [toPath(path), !!o.recursive, modeArg(o.mode, 0o777)]);
 };
-fs.rmdirSync = function rmdirSync(path, opts) {
+ops.rmdir = function (run, path, opts) {
   var o = options(opts, {});
-  h.rmdir(toPath(path), !!o.recursive);
+  return run("rmdir", [toPath(path), !!o.recursive]);
 };
-fs.rmSync = function rmSync(path, opts) {
+ops.rm = function (run, path, opts) {
   var o = options(opts, {});
-  h.rm(toPath(path), !!o.recursive, !!o.force);
+  return run("rm", [toPath(path), !!o.recursive, !!o.force]);
 };
-fs.unlinkSync = function unlinkSync(path) { h.unlink(toPath(path)); };
-fs.renameSync = function renameSync(a, b) { h.rename(toPath(a, "oldPath"), toPath(b, "newPath")); };
-fs.copyFileSync = function copyFileSync(a, b, mode) { h.copyFile(toPath(a, "src"), toPath(b, "dest"), mode | 0); };
-fs.cpSync = function cpSync(src, dest, opts) {
+ops.unlink = function (run, path) { return run("unlink", [toPath(path)]); };
+ops.rename = function (run, a, b) { return run("rename", [toPath(a, "oldPath"), toPath(b, "newPath")]); };
+ops.copyFile = function (run, a, b, mode) {
+  return run("copyFile", [toPath(a, "src"), toPath(b, "dest"), typeof mode === "number" ? mode | 0 : 0]);
+};
+function cpSync(src, dest, opts) {
   var o = options(opts, { recursive: false, force: true, errorOnExist: false });
   var s = toPath(src, "src"), d = toPath(dest, "dest");
-  var st = fs.lstatSync(s);
+  var st = new Stats(h.stat(s, false, false));
   if (st.isDirectory()) {
     if (!o.recursive) {
       var e = new Error("Recursive option is required to copy a directory: " + s);
@@ -227,47 +308,46 @@ fs.cpSync = function cpSync(src, dest, opts) {
     }
     h.copyFile(s, d, 0);
   }
+}
+ops.cp = function (run, src, dest, opts) {
+  return run.local(function () { cpSync(src, dest, opts); });
 };
-fs.realpathSync = function realpathSync(path, opts) {
+ops.realpath = function (run, path, opts) {
   var o = options(opts, { encoding: "utf8" });
-  var r = h.realpath(toPath(path));
-  return o.encoding === "buffer" ? Buf.from(r) : r;
+  return run("realpath", [toPath(path)], function (r) { return o.encoding === "buffer" ? Buf.from(r) : r; });
 };
-fs.realpathSync.native = fs.realpathSync;
-fs.accessSync = function accessSync(path, mode) { h.access(toPath(path), mode === undefined ? 0 : mode); };
-fs.existsSync = function existsSync(path) {
-  try { return h.exists(toPath(path)); } catch (e) { return false; }
-};
-fs.readlinkSync = function readlinkSync(path, opts) {
+ops.access = function (run, path, mode) { return run("access", [toPath(path), mode === undefined ? 0 : mode]); };
+ops.readlink = function (run, path, opts) {
   var o = options(opts, { encoding: "utf8" });
-  var r = h.readlink(toPath(path));
-  return o.encoding === "buffer" ? Buf.from(r) : r;
+  return run("readlink", [toPath(path)], function (r) { return o.encoding === "buffer" ? Buf.from(r) : r; });
 };
-fs.symlinkSync = function symlinkSync(target, path) { h.symlink(toPath(target, "target"), toPath(path)); };
-fs.linkSync = function linkSync(a, b) { h.link(toPath(a, "existingPath"), toPath(b, "newPath")); };
-fs.chmodSync = function chmodSync(path, mode) { h.chmod(toPath(path), modeArg(mode, 0o644)); };
-fs.truncateSync = function truncateSync(path, len) {
-  if (typeof path === "number") { h.ftruncate(path, len || 0); return; }
-  h.truncate(toPath(path), len || 0);
+ops.symlink = function (run, target, path) { return run("symlink", [toPath(target, "target"), toPath(path)]); };
+ops.link = function (run, a, b) { return run("link", [toPath(a, "existingPath"), toPath(b, "newPath")]); };
+ops.chmod = function (run, path, mode) { return run("chmod", [toPath(path), modeArg(mode, 0o644)]); };
+ops.truncate = function (run, path, len) {
+  if (typeof path === "number") return run("ftruncate", [path, len || 0]);
+  return run("truncate", [toPath(path), len || 0]);
 };
 function toSecs(t) {
   if (t instanceof Date) return t.getTime() / 1000;
   if (typeof t === "string") return Number(t);
   return t;
 }
-fs.utimesSync = function utimesSync(path, atime, mtime) { h.utimes(toPath(path), toSecs(atime), toSecs(mtime)); };
-fs.mkdtempSync = function mkdtempSync(prefix) {
+ops.utimes = function (run, path, atime, mtime) { return run("utimes", [toPath(path), toSecs(atime), toSecs(mtime)]); };
+ops.mkdtemp = function (run, prefix) {
   if (typeof prefix !== "string") throw argType("prefix", "of type string", prefix);
-  return h.mkdtemp(prefix);
+  return run("mkdtemp", [prefix]);
 };
-fs.openSync = function openSync(path, flags, mode) {
-  return h.open(toPath(path), flags === undefined ? "r" : flags, modeArg(mode, 0o666));
+ops.open = function (run, path, flags, mode) {
+  if (typeof flags === "function") flags = undefined;
+  return run("open", [toPath(path), flags === undefined || flags === null ? "r" : flags, modeArg(mode, 0o666)]);
 };
-fs.closeSync = function closeSync(fd) { h.close(fdArg(fd)); };
-fs.fsyncSync = function fsyncSync(fd) { h.fsync(fdArg(fd)); };
-fs.fdatasyncSync = fs.fsyncSync;
-fs.ftruncateSync = function ftruncateSync(fd, len) { h.ftruncate(fdArg(fd), len || 0); };
-fs.readSync = function readSync(fd, buffer, offset, length, position) {
+ops.close = function (run, fd) { return run("close", [fdArg(fd)]); };
+ops.fsync = function (run, fd) { return run("fsync", [fdArg(fd)]); };
+ops.fdatasync = ops.fsync;
+ops.ftruncate = function (run, fd, len) { return run("ftruncate", [fdArg(fd), len || 0]); };
+// read(fd, buffer, offset, length, position) → bytes read, copied into buffer.
+function readArgs(fd, buffer, offset, length, position) {
   fdArg(fd);
   if (offset !== null && typeof offset === "object") {
     position = offset.position; length = offset.length; offset = offset.offset;
@@ -275,132 +355,298 @@ fs.readSync = function readSync(fd, buffer, offset, length, position) {
   offset = offset || 0;
   if (length === undefined) length = buffer.byteLength - offset;
   if (typeof position === "bigint") position = Number(position);
-  var chunk = h.read(fd, length, typeof position === "number" ? position : null);
-  new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength).set(chunk, offset);
-  return chunk.length;
+  return { offset: offset, length: length, position: typeof position === "number" ? position : null };
+}
+ops.read = function (run, fd, buffer, offset, length, position) {
+  var a = readArgs(fd, buffer, offset, length, position);
+  return run("read", [fd, a.length, a.position], function (chunk) {
+    new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength).set(chunk, a.offset);
+    return chunk.length;
+  });
 };
-fs.writeSync = function writeSync(fd, data, a, b, c) {
+ops.write = function (run, fd, data, a, b, c) {
   fdArg(fd);
   if (typeof data === "string") {
-    // writeSync(fd, string[, position[, encoding]])
+    // write(fd, string[, position[, encoding]])
     var bytes = b && !isUtf8(b) ? Buf.from(data, b) : data;
-    return h.write(fd, bytes, typeof a === "number" ? a : null);
+    return run("write", [fd, bytes, typeof a === "number" ? a : null]);
   }
   var view = dataBytes(data, null, "buffer");
   var offset = a || 0;
-  var length = b === undefined ? view.byteLength - offset : b;
-  return h.write(fd, view.subarray(offset, offset + length), typeof c === "number" ? c : null);
+  var length = b === undefined || b === null ? view.byteLength - offset : b;
+  return run("write", [fd, view.subarray(offset, offset + length), typeof c === "number" ? c : null]);
 };
-function unsupported(name) {
-  return function () {
-    throw codeError(Error, "fs." + name + "() is not supported by this runtime", "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM");
-  };
+
+// The three forms of each operation.
+var promises = {};
+var NOT_PROMISED = ["fstat", "close", "fsync", "fdatasync", "ftruncate", "open", "read", "write"];
+var slice = Array.prototype.slice;
+function named(f, name) { Object.defineProperty(f, "name", { value: name }); return f; }
+function runAsync(op, args, done) {
+  var run = asyncRunner(done);
+  run.done = done;
+  op.apply(null, [run].concat(args));
 }
-fs.watch = unsupported("watch");
-fs.watchFile = unsupported("watchFile");
-fs.unwatchFile = function () {};
-fs.Stats = Stats;
-fs.Dirent = Dirent;
-
-// ---------------------------------------------------------- callback forms
-var SYNC_NAMES = ["readFile", "writeFile", "appendFile", "stat", "lstat", "fstat", "readdir", "mkdir", "rmdir", "rm",
-  "unlink", "rename", "copyFile", "cp", "realpath", "access", "readlink", "symlink", "link", "chmod", "truncate",
-  "utimes", "mkdtemp", "open", "close", "fsync", "fdatasync", "ftruncate"];
-
-function callbackForm(name) {
-  var sync = fs[name + "Sync"];
-  var f = function () {
-    var args = Array.prototype.slice.call(arguments);
+Object.keys(ops).forEach(function (n) {
+  var op = ops[n];
+  fs[n + "Sync"] = named(function () { return op.apply(null, [SYNC].concat(slice.call(arguments))); }, n + "Sync");
+  fs[n] = named(function () {
+    var args = slice.call(arguments);
     var cb = args.pop();
     if (typeof cb !== "function") throw argType("cb", "of type function", cb);
-    var result, error = null;
-    try { result = sync.apply(fs, args); } catch (e) { error = e; }
-    defer(function () {
-      if (error) cb(error); else cb(null, result);
-    });
-  };
-  Object.defineProperty(f, "name", { value: name });
-  return f;
-}
-SYNC_NAMES.forEach(function (n) { fs[n] = callbackForm(n); });
+    runAsync(op, args, cb);
+  }, n);
+  if (NOT_PROMISED.indexOf(n) < 0) {
+    promises[n] = named(function () {
+      var args = slice.call(arguments);
+      return new Promise(function (resolve, reject) {
+        runAsync(op, args, function (err, v) { if (err) reject(err); else resolve(v); });
+      });
+    }, n);
+  }
+});
+fs.cpSync = named(cpSync, "cpSync");
+fs.realpathSync.native = fs.realpathSync;
 fs.realpath.native = fs.realpath;
-fs.exists = function exists(path, cb) {
-  var r = fs.existsSync(path);
-  defer(function () { cb(r); });
+fs.existsSync = function existsSync(path) {
+  try { return h.exists(toPath(path)); } catch (e) { return false; }
 };
+fs.exists = function exists(path, cb) {
+  var p;
+  try { p = toPath(path); } catch (e) { defer(function () { cb(false); }); return; }
+  h.async.exists(p, function (err, r) { cb(!err && r); });
+};
+// read / write report (err, bytes, buffer).
 fs.read = function read(fd, buffer, offset, length, position, cb) {
-  var args = Array.prototype.slice.call(arguments);
+  var args = slice.call(arguments);
   cb = args.pop();
-  var n, error = null;
-  try { n = fs.readSync.apply(fs, args); } catch (e) { error = e; }
-  defer(function () { if (error) cb(error); else cb(null, n, args[1]); });
+  if (typeof cb !== "function") throw argType("cb", "of type function", cb);
+  if (args.length === 1) { buffer = Buf.alloc(16384); args.push(buffer); }
+  if (args.length === 2 && buffer && !ArrayBuffer.isView(buffer)) {
+    var o = buffer;
+    buffer = o.buffer || Buf.alloc(16384);
+    args = [fd, buffer, o.offset, o.length, o.position];
+  }
+  runAsync(ops.read, args, function (err, n) { if (err) cb(err); else cb(null, n, buffer); });
 };
 fs.write = function write(fd, data) {
-  var args = Array.prototype.slice.call(arguments);
+  var args = slice.call(arguments);
   var cb = args.pop();
-  var n, error = null;
-  try { n = fs.writeSync.apply(fs, args); } catch (e) { error = e; }
-  defer(function () { if (error) cb(error); else cb(null, n, data); });
+  if (typeof cb !== "function") throw argType("cb", "of type function", cb);
+  runAsync(ops.write, args, function (err, n) { if (err) cb(err); else cb(null, n, data); });
 };
 
-// ------------------------------------------------------------ promise forms
-function promiseForm(name) {
-  var sync = fs[name + "Sync"];
-  var f = function () {
-    var args = arguments;
-    return new Promise(function (resolve, reject) {
-      defer(function () {
-        try { resolve(sync.apply(fs, args)); } catch (e) { reject(e); }
-      });
-    });
-  };
-  Object.defineProperty(f, "name", { value: name });
-  return f;
+// ------------------------------------------------------------------- Dir
+function Dir(path, entries) {
+  this.path = path;
+  this._entries = entries;
+  this._closed = false;
 }
-var promises = {};
-SYNC_NAMES.forEach(function (n) {
-  if (["fstat", "close", "fsync", "fdatasync", "ftruncate", "open"].indexOf(n) < 0) promises[n] = promiseForm(n);
-});
-promises.constants = fs.constants;
+function dirClosed() { return codeError(Error, "Directory handle was closed", "ERR_DIR_CLOSED"); }
+Dir.prototype.readSync = function () {
+  if (this._closed) throw dirClosed();
+  return this._entries.length ? this._entries.shift() : null;
+};
+Dir.prototype.read = function (cb) {
+  var self = this;
+  if (typeof cb === "function") {
+    var r, err = null;
+    try { r = self.readSync(); } catch (e) { err = e; }
+    defer(function () { if (err) cb(err); else cb(null, r); });
+    return;
+  }
+  return new Promise(function (resolve) { resolve(self.readSync()); });
+};
+Dir.prototype.closeSync = function () {
+  if (this._closed) throw dirClosed();
+  this._closed = true;
+  this._entries = [];
+};
+Dir.prototype.close = function (cb) {
+  var self = this;
+  if (typeof cb === "function") {
+    var err = null;
+    try { self.closeSync(); } catch (e) { err = e; }
+    defer(function () { cb(err); });
+    return;
+  }
+  return new Promise(function (resolve) { self.closeSync(); resolve(); });
+};
+Dir.prototype.entries = function () { return this[Symbol.asyncIterator](); };
+Dir.prototype[Symbol.asyncIterator] = function () {
+  var self = this;
+  return {
+    next: function () {
+      return new Promise(function (resolve) {
+        var e = self.readSync();
+        if (e === null) { self._closed = true; resolve({ value: undefined, done: true }); }
+        else resolve({ value: e, done: false });
+      });
+    },
+    return: function () {
+      if (!self._closed) self.closeSync();
+      return Promise.resolve({ value: undefined, done: true });
+    },
+    [Symbol.asyncIterator]: function () { return this; }
+  };
+};
+if (Symbol.asyncDispose) Dir.prototype[Symbol.asyncDispose] = function () { return this._closed ? Promise.resolve() : this.close(); };
+if (Symbol.dispose) Dir.prototype[Symbol.dispose] = function () { if (!this._closed) this.closeSync(); };
+function dirEntries(p, ents) { return ents.map(function (e) { return new Dirent(e[0], e[1], p); }); }
+fs.opendirSync = function opendirSync(path) {
+  var p = toPath(path);
+  return new Dir(p, dirEntries(p, h.readdir(p, true)));
+};
+fs.opendir = function opendir(path, opts, cb) {
+  if (typeof opts === "function") cb = opts;
+  if (typeof cb !== "function") throw argType("cb", "of type function", cb);
+  var p = toPath(path);
+  h.async.readdir(p, true, function (err, ents) { if (err) cb(err); else cb(null, new Dir(p, dirEntries(p, ents))); });
+};
+promises.opendir = function opendir(path) {
+  return new Promise(function (resolve, reject) {
+    var p = toPath(path);
+    h.async.readdir(p, true, function (err, ents) { if (err) reject(err); else resolve(new Dir(p, dirEntries(p, ents))); });
+  });
+};
+fs.Dir = Dir;
 
-// fs/promises FileHandle.
-function FileHandle(fd) { this.fd = fd; }
-function fhMethod(fn) {
+// --------------------------------------------------------------- watchers
+var EE = lib.events;
+// fs.watch: an FSWatcher polling the path on a host thread.
+function FSWatcher() { EE.call(this); this._id = null; }
+Object.setPrototypeOf(FSWatcher.prototype, EE.prototype);
+Object.setPrototypeOf(FSWatcher, EE);
+FSWatcher.prototype.close = function () {
+  if (this._id === null) return;
+  h.closeSource(this._id);
+  this._id = null;
+  var self = this;
+  g.process.nextTick(function () { self.emit("close"); });
+};
+FSWatcher.prototype.ref = function () { if (this._id !== null) h.refSource(this._id, true); return this; };
+FSWatcher.prototype.unref = function () { if (this._id !== null) h.refSource(this._id, false); return this; };
+fs.watch = function watch(filename, opts, listener) {
+  if (typeof opts === "function") { listener = opts; opts = undefined; }
+  var o = options(opts, { persistent: true, recursive: false, encoding: "utf8" });
+  var p = toPath(filename, "filename");
+  var w = new FSWatcher();
+  if (typeof listener === "function") w.on("change", listener);
+  w._id = h.watch(p, !!o.recursive, 50, function (type, name) {
+    w.emit("change", type, o.encoding === "buffer" ? Buf.from(name) : name);
+  });
+  if (o.persistent === false) h.refSource(w._id, false);
+  if (o.signal) {
+    if (o.signal.aborted) w.close();
+    else o.signal.addEventListener("abort", function () { w.close(); });
+  }
+  return w;
+};
+// fs.watchFile: one StatWatcher per path, shared by its listeners.
+var statWatchers = new Map();
+function StatWatcher() { EE.call(this); this._id = null; }
+Object.setPrototypeOf(StatWatcher.prototype, EE.prototype);
+Object.setPrototypeOf(StatWatcher, EE);
+StatWatcher.prototype.ref = FSWatcher.prototype.ref;
+StatWatcher.prototype.unref = FSWatcher.prototype.unref;
+StatWatcher.prototype.stop = function () {
+  if (this._id === null) return;
+  h.closeSource(this._id);
+  this._id = null;
+  var self = this;
+  g.process.nextTick(function () { self.emit("stop"); });
+};
+var ZERO_STAT = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+fs.watchFile = function watchFile(filename, opts, listener) {
+  if (typeof opts === "function") { listener = opts; opts = undefined; }
+  if (typeof listener !== "function") throw argType("listener", "of type function", listener);
+  var o = options(opts, { persistent: true, interval: 5007, bigint: false });
+  var p = toPath(filename, "filename");
+  var w = statWatchers.get(p);
+  if (!w) {
+    w = new StatWatcher();
+    statWatchers.set(p, w);
+    w._id = h.watchFile(p, o.interval, !!o.bigint, function (cur, prev) {
+      w.emit("change", makeStats(cur || ZERO_STAT, o.bigint), makeStats(prev || ZERO_STAT, o.bigint));
+    });
+    if (o.persistent === false) h.refSource(w._id, false);
+  }
+  w.on("change", listener);
+  return w;
+};
+fs.unwatchFile = function unwatchFile(filename, listener) {
+  var p = toPath(filename, "filename");
+  var w = statWatchers.get(p);
+  if (!w) return;
+  if (typeof listener === "function") w.removeListener("change", listener);
+  else w.removeAllListeners("change");
+  if (w.listenerCount("change") === 0) {
+    w.stop();
+    statWatchers.delete(p);
+  }
+};
+fs.Stats = Stats;
+fs.BigIntStats = BigIntStats;
+fs.Dirent = Dirent;
+
+// fs/promises FileHandle: each method runs its operation on the I/O pool.
+function FileHandle(fd) { EE.call(this); this.fd = fd; }
+Object.setPrototypeOf(FileHandle.prototype, EE.prototype);
+function fhOp(op, mapArgs, mapResult) {
   return function () {
-    var self = this, args = Array.prototype.slice.call(arguments);
+    var self = this, args = slice.call(arguments);
     return new Promise(function (resolve, reject) {
-      defer(function () {
-        try { resolve(fn.apply(self, args)); } catch (e) { reject(e); }
+      runAsync(op, mapArgs ? mapArgs(self, args) : [self.fd].concat(args), function (err, v) {
+        if (err) reject(err); else resolve(mapResult ? mapResult(v, args) : v);
       });
     });
   };
 }
-FileHandle.prototype.readFile = fhMethod(function (opts) { return fs.readFileSync(this.fd, opts); });
-FileHandle.prototype.writeFile = fhMethod(function (data, opts) { fs.writeFileSync(this.fd, data, opts); });
+FileHandle.prototype.readFile = fhOp(ops.readFile);
+FileHandle.prototype.writeFile = fhOp(ops.writeFile);
 FileHandle.prototype.appendFile = FileHandle.prototype.writeFile;
-FileHandle.prototype.read = fhMethod(function (buffer, offset, length, position) {
+FileHandle.prototype.read = function (buffer, offset, length, position) {
+  if (buffer !== null && typeof buffer === "object" && !ArrayBuffer.isView(buffer)) {
+    var o = buffer;
+    buffer = o.buffer; offset = o.offset; length = o.length; position = o.position;
+  }
   if (buffer === undefined) buffer = Buf.alloc(16384);
-  var n = fs.readSync(this.fd, buffer, offset, length, position);
-  return { bytesRead: n, buffer: buffer };
-});
-FileHandle.prototype.write = fhMethod(function (data, a, b, c) {
-  var n = fs.writeSync(this.fd, data, a, b, c);
-  return { bytesWritten: n, buffer: data };
-});
-FileHandle.prototype.stat = fhMethod(function () { return fs.fstatSync(this.fd); });
-FileHandle.prototype.truncate = fhMethod(function (len) { fs.ftruncateSync(this.fd, len); });
-FileHandle.prototype.sync = fhMethod(function () { fs.fsyncSync(this.fd); });
+  var fd = this.fd;
+  return new Promise(function (resolve, reject) {
+    runAsync(ops.read, [fd, buffer, offset, length, position], function (err, n) {
+      if (err) reject(err); else resolve({ bytesRead: n, buffer: buffer });
+    });
+  });
+};
+FileHandle.prototype.write = fhOp(ops.write, null, function (n, args) { return { bytesWritten: n, buffer: args[0] }; });
+FileHandle.prototype.stat = fhOp(ops.fstat);
+FileHandle.prototype.truncate = fhOp(ops.ftruncate);
+FileHandle.prototype.sync = fhOp(ops.fsync);
 FileHandle.prototype.datasync = FileHandle.prototype.sync;
-FileHandle.prototype.close = fhMethod(function () {
-  if (this.fd !== -1) { fs.closeSync(this.fd); this.fd = -1; }
-});
+FileHandle.prototype.close = function () {
+  var self = this;
+  if (self.fd === -1) return Promise.resolve();
+  var fd = self.fd;
+  self.fd = -1;
+  return new Promise(function (resolve, reject) {
+    runAsync(ops.close, [fd], function (err) {
+      if (err) { reject(err); return; }
+      self.emit("close");
+      resolve();
+    });
+  });
+};
 if (Symbol.asyncDispose) FileHandle.prototype[Symbol.asyncDispose] = FileHandle.prototype.close;
 promises.open = function open(path, flags, mode) {
-  return promiseForm("open")(path, flags, mode).then(function (fd) { return new FileHandle(fd); });
+  return new Promise(function (resolve, reject) {
+    runAsync(ops.open, [path, flags, mode], function (err, fd) { if (err) reject(err); else resolve(new FileHandle(fd)); });
+  });
 };
+promises.constants = fs.constants;
 fs.promises = promises;
 
 // ----------------------------------------------------------------- streams
+// File streams open, read and write on the I/O pool.
 function ReadStream(path, opts) {
   if (!(this instanceof ReadStream)) return new ReadStream(path, opts);
   var o = options(opts, { flags: "r", highWaterMark: 65536, autoClose: true });
@@ -408,6 +654,7 @@ function ReadStream(path, opts) {
   this.path = o.fd === undefined || o.fd === null ? toPath(path) : undefined;
   this.fd = o.fd === undefined ? null : typeof o.fd === "object" ? o.fd.fd : o.fd;
   this.flags = o.flags;
+  this.mode = modeArg(o.mode, 0o666);
   this.start = o.start;
   this.end = o.end === undefined ? Infinity : o.end;
   this.pos = o.start;
@@ -416,15 +663,12 @@ function ReadStream(path, opts) {
   this.pending = true;
   var self = this;
   if (this.fd === null) {
-    defer(function () {
-      try {
-        self.fd = h.open(self.path, self.flags, 0o666);
-      } catch (e) {
-        self.destroy(e);
-        return;
-      }
+    h.async.open(this.path, this.flags, this.mode, function (err, fd) {
+      if (err) { self.destroy(err); return; }
+      if (self.destroyed) { h.close(fd); return; }
+      self.fd = fd;
       self.pending = false;
-      self.emit("open", self.fd);
+      self.emit("open", fd);
       self.emit("ready");
       if (self._wantRead) { self._wantRead = false; self._read(self.readableHighWaterMark); }
     });
@@ -442,17 +686,17 @@ ReadStream.prototype._read = function (n) {
     want = Math.min(n, this.end - at + 1);
   }
   if (want <= 0) { this.push(null); return; }
-  var chunk;
-  try {
-    chunk = h.read(this.fd, want, this.pos === undefined ? null : this.pos);
-  } catch (e) {
-    this.destroy(e);
-    return;
-  }
-  if (this.pos !== undefined) this.pos += chunk.length;
-  this.bytesRead += chunk.length;
-  if (chunk.length === 0) this.push(null);
-  else this.push(chunk);
+  var self = this;
+  var pos = this.pos === undefined ? null : this.pos;
+  if (this.pos !== undefined) this.pos += want;
+  h.async.read(this.fd, want, pos, function (err, chunk) {
+    if (err) { self.destroy(err); return; }
+    if (self.destroyed) return;
+    if (self.pos !== undefined) self.pos -= want - chunk.length;
+    self.bytesRead += chunk.length;
+    if (chunk.length === 0) self.push(null);
+    else self.push(chunk);
+  });
 };
 ReadStream.prototype._destroy = function (err, cb) {
   if (this.fd !== null && this.autoClose) {
@@ -478,33 +722,40 @@ function WriteStream(path, opts) {
   this.bytesWritten = 0;
   this.autoClose = o.autoClose !== false;
   this.pending = this.fd === null;
+  this._onOpen = [];
   if (this.fd === null) {
-    try {
-      this.fd = h.open(this.path, this.flags, this.mode);
-    } catch (e) {
-      var self = this;
-      defer(function () { self.destroy(e); });
-      return;
-    }
-    var me = this;
-    defer(function () {
-      me.pending = false;
-      me.emit("open", me.fd);
-      me.emit("ready");
+    var self = this;
+    h.async.open(this.path, this.flags, this.mode, function (err, fd) {
+      if (err) { self.destroy(err); return; }
+      if (self.destroyed) { h.close(fd); return; }
+      self.fd = fd;
+      self.pending = false;
+      self.emit("open", fd);
+      self.emit("ready");
+      var waiting = self._onOpen;
+      self._onOpen = [];
+      waiting.forEach(function (f) { f(); });
     });
   }
 }
 Object.setPrototypeOf(WriteStream.prototype, stream.Writable.prototype);
 Object.setPrototypeOf(WriteStream, stream.Writable);
 WriteStream.prototype._write = function (chunk, enc, cb) {
-  try {
-    var n = h.write(this.fd, chunk, this.pos === undefined ? null : this.pos);
-    if (this.pos !== undefined) this.pos += n;
-    this.bytesWritten += n;
-  } catch (e) {
-    cb(e);
+  var self = this;
+  if (this.fd === null) {
+    this._onOpen.push(function () { self._write(chunk, enc, cb); });
     return;
   }
+  var pos = this.pos === undefined ? null : this.pos;
+  if (this.pos !== undefined) this.pos += chunk.length;
+  h.async.write(this.fd, chunk, pos, function (err, n) {
+    if (err) { cb(err); return; }
+    self.bytesWritten += n;
+    cb();
+  });
+};
+WriteStream.prototype._final = function (cb) {
+  if (this.fd === null && !this.destroyed) { this._onOpen.push(cb); return; }
   cb();
 };
 WriteStream.prototype._destroy = ReadStream.prototype._destroy;

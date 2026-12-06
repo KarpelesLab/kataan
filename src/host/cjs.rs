@@ -65,12 +65,16 @@ function dirname(p) {
   var i = sepIndex(p);
   return i < 0 ? "." : i === 0 ? p.slice(0, 1) : p.slice(0, i);
 }
+var SEP = g.process && g.process.platform === "win32" ? "\\" : "/";
 function nodeModulePaths(dir) {
   var out = [], d = dir;
   for (;;) {
     var i = sepIndex(d), base = i < 0 ? d : d.slice(i + 1);
-    if (base !== "node_modules") out.push((d === "/" ? "" : d) + "/node_modules");
-    if (i <= 0) { if (i === 0 && d !== "/") out.push("/node_modules"); break; }
+    if (base !== "node_modules") out.push((d === "/" || d === "\\" ? "" : d.replace(/[\\/]$/, "")) + SEP + "node_modules");
+    if (i <= 0) {
+      if (i === 0 && d !== "/" && d !== "\\") out.push(SEP + "node_modules");
+      break;
+    }
     d = d.slice(0, i);
   }
   return out;
@@ -159,29 +163,23 @@ function makeRequire(mod) {
   return require;
 }
 
+// file: URL <-> path, by this platform's rules (src/host/winpath.rs).
+var hUrlToPath = h.urlToPath, hPathToUrl = h.pathToUrl;
 function pathOfUrl(u) {
   var s = typeof u === "string" ? u : String(u && u.href);
-  if (s.slice(0, 7) !== "file://") throw codeError("The URL must be of scheme file", "ERR_INVALID_URL_SCHEME", TypeErr);
-  s = s.slice(7);
-  if (s.slice(0, 9) === "localhost") s = s.slice(9);
-  if (s.charAt(0) !== "/") throw codeError("File URL host must be \"localhost\" or empty", "ERR_INVALID_FILE_URL_HOST", TypeErr);
-  var q = s.search(/[?#]/);
-  if (q >= 0) s = s.slice(0, q);
-  if (/%2f/i.test(s)) throw codeError("File URL path must not include encoded / characters", "ERR_INVALID_FILE_URL_PATH", TypeErr);
-  return decodeURIComponent(s);
+  return hUrlToPath(s);
 }
 function fileURLToPath(u) { return pathOfUrl(u); }
 function pathToFileURL(p) {
   var abs = g.path && g.path.resolve ? g.path.resolve(String(p)) : String(p);
-  var enc = encodeURI(abs).replace(/[?#]/g, function (c) { return c === "?" ? "%3F" : "%23"; });
-  var href = "file://" + enc;
+  var href = hPathToUrl(abs);
   return typeof g.URL === "function" ? new g.URL(href) : href;
 }
 
 function createRequire(filename) {
   var p = filename;
   if (typeof p !== "string" || p.slice(0, 7) === "file://") p = pathOfUrl(p);
-  if (p.charAt(0) !== "/" && !/^[A-Za-z]:[\\/]/.test(p)) {
+  if (p.charAt(0) !== "/" && !/^[A-Za-z]:[\\/]/.test(p) && !/^[\\/][\\/]/.test(p)) {
     throw codeError("The argument 'filename' must be a file URL object, file URL string, or absolute path string. Received " + String(filename), "ERR_INVALID_ARG_VALUE", TypeErr);
   }
   if (/[\\/]$/.test(p)) p = p + "noop.js";
@@ -217,6 +215,7 @@ if (g.setTimeout) {
         if (signal) signal.removeEventListener("abort", onAbort);
         resolve(value);
       });
+      if (opts && opts.ref === false && id && typeof id.unref === "function") id.unref();
       if (signal) {
         onAbort = function () { cancel(id); reject(abortErr(signal)); };
         signal.addEventListener("abort", onAbort, { once: true });
@@ -353,7 +352,26 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
         let file = str_arg(cx, args, 1)?;
         compile_wrapper(cx, &src, &file)
     });
+    // `url.fileURLToPath` / `pathToFileURL` for this platform.
+    let url_to_path = interp.register_fn("urlToPath", 1, |cx, _t, args| {
+        let u = str_arg(cx, args, 0)?;
+        match super::winpath::file_url_to_path(&u, cfg!(windows)) {
+            Ok(p) => Ok(cx.string(&p)),
+            Err(e) => {
+                let err = cx.type_error(&e.message);
+                let c = cx.string(e.code);
+                cx.set(err, "code", c);
+                Err(err)
+            }
+        }
+    });
+    let path_to_url = interp.register_fn("pathToUrl", 1, |cx, _t, args| {
+        let p = str_arg(cx, args, 0)?;
+        Ok(cx.string(&super::winpath::path_to_file_url(&p, cfg!(windows))))
+    });
     for (name, f) in [
+        ("urlToPath", url_to_path),
+        ("pathToUrl", path_to_url),
         ("compile", compile),
         ("resolve", resolve),
         ("format", format),
@@ -594,7 +612,7 @@ impl ModuleHost for NodeModuleHost {
     }
 
     fn resolve_url(&self, specifier: &str, referrer: &str) -> Result<String, String> {
-        let file_url = |p: &str| crate::nbexec::module::file_url_of_path(p);
+        let file_url = |p: &str| super::winpath::path_to_file_url(p, cfg!(windows));
         match self.resolve(specifier, Some(referrer)) {
             Ok(k) if k.starts_with("node:") => Ok(k),
             Ok(k) => Ok(file_url(&k)),
@@ -605,13 +623,18 @@ impl ModuleHost for NodeModuleHost {
                     || specifier.starts_with("../")
                     || specifier == "."
                     || specifier == "..";
-                if !(rel || specifier.starts_with('/')) {
+                if !(rel || specifier.starts_with('/') || Path::new(specifier).is_absolute()) {
                     return Err(e);
                 }
                 let base = Path::new(referrer)
                     .parent()
                     .map_or_else(|| "/".to_string(), |d| d.to_string_lossy().into_owned());
-                Ok(file_url(&super::node::path_resolve_from(&base, specifier)))
+                let abs = if cfg!(windows) {
+                    super::winpath::resolve(&[base, specifier.to_string()], "")
+                } else {
+                    super::node::path_resolve_from(&base, specifier)
+                };
+                Ok(file_url(&abs))
             }
         }
     }

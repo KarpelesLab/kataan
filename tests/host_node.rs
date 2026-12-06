@@ -19,6 +19,34 @@ fn run(src: &str) -> String {
     interp.display(v)
 }
 
+/// [`run`] with `path` the POSIX flavour (`path.posix`), whatever the
+/// platform.
+fn run_posix(src: &str) -> String {
+    run(&format!("path = path.posix; {src}"))
+}
+
+/// `path.win32` is Windows path semantics on every platform; `path` itself
+/// is the platform's flavour.
+#[test]
+fn path_win32_and_platform_flavour() {
+    assert_eq!(
+        run("path.win32.resolve('D:\\\\a\\\\kataan', 'testdata/node\\\\app/main.js')"),
+        "D:\\a\\kataan\\testdata\\node\\app\\main.js"
+    );
+    assert_eq!(run("path.win32.dirname('C:\\\\a\\\\b.js')"), "C:\\a");
+    assert_eq!(
+        run("path.win32.isAbsolute('C:/x') && !path.win32.isAbsolute('C:x')"),
+        "true"
+    );
+    assert_eq!(run("path.win32.sep + path.win32.delimiter"), "\\;");
+    assert_eq!(
+        run("path.posix.win32 === path.win32 && path.win32.posix === path.posix"),
+        "true"
+    );
+    let native = if cfg!(windows) { "win32" } else { "posix" };
+    assert_eq!(run(&format!("path === path.{native}")), "true");
+}
+
 /// Run `setup` (whose completion is ignored), then — after the event loop has
 /// drained all microtasks — evaluate `read` on the same interpreter and return
 /// its display string. Used to observe a value settled by an async `.then`
@@ -40,53 +68,59 @@ fn run_settled(setup: &str, read: &str) -> String {
 #[test]
 fn path_join_and_normalize() {
     assert_eq!(
-        run("path.join('/foo', 'bar', 'baz/asdf', 'quux', '..')"),
+        run_posix("path.join('/foo', 'bar', 'baz/asdf', 'quux', '..')"),
         "/foo/bar/baz/asdf"
     );
-    assert_eq!(run("path.join('a', '', 'b')"), "a/b");
+    assert_eq!(run_posix("path.join('a', '', 'b')"), "a/b");
     assert_eq!(
-        run("path.normalize('/foo/bar//baz/asdf/quux/..')"),
+        run_posix("path.normalize('/foo/bar//baz/asdf/quux/..')"),
         "/foo/bar/baz/asdf"
     );
-    assert_eq!(run("path.normalize('foo/../../bar')"), "../bar");
+    assert_eq!(run_posix("path.normalize('foo/../../bar')"), "../bar");
 }
 
 #[test]
 fn path_resolve_is_absolute() {
-    assert_eq!(run("path.resolve('/a/b', '/c', 'd')"), "/c/d");
-    assert_eq!(run("path.resolve('/foo/bar', './baz')"), "/foo/bar/baz");
-    assert_eq!(run("path.isAbsolute('/x')"), "true");
-    assert_eq!(run("path.isAbsolute('x/y')"), "false");
+    assert_eq!(run_posix("path.resolve('/a/b', '/c', 'd')"), "/c/d");
+    assert_eq!(
+        run_posix("path.resolve('/foo/bar', './baz')"),
+        "/foo/bar/baz"
+    );
+    assert_eq!(run_posix("path.isAbsolute('/x')"), "true");
+    assert_eq!(run_posix("path.isAbsolute('x/y')"), "false");
 }
 
 #[test]
 fn path_dirname_basename_extname() {
-    assert_eq!(run("path.dirname('/foo/bar/baz.txt')"), "/foo/bar");
-    assert_eq!(run("path.basename('/foo/bar/baz.txt')"), "baz.txt");
-    assert_eq!(run("path.basename('/foo/bar/baz.txt', '.txt')"), "baz");
-    assert_eq!(run("path.extname('index.html')"), ".html");
-    assert_eq!(run("path.extname('noext')"), "");
-    assert_eq!(run("path.dirname('/')"), "/");
+    assert_eq!(run_posix("path.dirname('/foo/bar/baz.txt')"), "/foo/bar");
+    assert_eq!(run_posix("path.basename('/foo/bar/baz.txt')"), "baz.txt");
+    assert_eq!(
+        run_posix("path.basename('/foo/bar/baz.txt', '.txt')"),
+        "baz"
+    );
+    assert_eq!(run_posix("path.extname('index.html')"), ".html");
+    assert_eq!(run_posix("path.extname('noext')"), "");
+    assert_eq!(run_posix("path.dirname('/')"), "/");
 }
 
 #[test]
 fn path_parse_and_format() {
     assert_eq!(
-        run(
+        run_posix(
             "var p = path.parse('/home/user/file.txt'); [p.root, p.dir, p.base, p.ext, p.name].join('|')"
         ),
         "/|/home/user|file.txt|.txt|file"
     );
     assert_eq!(
-        run("path.format({ dir: '/a/b', base: 'c.txt' })"),
+        run_posix("path.format({ dir: '/a/b', base: 'c.txt' })"),
         "/a/b/c.txt"
     );
     assert_eq!(
-        run("path.format({ dir: '/a', name: 'c', ext: '.js' })"),
+        run_posix("path.format({ dir: '/a', name: 'c', ext: '.js' })"),
         "/a/c.js"
     );
-    assert_eq!(run("path.relative('/a/b/c', '/a/b/d/e')"), "../d/e");
-    assert_eq!(run("path.sep + path.delimiter"), "/:");
+    assert_eq!(run_posix("path.relative('/a/b/c', '/a/b/d/e')"), "../d/e");
+    assert_eq!(run_posix("path.sep + path.delimiter"), "/:");
 }
 
 // --------------------------------------------------------------------------
@@ -381,7 +415,7 @@ fn process_globals() {
 
 #[test]
 fn require_shim() {
-    assert_eq!(run("require('node:path').sep"), "/");
+    assert_eq!(run("require('node:path').posix.sep"), "/");
     assert_eq!(run("require('path').basename('/a/b.txt')"), "b.txt");
     assert_eq!(run("require('os').platform() === os.platform()"), "true");
     assert_eq!(run("require('buffer').Buffer.from('x').toString()"), "x");

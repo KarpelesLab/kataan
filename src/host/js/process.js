@@ -25,7 +25,8 @@ function stdioStream(fd, write) {
     }
   });
   s.fd = fd;
-  s.isTTY = false;
+  // As in Node, `isTTY` is only present (true) on a terminal.
+  if (h.isatty(fd)) s.isTTY = true;
   s._isStdio = true;
   // Writes land synchronously (as on a file or pipe in Node).
   var asyncWrite = s.write;
@@ -58,19 +59,23 @@ Object.defineProperty(proc, "stdin", {
   configurable: true, enumerable: true,
   get: function () {
     if (stdin) return stdin;
-    var started = false;
+    var reading = false;
     stdin = new stream.Readable({
+      // Chunks as they arrive, read on the I/O pool.
       read: function () {
-        if (started) return;
-        started = true;
-        // The whole of stdin, read when first consumed.
-        var data = h.stdin();
-        if (data.length) this.push(data);
-        this.push(null);
+        if (reading) return;
+        reading = true;
+        var self = this;
+        h.async.read(0, 65536, null, function (err, chunk) {
+          reading = false;
+          if (err) { self.destroy(err); return; }
+          if (chunk.length === 0) self.push(null);
+          else self.push(chunk);
+        });
       }
     });
     stdin.fd = 0;
-    stdin.isTTY = false;
+    if (h.isatty(0)) stdin.isTTY = true;
     return stdin;
   }
 });
@@ -138,6 +143,81 @@ if (typeof proc.chdir !== "function") {
     throw e;
   };
 }
+// Timers hand out Timeout / Immediate objects, as Node's do: `ref()`,
+// `unref()`, `hasRef()`, `refresh()`, `close()`, and the numeric id as their
+// primitive value (so `clearTimeout(+t)` works too).
+if (typeof g.setTimeout === "function" && typeof h.timerRef === "function") {
+  var raw = {
+    setTimeout: g.setTimeout, setInterval: g.setInterval, setImmediate: g.setImmediate,
+    clearTimeout: g.clearTimeout, clearInterval: g.clearInterval, clearImmediate: g.clearImmediate
+  };
+  var Timeout = function Timeout(id, cb, ms, repeat) {
+    this._idleTimeout = ms;
+    this._onTimeout = cb;
+    this._repeat = repeat ? ms : null;
+    this._destroyed = false;
+    Object.defineProperty(this, "_id", { value: id });
+  };
+  Timeout.prototype.ref = function ref() { h.timerRef(this._id, true); return this; };
+  Timeout.prototype.unref = function unref() { h.timerRef(this._id, false); return this; };
+  Timeout.prototype.hasRef = function hasRef() { return h.timerHasRef(this._id); };
+  Timeout.prototype.refresh = function refresh() { h.timerRefresh(this._id); return this; };
+  Timeout.prototype.close = function close() { raw.clearTimeout(this._id); this._destroyed = true; return this; };
+  Timeout.prototype[Symbol.toPrimitive] = function () { return this._id; };
+  if (Symbol.dispose) Timeout.prototype[Symbol.dispose] = function () { this.close(); };
+  var Immediate = function Immediate(id, cb) {
+    this._onImmediate = cb;
+    Object.defineProperty(this, "_id", { value: id });
+  };
+  Immediate.prototype.ref = Timeout.prototype.ref;
+  Immediate.prototype.unref = Timeout.prototype.unref;
+  Immediate.prototype.hasRef = Timeout.prototype.hasRef;
+  if (Symbol.dispose) Immediate.prototype[Symbol.dispose] = function () { raw.clearImmediate(this._id); };
+  var idOf = function (t) {
+    if (t !== null && typeof t === "object" && typeof t._id === "number") return t._id;
+    if (typeof t === "string" && t !== "") return Number(t);
+    return t;
+  };
+  g.setTimeout = function setTimeout(cb, ms) {
+    var id = raw.setTimeout.apply(undefined, arguments);
+    var d = Number(ms);
+    return new Timeout(id, cb, d >= 1 && d <= 2147483647 ? d : 1, false);
+  };
+  g.setInterval = function setInterval(cb, ms) {
+    var id = raw.setInterval.apply(undefined, arguments);
+    var d = Number(ms);
+    return new Timeout(id, cb, d >= 1 && d <= 2147483647 ? d : 1, true);
+  };
+  g.setImmediate = function setImmediate(cb) {
+    return new Immediate(raw.setImmediate.apply(undefined, arguments), cb);
+  };
+  g.clearTimeout = function clearTimeout(t) { raw.clearTimeout(idOf(t)); if (t instanceof Timeout) t._destroyed = true; };
+  g.clearInterval = function clearInterval(t) { raw.clearInterval(idOf(t)); if (t instanceof Timeout) t._destroyed = true; };
+  g.clearImmediate = function clearImmediate(t) { raw.clearImmediate(idOf(t)); };
+  // `util.promisify(setTimeout)` / `(setImmediate)` resolve after the delay.
+  var custom = Symbol.for("nodejs.util.promisify.custom");
+  Object.defineProperty(g.setTimeout, custom, {
+    configurable: true,
+    value: function (ms, value) { return new Promise(function (resolve) { g.setTimeout(resolve, ms, value); }); }
+  });
+  Object.defineProperty(g.setImmediate, custom, {
+    configurable: true,
+    value: function (value) { return new Promise(function (resolve) { g.setImmediate(resolve, value); }); }
+  });
+}
+
+// `util.promisify` honours `fn[util.promisify.custom]`.
+if (g.util && typeof g.util.promisify === "function" && !g.util.promisify.custom) {
+  var basePromisify = g.util.promisify;
+  var promisifyCustom = Symbol.for("nodejs.util.promisify.custom");
+  var promisify = function promisify(original) {
+    if (typeof original === "function" && typeof original[promisifyCustom] === "function") return original[promisifyCustom];
+    return basePromisify(original);
+  };
+  promisify.custom = promisifyCustom;
+  g.util.promisify = promisify;
+}
+
 // Run when the program finishes on its own (the CLI calls it).
 Object.defineProperty(proc, Symbol.for("kataan.exit"), {
   value: function () {

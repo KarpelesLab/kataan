@@ -7,10 +7,14 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+/// The fixture at `rel` (`/`-separated), joined with the platform's
+/// separator.
 fn fixture(rel: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/node")
-        .join(rel)
+    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    p.push("testdata");
+    p.push("node");
+    p.extend(rel.split('/'));
+    p
 }
 
 /// Runs `kataan <mode> <fixture>` from an unrelated working directory and
@@ -175,13 +179,17 @@ fn run_code(rel: &str) -> (String, String, Option<i32>) {
 /// > <fixture>.expected`); the tests compare against it without needing
 /// `node` installed.
 fn expected(rel: &str) -> String {
-    std::fs::read_to_string(fixture(&format!("{rel}.expected"))).expect("expected output")
+    std::fs::read_to_string(fixture(&format!("{rel}.expected")))
+        .expect("expected output")
+        .replace("\r\n", "\n")
 }
 
 /// `node:fs`: sync, callback and promise forms, `Stats` / `Dirent`,
 /// Node-shaped errors (`code`, `errno`, `syscall`, `path`, `dest`), file
 /// descriptors and file streams — in a fresh temp directory the fixture
-/// removes at the end.
+/// removes at the end. (Symlinks, permission bits and POSIX errno values:
+/// Unix only.)
+#[cfg(unix)]
 #[test]
 fn node_fs() {
     assert_eq!(run("core/fs.js"), expected("core/fs.js"));

@@ -417,8 +417,9 @@ pub struct Resolver {
 }
 
 /// Canonicalises `p` (falling back to `p` itself).
+/// On Windows without the verbatim `\\?\` prefix `canonicalize` adds.
 fn canonical(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    std::fs::canonicalize(p).map_or_else(|_| p.to_path_buf(), super::winpath::clean_path)
 }
 
 impl Resolver {
@@ -553,11 +554,14 @@ impl Resolver {
                 .load_path(&p, kind)
                 .ok_or_else(|| ResolveError::not_found(spec, base));
         }
+        let win_rel = cfg!(windows) && (spec.starts_with(".\\") || spec.starts_with("..\\"));
         if spec.starts_with('/')
             || spec.starts_with("./")
             || spec.starts_with("../")
             || spec == "."
             || spec == ".."
+            || win_rel
+            || Path::new(spec).is_absolute()
         {
             let p = base.join(spec);
             return self
@@ -891,6 +895,11 @@ fn split_package_name(spec: &str) -> Option<(&str, &str)> {
 /// escapes decoded.
 #[must_use]
 pub fn path_of_file_url(rest: &str) -> String {
+    if cfg!(windows)
+        && let Ok(p) = super::winpath::file_url_to_path(&alloc::format!("file://{rest}"), true)
+    {
+        return p;
+    }
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     let rest = rest.split(['?', '#']).next().unwrap_or("");
     let bytes = rest.as_bytes();

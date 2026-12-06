@@ -7,6 +7,8 @@
 use crate::nbexec::Interp;
 
 #[cfg(feature = "module")]
+mod child;
+#[cfg(feature = "module")]
 pub mod cjs;
 pub mod cjs_lexer;
 #[cfg(feature = "fetch")]
@@ -24,6 +26,7 @@ pub mod subtle;
 pub(crate) mod support;
 pub mod timers;
 pub mod web;
+pub mod winpath;
 
 /// Install the full host-runtime surface into `interp` (web globals, timers /
 /// event-loop scheduling primitives, and the `node:`-compat builtins).

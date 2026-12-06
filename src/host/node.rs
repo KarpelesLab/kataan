@@ -982,11 +982,135 @@ fn install_path(interp: &mut Interp) {
     });
     set_str(interp, path, "sep", "/");
     set_str(interp, path, "delimiter", ":");
-    // `path.posix` self-reference (win32 deferred).
-    interp
-        .realm_mut()
-        .set_property(path, "posix", NanBox::handle(path.to_raw()));
-    declare(interp, "path", path);
+    set_fn(interp, path, "toNamespacedPath", 1, |_cx, _t, args| {
+        Ok(arg(args, 0))
+    });
+    let win = install_win32_path(interp);
+    // `path` is the platform's flavour; each carries `posix` and `win32`.
+    for ns in [path, win] {
+        interp
+            .realm_mut()
+            .set_property(ns, "posix", NanBox::handle(path.to_raw()));
+        interp
+            .realm_mut()
+            .set_property(ns, "win32", NanBox::handle(win.to_raw()));
+    }
+    declare(interp, "path", if cfg!(windows) { win } else { path });
+}
+
+/// The working directory, for `path.win32.resolve`.
+fn cwd_string() -> String {
+    #[cfg(feature = "std")]
+    {
+        std::env::current_dir()
+            .map(|p| super::winpath::strip_verbatim(&p.to_string_lossy()))
+            .unwrap_or_else(|_| ".".to_string())
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        "/".to_string()
+    }
+}
+
+/// `path.win32`: Windows path semantics ([`super::winpath`]).
+fn install_win32_path(interp: &mut Interp) -> Handle {
+    use super::winpath as w;
+    let path = new_ns(interp);
+    fn strings(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Vec<String>, NanBox> {
+        args.iter().map(|&a| cx.to_string(a)).collect()
+    }
+    set_fn(interp, path, "join", 2, |cx, _t, args| {
+        let parts = strings(cx, args)?;
+        Ok(cx.string(&w::join(&parts)))
+    });
+    set_fn(interp, path, "resolve", 2, |cx, _t, args| {
+        let parts = strings(cx, args)?;
+        Ok(cx.string(&w::resolve(&parts, &cwd_string())))
+    });
+    set_fn(interp, path, "normalize", 1, |cx, _t, args| {
+        let p = str_arg(cx, args, 0)?;
+        Ok(cx.string(&w::normalize(&p)))
+    });
+    set_fn(interp, path, "dirname", 1, |cx, _t, args| {
+        let p = str_arg(cx, args, 0)?;
+        Ok(cx.string(&w::dirname(&p)))
+    });
+    set_fn(interp, path, "basename", 2, |cx, _t, args| {
+        let p = str_arg(cx, args, 0)?;
+        let ext = match args.get(1).copied().filter(|v| !v.is_undefined()) {
+            Some(v) => Some(cx.to_string(v)?),
+            None => None,
+        };
+        Ok(cx.string(&w::basename(&p, ext.as_deref())))
+    });
+    set_fn(interp, path, "extname", 1, |cx, _t, args| {
+        let p = str_arg(cx, args, 0)?;
+        Ok(cx.string(&w::extname(&p)))
+    });
+    set_fn(interp, path, "isAbsolute", 1, |cx, _t, args| {
+        let p = str_arg(cx, args, 0)?;
+        Ok(NanBox::boolean(w::is_absolute(&p)))
+    });
+    set_fn(interp, path, "relative", 2, |cx, _t, args| {
+        let from = str_arg(cx, args, 0)?;
+        let to = str_arg(cx, args, 1)?;
+        Ok(cx.string(&w::relative(&from, &to, &cwd_string())))
+    });
+    set_fn(interp, path, "toNamespacedPath", 1, |cx, _t, args| {
+        let v = arg(args, 0);
+        if cx.type_of(v) != "string" {
+            return Ok(v);
+        }
+        let p = cx.to_string(v)?;
+        Ok(cx.string(&w::to_namespaced(&p, &cwd_string())))
+    });
+    set_fn(interp, path, "parse", 1, |cx, _t, args| {
+        let p = str_arg(cx, args, 0)?;
+        let (root, dir, base, ext, name) = w::parse(&p);
+        let o = cx.new_object();
+        for (k, v) in [
+            ("root", root),
+            ("dir", dir),
+            ("base", base),
+            ("ext", ext),
+            ("name", name),
+        ] {
+            let sv = cx.string(&v);
+            cx.set(o, k, sv);
+        }
+        Ok(o)
+    });
+    set_fn(interp, path, "format", 1, |cx, _t, args| {
+        let o = arg(args, 0);
+        let get = |cx: &mut Ctx<'_>, k: &str| -> Result<String, NanBox> {
+            let v = cx.get(o, k)?;
+            if v.is_undefined() || v.is_null() {
+                Ok(String::new())
+            } else {
+                cx.to_string(v)
+            }
+        };
+        let mut base = get(cx, "base")?;
+        if base.is_empty() {
+            base = format!("{}{}", get(cx, "name")?, get(cx, "ext")?);
+        }
+        let mut dir = get(cx, "dir")?;
+        let root = get(cx, "root")?;
+        if dir.is_empty() {
+            dir = root.clone();
+        }
+        let out = if dir.is_empty() {
+            base
+        } else if dir == root || dir.ends_with(['\\', '/']) {
+            format!("{dir}{base}")
+        } else {
+            format!("{dir}\\{base}")
+        };
+        Ok(cx.string(&out))
+    });
+    set_str(interp, path, "sep", "\\");
+    set_str(interp, path, "delimiter", ";");
+    path
 }
 
 // ===========================================================================

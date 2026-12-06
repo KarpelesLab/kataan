@@ -259,8 +259,9 @@ fn cli_limits() -> kataan::limits::Limits {
 /// The canonical path of the script or module file at `path` (the referrer its
 /// imports resolve against), or `path` itself when it cannot be canonicalised.
 fn script_key(path: &str) -> String {
+    // (On Windows, without the verbatim `\\?\` prefix: Node never shows it.)
     std::fs::canonicalize(path)
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| kataan::host::winpath::strip_verbatim(&p.to_string_lossy()))
         .unwrap_or_else(|_| path.to_string())
 }
 

@@ -150,7 +150,17 @@ impl ModuleHost for FileModuleHost {
         // key. Fall back to the lexical join if the file does not exist yet (the
         // load step then reports a readable error).
         match std::fs::canonicalize(&joined) {
-            Ok(p) => Ok(p.to_string_lossy().into_owned()),
+            // Without Windows' verbatim `\\?\` prefix (as Node shows paths).
+            Ok(p) => {
+                let s = p.to_string_lossy().into_owned();
+                Ok(match s.strip_prefix(r"\\?\") {
+                    Some(rest) if cfg!(windows) => match rest.strip_prefix(r"UNC\") {
+                        Some(unc) => alloc::format!(r"\\{unc}"),
+                        None => rest.to_string(),
+                    },
+                    _ => s,
+                })
+            }
             Err(_) => Ok(joined.to_string_lossy().into_owned()),
         }
     }
@@ -168,21 +178,74 @@ impl ModuleHost for FileModuleHost {
 /// bytes of the URL path percent-encode set (controls, space, `"#<>?` and
 /// backtick, braces, non-ASCII), plus `%` itself, are written as `%XX`.
 pub(crate) fn file_url_of_path(path: &str) -> String {
+    file_url_of_path_on(path, cfg!(windows))
+}
+
+/// [`file_url_of_path`] by the rules of Windows (`windows`: `C:\a` is
+/// `file:///C:/a`, `\\host\share\p` is `file://host/share/p`, a verbatim
+/// `\\?\` prefix is dropped) or of POSIX.
+pub(crate) fn file_url_of_path_on(path: &str, windows: bool) -> String {
     let mut url = String::from("file://");
-    for &b in path.as_bytes() {
-        if b <= b' ' || b >= 0x7f || b"\"#%<>?`{}".contains(&b) {
-            url.push_str(&alloc::format!("%{b:02X}"));
-        } else {
-            url.push(char::from(b));
+    let encode = |s: &str, url: &mut String| {
+        for &b in s.as_bytes() {
+            if b <= b' ' || b >= 0x7f || b"\"#%<>?`{}".contains(&b) {
+                url.push_str(&alloc::format!("%{b:02X}"));
+            } else {
+                url.push(char::from(b));
+            }
         }
+    };
+    if windows {
+        let p = path.replace('\\', "/");
+        let p = match p.strip_prefix("//?/") {
+            Some(rest) => match rest.strip_prefix("UNC/") {
+                Some(unc) => alloc::format!("//{unc}"),
+                None => rest.to_string(),
+            },
+            None => p,
+        };
+        if let Some(unc) = p.strip_prefix("//") {
+            let (host, rest) = unc.split_once('/').unwrap_or((unc, ""));
+            url.push_str(host);
+            url.push('/');
+            encode(rest, &mut url);
+            return url;
+        }
+        if !p.starts_with('/') {
+            url.push('/');
+        }
+        encode(&p, &mut url);
+        return url;
     }
+    encode(path, &mut url);
     url
 }
 
 /// The path a `file:` URL names (`rest` follows `file://`): an optional
 /// `localhost` host is dropped, the query and fragment too, and `%XX` escapes
-/// decode (a malformed escape is kept as written).
+/// decode (a malformed escape is kept as written). On Windows, `/C:/a` is
+/// `C:\a` and a host names a UNC path.
 fn path_of_file_url(rest: &str) -> String {
+    path_of_file_url_on(rest, cfg!(windows))
+}
+
+fn path_of_file_url_on(rest: &str, windows: bool) -> String {
+    let p = posix_path_of_file_url(rest);
+    if !windows {
+        return p;
+    }
+    let b = p.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        return p[1..].replace('/', "\\");
+    }
+    if !p.starts_with('/') && !p.is_empty() {
+        // `file://host/share/p`.
+        return alloc::format!("\\\\{}", p.replace('/', "\\"));
+    }
+    p.replace('/', "\\")
+}
+
+fn posix_path_of_file_url(rest: &str) -> String {
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     let rest = rest.split(['?', '#']).next().unwrap_or("");
     let bytes = rest.as_bytes();
@@ -202,6 +265,34 @@ fn path_of_file_url(rest: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod file_url_tests {
+    use super::{file_url_of_path_on, path_of_file_url_on};
+
+    #[test]
+    fn file_urls_on_both_platforms() {
+        assert_eq!(
+            file_url_of_path_on("/a b/x.mjs", false),
+            "file:///a%20b/x.mjs"
+        );
+        assert_eq!(
+            file_url_of_path_on(r"D:\a\kataan\x.mjs", true),
+            "file:///D:/a/kataan/x.mjs"
+        );
+        assert_eq!(
+            file_url_of_path_on(r"\\?\D:\a\x.mjs", true),
+            "file:///D:/a/x.mjs"
+        );
+        assert_eq!(
+            file_url_of_path_on(r"\\srv\share\p", true),
+            "file://srv/share/p"
+        );
+        assert_eq!(path_of_file_url_on("/a%20b/x", false), "/a b/x");
+        assert_eq!(path_of_file_url_on("/D:/a/b.js", true), r"D:\a\b.js");
+        assert_eq!(path_of_file_url_on("srv/share/p", true), r"\\srv\share\p");
+    }
 }
 
 /// Where a module is in the link/evaluate lifecycle (a coarse subset of the
