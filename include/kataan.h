@@ -343,7 +343,10 @@ int kt_array_length(kt_ctx *ctx, kt_value arr, uint32_t *out);
 int kt_get_element(kt_ctx *ctx, kt_value obj, uint32_t index, kt_value *out);
 int kt_set_element(kt_ctx *ctx, kt_value obj, uint32_t index, kt_value value);
 
-/* Calls (re-enter JS). this_ may be NULL (undefined); out may be NULL. */
+/* Calls (re-enter JS). this_ may be NULL (undefined); out may be NULL. Made
+ * from a callback, the call may collect garbage (every kt_value stays valid),
+ * so a callback looping over kt_call runs in bounded memory — open a handle
+ * scope per iteration to bound the handle table too. */
 int kt_call(kt_ctx *ctx, kt_value func, kt_value this_, int argc,
             const kt_value *argv, kt_value *out);
 int kt_construct(kt_ctx *ctx, kt_value ctor, int argc, const kt_value *argv,

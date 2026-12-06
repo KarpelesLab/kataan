@@ -1341,7 +1341,10 @@ pub unsafe extern "C" fn kt_call(
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            let r = cx.call(f, this, &args);
+            // Everything C holds is a persistent slot, and this frame holds
+            // nothing after the call but those: inside a callback whose call
+            // qualifies, the callee may collect (see `trampoline`).
+            let r = cx.call_rooted(f, this, &args);
             // SAFETY: caller contract on `out`.
             unsafe { k.finish(cx, r, out) }
         }))
@@ -1374,7 +1377,8 @@ pub unsafe extern "C" fn kt_construct(
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            let r = cx.construct(c, &args);
+            // (May collect, as `kt_call`'s callee may.)
+            let r = cx.construct_rooted(c, &args);
             // SAFETY: caller contract on `out`.
             unsafe { k.finish(cx, r, out) }
         }))
@@ -1481,6 +1485,13 @@ pub unsafe extern "C" fn kt_get_and_clear_exception(ctx: *mut KtCtx, out: *mut k
 /// Bridges one engine call of a registered C host function: pins `this` and the
 /// arguments in a fresh implicit scope, publishes the call's [`Ctx`] as the
 /// active one, runs the C callback, and maps its result or pending exception.
+///
+/// Registered as a scoped host call (`Ctx::register_rooted_fn`): once `this`
+/// and the arguments are pinned, nothing here or in C holds a bare heap value
+/// — every `kt_value`, the pending exception and the result live in
+/// persistent slots, forwarded by the collector — so when the call qualifies
+/// (straight from a VM frame), a `kt_call` / `kt_construct` the callback makes
+/// may collect, and a C loop calling a JS allocator stays bounded.
 fn trampoline(
     k: &KtCtx,
     kptr: *mut KtCtx,
@@ -1562,13 +1573,10 @@ unsafe fn create_fn(
             return KtStatus::NullPointer;
         };
         let f = host_closure(ctx, cb, userdata);
-        let make = |cx: &mut Ctx<'_>| {
-            if constructor {
-                cx.register_constructor(name, length, f)
-            } else {
-                cx.register_fn(name, length, f)
-            }
-        };
+        // A rooted (scoped) registration: the trampoline holds only
+        // handle-table slots across the callback, so the `kt_call`s it makes
+        // may collect.
+        let make = |cx: &mut Ctx<'_>| cx.register_rooted_fn(name, length, constructor, f);
         let publish = |cx: &mut Ctx<'_>, v: NanBox| {
             if !out.is_null() {
                 let hv = k.push(cx, v);

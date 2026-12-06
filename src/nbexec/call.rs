@@ -2298,7 +2298,19 @@ impl Interp {
             let instance = self.realm.new_object_with_proto(proto);
             let this = NanBox::handle(instance.to_raw());
             self.realm.set_hidden_property(instance, CTOR_KEY, callee);
-            let ret = self.call_with_this(callee, this, args)?;
+            // The closure runs under this construction's own call number (not
+            // a fresh one, as `call_with_this` would give it), so a scoped
+            // host constructor reached straight from a VM `new` qualifies as
+            // the first host call since the crossing and may collect inside,
+            // exactly as a scoped host function's call does. Nothing here is
+            // used after it but the result and the instance, which a handle
+            // slot keeps (and forwards) meanwhile.
+            let slot = self.realm.host_roots.handles.len();
+            self.realm.host_roots.handles.push(this);
+            let r = self.call_with_this_serial(callee, this, args);
+            let this = self.realm.host_roots.handles[slot];
+            self.realm.host_roots.handles.truncate(slot);
+            let ret = r?;
             if self.is_object_value(ret) {
                 return Ok(ret);
             }

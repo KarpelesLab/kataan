@@ -1049,6 +1049,83 @@ fn scoped_host_functions_construct_throw_and_unwind() {
 }
 
 #[test]
+fn new_of_a_scoped_host_constructor_collects_inside() {
+    let peak = alloc::rc::Rc::new(core::cell::Cell::new(0));
+    let pk = peak.clone();
+    let mut interp = Interp::new();
+    // `new Pump(f, n)`: stores a fresh object on `this`, calls `f(i)` n
+    // times, then checks what it stored survived.
+    interp.register_global_scoped_constructor("Pump", 2, move |s, this, args| {
+        let (f, n) = (args[0], s.to_number(args[1])? as usize);
+        let kept = s.new_object();
+        let tag = s.string("kept");
+        s.set(kept, "tag", tag);
+        s.set(this, "kept", kept);
+        let undef = s.undefined();
+        for i in 0..n {
+            let ok = s.scope(|s| {
+                let arg = s.number(i as f64);
+                s.call(f, undef, &[arg]).is_ok()
+            });
+            if !ok {
+                return Err(s.error("callee threw"));
+            }
+            if i % 1000 == 0 {
+                pk.set(pk.get().max(s.live_objects()));
+            }
+        }
+        s.set(this, "n", args[1]);
+        Ok(s.undefined())
+    });
+    // (Ctx-flavoured `register_rooted_fn`, as the C ABI registers callbacks:
+    // a closure holding only persistent slots across `call_rooted`.)
+    let pk = peak.clone();
+    interp.with_ctx(|cx| {
+        let pump2 = cx.register_rooted_fn("pump2", 2, false, move |cx, _this, args| {
+            let f = cx.persist(args[0]);
+            let n = cx.to_number(args[1])? as usize;
+            let held = cx.new_object();
+            let tag = cx.string("held");
+            cx.set(held, "tag", tag);
+            let held = cx.persist(held);
+            for i in 0..n {
+                let callee = cx.persistent(f);
+                cx.call_rooted(
+                    callee,
+                    crate::nanbox::NanBox::undefined(),
+                    &[crate::nanbox::NanBox::number(i as f64)],
+                )?;
+                if i % 1000 == 0 {
+                    pk.set(pk.get().max(cx.interp.realm.object_count()));
+                }
+            }
+            let held = cx.persistent(held);
+            cx.release_persistent(f);
+            cx.get(held, "tag")
+        });
+        let g = cx.global();
+        cx.set(g, "pump2", pump2);
+    });
+    let n = keep_every();
+    let v = run_on(
+        &mut interp,
+        &format!(
+            "var p = new Pump(function (i) {{ return {{ i: i, s: 'v' + i }}; }}, {n});
+             [p instanceof Pump, p.kept.tag, p.n,
+              pump2(function (i) {{ return {{ i: i, s: 'v' + i }}; }}, {n})].join()"
+        ),
+    );
+    assert_eq!(v, format!("true,kept,{n},held"));
+    assert!(
+        verifying() || peak.get() < 100_000,
+        "the host constructor's callees were not collected: peak {} live objects",
+        peak.get()
+    );
+    assert!(interp.realm().host_roots.handles.is_empty());
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+}
+
+#[test]
 fn with_scope_reads_and_builds_values_at_top_level() {
     let mut interp = Interp::new();
     let slot = interp.with_scope(|s| {

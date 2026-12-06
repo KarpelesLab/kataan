@@ -68,10 +68,15 @@
 //!   stack, the handle stack and the interpreter's own roots), so even a loop
 //!   of calls to a loop-free JS function collects. The frames between the
 //!   crossing and the closure (`call_with_this`, `call_host_fn`) use nothing
-//!   they hold after it returns but the result. (`new` of a scoped host
-//!   constructor does not qualify: `construct` numbers itself before it
-//!   calls the closure, so that call is not the first since the crossing and
-//!   collects nothing inside — conservative, not required.)
+//!   they hold after it returns but the result. `new` of a scoped host
+//!   constructor qualifies the same way: the closure runs under the
+//!   construction's own call number, and the fresh instance the construction
+//!   returns afterwards is held in a handle slot meanwhile.
+//! - **C ABI callbacks** (`kt_register_function` and friends) are registered
+//!   as scoped host calls (`Ctx::register_rooted_fn`): every value C holds is
+//!   a persistent slot of the context's handle table, so their `kt_call` /
+//!   `kt_construct` (`Ctx::call_rooted`) collect exactly as a scoped
+//!   function's `call` does.
 //! - **Top-level `Interp::with_ctx` values** are bare handles valid until the
 //!   next collecting run (`Interp::run`): an embedder persists what it keeps.
 

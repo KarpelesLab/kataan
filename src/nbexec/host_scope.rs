@@ -564,13 +564,7 @@ impl<'s> HostScope<'s> {
     ) -> Result<Local<'s>, Local<'s>> {
         let (f, t) = (self.value(callee), self.value(this));
         let a = self.values(args);
-        let i = &mut *self.interp;
-        i.host_scope_safepoint();
-        // (`call_cb` roots what it passes in the root stack when it needs
-        // to; everything here is rooted already, so drop that afterwards.)
-        let mark = i.realm.host_roots.vals.len();
-        let r = i.call_cb(f, t, &a);
-        i.realm.host_roots.vals.truncate(mark);
+        let r = self.interp.scope_call(f, t, &a);
         self.exec_result(r)
     }
 
@@ -586,11 +580,7 @@ impl<'s> HostScope<'s> {
     ) -> Result<Local<'s>, Local<'s>> {
         let f = self.value(callee);
         let a = self.values(args);
-        let i = &mut *self.interp;
-        i.host_scope_safepoint();
-        let mark = i.realm.host_roots.vals.len();
-        let r = i.construct_cb(f, &a);
-        i.realm.host_roots.vals.truncate(mark);
+        let r = self.interp.scope_construct(f, &a);
         self.exec_result(r)
     }
 
@@ -690,7 +680,111 @@ impl<'s> HostScope<'s> {
     }
 }
 
+impl Ctx<'_> {
+    /// [`Ctx::call`] made the way a scoped host function's
+    /// [`HostScope::call`] is: inside a host call running under an active
+    /// scope, the safepoint and an armed re-entry, so the callee may collect
+    /// (elsewhere exactly `Ctx::call`). For engine-internal hosts whose frame
+    /// holds nothing but rooted values across it — the C ABI, whose values
+    /// are all persistent slots.
+    pub(crate) fn call_rooted(
+        &mut self,
+        callee: NanBox,
+        this: NanBox,
+        args: &[NanBox],
+    ) -> Result<NanBox, NanBox> {
+        let r = self.interp.scope_call(callee, this, args);
+        r.map_err(|e| self.interp.exec_error_value(e))
+    }
+
+    /// Registers a host function (a constructor when `constructor`) whose
+    /// closure sees a [`Ctx`] and bare values, like [`Ctx::register_fn`], but
+    /// runs as a **scoped** host call: when its call qualifies, the scope is
+    /// active and its [`call_rooted`](Self::call_rooted) /
+    /// [`construct_rooted`](Self::construct_rooted) may collect. The closure
+    /// must therefore hold no bare heap value across those calls — only
+    /// persistent slots (the C ABI's handle table) — and must not use
+    /// `this` / `args` after the first of them.
+    pub(crate) fn register_rooted_fn<F>(
+        &mut self,
+        name: &str,
+        length: u32,
+        constructor: bool,
+        mut f: F,
+    ) -> NanBox
+    where
+        F: FnMut(&mut Ctx<'_>, NanBox, &[NanBox]) -> Result<NanBox, NanBox> + 'static,
+    {
+        // (Names the closure's higher-ranked signature, which a `let` alone
+        // would not infer.)
+        fn scoped<G>(g: G) -> G
+        where
+            G: for<'s> FnMut(
+                &mut HostScope<'s>,
+                Local<'s>,
+                &[Local<'s>],
+            ) -> Result<Local<'s>, Local<'s>>,
+        {
+            g
+        }
+        let scoped = scoped(move |s, this, args| {
+            let (this, args) = (s.value(this), s.values(args));
+            let r = f(&mut s.cx(), this, &args);
+            s.result(r)
+        });
+        if constructor {
+            self.interp
+                .register_scoped_constructor(name, length, scoped)
+        } else {
+            self.interp.register_scoped_fn(name, length, scoped)
+        }
+    }
+
+    /// [`call_rooted`](Self::call_rooted)'s `Construct(callee, args)`.
+    #[cfg_attr(not(feature = "ffi"), allow(dead_code))]
+    pub(crate) fn construct_rooted(
+        &mut self,
+        callee: NanBox,
+        args: &[NanBox],
+    ) -> Result<NanBox, NanBox> {
+        let r = self.interp.scope_construct(callee, args);
+        r.map_err(|e| self.interp.exec_error_value(e))
+    }
+}
+
 impl Interp {
+    /// A scoped host call's `Call(f, this, args)`: the safepoint, then the
+    /// callback call an active scope arms (see the module docs). Whatever
+    /// the caller holds across it must be rooted (a handle-stack or a
+    /// persistent slot); `f`, `this` and `args` themselves need not be.
+    pub(crate) fn scope_call(
+        &mut self,
+        f: NanBox,
+        this: NanBox,
+        args: &[NanBox],
+    ) -> Result<NanBox, ExecError> {
+        self.host_scope_safepoint();
+        // (`call_cb` roots what it passes in the root stack when it needs
+        // to; the caller's values are rooted already, so drop that afterwards.)
+        let mark = self.realm.host_roots.vals.len();
+        let r = self.call_cb(f, this, args);
+        self.realm.host_roots.vals.truncate(mark);
+        r
+    }
+
+    /// [`scope_call`](Self::scope_call)'s `Construct(f, args)`.
+    pub(crate) fn scope_construct(
+        &mut self,
+        f: NanBox,
+        args: &[NanBox],
+    ) -> Result<NanBox, ExecError> {
+        self.host_scope_safepoint();
+        let mark = self.realm.host_roots.vals.len();
+        let r = self.construct_cb(f, args);
+        self.realm.host_roots.vals.truncate(mark);
+        r
+    }
+
     /// A scoped host function's safepoint, before it re-enters JS: when its
     /// scope is active (every frame below it is a published or lending VM
     /// frame, or a host frame that rooted what it holds, and the host

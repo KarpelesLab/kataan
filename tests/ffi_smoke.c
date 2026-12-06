@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 
 #define CHECK(cond, ...)                                   \
     do {                                                   \
@@ -167,6 +168,83 @@ static kt_value cb_later(kt_ctx *ctx, kt_value this_, int argc, const kt_value *
     kt_value promise;
     if (kt_new_deferred(ctx, &pending_deferred, &promise) != KT_OK) return NULL;
     return promise;
+}
+
+/* pump(f, n): calls f(i) for i < n from C, one handle scope per iteration,
+ * while holding an object across the whole loop. Every 1000th iteration it
+ * also wraps a throwaway object whose finalizer counts into `pump_finalized`,
+ * so the callback can see whether the collector ran while it was looping.
+ * Returns "<finalized-during-loop>,<bad results>,<held intact>". */
+static int pump_finalized = 0;
+
+static long max_rss_kib(void) {
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+#ifdef __APPLE__
+    return ru.ru_maxrss / 1024; /* bytes there */
+#else
+    return ru.ru_maxrss;
+#endif
+}
+
+static kt_value cb_pump(kt_ctx *ctx, kt_value this_, int argc, const kt_value *argv,
+                        void *userdata) {
+    (void)this_;
+    (void)userdata;
+    double n = 0;
+    if (argc < 2 || kt_to_number(ctx, argv[1], &n) != KT_OK) return NULL;
+    kt_value held = kt_new_object(ctx);
+    kt_set_property(ctx, held, "tag", kt_new_string_utf8(ctx, "held", 4));
+    int bad = 0;
+    for (long i = 0; i < (long)n; i++) {
+        kt_handle_scope scope;
+        if (kt_open_handle_scope(ctx, &scope) != KT_OK) return NULL;
+        kt_value arg = kt_new_number(ctx, (double)i);
+        kt_value r, ri;
+        double got = -1;
+        if (kt_call(ctx, argv[0], NULL, 1, &arg, &r) != KT_OK) return NULL;
+        if (kt_get_property(ctx, r, "i", &ri) != KT_OK || kt_get_number(ctx, ri, &got) != KT_OK ||
+            got != (double)i)
+            bad++;
+        if (i % 1000 == 0) {
+            int *token = malloc(sizeof *token);
+            if (kt_wrap(ctx, kt_new_object(ctx), token, counter_finalize, &pump_finalized) !=
+                KT_OK)
+                free(token);
+        }
+        kt_close_handle_scope(ctx, scope);
+    }
+    char tag[16];
+    kt_value tagv;
+    int intact = kt_get_property(ctx, held, "tag", &tagv) == KT_OK &&
+                 strcmp(utf8(ctx, tagv, tag, sizeof tag), "held") == 0;
+    char out[64];
+    int len = snprintf(out, sizeof out, "%d,%d,%d", pump_finalized, bad, intact);
+    return kt_new_string_utf8(ctx, out, (size_t)len);
+}
+
+/* A C callback looping 1e5 kt_call into a JS allocator collects while it runs:
+ * finalizers of its own garbage fire before it returns, and the peak RSS stays
+ * far below what 1e5 live ~2 KiB results would need (~200 MiB). */
+static void gc_in_callback_checks(void) {
+    kt_ctx *ctx = kt_ctx_new();
+    CHECK(ctx != NULL, "kt_ctx_new returned NULL");
+    CHECK(kt_register_function(ctx, "pump", cb_pump, NULL) == KT_OK, "register pump");
+    long before = max_rss_kib();
+    char out[64];
+    const char *src =
+        "function alloc(i) { return { i: i, pad: new Array(256).fill(i) }; }\n"
+        "pump(alloc, 100000)";
+    CHECK(eval_str(ctx, src, out, sizeof out) == KT_OK, "pump eval failed");
+    long grew = max_rss_kib() - before;
+    int fin = -1, bad = -1, intact = -1;
+    CHECK(sscanf(out, "%d,%d,%d", &fin, &bad, &intact) == 3, "pump result '%s'", out);
+    CHECK(bad == 0 && intact == 1, "pump results wrong: %s", out);
+    CHECK(fin > 0, "no collection while the callback looped (%s)", out);
+    CHECK(grew < 96 * 1024, "peak RSS grew %ld KiB looping 1e5 kt_call (unbounded?)", grew);
+    printf("  pump: 1e5 kt_call from a callback, %d finalized mid-loop, peak RSS +%ld KiB\n",
+           fin, grew);
+    kt_ctx_free(ctx);
 }
 
 static void context_api_checks(void) {
@@ -339,6 +417,9 @@ static void context_api_checks(void) {
 }
 
 int main(void) {
+    /* First, while the peak RSS is still low enough to measure growth. */
+    gc_in_callback_checks();
+
     /* kt_version() returns a non-empty static C string. */
     const char *v = kt_version();
     if (v == NULL || v[0] == '\0') {
