@@ -4,7 +4,7 @@ features: [WebAssembly]
 ---*/
 // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
 //         (func (export "mul") (param i32 i32) (result i32) local.get 0 local.get 1 i32.mul))
-var bytes = [
+var bytes = new Uint8Array([
   0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
   1, 7, 1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f,
   3, 3, 2, 0, 0,
@@ -12,7 +12,7 @@ var bytes = [
   0x0a, 17, 2,
   7, 0, 0x20, 0, 0x20, 1, 0x6a, 0x0b,
   7, 0, 0x20, 0, 0x20, 1, 0x6c, 0x0b
-];
+]);
 assert.sameValue(typeof WebAssembly.instantiate, "function", "instantiate is a function");
 // instantiate() returns a Promise (per spec); read exports synchronously via the
 // Instance constructor for the assertions below.
