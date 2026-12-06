@@ -109,6 +109,185 @@ proc.emitWarning = function emitWarning(warning, type, code) {
   });
 };
 
+// ------------------------------------------- uncaught errors and rejections
+// The event loop hands every throw nothing caught to `onUncaught`, and the
+// engine's rejection tracker's events (after each nextTick / microtask
+// checkpoint) to `onRejections` (src/host/timers.rs).
+function inspect(v) {
+  var u = g.util;
+  if (u && typeof u.inspect === "function") {
+    try { return u.inspect(v); } catch (e) { /* fall through */ }
+  }
+  try { return String(v); } catch (e2) { return Object.prototype.toString.call(v); }
+}
+function isErrorLike(v) {
+  return v !== null && typeof v === "object" && typeof v.stack === "string" && typeof v.message === "string";
+}
+// `file:line`, the source line and a caret under its column, from the first
+// frame of an error's stack that names a readable file.
+function sourceContext(err) {
+  if (!isErrorLike(err)) return "";
+  var lines = err.stack.split("\n");
+  for (var i = 0; i < lines.length; i++) {
+    var m = /\(?((?:file:\/\/)?(?:[A-Za-z]:)?[^():]+):(\d+):(\d+)\)?\s*$/.exec(lines[i]);
+    if (!m) continue;
+    var file = m[1], line = Number(m[2]), col = Number(m[3]);
+    if (file.indexOf("file://") === 0 && lib.url && lib.url.fileURLToPath) {
+      try { file = lib.url.fileURLToPath(file); } catch (e) { continue; }
+    }
+    var text;
+    try { text = lib.fs.readFileSync(file, "utf8"); } catch (e) { continue; }
+    var src = text.split(/\r?\n/)[line - 1];
+    if (src === undefined) continue;
+    return file + ":" + line + "\n" + src + "\n" + " ".repeat(Math.max(0, col - 1)) + "^\n\n";
+  }
+  return "";
+}
+function versionLine() {
+  var v = proc.versions && proc.versions.kataan;
+  return "\nKataan" + (v ? " v" + v : "") + "\n";
+}
+// Prints `err` as Node prints an uncaught exception and ends the process.
+// (A worker thread installs `process[kataan.onFatal]` instead, which ends
+// just that worker.)
+var kOnFatal = Symbol.for("kataan.onFatal");
+function fatal(err, code) {
+  if (typeof proc[kOnFatal] === "function") proc[kOnFatal](err, code);
+  var text;
+  try {
+    text = sourceContext(err) + inspect(err);
+    // Own properties an error carries (`code`, …), as Node shows them.
+    if (isErrorLike(err) && text.indexOf("\n}") < 0) {
+      var extra = Object.keys(err).filter(function (k) { return k !== "stack" && k !== "message"; });
+      if (extra.length) {
+        text += " {\n" + extra.map(function (k) { return "  " + k + ": " + inspect(err[k]); }).join(",\n") + "\n}";
+      }
+    }
+    text += "\n";
+    if (!isErrorLike(err)) text += "(the value thrown was not an Error, so there is no stack)\n";
+  } catch (e) {
+    text = "Uncaught exception\n";
+  }
+  h.stderr(text + versionLine());
+  proc.exitCode = code;
+  // (A failing 'uncaughtException' listener skips the 'exit' event.)
+  if (!exiting && code !== 7) {
+    exiting = true;
+    proc._exiting = true;
+    try { proc.emit("exit", code); } catch (e) { /* the exit stands */ }
+  }
+  h.exit(code);
+}
+function onUncaught(err, fromPromise) {
+  var origin = fromPromise ? "unhandledRejection" : "uncaughtException";
+  try {
+    proc.emit("uncaughtExceptionMonitor", err, origin);
+  } catch (e) {
+    fatal(e, 7);
+  }
+  if (proc.listenerCount("uncaughtException") > 0) {
+    try {
+      proc.emit("uncaughtException", err, origin);
+    } catch (e2) {
+      fatal(e2, 7);
+    }
+    return;
+  }
+  fatal(err, 1);
+}
+var rejectionText = "This error originated either by throwing inside of an async function without a catch block, " +
+  "or by rejecting a promise which was not handled with .catch().";
+function rejectionError(reason) {
+  if (isErrorLike(reason)) return reason;
+  var text;
+  try { text = typeof reason === "symbol" ? reason.toString() : String(reason); }
+  catch (x) { text = Object.prototype.toString.call(reason); }
+  var e = new Error(rejectionText + " The promise rejected with the reason \"" + text + "\".");
+  e.name = "UnhandledPromiseRejection";
+  e.code = "ERR_UNHANDLED_REJECTION";
+  return e;
+}
+// `--unhandled-rejections=<mode>` (from NODE_OPTIONS or execArgv), as Node
+// defines the modes: throw (the default), strict, warn, none,
+// warn-with-error-code.
+function rejectionMode() {
+  var opts = [];
+  if (proc.env && typeof proc.env.NODE_OPTIONS === "string") opts = opts.concat(proc.env.NODE_OPTIONS.split(/\s+/));
+  if (Array.isArray(proc.execArgv)) opts = opts.concat(proc.execArgv);
+  var mode = "throw";
+  for (var i = 0; i < opts.length; i++) {
+    var m = /^--unhandled-rejections=(.*)$/.exec(opts[i]);
+    if (m) mode = m[1];
+  }
+  return mode;
+}
+var mode;
+var reported = new WeakSet();
+var rejectionId = 0;
+function warnRejection(reason) {
+  rejectionId++;
+  var w = new Error(isErrorLike(reason) ? reason.stack : inspect(reason));
+  w.name = "UnhandledPromiseRejectionWarning";
+  proc.emitWarning(w);
+  var w2 = new Error("Unhandled promise rejection. " + rejectionText + " (rejection id: " + rejectionId + ")");
+  w2.name = "UnhandledPromiseRejectionWarning";
+  proc.emitWarning(w2);
+}
+function unhandled(promise, reason) {
+  if (mode === undefined) mode = rejectionMode();
+  reported.add(promise);
+  if (mode === "strict") {
+    onUncaught(rejectionError(reason), true);
+    if (!proc.emit("unhandledRejection", reason, promise)) warnRejection(reason);
+    return;
+  }
+  var handled = proc.emit("unhandledRejection", reason, promise);
+  if (mode === "none") return;
+  if (mode === "warn") { warnRejection(reason); return; }
+  if (handled) return;
+  if (mode === "warn-with-error-code") {
+    warnRejection(reason);
+    proc.exitCode = 1;
+    return;
+  }
+  onUncaught(rejectionError(reason), true);
+}
+function onRejections(events) {
+  // A rejection handled later in the same checkpoint is not reported.
+  var pending = [];
+  for (var i = 0; i < events.length; i++) {
+    var p = events[i][0];
+    if (!events[i][2]) { pending.push(events[i]); continue; }
+    var at = -1;
+    for (var j = 0; j < pending.length; j++) if (pending[j] && pending[j][0] === p) at = j;
+    if (at >= 0) pending[at] = null;
+    else if (reported.has(p)) {
+      reported.delete(p);
+      proc.emit("rejectionHandled", p);
+    }
+  }
+  for (var k = 0; k < pending.length; k++) if (pending[k]) unhandled(pending[k][0], pending[k][1]);
+}
+if (typeof g.__kataan_loop_hooks === "function") {
+  g.__kataan_loop_hooks(onUncaught, onRejections);
+  try { delete g.__kataan_loop_hooks; } catch (e) { /* ignore */ }
+  // A throw from a `queueMicrotask` callback is an uncaught exception (not a
+  // rejection of the promise the engine queues it through).
+  if (typeof g.queueMicrotask === "function") {
+    var rawQueueMicrotask = g.queueMicrotask;
+    g.queueMicrotask = function queueMicrotask(cb) {
+      if (typeof cb !== "function") {
+        var te = new TypeError('The "callback" argument must be of type function. Received ' + (cb === null ? "null" : typeof cb));
+        te.code = "ERR_INVALID_ARG_TYPE";
+        throw te;
+      }
+      rawQueueMicrotask(function () {
+        try { cb(); } catch (e) { onUncaught(e, false); }
+      });
+    };
+  }
+}
+
 var start = typeof g.performance === "object" && g.performance.now ? g.performance.now() : Date.now();
 function nowMs() { return typeof g.performance === "object" && g.performance.now ? g.performance.now() : Date.now(); }
 var origin = Date.now() - nowMs();
@@ -131,7 +310,7 @@ if (typeof proc.memoryUsage !== "function") {
   proc.memoryUsage = function memoryUsage() { return { rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }; };
   proc.memoryUsage.rss = function () { return 0; };
 }
-if (!proc.execPath) proc.execPath = proc.argv && proc.argv[0] ? proc.argv[0] : "kataan";
+if (!proc.execPath) proc.execPath = typeof h.execPath === "function" ? h.execPath() : (proc.argv && proc.argv[0] ? proc.argv[0] : "kataan");
 if (!proc.title) proc.title = "kataan";
 if (!proc.execArgv) proc.execArgv = [];
 if (!proc.release) proc.release = { name: "node" };

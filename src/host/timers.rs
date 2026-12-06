@@ -61,8 +61,9 @@ use crate::nbexec::{ExecError, Interp};
 pub(crate) use imp::{Completion, IoSender, io_begin};
 #[cfg(feature = "std")]
 pub use imp::{
-    LoopSender, SourceEvent, close_source, is_alive, open_source, refresh_timer, run_ticks,
-    set_source_ref, set_timer_ref, set_virtual_time, spawn_blocking, spawn_pool, timer_has_ref,
+    LoopSender, SourceEvent, close_source, handle_uncaught, is_alive, open_source, refresh_timer,
+    run_ticks, set_source_ref, set_timer_ref, set_virtual_time, spawn_blocking, spawn_pool,
+    timer_has_ref, update_loop_time,
 };
 
 /// Installs the timer / event-loop globals (and `AbortController` /
@@ -238,6 +239,14 @@ mod imp {
         next_source: u64,
         /// Pending operations of `super::pending` (always ref'd).
         pending_io: usize,
+        /// `process`'s uncaught-exception handler (a persistent handle), when
+        /// one is installed: called as `(error, fromPromise)`, it either
+        /// handles the error or ends the process.
+        uncaught_hook: Option<u32>,
+        /// `process`'s rejection-tracking handler, called with an array of
+        /// `[promise, reason, handled]` after each nextTick / microtask
+        /// checkpoint that saw rejection-tracker events.
+        rejection_hook: Option<u32>,
         tx: Sender<Wake>,
         rx: Receiver<Wake>,
     }
@@ -263,6 +272,8 @@ mod imp {
                 refed_sources: 0,
                 next_source: 0,
                 pending_io: 0,
+                uncaught_hook: None,
+                rejection_hook: None,
                 tx,
                 rx,
             }
@@ -615,6 +626,14 @@ mod imp {
         with_store(|s| s.virtual_time = enabled);
     }
 
+    /// Refreshes the loop's cached time to now. A host calls it once its
+    /// runtime is set up, right before the main program runs, so the
+    /// program's first timers count from its start (as libuv's loop time
+    /// does), not from when the timers were installed.
+    pub fn update_loop_time() {
+        with_store(TimerStore::update_now);
+    }
+
     /// Whether the loop has anything ref'd left (a timer, an immediate, an
     /// open source) or a queued nextTick.
     #[must_use]
@@ -728,6 +747,25 @@ mod imp {
         });
         interp.register_global_fn("__kataan_run_ticks", 0, |cx, _this, _args| {
             run_ticks(cx)?;
+            Ok(NanBox::undefined())
+        });
+        // `__kataan_loop_hooks(onUncaught, onRejections)`: `process` installs
+        // its uncaught-exception and rejection handlers (and deletes this).
+        interp.register_global_fn("__kataan_loop_hooks", 2, |cx, _this, args| {
+            let uncaught = args.first().copied().filter(|v| cx.is_callable(*v));
+            let rejections = args.get(1).copied().filter(|v| cx.is_callable(*v));
+            let u = uncaught.map(|v| cx.persist(v));
+            let r = rejections.map(|v| cx.persist(v));
+            cx.track_promise_rejections(r.is_some());
+            let old = with_store(|s| {
+                let old = (s.uncaught_hook.take(), s.rejection_hook.take());
+                s.uncaught_hook = u;
+                s.rejection_hook = r;
+                old
+            });
+            for idx in [old.0, old.1].into_iter().flatten() {
+                cx.release_persistent(idx);
+            }
             Ok(NanBox::undefined())
         });
 
@@ -946,8 +984,8 @@ mod imp {
             let Some((cb, args, one_shot)) = next else {
                 break;
             };
-            fire(interp, cb, &args, one_shot)?;
-            drain_jobs(interp)?;
+            let r = fire(interp, cb, &args, one_shot).and_then(|()| drain_jobs(interp));
+            recover(interp, r)?;
             fired += 1;
             if fired >= SAFETY_CAP {
                 break;
@@ -968,8 +1006,8 @@ mod imp {
             let Some(next) = next else { break };
             // `None`: it was cleared.
             let Some(imm) = next else { continue };
-            fire(interp, imm.cb, &imm.args, true)?;
-            drain_jobs(interp)?;
+            let r = fire(interp, imm.cb, &imm.args, true).and_then(|()| drain_jobs(interp));
+            recover(interp, r)?;
             fired += 1;
         }
         Ok(fired)
@@ -984,10 +1022,11 @@ mod imp {
                 if last {
                     with_store(|s| s.pending_io = s.pending_io.saturating_sub(1));
                 }
-                if let Some(f) = run {
-                    f(interp)?;
-                }
-                return drain_jobs(interp);
+                let r = match run {
+                    Some(f) => f(interp).and_then(|()| drain_jobs(interp)),
+                    None => drain_jobs(interp),
+                };
+                return recover(interp, r);
             }
         };
         let closing = matches!(ev, SourceEvent::Closed);
@@ -1014,13 +1053,111 @@ mod imp {
                 }
             });
         }
-        r.map_err(ExecError::Throw)?;
-        drain_jobs(interp)
+        let r = r
+            .map_err(ExecError::Throw)
+            .and_then(|()| drain_jobs(interp));
+        recover(interp, r)
+    }
+
+    /// Hands an uncaught throw in `r` to `process`'s uncaught-exception
+    /// handler when one is installed (Node's `uncaughtException`), then
+    /// finishes the interrupted checkpoint. Without a handler, or when the
+    /// handler itself throws, the error propagates.
+    fn recover(interp: &mut Interp, mut r: Result<(), ExecError>) -> Result<(), ExecError> {
+        loop {
+            match r {
+                Err(ExecError::Throw(v)) => {
+                    // (Not while the program is being stopped from outside:
+                    // a terminated worker unwinds.)
+                    let stopping = interp
+                        .realm()
+                        .interrupt
+                        .as_ref()
+                        .is_some_and(crate::interrupt::Interrupt::is_tripped);
+                    let hook = with_store(|s| s.uncaught_hook).filter(|_| !stopping);
+                    let Some(hook) = hook else {
+                        return Err(ExecError::Throw(v));
+                    };
+                    let f = interp.persistent(hook).unwrap_or_else(NanBox::undefined);
+                    interp.call_with_this(f, NanBox::undefined(), &[v, NanBox::boolean(false)])?;
+                    r = drain_jobs(interp);
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Reports `error`, uncaught by the program (its main module threw), to
+    /// `process`'s uncaught-exception handler — Node's `uncaughtException` /
+    /// `uncaughtExceptionMonitor` — which either handles it (`Ok`: the
+    /// program carries on with its event loop) or prints it and ends the
+    /// process. Without a handler installed (no `node:` runtime) the error
+    /// comes back.
+    ///
+    /// # Errors
+    /// `error` when nothing handled it, or a throw from the handler.
+    /// `from_promise`: the error is an ES module graph's evaluation failure
+    /// (Node reports those with origin `unhandledRejection`).
+    pub fn handle_uncaught(
+        interp: &mut Interp,
+        error: ExecError,
+        from_promise: bool,
+    ) -> Result<(), ExecError> {
+        if from_promise
+            && let ExecError::Throw(v) = error
+            && let Some(hook) = with_store(|s| s.uncaught_hook)
+        {
+            let f = interp.persistent(hook).unwrap_or_else(NanBox::undefined);
+            interp.call_with_this(f, NanBox::undefined(), &[v, NanBox::boolean(true)])?;
+            let r = drain_jobs(interp);
+            return recover(interp, r);
+        }
+        recover(interp, Err(error))
+    }
+
+    /// Passes the rejection-tracker events to `process`'s handler (as
+    /// `[promise, reason, handled]` triples), releasing their handles.
+    fn report_rejections(interp: &mut Interp, events: Vec<(u32, bool)>) -> Result<(), ExecError> {
+        let hook = with_store(|s| s.rejection_hook);
+        let list: Vec<(NanBox, bool)> = events
+            .iter()
+            .map(|&(idx, handled)| {
+                (
+                    interp.persistent(idx).unwrap_or_else(NanBox::undefined),
+                    handled,
+                )
+            })
+            .collect();
+        let r = match hook {
+            Some(hook) => {
+                let f = interp.persistent(hook).unwrap_or_else(NanBox::undefined);
+                let mut items = Vec::with_capacity(list.len());
+                for (p, handled) in &list {
+                    let reason = interp
+                        .promise_result(*p)
+                        .map_or(NanBox::undefined(), |(_, v)| v);
+                    let triple = interp.with_ctx(|cx| {
+                        cx.new_array(alloc::vec![*p, reason, NanBox::boolean(*handled)])
+                    });
+                    items.push(triple);
+                }
+                let arr = interp.with_ctx(|cx| cx.new_array(items));
+                interp
+                    .call_with_this(f, NanBox::undefined(), &[arr])
+                    .map(|_| ())
+            }
+            None => Ok(()),
+        };
+        for (idx, _) in events {
+            interp.release_persistent(idx);
+        }
+        r
     }
 
     pub(super) fn run_event_loop(interp: &mut Interp) -> Result<(), ExecError> {
         let mut budget = 0u64;
-        drain_jobs(interp)?;
+        let r = drain_jobs(interp);
+        recover(interp, r)?;
         loop {
             // 1. timers
             with_store(TimerStore::update_now);
@@ -1085,9 +1222,15 @@ mod imp {
             }
             // Then the promise-job (microtask) queue.
             interp.drain_microtasks()?;
-            // If a microtask enqueued a nextTick, loop; otherwise we are quiescent.
+            // If a microtask enqueued a nextTick, loop; otherwise process the
+            // promise rejections this checkpoint left unhandled (or handled
+            // late), whose listeners may queue more work.
             if with_store(|s| s.ticks.is_empty()) {
-                break;
+                let events = interp.take_promise_rejections();
+                if events.is_empty() {
+                    break;
+                }
+                report_rejections(interp, events)?;
             }
         }
         Ok(())

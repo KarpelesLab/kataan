@@ -629,7 +629,9 @@ impl Interp {
         if let Some(st) = self.realm.promise_state(promise)
             && st.status == crate::cell::PromiseStatus::Rejected
         {
-            return Err(ExecError::Throw(st.value));
+            let v = st.value;
+            self.mark_promise_handled(promise);
+            return Err(ExecError::Throw(v));
         }
         self.run_event_loop()?;
         self.namespace_object(entry_key)
@@ -1372,7 +1374,9 @@ impl Interp {
         if let Some(st) = self.realm.promise_state(promise)
             && st.status == crate::cell::PromiseStatus::Rejected
         {
-            return Err(ExecError::Throw(st.value));
+            let v = st.value;
+            self.mark_promise_handled(promise);
+            return Err(ExecError::Throw(v));
         }
         Ok(())
     }

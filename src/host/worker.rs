@@ -359,14 +359,21 @@ enum Ended {
 /// loop with `beforeExit`, then the `exit` event.
 fn run_program(interp: &mut Interp, path: &str) -> Ended {
     let host = super::cjs::install(interp);
+    super::timers::update_loop_time();
+    // A throw from the main program goes to the worker's `process`
+    // uncaught-exception handling first (its listeners may handle it).
     let outcome = if is_module(path) {
-        match crate::nbvm::evaluate_module_on(interp, path, &host) {
-            Ok(_) => Ok(()),
-            Err(t) => return Ended::Failed(error_wire(&t.name, &t.message)),
+        match crate::nbvm::evaluate_module_on_value(interp, path, &host) {
+            Ok(()) => Ok(()),
+            Err(Ok(v)) => super::timers::handle_uncaught(interp, ExecError::Throw(v), true),
+            Err(Err(t)) => return Ended::Failed(error_wire(&t.name, &t.message)),
         }
     } else {
         interp.set_script_import_base(Some(path.to_string()));
-        super::cjs::run_main(interp, path).map(|_| ())
+        match super::cjs::run_main(interp, path) {
+            Ok(_) => Ok(()),
+            Err(e) => super::timers::handle_uncaught(interp, e, false),
+        }
     };
     let outcome = outcome.and_then(|()| {
         loop {

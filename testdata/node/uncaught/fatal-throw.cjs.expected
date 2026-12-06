@@ -1,0 +1,3 @@
+before throw
+monitor uncaughtException fatal boom
+exit 1 1

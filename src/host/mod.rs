@@ -31,6 +31,11 @@ pub mod winpath;
 #[cfg(feature = "module")]
 mod worker;
 
+/// The environment variable through which `child_process.fork` hands a
+/// child its IPC channel's address (the child's `process.send` /
+/// `'message'`).
+pub const IPC_ENV: &str = "KATAAN_IPC";
+
 /// Install the full host-runtime surface into `interp` (web globals, timers /
 /// event-loop scheduling primitives, and the `node:`-compat builtins).
 pub fn install_all(interp: &mut Interp) {

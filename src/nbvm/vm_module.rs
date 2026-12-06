@@ -423,6 +423,36 @@ pub(super) fn evaluate_module_graph(
     finish(interp, result)
 }
 
+/// [`evaluate_module_graph`], with an evaluation throw returned as its value.
+pub(super) fn evaluate_module_graph_value(
+    interp: &mut crate::nbexec::Interp,
+    entry_key: &str,
+    host: &dyn crate::nbexec::module::ModuleHost,
+) -> Result<(), Result<NanBox, crate::nbexec::Thrown>> {
+    use crate::nbexec::{ErrorPhase, ExecError};
+    let linked = interp
+        .load_module_pub(entry_key, host)
+        .and_then(|()| interp.link_module_pub(entry_key));
+    let mut thrown = None;
+    let result = match linked {
+        Err(e) if is_fault(&e) => Err(fault(&e)),
+        Err(e) => Err(interp.exec_error_to_thrown(e, ErrorPhase::Parse)),
+        Ok(()) => match interp.evaluate_entry(entry_key) {
+            Ok(_) => Ok((String::new(), String::new())),
+            Err(ExecError::Throw(v)) => {
+                thrown = Some(v);
+                Ok((String::new(), String::new()))
+            }
+            Err(e) => Err(fault(&e)),
+        },
+    };
+    match (finish(interp, result), thrown) {
+        (Err(t), _) => Err(Err(t)),
+        (Ok(_), Some(v)) => Err(Ok(v)),
+        (Ok(_), None) => Ok(()),
+    }
+}
+
 /// The end of an entry's run: a module the VM refused to compile, or a VM
 /// fault where it could not propagate (an async module body), fails the run.
 fn finish(

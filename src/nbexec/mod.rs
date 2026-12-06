@@ -372,6 +372,10 @@ pub struct Interp {
     eval_param_names: Option<Vec<String>>,
     /// The promise-reaction microtask queue, drained after the script.
     microtasks: alloc::collections::VecDeque<Job>,
+    /// HostPromiseRejectionTracker events, when the host asked for them
+    /// ([`Interp::track_promise_rejections`]): a persistent handle on the
+    /// promise and whether the event is a late `handle` (else a `reject`).
+    rejection_tracker: Option<Vec<(u32, bool)>>,
     /// Whether the running job is one of a plain microtask drain's (not of a
     /// wait for one promise to settle): a VM resumption job may then run the
     /// resumption jobs queued right behind it in its own context (see
@@ -1109,6 +1113,11 @@ impl<'c> Ctx<'c> {
             .realm
             .persistent(idx)
             .unwrap_or(NanBox::undefined())
+    }
+
+    /// [`Interp::track_promise_rejections`] from inside a host call.
+    pub fn track_promise_rejections(&mut self, on: bool) {
+        self.interp.track_promise_rejections(on);
     }
 
     /// Creates a **deferred** promise for async host work: returns the promise to
@@ -3254,6 +3263,7 @@ impl Interp {
             in_field_initializer: false,
             eval_param_names: None,
             microtasks: alloc::collections::VecDeque::new(),
+            rejection_tracker: None,
             async_batch: false,
             async_batch_gc: false,
             job_gc: false,
@@ -5879,6 +5889,48 @@ impl Interp {
     /// Releases a persistent handle so its value is no longer a GC root.
     pub fn release_persistent(&mut self, idx: u32) {
         self.realm.release_persistent(idx);
+    }
+
+    /// Turns the engine's HostPromiseRejectionTracker on or off. While on, a
+    /// promise rejected with no handler, and a handler added later to such a
+    /// rejected promise, are recorded for [`take_promise_rejections`]
+    /// (Node's `unhandledRejection` / `rejectionHandled`). Off by default.
+    ///
+    /// [`take_promise_rejections`]: Self::take_promise_rejections
+    pub fn track_promise_rejections(&mut self, on: bool) {
+        if on {
+            if self.rejection_tracker.is_none() {
+                self.rejection_tracker = Some(Vec::new());
+            }
+        } else if let Some(events) = self.rejection_tracker.take() {
+            for (idx, _) in events {
+                self.realm.release_persistent(idx);
+            }
+        }
+    }
+
+    /// The rejection-tracker events since the last call, in order: each a
+    /// persistent handle on the promise (the caller releases it with
+    /// [`release_persistent`](Self::release_persistent)) and `true` for a
+    /// handler added to an already rejected promise, `false` for a rejection
+    /// with no handler.
+    pub fn take_promise_rejections(&mut self) -> Vec<(u32, bool)> {
+        match self.rejection_tracker.as_mut() {
+            Some(t) => core::mem::take(t),
+            None => Vec::new(),
+        }
+    }
+
+    /// A promise's state: `Some((fulfilled, value))` once settled, `None`
+    /// while pending or for a non-promise.
+    #[must_use]
+    pub fn promise_result(&self, promise: NanBox) -> Option<(bool, NanBox)> {
+        let h = Handle::from_raw(promise.as_handle()?);
+        let s = self.realm.promise_state(h)?;
+        match s.status {
+            crate::cell::PromiseStatus::Pending => None,
+            st => Some((st == crate::cell::PromiseStatus::Fulfilled, s.value)),
+        }
     }
 
     /// Resolves a deferred promise (from [`Ctx::deferred`]) with `value`, then

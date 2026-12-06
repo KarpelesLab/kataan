@@ -107,27 +107,7 @@ fn run_main() -> ExitCode {
         ["eval" | "run", "-e", source] => run_eval_nb(source, "<argv>"),
         // `run` accepts either JS source or a compiled `.ktbc` artifact (detected
         // by its `KTBC` magic).
-        ["eval" | "run", path] => match std::fs::read(path) {
-            Ok(bytes) if bytes.starts_with(b"KTBC") => run_bytecode(&bytes, path),
-            // An ES module (a `.mjs` file, a `.js` file in a `"type":
-            // "module"` package, or module syntax, as Node detects it) runs as
-            // the entry of a Node-resolved module graph; a CommonJS file runs
-            // through the CommonJS loader; anything else is a plain script.
-            // A TypeScript file runs type-stripped (`ts.rs`).
-            Ok(bytes) => match ts::source_for(path, &bytes) {
-                Ok(source) => match entry_kind(path, &source) {
-                    Entry::Script if !ts::is_ts(path) => run_eval_nb(&source, path),
-                    // TypeScript is module code (CommonJS when not ESM), as in Node.
-                    Entry::Script => run_node(path, Entry::CommonJs),
-                    kind => run_node(path, kind),
-                },
-                Err(code) => code,
-            },
-            Err(e) => {
-                eprintln!("kataan: cannot read {path}: {e}");
-                ExitCode::FAILURE
-            }
-        },
+        ["eval" | "run", path, rest @ ..] => run_file(path, rest),
         // Compile JS to a portable `.ktbc` bytecode artifact (Phase D′).
         ["compile", path, "-o", out] | ["compile", "-o", out, path] => run_compile(path, out),
         // `nbrun` is a legacy alias of `run` (there is one engine).
@@ -135,7 +115,7 @@ fn run_main() -> ExitCode {
         ["nbrun", path] => match std::fs::read_to_string(path) {
             Ok(source) => match entry_kind(path, &source) {
                 Entry::Script => run_eval_nb(&source, path),
-                kind => run_node(path, kind),
+                kind => run_node(path, kind, &[]),
             },
             Err(e) => {
                 eprintln!("kataan: cannot read {path}: {e}");
@@ -150,7 +130,7 @@ fn run_main() -> ExitCode {
         ["hostrun", path] => match std::fs::read_to_string(path) {
             Ok(source) => match entry_kind(path, &source) {
                 Entry::Script => run_host(&source, path),
-                kind => run_node(path, kind),
+                kind => run_node(path, kind, &[]),
             },
             Err(e) => {
                 eprintln!("kataan: cannot read {path}: {e}");
@@ -160,9 +140,54 @@ fn run_main() -> ExitCode {
         ["repl"] => run_repl(),
         ["strip", path] => ts::run_strip(path),
         ["test", rest @ ..] => test_cmd::run_tests(rest),
+        // `kataan file.js args…`, as `node file.js args…` (what
+        // `child_process.fork` runs).
+        [path, rest @ ..] if is_script_path(path) => run_file(path, rest),
         _ => {
             eprintln!("kataan: unrecognized arguments: {}", args.join(" "));
             eprintln!("try `kataan --help`");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Whether a bare first argument names a script file to run.
+fn is_script_path(arg: &str) -> bool {
+    const EXTS: [&str; 8] = [
+        ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".ktbc",
+    ];
+    EXTS.iter().any(|e| arg.ends_with(e)) && std::path::Path::new(arg).is_file()
+}
+
+/// `kataan run FILE [ARGS…]`: JS source or a compiled `.ktbc` artifact
+/// (detected by its `KTBC` magic). `rest` becomes `process.argv[2..]`.
+fn run_file(path: &str, rest: &[&str]) -> ExitCode {
+    match std::fs::read(path) {
+        Ok(bytes) if bytes.starts_with(b"KTBC") => run_bytecode(&bytes, path),
+        // An ES module (a `.mjs` file, a `.js` file in a `"type":
+        // "module"` package, or module syntax, as Node detects it) runs as
+        // the entry of a Node-resolved module graph; a CommonJS file runs
+        // through the CommonJS loader; anything else is a plain script —
+        // unless it takes arguments or was started by `child_process.fork`
+        // (it then wants `process`). A TypeScript file runs type-stripped
+        // (`ts.rs`).
+        Ok(bytes) => match ts::source_for(path, &bytes) {
+            Ok(source) => match entry_kind(path, &source) {
+                Entry::Script
+                    if !ts::is_ts(path)
+                        && rest.is_empty()
+                        && std::env::var_os(kataan::host::IPC_ENV).is_none() =>
+                {
+                    run_eval_nb(&source, path)
+                }
+                // TypeScript is module code (CommonJS when not ESM), as in Node.
+                Entry::Script => run_node(path, Entry::CommonJs, rest),
+                kind => run_node(path, kind, rest),
+            },
+            Err(code) => code,
+        },
+        Err(e) => {
+            eprintln!("kataan: cannot read {path}: {e}");
             ExitCode::FAILURE
         }
     }
@@ -327,7 +352,7 @@ fn uses_commonjs(source: &str) -> bool {
 /// CommonJS main module — with the full host runtime installed (`process`,
 /// `Buffer`, web globals, timers, `require` and the `node:` builtins), then
 /// drives the event loop to quiescence.
-fn run_node(path: &str, kind: Entry) -> ExitCode {
+fn run_node(path: &str, kind: Entry, rest: &[&str]) -> ExitCode {
     use kataan::host::stdio;
     let key = script_key(path);
     // Output streams as the program runs (as in Node), not at exit.
@@ -335,14 +360,31 @@ fn run_node(path: &str, kind: Entry) -> ExitCode {
     let mut interp = kataan::nbexec::Interp::new_with_limits(cli_limits());
     kataan::host::install_all(&mut interp);
     let host = kataan::host::cjs::install(&mut interp);
-    kataan::host::node::set_argv(&mut interp, &["kataan", &key]);
+    let exe = std::env::current_exe()
+        .map(|p| kataan::host::winpath::strip_verbatim(&p.to_string_lossy()))
+        .unwrap_or_else(|_| String::from("kataan"));
+    let mut argv = vec![exe.as_str(), key.as_str()];
+    argv.extend_from_slice(rest);
+    kataan::host::node::set_argv(&mut interp, &argv);
+    // A throw from the main module goes to `process`'s uncaught-exception
+    // handling (`uncaughtException` listeners, else printed and exit 1).
+    let uncaught = |interp: &mut kataan::nbexec::Interp, e: kataan::nbexec::ExecError, esm| {
+        kataan::host::timers::handle_uncaught(interp, e, esm)
+            .map_err(|e| interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime))
+    };
+    kataan::host::timers::update_loop_time();
     let outcome = if kind == Entry::Module {
-        kataan::nbvm::evaluate_module_on(&mut interp, &key, &host).map(|_| ())
+        match kataan::nbvm::evaluate_module_on_value(&mut interp, &key, &host) {
+            Ok(()) => Ok(()),
+            Err(Ok(v)) => uncaught(&mut interp, kataan::nbexec::ExecError::Throw(v), true),
+            Err(Err(t)) => Err(t),
+        }
     } else {
         interp.set_script_import_base(Some(key.clone()));
-        kataan::host::cjs::run_main(&mut interp, &key)
-            .map(|_| ())
-            .map_err(|e| interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime))
+        match kataan::host::cjs::run_main(&mut interp, &key) {
+            Ok(_) => Ok(()),
+            Err(e) => uncaught(&mut interp, e, false),
+        }
     };
     // The loop, then `beforeExit` (whose listeners may schedule more work),
     // until both leave nothing behind.

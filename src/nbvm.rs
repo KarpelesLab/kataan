@@ -16229,6 +16229,22 @@ pub fn evaluate_module_on(
     vm_module::evaluate_module_graph(interp, entry_key, host).map(|(_, completion)| completion)
 }
 
+/// [`evaluate_module_on`] for a host that handles uncaught exceptions itself
+/// (Node's `uncaughtException`): a value the graph's evaluation throws comes
+/// back as `Err(Ok(value))`; a parse / link failure or a VM fault as
+/// `Err(Err(thrown))`.
+///
+/// # Errors
+/// As described.
+#[cfg(all(feature = "std", feature = "module"))]
+pub fn evaluate_module_on_value(
+    interp: &mut crate::nbexec::Interp,
+    entry_key: &str,
+    host: &dyn crate::nbexec::module::ModuleHost,
+) -> Result<(), Result<NanBox, crate::nbexec::Thrown>> {
+    vm_module::evaluate_module_graph_value(interp, entry_key, host)
+}
+
 /// Evaluates `prelude` (script) into the realm global, then runs the module
 /// graph rooted at `entry_key`. The Test262 runner uses this to make the
 /// `assert.js`/`sta.js` harness (and `includes`) available to a module test.

@@ -1,0 +1,19 @@
+main end
+monitor uncaughtException Error: from main
+uncaught uncaughtException Error: from main
+monitor uncaughtException Error: from nextTick
+uncaught uncaughtException Error: from nextTick
+monitor uncaughtException Error: from microtask
+uncaught uncaughtException Error: from microtask
+quick caught
+unhandledRejection RangeError: late true
+unhandledRejection TypeError: async true
+unhandledRejection number 42 true
+monitor uncaughtException Error: from immediate
+uncaught uncaughtException Error: from immediate
+monitor uncaughtException Error: from timeout
+uncaught uncaughtException Error: from timeout
+late caught late
+rejectionHandled 0
+still running
+exit 3 3

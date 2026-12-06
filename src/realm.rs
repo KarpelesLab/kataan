@@ -5870,6 +5870,7 @@ impl Realm {
             reactions: alloc::vec::Vec::new(),
             already_resolved: false,
             tainted: false,
+            is_handled: false,
         }))
     }
 

@@ -451,6 +451,16 @@ impl Interp {
             s.value = value;
             core::mem::take(&mut s.reactions)
         };
+        // HostPromiseRejectionTracker(promise, "reject").
+        if !fulfilled
+            && self.rejection_tracker.is_some()
+            && !self
+                .realm
+                .promise_state(handle)
+                .is_some_and(|s| s.is_handled)
+        {
+            self.track_rejection(handle, false);
+        }
         for r in reactions {
             let handler = if fulfilled {
                 r.on_fulfilled
@@ -778,6 +788,7 @@ impl Interp {
     ) {
         use crate::cell::PromiseStatus::{Fulfilled, Pending};
         let s = self.realm.promise_state_mut(handle).expect("a promise");
+        let first_handler = !core::mem::replace(&mut s.is_handled, true);
         let settled = match s.status {
             Pending => None,
             status => Some((status == Fulfilled, s.value)),
@@ -792,6 +803,10 @@ impl Interp {
                 cap,
             }),
             Some((fulfilled, value)) => {
+                // HostPromiseRejectionTracker(promise, "handle").
+                if !fulfilled && first_handler && self.rejection_tracker.is_some() {
+                    self.track_rejection(handle, true);
+                }
                 let handler = if fulfilled { on_f } else { on_r };
                 self.microtasks.push_back(Job {
                     handler,
@@ -1263,8 +1278,40 @@ impl Interp {
             .map(|s| (s.status, s.value))
         {
             Some((Fulfilled, v)) => Ok(v),
-            Some((Rejected, v)) => Err(ExecError::Throw(v)),
+            Some((Rejected, v)) => {
+                // Awaited: the rejection is handled here.
+                self.mark_promise_handled(promise);
+                Err(ExecError::Throw(v))
+            }
             _ => Ok(NanBox::undefined()), // never settles
+        }
+    }
+
+    /// Records a rejection-tracker event for `promise` (`handled`: a handler
+    /// was added to an already rejected promise; otherwise it was rejected
+    /// with none).
+    fn track_rejection(&mut self, promise: Handle, handled: bool) {
+        let idx = self.realm.persist(NanBox::handle(promise.to_raw()));
+        if let Some(t) = self.rejection_tracker.as_mut() {
+            t.push((idx, handled));
+        } else {
+            self.realm.release_persistent(idx);
+        }
+    }
+
+    /// Sets `promise`'s `[[PromiseIsHandled]]` for an engine path that
+    /// consumes a rejection directly (a synchronous wait, a module's
+    /// evaluation promise), telling the rejection tracker if it was rejected.
+    pub(crate) fn mark_promise_handled(&mut self, promise: Handle) {
+        use crate::cell::PromiseStatus::Rejected;
+        let Some(s) = self.realm.promise_state_mut(promise) else {
+            return;
+        };
+        if core::mem::replace(&mut s.is_handled, true) {
+            return;
+        }
+        if s.status == Rejected && self.rejection_tracker.is_some() {
+            self.track_rejection(promise, true);
         }
     }
 

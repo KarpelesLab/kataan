@@ -274,6 +274,9 @@ if (!info.isMain) {
       h.workerExit(c);
     };
     proc.reallyExit = proc.exit;
+    // An uncaught error no listener handled ends this worker (the parent
+    // sees 'error', then 'exit' 1), not the process.
+    proc[Symbol.for("kataan.onFatal")] = function (err) { throw err; };
     if (info.env) {
       var env = {};
       for (var i = 0; i < info.env.length; i++) env[info.env[i][0]] = info.env[i][1];

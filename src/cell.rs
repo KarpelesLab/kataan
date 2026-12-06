@@ -78,6 +78,10 @@ pub struct PromiseState {
     /// while `false`, it owns no property and its `[[Prototype]]` is the
     /// realm's default for promises, with no side-table lookup.
     pub tainted: bool,
+    /// The spec's `[[PromiseIsHandled]]`: set once any reaction (a `then`, an
+    /// `await`) has been registered on the promise. Drives the host's
+    /// rejection tracking (`Interp::track_promise_rejections`).
+    pub is_handled: bool,
 }
 
 /// A suspended bytecode-VM activation: a sync or async generator's frame

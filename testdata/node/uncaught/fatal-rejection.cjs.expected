@@ -1,0 +1,3 @@
+caught unhandledRejection ERR_UNHANDLED_REJECTION UnhandledPromiseRejection "with the reason \"plain reason\"."
+second
+exit 1
