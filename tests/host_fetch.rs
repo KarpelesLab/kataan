@@ -629,6 +629,38 @@ fn readable_stream_and_blob_basics() {
 }
 
 #[test]
+fn bodies_are_byte_streams() {
+    // Network and constructed bodies are byte streams: BYOB readers work,
+    // `pipeThrough` composes with the encoding / compression streams, and a
+    // byte-stream tee clones the chunks.
+    check(
+        r#"
+        const res = await fetch(BASE + '/text');
+        const reader = res.body.getReader({ mode: 'byob' });
+        let buf = new Uint8Array(4), got = [];
+        for (;;) {
+          const { value, done } = await reader.read(buf);
+          if (done) break;
+          got.push(...value);
+          buf = new Uint8Array(value.buffer);
+        }
+        console.log(new TextDecoder().decode(new Uint8Array(got)), res.bodyUsed);
+        const z = new Response('round trip ' + 'x'.repeat(1000)).body
+          .pipeThrough(new CompressionStream('gzip'));
+        const zipped = new Uint8Array(await new Response(z).arrayBuffer());
+        let text = '';
+        for await (const s of new Response(zipped).body
+          .pipeThrough(new DecompressionStream('gzip'))
+          .pipeThrough(new TextDecoderStream())) text += s;
+        console.log(zipped[0], zipped[1], zipped.length < 100, text.length, text.slice(0, 12));
+        const [a, b] = (await fetch(BASE + '/json')).body.tee();
+        console.log(await new Response(a).text() === await new Response(b).text());
+        "#,
+        "héllo wörld true\n31 139 true 1011 round trip x\ntrue\n",
+    );
+}
+
+#[test]
 fn download_backpressure_pauses_the_socket() {
     let out = run(r#"
         const r = await fetch(BASE + '/big');

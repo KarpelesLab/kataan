@@ -4,7 +4,7 @@
 //! `ByteLengthQueuingStrategy` / `CountQueuingStrategy`, `TextEncoderStream` /
 //! `TextDecoderStream`, and — with the `compression` feature —
 //! `CompressionStream` / `DecompressionStream` (`gzip`, `deflate`,
-//! `deflate-raw`) over the pure-Rust `compcol` codecs.
+//! `deflate-raw`, `brotli`) over the pure-Rust `compcol` codecs.
 //!
 //! The streams themselves are a JS prelude (`js/streams.js`) that follows the
 //! Streams Living Standard's abstract operations step by step; conformance is
@@ -45,7 +45,8 @@ fn codec_prims(interp: &mut Interp) -> NanBox {
 
 #[cfg(feature = "compression")]
 mod codec {
-    //! `{ create(format, decompress), push(handle, bytes), finish(handle) }`:
+    //! `{ create(format, decompress), push(handle, bytes), takeError(handle),
+    //! finish(handle) }`:
     //! a streaming compressor / decompressor as the native state of a
     //! handle object.
 
@@ -71,29 +72,42 @@ mod codec {
         kind: Kind,
         ended: bool,
         failed: bool,
+        /// An error to report after this push's output was delivered
+        /// (input past the end of the compressed stream).
+        deferred_error: Option<String>,
     }
 
     const BUF: usize = 64 * 1024;
 
     fn new_codec(format: &str, decompress: bool) -> Option<Codec> {
-        use compcol::{deflate, gzip, zlib};
+        use compcol::{brotli, deflate, gzip, zlib};
         let kind = match (format, decompress) {
             ("gzip", false) => Kind::Encode(Box::new(gzip::Encoder::new())),
             ("deflate", false) => Kind::Encode(Box::new(zlib::Encoder::new())),
             ("deflate-raw", false) => Kind::Encode(Box::new(deflate::Encoder::new())),
+            ("brotli", false) => Kind::Encode(Box::new(brotli::Encoder::new())),
             ("gzip", true) => Kind::Decode(Box::new(gzip::Decoder::new())),
             ("deflate", true) => Kind::Decode(Box::new(zlib::Decoder::new())),
             ("deflate-raw", true) => Kind::Decode(Box::new(deflate::Decoder::new())),
+            ("brotli", true) => Kind::Decode(Box::new(brotli::Decoder::new())),
             _ => return None,
         };
         Some(Codec {
             kind,
             ended: false,
             failed: false,
+            deferred_error: None,
         })
     }
 
+    const TRAILING: &str = "Unexpected input after the end of the compressed stream";
+
     impl Codec {
+        fn fail_after(&mut self, msg: &str) {
+            self.failed = true;
+            self.deferred_error = Some(msg.into());
+        }
+
         /// Feed `input`; the bytes produced so far.
         fn push(&mut self, mut input: &[u8]) -> Result<Vec<u8>, String> {
             if self.failed {
@@ -115,13 +129,10 @@ mod codec {
                 },
                 Kind::Decode(d) => {
                     if self.ended {
-                        if input.is_empty() {
-                            return Ok(out);
+                        if !input.is_empty() {
+                            self.fail_after(TRAILING);
                         }
-                        self.failed = true;
-                        return Err(
-                            "Unexpected input after the end of the compressed stream".into()
-                        );
+                        return Ok(out);
                     }
                     loop {
                         let r = d.decode(input, &mut buf);
@@ -138,11 +149,7 @@ mod codec {
                             Status::StreamEnd => {
                                 self.ended = true;
                                 if !input.is_empty() {
-                                    self.failed = true;
-                                    return Err(
-                                        "Unexpected input after the end of the compressed stream"
-                                            .into(),
-                                    );
+                                    self.fail_after(TRAILING);
                                 }
                                 break;
                             }
@@ -245,8 +252,15 @@ mod codec {
                 Err(msg) => Err(cx.type_error(&msg)),
             }
         });
+        let take_error = interp.register_fn("takeError", 1, |cx, _this, args| {
+            match with_codec(cx, arg(args, 0), |c| c.deferred_error.take())? {
+                Some(msg) => Ok(cx.string(&msg)),
+                None => Ok(cx.null()),
+            }
+        });
         interp.with_ctx(|cx| {
             let o = cx.new_object();
+            cx.set(o, "takeError", take_error);
             cx.set(o, "create", create);
             cx.set(o, "push", push);
             cx.set(o, "finish", finish);
@@ -275,7 +289,7 @@ mod codec {
         #[test]
         fn roundtrips() {
             let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();
-            for f in ["gzip", "deflate", "deflate-raw"] {
+            for f in ["gzip", "deflate", "deflate-raw", "brotli"] {
                 roundtrip(f, &data);
                 roundtrip(f, b"");
             }
@@ -292,7 +306,9 @@ mod codec {
             let mut dec = new_codec("gzip", true).unwrap();
             let mut extra = z.clone();
             extra.push(0);
-            assert!(dec.push(&extra).is_err());
+            assert_eq!(dec.push(&extra).unwrap(), b"hello hello hello");
+            assert!(dec.deferred_error.take().is_some());
+            assert!(dec.push(b"").is_err());
         }
     }
 }

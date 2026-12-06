@@ -1,0 +1,50 @@
+# Known-failing WPT subtests (tests/host_streams.rs). Regenerate with
+# `WPT_BLESS=1 cargo test --test host_streams`.
+compression/compression-bad-chunks.any.js :: chunk of type SharedArrayBuffer should error the stream for deflate
+compression/compression-bad-chunks.any.js :: chunk of type shared Uint8Array should error the stream for deflate
+compression/compression-bad-chunks.any.js :: chunk of type SharedArrayBuffer should error the stream for deflate-raw
+compression/compression-bad-chunks.any.js :: chunk of type shared Uint8Array should error the stream for deflate-raw
+compression/compression-bad-chunks.any.js :: chunk of type SharedArrayBuffer should error the stream for gzip
+compression/compression-bad-chunks.any.js :: chunk of type shared Uint8Array should error the stream for gzip
+compression/compression-bad-chunks.any.js :: chunk of type SharedArrayBuffer should error the stream for brotli
+compression/compression-bad-chunks.any.js :: chunk of type shared Uint8Array should error the stream for brotli
+compression/compression-output-length.any.js :: the length of deflate data should be shorter than that of the original data
+compression/compression-output-length.any.js :: the length of deflate-raw data should be shorter than that of the original data
+compression/compression-output-length.any.js :: the length of gzip data should be shorter than that of the original data
+compression/compression-output-length.any.js :: the length of brotli data should be shorter than that of the original data
+compression/compression-stream.any.js :: deflate small amount data should be reinflated back to its origin
+compression/compression-stream.any.js :: deflate large amount data should be reinflated back to its origin
+compression/compression-stream.any.js :: deflate-raw small amount data should be reinflated back to its origin
+compression/compression-stream.any.js :: deflate-raw large amount data should be reinflated back to its origin
+compression/compression-stream.any.js :: gzip small amount data should be reinflated back to its origin
+compression/compression-stream.any.js :: gzip large amount data should be reinflated back to its origin
+compression/compression-stream.any.js :: brotli small amount data should be reinflated back to its origin
+compression/compression-stream.any.js :: brotli large amount data should be reinflated back to its origin
+compression/decompression-brotli-large-window.tentative.any.js :: DecompressionStream should support brotli large window
+encoding/streams/decode-attributes.any.js :: encoding attribute should have correct value for 'iso-8859-2'
+encoding/streams/decode-attributes.any.js :: encoding attribute should have correct value for 'ascii'
+encoding/streams/decode-non-utf8.any.js :: TextDecoderStream should be able to decode Shift_JIS
+encoding/streams/decode-non-utf8.any.js :: TextDecoderStream should be able to decode invalid sequences in Shift_JIS
+encoding/streams/decode-non-utf8.any.js :: TextDecoderStream should be able to reject invalid sequences in Shift_JIS
+encoding/streams/decode-non-utf8.any.js :: TextDecoderStream should be able to decode ISO-2022-JP
+encoding/streams/decode-non-utf8.any.js :: TextDecoderStream should be able to decode invalid sequences in ISO-2022-JP
+encoding/streams/decode-non-utf8.any.js :: TextDecoderStream should be able to reject invalid sequences in ISO-2022-JP
+encoding/streams/decode-non-utf8.any.js :: TextDecoderStream should be able to decode ISO-8859-14
+encoding/streams/decode-utf8.any.js :: decoding a transferred Uint8Array chunk should give no output
+encoding/streams/decode-utf8.any.js :: decoding a transferred ArrayBuffer chunk should give no output
+streams/readable-byte-streams/non-transferable-buffers.any.js :: ReadableStream with byte source: enqueue() with a non-transferable buffer
+streams/readable-byte-streams/non-transferable-buffers.any.js :: ReadableStream with byte source: read() with a non-transferable buffer
+streams/readable-byte-streams/non-transferable-buffers.any.js :: ReadableStream with byte source: fill() with a non-transferable buffer
+streams/readable-byte-streams/non-transferable-buffers.any.js :: ReadableStream with byte source: respondWithNewView() with a non-transferable buffer
+streams/readable-streams/owning-type-message-port.tentative.any.js :: Transferred MessageChannel works as expected
+streams/readable-streams/owning-type-message-port.tentative.any.js :: Second branch of owning ReadableStream tee should end up into errors with transfer only values
+streams/readable-streams/owning-type-video-frame.tentative.any.js :: ReadableStream of type owning should close serialized chunks
+streams/readable-streams/owning-type-video-frame.tentative.any.js :: ReadableStream of type owning should transfer JS chunks with transferred values
+streams/readable-streams/owning-type-video-frame.tentative.any.js :: ReadableStream of type owning should error when trying to enqueue not serializable values
+streams/readable-streams/owning-type-video-frame.tentative.any.js :: ReadableStream of type owning should clone serializable objects when teeing
+streams/readable-streams/owning-type-video-frame.tentative.any.js :: ReadableStream of type owning should clone JS Objects with serializables when teeing
+streams/readable-streams/owning-type.tentative.any.js :: ReadableStream can be constructed with owning type
+streams/readable-streams/owning-type.tentative.any.js :: ReadableStream of type owning should call start with a ReadableStreamDefaultController
+streams/readable-streams/owning-type.tentative.any.js :: ReadableStream should be able to call enqueue with an empty transfer list
+streams/readable-streams/owning-type.tentative.any.js :: ReadableStream should check transfer parameter
+streams/readable-streams/owning-type.tentative.any.js :: ReadableStream of type owning should transfer enqueued chunks

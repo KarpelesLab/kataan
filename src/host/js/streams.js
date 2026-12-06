@@ -78,7 +78,10 @@
   }
   function isAbortSignal(v) {
     var S = $AbortSignal || g.AbortSignal;
-    return typeof S === 'function' && v instanceof S;
+    // The host AbortSignal is a JS class: an instance (not merely an object
+    // inheriting its prototype) carries its own listener list.
+    return typeof S === 'function' && v instanceof S &&
+      call(OP.hasOwnProperty, v, ['_listeners']);
   }
 
   // -------------------------------------------------------------------------
@@ -490,7 +493,7 @@
   // GetIterator(obj, async): { iterator, next } (a sync iterator is wrapped
   // as by CreateAsyncFromSyncIterator).
   function getAsyncIterator(obj) {
-    if (obj === undefined || obj === null) throw new $TypeError('ReadableStream.from: argument is not iterable');
+    if (!isObject(obj)) throw new $TypeError('ReadableStream.from: argument is not an async iterable');
     var method = getMethod(obj, asyncIteratorSymbol);
     if (method === undefined) {
       var syncMethod = getMethod(obj, iteratorSymbol);
@@ -1691,8 +1694,12 @@
         return new $Promise(function (resolveRead, rejectRead) {
           readableStreamDefaultReaderRead(reader, {
             chunk: function (chunk) {
-              currentWrite = transformPromise(writableStreamDefaultWriterWrite(writer, chunk), undefined, noop);
-              resolveRead(false);
+              // Never run the sink's write synchronously from the source's
+              // enqueue() (whatwg/streams#1243).
+              queueMicrotask(function () {
+                currentWrite = transformPromise(writableStreamDefaultWriterWrite(writer, chunk), undefined, noop);
+                resolveRead(false);
+              });
             },
             close: function () { resolveRead(true); },
             error: rejectRead
@@ -2603,12 +2610,13 @@
   webidl(TextEncoderStream, 'TextEncoderStream', { constructor: 0 });
 
   // BufferSource (shared allowed) → a Uint8Array over the same bytes.
-  function bufferSourceBytes(v) {
+  function bufferSourceBytes(v, allowShared) {
     if (isView(v)) {
       var info = viewInfo(v);
+      if (!allowShared && isSharedBuffer(info.buffer)) throw new $TypeError('The chunk is backed by a SharedArrayBuffer');
       return new $Uint8Array(info.buffer, info.byteOffset, info.byteLength);
     }
-    if (isArrayBuffer(v) || isSharedBuffer(v)) return new $Uint8Array(v);
+    if (isArrayBuffer(v) || (allowShared && isSharedBuffer(v))) return new $Uint8Array(v);
     throw new $TypeError('The chunk is not an ArrayBuffer or ArrayBufferView');
   }
   // How many leading bytes of `b` (UTF-8 or UTF-16) form complete units; the
@@ -2657,8 +2665,13 @@
         var bytes = concatBytes(pending, chunk.slice());
         pending = null;
         if (!bomSeen) {
-          var bomLen = encoding === 'utf-8' ? 3 : 2;
-          if (bytes.length < bomLen) { pending = bytes; return ''; }
+          // Hold back only what may still turn out to be a BOM.
+          var bom = encoding === 'utf-8' ? [0xef, 0xbb, 0xbf] : encoding === 'utf-16le' ? [0xff, 0xfe] : [0xfe, 0xff];
+          if (bytes.length < bom.length) {
+            var prefix = true;
+            for (var i = 0; i < bytes.length; i++) if (bytes[i] !== bom[i]) prefix = false;
+            if (prefix) { pending = bytes; return ''; }
+          }
         }
         var cut = completePrefix(bytes, encoding);
         if (cut < bytes.length) pending = bytes.slice(cut);
@@ -2681,7 +2694,7 @@
       var decoder = makeStreamingDecoder(encoding, fatal, ignoreBOM);
       var st = { kind: 'TextDecoderStream', encoding: encoding, fatal: fatal, ignoreBOM: ignoreBOM };
       st.transform = setUpTransformStream(function (c, chunk) {
-        var s = decoder.push(bufferSourceBytes(chunk));
+        var s = decoder.push(bufferSourceBytes(chunk, true));
         if (s.length) transformStreamDefaultControllerEnqueue(c, s);
       }, function (c) {
         var s = decoder.finish();
@@ -2700,7 +2713,7 @@
   // =========================================================================
   // Compression streams (WHATWG Compression)
   // =========================================================================
-  var FORMATS = ['deflate', 'deflate-raw', 'gzip'];
+  var FORMATS = ['brotli', 'deflate', 'deflate-raw', 'gzip'];
   function compressionClass(name, decompress) {
     var cls = class {
       constructor(format) {
@@ -2712,8 +2725,12 @@
         var handle = codec.create(format, decompress);
         var st = { kind: name };
         st.transform = setUpTransformStream(function (c, chunk) {
-          var out = codec.push(handle, bufferSourceBytes(chunk));
+          var out = codec.push(handle, bufferSourceBytes(chunk, false));
           if (out.length) transformStreamDefaultControllerEnqueue(c, out);
+          // Input past the end of the compressed data errors the stream, but
+          // only after what decompressed before it was enqueued.
+          var err = codec.takeError(handle);
+          if (err !== null) throw new $TypeError(err);
         }, function (c) {
           var out = codec.finish(handle);
           if (out.length) transformStreamDefaultControllerEnqueue(c, out);

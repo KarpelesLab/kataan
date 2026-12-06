@@ -62,7 +62,8 @@ host = ["std"]
 # WHATWG `fetch` (+ `Headers`/`Request`/`Response`, ROADMAP.md §4.4) over the
 # pure-Rust `rsurl` HTTP(S) client on its `purecrypto` TLS backend.
 fetch = ["host", "dep:rsurl", "dep:compcol"]
-# `CompressionStream` / `DecompressionStream` (gzip / deflate / deflate-raw)
+# `CompressionStream` / `DecompressionStream` (gzip / deflate / deflate-raw /
+# brotli)
 # over the pure-Rust `compcol` codecs (already in the tree through `rsurl`).
 compression = ["host", "dep:compcol"]
 # `crypto.getRandomValues` / `randomUUID` / WebCrypto `crypto.subtle` over the
@@ -154,3 +155,9 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+[dev-dependencies]
+# The WPT compression tests check `CompressionStream` output with a
+# synchronous inflater (upstream uses pako); `tests/host_streams.rs` provides
+# one over the same pure-Rust codecs (no new crate: `rsurl` already uses it).
+compcol = { version = "0.7.6", default-features = false, features = ["std", "gzip", "zlib", "deflate"] }
