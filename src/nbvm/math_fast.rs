@@ -10,6 +10,7 @@
 //! instead of a round trip through the host.
 
 use super::{Realm, Reg};
+use crate::common::fmath;
 use crate::heap::Handle;
 use crate::nanbox::NanBox;
 use crate::nbexec::{
@@ -115,7 +116,7 @@ pub(super) fn compute(realm: &Realm, id: u16, args: &[Reg], regs: &[NanBox]) -> 
     let given = &nums[..args.len()];
     let arg = |i: usize| given.get(i).copied().unwrap_or(f64::NAN);
     let r = match id {
-        N_MATH_SQRT => arg(0).sqrt(),
+        N_MATH_SQRT => fmath::sqrt(arg(0)),
         N_MATH_ABS => arg(0).abs(),
         N_MATH_FLOOR => arg(0).floor(),
         N_MATH_CEIL => arg(0).ceil(),
@@ -165,14 +166,14 @@ pub(super) fn compute(realm: &Realm, id: u16, args: &[Reg], regs: &[NanBox]) -> 
         }
         N_MATH_POW => return Some(realm.pow(NanBox::number(arg(0)), NanBox::number(arg(1)))),
         N_MATH_HYPOT => crate::nbexec::hypot_of(given),
-        N_MATH_CBRT => arg(0).cbrt(),
-        N_MATH_EXP => arg(0).exp(),
-        N_MATH_LOG => arg(0).ln(),
-        N_MATH_SIN => arg(0).sin(),
-        N_MATH_COS => arg(0).cos(),
-        N_MATH_TAN => arg(0).tan(),
-        N_MATH_ATAN => arg(0).atan(),
-        N_MATH_ATAN2 => arg(0).atan2(arg(1)),
+        N_MATH_CBRT => fmath::cbrt(arg(0)),
+        N_MATH_EXP => fmath::exp(arg(0)),
+        N_MATH_LOG => fmath::ln(arg(0)),
+        N_MATH_SIN => fmath::sin(arg(0)),
+        N_MATH_COS => fmath::cos(arg(0)),
+        N_MATH_TAN => fmath::tan(arg(0)),
+        N_MATH_ATAN => fmath::atan(arg(0)),
+        N_MATH_ATAN2 => fmath::atan2(arg(0), arg(1)),
         N_MATH_IMUL => f64::from(
             realm
                 .to_int32(NanBox::number(arg(0)))

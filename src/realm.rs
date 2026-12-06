@@ -11226,24 +11226,14 @@ impl Realm {
         NanBox::number(self.to_number(a) % self.to_number(b))
     }
 
-    /// `a ** b` (exponentiation). Needs `std` for the float `powf` intrinsic
-    /// (the alloc-only core omits it, like the rest of the engine's float math).
-    #[cfg(feature = "std")]
+    /// `a ** b` (exponentiation): ECMAScript `Number::exponentiate`, computed
+    /// by the engine's own platform-independent [`crate::common::fmath::pow`].
     #[must_use]
     pub fn pow(&self, a: NanBox, b: NanBox) -> NanBox {
-        let base = self.to_number(a);
-        let exp = self.to_number(b);
-        // ECMAScript `Number::exponentiate` differs from IEEE `powf`: a NaN exponent is
-        // always NaN (so `1 ** NaN` is NaN, not 1), and `(±1) ** ±Infinity` is NaN —
-        // but `x ** ±0` is 1 for every `x` (including NaN).
-        let r = if exp == 0.0 {
-            1.0
-        } else if exp.is_nan() || base.is_nan() || (base.abs() == 1.0 && exp.is_infinite()) {
-            f64::NAN
-        } else {
-            base.powf(exp)
-        };
-        NanBox::number(r)
+        NanBox::number(crate::common::fmath::pow(
+            self.to_number(a),
+            self.to_number(b),
+        ))
     }
 
     /// Unary `-a` (numeric negation).

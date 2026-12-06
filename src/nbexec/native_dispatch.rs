@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::fmath;
 
 /// Whether the built-in `id` runs as an **audited** host segment (see
 /// `crate::realm::host_roots`): the coercions, getters, setters, proxy traps
@@ -3259,16 +3260,12 @@ impl Interp {
                     NanBox::number(crate::common::js_round(n))
                 }
             }
-            #[cfg(feature = "std")]
-            N_MATH_SQRT => NanBox::number(self.realm.to_number(arg(0)).sqrt()),
+            N_MATH_SQRT => NanBox::number(fmath::sqrt(self.realm.to_number(arg(0)))),
             #[cfg(not(feature = "std"))]
-            N_MATH_FLOOR | N_MATH_CEIL | N_MATH_ROUND | N_MATH_SQRT => {
+            N_MATH_FLOOR | N_MATH_CEIL | N_MATH_ROUND => {
                 return Err(ExecError::Unsupported("Math float ops need std"));
             }
-            #[cfg(feature = "std")]
             N_MATH_POW => self.realm.pow(arg(0), arg(1)),
-            #[cfg(not(feature = "std"))]
-            N_MATH_POW => return Err(ExecError::Unsupported("Math.pow needs std")),
             N_MATH_SIGN => {
                 let n = self.realm.to_number(arg(0));
                 NanBox::number(if n.is_nan() {
@@ -3285,7 +3282,6 @@ impl Interp {
             N_MATH_TRUNC => NanBox::number(self.realm.to_number(arg(0)).trunc()),
             #[cfg(not(feature = "std"))]
             N_MATH_TRUNC => return Err(ExecError::Unsupported("Math.trunc needs std")),
-            #[cfg(feature = "std")]
             N_MATH_HYPOT => {
                 // If any argument is ±Infinity the result is +Infinity, even when
                 // another argument is NaN (NaN only wins if no argument is infinite).
@@ -3297,16 +3293,11 @@ impl Interp {
                 }
                 NanBox::number(hypot_of(&nums))
             }
-            #[cfg(feature = "std")]
-            N_MATH_CBRT => NanBox::number(self.realm.to_number(arg(0)).cbrt()),
-            #[cfg(feature = "std")]
-            N_MATH_LOG2 => NanBox::number(self.realm.to_number(arg(0)).log2()),
-            #[cfg(feature = "std")]
-            N_MATH_LOG10 => NanBox::number(self.realm.to_number(arg(0)).log10()),
-            #[cfg(feature = "std")]
-            N_MATH_EXP => NanBox::number(self.realm.to_number(arg(0)).exp()),
-            #[cfg(feature = "std")]
-            N_MATH_LOG => NanBox::number(self.realm.to_number(arg(0)).ln()),
+            N_MATH_CBRT => NanBox::number(fmath::cbrt(self.realm.to_number(arg(0)))),
+            N_MATH_LOG2 => NanBox::number(fmath::log2(self.realm.to_number(arg(0)))),
+            N_MATH_LOG10 => NanBox::number(fmath::log10(self.realm.to_number(arg(0)))),
+            N_MATH_EXP => NanBox::number(fmath::exp(self.realm.to_number(arg(0)))),
+            N_MATH_LOG => NanBox::number(fmath::ln(self.realm.to_number(arg(0)))),
             // `Math.random()` ∈ [0, 1) — Vigna's xorshift128+ (period 2^128-1),
             // the generator family used by V8/SpiderMonkey: a strict upgrade over
             // xorshift64 in period and statistical quality. The output is the sum
@@ -3320,46 +3311,28 @@ impl Interp {
                 self.rng_state[1] = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 5);
                 NanBox::number((result >> 11) as f64 / (1u64 << 53) as f64)
             }
-            // Trig / hyperbolic / inverse — single-argument f64 functions.
-            #[cfg(feature = "std")]
+            // Trig / hyperbolic / inverse — the engine's own platform-independent
+            // implementations (`common::fmath`), in every build.
             N_MATH_SIN..=N_MATH_LOG1P => {
                 let n = self.realm.to_number(arg(0));
                 let r = match id {
-                    N_MATH_SIN => n.sin(),
-                    N_MATH_COS => n.cos(),
-                    N_MATH_TAN => n.tan(),
-                    N_MATH_ASIN => n.asin(),
-                    N_MATH_ACOS => n.acos(),
-                    N_MATH_ATAN => n.atan(),
-                    N_MATH_ATAN2 => n.atan2(self.realm.to_number(arg(1))),
-                    N_MATH_SINH => n.sinh(),
-                    N_MATH_COSH => n.cosh(),
-                    N_MATH_TANH => n.tanh(),
-                    N_MATH_ASINH => n.asinh(),
-                    N_MATH_ACOSH => n.acosh(),
-                    // Rust's `f64::atanh` is `0.5 · ln_1p(2x / (1 − x))`, which loses
-                    // ~400 ulp as `x → −1`: the quotient lands just above −1, where
-                    // `ln_1p`'s argument has no precision left. fdlibm's form folds
-                    // the sign out first, so the quotient becomes a *large positive*
-                    // number and `1 − |x|` is exact (Sterbenz).
-                    N_MATH_ATANH => {
-                        let a = n.abs();
-                        let t = if a < 0.5 {
-                            let d = a + a;
-                            0.5 * (d + d * a / (1.0 - a)).ln_1p()
-                        } else {
-                            0.5 * ((a + a) / (1.0 - a)).ln_1p()
-                        };
-                        if n.is_sign_negative() { -t } else { t }
-                    }
-                    N_MATH_EXPM1 => n.exp_m1(),
-                    _ => n.ln_1p(), // N_MATH_LOG1P
+                    N_MATH_SIN => fmath::sin(n),
+                    N_MATH_COS => fmath::cos(n),
+                    N_MATH_TAN => fmath::tan(n),
+                    N_MATH_ASIN => fmath::asin(n),
+                    N_MATH_ACOS => fmath::acos(n),
+                    N_MATH_ATAN => fmath::atan(n),
+                    N_MATH_ATAN2 => fmath::atan2(n, self.realm.to_number(arg(1))),
+                    N_MATH_SINH => fmath::sinh(n),
+                    N_MATH_COSH => fmath::cosh(n),
+                    N_MATH_TANH => fmath::tanh(n),
+                    N_MATH_ASINH => fmath::asinh(n),
+                    N_MATH_ACOSH => fmath::acosh(n),
+                    N_MATH_ATANH => fmath::atanh(n),
+                    N_MATH_EXPM1 => fmath::expm1(n),
+                    _ => fmath::log1p(n), // N_MATH_LOG1P
                 };
                 NanBox::number(r)
-            }
-            #[cfg(not(feature = "std"))]
-            N_MATH_SIN..=N_MATH_LOG1P => {
-                return Err(ExecError::Unsupported("Math fns need std"));
             }
             // `Math.fround(x)` — round to the nearest single-precision float.
             N_MATH_FROUND => NanBox::number(self.realm.to_number(arg(0)) as f32 as f64),
@@ -3383,10 +3356,6 @@ impl Interp {
                 let a = self.realm.to_int32(arg(0));
                 let b = self.realm.to_int32(arg(1));
                 NanBox::number(a.wrapping_mul(b) as f64)
-            }
-            #[cfg(not(feature = "std"))]
-            N_MATH_HYPOT | N_MATH_CBRT | N_MATH_LOG2 | N_MATH_LOG10 | N_MATH_EXP | N_MATH_LOG => {
-                return Err(ExecError::Unsupported("Math fns need std"));
             }
             // `Math.sumPrecise(items)` (ES2025) — correctly-rounded exact sum of a
             // sequence of Numbers. The argument must be iterable; each element must

@@ -15407,9 +15407,12 @@ fn call_native(ctx: &mut Ctx, native: u16, args: &[NanBox]) -> NanBox {
                 NB_MATH_FLOOR => a.floor(),
                 NB_MATH_CEIL => a.ceil(),
                 NB_MATH_ROUND => crate::common::js_round(a),
-                NB_MATH_SQRT => a.sqrt(),
+                NB_MATH_SQRT => crate::common::fmath::sqrt(a),
                 NB_MATH_TRUNC => a.trunc(),
-                _ => a.powf(args.get(1).and_then(|v| v.as_number()).unwrap_or(f64::NAN)),
+                _ => crate::common::fmath::pow(
+                    a,
+                    args.get(1).and_then(|v| v.as_number()).unwrap_or(f64::NAN),
+                ),
             };
             NanBox::number(val)
         }

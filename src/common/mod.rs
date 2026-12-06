@@ -2,6 +2,7 @@
 //! positions ([`Span`]) and, as the engine grows, the string interner, the
 //! diagnostic types, and the bump arena.
 
+pub mod fmath;
 mod span;
 
 pub use span::Span;
