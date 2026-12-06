@@ -582,6 +582,7 @@ fn interfaces_have_real_prototypes_and_tags() {
              C.prototype.constructor === C,
              Object.prototype.toString.call(o),
              Object.getOwnPropertyNames(o).length,
+             // (`Module.prototype` inherits `%AbstractModuleSource.prototype%`.)
              Object.getPrototypeOf(C.prototype) === Object.prototype,
              C.length,
            ].join(' '));
@@ -597,7 +598,7 @@ fn interfaces_have_real_prototypes_and_tags() {
     assert_eq!(
         run(&[m], src),
         "[object WebAssembly]|compile/compileStreaming/instantiate/instantiateStreaming/validate|\
-         true true true [object WebAssembly.Module] 0 true 1|\
+         true true true [object WebAssembly.Module] 0 false 1|\
          true true true [object WebAssembly.Instance] 0 true 1|\
          true true true [object WebAssembly.Memory] 0 true 1|\
          true true true [object WebAssembly.Table] 0 true 1|\
