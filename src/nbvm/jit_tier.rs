@@ -2699,6 +2699,58 @@ pub(crate) fn caller_site_of(caller: u32, callee: u32) -> Option<usize> {
 }
 
 /// Every registered body still alive.
+/// The functions of the activations compiled code entered natively outside
+/// the innermost one of function `inner`, innermost first, up to (not
+/// including) one of `outer` or the last — read from the register stack's
+/// native-call headers, each naming its callee (see [`JitStack::frames`]).
+/// A stack capture takes from it the activations between an op site's and
+/// the innermost record's (it checks that each called the one inside it).
+/// `None` when no header names `inner`.
+pub(crate) fn native_chain(
+    realm: &crate::realm::Realm,
+    inner: u32,
+    outer: u32,
+) -> Option<alloc::vec::Vec<u32>> {
+    let p = STACK_PTR.with(core::cell::Cell::get);
+    if p.is_null() {
+        return None;
+    }
+    let func = |bits: u64| {
+        NanBox::from_bits(bits)
+            .as_handle()
+            .and_then(|h| realm.vm_function(Handle::from_raw(h)))
+            .map(|(id, _)| id)
+    };
+    let mut mids = alloc::vec::Vec::new();
+    let mut seen = false;
+    // SAFETY: `p` is this thread's live register stack; a capture runs while
+    // the compiled activations whose headers it holds are suspended in a
+    // call, so every header on the list (`frames`, then each one's first
+    // word) is initialized and unchanged while this reads it.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut h = (*p).frames;
+        for _ in 0..1024 {
+            if h.is_null() {
+                break;
+            }
+            let f = func(h.add(1).read());
+            if !seen {
+                seen = f == Some(inner);
+            } else if f == Some(outer) {
+                break;
+            } else {
+                match f {
+                    Some(f) => mids.push(f),
+                    None => break,
+                }
+            }
+            h = h.read() as *mut u64;
+        }
+    }
+    seen.then_some(mids)
+}
+
 /// Notes the property site whose inline cache is at `cache` as where the
 /// innermost activation is (`Realm::vm_site`): its address tagged `0b11`
 /// (an op's is tagged `0b1`; both are aligned), which a stack capture maps

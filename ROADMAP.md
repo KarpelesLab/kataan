@@ -2612,9 +2612,12 @@ line-for-line against Node 22, interpreted / default / eager).
 - *Compiled call chains*: a compiled property site's get / set helper notes
   its inline cache (site word tagged `0b11`), so a getter / setter it runs
   — and a caller compiled code entered natively — keep their positions;
-  the aarch64 baseline body's own site tables now answer `call_pcs_to` /
-  `cache_site_pc` (macOS arm64 lost those frames). Bench instruction counts
-  unchanged.
+  a run of activations compiled code entered natively with no record of
+  their own (a chain several levels deep, where no op is handed back) is
+  read off the register stack's native-call headers at capture, each
+  checked to call the one inside it; the aarch64 baseline body's own site
+  tables now answer `call_pcs_to` / `cache_site_pc` (macOS arm64 lost
+  those frames). Bench instruction counts unchanged.
 - *Uncaught errors*: a plain script's (the CLI fast path) print Node's
   report too; the caret goes under the throw (`Realm::vm_throw_at`, a
   rethrow's included; a module's, as Node, under the error's first frame);

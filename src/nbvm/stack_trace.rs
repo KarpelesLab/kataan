@@ -105,6 +105,21 @@ fn hidden_caller_pc(caller: u32, callee: u32) -> Option<u32> {
     }
 }
 
+/// The functions of the compiled activations natively entered between one
+/// of `inner` and the nearest one of `outer` (see
+/// `jit_tier::native_chain`).
+fn native_chain(realm: &Realm, inner: u32, outer: u32) -> Option<Vec<u32>> {
+    #[cfg(all(feature = "jit", jit_native))]
+    {
+        super::jit_tier::native_chain(realm, inner, outer)
+    }
+    #[cfg(not(all(feature = "jit", jit_native)))]
+    {
+        let _ = (realm, inner, outer);
+        None
+    }
+}
+
 /// The raw-array values of frame `func` at `pc` (`None`: unknown).
 fn frame_vals(
     func: u32,
@@ -450,7 +465,45 @@ pub fn capture(
             pc = if ours {
                 u32::try_from(own_pc).ok()
             } else {
-                hidden_caller_pc(f.func, own)
+                // (Compiled activations that natively entered one another
+                // between the op's and the record's, from the register
+                // stack's call headers: each the caller, at its one call
+                // site, of the one inside it, and the record's function
+                // the caller of the outermost — else none is shown.)
+                let mut mids: Vec<(u32, Option<u32>)> = Vec::new();
+                let mut inner = own;
+                for mid in native_chain(realm, own, f.func).unwrap_or_default() {
+                    if hidden_caller_pc(f.func, inner).is_some() {
+                        break;
+                    }
+                    let Some(at) = hidden_caller_pc(mid, inner) else {
+                        break;
+                    };
+                    mids.push((mid, Some(at)));
+                    inner = mid;
+                }
+                let own_at = hidden_caller_pc(f.func, inner);
+                if own_at.is_none() {
+                    mids.clear();
+                    inner = own;
+                }
+                for (mid, at) in mids {
+                    if vals.len() >= limit * SLOTS {
+                        break;
+                    }
+                    vals.extend_from_slice(&frame_vals(
+                        mid,
+                        at,
+                        0,
+                        NanBox::undefined(),
+                        NanBox::undefined(),
+                    ));
+                }
+                if own_at.is_some() {
+                    own_at
+                } else {
+                    hidden_caller_pc(f.func, inner)
+                }
             };
             if vals.len() >= limit * SLOTS {
                 break;
