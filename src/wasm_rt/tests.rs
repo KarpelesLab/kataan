@@ -1364,3 +1364,81 @@ fn custom_low_call_depth_traps_early() {
     let err = module.call(f, &[]).expect_err("must trap on depth");
     assert_eq!(err.0, "call stack exhausted");
 }
+
+/// JS Promise Integration at the store level: a host function suspends the
+/// activation (twice, once through a tail call), each resume continues it
+/// with the host call's results — or raises an exception at the call.
+#[test]
+fn suspend_and_resume_an_activation() {
+    use crate::wasm_spec::wat_to_binary;
+    let wat = r#"(module
+        (import "m" "wait" (func $wait (param i32) (result i32)))
+        (tag $e (export "e") (param i32))
+        (func (export "f") (param i32) (result i32)
+            (i32.add (call $wait (local.get 0)) (call $tail (i32.const 5))))
+        (func $tail (param i32) (result i32) (return_call $wait (local.get 0)))
+        (func (export "g") (result i32)
+            (block $h (result i32)
+                (try_table (catch $e $h) (drop (call $wait (i32.const 0))))
+                (i32.const -1))))"#;
+    let bin = wat_to_binary(wat).expect("WAT");
+    let m = alloc::rc::Rc::new(Module::decode(&bin).expect("decode"));
+    let mut store: Store<alloc::rc::Rc<Module>> = Store::new(crate::limits::WasmLimits::default());
+    let wait = store.alloc_host_func(
+        FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+        },
+        0,
+    );
+    let mut seen = Vec::new();
+    let mut host = |_: usize, a: &[Val], _: &mut Store<alloc::rc::Rc<Module>>| {
+        seen.push(a[0]);
+        Err(WasmRtError(SUSPEND))
+    };
+    let inst = store
+        .instantiate_reentrant(m, &[Extern::Func(wait)], &mut host)
+        .expect("instantiate");
+    let Some(Extern::Func(f)) = store.export(inst, "f") else {
+        panic!("export f")
+    };
+    let Run::Suspended(s) = store
+        .invoke_suspendable(f, &[Val::I32(7)], &mut host)
+        .unwrap()
+    else {
+        panic!("not suspended")
+    };
+    assert_eq!(s.host_results(), &[ValType::I32]);
+    let Run::Suspended(s) = store.resume(s, Ok(vec![Val::I32(30)]), &mut host).unwrap() else {
+        panic!("not suspended at the tail call")
+    };
+    let Run::Done(r) = store.resume(s, Ok(vec![Val::I32(12)]), &mut host).unwrap() else {
+        panic!("not done")
+    };
+    assert_eq!(r, vec![Val::I32(42)]);
+    // An exception raised at the suspended call is caught by the handler
+    // around it.
+    let Some(Extern::Tag(tag)) = store.export(inst, "e") else {
+        panic!("export e")
+    };
+    let exn = store.alloc_exception(tag, &[Val::I32(9)]).expect("exn");
+    let Some(Extern::Func(g)) = store.export(inst, "g") else {
+        panic!("export g")
+    };
+    let Run::Suspended(s) = store.invoke_suspendable(g, &[], &mut host).unwrap() else {
+        panic!("not suspended")
+    };
+    let Run::Done(r) = store.resume(s, Err(exn), &mut host).unwrap() else {
+        panic!("not done")
+    };
+    assert_eq!(r, vec![Val::I32(9)]);
+    // A plain invocation cannot suspend.
+    let e = store
+        .invoke_reentrant(f, &[Val::I32(1)], &mut host)
+        .unwrap_err();
+    assert_eq!(e.0, "cannot suspend this activation");
+    assert_eq!(
+        seen,
+        vec![Val::I32(7), Val::I32(5), Val::I32(0), Val::I32(1)]
+    );
+}

@@ -12,6 +12,7 @@ use super::{
     ConstExpr, ConstOp, DataMode, ElemMode, ExternKind, FuncType, GlobalType, ImportDesc,
     ImportHost, MemType, Module, NULL_REF, Op, PAGE_SIZE, TableType, Val, ValType, WasmRtError,
 };
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -402,6 +403,13 @@ pub(crate) fn atomic_size(sub: u8) -> usize {
     }
 }
 
+/// The error a host function returns to **suspend** the activation that
+/// called it (JS Promise Integration): an activation started with
+/// [`Store::invoke_suspendable`] then returns [`Run::Suspended`], to be
+/// continued later with [`Store::resume`] and the host call's outcome. Any
+/// other activation cannot suspend: there it is a trap.
+pub const SUSPEND: &str = "suspend";
+
 /// The error message of an execution that ended with an uncaught wasm
 /// exception; the exception itself is the store's
 /// [`take_exception`](Store::take_exception). A host function raises one
@@ -519,6 +527,39 @@ struct Frame {
     fp: u32,
 }
 
+/// How a suspendable activation ([`Store::invoke_suspendable`],
+/// [`Store::resume`]) ended this time.
+pub enum Run {
+    /// It returned these results.
+    Done(Vec<Val>),
+    /// A host function suspended it ([`SUSPEND`]).
+    Suspended(Box<Suspended>),
+}
+
+/// A suspended activation (JS Promise Integration): every wasm frame from
+/// the entry function down to the host call that suspended it, as indices
+/// and stack slots — nothing borrowed, so it waits outside the store while
+/// other code runs, and [`Store::resume`] continues it with the host call's
+/// outcome.
+pub struct Suspended {
+    st: ExecState,
+    stack: Vec<u64>,
+    /// The entry function's result types.
+    results: Vec<ValType>,
+    /// The suspended host call's result types.
+    host_results: Vec<ValType>,
+    /// Whether that host call was a tail call.
+    tail: bool,
+}
+
+impl Suspended {
+    /// The result types the suspended host call owes.
+    #[must_use]
+    pub fn host_results(&self) -> &[ValType] {
+        &self.host_results
+    }
+}
+
 /// One activation of the interpreter (an `invoke`): the frame stack plus the
 /// current frame's position, kept as indices so it survives a host call that
 /// changes the store.
@@ -535,6 +576,9 @@ struct ExecState {
     /// Atomic accesses to shared memories since the last
     /// [`HOST_ATOMIC_YIELD`].
     atomics: u32,
+    /// The host call a [`SUSPEND`] interrupted: its result types and
+    /// whether it was a tail call.
+    pending: Option<(Vec<ValType>, bool)>,
 }
 
 /// The address maps of one module instance.
@@ -643,6 +687,9 @@ pub struct Store<M: Deref<Target = Module>> {
     pub(crate) types: super::types::TypeRegistry,
     /// GC objects (structs and arrays).
     pub(crate) gc_objs: Vec<GcObj>,
+    /// The state of the activation a [`SUSPEND`] just stopped, on its way
+    /// out to [`Store::invoke_suspendable`].
+    suspended_state: Option<ExecState>,
 }
 
 fn trap<T>(m: &'static str) -> Result<T, WasmRtError> {
@@ -759,6 +806,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             mem_allocated: 0,
             types: super::types::TypeRegistry::default(),
             gc_objs: Vec::new(),
+            suspended_state: None,
         }
     }
 
@@ -1768,12 +1816,115 @@ impl<M: Deref<Target = Module>> Store<M> {
         args: &[Val],
         host: StoreHost<M>,
     ) -> Result<Vec<Val>, WasmRtError> {
+        let (results, mut stack) = self.entry_stack(addr, args)?;
+        match self.execute(addr, &mut stack, host) {
+            Ok(()) => {}
+            // (Only a suspendable activation may suspend.)
+            Err(e) if e.0 == SUSPEND => {
+                self.suspended_state = None;
+                return trap("cannot suspend this activation");
+            }
+            Err(e) => return Err(e),
+        }
+        Self::results_of(&results, &stack)
+    }
+
+    /// [`invoke_reentrant`](Self::invoke_reentrant) for an activation that
+    /// may suspend (JS Promise Integration): when a host function returns
+    /// [`SUSPEND`], the activation stops there and comes back as
+    /// [`Run::Suspended`], for [`resume`](Self::resume).
+    ///
+    /// # Errors
+    /// A type mismatch, or a trap.
+    pub fn invoke_suspendable(
+        &mut self,
+        addr: u32,
+        args: &[Val],
+        host: StoreHost<M>,
+    ) -> Result<Run, WasmRtError> {
+        let (results, mut stack) = self.entry_stack(addr, args)?;
+        match self.execute(addr, &mut stack, host) {
+            Ok(()) => Ok(Run::Done(Self::results_of(&results, &stack)?)),
+            Err(e) if e.0 == SUSPEND => match self.suspended_state.take() {
+                Some(st) => Ok(Run::Suspended(Box::new(Self::package(st, stack, results)))),
+                None => trap("cannot suspend this activation"),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Continues a suspended activation with the outcome of the host call
+    /// that suspended it: its results (type-checked against
+    /// [`Suspended::host_results`]), or an exception (a store exception
+    /// address) raised at the call. It may suspend again.
+    ///
+    /// # Errors
+    /// A result type mismatch, or a trap.
+    pub fn resume(
+        &mut self,
+        s: Box<Suspended>,
+        outcome: Result<Vec<Val>, u32>,
+        host: StoreHost<M>,
+    ) -> Result<Run, WasmRtError> {
+        let Suspended {
+            mut st,
+            mut stack,
+            results,
+            host_results,
+            tail,
+        } = *s;
+        let thrown = match outcome {
+            Ok(vals) => {
+                if vals.len() != host_results.len()
+                    || vals.iter().zip(&host_results).any(|(v, t)| !v.fits(*t))
+                {
+                    return trap("host function returned the wrong result types");
+                }
+                for v in &vals {
+                    v.push_slots(&mut stack);
+                }
+                None
+            }
+            Err(exn) => Some(exn),
+        };
+        let r = match self.after_host_call(&mut st, tail, thrown) {
+            Ok(true) => self.drive(&mut st, &mut stack, host),
+            Ok(false) => Ok(()),
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(()) => Ok(Run::Done(Self::results_of(&results, &stack)?)),
+            Err(e) if e.0 == SUSPEND => {
+                Ok(Run::Suspended(Box::new(Self::package(st, stack, results))))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A suspended activation's parts, bundled.
+    fn package(st: ExecState, stack: Vec<u64>, results: Vec<ValType>) -> Suspended {
+        let (host_results, tail) = st.pending.clone().unwrap_or_default();
+        Suspended {
+            st,
+            stack,
+            results,
+            host_results,
+            tail,
+        }
+    }
+
+    /// Checks `args` against function `addr`'s type: its result types and
+    /// the initial operand stack.
+    fn entry_stack(
+        &self,
+        addr: u32,
+        args: &[Val],
+    ) -> Result<(Vec<ValType>, Vec<u64>), WasmRtError> {
         let ty = self
             .funcs
             .get(addr as usize)
             .ok_or(WasmRtError("no such function"))?
-            .ty()
-            .clone();
+            .ty();
         if args.len() != ty.params.len() {
             return trap("argument count mismatch");
         }
@@ -1784,18 +1935,24 @@ impl<M: Deref<Target = Module>> Store<M> {
         for a in args {
             a.push_slots(&mut stack);
         }
-        self.execute(addr, &mut stack, host)?;
-        let n: usize = ty.results.iter().map(|t| t.width()).sum();
+        Ok((ty.results.clone(), stack))
+    }
+
+    /// The results of types `results` on top of `stack`.
+    fn results_of(results: &[ValType], stack: &[u64]) -> Result<Vec<Val>, WasmRtError> {
+        let n: usize = results.iter().map(|t| t.width()).sum();
         if stack.len() < n {
             return trap("missing results");
         }
-        Ok(vals_from_slots(&ty.results, &stack[stack.len() - n..]))
+        Ok(vals_from_slots(results, &stack[stack.len() - n..]))
     }
 
     /// Runs function `entry` whose arguments are on top of `stack`, leaving
     /// its results there. The interpreter loop ([`run`](Self::run)) returns to
     /// this driver for every host call, so the host gets the whole store and
-    /// may re-enter it; the suspended activation is plain indices.
+    /// may re-enter it; the suspended activation is plain indices. On a
+    /// [`SUSPEND`] the activation's state is left in
+    /// `self.suspended_state` (for [`invoke_suspendable`](Self::invoke_suspendable)).
     fn execute(
         &mut self,
         entry: u32,
@@ -1829,9 +1986,54 @@ impl<M: Deref<Target = Module>> Store<M> {
             fuel: self.limits.fuel.unwrap_or(u64::MAX),
             throwing: None,
             atomics: 0,
+            pending: None,
         };
+        let r = self.drive(&mut st, stack, host);
+        if matches!(&r, Err(e) if e.0 == SUSPEND) {
+            self.suspended_state = Some(st);
+        }
+        r
+    }
+
+    /// After a host call returned (its results pushed) or threw `thrown`:
+    /// a tail call's frame is popped (its results are the caller's), and the
+    /// exception is set to be raised where control now is. `false` when the
+    /// activation is over (a tail call from the entry frame returned).
+    fn after_host_call(
+        &mut self,
+        st: &mut ExecState,
+        tail: bool,
+        thrown: Option<u32>,
+    ) -> Result<bool, WasmRtError> {
+        if tail {
+            match st.frames.pop() {
+                None if thrown.is_some() => {
+                    self.exception = thrown;
+                    return trap(EXCEPTION);
+                }
+                None => return Ok(false),
+                Some(f) => {
+                    st.inst = f.inst;
+                    st.code = f.code;
+                    st.pc = f.pc;
+                    st.fp = f.fp;
+                }
+            }
+        }
+        st.throwing = thrown;
+        Ok(true)
+    }
+
+    /// The driver loop of [`execute`](Self::execute): runs `st` to the end,
+    /// serving every host call, fault and atomic in between.
+    fn drive(
+        &mut self,
+        st: &mut ExecState,
+        stack: &mut Vec<u64>,
+        host: StoreHost<M>,
+    ) -> Result<(), WasmRtError> {
         loop {
-            let (addr, tail) = match self.run(&mut st, stack)? {
+            let (addr, tail) = match self.run(st, stack)? {
                 Suspend::Done => return Ok(()),
                 Suspend::Host(addr, tail) => (addr, tail),
                 Suspend::Fault => {
@@ -1861,25 +2063,16 @@ impl<M: Deref<Target = Module>> Store<M> {
             let thrown = match r {
                 Ok(()) => None,
                 Err(e) if e.0 == EXCEPTION && self.exception.is_some() => self.exception.take(),
+                Err(e) if e.0 == SUSPEND => {
+                    st.pending = Some((ty.results.clone(), tail));
+                    return Err(e);
+                }
                 Err(e) => return Err(e),
             };
             // A tail call to a host function: its results are this frame's.
-            if tail {
-                match st.frames.pop() {
-                    None if thrown.is_some() => {
-                        self.exception = thrown;
-                        return trap(EXCEPTION);
-                    }
-                    None => return Ok(()),
-                    Some(f) => {
-                        st.inst = f.inst;
-                        st.code = f.code;
-                        st.pc = f.pc;
-                        st.fp = f.fp;
-                    }
-                }
+            if !self.after_host_call(st, tail, thrown)? {
+                return Ok(());
             }
-            st.throwing = thrown;
         }
     }
 
@@ -1918,6 +2111,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             mem_allocated,
             types,
             gc_objs,
+            suspended_state: _,
         } = self;
         let limits = *limits;
         let metered = limits.fuel.is_some();

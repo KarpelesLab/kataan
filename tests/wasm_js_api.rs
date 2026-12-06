@@ -836,6 +836,51 @@ fn resizable_memory_buffer_follows_wasm_growth() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// JS Promise Integration
+// ---------------------------------------------------------------------------
+
+#[test]
+fn jspi_suspended_activations_keep_their_values_across_collections() {
+    // `hold` parks an externref and an i64 on the wasm stack across a
+    // suspension; while two activations are suspended at once, collections
+    // run and unrelated instances die. Each resumes with its own values,
+    // and the import's multi-value result (via an iterable) arrives intact.
+    let m = r#"(module
+        (import "m" "wait" (func $wait (param i32) (result i32 i64)))
+        (func (export "hold") (param externref i64 i32) (result externref i64 i32)
+            (local $a i32) (local $b i64)
+            (call $wait (local.get 2))
+            (local.set $b) (local.set $a)
+            (local.get 0)
+            (i64.add (local.get 1) (local.get $b))
+            (local.get $a)))"#;
+    let src = format!(
+        "const resolvers = [];
+         const wait = new WebAssembly.Suspending(n => new Promise(r => resolvers.push([n, r])));
+         const e = {}.exports;
+         const hold = WebAssembly.promising(e.hold);
+         const p1 = hold({{ tag: 'one' }}, 10n, 1);
+         const p2 = hold({{ tag: 'two' }}, 20n, 2);
+         function churn() {{
+           let keep = null;
+           for (let i = 0; i < 300000; i++) {{ keep = {{ i, a: [i] }}; }}
+           for (let i = 0; i < 200; i++) new WebAssembly.Instance(new WebAssembly.Module(M1));
+           return keep.i;
+         }}
+         churn(); churn();
+         const order = resolvers.map(([n]) => n).join('');
+         resolvers[1][1]([200, 2000n]);
+         resolvers[0][1]((function* () {{ yield 100; yield 1000n; }})());
+         Promise.all([p1, p2]).then(([a, b]) => {{
+           out = [order, a[0].tag, a[1], a[2], b[0].tag, b[1], b[2]].join();
+         }});",
+        inst(0, "{m: {wait}}")
+    );
+    let other = r#"(module (memory 1) (table 4 funcref) (global (mut i32) (i32.const 0)))"#;
+    assert_eq!(run_async(&[m, other], &src), "12,one,1010,100,two,2020,200");
+}
+
 #[test]
 fn memory_buffer_cannot_be_transferred() {
     let src = "const mem = new WebAssembly.Memory({initial: 1});

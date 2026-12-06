@@ -109,6 +109,13 @@ impl WasmCompileOpts {
     }
 }
 
+/// Hidden slot of a `WebAssembly.Suspending`: the function it wraps.
+const WASM_SUSPENDING_FN: &str = "\u{0}wsuspfn";
+/// Hidden slots of a JSPI resume reaction's state: the suspended
+/// activation's id and the promise its promising call returned.
+const WASM_JSPI_CONT: &str = "\u{0}wjspicont";
+const WASM_JSPI_PROMISE: &str = "\u{0}wjspipromise";
+
 /// Hidden slot of a GC object's JS object: its store address.
 const WASM_OBJ_ADDR: &str = "\u{0}gcobjaddr";
 /// Hidden slot of a `WebAssembly.Exception`: its store address.
@@ -172,6 +179,18 @@ pub(crate) struct WasmState {
     /// The proxy handler shared by every GC object's JS object (made on
     /// first use; always a GC root).
     gc_handler: Option<Handle>,
+    /// JS Promise Integration: the suspended activations, by id (`None`
+    /// when the id is free), and the free ids.
+    conts: Vec<Option<alloc::boxed::Box<crate::wasm_rt::Suspended>>>,
+    cont_free: Vec<u32>,
+    /// For each wasm call in flight, innermost last: whether it is a
+    /// promising call's activation (the only kind a `Suspending` import may
+    /// suspend: any other — or JS frames in between — is a `SuspendError`).
+    jspi: Vec<bool>,
+    /// The next `wasm_run` is a promising call's activation.
+    promising_next: bool,
+    /// The promise a `Suspending` import just suspended its activation on.
+    suspend_on: Option<Handle>,
 }
 
 impl WasmState {
@@ -202,6 +221,11 @@ impl WasmState {
             depth: 0,
             marshaling: 0,
             gc_handler: None,
+            conts: Vec::new(),
+            cont_free: Vec::new(),
+            jspi: Vec::new(),
+            promising_next: false,
+            suspend_on: None,
         }
     }
 
@@ -236,9 +260,12 @@ impl WasmState {
         }
     }
 
-    /// Whether a wasm call is in flight (so the store is not idle).
+    /// Whether a wasm call is in flight (so the store is not idle) — or
+    /// suspended (JS Promise Integration): a suspended activation's stack
+    /// holds references the store's tracer cannot see, so nothing in the
+    /// store is collected while one waits.
     pub(crate) fn busy(&self) -> bool {
-        self.depth != 0 || self.marshaling != 0
+        self.depth != 0 || self.marshaling != 0 || self.conts.len() != self.cont_free.len()
     }
 
     /// Linear-memory bytes the store holds itself (memories JS can see keep
@@ -800,6 +827,8 @@ impl Interp {
         let mut store = core::mem::replace(&mut self.wasm.store, Store::new(limits));
         store.set_limits(limits);
         self.wasm.depth += 1;
+        let promising = core::mem::take(&mut self.wasm.promising_next);
+        self.wasm.jspi.push(promising);
         let mut thrown: Option<ExecError> = None;
         let result = {
             let me: &mut Self = self;
@@ -825,6 +854,11 @@ impl Interp {
                 let r = me.wasm_call_import(id, wargs);
                 core::mem::swap(store, &mut me.wasm.store);
                 match r {
+                    // A `Suspending` import suspends its activation on the
+                    // promise it made (JS Promise Integration).
+                    Ok(_) if me.wasm.suspend_on.is_some() => {
+                        Err(WasmRtError(crate::wasm_rt::SUSPEND))
+                    }
                     Ok(v) => Ok(v),
                     // A JS exception continues as a wasm exception (wasm
                     // may catch it; uncaught, it comes back out as itself).
@@ -840,6 +874,7 @@ impl Interp {
             };
             f(&mut store, &mut host)
         };
+        self.wasm.jspi.pop();
         self.wasm.depth -= 1;
         self.wasm_mem_return_all(&mut store);
         // Linear memory the call created or grew is memory pressure the
@@ -940,7 +975,37 @@ impl Interp {
             return Err(self.wasm_type_error(V128_JS));
         }
         let nbargs: Vec<NanBox> = wargs.iter().map(|v| self.wasm_to_js(*v)).collect();
+        // A `WebAssembly.Suspending` import: only the activation of a
+        // promising call, with no JS frames in between, may suspend; it
+        // calls the function and suspends on its result as a promise
+        // (`wasm_run`'s host sees `suspend_on`).
+        if let Some(f) = self.wasm_suspending_fn(func) {
+            if self.wasm.jspi.last() != Some(&true) {
+                let m = self.new_str("WebAssembly: cannot suspend without a promising call");
+                return Err(ExecError::Throw(
+                    self.make_error(N_WASM_SUSPEND_ERROR, Some(m)),
+                ));
+            }
+            let r = self.call(f, &nbargs)?;
+            let p = self.promise_resolve(r);
+            self.wasm.suspend_on = Some(p);
+            return Ok(Vec::new());
+        }
         let r = self.call(func, &nbargs)?;
+        self.wasm_import_results(r, &ty.results)
+    }
+
+    /// An import's JS result converted to its wasm result types (an
+    /// iterable for several results, iterated fully first).
+    fn wasm_import_results(
+        &mut self,
+        r: NanBox,
+        results: &[ValType],
+    ) -> Result<Vec<Val>, ExecError> {
+        let ty = FuncType {
+            params: Vec::new(),
+            results: results.to_vec(),
+        };
         match ty.results.len() {
             0 => Ok(Vec::new()),
             1 => Ok(alloc::vec![self.js_to_wasm(r, ty.results[0])?]),
@@ -998,14 +1063,223 @@ impl Interp {
         let results = self
             .wasm_run(|store, host| store.invoke_reentrant(addr, &val_args, host))?
             .map_err(|e| self.wasm_trap_to_js(&e))?;
-        Ok(match results.len() {
+        Ok(self.wasm_results_to_js(&results))
+    }
+
+    /// A function's results as one JS value: `undefined`, the value, or an
+    /// array of them.
+    fn wasm_results_to_js(&mut self, results: &[Val]) -> NanBox {
+        match results.len() {
             0 => NanBox::undefined(),
             1 => self.wasm_to_js(results[0]),
             _ => {
                 let vals: Vec<NanBox> = results.iter().map(|v| self.wasm_to_js(*v)).collect();
                 NanBox::handle(self.realm.new_array(vals).to_raw())
             }
-        })
+        }
+    }
+
+    // ----- JS Promise Integration -------------------------------------------
+
+    /// The function a `WebAssembly.Suspending` object wraps, if `v` is one.
+    fn wasm_suspending_fn(&self, v: NanBox) -> Option<NanBox> {
+        let h = Handle::from_raw(v.as_handle()?);
+        self.realm.get_property(h, WASM_SUSPENDING_FN)
+    }
+
+    /// `new WebAssembly.Suspending(f)`: marks callable `f` as an import that
+    /// suspends its wasm caller until the promise it returns settles.
+    fn wasm_construct_suspending(&mut self, f: NanBox) -> Result<NanBox, ExecError> {
+        if !f
+            .as_handle()
+            .is_some_and(|h| self.is_callable(Handle::from_raw(h)))
+        {
+            return Err(self.wasm_type_error("WebAssembly.Suspending: argument must be a function"));
+        }
+        let proto = self.wasm_interface_proto("Suspending");
+        let o = self.realm.new_object_with_proto(proto);
+        self.realm.set_hidden_property(o, WASM_SUSPENDING_FN, f);
+        Ok(NanBox::handle(o.to_raw()))
+    }
+
+    /// `WebAssembly.promising(f)`: a function that runs Exported Function
+    /// `f` as a suspendable activation and returns a promise of its result.
+    pub(crate) fn wasm_promising(&mut self, f: NanBox) -> Result<NanBox, ExecError> {
+        let Some(addr) = self.wasm_exported_func_addr(f) else {
+            return Err(self.wasm_type_error(
+                "WebAssembly.promising: argument must be a WebAssembly exported function",
+            ));
+        };
+        let data = self.realm.new_object();
+        self.realm
+            .set_hidden_property(data, WASM_FUNC_ADDR, NanBox::number(f64::from(addr)));
+        let w = self.realm.new_bound_native(N_WASM_PROMISING_CALL, data);
+        let arity = self
+            .wasm
+            .store
+            .func_type(addr)
+            .map_or(0, |t| t.params.len() as u32);
+        self.install_fn_name_length(w, "", arity);
+        Ok(NanBox::handle(w.to_raw()))
+    }
+
+    /// Calls a promising wrapper: the export runs at once, as an activation
+    /// that a `Suspending` import may suspend; the returned promise settles
+    /// with its result (or exception) once it finishes, however many
+    /// suspensions later.
+    pub(crate) fn wasm_promising_call(
+        &mut self,
+        data: Handle,
+        args: &[NanBox],
+    ) -> Result<NanBox, ExecError> {
+        let p = self.fresh_promise();
+        let r = self.wasm_marshal(|me| {
+            let addr = me
+                .wasm_obj_addr(data, WASM_FUNC_ADDR)
+                .ok_or_else(|| me.wasm_runtime_error("not a promising function"))?;
+            let ty = me
+                .wasm
+                .store
+                .func_type(addr)
+                .cloned()
+                .ok_or_else(|| me.wasm_runtime_error("no such function"))?;
+            if has_v128(&ty) {
+                return Err(me.wasm_type_error(V128_JS));
+            }
+            let mut val_args = Vec::with_capacity(ty.params.len());
+            for (i, t) in ty.params.iter().enumerate() {
+                let v = args.get(i).copied().unwrap_or(NanBox::undefined());
+                val_args.push(me.js_to_wasm(v, *t)?);
+            }
+            me.wasm.promising_next = true;
+            me.wasm_run(|store, host| store.invoke_suspendable(addr, &val_args, host))
+        });
+        self.wasm_jspi_step(p, r)?;
+        Ok(NanBox::handle(p.to_raw()))
+    }
+
+    /// Where a promising activation got to: finished (settle its promise
+    /// `p` with the result, the exception or the trap), or suspended (wait
+    /// for the promise it suspended on, then resume it).
+    fn wasm_jspi_step(
+        &mut self,
+        p: Handle,
+        r: Result<Result<crate::wasm_rt::Run, WasmRtError>, ExecError>,
+    ) -> Result<(), ExecError> {
+        let awaited = self.wasm.suspend_on.take();
+        let err = match r {
+            Ok(Ok(crate::wasm_rt::Run::Done(vals))) => {
+                let v = self.wasm_results_to_js(&vals);
+                self.settle(p, v, true);
+                return Ok(());
+            }
+            Ok(Ok(crate::wasm_rt::Run::Suspended(s))) => {
+                let Some(awaited) = awaited else {
+                    let e = self.wasm_runtime_error("suspended without a promise");
+                    return self.wasm_jspi_reject(p, e);
+                };
+                let id = if let Some(id) = self.wasm.cont_free.pop() {
+                    self.wasm.conts[id as usize] = Some(s);
+                    id
+                } else {
+                    self.wasm.conts.push(Some(s));
+                    (self.wasm.conts.len() - 1) as u32
+                };
+                let data = self.realm.new_object();
+                self.realm
+                    .set_hidden_property(data, WASM_JSPI_CONT, NanBox::number(f64::from(id)));
+                self.realm
+                    .set_hidden_property(data, WASM_JSPI_PROMISE, NanBox::handle(p.to_raw()));
+                let on_f = self.realm.new_bound_native(N_WASM_JSPI_FULFILLED, data);
+                let on_r = self.realm.new_bound_native(N_WASM_JSPI_REJECTED, data);
+                self.register_then(
+                    awaited,
+                    NanBox::handle(on_f.to_raw()),
+                    NanBox::handle(on_r.to_raw()),
+                    false,
+                );
+                return Ok(());
+            }
+            Ok(Err(trap)) => self.wasm_trap_to_js(&trap),
+            Err(e) => e,
+        };
+        self.wasm_jspi_reject(p, err)
+    }
+
+    /// Rejects promise `p` with a thrown exception (other completions —
+    /// termination — propagate).
+    fn wasm_jspi_reject(&mut self, p: Handle, e: ExecError) -> Result<(), ExecError> {
+        match e {
+            ExecError::Throw(v) => {
+                self.settle(p, v, false);
+                Ok(())
+            }
+            other => Err(other),
+        }
+    }
+
+    /// A resume reaction: the promise suspended activation `data` waited on
+    /// settled. A value is the `Suspending` import's result (converted to
+    /// its result types); a rejection — or a failed conversion — is thrown
+    /// at the import call. The activation then continues.
+    pub(crate) fn wasm_jspi_resume(
+        &mut self,
+        id: u16,
+        data: Handle,
+        args: &[NanBox],
+    ) -> Result<NanBox, ExecError> {
+        let v = args.first().copied().unwrap_or(NanBox::undefined());
+        let Some(cont) = self.wasm_obj_addr(data, WASM_JSPI_CONT) else {
+            return Ok(NanBox::undefined());
+        };
+        let Some(p) = self
+            .realm
+            .get_property(data, WASM_JSPI_PROMISE)
+            .and_then(|v| v.as_handle())
+            .map(Handle::from_raw)
+        else {
+            return Ok(NanBox::undefined());
+        };
+        let Some(results) = self
+            .wasm
+            .conts
+            .get(cont as usize)
+            .and_then(Option::as_deref)
+            .map(|s| s.host_results().to_vec())
+        else {
+            return Ok(NanBox::undefined());
+        };
+        let r = self.wasm_marshal(|me| {
+            // (Converted while the activation still counts as suspended,
+            // so no collection frees what its stack holds.)
+            let outcome = if id == N_WASM_JSPI_FULFILLED {
+                match me.wasm_import_results(v, &results) {
+                    Ok(vals) => Ok(vals),
+                    Err(ExecError::Throw(e)) => Err(me.wasm_exn_of_js_idle(e)),
+                    Err(other) => return Err(other),
+                }
+            } else {
+                Err(me.wasm_exn_of_js_idle(v))
+            };
+            let Some(s) = me.wasm.conts.get_mut(cont as usize).and_then(Option::take) else {
+                return Err(me.wasm_runtime_error("no such suspended activation"));
+            };
+            me.wasm.cont_free.push(cont);
+            me.wasm.promising_next = true;
+            me.wasm_run(|store, host| store.resume(s, outcome, host))
+        });
+        self.wasm_jspi_step(p, r)?;
+        Ok(NanBox::undefined())
+    }
+
+    /// [`wasm_exn_of_js`](Self::wasm_exn_of_js) while wasm is idle (the
+    /// store is the interpreter's).
+    fn wasm_exn_of_js_idle(&mut self, v: NanBox) -> u32 {
+        let limits = self.realm.limits.wasm;
+        let mut store = core::mem::replace(&mut self.wasm.store, Store::new(limits));
+        let exn = self.wasm_exn_of_js(&mut store, v);
+        self.wasm.store = store;
+        exn
     }
 
     // ----- exceptions -------------------------------------------------------
@@ -2112,7 +2386,9 @@ impl Interp {
                 // callable becomes a host function.
                 if let Some(a) = self.wasm_exported_func_addr(v) {
                     Extern::Func(a)
-                } else if vh.is_some_and(|h| self.is_callable(h)) {
+                } else if vh.is_some_and(|h| self.is_callable(h))
+                    || self.wasm_suspending_fn(v).is_some()
+                {
                     let id = if let Some(id) = self.wasm.host_free.pop() {
                         self.wasm.host_fns[id as usize] = (v, FuncType::default());
                         id
@@ -2778,8 +3054,9 @@ impl Interp {
         // (name, [(accessor, getter id, setter id)], [(method, id, length)])
         type Accessor = (&'static str, u16, Option<u16>);
         type Method = (&'static str, u16, u32);
-        let ifaces: [(&str, &[Accessor], &[Method]); 7] = [
+        let ifaces: [(&str, &[Accessor], &[Method]); 8] = [
             ("Module", &[], &[]),
+            ("Suspending", &[], &[]),
             ("Tag", &[], &[("type", N_WASM_TAG_TYPE, 0)]),
             (
                 "Exception",
@@ -2913,6 +3190,7 @@ impl Interp {
             N_WASM_TABLE => "Table",
             N_WASM_TAG => "Tag",
             N_WASM_EXCEPTION => "Exception",
+            N_WASM_SUSPENDING => "Suspending",
             _ => "Global",
         };
         let default = self.wasm_interface_proto(name);
@@ -2940,6 +3218,13 @@ impl Interp {
             N_WASM_MEMORY => self.wasm_construct_memory(arg(0))?,
             N_WASM_TAG => self.wasm_construct_tag(arg(0))?,
             N_WASM_EXCEPTION => self.wasm_construct_exception(args)?,
+            N_WASM_SUSPENDING => {
+                let o = self.wasm_construct_suspending(arg(0))?;
+                if let Some(h) = o.as_handle().map(Handle::from_raw) {
+                    self.realm.set_object_proto(h, proto);
+                }
+                return Ok(o);
+            }
             N_WASM_TABLE => self.wasm_construct_table(args)?,
             _ => self.wasm_construct_global(args)?,
         };

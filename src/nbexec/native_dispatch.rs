@@ -4183,9 +4183,11 @@ impl Interp {
             }
             // `WebAssembly.instantiate(source | module, importObject)`.
             N_WASM_INSTANTIATE => self.wasm_instantiate_promise(arg(0), arg(1), arg(2))?,
+            // `WebAssembly.promising(f)` (JS Promise Integration).
+            N_WASM_PROMISING => self.wasm_promising(arg(0))?,
             // The interface constructors called without `new`.
             N_WASM_MODULE | N_WASM_INSTANCE | N_WASM_MEMORY | N_WASM_TABLE | N_WASM_GLOBAL
-            | N_WASM_TAG | N_WASM_EXCEPTION => {
+            | N_WASM_TAG | N_WASM_EXCEPTION | N_WASM_SUSPENDING => {
                 return Err(self.wasm_type_error("WebAssembly constructor requires 'new'"));
             }
             // `WebAssembly.compile(bytes)` → `Promise<Module>` (rejected, not thrown,

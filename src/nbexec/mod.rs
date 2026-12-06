@@ -1796,6 +1796,15 @@ const N_WASM_GC_TRAP: u16 = 1904;
 /// `toResizableBuffer()`.
 const N_WASM_MEM_TO_FIXED: u16 = 1905;
 const N_WASM_MEM_TO_RESIZABLE: u16 = 1906;
+/// JS Promise Integration: `WebAssembly.promising(f)`, `new
+/// WebAssembly.Suspending(f)`, a promising wrapper (bound to its state), and
+/// the reactions that resume a suspended activation when the promise it
+/// waits on settles (bound to their state).
+const N_WASM_PROMISING: u16 = 1907;
+const N_WASM_SUSPENDING: u16 = 1908;
+const N_WASM_PROMISING_CALL: u16 = 1909;
+const N_WASM_JSPI_FULFILLED: u16 = 1910;
+const N_WASM_JSPI_REJECTED: u16 = 1911;
 /// A decorator context's `addInitializer` (bound to its state object).
 const N_DEC_ADD_INIT: u16 = 1510;
 /// A decorator access object's `get` (bound to its state object).
@@ -2558,6 +2567,7 @@ fn is_native_constructor(id: u16) -> bool {
             | N_WASM_GLOBAL
             | N_WASM_MEMORY
             | N_WASM_TABLE
+            | N_WASM_SUSPENDING
             | N_WASM_TAG
             | N_WASM_EXCEPTION
             | N_INTL_NUMBER_FORMAT
@@ -2594,7 +2604,7 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-const ERROR_NAMES: [&str; 11] = [
+const ERROR_NAMES: [&str; 12] = [
     "Error",
     "TypeError",
     "RangeError",
@@ -2609,6 +2619,8 @@ const ERROR_NAMES: [&str; 11] = [
     // Standard global error subclasses (registered as globals below).
     "URIError",
     "EvalError",
+    // `WebAssembly.SuspendError` (JS Promise Integration).
+    "SuspendError",
 ];
 /// Count of `Error` subclasses exposed as JS globals (`Error`…`AggregateError`);
 /// the `WebAssembly.*` ones are namespaced, and `URIError`/`EvalError` are
@@ -2623,6 +2635,7 @@ const N_WASM_LINK_ERROR: u16 = N_ERROR_BASE + 7;
 const N_WASM_RUNTIME_ERROR: u16 = N_ERROR_BASE + 8;
 const N_URI_ERROR: u16 = N_ERROR_BASE + 9;
 const N_EVAL_ERROR: u16 = N_ERROR_BASE + 10;
+const N_WASM_SUSPEND_ERROR: u16 = N_ERROR_BASE + 11;
 /// A reserved, non-identifier key under which a `new fn()` instance records its
 /// constructor function (a hidden, GC-traced slot) so `instanceof` can match it.
 const CTOR_KEY: &str = "\u{0}ctor";
@@ -4840,6 +4853,9 @@ impl Interp {
                 ("CompileError", N_WASM_COMPILE_ERROR),
                 ("LinkError", N_WASM_LINK_ERROR),
                 ("RuntimeError", N_WASM_RUNTIME_ERROR),
+                ("SuspendError", N_WASM_SUSPEND_ERROR),
+                ("promising", N_WASM_PROMISING),
+                ("Suspending", N_WASM_SUSPENDING),
             ],
         );
         // A minimal `Object.prototype` carrying the methods commonly invoked via
@@ -5543,6 +5559,7 @@ impl Interp {
             subclass_names.push("CompileError");
             subclass_names.push("LinkError");
             subclass_names.push("RuntimeError");
+            subclass_names.push("SuspendError");
             for name in subclass_names {
                 if let Some(ctor) = self
                     .error_ctor_by_name(name)

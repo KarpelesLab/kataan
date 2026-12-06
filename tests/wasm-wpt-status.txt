@@ -16,23 +16,3 @@ wasm/jsapi/function/constructor.tentative.any.js :: fail to construct with non-c
 wasm/jsapi/function/table.tentative.any.js :: Test insertion into table
 wasm/jsapi/function/type.tentative.any.js :: Check empty results and parameters
 wasm/jsapi/function/type.tentative.any.js :: Check all types
-wasm/jsapi/jspi/js-promise-integration.any.js :: Promising function always entered
-wasm/jsapi/jspi/js-promise-integration.any.js :: Promising with no return
-wasm/jsapi/jspi/js-promise-integration.any.js :: Always get a Promise
-wasm/jsapi/jspi/js-promise-integration.any.js :: Suspend once
-wasm/jsapi/jspi/js-promise-integration.any.js :: Suspend/resume in a loop
-wasm/jsapi/jspi/js-promise-integration.any.js :: Suspending with mismatched args and via Proxy
-wasm/jsapi/jspi/js-promise-integration.any.js :: Make sure we actually suspend
-wasm/jsapi/jspi/js-promise-integration.any.js :: Do suspend even if the import's return value is not a Promise by wrapping it with Promise.resolve
-wasm/jsapi/jspi/js-promise-integration.any.js :: Catch rejected promise
-wasm/jsapi/jspi/js-promise-integration.any.js :: Test sandwich with suspension
-wasm/jsapi/jspi/js-promise-integration.any.js :: Test sandwich with no suspension
-wasm/jsapi/jspi/js-promise-integration.any.js :: Suspend two modules
-wasm/jsapi/jspi/notraps.any.js :: catch SuspendError
-wasm/jsapi/jspi/notraps.any.js :: unwrapped export
-wasm/jsapi/jspi/notraps.any.js :: throw on reentrance
-wasm/jsapi/jspi/rejects.any.js :: Throw after the first suspension
-wasm/jsapi/jspi/rejects.any.js :: Throw before suspending
-wasm/jsapi/jspi/rejects.any.js :: Throw and propagate via Promise
-wasm/jsapi/jspi/rejects.any.js :: Stack overflow
-wasm/jsapi/jspi/rejects.any.js :: Try to suspend JS

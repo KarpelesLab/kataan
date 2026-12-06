@@ -1366,6 +1366,12 @@ impl Interp {
             if id == N_WASM_CALL {
                 return self.call_wasm_export(target, args);
             }
+            if id == N_WASM_PROMISING_CALL {
+                return self.wasm_promising_call(target, args);
+            }
+            if id == N_WASM_JSPI_FULFILLED || id == N_WASM_JSPI_REJECTED {
+                return self.wasm_jspi_resume(id, target, args);
+            }
             if id == N_WASM_GC_TRAP {
                 return Err(self.type_error("WebAssembly GC objects are immutable from JavaScript"));
             }
@@ -2360,6 +2366,7 @@ impl Interp {
                 | N_WASM_GLOBAL
                 | N_WASM_TAG
                 | N_WASM_EXCEPTION
+                | N_WASM_SUSPENDING
         ) {
             return self.wasm_construct(id, callee, native_new_target, args);
         }

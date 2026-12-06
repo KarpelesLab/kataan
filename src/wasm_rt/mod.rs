@@ -48,8 +48,8 @@ mod validate;
 pub use compat::{HostFunc, Instance, InstanceState};
 pub use exec::{
     ATOMIC_YIELD_INTERVAL, EXCEPTION, Extern, HOST_ATOMIC_NOTIFY, HOST_ATOMIC_WAIT,
-    HOST_ATOMIC_YIELD, HOST_MEMORY_FAULT, HostMemories, InstantiateError, MemHost, Store,
-    StoreHost, lone_agent_atomic,
+    HOST_ATOMIC_YIELD, HOST_MEMORY_FAULT, HostMemories, InstantiateError, MemHost, Run, SUSPEND,
+    Store, StoreHost, Suspended, lone_agent_atomic,
 };
 pub use gc::{Reach, Reached, StoreStats};
 pub use types::{CompType, Family, FieldType, HeapType, RefType, StorageType, SubType};
