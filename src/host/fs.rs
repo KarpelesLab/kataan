@@ -450,8 +450,9 @@ enum Out {
     /// thread.
     Opened(File),
     /// A freshly opened directory stream (`opendir`), entered in the
-    /// directory table on the loop thread.
-    DirOpened(fs::ReadDir),
+    /// directory table on the loop thread. Boxed: `ReadDir` is over 600
+    /// bytes on Windows.
+    DirOpened(Box<fs::ReadDir>),
     /// A recursive listing: `(name, UV_DIRENT_* type, parent path, path
     /// relative to the root)`.
     Tree(Vec<(String, f64, String, String)>),
@@ -528,7 +529,7 @@ fn out_to_js(cx: &mut Ctx<'_>, out: Out) -> Result<NanBox, NanBox> {
                 let mut t = t.borrow_mut();
                 t.next += 1;
                 let id = t.next;
-                t.dirs.insert(id, Arc::new(std::sync::Mutex::new(rd)));
+                t.dirs.insert(id, Arc::new(std::sync::Mutex::new(*rd)));
                 id
             });
             Ok(NanBox::number(f64::from(id)))
@@ -1520,7 +1521,13 @@ std::thread_local! {
 /// `dirOpen(path)` — opens a directory stream; its id.
 fn p_dir_open(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
-    job(move || done(fs::read_dir(&p).map(Out::DirOpened), "opendir", &p))
+    job(move || {
+        done(
+            fs::read_dir(&p).map(|rd| Out::DirOpened(Box::new(rd))),
+            "opendir",
+            &p,
+        )
+    })
 }
 
 /// `dirRead(id, n)` — up to `n` more `[name, type]` entries (none at the

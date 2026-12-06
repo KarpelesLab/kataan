@@ -11,7 +11,7 @@ parents made top
 dereference false top
 force false keeps changed
 force overwrites top
-errorOnExist sync SystemError ERR_FS_CP_EEXIST "Target already exists: cp returned EEXIST (<tmp>/sync/a/b/h.txt already exists) <tmp>/sync/a/b/h.txt"
+errorOnExist sync SystemError ERR_FS_CP_EEXIST true
 errorOnExist SystemError ERR_FS_CP_EEXIST "Target already exists: cp returned EEXIST (<tmp>/sync/f.txt already exists) <tmp>/sync/f.txt" pos cp <tmp>/sync/f.txt
 preserveTimestamps 2001-02-03T04:05:06.000Z
 filter sync a/ a/g.txt=mid c/ f.txt=top link@
@@ -39,7 +39,7 @@ after iteration ERR_DIR_CLOSED
 close twice ERR_DIR_CLOSED
 readSync b/,g.txt null
 closeSync twice ERR_DIR_CLOSED
-concurrent reads a,c,f.txt
+concurrent reads 3 3 true
 opendir missing Error ENOENT "ENOENT: no such file or directory, opendir '<tmp>/nope'" opendir
 bufferSize ERR_OUT_OF_RANGE
 cleaned true

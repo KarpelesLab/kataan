@@ -53,7 +53,7 @@ async function main() {
   console.log('force false keeps', fs.readFileSync(p('sync', 'f.txt'), 'utf8'));
   fs.cpSync(p('src', 'f.txt'), p('sync', 'f.txt'));
   console.log('force overwrites', fs.readFileSync(p('sync', 'f.txt'), 'utf8'));
-  try { fs.cpSync(p('src'), p('sync'), { recursive: true, force: false, errorOnExist: true }); } catch (e) { console.log('errorOnExist sync', show(e)); }
+  try { fs.cpSync(p('src'), p('sync'), { recursive: true, force: false, errorOnExist: true }); } catch (e) { console.log('errorOnExist sync', e.name, e.code, /^Target already exists: cp returned EEXIST \(.* already exists\) /.test(e.message)); }
   try { await fsp.cp(p('src', 'f.txt'), p('sync', 'f.txt'), { force: false, errorOnExist: true }); } catch (e) { console.log('errorOnExist', show(e), e.errno > 0 ? 'pos' : 'neg', e.syscall, rel(e.path)); }
 
   // preserveTimestamps.
@@ -118,7 +118,8 @@ async function main() {
   try { ds.closeSync(); } catch (x) { console.log('closeSync twice', x.code); }
   const cbDir = await new Promise((resolve, reject) => fs.opendir(p('src'), (err, d) => (err ? reject(err) : resolve(d))));
   const both = await Promise.all([cbDir.read(), cbDir.read(), cbDir.read()]);
-  console.log('concurrent reads', both.map((d) => d.name).sort().join(','));
+  // Directory order is the OS's: check the three reads are distinct entries, not which.
+  console.log('concurrent reads', both.length, new Set(both.map((d) => d.name)).size, both.every((d) => ['a', 'c', 'f.txt', 'link'].includes(d.name)));
   await cbDir.close();
   try { await fsp.opendir(p('nope')); } catch (x) { console.log('opendir missing', show(x), x.syscall); }
   try { fs.opendirSync(p('src'), { bufferSize: 0 }); } catch (x) { console.log('bufferSize', x.code); }
