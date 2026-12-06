@@ -1,7 +1,7 @@
 //! The WebAssembly execution engine — the peer engine that *runs* `.wasm`
 //! modules, distinct from [`crate::wasm`] (which *compiles* JS to WASM).
 //!
-//! The engine is split in four layers:
+//! The engine is split in five layers:
 //!
 //! * `decode` — a strict binary decoder (section order, LEB128 widths,
 //!   UTF-8 names, reserved bytes) producing a [`Module`](crate::wasm_rt::Module);
@@ -14,6 +14,10 @@
 //!   segment instance, shared between any number of module instances (so
 //!   imports/exports link instances together exactly as the spec's store does),
 //!   plus a non-recursive interpreter over the lowered code;
+//! * `gc` — store lifetime: a host names the entities it still holds,
+//!   [`Store::reach`](crate::wasm_rt::Store::reach) marks what they reach and
+//!   [`Store::sweep`](crate::wasm_rt::Store::sweep) frees the rest (slots are
+//!   reused, addresses never move);
 //! * `compat` — the single-instance [`Instance`](crate::wasm_rt::Instance) façade the JS `WebAssembly`
 //!   builtin is written against.
 //!
@@ -25,12 +29,16 @@ use alloc::vec::Vec;
 mod compat;
 mod decode;
 mod exec;
+mod gc;
 mod num;
 mod simd;
 mod validate;
 
 pub use compat::{HostFunc, Instance, InstanceState};
-pub use exec::{Extern, HostMemories, InstantiateError, MemHost, Store, StoreHost};
+pub use exec::{
+    Extern, HOST_MEMORY_FAULT, HostMemories, InstantiateError, MemHost, Store, StoreHost,
+};
+pub use gc::{Reach, Reached, StoreStats};
 
 /// A decode, validation, link or execution error (a static description).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -16,8 +16,19 @@
 //! tables/globals, and wasm resumes over the updated store.
 //!
 //! **Memories.** A memory visible to JS keeps its bytes in its `ArrayBuffer`
-//! whenever JS can run; for the duration of a wasm call they are swapped
-//! (zero-copy) into the store, and back around every host import call.
+//! whenever JS can run, and is marked *external* in the store. Code of an
+//! instance using it faults it in (`HOST_MEMORY_FAULT`): the bytes are swapped
+//! (zero-copy) into the store for the rest of the wasm call, and back before
+//! every host import call and at the end. A call costs only the memories it
+//! touches, however many others JS keeps alive.
+//!
+//! **Lifetime.** Store entities are collected with their JS wrappers
+//! ([`WasmGc`]): a live wrapper keeps its entity alive, a live entity keeps
+//! everything it reaches in the store (an instance its functions, tables,
+//! memories, globals and segments; a function its instance; a `funcref` its
+//! function) and, on the JS side, its own wrapper, the JS function behind a
+//! host function and the values of its `externref`s. What no live wrapper
+//! reaches is freed when the collector runs, and its slot reused.
 //!
 //! **`externref`.** A JS value crossing into wasm as an `externref` becomes a
 //! token: an index into [`WasmState::externs`], a table the garbage collector
@@ -72,14 +83,21 @@ pub(crate) struct WasmState {
     global_objs: BTreeMap<u32, Handle>,
     /// The Exported Function of each JS-visible function, by address.
     func_objs: BTreeMap<u32, Handle>,
-    /// The JS callable (and wasm type) behind each host function, by host id.
+    /// The JS callable (and wasm type) behind each host function, by host id
+    /// (`undefined` when the id is free).
     host_fns: Vec<(NanBox, FuncType)>,
+    /// Free host ids (their store functions were collected).
+    host_free: Vec<u32>,
     /// The JS value behind each `externref` token (`undefined` when free).
     externs: Vec<NanBox>,
     /// Free `externref` tokens.
     extern_free: Vec<u32>,
     /// Live-token count at which the next idle-time sweep runs.
     extern_sweep_at: usize,
+    /// JS-visible memories whose bytes are lent to the store for the wasm
+    /// call in flight (each was faulted in by the interpreter; all go back to
+    /// their `ArrayBuffer`s before JS runs again).
+    lent: Vec<u32>,
     /// Nesting depth of wasm calls in flight (0 = wasm idle).
     depth: u32,
     /// Nesting depth of JS API operations that may hold freshly made
@@ -96,18 +114,27 @@ impl WasmState {
             global_objs: BTreeMap::new(),
             func_objs: BTreeMap::new(),
             host_fns: Vec::new(),
+            host_free: Vec::new(),
             externs: Vec::new(),
             extern_free: Vec::new(),
             extern_sweep_at: 1024,
+            lent: Vec::new(),
             depth: 0,
             marshaling: 0,
         }
     }
 
-    /// Every heap object the WebAssembly world keeps alive (for the GC root
-    /// set): the bridged objects, the imported JS functions and every value
-    /// held as an `externref`.
+    /// The heap objects the WebAssembly world keeps alive unconditionally
+    /// (for the GC root set). While wasm is idle that is nothing: the store
+    /// and the JS objects around it are traced together by [`WasmGc`] — a JS
+    /// wrapper keeps its store entity alive, and a live entity its wrapper,
+    /// the JS functions it calls and the values it holds as `externref`s.
+    /// (No collection runs while wasm is busy; should one, everything is
+    /// rooted.)
     pub(crate) fn gc_roots(&self, out: &mut Vec<Handle>) {
+        if !self.busy() {
+            return;
+        }
         out.extend(self.mem_objs.values().copied());
         out.extend(self.table_objs.values().copied());
         out.extend(self.global_objs.values().copied());
@@ -127,6 +154,133 @@ impl WasmState {
     /// Whether a wasm call is in flight (so the store is not idle).
     pub(crate) fn busy(&self) -> bool {
         self.depth != 0 || self.marshaling != 0
+    }
+
+    /// Live-entity counts of the shared store (tests and diagnostics).
+    pub(crate) fn stats(&self) -> crate::wasm_rt::StoreStats {
+        self.store.stats()
+    }
+
+    /// Reclaims every `externref` token the store no longer holds. Only while
+    /// wasm is idle: a running activation may hold tokens on its stack.
+    fn sweep_externs(&mut self) {
+        if self.busy() || self.externs.is_empty() {
+            return;
+        }
+        let mut live = alloc::vec![false; self.externs.len()];
+        self.store.for_each_externref(&mut |t| {
+            if let Some(l) = live.get_mut(t as usize) {
+                *l = true;
+            }
+        });
+        // Trailing free tokens are dropped outright; the rest are recycled.
+        while live.last() == Some(&false) {
+            live.pop();
+        }
+        self.externs.truncate(live.len());
+        self.extern_free.clear();
+        for (i, l) in live.iter().enumerate() {
+            if !l {
+                self.externs[i] = NanBox::undefined();
+                self.extern_free.push(i as u32);
+            }
+        }
+        let n_live = self.externs.len() - self.extern_free.len();
+        self.extern_sweep_at = (n_live * 2).max(1024);
+    }
+}
+
+/// One garbage collection's view of the WebAssembly world: the store is
+/// marked from the JS wrappers the collector finds alive, and everything a
+/// marked entity holds — its own wrapper (so identity survives), the JS
+/// function behind a host function, the values of the `externref`s it holds
+/// — goes back to the collector, to a fixpoint (the collector's ephemeron
+/// loop). After marking, [`prune`](Self::prune) frees every store entity no
+/// live wrapper reaches, drops the dead wrappers' entries and recycles host
+/// ids and `externref` tokens.
+pub(crate) struct WasmGc<'a> {
+    w: &'a mut WasmState,
+    reach: Option<crate::wasm_rt::Reach>,
+}
+
+impl<'a> WasmGc<'a> {
+    pub(crate) fn new(w: &'a mut WasmState) -> Self {
+        WasmGc { w, reach: None }
+    }
+
+    /// The ephemeron step: marks the store from every wrapper `live` holds
+    /// that has not seeded the marking yet, pushing what the newly reached
+    /// entities keep alive into `extra`.
+    pub(crate) fn expand(&mut self, live: &dyn crate::gc::LiveSet, extra: &mut Vec<Handle>) {
+        use crate::wasm_rt::Reached;
+        let w = &*self.w;
+        if w.busy() {
+            return;
+        }
+        let reach = self.reach.get_or_insert_with(|| w.store.reach());
+        let mut found = |r: Reached| {
+            let v = match r {
+                Reached::Entity(e) => {
+                    let (map, a) = match e {
+                        Extern::Func(a) => (&w.func_objs, a),
+                        Extern::Table(a) => (&w.table_objs, a),
+                        Extern::Memory(a) => (&w.mem_objs, a),
+                        Extern::Global(a) => (&w.global_objs, a),
+                    };
+                    if let Some(h) = map.get(&a) {
+                        extra.push(*h);
+                    }
+                    return;
+                }
+                Reached::HostFunc(id) => w.host_fns.get(id as usize).map(|f| f.0),
+                Reached::ExternRef(t) => w.externs.get(t as usize).copied(),
+            };
+            if let Some(raw) = v.and_then(NanBox::as_handle) {
+                extra.push(Handle::from_raw(raw));
+            }
+        };
+        let maps = [
+            (&w.func_objs, Extern::Func as fn(u32) -> Extern),
+            (&w.table_objs, Extern::Table),
+            (&w.mem_objs, Extern::Memory),
+            (&w.global_objs, Extern::Global),
+        ];
+        for (map, kind) in maps {
+            for (a, h) in map {
+                let e = kind(*a);
+                if live.contains(h) && !reach.contains(e) {
+                    w.store.reach_from(reach, e, &mut found);
+                }
+            }
+        }
+    }
+
+    /// After marking: frees the unreached store entities and forgets every
+    /// JS value the sweep is about to free.
+    pub(crate) fn prune(&mut self, live: &dyn crate::gc::LiveSet) {
+        let w = &mut *self.w;
+        let Some(reach) = self.reach.take() else {
+            return;
+        };
+        let mut freed = Vec::new();
+        w.store.sweep(&reach, &mut |id| freed.push(id));
+        for id in freed {
+            if let Some(slot) = w.host_fns.get_mut(id as usize) {
+                *slot = (NanBox::undefined(), FuncType::default());
+                w.host_free.push(id);
+            }
+        }
+        // A live entity kept its wrapper alive, so a dead wrapper's entity
+        // was just freed (a memory's bytes die with its `ArrayBuffer`).
+        for map in [
+            &mut w.func_objs,
+            &mut w.table_objs,
+            &mut w.mem_objs,
+            &mut w.global_objs,
+        ] {
+            map.retain(|_, h| live.contains(h));
+        }
+        w.sweep_externs();
     }
 }
 
@@ -198,30 +352,17 @@ impl Interp {
     /// Reclaims every `externref` token the store no longer holds. Only while
     /// wasm is idle: a running activation may hold tokens on its stack.
     pub(crate) fn wasm_sweep_externs(&mut self) {
-        let w = &mut *self.wasm;
-        if w.depth != 0 || w.marshaling != 0 || w.externs.is_empty() {
-            return;
-        }
-        let mut live = alloc::vec![false; w.externs.len()];
-        w.store.for_each_externref(&mut |t| {
-            if let Some(l) = live.get_mut(t as usize) {
-                *l = true;
-            }
-        });
-        // Trailing free tokens are dropped outright; the rest are recycled.
-        while live.last() == Some(&false) {
-            live.pop();
-        }
-        w.externs.truncate(live.len());
-        w.extern_free.clear();
-        for (i, l) in live.iter().enumerate() {
-            if !l {
-                w.externs[i] = NanBox::undefined();
-                w.extern_free.push(i as u32);
-            }
-        }
-        let n_live = w.externs.len() - w.extern_free.len();
-        w.extern_sweep_at = (n_live * 2).max(1024);
+        self.wasm.sweep_externs();
+    }
+
+    /// Live-entity counts of the shared WebAssembly store: how many
+    /// instances, functions, tables, memories and globals are alive, and the
+    /// linear-memory bytes the store itself holds. Entities become
+    /// collectable once neither JS nor a live instance can reach them; a
+    /// garbage collection frees them.
+    #[must_use]
+    pub fn wasm_store_stats(&self) -> crate::wasm_rt::StoreStats {
+        self.wasm.stats()
     }
 
     /// Sweeps the `externref` tokens when enough have accumulated since the
@@ -402,18 +543,24 @@ impl Interp {
         let limits = self.realm.limits.wasm;
         let mut store = core::mem::replace(&mut self.wasm.store, Store::new(limits));
         store.set_limits(limits);
-        self.wasm_mem_lend_all(&mut store);
         self.wasm.depth += 1;
         let mut thrown: Option<ExecError> = None;
         let result = {
             let me: &mut Self = self;
             let mut host = |id: usize, wargs: &[Val], store: &mut Store<Rc<Module>>| {
-                // Give JS the store and the memories while the import runs.
+                // Code about to run needs a JS-visible memory: lend it.
+                if id == crate::wasm_rt::HOST_MEMORY_FAULT {
+                    if let Some(Val::I32(a)) = wargs.first() {
+                        me.wasm_mem_lend(store, *a as u32);
+                    }
+                    return Ok(Vec::new());
+                }
+                // Give JS the store and the memories while the import runs
+                // (wasm faults them back in as it touches them).
                 me.wasm_mem_return_all(store);
                 core::mem::swap(store, &mut me.wasm.store);
                 let r = me.wasm_call_import(id, wargs);
                 core::mem::swap(store, &mut me.wasm.store);
-                me.wasm_mem_lend_all(store);
                 r.map_err(|e| {
                     thrown = Some(e);
                     WasmRtError("host import threw")
@@ -526,29 +673,35 @@ impl Interp {
             .and_then(|ab| self.array_buffer_bytes(ab))
     }
 
-    /// Lends every JS-visible memory's bytes to `store` (their `ArrayBuffer`s
-    /// are left empty until [`wasm_mem_return_all`](Self::wasm_mem_return_all)).
-    fn wasm_mem_lend_all(&mut self, store: &mut Store<Rc<Module>>) {
-        if self.wasm.mem_objs.is_empty() {
+    /// Lends JS-visible memory `addr`'s bytes to `store` (the interpreter
+    /// faulted on it); its `ArrayBuffer` is left empty until
+    /// [`wasm_mem_return_all`](Self::wasm_mem_return_all).
+    fn wasm_mem_lend(&mut self, store: &mut Store<Rc<Module>>, addr: u32) {
+        if !store.memory_is_external(addr) {
             return;
         }
-        let objs: Vec<(u32, Handle)> = self.wasm.mem_objs.iter().map(|(a, h)| (*a, *h)).collect();
-        for (addr, mo) in objs {
-            if let (Some(bh), Some(dst)) = (self.wasm_mem_store(mo), store.memory_mut(addr)) {
-                self.realm.swap_owned_bytes(bh, dst);
-            }
+        let mo = self.wasm.mem_objs.get(&addr).copied();
+        if let (Some(bh), Some(dst)) = (
+            mo.and_then(|mo| self.wasm_mem_store(mo)),
+            store.memory_mut(addr),
+        ) {
+            self.realm.swap_owned_bytes(bh, dst);
         }
+        store.set_memory_external(addr, false);
+        self.wasm.lent.push(addr);
     }
 
-    /// Hands every JS-visible memory's bytes back to its `ArrayBuffer`. A
-    /// memory wasm grew meanwhile gets a fresh `ArrayBuffer` (the old one is
-    /// detached — the JS API's "refresh the buffer").
+    /// Hands every lent memory's bytes back to its `ArrayBuffer` (so only
+    /// the memories a call touched cost anything). A memory wasm grew
+    /// meanwhile gets a fresh `ArrayBuffer` (the old one is detached — the
+    /// JS API's "refresh the buffer").
     fn wasm_mem_return_all(&mut self, store: &mut Store<Rc<Module>>) {
-        if self.wasm.mem_objs.is_empty() {
-            return;
-        }
-        let objs: Vec<(u32, Handle)> = self.wasm.mem_objs.iter().map(|(a, h)| (*a, *h)).collect();
-        for (addr, mo) in objs {
+        let lent = core::mem::take(&mut self.wasm.lent);
+        for addr in lent {
+            store.set_memory_external(addr, true);
+            let Some(mo) = self.wasm.mem_objs.get(&addr).copied() else {
+                continue;
+            };
             let Some(src) = store.memory_mut(addr) else {
                 continue;
             };
@@ -645,6 +798,8 @@ impl Interp {
         self.realm
             .set_hidden_property(mo, WASM_MEM_ADDR, NanBox::number(f64::from(addr)));
         self.wasm.mem_objs.insert(addr, mo);
+        // The bytes live in the `ArrayBuffer`; wasm faults them in.
+        self.wasm.store.set_memory_external(addr, true);
     }
 
     /// The `WebAssembly.Memory` for memory `addr` (created on first export:
@@ -998,8 +1153,13 @@ impl Interp {
                     Extern::Func(a)
                 } else if vh.is_some_and(|h| self.is_callable(h)) {
                     let ty = module.types().get(*t as usize).cloned().unwrap_or_default();
-                    let id = self.wasm.host_fns.len() as u32;
-                    self.wasm.host_fns.push((v, ty.clone()));
+                    let id = if let Some(id) = self.wasm.host_free.pop() {
+                        self.wasm.host_fns[id as usize] = (v, ty.clone());
+                        id
+                    } else {
+                        self.wasm.host_fns.push((v, ty.clone()));
+                        (self.wasm.host_fns.len() - 1) as u32
+                    };
                     Extern::Func(self.wasm.store.alloc_host_func(ty, id))
                 } else {
                     return Err(self.wasm_link_error(&what("a function")));

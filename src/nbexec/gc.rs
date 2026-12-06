@@ -19,7 +19,7 @@
 //!
 //! [`gc_world_is_simple`](Interp::gc_world_is_simple) refuses to collect at
 //! all while the program has state this pass does not trace — pending
-//! jobs/timers, extra realms, modules, WASM instances, or `$262.agent`
+//! jobs/timers, extra realms, modules, a WASM call in flight, or `$262.agent`
 //! workers. Those are conservative bail-outs, not claims that collection
 //! would be wrong: each one is a root source that would have to be
 //! enumerated first.
@@ -102,9 +102,6 @@ impl Interp {
         if minor && self.realm.gc_verify() {
             self.verify_scope_logs();
         }
-        // `externref` tokens the wasm store dropped no longer keep their JS
-        // values alive.
-        self.wasm_sweep_externs();
         let mut roots: Vec<Handle> = extra.to_vec();
         self.gc_roots(&mut roots, minor);
         // `arg_maps` and `fn_realm` are keyed by an object handle and are **weak**:
@@ -115,9 +112,13 @@ impl Interp {
         // rewrites it, and both are handed to the collector at once.)
         let arg_maps = core::cell::RefCell::new(core::mem::take(&mut self.arg_maps));
         let fn_realm = core::cell::RefCell::new(core::mem::take(&mut self.fn_realm));
+        // The WebAssembly store is traced with its JS wrappers (and freed
+        // where they are dead): see `wasm::WasmGc`.
+        let wasm = core::cell::RefCell::new(super::wasm::WasmGc::new(&mut self.wasm));
         let ran = self.realm.maybe_collect_with(
             &roots,
             &mut |marked, extra| {
+                wasm.borrow_mut().expand(marked, extra);
                 // A *live* mapped-`arguments` object keeps the parameter scope it
                 // aliases alive; a dead one keeps nothing (and is pruned below).
                 for (key, map) in arg_maps.borrow().iter() {
@@ -127,6 +128,7 @@ impl Interp {
                 }
             },
             &mut |marked| {
+                wasm.borrow_mut().prune(marked);
                 arg_maps
                     .borrow_mut()
                     .retain(|key, _| marked.contains(&Handle::from_raw(*key)));

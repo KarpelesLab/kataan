@@ -49,6 +49,10 @@ pub(crate) struct TableInst {
 pub(crate) struct MemInst {
     pub(crate) data: Vec<u8>,
     pub(crate) max: Option<u32>,
+    /// The host holds this memory's bytes (`data` is empty meanwhile): code
+    /// of an instance using it must first ask the host for them with a
+    /// [`HOST_MEMORY_FAULT`] call (see [`Store::set_memory_external`]).
+    pub(crate) external: bool,
 }
 
 /// A global instance.
@@ -64,6 +68,39 @@ pub(crate) struct GlobalInst {
 pub(crate) struct ElemInst {
     pub(crate) items: Vec<u64>,
     pub(crate) ty: ValType,
+}
+
+/// Why the interpreter loop returned to its driver.
+enum Suspend {
+    /// The activation returned.
+    Done,
+    /// A call to host function `addr` (`true`: a tail call).
+    Host(u32, bool),
+    /// The current instance's memory is held by the host.
+    Fault,
+}
+
+/// The host-function id of a memory fault: the interpreter needs the bytes
+/// of a memory the host marked external ([`Store::set_memory_external`]).
+/// The one argument is the memory's address (as an `i32`); the host must put
+/// the bytes back and clear the mark before returning (no results).
+pub const HOST_MEMORY_FAULT: usize = usize::MAX;
+
+/// The module of live instance `inst`.
+#[inline]
+fn instance_module<M: Deref<Target = Module>>(
+    modules: &[Option<M>],
+    inst: usize,
+) -> Result<&Module, WasmRtError> {
+    modules[inst]
+        .as_deref()
+        .ok_or(WasmRtError("no such instance"))
+}
+
+/// Whether the host holds one of the memories of instance `d`.
+#[inline]
+fn host_holds(mems: &[MemInst], d: &InstData) -> bool {
+    d.mems.iter().any(|a| mems[*a as usize].external)
 }
 
 /// A suspended caller frame of the interpreter.
@@ -160,7 +197,8 @@ impl InstantiateError {
 /// store holds each instance's module (a borrow `&Module` or an owning
 /// `Rc<Module>`).
 pub struct Store<M: Deref<Target = Module>> {
-    pub(crate) modules: Vec<M>,
+    /// Each instance's module (`None` for a freed or half-built instance).
+    pub(crate) modules: Vec<Option<M>>,
     pub(crate) instances: Vec<InstData>,
     pub(crate) funcs: Vec<FuncInst>,
     pub(crate) tables: Vec<TableInst>,
@@ -169,6 +207,8 @@ pub struct Store<M: Deref<Target = Module>> {
     pub(crate) elems: Vec<ElemInst>,
     pub(crate) datas: Vec<Vec<u8>>,
     pub(crate) limits: crate::limits::WasmLimits,
+    /// Which slots of each entity vector are free (see `gc`).
+    pub(crate) slots: super::gc::StoreSlots,
 }
 
 fn trap<T>(m: &'static str) -> Result<T, WasmRtError> {
@@ -227,7 +267,11 @@ fn new_memory(ty: MemType, limits: &crate::limits::WasmLimits) -> Result<MemInst
     data.try_reserve_exact(bytes)
         .map_err(|_| WasmRtError("out of memory"))?;
     data.resize(bytes, 0);
-    Ok(MemInst { data, max: ty.max })
+    Ok(MemInst {
+        data,
+        max: ty.max,
+        external: false,
+    })
 }
 
 impl<M: Deref<Target = Module>> Store<M> {
@@ -244,6 +288,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             elems: Vec::new(),
             datas: Vec::new(),
             limits,
+            slots: super::gc::StoreSlots::default(),
         }
     }
 
@@ -288,8 +333,11 @@ impl<M: Deref<Target = Module>> Store<M> {
     /// Allocates a host function of type `ty`; calls to it are dispatched to
     /// the [`ImportHost`] with `id`. Returns its address.
     pub fn alloc_host_func(&mut self, ty: FuncType, id: u32) -> u32 {
-        self.funcs.push(FuncInst::Host { id, ty });
-        (self.funcs.len() - 1) as u32
+        super::gc::place(
+            &mut self.funcs,
+            &mut self.slots.funcs,
+            FuncInst::Host { id, ty },
+        )
     }
 
     /// Allocates a table of `ty` with every slot set to `init`.
@@ -303,12 +351,16 @@ impl<M: Deref<Target = Module>> Store<M> {
         if ty.min > self.limits.max_table_elems {
             return trap("table size exceeds limit");
         }
-        self.tables.push(TableInst {
+        let t = TableInst {
             elems: vec![init.to_slot(); ty.min as usize],
             ty: ty.elem,
             max: ty.max,
-        });
-        Ok((self.tables.len() - 1) as u32)
+        };
+        Ok(super::gc::place(
+            &mut self.tables,
+            &mut self.slots.tables,
+            t,
+        ))
     }
 
     /// Allocates a zero-filled memory of `ty`.
@@ -317,15 +369,18 @@ impl<M: Deref<Target = Module>> Store<M> {
     /// If the size exceeds the caps or cannot be allocated.
     pub fn alloc_memory(&mut self, ty: MemType) -> Result<u32, WasmRtError> {
         let m = new_memory(ty, &self.limits)?;
-        self.mems.push(m);
-        Ok((self.mems.len() - 1) as u32)
+        Ok(super::gc::place(&mut self.mems, &mut self.slots.mems, m))
     }
 
     /// Allocates a memory holding exactly `bytes` (whose length should be a
     /// multiple of the page size), with an optional page maximum.
     pub fn alloc_memory_from(&mut self, bytes: Vec<u8>, max: Option<u32>) -> u32 {
-        self.mems.push(MemInst { data: bytes, max });
-        (self.mems.len() - 1) as u32
+        let m = MemInst {
+            data: bytes,
+            max,
+            external: false,
+        };
+        super::gc::place(&mut self.mems, &mut self.slots.mems, m)
     }
 
     /// Allocates a global of `ty` holding `val`.
@@ -336,11 +391,15 @@ impl<M: Deref<Target = Module>> Store<M> {
         if val.val_type() != ty.ty {
             return trap("type mismatch");
         }
-        self.globals.push(GlobalInst {
+        let g = GlobalInst {
             val: val.to_wide(),
             ty,
-        });
-        Ok((self.globals.len() - 1) as u32)
+        };
+        Ok(super::gc::place(
+            &mut self.globals,
+            &mut self.slots.globals,
+            g,
+        ))
     }
 
     /// The type of function `addr`.
@@ -443,13 +502,13 @@ impl<M: Deref<Target = Module>> Store<M> {
     /// The module of instance `inst`.
     #[must_use]
     pub fn instance_module(&self, inst: u32) -> Option<&Module> {
-        self.modules.get(inst as usize).map(|m| &**m)
+        self.modules.get(inst as usize)?.as_deref()
     }
 
     /// Resolves export `name` of instance `inst`.
     #[must_use]
     pub fn export(&self, inst: u32, name: &str) -> Option<Extern> {
-        let m = self.modules.get(inst as usize)?;
+        let m = self.modules.get(inst as usize)?.as_deref()?;
         let d = &self.instances[inst as usize];
         let e = m.exports.iter().find(|e| e.name == name)?;
         let i = e.index as usize;
@@ -621,6 +680,13 @@ impl<M: Deref<Target = Module>> Store<M> {
         if imports.len() != m.imports.len() {
             return Err(InstantiateError::Link(WasmRtError("import count mismatch")));
         }
+        // Imported memories the host holds come back first: their size is
+        // checked against the import, and data segments may write them.
+        for ext in imports {
+            if let Extern::Memory(a) = *ext {
+                self.fault_in(a, host).map_err(InstantiateError::Trap)?;
+            }
+        }
         let mut d = InstData::default();
         for (imp, ext) in m.imports.iter().zip(imports) {
             self.check_import(m, &imp.desc, *ext)
@@ -632,14 +698,15 @@ impl<M: Deref<Target = Module>> Store<M> {
                 Extern::Global(a) => d.globals.push(a),
             }
         }
-        let inst = self.instances.len() as u32;
+        let inst = self.reserve_instance();
         for (i, &t) in m.funcs[m.n_func_imports..].iter().enumerate() {
-            self.funcs.push(FuncInst::Wasm {
+            let f = FuncInst::Wasm {
                 inst,
                 code: i as u32,
                 ty: m.types[t as usize].clone(),
-            });
-            d.funcs.push((self.funcs.len() - 1) as u32);
+            };
+            d.funcs
+                .push(super::gc::place(&mut self.funcs, &mut self.slots.funcs, f));
         }
         for t in &m.tables[m.n_table_imports..] {
             if t.min > self.limits.max_table_elems {
@@ -647,25 +714,33 @@ impl<M: Deref<Target = Module>> Store<M> {
                     "table size exceeds limit",
                 )));
             }
-            self.tables.push(TableInst {
+            let ti = TableInst {
                 elems: vec![NULL_REF; t.min as usize],
                 ty: t.elem,
                 max: t.max,
-            });
-            d.tables.push((self.tables.len() - 1) as u32);
+            };
+            d.tables.push(super::gc::place(
+                &mut self.tables,
+                &mut self.slots.tables,
+                ti,
+            ));
         }
         for mt in &m.mems[m.n_mem_imports..] {
             let mem = new_memory(*mt, &self.limits).map_err(InstantiateError::Trap)?;
-            self.mems.push(mem);
-            d.mems.push((self.mems.len() - 1) as u32);
+            d.mems
+                .push(super::gc::place(&mut self.mems, &mut self.slots.mems, mem));
         }
         for (i, init) in m.global_inits.iter().enumerate() {
             let val = self.eval_const(&d, init);
-            self.globals.push(GlobalInst {
+            let g = GlobalInst {
                 val,
                 ty: m.globals[m.n_global_imports + i],
-            });
-            d.globals.push((self.globals.len() - 1) as u32);
+            };
+            d.globals.push(super::gc::place(
+                &mut self.globals,
+                &mut self.slots.globals,
+                g,
+            ));
         }
         for e in &m.elems {
             let items = e
@@ -673,12 +748,17 @@ impl<M: Deref<Target = Module>> Store<M> {
                 .iter()
                 .map(|x| self.eval_const(&d, x) as u64)
                 .collect();
-            self.elems.push(ElemInst { items, ty: e.ty });
-            d.elems.push((self.elems.len() - 1) as u32);
+            let ei = ElemInst { items, ty: e.ty };
+            d.elems
+                .push(super::gc::place(&mut self.elems, &mut self.slots.elems, ei));
         }
         for ds in &m.datas {
-            self.datas.push(ds.bytes.clone());
-            d.datas.push((self.datas.len() - 1) as u32);
+            let bytes = ds.bytes.clone();
+            d.datas.push(super::gc::place(
+                &mut self.datas,
+                &mut self.slots.datas,
+                bytes,
+            ));
         }
         // Active segment offsets are evaluated now (globals are final).
         let elem_offsets: Vec<Option<(u32, u32)>> = m
@@ -707,8 +787,8 @@ impl<M: Deref<Target = Module>> Store<M> {
             .iter()
             .map(|e| matches!(e.mode, ElemMode::Declarative))
             .collect();
-        self.instances.push(d);
-        self.modules.push(module);
+        self.instances[inst as usize] = d;
+        self.modules[inst as usize] = Some(module);
 
         for (i, off) in elem_offsets.iter().enumerate() {
             if let Some((table, offset)) = *off {
@@ -861,7 +941,12 @@ impl<M: Deref<Target = Module>> Store<M> {
             }
             FuncInst::Wasm { inst, code, .. } => (*inst, *code),
         };
-        let c = &self.modules[inst as usize].code[code as usize];
+        let Some(c) = self.modules[inst as usize]
+            .as_deref()
+            .and_then(|m| m.code.get(code as usize))
+        else {
+            return trap("no such function");
+        };
         if stack.len() + c.local_init.len() > MAX_STACK_SLOTS {
             return trap("call stack exhausted");
         }
@@ -876,9 +961,16 @@ impl<M: Deref<Target = Module>> Store<M> {
             fuel: self.limits.fuel.unwrap_or(u64::MAX),
         };
         loop {
-            let callee = self.run(&mut st, stack)?;
-            let Some((addr, tail)) = callee else {
-                return Ok(());
+            let (addr, tail) = match self.run(&mut st, stack)? {
+                Suspend::Done => return Ok(()),
+                Suspend::Host(addr, tail) => (addr, tail),
+                Suspend::Fault => {
+                    let mems = self.instances[st.inst as usize].mems.clone();
+                    for a in mems {
+                        self.fault_in(a, host)?;
+                    }
+                    continue;
+                }
             };
             let FuncInst::Host { id, ty } = &self.funcs[addr as usize] else {
                 return trap("not a host function");
@@ -900,15 +992,24 @@ impl<M: Deref<Target = Module>> Store<M> {
         }
     }
 
+    /// Asks `host` for the bytes of memory `addr` if the host holds them
+    /// (a [`HOST_MEMORY_FAULT`] call).
+    fn fault_in(&mut self, addr: u32, host: StoreHost<M>) -> Result<(), WasmRtError> {
+        if self.mems.get(addr as usize).is_some_and(|m| m.external) {
+            host(HOST_MEMORY_FAULT, &[Val::I32(addr as i32)], self)?;
+            if self.mems[addr as usize].external {
+                return trap("memory unavailable");
+            }
+        }
+        Ok(())
+    }
+
     /// The interpreter loop: runs the activation `st` until it returns
-    /// (`Ok(None)`) or calls a host function (`Ok(Some((addr, tail)))`, with
-    /// the arguments on top of `stack` and `st` saved for resumption).
+    /// ([`Suspend::Done`]), calls a host function ([`Suspend::Host`], with
+    /// the arguments on top of `stack`) or needs a memory the host holds
+    /// ([`Suspend::Fault`]); `st` is saved for resumption.
     #[allow(clippy::too_many_lines)]
-    fn run(
-        &mut self,
-        st: &mut ExecState,
-        stack: &mut Vec<u64>,
-    ) -> Result<Option<(u32, bool)>, WasmRtError> {
+    fn run(&mut self, st: &mut ExecState, stack: &mut Vec<u64>) -> Result<Suspend, WasmRtError> {
         let Store {
             modules,
             instances,
@@ -919,6 +1020,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             elems,
             datas,
             limits,
+            slots: _,
         } = self;
         let limits = *limits;
         let metered = limits.fuel.is_some();
@@ -927,15 +1029,31 @@ impl<M: Deref<Target = Module>> Store<M> {
         let frames = &mut st.frames;
         let mut inst = st.inst as usize;
         let mut code_idx = st.code as usize;
-        let mut module: &Module = &modules[inst];
+        let mut module: &Module = match modules[inst].as_deref() {
+            Some(m) => m,
+            None => return trap("no such instance"),
+        };
         let mut code = &module.code[code_idx];
         let mut idata = &instances[inst];
         let mut fp = st.fp as usize;
         let mut pc = st.pc as usize;
+        // Entering (or resuming) code whose memory the host holds: ask first.
+        if idata.mems.iter().any(|a| mems[*a as usize].external) {
+            return Ok(Suspend::Fault);
+        }
 
         macro_rules! pop {
             () => {
                 stack.pop().unwrap_or_default()
+            };
+        }
+        macro_rules! save {
+            () => {
+                st.inst = inst as u32;
+                st.code = code_idx as u32;
+                st.pc = pc as u32;
+                st.fp = fp as u32;
+                st.fuel = fuel;
             };
         }
         macro_rules! mem {
@@ -994,15 +1112,20 @@ impl<M: Deref<Target = Module>> Store<M> {
                     }
                     stack.truncate(fp + n);
                     match frames.pop() {
-                        None => return Ok(None),
+                        None => return Ok(Suspend::Done),
                         Some(f) => {
+                            let switched = f.inst as usize != inst;
                             inst = f.inst as usize;
                             code_idx = f.code as usize;
-                            module = &modules[inst];
+                            module = instance_module(modules, inst)?;
                             code = &module.code[code_idx];
                             idata = &instances[inst];
                             pc = f.pc as usize;
                             fp = f.fp as usize;
+                            if switched && host_holds(mems, idata) {
+                                save!();
+                                return Ok(Suspend::Fault);
+                            }
                         }
                     }
                 }
@@ -1050,19 +1173,16 @@ impl<M: Deref<Target = Module>> Store<M> {
                     }
                     match &funcs[addr as usize] {
                         FuncInst::Host { .. } => {
-                            st.inst = inst as u32;
-                            st.code = code_idx as u32;
-                            st.pc = pc as u32;
-                            st.fp = fp as u32;
-                            st.fuel = fuel;
-                            return Ok(Some((addr, tail)));
+                            save!();
+                            return Ok(Suspend::Host(addr, tail));
                         }
                         FuncInst::Wasm {
                             inst: ni, code: nc, ..
                         } if tail => {
+                            let switched = *ni as usize != inst;
                             inst = *ni as usize;
                             code_idx = *nc as usize;
-                            module = &modules[inst];
+                            module = instance_module(modules, inst)?;
                             code = &module.code[code_idx];
                             idata = &instances[inst];
                             if stack.len() + code.local_init.len() > MAX_STACK_SLOTS {
@@ -1070,6 +1190,10 @@ impl<M: Deref<Target = Module>> Store<M> {
                             }
                             stack.extend_from_slice(&code.local_init);
                             pc = 0;
+                            if switched && host_holds(mems, idata) {
+                                save!();
+                                return Ok(Suspend::Fault);
+                            }
                         }
                         FuncInst::Wasm {
                             inst: ni, code: nc, ..
@@ -1083,9 +1207,10 @@ impl<M: Deref<Target = Module>> Store<M> {
                                 pc: pc as u32,
                                 fp: fp as u32,
                             });
+                            let switched = *ni as usize != inst;
                             inst = *ni as usize;
                             code_idx = *nc as usize;
-                            module = &modules[inst];
+                            module = instance_module(modules, inst)?;
                             code = &module.code[code_idx];
                             idata = &instances[inst];
                             fp = stack.len() - code.n_params as usize;
@@ -1094,6 +1219,10 @@ impl<M: Deref<Target = Module>> Store<M> {
                             }
                             stack.extend_from_slice(&code.local_init);
                             pc = 0;
+                            if switched && host_holds(mems, idata) {
+                                save!();
+                                return Ok(Suspend::Fault);
+                            }
                         }
                     }
                 }
