@@ -640,7 +640,9 @@ fn snapshot_source(src: &str) -> Result<alloc::vec::Vec<u8>, alloc::string::Stri
     if value.as_handle().is_none() {
         return Err("completion value is not a heap object to snapshot".to_string());
     }
-    Ok(interp.snapshot(&[value]))
+    interp
+        .snapshot(&[value])
+        .map_err(|e| alloc::format!("{e:?}"))
 }
 
 /// Restores a D′ snapshot into a fresh interpreter and renders its first root

@@ -3130,6 +3130,7 @@ mod object;
 pub(crate) mod promise;
 mod regexp;
 mod resource;
+mod snapshot_host;
 pub(crate) mod str_rope;
 mod structured_clone;
 mod temporal;
@@ -6128,38 +6129,6 @@ impl Interp {
             return;
         }
         self.realm.set_property(g, name, value);
-    }
-
-    /// Captures the object graph reachable from `roots` (the heap objects among
-    /// them — primitives are skipped) and serializes it to portable bytes: a D′
-    /// snapshot of live values that can later be reloaded into a fresh interpreter
-    /// holding the same code (see [`restore_snapshot`](Self::restore_snapshot)).
-    #[must_use]
-    pub fn snapshot(&self, roots: &[NanBox]) -> Vec<u8> {
-        let handles: Vec<Handle> = roots
-            .iter()
-            .filter_map(|v| v.as_handle().map(Handle::from_raw))
-            .collect();
-        crate::snapshot::serialize(&crate::snapshot::capture(&self.realm, &handles))
-    }
-
-    /// Reloads a snapshot produced by [`snapshot`](Self::snapshot) into this
-    /// interpreter, returning the restored root values in the order their (heap)
-    /// roots were captured. The restored objects are live — a restored closure runs
-    /// and carries its snapshotted captured state.
-    ///
-    /// # Errors
-    /// [`SnapError`](crate::snapshot::SnapError) if `bytes` is not a valid snapshot.
-    pub fn restore_snapshot(
-        &mut self,
-        bytes: &[u8],
-    ) -> Result<Vec<NanBox>, crate::snapshot::SnapError> {
-        let snap = crate::snapshot::deserialize(bytes)?;
-        let handles = crate::snapshot::restore(&mut self.realm, &snap);
-        Ok(handles
-            .into_iter()
-            .map(|h| NanBox::handle(h.to_raw()))
-            .collect())
     }
 
     /// Runs a whole program as a Script, returning its completion value (the

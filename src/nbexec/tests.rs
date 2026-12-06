@@ -973,7 +973,7 @@ fn public_snapshot_api_round_trips_across_runtimes() {
     let f = a.run(&program).expect("exec A");
     assert_eq!(a.call(f, &[]).unwrap().as_number(), Some(1.0));
     assert_eq!(a.call(f, &[]).unwrap().as_number(), Some(2.0));
-    let bytes = a.snapshot(&[f]);
+    let bytes = a.snapshot(&[f]).expect("snapshot");
     drop(a);
 
     // Runtime B: a fresh interpreter compiles the same program, then reloads
@@ -1019,7 +1019,7 @@ fn snapshot_reloads_into_a_fresh_runtime() {
     assert_eq!(a.call(f, &[]).unwrap().as_number(), Some(1.0));
     assert_eq!(a.call(f, &[]).unwrap().as_number(), Some(2.0));
     let fh = Handle::from_raw(f.as_handle().expect("closure"));
-    let bytes = serialize(&capture(&a.realm, &[fh]));
+    let bytes = serialize(&capture(&mut a.realm, &[fh]).unwrap());
     drop(a); // A is gone — only the bytes survive.
 
     // Runtime B: a fresh interpreter that compiles the same program (its own
@@ -1028,7 +1028,7 @@ fn snapshot_reloads_into_a_fresh_runtime() {
     let mut b = Interp::new();
     let own = b.run(&program).expect("exec B");
     let snap = deserialize(&bytes).expect("deserialize");
-    let restored = restore(&mut b.realm, &snap);
+    let restored = restore(&mut b.realm, &snap).unwrap();
     let f2 = NanBox::handle(restored[0].to_raw());
 
     assert_eq!(
@@ -1063,13 +1063,13 @@ fn snapshot_restores_an_executable_closure() {
     // Advance the original to n = 2, then snapshot it there.
     assert_eq!(interp.call(f, &[]).unwrap().as_number(), Some(1.0));
     assert_eq!(interp.call(f, &[]).unwrap().as_number(), Some(2.0));
-    let snap = capture(&interp.realm, &[fh]);
+    let snap = capture(&mut interp.realm, &[fh]).unwrap();
 
     // Full on-disk round-trip.
     let snap = deserialize(&serialize(&snap)).expect("deserialize");
 
     // Restore into the same runtime (whose function table still has the body).
-    let restored = restore(&mut interp.realm, &snap);
+    let restored = restore(&mut interp.realm, &snap).unwrap();
     let f2 = NanBox::handle(restored[0].to_raw());
 
     // The original kept counting (n was 2 → 3); the restored closure starts

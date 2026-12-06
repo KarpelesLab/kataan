@@ -39,6 +39,7 @@ pub(crate) use forin_cache::{ForInSite, KeyTable, NO_SLOT};
 mod gen_state;
 mod key_memo;
 mod method_names;
+pub(crate) mod snap_access;
 mod sym_memo;
 use method_names::MethodNames;
 mod text_memo;

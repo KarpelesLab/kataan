@@ -166,6 +166,11 @@ pub mod realm;
 #[doc(hidden)]
 pub mod json;
 
+/// The common envelope of serialized artifacts (bytecode, heap snapshots) and
+/// the content-addressed artifact store. Needs `alloc`.
+#[cfg(feature = "alloc")]
+pub mod artifact;
+
 /// Heap snapshots of the live `Cell` object graph — capture an initialized heap
 /// and restore it into a fresh realm (Phase D′ heap-snapshot tier). Needs `alloc`.
 #[cfg(feature = "alloc")]

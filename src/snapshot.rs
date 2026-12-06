@@ -1,29 +1,66 @@
-//! Heap snapshots of the live `Cell` object graph (`ROADMAP.md` §2.2, the
-//! heap-snapshot tier).
+//! Heap snapshots of the live `Cell` object graph (`ROADMAP.md` §2.3, the
+//! D′ heap-snapshot tier).
 //!
 //! Where [`crate::bytecode`] persists *code* and [`crate::gc::relocate`] is the
 //! generic pointer-fix-up pass, this captures an *initialized* object graph — the
 //! real engine heap reachable from a set of roots — to a portable form and
-//! restores it into a fresh [`Realm`](crate::realm::Realm). References are
-//! serialized by **index**
-//! (never a live handle), and restore is a two-pass rebuild — allocate every cell
-//! empty, then fill in references resolved to the freshly-allocated handles —
-//! which is exactly the pointer relocation a snapshot reload performs, and
-//! handles cycles correctly.
+//! restores it into another [`Realm`](crate::realm::Realm). References are
+//! serialized by **index** (never a live handle), and restore is a two-pass
+//! rebuild — allocate every cell empty, then fill in references resolved to the
+//! freshly-allocated handles — which is exactly the pointer relocation a
+//! snapshot reload performs, and handles cycles correctly.
 //!
-//! Covers the value cells (objects, arrays, strings, `Date`, `BigInt`),
-//! functions/closures (code id + captured scope chain), `Map`/`Set` collections,
-//! settled `Promise`s, and `Proxy`s, plus the primitive `NanBox` values — the full
-//! set of reference cell kinds. Pure, safe `alloc`-only Rust.
+//! # What round-trips
+//!
+//! Every `Cell` variant is either captured exactly or refused with
+//! [`SnapError::Unsupported`] — a snapshot is never silently wrong:
+//!
+//! | cell | captured |
+//! |---|---|
+//! | `Object` | own data + accessor properties with all three attribute bits, `[[Prototype]]`, extensible / sealed / frozen; internal `\0` slots (generator state, typed-array kind, bound-function parts, private fields) included; Symbol-keyed properties re-keyed to the restored Symbol |
+//! | `Str` | WTF-8 bytes (lone surrogates survive) |
+//! | `Array` | elements **with holes**, a sparse `length`, auxiliary named properties, prototype and integrity |
+//! | `Box` | its value (a captured binding) |
+//! | `Bytes` | the bytes; a `SharedArrayBuffer` block restores as a fresh shared block |
+//! | `TypedArray` | geometry plus references to the backing bytes **and** the `[[ViewedArrayBuffer]]` object, so sibling views and `DataView`s keep aliasing one buffer and `.buffer` identity holds |
+//! | `VmFunction` | function id, captures, own properties (its `prototype`, statics), prototype |
+//! | `Native` / `BoundNative` | built-in id (+ bound target) and own properties |
+//! | `Promise` | status, value, `[[AlreadyResolved]]`, and **pending reactions** — including an `await`'s direct resumption of a suspended frame |
+//! | `Date`, `RegExp` (+ `lastIndex`), `BigInt`, `Symbol` (+ its `Symbol.for` registry key) | their values |
+//! | `Collection` | Map/Set/**Weak**Map/WeakSet, entries with tombstones, live-iterator count and epoch (so an open iterator resumes in place) |
+//! | `Frame` | a suspended generator / async function / async generator activation: function id, pc, resume register, state, the whole register file, the handler stack, the result promise / request queue and resume reactions |
+//! | `Proxy` | target, handler, revoked flag |
+//! | `Env` (direct `eval` / `with` scope), `HostFn` (embedder registry index), `TemporalData`, any object carrying embedder native state | **refused** ([`SnapError::Unsupported`]) |
+//!
+//! Built-in objects (`Object.prototype`, `%GeneratorPrototype%`, `Math.max`,
+//! well-known symbols, …) are not copied: a [`CaptureCtx`] names them by an
+//! **intrinsic path** ([`PathSeg`]) and the restore resolves the path in the
+//! target realm, so a restored object's prototype *is* the target's
+//! `Object.prototype` (identity, not a look-alike). `Interp::snapshot` builds
+//! the full table; the realm-only [`capture`] knows the realm's own intrinsic
+//! prototypes.
+//!
+//! The restore validates everything a forged artifact could abuse — every
+//! reference index, every handle-typed slot's cell kind, typed-array geometry,
+//! suspended frames against the target's function table (pc, registers,
+//! handlers), prototype cycles — and returns [`SnapError`] rather than
+//! building a heap the VM would trip over.
+//!
+//! Pure, safe `alloc`-only Rust.
 
+use crate::artifact::{self, ByteOrder};
+use crate::cell::{PromiseStatus, Reaction, VmFrame};
 use crate::heap::Handle;
 use crate::nanbox::{NanBox, Unpacked};
 use crate::realm::Realm;
+use crate::realm::snap_access::SnapKind;
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// A serialized value: a primitive, or a reference to a snapshot cell by index.
+/// A serialized value: a primitive, an engine-internal marker, or a reference
+/// to a snapshot cell by index.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SnapVal {
     /// `undefined`
@@ -36,99 +73,258 @@ pub enum SnapVal {
     Number(f64),
     /// a reference to cell `index` in the snapshot
     Ref(usize),
+    /// an array hole / a collection tombstone (engine-internal)
+    Hole,
+    /// the empty completion marker (engine-internal)
+    Empty,
+    /// an uninitialized (TDZ) binding (engine-internal)
+    Tdz,
 }
 
-/// A serialized heap cell (the core value kinds).
+/// A property key: a string storage key, or a Symbol (by cell index — its
+/// storage key is re-derived from the restored Symbol's identity).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SnapKey {
+    /// a string (or engine-internal `\0`-prefixed) storage key
+    Str(String),
+    /// a Symbol key: the index of its `Symbol` (or intrinsic) cell
+    Sym(usize),
+}
+
+/// A property's value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PropVal {
+    /// a data property
+    Data(SnapVal),
+    /// an accessor property: `(getter, setter)` (`Undefined` when absent)
+    Accessor(SnapVal, SnapVal),
+}
+
+/// [`SnapProp::flags`]: not enumerable.
+pub const PROP_HIDDEN: u8 = 1;
+/// [`SnapProp::flags`]: not writable (data properties).
+pub const PROP_READONLY: u8 = 2;
+/// [`SnapProp::flags`]: not configurable.
+pub const PROP_NONCONFIG: u8 = 4;
+
+/// One own property.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapProp {
+    /// its key
+    pub key: SnapKey,
+    /// its value
+    pub value: PropVal,
+    /// `PROP_*` attribute bits
+    pub flags: u8,
+}
+
+/// [`Ext::integrity`]: `Object.preventExtensions` applied.
+pub const INTEGRITY_NON_EXTENSIBLE: u8 = 1;
+/// [`Ext::integrity`]: `Object.seal` applied.
+pub const INTEGRITY_SEALED: u8 = 2;
+/// [`Ext::integrity`]: `Object.freeze` applied.
+pub const INTEGRITY_FROZEN: u8 = 3;
+
+/// The object part of a cell: own properties, prototype and integrity level.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Ext {
+    /// own properties, in key order
+    pub props: Vec<SnapProp>,
+    /// the `[[Prototype]]`: `Null`, or a reference
+    pub proto: Option<SnapVal>,
+    /// 0 (extensible) or an `INTEGRITY_*` level
+    pub integrity: u8,
+}
+
+/// One step of an intrinsic path (see [`SnapCell::Intrinsic`]).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PathSeg {
+    /// a named root the restoring host knows (`"global"`, a realm intrinsic
+    /// such as `"realm:Object.prototype"`, a lazily-built iterator prototype…)
+    Root(String),
+    /// the value of own data property `key`
+    Key(String),
+    /// the getter of own accessor `key`
+    Getter(String),
+    /// the setter of own accessor `key`
+    Setter(String),
+    /// the `[[Prototype]]`
+    Proto,
+}
+
+/// A suspended activation (see [`VmFrame`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapFrame {
+    /// function-table index
+    pub func: u32,
+    /// resumption pc
+    pub pc: u32,
+    /// where a resumption's value lands
+    pub dst: u16,
+    /// generator state
+    pub state: u8,
+    /// the register file
+    pub regs: Vec<SnapVal>,
+    /// active handlers, innermost last: `(catch pc, register)`
+    pub handlers: Vec<(u32, u16)>,
+    /// result promise / async-generator request queue
+    pub aux: SnapVal,
+    /// an async function's resume reactions
+    pub resume_fns: (SnapVal, SnapVal),
+    /// the function value (multi-realm runs)
+    pub callee: SnapVal,
+}
+
+/// A pending promise reaction (see [`Reaction`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapReaction {
+    /// fulfillment handler
+    pub on_fulfilled: SnapVal,
+    /// rejection handler
+    pub on_rejected: SnapVal,
+    /// the derived promise (or the frame holder of a direct `await`)
+    pub result: SnapVal,
+    /// a `finally` reaction
+    pub finally: bool,
+    /// a direct `await` resumption
+    pub resume: bool,
+    /// a foreign capability's `(resolve, reject)`
+    pub cap: Option<(SnapVal, SnapVal)>,
+}
+
+/// A serialized heap cell.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SnapCell {
-    /// a string value
-    Str(String),
-    /// an array of values
-    Array(Vec<SnapVal>),
-    /// an object: own `(key, value, hidden)` data properties — including
-    /// non-enumerable ones and the engine's internal `\0`-prefixed slots (so
-    /// typed-array kind, bound-function target/this/args, error `stack`, etc.
-    /// survive). `hidden` is true for a non-enumerable property. `proto` is a
-    /// reference to the `[[Prototype]]` object (or `Null` when there is none), so
-    /// `Object.create(p)` / inheritance chains round-trip.
-    Object {
-        /// own data properties, each with its non-enumerable flag
-        props: Vec<(String, SnapVal, bool)>,
-        /// own accessor properties: `(key, getter, setter, hidden)` — getter/setter
-        /// are references to function cells (or `Undefined` when absent)
-        accessors: Vec<(String, SnapVal, SnapVal, bool)>,
-        /// the prototype link (`Null` if none)
-        proto: SnapVal,
+    /// a string (WTF-8)
+    Str(Vec<u8>),
+    /// an array
+    Array {
+        /// elements, holes included
+        elems: Vec<SnapVal>,
+        /// a logical `length` beyond the dense elements
+        sparse_len: Option<u32>,
+        /// named properties, prototype, integrity
+        ext: Ext,
     },
-    /// a `Date` (millisecond timestamp)
-    Date(f64),
-    /// a `BigInt` (its base-10 digit string)
+    /// a captured-binding cell
+    Box(SnapVal),
+    /// an ordinary object
+    Object(Ext),
+    /// a `Date`
+    Date {
+        /// milliseconds since the epoch
+        ms: f64,
+        /// object part
+        ext: Ext,
+    },
+    /// a `BigInt` (base-10 digits)
     BigInt(String),
-    /// a bytecode-VM closure: its function-table index plus its captured values
-    /// (the cells it closes over). Restorable against the same compiled code.
+    /// a bytecode-VM closure
     VmFunction {
-        /// the VM function-table index (code identity)
+        /// function-table index (code identity)
         func_id: u32,
-        /// the captured values, in capture order
+        /// captured values, in capture order
         captures: Vec<SnapVal>,
+        /// object part
+        ext: Ext,
     },
-    /// a `Map` (`is_set == false`) or `Set` (`is_set == true`): its `(key, value)`
-    /// entries in insertion order (a `Set` stores `value` as both).
-    Collection {
-        /// whether this is a `Set` (else a `Map`)
-        is_set: bool,
-        /// the entries, in insertion order
-        entries: Vec<(SnapVal, SnapVal)>,
+    /// a built-in function
+    Native {
+        /// built-in id
+        id: u16,
+        /// object part
+        ext: Ext,
     },
-    /// a `Promise`: its settlement status (0 pending, 1 fulfilled, 2 rejected) and
-    /// value/reason. Pending reactions are runtime-coupled and not captured.
-    Promise {
-        /// 0 = pending, 1 = fulfilled, 2 = rejected
-        status: u8,
-        /// the fulfillment value or rejection reason
-        value: SnapVal,
-    },
-    /// a `Proxy`: references to its target and handler objects.
-    Proxy {
-        /// the wrapped target
+    /// a built-in bound to a heap value (a promise's resolve/reject, …)
+    BoundNative {
+        /// built-in id
+        id: u16,
+        /// the bound value
         target: SnapVal,
-        /// the trap handler
+        /// object part
+        ext: Ext,
+    },
+    /// a `Map`/`Set`/`WeakMap`/`WeakSet`
+    Collection {
+        /// a `Set` (else a `Map`)
+        is_set: bool,
+        /// a weak collection
+        is_weak: bool,
+        /// entries in order, tombstones as `(Hole, Hole)`
+        entries: Vec<(SnapVal, SnapVal)>,
+        /// live iterators attached
+        iters: u32,
+        /// compaction epoch
+        epoch: u32,
+        /// object part
+        ext: Ext,
+    },
+    /// a `Promise`
+    Promise {
+        /// 0 pending, 1 fulfilled, 2 rejected
+        status: u8,
+        /// value / reason
+        value: SnapVal,
+        /// `[[AlreadyResolved]]`
+        already_resolved: bool,
+        /// pending reactions
+        reactions: Vec<SnapReaction>,
+        /// object part
+        ext: Ext,
+    },
+    /// a `Proxy`
+    Proxy {
+        /// the target
+        target: SnapVal,
+        /// the handler
         handler: SnapVal,
+        /// revoked
+        revoked: bool,
     },
-    /// a `RegExp`: its source, flags, and current `lastIndex`.
+    /// a `RegExp`
     RegExp {
-        /// the pattern source, as WTF-8 bytes (it may hold lone surrogates)
+        /// pattern source (WTF-8)
         source: Vec<u8>,
-        /// the flag string (e.g. `"gi"`)
+        /// flags
         flags: String,
-        /// the stateful `lastIndex` search position
+        /// `lastIndex`
         last_index: usize,
+        /// object part
+        ext: Ext,
     },
-    /// a `Symbol`: its description (identity is re-minted on restore but stays
-    /// consistent within the snapshot, since the cell is interned once).
+    /// a `Symbol`
     Symbol {
-        /// the symbol's description string
+        /// the description, in storage form
         description: String,
+        /// its `Symbol.for` key, when registered
+        registry_key: Option<String>,
     },
-    /// the contiguous byte backing of an `ArrayBuffer` (an external store is
-    /// captured as an owned copy).
-    Bytes(Vec<u8>),
-    /// a typed-array *view* over a `Bytes` cell: a reference to the backing bytes
-    /// plus the view's byte offset, element count, and element-kind index. The view
-    /// owns no element storage — on restore it is re-bound to the restored buffer so
-    /// sibling views keep aliasing the same bytes.
+    /// an `ArrayBuffer`'s bytes
+    Bytes {
+        /// the bytes
+        data: Vec<u8>,
+        /// a `SharedArrayBuffer` block
+        shared: bool,
+    },
+    /// a typed-array view
     TypedArray {
         /// reference to the backing `Bytes` cell
         buffer: SnapVal,
-        /// reference to the `[[ViewedArrayBuffer]]` object cell
+        /// reference to the `[[ViewedArrayBuffer]]` object
         array_buffer: SnapVal,
-        /// byte offset of the first element within the buffer
+        /// byte offset
         byte_offset: u32,
         /// element count
         length: u32,
-        /// element-kind index (0..=8)
+        /// element kind
         kind: u8,
+        /// object part
+        ext: Ext,
     },
+    /// a suspended activation
+    Frame(Box<SnapFrame>),
+    /// a built-in object, by its path from a named root
+    Intrinsic(Vec<PathSeg>),
 }
 
 /// A captured object graph: the reachable cells (index-addressed) plus the
@@ -137,266 +333,777 @@ pub enum SnapCell {
 pub struct Snapshot {
     /// All reachable cells, in discovery order; references are by index here.
     pub cells: Vec<SnapCell>,
-    /// The roots, as indices into `cells` (a primitive root has no cell, so
-    /// roots that aren't heap objects are dropped — capture is for object graphs).
+    /// The roots, as indices into `cells` (primitive roots are dropped).
     pub roots: Vec<usize>,
 }
 
-/// Captures the object graph reachable from `roots` into a [`Snapshot`].
-/// Non-object roots (primitives) are skipped; object roots and everything they
-/// transitively reference (objects, arrays, strings) are serialized.
+/// Why a snapshot could not be taken, read, or restored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapError {
+    /// Bad magic, byte order or version.
+    BadHeader,
+    /// The envelope's checksum or length does not match its payload.
+    Corrupt,
+    /// The buffer ended mid-record.
+    Truncated,
+    /// Bytes left over after the last record.
+    TrailingBytes,
+    /// An unknown value/cell tag.
+    BadTag(u8),
+    /// Non-UTF-8 string bytes.
+    BadString,
+    /// A function id outside the target's function table.
+    BadFuncId {
+        /// the offending function-table index
+        func_id: u32,
+        /// the bound (`func_id` must be `< count`)
+        count: u32,
+    },
+    /// A reference to a cell index that does not exist.
+    BadRef(usize),
+    /// A reference of the wrong kind (a typed array whose buffer is no byte
+    /// store, a reaction without a promise, …), or an out-of-range field.
+    BadValue(&'static str),
+    /// A suspended frame that does not fit its function (pc, registers,
+    /// handlers).
+    BadFrame(u32),
+    /// An intrinsic path the target cannot resolve.
+    UnknownIntrinsic(String),
+    /// The restored prototype links form a cycle.
+    ProtoCycle,
+    /// A cell kind no snapshot can carry.
+    Unsupported(&'static str),
+    /// Work is still queued (microtasks): snapshot at quiescence.
+    PendingJobs,
+}
+
+impl From<artifact::EnvelopeError> for SnapError {
+    fn from(e: artifact::EnvelopeError) -> Self {
+        use artifact::EnvelopeError as E;
+        match e {
+            E::Truncated => SnapError::Truncated,
+            E::BadChecksum | E::BadLength { .. } => SnapError::Corrupt,
+            E::BadMagic | E::BadOrder(_) | E::BadVersion(_) | E::BadFlags(_) => {
+                SnapError::BadHeader
+            }
+        }
+    }
+}
+
+// --- capture ---------------------------------------------------------------
+
+/// What a capture knows beyond the heap: which handles are built-ins (named
+/// by intrinsic path instead of copied) and which Symbols are registered.
+#[derive(Clone, Debug, Default)]
+pub struct CaptureCtx {
+    /// built-in objects, by handle
+    pub intrinsics: BTreeMap<Handle, Vec<PathSeg>>,
+    /// `Symbol.for` registry keys, by symbol handle
+    pub registered: BTreeMap<Handle, String>,
+}
+
+/// The realm-level intrinsic roots: `(root name, handle)` for each of the
+/// realm's own intrinsic prototypes that is set.
 #[must_use]
-pub fn capture(realm: &Realm, roots: &[Handle]) -> Snapshot {
-    let mut index_of: BTreeMap<Handle, usize> = BTreeMap::new();
-    let mut order: Vec<Handle> = Vec::new();
-    // Assigns an index to `h` (enqueuing it) on first sight.
-    let mut intern =
-        |index_of: &mut BTreeMap<Handle, usize>, order: &mut Vec<Handle>, h: Handle| -> usize {
-            if let Some(i) = index_of.get(&h) {
-                *i
-            } else {
-                let i = order.len();
-                index_of.insert(h, i);
-                order.push(h);
-                i
+pub fn realm_roots(realm: &Realm) -> Vec<(String, Handle)> {
+    let i = realm.intrinsics_snapshot();
+    [
+        ("realm:Object.prototype", i.default_object_proto),
+        ("realm:Array.prototype", i.array_proto),
+        ("realm:Promise.prototype", i.promise_proto),
+        ("realm:Function.prototype", i.function_proto),
+        ("realm:Symbol.prototype", i.symbol_proto),
+        ("realm:String.prototype", i.string_proto),
+        ("realm:BigInt.prototype", i.bigint_proto),
+        ("realm:Number.prototype", i.number_proto),
+        ("realm:Boolean.prototype", i.boolean_proto),
+        ("realm:TypedArray", i.typed_array),
+        ("realm:ThrowTypeError", i.throw_type_error),
+    ]
+    .into_iter()
+    .filter_map(|(n, h)| Some((String::from(n), h?)))
+    .collect()
+}
+
+impl CaptureCtx {
+    /// A context naming the realm's own intrinsic prototypes (see
+    /// [`realm_roots`]).
+    #[must_use]
+    pub fn for_realm(realm: &Realm) -> Self {
+        let mut ctx = CaptureCtx::default();
+        for (name, h) in realm_roots(realm) {
+            ctx.intrinsics
+                .entry(h)
+                .or_insert_with(|| alloc::vec![PathSeg::Root(name)]);
+        }
+        ctx
+    }
+}
+
+/// Follows `path` (its first segment must be a [`PathSeg::Root`], resolved by
+/// `root`) through raw own properties and prototype links — no getter runs.
+pub fn resolve_path(
+    realm: &Realm,
+    path: &[PathSeg],
+    root: &dyn Fn(&str) -> Option<Handle>,
+) -> Option<Handle> {
+    let (first, rest) = path.split_first()?;
+    let PathSeg::Root(name) = first else {
+        return None;
+    };
+    let mut cur = root(name)?;
+    for seg in rest {
+        let next = match seg {
+            PathSeg::Root(_) => return None,
+            PathSeg::Proto => realm.object_proto(cur)?,
+            PathSeg::Key(k) => {
+                let o = realm.snap_props(cur)?;
+                if o.accessor(k).is_some() {
+                    return None;
+                }
+                Handle::from_raw(o.get(k)?.as_handle()?)
+            }
+            PathSeg::Getter(k) => {
+                Handle::from_raw(realm.snap_props(cur)?.accessor(k)?.0.as_handle()?)
+            }
+            PathSeg::Setter(k) => {
+                Handle::from_raw(realm.snap_props(cur)?.accessor(k)?.1.as_handle()?)
             }
         };
+        cur = next;
+    }
+    Some(cur)
+}
 
-    let mut root_indices = Vec::new();
-    for r in roots {
-        // Only value cells (string/date/bigint/array/object) are serializable roots.
-        let serializable = realm.is_string_handle(*r)
-            || realm.date_at(*r).is_some()
-            || realm.is_bigint(*r)
-            || realm.vm_function(*r).is_some()
-            || realm.collection_is_set(*r).is_some()
-            || realm.is_promise(*r)
-            || realm.proxy_at(*r).is_some()
-            || realm.regexp_flags(*r).is_some()
-            || realm.symbol_at(*r).is_some()
-            || realm.array_elements(*r).is_some()
-            || realm.bytes_at(*r).is_some()
-            || realm.typed_kind(*r).is_some()
-            || realm.object_keys(*r).is_some();
-        if serializable {
-            root_indices.push(intern(&mut index_of, &mut order, *r));
+/// Captures the object graph reachable from `roots`, naming the realm's own
+/// intrinsic prototypes by path (see [`CaptureCtx::for_realm`]).
+///
+/// # Errors
+/// [`SnapError::Unsupported`] when the graph reaches a cell no snapshot can
+/// carry.
+pub fn capture(realm: &mut Realm, roots: &[Handle]) -> Result<Snapshot, SnapError> {
+    let ctx = CaptureCtx::for_realm(realm);
+    capture_with(realm, roots, &ctx)
+}
+
+struct Cap<'a> {
+    ctx: &'a CaptureCtx,
+    index_of: BTreeMap<Handle, usize>,
+    order: Vec<Handle>,
+}
+
+impl Cap<'_> {
+    fn intern(&mut self, h: Handle) -> usize {
+        if let Some(i) = self.index_of.get(&h) {
+            return *i;
+        }
+        let i = self.order.len();
+        self.index_of.insert(h, i);
+        self.order.push(h);
+        i
+    }
+
+    fn val(&mut self, v: NanBox) -> SnapVal {
+        if v.is_hole() {
+            return SnapVal::Hole;
+        }
+        if v.is_empty_completion() {
+            return SnapVal::Empty;
+        }
+        if v.is_tdz() {
+            return SnapVal::Tdz;
+        }
+        match v.unpack() {
+            Unpacked::Undefined => SnapVal::Undefined,
+            Unpacked::Null => SnapVal::Null,
+            Unpacked::Bool(b) => SnapVal::Bool(b),
+            Unpacked::Number(n) => SnapVal::Number(n),
+            Unpacked::Handle(raw) => SnapVal::Ref(self.intern(Handle::from_raw(raw))),
         }
     }
 
-    // BFS: serialize each cell, interning child handles as we discover them.
-    let mut cells: Vec<SnapCell> = Vec::new();
-    let mut pos = 0;
-    while pos < order.len() {
-        let h = order[pos];
-        pos += 1;
-        let cell = if let Some(s) = realm.string_value(h) {
-            SnapCell::Str(s)
-        } else if let Some(ms) = realm.date_at(h) {
-            SnapCell::Date(ms)
-        } else if let Some(bi) = realm.bigint_at(h) {
-            SnapCell::BigInt(bi.to_str_radix(10))
-        } else if let Some((func_id, caps)) = realm.vm_function(h) {
-            let captures = caps
-                .iter()
-                .map(|v| snap_val(*v, &mut index_of, &mut order, &mut intern))
-                .collect();
-            SnapCell::VmFunction { func_id, captures }
-        } else if let Some(is_set) = realm.collection_is_set(h) {
-            let entries = realm
-                .collection_entries(h)
-                .unwrap_or_default()
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        snap_val(*k, &mut index_of, &mut order, &mut intern),
-                        snap_val(*v, &mut index_of, &mut order, &mut intern),
-                    )
-                })
-                .collect();
-            SnapCell::Collection { is_set, entries }
-        } else if let Some(s) = realm.promise_state(h) {
-            let (status, value) = {
-                let status = match s.status {
-                    crate::cell::PromiseStatus::Pending => 0u8,
-                    crate::cell::PromiseStatus::Fulfilled => 1,
-                    crate::cell::PromiseStatus::Rejected => 2,
-                };
-                (status, s.value)
-            };
-            let value = snap_val(value, &mut index_of, &mut order, &mut intern);
-            SnapCell::Promise { status, value }
-        } else if let Some((target, handler)) = realm.proxy_at(h) {
-            let target = snap_val(
-                NanBox::handle(target.to_raw()),
-                &mut index_of,
-                &mut order,
-                &mut intern,
-            );
-            let handler = snap_val(
-                NanBox::handle(handler.to_raw()),
-                &mut index_of,
-                &mut order,
-                &mut intern,
-            );
-            SnapCell::Proxy { target, handler }
-        } else if let Some((_, flags)) = realm.regexp_at(h) {
-            SnapCell::RegExp {
-                // WTF-8, so a surrogate-bearing pattern survives the round trip.
-                source: realm.regexp_source_bytes(h).unwrap_or_default(),
-                flags,
-                last_index: realm.regex_last_index(h),
+    fn href(&mut self, h: Handle) -> SnapVal {
+        SnapVal::Ref(self.intern(h))
+    }
+
+    fn key(&mut self, realm: &Realm, k: String) -> Result<SnapKey, SnapError> {
+        if let Some(idstr) = k.strip_prefix(crate::shape::SYMBOL_KEY_PREFIX) {
+            let sym = idstr
+                .parse::<u64>()
+                .ok()
+                .and_then(|id| realm.symbol_for_id(id))
+                .ok_or(SnapError::BadValue("symbol key without a live symbol"))?;
+            return Ok(SnapKey::Sym(self.intern(sym)));
+        }
+        Ok(SnapKey::Str(k))
+    }
+
+    /// The object part of `h` (own properties from its inline object or
+    /// auxiliary object, prototype, integrity).
+    fn ext(&mut self, realm: &Realm, h: Handle) -> Result<Ext, SnapError> {
+        type RawProp = (String, Result<NanBox, (NanBox, NanBox)>, u8);
+        let raw: Vec<RawProp> = match realm.snap_props(h) {
+            None => Vec::new(),
+            Some(o) => {
+                let mut keys: Vec<String> = o.all_keys().into_iter().map(String::from).collect();
+                for k in o.accessor_keys() {
+                    if !keys.iter().any(|x| x == k) {
+                        keys.push(String::from(k));
+                    }
+                }
+                keys.into_iter()
+                    .filter_map(|k| {
+                        let mut flags = 0;
+                        if o.is_hidden(&k) {
+                            flags |= PROP_HIDDEN;
+                        }
+                        if o.is_non_configurable(&k) {
+                            flags |= PROP_NONCONFIG;
+                        }
+                        if let Some((g, s)) = o.accessor(&k) {
+                            return Some((k, Err((g, s)), flags));
+                        }
+                        if o.is_readonly(&k) {
+                            flags |= PROP_READONLY;
+                        }
+                        let v = o.get(&k)?;
+                        Some((k, Ok(v), flags))
+                    })
+                    .collect()
             }
-        } else if let Some((description, _id)) = realm.symbol_at(h) {
-            SnapCell::Symbol { description }
-        } else if let Some(kind) = realm.typed_kind(h) {
-            // A typed-array view: capture a reference to its backing bytes cell plus
-            // its geometry. The bytes cell is interned (and captured) as a child.
-            let buffer = realm.typed_buffer(h).map_or(SnapVal::Null, |b| {
-                snap_val(
-                    NanBox::handle(b.to_raw()),
-                    &mut index_of,
-                    &mut order,
-                    &mut intern,
-                )
-            });
-            // The `[[ViewedArrayBuffer]]` object is interned as a child so its
-            // identity (shared across sibling views) round-trips.
-            let array_buffer = realm.typed_array_object(h).map_or(SnapVal::Null, |b| {
-                snap_val(
-                    NanBox::handle(b.to_raw()),
-                    &mut index_of,
-                    &mut order,
-                    &mut intern,
-                )
-            });
+        };
+        let mut props = Vec::with_capacity(raw.len());
+        for (k, v, flags) in raw {
+            let key = self.key(realm, k)?;
+            let value = match v {
+                Ok(v) => PropVal::Data(self.val(v)),
+                Err((g, s)) => PropVal::Accessor(self.val(g), self.val(s)),
+            };
+            props.push(SnapProp { key, value, flags });
+        }
+        let proto = Some(match realm.object_proto(h) {
+            Some(p) => self.href(p),
+            None => SnapVal::Null,
+        });
+        let integrity = if realm.is_frozen(h) {
+            INTEGRITY_FROZEN
+        } else if realm.is_sealed(h) {
+            INTEGRITY_SEALED
+        } else if !realm.is_extensible(h) {
+            INTEGRITY_NON_EXTENSIBLE
+        } else {
+            0
+        };
+        Ok(Ext {
+            props,
+            proto,
+            integrity,
+        })
+    }
+
+    fn cell(&mut self, realm: &mut Realm, h: Handle) -> Result<SnapCell, SnapError> {
+        if let Some(path) = self.ctx.intrinsics.get(&h) {
+            return Ok(SnapCell::Intrinsic(path.clone()));
+        }
+        let kind = realm
+            .snap_kind(h)
+            .ok_or(SnapError::Unsupported("a stale handle"))?;
+        if realm.snap_has_host_state(h) {
+            return Err(SnapError::Unsupported(
+                "an object carrying embedder native state",
+            ));
+        }
+        Ok(match kind {
+            SnapKind::Env | SnapKind::HostFn | SnapKind::TemporalData => {
+                return Err(SnapError::Unsupported(kind.name()));
+            }
+            SnapKind::Object => SnapCell::Object(self.ext(realm, h)?),
+            SnapKind::Str => SnapCell::Str(realm.string_bytes(h).unwrap_or_default()),
+            SnapKind::Array => {
+                let (elems, sparse) = realm.snap_array(h).unwrap_or_default();
+                let elems = elems.into_iter().map(|v| self.val(v)).collect();
+                SnapCell::Array {
+                    elems,
+                    sparse_len: sparse.map(|n| n as u32),
+                    ext: self.ext(realm, h)?,
+                }
+            }
+            SnapKind::Box => {
+                SnapCell::Box(self.val(realm.box_value(h).unwrap_or(NanBox::undefined())))
+            }
+            SnapKind::Bytes => SnapCell::Bytes {
+                data: realm.bytes_at(h).map(<[u8]>::to_vec).unwrap_or_default(),
+                shared: realm.snap_bytes_shared(h),
+            },
+            SnapKind::TypedArray => {
+                let buffer = realm
+                    .typed_buffer(h)
+                    .map_or(SnapVal::Null, |b| self.href(b));
+                let array_buffer = realm
+                    .typed_array_object(h)
+                    .map_or(SnapVal::Null, |b| self.href(b));
+                SnapCell::TypedArray {
+                    buffer,
+                    array_buffer,
+                    byte_offset: realm.typed_byte_offset(h).unwrap_or(0) as u32,
+                    length: realm.typed_len(h).unwrap_or(0) as u32,
+                    kind: realm.typed_kind(h).unwrap_or(0),
+                    ext: self.ext(realm, h)?,
+                }
+            }
+            SnapKind::VmFunction => {
+                realm.snap_materialize(h);
+                let (func_id, caps) = realm
+                    .vm_function(h)
+                    .map(|(f, c)| (f, c.to_vec()))
+                    .unwrap_or_default();
+                let captures = caps.into_iter().map(|v| self.val(v)).collect();
+                SnapCell::VmFunction {
+                    func_id,
+                    captures,
+                    ext: self.ext(realm, h)?,
+                }
+            }
+            SnapKind::Native => SnapCell::Native {
+                id: realm.native_at(h).unwrap_or(0),
+                ext: self.ext(realm, h)?,
+            },
+            SnapKind::BoundNative => {
+                let (id, t) = realm
+                    .bound_native_at(h)
+                    .ok_or(SnapError::Unsupported("a stale handle"))?;
+                SnapCell::BoundNative {
+                    id,
+                    target: self.href(t),
+                    ext: self.ext(realm, h)?,
+                }
+            }
+            SnapKind::Promise => {
+                let (status, value, already_resolved, reactions) = {
+                    let s = realm
+                        .promise_state(h)
+                        .ok_or(SnapError::Unsupported("a stale handle"))?;
+                    let status = match s.status {
+                        PromiseStatus::Pending => 0u8,
+                        PromiseStatus::Fulfilled => 1,
+                        PromiseStatus::Rejected => 2,
+                    };
+                    let rs: Vec<_> = s
+                        .reactions
+                        .iter()
+                        .map(|r| {
+                            (
+                                r.on_fulfilled,
+                                r.on_rejected,
+                                r.result,
+                                r.finally,
+                                r.resume,
+                                r.cap,
+                            )
+                        })
+                        .collect();
+                    (status, s.value, s.already_resolved, rs)
+                };
+                let value = self.val(value);
+                let reactions = reactions
+                    .into_iter()
+                    .map(|(f, r, res, finally, resume, cap)| SnapReaction {
+                        on_fulfilled: self.val(f),
+                        on_rejected: self.val(r),
+                        result: self.href(res),
+                        finally,
+                        resume,
+                        cap: cap.map(|(a, b)| (self.val(a), self.val(b))),
+                    })
+                    .collect();
+                SnapCell::Promise {
+                    status,
+                    value,
+                    already_resolved,
+                    reactions,
+                    ext: self.ext(realm, h)?,
+                }
+            }
+            SnapKind::Date => SnapCell::Date {
+                ms: realm.date_at(h).unwrap_or(f64::NAN),
+                ext: self.ext(realm, h)?,
+            },
+            SnapKind::RegExp => SnapCell::RegExp {
+                source: realm.regexp_source_bytes(h).unwrap_or_default(),
+                flags: realm.regexp_at(h).map(|(_, f)| f).unwrap_or_default(),
+                last_index: realm.regex_last_index(h),
+                ext: self.ext(realm, h)?,
+            },
+            SnapKind::Collection => {
+                let (is_set, is_weak, entries, iters, epoch) = realm
+                    .snap_collection(h)
+                    .ok_or(SnapError::Unsupported("a stale handle"))?;
+                let entries = entries
+                    .into_iter()
+                    .map(|(k, v)| (self.val(k), self.val(v)))
+                    .collect();
+                SnapCell::Collection {
+                    is_set,
+                    is_weak,
+                    entries,
+                    iters,
+                    epoch,
+                    ext: self.ext(realm, h)?,
+                }
+            }
+            SnapKind::Symbol => {
+                let (description, _) = realm
+                    .symbol_at(h)
+                    .ok_or(SnapError::Unsupported("a stale handle"))?;
+                SnapCell::Symbol {
+                    description,
+                    registry_key: self.ctx.registered.get(&h).cloned(),
+                }
+            }
+            SnapKind::BigInt => SnapCell::BigInt(
+                realm
+                    .bigint_at(h)
+                    .map(|b| b.to_str_radix(10))
+                    .unwrap_or_default(),
+            ),
+            SnapKind::Frame => {
+                let f = realm
+                    .snap_frame(h)
+                    .ok_or(SnapError::Unsupported("a stale handle"))?;
+                let (func, pc, dst, state) = (f.func, f.pc, f.dst, f.state);
+                let regs = f.regs.clone();
+                let handlers: Vec<(u32, u16)> =
+                    f.handlers.iter().map(|(t, r)| (*t as u32, *r)).collect();
+                let (aux, rf, callee) = (f.aux, f.resume_fns, f.callee);
+                SnapCell::Frame(Box::new(SnapFrame {
+                    func,
+                    pc,
+                    dst,
+                    state,
+                    regs: regs.into_iter().map(|v| self.val(v)).collect(),
+                    handlers,
+                    aux: self.val(aux),
+                    resume_fns: (self.val(rf.0), self.val(rf.1)),
+                    callee: self.val(callee),
+                }))
+            }
+            SnapKind::Proxy => {
+                let (t, hd) = realm
+                    .proxy_at(h)
+                    .ok_or(SnapError::Unsupported("a stale handle"))?;
+                SnapCell::Proxy {
+                    target: self.href(t),
+                    handler: self.href(hd),
+                    revoked: realm.proxy_revoked(h),
+                }
+            }
+        })
+    }
+}
+
+/// Captures the object graph reachable from `roots` into a [`Snapshot`],
+/// naming the built-ins in `ctx` by path. Primitive roots are skipped.
+///
+/// # Errors
+/// [`SnapError::Unsupported`] when the graph reaches a cell no snapshot can
+/// carry (the error names its kind).
+pub fn capture_with(
+    realm: &mut Realm,
+    roots: &[Handle],
+    ctx: &CaptureCtx,
+) -> Result<Snapshot, SnapError> {
+    let mut cap = Cap {
+        ctx,
+        index_of: BTreeMap::new(),
+        order: Vec::new(),
+    };
+    let mut root_indices = Vec::with_capacity(roots.len());
+    for r in roots {
+        if realm.snap_kind(*r).is_some() {
+            root_indices.push(cap.intern(*r));
+        }
+    }
+    let mut cells = Vec::new();
+    let mut pos = 0;
+    while pos < cap.order.len() {
+        let h = cap.order[pos];
+        pos += 1;
+        cells.push(cap.cell(realm, h)?);
+    }
+    Ok(Snapshot {
+        cells,
+        roots: root_indices,
+    })
+}
+
+// --- restore ---------------------------------------------------------------
+
+/// The shape of a function the restore checks a suspended frame against.
+#[derive(Clone, Copy, Debug)]
+pub struct FnInfo {
+    /// registers its body uses
+    pub n_regs: usize,
+    /// its instruction count
+    pub n_ops: usize,
+}
+
+/// What a restore needs from the runtime it restores into.
+pub trait RestoreHost {
+    /// The built-in at `path` in the target (`None`: unknown).
+    fn intrinsic(&mut self, realm: &mut Realm, path: &[PathSeg]) -> Option<Handle>;
+    /// The symbol registered under `key` in the target, made (and registered)
+    /// now when absent.
+    fn registered_symbol(&mut self, realm: &mut Realm, key: &str, description: &str) -> Handle;
+    /// Whether `func_id` names a function of the target's table.
+    fn has_function(&self, realm: &Realm, func_id: u32) -> bool;
+    /// The target's function `func_id`, for checking a suspended frame
+    /// (`None`: frames cannot be restored here).
+    fn function(&self, func_id: u32) -> Option<FnInfo>;
+}
+
+/// The realm-only [`RestoreHost`]: resolves the realm's own intrinsic
+/// prototypes ([`realm_roots`]); accepts any function id the realm registered
+/// (or any, when the realm has no function table, as a bare data realm); makes
+/// registered symbols fresh; refuses suspended frames (it has no function
+/// table to check them against).
+pub struct RealmOnly;
+
+impl RestoreHost for RealmOnly {
+    fn intrinsic(&mut self, realm: &mut Realm, path: &[PathSeg]) -> Option<Handle> {
+        let roots = realm_roots(realm);
+        resolve_path(realm, path, &|n| {
+            roots.iter().find(|(name, _)| name == n).map(|(_, h)| *h)
+        })
+    }
+    fn registered_symbol(&mut self, realm: &mut Realm, _key: &str, description: &str) -> Handle {
+        realm.new_symbol(description)
+    }
+    fn has_function(&self, realm: &Realm, func_id: u32) -> bool {
+        let n = realm.snap_fn_count();
+        n == 0 || (func_id as usize) < n
+    }
+    fn function(&self, _func_id: u32) -> Option<FnInfo> {
+        None
+    }
+}
+
+/// Restores a [`Snapshot`] into `realm` with the realm-only host
+/// ([`RealmOnly`]), returning the new root handles.
+///
+/// # Errors
+/// [`SnapError`] for a snapshot that does not fit the realm or is malformed.
+pub fn restore(realm: &mut Realm, snap: &Snapshot) -> Result<Vec<Handle>, SnapError> {
+    restore_with(realm, snap, &mut RealmOnly)
+}
+
+/// Checks that every reference of `snap` names a cell that exists, and every
+/// root too — the structural half of the untrusted-load verifier (the rest
+/// needs the target, see [`restore_with`]).
+///
+/// # Errors
+/// [`SnapError::BadRef`] for the first dangling reference.
+pub fn verify(snap: &Snapshot) -> Result<(), SnapError> {
+    let n = snap.cells.len();
+    let chk = |v: &SnapVal| match v {
+        SnapVal::Ref(i) if *i >= n => Err(SnapError::BadRef(*i)),
+        _ => Ok(()),
+    };
+    let chk_ext = |e: &Ext| -> Result<(), SnapError> {
+        for p in &e.props {
+            if let SnapKey::Sym(i) = p.key
+                && i >= n
+            {
+                return Err(SnapError::BadRef(i));
+            }
+            match &p.value {
+                PropVal::Data(v) => chk(v)?,
+                PropVal::Accessor(g, s) => {
+                    chk(g)?;
+                    chk(s)?;
+                }
+            }
+        }
+        e.proto.as_ref().map_or(Ok(()), chk)
+    };
+    for r in &snap.roots {
+        if *r >= n {
+            return Err(SnapError::BadRef(*r));
+        }
+    }
+    for c in &snap.cells {
+        match c {
+            SnapCell::Str(_)
+            | SnapCell::BigInt(_)
+            | SnapCell::Symbol { .. }
+            | SnapCell::Bytes { .. }
+            | SnapCell::Intrinsic(_) => {}
+            SnapCell::Box(v) => chk(v)?,
+            SnapCell::Object(e)
+            | SnapCell::Date { ext: e, .. }
+            | SnapCell::Native { ext: e, .. }
+            | SnapCell::RegExp { ext: e, .. } => chk_ext(e)?,
+            SnapCell::Array { elems, ext, .. } => {
+                elems.iter().try_for_each(chk)?;
+                chk_ext(ext)?;
+            }
+            SnapCell::VmFunction { captures, ext, .. } => {
+                captures.iter().try_for_each(chk)?;
+                chk_ext(ext)?;
+            }
+            SnapCell::BoundNative { target, ext, .. } => {
+                chk(target)?;
+                chk_ext(ext)?;
+            }
+            SnapCell::Collection { entries, ext, .. } => {
+                for (k, v) in entries {
+                    chk(k)?;
+                    chk(v)?;
+                }
+                chk_ext(ext)?;
+            }
+            SnapCell::Promise {
+                value,
+                reactions,
+                ext,
+                ..
+            } => {
+                chk(value)?;
+                for r in reactions {
+                    chk(&r.on_fulfilled)?;
+                    chk(&r.on_rejected)?;
+                    chk(&r.result)?;
+                    if let Some((a, b)) = &r.cap {
+                        chk(a)?;
+                        chk(b)?;
+                    }
+                }
+                chk_ext(ext)?;
+            }
+            SnapCell::Proxy {
+                target, handler, ..
+            } => {
+                chk(target)?;
+                chk(handler)?;
+            }
             SnapCell::TypedArray {
                 buffer,
                 array_buffer,
-                byte_offset: realm.typed_byte_offset(h).unwrap_or(0) as u32,
-                length: realm.typed_len(h).unwrap_or(0) as u32,
-                kind,
+                ext,
+                ..
+            } => {
+                chk(buffer)?;
+                chk(array_buffer)?;
+                chk_ext(ext)?;
             }
-        } else if let Some(bytes) = realm.bytes_at(h) {
-            SnapCell::Bytes(bytes.to_vec())
-        } else if let Some(v) = realm.box_value(h) {
-            // A binding cell restores as a one-element array cell, which the
-            // cell ops read and write alike.
-            SnapCell::Array(alloc::vec![snap_val(
-                v,
-                &mut index_of,
-                &mut order,
-                &mut intern
-            )])
-        } else if let Some(elems) = realm.array_elements(h).map(<[_]>::to_vec) {
-            let vals = elems
-                .iter()
-                .map(|v| snap_val(*v, &mut index_of, &mut order, &mut intern))
-                .collect();
-            SnapCell::Array(vals)
-        } else if realm.is_object_cell(h) {
-            // All own *data* properties, including non-enumerable + internal slots
-            // (private `#` fields and accessor keys are handled separately). Each
-            // pair records whether the property is hidden (non-enumerable).
-            let accessor_keys = realm.object_accessor_keys(h);
-            let props = realm
-                .object_all_keys(h)
-                .into_iter()
-                .filter(|k| !k.starts_with('#') && !accessor_keys.contains(k))
-                .map(|k| {
-                    let v = realm.get_property(h, &k).unwrap_or(NanBox::undefined());
-                    let sv = snap_val(v, &mut index_of, &mut order, &mut intern);
-                    let hidden = !realm.property_is_enumerable(h, &k);
-                    (k, sv, hidden)
-                })
-                .collect();
-            // Accessor (getter/setter) properties: capture each function reference.
-            let accessors = accessor_keys
-                .into_iter()
-                .filter(|k| !k.starts_with('#'))
-                .filter_map(|k| {
-                    let (g, s) = realm.accessor(h, &k)?;
-                    let gv = snap_val(g, &mut index_of, &mut order, &mut intern);
-                    let sv = snap_val(s, &mut index_of, &mut order, &mut intern);
-                    let hidden = !realm.property_is_enumerable(h, &k);
-                    Some((k, gv, sv, hidden))
-                })
-                .collect();
-            // The `[[Prototype]]` link (captured as a ref, or Null when absent).
-            let proto = match realm.object_proto(h) {
-                Some(p) => snap_val(
-                    NanBox::handle(p.to_raw()),
-                    &mut index_of,
-                    &mut order,
-                    &mut intern,
-                ),
-                None => SnapVal::Null,
-            };
-            SnapCell::Object {
-                props,
-                accessors,
-                proto,
+            SnapCell::Frame(f) => {
+                f.regs.iter().try_for_each(chk)?;
+                chk(&f.aux)?;
+                chk(&f.resume_fns.0)?;
+                chk(&f.resume_fns.1)?;
+                chk(&f.callee)?;
             }
-        } else {
-            // An unsupported cell kind: record it as an empty object so indices
-            // stay aligned (its references are dropped).
-            SnapCell::Object {
-                props: Vec::new(),
-                accessors: Vec::new(),
-                proto: SnapVal::Null,
-            }
-        };
-        cells.push(cell);
+        }
     }
+    Ok(())
+}
 
-    Snapshot {
-        cells,
-        roots: root_indices,
+struct Rest<'a> {
+    handles: &'a [Handle],
+}
+
+impl Rest<'_> {
+    fn val(&self, v: &SnapVal) -> Result<NanBox, SnapError> {
+        Ok(match v {
+            SnapVal::Undefined => NanBox::undefined(),
+            SnapVal::Null => NanBox::null(),
+            SnapVal::Bool(b) => NanBox::boolean(*b),
+            SnapVal::Number(n) => NanBox::number(*n),
+            SnapVal::Hole => NanBox::hole(),
+            SnapVal::Empty => NanBox::empty_completion(),
+            SnapVal::Tdz => NanBox::tdz(),
+            SnapVal::Ref(i) => NanBox::handle(self.handle_at(*i)?.to_raw()),
+        })
+    }
+    fn handle_at(&self, i: usize) -> Result<Handle, SnapError> {
+        self.handles.get(i).copied().ok_or(SnapError::BadRef(i))
+    }
+    fn handle(&self, v: &SnapVal, what: &'static str) -> Result<Handle, SnapError> {
+        match v {
+            SnapVal::Ref(i) => self.handle_at(*i),
+            _ => Err(SnapError::BadValue(what)),
+        }
     }
 }
 
-/// Serializes a `NanBox`, interning a heap reference into the snapshot.
-fn snap_val(
-    v: NanBox,
-    index_of: &mut BTreeMap<Handle, usize>,
-    order: &mut Vec<Handle>,
-    intern: &mut impl FnMut(&mut BTreeMap<Handle, usize>, &mut Vec<Handle>, Handle) -> usize,
-) -> SnapVal {
-    match v.unpack() {
-        Unpacked::Undefined => SnapVal::Undefined,
-        Unpacked::Null => SnapVal::Null,
-        Unpacked::Bool(b) => SnapVal::Bool(b),
-        Unpacked::Number(n) => SnapVal::Number(n),
-        Unpacked::Handle(raw) => SnapVal::Ref(intern(index_of, order, Handle::from_raw(raw))),
-    }
+/// Whether `k` may be the referent of an object-typed slot (a proxy target,
+/// a prototype, a typed array's buffer object).
+fn is_objectish(k: Option<SnapKind>) -> bool {
+    !matches!(
+        k,
+        None | Some(
+            SnapKind::Str
+                | SnapKind::Symbol
+                | SnapKind::BigInt
+                | SnapKind::Box
+                | SnapKind::Bytes
+                | SnapKind::Frame
+                | SnapKind::Env
+                | SnapKind::TemporalData
+        )
+    )
 }
 
-/// Restores a [`Snapshot`] into `realm`, returning the new root handles.
+/// Restores a [`Snapshot`] into `realm` through `host`, returning the new root
+/// handles.
 ///
-/// Two passes: allocate every cell empty (so references can be resolved to live
-/// handles), then fill in each cell's contents — the relocation step, where the
-/// serialized indices become freshly-allocated handles. Cycles are handled
-/// because all targets exist before any reference is written.
-#[must_use]
-pub fn restore(realm: &mut Realm, snap: &Snapshot) -> Vec<Handle> {
-    // Pass 1: allocate a handle per cell (strings are immutable, built now).
+/// Two passes: allocate every cell empty (so references can be resolved to
+/// live handles), then fill in each cell's contents — the relocation step,
+/// where the serialized indices become freshly-allocated handles. Cycles are
+/// handled because all targets exist before any reference is written; the
+/// integrity levels (`freeze`, …) are applied last, once every property is in.
+///
+/// # Errors
+/// [`SnapError`] for a malformed snapshot or one that does not fit the target
+/// (see the module docs). Cells allocated before the error are left to the
+/// collector.
+pub fn restore_with(
+    realm: &mut Realm,
+    snap: &Snapshot,
+    host: &mut dyn RestoreHost,
+) -> Result<Vec<Handle>, SnapError> {
+    verify(snap)?;
+    // Pass 1: a handle per cell.
     let mut handles: Vec<Handle> = Vec::with_capacity(snap.cells.len());
     for c in &snap.cells {
         let h = match c {
-            SnapCell::Str(s) => realm.new_string(s),
-            SnapCell::Date(ms) => realm.new_date(*ms),
+            SnapCell::Str(s) => realm.new_string_wtf8(s.clone()),
+            SnapCell::Date { ms, .. } => realm.new_date(*ms),
             SnapCell::BigInt(s) => {
-                let bi = crate::bignum::BigInt::from_str_radix(s, 10).unwrap_or_default();
+                let bi = crate::bignum::BigInt::from_str_radix(s, 10)
+                    .ok_or(SnapError::BadValue("bigint digits"))?;
                 realm.new_bigint(bi)
             }
-            SnapCell::Array(_) => realm.new_array(Vec::new()),
-            SnapCell::Object { .. } => realm.new_object(),
-            // Captures are filled in pass 2 (they may reference the closure).
-            SnapCell::VmFunction { func_id, .. } => realm.new_vm_function(*func_id, Vec::new()),
+            SnapCell::Array { .. } => realm.new_array(Vec::new()),
+            SnapCell::Box(_) => realm.new_box(),
+            SnapCell::Object(_) => realm.new_object(),
+            SnapCell::VmFunction { func_id, .. } => {
+                if !host.has_function(realm, *func_id) {
+                    return Err(SnapError::BadFuncId {
+                        func_id: *func_id,
+                        count: realm.snap_fn_count() as u32,
+                    });
+                }
+                realm.new_vm_function(*func_id, Vec::new())
+            }
+            SnapCell::Native { id, .. } => realm.new_native(*id),
+            SnapCell::BoundNative { id, .. } => {
+                // A placeholder target, rebound in pass 2.
+                let d = realm.new_object();
+                realm.new_bound_native(*id, d)
+            }
             SnapCell::Collection { is_set, .. } => realm.new_collection(*is_set),
             SnapCell::Promise { .. } => realm.new_promise(),
             SnapCell::Proxy { .. } => {
-                // A placeholder proxy (a dummy object for both slots); pass 2 fills
-                // in the real target/handler once every cell's handle exists.
                 let d = realm.new_object();
                 realm.new_proxy(d, d)
             }
@@ -404,22 +1111,35 @@ pub fn restore(realm: &mut Realm, snap: &Snapshot) -> Vec<Handle> {
                 source,
                 flags,
                 last_index,
+                ..
             } => {
                 let h = realm.new_regexp(source, flags);
                 realm.set_regex_last_index(h, *last_index);
                 h
             }
-            SnapCell::Symbol { description } => realm.new_symbol(description),
-            SnapCell::Bytes(data) => realm.new_bytes(data.clone()),
+            SnapCell::Symbol {
+                description,
+                registry_key,
+            } => match registry_key {
+                Some(k) => host.registered_symbol(realm, k, description),
+                None => realm.new_symbol(description),
+            },
+            SnapCell::Bytes { data, shared } => {
+                if *shared {
+                    realm.snap_new_shared_bytes(data)
+                } else {
+                    realm.new_bytes(data.clone())
+                }
+            }
             SnapCell::TypedArray {
                 byte_offset,
                 length,
                 kind,
                 ..
             } => {
-                // A placeholder over a temporary empty bytes cell; pass 2 rebinds the
-                // real backing buffer and viewed-buffer object once every cell's
-                // handle exists.
+                if usize::from(*kind) >= 12 {
+                    return Err(SnapError::BadValue("typed-array kind"));
+                }
                 let placeholder = realm.new_bytes(Vec::new());
                 realm.new_typed_array(
                     placeholder,
@@ -429,279 +1149,182 @@ pub fn restore(realm: &mut Realm, snap: &Snapshot) -> Vec<Handle> {
                     *kind,
                 )
             }
+            SnapCell::Frame(f) => {
+                let info = host.function(f.func).ok_or(SnapError::BadFrame(f.func))?;
+                let fits = (f.pc as usize) <= info.n_ops
+                    && (f.dst as usize) < info.n_regs.max(1)
+                    && f.handlers
+                        .iter()
+                        .all(|(t, r)| (*t as usize) <= info.n_ops && (*r as usize) < info.n_regs);
+                if !fits {
+                    return Err(SnapError::BadFrame(f.func));
+                }
+                realm.new_vm_frame(VmFrame {
+                    func: f.func,
+                    pc: f.pc,
+                    dst: f.dst,
+                    state: f.state,
+                    regs: Vec::new(),
+                    handlers: Vec::new(),
+                    aux: NanBox::undefined(),
+                    resume_fns: (NanBox::undefined(), NanBox::undefined()),
+                    callee: NanBox::undefined(),
+                })
+            }
+            SnapCell::Intrinsic(path) => {
+                if path.is_empty() {
+                    return Err(SnapError::BadValue("empty intrinsic path"));
+                }
+                host.intrinsic(realm, path)
+                    .ok_or_else(|| SnapError::UnknownIntrinsic(path_text(path)))?
+            }
         };
         handles.push(h);
     }
 
-    // Pass 2: fill arrays and objects, resolving refs to the new handles.
-    let resolve = |sv: &SnapVal, handles: &[Handle]| -> NanBox {
-        match sv {
-            SnapVal::Undefined => NanBox::undefined(),
-            SnapVal::Null => NanBox::null(),
-            SnapVal::Bool(b) => NanBox::boolean(*b),
-            SnapVal::Number(n) => NanBox::number(*n),
-            SnapVal::Ref(i) => handles
-                .get(*i)
-                .map_or(NanBox::undefined(), |h| NanBox::handle(h.to_raw())),
+    let rs = Rest { handles: &handles };
+    let kind_of = |realm: &Realm, v: &SnapVal| -> Option<SnapKind> {
+        match v {
+            SnapVal::Ref(i) => handles.get(*i).and_then(|h| realm.snap_kind(*h)),
+            _ => None,
         }
     };
+
+    // Pass 2: contents.
     for (cell, h) in snap.cells.iter().zip(&handles) {
+        let h = *h;
         match cell {
-            // Reference-free cells were built fully in pass 1.
-            SnapCell::Str(_) | SnapCell::Date(_) | SnapCell::BigInt(_) | SnapCell::Bytes(_) => {}
-            SnapCell::TypedArray {
-                buffer,
-                array_buffer,
+            SnapCell::Str(_)
+            | SnapCell::BigInt(_)
+            | SnapCell::Bytes { .. }
+            | SnapCell::Symbol { .. }
+            | SnapCell::Intrinsic(_) => {}
+            SnapCell::Box(v) => {
+                realm.box_set(h, rs.val(v)?);
+            }
+            SnapCell::Object(ext)
+            | SnapCell::Date { ext, .. }
+            | SnapCell::Native { ext, .. }
+            | SnapCell::RegExp { ext, .. } => {
+                fill_ext(realm, &rs, h, ext, &kind_of)?;
+            }
+            SnapCell::Array {
+                elems,
+                sparse_len,
+                ext,
+            } => {
+                let vals = elems.iter().map(|v| rs.val(v)).collect::<Result<_, _>>()?;
+                realm.array_set_all(h, vals);
+                if let Some(n) = sparse_len {
+                    if (*n as usize) < elems.len() {
+                        return Err(SnapError::BadValue("sparse length below the elements"));
+                    }
+                    realm.set_array_length(h, *n as usize);
+                }
+                fill_ext(realm, &rs, h, ext, &kind_of)?;
+            }
+            SnapCell::VmFunction { captures, ext, .. } => {
+                let caps = captures
+                    .iter()
+                    .map(|v| rs.val(v))
+                    .collect::<Result<_, _>>()?;
+                realm.set_vm_function_captures(h, caps);
+                fill_ext(realm, &rs, h, ext, &kind_of)?;
+            }
+            SnapCell::BoundNative { target, ext, .. } => {
+                let t = rs.handle(target, "bound target")?;
+                realm.snap_set_bound_target(h, t);
+                fill_ext(realm, &rs, h, ext, &kind_of)?;
+            }
+            SnapCell::Collection {
+                is_weak,
+                entries,
+                iters,
+                epoch,
+                ext,
                 ..
             } => {
-                // Rebind the view to the restored backing bytes cell so it (and its
-                // siblings) alias the same storage again.
-                if let Some(b) = resolve(buffer, &handles).as_handle() {
-                    realm.set_typed_buffer(*h, Handle::from_raw(b));
-                }
-                // Rebind the `[[ViewedArrayBuffer]]` object so `.buffer` identity
-                // (shared across sibling views) is preserved.
-                if let Some(b) = resolve(array_buffer, &handles).as_handle() {
-                    realm.set_typed_array_object(*h, Handle::from_raw(b));
-                }
-            }
-            SnapCell::Array(vals) => {
-                let elems: Vec<NanBox> = vals.iter().map(|v| resolve(v, &handles)).collect();
-                realm.array_set_all(*h, elems);
-            }
-            SnapCell::Object {
-                props,
-                accessors,
-                proto,
-            } => {
-                for (k, v, hidden) in props {
-                    let val = resolve(v, &handles);
-                    realm.set_property(*h, k, val);
-                    if *hidden {
-                        realm.mark_hidden(*h, k);
-                    }
-                }
-                for (k, g, s, hidden) in accessors {
-                    let getter = resolve(g, &handles);
-                    let setter = resolve(s, &handles);
-                    realm.define_accessor(*h, k, getter, setter);
-                    if *hidden {
-                        realm.mark_hidden(*h, k);
-                    }
-                }
-                if let Some(p) = resolve(proto, &handles).as_handle() {
-                    realm.set_object_proto(*h, Some(Handle::from_raw(p)));
-                }
-            }
-            SnapCell::VmFunction { captures, .. } => {
-                let caps = captures.iter().map(|v| resolve(v, &handles)).collect();
-                realm.set_vm_function_captures(*h, caps);
-            }
-            SnapCell::Collection { entries, .. } => {
+                let mut es = Vec::with_capacity(entries.len());
                 for (k, v) in entries {
-                    let (key, val) = (resolve(k, &handles), resolve(v, &handles));
-                    realm.collection_set(*h, key, val);
+                    let (k, v) = (rs.val(k)?, rs.val(v)?);
+                    if k.is_hole() != v.is_hole() {
+                        return Err(SnapError::BadValue("half a collection tombstone"));
+                    }
+                    es.push((k, v));
                 }
+                realm.snap_fill_collection(h, *is_weak, es, *iters, *epoch);
+                fill_ext(realm, &rs, h, ext, &kind_of)?;
             }
-            SnapCell::Promise { status, value } => {
-                let val = resolve(value, &handles);
-                if let Some(s) = realm.promise_state_mut(*h) {
+            SnapCell::Promise {
+                status,
+                value,
+                already_resolved,
+                reactions,
+                ext,
+            } => {
+                let val = rs.val(value)?;
+                let mut rx = Vec::with_capacity(reactions.len());
+                let mut stored = alloc::vec![val];
+                for r in reactions {
+                    let reaction = Reaction {
+                        on_fulfilled: rs.val(&r.on_fulfilled)?,
+                        on_rejected: rs.val(&r.on_rejected)?,
+                        result: rs.handle(&r.result, "reaction result")?,
+                        finally: r.finally,
+                        resume: r.resume,
+                        cap: match &r.cap {
+                            Some((a, b)) => Some((rs.val(a)?, rs.val(b)?)),
+                            None => None,
+                        },
+                    };
+                    if r.resume
+                        && !matches!(
+                            kind_of(realm, &r.result),
+                            Some(SnapKind::Frame | SnapKind::Object)
+                        )
+                    {
+                        return Err(SnapError::BadValue("await resumption without a frame"));
+                    }
+                    stored.extend([
+                        reaction.on_fulfilled,
+                        reaction.on_rejected,
+                        NanBox::handle(reaction.result.to_raw()),
+                    ]);
+                    if let Some((a, b)) = reaction.cap {
+                        stored.extend([a, b]);
+                    }
+                    rx.push(reaction);
+                }
+                if let Some(s) = realm.promise_state_mut(h) {
                     s.status = match status {
-                        1 => crate::cell::PromiseStatus::Fulfilled,
-                        2 => crate::cell::PromiseStatus::Rejected,
-                        _ => crate::cell::PromiseStatus::Pending,
+                        0 => PromiseStatus::Pending,
+                        1 => PromiseStatus::Fulfilled,
+                        2 => PromiseStatus::Rejected,
+                        _ => return Err(SnapError::BadValue("promise status")),
                     };
                     s.value = val;
+                    s.already_resolved = *already_resolved;
+                    s.reactions = rx;
                 }
+                realm.snap_stored(h, &stored);
+                fill_ext(realm, &rs, h, ext, &kind_of)?;
             }
-            SnapCell::Proxy { target, handler } => {
-                if let (Some(t), Some(hd)) = (
-                    resolve(target, &handles).as_handle(),
-                    resolve(handler, &handles).as_handle(),
-                ) {
-                    realm.proxy_set_targets(*h, Handle::from_raw(t), Handle::from_raw(hd));
-                }
-            }
-            // A `RegExp`/`Symbol` is fully materialized in pass 1 (no refs to fill).
-            SnapCell::RegExp { .. } | SnapCell::Symbol { .. } => {}
-        }
-    }
-
-    snap.roots
-        .iter()
-        .filter_map(|i| handles.get(*i).copied())
-        .collect()
-}
-
-/// `KSNP` — the on-disk heap-snapshot magic.
-const MAGIC: &[u8; 4] = b"KSNP";
-/// Version 2 adds a `func_count` bound in the header (SNAP-2). Bumped from 1 so
-/// that older snapshots — which lack the bound — are rejected with [`SnapError::BadHeader`].
-/// Version 4 retires cell tag 5 (the tree-walker's AST closures): every function
-/// a snapshot can hold is a bytecode-VM closure (tag 13).
-const VERSION: u16 = 4;
-
-/// Why a serialized snapshot failed to load.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SnapError {
-    /// Bad magic or unsupported version.
-    BadHeader,
-    /// The buffer ended mid-record.
-    Truncated,
-    /// An unknown value/cell tag.
-    BadTag(u8),
-    /// Non-UTF-8 string bytes.
-    BadString,
-    /// A `Function` cell's `func_id` is out of range for the snapshot's recorded
-    /// function-table bound (a corrupt, forged, or truncated snapshot).
-    BadFuncId {
-        /// the offending function-table index
-        func_id: u32,
-        /// the recorded bound (`func_id` must be `< count`)
-        count: u32,
-    },
-}
-
-fn w_u32(v: u32, out: &mut Vec<u8>) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-fn w_str(s: &str, out: &mut Vec<u8>) {
-    w_u32(s.len() as u32, out);
-    out.extend_from_slice(s.as_bytes());
-}
-/// A length-prefixed byte blob — the same wire shape as [`w_str`], but for a
-/// payload that is WTF-8 rather than UTF-8 (a `RegExp`'s pattern source).
-fn w_bytes(s: &[u8], out: &mut Vec<u8>) {
-    w_u32(s.len() as u32, out);
-    out.extend_from_slice(s);
-}
-fn w_val(v: &SnapVal, out: &mut Vec<u8>) {
-    match v {
-        SnapVal::Undefined => out.push(0),
-        SnapVal::Null => out.push(1),
-        SnapVal::Bool(b) => {
-            out.push(2);
-            out.push(u8::from(*b));
-        }
-        SnapVal::Number(n) => {
-            out.push(3);
-            out.extend_from_slice(&n.to_le_bytes());
-        }
-        SnapVal::Ref(i) => {
-            out.push(4);
-            w_u32(*i as u32, out);
-        }
-    }
-}
-
-/// Serializes a [`Snapshot`] to a self-describing `KSNP` byte container — the
-/// on-disk heap-snapshot artifact (`ROADMAP.md` §2.2).
-#[must_use]
-pub fn serialize(snap: &Snapshot) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
-    // SNAP-2: a self-consistency bound on `func_id`s. Snapshots don't carry the
-    // compiled program, so the only sound bound derivable here is the largest
-    // `func_id` actually present plus one — every serialized `Function` cell is
-    // `< func_count` by construction, so a legitimate snapshot always round-trips,
-    // while a forged/corrupt one carrying a larger `func_id` is rejected at
-    // deserialize. (`Realm::fn_protos` is not used: it counts `.prototype` objects,
-    // not the program's function table, and `serialize` has no `Realm` anyway.)
-    let func_count = snap
-        .cells
-        .iter()
-        .filter_map(|c| match c {
-            SnapCell::VmFunction { func_id, .. } => Some(*func_id),
-            _ => None,
-        })
-        .max()
-        .map_or(0, |m| m.saturating_add(1));
-    w_u32(func_count, &mut out);
-    w_u32(snap.roots.len() as u32, &mut out);
-    for r in &snap.roots {
-        w_u32(*r as u32, &mut out);
-    }
-    w_u32(snap.cells.len() as u32, &mut out);
-    for cell in &snap.cells {
-        match cell {
-            SnapCell::Str(s) => {
-                out.push(0);
-                w_str(s, &mut out);
-            }
-            SnapCell::Array(vals) => {
-                out.push(1);
-                w_u32(vals.len() as u32, &mut out);
-                for v in vals {
-                    w_val(v, &mut out);
-                }
-            }
-            SnapCell::Object {
-                props,
-                accessors,
-                proto,
+            SnapCell::Proxy {
+                target,
+                handler,
+                revoked,
             } => {
-                out.push(2);
-                w_u32(props.len() as u32, &mut out);
-                for (k, v, hidden) in props {
-                    w_str(k, &mut out);
-                    w_val(v, &mut out);
-                    out.push(u8::from(*hidden));
+                let (t, hd) = (
+                    rs.handle(target, "proxy target")?,
+                    rs.handle(handler, "proxy handler")?,
+                );
+                if !is_objectish(kind_of(realm, target)) || !is_objectish(kind_of(realm, handler)) {
+                    return Err(SnapError::BadValue("proxy target/handler"));
                 }
-                w_u32(accessors.len() as u32, &mut out);
-                for (k, g, s, hidden) in accessors {
-                    w_str(k, &mut out);
-                    w_val(g, &mut out);
-                    w_val(s, &mut out);
-                    out.push(u8::from(*hidden));
+                realm.proxy_set_targets(h, t, hd);
+                if *revoked {
+                    realm.revoke_proxy(h);
                 }
-                w_val(proto, &mut out);
-            }
-            SnapCell::Date(ms) => {
-                out.push(3);
-                out.extend_from_slice(&ms.to_le_bytes());
-            }
-            SnapCell::BigInt(digits) => {
-                out.push(4);
-                w_str(digits, &mut out);
-            }
-            SnapCell::Collection { is_set, entries } => {
-                out.push(6);
-                out.push(u8::from(*is_set));
-                w_u32(entries.len() as u32, &mut out);
-                for (k, v) in entries {
-                    w_val(k, &mut out);
-                    w_val(v, &mut out);
-                }
-            }
-            SnapCell::Promise { status, value } => {
-                out.push(7);
-                out.push(*status);
-                w_val(value, &mut out);
-            }
-            SnapCell::Proxy { target, handler } => {
-                out.push(8);
-                w_val(target, &mut out);
-                w_val(handler, &mut out);
-            }
-            SnapCell::RegExp {
-                source,
-                flags,
-                last_index,
-            } => {
-                out.push(9);
-                w_bytes(source, &mut out);
-                w_str(flags, &mut out);
-                w_u32(*last_index as u32, &mut out);
-            }
-            SnapCell::Symbol { description } => {
-                out.push(10);
-                w_str(description, &mut out);
-            }
-            SnapCell::Bytes(data) => {
-                out.push(11);
-                w_u32(data.len() as u32, &mut out);
-                out.extend_from_slice(data);
             }
             SnapCell::TypedArray {
                 buffer,
@@ -709,39 +1332,530 @@ pub fn serialize(snap: &Snapshot) -> Vec<u8> {
                 byte_offset,
                 length,
                 kind,
+                ext,
             } => {
-                out.push(12);
-                w_val(buffer, &mut out);
-                w_val(array_buffer, &mut out);
-                w_u32(*byte_offset, &mut out);
-                w_u32(*length, &mut out);
-                out.push(*kind);
+                let b = rs.handle(buffer, "typed-array buffer")?;
+                let ab = rs.handle(array_buffer, "typed-array buffer object")?;
+                if kind_of(realm, buffer) != Some(SnapKind::Bytes)
+                    || !is_objectish(kind_of(realm, array_buffer))
+                {
+                    return Err(SnapError::BadValue("typed-array buffer"));
+                }
+                let need = (*length as u64) * crate::realm::typed_elem_size(*kind) as u64
+                    + u64::from(*byte_offset);
+                if need > realm.bytes_at(b).map_or(0, <[u8]>::len) as u64 {
+                    return Err(SnapError::BadValue("typed-array view past its buffer"));
+                }
+                realm.set_typed_buffer(h, b);
+                realm.set_typed_array_object(h, ab);
+                fill_ext(realm, &rs, h, ext, &kind_of)?;
             }
-            SnapCell::VmFunction { func_id, captures } => {
-                out.push(13);
-                w_u32(*func_id, &mut out);
-                w_u32(captures.len() as u32, &mut out);
-                for v in captures {
-                    w_val(v, &mut out);
+            SnapCell::Frame(f) => {
+                let info = host.function(f.func).ok_or(SnapError::BadFrame(f.func))?;
+                let mut regs = f
+                    .regs
+                    .iter()
+                    .map(|v| rs.val(v))
+                    .collect::<Result<Vec<_>, _>>()?;
+                // The canonical suspended register file is the body's own
+                // size (a compiled body's wider file is refilled on entry).
+                regs.resize(info.n_regs, NanBox::undefined());
+                let frame = VmFrame {
+                    func: f.func,
+                    pc: f.pc,
+                    dst: f.dst,
+                    state: f.state,
+                    regs,
+                    handlers: f.handlers.iter().map(|(t, r)| (*t as usize, *r)).collect(),
+                    aux: rs.val(&f.aux)?,
+                    resume_fns: (rs.val(&f.resume_fns.0)?, rs.val(&f.resume_fns.1)?),
+                    callee: rs.val(&f.callee)?,
+                };
+                realm.snap_fill_frame(h, frame);
+            }
+        }
+    }
+
+    // Pass 3: integrity levels, then a prototype-cycle check.
+    for (cell, h) in snap.cells.iter().zip(&handles) {
+        let ext = match cell {
+            SnapCell::Object(e)
+            | SnapCell::Date { ext: e, .. }
+            | SnapCell::Native { ext: e, .. }
+            | SnapCell::RegExp { ext: e, .. }
+            | SnapCell::Array { ext: e, .. }
+            | SnapCell::VmFunction { ext: e, .. }
+            | SnapCell::BoundNative { ext: e, .. }
+            | SnapCell::Collection { ext: e, .. }
+            | SnapCell::Promise { ext: e, .. }
+            | SnapCell::TypedArray { ext: e, .. } => e,
+            _ => continue,
+        };
+        match ext.integrity {
+            0 => {}
+            INTEGRITY_NON_EXTENSIBLE => realm.prevent_extensions(*h),
+            INTEGRITY_SEALED => realm.seal_object(*h),
+            INTEGRITY_FROZEN => {
+                realm.freeze_object(*h);
+            }
+            _ => return Err(SnapError::BadValue("integrity level")),
+        }
+    }
+    let limit = handles.len() + 64;
+    for h in &handles {
+        let mut cur = realm.object_proto(*h);
+        let mut steps = 0;
+        while let Some(p) = cur {
+            steps += 1;
+            if steps > limit || p == *h {
+                return Err(SnapError::ProtoCycle);
+            }
+            cur = realm.object_proto(p);
+        }
+    }
+    crate::object::bump_proto_epoch();
+
+    snap.roots.iter().map(|i| rs.handle_at(*i)).collect()
+}
+
+/// Applies an [`Ext`] (own properties and prototype) to the restored `h`.
+fn fill_ext(
+    realm: &mut Realm,
+    rs: &Rest<'_>,
+    h: Handle,
+    ext: &Ext,
+    kind_of: &dyn Fn(&Realm, &SnapVal) -> Option<SnapKind>,
+) -> Result<(), SnapError> {
+    if !ext.props.is_empty() {
+        let t = realm
+            .snap_props_target(h)
+            .ok_or(SnapError::BadValue("properties on a cell that holds none"))?;
+        for p in &ext.props {
+            let key = match &p.key {
+                SnapKey::Str(s) => s.clone(),
+                SnapKey::Sym(i) => {
+                    let sh = rs.handle_at(*i)?;
+                    let (_, id) = realm
+                        .symbol_at(sh)
+                        .ok_or(SnapError::BadValue("symbol key names no symbol"))?;
+                    alloc::format!("{}{id}", crate::shape::SYMBOL_KEY_PREFIX)
+                }
+            };
+            let (hidden, nonconfig) = (p.flags & PROP_HIDDEN != 0, p.flags & PROP_NONCONFIG != 0);
+            match &p.value {
+                PropVal::Data(v) => {
+                    let v = rs.val(v)?;
+                    realm.snap_put_data(
+                        t,
+                        &key,
+                        v,
+                        hidden,
+                        p.flags & PROP_READONLY != 0,
+                        nonconfig,
+                    );
+                }
+                PropVal::Accessor(g, s) => {
+                    let (g, s) = (rs.val(g)?, rs.val(s)?);
+                    realm.snap_put_accessor(t, &key, g, s, hidden, nonconfig);
                 }
             }
         }
     }
-    out
+    if let Some(proto) = &ext.proto {
+        let want = match proto {
+            SnapVal::Null => None,
+            SnapVal::Ref(_) => {
+                if !is_objectish(kind_of(realm, proto)) {
+                    return Err(SnapError::BadValue("prototype"));
+                }
+                Some(rs.handle(proto, "prototype")?)
+            }
+            _ => return Err(SnapError::BadValue("prototype")),
+        };
+        if realm.object_proto(h) != want {
+            realm.set_object_proto(h, want);
+        }
+    }
+    Ok(())
 }
 
-/// A cursor that reads little-endian fields, erroring on truncation.
+/// A readable rendering of an intrinsic path (for error messages).
+#[must_use]
+pub fn path_text(path: &[PathSeg]) -> String {
+    let mut s = String::new();
+    for seg in path {
+        match seg {
+            PathSeg::Root(r) => s.push_str(r),
+            PathSeg::Key(k) => {
+                s.push('.');
+                s.push_str(&k.replace('\0', "\\0"));
+            }
+            PathSeg::Getter(k) => {
+                s.push_str(".get ");
+                s.push_str(k);
+            }
+            PathSeg::Setter(k) => {
+                s.push_str(".set ");
+                s.push_str(k);
+            }
+            PathSeg::Proto => s.push_str(".[[Prototype]]"),
+        }
+    }
+    s
+}
+
+// --- the KSNP codec --------------------------------------------------------
+
+/// `KSNP` — the on-disk heap-snapshot magic.
+const MAGIC: &[u8; 4] = b"KSNP";
+/// Format version (in the [`crate::artifact`] envelope).
+///
+/// | version | change |
+/// |---|---|
+/// | 2 | a `func_count` bound in the header (SNAP-2) |
+/// | 4 | tag 5 (tree-walker AST closures) retired |
+/// | 5 | the common artifact envelope (byte order, flags, length, checksum); every cell kind round-trips or is refused; property attributes, prototypes and integrity on every object-like cell; Symbol keys; holes/TDZ; suspended frames; pending reactions; weak collections; shared buffers; intrinsic paths |
+const VERSION: u16 = 5;
+
+struct W {
+    out: Vec<u8>,
+    order: ByteOrder,
+}
+
+impl W {
+    fn u8(&mut self, v: u8) {
+        self.out.push(v);
+    }
+    fn bool(&mut self, v: bool) {
+        self.out.push(u8::from(v));
+    }
+    fn u16(&mut self, v: u16) {
+        self.out.extend_from_slice(&self.order.u16_bytes(v));
+    }
+    fn u32(&mut self, v: u32) {
+        self.out.extend_from_slice(&self.order.u32_bytes(v));
+    }
+    fn f64(&mut self, v: f64) {
+        self.out
+            .extend_from_slice(&self.order.u64_bytes(v.to_bits()));
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.u32(b.len() as u32);
+        self.out.extend_from_slice(b);
+    }
+    fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+    fn val(&mut self, v: &SnapVal) {
+        match v {
+            SnapVal::Undefined => self.u8(0),
+            SnapVal::Null => self.u8(1),
+            SnapVal::Bool(b) => {
+                self.u8(2);
+                self.bool(*b);
+            }
+            SnapVal::Number(n) => {
+                self.u8(3);
+                self.f64(*n);
+            }
+            SnapVal::Ref(i) => {
+                self.u8(4);
+                self.u32(*i as u32);
+            }
+            SnapVal::Hole => self.u8(5),
+            SnapVal::Empty => self.u8(6),
+            SnapVal::Tdz => self.u8(7),
+        }
+    }
+    fn ext(&mut self, e: &Ext) {
+        self.u32(e.props.len() as u32);
+        for p in &e.props {
+            match &p.key {
+                SnapKey::Str(s) => {
+                    self.u8(0);
+                    self.str(s);
+                }
+                SnapKey::Sym(i) => {
+                    self.u8(1);
+                    self.u32(*i as u32);
+                }
+            }
+            match &p.value {
+                PropVal::Data(v) => {
+                    self.u8(0);
+                    self.val(v);
+                }
+                PropVal::Accessor(g, s) => {
+                    self.u8(1);
+                    self.val(g);
+                    self.val(s);
+                }
+            }
+            self.u8(p.flags);
+        }
+        match &e.proto {
+            None => self.u8(0),
+            Some(v) => {
+                self.u8(1);
+                self.val(v);
+            }
+        }
+        self.u8(e.integrity);
+    }
+    fn vals(&mut self, vs: &[SnapVal]) {
+        self.u32(vs.len() as u32);
+        for v in vs {
+            self.val(v);
+        }
+    }
+}
+
+/// Serializes a [`Snapshot`] to a `KSNP` artifact in this host's byte order —
+/// the on-disk heap-snapshot artifact.
+#[must_use]
+pub fn serialize(snap: &Snapshot) -> Vec<u8> {
+    serialize_in(snap, ByteOrder::native())
+}
+
+/// [`serialize`] in a chosen byte order (a cross-host artifact; the store's
+/// conversion tests).
+#[must_use]
+pub fn serialize_in(snap: &Snapshot, order: ByteOrder) -> Vec<u8> {
+    let mut w = W {
+        out: Vec::new(),
+        order,
+    };
+    w.u32(snap.roots.len() as u32);
+    for r in &snap.roots {
+        w.u32(*r as u32);
+    }
+    w.u32(snap.cells.len() as u32);
+    for cell in &snap.cells {
+        match cell {
+            SnapCell::Str(s) => {
+                w.u8(0);
+                w.bytes(s);
+            }
+            SnapCell::Array {
+                elems,
+                sparse_len,
+                ext,
+            } => {
+                w.u8(1);
+                w.vals(elems);
+                match sparse_len {
+                    None => w.u8(0),
+                    Some(n) => {
+                        w.u8(1);
+                        w.u32(*n);
+                    }
+                }
+                w.ext(ext);
+            }
+            SnapCell::Object(ext) => {
+                w.u8(2);
+                w.ext(ext);
+            }
+            SnapCell::Date { ms, ext } => {
+                w.u8(3);
+                w.f64(*ms);
+                w.ext(ext);
+            }
+            SnapCell::BigInt(d) => {
+                w.u8(4);
+                w.str(d);
+            }
+            SnapCell::Box(v) => {
+                w.u8(5);
+                w.val(v);
+            }
+            SnapCell::Collection {
+                is_set,
+                is_weak,
+                entries,
+                iters,
+                epoch,
+                ext,
+            } => {
+                w.u8(6);
+                w.bool(*is_set);
+                w.bool(*is_weak);
+                w.u32(entries.len() as u32);
+                for (k, v) in entries {
+                    w.val(k);
+                    w.val(v);
+                }
+                w.u32(*iters);
+                w.u32(*epoch);
+                w.ext(ext);
+            }
+            SnapCell::Promise {
+                status,
+                value,
+                already_resolved,
+                reactions,
+                ext,
+            } => {
+                w.u8(7);
+                w.u8(*status);
+                w.val(value);
+                w.bool(*already_resolved);
+                w.u32(reactions.len() as u32);
+                for r in reactions {
+                    w.val(&r.on_fulfilled);
+                    w.val(&r.on_rejected);
+                    w.val(&r.result);
+                    w.bool(r.finally);
+                    w.bool(r.resume);
+                    match &r.cap {
+                        None => w.u8(0),
+                        Some((a, b)) => {
+                            w.u8(1);
+                            w.val(a);
+                            w.val(b);
+                        }
+                    }
+                }
+                w.ext(ext);
+            }
+            SnapCell::Proxy {
+                target,
+                handler,
+                revoked,
+            } => {
+                w.u8(8);
+                w.val(target);
+                w.val(handler);
+                w.bool(*revoked);
+            }
+            SnapCell::RegExp {
+                source,
+                flags,
+                last_index,
+                ext,
+            } => {
+                w.u8(9);
+                w.bytes(source);
+                w.str(flags);
+                w.u32(*last_index as u32);
+                w.ext(ext);
+            }
+            SnapCell::Symbol {
+                description,
+                registry_key,
+            } => {
+                w.u8(10);
+                w.str(description);
+                match registry_key {
+                    None => w.u8(0),
+                    Some(k) => {
+                        w.u8(1);
+                        w.str(k);
+                    }
+                }
+            }
+            SnapCell::Bytes { data, shared } => {
+                w.u8(11);
+                w.bytes(data);
+                w.bool(*shared);
+            }
+            SnapCell::TypedArray {
+                buffer,
+                array_buffer,
+                byte_offset,
+                length,
+                kind,
+                ext,
+            } => {
+                w.u8(12);
+                w.val(buffer);
+                w.val(array_buffer);
+                w.u32(*byte_offset);
+                w.u32(*length);
+                w.u8(*kind);
+                w.ext(ext);
+            }
+            SnapCell::VmFunction {
+                func_id,
+                captures,
+                ext,
+            } => {
+                w.u8(13);
+                w.u32(*func_id);
+                w.vals(captures);
+                w.ext(ext);
+            }
+            SnapCell::Native { id, ext } => {
+                w.u8(14);
+                w.u16(*id);
+                w.ext(ext);
+            }
+            SnapCell::BoundNative { id, target, ext } => {
+                w.u8(15);
+                w.u16(*id);
+                w.val(target);
+                w.ext(ext);
+            }
+            SnapCell::Frame(f) => {
+                w.u8(16);
+                w.u32(f.func);
+                w.u32(f.pc);
+                w.u16(f.dst);
+                w.u8(f.state);
+                w.vals(&f.regs);
+                w.u32(f.handlers.len() as u32);
+                for (t, r) in &f.handlers {
+                    w.u32(*t);
+                    w.u16(*r);
+                }
+                w.val(&f.aux);
+                w.val(&f.resume_fns.0);
+                w.val(&f.resume_fns.1);
+                w.val(&f.callee);
+            }
+            SnapCell::Intrinsic(path) => {
+                w.u8(17);
+                w.u32(path.len() as u32);
+                for seg in path {
+                    match seg {
+                        PathSeg::Root(s) => {
+                            w.u8(0);
+                            w.str(s);
+                        }
+                        PathSeg::Key(s) => {
+                            w.u8(1);
+                            w.str(s);
+                        }
+                        PathSeg::Getter(s) => {
+                            w.u8(2);
+                            w.str(s);
+                        }
+                        PathSeg::Setter(s) => {
+                            w.u8(3);
+                            w.str(s);
+                        }
+                        PathSeg::Proto => w.u8(4),
+                    }
+                }
+            }
+        }
+    }
+    artifact::seal(MAGIC, order, VERSION, 0, &w.out)
+}
+
+/// A cursor that reads fields in the artifact's byte order, erroring on
+/// truncation.
 struct R<'a> {
     b: &'a [u8],
     p: usize,
+    order: ByteOrder,
 }
+
 impl R<'_> {
-    /// Bytes left unread in the buffer. Used to cap untrusted count fields: each
-    /// serialized element costs at least one byte, so a reservation can never
-    /// legitimately exceed what remains. Clamping a hostile `0xFFFFFFFF` count
-    /// to this bound turns an allocation bomb (capacity-overflow panic or an
-    /// uncatchable alloc abort) into a small reservation that the per-element
-    /// read loop then rejects with `Truncated`.
+    /// Bytes left unread. Caps untrusted count fields: each serialized element
+    /// costs at least one byte, so a reservation can never legitimately exceed
+    /// what remains (a hostile `0xFFFFFFFF` count becomes a small reservation
+    /// the per-element loop then rejects with `Truncated`).
     fn remaining(&self) -> usize {
         self.b.len().saturating_sub(self.p)
     }
@@ -754,168 +1868,315 @@ impl R<'_> {
     fn u8(&mut self) -> Result<u8, SnapError> {
         Ok(self.take(1)?[0])
     }
+    fn bool(&mut self) -> Result<bool, SnapError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            t => Err(SnapError::BadTag(t)),
+        }
+    }
     fn u16(&mut self) -> Result<u16, SnapError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        let o = self.order;
+        let b = self.take(2)?;
+        Ok(o.read_u16([b[0], b[1]]))
     }
     fn u32(&mut self) -> Result<u32, SnapError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        let o = self.order;
+        let b = self.take(4)?;
+        Ok(o.read_u32([b[0], b[1], b[2], b[3]]))
     }
     fn f64(&mut self) -> Result<f64, SnapError> {
-        Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        let o = self.order;
+        let mut a = [0u8; 8];
+        a.copy_from_slice(self.take(8)?);
+        Ok(f64::from_bits(o.read_u64(a)))
+    }
+    fn count(&mut self) -> Result<usize, SnapError> {
+        Ok(self.u32()? as usize)
+    }
+    fn bytes(&mut self) -> Result<Vec<u8>, SnapError> {
+        let n = self.count()?;
+        Ok(self.take(n)?.to_vec())
     }
     fn string(&mut self) -> Result<String, SnapError> {
-        let n = self.u32()? as usize;
-        let bytes = self.take(n)?;
-        core::str::from_utf8(bytes)
-            .map(String::from)
-            .map_err(|_| SnapError::BadString)
-    }
-    /// A length-prefixed byte blob written by `w_bytes` (WTF-8, kept verbatim).
-    fn byte_string(&mut self) -> Result<Vec<u8>, SnapError> {
-        let n = self.u32()? as usize;
-        Ok(self.take(n)?.to_vec())
+        String::from_utf8(self.bytes()?).map_err(|_| SnapError::BadString)
     }
     fn val(&mut self) -> Result<SnapVal, SnapError> {
         Ok(match self.u8()? {
             0 => SnapVal::Undefined,
             1 => SnapVal::Null,
-            2 => SnapVal::Bool(self.u8()? != 0),
+            2 => SnapVal::Bool(self.bool()?),
             3 => SnapVal::Number(self.f64()?),
-            4 => SnapVal::Ref(self.u32()? as usize),
+            4 => SnapVal::Ref(self.count()?),
+            5 => SnapVal::Hole,
+            6 => SnapVal::Empty,
+            7 => SnapVal::Tdz,
             t => return Err(SnapError::BadTag(t)),
+        })
+    }
+    fn vals(&mut self) -> Result<Vec<SnapVal>, SnapError> {
+        let n = self.count()?;
+        let mut v = Vec::with_capacity(n.min(self.remaining()));
+        for _ in 0..n {
+            v.push(self.val()?);
+        }
+        Ok(v)
+    }
+    fn ext(&mut self) -> Result<Ext, SnapError> {
+        let n = self.count()?;
+        let mut props = Vec::with_capacity(n.min(self.remaining() / 3));
+        for _ in 0..n {
+            let key = match self.u8()? {
+                0 => SnapKey::Str(self.string()?),
+                1 => SnapKey::Sym(self.count()?),
+                t => return Err(SnapError::BadTag(t)),
+            };
+            let value = match self.u8()? {
+                0 => PropVal::Data(self.val()?),
+                1 => PropVal::Accessor(self.val()?, self.val()?),
+                t => return Err(SnapError::BadTag(t)),
+            };
+            let flags = self.u8()?;
+            if flags & !(PROP_HIDDEN | PROP_READONLY | PROP_NONCONFIG) != 0 {
+                return Err(SnapError::BadTag(flags));
+            }
+            props.push(SnapProp { key, value, flags });
+        }
+        let proto = match self.u8()? {
+            0 => None,
+            1 => Some(self.val()?),
+            t => return Err(SnapError::BadTag(t)),
+        };
+        let integrity = self.u8()?;
+        if integrity > INTEGRITY_FROZEN {
+            return Err(SnapError::BadTag(integrity));
+        }
+        Ok(Ext {
+            props,
+            proto,
+            integrity,
         })
     }
 }
 
-/// Reloads a [`Snapshot`] from a `KSNP` artifact.
+/// Reloads a [`Snapshot`] from a `KSNP` artifact (either byte order), checking
+/// the envelope (version, length, checksum), every record, that nothing
+/// trails the last one, and that every reference names a cell
+/// ([`verify`]).
 ///
 /// # Errors
-/// [`SnapError`] for a bad header, truncation, or a corrupt tag.
+/// [`SnapError`] for a bad header, corruption, truncation, a bad tag, or a
+/// dangling reference.
 pub fn deserialize(bytes: &[u8]) -> Result<Snapshot, SnapError> {
-    let mut r = R { b: bytes, p: 0 };
-    if r.take(4)? != MAGIC || r.u16()? != VERSION {
-        return Err(SnapError::BadHeader);
-    }
-    // SNAP-2: the recorded function-table bound (see `serialize`). Every restored
-    // `Function` cell's `func_id` is validated against it below.
-    let func_count = r.u32()?;
-    let n_roots = r.u32()? as usize;
-    let mut roots = Vec::with_capacity(n_roots.min(r.remaining()));
+    let (h, payload) = artifact::open(bytes, MAGIC, VERSION, 0)?;
+    let snap = decode_payload(payload, h.order)?;
+    verify(&snap)?;
+    Ok(snap)
+}
+
+/// The byte order a `KSNP` artifact was written in (envelope check only).
+///
+/// # Errors
+/// [`SnapError`] when the envelope is not a readable `KSNP` one.
+pub fn artifact_order(bytes: &[u8]) -> Result<ByteOrder, SnapError> {
+    Ok(artifact::open(bytes, MAGIC, VERSION, 0)?.0.order)
+}
+
+fn decode_payload(payload: &[u8], order: ByteOrder) -> Result<Snapshot, SnapError> {
+    let mut r = R {
+        b: payload,
+        p: 0,
+        order,
+    };
+    let n_roots = r.count()?;
+    let mut roots = Vec::with_capacity(n_roots.min(r.remaining() / 4));
     for _ in 0..n_roots {
-        roots.push(r.u32()? as usize);
+        roots.push(r.count()?);
     }
-    let n_cells = r.u32()? as usize;
+    let n_cells = r.count()?;
     let mut cells = Vec::with_capacity(n_cells.min(r.remaining()));
     for _ in 0..n_cells {
         let cell = match r.u8()? {
-            0 => SnapCell::Str(r.string()?),
+            0 => SnapCell::Str(r.bytes()?),
             1 => {
-                let n = r.u32()? as usize;
-                let mut vals = Vec::with_capacity(n.min(r.remaining()));
-                for _ in 0..n {
-                    vals.push(r.val()?);
-                }
-                SnapCell::Array(vals)
-            }
-            2 => {
-                let n = r.u32()? as usize;
-                let mut props = Vec::with_capacity(n.min(r.remaining()));
-                for _ in 0..n {
-                    let k = r.string()?;
-                    let v = r.val()?;
-                    let hidden = r.u8()? != 0;
-                    props.push((k, v, hidden));
-                }
-                let na = r.u32()? as usize;
-                let mut accessors = Vec::with_capacity(na.min(r.remaining()));
-                for _ in 0..na {
-                    let k = r.string()?;
-                    let g = r.val()?;
-                    let s = r.val()?;
-                    let hidden = r.u8()? != 0;
-                    accessors.push((k, g, s, hidden));
-                }
-                let proto = r.val()?;
-                SnapCell::Object {
-                    props,
-                    accessors,
-                    proto,
+                let elems = r.vals()?;
+                let sparse_len = match r.u8()? {
+                    0 => None,
+                    1 => Some(r.u32()?),
+                    t => return Err(SnapError::BadTag(t)),
+                };
+                SnapCell::Array {
+                    elems,
+                    sparse_len,
+                    ext: r.ext()?,
                 }
             }
-            3 => SnapCell::Date(r.f64()?),
+            2 => SnapCell::Object(r.ext()?),
+            3 => SnapCell::Date {
+                ms: r.f64()?,
+                ext: r.ext()?,
+            },
             4 => SnapCell::BigInt(r.string()?),
+            5 => SnapCell::Box(r.val()?),
             6 => {
-                let is_set = r.u8()? != 0;
-                let n = r.u32()? as usize;
-                let mut entries = Vec::with_capacity(n.min(r.remaining()));
+                let is_set = r.bool()?;
+                let is_weak = r.bool()?;
+                let n = r.count()?;
+                let mut entries = Vec::with_capacity(n.min(r.remaining() / 2));
                 for _ in 0..n {
-                    let k = r.val()?;
-                    let v = r.val()?;
-                    entries.push((k, v));
+                    entries.push((r.val()?, r.val()?));
                 }
-                SnapCell::Collection { is_set, entries }
+                SnapCell::Collection {
+                    is_set,
+                    is_weak,
+                    entries,
+                    iters: r.u32()?,
+                    epoch: r.u32()?,
+                    ext: r.ext()?,
+                }
             }
             7 => {
                 let status = r.u8()?;
+                if status > 2 {
+                    return Err(SnapError::BadTag(status));
+                }
                 let value = r.val()?;
-                SnapCell::Promise { status, value }
-            }
-            8 => {
-                let target = r.val()?;
-                let handler = r.val()?;
-                SnapCell::Proxy { target, handler }
-            }
-            9 => {
-                let source = r.byte_string()?;
-                let flags = r.string()?;
-                let last_index = r.u32()? as usize;
-                SnapCell::RegExp {
-                    source,
-                    flags,
-                    last_index,
-                }
-            }
-            10 => SnapCell::Symbol {
-                description: r.string()?,
-            },
-            11 => {
-                let n = r.u32()? as usize;
-                SnapCell::Bytes(r.take(n)?.to_vec())
-            }
-            12 => {
-                let buffer = r.val()?;
-                let array_buffer = r.val()?;
-                let byte_offset = r.u32()?;
-                let length = r.u32()?;
-                let kind = r.u8()?;
-                SnapCell::TypedArray {
-                    buffer,
-                    array_buffer,
-                    byte_offset,
-                    length,
-                    kind,
-                }
-            }
-            13 => {
-                let func_id = r.u32()?;
-                if func_id >= func_count {
-                    return Err(SnapError::BadFuncId {
-                        func_id,
-                        count: func_count,
+                let already_resolved = r.bool()?;
+                let n = r.count()?;
+                let mut reactions = Vec::with_capacity(n.min(r.remaining() / 6));
+                for _ in 0..n {
+                    let on_fulfilled = r.val()?;
+                    let on_rejected = r.val()?;
+                    let result = r.val()?;
+                    let finally = r.bool()?;
+                    let resume = r.bool()?;
+                    let cap = match r.u8()? {
+                        0 => None,
+                        1 => Some((r.val()?, r.val()?)),
+                        t => return Err(SnapError::BadTag(t)),
+                    };
+                    reactions.push(SnapReaction {
+                        on_fulfilled,
+                        on_rejected,
+                        result,
+                        finally,
+                        resume,
+                        cap,
                     });
                 }
-                let n = r.u32()? as usize;
-                let mut captures = Vec::with_capacity(n.min(r.remaining()));
-                for _ in 0..n {
-                    captures.push(r.val()?);
+                SnapCell::Promise {
+                    status,
+                    value,
+                    already_resolved,
+                    reactions,
+                    ext: r.ext()?,
                 }
-                SnapCell::VmFunction { func_id, captures }
+            }
+            8 => SnapCell::Proxy {
+                target: r.val()?,
+                handler: r.val()?,
+                revoked: r.bool()?,
+            },
+            9 => SnapCell::RegExp {
+                source: r.bytes()?,
+                flags: r.string()?,
+                last_index: r.count()?,
+                ext: r.ext()?,
+            },
+            10 => {
+                let description = r.string()?;
+                let registry_key = match r.u8()? {
+                    0 => None,
+                    1 => Some(r.string()?),
+                    t => return Err(SnapError::BadTag(t)),
+                };
+                SnapCell::Symbol {
+                    description,
+                    registry_key,
+                }
+            }
+            11 => SnapCell::Bytes {
+                data: r.bytes()?,
+                shared: r.bool()?,
+            },
+            12 => SnapCell::TypedArray {
+                buffer: r.val()?,
+                array_buffer: r.val()?,
+                byte_offset: r.u32()?,
+                length: r.u32()?,
+                kind: r.u8()?,
+                ext: r.ext()?,
+            },
+            13 => SnapCell::VmFunction {
+                func_id: r.u32()?,
+                captures: r.vals()?,
+                ext: r.ext()?,
+            },
+            14 => SnapCell::Native {
+                id: r.u16()?,
+                ext: r.ext()?,
+            },
+            15 => SnapCell::BoundNative {
+                id: r.u16()?,
+                target: r.val()?,
+                ext: r.ext()?,
+            },
+            16 => {
+                let func = r.u32()?;
+                let pc = r.u32()?;
+                let dst = r.u16()?;
+                let state = r.u8()?;
+                let regs = r.vals()?;
+                let n = r.count()?;
+                let mut handlers = Vec::with_capacity(n.min(r.remaining() / 6));
+                for _ in 0..n {
+                    handlers.push((r.u32()?, r.u16()?));
+                }
+                SnapCell::Frame(Box::new(SnapFrame {
+                    func,
+                    pc,
+                    dst,
+                    state,
+                    regs,
+                    handlers,
+                    aux: r.val()?,
+                    resume_fns: (r.val()?, r.val()?),
+                    callee: r.val()?,
+                }))
+            }
+            17 => {
+                let n = r.count()?;
+                let mut path = Vec::with_capacity(n.min(r.remaining()));
+                for _ in 0..n {
+                    path.push(match r.u8()? {
+                        0 => PathSeg::Root(r.string()?),
+                        1 => PathSeg::Key(r.string()?),
+                        2 => PathSeg::Getter(r.string()?),
+                        3 => PathSeg::Setter(r.string()?),
+                        4 => PathSeg::Proto,
+                        t => return Err(SnapError::BadTag(t)),
+                    });
+                }
+                SnapCell::Intrinsic(path)
             }
             t => return Err(SnapError::BadTag(t)),
         };
         cells.push(cell);
     }
+    if r.remaining() != 0 {
+        return Err(SnapError::TrailingBytes);
+    }
     Ok(Snapshot { cells, roots })
+}
+
+/// Rewrites a `KSNP` artifact in this host's byte order (a no-op copy when it
+/// already is) — the one-time conversion a store applies to an artifact a host
+/// of the other order wrote.
+///
+/// # Errors
+/// [`SnapError`] when `bytes` is not a valid artifact.
+pub fn to_native(bytes: &[u8]) -> Result<Vec<u8>, SnapError> {
+    Ok(serialize(&deserialize(bytes)?))
 }
 
 pub use store::{ArtifactStore, address_hex, content_address, host_keyed_address, host_tag};
@@ -1096,7 +2357,9 @@ mod mmap {
         let snap = deserialize(&bytes).map_err(|e| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, alloc::format!("{e:?}"))
         })?;
-        Ok(restore(realm, &snap))
+        restore(realm, &snap).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, alloc::format!("{e:?}"))
+        })
     }
 }
 
@@ -1108,12 +2371,12 @@ mod tests {
     fn round_trips_a_byte_store() {
         let mut realm = Realm::new();
         let bytes = realm.new_bytes(alloc::vec![0u8, 1, 2, 250, 255]);
-        let snap = capture(&realm, &[bytes]);
+        let snap = capture(&mut realm, &[bytes]).unwrap();
         // Serialize → deserialize → restore into a fresh realm.
         let bin = serialize(&snap);
         let snap2 = deserialize(&bin).expect("decode");
         let mut realm2 = Realm::new();
-        let roots = restore(&mut realm2, &snap2);
+        let roots = restore(&mut realm2, &snap2).unwrap();
         assert_eq!(roots.len(), 1);
         assert_eq!(realm2.bytes_at(roots[0]), Some(&[0u8, 1, 2, 250, 255][..]));
     }
@@ -1138,9 +2401,9 @@ mod tests {
         realm.set_property(root, "list", NanBox::handle(list.to_raw()));
 
         // Capture, then restore into a *fresh* realm.
-        let snap = capture(&realm, &[root]);
+        let snap = capture(&mut realm, &[root]).unwrap();
         let mut realm2 = Realm::new();
-        let roots2 = restore(&mut realm2, &snap);
+        let roots2 = restore(&mut realm2, &snap).unwrap();
         assert_eq!(roots2.len(), 1);
         let r2 = roots2[0];
 
@@ -1191,9 +2454,9 @@ mod tests {
         realm.set_property(a, "b", NanBox::handle(b.to_raw()));
         realm.set_property(b, "back", NanBox::handle(a.to_raw()));
 
-        let snap = capture(&realm, &[a]);
+        let snap = capture(&mut realm, &[a]).unwrap();
         let mut realm2 = Realm::new();
-        let a2 = restore(&mut realm2, &snap)[0];
+        let a2 = restore(&mut realm2, &snap).unwrap()[0];
         // self-reference and the 2-cycle survive under the new handles.
         assert_eq!(
             realm2.get_property(a2, "self_").unwrap().as_handle(),
@@ -1298,14 +2561,14 @@ mod tests {
         let inner = realm.new_array(alloc::vec![NanBox::number(1.0), NanBox::number(2.0)]);
         realm.set_property(obj, "list", NanBox::handle(inner.to_raw()));
 
-        let bytes = serialize(&capture(&realm, &[obj]));
+        let bytes = serialize(&capture(&mut realm, &[obj]).unwrap());
         let mut store = ArtifactStore::new();
         let addr = store.put(bytes);
 
         let reloaded = store.get_verified(addr).expect("stored artifact");
         let snap = deserialize(reloaded).expect("deserialize");
         let mut realm2 = Realm::new();
-        let roots = restore(&mut realm2, &snap);
+        let roots = restore(&mut realm2, &snap).unwrap();
         let o2 = roots[0];
         assert_eq!(realm2.get_property(o2, "x").unwrap().as_number(), Some(7.0));
         let list = realm2
@@ -1330,9 +2593,9 @@ mod tests {
         realm.set_property(a, "map", NanBox::handle(map.to_raw()));
 
         // Through the full serialize → bytes → deserialize → restore path.
-        let bytes = serialize(&capture(&realm, &[a]));
+        let bytes = serialize(&capture(&mut realm, &[a]).unwrap());
         let mut realm2 = Realm::new();
-        let a2 = restore(&mut realm2, &deserialize(&bytes).expect("deserialize"))[0];
+        let a2 = restore(&mut realm2, &deserialize(&bytes).expect("deserialize")).unwrap()[0];
 
         // arr[0] and map[1] both point back to the *same* restored `a2`.
         let arr2 = Handle::from_raw(realm2.get_property(a2, "arr").unwrap().as_handle().unwrap());
@@ -1370,7 +2633,7 @@ mod tests {
         realm.set_property(root, "list", NanBox::handle(arr.to_raw()));
 
         // capture → serialize → deserialize → the snapshot is byte-stable.
-        let snap = capture(&realm, &[root]);
+        let snap = capture(&mut realm, &[root]).unwrap();
         let bytes = serialize(&snap);
         assert_eq!(&bytes[0..4], MAGIC);
         let reloaded = deserialize(&bytes).expect("deserialize");
@@ -1380,7 +2643,7 @@ mod tests {
 
         // ...and the reloaded snapshot restores into a fresh realm correctly.
         let mut realm2 = Realm::new();
-        let r2 = restore(&mut realm2, &reloaded)[0];
+        let r2 = restore(&mut realm2, &reloaded).unwrap()[0];
         assert_eq!(
             realm2.get_property(r2, "n").unwrap().unpack(),
             Unpacked::Number(7.0)
@@ -1408,69 +2671,117 @@ mod tests {
     #[test]
     fn deserialize_rejects_garbage() {
         assert_eq!(deserialize(b"XXXX\x01\x00"), Err(SnapError::BadHeader));
-        let good = serialize(&capture(&Realm::new(), &[]));
+        let good = serialize(&capture(&mut Realm::new(), &[]).unwrap());
         assert_eq!(
             deserialize(&good[..good.len() - 1]),
-            Err(SnapError::Truncated)
+            Err(SnapError::Corrupt),
+            "a payload shorter than its recorded length"
         );
+        let mut flipped = good.clone();
+        *flipped.last_mut().unwrap() ^= 0x40;
+        assert_eq!(deserialize(&flipped), Err(SnapError::Corrupt), "checksum");
     }
 
     #[test]
     fn deserialize_rejects_old_version() {
-        // A pre-SNAP-2 (version 1) header lacks the `func_count` field and must be
-        // rejected cleanly rather than misread.
-        let old = b"KSNP\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00";
-        assert_eq!(deserialize(old), Err(SnapError::BadHeader));
+        // A version-4 artifact (magic, then a little-endian `u16` version where
+        // the envelope keeps its order byte) is rejected cleanly, not misread.
+        let mut old = b"KSNP\x04\x00".to_vec();
+        old.resize(40, 0);
+        assert_eq!(deserialize(&old), Err(SnapError::BadHeader));
+        // So is an envelope of another version.
+        let other = artifact::seal(MAGIC, ByteOrder::native(), VERSION + 1, 0, &[0; 8]);
+        assert_eq!(deserialize(&other), Err(SnapError::BadHeader));
+    }
+
+    /// A host with a fixed function table of `n` one-register functions.
+    struct Table(usize);
+    impl RestoreHost for Table {
+        fn intrinsic(&mut self, _: &mut Realm, _: &[PathSeg]) -> Option<Handle> {
+            None
+        }
+        fn registered_symbol(&mut self, realm: &mut Realm, _: &str, d: &str) -> Handle {
+            realm.new_symbol(d)
+        }
+        fn has_function(&self, _: &Realm, func_id: u32) -> bool {
+            (func_id as usize) < self.0
+        }
+        fn function(&self, func_id: u32) -> Option<FnInfo> {
+            ((func_id as usize) < self.0).then_some(FnInfo {
+                n_regs: 4,
+                n_ops: 10,
+            })
+        }
     }
 
     #[test]
-    fn deserialize_rejects_out_of_range_func_id() {
-        // A legitimate closure round-trips: its recorded `func_count` covers its
-        // `func_id`, so it deserializes and restores cleanly.
+    fn restore_rejects_a_function_id_the_target_lacks() {
         let mut realm = Realm::new();
         let func = realm.new_vm_function(3, Vec::new());
-        let snap = capture(&realm, &[func]);
-        let bytes = serialize(&snap);
-        let reloaded = deserialize(&bytes).expect("valid closure round-trips");
-        assert_eq!(reloaded, snap);
-        let mut realm2 = Realm::new();
-        let f2 = restore(&mut realm2, &reloaded)[0];
-        assert_eq!(realm2.vm_function(f2).map(|(id, _)| id), Some(3));
+        let snap = deserialize(&serialize(&capture(&mut realm, &[func]).unwrap())).unwrap();
+        let mut ok = Realm::new();
+        let f2 = restore_with(&mut ok, &snap, &mut Table(4)).unwrap()[0];
+        assert_eq!(ok.vm_function(f2).map(|(id, _)| id), Some(3));
+        let mut short = Realm::new();
+        assert!(matches!(
+            restore_with(&mut short, &snap, &mut Table(3)),
+            Err(SnapError::BadFuncId { func_id: 3, .. })
+        ));
+    }
 
-        // Now corrupt the serialized `func_id` so it exceeds the recorded
-        // `func_count`. Header layout: MAGIC(4) VERSION(2) func_count(4)
-        // n_roots(4) roots(4*n_roots) n_cells(4) then cells. For this single-cell
-        // snapshot the lone cell is a VM function: tag(1) func_id(4) ...
-        let func_count = u32::from_le_bytes(bytes[6..10].try_into().unwrap());
-        assert_eq!(func_count, 4, "max func_id (3) + 1");
-        let n_roots = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
-        // offset of n_cells, then the first cell.
-        let cells_off = 14 + 4 * n_roots;
-        let first_cell = cells_off + 4;
+    #[test]
+    fn restore_rejects_malformed_frames_and_refs() {
+        let frame = |pc, dst, handlers: Vec<(u32, u16)>| Snapshot {
+            cells: alloc::vec![SnapCell::Frame(Box::new(SnapFrame {
+                func: 0,
+                pc,
+                dst,
+                state: 1,
+                regs: alloc::vec![SnapVal::Undefined; 4],
+                handlers,
+                aux: SnapVal::Undefined,
+                resume_fns: (SnapVal::Undefined, SnapVal::Undefined),
+                callee: SnapVal::Undefined,
+            }))],
+            roots: alloc::vec![0],
+        };
+        let mut r = Realm::new();
+        assert!(restore_with(&mut r, &frame(3, 1, alloc::vec![(5, 2)]), &mut Table(1)).is_ok());
+        for bad in [
+            frame(11, 1, Vec::new()),
+            frame(3, 4, Vec::new()),
+            frame(3, 1, alloc::vec![(11, 0)]),
+            frame(3, 1, alloc::vec![(1, 9)]),
+        ] {
+            assert_eq!(
+                restore_with(&mut r, &bad, &mut Table(1)),
+                Err(SnapError::BadFrame(0))
+            );
+        }
+        // The realm-only host has no function table: frames are refused.
         assert_eq!(
-            bytes[first_cell], 13,
-            "first cell is a VM function (tag 13)"
+            restore(&mut r, &frame(3, 1, Vec::new())),
+            Err(SnapError::BadFrame(0))
         );
-        let func_id_off = first_cell + 1;
-        let mut corrupt = bytes.clone();
-        // Set func_id to func_count (out of range: must be < func_count).
-        corrupt[func_id_off..func_id_off + 4].copy_from_slice(&func_count.to_le_bytes());
-        assert_eq!(
-            deserialize(&corrupt),
-            Err(SnapError::BadFuncId {
-                func_id: func_count,
-                count: func_count
-            }),
-            "an out-of-range func_id is rejected at deserialize, with no panic"
-        );
-
-        // A hand-crafted snapshot with func_count = 0 but a function cell rejects too.
-        let mut forged = bytes.clone();
-        forged[6..10].copy_from_slice(&0u32.to_le_bytes()); // func_count = 0
-        assert!(
-            matches!(deserialize(&forged), Err(SnapError::BadFuncId { .. })),
-            "any func_id >= 0-bound is rejected"
-        );
+        let dangling = Snapshot {
+            cells: alloc::vec![SnapCell::Box(SnapVal::Ref(7))],
+            roots: alloc::vec![0],
+        };
+        assert_eq!(restore(&mut r, &dangling), Err(SnapError::BadRef(7)));
+        let cycle = Snapshot {
+            cells: alloc::vec![
+                SnapCell::Object(Ext {
+                    proto: Some(SnapVal::Ref(1)),
+                    ..Ext::default()
+                }),
+                SnapCell::Object(Ext {
+                    proto: Some(SnapVal::Ref(0)),
+                    ..Ext::default()
+                }),
+            ],
+            roots: alloc::vec![0],
+        };
+        assert_eq!(restore(&mut r, &cycle), Err(SnapError::ProtoCycle));
     }
 
     #[cfg(all(feature = "std", target_os = "linux", target_arch = "x86_64"))]
@@ -1510,7 +2821,7 @@ mod tests {
         realm.set_property(obj, "proxy", NanBox::handle(proxy.to_raw()));
 
         // Serialize to a temp file, then reload it via the mmap zero-copy path.
-        let bytes = serialize(&capture(&realm, &[obj]));
+        let bytes = serialize(&capture(&mut realm, &[obj]).unwrap());
         let path = std::format!("/tmp/kataan-snap-{}.ksnp", std::process::id());
         std::fs::write(&path, &bytes).expect("write snapshot");
 
@@ -1628,11 +2939,11 @@ mod tests {
         let root = roots[0];
 
         // Snapshot the post-compaction heap and restore it into a fresh realm.
-        let snap = capture(&realm, &[root]);
+        let snap = capture(&mut realm, &[root]).unwrap();
         let bytes = serialize(&snap);
         let reloaded = deserialize(&bytes).expect("deserialize");
         let mut realm2 = Realm::new();
-        let r2 = restore(&mut realm2, &reloaded)[0];
+        let r2 = restore(&mut realm2, &reloaded).unwrap()[0];
 
         // The whole graph survived the relocation intact.
         let name2 = realm2
@@ -1685,12 +2996,12 @@ mod tests {
         );
 
         // capture → serialize → deserialize → restore.
-        let snap = capture(&realm, &[func]);
+        let snap = capture(&mut realm, &[func]).unwrap();
         let bytes = serialize(&snap);
         let reloaded = deserialize(&bytes).expect("deserialize");
         assert_eq!(reloaded, snap);
         let mut realm2 = Realm::new();
-        let f2 = restore(&mut realm2, &reloaded)[0];
+        let f2 = restore(&mut realm2, &reloaded).unwrap()[0];
 
         // The function's code id and captured values survive.
         let (func_id, caps) = realm2.vm_function(f2).expect("restored function");
@@ -1721,9 +3032,10 @@ mod tests {
         );
         realm.mark_hidden(obj, "value");
 
-        let snap = deserialize(&serialize(&capture(&realm, &[obj]))).expect("round-trip");
+        let snap =
+            deserialize(&serialize(&capture(&mut realm, &[obj]).unwrap())).expect("round-trip");
         let mut realm2 = Realm::new();
-        let o2 = restore(&mut realm2, &snap)[0];
+        let o2 = restore(&mut realm2, &snap).unwrap()[0];
 
         // The accessor survives as an accessor (not a data prop), non-enumerable,
         // with both functions restored to the same code identities.
@@ -1766,9 +3078,10 @@ mod tests {
         let cv = NanBox::handle(realm.new_string("own").to_raw());
         realm.set_property(child, "self", cv);
 
-        let snap = deserialize(&serialize(&capture(&realm, &[child]))).expect("round-trip");
+        let snap =
+            deserialize(&serialize(&capture(&mut realm, &[child]).unwrap())).expect("round-trip");
         let mut realm2 = Realm::new();
-        let c2 = restore(&mut realm2, &snap)[0];
+        let c2 = restore(&mut realm2, &snap).unwrap()[0];
 
         // The child's own property and its prototype link both survive, and the
         // inherited property resolves through the restored chain.
@@ -1805,9 +3118,10 @@ mod tests {
         realm.mark_hidden(obj, "secret");
         realm.set_hidden_property(obj, "\u{0}slot", NanBox::number(42.0));
 
-        let snap = deserialize(&serialize(&capture(&realm, &[obj]))).expect("round-trip");
+        let snap =
+            deserialize(&serialize(&capture(&mut realm, &[obj]).unwrap())).expect("round-trip");
         let mut realm2 = Realm::new();
-        let o2 = restore(&mut realm2, &snap)[0];
+        let o2 = restore(&mut realm2, &snap).unwrap()[0];
 
         // All three survive, with enumerability preserved.
         assert!(
@@ -1848,11 +3162,11 @@ mod tests {
         }
         let before = realm.object_keys(obj).unwrap();
 
-        let snap = capture(&realm, &[obj]);
+        let snap = capture(&mut realm, &[obj]).unwrap();
         let bytes = serialize(&snap);
         let reloaded = deserialize(&bytes).expect("deserialize");
         let mut realm2 = Realm::new();
-        let o2 = restore(&mut realm2, &reloaded)[0];
+        let o2 = restore(&mut realm2, &reloaded).unwrap()[0];
 
         assert_eq!(
             realm2.object_keys(o2).unwrap(),
@@ -1870,12 +3184,12 @@ mod tests {
         let obj = realm.new_object();
         realm.set_property(obj, "re", NanBox::handle(re.to_raw()));
 
-        let snap = capture(&realm, &[obj]);
+        let snap = capture(&mut realm, &[obj]).unwrap();
         let bytes = serialize(&snap);
         let reloaded = deserialize(&bytes).expect("deserialize");
         assert_eq!(reloaded, snap);
         let mut realm2 = Realm::new();
-        let o2 = restore(&mut realm2, &reloaded)[0];
+        let o2 = restore(&mut realm2, &reloaded).unwrap()[0];
 
         let re2 = Handle::from_raw(realm2.get_property(o2, "re").unwrap().as_handle().unwrap());
         assert_eq!(
@@ -1896,12 +3210,12 @@ mod tests {
             NanBox::handle(sym.to_raw()),
         ]);
 
-        let snap = capture(&realm, &[arr]);
+        let snap = capture(&mut realm, &[arr]).unwrap();
         let bytes = serialize(&snap);
         let reloaded = deserialize(&bytes).expect("deserialize");
         assert_eq!(reloaded, snap);
         let mut realm2 = Realm::new();
-        let a2 = restore(&mut realm2, &reloaded)[0];
+        let a2 = restore(&mut realm2, &reloaded).unwrap()[0];
 
         let e0 = realm2.get_element(a2, 0).as_handle().unwrap();
         let e1 = realm2.get_element(a2, 1).as_handle().unwrap();
@@ -1923,12 +3237,12 @@ mod tests {
         let f64v = realm.new_typed_array(buf, abuf, 0, 1, 8); // Float64
         realm.typed_set(u8v, 0, NanBox::number(255.0));
 
-        let snap = capture(&realm, &[u8v, f64v]);
+        let snap = capture(&mut realm, &[u8v, f64v]).unwrap();
         let bytes = serialize(&snap);
         let reloaded = deserialize(&bytes).expect("deserialize");
         assert_eq!(reloaded, snap);
         let mut realm2 = Realm::new();
-        let roots = restore(&mut realm2, &reloaded);
+        let roots = restore(&mut realm2, &reloaded).unwrap();
         let (u2, f2) = (roots[0], roots[1]);
 
         // Geometry round-trips.
@@ -1958,12 +3272,12 @@ mod tests {
         realm.set_property(handler, "tag", htag);
         let proxy = realm.new_proxy(target, handler);
 
-        let snap = capture(&realm, &[proxy]);
+        let snap = capture(&mut realm, &[proxy]).unwrap();
         let bytes = serialize(&snap);
         let reloaded = deserialize(&bytes).expect("deserialize");
         assert_eq!(reloaded, snap);
         let mut realm2 = Realm::new();
-        let p2 = restore(&mut realm2, &reloaded)[0];
+        let p2 = restore(&mut realm2, &reloaded).unwrap()[0];
 
         // The proxy's target and handler survive, with their properties.
         let (t2, h2) = realm2.proxy_at(p2).expect("restored proxy");
@@ -1995,12 +3309,12 @@ mod tests {
             s.value = NanBox::number(42.0);
         }
 
-        let snap = capture(&realm, &[fulfilled, rejected]);
+        let snap = capture(&mut realm, &[fulfilled, rejected]).unwrap();
         let bytes = serialize(&snap);
         let reloaded = deserialize(&bytes).expect("deserialize");
         assert_eq!(reloaded, snap);
         let mut realm2 = Realm::new();
-        let roots = restore(&mut realm2, &reloaded);
+        let roots = restore(&mut realm2, &reloaded).unwrap();
 
         // The fulfilled promise's status + object value survive.
         let s = realm2.promise_state(roots[0]).unwrap();
@@ -2035,12 +3349,12 @@ mod tests {
         }
 
         // Both as roots: capture → serialize → deserialize → restore.
-        let snap = capture(&realm, &[map, set]);
+        let snap = capture(&mut realm, &[map, set]).unwrap();
         let bytes = serialize(&snap);
         let reloaded = deserialize(&bytes).expect("deserialize");
         assert_eq!(reloaded, snap);
         let mut realm2 = Realm::new();
-        let roots = restore(&mut realm2, &reloaded);
+        let roots = restore(&mut realm2, &reloaded).unwrap();
         let (m2, s2) = (roots[0], roots[1]);
 
         // The Map survived: 1 → "one", and 2 → an object with tag "two".
@@ -2079,12 +3393,12 @@ mod tests {
         realm.set_property(obj, "big", NanBox::handle(big.to_raw()));
 
         // capture → serialize → deserialize → restore.
-        let snap = capture(&realm, &[obj]);
+        let snap = capture(&mut realm, &[obj]).unwrap();
         let bytes = serialize(&snap);
         let reloaded = deserialize(&bytes).expect("deserialize");
         assert_eq!(reloaded, snap);
         let mut realm2 = Realm::new();
-        let o2 = restore(&mut realm2, &reloaded)[0];
+        let o2 = restore(&mut realm2, &reloaded).unwrap()[0];
 
         // The Date timestamp and BigInt digits survive.
         let when2 = realm2
@@ -2108,8 +3422,8 @@ mod tests {
 
     #[test]
     fn primitive_roots_are_skipped() {
-        let realm = Realm::new();
-        let snap = capture(&realm, &[]);
+        let mut realm = Realm::new();
+        let snap = capture(&mut realm, &[]).unwrap();
         assert!(snap.cells.is_empty() && snap.roots.is_empty());
     }
 }
