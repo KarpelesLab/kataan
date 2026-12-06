@@ -6,7 +6,7 @@ use alloc::vec;
 
 use purecrypto::rng::{OsRng, RngCore};
 
-mod prims;
+pub(crate) mod prims;
 
 use super::support::run_prelude;
 use crate::nanbox::NanBox;

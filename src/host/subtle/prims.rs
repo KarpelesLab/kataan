@@ -41,7 +41,7 @@ const EC_PUBLIC_KEY_OID: &[u64] = &[1, 2, 840, 10045, 2, 1];
 
 /// A secret byte string, wiped on drop.
 #[derive(Clone)]
-pub(super) struct Secret(Vec<u8>);
+pub(crate) struct Secret(pub(crate) Vec<u8>);
 
 impl Drop for Secret {
     fn drop(&mut self) {
@@ -51,7 +51,7 @@ impl Drop for Secret {
 
 /// The key material behind one `CryptoKey`.
 #[derive(Clone)]
-pub(super) enum Material {
+pub(crate) enum Material {
     /// HMAC / AES / PBKDF2 / HKDF key bytes.
     Secret(Secret),
     /// An RSA private key.
@@ -77,13 +77,13 @@ pub(super) enum Material {
 
 /// The Secure Curves algorithms (RFC 8032 / RFC 7748 keys).
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Okp {
+pub(crate) enum Okp {
     Ed25519,
     X25519,
 }
 
 impl Okp {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Okp::Ed25519 => "Ed25519",
             Okp::X25519 => "X25519",
@@ -99,7 +99,7 @@ impl Okp {
     }
 
     /// The DER of an RFC 8410 `SubjectPublicKeyInfo` up to the 32-byte key.
-    fn spki_prefix(self) -> [u8; 12] {
+    pub(crate) fn spki_prefix(self) -> [u8; 12] {
         [
             0x30,
             0x2a,
@@ -117,7 +117,7 @@ impl Okp {
     }
 
     /// The DER of an RFC 8410 PKCS#8 v1 `PrivateKeyInfo` up to the 32-byte key.
-    fn pkcs8_prefix(self) -> [u8; 16] {
+    pub(crate) fn pkcs8_prefix(self) -> [u8; 16] {
         [
             0x30,
             0x2e,
@@ -139,7 +139,7 @@ impl Okp {
     }
 
     /// The public key of a private seed / scalar.
-    fn public_of(self, private: &[u8; 32]) -> [u8; 32] {
+    pub(crate) fn public_of(self, private: &[u8; 32]) -> [u8; 32] {
         match self {
             Okp::Ed25519 => Ed25519PrivateKey::from_bytes(*private)
                 .public_key()
@@ -331,7 +331,7 @@ fn arg(args: &[NanBox], i: usize) -> NanBox {
 }
 
 /// Minimal big-endian bytes of a `BoxedUint` (no leading zeros; `[0]` for 0).
-fn uint_bytes(u: &BoxedUint) -> Vec<u8> {
+pub(crate) fn uint_bytes(u: &BoxedUint) -> Vec<u8> {
     let len = u.bit_len().div_ceil(8).max(1);
     u.to_be_bytes(len)
 }
@@ -363,7 +363,7 @@ fn parse_ec_spki(der: &[u8]) -> Option<(Vec<u64>, Vec<u8>)> {
 
 /// The `[n, e, d, p, q, dp, dq, qi]` of a two-prime RSA private key, read back
 /// from its PKCS#1 encoding.
-fn rsa_private_components(k: &BoxedRsaPrivateKey) -> Option<Vec<Vec<u8>>> {
+pub(crate) fn rsa_private_components(k: &BoxedRsaPrivateKey) -> Option<Vec<Vec<u8>>> {
     let der = Secret(k.to_pkcs1_der());
     let mut outer = Reader::new(&der.0);
     let mut seq = outer.read_sequence().ok()?;

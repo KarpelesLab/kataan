@@ -44,7 +44,81 @@ pub type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
 
 /// The lazy modules (see the module docs). A test checks each export list
 /// against what the module returns.
-pub const LAZY: [LazyLib; 8] = [
+pub const LAZY: [LazyLib; 9] = [
+    (
+        "crypto",
+        include_str!("js/crypto.js"),
+        &[
+            "Certificate",
+            "Cipher",
+            "Cipheriv",
+            "Decipher",
+            "Decipheriv",
+            "DiffieHellman",
+            "DiffieHellmanGroup",
+            "ECDH",
+            "Hash",
+            "Hmac",
+            "KeyObject",
+            "Sign",
+            "Verify",
+            "X509Certificate",
+            "checkPrime",
+            "checkPrimeSync",
+            "constants",
+            "createCipheriv",
+            "createDecipheriv",
+            "createDiffieHellman",
+            "createDiffieHellmanGroup",
+            "createECDH",
+            "createHash",
+            "createHmac",
+            "createPrivateKey",
+            "createPublicKey",
+            "createSecretKey",
+            "createSign",
+            "createVerify",
+            "diffieHellman",
+            "generateKey",
+            "generateKeyPair",
+            "generateKeyPairSync",
+            "generateKeySync",
+            "generatePrime",
+            "generatePrimeSync",
+            "getCipherInfo",
+            "getCiphers",
+            "getCurves",
+            "getDiffieHellman",
+            "getFips",
+            "getHashes",
+            "getRandomValues",
+            "hash",
+            "hkdf",
+            "hkdfSync",
+            "pbkdf2",
+            "pbkdf2Sync",
+            "privateDecrypt",
+            "privateEncrypt",
+            "publicDecrypt",
+            "publicEncrypt",
+            "randomBytes",
+            "randomFill",
+            "randomFillSync",
+            "randomInt",
+            "randomUUID",
+            "scrypt",
+            "scryptSync",
+            "secureHeapUsed",
+            "setEngine",
+            "setFips",
+            "sign",
+            "subtle",
+            "timingSafeEqual",
+            "verify",
+            "webcrypto",
+        ],
+        false,
+    ),
     (
         "net",
         include_str!("js/net.js"),
@@ -286,6 +360,14 @@ fn load_lazy(
         && let Some(h) = host.as_handle()
     {
         super::net::install(cx, crate::heap::Handle::from_raw(h));
+    }
+    // `node:crypto`'s native primitives (`super::crypto`), on its first load.
+    #[cfg(feature = "crypto")]
+    if name == "crypto"
+        && !cx.has_own(host, "crypto")
+        && let Some(h) = host.as_handle()
+    {
+        super::crypto::install(cx, crate::heap::Handle::from_raw(h));
     }
     #[cfg(not(feature = "net"))]
     if net {
