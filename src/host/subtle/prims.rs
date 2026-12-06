@@ -1,13 +1,18 @@
-//! The Rust half of `crypto.subtle`: synchronous primitives over `purecrypto`,
-//! called only by the engine-owned JS prelude (`prelude.js`), which owns the
+//! The Rust half of `crypto.subtle`: primitives over `purecrypto`, called
+//! only by the engine-owned JS prelude (`prelude.js`), which owns the
 //! WebCrypto shape (algorithm normalization, usage checks, `CryptoKey`
 //! objects, promises, JWK). Key material never reaches JS: it lives in Rust as
 //! the [`Material`] native state of its `CryptoKey` object.
 //!
 //! Each primitive validates what only Rust can (key sizes, encodings, curve
-//! membership) and fails with a spec-named `DOMException`.
+//! membership) and fails with a spec-named `DOMException`. Most are
+//! synchronous; the expensive ones (RSA key generation and private-key
+//! operations, PBKDF2, digests of 64 KiB or more) take a trailing
+//! `cb(error, value)` and compute on a worker thread through [`job`], so the
+//! event loop keeps running other JS meanwhile.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -24,9 +29,10 @@ use purecrypto::rng::OsRng;
 use purecrypto::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
 use purecrypto::zeroize::Zeroize;
 
+use super::super::pending;
 use super::super::support::Bridge;
 use crate::nanbox::NanBox;
-use crate::nbexec::{Ctx, Interp};
+use crate::nbexec::{Ctx, ExecError, Interp};
 
 /// `id-ecPublicKey`.
 const EC_PUBLIC_KEY_OID: &[u64] = &[1, 2, 840, 10045, 2, 1];
@@ -282,6 +288,91 @@ fn rsa_private_components(k: &BoxedRsaPrivateKey) -> Option<Vec<Vec<u8>>> {
 
 /// Registers every primitive as a method of a fresh object and returns it.
 #[allow(clippy::too_many_lines)]
+/// Digests at least this long run on a worker thread.
+const BACKGROUND_DIGEST: usize = 64 * 1024;
+
+/// What a [`job`] hands back to the loop thread: builds the JS result, given
+/// the objects the job kept alive (its `kept` arguments, in order).
+type Finish = Box<dyn FnOnce(&mut Ctx<'_>, St, &[NanBox]) -> R + Send>;
+
+/// A job's failure: a `DOMException` name and message.
+type Fail = (&'static str, String);
+
+/// A [`Finish`] producing a fresh `ArrayBuffer` of `bytes`.
+fn bytes_out(bytes: Vec<u8>) -> Finish {
+    Box::new(move |cx: &mut Ctx<'_>, st: St, _: &[NanBox]| st.ab(cx, &bytes))
+}
+
+/// Like [`bytes_out`] for secret bytes (wiped once copied out).
+fn secret_out(bytes: Secret) -> Finish {
+    Box::new(move |cx: &mut Ctx<'_>, st: St, _: &[NanBox]| st.ab(cx, &bytes.0))
+}
+
+/// Calls `cb(error, value)` with the outcome of a job.
+fn settle(cx: &mut Ctx<'_>, st: St, cb: NanBox, kept: &[NanBox], r: Result<Finish, Fail>) -> R {
+    let u = cx.undefined();
+    let (e, v) = match r {
+        Ok(f) => match f(cx, st, kept) {
+            Ok(v) => (u, v),
+            Err(e) => (e, u),
+        },
+        Err((name, msg)) => (st.err(cx, name, &msg), u),
+    };
+    cx.call(cb, u, &[e, v])
+}
+
+/// Runs `work` and settles the JS callback `cb(error, value)` with its
+/// outcome.
+///
+/// With `background`, `work` (which owns only Rust data) runs on a worker
+/// thread while the loop keeps running other JS; the callback is then called
+/// from a pending-operation completion (`super::super::pending`), with `cb`
+/// and `kept` pinned as persistent handles until then. Without it (or on a
+/// target without threads) the callback is called before this returns.
+fn job(
+    cx: &mut Ctx<'_>,
+    st: St,
+    cb: NanBox,
+    kept: &[NanBox],
+    background: bool,
+    work: impl FnOnce() -> Result<Finish, Fail> + Send + 'static,
+) -> R {
+    if !background || cfg!(target_arch = "wasm32") {
+        let r = work();
+        settle(cx, st, cb, kept, r)?;
+        return Ok(cx.undefined());
+    }
+    let cbh = cx.persist(cb);
+    let kh: Vec<u32> = kept.iter().map(|&k| cx.persist(k)).collect();
+    let pinned = (cbh, kh.clone());
+    let handle = pending::begin();
+    let spawned = std::thread::Builder::new()
+        .name("kataan-crypto".into())
+        .spawn(move || {
+            let r = work();
+            handle.finish(Box::new(move |interp: &mut Interp| {
+                interp.with_ctx(|cx| {
+                    let cb = cx.persistent(cbh);
+                    let kept: Vec<NanBox> = kh.iter().map(|&h| cx.persistent(h)).collect();
+                    let out = settle(cx, st, cb, &kept, r);
+                    cx.release_persistent(cbh);
+                    for h in &kh {
+                        cx.release_persistent(*h);
+                    }
+                    out.map(|_| ()).map_err(ExecError::Throw)
+                })
+            }));
+        });
+    if spawned.is_err() {
+        cx.release_persistent(pinned.0);
+        for h in &pinned.1 {
+            cx.release_persistent(*h);
+        }
+        return Err(st.op(cx, "cannot start a crypto worker thread"));
+    }
+    Ok(cx.undefined())
+}
+
 pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
     let obj = interp.with_ctx(|cx| {
         let o = cx.new_object();
@@ -303,8 +394,12 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
         Box::new(move |cx, a| {
             let h = st.hash(cx, arg(a, 0))?;
             let data = st.bytes(cx, arg(a, 1))?;
-            let out = with_digest!(h, D => D::digest(&data).as_ref().to_vec());
-            st.ab(cx, &out)
+            let background = data.len() >= BACKGROUND_DIGEST;
+            job(cx, st, arg(a, 2), &[], background, move || {
+                Ok(bytes_out(
+                    with_digest!(h, D => D::digest(&data).as_ref().to_vec()),
+                ))
+            })
         }),
     );
 
@@ -536,12 +631,14 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
             if !(1.0..=4_294_967_295.0).contains(&iters) {
                 return Err(st.op(cx, "PBKDF2 iterations must be greater than 0"));
             }
-            let mut out = vec![0u8; bits / 8];
-            let r = with_digest!(h, D => try_pbkdf2::<D>(&k.0, &salt, iters as u32, &mut out));
-            if r.is_err() {
-                return Err(st.op(cx, "PBKDF2 derivation failed"));
-            }
-            st.ab(cx, &out)
+            job(cx, st, arg(a, 5), &[], true, move || {
+                let mut out = vec![0u8; bits / 8];
+                let r = with_digest!(h, D => try_pbkdf2::<D>(&k.0, &salt, iters as u32, &mut out));
+                if r.is_err() {
+                    return Err(("OperationError", "PBKDF2 derivation failed".into()));
+                }
+                Ok(secret_out(Secret(out)))
+            })
         }),
     );
     add(
@@ -831,16 +928,23 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
             if !(256.0..=16384.0).contains(&bits) {
                 return Err(st.op(cx, "Unsupported RSA modulusLength"));
             }
-            let e = BoxedUint::from_be_bytes(&e);
-            match BoxedRsaPrivateKey::try_generate(bits as usize, e, &mut OsRng, 0) {
-                Ok(sk) => {
-                    let pk = sk.public_key();
-                    cx.set_native_state(arg(a, 0), Material::RsaPrivate(Box::new(sk)));
-                    cx.set_native_state(arg(a, 1), Material::RsaPublic(Box::new(pk)));
-                    Ok(cx.undefined())
+            let keys = [arg(a, 0), arg(a, 1)];
+            job(cx, st, arg(a, 4), &keys, true, move || {
+                let e = BoxedUint::from_be_bytes(&e);
+                match BoxedRsaPrivateKey::try_generate(bits as usize, e, &mut OsRng, 0) {
+                    Ok(sk) => {
+                        let pk = sk.public_key();
+                        let f: Finish =
+                            Box::new(move |cx: &mut Ctx<'_>, _: St, kept: &[NanBox]| {
+                                cx.set_native_state(kept[0], Material::RsaPrivate(Box::new(sk)));
+                                cx.set_native_state(kept[1], Material::RsaPublic(Box::new(pk)));
+                                Ok(cx.undefined())
+                            });
+                        Ok(f)
+                    }
+                    Err(_) => Err(("OperationError", "Unsupported RSA publicExponent".into())),
                 }
-                Err(_) => Err(st.op(cx, "Unsupported RSA publicExponent")),
-            }
+            })
         }),
     );
     add(
@@ -973,15 +1077,17 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
             let Material::RsaPrivate(k) = m else {
                 return Err(st.err(cx, "InvalidAccessError", "Not an RSA private key"));
             };
-            let r = if pss {
-                with_digest!(h, D => k.sign_pss_with_salt_len::<D, _>(&data, salt, &mut OsRng))
-            } else {
-                with_digest!(h, D => k.sign_pkcs1v15::<D>(&data))
-            };
-            match r {
-                Ok(sig) => st.ab(cx, &sig),
-                Err(_) => Err(st.op(cx, "RSA signing failed")),
-            }
+            job(cx, st, arg(a, 5), &[], true, move || {
+                let r = if pss {
+                    with_digest!(h, D => k.sign_pss_with_salt_len::<D, _>(&data, salt, &mut OsRng))
+                } else {
+                    with_digest!(h, D => k.sign_pkcs1v15::<D>(&data))
+                };
+                match r {
+                    Ok(sig) => Ok(bytes_out(sig)),
+                    Err(_) => Err(("OperationError", "RSA signing failed".into())),
+                }
+            })
         }),
     );
     add(
@@ -1014,24 +1120,31 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
             let h = st.hash(cx, arg(a, 2))?;
             let label = st.opt_bytes(cx, arg(a, 3))?;
             let data = st.bytes(cx, arg(a, 4))?;
-            let r = match (&m, enc) {
-                (Material::RsaPublic(k), true) => {
-                    with_digest!(h, D => k.encrypt_oaep::<D, _>(&data, &label, &mut OsRng))
-                }
-                (Material::RsaPrivate(k), false) => {
-                    with_digest!(h, D => k.decrypt_oaep::<D>(&data, &label))
-                }
-                _ => {
-                    return Err(st.err(cx, "InvalidAccessError", "Wrong RSA key type"));
-                }
-            };
-            match r {
-                Ok(out) => {
-                    let out = Secret(out);
-                    st.ab(cx, &out.0)
-                }
-                Err(_) => Err(st.op(cx, "The operation failed for an operation-specific reason")),
+            if !matches!(
+                (&m, enc),
+                (Material::RsaPublic(_), true) | (Material::RsaPrivate(_), false)
+            ) {
+                return Err(st.err(cx, "InvalidAccessError", "Wrong RSA key type"));
             }
+            // Decryption is a private-key exponentiation: run it off the loop.
+            job(cx, st, arg(a, 5), &[], !enc, move || {
+                let r = match &m {
+                    Material::RsaPrivate(k) => {
+                        with_digest!(h, D => k.decrypt_oaep::<D>(&data, &label))
+                    }
+                    Material::RsaPublic(k) => {
+                        with_digest!(h, D => k.encrypt_oaep::<D, _>(&data, &label, &mut OsRng))
+                    }
+                    _ => return Err(("InvalidAccessError", "Wrong RSA key type".into())),
+                };
+                match r {
+                    Ok(out) => Ok(secret_out(Secret(out))),
+                    Err(_) => Err((
+                        "OperationError",
+                        "The operation failed for an operation-specific reason".into(),
+                    )),
+                }
+            })
         }),
     );
 

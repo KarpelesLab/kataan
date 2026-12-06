@@ -12,6 +12,15 @@
   var isView = ArrayBuffer.isView;
 
   function E(name, msg) { return new DOMException(msg, name); }
+  // Calls primitive `f(...args, cb)` — which may finish on a worker thread —
+  // and returns a promise settled by its `cb(error, value)`.
+  function job(f) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      args.push(function (e, v) { if (e !== undefined) reject(e); else resolve(v); });
+      f.apply(P, args);
+    });
+  }
   function isObj(v) { return v !== null && (typeof v === 'object' || typeof v === 'function'); }
 
   // ---------------------------------------------------------------------------
@@ -191,7 +200,7 @@
   // ---------------------------------------------------------------------------
   function digest(alg, data) {
     var a = normalize(alg, 'digest');
-    return P.digest(a.name, bufferSource(data, 'data'));
+    return job(P.digest, a.name, bufferSource(data, 'data'));
   }
 
   function aesLength(p, err) {
@@ -266,8 +275,9 @@
         var sk = makeKey('private', extractable, mk(), intersect(usages, r[0]));
         var pk = makeKey('public', true, mk(), intersect(usages, r[1]));
         nonEmpty('private', slotOf(sk).usages);
-        P.rsaGenerate(sk, pk, bits, e);
-        return { publicKey: pk, privateKey: sk };
+        return job(P.rsaGenerate, sk, pk, bits, e).then(function () {
+          return { publicKey: pk, privateKey: sk };
+        });
       }
     }
   }
@@ -442,7 +452,7 @@
         var salt = pss ? unsignedLong(required(a.p, 'saltLength'), 'saltLength') : 0;
         var hh = s.algorithm.hash.name;
         return verify ? P.rsaVerify(key, pss ? 'pss' : 'pkcs1', hh, salt, signature, data)
-          : P.rsaSign(key, pss ? 'pss' : 'pkcs1', hh, salt, data);
+          : job(P.rsaSign, key, pss ? 'pss' : 'pkcs1', hh, salt, data);
       }
     }
   }
@@ -469,7 +479,7 @@
         return P.aesKw(enc, key, data);
       default: { // RSA-OAEP
         var label = p.label === undefined ? undefined : bufferSource(p.label, 'label');
-        return P.rsaOaep(enc, key, slotOf(key).algorithm.hash.name, label, data);
+        return job(P.rsaOaep, enc, key, slotOf(key).algorithm.hash.name, label, data);
       }
     }
   }
@@ -492,7 +502,7 @@
         if (a.name === 'PBKDF2') {
           var it = unsignedLong(required(p, 'iterations'), 'iterations');
           if (it === 0) throw E('OperationError', 'iterations must not be zero');
-          return P.pbkdf2(key, h, salt, it, length);
+          return job(P.pbkdf2, key, h, salt, it, length);
         }
         return P.hkdf(key, h, salt, bufferSource(required(p, 'info'), 'info'), length);
       }
@@ -538,8 +548,9 @@
     var len = keyLength(derivedType);
     var s = slotOf(key, 'baseKey');
     needUsage(key, s, a.name, 'deriveKey');
-    var bits = derive(a, key, len);
-    return importKey('raw', bits, derivedType, extractable, usages);
+    return Promise.resolve(derive(a, key, len)).then(function (bits) {
+      return importKey('raw', bits, derivedType, extractable, usages);
+    });
   }
 
   function wrapKey(format, key, wrappingKey, alg) {
@@ -558,14 +569,15 @@
     wrapped = copyBytes(bufferSource(wrapped, 'wrappedKey'));
     var us = slotOf(unwrappingKey, 'unwrappingKey');
     needUsage(unwrappingKey, us, a.name, 'unwrapKey');
-    var bytes = cipher(false, a, unwrappingKey, wrapped);
-    var data = bytes;
-    if (format === 'jwk') {
-      try { data = JSON.parse(new g.TextDecoder().decode(bytes)); } catch (e) {
-        throw E('DataError', 'The unwrapped key is not a valid JWK');
+    return Promise.resolve(cipher(false, a, unwrappingKey, wrapped)).then(function (bytes) {
+      var data = bytes;
+      if (format === 'jwk') {
+        try { data = JSON.parse(new g.TextDecoder().decode(bytes)); } catch (e) {
+          throw E('DataError', 'The unwrapped key is not a valid JWK');
+        }
       }
-    }
-    return importKey(format, data, unwrappedAlg, extractable, usages);
+      return importKey(format, data, unwrappedAlg, extractable, usages);
+    });
   }
 
   // ---------------------------------------------------------------------------

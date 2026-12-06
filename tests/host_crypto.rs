@@ -471,3 +471,40 @@ fn random_values_and_uuid() {
         ],
     );
 }
+
+#[test]
+fn expensive_operations_run_off_the_loop() {
+    // PBKDF2, RSA key generation and large digests run on worker threads:
+    // timers and promise chains started after them keep running (the 'tick'
+    // line comes first), and their results still match.
+    check(
+        r"
+        const pw = await S.importKey('raw', te.encode('password'), 'PBKDF2', false, ['deriveBits']);
+        const slow = S.deriveBits({name: 'PBKDF2', hash: 'SHA-256', salt: te.encode('salt'), iterations: 300000}, pw, 256);
+        const gen = S.generateKey({name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048,
+            publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256'}, false, ['sign', 'verify']);
+        let settled = false;
+        Promise.all([slow, gen]).then(() => { settled = true; });
+        let ticks = 0;
+        await new Promise(r => setTimeout(r, 0));
+        for (let i = 0; i < 100; i++) { await null; ticks++; }
+        console.log('tick', ticks, settled);
+        console.log('pbkdf2', hex(await slow).length);
+        const k = await gen;
+        console.log('rsa', k.privateKey.algorithm.modulusLength);
+        const sig = await S.sign('RSASSA-PKCS1-v1_5', k.privateKey, te.encode('m'));
+        console.log(await S.verify('RSASSA-PKCS1-v1_5', k.publicKey, sig, te.encode('m')));
+        const big = new Uint8Array(1 << 20);
+        const pending = S.digest('SHA-256', big);
+        big.fill(1); // the input is copied when digest() is called
+        console.log(hex(await pending));
+        ",
+        &[
+            "tick 100 false",
+            "pbkdf2 64",
+            "rsa 2048",
+            "true",
+            "30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58",
+        ],
+    );
+}
