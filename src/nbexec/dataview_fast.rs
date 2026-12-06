@@ -240,17 +240,24 @@ pub(crate) fn dataview_fast(
         } else {
             0
         };
-        let bytes = realm.bytes_at_mut(bh)?;
-        let dst = bytes.get_mut(abs..abs + size)?;
+        let mut bytes = realm.bytes_at_mut(bh)?;
         // The low `size` bytes of `bits`, in the requested order.
-        if le {
-            dst.copy_from_slice(&bits.to_le_bytes()[..size]);
+        let (le_bytes, be_bytes) = (bits.to_le_bytes(), bits.to_be_bytes());
+        let src = if le {
+            &le_bytes[..size]
         } else {
-            dst.copy_from_slice(&bits.to_be_bytes()[8 - size..]);
+            &be_bytes[8 - size..]
+        };
+        if !bytes.write(abs, src) {
+            return None;
         }
         return Some(NanBox::undefined());
     }
-    let src = realm.bytes_at(bh)?.get(abs..abs + size)?;
+    let mut src = [0u8; 8];
+    if !realm.bytes_at(bh)?.read(abs, &mut src[..size]) {
+        return None;
+    }
+    let src = &src[..size];
     let mut word = [0u8; 8];
     let bits = if le {
         word[..size].copy_from_slice(src);

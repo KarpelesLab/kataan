@@ -8,9 +8,10 @@
 //! share, all of it owned by the [`AgentPool`](super::agent_pool::AgentPool):
 //! the Shared Data Blocks of broadcast `SharedArrayBuffer`s, the report queue,
 //! and the `(block, byte index)` waiter lists. A single execution baton means at
-//! most one agent runs JS at a time, so those blocks are never touched
-//! concurrently and the interleaving is deterministic; see `agent_pool` for the
-//! full argument.
+//! most one Test262 agent runs JS at a time, so the interleaving is
+//! deterministic; a host's `worker_threads` agents share the waiter lists but
+//! not the baton, and run in parallel (the blocks are race-safe either way);
+//! see `agent_pool` for the full argument.
 //!
 //! That buys the thing a cooperative single-stack model cannot express: a worker
 //! can **block inside `Atomics.wait`**, mid-callback, and be resumed later by
@@ -35,6 +36,18 @@
 //! worker to block.
 
 use super::*;
+
+/// How [`Interp::atomics_park_async_shared`] went.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AsyncPark {
+    /// No cross-agent waiter list applies: park on the agent's own.
+    NoPool,
+    /// Another agent changed the element meanwhile.
+    NotEqual,
+    /// Parked on the pool's list.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    Parked,
+}
 
 /// Stops one agent's blocking `Atomics.wait` from another thread (see
 /// [`Interp::agent_canceller`]).
@@ -178,13 +191,15 @@ impl Interp {
         Ok(())
     }
 
-    /// Makes this interpreter an agent of the host's shared scheduler (one
-    /// per process; the `worker_threads` agents that share memory): from now
-    /// on it runs JS only while it holds the baton, so its accesses to a
-    /// `SharedArrayBuffer`'s block never race another thread's, and its
-    /// `Atomics.wait` / `notify` reach the other agents. Called before a
-    /// shared block crosses to or from another thread; a no-op once joined.
-    /// Returns this agent's id in the pool.
+    /// Makes this interpreter an agent of the host's shared waiter lists (one
+    /// [parallel](super::agent_pool::AgentPool::parallel) pool per process;
+    /// the `worker_threads` agents that share memory), so its
+    /// `Atomics.wait` / `notify` reach the other agents. The agents keep
+    /// running in parallel — a shared block is race-safe by construction —
+    /// so joining costs the VM nothing (its back-edges stay free of
+    /// scheduling points). Called before a shared block crosses to or from
+    /// another thread; a no-op once joined. Returns this agent's id in the
+    /// pool.
     #[cfg(feature = "std")]
     pub(crate) fn join_host_agents(&mut self) -> usize {
         if self.agent.pool.is_some() {
@@ -193,17 +208,11 @@ impl Interp {
         static HOST_POOL: std::sync::OnceLock<alloc::sync::Arc<super::agent_pool::AgentPool>> =
             std::sync::OnceLock::new();
         let pool = HOST_POOL
-            .get_or_init(|| {
-                alloc::sync::Arc::new(super::agent_pool::AgentPool::with_slice(
-                    core::time::Duration::from_millis(2),
-                ))
-            })
+            .get_or_init(|| alloc::sync::Arc::new(super::agent_pool::AgentPool::parallel()))
             .clone();
         let id = pool.register();
-        pool.acquire();
         self.agent.pool = Some(pool);
         self.agent.id = id;
-        self.realm.agents_active = true;
         id
     }
 
@@ -227,8 +236,7 @@ impl Interp {
         r
     }
 
-    /// This host agent's thread is ending: leave the scheduler, handing the
-    /// baton on.
+    /// This host agent's thread is ending: leave the scheduler.
     #[cfg(feature = "std")]
     pub(crate) fn leave_host_agents(&mut self) {
         if let Some(pool) = self.agent.pool.take() {
@@ -498,16 +506,38 @@ impl Interp {
     /// no pool or the buffer is not a shared one.
     #[cfg(feature = "std")]
     fn atomics_pool_key(&self, ta: Handle, idx: usize, kind: u8) -> Option<(usize, usize)> {
-        let buffer = self.realm.typed_array_object(ta)?;
-        let block = self.shared_block_of_buffer(buffer)?;
-        let (_, byte_index) = self.atomics_byte_index(ta, idx, kind);
-        Some((super::agent_pool::block_id(&block), byte_index))
+        let (_, block, byte_index, _) = self.atomics_pool_location(ta, idx, kind)?;
+        Some((block, byte_index))
     }
 
-    /// A blocking `Atomics.wait` whose value comparison already succeeded: park
-    /// on the pool's waiter list until a matching `Atomics.notify` (`"ok"`) or
-    /// the timeout (`"timed-out"`). Returns `None` when there is no pool or the
-    /// buffer is not shared, leaving the caller on the single-agent model.
+    /// [`Interp::atomics_pool_key`] plus the block itself and the element
+    /// size: `(block, block id, byte index, size)`.
+    #[cfg(feature = "std")]
+    fn atomics_pool_location(
+        &self,
+        ta: Handle,
+        idx: usize,
+        kind: u8,
+    ) -> Option<(
+        alloc::sync::Arc<crate::cell::SharedBlock>,
+        usize,
+        usize,
+        usize,
+    )> {
+        let buffer = self.realm.typed_array_object(ta)?;
+        let block = self.shared_block_of_buffer(buffer)?;
+        let (size, byte_index) = self.atomics_byte_index(ta, idx, kind);
+        let id = super::agent_pool::block_id(&block);
+        Some((block, id, byte_index, size))
+    }
+
+    /// A blocking `Atomics.wait` whose value comparison already succeeded:
+    /// re-check the element against `expected` (its raw little-endian bits)
+    /// under the waiter-list lock — another thread may have stored to it
+    /// since (`"not-equal"`) — then park on the pool's waiter list until a
+    /// matching `Atomics.notify` (`"ok"`) or the timeout (`"timed-out"`).
+    /// Returns `None` when there is no pool or the buffer is not shared,
+    /// leaving the caller on the single-agent model.
     #[cfg(feature = "std")]
     pub(crate) fn atomics_wait_blocking(
         &mut self,
@@ -515,10 +545,15 @@ impl Interp {
         idx: usize,
         kind: u8,
         timeout: f64,
+        expected: u64,
     ) -> Option<&'static str> {
         let pool = self.agent.pool.clone()?;
-        let (block, byte_index) = self.atomics_pool_key(ta, idx, kind)?;
-        let (outcome, elapsed) = pool.wait(self.agent.id, block, byte_index, timeout);
+        let (shared, block, byte_index, size) = self.atomics_pool_location(ta, idx, kind)?;
+        let still = || shared.atomic_load(byte_index, size) == Some(expected);
+        let Some((outcome, elapsed)) = pool.wait(self.agent.id, block, byte_index, timeout, still)
+        else {
+            return Some("not-equal");
+        };
         // A completed timeout must be visible on the virtual clock even if the
         // condvar returned a hair early.
         self.virtual_now += match outcome {
@@ -568,8 +603,9 @@ impl Interp {
 
     /// Adds an `Atomics.waitAsync` waiter to the *pool's* waiter list, where
     /// every agent's `Atomics.notify` can see it, keeping only the `waiter id →
-    /// promise` mapping here. Returns whether it did — `false` (no pool, or a
-    /// non-shared buffer) leaves the caller on the same-agent waiter list.
+    /// promise` mapping here — once the element, re-read under the waiter-list
+    /// lock, still holds `expected`. `NoPool` (no pool, or a non-shared
+    /// buffer) leaves the caller on the same-agent waiter list.
     #[cfg(feature = "std")]
     fn atomics_park_async_shared(
         &mut self,
@@ -577,17 +613,22 @@ impl Interp {
         idx: usize,
         kind: u8,
         timeout: f64,
+        expected: u64,
         promise: Handle,
-    ) -> bool {
+    ) -> AsyncPark {
         let Some(pool) = self.agent.pool.clone() else {
-            return false;
+            return AsyncPark::NoPool;
         };
-        let Some((block, byte_index)) = self.atomics_pool_key(ta, idx, kind) else {
-            return false;
+        let Some((shared, block, byte_index, size)) = self.atomics_pool_location(ta, idx, kind)
+        else {
+            return AsyncPark::NoPool;
         };
-        let id = pool.park_async(self.agent.id, block, byte_index, timeout);
+        let still = || shared.atomic_load(byte_index, size) == Some(expected);
+        let Some(id) = pool.park_async(self.agent.id, block, byte_index, timeout, still) else {
+            return AsyncPark::NotEqual;
+        };
         self.agent.pool_waiters.push((id, promise));
-        true
+        AsyncPark::Parked
     }
 
     /// Without threads there is no cross-agent waiter list to park on.
@@ -598,9 +639,10 @@ impl Interp {
         _idx: usize,
         _kind: u8,
         _timeout: f64,
+        _expected: u64,
         _promise: Handle,
-    ) -> bool {
-        false
+    ) -> AsyncPark {
+        AsyncPark::NoPool
     }
 
     /// `Atomics.waitAsync(view, idx, value, timeout)` core (after validation and
@@ -615,6 +657,7 @@ impl Interp {
         kind: u8,
         equal: bool,
         timeout: f64,
+        expected: u64,
     ) -> NanBox {
         let result = self.realm.new_object();
         let resolved = |slf: &mut Self, s: &str| -> NanBox {
@@ -637,7 +680,11 @@ impl Interp {
             return resolved(self, "timed-out");
         }
         let promise = self.fresh_promise();
-        if !self.atomics_park_async_shared(ta, idx, kind, t, promise) {
+        let park = self.atomics_park_async_shared(ta, idx, kind, t, expected, promise);
+        if park == AsyncPark::NotEqual {
+            return resolved(self, "not-equal");
+        }
+        if park == AsyncPark::NoPool {
             let (buffer, byte_index) = self.atomics_wait_key(ta, idx, kind);
             self.agent.waiters.push(AtomicsWaiter {
                 buffer,

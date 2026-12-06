@@ -16,10 +16,10 @@
 //! message is cloned to every other open channel of the same name.
 //!
 //! A message holding a `SharedArrayBuffer` makes its sender, and then its
-//! receiver, agents of the engine's agent scheduler
-//! (`Interp::join_host_agents`) before the memory crosses: their
-//! accesses to the shared block are then serialized by the scheduler's baton,
-//! and `Atomics.wait` / `notify` reach between the threads.
+//! receiver, agents of the engine's parallel agent pool
+//! (`Interp::join_host_agents`) before the memory crosses, so
+//! `Atomics.wait` / `notify` reach between the threads. The threads keep
+//! running in parallel: the shared block is race-safe by construction.
 //!
 //! The clone hooks: a `DataCloneError` is the global `DOMException`; a
 //! platform object the preludes tagged (`Blob`, `MessagePort`) is serialized

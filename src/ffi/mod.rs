@@ -572,7 +572,7 @@ fn eval_with_owned_buffer(
         && let Some(post) = interp.realm().bytes_at(bytes_h)
     {
         let n = post.len().min(data.len());
-        data[..n].copy_from_slice(&post[..n]);
+        post.read(0, &mut data[..n]);
     }
     Ok(interp.realm().to_display_string(value))
 }

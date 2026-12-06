@@ -715,7 +715,7 @@ impl Interp {
                     let bytes = self
                         .array_buffer_bytes(h)
                         .and_then(|b| self.realm.bytes_at(b))
-                        .map(<[u8]>::to_vec)
+                        .map(|b| b.to_vec_all())
                         .unwrap_or_default();
                     let max = self.buffer_max(h);
                     self.detach_array_buffer(h);
@@ -1127,7 +1127,7 @@ impl Interp {
         let bytes = self
             .array_buffer_bytes(h)
             .and_then(|b| self.realm.bytes_at(b))
-            .map(<[u8]>::to_vec)
+            .map(|b| b.to_vec_all())
             .unwrap_or_default();
         let id = st.id_for(raw);
         Ok(Node::Obj(id, Box::new(Obj::Buffer { bytes, max })))

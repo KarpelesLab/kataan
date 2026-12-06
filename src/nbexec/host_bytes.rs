@@ -216,7 +216,12 @@ impl Ctx<'_> {
     pub fn with_bytes<R>(&self, v: NanBox, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         let w = self.interp.byte_window(v)?;
         let bytes = self.interp.realm.bytes_at(w.store)?;
-        Some(f(bytes.get(w.off..w.off + w.len).unwrap_or(&[])))
+        if let Some(plain) = bytes.plain() {
+            return Some(f(plain.get(w.off..w.off + w.len).unwrap_or(&[])));
+        }
+        // Shared memory other threads may be writing: lend a snapshot.
+        let copy = bytes.to_vec(w.off, w.len).unwrap_or_default();
+        Some(f(&copy))
     }
 
     /// [`with_bytes`](Self::with_bytes) with a mutable slice: writes are
@@ -232,9 +237,29 @@ impl Ctx<'_> {
         {
             return None;
         }
-        let bytes = self.interp.realm.bytes_at_mut(w.store)?;
-        let slice = bytes.get_mut(w.off..w.off + w.len).unwrap_or(&mut []);
-        Some(f(slice))
+        let mut bytes = self.interp.realm.bytes_at_mut(w.store)?;
+        if let Some(plain) = bytes.plain_mut() {
+            let slice = plain.get_mut(w.off..w.off + w.len).unwrap_or(&mut []);
+            return Some(f(slice));
+        }
+        // Shared memory: lend a snapshot, then store back only the bytes `f`
+        // changed, so a concurrent write to a byte `f` left alone survives.
+        let before = bytes.as_ref().to_vec(w.off, w.len).unwrap_or_default();
+        let mut copy = before.clone();
+        let r = f(&mut copy);
+        let mut i = 0;
+        while i < copy.len() {
+            if copy[i] == before[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < copy.len() && copy[i] != before[i] {
+                i += 1;
+            }
+            bytes.write(w.off + start, &copy[start..i]);
+        }
+        Some(r)
     }
 
     /// A copy of the bytes `v` exposes, or `None` if `v` is not a

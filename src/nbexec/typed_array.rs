@@ -837,6 +837,23 @@ impl Interp {
         obj
     }
 
+    /// [`Interp::make_shared_array_buffer`] for a growable `SharedArrayBuffer`
+    /// (`max` = its `maxByteLength`): the block reserves `max` bytes now,
+    /// since a shared block never moves. `None` when that reservation fails
+    /// (a `RangeError` for the caller).
+    pub(crate) fn try_make_growable_shared_array_buffer(
+        &mut self,
+        len: usize,
+        max: usize,
+    ) -> Option<Handle> {
+        let bytes = self.realm.try_new_shared_bytes(len, max)?;
+        let obj = self.realm.new_object();
+        self.realm
+            .set_hidden_property(obj, ARRAY_BUFFER_BYTES, NanBox::handle(bytes.to_raw()));
+        self.link_array_buffer_proto(obj);
+        Some(obj)
+    }
+
     /// Builds a fully-formed `SharedArrayBuffer` object over an *existing* shared
     /// data block: the receiving side of a `$262.agent.broadcast`, where the
     /// object is new (it lives in this agent's heap) but the bytes are the same
@@ -967,12 +984,12 @@ impl Interp {
                 "ArrayBuffer.prototype.slice: species returned an immutable ArrayBuffer",
             ));
         }
-        if self.realm.bytes_at(nb_bytes).map_or(0, <[u8]>::len) < new_len {
+        if self.realm.bytes_len(nb_bytes).unwrap_or(0) < new_len {
             return Err(self.type_error("ArrayBuffer.prototype.slice: species buffer is too small"));
         }
-        if let Some(dst) = self.realm.bytes_at_mut(nb_bytes) {
+        if let Some(mut dst) = self.realm.bytes_at_mut(nb_bytes) {
             let n = data.len().min(dst.len());
-            dst[..n].copy_from_slice(&data[..n]);
+            dst.write(0, &data[..n]);
         }
         Ok(nh)
     }

@@ -1,5 +1,7 @@
-//! The cross-agent scheduler behind the Test262 `$262.agent` model: a set of
-//! genuinely-parallel-capable agents that nonetheless execute one at a time.
+//! The cross-agent waiter lists behind `Atomics.wait` / `notify`, and the
+//! scheduler of the Test262 `$262.agent` model, whose agents run one at a
+//! time; a host's `worker_threads` agents share the waiter lists but run in
+//! parallel ([`AgentPool::parallel`]).
 //!
 //! # Why a pool at all
 //!
@@ -25,15 +27,29 @@
 //!
 //! Nothing else crosses a thread: no `Rc`, no handle, no `NanBox`.
 //!
-//! Soundness of the shared blocks rests on the **baton**: a single FIFO token
-//! that an agent must hold to run JS at all. It is handed over only at explicit
-//! points — a loop back-edge ([`Interp::agent_tick`](crate::nbexec::Interp)),
-//! `$262.agent.sleep`, a blocking `Atomics.wait`, an idle event loop, and
-//! `$262.agent.start`/`broadcast` — and each handoff is a mutex release/acquire
-//! pair, so accesses to a shared block are both mutually exclusive and ordered.
-//! The result is *deterministic* cooperative interleaving rather than the
-//! timing-dependent preemption a real host has, which is what makes these tests
-//! reproducible.
+//! The shared blocks are sound to access from any number of threads at once
+//! (every access is atomic; see [`SharedBlock`](crate::cell::SharedBlock)),
+//! so the pool owes them nothing. What it adds for the Test262 agents is the
+//! **baton**: a single FIFO token that an agent must hold to run JS at all.
+//! It is handed over only at explicit points — a loop back-edge
+//! ([`Interp::agent_tick`](crate::nbexec::Interp)), `$262.agent.sleep`, a
+//! blocking `Atomics.wait`, an idle event loop, and
+//! `$262.agent.start`/`broadcast` — so the agents interleave
+//! *deterministically* rather than with the timing-dependent preemption a
+//! real host has, which is what makes those tests reproducible. A
+//! [`parallel`](AgentPool::parallel) pool (the host's `worker_threads`) has
+//! no baton: its agents run at the same time and meet only in the waiter
+//! lists.
+//!
+//! # Wait and notify without a baton
+//!
+//! The spec makes `Atomics.wait`'s value check and its enqueueing one
+//! critical section with `Atomics.notify`'s dequeueing (the waiter list's
+//! critical section). Both happen under the pool's mutex here:
+//! [`AgentPool::wait`] re-reads the location (a `SeqCst` load) with the lock
+//! held before parking, so a store + notify from another thread either
+//! lands before the check (the wait returns "not-equal") or finds the
+//! waiter enqueued (and wakes it).
 //!
 //! # Deadlock
 //!
@@ -189,10 +205,12 @@ pub(crate) struct AgentPool {
     cv: Condvar,
     /// The least time an agent keeps the baton before a back-edge hands it
     /// on. Zero for the Test262 agents (every back-edge is a handoff, for a
-    /// deterministic interleaving); a host's `worker_threads` agents run in
-    /// slices instead, so two busy agents do not hand over on every loop
-    /// iteration.
+    /// deterministic interleaving).
     min_slice: Duration,
+    /// Whether agents take turns at all: `false` for a
+    /// [`parallel`](AgentPool::parallel) pool, whose baton operations are
+    /// no-ops.
+    baton: bool,
 }
 
 impl AgentPool {
@@ -202,10 +220,21 @@ impl AgentPool {
         Self::with_slice(Duration::ZERO)
     }
 
+    /// A pool whose agents run in parallel: there is no baton (taking,
+    /// yielding and releasing it do nothing), only the shared waiter lists
+    /// and report queue. A host's `worker_threads` agents use it.
+    pub(crate) fn parallel() -> Self {
+        AgentPool {
+            baton: false,
+            ..Self::with_slice(Duration::ZERO)
+        }
+    }
+
     /// [`AgentPool::new`] whose agents keep the baton for at least `slice`
     /// before a back-edge hands it on.
     pub(crate) fn with_slice(slice: Duration) -> Self {
         AgentPool {
+            baton: true,
             state: Mutex::new(PoolState {
                 baton_held: false,
                 queue: VecDeque::new(),
@@ -248,6 +277,9 @@ impl AgentPool {
 
     /// Takes the baton, blocking (FIFO) until it is free.
     pub(crate) fn acquire(&self) {
+        if !self.baton {
+            return;
+        }
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         drop(self.acquire_locked(s));
     }
@@ -257,6 +289,9 @@ impl AgentPool {
         &'g self,
         mut s: std::sync::MutexGuard<'g, PoolState>,
     ) -> std::sync::MutexGuard<'g, PoolState> {
+        if !self.baton {
+            return s;
+        }
         let ticket = s.next_ticket;
         s.next_ticket += 1;
         s.queue.push_back(ticket);
@@ -273,6 +308,9 @@ impl AgentPool {
 
     /// Releases the baton.
     pub(crate) fn release(&self) {
+        if !self.baton {
+            return;
+        }
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.baton_held = false;
         self.cv.notify_all();
@@ -283,6 +321,9 @@ impl AgentPool {
     /// Returns `true` once the pool is shutting down, which tells the caller to
     /// unwind (its thread is expected to exit).
     pub(crate) fn yield_baton(&self) -> bool {
+        if !self.baton {
+            return false;
+        }
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.shutdown {
             return true;
@@ -413,11 +454,14 @@ impl AgentPool {
 
     // --- the waiter lists ---
 
-    /// A blocking `Atomics.wait`: park on `(block, byte_index)` until a matching
-    /// `Atomics.notify`, the deadline, or a detected deadlock. Must be called
-    /// with the baton held; the baton is released while parked and re-taken
-    /// before returning. Also returns the real milliseconds spent parked, which
-    /// the caller adds to its virtual clock so `$262.agent.monotonicNow()`
+    /// A blocking `Atomics.wait`: if `still_equal()` — the location still
+    /// holds the expected value, read under the waiter-list lock (module
+    /// docs) — park on `(block, byte_index)` until a matching
+    /// `Atomics.notify`, the deadline, or a detected deadlock; else return
+    /// `None` ("not-equal"). Must be called with the baton held (in a pool
+    /// that has one); the baton is released while parked and re-taken before
+    /// returning. Also returns the real milliseconds spent parked, which the
+    /// caller adds to its virtual clock so `$262.agent.monotonicNow()`
     /// measures the block.
     pub(crate) fn wait(
         &self,
@@ -425,7 +469,8 @@ impl AgentPool {
         block: usize,
         byte_index: usize,
         timeout_ms: f64,
-    ) -> (WaitOutcome, f64) {
+        still_equal: impl FnOnce() -> bool,
+    ) -> Option<(WaitOutcome, f64)> {
         let start = Instant::now();
         let deadline = if timeout_ms.is_finite() {
             Some(start + ms_to_duration(timeout_ms))
@@ -433,6 +478,9 @@ impl AgentPool {
             None
         };
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !still_equal() {
+            return None;
+        }
         let id = s.next_waiter_id;
         s.next_waiter_id += 1;
         s.waiters.push(Waiter {
@@ -487,25 +535,31 @@ impl AgentPool {
         s.waiters.retain(|w| w.id != id);
         s.agents[agent] = Status::Running;
         drop(self.acquire_locked(s));
-        (outcome, start.elapsed().as_secs_f64() * 1000.0)
+        Some((outcome, start.elapsed().as_secs_f64() * 1000.0))
     }
 
-    /// `Atomics.waitAsync`: add a waiter the owner does *not* park on. Returns
-    /// its id, which the owner maps back to the promise to settle. Must be called
-    /// with the baton held.
+    /// `Atomics.waitAsync`: if `still_equal()` (checked under the lock, as
+    /// for [`AgentPool::wait`]), add a waiter the owner does *not* park on
+    /// and return its id, which the owner maps back to the promise to settle;
+    /// else `None` ("not-equal"). Must be called with the baton held (in a
+    /// pool that has one).
     pub(crate) fn park_async(
         &self,
         agent: usize,
         block: usize,
         byte_index: usize,
         timeout_ms: f64,
-    ) -> u64 {
+        still_equal: impl FnOnce() -> bool,
+    ) -> Option<u64> {
         let deadline = if timeout_ms.is_finite() {
             Some(Instant::now() + ms_to_duration(timeout_ms))
         } else {
             None
         };
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !still_equal() {
+            return None;
+        }
         let id = s.next_waiter_id;
         s.next_waiter_id += 1;
         s.waiters.push(Waiter {
@@ -518,7 +572,7 @@ impl AgentPool {
             is_async: true,
             deadline,
         });
-        id
+        Some(id)
     }
 
     /// `Atomics.notify(view, i, count)` — wake up to `count` waiters on

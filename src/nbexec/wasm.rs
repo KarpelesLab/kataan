@@ -701,12 +701,26 @@ impl Interp {
                     } else {
                         ns as f64 / 1e6
                     };
-                    let (outcome, elapsed) = pool.wait(self.agent.id, k, ea, ms);
-                    self.virtual_now += elapsed;
-                    Ok(alloc::vec![Val::I32(match outcome {
-                        super::agent_pool::WaitOutcome::Ok => 0,
-                        super::agent_pool::WaitOutcome::TimedOut => 2,
-                    })])
+                    // The interpreter's value check, repeated under the
+                    // waiter-list lock (another thread may have stored and
+                    // notified since): 1, "not-equal", when it now fails.
+                    let (expected, size) = (arg(3) as u64, arg(4) as usize);
+                    let still = || {
+                        block
+                            .as_ref()
+                            .and_then(|b| b.atomic_load(ea, size))
+                            .is_some_and(|v| v == expected)
+                    };
+                    match pool.wait(self.agent.id, k, ea, ms, still) {
+                        None => Ok(alloc::vec![Val::I32(1)]),
+                        Some((outcome, elapsed)) => {
+                            self.virtual_now += elapsed;
+                            Ok(alloc::vec![Val::I32(match outcome {
+                                super::agent_pool::WaitOutcome::Ok => 0,
+                                super::agent_pool::WaitOutcome::TimedOut => 2,
+                            })])
+                        }
+                    }
                 }
                 _ => Ok(crate::wasm_rt::lone_agent_atomic(id).unwrap_or_default()),
             });
@@ -1266,7 +1280,7 @@ impl Interp {
             .get_property(mo, WASM_MEM_PAGES)
             .and_then(|v| v.as_number())
             .unwrap_or(0.0) as usize;
-        let len = self.wasm.store.memory(addr).map_or(0, <[u8]>::len);
+        let len = self.wasm.store.memory_len(addr).unwrap_or(0);
         if let Some(cur) = cur
             && len == pages * WASM_PAGE
         {
@@ -1325,7 +1339,7 @@ impl Interp {
         }
         let max = self.wasm.store.memory_max(addr).map(|m| m as usize);
         if let Some(block) = self.wasm.store.memory_shared_block(addr) {
-            let pages = block.as_slice().len() / WASM_PAGE;
+            let pages = block.len() / WASM_PAGE;
             let buf = self.wasm_shared_buffer(block);
             let mo = self.make_wasm_memory_object(buf, pages, max);
             self.wasm_register_memory(mo, addr);
@@ -2288,7 +2302,7 @@ impl Interp {
         if let Some(bytes_h) = self.array_buffer_bytes(h)
             && let Some(bytes) = self.realm.bytes_at(bytes_h)
         {
-            return Some(bytes.to_vec());
+            return Some(bytes.to_vec_all());
         }
         // (b) A typed-array view → the underlying buffer's bytes for the view's span.
         if let Some(kind) = self.realm.typed_kind(h) {
@@ -2297,11 +2311,11 @@ impl Interp {
             let len = self.realm.typed_len(h).unwrap_or(0);
             let span = len * crate::realm::typed_elem_size(kind);
             let bytes = self.realm.bytes_at(buffer)?;
-            return Some(bytes.get(off..off + span).unwrap_or(&[]).to_vec());
+            return Some(bytes.to_vec(off, span).unwrap_or_default());
         }
         // (c) A raw byte store directly.
         if let Some(bytes) = self.realm.bytes_at(h) {
-            return Some(bytes.to_vec());
+            return Some(bytes.to_vec_all());
         }
         // (d) A plain JS array of byte numbers.
         let elems = self.realm.array_elements(h)?;

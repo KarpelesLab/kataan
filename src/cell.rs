@@ -23,6 +23,9 @@ use crate::object::Object;
 use crate::rope::Rope;
 use alloc::vec::Vec;
 
+mod shared;
+pub use shared::SharedBlock;
+
 /// A `Promise`'s settlement status.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PromiseStatus {
@@ -169,92 +172,6 @@ pub enum ByteStore {
     Shared(alloc::sync::Arc<SharedBlock>),
 }
 
-/// The data block behind a `SharedArrayBuffer`, shareable between agents.
-///
-/// Agents are real OS threads (see `nbexec::agent_pool`), but the engine runs
-/// **at most one agent at a time**: every agent must hold the pool's single
-/// execution token ("the baton") to run JS, and the baton is a `Mutex`-backed
-/// lock, so each handoff is a release/acquire pair that establishes
-/// happens-before between the agents. Accesses to this block therefore never
-/// race, even though the type is `Sync`; this is the same audited-primitive
-/// posture as [`ByteStore::External`], with the baton standing in for the
-/// caller's validity contract.
-pub struct SharedBlock {
-    data: core::cell::UnsafeCell<Vec<u8>>,
-}
-
-// SAFETY: see the type docs — the agent baton serializes every access to `data`
-// and orders it across threads, so no two agents ever touch it concurrently.
-#[allow(unsafe_code)]
-unsafe impl Send for SharedBlock {}
-// SAFETY: as `Send`.
-#[allow(unsafe_code)]
-unsafe impl Sync for SharedBlock {}
-
-impl SharedBlock {
-    /// A zeroed block of `len` bytes.
-    #[must_use]
-    pub fn zeroed(len: usize) -> Self {
-        SharedBlock {
-            data: core::cell::UnsafeCell::new(alloc::vec![0u8; len]),
-        }
-    }
-
-    /// A block holding `data` (no copy) — e.g. a WebAssembly shared memory's
-    /// initial pages.
-    #[must_use]
-    pub fn from_vec(data: Vec<u8>) -> Self {
-        SharedBlock {
-            data: core::cell::UnsafeCell::new(data),
-        }
-    }
-
-    /// A read view of the block.
-    #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: the baton grants the calling agent exclusive access (type docs).
-        #[allow(unsafe_code)]
-        unsafe {
-            &*self.data.get()
-        }
-    }
-
-    /// A mutable view of the block.
-    #[must_use]
-    #[allow(clippy::mut_from_ref)]
-    pub fn as_mut_slice(&self) -> &mut [u8] {
-        // SAFETY: the baton grants the calling agent exclusive access (type docs).
-        #[allow(unsafe_code)]
-        unsafe {
-            &mut *self.data.get()
-        }
-    }
-
-    /// Resizes the block to `new_len`, zero-filling on growth (SAB `grow`).
-    pub fn resize(&self, new_len: usize) {
-        // SAFETY: the baton grants the calling agent exclusive access (type docs).
-        #[allow(unsafe_code)]
-        unsafe {
-            (*self.data.get()).resize(new_len, 0);
-        }
-    }
-
-    /// [`resize`](Self::resize) that reports an allocation failure (`false`,
-    /// the block unchanged) instead of aborting — a WebAssembly shared
-    /// memory's `memory.grow` fails with `-1` then.
-    #[must_use]
-    pub fn try_resize(&self, new_len: usize) -> bool {
-        // SAFETY: the baton grants the calling agent exclusive access (type docs).
-        #[allow(unsafe_code)]
-        let v = unsafe { &mut *self.data.get() };
-        if new_len > v.len() && v.try_reserve_exact(new_len - v.len()).is_err() {
-            return false;
-        }
-        v.resize(new_len, 0);
-        true
-    }
-}
-
 /// A zero-copy wrapper over an external byte region (see [`ByteStore::External`]).
 /// Its [`Drop`] runs the optional free hook exactly once; a move (GC compaction)
 /// is a bitwise copy and does not drop, so the region is freed only on sweep.
@@ -283,7 +200,7 @@ impl ByteStore {
         match self {
             ByteStore::Owned(v) => v.len(),
             ByteStore::External(e) => e.len,
-            ByteStore::Shared(b) => b.as_slice().len(),
+            ByteStore::Shared(b) => b.len(),
         }
     }
 
@@ -293,28 +210,212 @@ impl ByteStore {
         self.len() == 0
     }
 
-    /// A read view of the bytes.
+    /// The bytes as a slice when this thread alone may touch them (an
+    /// `Owned` or `External` store); `None` for a shared block, which other
+    /// threads may be writing (use [`ByteStore::view`]).
     #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
+    pub fn plain(&self) -> Option<&[u8]> {
         match self {
-            ByteStore::Owned(v) => v,
+            ByteStore::Owned(v) => Some(v),
             // SAFETY: per the `external` contract, `ptr` is valid for `len` bytes
             // for the lifetime of this store (an audited primitive under the
             // crate's `unsafe_code = "deny"` policy).
             #[allow(unsafe_code)]
-            ByteStore::External(e) => unsafe { core::slice::from_raw_parts(e.ptr, e.len) },
-            ByteStore::Shared(b) => b.as_slice(),
+            ByteStore::External(e) => Some(unsafe { core::slice::from_raw_parts(e.ptr, e.len) }),
+            ByteStore::Shared(_) => None,
         }
     }
 
-    /// A mutable view of the bytes.
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+    /// [`ByteStore::plain`], mutable.
+    pub fn plain_mut(&mut self) -> Option<&mut [u8]> {
         match self {
-            ByteStore::Owned(v) => v,
-            // SAFETY: as `as_slice`, and `&mut self` guarantees exclusive access.
+            ByteStore::Owned(v) => Some(v),
+            // SAFETY: as `plain`, and `&mut self` guarantees exclusive access.
             #[allow(unsafe_code)]
-            ByteStore::External(e) => unsafe { core::slice::from_raw_parts_mut(e.ptr, e.len) },
-            ByteStore::Shared(b) => b.as_mut_slice(),
+            ByteStore::External(e) => {
+                Some(unsafe { core::slice::from_raw_parts_mut(e.ptr, e.len) })
+            }
+            ByteStore::Shared(_) => None,
+        }
+    }
+
+    /// A read view of the bytes, shared or not.
+    #[must_use]
+    pub fn view(&self) -> BytesRef<'_> {
+        match self {
+            ByteStore::Shared(b) => BytesRef::Shared(b),
+            _ => BytesRef::Plain(self.plain().unwrap_or(&[])),
+        }
+    }
+
+    /// A read-write view of the bytes, shared or not.
+    pub fn view_mut(&mut self) -> BytesMut<'_> {
+        if let ByteStore::Shared(b) = self {
+            return BytesMut::Shared(b);
+        }
+        BytesMut::Plain(self.plain_mut().unwrap_or(&mut []))
+    }
+}
+
+/// A read view of a byte store: a plain slice, or a [`SharedBlock`] other
+/// threads may be writing concurrently (every access copies through the
+/// block's race-safe accessors).
+#[derive(Clone, Copy)]
+pub enum BytesRef<'a> {
+    /// Bytes only this thread touches.
+    Plain(&'a [u8]),
+    /// A Shared Data Block.
+    Shared(&'a SharedBlock),
+}
+
+impl<'a> BytesRef<'a> {
+    /// The number of bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            BytesRef::Plain(s) => s.len(),
+            BytesRef::Shared(b) => b.len(),
+        }
+    }
+
+    /// Whether there are no bytes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The slice, when not shared.
+    #[must_use]
+    pub fn plain(&self) -> Option<&'a [u8]> {
+        match self {
+            BytesRef::Plain(s) => Some(s),
+            BytesRef::Shared(_) => None,
+        }
+    }
+
+    /// Byte `i`, or `None` out of bounds.
+    #[must_use]
+    pub fn byte(&self, i: usize) -> Option<u8> {
+        match self {
+            BytesRef::Plain(s) => s.get(i).copied(),
+            BytesRef::Shared(b) => b.byte(i),
+        }
+    }
+
+    /// Copies `off..off + dst.len()` into `dst`; `false` (nothing copied)
+    /// out of bounds.
+    pub fn read(&self, off: usize, dst: &mut [u8]) -> bool {
+        match self {
+            BytesRef::Plain(s) => match off.checked_add(dst.len()).and_then(|e| s.get(off..e)) {
+                Some(src) => {
+                    dst.copy_from_slice(src);
+                    true
+                }
+                None => false,
+            },
+            BytesRef::Shared(b) => b.read(off, dst),
+        }
+    }
+
+    /// `off..off + n` as a new vector, or `None` out of bounds.
+    #[must_use]
+    pub fn to_vec(&self, off: usize, n: usize) -> Option<Vec<u8>> {
+        match self {
+            BytesRef::Plain(s) => off
+                .checked_add(n)
+                .and_then(|e| s.get(off..e))
+                .map(<[u8]>::to_vec),
+            BytesRef::Shared(b) => b.to_vec(off, n),
+        }
+    }
+
+    /// Every byte, as a new vector.
+    #[must_use]
+    pub fn to_vec_all(&self) -> Vec<u8> {
+        self.to_vec(0, self.len()).unwrap_or_default()
+    }
+}
+
+/// A read-write view of a byte store (see [`BytesRef`]).
+pub enum BytesMut<'a> {
+    /// Bytes only this thread touches.
+    Plain(&'a mut [u8]),
+    /// A Shared Data Block.
+    Shared(&'a SharedBlock),
+}
+
+impl BytesMut<'_> {
+    /// The read view.
+    #[must_use]
+    pub fn as_ref(&self) -> BytesRef<'_> {
+        match self {
+            BytesMut::Plain(s) => BytesRef::Plain(s),
+            BytesMut::Shared(b) => BytesRef::Shared(b),
+        }
+    }
+
+    /// The number of bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.as_ref().len()
+    }
+
+    /// Whether there are no bytes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The slice, when not shared.
+    pub fn plain_mut(&mut self) -> Option<&mut [u8]> {
+        match self {
+            BytesMut::Plain(s) => Some(s),
+            BytesMut::Shared(_) => None,
+        }
+    }
+
+    /// Writes `src` at `off`; `false` (nothing written) out of bounds.
+    pub fn write(&mut self, off: usize, src: &[u8]) -> bool {
+        match self {
+            BytesMut::Plain(s) => {
+                match off.checked_add(src.len()).and_then(|e| s.get_mut(off..e)) {
+                    Some(dst) => {
+                        dst.copy_from_slice(src);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            BytesMut::Shared(b) => b.write(off, src),
+        }
+    }
+
+    /// Sets `n` bytes from `off` to `v`; `false` out of bounds.
+    pub fn fill(&mut self, off: usize, n: usize, v: u8) -> bool {
+        match self {
+            BytesMut::Plain(s) => match off.checked_add(n).and_then(|e| s.get_mut(off..e)) {
+                Some(dst) => {
+                    dst.fill(v);
+                    true
+                }
+                None => false,
+            },
+            BytesMut::Shared(b) => b.fill(off, n, v),
+        }
+    }
+
+    /// `memmove` of `n` bytes from `src` to `dst`; `false` out of bounds.
+    pub fn copy_within(&mut self, src: usize, dst: usize, n: usize) -> bool {
+        match self {
+            BytesMut::Plain(s) => {
+                let fits = |o: usize| o.checked_add(n).is_some_and(|e| e <= s.len());
+                if !fits(src) || !fits(dst) {
+                    return false;
+                }
+                s.copy_within(src..src + n, dst);
+                true
+            }
+            BytesMut::Shared(b) => b.copy_within(src, dst, n),
         }
     }
 }
@@ -1728,9 +1829,9 @@ impl Cell {
 
     /// The raw bytes, if this cell is a byte store.
     #[must_use]
-    pub fn as_bytes(&self) -> Option<&[u8]> {
+    pub fn as_bytes(&self) -> Option<BytesRef<'_>> {
         match self {
-            Cell::Bytes(b) => Some(b.as_slice()),
+            Cell::Bytes(b) => Some(b.view()),
             _ => None,
         }
     }
@@ -2456,9 +2557,9 @@ mod tests {
         // Owned: read + mutate in place.
         let mut s = ByteStore::Owned(alloc::vec![1u8, 2, 3]);
         assert_eq!(s.len(), 3);
-        assert_eq!(s.as_slice(), &[1, 2, 3]);
-        s.as_mut_slice()[1] = 9;
-        assert_eq!(s.as_slice(), &[1, 9, 3]);
+        assert_eq!(s.plain().unwrap(), &[1, 2, 3]);
+        s.plain_mut().unwrap()[1] = 9;
+        assert_eq!(s.plain().unwrap(), &[1, 9, 3]);
 
         // External: zero-copy view over a caller-owned region; writes go through.
         let mut region = alloc::boxed::Box::new([10u8, 20, 30]);
@@ -2466,8 +2567,8 @@ mod tests {
         // SAFETY: `region` outlives `ext`; no free hook (caller owns it).
         #[allow(unsafe_code)]
         let mut ext = unsafe { ByteStore::external(ptr, 3, None) };
-        assert_eq!(ext.as_slice(), &[10, 20, 30]);
-        ext.as_mut_slice()[0] = 99;
+        assert_eq!(ext.plain().unwrap(), &[10, 20, 30]);
+        ext.plain_mut().unwrap()[0] = 99;
         assert_eq!(region[0], 99); // wrote through to the external region
     }
 

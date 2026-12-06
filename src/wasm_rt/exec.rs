@@ -61,41 +61,81 @@ pub(crate) struct MemInst {
 }
 
 /// The data block of a shared memory (threads proposal) — the same
-/// [`SharedBlock`](crate::cell::SharedBlock) a JS `SharedArrayBuffer` and
-/// the `$262.agent` scheduler use, so its accesses follow that type's
-/// contract (one agent runs at a time; each handoff orders them).
+/// [`SharedBlock`](crate::cell::SharedBlock) a JS `SharedArrayBuffer` uses.
+/// Other threads may access it while this one runs, so it is never lent as
+/// a slice: every access copies through the block's race-safe accessors,
+/// and the atomic instructions are its sequentially consistent RMWs.
 #[derive(Clone)]
 pub(crate) struct SharedMem(pub(crate) Arc<crate::cell::SharedBlock>);
 
 impl core::fmt::Debug for SharedMem {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "SharedMem({} bytes)", self.0.as_slice().len())
+        write!(f, "SharedMem({} bytes)", self.0.len())
     }
 }
 
 impl MemInst {
-    /// The memory's bytes.
+    /// The bytes of an unshared memory (`None` for a shared one, which
+    /// other threads may be writing).
     #[inline]
-    pub(crate) fn bytes(&self) -> &[u8] {
-        match &self.shared {
-            None => &self.data,
-            Some(b) => b.0.as_slice(),
-        }
-    }
-
-    /// The memory's bytes, mutable.
-    #[inline]
-    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
-        match &self.shared {
-            None => &mut self.data,
-            Some(b) => b.0.as_mut_slice(),
-        }
+    pub(crate) fn plain(&self) -> Option<&[u8]> {
+        self.shared.is_none().then_some(&self.data[..])
     }
 
     /// The memory's size in bytes.
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.bytes().len()
+        match &self.shared {
+            None => self.data.len(),
+            Some(b) => b.0.len(),
+        }
+    }
+
+    /// Copies `a..a + dst.len()` into `dst`; `false` out of bounds.
+    #[inline]
+    pub(crate) fn read(&self, a: usize, dst: &mut [u8]) -> bool {
+        match &self.shared {
+            None => match a.checked_add(dst.len()).and_then(|e| self.data.get(a..e)) {
+                Some(src) => {
+                    dst.copy_from_slice(src);
+                    true
+                }
+                None => false,
+            },
+            Some(b) => b.0.read(a, dst),
+        }
+    }
+
+    /// Writes `src` at `a`; `false` (nothing written) out of bounds.
+    #[inline]
+    pub(crate) fn write(&mut self, a: usize, src: &[u8]) -> bool {
+        match &self.shared {
+            None => match a
+                .checked_add(src.len())
+                .and_then(|e| self.data.get_mut(a..e))
+            {
+                Some(dst) => {
+                    dst.copy_from_slice(src);
+                    true
+                }
+                None => false,
+            },
+            Some(b) => b.0.write(a, src),
+        }
+    }
+
+    /// Sets `n` bytes from `a` to `v`; `false` out of bounds.
+    fn fill(&mut self, a: usize, n: usize, v: u8) -> bool {
+        match &self.shared {
+            None => match a.checked_add(n).and_then(|e| self.data.get_mut(a..e)) {
+                Some(dst) => {
+                    dst.fill(v);
+                    true
+                }
+                None => false,
+            },
+            Some(b) => b.0.fill(a, n, v),
+        }
     }
 }
 
@@ -150,12 +190,14 @@ pub const HOST_MEMORY_FAULT: usize = usize::MAX;
 
 /// The host-function id of a `memory.atomic.wait32/64` that must block: the
 /// memory is shared and holds the expected value. Arguments: the memory's
-/// address and the effective byte address (`i32`s) and the timeout in
-/// nanoseconds (`i64`, negative: none). The host suspends the calling agent
-/// until a notify for that location (result `i32` 0, "ok") or the timeout
-/// (2, "timed-out"). The value check and the enqueueing are one critical
-/// section: the interpreter checks while it runs, so the host must enqueue
-/// before letting another agent run.
+/// address and the effective byte address (`i32`s), the timeout in
+/// nanoseconds (`i64`, negative: none), the expected value (`i64`, the
+/// operand masked to the access width) and the access width in bytes
+/// (`i32`). The host suspends the calling agent until a notify for that
+/// location (result `i32` 0, "ok") or the timeout (2, "timed-out"). The
+/// value check and the enqueueing are one critical section: other threads
+/// run meanwhile, so the host re-reads the location under its waiter-list
+/// lock before enqueueing and answers 1, "not-equal", when it changed.
 pub const HOST_ATOMIC_WAIT: usize = usize::MAX - 1;
 
 /// The host-function id of a `memory.atomic.notify` on a shared memory:
@@ -436,8 +478,9 @@ fn grow_memory(m: &mut MemInst, delta: u32, limits: &crate::limits::WasmLimits) 
     }
     let bytes = (new as usize).checked_mul(PAGE_SIZE)?;
     if let Some(b) = &m.shared {
-        // A shared memory grows in place: every agent's view sees it.
-        return b.0.try_resize(bytes).then_some(old);
+        // A shared memory grows in place, inside the capacity it reserved
+        // when made: every agent's view sees it.
+        return b.0.grow(bytes).then_some(old);
     }
     let extra = bytes - m.data.len();
     if m.data.try_reserve_exact(extra).is_err() {
@@ -474,13 +517,33 @@ fn new_memory(ty: MemType, limits: &crate::limits::WasmLimits) -> Result<MemInst
         .checked_mul(PAGE_SIZE)
         .ok_or(WasmRtError("memory size overflow"))?;
     let mut data = Vec::new();
-    data.try_reserve_exact(bytes)
-        .map_err(|_| WasmRtError("out of memory"))?;
-    data.resize(bytes, 0);
-    let shared = ty.shared.then(|| {
-        let d = core::mem::take(&mut data);
-        SharedMem(Arc::new(crate::cell::SharedBlock::from_vec(d)))
-    });
+    let shared = if ty.shared {
+        // A shared memory never moves (other threads hold it), so it
+        // reserves its maximum now; when that much address space is not to
+        // be had, a smaller reservation still works — `memory.grow` past it
+        // then fails, as the spec allows any grow to.
+        let cap = ty
+            .max
+            .unwrap_or(super::decode::MAX_PAGES)
+            .min(super::decode::MAX_PAGES)
+            .min(limits.max_mem_pages)
+            .max(ty.min);
+        let mut pages = cap;
+        loop {
+            if let Some(b) = crate::cell::SharedBlock::try_new(bytes, pages as usize * PAGE_SIZE) {
+                break Some(SharedMem(Arc::new(b)));
+            }
+            if pages == ty.min {
+                return trap("out of memory");
+            }
+            pages = ty.min + (pages - ty.min) / 2;
+        }
+    } else {
+        data.try_reserve_exact(bytes)
+            .map_err(|_| WasmRtError("out of memory"))?;
+        data.resize(bytes, 0);
+        None
+    };
     Ok(MemInst {
         data,
         max: ty.max,
@@ -786,7 +849,13 @@ impl<M: Deref<Target = Module>> Store<M> {
     /// The bytes of memory `addr`.
     #[must_use]
     pub fn memory(&self, addr: u32) -> Option<&[u8]> {
-        self.mems.get(addr as usize).map(MemInst::bytes)
+        self.mems.get(addr as usize).and_then(MemInst::plain)
+    }
+
+    /// The size in bytes of memory `addr` (shared or not).
+    #[must_use]
+    pub fn memory_len(&self, addr: u32) -> Option<usize> {
+        self.mems.get(addr as usize).map(MemInst::len)
     }
 
     /// The owned bytes of unshared memory `addr`, mutable (`None` for a
@@ -798,9 +867,13 @@ impl<M: Deref<Target = Module>> Store<M> {
             .map(|m| &mut m.data)
     }
 
-    /// The bytes of memory `addr` (shared or not), mutable.
+    /// The bytes of unshared memory `addr`, mutable (`None` for a shared
+    /// memory, whose bytes other threads may be accessing).
     pub fn memory_bytes_mut(&mut self, addr: u32) -> Option<&mut [u8]> {
-        self.mems.get_mut(addr as usize).map(MemInst::bytes_mut)
+        self.mems
+            .get_mut(addr as usize)
+            .filter(|m| m.shared.is_none())
+            .map(|m| &mut m.data[..])
     }
 
     /// Takes the count of linear-memory bytes allocated (new memories and
@@ -1731,7 +1804,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                 }
                 Op::Load(ma) => {
                     let base = pop!() as u32;
-                    let data = mems[idata.mems[ma.mem as usize] as usize].bytes();
+                    let m = &mems[idata.mems[ma.mem as usize] as usize];
                     let ea = u64::from(base) + u64::from(ma.offset);
                     let size: u64 = match ma.op {
                         0x29 | 0x2b => 8,
@@ -1739,12 +1812,14 @@ impl<M: Deref<Target = Module>> Store<M> {
                         0x2e | 0x2f | 0x32 | 0x33 => 2,
                         _ => 1,
                     };
-                    if ea + size > data.len() as u64 {
+                    if ea + size > m.len() as u64 {
                         return trap("out of bounds memory access");
                     }
                     let a = ea as usize;
                     let mut buf = [0u8; 8];
-                    buf[..size as usize].copy_from_slice(&data[a..a + size as usize]);
+                    if !m.read(a, &mut buf[..size as usize]) {
+                        return trap("out of bounds memory access");
+                    }
                     let raw = u64::from_le_bytes(buf);
                     let v = match ma.op {
                         0x2c => u64::from(raw as u8 as i8 as i32 as u32),
@@ -1759,7 +1834,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                 Op::Store(ma) => {
                     let v = pop!();
                     let base = pop!() as u32;
-                    let data = mem!(ma.mem).bytes_mut();
+                    let m = mem!(ma.mem);
                     let ea = u64::from(base) + u64::from(ma.offset);
                     let size: usize = match ma.op {
                         0x37 | 0x39 => 8,
@@ -1767,11 +1842,11 @@ impl<M: Deref<Target = Module>> Store<M> {
                         0x3b | 0x3d => 2,
                         _ => 1,
                     };
-                    if ea + size as u64 > data.len() as u64 {
+                    if ea + size as u64 > m.len() as u64
+                        || !m.write(ea as usize, &v.to_le_bytes()[..size])
+                    {
                         return trap("out of bounds memory access");
                     }
-                    let a = ea as usize;
-                    data[a..a + size].copy_from_slice(&v.to_le_bytes()[..size]);
                 }
                 Op::Atomic(ma) => {
                     let sub = ma.op;
@@ -1799,16 +1874,50 @@ impl<M: Deref<Target = Module>> Store<M> {
                     }
                     let a = ea as usize;
                     let shared = m.shared.is_some();
-                    let data = m.bytes_mut();
-                    let mut buf = [0u8; 8];
-                    buf[..size].copy_from_slice(&data[a..a + size]);
-                    let old = u64::from_le_bytes(buf);
                     let mask = if size == 8 {
                         u64::MAX
                     } else {
                         (1u64 << (size * 8)) - 1
                     };
-                    let new = match sub {
+                    // The value an RMW / store / cmpxchg writes over `old`
+                    // (`None`: nothing — a failed cmpxchg, or no write).
+                    let op = |old: u64| -> Option<u64> {
+                        match sub {
+                            0x17..=0x1d => Some(b & mask),
+                            0x48..=0x4e => (old == b & mask).then_some(c & mask),
+                            0x1e..=0x47 => Some(
+                                match (sub - 0x1e) / 7 {
+                                    0 => old.wrapping_add(b),
+                                    1 => old.wrapping_sub(b),
+                                    2 => old & b,
+                                    3 => old | b,
+                                    4 => old ^ b,
+                                    _ => b,
+                                } & mask,
+                            ),
+                            _ => None,
+                        }
+                    };
+                    let writes = matches!(sub, 0x17..=0x4e);
+                    // One indivisible access: on a shared memory a
+                    // sequentially consistent load or RMW of the block (other
+                    // threads may be at it too); on an unshared one plain
+                    // reads and writes.
+                    let old = match &m.shared {
+                        Some(blk) if writes => blk.0.atomic_rmw(a, size, op),
+                        Some(blk) => blk.0.atomic_load(a, size),
+                        None => {
+                            let mut buf = [0u8; 8];
+                            buf[..size].copy_from_slice(&m.data[a..a + size]);
+                            let old = u64::from_le_bytes(buf);
+                            if writes && let Some(v) = op(old) {
+                                m.data[a..a + size].copy_from_slice(&v.to_le_bytes()[..size]);
+                            }
+                            Some(old)
+                        }
+                    }
+                    .unwrap_or(0);
+                    match sub {
                         // memory.atomic.notify: nobody can wait on an
                         // unshared memory.
                         0 => {
@@ -1824,7 +1933,6 @@ impl<M: Deref<Target = Module>> Store<M> {
                                 ));
                             }
                             stack.push(0);
-                            None
                         }
                         // memory.atomic.wait32/64: 1 "not-equal", 2
                         // "timed-out" (a zero timeout), else the host blocks.
@@ -1837,6 +1945,9 @@ impl<M: Deref<Target = Module>> Store<M> {
                             } else if c == 0 {
                                 stack.push(2);
                             } else {
+                                // The host parks only if the value still
+                                // matches under its waiter-list lock (another
+                                // thread may store and notify meanwhile).
                                 save!();
                                 return Ok(Suspend::Atomic(
                                     HOST_ATOMIC_WAIT,
@@ -1844,34 +1955,16 @@ impl<M: Deref<Target = Module>> Store<M> {
                                         Val::I32(mem_addr as i32),
                                         Val::I32(ea as u32 as i32),
                                         Val::I64(c as i64),
+                                        Val::I64((b & mask) as i64),
+                                        Val::I32(size as i32),
                                     ],
                                 ));
                             }
-                            None
                         }
-                        0x10..=0x16 => {
-                            stack.push(old);
-                            None
-                        }
-                        0x17..=0x1d => Some(b),
-                        0x48..=0x4e => {
-                            stack.push(old);
-                            (old == b & mask).then_some(c)
-                        }
-                        _ => {
-                            stack.push(old);
-                            Some(match (sub - 0x1e) / 7 {
-                                0 => old.wrapping_add(b),
-                                1 => old.wrapping_sub(b),
-                                2 => old & b,
-                                3 => old | b,
-                                4 => old ^ b,
-                                _ => b,
-                            })
-                        }
-                    };
-                    if let Some(v) = new {
-                        data[a..a + size].copy_from_slice(&(v & mask).to_le_bytes()[..size]);
+                        // Stores push nothing; loads, RMWs and cmpxchg the
+                        // old value.
+                        0x17..=0x1d => {}
+                        _ => stack.push(old),
                     }
                     if shared {
                         st.atomics += 1;
@@ -1937,21 +2030,34 @@ impl<M: Deref<Target = Module>> Store<M> {
                     }
                     let (s, d, n) = (s as usize, d as usize, n as usize);
                     if same_bytes(&mems[da], &mems[sa]) {
-                        mems[da].bytes_mut().copy_within(s..s + n, d);
+                        match &mems[da].shared {
+                            Some(b) => {
+                                b.0.copy_within(s, d, n);
+                            }
+                            None => mems[da].data.copy_within(s..s + n, d),
+                        }
                     } else if n != 0 {
                         let (dm, sm) = pair_mut(mems, da, sa);
-                        dm.bytes_mut()[d..d + n].copy_from_slice(&sm.bytes()[s..s + n]);
+                        match (dm.shared.is_none(), sm.plain()) {
+                            (true, Some(src)) => {
+                                dm.data[d..d + n].copy_from_slice(&src[s..s + n]);
+                            }
+                            _ => {
+                                let mut tmp = alloc::vec![0u8; n];
+                                sm.read(s, &mut tmp);
+                                dm.write(d, &tmp);
+                            }
+                        }
                     }
                 }
                 Op::MemoryFill(m) => {
                     let n = pop!() as u32 as u64;
                     let v = pop!() as u8;
                     let d = pop!() as u32 as u64;
-                    let data = mem!(m).bytes_mut();
-                    if d + n > data.len() as u64 {
+                    let m = mem!(m);
+                    if d + n > m.len() as u64 || !m.fill(d as usize, n as usize, v) {
                         return trap("out of bounds memory access");
                     }
-                    data[d as usize..(d + n) as usize].fill(v);
                 }
                 Op::TableInit { table, elem } => {
                     let n = pop!() as u32;
@@ -2085,26 +2191,31 @@ impl<M: Deref<Target = Module>> Store<M> {
                     let lane_op = (84..=91).contains(&op);
                     let v = if store || lane_op { pop128(stack) } else { 0 };
                     let base = pop!() as u32;
-                    let data = mem!(mem).bytes_mut();
+                    let m = mem!(mem);
                     let ea = u64::from(base) + u64::from(offset);
-                    if ea + size as u64 > data.len() as u64 {
+                    if ea + size as u64 > m.len() as u64 {
                         return trap("out of bounds memory access");
                     }
                     let a = ea as usize;
-                    if op == 11 {
-                        data[a..a + 16].copy_from_slice(&v.to_le_bytes());
+                    let ok = if op == 11 {
+                        m.write(a, &v.to_le_bytes())
                     } else if store {
                         let x = simd::store_lane(op, lane, v);
-                        data[a..a + size].copy_from_slice(&x.to_le_bytes()[..size]);
+                        m.write(a, &x.to_le_bytes()[..size])
                     } else if op == 0 {
                         let mut buf = [0u8; 16];
-                        buf.copy_from_slice(&data[a..a + 16]);
+                        let ok = m.read(a, &mut buf);
                         push128(stack, u128::from_le_bytes(buf));
+                        ok
                     } else {
                         let mut buf = [0u8; 8];
-                        buf[..size].copy_from_slice(&data[a..a + size]);
+                        let ok = m.read(a, &mut buf[..size]);
                         let raw = u64::from_le_bytes(buf);
                         push128(stack, simd::load(op, raw, v, lane));
+                        ok
+                    };
+                    if !ok {
+                        return trap("out of bounds memory access");
                     }
                 }
                 Op::TableFill(t) => {
@@ -2156,8 +2267,9 @@ fn memory_init(m: &mut MemInst, data: &[u8], d: u32, s: u32, n: u32) -> Result<(
     if s + n > data.len() as u64 || d + n > m.len() as u64 {
         return trap("out of bounds memory access");
     }
-    m.bytes_mut()[d as usize..(d + n) as usize]
-        .copy_from_slice(&data[s as usize..(s + n) as usize]);
+    if !m.write(d as usize, &data[s as usize..(s + n) as usize]) {
+        return trap("out of bounds memory access");
+    }
     Ok(())
 }
 

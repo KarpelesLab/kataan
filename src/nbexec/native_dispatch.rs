@@ -252,103 +252,91 @@ impl Interp {
                 // detached the buffer, which is a TypeError even though the
                 // (pre-coercion) length made the index in range.
                 self.revalidate_atomic_access(ta)?;
-                // BigInt64Array / BigUint64Array: the element and the operands are
-                // BigInts (ToBigInt, not ToIntegerOrInfinity). Work in the low 64
-                // bits (what the element encoding keeps); `store` returns the
-                // ToBigInt operand, every other writing op returns the old value.
-                if crate::nbexec::is_bigint_kind(kind) {
-                    use crate::bignum::BigInt;
-                    let old_box = self.realm.typed_get(ta, idx).unwrap_or_else(|| {
-                        NanBox::handle(self.realm.new_bigint(BigInt::zero()).to_raw())
-                    });
-                    let old = self
-                        .this_bigint_value(old_box)
-                        .unwrap_or_else(BigInt::zero)
-                        .to_u64_wrapping();
-                    if id == N_ATOMICS_LOAD {
-                        return Ok(old_box);
-                    }
-                    if id == N_ATOMICS_COMPARE_EXCHANGE {
-                        let expected = self.coerce_to_bigint(arg(2))?.to_u64_wrapping();
-                        let replacement = self.coerce_to_bigint(arg(3))?.to_u64_wrapping();
-                        self.revalidate_atomic_access(ta)?;
-                        if old == expected {
-                            let nb = NanBox::handle(
-                                self.realm
-                                    .new_bigint(BigInt::from_i128(replacement as i64 as i128))
-                                    .to_raw(),
-                            );
-                            self.realm.typed_set(ta, idx, nb);
-                        }
-                        return Ok(old_box);
-                    }
-                    let v_big = self.coerce_to_bigint(arg(2))?;
-                    self.revalidate_atomic_access(ta)?;
-                    let v = v_big.to_u64_wrapping();
-                    let new_u = match id {
-                        N_ATOMICS_STORE | N_ATOMICS_EXCHANGE => v,
-                        N_ATOMICS_ADD => old.wrapping_add(v),
-                        N_ATOMICS_SUB => old.wrapping_sub(v),
-                        N_ATOMICS_AND => old & v,
-                        N_ATOMICS_OR => old | v,
-                        N_ATOMICS_XOR => old ^ v,
-                        _ => old,
-                    };
-                    let nb = NanBox::handle(
-                        self.realm
-                            .new_bigint(BigInt::from_i128(new_u as i64 as i128))
-                            .to_raw(),
-                    );
-                    self.realm.typed_set(ta, idx, nb);
-                    // `store` returns the ToBigInt operand; the rest return old.
-                    return Ok(if id == N_ATOMICS_STORE {
-                        NanBox::handle(self.realm.new_bigint(v_big).to_raw())
-                    } else {
-                        old_box
-                    });
-                }
-                let old = self
-                    .realm
-                    .typed_get(ta, idx)
-                    .and_then(|v| v.as_number())
-                    .unwrap_or(0.0);
-                if id == N_ATOMICS_LOAD {
-                    return Ok(NanBox::number(old));
-                }
-                // The value operand (index 2 for RMW/store; 2=expected,3=replacement
-                // for compareExchange) is ToIntegerOrInfinity'd.
-                if id == N_ATOMICS_COMPARE_EXCHANGE {
-                    let expected = self.coerce_to_integer_or_infinity(arg(2))?;
-                    let replacement = self.coerce_to_integer_or_infinity(arg(3))?;
-                    self.revalidate_atomic_access(ta)?;
-                    // Compare against the stored (already type-coerced) value.
-                    let expected_stored = coerce_typed(u16::from(kind), expected);
-                    if old == expected_stored {
-                        self.realm.typed_set(ta, idx, NanBox::number(replacement));
-                    }
-                    return Ok(NanBox::number(old));
-                }
-                let v = self.coerce_to_integer_or_infinity(arg(2))?;
-                self.revalidate_atomic_access(ta)?;
-                let new = match id {
-                    N_ATOMICS_STORE | N_ATOMICS_EXCHANGE => v,
-                    N_ATOMICS_ADD => old + v,
-                    N_ATOMICS_SUB => old - v,
-                    // Bitwise ops act on the two's-complement integer value.
-                    N_ATOMICS_AND => ((old as i64) & (v as i64)) as f64,
-                    N_ATOMICS_OR => ((old as i64) | (v as i64)) as f64,
-                    N_ATOMICS_XOR => ((old as i64) ^ (v as i64)) as f64,
-                    _ => old,
-                };
-                self.realm.typed_set(ta, idx, NanBox::number(new));
-                // `store` returns `ToInteger(value)` (the *un-truncated* operand —
-                // `typed_set` truncated the stored element, but the return is `v`);
-                // the rest return the old value.
-                if id == N_ATOMICS_STORE {
-                    NanBox::number(v)
+                // Every operand is coerced (and the buffer revalidated) before
+                // the element is touched, and the element is then read and
+                // written in ONE indivisible step (`typed_atomic_rmw`: a
+                // sequentially consistent RMW of a shared block), working on
+                // the raw little-endian bits as `NumericToRawBytes` gives
+                // them. BigInt64Array / BigUint64Array operands are BigInts
+                // (ToBigInt, not ToIntegerOrInfinity), in the low 64 bits.
+                let size = crate::realm::typed_elem_size(kind);
+                let mask = if size == 8 {
+                    u64::MAX
                 } else {
-                    NanBox::number(old)
+                    (1u64 << (8 * size)) - 1
+                };
+                let bigint = crate::nbexec::is_bigint_kind(kind);
+                // The raw element bits of an integral Number operand.
+                let raw_of = |n: f64| (coerce_typed(u16::from(kind), n) as i64 as u64) & mask;
+                // The operands: `(value, replacement)` raw bits, plus what
+                // `store` returns.
+                let (v, replacement, stored) = if id == N_ATOMICS_LOAD {
+                    (0, 0, NanBox::undefined())
+                } else if bigint {
+                    let a = self.coerce_to_bigint(arg(2))?;
+                    let r = if id == N_ATOMICS_COMPARE_EXCHANGE {
+                        self.coerce_to_bigint(arg(3))?.to_u64_wrapping()
+                    } else {
+                        0
+                    };
+                    let v = a.to_u64_wrapping();
+                    let stored = if id == N_ATOMICS_STORE {
+                        NanBox::handle(self.realm.new_bigint(a).to_raw())
+                    } else {
+                        NanBox::undefined()
+                    };
+                    (v, r, stored)
+                } else {
+                    let a = self.coerce_to_integer_or_infinity(arg(2))?;
+                    let r = if id == N_ATOMICS_COMPARE_EXCHANGE {
+                        raw_of(self.coerce_to_integer_or_infinity(arg(3))?)
+                    } else {
+                        0
+                    };
+                    // `store` returns ToIntegerOrInfinity(value) itself (not
+                    // the truncated element), with -0 normalized to +0.
+                    (raw_of(a), r, NanBox::number(a + 0.0))
+                };
+                self.revalidate_atomic_access(ta)?;
+                let old = if id == N_ATOMICS_LOAD {
+                    self.realm.typed_atomic_load(ta, idx)
+                } else {
+                    self.realm.typed_atomic_rmw(ta, idx, |old| {
+                        Some(match id {
+                            N_ATOMICS_STORE | N_ATOMICS_EXCHANGE => v,
+                            N_ATOMICS_ADD => old.wrapping_add(v) & mask,
+                            N_ATOMICS_SUB => old.wrapping_sub(v) & mask,
+                            N_ATOMICS_AND => old & v,
+                            N_ATOMICS_OR => old | v,
+                            N_ATOMICS_XOR => old ^ v,
+                            N_ATOMICS_COMPARE_EXCHANGE => {
+                                return (old == v).then_some(replacement);
+                            }
+                            _ => return None,
+                        })
+                    })
                 }
+                .unwrap_or(0);
+                if id == N_ATOMICS_STORE {
+                    return Ok(stored);
+                }
+                // The old element, decoded per the view's kind.
+                if bigint {
+                    let big = if kind == 9 {
+                        crate::bignum::BigInt::from_i128(i128::from(old as i64))
+                    } else {
+                        crate::bignum::BigInt::from_i128(i128::from(old))
+                    };
+                    return Ok(NanBox::handle(self.realm.new_bigint(big).to_raw()));
+                }
+                NanBox::number(match kind {
+                    0 => f64::from(old as u8 as i8),
+                    3 => f64::from(old as u16 as i16),
+                    4 => f64::from(old as u16),
+                    5 => f64::from(old as u32 as i32),
+                    6 => f64::from(old as u32),
+                    _ => f64::from(old as u8),
+                })
             }
             N_ATOMICS_NOTIFY | N_ATOMICS_WAIT | N_ATOMICS_WAIT_ASYNC => {
                 // `notify`/`wait`/`waitAsync` operate only on a *waitable* integer
@@ -418,7 +406,11 @@ impl Interp {
                     // waiter list) and `waitAsync` park a waiter another agent's
                     // `notify` can resolve "ok". Tests needing [[CanBlock]] = false
                     // carry flags:[CanBlockIsFalse] (skipped).
-                    let (equal, timeout) = if crate::nbexec::is_bigint_kind(kind) {
+                    // The element is read with `typed_atomic_load` (a
+                    // sequentially consistent load from a shared block), and
+                    // the expected raw bits travel on so the pool can re-check
+                    // them under its waiter-list lock.
+                    let (equal, timeout, expected) = if crate::nbexec::is_bigint_kind(kind) {
                         let v = self.coerce_to_bigint(arg(2))?.to_u64_wrapping();
                         let timeout =
                             if matches!(arg(3).unpack(), crate::nanbox::Unpacked::Undefined) {
@@ -427,15 +419,12 @@ impl Interp {
                                 let tn = self.coerce_to_number(arg(3))?;
                                 self.realm.to_number(tn)
                             };
-                        let w = match self.realm.typed_get(ta, idx) {
-                            Some(b) => self.coerce_to_bigint(b)?.to_u64_wrapping(),
-                            None => 0,
-                        };
-                        (w == v, timeout)
+                        let w = self.realm.typed_atomic_load(ta, idx).unwrap_or(0);
+                        (w == v, timeout, v)
                     } else {
                         // ToInt32(value): modular (an `as i64` cast saturates).
                         let vn = self.coerce_to_number(arg(2))?;
-                        let v = self.realm.to_int32(vn);
+                        let v = u64::from(self.realm.to_int32(vn) as u32);
                         let timeout =
                             if matches!(arg(3).unpack(), crate::nanbox::Unpacked::Undefined) {
                                 f64::INFINITY
@@ -443,15 +432,11 @@ impl Interp {
                                 let tn = self.coerce_to_number(arg(3))?;
                                 self.realm.to_number(tn)
                             };
-                        let w = self
-                            .realm
-                            .typed_get(ta, idx)
-                            .and_then(|x| x.as_number())
-                            .unwrap_or(0.0) as i64 as i32;
-                        (w == v, timeout)
+                        let w = self.realm.typed_atomic_load(ta, idx).unwrap_or(0);
+                        (w == v, timeout, v)
                     };
                     if id == N_ATOMICS_WAIT_ASYNC {
-                        return Ok(self.atomics_wait_async(ta, idx, kind, equal, timeout));
+                        return Ok(self.atomics_wait_async(ta, idx, kind, equal, timeout, expected));
                     }
                     // Synchronous `Atomics.wait`. A value mismatch is "not-equal"
                     // and returns at once.
@@ -470,7 +455,7 @@ impl Interp {
                     // timeout expires ("timed-out").
                     #[cfg(feature = "std")]
                     if t > 0.0
-                        && let Some(r) = self.atomics_wait_blocking(ta, idx, kind, t)
+                        && let Some(r) = self.atomics_wait_blocking(ta, idx, kind, t, expected)
                     {
                         return Ok(self.new_str(r));
                     }

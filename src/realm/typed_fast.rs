@@ -129,7 +129,18 @@ impl Realm {
         if end > bytes.len() {
             return None;
         }
-        let slice = bytes.get(start..start + typed_elem_size(kind))?;
+        let size = typed_elem_size(kind);
+        let mut buf = [0u8; 8];
+        let slice = match bytes.plain() {
+            Some(p) => p.get(start..start + size)?,
+            // Shared memory: a race-safe copy of the element's bytes.
+            None => {
+                if !bytes.read(start, &mut buf[..size]) {
+                    return None;
+                }
+                &buf[..size]
+            }
+        };
         note_typed_access();
         Some(NanBox::number(decode_typed_element(kind, slice)))
     }
@@ -164,16 +175,12 @@ impl Realm {
                 typed_elem_size(kind)
             }
         };
-        let Some(bytes) = self.bytes_at_mut(buffer) else {
+        let Some(mut bytes) = self.bytes_at_mut(buffer) else {
             return false;
         };
-        if end > bytes.len() {
+        if end > bytes.len() || !bytes.write(start, &enc[..size]) {
             return false;
         }
-        let Some(dst) = bytes.get_mut(start..start + size) else {
-            return false;
-        };
-        dst.copy_from_slice(&enc[..size]);
         note_typed_access();
         true
     }

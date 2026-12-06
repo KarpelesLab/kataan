@@ -2263,8 +2263,12 @@ impl Realm {
     /// on growth) and re-lengths every typed-array view over it to span the resized
     /// buffer. Element reads/writes already go through the shared bytes, so only each
     /// view's intrinsic `length` needs updating. Used by `ArrayBuffer.prototype.resize`.
-    pub fn resize_buffer(&mut self, bytes_handle: Handle, new_byte_len: usize) {
-        self.bytes_resize(bytes_handle, new_byte_len);
+    /// Returns `false`, changing nothing, when the store cannot take the new
+    /// length (a shared block past the capacity it reserved).
+    pub fn resize_buffer(&mut self, bytes_handle: Handle, new_byte_len: usize) -> bool {
+        if !self.bytes_resize(bytes_handle, new_byte_len) {
+            return false;
+        }
         for v in self.views_over(bytes_handle) {
             // `peek`: `v` came out of a heap enumeration, not from a handle the
             // program holds, so a swept-but-retained slot here is not a use.
@@ -2282,6 +2286,7 @@ impl Realm {
                 self.set_typed_length(v, view_len);
             }
         }
+        true
     }
 
     /// Marks the typed-array view at `handle` as auto-length-tracking (created
@@ -3600,6 +3605,18 @@ impl Realm {
             .alloc(Cell::Bytes(crate::cell::ByteStore::Shared(block)))
     }
 
+    /// [`Realm::new_shared_bytes`] for a growable `SharedArrayBuffer`: the
+    /// block reserves `max` bytes up front (a shared block never moves, see
+    /// [`crate::cell::SharedBlock`]). `None` when that reservation fails.
+    pub fn try_new_shared_bytes(&mut self, len: usize, max: usize) -> Option<Handle> {
+        let block = alloc::sync::Arc::new(crate::cell::SharedBlock::try_new(len, max)?);
+        self.adjust_external_memory(len as isize);
+        Some(
+            self.heap
+                .alloc(Cell::Bytes(crate::cell::ByteStore::Shared(block))),
+        )
+    }
+
     /// Allocates a byte store over an *existing* shared data block — how a
     /// broadcast `SharedArrayBuffer` is re-materialized in the receiving agent's
     /// heap without copying its bytes.
@@ -3621,8 +3638,7 @@ impl Realm {
             _ => return,
         };
         self.adjust_external_memory(data.len() as isize);
-        let block = alloc::sync::Arc::new(crate::cell::SharedBlock::zeroed(data.len()));
-        block.as_mut_slice().copy_from_slice(&data);
+        let block = alloc::sync::Arc::new(crate::cell::SharedBlock::from_vec(data));
         if let Some(cell) = self.heap.get_mut(handle) {
             *cell = Cell::Bytes(crate::cell::ByteStore::Shared(block));
         }
@@ -3664,16 +3680,35 @@ impl Realm {
 
     /// A read view of the byte store at `handle`, if it is one.
     #[must_use]
-    pub fn bytes_at(&self, handle: Handle) -> Option<&[u8]> {
+    pub fn bytes_at(&self, handle: Handle) -> Option<crate::cell::BytesRef<'_>> {
         self.heap.get(handle).and_then(Cell::as_bytes)
     }
 
     /// A mutable view of the byte store at `handle`, if it is one.
-    pub fn bytes_at_mut(&mut self, handle: Handle) -> Option<&mut [u8]> {
+    pub fn bytes_at_mut(&mut self, handle: Handle) -> Option<crate::cell::BytesMut<'_>> {
         self.heap
             .get_mut(handle)
             .and_then(Cell::as_byte_store_mut)
-            .map(crate::cell::ByteStore::as_mut_slice)
+            .map(crate::cell::ByteStore::view_mut)
+    }
+
+    /// The byte store at `handle` as a slice when it is not a shared block
+    /// (`None` for a shared one, or a non-store): the fast paths that read a
+    /// slice in place, which leave shared memory to [`Realm::bytes_at`].
+    #[must_use]
+    pub fn plain_bytes_at(&self, handle: Handle) -> Option<&[u8]> {
+        match self.heap.get(handle)? {
+            Cell::Bytes(b) => b.plain(),
+            _ => None,
+        }
+    }
+
+    /// [`Realm::plain_bytes_at`], mutable.
+    pub fn plain_bytes_at_mut(&mut self, handle: Handle) -> Option<&mut [u8]> {
+        self.heap
+            .get_mut(handle)
+            .and_then(Cell::as_byte_store_mut)
+            .and_then(crate::cell::ByteStore::plain_mut)
     }
 
     /// Resizes an owned byte store to `new_len` (zero-filling on growth). No-op
@@ -3686,10 +3721,7 @@ impl Realm {
             }
             // A growable `SharedArrayBuffer`: resize the shared block in place, so
             // every agent's view of it grows together.
-            Some(crate::cell::ByteStore::Shared(b)) => {
-                b.resize(new_len);
-                true
-            }
+            Some(crate::cell::ByteStore::Shared(b)) => b.grow(new_len),
             _ => false,
         }
     }
@@ -3712,7 +3744,7 @@ impl Realm {
     /// The length of the byte store at `handle`, if it is one.
     #[must_use]
     pub fn bytes_len(&self, handle: Handle) -> Option<usize> {
-        self.bytes_at(handle).map(<[u8]>::len)
+        self.bytes_at(handle).map(|b| b.len())
     }
 
     /// Allocates a typed-array *view* — a [`Cell::TypedArray`] over the bytes at
@@ -3934,9 +3966,11 @@ impl Realm {
         // in-range `i`, but compute defensively so a corrupt view never wraps.
         let start = i.checked_mul(size).and_then(|o| byte_offset.checked_add(o));
         let bytes = self.bytes_at(buffer)?;
-        let slice = start
-            .and_then(|s| s.checked_add(size).and_then(|e| bytes.get(s..e)))
-            .unwrap_or(&[]);
+        let mut buf = [0u8; 8];
+        let slice: &[u8] = match start {
+            Some(s) if bytes.read(s, &mut buf[..size]) => &buf[..size],
+            _ => &[],
+        };
         if is_bigint_kind(kind) {
             let big = decode_bigint_element(kind, slice);
             return Some(NanBox::handle(self.new_bigint(big).to_raw()));
@@ -3983,14 +4017,62 @@ impl Realm {
         let Some(start) = i.checked_mul(size).and_then(|o| byte_offset.checked_add(o)) else {
             return true;
         };
-        if let Some(bytes) = self.bytes_at_mut(buffer) {
-            for (j, &b) in enc[..enc_len].iter().enumerate() {
-                if let Some(slot) = bytes.get_mut(start + j) {
-                    *slot = b;
-                }
-            }
+        if let Some(mut bytes) = self.bytes_at_mut(buffer) {
+            // Only the in-bounds prefix of the element is written.
+            let fit = bytes.len().saturating_sub(start).min(enc_len);
+            bytes.write(start, &enc[..fit]);
         }
         true
+    }
+
+    /// One indivisible access to element `i` of the integer view `handle`
+    /// (`Atomics.*`): `f` maps the element's old raw bits (little-endian,
+    /// zero-extended) to the new ones, `None` writing nothing. On a shared
+    /// buffer this is a sequentially consistent read-modify-write of the
+    /// block, atomic with respect to every other thread
+    /// ([`crate::cell::SharedBlock::atomic_rmw`]; `f` may run more than
+    /// once); otherwise a plain read and write. Returns the old bits, or
+    /// `None` for a non-view or an element outside the buffer.
+    pub fn typed_atomic_rmw(
+        &mut self,
+        handle: Handle,
+        i: usize,
+        mut f: impl FnMut(u64) -> Option<u64>,
+    ) -> Option<u64> {
+        let (buffer, byte_offset, _, kind) = self.heap.get(handle)?.as_typed_array()?;
+        let size = typed_elem_size(kind);
+        let at = i.checked_mul(size)?.checked_add(byte_offset)?;
+        match self.bytes_at_mut(buffer)? {
+            crate::cell::BytesMut::Shared(b) => b.atomic_rmw(at, size, f),
+            crate::cell::BytesMut::Plain(s) => {
+                let slot = s.get_mut(at..at.checked_add(size)?)?;
+                let mut raw = [0u8; 8];
+                raw[..size].copy_from_slice(slot);
+                let old = u64::from_le_bytes(raw);
+                if let Some(new) = f(old) {
+                    slot.copy_from_slice(&new.to_le_bytes()[..size]);
+                }
+                Some(old)
+            }
+        }
+    }
+
+    /// `Atomics.load` of element `i` of the integer view `handle`: its raw
+    /// bits (little-endian, zero-extended), read with sequential consistency
+    /// from a shared buffer. `None` as for [`Realm::typed_atomic_rmw`].
+    pub fn typed_atomic_load(&self, handle: Handle, i: usize) -> Option<u64> {
+        let (buffer, byte_offset, _, kind) = self.heap.get(handle)?.as_typed_array()?;
+        let size = typed_elem_size(kind);
+        let at = i.checked_mul(size)?.checked_add(byte_offset)?;
+        match self.bytes_at(buffer)? {
+            crate::cell::BytesRef::Shared(b) => b.atomic_load(at, size),
+            plain => {
+                let mut raw = [0u8; 8];
+                plain
+                    .read(at, &mut raw[..size])
+                    .then(|| u64::from_le_bytes(raw))
+            }
+        }
     }
 
     /// Bulk `view[start..end] = value` (`TypedArray.prototype.fill`). Resolves the
@@ -4032,13 +4114,23 @@ impl Realm {
         let Some(base) = byte_offset.checked_add(start * size) else {
             return;
         };
-        if let Some(bytes) = self.bytes_at_mut(buffer) {
-            let mut off = base;
-            for _ in start..end {
-                if let Some(slot) = bytes.get_mut(off..off + size) {
-                    slot.copy_from_slice(pat);
+        if let Some(mut bytes) = self.bytes_at_mut(buffer) {
+            if let Some(plain) = bytes.plain_mut() {
+                let mut off = base;
+                for _ in start..end {
+                    if let Some(slot) = plain.get_mut(off..off + size) {
+                        slot.copy_from_slice(pat);
+                    }
+                    off += size;
                 }
-                off += size;
+            } else {
+                // Shared memory: one race-safe write per element (a fill is
+                // not atomic, but each element is written whole).
+                let mut off = base;
+                for _ in start..end {
+                    bytes.write(off, pat);
+                    off += size;
+                }
             }
         }
     }
@@ -4068,11 +4160,8 @@ impl Realm {
         ) else {
             return;
         };
-        if let Some(bytes) = self.bytes_at_mut(buffer) {
-            let hi = src_byte.max(dst_byte) + byte_count;
-            if hi <= bytes.len() {
-                bytes.copy_within(src_byte..src_byte + byte_count, dst_byte);
-            }
+        if let Some(mut bytes) = self.bytes_at_mut(buffer) {
+            bytes.copy_within(src_byte, dst_byte, byte_count);
         }
     }
 
@@ -4105,7 +4194,7 @@ impl Realm {
             else {
                 return;
             };
-            if let Some(bytes) = self.bytes_at_mut(buffer) {
+            if let Some(mut bytes) = self.bytes_at_mut(buffer) {
                 for (j, enc) in encs.iter().enumerate() {
                     let i = offset + j;
                     if i >= length {
@@ -4116,9 +4205,7 @@ impl Realm {
                     else {
                         break;
                     };
-                    if let Some(slot) = bytes.get_mut(start..start + 8) {
-                        slot.copy_from_slice(enc);
-                    }
+                    bytes.write(start, enc);
                 }
             }
             return;
@@ -4134,7 +4221,7 @@ impl Realm {
             return;
         };
         let size = typed_elem_size(kind);
-        if let Some(bytes) = self.bytes_at_mut(buffer) {
+        if let Some(mut bytes) = self.bytes_at_mut(buffer) {
             for (j, &num) in nums.iter().enumerate() {
                 let i = offset + j;
                 if i >= length {
@@ -4145,9 +4232,7 @@ impl Realm {
                 else {
                     break;
                 };
-                if let Some(slot) = bytes.get_mut(start..start + enc_len) {
-                    slot.copy_from_slice(&enc[..enc_len]);
-                }
+                bytes.write(start, &enc[..enc_len]);
             }
         }
     }
@@ -4234,14 +4319,20 @@ impl Realm {
             return false;
         };
         if dbuf == sbuf {
-            if let Some(bytes) = self.bytes_at_mut(dbuf) {
+            if let Some(mut bytes) = self.bytes_at_mut(dbuf) {
                 let hi = src_byte.max(dst_byte) + byte_count;
                 if hi <= bytes.len() {
                     if memmove {
-                        bytes.copy_within(src_byte..src_byte + byte_count, dst_byte);
-                    } else {
+                        bytes.copy_within(src_byte, dst_byte, byte_count);
+                    } else if let Some(bytes) = bytes.plain_mut() {
                         for i in 0..byte_count {
                             bytes[dst_byte + i] = bytes[src_byte + i];
+                        }
+                    } else {
+                        let mut b = [0u8; 1];
+                        for i in 0..byte_count {
+                            bytes.as_ref().read(src_byte + i, &mut b);
+                            bytes.write(dst_byte + i, &b);
                         }
                     }
                 }
@@ -4251,15 +4342,12 @@ impl Realm {
         // Distinct buffers: read the source range, then write it to the dest.
         let Some(chunk) = self
             .bytes_at(sbuf)
-            .and_then(|b| b.get(src_byte..src_byte + byte_count))
-            .map(<[u8]>::to_vec)
+            .and_then(|b| b.to_vec(src_byte, byte_count))
         else {
             return false;
         };
-        if let Some(bytes) = self.bytes_at_mut(dbuf)
-            && let Some(slot) = bytes.get_mut(dst_byte..dst_byte + byte_count)
-        {
-            slot.copy_from_slice(&chunk);
+        if let Some(mut bytes) = self.bytes_at_mut(dbuf) {
+            bytes.write(dst_byte, &chunk);
         }
         true
     }
@@ -4281,8 +4369,13 @@ impl Realm {
             let bytes = self.bytes_at(buffer)?;
             let bigs: Vec<crate::bignum::BigInt> = (0..length)
                 .map(|i| {
+                    let mut buf = [0u8; 8];
                     let start = byte_offset + i * size;
-                    let slice = bytes.get(start..start + size).unwrap_or(&[]);
+                    let slice: &[u8] = if bytes.read(start, &mut buf[..size]) {
+                        &buf[..size]
+                    } else {
+                        &[]
+                    };
                     decode_bigint_element(kind, slice)
                 })
                 .collect();
@@ -4296,8 +4389,13 @@ impl Realm {
         Some(
             (0..length)
                 .map(|i| {
+                    let mut buf = [0u8; 8];
                     let start = byte_offset + i * size;
-                    let slice = bytes.get(start..start + size).unwrap_or(&[]);
+                    let slice: &[u8] = if bytes.read(start, &mut buf[..size]) {
+                        &buf[..size]
+                    } else {
+                        &[]
+                    };
                     NanBox::number(decode_typed_element(kind, slice))
                 })
                 .collect(),
@@ -11180,11 +11278,18 @@ impl Realm {
                     let (buffer, byte_offset, length, kind) =
                         (*buffer, *byte_offset, *length, *kind);
                     let size = typed_elem_size(kind);
-                    let bytes = self.bytes_at(buffer).unwrap_or(&[]);
+                    let bytes = self.bytes_at(buffer);
                     let parts: Vec<alloc::string::String> = (0..length)
                         .map(|i| {
                             let start = byte_offset + i * size;
-                            let slice = bytes.get(start..start + size).unwrap_or(&[]);
+                            let mut buf = [0u8; 8];
+                            let slice: &[u8] =
+                                if bytes.is_some_and(|b| b.read(start, &mut buf[..size])) {
+                                    &buf[..size]
+                                } else {
+                                    &[]
+                                };
+
                             if is_bigint_kind(kind) {
                                 alloc::format!("{}", decode_bigint_element(kind, slice))
                             } else {
@@ -13406,7 +13511,7 @@ mod tests {
 
         // The view's intrinsic buffer link was forwarded with the cell, so a write to
         // the relocated buffer is still visible through the relocated view.
-        realm.bytes_at_mut(bytes2).unwrap()[1] = 200;
+        realm.plain_bytes_at_mut(bytes2).unwrap()[1] = 200;
         assert_eq!(realm.get_element(view2, 1).as_number(), Some(200.0));
         assert_eq!(realm.typed_buffer(view2), Some(bytes2));
         // The `[[ViewedArrayBuffer]]` object link was forwarded too.

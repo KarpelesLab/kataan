@@ -1392,7 +1392,7 @@ impl Interp {
             let cur = self
                 .realm
                 .bytes_at(bh)
-                .map(<[u8]>::to_vec)
+                .map(|b| b.to_vec_all())
                 .unwrap_or_default();
             // `sliceToImmutable` requires the resolved range to lie within the
             // *current* byteLength (a resize during coercion that drops below the
@@ -1496,7 +1496,7 @@ impl Interp {
             let mut bytes = self
                 .realm
                 .bytes_at(bh)
-                .map(<[u8]>::to_vec)
+                .map(|b| b.to_vec_all())
                 .unwrap_or_default();
             // `transfer()`/`transferToFixedLength()` keep the size; an explicit length
             // resizes (truncating or zero-padding the copy).
@@ -1595,7 +1595,10 @@ impl Interp {
                 let m = self.new_str("SharedArrayBuffer.prototype.grow: invalid new length");
                 return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
             }
-            self.realm.resize_buffer(bh, new_len);
+            if !self.realm.resize_buffer(bh, new_len) {
+                let m = self.new_str("SharedArrayBuffer.prototype.grow: cannot grow the block");
+                return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
+            }
             return Ok(Some(NanBox::undefined()));
         }
         // --- DataView get*/set* ---
@@ -1723,30 +1726,28 @@ impl Interp {
             }
             let abs = base + requested as usize;
             if let Some(bits) = set_bits {
-                if let Some(bytes) = self.realm.bytes_at_mut(bh) {
-                    for i in 0..size {
+                if let Some(mut bytes) = self.realm.bytes_at_mut(bh) {
+                    let mut enc = [0u8; 8];
+                    for (i, slot) in enc.iter_mut().enumerate().take(size) {
                         let shift = if le { i } else { size - 1 - i };
-                        let byte = ((bits >> (8 * shift)) & 0xff) as u8;
-                        if let Some(slot) = bytes.get_mut(abs + i) {
-                            *slot = byte;
-                        }
+                        *slot = ((bits >> (8 * shift)) & 0xff) as u8;
                     }
+                    bytes.write(abs, &enc[..size]);
                 }
                 // Aliasing is intrinsic: typed-array views over the same bytes see the
                 // write with no propagation step.
                 return Ok(Some(NanBox::undefined()));
             }
             let mut bits: u64 = 0;
-            for i in 0..size {
-                let b = self
-                    .realm
-                    .bytes_at(bh)
-                    .and_then(|e| e.get(abs + i).copied())
-                    .unwrap_or(0) as u64
-                    & 0xff;
-                let shift = if le { i } else { size - 1 - i };
-                bits |= b << (8 * shift);
+            let mut raw = [0u8; 8];
+            if let Some(b) = self.realm.bytes_at(bh) {
+                b.read(abs, &mut raw[..size]);
             }
+            for (i, &b) in raw.iter().enumerate().take(size) {
+                let shift = if le { i } else { size - 1 - i };
+                bits |= u64::from(b) << (8 * shift);
+            }
+
             if is_bigint {
                 // `getBigInt64` reinterprets the 64 bits as a signed i64; `getBigUint64`
                 // as an unsigned u64 — both returned as a BigInt.

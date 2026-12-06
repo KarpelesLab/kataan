@@ -135,7 +135,7 @@ impl Realm {
                 if self.ta_immutable(h) {
                     return None;
                 }
-                let bytes = self.bytes_at_mut(r.bytes)?;
+                let bytes = self.plain_bytes_at_mut(r.bytes)?;
                 let view = bytes.get_mut(r.off..r.off + r.len * r.size)?;
                 let (mut lo, mut hi) = (0, r.len);
                 while lo + 1 < hi {
@@ -223,7 +223,9 @@ impl Realm {
         if len == 0 {
             return Some(None);
         }
-        let bytes = self.bytes_at(r.bytes)?.get(r.off..r.off + len * r.size)?;
+        let bytes = self
+            .plain_bytes_at(r.bytes)?
+            .get(r.off..r.off + len * r.size)?;
         let at = |k: usize| decode_typed_element(r.kind, &bytes[k * r.size..(k + 1) * r.size]);
         let t = target.as_number();
         let matches = |x: f64| match t {

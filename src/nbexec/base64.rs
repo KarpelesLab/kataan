@@ -426,7 +426,7 @@ impl Interp {
     fn uint8array_snapshot(&self, buffer: Handle, offset: usize, len: usize) -> Vec<u8> {
         self.realm
             .bytes_at(buffer)
-            .map(|b| b.get(offset..offset + len).unwrap_or(&[]).to_vec())
+            .and_then(|b| b.to_vec(offset, len))
             .unwrap_or_default()
     }
 
@@ -587,9 +587,8 @@ impl Interp {
         let r = from_base64(&units, alphabet, last_chunk, len);
         // Write the decoded bytes into the live view (capped at its length).
         let written = r.bytes.len();
-        if let Some(store) = self.realm.bytes_at_mut(buffer) {
-            let dst = &mut store[offset..offset + len];
-            dst[..written].copy_from_slice(&r.bytes);
+        if let Some(mut store) = self.realm.bytes_at_mut(buffer) {
+            store.write(offset, &r.bytes[..written.min(len)]);
         }
         if r.error {
             return Err(self.syntax_error("malformed base64 input"));
@@ -610,10 +609,10 @@ impl Interp {
         let (buffer, offset, len) = self.uint8array_bytes_view(h, "setFromHex")?;
         let r = from_hex(&units, len);
         let written = r.bytes.len();
-        if let Some(store) = self.realm.bytes_at_mut(buffer) {
-            let dst = &mut store[offset..offset + len];
-            dst[..written].copy_from_slice(&r.bytes);
+        if let Some(mut store) = self.realm.bytes_at_mut(buffer) {
+            store.write(offset, &r.bytes[..written.min(len)]);
         }
+
         if r.error {
             return Err(self.syntax_error("malformed hex input"));
         }

@@ -724,7 +724,10 @@ impl Cap<'_> {
                 SnapCell::Box(self.val(realm.box_value(h).unwrap_or(NanBox::undefined())))
             }
             SnapKind::Bytes => SnapCell::Bytes {
-                data: realm.bytes_at(h).map(<[u8]>::to_vec).unwrap_or_default(),
+                data: realm
+                    .bytes_at(h)
+                    .map(|b| b.to_vec_all())
+                    .unwrap_or_default(),
                 shared: realm.snap_bytes_shared(h),
             },
             SnapKind::TypedArray => {
@@ -1566,7 +1569,7 @@ pub fn restore_full(
                 }
                 let need = (*length as u64) * crate::realm::typed_elem_size(*kind) as u64
                     + u64::from(*byte_offset);
-                if need > realm.bytes_at(b).map_or(0, <[u8]>::len) as u64 {
+                if need > realm.bytes_len(b).unwrap_or(0) as u64 {
                     return Err(SnapError::BadValue("typed-array view past its buffer"));
                 }
                 realm.set_typed_buffer(h, b);
@@ -2853,7 +2856,10 @@ mod tests {
         let mut realm2 = Realm::new();
         let roots = restore(&mut realm2, &snap2).unwrap();
         assert_eq!(roots.len(), 1);
-        assert_eq!(realm2.bytes_at(roots[0]), Some(&[0u8, 1, 2, 250, 255][..]));
+        assert_eq!(
+            realm2.plain_bytes_at(roots[0]),
+            Some(&[0u8, 1, 2, 250, 255][..])
+        );
     }
 
     #[test]

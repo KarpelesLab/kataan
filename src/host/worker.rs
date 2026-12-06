@@ -25,8 +25,9 @@
 //!   `Atomics.wait`; `process.exit()` inside a worker ends that worker only,
 //!   the same way.
 //! - A message holding a `SharedArrayBuffer` makes both sides agents of the
-//!   engine's scheduler (see [`super::messaging`]), so `Atomics.wait` in one
-//!   thread is woken by `Atomics.notify` in another.
+//!   engine's parallel agent pool (see [`super::messaging`]), so `Atomics.wait`
+//!   in one thread is woken by `Atomics.notify` in another; both keep running
+//!   in parallel.
 //! - When a worker ends, the ports it still owned close (their peers get
 //!   `close`).
 //!

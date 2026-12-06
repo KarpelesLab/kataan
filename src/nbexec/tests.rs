@@ -6580,7 +6580,10 @@ fn embedder_array_buffer_from_bytes_round_trips() {
     assert_eq!(interp.realm().to_display_string(value), "100");
     // The owned store now reads back the JS mutation.
     let bytes_h = interp.array_buffer_bytes_handle(buf).expect("bytes");
-    assert_eq!(interp.realm().bytes_at(bytes_h).unwrap(), &[10, 99, 30, 40]);
+    assert_eq!(
+        interp.realm().plain_bytes_at(bytes_h).unwrap(),
+        &[10, 99, 30, 40]
+    );
 }
 
 #[test]

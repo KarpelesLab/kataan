@@ -1374,8 +1374,8 @@ mod imp {
                 Some(next)
             });
             let Some(wait) = wait else { break };
-            // (An agent sharing memory releases the scheduler's baton while
-            // it blocks here.)
+            // (A `$262.agent` releases the scheduler's baton while it blocks
+            // here.)
             let first = interp.agent_blocking(|| {
                 with_store(|s| match wait {
                     Some(ms) if ms <= 0.0 => s.rx.try_recv().ok(),

@@ -267,8 +267,8 @@ impl Realm {
     /// A shared data block holding `data` (a restored `SharedArrayBuffer`).
     pub(crate) fn snap_new_shared_bytes(&mut self, data: &[u8]) -> Handle {
         let h = self.new_shared_bytes(data.len());
-        if let Some(b) = self.bytes_at_mut(h) {
-            b.copy_from_slice(data);
+        if let Some(mut b) = self.bytes_at_mut(h) {
+            b.write(0, data);
         }
         h
     }
