@@ -27,6 +27,8 @@ pub mod streams;
 pub mod subtle;
 pub(crate) mod support;
 pub mod timers;
+#[cfg(all(feature = "module", feature = "wasi"))]
+mod wasi;
 pub mod web;
 pub mod winpath;
 #[cfg(feature = "module")]
