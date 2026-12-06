@@ -754,8 +754,10 @@ pub type HostCallback =
 /// JS errors, coerce arguments, and re-enter JS by calling other functions
 /// (`ROADMAP.md` §4.0). It borrows the interpreter for the duration of one host
 /// call; values it hands out are ordinary [`NanBox`] handles that stay valid
-/// while the call runs (the host must not stash a bare handle across calls — a
-/// rooted handle scope for that is future §4.0 work).
+/// while the call runs — no collection happens while a host closure is on the
+/// stack — but **not** across calls: the collector runs whenever the program
+/// allocates enough, host functions registered or not, so a value the host
+/// keeps for later goes through [`persist`](Self::persist).
 pub struct Ctx<'c> {
     interp: &'c mut Interp,
 }
@@ -5895,6 +5897,17 @@ impl Interp {
         // restore invariants (the slot) before re-entering the engine. The `ctx`
         // (which holds the `&mut self` borrow) is scoped to this block so the borrow
         // is released before the slot is restored below.
+        // The closure runs under a call number of its own, one past the one
+        // `call_with_this` gave this call: then no root scope opened on its
+        // behalf (by a built-in it reaches without a numbered call) can count
+        // as "the first host call since the crossing", so nothing between it
+        // and the code it re-enters is ever armed to collect — the values its
+        // Rust frame holds (`this`, `args`, its locals) need no rooting (see
+        // "Host functions" in `gc`).
+        let outer_serial = self.call_serial;
+        let hr = &mut self.realm.host_roots;
+        hr.serial = hr.serial.wrapping_add(1);
+        self.call_serial = hr.serial;
         let caught = {
             let mut ctx = Ctx { interp: self };
             #[cfg(feature = "std")]
@@ -5909,6 +5922,7 @@ impl Interp {
             }
         };
         // The `&mut self` borrow is free; restore the closure to its slot.
+        self.call_serial = outer_serial;
         self.host_fns[id as usize] = Some(hf);
         match caught {
             Ok(Ok(v)) => Ok(v),

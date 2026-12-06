@@ -19,10 +19,44 @@
 //!
 //! [`gc_world_is_simple`](Interp::gc_world_is_simple) refuses to collect at
 //! all while the program has state this pass does not trace — pending
-//! jobs/timers, extra realms, modules, host functions, WASM instances, or
-//! `$262.agent` workers. Those are conservative bail-outs, not claims that
-//! collection would be wrong: each one is a root source that would have to be
+//! jobs/timers, extra realms, modules, WASM instances, or `$262.agent`
+//! workers. Those are conservative bail-outs, not claims that collection
+//! would be wrong: each one is a root source that would have to be
 //! enumerated first.
+//!
+//! # Host functions
+//!
+//! Registered host functions (`Interp::register_fn` / `register_constructor`,
+//! the C ABI's `kt_register_function`) do **not** stop collection. What an
+//! embedder can hold across a collection, and why each is safe:
+//!
+//! - **The closures themselves** live in `Interp::host_fns`, outside the
+//!   heap; a `Cell::HostFn` names one by index. They can only reach engine
+//!   values across calls through **persistent handles** (`Ctx::persist`, the
+//!   realm's `host_persistent` table), which are roots of every collection
+//!   (`Realm::gc_roots`) and forwarded by the compacting one. A bare `NanBox`
+//!   stashed in a closure is documented as invalid after the call returns.
+//! - **The C ABI's handle table** (`kt_value`s, the pending exception,
+//!   `kt_ref`s, `kt_deferred` tokens) is nothing but persistent slots.
+//! - **Native state** (`Ctx::set_native_state`, `kt_wrap`) is weak: it does
+//!   not keep its object alive, and is dropped — its finalizer run — when a
+//!   collection frees the object. A C finalizer may not re-enter the engine
+//!   (`KtCtx::in_finalizer` refuses it).
+//! - **Values inside an in-flight host call** — its `this`, its arguments
+//!   slice, whatever the closure built and keeps in Rust locals — are not
+//!   rooted, and need not be: **no collection runs while a host closure's
+//!   frame is on the stack.** The only collecting contexts are the outermost
+//!   hosted run (`Interp::run`, unreachable from a `Ctx`), the collecting
+//!   event loop between jobs, and a nested VM entry a root scope armed
+//!   (`crate::realm::host_roots`). A host closure runs under a call number
+//!   of its own (`Interp::call_host_fn`), so it never counts as a built-in
+//!   "first called since the crossing", and no root scope can become active
+//!   — nothing can be armed — anywhere between it and the code it re-enters;
+//!   a VM run it re-enters is not the outermost, so collection is off there.
+//!   (So a host function that loops calling back into JS does not collect
+//!   until it returns.)
+//! - **Top-level `Interp::with_ctx` values** are bare handles valid until the
+//!   next collecting run (`Interp::run`): an embedder persists what it keeps.
 
 use super::{Interp, Job, Timer};
 use crate::heap::Handle;
@@ -149,10 +183,11 @@ impl Interp {
         {
             return false;
         }
-        // Host closures capture Rust state the collector cannot see. (The
-        // WebAssembly world is fully enumerated — see `WasmState::gc_roots` —
-        // but a wasm call in flight holds `externref` tokens on its stack.)
-        if !self.host_fns.is_empty() || self.wasm.busy() {
+        // (Registered host functions are *not* a reason to decline: see
+        // "Host functions" in the module docs.) The WebAssembly world is fully
+        // enumerated — see `WasmState::gc_roots` — but a wasm call in flight
+        // holds `externref` tokens on its stack.
+        if self.wasm.busy() {
             return false;
         }
         // `$262.agent`: reports, broadcasts and waiters are cross-agent state.

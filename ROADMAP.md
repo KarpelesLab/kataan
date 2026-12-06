@@ -948,15 +948,33 @@ model (JS throws never unwind; every entry point catches Rust panics),
 (`kt_new_deferred`/`kt_resolve_deferred`). Built on `Interp::with_ctx` +
 `Ctx`, no duplicated engine logic; `tests/ffi_smoke.c` (CI, valgrind-clean
 locally) and `examples/embed_host_fn.c` exercise it, and CI checks the header
-declares every exported symbol. **Remaining for §4.0:** `nbvm` host-native
-fault-through (only reachable once the VM is the primary path); migrating a
-sentinel builtin onto the registry is **blocked** on GC: `gc_world_is_simple`
-declines to collect while *any* host function is registered (host closures are
-an untraced root source), so a registry-backed builtin would disable collection
-for every program — and C/Rust hosts that register functions today never collect
-until the context is dropped (`kt_wrap` finalizers then run at `kt_ctx_free`).
-Lifting that bail-out (host closures hold no engine handles except through
-persistents, which are already roots) is the prerequisite.
+declares every exported symbol. **Collection runs with host functions
+registered:** `gc_world_is_simple` no longer declines while any host function
+exists, so Rust and C embedders that register functions reclaim memory, and
+`set_native_state` / `kt_wrap` finalizers run when a collection frees their
+object rather than only at teardown. The root audit (`src/nbexec/gc.rs`, "Host
+functions"): closures reach engine values across calls only through persistent
+handles (roots of every collection, forwarded by compaction), as do the C ABI's
+handle table, pending exception, `kt_ref`s and `kt_deferred` tokens; native
+state is weak; and the values an in-flight host call holds (`this`, the
+arguments, Rust locals) need no rooting because nothing collects while a host
+closure is on the stack. A host closure now runs under a call number of its
+own, so no root scope can become active (and arm a collecting re-entry)
+between it and the JS it calls back into. Tested by `nbexec::gc_tests`
+(persisted values intact after minor and full collections, values a host call
+holds across heavy re-entry, finalizers before teardown; also under
+`KATAAN_GC_THRESHOLD=256 KATAAN_GC_VERIFY=panic` and `KATAAN_GC_MINOR=0`) and by
+`tests/ffi_smoke.c` (`kt_wrap` finalizers run by a collection). **Remaining for
+§4.0:** `nbvm` host-native fault-through (only reachable once the VM is the
+primary path); collection *inside* a long host call that loops calling back into
+JS (it waits until the call returns; it would need the host frame's values
+rooted — a Rust handle scope — and the call armed as a root scope); and
+migrating a sentinel builtin onto the registry. GC no longer blocks that, but
+it is not free: a registry builtin would be a `Cell::HostFn` in every realm
+`install_globals` builds, held outside the heap (snapshots drop the closures),
+and called through the interpreter's slower host-call path from the VM. It
+waits for a builtin whose spec surface (`name`/`length`/`toString`/realm
+checks) the host-function cell already matches.
 
 ### 4.1 Event loop & scheduling — **landed** (cooperative)
 

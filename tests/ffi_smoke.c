@@ -310,11 +310,30 @@ static void context_api_checks(void) {
           "reject");
     expect_eval(ctx, "got", "caught:io failed");
 
-    /* Freeing the context runs the finalizers of every wrapped instance. */
+    /* Registered host functions do not stop the collector: wrapped instances
+     * that become unreachable are finalized by a collection while the context
+     * is alive, and reachable ones (globals, kt_values) are left alone. */
     CHECK(finalized == 0, "finalized early (%d)", finalized);
+    expect_eval(ctx,
+                "for (var i = 0; i < 40; i++) new Counter(i).inc(); "
+                "for (var i = 0; i < 400000; i++) { var t = { i: i }; } "
+                "[c.inc(), c2.inc()].join()",
+                "15,2");
+    CHECK(finalized == 40, "collection ran %d finalizers, want 40", finalized);
+    printf("  collection ran %d Counter finalizers before kt_ctx_free\n", finalized);
+    CHECK(kt_call(ctx, inc, made, 0, NULL, &incd) == KT_OK &&
+              kt_get_number(ctx, incd, &d) == KT_OK && d == 102,
+          "inc on a kt_value-held instance after collection = %g", d);
+    expect_eval(ctx, "c2 = null; /* old now: grow the heap so a full collection runs */ "
+                "var big = []; for (var i = 0; i < 300000; i++) big.push({ i: i }); big = null; "
+                "for (var i = 0; i < 400000; i++) { var t = { i: i }; } c.inc()",
+                "16");
+    CHECK(finalized == 41, "dropped global not finalized (%d)", finalized);
+
+    /* Freeing the context runs the finalizers of the wrapped instances left. */
     kt_ctx_free(ctx);
-    CHECK(finalized == 3, "finalizers ran %d times, want 3", finalized);
-    printf("  kt_ctx_free ran %d Counter finalizers\n", finalized);
+    CHECK(finalized == 43, "finalizers ran %d times, want 43", finalized);
+    printf("  kt_ctx_free ran %d more Counter finalizers\n", finalized - 41);
 }
 
 int main(void) {

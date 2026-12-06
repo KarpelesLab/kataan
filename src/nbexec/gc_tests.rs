@@ -640,3 +640,223 @@ fn old_containers_storing_numbers_then_young_objects_keep_them() {
         "replaced2,appended2,iter2,3,pushed2,written2,53"
     );
 }
+
+// --- collection with host functions registered (`gc`, "Host functions") ---
+
+/// A `Drop` counter for native state: its finalizer.
+struct Finalized(alloc::rc::Rc<core::cell::Cell<usize>>, usize);
+
+impl Drop for Finalized {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+/// An interpreter with a few host functions registered: `keep(v)` persists
+/// `v` (returning the slot), `kept(slot)` reads it back, `pair(a, b)` builds
+/// `[{ first: b }, a]`, `times(f, n)` collects fresh objects and `f(0..n)`
+/// into an array (holding every one in a Rust `Vec` across the calls), and
+/// `wrap(n)` / `unwrap(o)` attach / read native state whose finalizer counts
+/// into `finalized`.
+fn host_interp(finalized: &alloc::rc::Rc<core::cell::Cell<usize>>) -> Interp {
+    use crate::nanbox::NanBox;
+    let mut interp = Interp::new();
+    interp.register_global_fn("keep", 1, |cx, _t, args| {
+        let v = args.first().copied().unwrap_or(NanBox::undefined());
+        let slot = cx.persist(v);
+        Ok(cx.number(f64::from(slot)))
+    });
+    interp.register_global_fn("kept", 1, |cx, _t, args| {
+        let i = cx.to_number(args.first().copied().unwrap_or(NanBox::undefined()))?;
+        Ok(cx.persistent(i as u32))
+    });
+    interp.register_global_fn("pair", 2, |cx, _t, args| {
+        let a = args.first().copied().unwrap_or(NanBox::undefined());
+        let b = args.get(1).copied().unwrap_or(NanBox::undefined());
+        let o = cx.new_object();
+        cx.set(o, "first", b);
+        Ok(cx.new_array(alloc::vec![o, a]))
+    });
+    interp.register_global_fn("times", 2, |cx, _t, args| {
+        let f = args.first().copied().unwrap_or(NanBox::undefined());
+        let n = cx.to_number(args.get(1).copied().unwrap_or(NanBox::undefined()))? as usize;
+        let mut out = alloc::vec::Vec::new();
+        for i in 0..n {
+            let fresh = cx.new_object();
+            cx.set(fresh, "i", NanBox::number(i as f64));
+            out.push(fresh);
+            out.push(cx.call(f, NanBox::undefined(), &[NanBox::number(i as f64)])?);
+        }
+        Ok(cx.new_array(out))
+    });
+    let fc = finalized.clone();
+    interp.register_global_fn("wrap", 1, move |cx, _t, args| {
+        let n = cx.to_number(args.first().copied().unwrap_or(NanBox::undefined()))?;
+        let o = cx.new_object();
+        cx.set_native_state(o, Finalized(fc.clone(), n as usize));
+        Ok(o)
+    });
+    interp.register_global_fn("unwrap", 1, |cx, _t, args| {
+        let o = args.first().copied().unwrap_or(NanBox::undefined());
+        let n = cx.native_state::<Finalized>(o).map_or(-1.0, |f| f.1 as f64);
+        Ok(cx.number(n))
+    });
+    interp
+}
+
+/// Runs `src` on `interp`, rendering the completion value.
+fn run_on(interp: &mut Interp, src: &str) -> String {
+    let program = Parser::parse_program(src).expect("parse");
+    // (The AST must outlive the interpreter: closures it made may run later.)
+    let program: &'static crate::ast::Program =
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(program));
+    let v = interp.run(program).expect("exec");
+    interp.realm().to_display_string(v)
+}
+
+#[test]
+fn registered_host_functions_do_not_stop_collection() {
+    let fin = alloc::rc::Rc::new(core::cell::Cell::new(0));
+    let mut interp = host_interp(&fin);
+    // The loop calls host functions too: their results are garbage at once.
+    let v = run_on(
+        &mut interp,
+        &format!("{CHURN} for (var j = 0; j < 20000; j++) pair({{ j: j }}, j); 'done'"),
+    );
+    assert_eq!(v, "done");
+    let live = interp.realm().object_count();
+    assert!(
+        verifying() || live < 100_000,
+        "garbage was retained with host functions registered: {live} live objects"
+    );
+}
+
+#[test]
+fn host_persisted_values_survive_collections() {
+    let fin = alloc::rc::Rc::new(core::cell::Cell::new(0));
+    let mut interp = host_interp(&fin);
+    // Each persisted object is reachable *only* through its persistent slot:
+    // the script keeps nothing but the slot numbers.
+    let v = run_on(
+        &mut interp,
+        "var slots = [];
+         for (var i = 0; i < 200; i++)
+           slots.push(keep({ v: i, inner: { s: 'n' + i }, arr: [i, i * 2] }));
+         slots.join()",
+    );
+    let slots: alloc::vec::Vec<u32> = v.split(',').map(|s| s.parse().expect("slot")).collect();
+    assert_eq!(slots.len(), 200);
+    // Collect many times, minor and full, in separate runs and inside one.
+    for _ in 0..3 {
+        run_on(&mut interp, &format!("{CHURN} 0"));
+    }
+    let v = run_on(
+        &mut interp,
+        &format!(
+            "var bad = 0;
+             for (var k = 0; k < 4; k++) {{
+               {CHURN}
+               var o = kept(slots[k]);
+               if (o.v !== k || o.inner.s !== 'n' + k || o.arr[1] !== k * 2) bad++;
+             }}
+             for (var k = 0; k < slots.length; k++) {{
+               var o = kept(slots[k]);
+               if (o.v !== k || o.inner.s !== 'n' + k || o.arr[1] !== k * 2) bad++;
+             }}
+             bad"
+        ),
+    );
+    assert_eq!(v, "0");
+    // The host reads them directly too.
+    for (k, &slot) in slots.iter().enumerate() {
+        let o = interp.persistent(slot).expect("persisted");
+        let got = interp.with_ctx(|cx| cx.get(o, "v").ok().and_then(|n| n.as_number()));
+        assert_eq!(got, Some(k as f64));
+    }
+    // Released, a value stops being a root (and the slot reads `None`).
+    for &slot in &slots {
+        interp.release_persistent(slot);
+    }
+    assert!(interp.persistent(slots[0]).is_none());
+    run_on(&mut interp, &format!("{CHURN} 0"));
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+}
+
+#[test]
+fn values_a_host_call_holds_across_reentry_survive() {
+    // `times` keeps every object it made and every callback result in a Rust
+    // `Vec` while the callbacks allocate heavily: nothing collects under a
+    // host frame, so all of them are intact afterwards.
+    let fin = alloc::rc::Rc::new(core::cell::Cell::new(0));
+    let mut interp = host_interp(&fin);
+    let v = run_on(
+        &mut interp,
+        "var r = times(function (i) {
+                   for (var z = 0; z < 30000; z++) { var t = { z: z }; }
+                   return { got: i, tail: t.z };
+                 }, 8);
+         var ok = r.length === 16;
+         for (var i = 0; i < 8; i++)
+           ok = ok && r[2 * i].i === i && r[2 * i + 1].got === i && r[2 * i + 1].tail === 29999;
+         ok",
+    );
+    assert_eq!(v, "true");
+    // A host function called from a generator a built-in drains (the root
+    // scope path, whose nested runs may collect) re-entering JS the same way.
+    let v = run_on(
+        &mut interp,
+        "function* g() {
+           for (var i = 0; i < 6; i++) {
+             var r = times(function (j) {
+               for (var z = 0; z < 30000; z++) { var t = { z: z }; }
+               return { j: j, i: i };
+             }, 3);
+             yield r[5].j + r[5].i + r[4].i;
+           }
+         }
+         Array.from(g()).join()",
+    );
+    assert_eq!(v, "4,5,6,7,8,9");
+    // And collection resumes once the host call has returned.
+    run_on(&mut interp, &format!("{CHURN} 0"));
+    let live = interp.realm().object_count();
+    assert!(verifying() || live < 100_000, "{live} live objects");
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+}
+
+#[test]
+fn native_state_finalizer_runs_at_collection_not_teardown() {
+    let fin = alloc::rc::Rc::new(core::cell::Cell::new(0));
+    let mut interp = host_interp(&fin);
+    let v = run_on(
+        &mut interp,
+        &format!(
+            "var held = wrap(7);
+             // (In a function: a top-level loop's last value is the script's
+             // completion value, which stays live.)
+             (function () {{ for (var i = 0; i < 50; i++) wrap(i); }})();
+             {CHURN}
+             unwrap(held)"
+        ),
+    );
+    assert_eq!(v, "7");
+    // The 50 dropped wrappers were finalized by a collection, with the
+    // interpreter still alive; the held one was not.
+    assert_eq!(fin.get(), 50, "finalizers run by the collector");
+    // `held` is old by now, and minor collections presume old objects
+    // alive: growing the heap past the full-collection limit (a big live
+    // array, then dropped) makes the next collection a full one.
+    let v = run_on(
+        &mut interp,
+        &format!(
+            "held = null;
+             var big = []; for (var i = 0; i < 300000; i++) big.push({{ i: i }});
+             big = null;
+             {CHURN} 0"
+        ),
+    );
+    assert_eq!(v, "0");
+    assert_eq!(fin.get(), 51, "the last wrapper, once unreachable");
+    drop(interp);
+    assert_eq!(fin.get(), 51);
+}
