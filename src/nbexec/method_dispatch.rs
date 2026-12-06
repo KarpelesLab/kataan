@@ -1518,6 +1518,16 @@ impl Interp {
                 self.realm
                     .set_hidden_property(nb, ARRAY_BUFFER_IMMUTABLE, NanBox::boolean(true));
             }
+            // A `WebAssembly.Memory`'s buffer has a detach key: JS cannot
+            // detach it (DetachArrayBuffer throws).
+            if self
+                .realm
+                .get_property(handle, super::wasm::WASM_BUFFER_MEMORY)
+                .is_some()
+            {
+                let m = self.new_str("a WebAssembly.Memory's buffer cannot be detached");
+                return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
+            }
             // Detach the original (empty its views, zero its store, flag it).
             self.detach_array_buffer(handle);
             return Ok(Some(NanBox::handle(nb.to_raw())));
@@ -1551,6 +1561,11 @@ impl Interp {
             if new_len > max {
                 let m = self.new_str("ArrayBuffer.prototype.resize: length exceeds maxByteLength");
                 return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
+            }
+            // HostResizeArrayBuffer: a `WebAssembly.Memory`'s resizable
+            // buffer resizes by growing the memory.
+            if let Some(r) = self.wasm_buffer_resize_hook(handle, new_len) {
+                return r.map(|()| Some(NanBox::undefined()));
             }
             self.realm.resize_buffer(bh, new_len);
             return Ok(Some(NanBox::undefined()));
@@ -1589,6 +1604,11 @@ impl Interp {
             // object's `valueOf` runs, a non-integer / negative is a RangeError.
             let new_f = self.coerce_to_integer_or_infinity(arg(0))?;
             let new_len = self.validate_alloc_len(new_f, "SharedArrayBuffer.prototype.grow")?;
+            // HostGrowSharedArrayBuffer: a shared `WebAssembly.Memory`'s
+            // growable buffer grows by growing the memory.
+            if let Some(r) = self.wasm_buffer_resize_hook(handle, new_len) {
+                return r.map(|()| Some(NanBox::undefined()));
+            }
             // `grow` only ever increases the length (a shrink is a RangeError), up to
             // maxByteLength.
             if new_len < cur || new_len > max {

@@ -1380,6 +1380,8 @@ impl Interp {
                     | N_WASM_GLOBAL_SET
                     | N_WASM_MEM_BUFFER_GET
                     | N_WASM_MEM_GROW
+                    | N_WASM_MEM_TO_FIXED
+                    | N_WASM_MEM_TO_RESIZABLE
                     | N_WASM_TABLE_LEN
                     | N_WASM_TABLE_GET
                     | N_WASM_TABLE_SET

@@ -1792,6 +1792,10 @@ const N_WASM_TAG_TYPE: u16 = 1903;
 /// prototype-less target): every write, `delete`, `defineProperty`,
 /// `preventExtensions` and `setPrototypeOf` throws a `TypeError`.
 const N_WASM_GC_TRAP: u16 = 1904;
+/// `WebAssembly.Memory.prototype.toFixedLengthBuffer()` /
+/// `toResizableBuffer()`.
+const N_WASM_MEM_TO_FIXED: u16 = 1905;
+const N_WASM_MEM_TO_RESIZABLE: u16 = 1906;
 /// A decorator context's `addInitializer` (bound to its state object).
 const N_DEC_ADD_INIT: u16 = 1510;
 /// A decorator access object's `get` (bound to its state object).

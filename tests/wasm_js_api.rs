@@ -797,3 +797,87 @@ fn gc_references_cross_the_boundary() {
         "7,object,,true,true,-1,-1073741824,1,0,0,true,true,true,"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Resizable memory buffers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn resizable_memory_buffer_follows_wasm_growth() {
+    let m = r#"(module
+        (memory (export "mem") 1 4)
+        (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0)))
+        (func (export "store") (param i32 i32) (i32.store8 (local.get 0) (local.get 1))))"#;
+    let src = format!(
+        "const e = {}.exports;
+         const fixed = e.mem.buffer;
+         const rab = e.mem.toResizableBuffer();
+         const view = new Uint8Array(rab);          // length-tracking
+         const r = [fixed.detached, rab.resizable, rab.maxByteLength, view.length];
+         e.store(10, 7);
+         r.push(view[10]);
+         e.grow(1);                                 // wasm grows: same buffer
+         r.push(e.mem.buffer === rab, rab.byteLength, view.length);
+         e.mem.grow(1);                             // JS grows: same buffer
+         r.push(e.mem.buffer === rab, rab.byteLength);
+         rab.resize(4 * 65536);                     // resize grows the memory
+         r.push(e.grow(0));
+         let t = '';
+         try {{ rab.transfer(); }} catch (x) {{ t = x.constructor.name; }}
+         r.push(t);
+         const back = e.mem.toFixedLengthBuffer();
+         r.push(rab.detached, back.resizable, back.byteLength, new Uint8Array(back)[10]);
+         r.join()",
+        inst(0, "{}")
+    );
+    assert_eq!(
+        run(&[m], &src),
+        "true,true,262144,65536,7,true,131072,131072,true,196608,4,TypeError,true,false,262144,7"
+    );
+}
+
+#[test]
+fn memory_buffer_cannot_be_transferred() {
+    let src = "const mem = new WebAssembly.Memory({initial: 1});
+         const r = [];
+         for (const f of [() => mem.buffer.transfer(),
+                          () => mem.buffer.transferToFixedLength(),
+                          () => structuredClone(mem.buffer, {transfer: [mem.buffer]})]) {
+             try { f(); r.push('ok'); } catch (x) { r.push(x.name); }
+         }
+         r.push(mem.buffer.detached, mem.buffer.byteLength);
+         r.join()";
+    assert_eq!(
+        run(&[], src),
+        "TypeError,TypeError,DataCloneError,false,65536"
+    );
+}
+
+#[test]
+fn growable_shared_memory_buffer() {
+    let m = r#"(module
+        (memory (export "mem") 1 4 shared)
+        (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0))))"#;
+    let src = format!(
+        "const e = {}.exports;
+         const fixed = e.mem.buffer;
+         const gsab = e.mem.toResizableBuffer();
+         const view = new Uint8Array(gsab);
+         const r = [fixed.byteLength, gsab.growable, gsab.maxByteLength, Object.isFrozen(gsab)];
+         e.grow(1);
+         r.push(e.mem.buffer === gsab, gsab.byteLength, view.length, fixed.byteLength);
+         gsab.grow(3 * 65536);
+         r.push(e.grow(0));
+         let t = '';
+         try {{ gsab.grow(3 * 65536 + 1); }} catch (x) {{ t = x.constructor.name; }}
+         r.push(t);
+         const back = e.mem.toFixedLengthBuffer();
+         r.push(back !== gsab, back.growable, back.byteLength, gsab.byteLength);
+         r.join()",
+        inst(0, "{}")
+    );
+    assert_eq!(
+        run(&[m], &src),
+        "65536,true,262144,true,true,131072,131072,65536,3,RangeError,true,false,196608,196608"
+    );
+}

@@ -52,6 +52,11 @@ pub(super) const WASM_GLOBAL_ADDR: &str = "\u{0}gaddr";
 pub(super) const WASM_TABLE_ADDR: &str = "\u{0}taddr";
 /// Hidden slot on a `WebAssembly.Memory`: its store address.
 const WASM_MEM_ADDR: &str = "\u{0}maddr";
+/// Hidden slot on a `WebAssembly.Memory`'s `ArrayBuffer`/`SharedArrayBuffer`:
+/// the memory object. Its presence is the buffer's `[[ArrayBufferDetachKey]]`
+/// of `"WebAssembly.Memory"` (JS cannot detach or transfer it), and routes
+/// `resize`/`grow` of a resizable one to `memory.grow`.
+pub(super) const WASM_BUFFER_MEMORY: &str = "\u{0}wbufmem";
 /// Hidden slots on a streaming reaction's data: instantiate (vs compile), and
 /// the import object.
 const WASM_STREAM_MODE: &str = "\u{0}wsmode";
@@ -1305,9 +1310,148 @@ impl Interp {
                 }
             } else {
                 let bytes = core::mem::take(src);
-                self.wasm_mem_replace_buffer(mo, bytes);
+                self.wasm_mem_install_bytes(mo, bytes);
             }
         }
+    }
+
+    /// The current `buffer` of memory object `mo`.
+    fn wasm_mem_buffer(&self, mo: Handle) -> Option<Handle> {
+        self.realm
+            .get_property(mo, WASM_MEM_BUFFER)
+            .and_then(|v| v.as_handle())
+            .map(Handle::from_raw)
+    }
+
+    /// Whether `buf` is resizable (an `ArrayBuffer`) or growable (a
+    /// `SharedArrayBuffer`).
+    fn wasm_buffer_resizable(&self, buf: Handle) -> bool {
+        self.realm.get_property(buf, ARRAY_BUFFER_MAXLEN).is_some()
+    }
+
+    /// Memory `mo`'s bytes after a size change (the JS API's "refresh the
+    /// memory buffer"): a resizable `buffer` stays and takes the new length;
+    /// a fixed-length one is detached and replaced.
+    fn wasm_mem_install_bytes(&mut self, mo: Handle, mut bytes: Vec<u8>) {
+        if let Some(buf) = self.wasm_mem_buffer(mo)
+            && self.wasm_buffer_resizable(buf)
+            && let Some(bh) = self.array_buffer_bytes(buf)
+        {
+            let len = bytes.len();
+            let pages = len / WASM_PAGE;
+            self.realm.swap_owned_bytes(bh, &mut bytes);
+            // (Length-tracking views re-span the new length.)
+            self.realm.resize_buffer(bh, len);
+            self.realm
+                .set_hidden_property(mo, WASM_MEM_PAGES, NanBox::number(pages as f64));
+            return;
+        }
+        self.wasm_mem_replace_buffer(mo, bytes);
+    }
+
+    /// The `maxByteLength` of memory `mo`'s resizable buffer: its maximum
+    /// (65,536 pages when it declares none), in bytes.
+    fn wasm_mem_max_bytes(&self, mo: Handle) -> f64 {
+        let max = self
+            .realm
+            .get_property(mo, WASM_MEM_MAX)
+            .and_then(|v| v.as_number())
+            .unwrap_or(65536.0);
+        max * WASM_PAGE as f64
+    }
+
+    /// `Memory.prototype.toFixedLengthBuffer()` / `toResizableBuffer()`: the
+    /// current `buffer` when it already has that kind, else a new one of it
+    /// over the same bytes, which becomes `buffer` — an unshared memory's
+    /// old buffer is detached; a shared memory's is left as it is.
+    fn wasm_mem_to_buffer(&mut self, mo: Handle, resizable: bool) -> NanBox {
+        let shared = self
+            .wasm_obj_addr(mo, WASM_MEM_ADDR)
+            .and_then(|a| Some((a, self.wasm.store.memory_shared_block(a)?)));
+        if let Some((addr, _)) = &shared {
+            self.wasm_shared_buffer_refresh(mo, *addr);
+        }
+        let cur = self.wasm_mem_buffer(mo);
+        if let Some(buf) = cur
+            && self.wasm_buffer_resizable(buf) == resizable
+        {
+            return NanBox::handle(buf.to_raw());
+        }
+        let buf = if let Some((_, block)) = shared {
+            if resizable {
+                let buf = self.make_array_buffer_over_shared(block);
+                let max = self.wasm_mem_max_bytes(mo);
+                self.realm
+                    .set_hidden_property(buf, ARRAY_BUFFER_MAXLEN, NanBox::number(max));
+                self.realm.set_hidden_property(
+                    buf,
+                    WASM_BUFFER_MEMORY,
+                    NanBox::handle(mo.to_raw()),
+                );
+                self.realm.freeze_object(buf);
+                buf
+            } else {
+                self.wasm_shared_buffer(block, Some(mo))
+            }
+        } else {
+            let mut bytes = Vec::new();
+            if let Some(bh) = self.wasm_mem_store(mo) {
+                self.realm.swap_owned_bytes(bh, &mut bytes);
+            }
+            if let Some(old) = cur {
+                self.detach_array_buffer(old);
+            }
+            let buf = self.wasm_array_buffer_owning(bytes);
+            if resizable {
+                let max = self.wasm_mem_max_bytes(mo);
+                self.realm
+                    .set_hidden_property(buf, ARRAY_BUFFER_MAXLEN, NanBox::number(max));
+            }
+            self.realm
+                .set_hidden_property(buf, WASM_BUFFER_MEMORY, NanBox::handle(mo.to_raw()));
+            buf
+        };
+        let v = NanBox::handle(buf.to_raw());
+        self.realm.set_hidden_property(mo, WASM_MEM_BUFFER, v);
+        v
+    }
+
+    /// The JS API's `HostResizeArrayBuffer` / `HostGrowSharedArrayBuffer`
+    /// for a `WebAssembly.Memory`'s resizable buffer (`None` for any other
+    /// buffer, which the ArrayBuffer builtins resize themselves): the new
+    /// length must be a whole number of pages, no shorter than the current
+    /// one, and the memory grows by the difference (`RangeError` when any of
+    /// that fails); the buffer then shows the grown memory.
+    pub(crate) fn wasm_buffer_resize_hook(
+        &mut self,
+        buf: Handle,
+        new_len: usize,
+    ) -> Option<Result<(), ExecError>> {
+        let mo = self
+            .realm
+            .get_property(buf, WASM_BUFFER_MEMORY)?
+            .as_handle()
+            .map(Handle::from_raw)?;
+        let cur = self
+            .array_buffer_bytes(buf)
+            .and_then(|bh| self.realm.bytes_len(bh))
+            .unwrap_or(0);
+        if new_len % WASM_PAGE != 0 {
+            return Some(Err(self.wasm_range_error(
+                "a WebAssembly.Memory's buffer can only change by whole pages",
+            )));
+        }
+        if new_len < cur {
+            return Some(Err(
+                self.wasm_range_error("a WebAssembly.Memory's buffer cannot shrink")
+            ));
+        }
+        let Ok(delta) = u32::try_from((new_len - cur) / WASM_PAGE) else {
+            return Some(Err(
+                self.wasm_range_error("WebAssembly.Memory.grow: exceeds the maximum")
+            ));
+        };
+        Some(self.wasm_mem_grow_by(mo, delta).map(|_| ()))
     }
 
     /// Detaches `Memory.buffer` and installs a new `ArrayBuffer` owning `bytes`.
@@ -1322,6 +1466,8 @@ impl Interp {
         }
         let pages = bytes.len() / WASM_PAGE;
         let buf = self.wasm_array_buffer_owning(bytes);
+        self.realm
+            .set_hidden_property(buf, WASM_BUFFER_MEMORY, NanBox::handle(mem_obj.to_raw()));
         self.realm
             .set_hidden_property(mem_obj, WASM_MEM_BUFFER, NanBox::handle(buf.to_raw()));
         self.realm
@@ -1348,6 +1494,8 @@ impl Interp {
     ) -> Handle {
         let proto = self.wasm_interface_proto("Memory");
         let mem = self.realm.new_object_with_proto(proto);
+        self.realm
+            .set_hidden_property(buf, WASM_BUFFER_MEMORY, NanBox::handle(mem.to_raw()));
         self.realm
             .set_hidden_property(mem, WASM_MEM_BUFFER, NanBox::handle(buf.to_raw()));
         self.realm
@@ -1428,6 +1576,12 @@ impl Interp {
     /// as the JS API requires; the bytes move without a copy.
     fn wasm_mem_grow(&mut self, mo: Handle, delta: NanBox) -> Result<NanBox, ExecError> {
         let delta = self.wasm_index_arg(delta, "delta")?;
+        self.wasm_mem_grow_by(mo, delta)
+    }
+
+    /// Grows memory `mo` by `delta` pages (the shared work of
+    /// `Memory.prototype.grow` and a resizable buffer's `resize`/`grow`).
+    fn wasm_mem_grow_by(&mut self, mo: Handle, delta: u32) -> Result<NanBox, ExecError> {
         // A shared memory grows in place in its Shared Data Block (every
         // agent's view sees it); `buffer` becomes a new, longer
         // `SharedArrayBuffer`, and the old one is not detached.
@@ -1477,7 +1631,7 @@ impl Interp {
         self.realm
             .adjust_external_memory(new_len.saturating_sub(bytes.len()) as isize);
         bytes.resize(new_len, 0);
-        self.wasm_mem_replace_buffer(mo, bytes);
+        self.wasm_mem_install_bytes(mo, bytes);
         Ok(NanBox::number(old_pages as f64))
     }
 
@@ -1494,7 +1648,11 @@ impl Interp {
 
     /// A frozen `SharedArrayBuffer` over shared memory `addr`'s Shared Data
     /// Block, at its current length (the JS API's buffer of a shared memory).
-    fn wasm_shared_buffer(&mut self, block: alloc::sync::Arc<crate::cell::SharedBlock>) -> Handle {
+    fn wasm_shared_buffer(
+        &mut self,
+        block: alloc::sync::Arc<crate::cell::SharedBlock>,
+        mo: Option<Handle>,
+    ) -> Handle {
         let len = block.len();
         let buf = self.make_array_buffer_over_shared(block.clone());
         // Fixed at the current length: growing the memory later makes a new
@@ -1502,6 +1660,10 @@ impl Interp {
         let bytes = self.realm.new_bytes_over_shared_fixed(block, len);
         self.realm
             .set_hidden_property(buf, ARRAY_BUFFER_BYTES, NanBox::handle(bytes.to_raw()));
+        if let Some(mo) = mo {
+            self.realm
+                .set_hidden_property(buf, WASM_BUFFER_MEMORY, NanBox::handle(mo.to_raw()));
+        }
         self.realm.freeze_object(buf);
         buf
     }
@@ -1518,15 +1680,34 @@ impl Interp {
             .and_then(|v| v.as_number())
             .unwrap_or(0.0) as usize;
         let len = self.wasm.store.memory_len(addr).unwrap_or(0);
-        if let Some(cur) = cur
-            && len == pages * WASM_PAGE
-        {
-            return cur;
+        if let Some(cur) = cur {
+            // A growable buffer always shows the memory's current length
+            // (its length-tracking views re-span it).
+            if let Some(b) = cur
+                .as_handle()
+                .map(Handle::from_raw)
+                .filter(|b| self.wasm_buffer_resizable(*b))
+            {
+                if len != pages * WASM_PAGE {
+                    if let Some(bh) = self.array_buffer_bytes(b) {
+                        self.realm.resize_buffer(bh, len);
+                    }
+                    self.realm.set_hidden_property(
+                        mo,
+                        WASM_MEM_PAGES,
+                        NanBox::number((len / WASM_PAGE) as f64),
+                    );
+                }
+                return cur;
+            }
+            if len == pages * WASM_PAGE {
+                return cur;
+            }
         }
         let Some(block) = self.wasm.store.memory_shared_block(addr) else {
             return cur.unwrap_or(NanBox::undefined());
         };
-        let buf = NanBox::handle(self.wasm_shared_buffer(block).to_raw());
+        let buf = NanBox::handle(self.wasm_shared_buffer(block, Some(mo)).to_raw());
         self.realm.set_hidden_property(mo, WASM_MEM_BUFFER, buf);
         self.realm.set_hidden_property(
             mo,
@@ -1577,7 +1758,7 @@ impl Interp {
         let max = self.wasm.store.memory_max(addr).map(|m| m as usize);
         if let Some(block) = self.wasm.store.memory_shared_block(addr) {
             let pages = block.len() / WASM_PAGE;
-            let buf = self.wasm_shared_buffer(block);
+            let buf = self.wasm_shared_buffer(block, None);
             let mo = self.make_wasm_memory_object(buf, pages, max);
             self.wasm_register_memory(mo, addr);
             return mo;
@@ -2613,7 +2794,12 @@ impl Interp {
             (
                 "Memory",
                 &[("buffer", N_WASM_MEM_BUFFER_GET, None)],
-                &[("grow", N_WASM_MEM_GROW, 1), ("type", N_WASM_MEM_TYPE, 0)],
+                &[
+                    ("grow", N_WASM_MEM_GROW, 1),
+                    ("type", N_WASM_MEM_TYPE, 0),
+                    ("toFixedLengthBuffer", N_WASM_MEM_TO_FIXED, 0),
+                    ("toResizableBuffer", N_WASM_MEM_TO_RESIZABLE, 0),
+                ],
             ),
             (
                 "Table",
@@ -2779,7 +2965,11 @@ impl Interp {
             N_WASM_GLOBAL_GET | N_WASM_GLOBAL_SET | N_WASM_GLOBAL_TYPE => {
                 (WASM_GLOBAL_ADDR, "Global")
             }
-            N_WASM_MEM_BUFFER_GET | N_WASM_MEM_GROW | N_WASM_MEM_TYPE => (WASM_MEM_ADDR, "Memory"),
+            N_WASM_MEM_BUFFER_GET
+            | N_WASM_MEM_GROW
+            | N_WASM_MEM_TYPE
+            | N_WASM_MEM_TO_FIXED
+            | N_WASM_MEM_TO_RESIZABLE => (WASM_MEM_ADDR, "Memory"),
             N_WASM_TAG_TYPE => (WASM_TAG_ADDR, "Tag"),
             N_WASM_INSTANCE_EXPORTS => (WASM_INSTANCE_EXPORTS, "Instance"),
             N_WASM_EXN_GETARG | N_WASM_EXN_IS => (WASM_EXN_ADDR, "Exception"),
@@ -2813,6 +3003,8 @@ impl Interp {
                     .unwrap_or(NanBox::undefined()))
             }
             N_WASM_MEM_GROW => self.wasm_mem_grow(h, arg0),
+            N_WASM_MEM_TO_FIXED => Ok(self.wasm_mem_to_buffer(h, false)),
+            N_WASM_MEM_TO_RESIZABLE => Ok(self.wasm_mem_to_buffer(h, true)),
             N_WASM_EXN_GETARG | N_WASM_EXN_IS => {
                 let exn = self.wasm_obj_addr(h, WASM_EXN_ADDR).unwrap_or(0);
                 self.wasm_exn_method(id, exn, args)

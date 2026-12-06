@@ -36,14 +36,3 @@ wasm/jsapi/jspi/rejects.any.js :: Throw before suspending
 wasm/jsapi/jspi/rejects.any.js :: Throw and propagate via Promise
 wasm/jsapi/jspi/rejects.any.js :: Stack overflow
 wasm/jsapi/jspi/rejects.any.js :: Try to suspend JS
-wasm/jsapi/memory/to-fixed-length-buffer-shared.any.js :: toFixedLengthBuffer caching behavior
-wasm/jsapi/memory/to-fixed-length-buffer.any.js :: API surface
-wasm/jsapi/memory/to-fixed-length-buffer.any.js :: toFixedLengthBuffer caching behavior
-wasm/jsapi/memory/to-resizable-buffer-shared.any.js :: toResizableBuffer caching behavior
-wasm/jsapi/memory/to-resizable-buffer-shared.any.js :: toResizableBuffer max size
-wasm/jsapi/memory/to-resizable-buffer-shared.any.js :: Resizing a Memory's resizable buffer
-wasm/jsapi/memory/to-resizable-buffer.any.js :: API surface
-wasm/jsapi/memory/to-resizable-buffer.any.js :: toResizableBuffer caching behavior
-wasm/jsapi/memory/to-resizable-buffer.any.js :: toResizableBuffer max size
-wasm/jsapi/memory/to-resizable-buffer.any.js :: Resizing a Memory's resizable buffer
-wasm/jsapi/memory/to-resizable-buffer.any.js :: Resizable buffers from Memory cannot be detached by JS

@@ -683,7 +683,13 @@ impl Interp {
                     };
                     return Err(self.data_clone_error(msg));
                 }
-                if self.realm.get_property(h, UNTRANSFERABLE).is_some() {
+                // (A `WebAssembly.Memory`'s buffer has a detach key.)
+                if self.realm.get_property(h, UNTRANSFERABLE).is_some()
+                    || self
+                        .realm
+                        .get_property(h, super::wasm::WASM_BUFFER_MEMORY)
+                        .is_some()
+                {
                     return Err(
                         self.data_clone_error("Cannot transfer object of unsupported type.")
                     );
