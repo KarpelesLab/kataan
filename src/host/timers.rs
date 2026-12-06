@@ -423,7 +423,7 @@ mod imp {
     /// Opens an event source on this (the loop's) thread: `handler` runs on
     /// the loop thread for each payload sent through the returned
     /// [`LoopSender`], then once with [`SourceEvent::Closed`]. A ref'd source
-    /// (the default) keeps [`run_event_loop`] running until it closes.
+    /// (the default) keeps `run_event_loop` running until it closes.
     pub fn open_source<F>(handler: F) -> LoopSender
     where
         F: FnMut(&mut Ctx<'_>, SourceEvent) -> Result<(), NanBox> + 'static,
