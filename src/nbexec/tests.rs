@@ -1496,7 +1496,7 @@ fn object_prototype_tostring_call() {
 fn webassembly_instantiate_and_call() {
     // `WebAssembly.instantiate` now returns a Promise (per spec); use the
     // synchronous `new Instance(new Module(...))` path to read exports directly.
-    let setup = "var b=[0,0x61,0x73,0x6d,1,0,0,0, 1,7,1,0x60,2,0x7f,0x7f,1,0x7f, 3,2,1,0, 7,7,1,3,0x61,0x64,0x64,0,0, 0xa,9,1,7,0,0x20,0,0x20,1,0x6a,0xb]; var e=new WebAssembly.Instance(new WebAssembly.Module(b)).exports; ";
+    let setup = "var b=new Uint8Array([0,0x61,0x73,0x6d,1,0,0,0, 1,7,1,0x60,2,0x7f,0x7f,1,0x7f, 3,2,1,0, 7,7,1,3,0x61,0x64,0x64,0,0, 0xa,9,1,7,0,0x20,0,0x20,1,0x6a,0xb]); var e=new WebAssembly.Instance(new WebAssembly.Module(b)).exports; ";
     assert_eq!(run(&alloc::format!("{setup} typeof e.add")), "function");
     assert_eq!(run(&alloc::format!("{setup} e.add(20,22)")), "42");
     assert_eq!(run(&alloc::format!("{setup} e.add(-5,8)")), "3");
@@ -1507,11 +1507,22 @@ fn webassembly_validate_builtin() {
     assert_eq!(run("typeof WebAssembly"), "object");
     assert_eq!(run("typeof WebAssembly.validate"), "function");
     assert_eq!(
-        run("WebAssembly.validate([0,0x61,0x73,0x6d,1,0,0,0])"),
+        run("WebAssembly.validate(new Uint8Array([0,0x61,0x73,0x6d,1,0,0,0]))"),
         "true"
     );
-    assert_eq!(run("WebAssembly.validate([0,0,0,0,1,0,0,0])"), "false");
-    assert_eq!(run("WebAssembly.validate([0,0x61])"), "false");
+    assert_eq!(
+        run("WebAssembly.validate(new Uint8Array([0,0,0,0,1,0,0,0]))"),
+        "false"
+    );
+    assert_eq!(
+        run("WebAssembly.validate(new Uint8Array([0,0x61]))"),
+        "false"
+    );
+    // A BufferSource only (JS API): a plain array is a TypeError.
+    assert_eq!(
+        run("try { WebAssembly.validate([0,0x61,0x73,0x6d,1,0,0,0]); 'no' } catch (e) { e.name }"),
+        "TypeError"
+    );
 }
 
 #[test]
