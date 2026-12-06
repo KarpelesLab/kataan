@@ -14,7 +14,9 @@
 //! under every post-MVP feature its module uses (as recorded by the WAT
 //! encoder), and under `mvp` when it uses none.
 
-use kataan::wasm_rt::{FEATURE_EXTENDED_CONST, FEATURE_SIMD, FEATURE_TAIL_CALL};
+use kataan::wasm_rt::{
+    FEATURE_EXCEPTIONS, FEATURE_EXTENDED_CONST, FEATURE_SIMD, FEATURE_TAIL_CALL,
+};
 use kataan::wasm_spec::{
     F_BULK, F_MULTI_VALUE, F_REF_TYPES, F_SAT, F_SIGN_EXT, Outcome, run_script,
 };
@@ -38,7 +40,7 @@ fn read_ledger() -> BTreeSet<String> {
         .collect()
 }
 
-const PROPOSALS: [(&str, u32); 8] = [
+const PROPOSALS: [(&str, u32); 9] = [
     ("sign-ext", F_SIGN_EXT),
     ("sat-conversion", F_SAT),
     ("multi-value", F_MULTI_VALUE),
@@ -47,6 +49,7 @@ const PROPOSALS: [(&str, u32); 8] = [
     ("extended-const", FEATURE_EXTENDED_CONST),
     ("tail-call", FEATURE_TAIL_CALL),
     ("simd", FEATURE_SIMD),
+    ("exceptions", FEATURE_EXCEPTIONS),
 ];
 
 /// Every `.wast` under `dir`, recursively, as `(path relative to base, path)`.

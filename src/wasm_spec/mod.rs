@@ -5,7 +5,7 @@
 //! interleaved with commands — `register`, `invoke`/`get` actions and the
 //! assertions `assert_return`, `assert_trap`, `assert_exhaustion`,
 //! `assert_invalid`, `assert_malformed`, `assert_unlinkable` and
-//! `assert_uninstantiable`. [`run_script`](crate::wasm_spec::run_script) executes a whole script against one
+//! `assert_uninstantiable` (and `assert_exception`). [`run_script`](crate::wasm_spec::run_script) executes a whole script against one
 //! shared store (with the suite's `spectest` host module registered) and
 //! reports the outcome of every command, so a test gate can track exactly which
 //! assertions pass. Text modules are compiled by a complete WAT encoder
@@ -29,7 +29,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use sexpr::Sx;
 
-pub use wat::{F_BULK, F_MULTI_VALUE, F_REF_TYPES, F_SAT, F_SIGN_EXT, F_SIMD};
+pub use wat::{F_BULK, F_EXCEPTIONS, F_MULTI_VALUE, F_REF_TYPES, F_SAT, F_SIGN_EXT, F_SIMD};
 
 /// A spec-test command over a single instantiated module.
 #[derive(Clone, Debug, PartialEq)]
@@ -535,6 +535,8 @@ impl Runner {
                     .store
                     .invoke(f, &args, &mut host)
                     .map_err(|e| String::from(e.0));
+                // (An uncaught exception is reported by its message.)
+                self.store.take_exception();
                 Ok((r, feats))
             }
             "get" => {
@@ -566,6 +568,7 @@ impl Runner {
             "assert_malformed" => "assert_malformed",
             "assert_unlinkable" => "assert_unlinkable",
             "assert_uninstantiable" => "assert_uninstantiable",
+            "assert_exception" => "assert_exception",
             _ => "unknown",
         };
         let mut out = Outcome {
@@ -652,6 +655,15 @@ impl Runner {
                             Err(m) => check(&m),
                             Ok(v) => Err(format!("returned {v:?}, expected a trap")),
                         }
+                    }
+                }
+                "assert_exception" => {
+                    let (r, f) = self.action(l.get(1).ok_or("missing action")?)?;
+                    out.features = f;
+                    match r {
+                        Err(m) if m == crate::wasm_rt::EXCEPTION => Ok(()),
+                        Err(m) => Err(format!("trapped with {m:?}, expected an exception")),
+                        Ok(v) => Err(format!("returned {v:?}, expected an exception")),
                     }
                 }
                 "assert_invalid" | "assert_malformed" => {

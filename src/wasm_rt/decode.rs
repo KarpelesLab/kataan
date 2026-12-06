@@ -187,6 +187,7 @@ pub(crate) fn val_type(b: u8) -> Result<ValType, WasmRtError> {
         0x7c => ValType::F64,
         0x70 => ValType::FuncRef,
         0x6f => ValType::ExternRef,
+        0x69 => ValType::ExnRef,
         0x7b => ValType::V128,
         _ => return err("malformed value type"),
     })
@@ -196,6 +197,7 @@ pub(crate) fn ref_type(b: u8) -> Result<ValType, WasmRtError> {
     match b {
         0x70 => Ok(ValType::FuncRef),
         0x6f => Ok(ValType::ExternRef),
+        0x69 => Ok(ValType::ExnRef),
         _ => err("malformed reference type"),
     }
 }
@@ -266,13 +268,24 @@ pub(crate) fn const_expr(s: &mut Reader) -> Result<ConstExpr, WasmRtError> {
 /// The ordering rank of a non-custom section id (the data-count section, id
 /// 12, sits between element and code).
 fn section_rank(id: u8) -> Option<u8> {
+    // (The tag section, id 13, sits between memory and global.)
     Some(match id {
-        1..=9 => id,
-        12 => 10,
-        10 => 11,
-        11 => 12,
+        1..=5 => id,
+        13 => 6,
+        6..=9 => id + 1,
+        12 => 11,
+        10 => 12,
+        11 => 13,
         _ => return None,
     })
+}
+
+/// A tag type: the attribute byte (0, exception) and a type index.
+fn tag_type(s: &mut Reader) -> Result<u32, WasmRtError> {
+    if s.byte()? != 0 {
+        return err("malformed tag attribute");
+    }
+    s.u32()
 }
 
 /// Decodes `bytes` into a module plus the raw function bodies.
@@ -365,6 +378,12 @@ pub(crate) fn decode<'a>(
                             m.n_global_imports += 1;
                             ImportDesc::Global(t)
                         }
+                        4 => {
+                            let t = tag_type(&mut s)?;
+                            m.tags.push(t);
+                            m.n_tag_imports += 1;
+                            ImportDesc::Tag(t)
+                        }
                         _ => return err("malformed import kind"),
                     };
                     m.imports.push(Import { module, name, desc });
@@ -409,10 +428,17 @@ pub(crate) fn decode<'a>(
                         1 => ExternKind::Table,
                         2 => ExternKind::Memory,
                         3 => ExternKind::Global,
+                        4 => ExternKind::Tag,
                         _ => return err("malformed export kind"),
                     };
                     let index = s.u32()?;
                     m.exports.push(Export { name, kind, index });
+                }
+            }
+            13 => {
+                let n = s.count()?;
+                for _ in 0..n {
+                    m.tags.push(tag_type(&mut s)?);
                 }
             }
             8 => m.start = Some(s.u32()?),

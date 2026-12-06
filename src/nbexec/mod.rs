@@ -1737,6 +1737,12 @@ const N_WASM_TABLE_GROW: u16 = 201;
 const N_WASM_INSTANCE_EXPORTS: u16 = 1504;
 /// `WebAssembly.Module.customSections(module, name)`.
 const N_WASM_MODULE_CUSTOM_SECTIONS: u16 = 1505;
+/// `new WebAssembly.Tag(type)` / `new WebAssembly.Exception(tag, payload)`.
+const N_WASM_TAG: u16 = 1506;
+const N_WASM_EXCEPTION: u16 = 1507;
+/// `WebAssembly.Exception.prototype.getArg` / `.is`.
+const N_WASM_EXN_GETARG: u16 = 1508;
+const N_WASM_EXN_IS: u16 = 1509;
 /// `WebAssembly.compileStreaming(source)` / `instantiateStreaming(source, imports)`.
 const N_WASM_COMPILE_STREAMING: u16 = 1500;
 const N_WASM_INSTANTIATE_STREAMING: u16 = 1501;
@@ -2490,6 +2496,8 @@ fn is_native_constructor(id: u16) -> bool {
             | N_WASM_GLOBAL
             | N_WASM_MEMORY
             | N_WASM_TABLE
+            | N_WASM_TAG
+            | N_WASM_EXCEPTION
             | N_INTL_NUMBER_FORMAT
             | N_INTL_DATETIME_FORMAT
             | N_INTL_COLLATOR
@@ -4708,6 +4716,8 @@ impl Interp {
                 ("Global", N_WASM_GLOBAL),
                 ("Memory", N_WASM_MEMORY),
                 ("Table", N_WASM_TABLE),
+                ("Tag", N_WASM_TAG),
+                ("Exception", N_WASM_EXCEPTION),
                 ("CompileError", N_WASM_COMPILE_ERROR),
                 ("LinkError", N_WASM_LINK_ERROR),
                 ("RuntimeError", N_WASM_RUNTIME_ERROR),

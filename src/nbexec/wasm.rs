@@ -57,16 +57,23 @@ const WASM_MEM_ADDR: &str = "\u{0}maddr";
 const WASM_STREAM_MODE: &str = "\u{0}wsmode";
 const WASM_STREAM_IMPORTS: &str = "\u{0}wsimports";
 
-/// The JS API's refusal to marshal a `v128`.
-const V128_JS: &str = "a v128 value cannot be passed between JavaScript and WebAssembly";
+/// The JS API's refusal to marshal a `v128` (or an `exnref`).
+const V128_JS: &str = "a v128 or exnref value cannot be passed between JavaScript and WebAssembly";
 
-/// Whether a function type mentions `v128` (such a function is not callable
-/// across the JS boundary).
+/// Hidden slot of a `WebAssembly.Tag`: its store address.
+const WASM_TAG_ADDR: &str = "\u{0}tagaddr";
+/// Hidden slot of a `WebAssembly.Exception`: its store address.
+const WASM_EXN_ADDR: &str = "\u{0}exnaddr";
+
+/// Whether a value type never crosses the JS boundary (`v128`, `exnref`).
+fn js_opaque(t: ValType) -> bool {
+    matches!(t, ValType::V128 | ValType::ExnRef)
+}
+
+/// Whether a function type mentions a type that cannot cross the JS
+/// boundary (such a function is not callable from or into JS).
 fn has_v128(ty: &FuncType) -> bool {
-    ty.params
-        .iter()
-        .chain(&ty.results)
-        .any(|t| *t == ValType::V128)
+    ty.params.iter().chain(&ty.results).any(|t| js_opaque(*t))
 }
 
 /// The interpreter's WebAssembly world.
@@ -81,6 +88,13 @@ pub(crate) struct WasmState {
     table_objs: BTreeMap<u32, Handle>,
     /// The `WebAssembly.Global` object of each JS-visible global, by address.
     global_objs: BTreeMap<u32, Handle>,
+    /// The `WebAssembly.Tag` of each JS-visible tag, by address.
+    tag_objs: BTreeMap<u32, Handle>,
+    /// The `WebAssembly.Exception` of each JS-visible exception, by address.
+    exn_objs: BTreeMap<u32, Handle>,
+    /// `WebAssembly.JSTag`'s address: the tag of a JS value thrown through
+    /// wasm (its one `externref` parameter is the value).
+    js_tag: u32,
     /// The Exported Function of each JS-visible function, by address.
     func_objs: BTreeMap<u32, Handle>,
     /// The JS callable (and wasm type) behind each host function, by host id
@@ -107,11 +121,21 @@ pub(crate) struct WasmState {
 
 impl WasmState {
     pub(crate) fn new(limits: crate::limits::WasmLimits) -> Self {
+        let mut store = Store::new(limits);
+        let js_tag = store
+            .alloc_tag(FuncType {
+                params: alloc::vec![ValType::ExternRef],
+                results: Vec::new(),
+            })
+            .unwrap_or(0);
         WasmState {
-            store: Store::new(limits),
+            store,
             mem_objs: BTreeMap::new(),
             table_objs: BTreeMap::new(),
             global_objs: BTreeMap::new(),
+            tag_objs: BTreeMap::new(),
+            exn_objs: BTreeMap::new(),
+            js_tag,
             func_objs: BTreeMap::new(),
             host_fns: Vec::new(),
             host_free: Vec::new(),
@@ -139,6 +163,8 @@ impl WasmState {
         out.extend(self.table_objs.values().copied());
         out.extend(self.global_objs.values().copied());
         out.extend(self.func_objs.values().copied());
+        out.extend(self.tag_objs.values().copied());
+        out.extend(self.exn_objs.values().copied());
         for v in self
             .host_fns
             .iter()
@@ -226,6 +252,7 @@ impl<'a> WasmGc<'a> {
                         Extern::Table(a) => (&w.table_objs, a),
                         Extern::Memory(a) => (&w.mem_objs, a),
                         Extern::Global(a) => (&w.global_objs, a),
+                        Extern::Tag(a) => (&w.tag_objs, a),
                     };
                     if let Some(h) = map.get(&a) {
                         extra.push(*h);
@@ -234,6 +261,12 @@ impl<'a> WasmGc<'a> {
                 }
                 Reached::HostFunc(id) => w.host_fns.get(id as usize).map(|f| f.0),
                 Reached::ExternRef(t) => w.externs.get(t as usize).copied(),
+                Reached::Exn(a) => {
+                    if let Some(h) = w.exn_objs.get(&a) {
+                        extra.push(*h);
+                    }
+                    return;
+                }
             };
             if let Some(raw) = v.and_then(NanBox::as_handle) {
                 extra.push(Handle::from_raw(raw));
@@ -244,13 +277,23 @@ impl<'a> WasmGc<'a> {
             (&w.table_objs, Extern::Table),
             (&w.mem_objs, Extern::Memory),
             (&w.global_objs, Extern::Global),
+            (&w.tag_objs, Extern::Tag),
         ];
+        // `WebAssembly.JSTag` is never collected.
+        if !reach.contains(Extern::Tag(w.js_tag)) {
+            w.store.reach_from(reach, Extern::Tag(w.js_tag), &mut found);
+        }
         for (map, kind) in maps {
             for (a, h) in map {
                 let e = kind(*a);
                 if live.contains(h) && !reach.contains(e) {
                     w.store.reach_from(reach, e, &mut found);
                 }
+            }
+        }
+        for (a, h) in &w.exn_objs {
+            if live.contains(h) && !reach.contains_exn(*a) {
+                w.store.reach_from_exn(reach, *a, &mut found);
             }
         }
     }
@@ -277,6 +320,8 @@ impl<'a> WasmGc<'a> {
             &mut w.table_objs,
             &mut w.mem_objs,
             &mut w.global_objs,
+            &mut w.tag_objs,
+            &mut w.exn_objs,
         ] {
             map.retain(|_, h| live.contains(h));
         }
@@ -463,7 +508,7 @@ impl Interp {
                 Val::F64(self.realm.to_number(n))
             }
             ValType::I64 => Val::I64(self.wasm_to_bigint64(v)?),
-            ValType::V128 => return Err(self.wasm_type_error(V128_JS)),
+            ValType::V128 | ValType::ExnRef => return Err(self.wasm_type_error(V128_JS)),
             ValType::ExternRef => {
                 if v.is_null() {
                     Val::ExternRef(None)
@@ -569,10 +614,19 @@ impl Interp {
                 core::mem::swap(store, &mut me.wasm.store);
                 let r = me.wasm_call_import(id, wargs);
                 core::mem::swap(store, &mut me.wasm.store);
-                r.map_err(|e| {
-                    thrown = Some(e);
-                    WasmRtError("host import threw")
-                })
+                match r {
+                    Ok(v) => Ok(v),
+                    // A JS exception continues as a wasm exception (wasm
+                    // may catch it; uncaught, it comes back out as itself).
+                    Err(ExecError::Throw(v)) => {
+                        let exn = me.wasm_exn_of_js(store, v);
+                        Err(store.raise(exn))
+                    }
+                    Err(e) => {
+                        thrown = Some(e);
+                        Err(WasmRtError("host import threw"))
+                    }
+                }
             };
             f(&mut store, &mut host)
         };
@@ -659,7 +713,7 @@ impl Interp {
         }
         let results = self
             .wasm_run(|store, host| store.invoke_reentrant(addr, &val_args, host))?
-            .map_err(|e| self.wasm_runtime_error(e.0))?;
+            .map_err(|e| self.wasm_trap_to_js(&e))?;
         Ok(match results.len() {
             0 => NanBox::undefined(),
             1 => self.wasm_to_js(results[0]),
@@ -668,6 +722,195 @@ impl Interp {
                 NanBox::handle(self.realm.new_array(vals).to_raw())
             }
         })
+    }
+
+    // ----- exceptions -------------------------------------------------------
+
+    /// The JS error a wasm execution ended with: the uncaught wasm exception
+    /// (see [`wasm_exn_to_js`](Self::wasm_exn_to_js)), or a
+    /// `WebAssembly.RuntimeError` for a trap.
+    fn wasm_trap_to_js(&mut self, e: &WasmRtError) -> ExecError {
+        if e.0 == crate::wasm_rt::EXCEPTION
+            && let Some(exn) = self.wasm.store.take_exception()
+        {
+            return ExecError::Throw(self.wasm_exn_to_js(exn));
+        }
+        self.wasm_runtime_error(e.0)
+    }
+
+    /// A wasm exception as a JS value: a JS value thrown through wasm
+    /// (`WebAssembly.JSTag`) is itself again; any other exception is its
+    /// `WebAssembly.Exception` (one object per exception).
+    fn wasm_exn_to_js(&mut self, exn: u32) -> NanBox {
+        if self.wasm.store.exception_tag(exn) == Some(self.wasm.js_tag)
+            && let Some([Val::ExternRef(t)]) = self.wasm.store.exception_args(exn).as_deref()
+        {
+            return t
+                .and_then(|t| self.wasm.externs.get(t as usize).copied())
+                .unwrap_or(NanBox::null());
+        }
+        NanBox::handle(self.wasm_exn_object(exn).to_raw())
+    }
+
+    /// A JS value thrown into wasm as a wasm exception: a
+    /// `WebAssembly.Exception` is its exception; anything else is wrapped in
+    /// a new `WebAssembly.JSTag` exception (allocated in `store`, the store
+    /// in use).
+    fn wasm_exn_of_js(&mut self, store: &mut Store<Rc<Module>>, v: NanBox) -> u32 {
+        if let Some(a) = v
+            .as_handle()
+            .and_then(|h| self.wasm_obj_addr(Handle::from_raw(h), WASM_EXN_ADDR))
+        {
+            return a;
+        }
+        let token = self.wasm_extern_token(v);
+        store
+            .alloc_exception(self.wasm.js_tag, &[Val::ExternRef(Some(token))])
+            .unwrap_or(0)
+    }
+
+    /// The `WebAssembly.Exception` for exception `exn` (one per address).
+    fn wasm_exn_object(&mut self, exn: u32) -> Handle {
+        if let Some(o) = self.wasm.exn_objs.get(&exn) {
+            return *o;
+        }
+        let proto = self.wasm_interface_proto("Exception");
+        let o = self.realm.new_object_with_proto(proto);
+        self.realm
+            .set_hidden_property(o, WASM_EXN_ADDR, NanBox::number(f64::from(exn)));
+        self.wasm.exn_objs.insert(exn, o);
+        o
+    }
+
+    /// The `WebAssembly.Tag` for tag `addr` (one per address).
+    fn wasm_tag_object(&mut self, addr: u32) -> Handle {
+        if let Some(o) = self.wasm.tag_objs.get(&addr) {
+            return *o;
+        }
+        let proto = self.wasm_interface_proto("Tag");
+        let o = self.realm.new_object_with_proto(proto);
+        self.realm
+            .set_hidden_property(o, WASM_TAG_ADDR, NanBox::number(f64::from(addr)));
+        self.wasm.tag_objs.insert(addr, o);
+        o
+    }
+
+    /// The tag address behind `v` if it is a `WebAssembly.Tag`.
+    fn wasm_tag_of(&self, v: NanBox) -> Option<u32> {
+        self.wasm_obj_addr(Handle::from_raw(v.as_handle()?), WASM_TAG_ADDR)
+    }
+
+    /// `new WebAssembly.Tag({ parameters })`.
+    fn wasm_construct_tag(&mut self, desc: NanBox) -> Result<NanBox, ExecError> {
+        let Some(dh) = desc
+            .as_handle()
+            .map(Handle::from_raw)
+            .filter(|_| self.is_object_value(desc))
+        else {
+            return Err(self.wasm_type_error("WebAssembly.Tag: descriptor must be an object"));
+        };
+        let ps = self.read_member(dh, "parameters")?;
+        let list = self.wasm_sequence(ps, "WebAssembly.Tag: parameters")?;
+        let mut params = Vec::with_capacity(list.len());
+        for v in list {
+            let s = self.coerce_to_string(v)?;
+            let t = match s.as_str() {
+                "v128" => ValType::V128,
+                s => parse_val_type(s)
+                    .ok_or_else(|| self.wasm_type_error("WebAssembly.Tag: invalid value type"))?,
+            };
+            params.push(t);
+        }
+        let addr = self
+            .wasm
+            .store
+            .alloc_tag(FuncType {
+                params,
+                results: Vec::new(),
+            })
+            .map_err(|e| self.wasm_type_error(e.0))?;
+        Ok(NanBox::handle(self.wasm_tag_object(addr).to_raw()))
+    }
+
+    /// The elements of an iterable (a WebIDL `sequence<T>`).
+    fn wasm_sequence(&mut self, v: NanBox, what: &str) -> Result<Vec<NanBox>, ExecError> {
+        if !self.is_object_value(v) {
+            return Err(self.wasm_type_error(&alloc::format!("{what} must be a sequence")));
+        }
+        self.iterate_values(v)
+    }
+
+    /// `new WebAssembly.Exception(tag, payload, options?)`.
+    fn wasm_construct_exception(&mut self, args: &[NanBox]) -> Result<NanBox, ExecError> {
+        self.wasm_marshal(|me| me.wasm_construct_exception_inner(args))
+    }
+
+    fn wasm_construct_exception_inner(&mut self, args: &[NanBox]) -> Result<NanBox, ExecError> {
+        let arg = |i: usize| args.get(i).copied().unwrap_or(NanBox::undefined());
+        let tag = self.wasm_tag_of(arg(0)).ok_or_else(|| {
+            self.wasm_type_error("WebAssembly.Exception: tag must be a WebAssembly.Tag")
+        })?;
+        if tag == self.wasm.js_tag {
+            return Err(self.wasm_type_error("WebAssembly.Exception: cannot use WebAssembly.JSTag"));
+        }
+        let params = self
+            .wasm
+            .store
+            .tag_type(tag)
+            .map(|t| t.params.clone())
+            .unwrap_or_default();
+        let payload = self.wasm_sequence(arg(1), "WebAssembly.Exception: payload")?;
+        if payload.len() != params.len() {
+            return Err(self.wasm_type_error("WebAssembly.Exception: wrong payload length"));
+        }
+        let mut vals = Vec::with_capacity(params.len());
+        for (v, t) in payload.iter().zip(&params) {
+            vals.push(self.js_to_wasm(*v, *t)?);
+        }
+        let trace = match arg(2).as_handle().map(Handle::from_raw) {
+            Some(h) if self.is_object_value(arg(2)) => {
+                let ts = self.read_member(h, "traceStack")?;
+                self.realm.truthy(ts)
+            }
+            _ => false,
+        };
+        let exn = self
+            .wasm
+            .store
+            .alloc_exception(tag, &vals)
+            .map_err(|e| self.wasm_type_error(e.0))?;
+        let o = self.wasm_exn_object(exn);
+        if trace {
+            let s = self.new_str("WebAssembly.Exception\n    at <wasm>");
+            self.realm.set_property(o, "stack", s);
+            self.realm.mark_hidden(o, "stack");
+        }
+        Ok(NanBox::handle(o.to_raw()))
+    }
+
+    /// `Exception.prototype.getArg(tag, index)` / `is(tag)` on exception
+    /// `exn`.
+    fn wasm_exn_method(&mut self, id: u16, exn: u32, args: &[NanBox]) -> Result<NanBox, ExecError> {
+        let arg = |i: usize| args.get(i).copied().unwrap_or(NanBox::undefined());
+        let tag = self.wasm_tag_of(arg(0)).ok_or_else(|| {
+            self.wasm_type_error("WebAssembly.Exception: tag must be a WebAssembly.Tag")
+        })?;
+        let same = self.wasm.store.exception_tag(exn) == Some(tag);
+        if id == N_WASM_EXN_IS {
+            return Ok(NanBox::boolean(same));
+        }
+        if !same {
+            return Err(self.wasm_type_error("WebAssembly.Exception.getArg: tag mismatch"));
+        }
+        let i = self.wasm_index_arg(arg(1), "index")? as usize;
+        let vals = self.wasm.store.exception_args(exn).unwrap_or_default();
+        let Some(v) = vals.get(i).copied() else {
+            return Err(self.wasm_range_error("WebAssembly.Exception.getArg: index out of range"));
+        };
+        if js_opaque(v.val_type()) {
+            return Err(self.wasm_type_error(V128_JS));
+        }
+        Ok(self.wasm_to_js(v))
     }
 
     // ----- memories ---------------------------------------------------------
@@ -789,7 +1032,9 @@ impl Interp {
             Some(h) if self.is_object_value(desc) => Some(h),
             _ if desc.is_undefined() || desc.is_null() => None,
             _ => {
-                return Err(self.wasm_type_error("WebAssembly.Memory: descriptor must be an object"));
+                return Err(
+                    self.wasm_type_error("WebAssembly.Memory: descriptor must be an object")
+                );
             }
         };
         let member = |me: &mut Self, name: &str| -> Result<Option<u32>, ExecError> {
@@ -924,7 +1169,7 @@ impl Interp {
             .and_then(|a| self.wasm.store.global(a))
             .map(|(_, v)| v)
             .ok_or_else(|| self.wasm_type_error("not a WebAssembly.Global"))?;
-        if v.val_type() == ValType::V128 {
+        if js_opaque(v.val_type()) {
             return Err(self.wasm_type_error(V128_JS));
         }
         Ok(self.wasm_to_js(v))
@@ -1046,6 +1291,7 @@ impl Interp {
             N_WASM_TABLE_GET => {
                 let i = self.wasm_index_arg(arg0, "index")?;
                 match self.wasm.store.table_get(addr, i) {
+                    Some(v) if js_opaque(v.val_type()) => Err(self.wasm_type_error(V128_JS)),
                     Some(v) => Ok(self.wasm_to_js(v)),
                     None => {
                         Err(self.wasm_range_error("WebAssembly.Table.get: index out of bounds"))
@@ -1201,7 +1447,7 @@ impl Interp {
                         ValType::I64 => is_big,
                         ValType::I32 | ValType::F32 | ValType::F64 => v.as_number().is_some(),
                         ValType::FuncRef | ValType::ExternRef => true,
-                        ValType::V128 => false,
+                        ValType::V128 | ValType::ExnRef => false,
                     };
                     if !ok {
                         return Err(self
@@ -1235,8 +1481,15 @@ impl Interp {
                     .ok_or_else(|| self.wasm_link_error(&what("a WebAssembly.Table")))?;
                 Extern::Table(a)
             }
+            ImportDesc::Tag(_) => {
+                let a = vh
+                    .and_then(|h| self.wasm_obj_addr(h, WASM_TAG_ADDR))
+                    .ok_or_else(|| self.wasm_link_error(&what("a WebAssembly.Tag")))?;
+                Extern::Tag(a)
+            }
         })
     }
+
     /// Decodes and validates `source` (a `BufferSource`) into a module, or
     /// throws (`TypeError` for a non-buffer, `CompileError` for bad bytes).
     fn wasm_compile(&mut self, source: NanBox) -> Result<Rc<Module>, ExecError> {
@@ -1329,7 +1582,7 @@ impl Interp {
             Ok(Ok(i)) => i,
             Ok(Err(InstantiateError::Link(e))) => return Err(self.wasm_link_error(e.0)),
             Ok(Err(InstantiateError::Trap(e))) | Err(e) => {
-                return Err(self.wasm_runtime_error(e.0));
+                return Err(self.wasm_trap_to_js(&e));
             }
         };
         let exports = self.realm.new_object_with_proto(None);
@@ -1342,6 +1595,7 @@ impl Interp {
                 Extern::Global(a) => self.wasm_global_object(a),
                 Extern::Memory(a) => self.wasm_memory_object(a),
                 Extern::Table(a) => self.wasm_table_object(a),
+                Extern::Tag(a) => self.wasm_tag_object(a),
             };
             self.realm
                 .set_property(exports, &ex.name, NanBox::handle(h.to_raw()));
@@ -1427,8 +1681,14 @@ impl Interp {
         // (name, [(accessor, getter id, setter id)], [(method, id, length)])
         type Accessor = (&'static str, u16, Option<u16>);
         type Method = (&'static str, u16, u32);
-        let ifaces: [(&str, &[Accessor], &[Method]); 5] = [
+        let ifaces: [(&str, &[Accessor], &[Method]); 7] = [
             ("Module", &[], &[]),
+            ("Tag", &[], &[]),
+            (
+                "Exception",
+                &[],
+                &[("getArg", N_WASM_EXN_GETARG, 2), ("is", N_WASM_EXN_IS, 1)],
+            ),
             (
                 "Instance",
                 &[("exports", N_WASM_INSTANCE_EXPORTS, None)],
@@ -1489,6 +1749,18 @@ impl Interp {
             self.realm.mark_hidden(ctor, "prototype");
             self.realm.set_readonly_property(ctor, "prototype");
             self.realm.set_non_configurable_property(ctor, "prototype");
+            if name == "Tag" {
+                // `WebAssembly.JSTag`: the tag of JS values thrown through wasm.
+                let jt = self.wasm_tag_object(self.wasm.js_tag);
+                self.realm.set_object_proto(jt, Some(proto));
+                self.realm
+                    .set_property(ns, "JSTag", NanBox::handle(jt.to_raw()));
+                self.realm.mark_hidden(ns, "JSTag");
+                self.realm.set_readonly_property(ns, "JSTag");
+            }
+            if name == "Exception" {
+                self.install_fn_name_length(ctor, "Exception", 2);
+            }
             if name == "Module" {
                 for (s, id, len) in [
                     ("exports", N_WASM_MODULE_EXPORTS, 1),
@@ -1518,6 +1790,8 @@ impl Interp {
             N_WASM_INSTANCE => "Instance",
             N_WASM_MEMORY => "Memory",
             N_WASM_TABLE => "Table",
+            N_WASM_TAG => "Tag",
+            N_WASM_EXCEPTION => "Exception",
             _ => "Global",
         };
         let default = self.wasm_interface_proto(name);
@@ -1539,6 +1813,8 @@ impl Interp {
                 ));
             }
             N_WASM_MEMORY => self.wasm_construct_memory(arg(0))?,
+            N_WASM_TAG => self.wasm_construct_tag(arg(0))?,
+            N_WASM_EXCEPTION => self.wasm_construct_exception(args)?,
             N_WASM_TABLE => self.wasm_construct_table(args)?,
             _ => self.wasm_construct_global(args)?,
         };
@@ -1564,6 +1840,7 @@ impl Interp {
             N_WASM_GLOBAL_GET | N_WASM_GLOBAL_SET => (WASM_GLOBAL_ADDR, "Global"),
             N_WASM_MEM_BUFFER_GET | N_WASM_MEM_GROW => (WASM_MEM_ADDR, "Memory"),
             N_WASM_INSTANCE_EXPORTS => (WASM_INSTANCE_EXPORTS, "Instance"),
+            N_WASM_EXN_GETARG | N_WASM_EXN_IS => (WASM_EXN_ADDR, "Exception"),
             _ => (WASM_TABLE_ADDR, "Table"),
         };
         let Some(h) = this
@@ -1591,6 +1868,10 @@ impl Interp {
                 .get_property(h, WASM_MEM_BUFFER)
                 .unwrap_or(NanBox::undefined())),
             N_WASM_MEM_GROW => self.wasm_mem_grow(h, arg0),
+            N_WASM_EXN_GETARG | N_WASM_EXN_IS => {
+                let exn = self.wasm_obj_addr(h, WASM_EXN_ADDR).unwrap_or(0);
+                self.wasm_exn_method(id, exn, args)
+            }
             N_WASM_INSTANCE_EXPORTS => Ok(self
                 .realm
                 .get_property(h, WASM_INSTANCE_EXPORTS)
@@ -1614,7 +1895,8 @@ impl Interp {
             0 => "function",
             1 => "table",
             2 => "memory",
-            _ => "global",
+            3 => "global",
+            _ => "tag",
         };
         let mut out = Vec::new();
         match id {

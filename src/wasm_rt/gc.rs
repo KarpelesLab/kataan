@@ -15,7 +15,8 @@
 //!   globals, element and data segments (imported ones included);
 //! * a wasm function holds its defining instance;
 //! * a `funcref` held by a table, a global or an element segment holds that
-//!   function.
+//!   function, an `exnref` its exception;
+//! * an exception holds its tag and the references in its payload.
 //!
 //! Marking is incremental ([`Reach`] keeps a work list), so a host whose own
 //! liveness depends on the store's — a garbage collector tracing JS wrappers
@@ -66,6 +67,8 @@ pub(crate) struct StoreSlots {
     pub(crate) globals: Slots,
     pub(crate) elems: Slots,
     pub(crate) datas: Slots,
+    pub(crate) tags: Slots,
+    pub(crate) exns: Slots,
 }
 
 /// Puts `x` in a free slot of `v` (or a new one at the end); returns its index.
@@ -90,8 +93,11 @@ pub enum Reached {
     Entity(Extern),
     /// A host function, by its host id.
     HostFunc(u32),
-    /// An `externref` token held by a table, global or element segment.
+    /// An `externref` token held by a table, global, element segment or
+    /// exception payload.
     ExternRef(u64),
+    /// An exception (whatever host object wraps it is alive too).
+    Exn(u32),
 }
 
 /// Kinds of a work-list item.
@@ -104,6 +110,8 @@ enum Item {
     Global(u32),
     Elem(u32),
     Data(u32),
+    Tag(u32),
+    Exn(u32),
 }
 
 /// An in-progress (incremental) reachability marking of a store; see
@@ -117,6 +125,8 @@ pub struct Reach {
     globals: Vec<bool>,
     elems: Vec<bool>,
     datas: Vec<bool>,
+    tags: Vec<bool>,
+    exns: Vec<bool>,
     work: Vec<Item>,
 }
 
@@ -141,8 +151,15 @@ impl Reach {
             Extern::Table(i) => (&self.tables, i),
             Extern::Memory(i) => (&self.mems, i),
             Extern::Global(i) => (&self.globals, i),
+            Extern::Tag(i) => (&self.tags, i),
         };
         v.get(i as usize).copied().unwrap_or(false)
+    }
+
+    /// Whether exception `exn` has been marked.
+    #[must_use]
+    pub fn contains_exn(&self, exn: u32) -> bool {
+        self.exns.get(exn as usize).copied().unwrap_or(false)
     }
 }
 
@@ -159,6 +176,10 @@ pub struct StoreStats {
     pub memories: usize,
     /// Live globals.
     pub globals: usize,
+    /// Live tags.
+    pub tags: usize,
+    /// Live exceptions.
+    pub exceptions: usize,
     /// Bytes of linear memory the store itself holds (memories a host holds
     /// — see [`Store::set_memory_external`] — are not counted).
     pub memory_bytes: usize,
@@ -178,6 +199,8 @@ impl<M: Deref<Target = Module>> Store<M> {
             globals: alloc::vec![false; self.globals.len()],
             elems: alloc::vec![false; self.elems.len()],
             datas: alloc::vec![false; self.datas.len()],
+            tags: alloc::vec![false; self.tags.len()],
+            exns: alloc::vec![false; self.exns.len()],
             work: Vec::new(),
         }
     }
@@ -191,8 +214,17 @@ impl<M: Deref<Target = Module>> Store<M> {
             Extern::Table(a) => Item::Table(a),
             Extern::Memory(a) => Item::Mem(a),
             Extern::Global(a) => Item::Global(a),
+            Extern::Tag(a) => Item::Tag(a),
         };
         self.mark_item(r, item, found);
+        while let Some(it) = r.work.pop() {
+            self.scan(r, it, found);
+        }
+    }
+
+    /// [`reach_from`](Self::reach_from) an exception.
+    pub fn reach_from_exn(&self, r: &mut Reach, exn: u32, found: &mut dyn FnMut(Reached)) {
+        self.mark_item(r, Item::Exn(exn), found);
         while let Some(it) = r.work.pop() {
             self.scan(r, it, found);
         }
@@ -208,6 +240,8 @@ impl<M: Deref<Target = Module>> Store<M> {
             Item::Global(a) => set(&mut r.globals, a),
             Item::Elem(a) => set(&mut r.elems, a),
             Item::Data(a) => set(&mut r.datas, a),
+            Item::Tag(a) => set(&mut r.tags, a),
+            Item::Exn(a) => set(&mut r.exns, a),
         };
         if !new {
             return;
@@ -217,6 +251,8 @@ impl<M: Deref<Target = Module>> Store<M> {
             Item::Table(a) => found(Reached::Entity(Extern::Table(a))),
             Item::Mem(a) => found(Reached::Entity(Extern::Memory(a))),
             Item::Global(a) => found(Reached::Entity(Extern::Global(a))),
+            Item::Tag(a) => found(Reached::Entity(Extern::Tag(a))),
+            Item::Exn(a) => found(Reached::Exn(a)),
             _ => {}
         }
         r.work.push(it);
@@ -230,6 +266,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                 match ty {
                     ValType::FuncRef => self.mark_item(r, Item::Func(s as u32), found),
                     ValType::ExternRef => found(Reached::ExternRef(s)),
+                    ValType::ExnRef => self.mark_item(r, Item::Exn(s as u32), found),
                     _ => {}
                 }
             }
@@ -246,7 +283,11 @@ impl<M: Deref<Target = Module>> Store<M> {
                     globals,
                     elems,
                     datas,
+                    tags,
                 } = d;
+                for &x in tags {
+                    self.mark_item(r, Item::Tag(x), found);
+                }
                 for &x in funcs {
                     self.mark_item(r, Item::Func(x), found);
                 }
@@ -286,7 +327,22 @@ impl<M: Deref<Target = Module>> Store<M> {
                     refs(r, e.ty, &e.items, found);
                 }
             }
-            Item::Mem(_) | Item::Data(_) => {}
+            Item::Exn(a) => {
+                let Some(e) = self.exns.get(a as usize) else {
+                    return;
+                };
+                self.mark_item(r, Item::Tag(e.tag), found);
+                if let Some(t) = self.tags.get(e.tag as usize) {
+                    let mut at = 0;
+                    for ty in &t.ty.params {
+                        if let Some(s) = e.payload.get(at) {
+                            refs(r, *ty, core::slice::from_ref(s), found);
+                        }
+                        at += ty.width();
+                    }
+                }
+            }
+            Item::Mem(_) | Item::Data(_) | Item::Tag(_) => {}
         }
     }
 
@@ -364,6 +420,20 @@ impl<M: Deref<Target = Module>> Store<M> {
                 n += 1;
             }
         }
+        for i in 0..self.tags.len() {
+            if dead(&r.tags, &self.slots.tags, i) {
+                self.tags[i].ty = super::FuncType::default();
+                self.slots.tags.release(i);
+                n += 1;
+            }
+        }
+        for i in 0..self.exns.len() {
+            if dead(&r.exns, &self.slots.exns, i) {
+                self.exns[i].payload = Vec::new();
+                self.slots.exns.release(i);
+                n += 1;
+            }
+        }
         n
     }
 
@@ -394,6 +464,8 @@ impl<M: Deref<Target = Module>> Store<M> {
             tables: s.tables.live(),
             memories: s.mems.live(),
             globals: s.globals.live(),
+            tags: s.tags.live(),
+            exceptions: s.exns.live(),
             memory_bytes: self.mems.iter().map(|m| m.data.len()).sum(),
             slots: self.instances.len()
                 + self.funcs.len()
@@ -401,7 +473,9 @@ impl<M: Deref<Target = Module>> Store<M> {
                 + self.mems.len()
                 + self.globals.len()
                 + self.elems.len()
-                + self.datas.len(),
+                + self.datas.len()
+                + self.tags.len()
+                + self.exns.len(),
         }
     }
 

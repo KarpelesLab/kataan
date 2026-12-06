@@ -7,7 +7,9 @@
 //!   UTF-8 names, reserved bytes) producing a [`Module`](crate::wasm_rt::Module);
 //! * `validate` — the full WebAssembly 2.0 type checker (MVP + sign-extension,
 //!   non-trapping float-to-int, multi-value, bulk memory, reference types and
-//!   fixed-width SIMD),
+//!   fixed-width SIMD) plus tail calls, extended-const and exception handling
+//!   (tags, `throw`/`throw_ref`/`try_table`, and the legacy `try`/`catch`/
+//!   `delegate`/`rethrow`, lowered to per-function handler regions),
 //!   which at the same time lowers each function body into a compact internal
 //!   instruction array with resolved branch targets;
 //! * `exec` — a [`Store`](crate::wasm_rt::Store) holding every function, table, memory, global and
@@ -36,7 +38,7 @@ mod validate;
 
 pub use compat::{HostFunc, Instance, InstanceState};
 pub use exec::{
-    Extern, HOST_MEMORY_FAULT, HostMemories, InstantiateError, MemHost, Store, StoreHost,
+    EXCEPTION, Extern, HOST_MEMORY_FAULT, HostMemories, InstantiateError, MemHost, Store, StoreHost,
 };
 pub use gc::{Reach, Reached, StoreStats};
 
@@ -70,6 +72,9 @@ pub const FEATURE_EXTENDED_CONST: u32 = 32;
 pub const FEATURE_TAIL_CALL: u32 = 64;
 /// Feature bit: fixed-width SIMD (`v128`).
 pub const FEATURE_SIMD: u32 = 128;
+/// Feature bit: exception handling (tags, `throw`, `throw_ref`, `try_table`,
+/// and the legacy `try`/`catch`/`catch_all`/`delegate`/`rethrow`).
+pub const FEATURE_EXCEPTIONS: u32 = 256;
 
 /// The bit pattern of a null reference in the engine's untyped value slots.
 pub(crate) const NULL_REF: u64 = u64::MAX;
@@ -93,6 +98,9 @@ pub enum Val {
     /// An `externref`: `Some(host_id)` (an opaque token the host maps to a JS
     /// value) or `None` for `ref.null extern`.
     ExternRef(Option<u64>),
+    /// An `exnref`: `Some(exception address)` in the store, or `None` for
+    /// `ref.null exn`.
+    ExnRef(Option<u32>),
     /// A 128-bit vector (lane 0 in the least significant bits).
     V128(u128),
 }
@@ -108,6 +116,7 @@ impl Val {
             Val::F64(_) => ValType::F64,
             Val::FuncRef(_) => ValType::FuncRef,
             Val::ExternRef(_) => ValType::ExternRef,
+            Val::ExnRef(_) => ValType::ExnRef,
             Val::V128(_) => ValType::V128,
         }
     }
@@ -115,7 +124,7 @@ impl Val {
     /// Whether this value is a reference type (`funcref`/`externref`).
     #[must_use]
     pub fn is_ref(self) -> bool {
-        matches!(self, Val::FuncRef(_) | Val::ExternRef(_))
+        matches!(self, Val::FuncRef(_) | Val::ExternRef(_) | Val::ExnRef(_))
     }
 
     /// The zero / null value of type `t` (a fresh local, a new table slot).
@@ -128,6 +137,7 @@ impl Val {
             ValType::F64 => Val::F64(0.0),
             ValType::FuncRef => Val::FuncRef(None),
             ValType::ExternRef => Val::ExternRef(None),
+            ValType::ExnRef => Val::ExnRef(None),
             ValType::V128 => Val::V128(0),
         }
     }
@@ -182,6 +192,7 @@ impl Val {
             Val::F64(v) => v.to_bits(),
             Val::FuncRef(f) => f.map_or(NULL_REF, u64::from),
             Val::ExternRef(e) => e.unwrap_or(NULL_REF),
+            Val::ExnRef(e) => e.map_or(NULL_REF, u64::from),
             Val::V128(v) => v as u64,
         }
     }
@@ -195,6 +206,7 @@ impl Val {
             ValType::F64 => Val::F64(f64::from_bits(s)),
             ValType::FuncRef => Val::FuncRef(if s == NULL_REF { None } else { Some(s as u32) }),
             ValType::ExternRef => Val::ExternRef(if s == NULL_REF { None } else { Some(s) }),
+            ValType::ExnRef => Val::ExnRef(if s == NULL_REF { None } else { Some(s as u32) }),
             ValType::V128 => Val::V128(u128::from(s)),
         }
     }
@@ -211,7 +223,7 @@ impl Val {
             // Reference values have no numeric image; the JS boundary marshals
             // them via the host-id side table, so a bare `to_nanbox` maps every
             // reference (null or not) to `null` as a safe fallback.
-            Val::FuncRef(_) | Val::ExternRef(_) => crate::nanbox::NanBox::null(),
+            Val::FuncRef(_) | Val::ExternRef(_) | Val::ExnRef(_) => crate::nanbox::NanBox::null(),
             // A `v128` never crosses the JS boundary (the JS API throws).
             Val::V128(_) => crate::nanbox::NanBox::undefined(),
         }
@@ -243,7 +255,9 @@ impl Val {
             ValType::I64 => Val::I64(n as i64),
             ValType::F32 => Val::F32(n as f32),
             ValType::F64 => Val::F64(n),
-            ValType::FuncRef | ValType::ExternRef | ValType::V128 => return None,
+            ValType::FuncRef | ValType::ExternRef | ValType::ExnRef | ValType::V128 => {
+                return None;
+            }
         })
     }
 }
@@ -263,6 +277,8 @@ pub enum ValType {
     FuncRef,
     /// `externref` (an opaque host reference, or null)
     ExternRef,
+    /// `exnref` (a caught exception, or null)
+    ExnRef,
     /// `v128` (a 128-bit SIMD vector)
     V128,
 }
@@ -271,7 +287,10 @@ impl ValType {
     /// Whether this is a reference type (`funcref`/`externref`).
     #[must_use]
     pub fn is_ref(self) -> bool {
-        matches!(self, ValType::FuncRef | ValType::ExternRef)
+        matches!(
+            self,
+            ValType::FuncRef | ValType::ExternRef | ValType::ExnRef
+        )
     }
 
     /// Whether this is a numeric type.
@@ -336,6 +355,8 @@ pub enum ImportDesc {
     Memory(MemType),
     /// A global.
     Global(GlobalType),
+    /// A tag (exception handling) of the given type index.
+    Tag(u32),
 }
 
 /// A module import: `(module name, field name, descriptor)`.
@@ -360,6 +381,8 @@ pub enum ExternKind {
     Memory = 2,
     /// A global.
     Global = 3,
+    /// A tag.
+    Tag = 4,
 }
 
 /// A module export.
@@ -504,6 +527,13 @@ pub(crate) enum Op {
         elem: u32,
     },
     ElemDrop(u32),
+    /// `throw x`: a new exception of tag `x` with the tag's parameters.
+    Throw(u32),
+    /// `throw_ref`: rethrows the popped `exnref` (traps on null).
+    ThrowRef,
+    /// Legacy `rethrow`: rethrows the exception a `catch` body holds in the
+    /// given (frame-relative) slot.
+    Rethrow(u32),
     TableCopy {
         dst: u32,
         src: u32,
@@ -557,6 +587,38 @@ pub(crate) struct Code {
     pub(crate) ops: Vec<Op>,
     /// `br_table` target lists, referenced by [`Op::BrTable`].
     pub(crate) targets: Vec<BrTarget>,
+    /// Exception-handler regions (`try_table` and legacy `try` bodies), in
+    /// the order their bodies start (so an inner region follows its outer
+    /// one).
+    pub(crate) regions: Vec<Region>,
+}
+
+/// The ops of a `try_table` / legacy `try` body and what catches there.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Region {
+    /// The body's op range `start..end`.
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    /// The region searched next when no handler here matches: the enclosing
+    /// region, or a `delegate`'s target; `None` leaves the function.
+    pub(crate) next: Option<u32>,
+    /// The handlers, tried in order.
+    pub(crate) handlers: Vec<Handler>,
+}
+
+/// One `catch` clause.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Handler {
+    /// The tag index caught, or `None` for `catch_all`.
+    pub(crate) tag: Option<u32>,
+    /// Where control goes: the stack is cut to `target.height`, then the
+    /// handler's values are pushed and execution continues at `target.pc`.
+    pub(crate) target: BrTarget,
+    /// What is pushed: a legacy `catch` pushes the exception (its hidden
+    /// slot, for `rethrow`) then the payload; a `try_table` clause pushes the
+    /// payload, then the exception if it is a `_ref` clause.
+    pub(crate) legacy: bool,
+    pub(crate) push_ref: bool,
 }
 
 /// A decoded and validated WebAssembly module, ready to instantiate.
@@ -576,6 +638,9 @@ pub struct Module {
     /// Every global's type (imports first).
     pub(crate) globals: Vec<GlobalType>,
     pub(crate) n_global_imports: usize,
+    /// The type index of every tag (imports first).
+    pub(crate) tags: Vec<u32>,
+    pub(crate) n_tag_imports: usize,
     /// Initializers of the module-defined globals.
     pub(crate) global_inits: Vec<ConstExpr>,
     pub(crate) exports: Vec<Export>,
@@ -749,6 +814,7 @@ impl Module {
                     ImportDesc::Table(_) => 1,
                     ImportDesc::Memory(_) => 2,
                     ImportDesc::Global(_) => 3,
+                    ImportDesc::Tag(_) => 4,
                 };
                 (i.module.as_str(), i.name.as_str(), k)
             })

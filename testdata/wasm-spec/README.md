@@ -17,7 +17,13 @@ copied from each proposal's repository (same layout, same license):
   `a6003d06aefef41e20a3e36fe2e500062555c895`);
 - `proposals/extended-const/` — `global.wast`, `data.wast`, `elem.wast` from
   <https://github.com/WebAssembly/extended-const> `test/core/` (commit
-  `8d4f6aa2b00a8e7c0174410028625c6a176db8a1`).
+  `8d4f6aa2b00a8e7c0174410028625c6a176db8a1`);
+- `proposals/exception-handling/` — `tag.wast`, `throw.wast`, `throw_ref.wast`,
+  `try_table.wast` from <https://github.com/WebAssembly/exception-handling>
+  `test/core/`, and in `proposals/exception-handling/legacy/` the legacy
+  instruction set's `throw.wast`, `rethrow.wast`, `try_catch.wast`,
+  `try_delegate.wast` from that repository's `test/legacy/exceptions/core/`
+  (commit `af287a73d8f3bf7ea216c10592f9e350b947c4f2`).
 
 The files are unmodified. They are licensed under the Apache License 2.0 (the
 license of the spec and proposal repositories' `test/` trees); see `LICENSE` in this

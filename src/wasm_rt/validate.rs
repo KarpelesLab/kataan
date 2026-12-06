@@ -10,9 +10,9 @@
 use super::decode::{MAX_PAGES, RawBody, Reader, ref_type, val_type};
 use super::{
     BrTarget, Code, ConstExpr, ConstOp, DataMode, ElemMode, ExternKind, FEATURE_BULK,
-    FEATURE_EXTENDED_CONST, FEATURE_MULTI_VALUE, FEATURE_REF_TYPES, FEATURE_SAT, FEATURE_SIGN_EXT,
-    FEATURE_SIMD, FEATURE_TAIL_CALL, FuncType, ImportDesc, MemArg, Module, Op, Val, ValType,
-    WasmRtError, simd,
+    FEATURE_EXCEPTIONS, FEATURE_EXTENDED_CONST, FEATURE_MULTI_VALUE, FEATURE_REF_TYPES,
+    FEATURE_SAT, FEATURE_SIGN_EXT, FEATURE_SIMD, FEATURE_TAIL_CALL, FuncType, Handler, ImportDesc,
+    MemArg, Module, Op, Region, Val, ValType, WasmRtError, simd,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -145,6 +145,7 @@ pub(crate) fn validate_module(m: &mut Module, bodies: &[RawBody]) -> Result<(), 
             ExternKind::Table => (ex.index as usize) < m.tables.len(),
             ExternKind::Memory => (ex.index as usize) < m.mems.len(),
             ExternKind::Global => (ex.index as usize) < m.globals.len(),
+            ExternKind::Tag => (ex.index as usize) < m.tags.len(),
         };
         if !ok {
             return err(match ex.kind {
@@ -152,6 +153,7 @@ pub(crate) fn validate_module(m: &mut Module, bodies: &[RawBody]) -> Result<(), 
                 ExternKind::Table => "unknown table",
                 ExternKind::Memory => "unknown memory",
                 ExternKind::Global => "unknown global",
+                ExternKind::Tag => "unknown tag",
             });
         }
         if m.exports[..i].iter().any(|e| e.name == ex.name) {
@@ -159,7 +161,17 @@ pub(crate) fn validate_module(m: &mut Module, bodies: &[RawBody]) -> Result<(), 
         }
     }
 
+    // Tags: a function type with no results.
+    for &t in &m.tags {
+        let ft = m.types.get(t as usize).ok_or(WasmRtError("unknown type"))?;
+        if !ft.results.is_empty() {
+            return err("non-empty tag result type");
+        }
+    }
     let mut feats = if extended { FEATURE_EXTENDED_CONST } else { 0 };
+    if !m.tags.is_empty() {
+        feats |= FEATURE_EXCEPTIONS;
+    }
     if m.types.iter().any(|t| t.results.len() > 1) {
         feats |= FEATURE_MULTI_VALUE;
     }
@@ -261,6 +273,13 @@ enum Kind {
     Loop,
     If,
     Else,
+    /// A legacy `try` body (before any `catch`).
+    Try,
+    /// A legacy `catch` body (more clauses may follow).
+    Catch,
+    /// A legacy `catch_all` body (the last clause).
+    CatchAll,
+    TryTable,
 }
 
 /// A forward reference to patch with a label's end pc.
@@ -268,6 +287,8 @@ enum Kind {
 enum Fixup {
     Op(usize),
     Target(usize),
+    /// A `try_table` clause: `(region, handler)`.
+    Handler(usize, usize),
 }
 
 struct Ctrl {
@@ -284,6 +305,11 @@ struct Ctrl {
     /// The `IfFalse` op of an `if`, patched at `else`/`end`.
     if_op: Option<usize>,
     fixups: Vec<Fixup>,
+    /// A `try`/`try_table`: its exception region.
+    region: Option<usize>,
+    /// How many exception regions cover code directly inside this block (a
+    /// `delegate` to this label hands over to the innermost of them).
+    active_len: usize,
 }
 
 /// `None` is the spec's `Unknown` (from a polymorphic stack).
@@ -306,6 +332,10 @@ struct Checker<'m> {
     ops: Vec<Op>,
     targets: Vec<BrTarget>,
     features: u32,
+    /// Exception regions, in body-start order.
+    regions: Vec<Region>,
+    /// The regions whose bodies are open, innermost last.
+    active: Vec<u32>,
 }
 
 impl Checker<'_> {
@@ -364,6 +394,7 @@ impl Checker<'_> {
         let slot_height = self.slots;
         let head = self.ops.len() as u32;
         self.push_many(&start);
+        let active_len = self.active.len();
         self.ctrls.push(Ctrl {
             kind,
             start,
@@ -374,6 +405,8 @@ impl Checker<'_> {
             head,
             if_op: None,
             fixups: Vec::new(),
+            region: None,
+            active_len,
         });
     }
 
@@ -430,7 +463,10 @@ impl Checker<'_> {
         .iter()
         .map(|t| t.width())
         .sum::<usize>() as u32;
-        let height = n_locals + c.slot_height as u32;
+        // (A legacy `catch` body's base holds its exception, below the
+        // label's results.)
+        let hidden = matches!(c.kind, Kind::Catch | Kind::CatchAll);
+        let height = n_locals + (c.slot_height - usize::from(hidden)) as u32;
         let pc = if c.kind == Kind::Loop {
             c.head
         } else {
@@ -520,6 +556,44 @@ impl Checker<'_> {
             .ok_or(WasmRtError("unknown elem segment"))
     }
 
+    /// The type of tag `x`.
+    fn tag_type(&self, x: u32) -> Result<&FuncType, WasmRtError> {
+        self.m
+            .tags
+            .get(x as usize)
+            .and_then(|t| self.m.types.get(*t as usize))
+            .ok_or(WasmRtError("unknown tag"))
+    }
+
+    /// Opens the exception region of a `try`/`try_table` body starting here.
+    fn open_region(&mut self) -> usize {
+        let ri = self.regions.len();
+        self.regions.push(Region {
+            start: self.ops.len() as u32,
+            end: 0,
+            next: self.active.last().copied(),
+            handlers: Vec::new(),
+        });
+        self.active.push(ri as u32);
+        if let Some(f) = self.ctrls.last_mut() {
+            f.region = Some(ri);
+            f.active_len = self.active.len();
+        }
+        self.features |= FEATURE_EXCEPTIONS;
+        ri
+    }
+
+    /// Closes the body of region `ri` here.
+    fn close_region(&mut self, ri: usize) {
+        self.regions[ri].end = self.ops.len() as u32;
+        self.active.pop();
+    }
+
+    /// The `(frame-relative) slot height` under a legacy `catch` body.
+    fn catch_base(&self, f: &Ctrl) -> usize {
+        self.n_local_slots as usize + f.slot_height - usize::from(f.kind != Kind::Try)
+    }
+
     fn need_data(&self, d: u32) -> Result<(), WasmRtError> {
         let n = self
             .m
@@ -560,6 +634,8 @@ fn lower_body(
         ops: Vec::new(),
         targets: Vec::new(),
         features: 0,
+        regions: Vec::new(),
+        active: Vec::new(),
     };
     if c.locals.iter().any(|t| t.is_ref()) {
         c.features |= FEATURE_REF_TYPES;
@@ -577,6 +653,8 @@ fn lower_body(
         head: 0,
         if_op: None,
         fixups: Vec::new(),
+        region: None,
+        active_len: 0,
     });
     let mut r = Reader::new(body.code);
     loop {
@@ -606,6 +684,7 @@ fn lower_body(
             v128s: c.v128s,
             ops: c.ops,
             targets: c.targets,
+            regions: c.regions,
         },
         features,
     ))
@@ -621,6 +700,7 @@ fn patch(c: &mut Checker, fixups: &[Fixup], pc: u32) {
                 _ => {}
             },
             Fixup::Target(i) => c.targets[i].pc = pc,
+            Fixup::Handler(r, h) => c.regions[r].handlers[h].target.pc = pc,
         }
     }
 }
@@ -757,9 +837,30 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
             });
         }
         0x0b => {
-            let f = c.pop_ctrl()?;
+            let mut f = c.pop_ctrl()?;
             if f.kind == Kind::If && f.start != f.end {
                 return err("type mismatch");
+            }
+            match f.kind {
+                Kind::Try | Kind::TryTable => {
+                    if let Some(ri) = f.region {
+                        c.close_region(ri);
+                    }
+                }
+                Kind::Catch | Kind::CatchAll => {
+                    // Move the results down over the exception slot.
+                    c.slots -= 1;
+                    let height = c.catch_base(&f) as u32;
+                    let keep = f.end.iter().map(|t| t.width()).sum::<usize>() as u32;
+                    let at = c.ops.len();
+                    c.emit(Op::Br(BrTarget {
+                        pc: 0,
+                        height,
+                        keep,
+                    }));
+                    f.fixups.push(Fixup::Op(at));
+                }
+                _ => {}
             }
             let end_pc = c.ops.len() as u32;
             if let Some(i) = f.if_op
@@ -774,6 +875,161 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
                 patch(c, &f.fixups, end_pc);
                 c.push_many(&f.end);
             }
+        }
+        0x06 => {
+            let (ins, outs) = c.block_type(r)?;
+            if !ins.is_empty() || outs.len() > 1 {
+                c.features |= FEATURE_MULTI_VALUE;
+            }
+            c.pop_many(&ins)?;
+            c.push_ctrl(Kind::Try, ins, outs);
+            c.open_region();
+        }
+        0x07 | 0x19 => {
+            let kind = c.ctrls.last().map(|f| f.kind);
+            if !matches!(kind, Some(Kind::Try | Kind::Catch)) {
+                return err("catch without try");
+            }
+            let params = if op == 0x07 {
+                let x = r.u32()?;
+                Some((x, c.tag_type(x)?.params.clone()))
+            } else {
+                None
+            };
+            let mut f = c.pop_ctrl()?;
+            let base = c.catch_base(&f);
+            let ri = f.region.ok_or(WasmRtError("catch without try"))?;
+            if f.kind == Kind::Try {
+                // The body falls through to the end.
+                c.close_region(ri);
+                let at = c.ops.len();
+                c.emit(Op::Jump(0));
+                f.fixups.push(Fixup::Op(at));
+            } else {
+                // The previous clause ends: results down over its exception.
+                c.slots -= 1;
+                let keep = f.end.iter().map(|t| t.width()).sum::<usize>() as u32;
+                let at = c.ops.len();
+                c.emit(Op::Br(BrTarget {
+                    pc: 0,
+                    height: base as u32,
+                    keep,
+                }));
+                f.fixups.push(Fixup::Op(at));
+            }
+            c.regions[ri].handlers.push(Handler {
+                tag: params.as_ref().map(|p| p.0),
+                target: BrTarget {
+                    pc: c.ops.len() as u32,
+                    height: base as u32,
+                    keep: 0,
+                },
+                legacy: true,
+                push_ref: false,
+            });
+            // The clause's body: the exception (hidden), then the payload.
+            c.slots += 1;
+            let start = params.map(|p| p.1).unwrap_or_default();
+            let height = c.vals.len();
+            let slot_height = c.slots;
+            let active_len = c.active.len();
+            c.ctrls.push(Ctrl {
+                kind: if op == 0x07 {
+                    Kind::Catch
+                } else {
+                    Kind::CatchAll
+                },
+                start: start.clone(),
+                height,
+                slot_height,
+                unreachable: false,
+                active_len,
+                ..f
+            });
+            c.push_many(&start);
+        }
+        0x18 => {
+            if c.ctrls.last().map(|f| f.kind) != Some(Kind::Try) {
+                return err("delegate without try");
+            }
+            let l = r.u32()?;
+            let f = c.pop_ctrl()?;
+            let ri = f.region.ok_or(WasmRtError("delegate without try"))?;
+            c.close_region(ri);
+            let to = c.label(l)?.active_len;
+            c.regions[ri].next = to.checked_sub(1).map(|i| c.active[i]);
+            let end_pc = c.ops.len() as u32;
+            patch(c, &f.fixups, end_pc);
+            c.push_many(&f.end);
+        }
+        0x09 => {
+            let l = r.u32()?;
+            let lc = c.label(l)?;
+            if !matches!(lc.kind, Kind::Catch | Kind::CatchAll) {
+                return err("invalid rethrow label");
+            }
+            let slot = c.catch_base(lc) as u32;
+            c.emit(Op::Rethrow(slot));
+            c.set_unreachable();
+        }
+        0x08 => {
+            let x = r.u32()?;
+            let params = c.tag_type(x)?.params.clone();
+            c.pop_many(&params)?;
+            c.features |= FEATURE_EXCEPTIONS;
+            c.emit(Op::Throw(x));
+            c.set_unreachable();
+        }
+        0x0a => {
+            c.pop_expect(ValType::ExnRef)?;
+            c.features |= FEATURE_EXCEPTIONS;
+            c.emit(Op::ThrowRef);
+            c.set_unreachable();
+        }
+        0x1f => {
+            let (ins, outs) = c.block_type(r)?;
+            if !ins.is_empty() || outs.len() > 1 {
+                c.features |= FEATURE_MULTI_VALUE;
+            }
+            let n = r.u32()? as usize;
+            if n > r.bytes.len() {
+                return err("unexpected end");
+            }
+            // The clauses' labels are those around the `try_table`.
+            let ri = c.regions.len();
+            let mut handlers = Vec::with_capacity(n);
+            for hi in 0..n {
+                let k = r.byte()?;
+                let (tag, push_ref) = match k {
+                    0 => (Some(r.u32()?), false),
+                    1 => (Some(r.u32()?), true),
+                    2 => (None, false),
+                    3 => (None, true),
+                    _ => return err("malformed catch clause"),
+                };
+                let l = r.u32()?;
+                let mut want = match tag {
+                    Some(x) => c.tag_type(x)?.params.clone(),
+                    None => Vec::new(),
+                };
+                if push_ref {
+                    want.push(ValType::ExnRef);
+                }
+                if Checker::label_types(c.label(l)?) != want.as_slice() {
+                    return err("type mismatch");
+                }
+                let target = c.target(l, Fixup::Handler(ri, hi))?;
+                handlers.push(Handler {
+                    tag,
+                    target,
+                    legacy: false,
+                    push_ref,
+                });
+            }
+            c.pop_many(&ins)?;
+            c.push_ctrl(Kind::TryTable, ins, outs);
+            c.open_region();
+            c.regions[ri].handlers = handlers;
         }
         0x0c => {
             let l = r.u32()?;

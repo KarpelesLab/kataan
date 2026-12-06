@@ -1379,6 +1379,8 @@ impl Interp {
                     | N_WASM_TABLE_SET
                     | N_WASM_TABLE_GROW
                     | N_WASM_INSTANCE_EXPORTS
+                    | N_WASM_EXN_GETARG
+                    | N_WASM_EXN_IS
             ) {
                 return self.wasm_proto_call(id, this_val, args);
             }
@@ -2327,7 +2329,13 @@ impl Interp {
         // `new WebAssembly.{Module,Instance,Memory,Table,Global}(…)`.
         if matches!(
             id,
-            N_WASM_MODULE | N_WASM_INSTANCE | N_WASM_MEMORY | N_WASM_TABLE | N_WASM_GLOBAL
+            N_WASM_MODULE
+                | N_WASM_INSTANCE
+                | N_WASM_MEMORY
+                | N_WASM_TABLE
+                | N_WASM_GLOBAL
+                | N_WASM_TAG
+                | N_WASM_EXCEPTION
         ) {
             return self.wasm_construct(id, callee, native_new_target, args);
         }

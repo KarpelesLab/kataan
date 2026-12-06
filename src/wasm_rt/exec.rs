@@ -63,6 +63,20 @@ pub(crate) struct GlobalInst {
     pub(crate) ty: GlobalType,
 }
 
+/// A tag instance: its type (the payload of exceptions it tags).
+#[derive(Debug, Clone)]
+pub(crate) struct TagInst {
+    pub(crate) ty: FuncType,
+}
+
+/// An exception instance: its tag (an address) and payload slots (a `v128`
+/// takes two).
+#[derive(Debug, Clone)]
+pub(crate) struct ExnInst {
+    pub(crate) tag: u32,
+    pub(crate) payload: Vec<u64>,
+}
+
 /// An element-segment instance (emptied by `elem.drop`).
 #[derive(Debug, Clone)]
 pub(crate) struct ElemInst {
@@ -86,6 +100,12 @@ enum Suspend {
 /// the bytes back and clear the mark before returning (no results).
 pub const HOST_MEMORY_FAULT: usize = usize::MAX;
 
+/// The error message of an execution that ended with an uncaught wasm
+/// exception; the exception itself is the store's
+/// [`take_exception`](Store::take_exception). A host function raises one
+/// by returning [`Store::raise`]'s error.
+pub const EXCEPTION: &str = "uncaught exception";
+
 /// The module of live instance `inst`.
 #[inline]
 fn instance_module<M: Deref<Target = Module>>(
@@ -95,6 +115,73 @@ fn instance_module<M: Deref<Target = Module>>(
     modules[inst]
         .as_deref()
         .ok_or(WasmRtError("no such instance"))
+}
+
+/// The position of the running activation (for [`unwind`]).
+struct Pos {
+    inst: usize,
+    code: usize,
+    pc: usize,
+    fp: usize,
+}
+
+/// Finds the handler of exception `exn` raised at `pos` (the op before
+/// `pos.pc`): the innermost exception region of the function covering it,
+/// then each region it hands over to, then the caller's (popping frames).
+/// On a match the handler's values are pushed and `pos` moves to it
+/// (`true`); `false` when the exception leaves the activation.
+fn unwind<M: Deref<Target = Module>>(
+    modules: &[Option<M>],
+    instances: &[InstData],
+    exns: &[ExnInst],
+    frames: &mut Vec<Frame>,
+    pos: &mut Pos,
+    stack: &mut Vec<u64>,
+    exn: u32,
+) -> Result<bool, WasmRtError> {
+    let e = exns
+        .get(exn as usize)
+        .ok_or(WasmRtError("unknown exception"))?;
+    loop {
+        let code = &instance_module(modules, pos.inst)?.code[pos.code];
+        let loc = pos.pc.saturating_sub(1) as u32;
+        let mut r = code
+            .regions
+            .iter()
+            .rposition(|g| g.start <= loc && loc < g.end);
+        while let Some(ri) = r {
+            let g = &code.regions[ri];
+            for h in &g.handlers {
+                let hit = match h.tag {
+                    None => true,
+                    Some(x) => instances[pos.inst].tags[x as usize] == e.tag,
+                };
+                if !hit {
+                    continue;
+                }
+                stack.truncate(pos.fp + h.target.height as usize);
+                if h.legacy {
+                    stack.push(u64::from(exn));
+                }
+                if h.tag.is_some() {
+                    stack.extend_from_slice(&e.payload);
+                }
+                if h.push_ref {
+                    stack.push(u64::from(exn));
+                }
+                pos.pc = h.target.pc as usize;
+                return Ok(true);
+            }
+            r = g.next.map(|n| n as usize);
+        }
+        let Some(f) = frames.pop() else {
+            return Ok(false);
+        };
+        pos.inst = f.inst as usize;
+        pos.code = f.code as usize;
+        pos.pc = f.pc as usize;
+        pos.fp = f.fp as usize;
+    }
 }
 
 /// Whether the host holds one of the memories of instance `d`.
@@ -121,6 +208,9 @@ struct ExecState {
     pc: u32,
     fp: u32,
     fuel: u64,
+    /// An exception a host function threw at the current position, to be
+    /// raised there when the loop resumes.
+    throwing: Option<u32>,
 }
 
 /// The address maps of one module instance.
@@ -132,6 +222,7 @@ pub(crate) struct InstData {
     pub(crate) globals: Vec<u32>,
     pub(crate) elems: Vec<u32>,
     pub(crate) datas: Vec<u32>,
+    pub(crate) tags: Vec<u32>,
 }
 
 /// Access to the store's linear memories from inside a host function call
@@ -171,6 +262,8 @@ pub enum Extern {
     Memory(u32),
     /// A global address.
     Global(u32),
+    /// A tag address.
+    Tag(u32),
 }
 
 /// Why instantiation failed.
@@ -206,6 +299,11 @@ pub struct Store<M: Deref<Target = Module>> {
     pub(crate) globals: Vec<GlobalInst>,
     pub(crate) elems: Vec<ElemInst>,
     pub(crate) datas: Vec<Vec<u8>>,
+    pub(crate) tags: Vec<TagInst>,
+    pub(crate) exns: Vec<ExnInst>,
+    /// The exception an execution ended with (see [`EXCEPTION`]), until the
+    /// host takes it ([`Store::take_exception`]).
+    pub(crate) exception: Option<u32>,
     pub(crate) limits: crate::limits::WasmLimits,
     /// Which slots of each entity vector are free (see `gc`).
     pub(crate) slots: super::gc::StoreSlots,
@@ -287,6 +385,9 @@ impl<M: Deref<Target = Module>> Store<M> {
             globals: Vec::new(),
             elems: Vec::new(),
             datas: Vec::new(),
+            tags: Vec::new(),
+            exns: Vec::new(),
+            exception: None,
             limits,
             slots: super::gc::StoreSlots::default(),
         }
@@ -341,6 +442,21 @@ impl<M: Deref<Target = Module>> Store<M> {
         }
         for e in self.elems.iter().filter(|e| e.ty == ValType::ExternRef) {
             e.items.iter().filter(|s| live(s)).for_each(|s| f(*s));
+        }
+        // Exception payloads (a freed exception's payload is empty).
+        for e in &self.exns {
+            let Some(t) = self.tags.get(e.tag as usize) else {
+                continue;
+            };
+            let mut at = 0;
+            for ty in &t.ty.params {
+                if *ty == ValType::ExternRef
+                    && let Some(s) = e.payload.get(at).filter(|s| live(s))
+                {
+                    f(*s);
+                }
+                at += ty.width();
+            }
         }
     }
 
@@ -414,6 +530,81 @@ impl<M: Deref<Target = Module>> Store<M> {
             &mut self.slots.globals,
             g,
         ))
+    }
+
+    /// Allocates a tag whose exceptions carry `ty.params` (`ty.results`
+    /// must be empty).
+    ///
+    /// # Errors
+    /// If `ty` has results.
+    pub fn alloc_tag(&mut self, ty: FuncType) -> Result<u32, WasmRtError> {
+        if !ty.results.is_empty() {
+            return trap("non-empty tag result type");
+        }
+        Ok(super::gc::place(
+            &mut self.tags,
+            &mut self.slots.tags,
+            TagInst { ty },
+        ))
+    }
+
+    /// The type of tag `addr`.
+    #[must_use]
+    pub fn tag_type(&self, addr: u32) -> Option<&FuncType> {
+        self.tags.get(addr as usize).map(|t| &t.ty)
+    }
+
+    /// Allocates an exception of tag `tag` carrying `args`.
+    ///
+    /// # Errors
+    /// If the tag is unknown or `args` don't match its parameters.
+    pub fn alloc_exception(&mut self, tag: u32, args: &[Val]) -> Result<u32, WasmRtError> {
+        let ty = &self
+            .tags
+            .get(tag as usize)
+            .ok_or(WasmRtError("unknown tag"))?
+            .ty;
+        if args.len() != ty.params.len()
+            || args.iter().zip(&ty.params).any(|(a, t)| a.val_type() != *t)
+        {
+            return trap("type mismatch");
+        }
+        let mut payload = Vec::new();
+        for a in args {
+            a.push_slots(&mut payload);
+        }
+        Ok(super::gc::place(
+            &mut self.exns,
+            &mut self.slots.exns,
+            ExnInst { tag, payload },
+        ))
+    }
+
+    /// The tag of exception `exn`.
+    #[must_use]
+    pub fn exception_tag(&self, exn: u32) -> Option<u32> {
+        self.exns.get(exn as usize).map(|e| e.tag)
+    }
+
+    /// The payload of exception `exn`, typed by its tag.
+    #[must_use]
+    pub fn exception_args(&self, exn: u32) -> Option<Vec<Val>> {
+        let e = self.exns.get(exn as usize)?;
+        let ty = &self.tags.get(e.tag as usize)?.ty;
+        Some(vals_from_slots(&ty.params, &e.payload))
+    }
+
+    /// Takes the exception the last execution ended with (its error was
+    /// [`EXCEPTION`]).
+    pub fn take_exception(&mut self) -> Option<u32> {
+        self.exception.take()
+    }
+
+    /// Makes a host function throw exception `exn` into wasm: return the
+    /// error this gives from the host dispatcher.
+    pub fn raise(&mut self, exn: u32) -> WasmRtError {
+        self.exception = Some(exn);
+        WasmRtError(EXCEPTION)
     }
 
     /// The type of function `addr`.
@@ -531,6 +722,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             ExternKind::Table => Extern::Table(d.tables[i]),
             ExternKind::Memory => Extern::Memory(d.mems[i]),
             ExternKind::Global => Extern::Global(d.globals[i]),
+            ExternKind::Tag => Extern::Tag(d.tags[i]),
         })
     }
 
@@ -617,6 +809,12 @@ impl<M: Deref<Target = Module>> Store<M> {
             (ImportDesc::Global(gt), Extern::Global(a)) => {
                 let g = self.globals.get(a as usize).ok_or(bad.clone())?;
                 if g.ty != *gt {
+                    return Err(bad);
+                }
+            }
+            (ImportDesc::Tag(t), Extern::Tag(a)) => {
+                let have = self.tags.get(a as usize).ok_or(bad.clone())?;
+                if m.types[*t as usize] != have.ty {
                     return Err(bad);
                 }
             }
@@ -710,6 +908,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                 Extern::Table(a) => d.tables.push(a),
                 Extern::Memory(a) => d.mems.push(a),
                 Extern::Global(a) => d.globals.push(a),
+                Extern::Tag(a) => d.tags.push(a),
             }
         }
         let inst = self.reserve_instance();
@@ -755,6 +954,13 @@ impl<M: Deref<Target = Module>> Store<M> {
                 &mut self.slots.globals,
                 g,
             ));
+        }
+        for &t in &m.tags[m.n_tag_imports..] {
+            let ti = TagInst {
+                ty: m.types[t as usize].clone(),
+            };
+            d.tags
+                .push(super::gc::place(&mut self.tags, &mut self.slots.tags, ti));
         }
         for e in &m.elems {
             let items = e
@@ -973,6 +1179,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             pc: 0,
             fp,
             fuel: self.limits.fuel.unwrap_or(u64::MAX),
+            throwing: None,
         };
         loop {
             let (addr, tail) = match self.run(&mut st, stack)? {
@@ -990,10 +1197,21 @@ impl<M: Deref<Target = Module>> Store<M> {
                 return trap("not a host function");
             };
             let (id, ty) = (*id, ty.clone());
-            call_host(id, &ty, stack, host, self)?;
+            let r = call_host(id, &ty, stack, host, self);
+            // A host function threw a wasm exception: raise it at the call
+            // (a tail call's frame is gone: at its caller's call).
+            let thrown = match r {
+                Ok(()) => None,
+                Err(e) if e.0 == EXCEPTION && self.exception.is_some() => self.exception.take(),
+                Err(e) => return Err(e),
+            };
             // A tail call to a host function: its results are this frame's.
             if tail {
                 match st.frames.pop() {
+                    None if thrown.is_some() => {
+                        self.exception = thrown;
+                        return trap(EXCEPTION);
+                    }
                     None => return Ok(()),
                     Some(f) => {
                         st.inst = f.inst;
@@ -1003,6 +1221,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                     }
                 }
             }
+            st.throwing = thrown;
         }
     }
 
@@ -1033,8 +1252,11 @@ impl<M: Deref<Target = Module>> Store<M> {
             globals,
             elems,
             datas,
+            tags,
+            exns,
+            exception,
             limits,
-            slots: _,
+            slots,
         } = self;
         let limits = *limits;
         let metered = limits.fuel.is_some();
@@ -1051,10 +1273,6 @@ impl<M: Deref<Target = Module>> Store<M> {
         let mut idata = &instances[inst];
         let mut fp = st.fp as usize;
         let mut pc = st.pc as usize;
-        // Entering (or resuming) code whose memory the host holds: ask first.
-        if idata.mems.iter().any(|a| mems[*a as usize].external) {
-            return Ok(Suspend::Fault);
-        }
 
         macro_rules! pop {
             () => {
@@ -1087,6 +1305,49 @@ impl<M: Deref<Target = Module>> Store<M> {
                 stack.truncate(dst + keep);
                 pc = t.pc as usize;
             }};
+        }
+        // Raises exception `exn` at the current position: control moves to
+        // the innermost matching handler (popping frames), or the exception
+        // leaves the activation.
+        macro_rules! unwind_to {
+            ($exn:expr) => {{
+                let exn: u32 = $exn;
+                let mut pos = Pos {
+                    inst,
+                    code: code_idx,
+                    pc,
+                    fp,
+                };
+                if !unwind(modules, instances, exns, frames, &mut pos, stack, exn)? {
+                    *exception = Some(exn);
+                    return trap(EXCEPTION);
+                }
+                inst = pos.inst;
+                code_idx = pos.code;
+                pc = pos.pc;
+                fp = pos.fp;
+                module = instance_module(modules, inst)?;
+                code = &module.code[code_idx];
+                idata = &instances[inst];
+                if host_holds(mems, idata) {
+                    save!();
+                    return Ok(Suspend::Fault);
+                }
+            }};
+        }
+        macro_rules! throw {
+            ($exn:expr) => {{
+                unwind_to!($exn);
+                continue;
+            }};
+        }
+        // A host function threw at the current position.
+        if let Some(exn) = st.throwing.take() {
+            unwind_to!(exn);
+        }
+        // Entering (or resuming) code whose memory the host holds: ask first.
+        if host_holds(mems, idata) {
+            return Ok(Suspend::Fault);
         }
 
         loop {
@@ -1402,6 +1663,24 @@ impl<M: Deref<Target = Module>> Store<M> {
                 }
                 Op::ElemDrop(e) => {
                     elems[idata.elems[e as usize] as usize].items = Vec::new();
+                }
+                Op::Throw(x) => {
+                    let tag = idata.tags[x as usize];
+                    let n: usize = tags[tag as usize].ty.params.iter().map(|t| t.width()).sum();
+                    let payload = stack.split_off(stack.len().saturating_sub(n));
+                    let exn = super::gc::place(exns, &mut slots.exns, ExnInst { tag, payload });
+                    throw!(exn);
+                }
+                Op::ThrowRef => {
+                    let v = pop!();
+                    if v == NULL_REF {
+                        return trap("null exception reference");
+                    }
+                    throw!(v as u32);
+                }
+                Op::Rethrow(slot) => {
+                    let v = stack[fp + slot as usize];
+                    throw!(v as u32);
                 }
                 Op::TableCopy { dst, src } => {
                     let n = pop!() as u32 as u64;

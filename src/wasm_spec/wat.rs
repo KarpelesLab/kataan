@@ -28,6 +28,8 @@ pub const F_BULK: u32 = crate::wasm_rt::FEATURE_BULK;
 pub const F_REF_TYPES: u32 = crate::wasm_rt::FEATURE_REF_TYPES;
 /// Feature bit: fixed-width SIMD.
 pub const F_SIMD: u32 = crate::wasm_rt::FEATURE_SIMD;
+/// Feature bit: exception handling.
+pub const F_EXCEPTIONS: u32 = crate::wasm_rt::FEATURE_EXCEPTIONS;
 
 type R<T> = Result<T, String>;
 
@@ -83,6 +85,7 @@ fn val_type(s: &str) -> R<ValType> {
         "f64" => ValType::F64,
         "funcref" => ValType::FuncRef,
         "externref" => ValType::ExternRef,
+        "exnref" => ValType::ExnRef,
         "v128" => ValType::V128,
         _ => return Err(format!("unexpected token {s}")),
     })
@@ -92,6 +95,7 @@ fn ref_type(s: &str) -> R<ValType> {
     match s {
         "funcref" => Ok(ValType::FuncRef),
         "externref" => Ok(ValType::ExternRef),
+        "exnref" => Ok(ValType::ExnRef),
         _ => Err(format!("unexpected token {s}")),
     }
 }
@@ -104,6 +108,7 @@ fn vt_byte(t: ValType) -> u8 {
         ValType::F64 => 0x7c,
         ValType::FuncRef => 0x70,
         ValType::ExternRef => 0x6f,
+        ValType::ExnRef => 0x69,
         ValType::V128 => 0x7b,
     }
 }
@@ -571,6 +576,7 @@ struct Ctx {
     globals: Space,
     elems: Space,
     datas: Space,
+    tags: Space,
     features: u32,
     uses_data_ops: bool,
 }
@@ -688,6 +694,7 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
         globals: Space::default(),
         elems: Space::default(),
         datas: Space::default(),
+        tags: Space::default(),
         features: 0,
         uses_data_ops: false,
     };
@@ -740,10 +747,11 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
                     "table" => cx.tables.define(id)?,
                     "memory" => cx.mems.define(id)?,
                     "global" => cx.globals.define(id)?,
+                    "tag" => cx.tags.define(id)?,
                     _ => return e("unexpected token"),
                 };
             }
-            "func" | "table" | "memory" | "global" => {
+            "func" | "table" | "memory" | "global" | "tag" => {
                 let id = c.id();
                 while c.peek_head() == Some("export") {
                     c.next();
@@ -773,6 +781,9 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
                             cx.datas.define(None)?;
                         }
                     }
+                    "tag" => {
+                        cx.tags.define(id)?;
+                    }
                     _ => {
                         cx.globals.define(id)?;
                     }
@@ -799,6 +810,8 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
     let mut elems = Sec::default();
     let mut codes = Sec::default();
     let mut datas = Sec::default();
+    let mut tags = Sec::default();
+    let mut tag_idx = 0u32;
     let mut func_idx = 0u32;
     let mut table_idx = 0u32;
     let mut mem_idx = 0u32;
@@ -836,22 +849,25 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
                     "func" => func_idx += 1,
                     "table" => table_idx += 1,
                     "memory" => mem_idx += 1,
+                    "tag" => tag_idx += 1,
                     _ => global_idx += 1,
                 }
                 imports.add(|o| o.extend_from_slice(&b));
             }
-            "func" | "table" | "memory" | "global" => {
+            "func" | "table" | "memory" | "global" | "tag" => {
                 c.id();
                 let my_idx = match head {
                     "func" => func_idx,
                     "table" => table_idx,
                     "memory" => mem_idx,
+                    "tag" => tag_idx,
                     _ => global_idx,
                 };
                 let kind_byte = match head {
                     "func" => 0,
                     "table" => 1,
                     "memory" => 2,
+                    "tag" => 4,
                     _ => 3,
                 };
                 while c.peek_head() == Some("export") {
@@ -891,6 +907,16 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
                         "memory" => {
                             cx.memory_def(&mut c, my_idx, &mut mems, &mut datas)?;
                         }
+                        "tag" => {
+                            let tu = parse_typeuse(&mut c, true, true)?;
+                            let ti = cx.resolve_typeuse(&tu)?;
+                            c.end()?;
+                            cx.features |= F_EXCEPTIONS;
+                            tags.add(|o| {
+                                o.push(0);
+                                leb_u(u64::from(ti), o);
+                            });
+                        }
                         _ => {
                             let mut b = Vec::new();
                             cx.global_type(&mut c, &mut b)?;
@@ -903,6 +929,7 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
                     "func" => func_idx += 1,
                     "table" => table_idx += 1,
                     "memory" => mem_idx += 1,
+                    "tag" => tag_idx += 1,
                     _ => global_idx += 1,
                 }
             }
@@ -919,6 +946,7 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
                     "table" => (1, cx.tables.resolve(target)?),
                     "memory" => (2, cx.mems.resolve(target)?),
                     "global" => (3, cx.globals.resolve(target)?),
+                    "tag" => (4, cx.tags.resolve(target)?),
                     _ => return e("unexpected token"),
                 };
                 add_export(name, k, i, &mut exports)?;
@@ -977,6 +1005,7 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
     emit(3, &funcs, &mut out);
     emit(4, &tables, &mut out);
     emit(5, &mems, &mut out);
+    emit(13, &tags, &mut out);
     emit(6, &globals, &mut out);
     emit(7, &exports, &mut out);
     if let Some(s) = start {
@@ -1151,6 +1180,14 @@ impl Ctx {
             "global" => {
                 out.push(3);
                 self.global_type(c, out)?;
+            }
+            "tag" => {
+                let tu = parse_typeuse(c, true, true)?;
+                let ti = self.resolve_typeuse(&tu)?;
+                self.features |= F_EXCEPTIONS;
+                out.push(4);
+                out.push(0);
+                leb_u(u64::from(ti), out);
             }
             _ => return e("unexpected token"),
         }
@@ -1560,7 +1597,58 @@ impl Ctx {
                             Self::end_label(c, label)?;
                             out.push(0x0b);
                         }
-                        "end" | "else" | "then" => return e("unexpected token"),
+                        "try_table" => {
+                            let label = c.id();
+                            let bt = self.block_type(c)?;
+                            let catches = self.catch_clauses(fc, c)?;
+                            out.push(0x1f);
+                            out.extend_from_slice(&bt);
+                            out.extend_from_slice(&catches);
+                            fc.labels.push(label.map(String::from));
+                            let stop = self.seq(fc, c, out, &["end"])?;
+                            fc.labels.pop();
+                            if stop != Some("end") {
+                                return e("unexpected end");
+                            }
+                            Self::end_label(c, label)?;
+                            out.push(0x0b);
+                        }
+                        "try" => {
+                            let label = c.id();
+                            let bt = self.block_type(c)?;
+                            self.features |= F_EXCEPTIONS;
+                            out.push(0x06);
+                            out.extend_from_slice(&bt);
+                            fc.labels.push(label.map(String::from));
+                            let mut stop =
+                                self.seq(fc, c, out, &["catch", "catch_all", "delegate", "end"])?;
+                            if stop == Some("delegate") {
+                                fc.labels.pop();
+                                let l = Self::label(fc, c.idx().ok_or("unexpected token")?)?;
+                                out.push(0x18);
+                                leb_u(u64::from(l), out);
+                                continue;
+                            }
+                            while stop == Some("catch") {
+                                let t = self.tags.resolve(c.idx().ok_or("unexpected token")?)?;
+                                out.push(0x07);
+                                leb_u(u64::from(t), out);
+                                stop = self.seq(fc, c, out, &["catch", "catch_all", "end"])?;
+                            }
+                            if stop == Some("catch_all") {
+                                out.push(0x19);
+                                stop = self.seq(fc, c, out, &["end"])?;
+                            }
+                            fc.labels.pop();
+                            if stop != Some("end") {
+                                return e("unexpected end");
+                            }
+                            Self::end_label(c, label)?;
+                            out.push(0x0b);
+                        }
+                        "end" | "else" | "then" | "catch" | "catch_all" | "delegate" => {
+                            return e("unexpected token");
+                        }
                         _ => {
                             let mut b = Vec::new();
                             self.plain(fc, kw, c, &mut b)?;
@@ -1572,6 +1660,39 @@ impl Ctx {
             }
         }
         Ok(None)
+    }
+
+    /// A `try_table`'s catch clauses `(catch x l)`, `(catch_ref x l)`,
+    /// `(catch_all l)`, `(catch_all_ref l)`, encoded with their count (the
+    /// labels are those around the `try_table`).
+    fn catch_clauses(&mut self, fc: &FuncCtx, c: &mut Cur) -> R<Vec<u8>> {
+        self.features |= F_EXCEPTIONS;
+        let mut body = Vec::new();
+        let mut n = 0u32;
+        while let Some(kw @ ("catch" | "catch_ref" | "catch_all" | "catch_all_ref")) = c.peek_head()
+        {
+            let l = c.next().and_then(Sx::list).unwrap_or(&[]);
+            let mut cc = Cur::new(l, 1);
+            let (kind, tagged) = match kw {
+                "catch" => (0u8, true),
+                "catch_ref" => (1, true),
+                "catch_all" => (2, false),
+                _ => (3, false),
+            };
+            body.push(kind);
+            if tagged {
+                let t = self.tags.resolve(cc.idx().ok_or("unexpected token")?)?;
+                leb_u(u64::from(t), &mut body);
+            }
+            let label = Self::label(fc, cc.idx().ok_or("unexpected token")?)?;
+            leb_u(u64::from(label), &mut body);
+            cc.end()?;
+            n += 1;
+        }
+        let mut out = Vec::new();
+        leb_u(u64::from(n), &mut out);
+        out.extend_from_slice(&body);
+        Ok(out)
     }
 
     /// An optional label after `end`/`else`, which must match the block's.
@@ -1642,6 +1763,72 @@ impl Ctx {
                 if stop.is_some() {
                     return e("unexpected token");
                 }
+                out.push(0x0b);
+            }
+            "try_table" => {
+                let label = c.id();
+                let bt = self.block_type(&mut c)?;
+                let catches = self.catch_clauses(fc, &mut c)?;
+                out.push(0x1f);
+                out.extend_from_slice(&bt);
+                out.extend_from_slice(&catches);
+                fc.labels.push(label.map(String::from));
+                let stop = self.seq(fc, &mut c, out, &[])?;
+                fc.labels.pop();
+                if stop.is_some() {
+                    return e("unexpected token");
+                }
+                out.push(0x0b);
+            }
+            "try" => {
+                // (try label? bt (do …) (catch x …)* (catch_all …)?)
+                // | (try label? bt (do …) (delegate l))
+                let label = c.id();
+                let bt = self.block_type(&mut c)?;
+                self.features |= F_EXCEPTIONS;
+                out.push(0x06);
+                out.extend_from_slice(&bt);
+                fc.labels.push(label.map(String::from));
+                let body = c.next().ok_or("unexpected token")?;
+                if body.head() != Some("do") {
+                    return e("unexpected token");
+                }
+                let mut dc = Cur::new(body.list().unwrap_or(&[]), 1);
+                if self.seq(fc, &mut dc, out, &[])?.is_some() {
+                    return e("unexpected token");
+                }
+                if c.peek_head() == Some("delegate") {
+                    let d = c.next().and_then(Sx::list).unwrap_or(&[]);
+                    let mut dc = Cur::new(d, 1);
+                    fc.labels.pop();
+                    let l = Self::label(fc, dc.idx().ok_or("unexpected token")?)?;
+                    dc.end()?;
+                    c.end()?;
+                    out.push(0x18);
+                    leb_u(u64::from(l), out);
+                    return Ok(());
+                }
+                let mut seen_all = false;
+                while let Some(kw @ ("catch" | "catch_all")) = c.peek_head() {
+                    if seen_all {
+                        return e("unexpected token");
+                    }
+                    let cl = c.next().and_then(Sx::list).unwrap_or(&[]);
+                    let mut cc = Cur::new(cl, 1);
+                    if kw == "catch" {
+                        let t = self.tags.resolve(cc.idx().ok_or("unexpected token")?)?;
+                        out.push(0x07);
+                        leb_u(u64::from(t), out);
+                    } else {
+                        seen_all = true;
+                        out.push(0x19);
+                    }
+                    if self.seq(fc, &mut cc, out, &[])?.is_some() {
+                        return e("unexpected token");
+                    }
+                }
+                c.end()?;
+                fc.labels.pop();
                 out.push(0x0b);
             }
             "if" => {
@@ -1798,6 +1985,22 @@ impl Ctx {
             "br" | "br_if" => {
                 let l = Self::label(fc, need(c)?)?;
                 out.push(if kw == "br" { 0x0c } else { 0x0d });
+                leb_u(u64::from(l), out);
+            }
+            "throw" => {
+                let t = self.tags.resolve(need(c)?)?;
+                self.features |= F_EXCEPTIONS;
+                out.push(0x08);
+                leb_u(u64::from(t), out);
+            }
+            "throw_ref" => {
+                self.features |= F_EXCEPTIONS;
+                out.push(0x0a);
+            }
+            "rethrow" => {
+                let l = Self::label(fc, need(c)?)?;
+                self.features |= F_EXCEPTIONS;
+                out.push(0x09);
                 leb_u(u64::from(l), out);
             }
             "br_table" => {

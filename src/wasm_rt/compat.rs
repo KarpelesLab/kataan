@@ -194,6 +194,11 @@ impl<'m> Instance<'m> {
                 ImportDesc::Table(tt) => {
                     Extern::Table(self.store.alloc_table(tt, Val::default_of(tt.elem))?)
                 }
+                // A stand-in tag of the declared type.
+                ImportDesc::Tag(t) => {
+                    let ty = self.module.types[*t as usize].clone();
+                    Extern::Tag(self.store.alloc_tag(ty)?)
+                }
                 ImportDesc::Memory(mt) => match given {
                     Some(ImportVal::Memory(bytes)) => {
                         Extern::Memory(self.store.alloc_memory_from(bytes, mt.max))
