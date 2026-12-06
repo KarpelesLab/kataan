@@ -7,6 +7,23 @@ JS + WASM engine, and a runtime that stands beside Node.js / Bun / Deno. Finishe
 foundations are summarized once (§1) and not re-litigated; everything after is
 forward-looking.
 
+> **Status update (2026-12-06).** Test262 is unchanged at 53,374 / 53,377
+> (the same 3 ledgered failures). Since the September headline the work has
+> been performance: the bench suite (§5.1) is now at or ahead of node on 13 of
+> 14 programs. **CI is red on macOS only** since 2026-11-27 (first bad push
+> `88772a61`, last good `b6199b40`): `tests/deep_nesting.rs`
+> `runaway_js_recursion_is_a_range_error_on_any_stack` gets a `TypeError`
+> instead of a `RangeError` for runaway recursion through a growing spread
+> (`function f(...a) { return f(...a, 1); }`). Prime suspect: `62ea19a2`
+> (`Op::CallSpreadMid`'s direct call path), not yet bisected. This blocks the
+> v0.0.12 release PR. **Next, in order:** (1) fix that regression; (2) §2.1 —
+> a native call from machine code into a compiled callee, inline callee
+> caching, generator/async bodies, aarch64; (3) the §5.1 pattern gaps
+> (`switch` dispatch, derived-class construction, destructuring swap,
+> accessor loops, `for…in`); (4) §2.2 WASM reference types + the upstream
+> `.wast` suite in CI; (5) the §4.0 C ABI mirror; (6) §4.2 CommonJS /
+> `node_modules` resolution.
+>
 > **Headline status (2026-09-08):** the official tc39/Test262 corpus (~53k
 > tests, **`staging/` now included** in the gate) runs in CI gated by
 > `tests/test262-status.txt`. Current pass-rate **≈ 99.99 %** — 53,374 of the
@@ -1001,26 +1018,26 @@ neverSettles }}` parks forever.
 
 ### 5.1 Long-standing performance work
 
-**Measured against node (2026-10-28).** `bench/run.sh 3` runs fourteen
+**Measured against node (2026-10-28; last column 2026-12-06).** `bench/run.sh 3` runs fourteen
 original (clean-room) programs, takes best-of-3 wall clock, and checks each
 program's output against node's. Ratios are kataan/node; lower is better.
 
-| benchmark | start of campaign (42796a5) | 8ca64fb | c616086 | 9dc93cb | 1d39450 | ed4765fe | b3f37ff9 | fd93e0a4 | 34d0fff7 | 2e4a59e5 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| fib | 19x | 4.5x | 1.6x | 1.4x | 1.3x | 1.3x | 1.2x | 1.4x | 0.8x | 0.8x |
-| sort | 20x | 5.0x | 1.8x | 1.7x | 1.5x | 1.0x | 1.0x | 0.9x | 0.9x | 1.0x |
-| json | 11x | 3.5x | 2.0x | 1.9x | 1.4x | 1.4x | 1.4x | 1.4x | 1.0x | 0.8x |
-| array_ops | 44x | 7.6x | 2.6x | 2.6x | 2.5x | 1.6x | 1.6x | 1.6x | 0.9x | 0.9x |
-| loop_arith | 372x | 25.6x | 3.2x | 0.9x | 0.9x | 0.9x | 0.8x | 0.9x | 0.8x | 0.8x |
-| richards_like | (quadratic, fixed) | 9.4x | 4.0x | 3.2x | 2.7x | 2.5x | 2.2x | 2.0x | 1.5x | 1.2x |
-| string_build | 14x | 7.4x | 4.1x | 3.1x | 2.7x | 2.0x | 1.1x | 1.1x | 1.0x | 0.8x |
-| map_set | 400x | 6.6x | 4.6x | 3.2x | 1.4x | 1.4x | 1.5x | 1.2x | 0.9x | 0.8x |
-| regex | 18x | 11.5x | 5.1x | 5.1x | 3.4x | 2.6x | 1.4x | 1.4x | 1.0x | 0.9x |
-| prop_access | 101x | 9.4x | 7.0x | 5.3x | 2.3x | 1.7x | 1.0x | 1.1x | 1.0x | 0.7x |
-| method_calls | 80x | 21.6x | 8.9x | 4.7x | 3.6x | 2.7x | 2.0x | 1.6x | 1.3x | 0.9x |
-| closures | 69x | 16.9x | 12.4x | 3.9x | 2.0x | 1.8x | 1.6x | 1.3x | 0.8x | 0.9x |
-| objects_alloc | 265x | 16.2x | 13.8x | 7.9x | 6.0x | 3.6x | 1.9x | 1.5x | 1.4x | 1.0x |
-| nbody_like | 205x | 28.9x | 21.7x | 15.2x | 9.2x | 5.1x | 2.8x | 3.0x | 1.9x | 1.1x |
+| benchmark | start of campaign (42796a5) | 8ca64fb | c616086 | 9dc93cb | 1d39450 | ed4765fe | b3f37ff9 | fd93e0a4 | 34d0fff7 | 2e4a59e5 | 0f3ffe48 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| fib | 19x | 4.5x | 1.6x | 1.4x | 1.3x | 1.3x | 1.2x | 1.4x | 0.8x | 0.8x | 0.7x |
+| sort | 20x | 5.0x | 1.8x | 1.7x | 1.5x | 1.0x | 1.0x | 0.9x | 0.9x | 1.0x | 0.9x |
+| json | 11x | 3.5x | 2.0x | 1.9x | 1.4x | 1.4x | 1.4x | 1.4x | 1.0x | 0.8x | 0.7x |
+| array_ops | 44x | 7.6x | 2.6x | 2.6x | 2.5x | 1.6x | 1.6x | 1.6x | 0.9x | 0.9x | 0.8x |
+| loop_arith | 372x | 25.6x | 3.2x | 0.9x | 0.9x | 0.9x | 0.8x | 0.9x | 0.8x | 0.8x | 0.8x |
+| richards_like | (quadratic, fixed) | 9.4x | 4.0x | 3.2x | 2.7x | 2.5x | 2.2x | 2.0x | 1.5x | 1.2x | 1.0x |
+| string_build | 14x | 7.4x | 4.1x | 3.1x | 2.7x | 2.0x | 1.1x | 1.1x | 1.0x | 0.8x | 0.5x |
+| map_set | 400x | 6.6x | 4.6x | 3.2x | 1.4x | 1.4x | 1.5x | 1.2x | 0.9x | 0.8x | 0.9x |
+| regex | 18x | 11.5x | 5.1x | 5.1x | 3.4x | 2.6x | 1.4x | 1.4x | 1.0x | 0.9x | 0.8x |
+| prop_access | 101x | 9.4x | 7.0x | 5.3x | 2.3x | 1.7x | 1.0x | 1.1x | 1.0x | 0.7x | 1.0x |
+| method_calls | 80x | 21.6x | 8.9x | 4.7x | 3.6x | 2.7x | 2.0x | 1.6x | 1.3x | 0.9x | 0.8x |
+| closures | 69x | 16.9x | 12.4x | 3.9x | 2.0x | 1.8x | 1.6x | 1.3x | 0.8x | 0.9x | 0.9x |
+| objects_alloc | 265x | 16.2x | 13.8x | 7.9x | 6.0x | 3.6x | 1.9x | 1.5x | 1.4x | 1.0x | 0.3x |
+| nbody_like | 205x | 28.9x | 21.7x | 15.2x | 9.2x | 5.1x | 2.8x | 3.0x | 1.9x | 1.1x | 1.1x |
 
 These runs are short and whole-process, so they include node's slower startup and warm-up. Steady state is
 further behind: with the main loop scaled 4x (890ae8b3, best of 3, kataan/node, node run as plain `node FILE`),
@@ -1059,9 +1076,9 @@ The main contributors, by landing order:
 - heap arena pinned in r12/r13, promoted registers in allocating loops, a 9-instruction rooted handle walk, a one-counter native call sequence;
 - substring/slice sharing the source buffer, O(1) amortized shift, indexed attribute lists, 2x cheaper realm startup.
 
-As of 34d0fff7, kataan is at or ahead of node on ten of the fourteen programs; the remaining gaps are objects_alloc, method_calls, richards_like and nbody_like.
+As of 0f3ffe48 (2026-12-06), kataan is at or ahead of node on thirteen of the fourteen programs, with every output matching node's; nbody_like (1.1x) is the one left behind. (objects_alloc's 0.3x reflects scalar replacement, not allocation speed.)
 
-Startup is 3 ms against node's ~15 ms.
+Startup is 3–6 ms against node's ~14 ms.
 
 
 - **Interpreter:** IC tuning, array element-kind fast paths, rope tuning,
