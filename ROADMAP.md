@@ -849,6 +849,9 @@ field init order, computed-key evaluation order + abrupt completions,
 `#x in obj` ergonomic-brand edges, `super` in field initializers / static
 contexts, and `new.target` in edge positions.
 
+Decorators (class and element, `accessor`, metadata) are implemented on the
+class lowering — see §3.9.
+
 ### 3.3 Intl services (~525)
 
 `Intl.NumberFormat` (138) / `DateTimeFormat` (95) / `Locale` (77) /
@@ -960,7 +963,20 @@ These are removed from the *ran* denominator via `SKIP_FEATURES`; implementing a
 one both adds coverage and moves its tests from skipped → ran:
 
 - **Temporal** — IMPLEMENTED (~90%, 4134/4603): all 9 types + Now, un-skipped. Remaining: i128 Duration precision, DST edges, per-type parser polish.
-- **Decorators** — IMPLEMENTED (parse + accessor auto-accessors, 24/24 language tests, un-skipped).
+- **Decorators** — IMPLEMENTED, semantics included (2026-12): class / method /
+  getter / setter / field / `accessor` decorators per the proposal's
+  ClassDefinitionEvaluation (evaluation interleaved with computed keys,
+  application order static non-fields → instance non-fields → static fields →
+  instance fields → class), `addInitializer` timing per kind, `context.access`
+  (`get`/`set`/`has`, private names too), class replacement (the binding and
+  static elements see the decorated class), and decorator metadata
+  (`Symbol.metadata`, inherited through `extends`). Hosted runs only (the
+  `Op::Decorator` EXT op's steps live in the host, `nbexec/decorate.rs`); the
+  bare tier refuses a decorated class. Test262 has only syntax tests + 3
+  `staging/decorators` (27, all run and pass); the runtime semantics are
+  covered by `tests/decorators.rs` (every JIT tier). Gaps: the proposal is
+  still a draft — where its text is self-contradictory (field initializers'
+  order, accessor extra initializers) kataan follows TypeScript/Babel.
 - **Tail-call optimization** (proper tail calls).
 - **Import attributes / assertions** — IMPLEMENTED (with/assert grammar + JSON/text modules, 94/100, un-skipped).
 - **IsHTMLDDA** (`document.all`) — IMPLEMENTED (34/34, un-skipped).
@@ -1668,8 +1684,8 @@ overload signatures (bodiless functions and methods), type-only namespaces.
 - **Rejected with a clear error**: `import x = N.y` aliases, `export import`,
   exported `let`/`var` or destructuring inside a namespace (`tsc` rewrites
   their later writes; erasure cannot), `.tsx` (JSX). Decorators are passed
-  through to the JS parser, which accepts and ignores them (no
-  `experimentalDecorators` semantics).
+  through to the JS engine, which applies them with the standard (TC39)
+  semantics (no legacy `experimentalDecorators` semantics).
 - **Loading**: `.mts` is ESM, `.cts` CommonJS, `.ts` follows `package.json`
   `type` and then syntax detection on the stripped text (a `.ts` file with no
   module syntax runs as CommonJS, as in Node, not as a classic script). The
@@ -2008,6 +2024,7 @@ Kataan is "complete" when:
    feature area, and the skip-gated subsystems (Temporal, Atomics/SAB + agents,
    decorators, modules) are themselves implemented and passing — not merely
    skipped.
+   (Status 2026-12: decorators done — semantics, not just syntax.)
 2. **Runtime:** real npm packages run; the module system, event loop, web-platform
    globals, `fetch`/`crypto`, and the Node-compat subset (§4) cover common
    programs; a CLI + REPL stand beside `node`/`bun` for everyday use.

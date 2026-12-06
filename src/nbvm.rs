@@ -419,7 +419,7 @@ pub enum Op {
     /// A step of decorator application (the decorators proposal; hosted
     /// runs only, see [`VmHost::decorator_op`]). `mode` is one of the
     /// `DEC_*` constants, which say what `args` hold and whether `dst` is
-    /// written; `flags` qualifies [`DEC_APPLY`] (the element kind and its
+    /// written; `flags` qualifies `DEC_APPLY` (the element kind and its
     /// static / private bits).
     Decorator {
         mode: u8,
@@ -27405,22 +27405,17 @@ impl Compiler {
         use decorate::{DEC_INSTANCE_EXTRAS, DecEl, DecFn};
         let span = crate::common::Span::point(0);
         let name_key = self.next_class_name_key.take();
-        let saved_strict = self.strict;
-        self.strict = true;
         // A decorated class (see `decorate`): its own decorators are
-        // evaluated first, before the class scope exists.
+        // evaluated first, before the class scope exists, in the enclosing
+        // code's strictness (they are not class code).
         let decorated = class.has_decorators();
         let class_decs = if decorated {
-            match self.decorator_values(&class.decorators) {
-                Ok(d) => d,
-                Err(e) => {
-                    self.strict = saved_strict;
-                    return Err(e);
-                }
-            }
+            self.decorator_values(&class.decorators)?
         } else {
             Vec::new()
         };
+        let saved_strict = self.strict;
+        self.strict = true;
         self.scopes.push(alloc::collections::BTreeMap::new());
         let r = (|| -> Result<Reg, CompileError> {
             let inner = class.id.as_ref().map(|id| String::from(&*id.name));

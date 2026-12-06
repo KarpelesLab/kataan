@@ -1044,9 +1044,11 @@ impl Validator {
         cls_ctx.in_field_init = ctx.in_field_init;
 
         // 0. The class's own decorators are evaluated before the class scope
-        //    exists (enclosing private names, no class binding).
+        //    exists (enclosing private names, no class binding), and are not
+        //    class code: the enclosing strictness applies (`@yield class {}`
+        //    is legal sloppy code).
         for d in &c.decorators {
-            self.expr(&d.expr, &cls_ctx)?;
+            self.expr(&d.expr, ctx)?;
         }
 
         // 1. The heritage clause is checked with the *enclosing* private scope —

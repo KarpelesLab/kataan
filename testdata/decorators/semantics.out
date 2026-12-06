@@ -1,0 +1,48 @@
+eval c1
+eval c2
+eval m1
+eval m2
+eval sm
+eval f
+eval sf
+eval acc
+eval pm
+eval g
+apply sm method sm s=true p=false
+apply m2 method m s=false p=false
+apply m1 method m s=false p=false
+apply acc accessor a s=false p=false
+apply pm method #pm s=false p=true
+apply g getter g s=false p=false
+apply sf field sf s=true p=false
+apply f field f s=false p=false
+apply c2 class C s=undefined p=undefined
+apply c1 class C s=undefined p=undefined
+init sm
+static field sf
+init sf
+static block
+init c2
+init c1
+-- new
+init m2
+init m1
+init pm
+init g
+field f
+init f
+init acc
+42 10 2 8 
+111 6 5
+10010
+60 10020
+x true 
+1 2 1 3 true null
+7 true false 9
+TypeError
+TypeError
+ns,ns
+late TypeError
+noncallable TypeError
+badret TypeError
+symbol Symbol(Symbol.metadata)

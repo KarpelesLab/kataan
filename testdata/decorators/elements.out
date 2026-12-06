@@ -1,0 +1,16 @@
+dec 1 | key a | dec 2 | key Symbol(S) | dec 3 | key c | key plain | apply 3 c | apply 1 a | apply 2 Symbol(S)
+constructor,a,plain function get c 2
+1 1
+P,x=1:true,#y=2:true,Q
+tdz ReferenceError
+true S
+1 setter:s,method:g,method:a,getter:#pg 3
+X,Named,Symbol(Symbol.iterator), X
+pm false true get,has
+undefined false true
+true
+m
+object
+kind,access,static,private,name,addInitializer,metadata / kind,name,addInitializer,metadata
+outer inner
+async 2

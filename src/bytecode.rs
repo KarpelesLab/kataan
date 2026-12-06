@@ -3838,6 +3838,44 @@ mod tests {
         sealed(&payload)
     }
 
+    /// `Op::Decorator` (EXT sub-op 1), as a hosted compile of a decorated
+    /// class emits it, round-trips through encode, decode and verify.
+    #[test]
+    fn decorator_ops_round_trip() {
+        let src = "function d(v) { return v; } \
+                   @d class C { @d m() {} @d static accessor #a = 1; @d f = 2; }";
+        let program = Parser::parse_program(src).unwrap();
+        let mut protos = Vec::new();
+        crate::nbvm::compile_program_into(&program, true, &mut protos).unwrap();
+        let n = protos
+            .iter()
+            .flat_map(|p| p.ops.iter())
+            .filter(|op| matches!(op, Op::Decorator { .. }))
+            .count();
+        assert!(n >= 5, "expected decorator steps, found {n}");
+        for op in protos.iter().flat_map(|p| p.ops.iter()) {
+            if let Op::Decorator { .. } = op {
+                let mut out = Out::new(ByteOrder::Little);
+                write_op(op, &mut out);
+                let enc = out.buf;
+                assert_eq!(u16::from_le_bytes([enc[1], enc[2]]), EXT_DECORATOR);
+                let mut r = Reader {
+                    bytes: &enc,
+                    pos: 0,
+                    order: ByteOrder::Little,
+                };
+                let back = read_op(&mut r).unwrap();
+                assert_eq!(r.remaining(), 0);
+                let mut enc2 = Out::new(ByteOrder::Little);
+                write_op(&back, &mut enc2);
+                assert_eq!(enc, enc2.buf);
+            }
+        }
+        let bytes = serialize(&protos);
+        let reloaded = deserialize_verified(&bytes).expect("verified reload");
+        assert_eq!(serialize(&reloaded), bytes);
+    }
+
     /// The `EXT` prefix: an extended op round-trips through encode, decode,
     /// and verify, and a malformed prefix is a decode error.
     #[test]

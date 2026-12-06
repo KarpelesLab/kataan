@@ -1455,3 +1455,42 @@ fn html_comments_are_script_only() {
     // A script accepts the same `-->` line as a comment.
     assert!(Parser::parse_program("--> x").is_ok());
 }
+
+#[test]
+fn decorators_are_kept_on_classes_and_elements() {
+    let prog = Parser::parse_program(
+        "class P { static #d; static { @a @P.#d @e(1) @(f) class C { @g m() {} @h static x = 1; @i accessor y; } } }",
+    )
+    .expect("parse");
+    let Stmt::Class(p) = &prog.body[0] else {
+        panic!("a class");
+    };
+    let ClassMember::StaticBlock { body, .. } = &p.body[1] else {
+        panic!("a static block");
+    };
+    let Stmt::Class(c) = &body[0] else {
+        panic!("a class");
+    };
+    assert_eq!(c.decorators.len(), 4);
+    assert!(
+        matches!(&c.decorators[1].expr, Expr::Member { property: PropertyKey::Private(p), .. } if &**p == "d")
+    );
+    assert!(matches!(&c.decorators[2].expr, Expr::Call { .. }));
+    let counts: Vec<usize> = c
+        .body
+        .iter()
+        .map(|m| match m {
+            ClassMember::Method(m) => m.decorators.len(),
+            ClassMember::Field(f) => f.decorators.len(),
+            ClassMember::StaticBlock { .. } => 0,
+        })
+        .collect();
+    // The accessor desugars to getter (decorated), setter, backing field.
+    assert_eq!(counts, [1, 1, 1, 0, 0]);
+    assert!(c.has_decorators());
+    assert!(!p.has_decorators());
+    // Decorators only ever prefix a class (or `export`).
+    assert!(Parser::parse_program("@a function f() {}").is_err());
+    assert!(Parser::parse_program("@a let x = 1;").is_err());
+    assert!(Parser::parse_program("class C { @a constructor() {} }").is_err());
+}
