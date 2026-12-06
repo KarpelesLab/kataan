@@ -516,13 +516,15 @@ on, deopt round-trips proven, no GC-safety holes under fuzz.
 ### 2.2 A conformant WASM engine + the full upstream suite
 
 **Status (2026-12-06): the official spec suite — SIMD, relaxed SIMD,
-exception handling, threads, multi-memory, typed function references and
-GC included — is wired in and fully passes; the JS API boundary is live,
-with real interface objects and shared memories that work across
-`$262.agent` workers, and is gated by the web-platform-tests `wasm/jsapi`
-suite (1,029 / 1,082 subtests, JS String Builtins included); the shared
-store is garbage-collected (GC structs and arrays with it), and linear
-memory counts as memory pressure. WASI preview1 runs real `.wasm` CLIs
+exception handling, threads, multi-memory, typed function references, GC
+and memory64 included — is wired in and fully passes (66,103 / 66,103
+commands); the JS API boundary is live, with real interface objects and
+shared memories that work across `$262.agent` workers, and is gated by the
+web-platform-tests `wasm/jsapi` suite (1,066 / 1,082 subtests — JS String
+Builtins, JS Promise Integration, resizable memory buffers and the exotic
+GC objects included; only the unimplemented `WebAssembly.Function` /
+type-reflection file remains); the shared store is garbage-collected (GC
+structs and arrays with it), and linear memory counts as memory pressure. WASI preview1 runs real `.wasm` CLIs
 (`kataan wasm`, `node:wasi`), capability-confined, passing 71/72 of the
 official WASI test suite's preview1 tests.**
 `tests/wasm_spec_suite.rs` runs the WebAssembly spec repository's core suite at
@@ -537,18 +539,21 @@ files), the multi-memory proposal's 37 test files (commit `cf8b5aa2`),
 and from the spec repository's `main` (WebAssembly 3.0, commit `4be0857b`)
 the relaxed-SIMD tests (7 files), the typed-function-references tests (8:
 `call_ref`, `return_call_ref`, `br_on_null`, `br_on_non_null`,
-`ref_as_non_null`, `local_init`, `ref`, `type-equivalence`) and the GC tests
-(19: every `gc/*.wast` plus `type-rec`, `type-canon`).
+`ref_as_non_null`, `local_init`, `ref`, `type-equivalence`), the GC tests
+(19: every `gc/*.wast` plus `type-rec`, `type-canon`) and the memory64 tests
+(25: every `memory64/*.wast` — `address64`, `align64`, `load64`,
+`memory_grow64`, `memory_copy64`, `table_copy_mixed`, …).
 Every command — each module, `register`, action and assertion, with trap
 messages checked — is a gated test against the ledger
-`tests/wasm-spec-status.txt`, which is **empty: 57,384 / 57,384 commands
-pass** (148 core files incl. 58 SIMD + 100 proposal files). It runs in about
+`tests/wasm-spec-status.txt`, which is **empty: 66,103 / 66,103 commands
+pass** (148 core files incl. 58 SIMD + 125 proposal files). It runs in about
 three seconds in debug, so it is part of the normal `cargo test`. Per
 proposal (a command counts under every feature its module uses, `mvp` when
-it uses none): mvp 17,563 · SIMD 25,439 · bulk memory 10,011 · reference
-types 5,878 · multi-value 890 · function references 866 · GC 857 · sign-ext
-760 · multi-memory 744 · sat-conversion 595 · threads 465 · tail-call 216 ·
-exceptions 170 · extended-const 79 · relaxed SIMD 79 — all passing.
+it uses none): SIMD 25,441 · bulk memory 18,067 · mvp 17,646 · reference
+types 8,751 · memory64 2,284 · multi-value 890 · function references 866 ·
+GC 859 · sign-ext 760 · multi-memory 745 · sat-conversion 595 · threads 465 ·
+tail-call 216 · exceptions 170 · extended-const 79 · relaxed SIMD 79 — all
+passing.
 
 What it took (the engine was rebuilt; `src/wasm_rt/`):
 
@@ -612,10 +617,83 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
   `WasmLimits::gc` (on; off for the 2.0 files of the gate). The WAT encoder
   covers the new text syntax (`rec`, `sub`, `struct`/`array` with field
   names, `(ref null? ht)`, the new instructions).
+- **Memory64** (`wasm_rt/decode.rs`, `validate.rs`, `exec.rs`; tests
+  `testdata/wasm-spec/proposals/memory64/`, `tests/wasm_js_api.rs`):
+  memories and tables with `i64` addresses — limits flag bit 2 with 64-bit
+  LEB128 sizes (memories up to 2^48 pages, tables up to 2^64 − 1 elements
+  as types), 64-bit memory offsets (an offset past `u32` on an `i32` memory
+  is invalid, "offset out of range"). Every memory and table instruction
+  takes its memory's or table's address type — `memory.size`/`grow`,
+  loads/stores (SIMD and atomic too), `memory.fill`/`init`, `table.get`/
+  `set`/`size`/`grow`/`fill`/`init`, `call_indirect`, and for
+  `memory.copy`/`table.copy` across address types the narrower count type —
+  and so do active segment offsets; import matching compares address
+  types. At run time the interpreter takes the full `i64` operand for a
+  memory64/table64 (an `i32` one its low half); a static offset past 4 GiB
+  lowers to a trap, since a memory never exceeds 4 GiB (65,536 pages) at
+  run time — a memory64 included. It is `WasmLimits::memory64` (on; off for
+  the 2.0 files of the gate, whose binary tests reject a 5-byte offset as
+  malformed). JS API: `address: "i64"` on `Memory` and `Table` descriptors,
+  whose sizes are then `BigInt`s (`AddressValueToU64`: a Number or a value
+  outside `0..2^64` is a `TypeError`); `grow`, `length`, `get`/`set`
+  indices and `type()` (which reports `address` for both) use `BigInt`s
+  for an `i64` memory or table. The WAT encoder takes address types (also
+  on inline `elem`/`data` abbreviations) and 64-bit offsets; the runner
+  gained `(module definition …)` / `(module instance …)` and `spectest`'s
+  `table64`.
+- **JS Promise Integration** (`wasm_rt/exec.rs` `invoke_suspendable`/
+  `resume`, `nbexec/wasm.rs`; tests WPT `jspi/` 21/21,
+  `tests/wasm_js_api.rs`, `wasm_rt/tests.rs`): wasm frames already live on
+  an explicit stack, so a suspension is the activation itself. A host
+  function returning `SUSPEND` stops an activation started with
+  `Store::invoke_suspendable`: its frame stack, position and operand slots
+  (indices only) come back as a `Suspended` value, which waits outside the
+  store while anything else runs; `Store::resume` continues it with the
+  host call's results — or with an exception raised at the call (a tail
+  call's frame is popped first, as on a normal return), and it may suspend
+  again. `WebAssembly.promising(f)` (an Exported Function, else a
+  `TypeError`) runs `f` that way and returns a promise settled by its
+  results, exception or trap; `new WebAssembly.Suspending(fn)` is an import
+  value whose call runs `fn` and suspends its caller on
+  `PromiseResolve(fn's result)` (so a non-promise result suspends too),
+  resuming in the promise's reaction job with the fulfilled value converted
+  to the import's results, or the rejection thrown at the call (catchable in
+  wasm). Only the innermost activation may suspend, and only a promising
+  call's: an ordinary export call — or JS frames between the promising
+  entry and the import — makes it a `WebAssembly.SuspendError` (a new
+  error constructor), thrown at the import. Several promising calls may be
+  suspended at once, nested ("sandwiches" of promising → `Suspending` JS →
+  promising) or interleaved; nothing in the store is collected while any
+  activation is suspended (its slots hold references the tracer cannot
+  see), which the tests check with collection-forcing churn.
+- **Resizable memory buffers** (`nbexec/wasm.rs`, hooks in the
+  ArrayBuffer builtins; tests WPT `memory/` 72/72, `tests/wasm_js_api.rs`):
+  `Memory.prototype.toFixedLengthBuffer()` / `toResizableBuffer()` return
+  `buffer` when it already has that kind, else a new one over the same
+  bytes (an unshared memory's old buffer is detached; a shared memory's
+  growable `SharedArrayBuffer` is frozen like the fixed one, and the old
+  buffer survives). A resizable buffer stays across growth — by wasm,
+  `grow` or itself — taking the new length (its length-tracking views
+  re-span it); `resize` / `SharedArrayBuffer.prototype.grow` on it go to
+  the JS API's `HostResizeArrayBuffer` / `HostGrowSharedArrayBuffer`
+  (whole pages only, never shrinking, else a `RangeError`) and grow the
+  memory; its `maxByteLength` is the memory's maximum. Every memory buffer
+  carries the `"WebAssembly.Memory"` detach key: `transfer`,
+  `transferToFixedLength`, `transferToImmutable` throw a `TypeError` and a
+  structured-clone transfer a `DataCloneError`. **Shared memories:** an old
+  `SharedArrayBuffer` keeps its length after the memory grows (a
+  fixed-length view of the growable Shared Data Block — `ByteStore::
+  SharedFixed`; shared byte views carry the length they show).
+- **Exotic GC objects:** a struct's or array's JS object is a proxy over
+  a frozen, prototype-less target whose handler throws a `TypeError` on
+  every `set`, `deleteProperty`, `defineProperty`, `preventExtensions`
+  and `setPrototypeOf` — so writes and `delete` throw in sloppy code too,
+  and `Object.preventExtensions`/`seal`/`freeze` fail (WPT `gc/` 36/36).
 - **Harness:** `src/wasm_spec/` has a complete WAT text encoder (all fields and
   abbreviations, identifiers, type uses, folded/flat code, exact float
   literals, SIMD shapes/lanes/shuffles) and a `.wast` runner (`register`,
-  `spectest`, every `assert_*`, lane-wise NaN patterns).
+  `spectest`, every `assert_*`, lane-wise NaN patterns, module
+  definitions/instances).
 - **JS ↔ WASM boundary** (`src/nbexec/wasm.rs`, tests `tests/wasm_js_api.rs`):
   the interpreter owns **one store for every instance** (the spec's model).
   Exported functions, tables, globals and memories are store addresses with one
@@ -670,10 +748,11 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
   under the streams suite's `testharness.js` (which gained `setup(fn)`,
   `assert_implements`, `assert_not_own_property`), each file's `META:
   script` helpers (`wasm-module-builder.js`, …) loaded from the tree, gated
-  by the ledger `tests/wasm-wpt-status.txt`: **1,029 / 1,082 subtests
+  by the ledger `tests/wasm-wpt-status.txt`: **1,066 / 1,082 subtests
   pass** — constructor 347/347, global 145/145, instance 142/142, table
-  95/95, module 49/49, js-string 46/46, gc 31/36, exception 22/22, tag
-  14/14, memory 60/72, function 0/16, jspi 1/21. What the suite fixed:
+  95/95, module 49/49, js-string 46/46, gc 36/36, exception 22/22, tag
+  14/14, memory 72/72, jspi 21/21, top level 77/77, function 0/16. What
+  the suite fixed:
   `validate`/`compile`/`Module`/`instantiate` take only a `BufferSource`
   (a `DataView` too; a plain array is a `TypeError` — the in-repo test262
   fixtures were updated); import objects are read through `[[Get]]` (getters,
@@ -681,8 +760,8 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
   `instantiate(bytes, …)` reads the import object in a later job;
   `ToBigInt64` runs `ToPrimitive`; multi-value import results go through
   the iterator protocol (`next` read once); descriptor dictionaries are read
-  in WebIDL (lexicographic) order, with memory64's `address` (`"i32"` only)
-  and the type-reflection `minimum` alternative to `initial`; `Table`'s
+  in WebIDL (lexicographic) order, with memory64's `address` and the
+  type-reflection `minimum` alternative to `initial`; `Table`'s
   `set`/`grow` tell a missing value from an explicit `undefined`; type
   reflection `type()` on `Global`, `Memory`, `Table`, `Tag`;
   `Exception.getArg` range errors; `traceStack: true` captures the engine's
@@ -698,9 +777,9 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
   **GC at the boundary:** `anyref`/`eqref`/`i31ref`/`structref`/
   `arrayref`/concrete references marshal per the GC JS API — an integral
   Number in the 31-bit range is an `i31` (other values enter `anyref` as
-  internalized host references), a struct/array is an opaque, frozen,
-  prototype-less JS object (one per object, kept alive with it, traced by
-  `WasmGc`), bottom types admit only `null`.
+  internalized host references), a struct/array is an opaque,
+  prototype-less exotic object (one per object, kept alive with it, traced
+  by `WasmGc`; see *Exotic GC objects*), bottom types admit only `null`.
 - **JS API interface objects:** `Module`/`Instance`/`Memory`/`Table`/`Global`/
   `Tag`/`Exception` have real prototypes (`constructor`, `Symbol.toStringTag`
   `"WebAssembly.X"`, WebIDL attributes as accessors and operations as methods
@@ -834,34 +913,41 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
 
 Remaining:
 
-- **Post-MVP proposals (prioritized):** memory64, then stack switching
-  (JSPI: the WPT `jspi/` files fail — `WebAssembly.Suspending`/`promising`
-  need suspendable wasm frames), custom page sizes, branch hinting.
+- **Post-MVP proposals (prioritized):** the core stack-switching proposal
+  (`cont.new`/`resume`/`suspend` — JSPI's suspendable activations are the
+  mechanism it needs), custom page sizes, branch hinting.
+- **Memory64 edges:** a memory64 is still capped at 4 GiB (65,536 pages)
+  at run time — the type admits 2^48 pages, but an instantiation or growth
+  past the cap fails as any over-limit one does — and a table64 at the
+  table-element cap; a shared memory64 broadcast to another agent or
+  structured-cloned arrives as an `i32` memory (the cross-agent handoff
+  carries a `u32` maximum and no address type).
+- **JSPI edges:** while any activation is suspended the store is not
+  collected at all (no wasm entity, wrapper or `externref` token is freed),
+  so a promise that never settles keeps the whole wasm world alive; a
+  precise tracer over suspended stacks (typed slots) would lift that.
+  `Suspending` suspends only the innermost activation (JS frames in
+  between are a `SuspendError`, as the spec requires); there is no
+  `WebAssembly.Function`-based wrapping of `promising` results.
 - **GC edges:** objects are only freed by a store sweep (no generational
   or concurrent collection of wasm objects); packed `i8`/`i16` elements
   take a full 8-byte slot each (an `array.new_data` of bytes is 8× its
   data); an array is capped at the memory cap in slots (2^27 at most).
-  Exported GC objects are frozen ordinary objects, not the GC JS API's
-  exotic objects: in sloppy code a write or `delete` fails silently instead
-  of throwing, and `Object.preventExtensions`/`seal` succeed (5 WPT `gc/`
-  subtests).
 - **Threads edges:** (`node:worker_threads` `postMessage` carries a shared
   `WebAssembly.Memory` and its buffer now: the structured clone of §4.3
   routes them through `wasm_shared_memory_parts` / `wasm_memory_over_shared`.)
-  An old `SharedArrayBuffer` of a grown
-  shared memory reports the new length (its length is the block's); a wait in
-  a lone agent (no pool) times out at once instead of sleeping; without a
-  pool, a wasm notify does not see JS `Atomics.waitAsync` waiters (those are
-  then kept on the agent's own list).
-- **JS API edges** (the WPT ledger's remaining 53): `Memory.prototype.
-  toFixedLengthBuffer`/`toResizableBuffer` (11 subtests; a resizable
-  `ArrayBuffer` over linear memory needs `ArrayBuffer.prototype.resize`/
-  `transfer` hooks for wasm-backed buffers); `WebAssembly.Function` and
-  function type reflection (16 — the js-types proposal is not
+  A wait in a lone agent (no pool) times out at once instead of sleeping;
+  without a pool, a wasm notify does not see JS `Atomics.waitAsync`
+  waiters (those are then kept on the agent's own list). A growable
+  `SharedArrayBuffer` from `toResizableBuffer` re-spans its length-tracking
+  views when this agent reads `memory.buffer` or grows the memory, not
+  when wasm or another agent grows it meanwhile (its `byteLength` is
+  always current); a structured-cloned memory buffer arrives as an
+  ordinary (non-memory) `SharedArrayBuffer`.
+- **JS API edges** (the WPT ledger's remaining 16): `WebAssembly.Function`
+  and function type reflection (16 — the js-types proposal is not
   implemented: Exported Functions keep `Function.prototype`, as the
-  current spec says); JSPI (20); an old `SharedArrayBuffer` of a grown
-  shared memory (1, see *Threads edges*); the exotic GC objects (5, see *GC
-  edges*). `address: "i64"` (memory64) is a `TypeError`.
+  current spec says).
 - **Store lifetime:** a minor collection frees only entities whose wrappers
   died young (external pressure always forces a full one). Exceptions thrown
   inside one long wasm call accumulate until the next collection; memory
@@ -886,8 +972,8 @@ Remaining:
 
 Exit: the upstream spec suite passes for MVP + reference-types + bulk-memory +
 multi-value + sign-ext + sat-conversion (**met**, plus SIMD, relaxed SIMD, tail-call,
-exception handling, threads, multi-memory, extended-const, typed function references and
-GC); the WPT `wasm/jsapi` suite gates the JS API; JS↔WASM round-trips real modules (**met** for live
+exception handling, threads, multi-memory, extended-const, typed function references,
+GC and memory64); the WPT `wasm/jsapi` suite gates the JS API; JS↔WASM round-trips real modules (**met** for live
 tables/globals/memories, externref and re-entrancy); validator rejects
 malformed modules under fuzz (**met** — deterministic mutation, no panics).
 
