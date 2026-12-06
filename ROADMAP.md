@@ -1198,11 +1198,85 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
 
 ### 4.6 CLI / runtime ergonomics (the Bun/Deno bar)
 
-`kataan run file.{js,mjs,cjs,ts?}`, a REPL, `--eval`/`-e`, reading from stdin,
-source-map-aware stack traces, a permissions/sandbox story, and ideally a
-**built-in test runner** + TS/JSX transpile-on-load (Bun/Deno's differentiators).
-TypeScript type-stripping (not checking) on import is the high-value, low-cost
-piece.
+`kataan run file.{js,mjs,cjs,ts,mts,cts}`, a REPL, `--eval`/`-e`, reading from
+stdin, source-map-aware stack traces, a permissions/sandbox story, a
+**built-in test runner** and TS/JSX transpile-on-load (Bun/Deno's
+differentiators).
+
+**Landed — TypeScript type stripping on load** (`src/ts_strip.rs`, alloc-only,
+so the `no_std` core has it too). Node's "erasable syntax" model: type syntax
+is replaced by whitespace, so every kept token keeps its line and column and
+no source map is needed; an erased statement leaves a `;` so ASI cannot fuse
+the lines around it. It is a self-contained walker over JS + TS syntax with
+its own parser-driven scanner (so `/` and `}`-in-templates are decided by the
+grammar, not a heuristic); the JavaScript lexer/parser are untouched.
+TypeScript's look-ahead ambiguities are resolved the way `tsc` does, by
+speculative parsing with rollback (memoised for arrow heads): `f<T>(x)` vs
+`a < b > (c)`, typed arrows vs parenthesised expressions, `a ? (b) : c => d`,
+`infer X extends C ?`. Erased: annotations (incl. `this` parameters,
+definite `!:`, optional `?`), interfaces, type aliases, `declare` (incl.
+`declare global` / `declare module`), generics on declarations / calls /
+`new` / tagged templates / instantiation expressions, `as` / `satisfies` /
+non-null `!`, `<T>expr` assertions (`.ts` has no JSX), `import type` /
+`export type` / type-only specifiers, `implements`, access modifiers,
+`readonly`, `abstract`, `override`, `declare` fields, index signatures,
+overload signatures (bodiless functions and methods), type-only namespaces.
+- **Runtime-meaning constructs are supported, not rejected** (like Node's
+  `--experimental-transform-types`, unlike its default strip-only mode),
+  rewritten in place without adding lines: `enum` / `const enum` (an IIFE
+  with numeric reverse mappings; members may name earlier members),
+  **parameter properties** (field declarations first, `this.x = x` after the
+  top-level `super(…)` in a derived class), and `namespace` / `module` with
+  values (exported `function` / `class` / `const` / `enum` / nested
+  namespaces become properties; merging with a function, class or enum of
+  the same name). `import x = require("m")` → `const`, `export = v` →
+  `module.exports =`.
+- **Rejected with a clear error**: `import x = N.y` aliases, `export import`,
+  exported `let`/`var` or destructuring inside a namespace (`tsc` rewrites
+  their later writes; erasure cannot), `.tsx` (JSX). Decorators are passed
+  through to the JS parser, which accepts and ignores them (no
+  `experimentalDecorators` semantics).
+- **Loading**: `.mts` is ESM, `.cts` CommonJS, `.ts` follows `package.json`
+  `type` and then syntax detection on the stripped text (a `.ts` file with no
+  module syntax runs as CommonJS, as in Node, not as a classic script). The
+  resolver also probes `.ts` / `.mts` / `.cts` and `index.ts`, and a missing
+  `./x.js` falls back to `./x.ts` (the `tsc` convention — a Bun-style
+  leniency Node lacks). `kataan strip FILE` prints what runs.
+- **Verified** against Node 22's `module.stripTypeScriptTypes` on ~25 000
+  real-world `.ts` files (effect, zod, viem/ox, puppeteer, xterm, …):
+  identical output modulo whitespace/`;` on every file Node accepts; of the
+  files Node's strip mode rejects, the ones kataan strips all pass
+  `node --check` except decorator users (Node has no decorators) and
+  isolated-modules violations (`export { SomeType }` without `type`).
+  Fixtures in `testdata/ts/` (`tests/cli_ts.rs`) were recorded from
+  `node --experimental-strip-types` / `--experimental-transform-types`.
+- **Gaps**: no type checking (by design); no JSX/`.tsx`; legacy
+  `experimentalDecorators` / `emitDecoratorMetadata`; a few `tsc`
+  ASI-sensitive edge cases where erasure would let the next line continue an
+  expression (the common ones — a statement ending in an erased type — get an
+  explicit `;`; a multi-line arrow return type moves the `=>` up); columns
+  shift on the lines rewritten for enums / namespaces / parameter
+  properties.
+
+**Landed — built-in test runner.** `node:test` (`src/host/js/test.js`):
+`test` / `it`, `describe` / `suite`, `before` / `after` / `beforeEach` /
+`afterEach` (module, suite and `t.*` level), `skip` / `todo` (options,
+`.skip` / `.todo`, `t.skip()` / `t.todo()`), subtests (`t.test`), async and
+`done`-callback tests, `timeout`, `t.plan` + `t.assert`, `t.diagnostic`,
+`t.signal`, `mock.fn` / `mock.method`; Node's `spec`-reporter layout and
+`process.exitCode = 1` on failure, so `kataan run x.test.js` behaves like
+`node x.test.js`. `kataan test [paths]` discovers files like `node --test`
+(`*.test.*`, `*-test.*`, `*_test.*`, `test-*.*`, `test.*`, anything under
+`test/`; `.js/.mjs/.cjs/.ts/.mts/.cts`; skipping `node_modules` and
+dot-directories), runs each in its own process, sums the per-file summaries,
+and exits 1 on any failure; `--filter` / `--test-name-pattern` /
+`--test-skip-pattern` select tests by name. Tests: `tests/cli_test_runner.rs`
+over `testdata/testrunner/`. Gaps: `only` runs everything (no `--test-only`);
+no TAP / JUnit reporters, coverage, watch mode, snapshot testing,
+`mock.timers` / `mock.module`, or parallel files; a test's uncaught
+asynchronous error (outside its promise) is not attributed to it.
+
+Still open: source-map-aware stack traces, a permission model, JSX.
 
 ---
 
