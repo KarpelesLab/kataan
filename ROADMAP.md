@@ -772,9 +772,25 @@ moving GC. "Complete" means *any* live heap snapshots, reloads zero-copy, and
   (direct `eval`/`with` scopes), `HostFn`, `TemporalData`, objects with embedder
   native state; `Interp::snapshot` also refuses while microtasks are queued.
   Tests: `tests/snapshot_resume.rs` (snapshot mid-iteration / mid-await, restore
-  in a fresh runtime, continue with identical transcripts). Gaps: globals are
-  the target's (a snapshot holds values, not the global environment); private
-  names' process counter is not remapped; host timers are not captured.
+  in a fresh runtime, continue with identical transcripts). Gap: host timers
+  are not captured.
+- **Remaps — done (2026-12, KSNP v6).** *Globals:* `Interp::snapshot` captures
+  the script's global environment — every `var` / function / `let` / `const` /
+  `class` binding and global-object property a pristine interpreter does not
+  hold (or holds something else under now) — in a globals section after the
+  cells, and `restore_snapshot` writes them into the target (an existing
+  binding is assigned, `const` included; a missing one is declared with its
+  kind; a `var` also lands on the global object), so a restored closure reading
+  a global sees the snapshot's value. A global whose value no snapshot can carry
+  (a host object such as `console`) is left out and keeps the target's binding.
+  *Private names:* every `#x` brand id a snapshot mentions (private-name strings
+  and keys, accessor parts included) is remapped on restore to a fresh id from
+  the process counter (`nbvm::fresh_private_name_id`), consistently across the
+  snapshot, so a restored brand cannot collide with one this process minted or
+  will mint. Tests: `tests/snapshot_resume.rs` (globals of every kind, a runtime
+  holding other values, brands vs. classes made before and after the restore),
+  `snapshot::tests::private_brands_are_remapped_on_restore` (a foreign brand
+  id this process would mint later).
 - **Restore-and-execute:** done, with public Rust (`Interp::snapshot` →
   `Result`, `Interp::restore_snapshot`) and C-ABI (`kt_snapshot`/`kt_restore`)
   bindings, and persisted through the store below.
@@ -785,11 +801,30 @@ moving GC. "Complete" means *any* live heap snapshots, reloads zero-copy, and
   tier (`Rc<[u8]>`, shareable read-only) and an optional directory tier.
   Version/flags mismatch or bad checksum → recompile + replace; other-byte-order
   host's entry → **convert once and re-cache**; load → run → evict → reload and
-  new-process reload tested (`tests/artifact_store.rs`). **Remaining:** lazy
-  per-function bodies faulted in on first call; module-local atom remap (KTBC
-  carries names inline today, so there is no atom table to remap); zero-copy
-  mmap of the native-order entry (the decode still copies into `FnProto`s);
-  pages shared across processes; cross-tenant dedup churn test.
+  new-process reload tested (`tests/artifact_store.rs`). **Remaining:**
+  module-local atom remap (KTBC carries names inline today, so there is no atom
+  table to remap).
+- **Lazy bodies, zero-copy, cross-tenant dedup — done (2026-12).** KTBC records
+  carry a body index (envelope flag `FLAG_BODY_INDEX`, additive to v5: a `u32`
+  body length after each op count; flagless artifacts still load eagerly).
+  `FnProto::ops` is an `nbvm::Body` (derefs to `Vec<Op>`):
+  `bytecode::deserialize_lazy` verifies the headers and leaves each body a byte
+  range of the shared artifact, decoded **and verified** on first use (a body
+  failing verification runs as a `TypeError` throw). Artifact bytes are an
+  `artifact::SharedBytes` — an `Rc` heap buffer or, from
+  `ArtifactStore::open_dir_mapped` (Linux x86-64), a read-only `MAP_PRIVATE`
+  mapping of the store file (raw `mmap`/`munmap` syscalls issued like the JIT's
+  page primitives; opt-in because a store file truncated by another process
+  would fault the reader — the store itself only ever replaces files by
+  rename). `load_bytecode` hands every tenant protos reading the *same* buffer,
+  each decoding only the functions it runs; mapped pages are the kernel's page
+  cache, shared across processes. Tests: `bytecode::tests` (only the called
+  bodies fault in, decoded bodies equal the compiled ones, corrupt body →
+  throw, flagless fallback), `tests/artifact_store.rs` (two tenants share one
+  buffer, 40 rounds of load → run → evict churn while an evicted entry's tenant
+  keeps running, dropped tenants release it; mapped tier incl. snapshots and a
+  rename under a live mapping); `tests/artifact_fuzz.rs` drives the lazy loader
+  and faults every body of each mutant in.
 - **Untrusted-load verifier — done.** `bytecode::deserialize_verified`: envelope
   (length, checksum, no trailing bytes) + every register / function / jump and
   handler target / constant, proto headers (params + captures ≤ registers, rest
@@ -805,8 +840,31 @@ moving GC. "Complete" means *any* live heap snapshots, reloads zero-copy, and
   boots an app from a snapshot of its initialized heap (run the code, restore the
   heap, skip the init): a 60k-entry index app boots in 18.5 ms from a 1.3 MiB
   snapshot vs 70.7 ms cold (release, x86-64; `Interp::new` alone is 3.2 ms).
-  **Remaining:** snapshot the *realm itself* (the built-in
-  library and interpreter tables) so `Interp::new` is skipped too.
+- **Realm boot from a template — in-process done (2026-12).**
+  `Interp::new_with_limits` can copy a pristine initialized interpreter
+  (`nbexec::realm_boot`, one template per thread and `Limits`) instead of
+  running `install_globals`: `Realm::fork` copies the heap slot for slot
+  (`Heap::try_clone_with` + `Cell::try_clone`: every handle names the same
+  object), shares immutable shapes and ropes, copies mutable state and starts
+  per-realm caches empty (every `Realm` / `Interp` field is listed, so a new
+  field does not compile until its fork rule is chosen); the global scope gets
+  its own storage and a fresh generation; anything a copy may not share
+  refuses the fork, and the interpreter is built afresh. `KATAAN_REALM_BOOT`:
+  `auto` (default — a thread's second interpreter on, so a one-runtime process
+  pays nothing), `template`, `fresh`. Measured (release, x86-64,
+  `examples/realm_boot.rs`, warm): `Interp::new` 0.314 ms afresh → 0.079 ms
+  from the template (4.0×; drop 0.085 → 0.032 ms); `kataan run empty.js`
+  unchanged (5.58M instructions before and after, ~2 ms). Full Test262
+  (staging) passes 53,374 in all three modes (`fresh` 57.1 s, `template`
+  53.1 s, `auto` 50.1 s wall). `tests/realm_boot.rs`: a template-booted global
+  environment is identical to a fresh one (every global's keys, attributes and
+  value kinds two levels deep), siblings are independent, real programs run,
+  the auto policy. **Remaining:** a *cross-process* realm image (so the CLI's
+  single runtime boots from bytes embedded by `build.rs`): it needs a
+  serialized form of the heap's objects and shapes plus the realm and
+  interpreter fields the fork copies — the fork is its in-memory half. Not
+  worth embedding until that exists: an image restore must beat a 0.3 ms warm
+  `install_globals` to pay.
 
 Exit: an arbitrary initialized heap snapshots, reloads zero-copy (or via one-time
 conversion) and executes; the code-cache passes the load → run → evict → reload +

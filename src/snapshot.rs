@@ -40,6 +40,11 @@
 //! the full table; the realm-only [`capture`](crate::snapshot::capture) knows the realm's own intrinsic
 //! prototypes.
 //!
+//! Beyond the cells, a snapshot carries the script's **global bindings**
+//! ([`Snapshot::globals`], KSNP v6), which `Interp::restore_snapshot` writes
+//! into the target's global environment, and a restore **remaps private-name
+//! brands** to fresh process-unique ids ([`restore_full`]).
+//!
 //! The restore validates everything a forged artifact could abuse — every
 //! reference index, every handle-typed slot's cell kind, typed-array geometry,
 //! suspended frames against the target's function table (pc, registers,
