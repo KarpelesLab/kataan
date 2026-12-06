@@ -16,7 +16,7 @@
 //!
 //! * intermediate values are carried as **double-doubles** (an unevaluated sum
 //!   `hi + lo`, ~106 bits) built from error-free transformations
-//!   ([`two_sum`], [`two_prod`]);
+//!   (`two_sum`, `two_prod`);
 //! * `exp` reduces by `ln 2 / 64` against a table of `2^(j/64)`, `log` by a
 //!   table of reciprocals near `1 + j/128`, and `atan` against `atan(i/64)`, so
 //!   each kernel is a short Taylor series on a tiny interval;
