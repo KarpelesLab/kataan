@@ -62,8 +62,8 @@ pub(crate) use imp::{Completion, IoSender, io_begin, rejection_hook, set_rejecti
 #[cfg(feature = "std")]
 pub use imp::{
     LoopSender, SourceEvent, close_source, handle_uncaught, is_alive, open_source, refresh_timer,
-    run_ticks, set_source_ref, set_timer_ref, set_virtual_time, spawn_blocking, spawn_pool,
-    timer_has_ref, update_loop_time,
+    restore_with_timers, run_ticks, set_source_ref, set_timer_ref, set_virtual_time,
+    snapshot_with_timers, spawn_blocking, spawn_pool, timer_has_ref, update_loop_time,
 };
 
 /// Installs the timer / event-loop globals (and `AbortController` /
@@ -656,6 +656,132 @@ mod imp {
     #[must_use]
     pub fn is_alive() -> bool {
         with_store(|s| s.alive() || !s.ticks.is_empty())
+    }
+
+    // ------------------------------------------------- timers in snapshots
+
+    /// [`Interp::snapshot`] with this thread's **pending timers** captured
+    /// too — the host's opt-in (a plain `Interp::snapshot` leaves them out,
+    /// silently: they live in this store, not in the heap).
+    ///
+    /// Every pending `setTimeout` / `setInterval` is captured in firing order
+    /// (so timers due at the same time keep their order) with its callback,
+    /// extra arguments, id, ref'd state, (clamped) delay, interval period,
+    /// and what was left of its delay at this moment — a *relative* time,
+    /// re-armed against the target's clock by [`restore_with_timers`].
+    /// Callbacks and arguments are heap values captured with the rest of the
+    /// graph: a callback must be something a snapshot can carry (a script
+    /// closure; an embedder function is [`SnapError::Unsupported`](crate::snapshot::SnapError::Unsupported)).
+    ///
+    /// Not captured: event sources and pending I/O (threads and OS handles
+    /// of this process — a restore could not resume them; they are left out
+    /// as in a plain snapshot).
+    ///
+    /// # Errors
+    /// [`SnapError::PendingJobs`](crate::snapshot::SnapError::PendingJobs) while `setImmediate` callbacks or
+    /// `process.nextTick` jobs are queued (as for queued microtasks: take the
+    /// snapshot between loop turns), and whatever
+    /// [`Interp::snapshot_with_timers`] refuses.
+    ///
+    /// [`Interp::snapshot`]: crate::nbexec::Interp::snapshot
+    /// [`Interp::snapshot_with_timers`]: crate::nbexec::Interp::snapshot_with_timers
+    pub fn snapshot_with_timers(
+        interp: &mut Interp,
+        roots: &[NanBox],
+    ) -> Result<Vec<u8>, crate::snapshot::SnapError> {
+        let pending = with_store(|s| {
+            if !s.immediates.is_empty() || !s.ticks.is_empty() {
+                return Err(crate::snapshot::SnapError::PendingJobs);
+            }
+            let now = s.real_now().max(s.now);
+            Ok(s.order
+                .values()
+                .filter_map(|id| s.timers.get(id))
+                .map(|t| {
+                    (
+                        t.id,
+                        (t.due - now).max(0.0),
+                        t.delay,
+                        t.period,
+                        t.refed,
+                        t.cb,
+                        t.args.clone(),
+                    )
+                })
+                .collect::<Vec<_>>())
+        })?;
+        let timers: Vec<crate::snapshot::HostTimer> = pending
+            .into_iter()
+            .map(|(id, remaining, delay, period, refed, cb, args)| {
+                let val = |i: u32| interp.persistent(i).unwrap_or_else(NanBox::undefined);
+                crate::snapshot::HostTimer {
+                    id,
+                    remaining,
+                    delay,
+                    period,
+                    refed,
+                    callback: val(cb),
+                    args: args.iter().map(|a| val(*a)).collect(),
+                }
+            })
+            .collect();
+        interp.snapshot_with_timers(roots, &timers)
+    }
+
+    /// [`Interp::restore_snapshot`] that also **re-arms** the snapshot's
+    /// timers (from [`snapshot_with_timers`]) in this thread's loop — call it
+    /// after [`install`](super::install), which resets the store. Each timer
+    /// is due its captured remaining delay from now (the loop's clock), in
+    /// the captured order, with the same callback, arguments, period, ref'd
+    /// state and **id**: the restored heap holds the ids the program kept
+    /// (a number, or the `_id` of a Node `Timeout` object), so
+    /// `clearTimeout` / `clearInterval` from restored code cancels the
+    /// re-armed timer. Ids this loop hands out afterwards start above them.
+    /// A snapshot without timers restores exactly as `restore_snapshot`.
+    ///
+    /// # Errors
+    /// As [`Interp::restore_snapshot`];
+    /// [`SnapError::BadValue`](crate::snapshot::SnapError::BadValue) when a
+    /// captured id names a timer or immediate already pending here (ids live
+    /// in the restored heap as plain numbers, so they cannot be remapped) —
+    /// checked before anything is restored.
+    ///
+    /// [`Interp::restore_snapshot`]: crate::nbexec::Interp::restore_snapshot
+    pub fn restore_with_timers(
+        interp: &mut Interp,
+        bytes: &[u8],
+    ) -> Result<Vec<NanBox>, crate::snapshot::SnapError> {
+        let snap = crate::snapshot::deserialize(bytes)?;
+        let clash = with_store(|s| {
+            snap.timers
+                .iter()
+                .any(|t| s.timers.contains_key(&t.id) || s.immediates.contains_key(&t.id))
+        });
+        let mut ids = alloc::collections::BTreeSet::new();
+        if clash || !snap.timers.iter().all(|t| t.id != 0 && ids.insert(t.id)) {
+            return Err(crate::snapshot::SnapError::BadValue("timer id in use"));
+        }
+        let (roots, timers) = interp.restore_parsed_snapshot_with_timers(&snap)?;
+        for t in timers {
+            let args: Vec<u32> = t.args.iter().map(|a| interp.persist(*a)).collect();
+            let cb = interp.persist(t.callback);
+            with_store(|s| {
+                let due = s.real_now().max(s.now) + t.remaining;
+                let seq = s.next_seq();
+                s.next_id = s.next_id.max(t.id);
+                s.insert(TimerEntry {
+                    id: t.id,
+                    due,
+                    seq,
+                    cb,
+                    args,
+                    delay: t.delay,
+                    period: t.period,
+                    refed: t.refed,
+                });
+            });
+        }
+        Ok(roots)
     }
 
     /// The `process.nextTick` wiring, in JS over the host primitives

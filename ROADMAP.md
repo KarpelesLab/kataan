@@ -791,8 +791,30 @@ moving GC. "Complete" means *any* live heap snapshots, reloads zero-copy, and
   (direct `eval`/`with` scopes), `HostFn`, `TemporalData`, objects with embedder
   native state; `Interp::snapshot` also refuses while microtasks are queued.
   Tests: `tests/snapshot_resume.rs` (snapshot mid-iteration / mid-await, restore
-  in a fresh runtime, continue with identical transcripts). Gap: host timers
-  are not captured.
+  in a fresh runtime, continue with identical transcripts).
+- **Host timers — done (2026-12, opt-in, KSNP v6 + flag 1).** A plain
+  `Interp::snapshot` leaves the host's pending timers out (silently: they live
+  in the event loop's store, not the heap) and writes the same bytes as before.
+  `host::timers::snapshot_with_timers` captures every pending `setTimeout` /
+  `setInterval` in firing order — callback and extra arguments as heap values
+  of the snapshot, id, ref'd state, delay, interval period and the *remaining*
+  delay — into an optional timers section behind envelope flag
+  `snapshot::FLAG_TIMERS` (older builds reject the flag; timer-less snapshots
+  stay flagless). `host::timers::restore_with_timers` restores the heap and
+  re-arms them in the target's loop, due their remaining delay from the
+  target's clock, in the captured order, **with the same ids** (the ids live
+  in the restored heap as plain numbers or a Node `Timeout`'s `_id`, so
+  `clearTimeout` from restored code still works; later ids start above them).
+  A captured id already pending in the target refuses the restore before
+  anything is restored (ids cannot be remapped inside the heap). Refused:
+  pending `setImmediate` / `process.nextTick` jobs (`PendingJobs`, as for
+  microtasks). Left out: event sources and in-flight I/O (threads and OS
+  handles of the source process). Lower-level: `Interp::snapshot_with_timers`
+  / `restore_parsed_snapshot_with_timers` take and return
+  `snapshot::HostTimer`s for an embedder with its own loop. Tests:
+  `tests/snapshot_resume.rs` (intervals, equal-deadline ties, args, unref,
+  `clearTimeout` after restore, the no-opt-in paths, refusals),
+  `snapshot::tests::timers_section_round_trips_behind_its_flag`.
 - **Remaps — done (2026-12, KSNP v6).** *Globals:* `Interp::snapshot` captures
   the script's global environment — every `var` / function / `let` / `const` /
   `class` binding and global-object property a pristine interpreter does not

@@ -342,3 +342,152 @@ fn private_brands_restore_consistently() {
     );
     assert_eq!(show(&mut b, "Box === snap[0]"), "true");
 }
+
+// --- host timers (opt-in: `kataan::host::timers::snapshot_with_timers`) ---
+
+use kataan::host::timers;
+
+/// A runtime with the host timer layer on a virtual clock (idle waits for a
+/// timer jump the clock, so the tests do not sleep).
+fn timer_runtime() -> Interp {
+    let mut i = Interp::new();
+    timers::install(&mut i);
+    timers::set_virtual_time(true);
+    timers::update_loop_time();
+    i
+}
+
+/// What the event loop prints from here on.
+fn loop_output(i: &mut Interp) -> Vec<String> {
+    let before = i.output().len();
+    timers::run_event_loop(i).expect("event loop");
+    i.output()[before..]
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The code both runtimes hold (a snapshot needs the same code in its
+/// target); only the source runtime calls `schedule()`. Delays are seconds
+/// apart (free on the virtual clock), so the real time a debug build spends
+/// running the scripts cannot reorder them.
+const TIMER_DEFS: &str = "var state = { n: 0 }, iv, cancel, lazy;
+     function log(tag, a, b) { state.n++; console.log(tag + ':' + a + ':' + b + ':' + state.n); }
+     function schedule() {
+         setTimeout(log, 3500, 'late', 1, [2, 3]);
+         iv = setInterval(function (x) {
+             log('iv', x, state.n);
+             if (state.n >= 6) clearInterval(iv);
+         }, 1000, 'X');
+         setTimeout(log, 1000, 'tieA', 'a', 0);
+         setTimeout(log, 1000, 'tieB', { b: 1 }.b, 0);
+         cancel = setTimeout(log, 2500, 'cancelled', 0, 0);
+         lazy = setTimeout(log, 500000, 'unref', 0, 0);
+         return state;
+     }";
+
+const TIMER_SCHEDULE: &str = "schedule()";
+
+#[test]
+fn pending_timers_restore_and_fire_in_order() {
+    // Runtime A: schedule, snapshot with the timers, then run its own loop
+    // (after clearing one timer) for the expected transcript.
+    let mut a = timer_runtime();
+    run(&mut a, TIMER_DEFS);
+    let root = run(&mut a, TIMER_SCHEDULE);
+    let lazy = show(&mut a, "lazy").parse::<u64>().expect("numeric id");
+    assert!(timers::set_timer_ref(lazy, false));
+    let bytes = timers::snapshot_with_timers(&mut a, &[root]).expect("snapshot");
+    run(&mut a, "clearTimeout(cancel)");
+    let expected = loop_output(&mut a);
+    drop(a);
+    assert_eq!(
+        expected,
+        [
+            "iv:X:0:1",
+            "tieA:a:0:2",
+            "tieB:1:0:3",
+            "iv:X:3:4",
+            "iv:X:4:5",
+            "late:1:2,3:6",
+            "iv:X:6:7",
+        ]
+    );
+
+    // Runtime B: the same code, none of A's timers; the restore re-arms them
+    // (ids kept, so `clearTimeout(cancel)` still cancels its timer).
+    let mut b = timer_runtime();
+    run(&mut b, TIMER_DEFS);
+    let restored = timers::restore_with_timers(&mut b, &bytes).expect("restore");
+    assert_eq!(restored.len(), 1);
+    assert!(
+        !timers::timer_has_ref(lazy),
+        "the unref'd timer stays unref'd"
+    );
+    assert!(timers::is_alive());
+    run(&mut b, "clearTimeout(cancel)");
+    assert_eq!(loop_output(&mut b), expected);
+    // Restored state is the snapshot's (the root and the `state` global).
+    b.declare_global("snap", restored[0]);
+    assert_eq!(show(&mut b, "snap === state && state.n"), "7");
+    // New ids continue above the restored ones.
+    let fresh = show(&mut b, "setTimeout(function () {}, 1)");
+    assert!(fresh.parse::<u64>().unwrap() > lazy);
+}
+
+#[test]
+fn timers_are_left_out_without_the_opt_in() {
+    let mut a = timer_runtime();
+    run(&mut a, TIMER_DEFS);
+    let root = run(&mut a, TIMER_SCHEDULE);
+    let plain = a.snapshot(&[root]).expect("snapshot");
+    // No timers section: the envelope's flags are 0, as earlier builds wrote.
+    assert_eq!(&plain[8..12], &[0, 0, 0, 0]);
+    let with = timers::snapshot_with_timers(&mut a, &[root]).expect("snapshot");
+    assert_ne!(&with[8..12], &[0, 0, 0, 0]);
+    drop(a);
+
+    let mut b = timer_runtime();
+    run(&mut b, TIMER_DEFS);
+    b.restore_snapshot(&plain).expect("restore");
+    assert!(!timers::is_alive());
+    assert!(loop_output(&mut b).is_empty());
+    // A plain restore of a timer-bearing snapshot ignores its timers too.
+    let mut c = timer_runtime();
+    run(&mut c, TIMER_DEFS);
+    c.restore_snapshot(&with).expect("restore");
+    assert!(!timers::is_alive());
+    // ... and the opt-in restore of a timer-less snapshot arms nothing.
+    let mut d = timer_runtime();
+    run(&mut d, TIMER_DEFS);
+    timers::restore_with_timers(&mut d, &plain).expect("restore");
+    assert!(!timers::is_alive());
+}
+
+#[test]
+fn timer_snapshots_refuse_what_they_cannot_carry() {
+    // Queued immediates / nextTicks: snapshot between loop turns.
+    let mut a = timer_runtime();
+    run(&mut a, TIMER_DEFS);
+    let root = run(&mut a, "setImmediate(log, 'i', 0, 0); state");
+    assert_eq!(
+        timers::snapshot_with_timers(&mut a, &[root]),
+        Err(SnapError::PendingJobs)
+    );
+    drop(a);
+    // A captured id already pending in the target: refused before restoring.
+    let mut a = timer_runtime();
+    run(&mut a, TIMER_DEFS);
+    let root = run(&mut a, "setTimeout(log, 10, 't', 0, 0); state");
+    let bytes = timers::snapshot_with_timers(&mut a, &[root]).expect("snapshot");
+    drop(a);
+    let mut b = timer_runtime();
+    run(&mut b, TIMER_DEFS);
+    run(&mut b, "setTimeout(function () {}, 10)");
+    assert_eq!(
+        timers::restore_with_timers(&mut b, &bytes),
+        Err(SnapError::BadValue("timer id in use"))
+    );
+    assert_eq!(show(&mut b, "state.n"), "0", "nothing was restored");
+}
