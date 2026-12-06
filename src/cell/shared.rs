@@ -189,11 +189,19 @@ impl SharedBlock {
     /// a CAS loop, so the word's other bytes keep any concurrent write).
     #[inline]
     fn write_partial(&self, wi: usize, bo: usize, src: &[u8]) {
-        let _ = self.words[wi].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
-            let mut b = w.to_ne_bytes();
+        // An explicit CAS loop (`fetch_update` is deprecated on newer Rust and
+        // its replacement is newer than the MSRV).
+        let word = &self.words[wi];
+        let mut cur = word.load(Ordering::Relaxed);
+        loop {
+            let mut b = cur.to_ne_bytes();
             b[bo..bo + src.len()].copy_from_slice(src);
-            Some(u64::from_ne_bytes(b))
-        });
+            let next = u64::from_ne_bytes(b);
+            match word.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(seen) => cur = seen,
+            }
+        }
     }
 
     /// Byte `i`, or `None` past the length (a plain, racy read).
@@ -343,10 +351,19 @@ impl SharedBlock {
         mut f: impl FnMut(u64) -> Option<u64>,
     ) -> Option<u64> {
         let (wi, bo) = self.element(off, size)?;
-        let w = match self.words[wi].fetch_update(Ordering::SeqCst, Ordering::SeqCst, |w| {
-            f(Self::extract(w, bo, size)).map(|v| Self::insert(w, bo, size, v))
-        }) {
-            Ok(w) | Err(w) => w,
+        // An explicit CAS loop, as `write_partial`: the previous word, whether
+        // `f` stored a new value or declined (`None`).
+        let word = &self.words[wi];
+        let mut cur = word.load(Ordering::SeqCst);
+        let w = loop {
+            let Some(v) = f(Self::extract(cur, bo, size)) else {
+                break cur;
+            };
+            let next = Self::insert(cur, bo, size, v);
+            match word.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(prev) => break prev,
+                Err(seen) => cur = seen,
+            }
         };
         Some(Self::extract(w, bo, size))
     }
