@@ -85,12 +85,7 @@ pub(super) fn lean_resume(
     let regs = unsafe { core::slice::from_raw_parts_mut(ptr, rlen) };
     // A resumed async function's frame (V8 shows it as an ordinary one:
     // only the callers awaiting it would be `at async f`).
-    let frame = ctx.realm.push_frame(
-        u32::try_from(id).unwrap_or(u32::MAX),
-        0,
-        NanBox::undefined(),
-        NanBox::undefined(),
-    );
+    let frame = super::push_resumed_frame(ctx, proto, id, controller, regs);
     let r = loop {
         ctx.realm.vm_gen_running.push(fh);
         let run = jit_tier::run_generator_body_in_place(ctx, table, &jit, regs, pc, &mut handlers);
@@ -137,7 +132,7 @@ pub(super) fn lean_resume(
                 // the general resumption.)
                 if let Some(w) = settled {
                     // (Its frame record is the general resumption's.)
-                    ctx.realm.pop_frame(frame);
+                    super::pop_resumed_frame(ctx, frame);
                     break super::resume_parked(ctx, table, controller, fh, w);
                 }
                 break match with_host(ctx, |h| h.await_resume(value, fns)) {
@@ -165,7 +160,7 @@ pub(super) fn lean_resume(
             }
         }
     };
-    ctx.realm.pop_frame(frame);
+    super::pop_resumed_frame(ctx, frame);
     ctx.frame_shadow.truncate(mark);
     Lean::Done(r)
 }

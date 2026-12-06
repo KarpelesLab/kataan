@@ -219,6 +219,13 @@ impl FrameRec {
     pub const EVAL: u32 = 4;
     /// The callee of a proper tail call, above the caller it replaced.
     pub const TAIL: u32 = 8;
+    /// A built-in function's activation (`at Array.map (<anonymous>)`): its
+    /// `func` is [`FrameRec::NATIVE_FUNC`], its `callee` the built-in (or a
+    /// [`crate::nbvm::stack_trace::NativeName`] code when the VM runs one
+    /// without its function value at hand) and its `this` the receiver.
+    pub const NATIVE: u32 = 16;
+    /// The `func` of a [`FrameRec::NATIVE`] record (no VM function's id).
+    pub const NATIVE_FUNC: u32 = u32::MAX - 1;
 
     /// The site word of bytecode pc `pc`.
     #[inline(always)]
@@ -884,6 +891,12 @@ pub struct Realm {
     /// the [`Self::vm_frames`] depth of that frame. The frame's unwinding
     /// fills the position in ([`Realm::patch_stack_site`]).
     pub vm_stack_patch: Option<(u64, usize, usize)>,
+    /// The async function (or async generator) a promise job resumed, while
+    /// it runs: the [`Self::vm_frames`] index of its record and its frame
+    /// cell (or generator), from whose result promise a stack trace follows
+    /// the chain of async functions awaiting it (`at async f`). `None`
+    /// outside such a job.
+    pub vm_resumed: Option<(usize, NanBox)>,
     /// The frame cells of the sync generators whose compiled body runs on
     /// the register file left in its cell (`nbvm::gen_fast`), innermost
     /// last. Compiled code stores into those registers under no write
@@ -1313,6 +1326,32 @@ impl Realm {
         (mark, site)
     }
 
+    /// Enters the activation of the built-in `callee` (with receiver `this`;
+    /// `construct`: a `[[Construct]]`) in the stack-trace records, when VM
+    /// code is running (a built-in the host calls on its own needs none):
+    /// what [`Self::pop_frame`] restores, or `None` when nothing was entered.
+    #[inline]
+    pub fn push_native_frame(
+        &mut self,
+        callee: NanBox,
+        this: NanBox,
+        construct: bool,
+    ) -> Option<(usize, u64)> {
+        if self.vm_frames.is_empty() {
+            return None;
+        }
+        let flags = FrameRec::NATIVE | if construct { FrameRec::CONSTRUCT } else { 0 };
+        Some(self.push_frame(FrameRec::NATIVE_FUNC, flags, this, callee))
+    }
+
+    /// Leaves what [`Self::push_native_frame`] entered.
+    #[inline]
+    pub fn pop_native_frame(&mut self, mark: Option<(usize, u64)>) {
+        if let Some(m) = mark {
+            self.pop_frame(m);
+        }
+    }
+
     /// Leaves the activation [`Self::push_frame`] entered (and any above
     /// it): the caller is innermost again, at the site it called from.
     #[inline(always)]
@@ -1403,6 +1442,7 @@ impl Realm {
             vm_frames: Vec::new(),
             vm_site: 0,
             vm_stack_patch: None,
+            vm_resumed: None,
             vm_gen_running: Vec::new(),
             vm_gen_native: [0; GEN_NATIVE_MAX],
             vm_gen_native_n: 0,

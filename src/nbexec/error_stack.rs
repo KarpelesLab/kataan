@@ -73,11 +73,13 @@ const CS_COL: usize = 4;
 const CS_FLAGS: usize = 5;
 const CS_THIS: usize = 6;
 const CS_TEXT: usize = 7;
+const CS_PROMISE_INDEX: usize = 8;
 
 const CSF_CONSTRUCT: u32 = 1;
 const CSF_ASYNC: u32 = 2;
 const CSF_EVAL: u32 = 4;
 const CSF_TOPLEVEL: u32 = 8;
+const CSF_PROMISE_ALL: u32 = 16;
 
 impl Interp {
     /// The running realm's `%Error%` constructor.
@@ -200,7 +202,14 @@ impl Interp {
         raw: Option<Handle>,
     ) -> Result<NanBox, ExecError> {
         let global = self.global_this.as_handle().map(Handle::from_raw);
-        let frames = raw.map_or_else(Vec::new, |r| stack_trace::frames_of(&self.realm, r, global));
+        let tag = self
+            .well_known_symbols
+            .get("toStringTag")
+            .copied()
+            .map(|s| self.member_key(s));
+        let frames = raw.map_or_else(Vec::new, |r| {
+            stack_trace::frames_of(&self.realm, r, global, tag.as_deref())
+        });
         if !self.in_prepare_stack
             && let Some(ctor) = self.error_ctor_handle()
             && let Some(prep) = self.realm.get_property(ctor, "prepareStackTrace")
@@ -353,6 +362,9 @@ impl Interp {
         if f.is_toplevel {
             flags |= CSF_TOPLEVEL;
         }
+        if f.promise_index.is_some() {
+            flags |= CSF_PROMISE_ALL;
+        }
         let (line, col) = f
             .line_col
             .map_or((NanBox::null(), NanBox::null()), |(l, c)| {
@@ -368,6 +380,8 @@ impl Interp {
             NanBox::number(f64::from(flags)),
             f.this,
             s(self, Some(&text)),
+            f.promise_index
+                .map_or(NanBox::null(), |i| NanBox::number(f64::from(i))),
         ];
         let arr = self.realm.new_array(data);
         self.realm
@@ -385,7 +399,7 @@ impl Interp {
             .and_then(|v| v.as_handle())
             .map(Handle::from_raw)
             .and_then(|a| self.realm.array_elements(a).map(<[NanBox]>::to_vec));
-        let Some(d) = data.filter(|d| d.len() > CS_TEXT) else {
+        let Some(d) = data.filter(|d| d.len() > CS_PROMISE_INDEX) else {
             return Err(self.type_error("CallSite method called on a non-CallSite"));
         };
         let flags = d[CS_FLAGS].as_number().unwrap_or(0.0) as u32;
@@ -403,7 +417,8 @@ impl Interp {
                     d[CS_TYPE_NAME]
                 }
             }
-            "getFunction" | "getEvalOrigin" | "getPromiseIndex" => NanBox::undefined(),
+            "getFunction" | "getEvalOrigin" => NanBox::undefined(),
+            "getPromiseIndex" => d[CS_PROMISE_INDEX],
             "getFunctionName" | "getMethodName" => d[CS_FN_NAME],
             "getFileName" | "getScriptNameOrSourceURL" => d[CS_FILE],
             "getLineNumber" | "getEnclosingLineNumber" => d[CS_LINE],
@@ -412,7 +427,8 @@ impl Interp {
             "isEval" => b(CSF_EVAL),
             "isConstructor" => b(CSF_CONSTRUCT),
             "isAsync" => b(CSF_ASYNC),
-            "isNative" | "isPromiseAll" => NanBox::boolean(false),
+            "isPromiseAll" => b(CSF_PROMISE_ALL),
+            "isNative" => NanBox::boolean(false),
             _ => d[CS_TEXT],
         })
     }

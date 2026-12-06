@@ -38,6 +38,9 @@ pub struct FnDebug {
     pub positions: Positions,
     /// The script the function came from.
     pub origin: Option<Rc<ScriptOrigin>>,
+    /// The register holding the activation's `this` (a suspended async
+    /// function's receiver, read from its frame cell).
+    pub this_reg: u32,
 }
 
 impl FnDebug {
@@ -47,6 +50,7 @@ impl FnDebug {
         Self {
             positions: p.positions.clone(),
             origin: p.origin.clone(),
+            this_reg: u32::try_from(p.n_params + p.n_captures).unwrap_or(u32::MAX),
         }
     }
 }
@@ -114,6 +118,248 @@ fn frame_vals(
     ]
 }
 
+/// A built-in the VM runs itself, without its function value at hand (an
+/// array's `map` loop, `JSON.parse`): a [`FrameRec::NATIVE`] record's
+/// `callee` is its code as a Number, naming it by [`NativeName::parts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NativeName {
+    /// `JSON.parse`.
+    JsonParse,
+    /// `JSON.stringify`.
+    JsonStringify,
+    /// `Array.from`.
+    ArrayFrom,
+    /// `Object.keys`.
+    ObjectKeys,
+    /// `Object.values`.
+    ObjectValues,
+    /// `Object.entries`.
+    ObjectEntries,
+    /// `String(…)`.
+    String,
+    /// `Number(…)`.
+    Number,
+    /// `forEach` of the receiver (an array, a `Map`, a `Set`).
+    ForEach,
+    /// `Array.prototype.map`.
+    Map,
+    /// `Array.prototype.filter`.
+    Filter,
+    /// `Array.prototype.some`.
+    Some,
+    /// `Array.prototype.every`.
+    Every,
+    /// `Array.prototype.find`.
+    Find,
+    /// `Array.prototype.findIndex`.
+    FindIndex,
+    /// `Array.prototype.findLast`.
+    FindLast,
+    /// `Array.prototype.findLastIndex`.
+    FindLastIndex,
+    /// `Array.prototype.reduce`.
+    Reduce,
+    /// `Array.prototype.reduceRight`.
+    ReduceRight,
+    /// `Array.prototype.flatMap`.
+    FlatMap,
+    /// `Array.prototype.sort`.
+    Sort,
+    /// `Array.prototype.toSorted`.
+    ToSorted,
+    /// `String.prototype.replace`.
+    Replace,
+    /// `String.prototype.replaceAll`.
+    ReplaceAll,
+}
+
+impl NativeName {
+    const ALL: [Self; 24] = [
+        Self::JsonParse,
+        Self::JsonStringify,
+        Self::ArrayFrom,
+        Self::ObjectKeys,
+        Self::ObjectValues,
+        Self::ObjectEntries,
+        Self::String,
+        Self::Number,
+        Self::ForEach,
+        Self::Map,
+        Self::Filter,
+        Self::Some,
+        Self::Every,
+        Self::Find,
+        Self::FindIndex,
+        Self::FindLast,
+        Self::FindLastIndex,
+        Self::Reduce,
+        Self::ReduceRight,
+        Self::FlatMap,
+        Self::Sort,
+        Self::ToSorted,
+        Self::Replace,
+        Self::ReplaceAll,
+    ];
+
+    /// The record `callee` naming it.
+    #[must_use]
+    pub fn code(self) -> NanBox {
+        NanBox::number(f64::from(self as u8))
+    }
+
+    /// The built-in method a call by the name `key` runs (an array's
+    /// higher-order method, a string's `replace`).
+    #[must_use]
+    pub fn of_method(key: &[u8]) -> Option<Self> {
+        Some(match key {
+            b"forEach" => Self::ForEach,
+            b"map" => Self::Map,
+            b"filter" => Self::Filter,
+            b"some" => Self::Some,
+            b"every" => Self::Every,
+            b"find" => Self::Find,
+            b"findIndex" => Self::FindIndex,
+            b"findLast" => Self::FindLast,
+            b"findLastIndex" => Self::FindLastIndex,
+            b"reduce" => Self::Reduce,
+            b"reduceRight" => Self::ReduceRight,
+            b"flatMap" => Self::FlatMap,
+            b"sort" => Self::Sort,
+            b"toSorted" => Self::ToSorted,
+            b"replace" => Self::Replace,
+            b"replaceAll" => Self::ReplaceAll,
+            _ => return None,
+        })
+    }
+
+    /// Its frame's receiver type (`None`: the receiver's; empty: a plain
+    /// call) and function name.
+    fn parts(self) -> (Option<&'static str>, &'static str) {
+        match self {
+            Self::JsonParse => (Some("JSON"), "parse"),
+            Self::JsonStringify => (Some("JSON"), "stringify"),
+            Self::ArrayFrom => (Some("Function"), "from"),
+            Self::ObjectKeys => (Some("Function"), "keys"),
+            Self::ObjectValues => (Some("Function"), "values"),
+            Self::ObjectEntries => (Some("Function"), "entries"),
+            Self::String => (Some(""), "String"),
+            Self::Number => (Some(""), "Number"),
+            Self::ForEach => (None, "forEach"),
+            Self::Map => (None, "map"),
+            Self::Filter => (None, "filter"),
+            Self::Some => (None, "some"),
+            Self::Every => (None, "every"),
+            Self::Find => (None, "find"),
+            Self::FindIndex => (None, "findIndex"),
+            Self::FindLast => (None, "findLast"),
+            Self::FindLastIndex => (None, "findLastIndex"),
+            Self::Reduce => (None, "reduce"),
+            Self::ReduceRight => (None, "reduceRight"),
+            Self::FlatMap => (None, "flatMap"),
+            Self::Sort => (None, "sort"),
+            Self::ToSorted => (None, "toSorted"),
+            Self::Replace => (None, "replace"),
+            Self::ReplaceAll => (None, "replaceAll"),
+        }
+    }
+}
+
+/// The raw-array function id of a built-in's frame (see
+/// [`FrameRec::NATIVE`]).
+const NATIVE_FRAME: f64 = -3.0;
+
+/// The raw-array function id of a `Promise` combinator's frame
+/// (`at async Promise.all (index i)`): its pc slot holds the index, its
+/// column slot the combinator (see [`crate::nbexec::promise::combinator_of_reaction`]).
+const COMBINATOR_FRAME: f64 = -2.0;
+
+/// The async activation one reaction of a promise resumes: the suspended
+/// async function's frame cell an `await` registered it for.
+fn awaiting_cell(realm: &Realm, r: &crate::cell::Reaction) -> Option<Handle> {
+    let h = Handle::from_raw(r.on_fulfilled.as_handle()?);
+    if r.resume {
+        return realm.vm_frame(h).map(|_| h);
+    }
+    match realm.bound_native_at(h) {
+        Some((crate::nbexec::N_ASYNC_RESUME_FULFILL, t)) => realm.vm_frame(t).map(|_| t),
+        _ => None,
+    }
+}
+
+/// Appends to `vals`, up to `limit` frames in all, the chain of async
+/// functions awaiting the one whose frame cell is `holder` (the activation
+/// a promise job resumed): from its result promise, the one async function
+/// whose `await` is that promise's only reaction (`at async f`, at that
+/// `await`), then the one awaiting that function's promise, and so on — or
+/// a `Promise.all`-like combinator (`at async Promise.all (index i)`),
+/// continued from the promise it settles, or the promise this one resolves
+/// (an async function returning it), continued from there. Nothing runs
+/// and nothing is allocated: only the reactions the promises hold are read.
+fn async_chain(realm: &Realm, holder: NanBox, vals: &mut Vec<NanBox>, limit: usize) {
+    let Some(mut promise) = holder
+        .as_handle()
+        .and_then(|h| realm.vm_frame(Handle::from_raw(h)))
+        .map(|f| f.aux)
+    else {
+        return;
+    };
+    // (A promise resolved with another adds no frame: the walk is bounded
+    // by steps as well as by frames.)
+    for _ in 0..limit.saturating_mul(2).min(1 << 16) {
+        if vals.len() >= limit * SLOTS {
+            return;
+        }
+        let Some(state) = promise
+            .as_handle()
+            .and_then(|h| realm.promise_state(Handle::from_raw(h)))
+        else {
+            return;
+        };
+        let [r] = state.reactions.as_slice() else {
+            return;
+        };
+        if let Some(cell) = awaiting_cell(realm, r) {
+            let Some(f) = realm.vm_frame(cell) else {
+                return;
+            };
+            let this = realm
+                .vm_fn_pos
+                .get(f.func as usize)
+                .and_then(|d| f.regs.get(d.this_reg as usize))
+                .copied()
+                .unwrap_or(NanBox::undefined());
+            // (The cell's pc is the resumption's, just past the `await`.)
+            vals.extend_from_slice(&frame_vals(
+                f.func,
+                Some(f.pc.saturating_sub(1)),
+                FrameRec::ASYNC,
+                this,
+                f.callee,
+            ));
+            promise = f.aux;
+        } else if let Some((kind, next, index)) =
+            crate::nbexec::promise::combinator_of_reaction(realm, r.on_fulfilled, r.on_rejected)
+        {
+            vals.extend_from_slice(&[
+                NanBox::number(COMBINATOR_FRAME),
+                NanBox::number(f64::from(index)),
+                NanBox::number(f64::from(FrameRec::ASYNC)),
+                NanBox::undefined(),
+                NanBox::number(f64::from(kind)),
+                NanBox::undefined(),
+            ]);
+            promise = next;
+        } else if let Some(next) =
+            crate::nbexec::promise::resolved_by_reaction(realm, r.on_fulfilled)
+        {
+            promise = next;
+        } else {
+            return;
+        }
+    }
+}
+
 /// Captures at most `limit` of the live activations, innermost first, into
 /// the internal array an error keeps. `skip`: drop every activation up to
 /// and including the innermost one of that function (`captureStackTrace`'s
@@ -148,6 +394,17 @@ pub fn capture(
         }
         if vals.len() >= limit * SLOTS {
             break;
+        }
+        if f.flags & FrameRec::NATIVE != 0 {
+            vals.extend_from_slice(&[
+                NanBox::number(NATIVE_FRAME),
+                NanBox::number(-1.0),
+                NanBox::number(f64::from(f.flags)),
+                f.this,
+                NanBox::number(0.0),
+                f.callee,
+            ]);
+            continue;
         }
         let mut pc = site_pc(site);
         // A compiled-code site: the activations its op runs in. Those of
@@ -199,6 +456,14 @@ pub fn capture(
         } else {
             vals.extend_from_slice(&frame_vals(f.func, pc, f.flags, f.this, f.callee));
         }
+        // The activation a promise job resumed: below it is the job loop,
+        // and after it come the async functions awaiting it.
+        if let Some((at, holder)) = realm.vm_resumed
+            && at == i
+        {
+            async_chain(realm, holder, &mut vals, limit);
+            break;
+        }
     }
     if vals.is_empty() {
         return None;
@@ -233,6 +498,10 @@ pub struct FrameInfo {
     pub this: NanBox,
     /// The function id (`None` for an eval body).
     pub func: Option<u32>,
+    /// A `Promise.all` / `allSettled` / `any` frame: the element's index.
+    pub promise_index: Option<u32>,
+    /// A built-in's frame (`at Array.map (<anonymous>)`).
+    pub is_native: bool,
 }
 
 impl FrameInfo {
@@ -250,6 +519,10 @@ impl FrameInfo {
     /// The frame's text after `at ` (a `CallSite`'s `toString`).
     #[must_use]
     pub fn render(&self) -> String {
+        if let Some(i) = self.promise_index {
+            let name = self.function_name.as_deref().unwrap_or("Promise.all");
+            return alloc::format!("async {name} (index {i})");
+        }
         let loc = self.location();
         let fname = self.function_name.as_deref().filter(|n| !n.is_empty());
         let mut name = if self.is_construct {
@@ -264,7 +537,10 @@ impl FrameInfo {
         } else {
             String::from(fname.unwrap_or(""))
         };
-        if self.is_async && !name.is_empty() {
+        if self.is_async {
+            if name.is_empty() {
+                return alloc::format!("async {loc}");
+            }
             name = alloc::format!("async {name}");
         }
         if name.is_empty() {
@@ -315,11 +591,112 @@ fn type_name(realm: &Realm, this: NanBox) -> Option<String> {
     Some(String::from("Object"))
 }
 
+/// The receiver type name V8 shows for a built-in's frame: `Function` for
+/// a function (`Function.from`), a primitive's wrapper (`String.replace`),
+/// a generator's function (`gen.next`), else the constructor its prototype
+/// chain names when that is not `Object`, else its `@@toStringTag` (own or
+/// inherited data property, `tag_key` its storage key: `JSON.parse`), else
+/// `Object`. No user code runs.
+fn native_type_name(realm: &Realm, this: NanBox, tag_key: Option<&str>) -> String {
+    let Some(h) = this.as_handle().map(Handle::from_raw) else {
+        return String::from(if this.is_number() {
+            "Number"
+        } else if this.as_boolean().is_some() {
+            "Boolean"
+        } else {
+            "Object"
+        });
+    };
+    if realm.string_value(h).is_some() {
+        return String::from("String");
+    }
+    if realm.symbol_at(h).is_some() {
+        return String::from("Symbol");
+    }
+    if realm.is_bigint(h) {
+        return String::from("BigInt");
+    }
+    if realm.is_callable_cell(h) || realm.is_vm_function(h) {
+        return String::from("Function");
+    }
+    if let Some(f) = realm
+        .get_property(h, super::VM_GEN)
+        .or_else(|| realm.get_property(h, super::VM_AGEN))
+        .and_then(|v| v.as_handle())
+        .and_then(|c| realm.vm_frame(Handle::from_raw(c)))
+        && let Some(name) = realm
+            .vm_fn_name(f.func)
+            .and_then(|n| realm.string_value(n))
+            .filter(|s| !s.is_empty())
+    {
+        return name;
+    }
+    if let Some(t) = type_name(realm, this).filter(|t| t != "Object") {
+        return t;
+    }
+    let mut cur = Some(h);
+    for _ in 0..64 {
+        let Some(o) = cur else { break };
+        if let Some(t) = tag_key
+            .and_then(|k| realm.get_property(o, k))
+            .filter(|v| realm.type_of_value(*v) == "string")
+        {
+            return realm.to_display_string(t);
+        }
+        cur = realm.object_proto(o);
+    }
+    String::from("Object")
+}
+
+/// The frame of a built-in (`at Array.map (<anonymous>)`, `at new Promise
+/// (<anonymous>)`, `at JSON.parse (<anonymous>)`) whose record's callee is
+/// `callee` (the function, or a [`NativeName`] code). `None` for an
+/// anonymous one, which V8 does not show either.
+fn native_frame(
+    realm: &Realm,
+    mut info: FrameInfo,
+    callee: NanBox,
+    tag_key: Option<&str>,
+) -> Option<FrameInfo> {
+    let (ty, name) = if let Some(code) = callee.as_number() {
+        let (ty, name) = NativeName::ALL.get(code as usize)?.parts();
+        (ty.map(String::from), String::from(name))
+    } else {
+        let f = Handle::from_raw(callee.as_handle()?);
+        let name = realm
+            .get_property(f, "name")
+            .filter(|v| realm.type_of_value(*v) == "string")
+            .map(|v| realm.to_display_string(v))?;
+        (None, name)
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let this = info.this;
+    info.is_native = true;
+    info.function_name = Some(name);
+    // (The global object, `undefined` or `null`: a plain call.)
+    info.is_toplevel = ty.as_deref() == Some("")
+        || this.is_undefined()
+        || this.is_null()
+        || (info.is_toplevel && this.as_handle().is_some());
+    if !info.is_toplevel && !info.is_construct {
+        info.type_name = Some(ty.unwrap_or_else(|| native_type_name(realm, this, tag_key)));
+    }
+    Some(info)
+}
+
 /// The frames of the raw capture `raw` (see [`capture`]), resolved: names,
 /// receiver types and positions. `global` is the global object (a receiver
-/// that makes a frame top level).
+/// that makes a frame top level); `tag_key`, the property key of
+/// `@@toStringTag` (a built-in's frame may be named by it).
 #[must_use]
-pub fn frames_of(realm: &Realm, raw: Handle, global: Option<Handle>) -> Vec<FrameInfo> {
+pub fn frames_of(
+    realm: &Realm,
+    raw: Handle,
+    global: Option<Handle>,
+    tag_key: Option<&str>,
+) -> Vec<FrameInfo> {
     let Some(vals) = realm.array_elements(raw) else {
         return Vec::new();
     };
@@ -343,8 +720,28 @@ pub fn frames_of(realm: &Realm, raw: Handle, global: Option<Handle>) -> Vec<Fram
             file: None,
             line_col: None,
             func: None,
+            promise_index: None,
+            is_native: false,
         };
         let func = num(c[0]);
+        if func == NATIVE_FRAME {
+            if let Some(info) = native_frame(realm, info, c[5], tag_key) {
+                out.push(info);
+            }
+            continue;
+        }
+        if func == COMBINATOR_FRAME {
+            let name = match num(c[4]) as u32 {
+                1 => "Promise.allSettled",
+                2 => "Promise.any",
+                _ => "Promise.all",
+            };
+            info.function_name = Some(String::from(name));
+            info.promise_index = Some(num(c[1]) as u32);
+            info.is_toplevel = true;
+            out.push(info);
+            continue;
+        }
         if func < 0.0 {
             info.function_name = Some(String::from("eval"));
             let (l, col) = (num(c[1]), num(c[4]));

@@ -179,6 +179,7 @@ impl Realm {
             vm_frames: fresh.vm_frames,
             vm_site: fresh.vm_site,
             vm_stack_patch: fresh.vm_stack_patch,
+            vm_resumed: fresh.vm_resumed,
             vm_eval_pos: fresh.vm_eval_pos,
             vm_gen_running: self.vm_gen_running.clone(),
             vm_gen_native: self.vm_gen_native.clone(),

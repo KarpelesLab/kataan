@@ -3849,12 +3849,23 @@ fn drive_async(
                     None => {
                         // The async function's own activation is the innermost
                         // VM callee here (its first `await`).
+                        // (Kept for the realm a resumption enters, and for
+                        // the name a stack trace gives the frame.)
+                        let own = u32::try_from(id).unwrap_or(u32::MAX);
                         let callee = ctx
                             .realm
-                            .vm_callee_stack
+                            .vm_frames
                             .last()
-                            .copied()
-                            .filter(|c| ctx.realm.multi_realm && c.as_handle().is_some())
+                            .filter(|r| r.func == own)
+                            .map(|r| r.callee)
+                            .or_else(|| {
+                                ctx.realm
+                                    .vm_callee_stack
+                                    .last()
+                                    .copied()
+                                    .filter(|_| ctx.realm.multi_realm)
+                            })
+                            .filter(|c| c.as_handle().is_some())
                             .unwrap_or(NanBox::undefined());
                         let fh = ctx.realm.new_vm_frame(crate::cell::VmFrame {
                             func: id as u32,
@@ -4117,6 +4128,42 @@ fn resume_parked(
     resume_async_general(ctx, table, controller, Some(fh), true, v)
 }
 
+/// What [`push_resumed_frame`] entered, for [`pop_resumed_frame`].
+type ResumedFrame = ((usize, u64), Option<(usize, NanBox)>);
+
+/// Enters the stack-trace record of the async function `id` (`proto`) a
+/// promise job resumes from its frame cell `holder` (or async generator),
+/// on the register file `regs`: named by the closure that was called and
+/// with its receiver (`at K.m`), and noted as the job's resumed activation
+/// ([`Realm::vm_resumed`]), whose awaiting callers a stack trace lists.
+fn push_resumed_frame(
+    ctx: &mut Ctx,
+    proto: &FnProto,
+    id: usize,
+    holder: NanBox,
+    regs: &[NanBox],
+) -> ResumedFrame {
+    let callee = holder
+        .as_handle()
+        .and_then(|h| ctx.realm.vm_frame(Handle::from_raw(h)))
+        .map_or(NanBox::undefined(), |f| f.callee);
+    let this = regs
+        .get(proto.n_params + proto.n_captures)
+        .copied()
+        .unwrap_or(NanBox::undefined());
+    let frame = ctx
+        .realm
+        .push_frame(u32::try_from(id).unwrap_or(u32::MAX), 0, this, callee);
+    let saved = ctx.realm.vm_resumed.replace((frame.0, holder));
+    (frame, saved)
+}
+
+/// Leaves what [`push_resumed_frame`] entered.
+fn pop_resumed_frame(ctx: &mut Ctx, (frame, saved): ResumedFrame) {
+    ctx.realm.pop_frame(frame);
+    ctx.realm.vm_resumed = saved;
+}
+
 /// [`resume_async_frame`] by the general path: the register file and handler
 /// stack moved out of the cell for the run, and back in at the next `await`.
 fn resume_async_general(
@@ -4174,12 +4221,7 @@ fn resume_async_general(
         let mut handoff = None;
         // A resumed async function's frame (V8 shows it as an ordinary
         // one: only the callers awaiting it would be `at async f`).
-        let frame = ctx.realm.push_frame(
-            u32::try_from(id).unwrap_or(u32::MAX),
-            0,
-            NanBox::undefined(),
-            NanBox::undefined(),
-        );
+        let frame = push_resumed_frame(ctx, proto, id, controller, &regs);
         let r = loop {
             #[cfg(all(feature = "jit", jit_native))]
             let (mut hot, mut resumes) = (false, 0);
@@ -4261,7 +4303,7 @@ fn resume_async_general(
                 other => other,
             };
         };
-        ctx.realm.pop_frame(frame);
+        pop_resumed_frame(ctx, frame);
         if let Ok(mut t) = proto.tier.0.try_borrow_mut() {
             t.ic = ic;
             t.ic_body = body;

@@ -2335,3 +2335,44 @@ impl Interp {
         p
     }
 }
+
+/// The `Promise` combinator a reaction's handlers belong to, for a stack
+/// trace's `at async Promise.all (index i)` frame: the combinator (0
+/// `all`, 1 `allSettled`, 2 `any`), the promise it settles and the
+/// element's index. `None` for any other reaction.
+pub(crate) fn combinator_of_reaction(
+    realm: &crate::realm::Realm,
+    on_fulfilled: NanBox,
+    on_rejected: NanBox,
+) -> Option<(u8, NanBox, u32)> {
+    let element = |v: NanBox| {
+        v.as_handle()
+            .and_then(|h| realm.bound_native_at(Handle::from_raw(h)))
+    };
+    let (kind, state) = match element(on_fulfilled) {
+        Some((N_PROMISE_ALL_ELEMENT, s)) => (0, s),
+        Some((N_PROMISE_ALLSETTLED_FULFILL, s)) => (1, s),
+        _ => match element(on_rejected) {
+            Some((N_PROMISE_ANY_ELEMENT, s)) => (2, s),
+            _ => return None,
+        },
+    };
+    let e = realm.array_elements(state)?;
+    let index = e.get(PCOMB_INDEX)?.as_number()?;
+    Some((kind, *e.get(PCOMB_CAP)?, index as u32))
+}
+
+/// The promise a reaction's fulfill handler resolves, when it is the resolve
+/// function a `PromiseResolveThenableJob` handed a promise's `then` (the
+/// promise was resolved with that one, as an async function returning a
+/// promise resolves its own): a stack trace continues its async chain there.
+pub(crate) fn resolved_by_reaction(
+    realm: &crate::realm::Realm,
+    on_fulfilled: NanBox,
+) -> Option<NanBox> {
+    let h = Handle::from_raw(on_fulfilled.as_handle()?);
+    match realm.bound_native_at(h) {
+        Some((N_THENABLE_RESOLVE, record)) => realm.get_property(record, THENABLE_PROMISE),
+        _ => None,
+    }
+}
