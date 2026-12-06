@@ -438,9 +438,8 @@ These make Kataan more than a fast interpreter. They are *engine* capabilities
 >
 > **Remaining:** direct `eval` / `Env` bodies keep a function interpreted
 > (`TailCallThis` is only emitted in such bodies, after an `Env` callee
-> lookup, so it gates nothing on its own); the aarch64 construct sequence
-> takes only a plain `this` (a derived constructor's `new` is the helper's);
-> the generic tier keeps every value in memory, so call-heavy
+> lookup, so it gates nothing on its own); the generic tier keeps every
+> value in memory, so call-heavy
 > code is ~1.7x node (`fib(35)` 108 ms vs 62 ms) — register allocation or
 > inlining, not call plumbing; the **Cranelift-style shared backend** below.
 
@@ -1589,10 +1588,14 @@ further behind: with the main loop scaled 4x (890ae8b3, best of 3, kataan/node, 
 map_set 0.72x, loop_arith 0.91x, regex 0.95x, json 0.95x, method_calls 0.97x, prop_access 1.0x, array_ops 1.0x,
 string_build 1.1x, closures 1.3x, nbody_like 1.75x, richards_like 2.2x. (objects_alloc, 0.34x, no longer measures
 allocation: its objects are scalar-replaced.) Pattern programs (`bench/run4.sh`, the clean-room `bench/js4`
-programs scaled so steady state dominates; db75d57f, best of 5; the 890ae8b3 figures before each arrow came from
-earlier pattern programs): derived-class construction 5.0x → 5.1x (still well behind: allocation and per-add cost,
-and the default derived constructor is not inlined), array-destructuring swap 4.5x → 2.6x, `switch` dispatch
-5.3x → 2.2x, `for…in` 2.4x → 0.6x, accessor-heavy loops 3.3x → 0.4x.
+programs scaled so steady state dominates; best of 7 on a loaded machine, kataan before → after the forwarding
+constructor / class field / leave-arm / throw-tail work, node alongside): derived-class construction 5.1x → 3.3x
+(default derived constructors inlined, static-key fields added inline; still behind: the fifth property spills to
+an `extra` part, polymorphic reads of the merged variable, minor collections), array-destructuring swap
+2.6x → 2.0x (the swap loops promoted, their iterator-protocol fallback a leave arm; the per-iteration iteration
+check and a double `%` remain), `switch` dispatch 2.2x → 1.6x (speculative integer versions despite a
+`throw new Error` default; the dispatch is still a compare chain, the string pick a hashed memo probe),
+`for…in` 0.6x, accessor-heavy loops 0.4x.
 
 The main contributors, by landing order:
 - number fast paths;
