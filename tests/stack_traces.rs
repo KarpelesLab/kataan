@@ -24,8 +24,16 @@ fn fixture(rel: &str) -> PathBuf {
 /// Runs `kataan run <fixture>` with `KATAAN_JIT=<jit>` from an unrelated
 /// working directory: (stdout, stderr, exit code).
 fn run(rel: &str, jit: &str) -> (String, String, Option<i32>) {
+    run_with(rel, jit, &[])
+}
+
+/// [`run`] with the CLI flags `flags` before the fixture.
+fn run_with(rel: &str, jit: &str, flags: &[&str]) -> (String, String, Option<i32>) {
+    let path = fixture(rel);
     let out = Command::new(env!("CARGO_BIN_EXE_kataan"))
-        .args(["run", fixture(rel).to_str().expect("utf-8 path")])
+        .arg("run")
+        .args(flags)
+        .arg(path.to_str().expect("utf-8 path"))
         .env("KATAAN_JIT", jit)
         .current_dir(std::env::temp_dir())
         .output()
@@ -94,6 +102,29 @@ fn compiled_frames_match_node() {
     check("hot.cjs");
 }
 
+/// With `--enable-source-maps`, frames show the original file, line and
+/// column a script's source map gives (`sourcemap/*.expected`, recorded with
+/// `node --enable-source-maps`): a map file beside the script, an inline
+/// `data:` URL map, a module's (whose original source shows as a path).
+#[test]
+fn source_mapped_frames_match_node() {
+    for rel in [
+        "sourcemap/gen.cjs",
+        "sourcemap/inline.cjs",
+        "sourcemap/mod.mjs",
+    ] {
+        let want = expected(rel);
+        for jit in ["0", "1", "eager"] {
+            let (stdout, stderr, code) = run_with(rel, jit, &["--enable-source-maps"]);
+            assert_eq!(code, Some(0), "{rel} (KATAAN_JIT={jit}): {stderr}");
+            assert_eq!(stdout, want, "{rel} (KATAAN_JIT={jit})");
+        }
+        // (Without the flag, the generated positions.)
+        let (stdout, _, _) = run(rel, "0");
+        assert!(!stdout.contains("orig.ts"), "{rel}: {stdout}");
+    }
+}
+
 /// Uncaught errors print as Node prints them (`uncaught/*.expected`, recorded
 /// from Node 22 without its own runtime's frames and version line): the
 /// line thrown at with a caret under the throw (a module's: under the
@@ -110,10 +141,17 @@ fn uncaught_reports_match_node() {
         if dir.starts_with('/') { "" } else { "/" },
         dir.replace('\\', "/")
     );
-    for rel in ["rethrow.cjs", "engine.cjs", "builtin.cjs", "module.mjs"] {
-        let want = expected(&format!("uncaught/{rel}"));
+    for rel in [
+        "uncaught/rethrow.cjs",
+        "uncaught/engine.cjs",
+        "uncaught/builtin.cjs",
+        "uncaught/module.mjs",
+        // (Source-mapped: the original line, after one more blank line.)
+        "sourcemap/uncaught.cjs",
+    ] {
+        let want = expected(rel);
         for jit in ["0", "1", "eager"] {
-            let (_, stderr, code) = run(&format!("uncaught/{rel}"), jit);
+            let (_, stderr, code) = run_with(rel, jit, &["--enable-source-maps"]);
             assert_eq!(code, Some(1), "{rel} (KATAAN_JIT={jit}): {stderr}");
             let got: String = stderr
                 .replace(&url_dir, "file://<dir>")

@@ -84,6 +84,7 @@ fn run_main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // `--cache-dir DIR` (before the command, or right after `run`/`eval`).
     ktbc::take_cache_flag(&mut args);
+    take_source_maps_flag(&mut args);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
     match args.as_slice() {
@@ -290,6 +291,7 @@ fn run_script_prepared(
     use kataan::host::stdio;
     stdio::enable_streaming();
     let mut interp = kataan::nbexec::Interp::new_with_limits(cli_limits());
+    with_source_maps(&mut interp);
     let deferred = kataan::host::lazy::install(&mut interp, true);
     if origin == "<argv>" {
         kataan::host::node::set_argv(&mut interp, &["kataan"]);
@@ -358,6 +360,40 @@ fn run_script_prepared(
     // The process ends here: let the exit reclaim the heap at once.
     stdio::flush();
     std::process::exit(code);
+}
+
+/// `--enable-source-maps` (Node's flag), given before the command or right
+/// after `run`/`eval`, or in `NODE_OPTIONS`: stack traces show the original
+/// positions of code that names a source map (see [`with_source_maps`]).
+static SOURCE_MAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Takes `--enable-source-maps` out of `args` (see [`SOURCE_MAPS`]).
+fn take_source_maps_flag(args: &mut Vec<String>) {
+    const FLAG: &str = "--enable-source-maps";
+    let at = match args.first().map(String::as_str) {
+        Some("run" | "eval") => 1,
+        _ => 0,
+    };
+    let given = if args.get(at).is_some_and(|a| a == FLAG) {
+        args.remove(at);
+        true
+    } else if at == 1 && args.first().is_some_and(|a| a == FLAG) {
+        args.remove(0);
+        true
+    } else {
+        std::env::var("NODE_OPTIONS").is_ok_and(|o| o.split_whitespace().any(|f| f == FLAG))
+    };
+    if given {
+        SOURCE_MAPS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Turns on source-mapped stack traces in `interp` when
+/// `--enable-source-maps` was given.
+fn with_source_maps(interp: &mut kataan::nbexec::Interp) {
+    if SOURCE_MAPS.load(std::sync::atomic::Ordering::Relaxed) {
+        interp.enable_source_maps(|p| std::fs::read_to_string(p).ok());
+    }
 }
 
 /// The engine limits the `run`/`eval` paths use: the defaults, except the JS
@@ -453,6 +489,7 @@ fn run_node(path: &str, kind: Entry, rest: &[&str]) -> ExitCode {
     // Output streams as the program runs (as in Node), not at exit.
     stdio::enable_streaming();
     let mut interp = kataan::nbexec::Interp::new_with_limits(cli_limits());
+    with_source_maps(&mut interp);
     // The code cache (`--cache-dir` / `KATAAN_CACHE_DIR`): the bundled
     // `node:` modules, and every module and CommonJS module the run loads,
     // go through it.

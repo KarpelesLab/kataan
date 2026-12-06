@@ -1,0 +1,3 @@
+Error: hi m
+    at greet (<dir>/src/orig.ts:3:10)
+    at <anonymous> (<dir>/src/orig.ts:7:1)

@@ -2092,10 +2092,13 @@ pub fn primitives(interp: &mut Interp) -> NanBox {
         // fatal report shows it: `file:line`, the line and a caret, or "".
         ("uncaughtSource", 1, |cx, args| {
             let v = args.first().copied().unwrap_or(NanBox::undefined());
-            let (_, at) = cx.interp_mut().uncaught_parts(v);
-            let text = at.map_or_else(String::new, |(f, l, c)| {
+            let (_, at, mapped) = cx.interp_mut().uncaught_parts(v);
+            let mut text = at.map_or_else(String::new, |(f, l, c)| {
                 super::uncaught::source_context(&f, l, c)
             });
+            if mapped && !text.is_empty() {
+                text.push('\n');
+            }
             Ok(cx.string(&text))
         }),
         // Closes a source (a watcher, a child process's events).

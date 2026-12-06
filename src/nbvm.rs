@@ -74,6 +74,7 @@ pub(crate) mod num_switch;
 pub mod objlit;
 mod private_ops;
 mod proxy_ops;
+pub mod source_map;
 pub mod srcpos;
 pub mod stack_trace;
 mod str_replace;

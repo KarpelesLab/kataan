@@ -512,6 +512,9 @@ pub struct Interp {
     /// While `Error.prepareStackTrace` runs: a stack it reads renders in the
     /// default format (no recursion into the hook).
     pub(crate) in_prepare_stack: bool,
+    /// `--enable-source-maps`: stack frames map through their scripts'
+    /// source maps (see [`Interp::enable_source_maps`]).
+    pub(crate) source_maps: Option<alloc::boxed::Box<error_stack::SourceMaps>>,
     /// Set by [`Interp::make_error_ctor`] for the error it makes: capture an
     /// `Error` constructor's stack, skipping the frames up to the innermost
     /// one of this function (a subclass constructor), if any.
@@ -3407,6 +3410,7 @@ impl Interp {
             import_meta: None,
             script_origin: None,
             in_prepare_stack: false,
+            source_maps: None,
             error_ctor_skip: None,
             #[cfg(all(feature = "module", feature = "std"))]
             script_import_base: None,

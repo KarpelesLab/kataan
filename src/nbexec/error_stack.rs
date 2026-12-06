@@ -233,9 +233,12 @@ impl Interp {
             .get("toStringTag")
             .copied()
             .map(|s| self.member_key(s));
-        let frames = raw.map_or_else(Vec::new, |r| {
+        let mut frames = raw.map_or_else(Vec::new, |r| {
             stack_trace::frames_of(&self.realm, r, global, tag.as_deref())
         });
+        if let Some(sm) = self.source_maps.as_deref_mut() {
+            sm.map_frames(&mut frames);
+        }
         if !self.in_prepare_stack
             && let Some(ctor) = self.error_ctor_handle()
             && let Some(prep) = self.realm.get_property(ctor, "prepareStackTrace")
@@ -474,11 +477,11 @@ impl Interp {
     /// it is an object whose `stack` reads as a String, and where it was
     /// thrown — the first frame the throw left (`Realm::vm_throw_at`), else
     /// the first frame of the stack naming a script — as `(file, line,
-    /// column)`.
+    /// column)`, and whether that went through a source map.
     pub fn uncaught_parts(
         &mut self,
         thrown: NanBox,
-    ) -> (Option<String>, Option<(String, u32, u32)>) {
+    ) -> (Option<String>, Option<(String, u32, u32)>, bool) {
         // (The site first: reading `stack` may run code.)
         // (Node places a module's at the error's own first frame.)
         let (bits, func, site) = self.realm.vm_throw_at;
@@ -498,8 +501,26 @@ impl Interp {
             .and_then(|h| self.read_member(h, "stack").ok())
             .filter(|v| self.realm.type_of_value(*v) == "string")
             .map(|v| self.realm.to_display_string(v));
+        // (With source maps, the original line: the stack's first frame is
+        // mapped already.)
+        let mut mapped = false;
+        let thrown_at = match (self.source_maps.as_deref_mut(), thrown_at) {
+            (Some(sm), Some((f, l, c))) => match sm.map(&f, l, c) {
+                Some(m) => {
+                    mapped = true;
+                    Some(m)
+                }
+                None => Some((f, l, c)),
+            },
+            (_, t) => t,
+        };
         let at = thrown_at.or_else(|| stack.as_deref().and_then(first_script_frame));
-        (stack, at)
+        // (A stack frame's position is mapped already: an original source
+        // is a file no script lookup went through.)
+        if let (Some(sm), Some(a), false) = (self.source_maps.as_deref(), &at, mapped) {
+            mapped = !sm.maps.contains_key(&a.0);
+        }
+        (stack, at, mapped)
     }
 }
 
@@ -522,4 +543,86 @@ fn first_script_frame(stack: &str) -> Option<(String, u32, u32)> {
         }
         Some((String::from(file), line.parse().ok()?, col.parse().ok()?))
     })
+}
+
+/// `--enable-source-maps`' state: the host's file reader and the maps read
+/// so far, per script name.
+pub(crate) struct SourceMaps {
+    /// Reads a file's text (a local path).
+    read: fn(&str) -> Option<String>,
+    /// Per script name: its map and the location its sources resolve
+    /// against (`None`: it has none).
+    maps: alloc::collections::BTreeMap<
+        String,
+        Option<alloc::rc::Rc<(String, crate::nbvm::source_map::SourceMap)>>,
+    >,
+}
+
+impl SourceMaps {
+    /// The map of the script named `file` (a path or a `file://` URL) and
+    /// the location its sources resolve against, read on first use.
+    fn map_of(
+        &mut self,
+        file: &str,
+    ) -> Option<alloc::rc::Rc<(String, crate::nbvm::source_map::SourceMap)>> {
+        use crate::nbvm::source_map as sm;
+        if let Some(m) = self.maps.get(file) {
+            return m.clone();
+        }
+        let read = self.read;
+        let load = || {
+            let text = read(&sm::file_path(file))?;
+            let url = sm::mapping_url(&text)?;
+            let (json, base) = match sm::data_url_text(url) {
+                Some(j) => (j, String::from(file)),
+                None => {
+                    let at = sm::resolve(file, url);
+                    (read(&sm::file_path(&at))?, at)
+                }
+            };
+            Some(alloc::rc::Rc::new((base, sm::SourceMap::parse(&json)?)))
+        };
+        let m = load();
+        self.maps.insert(String::from(file), m.clone());
+        m
+    }
+
+    /// `(file, line, col)` (1-based) mapped to its original position, when
+    /// its script has a source map that covers it.
+    pub(crate) fn map(&mut self, file: &str, line: u32, col: u32) -> Option<(String, u32, u32)> {
+        let m = self.map_of(file)?;
+        let (src, l, c) = m.1.lookup(line.checked_sub(1)?, col.checked_sub(1)?)?;
+        // (Node shows an original source as a path, a module's included.)
+        let src = crate::nbvm::source_map::file_path(&crate::nbvm::source_map::resolve(&m.0, src));
+        Some((src, l + 1, c + 1))
+    }
+
+    /// Maps each script frame of `frames` to its original position.
+    fn map_frames(&mut self, frames: &mut [FrameInfo]) {
+        for f in frames {
+            if let (Some(file), Some((l, c)), None) = (&f.file, f.line_col, &f.eval_origin)
+                && let Some((file, l, c)) = self.map(file, l, c)
+            {
+                f.file = Some(file);
+                f.line_col = Some((l, c));
+                // (Node names an unnamed mapped frame `<anonymous>`.)
+                if f.function_name.is_none() && !f.is_async {
+                    f.function_name = Some(String::from("<anonymous>"));
+                }
+            }
+        }
+    }
+}
+
+impl Interp {
+    /// Turns on `--enable-source-maps`: stack traces (and an uncaught
+    /// error's source line) show the original positions of code whose
+    /// script names a source map (`//# sourceMappingURL=`, a file beside it
+    /// or an inline `data:` URL), read with `read`.
+    pub fn enable_source_maps(&mut self, read: fn(&str) -> Option<String>) {
+        self.source_maps = Some(alloc::boxed::Box::new(SourceMaps {
+            read,
+            maps: alloc::collections::BTreeMap::new(),
+        }));
+    }
 }

@@ -1,0 +1,6 @@
+Error: hi x
+    at greet (<dir>/src/orig.ts:3:10)
+    at Object.<anonymous> (<dir>/src/orig.ts:7:1)
+TypeError: Cannot read properties of undefined (reading 'x')
+    at boom (<dir>/src/orig.ts:6:22)
+    at Object.<anonymous> (<dir>/src/orig.ts:7:1)

@@ -258,6 +258,7 @@ impl Interp {
             // Per-run stack-trace state: a fork starts with none.
             script_origin: _,
             in_prepare_stack: _,
+            source_maps: _,
             error_ctor_skip: _,
         } = self;
 

@@ -1,0 +1,424 @@
+//! Source maps (revision 3) for stack traces, as Node's
+//! `--enable-source-maps` reads them: a script's last `//# sourceMappingURL=`
+//! comment names its map (a file next to it, or an inline `data:` URL), and
+//! each frame's generated position maps to the original file, line and
+//! column of the nearest mapping at or before it.
+//!
+//! Only what a stack trace needs is read: `sources`, `sourceRoot` and
+//! `mappings` (Base64 VLQ). Pure, safe `alloc`-only Rust; reading the files
+//! is the host's.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// A parsed source map: its sources (joined with `sourceRoot`, not yet
+/// resolved against the map's location) and its mappings, sorted by
+/// generated position.
+#[derive(Clone, Debug, Default)]
+pub struct SourceMap {
+    sources: Vec<String>,
+    /// `(generated line, generated column, source, original line, original
+    /// column)`, all 0-based.
+    entries: Vec<(u32, u32, u32, u32, u32)>,
+}
+
+impl SourceMap {
+    /// The map in the JSON text `json` (`None` when it is not a revision 3
+    /// map this reads: an index map's `sections` are not).
+    #[must_use]
+    pub fn parse(json: &str) -> Option<Self> {
+        let mut r = Reader {
+            s: json.as_bytes(),
+            i: 0,
+        };
+        let mut sources = Vec::new();
+        let mut root = String::new();
+        let mut mappings = None;
+        r.ws();
+        r.eat(b'{')?;
+        loop {
+            r.ws();
+            if r.eat(b'}').is_some() {
+                break;
+            }
+            let key = r.string()?;
+            r.ws();
+            r.eat(b':')?;
+            r.ws();
+            match key.as_str() {
+                "sources" => {
+                    r.eat(b'[')?;
+                    loop {
+                        r.ws();
+                        if r.eat(b']').is_some() {
+                            break;
+                        }
+                        // (A `null` source keeps its index.)
+                        sources.push(if r.peek() == Some(b'n') {
+                            r.skip_value()?;
+                            String::new()
+                        } else {
+                            r.string()?
+                        });
+                        r.ws();
+                        let _ = r.eat(b',');
+                    }
+                }
+                "sourceRoot" if r.peek() == Some(b'"') => root = r.string()?,
+                "mappings" => mappings = Some(r.string()?),
+                "sections" => return None,
+                _ => r.skip_value()?,
+            }
+            r.ws();
+            let _ = r.eat(b',');
+        }
+        if !root.is_empty() {
+            if !root.ends_with('/') {
+                root.push('/');
+            }
+            for s in &mut sources {
+                if !is_absolute(s) {
+                    s.insert_str(0, &root);
+                }
+            }
+        }
+        let entries = decode_mappings(&mappings?)?;
+        Some(Self { sources, entries })
+    }
+
+    /// The original `(source, line, column)` (0-based) of generated
+    /// position `(line, col)` (0-based): the nearest mapping at or before
+    /// it that names a source.
+    #[must_use]
+    pub fn lookup(&self, line: u32, col: u32) -> Option<(&str, u32, u32)> {
+        let n = self
+            .entries
+            .partition_point(|&(l, c, ..)| (l, c) <= (line, col));
+        let &(_, _, s, ol, oc) = self.entries.get(n.checked_sub(1)?)?;
+        Some((self.sources.get(s as usize)?.as_str(), ol, oc))
+    }
+}
+
+/// Decodes a `mappings` string into sorted entries (`None` when malformed).
+fn decode_mappings(m: &str) -> Option<Vec<(u32, u32, u32, u32, u32)>> {
+    let mut out = Vec::new();
+    let (mut src, mut ol, mut oc) = (0i64, 0i64, 0i64);
+    for (line, group) in m.split(';').enumerate() {
+        let mut gc = 0i64;
+        for seg in group.split(',').filter(|s| !s.is_empty()) {
+            let mut f = [0i64; 5];
+            let mut n = 0;
+            let mut bytes = seg.bytes();
+            while n < 5 {
+                match vlq(&mut bytes)? {
+                    Some(v) => {
+                        f[n] = v;
+                        n += 1;
+                    }
+                    None => break,
+                }
+            }
+            gc += f[0];
+            // (A one-field segment maps to nothing.)
+            if n >= 4 {
+                src += f[1];
+                ol += f[2];
+                oc += f[3];
+                let u = |v: i64| u32::try_from(v).ok();
+                out.push((u32::try_from(line).ok()?, u(gc)?, u(src)?, u(ol)?, u(oc)?));
+            }
+        }
+    }
+    // (Generated columns ascend within a line in a well-formed map.)
+    out.sort_by_key(|&(l, c, ..)| (l, c));
+    Some(out)
+}
+
+/// The next Base64 VLQ value of `bytes` (`Some(None)` at their end).
+fn vlq(bytes: &mut core::str::Bytes<'_>) -> Option<Option<i64>> {
+    let mut v: i64 = 0;
+    let mut shift = 0;
+    loop {
+        let Some(b) = bytes.next() else {
+            return if shift == 0 { Some(None) } else { None };
+        };
+        let d = i64::from(b64(b)?);
+        if shift > 60 {
+            return None;
+        }
+        v |= (d & 31) << shift;
+        shift += 5;
+        if d & 32 == 0 {
+            let neg = v & 1 != 0;
+            v >>= 1;
+            return Some(Some(if neg { -v } else { v }));
+        }
+    }
+}
+
+/// The value of a Base64 digit.
+fn b64(b: u8) -> Option<u8> {
+    Some(match b {
+        b'A'..=b'Z' => b - b'A',
+        b'a'..=b'z' => b - b'a' + 26,
+        b'0'..=b'9' => b - b'0' + 52,
+        b'+' | b'-' => 62,
+        b'/' | b'_' => 63,
+        _ => return None,
+    })
+}
+
+/// The URL of the map a script's text names: its last
+/// `//# sourceMappingURL=` (or legacy `//@`) comment line.
+#[must_use]
+pub fn mapping_url(source: &str) -> Option<&str> {
+    source.lines().rev().take(32).find_map(|l| {
+        let l = l.trim();
+        let rest = l
+            .strip_prefix("//# sourceMappingURL=")
+            .or_else(|| l.strip_prefix("//@ sourceMappingURL="))?;
+        let url = rest.split_whitespace().next()?;
+        (!url.is_empty()).then_some(url)
+    })
+}
+
+/// The JSON text of an inline `data:` URL map (`data:application/json;
+/// base64,…` or percent-encoded), `None` for any other URL.
+#[must_use]
+pub fn data_url_text(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let bytes = if meta.split(';').any(|p| p == "base64") {
+        base64(payload)?
+    } else {
+        percent_decode(payload)
+    };
+    String::from_utf8(bytes).ok()
+}
+
+/// Standard Base64 (padding optional).
+fn base64(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for b in s.bytes().filter(|&b| b != b'=' && !b.is_ascii_whitespace()) {
+        acc = (acc << 6) | u32::from(b64(b)?);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let Some(v) = s
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The local path a `file://` URL names (percent-decoded; on Windows,
+/// `file:///C:/x` is `C:/x`); any other name as is.
+#[must_use]
+pub fn file_path(name: &str) -> String {
+    let Some(p) = name.strip_prefix("file://") else {
+        return String::from(name);
+    };
+    let s = String::from_utf8_lossy(&percent_decode(p)).into_owned();
+    let b = s.as_bytes();
+    if b.len() > 2 && b[0] == b'/' && b[2] == b':' && b[1].is_ascii_alphabetic() {
+        return String::from(&s[1..]);
+    }
+    s
+}
+
+/// Whether `p` is an absolute path or a URL (not resolved against a base).
+fn is_absolute(p: &str) -> bool {
+    let b = p.as_bytes();
+    p.starts_with('/')
+        || p.starts_with('\\')
+        || p.contains("://")
+        || p.starts_with("data:")
+        || (b.len() > 2 && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+}
+
+/// `rel` resolved against the location `base` (a path or a `file://` URL
+/// of a file): beside it unless absolute, with `.` and `..` folded.
+#[must_use]
+pub fn resolve(base: &str, rel: &str) -> String {
+    if let Some(p) = rel.strip_prefix("file://") {
+        return if base.starts_with("file://") {
+            String::from(rel)
+        } else {
+            String::from(p)
+        };
+    }
+    if is_absolute(rel) {
+        return String::from(rel);
+    }
+    let sep = if base.contains('\\') && !base.starts_with("file://") {
+        '\\'
+    } else {
+        '/'
+    };
+    let dir = base.rfind(['/', '\\']).map_or("", |i| &base[..i]);
+    let mut parts: Vec<&str> = dir.split(['/', '\\']).collect();
+    for seg in rel.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.len() > 1 {
+                    parts.pop();
+                }
+            }
+            s => parts.push(s),
+        }
+    }
+    let mut out = String::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push(sep);
+        }
+        out.push_str(p);
+    }
+    out
+}
+
+/// A cursor over JSON text, reading only what [`SourceMap::parse`] needs.
+struct Reader<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl Reader<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+
+    fn ws(&mut self) {
+        while self.peek().is_some_and(|b| b.is_ascii_whitespace()) {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, b: u8) -> Option<()> {
+        (self.peek() == Some(b)).then(|| self.i += 1)
+    }
+
+    fn string(&mut self) -> Option<String> {
+        self.eat(b'"')?;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let b = self.peek()?;
+            self.i += 1;
+            match b {
+                b'"' => return String::from_utf8(out).ok(),
+                b'\\' => {
+                    let e = self.peek()?;
+                    self.i += 1;
+                    match e {
+                        b'n' => out.push(b'\n'),
+                        b't' => out.push(b'\t'),
+                        b'r' => out.push(b'\r'),
+                        b'b' => out.push(8),
+                        b'f' => out.push(12),
+                        b'u' => {
+                            let h = core::str::from_utf8(self.s.get(self.i..self.i + 4)?).ok()?;
+                            self.i += 4;
+                            let c = char::from_u32(u32::from_str_radix(h, 16).ok()?)
+                                .unwrap_or('\u{fffd}');
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                        }
+                        other => out.push(other),
+                    }
+                }
+                _ => out.push(b),
+            }
+        }
+    }
+
+    fn skip_value(&mut self) -> Option<()> {
+        self.ws();
+        match self.peek()? {
+            b'"' => self.string().map(|_| ()),
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                loop {
+                    match self.peek()? {
+                        b'"' => {
+                            self.string()?;
+                            continue;
+                        }
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                self.i += 1;
+                                return Some(());
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.i += 1;
+                }
+            }
+            _ => {
+                while self
+                    .peek()
+                    .is_some_and(|b| !matches!(b, b',' | b'}' | b']'))
+                {
+                    self.i += 1;
+                }
+                Some(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_and_looks_up() {
+        // gen (0,0)->(1,0); (0,9)->(1,9); (1,4)->(2,2); (1,11)->(2,9)
+        let m = SourceMap::parse(
+            r#"{"version":3,"sourceRoot":"src","sources":["a.ts"],"names":[],"mappings":"AACA,SAAS;IACP,OAAO"}"#,
+        )
+        .expect("map");
+        assert_eq!(m.lookup(0, 0), Some(("src/a.ts", 1, 0)));
+        assert_eq!(m.lookup(1, 12), Some(("src/a.ts", 2, 9)));
+        assert_eq!(m.lookup(5, 0), Some(("src/a.ts", 2, 9)));
+        assert_eq!(m.lookup(0, 3), Some(("src/a.ts", 1, 0)));
+    }
+
+    #[test]
+    fn reads_urls_and_paths() {
+        let src = "x();\n//# sourceMappingURL=data:application/json;base64,eyJhIjoxfQ==\n";
+        let url = mapping_url(src).expect("url");
+        assert_eq!(data_url_text(url).as_deref(), Some(r#"{"a":1}"#));
+        assert_eq!(resolve("/a/b/gen.js", "src/orig.ts"), "/a/b/src/orig.ts");
+        assert_eq!(resolve("/a/b/gen.js", "../orig.ts"), "/a/orig.ts");
+        assert_eq!(
+            resolve("file:///a/b/gen.mjs", "orig.ts"),
+            "file:///a/b/orig.ts"
+        );
+        assert_eq!(resolve("C:\\a\\gen.js", "o.ts"), "C:\\a\\o.ts");
+    }
+}

@@ -1,0 +1,9 @@
+<dir>/sourcemap/src/orig.ts:6
+    return o.missing.x;
+                     ^
+
+
+TypeError: Cannot read properties of undefined (reading 'x')
+    at boom (<dir>/sourcemap/src/orig.ts:6:22)
+    at Object.<anonymous> (<dir>/sourcemap/src/orig.ts:7:1)
+
