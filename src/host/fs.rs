@@ -1501,7 +1501,7 @@ fn p_watch_file(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 pub fn primitives(interp: &mut Interp) -> NanBox {
     type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> Result<NanBox, NanBox>;
     let h = interp.realm_mut().new_object();
-    let plain: [(&str, u32, Prim); 16] = [
+    let plain: [(&str, u32, Prim); 15] = [
         ("stdout", 1, p_stdout),
         ("stderr", 1, p_stderr),
         ("stdin", 0, p_stdin),
@@ -1538,16 +1538,12 @@ pub fn primitives(interp: &mut Interp) -> NanBox {
             }
             Ok(NanBox::undefined())
         }),
-        // `ref()` / `unref()` / `hasRef()` / `refresh()` of a timer id.
+        // `ref()` / `unref()` / `refresh()` of a timer id.
         ("timerRef", 2, |cx, args| {
             let ok = num_arg(cx, args, 0).is_some_and(|id| {
                 super::timers::set_timer_ref(id as u64, cx.to_boolean(arg(args, 1)))
             });
             Ok(NanBox::boolean(ok))
-        }),
-        ("timerHasRef", 1, |cx, args| {
-            let r = num_arg(cx, args, 0).is_some_and(|id| super::timers::timer_has_ref(id as u64));
-            Ok(NanBox::boolean(r))
         }),
         ("timerRefresh", 1, |cx, args| {
             let r = num_arg(cx, args, 0).is_some_and(|id| super::timers::refresh_timer(id as u64));

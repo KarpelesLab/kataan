@@ -158,9 +158,10 @@ if (typeof g.setTimeout === "function" && typeof h.timerRef === "function") {
     this._destroyed = false;
     Object.defineProperty(this, "_id", { value: id });
   };
-  Timeout.prototype.ref = function ref() { h.timerRef(this._id, true); return this; };
-  Timeout.prototype.unref = function unref() { h.timerRef(this._id, false); return this; };
-  Timeout.prototype.hasRef = function hasRef() { return h.timerHasRef(this._id); };
+  // `hasRef()` is the object's own flag (it outlives the timer, as in Node).
+  Timeout.prototype.ref = function ref() { this._unrefed = false; h.timerRef(this._id, true); return this; };
+  Timeout.prototype.unref = function unref() { this._unrefed = true; h.timerRef(this._id, false); return this; };
+  Timeout.prototype.hasRef = function hasRef() { return !this._unrefed; };
   Timeout.prototype.refresh = function refresh() { h.timerRefresh(this._id); return this; };
   Timeout.prototype.close = function close() { raw.clearTimeout(this._id); this._destroyed = true; return this; };
   Timeout.prototype[Symbol.toPrimitive] = function () { return this._id; };

@@ -1,0 +1,28 @@
+object function true true false
+sync end
+tick 1
+tick from tick
+promise 1
+microtask
+promise from tick
+promise 2
+tick from promise
+readFile true true
+tick from io
+immediate from io
+tick from immediate
+timeout from io
+timeout 1
+tick in timeout 1
+promise in timeout 1
+timeout 2 (same delay)
+timeout 20
+immediate from timeout
+timeout from timeout
+interval 1
+interval 2
+interval 3
+beforeExit 0 #1
+timer from beforeExit
+beforeExit 0 #2
+exit 0

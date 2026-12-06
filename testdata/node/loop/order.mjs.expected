@@ -1,0 +1,12 @@
+before await
+promise 1
+microtask
+after await null
+tick 1
+tick from promise
+after immediate
+slept
+promisified setTimeout
+function function
+end of body
+timer after main
