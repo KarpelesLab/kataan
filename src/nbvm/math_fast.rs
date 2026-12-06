@@ -118,18 +118,10 @@ pub(super) fn compute(realm: &Realm, id: u16, args: &[Reg], regs: &[NanBox]) -> 
     let r = match id {
         N_MATH_SQRT => fmath::sqrt(arg(0)),
         N_MATH_ABS => arg(0).abs(),
-        N_MATH_FLOOR => arg(0).floor(),
-        N_MATH_CEIL => arg(0).ceil(),
-        N_MATH_TRUNC => arg(0).trunc(),
-        N_MATH_ROUND => {
-            let n = arg(0);
-            // A magnitude ≥ 2^52 is already an integer.
-            if n.abs() >= 4_503_599_627_370_496.0 || !n.is_finite() {
-                n
-            } else {
-                crate::common::js_round(n)
-            }
-        }
+        N_MATH_FLOOR => fmath::floor(arg(0)),
+        N_MATH_CEIL => fmath::ceil(arg(0)),
+        N_MATH_TRUNC => fmath::trunc(arg(0)),
+        N_MATH_ROUND => fmath::round_js(arg(0)),
         N_MATH_SIGN => {
             let n = arg(0);
             if n.is_nan() {

@@ -29,28 +29,19 @@ pub trait FloatExt {
 impl FloatExt for f64 {
     #[inline]
     fn trunc(self) -> f64 {
-        if !self.is_finite() || self.abs() >= 9_223_372_036_854_775_808.0 {
-            self
-        } else {
-            self as i64 as f64
-        }
+        fmath::trunc(self)
     }
     #[inline]
     fn floor(self) -> f64 {
-        let t = FloatExt::trunc(self);
-        if t > self { t - 1.0 } else { t }
+        fmath::floor(self)
     }
     #[inline]
     fn fract(self) -> f64 {
-        self - FloatExt::trunc(self)
+        self - fmath::trunc(self)
     }
     #[inline]
     fn round(self) -> f64 {
-        if !self.is_finite() {
-            return self;
-        }
-        let a = FloatExt::floor(self.abs() + 0.5);
-        if self < 0.0 { -a } else { a }
+        fmath::round_half_away(self)
     }
     #[inline]
     fn powi(self, n: i32) -> f64 {
@@ -130,21 +121,11 @@ fn sin_series(x: f64) -> f64 {
 /// `f64::round` (half away from zero) and from a naive `(x + 0.5).floor()`
 /// (which mis-rounds `0.49999999999999994` up to `1` and loses the sign of zero).
 ///
-/// Needs `std`/`libm` for `floor`; callers gate accordingly.
-#[cfg(feature = "std")]
+/// Exact in every build (no `std` needed): see [`fmath::round_js`].
 #[must_use]
+#[inline]
 pub fn js_round(x: f64) -> f64 {
-    if !x.is_finite() || x == 0.0 {
-        return x;
-    }
-    if x > 0.0 {
-        // `(0, 0.5)` rounds to +0 (this also fixes the `0.4999…` rounding edge).
-        if x < 0.5 { 0.0 } else { (x + 0.5).floor() }
-    } else if x >= -0.5 {
-        -0.0 // `[-0.5, -0)` rounds to -0
-    } else {
-        (x + 0.5).floor()
-    }
+    fmath::round_js(x)
 }
 
 #[cfg(all(test, feature = "std"))]

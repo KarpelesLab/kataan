@@ -252,7 +252,6 @@ enum FastOp {
     ObjAssign,
     /// A built-in `Math` function (its native id), computed by
     /// `math_fast::compute` on Number arguments.
-    #[cfg(feature = "std")]
     Math(u16),
     /// A `DataView.prototype` `get*` / `set*` accessor (not BigInt or
     /// Float16), served by `nbexec::dataview_fast`.
@@ -423,7 +422,6 @@ fn classify(realm: &Realm, v: NanBox) -> FastOp {
         Some(N_GEN_NEXT) => return FastOp::GenResume(0),
         Some(N_GEN_THROW) => return FastOp::GenResume(1),
         Some(N_GEN_RETURN) => return FastOp::GenResume(2),
-        #[cfg(feature = "std")]
         Some(id) if super::math_fast::is_math_native(id) => return FastOp::Math(id),
         _ => {}
     }
@@ -2084,7 +2082,6 @@ fn run_op(
         | FastOp::ObjStaticHasOwn => {
             return None;
         }
-        #[cfg(feature = "std")]
         FastOp::Math(id) => super::math_fast::compute(realm, id, args, regs)?,
         FastOp::ArrayPush => {
             // An array that never had side-table state: one cell access.

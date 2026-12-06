@@ -260,3 +260,77 @@ fn near_the_host_library() {
         near("pow", b, pow(b, e), b.powf(e));
     }
 }
+
+/// `trunc`/`floor`/`ceil`/`round_half_away` are bit-identical to the host's
+/// (exact) instructions, and `round_js` to ECMAScript's `Math.round`
+/// (`floor(x + 0.5)` evaluated exactly), on special values, every binade's
+/// edges and ties, and random bit patterns.
+#[test]
+fn integer_rounding_is_exact() {
+    let js_round_ref = |x: f64| -> f64 {
+        if !x.is_finite() || x == 0.0 {
+            return x;
+        }
+        let r = x.floor();
+        let r = if x - r >= 0.5 { r + 1.0 } else { r };
+        if r == 0.0 && x < 0.0 { -0.0 } else { r }
+    };
+    let check_all = |x: f64| {
+        check!(trunc(x), x, x.trunc());
+        check!(floor(x), x, x.floor());
+        check!(ceil(x), x, x.ceil());
+        check!(round_half_away(x), x, x.round());
+        check!(round_js(x), x, js_round_ref(x));
+    };
+    let mut xs = alloc::vec![
+        0.0,
+        -0.0,
+        INF,
+        -INF,
+        NAN,
+        0.5,
+        -0.5,
+        1.5,
+        -1.5,
+        2.5,
+        -2.5,
+        0.499_999_999_999_999_94,
+        -0.499_999_999_999_999_94,
+        4_503_599_627_370_495.5,
+        -4_503_599_627_370_495.5,
+        4_503_599_627_370_496.0,
+        9_007_199_254_740_993.0,
+        f64::MIN_POSITIVE,
+        -f64::MIN_POSITIVE,
+        5e-324,
+        -5e-324,
+        f64::MAX,
+        f64::MIN,
+        f64::EPSILON,
+        1.0 - f64::EPSILON / 2.0,
+        -(1.0 - f64::EPSILON / 2.0),
+    ];
+    for e in -3..=54 {
+        let p = pow2(e);
+        for v in [
+            p,
+            p + 0.5,
+            p - 0.5,
+            p + 0.25,
+            p * (1.0 + f64::EPSILON),
+            p * (1.0 - f64::EPSILON / 2.0),
+        ] {
+            xs.push(v);
+            xs.push(-v);
+        }
+    }
+    for &x in &xs {
+        check_all(x);
+    }
+    let mut g = Gen(0x5eed_1234_dead_beef);
+    for _ in 0..200_000 {
+        check_all(f64::from_bits(g.next_u64()));
+        check_all(g.uniform(-1e17, 1e17));
+        check_all(g.uniform(-4.0, 4.0));
+    }
+}

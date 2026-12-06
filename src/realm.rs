@@ -11423,50 +11423,43 @@ impl Realm {
         }
     }
 
-    /// `a & b` (bitwise AND over `ToInt32`). Needs `std`.
-    #[cfg(feature = "std")]
+    /// `a & b` (bitwise AND over `ToInt32`).
     #[must_use]
     pub fn bit_and(&self, a: NanBox, b: NanBox) -> NanBox {
         NanBox::number(f64::from(self.to_int32(a) & self.to_int32(b)))
     }
 
-    /// `a | b` (bitwise OR). Needs `std`.
-    #[cfg(feature = "std")]
+    /// `a | b` (bitwise OR).
     #[must_use]
     pub fn bit_or(&self, a: NanBox, b: NanBox) -> NanBox {
         NanBox::number(f64::from(self.to_int32(a) | self.to_int32(b)))
     }
 
-    /// `a ^ b` (bitwise XOR). Needs `std`.
-    #[cfg(feature = "std")]
+    /// `a ^ b` (bitwise XOR).
     #[must_use]
     pub fn bit_xor(&self, a: NanBox, b: NanBox) -> NanBox {
         NanBox::number(f64::from(self.to_int32(a) ^ self.to_int32(b)))
     }
 
-    /// `~a` (bitwise NOT). Needs `std`.
-    #[cfg(feature = "std")]
+    /// `~a` (bitwise NOT).
     #[must_use]
     pub fn bit_not(&self, a: NanBox) -> NanBox {
         NanBox::number(f64::from(!self.to_int32(a)))
     }
 
-    /// `a << b` (left shift; `b` masked to 5 bits, per spec). Needs `std`.
-    #[cfg(feature = "std")]
+    /// `a << b` (left shift; `b` masked to 5 bits, per spec).
     #[must_use]
     pub fn shl(&self, a: NanBox, b: NanBox) -> NanBox {
         NanBox::number(f64::from(self.to_int32(a) << (self.to_uint32(b) & 31)))
     }
 
-    /// `a >> b` (sign-propagating right shift). Needs `std`.
-    #[cfg(feature = "std")]
+    /// `a >> b` (sign-propagating right shift).
     #[must_use]
     pub fn shr(&self, a: NanBox, b: NanBox) -> NanBox {
         NanBox::number(f64::from(self.to_int32(a) >> (self.to_uint32(b) & 31)))
     }
 
-    /// `a >>> b` (zero-fill right shift; result is unsigned). Needs `std`.
-    #[cfg(feature = "std")]
+    /// `a >>> b` (zero-fill right shift; result is unsigned).
     #[must_use]
     pub fn ushr(&self, a: NanBox, b: NanBox) -> NanBox {
         NanBox::number(f64::from(self.to_uint32(a) >> (self.to_uint32(b) & 31)))

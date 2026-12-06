@@ -3242,29 +3242,13 @@ impl Interp {
                 }
                 NanBox::handle(obj.to_raw())
             }
-            #[cfg(feature = "std")]
-            N_MATH_FLOOR => NanBox::number(self.realm.to_number(arg(0)).floor()),
-            #[cfg(feature = "std")]
-            N_MATH_CEIL => NanBox::number(self.realm.to_number(arg(0)).ceil()),
-            #[cfg(feature = "std")]
-            // JS `Math.round` rounds half toward +Infinity (`floor(x + 0.5)`),
-            // unlike Rust's round-half-away-from-zero.
-            N_MATH_ROUND => {
-                let n = self.realm.to_number(arg(0));
-                // A magnitude ≥ 2^52 is already an integer (the f64 spacing is ≥ 1),
-                // so it is returned unchanged — adding 0.5 and flooring would lose
-                // precision (`Math.round(2^53 − 1)` must be `2^53 − 1`, not `2^53`).
-                if n.abs() >= 4_503_599_627_370_496.0 || !n.is_finite() {
-                    NanBox::number(n)
-                } else {
-                    NanBox::number(crate::common::js_round(n))
-                }
-            }
+            // (Exact bit-level rounding, the same in `no_std` builds.)
+            N_MATH_FLOOR => NanBox::number(fmath::floor(self.realm.to_number(arg(0)))),
+            N_MATH_CEIL => NanBox::number(fmath::ceil(self.realm.to_number(arg(0)))),
+            // JS `Math.round` rounds half toward +Infinity, unlike Rust's
+            // round-half-away-from-zero.
+            N_MATH_ROUND => NanBox::number(fmath::round_js(self.realm.to_number(arg(0)))),
             N_MATH_SQRT => NanBox::number(fmath::sqrt(self.realm.to_number(arg(0)))),
-            #[cfg(not(feature = "std"))]
-            N_MATH_FLOOR | N_MATH_CEIL | N_MATH_ROUND => {
-                return Err(ExecError::Unsupported("Math float ops need std"));
-            }
             N_MATH_POW => self.realm.pow(arg(0), arg(1)),
             N_MATH_SIGN => {
                 let n = self.realm.to_number(arg(0));
@@ -3278,10 +3262,7 @@ impl Interp {
                     n // ±0
                 })
             }
-            #[cfg(feature = "std")]
-            N_MATH_TRUNC => NanBox::number(self.realm.to_number(arg(0)).trunc()),
-            #[cfg(not(feature = "std"))]
-            N_MATH_TRUNC => return Err(ExecError::Unsupported("Math.trunc needs std")),
+            N_MATH_TRUNC => NanBox::number(fmath::trunc(self.realm.to_number(arg(0)))),
             N_MATH_HYPOT => {
                 // If any argument is ±Infinity the result is +Infinity, even when
                 // another argument is NaN (NaN only wins if no argument is infinite).

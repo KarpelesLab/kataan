@@ -157,6 +157,112 @@ fn round_int(x: f64) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
+// Rounding to integers: exact, by clearing or carrying into fraction bits.
+// ---------------------------------------------------------------------------
+
+const SIGN_BIT: u64 = 1 << 63;
+
+/// The unbiased exponent of `x` (`-1023` for zero and subnormals, `1024`
+/// for infinities and NaN).
+#[inline]
+fn exponent(bits: u64) -> i32 {
+    ((bits >> 52) & 0x7ff) as i32 - 1023
+}
+
+/// Rounds `x` to an integer, a value with a nonzero fraction moving away
+/// from zero when `away_when_negative` is `Some(x is negative)` (so
+/// `Some(true)` is `floor`, `Some(false)` is `ceil`) and toward it otherwise
+/// (`None` truncates). Exact: an integer, infinity or NaN comes back unchanged (`-0`
+/// included), and the magnitude only gains its fraction's carry.
+#[inline]
+fn round_toward(x: f64, away_when_negative: Option<bool>) -> f64 {
+    let bits = x.to_bits();
+    let e = exponent(bits);
+    if e >= 52 {
+        return x; // integral already (or not finite)
+    }
+    let negative = bits & SIGN_BIT != 0;
+    let away = away_when_negative == Some(negative);
+    if e < 0 {
+        // |x| < 1: ±0, or ±1 when moving away from zero.
+        if bits & !SIGN_BIT == 0 || !away {
+            return f64::from_bits(bits & SIGN_BIT);
+        }
+        return if negative { -1.0 } else { 1.0 };
+    }
+    let frac = (1u64 << (52 - e)) - 1;
+    if bits & frac == 0 {
+        return x;
+    }
+    // Adding `frac` carries one unit into the integer part (possibly into the
+    // exponent, which is still exact: 1.5 → 2, an even power of two).
+    let mag = if away { bits + frac } else { bits };
+    f64::from_bits(mag & !frac)
+}
+
+/// `x` rounded toward zero (`Math.trunc`), exactly.
+#[must_use]
+#[inline]
+pub fn trunc(x: f64) -> f64 {
+    round_toward(x, None)
+}
+
+/// `x` rounded toward negative infinity (`Math.floor`), exactly.
+#[must_use]
+#[inline]
+pub fn floor(x: f64) -> f64 {
+    round_toward(x, Some(true))
+}
+
+/// `x` rounded toward positive infinity (`Math.ceil`), exactly; `-0` for
+/// `x` in `(-1, -0]`.
+#[must_use]
+#[inline]
+pub fn ceil(x: f64) -> f64 {
+    round_toward(x, Some(false))
+}
+
+/// `x` rounded to the nearest integer, ties toward positive infinity
+/// (`Math.round`): `round(2.5) == 3`, `round(-2.5) == -2`, `-0` for `x` in
+/// `[-0.5, -0]`, and `0.49999999999999994` (whose `x + 0.5` rounds up to 1)
+/// goes to `+0`. Exact: the fraction `x - floor(x)` is computed without
+/// rounding error, so no addition can round across a tie.
+#[must_use]
+pub fn round_js(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let e = exponent(bits);
+    if e >= 52 {
+        return x;
+    }
+    if e < -1 {
+        // |x| < 0.5: a zero of x's sign.
+        return f64::from_bits(bits & SIGN_BIT);
+    }
+    let f = floor(x);
+    // `x` and `f` are within 1 of each other and below 2^52 in magnitude, so
+    // the difference is exact (Sterbenz, or both in one binade's grid).
+    let r = if x - f >= 0.5 { f + 1.0 } else { f };
+    if r == 0.0 && bits & SIGN_BIT != 0 {
+        -0.0
+    } else {
+        r
+    }
+}
+
+/// `x` rounded to the nearest integer, ties away from zero (Rust's
+/// `f64::round`), exactly.
+#[must_use]
+pub fn round_half_away(x: f64) -> f64 {
+    let t = trunc(x);
+    // Exact: `x` and its truncation share a binade grid finer than 1.
+    if (x - t).abs() >= 0.5 {
+        t + if x < 0.0 { -1.0 } else { 1.0 }
+    } else {
+        t
+    }
+}
+
+// ---------------------------------------------------------------------------
 // sqrt / hypot / cbrt
 // ---------------------------------------------------------------------------
 

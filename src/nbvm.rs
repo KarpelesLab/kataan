@@ -65,7 +65,6 @@ mod iter_fast;
 mod iter_helper;
 #[cfg(all(feature = "jit", jit_native))]
 mod jit_tier;
-#[cfg(feature = "std")]
 mod math_fast;
 pub(crate) mod native_call;
 pub(crate) mod num_switch;
@@ -2364,15 +2363,8 @@ fn host_unary(
 }
 
 /// `~x` of a primitive `x` that is neither a Symbol nor a BigInt.
-#[cfg(feature = "std")]
 fn unary_bit_not(realm: &mut Realm, x: NanBox) -> NanBox {
     realm.bit_not(x)
-}
-
-/// `~x` without `std` (the VM's own `~` is `NaN` there too).
-#[cfg(not(feature = "std"))]
-fn unary_bit_not(_: &mut Realm, _: NanBox) -> NanBox {
-    NanBox::number(f64::NAN)
 }
 
 /// The host's unary operator `op` on `v`, whatever `v` is (`regs`: as
@@ -7829,17 +7821,11 @@ fn vm_value_bin(
         match op {
             VB_LOOSE_EQ => return Ok(NanBox::boolean(x == y)),
             VB_LOOSE_NEQ => return Ok(NanBox::boolean(x != y)),
-            #[cfg(feature = "std")]
             VB_BIT_AND => return Ok(ctx.realm.bit_and(a, b)),
-            #[cfg(feature = "std")]
             VB_BIT_OR => return Ok(ctx.realm.bit_or(a, b)),
-            #[cfg(feature = "std")]
             VB_BIT_XOR => return Ok(ctx.realm.bit_xor(a, b)),
-            #[cfg(feature = "std")]
             VB_SHL => return Ok(ctx.realm.shl(a, b)),
-            #[cfg(feature = "std")]
             VB_SHR => return Ok(ctx.realm.shr(a, b)),
-            #[cfg(feature = "std")]
             VB_USHR => return Ok(ctx.realm.ushr(a, b)),
             _ => {}
         }
@@ -7900,8 +7886,7 @@ fn vm_value_bin(
             Ok(NanBox::boolean(if op == VB_LOOSE_EQ { r } else { !r }))
         }
         // `**`/bitwise/shifts are numeric: ToPrimitive each operand (honoring a user
-        // `valueOf`) before the realm's `std`-gated math.
-        #[cfg(feature = "std")]
+        // `valueOf`) before the realm's math.
         _ => {
             let xn = to_primitive(ctx, funcs, a, true);
             let yn = to_primitive(ctx, funcs, b, true);
@@ -7919,8 +7904,6 @@ fn vm_value_bin(
                 _ => NanBox::number(f64::NAN),
             })
         }
-        #[cfg(not(feature = "std"))]
-        _ => Ok(NanBox::number(f64::NAN)),
     }
 }
 
@@ -11812,7 +11795,6 @@ fn run_frame_at_ic(
                     None => return Err(VmError::Unsupported),
                 }
             }
-            #[cfg(feature = "std")]
             Op::BitNot { dst, a } => {
                 if let Some(r) = host_unary(
                     ctx,
@@ -11833,8 +11815,6 @@ fn run_frame_at_ic(
                 }
                 regs[*dst as usize] = ctx.realm.bit_not(x);
             }
-            #[cfg(not(feature = "std"))]
-            Op::BitNot { dst, .. } => regs[*dst as usize] = NanBox::number(f64::NAN),
             Op::ValueBin { dst, op, a, b } => {
                 // Shared with the generic-JIT helper via `vm_value_bin`.
                 match vm_value_bin(
@@ -12599,7 +12579,6 @@ fn run_frame_at_ic(
             } => {
                 let recv_val = regs[*recv as usize];
                 // `Math.f(n)` over Numbers with the built-in `f`: computed here.
-                #[cfg(feature = "std")]
                 if let Some(v) = math_fast::call(&ctx.realm, recv_val, key, args, regs) {
                     regs[*dst as usize] = v;
                     continue;
@@ -15399,16 +15378,15 @@ fn call_native(ctx: &mut Ctx, native: u16, args: &[NanBox]) -> NanBox {
             };
             NanBox::number(val)
         }
-        #[cfg(feature = "std")]
         NB_MATH_FLOOR | NB_MATH_CEIL | NB_MATH_ROUND | NB_MATH_SQRT | NB_MATH_POW
         | NB_MATH_TRUNC => {
             let a = args.first().and_then(|v| v.as_number()).unwrap_or(f64::NAN);
             let val = match native {
-                NB_MATH_FLOOR => a.floor(),
-                NB_MATH_CEIL => a.ceil(),
-                NB_MATH_ROUND => crate::common::js_round(a),
+                NB_MATH_FLOOR => crate::common::fmath::floor(a),
+                NB_MATH_CEIL => crate::common::fmath::ceil(a),
+                NB_MATH_ROUND => crate::common::fmath::round_js(a),
                 NB_MATH_SQRT => crate::common::fmath::sqrt(a),
-                NB_MATH_TRUNC => a.trunc(),
+                NB_MATH_TRUNC => crate::common::fmath::trunc(a),
                 _ => crate::common::fmath::pow(
                     a,
                     args.get(1).and_then(|v| v.as_number()).unwrap_or(f64::NAN),
@@ -15416,9 +15394,6 @@ fn call_native(ctx: &mut Ctx, native: u16, args: &[NanBox]) -> NanBox {
             };
             NanBox::number(val)
         }
-        #[cfg(not(feature = "std"))]
-        NB_MATH_FLOOR | NB_MATH_CEIL | NB_MATH_ROUND | NB_MATH_SQRT | NB_MATH_POW
-        | NB_MATH_TRUNC => NanBox::number(f64::NAN),
         NB_STRING => {
             let s = ctx
                 .realm
