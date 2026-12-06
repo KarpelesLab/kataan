@@ -17,6 +17,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Deref;
 
+/// The largest GC array, in slots.
+const MAX_ARRAY_SLOTS: usize = 1 << 27;
+
 /// The total operand-stack budget, in slots, across all frames of one call.
 const MAX_STACK_SLOTS: usize = 1 << 22;
 
@@ -24,15 +27,27 @@ const MAX_STACK_SLOTS: usize = 1 << 22;
 #[derive(Debug, Clone)]
 pub(crate) enum FuncInst {
     /// A wasm function: the defining instance and its defined-function index.
-    Wasm { inst: u32, code: u32, ty: FuncType },
+    Wasm {
+        inst: u32,
+        code: u32,
+        ty: FuncType,
+        type_id: u32,
+    },
     /// A host function, dispatched through the [`ImportHost`] by `id`.
-    Host { id: u32, ty: FuncType },
+    Host { id: u32, ty: FuncType, type_id: u32 },
 }
 
 impl FuncInst {
     fn ty(&self) -> &FuncType {
         match self {
             FuncInst::Wasm { ty, .. } | FuncInst::Host { ty, .. } => ty,
+        }
+    }
+
+    /// The function's canonical type id.
+    pub(crate) fn type_id(&self) -> u32 {
+        match self {
+            FuncInst::Wasm { type_id, .. } | FuncInst::Host { type_id, .. } => *type_id,
         }
     }
 }
@@ -161,6 +176,152 @@ pub(crate) struct ExnInst {
     pub(crate) payload: Vec<u64>,
 }
 
+/// A GC object (GC proposal): a struct's fields or an array's elements,
+/// as interpreter slots (a `v128` takes two; packed fields hold their low
+/// bits), and its canonical type.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GcObj {
+    pub(crate) ty: u32,
+    pub(crate) data: Vec<u64>,
+}
+
+/// The slot width of a field's storage.
+fn storage_width(st: super::StorageType) -> usize {
+    match st {
+        super::StorageType::Val(ValType::V128) => 2,
+        _ => 1,
+    }
+}
+
+/// The bytes a packed/numeric array element takes in a data segment.
+fn storage_bytes(st: super::StorageType) -> usize {
+    match st {
+        super::StorageType::I8 => 1,
+        super::StorageType::I16 => 2,
+        super::StorageType::Val(ValType::I64 | ValType::F64) => 8,
+        super::StorageType::Val(ValType::V128) => 16,
+        _ => 4,
+    }
+}
+
+/// A value's slot as stored in a field of storage `st`.
+fn pack_slot(st: super::StorageType, v: u64) -> u64 {
+    match st {
+        super::StorageType::I8 => v & 0xff,
+        super::StorageType::I16 => v & 0xffff,
+        super::StorageType::Val(_) => v,
+    }
+}
+
+/// A field's stored slot read as its value (`signed` for `get_s`).
+fn unpack_slot(st: super::StorageType, v: u64, signed: bool) -> u64 {
+    match (st, signed) {
+        (super::StorageType::I8, true) => u64::from(v as u8 as i8 as i32 as u32),
+        (super::StorageType::I16, true) => u64::from(v as u16 as i16 as i32 as u32),
+        _ => v,
+    }
+}
+
+/// The default slots of a field of storage `st` (zero, or null).
+fn default_slots(st: super::StorageType, out: &mut Vec<u64>) {
+    match st {
+        super::StorageType::Val(t) => Val::default_of(t).push_slots(out),
+        _ => out.push(0),
+    }
+}
+
+/// Whether slot `v` (of the cast type's hierarchy) is a value of reference
+/// type `rt` (defined heap types by canonical id).
+fn ref_matches(
+    v: u64,
+    rt: super::RefType,
+    funcs: &[FuncInst],
+    objs: &[GcObj],
+    types: &super::types::TypeRegistry,
+) -> bool {
+    use super::HeapType as H;
+    use super::anyref;
+    if v == NULL_REF {
+        return rt.nullable;
+    }
+    let obj = || {
+        (v & anyref::TAG == anyref::OBJ)
+            .then(|| objs.get((v as u32) as usize))
+            .flatten()
+    };
+    let is_struct = |o: &GcObj| {
+        matches!(
+            types.defs.get(o.ty as usize).map(|d| &d.comp),
+            Some(super::CompType::Struct(_))
+        )
+    };
+    match rt.heap {
+        H::Any | H::Func | H::Extern | H::Exn => true,
+        H::None | H::NoFunc | H::NoExtern | H::NoExn => false,
+        H::Eq => matches!(v & anyref::TAG, anyref::I31 | anyref::OBJ),
+        H::I31 => v & anyref::TAG == anyref::I31,
+        H::Struct => obj().is_some_and(is_struct),
+        H::Array => obj().is_some_and(|o| !is_struct(o)),
+        H::DefStruct(id) | H::DefArray(id) => obj().is_some_and(|o| types.sub(o.ty, id)),
+        H::DefFunc(id) => funcs
+            .get(v as usize)
+            .is_some_and(|f| types.sub(f.type_id(), id)),
+    }
+}
+
+/// A module's reference type in store terms (defined types by canonical id).
+fn canon_rt(rt: super::RefType, ids: &[u32]) -> super::RefType {
+    super::RefType {
+        nullable: rt.nullable,
+        heap: rt
+            .heap
+            .map_def(|i| ids.get(i as usize).copied().unwrap_or(u32::MAX)),
+    }
+}
+
+/// The slot offset and storage of field `field` of canonical struct type `id`.
+fn struct_field(
+    types: &super::types::TypeRegistry,
+    id: u32,
+    field: u32,
+) -> (usize, super::StorageType) {
+    let mut off = 0;
+    if let Some(super::CompType::Struct(fs)) = types.defs.get(id as usize).map(|d| &d.comp) {
+        for (i, f) in fs.iter().enumerate() {
+            if i == field as usize {
+                return (off, f.storage);
+            }
+            off += storage_width(f.storage);
+        }
+    }
+    (off, super::StorageType::Val(ValType::I32))
+}
+
+/// The element storage of canonical array type `id`.
+fn array_storage(types: &super::types::TypeRegistry, id: u32) -> super::StorageType {
+    match types.defs.get(id as usize).map(|d| &d.comp) {
+        Some(super::CompType::Array(f)) => f.storage,
+        _ => super::StorageType::Val(ValType::I32),
+    }
+}
+
+/// Array elements of storage `st` read from a data segment's bytes
+/// (little-endian).
+fn read_elems(bytes: &[u8], st: super::StorageType) -> Vec<u64> {
+    let z = storage_bytes(st);
+    let mut out = Vec::with_capacity(bytes.len() / z * storage_width(st));
+    for ch in bytes.chunks_exact(z) {
+        let mut b = [0u8; 16];
+        b[..z].copy_from_slice(ch);
+        let v = u128::from_le_bytes(b);
+        out.push(v as u64);
+        if z == 16 {
+            out.push((v >> 64) as u64);
+        }
+    }
+    out
+}
+
 /// An element-segment instance (emptied by `elem.drop`).
 #[derive(Debug, Clone)]
 pub(crate) struct ElemInst {
@@ -246,6 +407,25 @@ pub(crate) fn atomic_size(sub: u8) -> usize {
 /// [`take_exception`](Store::take_exception). A host function raises one
 /// by returning [`Store::raise`]'s error.
 pub const EXCEPTION: &str = "uncaught exception";
+
+/// The host `externref` token a slot of type `t` holds, if any: a non-null
+/// `externref` that is not an externalized internal reference, or an
+/// internalized host reference in the `anyref` hierarchy.
+pub(crate) fn extern_token(slot: u64, t: ValType) -> Option<u64> {
+    use super::anyref;
+    if slot == NULL_REF {
+        return None;
+    }
+    let ValType::Ref(rt) = t else { return None };
+    match rt.heap.family() {
+        super::Family::Extern => {
+            let tag = slot & anyref::TAG;
+            (tag != anyref::I31 && tag != anyref::OBJ).then_some(slot)
+        }
+        super::Family::Any => (slot & anyref::TAG == anyref::HOST).then_some(slot & !anyref::TAG),
+        _ => None,
+    }
+}
 
 /// The module of live instance `inst`.
 #[inline]
@@ -367,6 +547,8 @@ pub(crate) struct InstData {
     pub(crate) elems: Vec<u32>,
     pub(crate) datas: Vec<u32>,
     pub(crate) tags: Vec<u32>,
+    /// The canonical type id of each of the module's types.
+    pub(crate) type_ids: Vec<u32>,
 }
 
 /// Access to the store's linear memories from inside a host function call
@@ -457,6 +639,10 @@ pub struct Store<M: Deref<Target = Module>> {
     /// Linear-memory bytes allocated (new memories, growth) since the host
     /// last took the count ([`Store::take_memory_allocated`]).
     pub(crate) mem_allocated: usize,
+    /// The canonical types of every instantiated module.
+    pub(crate) types: super::types::TypeRegistry,
+    /// GC objects (structs and arrays).
+    pub(crate) gc_objs: Vec<GcObj>,
 }
 
 fn trap<T>(m: &'static str) -> Result<T, WasmRtError> {
@@ -571,6 +757,51 @@ impl<M: Deref<Target = Module>> Store<M> {
             limits,
             slots: super::gc::StoreSlots::default(),
             mem_allocated: 0,
+            types: super::types::TypeRegistry::default(),
+            gc_objs: Vec::new(),
+        }
+    }
+
+    /// Whether value `v` belongs to (store-level) type `t`: its kind fits,
+    /// and a function reference's type is a subtype of a concrete `t`.
+    pub(crate) fn val_fits(&self, v: Val, t: ValType) -> bool {
+        if !v.fits(t) {
+            return false;
+        }
+        match (v, t) {
+            (Val::FuncRef(Some(a)), ValType::Ref(rt)) => match rt.heap {
+                super::HeapType::DefFunc(id) => self
+                    .funcs
+                    .get(a as usize)
+                    .is_some_and(|f| self.types.sub(f.type_id(), id)),
+                super::HeapType::NoFunc => false,
+                _ => true,
+            },
+            (Val::ExternRef(Some(_)), ValType::Ref(rt)) => rt.heap != super::HeapType::NoExtern,
+            (Val::AnyRef(Some(b)), ValType::Ref(rt)) => {
+                ref_matches(b, rt, &self.funcs, &self.gc_objs, &self.types)
+            }
+            (Val::ExnRef(Some(_)), ValType::Ref(rt)) => rt.heap != super::HeapType::NoExn,
+            _ => true,
+        }
+    }
+
+    /// Whether value `v` belongs to (store-level, canonical) type `t`.
+    #[must_use]
+    pub fn val_fits_pub(&self, v: Val, t: ValType) -> bool {
+        self.val_fits(v, t)
+    }
+
+    /// Module `m`'s value type `t` in this store's terms (defined types by
+    /// canonical id).
+    fn canon_vt(ids: &[u32], t: ValType) -> ValType {
+        t.map_def(|i| ids.get(i as usize).copied().unwrap_or(u32::MAX))
+    }
+
+    fn canon_ft(ids: &[u32], ft: &FuncType) -> FuncType {
+        FuncType {
+            params: ft.params.iter().map(|t| Self::canon_vt(ids, *t)).collect(),
+            results: ft.results.iter().map(|t| Self::canon_vt(ids, *t)).collect(),
         }
     }
 
@@ -608,21 +839,24 @@ impl<M: Deref<Target = Module>> Store<M> {
     /// `externref` tokens to its own objects must keep alive while the store
     /// is idle.
     pub fn for_each_externref(&self, f: &mut dyn FnMut(u64)) {
-        let live = |s: &u64| *s != NULL_REF;
-        for t in self.tables.iter().filter(|t| t.ty == ValType::EXTERNREF) {
-            t.elems.iter().filter(|s| live(s)).for_each(|s| f(*s));
-        }
-        for g in self
-            .globals
-            .iter()
-            .filter(|g| g.ty.ty == ValType::EXTERNREF)
-        {
-            if live(&(g.val as u64)) {
-                f(g.val as u64);
+        for t in &self.tables {
+            for s in &t.elems {
+                if let Some(tok) = extern_token(*s, t.ty) {
+                    f(tok);
+                }
             }
         }
-        for e in self.elems.iter().filter(|e| e.ty == ValType::EXTERNREF) {
-            e.items.iter().filter(|s| live(s)).for_each(|s| f(*s));
+        for g in &self.globals {
+            if let Some(tok) = extern_token(g.val as u64, g.ty.ty) {
+                f(tok);
+            }
+        }
+        for e in &self.elems {
+            for s in &e.items {
+                if let Some(tok) = extern_token(*s, e.ty) {
+                    f(tok);
+                }
+            }
         }
         // Exception payloads (a freed exception's payload is empty).
         for e in &self.exns {
@@ -631,10 +865,8 @@ impl<M: Deref<Target = Module>> Store<M> {
             };
             let mut at = 0;
             for ty in &t.ty.params {
-                if *ty == ValType::EXTERNREF
-                    && let Some(s) = e.payload.get(at).filter(|s| live(s))
-                {
-                    f(*s);
+                if let Some(tok) = e.payload.get(at).and_then(|s| extern_token(*s, *ty)) {
+                    f(tok);
                 }
                 at += ty.width();
             }
@@ -644,10 +876,28 @@ impl<M: Deref<Target = Module>> Store<M> {
     /// Allocates a host function of type `ty`; calls to it are dispatched to
     /// the [`ImportHost`] with `id`. Returns its address.
     pub fn alloc_host_func(&mut self, ty: FuncType, id: u32) -> u32 {
+        let type_id = self.types.intern_func(&ty);
         super::gc::place(
             &mut self.funcs,
             &mut self.slots.funcs,
-            FuncInst::Host { id, ty },
+            FuncInst::Host { id, ty, type_id },
+        )
+    }
+
+    /// Allocates a host function of `m`'s function type `type_index` (its
+    /// canonical type, so it may satisfy a typed import of `m`).
+    pub fn alloc_host_func_for(&mut self, m: &Module, type_index: u32, id: u32) -> u32 {
+        let ids = self.types.intern_module(m);
+        let ty = m
+            .types
+            .get(type_index as usize)
+            .map(|ft| Self::canon_ft(&ids, ft))
+            .unwrap_or_default();
+        let type_id = ids.get(type_index as usize).copied().unwrap_or(u32::MAX);
+        super::gc::place(
+            &mut self.funcs,
+            &mut self.slots.funcs,
+            FuncInst::Host { id, ty, type_id },
         )
     }
 
@@ -656,7 +906,7 @@ impl<M: Deref<Target = Module>> Store<M> {
     /// # Errors
     /// If `init` doesn't match the element type or the size exceeds the caps.
     pub fn alloc_table(&mut self, ty: &TableType, init: Val) -> Result<u32, WasmRtError> {
-        if init.val_type() != ty.elem {
+        if !self.val_fits(init, ty.elem) {
             return trap("type mismatch");
         }
         if ty.min > self.limits.max_table_elems {
@@ -727,7 +977,7 @@ impl<M: Deref<Target = Module>> Store<M> {
     /// # Errors
     /// If `val`'s type doesn't match.
     pub fn alloc_global(&mut self, ty: GlobalType, val: Val) -> Result<u32, WasmRtError> {
-        if val.val_type() != ty.ty {
+        if !self.val_fits(val, ty.ty) {
             return trap("type mismatch");
         }
         let g = GlobalInst {
@@ -773,9 +1023,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             .get(tag as usize)
             .ok_or(WasmRtError("unknown tag"))?
             .ty;
-        if args.len() != ty.params.len()
-            || args.iter().zip(&ty.params).any(|(a, t)| a.val_type() != *t)
-        {
+        if args.len() != ty.params.len() || args.iter().zip(&ty.params).any(|(a, t)| !a.fits(*t)) {
             return trap("type mismatch");
         }
         let mut payload = Vec::new();
@@ -822,11 +1070,23 @@ impl<M: Deref<Target = Module>> Store<M> {
         self.funcs.get(addr as usize).map(FuncInst::ty)
     }
 
+    /// Whether the GC object at `addr` is a struct (`Some(true)`) or an
+    /// array (`Some(false)`).
+    #[must_use]
+    pub fn gc_is_struct(&self, addr: u32) -> Option<bool> {
+        let o = self.gc_objs.get(addr as usize)?;
+        Some(matches!(
+            self.types.defs.get(o.ty as usize).map(|d| &d.comp),
+            Some(super::CompType::Struct(_))
+        ))
+    }
+
     /// Whether function `addr`'s type is a subtype of canonical type `id`.
     #[must_use]
     pub fn func_has_type(&self, addr: u32, id: u32) -> bool {
-        let _ = id;
-        self.funcs.get(addr as usize).is_some()
+        self.funcs
+            .get(addr as usize)
+            .is_some_and(|f| self.types.sub(f.type_id(), id))
     }
 
     /// The type and current value of global `addr`.
@@ -846,9 +1106,11 @@ impl<M: Deref<Target = Module>> Store<M> {
             .globals
             .get_mut(addr as usize)
             .ok_or(WasmRtError("unknown global"))?;
-        if g.ty.ty != v.val_type() {
+        let ty = g.ty.ty;
+        if !self.val_fits(v, ty) {
             return trap("type mismatch");
         }
+        let g = &mut self.globals[addr as usize];
         g.val = v.to_wide();
         Ok(())
     }
@@ -924,13 +1186,15 @@ impl<M: Deref<Target = Module>> Store<M> {
     /// # Errors
     /// Out-of-range address/index, or a value of the wrong type.
     pub fn table_set(&mut self, addr: u32, i: u32, v: Val) -> Result<(), WasmRtError> {
-        let t = self
+        let ty = self
             .tables
-            .get_mut(addr as usize)
-            .ok_or(WasmRtError("unknown table"))?;
-        if t.ty != v.val_type() {
+            .get(addr as usize)
+            .ok_or(WasmRtError("unknown table"))?
+            .ty;
+        if !self.val_fits(v, ty) {
             return trap("type mismatch");
         }
+        let t = &mut self.tables[addr as usize];
         *t.elems
             .get_mut(i as usize)
             .ok_or(WasmRtError("out of bounds table access"))? = v.to_slot();
@@ -941,10 +1205,11 @@ impl<M: Deref<Target = Module>> Store<M> {
     /// `None` if the growth is refused.
     pub fn grow_table(&mut self, addr: u32, delta: u32, init: Val) -> Option<u32> {
         let limits = self.limits;
-        let t = self.tables.get_mut(addr as usize)?;
-        if t.ty != init.val_type() {
+        let ty = self.tables.get(addr as usize)?.ty;
+        if !self.val_fits(init, ty) {
             return None;
         }
+        let t = self.tables.get_mut(addr as usize)?;
         grow_table(t, delta, init.to_slot(), &limits)
     }
 
@@ -1020,7 +1285,13 @@ impl<M: Deref<Target = Module>> Store<M> {
     }
 
     /// Checks that `ext` satisfies import `desc` (the spec's extern subtyping).
-    fn check_import(&self, m: &Module, desc: &ImportDesc, ext: Extern) -> Result<(), WasmRtError> {
+    fn check_import(
+        &self,
+        m: &Module,
+        ids: &[u32],
+        desc: &ImportDesc,
+        ext: Extern,
+    ) -> Result<(), WasmRtError> {
         let bad = WasmRtError("incompatible import type");
         let limits_ok = |cur: u32, max: Option<u32>, want_min: u32, want_max: Option<u32>| {
             cur >= want_min
@@ -1031,15 +1302,18 @@ impl<M: Deref<Target = Module>> Store<M> {
         };
         match (desc, ext) {
             (ImportDesc::Func(t), Extern::Func(a)) => {
-                let want = &m.types[*t as usize];
-                let have = self.func_type(a).ok_or(bad.clone())?;
-                if want != have {
+                let want = ids.get(*t as usize).copied().ok_or(bad.clone())?;
+                let have = self.funcs.get(a as usize).ok_or(bad.clone())?.type_id();
+                if !self.types.sub(have, want) {
                     return Err(bad);
                 }
             }
             (ImportDesc::Table(tt), Extern::Table(a)) => {
                 let t = self.tables.get(a as usize).ok_or(bad.clone())?;
-                if t.ty != tt.elem || !limits_ok(t.elems.len() as u32, t.max, tt.min, tt.max) {
+                let want = Self::canon_vt(ids, tt.elem);
+                if !(self.types.val_sub(t.ty, want) && self.types.val_sub(want, t.ty))
+                    || !limits_ok(t.elems.len() as u32, t.max, tt.min, tt.max)
+                {
                     return Err(bad);
                 }
             }
@@ -1052,13 +1326,17 @@ impl<M: Deref<Target = Module>> Store<M> {
             }
             (ImportDesc::Global(gt), Extern::Global(a)) => {
                 let g = self.globals.get(a as usize).ok_or(bad.clone())?;
-                if g.ty != *gt {
+                let want = Self::canon_vt(ids, gt.ty);
+                let ok = g.ty.mutable == gt.mutable
+                    && self.types.val_sub(g.ty.ty, want)
+                    && (!gt.mutable || self.types.val_sub(want, g.ty.ty));
+                if !ok {
                     return Err(bad);
                 }
             }
             (ImportDesc::Tag(t), Extern::Tag(a)) => {
                 let have = self.tags.get(a as usize).ok_or(bad.clone())?;
-                if m.types[*t as usize] != have.ty {
+                if Self::canon_ft(ids, &m.types[*t as usize]) != have.ty {
                     return Err(bad);
                 }
             }
@@ -1067,10 +1345,96 @@ impl<M: Deref<Target = Module>> Store<M> {
         Ok(())
     }
 
-    fn eval_const(&self, d: &InstData, e: &ConstExpr) -> u128 {
+    fn eval_const(&mut self, d: &InstData, e: &ConstExpr) -> u128 {
         let mut st: Vec<u128> = Vec::with_capacity(2);
         for op in &e.0 {
             match *op {
+                ConstOp::StructNew(t) | ConstOp::StructNewDefault(t) => {
+                    let id = d.type_ids.get(t as usize).copied().unwrap_or(u32::MAX);
+                    let fs = match self.types.defs.get(id as usize).map(|x| &x.comp) {
+                        Some(super::CompType::Struct(fs)) => fs.clone(),
+                        _ => Vec::new(),
+                    };
+                    let mut data = Vec::new();
+                    if let ConstOp::StructNew(_) = op {
+                        let at = st.len().saturating_sub(fs.len());
+                        let vals = st.split_off(at);
+                        for (f, v) in fs.iter().zip(vals) {
+                            data.push(pack_slot(f.storage, v as u64));
+                            if storage_width(f.storage) == 2 {
+                                data.push((v >> 64) as u64);
+                            }
+                        }
+                    } else {
+                        for f in &fs {
+                            default_slots(f.storage, &mut data);
+                        }
+                    }
+                    let a = super::gc::place(
+                        &mut self.gc_objs,
+                        &mut self.slots.gc_objs,
+                        GcObj { ty: id, data },
+                    );
+                    st.push(u128::from(super::anyref::OBJ | u64::from(a)));
+                }
+                ConstOp::ArrayNew(t)
+                | ConstOp::ArrayNewDefault(t)
+                | ConstOp::ArrayNewFixed(t, _) => {
+                    let id = d.type_ids.get(t as usize).copied().unwrap_or(u32::MAX);
+                    let sto = array_storage(&self.types, id);
+                    let cap = MAX_ARRAY_SLOTS
+                        .min(self.limits.max_mem_pages as usize * PAGE_SIZE / 8)
+                        / storage_width(sto);
+                    let w = storage_width(sto);
+                    let push = |data: &mut Vec<u64>, v: u128| {
+                        data.push(pack_slot(sto, v as u64));
+                        if w == 2 {
+                            data.push((v >> 64) as u64);
+                        }
+                    };
+                    let mut data = Vec::new();
+                    match *op {
+                        ConstOp::ArrayNewFixed(_, n) => {
+                            let at = st.len().saturating_sub(n as usize);
+                            for v in st.split_off(at) {
+                                push(&mut data, v);
+                            }
+                        }
+                        ConstOp::ArrayNew(_) => {
+                            let n = (st.pop().unwrap_or(0) as u32 as usize).min(cap);
+                            let v = st.pop().unwrap_or(0);
+                            for _ in 0..n {
+                                push(&mut data, v);
+                            }
+                        }
+                        _ => {
+                            let n = (st.pop().unwrap_or(0) as u32 as usize).min(cap);
+                            for _ in 0..n {
+                                default_slots(sto, &mut data);
+                            }
+                        }
+                    }
+                    let a = super::gc::place(
+                        &mut self.gc_objs,
+                        &mut self.slots.gc_objs,
+                        GcObj { ty: id, data },
+                    );
+                    st.push(u128::from(super::anyref::OBJ | u64::from(a)));
+                }
+                ConstOp::RefI31 => {
+                    let v = st.pop().unwrap_or(0) as u32;
+                    st.push(u128::from(super::anyref::i31(v)));
+                }
+                ConstOp::AnyConvertExtern | ConstOp::ExternConvertAny => {
+                    let v = st.pop().unwrap_or(u128::from(NULL_REF)) as u64;
+                    st.push(u128::from(if v == NULL_REF {
+                        v
+                    } else if let ConstOp::AnyConvertExtern = op {
+                        super::anyref::internalize(v)
+                    } else {
+                        super::anyref::externalize(v)
+                    }));
+                }
                 ConstOp::Const(_, v) => st.push(v),
                 ConstOp::RefNull(_) => st.push(u128::from(NULL_REF)),
                 ConstOp::RefFunc(f) => st.push(u128::from(d.funcs[f as usize])),
@@ -1145,9 +1509,12 @@ impl<M: Deref<Target = Module>> Store<M> {
                 self.fault_in(a, host).map_err(InstantiateError::Trap)?;
             }
         }
-        let mut d = InstData::default();
+        let mut d = InstData {
+            type_ids: self.types.intern_module(m),
+            ..InstData::default()
+        };
         for (imp, ext) in m.imports.iter().zip(imports) {
-            self.check_import(m, &imp.desc, *ext)
+            self.check_import(m, &d.type_ids, &imp.desc, *ext)
                 .map_err(InstantiateError::Link)?;
             match *ext {
                 Extern::Func(a) => d.funcs.push(a),
@@ -1162,20 +1529,25 @@ impl<M: Deref<Target = Module>> Store<M> {
             let f = FuncInst::Wasm {
                 inst,
                 code: i as u32,
-                ty: m.types[t as usize].clone(),
+                ty: Self::canon_ft(&d.type_ids, &m.types[t as usize]),
+                type_id: d.type_ids[t as usize],
             };
             d.funcs
                 .push(super::gc::place(&mut self.funcs, &mut self.slots.funcs, f));
         }
-        for t in &m.tables[m.n_table_imports..] {
+        for (k, t) in m.tables[m.n_table_imports..].iter().enumerate() {
             if t.min > self.limits.max_table_elems {
                 return Err(InstantiateError::Trap(WasmRtError(
                     "table size exceeds limit",
                 )));
             }
+            let init = match m.table_inits.get(k).and_then(Option::as_ref) {
+                Some(e) => self.eval_const(&d, e) as u64,
+                None => NULL_REF,
+            };
             let ti = TableInst {
-                elems: vec![NULL_REF; t.min as usize],
-                ty: t.elem,
+                elems: vec![init; t.min as usize],
+                ty: Self::canon_vt(&d.type_ids, t.elem),
                 max: t.max,
             };
             d.tables.push(super::gc::place(
@@ -1192,9 +1564,13 @@ impl<M: Deref<Target = Module>> Store<M> {
         }
         for (i, init) in m.global_inits.iter().enumerate() {
             let val = self.eval_const(&d, init);
+            let gt = m.globals[m.n_global_imports + i];
             let g = GlobalInst {
                 val,
-                ty: m.globals[m.n_global_imports + i],
+                ty: GlobalType {
+                    ty: Self::canon_vt(&d.type_ids, gt.ty),
+                    mutable: gt.mutable,
+                },
             };
             d.globals.push(super::gc::place(
                 &mut self.globals,
@@ -1204,7 +1580,7 @@ impl<M: Deref<Target = Module>> Store<M> {
         }
         for &t in &m.tags[m.n_tag_imports..] {
             let ti = TagInst {
-                ty: m.types[t as usize].clone(),
+                ty: Self::canon_ft(&d.type_ids, &m.types[t as usize]),
             };
             d.tags
                 .push(super::gc::place(&mut self.tags, &mut self.slots.tags, ti));
@@ -1215,7 +1591,10 @@ impl<M: Deref<Target = Module>> Store<M> {
                 .iter()
                 .map(|x| self.eval_const(&d, x) as u64)
                 .collect();
-            let ei = ElemInst { items, ty: e.ty };
+            let ei = ElemInst {
+                items,
+                ty: Self::canon_vt(&d.type_ids, e.ty),
+            };
             d.elems
                 .push(super::gc::place(&mut self.elems, &mut self.slots.elems, ei));
         }
@@ -1378,7 +1757,7 @@ impl<M: Deref<Target = Module>> Store<M> {
         if args.len() != ty.params.len() {
             return trap("argument count mismatch");
         }
-        if args.iter().zip(&ty.params).any(|(a, t)| a.val_type() != *t) {
+        if args.iter().zip(&ty.params).any(|(a, t)| !a.fits(*t)) {
             return trap("argument type mismatch");
         }
         let mut stack: Vec<u64> = Vec::with_capacity(args.len());
@@ -1404,7 +1783,7 @@ impl<M: Deref<Target = Module>> Store<M> {
         host: StoreHost<M>,
     ) -> Result<(), WasmRtError> {
         let (inst, code) = match &self.funcs[entry as usize] {
-            FuncInst::Host { id, ty } => {
+            FuncInst::Host { id, ty, .. } => {
                 let (id, ty) = (*id, ty.clone());
                 return call_host(id, &ty, stack, host, self);
             }
@@ -1452,7 +1831,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                     continue;
                 }
             };
-            let FuncInst::Host { id, ty } = &self.funcs[addr as usize] else {
+            let FuncInst::Host { id, ty, .. } = &self.funcs[addr as usize] else {
                 return trap("not a host function");
             };
             let (id, ty) = (*id, ty.clone());
@@ -1517,6 +1896,8 @@ impl<M: Deref<Target = Module>> Store<M> {
             limits,
             slots,
             mem_allocated,
+            types,
+            gc_objs,
         } = self;
         let limits = *limits;
         let metered = limits.fuel.is_some();
@@ -1667,10 +2048,21 @@ impl<M: Deref<Target = Module>> Store<M> {
                 Op::Call(_)
                 | Op::CallIndirect { .. }
                 | Op::ReturnCall(_)
-                | Op::ReturnCallIndirect { .. } => {
-                    let tail = matches!(op, Op::ReturnCall(_) | Op::ReturnCallIndirect { .. });
+                | Op::ReturnCallIndirect { .. }
+                | Op::CallRef(_)
+                | Op::ReturnCallRef(_) => {
+                    let tail = matches!(
+                        op,
+                        Op::ReturnCall(_) | Op::ReturnCallIndirect { .. } | Op::ReturnCallRef(_)
+                    );
                     let addr = if let Op::Call(f) | Op::ReturnCall(f) = op {
                         idata.funcs[f as usize]
+                    } else if let Op::CallRef(_) | Op::ReturnCallRef(_) = op {
+                        let f = pop!();
+                        if f == NULL_REF {
+                            return trap("null function reference");
+                        }
+                        f as u32
                     } else if let Op::CallIndirect { ty, table }
                     | Op::ReturnCallIndirect { ty, table } = op
                     {
@@ -1684,7 +2076,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                             return trap("uninitialized element");
                         }
                         let a = slot as u32;
-                        if funcs[a as usize].ty() != &module.types[ty as usize] {
+                        if !types.sub(funcs[a as usize].type_id(), idata.type_ids[ty as usize]) {
                             return trap("indirect call type mismatch");
                         }
                         a
@@ -1763,6 +2155,24 @@ impl<M: Deref<Target = Module>> Store<M> {
                 }
                 Op::Drop => {
                     stack.pop();
+                }
+                Op::RefAsNonNull => {
+                    if stack.last() == Some(&NULL_REF) {
+                        return trap("null reference");
+                    }
+                }
+                Op::BrOnNull(t) => {
+                    if stack.last() == Some(&NULL_REF) {
+                        stack.pop();
+                        branch!(t);
+                    }
+                }
+                Op::BrOnNonNull(t) => {
+                    if stack.last() == Some(&NULL_REF) {
+                        stack.pop();
+                    } else {
+                        branch!(t);
+                    }
                 }
                 Op::Select => {
                     let c = pop!() as u32;
@@ -2014,6 +2424,317 @@ impl<M: Deref<Target = Module>> Store<M> {
                     stack.push(u64::from(v == NULL_REF));
                 }
                 Op::RefFunc(f) => stack.push(u64::from(idata.funcs[f as usize])),
+                Op::RefI31 => {
+                    let v = pop!() as u32;
+                    stack.push(super::anyref::i31(v));
+                }
+                Op::I31Get(signed) => {
+                    let v = pop!();
+                    if v == NULL_REF {
+                        return trap("null i31 reference");
+                    }
+                    let x = (v & 0x7fff_ffff) as u32;
+                    let x = if signed {
+                        ((x << 1) as i32 >> 1) as u32
+                    } else {
+                        x
+                    };
+                    stack.push(u64::from(x));
+                }
+                Op::RefEq => {
+                    let b = pop!();
+                    let a = pop!();
+                    stack.push(u64::from(a == b));
+                }
+                Op::AnyConvertExtern => {
+                    let v = pop!();
+                    stack.push(if v == NULL_REF {
+                        v
+                    } else {
+                        super::anyref::internalize(v)
+                    });
+                }
+                Op::ExternConvertAny => {
+                    let v = pop!();
+                    stack.push(if v == NULL_REF {
+                        v
+                    } else {
+                        super::anyref::externalize(v)
+                    });
+                }
+                Op::RefTest(rt) | Op::RefCast(rt) => {
+                    let rt = canon_rt(rt, &idata.type_ids);
+                    let v = *stack.last().unwrap_or(&NULL_REF);
+                    let ok = ref_matches(v, rt, funcs, gc_objs, types);
+                    if let Op::RefTest(_) = op {
+                        stack.pop();
+                        stack.push(u64::from(ok));
+                    } else if !ok {
+                        return trap("cast failure");
+                    }
+                }
+                Op::BrOnCast(i) => {
+                    let cb = code.casts[i as usize];
+                    let rt = canon_rt(cb.ty, &idata.type_ids);
+                    let v = *stack.last().unwrap_or(&NULL_REF);
+                    if ref_matches(v, rt, funcs, gc_objs, types) != cb.on_fail {
+                        branch!(cb.target);
+                    }
+                }
+                Op::StructNew(t) | Op::StructNewDefault(t) => {
+                    let id = idata.type_ids[t as usize];
+                    let Some(super::CompType::Struct(fs)) =
+                        types.defs.get(id as usize).map(|d| &d.comp)
+                    else {
+                        return trap("not a struct type");
+                    };
+                    let mut data = Vec::new();
+                    if let Op::StructNew(_) = op {
+                        let n: usize = fs.iter().map(|f| storage_width(f.storage)).sum();
+                        let at = stack.len().saturating_sub(n);
+                        let mut k = at;
+                        for f in fs {
+                            let w = storage_width(f.storage);
+                            data.push(pack_slot(f.storage, stack[k]));
+                            if w == 2 {
+                                data.push(stack[k + 1]);
+                            }
+                            k += w;
+                        }
+                        stack.truncate(at);
+                    } else {
+                        for f in fs {
+                            default_slots(f.storage, &mut data);
+                        }
+                    }
+                    let a = super::gc::place(gc_objs, &mut slots.gc_objs, GcObj { ty: id, data });
+                    stack.push(super::anyref::OBJ | u64::from(a));
+                }
+                Op::StructGet { ty, field, signed } => {
+                    let r = pop!();
+                    if r == NULL_REF {
+                        return trap("null structure reference");
+                    }
+                    let id = idata.type_ids[ty as usize];
+                    let (off, st) = struct_field(types, id, field);
+                    let o = &gc_objs[(r as u32) as usize];
+                    stack.push(unpack_slot(st, o.data[off], signed));
+                    if storage_width(st) == 2 {
+                        stack.push(o.data[off + 1]);
+                    }
+                }
+                Op::StructSet { ty, field } => {
+                    let id = idata.type_ids[ty as usize];
+                    let (off, st) = struct_field(types, id, field);
+                    let w = storage_width(st);
+                    let hi = if w == 2 { pop!() } else { 0 };
+                    let lo = pop!();
+                    let r = pop!();
+                    if r == NULL_REF {
+                        return trap("null structure reference");
+                    }
+                    let o = &mut gc_objs[(r as u32) as usize];
+                    o.data[off] = pack_slot(st, lo);
+                    if w == 2 {
+                        o.data[off + 1] = hi;
+                    }
+                }
+                Op::ArrayNew(t)
+                | Op::ArrayNewDefault(t)
+                | Op::ArrayNewFixed { ty: t, .. }
+                | Op::ArrayNewData { ty: t, .. }
+                | Op::ArrayNewElem { ty: t, .. } => {
+                    let id = idata.type_ids[t as usize];
+                    let st = array_storage(types, id);
+                    let w = storage_width(st);
+                    let data: Vec<u64> = match op {
+                        Op::ArrayNewFixed { n, .. } => {
+                            let at = stack.len().saturating_sub(n as usize * w);
+                            let mut d = stack.split_off(at);
+                            if w == 1 {
+                                for x in &mut d {
+                                    *x = pack_slot(st, *x);
+                                }
+                            }
+                            d
+                        }
+                        Op::ArrayNew(_) | Op::ArrayNewDefault(_) => {
+                            let n = pop!() as u32 as usize;
+                            let mut init = Vec::with_capacity(2);
+                            if let Op::ArrayNew(_) = op {
+                                let hi = if w == 2 { pop!() } else { 0 };
+                                init.push(pack_slot(st, pop!()));
+                                if w == 2 {
+                                    init.push(hi);
+                                }
+                            } else {
+                                default_slots(st, &mut init);
+                            }
+                            // (Bounded like linear memory: no larger than
+                            // the memory cap, in 8-byte slots.)
+                            let cap =
+                                MAX_ARRAY_SLOTS.min(limits.max_mem_pages as usize * PAGE_SIZE / 8);
+                            if n.saturating_mul(w) > cap {
+                                return trap("out of memory");
+                            }
+                            let mut d = Vec::new();
+                            if d.try_reserve_exact(n * w).is_err() {
+                                return trap("out of memory");
+                            }
+                            for _ in 0..n {
+                                d.extend_from_slice(&init);
+                            }
+                            d
+                        }
+                        Op::ArrayNewData { seg, .. } => {
+                            let n = pop!() as u32 as usize;
+                            let s = pop!() as u32 as usize;
+                            let bytes = &datas[idata.datas[seg as usize] as usize];
+                            let z = storage_bytes(st);
+                            let end = n.checked_mul(z).and_then(|x| x.checked_add(s));
+                            if end.is_none_or(|e| e > bytes.len()) {
+                                return trap("out of bounds memory access");
+                            }
+                            read_elems(&bytes[s..s + n * z], st)
+                        }
+                        Op::ArrayNewElem { seg, .. } => {
+                            let n = pop!() as u32 as usize;
+                            let s = pop!() as u32 as usize;
+                            let items = &elems[idata.elems[seg as usize] as usize].items;
+                            if s.checked_add(n).is_none_or(|e| e > items.len()) {
+                                return trap("out of bounds table access");
+                            }
+                            items[s..s + n].to_vec()
+                        }
+                        _ => Vec::new(),
+                    };
+                    let a = super::gc::place(gc_objs, &mut slots.gc_objs, GcObj { ty: id, data });
+                    stack.push(super::anyref::OBJ | u64::from(a));
+                }
+                Op::ArrayGet { ty, signed } => {
+                    let i = pop!() as u32 as usize;
+                    let r = pop!();
+                    if r == NULL_REF {
+                        return trap("null array reference");
+                    }
+                    let st = array_storage(types, idata.type_ids[ty as usize]);
+                    let w = storage_width(st);
+                    let o = &gc_objs[(r as u32) as usize];
+                    if i >= o.data.len() / w {
+                        return trap("out of bounds array access");
+                    }
+                    stack.push(unpack_slot(st, o.data[i * w], signed));
+                    if w == 2 {
+                        stack.push(o.data[i * w + 1]);
+                    }
+                }
+                Op::ArraySet(ty) => {
+                    let st = array_storage(types, idata.type_ids[ty as usize]);
+                    let w = storage_width(st);
+                    let hi = if w == 2 { pop!() } else { 0 };
+                    let lo = pop!();
+                    let i = pop!() as u32 as usize;
+                    let r = pop!();
+                    if r == NULL_REF {
+                        return trap("null array reference");
+                    }
+                    let o = &mut gc_objs[(r as u32) as usize];
+                    if i >= o.data.len() / w {
+                        return trap("out of bounds array access");
+                    }
+                    o.data[i * w] = pack_slot(st, lo);
+                    if w == 2 {
+                        o.data[i * w + 1] = hi;
+                    }
+                }
+                Op::ArrayLen => {
+                    let r = pop!();
+                    if r == NULL_REF {
+                        return trap("null array reference");
+                    }
+                    let o = &gc_objs[(r as u32) as usize];
+                    let w = storage_width(array_storage(types, o.ty));
+                    stack.push((o.data.len() / w) as u64);
+                }
+                Op::ArrayFill(ty) => {
+                    let st = array_storage(types, idata.type_ids[ty as usize]);
+                    let w = storage_width(st);
+                    let n = pop!() as u32 as usize;
+                    let hi = if w == 2 { pop!() } else { 0 };
+                    let lo = pack_slot(st, pop!());
+                    let d = pop!() as u32 as usize;
+                    let r = pop!();
+                    if r == NULL_REF {
+                        return trap("null array reference");
+                    }
+                    let o = &mut gc_objs[(r as u32) as usize];
+                    if d.checked_add(n).is_none_or(|e| e > o.data.len() / w) {
+                        return trap("out of bounds array access");
+                    }
+                    for k in d..d + n {
+                        o.data[k * w] = lo;
+                        if w == 2 {
+                            o.data[k * w + 1] = hi;
+                        }
+                    }
+                }
+                Op::ArrayCopy { dst, .. } => {
+                    let st = array_storage(types, idata.type_ids[dst as usize]);
+                    let w = storage_width(st);
+                    let n = pop!() as u32 as usize;
+                    let s = pop!() as u32 as usize;
+                    let sr = pop!();
+                    let d = pop!() as u32 as usize;
+                    let dr = pop!();
+                    if sr == NULL_REF || dr == NULL_REF {
+                        return trap("null array reference");
+                    }
+                    let (sa, da) = ((sr as u32) as usize, (dr as u32) as usize);
+                    let slen = gc_objs[sa].data.len() / w;
+                    let dlen = gc_objs[da].data.len() / w;
+                    if s.checked_add(n).is_none_or(|e| e > slen)
+                        || d.checked_add(n).is_none_or(|e| e > dlen)
+                    {
+                        return trap("out of bounds array access");
+                    }
+                    if sa == da {
+                        gc_objs[da].data.copy_within(s * w..(s + n) * w, d * w);
+                    } else {
+                        let src: Vec<u64> = gc_objs[sa].data[s * w..(s + n) * w].to_vec();
+                        gc_objs[da].data[d * w..(d + n) * w].copy_from_slice(&src);
+                    }
+                }
+                Op::ArrayInitData { ty, seg } | Op::ArrayInitElem { ty, seg } => {
+                    let st = array_storage(types, idata.type_ids[ty as usize]);
+                    let w = storage_width(st);
+                    let n = pop!() as u32 as usize;
+                    let s = pop!() as u32 as usize;
+                    let d = pop!() as u32 as usize;
+                    let r = pop!();
+                    if r == NULL_REF {
+                        return trap("null array reference");
+                    }
+                    let alen = gc_objs[(r as u32) as usize].data.len() / w;
+                    if d.checked_add(n).is_none_or(|e| e > alen) {
+                        return trap("out of bounds array access");
+                    }
+                    let vals = if let Op::ArrayInitData { .. } = op {
+                        let bytes = &datas[idata.datas[seg as usize] as usize];
+                        let z = storage_bytes(st);
+                        let end = n.checked_mul(z).and_then(|x| x.checked_add(s));
+                        if end.is_none_or(|e| e > bytes.len()) {
+                            return trap("out of bounds memory access");
+                        }
+                        read_elems(&bytes[s..s + n * z], st)
+                    } else {
+                        let items = &elems[idata.elems[seg as usize] as usize].items;
+                        if s.checked_add(n).is_none_or(|e| e > items.len()) {
+                            return trap("out of bounds table access");
+                        }
+                        items[s..s + n].to_vec()
+                    };
+                    gc_objs[(r as u32) as usize].data[d * w..(d + n) * w].copy_from_slice(&vals);
+                }
                 Op::MemoryInit { data: x, mem } => {
                     let n = pop!() as u32;
                     let s = pop!() as u32;
@@ -2294,8 +3015,7 @@ fn call_host<M: Deref<Target = Module>>(
     let args = vals_from_slots(&ty.params, &stack[base..]);
     stack.truncate(base);
     let res = host(id as usize, &args, store)?;
-    if res.len() != ty.results.len() || res.iter().zip(&ty.results).any(|(v, t)| v.val_type() != *t)
-    {
+    if res.len() != ty.results.len() || res.iter().zip(&ty.results).any(|(v, t)| !v.fits(*t)) {
         return trap("host function returned the wrong result types");
     }
     for v in &res {

@@ -15,8 +15,8 @@
 //! encoder), and under `mvp` when it uses none.
 
 use kataan::wasm_rt::{
-    FEATURE_EXCEPTIONS, FEATURE_EXTENDED_CONST, FEATURE_MULTI_MEMORY, FEATURE_RELAXED_SIMD,
-    FEATURE_SIMD, FEATURE_TAIL_CALL, FEATURE_THREADS,
+    FEATURE_EXCEPTIONS, FEATURE_EXTENDED_CONST, FEATURE_FUNC_REFS, FEATURE_GC,
+    FEATURE_MULTI_MEMORY, FEATURE_RELAXED_SIMD, FEATURE_SIMD, FEATURE_TAIL_CALL, FEATURE_THREADS,
 };
 use kataan::wasm_spec::{
     F_BULK, F_MULTI_VALUE, F_REF_TYPES, F_SAT, F_SIGN_EXT, Outcome, run_script,
@@ -41,7 +41,7 @@ fn read_ledger() -> BTreeSet<String> {
         .collect()
 }
 
-const PROPOSALS: [(&str, u32); 12] = [
+const PROPOSALS: [(&str, u32); 14] = [
     ("sign-ext", F_SIGN_EXT),
     ("sat-conversion", F_SAT),
     ("multi-value", F_MULTI_VALUE),
@@ -54,7 +54,13 @@ const PROPOSALS: [(&str, u32); 12] = [
     ("threads", FEATURE_THREADS),
     ("multi-memory", FEATURE_MULTI_MEMORY),
     ("relaxed-simd", FEATURE_RELAXED_SIMD),
+    ("function-refs", FEATURE_FUNC_REFS),
+    ("gc", FEATURE_GC),
 ];
+
+/// Test directories written against WebAssembly 3.0 rules (GC relaxations
+/// of constant expressions, multi-memory).
+const WASM3_DIRS: [&str; 2] = ["proposals/function-references/", "proposals/gc/"];
 
 /// Every `.wast` under `dir`, recursively, as `(path relative to base, path)`.
 fn collect(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
@@ -108,8 +114,10 @@ fn wasm_spec_suite() {
         let src = std::fs::read_to_string(path).expect("read .wast");
         // Multi-memory (WebAssembly 3.0) changes 2.0 rules the other suites
         // check ("multiple memories", zero bytes): on for its own tests only.
+        let wasm3 = WASM3_DIRS.iter().any(|d| name.starts_with(d));
         let limits = kataan::limits::WasmLimits {
-            multi_memory: name.starts_with("proposals/multi-memory/"),
+            multi_memory: name.starts_with("proposals/multi-memory/") || wasm3,
+            gc: wasm3,
             ..limits
         };
         let outcomes: Vec<Outcome> = match run_script(&src, &limits) {

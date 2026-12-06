@@ -135,6 +135,10 @@ pub struct WasmLimits {
     /// zero bytes where 3.0 has memory indices) — what the 2.0 spec suite
     /// checks.
     pub multi_memory: bool,
+    /// Whether the GC proposal's (WebAssembly 3.0) relaxations of 2.0 rules
+    /// apply: a constant expression may read any earlier immutable global,
+    /// not only imported ones. On by default; off for the 2.0 spec suite.
+    pub gc: bool,
 }
 
 impl Default for WasmLimits {
@@ -146,6 +150,7 @@ impl Default for WasmLimits {
             max_table_elems: DEFAULT_WASM_MAX_TABLE_ELEMS,
             max_locals: DEFAULT_WASM_MAX_LOCALS,
             multi_memory: true,
+            gc: true,
         }
     }
 }
@@ -227,6 +232,7 @@ impl Default for Limits {
                 max_table_elems: DEFAULT_WASM_MAX_TABLE_ELEMS,
                 max_locals: DEFAULT_WASM_MAX_LOCALS,
                 multi_memory: true,
+                gc: true,
             },
             test262_host_hooks: false,
         }

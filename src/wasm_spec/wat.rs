@@ -9,7 +9,8 @@
 
 use super::numlit::{parse_f32, parse_f64, parse_int, parse_u32};
 use super::sexpr::Sx;
-use crate::wasm_rt::{FuncType, ValType};
+use crate::wasm_rt::{CompType, FieldType, StorageType, SubType};
+use crate::wasm_rt::{FuncType, HeapType, RefType, ValType};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -34,6 +35,10 @@ pub const F_EXCEPTIONS: u32 = crate::wasm_rt::FEATURE_EXCEPTIONS;
 pub const F_THREADS: u32 = crate::wasm_rt::FEATURE_THREADS;
 /// Feature bit: multi-memory.
 pub const F_MULTI_MEMORY: u32 = crate::wasm_rt::FEATURE_MULTI_MEMORY;
+/// Feature bit: typed function references.
+pub const F_FUNC_REFS: u32 = crate::wasm_rt::FEATURE_FUNC_REFS;
+/// Feature bit: garbage collection.
+pub const F_GC: u32 = crate::wasm_rt::FEATURE_GC;
 
 /// The `0xfe` sub-opcode and natural alignment (log2) of the threads
 /// proposal's memory instruction `kw` (`atomic.fence` excluded).
@@ -132,40 +137,151 @@ impl Space {
     }
 }
 
-fn val_type(s: &str) -> R<ValType> {
-    Ok(match s {
+/// A number or vector type keyword.
+fn num_type(s: &str) -> Option<ValType> {
+    Some(match s {
         "i32" => ValType::I32,
         "i64" => ValType::I64,
         "f32" => ValType::F32,
         "f64" => ValType::F64,
-        "funcref" => ValType::FUNCREF,
-        "externref" => ValType::EXTERNREF,
-        "exnref" => ValType::EXNREF,
         "v128" => ValType::V128,
-        _ => return Err(format!("unexpected token {s}")),
+        _ => return None,
     })
 }
 
-fn ref_type(s: &str) -> R<ValType> {
-    match s {
-        "funcref" => Ok(ValType::FUNCREF),
-        "externref" => Ok(ValType::EXTERNREF),
-        "exnref" => Ok(ValType::EXNREF),
-        _ => Err(format!("unexpected token {s}")),
+/// An abstract heap type keyword.
+fn abs_heap(s: &str) -> Option<HeapType> {
+    Some(match s {
+        "func" => HeapType::Func,
+        "extern" => HeapType::Extern,
+        "any" => HeapType::Any,
+        "eq" => HeapType::Eq,
+        "i31" => HeapType::I31,
+        "struct" => HeapType::Struct,
+        "array" => HeapType::Array,
+        "none" => HeapType::None,
+        "nofunc" => HeapType::NoFunc,
+        "noextern" => HeapType::NoExtern,
+        "exn" => HeapType::Exn,
+        "noexn" => HeapType::NoExn,
+        _ => return None,
+    })
+}
+
+/// A shorthand (nullable, abstract) reference type keyword.
+fn short_ref(s: &str) -> Option<HeapType> {
+    Some(match s {
+        "funcref" => HeapType::Func,
+        "externref" => HeapType::Extern,
+        "anyref" => HeapType::Any,
+        "eqref" => HeapType::Eq,
+        "i31ref" => HeapType::I31,
+        "structref" => HeapType::Struct,
+        "arrayref" => HeapType::Array,
+        "nullref" => HeapType::None,
+        "nullfuncref" => HeapType::NoFunc,
+        "nullexternref" => HeapType::NoExtern,
+        "exnref" => HeapType::Exn,
+        "nullexnref" => HeapType::NoExn,
+        _ => return None,
+    })
+}
+
+/// The binary code of an abstract heap type.
+fn heap_byte(h: HeapType) -> Option<u8> {
+    Some(match h {
+        HeapType::Func => 0x70,
+        HeapType::Extern => 0x6f,
+        HeapType::Any => 0x6e,
+        HeapType::Eq => 0x6d,
+        HeapType::I31 => 0x6c,
+        HeapType::Struct => 0x6b,
+        HeapType::Array => 0x6a,
+        HeapType::None => 0x71,
+        HeapType::NoFunc => 0x73,
+        HeapType::NoExtern => 0x72,
+        HeapType::Exn => 0x69,
+        HeapType::NoExn => 0x74,
+        _ => return None,
+    })
+}
+
+/// Encodes a heap type (`s33`).
+fn enc_heap(h: HeapType, out: &mut Vec<u8>) {
+    match (heap_byte(h), h.def_index()) {
+        (Some(b), _) => out.push(b),
+        (None, Some(i)) => leb_i(i64::from(i), out),
+        _ => {}
     }
 }
 
-fn vt_byte(t: ValType) -> u8 {
+/// Encodes a value type.
+fn enc_vt(t: ValType, out: &mut Vec<u8>) {
     match t {
-        ValType::I32 => 0x7f,
-        ValType::I64 => 0x7e,
-        ValType::F32 => 0x7d,
-        ValType::F64 => 0x7c,
-        ValType::FUNCREF => 0x70,
-        ValType::EXTERNREF => 0x6f,
-        ValType::EXNREF => 0x69,
-        ValType::V128 => 0x7b,
-        ValType::Ref(_) => 0x70,
+        ValType::I32 => out.push(0x7f),
+        ValType::I64 => out.push(0x7e),
+        ValType::F32 => out.push(0x7d),
+        ValType::F64 => out.push(0x7c),
+        ValType::V128 => out.push(0x7b),
+        ValType::Ref(rt) => match heap_byte(rt.heap) {
+            Some(b) if rt.nullable => out.push(b),
+            _ => {
+                out.push(if rt.nullable { 0x63 } else { 0x64 });
+                enc_heap(rt.heap, out);
+            }
+        },
+    }
+}
+
+/// Encodes a field type.
+fn enc_field(f: FieldType, out: &mut Vec<u8>) {
+    match f.storage {
+        StorageType::I8 => out.push(0x78),
+        StorageType::I16 => out.push(0x77),
+        StorageType::Val(t) => enc_vt(t, out),
+    }
+    out.push(u8::from(f.mutable));
+}
+
+/// Encodes a type definition (`extra_sups`: supertypes beyond the first,
+/// which only an invalid module has).
+fn enc_sub(d: &SubType, extra_sups: &[u32], out: &mut Vec<u8>) {
+    if !d.is_final || d.sup.is_some() {
+        out.push(if d.is_final { 0x4f } else { 0x50 });
+        match d.sup {
+            Some(x) => {
+                leb_u(1 + extra_sups.len() as u64, out);
+                leb_u(u64::from(x), out);
+                for y in extra_sups {
+                    leb_u(u64::from(*y), out);
+                }
+            }
+            None => out.push(0),
+        }
+    }
+    match &d.comp {
+        CompType::Func(ft) => {
+            out.push(0x60);
+            leb_u(ft.params.len() as u64, out);
+            for t in &ft.params {
+                enc_vt(*t, out);
+            }
+            leb_u(ft.results.len() as u64, out);
+            for t in &ft.results {
+                enc_vt(*t, out);
+            }
+        }
+        CompType::Struct(fs) => {
+            out.push(0x5f);
+            leb_u(fs.len() as u64, out);
+            for f in fs {
+                enc_field(*f, out);
+            }
+        }
+        CompType::Array(f) => {
+            out.push(0x5e);
+            enc_field(*f, out);
+        }
     }
 }
 
@@ -645,6 +761,16 @@ const TRUNC_SAT: [&str; 8] = [
 /// The module being compiled: index spaces and the type table.
 struct Ctx {
     types: Vec<FuncType>,
+    /// Every type definition (with `types`, by index).
+    defs: Vec<SubType>,
+    /// Recursion groups: `(first type, count, written as (rec …))`.
+    groups: Vec<(u32, u32, bool)>,
+    /// Each type's field names (struct types).
+    field_names: Vec<Space>,
+    /// Supertypes past the first, by type index (invalid modules only).
+    extra_sups: BTreeMap<u32, Vec<u32>>,
+    /// The extra supertypes of the definition just parsed.
+    pending_sups: Vec<u32>,
     type_names: Space,
     funcs: Space,
     tables: Space,
@@ -772,6 +898,11 @@ impl Sec {
 pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
     let mut cx = Ctx {
         types: Vec::new(),
+        defs: Vec::new(),
+        groups: Vec::new(),
+        field_names: Vec::new(),
+        extra_sups: BTreeMap::new(),
+        pending_sups: Vec::new(),
         type_names: Space::default(),
         funcs: Space::default(),
         tables: Space::default(),
@@ -785,30 +916,56 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
     };
     // Pass 1: types first (type uses may refer forward), then every other
     // index space in field order, enforcing imports-before-definitions.
+    // (Every type name first, so definitions may refer to any type.)
+    let mut type_fields: Vec<&[Sx]> = Vec::new();
     for f in fields {
-        if f.head() == Some("type") {
-            let l = f.list().unwrap_or(&[]);
-            let mut c = Cur::new(l, 1);
-            let id = c.id();
-            let ft = match c.next() {
-                Some(Sx::List(fl, _)) if fl.first().and_then(Sx::atom) == Some("func") => {
-                    let mut fc = Cur::new(fl, 1);
-                    let tu = parse_typeuse(&mut fc, true, false)?;
-                    fc.end()?;
-                    FuncType {
-                        params: tu.params.into_iter().map(|p| p.1).collect(),
-                        results: tu.results,
-                    }
+        match f.head() {
+            Some("type") => {
+                let l = f.list().unwrap_or(&[]);
+                let mut c = Cur::new(l, 1);
+                cx.type_names.define(c.id())?;
+                cx.groups.push((type_fields.len() as u32, 1, false));
+                type_fields.push(l);
+            }
+            Some("rec") => {
+                let l = f.list().unwrap_or(&[]);
+                let start = type_fields.len() as u32;
+                for t in &l[1..] {
+                    let tl = match t {
+                        Sx::List(tl, _) if t.head() == Some("type") => tl,
+                        _ => return e("unexpected token"),
+                    };
+                    let mut c = Cur::new(tl, 1);
+                    cx.type_names.define(c.id())?;
+                    type_fields.push(tl);
                 }
-                _ => return e("unexpected token"),
-            };
-            c.end()?;
-            cx.type_names.define(id)?;
+                cx.groups
+                    .push((start, type_fields.len() as u32 - start, true));
+                cx.features |= F_GC;
+            }
+            _ => {}
+        }
+    }
+    for l in type_fields {
+        let mut c = Cur::new(l, 1);
+        c.id();
+        let x = c.next().ok_or("unexpected token")?;
+        c.end()?;
+        let (d, names) = cx.sub_type(x)?;
+        if !cx.pending_sups.is_empty() {
+            let extra = core::mem::take(&mut cx.pending_sups);
+            cx.extra_sups.insert(cx.defs.len() as u32, extra);
+        }
+        if let CompType::Func(ft) = &d.comp {
             if ft.results.len() > 1 {
                 cx.features |= F_MULTI_VALUE;
             }
-            cx.types.push(ft);
+            cx.types.push(ft.clone());
+        } else {
+            cx.types.push(FuncType::default());
         }
+        cx.defs.push(d);
+        cx.field_names.push(names);
     }
     let mut seen_def = false;
     for f in fields {
@@ -816,7 +973,7 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
         let head = f.head().ok_or("unexpected token")?;
         let mut c = Cur::new(l, 1);
         match head {
-            "type" | "export" | "start" => {}
+            "type" | "rec" | "export" | "start" => {}
             "import" => {
                 if seen_def {
                     return e("import after definition");
@@ -916,7 +1073,7 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
         let head = f.head().unwrap_or("");
         let mut c = Cur::new(l, 1);
         match head {
-            "type" => {}
+            "type" | "rec" => {}
             "import" => {
                 let m = c.string()?;
                 let n = c.string()?;
@@ -977,7 +1134,7 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
                 } else {
                     match head {
                         "func" => {
-                            let tu = parse_typeuse(&mut c, true, true)?;
+                            let tu = cx.typeuse(&mut c, true, true)?;
                             let ti = cx.resolve_typeuse(&tu)?;
                             funcs.add(|o| leb_u(u64::from(ti), o));
                             let body = cx.func_body(&tu, ti, &mut c)?;
@@ -993,7 +1150,7 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
                             cx.memory_def(&mut c, my_idx, &mut mems, &mut datas)?;
                         }
                         "tag" => {
-                            let tu = parse_typeuse(&mut c, true, true)?;
+                            let tu = cx.typeuse(&mut c, true, true)?;
                             let ti = cx.resolve_typeuse(&tu)?;
                             c.end()?;
                             cx.features |= F_EXCEPTIONS;
@@ -1065,13 +1222,20 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
     }
     let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
     let mut types = Sec::default();
-    for t in &cx.types {
+    for &(start, n, rec) in &cx.groups {
+        let defs = &cx.defs[start as usize..(start + n) as usize];
         types.add(|o| {
-            o.push(0x60);
-            leb_u(t.params.len() as u64, o);
-            o.extend(t.params.iter().map(|v| vt_byte(*v)));
-            leb_u(t.results.len() as u64, o);
-            o.extend(t.results.iter().map(|v| vt_byte(*v)));
+            if rec {
+                o.push(0x4e);
+                leb_u(u64::from(n), o);
+            }
+            for (k, d) in defs.iter().enumerate() {
+                let extra = cx
+                    .extra_sups
+                    .get(&(start + k as u32))
+                    .map_or(&[][..], Vec::as_slice);
+                enc_sub(d, extra, o);
+            }
         });
     }
     let emit = |id: u8, s: &Sec, out: &mut Vec<u8>| {
@@ -1113,49 +1277,217 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
     Ok((out, cx.features))
 }
 
-/// Parses `(type x)? (param …)* (result …)*`. `allow_names` permits
-/// `(param $x t)`; `allow_type` permits the `(type x)` reference.
-fn parse_typeuse(c: &mut Cur, allow_names: bool, allow_type: bool) -> R<TypeUse> {
-    let mut tu = TypeUse {
-        type_ref: None,
-        params: Vec::new(),
-        results: Vec::new(),
-    };
-    let mut type_ref: Option<&str> = None;
-    if allow_type && c.peek_head() == Some("type") {
-        let l = c.next().and_then(Sx::list).unwrap_or(&[]);
-        let mut tc = Cur::new(l, 1);
-        type_ref = Some(tc.atom()?);
-        tc.end()?;
-    }
-    while c.peek_head() == Some("param") {
-        let l = c.next().and_then(Sx::list).unwrap_or(&[]);
-        let mut pc = Cur::new(l, 1);
-        if let Some(id) = pc.id() {
-            if !allow_names {
-                return e("unexpected token");
-            }
-            let t = val_type(pc.atom()?)?;
-            pc.end()?;
-            tu.params.push((Some(String::from(id)), t));
-        } else {
-            while !pc.done() {
-                tu.params.push((None, val_type(pc.atom()?)?));
-            }
-        }
-    }
-    while c.peek_head() == Some("result") {
-        let l = c.next().and_then(Sx::list).unwrap_or(&[]);
-        let mut rc = Cur::new(l, 1);
-        while !rc.done() {
-            tu.results.push(val_type(rc.atom()?)?);
-        }
-    }
-    tu.type_ref = type_ref.map(String::from);
-    Ok(tu)
-}
-
 impl Ctx {
+    /// Parses `(type x)? (param …)* (result …)*`. `allow_names` permits
+    /// `(param $x t)`; `allow_type` permits the `(type x)` reference.
+    fn typeuse(&mut self, c: &mut Cur, allow_names: bool, allow_type: bool) -> R<TypeUse> {
+        let mut tu = TypeUse {
+            type_ref: None,
+            params: Vec::new(),
+            results: Vec::new(),
+        };
+        let mut type_ref: Option<&str> = None;
+        if allow_type && c.peek_head() == Some("type") {
+            let l = c.next().and_then(Sx::list).unwrap_or(&[]);
+            let mut tc = Cur::new(l, 1);
+            type_ref = Some(tc.atom()?);
+            tc.end()?;
+        }
+        while c.peek_head() == Some("param") {
+            let l = c.next().and_then(Sx::list).unwrap_or(&[]);
+            let mut pc = Cur::new(l, 1);
+            if let Some(id) = pc.id() {
+                if !allow_names {
+                    return e("unexpected token");
+                }
+                let t = self.vt(pc.next())?;
+                pc.end()?;
+                tu.params.push((Some(String::from(id)), t));
+            } else {
+                while !pc.done() {
+                    let t = self.vt(pc.next())?;
+                    tu.params.push((None, t));
+                }
+            }
+        }
+        while c.peek_head() == Some("result") {
+            let l = c.next().and_then(Sx::list).unwrap_or(&[]);
+            let mut rc = Cur::new(l, 1);
+            while !rc.done() {
+                let t = self.vt(rc.next())?;
+                tu.results.push(t);
+            }
+        }
+        tu.type_ref = type_ref.map(String::from);
+        Ok(tu)
+    }
+
+    /// A heap type: an abstract keyword or a type index / `$name`.
+    fn heap(&mut self, s: &str) -> R<HeapType> {
+        if let Some(h) = abs_heap(s) {
+            if h.family() == crate::wasm_rt::Family::Any {
+                self.features |= F_GC;
+            }
+            return Ok(h);
+        }
+        if is_idx(s) {
+            self.features |= F_FUNC_REFS;
+            return Ok(HeapType::DefFunc(self.type_names.resolve(s)?));
+        }
+        Err(format!("unexpected token {s}"))
+    }
+
+    /// A value type: a keyword, a shorthand reference type, or
+    /// `(ref null? heaptype)`.
+    fn vt(&mut self, x: Option<&Sx>) -> R<ValType> {
+        match x {
+            Some(Sx::Atom(a)) => {
+                if let Some(t) = num_type(a) {
+                    return Ok(t);
+                }
+                let h = short_ref(a).ok_or_else(|| format!("unexpected token {a}"))?;
+                self.features |= F_REF_TYPES;
+                if h.family() == crate::wasm_rt::Family::Any
+                    || matches!(h, HeapType::NoFunc | HeapType::NoExtern)
+                {
+                    self.features |= F_GC;
+                }
+                Ok(ValType::Ref(RefType::null(h)))
+            }
+            Some(Sx::List(l, _)) if l.first().and_then(Sx::atom) == Some("ref") => {
+                let mut c = Cur::new(l, 1);
+                let nullable = c.peek_atom() == Some("null");
+                if nullable {
+                    c.next();
+                }
+                let h = self.heap(c.atom()?)?;
+                c.end()?;
+                self.features |= F_REF_TYPES | F_FUNC_REFS;
+                Ok(ValType::Ref(RefType { nullable, heap: h }))
+            }
+            _ => e("unexpected token"),
+        }
+    }
+
+    /// A reference type.
+    fn rt(&mut self, x: Option<&Sx>) -> R<ValType> {
+        match self.vt(x)? {
+            t @ ValType::Ref(_) => Ok(t),
+            _ => e("unexpected token"),
+        }
+    }
+
+    /// Whether `x` is a reference type.
+    fn is_rt(x: Option<&Sx>) -> bool {
+        match x {
+            Some(Sx::Atom(a)) => short_ref(a).is_some(),
+            Some(Sx::List(l, _)) => l.first().and_then(Sx::atom) == Some("ref"),
+            _ => false,
+        }
+    }
+
+    /// A field's storage type and mutability: `t` or `(mut t)`.
+    fn field_type(&mut self, x: Option<&Sx>) -> R<FieldType> {
+        let (sx, mutable) = match x {
+            Some(Sx::List(l, _)) if l.first().and_then(Sx::atom) == Some("mut") => {
+                if l.len() != 2 {
+                    return e("unexpected token");
+                }
+                (l.get(1), true)
+            }
+            x => (x, false),
+        };
+        let storage = match sx.and_then(Sx::atom) {
+            Some("i8") => StorageType::I8,
+            Some("i16") => StorageType::I16,
+            _ => StorageType::Val(self.vt(sx)?),
+        };
+        Ok(FieldType { storage, mutable })
+    }
+
+    /// A type definition: `(sub final? x? comptype)` or a composite type,
+    /// with its struct field names.
+    fn sub_type(&mut self, x: &Sx) -> R<(SubType, Space)> {
+        let l = x.list().ok_or("unexpected token")?;
+        let head = l.first().and_then(Sx::atom).ok_or("unexpected token")?;
+        let mut names = Space::default();
+        if head == "sub" {
+            self.features |= F_GC;
+            let mut c = Cur::new(l, 1);
+            let is_final = c.peek_atom() == Some("final");
+            if is_final {
+                c.next();
+            }
+            let sup = match c.idx() {
+                Some(a) => Some(self.type_names.resolve(a)?),
+                None => None,
+            };
+            while let Some(a) = c.idx() {
+                let x = self.type_names.resolve(a)?;
+                self.pending_sups.push(x);
+            }
+            let inner = c.next().ok_or("unexpected token")?;
+            c.end()?;
+            let (d, n) = self.sub_type(inner)?;
+            return Ok((
+                SubType {
+                    is_final,
+                    sup,
+                    comp: d.comp,
+                },
+                n,
+            ));
+        }
+        let mut c = Cur::new(l, 1);
+        let comp = match head {
+            "func" => {
+                let tu = self.typeuse(&mut c, true, false)?;
+                c.end()?;
+                CompType::Func(FuncType {
+                    params: tu.params.into_iter().map(|p| p.1).collect(),
+                    results: tu.results,
+                })
+            }
+            "struct" => {
+                self.features |= F_GC;
+                let mut fields = Vec::new();
+                while let Some(f) = c.next() {
+                    let fl = match f {
+                        Sx::List(fl, _) if f.head() == Some("field") => fl,
+                        _ => return e("unexpected token"),
+                    };
+                    let mut fc = Cur::new(fl, 1);
+                    if let Some(id) = fc.id() {
+                        names.define(Some(id))?;
+                        fields.push(self.field_type(fc.next())?);
+                        fc.end()?;
+                    } else {
+                        while !fc.done() {
+                            names.define(None)?;
+                            fields.push(self.field_type(fc.next())?);
+                        }
+                    }
+                }
+                CompType::Struct(fields)
+            }
+            "array" => {
+                self.features |= F_GC;
+                let f = self.field_type(c.next())?;
+                c.end()?;
+                CompType::Array(f)
+            }
+            _ => return e("unexpected token"),
+        };
+        Ok((
+            SubType {
+                is_final: true,
+                sup: None,
+                comp,
+            },
+            names,
+        ))
+    }
+
     /// Resolves a type use's `(type x)` reference, returning it with the
     /// inline parameters.
     fn take_type_ref(&self, tu: &TypeUse) -> R<(Option<u32>, Params)> {
@@ -1167,14 +1499,39 @@ impl Ctx {
     }
 
     fn find_or_add(&mut self, ft: FuncType) -> u32 {
-        if let Some(i) = self.types.iter().position(|t| *t == ft) {
+        // (Only a final function type alone in its recursion group matches.)
+        let lone = |i: usize| {
+            self.groups
+                .iter()
+                .any(|&(s, n, _)| s as usize == i && n == 1)
+        };
+        if let Some(i) = self.types.iter().enumerate().position(|(i, t)| {
+            *t == ft
+                && lone(i)
+                && matches!(
+                    &self.defs[i],
+                    SubType {
+                        is_final: true,
+                        sup: None,
+                        comp: CompType::Func(_)
+                    }
+                )
+        }) {
             return i as u32;
         }
         if ft.results.len() > 1 {
             self.features |= F_MULTI_VALUE;
         }
+        let i = self.types.len() as u32;
+        self.groups.push((i, 1, false));
+        self.defs.push(SubType {
+            is_final: true,
+            sup: None,
+            comp: CompType::Func(ft.clone()),
+        });
+        self.field_names.push(Space::default());
         self.types.push(ft);
-        (self.types.len() - 1) as u32
+        i
     }
 
     /// The type index a type use denotes (inserting an implicit type).
@@ -1234,19 +1591,18 @@ impl Ctx {
 
     fn global_type(&mut self, c: &mut Cur, out: &mut Vec<u8>) -> R<()> {
         let (t, m) = match c.next() {
-            Some(Sx::Atom(a)) => (val_type(a)?, 0),
             Some(Sx::List(l, _)) if l.first().and_then(Sx::atom) == Some("mut") => {
                 let mut mc = Cur::new(l, 1);
-                let t = val_type(mc.atom()?)?;
+                let t = self.vt(mc.next())?;
                 mc.end()?;
                 (t, 1)
             }
-            _ => return e("unexpected token"),
+            x => (self.vt(x)?, 0),
         };
         if t.is_ref() {
             self.features |= F_REF_TYPES;
         }
-        out.push(vt_byte(t));
+        enc_vt(t, out);
         out.push(m);
         Ok(())
     }
@@ -1254,7 +1610,7 @@ impl Ctx {
     fn import_desc(&mut self, kind: &str, c: &mut Cur, out: &mut Vec<u8>) -> R<()> {
         match kind {
             "func" => {
-                let tu = parse_typeuse(c, true, true)?;
+                let tu = self.typeuse(c, true, true)?;
                 let ti = self.resolve_typeuse(&tu)?;
                 out.push(0);
                 leb_u(u64::from(ti), out);
@@ -1263,11 +1619,11 @@ impl Ctx {
                 out.push(1);
                 let mut lim = Vec::new();
                 Self::limits(c, &mut lim)?;
-                let t = ref_type(c.atom()?)?;
+                let t = self.rt(c.next())?;
                 if t == ValType::EXTERNREF {
                     self.features |= F_REF_TYPES;
                 }
-                out.push(vt_byte(t));
+                enc_vt(t, out);
                 out.extend_from_slice(&lim);
             }
             "memory" => {
@@ -1279,7 +1635,7 @@ impl Ctx {
                 self.global_type(c, out)?;
             }
             "tag" => {
-                let tu = parse_typeuse(c, true, true)?;
+                let tu = self.typeuse(c, true, true)?;
                 let ti = self.resolve_typeuse(&tu)?;
                 self.features |= F_EXCEPTIONS;
                 out.push(4);
@@ -1292,12 +1648,9 @@ impl Ctx {
     }
 
     fn table_def(&mut self, c: &mut Cur, idx: u32, tables: &mut Sec, elems: &mut Sec) -> R<()> {
-        if let Some(a) = c.peek_atom()
-            && ref_type(a).is_ok()
-        {
+        if Self::is_rt(c.peek()) {
             // (table reftype (elem …))
-            c.next();
-            let t = ref_type(a)?;
+            let t = self.rt(c.next())?;
             let el = c.next().and_then(Sx::list).ok_or("unexpected token")?;
             c.end()?;
             if el.first().and_then(Sx::atom) != Some("elem") {
@@ -1305,13 +1658,25 @@ impl Ctx {
             }
             let mut ec = Cur::new(el, 1);
             let mut items = Vec::new();
-            let exprs = matches!(ec.peek(), Some(Sx::List(..)));
+            let mut exprs = matches!(ec.peek(), Some(Sx::List(..)));
             let n = self.elem_items(&mut ec, exprs, &mut items)?;
+            if !exprs && t != ValType::FUNCREF {
+                // Function indices into a typed table: as `ref.func` items.
+                let mut ec = Cur::new(el, 1);
+                items.clear();
+                while !ec.done() {
+                    let f = self.funcs.resolve(ec.atom()?)?;
+                    items.push(0xd2);
+                    leb_u(u64::from(f), &mut items);
+                    items.push(0x0b);
+                }
+                exprs = true;
+            }
             if t == ValType::EXTERNREF {
                 self.features |= F_REF_TYPES;
             }
             tables.add(|o| {
-                o.push(vt_byte(t));
+                enc_vt(t, o);
                 o.push(1);
                 leb_u(u64::from(n), o);
                 leb_u(u64::from(n), o);
@@ -1330,7 +1695,7 @@ impl Ctx {
                 b.push(6);
                 leb_u(u64::from(idx), &mut b);
                 b.extend_from_slice(&offset);
-                b.push(vt_byte(t));
+                enc_vt(t, &mut b);
             }
             leb_u(u64::from(n), &mut b);
             b.extend_from_slice(&items);
@@ -1339,14 +1704,27 @@ impl Ctx {
         }
         let mut lim = Vec::new();
         Self::limits(c, &mut lim)?;
-        let t = ref_type(c.atom()?)?;
-        c.end()?;
+        let t = self.rt(c.next())?;
+        // An initializer expression: `(table n t expr)`.
+        let init = if c.done() {
+            None
+        } else {
+            let mut b = Vec::new();
+            self.const_expr(c, &mut b)?;
+            Some(b)
+        };
         if t == ValType::EXTERNREF {
             self.features |= F_REF_TYPES;
         }
         tables.add(|o| {
-            o.push(vt_byte(t));
+            if init.is_some() {
+                o.extend_from_slice(&[0x40, 0x00]);
+            }
+            enc_vt(t, o);
             o.extend_from_slice(&lim);
+            if let Some(b) = &init {
+                o.extend_from_slice(b);
+            }
         });
         Ok(())
     }
@@ -1447,7 +1825,7 @@ impl Ctx {
             tc.end()?;
             self.offset(c, &mut offset)?;
             Mode::Active(t)
-        } else if matches!(c.peek(), Some(Sx::List(..))) {
+        } else if matches!(c.peek(), Some(Sx::List(..))) && !Self::is_rt(c.peek()) {
             self.offset(c, &mut offset)?;
             Mode::Active(0)
         } else if let Some(a) = c.peek_atom()
@@ -1469,10 +1847,7 @@ impl Ctx {
                 c.next();
                 (ValType::FUNCREF, false)
             }
-            Some(a) if ref_type(a).is_ok() => {
-                c.next();
-                (ref_type(a)?, true)
-            }
+            _ if Self::is_rt(c.peek()) => (self.rt(c.next())?, true),
             _ => {
                 if !matches!(mode, Mode::Active(_)) && !c.done() {
                     return e("unexpected token");
@@ -1505,13 +1880,13 @@ impl Ctx {
                     out.push(6);
                     leb_u(u64::from(t), out);
                     out.extend_from_slice(&offset);
-                    out.push(vt_byte(ty));
+                    enc_vt(ty, out);
                 }
             }
             Mode::Passive => {
                 if exprs {
                     out.push(5);
-                    out.push(vt_byte(ty));
+                    enc_vt(ty, out);
                 } else {
                     out.push(1);
                     out.push(0);
@@ -1520,7 +1895,7 @@ impl Ctx {
             Mode::Declarative => {
                 if exprs {
                     out.push(7);
-                    out.push(vt_byte(ty));
+                    enc_vt(ty, out);
                 } else {
                     out.push(3);
                     out.push(0);
@@ -1611,13 +1986,14 @@ impl Ctx {
             let l = c.next().and_then(Sx::list).unwrap_or(&[]);
             let mut lc = Cur::new(l, 1);
             if let Some(id) = lc.id() {
-                let t = val_type(lc.atom()?)?;
+                let t = self.vt(lc.next())?;
                 lc.end()?;
                 fc.locals.define(Some(id))?;
                 locals.push(t);
             } else {
                 while !lc.done() {
-                    locals.push(val_type(lc.atom()?)?);
+                    let t = self.vt(lc.next())?;
+                    locals.push(t);
                     fc.locals.define(None)?;
                 }
             }
@@ -1637,7 +2013,7 @@ impl Ctx {
         leb_u(runs.len() as u64, &mut body);
         for (n, t) in runs {
             leb_u(u64::from(n), &mut body);
-            body.push(vt_byte(t));
+            enc_vt(t, &mut body);
         }
         self.seq(&mut fc, c, &mut body, &[])?;
         body.push(0x0b);
@@ -1804,7 +2180,7 @@ impl Ctx {
 
     /// A block type: `(type x)? (param t*)* (result t*)*`.
     fn block_type(&mut self, c: &mut Cur) -> R<Vec<u8>> {
-        let tu = parse_typeuse(c, false, true)?;
+        let tu = self.typeuse(c, false, true)?;
         let (idx, params) = self.take_type_ref(&tu)?;
         let mut out = Vec::new();
         if idx.is_none() && params.is_empty() && tu.results.len() <= 1 {
@@ -1814,7 +2190,7 @@ impl Ctx {
                     if t.is_ref() {
                         self.features |= F_REF_TYPES;
                     }
-                    out.push(vt_byte(*t));
+                    enc_vt(*t, &mut out);
                 }
             }
             return Ok(out);
@@ -2180,7 +2556,7 @@ impl Ctx {
                 if t != 0 {
                     self.features |= F_REF_TYPES;
                 }
-                let tu = parse_typeuse(c, false, true)?;
+                let tu = self.typeuse(c, false, true)?;
                 let ti = self.resolve_typeuse(&tu)?;
                 out.push(if kw == "call_indirect" { 0x11 } else { 0x13 });
                 leb_u(u64::from(ti), out);
@@ -2194,14 +2570,17 @@ impl Ctx {
                     let l = c.next().and_then(Sx::list).unwrap_or(&[]);
                     let mut rc = Cur::new(l, 1);
                     while !rc.done() {
-                        ts.push(val_type(rc.atom()?)?);
+                        let t = self.vt(rc.next())?;
+                        ts.push(t);
                     }
                 }
                 if typed {
                     self.features |= F_REF_TYPES;
                     out.push(0x1c);
                     leb_u(ts.len() as u64, out);
-                    out.extend(ts.iter().map(|t| vt_byte(*t)));
+                    for t in &ts {
+                        enc_vt(*t, out);
+                    }
                 } else {
                     out.push(0x1b);
                 }
@@ -2338,13 +2717,45 @@ impl Ctx {
             }
             "ref.null" => {
                 self.features |= F_REF_TYPES;
-                let t = match c.atom()? {
-                    "func" => 0x70,
-                    "extern" => 0x6f,
-                    _ => return e("unexpected token"),
-                };
+                let h = self.heap(c.atom()?)?;
                 out.push(0xd0);
-                out.push(t);
+                enc_heap(h, out);
+            }
+            "call_ref" | "return_call_ref" => {
+                let t = self.type_names.resolve(need(c)?)?;
+                self.features |= F_FUNC_REFS;
+                out.push(if kw == "call_ref" { 0x14 } else { 0x15 });
+                leb_u(u64::from(t), out);
+            }
+            "ref.as_non_null" => {
+                self.features |= F_FUNC_REFS;
+                out.push(0xd4);
+            }
+            "br_on_null" | "br_on_non_null" => {
+                let l = Self::label(fc, need(c)?)?;
+                self.features |= F_FUNC_REFS;
+                out.push(if kw == "br_on_null" { 0xd5 } else { 0xd6 });
+                leb_u(u64::from(l), out);
+            }
+            "ref.eq" => {
+                self.features |= F_GC;
+                out.push(0xd3);
+            }
+            _ if kw.starts_with("struct.")
+                || kw.starts_with("array.")
+                || kw.starts_with("i31.")
+                || matches!(
+                    kw,
+                    "ref.i31"
+                        | "ref.test"
+                        | "ref.cast"
+                        | "br_on_cast"
+                        | "br_on_cast_fail"
+                        | "any.convert_extern"
+                        | "extern.convert_any"
+                ) =>
+            {
+                self.gc_instr(fc, kw, c, out)?;
             }
             "ref.is_null" => {
                 self.features |= F_REF_TYPES;
@@ -2358,6 +2769,125 @@ impl Ctx {
             }
             _ => return Err(format!("unknown operator {kw}")),
         }
+        Ok(())
+    }
+}
+
+impl Ctx {
+    /// A GC instruction (`0xfb` prefix).
+    fn gc_instr(&mut self, fc: &mut FuncCtx, kw: &str, c: &mut Cur, out: &mut Vec<u8>) -> R<()> {
+        fn need<'a>(c: &mut Cur<'a>) -> R<&'a str> {
+            match c.idx() {
+                Some(a) => Ok(a),
+                None => e("unexpected token"),
+            }
+        }
+        self.features |= F_GC;
+        let ty = |cx: &mut Ctx, c: &mut Cur| -> R<u32> { cx.type_names.resolve(need(c)?) };
+        let field = |cx: &mut Ctx, t: u32, c: &mut Cur| -> R<u32> {
+            let a = need(c)?;
+            match cx.field_names.get(t as usize) {
+                Some(sp) if is_id(a) => sp.resolve(a),
+                _ => parse_u32(a),
+            }
+        };
+        let sub: u32 = match kw {
+            "struct.new" => 0,
+            "struct.new_default" => 1,
+            "struct.get" => 2,
+            "struct.get_s" => 3,
+            "struct.get_u" => 4,
+            "struct.set" => 5,
+            "array.new" => 6,
+            "array.new_default" => 7,
+            "array.new_fixed" => 8,
+            "array.new_data" => 9,
+            "array.new_elem" => 10,
+            "array.get" => 11,
+            "array.get_s" => 12,
+            "array.get_u" => 13,
+            "array.set" => 14,
+            "array.len" => 15,
+            "array.fill" => 16,
+            "array.copy" => 17,
+            "array.init_data" => 18,
+            "array.init_elem" => 19,
+            "ref.test" => 20,
+            "ref.cast" => 22,
+            "br_on_cast" => 24,
+            "br_on_cast_fail" => 25,
+            "any.convert_extern" => 26,
+            "extern.convert_any" => 27,
+            "ref.i31" => 28,
+            "i31.get_s" => 29,
+            "i31.get_u" => 30,
+            _ => return Err(format!("unknown operator {kw}")),
+        };
+        let mut imm = Vec::new();
+        let mut sub = sub;
+        match sub {
+            0 | 1 | 6 | 7 | 11..=14 | 16 => {
+                let t = ty(self, c)?;
+                leb_u(u64::from(t), &mut imm);
+            }
+            2..=5 => {
+                let t = ty(self, c)?;
+                let f = field(self, t, c)?;
+                leb_u(u64::from(t), &mut imm);
+                leb_u(u64::from(f), &mut imm);
+            }
+            8 => {
+                let t = ty(self, c)?;
+                let n = parse_u32(c.atom()?)?;
+                leb_u(u64::from(t), &mut imm);
+                leb_u(u64::from(n), &mut imm);
+            }
+            9 | 18 => {
+                let t = ty(self, c)?;
+                self.uses_data_ops = true;
+                let d = self.datas.resolve(need(c)?)?;
+                leb_u(u64::from(t), &mut imm);
+                leb_u(u64::from(d), &mut imm);
+            }
+            10 | 19 => {
+                let t = ty(self, c)?;
+                let el = self.elems.resolve(need(c)?)?;
+                leb_u(u64::from(t), &mut imm);
+                leb_u(u64::from(el), &mut imm);
+            }
+            17 => {
+                let a = ty(self, c)?;
+                let b = ty(self, c)?;
+                leb_u(u64::from(a), &mut imm);
+                leb_u(u64::from(b), &mut imm);
+            }
+            20 | 22 => {
+                let ValType::Ref(rt) = self.rt(c.next())? else {
+                    return e("unexpected token");
+                };
+                if rt.nullable {
+                    sub += 1;
+                }
+                enc_heap(rt.heap, &mut imm);
+            }
+            24 | 25 => {
+                let l = Self::label(fc, need(c)?)?;
+                let ValType::Ref(r1) = self.rt(c.next())? else {
+                    return e("unexpected token");
+                };
+                let ValType::Ref(r2) = self.rt(c.next())? else {
+                    return e("unexpected token");
+                };
+                imm.push(u8::from(r1.nullable) | (u8::from(r2.nullable) << 1));
+                leb_u(u64::from(l), &mut imm);
+                enc_heap(r1.heap, &mut imm);
+                enc_heap(r2.heap, &mut imm);
+            }
+            _ => {}
+        }
+        out.push(0xfb);
+        leb_u(u64::from(sub), out);
+        out.extend_from_slice(&imm);
         Ok(())
     }
 }

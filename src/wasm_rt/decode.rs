@@ -2,9 +2,11 @@
 //! module-level entities. Function bodies are returned raw (with their local
 //! declarations decoded) for the validator to type-check and lower.
 
+use super::types::{CompType, FieldType, StorageType, SubType};
 use super::{
     ConstExpr, ConstOp, DataMode, DataSegment, ElemMode, ElemSegment, Export, ExternKind, FuncType,
-    GlobalType, Import, ImportDesc, MemType, Module, TableType, ValType, WasmRtError,
+    GlobalType, HeapType, Import, ImportDesc, MemType, Module, RefType, TableType, ValType,
+    WasmRtError,
 };
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -179,27 +181,234 @@ impl Reader<'_> {
     }
 }
 
-pub(crate) fn val_type(b: u8) -> Result<ValType, WasmRtError> {
+/// The abstract heap type with binary code `b` (also the nullable
+/// shorthand reference type's byte).
+pub(crate) fn abstract_heap(b: u8) -> Option<HeapType> {
+    Some(match b {
+        0x70 => HeapType::Func,
+        0x6f => HeapType::Extern,
+        0x6e => HeapType::Any,
+        0x6d => HeapType::Eq,
+        0x6c => HeapType::I31,
+        0x6b => HeapType::Struct,
+        0x6a => HeapType::Array,
+        0x73 => HeapType::NoFunc,
+        0x72 => HeapType::NoExtern,
+        0x71 => HeapType::None,
+        0x69 => HeapType::Exn,
+        0x74 => HeapType::NoExn,
+        _ => return None,
+    })
+}
+
+/// Resolves a type index to its heap type (`None`: unknown type).
+pub(crate) type Kinds<'k> = &'k dyn Fn(u32) -> Option<HeapType>;
+
+/// The [`Kinds`] of a module's type section.
+pub(crate) fn module_kinds(m: &Module) -> impl Fn(u32) -> Option<HeapType> + '_ {
+    |i| m.defs.get(i as usize).map(|d| d.heap(i))
+}
+
+/// A heap type (`s33`): an abstract type's code, or a type index.
+pub(crate) fn heap_type(s: &mut Reader, kinds: Kinds) -> Result<HeapType, WasmRtError> {
+    let v = s.s33()?;
+    if v >= 0 {
+        return kinds(v as u32).ok_or(WasmRtError("unknown type"));
+    }
+    abstract_heap((v & 0x7f) as u8).ok_or(WasmRtError("malformed heap type"))
+}
+
+/// Whether `b` starts a value type.
+pub(crate) fn is_val_type_byte(b: u8) -> bool {
+    matches!(b, 0x7b..=0x7f | 0x63 | 0x64) || abstract_heap(b).is_some()
+}
+
+/// A value type: a number type, `v128`, `(ref null? ht)` or a shorthand.
+pub(crate) fn val_type(s: &mut Reader, kinds: Kinds) -> Result<ValType, WasmRtError> {
+    let b = s.byte()?;
     Ok(match b {
         0x7f => ValType::I32,
         0x7e => ValType::I64,
         0x7d => ValType::F32,
         0x7c => ValType::F64,
-        0x70 => ValType::FUNCREF,
-        0x6f => ValType::EXTERNREF,
-        0x69 => ValType::EXNREF,
         0x7b => ValType::V128,
-        _ => return err("malformed value type"),
+        _ => ValType::Ref(ref_type_after(s, b, kinds, "malformed value type")?),
     })
 }
 
-pub(crate) fn ref_type(b: u8) -> Result<ValType, WasmRtError> {
+/// A reference type.
+pub(crate) fn ref_type(s: &mut Reader, kinds: Kinds) -> Result<ValType, WasmRtError> {
+    let b = s.byte()?;
+    Ok(ValType::Ref(ref_type_after(
+        s,
+        b,
+        kinds,
+        "malformed reference type",
+    )?))
+}
+
+fn ref_type_after(
+    s: &mut Reader,
+    b: u8,
+    kinds: Kinds,
+    bad: &'static str,
+) -> Result<RefType, WasmRtError> {
     match b {
-        0x70 => Ok(ValType::FUNCREF),
-        0x6f => Ok(ValType::EXTERNREF),
-        0x69 => Ok(ValType::EXNREF),
-        _ => err("malformed reference type"),
+        0x63 => Ok(RefType::null(heap_type(s, kinds)?)),
+        0x64 => Ok(RefType::non_null(heap_type(s, kinds)?)),
+        b => abstract_heap(b).map(RefType::null).ok_or(WasmRtError(bad)),
     }
+}
+
+/// A struct field / array element type.
+fn field_type(s: &mut Reader, kinds: Kinds) -> Result<FieldType, WasmRtError> {
+    let storage = match s.bytes.get(s.pos) {
+        Some(0x78) => {
+            s.pos += 1;
+            StorageType::I8
+        }
+        Some(0x77) => {
+            s.pos += 1;
+            StorageType::I16
+        }
+        _ => StorageType::Val(val_type(s, kinds)?),
+    };
+    let mutable = match s.byte()? {
+        0 => false,
+        1 => true,
+        _ => return err("malformed mutability"),
+    };
+    Ok(FieldType { storage, mutable })
+}
+
+/// One `subtype` of a recursion group.
+fn sub_type(s: &mut Reader, kinds: Kinds) -> Result<SubType, WasmRtError> {
+    let mut b = s.byte()?;
+    let (is_final, sup) = if b == 0x50 || b == 0x4f {
+        let n = s.count()?;
+        if n > 1 {
+            return err("multiple supertypes");
+        }
+        let sup = if n == 1 { Some(s.u32()?) } else { None };
+        let f = b == 0x4f;
+        b = s.byte()?;
+        (f, sup)
+    } else {
+        (true, None)
+    };
+    let comp = match b {
+        0x60 => {
+            let np = s.count()?;
+            let mut params = Vec::with_capacity(np.min(MAX_RESERVE));
+            for _ in 0..np {
+                params.push(val_type(s, kinds)?);
+            }
+            let nr = s.count()?;
+            let mut results = Vec::with_capacity(nr.min(MAX_RESERVE));
+            for _ in 0..nr {
+                results.push(val_type(s, kinds)?);
+            }
+            CompType::Func(FuncType { params, results })
+        }
+        0x5f => {
+            let n = s.count()?;
+            let mut fields = Vec::with_capacity(n.min(MAX_RESERVE));
+            for _ in 0..n {
+                fields.push(field_type(s, kinds)?);
+            }
+            CompType::Struct(fields)
+        }
+        0x5e => CompType::Array(field_type(s, kinds)?),
+        _ => return err("malformed type definition"),
+    };
+    Ok(SubType {
+        is_final,
+        sup,
+        comp,
+    })
+}
+
+/// The type section: recursion groups of type definitions. References
+/// into a group are decoded before the group's kinds are known, then fixed.
+fn type_section(s: &mut Reader, m: &mut Module) -> Result<(), WasmRtError> {
+    let n = s.count()?;
+    for _ in 0..n {
+        let start = m.defs.len() as u32;
+        let count = if s.bytes.get(s.pos) == Some(&0x4e) {
+            s.pos += 1;
+            s.count()?
+        } else {
+            1
+        };
+        let end = start as u64 + count as u64;
+        if end > u64::from(u32::MAX >> 1) {
+            return err("too many types");
+        }
+        let end = end as u32;
+        let mut group = Vec::with_capacity(count.min(MAX_RESERVE));
+        {
+            let defs = &m.defs;
+            let kinds = |i: u32| {
+                if i < start {
+                    defs.get(i as usize).map(|d| d.heap(i))
+                } else if i < end {
+                    Some(HeapType::DefFunc(i))
+                } else {
+                    None
+                }
+            };
+            for _ in 0..count {
+                group.push(sub_type(s, &kinds)?);
+            }
+        }
+        // Fix the kinds of references into the group.
+        let kinds_in: Vec<HeapType> = group
+            .iter()
+            .enumerate()
+            .map(|(k, d)| d.heap(start + k as u32))
+            .collect();
+        let fix = |t: ValType| match t {
+            ValType::Ref(rt) => match rt.heap.def_index() {
+                Some(i) if (start..end).contains(&i) => ValType::Ref(RefType {
+                    nullable: rt.nullable,
+                    heap: kinds_in[(i - start) as usize],
+                }),
+                _ => t,
+            },
+            t => t,
+        };
+        let fix_field = |f: FieldType| FieldType {
+            storage: match f.storage {
+                StorageType::Val(t) => StorageType::Val(fix(t)),
+                st => st,
+            },
+            mutable: f.mutable,
+        };
+        for d in &mut group {
+            match &mut d.comp {
+                CompType::Func(ft) => {
+                    for t in ft.params.iter_mut().chain(ft.results.iter_mut()) {
+                        *t = fix(*t);
+                    }
+                }
+                CompType::Struct(fs) => {
+                    for f in fs.iter_mut() {
+                        *f = fix_field(*f);
+                    }
+                }
+                CompType::Array(f) => *f = fix_field(*f),
+            }
+        }
+        for d in group {
+            m.types.push(match &d.comp {
+                CompType::Func(ft) => ft.clone(),
+                _ => FuncType::default(),
+            });
+            m.defs.push(d);
+            m.rec_group.push((start, count as u32));
+        }
+    }
+    Ok(())
 }
 
 /// Reads limits; `shareable` admits the threads proposal's shared flag
@@ -217,8 +426,8 @@ fn limits(s: &mut Reader, shareable: bool) -> Result<(u32, Option<u32>, bool), W
     Ok((min, max, shared))
 }
 
-fn table_type(s: &mut Reader) -> Result<TableType, WasmRtError> {
-    let elem = ref_type(s.byte()?)?;
+fn table_type(s: &mut Reader, kinds: Kinds) -> Result<TableType, WasmRtError> {
+    let elem = ref_type(s, kinds)?;
     let (min, max, _) = limits(s, false)?;
     Ok(TableType { elem, min, max })
 }
@@ -228,8 +437,8 @@ fn mem_type(s: &mut Reader) -> Result<MemType, WasmRtError> {
     Ok(MemType { min, max, shared })
 }
 
-fn global_type(s: &mut Reader) -> Result<GlobalType, WasmRtError> {
-    let ty = val_type(s.byte()?)?;
+fn global_type(s: &mut Reader, kinds: Kinds) -> Result<GlobalType, WasmRtError> {
+    let ty = val_type(s, kinds)?;
     let mutable = match s.byte()? {
         0 => false,
         1 => true,
@@ -240,7 +449,7 @@ fn global_type(s: &mut Reader) -> Result<GlobalType, WasmRtError> {
 
 /// Reads a constant expression up to and including its `end`. Unknown or
 /// non-constant instructions are rejected here; typing is the validator's job.
-pub(crate) fn const_expr(s: &mut Reader) -> Result<ConstExpr, WasmRtError> {
+pub(crate) fn const_expr(s: &mut Reader, kinds: Kinds) -> Result<ConstExpr, WasmRtError> {
     let mut ops = Vec::new();
     loop {
         let op = s.byte()?;
@@ -256,10 +465,24 @@ pub(crate) fn const_expr(s: &mut Reader) -> Result<ConstExpr, WasmRtError> {
                 }
                 ConstOp::Const(ValType::V128, s.v128()?)
             }
-            0xd0 => ConstOp::RefNull(ref_type(s.byte()?)?),
+            0xd0 => ConstOp::RefNull(ValType::Ref(RefType::null(heap_type(s, kinds)?))),
             0xd2 => ConstOp::RefFunc(s.u32()?),
             0x23 => ConstOp::GlobalGet(s.u32()?),
             0x6a | 0x6b | 0x6c | 0x7c | 0x7d | 0x7e => ConstOp::Arith(op),
+            0xfb => match s.u32()? {
+                0 => ConstOp::StructNew(s.u32()?),
+                1 => ConstOp::StructNewDefault(s.u32()?),
+                6 => ConstOp::ArrayNew(s.u32()?),
+                7 => ConstOp::ArrayNewDefault(s.u32()?),
+                8 => {
+                    let t = s.u32()?;
+                    ConstOp::ArrayNewFixed(t, s.u32()?)
+                }
+                26 => ConstOp::AnyConvertExtern,
+                27 => ConstOp::ExternConvertAny,
+                28 => ConstOp::RefI31,
+                _ => return err("constant expression required"),
+            },
             _ => return err("constant expression required"),
         });
         if ops.len() > 1 << 16 {
@@ -331,26 +554,7 @@ pub(crate) fn decode<'a>(
         }
         last_rank = rank;
         match id {
-            1 => {
-                let n = s.count()?;
-                m.types.reserve(n.min(MAX_RESERVE));
-                for _ in 0..n {
-                    if s.byte()? != 0x60 {
-                        return err("integer representation too long");
-                    }
-                    let np = s.count()?;
-                    let mut params = Vec::with_capacity(np.min(MAX_RESERVE));
-                    for _ in 0..np {
-                        params.push(val_type(s.byte()?)?);
-                    }
-                    let nr = s.count()?;
-                    let mut results = Vec::with_capacity(nr.min(MAX_RESERVE));
-                    for _ in 0..nr {
-                        results.push(val_type(s.byte()?)?);
-                    }
-                    m.types.push(FuncType { params, results });
-                }
-            }
+            1 => type_section(&mut s, &mut m)?,
             2 => {
                 let n = s.count()?;
                 for _ in 0..n {
@@ -364,7 +568,7 @@ pub(crate) fn decode<'a>(
                             ImportDesc::Func(t)
                         }
                         1 => {
-                            let t = table_type(&mut s)?;
+                            let t = table_type(&mut s, &module_kinds(&m))?;
                             m.tables.push(t.clone());
                             m.n_table_imports += 1;
                             ImportDesc::Table(t)
@@ -376,7 +580,7 @@ pub(crate) fn decode<'a>(
                             ImportDesc::Memory(t)
                         }
                         3 => {
-                            let t = global_type(&mut s)?;
+                            let t = global_type(&mut s, &module_kinds(&m))?;
                             m.globals.push(t);
                             m.n_global_imports += 1;
                             ImportDesc::Global(t)
@@ -402,8 +606,28 @@ pub(crate) fn decode<'a>(
             4 => {
                 let n = s.count()?;
                 for _ in 0..n {
-                    let t = table_type(&mut s)?;
-                    m.tables.push(t);
+                    // `0x40 0x00`: a table type with an initializer.
+                    let init = if s.bytes.get(s.pos) == Some(&0x40) {
+                        s.pos += 1;
+                        if s.byte()? != 0 {
+                            return err("malformed table");
+                        }
+                        let t = table_type(&mut s, &module_kinds(&m))?;
+                        Some((t, const_expr(&mut s, &module_kinds(&m))?))
+                    } else {
+                        None
+                    };
+                    match init {
+                        Some((t, e)) => {
+                            m.tables.push(t);
+                            m.table_inits.push(Some(e));
+                        }
+                        None => {
+                            let t = table_type(&mut s, &module_kinds(&m))?;
+                            m.tables.push(t);
+                            m.table_inits.push(None);
+                        }
+                    }
                 }
             }
             5 => {
@@ -416,8 +640,8 @@ pub(crate) fn decode<'a>(
             6 => {
                 let n = s.count()?;
                 for _ in 0..n {
-                    let t = global_type(&mut s)?;
-                    let init = const_expr(&mut s)?;
+                    let t = global_type(&mut s, &module_kinds(&m))?;
+                    let init = const_expr(&mut s, &module_kinds(&m))?;
                     m.globals.push(t);
                     m.global_inits.push(init);
                 }
@@ -448,7 +672,8 @@ pub(crate) fn decode<'a>(
             9 => {
                 let n = s.count()?;
                 for _ in 0..n {
-                    m.elems.push(elem_segment(&mut s)?);
+                    let e = elem_segment(&mut s, &module_kinds(&m))?;
+                    m.elems.push(e);
                 }
             }
             12 => m.data_count = Some(s.u32()?),
@@ -466,7 +691,7 @@ pub(crate) fn decode<'a>(
                     let mut locals = Vec::new();
                     for _ in 0..groups {
                         let cnt = b.u32()?;
-                        let t = val_type(b.byte()?)?;
+                        let t = val_type(&mut b, &module_kinds(&m))?;
                         total += u64::from(cnt);
                         if total > u64::from(u32::MAX) {
                             return err("too many locals");
@@ -493,14 +718,14 @@ pub(crate) fn decode<'a>(
                     let mode = match s.u32()? {
                         0 => DataMode::Active {
                             mem: 0,
-                            offset: const_expr(&mut s)?,
+                            offset: const_expr(&mut s, &module_kinds(&m))?,
                         },
                         1 => DataMode::Passive,
                         2 => {
                             let mem = s.u32()?;
                             DataMode::Active {
                                 mem,
-                                offset: const_expr(&mut s)?,
+                                offset: const_expr(&mut s, &module_kinds(&m))?,
                             }
                         }
                         _ => return err("malformed data segment kind"),
@@ -527,7 +752,7 @@ pub(crate) fn decode<'a>(
     Ok((m, bodies))
 }
 
-fn elem_segment(s: &mut Reader) -> Result<ElemSegment, WasmRtError> {
+fn elem_segment(s: &mut Reader, kinds: Kinds) -> Result<ElemSegment, WasmRtError> {
     let flags = s.u32()?;
     if flags > 7 {
         return err("malformed elements segment kind");
@@ -545,14 +770,14 @@ fn elem_segment(s: &mut Reader) -> Result<ElemSegment, WasmRtError> {
         let table = if explicit_table { s.u32()? } else { 0 };
         ElemMode::Active {
             table,
-            offset: const_expr(s)?,
+            offset: const_expr(s, kinds)?,
         }
     };
     // Forms 0 and 4 have an implicit `funcref`; the others an explicit kind.
     let ty = if flags & 3 == 0 {
         ValType::FUNCREF
     } else if exprs {
-        ref_type(s.byte()?)?
+        ref_type(s, kinds)?
     } else {
         if s.byte()? != 0x00 {
             return err("malformed element kind");
@@ -563,7 +788,7 @@ fn elem_segment(s: &mut Reader) -> Result<ElemSegment, WasmRtError> {
     let mut items = Vec::with_capacity(n.min(MAX_RESERVE));
     for _ in 0..n {
         items.push(if exprs {
-            const_expr(s)?
+            const_expr(s, kinds)?
         } else {
             ConstExpr(alloc::vec![ConstOp::RefFunc(s.u32()?)])
         });

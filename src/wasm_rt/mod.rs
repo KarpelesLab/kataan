@@ -40,7 +40,7 @@ mod exec;
 mod gc;
 mod num;
 mod simd;
-mod types;
+pub(crate) mod types;
 mod validate;
 
 pub use compat::{HostFunc, Instance, InstanceState};
@@ -50,7 +50,7 @@ pub use exec::{
     StoreHost, lone_agent_atomic,
 };
 pub use gc::{Reach, Reached, StoreStats};
-pub use types::{Family, HeapType, RefType};
+pub use types::{CompType, Family, FieldType, HeapType, RefType, StorageType, SubType};
 
 /// A decode, validation, link or execution error (a static description).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +95,13 @@ pub const FEATURE_MULTI_MEMORY: u32 = 1024;
 /// Feature bit: relaxed SIMD (the `0xfd 0x100..=0x113` instructions, each
 /// with one fixed, deterministic choice among its allowed results).
 pub const FEATURE_RELAXED_SIMD: u32 = 2048;
+
+/// Feature bit: typed function references (`call_ref`, `ref.as_non_null`,
+/// `br_on_null`/`br_on_non_null`, non-null and concrete reference types).
+pub const FEATURE_FUNC_REFS: u32 = 4096;
+/// Feature bit: garbage collection (structs, arrays, `i31`, casts,
+/// recursive types and declared subtyping).
+pub const FEATURE_GC: u32 = 8192;
 
 /// The bit pattern of a null reference in the engine's untyped value slots.
 pub(crate) const NULL_REF: u64 = u64::MAX;
@@ -566,6 +573,17 @@ pub(crate) enum ConstOp {
     GlobalGet(u32),
     /// Extended-constant arithmetic (`i32/i64.add/sub/mul`), keyed by opcode.
     Arith(u8),
+    /// GC: `struct.new[_default] $t`.
+    StructNew(u32),
+    StructNewDefault(u32),
+    /// GC: `array.new[_default] $t`, `array.new_fixed $t n`.
+    ArrayNew(u32),
+    ArrayNewDefault(u32),
+    ArrayNewFixed(u32, u32),
+    /// GC: `ref.i31`, `any.convert_extern`, `extern.convert_any`.
+    RefI31,
+    AnyConvertExtern,
+    ExternConvertAny,
 }
 
 /// A constant expression: a short straight-line instruction sequence.
@@ -738,6 +756,83 @@ pub(crate) enum Op {
     /// A threads-proposal atomic memory access, by its `0xfe` sub-opcode
     /// (`atomic.fence` lowers to nothing).
     Atomic(MemArg),
+    /// `call_ref $t` (type index; traps on null).
+    CallRef(u32),
+    /// `return_call_ref $t`.
+    ReturnCallRef(u32),
+    /// `ref.as_non_null`: traps on null.
+    RefAsNonNull,
+    /// `br_on_null`: branch (dropping the null) when the top is null.
+    BrOnNull(BrTarget),
+    /// `br_on_non_null`: branch (keeping the reference) when it is not.
+    BrOnNonNull(BrTarget),
+    /// `struct.new $t` / `struct.new_default $t` (type index).
+    StructNew(u32),
+    StructNewDefault(u32),
+    /// `struct.get[_s|_u] $t $f` (`signed` for `_s`).
+    StructGet {
+        ty: u32,
+        field: u32,
+        signed: bool,
+    },
+    StructSet {
+        ty: u32,
+        field: u32,
+    },
+    ArrayNew(u32),
+    ArrayNewDefault(u32),
+    ArrayNewFixed {
+        ty: u32,
+        n: u32,
+    },
+    ArrayNewData {
+        ty: u32,
+        seg: u32,
+    },
+    ArrayNewElem {
+        ty: u32,
+        seg: u32,
+    },
+    ArrayGet {
+        ty: u32,
+        signed: bool,
+    },
+    ArraySet(u32),
+    ArrayLen,
+    ArrayFill(u32),
+    ArrayCopy {
+        dst: u32,
+        src: u32,
+    },
+    ArrayInitData {
+        ty: u32,
+        seg: u32,
+    },
+    ArrayInitElem {
+        ty: u32,
+        seg: u32,
+    },
+    /// `ref.test rt` / `ref.cast rt` (a defined heap type by type index).
+    RefTest(RefType),
+    RefCast(RefType),
+    /// `br_on_cast` / `br_on_cast_fail`: an index into the function's
+    /// [`CastBr`] table.
+    BrOnCast(u32),
+    AnyConvertExtern,
+    ExternConvertAny,
+    RefI31,
+    /// `i31.get_s` (`true`) / `i31.get_u`.
+    I31Get(bool),
+    RefEq,
+}
+
+/// A `br_on_cast`/`br_on_cast_fail`: where it branches, the type cast to,
+/// and whether it branches on failure.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CastBr {
+    pub(crate) target: BrTarget,
+    pub(crate) ty: RefType,
+    pub(crate) on_fail: bool,
 }
 
 /// A validated, lowered function body.
@@ -760,6 +855,8 @@ pub(crate) struct Code {
     /// the order their bodies start (so an inner region follows its outer
     /// one).
     pub(crate) regions: Vec<Region>,
+    /// `br_on_cast`/`br_on_cast_fail` targets, referenced by [`Op::BrOnCast`].
+    pub(crate) casts: Vec<CastBr>,
 }
 
 /// The ops of a `try_table` / legacy `try` body and what catches there.
@@ -793,7 +890,19 @@ pub(crate) struct Handler {
 /// A decoded and validated WebAssembly module, ready to instantiate.
 #[derive(Debug, Default, Clone)]
 pub struct Module {
+    /// The function type of every type index (a default, empty one for a
+    /// struct or array type; see `defs`).
     pub(crate) types: Vec<FuncType>,
+    /// Every type definition (function references / GC), by type index.
+    pub(crate) defs: Vec<types::SubType>,
+    /// The recursion group of each type: `(first index, length)`.
+    pub(crate) rec_group: Vec<(u32, u32)>,
+    /// Each type's equivalence class within the module: two indices denote
+    /// the same type (iso-recursively) exactly when their classes are
+    /// equal. Filled by validation.
+    pub(crate) type_class: Vec<u32>,
+    /// The initializer of each module-defined table (`None`: null).
+    pub(crate) table_inits: Vec<Option<ConstExpr>>,
     pub(crate) imports: Vec<Import>,
     /// Type index of every function (imports first).
     pub(crate) funcs: Vec<u32>,

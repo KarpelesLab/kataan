@@ -16,14 +16,22 @@ wasm/jsapi/function/constructor.tentative.any.js :: fail to construct with non-c
 wasm/jsapi/function/table.tentative.any.js :: Test insertion into table
 wasm/jsapi/function/type.tentative.any.js :: Check empty results and parameters
 wasm/jsapi/function/type.tentative.any.js :: Check all types
-wasm/jsapi/gc/casts.tentative.any.js :: (file)
-wasm/jsapi/gc/exported-object.tentative.any.js :: (file)
-wasm/jsapi/gc/i31.tentative.any.js :: (file)
+wasm/jsapi/gc/exported-object.tentative.any.js :: property assignment (non-strict mode)
+wasm/jsapi/gc/exported-object.tentative.any.js :: delete (strict mode)
+wasm/jsapi/gc/exported-object.tentative.any.js :: delete (non-strict mode)
+wasm/jsapi/gc/exported-object.tentative.any.js :: preventExtensions
+wasm/jsapi/gc/exported-object.tentative.any.js :: sealing
 wasm/jsapi/js-string/basic.any.js :: (file)
-wasm/jsapi/js-string/basic.any.js :: (file)
+wasm/jsapi/js-string/constants.any.js :: undefined
+wasm/jsapi/js-string/constants.any.js :: undefined (#2)
+wasm/jsapi/js-string/constants.any.js :: undefined (#3)
+wasm/jsapi/js-string/constants.any.js :: undefined (#4)
 wasm/jsapi/js-string/constants.any.js :: undefined (#5)
 wasm/jsapi/js-string/constants.any.js :: undefined (#6)
+wasm/jsapi/js-string/constants.any.js :: undefined (#7)
+wasm/jsapi/js-string/constants.any.js :: undefined (#8)
 wasm/jsapi/js-string/constants.any.js :: undefined (#9)
+wasm/jsapi/js-string/constants.any.js :: undefined (#10)
 wasm/jsapi/js-string/constants.any.js :: undefined (#11)
 wasm/jsapi/js-string/constants.any.js :: undefined (#12)
 wasm/jsapi/js-string/constants.any.js :: undefined (#13)

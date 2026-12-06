@@ -78,7 +78,7 @@ pub fn run_assertions(module_bytes: &[u8], asserts: &[Assertion]) -> Result<usiz
                     .call_export(func, args)
                     .map_err(|e| format!("assert {i}: {func} errored: {}", e.0))?;
                 let exp: Vec<Expect> = expect.iter().map(|v| Expect::of(*v)).collect();
-                if !results_match(&got, &exp) {
+                if !results_match(&got, &exp, &|_| None) {
                     return Err(format!(
                         "assert {i}: {func}({args:?}) = {got:?}, expected {expect:?}"
                     ));
@@ -146,6 +146,15 @@ enum Expect {
     F64Arithmetic,
     AnyFuncRef,
     AnyExternRef,
+    /// `(ref.null)`: a null of any hierarchy.
+    AnyNull,
+    /// `(ref.i31)`, `(ref.struct)`, `(ref.array)`, `(ref.eq)`, `(ref.any)`:
+    /// a non-null internal reference of that kind.
+    I31Ref,
+    StructRef,
+    ArrayRef,
+    EqRef,
+    AnyRef,
     Either(Vec<Expect>),
     /// A `v128` result checked lane by lane: the lane width in bits and, per
     /// lane, an exact pattern or a NaN class (`F32/F64Canonical/Arithmetic`).
@@ -157,8 +166,29 @@ impl Expect {
         Expect::Exact(v)
     }
 
-    fn matches(&self, g: &Val) -> bool {
+    /// Whether `g` is this result; `obj` tells a struct (`Some(true)`) from
+    /// an array (`Some(false)`) by store address.
+    fn matches(&self, g: &Val, obj: &dyn Fn(u32) -> Option<bool>) -> bool {
+        use crate::wasm_rt::anyref;
+        let kind = |b: u64| -> u8 {
+            match b & anyref::TAG {
+                anyref::I31 => 1,
+                anyref::OBJ => match obj(b as u32) {
+                    Some(true) => 2,
+                    Some(false) => 3,
+                    None => 0,
+                },
+                anyref::HOST => 4,
+                _ => 0,
+            }
+        };
         match (self, g) {
+            (Expect::AnyNull, g) => g.is_null(),
+            (Expect::I31Ref, Val::AnyRef(Some(b))) => kind(*b) == 1,
+            (Expect::StructRef, Val::AnyRef(Some(b))) => kind(*b) == 2,
+            (Expect::ArrayRef, Val::AnyRef(Some(b))) => kind(*b) == 3,
+            (Expect::EqRef, Val::AnyRef(Some(b))) => matches!(kind(*b), 1..=3),
+            (Expect::AnyRef, Val::AnyRef(Some(_))) => true,
             (Expect::Exact(Val::F32(e)), Val::F32(g)) => {
                 // Legacy `Assertion` callers spell "any NaN" as a NaN value.
                 if e.is_nan() && e.to_bits() == f32::NAN.to_bits() {
@@ -185,7 +215,7 @@ impl Expect {
             }
             (Expect::AnyFuncRef, Val::FuncRef(Some(_))) => true,
             (Expect::AnyExternRef, Val::ExternRef(Some(_))) => true,
-            (Expect::Either(alts), g) => alts.iter().any(|a| a.matches(g)),
+            (Expect::Either(alts), g) => alts.iter().any(|a| a.matches(g, obj)),
             (Expect::V128Lanes(bits, lanes), Val::V128(g)) => {
                 lanes.iter().enumerate().all(|(i, e)| {
                     let lane = (g >> (bits * i as u32)) as u64;
@@ -197,7 +227,7 @@ impl Expect {
                     match e {
                         // Exact float lanes compare bit patterns (NaN payloads too).
                         Expect::Exact(x) => x.to_slot() == v.to_slot(),
-                        e => e.matches(&v),
+                        e => e.matches(&v, obj),
                     }
                 })
             }
@@ -206,8 +236,8 @@ impl Expect {
     }
 }
 
-fn results_match(got: &[Val], exp: &[Expect]) -> bool {
-    got.len() == exp.len() && got.iter().zip(exp).all(|(g, e)| e.matches(g))
+fn results_match(got: &[Val], exp: &[Expect], obj: &dyn Fn(u32) -> Option<bool>) -> bool {
+    got.len() == exp.len() && got.iter().zip(exp).all(|(g, e)| e.matches(g, obj))
 }
 
 type R<T> = Result<T, String>;
@@ -236,11 +266,16 @@ fn parse_val(s: &Sx) -> R<Val> {
         "f32.const" => Val::F32(f32::from_bits(numlit::parse_f32(need()?)?)),
         "f64.const" => Val::F64(f64::from_bits(numlit::parse_f64(need()?)?)),
         "ref.null" => match need()? {
-            "func" => Val::FuncRef(None),
-            "extern" => Val::ExternRef(None),
+            "func" | "nofunc" => Val::FuncRef(None),
+            "extern" | "noextern" => Val::ExternRef(None),
+            "exn" | "noexn" => Val::ExnRef(None),
+            "any" | "eq" | "i31" | "struct" | "array" | "none" => Val::AnyRef(None),
             t => return Err(format!("bad ref.null type {t}")),
         },
         "ref.extern" => Val::ExternRef(Some(u64::from(numlit::parse_u32(need()?)?))),
+        "ref.host" => Val::AnyRef(Some(crate::wasm_rt::anyref::internalize(u64::from(
+            numlit::parse_u32(need()?)?,
+        )))),
         "v128.const" => {
             let mut c = wat::Cur::new(l, 1);
             Val::V128(wat::v128_const(&mut c)?)
@@ -260,6 +295,12 @@ fn parse_expect(s: &Sx) -> R<Expect> {
         ("f64.const", Some("nan:arithmetic")) => Expect::F64Arithmetic,
         ("ref.func", _) => Expect::AnyFuncRef,
         ("ref.extern", None) => Expect::AnyExternRef,
+        ("ref.null", None) => Expect::AnyNull,
+        ("ref.i31", None) => Expect::I31Ref,
+        ("ref.struct", None) => Expect::StructRef,
+        ("ref.array", None) => Expect::ArrayRef,
+        ("ref.eq", None) => Expect::EqRef,
+        ("ref.any", None) => Expect::AnyRef,
         ("either", _) => Expect::Either(l[1..].iter().map(parse_expect).collect::<R<_>>()?),
         ("v128.const", Some(shape @ ("f32x4" | "f64x2")))
             if l[2..]
@@ -774,7 +815,8 @@ impl Runner {
                     out.features = f;
                     let exp = l[2..].iter().map(parse_expect).collect::<R<Vec<_>>>()?;
                     let got = r?;
-                    if results_match(&got, &exp) {
+                    let store = &self.store;
+                    if results_match(&got, &exp, &|a| store.gc_is_struct(a)) {
                         Ok(())
                     } else {
                         Err(format!("got {got:?}, expected {exp:?}"))

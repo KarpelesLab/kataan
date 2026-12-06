@@ -69,6 +69,7 @@ pub(crate) struct StoreSlots {
     pub(crate) datas: Slots,
     pub(crate) tags: Slots,
     pub(crate) exns: Slots,
+    pub(crate) gc_objs: Slots,
 }
 
 /// Puts `x` in a free slot of `v` (or a new one at the end); returns its index.
@@ -98,6 +99,8 @@ pub enum Reached {
     ExternRef(u64),
     /// An exception (whatever host object wraps it is alive too).
     Exn(u32),
+    /// A GC object (struct or array), by store address.
+    Obj(u32),
 }
 
 /// Kinds of a work-list item.
@@ -112,6 +115,7 @@ enum Item {
     Data(u32),
     Tag(u32),
     Exn(u32),
+    Obj(u32),
 }
 
 /// An in-progress (incremental) reachability marking of a store; see
@@ -127,6 +131,7 @@ pub struct Reach {
     datas: Vec<bool>,
     tags: Vec<bool>,
     exns: Vec<bool>,
+    objs: Vec<bool>,
     work: Vec<Item>,
 }
 
@@ -154,6 +159,12 @@ impl Reach {
             Extern::Tag(i) => (&self.tags, i),
         };
         v.get(i as usize).copied().unwrap_or(false)
+    }
+
+    /// Whether GC object `a` has been marked.
+    #[must_use]
+    pub fn contains_obj(&self, a: u32) -> bool {
+        self.objs.get(a as usize).copied().unwrap_or(false)
     }
 
     /// Whether exception `exn` has been marked.
@@ -201,6 +212,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             datas: alloc::vec![false; self.datas.len()],
             tags: alloc::vec![false; self.tags.len()],
             exns: alloc::vec![false; self.exns.len()],
+            objs: alloc::vec![false; self.gc_objs.len()],
             work: Vec::new(),
         }
     }
@@ -230,6 +242,14 @@ impl<M: Deref<Target = Module>> Store<M> {
         }
     }
 
+    /// [`reach_from`](Self::reach_from) a GC object.
+    pub fn reach_from_obj(&self, r: &mut Reach, a: u32, found: &mut dyn FnMut(Reached)) {
+        self.mark_item(r, Item::Obj(a), found);
+        while let Some(it) = r.work.pop() {
+            self.scan(r, it, found);
+        }
+    }
+
     /// Marks one item (pushing it for scanning when it is new).
     fn mark_item(&self, r: &mut Reach, it: Item, found: &mut dyn FnMut(Reached)) {
         let new = match it {
@@ -242,6 +262,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             Item::Data(a) => set(&mut r.datas, a),
             Item::Tag(a) => set(&mut r.tags, a),
             Item::Exn(a) => set(&mut r.exns, a),
+            Item::Obj(a) => set(&mut r.objs, a),
         };
         if !new {
             return;
@@ -253,6 +274,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             Item::Global(a) => found(Reached::Entity(Extern::Global(a))),
             Item::Tag(a) => found(Reached::Entity(Extern::Tag(a))),
             Item::Exn(a) => found(Reached::Exn(a)),
+            Item::Obj(a) => found(Reached::Obj(a)),
             _ => {}
         }
         r.work.push(it);
@@ -262,12 +284,18 @@ impl<M: Deref<Target = Module>> Store<M> {
     fn scan(&self, r: &mut Reach, it: Item, found: &mut dyn FnMut(Reached)) {
         // The references in a run of slots of reference type `ty`.
         let refs = |r: &mut Reach, ty: ValType, slots: &[u64], found: &mut dyn FnMut(Reached)| {
+            let ValType::Ref(rt) = ty else { return };
             for &s in slots.iter().filter(|s| **s != NULL_REF) {
-                match ty {
-                    ValType::FUNCREF => self.mark_item(r, Item::Func(s as u32), found),
-                    ValType::EXTERNREF => found(Reached::ExternRef(s)),
-                    ValType::EXNREF => self.mark_item(r, Item::Exn(s as u32), found),
-                    _ => {}
+                match rt.heap.family() {
+                    super::Family::Func => self.mark_item(r, Item::Func(s as u32), found),
+                    super::Family::Exn => self.mark_item(r, Item::Exn(s as u32), found),
+                    super::Family::Extern | super::Family::Any => {
+                        if let Some(tok) = super::exec::extern_token(s, ty) {
+                            found(Reached::ExternRef(tok));
+                        } else if s & super::anyref::TAG == super::anyref::OBJ {
+                            self.mark_item(r, Item::Obj(s as u32), found);
+                        }
+                    }
                 }
             }
         };
@@ -284,6 +312,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                     elems,
                     datas,
                     tags,
+                    type_ids: _,
                 } = d;
                 for &x in tags {
                     self.mark_item(r, Item::Tag(x), found);
@@ -342,6 +371,34 @@ impl<M: Deref<Target = Module>> Store<M> {
                     }
                 }
             }
+            Item::Obj(a) => {
+                let Some(o) = self.gc_objs.get(a as usize) else {
+                    return;
+                };
+                match self.types.defs.get(o.ty as usize).map(|d| &d.comp) {
+                    Some(super::CompType::Struct(fs)) => {
+                        let mut at = 0;
+                        for f in fs {
+                            if let super::StorageType::Val(t) = f.storage {
+                                if let Some(s) = o.data.get(at) {
+                                    refs(r, t, core::slice::from_ref(s), found);
+                                }
+                                at += t.width();
+                            } else {
+                                at += 1;
+                            }
+                        }
+                    }
+                    Some(super::CompType::Array(f)) => {
+                        if let super::StorageType::Val(t) = f.storage
+                            && t.is_ref()
+                        {
+                            refs(r, t, &o.data, found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Item::Mem(_) | Item::Data(_) | Item::Tag(_) => {}
         }
     }
@@ -374,6 +431,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                 self.funcs[i] = FuncInst::Host {
                     id: u32::MAX,
                     ty: super::FuncType::default(),
+                    type_id: u32::MAX,
                 };
                 self.slots.funcs.release(i);
                 n += 1;
@@ -432,6 +490,13 @@ impl<M: Deref<Target = Module>> Store<M> {
             if dead(&r.exns, &self.slots.exns, i) {
                 self.exns[i].payload = Vec::new();
                 self.slots.exns.release(i);
+                n += 1;
+            }
+        }
+        for i in 0..self.gc_objs.len() {
+            if dead(&r.objs, &self.slots.gc_objs, i) {
+                self.gc_objs[i].data = Vec::new();
+                self.slots.gc_objs.release(i);
                 n += 1;
             }
         }

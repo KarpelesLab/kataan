@@ -439,7 +439,7 @@ fn exported_table_and_expression_elements() {
 
     let module = Module::decode(&m).expect("decode exported table");
     assert_eq!(module.table_exports(), vec![("t", 0)]);
-    assert_eq!(module.table_type(0), Some(ValType::FuncRef));
+    assert_eq!(module.table_type(0), Some(ValType::FUNCREF));
     let inst = Instance::new(&module).expect("instantiate");
     // The expression element installed func 0 at slot 0.
     assert_eq!(inst.table_get(0, 0), Some(Val::FuncRef(Some(0))));

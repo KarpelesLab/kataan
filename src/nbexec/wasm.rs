@@ -62,6 +62,8 @@ const V128_JS: &str = "a v128 or exnref value cannot be passed between JavaScrip
 
 /// Hidden slot of a `WebAssembly.Tag`: its store address.
 const WASM_TAG_ADDR: &str = "\u{0}tagaddr";
+/// Hidden slot of a GC object's JS object: its store address.
+const WASM_OBJ_ADDR: &str = "\u{0}gcobjaddr";
 /// Hidden slot of a `WebAssembly.Exception`: its store address.
 const WASM_EXN_ADDR: &str = "\u{0}exnaddr";
 
@@ -92,6 +94,9 @@ pub(crate) struct WasmState {
     tag_objs: BTreeMap<u32, Handle>,
     /// The `WebAssembly.Exception` of each JS-visible exception, by address.
     exn_objs: BTreeMap<u32, Handle>,
+    /// The JS object standing for each JS-visible GC object (struct or
+    /// array), by store address.
+    obj_wrappers: BTreeMap<u32, Handle>,
     /// `WebAssembly.JSTag`'s address: the tag of a JS value thrown through
     /// wasm (its one `externref` parameter is the value).
     js_tag: u32,
@@ -135,6 +140,7 @@ impl WasmState {
             global_objs: BTreeMap::new(),
             tag_objs: BTreeMap::new(),
             exn_objs: BTreeMap::new(),
+            obj_wrappers: BTreeMap::new(),
             js_tag,
             func_objs: BTreeMap::new(),
             host_fns: Vec::new(),
@@ -165,6 +171,7 @@ impl WasmState {
         out.extend(self.func_objs.values().copied());
         out.extend(self.tag_objs.values().copied());
         out.extend(self.exn_objs.values().copied());
+        out.extend(self.obj_wrappers.values().copied());
         for v in self
             .host_fns
             .iter()
@@ -273,6 +280,12 @@ impl<'a> WasmGc<'a> {
                     }
                     return;
                 }
+                Reached::Obj(a) => {
+                    if let Some(h) = w.obj_wrappers.get(&a) {
+                        extra.push(*h);
+                    }
+                    return;
+                }
             };
             if let Some(raw) = v.and_then(NanBox::as_handle) {
                 extra.push(Handle::from_raw(raw));
@@ -302,6 +315,11 @@ impl<'a> WasmGc<'a> {
                 w.store.reach_from_exn(reach, *a, &mut found);
             }
         }
+        for (a, h) in &w.obj_wrappers {
+            if live.contains(h) && !reach.contains_obj(*a) {
+                w.store.reach_from_obj(reach, *a, &mut found);
+            }
+        }
     }
 
     /// After marking: frees the unreached store entities and forgets every
@@ -328,6 +346,7 @@ impl<'a> WasmGc<'a> {
             &mut w.global_objs,
             &mut w.tag_objs,
             &mut w.exn_objs,
+            &mut w.obj_wrappers,
         ] {
             map.retain(|_, h| live.contains(h));
         }
@@ -366,6 +385,7 @@ fn parse_val_type(s: &str) -> Option<ValType> {
         "f64" => ValType::F64,
         "externref" => ValType::EXTERNREF,
         "anyfunc" | "funcref" => ValType::FUNCREF,
+        "anyref" => ValType::ANYREF,
         _ => return None,
     })
 }
@@ -507,12 +527,22 @@ impl Interp {
                 NanBox::handle(self.realm.new_bigint(big).to_raw())
             }
             Val::FuncRef(Some(a)) => NanBox::handle(self.wasm_func_object(a).to_raw()),
-            Val::ExternRef(Some(t)) => self
-                .wasm
-                .externs
-                .get(t as usize)
-                .copied()
-                .unwrap_or(NanBox::undefined()),
+            Val::ExternRef(Some(t)) | Val::AnyRef(Some(t)) => match t & anyref::TAG {
+                anyref::I31 => NanBox::number(f64::from(((t as u32) << 1) as i32 >> 1)),
+                anyref::OBJ => NanBox::handle(self.wasm_gc_object(t as u32).to_raw()),
+                tag => {
+                    let tok = if tag == anyref::HOST {
+                        t & !anyref::TAG
+                    } else {
+                        t
+                    };
+                    self.wasm
+                        .externs
+                        .get(tok as usize)
+                        .copied()
+                        .unwrap_or(NanBox::undefined())
+                }
+            },
             v => v.to_nanbox(),
         }
     }
@@ -545,9 +575,17 @@ impl Interp {
                     }
                     return Ok(Val::default_of(t));
                 }
+                if rt.heap == rt.heap.bottom() {
+                    // (Only null is a value of a bottom type.)
+                    return Err(self.wasm_type_error("only null is a value of this type"));
+                }
                 match rt.heap.family() {
                     Family::Exn => return Err(self.wasm_type_error(V128_JS)),
-                    Family::Extern => Val::ExternRef(Some(self.wasm_extern_token(v))),
+                    // (A GC object passed as `externref` is externalized.)
+                    Family::Extern => match self.wasm_gc_object_of(v) {
+                        Some(a) => Val::ExternRef(Some(anyref::OBJ | u64::from(a))),
+                        None => Val::ExternRef(Some(self.wasm_extern_token(v))),
+                    },
                     Family::Func => {
                         let a = self.wasm_exported_func_addr(v).ok_or_else(|| {
                             self.wasm_type_error(
@@ -572,11 +610,22 @@ impl Interp {
     /// range is an `i31`; any other value (for `any` only) enters as a host
     /// reference, as `any.convert_extern` would make it.
     fn wasm_js_to_anyref(&mut self, v: NanBox, heap: HeapType) -> Result<Val, ExecError> {
+        if let Some(a) = self.wasm_gc_object_of(v) {
+            let bits = anyref::OBJ | u64::from(a);
+            let val = Val::AnyRef(Some(bits));
+            if self
+                .wasm
+                .store
+                .val_fits_pub(val, ValType::Ref(crate::wasm_rt::RefType::non_null(heap)))
+            {
+                return Ok(val);
+            }
+            return Err(self.wasm_type_error("value is not of the expected reference type"));
+        }
         if matches!(heap, HeapType::Any | HeapType::Eq | HeapType::I31)
             && let Some(n) = v.as_number()
             && crate::common::FloatExt::fract(n) == 0.0
             && (-1_073_741_824.0..=1_073_741_823.0).contains(&n)
-            && !(n == 0.0 && n.is_sign_negative())
         {
             return Ok(Val::AnyRef(Some(anyref::i31(n as i32 as u32))));
         }
@@ -585,6 +634,27 @@ impl Interp {
             return Ok(Val::AnyRef(Some(anyref::internalize(token))));
         }
         Err(self.wasm_type_error("value is not of the expected reference type"))
+    }
+
+    /// The JS object for GC object `a` (one per address): an opaque, frozen
+    /// object without a prototype.
+    fn wasm_gc_object(&mut self, a: u32) -> Handle {
+        if let Some(h) = self.wasm.obj_wrappers.get(&a) {
+            return *h;
+        }
+        let o = self.realm.new_object_with_proto(None);
+        self.realm
+            .set_hidden_property(o, WASM_OBJ_ADDR, NanBox::number(f64::from(a)));
+        self.realm.freeze_object(o);
+        self.wasm.obj_wrappers.insert(a, o);
+        o
+    }
+
+    /// The GC object behind `v` if it is one's JS object.
+    fn wasm_gc_object_of(&self, v: NanBox) -> Option<u32> {
+        let h = Handle::from_raw(v.as_handle()?);
+        let a = self.wasm_obj_addr(h, WASM_OBJ_ADDR)?;
+        (self.wasm.obj_wrappers.get(&a) == Some(&h)).then_some(a)
     }
 
     /// `ToBigInt64`: a `BigInt` (or boolean / numeric string) wrapped to 64
@@ -596,7 +666,7 @@ impl Interp {
     /// `DefaultValue(t)`: zero, `ref.null func`, or — for `externref` — the
     /// JS `undefined` (the JS API's default for a missing argument).
     fn wasm_default_value(&mut self, t: ValType) -> Val {
-        if t == ValType::EXTERNREF {
+        if matches!(t, ValType::Ref(rt) if rt.heap == HeapType::Extern) {
             Val::ExternRef(Some(self.wasm_extern_token(NanBox::undefined())))
         } else {
             Val::default_of(t)
@@ -1776,15 +1846,19 @@ impl Interp {
                 if let Some(a) = self.wasm_exported_func_addr(v) {
                     Extern::Func(a)
                 } else if vh.is_some_and(|h| self.is_callable(h)) {
-                    let ty = module.types().get(*t as usize).cloned().unwrap_or_default();
                     let id = if let Some(id) = self.wasm.host_free.pop() {
-                        self.wasm.host_fns[id as usize] = (v, ty.clone());
+                        self.wasm.host_fns[id as usize] = (v, FuncType::default());
                         id
                     } else {
-                        self.wasm.host_fns.push((v, ty.clone()));
+                        self.wasm.host_fns.push((v, FuncType::default()));
                         (self.wasm.host_fns.len() - 1) as u32
                     };
-                    Extern::Func(self.wasm.store.alloc_host_func(ty, id))
+                    let a = self.wasm.store.alloc_host_func_for(module, *t, id);
+                    // (Its type in the store's terms: concrete references
+                    // by canonical id.)
+                    let ty = self.wasm.store.func_type(a).cloned().unwrap_or_default();
+                    self.wasm.host_fns[id as usize].1 = ty;
+                    Extern::Func(a)
                 } else {
                     return Err(self.wasm_link_error(&what("a function")));
                 }

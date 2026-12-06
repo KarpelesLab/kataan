@@ -46,6 +46,14 @@ copied from each proposal's repository (same layout, same license):
   branch, where the proposal has been merged (commit
   `4be0857b2e017869ed4c1e7e834a08bdada5caf8`). Their `(either …)` results
   admit every allowed outcome; the engine always picks the same one.
+- `proposals/function-references/` — the typed function references
+  proposal's own tests (`br_on_null`, `br_on_non_null`, `call_ref`,
+  `return_call_ref`, `ref_as_non_null`, `local_init`, `ref`,
+  `type-equivalence`), and `proposals/gc/` — the GC proposal's
+  (`test/core/gc/*.wast` plus `type-rec.wast` and `type-canon.wast`), all
+  from the spec repository's `main` branch at the same commit, where both
+  proposals are merged (WebAssembly 3.0). The gate runs them with the 3.0
+  relaxations of 2.0 rules on (`WasmLimits::gc`, `multi_memory`).
 
 The files are unmodified. They are licensed under the Apache License 2.0 (the
 license of the spec and proposal repositories' `test/` trees); see `LICENSE` in this

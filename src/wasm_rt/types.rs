@@ -289,3 +289,85 @@ pub(crate) fn group_key(
     };
     defs.iter().map(|d| d.map_def(&map)).collect()
 }
+
+/// A store's canonical types: every recursion group instantiated in it,
+/// once per iso-recursive equivalence class, with references by canonical
+/// id. Ids never change (types are never freed: they are small and shared).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct TypeRegistry {
+    groups: alloc::collections::BTreeMap<alloc::vec::Vec<SubType>, u32>,
+    /// Each canonical type's definition (indices are canonical ids).
+    pub(crate) defs: alloc::vec::Vec<SubType>,
+}
+
+impl TypeRegistry {
+    /// The canonical id of each type of module `m`.
+    pub(crate) fn intern_module(&mut self, m: &super::Module) -> alloc::vec::Vec<u32> {
+        let mut ids: alloc::vec::Vec<u32> = alloc::vec::Vec::with_capacity(m.defs.len());
+        let mut i = 0usize;
+        while i < m.defs.len() {
+            let (start, len) = m.rec_group[i];
+            let end = ((start + len) as usize).min(m.defs.len());
+            let key = group_key(&m.defs[i..end], start, &|j| {
+                ids.get(j as usize).copied().unwrap_or(j)
+            });
+            let base = self.intern_group(key);
+            for k in 0..len {
+                ids.push(base + k);
+            }
+            i = end;
+        }
+        ids
+    }
+
+    fn intern_group(&mut self, key: alloc::vec::Vec<SubType>) -> u32 {
+        if let Some(b) = self.groups.get(&key) {
+            return *b;
+        }
+        let base = self.defs.len() as u32;
+        for d in &key {
+            self.defs.push(d.map_def(&|x| {
+                if x & REC_LOCAL != 0 {
+                    base + (x & !REC_LOCAL)
+                } else {
+                    x
+                }
+            }));
+        }
+        self.groups.insert(key, base);
+        base
+    }
+
+    /// The canonical id of a standalone (final, no supertype) function type
+    /// whose references are abstract or already canonical.
+    pub(crate) fn intern_func(&mut self, ft: &super::FuncType) -> u32 {
+        self.intern_group(alloc::vec![SubType {
+            is_final: true,
+            sup: None,
+            comp: CompType::Func(ft.clone()),
+        }])
+    }
+
+    /// Whether canonical type `a` is `b` or declares it as a (transitive)
+    /// supertype.
+    pub(crate) fn sub(&self, a: u32, b: u32) -> bool {
+        let mut cur = Some(a);
+        let mut steps = 0;
+        while let Some(x) = cur {
+            if x == b {
+                return true;
+            }
+            steps += 1;
+            if steps > self.defs.len() {
+                return false;
+            }
+            cur = self.defs.get(x as usize).and_then(|d| d.sup);
+        }
+        false
+    }
+
+    /// `a <: b` between store-level (canonical) value types.
+    pub(crate) fn val_sub(&self, a: super::ValType, b: super::ValType) -> bool {
+        a.sub_of(b, &|x, y| self.sub(x, y))
+    }
+}
