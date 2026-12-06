@@ -558,7 +558,9 @@ fn console_log_numbers_and_bools() {
 fn console_format_substitution() {
     assert_eq!(out(r#"console.log("x=%s y=%d", "hi", 5);"#), "x=hi y=5\n");
     assert_eq!(out(r#"console.log("%i and %f", 3.9, 2.5);"#), "3 and 2.5\n");
-    assert_eq!(out(r#"console.log("100%% done");"#), "100% done\n");
+    // (Node prints a lone format string as is, `%%` included.)
+    assert_eq!(out(r#"console.log("100%% done");"#), "100%% done\n");
+    assert_eq!(out(r#"console.log("100%% %s", "x");"#), "100% x\n");
 }
 
 #[test]

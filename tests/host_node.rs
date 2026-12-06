@@ -287,7 +287,9 @@ fn os_basics() {
 fn util_format() {
     assert_eq!(run("util.format('%s = %d', 'x', 42)"), "x = 42");
     assert_eq!(run("util.format('%s', 'hi', 'extra')"), "hi extra");
-    assert_eq!(run("util.format('100%% done')"), "100% done");
+    // (A lone format string is returned as is, `%%` included — as Node does.)
+    assert_eq!(run("util.format('100%% done')"), "100%% done");
+    assert_eq!(run("util.format('100%% done', 1)"), "100% done 1");
     assert_eq!(run("util.format('%j', { a: 1 })"), "{\"a\":1}");
     assert_eq!(run("util.format('no specifiers')"), "no specifiers");
     assert_eq!(run("util.format('%i', 3.9)"), "3");
@@ -306,7 +308,7 @@ fn util_inspect() {
     // Circular references are broken, not overflowed.
     assert_eq!(
         run("var o = {}; o.self = o; util.inspect(o)"),
-        "{ self: [Circular *1] }"
+        "<ref *1> { self: [Circular *1] }"
     );
     // Depth limiting.
     assert_eq!(
