@@ -476,7 +476,9 @@ on, deopt round-trips proven, no GC-safety holes under fuzz.
 threads and multi-memory included — is wired in and fully passes; the JS API
 boundary is live, with real interface objects and shared memories that work
 across `$262.agent` workers; the shared store is garbage-collected, and linear
-memory counts as memory pressure.**
+memory counts as memory pressure. WASI preview1 runs real `.wasm` CLIs
+(`kataan wasm`, `node:wasi`), capability-confined, passing 71/72 of the
+official WASI test suite's preview1 tests.**
 `tests/wasm_spec_suite.rs` runs the WebAssembly spec repository's core suite at
 tag `wg-2.0` (vendored unmodified, Apache-2.0, in `testdata/wasm-spec/core/`,
 now with its `simd/` directory) plus the tail-call, extended-const and
@@ -634,6 +636,57 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
   over 20,000 iterations, before → after: 1-page instances 240 → 65 MB,
   `new ArrayBuffer(65536)` 473 → 82 MB, `new WebAssembly.Memory({initial: 1})`
   276 → 109 MB — flat at 100,000 iterations.
+- **WASI preview1** (`src/wasi/`, feature `wasi`, on by default; tests
+  `tests/wasi_testsuite.rs`, `tests/wasi_node.rs`, `tests/wasi_capability.rs`):
+  real `.wasm` command-line programs run. `kataan::wasi::Wasi` is one
+  program's system view and performs a `wasi_snapshot_preview1` call against
+  a linear memory given as bytes, so the same code serves the engine's own
+  store and the JS API. All 46 preview1 functions: args/environ, clocks
+  (realtime, monotonic; CPU clocks approximated by elapsed time),
+  `random_get` (OS CSPRNG via purecrypto), `poll_oneoff` (clock timeouts;
+  descriptor subscriptions report ready), `sched_yield`, `proc_exit`, every
+  `fd_*` (read/write/pread/pwrite/seek/tell/sync/advise/allocate/
+  fdstat/filestat/set_size/set_times/readdir/renumber/prestat) and
+  `path_*` call (open/create_directory/filestat/set_times/link/readlink/
+  remove_directory/rename/symlink/unlink_file); the four `sock_*` calls
+  answer `ENOTSOCK`/`EBADF`, `proc_raise` `ENOSYS`. **Capabilities:** a
+  program sees only its given arguments and environment, stdio and the
+  explicitly preopened directories. Paths are resolved by walking guest
+  components beneath a directory descriptor — never handed to the OS as
+  written: absolute paths and `..` past the descriptor are `ENOTCAPABLE`;
+  every symlink on the way is read and spliced in *as guest text*, so an
+  absolute target or one climbing out is refused (also for links the host
+  planted), cycles are `ELOOP`; names with NUL (and `\`/`:` on Windows)
+  are rejected; guests cannot create absolute links. Preview1 rights are
+  tracked per descriptor and only shrink (`fd_fdstat_set_rights`), and
+  checked on each call. **CLI:** `kataan wasm [--dir HOST[::GUEST]]...
+  [--env K=V | --env K]... FILE.wasm [ARGS]` (also `kataan run FILE.wasm`
+  and a bare `kataan FILE.wasm`; a `.wat` file is assembled first) — the
+  exit code is `proc_exit`'s, a trap prints the message and exits 134,
+  non-preview1 imports are a link error; WASI runs without a fuel budget and
+  with a 100,000-frame call depth. **`node:wasi`:** `new WASI({version:
+  'preview1', args, env, preopens, returnOnExit})`, `wasiImport`,
+  `getImportObject()`, `start(instance)` (returns the exit code; a second
+  start is `ERR_WASI_ALREADY_STARTED`), `initialize(instance)`, Node's
+  argument errors; each import runs against the started instance's
+  `WebAssembly.Memory` buffer (live during the import call), and guest
+  output goes through the host's stdio, interleaved with `console.log`.
+  **Conformance:** the official WASI test suite
+  (WebAssembly/wasi-testsuite, `prod/testsuite-base` `de056c60`,
+  Apache-2.0) is vendored in `testdata/wasi/testsuite/` — its prebuilt
+  preview1 binaries (AssemblyScript, C over wasi-libc, Rust `std`; DWARF
+  sections stripped, 107 → 6 MB) with their JSON specs — and **71 / 72 pass**
+  both through the store (`kataan::wasi::run_module`) and through
+  `node:wasi` + the WebAssembly JS API (assemblyscript 12/12, c 14/14, rust
+  45/46). The one failure (ledger `tests/wasi-testsuite-status.txt`) is
+  `symlink_filestat`: setting a link's own timestamps needs
+  `utimensat(AT_SYMLINK_NOFOLLOW)`, which `std` lacks (reported `ENOTSUP`
+  rather than adding `unsafe`). The fs tests gate on Linux; on macOS and
+  Windows the fixture-free tests gate and the rest run and report.
+  `tests/wasi_capability.rs` checks the confinement with WAT programs
+  (escapes through `..`, absolute paths, subdirectory descriptors, absolute
+  and relative symlinks, link chains, renames and creates through escaping
+  links).
 - **Robustness:** `tests/wasm_fuzz.rs` mutates every module of the vendored
   suite (~4,000, valid and invalid) with a seeded PRNG — bit flips, interesting
   bytes, LEB128 blow-ups, insertions, deletions, truncations, splices — and
@@ -669,7 +722,18 @@ Remaining:
   real baseline/optimizing WASM tier on the shared GC + heap.
 - **Fuzzing:** a coverage-guided `cargo-fuzz` target on top of the
   deterministic mutation test.
-- **WASI** (`wasi_snapshot_preview1` core) for running real `.wasm` CLIs.
+- **WASI edges:** no sockets (preview1's `sock_accept` on a preopened
+  listener — no runtime hands one in here either); `poll_oneoff` treats
+  stdin and other descriptors as always ready (std has no portable
+  readiness poll); a symlink's own timestamps cannot be set (above);
+  `wasi_unstable` (preview0) modules and the component-model preview2/3
+  are not supported; `node:wasi` ignores `stdin`/`stdout`/`stderr` fd
+  options other than 0/1/2 and a `WASI` object's state lives until it is
+  collected (it is native state on a JS object); path resolution checks
+  each component then uses the host path, so a *host* process racing to
+  swap a checked directory for a symlink is not defended against (guests
+  cannot do this to each other); Windows device names (`NUL`, `CON`) are
+  not filtered; on Windows `dev`/`ino` are reported as 0.
 
 Exit: the upstream spec suite passes for MVP + reference-types + bulk-memory +
 multi-value + sign-ext + sat-conversion (**met**, plus SIMD, tail-call, exception handling,
