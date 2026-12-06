@@ -26,7 +26,15 @@ pub(crate) fn run_prelude(interp: &mut Interp, what: &str, src: &str) -> NanBox 
         Err(e) => panic!("kataan {what} prelude must parse: {e}"),
     };
     let leaked: &'static crate::ast::Program = Box::leak(Box::new(program));
-    match interp.run(leaked) {
+    // (A script name set for the run to come is kept for it.)
+    let pending = interp.script_origin.take();
+    interp.set_script_origin(
+        &alloc::format!("node:internal/{what}"),
+        crate::nbvm::srcpos::OriginKind::Internal,
+    );
+    let r = interp.run(leaked);
+    interp.script_origin = pending;
+    match r {
         Ok(v) => v,
         Err(e) => panic!("kataan {what} prelude must evaluate: {e:?}"),
     }

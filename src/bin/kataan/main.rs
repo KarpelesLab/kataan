@@ -268,6 +268,7 @@ fn run_script(source: &str, origin: &str) -> ExitCode {
     } else {
         let key = script_key(origin);
         kataan::host::node::set_argv(&mut interp, &["kataan", &key]);
+        interp.set_script_name(&key);
         interp.set_script_import_base(Some(key));
     }
     let rt = |interp: &kataan::nbexec::Interp, e| {

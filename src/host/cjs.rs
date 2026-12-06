@@ -460,7 +460,12 @@ pub(super) fn run_source(interp: &mut Interp, source: &str) -> Result<NanBox, Ex
         .map_err(|_| ExecError::Unsupported("a host-generated script failed to parse"))?;
     let program: &'static crate::ast::Program =
         alloc::boxed::Box::leak(alloc::boxed::Box::new(program));
-    interp.run(program)
+    // (A script name set for the run to come is kept for it.)
+    let pending = interp.script_origin.take();
+    interp.set_script_origin("node:internal", crate::nbvm::srcpos::OriginKind::Internal);
+    let r = interp.run(program);
+    interp.script_origin = pending;
+    r
 }
 
 /// A JavaScript string literal for `s`.

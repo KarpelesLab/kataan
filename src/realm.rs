@@ -203,6 +203,9 @@ pub struct FrameRec {
     pub site: usize,
     /// The activation's `this` (a trace names a method's receiver type).
     pub this: NanBox,
+    /// The function value called, when the call site knew it (`undefined`
+    /// otherwise): a trace names a method by its closure's `name`.
+    pub callee: NanBox,
 }
 
 impl FrameRec {
@@ -1283,7 +1286,13 @@ impl Realm {
     /// record, and the new one starts with none. Returns what
     /// [`Self::pop_frame`] restores.
     #[inline(always)]
-    pub fn push_frame(&mut self, func: u32, flags: u32, this: NanBox) -> (usize, usize) {
+    pub fn push_frame(
+        &mut self,
+        func: u32,
+        flags: u32,
+        this: NanBox,
+        callee: NanBox,
+    ) -> (usize, usize) {
         let site = self.vm_site;
         let mark = self.vm_frames.len();
         if let Some(l) = self.vm_frames.last_mut() {
@@ -1294,6 +1303,7 @@ impl Realm {
             flags,
             site: 0,
             this,
+            callee,
         });
         self.vm_site = 0;
         (mark, site)

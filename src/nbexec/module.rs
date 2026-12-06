@@ -2745,6 +2745,12 @@ impl Interp {
 
     /// A fresh VM referrer index whose dynamic imports resolve against `key`
     /// (see [`Ctx::compile_function_with_referrer`](super::Ctx)).
+    /// The key a VM referrer index (see
+    /// [`register_import_referrer`](Self::register_import_referrer)) names.
+    pub(crate) fn vm_referrer_key(&self, index: u32) -> Option<&str> {
+        self.modules.vm_keys.get(index as usize).map(String::as_str)
+    }
+
     pub(crate) fn register_import_referrer(&mut self, key: &str) -> u32 {
         let index = self.modules.vm_keys.len() as u32;
         self.modules.vm_keys.push(key.to_string());
@@ -2839,8 +2845,19 @@ impl Interp {
                 continue;
             };
             r.vm_tried = true;
+            let first = table.len();
             match crate::nbvm::compile_module_into(r.program, index, r.has_tla, &mut table) {
-                Ok(protos) => r.vm = Some((index, protos)),
+                Ok(protos) => {
+                    r.vm = Some((index, protos));
+                    let origin = Some(alloc::rc::Rc::new(crate::nbvm::srcpos::ScriptOrigin {
+                        name: module_url_of(&key),
+                        line_offset: 0,
+                        kind: crate::nbvm::srcpos::OriginKind::Module,
+                    }));
+                    for p in &mut table[first..] {
+                        p.origin.clone_from(&origin);
+                    }
+                }
                 Err(e) => {
                     if self.modules.vm_note.is_none() {
                         self.modules.vm_note = Some(alloc::format!("module compile: {e:?}"));
@@ -3601,4 +3618,18 @@ fn class_computed_key_has_await(c: &crate::ast::Class) -> bool {
             crate::ast::ClassMember::Field(f) => decs(&f.decorators) || key_has_await(&f.key),
             crate::ast::ClassMember::StaticBlock { .. } => false,
         })
+}
+
+/// The location a module's stack frames show for its key: a `file://` URL
+/// for a file path (as V8 shows an ES module), the key itself otherwise.
+fn module_url_of(key: &str) -> String {
+    let b = key.as_bytes();
+    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    if key.starts_with('/') {
+        alloc::format!("file://{key}")
+    } else if drive {
+        alloc::format!("file:///{}", key.replace('\\', "/"))
+    } else {
+        String::from(key)
+    }
 }

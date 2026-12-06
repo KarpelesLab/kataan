@@ -4155,6 +4155,14 @@ fn resume_async_general(
         // parked in its cell for it (see below).
         #[cfg(all(feature = "jit", jit_native))]
         let mut handoff = None;
+        // A resumed async function's frame (V8 shows it as an ordinary
+        // one: only the callers awaiting it would be `at async f`).
+        let frame = ctx.realm.push_frame(
+            u32::try_from(id).unwrap_or(u32::MAX),
+            0,
+            NanBox::undefined(),
+            NanBox::undefined(),
+        );
         let r = loop {
             #[cfg(all(feature = "jit", jit_native))]
             let (mut hot, mut resumes) = (false, 0);
@@ -4236,6 +4244,7 @@ fn resume_async_general(
                 other => other,
             };
         };
+        ctx.realm.pop_frame(frame);
         if let Ok(mut t) = proto.tier.0.try_borrow_mut() {
             t.ic = ic;
             t.ic_body = body;
@@ -4972,6 +4981,12 @@ fn run_suspended(
         }
         _ => Vec::new(),
     };
+    let frame = ctx.realm.push_frame(
+        u32::try_from(id).unwrap_or(u32::MAX),
+        0,
+        NanBox::undefined(),
+        NanBox::undefined(),
+    );
     #[cfg(all(feature = "jit", jit_native))]
     let mut handlers = handlers;
     #[cfg(all(feature = "jit", jit_native))]
@@ -4986,6 +5001,7 @@ fn run_suspended(
         Some(r) => r,
         None => run_frame_at_ic(ctx, funcs, &proto.ops, regs, pc, handlers, inject, &mut ic),
     };
+    ctx.realm.pop_frame(frame);
     if let Ok(mut t) = proto.tier.0.try_borrow_mut() {
         t.ic = ic;
         t.ic_body = body;
@@ -6662,6 +6678,7 @@ fn call_with(
             0
         },
         this_val,
+        ctx.pending_callee.unwrap_or(NanBox::undefined()),
     );
     let result = call_with_inner(ctx, funcs, id, args, captures, this_val);
     ctx.realm.pop_frame(frame);
@@ -6718,11 +6735,12 @@ fn note_tail_legacy(
 
 /// A proper tail call's callee `id` took over the running activation: its
 /// stack-trace record names it now.
-fn note_tail_frame(ctx: &mut Ctx, id: usize, this: NanBox) {
+fn note_tail_frame(ctx: &mut Ctx, id: usize, this: NanBox, callee: Option<NanBox>) {
     if let Some(f) = ctx.realm.vm_frames.last_mut() {
         f.func = u32::try_from(id).unwrap_or(u32::MAX);
         f.flags = 0;
         f.this = this;
+        f.callee = callee.unwrap_or(NanBox::undefined());
     }
     ctx.realm.vm_site = 0;
 }
@@ -6948,7 +6966,7 @@ fn call_with_inner(
                     captures = alloc::borrow::Cow::Owned(tcaps);
                     this_val = this;
                     callee = ctx.pending_callee.take();
-                    note_tail_frame(ctx, id, this_val);
+                    note_tail_frame(ctx, id, this_val, callee);
                     note_tail_legacy(ctx, funcs, id, &args, callee);
                     new_target = None;
                     continue;
@@ -7062,7 +7080,7 @@ fn call_with_inner(
                 captures = alloc::borrow::Cow::Owned(tcaps);
                 this_val = this;
                 callee = ctx.pending_callee.take();
-                note_tail_frame(ctx, id, this_val);
+                note_tail_frame(ctx, id, this_val, callee);
                 note_tail_legacy(ctx, funcs, id, &args, callee);
                 new_target = None;
             }
@@ -10081,7 +10099,7 @@ fn vm_safepoint(ctx: &mut Ctx, funcs: &[FnProto], program: &[Op], regs: &[NanBox
         .chain(ctx.top_frame_roots.iter())
         .chain(ctx.realm.vm_callee_stack.iter())
         .chain(ctx.realm.vm_args_buf.iter())
-        .chain(ctx.realm.vm_frames.iter().map(|f| &f.this))
+        .chain(ctx.realm.vm_frames.iter().flat_map(|f| [&f.this, &f.callee]))
     {
         push(&mut roots, *r);
     }
@@ -11072,6 +11090,7 @@ fn run_frame_at_ic(
                 name,
                 flags,
             } => {
+                note_site!();
                 let r = |i: usize| regs[rs[i] as usize];
                 let strict = *flags & 1 != 0;
                 let argv: Vec<NanBox> = if *kind == EK_EVAL {
@@ -16807,7 +16826,9 @@ fn expr_pos(e: &Expr) -> Option<u32> {
                 span,
                 ..
             } => member(object, property, *span),
-            other => other.span().end,
+            // The call's `(`, past what closes the callee (a parenthesized
+            // callee's `)`, a computed key's `]`): see [`srcpos::SEEK_PAREN`].
+            other => other.span().end | srcpos::SEEK_PAREN,
         }),
         Expr::Member {
             object,

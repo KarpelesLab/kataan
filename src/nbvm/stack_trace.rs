@@ -54,8 +54,8 @@ impl FnDebug {
 
 /// Values per captured frame in the raw array: the function id (`-1` for an
 /// eval body), the pc (`-1` unknown; an eval body's line), the flags, the
-/// receiver, and an eval body's column.
-const SLOTS: usize = 5;
+/// receiver, an eval body's column, and the callee.
+const SLOTS: usize = 6;
 
 /// The default `Error.stackTraceLimit`.
 pub const DEFAULT_LIMIT: usize = 10;
@@ -113,6 +113,7 @@ pub fn capture(
                 NanBox::number(f64::from(f.flags)),
                 f.this,
                 NanBox::number(f64::from(col)),
+                f.callee,
             ]);
         } else {
             vals.extend_from_slice(&[
@@ -121,6 +122,7 @@ pub fn capture(
                 NanBox::number(f64::from(f.flags)),
                 f.this,
                 NanBox::number(0.0),
+                f.callee,
             ]);
         }
     }
@@ -209,7 +211,12 @@ impl FrameInfo {
         let fname = self.function_name.as_deref().filter(|n| !n.is_empty());
         let mut name = if self.is_construct {
             alloc::format!("new {}", fname.unwrap_or("<anonymous>"))
-        } else if let (Some(t), false) = (&self.type_name, self.is_toplevel) {
+        } else if let (Some(t), false, false) = (
+            &self.type_name,
+            self.is_toplevel,
+            // (An accessor's frame is `at get x`, without the receiver.)
+            fname.is_some_and(|n| n.starts_with("get ") || n.starts_with("set ")),
+        ) {
             alloc::format!("{t}.{}", fname.unwrap_or("<anonymous>"))
         } else {
             String::from(fname.unwrap_or(""))
@@ -237,11 +244,12 @@ fn type_name(realm: &Realm, this: NanBox) -> Option<String> {
     let name_of = |f: Handle| -> Option<String> {
         realm
             .get_property(f, "name")
-            .filter(|v| v.as_handle().is_some())
+            .filter(|v| realm.type_of_value(*v) == "string")
             .map(|v| realm.to_display_string(v))
             .filter(|s| !s.is_empty())
     };
-    if realm.is_callable_cell(h) {
+    let is_fn = |f: Handle| realm.is_callable_cell(f) || realm.is_vm_function(f);
+    if is_fn(h) {
         return name_of(h).or_else(|| Some(String::from("Function")));
     }
     let mut cur = Some(h);
@@ -249,7 +257,7 @@ fn type_name(realm: &Realm, this: NanBox) -> Option<String> {
     while let Some(o) = cur {
         if let Some(c) = realm.get_property(o, "constructor") {
             if let Some(ch) = c.as_handle().map(Handle::from_raw)
-                && realm.is_callable_cell(ch)
+                && is_fn(ch)
             {
                 return name_of(ch).or_else(|| Some(String::from("Object")));
             }
@@ -305,9 +313,16 @@ pub fn frames_of(realm: &Realm, raw: Handle, global: Option<Handle>) -> Vec<Fram
         }
         let id = func as u32;
         info.func = Some(id);
-        info.function_name = realm
-            .vm_fn_name(id)
-            .and_then(|h| realm.string_value(h))
+        // The closure's own `name` (a method's, set when it was defined),
+        // else the function's compiled name.
+        let callee = c[5];
+        info.function_name = callee
+            .as_handle()
+            .map(Handle::from_raw)
+            .and_then(|f| realm.get_property(f, "name"))
+            .filter(|v| realm.type_of_value(*v) == "string")
+            .map(|v| realm.to_display_string(v))
+            .or_else(|| realm.vm_fn_name(id).and_then(|h| realm.string_value(h)))
             .filter(|s| !s.is_empty());
         let debug = realm.vm_fn_pos.get(id as usize);
         let origin = debug.and_then(|d| d.origin.as_deref());
@@ -321,6 +336,15 @@ pub fn frames_of(realm: &Realm, raw: Handle, global: Option<Handle>) -> Vec<Fram
             }
             if matches!(o.kind, OriginKind::Eval) {
                 info.is_eval = true;
+            }
+            // The CommonJS wrapper is `Object.<anonymous>`, as Node's; V8
+            // names a `Function(…)` body's frame `eval`.
+            if info.function_name.as_deref() == Some("anonymous") {
+                match o.kind {
+                    OriginKind::CommonJs => info.function_name = None,
+                    OriginKind::Function => info.function_name = Some(String::from("eval")),
+                    _ => {}
+                }
             }
         }
         if !info.is_toplevel && !info.is_construct {

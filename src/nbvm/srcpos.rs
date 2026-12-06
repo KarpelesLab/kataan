@@ -18,6 +18,24 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// A compile-time mark offset with this bit set names the first `(` at or
+/// after the offset (a call whose callee is neither a name nor a named
+/// member reports its argument list's `(`, which the AST does not record).
+pub(crate) const SEEK_PAREN: u32 = 1 << 31;
+
+/// The offset a `SEEK_PAREN` mark names in `source` (the mark's own offset
+/// when no `(` follows within a short distance).
+fn seek_paren(source: &[u8], off: u32) -> u32 {
+    let start = (off & !SEEK_PAREN) as usize;
+    source
+        .get(start..)
+        .unwrap_or(&[])
+        .iter()
+        .take(256)
+        .position(|&b| b == b'(')
+        .map_or(start, |i| start + i) as u32
+}
+
 /// What kind of code a function belongs to: how a stack trace names its
 /// frames' locations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -248,6 +266,13 @@ fn decode_bytes(bytes: &[u8]) -> Option<Vec<(u32, u32, u32)>> {
 /// line terminator (`\r\n` counting once), columns are 1-based UTF-16 code
 /// unit counts.
 pub(crate) fn resolve(protos: &mut [super::FnProto], source: &str) {
+    for p in protos.iter_mut() {
+        if let Positions::Offsets(marks) = &mut p.positions {
+            for m in marks.iter_mut().filter(|m| m.1 & SEEK_PAREN != 0) {
+                m.1 = seek_paren(source.as_bytes(), m.1);
+            }
+        }
+    }
     let mut offsets: Vec<u32> = protos
         .iter()
         .filter_map(|p| match &p.positions {

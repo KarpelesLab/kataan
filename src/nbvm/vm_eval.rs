@@ -278,7 +278,18 @@ fn run_eval_frame(
         };
     }
     ctx.realm.vm_total_depth += 1;
+    ctx.realm
+        .vm_eval_pos
+        .push(super::stack_trace::FnDebug::of(proto));
+    let frame = ctx.realm.push_frame(
+        u32::MAX,
+        crate::realm::FrameRec::EVAL,
+        NanBox::undefined(),
+        NanBox::undefined(),
+    );
     let r = run_frame(ctx, table, &proto.ops, &mut regs);
+    ctx.realm.pop_frame(frame);
+    ctx.realm.vm_eval_pos.pop();
     ctx.realm.vm_total_depth -= 1;
     match r? {
         FrameExit::Return(v) => Ok(v.unwrap_or(NanBox::undefined())),

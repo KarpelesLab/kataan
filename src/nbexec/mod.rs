@@ -6285,12 +6285,35 @@ impl Interp {
         let mut tail = crate::nbvm::ProtoVec::after(old.len());
         let main = crate::nbvm::compile_program_tail(program, true, &mut tail)
             .map_err(|e| self.compile_error(&e, "the bytecode compiler refused this program"))?;
-        let table = old.extended(tail.into_tail());
+        let mut tail = tail.into_tail();
+        let origin = self.script_origin.take();
+        if origin.is_some() {
+            for p in &mut tail {
+                p.origin.clone_from(&origin);
+            }
+        }
+        let table = old.extended(tail);
         // Installed for good, not just for this run: closures the script leaves
         // behind (in globals, timers, promise reactions) stay callable after it.
         self.install_vm_table(table.clone());
         self.prepare_script_for_vm(program)?;
         crate::nbvm::run_program_hosted(self, &table, main as usize, &[]).map_err(vm_to_exec)
+    }
+
+    /// Names the script the next [`run`](Self::run) compiles (a path): the
+    /// location its stack frames show (`at f (path:line:col)`).
+    pub fn set_script_name(&mut self, name: &str) {
+        self.set_script_origin(name, crate::nbvm::srcpos::OriginKind::Script);
+    }
+
+    /// [`set_script_name`](Self::set_script_name) with the origin's kind (a
+    /// host's own prelude is [`OriginKind::Internal`](crate::nbvm::srcpos::OriginKind::Internal)).
+    pub fn set_script_origin(&mut self, name: &str, kind: crate::nbvm::srcpos::OriginKind) {
+        self.script_origin = Some(alloc::rc::Rc::new(crate::nbvm::srcpos::ScriptOrigin {
+            name: String::from(name),
+            line_offset: 0,
+            kind,
+        }));
     }
 
     /// Installs `table` (the newest table extended with new code) as this

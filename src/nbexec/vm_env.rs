@@ -584,6 +584,32 @@ impl Interp {
                         }
                     }
                 }
+                // The stack-trace origin: a CommonJS module body (a
+                // `Function` body compiled under its file as referrer, two
+                // wrapper lines before its own first line), `Function` code
+                // or eval code.
+                #[allow(unused_mut)]
+                let mut origin = crate::nbvm::srcpos::ScriptOrigin {
+                    name: String::new(),
+                    line_offset: 0,
+                    kind: if flags & crate::nbvm::EVAL_DYN_FN != 0 {
+                        crate::nbvm::srcpos::OriginKind::Function
+                    } else {
+                        crate::nbvm::srcpos::OriginKind::Eval
+                    },
+                };
+                #[cfg(all(feature = "module", feature = "std"))]
+                if let Some(name) = referrer.and_then(|r| self.vm_referrer_key(r))
+                    && flags & crate::nbvm::EVAL_DYN_FN != 0
+                {
+                    origin.name = String::from(name);
+                    origin.line_offset = 2;
+                    origin.kind = crate::nbvm::srcpos::OriginKind::CommonJs;
+                }
+                let origin = Some(alloc::rc::Rc::new(origin));
+                for p in tail.iter_mut().chain(core::iter::once(&mut proto)) {
+                    p.origin.clone_from(&origin);
+                }
                 if !tail.is_empty() {
                     // One growth chain with scripts and dynamic imports.
                     self.install_vm_table(table.extended(tail));
