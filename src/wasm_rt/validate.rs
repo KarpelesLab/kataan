@@ -181,9 +181,12 @@ pub(crate) fn validate_module(m: &mut Module, bodies: &[RawBody]) -> Result<(), 
         feats |= FEATURE_BULK;
     }
     if m.globals.iter().any(|g| g.ty == ValType::V128)
-        || m.types
-            .iter()
-            .any(|t| t.params.iter().chain(&t.results).any(|v| *v == ValType::V128))
+        || m.types.iter().any(|t| {
+            t.params
+                .iter()
+                .chain(&t.results)
+                .any(|v| *v == ValType::V128)
+        })
     {
         feats |= FEATURE_SIMD;
     }

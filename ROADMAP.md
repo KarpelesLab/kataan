@@ -468,18 +468,20 @@ on, deopt round-trips proven, no GC-safety holes under fuzz.
 
 ### 2.2 A conformant WASM engine + the full upstream suite
 
-**Status (2026-12-06): the official spec suite is wired in and fully passes.**
+**Status (2026-12-06): the official spec suite — SIMD included — is wired in
+and fully passes; the JS API boundary is live.**
 `tests/wasm_spec_suite.rs` runs the WebAssembly spec repository's core suite at
-tag `wg-2.0` (vendored unmodified, Apache-2.0, in `testdata/wasm-spec/core/`)
-plus the tail-call and extended-const proposal tests
-(`testdata/wasm-spec/proposals/`). Every command — each module, `register`,
-action and assertion, with trap messages checked — is a gated test against the
-ledger `tests/wasm-spec-status.txt`, which is **empty: 28,427 / 28,427 commands
-pass** (90 core files + 5 proposal files). It runs in about a second in debug,
-so it is part of the normal `cargo test`. Per proposal (a command counts under
-every feature its module uses, `mvp` when it uses none): mvp 17,408 · bulk
-memory 8,420 · reference types 2,731 · sign-ext 760 · multi-value 713 ·
-sat-conversion 595 · tail-call 84 · extended-const 79 — all passing.
+tag `wg-2.0` (vendored unmodified, Apache-2.0, in `testdata/wasm-spec/core/`,
+now with its `simd/` directory) plus the tail-call and extended-const proposal
+tests (`testdata/wasm-spec/proposals/`). Every command — each module,
+`register`, action and assertion, with trap messages checked — is a gated test
+against the ledger `tests/wasm-spec-status.txt`, which is **empty: 54,415 /
+54,415 commands pass** (148 core files incl. 58 SIMD + 5 proposal files). It
+runs in about two seconds in debug, so it is part of the normal `cargo test`.
+Per proposal (a command counts under every feature its module uses, `mvp`
+when it uses none): mvp 18,041 · SIMD 25,355 · bulk memory 8,837 · reference
+types 2,731 · sign-ext 760 · multi-value 713 · sat-conversion 595 · tail-call
+84 · extended-const 79 — all passing.
 
 What it took (the engine was rebuilt; `src/wasm_rt/`):
 
@@ -488,45 +490,86 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
   eight element-segment forms.
 - **Validator:** the full 2.0 type checker (MVP, sign-ext, sat-conversion,
   multi-value, bulk memory, reference types incl. `C.refs` for `ref.func` and
-  the constant-expression rules), lowering each body to a compact op array with
-  resolved branch targets.
+  the constant-expression rules, fixed-width SIMD incl. lane-index and
+  alignment rules), lowering each body to a compact op array with resolved
+  branch targets.
 - **Store + interpreter:** a spec-shaped store shared by any number of instances
   (import subtyping, spec instantiation order, partial-init side effects), a
   non-recursive interpreter (wasm recursion is bounded by the configured depth,
-  never the native stack), correctly rounded `no_std` float helpers.
+  never the native stack), correctly rounded `no_std` float helpers. The
+  interpreter is **re-entrant**: a host call suspends the activation (kept as
+  indices) and hands the host the whole store (`Store::invoke_reentrant`,
+  `StoreHost`), so a host function may call back into any instance.
+- **SIMD (`v128`):** all 236 instructions in pure `no_std` Rust
+  (`wasm_rt/simd.rs`); float lanes reuse the scalar float semantics. A `v128`
+  occupies two 64-bit interpreter slots, so scalar code keeps its narrow stack
+  (the validator tracks slot heights for branches and local offsets).
 - **Post-2.0 proposals done:** tail calls (`return_call`,
   `return_call_indirect`) and extended-const.
 - **Harness:** `src/wasm_spec/` has a complete WAT text encoder (all fields and
   abbreviations, identifiers, type uses, folded/flat code, exact float
-  literals) and a `.wast` runner (`register`, `spectest`, every `assert_*`).
-- **JS ↔ WASM boundary:** each `WebAssembly.Instance` now owns one persistent
-  store (instantiated once; start function and data segments run once, imports
-  live). `Memory.buffer` is a **live view**: the `ArrayBuffer` owns the bytes
-  while wasm is idle, they are swapped (zero-copy) into the store for a call and
-  handed back around every import call. JS `Memory.grow` and wasm `memory.grow`
-  **detach** the old buffer and its views, per the JS API. `WebAssembly.Memory`
-  imports work (shared between instances and JS). `i64` crosses as BigInt,
-  multi-value results come back as arrays.
+  literals, SIMD shapes/lanes/shuffles) and a `.wast` runner (`register`,
+  `spectest`, every `assert_*`, lane-wise NaN patterns).
+- **JS ↔ WASM boundary** (`src/nbexec/wasm.rs`, tests `tests/wasm_js_api.rs`):
+  the interpreter owns **one store for every instance** (the spec's model).
+  Exported functions, tables, globals and memories are store addresses with one
+  JS object per address, so they are **live**: `WebAssembly.Global.value` and
+  `WebAssembly.Table` `get`/`set`/`grow`/`length` read and write the store, and
+  wasm's `global.set`/`table.set`/`table.grow` are visible to JS at once.
+  Imported `Global`/`Table`/`Memory` objects are linked by address (shared with
+  JS and other instances, limits and types checked → `LinkError`); an imported
+  Exported Function links wasm-to-wasm directly. Arbitrary JS values cross as
+  `externref` with identity: a token into a GC-rooted side table (rooted via
+  the interpreter's root set; tokens the store no longer holds in any table,
+  global or element segment are reclaimed while wasm is idle — tested with a
+  collection-forcing churn). `funcref` ↔ Exported Function (or `null`; other
+  values are a `TypeError`). **Re-entrant calls** work: while an import's JS
+  runs the store is back in the interpreter, so it may call the same instance
+  again (tested to depth 10 with memory/table growth inside the nested call),
+  instantiate modules or throw through wasm; unbounded JS↔wasm recursion ends in
+  a catchable error. `Memory.buffer` stays a live view (bytes swapped into the
+  store for a call and back around each import; grows detach). `i64` ↔ BigInt
+  (`ToBigInt64`), multi-value results ↔ arrays, `v128` never crosses
+  (`TypeError`, per the JS API). The collector no longer bails out once a wasm
+  object exists: the WebAssembly world is fully enumerated as roots.
+- **Streaming:** `WebAssembly.compileStreaming` / `instantiateStreaming` accept
+  a `Response` or a promise of one. There is no `fetch`/`Response` in the
+  engine yet (`src/host/web.rs` has none), so a Response is recognized by
+  shape — the members the JS API's algorithm reads: `status`/`ok` (must be
+  ok), `bodyUsed`, `headers.get("Content-Type")` (must be `application/wasm`,
+  when `headers` is present) and `arrayBuffer()`; anything else rejects with a
+  `TypeError`, bad bytes with a `CompileError`. A future `fetch` plugs in as is.
+- **Robustness:** `tests/wasm_fuzz.rs` mutates every module of the vendored
+  suite (~4,000, valid and invalid) with a seeded PRNG — bit flips, interesting
+  bytes, LEB128 blow-ups, insertions, deletions, truncations, splices — and
+  decodes, validates, instantiates and runs (under fuel) each mutant; none may
+  panic. It runs ~12,000 inputs in under a second per `cargo test`
+  (`KATAAN_WASM_FUZZ_ROUNDS`/`KATAAN_WASM_FUZZ_SEED` scale and vary it; checked
+  with several seeds at 100 rounds, ~400,000 inputs each).
 
 Remaining:
 
-- **JS ↔ WASM boundary:** exported `Global`s and `Table`s are still snapshots (not
-  live); imported tables are fresh, not the passed `WebAssembly.Table`; the
-  `externref`/`funcref` bridge for arbitrary JS values; a call back into the
-  *same* instance from one of its own imports is a `RuntimeError`;
-  `compileStreaming`/`instantiateStreaming`.
-- **Post-MVP proposals (prioritized):** SIMD (`v128`; the suite's `simd/` tests
-  are not vendored yet), threads + `Atomics` on shared memory, multi-memory,
-  then GC types and exception handling.
+- **Post-MVP proposals (prioritized):** threads + `Atomics` on shared memory,
+  multi-memory, relaxed SIMD, then GC types and exception handling.
+- **JS API polish:** `Module`/`Instance`/`Table`/`Global`/`Memory` as real
+  classes with prototypes (`instanceof` currently uses marker slots), frozen
+  null-prototype `exports`, Exported Function `name`/`length`, a decoded-module
+  cache per `WebAssembly.Module` (instantiation re-decodes), `Memory`-typed
+  `WebAssembly.Table`/`Global` descriptor edge cases (`index`, `address`).
+- **Store lifetime:** the shared store grows with every instantiation and is
+  never compacted (instances are not collected; JS-visible memories are swapped
+  in per call, cost linear in their number).
 - **Compiling tier:** lower validated WASM through the shared backend (2.1) for a
   real baseline/optimizing WASM tier on the shared GC + heap.
-- **Fuzzing:** decoder + validator fuzz targets.
+- **Fuzzing:** a coverage-guided `cargo-fuzz` target on top of the
+  deterministic mutation test.
 - **WASI** (`wasi_snapshot_preview1` core) for running real `.wasm` CLIs.
 
 Exit: the upstream spec suite passes for MVP + reference-types + bulk-memory +
-multi-value + sign-ext + sat-conversion (**met**, plus tail-call and
-extended-const); JS↔WASM round-trips real modules; validator rejects malformed
-modules under fuzz.
+multi-value + sign-ext + sat-conversion (**met**, plus SIMD, tail-call and
+extended-const); JS↔WASM round-trips real modules (**met** for live
+tables/globals/memories, externref and re-entrancy); validator rejects
+malformed modules under fuzz (**met** — deterministic mutation, no panics).
 
 ### 2.3 The mmap-able zero-copy D′ layout, fully complete
 

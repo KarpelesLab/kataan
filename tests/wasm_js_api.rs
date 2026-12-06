@@ -442,6 +442,37 @@ fn externref_released_by_wasm_is_collectable() {
 }
 
 // ---------------------------------------------------------------------------
+// SIMD at the boundary
+// ---------------------------------------------------------------------------
+
+#[test]
+fn simd_runs_inside_wasm_but_v128_never_crosses_to_js() {
+    // A dot product over i32x4 lanes is fine (only i32 crosses); a v128
+    // parameter/result or global is a TypeError from JS, per the JS API.
+    let m = r#"(module
+        (memory (export "mem") 1)
+        (global $g (export "g") v128 (v128.const i32x4 1 2 3 4))
+        (func (export "sum4") (param i32) (result i32)
+          (local $v v128)
+          (local.set $v (v128.load (local.get 0)))
+          (local.set $v (i32x4.add (local.get $v) (global.get $g)))
+          (i32.add
+            (i32.add (i32x4.extract_lane 0 (local.get $v)) (i32x4.extract_lane 1 (local.get $v)))
+            (i32.add (i32x4.extract_lane 2 (local.get $v)) (i32x4.extract_lane 3 (local.get $v)))))
+        (func (export "vid") (param v128) (result v128) (local.get 0)))"#;
+    let src = format!(
+        "const e = {}.exports;
+         new Int32Array(e.mem.buffer).set([10, 20, 30, 40]);
+         const r = [e.sum4(0)];
+         try {{ e.vid(0); r.push('no'); }} catch (x) {{ r.push(x instanceof TypeError); }}
+         try {{ e.g.value; r.push('no'); }} catch (x) {{ r.push(x instanceof TypeError); }}
+         r.join(',')",
+        inst(0, "{}")
+    );
+    assert_eq!(run(&[m], &src), "110,true,true");
+}
+
+// ---------------------------------------------------------------------------
 // Streaming
 // ---------------------------------------------------------------------------
 

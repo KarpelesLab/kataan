@@ -719,6 +719,36 @@ pub fn run_script(src: &str, limits: &crate::limits::WasmLimits) -> Result<Vec<O
     Ok(cmds.iter().map(|c| r.command(c)).collect())
 }
 
+/// The binary of every module a `.wast` script defines or asserts about
+/// (`module`, and the module operand of `assert_invalid`, `assert_trap`, …)
+/// that the text encoder accepts — valid or not. A corpus for robustness
+/// testing of the decoder and validator.
+///
+/// # Errors
+/// Only if the script itself cannot be parsed into S-expressions.
+pub fn script_modules(src: &str) -> Result<Vec<Vec<u8>>, String> {
+    let cmds = sexpr::parse(src)?;
+    let r = Runner::new(crate::limits::WasmLimits::default())?;
+    let mut out = Vec::new();
+    for c in &cmds {
+        let Some(l) = c.list() else { continue };
+        let target = match c.head() {
+            Some("module") => Some(l),
+            Some(_) => l
+                .get(1)
+                .filter(|x| x.head() == Some("module"))
+                .and_then(Sx::list),
+            None => None,
+        };
+        if let Some(t) = target
+            && let Ok(m) = r.compile_raw(t)
+        {
+            out.push(m.bytes);
+        }
+    }
+    Ok(out)
+}
+
 /// Runs a `.wast` script and fails on its first failing command.
 ///
 /// # Errors
