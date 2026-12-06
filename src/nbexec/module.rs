@@ -77,6 +77,31 @@ pub trait ModuleHost {
     fn load_bytes(&self, key: &str) -> Result<Vec<u8>, String> {
         self.load(key).map(String::into_bytes)
     }
+
+    /// Host-defined `import.meta` extensions for module `key`: a host that
+    /// returns `Some((filename, dirname))` (Node / Bun / Deno style) gets
+    /// `import.meta.filename`, `import.meta.dirname` and an
+    /// `import.meta.resolve` backed by [`Self::resolve_url`]. The default
+    /// adds nothing beyond `url`.
+    fn import_meta_paths(&self, key: &str) -> Option<(String, String)> {
+        let _ = key;
+        None
+    }
+
+    /// `import.meta.resolve(specifier)` from module `referrer`: the resolved
+    /// module's URL. The default resolves through [`Self::resolve`] and turns
+    /// a path key into a `file:` URL.
+    ///
+    /// # Errors
+    /// Returns a human-readable message if the specifier cannot be resolved.
+    fn resolve_url(&self, specifier: &str, referrer: &str) -> Result<String, String> {
+        let key = self.resolve(specifier, Some(referrer))?;
+        Ok(if key.contains(':') && !key.starts_with('/') {
+            key
+        } else {
+            file_url_of_path(&key)
+        })
+    }
 }
 
 /// A [`ModuleHost`] that resolves `import` specifiers as paths relative to the
@@ -142,7 +167,7 @@ impl ModuleHost for FileModuleHost {
 /// The `file:` URL of the absolute path `path` (`import.meta.url`): the
 /// bytes of the URL path percent-encode set (controls, space, `"#<>?` and
 /// backtick, braces, non-ASCII), plus `%` itself, are written as `%XX`.
-fn file_url_of_path(path: &str) -> String {
+pub(crate) fn file_url_of_path(path: &str) -> String {
     let mut url = String::from("file://");
     for &b in path.as_bytes() {
         if b <= b' ' || b >= 0x7f || b"\"#%<>?`{}".contains(&b) {
@@ -2061,6 +2086,28 @@ impl Interp {
         // (OrdinaryObjectCreate(null) per §16.2.1.6.3), so it inherits no
         // `toString`/`valueOf`; `ToString(import.meta)` therefore throws.
         let obj = self.realm.new_object_with_proto(None);
+        let host = self.module_host();
+        if let Some((filename, dirname)) = host.import_meta_paths(key) {
+            let d = self.new_str(&dirname);
+            self.realm.set_property(obj, "dirname", d);
+            let f = self.new_str(&filename);
+            self.realm.set_property(obj, "filename", f);
+            let referrer = key.to_string();
+            let resolve = self.register_fn("resolve", 1, move |cx, _this, args| {
+                let spec = args.first().copied().unwrap_or(NanBox::undefined());
+                let spec = cx.to_string(spec)?;
+                match host.resolve_url(&spec, &referrer) {
+                    Ok(url) => Ok(cx.string(&url)),
+                    Err(m) => {
+                        let e = cx.error(&m);
+                        let code = cx.string("ERR_MODULE_NOT_FOUND");
+                        cx.set(e, "code", code);
+                        Err(e)
+                    }
+                }
+            });
+            self.realm.set_property(obj, "resolve", resolve);
+        }
         let url = if key.starts_with("file://") || key.contains("://") {
             key.to_string()
         } else {
@@ -2599,6 +2646,15 @@ impl Interp {
             // fall back to the module whose body is on the call stack.
             .or_else(|| self.active_module_key.clone())
             .or_else(|| self.script_import_base.clone())
+    }
+
+    /// A fresh VM referrer index whose dynamic imports resolve against `key`
+    /// (see [`Ctx::compile_function_with_referrer`](super::Ctx)).
+    pub(crate) fn register_import_referrer(&mut self, key: &str) -> u32 {
+        let index = self.modules.vm_keys.len() as u32;
+        self.modules.vm_keys.push(key.to_string());
+        self.modules.vm_envs.push(None);
+        index
     }
 
     /// Sets the base referrer for dynamic `import()` from script code (the

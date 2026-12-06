@@ -533,11 +533,20 @@ impl Interp {
         // Before any VM run (a host calling `eval` on a fresh interpreter)
         // the table is empty.
         let table = self.vm_newest_table().unwrap_or_default();
-        let key = (
+        #[allow(unused_mut)]
+        let mut key = (
             core::ptr::from_ref(program) as usize,
             u16::from(flags) | (u16::from(strict) << 8),
             privates.join("\n"),
         );
+        // Code compiled under an import referrer is stamped with it, so it is
+        // cached per referrer.
+        #[cfg(all(feature = "module", feature = "std"))]
+        let referrer = self.dyn_import_referrer;
+        #[cfg(all(feature = "module", feature = "std"))]
+        if let Some(r) = referrer {
+            key.2.push_str(&alloc::format!("\u{0}referrer {r}"));
+        }
         let proto = match self.vm_eval_cache.get(&key) {
             Some(p) => alloc::rc::Rc::clone(p),
             None => {
@@ -559,7 +568,22 @@ impl Interp {
                     }
                     Ok(p) => p,
                 };
-                let tail = tail.into_tail();
+                #[allow(unused_mut)]
+                let mut tail = tail.into_tail();
+                #[allow(unused_mut)]
+                let mut proto = proto;
+                #[cfg(all(feature = "module", feature = "std"))]
+                if let Some(r) = referrer {
+                    for p in tail.iter_mut().chain(core::iter::once(&mut proto)) {
+                        for op in &mut p.ops {
+                            if let crate::nbvm::Op::DynImport { module, .. } = op
+                                && *module == crate::nbvm::SCRIPT_REFERRER
+                            {
+                                *module = r;
+                            }
+                        }
+                    }
+                }
                 if !tail.is_empty() {
                     // One growth chain with scripts and dynamic imports.
                     self.install_vm_table(table.extended(tail));

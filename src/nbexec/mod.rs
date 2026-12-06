@@ -508,6 +508,11 @@ pub struct Interp {
     /// for an ordinary script run.
     #[cfg(all(feature = "module", feature = "std"))]
     script_import_base: Option<String>,
+    /// While [`Ctx::compile_function_with_referrer`] compiles, the VM referrer
+    /// index its dynamic `import()` calls are stamped with (so a CommonJS
+    /// module's `import("./x")` resolves against that module's file).
+    #[cfg(all(feature = "module", feature = "std"))]
+    dyn_import_referrer: Option<u32>,
     /// Live-binding backing for **module namespace exotic objects**: a namespace
     /// object's heap-handle (raw) maps each exported name to the
     /// `(scope, local name)` slot it reflects. A property read of one of these
@@ -981,6 +986,41 @@ impl<'c> Ctx<'c> {
             Some(h) => self.interp.realm.delete_property(h, key),
             None => true,
         }
+    }
+
+    /// Appends `text` verbatim (no newline) to the captured program output,
+    /// the stream `console.log` writes to (`process.stdout.write`).
+    pub fn write_output(&mut self, text: &str) {
+        self.interp.output.push_str(text);
+    }
+
+    /// `Function(...params, body)` — a sloppy global-scope function built
+    /// from source, exactly as the `Function` constructor would — except that
+    /// a dynamic `import()` inside it resolves against `referrer` (a file
+    /// path key of the module host) instead of the script import base. A
+    /// CommonJS loader compiles each module's wrapper with it.
+    ///
+    /// # Errors
+    /// The `SyntaxError` the `Function` constructor would throw.
+    #[cfg(all(feature = "module", feature = "std"))]
+    pub fn compile_function_with_referrer(
+        &mut self,
+        params: &[&str],
+        body: &str,
+        referrer: &str,
+    ) -> Result<NanBox, NanBox> {
+        let mut args = Vec::with_capacity(params.len() + 1);
+        for p in params {
+            args.push(self.interp.new_str(p));
+        }
+        args.push(self.interp.new_str(body));
+        let index = self.interp.register_import_referrer(referrer);
+        let saved = self.interp.dyn_import_referrer.replace(index);
+        let r =
+            self.interp
+                .build_function_constructor(&args, NanBox::undefined(), NanBox::undefined());
+        self.interp.dyn_import_referrer = saved;
+        r.map_err(|e| self.interp.exec_error_value(e))
     }
 
     /// The own string-keyed property names of `obj`, in ordinary ownKeys order
@@ -3215,6 +3255,8 @@ impl Interp {
             import_meta: None,
             #[cfg(all(feature = "module", feature = "std"))]
             script_import_base: None,
+            #[cfg(all(feature = "module", feature = "std"))]
+            dyn_import_referrer: None,
             #[cfg(all(feature = "module", feature = "std"))]
             module_namespaces: alloc::collections::BTreeMap::new(),
             #[cfg(all(feature = "module", feature = "std"))]

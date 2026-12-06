@@ -1833,3 +1833,10 @@ fn install_require(interp: &mut Interp) {
         }
     });
 }
+
+/// `path.resolve(base, rel)` — `rel` joined onto the absolute `base` and
+/// normalised.
+#[must_use]
+pub fn path_resolve_from(base: &str, rel: &str) -> String {
+    path_resolve(&[base.to_string(), rel.to_string()])
+}

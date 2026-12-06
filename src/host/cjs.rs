@@ -47,10 +47,10 @@ use std::path::{Path, PathBuf};
 pub const PRELUDE: &str = r#"(function (h) {
 "use strict";
 var g = globalThis;
-var F = g.Function, apply = g.Reflect.apply, jsonParse = g.JSON.parse;
+var apply = g.Reflect.apply, jsonParse = g.JSON.parse;
 var defProp = g.Object.defineProperty, create = g.Object.create, keys = g.Object.keys;
 var TypeErr = g.TypeError, Err = g.Error;
-var hResolve = h.resolve, hFormat = h.format, hRead = h.read, hAdd = h.addBuiltin, hCwd = h.cwd;
+var hResolve = h.resolve, hFormat = h.format, hRead = h.read, hAdd = h.addBuiltin, hCwd = h.cwd, hCompile = h.compile;
 var cache = create(null);
 var builtins = create(null);
 var mainModule;
@@ -128,9 +128,7 @@ function loadKey(key, parent, isMain) {
     } else {
       var src = stripBOM(hRead(key));
       if (src.charCodeAt(0) === 35 && src.charCodeAt(1) === 33) src = "//" + src.slice(2);
-      var fn;
-      try { fn = F("exports", "require", "module", "__filename", "__dirname", src); }
-      catch (e) { if (e && typeof e === "object") e.message = key + ": " + e.message; throw e; }
+      var fn = hCompile(src, key);
       apply(fn, m.exports, [m.exports, makeRequire(m), m, m.filename, m.path]);
     }
     ok = true;
@@ -302,7 +300,13 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
             .map_or_else(|_| ".".to_string(), |p| p.to_string_lossy().into_owned());
         Ok(cx.string(&d))
     });
+    let compile = interp.register_fn("compile", 2, |cx, _t, args| {
+        let src = str_arg(cx, args, 0)?;
+        let file = str_arg(cx, args, 1)?;
+        compile_wrapper(cx, &src, &file)
+    });
     for (name, f) in [
+        ("compile", compile),
         ("resolve", resolve),
         ("format", format),
         ("read", read),
@@ -319,6 +323,50 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
     let host = NodeModuleHost { resolver };
     interp.set_module_host(Rc::new(host.clone()));
     host
+}
+
+/// The CommonJS wrapper's parameters.
+const WRAPPER_PARAMS: [&str; 5] = ["exports", "require", "module", "__filename", "__dirname"];
+
+/// The 1-based line and column of byte `offset` in `src`.
+fn line_col(src: &str, offset: usize) -> (usize, usize) {
+    let offset = offset.min(src.len());
+    let before = &src.as_bytes()[..offset];
+    let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+    let start = before
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let col = String::from_utf8_lossy(&before[start..]).chars().count() + 1;
+    (line, col)
+}
+
+/// Compiles a CommonJS module body into its wrapper function. A syntax error
+/// is reported at `file:line:col` of the module's own text (not of the
+/// wrapper); the function's dynamic `import()` resolves against `file`.
+fn compile_wrapper(cx: &mut Ctx<'_>, src: &str, file: &str) -> Result<NanBox, NanBox> {
+    let mut text = String::with_capacity(src.len() + 80);
+    text.push_str("(function (");
+    text.push_str(&WRAPPER_PARAMS.join(", "));
+    text.push_str(") {");
+    let prefix = text.len();
+    text.push_str(src);
+    text.push_str("\n})");
+    if let Err(e) = crate::parser::Parser::parse_program(&text) {
+        let (msg, at) = match &e {
+            crate::error::Error::Syntax { message, span } => (
+                message.to_string(),
+                (span.start as usize).saturating_sub(prefix),
+            ),
+            other => (other.to_string(), 0),
+        };
+        let (line, col) = line_col(src, at);
+        let g = cx.global();
+        let ctor = cx.get(g, "SyntaxError")?;
+        let m = cx.string(&alloc::format!("{file}:{line}:{col}: {msg}"));
+        return Err(cx.construct(ctor, &[m]).unwrap_or(m));
+    }
+    cx.compile_function_with_referrer(&WRAPPER_PARAMS, src, file)
 }
 
 /// Parses and runs `source` as a script on `interp` (its AST is leaked: the
@@ -477,6 +525,38 @@ impl ModuleHost for NodeModuleHost {
 
     fn load(&self, key: &str) -> Result<String, String> {
         self.load_typed(key, None)
+    }
+
+    fn import_meta_paths(&self, key: &str) -> Option<(String, String)> {
+        let p = Path::new(key);
+        if !p.is_absolute() {
+            return None;
+        }
+        let dir = p.parent().unwrap_or(p).to_string_lossy().into_owned();
+        Some((key.to_string(), dir))
+    }
+
+    fn resolve_url(&self, specifier: &str, referrer: &str) -> Result<String, String> {
+        let file_url = |p: &str| crate::nbexec::module::file_url_of_path(p);
+        match self.resolve(specifier, Some(referrer)) {
+            Ok(k) if k.starts_with("node:") => Ok(k),
+            Ok(k) => Ok(file_url(&k)),
+            // Like Node, a relative or absolute path that names no file still
+            // resolves to its URL (only package lookups fail).
+            Err(e) => {
+                let rel = specifier.starts_with("./")
+                    || specifier.starts_with("../")
+                    || specifier == "."
+                    || specifier == "..";
+                if !(rel || specifier.starts_with('/')) {
+                    return Err(e);
+                }
+                let base = Path::new(referrer)
+                    .parent()
+                    .map_or_else(|| "/".to_string(), |d| d.to_string_lossy().into_owned());
+                Ok(file_url(&super::node::path_resolve_from(&base, specifier)))
+            }
+        }
     }
 
     fn load_typed(&self, key: &str, type_attr: Option<&str>) -> Result<String, String> {
