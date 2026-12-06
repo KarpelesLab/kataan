@@ -38,7 +38,7 @@ required-features = ["cli"]
 # `crypto` is in the default set so `Math.random` is seeded from real OS entropy
 # (purecrypto's CSPRNG); the no_std core drops it and falls back to a best-effort
 # entropy mix (cycle counter + clock + ASLR), never a fixed seed.
-default = ["std", "regex", "intl", "intl-tz-names", "module", "host", "cli", "crypto", "fetch", "compression", "jit", "pool-alloc"]
+default = ["std", "regex", "intl", "intl-tz-names", "module", "host", "cli", "crypto", "fetch", "compression", "jit", "pool-alloc", "wasi"]
 std = ["alloc"]
 alloc = []
 
@@ -76,6 +76,10 @@ jit = ["std"]
 # A pure-Rust size-class pooling allocator (`kataan::pool_alloc`), installed
 # as the global allocator by the `kataan` CLI and the Test262 runner.
 pool-alloc = ["std"]
+# WASI `wasi_snapshot_preview1` over std (`kataan::wasi`, ROADMAP.md §2.2):
+# runs real `.wasm` command-line programs (`kataan wasm FILE.wasm`) and backs
+# `node:wasi`. `purecrypto` supplies `random_get`.
+wasi = ["std", "dep:purecrypto"]
 # C ABI: builds the `ffi` module (the only place broad `unsafe` is allowed).
 # Build a C library with `cargo rustc --features ffi --crate-type cdylib`
 # (or staticlib).

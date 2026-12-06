@@ -230,6 +230,12 @@ pub mod bignum;
 #[doc(hidden)]
 pub mod nbexec;
 
+/// WASI `wasi_snapshot_preview1` for the `wasm_rt` engine: runs `.wasm`
+/// command-line programs with capability-confined filesystem access. Needs
+/// the `wasi` feature (`std`).
+#[cfg(feature = "wasi")]
+pub mod wasi;
+
 /// Host runtime — Node/Bun/Deno-parity globals (ROADMAP §4). Needs `std`.
 #[cfg(feature = "host")]
 pub mod host;

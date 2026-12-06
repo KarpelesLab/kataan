@@ -11,12 +11,14 @@
 //! kataan run   [-e] SOURCE|FILE   # evaluate (alias: eval)
 //! kataan repl                     # interactive REPL
 //! kataan strip FILE.ts            # print TypeScript with its types erased
+//! kataan wasm  FILE.wasm [ARGS..] # run a WASI command module
 //! kataan test [PATHS..]           # built-in test runner (node:test)
 //! kataan --version
 //! ```
 
 mod test_cmd;
 mod ts;
+mod wasm_cmd;
 
 use kataan::lexer::{Lexer, TokenKind};
 use kataan::parser::Parser;
@@ -105,6 +107,9 @@ fn run_main() -> ExitCode {
             }
         },
         ["eval" | "run", "-e", source] => run_script(source, "<argv>"),
+        // A WASI command module (`wasm_cmd.rs`).
+        ["wasm", rest @ ..] => wasm_cmd::run(rest),
+        ["run", rest @ ..] if wasm_cmd::is_wasm_invocation(rest) => wasm_cmd::run(rest),
         // `run` accepts either JS source or a compiled `.ktbc` artifact (detected
         // by its `KTBC` magic).
         ["eval" | "run", path, rest @ ..] => run_file(path, rest),
@@ -141,6 +146,9 @@ fn run_main() -> ExitCode {
         // `kataan file.js args…`, as `node file.js args…` (what
         // `child_process.fork` runs).
         [path, rest @ ..] if is_script_path(path) => run_file(path, rest),
+        [path, ..] if path.ends_with(".wasm") && std::path::Path::new(path).is_file() => {
+            wasm_cmd::run(&args)
+        }
         _ => {
             eprintln!("kataan: unrecognized arguments: {}", args.join(" "));
             eprintln!("try `kataan --help`");
@@ -630,6 +638,8 @@ fn print_usage() {
          kataan eval <FILE>        alias for `run`\n    \
          kataan eval -e <SOURCE>   alias for `run -e`\n    \
          kataan repl               start an interactive REPL\n    \
+         kataan wasm [--dir H[::G]] [--env K=V] <FILE.wasm> [ARGS..]  run a WASI program
+    \
          kataan strip <FILE.ts>    print a TypeScript file with its types stripped\n    \
          kataan test [PATHS..]     run test files (node:test); see `kataan test --help`\n    \
          kataan compile <FILE> -o <OUT.ktbc>  compile JS to a bytecode artifact\n    \
