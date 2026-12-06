@@ -82,6 +82,9 @@ pub(crate) struct WasmState {
     extern_sweep_at: usize,
     /// Nesting depth of wasm calls in flight (0 = wasm idle).
     depth: u32,
+    /// Nesting depth of JS API operations that may hold freshly made
+    /// `externref` tokens not yet stored (no sweep may run meanwhile).
+    marshaling: u32,
 }
 
 impl WasmState {
@@ -97,6 +100,7 @@ impl WasmState {
             extern_free: Vec::new(),
             extern_sweep_at: 1024,
             depth: 0,
+            marshaling: 0,
         }
     }
 
@@ -122,7 +126,7 @@ impl WasmState {
 
     /// Whether a wasm call is in flight (so the store is not idle).
     pub(crate) fn busy(&self) -> bool {
-        self.depth != 0
+        self.depth != 0 || self.marshaling != 0
     }
 }
 
@@ -195,7 +199,7 @@ impl Interp {
     /// wasm is idle: a running activation may hold tokens on its stack.
     pub(crate) fn wasm_sweep_externs(&mut self) {
         let w = &mut *self.wasm;
-        if w.depth != 0 || w.externs.is_empty() {
+        if w.depth != 0 || w.marshaling != 0 || w.externs.is_empty() {
             return;
         }
         let mut live = alloc::vec![false; w.externs.len()];
@@ -224,9 +228,23 @@ impl Interp {
     /// last sweep (called at the outermost entry, before new tokens are made).
     fn wasm_maybe_sweep(&mut self) {
         let w = &*self.wasm;
-        if w.depth == 0 && w.externs.len() - w.extern_free.len() >= w.extern_sweep_at {
+        if w.depth == 0
+            && w.marshaling == 0
+            && w.externs.len() - w.extern_free.len() >= w.extern_sweep_at
+        {
             self.wasm_sweep_externs();
         }
+    }
+
+    /// Runs a JS API operation that marshals values into the store: first an
+    /// opportunistic `externref` sweep, then `f` with sweeps held off (the
+    /// tokens it makes live only on the Rust stack until they are stored).
+    fn wasm_marshal<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.wasm_maybe_sweep();
+        self.wasm.marshaling += 1;
+        let r = f(self);
+        self.wasm.marshaling -= 1;
+        r
     }
 
     // ----- value marshaling -------------------------------------------------
@@ -454,6 +472,14 @@ impl Interp {
         data: Handle,
         args: &[NanBox],
     ) -> Result<NanBox, ExecError> {
+        self.wasm_marshal(|me| me.call_wasm_export_inner(data, args))
+    }
+
+    fn call_wasm_export_inner(
+        &mut self,
+        data: Handle,
+        args: &[NanBox],
+    ) -> Result<NanBox, ExecError> {
         let addr = self
             .realm
             .get_property(data, WASM_FUNC_ADDR)
@@ -469,7 +495,6 @@ impl Interp {
         if has_v128(&ty) {
             return Err(self.wasm_type_error(V128_JS));
         }
-        self.wasm_maybe_sweep();
         // Missing arguments are `undefined`, extra ones are ignored. All JS
         // coercion happens before wasm starts.
         let mut val_args = Vec::with_capacity(ty.params.len());
@@ -693,6 +718,10 @@ impl Interp {
 
     /// `Global.prototype.value` setter.
     pub(crate) fn wasm_global_set(&mut self, g: Handle, v: NanBox) -> Result<NanBox, ExecError> {
+        self.wasm_marshal(|me| me.wasm_global_set_inner(g, v))
+    }
+
+    fn wasm_global_set_inner(&mut self, g: Handle, v: NanBox) -> Result<NanBox, ExecError> {
         let addr = self
             .wasm_obj_addr(g, WASM_GLOBAL_ADDR)
             .ok_or_else(|| self.wasm_type_error("not a WebAssembly.Global"))?;
@@ -712,6 +741,10 @@ impl Interp {
 
     /// `new WebAssembly.Global({ value, mutable }, v)`.
     pub(crate) fn wasm_construct_global(&mut self, args: &[NanBox]) -> Result<NanBox, ExecError> {
+        self.wasm_marshal(|me| me.wasm_construct_global_inner(args))
+    }
+
+    fn wasm_construct_global_inner(&mut self, args: &[NanBox]) -> Result<NanBox, ExecError> {
         let dh = args
             .first()
             .and_then(|v| v.as_handle())
@@ -792,6 +825,15 @@ impl Interp {
         table: Handle,
         args: &[NanBox],
     ) -> Result<NanBox, ExecError> {
+        self.wasm_marshal(|me| me.wasm_table_native_inner(id, table, args))
+    }
+
+    fn wasm_table_native_inner(
+        &mut self,
+        id: u16,
+        table: Handle,
+        args: &[NanBox],
+    ) -> Result<NanBox, ExecError> {
         let Some((addr, (elem, len, _))) = self
             .wasm_obj_addr(table, WASM_TABLE_ADDR)
             .and_then(|a| Some((a, self.wasm.store.table_info(a)?)))
@@ -815,7 +857,6 @@ impl Interp {
                 if i >= len {
                     return Err(self.wasm_range_error("WebAssembly.Table.set: index out of bounds"));
                 }
-                self.wasm_maybe_sweep();
                 let v = self.wasm_arg_or_default(args, 1, elem)?;
                 self.wasm
                     .store
@@ -825,7 +866,6 @@ impl Interp {
             }
             _ => {
                 let delta = self.wasm_index_arg(arg0, "delta")?;
-                self.wasm_maybe_sweep();
                 let init = self.wasm_arg_or_default(args, 1, elem)?;
                 self.wasm_sync_limits();
                 match self.wasm.store.grow_table(addr, delta, init) {
@@ -840,6 +880,10 @@ impl Interp {
 
     /// `new WebAssembly.Table({ element, initial, maximum? }, value?)`.
     pub(crate) fn wasm_construct_table(&mut self, args: &[NanBox]) -> Result<NanBox, ExecError> {
+        self.wasm_marshal(|me| me.wasm_construct_table_inner(args))
+    }
+
+    fn wasm_construct_table_inner(&mut self, args: &[NanBox]) -> Result<NanBox, ExecError> {
         let dh = args
             .first()
             .and_then(|v| v.as_handle())
@@ -1021,6 +1065,14 @@ impl Interp {
         bytes_arr: NanBox,
         imports_obj: NanBox,
     ) -> Result<NanBox, ExecError> {
+        self.wasm_marshal(|me| me.build_wasm_instance_inner(bytes_arr, imports_obj))
+    }
+
+    fn build_wasm_instance_inner(
+        &mut self,
+        bytes_arr: NanBox,
+        imports_obj: NanBox,
+    ) -> Result<NanBox, ExecError> {
         let bytes = self
             .wasm_bytes(bytes_arr)
             .ok_or_else(|| self.wasm_type_error("invalid module source"))?;
@@ -1031,7 +1083,6 @@ impl Interp {
             return Err(self.wasm_type_error("an import object is required"));
         }
         self.wasm_sync_limits();
-        self.wasm_maybe_sweep();
         let mut externs = Vec::with_capacity(module.imports().len());
         for imp in module.imports() {
             externs.push(self.wasm_resolve_import(&module, imp, imports_obj)?);
