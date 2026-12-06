@@ -41,6 +41,10 @@ pub(super) const WASM_GLOBAL_ADDR: &str = "\u{0}gaddr";
 pub(super) const WASM_TABLE_ADDR: &str = "\u{0}taddr";
 /// Hidden slot on a `WebAssembly.Memory`: its store address.
 const WASM_MEM_ADDR: &str = "\u{0}maddr";
+/// Hidden slots on a streaming reaction's data: instantiate (vs compile), and
+/// the import object.
+const WASM_STREAM_MODE: &str = "\u{0}wsmode";
+const WASM_STREAM_IMPORTS: &str = "\u{0}wsimports";
 
 /// The interpreter's WebAssembly world.
 pub(crate) struct WasmState {
@@ -748,7 +752,11 @@ impl Interp {
     fn wasm_index_arg(&mut self, v: NanBox, what: &str) -> Result<u32, ExecError> {
         let n = self.coerce_to_number(v)?;
         let n = self.realm.to_number(n);
-        let n = if n.is_nan() || (n > -1.0 && n < 0.0) { 0.0 } else { n };
+        let n = if n.is_nan() || (n > -1.0 && n < 0.0) {
+            0.0
+        } else {
+            n
+        };
         if !(0.0..=f64::from(u32::MAX)).contains(&n) {
             return Err(self.wasm_type_error(&alloc::format!("WebAssembly.Table: invalid {what}")));
         }
@@ -1038,6 +1046,124 @@ impl Interp {
         self.realm
             .set_hidden_property(instance, WASM_INSTANCE_ID, NanBox::number(f64::from(inst)));
         Ok(NanBox::handle(instance.to_raw()))
+    }
+
+    // ----- streaming --------------------------------------------------------
+
+    /// `WebAssembly.compileStreaming(source)` / `instantiateStreaming(source,
+    /// importObject)`: `source` is a `Response` or a promise of one. The
+    /// engine has no `fetch`, so a `Response` is recognized by its shape (the
+    /// members the JS API's streaming algorithm reads): `status`/`ok`,
+    /// `bodyUsed`, `headers.get("Content-Type")` (which must be
+    /// `application/wasm`) and `arrayBuffer()`. Returns the result promise:
+    /// a `Module`, or `{ module, instance }`.
+    pub(crate) fn wasm_streaming(
+        &mut self,
+        instantiate: bool,
+        source: NanBox,
+        imports: NanBox,
+    ) -> NanBox {
+        let data = self.realm.new_object();
+        self.realm
+            .set_hidden_property(data, WASM_STREAM_MODE, NanBox::boolean(instantiate));
+        self.realm
+            .set_hidden_property(data, WASM_STREAM_IMPORTS, imports);
+        let p0 = self.promise_resolve(source);
+        let on_response = self.realm.new_bound_native(N_WASM_STREAM_RESPONSE, data);
+        let p = self.register_then(
+            p0,
+            NanBox::handle(on_response.to_raw()),
+            NanBox::undefined(),
+            false,
+        );
+        NanBox::handle(p.to_raw())
+    }
+
+    /// The reactions of the streaming chain: `N_WASM_STREAM_RESPONSE` checks
+    /// the `Response` and reads its body; `N_WASM_STREAM_BYTES` compiles (and
+    /// instantiates) the bytes. A throw rejects the result promise.
+    pub(crate) fn wasm_stream_step(
+        &mut self,
+        id: u16,
+        data: Handle,
+        args: &[NanBox],
+    ) -> Result<NanBox, ExecError> {
+        let v = args.first().copied().unwrap_or(NanBox::undefined());
+        if id == N_WASM_STREAM_RESPONSE {
+            let resp = v
+                .as_handle()
+                .map(Handle::from_raw)
+                .filter(|h| !self.realm.is_promise(*h))
+                .ok_or_else(|| {
+                    self.wasm_type_error("WebAssembly streaming: source is not a Response")
+                })?;
+            let status = self.read_member(resp, "status")?;
+            let ok = self.read_member(resp, "ok")?;
+            let bad_status = match status.as_number() {
+                Some(s) => !(200.0..=299.0).contains(&s),
+                None => ok.as_boolean() == Some(false),
+            };
+            if bad_status {
+                return Err(self.wasm_type_error("WebAssembly streaming: HTTP status is not ok"));
+            }
+            let used = self.read_member(resp, "bodyUsed")?;
+            if self.realm.truthy(used) {
+                return Err(self.wasm_type_error("WebAssembly streaming: body already used"));
+            }
+            let headers = self.read_member(resp, "headers")?;
+            if let Some(hh) = headers.as_handle().map(Handle::from_raw) {
+                let get = self.read_member(hh, "get")?;
+                if self.is_callable_value(get) {
+                    let name = self.new_str("Content-Type");
+                    let ct = self.call_with_this(get, headers, &[name])?;
+                    let ct = if ct.is_null() || ct.is_undefined() {
+                        String::new()
+                    } else {
+                        self.coerce_to_string(ct)?
+                    };
+                    if !ct
+                        .trim_matches(|c| c == ' ' || c == '\t')
+                        .eq_ignore_ascii_case("application/wasm")
+                    {
+                        return Err(self.wasm_type_error(
+                            "WebAssembly streaming: Content-Type must be application/wasm",
+                        ));
+                    }
+                }
+            }
+            let read = self.read_member(resp, "arrayBuffer")?;
+            if !self.is_callable_value(read) {
+                return Err(self.wasm_type_error("WebAssembly streaming: source is not a Response"));
+            }
+            let body = self.call_with_this(read, v, &[])?;
+            let q = self.promise_resolve(body);
+            let on_bytes = self.realm.new_bound_native(N_WASM_STREAM_BYTES, data);
+            let p = self.register_then(
+                q,
+                NanBox::handle(on_bytes.to_raw()),
+                NanBox::undefined(),
+                false,
+            );
+            return Ok(NanBox::handle(p.to_raw()));
+        }
+        let instantiate = self
+            .realm
+            .get_property(data, WASM_STREAM_MODE)
+            .and_then(NanBox::as_boolean)
+            .unwrap_or(false);
+        if !instantiate {
+            return self.make_wasm_module(v);
+        }
+        let imports = self
+            .realm
+            .get_property(data, WASM_STREAM_IMPORTS)
+            .unwrap_or(NanBox::undefined());
+        let module = self.make_wasm_module(v)?;
+        let instance = self.build_wasm_instance(v, imports)?;
+        let result = self.realm.new_object();
+        self.realm.set_property(result, "module", module);
+        self.realm.set_property(result, "instance", instance);
+        Ok(NanBox::handle(result.to_raw()))
     }
 
     /// Extracts a byte vector from a JS `BufferSource`-ish value for the WASM

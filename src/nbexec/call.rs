@@ -1363,6 +1363,9 @@ impl Interp {
             if id == N_WASM_CALL {
                 return self.call_wasm_export(target, args);
             }
+            if id == N_WASM_STREAM_RESPONSE || id == N_WASM_STREAM_BYTES {
+                return self.wasm_stream_step(id, target, args);
+            }
             // `WebAssembly.Global` `.value` getter / setter (bound to the global).
             if id == N_WASM_GLOBAL_GET {
                 return self.wasm_global_get(target);

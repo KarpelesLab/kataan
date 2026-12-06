@@ -4294,6 +4294,11 @@ impl Interp {
             }
             // `WebAssembly.compile(bytes)` → `Promise<Module>` (rejected, not thrown,
             // on a bad module).
+            // `WebAssembly.compileStreaming(source)` / `instantiateStreaming(source,
+            // importObject)` — `source` is a `Response` (or a promise of one).
+            N_WASM_COMPILE_STREAMING | N_WASM_INSTANTIATE_STREAMING => {
+                self.wasm_streaming(id == N_WASM_INSTANTIATE_STREAMING, arg(0), arg(1))
+            }
             N_WASM_COMPILE => {
                 let p = self.fresh_promise();
                 match self.make_wasm_module(arg(0)) {

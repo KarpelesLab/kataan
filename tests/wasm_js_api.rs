@@ -440,3 +440,90 @@ fn externref_released_by_wasm_is_collectable() {
         "kept {kept} objects, released {released}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Streaming
+// ---------------------------------------------------------------------------
+
+/// Runs `src` (whose promise reactions record into the global `out`), drains
+/// the job queue, and returns `String(out)`.
+fn run_async(mods: &[&str], src: &str) -> String {
+    let mut prelude = String::from("var out = 'pending';\n");
+    for (i, m) in mods.iter().enumerate() {
+        let bin = kataan::wasm_spec::wat_to_binary(m).expect("WAT");
+        prelude.push_str(&format!("const M{i} = {};\n", bytes_js(&bin)));
+    }
+    let program = Parser::parse_program(&format!("{prelude}{src}")).expect("parse");
+    let mut interp = Interp::new();
+    interp
+        .run(&program)
+        .unwrap_or_else(|e| panic!("run: {e:?}"));
+    let read = Parser::parse_program("String(out)").expect("parse");
+    let v = interp.run(&read).unwrap_or_else(|e| panic!("read: {e:?}"));
+    interp.display(v)
+}
+
+/// A `Response`-shaped object over `body` (the engine has no `fetch`).
+const RESPONSE: &str = "function response(body, init = {}) {
+    let used = false;
+    return {
+      status: init.status ?? 200,
+      ok: (init.status ?? 200) < 300,
+      get bodyUsed() { return used; },
+      headers: { get: (n) => n.toLowerCase() === 'content-type'
+                   ? (init.type === undefined ? 'application/wasm' : init.type) : null },
+      arrayBuffer() { used = true; return Promise.resolve(body.buffer); },
+    };
+  }
+";
+
+#[test]
+fn instantiate_streaming_from_a_response_promise() {
+    let m = r#"(module
+        (import "env" "k" (global i32))
+        (func (export "f") (result i32) (i32.add (global.get 0) (i32.const 1))))"#;
+    let src = format!(
+        "{RESPONSE}
+         WebAssembly.instantiateStreaming(Promise.resolve(response(M0)), {{ env: {{ k: 41 }} }})
+           .then(({{ module, instance }}) => {{
+             out = [module instanceof WebAssembly.Module, instance instanceof WebAssembly.Instance,
+                    instance.exports.f()].join(',');
+           }}, (e) => {{ out = 'rejected: ' + e; }});"
+    );
+    assert_eq!(run_async(&[m], &src), "true,true,42");
+}
+
+#[test]
+fn compile_streaming_from_a_response() {
+    let m = r#"(module (func (export "f") (result i32) (i32.const 7)))"#;
+    let src = format!(
+        "{RESPONSE}
+         WebAssembly.compileStreaming(response(M0))
+           .then((mod) => {{ out = new WebAssembly.Instance(mod).exports.f(); }},
+                 (e) => {{ out = 'rejected: ' + e; }});"
+    );
+    assert_eq!(run_async(&[m], &src), "7");
+}
+
+#[test]
+fn streaming_rejections() {
+    let m = r#"(module)"#;
+    let src = format!(
+        "{RESPONSE}
+         const r = [];
+         const tag = (p) => p.then(() => 'ok', (e) => e.constructor.name);
+         Promise.all([
+           tag(WebAssembly.compileStreaming(response(M0, {{ type: 'text/html' }}))),
+           tag(WebAssembly.compileStreaming(response(M0, {{ status: 404 }}))),
+           tag(WebAssembly.compileStreaming(response(M0, {{ type: null }}))),
+           tag(WebAssembly.compileStreaming(42)),
+           tag(WebAssembly.compileStreaming(Promise.reject(new RangeError('net')))),
+           tag(WebAssembly.compileStreaming(response(new Uint8Array([0, 97, 115, 109, 2, 0, 0, 0])))),
+           tag(WebAssembly.compileStreaming(response(M0, {{ type: ' Application/WASM ' }}))),
+         ]).then((v) => {{ out = v.join(','); }});"
+    );
+    assert_eq!(
+        run_async(&[m], &src),
+        "TypeError,TypeError,TypeError,TypeError,RangeError,CompileError,ok"
+    );
+}

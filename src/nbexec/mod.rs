@@ -1682,6 +1682,13 @@ const N_WASM_TABLE_LEN: u16 = 198;
 const N_WASM_TABLE_GET: u16 = 199;
 const N_WASM_TABLE_SET: u16 = 200;
 const N_WASM_TABLE_GROW: u16 = 201;
+/// `WebAssembly.compileStreaming(source)` / `instantiateStreaming(source, imports)`.
+const N_WASM_COMPILE_STREAMING: u16 = 1500;
+const N_WASM_INSTANTIATE_STREAMING: u16 = 1501;
+/// The streaming chain's reactions (bound to their state object): the
+/// `Response` arrived / its body bytes arrived.
+const N_WASM_STREAM_RESPONSE: u16 = 1502;
+const N_WASM_STREAM_BYTES: u16 = 1503;
 /// Static `WebAssembly.Module.exports(module)` / `.imports(module)` introspection.
 const N_WASM_MODULE_EXPORTS: u16 = 202;
 const N_WASM_MODULE_IMPORTS: u16 = 203;
@@ -4643,6 +4650,8 @@ impl Interp {
                 ("Module", N_WASM_MODULE),
                 ("Instance", N_WASM_INSTANCE),
                 ("compile", N_WASM_COMPILE),
+                ("compileStreaming", N_WASM_COMPILE_STREAMING),
+                ("instantiateStreaming", N_WASM_INSTANTIATE_STREAMING),
                 ("Global", N_WASM_GLOBAL),
                 ("Memory", N_WASM_MEMORY),
                 ("Table", N_WASM_TABLE),
