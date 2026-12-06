@@ -109,8 +109,10 @@ Treat this as done; build on it.
   interpreter runtime (`nbexec`: realm, built-ins, job queues, modules, realms,
   agents). Every entry point — `kataan run` / `eval`, the REPL, the C ABI, the
   web build, `Interp::run` and the Test262 runner — compiles to bytecode; a
-  compile refusal or VM fault is an error, never a re-run (§2.0). The bare VM
-  tier (no host) backs `.ktbc` artifacts and the JIT tests.
+  compile refusal or VM fault is an error, never a re-run (§2.0). `.ktbc`
+  artifacts are hosted too (`kataan compile`, §2.3); the bare VM tier (no
+  host) backs `compile --bare` artifacts, the C ABI's `kt_compile` and the JIT
+  tests.
 - **Object model in production:** NaN-boxed values, hidden classes/shapes +
   transition tree, interned atoms, rope strings, inline-cache slots, a
   generational handle table, and a moving/compacting tracing GC — all behind
@@ -183,7 +185,7 @@ lifetime (`Interp::run(&Program)`). Gate unchanged at 53,374 at every step.
 
 Left, none of it a tree-walk path:
 
-- **Bare tier:** `.ktbc` artifacts / `compile_program` + `run_program` run the
+- **Bare tier:** `compile --bare` artifacts / `compile_program` + `run_program` run the
   VM with no host, so constructs that need the interpreter are compile
   refusals or `VmError::Unsupported` faults there (see *Bare tier, kept
   deliberately* below).
@@ -306,9 +308,11 @@ only has to shrink one fallback:
   a bare `Realm` with no host interpreter. A hosted script needs its host's
   `GlobalDeclarationInstantiation` over the *AST* (`prepare_script_for_vm`),
   which an artifact does not carry, and the bare tier is the sandboxed,
-  verified path for untrusted bytecode. Making artifacts hosted means
-  serializing the script's declaration lists alongside the table — future work
-  if `.ktbc` is to run the full language.
+  verified path for untrusted bytecode. **Hosted artifacts — done
+  (2026-12):** `kataan compile` now writes a hosted script artifact
+  (`artifact::script`, `KTSC`) that serializes the declaration lists
+  (`nbexec::ScriptDecls`) alongside the table, so `.ktbc` runs the full
+  language; `compile --bare` and `kt_compile` keep the bare tier.
 
 **Retiring the tree-walker: inventory (2026-10-05)** — all of it removed, see
 *Done* at the top of this section. `KATAAN_VM_PURE`
@@ -866,6 +870,37 @@ moving GC. "Complete" means *any* live heap snapshots, reloads zero-copy, and
   keeps running, dropped tenants release it; mapped tier incl. snapshots and a
   rename under a live mapping); `tests/artifact_fuzz.rs` drives the lazy loader
   and faults every body of each mutant in.
+- **Hosted script artifacts + CLI code cache — done (2026-12).** A hosted
+  script needs its `GlobalDeclarationInstantiation` lists, which came from the
+  AST: `nbexec::ScriptDecls` captures them (`prepare_script_for_vm` now
+  instantiates from the same `DeclLists` either way), and
+  `artifact::script` (`KTSC`) writes a metadata envelope — table base, main,
+  decls, each function's `legacy` flag and source span, optionally the program
+  text — followed by the KTBC table, which loads with
+  `bytecode::deserialize_lazy_at` in place (headers verified now, bodies on
+  first call). Function ids are absolute, so the table carries `base`
+  placeholders for the runtime's own functions and `Interp::run_compiled`
+  refuses a table-length mismatch. The codec now keeps the TDZ / hole /
+  empty-completion constants (value tags 5-7; they decoded as `undefined`).
+  CLI: `kataan compile` writes KTSC (`--bare` the old KTBC, `--no-source`
+  drops the text), `kataan run x.ktbc` loads either lazily, and `kataan run
+  --cache-dir DIR x.js` / `KATAAN_CACHE_DIR` caches plain scripts in an
+  `ArtifactStore` keyed by source hash ⊕ engine build (version, executable
+  size + mtime) with a second fingerprint checked on hit; stale or corrupt
+  entries are recompiled and replaced. `KATAAN_T262_VIA_ARTIFACT=1` runs all
+  of Test262 through compile → serialize → lazy load → `run_compiled`:
+  **53,374 pass, the same 3 ledgered failures** as the source path. Measured
+  (release, x86-64, a generated 1.0 MB script of 2,700 functions + classes):
+  `kataan run` cold 109 ms, first cached run (miss + write) 139 ms, cached
+  35 ms (load 5-9 ms, the rest the top level running), from a `.ktbc` 34 ms;
+  `kataan run -e 0` is 3 ms. Tests: `tests/cli_ktbc.rs` (decorator fixtures
+  from source vs artifact vs cache, every JIT tier; bare refusal; argv, event
+  loop, Annex B, `toString`; damaged artifacts; cache hit/miss/heal),
+  `artifact::script::tests`. Gaps: modules and CommonJS entries are not
+  cached (a script given arguments runs as CommonJS and so bypasses the
+  cache); an artifact is always a Script; tagged-template site ids hash a
+  compile-time pointer, so a cached site could in principle collide with
+  another unit's in a later process (needs the same span and text too).
 - **Untrusted-load verifier — done.** `bytecode::deserialize_verified`: envelope
   (length, checksum, no trailing bytes) + every register / function / jump and
   handler target / constant, proto headers (params + captures ≤ registers, rest
@@ -949,7 +984,8 @@ field init order, computed-key evaluation order + abrupt completions,
 contexts, and `new.target` in edge positions.
 
 Decorators (class and element, `accessor`, metadata) are implemented on the
-class lowering — see §3.9.
+class lowering — see §3.9; they run from `.ktbc` artifacts and the CLI code
+cache too (hosted script artifacts, §2.3), not on the bare tier.
 
 ### 3.3 Intl services (~525)
 
@@ -1070,8 +1106,15 @@ one both adds coverage and moves its tests from skipped → ran:
   (`get`/`set`/`has`, private names too), class replacement (the binding and
   static elements see the decorated class), and decorator metadata
   (`Symbol.metadata`, inherited through `extends`). Hosted runs only (the
-  `Op::Decorator` EXT op's steps live in the host, `nbexec/decorate.rs`); the
-  bare tier refuses a decorated class. Test262 has only syntax tests + 3
+  `Op::Decorator` EXT op's steps live in the host, `nbexec/decorate.rs`) —
+  which since 2026-12 includes `.ktbc` artifacts (hosted script artifacts,
+  §2.3; tested from source vs artifact vs code cache). The bare tier
+  (`compile --bare`, `kt_compile`, the JIT tests) still refuses a decorated
+  class: it has no general class lowering at all (`scan_class` takes only
+  plain classes — no fields, statics, accessors, class expressions or
+  computed `extends`, which `class_value` provides on the hosted tier only),
+  and the steps need native closures (`addInitializer`, access objects) a
+  bare realm cannot make; with artifacts hosted, porting both buys nothing. Test262 has only syntax tests + 3
   `staging/decorators` (27, all run and pass); the runtime semantics are
   covered by `tests/decorators.rs` (every JIT tier). Gaps: the proposal is
   still a draft — where its text is self-contradictory (field initializers'
@@ -1781,6 +1824,13 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
 stdin, source-map-aware stack traces, a permissions/sandbox story, a
 **built-in test runner** and TS/JSX transpile-on-load (Bun/Deno's
 differentiators).
+
+**Compiled scripts + code cache (2026-12-06).** `kataan compile x.js -o
+x.ktbc` writes a hosted script artifact (`--bare`: the old bare-tier one) that
+`kataan run x.ktbc [ARGS]` runs with the full host, loading bodies lazily;
+`kataan run --cache-dir DIR x.js` (or `KATAAN_CACHE_DIR`) reuses a plain
+script's bytecode across runs — a 1 MB script starts in 35 ms instead of
+109 ms (§2.3 has the details, `KATAAN_CACHE_TRACE=1` reports hits).
 
 **Status (2026-12-06) — one host for every entry.** `kataan run` (and its
 `eval` / `nbrun` / `hostrun` aliases, files and `-e`) gives a plain script the

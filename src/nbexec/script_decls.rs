@@ -5,7 +5,7 @@
 //! `Interp::run_compiled` instantiates the globals from them exactly as
 //! `Interp::run` does from the parsed program.
 //!
-//! [`DeclLists`] is the one shape both paths feed the interpreter's
+//! `DeclLists` is the one shape both paths feed the interpreter's
 //! declaration instantiation: borrowed from the AST for a parsed body, or
 //! from a [`ScriptDecls`].
 
