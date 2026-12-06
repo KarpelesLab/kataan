@@ -264,3 +264,36 @@ fn code_cache_reuses_bytecode_across_runs() {
         assert_eq!(r.stdout, want, "{}", r.stderr);
     }
 }
+
+/// A cache hit names the script that runs now in its stack frames: the entry
+/// is keyed by content, so the same text under two paths shows each path.
+#[test]
+fn cached_scripts_name_their_path_in_stack_traces() {
+    let dir = scratch("stack");
+    let cache = dir.join("cache");
+    let src = "function f() {\n  return new Error('x').stack;\n}\nconsole.log(f());\n";
+    let a = dir.join("a.js");
+    let b = dir.join("b.js");
+    std::fs::write(&a, src).expect("write a");
+    std::fs::write(&b, src).expect("write b");
+    let trace = [("KATAAN_CACHE_TRACE", "1")];
+    for (file, name, hit) in [
+        (&a, "a.js", "miss"),
+        (&a, "a.js", "hit"),
+        (&b, "b.js", "hit"),
+    ] {
+        let r = kataan(&["run", "--cache-dir", s(&cache), s(file)], &trace);
+        assert!(r.ok, "{}", r.stderr);
+        assert!(
+            r.stderr.contains(&format!("code cache {hit}")),
+            "{}",
+            r.stderr
+        );
+        assert!(
+            r.stdout.contains(&format!("{name}:2:10)")),
+            "{name}: {}",
+            r.stdout
+        );
+        assert!(!r.stdout.contains("<anonymous>"), "{}", r.stdout);
+    }
+}

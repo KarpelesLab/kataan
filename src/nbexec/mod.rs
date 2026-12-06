@@ -6351,7 +6351,18 @@ impl Interp {
             return Err(self.type_error("compiled script: function table length mismatch"));
         }
         let main = script.base + script.main;
-        let table = old.extended(script.protos);
+        let mut protos = script.protos;
+        // As `run`: the named script's location goes on its functions — those
+        // the artifact carries no origin for (a code-cache entry is keyed by
+        // content, so it names whichever path runs it now).
+        if let Some(origin) = self.script_origin.take() {
+            for p in &mut protos {
+                if p.origin.is_none() {
+                    p.origin = Some(origin.clone());
+                }
+            }
+        }
+        let table = old.extended(protos);
         self.install_vm_table(table.clone());
         self.prepare_script_decls(&script.decls)?;
         crate::nbvm::run_program_hosted(self, &table, main as usize, &[]).map_err(vm_to_exec)
