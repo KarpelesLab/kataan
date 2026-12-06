@@ -448,23 +448,43 @@ These make Kataan more than a fast interpreter. They are *engine* capabilities
 > inherit no longer refills its memo on every call. `fib` is now ~88
 > instructions per activation (was ~93), `fib(35)` 100–103 ms (was 106–108).
 >
+> **Since (2026-12-06, 72c34b40):** the three call-sequence levers the
+> last measurement named. (1) A call from an inlined body whose
+> activations are all still pending is now headerless when its callee
+> allows it: the pending activations stay pending (unrecorded like the
+> callee, counted in the depth while it runs; a sloppy one only while no
+> legacy read is reachable, `JitStack::legacy`). With that, a function's
+> calls of itself are inlined into its own body (one level). (2) A
+> headerless activation counts itself in the realm's hidden count
+> lazily: its direct entry marks a byte of the `ACT_OK` slot, the first
+> `call_rax` or header push in it counts it (out of line), its epilogue
+> takes the count back — `fib`'s calls no longer read-modify-write it.
+> (3) Call sequences and inline guards share the limit proofs that hold
+> for an activation's whole life (`ACT_OK`, native stack room, the depth
+> for the most inlined levels) through another byte of that slot; later
+> calls re-check only `multi_realm`. `fib(35)` 100 → 81 ms (node 62 ms),
+> `fib(27)` 61.7M → 59.2M instructions; knobs `KATAAN_JIT_HLINL`,
+> `KATAAN_JIT_SELFINL`, `KATAAN_JIT_LAZYHID`, `KATAAN_JIT_LIMSHARE` (`=0`
+> off). The wall-clock gain is larger than the instruction count's: the
+> self-inlined body halves the native calls and drops the memory
+> read-modify-write chain through the counts.
+>
 > **Remaining:** direct `eval` / `Env` bodies keep a function interpreted
 > (`TailCallThis` is only emitted in such bodies, after an `Env` callee
-> lookup, so it gates nothing on its own); call-heavy code is ~1.6x node
-> (`fib(35)` ~101 ms vs 62 ms). Measured (callgrind, `fib(27)`): of a
-> non-leaf activation's ~150 instructions the two call sequences are ~96 —
-> callee identification (memo + prototype epoch), the limits (`ACT_OK`, one
-> realm, depth, native stack, register-stack room), the window/top
-> bookkeeping and two read-modify-write counters (`vm_total_depth` and the
-> hidden-activation count; dropping the latter alone measured −6%). Keeping
-> constants out of the register file would save only ~3% (their slow paths
-> read the file, so every stub would have to materialize them), and
-> splicing `fib` into itself is a net loss today (+8% instructions): calls
-> from an inlined body take the header path (the pending activation is
-> pushed). The levers left are structural: headerless calls from inlined
-> bodies (then self-inlining pays), a lazily counted hidden activation
-> (counted only before Rust code runs in it), or limit proofs shared by a
-> body's call sites; and the **Cranelift-style shared backend** below.
+> lookup, so it gates nothing on its own); call-heavy code is ~1.3x node
+> (`fib(35)` 81 ms vs 62 ms). In the self-inlined `fib`, an inline
+> guard after a call re-identifies its callee and re-checks room (its
+> receiver-cache memo and `ok` slot are emptied by every call), each
+> call still costs its callee identification, the stack-room check and
+> the depth/top bookkeeping, and the body's prologue now pins the arena
+> and fills receiver-cache keys it rarely needs. Objects with a fifth
+> property still spill: an `Object` is one fixed 64-byte heap cell (the
+> arena is a `Vec` of equal slots), so inline capacity cannot follow a
+> constructor's final shape without a variable-size cell or freeing a
+> header word (the prototype into the shape); measured, the spill (the
+> compiled transition's pool pop, the sweep's `ExtraPool::give`) is ~10%
+> of derived_class (`this.kind` replaced by a fourth-slot write: 366 →
+> 328 ms). And the **Cranelift-style shared backend** below.
 
 Today the JIT compiles integer/float numeric functions and bails to the
 interpreter for everything else. "Complete" means hot functions JIT regardless of
@@ -2148,7 +2168,7 @@ The main contributors, by landing order:
 - heap arena pinned in r12/r13, promoted registers in allocating loops, a 9-instruction rooted handle walk, a one-counter native call sequence;
 - substring/slice sharing the source buffer, O(1) amortized shift, indexed attribute lists, 2x cheaper realm startup.
 
-As of f8cde115 (2026-12-06), kataan is at or ahead of node on thirteen of the fourteen programs, with every output matching node's; nbody_like (1.1x) is the one left behind. (These short runs moved within noise on a loaded machine; measured alone, `fib(35)` gained 3–6% and derived_class ~9%.) (objects_alloc's 0.3x reflects scalar replacement, not allocation speed.)
+As of 72c34b40 (2026-12-06, best of 3 on a loaded machine) fib is 0.6x (10 vs 17 ms; `fib(35)` alone 100 → 81 ms) and the other rows within noise of f8cde115's. As of f8cde115 (2026-12-06), kataan is at or ahead of node on thirteen of the fourteen programs, with every output matching node's; nbody_like (1.1x) is the one left behind. (These short runs moved within noise on a loaded machine; measured alone, `fib(35)` gained 3–6% and derived_class ~9%.) (objects_alloc's 0.3x reflects scalar replacement, not allocation speed.)
 
 Startup is 3–6 ms against node's ~14 ms.
 
