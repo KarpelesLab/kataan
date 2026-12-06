@@ -890,6 +890,52 @@ exports, `.mjs`/`.cjs`), the `node:` builtin prefix, JSON/`.wasm` imports, impor
 maps. This is the gateway to running **real npm packages** — the practical bar for
 Node/Bun parity.
 
+**Status (2026-12-06): CommonJS + Node resolution + ESM↔CJS interop landed**
+(`src/host/{cjs,resolve,cjs_lexer}.rs`; fixtures in `testdata/node/`, driven
+through `kataan run` by `tests/host_cjs.rs`).
+
+- **CommonJS**: `require`, `module`, `exports`, `__filename`, `__dirname`
+  (`Function`-compiled wrapper, `this === module.exports`, top-level `return`,
+  hashbang), `require.cache` (deletable → reload), `require.resolve` /
+  `.paths`, `require.main`, `module.children`/`paths`, cycles see partial
+  exports, a throwing module is evicted, `.json` require. The loader is a JS
+  prelude over leaf host primitives, because a host function may not re-enter
+  itself and `require` nests.
+- **Resolution** (shared by `require` and `import`): relative/absolute/`file:`
+  paths with `.js`/`.json`/`.node` + directory `main`/`index` probing,
+  `node_modules` walk-up, scoped packages, self-reference, `exports` (string /
+  subpath map / nested conditions `require`|`import`, `node`, `default`, `*`
+  patterns, `null` exclusions → `ERR_PACKAGE_PATH_NOT_EXPORTED`), `imports`
+  (`#x`, patterns, package targets), format by `.mjs`/`.cjs`/`.json`, the
+  package `type`, else syntax detection.
+- **`node:` builtins**: `path`, `os`, `util`, `querystring`, `process`,
+  `buffer`, `url` (+ `fileURLToPath`/`pathToFileURL`), `timers`, `module`
+  (`createRequire`, `builtinModules`, `isBuiltin`) — `node:x` and bare `x`,
+  from both `require` and `import` (default + named exports). Other Node core
+  modules (`fs`, `events`, `stream`, …) are §4.5 work and fail as
+  `MODULE_NOT_FOUND`.
+- **ESM → CJS**: `import x from "./lib.cjs"` gives `default` = `module.exports`
+  plus best-effort named exports from a static scan (`exports.a =`,
+  `module.exports = { … }`, `defineProperty`, `require` re-exports incl.
+  `...require()` and `__exportStar`) — one shared instance with `require`.
+- **CJS → ESM: `require()` of an ES module throws `ERR_REQUIRE_ESM`** (the
+  pre-22 Node behaviour; use `import()`, which works from CommonJS). Chosen
+  deliberately: synchronous require(esm) needs the module loader re-entered
+  from a host call.
+- **`kataan run`/`hostrun` routing**: `.cjs`, a `"type": "commonjs"` package,
+  or a file using `require`/`module`/`exports`/`__filename`/`__dirname` →
+  CommonJS main; `.mjs`, `"type": "module"`, or module syntax → Node-resolved
+  ESM graph; both with the full host runtime + event loop. Any other file stays
+  a plain script (global scope, printed completion), so benchmarks are
+  unaffected.
+- **Leniencies beyond Node**: ESM imports may omit the extension / name a
+  directory, and may import `.json` without `with { type: "json" }`.
+- **Left**: synchronous `require(esm)`; `.wasm` imports; import maps;
+  `NODE_PATH`/global folders; `import.meta.filename`/`dirname`/`resolve`;
+  `require.extensions`/`Module._load` hooks; relative dynamic `import()` from a
+  nested CommonJS module resolves against the entry file (scripts have no
+  per-function referrer); error stacks report wrapper-relative positions.
+
 ### 4.3 Web platform globals — **largely landed**
 
 `console` (full formatting), `TextEncoder`/`TextDecoder`, `atob`/`btoa`,
