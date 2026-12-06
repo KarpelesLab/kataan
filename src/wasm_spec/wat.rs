@@ -1,5 +1,5 @@
 //! WebAssembly text format (WAT) → binary: the full module grammar of
-//! WebAssembly 2.0 (minus SIMD) — every module field and its inline
+//! WebAssembly 2.0 (SIMD included) — every module field and its inline
 //! abbreviations (inline imports/exports, inline `elem`/`data`), symbolic
 //! identifiers in every index space, type uses with implicit type insertion,
 //! flat and folded instructions, labels, and all 2.0 instructions.
@@ -26,6 +26,8 @@ pub const F_MULTI_VALUE: u32 = crate::wasm_rt::FEATURE_MULTI_VALUE;
 pub const F_BULK: u32 = crate::wasm_rt::FEATURE_BULK;
 /// Feature bit: reference types.
 pub const F_REF_TYPES: u32 = crate::wasm_rt::FEATURE_REF_TYPES;
+/// Feature bit: fixed-width SIMD.
+pub const F_SIMD: u32 = crate::wasm_rt::FEATURE_SIMD;
 
 type R<T> = Result<T, String>;
 
@@ -81,6 +83,7 @@ fn val_type(s: &str) -> R<ValType> {
         "f64" => ValType::F64,
         "funcref" => ValType::FuncRef,
         "externref" => ValType::ExternRef,
+        "v128" => ValType::V128,
         _ => return Err(format!("unexpected token {s}")),
     })
 }
@@ -300,6 +303,253 @@ const MEMORY: [(&str, u32); 23] = [
     ("i64.store32", 2),
 ];
 
+/// SIMD instructions without immediates: `(name, 0xfd sub-opcode)`.
+const SIMD_PLAIN: &[(&str, u32)] = &[
+    ("i8x16.swizzle", 14),
+    ("i8x16.splat", 15),
+    ("i16x8.splat", 16),
+    ("i32x4.splat", 17),
+    ("i64x2.splat", 18),
+    ("f32x4.splat", 19),
+    ("f64x2.splat", 20),
+    ("i8x16.eq", 35),
+    ("i8x16.ne", 36),
+    ("i8x16.lt_s", 37),
+    ("i8x16.lt_u", 38),
+    ("i8x16.gt_s", 39),
+    ("i8x16.gt_u", 40),
+    ("i8x16.le_s", 41),
+    ("i8x16.le_u", 42),
+    ("i8x16.ge_s", 43),
+    ("i8x16.ge_u", 44),
+    ("i16x8.eq", 45),
+    ("i16x8.ne", 46),
+    ("i16x8.lt_s", 47),
+    ("i16x8.lt_u", 48),
+    ("i16x8.gt_s", 49),
+    ("i16x8.gt_u", 50),
+    ("i16x8.le_s", 51),
+    ("i16x8.le_u", 52),
+    ("i16x8.ge_s", 53),
+    ("i16x8.ge_u", 54),
+    ("i32x4.eq", 55),
+    ("i32x4.ne", 56),
+    ("i32x4.lt_s", 57),
+    ("i32x4.lt_u", 58),
+    ("i32x4.gt_s", 59),
+    ("i32x4.gt_u", 60),
+    ("i32x4.le_s", 61),
+    ("i32x4.le_u", 62),
+    ("i32x4.ge_s", 63),
+    ("i32x4.ge_u", 64),
+    ("f32x4.eq", 65),
+    ("f32x4.ne", 66),
+    ("f32x4.lt", 67),
+    ("f32x4.gt", 68),
+    ("f32x4.le", 69),
+    ("f32x4.ge", 70),
+    ("f64x2.eq", 71),
+    ("f64x2.ne", 72),
+    ("f64x2.lt", 73),
+    ("f64x2.gt", 74),
+    ("f64x2.le", 75),
+    ("f64x2.ge", 76),
+    ("v128.not", 77),
+    ("v128.and", 78),
+    ("v128.andnot", 79),
+    ("v128.or", 80),
+    ("v128.xor", 81),
+    ("v128.bitselect", 82),
+    ("v128.any_true", 83),
+    ("f32x4.demote_f64x2_zero", 94),
+    ("f64x2.promote_low_f32x4", 95),
+    ("i8x16.abs", 96),
+    ("i8x16.neg", 97),
+    ("i8x16.popcnt", 98),
+    ("i8x16.all_true", 99),
+    ("i8x16.bitmask", 100),
+    ("i8x16.narrow_i16x8_s", 101),
+    ("i8x16.narrow_i16x8_u", 102),
+    ("f32x4.ceil", 103),
+    ("f32x4.floor", 104),
+    ("f32x4.trunc", 105),
+    ("f32x4.nearest", 106),
+    ("i8x16.shl", 107),
+    ("i8x16.shr_s", 108),
+    ("i8x16.shr_u", 109),
+    ("i8x16.add", 110),
+    ("i8x16.add_sat_s", 111),
+    ("i8x16.add_sat_u", 112),
+    ("i8x16.sub", 113),
+    ("i8x16.sub_sat_s", 114),
+    ("i8x16.sub_sat_u", 115),
+    ("f64x2.ceil", 116),
+    ("f64x2.floor", 117),
+    ("i8x16.min_s", 118),
+    ("i8x16.min_u", 119),
+    ("i8x16.max_s", 120),
+    ("i8x16.max_u", 121),
+    ("f64x2.trunc", 122),
+    ("i8x16.avgr_u", 123),
+    ("i16x8.extadd_pairwise_i8x16_s", 124),
+    ("i16x8.extadd_pairwise_i8x16_u", 125),
+    ("i32x4.extadd_pairwise_i16x8_s", 126),
+    ("i32x4.extadd_pairwise_i16x8_u", 127),
+    ("i16x8.abs", 128),
+    ("i16x8.neg", 129),
+    ("i16x8.q15mulr_sat_s", 130),
+    ("i16x8.all_true", 131),
+    ("i16x8.bitmask", 132),
+    ("i16x8.narrow_i32x4_s", 133),
+    ("i16x8.narrow_i32x4_u", 134),
+    ("i16x8.extend_low_i8x16_s", 135),
+    ("i16x8.extend_high_i8x16_s", 136),
+    ("i16x8.extend_low_i8x16_u", 137),
+    ("i16x8.extend_high_i8x16_u", 138),
+    ("i16x8.shl", 139),
+    ("i16x8.shr_s", 140),
+    ("i16x8.shr_u", 141),
+    ("i16x8.add", 142),
+    ("i16x8.add_sat_s", 143),
+    ("i16x8.add_sat_u", 144),
+    ("i16x8.sub", 145),
+    ("i16x8.sub_sat_s", 146),
+    ("i16x8.sub_sat_u", 147),
+    ("f64x2.nearest", 148),
+    ("i16x8.mul", 149),
+    ("i16x8.min_s", 150),
+    ("i16x8.min_u", 151),
+    ("i16x8.max_s", 152),
+    ("i16x8.max_u", 153),
+    ("i16x8.avgr_u", 155),
+    ("i16x8.extmul_low_i8x16_s", 156),
+    ("i16x8.extmul_high_i8x16_s", 157),
+    ("i16x8.extmul_low_i8x16_u", 158),
+    ("i16x8.extmul_high_i8x16_u", 159),
+    ("i32x4.abs", 160),
+    ("i32x4.neg", 161),
+    ("i32x4.all_true", 163),
+    ("i32x4.bitmask", 164),
+    ("i32x4.extend_low_i16x8_s", 167),
+    ("i32x4.extend_high_i16x8_s", 168),
+    ("i32x4.extend_low_i16x8_u", 169),
+    ("i32x4.extend_high_i16x8_u", 170),
+    ("i32x4.shl", 171),
+    ("i32x4.shr_s", 172),
+    ("i32x4.shr_u", 173),
+    ("i32x4.add", 174),
+    ("i32x4.sub", 177),
+    ("i32x4.mul", 181),
+    ("i32x4.min_s", 182),
+    ("i32x4.min_u", 183),
+    ("i32x4.max_s", 184),
+    ("i32x4.max_u", 185),
+    ("i32x4.dot_i16x8_s", 186),
+    ("i32x4.extmul_low_i16x8_s", 188),
+    ("i32x4.extmul_high_i16x8_s", 189),
+    ("i32x4.extmul_low_i16x8_u", 190),
+    ("i32x4.extmul_high_i16x8_u", 191),
+    ("i64x2.abs", 192),
+    ("i64x2.neg", 193),
+    ("i64x2.all_true", 195),
+    ("i64x2.bitmask", 196),
+    ("i64x2.extend_low_i32x4_s", 199),
+    ("i64x2.extend_high_i32x4_s", 200),
+    ("i64x2.extend_low_i32x4_u", 201),
+    ("i64x2.extend_high_i32x4_u", 202),
+    ("i64x2.shl", 203),
+    ("i64x2.shr_s", 204),
+    ("i64x2.shr_u", 205),
+    ("i64x2.add", 206),
+    ("i64x2.sub", 209),
+    ("i64x2.mul", 213),
+    ("i64x2.eq", 214),
+    ("i64x2.ne", 215),
+    ("i64x2.lt_s", 216),
+    ("i64x2.gt_s", 217),
+    ("i64x2.le_s", 218),
+    ("i64x2.ge_s", 219),
+    ("i64x2.extmul_low_i32x4_s", 220),
+    ("i64x2.extmul_high_i32x4_s", 221),
+    ("i64x2.extmul_low_i32x4_u", 222),
+    ("i64x2.extmul_high_i32x4_u", 223),
+    ("f32x4.abs", 224),
+    ("f32x4.neg", 225),
+    ("f32x4.sqrt", 227),
+    ("f32x4.add", 228),
+    ("f32x4.sub", 229),
+    ("f32x4.mul", 230),
+    ("f32x4.div", 231),
+    ("f32x4.min", 232),
+    ("f32x4.max", 233),
+    ("f32x4.pmin", 234),
+    ("f32x4.pmax", 235),
+    ("f64x2.abs", 236),
+    ("f64x2.neg", 237),
+    ("f64x2.sqrt", 239),
+    ("f64x2.add", 240),
+    ("f64x2.sub", 241),
+    ("f64x2.mul", 242),
+    ("f64x2.div", 243),
+    ("f64x2.min", 244),
+    ("f64x2.max", 245),
+    ("f64x2.pmin", 246),
+    ("f64x2.pmax", 247),
+    ("i32x4.trunc_sat_f32x4_s", 248),
+    ("i32x4.trunc_sat_f32x4_u", 249),
+    ("f32x4.convert_i32x4_s", 250),
+    ("f32x4.convert_i32x4_u", 251),
+    ("i32x4.trunc_sat_f64x2_s_zero", 252),
+    ("i32x4.trunc_sat_f64x2_u_zero", 253),
+    ("f64x2.convert_low_i32x4_s", 254),
+    ("f64x2.convert_low_i32x4_u", 255),
+];
+
+/// SIMD lane extract/replace instructions (immediate: a lane index).
+const SIMD_LANE: &[(&str, u32)] = &[
+    ("i8x16.extract_lane_s", 21),
+    ("i8x16.extract_lane_u", 22),
+    ("i8x16.replace_lane", 23),
+    ("i16x8.extract_lane_s", 24),
+    ("i16x8.extract_lane_u", 25),
+    ("i16x8.replace_lane", 26),
+    ("i32x4.extract_lane", 27),
+    ("i32x4.replace_lane", 28),
+    ("i64x2.extract_lane", 29),
+    ("i64x2.replace_lane", 30),
+    ("f32x4.extract_lane", 31),
+    ("f32x4.replace_lane", 32),
+    ("f64x2.extract_lane", 33),
+    ("f64x2.replace_lane", 34),
+];
+
+/// SIMD memory instructions: `(name, sub-opcode, natural alignment log2)`;
+/// sub-opcodes `84..=91` also take a lane index after the memarg.
+const SIMD_MEM: &[(&str, u32, u32)] = &[
+    ("v128.load", 0, 4),
+    ("v128.load8x8_s", 1, 3),
+    ("v128.load8x8_u", 2, 3),
+    ("v128.load16x4_s", 3, 3),
+    ("v128.load16x4_u", 4, 3),
+    ("v128.load32x2_s", 5, 3),
+    ("v128.load32x2_u", 6, 3),
+    ("v128.load8_splat", 7, 0),
+    ("v128.load16_splat", 8, 1),
+    ("v128.load32_splat", 9, 2),
+    ("v128.load64_splat", 10, 3),
+    ("v128.store", 11, 4),
+    ("v128.load8_lane", 84, 0),
+    ("v128.load16_lane", 85, 1),
+    ("v128.load32_lane", 86, 2),
+    ("v128.load64_lane", 87, 3),
+    ("v128.store8_lane", 88, 0),
+    ("v128.store16_lane", 89, 1),
+    ("v128.store32_lane", 90, 2),
+    ("v128.store64_lane", 91, 3),
+    ("v128.load32_zero", 92, 2),
+    ("v128.load64_zero", 93, 3),
+];
+
 const TRUNC_SAT: [&str; 8] = [
     "i32.trunc_sat_f32_s",
     "i32.trunc_sat_f32_u",
@@ -343,13 +593,13 @@ struct TypeUse {
 type Params = Vec<(Option<String>, ValType)>;
 
 /// A list cursor.
-struct Cur<'a> {
+pub(crate) struct Cur<'a> {
     items: &'a [Sx],
     pos: usize,
 }
 
 impl<'a> Cur<'a> {
-    fn new(items: &'a [Sx], pos: usize) -> Self {
+    pub(crate) fn new(items: &'a [Sx], pos: usize) -> Self {
         Cur { items, pos }
     }
     fn peek(&self) -> Option<&'a Sx> {
@@ -1488,6 +1738,46 @@ impl Ctx {
             out.push(0x28 + i as u8);
             return Self::memarg(c, MEMORY[i].1, out);
         }
+        if let Some(&(_, sub)) = SIMD_PLAIN.iter().find(|(n, _)| *n == kw) {
+            self.features |= F_SIMD;
+            out.push(0xfd);
+            leb_u(u64::from(sub), out);
+            return Ok(());
+        }
+        if let Some(&(_, sub)) = SIMD_LANE.iter().find(|(n, _)| *n == kw) {
+            self.features |= F_SIMD;
+            let lane = lane_index(c.atom()?)?;
+            out.push(0xfd);
+            leb_u(u64::from(sub), out);
+            out.push(lane);
+            return Ok(());
+        }
+        if let Some(&(_, sub, natural)) = SIMD_MEM.iter().find(|(n, _, _)| *n == kw) {
+            self.features |= F_SIMD;
+            out.push(0xfd);
+            leb_u(u64::from(sub), out);
+            Self::memarg(c, natural, out)?;
+            if (84..=91).contains(&sub) {
+                out.push(lane_index(c.atom()?)?);
+            }
+            return Ok(());
+        }
+        if kw == "v128.const" {
+            self.features |= F_SIMD;
+            out.push(0xfd);
+            out.push(12);
+            out.extend_from_slice(&v128_const(c)?.to_le_bytes());
+            return Ok(());
+        }
+        if kw == "i8x16.shuffle" {
+            self.features |= F_SIMD;
+            out.push(0xfd);
+            out.push(13);
+            for _ in 0..16 {
+                out.push(lane_index(c.atom()?)?);
+            }
+            return Ok(());
+        }
         if let Some(i) = TRUNC_SAT.iter().position(|n| *n == kw) {
             self.features |= F_SAT;
             out.push(0xfc);
@@ -1702,6 +1992,41 @@ impl Ctx {
         }
         Ok(())
     }
+}
+
+/// A lane index immediate (`0..=255`; the validator checks the lane count).
+fn lane_index(s: &str) -> R<u8> {
+    if s.starts_with('+') || s.starts_with('-') {
+        return e("malformed lane index");
+    }
+    let v = parse_u32(s).map_err(|_| String::from("malformed lane index"))?;
+    u8::try_from(v).map_err(|_| String::from("malformed lane index"))
+}
+
+/// The lanes of a `v128.const SHAPE lane*` (or an argument constant), packed
+/// little-endian.
+pub(crate) fn v128_const(c: &mut Cur) -> R<u128> {
+    let shape = c.atom()?;
+    let (n, bits, float) = match shape {
+        "i8x16" => (16, 8, false),
+        "i16x8" => (8, 16, false),
+        "i32x4" => (4, 32, false),
+        "i64x2" => (2, 64, false),
+        "f32x4" => (4, 32, true),
+        "f64x2" => (2, 64, true),
+        _ => return e("unexpected token"),
+    };
+    let mut v: u128 = 0;
+    for i in 0..n {
+        let a = c.atom()?;
+        let lane: u64 = match (float, bits) {
+            (true, 32) => u64::from(parse_f32(a)?),
+            (true, _) => parse_f64(a)?,
+            (false, _) => parse_int(a, bits)?,
+        };
+        v |= u128::from(lane) << (bits * i);
+    }
+    Ok(v)
 }
 
 /// Compiles a whole text module source: either `(module …)` or bare fields.

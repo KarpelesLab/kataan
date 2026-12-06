@@ -563,9 +563,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                 ConstOp::Arith(op) => {
                     let b = st.pop().unwrap_or(0);
                     let a = st.pop().unwrap_or(0);
-                    st.push(u128::from(
-                        num::binary(op, a as u64, b as u64).unwrap_or(0),
-                    ));
+                    st.push(u128::from(num::binary(op, a as u64, b as u64).unwrap_or(0)));
                 }
             }
         }

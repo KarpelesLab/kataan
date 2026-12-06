@@ -5,7 +5,9 @@ specification repository, <https://github.com/WebAssembly/spec>, directory
 `test/core/`, at tag **`wg-2.0`** (commit
 `fffc6e12fa454e475455a7b58d3b5dc343980c10`) — the WebAssembly 2.0 feature set
 (MVP, sign-extension, non-trapping float-to-int, multi-value, bulk memory,
-reference types). The `simd/` subdirectory is not vendored yet.
+reference types). `core/simd/*.wast` are that tag's `test/core/simd/` tests
+(fixed-width SIMD, same commit; the generator scripts under `simd/meta/` are
+not vendored).
 
 `proposals/` holds the new tests of post-2.0 proposals the engine implements,
 copied from each proposal's repository (same layout, same license):

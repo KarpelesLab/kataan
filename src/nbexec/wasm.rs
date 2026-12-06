@@ -52,7 +52,10 @@ const V128_JS: &str = "a v128 value cannot be passed between JavaScript and WebA
 /// Whether a function type mentions `v128` (such a function is not callable
 /// across the JS boundary).
 fn has_v128(ty: &FuncType) -> bool {
-    ty.params.iter().chain(&ty.results).any(|t| *t == ValType::V128)
+    ty.params
+        .iter()
+        .chain(&ty.results)
+        .any(|t| *t == ValType::V128)
 }
 
 /// The interpreter's WebAssembly world.

@@ -9,9 +9,9 @@
 
 use super::decode::{MAX_PAGES, RawBody, Reader, ref_type, val_type};
 use super::{
-    Val, BrTarget, Code, ConstExpr, ConstOp, DataMode, ElemMode, ExternKind, FEATURE_BULK,
+    BrTarget, Code, ConstExpr, ConstOp, DataMode, ElemMode, ExternKind, FEATURE_BULK,
     FEATURE_EXTENDED_CONST, FEATURE_MULTI_VALUE, FEATURE_REF_TYPES, FEATURE_SAT, FEATURE_SIGN_EXT,
-    FEATURE_SIMD, FEATURE_TAIL_CALL, FuncType, ImportDesc, MemArg, Module, Op, ValType,
+    FEATURE_SIMD, FEATURE_TAIL_CALL, FuncType, ImportDesc, MemArg, Module, Op, Val, ValType,
     WasmRtError, simd,
 };
 use alloc::vec;
@@ -179,6 +179,13 @@ pub(crate) fn validate_module(m: &mut Module, bodies: &[RawBody]) -> Result<(), 
             .any(|e| !matches!(e.mode, ElemMode::Active { table: 0, .. }))
     {
         feats |= FEATURE_BULK;
+    }
+    if m.globals.iter().any(|g| g.ty == ValType::V128)
+        || m.types
+            .iter()
+            .any(|t| t.params.iter().chain(&t.results).any(|v| *v == ValType::V128))
+    {
+        feats |= FEATURE_SIMD;
     }
     let mut code = Vec::with_capacity(bodies.len());
     for (i, body) in bodies.iter().enumerate() {

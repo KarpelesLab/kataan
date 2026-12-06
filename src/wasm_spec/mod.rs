@@ -29,7 +29,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use sexpr::Sx;
 
-pub use wat::{F_BULK, F_MULTI_VALUE, F_REF_TYPES, F_SAT, F_SIGN_EXT};
+pub use wat::{F_BULK, F_MULTI_VALUE, F_REF_TYPES, F_SAT, F_SIGN_EXT, F_SIMD};
 
 /// A spec-test command over a single instantiated module.
 #[derive(Clone, Debug, PartialEq)]
@@ -143,6 +143,9 @@ enum Expect {
     AnyFuncRef,
     AnyExternRef,
     Either(Vec<Expect>),
+    /// A `v128` result checked lane by lane: the lane width in bits and, per
+    /// lane, an exact pattern or a NaN class (`F32/F64Canonical/Arithmetic`).
+    V128Lanes(u32, Vec<Expect>),
 }
 
 impl Expect {
@@ -179,6 +182,21 @@ impl Expect {
             (Expect::AnyFuncRef, Val::FuncRef(Some(_))) => true,
             (Expect::AnyExternRef, Val::ExternRef(Some(_))) => true,
             (Expect::Either(alts), g) => alts.iter().any(|a| a.matches(g)),
+            (Expect::V128Lanes(bits, lanes), Val::V128(g)) => {
+                lanes.iter().enumerate().all(|(i, e)| {
+                    let lane = (g >> (bits * i as u32)) as u64;
+                    let v = if *bits == 32 {
+                        Val::F32(f32::from_bits(lane as u32))
+                    } else {
+                        Val::F64(f64::from_bits(lane))
+                    };
+                    match e {
+                        // Exact float lanes compare bit patterns (NaN payloads too).
+                        Expect::Exact(x) => x.to_slot() == v.to_slot(),
+                        e => e.matches(&v),
+                    }
+                })
+            }
             _ => false,
         }
     }
@@ -219,6 +237,10 @@ fn parse_val(s: &Sx) -> R<Val> {
             t => return Err(format!("bad ref.null type {t}")),
         },
         "ref.extern" => Val::ExternRef(Some(u64::from(numlit::parse_u32(need()?)?))),
+        "v128.const" => {
+            let mut c = wat::Cur::new(l, 1);
+            Val::V128(wat::v128_const(&mut c)?)
+        }
         h => return Err(format!("unsupported constant {h}")),
     })
 }
@@ -235,6 +257,30 @@ fn parse_expect(s: &Sx) -> R<Expect> {
         ("ref.func", _) => Expect::AnyFuncRef,
         ("ref.extern", None) => Expect::AnyExternRef,
         ("either", _) => Expect::Either(l[1..].iter().map(parse_expect).collect::<R<_>>()?),
+        ("v128.const", Some(shape @ ("f32x4" | "f64x2")))
+            if l[2..]
+                .iter()
+                .any(|x| x.atom().is_some_and(|a| a.starts_with("nan:"))) =>
+        {
+            let f32s = shape == "f32x4";
+            let lanes = l[2..]
+                .iter()
+                .map(|x| {
+                    let a = x.atom().ok_or("expected a lane")?;
+                    Ok(match (f32s, a) {
+                        (true, "nan:canonical") => Expect::F32Canonical,
+                        (true, "nan:arithmetic") => Expect::F32Arithmetic,
+                        (false, "nan:canonical") => Expect::F64Canonical,
+                        (false, "nan:arithmetic") => Expect::F64Arithmetic,
+                        (true, a) => Expect::Exact(Val::F32(f32::from_bits(numlit::parse_f32(a)?))),
+                        (false, a) => {
+                            Expect::Exact(Val::F64(f64::from_bits(numlit::parse_f64(a)?)))
+                        }
+                    })
+                })
+                .collect::<R<Vec<_>>>()?;
+            Expect::V128Lanes(if f32s { 32 } else { 64 }, lanes)
+        }
         _ => Expect::Exact(parse_val(s)?),
     })
 }

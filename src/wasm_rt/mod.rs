@@ -6,7 +6,8 @@
 //! * `decode` — a strict binary decoder (section order, LEB128 widths,
 //!   UTF-8 names, reserved bytes) producing a [`Module`](crate::wasm_rt::Module);
 //! * `validate` — the full WebAssembly 2.0 type checker (MVP + sign-extension,
-//!   non-trapping float-to-int, multi-value, bulk memory and reference types),
+//!   non-trapping float-to-int, multi-value, bulk memory, reference types and
+//!   fixed-width SIMD),
 //!   which at the same time lowers each function body into a compact internal
 //!   instruction array with resolved branch targets;
 //! * `exec` — a [`Store`](crate::wasm_rt::Store) holding every function, table, memory, global and

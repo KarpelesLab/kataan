@@ -19,14 +19,52 @@ pub(crate) fn sig(op: u32) -> Option<(&'static [ValType], ValType)> {
     const VI: &[ValType] = &[V128, I32];
     Some(match op {
         // unary v128 → v128
-        77 | 94..=98 | 103..=106 | 116 | 117 | 122 | 124..=129 | 135..=138 | 148 | 160 | 161
-        | 167..=170 | 192 | 193 | 199..=202 | 224 | 225 | 227 | 236 | 237 | 239 | 248..=255 => {
-            (V, V128)
-        }
+        77
+        | 94..=98
+        | 103..=106
+        | 116
+        | 117
+        | 122
+        | 124..=129
+        | 135..=138
+        | 148
+        | 160
+        | 161
+        | 167..=170
+        | 192
+        | 193
+        | 199..=202
+        | 224
+        | 225
+        | 227
+        | 236
+        | 237
+        | 239
+        | 248..=255 => (V, V128),
         // binary v128 × v128 → v128
-        14 | 35..=76 | 78..=81 | 101 | 102 | 110..=115 | 118..=121 | 123 | 130 | 133 | 134
-        | 142..=147 | 149..=153 | 155..=159 | 174 | 177 | 181..=186 | 188..=191 | 206 | 209
-        | 213..=223 | 228..=235 | 240..=247 => (VV, V128),
+        14
+        | 35..=76
+        | 78..=81
+        | 101
+        | 102
+        | 110..=115
+        | 118..=121
+        | 123
+        | 130
+        | 133
+        | 134
+        | 142..=147
+        | 149..=153
+        | 155..=159
+        | 174
+        | 177
+        | 181..=186
+        | 188..=191
+        | 206
+        | 209
+        | 213..=223
+        | 228..=235
+        | 240..=247 => (VV, V128),
         82 => (VVV, V128),
         // v128 → i32 tests
         83 | 99 | 100 | 131 | 132 | 163 | 164 | 195 | 196 => (V, I32),
@@ -594,12 +632,22 @@ pub(crate) fn shuffle(a: u128, b: u128, mask: u128) -> u128 {
 /// `v` at `lane`.
 pub(crate) fn load(op: u32, raw: u64, v: u128, lane: u8) -> u128 {
     match op {
-        1 => from_b16(core::array::from_fn(|i| (raw >> (8 * i)) as u8 as i8 as i16 as u16)),
+        1 => from_b16(core::array::from_fn(|i| {
+            (raw >> (8 * i)) as u8 as i8 as i16 as u16
+        })),
         2 => from_b16(core::array::from_fn(|i| u16::from((raw >> (8 * i)) as u8))),
-        3 => from_b32(core::array::from_fn(|i| (raw >> (16 * i)) as u16 as i16 as i32 as u32)),
-        4 => from_b32(core::array::from_fn(|i| u32::from((raw >> (16 * i)) as u16))),
-        5 => from_b64(core::array::from_fn(|i| (raw >> (32 * i)) as u32 as i32 as i64 as u64)),
-        6 => from_b64(core::array::from_fn(|i| u64::from((raw >> (32 * i)) as u32))),
+        3 => from_b32(core::array::from_fn(|i| {
+            (raw >> (16 * i)) as u16 as i16 as i32 as u32
+        })),
+        4 => from_b32(core::array::from_fn(|i| {
+            u32::from((raw >> (16 * i)) as u16)
+        })),
+        5 => from_b64(core::array::from_fn(|i| {
+            (raw >> (32 * i)) as u32 as i32 as i64 as u64
+        })),
+        6 => from_b64(core::array::from_fn(|i| {
+            u64::from((raw >> (32 * i)) as u32)
+        })),
         7 => splat(15, raw),
         8 => splat(16, raw),
         9 => splat(17, raw),
