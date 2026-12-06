@@ -1111,6 +1111,50 @@ helper edges, `Iterator.zip`/`zipKeyed`), **String** (54), **Function** (59 —
   realm, shared FIFO report queue, async waiters settle on the microtask queue):
   Atomics 320/388 (82%), un-skipped. True-interleaving (main blocks in `wait` while a
   worker notifies) + real-elapsed-timeout cases are ledgered (need whole-script suspension).
+- **Parallel shared memory (2026-12-06).** A Shared Data Block
+  (`src/cell/shared.rs`, `SharedBlock`) is now sound to read and write from
+  any number of threads **at once**, so the host's `worker_threads` agents no
+  longer take turns. Rust makes a non-atomic write racing any other access UB,
+  and racing atomics of *different sizes* too, while the JS memory model lets
+  plain accesses race (some value, possibly torn, never UB): so every access
+  to a block goes through one atomic type, `AtomicU64` words. A plain read is
+  a `Relaxed` word load (one `mov`); a whole-word write a `Relaxed` store; a
+  partial-word write a `Relaxed` CAS loop that replaces only its bytes (a
+  neighbour's concurrent write survives); `Atomics.*` (and the wasm
+  `memory.atomic.*` instructions) are `SeqCst` RMWs of the word holding the
+  element (`atomic_rmw` / `atomic_load`). The words never move: a growable
+  SAB reserves `maxByteLength` and a shared wasm memory its declared maximum
+  up front (`alloc_zeroed`, lazily committed; a smaller reservation is
+  tried when that much address space is not available, `memory.grow` past
+  it then fails) and growing only raises the published length. The one
+  `unsafe` is that zeroed allocation; the old `UnsafeCell` + `unsafe impl
+  Sync` + slice-lending accessors are gone. Byte stores are reached through
+  `BytesRef` / `BytesMut` views (a slice, or the block's copying accessors):
+  unshared `ArrayBuffer`s keep their slice fast paths (`plain_bytes_at`, the
+  JIT's in-place typed/`DataView` access, which only ever serves an `Owned`
+  store — a shared buffer takes the helper path), and the host byte API
+  lends a shared window as a snapshot, writing back only changed bytes.
+  `Atomics.add/…/compareExchange/load/store` coerce every operand first and
+  then do one indivisible RMW (they used to read and write separately);
+  `Atomics.wait` / `waitAsync` / `memory.atomic.wait` re-check the value
+  under the waiter-list mutex before parking, so a store + `notify` from
+  another thread can never fall between check and enqueue. The `$262.agent`
+  pool keeps its deterministic baton (the Test262 agent tests rely on its
+  interleaving); the host pool (`AgentPool::parallel`) has none, and joining
+  it leaves the VM's back-edges free of scheduling points.
+  Measured (`tests/shared_memory_parallel.rs`, 32-core x86-64): summing a
+  4M-element shared `Int32Array` 8 times, split over 1 / 2 / 4 / 8 workers,
+  takes 1081 / 543 / 273 / 217 ms (3.96x at 4; memory-bound past that).
+  Verified by racing plain writes beside `Atomics` counters and a
+  `compareExchange` lock (exact totals, no torn elements), a 1000-round
+  cross-thread `wait`/`notify` ping-pong, and hot typed-array / `DataView` /
+  shared-wasm-memory loops from four workers under `KATAAN_JIT=0|eager|`
+  default. **Gaps**: a shared element read costs ~14 ns against ~1 ns for an
+  unshared one the JIT inlines (an inlined relaxed load for `Shared` stores
+  is the next step); another agent's growth of a growable SAB is not
+  reflected in this agent's *length-tracking* views until it next resizes;
+  a snapshot-restored growable SAB reserves only its current length.
+
 
 ### 3.9 Whole subsystems currently skipped (each a project)
 
@@ -1798,13 +1842,13 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   both sides, not enforced), `isMainThread`, `threadId`, `online` /
   `message` / `messageerror` / `error` / `exit` events, `ref` / `unref`.
   **Shared memory**: a `SharedArrayBuffer` (or shared `WebAssembly.Memory`)
-  in a message makes its sender and receiver agents of the engine's agent
-  scheduler (`Interp::join_host_agents`, the `$262.agent` pool with 2ms time
-  slices): they run JS one at a time, which is what keeps the shared block
-  race-free without `unsafe`, and `Atomics.wait` in one thread is woken by
-  `Atomics.notify` in another (`waitAsync` too: the host loop polls the
-  pool); a host loop releases the baton while it waits for events, threads
-  that share nothing still run in parallel. `terminate()` trips the
+  in a message makes its sender and receiver agents of the host's parallel
+  agent pool (`Interp::join_host_agents`): they keep running **in
+  parallel** — the shared block is race-safe by construction (§3.8,
+  parallel shared memory; a disjoint-slice sum scales 3.96x on 4 workers)
+  — and `Atomics.wait` in one thread is woken by `Atomics.notify` in
+  another (`waitAsync` too: the host loop polls the pool), the value
+  re-checked under the waiter-list lock. `terminate()` trips the
   worker's interrupt (a busy loop stops) and wakes it from `Atomics.wait`.
   `process.exit()` ends only the worker (what it posts afterwards is
   dropped); an uncaught error goes to the worker's own `uncaughtException`
@@ -1827,8 +1871,11 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   FIFOs, sockets and devices fail as `ERR_FS_CP_UNKNOWN`, `mode` is
   ignored; an unclosed `fs.Dir` is not closed on GC; `worker_threads` has
   no worker `stdout` / `stderr` / `stdin` options, `SHARE_ENV`,
-  `getHeapSnapshot` / `performance`, enforced `resourceLimits`, and agents
-  sharing memory are serialized (no parallel speed-up while they share);
+  `getHeapSnapshot` / `performance`, and enforced `resourceLimits` (the
+  engine has no heap-size cap to trip `ERR_WORKER_OUT_OF_MEMORY` with yet);
+  a shared typed-array element costs ~14 ns where the JIT inlines an
+  unshared one in ~1 ns;
+
   code may run briefly after a worker's `process.exit()` until the next
   interrupt check;
   `net`/`http`/`zlib` are not started.
