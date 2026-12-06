@@ -344,7 +344,7 @@ impl Interp {
             roots,
             funcs: table
                 .as_ref()
-                .map(|t| t.iter().map(|p| (p.n_regs, p.ops.len())).collect())
+                .map(|t| t.iter().map(|p| (p.n_regs, p.ops.len_hint())).collect())
                 .unwrap_or_default(),
             registry: &mut self.symbol_registry,
             registry_keys: &mut self.symbol_registry_keys,

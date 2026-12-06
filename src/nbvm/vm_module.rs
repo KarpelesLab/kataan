@@ -254,7 +254,7 @@ pub fn compile_module_into(
         });
         ops.push(Op::Return { src: 1 });
         protos.borrow_mut()[init_id as usize] = FnProto {
-            ops,
+            ops: ops.into(),
             n_regs: 2,
             ..placeholder()
         };

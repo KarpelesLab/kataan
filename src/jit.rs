@@ -5256,7 +5256,7 @@ impl JitProto {
         let (proto, warm, pc_map) = match expanded {
             Some(e) => {
                 let mut p = proto.clone();
-                p.ops = e.ops;
+                p.ops = e.ops.into();
                 p.n_regs = e.n_regs;
                 spliced = p;
                 (
@@ -5333,7 +5333,7 @@ impl JitProto {
         let proto = match forwarded {
             Some(ops) => {
                 let mut p = proto.clone();
-                p.ops = ops;
+                p.ops = ops.into();
                 globals_forwarded = p;
                 &globals_forwarded
             }
@@ -5381,9 +5381,9 @@ impl JitProto {
         let (proto, sink_plan, orig_ops) = match sink_plan {
             Some(mut plan) => {
                 let orig: alloc::boxed::Box<[crate::nbvm::Op]> =
-                    proto.ops.clone().into_boxed_slice();
+                    proto.ops.to_vec().into_boxed_slice();
                 let mut p = proto.clone();
-                p.ops = core::mem::take(&mut plan.ops);
+                p.ops = core::mem::take(&mut plan.ops).into();
                 p.n_regs = plan.n_regs;
                 sunk = p;
                 (&sunk, Some(plan), Some(orig))
@@ -5432,7 +5432,7 @@ impl JitProto {
             .collect();
         legacy_hl::register(&calls);
         let call_sites: Vec<*const CallSite> = calls.iter().map(|c| c.get().cast_const()).collect();
-        let bytecode: alloc::boxed::Box<[crate::nbvm::Op]> = proto.ops.clone().into_boxed_slice();
+        let bytecode: alloc::boxed::Box<[crate::nbvm::Op]> = proto.ops.to_vec().into_boxed_slice();
         global_mirror::plan(&bytecode);
         // One persistent inline cache per property-access site.
         let mut caches: alloc::boxed::Box<[core::cell::UnsafeCell<crate::ic::PropertyCache>]> = (0
@@ -22467,7 +22467,7 @@ mod tests {
         // would read an uninitialized slot (e.g. `this`/a capture), so it must
         // not JIT-lower.
         let proto = FnProto {
-            ops: alloc::vec![Op::Mul { dst: 1, a: 0, b: 2 }, Op::Return { src: 1 },],
+            ops: alloc::vec![Op::Mul { dst: 1, a: 0, b: 2 }, Op::Return { src: 1 },].into(),
             n_regs: 3,
             n_params: 1,
             n_captures: 0,
@@ -22497,7 +22497,8 @@ mod tests {
                 },
                 Op::Mul { dst: 1, a: 0, b: 2 },
                 Op::Return { src: 1 },
-            ],
+            ]
+            .into(),
             n_regs: 3,
             n_params: 1,
             n_captures: 0,
@@ -22529,7 +22530,8 @@ mod tests {
                 },
                 Op::Mul { dst: 2, a: 0, b: 1 },
                 Op::Return { src: 2 },
-            ],
+            ]
+            .into(),
             n_regs: 3,
             n_params: 1,
             n_captures: 0,
@@ -22561,7 +22563,8 @@ mod tests {
                 }, // r1 = B(r0)
                 Op::Add { dst: 2, a: 1, b: 0 }, // r2 = r1 + r0
                 Op::Return { src: 2 },
-            ],
+            ]
+            .into(),
             n_regs: 3,
             n_params: 1,
             n_captures: 0,

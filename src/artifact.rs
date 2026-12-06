@@ -31,9 +31,97 @@
 //!
 //! Pure, safe `alloc`-only Rust.
 
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 
+#[cfg(all(feature = "std", target_os = "linux", target_arch = "x86_64"))]
+pub mod mmap;
 pub mod store;
+
+/// An artifact's bytes, immutable and shared: every runtime (and every lazily
+/// loaded function body, see [`crate::nbvm::Body`]) that loads the same
+/// artifact reads this one buffer instead of a copy of its own — a heap
+/// buffer, or (Linux x86-64, `artifact::mmap`) a read-only file mapping,
+/// whose pages the kernel also shares between processes.
+#[derive(Clone)]
+pub enum SharedBytes {
+    /// Bytes on the heap.
+    Heap(Rc<[u8]>),
+    /// A read-only mapping of a store file.
+    #[cfg(all(feature = "std", target_os = "linux", target_arch = "x86_64"))]
+    Mapped(Rc<mmap::Mapping>),
+}
+
+impl SharedBytes {
+    /// Whether `a` and `b` are the same buffer (not merely equal bytes).
+    #[must_use]
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        core::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len()
+    }
+
+    /// Whether the bytes are a file mapping (zero-copy from the page cache).
+    #[must_use]
+    pub fn is_mapped(&self) -> bool {
+        match self {
+            SharedBytes::Heap(_) => false,
+            #[cfg(all(feature = "std", target_os = "linux", target_arch = "x86_64"))]
+            SharedBytes::Mapped(_) => true,
+        }
+    }
+
+    /// How many holders share this buffer (the store's entry included).
+    #[must_use]
+    pub fn holders(&self) -> usize {
+        match self {
+            SharedBytes::Heap(b) => Rc::strong_count(b),
+            #[cfg(all(feature = "std", target_os = "linux", target_arch = "x86_64"))]
+            SharedBytes::Mapped(m) => Rc::strong_count(m),
+        }
+    }
+}
+
+impl core::ops::Deref for SharedBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            SharedBytes::Heap(b) => b,
+            #[cfg(all(feature = "std", target_os = "linux", target_arch = "x86_64"))]
+            SharedBytes::Mapped(m) => m.bytes(),
+        }
+    }
+}
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl From<Vec<u8>> for SharedBytes {
+    fn from(v: Vec<u8>) -> Self {
+        SharedBytes::Heap(Rc::from(v))
+    }
+}
+
+impl From<&[u8]> for SharedBytes {
+    fn from(v: &[u8]) -> Self {
+        SharedBytes::Heap(Rc::from(v))
+    }
+}
+
+impl From<Rc<[u8]>> for SharedBytes {
+    fn from(v: Rc<[u8]>) -> Self {
+        SharedBytes::Heap(v)
+    }
+}
+
+impl core::fmt::Debug for SharedBytes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let kind = if self.is_mapped() { "mapped" } else { "heap" };
+        write!(f, "SharedBytes({kind}, {} bytes)", self.len())
+    }
+}
 
 /// Bytes before the payload.
 pub const HEADER_LEN: usize = 24;

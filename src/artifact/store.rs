@@ -19,9 +19,20 @@
 //! | only another-byte-order host's entry | convert once, re-cache under this host ([`LoadOutcome::Converted`]); later loads hit |
 //! | nothing | compile, cache ([`LoadOutcome::Compiled`]) |
 //!
-//! Two tiers: an in-memory map of shared read-only buffers (`Rc<[u8]>`, cheap
-//! to hand to many contexts) and, with `std`, an optional directory of files
-//! named `<key>-<host>.kta`. [`evict`](ArtifactStore::evict) drops the memory
+//! Two tiers: an in-memory map of shared read-only buffers
+//! ([`SharedBytes`], cheap to hand to many contexts) and, with `std`, an
+//! optional directory of files named `<key>-<host>.kta`. A directory opened
+//! with [`open_dir_mapped`](ArtifactStore::open_dir_mapped) (Linux x86-64)
+//! maps its files read-only instead of reading them: **zero-copy** — the
+//! memory tier then holds the mapping itself, and the processes mapping one
+//! file share its pages.
+//!
+//! **Lazy, shared code.** [`load_bytecode`](ArtifactStore::load_bytecode)
+//! decodes a cached program with [`crate::bytecode::deserialize_lazy`]: proto
+//! headers now, each function body on its first call, straight from the
+//! cached bytes. Every runtime loading the same entry gets protos that read
+//! the *same* buffer ([`crate::nbvm::Body::backing`]) — the cross-tenant
+//! dedup a multi-tenant host wants. [`evict`](ArtifactStore::evict) drops the memory
 //! tier only (the next load re-reads the file); [`purge`](ArtifactStore::purge)
 //! removes both.
 //!
@@ -31,10 +42,9 @@
 //! ([`DiskTrust::Verify`]); a private cache directory may opt into
 //! [`DiskTrust::Checksum`].
 
-use super::{ByteOrder, host_tag, host_tag_for};
+use super::{ByteOrder, SharedBytes, host_tag, host_tag_for};
 use crate::nbvm::FnProto;
 use alloc::collections::BTreeMap;
-use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 /// Why a cached entry was replaced.
@@ -87,6 +97,8 @@ pub struct StoreStats {
     pub disk_reads: u32,
     /// Entries written to the directory.
     pub disk_writes: u32,
+    /// Directory entries mapped (zero-copy) rather than read.
+    pub maps: u32,
 }
 
 /// Where an entry came from (which decides how far it is trusted).
@@ -106,11 +118,14 @@ pub fn content_key(bytes: &[u8]) -> u64 {
 
 /// The content-addressed artifact store (see the module docs).
 pub struct ArtifactStore {
-    mem: BTreeMap<(u64, u32), Rc<[u8]>>,
+    mem: BTreeMap<(u64, u32), SharedBytes>,
     #[cfg(feature = "std")]
     dir: Option<std::path::PathBuf>,
     #[cfg(feature = "std")]
     trust: DiskTrust,
+    /// Map directory entries instead of reading them.
+    #[cfg(feature = "std")]
+    mapped: bool,
     stats: StoreStats,
 }
 
@@ -130,6 +145,8 @@ impl ArtifactStore {
             dir: None,
             #[cfg(feature = "std")]
             trust: DiskTrust::Verify,
+            #[cfg(feature = "std")]
+            mapped: false,
             stats: StoreStats::default(),
         }
     }
@@ -146,6 +163,23 @@ impl ArtifactStore {
         let mut s = Self::new();
         s.dir = Some(dir);
         s.trust = trust;
+        Ok(s)
+    }
+
+    /// A store over the directory `dir` whose entries are **mapped**
+    /// read-only on load (zero-copy; Linux x86-64 — elsewhere they are read,
+    /// as by [`open_dir`](Self::open_dir)). The directory must be private to
+    /// the engine: a mapped file truncated by another process faults the
+    /// reader (see `artifact::mmap`). Its bytes are trusted per
+    /// [`DiskTrust::Checksum`]; lazily loaded bodies are still verified when
+    /// they fault in.
+    ///
+    /// # Errors
+    /// The directory cannot be created.
+    #[cfg(feature = "std")]
+    pub fn open_dir_mapped(dir: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
+        let mut s = Self::open_dir(dir, DiskTrust::Checksum)?;
+        s.mapped = true;
         Ok(s)
     }
 
@@ -176,18 +210,28 @@ impl ArtifactStore {
 
     /// The bytes cached for `(key, host)`, from memory or (read into memory)
     /// from the directory.
-    fn fetch(&mut self, key: u64, host: u32) -> Option<(Rc<[u8]>, Origin)> {
+    fn fetch(&mut self, key: u64, host: u32) -> Option<(SharedBytes, Origin)> {
         if let Some(b) = self.mem.get(&(key, host)) {
-            return Some((Rc::clone(b), Origin::Memory));
+            return Some((b.clone(), Origin::Memory));
         }
         #[cfg(feature = "std")]
-        if let Some(p) = self.path(key, host)
-            && let Ok(bytes) = std::fs::read(p)
-        {
-            self.stats.disk_reads += 1;
-            let rc: Rc<[u8]> = Rc::from(bytes);
-            self.mem.insert((key, host), Rc::clone(&rc));
-            return Some((rc, Origin::Disk));
+        if let Some(p) = self.path(key, host) {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if self.mapped
+                && let Ok(m) = super::mmap::Mapping::open(&p)
+            {
+                self.stats.disk_reads += 1;
+                self.stats.maps += 1;
+                let b = SharedBytes::Mapped(alloc::rc::Rc::new(m));
+                self.mem.insert((key, host), b.clone());
+                return Some((b, Origin::Disk));
+            }
+            if let Ok(bytes) = std::fs::read(p) {
+                self.stats.disk_reads += 1;
+                let b = SharedBytes::from(bytes);
+                self.mem.insert((key, host), b.clone());
+                return Some((b, Origin::Disk));
+            }
         }
         None
     }
@@ -196,7 +240,7 @@ impl ArtifactStore {
     /// disk (written to a temporary name, then renamed into place, so a reader
     /// never sees a torn file).
     pub fn insert(&mut self, key: u64, host: u32, bytes: &[u8]) {
-        self.mem.insert((key, host), Rc::from(bytes));
+        self.mem.insert((key, host), SharedBytes::from(bytes));
         #[cfg(feature = "std")]
         if let Some(p) = self.path(key, host) {
             let tmp = p.with_extension(alloc::format!("tmp{}", std::process::id()));
@@ -209,7 +253,7 @@ impl ArtifactStore {
     }
 
     /// The raw bytes cached for `(key, host)`, if any.
-    pub fn get(&mut self, key: u64, host: u32) -> Option<Rc<[u8]>> {
+    pub fn get(&mut self, key: u64, host: u32) -> Option<SharedBytes> {
         self.fetch(key, host).map(|(b, _)| b)
     }
 
@@ -249,7 +293,9 @@ impl ArtifactStore {
     /// The compiled program for `source`: from the cache, or by `compile` (and
     /// cached), applying the version / checksum / byte-order rules of the
     /// module docs. The returned program is always safe to run: a cached one
-    /// passed its checksum (memory tier) or the verifier.
+    /// passed its checksum (memory tier) or the verifier, and its bodies are
+    /// verified as they fault in. A cached program is loaded **lazily** from
+    /// the cached bytes, which every load of the entry shares (module docs).
     ///
     /// # Errors
     /// Whatever `compile` returns when the source has to be compiled.
@@ -297,20 +343,30 @@ impl ArtifactStore {
 
     /// Decodes a cached `KTBC` entry: trusted (checksum) or verified per its
     /// origin; a foreign-order entry filed under this host is converted.
-    fn decode_bytecode(&mut self, bytes: &[u8], origin: Origin) -> Result<Vec<FnProto>, Stale> {
+    fn decode_bytecode(
+        &mut self,
+        bytes: &SharedBytes,
+        origin: Origin,
+    ) -> Result<Vec<FnProto>, Stale> {
         use crate::bytecode::DecodeError as D;
         let classify = |e: D| match e {
             D::BadVersion(_) | D::BadMagic => Stale::Version,
             D::Corrupt | D::Truncated => Stale::Corrupt,
             _ => Stale::Invalid,
         };
-        let protos = crate::bytecode::deserialize(bytes).map_err(classify)?;
         let native =
             crate::bytecode::artifact_order(bytes).map_err(classify)? == ByteOrder::native();
         if !self.trusted(origin) || !native {
+            // First sight of bytes from outside (or of another order): verify
+            // the whole program once, so a bad entry is replaced now rather
+            // than failing a body at its first call.
+            let protos = crate::bytecode::deserialize(bytes).map_err(classify)?;
             crate::bytecode::verify(&protos).map_err(|_| Stale::Invalid)?;
+            if !native {
+                return Ok(protos);
+            }
         }
-        Ok(protos)
+        crate::bytecode::deserialize_lazy(bytes.clone()).map_err(classify)
     }
 
     /// Caches a `KSNP` snapshot artifact under its own content key and the
@@ -330,7 +386,7 @@ impl ArtifactStore {
     /// entry if it is intact, else another order's converted once and
     /// re-cached. `None` when nothing (usable) is cached — a corrupt entry is
     /// dropped from both tiers, so the caller re-snapshots.
-    pub fn load_snapshot(&mut self, key: u64) -> Option<(Rc<[u8]>, LoadOutcome)> {
+    pub fn load_snapshot(&mut self, key: u64) -> Option<(SharedBytes, LoadOutcome)> {
         let host = host_tag();
         if let Some((bytes, _)) = self.fetch(key, host) {
             if crate::snapshot::artifact_order(&bytes) == Ok(ByteOrder::native()) {
@@ -346,7 +402,7 @@ impl ArtifactStore {
             Ok(native) => {
                 self.insert(key, host, &native);
                 self.stats.conversions += 1;
-                Some((Rc::from(native), LoadOutcome::Converted))
+                Some((SharedBytes::from(native), LoadOutcome::Converted))
             }
             Err(_) => {
                 self.purge(key);

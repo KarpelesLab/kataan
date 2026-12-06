@@ -215,7 +215,7 @@ fn finish_eval_proto(mut c: Compiler, n_captures: usize) -> FnProto {
         rest_from: None,
         is_async: false,
         length: 0,
-        ops: core::mem::take(&mut c.ops),
+        ops: core::mem::take(&mut c.ops).into(),
         name: String::new(),
         legacy: false,
         class_ctor: false,

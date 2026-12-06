@@ -330,7 +330,7 @@ fn untail(p: &FnProto) -> (FnProto, Vec<usize>) {
         }
     }
     let mut q = p.clone();
-    q.ops = ops;
+    q.ops = ops.into();
     q.n_regs += 1;
     (q, new_of)
 }
@@ -521,7 +521,7 @@ fn site_body(c: Candidate<'_>) -> Site<'_> {
                     _ => None,
                 })
                 .collect();
-            p.ops = e.ops;
+            p.ops = e.ops.into();
             p.n_regs = e.n_regs;
             let mut derived = e.derived;
             derived.extend(own);

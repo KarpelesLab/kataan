@@ -13333,7 +13333,7 @@ mod tests {
         })
         .expect("inlined");
         let mut p = f.clone();
-        p.ops = e.ops;
+        p.ops = e.ops.into();
         p.n_regs = e.n_regs;
         let (ops, ..) = crate::jit::lower_nbvm_generic(&p).expect("generic");
         let mut regions = plan_regions(&ops, &p.ops, &[], p.n_regs);
@@ -13423,7 +13423,7 @@ mod tests {
         assert!(
             crate::jit::lower_nbvm_generic(&{
                 let mut p = f.clone();
-                p.ops = e.ops;
+                p.ops = e.ops.into();
                 p.n_regs = e.n_regs;
                 p
             })
@@ -13456,7 +13456,7 @@ mod tests {
         })
         .expect("inlined");
         let mut p = f.clone();
-        p.ops = e.ops;
+        p.ops = e.ops.into();
         p.n_regs = e.n_regs;
         let (ops, ..) = crate::jit::lower_nbvm_generic(&p).expect("generic");
         let mut regions = plan_regions(&ops, &p.ops, &[], p.n_regs);

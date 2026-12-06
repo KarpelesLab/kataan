@@ -251,6 +251,7 @@ fn mutated_bytecode_never_panics() {
     let corpus = bytecode_corpus();
     let mut rng = Rng(seed());
     let (mut loaded, mut ran, mut tried) = (0usize, 0usize, 0usize);
+    let (mut lazy_loaded, mut lazy_ran) = (0usize, 0usize);
     for (ci, art) in corpus.iter().enumerate() {
         let donor = &corpus[(ci + 1) % corpus.len()][HEADER_LEN..];
         for _ in 0..rounds() {
@@ -285,10 +286,39 @@ fn mutated_bytecode_never_panics() {
                         }
                     }
                 }
+                // The lazy loader (`FLAG_BODY_INDEX`): headers now, each body
+                // decoded and verified when it first runs.
+                let shared = kataan::artifact::SharedBytes::from(bytes.clone());
+                let r = catch_unwind(AssertUnwindSafe(|| {
+                    kataan::bytecode::deserialize_lazy(shared)
+                }));
+                let Ok(r) = r else {
+                    crash(&bytes, "deserialize_lazy");
+                };
+                if let Ok(protos) = r {
+                    lazy_loaded += 1;
+                    if may_run && lazy_ran < 400 {
+                        lazy_ran += 1;
+                        if catch_unwind(AssertUnwindSafe(|| run_guarded(&protos))).is_err() {
+                            crash(&bytes, "running lazily loaded bytecode");
+                        }
+                        // Fault in whatever did not run: every body decodes or
+                        // becomes a throw.
+                        let all = catch_unwind(AssertUnwindSafe(|| {
+                            protos.iter().map(|p| p.ops.len()).sum::<usize>()
+                        }));
+                        if all.is_err() {
+                            crash(&bytes, "faulting in lazy bodies");
+                        }
+                    }
+                }
             }
         }
     }
-    eprintln!("bytecode fuzz: {tried} mutants, {loaded} verified, {ran} run");
+    eprintln!(
+        "bytecode fuzz: {tried} mutants, {loaded} verified, {ran} run; \
+         lazy: {lazy_loaded} loaded, {lazy_ran} run"
+    );
 }
 
 /// Snapshot corpus: `(program, snapshot)` — the restore target runs the same

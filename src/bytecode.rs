@@ -39,6 +39,7 @@ const MAGIC: &[u8; 4] = b"KTBC";
 /// |---|---|
 /// | 4 | the `EXT` (255) opcode prefix exists; `Op::CallSpreadMid` moved from primary tag 232 to extended sub-op 0 |
 /// | 5 | the common [`crate::artifact`] envelope (byte order, flags, payload length, FNV-1a checksum) replaces `magic + u16 LE version`; integers in the writer's byte order; each proto record gains a `kind` byte (generator / class constructor / derived constructor) after `is_async`; trailing bytes are an error |
+/// | 5 + flag 1 | [`FLAG_BODY_INDEX`]: a `u32` body byte length after each record's op count, for lazy loading ([`deserialize_lazy`]); additive — flagless v5 artifacts still load, and older builds reject the flag (`BadFlags` → recompile) |
 const VERSION: u16 = 5;
 
 // --- opcode tag allocation ---------------------------------------------------
@@ -380,19 +381,39 @@ pub fn verify(protos: &[FnProto]) -> Result<(), VerifyError> {
     }
     for (i, p) in protos.iter().enumerate() {
         verify_header(i as u32, p)?;
-        for (pc, op) in p.ops.iter().enumerate() {
-            verify_op(op, p.n_regs, num_funcs, p.ops.len())?;
-            let ok = match op {
-                Op::GeneratorStart
-                | Op::Yield { .. }
-                | Op::YieldResume { .. }
-                | Op::YieldDelegate { .. } => p.is_generator,
-                Op::Await { .. } => p.is_async,
-                _ => true,
-            };
-            if !ok {
-                return Err(VerifyError::Suspension { func: i as u32, pc });
-            }
+        verify_body(
+            i as u32,
+            p.is_generator,
+            p.is_async,
+            p.n_regs,
+            num_funcs,
+            &p.ops,
+        )?;
+    }
+    Ok(())
+}
+
+/// The per-op half of [`verify`] for one function's body.
+fn verify_body(
+    func: u32,
+    is_generator: bool,
+    is_async: bool,
+    n_regs: usize,
+    num_funcs: usize,
+    ops: &[Op],
+) -> Result<(), VerifyError> {
+    for (pc, op) in ops.iter().enumerate() {
+        verify_op(op, n_regs, num_funcs, ops.len())?;
+        let ok = match op {
+            Op::GeneratorStart
+            | Op::Yield { .. }
+            | Op::YieldResume { .. }
+            | Op::YieldDelegate { .. } => is_generator,
+            Op::Await { .. } => is_async,
+            _ => true,
+        };
+        if !ok {
+            return Err(VerifyError::Suspension { func, pc });
         }
     }
     Ok(())
@@ -1316,11 +1337,216 @@ pub fn serialize_in(protos: &[FnProto], order: ByteOrder) -> Vec<u8> {
         w_usize(p.length, &mut out);
         w_str(&p.name, &mut out);
         w_u32(p.ops.len() as u32, &mut out);
+        // The body's byte length (`FLAG_BODY_INDEX`), patched once written,
+        // so a lazy loader can step over a body without decoding it.
+        let at = out.buf.len();
+        w_u32(0, &mut out);
         for op in &p.ops {
             write_op(op, &mut out);
         }
+        let body_len = (out.buf.len() - at - 4) as u32;
+        out.buf[at..at + 4].copy_from_slice(&order.u32_bytes(body_len));
     }
-    crate::artifact::seal(MAGIC, order, VERSION, 0, &out.buf)
+    crate::artifact::seal(MAGIC, order, VERSION, FLAG_BODY_INDEX, &out.buf)
+}
+
+/// Envelope flag: every proto record's op count is followed by its body's
+/// byte length (`u32`), so a loader can index the bodies without decoding
+/// them ([`deserialize_lazy`]). Written by every serializer of this build;
+/// an artifact without it (an older build's) still decodes eagerly.
+pub const FLAG_BODY_INDEX: u32 = 1;
+
+/// A proto record's header: everything before its body.
+struct ProtoHeader {
+    n_regs: usize,
+    n_params: usize,
+    n_captures: usize,
+    rest_from: Option<usize>,
+    is_async: bool,
+    kind: u8,
+    length: usize,
+    name: String,
+    n_ops: usize,
+    /// The body's byte length (`FLAG_BODY_INDEX` artifacts).
+    body_len: Option<usize>,
+}
+
+impl ProtoHeader {
+    fn read(r: &mut Reader, indexed: bool) -> Result<Self, DecodeError> {
+        let n_regs = r.usize()?;
+        let n_params = r.usize()?;
+        let n_captures = r.usize()?;
+        let rest_from = match r.u8()? {
+            0 => None,
+            1 => Some(r.usize()?),
+            t => return Err(DecodeError::BadTag(t)),
+        };
+        let is_async = r.boolean()?;
+        let kind = r.u8()?;
+        if kind & !(PROTO_GENERATOR | PROTO_CLASS_CTOR | PROTO_DERIVED) != 0 {
+            return Err(DecodeError::BadTag(kind));
+        }
+        let length = r.usize()?;
+        let name = r.string()?;
+        let n_ops = r.u32()? as usize;
+        let body_len = if indexed {
+            Some(r.u32()? as usize)
+        } else {
+            None
+        };
+        Ok(ProtoHeader {
+            n_regs,
+            n_params,
+            n_captures,
+            rest_from,
+            is_async,
+            kind,
+            length,
+            name,
+            n_ops,
+            body_len,
+        })
+    }
+
+    fn into_proto(self, ops: crate::nbvm::Body) -> FnProto {
+        FnProto {
+            ops,
+            n_regs: self.n_regs,
+            n_params: self.n_params,
+            n_captures: self.n_captures,
+            rest_from: self.rest_from,
+            is_async: self.is_async,
+            length: self.length,
+            name: self.name,
+            legacy: false,
+            class_ctor: self.kind & PROTO_CLASS_CTOR != 0,
+            derived: self.kind & PROTO_DERIVED != 0,
+            is_generator: self.kind & PROTO_GENERATOR != 0,
+            source_span: None,
+            source: None,
+            tier: Default::default(),
+        }
+    }
+}
+
+/// Decodes `n_ops` ops from `r`, clamping the reservation to the input.
+fn read_ops(r: &mut Reader, n_ops: usize) -> Result<Vec<Op>, DecodeError> {
+    // The smallest op record is a single tag byte, so `remaining()` bounds
+    // the count of ops the buffer could actually contain.
+    let mut ops = Vec::with_capacity(n_ops.min(r.remaining()));
+    for _ in 0..n_ops {
+        ops.push(read_op(r)?);
+    }
+    Ok(ops)
+}
+
+/// Loads a `KTBC` artifact **lazily**: the envelope (version, length,
+/// checksum) and every proto header are checked and verified now; each body
+/// stays a byte range of `bytes` until it is first read — normally its
+/// function's first call — when it is decoded *and verified*
+/// ([`verify`]'s per-op checks), so lazily loaded code is as checked as
+/// [`deserialize_verified`]'s. A body that fails then runs as a `TypeError`
+/// throw (its bytes passed the checksum, so only a writer bug or a forged
+/// artifact gets there). Every loader of the same `bytes` shares them.
+///
+/// An artifact without [`FLAG_BODY_INDEX`] (an older build's) loads eagerly
+/// and fully verified.
+///
+/// # Errors
+/// [`DecodeError`] for a bad envelope, a malformed header or a header failing
+/// verification ([`DecodeError::Unverified`]).
+pub fn deserialize_lazy(bytes: crate::artifact::SharedBytes) -> Result<Vec<FnProto>, DecodeError> {
+    crate::legacy_reach::note();
+    let (h, payload) = crate::artifact::open(&bytes, MAGIC, VERSION, FLAG_BODY_INDEX)?;
+    if h.flags & FLAG_BODY_INDEX == 0 {
+        let protos = deserialize(&bytes)?;
+        verify(&protos)?;
+        return Ok(protos);
+    }
+    let base = crate::artifact::HEADER_LEN;
+    let mut r = Reader {
+        bytes: payload,
+        pos: 0,
+        order: h.order,
+    };
+    let n = r.u32()? as usize;
+    if n == 0 {
+        return Err(VerifyError::Empty.into());
+    }
+    let mut protos = Vec::with_capacity(n.min(r.remaining() / MIN_PROTO_BYTES));
+    for func in 0..n {
+        let hd = ProtoHeader::read(&mut r, true)?;
+        let body_len = hd.body_len.unwrap_or(0);
+        let start = r.pos;
+        r.take(body_len)?;
+        let lazy = crate::nbvm::body::LazyBody {
+            bytes: bytes.clone(),
+            start: base + start,
+            end: base + start + body_len,
+            n_ops: hd.n_ops,
+            order: h.order,
+            n_regs: hd.n_regs,
+            num_funcs: n,
+            func: func as u32,
+            is_generator: hd.kind & PROTO_GENERATOR != 0,
+            is_async: hd.is_async,
+        };
+        let p = hd.into_proto(crate::nbvm::Body::lazy(lazy));
+        verify_header(func as u32, &p)?;
+        protos.push(p);
+    }
+    if r.remaining() != 0 {
+        return Err(DecodeError::TrailingBytes);
+    }
+    Ok(protos)
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static LAZY_FAULTS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// How many lazily loaded function bodies this thread has faulted in
+/// (decoded on first use, see [`deserialize_lazy`]) — a diagnostic for
+/// checking that a load decodes only what runs.
+#[cfg(feature = "std")]
+#[must_use]
+pub fn lazy_body_faults() -> u64 {
+    LAZY_FAULTS.with(core::cell::Cell::get)
+}
+
+/// Decodes and verifies a lazy body (see [`deserialize_lazy`]); a body that
+/// fails becomes one that throws.
+pub(crate) fn fault_in_body(src: &crate::nbvm::body::LazyBody) -> Vec<Op> {
+    #[cfg(feature = "std")]
+    LAZY_FAULTS.with(|c| c.set(c.get() + 1));
+    let decoded = (|| -> Result<Vec<Op>, ()> {
+        let bytes = src.bytes.get(src.start..src.end).ok_or(())?;
+        let mut r = Reader {
+            bytes,
+            pos: 0,
+            order: src.order,
+        };
+        let ops = read_ops(&mut r, src.n_ops).map_err(|_| ())?;
+        if r.remaining() != 0 || ops.len() != src.n_ops {
+            return Err(());
+        }
+        verify_body(
+            src.func,
+            src.is_generator,
+            src.is_async,
+            src.n_regs,
+            src.num_funcs,
+            &ops,
+        )
+        .map_err(|_| ())?;
+        Ok(ops)
+    })();
+    decoded.unwrap_or_else(|()| {
+        alloc::vec![Op::ThrowTypeError {
+            msg: alloc::format!("corrupt bytecode body (function {})", src.func),
+        }]
+    })
 }
 
 impl From<crate::artifact::EnvelopeError> for DecodeError {
@@ -1341,8 +1567,16 @@ impl From<crate::artifact::EnvelopeError> for DecodeError {
 /// # Errors
 /// [`DecodeError`] for an envelope this build does not accept.
 pub fn artifact_order(bytes: &[u8]) -> Result<ByteOrder, DecodeError> {
-    Ok(crate::artifact::open(bytes, MAGIC, VERSION, 0)?.0.order)
+    Ok(
+        crate::artifact::open(bytes, MAGIC, VERSION, FLAG_BODY_INDEX)?
+            .0
+            .order,
+    )
 }
+
+/// The smallest proto record: a fixed header (n_regs..n_ops, each a u32/u8)
+/// of at least this many bytes — bounds reservations on untrusted counts.
+const MIN_PROTO_BYTES: usize = 27;
 
 /// Reloads a compiled program from a `KTBC` artifact (either byte order),
 /// checking the envelope — version, exact payload length, checksum — and that
@@ -1358,7 +1592,8 @@ pub fn artifact_order(bytes: &[u8]) -> Result<ByteOrder, DecodeError> {
 pub fn deserialize(bytes: &[u8]) -> Result<Vec<FnProto>, DecodeError> {
     // (Code no lexer saw may read a legacy `f.caller`: `crate::legacy_reach`.)
     crate::legacy_reach::note();
-    let (h, payload) = crate::artifact::open(bytes, MAGIC, VERSION, 0)?;
+    let (h, payload) = crate::artifact::open(bytes, MAGIC, VERSION, FLAG_BODY_INDEX)?;
+    let indexed = h.flags & FLAG_BODY_INDEX != 0;
     let mut r = Reader {
         bytes: payload,
         pos: 0,
@@ -1368,51 +1603,16 @@ pub fn deserialize(bytes: &[u8]) -> Result<Vec<FnProto>, DecodeError> {
     // Do not pre-reserve on the untrusted count: a header claiming
     // `n = 0xFFFF_FFFF` would otherwise request a multi-hundred-GB reservation
     // that aborts the allocator before any proto bytes are read. Clamp to what
-    // the remaining input could possibly hold — the smallest proto record is a
-    // fixed header (n_regs..n_ops, each a u32/u8) of at least this many bytes.
-    const MIN_PROTO_BYTES: usize = 27;
+    // the remaining input could possibly hold.
     let mut protos = Vec::with_capacity(n.min(r.remaining() / MIN_PROTO_BYTES));
     for _ in 0..n {
-        let n_regs = r.usize()?;
-        let n_params = r.usize()?;
-        let n_captures = r.usize()?;
-        let rest_from = match r.u8()? {
-            0 => None,
-            1 => Some(r.usize()?),
-            t => return Err(DecodeError::BadTag(t)),
-        };
-        let is_async = r.boolean()?;
-        let kind = r.u8()?;
-        if kind & !(PROTO_GENERATOR | PROTO_CLASS_CTOR | PROTO_DERIVED) != 0 {
-            return Err(DecodeError::BadTag(kind));
+        let hd = ProtoHeader::read(&mut r, indexed)?;
+        let start = r.pos;
+        let ops = read_ops(&mut r, hd.n_ops)?;
+        if hd.body_len.is_some_and(|len| r.pos - start != len) {
+            return Err(DecodeError::Corrupt);
         }
-        let length = r.usize()?;
-        let name = r.string()?;
-        let n_ops = r.u32()? as usize;
-        // Clamp the op-vector reservation to the remaining input: the smallest
-        // op record is a single tag byte, so `remaining()` bounds the count of
-        // ops the buffer could actually contain.
-        let mut ops = Vec::with_capacity(n_ops.min(r.remaining()));
-        for _ in 0..n_ops {
-            ops.push(read_op(&mut r)?);
-        }
-        protos.push(FnProto {
-            ops,
-            n_regs,
-            n_params,
-            n_captures,
-            rest_from,
-            is_async,
-            length,
-            name,
-            legacy: false,
-            class_ctor: kind & PROTO_CLASS_CTOR != 0,
-            derived: kind & PROTO_DERIVED != 0,
-            is_generator: kind & PROTO_GENERATOR != 0,
-            source_span: None,
-            source: None,
-            tier: Default::default(),
-        });
+        protos.push(hd.into_proto(ops.into()));
     }
     if r.remaining() != 0 {
         return Err(DecodeError::TrailingBytes);
@@ -3655,7 +3855,7 @@ mod tests {
         // One proto: n_regs = 1, a single `Return { src: 9 }` — register 9 is
         // out of range, so the VM would index past its register file.
         let proto = FnProto {
-            ops: alloc::vec![Op::Return { src: 9 }],
+            ops: alloc::vec![Op::Return { src: 9 }].into(),
             n_regs: 1,
             n_params: 0,
             n_captures: 0,
@@ -3779,8 +3979,15 @@ mod tests {
         // A well-sealed payload with a byte after the last record.
         let mut padded = bytes[crate::artifact::HEADER_LEN..].to_vec();
         padded.push(0);
+        let padded = crate::artifact::seal(
+            MAGIC,
+            ByteOrder::native(),
+            VERSION,
+            FLAG_BODY_INDEX,
+            &padded,
+        );
         assert_eq!(
-            deserialize(&sealed(&padded)).unwrap_err(),
+            deserialize(&padded).unwrap_err(),
             DecodeError::TrailingBytes
         );
     }
@@ -3940,5 +4147,118 @@ mod tests {
             DecodeError::BadTag(232)
         );
         assert!(deserialize_verified(&artifact_with_ops(1, &[EXT, 0xff, 0xff])).is_err());
+    }
+
+    fn compiled(src: &str) -> Vec<FnProto> {
+        let program = Parser::parse_program(src).expect("parse");
+        crate::nbvm::compile_program(&program).expect("compile")
+    }
+
+    /// A lazily loaded program decodes only the bodies that run, each the
+    /// same ops the compiler made, all reading the one shared buffer.
+    #[cfg(feature = "std")]
+    #[test]
+    fn lazy_bodies_fault_in_on_first_call() {
+        let src = "function a() { return 1; } function b() { return a() + 2; } \
+                   function c(x) { return x * 3; } function d(n) { var s = 0; \
+                   for (var i = 0; i < n; i++) s += i; return s; } c(14)";
+        let protos = compiled(src);
+        assert!(protos.len() >= 5);
+        let bytes = crate::artifact::SharedBytes::from(serialize(&protos));
+        let lazy = deserialize_lazy(bytes.clone()).expect("lazy load");
+        assert_eq!(lazy.len(), protos.len());
+        for (l, p) in lazy.iter().zip(&protos) {
+            assert!(!l.ops.is_loaded(), "{} decoded at load", l.name);
+            assert_eq!(l.ops.len_hint(), p.ops.len());
+            assert_eq!(
+                (&l.name, l.n_regs, l.n_params),
+                (&p.name, p.n_regs, p.n_params)
+            );
+            assert!(crate::artifact::SharedBytes::ptr_eq(
+                l.ops.backing().expect("lazy"),
+                &bytes
+            ));
+        }
+        let before = lazy_body_faults();
+        let mut realm = Realm::new();
+        let (v, _) = crate::nbvm::run_program_capturing(&mut realm, &lazy, 0, &[]).expect("run");
+        assert_eq!(realm.to_display_string(v), "42");
+        let loaded: Vec<&str> = lazy
+            .iter()
+            .filter(|p| p.ops.is_loaded())
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(loaded.len(), 2, "only the body and `c` ran: {loaded:?}");
+        assert!(loaded.contains(&"c"));
+        assert_eq!(lazy_body_faults() - before, 2);
+        // Each body decodes to exactly what was compiled.
+        for (l, p) in lazy.iter().zip(&protos) {
+            assert_eq!(
+                alloc::format!("{:?}", *l.ops),
+                alloc::format!("{:?}", *p.ops)
+            );
+        }
+        // The eager decoder reads the same artifact to the same program.
+        assert_eq!(serialize(&deserialize(&bytes).unwrap()), serialize(&lazy));
+    }
+
+    /// A lazy body that fails its (fault-time) verification runs as a throw,
+    /// never as out-of-bounds code; a bad header is refused at load.
+    #[test]
+    fn a_corrupt_lazy_body_throws_instead_of_running() {
+        let mut protos = compiled("function f(x) { return x + 1; } f(1)");
+        let fid = protos.iter().position(|p| p.name == "f").expect("f");
+        let bad_reg = protos[fid].n_regs as u16 + 7;
+        protos[fid].ops.insert(0, Op::Return { src: bad_reg });
+        let bytes = crate::artifact::SharedBytes::from(serialize(&protos));
+        assert!(
+            deserialize_verified(&bytes).is_err(),
+            "the eager verifier refuses it"
+        );
+        let lazy = deserialize_lazy(bytes).expect("headers are fine");
+        let mut realm = Realm::new();
+        let r = crate::nbvm::run_program_capturing(&mut realm, &lazy, 0, &[]);
+        assert!(r.is_err(), "the bad body must throw, not run");
+        assert!(matches!(lazy[fid].ops[0], Op::ThrowTypeError { .. }));
+
+        let mut p2 = compiled("1");
+        p2[0].n_regs = MAX_FRAME_REGS + 1;
+        let b2 = crate::artifact::SharedBytes::from(serialize(&p2));
+        assert!(matches!(
+            deserialize_lazy(b2),
+            Err(DecodeError::Unverified(VerifyError::Header { .. }))
+        ));
+    }
+
+    /// An artifact of an older writer (no body index) still loads, eagerly.
+    #[test]
+    fn flagless_artifacts_load_eagerly() {
+        let protos = compiled("var t = 0; for (var i = 0; i < 5; i++) t += i; t");
+        // Re-seal the payload without the body lengths: decode, re-encode by
+        // hand the v5 way (no index), seal with flags 0.
+        let mut out = Out::new(ByteOrder::native());
+        w_u32(protos.len() as u32, &mut out);
+        for p in &protos {
+            w_usize(p.n_regs, &mut out);
+            w_usize(p.n_params, &mut out);
+            w_usize(p.n_captures, &mut out);
+            w_u8(0, &mut out);
+            w_bool(p.is_async, &mut out);
+            w_u8(0, &mut out);
+            w_usize(p.length, &mut out);
+            w_str(&p.name, &mut out);
+            w_u32(p.ops.len() as u32, &mut out);
+            for op in &p.ops {
+                write_op(op, &mut out);
+            }
+        }
+        let old = crate::artifact::seal(MAGIC, ByteOrder::native(), VERSION, 0, &out.buf);
+        let eager = deserialize(&old).expect("flagless decodes");
+        assert_eq!(serialize(&eager), serialize(&protos));
+        let lazy = deserialize_lazy(old.into()).expect("falls back to eager");
+        assert!(lazy.iter().all(|p| p.ops.is_loaded()));
+        let mut realm = Realm::new();
+        let (v, _) = crate::nbvm::run_program_capturing(&mut realm, &lazy, 0, &[]).expect("run");
+        assert_eq!(realm.to_display_string(v), "10");
     }
 }

@@ -1842,7 +1842,7 @@ impl super::JitProto {
             return None;
         }
         // The body's own copy of the bytecode: the code points into it.
-        let bytecode: alloc::boxed::Box<[Op]> = proto.ops.clone().into_boxed_slice();
+        let bytecode: alloc::boxed::Box<[Op]> = proto.ops.to_vec().into_boxed_slice();
         let kind = (proto.is_async, proto.is_generator);
         let mut entries = osr_entries(&bytecode);
         entries.extend(resume_pcs(&bytecode, kind.0, kind.1));

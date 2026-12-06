@@ -47,6 +47,8 @@ pub(crate) mod array_hof;
 pub(crate) fn array_species_is_default(realm: &Realm, h: Handle) -> bool {
     array_hof::default_species(realm, h)
 }
+pub mod body;
+pub use body::Body;
 mod fn_table;
 pub use fn_table::{FnTable, ProtoVec};
 mod free_memo;
@@ -1231,7 +1233,7 @@ impl core::ops::Deref for FnSource {
 /// compiled.
 pub(crate) fn placeholder_proto() -> FnProto {
     FnProto {
-        ops: Vec::new(),
+        ops: Body::default(),
         n_regs: 0,
         n_params: 0,
         n_captures: 0,
@@ -1264,8 +1266,9 @@ pub fn fresh_private_name_id() -> u64 {
 /// number of leading registers that receive call arguments.
 #[derive(Clone, Debug)]
 pub struct FnProto {
-    /// The instruction stream.
-    pub ops: Vec<Op>,
+    /// The instruction stream (decoded on first use for a function loaded
+    /// lazily from an artifact, see [`Body`]).
+    pub ops: Body,
     /// Total registers the body uses.
     pub n_regs: usize,
     /// Parameters, bound to registers `0..n_params` on entry.
@@ -19800,7 +19803,7 @@ impl Compiler {
             rest_from,
             is_async,
             length,
-            ops: c.ops,
+            ops: c.ops.into(),
             name: alloc::string::String::new(),
             legacy: !strict && !is_arrow && !is_async && !is_main && !is_generator,
             class_ctor: class_ctor.is_some(),
@@ -20195,7 +20198,7 @@ impl Compiler {
             rest_from,
             is_async,
             length,
-            ops: core::mem::take(&mut c.ops),
+            ops: core::mem::take(&mut c.ops).into(),
             name: alloc::string::String::new(),
             legacy: !strict && !is_arrow && !is_async && !is_main && !is_generator,
             class_ctor,
@@ -26380,7 +26383,7 @@ impl Compiler {
         let id = {
             let mut p = self.protos.borrow_mut();
             p.push(FnProto {
-                ops: Vec::new(),
+                ops: Body::default(),
                 n_regs: 0,
                 n_params: 0,
                 n_captures: 0,
@@ -31155,7 +31158,7 @@ mod tests {
                 .find(|p| p.n_params == 1)
                 .expect("the function")
                 .ops
-                .clone()
+                .to_vec()
         };
         let folded = compile(
             "function sum(v) { const ks = ['x', 'y', 'z']; let s = 0; \
@@ -33212,7 +33215,7 @@ mod generic_jit_tests {
         let mut funcs = compile_program(&program).expect("compile helpers");
         let f_id = funcs.len();
         funcs.push(FnProto {
-            ops: alloc::vec![Op::AddValue { dst: 3, a: 0, b: 1 }, Op::Return { src: 3 },],
+            ops: alloc::vec![Op::AddValue { dst: 3, a: 0, b: 1 }, Op::Return { src: 3 },].into(),
             n_regs: 4,
             n_params: 2,
             n_captures: 0,
@@ -33409,7 +33412,7 @@ mod generic_jit_tests {
     ) -> usize {
         let id = funcs.len();
         funcs.push(FnProto {
-            ops,
+            ops: ops.into(),
             n_regs,
             n_params,
             n_captures: 0,
