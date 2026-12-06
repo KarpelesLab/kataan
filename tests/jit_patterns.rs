@@ -490,3 +490,133 @@ fn for_in_enumeration() {
     same_everywhere(source, WANT_FORIN);
 }
 const WANT_FORIN: &str = "getq|getq|8444636|eabd|trap|trap|n2m1n2m1|v2\n";
+
+/// [`same_everywhere`], and under the collector's verification with
+/// frequent collections (an eager JIT).
+fn same_everywhere_gc(source: &str, want: &str) {
+    same_everywhere(source, want);
+    let (got, err) = run(
+        source,
+        &[
+            ("KATAAN_JIT", "eager"),
+            ("KATAAN_GC_VERIFY", "panic"),
+            ("KATAAN_GC_THRESHOLD", "256"),
+        ],
+    );
+    assert_eq!(got, want, "gc verify: stderr: {err}");
+}
+
+/// Recursive bodies whose only global accesses are reads outside loops
+/// (each read checks the binding epoch itself, `global_persist::
+/// epoch_direct_enabled`) while the bindings change under them: a new
+/// value, a getter on the global object, a deleted and re-added property,
+/// a `var` declared by later script text. And bodies that never read their
+/// `this` (the native-call entry skips storing it).
+#[test]
+fn call_heavy_global_reads_and_unread_this() {
+    let source = r#"
+        const log = [];
+        function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+        function tw(n) { return n < 1 ? base : tw(n - 1) + step; }
+        var base = 1, step = 2;
+        let acc = 0;
+        for (let r = 0; r < 40; r++) acc = (acc + fib(12) + tw(8)) | 0;
+        log.push(acc);
+        // The binding's value changes: the read sees it at once.
+        const realFib = fib;
+        fib = function (n) { log.push('swapped ' + n); return 7; };
+        log.push(realFib(3));
+        fib = realFib;
+        step = 5; log.push(tw(3));
+        // A new global binding, then a getter on the global object.
+        globalThis.extra = 1;
+        function readsExtra(n) { return n < 1 ? extra : readsExtra(n - 1) + extra; }
+        for (let r = 0; r < 30; r++) acc = (acc + readsExtra(5)) | 0;
+        log.push(acc);
+        let calls = 0;
+        Object.defineProperty(globalThis, 'extra', { get() { calls++; return 10; }, configurable: true });
+        log.push(readsExtra(3), calls);
+        delete globalThis.extra;
+        try { readsExtra(2); } catch (e) { log.push(e.constructor.name); }
+        globalThis.extra = 3;
+        log.push(readsExtra(2));
+        // Declared by later script text (indirect eval): a new global binding.
+        function later(n) { return n < 1 ? (typeof lateVar) : later(n - 1); }
+        for (let r = 0; r < 30; r++) later(3);
+        (0, eval)('var lateVar = 1;');
+        log.push(later(3));
+        // A lexical global declared by later script text shadows nothing it reads.
+        function lex(n) { return n < 1 ? (typeof lateLet === 'undefined' ? 'u' : lateLet) : lex(n - 1); }
+        for (let r = 0; r < 30; r++) lex(2);
+        (0, eval)('globalThis.lateLet = "prop";');
+        log.push(lex(2));
+        // `this` the body never reads, under sloppy and strict calls.
+        function noThis(n) { return n < 2 ? n : noThis(n - 1) + noThis(n - 2); }
+        let t = 0;
+        for (let r = 0; r < 30; r++) t += noThis.call({ k: r }, 10) + noThis.call(r, 9) + noThis(8);
+        log.push(t);
+        const o = { m(n) { return n < 2 ? 1 : this.m(n - 1) + o.m(n - 2); }, k(n) { return n < 2 ? 1 : o.k(n - 1) + o.k(n - 2); } };
+        let u = 0;
+        for (let r = 0; r < 30; r++) u += o.m(9) + o.k(9);
+        log.push(u);
+        console.log(log.join('|'));
+    "#;
+    let want = "6440|swapped 2|swapped 1|14|16|6620|40|4|ReferenceError|9|number|prop|3300|3300\n";
+    same_everywhere_gc(source, want);
+}
+
+/// A polymorphic method call whose inherited method several receiver
+/// layouts reach (the inlined guard's further memos per way, `call_seq::
+/// InlineEmit::alt_memos`), with the method replaced, shadowed by a
+/// subclass's own and by an accessor, an instance's own `area`, a receiver
+/// whose prototype changed, and a throw from one way mid-loop.
+#[test]
+fn polymorphic_inherited_method_memos() {
+    let source = r#"
+        const log = [];
+        class Shape { constructor(id) { this.id = id; } area() { return 1; } }
+        class Rect extends Shape { constructor(id, w) { super(id); this.w = w; } area() { return this.w * 2; } }
+        class Square extends Rect { constructor(id, w) { super(id, w); this.kind = 2; } }
+        class Plain extends Rect {}
+        class Tall extends Rect { constructor(id, w) { super(id, w); this.h = 3; this.d = 4; } }
+        class Circle extends Shape { constructor(id, r) { super(id); this.r = r; } area() { return this.r * 3; } }
+        function make(i) {
+          switch (i % 5) {
+            case 0: return new Rect(i, i & 7);
+            case 1: return new Square(i, i & 3);
+            case 2: return new Circle(i, i & 5);
+            case 3: return new Plain(i, 2);
+            default: return new Tall(i, 1);
+          }
+        }
+        function total(n, from) { let s = 0; for (let i = from; i < from + n; i++) s = (s + make(i).area()) | 0; return s; }
+        log.push(total(4000, 0));
+        // The inherited method replaced on the prototype the memos read.
+        const realArea = Rect.prototype.area;
+        Rect.prototype.area = function () { return 100; };
+        log.push(total(10, 0));
+        Rect.prototype.area = realArea;
+        log.push(total(10, 0));
+        // One subclass gets its own method; then an accessor.
+        Square.prototype.area = function () { return -1; };
+        log.push(total(10, 0));
+        delete Square.prototype.area;
+        log.push(total(10, 0));
+        let got = 0;
+        Object.defineProperty(Plain.prototype, 'area', { get() { got++; return () => 1000; }, configurable: true });
+        log.push(total(10, 0), got);
+        delete Plain.prototype.area;
+        // An instance with its own `area`, and a receiver whose prototype changes.
+        const odd = new Rect(1, 1); odd.area = () => 5;
+        const moved = new Square(2, 2); Object.setPrototypeOf(moved, Circle.prototype); moved.r = 7;
+        let s = 0;
+        for (let i = 0; i < 2000; i++) { s = (s + make(i).area()) | 0; if (i % 500 === 0) s = (s + odd.area() + moved.area()) | 0; }
+        log.push(s);
+        // Throwing method on one class mid-loop.
+        Circle.prototype.area = function () { if (this.id === 1502) throw new Error('boom ' + this.id); return 0; };
+        try { log.push(total(3000, 0)); } catch (e) { log.push(e.message); }
+        console.log(log.join('|'));
+    "#;
+    let want = "18800|815|43|35|43|2035|2|9504|boom 1502\n";
+    same_everywhere_gc(source, want);
+}

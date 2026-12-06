@@ -1693,7 +1693,8 @@ pub(crate) fn emit_native_entry(
         a.g_store(r::RBX, slot(i)?, r::RAX);
     }
     let this_slot = n_params + n_caps;
-    if this_slot < n_regs {
+    // (Not into a `this` register no op reads: `fill` says so.)
+    if this_slot < n_regs && fill[this_slot] {
         a.g_store(r::RBX, slot(this_slot)?, r::R9);
     }
     // The objects made from every argument passed (`argc` in `rdx`, `argv`
@@ -3827,7 +3828,40 @@ pub(crate) fn poly_miss_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_POLYMISS").is_none_or(|v| v != "0"))
 }
 
+/// The most further guard memos a way keeps ([`InlineEmit::alt_memos`]).
+const GUARD_ALTS: usize = 2;
+
+/// Whether an inlined method call's guard keeps further memos per way
+/// ([`InlineEmit::alt_memo`]); `KATAAN_JIT_GUARD2=0` turns it off (read
+/// once per process).
+pub(crate) fn guard_alt_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_GUARD2").is_none_or(|v| v != "0"))
+}
+
 impl InlineEmit<'_> {
+    /// Way `w`'s **further** guard memos, by their indices in
+    /// [`CallSite::guard`] (those the site's ways and its other memo leave
+    /// unused, dealt to the ways from the end): a way whose callee several
+    /// receiver layouts reach (the classes that inherit one method) keeps
+    /// the last few layouts, so a loop over objects of a few classes does
+    /// not refill the one memo on every call. A fill shifts the memos down
+    /// by one, the first into the second and so on, before it fills the
+    /// first ([`emit_guard_fill`]); each holds only what the first held, so
+    /// way `w`'s callee, under the same proofs.
+    fn alt_memos(&self, w: usize, ways: usize) -> alloc::vec::Vec<usize> {
+        if !guard_alt_enabled() || !matches!(self.callee, CalleeSrc::Method { .. }) || ways == 0 {
+            return alloc::vec::Vec::new();
+        }
+        (ways + 1..crate::ic::CalleeHint::POLY_MAX)
+            .rev()
+            .enumerate()
+            .filter(|&(k, _)| k % ways == w)
+            .map(|(_, i)| i)
+            .take(GUARD_ALTS)
+            .collect()
+    }
+
     /// A polymorphic method site's **other** memo, by its index in
     /// [`CallSite::guard`] (the one after its ways'), kept by its first
     /// way's guard: a [`GuardMemo`] whose lookup found a callee value
@@ -4551,17 +4585,23 @@ fn emit_guard_fast(
     let g = |w: usize, f: usize| {
         site_off(offset_of!(CallSite, guard) + w * core::mem::size_of::<GuardMemo>() + f)
     };
-    let found: alloc::vec::Vec<Label> = (0..ways).map(|_| a.new_label()).collect();
+    // (memo index, way, its label): each way's memo, then the second
+    // memos (`InlineEmit::alt_memo`).
+    let memos: alloc::vec::Vec<(usize, usize)> = (0..ways)
+        .map(|w| (w, w))
+        .chain((0..ways).flat_map(|w| e.alt_memos(w, ways).into_iter().map(move |m| (m, w))))
+        .collect();
+    let found: alloc::vec::Vec<Label> = memos.iter().map(|_| a.new_label()).collect();
     let lk = |w: usize, f: usize| g(w, offset_of!(GuardMemo, lookup) + f);
     a.dbg_mark("g-fast");
     a.g_load(r::RAX, r::RCX, jl.off_shape);
     a.g_load(r::RDX, r::RCX, jl.props.off_proto);
     a.g_movabs(r::R11, e.memo as u64);
-    for (w, &f) in found.iter().enumerate() {
+    for (&(m, _), &f) in memos.iter().zip(&found) {
         let next = a.new_label();
-        a.g_cmp_mem(r::RAX, r::R11, lk(w, offset_of!(LookupMemo, shape)));
+        a.g_cmp_mem(r::RAX, r::R11, lk(m, offset_of!(LookupMemo, shape)));
         a.g_jcc(cc::NE, next);
-        a.g_cmp_mem(r::RDX, r::R11, lk(w, offset_of!(LookupMemo, proto)));
+        a.g_cmp_mem(r::RDX, r::R11, lk(m, offset_of!(LookupMemo, proto)));
         a.g_jcc(cc::E, f);
         a.bind(next);
     }
@@ -4580,13 +4620,14 @@ fn emit_guard_fast(
         a.g_jcc(cc::E, none);
     }
     a.jmp(slow);
-    for (w, &f) in found.iter().enumerate() {
+    for (&(m, w), &f) in memos.iter().zip(&found) {
         a.bind(f);
         a.dbg_mark("g-found");
         // The way's memo proof (`gelim`): its stamp and its holder's value
         // were checked since the last call, and nothing since can have
-        // changed them — the callee is the memo's.
-        let wproof = e.wproof.get(w).copied().flatten();
+        // changed them — the callee is the memo's. (Only the first memo's:
+        // a second memo is always checked, and proves nothing.)
+        let wproof = e.wproof.get(w).copied().flatten().filter(|_| m == w);
         let mut proof_cold = None;
         let proven = a.new_label();
         if let Some(q) = wproof {
@@ -4596,7 +4637,7 @@ fn emit_guard_fast(
             if !e.acc_known {
                 emit_no_accessors(a, slow);
             }
-            a.g_load(r::RAX, r::R11, g(w, offset_of!(GuardMemo, bits)));
+            a.g_load(r::RAX, r::R11, g(m, offset_of!(GuardMemo, bits)));
             a.jmp(proven);
             if a.cold_binds.is_none() {
                 proof_cold = Some(a.cold_begin());
@@ -4604,7 +4645,7 @@ fn emit_guard_fast(
             a.bind(check);
         }
         load_proto_epoch(a, r::R9);
-        a.g_cmp_mem(r::R9, r::R11, g(w, offset_of!(GuardMemo, stamp)));
+        a.g_cmp_mem(r::R9, r::R11, g(m, offset_of!(GuardMemo, stamp)));
         a.g_jcc(cc::NE, slow);
         // No accessors on the receiver (as the lookup requires) — as an
         // earlier guard's hit found, with no Rust code run since
@@ -4617,11 +4658,11 @@ fn emit_guard_fast(
         // with its holder's layout, which the epoch covers: see
         // `acc_memo_enabled`.)
         if e.getter && acc_memo_enabled() {
-            a.g_load(r::RAX, r::R11, g(w, offset_of!(GuardMemo, bits)));
+            a.g_load(r::RAX, r::R11, g(m, offset_of!(GuardMemo, bits)));
         } else {
-            a.g_load(r::R9, r::R11, lk(w, offset_of!(LookupMemo, value)));
+            a.g_load(r::R9, r::R11, lk(m, offset_of!(LookupMemo, value)));
             a.g_load(r::RAX, r::R9, 0);
-            a.g_cmp_mem(r::RAX, r::R11, g(w, offset_of!(GuardMemo, bits)));
+            a.g_cmp_mem(r::RAX, r::R11, g(m, offset_of!(GuardMemo, bits)));
             a.g_jcc(cc::NE, slow);
         }
         if let Some(q) = wproof {
@@ -4637,7 +4678,7 @@ fn emit_guard_fast(
             // (The captures' pointer, for an inlined body that has some.)
             let n_caps = e.n_caps - u16::from(e.new_target.is_some());
             if n_caps > 0 || e.proved.is_some() {
-                a.g_load(r::R8, r::R11, g(w, offset_of!(GuardMemo, caps)));
+                a.g_load(r::R8, r::R11, g(m, offset_of!(GuardMemo, caps)));
             }
             // (What a proof records: see `MethodProof`.)
             if let Some(p) = e.mproof() {
@@ -4651,7 +4692,7 @@ fn emit_guard_fast(
             // guard's miss, which it skips, only stores `false`).
             a.dbg_mark("g-direct");
             if caps {
-                a.g_load(r::R8, r::R11, g(w, offset_of!(GuardMemo, caps)));
+                a.g_load(r::R8, r::R11, g(m, offset_of!(GuardMemo, caps)));
             }
             if !(e.dst_dead && e.fused_miss.is_some()) {
                 a.g_movabs(r::R9, crate::nanbox::NanBox::boolean(false).to_bits());
@@ -4679,6 +4720,19 @@ fn emit_guard_fill(a: &mut X64Assembler, e: &InlineEmit<'_>, w: usize) {
     a.g_test(r::RSI);
     a.g_jcc(cc::E, skip);
     a.g_movabs(r::R11, e.memo as u64);
+    // (The way's memos shifted down by one, word by word: `alt_memos`.)
+    let mut chain = alloc::vec![w];
+    chain.extend(e.alt_memos(w, usize::from(e.poly >> 8).max(1)));
+    let words = core::mem::size_of::<GuardMemo>() / 8;
+    let at = |i: usize, k: usize| {
+        site_off(offset_of!(CallSite, guard) + i * core::mem::size_of::<GuardMemo>() + k * 8)
+    };
+    for pair in chain.windows(2).rev() {
+        for k in 0..words {
+            a.g_load(r::RAX, r::R11, at(pair[0], k));
+            a.g_store(r::R11, at(pair[1], k), r::RAX);
+        }
+    }
     emit_lookup_fill(a, r::R11, g(offset_of!(GuardMemo, lookup)));
     a.g_load(r::RAX, RBP, e.slots.callee);
     a.g_store(r::R11, g(offset_of!(GuardMemo, bits)), r::RAX);

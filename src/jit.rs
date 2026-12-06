@@ -3489,6 +3489,15 @@ fn dead_init_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_DEADINIT").is_none_or(|v| v != "0"))
 }
 
+/// Whether a body's native-call entry skips storing `this` into a register
+/// no op reads (`KATAAN_JIT_THISFILL=1` keeps the store). Read once per
+/// process.
+#[cfg(all(feature = "alloc", jit_native))]
+fn this_unread_skip_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_THISFILL").is_none_or(|v| v != "1"))
+}
+
 /// A body's backward register liveness, as `numeric::liveness` gives it:
 /// the words per pc and the live-in bitsets.
 #[cfg(all(feature = "alloc", jit_native))]
@@ -11366,6 +11375,22 @@ impl JitFunction {
                 .map(|k| ap_base - 8 * k as i32 - 8)
         };
         let gdirect = |k: usize| gd && gc_reads.contains(&k);
+        // Every global slot read with an epoch check of its own, in the
+        // body's persistent array (`global_persist::epoch_direct_enabled`):
+        // no frame copy to empty at entry and to refill on each activation's
+        // first read. (Only a body whose every global access is a read
+        // outside any loop, so each runs at most once per activation.)
+        let ge = !gd
+            && gc_plan.slots > 0
+            && global_persist::epoch_direct_enabled()
+            && (0..gc_plan.slots).all(|k| gc_reads.contains(&k))
+            && (0..ops.len()).all(|pc| match gc_plan.site.get(pc).copied().flatten() {
+                None => true,
+                Some(_) => {
+                    matches!(bytecode.get(pc), Some(crate::nbvm::Op::LoadGlobal { .. }))
+                        && !global_persist::in_any_loop(bytecode, pc)
+                }
+            });
         let wp_disps: Vec<Vec<Option<i32>>> = wp_slot
             .iter()
             .map(|v| v.iter().map(|s| s.map(wp_proof)).collect())
@@ -11965,7 +11990,7 @@ impl JitFunction {
         // global binding cache's merely makes the loops validate afresh.)
         let mut entry_clear = num.entry_clear_slots();
         entry_clear.extend(gi_pcs.iter().filter_map(|&pc| gi_slots(pc)).map(|s| s.0));
-        if gc_plan.slots > 0 {
+        if gc_plan.slots > 0 && !ge {
             entry_clear.extend((0..gc_plan.slots).filter(|&k| !gdirect(k)).map(gc_slot));
             // (With direct reads the prologue notes the current epoch.)
             if !gd {
@@ -12000,6 +12025,9 @@ impl JitFunction {
         let mut cold_globals: Vec<(Label, Label, Label, usize, i32, usize)> = Vec::new();
         // The global binding cache's resets on a changed epoch: (entry, refill).
         let mut cold_epochs: Vec<(Label, Label, Label, bool)> = Vec::new();
+        // The epoch-checked direct reads' validations (`ge`): (entry,
+        // resume, done, op, slot).
+        let mut cold_ge: Vec<(Label, Label, Label, usize, usize)> = Vec::new();
         // A global `var` write's mirror of a heap handle (`global_mirror`):
         // (entry, resume, pc), the value in `rcx`.
         let mut cold_mirrors: Vec<(Label, Label, usize)> = Vec::new();
@@ -12013,7 +12041,7 @@ impl JitFunction {
         num.set_leave_exit(leave_exit);
         a.frame_prologue(frame);
         // From here on every call keeps the global binding cache current.
-        let gc_stub = (gc_plan.slots > 0).then(|| a.new_label());
+        let gc_stub = (gc_plan.slots > 0 && !ge).then(|| a.new_label());
         a.set_body_globals(gc_stub.map(|l| (gc_epoch, l)));
         a.mov_r15_rdi(); // pin ctx
         a.mov_rbx_rsi(); // pin the register file
@@ -12603,13 +12631,30 @@ impl JitFunction {
         let native_rust = a.new_label();
         let native_exact = a.new_label();
         let native_exact_pinned = a.pinned().then(|| a.new_label());
-        let fill = prologue::entry_fill(
+        let mut fill = prologue::entry_fill(
             bytecode,
             &|pc| matches!(ops.get(pc), Some(GenericOp::Nop)),
             n_regs,
             (n_params + n_caps + 1).min(n_regs),
             new_target,
         );
+        // The `this` register, when no op reads it: only a `BindThis`
+        // lowered to nothing names it (see `lower_nbvm_generic`), so the
+        // native-call entry need not store the call's `this`. (An exit to
+        // the interpreter at such a `BindThis` binds whatever value the
+        // register holds — a value the collector roots, see `prologue` —
+        // and nothing reads the result.)
+        let this_slot = n_params + n_caps;
+        if this_unread_skip_enabled()
+            && this_slot < n_regs
+            && bytecode.iter().enumerate().all(|(i, o)| {
+                !crate::bytecode::op_mentions_reg(o, this_slot as u16)
+                    || (matches!(o, crate::nbvm::Op::BindThis { .. })
+                        && matches!(ops.get(i), Some(GenericOp::Nop)))
+            })
+        {
+            fill[this_slot] = false;
+        }
         let has_backedge = ops.iter().enumerate().any(|(i, o)| match *o {
             GenericOp::Jump { target } | GenericOp::JumpIfFalse { target, .. } => target <= i,
             _ => false,
@@ -12937,6 +12982,39 @@ impl JitFunction {
             if let Some(k) = gc_plan.site.get(op_idx).copied().flatten()
                 && !num.in_region(op_idx)
             {
+                if ge {
+                    // The array's entry, when the array was validated under
+                    // the current epoch; else (out of line) a fresh one.
+                    let crate::nbvm::Op::LoadGlobal { dst, .. } = *bytecode.get(op_idx)? else {
+                        return None;
+                    };
+                    if !ok(dst) {
+                        return None;
+                    }
+                    let fetch = a.new_label();
+                    let back = a.new_label();
+                    let done = a.new_label();
+                    a.g_load_abs(call_seq::r::RAX, epoch_addr as u64);
+                    a.g_movabs(call_seq::r::R11, persist);
+                    a.g_cmp_mem(call_seq::r::RAX, call_seq::r::R11, global_persist::off(0));
+                    a.jne(fetch);
+                    a.g_load(
+                        call_seq::r::RAX,
+                        call_seq::r::R11,
+                        global_persist::off(1 + k),
+                    );
+                    a.g_cmp_imm(call_seq::r::RAX, RECV_CACHE_EMPTY);
+                    a.je(fetch);
+                    a.bind(back);
+                    a.g_load(call_seq::r::RAX, call_seq::r::RAX, 0);
+                    a.store_rax(disp(dst));
+                    a.bind(done);
+                    cold_ge.push((fetch, back, done, op_idx, k));
+                    if !a.plain_lazy_now().is_empty() {
+                        plain_stubs.insert(fetch.0, a.plain_lazy_now());
+                    }
+                    continue;
+                }
                 let slot = gc_slot(k);
                 let fetch = a.new_label();
                 let back = a.new_label();
@@ -21057,6 +21135,28 @@ impl JitFunction {
                 }
                 a.jmp(back);
             }
+            a.bind(slow);
+            exec_op!(pc);
+            a.jmp(done);
+        }
+        a.set_plain_lazy(Vec::new());
+        // The epoch-checked direct reads' validations: an address validated
+        // now is right under the current epoch, recorded in the array
+        // (emptied and noted under that epoch first when it was another's).
+        for (fetch, back, done, pc, k) in core::mem::take(&mut cold_ge) {
+            let op_ptr: *const crate::nbvm::Op = bytecode.get(pc)?;
+            let slow = a.new_label();
+            a.dbg_mark("o-gefetch");
+            a.bind(fetch);
+            a.set_plain_lazy(plain_of(&plain_stubs, fetch));
+            a.mov_rdi_r15();
+            a.movabs_argreg(1, op_ptr as i64);
+            a.movabs_rax(helpers.global_ref as usize as i64);
+            a.call_rax();
+            a.test_rax_rax();
+            a.je(slow);
+            a.gp_save_current(persist, &gc_group, 1 + k, epoch_addr as u64);
+            a.jmp(back);
             a.bind(slow);
             exec_op!(pc);
             a.jmp(done);

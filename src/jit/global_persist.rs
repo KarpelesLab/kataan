@@ -93,6 +93,31 @@ pub(super) fn region_persist() -> bool {
     *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_GREGION").is_none_or(|v| v != "0"))
 }
 
+/// Whether a body whose every global access is a read outside any loop
+/// reads its global slots in its array with an epoch check per read, and
+/// keeps no frame copies (`compile_generic`'s `ge`): such a read runs at most
+/// once per activation, so copying it into the frame (emptied by every
+/// entry, refilled by each activation's first read) only adds stores.
+/// `KATAAN_JIT_GEPOCH=0` turns it off (read once per process).
+///
+/// Sound wherever it is used: an entry is read only while the array's
+/// noted epoch is the current one, and every non-empty entry was validated
+/// under the noted epoch (the array's invariant above).
+pub(super) fn epoch_direct_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_GEPOCH").is_none_or(|v| v != "0"))
+}
+
+/// Whether bytecode op `pc` lies within the range of a backward branch (a
+/// loop): only a guess of how often it runs per activation.
+pub(super) fn in_any_loop(bytecode: &[crate::nbvm::Op], pc: usize) -> bool {
+    use crate::nbvm::Op;
+    bytecode.iter().enumerate().any(|(j, o)| match *o {
+        Op::Jump { target } | Op::JumpIfFalse { target, .. } => target <= pc && pc <= j,
+        _ => false,
+    })
+}
+
 /// The fewest persisted slots a body reads directly (see
 /// [`direct_enabled`]): with fewer, the copies saved at the first global
 /// access of each activation do not pay for the extra load of every read
@@ -386,6 +411,32 @@ impl X64Assembler {
             self.g_store_imm32(r::R11, off(w), empty);
         }
         self.g_store(r::R11, off(noted), r::RCX);
+        self.bind(same);
+        self.g_store(r::R11, off(word), r::RAX);
+    }
+
+    /// Records entry word `word` = `rax` (an address validated just now, no
+    /// code having run since) in the persistent group noted at word `0`,
+    /// under the current epoch (read at `epoch_addr`): a group noted under
+    /// another epoch is emptied (its words `group`) and noted under the
+    /// current one first. Preserves `rax`; clobbers `rcx`, `r11`.
+    pub(super) fn gp_save_current(
+        &mut self,
+        persist: u64,
+        group: &[usize],
+        word: usize,
+        epoch_addr: u64,
+    ) {
+        let same = self.new_label();
+        self.g_movabs(r::R11, epoch_addr);
+        self.g_load(r::RCX, r::R11, 0);
+        self.g_movabs(r::R11, persist);
+        self.g_cmp_mem(r::RCX, r::R11, off(0));
+        self.g_jcc(super::call_seq::cc::E, same);
+        for &w in group {
+            self.g_store_imm32(r::R11, off(w), -1);
+        }
+        self.g_store(r::R11, off(0), r::RCX);
         self.bind(same);
         self.g_store(r::R11, off(word), r::RAX);
     }
