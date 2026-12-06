@@ -1301,6 +1301,174 @@ pub unsafe extern "C" fn kt_set_element(
     })
 }
 
+// --- binary data -------------------------------------------------------------
+
+/// `kt_buffer_kind` values (the numeric values are part of the ABI).
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KtBufferKind {
+    /// An `ArrayBuffer`.
+    ArrayBuffer = 0,
+    /// A `SharedArrayBuffer`.
+    SharedArrayBuffer = 1,
+    /// A typed array (`Uint8Array`, `Float64Array`, ...).
+    TypedArray = 2,
+    /// A `DataView`.
+    DataView = 3,
+}
+
+impl From<crate::nbexec::BufferKind> for KtBufferKind {
+    fn from(k: crate::nbexec::BufferKind) -> Self {
+        use crate::nbexec::BufferKind as B;
+        match k {
+            B::ArrayBuffer => KtBufferKind::ArrayBuffer,
+            B::SharedArrayBuffer => KtBufferKind::SharedArrayBuffer,
+            B::TypedArray => KtBufferKind::TypedArray,
+            B::DataView => KtBufferKind::DataView,
+        }
+    }
+}
+
+/// `len` bytes at `data` as a slice (`data` may be null when `len` is 0).
+///
+/// # Safety
+/// `data` must cover `len` readable bytes when `len > 0`.
+unsafe fn byte_slice<'a>(data: *const c_void, len: usize) -> Option<&'a [u8]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    if data.is_null() {
+        return None;
+    }
+    // SAFETY: caller contract.
+    Some(unsafe { core::slice::from_raw_parts(data.cast::<u8>(), len) })
+}
+
+/// A fresh `ArrayBuffer` holding a copy of the `len` bytes at `data` (`NULL`
+/// when `data` is null and `len > 0`).
+///
+/// # Safety
+/// `ctx` must be null or live; `data` must cover `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kt_new_arraybuffer(
+    ctx: *mut KtCtx,
+    data: *const c_void,
+    len: usize,
+) -> kt_value {
+    // SAFETY: caller contract.
+    let Some(bytes) = (unsafe { byte_slice(data, len) }) else {
+        return ptr::null_mut();
+    };
+    make(ctx, |cx| Some(cx.new_array_buffer(bytes)))
+}
+
+/// A fresh `Uint8Array` (over a fresh `ArrayBuffer`) holding a copy of the
+/// `len` bytes at `data`.
+///
+/// # Safety
+/// `ctx` must be null or live; `data` must cover `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kt_new_uint8array(
+    ctx: *mut KtCtx,
+    data: *const c_void,
+    len: usize,
+) -> kt_value {
+    // SAFETY: caller contract.
+    let Some(bytes) = (unsafe { byte_slice(data, len) }) else {
+        return ptr::null_mut();
+    };
+    make(ctx, |cx| Some(cx.new_uint8_array(bytes)))
+}
+
+/// Describes the bytes a `BufferSource` exposes (the whole of an
+/// `ArrayBuffer` / `SharedArrayBuffer`, or a typed array's / `DataView`'s
+/// `[byteOffset, byteOffset + byteLength)` window; none for a detached or
+/// out-of-bounds view). Every out-pointer may be `NULL`. `*data` points at the
+/// first byte (`NULL` when the length is 0) and is valid **only until the next
+/// `kt_*` call on this context** — any call may run JS that detaches or
+/// resizes the buffer, or free it. Write through it only when `*writable`
+/// (false for an immutable `ArrayBuffer`). `KT_INVALID_INPUT` if `value` is
+/// not a `BufferSource`.
+///
+/// # Safety
+/// `ctx` must be live; each non-null out-pointer writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kt_get_buffer_info(
+    ctx: *mut KtCtx,
+    value: kt_value,
+    data: *mut *mut c_void,
+    len: *mut usize,
+    kind: *mut c_int,
+    writable: *mut bool,
+) -> c_int {
+    entry(ctx, |k| {
+        flat(k.with_cx(|cx| {
+            let v = match k.read(cx, value) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let Some(bk) = cx.buffer_kind(v) else {
+                return KtStatus::InvalidInput;
+            };
+            let (p, n, w) = match cx.with_bytes_mut(v, |b| (b.as_mut_ptr(), b.len())) {
+                Some((p, n)) => (p, n, true),
+                None => match cx.with_bytes(v, |b| (b.as_ptr().cast_mut(), b.len())) {
+                    Some((p, n)) => (p, n, false),
+                    None => return KtStatus::InvalidInput,
+                },
+            };
+            let p = if n == 0 { ptr::null_mut() } else { p };
+            // SAFETY: each pointer is written only when non-null (caller contract).
+            unsafe {
+                if !data.is_null() {
+                    data.write(p.cast::<c_void>());
+                }
+                if !len.is_null() {
+                    len.write(n);
+                }
+                if !kind.is_null() {
+                    kind.write(KtBufferKind::from(bk) as c_int);
+                }
+                if !writable.is_null() {
+                    writable.write(w);
+                }
+            }
+            KtStatus::Ok
+        }))
+    })
+}
+
+/// Copies the bytes a `BufferSource` exposes (as [`kt_get_buffer_info`]
+/// describes them) into `buf` per the in/out length convention (call with
+/// `*len == 0` to query the size). `KT_INVALID_INPUT` if `value` is not a
+/// `BufferSource`.
+///
+/// # Safety
+/// `ctx` must be live; `len` writable; `buf` must hold `*len` bytes when the
+/// data fits.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kt_copy_buffer_data(
+    ctx: *mut KtCtx,
+    value: kt_value,
+    buf: *mut c_void,
+    len: *mut usize,
+) -> c_int {
+    entry(ctx, |k| {
+        if len.is_null() {
+            return KtStatus::NullPointer;
+        }
+        flat(k.with_cx(|cx| {
+            let v = match k.read(cx, value) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            // SAFETY: `len` checked non-null; `buf` per caller contract.
+            cx.with_bytes(v, |b| unsafe { copy_out(b, buf.cast::<c_char>(), len) })
+                .unwrap_or(KtStatus::InvalidInput)
+        }))
+    })
+}
+
 // --- calls & exceptions ------------------------------------------------------
 
 /// Calls `func` with `this_` and `argc` arguments from `argv`, re-entering JS.

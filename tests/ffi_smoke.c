@@ -247,6 +247,22 @@ static void gc_in_callback_checks(void) {
     kt_ctx_free(ctx);
 }
 
+/* xorAll(bufferSource): XOR of the bytes it exposes, read in place. */
+static kt_value cb_xor_all(kt_ctx *ctx, kt_value this_, int argc, const kt_value *argv,
+                           void *userdata) {
+    (void)this_;
+    (void)userdata;
+    void *data = NULL;
+    size_t len = 0;
+    if (argc < 1 || kt_get_buffer_info(ctx, argv[0], &data, &len, NULL, NULL) != KT_OK) {
+        kt_throw_type_error(ctx, "xorAll: not a BufferSource");
+        return NULL;
+    }
+    unsigned x = 0;
+    for (size_t i = 0; i < len; i++) x ^= ((const unsigned char *)data)[i];
+    return kt_new_number(ctx, x);
+}
+
 static void context_api_checks(void) {
     char buf[64];
     double d = 0;
@@ -387,6 +403,38 @@ static void context_api_checks(void) {
     CHECK(kt_reject_deferred(ctx, pending_deferred, kt_new_error(ctx, "io failed")) == KT_OK,
           "reject");
     expect_eval(ctx, "got", "caught:io failed");
+
+    /* Binary data: bytes cross without per-element traffic. */
+    CHECK(kt_register_function(ctx, "xorAll", cb_xor_all, NULL) == KT_OK, "register xorAll");
+    const unsigned char raw[5] = {1, 2, 4, 8, 16};
+    kt_value ab = kt_new_arraybuffer(ctx, raw, sizeof raw);
+    kt_value u8 = kt_new_uint8array(ctx, raw, sizeof raw);
+    CHECK(ab != NULL && u8 != NULL, "kt_new_arraybuffer / kt_new_uint8array");
+    CHECK(kt_set_property(ctx, global, "rawAb", ab) == KT_OK, "bind rawAb");
+    CHECK(kt_set_property(ctx, global, "rawU8", u8) == KT_OK, "bind rawU8");
+    expect_eval(ctx, "[rawAb instanceof ArrayBuffer, rawU8 instanceof Uint8Array, rawU8.join()].join()",
+                "true,true,1,2,4,8,16");
+    expect_eval(ctx, "xorAll(rawAb) + ',' + xorAll(new DataView(rawAb, 1, 2)) + ',' + "
+                "xorAll(rawU8.subarray(3))", "31,6,24");
+    expect_eval(ctx, "try { xorAll([1]) } catch (e) { e.name }", "TypeError");
+    void *bdata = NULL;
+    size_t blen = 0;
+    int bkind = -1;
+    bool bw = false;
+    CHECK(kt_get_buffer_info(ctx, u8, &bdata, &blen, &bkind, &bw) == KT_OK && blen == 5 &&
+              bkind == KT_BUFFER_TYPEDARRAY && bw,
+          "kt_get_buffer_info");
+    ((unsigned char *)bdata)[0] = 99; /* written in place, seen by JS */
+    expect_eval(ctx, "rawU8[0]", "99");
+    unsigned char copied[8];
+    size_t backlen = 0;
+    CHECK(kt_copy_buffer_data(ctx, ab, copied, &backlen) == KT_BUFFER_TOO_SMALL && backlen == 5,
+          "size query");
+    CHECK(kt_copy_buffer_data(ctx, ab, copied, &backlen) == KT_OK && memcmp(copied, raw, 5) == 0,
+          "kt_copy_buffer_data");
+    CHECK(kt_get_buffer_info(ctx, kt_new_object(ctx), NULL, NULL, NULL, NULL) == KT_INVALID_INPUT,
+          "non-BufferSource accepted");
+    printf("  binary data ok\n");
 
     /* Registered host functions do not stop the collector: wrapped instances
      * that become unreachable are finalized by a collection while the context

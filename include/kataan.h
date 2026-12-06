@@ -343,6 +343,28 @@ int kt_array_length(kt_ctx *ctx, kt_value arr, uint32_t *out);
 int kt_get_element(kt_ctx *ctx, kt_value obj, uint32_t index, kt_value *out);
 int kt_set_element(kt_ctx *ctx, kt_value obj, uint32_t index, kt_value value);
 
+/* Binary data. kt_new_arraybuffer / kt_new_uint8array copy `len` bytes from
+ * `data` (which may be NULL when len is 0). A BufferSource is an ArrayBuffer,
+ * SharedArrayBuffer, typed array or DataView; it exposes the whole buffer, or
+ * a view's [byteOffset, byteOffset + byteLength) window (no bytes when the
+ * buffer is detached or the view out of bounds). kt_get_buffer_info reports
+ * them (every out-pointer may be NULL): *data is valid ONLY until the next
+ * kt_* call on the context (any call may run JS that detaches or resizes the
+ * buffer), and may be written through only when *writable (false for an
+ * immutable ArrayBuffer). kt_copy_buffer_data copies them per the in/out
+ * length convention. Both return KT_INVALID_INPUT for a non-BufferSource. */
+typedef enum {
+    KT_BUFFER_ARRAYBUFFER = 0,
+    KT_BUFFER_SHAREDARRAYBUFFER = 1,
+    KT_BUFFER_TYPEDARRAY = 2,
+    KT_BUFFER_DATAVIEW = 3
+} KtBufferKind;
+kt_value kt_new_arraybuffer(kt_ctx *ctx, const void *data, size_t len);
+kt_value kt_new_uint8array(kt_ctx *ctx, const void *data, size_t len);
+int kt_get_buffer_info(kt_ctx *ctx, kt_value value, void **data, size_t *len,
+                       int *kind, bool *writable);
+int kt_copy_buffer_data(kt_ctx *ctx, kt_value value, void *buf, size_t *len);
+
 /* Calls (re-enter JS). this_ may be NULL (undefined); out may be NULL. Made
  * from a callback, the call may collect garbage (every kt_value stays valid),
  * so a callback looping over kt_call runs in bounded memory — open a handle
