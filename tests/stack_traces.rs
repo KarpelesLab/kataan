@@ -94,6 +94,40 @@ fn compiled_frames_match_node() {
     check("hot.cjs");
 }
 
+/// Uncaught errors print as Node prints them (`uncaught/*.expected`, recorded
+/// from Node 22 without its own runtime's frames and version line): the
+/// line thrown at with a caret under the throw (a module's: under the
+/// error's first frame), a blank line, then the stack.
+#[test]
+fn uncaught_reports_match_node() {
+    let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    root.push("testdata");
+    root.push("stack");
+    let dir = root.to_str().expect("utf-8 path");
+    // (`file:///C:/…` on Windows: the URL form of the directory.)
+    let url_dir = format!(
+        "file://{}{}",
+        if dir.starts_with('/') { "" } else { "/" },
+        dir.replace('\\', "/")
+    );
+    for rel in ["rethrow.cjs", "engine.cjs", "builtin.cjs", "module.mjs"] {
+        let want = expected(&format!("uncaught/{rel}"));
+        for jit in ["0", "1", "eager"] {
+            let (_, stderr, code) = run(&format!("uncaught/{rel}"), jit);
+            assert_eq!(code, Some(1), "{rel} (KATAAN_JIT={jit}): {stderr}");
+            let got: String = stderr
+                .replace(&url_dir, "file://<dir>")
+                .replace(dir, "<dir>")
+                .replace('\\', "/")
+                .lines()
+                .filter(|l| !l.starts_with("Kataan v") && !l.contains("node:internal"))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            assert_eq!(got, want, "{rel} (KATAAN_JIT={jit})");
+        }
+    }
+}
+
 /// An uncaught error is printed as Node prints it: the throwing line with a
 /// caret, then the stack with its frames.
 #[test]

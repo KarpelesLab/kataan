@@ -661,18 +661,25 @@ fn native_type_name(realm: &Realm, this: NanBox, tag_key: Option<&str>) -> Strin
     if let Some(t) = type_name(realm, this).filter(|t| t != "Object") {
         return t;
     }
-    let mut cur = Some(h);
+    to_string_tag(realm, this, tag_key).unwrap_or_else(|| String::from("Object"))
+}
+
+/// The `@@toStringTag` of `this` (`tag_key` its storage key), an own or
+/// inherited data property holding a String: no user code runs.
+fn to_string_tag(realm: &Realm, this: NanBox, tag_key: Option<&str>) -> Option<String> {
+    let key = tag_key?;
+    let mut cur = this.as_handle().map(Handle::from_raw);
     for _ in 0..64 {
-        let Some(o) = cur else { break };
-        if let Some(t) = tag_key
-            .and_then(|k| realm.get_property(o, k))
+        let o = cur?;
+        if let Some(t) = realm
+            .get_property(o, key)
             .filter(|v| realm.type_of_value(*v) == "string")
         {
-            return realm.to_display_string(t);
+            return Some(realm.to_display_string(t));
         }
         cur = realm.object_proto(o);
     }
-    String::from("Object")
+    None
 }
 
 /// The frame of a built-in (`at Array.map (<anonymous>)`, `at new Promise
@@ -831,7 +838,17 @@ pub fn frames_of(
             }
         }
         if !info.is_toplevel && !info.is_construct {
-            info.type_name = type_name(realm, this);
+            // (No constructor naming it: its `@@toStringTag`, as V8 names a
+            // module namespace receiver `Module`.)
+            info.type_name = type_name(realm, this).map(|t| {
+                if t == "Object"
+                    && let Some(tag) = to_string_tag(realm, this, tag_key)
+                {
+                    tag
+                } else {
+                    t
+                }
+            });
         }
         out.push(info);
     }
@@ -892,4 +909,27 @@ pub fn render(frames: &[FrameInfo]) -> String {
         s.push_str(&f.render());
     }
     s
+}
+
+/// The source location of the site word `site` (see [`FrameRec::site`]) in
+/// an activation of function `func`: its script's name, 1-based line and
+/// column (`None` when unknown, or the script is unnamed). Where an uncaught
+/// throw happened, for the line the host prints with a caret under it.
+#[must_use]
+pub fn site_location(realm: &Realm, func: u32, site: u64) -> Option<(String, u32, u32)> {
+    let (func, pc) = match op_site_chain(site) {
+        Some(chain) => {
+            let &(f, p) = chain.first()?;
+            (f, u32::try_from(p).ok()?)
+        }
+        None => (func, site_pc(site)?),
+    };
+    let debug = realm.vm_fn_pos.get(func as usize)?;
+    let origin = debug.origin.as_deref()?;
+    if origin.name.is_empty() {
+        return None;
+    }
+    let (line, col) = debug.positions.lookup(pc)?;
+    let line = line.saturating_sub(origin.line_offset).max(1);
+    Some((origin.name.clone(), line, col))
 }

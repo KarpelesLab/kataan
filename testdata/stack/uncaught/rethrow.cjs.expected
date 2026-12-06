@@ -1,0 +1,8 @@
+<dir>/uncaught/rethrow.cjs:6
+    throw e;
+    ^
+
+Error: made
+    at make (<dir>/uncaught/rethrow.cjs:3:26)
+    at Object.<anonymous> (<dir>/uncaught/rethrow.cjs:4:11)
+

@@ -716,6 +716,13 @@ fn finish_raw(ctx: &mut Ctx, raw: u64) -> Result<FrameExit, VmError> {
             .unwrap_or_else(|| {
                 VmError::Thrown(vm_error(ctx, "Error", "JIT throw without pending value"))
             });
+        // (Thrown in compiled code, at a site not noted: an interpreted
+        // caller must not take its own call for where it was thrown.)
+        if let VmError::Thrown(v) = &err
+            && ctx.realm.vm_throw_at.0 != v.to_bits()
+        {
+            ctx.realm.vm_throw_at = (v.to_bits(), u32::MAX, 0);
+        }
         return Err(err);
     }
     Ok(FrameExit::Return(Some(nb)))

@@ -2065,7 +2065,7 @@ fn p_watch_file(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 pub fn primitives(interp: &mut Interp) -> NanBox {
     type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> Result<NanBox, NanBox>;
     let h = interp.realm_mut().new_object();
-    let plain: [(&str, u32, Prim); 15] = [
+    let plain: [(&str, u32, Prim); 16] = [
         ("stdout", 1, p_stdout),
         ("stderr", 1, p_stderr),
         ("stdin", 0, p_stdin),
@@ -2087,6 +2087,16 @@ pub fn primitives(interp: &mut Interp) -> NanBox {
                 _ => false,
             };
             Ok(NanBox::boolean(tty))
+        }),
+        // Where the uncaught error `args[0]` was thrown, as `process`'s
+        // fatal report shows it: `file:line`, the line and a caret, or "".
+        ("uncaughtSource", 1, |cx, args| {
+            let v = args.first().copied().unwrap_or(NanBox::undefined());
+            let (_, at) = cx.interp_mut().uncaught_parts(v);
+            let text = at.map_or_else(String::new, |(f, l, c)| {
+                super::uncaught::source_context(&f, l, c)
+            });
+            Ok(cx.string(&text))
         }),
         // Closes a source (a watcher, a child process's events).
         ("closeSource", 1, |cx, args| {

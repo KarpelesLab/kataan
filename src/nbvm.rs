@@ -10476,7 +10476,20 @@ fn run_frame_at_ic(
                         regs[reg as usize] = v;
                         pc = target;
                     }
-                    None => return Err(VmError::Thrown(v)),
+                    None => {
+                        // Where an uncaught throw happened (the host prints
+                        // that line): the first frame it leaves.
+                        if ctx.realm.vm_throw_at.0 != v.to_bits() {
+                            let func = ctx.realm.vm_frames.last().map_or(u32::MAX, |f| f.func);
+                            let at = if program.len() > 1 {
+                                crate::realm::FrameRec::pc_site(site)
+                            } else {
+                                ctx.realm.vm_site
+                            };
+                            ctx.realm.vm_throw_at = (v.to_bits(), func, at);
+                        }
+                        return Err(VmError::Thrown(v));
+                    }
                 },
                 other => return Err(other),
             }
@@ -13258,7 +13271,19 @@ fn run_frame_at_ic(
                         regs[reg as usize] = v;
                         pc = target;
                     }
-                    None => return Err(VmError::Thrown(v)),
+                    None => {
+                        // (Where it was thrown: see `handle_throw!`.)
+                        if ctx.realm.vm_throw_at.0 != v.to_bits() {
+                            let func = ctx.realm.vm_frames.last().map_or(u32::MAX, |f| f.func);
+                            let at = if program.len() > 1 {
+                                crate::realm::FrameRec::pc_site(site)
+                            } else {
+                                ctx.realm.vm_site
+                            };
+                            ctx.realm.vm_throw_at = (v.to_bits(), func, at);
+                        }
+                        return Err(VmError::Thrown(v));
+                    }
                 }
             }
             Op::Return { src } => return Ok(FrameExit::Return(Some(regs[*src as usize]))),

@@ -1,0 +1,8 @@
+<dir>/uncaught/engine.cjs:4
+function read() { return  o.x; }
+                            ^
+
+TypeError: Cannot read properties of null (reading 'x')
+    at read (<dir>/uncaught/engine.cjs:4:29)
+    at Object.<anonymous> (<dir>/uncaught/engine.cjs:5:1)
+

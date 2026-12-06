@@ -897,6 +897,12 @@ pub struct Realm {
     /// the chain of async functions awaiting it (`at async f`). `None`
     /// outside such a job.
     pub vm_resumed: Option<(usize, NanBox)>,
+    /// Where the latest value thrown left its first frame: the value's bits
+    /// (`0`: none), the function id of that frame's record and its site word
+    /// ([`FrameRec::site`]). Kept while the same value propagates — caught
+    /// and rethrown by a `finally` included — so the host prints an uncaught
+    /// error's source line from where it was first thrown.
+    pub vm_throw_at: (u64, u32, u64),
     /// The frame cells of the sync generators whose compiled body runs on
     /// the register file left in its cell (`nbvm::gen_fast`), innermost
     /// last. Compiled code stores into those registers under no write
@@ -1443,6 +1449,7 @@ impl Realm {
             vm_site: 0,
             vm_stack_patch: None,
             vm_resumed: None,
+            vm_throw_at: (0, 0, 0),
             vm_gen_running: Vec::new(),
             vm_gen_native: [0; GEN_NATIVE_MAX],
             vm_gen_native_n: 0,

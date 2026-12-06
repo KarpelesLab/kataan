@@ -1,0 +1,8 @@
+file://<dir>/uncaught/module.mjs:3
+export function f() { throw new TypeError('esm'); }
+                            ^
+
+TypeError: esm
+    at f (file://<dir>/uncaught/module.mjs:3:29)
+    at file://<dir>/uncaught/module.mjs:4:1
+

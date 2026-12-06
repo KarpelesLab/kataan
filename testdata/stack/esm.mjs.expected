@@ -1,16 +1,16 @@
 Error: module
-    at f (<dir>/esm.mjs:14:23)
-    at g (<dir>/esm.mjs:15:30)
-    at <dir>/esm.mjs:16:19
+    at f (<dir>/esm.mjs:13:23)
+    at g (<dir>/esm.mjs:14:30)
+    at <dir>/esm.mjs:15:19
 Error: lib
     at h (<dir>/esm-lib.mjs:3:3)
-    at <dir>/esm.mjs:17:19
+    at <dir>/esm.mjs:16:19
 RangeError: box
     at Box.open (<dir>/esm-lib.mjs:6:12)
-    at <dir>/esm.mjs:18:29
+    at <dir>/esm.mjs:17:29
 Error: lib
-    at Object.h (<dir>/esm-lib.mjs:3:3)
-    at <dir>/esm.mjs:20:23
+    at Module.h (<dir>/esm-lib.mjs:3:3)
+    at <dir>/esm.mjs:19:23
 TypeError: Cannot read properties of undefined (reading 'missing')
-    at Object.boom (<dir>/esm-lib.mjs:11:12)
-    at <dir>/esm.mjs:21:11
+    at Module.boom (<dir>/esm-lib.mjs:11:12)
+    at <dir>/esm.mjs:20:11

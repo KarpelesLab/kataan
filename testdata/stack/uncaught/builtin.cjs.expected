@@ -1,0 +1,9 @@
+<dir>/uncaught/builtin.cjs:3
+[1].map(() => { throw new RangeError('in callback'); });
+                ^
+
+RangeError: in callback
+    at <dir>/uncaught/builtin.cjs:3:23
+    at Array.map (<anonymous>)
+    at Object.<anonymous> (<dir>/uncaught/builtin.cjs:3:5)
+

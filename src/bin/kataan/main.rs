@@ -305,9 +305,7 @@ fn run_script_prepared(
         Ok(s) => s,
         Err(code) => return code,
     };
-    let rt = |interp: &kataan::nbexec::Interp, e| {
-        interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime)
-    };
+    let rt = uncaught_report;
     kataan::host::timers::update_loop_time();
     // A throw from the script goes to `process`'s uncaught-exception
     // handling when its Node half is installed (an `uncaughtException`
@@ -320,7 +318,7 @@ fn run_script_prepared(
         Ok(v) => Ok(interp.display(v)),
         Err(e) => kataan::host::timers::handle_uncaught(&mut interp, e, false)
             .map(|()| String::new())
-            .map_err(|e| rt(&interp, e)),
+            .map_err(|e| rt(&mut interp, e)),
     };
     let outcome = outcome.and_then(|completion| {
         // The loop, then `beforeExit` (whose listeners may schedule more
@@ -328,16 +326,16 @@ fn run_script_prepared(
         // touched `process`'s Node half has no listeners to run.
         let node = || deferred.is_loaded(kataan::host::lazy::Group::Process);
         loop {
-            kataan::host::timers::run_event_loop(&mut interp).map_err(|e| rt(&interp, e))?;
+            kataan::host::timers::run_event_loop(&mut interp).map_err(|e| rt(&mut interp, e))?;
             if node() {
-                kataan::host::cjs::before_exit(&mut interp).map_err(|e| rt(&interp, e))?;
+                kataan::host::cjs::before_exit(&mut interp).map_err(|e| rt(&mut interp, e))?;
             }
             if !kataan::host::timers::is_alive() {
                 break;
             }
         }
         let code = if node() {
-            kataan::host::cjs::finish(&mut interp).map_err(|e| rt(&interp, e))?
+            kataan::host::cjs::finish(&mut interp).map_err(|e| rt(&mut interp, e))?
         } else {
             0
         };
@@ -352,10 +350,8 @@ fn run_script_prepared(
             }
             code
         }
-        Err(t) => {
-            stdio::write_stderr(
-                format!("kataan: {origin}: uncaught {}\n", thrown_text(&t)).as_bytes(),
-            );
+        Err(report) => {
+            stdio::write_stderr(report.as_bytes());
             1
         }
     };
@@ -528,6 +524,21 @@ fn run_node(path: &str, kind: Entry, rest: &[&str]) -> ExitCode {
 
 /// `name: message` for an uncaught error (just the name when there is no
 /// message).
+/// What a script's uncaught error `e` prints as: Node's report (the line
+/// thrown at with a caret, the stack, the version line) for a thrown value,
+/// else its name and message.
+fn uncaught_report(interp: &mut kataan::nbexec::Interp, e: kataan::nbexec::ExecError) -> String {
+    let parts = match &e {
+        kataan::nbexec::ExecError::Throw(v) => Some(kataan::host::uncaught::parts(interp, *v)),
+        _ => None,
+    };
+    let text = thrown_text(&interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime));
+    match parts {
+        Some(p) => kataan::host::uncaught::report(p, &text),
+        None => format!("Uncaught {text}\n"),
+    }
+}
+
 fn thrown_text(t: &kataan::nbexec::Thrown) -> String {
     if t.message.is_empty() {
         t.name.clone()

@@ -468,3 +468,58 @@ impl Interp {
         })
     }
 }
+
+impl Interp {
+    /// What an uncaught `thrown` prints as (Node's form): its `stack` when
+    /// it is an object whose `stack` reads as a String, and where it was
+    /// thrown — the first frame the throw left (`Realm::vm_throw_at`), else
+    /// the first frame of the stack naming a script — as `(file, line,
+    /// column)`.
+    pub fn uncaught_parts(
+        &mut self,
+        thrown: NanBox,
+    ) -> (Option<String>, Option<(String, u32, u32)>) {
+        // (The site first: reading `stack` may run code.)
+        // (Node places a module's at the error's own first frame.)
+        let (bits, func, site) = self.realm.vm_throw_at;
+        let module = self
+            .realm
+            .vm_fn_pos
+            .get(func as usize)
+            .and_then(|d| d.origin.as_deref())
+            .is_some_and(|o| o.kind == crate::nbvm::srcpos::OriginKind::Module);
+        let thrown_at = (bits != 0 && bits == thrown.to_bits() && !module)
+            .then(|| stack_trace::site_location(&self.realm, func, site))
+            .flatten();
+        let stack = thrown
+            .as_handle()
+            .map(Handle::from_raw)
+            .filter(|_| self.is_object_value(thrown))
+            .and_then(|h| self.read_member(h, "stack").ok())
+            .filter(|v| self.realm.type_of_value(*v) == "string")
+            .map(|v| self.realm.to_display_string(v));
+        let at = thrown_at.or_else(|| stack.as_deref().and_then(first_script_frame));
+        (stack, at)
+    }
+}
+
+/// The `(file, line, column)` of the first frame of the V8-format `stack`
+/// that names a script (not a built-in's `<anonymous>`, nor Node's own
+/// `node:` code).
+fn first_script_frame(stack: &str) -> Option<(String, u32, u32)> {
+    stack.lines().find_map(|l| {
+        let l = l.trim_start().strip_prefix("at ")?;
+        let loc = match l.rfind('(') {
+            Some(i) if l.ends_with(')') => &l[i + 1..l.len() - 1],
+            _ => l,
+        };
+        // (An eval frame's location ends with its eval code's position.)
+        let loc = loc.rsplit(", ").next().unwrap_or(loc);
+        let (rest, col) = loc.rsplit_once(':')?;
+        let (file, line) = rest.rsplit_once(':')?;
+        if file.is_empty() || file.starts_with("node:") || file == "<anonymous>" {
+            return None;
+        }
+        Some((String::from(file), line.parse().ok()?, col.parse().ok()?))
+    })
+}

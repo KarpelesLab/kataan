@@ -142,11 +142,16 @@ fn hostrun_uncaught_error_is_readable() {
     );
     let (stdout, stderr, ok) = run_file("hostrun", &dir.join("a.js"));
     assert_eq!(stdout, "before\n");
-    assert!(stderr.contains("uncaught TypeError: "), "stderr: {stderr}");
+    // (As Node reports it: the line, a caret, the stack.)
+    assert!(
+        stderr.contains("a.js:1\nconsole.log('before'); null.x;\n"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("TypeError: "), "stderr: {stderr}");
     assert!(!ok);
     let (_, stderr, ok) = run_file("hostrun", &dir.join("b.js"));
     assert!(
-        stderr.contains("uncaught RangeError: late"),
+        stderr.contains("RangeError: late\n    at "),
         "stderr: {stderr}"
     );
     assert!(!ok);

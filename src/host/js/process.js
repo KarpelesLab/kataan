@@ -126,10 +126,14 @@ function isErrorLike(v) {
 // `file:line`, the source line and a caret under its column, from the first
 // frame of an error's stack that names a readable file.
 function sourceContext(err) {
+  // Where the engine saw it thrown (the throw's own line), when it did.
+  if (typeof h.uncaughtSource === "function") {
+    try { var at = h.uncaughtSource(err); if (at) return at; } catch (e) { /* the stack's frames */ }
+  }
   if (!isErrorLike(err)) return "";
   var lines = err.stack.split("\n");
   for (var i = 0; i < lines.length; i++) {
-    var m = /\(?((?:file:\/\/)?(?:[A-Za-z]:)?[^():]+):(\d+):(\d+)\)?\s*$/.exec(lines[i]);
+    var m = /(?:\(|^\s+at )((?:file:\/\/)?(?:[A-Za-z]:)?[^():]+):(\d+):(\d+)\)?\s*$/.exec(lines[i]);
     if (!m) continue;
     var file = m[1], line = Number(m[2]), col = Number(m[3]);
     if (file.indexOf("file://") === 0 && lib.url && lib.url.fileURLToPath) {
