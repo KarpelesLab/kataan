@@ -15155,6 +15155,18 @@ impl JitFunction {
                         return None;
                     }
                     let op_ptr: *const crate::nbvm::Op = bytecode.get(pc as usize)?;
+                    // A `throw` in a speculative loop's fast version (which
+                    // makes no call): a leave, the plain copy throws.
+                    if matches!(
+                        bytecode.get(pc as usize),
+                        Some(crate::nbvm::Op::Throw { .. })
+                    ) && num.in_region(op_idx)
+                        && num.in_spec(op_idx)
+                    {
+                        let bail = num.spec_bail(&mut a, op_idx)?;
+                        a.jmp(bail);
+                        break 'interp;
+                    }
                     // A proper tail call the generic tier has no call
                     // sequence for (a static `TailCall`): always the helper,
                     // whose value the activation returns.
@@ -17317,8 +17329,10 @@ impl JitFunction {
                             let op_ptr: *const crate::nbvm::Op = op;
                             // The memo's answer for the string's rope, read
                             // inline (`SwitchMemo`'s compiled-code mirror),
-                            // else the helper (which fills it).
-                            let helper = a.new_label();
+                            // else the helper (which fills it; in a
+                            // speculative loop's fast version, a leave).
+                            let bail = num.spec_bail(&mut a, op_idx);
+                            let helper = bail.unwrap_or_else(|| a.new_label());
                             let done = a.new_label();
                             a.p_switch_memo(
                                 &layout,
@@ -17329,12 +17343,14 @@ impl JitFunction {
                                 helper,
                                 done,
                             );
-                            a.bind(helper);
-                            a.mov_rdi_r15();
-                            a.load_argreg(1, disp(*src));
-                            a.movabs_argreg(2, op_ptr as i64);
-                            a.movabs_rax(helpers.switch_str as usize as i64);
-                            a.call_rax_pure();
+                            if bail.is_none() {
+                                a.bind(helper);
+                                a.mov_rdi_r15();
+                                a.load_argreg(1, disp(*src));
+                                a.movabs_argreg(2, op_ptr as i64);
+                                a.movabs_rax(helpers.switch_str as usize as i64);
+                                a.call_rax_pure();
+                            }
                             a.bind(done);
                             a.store_rax(disp(*dst));
                             // The case pick that follows, by a compare tree

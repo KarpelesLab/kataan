@@ -719,7 +719,7 @@ pub(super) enum Family {
 /// The most ways a body uses per family (each way costs a store after every
 /// call): `Obj` ways first, then `Arr`, then `Cell` ways.
 const MAX_OBJ_WAYS: usize = 12;
-const MAX_ARR_WAYS: usize = 1;
+const MAX_ARR_WAYS: usize = 2;
 const MAX_CELL_WAYS: usize = 2;
 
 /// How one property op uses the receiver cache.

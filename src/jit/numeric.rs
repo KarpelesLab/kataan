@@ -284,6 +284,8 @@ fn transfer(op: &Op, s: &mut [u8]) {
         Op::Add { dst, a, b } | Op::AddValue { dst, a, b } => {
             (*dst, num_if(t(s, *a) == T_NUM && t(s, *b) == T_NUM))
         }
+        // A switch's case pick is a Number (an index, or -1).
+        Op::SwitchStr { dst, .. } | Op::SwitchNum { dst, .. } => (*dst, T_NUM),
         // (`in` and `instanceof` give a boolean, or throw; so does a loose
         // equality with a string literal.)
         Op::StrEqConst { dst, .. }
@@ -1664,6 +1666,12 @@ pub(super) fn generic_region_op(op: &GenericOp, bc: &Op, sa: u8) -> bool {
                 bc,
                 Op::IterNext { iter, next, .. } if usize::from(*next) == usize::from(*iter) + 1
             ) || matches!(bc, Op::BindThis { .. })
+                // A `throw`: the interpreter's op (its call stores the
+                // promoted registers first); in a fast version, a leave.
+                || matches!(bc, Op::Throw { .. })
+                // A string switch's case pick: the memo inline, else its
+                // leaf helper (in a fast version: a leave).
+                || matches!(bc, Op::SwitchStr { .. })
                 // A string literal: a load of its word (`realm::LitCells`),
                 // a call only the first time (in a fast version: a leave).
                 || matches!(bc, Op::NewString { .. })
@@ -1768,6 +1776,8 @@ fn spec_int_op(op: &GenericOp, bc: &Op, sa: u8) -> bool {
                 bc,
                 Op::BindThis { .. }
                     | Op::NewString { .. }
+                    | Op::Throw { .. }
+                    | Op::SwitchStr { .. }
                     | Op::Relational {
                         instanceof: false,
                         ..
@@ -9849,7 +9859,10 @@ fn plan_answer_proofs(
         ) => true,
         // (A literal's word, a compare with a short literal: inline, every
         // other path a leave.)
-        (GenericOp::Interp { .. }, Op::NewString { .. } | Op::StrEqConst { .. }) => true,
+        (
+            GenericOp::Interp { .. },
+            Op::NewString { .. } | Op::StrEqConst { .. } | Op::SwitchStr { .. },
+        ) => true,
         _ => shape_safe(ops, bytecode, q),
     };
     if let Some(q) = (head..=end).find(|&q| !in_arm(q) && !safe(q)) {
@@ -10124,7 +10137,8 @@ fn shape_quiet(ops: &[GenericOp], bytecode: &[Op], f: u8, pc: usize) -> bool {
                 instanceof: false, ..
             }
             | Op::NewString { .. }
-            | Op::StrEqConst { .. },
+            | Op::StrEqConst { .. }
+            | Op::SwitchStr { .. },
         ) => true,
         (
             GenericOp::Interp { .. },
@@ -10249,6 +10263,7 @@ fn defs_exact(op: &Op, d: &mut Vec<u16>, u: &mut Vec<u16>) {
         Op::GetElem { dst, .. }
         | Op::Relational { dst, .. }
         | Op::StrEqConst { dst, .. }
+        | Op::SwitchStr { dst, .. }
         | Op::SuperCtor { dst, .. } => {
             d.clear();
             d.push(*dst);

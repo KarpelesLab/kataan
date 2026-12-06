@@ -1085,6 +1085,9 @@ fn remap(op: &mut Op, reg: &dyn Fn(Reg) -> Reg, target: &dyn Fn(usize) -> usize)
             *a = reg(*a);
         }
         Op::Move { dst, src }
+        | Op::SwitchStr { dst, src, .. }
+        | Op::SwitchNum { dst, src, .. }
+        | Op::StrEqConst { dst, src, .. }
         | Op::ToStr { dst, src }
         | Op::ToStrLazy { dst, src }
         | Op::ToNumeric { dst, src }

@@ -182,3 +182,63 @@ fn derived_class_construction() {
     same_everywhere(source, WANT_DERIVED);
 }
 const WANT_DERIVED: &str = "tag setter|7142671|ReferenceError|base|4900|true|id,tag,w,h\n";
+
+#[test]
+fn switch_dispatch() {
+    let source = r#"
+        const log = [];
+        // A string switch in an inlined callee, fed non-strings too.
+        function classify(w) {
+            switch (w) {
+                case 'let': case 'const': return 1;
+                case 'if': case 'else': return 2;
+                case 'while': case 'for': return 3;
+                case 'function': return typeof w === 'string' ? 4 : -4;
+                default: return 0;
+            }
+        }
+        const words = ['let', 'const', 'if', 'else', 'while', 'for', 'x', 'function', 'cons' + 't', new String('if'), 1, null, undefined, NaN, { toString() { log.push('ts'); return 'if'; } }];
+        let cls = 0;
+        for (let i = 0; i < 6000; i++) cls += classify(words[i % words.length]);
+        log.push(cls);
+        // A dense integer switch in a loop that may throw: NaN, -0, strings,
+        // doubles, objects with valueOf (never called by ===).
+        function run(code) {
+            let acc = 0, pc = 0;
+            for (;;) {
+                const op = code[pc++];
+                switch (op) {
+                    case 0: acc += 1; break;
+                    case 1: acc = (acc * 3) | 0; break;
+                    case 2: acc -= 2; break;
+                    case 3: acc ^= 5; break;
+                    case 4: acc = Math.imul(acc, 7) % 1009; break;
+                    case 5: acc += 0.5; break;
+                    case 6: acc = acc << 1; break;
+                    case 7: return acc;
+                    case 8: acc = -acc; break;
+                    default: throw new RangeError('bad op ' + String(op));
+                }
+            }
+        }
+        let t = 0;
+        const progs = [[0, 1, 2, 3, 4, 5, 6, 8, 7], [0, -0, 1, 7], [0, '1', 7], [0, NaN, 7], [0, 1.5, 7], [0, { valueOf() { log.push('vo'); return 1; } }, 7], [6, 6, 7]];
+        for (let i = 0; i < 7000; i++) {
+            const p = progs[i % 1000 === 999 ? 1 + ((i / 1000) | 0) % 6 : 0];
+            try { t += run(p); } catch (e) { log.push(e.message); }
+        }
+        log.push(t);
+        // A sparse switch on numbers, -0 and NaN keys.
+        function sparse(n) {
+            switch (n) { case 1: return 3; case -0: return 7; case 40: return 19; case 1e9: return 5; case 0.5: return 2; default: return n !== n ? 99 : 1; }
+        }
+        let sp = 0;
+        const ns = [1, 0, -0, 40, 1e9, 0.5, NaN, '1', 41, Infinity];
+        for (let i = 0; i < 5000; i++) sp += sparse(ns[i % ns.length]);
+        log.push(sp);
+        console.log(log.join('|'));
+    "#;
+    same_everywhere(source, WANT_SWITCH);
+}
+const WANT_SWITCH: &str =
+    "6800|bad op 1|bad op NaN|bad op 1.5|bad op [object Object]|-391596|72500\n";
