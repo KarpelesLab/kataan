@@ -28,14 +28,17 @@ function timers() {
     log('timeout 20');
     setTimeout(() => log('timeout from timeout'), 0);
     setImmediate(() => log('immediate from timeout'));
+    // (Started here, not beside the 20 ms timeout: due 60 ms after this
+    // callback ran, it follows the 1 ms timeout even if the process stalls,
+    // whereas an interval started with the others would overtake it once a
+    // stall made both due in the same timers phase — as in Node.)
+    let n = 0;
+    const iv = setInterval(() => {
+      n++;
+      log('interval ' + n);
+      if (n === 3) clearInterval(iv);
+    }, 60);
   }, 20);
-
-  let n = 0;
-  const iv = setInterval(() => {
-    n++;
-    log('interval ' + n);
-    if (n === 3) clearInterval(iv);
-  }, 60);
 }
 
 fs.readFile(__filename, 'utf8', (err, text) => {
