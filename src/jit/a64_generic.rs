@@ -1597,7 +1597,10 @@ fn emit_native_call(
         a.cmp(10, 8);
         a.b_cond(Cond::Ne, slow);
     }
-    // A way of the site holding it: x15 = the entry, x16 = the window size.
+    // A way of the site holding it: x15 = the entry, x17 = the window size
+    // (not x16: a load whose displacement does not encode computes its
+    // address there, and the depth checks below read `Realm` fields at
+    // large offsets, which clobbered it and failed the room check).
     a.mov_imm(13, site);
     for w in 0..CALL_WAYS as i64 {
         let next = a.new_label();
@@ -1605,7 +1608,7 @@ fn emit_native_call(
         a.cmp(15, 10);
         a.b_cond(Cond::Ne, next);
         a.ldr(15, 13, t0 + w * tsz + t_code);
-        a.ldr(16, 13, t0 + w * tsz + t_frame);
+        a.ldr(17, 13, t0 + w * tsz + t_frame);
         a.b(hit);
         a.bind(next);
     }
@@ -1639,7 +1642,7 @@ fn emit_native_call(
     // Room: header, arguments and the callee's window under the limit.
     a.ldr(5, 4, i64::from(STACK_LIMIT));
     a.add_imm(7, 6, hdr_bytes);
-    a.add(7, 7, 16); // x7 = one past the callee's window
+    a.add(7, 7, 17); // x7 = one past the callee's window
     a.cmp(7, 5);
     a.b_cond(Cond::Hi, slow);
     // The header and the arguments.

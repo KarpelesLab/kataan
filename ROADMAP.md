@@ -432,10 +432,15 @@ These make Kataan more than a fast interpreter. They are *engine* capabilities
 > generator, async and async-generator bodies compile, incl. async `yield*` and
 > `await using` (20e8cb52).
 >
-> **Remaining:** direct `eval` / `Env` bodies and `TailCallThis` still keep a
-> function interpreted; the aarch64 native entry builds no rest array /
-> `arguments` object, so such callees take the slower `call_compiled_with` path
-> there (f8c40a63); the generic tier keeps every value in memory, so call-heavy
+> The aarch64 native-call entry makes rest arrays and `arguments` objects like
+> the x86-64 one, and its compiled call / construct sequences now actually
+> hit (a clobbered scratch register had sent every call to the helper).
+>
+> **Remaining:** direct `eval` / `Env` bodies keep a function interpreted
+> (`TailCallThis` is only emitted in such bodies, after an `Env` callee
+> lookup, so it gates nothing on its own); the aarch64 construct sequence
+> takes only a plain `this` (a derived constructor's `new` is the helper's);
+> the generic tier keeps every value in memory, so call-heavy
 > code is ~1.7x node (`fib(35)` 108 ms vs 62 ms) — register allocation or
 > inlining, not call plumbing; the **Cranelift-style shared backend** below.
 
