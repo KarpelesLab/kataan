@@ -2758,9 +2758,17 @@ type GenericLowering = (
 /// Why the generic tier cannot run `op` at all — `None` when it can (inline, via
 /// a helper, or by handing the op to the interpreter). The refused ops are the
 /// ones whose meaning is tied to the interpreter's *frame* rather than to the
-/// register file: a suspension (`Yield`/`Await`/generator and async-iteration steps), a proper
+/// register file: a suspension (`Yield`/`Await`/generator steps), a proper
 /// tail call through a `with` object's binding (which replaces the frame), and direct
 /// `eval`/environment ops (which can reach the frame's scope by name).
+///
+/// An async `yield*`'s call step (`AsyncDelegateCall`: the inner iterator's
+/// `next` / `throw` / `return`, whose promise the following `Await` waits
+/// for) and an `await using` declaration's ops (`AddAsyncDisposable`, which
+/// records a resource, and `AsyncDisposeStep`, which calls the next one's
+/// dispose method and leaves its promise for the following `Await`) suspend
+/// nothing: each only reads and writes registers and calls out, so they are
+/// handed back to their interpreter arm like any other op.
 #[cfg(all(feature = "alloc", jit_native))]
 fn generic_refuses(op: &crate::nbvm::Op) -> Option<&'static str> {
     use crate::nbvm::Op;
@@ -2769,10 +2777,7 @@ fn generic_refuses(op: &crate::nbvm::Op) -> Option<&'static str> {
         | Op::Await { .. }
         | Op::GeneratorStart
         | Op::YieldDelegate { .. }
-        | Op::YieldResume { .. }
-        | Op::AsyncDelegateCall { .. }
-        | Op::AddAsyncDisposable { .. }
-        | Op::AsyncDisposeStep { .. } => Some("suspension"),
+        | Op::YieldResume { .. } => Some("suspension"),
         // (`TailCall` / `TailCallValue` compile: an ordinary call while the
         // call depth is shallow, else a hand-back to the trampoline, see
         // `GenericOp::CallValue::tail`.)
@@ -2797,8 +2802,8 @@ fn sync_generator_suspension(op: &crate::nbvm::Op) -> bool {
 
 /// Whether the generic tier compiles `proto` with op `op` (its suspensions
 /// only in a sync generator, `await` only in an async function, and in an
-/// async generator its start, its `yield`s and its `await`s — not an async
-/// `yield*`, whose steps are not these ops).
+/// async generator its start, its `yield`s and its `await`s, which are also
+/// all an async `yield*` suspends at).
 #[cfg(all(feature = "alloc", jit_native))]
 fn generic_accepts(proto: &crate::nbvm::FnProto, op: &crate::nbvm::Op) -> bool {
     use crate::nbvm::Op;
@@ -23605,5 +23610,38 @@ mod tests {
         };
         assert!(lowers(MAX_GENERIC_OPS / 2));
         assert!(!lowers(MAX_GENERIC_OPS + 1));
+    }
+
+    /// An async generator's `yield*` and an async function's `await using`
+    /// compile: their call and dispose steps (`AsyncDelegateCall`,
+    /// `AddAsyncDisposable`, `AsyncDisposeStep`) suspend nothing, and they
+    /// suspend only at the `await`s and `yield`s the tier already takes.
+    /// Direct `eval` still keeps a body interpreted.
+    #[cfg(jit_native)]
+    #[test]
+    fn generic_tier_compiles_async_delegation_and_await_using() {
+        let src = "async function* d(it) { const r = yield* it; return r; }\n\
+                   async function u(x) { await using a = x; await using b = null; return 1; }\n\
+                   async function* g(x) { await using a = x; yield* [1, 2]; }\n\
+                   function e(s) { return eval(s); }";
+        let program = crate::parser::Parser::parse_program(src).expect("parse");
+        let mut table = alloc::vec::Vec::new();
+        crate::nbvm::compile_program_into(&program, true, &mut table).expect("compile");
+        let body = |name: &str| table.iter().find(|p| p.name == name).expect(name);
+        let has = |name: &str, want: fn(&crate::nbvm::Op) -> bool| body(name).ops.iter().any(want);
+        use crate::nbvm::Op;
+        assert!(has("d", |o| matches!(o, Op::AsyncDelegateCall { .. })));
+        assert!(has("u", |o| matches!(o, Op::AddAsyncDisposable { .. })));
+        assert!(has("u", |o| matches!(o, Op::AsyncDisposeStep { .. })));
+        for name in ["d", "u", "g"] {
+            assert!(lower_nbvm_generic(body(name)).is_some(), "{name} lowers");
+            let ops = &body(name).ops;
+            assert_eq!(
+                a64_generic::refusal(ops, true, body(name).is_generator),
+                None,
+                "{name}"
+            );
+        }
+        assert!(lower_nbvm_generic(body("e")).is_none());
     }
 }

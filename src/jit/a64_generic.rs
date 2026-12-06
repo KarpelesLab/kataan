@@ -288,10 +288,7 @@ pub(crate) fn refusal(ops: &[Op], is_async: bool, is_generator: bool) -> Option<
             | Op::Await { .. }
             | Op::GeneratorStart
             | Op::YieldDelegate { .. }
-            | Op::YieldResume { .. }
-            | Op::AsyncDelegateCall { .. }
-            | Op::AddAsyncDisposable { .. }
-            | Op::AsyncDisposeStep { .. } => "suspension",
+            | Op::YieldResume { .. } => "suspension",
             Op::TailCall { .. }
             | Op::TailCallValue { .. }
             | Op::TailCallThis { .. }

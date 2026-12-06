@@ -10477,6 +10477,44 @@ fn for_await_over_infinite_sync_iterator_breaks_and_closes() {
     );
 }
 
+/// A hot async `yield*` and a hot `await using` (bodies the JIT compiles)
+/// behave as interpreted ones: delegation of `next` / `return` / `throw`, an
+/// inner iterator without `throw` (closed, then a `TypeError`), and disposal
+/// in reverse order with a disposer's error wrapping the body's.
+#[test]
+fn hot_async_yield_star_and_await_using_match_the_interpreter() {
+    assert_eq!(
+        run("var out = [];
+             async function* inner(t) { try { var r = yield 1; out.push(t + r); yield 2; return t; }
+                                        finally { out.push(t + 'f'); } }
+             async function* outer(t) { var r = yield* inner(t); out.push('r' + r); }
+             var nt = { [Symbol.asyncIterator]() { return { next() { return { value: 0, done: false }; },
+                                                            return() { out.push('nt'); return {}; } }; } };
+             async function* noThrow() { yield* nt; }
+             class R { constructor(n, bad) { this.n = n; this.bad = bad; }
+                       async [Symbol.asyncDispose]() { out.push('d' + this.n); if (this.bad) throw this.n; } }
+             async function use(k) { await using a = new R('a', k === 1); await using b = new R('b', false);
+                                     if (k === 1) throw 'body'; return k; }
+             (async () => {
+               for (var k = 0; k < 400; k++) {
+                 var keep = k === 399, mark = out.length;
+                 var s = 0; for await (var v of outer('x')) s += v;
+                 var g = outer('y'); await g.next(); await g.next('!'); await g.return('R');
+                 var h = outer('z'); await h.next();
+                 try { await h.throw('T'); } catch (e) { out.push('c' + e); }
+                 var n = noThrow(); await n.next();
+                 try { await n.throw('T'); } catch (e) { out.push(e instanceof TypeError); }
+                 s += await use(0);
+                 try { await use(1); } catch (e) { out.push(e.constructor.name + e.error + e.suppressed); }
+                 out.push(s);
+                 if (!keep) out.length = mark;
+               }
+             })();
+             out"),
+        "xundefined,xf,rx,y!,yf,zf,cT,nt,true,db,da,db,da,SuppressedErrorabody,3"
+    );
+}
+
 #[test]
 fn async_gen_yield_star_value_rejection_closes_sync_iterator() {
     // When the unwrapped value rejects, the sync iterator is closed (its `return`
