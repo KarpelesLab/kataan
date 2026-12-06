@@ -40,15 +40,29 @@ use crate::nbexec::{Ctx, Interp};
 pub const DEFERRED_GLOBALS: [&[&str]; 5] = [
     &["Crypto", "crypto", "SubtleCrypto", "CryptoKey"],
     &[
-        "ReadableStream",
-        "ReadableStreamDefaultReader",
-        "ReadableStreamDefaultController",
         "Blob",
+        "ByteLengthQueuingStrategy",
+        "CompressionStream",
+        "CountQueuingStrategy",
+        "DecompressionStream",
         "File",
         "FormData",
         "Headers",
+        "ReadableByteStreamController",
+        "ReadableStream",
+        "ReadableStreamBYOBReader",
+        "ReadableStreamBYOBRequest",
+        "ReadableStreamDefaultController",
+        "ReadableStreamDefaultReader",
         "Request",
         "Response",
+        "TextDecoderStream",
+        "TextEncoderStream",
+        "TransformStream",
+        "TransformStreamDefaultController",
+        "WritableStream",
+        "WritableStreamDefaultController",
+        "WritableStreamDefaultWriter",
         "fetch",
     ],
     // (`Group::Process` defines no globals.)
@@ -63,7 +77,7 @@ pub const DEFERRED_GLOBALS: [&[&str]; 5] = [
 pub enum Group {
     /// `crypto` and WebCrypto.
     Crypto = 0,
-    /// `fetch`, its body types and the web streams.
+    /// The WHATWG streams, and `fetch` with its body types.
     Fetch = 1,
     /// The `node:` core modules and the EventEmitter / stdio side of
     /// `process`.
@@ -117,7 +131,7 @@ pub fn install(interp: &mut Interp, defer_process: bool) -> Deferred {
     for g in GROUPS {
         let on = match g {
             Group::Crypto => cfg!(feature = "crypto"),
-            Group::Fetch => cfg!(feature = "fetch"),
+            Group::Fetch => true,
             Group::Process => defer_process,
             Group::Dom | Group::Abort => true,
         };
@@ -144,17 +158,56 @@ pub fn install(interp: &mut Interp, defer_process: bool) -> Deferred {
     define_triggers(interp, holder, &deferred, Group::Fetch);
     if defer_process {
         defer_node_process(interp, &deferred);
+        // A promise rejection nobody handles must reach `process`'s
+        // `unhandledRejection` handling (and its default: print, exit 1)
+        // even when the script never touched `process`: a stand-in handler
+        // installs the Node half, which replaces it, and forwards the event.
+        let st = deferred.clone();
+        let me: Rc<Cell<Option<u32>>> = Rc::default();
+        let me2 = me.clone();
+        let hook = interp.register_fn("onRejections", 1, move |cx, _this, args| {
+            load_group(cx, &st, Group::Process)?;
+            // The Node half's own handler, now in place (unless this build
+            // has none: then the stand-in is still there).
+            let me = me2.get().map(|slot| cx.persistent(slot));
+            let real = super::timers::rejection_hook(cx)
+                .filter(|f| cx.is_callable(*f) && f.as_handle() != me.and_then(NanBox::as_handle));
+            match real {
+                Some(f) => {
+                    let u = cx.undefined();
+                    cx.call(f, u, args)
+                }
+                None => Ok(NanBox::undefined()),
+            }
+        });
+        me.set(Some(interp.persist(hook)));
+        interp.with_ctx(|cx| super::timers::set_rejection_hook(cx, hook));
     }
     deferred
 }
 
 /// Defines the accessor triggers of `group`'s globals on the trigger object
 /// `holder` (none if the group is not deferred).
+/// Whether this build's installers define the deferred global `name`
+/// (`fetch` and the compression streams are features of their own).
+fn built(name: &str) -> bool {
+    match name {
+        "Blob" | "File" | "FormData" | "Headers" | "Request" | "Response" | "fetch" => {
+            cfg!(feature = "fetch")
+        }
+        "CompressionStream" | "DecompressionStream" => cfg!(feature = "compression"),
+        _ => true,
+    }
+}
+
 fn define_triggers(interp: &mut Interp, holder: Handle, deferred: &Deferred, group: Group) {
     if deferred.is_loaded(group) {
         return;
     }
     for &name in DEFERRED_GLOBALS[group as usize] {
+        if !built(name) {
+            continue;
+        }
         let st = deferred.clone();
         let get = interp.register_fn(name, 0, move |cx, _this, _args| {
             load_group(cx, &st, group)?;
@@ -278,6 +331,10 @@ pub fn load_group(cx: &mut Ctx<'_>, state: &Deferred, group: Group) -> Result<()
         Group::Crypto => super::subtle::install(interp),
         #[cfg(feature = "fetch")]
         Group::Fetch => super::fetch::install(interp),
+        #[cfg(not(feature = "fetch"))]
+        Group::Fetch => {
+            let _ = super::streams::install(interp);
+        }
         #[cfg(feature = "module")]
         Group::Process => {
             let _ = super::nodelib::install(interp);

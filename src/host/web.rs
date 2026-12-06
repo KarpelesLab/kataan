@@ -30,7 +30,7 @@ use crate::nbexec::{Ctx, Interp};
 /// Install the §4.3 web-platform globals into `interp`.
 pub fn install(interp: &mut Interp) {
     // `DOMException`.
-    let _ = super::support::Bridge::install(interp);
+    super::support::ensure_dom_exception(interp);
     install_encoding(interp);
     install_base64(interp);
     install_url(interp);

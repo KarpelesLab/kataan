@@ -58,7 +58,7 @@ mod codec {
 
     use compcol::{Decoder as _, Encoder as _, Status};
 
-    use super::super::support::Bridge;
+    use super::super::support::bytes_arg;
     use crate::nanbox::NanBox;
     use crate::nbexec::{Ctx, Interp};
 
@@ -228,7 +228,6 @@ mod codec {
     }
 
     pub(super) fn prims(interp: &mut Interp) -> NanBox {
-        let bridge = Bridge::install(interp);
         let create = interp.register_fn("create", 2, |cx, _this, args| {
             let format = cx.to_string(arg(args, 0))?;
             let decompress = cx.to_boolean(arg(args, 1));
@@ -239,16 +238,16 @@ mod codec {
             cx.set_native_state(o, RefCell::new(codec));
             Ok(o)
         });
-        let push = interp.register_fn("push", 2, move |cx, _this, args| {
-            let bytes = bridge.bytes(cx, arg(args, 1), "chunk")?;
+        let push = interp.register_fn("push", 2, |cx, _this, args| {
+            let bytes = bytes_arg(cx, arg(args, 1), "chunk")?;
             match with_codec(cx, arg(args, 0), |c| c.push(&bytes))? {
-                Ok(out) => bridge.u8array(cx, &out),
+                Ok(out) => Ok(cx.new_uint8_array(out)),
                 Err(msg) => Err(cx.type_error(&msg)),
             }
         });
-        let finish = interp.register_fn("finish", 1, move |cx, _this, args| {
+        let finish = interp.register_fn("finish", 1, |cx, _this, args| {
             match with_codec(cx, arg(args, 0), Codec::finish)? {
-                Ok(out) => bridge.u8array(cx, &out),
+                Ok(out) => Ok(cx.new_uint8_array(out)),
                 Err(msg) => Err(cx.type_error(&msg)),
             }
         });

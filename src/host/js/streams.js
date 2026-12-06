@@ -278,6 +278,9 @@
   }
   function illegal() { throw new $TypeError('Illegal constructor'); }
   function define(name, value) {
+    // (A global the script defined before a deferred install keeps its own
+    // value: src/host/lazy.rs.)
+    if (call(OP.hasOwnProperty, g, [name])) return;
     defineProperty(g, name, { value: value, writable: true, configurable: true });
   }
 

@@ -58,7 +58,7 @@
 use crate::nbexec::{ExecError, Interp};
 
 #[cfg(feature = "std")]
-pub(crate) use imp::{Completion, IoSender, io_begin};
+pub(crate) use imp::{Completion, IoSender, io_begin, rejection_hook, set_rejection_hook};
 #[cfg(feature = "std")]
 pub use imp::{
     LoopSender, SourceEvent, close_source, handle_uncaught, is_alive, open_source, refresh_timer,
@@ -751,6 +751,23 @@ mod imp {
   if (!own.call(g, 'AbortController')) g.AbortController = AbortController;
 })();
 "#;
+
+    /// Installs `f` as the loop's promise-rejection handler (replacing any)
+    /// and turns rejection tracking on — what `process` does when its Node
+    /// half installs; the CLI's deferred install (`super::lazy`) puts a
+    /// stand-in there that installs `process` on the first rejection.
+    pub(crate) fn set_rejection_hook(cx: &mut Ctx<'_>, f: NanBox) {
+        let r = cx.persist(f);
+        cx.track_promise_rejections(true);
+        if let Some(old) = with_store(|s| s.rejection_hook.replace(r)) {
+            cx.release_persistent(old);
+        }
+    }
+
+    /// The loop's promise-rejection handler, if one is installed.
+    pub(crate) fn rejection_hook(cx: &Ctx<'_>) -> Option<NanBox> {
+        with_store(|s| s.rejection_hook).map(|i| cx.persistent(i))
+    }
 
     pub(super) fn install_abort(interp: &mut Interp) {
         let boxed = Box::new(

@@ -46,7 +46,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use super::pending::{self, IoHandle};
-use super::support::{Bridge, run_prelude};
+use super::support::run_prelude;
 use crate::nanbox::NanBox;
 use crate::nbexec::{Ctx, ExecError, Interp};
 
@@ -124,7 +124,7 @@ pub fn install(interp: &mut Interp) {
 pub fn install_with_streams(interp: &mut Interp, streams: NanBox) {
     let streams = interp.with_ctx(|cx| cx.persist(streams));
     INFLIGHT.with(|m| *m.borrow_mut() = (0, HashMap::new()));
-    Bridge::install(interp);
+    super::support::ensure_dom_exception(interp);
     let prims = [
         interp.register_fn("start", 8, |cx, _this, args| start(cx, args)),
         interp.register_fn("abort", 1, |cx, _this, args| {

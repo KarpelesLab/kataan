@@ -33,7 +33,6 @@ use purecrypto::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
 use purecrypto::zeroize::Zeroize;
 
 use super::super::pending;
-use super::super::support::Bridge;
 use crate::nanbox::NanBox;
 use crate::nbexec::{Ctx, ExecError, Interp};
 
@@ -203,11 +202,10 @@ macro_rules! with_aes {
     }};
 }
 
-/// Per-interpreter primitive state: the byte bridge and the `DOMException`
-/// constructor (a persistent handle).
+/// Per-interpreter primitive state: the `DOMException` constructor (a
+/// persistent handle).
 #[derive(Clone, Copy)]
 pub(super) struct St {
-    pub(super) bridge: Bridge,
     pub(super) dom: u32,
 }
 
@@ -228,7 +226,7 @@ impl St {
     }
 
     fn bytes(self, cx: &mut Ctx<'_>, v: NanBox) -> Result<Vec<u8>, NanBox> {
-        self.bridge.bytes(cx, v, "data")
+        super::super::support::bytes_arg(cx, v, "data")
     }
 
     /// Bytes of an optional `BufferSource` (`undefined` → empty).
@@ -240,8 +238,17 @@ impl St {
         }
     }
 
+    /// A fresh `ArrayBuffer` holding a copy of `bytes` (an owned result is
+    /// moved in with `cx.new_array_buffer` instead).
+    #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
     fn ab(self, cx: &mut Ctx<'_>, bytes: &[u8]) -> R {
-        self.bridge.array_buffer(cx, bytes)
+        Ok(cx.new_array_buffer(bytes))
+    }
+
+    /// A fresh `Uint8Array` holding a copy of `bytes`.
+    #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
+    fn u8(self, cx: &mut Ctx<'_>, bytes: &[u8]) -> R {
+        Ok(cx.new_uint8_array(bytes))
     }
 
     fn hash(self, cx: &mut Ctx<'_>, v: NanBox) -> Result<Hash, NanBox> {
@@ -392,7 +399,8 @@ type Fail = (&'static str, String);
 
 /// A [`Finish`] producing a fresh `ArrayBuffer` of `bytes`.
 fn bytes_out(bytes: Vec<u8>) -> Finish {
-    Box::new(move |cx: &mut Ctx<'_>, st: St, _: &[NanBox]| st.ab(cx, &bytes))
+    // The worker's buffer becomes the `ArrayBuffer`'s store: no copy.
+    Box::new(move |cx: &mut Ctx<'_>, _: St, _: &[NanBox]| Ok(cx.new_array_buffer(bytes)))
 }
 
 /// Like [`bytes_out`] for secret bytes (wiped once copied out).
@@ -522,7 +530,7 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
         "exportSecret",
         Box::new(move |cx, a| {
             let s = st.secret(cx, arg(a, 0))?;
-            st.bridge.u8array(cx, &s.0)
+            st.u8(cx, &s.0)
         }),
     );
 
@@ -590,7 +598,7 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
                 }
             }, Err("Invalid AES key length"));
             match res {
-                Ok(out) => st.ab(cx, &out),
+                Ok(out) => Ok(cx.new_array_buffer(out)),
                 Err(m) => Err(st.op(cx, m)),
             }
         }),
@@ -633,7 +641,7 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
                 }
             }, Err("Invalid AES key length"));
             match res {
-                Ok(out) => st.ab(cx, &out),
+                Ok(out) => Ok(cx.new_array_buffer(out)),
                 Err(m) => Err(st.op(cx, m)),
             }
         }),
@@ -676,7 +684,7 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
                 Ok(core::mem::take(&mut data))
             }, Err("Invalid AES key length"));
             match res {
-                Ok(out) => st.ab(cx, &out),
+                Ok(out) => Ok(cx.new_array_buffer(out)),
                 Err(m) => Err(st.op(cx, m)),
             }
         }),
@@ -704,7 +712,7 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
                 }
             }, Err("Invalid AES key length"));
             match res {
-                Ok(out) => st.ab(cx, &out),
+                Ok(out) => Ok(cx.new_array_buffer(out)),
                 Err(m) => Err(st.op(cx, m)),
             }
         }),
@@ -903,12 +911,9 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
                 _ => return Err(st.err(cx, "InvalidAccessError", "Not an EC key")),
             };
             let flen = curve.field_len();
-            let mut parts = vec![
-                st.bridge.u8array(cx, &point[1..=flen])?,
-                st.bridge.u8array(cx, &point[1 + flen..])?,
-            ];
+            let mut parts = vec![st.u8(cx, &point[1..=flen])?, st.u8(cx, &point[1 + flen..])?];
             if let Some(d) = d {
-                parts.push(st.bridge.u8array(cx, &d.0)?);
+                parts.push(st.u8(cx, &d.0)?);
             }
             Ok(cx.new_array(parts))
         }),
@@ -1199,9 +1204,9 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
             else {
                 return Err(st.err(cx, "InvalidAccessError", "Not an OKP key"));
             };
-            let mut parts = vec![st.bridge.u8array(cx, &public)?];
+            let mut parts = vec![st.u8(cx, &public)?];
             if let Some(d) = private {
-                parts.push(st.bridge.u8array(cx, &d.0)?);
+                parts.push(st.u8(cx, &d.0)?);
             }
             Ok(cx.new_array(parts))
         }),
@@ -1418,7 +1423,7 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
             let mut out = Vec::with_capacity(comps.len());
             for c in comps {
                 let c = Secret(c);
-                out.push(st.bridge.u8array(cx, &c.0)?);
+                out.push(st.u8(cx, &c.0)?);
             }
             Ok(cx.new_array(out))
         }),
@@ -1432,7 +1437,7 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
                 return Err(st.err(cx, "InvalidAccessError", "Not an RSA key"));
             };
             let bits = cx.number(pk.modulus().bit_len() as f64);
-            let e = st.bridge.u8array(cx, &uint_bytes(pk.exponent()))?;
+            let e = st.u8(cx, &uint_bytes(pk.exponent()))?;
             Ok(cx.new_array(vec![bits, e]))
         }),
     );

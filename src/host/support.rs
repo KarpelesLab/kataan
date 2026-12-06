@@ -1,10 +1,9 @@
 //! Shared plumbing for the host-runtime modules: running a JS prelude at
-//! install time, the `DOMException` global, and the byte helpers host code
-//! uses to move bytes between Rust `Vec<u8>`s and JS `BufferSource`s.
+//! install time, the `DOMException` global, and [`bytes_arg`].
 //!
-//! The byte helpers ([`Bridge`]) are thin wrappers over the embedding API's
-//! byte access ([`Ctx::with_bytes`], [`Ctx::new_uint8_array`], ...): one
-//! `memcpy` (or none, for an owned `Vec`) per crossing, and they read a
+//! Host code moves bytes with the embedding API's byte access
+//! ([`Ctx::with_bytes`], [`Ctx::copy_bytes`], [`Ctx::new_uint8_array`], ...):
+//! one `memcpy` (or none, for an owned `Vec`) per crossing, reading a
 //! buffer's internal slots, so a script that patches `Uint8Array` or a view's
 //! `byteOffset` getter does not change how host code reads its arguments.
 
@@ -78,56 +77,27 @@ const PRELUDE: &str = r#"
 })()
 "#;
 
-/// Host-side byte helpers over the embedding API's byte access. Zero-sized
-/// and `Copy`, so host closures capture their own copy.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Bridge;
-
-impl Bridge {
-    /// Installs `DOMException` (unless the global object has a property of
-    /// that name — a deferred trigger counts, `super::lazy`) and returns the
-    /// helpers.
-    pub(crate) fn install(interp: &mut Interp) -> Bridge {
-        let present = interp.with_ctx(|cx| {
-            let g = cx.global();
-            cx.has(g, "DOMException")
-        });
-        if !present {
-            install_dom_exception(interp);
-        }
-        Bridge
+/// Installs `DOMException` unless the global object has a property of that
+/// name (a deferred trigger counts, `super::lazy`).
+pub(crate) fn ensure_dom_exception(interp: &mut Interp) {
+    let present = interp.with_ctx(|cx| {
+        let g = cx.global();
+        cx.has(g, "DOMException")
+    });
+    if !present {
+        install_dom_exception(interp);
     }
+}
 
-    /// A copy of the bytes of a `BufferSource` (an `ArrayBuffer`,
-    /// `SharedArrayBuffer`, typed array or `DataView` — the viewed window
-    /// only), or `None` if `v` is not one.
-    #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
-    pub(crate) fn try_bytes(self, cx: &mut Ctx<'_>, v: NanBox) -> Result<Option<Vec<u8>>, NanBox> {
-        Ok(cx.copy_bytes(v))
-    }
-
-    /// Like [`try_bytes`](Self::try_bytes) but a non-`BufferSource` is a
-    /// `TypeError` naming `what`.
-    pub(crate) fn bytes(self, cx: &mut Ctx<'_>, v: NanBox, what: &str) -> Result<Vec<u8>, NanBox> {
-        match self.try_bytes(cx, v)? {
-            Some(b) => Ok(b),
-            None => Err(cx.type_error(&alloc::format!(
-                "{what} must be an ArrayBuffer, TypedArray or DataView"
-            ))),
-        }
-    }
-
-    /// A fresh `Uint8Array` holding a copy of `bytes` (host code that owns
-    /// a `Vec` moves it in with [`Ctx::new_uint8_array`] instead).
-    #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
-    pub(crate) fn u8array(self, cx: &mut Ctx<'_>, bytes: &[u8]) -> Result<NanBox, NanBox> {
-        Ok(cx.new_uint8_array(bytes))
-    }
-
-    /// A fresh `ArrayBuffer` holding a copy of `bytes`.
-    #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
-    pub(crate) fn array_buffer(self, cx: &mut Ctx<'_>, bytes: &[u8]) -> Result<NanBox, NanBox> {
-        Ok(cx.new_array_buffer(bytes))
+/// A copy of the bytes a `BufferSource` exposes (an `ArrayBuffer`,
+/// `SharedArrayBuffer`, typed array or `DataView` — the viewed window only);
+/// anything else is a `TypeError` naming `what`.
+pub(crate) fn bytes_arg(cx: &mut Ctx<'_>, v: NanBox, what: &str) -> Result<Vec<u8>, NanBox> {
+    match cx.copy_bytes(v) {
+        Some(b) => Ok(b),
+        None => Err(cx.type_error(&alloc::format!(
+            "{what} must be an ArrayBuffer, TypedArray or DataView"
+        ))),
     }
 }
 

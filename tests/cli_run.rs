@@ -369,3 +369,21 @@ fn plain_script_output_streams() {
     assert_eq!(line, "second\n");
     assert!(child.wait().expect("wait").success());
 }
+
+/// An unhandled rejection in a plain script that never touched `process`
+/// still gets Node's default (reported, exit 1), and a script's own
+/// `uncaughtException` listener sees a throw from the script body.
+#[test]
+fn plain_script_uncaught_and_unhandled() {
+    let (stdout, stderr, ok) = run_e(r#"Promise.reject(new Error("rej")); console.log("after");"#);
+    assert_eq!(stdout, "after\n");
+    assert!(stderr.contains("rej"), "stderr: {stderr}");
+    assert!(!ok);
+    let (stdout, _, ok) = run_e(
+        r#"process.on("uncaughtException", function (e) { console.log("caught", e.message); });
+           setTimeout(function () { console.log("still"); }, 1);
+           throw new Error("boom");"#,
+    );
+    assert_eq!(stdout, "caught boom\nstill\n");
+    assert!(ok);
+}

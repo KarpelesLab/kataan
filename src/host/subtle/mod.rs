@@ -8,7 +8,7 @@ use purecrypto::rng::{OsRng, RngCore};
 
 mod prims;
 
-use super::support::{Bridge, run_prelude};
+use super::support::run_prelude;
 use crate::nanbox::NanBox;
 use crate::nbexec::Interp;
 
@@ -75,8 +75,8 @@ const PRELUDE: &str = r#"
 
 /// Install the `crypto` global (`getRandomValues`, `randomUUID`, `subtle`).
 pub fn install(interp: &mut Interp) {
-    let bridge = Bridge::install(interp);
-    let random = interp.register_fn("randomBytes", 1, move |cx, _this, args| {
+    super::support::ensure_dom_exception(interp);
+    let random = interp.register_fn("randomBytes", 1, |cx, _this, args| {
         let n = match args.first() {
             Some(v) => cx.to_number(*v)?,
             None => 0.0,
@@ -85,7 +85,7 @@ pub fn install(interp: &mut Interp) {
             return Err(cx.range_error(&format!("bad random byte count {n}")));
         }
         let bytes = random_bytes(n as usize);
-        bridge.u8array(cx, &bytes)
+        Ok(cx.new_uint8_array(bytes))
     });
     let factory = run_prelude(interp, "crypto", PRELUDE);
     let crypto = interp.with_ctx(|cx| {
@@ -93,19 +93,19 @@ pub fn install(interp: &mut Interp) {
         cx.call(factory, u, &[random])
     });
     let crypto = crypto.expect("kataan crypto prelude must install");
-    install_subtle(interp, bridge, crypto);
+    install_subtle(interp, crypto);
 }
 
 /// Install `crypto.subtle` (WebCrypto) onto the `crypto` object, plus the
 /// `SubtleCrypto` and `CryptoKey` globals.
-fn install_subtle(interp: &mut Interp, bridge: Bridge, crypto: NanBox) {
+fn install_subtle(interp: &mut Interp, crypto: NanBox) {
     let crypto = interp.with_ctx(|cx| cx.persist(crypto));
     let dom = interp.with_ctx(|cx| {
         let g = cx.global();
         let ctor = cx.get(g, "DOMException").unwrap_or_else(|_| cx.undefined());
         cx.persist(ctor)
     });
-    let prims = prims::build(interp, prims::St { bridge, dom });
+    let prims = prims::build(interp, prims::St { dom });
     let prims = interp.with_ctx(|cx| cx.persist(prims));
     let factory = run_prelude(interp, "subtle", SUBTLE_PRELUDE);
     let r = interp.with_ctx(|cx| {
