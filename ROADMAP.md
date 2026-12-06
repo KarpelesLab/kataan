@@ -436,12 +436,31 @@ These make Kataan more than a fast interpreter. They are *engine* capabilities
 > the x86-64 one, and its compiled call / construct sequences now actually
 > hit (a clobbered scratch register had sent every call to the helper).
 >
+> **Since (2026-12-06, f8cde115):** a body whose global accesses are all
+> reads outside loops reads its persistent global array with an epoch check
+> per read (no frame copies to empty at entry and refill per activation);
+> the native-call entry skips storing an unread `this`; an inlined method
+> guard keeps up to two more memos per way, so a method several classes
+> inherit no longer refills its memo on every call. `fib` is now ~88
+> instructions per activation (was ~93), `fib(35)` 100–103 ms (was 106–108).
+>
 > **Remaining:** direct `eval` / `Env` bodies keep a function interpreted
 > (`TailCallThis` is only emitted in such bodies, after an `Env` callee
-> lookup, so it gates nothing on its own); the generic tier keeps every
-> value in memory, so call-heavy
-> code is ~1.7x node (`fib(35)` 108 ms vs 62 ms) — register allocation or
-> inlining, not call plumbing; the **Cranelift-style shared backend** below.
+> lookup, so it gates nothing on its own); call-heavy code is ~1.6x node
+> (`fib(35)` ~101 ms vs 62 ms). Measured (callgrind, `fib(27)`): of a
+> non-leaf activation's ~150 instructions the two call sequences are ~96 —
+> callee identification (memo + prototype epoch), the limits (`ACT_OK`, one
+> realm, depth, native stack, register-stack room), the window/top
+> bookkeeping and two read-modify-write counters (`vm_total_depth` and the
+> hidden-activation count; dropping the latter alone measured −6%). Keeping
+> constants out of the register file would save only ~3% (their slow paths
+> read the file, so every stub would have to materialize them), and
+> splicing `fib` into itself is a net loss today (+8% instructions): calls
+> from an inlined body take the header path (the pending activation is
+> pushed). The levers left are structural: headerless calls from inlined
+> bodies (then self-inlining pays), a lazily counted hidden activation
+> (counted only before Rust code runs in it), or limit proofs shared by a
+> body's call sites; and the **Cranelift-style shared backend** below.
 
 Today the JIT compiles integer/float numeric functions and bails to the
 interpreter for everything else. "Complete" means hot functions JIT regardless of
@@ -1953,26 +1972,26 @@ neverSettles }}` parks forever.
 
 ### 5.1 Long-standing performance work
 
-**Measured against node (2026-10-28; last column 2026-12-06).** `bench/run.sh 3` runs fourteen
+**Measured against node (2026-10-28; last two columns 2026-12-06).** `bench/run.sh 3` runs fourteen
 original (clean-room) programs, takes best-of-3 wall clock, and checks each
 program's output against node's. Ratios are kataan/node; lower is better.
 
-| benchmark | start of campaign (42796a5) | 8ca64fb | c616086 | 9dc93cb | 1d39450 | ed4765fe | b3f37ff9 | fd93e0a4 | 34d0fff7 | 2e4a59e5 | 0f3ffe48 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| fib | 19x | 4.5x | 1.6x | 1.4x | 1.3x | 1.3x | 1.2x | 1.4x | 0.8x | 0.8x | 0.7x |
-| sort | 20x | 5.0x | 1.8x | 1.7x | 1.5x | 1.0x | 1.0x | 0.9x | 0.9x | 1.0x | 0.9x |
-| json | 11x | 3.5x | 2.0x | 1.9x | 1.4x | 1.4x | 1.4x | 1.4x | 1.0x | 0.8x | 0.7x |
-| array_ops | 44x | 7.6x | 2.6x | 2.6x | 2.5x | 1.6x | 1.6x | 1.6x | 0.9x | 0.9x | 0.8x |
-| loop_arith | 372x | 25.6x | 3.2x | 0.9x | 0.9x | 0.9x | 0.8x | 0.9x | 0.8x | 0.8x | 0.8x |
-| richards_like | (quadratic, fixed) | 9.4x | 4.0x | 3.2x | 2.7x | 2.5x | 2.2x | 2.0x | 1.5x | 1.2x | 1.0x |
-| string_build | 14x | 7.4x | 4.1x | 3.1x | 2.7x | 2.0x | 1.1x | 1.1x | 1.0x | 0.8x | 0.5x |
-| map_set | 400x | 6.6x | 4.6x | 3.2x | 1.4x | 1.4x | 1.5x | 1.2x | 0.9x | 0.8x | 0.9x |
-| regex | 18x | 11.5x | 5.1x | 5.1x | 3.4x | 2.6x | 1.4x | 1.4x | 1.0x | 0.9x | 0.8x |
-| prop_access | 101x | 9.4x | 7.0x | 5.3x | 2.3x | 1.7x | 1.0x | 1.1x | 1.0x | 0.7x | 1.0x |
-| method_calls | 80x | 21.6x | 8.9x | 4.7x | 3.6x | 2.7x | 2.0x | 1.6x | 1.3x | 0.9x | 0.8x |
-| closures | 69x | 16.9x | 12.4x | 3.9x | 2.0x | 1.8x | 1.6x | 1.3x | 0.8x | 0.9x | 0.9x |
-| objects_alloc | 265x | 16.2x | 13.8x | 7.9x | 6.0x | 3.6x | 1.9x | 1.5x | 1.4x | 1.0x | 0.3x |
-| nbody_like | 205x | 28.9x | 21.7x | 15.2x | 9.2x | 5.1x | 2.8x | 3.0x | 1.9x | 1.1x | 1.1x |
+| benchmark | start of campaign (42796a5) | 8ca64fb | c616086 | 9dc93cb | 1d39450 | ed4765fe | b3f37ff9 | fd93e0a4 | 34d0fff7 | 2e4a59e5 | 0f3ffe48 | f8cde115 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| fib | 19x | 4.5x | 1.6x | 1.4x | 1.3x | 1.3x | 1.2x | 1.4x | 0.8x | 0.8x | 0.7x | 0.6x |
+| sort | 20x | 5.0x | 1.8x | 1.7x | 1.5x | 1.0x | 1.0x | 0.9x | 0.9x | 1.0x | 0.9x | 0.9x |
+| json | 11x | 3.5x | 2.0x | 1.9x | 1.4x | 1.4x | 1.4x | 1.4x | 1.0x | 0.8x | 0.7x | 0.7x |
+| array_ops | 44x | 7.6x | 2.6x | 2.6x | 2.5x | 1.6x | 1.6x | 1.6x | 0.9x | 0.9x | 0.8x | 0.9x |
+| loop_arith | 372x | 25.6x | 3.2x | 0.9x | 0.9x | 0.9x | 0.8x | 0.9x | 0.8x | 0.8x | 0.8x | 0.8x |
+| richards_like | (quadratic, fixed) | 9.4x | 4.0x | 3.2x | 2.7x | 2.5x | 2.2x | 2.0x | 1.5x | 1.2x | 1.0x | 1.0x |
+| string_build | 14x | 7.4x | 4.1x | 3.1x | 2.7x | 2.0x | 1.1x | 1.1x | 1.0x | 0.8x | 0.5x | 0.6x |
+| map_set | 400x | 6.6x | 4.6x | 3.2x | 1.4x | 1.4x | 1.5x | 1.2x | 0.9x | 0.8x | 0.9x | 0.8x |
+| regex | 18x | 11.5x | 5.1x | 5.1x | 3.4x | 2.6x | 1.4x | 1.4x | 1.0x | 0.9x | 0.8x | 0.9x |
+| prop_access | 101x | 9.4x | 7.0x | 5.3x | 2.3x | 1.7x | 1.0x | 1.1x | 1.0x | 0.7x | 1.0x | 0.7x |
+| method_calls | 80x | 21.6x | 8.9x | 4.7x | 3.6x | 2.7x | 2.0x | 1.6x | 1.3x | 0.9x | 0.8x | 0.7x |
+| closures | 69x | 16.9x | 12.4x | 3.9x | 2.0x | 1.8x | 1.6x | 1.3x | 0.8x | 0.9x | 0.9x | 0.9x |
+| objects_alloc | 265x | 16.2x | 13.8x | 7.9x | 6.0x | 3.6x | 1.9x | 1.5x | 1.4x | 1.0x | 0.3x | 0.2x |
+| nbody_like | 205x | 28.9x | 21.7x | 15.2x | 9.2x | 5.1x | 2.8x | 3.0x | 1.9x | 1.1x | 1.1x | 1.1x |
 
 These runs are short and whole-process, so they include node's slower startup and warm-up. Steady state is
 further behind: with the main loop scaled 4x (890ae8b3, best of 3, kataan/node, node run as plain `node FILE`),
@@ -1980,9 +1999,10 @@ map_set 0.72x, loop_arith 0.91x, regex 0.95x, json 0.95x, method_calls 0.97x, pr
 string_build 1.1x, closures 1.3x, nbody_like 1.75x, richards_like 2.2x. (objects_alloc, 0.34x, no longer measures
 allocation: its objects are scalar-replaced.) Pattern programs (`bench/run4.sh`, the clean-room `bench/js4`
 programs scaled so steady state dominates; best of 7 on a loaded machine, kataan before → after the forwarding
-constructor / class field / leave-arm / throw-tail work, node alongside): derived-class construction 5.1x → 3.3x
-(default derived constructors inlined, static-key fields added inline; still behind: the fifth property spills to
-an `extra` part, polymorphic reads of the merged variable, minor collections), array-destructuring swap
+constructor / class field / leave-arm / throw-tail work, node alongside): derived-class construction 5.1x → 3.3x → 3.1x
+(default derived constructors inlined, static-key fields added inline; then, f8cde115, more guard memos per way, so
+`s.area()` over four classes stops refilling its memo; still behind: the fifth property spills to an `extra` part
+(`Object` is one 64-byte cache line with four inline slots), polymorphic reads of the merged variable, minor collections), array-destructuring swap
 2.6x → 2.0x (the swap loops promoted, their iterator-protocol fallback a leave arm; the per-iteration iteration
 check and a double `%` remain), `switch` dispatch 2.2x → 1.6x (speculative integer versions despite a
 `throw new Error` default; the dispatch is still a compare chain, the string pick a hashed memo probe),
@@ -2018,7 +2038,7 @@ The main contributors, by landing order:
 - heap arena pinned in r12/r13, promoted registers in allocating loops, a 9-instruction rooted handle walk, a one-counter native call sequence;
 - substring/slice sharing the source buffer, O(1) amortized shift, indexed attribute lists, 2x cheaper realm startup.
 
-As of 0f3ffe48 (2026-12-06), kataan is at or ahead of node on thirteen of the fourteen programs, with every output matching node's; nbody_like (1.1x) is the one left behind. (objects_alloc's 0.3x reflects scalar replacement, not allocation speed.)
+As of f8cde115 (2026-12-06), kataan is at or ahead of node on thirteen of the fourteen programs, with every output matching node's; nbody_like (1.1x) is the one left behind. (These short runs moved within noise on a loaded machine; measured alone, `fib(35)` gained 3–6% and derived_class ~9%.) (objects_alloc's 0.3x reflects scalar replacement, not allocation speed.)
 
 Startup is 3–6 ms against node's ~14 ms.
 
