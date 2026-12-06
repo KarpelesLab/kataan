@@ -2707,7 +2707,7 @@ impl Object {
     /// key-order log, is not extensible, or `entries` repeats a key.
     pub fn init_hidden_dictionary(&mut self, entries: &[(&str, NanBox)]) -> bool {
         let x = self.ex();
-        if self.len() != 0
+        if !self.is_empty()
             || !self.is_extensible()
             || self.is_frozen()
             || !(x.only_spill() && x.spill.is_empty())

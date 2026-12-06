@@ -1148,7 +1148,13 @@ moving GC. "Complete" means *any* live heap snapshots, reloads zero-copy, and
   processes on one empty cache), `artifact::script::tests::units_relocate`
   (position-independent bytes, lazy relocation equals a compile in place, a
   unit run after other code), `bytecode::tests::error_message_names_round_trip`.
-  Gaps: JSON modules and `require`d JSON are parsed each run (cheap); the
+  JSON modules and `require`d JSON are parsed each run, deliberately: for a
+  4.7 MB file (40k records, ~360k values) `JSON.parse` takes 12 ms of a
+  15 ms `import ... with { type: 'json' }` (the rest is the read) and
+  `require` 16 ms, and most of the parse is building those objects, which a
+  cached form would have to do too (the same text as one string literal
+  still parses in 7 ms), so a cache would trade a few ms per 5 MB for a
+  graph image format and its staleness checks. Gaps: the
   bare-tier `KTBC` (`--bare`) keeps absolute ids; a code cache is opt-in
   (`--cache-dir` / `KATAAN_CACHE_DIR`; no default directory).
 - **Untrusted-load verifier — done.** `bytecode::deserialize_verified`: envelope
@@ -1191,10 +1197,24 @@ moving GC. "Complete" means *any* live heap snapshots, reloads zero-copy, and
   interpreter fields the fork copies — the fork is its in-memory half. Not
   worth embedding until that exists: an image restore must beat a 0.3 ms warm
   `install_globals` to pay. **Measured (2026-12, not built):** `kataan run
-  empty.js` is 5.69M instructions, of which `Interp::new` (`install_globals`)
-  is 3.54M (62%) — and 1.1M of those drop shape chains `install_globals`
-  builds and discards (objects turned dictionaries), a cheaper target than an
-  image. The in-process fork, the floor for any restore (it clones cells
+  empty.js` was 5.69M instructions, of which `Interp::new` (`install_globals`)
+  was 3.54M (62%). (The 1.1M once charged here to dropping discarded shape
+  chains was callgrind's inclusive count of the recursive `Rc<Shape>` drop;
+  dropping shapes costs ~50k.) The real waste was the global object: ~150
+  hidden keys grown as a shape chain, converted to a dictionary at the
+  threshold, then indexed one tree insert per mark — it is now built
+  directly as a dictionary with its attribute index
+  (`Object::init_hidden_dictionary`), the attribute index bulk-loads from a
+  sorted list, and a long layout's chain walk compares stored key hashes:
+  `Interp::new` 3.56M → 2.94M, `kataan run empty.js` 5.71M → 5.07M
+  instructions; `tests/global_graph.rs` pins the global object graph (every
+  object four levels deep: own keys in order, attributes, values, prototype
+  identities; fresh and template-booted) against `tests/global_graph.txt`.
+  What is left is flat (property adds ~900 instructions each, a shape node
+  and a key string allocated per add; ~13% of the process is the dynamic
+  loader applying 50,621 relative relocations, of which RELR packing,
+  `-z pack-relative-relocs`, saves ~0.1M instructions but needs glibc 2.36
+  to run). The in-process fork, the floor for any restore (it clones cells
   instead of decoding them), costs 0.8M (`KATAAN_REALM_BOOT=template`: 6.49M
   = fresh + fork), so an image could save at most ~2.7M instructions (~0.4
   ms) of a ~2 ms process, against serializing every `Cell` variant, the shape
@@ -1235,6 +1255,11 @@ parse-phase. **Residual:**
 - **`import.source` / `import.defer`** (source-phase + deferred-import proposals)
   and **import attributes/assertions** — unimplemented (rejected as SyntaxError).
 - **CLI:** no first-class `kataan run x.mjs` module entry (§4.6).
+- (Checked 2026-12-07, not a bug: `x = 1; export\n{ x }` is rejected by both
+  goals — exporting an undeclared name is a module early error and `export`
+  is reserved in a script — while `var x; export\n{ x }` is a module and
+  `import\n(…)` a script; pinned in
+  `parser::tests::export_after_a_line_break_is_still_an_export_declaration`.)
 
 ### 3.2 `class` edge cases (~550)
 
@@ -2746,7 +2771,9 @@ The main contributors, by landing order:
 
 As of 72c34b40 (2026-12-06, best of 3 on a loaded machine) fib is 0.6x (10 vs 17 ms; `fib(35)` alone 100 → 81 ms) and the other rows within noise of f8cde115's. As of f8cde115 (2026-12-06), kataan is at or ahead of node on thirteen of the fourteen programs, with every output matching node's; nbody_like (1.1x) is the one left behind. (These short runs moved within noise on a loaded machine; measured alone, `fib(35)` gained 3–6% and derived_class ~9%.) (objects_alloc's 0.3x reflects scalar replacement, not allocation speed.)
 
-Startup is 3–6 ms against node's ~14 ms.
+Startup is 3–6 ms against node's ~14 ms. (2026-12-07: `kataan run empty.js`
+5.71M → 5.07M instructions, `Interp::new` 3.56M → 2.94M — the global object
+built as the dictionary it becomes; see §2.3, realm boot.)
 
 
 - **Interpreter:** IC tuning, array element-kind fast paths, rope tuning,

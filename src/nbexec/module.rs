@@ -747,6 +747,10 @@ impl Interp {
     /// Builds a synthetic **JSON module** record for `key`: `JSON.parse(source)`
     /// becomes the sole `default` export. An empty AST body drives (no) link /
     /// evaluation. A malformed source propagates as a SyntaxError.
+    ///
+    /// Parsed on every load, even with a code cache: building the values is
+    /// most of `JSON.parse`'s time, and a cached form would have to build
+    /// them too (ROADMAP §2.3, code cache).
     fn build_json_module(&mut self, key: &str, source: &str) -> Result<ModuleRecord, ExecError> {
         let value = self.parse_json_source(source)?;
         Ok(self.synthetic_module(key, ModuleKind::Json, Some(value)))
