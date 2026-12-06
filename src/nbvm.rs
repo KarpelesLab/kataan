@@ -7801,6 +7801,16 @@ fn vm_call_native(
         NB_OBJECT_KEYS => stack_trace::NativeName::ObjectKeys,
         NB_OBJECT_VALUES => stack_trace::NativeName::ObjectValues,
         NB_OBJECT_ENTRIES => stack_trace::NativeName::ObjectEntries,
+        // (A conversion of a primitive other than a Symbol or BigInt runs
+        // no code and cannot throw: no frame for that hot case.)
+        NB_STRING | NB_NUMBER
+            if !args
+                .first()
+                .and_then(|a| a.as_handle())
+                .is_some_and(|h| !ctx.realm.is_string_handle(Handle::from_raw(h))) =>
+        {
+            return vm_call_native_unframed(ctx, funcs, native, args, regs);
+        }
         NB_STRING => stack_trace::NativeName::String,
         NB_NUMBER => stack_trace::NativeName::Number,
         _ => return vm_call_native_unframed(ctx, funcs, native, args, regs),
