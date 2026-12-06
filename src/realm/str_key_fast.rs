@@ -89,6 +89,9 @@ impl Realm {
         if let Some((o, slot)) = self.for_in_key_slot(obj, key) {
             return o.slot(slot);
         }
+        if let Some(v) = self.for_in_inherited_value(obj, key) {
+            return Some(v);
+        }
         // An own key of a dictionary receiver's memoized list: its value,
         // unless it is an accessor.
         let (o, name) = self.for_in_dict_own_key(obj, key)?;
@@ -368,7 +371,9 @@ impl Realm {
     #[must_use]
     #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
     pub(crate) fn has_property_by_for_in_key(&mut self, key: NanBox, obj: NanBox) -> Option<bool> {
-        if self.for_in_key_slot(obj, key).is_some() || self.for_in_dict_own_key(obj, key).is_some()
+        if self.for_in_key_slot(obj, key).is_some()
+            || self.for_in_dict_own_key(obj, key).is_some()
+            || self.for_in_inherited_value(obj, key).is_some()
         {
             return Some(true);
         }

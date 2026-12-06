@@ -242,3 +242,53 @@ fn switch_dispatch() {
 }
 const WANT_SWITCH: &str =
     "6800|bad op 1|bad op NaN|bad op 1.5|bad op [object Object]|-391596|72500\n";
+
+#[test]
+fn for_in_enumeration() {
+    let source = r#"
+        const log = [];
+        const base = { p: 1, q: 2 };
+        const child = Object.create(base);
+        child.r = 3;
+        child.s = 4;
+        function walk(o) { let s = 0; for (const k in o) s += o[k] * k.charCodeAt(0) + (k in o ? 1 : 0); return s; }
+        let t = 0;
+        for (let i = 0; i < 4000; i++) {
+            t += walk(child);
+            if (i === 1000) base.p = 10;
+            if (i === 1500) child.p = 100;
+            if (i === 1600) delete child.p;
+            if (i === 2000) Object.defineProperty(base, 'q', { get() { log.push('getq'); return 5; }, enumerable: true, configurable: true });
+            if (i === 2002) Object.defineProperty(base, 'q', { value: 7, enumerable: false, configurable: true });
+            if (i === 2500) Object.setPrototypeOf(child, { z: 9, p: -1 });
+            if (i === 3000) Object.setPrototypeOf(child, base);
+            if (i === 3500) base.w = 6;
+        }
+        log.push(t);
+        // Deletion and addition during iteration.
+        const o = { a: 1, b: 2, c: 3, d: 4 };
+        const seen = [];
+        for (let i = 0; i < 300; i++) {
+            const x = Object.create(o);
+            x.e = 5; x.f = 6;
+            for (const k in x) {
+                if (i === 299) seen.push(k);
+                if (i === 299 && k === 'e') { delete o.c; delete x.f; x.g = 7; o.h = 8; }
+            }
+        }
+        log.push(seen.join(''));
+        // A proxy prototype, a shadowing non-enumerable own key.
+        const px = Object.create(new Proxy({ m: 1 }, { get(tg, k, r) { if (k === 'm') log.push('trap'); return Reflect.get(tg, k, r); } }));
+        px.n = 2;
+        let ps = '';
+        for (let i = 0; i < 2; i++) for (const k in px) ps += k + px[k];
+        const sh = Object.create({ u: 1, v: 2 });
+        Object.defineProperty(sh, 'u', { value: 9, enumerable: false });
+        let ss = '';
+        for (let i = 0; i < 300; i++) { ss = ''; for (const k in sh) ss += k + sh[k]; }
+        log.push(ps, ss);
+        console.log(log.join('|'));
+    "#;
+    same_everywhere(source, WANT_FORIN);
+}
+const WANT_FORIN: &str = "getq|getq|8444636|eabd|trap|trap|n2m1n2m1|v2\n";

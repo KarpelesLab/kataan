@@ -83,6 +83,10 @@ struct Entry {
     stamp: core::cell::Cell<u64>,
     /// The `for-in` key list.
     keys: Vec<NanBox>,
+    /// Per key: for an inherited one, the chain link that holds it as a data
+    /// property (its raw handle) and its slot in that link's layout, else
+    /// `(0, 0)` ([`Realm::for_in_inherited_value`]).
+    inh: Box<[(u64, u32)]>,
     /// Per key: its bits and its slot in `shape` (an own key whose String is
     /// its own storage key, see `Realm::string_key_in_place`), else
     /// [`NO_SLOT`]; and the array of `keys` handed to every loop over this
@@ -499,6 +503,40 @@ impl Realm {
                     .map_or(NO_SLOT, u64::from)
             })
             .collect();
+        // An inherited key's holder: the first link that owns it (its own
+        // property shadows any further one), when it is a data property of
+        // a shaped link.
+        let inh = keys
+            .iter()
+            .zip(&slots)
+            .map(|(&k, &slot): (&NanBox, &u64)| {
+                if slot != NO_SLOT {
+                    return (0, 0);
+                }
+                let Some(text) = self.string_key_in_place(k) else {
+                    return (0, 0);
+                };
+                for &(raw, _) in &links {
+                    let Some(Cell::Object(o)) = self.heap.get(Handle::from_raw(raw)) else {
+                        return (0, 0);
+                    };
+                    if o.accessor(text).is_some() {
+                        return (0, 0);
+                    }
+                    let Some(shape) = o.shaped_shape() else {
+                        return (0, 0);
+                    };
+                    if let Some(s) = shape.lookup(text) {
+                        return (raw, s);
+                    }
+                    if o.has_own_key(text) {
+                        return (0, 0);
+                    }
+                }
+                (0, 0)
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let bits = keys.iter().map(|k| k.to_bits()).collect();
         let table = Rc::new(KeyTable::new(Rc::clone(&shape), bits, slots));
         // Each link is watched (`crate::object::JIT_FLAG_WATCHED`), so a
@@ -514,6 +552,7 @@ impl Realm {
             swaps: self.cell_swaps,
             stamp: core::cell::Cell::new(0),
             keys: keys.to_vec(),
+            inh,
             table,
             hint: core::cell::Cell::new(0),
             plain_obj: core::cell::Cell::new(0),
@@ -846,6 +885,56 @@ impl Realm {
             return None;
         }
         self.for_in_key_slot_of(cache, obj, key)
+    }
+
+    /// `obj[key]` for an inherited key String `key` of the memoized `for-in`
+    /// list of `obj`'s layout (see [`for_in_key_slot`](Self::for_in_key_slot)
+    /// for an own one): the value of the data property the chain link that
+    /// holds it has, when that chain is still the entry's — the prototype
+    /// epoch is the one the whole chain was last found unchanged at (every
+    /// link is watched: a key added, removed or redefined on any of them,
+    /// or a `[[Prototype]]` changed, bumps it) and `obj`'s `[[Prototype]]`
+    /// is the entry's first link — and `obj` has no accessors (so, of the
+    /// entry's layout, no own property of that name). `None` otherwise.
+    #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
+    pub(crate) fn for_in_inherited_value(&self, obj: NanBox, key: NanBox) -> Option<NanBox> {
+        let cache = self.for_in_cache.as_deref()?;
+        let (word, bit) = key_bit(key.as_handle()?);
+        if cache.key_bits.get(word).is_none_or(|w| w & bit == 0) {
+            return None;
+        }
+        let h = Handle::from_raw(obj.as_handle()?);
+        let Some(Cell::Object(o)) = self.heap.get(h) else {
+            return None;
+        };
+        let shape = o.shaped_shape()?;
+        let e = cache.entries[cache.find(shape)?].as_ref()?;
+        if e.swaps != self.cell_swaps
+            || e.stamp.get() != crate::object::proto_epoch()
+            || e.links.first().map(|l| l.0) != o.proto().map(Handle::to_raw)
+            || !o.has_no_accessors()
+            || o.jit_flags() & crate::object::JIT_FLAG_EXOTIC != 0
+            || self.is_host_exotic(h)
+        {
+            return None;
+        }
+        let bits = key.to_bits();
+        let at = e.hint.get() as usize;
+        let hit = |i: usize| e.table.key(i).filter(|k| k.0 == bits).map(|_| i);
+        // (Compiled code reads the own keys itself, so the hint may lag: the
+        // inherited keys come after them, a short scan away.)
+        let i = hit(at)
+            .or_else(|| hit(at + 1))
+            .or_else(|| (0..e.keys.len().min(64)).find(|&i| hit(i).is_some()))?;
+        e.hint.set(i as u32);
+        let &(holder, slot) = e.inh.get(i)?;
+        if holder == 0 {
+            return None;
+        }
+        match self.heap.get(Handle::from_raw(holder)) {
+            Some(Cell::Object(ho)) => ho.slot(slot),
+            _ => None,
+        }
     }
 
     /// [`for_in_key_slot`](Self::for_in_key_slot) once the key's bit is set.
