@@ -1,6 +1,6 @@
 //! The common envelope of Kataan's serialized artifacts — compiled bytecode
 //! (`KTBC`, [`crate::bytecode`]) and heap snapshots (`KSNP`,
-//! [`crate::snapshot`]) — and the content-addressed [`store`] that persists
+//! [`crate::snapshot`]) — and the content-addressed [`store`](crate::artifact::store) that persists
 //! them (`ROADMAP.md` §2.3 / §6 "Serializable, host-native artifacts").
 //!
 //! # Envelope
@@ -21,7 +21,7 @@
 //! Integers are written in the **writing host's** native byte order (§6: a
 //! host-native encoding, not a canonical one), recorded in the order byte. A
 //! reader on a host of the other order still decodes the artifact — every
-//! multi-byte read honors the recorded order — and the [`store`] converts such
+//! multi-byte read honors the recorded order — and the [`store`](crate::artifact::store) converts such
 //! an artifact once to the native order and re-caches it, so later loads take
 //! the native path.
 //!
@@ -130,7 +130,7 @@ impl ByteOrder {
 }
 
 /// The FNV-1a 64-bit hash of `bytes` — the envelope checksum, and the content
-/// address of the [`store`].
+/// address of the [`store`](crate::artifact::store).
 #[must_use]
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -277,7 +277,7 @@ pub fn open<'a>(
 }
 
 /// The current host's tag: pointer width, byte order and architecture family.
-/// Artifacts are written in the host's native order, so the [`store`] keys
+/// Artifacts are written in the host's native order, so the [`store`](crate::artifact::store) keys
 /// them per host (a different-order host's artifact is converted, not reused
 /// as is). Stable for a given build target.
 #[must_use]

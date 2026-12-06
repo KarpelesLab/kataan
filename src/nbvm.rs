@@ -5457,6 +5457,15 @@ pub(crate) fn construct_vm_function_in(
 
 /// The `[[Prototype]]` a hosted VM closure gets: `%Function.prototype%`, so
 /// `f.call`/`apply`/`bind` and friends resolve through the host's library.
+/// Whether the host's interrupt flag is tripped (checked at back-edges).
+#[inline]
+fn vm_interrupt_tripped(ctx: &Ctx) -> bool {
+    ctx.realm
+        .interrupt
+        .as_ref()
+        .is_some_and(crate::interrupt::Interrupt::is_tripped)
+}
+
 /// [`VmHost::agent_tick`] (`true`: stop the run).
 #[cold]
 fn vm_agent_tick(ctx: &mut Ctx) -> bool {
@@ -10170,6 +10179,12 @@ fn run_frame_at_ic(
             match $e {
                 VmError::Thrown(v) => match handlers.pop() {
                     Some((target, reg)) => {
+                        // A catch that lands at or before the throw closes a
+                        // loop with no back-edge `Jump` (a crafted artifact's
+                        // `try { throw } catch` cycle): observe the interrupt.
+                        if target < pc && vm_interrupt_tripped(ctx) {
+                            return Err(VmError::Interrupted);
+                        }
                         regs[reg as usize] = v;
                         pc = target;
                     }
@@ -11914,8 +11929,12 @@ fn run_frame_at_ic(
             }
             Op::JumpIfFalse { cond, target } => {
                 if !ctx.realm.truthy(regs[*cond as usize]) {
-                    // (A `do … while` back-edge: an agent scheduling point.)
-                    if *target <= pc && ctx.realm.agents_active && vm_agent_tick(ctx) {
+                    // (A `do … while` back-edge: an agent scheduling point,
+                    // and where a host interrupt is observed, as at `Jump`.)
+                    if *target <= pc
+                        && (vm_interrupt_tripped(ctx)
+                            || (ctx.realm.agents_active && vm_agent_tick(ctx)))
+                    {
                         return Err(VmError::Interrupted);
                     }
                     pc = *target;
@@ -12898,6 +12917,10 @@ fn run_frame_at_ic(
                 let v = regs[*src as usize];
                 match handlers.pop() {
                     Some((target, reg)) => {
+                        // (A backward catch: see `handle_throw!`.)
+                        if target < pc && vm_interrupt_tripped(ctx) {
+                            return Err(VmError::Interrupted);
+                        }
                         regs[reg as usize] = v;
                         pc = target;
                     }

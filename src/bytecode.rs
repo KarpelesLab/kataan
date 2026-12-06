@@ -2,16 +2,30 @@
 //! (`ROADMAP.md` Phase D′ — serializable bytecode / code cache).
 //!
 //! A compiled program is a `Vec<FnProto>` (function 0 is the top-level body).
-//! `serialize` turns it into a self-describing `KTBC` byte container —
-//! `magic + version + function table` — that `deserialize` reloads after
-//! validating the magic and version. This is the artifact behind
+//! `serialize` turns it into a self-describing `KTBC` artifact — the common
+//! [`crate::artifact`] envelope (magic, byte order, version, flags, payload
+//! length, checksum) around the function table — that `deserialize` reloads
+//! after checking the envelope. This is the artifact behind
 //! `kataan compile app.js -o app.ktbc` / `kataan run app.ktbc`: parse and compile
 //! once, then run from bytecode without re-parsing.
 //!
-//! Integers are little-endian; strings and lists are length-prefixed; a
-//! `LoadConst` value is encoded by its primitive kind (compile-time constants are
-//! never heap handles). Pure, safe `alloc`-only Rust.
+//! Integers are in the writing host's byte order (recorded in the envelope;
+//! a reader of either order decodes both); strings and lists are
+//! length-prefixed; a `LoadConst` value is encoded by its primitive kind
+//! (compile-time constants are never heap handles).
+//!
+//! # Loading
+//!
+//! - [`deserialize`](crate::bytecode::deserialize) is the **trusted** path: envelope + decode, no structural
+//!   verification — for artifacts this process or its private cache wrote,
+//!   whose checksum vouches they are what was written.
+//! - [`deserialize_verified`](crate::bytecode::deserialize_verified) is the **untrusted** path: the same, then
+//!   [`verify`](crate::bytecode::verify) — every register, function, jump/handler target, constant and
+//!   proto header bound — before a single op runs.
+//!
+//! Pure, safe `alloc`-only Rust.
 
+use crate::artifact::ByteOrder;
 use crate::nanbox::{NanBox, Unpacked};
 use crate::nbvm::{FnProto, Op, Reg};
 use alloc::rc::Rc;
@@ -19,9 +33,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 const MAGIC: &[u8; 4] = b"KTBC";
-/// Format version. 4: the `EXT` (255) opcode prefix exists and
-/// `Op::CallSpreadMid` moved from primary tag 232 to extended sub-op 0.
-const VERSION: u16 = 4;
+/// Format version.
+///
+/// | version | change |
+/// |---|---|
+/// | 4 | the `EXT` (255) opcode prefix exists; `Op::CallSpreadMid` moved from primary tag 232 to extended sub-op 0 |
+/// | 5 | the common [`crate::artifact`] envelope (byte order, flags, payload length, FNV-1a checksum) replaces `magic + u16 LE version`; integers in the writer's byte order; each proto record gains a `kind` byte (generator / class constructor / derived constructor) after `is_async`; trailing bytes are an error |
+const VERSION: u16 = 5;
 
 // --- opcode tag allocation ---------------------------------------------------
 //
@@ -29,7 +47,7 @@ const VERSION: u16 = 4;
 // (`write_op` / `read_op` below). Primary tags are never renumbered: changing
 // what a tag means requires bumping `VERSION`.
 //
-// Primary tags (u8), as of VERSION 4:
+// Primary tags (u8), as of VERSION 5 (unchanged since 4):
 //   used   0-122, 140-141, 150-152, 160-164, 169-175, 180-184, 195-197,
 //          200-201, 210-211, 225-231, 233-234
 //   free   123-139, 142-149, 153-159, 165-168, 176-179, 185-194, 198-199,
@@ -69,6 +87,11 @@ pub enum DecodeError {
     BadTag(u8),
     /// An unknown extended (`EXT`-prefixed) sub-opcode.
     BadExtTag(u16),
+    /// The envelope's checksum, length or flags do not match its payload (a
+    /// truncated write, bit rot): recompile.
+    Corrupt,
+    /// Bytes left over after the last function record.
+    TrailingBytes,
     /// The artifact decoded cleanly but failed verification (a reference
     /// outside its declared bounds). Returned by load paths that must hand back
     /// a *runnable* function table from untrusted bytes, so verification is not
@@ -84,53 +107,81 @@ impl From<VerifyError> for DecodeError {
 
 // --- writers ---
 
-fn w_u8(v: u8, out: &mut Vec<u8>) {
+/// The output of the encoder: the payload bytes and the byte order every
+/// multi-byte field is written in.
+struct Out {
+    buf: Vec<u8>,
+    order: ByteOrder,
+}
+
+impl Out {
+    fn new(order: ByteOrder) -> Self {
+        Out {
+            buf: Vec::new(),
+            order,
+        }
+    }
+    fn push(&mut self, b: u8) {
+        self.buf.push(b);
+    }
+    fn extend_from_slice(&mut self, b: &[u8]) {
+        self.buf.extend_from_slice(b);
+    }
+}
+
+fn w_u8(v: u8, out: &mut Out) {
     out.push(v);
 }
-fn w_u16(v: u16, out: &mut Vec<u8>) {
-    out.extend_from_slice(&v.to_le_bytes());
+fn w_u16(v: u16, out: &mut Out) {
+    let b = out.order.u16_bytes(v);
+    out.extend_from_slice(&b);
 }
-fn w_u32(v: u32, out: &mut Vec<u8>) {
-    out.extend_from_slice(&v.to_le_bytes());
+fn w_u32(v: u32, out: &mut Out) {
+    let b = out.order.u32_bytes(v);
+    out.extend_from_slice(&b);
 }
-fn w_usize(v: usize, out: &mut Vec<u8>) {
+fn w_u64(v: u64, out: &mut Out) {
+    let b = out.order.u64_bytes(v);
+    out.extend_from_slice(&b);
+}
+fn w_usize(v: usize, out: &mut Out) {
     w_u32(v as u32, out);
 }
 /// Writes the `EXT` prefix and an extended sub-opcode (see the tag table at
 /// the top of this file); the op's fields follow.
-fn w_ext(sub: u16, out: &mut Vec<u8>) {
+fn w_ext(sub: u16, out: &mut Out) {
     w_u8(EXT, out);
     w_u16(sub, out);
 }
-fn w_reg(v: Reg, out: &mut Vec<u8>) {
+fn w_reg(v: Reg, out: &mut Out) {
     w_u16(v, out);
 }
-fn w_bool(v: bool, out: &mut Vec<u8>) {
+fn w_bool(v: bool, out: &mut Out) {
     out.push(u8::from(v));
 }
-fn w_str(s: &str, out: &mut Vec<u8>) {
+fn w_str(s: &str, out: &mut Out) {
     w_u32(s.len() as u32, out);
     out.extend_from_slice(s.as_bytes());
 }
 /// A length-prefixed byte blob — the same wire shape as [`w_str`], but for
 /// payloads that are WTF-8 rather than UTF-8 (a regex literal's source).
-fn w_bytes(s: &[u8], out: &mut Vec<u8>) {
+fn w_bytes(s: &[u8], out: &mut Out) {
     w_u32(s.len() as u32, out);
     out.extend_from_slice(s);
 }
-fn w_regs(rs: &[Reg], out: &mut Vec<u8>) {
+fn w_regs(rs: &[Reg], out: &mut Out) {
     w_u32(rs.len() as u32, out);
     for r in rs {
         w_reg(*r, out);
     }
 }
-fn w_u32s(xs: &[u32], out: &mut Vec<u8>) {
+fn w_u32s(xs: &[u32], out: &mut Out) {
     w_u32(xs.len() as u32, out);
     for x in xs {
         w_u32(*x, out);
     }
 }
-fn w_strs(xs: &[String], out: &mut Vec<u8>) {
+fn w_strs(xs: &[String], out: &mut Out) {
     w_u32(xs.len() as u32, out);
     for x in xs {
         w_str(x, out);
@@ -138,7 +189,7 @@ fn w_strs(xs: &[String], out: &mut Vec<u8>) {
 }
 
 /// Encodes a `LoadConst` value by its primitive kind.
-fn w_value(v: NanBox, out: &mut Vec<u8>) {
+fn w_value(v: NanBox, out: &mut Out) {
     match v.unpack() {
         Unpacked::Undefined => w_u8(0, out),
         Unpacked::Null => w_u8(1, out),
@@ -148,11 +199,11 @@ fn w_value(v: NanBox, out: &mut Vec<u8>) {
         }
         Unpacked::Number(n) => {
             w_u8(3, out);
-            out.extend_from_slice(&n.to_le_bytes());
+            w_u64(n.to_bits(), out);
         }
         Unpacked::Handle(h) => {
             w_u8(4, out);
-            out.extend_from_slice(&h.to_le_bytes());
+            w_u64(h, out);
         }
     }
 }
@@ -163,6 +214,7 @@ fn w_value(v: NanBox, out: &mut Vec<u8>) {
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
+    order: ByteOrder,
 }
 
 impl<'a> Reader<'a> {
@@ -185,10 +237,20 @@ impl<'a> Reader<'a> {
         Ok(self.take(1)?[0])
     }
     fn u16(&mut self) -> Result<u16, DecodeError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        let o = self.order;
+        let b = self.take(2)?;
+        Ok(o.read_u16([b[0], b[1]]))
     }
     fn u32(&mut self) -> Result<u32, DecodeError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        let o = self.order;
+        let b = self.take(4)?;
+        Ok(o.read_u32([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Result<u64, DecodeError> {
+        let o = self.order;
+        let mut a = [0u8; 8];
+        a.copy_from_slice(self.take(8)?);
+        Ok(o.read_u64(a))
     }
     fn usize(&mut self) -> Result<usize, DecodeError> {
         Ok(self.u32()? as usize)
@@ -243,9 +305,7 @@ impl<'a> Reader<'a> {
             0 => Ok(NanBox::undefined()),
             1 => Ok(NanBox::null()),
             2 => Ok(NanBox::boolean(self.boolean()?)),
-            3 => Ok(NanBox::number(f64::from_le_bytes(
-                self.take(8)?.try_into().unwrap(),
-            ))),
+            3 => Ok(NanBox::number(f64::from_bits(self.u64()?))),
             // (4, a heap handle, names an object of the run that wrote it, not
             // of this one: no compiler makes such a constant, and the
             // collector relies on there being none — `nbvm::vm_safepoint`.)
@@ -271,7 +331,31 @@ pub enum VerifyError {
     /// is a forged/corrupt reference that could alias a live heap slot, so it is
     /// rejected rather than run.
     ConstHandle,
+    /// An artifact with no function (function 0 is the program's body).
+    Empty,
+    /// A proto header inconsistent with itself: more parameters and captures
+    /// than registers, a rest register outside the frame, or a register file
+    /// beyond [`MAX_FRAME_REGS`].
+    Header {
+        /// the function index
+        func: u32,
+        /// what is wrong
+        what: &'static str,
+    },
+    /// A suspension op (`yield`, `await`, a generator's start) in a function
+    /// whose kind cannot suspend that way.
+    Suspension {
+        /// the function index
+        func: u32,
+        /// the offending op's index
+        pc: usize,
+    },
 }
+
+/// The largest register file a frame may declare: every register operand is
+/// a `u16`, so no op can name a register beyond this — a larger `n_regs` is
+/// only a stack-size bomb.
+pub const MAX_FRAME_REGS: usize = 1 << 16;
 
 /// Maximum eager `NewArray` length accepted by the verifier — mirrors the
 /// `NewArrayCtor` / `Array(n)` cap so a crafted snapshot can't request an
@@ -288,10 +372,48 @@ pub const MAX_ARRAY_LEN: usize = crate::limits::DEFAULT_MAX_ARRAY_LEN;
 /// Returns the first [`VerifyError`] found.
 pub fn verify(protos: &[FnProto]) -> Result<(), VerifyError> {
     let num_funcs = protos.len();
-    for p in protos {
-        for op in &p.ops {
+    if num_funcs == 0 {
+        return Err(VerifyError::Empty);
+    }
+    for (i, p) in protos.iter().enumerate() {
+        verify_header(i as u32, p)?;
+        for (pc, op) in p.ops.iter().enumerate() {
             verify_op(op, p.n_regs, num_funcs, p.ops.len())?;
+            let ok = match op {
+                Op::GeneratorStart
+                | Op::Yield { .. }
+                | Op::YieldResume { .. }
+                | Op::YieldDelegate { .. } => p.is_generator,
+                Op::Await { .. } => p.is_async,
+                _ => true,
+            };
+            if !ok {
+                return Err(VerifyError::Suspension { func: i as u32, pc });
+            }
         }
+    }
+    Ok(())
+}
+
+/// The frame-shape checks of one proto (see [`VerifyError::Header`]).
+fn verify_header(func: u32, p: &FnProto) -> Result<(), VerifyError> {
+    let bad = |what| Err(VerifyError::Header { func, what });
+    if p.n_regs > MAX_FRAME_REGS {
+        return bad("register file beyond the u16 operand space");
+    }
+    if p.n_params
+        .checked_add(p.n_captures)
+        .is_none_or(|n| n > p.n_regs)
+    {
+        return bad("parameters and captures exceed the registers");
+    }
+    if let Some(r) = p.rest_from
+        && (r >= p.n_regs || r > p.n_params)
+    {
+        return bad("rest parameter register outside the frame");
+    }
+    if (p.is_generator || p.is_async) && p.n_regs == 0 {
+        return bad("a suspendable function without a register for its resumption");
     }
     Ok(())
 }
@@ -1141,12 +1263,25 @@ impl ContentStore {
     }
 }
 
-/// Serializes a compiled program (the function table) to a `KTBC` artifact.
+/// [`FnProto`] flag bits in a proto record's `kind` byte.
+const PROTO_GENERATOR: u8 = 1;
+/// A class constructor.
+const PROTO_CLASS_CTOR: u8 = 2;
+/// A derived class constructor.
+const PROTO_DERIVED: u8 = 4;
+
+/// Serializes a compiled program (the function table) to a `KTBC` artifact in
+/// this host's byte order.
 #[must_use]
 pub fn serialize(protos: &[FnProto]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(MAGIC);
-    w_u16(VERSION, &mut out);
+    serialize_in(protos, ByteOrder::native())
+}
+
+/// [`serialize`] in a chosen byte order (a cross-host artifact; the artifact
+/// store converts one written by a host of the other order).
+#[must_use]
+pub fn serialize_in(protos: &[FnProto], order: ByteOrder) -> Vec<u8> {
+    let mut out = Out::new(order);
     w_u32(protos.len() as u32, &mut out);
     for p in protos {
         w_usize(p.n_regs, &mut out);
@@ -1160,6 +1295,17 @@ pub fn serialize(protos: &[FnProto]) -> Vec<u8> {
             None => w_u8(0, &mut out),
         }
         w_bool(p.is_async, &mut out);
+        let mut kind = 0;
+        if p.is_generator {
+            kind |= PROTO_GENERATOR;
+        }
+        if p.class_ctor {
+            kind |= PROTO_CLASS_CTOR;
+        }
+        if p.derived {
+            kind |= PROTO_DERIVED;
+        }
+        w_u8(kind, &mut out);
         w_usize(p.length, &mut out);
         w_str(&p.name, &mut out);
         w_u32(p.ops.len() as u32, &mut out);
@@ -1167,38 +1313,72 @@ pub fn serialize(protos: &[FnProto]) -> Vec<u8> {
             write_op(op, &mut out);
         }
     }
-    out
+    crate::artifact::seal(MAGIC, order, VERSION, 0, &out.buf)
 }
 
-/// Reloads a compiled program from a `KTBC` artifact.
+impl From<crate::artifact::EnvelopeError> for DecodeError {
+    fn from(e: crate::artifact::EnvelopeError) -> Self {
+        use crate::artifact::EnvelopeError as E;
+        match e {
+            E::Truncated => DecodeError::Truncated,
+            E::BadMagic | E::BadOrder(_) => DecodeError::BadMagic,
+            E::BadVersion(v) => DecodeError::BadVersion(v),
+            E::BadFlags(_) | E::BadChecksum | E::BadLength { .. } => DecodeError::Corrupt,
+        }
+    }
+}
+
+/// The byte order a `KTBC` artifact was written in, after checking its
+/// envelope (magic, version, length, checksum) but not decoding it.
 ///
 /// # Errors
-/// Returns [`DecodeError`] for a bad magic/version, truncation, or corrupt tag.
+/// [`DecodeError`] for an envelope this build does not accept.
+pub fn artifact_order(bytes: &[u8]) -> Result<ByteOrder, DecodeError> {
+    Ok(crate::artifact::open(bytes, MAGIC, VERSION, 0)?.0.order)
+}
+
+/// Reloads a compiled program from a `KTBC` artifact (either byte order),
+/// checking the envelope — version, exact payload length, checksum — and that
+/// every record decodes with nothing left over. It does **not** run the
+/// structural [`verify`]: this is the *trusted* fast path, for an artifact
+/// this process (or its private cache) wrote, where the checksum stands in
+/// for corruption. Bytes of unknown origin go through
+/// [`deserialize_verified`].
+///
+/// # Errors
+/// Returns [`DecodeError`] for a bad magic/version, corruption, truncation, a
+/// corrupt tag, or trailing bytes.
 pub fn deserialize(bytes: &[u8]) -> Result<Vec<FnProto>, DecodeError> {
     // (Code no lexer saw may read a legacy `f.caller`: `crate::legacy_reach`.)
     crate::legacy_reach::note();
-    let mut r = Reader { bytes, pos: 0 };
-    if r.take(4)? != MAGIC {
-        return Err(DecodeError::BadMagic);
-    }
-    let version = r.u16()?;
-    if version != VERSION {
-        return Err(DecodeError::BadVersion(version));
-    }
+    let (h, payload) = crate::artifact::open(bytes, MAGIC, VERSION, 0)?;
+    let mut r = Reader {
+        bytes: payload,
+        pos: 0,
+        order: h.order,
+    };
     let n = r.u32()? as usize;
-    // Do not pre-reserve on the untrusted count: a 12-byte header claiming
+    // Do not pre-reserve on the untrusted count: a header claiming
     // `n = 0xFFFF_FFFF` would otherwise request a multi-hundred-GB reservation
     // that aborts the allocator before any proto bytes are read. Clamp to what
     // the remaining input could possibly hold — the smallest proto record is a
     // fixed header (n_regs..n_ops, each a u32/u8) of at least this many bytes.
-    const MIN_PROTO_BYTES: usize = 26;
+    const MIN_PROTO_BYTES: usize = 27;
     let mut protos = Vec::with_capacity(n.min(r.remaining() / MIN_PROTO_BYTES));
     for _ in 0..n {
         let n_regs = r.usize()?;
         let n_params = r.usize()?;
         let n_captures = r.usize()?;
-        let rest_from = if r.u8()? == 1 { Some(r.usize()?) } else { None };
+        let rest_from = match r.u8()? {
+            0 => None,
+            1 => Some(r.usize()?),
+            t => return Err(DecodeError::BadTag(t)),
+        };
         let is_async = r.boolean()?;
+        let kind = r.u8()?;
+        if kind & !(PROTO_GENERATOR | PROTO_CLASS_CTOR | PROTO_DERIVED) != 0 {
+            return Err(DecodeError::BadTag(kind));
+        }
         let length = r.usize()?;
         let name = r.string()?;
         let n_ops = r.u32()? as usize;
@@ -1219,27 +1399,42 @@ pub fn deserialize(bytes: &[u8]) -> Result<Vec<FnProto>, DecodeError> {
             length,
             name,
             legacy: false,
-            class_ctor: false,
-            derived: false,
-            is_generator: false,
+            class_ctor: kind & PROTO_CLASS_CTOR != 0,
+            derived: kind & PROTO_DERIVED != 0,
+            is_generator: kind & PROTO_GENERATOR != 0,
             source_span: None,
             source: None,
             tier: Default::default(),
         });
     }
+    if r.remaining() != 0 {
+        return Err(DecodeError::TrailingBytes);
+    }
     Ok(protos)
 }
 
+/// Rewrites a `KTBC` artifact in this host's byte order — the one-time
+/// conversion for an artifact a host of the other order wrote. The artifact is
+/// verified on the way (its origin is another host).
+///
+/// # Errors
+/// [`DecodeError`] when `bytes` is not a valid, verifiable artifact.
+pub fn to_native(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    let protos = deserialize(bytes)?;
+    verify(&protos)?;
+    Ok(serialize(&protos))
+}
+
 /// Writes one op: a tag byte followed by its fields.
-fn write_op(op: &Op, out: &mut Vec<u8>) {
+fn write_op(op: &Op, out: &mut Out) {
     // A 3-register op: `tag dst a b`.
-    let bin = |tag: u8, dst: Reg, a: Reg, b: Reg, out: &mut Vec<u8>| {
+    let bin = |tag: u8, dst: Reg, a: Reg, b: Reg, out: &mut Out| {
         w_u8(tag, out);
         w_reg(dst, out);
         w_reg(a, out);
         w_reg(b, out);
     };
-    let un = |tag: u8, dst: Reg, a: Reg, out: &mut Vec<u8>| {
+    let un = |tag: u8, dst: Reg, a: Reg, out: &mut Out| {
         w_u8(tag, out);
         w_reg(dst, out);
         w_reg(a, out);
@@ -3486,85 +3681,136 @@ mod tests {
         }
     }
 
+    /// Wraps a little-endian payload in a valid envelope (hand-built records).
+    fn sealed(payload: &[u8]) -> Vec<u8> {
+        crate::artifact::seal(MAGIC, ByteOrder::Little, VERSION, 0, payload)
+    }
+
+    /// The fixed part of a one-proto record (`n_regs` registers, nothing
+    /// else), up to and including its `n_ops` field.
+    fn one_proto_header(n_regs: u32, n_ops: u32) -> Vec<u8> {
+        let mut bytes = 1u32.to_le_bytes().to_vec(); // 1 proto
+        bytes.extend_from_slice(&n_regs.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // n_params
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // n_captures
+        bytes.push(0); // rest_from = None
+        bytes.push(0); // is_async = false
+        bytes.push(0); // kind = plain
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // length
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // name len = 0
+        bytes.extend_from_slice(&n_ops.to_le_bytes());
+        bytes
+    }
+
     /// VM-8: a tiny header claiming an astronomically large count must produce a
     /// clean `Truncated` error, not a multi-hundred-GB pre-reservation that
     /// aborts the allocator. We exercise the proto count, the op count, and the
     /// inline list counts (`regs`/`u32s`/`strings`).
     #[test]
     fn huge_counts_do_not_abort_allocator() {
-        // 12-byte file: magic + version + proto count = 0xFFFF_FFFF.
-        let mut bytes = MAGIC.to_vec();
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
-        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        // A payload of just a proto count = 0xFFFF_FFFF.
+        let bytes = sealed(&u32::MAX.to_le_bytes());
         assert_eq!(deserialize(&bytes).unwrap_err(), DecodeError::Truncated);
 
         // A single proto whose op count is huge but with no op bytes following.
-        let mut bytes = MAGIC.to_vec();
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 proto
-        for _ in 0..3 {
-            bytes.extend_from_slice(&0u32.to_le_bytes()); // n_regs, n_params, n_captures
-        }
-        bytes.push(0); // rest_from = None
-        bytes.push(0); // is_async = false
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // length
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // name len = 0
-        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // n_ops = huge
+        let bytes = sealed(&one_proto_header(0, u32::MAX));
         assert_eq!(deserialize(&bytes).unwrap_err(), DecodeError::Truncated);
 
         // An inline arg list (a `Call`) claiming a huge length with no bytes.
-        let mut bytes = MAGIC.to_vec();
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 proto
-        for _ in 0..3 {
-            bytes.extend_from_slice(&0u32.to_le_bytes());
-        }
-        bytes.push(0);
-        bytes.push(0);
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes()); // n_ops = 1
-        bytes.push(42); // tag for Op::Call
-        bytes.extend_from_slice(&0u16.to_le_bytes()); // dst
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // func
-        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // args len = huge
-        assert_eq!(deserialize(&bytes).unwrap_err(), DecodeError::Truncated);
+        let mut payload = one_proto_header(0, 1);
+        payload.push(42); // tag for Op::Call
+        payload.extend_from_slice(&0u16.to_le_bytes()); // dst
+        payload.extend_from_slice(&0u32.to_le_bytes()); // func
+        payload.extend_from_slice(&u32::MAX.to_le_bytes()); // args len = huge
+        assert_eq!(
+            deserialize(&sealed(&payload)).unwrap_err(),
+            DecodeError::Truncated
+        );
     }
 
     #[test]
     fn rejects_corrupt_artifacts() {
         assert_eq!(deserialize(b"XXXX...").unwrap_err(), DecodeError::BadMagic);
         // Right magic, wrong version.
-        let mut bad = MAGIC.to_vec();
-        bad.extend_from_slice(&999u16.to_le_bytes());
-        bad.extend_from_slice(&0u32.to_le_bytes());
+        let bad = crate::artifact::seal(MAGIC, ByteOrder::Little, 999, 0, &[0; 4]);
         assert_eq!(deserialize(&bad).unwrap_err(), DecodeError::BadVersion(999));
-        // Truncated mid-record.
+        // The version-4 layout (magic + LE u16 version) is not misread.
+        let mut v4 = MAGIC.to_vec();
+        v4.extend_from_slice(&4u16.to_le_bytes());
+        v4.resize(64, 0);
+        assert!(deserialize(&v4).is_err());
+        // Truncated, flipped, or padded: corrupt.
         let program = Parser::parse_program("1 + 1").unwrap();
         let protos = crate::nbvm::compile_program(&program).unwrap();
         let bytes = serialize(&protos);
         assert_eq!(
             deserialize(&bytes[..bytes.len() - 1]).unwrap_err(),
-            DecodeError::Truncated
+            DecodeError::Corrupt
         );
+        let mut flipped = bytes.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x10;
+        assert_eq!(deserialize(&flipped).unwrap_err(), DecodeError::Corrupt);
+        // A well-sealed payload with a byte after the last record.
+        let mut padded = bytes[crate::artifact::HEADER_LEN..].to_vec();
+        padded.push(0);
+        assert_eq!(
+            deserialize(&sealed(&padded)).unwrap_err(),
+            DecodeError::TrailingBytes
+        );
+    }
+
+    /// Both byte orders decode to the same program, and `to_native` turns a
+    /// foreign-order artifact into this host's bytes.
+    #[test]
+    fn foreign_byte_order_decodes_and_converts() {
+        let src = "function* g(a, ...r) { yield a + r.length + 0.5; } \
+                   class A {} class B extends A { constructor() { super(); } } \
+                   [...g(1, 2, 3)][0]";
+        let program = Parser::parse_program(src).unwrap();
+        let mut protos = Vec::new();
+        crate::nbvm::compile_program_into(&program, true, &mut protos).unwrap();
+        let native = serialize(&protos);
+        let foreign = serialize_in(&protos, ByteOrder::native().swapped());
+        assert_ne!(native, foreign);
+        assert_eq!(artifact_order(&foreign), Ok(ByteOrder::native().swapped()));
+        let back = deserialize_verified(&foreign).expect("decodes");
+        assert_eq!(serialize(&back), native, "same program either way");
+        assert_eq!(to_native(&foreign).unwrap(), native);
+        // The proto kinds survive (the JIT trusts them).
+        assert!(back.iter().any(|p| p.is_generator));
+        assert!(back.iter().any(|p| p.derived && p.class_ctor));
+    }
+
+    /// The verifier's header and suspension rules.
+    #[test]
+    fn verify_rejects_bad_headers_and_misplaced_suspensions() {
+        assert_eq!(verify(&[]), Err(VerifyError::Empty));
+        let program = Parser::parse_program("function* g() { yield 1; } g().next().value").unwrap();
+        let mut protos = Vec::new();
+        crate::nbvm::compile_program_into(&program, true, &mut protos).unwrap();
+        assert_eq!(verify(&protos), Ok(()));
+        let gi = protos.iter().position(|p| p.is_generator).unwrap();
+        let mut not_gen = deserialize(&serialize(&protos)).unwrap();
+        not_gen[gi].is_generator = false;
+        assert!(matches!(
+            verify(&not_gen),
+            Err(VerifyError::Suspension { .. })
+        ));
+        let mut wide = deserialize(&serialize(&protos)).unwrap();
+        wide[0].n_params = wide[0].n_regs + 1;
+        assert!(matches!(verify(&wide), Err(VerifyError::Header { .. })));
+        let mut huge = deserialize(&serialize(&protos)).unwrap();
+        huge[0].n_regs = MAX_FRAME_REGS + 1;
+        assert!(matches!(verify(&huge), Err(VerifyError::Header { .. })));
     }
 
     /// A one-proto artifact whose op stream is exactly `op_bytes` (`n_ops`
     /// ops declared), for hand-built extended-op records.
     fn artifact_with_ops(n_ops: u32, op_bytes: &[u8]) -> Vec<u8> {
-        let mut bytes = MAGIC.to_vec();
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 proto
-        bytes.extend_from_slice(&8u32.to_le_bytes()); // n_regs
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // n_params
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // n_captures
-        bytes.push(0); // rest_from = None
-        bytes.push(0); // is_async = false
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // length
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // name len = 0
-        bytes.extend_from_slice(&n_ops.to_le_bytes());
-        bytes.extend_from_slice(op_bytes);
-        bytes
+        let mut payload = one_proto_header(8, n_ops);
+        payload.extend_from_slice(op_bytes);
+        sealed(&payload)
     }
 
     /// The `EXT` prefix: an extended op round-trips through encode, decode,
@@ -3581,19 +3827,21 @@ mod tests {
         let mut found = false;
         for op in protos.iter().flat_map(|p| p.ops.iter()) {
             if let Op::CallSpreadMid { .. } = op {
-                let mut enc = Vec::new();
-                write_op(op, &mut enc);
+                let mut out = Out::new(ByteOrder::Little);
+                write_op(op, &mut out);
+                let enc = out.buf;
                 assert_eq!(enc[0], EXT);
                 assert_eq!(u16::from_le_bytes([enc[1], enc[2]]), EXT_CALL_SPREAD_MID);
                 let mut r = Reader {
                     bytes: &enc,
                     pos: 0,
+                    order: ByteOrder::Little,
                 };
                 let back = read_op(&mut r).unwrap();
                 assert_eq!(r.remaining(), 0);
-                let mut enc2 = Vec::new();
+                let mut enc2 = Out::new(ByteOrder::Little);
                 write_op(&back, &mut enc2);
-                assert_eq!(enc, enc2);
+                assert_eq!(enc, enc2.buf);
                 found = true;
             }
         }

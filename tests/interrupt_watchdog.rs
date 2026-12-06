@@ -44,6 +44,20 @@ fn infinite_loop_is_interrupted() {
     );
 }
 
+/// A `do … while` loop closes on a conditional back-edge (no `Jump`): it must
+/// observe the interrupt too (found by `tests/artifact_fuzz.rs`).
+#[test]
+fn do_while_loop_is_interrupted() {
+    let took = run_until_interrupted(
+        "var go = 1; do { go = go | 1; } while (go);",
+        Duration::from_millis(150),
+    );
+    assert!(
+        took < Duration::from_secs(5),
+        "engine ran {took:?} after a 150ms deadline"
+    );
+}
+
 /// The case the whole design turns on: a script must not be able to catch the
 /// interrupt and keep going. If this ever regresses, the watchdog silently
 /// becomes advisory.

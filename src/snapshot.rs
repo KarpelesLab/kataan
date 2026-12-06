@@ -13,7 +13,7 @@
 //! # What round-trips
 //!
 //! Every `Cell` variant is either captured exactly or refused with
-//! [`SnapError::Unsupported`] — a snapshot is never silently wrong:
+//! [`SnapError::Unsupported`](crate::snapshot::SnapError::Unsupported) — a snapshot is never silently wrong:
 //!
 //! | cell | captured |
 //! |---|---|
@@ -30,20 +30,20 @@
 //! | `Collection` | Map/Set/**Weak**Map/WeakSet, entries with tombstones, live-iterator count and epoch (so an open iterator resumes in place) |
 //! | `Frame` | a suspended generator / async function / async generator activation: function id, pc, resume register, state, the whole register file, the handler stack, the result promise / request queue and resume reactions |
 //! | `Proxy` | target, handler, revoked flag |
-//! | `Env` (direct `eval` / `with` scope), `HostFn` (embedder registry index), `TemporalData`, any object carrying embedder native state | **refused** ([`SnapError::Unsupported`]) |
+//! | `Env` (direct `eval` / `with` scope), `HostFn` (embedder registry index), `TemporalData`, any object carrying embedder native state | **refused** ([`SnapError::Unsupported`](crate::snapshot::SnapError::Unsupported)) |
 //!
 //! Built-in objects (`Object.prototype`, `%GeneratorPrototype%`, `Math.max`,
-//! well-known symbols, …) are not copied: a [`CaptureCtx`] names them by an
-//! **intrinsic path** ([`PathSeg`]) and the restore resolves the path in the
+//! well-known symbols, …) are not copied: a [`CaptureCtx`](crate::snapshot::CaptureCtx) names them by an
+//! **intrinsic path** ([`PathSeg`](crate::snapshot::PathSeg)) and the restore resolves the path in the
 //! target realm, so a restored object's prototype *is* the target's
 //! `Object.prototype` (identity, not a look-alike). `Interp::snapshot` builds
-//! the full table; the realm-only [`capture`] knows the realm's own intrinsic
+//! the full table; the realm-only [`capture`](crate::snapshot::capture) knows the realm's own intrinsic
 //! prototypes.
 //!
 //! The restore validates everything a forged artifact could abuse — every
 //! reference index, every handle-typed slot's cell kind, typed-array geometry,
 //! suspended frames against the target's function table (pc, registers,
-//! handlers), prototype cycles — and returns [`SnapError`] rather than
+//! handlers), prototype cycles — and returns [`SnapError`](crate::snapshot::SnapError) rather than
 //! building a heap the VM would trip over.
 //!
 //! Pure, safe `alloc`-only Rust.
@@ -479,7 +479,7 @@ pub fn resolve_path(
 /// intrinsic prototypes by path (see [`CaptureCtx::for_realm`]).
 ///
 /// # Errors
-/// [`SnapError::Unsupported`] when the graph reaches a cell no snapshot can
+/// [`SnapError::Unsupported`](crate::snapshot::SnapError::Unsupported) when the graph reaches a cell no snapshot can
 /// carry.
 pub fn capture(realm: &mut Realm, roots: &[Handle]) -> Result<Snapshot, SnapError> {
     let ctx = CaptureCtx::for_realm(realm);
@@ -805,7 +805,7 @@ impl Cap<'_> {
 /// naming the built-ins in `ctx` by path. Primitive roots are skipped.
 ///
 /// # Errors
-/// [`SnapError::Unsupported`] when the graph reaches a cell no snapshot can
+/// [`SnapError::Unsupported`](crate::snapshot::SnapError::Unsupported) when the graph reaches a cell no snapshot can
 /// carry (the error names its kind).
 pub fn capture_with(
     realm: &mut Realm,
