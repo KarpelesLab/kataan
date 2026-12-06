@@ -42,6 +42,7 @@ const MAGIC: &[u8; 4] = b"KTBC";
 /// | 5 + flag 1 | [`FLAG_BODY_INDEX`]: a `u32` body byte length after each record's op count, for lazy loading ([`deserialize_lazy`]); additive — flagless v5 artifacts still load, and older builds reject the flag (`BadFlags` → recompile) |
 /// | 6 | each proto record ends, after its body (outside the body length, so a lazy loader reads it with the header, eagerly), with its debug section: its source positions (a length-prefixed [`crate::nbvm::srcpos::Positions`] table, checked when read) and its script origin (`0` none, `1` the previous record's, `2` a new one: name, line offset `u32`, kind `u8`), for stack traces; v5 artifacts are rejected (`BadVersion` → recompile) |
 /// | 6 + value tags 5-7 | a `LoadConst` of the hole / empty-completion / TDZ sentinel keeps its identity (it decoded as `undefined` before); additive — older builds reject the tag (`BadTag` → recompile) |
+/// | 6 + EXT 2 | [`EXT_NAMED`]: the callee text of `CallValue` / `CallSpread` and the key of `RequireObjectCoercible` (their `TypeError` messages) survive a round trip (they decoded as `None` before); additive — older builds reject the sub-op (`BadExtTag` → recompile) |
 const VERSION: u16 = 6;
 
 // --- opcode tag allocation ---------------------------------------------------
@@ -71,7 +72,8 @@ const VERSION: u16 = 6;
 // Extended sub-ops (u16):
 //   0        Op::CallSpreadMid
 //   1        Op::Decorator
-//   2-65535  free (allocate upward, one per op; record it on this line)
+//   2        EXT_NAMED: the error-message name of the op that follows
+//   3-65535  free (allocate upward, one per op; record it on this line)
 
 /// The primary tag that introduces an extended (`EXT` + `u16`) opcode.
 const EXT: u8 = 255;
@@ -79,6 +81,11 @@ const EXT: u8 = 255;
 const EXT_CALL_SPREAD_MID: u16 = 0;
 /// Extended sub-opcode of `Op::Decorator`.
 const EXT_DECORATOR: u16 = 1;
+/// Extended sub-opcode `EXT_NAMED`: a prefix, not an op — a string, then an
+/// ordinary `Op::CallValue` / `Op::CallSpread` / `Op::RequireObjectCoercible`
+/// record whose error-message name (`name` / `key`) it is. Written only when
+/// the op has one, so a nameless op encodes as before.
+const EXT_NAMED: u16 = 2;
 
 /// Why a bytecode artifact failed to load.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1733,6 +1740,14 @@ pub fn to_native(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
 
 /// Writes one op: a tag byte followed by its fields.
 fn write_op(op: &Op, out: &mut Out) {
+    // An error-message name rides in front of its op (`EXT_NAMED`).
+    if let Op::CallValue { name: Some(n), .. }
+    | Op::CallSpread { name: Some(n), .. }
+    | Op::RequireObjectCoercible { key: Some(n), .. } = op
+    {
+        w_ext(EXT_NAMED, out);
+        w_str(n, out);
+    }
     // A 3-register op: `tag dst a b`.
     let bin = |tag: u8, dst: Reg, a: Reg, b: Reg, out: &mut Out| {
         w_u8(tag, out);
@@ -3689,6 +3704,21 @@ fn read_op(r: &mut Reader) -> Result<Op, DecodeError> {
 /// `sub` were already consumed (the inverse of `w_ext` + fields).
 fn read_ext_op(sub: u16, r: &mut Reader) -> Result<Op, DecodeError> {
     Ok(match sub {
+        EXT_NAMED => {
+            let text = r.string()?;
+            let mut op = read_op(r)?;
+            match &mut op {
+                Op::CallValue { name, .. }
+                | Op::CallSpread { name, .. }
+                | Op::RequireObjectCoercible { key: name, .. }
+                    if name.is_none() =>
+                {
+                    *name = Some(text.into_boxed_str());
+                }
+                _ => return Err(DecodeError::BadExtTag(sub)),
+            }
+            op
+        }
         EXT_CALL_SPREAD_MID => Op::CallSpreadMid {
             dst: r.reg()?,
             callee: r.reg()?,
@@ -4182,6 +4212,44 @@ mod tests {
         let bytes = serialize(&protos);
         let reloaded = deserialize_verified(&bytes).expect("verified reload");
         assert_eq!(serialize(&reloaded), bytes);
+    }
+
+    /// `EXT_NAMED`: the error-message names of `CallValue`, `CallSpread`
+    /// and `RequireObjectCoercible` survive a round trip, and a prefix in
+    /// front of any other op (or of a second prefix) is refused.
+    #[test]
+    fn error_message_names_round_trip() {
+        let src = "var o = { m() {} }; function f(u) { u.k(); o.m(...[1]); missing(); }";
+        let program = Parser::parse_program(src).unwrap();
+        let mut protos = Vec::new();
+        crate::nbvm::compile_program_into(&program, true, &mut protos).unwrap();
+        let named = |ps: &[FnProto]| {
+            ps.iter()
+                .flat_map(|p| p.ops.iter())
+                .filter(|op| {
+                    matches!(
+                        op,
+                        Op::CallValue { name: Some(_), .. }
+                            | Op::CallSpread { name: Some(_), .. }
+                            | Op::RequireObjectCoercible { key: Some(_), .. }
+                    )
+                })
+                .map(|op| alloc::format!("{op:?}"))
+                .collect::<Vec<_>>()
+        };
+        let before = named(&protos);
+        assert!(before.len() >= 2, "{before:?}");
+        let reloaded = deserialize_verified(&serialize(&protos)).expect("reload");
+        assert_eq!(named(&reloaded), before);
+        // `EXT_NAMED` + "x" in front of an op that has no name.
+        let mut bad = alloc::vec![EXT, 2, 0, 1, 0, 0, 0, b'x'];
+        let mut out = Out::new(ByteOrder::Little);
+        write_op(&Op::Return { src: 0 }, &mut out);
+        bad.extend_from_slice(&out.buf);
+        assert_eq!(
+            deserialize(&artifact_with_ops(1, &bad)).unwrap_err(),
+            DecodeError::BadExtTag(EXT_NAMED)
+        );
     }
 
     /// The `EXT` prefix: an extended op round-trips through encode, decode,
