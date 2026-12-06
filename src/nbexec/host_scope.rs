@@ -680,6 +680,8 @@ impl<'s> HostScope<'s> {
     }
 }
 
+// (Used by the C ABI, and by tests.)
+#[cfg_attr(not(feature = "ffi"), allow(dead_code))]
 impl Ctx<'_> {
     /// [`Ctx::call`] made the way a scoped host function's
     /// [`HostScope::call`] is: inside a host call running under an active
@@ -741,7 +743,6 @@ impl Ctx<'_> {
     }
 
     /// [`call_rooted`](Self::call_rooted)'s `Construct(callee, args)`.
-    #[cfg_attr(not(feature = "ffi"), allow(dead_code))]
     pub(crate) fn construct_rooted(
         &mut self,
         callee: NanBox,
