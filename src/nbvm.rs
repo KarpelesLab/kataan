@@ -603,7 +603,7 @@ pub enum Op {
         this: Reg,
         args: Reg,
         /// The callee's source text for a not-callable `TypeError` (`k`,
-        /// `o.m`), as [`Op::CallValue`]'s; not encoded in serialized bytecode.
+        /// `o.m`), as [`Op::CallValue`]'s.
         name: Option<Box<str>>,
     },
     /// `f(items…, ...src)` when spreading `src` runs no code: `src` is a plain
@@ -16756,6 +16756,7 @@ pub fn compile_program_tail(
     }
     let classes = alloc::rc::Rc::new(class_map);
 
+    table.begin_unit();
     let protos = alloc::rc::Rc::new(core::cell::RefCell::new(core::mem::take(table)));
     let placeholder = placeholder_proto;
     // Reserve slots: main (0), top-level functions (1..=N), then class members
@@ -19092,6 +19093,40 @@ const ENV_NAME: &str = "\0env";
 
 /// How a [`Binding::global`] binding listed in [`Compiler::env_sites`] reaches
 /// its host environment.
+/// A tagged-template site's identity within its compilation unit: FNV-1a
+/// over its span and raw segments (see `Compiler::template_site`).
+fn template_site_in_unit(quasi: &crate::ast::TemplateLiteral) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(&quasi.span.start.to_le_bytes());
+    mix(&quasi.span.end.to_le_bytes());
+    for q in &quasi.quasis {
+        mix(q.raw.as_bytes());
+        mix(&[0xff]);
+    }
+    h
+}
+
+/// What a unit whose first function has id `unit` mixes into its template
+/// site ids (zero for a unit at id 0, so a unit's relative form is its sites'
+/// in-unit identities). A bijective 64-bit finalizer of `unit`, so distinct
+/// units mix in distinct values.
+#[must_use]
+pub fn template_unit_mix(unit: u32) -> u64 {
+    if unit == 0 {
+        return 0;
+    }
+    let mut z = u64::from(unit).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 #[derive(Clone, Copy)]
 enum EnvSite {
     /// Resolved by name from the innermost environment at each access.
@@ -19109,26 +19144,15 @@ impl Compiler {
     /// lowers an arrow body through a temporary clone, so that address dangles
     /// after the compile and a later site can reuse it (one arrow's tag then
     /// received another site's strings). The template's span and text identify
-    /// it within its compilation unit, and the unit's shared function table
-    /// tells units apart (an `eval` running is further keyed by the host's
-    /// per-call epoch).
+    /// it within its compilation unit ([`template_site_in_unit`]), and the id
+    /// of the unit's first function tells units apart ([`template_unit_mix`]:
+    /// an `eval` running is further keyed by the host's per-call epoch). Both
+    /// halves are content: the same unit compiled at another table position —
+    /// a cached artifact loaded into another runtime — relocates its sites by
+    /// swapping the unit mix (`nbvm::body::Reloc`).
     fn template_site(&self, quasi: &crate::ast::TemplateLiteral) -> u64 {
-        // FNV-1a over the unit, the span and the raw segments.
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut mix = |bytes: &[u8]| {
-            for &b in bytes {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-        };
-        mix(&(alloc::rc::Rc::as_ptr(&self.protos) as usize as u64).to_le_bytes());
-        mix(&quasi.span.start.to_le_bytes());
-        mix(&quasi.span.end.to_le_bytes());
-        for q in &quasi.quasis {
-            mix(q.raw.as_bytes());
-            mix(&[0xff]);
-        }
-        h
+        let unit = self.protos.borrow().unit() as u32;
+        template_site_in_unit(quasi) ^ template_unit_mix(unit)
     }
     /// Compiles one function. `params` bind to registers `0..n_params`;
     /// `captures` (a closure's free variables, in sorted order) bind to the next

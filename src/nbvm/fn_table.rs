@@ -181,6 +181,9 @@ impl core::fmt::Debug for FnTable {
 pub struct ProtoVec {
     base: usize,
     items: Vec<FnProto>,
+    /// The id of the first function of the compilation unit being compiled
+    /// (see [`begin_unit`](Self::begin_unit)).
+    unit: usize,
 }
 
 impl ProtoVec {
@@ -190,7 +193,23 @@ impl ProtoVec {
         Self {
             base,
             items: Vec::new(),
+            unit: base,
         }
+    }
+
+    /// Marks the start of a compilation unit (a script, a module, eval code):
+    /// its functions take ids from `len()` on. The unit's first id is what
+    /// tells its tagged-template sites apart from another unit's
+    /// ([`unit`](Self::unit)).
+    pub fn begin_unit(&mut self) {
+        self.unit = self.len();
+    }
+
+    /// The id the current compilation unit's first function takes (see
+    /// [`begin_unit`](Self::begin_unit)).
+    #[must_use]
+    pub fn unit(&self) -> usize {
+        self.unit
     }
 
     /// The table length this tail extends to (`base` plus the new functions).
@@ -236,7 +255,11 @@ impl Extend<FnProto> for ProtoVec {
 
 impl From<Vec<FnProto>> for ProtoVec {
     fn from(items: Vec<FnProto>) -> Self {
-        Self { base: 0, items }
+        Self {
+            base: 0,
+            items,
+            unit: 0,
+        }
     }
 }
 

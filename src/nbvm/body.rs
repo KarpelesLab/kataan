@@ -49,6 +49,126 @@ pub struct LazyBody {
 pub struct Body {
     ops: OnceCell<Vec<Op>>,
     lazy: Option<Rc<LazyBody>>,
+    /// A relocation still to apply to a lazy body when it is decoded.
+    reloc: Option<Reloc>,
+}
+
+/// Moves a compilation unit's code from one function-table position to
+/// another (`ROADMAP.md` §2.3, relocatable artifacts): what lets an artifact
+/// load into a runtime whatever its table held before.
+///
+/// A unit's code names three position-dependent things, all rewritten here:
+///
+/// - **function ids** (`Call`, `LoadFunc`, `MakeClosure`, `CallCtor`,
+///   `TailCall`): `id - from + to`;
+/// - **tagged-template sites**, whose ids mix in the unit's first function id
+///   (`template_unit_mix`): the `from` mix is swapped for the `to` one;
+/// - optionally a **module index** ([`ModuleMap`]): a module's environment
+///   names and its `import.meta` / `import()` referrer.
+///
+/// An artifact stores its unit relativized (`from` = its base, `to` = 0, the
+/// module index 0), and the loader relocates it to where it joins the table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reloc {
+    /// The unit's first function id in the code as it stands.
+    pub from: u32,
+    /// The id it takes after the relocation.
+    pub to: u32,
+    /// A module-index rewrite, if any.
+    pub module: Option<ModuleMap>,
+}
+
+/// The module part of a [`Reloc`]: `import.meta` / `import()` ops naming
+/// referrer `from` name `to` instead, and — with `names` — module-environment
+/// names of module `from` (`"\u{1}<from>:x"`) name module `to`'s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleMap {
+    /// The index in the code as it stands.
+    pub from: u32,
+    /// The index after the relocation.
+    pub to: u32,
+    /// Whether environment names carry the index (module code) or not
+    /// (script and `Function` code, whose `import()` names a referrer).
+    pub names: bool,
+}
+
+impl Reloc {
+    /// Whether applying it changes nothing.
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        self.from == self.to && self.module.is_none_or(|m| m.from == m.to)
+    }
+
+    /// `self` then `next` as one relocation, when they chain.
+    fn then(self, next: Reloc) -> Option<Reloc> {
+        if self.to != next.from {
+            return None;
+        }
+        let module = match (self.module, next.module) {
+            (m, None) | (None, m) => m,
+            (Some(a), Some(b)) if a.to == b.from && a.names == b.names => Some(ModuleMap {
+                from: a.from,
+                to: b.to,
+                names: a.names,
+            }),
+            _ => return None,
+        };
+        Some(Reloc {
+            from: self.from,
+            to: next.to,
+            module,
+        })
+    }
+
+    /// Rewrites `ops` (see the type docs).
+    pub fn apply(&self, ops: &mut [Op]) {
+        if self.is_identity() {
+            return;
+        }
+        let shift = |f: &mut u32| *f = f.wrapping_sub(self.from).wrapping_add(self.to);
+        let sites = super::template_unit_mix(self.from) ^ super::template_unit_mix(self.to);
+        let module = self.module.filter(|m| m.from != m.to);
+        // A module-environment name is `"\u{1}<module>:<name>"` (see
+        // `nbvm::vm_module`).
+        let rename = |name: &mut alloc::string::String, m: &ModuleMap| {
+            let Some((idx, plain)) = name.strip_prefix('\u{1}').and_then(|r| r.split_once(':'))
+            else {
+                return;
+            };
+            if idx.parse::<u32>() == Ok(m.from) {
+                *name = alloc::format!("\u{1}{}:{plain}", m.to);
+            }
+        };
+        for op in ops {
+            match op {
+                Op::Call { func, .. }
+                | Op::LoadFunc { func, .. }
+                | Op::MakeClosure { func, .. }
+                | Op::TailCall { func, .. }
+                | Op::CallCtor { ctor: func, .. } => shift(func),
+                Op::TemplateObject { site, .. } => *site ^= sites,
+                Op::ImportMeta { module: idx, .. } | Op::DynImport { module: idx, .. } => {
+                    if let Some(m) = module
+                        && *idx == m.from
+                    {
+                        *idx = m.to;
+                    }
+                }
+                Op::LoadGlobal { name, .. }
+                | Op::TypeofGlobal { name, .. }
+                | Op::StoreGlobal { name, .. }
+                | Op::GlobalExists { name, .. }
+                | Op::DeleteGlobal { name, .. }
+                | Op::InitGlobal { name, .. }
+                | Op::Env { name, .. } => {
+                    if let Some(m) = module.filter(|m| m.names) {
+                        rename(name, &m);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 impl Body {
@@ -58,6 +178,34 @@ impl Body {
         Body {
             ops: OnceCell::new(),
             lazy: Some(Rc::new(src)),
+            reloc: None,
+        }
+    }
+
+    /// Relocates the body (see [`Reloc`]): at once when it is decoded, else
+    /// when it is first read — a lazily loaded body stays undecoded.
+    pub fn relocate(&mut self, r: Reloc) {
+        if r.is_identity() {
+            return;
+        }
+        if let Some(ops) = self.ops.get_mut() {
+            r.apply(ops);
+            return;
+        }
+        if self.lazy.is_none() {
+            return;
+        }
+        match self.reloc {
+            None => self.reloc = Some(r),
+            Some(prev) => match prev.then(r) {
+                Some(both) => self.reloc = Some(both),
+                None => {
+                    self.force();
+                    if let Some(ops) = self.ops.get_mut() {
+                        r.apply(ops);
+                    }
+                }
+            },
         }
     }
 
@@ -87,7 +235,13 @@ impl Body {
 
     fn force(&self) -> &Vec<Op> {
         self.ops.get_or_init(|| match &self.lazy {
-            Some(src) => crate::bytecode::fault_in_body(src),
+            Some(src) => {
+                let mut ops = crate::bytecode::fault_in_body(src);
+                if let Some(r) = self.reloc {
+                    r.apply(&mut ops);
+                }
+                ops
+            }
             None => Vec::new(),
         })
     }
@@ -98,6 +252,7 @@ impl From<Vec<Op>> for Body {
         Body {
             ops: OnceCell::from(ops),
             lazy: None,
+            reloc: None,
         }
     }
 }

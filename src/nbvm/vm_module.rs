@@ -160,6 +160,7 @@ pub fn compile_module_into(
     // No static dispatch: every top-level function is a module binding.
     let fn_ids = Rc::new(BTreeMap::new());
     let classes = Rc::new(BTreeMap::new());
+    table.begin_unit();
     let protos = Rc::new(core::cell::RefCell::new(core::mem::take(table)));
     let placeholder = super::placeholder_proto;
     protos

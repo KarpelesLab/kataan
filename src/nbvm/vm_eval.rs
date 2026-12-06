@@ -63,6 +63,7 @@ pub(crate) fn compile_eval_code(
 ) -> Result<FnProto, CompileError> {
     let base = table.len();
     let _free_memo = super::free_memo_session(&program.body);
+    table.begin_unit();
     let protos = alloc::rc::Rc::new(core::cell::RefCell::new(core::mem::take(table)));
     let mut r = compile_eval_body(program, &protos, strict, flags, privates);
     *table = alloc::rc::Rc::try_unwrap(protos)
