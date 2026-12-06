@@ -4,7 +4,7 @@
 //! content, so a later run (another process) skips parsing and compiling.
 //!
 //! [`CodeCache`] is what the engine asks; [`DirCodeCache`] (with `std`) is
-//! the CLI's implementation over an [`ArtifactStore`] directory. An entry is
+//! the CLI's implementation over an [`ArtifactStore`](super::store::ArtifactStore) directory. An entry is
 //! keyed by the **text** compiled (after any TypeScript stripping), the
 //! **kind** of unit and the **engine build**, and holds a second fingerprint
 //! of the text checked on a hit — so a key collision misses instead of

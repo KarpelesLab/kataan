@@ -1099,11 +1099,58 @@ moving GC. "Complete" means *any* live heap snapshots, reloads zero-copy, and
   `kataan run -e 0` is 3 ms. Tests: `tests/cli_ktbc.rs` (decorator fixtures
   from source vs artifact vs cache, every JIT tier; bare refusal; argv, event
   loop, Annex B, `toString`; damaged artifacts; cache hit/miss/heal),
-  `artifact::script::tests`. Gaps: modules and CommonJS entries are not
-  cached (a script given arguments runs as CommonJS and so bypasses the
-  cache); an artifact is always a Script; tagged-template site ids hash a
-  compile-time pointer, so a cached site could in principle collide with
-  another unit's in a later process (needs the same span and text too).
+  `artifact::script::tests`. (The gaps this left — modules and CommonJS not
+  cached, absolute ids, pointer-derived template sites — are closed by the
+  next item.)
+- **Code cache for modules, CommonJS and preludes; relocatable units — done
+  (2026-12).** *Relocatable:* `nbvm::body::Reloc` moves a unit's code between
+  table positions — function ids (`Call` / `LoadFunc` / `MakeClosure` /
+  `CallCtor` / `TailCall`), template sites, and optionally a module index
+  (module-environment names, `import.meta` / `import()` referrer);
+  `Body::relocate` rewrites decoded ops at once and a lazy body as it is
+  decoded (after its verification against the unit's own relative table).
+  KTSC v2 stores a **unit** — `Script`, `Module` body or `Function` body (a
+  CommonJS wrapper; its closure-creating code rides last) — relativized: ids
+  from 0, sites in their in-unit form, module index 0, `import()` referrer
+  unset, **no script origin** (the running path is stamped at install, so
+  stack traces keep naming the file that runs). `CompiledUnit::relocate`
+  joins it to any table: `Interp::run_compiled`'s table-length check is gone
+  (v1 artifacts are refused → recompile). *Template sites* are content: the
+  site's span + raw text mixed with the id of its unit's first function
+  (`ProtoVec::begin_unit`), unique per unit in a runtime and swapped by the
+  relocation. *Cache:* `artifact::cache::CodeCache` (get / put a unit by text
+  and kind) and `DirCodeCache` over an `ArtifactStore` directory (key: text
+  hash ⊕ kind ⊕ engine build; a second fingerprint checked on hit; stale /
+  corrupt entries recompiled and replaced; temp-file + rename writes unique
+  per process and write). `Interp::set_code_cache` routes three things
+  through it: the module loader (a hit builds the record from the cached
+  **static records** — `nbexec::module::cache`: requests in source order with
+  specifiers resolved per load, local exports, `[[HasTLA]]`, binding names —
+  and installs the relocated unit; neither parse nor compile), CommonJS
+  wrappers (`compile_function_with_referrer`: a hit skips CreateDynamicFunction's
+  three parses and the compile), and host preludes run by `cjs::run_source`
+  (the bundled `node:` modules). TypeScript is keyed by its stripped text. The
+  codec now keeps error-message names (`EXT_NAMED`, KTBC 6 + EXT 2), so cached
+  code words a `TypeError` as source does. Measured (`bench/gen_project.sh` +
+  `bench/cache.sh`, 300 modules each, release x86-64, callgrind instructions /
+  best wall ms on a loaded machine): CommonJS cold 921M / 147 ms, first run
+  (miss + write) 977M / 169 ms, **cached 329M / 76 ms**; ES modules cold 606M
+  / 79 ms, first 685M / 93 ms, **cached 210M / 52 ms**; an empty `.cjs` /
+  `.mjs` entry 149M → **30M** (the `node:` preludes); `kataan run empty.js`
+  unchanged (5.69M). Syntax detection also stopped parsing every `.js` file
+  that says `module.exports` (`resolve::looks_like_esm` prefilter: 1,038M →
+  921M cold). Tests: `tests/cli_ktbc.rs` (modules, re-exports, live
+  bindings, TLA, `import.meta`, `import()` from both kinds, tagged templates,
+  `toString`, scripts with arguments, TypeScript — cached run = source run;
+  relocation into a graph that loaded other code first, two same-text modules
+  sharing one entry yet keeping their own template objects and bindings;
+  module / CommonJS stack frames naming the running path; eight concurrent
+  processes on one empty cache), `artifact::script::tests::units_relocate`
+  (position-independent bytes, lazy relocation equals a compile in place, a
+  unit run after other code), `bytecode::tests::error_message_names_round_trip`.
+  Gaps: JSON modules and `require`d JSON are parsed each run (cheap); the
+  bare-tier `KTBC` (`--bare`) keeps absolute ids; a code cache is opt-in
+  (`--cache-dir` / `KATAAN_CACHE_DIR`; no default directory).
 - **Untrusted-load verifier — done.** `bytecode::deserialize_verified`: envelope
   (length, checksum, no trailing bytes) + every register / function / jump and
   handler target / constant, proto headers (params + captures ≤ registers, rest
@@ -1143,7 +1190,18 @@ moving GC. "Complete" means *any* live heap snapshots, reloads zero-copy, and
   serialized form of the heap's objects and shapes plus the realm and
   interpreter fields the fork copies — the fork is its in-memory half. Not
   worth embedding until that exists: an image restore must beat a 0.3 ms warm
-  `install_globals` to pay.
+  `install_globals` to pay. **Measured (2026-12, not built):** `kataan run
+  empty.js` is 5.69M instructions, of which `Interp::new` (`install_globals`)
+  is 3.54M (62%) — and 1.1M of those drop shape chains `install_globals`
+  builds and discards (objects turned dictionaries), a cheaper target than an
+  image. The in-process fork, the floor for any restore (it clones cells
+  instead of decoding them), costs 0.8M (`KATAAN_REALM_BOOT=template`: 6.49M
+  = fresh + fork), so an image could save at most ~2.7M instructions (~0.4
+  ms) of a ~2 ms process, against serializing every `Cell` variant, the shape
+  graph, ~200 `Realm` and ~150 `Interp` fields (an image format every new
+  field must extend). The host's own startup — the part that is large — is
+  covered differently: with a code cache the `node:` preludes load as cached
+  bytecode (an empty `.cjs` / `.mjs` entry 149M → 30M, above).
 
 Exit: an arbitrary initialized heap snapshots, reloads zero-copy (or via one-time
 conversion) and executes; the code-cache passes the load → run → evict → reload +
@@ -2216,6 +2274,11 @@ x.ktbc` writes a hosted script artifact (`--bare`: the old bare-tier one) that
 `kataan run --cache-dir DIR x.js` (or `KATAAN_CACHE_DIR`) reuses a plain
 script's bytecode across runs — a 1 MB script starts in 35 ms instead of
 109 ms (§2.3 has the details, `KATAAN_CACHE_TRACE=1` reports hits).
+**Modules too (2026-12):** the same cache holds every ES module, CommonJS
+module (TypeScript by its stripped text) and bundled `node:` prelude a run
+loads, as relocatable units naming no path: 300 CommonJS modules 147 → 76 ms,
+300 ES modules 79 → 52 ms, an empty `.cjs` / `.mjs` entry 149M → 30M
+instructions (`bench/cache.sh`; §2.3).
 
 **Status (2026-12-06) — one host for every entry.** `kataan run` (and its
 `eval` / `nbrun` / `hostrun` aliases, files and `-e`) gives a plain script the
