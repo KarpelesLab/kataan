@@ -3,7 +3,7 @@
 //! The compiler notes, as it emits a function's ops, the source offset each run
 //! of ops came from: a list of `(pc, byte offset)` marks, pc ascending, where a
 //! mark covers every op from its pc up to the next mark's. Once the whole
-//! program is compiled, [`resolve`] turns the offsets of all its functions
+//! program is compiled, `resolve` turns the offsets of all its functions
 //! into 1-based `(line, column)` pairs in one sweep over the source text
 //! (columns count UTF-16 code units, as V8's do) and encodes each function's
 //! marks compactly ([`Positions::Table`]: per mark, the pc delta, the line
