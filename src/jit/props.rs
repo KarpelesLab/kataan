@@ -535,6 +535,29 @@ pub struct MethodSite {
     /// For an inlined accessor's property site (the fallback of an
     /// `Op::InlineGuard` of the body): see [`InlinedAccessors`].
     inl: InlinedAccessors,
+    /// A read's or write's memo of an **own** accessor of one receiver
+    /// (which the entries, for receivers without own accessors, cannot
+    /// record): see [`OwnAccMemo`].
+    own_acc: OwnAccMemo,
+}
+
+/// See [`MethodSite::fill_own_acc`]: the receiver whose `NanBox` bits are
+/// `recv` (an ordinary shaped object, not host-exotic), while its key epoch
+/// is `epoch`, owns the site's key as an accessor whose getter and setter
+/// are `getter` and `setter` (bits). The bits carry the receiver cell's
+/// generation, so a collected-and-reused slot never matches, and every
+/// change to an object's accessor list (an accessor defined, replaced or
+/// removed) bumps its key epoch (`Object::accessor_index`); the functions
+/// are kept alive by the receiver's list while both match.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OwnAccMemo {
+    /// The receiver's bits, or [`super::CallSite::EMPTY`].
+    recv: u64,
+    /// Its key epoch then (zero-extended).
+    epoch: u64,
+    getter: u64,
+    setter: u64,
 }
 
 /// The accessors a body inlined at one of its property sites (an inlined
@@ -757,6 +780,12 @@ impl MethodSite {
             dv: super::dataview::DvMemo::EMPTY,
             coll: super::coll::CollProof::EMPTY,
             inl: InlinedAccessors::default(),
+            own_acc: OwnAccMemo {
+                recv: super::CallSite::EMPTY,
+                epoch: 0,
+                getter: 0,
+                setter: 0,
+            },
         }
     }
 
@@ -901,6 +930,58 @@ impl MethodSite {
             i(m + offset_of!(OwnKeyMemo, key)),
             i(m + offset_of!(OwnKeyMemo, result)),
         )
+    }
+
+    /// The offsets, from a site, of its [`OwnAccMemo`]'s receiver, epoch,
+    /// getter and setter words (`super::call_seq::emit_inline_guard`).
+    pub(crate) fn own_acc_offsets() -> (i32, i32, i32, i32) {
+        use core::mem::offset_of;
+        let m = offset_of!(MethodSite, own_acc);
+        let i = |v: usize| i32::try_from(v).expect("site offset fits in i32");
+        (
+            i(m + offset_of!(OwnAccMemo, recv)),
+            i(m + offset_of!(OwnAccMemo, epoch)),
+            i(m + offset_of!(OwnAccMemo, getter)),
+            i(m + offset_of!(OwnAccMemo, setter)),
+        )
+    }
+
+    /// After a property read or write of the site's key on `recv`: when
+    /// `recv` is an ordinary shaped object (not host-exotic, one realm)
+    /// owning the key as an accessor, records it in the site's
+    /// [`OwnAccMemo`] for an inlined accessor's guard, and returns the
+    /// getter (or, for a write, `setter`, the setter) when it is a VM
+    /// function: the callee feedback the site's call cache takes.
+    pub(crate) fn fill_own_acc(
+        &mut self,
+        realm: &crate::realm::Realm,
+        recv: crate::heap::Handle,
+        setter: bool,
+    ) -> Option<crate::nanbox::NanBox> {
+        let key = self.key();
+        if realm.multi_realm || key.starts_with('\0') || realm.is_host_exotic(recv) {
+            return None;
+        }
+        let o = realm.jit_chain_object(recv)?;
+        o.shaped_shape()?;
+        if o.has_no_accessors() || o.jit_flags() & FLAG_EXOTIC != 0 {
+            return None;
+        }
+        let (g, s) = o.accessor(key)?;
+        let f = if setter { s } else { g };
+        if !f
+            .as_handle()
+            .is_some_and(|h| realm.is_vm_function(crate::heap::Handle::from_raw(h)))
+        {
+            return None;
+        }
+        self.own_acc = OwnAccMemo {
+            recv: crate::nanbox::NanBox::handle(recv.to_raw()).to_bits(),
+            epoch: u64::from(o.key_epoch()),
+            getter: g.to_bits(),
+            setter: s.to_bits(),
+        };
+        Some(f)
     }
 
     /// After a property read of the site's key on `recv`: when `recv` is a

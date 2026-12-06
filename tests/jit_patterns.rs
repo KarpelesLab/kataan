@@ -78,3 +78,60 @@ fn destructuring_swap_of_members() {
     let want = "27353100|0,3,6,9|get k|key p|set p 1|key q|set q 0|get k|key p|set p 1|key q|set q 1|trap a=1|trap b=2|[3,null,null]|true|TypeError|return|return|next|next|return|next|next|return|5,6|x,y\n";
     same_everywhere(source, want);
 }
+
+#[test]
+fn own_accessors_in_loops() {
+    let source = r#"
+        const log = [];
+        const counter = { _n: 0, get n() { return this._n; }, set n(v) { this._n = v & 0xffff; } };
+        const box = { v: 3 };
+        Object.defineProperty(box, 'twice', { get() { return this.v * 2; }, configurable: true });
+        function run(c, b, n) {
+            let a = 0;
+            for (let i = 0; i < n; i++) {
+                c.n = c.n + 3;
+                a = (a + c.n + b.twice) | 0;
+                if (i === 3000) Object.defineProperty(b, 'twice', { get() { return -1; }, configurable: true });
+                if (i === 3500) { delete c.n; c.n = 7; }
+                if (i === 3600) Object.defineProperty(c, 'n', { get() { log.push('g'); return 1; }, set(v) { log.push('s' + v); }, configurable: true });
+                if (i === 3602) Object.defineProperty(b, 'twice', { value: 5, writable: true });
+            }
+            return a;
+        }
+        log.push(run(counter, box, 3605), counter._n, box.twice);
+        // The same layout, accessors in another order, one with side effects.
+        function readA(o) { return o.a; }
+        const mk = (k) => {
+            const o = {};
+            Object.defineProperty(o, k[0], { get() { return 'first:' + k[0]; } });
+            Object.defineProperty(o, k[1], { get() { log.push('side'); return 'second:' + k[1]; } });
+            return o;
+        };
+        const p = mk(['a', 'b']), q = mk(['b', 'a']);
+        let s = 0;
+        for (let i = 0; i < 3000; i++) s += readA(i % 1000 === 999 ? q : p).length;
+        log.push(s);
+        // A getter after a getter on the same receiver: one inherited, one own.
+        class P { get x() { return 1; } }
+        const own = new P();
+        Object.defineProperty(own, 'y', { get() { return 10; } });
+        const plain = new P();
+        plain.y = 100;
+        function both(o) { return o.x + o.y; }
+        let t = 0;
+        for (let i = 0; i < 3000; i++) t += both(i & 1 ? own : plain);
+        log.push(t);
+        // A throwing own getter, a proxy receiver.
+        const bad = { get z() { throw new RangeError('z'); } };
+        const good = { get z() { return 2; } };
+        function readZ(o) { return o.z; }
+        let z = 0;
+        for (let i = 0; i < 3000; i++) { try { z += readZ(i === 2500 ? bad : good); } catch (e) { log.push(e.message); } }
+        const px = new Proxy(good, { get(o, k) { log.push('trap ' + String(k)); return 40; } });
+        log.push(z, readZ(px));
+        console.log(log.join('|'));
+    "#;
+    same_everywhere(source, WANT_OWN_ACC);
+}
+const WANT_OWN_ACC: &str =
+    "g|s4|g|g|s4|g|g|s4|g|g|s4|g|18424021|10503|5|side|side|side|21003|168000|z|trap z|5998|40\n";

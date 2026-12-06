@@ -7339,6 +7339,17 @@ pub(crate) fn jit_helper_set_prop_site(
             #[allow(unsafe_code)]
             let call = unsafe { &mut *call.cast_mut() };
             fill_call_site(ctx, setter, call);
+        } else if crate::jit::own_acc_enabled()
+            && let Some(setter) = site.fill_own_acc(&ctx.realm, h, true)
+        {
+            // An own accessor's setter (`MethodSite::fill_own_acc`).
+            note_inlined_accessor(ctx, site, Some(setter));
+            if !call.is_null() {
+                // SAFETY: as above.
+                #[allow(unsafe_code)]
+                let call = unsafe { &mut *call.cast_mut() };
+                fill_call_site(ctx, setter, call);
+            }
         }
         site.fill_add(&mut ctx.realm, h, &before);
     }
@@ -7480,6 +7491,12 @@ pub(crate) fn jit_helper_get_prop_site(
         #[allow(unsafe_code)]
         let (ctx, call) = unsafe { (&mut *(ctx_raw as *mut Ctx), &mut *call.cast_mut()) };
         if let Some(getter) = site.fill_get(&mut ctx.realm, h) {
+            note_inlined_accessor(ctx, site, Some(getter));
+            fill_call_site(ctx, getter, call);
+        } else if crate::jit::own_acc_enabled()
+            && let Some(getter) = site.fill_own_acc(&ctx.realm, h, false)
+        {
+            // An own accessor's getter (`MethodSite::fill_own_acc`).
             note_inlined_accessor(ctx, site, Some(getter));
             fill_call_site(ctx, getter, call);
         }

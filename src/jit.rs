@@ -127,7 +127,7 @@ pub use call_seq::{
     CallLayout, CallMemo, CallSite, CallTarget, CalleeHelper, CalleeInfo, ConstructAllocHelper,
     ConstructFast, ConstructHelper, ConstructResultHelper, FRAME_HEADER, FnCallMemo, HDR_CONSTRUCT,
     IdentMemo, JitStack, MethodHelper, PollLayout, SuperTwiceHelper, header_argc,
-    inline_hframe_enabled, watch_memo_enabled,
+    inline_hframe_enabled, own_acc_enabled, watch_memo_enabled,
 };
 #[cfg(all(feature = "alloc", jit_native))]
 pub use deopt::DeoptInfo;
@@ -11683,7 +11683,7 @@ impl JitFunction {
         // entered from elsewhere, none writing the receiver) to the earlier
         // guard's test, outside speculative loops (whose slow paths leave
         // for another version of the body).
-        let after_hit: Vec<bool> = {
+        let (after_hit, acc_known): (Vec<bool>, Vec<bool>) = {
             let bt = recv_cache::branch_targets(ops, osr_entries, &catch_targets);
             let recv_of = |k: usize| match ops.get(k)? {
                 GenericOp::InlineGuard { call, .. } => match ops.get(*call as usize)? {
@@ -11693,19 +11693,20 @@ impl JitFunction {
                 },
                 _ => None,
             };
-            (0..ops.len())
+            // (The earlier guard's pc, when this one is after its hit.)
+            let earlier = (0..ops.len())
                 .map(|j| {
                     let (Some(r), GenericOp::InlineGuard { poly, .. }) = (recv_of(j), &ops[j])
                     else {
-                        return false;
+                        return None;
                     };
                     if poly & 0xff != 0 || num.in_any_spec(j) {
-                        return false;
+                        return None;
                     }
                     let mut p = j;
                     loop {
                         if bt[p] || p < 2 {
-                            return false;
+                            return None;
                         }
                         let q = p - 1;
                         match ops[q] {
@@ -11725,14 +11726,30 @@ impl JitFunction {
                                     && dst != r
                                     && !(caps..caps.saturating_add(n_caps)).contains(&r)
                                     && recv_of(k) == Some(r)
-                                    && !num.in_any_spec(k));
+                                    && !num.in_any_spec(k))
+                                .then_some(k);
                             }
-                            _ => return false,
+                            _ => return None,
                         }
                         p = q;
                     }
                 })
-                .collect()
+                .collect::<Vec<Option<usize>>>();
+            // (An accessor guard's hit may be an own accessor's.)
+            let method_guard = |k: usize| match ops.get(k) {
+                Some(GenericOp::InlineGuard { call, .. }) => {
+                    matches!(ops.get(*call as usize), Some(GenericOp::CallMethod { .. }))
+                        || !call_seq::own_acc_enabled()
+                }
+                _ => false,
+            };
+            (
+                earlier.iter().map(Option::is_some).collect(),
+                earlier
+                    .iter()
+                    .map(|k| k.is_some_and(method_guard))
+                    .collect(),
+            )
         };
         // The heap arena in `r12`/`r13` for the whole body (`pin`), the
         // caller's in the frame's deepest two slots.
@@ -13516,6 +13533,7 @@ impl JitFunction {
                             poly,
                             poly_direct: &poly_direct[op_idx],
                             after_hit: after_hit[op_idx],
+                            acc_known: acc_known[op_idx],
                             poly_entry: poly_entry[op_idx]
                                 .filter(|_| !core::mem::replace(&mut poly_bound[op_idx], true)),
                             proved: proved_slot[op_idx].map(inl_proved),

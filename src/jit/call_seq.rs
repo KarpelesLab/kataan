@@ -3649,6 +3649,11 @@ pub(crate) struct InlineEmit<'a> {
     /// limits and the host (the `ok` slot it set), and the receiver's lack
     /// of own accessors. So this guard checks neither again.
     pub after_hit: bool,
+    /// With `after_hit`: that earlier guard was a method call's, whose hit
+    /// proves the receiver has no own accessors (an accessor guard's may
+    /// have hit an own accessor, see [`own_acc_enabled`]), so this guard
+    /// does not check for them again either.
+    pub acc_known: bool,
     /// The guard's **proof** slots (`rbp`-relative): the callee value it
     /// last identified, with its limits checked, and that value's
     /// captures' pointer. The first is one of the receiver cache's keys,
@@ -3766,6 +3771,52 @@ pub(crate) fn ctor_trim_enabled() -> bool {
 pub(crate) fn acc_memo_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_ACCMEMO").is_none_or(|v| v != "0"))
+}
+
+/// Whether an inlined accessor's guard takes a receiver's **own** accessor
+/// through its site's memo (`props::MethodSite::fill_own_acc`;
+/// `KATAAN_JIT_OWNACC=0`: such a receiver is a miss, as the lookup's
+/// entries record only receivers without own accessors).
+#[must_use]
+pub fn own_acc_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_OWNACC").is_none_or(|v| v != "0"))
+}
+
+/// An accessor guard's own-accessor path (`own_acc_enabled`), at the head
+/// of its lookup (the walked receiver's slot in `rcx`): a receiver without
+/// own accessors goes on to the lookup; one with them is the site's
+/// `OwnAccMemo` receiver (the same bits: the same live object) at the
+/// memo's key epoch (the same accessor list), whose getter (or a write's
+/// setter) goes to `got` in `rax`, with `rsi` zero (no guard memo records
+/// it); anything else to `miss`. Clobbers `rax`, `r9`, `r11`.
+fn emit_own_acc(
+    a: &mut X64Assembler,
+    e: &InlineEmit<'_>,
+    (recv, site): (u16, *const super::props::MethodSite),
+    miss: Label,
+    got: Label,
+) {
+    let jl = super::compute_jit_layout();
+    let (o_recv, o_epoch, o_get, o_set) = super::props::MethodSite::own_acc_offsets();
+    let none = a.new_label();
+    a.g_load(r::R9, r::RCX, jl.props.off_extra);
+    a.g_test(r::R9);
+    a.g_jcc(cc::E, none);
+    a.g_load(r::R9, r::R9, jl.props.extra_acc_len);
+    a.g_test(r::R9);
+    a.g_jcc(cc::E, none);
+    a.g_movabs(r::R11, site as u64);
+    a.g_load(r::RAX, r::RBX, i32::from(recv) * 8);
+    a.g_cmp_mem(r::RAX, r::R11, o_recv);
+    a.g_jcc(cc::NE, miss);
+    a.p_load32(r::RAX, r::RCX, jl.props.off_epoch);
+    a.g_cmp_mem(r::RAX, r::R11, o_epoch);
+    a.g_jcc(cc::NE, miss);
+    a.g_load(r::RAX, r::R11, if e.setter { o_set } else { o_get });
+    a.g_movabs(r::RSI, 0);
+    a.jmp(got);
+    a.bind(none);
 }
 
 /// Whether a polymorphic method site's first way remembers a receiver
@@ -4199,6 +4250,9 @@ pub(crate) fn emit_inline_guard(a: &mut X64Assembler, e: &InlineEmit<'_>) -> Opt
             }
             a.bind(slow);
             a.dbg_mark("g-lookup");
+            if e.getter && own_acc_enabled() {
+                emit_own_acc(a, e, (recv, site), lookup_miss, got);
+            }
             a.p_accessor_lookup_walked(jl, l.realm, site, lookup_miss, getter, e.setter);
             if e.getter {
                 a.jmp(lookup_miss); // a data property
@@ -4539,7 +4593,7 @@ fn emit_guard_fast(
             let check = a.new_label();
             a.cmp_frame_imm8(q, -1);
             a.g_jcc(cc::E, check);
-            if !e.after_hit {
+            if !e.acc_known {
                 emit_no_accessors(a, slow);
             }
             a.g_load(r::RAX, r::R11, g(w, offset_of!(GuardMemo, bits)));
@@ -4555,7 +4609,7 @@ fn emit_guard_fast(
         // No accessors on the receiver (as the lookup requires) — as an
         // earlier guard's hit found, with no Rust code run since
         // (`after_hit`: only Rust code adds an accessor).
-        if !e.after_hit {
+        if !e.acc_known {
             emit_no_accessors(a, slow);
         }
         // (A data property for a call, a getter for a read: the memo's
