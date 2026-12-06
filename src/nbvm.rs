@@ -74,6 +74,7 @@ pub(crate) mod num_switch;
 pub mod objlit;
 mod private_ops;
 mod proxy_ops;
+pub mod srcpos;
 mod str_replace;
 mod super_fast;
 mod to_prim;
@@ -1247,6 +1248,8 @@ pub(crate) fn placeholder_proto() -> FnProto {
         is_generator: false,
         source_span: None,
         source: None,
+        positions: Default::default(),
+        origin: None,
         tier: TierSlot::default(),
     }
 }
@@ -1309,6 +1312,13 @@ pub struct FnProto {
     /// The function's source text, for `Function.prototype.toString`
     /// (ECMA-262 20.2.3.5). Not part of the portable artifact.
     pub source: Option<FnSource>,
+    /// The source positions of the ops (stack traces): byte-offset marks
+    /// while compiling, an encoded `(line, column)` table once the program is
+    /// resolved (see [`srcpos`]).
+    pub positions: srcpos::Positions,
+    /// Where the function's code came from (its script's name), shared by a
+    /// program's functions; `None` when nobody named it.
+    pub origin: Option<alloc::rc::Rc<srcpos::ScriptOrigin>>,
     /// The VM's run-time tier state for this function (activation count,
     /// optimized body, inline caches, native code). Not part of the portable
     /// artifact; build it with `Default::default()`.
@@ -16700,9 +16710,53 @@ pub fn compile_program_tail(
     }
 }
 
+/// The source byte a stack trace reports for an operation of `e`, as V8
+/// does: a member access's property name (a computed one's `[`), a call's
+/// callee name (its `(` when the callee is neither a name nor a named
+/// member), a `new`'s keyword, a name's start. `None` for an expression
+/// whose ops keep the enclosing position.
+fn expr_pos(e: &Expr) -> Option<u32> {
+    fn member(object: &Expr, property: &PropertyKey, span: crate::common::Span) -> u32 {
+        let after_object = object.span().end;
+        match property {
+            PropertyKey::Ident(n) | PropertyKey::Private(n) => span
+                .end
+                .saturating_sub(u32::try_from(n.len()).unwrap_or(0))
+                .max(after_object),
+            _ => after_object,
+        }
+    }
+    match e {
+        Expr::Call { callee, .. } => Some(match &**callee {
+            Expr::Ident(id) => id.span.start,
+            Expr::Member {
+                object,
+                property: property @ (PropertyKey::Ident(_) | PropertyKey::Private(_)),
+                span,
+                ..
+            } => member(object, property, *span),
+            other => other.span().end,
+        }),
+        Expr::Member {
+            object,
+            property,
+            span,
+            ..
+        } => Some(member(object, property, *span)),
+        Expr::Ident(id) => Some(id.span.start),
+        Expr::New { span, .. }
+        | Expr::TaggedTemplate { span, .. }
+        | Expr::Await { span, .. }
+        | Expr::Yield { span, .. } => Some(span.start),
+        Expr::Assign { target, .. } if matches!(**target, Expr::Member { .. }) => expr_pos(target),
+        _ => None,
+    }
+}
+
 /// Resolves each newly compiled function's definition span into its source
 /// text (`Function.prototype.toString`).
 pub(crate) fn resolve_source_text(protos: &mut [FnProto], source: &str) {
+    srcpos::resolve(protos, source);
     let mut text: Option<alloc::rc::Rc<str>> = None;
     for p in protos {
         if let Some((start, end)) = p.source_span.take()
@@ -18792,6 +18846,11 @@ struct Compiler {
     /// No string array folds (a retry: some code read one otherwise, see
     /// [`Self::apply_elisions`]).
     no_arr_fold: bool,
+    /// The source positions of the ops emitted so far: `(pc, byte offset)`
+    /// marks, pc ascending (see [`srcpos`] and [`Compiler::mark_pos`]).
+    pos_marks: Vec<(u32, u32)>,
+    /// The byte offset the ops emitted from now on came from.
+    cur_pos: u32,
 }
 
 /// The compile error that retries a function without folding string arrays
@@ -19811,6 +19870,8 @@ impl Compiler {
             is_generator,
             source_span: None,
             source: None,
+            positions: Default::default(),
+            origin: None,
             tier: Default::default(),
         })
     }
@@ -20206,6 +20267,8 @@ impl Compiler {
             is_generator,
             source_span: None,
             source: None,
+            positions: srcpos::Positions::Offsets(core::mem::take(&mut c.pos_marks)),
+            origin: None,
             tier: Default::default(),
         })
     }
@@ -22200,6 +22263,7 @@ impl Compiler {
             return Err(CompileError::TooDeep);
         }
         self.check_code_size()?;
+        self.mark_pos(stmt.span().start);
         // The capture set is by name, function-wide: a loop's `let i` would be
         // a cell whenever *any* closure in the function reads *some* `i`.
         let switch = matches!(stmt, Stmt::Switch { .. });
@@ -23667,8 +23731,37 @@ impl Compiler {
         Ok(a)
     }
 
-    #[inline(never)]
+    /// Notes that the ops emitted from now on came from source byte `off`
+    /// (the function's position table, see [`srcpos`]).
+    fn mark_pos(&mut self, off: u32) {
+        self.cur_pos = off;
+        let pc = u32::try_from(self.ops.len()).unwrap_or(u32::MAX);
+        while self.pos_marks.last().is_some_and(|m| m.0 > pc) {
+            self.pos_marks.pop();
+        }
+        match self.pos_marks.last_mut() {
+            Some(m) if m.0 == pc => m.1 = off,
+            Some(m) if m.1 == off => {}
+            _ => self.pos_marks.push((pc, off)),
+        }
+    }
+
+    /// [`expr_any`](Self::expr_any), with the expression's ops marked with
+    /// the position a stack trace reports for it ([`expr_pos`]), and the
+    /// enclosing expression's restored after them.
     fn expr_any(&mut self, expr: &Expr) -> Result<Reg, CompileError> {
+        let Some(at) = expr_pos(expr) else {
+            return self.expr_any_inner(expr);
+        };
+        let saved = self.cur_pos;
+        self.mark_pos(at);
+        let r = self.expr_any_inner(expr);
+        self.mark_pos(saved);
+        r
+    }
+
+    #[inline(never)]
+    fn expr_any_inner(&mut self, expr: &Expr) -> Result<Reg, CompileError> {
         // This expression is a call in tail position (`Self::tail_next`).
         let tail = core::mem::take(&mut self.tail_next);
         match expr {
@@ -26397,6 +26490,8 @@ impl Compiler {
                 is_generator: false,
                 source_span: None,
                 source: None,
+                positions: Default::default(),
+                origin: None,
                 tier: Default::default(),
             });
             (p.len() - 1) as u32
@@ -33229,6 +33324,8 @@ mod generic_jit_tests {
             is_generator: false,
             source_span: None,
             source: None,
+            positions: Default::default(),
+            origin: None,
             tier: Default::default(),
         });
         (funcs, f_id)
@@ -33426,6 +33523,8 @@ mod generic_jit_tests {
             is_generator: false,
             source_span: None,
             source: None,
+            positions: Default::default(),
+            origin: None,
             tier: Default::default(),
         });
         id

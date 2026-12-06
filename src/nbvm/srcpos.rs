@@ -1,0 +1,347 @@
+//! Source positions of compiled code, for stack traces (`Error.prototype.stack`).
+//!
+//! The compiler notes, as it emits a function's ops, the source offset each run
+//! of ops came from: a list of `(pc, byte offset)` marks, pc ascending, where a
+//! mark covers every op from its pc up to the next mark's. Once the whole
+//! program is compiled, [`resolve`] turns the offsets of all its functions
+//! into 1-based `(line, column)` pairs in one sweep over the source text
+//! (columns count UTF-16 code units, as V8's do) and encodes each function's
+//! marks compactly ([`Positions::Table`]: per mark, the pc delta, the line
+//! delta and the column as LEB128 varints, about three bytes a mark).
+//!
+//! Nothing here is on an execution path: a table is only decoded when a stack
+//! trace is formatted ([`Positions::lookup`]).
+//!
+//! Pure, safe `alloc`-only Rust.
+
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// What kind of code a function belongs to: how a stack trace names its
+/// frames' locations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum OriginKind {
+    /// A classic script (or code whose origin nobody named).
+    #[default]
+    Script = 0,
+    /// An ECMAScript module.
+    Module = 1,
+    /// Direct or indirect `eval` code.
+    Eval = 2,
+    /// A `Function(…)` constructor body.
+    Function = 3,
+    /// A CommonJS module body (the host's wrapper function).
+    CommonJs = 4,
+    /// Code of the host runtime itself (its JavaScript preludes).
+    Internal = 5,
+}
+
+impl OriginKind {
+    /// The kind a codec byte names.
+    #[must_use]
+    pub fn from_u8(b: u8) -> Option<Self> {
+        Some(match b {
+            0 => Self::Script,
+            1 => Self::Module,
+            2 => Self::Eval,
+            3 => Self::Function,
+            4 => Self::CommonJs,
+            5 => Self::Internal,
+            _ => return None,
+        })
+    }
+}
+
+/// Where a function's code came from: the name a stack trace shows for its
+/// location (a path, a URL, `node:…`) and how to present its positions.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ScriptOrigin {
+    /// The script's name (empty: unnamed, shown as `<anonymous>`).
+    pub name: String,
+    /// Lines to subtract from a recorded line: the head of a host wrapper
+    /// around the code (a CommonJS body compiled as a `Function` body starts
+    /// on the wrapper's third line).
+    pub line_offset: u32,
+    /// What kind of code it is.
+    pub kind: OriginKind,
+}
+
+/// A compiled function's source positions.
+#[derive(Clone, Debug, Default)]
+pub enum Positions {
+    /// None recorded (hand-built code, an artifact written without them).
+    #[default]
+    None,
+    /// While compiling: `(pc, byte offset)` marks, pc ascending.
+    Offsets(Vec<(u32, u32)>),
+    /// Resolved: the encoded `(pc, line, column)` marks (see the module
+    /// documentation).
+    Table(Rc<[u8]>),
+}
+
+fn put_varint(mut v: u32, out: &mut Vec<u8>) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+fn get_varint(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    let mut v: u32 = 0;
+    let mut shift = 0;
+    loop {
+        let b = *bytes.get(*at)?;
+        *at += 1;
+        if shift >= 32 {
+            return None;
+        }
+        v |= u32::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Some(v);
+        }
+        shift += 7;
+    }
+}
+
+fn zigzag(d: i64) -> u32 {
+    (((d << 1) ^ (d >> 63)) & 0xffff_ffff) as u32
+}
+
+fn unzigzag(v: u32) -> i64 {
+    i64::from(v >> 1) ^ -(i64::from(v & 1))
+}
+
+impl Positions {
+    /// The encoded table of `marks` (`(pc, line, column)`, pc ascending).
+    #[must_use]
+    pub fn encode(marks: &[(u32, u32, u32)]) -> Self {
+        if marks.is_empty() {
+            return Self::None;
+        }
+        let mut out = Vec::with_capacity(marks.len() * 3);
+        let (mut pc, mut line) = (0u32, 0u32);
+        for &(p, l, c) in marks {
+            put_varint(p.wrapping_sub(pc), &mut out);
+            put_varint(zigzag(i64::from(l) - i64::from(line)), &mut out);
+            put_varint(c, &mut out);
+            pc = p;
+            line = l;
+        }
+        Self::Table(Rc::from(out))
+    }
+
+    /// The `(pc, line, column)` marks of a resolved table (empty for any
+    /// other, or a malformed one).
+    #[must_use]
+    pub fn decode(&self) -> Vec<(u32, u32, u32)> {
+        let Self::Table(bytes) = self else {
+            return Vec::new();
+        };
+        decode_bytes(bytes).unwrap_or_default()
+    }
+
+    /// The encoded bytes of a resolved table (the codec's record).
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Table(b) => b,
+            _ => &[],
+        }
+    }
+
+    /// The table encoded as `bytes` (the codec's record): `None` when they
+    /// do not decode.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() {
+            return Some(Self::None);
+        }
+        decode_bytes(bytes)?;
+        Some(Self::Table(Rc::from(bytes)))
+    }
+
+    /// The `(line, column)` of the op at `pc`: the last mark at or before
+    /// it (the first mark for a pc before every mark). `None` without a
+    /// resolved table.
+    #[must_use]
+    pub fn lookup(&self, pc: u32) -> Option<(u32, u32)> {
+        let Self::Table(bytes) = self else {
+            return None;
+        };
+        let mut at = 0;
+        let (mut p, mut line) = (0u32, 0i64);
+        let mut best: Option<(u32, u32)> = None;
+        while at < bytes.len() {
+            p = p.wrapping_add(get_varint(bytes, &mut at)?);
+            line += unzigzag(get_varint(bytes, &mut at)?);
+            let col = get_varint(bytes, &mut at)?;
+            if p > pc && best.is_some() {
+                break;
+            }
+            best = Some((u32::try_from(line).ok()?, col));
+            if p > pc {
+                break;
+            }
+        }
+        best
+    }
+
+    /// Renumbers the marks after ops were deleted: `map[old_pc]` is the op's
+    /// new pc (a deleted op's is the next kept one's).
+    pub fn remap(&mut self, map: &[usize]) {
+        let to = |pc: u32| -> u32 {
+            map.get(pc as usize)
+                .or(map.last())
+                .map_or(pc, |&n| u32::try_from(n).unwrap_or(u32::MAX))
+        };
+        match self {
+            Self::None => {}
+            Self::Offsets(marks) => {
+                let mut out: Vec<(u32, u32)> = Vec::with_capacity(marks.len());
+                for &(pc, off) in marks.iter() {
+                    let n = to(pc);
+                    match out.last_mut() {
+                        Some(last) if last.0 == n => last.1 = off,
+                        _ => out.push((n, off)),
+                    }
+                }
+                *marks = out;
+            }
+            Self::Table(_) => {
+                let mut out: Vec<(u32, u32, u32)> = Vec::new();
+                for (pc, l, c) in self.decode() {
+                    let n = to(pc);
+                    match out.last_mut() {
+                        Some(last) if last.0 == n => *last = (n, l, c),
+                        _ => out.push((n, l, c)),
+                    }
+                }
+                *self = Self::encode(&out);
+            }
+        }
+    }
+}
+
+fn decode_bytes(bytes: &[u8]) -> Option<Vec<(u32, u32, u32)>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    let (mut p, mut line) = (0u32, 0i64);
+    while at < bytes.len() {
+        p = p.checked_add(get_varint(bytes, &mut at)?)?;
+        line += unzigzag(get_varint(bytes, &mut at)?);
+        let col = get_varint(bytes, &mut at)?;
+        out.push((p, u32::try_from(line).ok()?, col));
+    }
+    Some(out)
+}
+
+/// Resolves the byte-offset marks of `protos` (one program's functions,
+/// compiled from `source`) into encoded `(line, column)` tables, in one
+/// sweep over the source: lines are 1-based and split at every ECMAScript
+/// line terminator (`\r\n` counting once), columns are 1-based UTF-16 code
+/// unit counts.
+pub(crate) fn resolve(protos: &mut [super::FnProto], source: &str) {
+    let mut offsets: Vec<u32> = protos
+        .iter()
+        .filter_map(|p| match &p.positions {
+            Positions::Offsets(m) => Some(m.iter().map(|&(_, o)| o)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    if offsets.is_empty() {
+        for p in protos.iter_mut() {
+            if matches!(p.positions, Positions::Offsets(_)) {
+                p.positions = Positions::None;
+            }
+        }
+        return;
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    // The (line, column) of each distinct offset, in `offsets` order.
+    let mut at: Vec<(u32, u32)> = Vec::with_capacity(offsets.len());
+    let (mut line, mut col) = (1u32, 0u32);
+    let bytes = source.as_bytes();
+    let mut k = 0;
+    for (i, ch) in source.char_indices() {
+        while k < offsets.len() && offsets[k] as usize <= i {
+            at.push((line, col + 1));
+            k += 1;
+        }
+        if k == offsets.len() {
+            break;
+        }
+        match ch {
+            '\n' | '\u{2028}' | '\u{2029}' => {
+                line += 1;
+                col = 0;
+            }
+            '\r' if bytes.get(i + 1) != Some(&b'\n') => {
+                line += 1;
+                col = 0;
+            }
+            '\r' => {}
+            c => col += c.len_utf16() as u32,
+        }
+    }
+    while k < offsets.len() {
+        at.push((line, col + 1));
+        k += 1;
+    }
+    for p in protos.iter_mut() {
+        let Positions::Offsets(marks) = &p.positions else {
+            continue;
+        };
+        let resolved: Vec<(u32, u32, u32)> = marks
+            .iter()
+            .filter_map(|&(pc, off)| {
+                let i = offsets.binary_search(&off).ok()?;
+                let (l, c) = at[i];
+                Some((pc, l, c))
+            })
+            .collect();
+        p.positions = Positions::encode(&resolved);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_lookup_round_trip() {
+        let marks = [(0, 1, 1), (3, 2, 5), (7, 1, 40), (12, 900, 3)];
+        let t = Positions::encode(&marks);
+        assert_eq!(t.decode(), marks.to_vec());
+        assert_eq!(t.lookup(0), Some((1, 1)));
+        assert_eq!(t.lookup(2), Some((1, 1)));
+        assert_eq!(t.lookup(3), Some((2, 5)));
+        assert_eq!(t.lookup(11), Some((1, 40)));
+        assert_eq!(t.lookup(500), Some((900, 3)));
+        let back = Positions::from_bytes(t.bytes()).unwrap();
+        assert_eq!(back.decode(), marks.to_vec());
+        assert!(Positions::from_bytes(&[0x80]).is_none());
+    }
+
+    #[test]
+    fn lookup_before_first_mark() {
+        let t = Positions::encode(&[(4, 3, 2), (9, 4, 1)]);
+        assert_eq!(t.lookup(0), Some((3, 2)));
+    }
+
+    #[test]
+    fn remap_drops_deleted_ops() {
+        let mut t = Positions::encode(&[(0, 1, 1), (2, 1, 5), (4, 2, 1)]);
+        // Ops 1 and 2 deleted: 0→0, 1→1, 2→1, 3→1, 4→2.
+        t.remap(&[0, 1, 1, 1, 2, 3]);
+        assert_eq!(t.decode(), alloc::vec![(0, 1, 1), (1, 1, 5), (2, 2, 1)]);
+    }
+}

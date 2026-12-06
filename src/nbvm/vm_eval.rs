@@ -70,6 +70,7 @@ pub(crate) fn compile_eval_code(
         .into_inner();
     if let Ok(body) = &mut r {
         super::resolve_source_text(&mut table[base..], &program.source);
+        super::srcpos::resolve(core::slice::from_mut(body), &program.source);
         super::fresh_lit::optimize(&mut table[base..]);
         super::fresh_lit::optimize(core::slice::from_mut(body));
     } else {
@@ -223,6 +224,8 @@ fn finish_eval_proto(mut c: Compiler, n_captures: usize) -> FnProto {
         is_generator: false,
         source_span: None,
         source: None,
+        positions: super::srcpos::Positions::Offsets(core::mem::take(&mut c.pos_marks)),
+        origin: None,
         tier: Default::default(),
     }
 }

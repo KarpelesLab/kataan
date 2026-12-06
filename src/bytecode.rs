@@ -40,7 +40,8 @@ const MAGIC: &[u8; 4] = b"KTBC";
 /// | 4 | the `EXT` (255) opcode prefix exists; `Op::CallSpreadMid` moved from primary tag 232 to extended sub-op 0 |
 /// | 5 | the common [`crate::artifact`] envelope (byte order, flags, payload length, FNV-1a checksum) replaces `magic + u16 LE version`; integers in the writer's byte order; each proto record gains a `kind` byte (generator / class constructor / derived constructor) after `is_async`; trailing bytes are an error |
 /// | 5 + flag 1 | [`FLAG_BODY_INDEX`]: a `u32` body byte length after each record's op count, for lazy loading ([`deserialize_lazy`]); additive — flagless v5 artifacts still load, and older builds reject the flag (`BadFlags` → recompile) |
-const VERSION: u16 = 5;
+/// | 6 | each proto record ends, after its body (outside the body length, so a lazy loader reads it with the header, eagerly), with its debug section: its source positions (a length-prefixed [`crate::nbvm::srcpos::Positions`] table, checked when read) and its script origin (`0` none, `1` the previous record's, `2` a new one: name, line offset `u32`, kind `u8`), for stack traces; v5 artifacts are rejected (`BadVersion` → recompile) |
+const VERSION: u16 = 6;
 
 // --- opcode tag allocation ---------------------------------------------------
 //
@@ -1311,6 +1312,7 @@ pub fn serialize(protos: &[FnProto]) -> Vec<u8> {
 pub fn serialize_in(protos: &[FnProto], order: ByteOrder) -> Vec<u8> {
     let mut out = Out::new(order);
     w_u32(protos.len() as u32, &mut out);
+    let mut prev_origin: Option<&alloc::rc::Rc<crate::nbvm::srcpos::ScriptOrigin>> = None;
     for p in protos {
         w_usize(p.n_regs, &mut out);
         w_usize(p.n_params, &mut out);
@@ -1346,6 +1348,22 @@ pub fn serialize_in(protos: &[FnProto], order: ByteOrder) -> Vec<u8> {
         }
         let body_len = (out.buf.len() - at - 4) as u32;
         out.buf[at..at + 4].copy_from_slice(&order.u32_bytes(body_len));
+        w_bytes(p.positions.bytes(), &mut out);
+        match &p.origin {
+            None => w_u8(0, &mut out),
+            Some(o) if prev_origin.is_some_and(|q| alloc::rc::Rc::ptr_eq(q, o) || **q == **o) => {
+                w_u8(1, &mut out);
+            }
+            Some(o) => {
+                w_u8(2, &mut out);
+                w_str(&o.name, &mut out);
+                w_u32(o.line_offset, &mut out);
+                w_u8(o.kind as u8, &mut out);
+            }
+        }
+        if p.origin.is_some() {
+            prev_origin = p.origin.as_ref();
+        }
     }
     crate::artifact::seal(MAGIC, order, VERSION, FLAG_BODY_INDEX, &out.buf)
 }
@@ -1424,9 +1442,48 @@ impl ProtoHeader {
             is_generator: self.kind & PROTO_GENERATOR != 0,
             source_span: None,
             source: None,
+            positions: Default::default(),
+            origin: None,
             tier: Default::default(),
         }
     }
+}
+
+/// Reads a proto record's debug section (after its body, VERSION 6): its
+/// source positions and script origin (`1` repeats `prev`'s, which a new
+/// origin replaces).
+fn read_debug(
+    r: &mut Reader,
+    prev: &mut Option<Rc<crate::nbvm::srcpos::ScriptOrigin>>,
+) -> Result<
+    (
+        crate::nbvm::srcpos::Positions,
+        Option<Rc<crate::nbvm::srcpos::ScriptOrigin>>,
+    ),
+    DecodeError,
+> {
+    let positions = crate::nbvm::srcpos::Positions::from_bytes(&r.byte_string()?)
+        .ok_or(DecodeError::Corrupt)?;
+    let origin = match r.u8()? {
+        0 => None,
+        1 => prev.clone(),
+        2 => {
+            let name = r.string()?;
+            let line_offset = r.u32()?;
+            let k = r.u8()?;
+            let kind = crate::nbvm::srcpos::OriginKind::from_u8(k).ok_or(DecodeError::BadTag(k))?;
+            Some(Rc::new(crate::nbvm::srcpos::ScriptOrigin {
+                name,
+                line_offset,
+                kind,
+            }))
+        }
+        t => return Err(DecodeError::BadTag(t)),
+    };
+    if origin.is_some() {
+        prev.clone_from(&origin);
+    }
+    Ok((positions, origin))
 }
 
 /// Decodes `n_ops` ops from `r`, clamping the reservation to the input.
@@ -1474,11 +1531,13 @@ pub fn deserialize_lazy(bytes: crate::artifact::SharedBytes) -> Result<Vec<FnPro
         return Err(VerifyError::Empty.into());
     }
     let mut protos = Vec::with_capacity(n.min(r.remaining() / MIN_PROTO_BYTES));
+    let mut prev_origin = None;
     for func in 0..n {
         let hd = ProtoHeader::read(&mut r, true)?;
         let body_len = hd.body_len.unwrap_or(0);
         let start = r.pos;
         r.take(body_len)?;
+        let (positions, origin) = read_debug(&mut r, &mut prev_origin)?;
         let lazy = crate::nbvm::body::LazyBody {
             bytes: bytes.clone(),
             start: base + start,
@@ -1491,7 +1550,9 @@ pub fn deserialize_lazy(bytes: crate::artifact::SharedBytes) -> Result<Vec<FnPro
             is_generator: hd.kind & PROTO_GENERATOR != 0,
             is_async: hd.is_async,
         };
-        let p = hd.into_proto(crate::nbvm::Body::lazy(lazy));
+        let mut p = hd.into_proto(crate::nbvm::Body::lazy(lazy));
+        p.positions = positions;
+        p.origin = origin;
         verify_header(func as u32, &p)?;
         protos.push(p);
     }
@@ -1576,7 +1637,7 @@ pub fn artifact_order(bytes: &[u8]) -> Result<ByteOrder, DecodeError> {
 
 /// The smallest proto record: a fixed header (n_regs..n_ops, each a u32/u8)
 /// of at least this many bytes — bounds reservations on untrusted counts.
-const MIN_PROTO_BYTES: usize = 27;
+const MIN_PROTO_BYTES: usize = 32;
 
 /// Reloads a compiled program from a `KTBC` artifact (either byte order),
 /// checking the envelope — version, exact payload length, checksum — and that
@@ -1605,6 +1666,7 @@ pub fn deserialize(bytes: &[u8]) -> Result<Vec<FnProto>, DecodeError> {
     // that aborts the allocator before any proto bytes are read. Clamp to what
     // the remaining input could possibly hold.
     let mut protos = Vec::with_capacity(n.min(r.remaining() / MIN_PROTO_BYTES));
+    let mut prev_origin: Option<alloc::rc::Rc<crate::nbvm::srcpos::ScriptOrigin>> = None;
     for _ in 0..n {
         let hd = ProtoHeader::read(&mut r, indexed)?;
         let start = r.pos;
@@ -1612,7 +1674,11 @@ pub fn deserialize(bytes: &[u8]) -> Result<Vec<FnProto>, DecodeError> {
         if hd.body_len.is_some_and(|len| r.pos - start != len) {
             return Err(DecodeError::Corrupt);
         }
-        protos.push(hd.into_proto(ops.into()));
+        let (positions, origin) = read_debug(&mut r, &mut prev_origin)?;
+        let mut p = hd.into_proto(ops.into());
+        p.positions = positions;
+        p.origin = origin;
+        protos.push(p);
     }
     if r.remaining() != 0 {
         return Err(DecodeError::TrailingBytes);
@@ -3869,6 +3935,8 @@ mod tests {
             is_generator: false,
             source_span: None,
             source: None,
+            positions: Default::default(),
+            origin: None,
             tier: Default::default(),
         };
         let bytes = serialize(&[proto]);

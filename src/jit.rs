@@ -22581,6 +22581,8 @@ mod tests {
             is_generator: false,
             source_span: None,
             source: None,
+            positions: Default::default(),
+            origin: None,
             tier: Default::default(),
         };
         assert!(
@@ -22612,6 +22614,8 @@ mod tests {
             is_generator: false,
             source_span: None,
             source: None,
+            positions: Default::default(),
+            origin: None,
             tier: Default::default(),
         };
         assert!(lower_nbvm(&ok).is_some(), "written-then-read should lower");
@@ -22645,6 +22649,8 @@ mod tests {
             is_generator: false,
             source_span: None,
             source: None,
+            positions: Default::default(),
+            origin: None,
             tier: Default::default(),
         };
         let bjit = JitProto::compile(&b).expect("compile B");
@@ -22678,6 +22684,8 @@ mod tests {
             is_generator: false,
             source_span: None,
             source: None,
+            positions: Default::default(),
+            origin: None,
             tier: Default::default(),
         };
         // Without the registry the call can't lower; with it, it does.
