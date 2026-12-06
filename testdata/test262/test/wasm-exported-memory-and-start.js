@@ -33,8 +33,8 @@ function dataMod() {
     sec(3, [1, 0]),
     sec(5, [1, 0, 1]),
     sec(7, [2, 1, 0x66, 0, 0, 3, 0x6d, 0x65, 0x6d, 2, 0]),
-    sec(11, [1, 0, 0x41, 3, 0x0b, 2, 9, 8]),
-    sec(10, [1].concat(uleb(7), [0, 0x20, 0, 0x2d, 0, 0, 0x0b]))));
+    sec(10, [1].concat(uleb(7), [0, 0x20, 0, 0x2d, 0, 0, 0x0b])),
+    sec(11, [1, 0, 0x41, 3, 0x0b, 2, 9, 8])));
 }
 var d = new WebAssembly.Instance(new WebAssembly.Module(dataMod()));
 var dv = new Uint8Array(d.exports.mem.buffer);

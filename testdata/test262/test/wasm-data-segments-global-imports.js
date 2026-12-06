@@ -13,8 +13,8 @@ function dataMod() {
     sec(3, [1, 0]),
     sec(5, [1, 0, 1]),
     sec(7, [1, 1, 0x66, 0, 0]),
-    sec(11, [1, 0, 0x41, 5, 0x0b, 3, 10, 20, 30]),
-    sec(10, [1].concat(uleb(body.length), body))));
+    sec(10, [1].concat(uleb(body.length), body)),
+    sec(11, [1, 0, 0x41, 5, 0x0b, 3, 10, 20, 30])));
 }
 var df = new WebAssembly.Instance(new WebAssembly.Module(dataMod())).exports.f;
 assert.sameValue(df(5), 10, "data[0] at offset 5");
@@ -30,8 +30,8 @@ function strMod() {
     sec(3, [1, 0]),
     sec(5, [1, 0, 1]),
     sec(7, [1, 1, 0x66, 0, 0]),
-    sec(11, [1, 0, 0x41, 0, 0x0b, 2, 72, 105]),
-    sec(10, [1].concat(uleb(body.length), body))));
+    sec(10, [1].concat(uleb(body.length), body)),
+    sec(11, [1, 0, 0x41, 0, 0x0b, 2, 72, 105])));
 }
 var sf = new WebAssembly.Instance(new WebAssembly.Module(strMod())).exports.f;
 assert.sameValue(String.fromCharCode(sf(0)) + String.fromCharCode(sf(1)), "Hi", "string data segment");
