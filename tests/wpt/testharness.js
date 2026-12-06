@@ -117,10 +117,15 @@
   g.assert_own_property = function (o, p, d) {
     if (!Object.prototype.hasOwnProperty.call(o, p)) fail(d, 'expected own property ' + String(p));
   };
+  g.assert_not_own_property = function (o, p, d) {
+    if (Object.prototype.hasOwnProperty.call(o, p)) fail(d, 'unexpected own property ' + String(p));
+  };
   g.assert_inherits = function (o, p, d) {
     if (Object.prototype.hasOwnProperty.call(o, p) || !(p in o)) fail(d, 'expected inherited property ' + String(p));
   };
   g.assert_regexp_match = function (a, re, d) { if (!re.test(a)) fail(d, 'expected ' + format_value(a) + ' to match ' + re); };
+  g.assert_implements = function (v, d) { if (!v) fail(d, 'not implemented'); };
+  g.assert_implements_optional = function (v, d) { if (!v) fail(d, 'optional feature not implemented'); };
   g.assert_unreached = function (d) { fail(d, 'reached unreachable code'); };
   function checkJsError(e, Ctor, d) {
     if (typeof e !== 'object' || e === null) fail(d, 'threw ' + format_value(e) + ', expected an object');
@@ -277,7 +282,8 @@
     queue.push({ fn: fn, name: name });
     if (loaded) runNext();
   };
-  g.setup = function () {};
+  // `setup(fn, options)` / `setup(options)`: runs `fn` at once.
+  g.setup = function (fn) { if (typeof fn === 'function') fn(); };
   g.done = function () {};
   g.step_timeout = function (fn, ms) {
     var args = Array.prototype.slice.call(arguments, 2);

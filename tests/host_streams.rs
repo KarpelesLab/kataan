@@ -44,7 +44,8 @@ fn test_files() -> Vec<String> {
         for e in rd.flatten() {
             let p = e.path();
             if p.is_dir() {
-                if p.file_name().is_some_and(|n| n != "resources") {
+                // `wasm/` is the WebAssembly JS API suite (tests/wasm_wpt.rs).
+                if p.file_name().is_some_and(|n| n != "resources" && n != "wasm") {
                     walk(&p, base, out);
                 }
             } else if p.to_string_lossy().ends_with(".any.js") {
