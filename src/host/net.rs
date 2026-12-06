@@ -275,7 +275,9 @@ fn cert_error(e: &purecrypto::tls::Error, chain: &[Vec<u8>], host: &str) -> NetE
     match e {
         E::UnknownIssuer => {
             let (code, desc) = match chain {
-                [leaf] if self_issued(leaf) => ("DEPTH_ZERO_SELF_SIGNED_CERT", "self-signed certificate"),
+                [leaf] if self_issued(leaf) => {
+                    ("DEPTH_ZERO_SELF_SIGNED_CERT", "self-signed certificate")
+                }
                 [_] | [] => (
                     "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
                     "unable to verify the first certificate",
@@ -292,7 +294,9 @@ fn cert_error(e: &purecrypto::tls::Error, chain: &[Vec<u8>], host: &str) -> NetE
             NetError::plain(code, desc)
         }
         E::BadCertificate => {
-            if let Some(leaf) = chain.first().and_then(|d| Certificate::from_der(d.clone()).ok())
+            if let Some(leaf) = chain
+                .first()
+                .and_then(|d| Certificate::from_der(d.clone()).ok())
                 && !host.is_empty()
                 && !name_matches(&leaf, host)
             {
@@ -342,13 +346,17 @@ fn alt_names(c: &purecrypto::x509::Certificate) -> String {
 /// addresses, a DNS name against its DNS names with one-label wildcards).
 fn name_matches(c: &purecrypto::x509::Certificate, host: &str) -> bool {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return c.subject_alt_ips().unwrap_or_default().into_iter().any(|s| {
-            let s = match s {
-                purecrypto::x509::SanIp::V4(b) => IpAddr::from(b),
-                purecrypto::x509::SanIp::V6(b) => IpAddr::from(b),
-            };
-            s == ip
-        });
+        return c
+            .subject_alt_ips()
+            .unwrap_or_default()
+            .into_iter()
+            .any(|s| {
+                let s = match s {
+                    purecrypto::x509::SanIp::V4(b) => IpAddr::from(b),
+                    purecrypto::x509::SanIp::V6(b) => IpAddr::from(b),
+                };
+                s == ip
+            });
     }
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     c.subject_alt_names().unwrap_or_default().iter().any(|n| {
@@ -402,8 +410,12 @@ fn cert_info(der: &[u8]) -> Option<CertInfo> {
         subject: c.subject().map(dn).unwrap_or_default(),
         issuer: c.issuer().map(dn).unwrap_or_default(),
         alt: alt_names(&c),
-        valid_from: validity.as_ref().and_then(|v| v.not_before.to_unix_checked()),
-        valid_to: validity.as_ref().and_then(|v| v.not_after.to_unix_checked()),
+        valid_from: validity
+            .as_ref()
+            .and_then(|v| v.not_before.to_unix_checked()),
+        valid_to: validity
+            .as_ref()
+            .and_then(|v| v.not_after.to_unix_checked()),
         fingerprint256,
     })
 }
@@ -469,7 +481,9 @@ impl Shared {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, (Option<TcpStream>, bool)> {
-        self.ctl.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.ctl
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn dead(&self) -> bool {
@@ -540,7 +554,9 @@ struct Eng {
 
 impl Tls {
     fn lock(&self) -> std::sync::MutexGuard<'_, Eng> {
-        self.eng.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.eng
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -889,12 +905,27 @@ fn run_conn(mut stream: TcpStream, mode: Mode, c: Conn) {
     };
     let (ev, shared, wtls) = (c.ev.clone(), c.shared.clone(), tls.clone());
     let rx = c.rx;
-    let stack = if tls.is_some() { TLS_STACK } else { PLAIN_STACK };
-    if spawn(stack, move || writer(wstream, wtls.as_deref(), &rx, &shared, &ev)).is_err() {
+    let stack = if tls.is_some() {
+        TLS_STACK
+    } else {
+        PLAIN_STACK
+    };
+    if spawn(stack, move || {
+        writer(wstream, wtls.as_deref(), &rx, &shared, &ev)
+    })
+    .is_err()
+    {
         return report(&c.ev, NetError::plain("EAGAIN", "cannot start a thread"));
     }
     let nudge = if tls.is_some() { Some(c.nudge) } else { None };
-    reader(stream, tls.as_deref(), &c.ev, &c.credit, nudge.as_ref(), &c.shared);
+    reader(
+        stream,
+        tls.as_deref(),
+        &c.ev,
+        &c.credit,
+        nudge.as_ref(),
+        &c.shared,
+    );
 }
 
 /// Reads until the end of the stream, one credit per chunk.
@@ -985,7 +1016,13 @@ fn reader(
 }
 
 /// Writes the queue to the socket until it is shut down or closed.
-fn writer(mut s: TcpStream, tls: Option<&Tls>, rx: &Receiver<WMsg>, shared: &Shared, ev: &LoopSender) {
+fn writer(
+    mut s: TcpStream,
+    tls: Option<&Tls>,
+    rx: &Receiver<WMsg>,
+    shared: &Shared,
+    ev: &LoopSender,
+) {
     let wire = |s: &mut TcpStream, tls: Option<&Tls>, data: Option<&[u8]>, close: bool| {
         let bytes = match tls {
             None => return data.map_or(Ok(()), |d| s.write_all(d)),

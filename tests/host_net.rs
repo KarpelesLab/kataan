@@ -138,7 +138,11 @@ fn lazy_export_lists_match_the_modules() {
         .output()
         .expect("spawn kataan");
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
     let mut want = String::new();
     for (name, _, exports, _) in kataan::host::nodelib::LAZY {

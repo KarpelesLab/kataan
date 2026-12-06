@@ -49,10 +49,21 @@ pub const LAZY: [LazyLib; 8] = [
         "net",
         include_str!("js/net.js"),
         &[
-            "BlockList", "Server", "Socket", "SocketAddress", "Stream", "connect",
-            "createConnection", "createServer", "getDefaultAutoSelectFamily",
-            "getDefaultAutoSelectFamilyAttemptTimeout", "isIP", "isIPv4", "isIPv6",
-            "setDefaultAutoSelectFamily", "setDefaultAutoSelectFamilyAttemptTimeout",
+            "BlockList",
+            "Server",
+            "Socket",
+            "SocketAddress",
+            "Stream",
+            "connect",
+            "createConnection",
+            "createServer",
+            "getDefaultAutoSelectFamily",
+            "getDefaultAutoSelectFamilyAttemptTimeout",
+            "isIP",
+            "isIPv4",
+            "isIPv6",
+            "setDefaultAutoSelectFamily",
+            "setDefaultAutoSelectFamilyAttemptTimeout",
         ],
         true,
     ),
@@ -60,9 +71,20 @@ pub const LAZY: [LazyLib; 8] = [
         "tls",
         include_str!("js/tls.js"),
         &[
-            "CLIENT_RENEG_LIMIT", "CLIENT_RENEG_WINDOW", "DEFAULT_CIPHERS", "DEFAULT_ECDH_CURVE",
-            "DEFAULT_MAX_VERSION", "DEFAULT_MIN_VERSION", "SecureContext", "Server", "TLSSocket",
-            "checkServerIdentity", "connect", "createSecureContext", "createServer", "getCiphers",
+            "CLIENT_RENEG_LIMIT",
+            "CLIENT_RENEG_WINDOW",
+            "DEFAULT_CIPHERS",
+            "DEFAULT_ECDH_CURVE",
+            "DEFAULT_MAX_VERSION",
+            "DEFAULT_MIN_VERSION",
+            "SecureContext",
+            "Server",
+            "TLSSocket",
+            "checkServerIdentity",
+            "connect",
+            "createSecureContext",
+            "createServer",
+            "getCiphers",
             "rootCertificates",
         ],
         true,
@@ -71,9 +93,21 @@ pub const LAZY: [LazyLib; 8] = [
         "http",
         include_str!("js/http.js"),
         &[
-            "Agent", "ClientRequest", "IncomingMessage", "METHODS", "OutgoingMessage",
-            "STATUS_CODES", "Server", "ServerResponse", "createServer", "get", "globalAgent",
-            "maxHeaderSize", "request", "setMaxIdleHTTPParsers", "validateHeaderName",
+            "Agent",
+            "ClientRequest",
+            "IncomingMessage",
+            "METHODS",
+            "OutgoingMessage",
+            "STATUS_CODES",
+            "Server",
+            "ServerResponse",
+            "createServer",
+            "get",
+            "globalAgent",
+            "maxHeaderSize",
+            "request",
+            "setMaxIdleHTTPParsers",
+            "validateHeaderName",
             "validateHeaderValue",
         ],
         true,
@@ -81,14 +115,26 @@ pub const LAZY: [LazyLib; 8] = [
     (
         "https",
         include_str!("js/https.js"),
-        &["Agent", "Server", "createServer", "get", "globalAgent", "request"],
+        &[
+            "Agent",
+            "Server",
+            "createServer",
+            "get",
+            "globalAgent",
+            "request",
+        ],
         true,
     ),
     (
         "dns",
         include_str!("js/dns.js"),
         &[
-            "ADDRCONFIG", "ALL", "V4MAPPED", "getDefaultResultOrder", "lookup", "promises",
+            "ADDRCONFIG",
+            "ALL",
+            "V4MAPPED",
+            "getDefaultResultOrder",
+            "lookup",
+            "promises",
             "setDefaultResultOrder",
         ],
         true,
@@ -103,8 +149,14 @@ pub const LAZY: [LazyLib; 8] = [
         "readline",
         include_str!("js/readline.js"),
         &[
-            "Interface", "clearLine", "clearScreenDown", "createInterface", "cursorTo",
-            "emitKeypressEvents", "moveCursor", "promises",
+            "Interface",
+            "clearLine",
+            "clearScreenDown",
+            "createInterface",
+            "cursorTo",
+            "emitKeypressEvents",
+            "moveCursor",
+            "promises",
         ],
         false,
     ),
@@ -148,7 +200,14 @@ fn load_lazy(
         super::net::install(cx, crate::heap::Handle::from_raw(h));
     }
     #[cfg(not(feature = "net"))]
-    let _ = net;
+    if net {
+        let e = cx.error(&alloc::format!(
+            "node:{name} is not available: kataan was built without the `net` feature"
+        ));
+        let c = cx.string("ERR_UNKNOWN_BUILTIN_MODULE");
+        cx.set(e, "code", c);
+        return Err(e);
+    }
     let factory = match super::cjs::run_source(cx.interp_mut(), src) {
         Ok(f) => f,
         Err(crate::nbexec::ExecError::Throw(v)) => return Err(v),

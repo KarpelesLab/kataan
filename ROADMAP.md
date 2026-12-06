@@ -1795,8 +1795,20 @@ over `purecrypto`.
   its `Uint8Array`'s store). No Ed448/X448, AES-KWP
   (RFC 5649, not a WebCrypto algorithm), or private RSA JWKs without CRT
   parameters.
+- **TLS sockets** (2026-12-06, feature `net`, in the default set): `node:tls`
+  / `node:https` drive `purecrypto`'s sans-IO TLS engine directly (not
+  rsurl's client), for clients *and* servers — TLS 1.2 / 1.3, ALPN, peer
+  verification against purecrypto's embedded CA roots (the same curated
+  Mozilla set rsurl uses; no OS trust store, so verification is identical on
+  every platform) or the `ca` given, `rejectUnauthorized`, and a server
+  identity from `key` / `cert` PEMs (RSA PKCS#1/#8, ECDSA SEC1/PKCS#8,
+  Ed25519). Verification failures carry OpenSSL's codes
+  (`UNABLE_TO_VERIFY_LEAF_SIGNATURE`, `DEPTH_ZERO_SELF_SIGNED_CERT`,
+  `SELF_SIGNED_CERT_IN_CHAIN`, `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`,
+  `CERT_HAS_EXPIRED`, `ERR_TLS_CERT_ALTNAME_INVALID` with Node's message).
+  Details under §4.5.
 
-### 4.5 Node-compat builtins — **core I/O modules landed** (fs, events, stream, assert, child_process, worker_threads)
+### 4.5 Node-compat builtins — **core I/O and networking modules landed** (fs, events, stream, assert, child_process, worker_threads, net, http(s), tls, dns, readline)
 
 A useful, documented subset, `node:`-prefixed: `fs` (sync + promises),
 `path`, `os`, `url`, `util` (`inspect`/`promisify`/`TextEncoder`), `events`
@@ -1976,12 +1988,134 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
 
   code may run briefly after a worker's `process.exit()` until the next
   interrupt check;
-  `net`/`http`/`zlib` are not started.
+  `zlib` is not started (networking: see below).
 - **Bytes** (2026-12-06): Buffers and file / child-process data cross the host
   boundary through the byte API (§4.0) with one copy or none: a 50 MB
   `readFileSync` takes ~16 ms (Node 22 ~17 ms; 1.1–1.9 s before),
   `writeFileSync` ~42 ms (Node ~25 ms; 3.3 s before — what remains is the
   copy a pool job needs to own its data).
+- **Networking** (2026-12-06, feature `net`, in the default set;
+  `src/host/net.rs` + `js/net.js`, `http.js`, `https.js`, `tls.js`,
+  `dns.js`, `readline.js`). These modules are **lazy**: the registry holds
+  a getter per module that evaluates its JavaScript (and registers the
+  native primitives) on first `require` / `import`, so a program that never
+  touches them pays nothing (startup unchanged); ES-module imports see
+  static export lists that a test checks against the modules.
+  - **`net`**: `createServer` / `Server` (`listen(port, host, backlog, cb)`
+    or `{ port, host }`, `listening`, `address()`, `close(cb)` — `close`
+    once the connections are gone, `ERR_SERVER_NOT_RUNNING` —
+    `getConnections`, `maxConnections`, `pauseOnConnect`, `allowHalfOpen`,
+    `ref` / `unref`), `connect` / `createConnection` / `Socket` (a `Duplex`:
+    `connect` / `ready` / `data` / `end` / `close(hadError)` / `error` /
+    `timeout`, `write` / `end` with backpressure, `setTimeout` (an idle
+    timer refreshed by traffic), `setNoDelay`, `remoteAddress` / `Port` /
+    `Family`, `localAddress` / `Port`, `bytesRead` / `bytesWritten`,
+    `readyState`, `pending`, `connecting`, `destroy`, `destroySoon`,
+    `ref` / `unref`, `signal`), `isIP` / `isIPv4` / `isIPv6`,
+    `SocketAddress`, a basic `BlockList`. Errors are Node-shaped by syscall
+    (`connect ECONNREFUSED 127.0.0.1:1`, `listen EADDRINUSE: address already
+    in use …`, `read ECONNRESET`) with libuv's per-platform `errno`.
+    **Design**: std sockets on threads completing into the event loop (no
+    `unsafe`, no libc, so no epoll/kqueue/IOCP): each connection has a
+    reader thread (which also resolves, connects and runs the TLS handshake)
+    paced by **credits** — it reads a chunk, posts it, and waits until the
+    socket's readable buffer is under its high-water mark, so a paused
+    socket stops reading and TCP flow control pushes back on the peer — and
+    a writer thread draining a queue; a write is accepted at once below
+    64 KiB queued, else its callback waits for the writer to drain to
+    16 KiB (`write()` returns `false`, then `drain`). A server has one
+    thread blocked in `accept`; accepted connections wait natively until a
+    `Socket` adopts them (no byte read before), and `close` wakes the
+    thread with a connection to itself. Threads have 128 KiB stacks (1 MiB
+    with TLS), reserved lazily, so thousands of connections are practical
+    (50 concurrent echo connections are in the tests); a readiness reactor
+    would need OS bindings std does not expose.
+  - **`http`**: an original incremental HTTP/1.1 parser (request and
+    response heads, `Content-Length`, chunked with extensions and trailers,
+    bodies delimited by the connection's end, obs-fold, 16 KiB header cap,
+    `HPE_*` error codes) and serializer. `createServer` / `Server`
+    (`request`, `checkContinue` / automatic `100 Continue`,
+    `checkExpectation` / 417, `upgrade` and `connect` with the head bytes,
+    `clientError` (default: `400 Bad Request`), keep-alive with
+    `keepAliveTimeout` (`Keep-Alive: timeout=5`), pipelining (responses
+    queue in order), `maxRequestsPerSocket`, `close()` dropping idle
+    connections, `closeAllConnections` / `closeIdleConnections`,
+    `setTimeout`); `IncomingMessage` (a `Readable` whose full buffer pauses
+    the socket: request-body backpressure; `headers` with Node's
+    duplicate rules, `headersDistinct`, `rawHeaders`, `trailers`,
+    `method` / `url` / `httpVersion*` / `statusCode` / `statusMessage`,
+    `complete`, `aborted`); `ServerResponse` (`writeHead` with object or
+    raw-array headers, `setHeader` / `getHeader(s)` / `getHeaderNames` /
+    `hasHeader` / `removeHeader` / `appendHeader`, `write` / `end` with
+    backpressure and `drain`, automatic `Content-Length` /
+    `Transfer-Encoding: chunked` / `Date` / `Connection`, `addTrailers`,
+    `flushHeaders`, `writeContinue` / `writeProcessing` /
+    `writeEarlyHints`, HEAD / 204 / 304 without bodies, HTTP/1.0 clients);
+    the client: `request` / `get` (URL string / `URL` / options, `auth`,
+    `headers`, `setHost`, `timeout`, `signal`, `createConnection`),
+    `ClientRequest` (`response` / `socket` / `continue` / `information` /
+    `upgrade` / `connect` / `timeout` / `error` / `close`, chunked uploads,
+    `Expect: 100-continue` sending the head first, `abort` / `destroy`,
+    `reusedSocket`), `Agent` (keep-alive pool per host with `maxSockets`,
+    `maxFreeSockets`, `maxTotalSockets`, lifo/fifo, a request queue, idle
+    sockets unref'd; `agent: false`), `globalAgent` (keep-alive, as in Node
+    19+), `STATUS_CODES`, `METHODS`, `validateHeaderName` /
+    `validateHeaderValue`, `maxHeaderSize`. The bytes on the wire match
+    Node's header order.
+  - **`https` / `tls`**: `tls.connect` / `TLSSocket` (`secureConnect`,
+    `authorized` / `authorizationError`, `alpnProtocol`, `encrypted`,
+    `getProtocol`, `getCipher`, `getPeerCertificate` with `subject` /
+    `issuer` / `subjectaltname` / `valid_from` / `valid_to` /
+    `fingerprint256` / `raw`, `servername`, `ca`, `rejectUnauthorized`,
+    `ALPNProtocols`), `tls.createServer` / `Server` (`secureConnection`,
+    `tlsClientError`, `setSecureContext`), `createSecureContext`; https
+    `createServer`, `request` / `get`, `Agent` / `globalAgent` — http's
+    server and client over TLS sockets (§4.4 for the engine).
+  - **`dns`**: `lookup` (family, `all`, `order` / `verbatim`, IP literals
+    without a query) through the system resolver on the I/O pool, its
+    promise form (`dns/promises`), `setDefaultResultOrder` /
+    `getDefaultResultOrder`, the hint constants; errors as
+    `getaddrinfo ENOTFOUND host`.
+  - **`readline`** / **`readline/promises`**: `createInterface` over any
+    `Readable` (options object or positional), `line` (`\n`, `\r\n`, `\r`,
+    split chunks, `crlfDelay`, multi-byte characters), `close` at the
+    input's end (the last unterminated line first), `question` (callback /
+    promise, `signal`), `prompt` / `setPrompt` / `getPrompt`, `write`,
+    `pause` / `resume`, async iteration (buffered from the iterator's
+    creation, pausing the input when it backs up), `history`, the cursor
+    helpers (`cursorTo`, `moveCursor`, `clearLine`, `clearScreenDown`),
+    `readline/promises`' `Readline` (queued actions, `commit` /
+    `rollback`), a basic `emitKeypressEvents`.
+  - **Tests**: `tests/host_net.rs` over `testdata/node/net/` — every fixture
+    serves itself on `127.0.0.1:0` and prints only port- and
+    timing-independent lines; `.expected` recorded from Node 22 (round
+    trips and event order, half-open sockets, idle timeouts, refused /
+    in-use errors, 50 concurrent connections, an 8 MiB transfer stalled by
+    a paused reader, HTTP framing on the wire incl. pipelining and
+    trailers, keep-alive reuse, 100-continue, upgrade, response
+    backpressure, TLS 1.3 with a test CA and its failure codes, https
+    through the agent, readline over streams and a stdin pipe, dns
+    lookups, ESM imports).
+  - **Gaps**: no IPC (Unix-domain socket / named pipe) servers or clients
+    (`listen(path)` / `connect({ path })` throw `ERR_NOT_SUPPORTED`); std
+    offers no `SO_KEEPALIVE` / backlog / `IPV6_V6ONLY` / `SO_REUSEPORT`
+    control, so `setKeepAlive` is accepted but not applied, `backlog` is
+    the OS default (128), and a server without a host binds `::` (dual
+    stack where the OS defaults to it) or, on Windows, `0.0.0.0`; sockets
+    get `TCP_NODELAY` by default; no `autoSelectFamily` racing (addresses
+    are tried in order); no HTTP `headersTimeout` / `requestTimeout`
+    enforcement, HTTP/2 or `http.Server` `'dropRequest'`; TLS: no session
+    resumption or tickets, no client certificates (mTLS), no PFX, no
+    `tls.connect({ socket })` (upgrading an existing socket), no
+    renegotiation or `exportKeyingMaterial`, an empty
+    `tls.rootCertificates`, and `authorized` is `false` whenever
+    verification is off (the chain is then not checked at all); purecrypto
+    has no TLS half-close, so `end()` on a TLS socket whose peer is still
+    sending closes TCP's write side without a `close_notify` (sent once
+    both directions are done); `dns` has no `resolve*` / `reverse` /
+    `Resolver` (c-ares queries) or `lookupService`; readline does no
+    in-line editing, history recall or completion on a TTY (input is
+    processed as a plain stream).
 
 ### 4.6 CLI / runtime ergonomics (the Bun/Deno bar)
 
