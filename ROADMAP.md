@@ -1012,11 +1012,24 @@ through `kataan run` by `tests/host_cjs.rs`).
   (`#x`, patterns, package targets), format by `.mjs`/`.cjs`/`.json`, the
   package `type`, else syntax detection.
 - **`node:` builtins**: `path`, `os`, `util`, `querystring`, `process`,
-  `buffer`, `url` (+ `fileURLToPath`/`pathToFileURL`), `timers`, `module`
-  (`createRequire`, `builtinModules`, `isBuiltin`) — `node:x` and bare `x`,
-  from both `require` and `import` (default + named exports). Other Node core
-  modules (`fs`, `events`, `stream`, …) are §4.5 work and fail as
-  `MODULE_NOT_FOUND`.
+  `buffer`, `url` (+ `fileURLToPath`/`pathToFileURL`), `timers`
+  (+ `timers/promises`), `module` (`createRequire`, `builtinModules`,
+  `isBuiltin`), and the §4.5 I/O modules (`fs`, `fs/promises`, `events`,
+  `stream`, `stream/promises`, `string_decoder`, `assert`, `assert/strict`,
+  `child_process`) — `node:x` and bare `x`, from both `require` and `import`
+  (default + named exports). Other core modules (`http`, `net`, `crypto`, …)
+  fail as `MODULE_NOT_FOUND`.
+- **`import.meta`** (Node-resolved graphs): `url`, `filename`, `dirname`,
+  `resolve(spec)` (→ `file:` URL or `node:x`; a missing relative file still
+  resolves to its URL, a missing package throws `ERR_MODULE_NOT_FOUND`),
+  through the `ModuleHost::import_meta_paths` / `resolve_url` hooks.
+- **Per-module `import()` referrer**: each CommonJS wrapper is compiled with
+  `Ctx::compile_function_with_referrer`, so a relative `import()` in a nested
+  CommonJS module resolves against that module's file (even when called
+  later, from a callback).
+- **Positions**: a syntax error in a CommonJS file reports
+  `file:line:col` of the file's own text (the wrapper sits on line 1, so
+  positions are not shifted).
 - **ESM → CJS**: `import x from "./lib.cjs"` gives `default` = `module.exports`
   plus best-effort named exports from a static scan (`exports.a =`,
   `module.exports = { … }`, `defineProperty`, `require` re-exports incl.
@@ -1034,10 +1047,10 @@ through `kataan run` by `tests/host_cjs.rs`).
 - **Leniencies beyond Node**: ESM imports may omit the extension / name a
   directory, and may import `.json` without `with { type: "json" }`.
 - **Left**: synchronous `require(esm)`; `.wasm` imports; import maps;
-  `NODE_PATH`/global folders; `import.meta.filename`/`dirname`/`resolve`;
-  `require.extensions`/`Module._load` hooks; relative dynamic `import()` from a
-  nested CommonJS module resolves against the entry file (scripts have no
-  per-function referrer); error stacks report wrapper-relative positions.
+  `NODE_PATH`/global folders; `require.extensions`/`Module._load` hooks;
+  runtime error stacks — the engine's `Error.prototype.stack` carries no
+  frames yet (engine-wide, not CommonJS-specific), so there are no runtime
+  positions to remap; only syntax errors carry a position today.
 
 ### 4.3 Web platform globals — **largely landed**
 
@@ -1054,7 +1067,7 @@ streaming bodies) over `rsurl` with `purecrypto` TLS; **`crypto`**
 (`getRandomValues`/`randomUUID` done; `subtle` digest/HMAC/AES/RSA/ECDSA/keys)
 over `purecrypto`.
 
-### 4.5 Node-compat builtins — **pure subset landed** (Buffer/path/os/util/querystring/process)
+### 4.5 Node-compat builtins — **core I/O modules landed** (fs, events, stream, assert, child_process)
 
 A useful, documented subset, `node:`-prefixed: `fs` (sync + promises),
 `path`, `os`, `url`, `util` (`inspect`/`promisify`/`TextEncoder`), `events`
@@ -1062,6 +1075,76 @@ A useful, documented subset, `node:`-prefixed: `fs` (sync + promises),
 `exit`/`platform`/`hrtime`/`stdout`/`stderr`), `net`/`tls`/`http(s)`,
 `crypto`, `zlib`, `child_process`, `worker_threads` (shared with §3.8 agents),
 `assert`, `timers`. Gaps documented per module.
+
+**Status (2026-12-06).** Pure subset (Rust, `src/host/node.rs`): `Buffer`,
+`path`, `os`, `util`, `querystring`, `process` basics. I/O modules
+(`src/host/nodelib.rs`: original JavaScript in `src/host/js/*.js` over the
+synchronous leaf primitives of `src/host/fs.rs`), reachable through
+`require` and `import`, bare and `node:`-prefixed, on the `kataan run`
+Node path. Verified by `tests/host_cjs.rs` against fixtures in
+`testdata/node/core/` whose `.expected` outputs were recorded from Node 22
+(the tests do not need `node`).
+
+- **`events`**: `EventEmitter` (`on`/`addListener`, `once`, `prepend*`,
+  `off`/`removeListener`, `removeAllListeners`, `emit`, `listeners`,
+  `rawListeners`, `listenerCount`, `eventNames`, `set`/`getMaxListeners` with
+  the `MaxListenersExceededWarning` on stderr, `newListener` /
+  `removeListener` events, `error` semantics incl. `ERR_UNHANDLED_ERROR`,
+  `errorMonitor`, `captureRejections`), `events.once` (promise, `signal`),
+  `events.on` (async iterator), `defaultMaxListeners`. Works with `class
+  extends` and `util.inherits`.
+- **`fs`**: sync, callback and `fs/promises` forms of `readFile`,
+  `writeFile`, `appendFile`, `readdir` (`withFileTypes`, `recursive`),
+  `stat`/`lstat`/`fstat` (`Stats` with `isFile`/`isDirectory`/…, `Date`s,
+  `throwIfNoEntry`), `mkdir` (`recursive`, returns the first created dir),
+  `rm` (`recursive`/`force`), `rmdir`, `unlink`, `rename`, `copyFile`
+  (`COPYFILE_EXCL`), `cp` (recursive), `realpath`, `access`, `exists`,
+  `readlink`/`symlink`/`link`, `chmod`, `truncate`, `utimes`, `mkdtemp`;
+  file descriptors (`open`/`close`/`read`/`write`/`fsync`/`ftruncate`, flags
+  as strings or `O_*` numbers), `FileHandle` (`fs.promises.open`),
+  `createReadStream` / `createWriteStream`, encodings, paths as string /
+  Buffer / `file:` URL. Errors are Node-shaped: `ENOENT: no such file or
+  directory, open '/x'` with `code`, negative `errno`, `syscall`, `path`,
+  `dest`; `ERR_FS_EISDIR`, `ERR_INVALID_ARG_TYPE`.
+- **`stream`**: standalone classic streams — `Readable` (flowing / paused /
+  `readable` event, `read(n)`, `setEncoding`, `pipe`/`unpipe`, async
+  iteration, `toArray`, `Readable.from`), `Writable` (buffering,
+  high-water mark + `drain`, `cork`, `final`, `end` callback, write after end),
+  `Duplex` (`instanceof Writable` holds), `Transform`, `PassThrough`,
+  `destroy` with `error`/`close`, `pipeline` (streams, iterables,
+  async-generator stages, callback) and `finished`; `stream/promises`;
+  `string_decoder`.
+- **`assert`** / **`assert/strict`**: `ok`, `equal`/`notEqual`,
+  `strictEqual`/`notStrictEqual`, `deepEqual`/`deepStrictEqual` (+ `not`
+  forms; Map/Set/Date/RegExp/Error/typed arrays/boxed primitives/cycles),
+  `throws`/`doesNotThrow` (class / RegExp / validator / object matchers),
+  `rejects`/`doesNotReject`, `match`/`doesNotMatch`, `ifError`, `fail`,
+  `AssertionError` — with Node's generated messages, including the `+ actual
+  - expected` line diff. `util.isDeepStrictEqual`.
+- **`child_process`**: `spawnSync`, `execSync`, `execFileSync` (`cwd`,
+  `env`, `input`, `encoding`, `stdio` pipe/inherit/ignore, `shell`), and
+  `exec`/`execFile` as a blocking run with an asynchronous callback.
+- **`process`**: an `EventEmitter`; `stdout`/`stderr` streams (`write`
+  without a newline, ordered with `console.log`), `stdin` (read whole on
+  first use), `exit()` (runs `exit` listeners, flushes output), `exitCode`,
+  the `exit` event on a natural finish, `emitWarning`, `hrtime`
+  (+ `.bigint`), `uptime`, real `pid`. `console.log` / `util.inspect` print a
+  Buffer as `<Buffer 68 69>`.
+- **No sandbox**: the CLI has no permission model yet (§4.6), so `fs` and
+  `child_process` reach the whole filesystem and may run programs — exactly
+  like Node without `--permission`. An embedder that wants a sandbox installs
+  `host::install_all` without `host::cjs` / `host::nodelib`.
+- **Gaps**: the I/O is synchronous underneath — callback / promise forms
+  complete on a later event-loop turn (`setImmediate`) but block while they
+  run; no `fs.watch`/`watchFile`, `opendir`, `fs.Dir`, `bigint` stats;
+  `access` is approximated from the permission bits; streaming
+  `child_process.spawn`/`fork` throw `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`;
+  a `Transform` does not apply backpressure from its readable side; stream
+  event ordering can differ from Node's by a tick; after the main module,
+  pending promise reactions run before `process.nextTick` callbacks (Node
+  runs nextTicks first); output (`console.log`, `process.stdout`) is
+  buffered and flushed at exit (or before `exit()` / an inheriting child);
+  `net`/`http`/`crypto`/`zlib`/`worker_threads` are not started.
 
 ### 4.6 CLI / runtime ergonomics (the Bun/Deno bar)
 
