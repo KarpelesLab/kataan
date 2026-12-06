@@ -1715,22 +1715,28 @@ const N_WASM_INSTANCE: u16 = 189;
 const N_WASM_COMPILE: u16 = 190;
 /// `new WebAssembly.Global({value, mutable}, init)` — a typed value cell.
 const N_WASM_GLOBAL: u16 = 191;
-/// The `.value` getter / setter of a `WebAssembly.Global` (bound to the global).
+/// `WebAssembly.Global.prototype.value` getter (also `valueOf`) / setter: bound
+/// natives dispatched on their `this` (`wasm::wasm_proto_call`).
 const N_WASM_GLOBAL_GET: u16 = 192;
 const N_WASM_GLOBAL_SET: u16 = 193;
-/// `new WebAssembly.Memory({initial, maximum?})` and its `.buffer` getter / `grow`.
+/// `new WebAssembly.Memory({initial, maximum?})`; `Memory.prototype.buffer`'s
+/// getter and `Memory.prototype.grow`.
 const N_WASM_MEMORY: u16 = 194;
 const N_WASM_MEM_BUFFER_GET: u16 = 195;
 const N_WASM_MEM_GROW: u16 = 196;
 /// A WASM linear-memory page is 64 KiB.
 const WASM_PAGE: usize = 65536;
-/// `new WebAssembly.Table({element, initial, maximum?})` and its `.length` getter
-/// plus `get`/`set`/`grow` methods.
+/// `new WebAssembly.Table({element, initial, maximum?})`; `Table.prototype`'s
+/// `length` getter and `get`/`set`/`grow`.
 const N_WASM_TABLE: u16 = 197;
 const N_WASM_TABLE_LEN: u16 = 198;
 const N_WASM_TABLE_GET: u16 = 199;
 const N_WASM_TABLE_SET: u16 = 200;
 const N_WASM_TABLE_GROW: u16 = 201;
+/// `WebAssembly.Instance.prototype.exports`'s getter.
+const N_WASM_INSTANCE_EXPORTS: u16 = 1504;
+/// `WebAssembly.Module.customSections(module, name)`.
+const N_WASM_MODULE_CUSTOM_SECTIONS: u16 = 1505;
 /// `WebAssembly.compileStreaming(source)` / `instantiateStreaming(source, imports)`.
 const N_WASM_COMPILE_STREAMING: u16 = 1500;
 const N_WASM_INSTANTIATE_STREAMING: u16 = 1501;
@@ -1741,12 +1747,8 @@ const N_WASM_STREAM_BYTES: u16 = 1503;
 /// Static `WebAssembly.Module.exports(module)` / `.imports(module)` introspection.
 const N_WASM_MODULE_EXPORTS: u16 = 202;
 const N_WASM_MODULE_IMPORTS: u16 = 203;
-// Hidden slots on a WASM export wrapper's data object.
-const WASM_BYTES: &str = "\u{0}wbytes";
-/// Marks an object built by `new WebAssembly.Module(...)`.
-const WASM_IS_MODULE: &str = "\u{0}wmodule";
-/// Marks a `WebAssembly.Instance` object (its instance index in the store).
-const WASM_INSTANCE_ID: &str = "\u{0}winst";
+/// Hidden slot of a `WebAssembly.Instance`: its exports object.
+const WASM_INSTANCE_EXPORTS: &str = "\u{0}wexports";
 /// Hidden slots on a `WebAssembly.Memory`: its `ArrayBuffer`, page count, and max.
 const WASM_MEM_BUFFER: &str = "\u{0}mbuf";
 const WASM_MEM_PAGES: &str = "\u{0}mpages";
@@ -4711,25 +4713,6 @@ impl Interp {
                 ("RuntimeError", N_WASM_RUNTIME_ERROR),
             ],
         );
-        // Static introspection methods on `WebAssembly.Module`.
-        if let Some(module_ctor) = self
-            .current
-            .get("WebAssembly")
-            .and_then(|ns| ns.as_handle())
-            .map(Handle::from_raw)
-            .and_then(|ns| self.realm.get_property(ns, "Module"))
-            .and_then(|m| m.as_handle())
-            .map(Handle::from_raw)
-        {
-            for (name, id) in [
-                ("exports", N_WASM_MODULE_EXPORTS),
-                ("imports", N_WASM_MODULE_IMPORTS),
-            ] {
-                let f = self.realm.new_native(id);
-                self.realm
-                    .set_property(module_ctor, name, NanBox::handle(f.to_raw()));
-            }
-        }
         // A minimal `Object.prototype` carrying the methods commonly invoked via
         // `Object.prototype.<m>.call(x)`. The receiver arrives as `this`.
         let obj_proto = self.realm.new_object();
@@ -5339,6 +5322,9 @@ impl Interp {
                 self.realm.set_object_proto(ns, Some(obj_proto));
             }
         }
+        // The `WebAssembly` namespace's interface objects: prototypes, accessors,
+        // methods and statics (see `wasm.rs`).
+        self.wasm_install_js_api(obj_proto);
         // `<ErrorCtor>.prototype` as a real object so `Error.prototype` /
         // `TypeError.prototype` are introspectable (e.g.
         // `Object.create(Error.prototype)`). `Error.prototype` inherits
@@ -8254,16 +8240,6 @@ fn dataview_method(method: &str) -> Option<(bool, usize, bool, bool, bool)> {
         _ => return None,
     };
     Some((is_set, size, signed, is_float, is_bigint))
-}
-
-/// Maps a WASM export/import kind byte to its `ExternType` string.
-fn wasm_extern_kind(kind: u8) -> &'static str {
-    match kind {
-        0 => "function",
-        1 => "table",
-        2 => "memory",
-        _ => "global",
-    }
 }
 
 pub(crate) fn coerce_typed(kind: u16, n: f64) -> f64 {

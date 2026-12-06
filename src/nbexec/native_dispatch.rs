@@ -4170,96 +4170,20 @@ impl Interp {
             // well-formed module. Accepts an `ArrayBuffer` or a byte array.
             N_WASM_VALIDATE => {
                 let limits = self.realm.limits.wasm;
-                let ok = self.wasm_bytes(arg(0)).is_some_and(|b| {
-                    crate::wasm_rt::Module::decode_with_limits(&b, &limits).is_ok()
-                });
-                NanBox::boolean(ok)
+                let Some(b) = self.wasm_bytes(arg(0)) else {
+                    return Err(self.wasm_type_error("WebAssembly.validate: not a BufferSource"));
+                };
+                NanBox::boolean(crate::wasm_rt::Module::decode_with_limits(&b, &limits).is_ok())
             }
-            // `WebAssembly.Module.exports(module)` / `.imports(module)` — arrays of
-            // `{ name, kind }` / `{ module, name, kind }` descriptors.
-            N_WASM_MODULE_EXPORTS | N_WASM_MODULE_IMPORTS => {
-                let bytes = arg(0)
-                    .as_handle()
-                    .map(Handle::from_raw)
-                    .and_then(|h| self.realm.get_property(h, WASM_BYTES))
-                    .and_then(|v| self.wasm_bytes(v))
-                    .ok_or_else(|| self.wasm_type_error("expected a WebAssembly.Module"))?;
-                let module =
-                    crate::wasm_rt::Module::decode_with_limits(&bytes, &self.realm.limits.wasm)
-                        .map_err(|e| self.wasm_compile_error(e.0))?;
-                let mut out = Vec::new();
-                if id == N_WASM_MODULE_EXPORTS {
-                    let descs: Vec<(String, u8)> = module
-                        .export_descriptors()
-                        .iter()
-                        .map(|(n, k)| ((*n).into(), *k))
-                        .collect();
-                    for (name, kind) in descs {
-                        let obj = self.realm.new_object();
-                        let nv = self.new_str(&name);
-                        self.realm.set_property(obj, "name", nv);
-                        let kv = self.new_str(wasm_extern_kind(kind));
-                        self.realm.set_property(obj, "kind", kv);
-                        out.push(NanBox::handle(obj.to_raw()));
-                    }
-                } else {
-                    let descs: Vec<(String, String, u8)> = module
-                        .import_descriptors()
-                        .iter()
-                        .map(|(m, f, k)| ((*m).into(), (*f).into(), *k))
-                        .collect();
-                    for (m, f, kind) in descs {
-                        let obj = self.realm.new_object();
-                        let mv = self.new_str(&m);
-                        self.realm.set_property(obj, "module", mv);
-                        let nv = self.new_str(&f);
-                        self.realm.set_property(obj, "name", nv);
-                        let kv = self.new_str(wasm_extern_kind(kind));
-                        self.realm.set_property(obj, "kind", kv);
-                        out.push(NanBox::handle(obj.to_raw()));
-                    }
-                }
-                NanBox::handle(self.realm.new_array(out).to_raw())
+            // `WebAssembly.Module.exports/imports/customSections(module, …)`.
+            N_WASM_MODULE_EXPORTS | N_WASM_MODULE_IMPORTS | N_WASM_MODULE_CUSTOM_SECTIONS => {
+                self.wasm_module_static(id, arg(0), arg(1))?
             }
-            // `WebAssembly.instantiate(x)` → a `Promise`: given source bytes it
-            // resolves to `{ module, instance }`; given a `Module` it resolves to the
-            // `Instance` alone. Each export is a callable wrapper. (A stateful module
-            // re-instantiates per call.)
-            N_WASM_INSTANTIATE => {
-                let module_handle = arg(0)
-                    .as_handle()
-                    .map(Handle::from_raw)
-                    .filter(|h| self.realm.get_property(*h, WASM_IS_MODULE).is_some());
-                let given_module = module_handle.is_some();
-                // `build_wasm_instance` consumes source bytes; a `Module` argument
-                // carries them under `WASM_BYTES`.
-                let source =
-                    match module_handle.and_then(|h| self.realm.get_property(h, WASM_BYTES)) {
-                        Some(bytes) => bytes,
-                        None => arg(0),
-                    };
-                let p = self.fresh_promise();
-                match self.build_wasm_instance(source, arg(1)) {
-                    Ok(instance) => {
-                        let resolved = if given_module {
-                            instance
-                        } else {
-                            let result = self.realm.new_object();
-                            self.realm.set_property(result, "instance", instance);
-                            let module = self.wasm_module_object(arg(0));
-                            self.realm.set_property(
-                                result,
-                                "module",
-                                NanBox::handle(module.to_raw()),
-                            );
-                            NanBox::handle(result.to_raw())
-                        };
-                        self.settle(p, resolved, true);
-                    }
-                    Err(ExecError::Throw(err)) => self.settle(p, err, false),
-                    Err(other) => return Err(other),
-                }
-                NanBox::handle(p.to_raw())
+            // `WebAssembly.instantiate(source | module, importObject)`.
+            N_WASM_INSTANTIATE => self.wasm_instantiate_promise(arg(0), arg(1))?,
+            // The interface constructors called without `new`.
+            N_WASM_MODULE | N_WASM_INSTANCE | N_WASM_MEMORY | N_WASM_TABLE | N_WASM_GLOBAL => {
+                return Err(self.wasm_type_error("WebAssembly constructor requires 'new'"));
             }
             // `WebAssembly.compile(bytes)` → `Promise<Module>` (rejected, not thrown,
             // on a bad module).

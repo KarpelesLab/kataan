@@ -3257,7 +3257,7 @@ impl Interp {
         }
         // Built-in constructors. Only the few kinds whose instances carry *no*
         // usable `[[Prototype]]` link are still matched by their cell kind or marker
-        // slot (`WebAssembly.*`, `Temporal.*`, `Function`); everything else falls
+        // slot (`Temporal.*`, `Function`); everything else falls
         // through to the OrdinaryHasInstance walk at the end of this block, because a
         // brand says what an object *is*, never which realm's constructor made it.
         if let Some(id) = self.realm.native_at(ch) {
@@ -3271,25 +3271,6 @@ impl Interp {
             // belongs to, so `otherRealm.Int8Array.of() instanceof Int8Array` was
             // wrongly true — and it also ignores an explicit
             // `Object.setPrototypeOf(ta, null)`.
-            // The `WebAssembly.*` boundary objects match by their marker slot.
-            let wasm_marker = match id {
-                N_WASM_GLOBAL => Some(wasm::WASM_GLOBAL_ADDR),
-                N_WASM_MEMORY => Some(WASM_MEM_BUFFER),
-                N_WASM_TABLE => Some(wasm::WASM_TABLE_ADDR),
-                N_WASM_MODULE => Some(WASM_IS_MODULE),
-                N_WASM_INSTANCE => Some(WASM_INSTANCE_ID),
-                _ => None,
-            };
-            if let Some(slot) = wasm_marker
-                && self.realm.get_property(oh, slot).is_some()
-            {
-                return Ok(true);
-            }
-            // (Their constructors model no `prototype`: an unmarked object
-            // is no instance.)
-            if wasm_marker.is_some() {
-                return Ok(false);
-            }
             // `ArrayBuffer` / `DataView` are matched by OrdinaryHasInstance too: the
             // `ARRAY_BUFFER_BYTES` / `DATA_VIEW_BUF` marker slot records the internal
             // slot, not the owning realm, so a buffer or view built in a

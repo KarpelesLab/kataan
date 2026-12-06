@@ -587,6 +587,8 @@ pub struct Module {
     pub(crate) code: Vec<Code>,
     /// Post-MVP features the module uses (`FEATURE_*` bits).
     pub(crate) features: u32,
+    /// Custom sections, in order: `(name, contents)`.
+    pub(crate) customs: Vec<(String, Vec<u8>)>,
     /// Resource limits in force for this module: the decode-time caps applied
     /// while decoding, and the run-time call-depth/fuel budget.
     pub(crate) limits: crate::limits::WasmLimits,
@@ -760,6 +762,14 @@ impl Module {
             .iter()
             .find(|e| e.name == name && e.kind == ExternKind::Func)
             .map(|e| e.index)
+    }
+
+    /// The contents of every custom section named `name`, in module order.
+    pub fn custom_sections<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> + 'a {
+        self.customs
+            .iter()
+            .filter(move |(n, _)| n == name)
+            .map(|(_, b)| b.as_slice())
     }
 
     /// The number of function imports.

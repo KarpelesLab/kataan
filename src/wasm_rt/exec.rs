@@ -307,6 +307,20 @@ impl<M: Deref<Target = Module>> Store<M> {
         }
     }
 
+    /// The index of wasm function `addr` in its defining module's function
+    /// index space (imports first) — the JS API's name of an Exported
+    /// Function — or `None` for a host function.
+    #[must_use]
+    pub fn func_index(&self, addr: u32) -> Option<u32> {
+        match self.funcs.get(addr as usize)? {
+            FuncInst::Wasm { inst, code, .. } => {
+                let m = self.modules.get(*inst as usize)?.as_deref()?;
+                Some(m.n_func_imports as u32 + code)
+            }
+            FuncInst::Host { .. } => None,
+        }
+    }
+
     /// Calls `f` with every non-null `externref` value held by the store (in
     /// tables, globals and element segments) — what a host that maps
     /// `externref` tokens to its own objects must keep alive while the store

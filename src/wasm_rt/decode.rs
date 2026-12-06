@@ -302,8 +302,11 @@ pub(crate) fn decode<'a>(
             .map_err(|_| WasmRtError("length out of bounds"))?;
         let mut s = Reader::new(body);
         if id == 0 {
-            // Custom section: a valid UTF-8 name, then opaque bytes.
-            s.name()?;
+            // Custom section: a valid UTF-8 name, then opaque bytes (kept for
+            // `WebAssembly.Module.customSections`).
+            let name = s.name()?;
+            let rest = s.bytes.get(s.pos..).unwrap_or(&[]).to_vec();
+            m.customs.push((name, rest));
             continue;
         }
         let rank = section_rank(id).ok_or(WasmRtError("malformed section id"))?;

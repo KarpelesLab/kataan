@@ -390,7 +390,10 @@ impl Interp {
 
     // ----- value marshaling -------------------------------------------------
 
-    /// The Exported Function for function address `addr` (one per address).
+    /// The Exported Function for function address `addr` (one per address,
+    /// so identity is stable while the function lives). Its `name` is the
+    /// function's index in its defining module (a host function's: its host
+    /// index), its `length` the parameter count.
     fn wasm_func_object(&mut self, addr: u32) -> Handle {
         if let Some(f) = self.wasm.func_objs.get(&addr) {
             return *f;
@@ -399,6 +402,11 @@ impl Interp {
         self.realm
             .set_hidden_property(data, WASM_FUNC_ADDR, NanBox::number(f64::from(addr)));
         let f = self.realm.new_bound_native(N_WASM_CALL, data);
+        let st = &self.wasm.store;
+        let index = st.func_index(addr).or_else(|| st.host_func_id(addr));
+        let arity = st.func_type(addr).map_or(0, |t| t.params.len() as u32);
+        let name = alloc::format!("{}", index.unwrap_or(addr));
+        self.install_fn_name_length(f, &name, arity);
         self.wasm.func_objs.insert(addr, f);
         f
     }
@@ -748,15 +756,17 @@ impl Interp {
         buf
     }
 
-    /// Builds a `WebAssembly.Memory` object over `buf` (an ArrayBuffer): a `.buffer`
-    /// accessor + `.grow`, with the page count and (optional) maximum recorded.
+    /// Builds a `WebAssembly.Memory` object over `buf` (an ArrayBuffer), with
+    /// the page count and (optional) maximum recorded; `buffer` and `grow`
+    /// come from `WebAssembly.Memory.prototype`.
     fn make_wasm_memory_object(
         &mut self,
         buf: Handle,
         pages: usize,
         maximum: Option<usize>,
     ) -> Handle {
-        let mem = self.realm.new_object();
+        let proto = self.wasm_interface_proto("Memory");
+        let mem = self.realm.new_object_with_proto(proto);
         self.realm
             .set_hidden_property(mem, WASM_MEM_BUFFER, NanBox::handle(buf.to_raw()));
         self.realm
@@ -766,32 +776,94 @@ impl Interp {
             WASM_MEM_MAX,
             maximum.map_or(NanBox::undefined(), |m| NanBox::number(m as f64)),
         );
-        let getter = self.realm.new_bound_native(N_WASM_MEM_BUFFER_GET, mem);
-        self.realm.define_accessor(
-            mem,
-            "buffer",
-            NanBox::handle(getter.to_raw()),
-            NanBox::undefined(),
-        );
-        let grow = self.realm.new_bound_native(N_WASM_MEM_GROW, mem);
-        self.realm
-            .set_property(mem, "grow", NanBox::handle(grow.to_raw()));
         mem
     }
 
-    /// `new WebAssembly.Memory(...)`'s object: a fresh store memory whose bytes
-    /// `buf` (of `pages` pages) owns while wasm is idle.
-    pub(crate) fn wasm_new_memory(
-        &mut self,
-        buf: Handle,
-        pages: usize,
-        maximum: Option<usize>,
-    ) -> Handle {
-        let mo = self.make_wasm_memory_object(buf, pages, maximum);
-        let max = maximum.map(|m| m.min(u32::MAX as usize) as u32);
-        let addr = self.wasm.store.alloc_memory_from(Vec::new(), max);
+    /// `new WebAssembly.Memory({ initial, maximum? })`: a fresh store memory
+    /// whose bytes its `ArrayBuffer` owns while wasm is idle. The descriptor's
+    /// members are WebIDL `[EnforceRange] unsigned long`s (`TypeError`), and
+    /// sizes beyond 65,536 pages, the configured cap or `maximum` are a
+    /// `RangeError`.
+    fn wasm_construct_memory(&mut self, desc: NanBox) -> Result<NanBox, ExecError> {
+        let dh = match desc.as_handle().map(Handle::from_raw) {
+            Some(h) if self.is_object_value(desc) => Some(h),
+            _ if desc.is_undefined() || desc.is_null() => None,
+            _ => {
+                return Err(self.wasm_type_error("WebAssembly.Memory: descriptor must be an object"));
+            }
+        };
+        let member = |me: &mut Self, name: &str| -> Result<Option<u32>, ExecError> {
+            let Some(h) = dh else { return Ok(None) };
+            let v = me.read_member(h, name)?;
+            if v.is_undefined() {
+                return Ok(None);
+            }
+            Ok(Some(me.wasm_index_arg(v, name)?))
+        };
+        let initial = member(self, "initial")?
+            .ok_or_else(|| self.wasm_type_error("WebAssembly.Memory: missing initial size"))?;
+        let maximum = member(self, "maximum")?;
+        const MAX_PAGES: u32 = 65536;
+        if initial > MAX_PAGES || maximum.is_some_and(|m| m > MAX_PAGES) {
+            return Err(self.wasm_range_error("WebAssembly.Memory: size exceeds 65536 pages"));
+        }
+        if maximum.is_some_and(|m| m < initial) {
+            return Err(self.wasm_range_error("WebAssembly.Memory: initial exceeds maximum"));
+        }
+        if initial > self.realm.limits.wasm.max_mem_pages {
+            return Err(self.wasm_range_error("WebAssembly.Memory: size exceeds the memory limit"));
+        }
+        let mut bytes = Vec::new();
+        let len = initial as usize * WASM_PAGE;
+        if bytes.try_reserve_exact(len).is_err() {
+            return Err(self.wasm_range_error("WebAssembly.Memory: out of memory"));
+        }
+        bytes.resize(len, 0);
+        let buf = self.wasm_array_buffer_owning(bytes);
+        let mo = self.make_wasm_memory_object(buf, initial as usize, maximum.map(|m| m as usize));
+        let addr = self.wasm.store.alloc_memory_from(Vec::new(), maximum);
         self.wasm_register_memory(mo, addr);
-        mo
+        Ok(NanBox::handle(mo.to_raw()))
+    }
+
+    /// `Memory.prototype.grow(delta)` → the old page count. The current
+    /// `ArrayBuffer` is detached (its views go to length 0) and a fresh one
+    /// over the grown bytes becomes `Memory.buffer` — even for a zero delta,
+    /// as the JS API requires; the bytes move without a copy.
+    fn wasm_mem_grow(&mut self, mo: Handle, delta: NanBox) -> Result<NanBox, ExecError> {
+        let delta = self.wasm_index_arg(delta, "delta")?;
+        let old_pages = self
+            .realm
+            .get_property(mo, WASM_MEM_PAGES)
+            .and_then(|v| v.as_number())
+            .unwrap_or(0.0) as u64;
+        let max = self
+            .realm
+            .get_property(mo, WASM_MEM_MAX)
+            .and_then(|v| v.as_number())
+            .map_or(65536, |m| (m as u64).min(65536));
+        let new_pages = old_pages + u64::from(delta);
+        if new_pages > max || new_pages > u64::from(self.realm.limits.wasm.max_mem_pages) {
+            return Err(self.wasm_range_error("WebAssembly.Memory.grow: exceeds the maximum"));
+        }
+        let mut bytes = Vec::new();
+        let bytes_h = self.wasm_mem_store(mo);
+        if let Some(bh) = bytes_h {
+            self.realm.swap_owned_bytes(bh, &mut bytes);
+        }
+        let new_len = new_pages as usize * WASM_PAGE;
+        if bytes
+            .try_reserve_exact(new_len.saturating_sub(bytes.len()))
+            .is_err()
+        {
+            if let Some(bh) = bytes_h {
+                self.realm.swap_owned_bytes(bh, &mut bytes);
+            }
+            return Err(self.wasm_range_error("WebAssembly.Memory.grow: out of memory"));
+        }
+        bytes.resize(new_len, 0);
+        self.wasm_mem_replace_buffer(mo, bytes);
+        Ok(NanBox::number(old_pages as f64))
     }
 
     fn wasm_register_memory(&mut self, mo: Handle, addr: u32) {
@@ -830,23 +902,10 @@ impl Interp {
         if let Some(g) = self.wasm.global_objs.get(&addr) {
             return *g;
         }
-        let g = self.realm.new_object();
+        let proto = self.wasm_interface_proto("Global");
+        let g = self.realm.new_object_with_proto(proto);
         self.realm
             .set_hidden_property(g, WASM_GLOBAL_ADDR, NanBox::number(f64::from(addr)));
-        let getter = self.realm.new_bound_native(N_WASM_GLOBAL_GET, g);
-        let setter = self.realm.new_bound_native(N_WASM_GLOBAL_SET, g);
-        self.realm.define_accessor(
-            g,
-            "value",
-            NanBox::handle(getter.to_raw()),
-            NanBox::handle(setter.to_raw()),
-        );
-        self.realm.mark_hidden(g, "value"); // a prototype accessor in spec: non-enumerable
-        // `valueOf()` returns the value (so a Global coerces numerically).
-        let value_of = self.realm.new_bound_native(N_WASM_GLOBAL_GET, g);
-        self.realm
-            .set_property(g, "valueOf", NanBox::handle(value_of.to_raw()));
-        self.realm.mark_hidden(g, "valueOf");
         self.wasm.global_objs.insert(addr, g);
         g
     }
@@ -935,42 +994,28 @@ impl Interp {
         if let Some(t) = self.wasm.table_objs.get(&addr) {
             return *t;
         }
-        let table = self.realm.new_object();
+        let proto = self.wasm_interface_proto("Table");
+        let table = self.realm.new_object_with_proto(proto);
         self.realm
             .set_hidden_property(table, WASM_TABLE_ADDR, NanBox::number(f64::from(addr)));
-        let len_get = self.realm.new_bound_native(N_WASM_TABLE_LEN, table);
-        self.realm.define_accessor(
-            table,
-            "length",
-            NanBox::handle(len_get.to_raw()),
-            NanBox::undefined(),
-        );
-        for (name, nid) in [
-            ("get", N_WASM_TABLE_GET),
-            ("set", N_WASM_TABLE_SET),
-            ("grow", N_WASM_TABLE_GROW),
-        ] {
-            let f = self.realm.new_bound_native(nid, table);
-            self.realm
-                .set_property(table, name, NanBox::handle(f.to_raw()));
-        }
         self.wasm.table_objs.insert(addr, table);
         table
     }
 
-    /// `ToIndex`-style conversion of a table index / delta argument.
+    /// WebIDL `[EnforceRange] unsigned long`: `ToNumber`, then a `TypeError`
+    /// for NaN, an infinity or anything outside `0..2^32` after truncation.
     fn wasm_index_arg(&mut self, v: NanBox, what: &str) -> Result<u32, ExecError> {
         let n = self.coerce_to_number(v)?;
         let n = self.realm.to_number(n);
-        let n = if n.is_nan() || (n > -1.0 && n < 0.0) {
-            0.0
+        let t = if n.is_finite() {
+            crate::common::FloatExt::trunc(n)
         } else {
             n
         };
-        if !(0.0..=f64::from(u32::MAX)).contains(&n) {
-            return Err(self.wasm_type_error(&alloc::format!("WebAssembly.Table: invalid {what}")));
+        if !(0.0..=f64::from(u32::MAX)).contains(&t) {
+            return Err(self.wasm_type_error(&alloc::format!("WebAssembly: invalid {what}")));
         }
-        Ok(n as u32)
+        Ok(t as u32)
     }
 
     /// `Table.prototype.length` / `get` / `set` / `grow`, bound to `table`.
@@ -1113,27 +1158,6 @@ impl Interp {
             .unwrap_or(NanBox::undefined()))
     }
 
-    /// Decodes/validates `bytes_arr` and builds a `WebAssembly.Module` object that
-    /// retains the source bytes (for later instantiation), or throws.
-    pub(crate) fn make_wasm_module(&mut self, bytes_arr: NanBox) -> Result<NanBox, ExecError> {
-        let bytes = self
-            .wasm_bytes(bytes_arr)
-            .ok_or_else(|| self.wasm_type_error("invalid module source"))?;
-        crate::wasm_rt::Module::decode_with_limits(&bytes, &self.realm.limits.wasm)
-            .map_err(|e| self.wasm_compile_error(e.0))?;
-        Ok(NanBox::handle(self.wasm_module_object(bytes_arr).to_raw()))
-    }
-
-    /// A `WebAssembly.Module` object over already-validated source bytes.
-    pub(crate) fn wasm_module_object(&mut self, bytes_arr: NanBox) -> Handle {
-        let module = self.realm.new_object();
-        self.realm.set_property(module, WASM_BYTES, bytes_arr);
-        self.realm.mark_hidden(module, WASM_BYTES);
-        self.realm
-            .set_hidden_property(module, WASM_IS_MODULE, NanBox::boolean(true));
-        module
-    }
-
     /// Resolves one import of `module` against the import object into a store
     /// entity (the JS API's "read the imports").
     fn wasm_resolve_import(
@@ -1213,34 +1237,85 @@ impl Interp {
             }
         })
     }
+    /// Decodes and validates `source` (a `BufferSource`) into a module, or
+    /// throws (`TypeError` for a non-buffer, `CompileError` for bad bytes).
+    fn wasm_compile(&mut self, source: NanBox) -> Result<Rc<Module>, ExecError> {
+        let bytes = self
+            .wasm_bytes(source)
+            .ok_or_else(|| self.wasm_type_error("WebAssembly: argument must be a BufferSource"))?;
+        let m = Module::decode_with_limits(&bytes, &self.realm.limits.wasm)
+            .map_err(|e| self.wasm_compile_error(e.0))?;
+        Ok(Rc::new(m))
+    }
 
-    /// Builds an instance object (`{ exports: {…} }`) from module `bytes_arr`
-    /// and an optional import object: resolves every import into the shared
-    /// store (Exported Functions, `WebAssembly.Global`/`Memory`/`Table` objects
-    /// link by address), instantiates the module once (segments, start
-    /// function) and wraps its exports as live objects. Shared by
-    /// `WebAssembly.instantiate` and `new WebAssembly.Instance`.
+    /// Decodes/validates `source` and builds a `WebAssembly.Module` object
+    /// holding the result, or throws.
+    pub(crate) fn make_wasm_module(&mut self, source: NanBox) -> Result<NanBox, ExecError> {
+        let m = self.wasm_compile(source)?;
+        let proto = self.wasm_interface_proto("Module");
+        Ok(NanBox::handle(self.wasm_module_object(m, proto).to_raw()))
+    }
+
+    /// A `WebAssembly.Module` object over a decoded, validated module. The
+    /// module is kept with the object (its `[[Module]]`), so instantiating it
+    /// never decodes or validates again.
+    fn wasm_module_object(&mut self, m: Rc<Module>, proto: Option<Handle>) -> Handle {
+        let obj = self.realm.new_object_with_proto(proto);
+        self.realm.set_native_state(obj, alloc::boxed::Box::new(m));
+        obj
+    }
+
+    /// The decoded module behind `v` if it is a `WebAssembly.Module`.
+    fn wasm_module_of(&self, v: NanBox) -> Option<Rc<Module>> {
+        let h = Handle::from_raw(v.as_handle()?);
+        self.realm.native_state::<Rc<Module>>(h).cloned()
+    }
+
+    /// Instantiates `module` against `imports_obj` and wraps the result in a
+    /// `WebAssembly.Instance` (see [`build_wasm_instance`](Self::build_wasm_instance)).
+    fn wasm_instance_object(
+        &mut self,
+        module: Rc<Module>,
+        imports_obj: NanBox,
+        proto: Option<Handle>,
+    ) -> Result<Handle, ExecError> {
+        let exports = self.build_wasm_instance(module, imports_obj)?;
+        let instance = self.realm.new_object_with_proto(proto);
+        self.realm.set_hidden_property(
+            instance,
+            WASM_INSTANCE_EXPORTS,
+            NanBox::handle(exports.to_raw()),
+        );
+        Ok(instance)
+    }
+
+    /// Instantiates `module`: resolves every import of the import object into
+    /// the shared store (Exported Functions, `WebAssembly.Global`/`Memory`/
+    /// `Table` objects link by address), instantiates the module once
+    /// (segments, start function) and returns its exports object — a frozen,
+    /// null-prototype object of live wrappers, in export order. Shared by
+    /// `WebAssembly.instantiate`, the streaming entry points and
+    /// `new WebAssembly.Instance`.
     pub(crate) fn build_wasm_instance(
         &mut self,
-        bytes_arr: NanBox,
+        module: Rc<Module>,
         imports_obj: NanBox,
-    ) -> Result<NanBox, ExecError> {
-        self.wasm_marshal(|me| me.build_wasm_instance_inner(bytes_arr, imports_obj))
+    ) -> Result<Handle, ExecError> {
+        self.wasm_marshal(|me| me.build_wasm_instance_inner(module, imports_obj))
     }
 
     fn build_wasm_instance_inner(
         &mut self,
-        bytes_arr: NanBox,
+        module: Rc<Module>,
         imports_obj: NanBox,
-    ) -> Result<NanBox, ExecError> {
-        let bytes = self
-            .wasm_bytes(bytes_arr)
-            .ok_or_else(|| self.wasm_type_error("invalid module source"))?;
-        let module = Module::decode_with_limits(&bytes, &self.realm.limits.wasm)
-            .map_err(|e| self.wasm_compile_error(e.0))?;
-        let module = Rc::new(module);
-        if !module.imports().is_empty() && imports_obj.as_handle().is_none() {
-            return Err(self.wasm_type_error("an import object is required"));
+    ) -> Result<Handle, ExecError> {
+        // An import object must be an object when given, and is required
+        // when the module has imports.
+        if !imports_obj.is_undefined() && !self.is_object_value(imports_obj) {
+            return Err(self.wasm_type_error("WebAssembly: the import object must be an object"));
+        }
+        if !module.imports().is_empty() && imports_obj.is_undefined() {
+            return Err(self.wasm_type_error("WebAssembly: an import object is required"));
         }
         self.wasm_sync_limits();
         let mut externs = Vec::with_capacity(module.imports().len());
@@ -1257,8 +1332,7 @@ impl Interp {
                 return Err(self.wasm_runtime_error(e.0));
             }
         };
-
-        let exports = self.realm.new_object();
+        let exports = self.realm.new_object_with_proto(None);
         for ex in module.exports() {
             let Some(ext) = self.wasm.store.export(inst, &ex.name) else {
                 continue;
@@ -1272,14 +1346,309 @@ impl Interp {
             self.realm
                 .set_property(exports, &ex.name, NanBox::handle(h.to_raw()));
         }
-        let instance = self.realm.new_object();
-        self.realm
-            .set_property(instance, "exports", NanBox::handle(exports.to_raw()));
-        // A (non-enumerable) marker so `instance instanceof WebAssembly.Instance`
-        // matches, like the other `WebAssembly.*` boundary objects.
-        self.realm
-            .set_hidden_property(instance, WASM_INSTANCE_ID, NanBox::number(f64::from(inst)));
-        Ok(NanBox::handle(instance.to_raw()))
+        self.realm.freeze_object(exports);
+        Ok(exports)
+    }
+
+    /// `WebAssembly.instantiate(source, importObject)`: a promise of
+    /// `{ module, instance }` for bytes, or of the `Instance` alone for a
+    /// `Module` (rejected, never thrown, on any failure).
+    pub(crate) fn wasm_instantiate_promise(
+        &mut self,
+        source: NanBox,
+        imports: NanBox,
+    ) -> Result<NanBox, ExecError> {
+        let p = self.fresh_promise();
+        let r = (|| -> Result<NanBox, ExecError> {
+            let inst_proto = self.wasm_interface_proto("Instance");
+            if let Some(m) = self.wasm_module_of(source) {
+                let i = self.wasm_instance_object(m, imports, inst_proto)?;
+                return Ok(NanBox::handle(i.to_raw()));
+            }
+            let m = self.wasm_compile(source)?;
+            let mod_proto = self.wasm_interface_proto("Module");
+            let module = self.wasm_module_object(m.clone(), mod_proto);
+            let instance = self.wasm_instance_object(m, imports, inst_proto)?;
+            let result = self.realm.new_object();
+            self.realm
+                .set_property(result, "module", NanBox::handle(module.to_raw()));
+            self.realm
+                .set_property(result, "instance", NanBox::handle(instance.to_raw()));
+            Ok(NanBox::handle(result.to_raw()))
+        })();
+        match r {
+            Ok(v) => self.settle(p, v, true),
+            Err(ExecError::Throw(err)) => self.settle(p, err, false),
+            Err(other) => return Err(other),
+        }
+        Ok(NanBox::handle(p.to_raw()))
+    }
+
+    // ----- the interface objects --------------------------------------------
+
+    /// `WebAssembly.<name>.prototype` (the running realm's).
+    fn wasm_interface_proto(&self, name: &str) -> Option<Handle> {
+        let ns = Handle::from_raw(self.intrinsic_global("WebAssembly")?.as_handle()?);
+        let ctor = Handle::from_raw(self.realm.get_property(ns, name)?.as_handle()?);
+        let proto = self.realm.get_property(ctor, "prototype")?.as_handle()?;
+        Some(Handle::from_raw(proto))
+    }
+
+    /// Installs the `WebAssembly` namespace's interface objects (called once
+    /// the namespace and `Object.prototype` exist): each constructor's
+    /// `prototype` with its `constructor` link, `Symbol.toStringTag`
+    /// (`"WebAssembly.Memory"`, …), WebIDL attributes as accessors and
+    /// operations as methods (enumerable, as WebIDL makes them), plus the
+    /// `Module` statics and the namespace's own tag.
+    pub(crate) fn wasm_install_js_api(&mut self, obj_proto: Handle) {
+        let Some(ns) = self
+            .current
+            .get("WebAssembly")
+            .and_then(|v| v.as_handle())
+            .map(Handle::from_raw)
+        else {
+            return;
+        };
+        self.realm.set_object_proto(ns, Some(obj_proto));
+        self.install_to_string_tag(ns, "WebAssembly");
+        // Namespace operations are enumerable (the interface objects are not).
+        for op in [
+            "validate",
+            "compile",
+            "instantiate",
+            "compileStreaming",
+            "instantiateStreaming",
+        ] {
+            if let Some(f) = self.realm.get_property(ns, op) {
+                self.realm.delete_property(ns, op);
+                self.realm.set_property(ns, op, f);
+            }
+        }
+        // (name, [(accessor, getter id, setter id)], [(method, id, length)])
+        type Accessor = (&'static str, u16, Option<u16>);
+        type Method = (&'static str, u16, u32);
+        let ifaces: [(&str, &[Accessor], &[Method]); 5] = [
+            ("Module", &[], &[]),
+            (
+                "Instance",
+                &[("exports", N_WASM_INSTANCE_EXPORTS, None)],
+                &[],
+            ),
+            (
+                "Memory",
+                &[("buffer", N_WASM_MEM_BUFFER_GET, None)],
+                &[("grow", N_WASM_MEM_GROW, 1)],
+            ),
+            (
+                "Table",
+                &[("length", N_WASM_TABLE_LEN, None)],
+                &[
+                    ("get", N_WASM_TABLE_GET, 1),
+                    ("set", N_WASM_TABLE_SET, 1),
+                    ("grow", N_WASM_TABLE_GROW, 1),
+                ],
+            ),
+            (
+                "Global",
+                &[("value", N_WASM_GLOBAL_GET, Some(N_WASM_GLOBAL_SET))],
+                &[("valueOf", N_WASM_GLOBAL_GET, 0)],
+            ),
+        ];
+        for (name, accessors, methods) in ifaces {
+            let Some(ctor) = self
+                .realm
+                .get_property(ns, name)
+                .and_then(|v| v.as_handle())
+                .map(Handle::from_raw)
+            else {
+                continue;
+            };
+            let proto = self.realm.new_object_with_proto(Some(obj_proto));
+            self.realm
+                .set_hidden_property(proto, "constructor", NanBox::handle(ctor.to_raw()));
+            for &(attr, get_id, set_id) in accessors {
+                let getter = self.realm.new_bound_native(get_id, proto);
+                self.install_fn_name_length(getter, &alloc::format!("get {attr}"), 0);
+                let setter = set_id.map_or(NanBox::undefined(), |id| {
+                    let s = self.realm.new_bound_native(id, proto);
+                    self.install_fn_name_length(s, &alloc::format!("set {attr}"), 1);
+                    NanBox::handle(s.to_raw())
+                });
+                self.realm
+                    .define_accessor(proto, attr, NanBox::handle(getter.to_raw()), setter);
+            }
+            for &(m, id, len) in methods {
+                let f = self.realm.new_bound_native(id, proto);
+                self.install_fn_name_length(f, m, len);
+                self.realm
+                    .set_property(proto, m, NanBox::handle(f.to_raw()));
+            }
+            self.install_to_string_tag(proto, &alloc::format!("WebAssembly.{name}"));
+            self.realm
+                .set_property(ctor, "prototype", NanBox::handle(proto.to_raw()));
+            self.realm.mark_hidden(ctor, "prototype");
+            self.realm.set_readonly_property(ctor, "prototype");
+            self.realm.set_non_configurable_property(ctor, "prototype");
+            if name == "Module" {
+                for (s, id, len) in [
+                    ("exports", N_WASM_MODULE_EXPORTS, 1),
+                    ("imports", N_WASM_MODULE_IMPORTS, 1),
+                    ("customSections", N_WASM_MODULE_CUSTOM_SECTIONS, 2),
+                ] {
+                    let f = self.realm.new_native(id);
+                    self.install_fn_name_length(f, s, len);
+                    self.realm.set_property(ctor, s, NanBox::handle(f.to_raw()));
+                }
+            }
+        }
+    }
+
+    /// `new WebAssembly.{Module,Instance,Memory,Table,Global}(…)`: the
+    /// instance's prototype comes from `new_target` (so subclasses work),
+    /// read before the arguments are.
+    pub(crate) fn wasm_construct(
+        &mut self,
+        id: u16,
+        callee: NanBox,
+        new_target: NanBox,
+        args: &[NanBox],
+    ) -> Result<NanBox, ExecError> {
+        let name = match id {
+            N_WASM_MODULE => "Module",
+            N_WASM_INSTANCE => "Instance",
+            N_WASM_MEMORY => "Memory",
+            N_WASM_TABLE => "Table",
+            _ => "Global",
+        };
+        let default = self.wasm_interface_proto(name);
+        let proto = self.instance_proto_checked(new_target, callee, default)?;
+        let arg = |i: usize| args.get(i).copied().unwrap_or(NanBox::undefined());
+        let obj = match id {
+            N_WASM_MODULE => {
+                let m = self.wasm_compile(arg(0))?;
+                return Ok(NanBox::handle(self.wasm_module_object(m, proto).to_raw()));
+            }
+            N_WASM_INSTANCE => {
+                let m = self.wasm_module_of(arg(0)).ok_or_else(|| {
+                    self.wasm_type_error(
+                        "WebAssembly.Instance: argument must be a WebAssembly.Module",
+                    )
+                })?;
+                return Ok(NanBox::handle(
+                    self.wasm_instance_object(m, arg(1), proto)?.to_raw(),
+                ));
+            }
+            N_WASM_MEMORY => self.wasm_construct_memory(arg(0))?,
+            N_WASM_TABLE => self.wasm_construct_table(args)?,
+            _ => self.wasm_construct_global(args)?,
+        };
+        // A fresh wrapper (a new store entity): give it `new_target`'s prototype.
+        if let Some(h) = obj.as_handle().map(Handle::from_raw)
+            && proto != default
+        {
+            self.realm.set_object_proto(h, proto);
+        }
+        Ok(obj)
+    }
+
+    /// The accessors and methods of `WebAssembly.{Instance,Memory,Table,
+    /// Global}.prototype`, on their `this` (a `TypeError` for any other
+    /// receiver).
+    pub(crate) fn wasm_proto_call(
+        &mut self,
+        id: u16,
+        this: NanBox,
+        args: &[NanBox],
+    ) -> Result<NanBox, ExecError> {
+        let (slot, what) = match id {
+            N_WASM_GLOBAL_GET | N_WASM_GLOBAL_SET => (WASM_GLOBAL_ADDR, "Global"),
+            N_WASM_MEM_BUFFER_GET | N_WASM_MEM_GROW => (WASM_MEM_ADDR, "Memory"),
+            N_WASM_INSTANCE_EXPORTS => (WASM_INSTANCE_EXPORTS, "Instance"),
+            _ => (WASM_TABLE_ADDR, "Table"),
+        };
+        let Some(h) = this
+            .as_handle()
+            .map(Handle::from_raw)
+            .filter(|h| self.realm.get_property(*h, slot).is_some())
+        else {
+            return Err(
+                self.wasm_type_error(&alloc::format!("receiver is not a WebAssembly.{what}"))
+            );
+        };
+        let arg0 = args.first().copied().unwrap_or(NanBox::undefined());
+        match id {
+            N_WASM_GLOBAL_GET => self.wasm_global_get(h),
+            N_WASM_GLOBAL_SET => {
+                if args.is_empty() {
+                    return Err(
+                        self.wasm_type_error("WebAssembly.Global: value setter needs an argument")
+                    );
+                }
+                self.wasm_global_set(h, arg0)
+            }
+            N_WASM_MEM_BUFFER_GET => Ok(self
+                .realm
+                .get_property(h, WASM_MEM_BUFFER)
+                .unwrap_or(NanBox::undefined())),
+            N_WASM_MEM_GROW => self.wasm_mem_grow(h, arg0),
+            N_WASM_INSTANCE_EXPORTS => Ok(self
+                .realm
+                .get_property(h, WASM_INSTANCE_EXPORTS)
+                .unwrap_or(NanBox::undefined())),
+            _ => self.wasm_table_native(id, h, args),
+        }
+    }
+
+    /// `WebAssembly.Module.exports(m)` / `imports(m)` /
+    /// `customSections(m, name)`.
+    pub(crate) fn wasm_module_static(
+        &mut self,
+        id: u16,
+        m: NanBox,
+        name: NanBox,
+    ) -> Result<NanBox, ExecError> {
+        let module = self.wasm_module_of(m).ok_or_else(|| {
+            self.wasm_type_error("WebAssembly.Module: argument must be a WebAssembly.Module")
+        })?;
+        let kind = |k: u8| match k {
+            0 => "function",
+            1 => "table",
+            2 => "memory",
+            _ => "global",
+        };
+        let mut out = Vec::new();
+        match id {
+            N_WASM_MODULE_EXPORTS => {
+                for (n, k) in module.export_descriptors() {
+                    let obj = self.realm.new_object();
+                    let nv = self.new_str(n);
+                    self.realm.set_property(obj, "name", nv);
+                    let kv = self.new_str(kind(k));
+                    self.realm.set_property(obj, "kind", kv);
+                    out.push(NanBox::handle(obj.to_raw()));
+                }
+            }
+            N_WASM_MODULE_IMPORTS => {
+                for (mo, n, k) in module.import_descriptors() {
+                    let obj = self.realm.new_object();
+                    let mv = self.new_str(mo);
+                    self.realm.set_property(obj, "module", mv);
+                    let nv = self.new_str(n);
+                    self.realm.set_property(obj, "name", nv);
+                    let kv = self.new_str(kind(k));
+                    self.realm.set_property(obj, "kind", kv);
+                    out.push(NanBox::handle(obj.to_raw()));
+                }
+            }
+            _ => {
+                let name = self.coerce_to_string(name)?;
+                for bytes in module.custom_sections(&name) {
+                    let ab = self.array_buffer_from_bytes(bytes);
+                    out.push(NanBox::handle(ab.to_raw()));
+                }
+            }
+        }
+        Ok(NanBox::handle(self.realm.new_array(out).to_raw()))
     }
 
     // ----- streaming --------------------------------------------------------
@@ -1392,11 +1761,16 @@ impl Interp {
             .realm
             .get_property(data, WASM_STREAM_IMPORTS)
             .unwrap_or(NanBox::undefined());
-        let module = self.make_wasm_module(v)?;
-        let instance = self.build_wasm_instance(v, imports)?;
+        let m = self.wasm_compile(v)?;
+        let mod_proto = self.wasm_interface_proto("Module");
+        let module = self.wasm_module_object(m.clone(), mod_proto);
+        let inst_proto = self.wasm_interface_proto("Instance");
+        let instance = self.wasm_instance_object(m, imports, inst_proto)?;
         let result = self.realm.new_object();
-        self.realm.set_property(result, "module", module);
-        self.realm.set_property(result, "instance", instance);
+        self.realm
+            .set_property(result, "module", NanBox::handle(module.to_raw()));
+        self.realm
+            .set_property(result, "instance", NanBox::handle(instance.to_raw()));
         Ok(NanBox::handle(result.to_raw()))
     }
 

@@ -1358,85 +1358,29 @@ impl Interp {
                 }
                 return Ok(NanBox::undefined());
             }
-            // A WASM export wrapper: decode the carried module, instantiate, and
-            // invoke the named export through the JS-value boundary.
+            // An Exported Function: invoke its store function through the
+            // JS-value boundary.
             if id == N_WASM_CALL {
                 return self.call_wasm_export(target, args);
             }
             if id == N_WASM_STREAM_RESPONSE || id == N_WASM_STREAM_BYTES {
                 return self.wasm_stream_step(id, target, args);
             }
-            // `WebAssembly.Global` `.value` getter / setter (bound to the global).
-            if id == N_WASM_GLOBAL_GET {
-                return self.wasm_global_get(target);
-            }
-            if id == N_WASM_GLOBAL_SET {
-                let v = args.first().copied().unwrap_or(NanBox::undefined());
-                return self.wasm_global_set(target, v);
-            }
-            // `WebAssembly.Memory.prototype.buffer` getter.
-            if id == N_WASM_MEM_BUFFER_GET {
-                return Ok(self
-                    .realm
-                    .get_property(target, WASM_MEM_BUFFER)
-                    .unwrap_or(NanBox::undefined()));
-            }
-            // `WebAssembly.Memory.prototype.grow(delta)` → old page count. Per the
-            // JS API the current `ArrayBuffer` is detached (its views go to length
-            // 0) and a fresh one over the grown bytes becomes `Memory.buffer`; the
-            // bytes move without a copy, so wasm keeps sharing them.
-            if id == N_WASM_MEM_GROW {
-                let delta = args.first().map_or(0.0, |v| self.realm.to_number(*v));
-                let old_pages = self
-                    .realm
-                    .get_property(target, WASM_MEM_PAGES)
-                    .and_then(|v| v.as_number())
-                    .unwrap_or(0.0) as usize;
-                let max = self
-                    .realm
-                    .get_property(target, WASM_MEM_MAX)
-                    .and_then(|v| v.as_number())
-                    .map_or(65536.0, |m| m.min(65536.0));
-                if !(0.0..=4_294_967_295.0).contains(&delta) || delta.is_nan() {
-                    let m = self.new_str("WebAssembly.Memory.grow: invalid delta");
-                    return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
-                }
-                let new_pages = old_pages + delta as usize;
-                if new_pages as f64 > max
-                    || new_pages > self.realm.limits.wasm.max_mem_pages as usize
-                {
-                    let m = self.new_str("memory.grow exceeds the declared maximum");
-                    return Err(ExecError::Throw(self.make_error(N_ERROR_BASE + 2, Some(m))));
-                }
-                let mut bytes = alloc::vec::Vec::new();
-                let bytes_h = self
-                    .realm
-                    .get_property(target, WASM_MEM_BUFFER)
-                    .and_then(|v| v.as_handle())
-                    .map(Handle::from_raw)
-                    .and_then(|ob| self.array_buffer_bytes(ob));
-                if let Some(bh) = bytes_h {
-                    self.realm.swap_owned_bytes(bh, &mut bytes);
-                }
-                let extra = (new_pages * WASM_PAGE).saturating_sub(bytes.len());
-                if bytes.try_reserve_exact(extra).is_err() {
-                    if let Some(bh) = bytes_h {
-                        self.realm.swap_owned_bytes(bh, &mut bytes);
-                    }
-                    let m = self.new_str("WebAssembly.Memory.grow: out of memory");
-                    return Err(ExecError::Throw(self.make_error(N_ERROR_BASE + 2, Some(m))));
-                }
-                bytes.resize(new_pages * WASM_PAGE, 0);
-                self.wasm_mem_replace_buffer(target, bytes);
-                return Ok(NanBox::number(old_pages as f64));
-            }
-            // `WebAssembly.Table` `.length` getter and `get`/`set`/`grow` methods
-            // (bound to the table `target`), over its store table.
+            // The `WebAssembly.{Instance,Memory,Table,Global}.prototype`
+            // accessors and methods, on their `this`.
             if matches!(
                 id,
-                N_WASM_TABLE_LEN | N_WASM_TABLE_GET | N_WASM_TABLE_SET | N_WASM_TABLE_GROW
+                N_WASM_GLOBAL_GET
+                    | N_WASM_GLOBAL_SET
+                    | N_WASM_MEM_BUFFER_GET
+                    | N_WASM_MEM_GROW
+                    | N_WASM_TABLE_LEN
+                    | N_WASM_TABLE_GET
+                    | N_WASM_TABLE_SET
+                    | N_WASM_TABLE_GROW
+                    | N_WASM_INSTANCE_EXPORTS
             ) {
-                return self.wasm_table_native(id, target, args);
+                return self.wasm_proto_call(id, this_val, args);
             }
             let arg0 = args.first().copied().unwrap_or(NanBox::undefined());
             match id {
@@ -2380,36 +2324,12 @@ impl Interp {
             let m = self.new_str("Abstract class TypedArray not directly constructable");
             return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
         }
-        // `new WebAssembly.Module(bytes)` — decode/validate, keep the bytes so a
-        // later `new WebAssembly.Instance(module)` can instantiate it.
-        if id == N_WASM_MODULE {
-            return self.make_wasm_module(args.first().copied().unwrap_or(NanBox::undefined()));
-        }
-        // `new WebAssembly.Instance(module, importObject?)` → `{ exports: {…} }`.
-        if id == N_WASM_INSTANCE {
-            let module = args
-                .first()
-                .copied()
-                .and_then(|m| m.as_handle())
-                .map(Handle::from_raw)
-                .filter(|m| self.realm.get_property(*m, WASM_IS_MODULE).is_some())
-                .ok_or_else(|| {
-                    self.wasm_type_error(
-                        "WebAssembly.Instance argument must be a WebAssembly.Module",
-                    )
-                })?;
-            let bytes_arr = self
-                .realm
-                .get_property(module, WASM_BYTES)
-                .unwrap_or(NanBox::undefined());
-            let imports = args.get(1).copied().unwrap_or(NanBox::undefined());
-            let instance = self.build_wasm_instance(bytes_arr, imports)?;
-            return Ok(instance);
-        }
-        // `new WebAssembly.Global({ value: "i32"|…, mutable }, init)` — a live
-        // store global exposing a `.value` accessor (settable only if mutable).
-        if id == N_WASM_GLOBAL {
-            return self.wasm_construct_global(args);
+        // `new WebAssembly.{Module,Instance,Memory,Table,Global}(…)`.
+        if matches!(
+            id,
+            N_WASM_MODULE | N_WASM_INSTANCE | N_WASM_MEMORY | N_WASM_TABLE | N_WASM_GLOBAL
+        ) {
+            return self.wasm_construct(id, callee, native_new_target, args);
         }
         // `new Proxy(target, handler)`.
         if id == N_PROXY {
@@ -3028,33 +2948,6 @@ impl Interp {
                 self.realm.set_object_proto(buf, Some(proto));
             }
             return Ok(NanBox::handle(buf.to_raw()));
-        }
-        // `new WebAssembly.Memory({ initial, maximum? })` — linear memory backed by
-        // an `ArrayBuffer` of `initial` 64 KiB pages, exposing `.buffer` + `grow()`.
-        if id == N_WASM_MEMORY {
-            let dh = args
-                .first()
-                .copied()
-                .and_then(|v| v.as_handle())
-                .map(Handle::from_raw);
-            let initial_raw = dh
-                .and_then(|h| self.realm.get_property(h, "initial"))
-                .map_or(0.0, |v| self.realm.to_number(v));
-            let maximum = dh
-                .and_then(|h| self.realm.get_property(h, "maximum"))
-                .map(|v| self.realm.to_number(v).max(0.0) as usize);
-            // Validate the *byte* size (initial pages × page size) before allocating.
-            let byte_len =
-                self.validate_alloc_len(initial_raw * WASM_PAGE as f64, "Invalid memory size")?;
-            let initial = (initial_raw.max(0.0)) as usize;
-            let buf = self.make_array_buffer(byte_len);
-            let mem = self.wasm_new_memory(buf, initial, maximum);
-            return Ok(NanBox::handle(mem.to_raw()));
-        }
-        // `new WebAssembly.Table({ element, initial, maximum? }, init?)` — a store
-        // table of `funcref`/`externref`, exposing `.length` + `get`/`set`/`grow`.
-        if id == N_WASM_TABLE {
-            return self.wasm_construct_table(args);
         }
         // `new DataView(buffer, byteOffset?)` — a view onto an ArrayBuffer.
         if id == N_DATA_VIEW {

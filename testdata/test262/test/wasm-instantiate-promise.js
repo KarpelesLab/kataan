@@ -11,7 +11,9 @@ var inst = new WebAssembly.Instance(mod);
 assert.sameValue(inst instanceof WebAssembly.Instance, true, "instance instanceof Instance");
 assert.sameValue(inst instanceof WebAssembly.Module, false, "not a Module");
 assert.sameValue(inst.exports.add(3, 4), 7, "exported add");
-assert.sameValue(Object.keys(inst).join(","), "exports", "only exports is enumerable");
+// `exports` is an accessor of `Instance.prototype`, not an own property.
+assert.sameValue(Object.keys(inst).join(","), "", "no own enumerable properties");
+assert.sameValue(typeof Object.getOwnPropertyDescriptor(WebAssembly.Instance.prototype, "exports").get, "function", "exports getter");
 
 // instantiate(bytes) and instantiate(module) both return a Promise (a thenable).
 assert.sameValue(WebAssembly.instantiate(bytes) instanceof Promise, true, "instantiate(bytes) is a Promise");

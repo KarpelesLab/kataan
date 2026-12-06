@@ -558,3 +558,158 @@ fn streaming_rejections() {
         "TypeError,TypeError,TypeError,TypeError,RangeError,CompileError,ok"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The interface objects (prototypes, brands, exports object, statics)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn interfaces_have_real_prototypes_and_tags() {
+    let m = r#"(module
+        (memory (export "mem") 1) (table (export "tab") 1 funcref)
+        (global (export "g") i32 (i32.const 3)) (func (export "f")))"#;
+    let src = "const W = WebAssembly;
+         const mod = new W.Module(M0);
+         const inst = new W.Instance(mod, {});
+         const e = inst.exports;
+         const objs = { Module: mod, Instance: inst, Memory: e.mem, Table: e.tab, Global: e.g };
+         const r = [Object.prototype.toString.call(W), Object.keys(W).sort().join('/')];
+         for (const [n, o] of Object.entries(objs)) {
+           const C = W[n];
+           r.push([
+             Object.getPrototypeOf(o) === C.prototype,
+             o instanceof C,
+             C.prototype.constructor === C,
+             Object.prototype.toString.call(o),
+             Object.getOwnPropertyNames(o).length,
+             Object.getPrototypeOf(C.prototype) === Object.prototype,
+             C.length,
+           ].join(' '));
+         }
+         // Accessors and methods live on the prototypes and check their receiver.
+         const bufGet = Object.getOwnPropertyDescriptor(W.Memory.prototype, 'buffer').get;
+         r.push(bufGet.name, bufGet.call(e.mem) === e.mem.buffer);
+         try { bufGet.call({}); r.push('no'); } catch (x) { r.push(x instanceof TypeError); }
+         try { W.Table.prototype.get.call(e.mem, 0); r.push('no'); } catch (x) { r.push(x instanceof TypeError); }
+         r.push(W.Global.prototype.valueOf.call(e.g), W.Table.prototype.grow.length);
+         try { W.Memory({ initial: 1 }); r.push('no'); } catch (x) { r.push(x instanceof TypeError); }
+         r.join('|')";
+    assert_eq!(
+        run(&[m], src),
+        "[object WebAssembly]|compile/compileStreaming/instantiate/instantiateStreaming/validate|\
+         true true true [object WebAssembly.Module] 0 true 1|\
+         true true true [object WebAssembly.Instance] 0 true 1|\
+         true true true [object WebAssembly.Memory] 0 true 1|\
+         true true true [object WebAssembly.Table] 0 true 1|\
+         true true true [object WebAssembly.Global] 0 true 1|\
+         get buffer|true|true|true|3|1|true"
+    );
+}
+
+#[test]
+fn interfaces_can_be_subclassed() {
+    let m = r#"(module (func (export "f") (result i32) (i32.const 5)))"#;
+    let src = "const W = WebAssembly;
+         class Mem extends W.Memory { pages() { return this.buffer.byteLength >> 16; } }
+         class Tab extends W.Table { first() { return this.get(0); } }
+         class Glob extends W.Global { twice() { return this.value * 2; } }
+         class Mod extends W.Module { exportNames() { return W.Module.exports(this).map(d => d.name); } }
+         class Inst extends W.Instance { run() { return this.exports.f(); } }
+         const mem = new Mem({ initial: 2 });
+         const tab = new Tab({ element: 'anyfunc', initial: 1 });
+         const g = new Glob({ value: 'i32', mutable: true }, 21);
+         const mod = new Mod(M0);
+         const inst = new Inst(mod);
+         [mem.pages(), mem instanceof W.Memory, tab.first(), tab.length, g.twice(),
+          mod.exportNames().join(), inst.run(), inst instanceof W.Instance,
+          Object.getPrototypeOf(inst) === Inst.prototype].join(',')";
+    assert_eq!(run(&[m], src), "2,true,,1,42,f,5,true,true");
+}
+
+#[test]
+fn exports_object_is_frozen_with_a_null_prototype() {
+    let m = r#"(module
+        (func $a (export "a") (param i32 i64) (result i32) (local.get 0))
+        (func $b (export "b"))
+        (export "a2" (func $a))
+        (table (export "t") 2 funcref) (elem (i32.const 0) $a $b))"#;
+    let src = "const inst = new WebAssembly.Instance(new WebAssembly.Module(M0));
+         const e = inst.exports;
+         const r = [Object.getPrototypeOf(e) === null, Object.isFrozen(e), Object.keys(e).join('/'),
+                    inst.exports === e];
+         try { e.a = 1; } catch (x) {}
+         r.push(typeof e.a);
+         // Exported functions: name is the function index, length the arity;
+         // one object per function, whichever way it is reached.
+         r.push(e.a.name, e.a.length, e.b.name, e.b.length, e.a === e.a2,
+                e.t.get(0) === e.a, e.t.get(1) === e.b,
+                Object.getPrototypeOf(e.a) === Function.prototype);
+         try { new e.a(); r.push('constructed'); } catch (x) { r.push(x instanceof TypeError); }
+         r.join(',')";
+    assert_eq!(
+        run(&[m], src),
+        "true,true,a/b/a2/t,true,function,0,2,1,0,true,true,true,true,true"
+    );
+}
+
+#[test]
+fn module_statics_and_custom_sections() {
+    // Two custom sections "hi" ([1, 2, 3] and [4]) and one "other" are
+    // appended to the module's bytes.
+    let m = r#"(module
+        (import "m" "f" (func)) (import "m" "mem" (memory 1))
+        (func (export "g")) (global (export "x") i32 (i32.const 0)))"#;
+    let src = "const custom = (name, payload) => [0, 1 + name.length + payload.length, name.length,
+                    ...[...name].map(c => c.charCodeAt(0)), ...payload];
+         const bytes = new Uint8Array([...M0, ...custom('hi', [1, 2, 3]),
+                                       ...custom('other', [9]), ...custom('hi', [4])]);
+         const mod = new WebAssembly.Module(bytes);
+         const M = WebAssembly.Module;
+         const secs = M.customSections(mod, 'hi');
+         const r = [
+           JSON.stringify(M.exports(mod)), JSON.stringify(M.imports(mod)),
+           secs.length, secs.every(s => s instanceof ArrayBuffer),
+           [...new Uint8Array(secs[0])].join(''), [...new Uint8Array(secs[1])].join(''),
+           M.customSections(mod, 'none').length, M.customSections.length,
+         ];
+         try { M.exports({}); r.push('no'); } catch (x) { r.push(x instanceof TypeError); }
+         r.join(' ')";
+    assert_eq!(
+        run(&[m], src),
+        r#"[{"name":"g","kind":"function"},{"name":"x","kind":"global"}] [{"module":"m","name":"f","kind":"function"},{"module":"m","name":"mem","kind":"memory"}] 2 true 123 4 0 2 true"#
+    );
+}
+
+#[test]
+fn a_module_is_decoded_once() {
+    // The module keeps its decoded form: mutating the source bytes after
+    // compilation changes nothing for later instantiations.
+    let m = r#"(module (func (export "f") (result i32) (i32.const 7)))"#;
+    let src = "const bytes = new Uint8Array(M0);
+         const mod = new WebAssembly.Module(bytes);
+         bytes.fill(0);
+         const a = new WebAssembly.Instance(mod).exports.f();
+         [a, new WebAssembly.Instance(mod).exports.f()].join(',')";
+    assert_eq!(run(&[m], src), "7,7");
+}
+
+#[test]
+fn memory_descriptor_and_grow_follow_webidl() {
+    let src = "const W = WebAssembly;
+         const err = (f) => { try { f(); return 'ok'; } catch (x) { return x.constructor.name; } };
+         const mem = new W.Memory({ initial: 1, maximum: 3 });
+         const b0 = mem.buffer;
+         const r = [
+           err(() => new W.Memory({})), err(() => new W.Memory({ initial: NaN })),
+           err(() => new W.Memory({ initial: -1 })), err(() => new W.Memory({ initial: 2, maximum: 1 })),
+           err(() => new W.Memory({ initial: 65537 })), err(() => new W.Memory(1)),
+           err(() => new W.Memory({ initial: 1.9 })),
+           mem.grow(1), b0.byteLength, mem.buffer.byteLength, mem.grow(0), mem.buffer.byteLength,
+           err(() => mem.grow(2)), err(() => mem.grow(-1)),
+         ];
+         r.join(',')";
+    assert_eq!(
+        run(&[], src),
+        "TypeError,TypeError,TypeError,RangeError,RangeError,TypeError,ok,1,0,131072,2,131072,RangeError,TypeError"
+    );
+}
