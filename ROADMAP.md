@@ -1421,9 +1421,8 @@ through `kataan run` by `tests/host_cjs.rs`).
   directory, and may import `.json` without `with { type: "json" }`.
 - **Left**: synchronous `require(esm)`; `.wasm` imports; import maps;
   `NODE_PATH`/global folders; `require.extensions`/`Module._load` hooks;
-  runtime error stacks — the engine's `Error.prototype.stack` carries no
-  frames yet (engine-wide, not CommonJS-specific), so there are no runtime
-  positions to remap; only syntax errors carry a position today.
+  source-map remapping of runtime stacks (runtime frames carry the module
+  file's own positions since 2026-12-06: §4.6).
 
 ### 4.3 Web platform globals — **largely landed**
 
@@ -1853,6 +1852,34 @@ over `testdata/testrunner/`. Gaps: `only` runs everything (no `--test-only`);
 no TAP / JUnit reporters, coverage, watch mode, snapshot testing,
 `mock.timers` / `mock.module`, or parallel files; a test's uncaught
 asynchronous error (outside its promise) is not attributed to it.
+
+**Stack traces (2026-12-06).** `Error.prototype.stack` carries V8-format
+frames — `Name: message` then `    at f (file:line:col)`, `at new C`,
+`at Type.method`, `at Object.<anonymous>` for a CommonJS body, `at
+file:///…mjs:l:c` for module top level, eval / `Function` code at
+`<anonymous>:l:c` — with `Error.captureStackTrace(obj, fn)`,
+`Error.stackTraceLimit` (default 10) and `Error.prepareStackTrace` with
+`CallSite` objects. The compiler marks each run of ops with the position
+V8 reports for it (`src/nbvm/srcpos.rs`; KTBC v6 carries the tables);
+every VM activation keeps a frame record in the realm, and an error copies
+up to `stackTraceLimit` of them (function id, pc, receiver) — nothing is
+formatted until the first `stack` read, which renders and keeps the text
+(`src/nbvm/stack_trace.rs`, `src/nbexec/error_stack.rs`). Compiled code's
+frames are recovered from the ops it hands back (a registry of compiled
+bodies maps an op to its function, pc and inlined callees), so default
+tiering and `KATAAN_JIT=eager` give the interpreter's stacks. CommonJS
+positions are the module file's own (the wrapper's two lines subtracted);
+TS stripping keeps columns. Uncaught errors print the source line, a caret
+and the stack. Cost: `new Error()` in a hot loop ~1.3–1.45× and
+`try { throw new Error } catch {}` ~1.35× of before; `bench/run.sh`
+unchanged. Tests: `tests/stack_traces.rs` over `testdata/stack/` (user
+frames line-for-line against Node 22, interpreted / default / eager).
+Gaps: no `at async f` frames for awaiting callers (only the resumed
+function's own), no built-in frames (`at Array.map (<anonymous>)`), the
+`eval at …` origin of eval frames, a binary operator's own column
+(`1n + 1` reports the statement), V8's `Module` receiver name, a native
+call chain more than one compiled activation deep with no handed-back op
+between (its middle frames are not seen), and source maps.
 
 Still open: source-map-aware stack traces, a permission model, JSX.
 
