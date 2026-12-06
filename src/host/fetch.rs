@@ -110,7 +110,18 @@ fn transfer_flow(id: f64) -> Option<(rsurl::CancelToken, Flow)> {
 
 /// Install `fetch`, `Headers`, `Request`, `Response` (and, where absent,
 /// `Blob`, `File`, `FormData`, `ReadableStream`) into `interp`.
+///
+/// Installs the streams globals first ([`super::streams::install`]); use
+/// [`install_with_streams`] when they are already installed.
 pub fn install(interp: &mut Interp) {
+    let streams = super::streams::install(interp);
+    install_with_streams(interp, streams);
+}
+
+/// [`install`] over an already-installed streams module: `streams` is the
+/// internals object [`super::streams::install`] returned.
+pub fn install_with_streams(interp: &mut Interp, streams: NanBox) {
+    let streams = interp.with_ctx(|cx| cx.persist(streams));
     INFLIGHT.with(|m| *m.borrow_mut() = (0, HashMap::new()));
     let bridge = Bridge::install(interp);
     let prims = [
@@ -183,7 +194,14 @@ pub fn install(interp: &mut Interp) {
     let factory = run_prelude(interp, "fetch", include_str!("js/fetch.js"));
     let out = interp.with_ctx(|cx| {
         let u = cx.undefined();
-        cx.call(factory, u, &prims)
+        let streams = {
+            let v = cx.persistent(streams);
+            cx.release_persistent(streams);
+            v
+        };
+        let mut args = prims.to_vec();
+        args.push(streams);
+        cx.call(factory, u, &args)
     });
     out.expect("kataan fetch prelude must install");
 }

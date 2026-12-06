@@ -21,6 +21,7 @@ pub mod nodelib;
 pub(crate) mod pending;
 pub mod resolve;
 pub mod stdio;
+pub mod streams;
 #[cfg(feature = "crypto")]
 pub mod subtle;
 pub(crate) mod support;
@@ -36,6 +37,9 @@ pub fn install_all(interp: &mut Interp) {
     timers::install(interp);
     #[cfg(feature = "crypto")]
     subtle::install(interp);
+    let streams = streams::install(interp);
     #[cfg(feature = "fetch")]
-    fetch::install(interp);
+    fetch::install_with_streams(interp, streams);
+    #[cfg(not(feature = "fetch"))]
+    let _ = streams;
 }
