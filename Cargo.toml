@@ -38,7 +38,7 @@ required-features = ["cli"]
 # `crypto` is in the default set so `Math.random` is seeded from real OS entropy
 # (purecrypto's CSPRNG); the no_std core drops it and falls back to a best-effort
 # entropy mix (cycle counter + clock + ASLR), never a fixed seed.
-default = ["std", "regex", "intl", "intl-tz-names", "module", "host", "cli", "crypto", "jit", "pool-alloc"]
+default = ["std", "regex", "intl", "intl-tz-names", "module", "host", "cli", "crypto", "fetch", "jit", "pool-alloc"]
 std = ["alloc"]
 alloc = []
 
@@ -59,10 +59,9 @@ intl-tz-names = ["intl", "intl/tz-names"]
 module = []
 # Host runtime: event loop, timers, console, encoding, URL, streams, process.
 host = ["std"]
-# Reserved for `fetch` / Node http(s) (ROADMAP.md §4.4), which is not built
-# yet. Its transport will be the pure-Rust `rsurl` crate, added back (on its
-# `purecrypto-tls` backend) together with the code that uses it.
-fetch = ["host"]
+# WHATWG `fetch` (+ `Headers`/`Request`/`Response`, ROADMAP.md §4.4) over the
+# pure-Rust `rsurl` HTTP(S) client on its `purecrypto` TLS backend.
+fetch = ["host", "dep:rsurl"]
 # `crypto.getRandomValues` / `randomUUID` / WebCrypto `crypto.subtle` over the
 # pure-Rust `purecrypto` crate.
 crypto = ["host", "dep:purecrypto"]
@@ -85,6 +84,9 @@ cli = ["std", "regex", "module", "host"]
 # dependencies are sibling pure-Rust crates, each behind an opt-in feature.
 [dependencies]
 purecrypto = { version = "0.10.6", optional = true, default-features = false, features = ["rng", "hash", "cipher", "linux-getrandom"] }
+# Pure-Rust HTTP/1.1 + HTTP/2 client (TLS over purecrypto) behind `fetch`. The
+# default features add SSH / BitTorrent / IDN stacks `fetch` does not use.
+rsurl = { version = "0.1.22", optional = true, default-features = false, features = ["purecrypto-tls"] }
 # Pure-Rust, no_std Unicode/Intl primitives (a pure-Rust ICU analog). `full`
 # selects supplementary planes so JS strings (full Unicode) are covered.
 # 0.5 gates each formatter behind its own feature (the 0.4 `full` no longer

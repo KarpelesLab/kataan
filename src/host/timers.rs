@@ -259,6 +259,7 @@ mod imp {
         // Fresh store per install: persistent-handle indices are only valid for
         // the interpreter that minted them, so never carry them across installs.
         STORE.with(|s| *s.borrow_mut() = TimerStore::default());
+        crate::host::pending::reset();
 
         interp.register_global_fn("setTimeout", 1, |cx, _this, args| {
             schedule_timer(cx, args, false)
@@ -427,10 +428,44 @@ mod imp {
             // 1. nextTick jobs, then microtasks — to a joint fixpoint.
             drain_jobs(interp)?;
 
-            // 2. The earliest-due timer, if any remain.
+            // 2. Completions of off-thread host I/O (`fetch`) that are ready.
+            if crate::host::pending::poll(interp)? {
+                continue;
+            }
+
+            // 3. The earliest-due timer, if any remain.
             let Some(id) = STORE.with(|s| s.borrow().first()) else {
+                // No timers: sleep until pending I/O completes, or finish.
+                if crate::host::pending::wait(interp, None)? {
+                    continue;
+                }
                 break;
             };
+
+            // While I/O is in flight the virtual clock follows real time: wait
+            // for a completion at most until this timer is due, and charge the
+            // time actually slept to the clock (so an abort timeout races the
+            // transfer it guards instead of firing at once).
+            if crate::host::pending::has_pending() {
+                let (due, clock) = STORE.with(|s| {
+                    let s = s.borrow();
+                    (s.timers.get(&id).map_or(s.clock, |t| t.due), s.clock)
+                });
+                let wait_ms = (due - clock).max(0.0);
+                let started = std::time::Instant::now();
+                let ran = crate::host::pending::wait(
+                    interp,
+                    Some(std::time::Duration::from_micros((wait_ms * 1000.0) as u64)),
+                )?;
+                let slept = started.elapsed().as_secs_f64() * 1000.0;
+                STORE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.clock = (s.clock + slept).min(due.max(s.clock));
+                });
+                if ran {
+                    continue;
+                }
+            }
 
             // Advance the virtual clock and pull the callback out. An interval is
             // rescheduled *in place* before firing, so a `clearInterval(id)` from

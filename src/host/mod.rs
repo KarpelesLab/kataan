@@ -9,9 +9,12 @@ use crate::nbexec::Interp;
 #[cfg(feature = "module")]
 pub mod cjs;
 pub mod cjs_lexer;
+#[cfg(feature = "fetch")]
+pub mod fetch;
 #[cfg(feature = "module")]
 pub mod fs;
 pub mod node;
+pub(crate) mod pending;
 #[cfg(feature = "module")]
 pub mod nodelib;
 pub mod resolve;
@@ -29,4 +32,6 @@ pub fn install_all(interp: &mut Interp) {
     timers::install(interp);
     #[cfg(feature = "crypto")]
     subtle::install(interp);
+    #[cfg(feature = "fetch")]
+    fetch::install(interp);
 }
