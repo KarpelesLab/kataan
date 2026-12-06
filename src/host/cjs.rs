@@ -192,7 +192,8 @@ function addBuiltin(name, obj) {
   hAdd(name, keys(obj));
 }
 ["path", "os", "util", "querystring", "process"].forEach(function (n) { addBuiltin(n, g[n]); });
-if (g.Buffer) addBuiltin("buffer", { Buffer: g.Buffer, atob: g.atob, btoa: g.btoa, Blob: g.Blob });
+// (`Blob` is read on use: the CLI installs it on first use, `crate::host::lazy`.)
+if (g.Buffer) addBuiltin("buffer", { Buffer: g.Buffer, atob: g.atob, btoa: g.btoa, get Blob() { return g.Blob; } });
 if (g.URL) addBuiltin("url", { URL: g.URL, URLSearchParams: g.URLSearchParams, fileURLToPath: fileURLToPath, pathToFileURL: pathToFileURL });
 var lib = h.lib || {};
 keys(lib).forEach(function (n) { addBuiltin(n, lib[n]); });

@@ -316,3 +316,56 @@ fn default_has_instance_from_a_user_method_on_every_tier() {
         assert_eq!(stdout.trim(), "20000", "KATAAN_JIT={jit}: stderr: {stderr}");
     }
 }
+
+/// A plain script (no `require` / `import`) runs with the full host runtime:
+/// `fetch`, `crypto.subtle`, the web streams, `Buffer` and `process`'s Node
+/// half (its `exit` event and `exitCode`), with the event loop driven.
+#[test]
+fn plain_script_gets_the_full_host() {
+    let (stdout, stderr, ok) = run_e(
+        r#"console.log(typeof fetch, typeof crypto.subtle.digest, typeof ReadableStream, typeof Buffer);
+           crypto.subtle.digest("SHA-1", new TextEncoder().encode("abc")).then(function (d) {
+             console.log(Buffer.from(d).toString("hex").slice(0, 8));
+           });
+           setTimeout(function () { process.stdout.write("later\n"); }, 1);
+           process.on("exit", function (c) { console.log("exit", c); });
+           process.exitCode = 2;"#,
+    );
+    assert_eq!(
+        stdout, "function function function function\na9993e36\nlater\nexit 2\n2\n",
+        "stderr: {stderr}"
+    );
+    assert!(!ok, "exit code 2 is a failure");
+}
+
+/// A plain script's output streams while it runs (it is not held until
+/// exit): the first line arrives while a timer still keeps it alive.
+#[test]
+fn plain_script_output_streams() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kataan"))
+        .args([
+            "run",
+            "-e",
+            r#"console.log("first"); setTimeout(function () { console.log("second"); }, 3000);"#,
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn kataan");
+    let started = Instant::now();
+    let mut out = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut line = String::new();
+    out.read_line(&mut line).expect("read the first line");
+    let first_after = started.elapsed();
+    assert_eq!(line, "first\n");
+    assert!(
+        first_after < Duration::from_millis(2500),
+        "first line only after {first_after:?}"
+    );
+    line.clear();
+    out.read_line(&mut line).expect("read the second line");
+    assert_eq!(line, "second\n");
+    assert!(child.wait().expect("wait").success());
+}

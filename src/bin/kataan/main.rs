@@ -1,9 +1,9 @@
 //! The `kataan` command-line tool.
 //!
 //! The CLI exposes each stage of the engine: `lex` tokenizes, `parse` produces
-//! an AST, `eval`/`run` execute a program (with a minimal `console`), and
-//! `repl` starts an interactive session. A fuller host runtime (event loop,
-//! modules, `fetch`) arrives in a later phase (see `ROADMAP.md`).
+//! an AST, `eval`/`run` execute a program with the host runtime (event loop,
+//! `process`, `fetch`, `crypto`, modules, streaming stdio), and `repl` starts
+//! an interactive session.
 //!
 //! ```text
 //! kataan lex   [-e] SOURCE|FILE   # print the tokens
@@ -104,17 +104,17 @@ fn run_main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        ["eval" | "run", "-e", source] => run_eval_nb(source, "<argv>"),
+        ["eval" | "run", "-e", source] => run_script(source, "<argv>"),
         // `run` accepts either JS source or a compiled `.ktbc` artifact (detected
         // by its `KTBC` magic).
         ["eval" | "run", path, rest @ ..] => run_file(path, rest),
         // Compile JS to a portable `.ktbc` bytecode artifact (Phase D′).
         ["compile", path, "-o", out] | ["compile", "-o", out, path] => run_compile(path, out),
         // `nbrun` is a legacy alias of `run` (there is one engine).
-        ["nbrun", "-e", source] => run_eval_nb(source, "<argv>"),
+        ["nbrun", "-e", source] => run_script(source, "<argv>"),
         ["nbrun", path] => match std::fs::read_to_string(path) {
             Ok(source) => match entry_kind(path, &source) {
-                Entry::Script => run_eval_nb(&source, path),
+                Entry::Script => run_script(&source, path),
                 kind => run_node(path, kind, &[]),
             },
             Err(e) => {
@@ -122,14 +122,12 @@ fn run_main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        // Run *with the §4.1 host runtime* (timers / event loop): after the
-        // top-level script completes, drive the event loop so
-        // `setTimeout`/`setInterval`/`process.nextTick` work runs before the
-        // process exits.
-        ["hostrun", "-e", source] => run_host(source, "<argv>"),
+        // `hostrun` is a legacy alias of `run` (every entry runs with the
+        // host runtime and its event loop).
+        ["hostrun", "-e", source] => run_script(source, "<argv>"),
         ["hostrun", path] => match std::fs::read_to_string(path) {
             Ok(source) => match entry_kind(path, &source) {
-                Entry::Script => run_host(&source, path),
+                Entry::Script => run_script(&source, path),
                 kind => run_node(path, kind, &[]),
             },
             Err(e) => {
@@ -178,7 +176,7 @@ fn run_file(path: &str, rest: &[&str]) -> ExitCode {
                         && rest.is_empty()
                         && std::env::var_os(kataan::host::IPC_ENV).is_none() =>
                 {
-                    run_eval_nb(&source, path)
+                    run_script(&source, path)
                 }
                 // TypeScript is module code (CommonJS when not ESM), as in Node.
                 Entry::Script => run_node(path, Entry::CommonJs, rest),
@@ -236,33 +234,87 @@ fn run_parse(source: &str, origin: &str) -> ExitCode {
     }
 }
 
-/// Runs `source` on the bytecode VM hosted by an interpreter
-/// (`kataan::nbvm::execute_capturing`, i.e. `Interp::run`), printing its captured
-/// `console` output (even when the script then throws) and a non-empty
-/// completion value. Backs `run`, `eval` and
-/// `nbrun`.
-fn run_eval_nb(source: &str, origin: &str) -> ExitCode {
-    // The script's `console` output is printed on the error path too: an
-    // uncaught throw does not un-print what ran before it.
-    let limits = cli_limits();
-    let (output, outcome) = if origin == "<argv>" {
-        kataan::nbvm::execute_capturing_then_exit(source, limits)
-    } else {
-        kataan::nbvm::execute_file_capturing_then_exit(source, &script_key(origin), limits)
-    };
-    print!("{output}");
-    match outcome {
-        Ok(completion) => {
-            if !completion.is_empty() && completion != "undefined" {
-                println!("{completion}");
-            }
-            ExitCode::SUCCESS
-        }
+/// Runs `source` as a plain script — global-scope semantics and a printed
+/// completion value, as before modules existed — with the full host runtime
+/// (`kataan::host::lazy`: the costly groups install on first use) and
+/// streaming stdio, then drives the event loop to quiescence. Backs `run`,
+/// `eval`, `nbrun` and `hostrun` for a file that is not a module, and their
+/// `-e` forms. An uncaught throw does not un-print what ran before it.
+fn run_script(source: &str, origin: &str) -> ExitCode {
+    use kataan::host::stdio;
+    let program = match Parser::parse_program(source) {
+        Ok(p) => p,
         Err(e) => {
             eprintln!("kataan: {origin}: {e}");
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
         }
+    };
+    // Leaked: closures the script leaves behind (timers, promise reactions)
+    // reference its AST until the process exits.
+    let program: &'static kataan::ast::Program = Box::leak(Box::new(program));
+    stdio::enable_streaming();
+    let mut interp = kataan::nbexec::Interp::new_with_limits(cli_limits());
+    let deferred = kataan::host::lazy::install(&mut interp, true);
+    if origin == "<argv>" {
+        kataan::host::node::set_argv(&mut interp, &["kataan"]);
+    } else {
+        let key = script_key(origin);
+        kataan::host::node::set_argv(&mut interp, &["kataan", &key]);
+        interp.set_script_import_base(Some(key));
     }
+    let rt = |interp: &kataan::nbexec::Interp, e| {
+        interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime)
+    };
+    kataan::host::timers::update_loop_time();
+    // A throw from the script goes to `process`'s uncaught-exception
+    // handling when its Node half is installed (an `uncaughtException`
+    // listener); otherwise it comes straight back.
+    let outcome = match interp.run(program) {
+        Ok(v) => Ok(interp.display(v)),
+        Err(e) => kataan::host::timers::handle_uncaught(&mut interp, e, false)
+            .map(|()| String::new())
+            .map_err(|e| rt(&interp, e)),
+    };
+    let outcome = outcome.and_then(|completion| {
+        // The loop, then `beforeExit` (whose listeners may schedule more
+        // work), until both leave nothing behind. A script that never
+        // touched `process`'s Node half has no listeners to run.
+        let node = || deferred.is_loaded(kataan::host::lazy::Group::Process);
+        loop {
+            kataan::host::timers::run_event_loop(&mut interp).map_err(|e| rt(&interp, e))?;
+            if node() {
+                kataan::host::cjs::before_exit(&mut interp).map_err(|e| rt(&interp, e))?;
+            }
+            if !kataan::host::timers::is_alive() {
+                break;
+            }
+        }
+        let code = if node() {
+            kataan::host::cjs::finish(&mut interp).map_err(|e| rt(&interp, e))?
+        } else {
+            0
+        };
+        Ok((completion, code))
+    });
+    // What the engine's own `console` captured (outside the host console).
+    stdio::write_stdout(interp.output().as_bytes());
+    let code = match outcome {
+        Ok((completion, code)) => {
+            if !completion.is_empty() && completion != "undefined" {
+                stdio::write_stdout(format!("{completion}\n").as_bytes());
+            }
+            code
+        }
+        Err(t) => {
+            stdio::write_stderr(
+                format!("kataan: {origin}: uncaught {}\n", thrown_text(&t)).as_bytes(),
+            );
+            1
+        }
+    };
+    // The process ends here: let the exit reclaim the heap at once.
+    stdio::flush();
+    std::process::exit(code);
 }
 
 /// The engine limits the `run`/`eval` paths use: the defaults, except the JS
@@ -358,7 +410,7 @@ fn run_node(path: &str, kind: Entry, rest: &[&str]) -> ExitCode {
     // Output streams as the program runs (as in Node), not at exit.
     stdio::enable_streaming();
     let mut interp = kataan::nbexec::Interp::new_with_limits(cli_limits());
-    kataan::host::install_all(&mut interp);
+    let _ = kataan::host::lazy::install(&mut interp, false);
     let host = kataan::host::cjs::install(&mut interp);
     let exe = std::env::current_exe()
         .map(|p| kataan::host::winpath::strip_verbatim(&p.to_string_lossy()))
@@ -429,19 +481,6 @@ fn thrown_text(t: &kataan::nbexec::Thrown) -> String {
     } else {
         format!("{}: {}", t.name, t.message)
     }
-}
-
-/// Prints what the program logged, then reports the uncaught error `e` of a
-/// `hostrun` program by its name and message (not the raw thrown handle).
-fn host_uncaught(
-    interp: &kataan::nbexec::Interp,
-    origin: &str,
-    e: kataan::nbexec::ExecError,
-) -> ExitCode {
-    print!("{}", interp.output());
-    let t = interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime);
-    eprintln!("kataan: {origin}: uncaught {}", thrown_text(&t));
-    ExitCode::FAILURE
 }
 
 /// Compiles `path`'s JavaScript to a portable `.ktbc` bytecode artifact written
@@ -515,43 +554,6 @@ fn run_bytecode(bytes: &[u8], origin: &str) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-/// Evaluates `source` (on the hosted bytecode VM, `Interp::run`) with the §4.1
-/// host runtime installed, then drives [`kataan::host::timers::run_event_loop`]
-/// so timer- and `nextTick`-scheduled callbacks run before returning. Prints any
-/// `console` output and a non-empty completion value.
-fn run_host(source: &str, origin: &str) -> ExitCode {
-    let program = match Parser::parse_program(source) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("kataan: {origin}: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    // Leak the AST so its `&'static` borrow outlives values kept in globals
-    // (timer callbacks pinned across the event loop).
-    let program: &'static kataan::ast::Program = Box::leak(Box::new(program));
-    let mut interp: kataan::nbexec::Interp = kataan::nbexec::Interp::new();
-    kataan::host::timers::install(&mut interp);
-    if origin != "<argv>" {
-        interp.set_script_import_base(Some(script_key(origin)));
-    }
-
-    let completion = match interp.run(program) {
-        Ok(value) => value,
-        Err(e) => return host_uncaught(&interp, origin, e),
-    };
-    // Drain timers / microtasks / nextTick queue to quiescence.
-    if let Err(e) = kataan::host::timers::run_event_loop(&mut interp) {
-        return host_uncaught(&interp, origin, e);
-    }
-    print!("{}", interp.output());
-    let disp = interp.display(completion);
-    if !disp.is_empty() && disp != "undefined" {
-        println!("{disp}");
-    }
-    ExitCode::SUCCESS
 }
 
 /// Runs a read-eval-print loop on one persistent interpreter: each line runs on
@@ -631,12 +633,8 @@ fn print_usage() {
          kataan strip <FILE.ts>    print a TypeScript file with its types stripped\n    \
          kataan test [PATHS..]     run test files (node:test); see `kataan test --help`\n    \
          kataan compile <FILE> -o <OUT.ktbc>  compile JS to a bytecode artifact\n    \
-         kataan hostrun <FILE>     run with the host runtime (timers / event loop)\n    \
-         kataan hostrun -e <SRC>   run a source string with the host event loop\n    \
          kataan --version          print the version\n    \
-         kataan --help             show this help\n\
-         \n\
-         A full host runtime (event loop, fetch, modules) arrives in later phases — see ROADMAP.md.",
+         kataan --help             show this help",
         kataan::VERSION
     );
 }

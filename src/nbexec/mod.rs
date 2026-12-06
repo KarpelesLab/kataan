@@ -1015,6 +1015,15 @@ impl<'c> Ctx<'c> {
         core::mem::take(&mut self.interp.output)
     }
 
+    /// The interpreter behind this context, for host code that installs more
+    /// host surface while a call is in flight (the CLI's deferred globals,
+    /// `crate::host::lazy`). Nothing collects while a raw host call is on the
+    /// stack, so the values the caller holds stay valid.
+    #[cfg(feature = "host")]
+    pub(crate) fn interp_mut(&mut self) -> &mut Interp {
+        self.interp
+    }
+
     /// `Function(...params, body)` — a sloppy global-scope function built
     /// from source, exactly as the `Function` constructor would — except that
     /// a dynamic `import()` inside it resolves against `referrer` (a file

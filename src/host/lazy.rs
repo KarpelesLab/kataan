@@ -1,0 +1,238 @@
+//! The CLI's host runtime with its costly parts installed on first use.
+//!
+//! Every `kataan run` entry gets the whole host surface (ROADMAP §4): web
+//! globals, `process` / `Buffer` / `path` / ..., timers, `crypto` (with
+//! `crypto.subtle`), `fetch` and the web streams, and the Node shape of
+//! `process` (an EventEmitter with `stdout` / `stderr` / `exit` / ...). The
+//! cheap pieces install eagerly. The ones that evaluate a large JS prelude —
+//! `crypto`, `fetch` and the streams, and the `node:` core modules behind
+//! `process` — would multiply the startup of a short script, so they are
+//! *deferred*:
+//!
+//! - each global such a group defines starts as a configurable accessor on
+//!   the global object; reading or assigning any of them installs the group
+//!   (which replaces the accessors with the real bindings) and then performs
+//!   the read or the assignment;
+//! - `process`'s Node half sits behind a `Proxy` spliced into `process`'s
+//!   prototype chain: the first lookup that misses `process`'s own eager
+//!   properties (`process.on`, `process.stdout`, `process.exitCode = 1`, ...)
+//!   installs it. `process.argv` / `env` / `platform` / ... never do.
+//!
+//! What a script observes differs from an eager install only in property
+//! descriptors read before first use (`Object.getOwnPropertyDescriptor
+//! (globalThis, "fetch")` shows the accessor) and in timer handles, which are
+//! numbers until the `process` group (whose `Timeout` objects wrap them) is
+//! installed.
+
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
+
+use crate::heap::Handle;
+use crate::nanbox::NanBox;
+use crate::nbexec::{Ctx, Interp};
+
+/// The globals of each deferred group, in [`Group`] order. A test checks the
+/// lists against what the installers define.
+pub const DEFERRED_GLOBALS: [&[&str]; 2] = [
+    &["Crypto", "crypto", "SubtleCrypto", "CryptoKey"],
+    &[
+        "ReadableStream",
+        "ReadableStreamDefaultReader",
+        "ReadableStreamDefaultController",
+        "Blob",
+        "File",
+        "FormData",
+        "Headers",
+        "Request",
+        "Response",
+        "fetch",
+    ],
+];
+
+/// A deferred group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Group {
+    /// `crypto` and WebCrypto.
+    Crypto = 0,
+    /// `fetch`, its body types and the web streams.
+    Fetch = 1,
+    /// The `node:` core modules and the EventEmitter / stdio side of
+    /// `process`.
+    Process = 2,
+}
+
+const GROUPS: [Group; 3] = [Group::Crypto, Group::Fetch, Group::Process];
+
+/// Which deferred groups have been installed (shared with the trigger
+/// closures).
+#[derive(Clone, Debug, Default)]
+pub struct Deferred {
+    loaded: Rc<[Cell<bool>; 3]>,
+    /// Each global trigger: its group, name and getter (a persistent slot),
+    /// so installing a group removes only accessors that are still ours.
+    triggers: Rc<RefCell<Vec<(Group, &'static str, u32)>>>,
+}
+
+impl Deferred {
+    /// Whether `group` is installed (or was never deferred).
+    #[must_use]
+    pub fn is_loaded(&self, group: Group) -> bool {
+        self.loaded[group as usize].get()
+    }
+}
+
+/// Installs the full host runtime on `interp` with the costly groups
+/// deferred (see the module docs): the `crypto` and `fetch` groups always,
+/// and the `process` group when `defer_process` (a caller that installs the
+/// CommonJS loader needs the core modules at once, and passes `false`). The
+/// triggers are host functions and a `Proxy` built from Rust: no JS runs.
+pub fn install(interp: &mut Interp, defer_process: bool) -> Deferred {
+    super::web::install(interp);
+    super::node::install(interp);
+    super::timers::install(interp);
+    let deferred = Deferred::default();
+    let defer_process = defer_process && cfg!(feature = "module");
+    for g in GROUPS {
+        let on = match g {
+            Group::Crypto => cfg!(feature = "crypto"),
+            Group::Fetch => cfg!(feature = "fetch"),
+            Group::Process => defer_process,
+        };
+        deferred.loaded[g as usize].set(!on);
+    }
+    let Some(global) = interp.global_object() else {
+        return deferred;
+    };
+    for g in [Group::Crypto, Group::Fetch] {
+        if deferred.is_loaded(g) {
+            continue;
+        }
+        for &name in DEFERRED_GLOBALS[g as usize] {
+            let st = deferred.clone();
+            let get = interp.register_fn(name, 0, move |cx, _this, _args| {
+                load_group(cx, &st, g)?;
+                let g = cx.global();
+                cx.get(g, name)
+            });
+            let st = deferred.clone();
+            let set = interp.register_fn(name, 1, move |cx, _this, args| {
+                load_group(cx, &st, g)?;
+                let g = cx.global();
+                let v = args.first().copied().unwrap_or(NanBox::undefined());
+                cx.set_property(g, name, v)?;
+                Ok(NanBox::undefined())
+            });
+            interp
+                .realm_mut()
+                .define_fresh_accessor(global, name, (get, set), false);
+            let slot = interp.persist(get);
+            deferred.triggers.borrow_mut().push((g, name, slot));
+        }
+    }
+    if defer_process {
+        defer_node_process(interp, &deferred);
+    }
+    deferred
+}
+
+/// Splices a `Proxy` between `process` and its prototype whose `get` / `set`
+/// / `has` traps restore the prototype, install the `process` group, and
+/// redo the operation on `process`.
+fn defer_node_process(interp: &mut Interp, deferred: &Deferred) {
+    let setup = interp.with_ctx(|cx| -> Result<(), NanBox> {
+        let g = cx.global();
+        let proc = cx.get(g, "process")?;
+        let reflect = cx.get(g, "Reflect")?;
+        let proxy_ctor = cx.get(g, "Proxy")?;
+        let Some(ph) = proc.as_handle().map(Handle::from_raw) else {
+            return Ok(());
+        };
+        let interp = cx.interp_mut();
+        let base = interp.realm().object_proto(ph);
+        let target = interp.realm_mut().new_object();
+        interp.realm_mut().set_object_proto(target, base);
+        let base = base.map_or(NanBox::null(), |b| NanBox::handle(b.to_raw()));
+        let target = NanBox::handle(target.to_raw());
+        let proc_slot = cx.persist(proc);
+        let base_slot = cx.persist(base);
+        let handler = cx.new_object();
+        for (trap, arity) in [("get", 3usize), ("set", 4), ("has", 2)] {
+            let op = cx.get(reflect, trap)?;
+            let op_slot = cx.persist(op);
+            let st = deferred.clone();
+            let f = cx.register_fn(trap, arity as u32, move |cx, _this, args| {
+                let proc = cx.persistent(proc_slot);
+                if let Some(ph) = proc.as_handle().map(Handle::from_raw) {
+                    let base = cx.persistent(base_slot).as_handle().map(Handle::from_raw);
+                    cx.interp_mut().realm_mut().set_object_proto(ph, base);
+                }
+                load_group(cx, &st, Group::Process)?;
+                // Reflect.<trap>(process, key, ...rest), with the receiver
+                // (`get` / `set`) left as it came.
+                let mut call: Vec<NanBox> = args.iter().copied().take(arity).collect();
+                call.resize(arity, NanBox::undefined());
+                call[0] = proc;
+                let op = cx.persistent(op_slot);
+                let u = cx.undefined();
+                cx.call(op, u, &call)
+            });
+            cx.set(handler, trap, f);
+        }
+        let proxy = cx.construct(proxy_ctor, &[target, handler])?;
+        if let Some(px) = proxy.as_handle().map(Handle::from_raw) {
+            cx.interp_mut().realm_mut().set_object_proto(ph, Some(px));
+        }
+        Ok(())
+    });
+    setup.expect("the deferred `process` trigger installs");
+}
+
+/// Installs `group` now, if it is not yet: removes its triggers, then runs
+/// its installer.
+///
+/// # Errors
+/// A throw while installing (a bug in a bundled module).
+pub fn load_group(cx: &mut Ctx<'_>, state: &Deferred, group: Group) -> Result<(), NanBox> {
+    let slot = &state.loaded[group as usize];
+    if slot.replace(true) {
+        return Ok(());
+    }
+    // Remove the group's triggers — those still in place (a script may have
+    // redefined a name by now).
+    let g = cx.global();
+    let mine: Vec<(&str, u32)> = {
+        let mut t = state.triggers.borrow_mut();
+        let (mine, rest) = t.drain(..).partition(|(tg, ..)| *tg == group);
+        *t = rest;
+        mine.into_iter().map(|(_, n, slot)| (n, slot)).collect()
+    };
+    for (name, slot) in mine {
+        let ours = cx.persistent(slot);
+        cx.release_persistent(slot);
+        let still = g.as_handle().map(Handle::from_raw).is_some_and(|gh| {
+            cx.interp_mut()
+                .realm()
+                .accessor(gh, name)
+                .is_some_and(|(get, _)| get.as_handle() == ours.as_handle())
+        });
+        if still {
+            cx.delete(g, name);
+        }
+    }
+    let interp = cx.interp_mut();
+    match group {
+        #[cfg(feature = "crypto")]
+        Group::Crypto => super::subtle::install(interp),
+        #[cfg(feature = "fetch")]
+        Group::Fetch => super::fetch::install(interp),
+        #[cfg(feature = "module")]
+        Group::Process => {
+            let _ = super::nodelib::install(interp);
+        }
+        #[allow(unreachable_patterns)]
+        _ => {}
+    }
+    Ok(())
+}
