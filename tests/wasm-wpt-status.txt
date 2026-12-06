@@ -41,7 +41,6 @@ wasm/jsapi/jspi/rejects.any.js :: Throw before suspending
 wasm/jsapi/jspi/rejects.any.js :: Throw and propagate via Promise
 wasm/jsapi/jspi/rejects.any.js :: Stack overflow
 wasm/jsapi/jspi/rejects.any.js :: Try to suspend JS
-wasm/jsapi/memory/grow.any.js :: Growing shared memory does not detach old buffer
 wasm/jsapi/memory/to-fixed-length-buffer-shared.any.js :: toFixedLengthBuffer caching behavior
 wasm/jsapi/memory/to-fixed-length-buffer.any.js :: API surface
 wasm/jsapi/memory/to-fixed-length-buffer.any.js :: toFixedLengthBuffer caching behavior

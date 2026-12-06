@@ -260,7 +260,9 @@ impl Realm {
     pub(crate) fn snap_bytes_shared(&self, h: Handle) -> bool {
         matches!(
             self.heap.get(h),
-            Some(Cell::Bytes(crate::cell::ByteStore::Shared(_)))
+            Some(Cell::Bytes(
+                crate::cell::ByteStore::Shared(_) | crate::cell::ByteStore::SharedFixed(..)
+            ))
         )
     }
 

@@ -3628,6 +3628,19 @@ impl Realm {
             .alloc(Cell::Bytes(crate::cell::ByteStore::Shared(block)))
     }
 
+    /// A byte store showing the first `len` bytes of a growable shared data
+    /// block, whatever it grows to later (a shared `WebAssembly.Memory`'s
+    /// `buffer`: an old one keeps its length after the memory grows).
+    pub fn new_bytes_over_shared_fixed(
+        &mut self,
+        block: alloc::sync::Arc<crate::cell::SharedBlock>,
+        len: usize,
+    ) -> Handle {
+        let len = len.min(block.len());
+        self.heap
+            .alloc(Cell::Bytes(crate::cell::ByteStore::SharedFixed(block, len)))
+    }
+
     /// Converts the engine-owned byte store at `handle` into a *shared* data
     /// block, preserving its bytes and its cell identity (so existing views stay
     /// valid). Used where an engine-owned buffer becomes a `SharedArrayBuffer`
@@ -3651,7 +3664,7 @@ impl Realm {
         handle: Handle,
     ) -> Option<alloc::sync::Arc<crate::cell::SharedBlock>> {
         match self.heap.get(handle) {
-            Some(Cell::Bytes(crate::cell::ByteStore::Shared(b))) => Some(b.clone()),
+            Some(Cell::Bytes(store)) => store.shared().map(|(b, _)| b.clone()),
             _ => None,
         }
     }
@@ -4043,7 +4056,12 @@ impl Realm {
         let size = typed_elem_size(kind);
         let at = i.checked_mul(size)?.checked_add(byte_offset)?;
         match self.bytes_at_mut(buffer)? {
-            crate::cell::BytesMut::Shared(b) => b.atomic_rmw(at, size, f),
+            crate::cell::BytesMut::Shared(b, n) => {
+                if at.checked_add(size)? > n {
+                    return None;
+                }
+                b.atomic_rmw(at, size, f)
+            }
             crate::cell::BytesMut::Plain(s) => {
                 let slot = s.get_mut(at..at.checked_add(size)?)?;
                 let mut raw = [0u8; 8];
@@ -4065,7 +4083,9 @@ impl Realm {
         let size = typed_elem_size(kind);
         let at = i.checked_mul(size)?.checked_add(byte_offset)?;
         match self.bytes_at(buffer)? {
-            crate::cell::BytesRef::Shared(b) => b.atomic_load(at, size),
+            crate::cell::BytesRef::Shared(b, n) => b
+                .atomic_load(at, size)
+                .filter(|_| at.checked_add(size).is_some_and(|e| e <= n)),
             plain => {
                 let mut raw = [0u8; 8];
                 plain

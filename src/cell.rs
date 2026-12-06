@@ -170,6 +170,11 @@ pub enum ByteStore {
     /// has its own [`crate::heap::Heap`], but they share this block — exactly the
     /// spec's "the same Shared Data Block").
     Shared(alloc::sync::Arc<SharedBlock>),
+    /// A fixed-length view of the first `len` bytes of a growable Shared Data
+    /// Block: the `SharedArrayBuffer` a shared `WebAssembly.Memory` handed
+    /// out before it grew keeps reporting its old length (the block, shared
+    /// with every newer buffer, never shrinks below it).
+    SharedFixed(alloc::sync::Arc<SharedBlock>, usize),
 }
 
 /// A zero-copy wrapper over an external byte region (see [`ByteStore::External`]).
@@ -201,6 +206,7 @@ impl ByteStore {
             ByteStore::Owned(v) => v.len(),
             ByteStore::External(e) => e.len,
             ByteStore::Shared(b) => b.len(),
+            ByteStore::SharedFixed(_, n) => *n,
         }
     }
 
@@ -222,7 +228,7 @@ impl ByteStore {
             // crate's `unsafe_code = "deny"` policy).
             #[allow(unsafe_code)]
             ByteStore::External(e) => Some(unsafe { core::slice::from_raw_parts(e.ptr, e.len) }),
-            ByteStore::Shared(_) => None,
+            ByteStore::Shared(_) | ByteStore::SharedFixed(..) => None,
         }
     }
 
@@ -235,25 +241,40 @@ impl ByteStore {
             ByteStore::External(e) => {
                 Some(unsafe { core::slice::from_raw_parts_mut(e.ptr, e.len) })
             }
-            ByteStore::Shared(_) => None,
+            ByteStore::Shared(_) | ByteStore::SharedFixed(..) => None,
+        }
+    }
+
+    /// The Shared Data Block behind a shared store, and the length this
+    /// store shows of it (`None` for a plain store).
+    #[must_use]
+    pub fn shared(&self) -> Option<(&alloc::sync::Arc<SharedBlock>, usize)> {
+        match self {
+            ByteStore::Shared(b) => Some((b, b.len())),
+            ByteStore::SharedFixed(b, n) => Some((b, *n)),
+            _ => None,
         }
     }
 
     /// A read view of the bytes, shared or not.
     #[must_use]
     pub fn view(&self) -> BytesRef<'_> {
-        match self {
-            ByteStore::Shared(b) => BytesRef::Shared(b),
-            _ => BytesRef::Plain(self.plain().unwrap_or(&[])),
+        match self.shared() {
+            Some((b, n)) => BytesRef::Shared(b, n),
+            None => BytesRef::Plain(self.plain().unwrap_or(&[])),
         }
     }
 
     /// A read-write view of the bytes, shared or not.
     pub fn view_mut(&mut self) -> BytesMut<'_> {
-        if let ByteStore::Shared(b) = self {
-            return BytesMut::Shared(b);
+        match self {
+            ByteStore::Shared(b) => {
+                let n = b.len();
+                BytesMut::Shared(b, n)
+            }
+            ByteStore::SharedFixed(b, n) => BytesMut::Shared(b, *n),
+            _ => BytesMut::Plain(self.plain_mut().unwrap_or(&mut [])),
         }
-        BytesMut::Plain(self.plain_mut().unwrap_or(&mut []))
     }
 }
 
@@ -264,8 +285,15 @@ impl ByteStore {
 pub enum BytesRef<'a> {
     /// Bytes only this thread touches.
     Plain(&'a [u8]),
-    /// A Shared Data Block.
-    Shared(&'a SharedBlock),
+    /// A Shared Data Block, and the length this view shows of it (its
+    /// length when the view was taken, or a fixed-length buffer's length).
+    Shared(&'a SharedBlock, usize),
+}
+
+/// Whether `off..off + n` lies within `len` bytes.
+#[inline]
+fn fits(off: usize, n: usize, len: usize) -> bool {
+    off.checked_add(n).is_some_and(|e| e <= len)
 }
 
 impl<'a> BytesRef<'a> {
@@ -274,7 +302,7 @@ impl<'a> BytesRef<'a> {
     pub fn len(&self) -> usize {
         match self {
             BytesRef::Plain(s) => s.len(),
-            BytesRef::Shared(b) => b.len(),
+            BytesRef::Shared(_, n) => *n,
         }
     }
 
@@ -289,7 +317,7 @@ impl<'a> BytesRef<'a> {
     pub fn plain(&self) -> Option<&'a [u8]> {
         match self {
             BytesRef::Plain(s) => Some(s),
-            BytesRef::Shared(_) => None,
+            BytesRef::Shared(..) => None,
         }
     }
 
@@ -298,7 +326,7 @@ impl<'a> BytesRef<'a> {
     pub fn byte(&self, i: usize) -> Option<u8> {
         match self {
             BytesRef::Plain(s) => s.get(i).copied(),
-            BytesRef::Shared(b) => b.byte(i),
+            BytesRef::Shared(b, n) => b.byte(i).filter(|_| i < *n),
         }
     }
 
@@ -313,7 +341,7 @@ impl<'a> BytesRef<'a> {
                 }
                 None => false,
             },
-            BytesRef::Shared(b) => b.read(off, dst),
+            BytesRef::Shared(b, n) => fits(off, dst.len(), *n) && b.read(off, dst),
         }
     }
 
@@ -325,7 +353,7 @@ impl<'a> BytesRef<'a> {
                 .checked_add(n)
                 .and_then(|e| s.get(off..e))
                 .map(<[u8]>::to_vec),
-            BytesRef::Shared(b) => b.to_vec(off, n),
+            BytesRef::Shared(b, len) => b.to_vec(off, n).filter(|_| fits(off, n, *len)),
         }
     }
 
@@ -340,8 +368,9 @@ impl<'a> BytesRef<'a> {
 pub enum BytesMut<'a> {
     /// Bytes only this thread touches.
     Plain(&'a mut [u8]),
-    /// A Shared Data Block.
-    Shared(&'a SharedBlock),
+    /// A Shared Data Block, and the length this view shows of it (see
+    /// [`BytesRef::Shared`]).
+    Shared(&'a SharedBlock, usize),
 }
 
 impl BytesMut<'_> {
@@ -350,7 +379,7 @@ impl BytesMut<'_> {
     pub fn as_ref(&self) -> BytesRef<'_> {
         match self {
             BytesMut::Plain(s) => BytesRef::Plain(s),
-            BytesMut::Shared(b) => BytesRef::Shared(b),
+            BytesMut::Shared(b, n) => BytesRef::Shared(b, *n),
         }
     }
 
@@ -370,7 +399,7 @@ impl BytesMut<'_> {
     pub fn plain_mut(&mut self) -> Option<&mut [u8]> {
         match self {
             BytesMut::Plain(s) => Some(s),
-            BytesMut::Shared(_) => None,
+            BytesMut::Shared(..) => None,
         }
     }
 
@@ -386,7 +415,7 @@ impl BytesMut<'_> {
                     None => false,
                 }
             }
-            BytesMut::Shared(b) => b.write(off, src),
+            BytesMut::Shared(b, n) => fits(off, src.len(), *n) && b.write(off, src),
         }
     }
 
@@ -400,7 +429,7 @@ impl BytesMut<'_> {
                 }
                 None => false,
             },
-            BytesMut::Shared(b) => b.fill(off, n, v),
+            BytesMut::Shared(b, len) => fits(off, n, *len) && b.fill(off, n, v),
         }
     }
 
@@ -415,7 +444,9 @@ impl BytesMut<'_> {
                 s.copy_within(src..src + n, dst);
                 true
             }
-            BytesMut::Shared(b) => b.copy_within(src, dst, n),
+            BytesMut::Shared(b, len) => {
+                fits(src, n, *len) && fits(dst, n, *len) && b.copy_within(src, dst, n)
+            }
         }
     }
 }

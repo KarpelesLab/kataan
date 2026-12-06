@@ -1461,7 +1461,13 @@ impl Interp {
     /// A frozen `SharedArrayBuffer` over shared memory `addr`'s Shared Data
     /// Block, at its current length (the JS API's buffer of a shared memory).
     fn wasm_shared_buffer(&mut self, block: alloc::sync::Arc<crate::cell::SharedBlock>) -> Handle {
-        let buf = self.make_array_buffer_over_shared(block);
+        let len = block.len();
+        let buf = self.make_array_buffer_over_shared(block.clone());
+        // Fixed at the current length: growing the memory later makes a new
+        // buffer and leaves this one as it is.
+        let bytes = self.realm.new_bytes_over_shared_fixed(block, len);
+        self.realm
+            .set_hidden_property(buf, ARRAY_BUFFER_BYTES, NanBox::handle(bytes.to_raw()));
         self.realm.freeze_object(buf);
         buf
     }
