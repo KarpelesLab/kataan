@@ -270,7 +270,18 @@ fn literals_in_block(
             }
         }
     }
-    fn kill(lits: &mut [Lit], holds: &mut [Option<usize>], consts: &mut [Option<f64>], r: Reg) {
+    // Per register: the `(literal, member)` pairs built from it that are not
+    // yet clobbered, so a write marks exactly those (a scan of every literal
+    // per write made a block of n literals — a generated data table — cost
+    // n² to compile).
+    let mut watch: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_regs];
+    fn kill(
+        lits: &mut [Lit],
+        holds: &mut [Option<usize>],
+        consts: &mut [Option<f64>],
+        watch: &mut [Vec<(u32, u32)>],
+        r: Reg,
+    ) {
         let ru = r as usize;
         if ru >= holds.len() {
             return;
@@ -280,12 +291,8 @@ fn literals_in_block(
             lits[i].regs.retain(|&x| x != r);
             lits[i].overwritten = true;
         }
-        for l in lits.iter_mut() {
-            for (m, c) in l.members.iter().zip(l.clobbered.iter_mut()) {
-                if m.1 == r {
-                    *c = true;
-                }
-            }
+        for (i, k) in watch[ru].drain(..) {
+            lits[i as usize].clobbered[k as usize] = true;
         }
     }
 
@@ -350,7 +357,7 @@ fn literals_in_block(
         match &*slot {
             Op::LoadConst { dst, value } => {
                 let (dst, n) = (*dst, value.as_number());
-                kill(&mut lits, &mut holds, &mut consts, dst);
+                kill(&mut lits, &mut holds, &mut consts, &mut watch, dst);
                 if let Some(c) = consts.get_mut(dst as usize) {
                     *c = n;
                 }
@@ -362,7 +369,7 @@ fn literals_in_block(
                 }
                 let held = holds.get(src as usize).copied().flatten();
                 let cv = consts.get(src as usize).copied().flatten();
-                kill(&mut lits, &mut holds, &mut consts, dst);
+                kill(&mut lits, &mut holds, &mut consts, &mut watch, dst);
                 if let Some(c) = consts.get_mut(dst as usize) {
                     *c = cv;
                 }
@@ -400,7 +407,7 @@ fn literals_in_block(
                     }
                 }
                 let writes_member = members.iter().any(|m| m.1 == dst);
-                kill(&mut lits, &mut holds, &mut consts, dst);
+                kill(&mut lits, &mut holds, &mut consts, &mut watch, dst);
                 let id = lits.len();
                 for &c in &children {
                     lits[c].parents += 1;
@@ -412,6 +419,11 @@ fn literals_in_block(
                 }
                 if !writes_member && (dst as usize) < n_regs {
                     let n = members.len();
+                    for (k, m) in members.iter().enumerate() {
+                        if let Some(w) = watch.get_mut(m.1 as usize) {
+                            w.push((id as u32, k as u32));
+                        }
+                    }
                     lits.push(Lit {
                         pc,
                         members,
@@ -435,7 +447,7 @@ fn literals_in_block(
                     }
                 }
                 for &d in &a.defs {
-                    kill(&mut lits, &mut holds, &mut consts, d);
+                    kill(&mut lits, &mut holds, &mut consts, &mut watch, d);
                 }
             }
         }
@@ -472,17 +484,21 @@ fn literals_in_block(
         Sunk,
     }
     let mut fate = vec![Fate::Stays; lits.len()];
+    // Who refers to each literal (the inverse of `children`).
+    let mut referrers_of: Vec<Vec<usize>> = vec![Vec::new(); lits.len()];
+    for (j, o) in lits.iter().enumerate() {
+        for &c in &o.children {
+            if c != j {
+                referrers_of[c].push(j);
+            }
+        }
+    }
     for i in (0..lits.len()).rev() {
         let l = &lits[i];
         if l.escaped || l.overwritten {
             continue;
         }
-        let referrers: Vec<Fate> = lits
-            .iter()
-            .enumerate()
-            .filter(|(j, o)| *j != i && o.children.contains(&i))
-            .map(|(j, _)| fate[j])
-            .collect();
+        let referrers: Vec<Fate> = referrers_of[i].iter().map(|&j| fate[j]).collect();
         if referrers.contains(&Fate::Stays) {
             continue;
         }
