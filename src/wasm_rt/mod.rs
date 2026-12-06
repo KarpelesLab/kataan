@@ -1,0 +1,680 @@
+//! The WebAssembly execution engine — the peer engine that *runs* `.wasm`
+//! modules, distinct from [`crate::wasm`] (which *compiles* JS to WASM).
+//!
+//! The engine is split in four layers:
+//!
+//! * `decode` — a strict binary decoder (section order, LEB128 widths,
+//!   UTF-8 names, reserved bytes) producing a [`Module`](crate::wasm_rt::Module);
+//! * `validate` — the full WebAssembly 2.0 type checker (MVP + sign-extension,
+//!   non-trapping float-to-int, multi-value, bulk memory and reference types),
+//!   which at the same time lowers each function body into a compact internal
+//!   instruction array with resolved branch targets;
+//! * `exec` — a [`Store`](crate::wasm_rt::Store) holding every function, table, memory, global and
+//!   segment instance, shared between any number of module instances (so
+//!   imports/exports link instances together exactly as the spec's store does),
+//!   plus a non-recursive interpreter over the lowered code;
+//! * `compat` — the single-instance [`Instance`](crate::wasm_rt::Instance) façade the JS `WebAssembly`
+//!   builtin is written against.
+//!
+//! Pure, safe `alloc`-only Rust; no foreign code.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+mod compat;
+mod decode;
+mod exec;
+mod num;
+mod validate;
+
+pub use compat::{HostFunc, Instance, InstanceState};
+pub use exec::{Extern, InstantiateError, Store};
+
+/// A decode, validation, link or execution error (a static description).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmRtError(pub &'static str);
+
+/// The import dispatcher threaded through execution: given a host function's
+/// id (for the [`Instance`] façade: the function-import index) and its
+/// arguments, produce the results. Threading it as a parameter (rather than
+/// storing a closure) lets the dispatcher borrow the host engine mutably — so a
+/// JS function can be invoked for an import — without aliasing the store.
+pub type ImportHost<'a> = &'a mut dyn FnMut(usize, &[Val]) -> Result<Vec<Val>, WasmRtError>;
+
+/// One linear-memory page, in bytes (WebAssembly fixes this at 64 KiB).
+pub const PAGE_SIZE: usize = 65536;
+
+/// Feature bit: sign-extension operators (see [`Module::features`]).
+pub const FEATURE_SIGN_EXT: u32 = 1;
+/// Feature bit: non-trapping float-to-int conversions.
+pub const FEATURE_SAT: u32 = 2;
+/// Feature bit: multi-value (multiple results, block parameters).
+pub const FEATURE_MULTI_VALUE: u32 = 4;
+/// Feature bit: bulk memory/table operations and passive segments.
+pub const FEATURE_BULK: u32 = 8;
+/// Feature bit: reference types.
+pub const FEATURE_REF_TYPES: u32 = 16;
+
+/// The bit pattern of a null reference in the engine's untyped value slots.
+pub(crate) const NULL_REF: u64 = u64::MAX;
+
+/// A WebAssembly value: the numeric core plus the two reference types
+/// (`funcref`/`externref`) from the reference-types proposal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Val {
+    /// 32-bit integer (sign-agnostic; ops pick the interpretation).
+    I32(i32),
+    /// 64-bit integer.
+    I64(i64),
+    /// 32-bit float.
+    F32(f32),
+    /// 64-bit float.
+    F64(f64),
+    /// A `funcref`: `Some(function address)` or `None` for `ref.null func`.
+    /// For a single-module [`Instance`] the address is the module's function
+    /// index; in a shared [`Store`] it is the store-wide function address.
+    FuncRef(Option<u32>),
+    /// An `externref`: `Some(host_id)` (an opaque token the host maps to a JS
+    /// value) or `None` for `ref.null extern`.
+    ExternRef(Option<u64>),
+}
+
+impl Val {
+    /// The value type of this runtime value.
+    #[must_use]
+    pub fn val_type(self) -> ValType {
+        match self {
+            Val::I32(_) => ValType::I32,
+            Val::I64(_) => ValType::I64,
+            Val::F32(_) => ValType::F32,
+            Val::F64(_) => ValType::F64,
+            Val::FuncRef(_) => ValType::FuncRef,
+            Val::ExternRef(_) => ValType::ExternRef,
+        }
+    }
+
+    /// Whether this value is a reference type (`funcref`/`externref`).
+    #[must_use]
+    pub fn is_ref(self) -> bool {
+        matches!(self, Val::FuncRef(_) | Val::ExternRef(_))
+    }
+
+    /// The zero / null value of type `t` (a fresh local, a new table slot).
+    #[must_use]
+    pub fn default_of(t: ValType) -> Val {
+        match t {
+            ValType::I32 => Val::I32(0),
+            ValType::I64 => Val::I64(0),
+            ValType::F32 => Val::F32(0.0),
+            ValType::F64 => Val::F64(0.0),
+            ValType::FuncRef => Val::FuncRef(None),
+            ValType::ExternRef => Val::ExternRef(None),
+        }
+    }
+
+    /// This value as an untyped 64-bit slot (the interpreter's representation).
+    pub(crate) fn to_slot(self) -> u64 {
+        match self {
+            Val::I32(v) => u64::from(v as u32),
+            Val::I64(v) => v as u64,
+            Val::F32(v) => u64::from(v.to_bits()),
+            Val::F64(v) => v.to_bits(),
+            Val::FuncRef(f) => f.map_or(NULL_REF, u64::from),
+            Val::ExternRef(e) => e.unwrap_or(NULL_REF),
+        }
+    }
+
+    /// Reinterprets an untyped slot as a value of type `t`.
+    pub(crate) fn from_slot(s: u64, t: ValType) -> Val {
+        match t {
+            ValType::I32 => Val::I32(s as u32 as i32),
+            ValType::I64 => Val::I64(s as i64),
+            ValType::F32 => Val::F32(f32::from_bits(s as u32)),
+            ValType::F64 => Val::F64(f64::from_bits(s)),
+            ValType::FuncRef => Val::FuncRef(if s == NULL_REF { None } else { Some(s as u32) }),
+            ValType::ExternRef => Val::ExternRef(if s == NULL_REF { None } else { Some(s) }),
+        }
+    }
+
+    /// Marshals this WASM value to a JS value (a `NanBox` number) — the result
+    /// side of the JS↔WASM boundary.
+    #[must_use]
+    pub fn to_nanbox(self) -> crate::nanbox::NanBox {
+        match self {
+            Val::I32(v) => crate::nanbox::NanBox::number(f64::from(v)),
+            Val::I64(v) => crate::nanbox::NanBox::number(v as f64),
+            Val::F32(v) => crate::nanbox::NanBox::number(f64::from(v)),
+            Val::F64(v) => crate::nanbox::NanBox::number(v),
+            // Reference values have no numeric image; the JS boundary marshals
+            // them via the host-id side table, so a bare `to_nanbox` maps every
+            // reference (null or not) to `null` as a safe fallback.
+            Val::FuncRef(_) | Val::ExternRef(_) => crate::nanbox::NanBox::null(),
+        }
+    }
+
+    /// Marshals a JS value (`NanBox`) into a WASM value of type `ty` — the
+    /// argument side of the boundary. Numbers and booleans convert; a JS `null`
+    /// maps to a null reference for the reference types; other combinations are
+    /// rejected (the host bridge handles non-null references via its side table).
+    #[must_use]
+    pub fn from_nanbox(v: crate::nanbox::NanBox, ty: ValType) -> Option<Val> {
+        use crate::nanbox::Unpacked;
+        if ty.is_ref() {
+            return match v.unpack() {
+                Unpacked::Null => Some(Val::default_of(ty)),
+                _ => None,
+            };
+        }
+        let n = match v.unpack() {
+            Unpacked::Number(n) => n,
+            Unpacked::Bool(b) => f64::from(u8::from(b)),
+            _ => return None,
+        };
+        Some(match ty {
+            ValType::I32 => Val::I32(num::js_to_int32(n)),
+            ValType::I64 => Val::I64(n as i64),
+            ValType::F32 => Val::F32(n as f32),
+            ValType::F64 => Val::F64(n),
+            ValType::FuncRef | ValType::ExternRef => return None,
+        })
+    }
+}
+
+/// A value type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ValType {
+    /// `i32`
+    I32,
+    /// `i64`
+    I64,
+    /// `f32`
+    F32,
+    /// `f64`
+    F64,
+    /// `funcref` (a reference to a function, or null)
+    FuncRef,
+    /// `externref` (an opaque host reference, or null)
+    ExternRef,
+}
+
+impl ValType {
+    /// Whether this is a reference type (`funcref`/`externref`).
+    #[must_use]
+    pub fn is_ref(self) -> bool {
+        matches!(self, ValType::FuncRef | ValType::ExternRef)
+    }
+
+    /// Whether this is a numeric type.
+    #[must_use]
+    pub fn is_num(self) -> bool {
+        !self.is_ref()
+    }
+}
+
+/// A function type `(params) -> (results)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FuncType {
+    /// Parameter types.
+    pub params: Vec<ValType>,
+    /// Result types.
+    pub results: Vec<ValType>,
+}
+
+/// A table type: element reference type + limits (min elements, optional max).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableType {
+    /// The table's element type (`funcref` or `externref`).
+    pub elem: ValType,
+    /// Minimum size, in elements.
+    pub min: u32,
+    /// Maximum size in elements, if the limits declared one.
+    pub max: Option<u32>,
+}
+
+/// A memory type: limits in 64 KiB pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemType {
+    /// Minimum size, in pages.
+    pub min: u32,
+    /// Maximum size in pages, if declared.
+    pub max: Option<u32>,
+}
+
+/// A global type: value type + mutability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlobalType {
+    /// The global's value type.
+    pub ty: ValType,
+    /// Whether `global.set` may write it.
+    pub mutable: bool,
+}
+
+/// What an import expects to be supplied with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportDesc {
+    /// A function of the given type index.
+    Func(u32),
+    /// A table.
+    Table(TableType),
+    /// A linear memory.
+    Memory(MemType),
+    /// A global.
+    Global(GlobalType),
+}
+
+/// A module import: `(module name, field name, descriptor)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Import {
+    /// The module namespace (`importObject[module]`).
+    pub module: String,
+    /// The field name (`importObject[module][name]`).
+    pub name: String,
+    /// What is imported.
+    pub desc: ImportDesc,
+}
+
+/// The kind of an export (also the external-kind byte of the binary format).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternKind {
+    /// A function.
+    Func = 0,
+    /// A table.
+    Table = 1,
+    /// A memory.
+    Memory = 2,
+    /// A global.
+    Global = 3,
+}
+
+/// A module export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Export {
+    /// The export name.
+    pub name: String,
+    /// What kind of entity is exported.
+    pub kind: ExternKind,
+    /// The index of the entity in its module index space.
+    pub index: u32,
+}
+
+/// One instruction of a constant expression (global initializers, segment
+/// offsets and element items).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ConstOp {
+    /// A numeric constant (`i32/i64/f32/f64.const`) as its type + untyped slot.
+    Const(ValType, u64),
+    /// `ref.null t`.
+    RefNull(ValType),
+    /// `ref.func x`.
+    RefFunc(u32),
+    /// `global.get x`.
+    GlobalGet(u32),
+    /// Extended-constant arithmetic (`i32/i64.add/sub/mul`), keyed by opcode.
+    Arith(u8),
+}
+
+/// A constant expression: a short straight-line instruction sequence.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct ConstExpr(pub(crate) Vec<ConstOp>);
+
+/// How an element segment is applied.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ElemMode {
+    /// Copied into `table` at `offset` during instantiation, then dropped.
+    Active { table: u32, offset: ConstExpr },
+    /// Kept for an explicit `table.init`.
+    Passive,
+    /// Only declares functions as reference-able; dropped at instantiation.
+    Declarative,
+}
+
+/// A decoded element segment.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ElemSegment {
+    pub(crate) mode: ElemMode,
+    pub(crate) ty: ValType,
+    pub(crate) items: Vec<ConstExpr>,
+}
+
+/// How a data segment is applied.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DataMode {
+    /// Copied into `mem` at `offset` during instantiation, then dropped.
+    Active { mem: u32, offset: ConstExpr },
+    /// Kept for an explicit `memory.init`.
+    Passive,
+}
+
+/// A decoded data segment.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DataSegment {
+    pub(crate) mode: DataMode,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// A branch target resolved at validation time: jump to `pc`, keeping the top
+/// `keep` operands and dropping everything above frame slot `height`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct BrTarget {
+    pub(crate) pc: u32,
+    pub(crate) height: u32,
+    pub(crate) keep: u32,
+}
+
+/// A memory access: the access kind (see `exec`) and the static offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MemArg {
+    pub(crate) op: u8,
+    pub(crate) offset: u32,
+}
+
+/// The lowered instruction set the interpreter executes. Structured control
+/// flow is gone: `block`/`loop` vanish, `if`/`else` become conditional and
+/// unconditional jumps, and every branch carries its resolved [`BrTarget`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Op {
+    Unreachable,
+    Br(BrTarget),
+    BrIf(BrTarget),
+    /// `br_table`: `len` targets at `start` in the function's target table
+    /// (the last one is the default).
+    BrTable {
+        start: u32,
+        len: u32,
+    },
+    /// Pop an `i32`; if it is zero, jump to the `pc`.
+    IfFalse(u32),
+    Jump(u32),
+    Return,
+    Call(u32),
+    CallIndirect {
+        ty: u32,
+        table: u32,
+    },
+    Drop,
+    Select,
+    LocalGet(u32),
+    LocalSet(u32),
+    LocalTee(u32),
+    GlobalGet(u32),
+    GlobalSet(u32),
+    TableGet(u32),
+    TableSet(u32),
+    Load(MemArg),
+    Store(MemArg),
+    MemorySize,
+    MemoryGrow,
+    Const(u64),
+    /// A numeric instruction, by its single-byte opcode (`0x45..=0xc4`).
+    Num(u8),
+    /// A saturating truncation (`0xfc 0..=7`).
+    TruncSat(u8),
+    RefNull,
+    RefIsNull,
+    RefFunc(u32),
+    MemoryInit(u32),
+    DataDrop(u32),
+    MemoryCopy,
+    MemoryFill,
+    TableInit {
+        table: u32,
+        elem: u32,
+    },
+    ElemDrop(u32),
+    TableCopy {
+        dst: u32,
+        src: u32,
+    },
+    TableGrow(u32),
+    TableSize(u32),
+    TableFill(u32),
+}
+
+/// A validated, lowered function body.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Code {
+    /// Declared locals beyond the parameters, in order.
+    pub(crate) locals: Vec<ValType>,
+    /// Parameter count.
+    pub(crate) n_params: u32,
+    /// Result count.
+    pub(crate) n_results: u32,
+    /// The lowered instructions.
+    pub(crate) ops: Vec<Op>,
+    /// `br_table` target lists, referenced by [`Op::BrTable`].
+    pub(crate) targets: Vec<BrTarget>,
+}
+
+/// A decoded and validated WebAssembly module, ready to instantiate.
+#[derive(Debug, Default, Clone)]
+pub struct Module {
+    pub(crate) types: Vec<FuncType>,
+    pub(crate) imports: Vec<Import>,
+    /// Type index of every function (imports first).
+    pub(crate) funcs: Vec<u32>,
+    pub(crate) n_func_imports: usize,
+    /// Every table (imports first).
+    pub(crate) tables: Vec<TableType>,
+    pub(crate) n_table_imports: usize,
+    /// Every memory (imports first).
+    pub(crate) mems: Vec<MemType>,
+    pub(crate) n_mem_imports: usize,
+    /// Every global's type (imports first).
+    pub(crate) globals: Vec<GlobalType>,
+    pub(crate) n_global_imports: usize,
+    /// Initializers of the module-defined globals.
+    pub(crate) global_inits: Vec<ConstExpr>,
+    pub(crate) exports: Vec<Export>,
+    pub(crate) start: Option<u32>,
+    pub(crate) elems: Vec<ElemSegment>,
+    pub(crate) datas: Vec<DataSegment>,
+    pub(crate) data_count: Option<u32>,
+    /// Lowered bodies of the module-defined functions.
+    pub(crate) code: Vec<Code>,
+    /// Post-MVP features the module uses (`FEATURE_*` bits).
+    pub(crate) features: u32,
+    /// Resource limits in force for this module: the decode-time caps applied
+    /// while decoding, and the run-time call-depth/fuel budget.
+    pub(crate) limits: crate::limits::WasmLimits,
+}
+
+impl Module {
+    /// Decodes and validates a WebAssembly binary module with the default
+    /// [`WasmLimits`](crate::limits::WasmLimits).
+    ///
+    /// # Errors
+    /// Returns `WasmRtError` on a malformed or invalid module.
+    pub fn decode(bytes: &[u8]) -> Result<Module, WasmRtError> {
+        Self::decode_with_limits(bytes, &crate::limits::WasmLimits::default())
+    }
+
+    /// Decodes and validates a WebAssembly binary module, enforcing `limits` on
+    /// the decode-time caps (memory pages, table elements, locals per function)
+    /// and recording them so execution uses the same call-depth/fuel budget.
+    ///
+    /// # Errors
+    /// Returns `WasmRtError` on a malformed or invalid module, or a declared
+    /// size that exceeds the supplied limits.
+    pub fn decode_with_limits(
+        bytes: &[u8],
+        limits: &crate::limits::WasmLimits,
+    ) -> Result<Module, WasmRtError> {
+        let (mut m, bodies) = decode::decode(bytes, limits)?;
+        validate::validate_module(&mut m, &bodies)?;
+        Ok(m)
+    }
+
+    /// The post-MVP features this module uses, as `FEATURE_*` bits.
+    #[must_use]
+    pub fn features(&self) -> u32 {
+        self.features
+    }
+
+    /// The resource limits this module was decoded with.
+    #[must_use]
+    pub fn limits(&self) -> &crate::limits::WasmLimits {
+        &self.limits
+    }
+
+    /// The type of function `index` (imports + defined), or `None`.
+    #[must_use]
+    pub fn func_type(&self, index: u32) -> Option<&FuncType> {
+        self.funcs
+            .get(index as usize)
+            .and_then(|t| self.types.get(*t as usize))
+    }
+
+    /// Every import, in declaration order.
+    #[must_use]
+    pub fn imports(&self) -> &[Import] {
+        &self.imports
+    }
+
+    /// Every export, in declaration order.
+    #[must_use]
+    pub fn exports(&self) -> &[Export] {
+        &self.exports
+    }
+
+    /// `(module, field)` of each *function* import, in declaration order (the
+    /// order host functions are bound in).
+    #[must_use]
+    pub fn import_names(&self) -> Vec<(&str, &str)> {
+        self.imports
+            .iter()
+            .filter(|i| matches!(i.desc, ImportDesc::Func(_)))
+            .map(|i| (i.module.as_str(), i.name.as_str()))
+            .collect()
+    }
+
+    /// `(module, field, type)` of each *global* import, in declaration order.
+    #[must_use]
+    pub fn global_import_names(&self) -> Vec<(&str, &str, ValType)> {
+        self.imports
+            .iter()
+            .filter_map(|i| match i.desc {
+                ImportDesc::Global(g) => Some((i.module.as_str(), i.name.as_str(), g.ty)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn exports_of(&self, kind: ExternKind) -> Vec<(&str, u32)> {
+        self.exports
+            .iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| (e.name.as_str(), e.index))
+            .collect()
+    }
+
+    /// The names of all exported functions, in declaration order.
+    #[must_use]
+    pub fn export_names(&self) -> Vec<&str> {
+        self.exports_of(ExternKind::Func)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect()
+    }
+
+    /// The `(name, global index)` of each exported global.
+    #[must_use]
+    pub fn global_exports(&self) -> Vec<(&str, u32)> {
+        self.exports_of(ExternKind::Global)
+    }
+
+    /// `(name, memory index)` of each exported memory.
+    #[must_use]
+    pub fn memory_exports(&self) -> Vec<(&str, u32)> {
+        self.exports_of(ExternKind::Memory)
+    }
+
+    /// `(name, table index)` of each exported table.
+    #[must_use]
+    pub fn table_exports(&self) -> Vec<(&str, u32)> {
+        self.exports_of(ExternKind::Table)
+    }
+
+    /// The element reference type of table `index` (imports + defined).
+    #[must_use]
+    pub fn table_type(&self, index: u32) -> Option<ValType> {
+        self.tables.get(index as usize).map(|t| t.elem)
+    }
+
+    /// Whether global `index` (imports + defined) is declared mutable.
+    #[must_use]
+    pub fn global_is_mutable(&self, index: u32) -> bool {
+        self.globals.get(index as usize).is_some_and(|g| g.mutable)
+    }
+
+    /// Every export's `(name, kind)` (kind: 0=function, 1=table, 2=memory,
+    /// 3=global) — backing `WebAssembly.Module.exports`.
+    #[must_use]
+    pub fn export_descriptors(&self) -> Vec<(&str, u8)> {
+        self.exports
+            .iter()
+            .map(|e| (e.name.as_str(), e.kind as u8))
+            .collect()
+    }
+
+    /// Every import's `(module, field, kind)` — `WebAssembly.Module.imports`.
+    #[must_use]
+    pub fn import_descriptors(&self) -> Vec<(&str, &str, u8)> {
+        self.imports
+            .iter()
+            .map(|i| {
+                let k = match i.desc {
+                    ImportDesc::Func(_) => 0,
+                    ImportDesc::Table(_) => 1,
+                    ImportDesc::Memory(_) => 2,
+                    ImportDesc::Global(_) => 3,
+                };
+                (i.module.as_str(), i.name.as_str(), k)
+            })
+            .collect()
+    }
+
+    /// The index of an exported *function*, or `None`.
+    #[must_use]
+    pub fn export(&self, name: &str) -> Option<u32> {
+        self.exports
+            .iter()
+            .find(|e| e.name == name && e.kind == ExternKind::Func)
+            .map(|e| e.index)
+    }
+
+    /// The number of function imports.
+    #[must_use]
+    pub fn n_imported_funcs(&self) -> usize {
+        self.n_func_imports
+    }
+
+    /// The number of global imports.
+    #[must_use]
+    pub fn n_imported_globals(&self) -> usize {
+        self.n_global_imports
+    }
+
+    /// Whether the module imports its linear memory.
+    #[must_use]
+    pub fn imports_memory(&self) -> bool {
+        self.n_mem_imports != 0
+    }
+
+    /// The module's first memory type (imported or defined), if any.
+    #[must_use]
+    pub fn memory_type(&self) -> Option<MemType> {
+        self.mems.first().copied()
+    }
+
+    /// Calls function `index` with `args` over a fresh, throwaway instance.
+    ///
+    /// # Errors
+    /// Returns `WasmRtError` on instantiation failure, a type mismatch or a trap.
+    pub fn call(&self, index: u32, args: &[Val]) -> Result<Vec<Val>, WasmRtError> {
+        let mut inst = Instance::with_stub_imports(self)?;
+        inst.call(index, args)
+    }
+}
+
+#[cfg(test)]
+mod tests;

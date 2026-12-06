@@ -105,7 +105,8 @@ fn ref_func_table_set_call_indirect() {
     let funcs = section(3, &wvec(&[vec![0x00], vec![0x00]]));
     // table 0: funcref, min 1
     let tables = section(4, &wvec(&[vec![FUNCREF, 0x00, 0x01]]));
-    let exports = section(7, &wvec(&[export("run", 0x00, 1)]));
+    // Exporting f0 also *declares* it, which `ref.func 0` requires (C.refs).
+    let exports = section(7, &wvec(&[export("run", 0x00, 1), export("add", 0x00, 0)]));
     // f0: local.get 0 local.get 1 i32.add
     let add = body(&[], &[0x20, 0x00, 0x20, 0x01, 0x6a]);
     // f1: i32.const 0; ref.func 0; table.set 0; get a; get b; i32.const 0;

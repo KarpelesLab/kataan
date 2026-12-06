@@ -1,0 +1,1123 @@
+//! The store (every runtime entity, shared by all instances in it) and the
+//! interpreter over lowered code.
+//!
+//! Values live in one untyped `u64` slot stack; a call frame is a base pointer
+//! into it (parameters, then locals, then operands). Wasm→wasm calls push a
+//! [`Frame`] instead of recursing, so deep wasm recursion is bounded by the
+//! configured call depth, never by the native stack.
+
+use super::num;
+use super::{
+    ConstExpr, ConstOp, DataMode, ElemMode, ExternKind, FuncType, GlobalType, ImportDesc,
+    ImportHost, MemType, Module, NULL_REF, Op, PAGE_SIZE, TableType, Val, ValType, WasmRtError,
+};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ops::Deref;
+
+/// The total operand-stack budget, in slots, across all frames of one call.
+const MAX_STACK_SLOTS: usize = 1 << 22;
+
+/// A function instance.
+#[derive(Debug, Clone)]
+pub(crate) enum FuncInst {
+    /// A wasm function: the defining instance and its defined-function index.
+    Wasm { inst: u32, code: u32, ty: FuncType },
+    /// A host function, dispatched through the [`ImportHost`] by `id`.
+    Host { id: u32, ty: FuncType },
+}
+
+impl FuncInst {
+    fn ty(&self) -> &FuncType {
+        match self {
+            FuncInst::Wasm { ty, .. } | FuncInst::Host { ty, .. } => ty,
+        }
+    }
+}
+
+/// A table instance.
+#[derive(Debug, Clone)]
+pub(crate) struct TableInst {
+    pub(crate) elems: Vec<u64>,
+    pub(crate) ty: ValType,
+    pub(crate) max: Option<u32>,
+}
+
+/// A linear-memory instance.
+#[derive(Debug, Clone)]
+pub(crate) struct MemInst {
+    pub(crate) data: Vec<u8>,
+    pub(crate) max: Option<u32>,
+}
+
+/// A global instance.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GlobalInst {
+    pub(crate) val: u64,
+    pub(crate) ty: GlobalType,
+}
+
+/// An element-segment instance (emptied by `elem.drop`).
+#[derive(Debug, Clone)]
+pub(crate) struct ElemInst {
+    pub(crate) items: Vec<u64>,
+}
+
+/// The address maps of one module instance.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InstData {
+    pub(crate) funcs: Vec<u32>,
+    pub(crate) tables: Vec<u32>,
+    pub(crate) mems: Vec<u32>,
+    pub(crate) globals: Vec<u32>,
+    pub(crate) elems: Vec<u32>,
+    pub(crate) datas: Vec<u32>,
+}
+
+/// An external value: the store address of a function, table, memory or global
+/// (what an import is satisfied with, and what an export resolves to).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Extern {
+    /// A function address.
+    Func(u32),
+    /// A table address.
+    Table(u32),
+    /// A memory address.
+    Memory(u32),
+    /// A global address.
+    Global(u32),
+}
+
+/// Why instantiation failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstantiateError {
+    /// The supplied imports don't match the module's import declarations.
+    Link(WasmRtError),
+    /// A trap during segment initialization or the start function.
+    Trap(WasmRtError),
+}
+
+impl InstantiateError {
+    /// The underlying error, whichever phase it came from.
+    #[must_use]
+    pub fn error(&self) -> &WasmRtError {
+        match self {
+            InstantiateError::Link(e) | InstantiateError::Trap(e) => e,
+        }
+    }
+}
+
+/// A WebAssembly store: every function, table, memory, global and segment
+/// instance, plus the module instances that reference them. `M` is how the
+/// store holds each instance's module (a borrow `&Module` or an owning
+/// `Rc<Module>`).
+pub struct Store<M: Deref<Target = Module>> {
+    pub(crate) modules: Vec<M>,
+    pub(crate) instances: Vec<InstData>,
+    pub(crate) funcs: Vec<FuncInst>,
+    pub(crate) tables: Vec<TableInst>,
+    pub(crate) mems: Vec<MemInst>,
+    pub(crate) globals: Vec<GlobalInst>,
+    pub(crate) elems: Vec<ElemInst>,
+    pub(crate) datas: Vec<Vec<u8>>,
+    pub(crate) limits: crate::limits::WasmLimits,
+}
+
+fn trap<T>(m: &'static str) -> Result<T, WasmRtError> {
+    Err(WasmRtError(m))
+}
+
+/// Grows `data` by `delta` pages within `max` (and the 4 GiB / configured
+/// caps), returning the old page count or `None` on failure.
+fn grow_memory(m: &mut MemInst, delta: u32, limits: &crate::limits::WasmLimits) -> Option<u32> {
+    let old = (m.data.len() / PAGE_SIZE) as u32;
+    let new = old.checked_add(delta)?;
+    let cap = m
+        .max
+        .unwrap_or(super::decode::MAX_PAGES)
+        .min(super::decode::MAX_PAGES)
+        .min(limits.max_mem_pages);
+    if new > cap {
+        return None;
+    }
+    let bytes = (new as usize).checked_mul(PAGE_SIZE)?;
+    let extra = bytes - m.data.len();
+    if m.data.try_reserve_exact(extra).is_err() {
+        return None;
+    }
+    m.data.resize(bytes, 0);
+    Some(old)
+}
+
+fn grow_table(
+    t: &mut TableInst,
+    delta: u32,
+    init: u64,
+    limits: &crate::limits::WasmLimits,
+) -> Option<u32> {
+    let old = t.elems.len() as u32;
+    let new = old.checked_add(delta)?;
+    let cap = t.max.unwrap_or(u32::MAX).min(limits.max_table_elems);
+    if new > cap {
+        return None;
+    }
+    if t.elems.try_reserve_exact(delta as usize).is_err() {
+        return None;
+    }
+    t.elems.resize(new as usize, init);
+    Some(old)
+}
+
+fn new_memory(ty: MemType, limits: &crate::limits::WasmLimits) -> Result<MemInst, WasmRtError> {
+    if ty.min > limits.max_mem_pages {
+        return trap("memory size exceeds limit");
+    }
+    let bytes = (ty.min as usize)
+        .checked_mul(PAGE_SIZE)
+        .ok_or(WasmRtError("memory size overflow"))?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(bytes)
+        .map_err(|_| WasmRtError("out of memory"))?;
+    data.resize(bytes, 0);
+    Ok(MemInst { data, max: ty.max })
+}
+
+impl<M: Deref<Target = Module>> Store<M> {
+    /// An empty store whose executions use `limits` (call depth, fuel, caps).
+    #[must_use]
+    pub fn new(limits: crate::limits::WasmLimits) -> Self {
+        Store {
+            modules: Vec::new(),
+            instances: Vec::new(),
+            funcs: Vec::new(),
+            tables: Vec::new(),
+            mems: Vec::new(),
+            globals: Vec::new(),
+            elems: Vec::new(),
+            datas: Vec::new(),
+            limits,
+        }
+    }
+
+    /// Allocates a host function of type `ty`; calls to it are dispatched to
+    /// the [`ImportHost`] with `id`. Returns its address.
+    pub fn alloc_host_func(&mut self, ty: FuncType, id: u32) -> u32 {
+        self.funcs.push(FuncInst::Host { id, ty });
+        (self.funcs.len() - 1) as u32
+    }
+
+    /// Allocates a table of `ty` with every slot set to `init`.
+    ///
+    /// # Errors
+    /// If `init` doesn't match the element type or the size exceeds the caps.
+    pub fn alloc_table(&mut self, ty: &TableType, init: Val) -> Result<u32, WasmRtError> {
+        if init.val_type() != ty.elem {
+            return trap("type mismatch");
+        }
+        if ty.min > self.limits.max_table_elems {
+            return trap("table size exceeds limit");
+        }
+        self.tables.push(TableInst {
+            elems: vec![init.to_slot(); ty.min as usize],
+            ty: ty.elem,
+            max: ty.max,
+        });
+        Ok((self.tables.len() - 1) as u32)
+    }
+
+    /// Allocates a zero-filled memory of `ty`.
+    ///
+    /// # Errors
+    /// If the size exceeds the caps or cannot be allocated.
+    pub fn alloc_memory(&mut self, ty: MemType) -> Result<u32, WasmRtError> {
+        let m = new_memory(ty, &self.limits)?;
+        self.mems.push(m);
+        Ok((self.mems.len() - 1) as u32)
+    }
+
+    /// Allocates a memory holding exactly `bytes` (whose length should be a
+    /// multiple of the page size), with an optional page maximum.
+    pub fn alloc_memory_from(&mut self, bytes: Vec<u8>, max: Option<u32>) -> u32 {
+        self.mems.push(MemInst { data: bytes, max });
+        (self.mems.len() - 1) as u32
+    }
+
+    /// Allocates a global of `ty` holding `val`.
+    ///
+    /// # Errors
+    /// If `val`'s type doesn't match.
+    pub fn alloc_global(&mut self, ty: GlobalType, val: Val) -> Result<u32, WasmRtError> {
+        if val.val_type() != ty.ty {
+            return trap("type mismatch");
+        }
+        self.globals.push(GlobalInst {
+            val: val.to_slot(),
+            ty,
+        });
+        Ok((self.globals.len() - 1) as u32)
+    }
+
+    /// The type of function `addr`.
+    #[must_use]
+    pub fn func_type(&self, addr: u32) -> Option<&FuncType> {
+        self.funcs.get(addr as usize).map(FuncInst::ty)
+    }
+
+    /// The type and current value of global `addr`.
+    #[must_use]
+    pub fn global(&self, addr: u32) -> Option<(GlobalType, Val)> {
+        self.globals
+            .get(addr as usize)
+            .map(|g| (g.ty, Val::from_slot(g.val, g.ty.ty)))
+    }
+
+    /// Overwrites global `addr` (regardless of mutability — host access).
+    ///
+    /// # Errors
+    /// If the address or the value's type is wrong.
+    pub fn set_global(&mut self, addr: u32, v: Val) -> Result<(), WasmRtError> {
+        let g = self
+            .globals
+            .get_mut(addr as usize)
+            .ok_or(WasmRtError("unknown global"))?;
+        if g.ty.ty != v.val_type() {
+            return trap("type mismatch");
+        }
+        g.val = v.to_slot();
+        Ok(())
+    }
+
+    /// The bytes of memory `addr`.
+    #[must_use]
+    pub fn memory(&self, addr: u32) -> Option<&[u8]> {
+        self.mems.get(addr as usize).map(|m| m.data.as_slice())
+    }
+
+    /// The bytes of memory `addr`, mutable.
+    pub fn memory_mut(&mut self, addr: u32) -> Option<&mut Vec<u8>> {
+        self.mems.get_mut(addr as usize).map(|m| &mut m.data)
+    }
+
+    /// The declared page maximum of memory `addr`.
+    #[must_use]
+    pub fn memory_max(&self, addr: u32) -> Option<u32> {
+        self.mems.get(addr as usize).and_then(|m| m.max)
+    }
+
+    /// Grows memory `addr` by `delta` pages; the old size in pages, or `None`.
+    pub fn grow_memory(&mut self, addr: u32, delta: u32) -> Option<u32> {
+        let limits = self.limits;
+        grow_memory(self.mems.get_mut(addr as usize)?, delta, &limits)
+    }
+
+    /// Table `addr`'s element type, current size and maximum.
+    #[must_use]
+    pub fn table_info(&self, addr: u32) -> Option<(ValType, u32, Option<u32>)> {
+        self.tables
+            .get(addr as usize)
+            .map(|t| (t.ty, t.elems.len() as u32, t.max))
+    }
+
+    /// Element `i` of table `addr`.
+    #[must_use]
+    pub fn table_get(&self, addr: u32, i: u32) -> Option<Val> {
+        let t = self.tables.get(addr as usize)?;
+        t.elems.get(i as usize).map(|s| Val::from_slot(*s, t.ty))
+    }
+
+    /// Sets element `i` of table `addr`.
+    ///
+    /// # Errors
+    /// Out-of-range address/index, or a value of the wrong type.
+    pub fn table_set(&mut self, addr: u32, i: u32, v: Val) -> Result<(), WasmRtError> {
+        let t = self
+            .tables
+            .get_mut(addr as usize)
+            .ok_or(WasmRtError("unknown table"))?;
+        if t.ty != v.val_type() {
+            return trap("type mismatch");
+        }
+        *t.elems
+            .get_mut(i as usize)
+            .ok_or(WasmRtError("out of bounds table access"))? = v.to_slot();
+        Ok(())
+    }
+
+    /// Grows table `addr` by `delta` slots set to `init`; the old size, or
+    /// `None` if the growth is refused.
+    pub fn grow_table(&mut self, addr: u32, delta: u32, init: Val) -> Option<u32> {
+        let limits = self.limits;
+        let t = self.tables.get_mut(addr as usize)?;
+        if t.ty != init.val_type() {
+            return None;
+        }
+        grow_table(t, delta, init.to_slot(), &limits)
+    }
+
+    /// The module of instance `inst`.
+    #[must_use]
+    pub fn instance_module(&self, inst: u32) -> Option<&Module> {
+        self.modules.get(inst as usize).map(|m| &**m)
+    }
+
+    /// Resolves export `name` of instance `inst`.
+    #[must_use]
+    pub fn export(&self, inst: u32, name: &str) -> Option<Extern> {
+        let m = self.modules.get(inst as usize)?;
+        let d = &self.instances[inst as usize];
+        let e = m.exports.iter().find(|e| e.name == name)?;
+        let i = e.index as usize;
+        Some(match e.kind {
+            ExternKind::Func => Extern::Func(d.funcs[i]),
+            ExternKind::Table => Extern::Table(d.tables[i]),
+            ExternKind::Memory => Extern::Memory(d.mems[i]),
+            ExternKind::Global => Extern::Global(d.globals[i]),
+        })
+    }
+
+    /// The store address of instance `inst`'s function `index`.
+    #[must_use]
+    pub fn instance_func(&self, inst: u32, index: u32) -> Option<u32> {
+        self.instances
+            .get(inst as usize)?
+            .funcs
+            .get(index as usize)
+            .copied()
+    }
+
+    /// The store address of instance `inst`'s memory `index`.
+    #[must_use]
+    pub fn instance_memory(&self, inst: u32, index: u32) -> Option<u32> {
+        self.instances
+            .get(inst as usize)?
+            .mems
+            .get(index as usize)
+            .copied()
+    }
+
+    /// The store address of instance `inst`'s table `index`.
+    #[must_use]
+    pub fn instance_table(&self, inst: u32, index: u32) -> Option<u32> {
+        self.instances
+            .get(inst as usize)?
+            .tables
+            .get(index as usize)
+            .copied()
+    }
+
+    /// The store address of instance `inst`'s global `index`.
+    #[must_use]
+    pub fn instance_global(&self, inst: u32, index: u32) -> Option<u32> {
+        self.instances
+            .get(inst as usize)?
+            .globals
+            .get(index as usize)
+            .copied()
+    }
+
+    /// Whether data segment `index` of instance `inst` has been dropped.
+    #[must_use]
+    pub(crate) fn data_dropped(&self, inst: u32, index: usize) -> bool {
+        self.instances
+            .get(inst as usize)
+            .and_then(|d| d.datas.get(index))
+            .is_none_or(|a| self.datas[*a as usize].is_empty())
+    }
+
+    /// Checks that `ext` satisfies import `desc` (the spec's extern subtyping).
+    fn check_import(&self, m: &Module, desc: &ImportDesc, ext: Extern) -> Result<(), WasmRtError> {
+        let bad = WasmRtError("incompatible import type");
+        let limits_ok = |cur: u32, max: Option<u32>, want_min: u32, want_max: Option<u32>| {
+            cur >= want_min
+                && match want_max {
+                    None => true,
+                    Some(wm) => max.is_some_and(|x| x <= wm),
+                }
+        };
+        match (desc, ext) {
+            (ImportDesc::Func(t), Extern::Func(a)) => {
+                let want = &m.types[*t as usize];
+                let have = self.func_type(a).ok_or(bad.clone())?;
+                if want != have {
+                    return Err(bad);
+                }
+            }
+            (ImportDesc::Table(tt), Extern::Table(a)) => {
+                let t = self.tables.get(a as usize).ok_or(bad.clone())?;
+                if t.ty != tt.elem || !limits_ok(t.elems.len() as u32, t.max, tt.min, tt.max) {
+                    return Err(bad);
+                }
+            }
+            (ImportDesc::Memory(mt), Extern::Memory(a)) => {
+                let mm = self.mems.get(a as usize).ok_or(bad.clone())?;
+                let pages = (mm.data.len() / PAGE_SIZE) as u32;
+                if !limits_ok(pages, mm.max, mt.min, mt.max) {
+                    return Err(bad);
+                }
+            }
+            (ImportDesc::Global(gt), Extern::Global(a)) => {
+                let g = self.globals.get(a as usize).ok_or(bad.clone())?;
+                if g.ty != *gt {
+                    return Err(bad);
+                }
+            }
+            _ => return Err(bad),
+        }
+        Ok(())
+    }
+
+    fn eval_const(&self, d: &InstData, e: &ConstExpr) -> u64 {
+        let mut st: Vec<u64> = Vec::with_capacity(2);
+        for op in &e.0 {
+            match *op {
+                ConstOp::Const(_, v) => st.push(v),
+                ConstOp::RefNull(_) => st.push(NULL_REF),
+                ConstOp::RefFunc(f) => st.push(u64::from(d.funcs[f as usize])),
+                ConstOp::GlobalGet(g) => st.push(self.globals[d.globals[g as usize] as usize].val),
+                ConstOp::Arith(op) => {
+                    let b = st.pop().unwrap_or(0);
+                    let a = st.pop().unwrap_or(0);
+                    st.push(num::binary(op, a, b).unwrap_or(0));
+                }
+            }
+        }
+        st.pop().unwrap_or(0)
+    }
+
+    /// Instantiates `module` against `imports` (one [`Extern`] per import, in
+    /// declaration order): allocates its entities, applies active segments
+    /// and runs the start function (host imports dispatch through `host`).
+    /// Returns the new instance's index.
+    ///
+    /// # Errors
+    /// [`InstantiateError::Link`] if the imports don't match;
+    /// [`InstantiateError::Trap`] if segment initialization or the start
+    /// function traps (entities allocated before the trap stay in the store,
+    /// as the spec requires).
+    pub fn instantiate(
+        &mut self,
+        module: M,
+        imports: &[Extern],
+        host: ImportHost,
+    ) -> Result<u32, InstantiateError> {
+        let m: &Module = &module;
+        if imports.len() != m.imports.len() {
+            return Err(InstantiateError::Link(WasmRtError("import count mismatch")));
+        }
+        let mut d = InstData::default();
+        for (imp, ext) in m.imports.iter().zip(imports) {
+            self.check_import(m, &imp.desc, *ext)
+                .map_err(InstantiateError::Link)?;
+            match *ext {
+                Extern::Func(a) => d.funcs.push(a),
+                Extern::Table(a) => d.tables.push(a),
+                Extern::Memory(a) => d.mems.push(a),
+                Extern::Global(a) => d.globals.push(a),
+            }
+        }
+        let inst = self.instances.len() as u32;
+        for (i, &t) in m.funcs[m.n_func_imports..].iter().enumerate() {
+            self.funcs.push(FuncInst::Wasm {
+                inst,
+                code: i as u32,
+                ty: m.types[t as usize].clone(),
+            });
+            d.funcs.push((self.funcs.len() - 1) as u32);
+        }
+        for t in &m.tables[m.n_table_imports..] {
+            if t.min > self.limits.max_table_elems {
+                return Err(InstantiateError::Trap(WasmRtError(
+                    "table size exceeds limit",
+                )));
+            }
+            self.tables.push(TableInst {
+                elems: vec![NULL_REF; t.min as usize],
+                ty: t.elem,
+                max: t.max,
+            });
+            d.tables.push((self.tables.len() - 1) as u32);
+        }
+        for mt in &m.mems[m.n_mem_imports..] {
+            let mem = new_memory(*mt, &self.limits).map_err(InstantiateError::Trap)?;
+            self.mems.push(mem);
+            d.mems.push((self.mems.len() - 1) as u32);
+        }
+        for (i, init) in m.global_inits.iter().enumerate() {
+            let val = self.eval_const(&d, init);
+            self.globals.push(GlobalInst {
+                val,
+                ty: m.globals[m.n_global_imports + i],
+            });
+            d.globals.push((self.globals.len() - 1) as u32);
+        }
+        for e in &m.elems {
+            let items = e.items.iter().map(|x| self.eval_const(&d, x)).collect();
+            self.elems.push(ElemInst { items });
+            d.elems.push((self.elems.len() - 1) as u32);
+        }
+        for ds in &m.datas {
+            self.datas.push(ds.bytes.clone());
+            d.datas.push((self.datas.len() - 1) as u32);
+        }
+        // Active segment offsets are evaluated now (globals are final).
+        let elem_offsets: Vec<Option<(u32, u32)>> = m
+            .elems
+            .iter()
+            .map(|e| match &e.mode {
+                ElemMode::Active { table, offset } => {
+                    Some((*table, self.eval_const(&d, offset) as u32))
+                }
+                _ => None,
+            })
+            .collect();
+        let data_offsets: Vec<Option<(u32, u32)>> = m
+            .datas
+            .iter()
+            .map(|ds| match &ds.mode {
+                DataMode::Active { mem, offset } => {
+                    Some((*mem, self.eval_const(&d, offset) as u32))
+                }
+                DataMode::Passive => None,
+            })
+            .collect();
+        let start = m.start;
+        let declarative: Vec<bool> = m
+            .elems
+            .iter()
+            .map(|e| matches!(e.mode, ElemMode::Declarative))
+            .collect();
+        self.instances.push(d);
+        self.modules.push(module);
+
+        for (i, off) in elem_offsets.iter().enumerate() {
+            if let Some((table, offset)) = *off {
+                let n = self.elems[self.instances[inst as usize].elems[i] as usize]
+                    .items
+                    .len() as u32;
+                self.table_init(inst, table, i as u32, offset, 0, n)
+                    .map_err(InstantiateError::Trap)?;
+                self.drop_elem(inst, i as u32);
+            } else if declarative[i] {
+                self.drop_elem(inst, i as u32);
+            }
+        }
+        for (i, off) in data_offsets.iter().enumerate() {
+            if let Some((mem, offset)) = *off {
+                let n = self.datas[self.instances[inst as usize].datas[i] as usize].len() as u32;
+                self.memory_init(inst, mem, i as u32, offset, 0, n)
+                    .map_err(InstantiateError::Trap)?;
+                self.drop_data(inst, i as u32);
+            }
+        }
+        if let Some(s) = start {
+            let addr = self.instances[inst as usize].funcs[s as usize];
+            self.invoke(addr, &[], host)
+                .map_err(InstantiateError::Trap)?;
+        }
+        Ok(inst)
+    }
+
+    fn drop_elem(&mut self, inst: u32, e: u32) {
+        let a = self.instances[inst as usize].elems[e as usize];
+        self.elems[a as usize].items = Vec::new();
+    }
+
+    fn drop_data(&mut self, inst: u32, x: u32) {
+        let a = self.instances[inst as usize].datas[x as usize];
+        self.datas[a as usize] = Vec::new();
+    }
+
+    fn table_init(
+        &mut self,
+        inst: u32,
+        table: u32,
+        elem: u32,
+        d: u32,
+        s: u32,
+        n: u32,
+    ) -> Result<(), WasmRtError> {
+        let di = &self.instances[inst as usize];
+        let ta = di.tables[table as usize] as usize;
+        let ea = di.elems[elem as usize] as usize;
+        table_init(&mut self.tables[ta], &self.elems[ea], d, s, n)
+    }
+
+    fn memory_init(
+        &mut self,
+        inst: u32,
+        mem: u32,
+        x: u32,
+        d: u32,
+        s: u32,
+        n: u32,
+    ) -> Result<(), WasmRtError> {
+        let di = &self.instances[inst as usize];
+        let ma = di.mems[mem as usize] as usize;
+        let da = di.datas[x as usize] as usize;
+        memory_init(&mut self.mems[ma], &self.datas[da], d, s, n)
+    }
+
+    /// Invokes function `addr` with `args`, dispatching host functions through
+    /// `host`. The arguments must match the function's parameter types.
+    ///
+    /// # Errors
+    /// A type mismatch, or a trap.
+    pub fn invoke(
+        &mut self,
+        addr: u32,
+        args: &[Val],
+        host: ImportHost,
+    ) -> Result<Vec<Val>, WasmRtError> {
+        let ty = self
+            .funcs
+            .get(addr as usize)
+            .ok_or(WasmRtError("no such function"))?
+            .ty()
+            .clone();
+        if args.len() != ty.params.len() {
+            return trap("argument count mismatch");
+        }
+        if args.iter().zip(&ty.params).any(|(a, t)| a.val_type() != *t) {
+            return trap("argument type mismatch");
+        }
+        let mut stack: Vec<u64> = args.iter().map(|a| a.to_slot()).collect();
+        self.execute(addr, &mut stack, host)?;
+        let n = ty.results.len();
+        if stack.len() < n {
+            return trap("missing results");
+        }
+        let base = stack.len() - n;
+        Ok(ty
+            .results
+            .iter()
+            .zip(&stack[base..])
+            .map(|(t, s)| Val::from_slot(*s, *t))
+            .collect())
+    }
+
+    /// Runs function `entry` whose arguments are on top of `stack`, leaving
+    /// its results there.
+    #[allow(clippy::too_many_lines)]
+    fn execute(
+        &mut self,
+        entry: u32,
+        stack: &mut Vec<u64>,
+        host: ImportHost,
+    ) -> Result<(), WasmRtError> {
+        let Store {
+            modules,
+            instances,
+            funcs,
+            tables,
+            mems,
+            globals,
+            elems,
+            datas,
+            limits,
+        } = self;
+        let limits = *limits;
+        let metered = limits.fuel.is_some();
+        let mut fuel = limits.fuel.unwrap_or(u64::MAX);
+        let max_depth = limits.max_call_depth.max(1) as usize;
+
+        let (mut inst, mut code_idx) = match &funcs[entry as usize] {
+            FuncInst::Host { id, ty } => {
+                return call_host(*id, ty, stack, host);
+            }
+            FuncInst::Wasm { inst, code, .. } => (*inst as usize, *code as usize),
+        };
+
+        struct Frame {
+            inst: u32,
+            code: u32,
+            pc: u32,
+            fp: u32,
+        }
+        let mut frames: Vec<Frame> = Vec::new();
+
+        let mut module: &Module = &modules[inst];
+        let mut code = &module.code[code_idx];
+        let mut idata = &instances[inst];
+        let mut fp = stack.len() - code.n_params as usize;
+        if stack.len() + code.locals.len() > MAX_STACK_SLOTS {
+            return trap("call stack exhausted");
+        }
+        for t in &code.locals {
+            stack.push(Val::default_of(*t).to_slot());
+        }
+        let mut pc = 0usize;
+
+        macro_rules! pop {
+            () => {
+                stack.pop().unwrap_or_default()
+            };
+        }
+        macro_rules! mem {
+            () => {
+                &mut mems[idata.mems[0] as usize]
+            };
+        }
+        macro_rules! branch {
+            ($t:expr) => {{
+                let t = $t;
+                let dst = fp + t.height as usize;
+                let keep = t.keep as usize;
+                let len = stack.len();
+                if keep != 0 && dst + keep != len {
+                    stack.copy_within(len - keep..len, dst);
+                }
+                stack.truncate(dst + keep);
+                pc = t.pc as usize;
+            }};
+        }
+
+        loop {
+            if metered {
+                fuel = match fuel.checked_sub(1) {
+                    Some(f) => f,
+                    None => return trap("out of fuel"),
+                };
+            }
+            let op = code.ops[pc];
+            pc += 1;
+            match op {
+                Op::Unreachable => return trap("unreachable"),
+                Op::Br(t) => branch!(t),
+                Op::BrIf(t) => {
+                    if pop!() as u32 != 0 {
+                        branch!(t);
+                    }
+                }
+                Op::BrTable { start, len } => {
+                    let i = pop!() as u32;
+                    let k = if i < len - 1 { i } else { len - 1 };
+                    let t = code.targets[(start + k) as usize];
+                    branch!(t);
+                }
+                Op::IfFalse(target) => {
+                    if pop!() as u32 == 0 {
+                        pc = target as usize;
+                    }
+                }
+                Op::Jump(target) => pc = target as usize,
+                Op::Return => {
+                    let n = code.n_results as usize;
+                    let len = stack.len();
+                    if n != 0 && fp + n != len {
+                        stack.copy_within(len - n..len, fp);
+                    }
+                    stack.truncate(fp + n);
+                    match frames.pop() {
+                        None => return Ok(()),
+                        Some(f) => {
+                            inst = f.inst as usize;
+                            code_idx = f.code as usize;
+                            module = &modules[inst];
+                            code = &module.code[code_idx];
+                            idata = &instances[inst];
+                            pc = f.pc as usize;
+                            fp = f.fp as usize;
+                        }
+                    }
+                }
+                Op::Call(_) | Op::CallIndirect { .. } => {
+                    let addr = if let Op::Call(f) = op {
+                        idata.funcs[f as usize]
+                    } else if let Op::CallIndirect { ty, table } = op {
+                        let i = pop!() as u32;
+                        let t = &tables[idata.tables[table as usize] as usize];
+                        let slot = *t
+                            .elems
+                            .get(i as usize)
+                            .ok_or(WasmRtError("undefined element"))?;
+                        if slot == NULL_REF {
+                            return trap("uninitialized element");
+                        }
+                        let a = slot as u32;
+                        if funcs[a as usize].ty() != &module.types[ty as usize] {
+                            return trap("indirect call type mismatch");
+                        }
+                        a
+                    } else {
+                        0
+                    };
+                    match &funcs[addr as usize] {
+                        FuncInst::Host { id, ty } => call_host(*id, ty, stack, host)?,
+                        FuncInst::Wasm {
+                            inst: ni, code: nc, ..
+                        } => {
+                            if frames.len() + 1 >= max_depth {
+                                return trap("call stack exhausted");
+                            }
+                            frames.push(Frame {
+                                inst: inst as u32,
+                                code: code_idx as u32,
+                                pc: pc as u32,
+                                fp: fp as u32,
+                            });
+                            inst = *ni as usize;
+                            code_idx = *nc as usize;
+                            module = &modules[inst];
+                            code = &module.code[code_idx];
+                            idata = &instances[inst];
+                            fp = stack.len() - code.n_params as usize;
+                            if stack.len() + code.locals.len() > MAX_STACK_SLOTS {
+                                return trap("call stack exhausted");
+                            }
+                            for t in &code.locals {
+                                stack.push(if t.is_ref() { NULL_REF } else { 0 });
+                            }
+                            pc = 0;
+                        }
+                    }
+                }
+                Op::Drop => {
+                    stack.pop();
+                }
+                Op::Select => {
+                    let c = pop!() as u32;
+                    let b = pop!();
+                    if c == 0
+                        && let Some(top) = stack.last_mut()
+                    {
+                        *top = b;
+                    }
+                }
+                Op::LocalGet(i) => {
+                    let v = stack[fp + i as usize];
+                    stack.push(v);
+                }
+                Op::LocalSet(i) => {
+                    let v = pop!();
+                    stack[fp + i as usize] = v;
+                }
+                Op::LocalTee(i) => {
+                    let v = *stack.last().unwrap_or(&0);
+                    stack[fp + i as usize] = v;
+                }
+                Op::GlobalGet(i) => stack.push(globals[idata.globals[i as usize] as usize].val),
+                Op::GlobalSet(i) => {
+                    let v = pop!();
+                    globals[idata.globals[i as usize] as usize].val = v;
+                }
+                Op::TableGet(t) => {
+                    let i = pop!() as u32;
+                    let tb = &tables[idata.tables[t as usize] as usize];
+                    let v = *tb
+                        .elems
+                        .get(i as usize)
+                        .ok_or(WasmRtError("out of bounds table access"))?;
+                    stack.push(v);
+                }
+                Op::TableSet(t) => {
+                    let v = pop!();
+                    let i = pop!() as u32;
+                    let tb = &mut tables[idata.tables[t as usize] as usize];
+                    *tb.elems
+                        .get_mut(i as usize)
+                        .ok_or(WasmRtError("out of bounds table access"))? = v;
+                }
+                Op::Load(ma) => {
+                    let base = pop!() as u32;
+                    let data = &mem!().data;
+                    let ea = u64::from(base) + u64::from(ma.offset);
+                    let size: u64 = match ma.op {
+                        0x29 | 0x2b => 8,
+                        0x28 | 0x2a | 0x34 | 0x35 => 4,
+                        0x2e | 0x2f | 0x32 | 0x33 => 2,
+                        _ => 1,
+                    };
+                    if ea + size > data.len() as u64 {
+                        return trap("out of bounds memory access");
+                    }
+                    let a = ea as usize;
+                    let mut buf = [0u8; 8];
+                    buf[..size as usize].copy_from_slice(&data[a..a + size as usize]);
+                    let raw = u64::from_le_bytes(buf);
+                    let v = match ma.op {
+                        0x2c => u64::from(raw as u8 as i8 as i32 as u32),
+                        0x2e => u64::from(raw as u16 as i16 as i32 as u32),
+                        0x30 => raw as u8 as i8 as i64 as u64,
+                        0x32 => raw as u16 as i16 as i64 as u64,
+                        0x34 => raw as u32 as i32 as i64 as u64,
+                        _ => raw,
+                    };
+                    stack.push(v);
+                }
+                Op::Store(ma) => {
+                    let v = pop!();
+                    let base = pop!() as u32;
+                    let data = &mut mem!().data;
+                    let ea = u64::from(base) + u64::from(ma.offset);
+                    let size: usize = match ma.op {
+                        0x37 | 0x39 => 8,
+                        0x36 | 0x38 | 0x3e => 4,
+                        0x3b | 0x3d => 2,
+                        _ => 1,
+                    };
+                    if ea + size as u64 > data.len() as u64 {
+                        return trap("out of bounds memory access");
+                    }
+                    let a = ea as usize;
+                    data[a..a + size].copy_from_slice(&v.to_le_bytes()[..size]);
+                }
+                Op::MemorySize => {
+                    stack.push((mem!().data.len() / PAGE_SIZE) as u64);
+                }
+                Op::MemoryGrow => {
+                    let delta = pop!() as u32;
+                    let r = grow_memory(mem!(), delta, &limits).unwrap_or(u32::MAX);
+                    stack.push(u64::from(r));
+                }
+                Op::Const(v) => stack.push(v),
+                Op::Num(o) => {
+                    if num::is_binary(o) {
+                        let b = pop!();
+                        let a = pop!();
+                        stack.push(num::binary(o, a, b)?);
+                    } else {
+                        let a = pop!();
+                        stack.push(num::unary(o, a)?);
+                    }
+                }
+                Op::TruncSat(s) => {
+                    let a = pop!();
+                    stack.push(num::trunc_sat(s, a));
+                }
+                Op::RefNull => stack.push(NULL_REF),
+                Op::RefIsNull => {
+                    let v = pop!();
+                    stack.push(u64::from(v == NULL_REF));
+                }
+                Op::RefFunc(f) => stack.push(u64::from(idata.funcs[f as usize])),
+                Op::MemoryInit(x) => {
+                    let n = pop!() as u32;
+                    let s = pop!() as u32;
+                    let d = pop!() as u32;
+                    let da = idata.datas[x as usize] as usize;
+                    memory_init(mem!(), &datas[da], d, s, n)?;
+                }
+                Op::DataDrop(x) => {
+                    datas[idata.datas[x as usize] as usize] = Vec::new();
+                }
+                Op::MemoryCopy => {
+                    let n = pop!() as u32 as u64;
+                    let s = pop!() as u32 as u64;
+                    let d = pop!() as u32 as u64;
+                    let data = &mut mem!().data;
+                    let len = data.len() as u64;
+                    if s + n > len || d + n > len {
+                        return trap("out of bounds memory access");
+                    }
+                    data.copy_within(s as usize..(s + n) as usize, d as usize);
+                }
+                Op::MemoryFill => {
+                    let n = pop!() as u32 as u64;
+                    let v = pop!() as u8;
+                    let d = pop!() as u32 as u64;
+                    let data = &mut mem!().data;
+                    if d + n > data.len() as u64 {
+                        return trap("out of bounds memory access");
+                    }
+                    data[d as usize..(d + n) as usize].fill(v);
+                }
+                Op::TableInit { table, elem } => {
+                    let n = pop!() as u32;
+                    let s = pop!() as u32;
+                    let d = pop!() as u32;
+                    let ta = idata.tables[table as usize] as usize;
+                    let ea = idata.elems[elem as usize] as usize;
+                    table_init(&mut tables[ta], &elems[ea], d, s, n)?;
+                }
+                Op::ElemDrop(e) => {
+                    elems[idata.elems[e as usize] as usize].items = Vec::new();
+                }
+                Op::TableCopy { dst, src } => {
+                    let n = pop!() as u32 as u64;
+                    let s = pop!() as u32 as u64;
+                    let d = pop!() as u32 as u64;
+                    let da = idata.tables[dst as usize] as usize;
+                    let sa = idata.tables[src as usize] as usize;
+                    let slen = tables[sa].elems.len() as u64;
+                    let dlen = tables[da].elems.len() as u64;
+                    if s + n > slen || d + n > dlen {
+                        return trap("out of bounds table access");
+                    }
+                    if da == sa {
+                        tables[da]
+                            .elems
+                            .copy_within(s as usize..(s + n) as usize, d as usize);
+                    } else {
+                        let tmp: Vec<u64> = tables[sa].elems[s as usize..(s + n) as usize].to_vec();
+                        tables[da].elems[d as usize..(d + n) as usize].copy_from_slice(&tmp);
+                    }
+                }
+                Op::TableGrow(t) => {
+                    let n = pop!() as u32;
+                    let init = pop!();
+                    let tb = &mut tables[idata.tables[t as usize] as usize];
+                    let r = grow_table(tb, n, init, &limits).unwrap_or(u32::MAX);
+                    stack.push(u64::from(r));
+                }
+                Op::TableSize(t) => {
+                    let tb = &tables[idata.tables[t as usize] as usize];
+                    stack.push(tb.elems.len() as u64);
+                }
+                Op::TableFill(t) => {
+                    let n = pop!() as u32 as u64;
+                    let v = pop!();
+                    let i = pop!() as u32 as u64;
+                    let tb = &mut tables[idata.tables[t as usize] as usize];
+                    if i + n > tb.elems.len() as u64 {
+                        return trap("out of bounds table access");
+                    }
+                    tb.elems[i as usize..(i + n) as usize].fill(v);
+                }
+            }
+        }
+    }
+}
+
+fn table_init(t: &mut TableInst, e: &ElemInst, d: u32, s: u32, n: u32) -> Result<(), WasmRtError> {
+    let (d, s, n) = (u64::from(d), u64::from(s), u64::from(n));
+    if s + n > e.items.len() as u64 || d + n > t.elems.len() as u64 {
+        return trap("out of bounds table access");
+    }
+    t.elems[d as usize..(d + n) as usize].copy_from_slice(&e.items[s as usize..(s + n) as usize]);
+    Ok(())
+}
+
+fn memory_init(m: &mut MemInst, data: &[u8], d: u32, s: u32, n: u32) -> Result<(), WasmRtError> {
+    let (d, s, n) = (u64::from(d), u64::from(s), u64::from(n));
+    if s + n > data.len() as u64 || d + n > m.data.len() as u64 {
+        return trap("out of bounds memory access");
+    }
+    m.data[d as usize..(d + n) as usize].copy_from_slice(&data[s as usize..(s + n) as usize]);
+    Ok(())
+}
+
+/// Calls host function `id` with the top `ty.params.len()` slots of `stack`
+/// as arguments, replacing them with its (type-checked) results.
+fn call_host(
+    id: u32,
+    ty: &FuncType,
+    stack: &mut Vec<u64>,
+    host: ImportHost,
+) -> Result<(), WasmRtError> {
+    let n = ty.params.len();
+    let base = stack.len() - n;
+    let args: Vec<Val> = ty
+        .params
+        .iter()
+        .zip(&stack[base..])
+        .map(|(t, s)| Val::from_slot(*s, *t))
+        .collect();
+    stack.truncate(base);
+    let res = host(id as usize, &args)?;
+    if res.len() != ty.results.len() || res.iter().zip(&ty.results).any(|(v, t)| v.val_type() != *t)
+    {
+        return trap("host function returned the wrong result types");
+    }
+    stack.extend(res.iter().map(|v| v.to_slot()));
+    Ok(())
+}
