@@ -159,6 +159,7 @@ impl Interp {
             name: String::from(self.vm_referrer_key(referrer).unwrap_or_default()),
             line_offset: 2,
             kind: crate::nbvm::srcpos::OriginKind::CommonJs,
+            eval_origin: None,
         });
         for p in &mut unit.protos {
             p.origin = Some(origin.clone());
