@@ -294,6 +294,15 @@ fn fs_async_forms() {
     assert_eq!(run("loop/fs-async.js"), expected("loop/fs-async.js"));
 }
 
+/// Directory trees off the main thread: recursive `readdir`, `fs.cp` (options,
+/// `filter`, Node 22's sync and `SystemError` wordings) and the streaming
+/// `fs.opendir` / `Dir` (symlinks in the tree: Unix only).
+#[cfg(unix)]
+#[test]
+fn fs_trees() {
+    assert_eq!(run("loop/fs-tree.js"), expected("loop/fs-tree.js"));
+}
+
 /// `child_process.spawn` streams while timers keep running; stdin, kill,
 /// a missing program, `exec` / `execFile` (errors, timeout, maxBuffer,
 /// promisified).

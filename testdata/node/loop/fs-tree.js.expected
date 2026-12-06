@@ -1,0 +1,45 @@
+sync a,c,f.txt,link,a/b,a/g.txt,c/skip.log,a/b/h.txt
+sync types <tmp>/src:a/,<tmp>/src:c/,<tmp>/src:f.txt,<tmp>/src:link,<tmp>/src/a:b/,<tmp>/src/a:g.txt,<tmp>/src/c:skip.log,<tmp>/src/a/b:h.txt
+callback a,c,f.txt,link,a/b,a/g.txt,c/skip.log,a/b/h.txt
+promise types a,b,c,f.txt,g.txt,h.txt,link@,skip.log
+missing Error ENOENT "ENOENT: no such file or directory, scandir '<tmp>/nope'" scandir
+cpSync a/ a/b/ a/b/h.txt=deep a/g.txt=mid c/ c/skip.log=log f.txt=top link@
+link kept true
+cp callback a/ a/b/ a/b/h.txt=deep a/g.txt=mid c/ c/skip.log=log f.txt=top link@
+cp promise a/ a/b/ a/b/h.txt=deep a/g.txt=mid c/ c/skip.log=log f.txt=top link@ f.txt
+parents made top
+dereference false top
+force false keeps changed
+force overwrites top
+errorOnExist sync SystemError ERR_FS_CP_EEXIST "Target already exists: cp returned EEXIST (<tmp>/sync/a/b/h.txt already exists) <tmp>/sync/a/b/h.txt"
+errorOnExist SystemError ERR_FS_CP_EEXIST "Target already exists: cp returned EEXIST (<tmp>/sync/f.txt already exists) <tmp>/sync/f.txt" 17 cp <tmp>/sync/f.txt
+preserveTimestamps 2001-02-03T04:05:06.000Z
+filter sync a/ a/g.txt=mid c/ f.txt=top link@
+filter saw <tmp>/src,<tmp>/src/a,<tmp>/src/a/b,<tmp>/src/a/g.txt,<tmp>/src/c,<tmp>/src/c/skip.log,<tmp>/src/f.txt,<tmp>/src/link
+filter async c/ c/skip.log=log f.txt=top link@
+promise filter in sync ERR_INVALID_RETURN_VALUE
+filter throws boom
+root filtered out false
+no recursive sync Error ERR_FS_EISDIR "Recursive option not enabled, cannot copy a directory: <tmp>/src/"
+no recursive SystemError ERR_FS_EISDIR "Path is a directory: cp returned EISDIR (<tmp>/src is a directory (not copied)) <tmp>/src"
+same sync Error ERR_FS_CP_EINVAL "src and dest cannot be the same <tmp>/src/f.txt"
+same SystemError ERR_FS_CP_EINVAL "Invalid src or dest: cp returned EINVAL (src and dest cannot be the same) <tmp>/src/f.txt"
+into self sync Error ERR_FS_CP_EINVAL "Cannot copy <tmp>/src/ to a subdirectory of self <tmp>/src/a/z"
+into self SystemError ERR_FS_CP_EINVAL "Invalid src or dest: cp returned EINVAL (cannot copy <tmp>/src to a subdirectory of self <tmp>/src/a/z) <tmp>/src/a/z"
+dir onto file sync Error ERR_FS_CP_DIR_TO_NON_DIR "Cannot overwrite non-directory <tmp>/src with directory <tmp>/plain"
+dir onto file SystemError ERR_FS_CP_DIR_TO_NON_DIR "Cannot overwrite non-directory with directory: cp returned EISDIR (cannot overwrite non-directory <tmp>/plain with directory <tmp>/src) <tmp>/plain"
+file onto dir sync Error ERR_FS_CP_NON_DIR_TO_DIR "Cannot overwrite directory <tmp>/src/a with non-directory <tmp>/src/f.txt"
+file onto dir SystemError ERR_FS_CP_NON_DIR_TO_DIR "Cannot overwrite directory with non-directory: cp returned ENOTDIR (cannot overwrite directory <tmp>/src/a with non-directory <tmp>/src/f.txt) <tmp>/src/a"
+missing sync Error ENOENT "ENOENT: no such file or directory, lstat '<tmp>/nope'"
+missing Error ENOENT "ENOENT: no such file or directory, lstat '<tmp>/nope'"
+Dir true <tmp>/src/c
+entries 6 n0,n1,n2,n3,n4,skip.log
+parentPath true
+after iteration ERR_DIR_CLOSED
+close twice ERR_DIR_CLOSED
+readSync b/,g.txt null
+closeSync twice ERR_DIR_CLOSED
+concurrent reads a,c,f.txt
+opendir missing Error ENOENT "ENOENT: no such file or directory, opendir '<tmp>/nope'" opendir
+bufferSize ERR_OUT_OF_RANGE
+cleaned true

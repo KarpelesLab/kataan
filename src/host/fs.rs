@@ -29,7 +29,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(not(unix))]
 use std::io::{Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `(code, errno, description)` of a raw OS error number, as libuv names it.
@@ -431,6 +431,8 @@ enum FsError {
     },
     /// `rm` of a directory without `recursive`.
     RmIsDir(String),
+    /// A `cp` refusal (`ERR_FS_CP_*` / `ERR_FS_EISDIR`).
+    Cp(CpError),
 }
 
 /// What a job produces.
@@ -447,6 +449,14 @@ enum Out {
     /// A freshly opened file, entered in the descriptor table on the loop
     /// thread.
     Opened(File),
+    /// A freshly opened directory stream (`opendir`), entered in the
+    /// directory table on the loop thread.
+    DirOpened(fs::ReadDir),
+    /// A recursive listing: `(name, UV_DIRENT_* type, parent path, path
+    /// relative to the root)`.
+    Tree(Vec<(String, f64, String, String)>),
+    /// `cp`'s walk for a JS `filter`: `(relative key, src, dest, is dir)`.
+    CpList(Vec<(String, String, String, bool)>),
     Err(FsError),
 }
 
@@ -513,6 +523,41 @@ fn out_to_js(cx: &mut Ctx<'_>, out: Out) -> Result<NanBox, NanBox> {
             path,
             dest,
         }) => Err(sys_error(cx, &e, syscall, path.as_deref(), dest.as_deref())),
+        Out::DirOpened(rd) => {
+            let id = DIRS.with(|t| {
+                let mut t = t.borrow_mut();
+                t.next += 1;
+                let id = t.next;
+                t.dirs.insert(id, Arc::new(std::sync::Mutex::new(rd)));
+                id
+            });
+            Ok(NanBox::number(f64::from(id)))
+        }
+        Out::Tree(v) => {
+            let vals = v
+                .iter()
+                .map(|(n, t, parent, rel)| {
+                    let name = cx.string(n);
+                    let parent = cx.string(parent);
+                    let rel = cx.string(rel);
+                    cx.new_array(alloc::vec![name, NanBox::number(*t), parent, rel])
+                })
+                .collect();
+            Ok(cx.new_array(vals))
+        }
+        Out::CpList(v) => {
+            let vals = v
+                .iter()
+                .map(|(key, s, d, dir)| {
+                    let key = cx.string(key);
+                    let s = cx.string(s);
+                    let d = cx.string(d);
+                    cx.new_array(alloc::vec![key, s, d, NanBox::boolean(*dir)])
+                })
+                .collect();
+            Ok(cx.new_array(vals))
+        }
+        Out::Err(FsError::Cp(e)) => Err(e.to_js(cx)),
         Out::Err(FsError::RmIsDir(p)) => {
             let msg =
                 alloc::format!("Path is a directory: rm returned EISDIR (is a directory) {p}");
@@ -1014,8 +1059,514 @@ fn p_fsync(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     })
 }
 
+// ------------------------------------------------- recursive readdir
+
+/// `readdirTree(path)` — the recursive `readdir` in one job: breadth-first,
+/// each directory's entries in byte order (as Node lists them), symlinks not
+/// followed. Each entry is `[name, type, parentPath, relativePath]`.
+fn p_readdir_tree(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
+    let p = str_arg(cx, args, 0)?;
+    job(move || {
+        let mut out = Vec::new();
+        let mut queue = alloc::collections::VecDeque::new();
+        queue.push_back((PathBuf::from(&p), p.clone(), String::new()));
+        while let Some((dir, parent, prefix)) = queue.pop_front() {
+            let rd = match fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(e) => return sys(e, "scandir", Some(&parent), None),
+            };
+            let mut ents = Vec::new();
+            for ent in rd {
+                match ent {
+                    Ok(ent) => {
+                        let t = ent.file_type().map_or(0.0, |t| dirent_type(&t));
+                        ents.push((ent.file_name().to_string_lossy().into_owned(), t));
+                    }
+                    Err(e) => return sys(e, "scandir", Some(&parent), None),
+                }
+            }
+            ents.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+            for (name, t) in ents {
+                let rel = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    path_str(&Path::new(&prefix).join(&name))
+                };
+                if t == 2.0 {
+                    let sub = dir.join(&name);
+                    let shown = path_str(&sub);
+                    queue.push_back((sub, shown, rel.clone()));
+                }
+                out.push((name, t, parent.clone(), rel));
+            }
+        }
+        Out::Tree(out)
+    })
+}
+
+// ------------------------------------------------------------------- cp
+
+/// Why `cp` refused.
+#[derive(Clone, Copy)]
+enum CpKind {
+    /// A directory without `recursive`.
+    IsDir,
+    /// `src` and `dest` are the same file.
+    Same,
+    /// `dest` is inside the directory `src`.
+    SubdirOfSelf,
+    /// A directory onto a non-directory.
+    DirToNonDir,
+    /// A non-directory onto a directory.
+    NonDirToDir,
+    /// `dest` exists (`force: false`, `errorOnExist: true`).
+    Exists,
+    /// A FIFO, socket or device.
+    Unknown,
+}
+
+/// A `cp` refusal, shaped on the loop thread. The synchronous form words
+/// its messages as Node 22's native `cpSync` does; the callback / promise
+/// forms throw Node's `SystemError`s (`… : cp returned EINVAL (…) path`).
+struct CpError {
+    kind: CpKind,
+    src: String,
+    dest: String,
+    sync: bool,
+}
+
+impl CpError {
+    fn to_js(&self, cx: &mut Ctx<'_>) -> NanBox {
+        let (src, dest) = (&self.src, &self.dest);
+        let sep = std::path::MAIN_SEPARATOR;
+        // (code, description, errno name, errno, detail, path, sync message)
+        let (code, desc, ename, errno, detail, path, native) = match self.kind {
+            CpKind::IsDir => (
+                "ERR_FS_EISDIR",
+                "Path is a directory",
+                "EISDIR",
+                21,
+                alloc::format!("{src} is a directory (not copied)"),
+                src,
+                alloc::format!("Recursive option not enabled, cannot copy a directory: {src}{sep}"),
+            ),
+            CpKind::Same => (
+                "ERR_FS_CP_EINVAL",
+                "Invalid src or dest",
+                "EINVAL",
+                22,
+                "src and dest cannot be the same".to_string(),
+                dest,
+                alloc::format!("src and dest cannot be the same {dest}"),
+            ),
+            CpKind::SubdirOfSelf => (
+                "ERR_FS_CP_EINVAL",
+                "Invalid src or dest",
+                "EINVAL",
+                22,
+                alloc::format!("cannot copy {src} to a subdirectory of self {dest}"),
+                dest,
+                alloc::format!("Cannot copy {src}{sep} to a subdirectory of self {dest}"),
+            ),
+            CpKind::DirToNonDir => (
+                "ERR_FS_CP_DIR_TO_NON_DIR",
+                "Cannot overwrite non-directory with directory",
+                "EISDIR",
+                21,
+                alloc::format!("cannot overwrite non-directory {dest} with directory {src}"),
+                dest,
+                alloc::format!("Cannot overwrite non-directory {src} with directory {dest}"),
+            ),
+            CpKind::NonDirToDir => (
+                "ERR_FS_CP_NON_DIR_TO_DIR",
+                "Cannot overwrite directory with non-directory",
+                "ENOTDIR",
+                20,
+                alloc::format!("cannot overwrite directory {dest} with non-directory {src}"),
+                dest,
+                alloc::format!("Cannot overwrite directory {dest} with non-directory {src}"),
+            ),
+            CpKind::Exists => (
+                "ERR_FS_CP_EEXIST",
+                "Target already exists",
+                "EEXIST",
+                17,
+                alloc::format!("{dest} already exists"),
+                dest,
+                String::new(),
+            ),
+            CpKind::Unknown => (
+                "ERR_FS_CP_UNKNOWN",
+                "Invalid src or dest",
+                "EINVAL",
+                22,
+                alloc::format!("cannot copy an unknown file type {dest}"),
+                dest,
+                alloc::format!("Cannot copy an unknown file type: {dest}"),
+            ),
+        };
+        let c = cx.string(code);
+        if self.sync && !native.is_empty() {
+            let err = cx.error(&native);
+            cx.set(err, "code", c);
+            return err;
+        }
+        let err = cx.error(&alloc::format!(
+            "{desc}: cp returned {ename} ({detail}) {path}"
+        ));
+        let name = cx.string("SystemError");
+        cx.set(err, "name", name);
+        cx.set(err, "code", c);
+        let info = cx.new_object();
+        let ev = cx.string(ename);
+        cx.set(info, "code", ev);
+        let dv = cx.string(&detail);
+        cx.set(info, "message", dv);
+        let pv = cx.string(path);
+        cx.set(info, "path", pv);
+        let sv = cx.string("cp");
+        cx.set(info, "syscall", sv);
+        cx.set(info, "errno", NanBox::number(f64::from(errno)));
+        cx.set(err, "info", info);
+        cx.set(err, "errno", NanBox::number(f64::from(errno)));
+        cx.set(err, "syscall", sv);
+        cx.set(err, "path", pv);
+        err
+    }
+}
+
+/// `cp`'s options.
+struct CpOpts {
+    recursive: bool,
+    force: bool,
+    error_on_exist: bool,
+    dereference: bool,
+    preserve_timestamps: bool,
+    verbatim_symlinks: bool,
+    sync: bool,
+    /// Entries a JS `filter` rejected, by key (`a/b`, relative to `src`;
+    /// `""` is `src` itself).
+    skip: std::collections::HashSet<String>,
+}
+
+fn path_str(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+fn cp_meta(p: &Path, deref: bool) -> io::Result<fs::Metadata> {
+    if deref {
+        fs::metadata(p)
+    } else {
+        fs::symlink_metadata(p)
+    }
+}
+
+/// Whether `a` (at `pa`) and `b` (at `pb`) are the same file.
+fn same_file(a: &fs::Metadata, b: &fs::Metadata, pa: &Path, pb: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = (pa, pb);
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        matches!((fs::canonicalize(pa), fs::canonicalize(pb)), (Ok(x), Ok(y)) if x == y)
+    }
+}
+
+/// `cp(src, dest)`: the whole copy as one job — the checks Node makes up
+/// front, then the walk.
+fn cp_run(src: &str, dest: &str, o: &CpOpts) -> Out {
+    let (sp, dp) = (Path::new(src), Path::new(dest));
+    let refuse = |kind| {
+        Out::Err(FsError::Cp(CpError {
+            kind,
+            src: src.to_string(),
+            dest: dest.to_string(),
+            sync: o.sync,
+        }))
+    };
+    if o.skip.contains("") {
+        return Out::Undef;
+    }
+    let sm = match cp_meta(sp, o.dereference) {
+        Ok(m) => m,
+        Err(e) => {
+            let call = if o.dereference { "stat" } else { "lstat" };
+            return sys(e, call, Some(src), None);
+        }
+    };
+    if let Ok(dm) = cp_meta(dp, o.dereference) {
+        if same_file(&sm, &dm, sp, dp) {
+            return refuse(CpKind::Same);
+        }
+        if sm.is_dir() && !dm.is_dir() {
+            return refuse(CpKind::DirToNonDir);
+        }
+        if !sm.is_dir() && dm.is_dir() {
+            return refuse(CpKind::NonDirToDir);
+        }
+    }
+    if sm.is_dir() {
+        if let (Ok(a), Ok(b)) = (std::path::absolute(sp), std::path::absolute(dp))
+            && b != a
+            && b.starts_with(&a)
+        {
+            return refuse(CpKind::SubdirOfSelf);
+        }
+        if !o.recursive {
+            return refuse(CpKind::IsDir);
+        }
+    }
+    // The destination's parent comes into being as needed.
+    if let Some(parent) = dp.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        return sys(e, "mkdir", Some(&path_str(parent)), None);
+    }
+    match cp_entry(sp, dp, &sm, "", o) {
+        Ok(()) => Out::Undef,
+        Err(out) => out,
+    }
+}
+
+/// Copies one entry (a directory with everything under it).
+fn cp_entry(src: &Path, dest: &Path, sm: &fs::Metadata, key: &str, o: &CpOpts) -> Result<(), Out> {
+    if !key.is_empty() && o.skip.contains(key) {
+        return Ok(());
+    }
+    let refuse = |kind| {
+        Out::Err(FsError::Cp(CpError {
+            kind,
+            src: path_str(src),
+            dest: path_str(dest),
+            sync: o.sync,
+        }))
+    };
+    let stat_call = if o.dereference { "stat" } else { "lstat" };
+    let ft = sm.file_type();
+    let dm = fs::symlink_metadata(dest).ok();
+    if ft.is_dir() {
+        let created = match &dm {
+            None => {
+                fs::create_dir(dest).map_err(|e| sys(e, "mkdir", Some(&path_str(dest)), None))?;
+                true
+            }
+            Some(d) if d.is_dir() => false,
+            Some(_) => return Err(refuse(CpKind::DirToNonDir)),
+        };
+        let rd = fs::read_dir(src).map_err(|e| sys(e, "opendir", Some(&path_str(src)), None))?;
+        for ent in rd {
+            let ent = ent.map_err(|e| sys(e, "readdir", Some(&path_str(src)), None))?;
+            let name = ent.file_name();
+            let (s, d) = (src.join(&name), dest.join(&name));
+            let m = cp_meta(&s, o.dereference)
+                .map_err(|e| sys(e, stat_call, Some(&path_str(&s)), None))?;
+            let child = if key.is_empty() {
+                name.to_string_lossy().into_owned()
+            } else {
+                alloc::format!("{key}/{}", name.to_string_lossy())
+            };
+            cp_entry(&s, &d, &m, &child, o)?;
+        }
+        if created {
+            let _ = fs::set_permissions(dest, sm.permissions());
+        }
+        return Ok(());
+    }
+    if let Some(d) = &dm {
+        if d.is_dir() {
+            return Err(refuse(CpKind::NonDirToDir));
+        }
+        if !ft.is_symlink() && !o.force {
+            return if o.error_on_exist {
+                Err(refuse(CpKind::Exists))
+            } else {
+                Ok(())
+            };
+        }
+        fs::remove_file(dest).map_err(|e| sys(e, "unlink", Some(&path_str(dest)), None))?;
+    }
+    if ft.is_symlink() {
+        let mut target =
+            fs::read_link(src).map_err(|e| sys(e, "readlink", Some(&path_str(src)), None))?;
+        if !o.verbatim_symlinks && target.is_relative() {
+            let base = src.parent().unwrap_or(Path::new("."));
+            target = std::path::absolute(base.join(&target)).unwrap_or(target);
+        }
+        #[cfg(unix)]
+        let r = std::os::unix::fs::symlink(&target, dest);
+        #[cfg(windows)]
+        let r = if fs::metadata(src).is_ok_and(|m| m.is_dir()) {
+            std::os::windows::fs::symlink_dir(&target, dest)
+        } else {
+            std::os::windows::fs::symlink_file(&target, dest)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let r: io::Result<()> = Err(io::Error::from(io::ErrorKind::Unsupported));
+        return r.map_err(|e| {
+            sys(
+                e,
+                "symlink",
+                Some(&path_str(&target)),
+                Some(&path_str(dest)),
+            )
+        });
+    }
+    if !ft.is_file() {
+        return Err(refuse(CpKind::Unknown));
+    }
+    fs::copy(src, dest)
+        .map_err(|e| sys(e, "copyfile", Some(&path_str(src)), Some(&path_str(dest))))?;
+    if o.preserve_timestamps {
+        let mut times = fs::FileTimes::new();
+        if let Ok(a) = sm.accessed() {
+            times = times.set_accessed(a);
+        }
+        if let Ok(m) = sm.modified() {
+            times = times.set_modified(m);
+        }
+        let r = OpenOptions::new()
+            .write(true)
+            .open(dest)
+            .and_then(|f| f.set_times(times));
+        r.map_err(|e| sys(e, "utime", Some(&path_str(dest)), None))?;
+    }
+    Ok(())
+}
+
+/// `cp(src, dest, recursive, force, errorOnExist, dereference,
+/// preserveTimestamps, verbatimSymlinks, sync, skip)`.
+fn p_cp(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
+    let src = str_arg(cx, args, 0)?;
+    let dest = str_arg(cx, args, 1)?;
+    let mut skip = std::collections::HashSet::new();
+    let list = arg(args, 9);
+    for i in 0..cx.array_len(list).unwrap_or(0) {
+        let v = cx.array_get(list, i);
+        skip.insert(cx.to_string(v)?);
+    }
+    let flag = |i| cx.to_boolean(arg(args, i));
+    let o = CpOpts {
+        recursive: flag(2),
+        force: flag(3),
+        error_on_exist: flag(4),
+        dereference: flag(5),
+        preserve_timestamps: flag(6),
+        verbatim_symlinks: flag(7),
+        sync: flag(8),
+        skip,
+    };
+    job(move || cp_run(&src, &dest, &o))
+}
+
+/// `cpList(src, dest, dereference)` — what a `cp` would visit, depth first,
+/// for a JS `filter` to judge: `[key, src, dest, isDirectory]` (the root's
+/// key is `""`). An unreadable `src` lists just the root.
+fn p_cp_list(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
+    fn walk(
+        s: &Path,
+        d: &Path,
+        key: &str,
+        deref: bool,
+        out: &mut Vec<(String, String, String, bool)>,
+    ) {
+        let is_dir = cp_meta(s, deref).is_ok_and(|m| m.is_dir());
+        out.push((key.to_string(), path_str(s), path_str(d), is_dir));
+        if !is_dir {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(s) else { return };
+        let mut names: Vec<_> = rd.filter_map(Result::ok).map(|e| e.file_name()).collect();
+        names.sort();
+        for n in names {
+            let k = if key.is_empty() {
+                n.to_string_lossy().into_owned()
+            } else {
+                alloc::format!("{key}/{}", n.to_string_lossy())
+            };
+            walk(&s.join(&n), &d.join(&n), &k, deref, out);
+        }
+    }
+    let src = str_arg(cx, args, 0)?;
+    let dest = str_arg(cx, args, 1)?;
+    let deref = cx.to_boolean(arg(args, 2));
+    job(move || {
+        let mut out = Vec::new();
+        walk(Path::new(&src), Path::new(&dest), "", deref, &mut out);
+        Out::CpList(out)
+    })
+}
+
+// --------------------------------------------------------------- opendir
+
+/// The open directory streams (`fs.opendir`), read a batch at a time.
+struct Dirs {
+    next: u32,
+    dirs: HashMap<u32, Arc<std::sync::Mutex<fs::ReadDir>>>,
+}
+
+std::thread_local! {
+    static DIRS: RefCell<Dirs> = RefCell::new(Dirs {
+        next: 0,
+        dirs: HashMap::new(),
+    });
+}
+
+/// `dirOpen(path)` — opens a directory stream; its id.
+fn p_dir_open(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
+    let p = str_arg(cx, args, 0)?;
+    job(move || done(fs::read_dir(&p).map(Out::DirOpened), "opendir", &p))
+}
+
+/// `dirRead(id, n)` — up to `n` more `[name, type]` entries (none at the
+/// end), in the order the OS yields them.
+fn p_dir_read(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
+    let id = num_arg(cx, args, 0).map_or(0, |n| n as u32);
+    let n = num_arg(cx, args, 1).map_or(32, |n| n.max(1.0) as usize);
+    let dir = DIRS.with(|t| t.borrow().dirs.get(&id).cloned());
+    job(move || {
+        let Some(dir) = dir else {
+            return bad_fd("readdir");
+        };
+        let mut rd = match dir.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut ents = Vec::new();
+        while ents.len() < n {
+            match rd.next() {
+                None => break,
+                Some(Ok(ent)) => {
+                    let t = ent.file_type().map_or(0.0, |t| dirent_type(&t));
+                    ents.push((ent.file_name().to_string_lossy().into_owned(), t));
+                }
+                Some(Err(e)) => return sys(e, "readdir", None, None),
+            }
+        }
+        Out::Ents(ents)
+    })
+}
+
+/// `dirClose(id)` — closes a directory stream.
+fn p_dir_close(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
+    let id = num_arg(cx, args, 0).map_or(0, |n| n as u32);
+    let known = DIRS.with(|t| t.borrow_mut().dirs.remove(&id)).is_some();
+    job(move || {
+        if known {
+            Out::Undef
+        } else {
+            bad_fd("closedir")
+        }
+    })
+}
+
 /// The job-based primitives, by the name JS calls them.
-const JOBS: [(&str, u32, Prep); 27] = [
+const JOBS: [(&str, u32, Prep); 33] = [
     ("readFile", 2, p_read_file),
     ("writeFile", 4, p_write_file),
     ("stat", 4, p_stat),
@@ -1043,6 +1594,12 @@ const JOBS: [(&str, u32, Prep); 27] = [
     ("fstat", 2, p_fstat),
     ("ftruncate", 2, p_ftruncate),
     ("fsync", 1, p_fsync),
+    ("readdirTree", 1, p_readdir_tree),
+    ("cp", 10, p_cp),
+    ("cpList", 3, p_cp_list),
+    ("dirOpen", 1, p_dir_open),
+    ("dirRead", 2, p_dir_read),
+    ("dirClose", 1, p_dir_close),
 ];
 
 /// Registers each job primitive twice on `h`: synchronous as `h.<name>`, and

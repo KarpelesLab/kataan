@@ -137,7 +137,6 @@ function makeStats(a, bigint) { return bigint ? new BigIntStats(a) : new Stats(a
 // runs the primitive on the event loop's I/O pool and reports to a
 // completion `done(err, value)`. `run.local(f)` is for work spanning several
 // primitives: run here, delivered asynchronously on a later turn.
-function joinPath(dir, name) { return dir.charAt(dir.length - 1) === "/" ? dir + name : dir + "/" + name; }
 
 var fs = {};
 fs.constants = {
@@ -238,27 +237,19 @@ ops.fstat = function (run, fd, opts) {
   var o = options(opts, { bigint: false });
   return run("fstat", [fdArg(fd), !!o.bigint], function (a) { return makeStats(a, o.bigint); });
 };
-function readdirWalk(p, o) {
-  var out = [];
-  var walk = function (dir, prefix) {
-    var ents = h.readdir(dir, true);
-    for (var i = 0; i < ents.length; i++) {
-      var name = ents[i][0], type = ents[i][1];
-      if (o.withFileTypes) out.push(new Dirent(name, type, dir));
-      else out.push(prefix + name);
-      if (o.recursive && type === 2) walk(joinPath(dir, name), prefix + name + "/");
-    }
-  };
-  walk(p, "");
-  return out;
-}
 ops.readdir = function (run, path, opts) {
   var o = options(opts, { encoding: "utf8", withFileTypes: false, recursive: false });
   var p = toPath(path);
   var enc = function (names) {
     return !o.withFileTypes && o.encoding === "buffer" ? names.map(function (n) { return Buf.from(n); }) : names;
   };
-  if (o.recursive) return run.local(function () { return enc(readdirWalk(p, o)); });
+  // The whole tree in one job on the I/O pool: [name, type, parent, relative].
+  if (o.recursive) {
+    return run("readdirTree", [p], function (ents) {
+      if (o.withFileTypes) return ents.map(function (e) { return new Dirent(e[0], e[1], e[2]); });
+      return enc(ents.map(function (e) { return e[3]; }));
+    });
+  }
   if (o.withFileTypes) {
     return run("readdir", [p, true], function (ents) {
       return ents.map(function (e) { return new Dirent(e[0], e[1], p); });
@@ -283,34 +274,69 @@ ops.rename = function (run, a, b) { return run("rename", [toPath(a, "oldPath"), 
 ops.copyFile = function (run, a, b, mode) {
   return run("copyFile", [toPath(a, "src"), toPath(b, "dest"), typeof mode === "number" ? mode | 0 : 0]);
 };
-function cpSync(src, dest, opts) {
-  var o = options(opts, { recursive: false, force: true, errorOnExist: false });
-  var s = toPath(src, "src"), d = toPath(dest, "dest");
-  var st = new Stats(h.stat(s, false, false));
-  if (st.isDirectory()) {
-    if (!o.recursive) {
-      var e = new Error("Recursive option is required to copy a directory: " + s);
-      e.code = "ERR_FS_EISDIR";
-      throw e;
+// cp: the copy runs as one job (src/host/fs.rs). A `filter` is JavaScript,
+// so it is judged here first: the tree is listed (on the pool for the async
+// forms), the filter is called per entry in walk order — awaited when it
+// returns a promise — skipping what lies under a rejected directory, and the
+// rejected entries go to the copy job as a skip list.
+function cpArgs(s, d, o, sync, skip) {
+  return [s, d, !!o.recursive, !!o.force, !!o.errorOnExist, !!o.dereference,
+    !!o.preserveTimestamps, !!o.verbatimSymlinks, sync, skip];
+}
+function cpFilter(list, o, sync, done) {
+  var skip = [], cut = [], i = 0;
+  var under = function (key) {
+    for (var k = 0; k < cut.length; k++) {
+      if (cut[k] === "" || key === cut[k] || key.indexOf(cut[k] + "/") === 0) return true;
     }
-    h.mkdir(d, true, 0o777);
-    h.readdir(s, false).forEach(function (n) { cpSync(joinPath(s, n), joinPath(d, n), o); });
-  } else if (st.isSymbolicLink()) {
-    h.symlink(h.readlink(s), d);
-  } else {
-    if (!o.force && h.exists(d)) {
-      if (o.errorOnExist) {
-        var x = new Error("Target already exists: cp returned EEXIST (" + d + " already exists)");
-        x.code = "ERR_FS_CP_EEXIST";
-        throw x;
+    return false;
+  };
+  var decide = function (e, keep) {
+    if (keep) return;
+    skip.push(e[0]);
+    if (e[3]) cut.push(e[0]);
+  };
+  var next = function () {
+    while (i < list.length) {
+      var e = list[i++];
+      if (under(e[0])) continue;
+      var r;
+      try { r = o.filter(e[1], e[2]); } catch (x) { done(x); return; }
+      if (r && typeof r.then === "function") {
+        if (sync) {
+          done(codeError(TypeError, 'Expected a boolean from the filter function, but got a promise. Use fs.promises.cp or fs.cp instead.', "ERR_INVALID_RETURN_VALUE"));
+          return;
+        }
+        r.then(function (v) { decide(e, v); next(); }, done);
+        return;
       }
-      return;
+      decide(e, r);
     }
-    h.copyFile(s, d, 0);
-  }
+    done(null, skip);
+  };
+  next();
 }
 ops.cp = function (run, src, dest, opts) {
-  return run.local(function () { cpSync(src, dest, opts); });
+  var o = options(opts, { recursive: false, force: true, errorOnExist: false, dereference: false,
+    preserveTimestamps: false, verbatimSymlinks: false, filter: undefined });
+  if (o.filter !== undefined && typeof o.filter !== "function") throw argType("options.filter", "of type function", o.filter);
+  var s = toPath(src, "src"), d = toPath(dest, "dest");
+  if (!o.filter) return run("cp", cpArgs(s, d, o, !!run.sync, []));
+  if (run.sync) {
+    var out;
+    cpFilter(h.cpList(s, d, !!o.dereference), o, true, function (err, skip) {
+      if (err) throw err;
+      out = h.cp.apply(h, cpArgs(s, d, o, true, skip));
+    });
+    return out;
+  }
+  h.async.cpList(s, d, !!o.dereference, function (err, list) {
+    if (err) { run.done(err); return; }
+    cpFilter(list, o, false, function (e, skip) {
+      if (e) run.done(e);
+      else run("cp", cpArgs(s, d, o, false, skip));
+    });
+  });
 };
 ops.realpath = function (run, path, opts) {
   var o = options(opts, { encoding: "utf8" });
@@ -405,7 +431,6 @@ Object.keys(ops).forEach(function (n) {
     }, n);
   }
 });
-fs.cpSync = named(cpSync, "cpSync");
 fs.realpathSync.native = fs.realpathSync;
 fs.realpath.native = fs.realpath;
 fs.existsSync = function existsSync(path) {
@@ -437,76 +462,118 @@ fs.write = function write(fd, data) {
 };
 
 // ------------------------------------------------------------------- Dir
-function Dir(path, entries) {
+// A directory stream (src/host/fs.rs keeps the OS handle): entries are read
+// `bufferSize` at a time as they are asked for — on the I/O pool for the
+// callback / promise forms, one request at a time — not all at open.
+function Dir(path, id, opts) {
   this.path = path;
-  this._entries = entries;
+  this._id = id;
+  this._buf = [];
+  this._size = opts && opts.bufferSize > 0 ? opts.bufferSize | 0 : 32;
+  this._ended = false;
   this._closed = false;
+  this._queue = [];
+  this._busy = false;
 }
 function dirClosed() { return codeError(Error, "Directory handle was closed", "ERR_DIR_CLOSED"); }
+Dir.prototype._fill = function (ents) {
+  var p = this.path;
+  if (ents.length === 0) this._ended = true;
+  for (var i = 0; i < ents.length; i++) this._buf.push(new Dirent(ents[i][0], ents[i][1], p));
+};
 Dir.prototype.readSync = function () {
   if (this._closed) throw dirClosed();
-  return this._entries.length ? this._entries.shift() : null;
+  if (this._buf.length === 0 && !this._ended) this._fill(h.dirRead(this._id, this._size));
+  return this._buf.length ? this._buf.shift() : null;
 };
-Dir.prototype.read = function (cb) {
+// Runs the queued asynchronous requests in order.
+Dir.prototype._pump = function () {
   var self = this;
-  if (typeof cb === "function") {
-    var r, err = null;
-    try { r = self.readSync(); } catch (e) { err = e; }
-    defer(function () { if (err) cb(err); else cb(null, r); });
+  if (self._busy || self._queue.length === 0) return;
+  var job = self._queue.shift();
+  self._busy = true;
+  var finish = function (err, v) {
+    self._busy = false;
+    job.cb(err, v);
+    self._pump();
+  };
+  if (job.close) {
+    if (self._closed) { defer(function () { finish(dirClosed()); }); return; }
+    self._closed = true;
+    self._buf = [];
+    h.async.dirClose(self._id, function (err) { finish(err || null); });
     return;
   }
-  return new Promise(function (resolve) { resolve(self.readSync()); });
+  if (self._closed) { defer(function () { finish(dirClosed()); }); return; }
+  if (self._buf.length || self._ended) {
+    defer(function () { finish(null, self._buf.length ? self._buf.shift() : null); });
+    return;
+  }
+  h.async.dirRead(self._id, self._size, function (err, ents) {
+    if (err) { finish(err); return; }
+    self._fill(ents);
+    finish(null, self._buf.length ? self._buf.shift() : null);
+  });
 };
+Dir.prototype._request = function (close, cb) {
+  if (typeof cb === "function") {
+    this._queue.push({ close: close, cb: cb });
+    this._pump();
+    return;
+  }
+  var self = this;
+  return new Promise(function (resolve, reject) {
+    self._queue.push({ close: close, cb: function (err, v) { if (err) reject(err); else resolve(v); } });
+    self._pump();
+  });
+};
+Dir.prototype.read = function (cb) { return this._request(false, cb); };
 Dir.prototype.closeSync = function () {
   if (this._closed) throw dirClosed();
   this._closed = true;
-  this._entries = [];
+  this._buf = [];
+  h.dirClose(this._id);
 };
-Dir.prototype.close = function (cb) {
-  var self = this;
-  if (typeof cb === "function") {
-    var err = null;
-    try { self.closeSync(); } catch (e) { err = e; }
-    defer(function () { cb(err); });
-    return;
-  }
-  return new Promise(function (resolve) { self.closeSync(); resolve(); });
-};
+Dir.prototype.close = function (cb) { return this._request(true, cb); };
 Dir.prototype.entries = function () { return this[Symbol.asyncIterator](); };
 Dir.prototype[Symbol.asyncIterator] = function () {
   var self = this;
   return {
     next: function () {
-      return new Promise(function (resolve) {
-        var e = self.readSync();
-        if (e === null) { self._closed = true; resolve({ value: undefined, done: true }); }
-        else resolve({ value: e, done: false });
+      return self.read().then(function (e) {
+        if (e !== null) return { value: e, done: false };
+        return (self._closed ? Promise.resolve() : self.close()).then(function () { return { value: undefined, done: true }; });
       });
     },
     return: function () {
-      if (!self._closed) self.closeSync();
-      return Promise.resolve({ value: undefined, done: true });
+      return (self._closed ? Promise.resolve() : self.close()).then(function () { return { value: undefined, done: true }; });
     },
     [Symbol.asyncIterator]: function () { return this; }
   };
 };
 if (Symbol.asyncDispose) Dir.prototype[Symbol.asyncDispose] = function () { return this._closed ? Promise.resolve() : this.close(); };
 if (Symbol.dispose) Dir.prototype[Symbol.dispose] = function () { if (!this._closed) this.closeSync(); };
-function dirEntries(p, ents) { return ents.map(function (e) { return new Dirent(e[0], e[1], p); }); }
-fs.opendirSync = function opendirSync(path) {
-  var p = toPath(path);
-  return new Dir(p, dirEntries(p, h.readdir(p, true)));
+function dirOptions(opts) {
+  var o = options(opts, { encoding: "utf8", bufferSize: 32 });
+  if (typeof o.bufferSize !== "number" || !(o.bufferSize >= 1) || o.bufferSize !== Math.floor(o.bufferSize)) {
+    throw codeError(RangeError, 'The value of "options.bufferSize" is out of range. It must be >= 1 && <= 4294967295. Received ' + String(o.bufferSize), "ERR_OUT_OF_RANGE");
+  }
+  return o;
+}
+fs.opendirSync = function opendirSync(path, opts) {
+  var p = toPath(path), o = dirOptions(opts);
+  return new Dir(p, h.dirOpen(p), o);
 };
 fs.opendir = function opendir(path, opts, cb) {
-  if (typeof opts === "function") cb = opts;
+  if (typeof opts === "function") { cb = opts; opts = undefined; }
   if (typeof cb !== "function") throw argType("cb", "of type function", cb);
-  var p = toPath(path);
-  h.async.readdir(p, true, function (err, ents) { if (err) cb(err); else cb(null, new Dir(p, dirEntries(p, ents))); });
+  var p = toPath(path), o = dirOptions(opts);
+  h.async.dirOpen(p, function (err, id) { if (err) cb(err); else cb(null, new Dir(p, id, o)); });
 };
-promises.opendir = function opendir(path) {
+promises.opendir = function opendir(path, opts) {
   return new Promise(function (resolve, reject) {
-    var p = toPath(path);
-    h.async.readdir(p, true, function (err, ents) { if (err) reject(err); else resolve(new Dir(p, dirEntries(p, ents))); });
+    var p = toPath(path), o = dirOptions(opts);
+    h.async.dirOpen(p, function (err, id) { if (err) reject(err); else resolve(new Dir(p, id, o)); });
   });
 };
 fs.Dir = Dir;
