@@ -191,6 +191,8 @@ pub struct StoreStats {
     pub tags: usize,
     /// Live exceptions.
     pub exceptions: usize,
+    /// Live GC objects (structs and arrays).
+    pub objects: usize,
     /// Bytes of linear memory the store itself holds (memories a host holds
     /// — see [`Store::set_memory_external`] — are not counted).
     pub memory_bytes: usize,
@@ -532,6 +534,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             globals: s.globals.live(),
             tags: s.tags.live(),
             exceptions: s.exns.live(),
+            objects: s.gc_objs.live(),
             memory_bytes: self.mems.iter().map(super::exec::MemInst::len).sum(),
             slots: self.instances.len()
                 + self.funcs.len()
@@ -541,7 +544,8 @@ impl<M: Deref<Target = Module>> Store<M> {
                 + self.elems.len()
                 + self.datas.len()
                 + self.tags.len()
-                + self.exns.len(),
+                + self.exns.len()
+                + self.gc_objs.len(),
         }
     }
 

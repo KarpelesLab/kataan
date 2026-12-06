@@ -362,3 +362,47 @@ fn external_memory_pressure_schedules_collections() {
         assert!(mems < 1100, "{what}: {mems} memories alive");
     }
 }
+
+#[test]
+fn gc_objects_are_collected_with_their_wrappers() {
+    // A linked struct type and a table of anyref keeping one object.
+    let m = r#"(module
+        (type $pt (struct (field $x (mut i32)) (field $next (mut (ref null $pt)))))
+        (type $arr (array (mut anyref)))
+        (table $keep (export "keep") 16 anyref)
+        (func (export "make") (param i32) (result (ref $pt))
+          (struct.new $pt (local.get 0) (ref.null $pt)))
+        (func (export "link") (param (ref $pt)) (param (ref null $pt))
+          (struct.set $pt $next (local.get 0) (local.get 1)))
+        (func (export "x") (param (ref $pt)) (result i32) (struct.get $pt $x (local.get 0)))
+        (func (export "next") (param (ref $pt)) (result (ref null $pt))
+          (struct.get $pt $next (local.get 0)))
+        (func (export "box") (param anyref) (result (ref $arr))
+          (array.new $arr (local.get 0) (i32.const 3)))
+        (func (export "unbox") (param (ref $arr)) (result anyref)
+          (array.get $arr (local.get 0) (i32.const 2))))"#;
+    let src = format!(
+        "{CHURN}
+         const e = new WebAssembly.Instance(new WebAssembly.Module(M0), {{}}).exports;
+         // A chain kept only through wasm references, from one JS root.
+         let head = e.make(0);
+         for (let i = 1; i < 50; i++) {{ const n = e.make(i); e.link(n, head); head = n; }}
+         // One object kept only by a table, one only by an array.
+         e.keep.set(0, e.make(1000));
+         const boxed = e.box(e.make(2000));
+         // Garbage: objects nobody keeps.
+         for (let i = 0; i < 20000; i++) e.make(i);
+         churn(); churn(); churn();
+         let n = 0, sum = 0;
+         for (let p = head; p !== null; p = e.next(p)) {{ n++; sum += e.x(p); }}
+         // Identity survives while referenced.
+         const same = e.keep.get(0) === e.keep.get(0);
+         [n, sum, e.x(e.keep.get(0)), e.x(e.unbox(boxed)), same].join(':')"
+    );
+    let (out, interp) = run(&[m], &src);
+    assert_eq!(out, "50:1225:1000:2000:true");
+    let s = interp.wasm_store_stats();
+    // 20,000+ objects were made; the chain, the kept ones and the array
+    // (plus whatever the last collection had not yet seen die) remain.
+    assert!(s.objects < 2000, "objects not collected: {s:?}");
+}

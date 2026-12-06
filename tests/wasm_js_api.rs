@@ -760,3 +760,40 @@ fn several_memories_per_instance_are_live_both_ways() {
         "65,42,9,1,21,131072"
     );
 }
+
+// ---------------------------------------------------------------------------
+// GC references at the boundary
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gc_references_cross_the_boundary() {
+    let m = r#"(module
+        (type $s (struct (field i32)))
+        (type $a (array (mut i8)))
+        (func (export "mk") (param i32) (result (ref $s)) (struct.new $s (local.get 0)))
+        (func (export "get") (param (ref $s)) (result i32) (struct.get $s 0 (local.get 0)))
+        (func (export "arr") (result (ref $a)) (array.new_default $a (i32.const 4)))
+        (func (export "i31") (param i32) (result i31ref) (ref.i31 (local.get 0)))
+        (func (export "any") (param anyref) (result anyref) (local.get 0))
+        (func (export "isI31") (param anyref) (result i32) (ref.test (ref i31) (local.get 0)))
+        (func (export "ext") (param anyref) (result externref)
+          (extern.convert_any (local.get 0))))"#;
+    let src = format!(
+        "const e = {}.exports;
+         const s = e.mk(7);
+         const r = [];
+         r.push(e.get(s), typeof s, Object.getPrototypeOf(s), Object.isFrozen(s));
+         // A struct of another type, or an array, is not a $s.
+         try {{ e.get(e.arr()); r.push('no'); }} catch (x) {{ r.push(x instanceof TypeError); }}
+         // i31 values are Numbers both ways; other values enter as host references.
+         r.push(e.i31(-1), e.i31(0x40000000), e.isI31(5), e.isI31(2 ** 30), e.isI31('x'));
+         const o = {{}};
+         r.push(e.any(o) === o, e.any(s) === s, e.ext(s) === s, e.any(null));
+         r.join(',')",
+        inst(0, "{}")
+    );
+    assert_eq!(
+        run(&[m], &src),
+        "7,object,,true,true,-1,-1073741824,1,0,0,true,true,true,"
+    );
+}

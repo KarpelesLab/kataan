@@ -186,7 +186,7 @@ impl<'m> Instance<'m> {
             let given = supply(&imp.desc);
             out.push(match &imp.desc {
                 ImportDesc::Func(t) => {
-                    let a = self.store.alloc_host_func_for(&self.module, *t, fi);
+                    let a = self.store.alloc_host_func_for(self.module, *t, fi);
                     fi += 1;
                     Extern::Func(a)
                 }
