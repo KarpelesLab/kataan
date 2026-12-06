@@ -9,6 +9,8 @@
 //! kataan lex   [-e] SOURCE|FILE   # print the tokens
 //! kataan parse [-e] SOURCE|FILE   # dump the AST
 //! kataan run   [-e] SOURCE|FILE   # evaluate (alias: eval)
+//! kataan run   --cache-dir DIR FILE  # through a bytecode cache
+//! kataan compile FILE -o OUT.ktbc   # a hosted script artifact (--bare)
 //! kataan repl                     # interactive REPL
 //! kataan strip FILE.ts            # print TypeScript with its types erased
 //! kataan wasm  FILE.wasm [ARGS..] # run a WASI command module
@@ -16,6 +18,7 @@
 //! kataan --version
 //! ```
 
+mod ktbc;
 mod test_cmd;
 mod ts;
 mod wasm_cmd;
@@ -78,7 +81,9 @@ fn main() -> ExitCode {
 
 fn run_main() -> ExitCode {
     kataan::stack::set_thread_stack_size(512 * 1024 * 1024);
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `--cache-dir DIR` (before the command, or right after `run`/`eval`).
+    ktbc::take_cache_flag(&mut args);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
     match args.as_slice() {
@@ -113,8 +118,8 @@ fn run_main() -> ExitCode {
         // `run` accepts either JS source or a compiled `.ktbc` artifact (detected
         // by its `KTBC` magic).
         ["eval" | "run", path, rest @ ..] => run_file(path, rest),
-        // Compile JS to a portable `.ktbc` bytecode artifact (Phase D′).
-        ["compile", path, "-o", out] | ["compile", "-o", out, path] => run_compile(path, out),
+        // Compile JS to a `.ktbc` bytecode artifact (Phase D′; `ktbc.rs`).
+        ["compile", rest @ ..] => ktbc::compile_cmd(rest),
         // `nbrun` is a legacy alias of `run` (there is one engine).
         ["nbrun", "-e", source] => run_script(source, "<argv>"),
         ["nbrun", path] => match std::fs::read_to_string(path) {
@@ -169,7 +174,11 @@ fn is_script_path(arg: &str) -> bool {
 /// (detected by its `KTBC` magic). `rest` becomes `process.argv[2..]`.
 fn run_file(path: &str, rest: &[&str]) -> ExitCode {
     match std::fs::read(path) {
-        Ok(bytes) if bytes.starts_with(b"KTBC") => run_bytecode(&bytes, path),
+        Ok(bytes) if bytes.starts_with(b"KTBC") => ktbc::run_bare(bytes, path),
+        // A hosted script artifact (`kataan compile`'s default output).
+        Ok(bytes) if kataan::artifact::script::is_script_artifact(&bytes) => {
+            run_script_prepared(path, rest, |_| ktbc::load_artifact(bytes, path))
+        }
         // An ES module (a `.mjs` file, a `.js` file in a `"type":
         // "module"` package, or module syntax, as Node detects it) runs as
         // the entry of a Node-resolved module graph; a CommonJS file runs
@@ -249,17 +258,35 @@ fn run_parse(source: &str, origin: &str) -> ExitCode {
 /// `eval`, `nbrun` and `hostrun` for a file that is not a module, and their
 /// `-e` forms. An uncaught throw does not un-print what ran before it.
 fn run_script(source: &str, origin: &str) -> ExitCode {
-    use kataan::host::stdio;
-    let program = match Parser::parse_program(source) {
-        Ok(p) => p,
+    // With a code cache (`--cache-dir` / `KATAAN_CACHE_DIR`), a script file
+    // runs from cached bytecode when its text was compiled before.
+    if origin != "<argv>"
+        && let Some(cache) = ktbc::cache_dir()
+    {
+        return run_script_prepared(origin, &[], |interp| {
+            ktbc::cached_script(&cache, source, origin, interp)
+        });
+    }
+    run_script_prepared(origin, &[], |_| match Parser::parse_program(source) {
+        // Leaked: closures the script leaves behind (timers, promise
+        // reactions) reference its AST until the process exits.
+        Ok(p) => Ok(ktbc::Prepared::Program(Box::leak(Box::new(p)))),
         Err(e) => {
             eprintln!("kataan: {origin}: {e}");
-            return ExitCode::FAILURE;
+            Err(ExitCode::FAILURE)
         }
-    };
-    // Leaked: closures the script leaves behind (timers, promise reactions)
-    // reference its AST until the process exits.
-    let program: &'static kataan::ast::Program = Box::leak(Box::new(program));
+    })
+}
+
+/// [`run_script`] of the script `prepare` yields — parsed, or compiled ahead
+/// (a hosted `.ktbc` artifact, a code-cache entry) — once the runtime is set
+/// up for `origin` with `rest` as `process.argv[2..]`.
+fn run_script_prepared(
+    origin: &str,
+    rest: &[&str],
+    prepare: impl FnOnce(&kataan::nbexec::Interp) -> Result<ktbc::Prepared, ExitCode>,
+) -> ExitCode {
+    use kataan::host::stdio;
     stdio::enable_streaming();
     let mut interp = kataan::nbexec::Interp::new_with_limits(cli_limits());
     let deferred = kataan::host::lazy::install(&mut interp, true);
@@ -267,10 +294,16 @@ fn run_script(source: &str, origin: &str) -> ExitCode {
         kataan::host::node::set_argv(&mut interp, &["kataan"]);
     } else {
         let key = script_key(origin);
-        kataan::host::node::set_argv(&mut interp, &["kataan", &key]);
+        let mut argv = vec!["kataan", key.as_str()];
+        argv.extend_from_slice(rest);
+        kataan::host::node::set_argv(&mut interp, &argv);
         interp.set_script_name(&key);
         interp.set_script_import_base(Some(key));
     }
+    let script = match prepare(&interp) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
     let rt = |interp: &kataan::nbexec::Interp, e| {
         interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime)
     };
@@ -278,7 +311,11 @@ fn run_script(source: &str, origin: &str) -> ExitCode {
     // A throw from the script goes to `process`'s uncaught-exception
     // handling when its Node half is installed (an `uncaughtException`
     // listener); otherwise it comes straight back.
-    let outcome = match interp.run(program) {
+    let ran = match script {
+        ktbc::Prepared::Program(program) => interp.run(program),
+        ktbc::Prepared::Compiled(compiled) => interp.run_compiled(compiled),
+    };
+    let outcome = match ran {
         Ok(v) => Ok(interp.display(v)),
         Err(e) => kataan::host::timers::handle_uncaught(&mut interp, e, false)
             .map(|()| String::new())
@@ -492,79 +529,6 @@ fn thrown_text(t: &kataan::nbexec::Thrown) -> String {
     }
 }
 
-/// Compiles `path`'s JavaScript to a portable `.ktbc` bytecode artifact written
-/// to `out` (Phase D′ — `kataan compile app.js -o app.ktbc`).
-fn run_compile(path: &str, out: &str) -> ExitCode {
-    let source = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("kataan: cannot read {path}: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let program = match Parser::parse_program(&source) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("kataan: {path}: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let protos = match kataan::nbvm::compile_program(&program) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("kataan: {path}: cannot compile to bytecode: {e:?}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let bytes = kataan::bytecode::serialize(&protos);
-    match std::fs::write(out, &bytes) {
-        Ok(()) => {
-            eprintln!("kataan: wrote {} ({} bytes)", out, bytes.len());
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("kataan: cannot write {out}: {e}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-/// Loads and runs a compiled `.ktbc` bytecode artifact (the inverse of
-/// `compile`), printing any `console` output and a non-empty completion value.
-///
-/// Artifacts run on the *bare* VM tier — a self-contained realm with no host
-/// interpreter (`ROADMAP.md` §2.0): a `.ktbc` file is untrusted, verified input
-/// compiled without the host's global-declaration pass.
-fn run_bytecode(bytes: &[u8], origin: &str) -> ExitCode {
-    // Decode *and* verify — a `.ktbc` file is untrusted input.
-    let protos = match kataan::bytecode::deserialize_verified(bytes) {
-        Ok(p) => p,
-        Err(Err(e)) => {
-            eprintln!("kataan: {origin}: invalid bytecode artifact: {e:?}");
-            return ExitCode::FAILURE;
-        }
-        Err(Ok(e)) => {
-            eprintln!("kataan: {origin}: bytecode failed verification: {e:?}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let mut realm = kataan::realm::Realm::new();
-    match kataan::nbvm::run_program_capturing(&mut realm, &protos, 0, &[]) {
-        Ok((value, output)) => {
-            print!("{output}");
-            let completion = realm.to_display_string(value);
-            if !completion.is_empty() && completion != "undefined" {
-                println!("{completion}");
-            }
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("kataan: {origin}: {e:?}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
 /// Runs a read-eval-print loop on one persistent interpreter: each line runs on
 /// the hosted bytecode VM (`Interp::run`), sharing the global environment and
 /// the function table with every earlier line. Each line's AST is leaked to
@@ -643,7 +607,8 @@ fn print_usage() {
     \
          kataan strip <FILE.ts>    print a TypeScript file with its types stripped\n    \
          kataan test [PATHS..]     run test files (node:test); see `kataan test --help`\n    \
-         kataan compile <FILE> -o <OUT.ktbc>  compile JS to a bytecode artifact\n    \
+         kataan compile <FILE> -o <OUT.ktbc> [--bare] [--no-source]  compile a script to a bytecode artifact\n    \
+         kataan run --cache-dir <DIR> <FILE>  run a script through a bytecode cache (or KATAAN_CACHE_DIR)\n    \
          kataan --version          print the version\n    \
          kataan --help             show this help",
         kataan::VERSION
