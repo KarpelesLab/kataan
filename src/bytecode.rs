@@ -4303,7 +4303,7 @@ mod tests {
     fn flagless_artifacts_load_eagerly() {
         let protos = compiled("var t = 0; for (var i = 0; i < 5; i++) t += i; t");
         // Re-seal the payload without the body lengths: decode, re-encode by
-        // hand the v5 way (no index), seal with flags 0.
+        // hand without the index, seal with flags 0.
         let mut out = Out::new(ByteOrder::native());
         w_u32(protos.len() as u32, &mut out);
         for p in &protos {
@@ -4319,6 +4319,10 @@ mod tests {
             for op in &p.ops {
                 write_op(op, &mut out);
             }
+            // The debug section (VERSION 6) is not part of the index.
+            w_bytes(p.positions.bytes(), &mut out);
+            assert!(p.origin.is_none());
+            w_u8(0, &mut out);
         }
         let old = crate::artifact::seal(MAGIC, ByteOrder::native(), VERSION, 0, &out.buf);
         let eager = deserialize(&old).expect("flagless decodes");
