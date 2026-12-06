@@ -628,23 +628,54 @@ Snapshot codec round-trips the reference cell kinds and `mmap`-reloads over the
 moving GC. "Complete" means *any* live heap snapshots, reloads zero-copy, and
 **executes**, with a production-grade shared code-cache.
 
-- **Hidden-state cells — remaining:** generator/async **suspension state**
-  (explicit-stack frames are snapshottable now that they're reified — wire them
-  in); the `ArrayBuffer` backing-buffer **identity** shared across typed-array
-  views; audit each remaining non-object `Cell` variant.
-- **Restore-and-execute:** done for closures + cross-runtime, with public Rust
-  (`Interp::snapshot`/`restore_snapshot`) and C-ABI (`kt_snapshot`/`kt_restore`)
-  bindings. **Remaining:** persist through the content-addressed store below.
-- **Shared artifact store (code-cache, §6) — remaining:** lazy per-function bodies
-  faulted in on first call; module-local atom remap on load; IC-slot reset; the
-  **on-demand byte-swap conversion** for a mismatched host (convert once, re-cache,
-  zero-copy thereafter); **read-only pages shared across many concurrent
-  contexts/processes** ("hundreds of bases" — immutable bytecode shared, each
-  context owns its mutable heap).
-- **Untrusted-load verifier:** bounds-checked jumps/indices/stack-depth for
-  untrusted artifacts; trusted-cache fast path on version tag + checksum.
-- **Heap-snapshot startup:** boot from a snapshot of an initialized realm (skip
-  init, not just parsing) — the payoff once the above + GC relocation are solid.
+- **Hidden-state cells — done (2026-12, KSNP v5).** Every `Cell` variant
+  round-trips exactly or is refused with `SnapError::Unsupported` (never silently
+  wrong; table in `src/snapshot.rs`). Suspended generator / async function /
+  async generator **frames** (pc, register file, handler stack, request queue,
+  resume reactions), **pending promise reactions** (incl. direct `await`
+  resumptions), the `ArrayBuffer` identity shared by typed-array views,
+  `subarray`s and `DataView`s, property attributes + prototype + integrity on
+  every object-like cell, Symbol-keyed properties, holes/TDZ, weak collections
+  (with tombstones and open-iterator epochs), `SharedArrayBuffer` blocks, revoked
+  proxies, `Symbol.for` keys. Built-ins are referenced by **intrinsic path**
+  (derived from a pristine interpreter) and resolved in the target, so a restored
+  object's prototype *is* the target's `Object.prototype`. Refused: `Env`
+  (direct `eval`/`with` scopes), `HostFn`, `TemporalData`, objects with embedder
+  native state; `Interp::snapshot` also refuses while microtasks are queued.
+  Tests: `tests/snapshot_resume.rs` (snapshot mid-iteration / mid-await, restore
+  in a fresh runtime, continue with identical transcripts). Gaps: globals are
+  the target's (a snapshot holds values, not the global environment); private
+  names' process counter is not remapped; host timers are not captured.
+- **Restore-and-execute:** done, with public Rust (`Interp::snapshot` →
+  `Result`, `Interp::restore_snapshot`) and C-ABI (`kt_snapshot`/`kt_restore`)
+  bindings, and persisted through the store below.
+- **Shared artifact store (code-cache, §6) — core done** (`src/artifact.rs`,
+  `src/artifact/store.rs`): one envelope for `KTBC` and `KSNP` (magic, byte order,
+  version, flags, payload length, FNV-1a checksum; integers in the writer's
+  **native** order), a store keyed by **content hash + host tag** with a memory
+  tier (`Rc<[u8]>`, shareable read-only) and an optional directory tier.
+  Version/flags mismatch or bad checksum → recompile + replace; other-byte-order
+  host's entry → **convert once and re-cache**; load → run → evict → reload and
+  new-process reload tested (`tests/artifact_store.rs`). **Remaining:** lazy
+  per-function bodies faulted in on first call; module-local atom remap (KTBC
+  carries names inline today, so there is no atom table to remap); zero-copy
+  mmap of the native-order entry (the decode still copies into `FnProto`s);
+  pages shared across processes; cross-tenant dedup churn test.
+- **Untrusted-load verifier — done.** `bytecode::deserialize_verified`: envelope
+  (length, checksum, no trailing bytes) + every register / function / jump and
+  handler target / constant, proto headers (params + captures ≤ registers, rest
+  register inside the frame, register file ≤ the `u16` operand space — the frame
+  "stack depth"), suspension ops only in generator/async protos (KTBC v5 now
+  persists the generator / class-ctor / derived flags the JIT relies on).
+  `bytecode::deserialize` is the trusted fast path (version + checksum). The
+  snapshot restore checks every reference, slot kinds, typed-array geometry,
+  frames against the target's function table and prototype cycles. Deterministic
+  mutation fuzz (`tests/artifact_fuzz.rs`, re-sealed mutants reach the decoder):
+  no panics.
+- **Heap-snapshot startup — application level.** `examples/snapshot_startup.rs`
+  boots an app from a snapshot of its initialized heap (run the code, restore the
+  heap, skip the init). **Remaining:** snapshot the *realm itself* (the built-in
+  library and interpreter tables) so `Interp::new` is skipped too.
 
 Exit: an arbitrary initialized heap snapshots, reloads zero-copy (or via one-time
 conversion) and executes; the code-cache passes the load → run → evict → reload +
