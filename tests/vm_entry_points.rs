@@ -205,3 +205,30 @@ fn every_function_user_code_obtains_is_a_vm_function() {
         );
     }
 }
+
+/// A rest parameter and an `arguments` object are bound on every way a hot
+/// (compiled) function is entered: from a compiled caller, a spread call, a
+/// built-in's callback, `call`. (The aarch64 tier's native-call entry once
+/// skipped both: the rest parameter held an argument, `arguments` was
+/// `undefined`.)
+#[test]
+fn hot_rest_and_arguments_bodies_bind_their_objects() {
+    let mut interp = Interp::new();
+    let v = interp
+        .run(leak(
+            "function rest(a, ...r) { return r.length * 10 + (r[0] | 0); }\n\
+             function onlyRest(...r) { return Array.isArray(r) ? r.length : -1; }\n\
+             function args() { return arguments.length * 10 + (arguments[1] | 0); }\n\
+             function both(...r) { return arguments.length + r.length; }\n\
+             function grow(...a) { return a.length < 50 ? grow(...a, 1) : a.length; }\n\
+             var s = 0, xs = [1, 2, 3];\n\
+             for (var i = 0; i < 2000; i++) {\n\
+               s += rest(0, 4, 5) + onlyRest(...xs, 7) + args(1, 2) + both(1, 2);\n\
+               s += rest.call(null, 1, 3) + [1, 2].map(rest)[1] + grow();\n\
+             }\n\
+             s / 2000",
+        ))
+        .expect("run");
+    // 24 + 4 + 22 + 4, then 13 + 21 (rest(2, 1, [1, 2])) + 50.
+    assert_eq!(interp.display(v), "138");
+}

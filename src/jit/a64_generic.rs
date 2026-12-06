@@ -1729,6 +1729,41 @@ pub(crate) fn enabled() -> bool {
             || *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64GEN").is_none_or(|v| v != "0")))
 }
 
+/// The layout of `proto`'s native-call entry (what
+/// `jit_tier::call_compiled_with` and the compiled call sequence enter a
+/// compiled callee through), or `None` for a body a call cannot enter that
+/// way: a generator or async function, a body with `try` regions (whose
+/// handler stack segment the entry would have to open), or one whose
+/// `new.target` register is not past the inputs (as the x86-64 tier's rule).
+///
+/// Nor a body with a rest parameter or an `arguments` object: this entry
+/// lays out only the parameters, captures and `this`, not the objects the
+/// x86-64 entry makes from the arguments (`call_seq::MadeArgs`), so such a
+/// body is entered through `call_compiled_with`'s framed call, which binds
+/// them as `call_with_inner` does. (Entered here, a rest parameter held the
+/// first argument past the fixed ones and `arguments` was `undefined`: a
+/// runaway `f(...a, 1)` threw a TypeError instead of a RangeError.)
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+fn native_shape(proto: &crate::nbvm::FnProto) -> Option<NativeShape> {
+    let new_target = proto.ops.iter().take(2).find_map(|o| match o {
+        Op::LoadNewTarget { dst } => Some(*dst as usize),
+        _ => None,
+    });
+    (!proto.is_async
+        && !proto.is_generator
+        && proto.rest_from.is_none()
+        && !proto
+            .ops
+            .iter()
+            .any(|o| matches!(o, Op::MakeArguments { .. } | Op::PushHandler { .. }))
+        && new_target.is_none_or(|nt| nt > proto.n_params + proto.n_captures))
+    .then_some(NativeShape {
+        n_params: proto.n_params,
+        n_caps: proto.n_captures,
+        new_target,
+    })
+}
+
 #[cfg(all(feature = "alloc", jit_native))]
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 impl super::JitProto {
@@ -1824,24 +1859,7 @@ impl super::JitProto {
             off_vmfn_caps_len: jl.props.off_vmfn_caps_len,
         };
         let sites = alloc::boxed::Box::new(Sites::for_ops(&bytecode));
-        // A native-call entry (what `jit_tier::call_compiled_with` enters a
-        // compiled callee through) for a body a call can enter that way:
-        // not a generator or async function, no `try` regions (whose handler
-        // stack segment the entry would have to open), and a `new.target`
-        // register, if any, past the inputs (as the x86-64 tier's rule).
-        let new_target = proto.ops.iter().take(2).find_map(|o| match o {
-            Op::LoadNewTarget { dst } => Some(*dst as usize),
-            _ => None,
-        });
-        let native = (!proto.is_async
-            && !proto.is_generator
-            && !bytecode.iter().any(|o| matches!(o, Op::PushHandler { .. }))
-            && new_target.is_none_or(|nt| nt > proto.n_params + proto.n_captures))
-        .then_some(NativeShape {
-            n_params: proto.n_params,
-            n_caps: proto.n_captures,
-            new_target,
-        });
+        let native = native_shape(proto);
         let (code, native_at) = compile(
             &bytecode,
             proto.n_regs,
@@ -2012,6 +2030,27 @@ mod tests {
         let ops = [Op::Jump { target: 2 }];
         assert_eq!(refusal(&ops, false, false), Some("branch out of range"));
         assert_eq!(refusal(&[Op::PopHandler], false, false), None);
+    }
+
+    /// The native-call entry lays out only parameters, captures and `this`,
+    /// so a body binding a rest parameter or an `arguments` object gets none
+    /// (it is entered through the framed call, which makes them).
+    #[test]
+    fn rest_and_arguments_bodies_get_no_native_entry() {
+        let funcs = protos(
+            "function plain(a, b) { return a + b; }
+             function rest(a, ...r) { return r.length + a; }
+             function onlyrest(...r) { return rest(r[0], 1); }
+             function args() { return arguments.length; }
+             function both(...r) { return arguments.length + r.length; }
+             plain; rest; onlyrest; args; both;",
+        );
+        let shape =
+            |name: &str| native_shape(funcs.iter().find(|p| p.name == name).expect(name)).is_some();
+        assert!(shape("plain"));
+        for name in ["rest", "onlyrest", "args", "both"] {
+            assert!(!shape(name), "{name} has no native-call entry");
+        }
     }
 
     #[test]
