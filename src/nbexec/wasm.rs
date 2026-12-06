@@ -62,6 +62,48 @@ const V128_JS: &str = "a v128 or exnref value cannot be passed between JavaScrip
 
 /// Hidden slot of a `WebAssembly.Tag`: its store address.
 const WASM_TAG_ADDR: &str = "\u{0}tagaddr";
+/// Hidden slots of a `WebAssembly.Module` (and of a streaming reaction's
+/// data) recording its compile options: JS String Builtins enabled, and
+/// the imported string constants' module name.
+const WASM_OPT_JS_STRING: &str = "\u{0}wjsstr";
+const WASM_OPT_STR_CONSTS: &str = "\u{0}wstrconst";
+
+/// The JS String Builtins (`wasm:js-string`), in a fixed order (a builtin's
+/// host function carries its index here).
+const JS_STRING_BUILTINS: [&str; 13] = [
+    "test",
+    "cast",
+    "fromCharCodeArray",
+    "intoCharCodeArray",
+    "fromCharCode",
+    "fromCodePoint",
+    "charCodeAt",
+    "codePointAt",
+    "length",
+    "concat",
+    "substring",
+    "equals",
+    "compare",
+];
+
+/// A module's compile options (`WebAssembly.compile(bytes, options)`).
+#[derive(Clone, Default)]
+pub(crate) struct WasmCompileOpts {
+    /// `builtins` includes `"js-string"`.
+    js_string: bool,
+    /// `importedStringConstants`.
+    string_consts: Option<String>,
+}
+
+impl WasmCompileOpts {
+    /// Whether `imp` is provided by the engine (a builtin or a string
+    /// constant) rather than read from the import object.
+    fn provides(&self, imp: &crate::wasm_rt::Import) -> bool {
+        (self.js_string && imp.module == "wasm:js-string")
+            || self.string_consts.as_deref() == Some(imp.module.as_str())
+    }
+}
+
 /// Hidden slot of a GC object's JS object: its store address.
 const WASM_OBJ_ADDR: &str = "\u{0}gcobjaddr";
 /// Hidden slot of a `WebAssembly.Exception`: its store address.
@@ -851,6 +893,10 @@ impl Interp {
         let Some((func, ty)) = self.wasm.host_fns.get(id).cloned() else {
             return Err(self.wasm_runtime_error("missing host function for import"));
         };
+        // A JS String Builtin (its "callable" is its index).
+        if let Some(n) = func.as_number() {
+            return self.wasm_js_string_builtin(n as usize, wargs);
+        }
         if has_v128(&ty) {
             return Err(self.wasm_type_error(V128_JS));
         }
@@ -1931,19 +1977,387 @@ impl Interp {
 
     /// Decodes/validates `source` and builds a `WebAssembly.Module` object
     /// holding the result, or throws.
-    pub(crate) fn make_wasm_module(&mut self, source: NanBox) -> Result<NanBox, ExecError> {
-        let m = self.wasm_compile(source)?;
+    pub(crate) fn make_wasm_module(
+        &mut self,
+        source: NanBox,
+        opts: &WasmCompileOpts,
+    ) -> Result<NanBox, ExecError> {
+        let m = self.wasm_compile_with(source, opts)?;
         let proto = self.wasm_interface_proto("Module");
-        Ok(NanBox::handle(self.wasm_module_object(m, proto).to_raw()))
+        Ok(NanBox::handle(
+            self.wasm_module_object(m, opts, proto).to_raw(),
+        ))
     }
 
     /// A `WebAssembly.Module` object over a decoded, validated module. The
     /// module is kept with the object (its `[[Module]]`), so instantiating it
     /// never decodes or validates again.
-    fn wasm_module_object(&mut self, m: Rc<Module>, proto: Option<Handle>) -> Handle {
+    fn wasm_module_object(
+        &mut self,
+        m: Rc<Module>,
+        opts: &WasmCompileOpts,
+        proto: Option<Handle>,
+    ) -> Handle {
         let obj = self.realm.new_object_with_proto(proto);
         self.realm.set_native_state(obj, alloc::boxed::Box::new(m));
+        self.wasm_set_opts(obj, opts);
         obj
+    }
+
+    /// Records compile options on `h` (a module object or reaction data).
+    fn wasm_set_opts(&mut self, h: Handle, opts: &WasmCompileOpts) {
+        if opts.js_string {
+            self.realm
+                .set_hidden_property(h, WASM_OPT_JS_STRING, NanBox::boolean(true));
+        }
+        if let Some(c) = &opts.string_consts {
+            let v = self.new_str(c);
+            self.realm.set_hidden_property(h, WASM_OPT_STR_CONSTS, v);
+        }
+    }
+
+    /// The compile options recorded on `h`.
+    fn wasm_opts_of(&self, h: Handle) -> WasmCompileOpts {
+        WasmCompileOpts {
+            js_string: self
+                .realm
+                .get_property(h, WASM_OPT_JS_STRING)
+                .is_some_and(|v| v.as_boolean() == Some(true)),
+            string_consts: self
+                .realm
+                .get_property(h, WASM_OPT_STR_CONSTS)
+                .and_then(|v| v.as_handle())
+                .and_then(|s| self.realm.string_value(Handle::from_raw(s))),
+        }
+    }
+
+    /// The compile options of module object `v` (defaults for others).
+    fn wasm_module_opts(&self, v: NanBox) -> WasmCompileOpts {
+        v.as_handle()
+            .map(|h| self.wasm_opts_of(Handle::from_raw(h)))
+            .unwrap_or_default()
+    }
+
+    /// Reads a `WebAssemblyCompileOptions` dictionary (`builtins`,
+    /// `importedStringConstants`); `undefined` is the defaults.
+    pub(crate) fn wasm_compile_options(&mut self, v: NanBox) -> Result<WasmCompileOpts, ExecError> {
+        let mut o = WasmCompileOpts::default();
+        if v.is_undefined() || v.is_null() {
+            return Ok(o);
+        }
+        let Some(h) = v
+            .as_handle()
+            .map(Handle::from_raw)
+            .filter(|_| self.is_object_value(v))
+        else {
+            return Err(self.wasm_type_error("WebAssembly: compile options must be an object"));
+        };
+        let b = self.read_member(h, "builtins")?;
+        if !b.is_undefined() {
+            for x in self.wasm_sequence(b, "builtins")? {
+                if self.coerce_to_string(x)? == "js-string" {
+                    o.js_string = true;
+                }
+            }
+        }
+        let c = self.read_member(h, "importedStringConstants")?;
+        if !c.is_undefined() && !c.is_null() {
+            o.string_consts = Some(self.coerce_to_string(c)?);
+        }
+        Ok(o)
+    }
+
+    /// Compile-time checks of the imports `opts` provide: a builtin must
+    /// exist and have exactly its type, a string constant must be an
+    /// immutable `(ref null? extern)` global (`CompileError` otherwise).
+    pub(crate) fn wasm_check_provided(
+        &mut self,
+        m: &Module,
+        opts: &WasmCompileOpts,
+    ) -> Result<(), ExecError> {
+        use crate::wasm_rt::{CompType, RefType, StorageType};
+        for imp in m.imports() {
+            if !opts.provides(imp) {
+                continue;
+            }
+            let ok = if opts.js_string && imp.module == "wasm:js-string" {
+                let ImportDesc::Func(t) = imp.desc else {
+                    return Err(self.wasm_compile_error("js-string builtin must be a function"));
+                };
+                let Some(i) = JS_STRING_BUILTINS.iter().position(|n| *n == imp.name) else {
+                    return Err(self.wasm_compile_error("unknown js-string builtin"));
+                };
+                let ft = m.types().get(t as usize).cloned().unwrap_or_default();
+                // `(ref null $a)` for `$a = (array (mut i16))` alone in its
+                // recursion group.
+                let is_i16_array = |vt: ValType| match vt {
+                    ValType::Ref(RefType {
+                        nullable: true,
+                        heap: HeapType::DefArray(a),
+                    }) => m.defs.get(a as usize).is_some_and(|d| {
+                        d.is_final
+                            && d.sup.is_none()
+                            && m.rec_group.get(a as usize).is_some_and(|g| g.1 == 1)
+                            && matches!(&d.comp, CompType::Array(f)
+                                if f.mutable && f.storage == StorageType::I16)
+                    }),
+                    _ => false,
+                };
+                let e = ValType::EXTERNREF;
+                let ne = ValType::Ref(RefType::non_null(HeapType::Extern));
+                let i32t = ValType::I32;
+                let (params, results): (&[Option<ValType>], &[ValType]) = match i {
+                    0 => (&[Some(e)], &[i32t]),
+                    1 => (&[Some(e)], &[ne]),
+                    2 => (&[None, Some(i32t), Some(i32t)], &[ne]),
+                    3 => (&[Some(e), None, Some(i32t)], &[i32t]),
+                    4 | 5 => (&[Some(i32t)], &[ne]),
+                    6 | 7 => (&[Some(e), Some(i32t)], &[i32t]),
+                    8 => (&[Some(e)], &[i32t]),
+                    9 => (&[Some(e), Some(e)], &[ne]),
+                    10 => (&[Some(e), Some(i32t), Some(i32t)], &[ne]),
+                    _ => (&[Some(e), Some(e)], &[i32t]),
+                };
+                ft.params.len() == params.len()
+                    && ft.params.iter().zip(params).all(|(p, w)| match w {
+                        Some(w) => p == w,
+                        None => is_i16_array(*p),
+                    })
+                    && ft.results == results
+            } else {
+                matches!(imp.desc, ImportDesc::Global(gt)
+                    if !gt.mutable
+                        && matches!(gt.ty, ValType::Ref(RefType { heap: HeapType::Extern, .. })))
+            };
+            if !ok {
+                return Err(self.wasm_compile_error("type mismatch"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes, validates and checks `source` against compile options.
+    fn wasm_compile_with(
+        &mut self,
+        source: NanBox,
+        opts: &WasmCompileOpts,
+    ) -> Result<Rc<Module>, ExecError> {
+        let m = self.wasm_compile(source)?;
+        self.wasm_check_provided(&m, opts)?;
+        Ok(m)
+    }
+
+    /// The extern an engine-provided import resolves to: a builtin host
+    /// function, or a string constant global.
+    fn wasm_provided_import(
+        &mut self,
+        module: &Module,
+        imp: &crate::wasm_rt::Import,
+    ) -> Result<Extern, ExecError> {
+        if let ImportDesc::Func(t) = imp.desc {
+            let i = JS_STRING_BUILTINS
+                .iter()
+                .position(|n| *n == imp.name)
+                .unwrap_or(0);
+            let marker = NanBox::number(i as f64);
+            let id = if let Some(id) = self.wasm.host_free.pop() {
+                self.wasm.host_fns[id as usize] = (marker, FuncType::default());
+                id
+            } else {
+                self.wasm.host_fns.push((marker, FuncType::default()));
+                (self.wasm.host_fns.len() - 1) as u32
+            };
+            let a = self.wasm.store.alloc_host_func_for(module, t, id);
+            return Ok(Extern::Func(a));
+        }
+        let s = self.new_str(&imp.name);
+        let tok = self.wasm_extern_token(s);
+        let g = GlobalType {
+            ty: ValType::Ref(crate::wasm_rt::RefType::non_null(HeapType::Extern)),
+            mutable: false,
+        };
+        let a = self
+            .wasm
+            .store
+            .alloc_global(g, Val::ExternRef(Some(tok)))
+            .map_err(|e| self.wasm_link_error(e.0))?;
+        Ok(Extern::Global(a))
+    }
+
+    /// The JS string an `externref` argument holds, if it is one.
+    fn wasm_arg_string(&self, v: Option<&Val>) -> Option<Handle> {
+        let Some(Val::ExternRef(Some(t))) = v else {
+            return None;
+        };
+        if t & anyref::TAG != 0 && t & anyref::TAG != anyref::HOST {
+            return None;
+        }
+        let h = Handle::from_raw(self.wasm.externs.get(*t as usize)?.as_handle()?);
+        self.realm.is_string_handle(h).then_some(h)
+    }
+
+    /// Runs JS String Builtin `i` (see [`JS_STRING_BUILTINS`]) with the
+    /// polyfill's semantics: a failed check throws a
+    /// `WebAssembly.RuntimeError` (an out-of-range code point a
+    /// `RangeError`).
+    fn wasm_js_string_builtin(&mut self, i: usize, a: &[Val]) -> Result<Vec<Val>, ExecError> {
+        let fail = |me: &mut Self| me.wasm_runtime_error("js-string builtin: invalid argument");
+        let u32_arg = |k: usize| match a.get(k) {
+            Some(Val::I32(v)) => *v as u32,
+            _ => 0,
+        };
+        let units = |me: &Self, h: Handle| -> Vec<u16> {
+            let b = me.realm.string_bytes(h).unwrap_or_default();
+            crate::wtf8::utf16_units(&b).collect()
+        };
+        let new_string = |me: &mut Self, u: &[u16]| -> Val {
+            let h = me.realm.new_string_units(u);
+            Val::ExternRef(Some(me.wasm_extern_token(NanBox::handle(h.to_raw()))))
+        };
+        // The i16 elements of an `(array (mut i16))` argument.
+        let array = |v: Option<&Val>| -> Option<u32> {
+            match v {
+                Some(Val::AnyRef(Some(b))) if b & anyref::TAG == anyref::OBJ => Some(*b as u32),
+                _ => None,
+            }
+        };
+        let i32v = |x: u32| alloc::vec![Val::I32(x as i32)];
+        match i {
+            0 => Ok(i32v(u32::from(self.wasm_arg_string(a.first()).is_some()))),
+            1 => match self.wasm_arg_string(a.first()) {
+                Some(_) => Ok(alloc::vec![a[0]]),
+                None => Err(fail(self)),
+            },
+            2 => {
+                let (start, count) = (u32_arg(1) as u64, u32_arg(2) as u64);
+                let Some(arr) = array(a.first()) else {
+                    return Err(fail(self));
+                };
+                let data = self.wasm.store.gc_array_slots(arr).unwrap_or_default();
+                if start + count > data.len() as u64 {
+                    return Err(fail(self));
+                }
+                let u: Vec<u16> = data[start as usize..(start + count) as usize]
+                    .iter()
+                    .map(|x| *x as u16)
+                    .collect();
+                Ok(alloc::vec![new_string(self, &u)])
+            }
+            3 => {
+                let start = u32_arg(2) as u64;
+                let Some(h) = self.wasm_arg_string(a.first()) else {
+                    return Err(fail(self));
+                };
+                let Some(arr) = array(a.get(1)) else {
+                    return Err(fail(self));
+                };
+                let u = units(self, h);
+                let len = self.wasm.store.gc_array_slots(arr).map_or(0, |d| d.len());
+                if start + u.len() as u64 > len as u64 {
+                    return Err(fail(self));
+                }
+                self.wasm.store.gc_array_write(
+                    arr,
+                    start as usize,
+                    &u.iter().map(|x| u64::from(*x)).collect::<Vec<_>>(),
+                );
+                Ok(i32v(u.len() as u32))
+            }
+            4 => Ok(alloc::vec![new_string(self, &[u32_arg(0) as u16])]),
+            5 => {
+                let cp = u32_arg(0);
+                if cp > 0x10_ffff {
+                    let m = self.new_str("Invalid code point");
+                    return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
+                }
+                // (A lone surrogate code point is one unit.)
+                let s: Vec<u16> = match char::from_u32(cp) {
+                    Some(c) => {
+                        let mut buf = [0u16; 2];
+                        c.encode_utf16(&mut buf).to_vec()
+                    }
+                    None => alloc::vec![cp as u16],
+                };
+                Ok(alloc::vec![new_string(self, &s)])
+            }
+            6 | 7 => {
+                let k = u32_arg(1) as usize;
+                let Some(h) = self.wasm_arg_string(a.first()) else {
+                    return Err(fail(self));
+                };
+                let u = units(self, h);
+                let Some(&c) = u.get(k) else {
+                    return Err(fail(self));
+                };
+                let mut v = u32::from(c);
+                if i == 7
+                    && (0xd800..0xdc00).contains(&c)
+                    && let Some(&d) = u.get(k + 1)
+                    && (0xdc00..0xe000).contains(&d)
+                {
+                    v = 0x10000 + ((u32::from(c) - 0xd800) << 10) + (u32::from(d) - 0xdc00);
+                }
+                Ok(i32v(v))
+            }
+            8 => match self.wasm_arg_string(a.first()) {
+                Some(h) => Ok(i32v(self.realm.string_utf16_len(h).unwrap_or(0) as u32)),
+                None => Err(fail(self)),
+            },
+            9 => {
+                let (Some(x), Some(y)) = (
+                    self.wasm_arg_string(a.first()),
+                    self.wasm_arg_string(a.get(1)),
+                ) else {
+                    return Err(fail(self));
+                };
+                let mut u = units(self, x);
+                u.extend(units(self, y));
+                Ok(alloc::vec![new_string(self, &u)])
+            }
+            10 => {
+                let (start, end) = (u32_arg(1) as usize, u32_arg(2) as usize);
+                let Some(h) = self.wasm_arg_string(a.first()) else {
+                    return Err(fail(self));
+                };
+                let u = units(self, h);
+                if end < start {
+                    return Ok(alloc::vec![new_string(self, &[])]);
+                }
+                let (s, e) = (start.min(u.len()), end.min(u.len()));
+                Ok(alloc::vec![new_string(self, &u[s..e])])
+            }
+            11 => {
+                let null = |v: Option<&Val>| matches!(v, Some(Val::ExternRef(None)));
+                let x = self.wasm_arg_string(a.first());
+                let y = self.wasm_arg_string(a.get(1));
+                if (x.is_none() && !null(a.first())) || (y.is_none() && !null(a.get(1))) {
+                    return Err(fail(self));
+                }
+                let eq = match (x, y) {
+                    (Some(x), Some(y)) => self.realm.string_bytes(x) == self.realm.string_bytes(y),
+                    (None, None) => true,
+                    _ => false,
+                };
+                Ok(i32v(u32::from(eq)))
+            }
+            _ => {
+                let (Some(x), Some(y)) = (
+                    self.wasm_arg_string(a.first()),
+                    self.wasm_arg_string(a.get(1)),
+                ) else {
+                    return Err(fail(self));
+                };
+                let (bx, by) = (
+                    self.realm.string_bytes(x).unwrap_or_default(),
+                    self.realm.string_bytes(y).unwrap_or_default(),
+                );
+                Ok(i32v(match crate::wtf8::cmp_utf16(&bx, &by) {
+                    core::cmp::Ordering::Less => u32::MAX,
+                    core::cmp::Ordering::Equal => 0,
+                    core::cmp::Ordering::Greater => 1,
+                }))
+            }
+        }
     }
 
     /// The decoded module behind `v` if it is a `WebAssembly.Module`.
@@ -1958,9 +2372,10 @@ impl Interp {
         &mut self,
         module: Rc<Module>,
         imports_obj: NanBox,
+        opts: &WasmCompileOpts,
         proto: Option<Handle>,
     ) -> Result<Handle, ExecError> {
-        let exports = self.build_wasm_instance(module, imports_obj)?;
+        let exports = self.build_wasm_instance(module, imports_obj, opts)?;
         let instance = self.realm.new_object_with_proto(proto);
         self.realm.set_hidden_property(
             instance,
@@ -1981,27 +2396,33 @@ impl Interp {
         &mut self,
         module: Rc<Module>,
         imports_obj: NanBox,
+        opts: &WasmCompileOpts,
     ) -> Result<Handle, ExecError> {
-        self.wasm_marshal(|me| me.build_wasm_instance_inner(module, imports_obj))
+        self.wasm_marshal(|me| me.build_wasm_instance_inner(module, imports_obj, opts))
     }
 
     fn build_wasm_instance_inner(
         &mut self,
         module: Rc<Module>,
         imports_obj: NanBox,
+        opts: &WasmCompileOpts,
     ) -> Result<Handle, ExecError> {
         // An import object must be an object when given, and is required
         // when the module has imports.
         if !imports_obj.is_undefined() && !self.is_object_value(imports_obj) {
             return Err(self.wasm_type_error("WebAssembly: the import object must be an object"));
         }
-        if !module.imports().is_empty() && imports_obj.is_undefined() {
+        if module.imports().iter().any(|i| !opts.provides(i)) && imports_obj.is_undefined() {
             return Err(self.wasm_type_error("WebAssembly: an import object is required"));
         }
         self.wasm_sync_limits();
         let mut externs = Vec::with_capacity(module.imports().len());
         for imp in module.imports() {
-            externs.push(self.wasm_resolve_import(&module, imp, imports_obj)?);
+            externs.push(if opts.provides(imp) {
+                self.wasm_provided_import(&module, imp)?
+            } else {
+                self.wasm_resolve_import(&module, imp, imports_obj)?
+            });
         }
         let m2 = module.clone();
         let inst = match self
@@ -2039,6 +2460,7 @@ impl Interp {
         &mut self,
         source: NanBox,
         imports: NanBox,
+        options: NanBox,
     ) -> Result<NanBox, ExecError> {
         // Bytes: copied now, compiled — and the import object read — in a
         // later job (the JS API compiles asynchronously), through the same
@@ -2046,7 +2468,17 @@ impl Interp {
         if self.wasm_module_of(source).is_none()
             && let Some(bytes) = self.wasm_bytes(source)
         {
+            let opts = match self.wasm_compile_options(options) {
+                Ok(o) => o,
+                Err(ExecError::Throw(err)) => {
+                    let p = self.fresh_promise();
+                    self.settle(p, err, false);
+                    return Ok(NanBox::handle(p.to_raw()));
+                }
+                Err(e) => return Err(e),
+            };
             let data = self.realm.new_object();
+            self.wasm_set_opts(data, &opts);
             self.realm
                 .set_hidden_property(data, WASM_STREAM_MODE, NanBox::boolean(true));
             self.realm
@@ -2070,7 +2502,8 @@ impl Interp {
                     "WebAssembly.instantiate: argument must be a BufferSource or a WebAssembly.Module",
                 )
             })?;
-            let i = self.wasm_instance_object(m, imports, inst_proto)?;
+            let opts = self.wasm_module_opts(source);
+            let i = self.wasm_instance_object(m, imports, &opts, inst_proto)?;
             Ok(NanBox::handle(i.to_raw()))
         })();
         match r {
@@ -2261,8 +2694,11 @@ impl Interp {
         let arg = |i: usize| args.get(i).copied().unwrap_or(NanBox::undefined());
         let obj = match id {
             N_WASM_MODULE => {
-                let m = self.wasm_compile(arg(0))?;
-                return Ok(NanBox::handle(self.wasm_module_object(m, proto).to_raw()));
+                let opts = self.wasm_compile_options(arg(1))?;
+                let m = self.wasm_compile_with(arg(0), &opts)?;
+                return Ok(NanBox::handle(
+                    self.wasm_module_object(m, &opts, proto).to_raw(),
+                ));
             }
             N_WASM_INSTANCE => {
                 let m = self.wasm_module_of(arg(0)).ok_or_else(|| {
@@ -2270,8 +2706,9 @@ impl Interp {
                         "WebAssembly.Instance: argument must be a WebAssembly.Module",
                     )
                 })?;
+                let opts = self.wasm_module_opts(arg(0));
                 return Ok(NanBox::handle(
-                    self.wasm_instance_object(m, arg(1), proto)?.to_raw(),
+                    self.wasm_instance_object(m, arg(1), &opts, proto)?.to_raw(),
                 ));
             }
             N_WASM_MEMORY => self.wasm_construct_memory(arg(0))?,
@@ -2452,7 +2889,11 @@ impl Interp {
                 }
             }
             N_WASM_MODULE_IMPORTS => {
-                for (mo, n, k) in module.import_descriptors() {
+                let opts = self.wasm_module_opts(m);
+                for (imp, (mo, n, k)) in module.imports().iter().zip(module.import_descriptors()) {
+                    if opts.provides(imp) {
+                        continue;
+                    }
                     let obj = self.realm.new_object();
                     let mv = self.new_str(mo);
                     self.realm.set_property(obj, "module", mv);
@@ -2494,8 +2935,18 @@ impl Interp {
         instantiate: bool,
         source: NanBox,
         imports: NanBox,
-    ) -> NanBox {
+        options: NanBox,
+    ) -> Result<NanBox, ExecError> {
         let data = self.realm.new_object();
+        match self.wasm_compile_options(options) {
+            Ok(o) => self.wasm_set_opts(data, &o),
+            Err(ExecError::Throw(err)) => {
+                let p = self.fresh_promise();
+                self.settle(p, err, false);
+                return Ok(NanBox::handle(p.to_raw()));
+            }
+            Err(e) => return Err(e),
+        }
         self.realm
             .set_hidden_property(data, WASM_STREAM_MODE, NanBox::boolean(instantiate));
         self.realm
@@ -2508,7 +2959,7 @@ impl Interp {
             NanBox::undefined(),
             false,
         );
-        NanBox::handle(p.to_raw())
+        Ok(NanBox::handle(p.to_raw()))
     }
 
     /// The reactions of the streaming chain: `N_WASM_STREAM_RESPONSE` checks
@@ -2583,18 +3034,19 @@ impl Interp {
             .get_property(data, WASM_STREAM_MODE)
             .and_then(NanBox::as_boolean)
             .unwrap_or(false);
+        let opts = self.wasm_opts_of(data);
         if !instantiate {
-            return self.make_wasm_module(v);
+            return self.make_wasm_module(v, &opts);
         }
         let imports = self
             .realm
             .get_property(data, WASM_STREAM_IMPORTS)
             .unwrap_or(NanBox::undefined());
-        let m = self.wasm_compile(v)?;
+        let m = self.wasm_compile_with(v, &opts)?;
         let mod_proto = self.wasm_interface_proto("Module");
-        let module = self.wasm_module_object(m.clone(), mod_proto);
+        let module = self.wasm_module_object(m.clone(), &opts, mod_proto);
         let inst_proto = self.wasm_interface_proto("Instance");
-        let instance = self.wasm_instance_object(m, imports, inst_proto)?;
+        let instance = self.wasm_instance_object(m, imports, &opts, inst_proto)?;
         let result = self.realm.new_object();
         self.realm
             .set_property(result, "module", NanBox::handle(module.to_raw()));

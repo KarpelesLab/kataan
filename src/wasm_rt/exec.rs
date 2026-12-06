@@ -1081,6 +1081,26 @@ impl<M: Deref<Target = Module>> Store<M> {
         ))
     }
 
+    /// The slots of GC array `addr` (a packed element's in its low bits).
+    #[must_use]
+    pub fn gc_array_slots(&self, addr: u32) -> Option<Vec<u64>> {
+        let o = self.gc_objs.get(addr as usize)?;
+        matches!(
+            self.types.defs.get(o.ty as usize).map(|d| &d.comp),
+            Some(super::CompType::Array(_))
+        )
+        .then(|| o.data.clone())
+    }
+
+    /// Overwrites slots of GC array `addr` from `at` (in bounds only).
+    pub fn gc_array_write(&mut self, addr: u32, at: usize, vals: &[u64]) {
+        if let Some(o) = self.gc_objs.get_mut(addr as usize)
+            && let Some(dst) = o.data.get_mut(at..at + vals.len())
+        {
+            dst.copy_from_slice(vals);
+        }
+    }
+
     /// Whether function `addr`'s type is a subtype of canonical type `id`.
     #[must_use]
     pub fn func_has_type(&self, addr: u32, id: u32) -> bool {

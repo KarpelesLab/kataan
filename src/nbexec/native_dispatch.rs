@@ -4166,7 +4166,11 @@ impl Interp {
                 let Some(b) = self.wasm_bytes(arg(0)) else {
                     return Err(self.wasm_type_error("WebAssembly.validate: not a BufferSource"));
                 };
-                NanBox::boolean(crate::wasm_rt::Module::decode_with_limits(&b, &limits).is_ok())
+                let opts = self.wasm_compile_options(arg(1))?;
+                match crate::wasm_rt::Module::decode_with_limits(&b, &limits) {
+                    Ok(m) => NanBox::boolean(self.wasm_check_provided(&m, &opts).is_ok()),
+                    Err(_) => NanBox::boolean(false),
+                }
             }
             // `WebAssembly.Module.exports/imports/customSections(module, …)`.
             N_WASM_MODULE_EXPORTS | N_WASM_MODULE_IMPORTS | N_WASM_MODULE_CUSTOM_SECTIONS => {
@@ -4178,7 +4182,7 @@ impl Interp {
                 self.wasm_module_static(id, arg(0), arg(1))?
             }
             // `WebAssembly.instantiate(source | module, importObject)`.
-            N_WASM_INSTANTIATE => self.wasm_instantiate_promise(arg(0), arg(1))?,
+            N_WASM_INSTANTIATE => self.wasm_instantiate_promise(arg(0), arg(1), arg(2))?,
             // The interface constructors called without `new`.
             N_WASM_MODULE | N_WASM_INSTANCE | N_WASM_MEMORY | N_WASM_TABLE | N_WASM_GLOBAL
             | N_WASM_TAG | N_WASM_EXCEPTION => {
@@ -4189,11 +4193,19 @@ impl Interp {
             // `WebAssembly.compileStreaming(source)` / `instantiateStreaming(source,
             // importObject)` — `source` is a `Response` (or a promise of one).
             N_WASM_COMPILE_STREAMING | N_WASM_INSTANTIATE_STREAMING => {
-                self.wasm_streaming(id == N_WASM_INSTANTIATE_STREAMING, arg(0), arg(1))
+                if id == N_WASM_INSTANTIATE_STREAMING {
+                    self.wasm_streaming(true, arg(0), arg(1), arg(2))?
+                } else {
+                    self.wasm_streaming(false, arg(0), NanBox::undefined(), arg(1))?
+                }
             }
             N_WASM_COMPILE => {
                 let p = self.fresh_promise();
-                match self.make_wasm_module(arg(0)) {
+                let made = match self.wasm_compile_options(arg(1)) {
+                    Ok(o) => self.make_wasm_module(arg(0), &o),
+                    Err(e) => Err(e),
+                };
+                match made {
                     Ok(module) => self.settle(p, module, true),
                     Err(ExecError::Throw(err)) => self.settle(p, err, false),
                     Err(other) => return Err(other),
