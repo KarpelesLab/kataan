@@ -61,9 +61,19 @@ std::thread_local! {
     /// The read credits of the children's stdout / stderr readers, by
     /// (source id, fd).
     static CREDITS: RefCell<HashMap<(u64, u8), Sender<()>>> = RefCell::new(HashMap::new());
-    /// The open IPC channels' outgoing queues, by source id (a forked
+    /// The open IPC channels' outgoing sides, by source id (a forked
     /// child's, in the parent; the channel to the parent, in a child).
-    static IPC: RefCell<HashMap<u64, Sender<Vec<u8>>>> = RefCell::new(HashMap::new());
+    static IPC: RefCell<HashMap<u64, IpcOut>> = RefCell::new(HashMap::new());
+}
+
+/// The outgoing side of an IPC channel.
+enum IpcOut {
+    /// A forked child's, in the parent: a queue its writer thread drains
+    /// (messages sent before the child connected wait there).
+    Queue(Sender<Vec<u8>>),
+    /// The channel to the parent, in a child: written at once, so a message
+    /// sent just before the program ends is not lost with the process.
+    Direct(IpcStream),
 }
 
 /// Whether this process already claimed the channel to its parent (only
@@ -495,7 +505,7 @@ fn spawn_async(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let gone = Arc::new(AtomicBool::new(false));
     if let Some((listener, token)) = ipc {
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
-        IPC.with(|m| m.borrow_mut().insert(id, tx));
+        IPC.with(|m| m.borrow_mut().insert(id, IpcOut::Queue(tx)));
         let (s, gone) = (sender.clone(), gone.clone());
         std::thread::spawn(move || ipc_serve(listener, token, &gone, s, &rx));
     }
@@ -586,7 +596,11 @@ fn ipc_send(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let id = cx.to_number(arg(args, 0))? as u64;
     let mut line = cx.to_string(arg(args, 1))?.into_bytes();
     line.push(b'\n');
-    let ok = IPC.with(|m| m.borrow().get(&id).is_some_and(|tx| tx.send(line).is_ok()));
+    let ok = IPC.with(|m| match m.borrow_mut().get_mut(&id) {
+        Some(IpcOut::Queue(tx)) => tx.send(line).is_ok(),
+        Some(IpcOut::Direct(stream)) => stream.write_all(&line).is_ok(),
+        None => false,
+    });
     Ok(NanBox::boolean(ok))
 }
 
@@ -594,7 +608,9 @@ fn ipc_send(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 /// queued is written.
 fn ipc_close(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let id = cx.to_number(arg(args, 0))? as u64;
-    IPC.with(|m| m.borrow_mut().remove(&id));
+    if let Some(IpcOut::Direct(stream)) = IPC.with(|m| m.borrow_mut().remove(&id)) {
+        stream.shutdown();
+    }
     Ok(NanBox::undefined())
 }
 
@@ -645,10 +661,8 @@ fn ipc_open(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     });
     let id = sender.id();
     super::timers::set_source_ref(id, false);
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    IPC.with(|m| m.borrow_mut().insert(id, tx));
+    IPC.with(|m| m.borrow_mut().insert(id, IpcOut::Direct(stream)));
     std::thread::spawn(move || ipc_reader(read_half, &sender));
-    std::thread::spawn(move || ipc_writer(stream, &rx));
     Ok(NanBox::number(id as f64))
 }
 

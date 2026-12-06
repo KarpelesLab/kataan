@@ -656,6 +656,11 @@ mod imp {
   Object.defineProperty(proc, Symbol.for('kataan.runTicks'), {
     value: g.__kataan_run_ticks, configurable: true
   });
+  // Where `process` (the node: runtime) installs its uncaught-exception and
+  // rejection handlers.
+  Object.defineProperty(proc, Symbol.for('kataan.loopHooks'), {
+    value: g.__kataan_loop_hooks, configurable: true
+  });
 
   function makeError(msg, name) {
     if (typeof g.DOMException === 'function') return new g.DOMException(msg, name);
@@ -716,7 +721,7 @@ mod imp {
 
   g.AbortSignal = AbortSignal;
   g.AbortController = AbortController;
-  try { delete g.__kataan_next_tick; delete g.__kataan_run_ticks; } catch (e) {}
+  try { delete g.__kataan_next_tick; delete g.__kataan_run_ticks; delete g.__kataan_loop_hooks; } catch (e) {}
 })();
 "#;
 
@@ -750,7 +755,8 @@ mod imp {
             Ok(NanBox::undefined())
         });
         // `__kataan_loop_hooks(onUncaught, onRejections)`: `process` installs
-        // its uncaught-exception and rejection handlers (and deletes this).
+        // its uncaught-exception and rejection handlers (through
+        // `process[Symbol.for("kataan.loopHooks")]`; the global is removed).
         interp.register_global_fn("__kataan_loop_hooks", 2, |cx, _this, args| {
             let uncaught = args.first().copied().filter(|v| cx.is_callable(*v));
             let rejections = args.get(1).copied().filter(|v| cx.is_callable(*v));

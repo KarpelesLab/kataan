@@ -268,9 +268,9 @@ function onRejections(events) {
   }
   for (var k = 0; k < pending.length; k++) if (pending[k]) unhandled(pending[k][0], pending[k][1]);
 }
-if (typeof g.__kataan_loop_hooks === "function") {
-  g.__kataan_loop_hooks(onUncaught, onRejections);
-  try { delete g.__kataan_loop_hooks; } catch (e) { /* ignore */ }
+var loopHooks = proc[Symbol.for("kataan.loopHooks")];
+if (typeof loopHooks === "function") {
+  loopHooks(onUncaught, onRejections);
   // A throw from a `queueMicrotask` callback is an uncaught exception (not a
   // rejection of the promise the engine queues it through).
   if (typeof g.queueMicrotask === "function") {
