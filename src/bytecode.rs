@@ -1500,6 +1500,7 @@ fn read_debug(
                 name,
                 line_offset,
                 kind,
+                eval_origin: None,
             }))
         }
         t => return Err(DecodeError::BadTag(t)),

@@ -80,6 +80,13 @@ fn builtin_frames_match_node() {
     check("builtins.cjs");
 }
 
+/// Eval and `Function(…)` code's frames name where it was compiled
+/// (`at eval (eval at f (file:l:c), <anonymous>:l:c)`).
+#[test]
+fn eval_origins_match_node() {
+    check("eval.cjs");
+}
+
 /// Errors made in hot code: compiled bodies, callees they inlined or
 /// entered by a compiled call.
 #[test]

@@ -6394,6 +6394,7 @@ impl Interp {
             name: String::from(name),
             line_offset: 0,
             kind,
+            eval_origin: None,
         }));
     }
 

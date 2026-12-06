@@ -452,18 +452,23 @@ pub fn capture(
             }
         }
         if is_eval {
-            let (line, col) = realm
-                .vm_eval_pos
-                .get(eval_k)
+            let debug = realm.vm_eval_pos.get(eval_k);
+            let (line, col) = debug
                 .and_then(|d| d.positions.lookup(pc.unwrap_or(0)))
                 .unwrap_or((0, 0));
+            // (Its callee slot holds where the eval code was compiled.)
+            let origin = debug
+                .and_then(|d| d.origin.as_deref())
+                .and_then(|o| o.eval_origin.clone());
             vals.extend_from_slice(&[
                 NanBox::number(-1.0),
                 NanBox::number(f64::from(line)),
                 NanBox::number(f64::from(f.flags)),
                 f.this,
                 NanBox::number(f64::from(col)),
-                f.callee,
+                origin.map_or(NanBox::undefined(), |o| {
+                    NanBox::handle(realm.new_string(&o).to_raw())
+                }),
             ]);
         } else {
             vals.extend_from_slice(&frame_vals(f.func, pc, f.flags, f.this, f.callee));
@@ -514,6 +519,9 @@ pub struct FrameInfo {
     pub promise_index: Option<u32>,
     /// A built-in's frame (`at Array.map (<anonymous>)`).
     pub is_native: bool,
+    /// Eval or `Function(…)` code's: where it was compiled (`eval at f
+    /// (file:line:col)`, a `CallSite`'s `getEvalOrigin`).
+    pub eval_origin: Option<String>,
 }
 
 impl FrameInfo {
@@ -522,9 +530,14 @@ impl FrameInfo {
     #[must_use]
     pub fn location(&self) -> String {
         let file = self.file.as_deref().unwrap_or("<anonymous>");
-        match self.line_col {
+        let loc = match self.line_col {
             Some((l, c)) => alloc::format!("{file}:{l}:{c}"),
             None => String::from(file),
+        };
+        // Eval code's leads with where it was compiled, as V8's does.
+        match &self.eval_origin {
+            Some(o) => alloc::format!("{o}, {loc}"),
+            None => loc,
         }
     }
 
@@ -742,6 +755,7 @@ pub fn frames_of(
             func: None,
             promise_index: None,
             is_native: false,
+            eval_origin: None,
         };
         let func = num(c[0]);
         if func == NATIVE_FRAME {
@@ -764,6 +778,9 @@ pub fn frames_of(
         }
         if func < 0.0 {
             info.function_name = Some(String::from("eval"));
+            info.eval_origin = c[5]
+                .as_handle()
+                .and_then(|h| realm.string_value(Handle::from_raw(h)));
             let (l, col) = (num(c[1]), num(c[4]));
             if l > 0.0 {
                 info.line_col = Some((l as u32, col as u32));
@@ -799,8 +816,9 @@ pub fn frames_of(
             if !o.name.is_empty() {
                 info.file = Some(o.name.clone());
             }
-            if matches!(o.kind, OriginKind::Eval) {
+            if matches!(o.kind, OriginKind::Eval | OriginKind::Function) {
                 info.is_eval = true;
+                info.eval_origin.clone_from(&o.eval_origin);
             }
             // The CommonJS wrapper is `Object.<anonymous>`, as Node's; V8
             // names a `Function(…)` body's frame `eval`.
@@ -818,6 +836,51 @@ pub fn frames_of(
         out.push(info);
     }
     out
+}
+
+/// Where eval or `Function(…)` code compiled now is compiled from, as V8
+/// names it: `eval at f (file:line:col)` for the innermost activation (past
+/// built-ins' frames), the location an eval code's own origin when that
+/// activation is eval code (`eval at <anonymous> (eval at f (…))`), and
+/// `<anonymous>` for an unnamed function. `global`: the global object.
+#[must_use]
+pub fn eval_origin(realm: &mut Realm, global: Option<Handle>) -> String {
+    let rec = realm
+        .vm_frames
+        .iter()
+        .rev()
+        .find(|f| f.flags & FrameRec::NATIVE == 0)
+        .copied();
+    if let Some(f) = rec
+        && f.flags & FrameRec::EVAL != 0
+    {
+        let outer = realm
+            .vm_eval_pos
+            .last()
+            .and_then(|d| d.origin.as_deref())
+            .and_then(|o| o.eval_origin.clone())
+            .unwrap_or_else(|| String::from("unknown location"));
+        return alloc::format!("eval at <anonymous> ({outer})");
+    }
+    let frames = capture(realm, 8, None, None)
+        .map(|raw| frames_of(realm, raw, global, None))
+        .unwrap_or_default();
+    let Some(f) = frames.iter().find(|f| !f.is_native) else {
+        return String::from("eval at <anonymous> (unknown location)");
+    };
+    let name = f.function_name.as_deref().unwrap_or("<anonymous>");
+    let loc = if f.file.is_some() || f.eval_origin.is_none() {
+        let mut g = f.clone();
+        g.eval_origin = None;
+        if g.file.is_none() && g.line_col.is_none() {
+            String::from("unknown location")
+        } else {
+            g.location()
+        }
+    } else {
+        f.eval_origin.clone().unwrap_or_default()
+    };
+    alloc::format!("eval at {name} ({loc})")
 }
 
 /// The V8-format trace lines of `frames` (`\n    at …` each).

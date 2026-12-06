@@ -2874,6 +2874,7 @@ impl Interp {
                         name: module_url_of(&key),
                         line_offset: 0,
                         kind: crate::nbvm::srcpos::OriginKind::Module,
+                        eval_origin: None,
                     }));
                     for p in &mut table[first..] {
                         p.origin.clone_from(&origin);

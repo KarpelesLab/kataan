@@ -1,0 +1,51 @@
+Error: in eval
+    at eval (eval at f (<dir>/eval.cjs:15:23), <anonymous>:2:3)
+    at f (<dir>/eval.cjs:15:23)
+    at Object.<anonymous> (<dir>/eval.cjs:16:3)
+Error: nested fn
+    at inner (eval at g (<dir>/eval.cjs:17:23), <anonymous>:1:28)
+    at eval (eval at g (<dir>/eval.cjs:17:23), <anonymous>:1:54)
+    at g (<dir>/eval.cjs:17:23)
+    at Object.<anonymous> (<dir>/eval.cjs:18:3)
+Error: top eval
+    at eval (eval at <anonymous> (<dir>/eval.cjs:19:3), <anonymous>:1:1)
+    at Object.<anonymous> (<dir>/eval.cjs:19:3)
+Error: indirect
+    at eval (eval at <anonymous> (<dir>/eval.cjs:21:3), <anonymous>:1:1)
+    at eval (<anonymous>)
+    at Object.<anonymous> (<dir>/eval.cjs:21:3)
+Error: double
+    at eval (eval at <anonymous> (eval at h (<dir>/eval.cjs:22:23)), <anonymous>:1:1)
+    at eval (eval at h (<dir>/eval.cjs:22:23), <anonymous>:1:1)
+    at h (<dir>/eval.cjs:22:23)
+    at Object.<anonymous> (<dir>/eval.cjs:23:3)
+Error: fn ctor
+    at eval (eval at <anonymous> (<dir>/eval.cjs:24:3), <anonymous>:3:8)
+    at Object.<anonymous> (<dir>/eval.cjs:24:51)
+Error: fn ctor in k
+    at eval (eval at k (<dir>/eval.cjs:25:23), <anonymous>:3:8)
+    at k (<dir>/eval.cjs:25:71)
+    at Object.<anonymous> (<dir>/eval.cjs:26:3)
+TypeError: Cannot read properties of null (reading 'x')
+    at eval (eval at <anonymous> (<dir>/eval.cjs:27:7), <anonymous>:1:6)
+    at Object.<anonymous> (<dir>/eval.cjs:27:7)
+Error: in method
+    at eval (eval at m (<dir>/eval.cjs:28:26), <anonymous>:1:1)
+    at Object.m (<dir>/eval.cjs:28:26)
+    at Object.<anonymous> (<dir>/eval.cjs:29:5)
+Error: in arrow
+    at eval (eval at <anonymous> (<dir>/eval.cjs:30:10), <anonymous>:1:1)
+    at <dir>/eval.cjs:30:10
+    at Object.<anonymous> (<dir>/eval.cjs:30:40)
+Error: loop 0
+    at eval (eval at <anonymous> (<dir>/eval.cjs:31:31), <anonymous>:1:1)
+    at Object.<anonymous> (<dir>/eval.cjs:31:31)
+Error: loop 1
+    at eval (eval at <anonymous> (<dir>/eval.cjs:31:31), <anonymous>:1:1)
+    at Object.<anonymous> (<dir>/eval.cjs:31:31)
+eval|true|eval at f (<dir>/eval.cjs:15:23)|2|3
+f|false|undefined|15|23
+|false|undefined|36|13
+eval|true|eval at k (<dir>/eval.cjs:25:23)|3|8
+k|false|undefined|25|71
+|false|undefined|37|13

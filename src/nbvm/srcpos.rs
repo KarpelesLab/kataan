@@ -84,6 +84,10 @@ pub struct ScriptOrigin {
     pub line_offset: u32,
     /// What kind of code it is.
     pub kind: OriginKind,
+    /// Eval or `Function(…)` code: where it was compiled, as V8 names it
+    /// (`eval at f (file:line:col)`), which its frames' locations lead with.
+    /// Not part of the portable artifact.
+    pub eval_origin: Option<String>,
 }
 
 /// A compiled function's source positions.

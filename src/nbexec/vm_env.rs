@@ -547,6 +547,25 @@ impl Interp {
         if let Some(r) = referrer {
             key.2.push_str(&alloc::format!("\u{0}referrer {r}"));
         }
+        // Eval code's stack frames name where it was compiled: it is cached
+        // per call site (the innermost activation's function and site).
+        let n = self.realm.vm_frames.len();
+        if let Some((i, f)) = self
+            .realm
+            .vm_frames
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, f)| f.flags & crate::realm::FrameRec::NATIVE == 0)
+        {
+            let site = if i + 1 == n {
+                self.realm.vm_site
+            } else {
+                f.site
+            };
+            key.2
+                .push_str(&alloc::format!("\u{0}at {} {site} {}", f.func, f.flags));
+        }
         let proto = match self.vm_eval_cache.get(&key) {
             Some(p) => alloc::rc::Rc::clone(p),
             None => {
@@ -597,6 +616,7 @@ impl Interp {
                     } else {
                         crate::nbvm::srcpos::OriginKind::Eval
                     },
+                    eval_origin: None,
                 };
                 #[cfg(all(feature = "module", feature = "std"))]
                 if let Some(name) = referrer.and_then(|r| self.vm_referrer_key(r))
@@ -605,6 +625,17 @@ impl Interp {
                     origin.name = String::from(name);
                     origin.line_offset = 2;
                     origin.kind = crate::nbvm::srcpos::OriginKind::CommonJs;
+                }
+                if matches!(
+                    origin.kind,
+                    crate::nbvm::srcpos::OriginKind::Eval
+                        | crate::nbvm::srcpos::OriginKind::Function
+                ) {
+                    let global = self.global_this.as_handle().map(Handle::from_raw);
+                    origin.eval_origin = Some(crate::nbvm::stack_trace::eval_origin(
+                        &mut self.realm,
+                        global,
+                    ));
                 }
                 let origin = Some(alloc::rc::Rc::new(origin));
                 for p in tail.iter_mut().chain(core::iter::once(&mut proto)) {
