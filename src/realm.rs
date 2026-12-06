@@ -9892,6 +9892,10 @@ impl Realm {
     /// After a full collection: recounts the live external bytes (every
     /// surviving byte store, plus what is held off the heap) and re-arms the
     /// external budget.
+    ///
+    /// The scan enumerates the heap, so it reads with `peek`: under
+    /// `KATAAN_GC_VERIFY` the objects just freed stay in their slots, and
+    /// visiting them is not a use of a collected handle.
     fn recount_external(&mut self) {
         if !self.ext.seen {
             return;
@@ -9899,7 +9903,7 @@ impl Realm {
         let mut bytes = 0usize;
         for i in 0..self.heap.slot_capacity() {
             if let Some(h) = self.heap.live_handle_at(i as u32)
-                && let Some(Cell::Bytes(b)) = self.heap.get(h)
+                && let Some(Cell::Bytes(b)) = self.heap.peek(h)
             {
                 bytes = bytes.saturating_add(b.len());
             }

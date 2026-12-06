@@ -351,6 +351,10 @@ fn external_memory_pressure_schedules_collections() {
     ] {
         let (out, interp) = run(&[ONE_PAGE, PRIVATE_PAGE], src);
         assert_eq!(out, "0", "{what}");
+        // (`KATAAN_GC_VERIFY` keeps what a collection frees: nothing shrinks.)
+        if interp.realm().gc_verify() {
+            continue;
+        }
         let (live, _, budget) = interp.realm().external_memory();
         assert!(live < limit, "{what}: {live} external bytes live");
         assert!(budget < limit, "{what}: budget {budget}");
