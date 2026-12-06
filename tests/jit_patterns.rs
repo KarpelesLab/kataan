@@ -80,6 +80,76 @@ fn destructuring_swap_of_members() {
 }
 
 #[test]
+fn destructuring_swap_leave_arms() {
+    // Promoted swap loops whose fast version leaves for the plain copy when
+    // the array iteration is patched: the protocol (its `next`, `return`,
+    // a throwing target store closing the iterator, a throwing `next` and
+    // `return`) runs there, with its handler, exactly once per step.
+    let source = r#"
+        'use strict';
+        const log = [];
+        // Hot swap loops (promoted, speculative) whose array iteration is patched
+        // mid-run: the iterator protocol runs in the plain copy, with its handler.
+        function rot(a, n) {
+          let x = 1, y = 2, z = 3;
+          for (let i = 0; i < n; i++) [x, y, z] = [y, z, (x + i) & 1023];
+          return x * 1000000 + y * 1000 + z;
+        }
+        function rev(a) {
+          for (let i = 0, j = a.length - 1; i < j; i++, j--) [a[i], a[j]] = [a[j], a[i]];
+          return a[0] + a[a.length - 1];
+        }
+        const arr = [];
+        for (let i = 0; i < 64; i++) arr.push(i * 3);
+        let t = 0;
+        for (let r = 0; r < 400; r++) { t = (t + rot(arr, 300) + rev(arr)) | 0; }
+        log.push(t);
+        const AIP = Object.getPrototypeOf([][Symbol.iterator]());
+        const next0 = AIP.next;
+        // A counting next: every step observable.
+        let steps = 0;
+        AIP.next = function () { steps++; return next0.call(this); };
+        log.push(rot(arr, 50), rev(arr), steps);
+        // A return that logs (the pattern stops early on a longer array).
+        AIP.return = function () { log.push('return'); return {}; };
+        function two(n) { let a = 0, b = 1; for (let i = 0; i < n; i++) [a, b] = [b, a + b, 99]; return a; }
+        log.push(two(3));
+        delete AIP.return;
+        AIP.next = next0;
+        for (let r = 0; r < 200; r++) t = (t + rot(arr, 100)) | 0;
+        log.push(t);
+        // A throwing target store inside the protocol: the iterator is closed
+        // (return called), the error rethrown, the loop's state as it was.
+        const fz = Object.freeze([1, 2]);
+        function swapInto(o, n) {
+          let k = 0;
+          for (let i = 0; i < n; i++) { [o[0], o[1]] = [o[1], o[0] + i]; k++; }
+          return k;
+        }
+        const ok = [0, 0];
+        for (let r = 0; r < 300; r++) swapInto(ok, 20);
+        AIP.return = function () { log.push('closed'); return {}; };
+        AIP.next = function () { log.push('next'); return next0.call(this); };
+        try { swapInto(fz, 5); } catch (e) { log.push(e.constructor.name); }
+        try { swapInto(ok, 2); } catch (e) { log.push('unexpected'); }
+        log.push(ok.join());
+        // A next that throws mid-pattern, and a return that throws.
+        AIP.next = function () { throw new RangeError('next'); };
+        try { rot(arr, 3); } catch (e) { log.push(e.message); }
+        AIP.next = next0;
+        AIP.return = function () { throw new TypeError('ret'); };
+        try { swapInto(fz, 1); } catch (e) { log.push(e.constructor.name + ' ' + (e.message === 'ret')); }
+        delete AIP.return;
+        log.push(rot(arr, 7), swapInto(ok, 3), ok.join());
+        console.log(log.join('|'));
+    "#;
+    same_everywhere(
+        source,
+        "88332192|395409427|189|214|return|return|return|2|-1044820096|next|closed|TypeError|next|next|closed|next|next|closed|27000,30001|next|TypeError false|7010010|3|30002,27002\n",
+    );
+}
+
+#[test]
 fn own_accessors_in_loops() {
     let source = r#"
         const log = [];

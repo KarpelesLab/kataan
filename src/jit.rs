@@ -11862,6 +11862,18 @@ impl JitFunction {
                     {
                         return numeric::GPR_R9 | numeric::GPR_R10;
                     }
+                    // A destructuring's iteration check in a fast version
+                    // (`p_array_iter_fresh`: `rax`, `r9`, `r11`); its miss
+                    // leaves the version.
+                    if matches!(
+                        bytecode.get(i),
+                        Some(crate::nbvm::Op::FreshArrayIterPlain { .. })
+                    ) && matches!(ops[i], GenericOp::Interp { .. })
+                        && numeric::int_keep_enabled()
+                        && num.in_spec(i)
+                    {
+                        return numeric::GPR_R9;
+                    }
                     let GenericOp::GetProp { obj, site, .. } = ops[i] else {
                         return numeric::GPR_ALL;
                     };
@@ -16615,6 +16627,16 @@ impl JitFunction {
                             };
                             let slow = a.new_label();
                             let fin = a.new_label();
+                            // In a speculative loop's fast version (a
+                            // leave arm's guard, `numeric::iter_arms`): a
+                            // miss leaves for the plain copy, which tests
+                            // again and runs the arm.
+                            if let Some(bail) = num.spec_bail(&mut a, op_idx) {
+                                a.p_array_iter_fresh(helpers.call_layout.realm, bail);
+                                a.movabs_rax(NanBox::boolean(true).to_bits() as i64);
+                                a.store_rax(disp(*dst));
+                                break 'interp;
+                            }
                             a.p_array_iter_fresh(helpers.call_layout.realm, slow);
                             a.movabs_rax(NanBox::boolean(true).to_bits() as i64);
                             a.store_rax(disp(*dst));
@@ -21316,7 +21338,7 @@ impl JitFunction {
             }
             for &t in &catch_targets {
                 a.cmp_rax_imm(i32::try_from(orig_pc(t)).ok()?);
-                a.je(labels[t]);
+                a.je(num.catch_label(t).unwrap_or(labels[t]));
             }
         }
         a.bind(refuse_exit);

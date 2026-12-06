@@ -754,6 +754,10 @@ struct AProof {
 /// A promoted loop: bytecode pcs `head..=end` (`end` the unconditional back-edge
 /// `Jump` to `head`) and its promoted registers.
 struct Region {
+    /// Its leave arms ([`iter_arms`]), each of which must be a guard diamond
+    /// of its speculative version's ([`Region::cold`]), else the loop is no
+    /// region (`NumGen::new`).
+    leave_arms: Vec<(usize, usize, usize)>,
     /// Its integer version is a speculative region's ([`NumGen::emit_spec_int_op`]).
     spec_int: bool,
     /// An element loop's other integer version (`int32::elems`), for when
@@ -927,7 +931,10 @@ fn guard_diamonds(
         else {
             continue;
         };
+        let iter = bytecode.get(g).and_then(|bc| iter_guard(guard, bc));
         let dst = match *guard {
+            // A destructuring's iteration check (`iter_arms`).
+            _ if iter.is_some() => iter.unwrap_or(u16::MAX),
             GenericOp::PlainPrims { dst, .. } => dst,
             // An inlined call's (last) guard: its fallback arm is the call
             // op alone. (Not a `super(…)`'s, whose guard allocates; nor a
@@ -970,7 +977,10 @@ fn guard_diamonds(
             {
                 pc == g + 1 || ((f..e).contains(&pc) && t > pc)
             }
-            GenericOp::PushHandler { target: t, .. } => !(f..e).contains(&t),
+            // (A leave arm's own handler: pushed in it, its entry in it.)
+            GenericOp::PushHandler { target: t, .. } => {
+                !(f..e).contains(&t) || (iter.is_some() && (f..e).contains(&pc))
+            }
             _ => true,
         });
         // And nothing in it branches out of it but to the join.
@@ -978,12 +988,13 @@ fn guard_diamonds(
             GenericOp::Jump { target: t } | GenericOp::JumpIfFalse { target: t, .. } => {
                 t > f && t <= e
             }
-            GenericOp::PushHandler { .. } => false,
+            GenericOp::PushHandler { target: t, .. } => iter.is_some() && t > f && t < e,
             _ => true,
         });
         if reached_only_by_test
             && stays
-            && !entries.iter().chain(catches).any(|x| (f..e).contains(x))
+            && !entries.iter().any(|x| (f..e).contains(x))
+            && (iter.is_some() || !catches.iter().any(|x| (f..e).contains(x)))
         {
             out.push((g + 1, f, e));
         }
@@ -1678,6 +1689,9 @@ pub(super) fn generic_region_op(op: &GenericOp, bc: &Op, sa: u8) -> bool {
                 // A string literal: a load of its word (`realm::LitCells`),
                 // a call only the first time (in a fast version: a leave).
                 || matches!(bc, Op::NewString { .. })
+                // A destructuring's iteration check: inline, its slow path
+                // the interpreter's op (in a fast version: a leave).
+                || matches!(bc, Op::FreshArrayIterPlain { .. })
                 // An equality against a short string literal: inline, its
                 // slow path the interpreter's op (in a fast version: a leave).
                 || matches!(bc, Op::StrEqConst { lit, .. } if lit.len() <= crate::rope::SMALL_CAP)
@@ -1721,11 +1735,80 @@ fn allocating_region_op(op: &GenericOp, bc: &Op, sa: u8) -> bool {
     }
 }
 
+/// Whether region `r`'s leave arms ([`iter_arms`]) are all guard diamonds
+/// of its speculative version's, whose fast version leaves there.
+fn leaves_ok(r: &Region) -> bool {
+    r.leave_arms
+        .iter()
+        .all(|a| r.spec.is_some() && r.cold.contains(a))
+}
+
+/// Whether a destructuring's iterator-protocol fallback may be a loop's
+/// **leave arm** ([`iter_arms`]; `KATAAN_JIT_DSTRARM=0` turns it off, read
+/// once per process).
+fn dstr_arm_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_DSTRARM").is_none_or(|v| v != "0"))
+}
+
+/// The register of a destructuring's `Op::FreshArrayIterPlain` test (op
+/// `op`, bytecode `bc`), the guard of the diamond whose fallback arm is the
+/// iterator protocol ([`iter_arms`]).
+fn iter_guard(op: &GenericOp, bc: &Op) -> Option<u16> {
+    match (op, bc) {
+        (GenericOp::Interp { .. }, Op::FreshArrayIterPlain { dst }) if dstr_arm_enabled() => {
+            Some(*dst)
+        }
+        _ => None,
+    }
+}
+
+/// Loop `head..=end`'s **leave arms**: the guard diamonds (`(test,
+/// fallback, join)`, by shape) of `[a, b] = [b, a]` statements
+/// (`Compiler::plain_swap_stmt`), whose fallback arm destructures the
+/// array by the iterator protocol inside a `try` region of its own — ops
+/// a promoted loop cannot run. Its test is an inline check of the realm's
+/// array iteration (`X64Assembler::p_array_iter_fresh`), so a speculative
+/// version's fast version needs no arm at all: a miss leaves for the
+/// plain copy, ordinary generic code, which runs the arm (its handler
+/// entry, the catch pc, is the copy's: `NumGen::catch_label`). The loop
+/// is a region only with such a fast version (`NumGen::new`).
+fn iter_arms(
+    ops: &[GenericOp],
+    bytecode: &[Op],
+    head: usize,
+    end: usize,
+) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    for g in head..end {
+        let (Some(guard), Some(bc), Some(&GenericOp::JumpIfFalse { cond, target: f })) =
+            (ops.get(g), bytecode.get(g), ops.get(g + 1))
+        else {
+            continue;
+        };
+        if iter_guard(guard, bc) != Some(cond) || f <= g + 2 || f > end {
+            continue;
+        }
+        if let Some(&GenericOp::Jump { target: e }) = ops.get(f - 1)
+            && e > f
+            && e <= end
+        {
+            out.push((g + 1, f, e));
+        }
+    }
+    out
+}
+
 /// Region `head..=end`'s likely guard diamonds, as [`guard_diamonds`]'
 /// `(test, fallback, join)`, by their shape alone ([`guard_diamonds`]
 /// decides which are).
-fn cold_arms(ops: &[GenericOp], head: usize, end: usize) -> Vec<(usize, usize, usize)> {
-    let mut out = Vec::new();
+fn cold_arms(
+    ops: &[GenericOp],
+    bytecode: &[Op],
+    head: usize,
+    end: usize,
+) -> Vec<(usize, usize, usize)> {
+    let mut out = iter_arms(ops, bytecode, head, end);
     for g in head..end {
         let (Some(guard), Some(&GenericOp::JumpIfFalse { cond, target: f })) =
             (ops.get(g), ops.get(g + 1))
@@ -1781,6 +1864,7 @@ fn spec_int_op(op: &GenericOp, bc: &Op, sa: u8) -> bool {
                     | Op::NewString { .. }
                     | Op::Throw { .. }
                     | Op::SwitchStr { .. }
+                    | Op::FreshArrayIterPlain { .. }
                     | Op::Relational {
                         instanceof: false,
                         ..
@@ -1989,6 +2073,11 @@ impl NumGen {
                     &env.alloc_inline,
                 )
             };
+            // (A loop with leave arms is a region only with a fast version
+            // that leaves there: dropped below.)
+            if !leaves_ok(r) {
+                continue;
+            }
             match &r.spec {
                 // The fast version has no guard test and no fallback arm.
                 Some(_) => {
@@ -2002,6 +2091,7 @@ impl NumGen {
                 None => r.cold.clear(),
             }
         }
+        regions.retain(leaves_ok);
         // A speculative region's integer version needs its speculative
         // version, the fallback arms it was planned without as that
         // version's, every guard's test among them, and a bail counter.
@@ -2590,6 +2680,19 @@ impl NumGen {
     }
 
     /// Op `pc`'s label in its region's plain copy.
+    /// The label a throw's handler dispatch enters catch pc `t` at: inside
+    /// a speculative region's guard diamond's fallback arm (a leave arm's
+    /// own handler, [`iter_arms`]), which only its plain copy has, the
+    /// copy's; else `None` (the body's own label).
+    pub(super) fn catch_label(&self, t: usize) -> Option<Label> {
+        let ri = *self.region_of.get(t)?;
+        let r = self.regions.get(ri as usize)?;
+        if r.spec.is_none() || !r.cold.iter().any(|&(_, f, e)| f <= t && t < e) {
+            return None;
+        }
+        self.copy_label(t)
+    }
+
     pub(super) fn copy_label(&self, pc: usize) -> Option<Label> {
         self.copy_labels.get(pc).copied().flatten()
     }
@@ -8684,14 +8787,26 @@ fn plan_regions_sa(
         }
         let body = head..=end;
         // Innermost and simple: every op emitted by this module, no other
-        // backward branch inside, no catch entry inside.
+        // backward branch inside, no catch entry inside — but in a leave
+        // arm ([`iter_arms`]), whose ops only the plain copy runs, any op,
+        // and the entry of a handler only the arm pushes.
+        let leave = iter_arms(ops, bytecode, head, end);
+        let arm_of = |pc: usize| leave.iter().find(|&&(_, f, e)| (f..e).contains(&pc));
+        let caught = |c: usize| {
+            arm_of(c).is_some_and(|&(_, f, e)| {
+                ops.iter().enumerate().all(|(pc, o)| {
+                    !matches!(o, GenericOp::PushHandler { target, .. } if *target == c)
+                        || (f..e).contains(&pc)
+                })
+            })
+        };
         let ok = body.clone().all(|pc| {
-            region_op_ok(&ops[pc], &bytecode[pc], sa_at(sa, pc))
+            (arm_of(pc).is_some() || region_op_ok(&ops[pc], &bytecode[pc], sa_at(sa, pc)))
                 && (pc == end || branch_target(&ops[pc]).is_none_or(|t| t > pc))
-        }) && !catches.iter().any(|c| body.contains(c));
+        }) && !catches.iter().any(|&c| body.contains(&c) && !caught(c));
         if !ok && specalloc_log() {
             for pc in body.clone() {
-                if !region_op_ok(&ops[pc], &bytecode[pc], sa_at(sa, pc)) {
+                if arm_of(pc).is_none() && !region_op_ok(&ops[pc], &bytecode[pc], sa_at(sa, pc)) {
                     std::eprintln!(
                         "[specalloc] loop {head}..={end}: op {pc} not a region op: {:?} / {:?}",
                         ops[pc],
@@ -8806,7 +8921,7 @@ fn plan_regions_sa(
         // A loop whose generic ops outside its guard diamonds' fallback
         // arms are all ones the integer version of a speculative region
         // runs (`spec_int_op`) may have one (`NumGen::emit_spec_int_op`).
-        let arms = cold_arms(ops, head, end);
+        let arms = cold_arms(ops, bytecode, head, end);
         let in_arm = |pc: usize| arms.iter().any(|&(_, f, e)| (f..e).contains(&pc));
         // The loops' invariant prefixes (for a speculative integer version:
         // `licm_live` spans their registers' intervals over their loops).
@@ -9360,6 +9475,7 @@ fn plan_regions_sa(
             Vec::new()
         };
         out.push(Region {
+            leave_arms: iter_arms(ops, bytecode, head, end),
             live: live_rows,
             live_words: if branchy && generic { words } else { 0 },
             spec_int,
@@ -11163,7 +11279,7 @@ fn plan_nests(
         .collect();
     let generic_loop = |h: usize, e: usize| {
         // (A push's fallback call, in its guard diamond's fallback arm.)
-        let arms = cold_arms(ops, h, e);
+        let arms = cold_arms(ops, bytecode, h, e);
         let push_arm = |pc: usize| {
             push_fallback_op(&bytecode[pc]) && arms.iter().any(|&(_, f, j)| (f..j).contains(&pc))
         };
@@ -12030,7 +12146,8 @@ fn plain_views_ok(r: &Region, ops: &[GenericOp], bytecode: &[Op]) -> bool {
                 Op::SwitchStr { .. }
                 | Op::StrEqConst { .. }
                 | Op::NewString { .. }
-                | Op::Throw { .. },
+                | Op::Throw { .. }
+                | Op::FreshArrayIterPlain { .. },
             ) => true,
             (
                 GenericOp::Const { .. }
