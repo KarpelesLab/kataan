@@ -1223,6 +1223,23 @@ pub struct FnSource {
     end: u32,
 }
 
+impl FnSource {
+    /// The slice `start..end` of the program source `text`, if it is in range
+    /// and on char boundaries.
+    #[must_use]
+    pub fn new(text: alloc::rc::Rc<str>, start: u32, end: u32) -> Option<Self> {
+        text.get(start as usize..end as usize)?;
+        Some(FnSource { text, start, end })
+    }
+
+    /// The byte span `(start, end)` of the function within its program's
+    /// source.
+    #[must_use]
+    pub fn span(&self) -> (u32, u32) {
+        (self.start, self.end)
+    }
+}
+
 impl core::ops::Deref for FnSource {
     type Target = str;
     fn deref(&self) -> &str {

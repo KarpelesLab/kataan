@@ -3153,6 +3153,7 @@ mod host_scope;
 #[cfg(feature = "std")]
 pub(crate) use agent::AgentCanceller;
 pub use host_scope::{HostScope, Local};
+pub use script_decls::ScriptDecls;
 pub use structured_clone::Serialized;
 mod intl_aliases;
 mod intl_fmt;
@@ -3178,6 +3179,7 @@ pub(crate) mod promise;
 pub mod realm_boot;
 mod regexp;
 mod resource;
+pub mod script_decls;
 mod snapshot_host;
 pub(crate) mod str_rope;
 mod structured_clone;
@@ -6322,6 +6324,39 @@ impl Interp {
         }));
     }
 
+    /// The length of this interpreter's function table: the `base` a script
+    /// compiled for it ([`crate::artifact::script::compile`]) takes its ids
+    /// from.
+    #[must_use]
+    pub fn vm_table_len(&self) -> u32 {
+        self.vm_newest_table().map_or(0, |t| t.len() as u32)
+    }
+
+    /// Runs a Script compiled for the hosted tier
+    /// ([`crate::artifact::script`]) — what [`run`](Self::run) does for a
+    /// parsed program, with the compile already done: the script's functions
+    /// join the function table, its global declarations are instantiated from
+    /// its declaration lists, and its body runs.
+    ///
+    /// # Errors
+    /// A `TypeError` when the script was compiled against another table
+    /// length (see [`vm_table_len`](Self::vm_table_len)); else what the
+    /// script throws, as [`run`](Self::run).
+    pub fn run_compiled(
+        &mut self,
+        script: crate::artifact::script::CompiledScript,
+    ) -> Result<NanBox, ExecError> {
+        let old = self.vm_newest_table().unwrap_or_default();
+        if old.len() != script.base as usize {
+            return Err(self.type_error("compiled script: function table length mismatch"));
+        }
+        let main = script.base + script.main;
+        let table = old.extended(script.protos);
+        self.install_vm_table(table.clone());
+        self.prepare_script_decls(&script.decls)?;
+        crate::nbvm::run_program_hosted(self, &table, main as usize, &[]).map_err(vm_to_exec)
+    }
+
     /// Installs `table` (the newest table extended with new code) as this
     /// interpreter's VM function table, for the running code and later runs.
     /// The one growth chain every VM compilation into this interpreter extends
@@ -6562,24 +6597,23 @@ impl Interp {
     ///   `var` name fails CanDeclareGlobalVar (non-extensible / non-configurable
     ///   colliding global property).
     fn global_declaration_checks(&mut self, program: &Program) -> Result<(), ExecError> {
+        let lists = script_decls::DeclLists::of_script(&program.body, false);
+        self.global_declaration_checks_of(&lists)
+    }
+
+    /// [`global_declaration_checks`](Self::global_declaration_checks) over a
+    /// script's declaration lists (from its AST, or a compiled script
+    /// artifact's [`ScriptDecls`]).
+    pub(crate) fn global_declaration_checks_of(
+        &mut self,
+        lists: &script_decls::DeclLists<'_>,
+    ) -> Result<(), ExecError> {
         let Some(g) = self.global_this.as_handle().map(Handle::from_raw) else {
             return Ok(());
         };
-
-        let mut lex_names: Vec<&str> = Vec::new();
-        collect_lexical_names(&program.body, &mut lex_names);
-
-        let mut var_names: Vec<&str> = Vec::new();
-        collect_var_names(&program.body, &mut var_names);
-        let mut fn_names: Vec<&str> = Vec::new();
-        for stmt in &program.body {
-            let stmt = unwrap_exported_function(stmt);
-            if let Stmt::Function(func) = stmt
-                && let Some(id) = &func.id
-            {
-                fn_names.push(&id.name);
-            }
-        }
+        let lex_names = &lists.lexical;
+        let var_names = &lists.vars;
+        let fn_names = &lists.check_fns;
         // Annex B block-level function names are not checked: B.3.2.2 skips
         // the hoisting of one that collides (`annexb_block_fn_hoists`).
 
@@ -6600,7 +6634,7 @@ impl Interp {
         // or with a global var/function or restricted global — both of which appear
         // as a *non-configurable* own property of the global object
         // (HasVarDeclaration / HasRestrictedGlobalProperty).
-        for name in &lex_names {
+        for name in lex_names {
             if has_global_lexical(g, name, self)
                 || (self.realm.has_own(g, name) && self.realm.property_is_non_configurable(g, name))
             {
@@ -6623,7 +6657,7 @@ impl Interp {
                 return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
             }
         }
-        for name in &var_names {
+        for name in var_names {
             if !self.can_declare_global_var(g, name) {
                 let m = self.new_str(&alloc::format!("Cannot declare global variable '{name}'"));
                 return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
@@ -7040,6 +7074,18 @@ impl Interp {
         stmts: &[Stmt],
         eval_code: bool,
     ) -> Result<(), ExecError> {
+        let lists = script_decls::DeclLists::of_script(stmts, self.strict);
+        self.declaration_instantiation_of(&lists, eval_code)
+    }
+
+    /// [`declaration_instantiation`](Self::declaration_instantiation) over a
+    /// body's declaration lists ([`script_decls::DeclLists`]: from its AST, or
+    /// a compiled script artifact's [`ScriptDecls`]).
+    pub(crate) fn declaration_instantiation_of(
+        &mut self,
+        lists: &script_decls::DeclLists<'_>,
+        eval_code: bool,
+    ) -> Result<(), ExecError> {
         // `var` names hoist to the function/program scope as `undefined` (so a
         // read before the declaration yields `undefined`, not a ReferenceError).
         // Done first; a same-named function declaration then overwrites it.
@@ -7054,8 +7100,7 @@ impl Interp {
             .take()
             .unwrap_or_else(|| self.current.clone());
         self.annexb_block_fns = Vec::new();
-        let mut var_names: Vec<&str> = Vec::new();
-        collect_var_names(stmts, &mut var_names);
+        let mut var_names: Vec<&str> = lists.vars.clone();
         // Annex B: a function declared inside a block also var-hoists its name
         // to the enclosing function scope (initially `undefined`).
         //
@@ -7066,7 +7111,7 @@ impl Interp {
         // a ReferenceError.
         let mut block_fn_names: Vec<(&str, Span)> = Vec::new();
         if !self.strict {
-            collect_block_function_names(stmts, &mut block_fn_names);
+            block_fn_names.extend(lists.block_fns.iter().copied());
             block_fn_names.retain(|(name, _)| self.annexb_block_fn_hoists(name, eval_code));
         }
         // A block-function name qualifies for the B.3.3 runtime update unless
@@ -7098,25 +7143,7 @@ impl Interp {
         // function nor a `var` name, then the top-level functions (each placed
         // by its *last* declaration: `functionsToInitialize` is built walking
         // the declarations in reverse), then the `var` names.
-        let mut fn_names: Vec<&str> = Vec::new();
-        let mut fn_seen: alloc::collections::BTreeSet<&str> = alloc::collections::BTreeSet::new();
-        for stmt in stmts.iter().rev() {
-            // A module's `export function f(){}` / `export default function f(){}`
-            // hoists `f` exactly like a bare function declaration: unwrap the
-            // export wrapper to reach the inner function declaration.
-            // A *labelled* function declaration (`l: function f(){}`,
-            // `l0: l: function f(){}`) is a `LabelledItem : FunctionDeclaration`
-            // and instantiates exactly like the bare form — var-scoped at a
-            // function/script top level, block-scoped inside a Block.
-            let stmt = unwrap_labelled(unwrap_exported_function(stmt));
-            if let Stmt::Function(func) = stmt
-                && let Some(id) = &func.id
-                && fn_seen.insert(&id.name)
-            {
-                fn_names.push(&id.name);
-            }
-        }
-        fn_names.reverse();
+        let fn_names = lists.fns.clone();
         let mut early_seen: alloc::collections::BTreeSet<&str> =
             var_names.iter().copied().collect();
         early_seen.extend(fn_names.iter().copied());
@@ -7142,9 +7169,7 @@ impl Interp {
         // (where those declarations bind: the function body scope, or an eval's
         // fresh lexical env), not on `var_scope` (which, for an eval, is the
         // outer variable environment).
-        let mut lex_names: Vec<&str> = Vec::new();
-        collect_lexical_names(stmts, &mut lex_names);
-        for name in lex_names {
+        for &name in &lists.lexical {
             self.current.mark_lexical(name);
         }
         // Lexical declaration instantiation (script / function body / eval /
@@ -7158,9 +7183,7 @@ impl Interp {
         // `declare`/`declare_const`. `has_local` guards against re-declaring a
         // name already bound here (e.g. a top-level function declaration; a true
         // let/const-vs-function collision is an early SyntaxError caught earlier).
-        let mut lex_names: Vec<&str> = Vec::new();
-        collect_lexical_names(stmts, &mut lex_names);
-        for name in lex_names {
+        for &name in &lists.lexical {
             if !self.current.has_local(name) {
                 self.current.declare(name, NanBox::tdz());
             }
@@ -11367,15 +11390,35 @@ impl Interp {
     /// The script's early errors (a `SyntaxError` for a conflicting global
     /// declaration).
     pub(crate) fn prepare_script_for_vm(&mut self, program: &Program) -> Result<(), ExecError> {
+        let strict = has_use_strict(&program.body);
+        let lists = script_decls::DeclLists::of_script(&program.body, strict);
+        self.prepare_script_lists(&lists, strict)
+    }
+
+    /// [`prepare_script_for_vm`](Self::prepare_script_for_vm) from a compiled
+    /// script's declaration lists instead of its AST (a hosted script
+    /// artifact, [`ScriptDecls`]).
+    ///
+    /// # Errors
+    /// As [`prepare_script_for_vm`](Self::prepare_script_for_vm).
+    pub(crate) fn prepare_script_decls(&mut self, decls: &ScriptDecls) -> Result<(), ExecError> {
+        self.prepare_script_lists(&decls.lists(), decls.strict)
+    }
+
+    fn prepare_script_lists(
+        &mut self,
+        lists: &script_decls::DeclLists<'_>,
+        strict: bool,
+    ) -> Result<(), ExecError> {
         if matches!(self.this_val.unpack(), Unpacked::Undefined) {
             self.this_val = self.global_this;
         }
-        let saved_strict = core::mem::replace(&mut self.strict, has_use_strict(&program.body));
+        let saved_strict = core::mem::replace(&mut self.strict, strict);
         let r = (|| {
             if self.current.ptr_eq(&self.global_scope) {
-                self.global_declaration_checks(program)?;
+                self.global_declaration_checks_of(lists)?;
             }
-            self.declaration_instantiation(&program.body, false)
+            self.declaration_instantiation_of(lists, false)
         })();
         self.strict = saved_strict;
         r

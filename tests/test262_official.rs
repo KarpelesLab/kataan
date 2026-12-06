@@ -451,10 +451,17 @@ fn classify(
 /// it against the test's expectation.
 fn run_mode(scripts: &[String], meta: &Meta) -> Result<(), String> {
     let refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
-    classify(
-        kataan::nbvm::execute_scripts_typed(&refs, Limits::default().with_test262_host_hooks()),
-        meta,
-    )
+    let limits = Limits::default().with_test262_host_hooks();
+    // `KATAAN_T262_VIA_ARTIFACT=1`: every script runs from its hosted script
+    // artifact (compile → serialize → lazy load → run), which must pass
+    // exactly what the source path passes.
+    if std::env::var_os("KATAAN_T262_VIA_ARTIFACT").is_some() {
+        return classify(
+            kataan::artifact::script::execute_scripts_typed(&refs, limits),
+            meta,
+        );
+    }
+    classify(kataan::nbvm::execute_scripts_typed(&refs, limits), meta)
 }
 
 /// Runs all required modes for one test; passes only if every mode passes.

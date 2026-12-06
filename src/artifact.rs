@@ -36,6 +36,7 @@ use alloc::vec::Vec;
 
 #[cfg(all(feature = "std", target_os = "linux", target_arch = "x86_64"))]
 pub mod mmap;
+pub mod script;
 pub mod store;
 
 /// An artifact's bytes, immutable and shared: every runtime (and every lazily
