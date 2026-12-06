@@ -75,6 +75,7 @@ pub mod objlit;
 mod private_ops;
 mod proxy_ops;
 pub mod srcpos;
+pub mod stack_trace;
 mod str_replace;
 mod super_fast;
 mod to_prim;
@@ -6653,7 +6654,17 @@ fn call_with(
             .filter(|c| c.as_handle().is_some())
             .and_then(|c| with_host(ctx, |h| h.enter_fn_realm(c)))
             .unwrap_or(false);
+    let frame = ctx.realm.push_frame(
+        u32::try_from(id).unwrap_or(u32::MAX),
+        if ctx.pending_new_target.is_some() {
+            crate::realm::FrameRec::CONSTRUCT
+        } else {
+            0
+        },
+        this_val,
+    );
     let result = call_with_inner(ctx, funcs, id, args, captures, this_val);
+    ctx.realm.pop_frame(frame);
     if entered_realm {
         with_host(ctx, |h| h.leave_fn_realm());
     }
@@ -6703,6 +6714,17 @@ fn note_tail_legacy(
         ctx.realm.sync_callee_mark();
         ctx.realm.vm_args_buf.extend_from_slice(args);
     }
+}
+
+/// A proper tail call's callee `id` took over the running activation: its
+/// stack-trace record names it now.
+fn note_tail_frame(ctx: &mut Ctx, id: usize, this: NanBox) {
+    if let Some(f) = ctx.realm.vm_frames.last_mut() {
+        f.func = u32::try_from(id).unwrap_or(u32::MAX);
+        f.flags = 0;
+        f.this = this;
+    }
+    ctx.realm.vm_site = 0;
 }
 
 fn call_with_inner(
@@ -6926,6 +6948,7 @@ fn call_with_inner(
                     captures = alloc::borrow::Cow::Owned(tcaps);
                     this_val = this;
                     callee = ctx.pending_callee.take();
+                    note_tail_frame(ctx, id, this_val);
                     note_tail_legacy(ctx, funcs, id, &args, callee);
                     new_target = None;
                     continue;
@@ -7039,6 +7062,7 @@ fn call_with_inner(
                 captures = alloc::borrow::Cow::Owned(tcaps);
                 this_val = this;
                 callee = ctx.pending_callee.take();
+                note_tail_frame(ctx, id, this_val);
                 note_tail_legacy(ctx, funcs, id, &args, callee);
                 new_target = None;
             }
@@ -10057,6 +10081,7 @@ fn vm_safepoint(ctx: &mut Ctx, funcs: &[FnProto], program: &[Op], regs: &[NanBox
         .chain(ctx.top_frame_roots.iter())
         .chain(ctx.realm.vm_callee_stack.iter())
         .chain(ctx.realm.vm_args_buf.iter())
+        .chain(ctx.realm.vm_frames.iter().map(|f| &f.this))
     {
         push(&mut roots, *r);
     }
@@ -10220,6 +10245,8 @@ fn run_frame_at_ic(
     ic: &mut Vec<PropertyCache>,
 ) -> Result<FrameExit, VmError> {
     let mut pc = start;
+    // The instruction index of the op running (see the loop).
+    let mut site;
     // Active exception handlers: `(catch_pc, catch_reg)`, innermost last.
     let mut handlers: Vec<(usize, Reg)> = start_handlers;
     if let Some(v) = inject {
@@ -10261,7 +10288,19 @@ fn run_frame_at_ic(
     macro_rules! handle_throw {
         ($e:expr) => {
             match $e {
-                VmError::Thrown(v) => match handlers.pop() {
+                VmError::Thrown(v) => match {
+                    // An engine-thrown error made in this frame is placed
+                    // at the op that throws it.
+                    if ctx.realm.vm_stack_patch.is_some() {
+                        let at = if program.len() > 1 {
+                            crate::realm::FrameRec::pc_site(site)
+                        } else {
+                            ctx.realm.vm_site
+                        };
+                        ctx.realm.patch_stack_site(v, at);
+                    }
+                    handlers.pop()
+                } {
                     Some((target, reg)) => {
                         // A catch that lands at or before the throw closes a
                         // loop with no back-edge `Jump` (a crafted artifact's
@@ -10275,6 +10314,17 @@ fn run_frame_at_ic(
                     None => return Err(VmError::Thrown(v)),
                 },
                 other => return Err(other),
+            }
+        };
+    }
+
+    // A call-out op notes where this activation is, for the stack an `Error`
+    // made below it captures (`Realm::vm_site`). A one-op frame (an op
+    // compiled code hands back) leaves the site its caller noted.
+    macro_rules! note_site {
+        () => {
+            if program.len() > 1 {
+                ctx.realm.vm_site = crate::realm::FrameRec::pc_site(site);
             }
         };
     }
@@ -10294,7 +10344,7 @@ fn run_frame_at_ic(
         let op = &program[pc];
         // The instruction index of this op, used to key its inline cache; `pc`
         // itself advances before the op runs (and may be redirected by jumps).
-        let site = pc;
+        site = pc;
         pc += 1;
         match op {
             Op::LoadConst { dst, value } => regs[*dst as usize] = *value,
@@ -10950,6 +11000,7 @@ fn run_frame_at_ic(
                 mode,
                 val,
             } => {
+                note_site!();
                 let (it, nx, v) = (
                     regs[*iter as usize],
                     regs[*next as usize],
@@ -10992,6 +11043,7 @@ fn run_frame_at_ic(
                 }
             }
             Op::DirectEval { dst, args, strict } => {
+                note_site!();
                 let argv = ArgBuf::from_regs(regs, args);
                 let callee = match with_host(ctx, |h| h.read_global("eval")) {
                     Some(Ok(f)) => f,
@@ -11461,6 +11513,7 @@ fn run_frame_at_ic(
                 args,
                 this,
             } => {
+                note_site!();
                 let argv = spread_argv(ctx, regs[*args as usize])?;
                 match super_call(ctx, funcs, regs, (*ctor, *new_target, *this), &argv) {
                     Ok(obj) => {
@@ -11477,6 +11530,7 @@ fn run_frame_at_ic(
                 args,
                 this,
             } => {
+                note_site!();
                 let argv: Vec<NanBox> = args.iter().map(|a| regs[*a as usize]).collect();
                 match super_call(ctx, funcs, regs, (*ctor, *new_target, *this), &argv) {
                     Ok(obj) => {
@@ -11641,6 +11695,7 @@ fn run_frame_at_ic(
                 key,
                 args,
             } => {
+                note_site!();
                 let recv_val = regs[*recv as usize];
                 let argv = ArgBuf::from_regs(regs, args);
                 let method =
@@ -11697,6 +11752,7 @@ fn run_frame_at_ic(
                 args,
                 name,
             } => {
+                note_site!();
                 let argv = spread_argv(ctx, regs[*args as usize])?;
                 let (f, t) = (regs[*callee as usize], regs[*this as usize]);
                 let pub_mark = ctx.frame_shadow.len();
@@ -11726,6 +11782,7 @@ fn run_frame_at_ic(
                 src,
                 ok,
             } => {
+                note_site!();
                 let Some(argv) = plain_spread_argv(ctx, regs, items, regs[*src as usize]) else {
                     regs[*ok as usize] = NanBox::boolean(false);
                     continue;
@@ -11765,6 +11822,7 @@ fn run_frame_at_ic(
                 after,
                 ok,
             } => {
+                note_site!();
                 let Some(argv) =
                     plain_spread_mid_argv(ctx, regs, items, regs[*src as usize], after)
                 else {
@@ -11796,6 +11854,7 @@ fn run_frame_at_ic(
                 }
             }
             Op::ConstructSpread { dst, ctor, args } => {
+                note_site!();
                 let argv = spread_argv(ctx, regs[*args as usize])?;
                 let c = regs[*ctor as usize];
                 if c.as_handle()
@@ -11821,6 +11880,7 @@ fn run_frame_at_ic(
                 }
             }
             Op::Construct { dst, ctor, args } => {
+                note_site!();
                 let c = regs[*ctor as usize];
                 let argv = ArgBuf::from_regs(regs, args);
                 // The callee feedback the machine-code tier inlines from
@@ -12591,6 +12651,7 @@ fn run_frame_at_ic(
                 }
             }
             Op::Call { dst, func, args } => {
+                note_site!();
                 let argv = ArgBuf::from_regs(regs, args);
                 // A throw from the callee is caught by this frame's nearest
                 // handler, else it keeps unwinding. Shared with the generic-JIT
@@ -12649,6 +12710,7 @@ fn run_frame_at_ic(
                     .as_handle()
                     .is_some_and(|h| ctx.realm.is_vm_function(Handle::from_raw(h))) =>
             {
+                note_site!();
                 let argv = ArgBuf::from_regs(regs, args);
                 let f = regs[*callee as usize];
                 // `call_closure`'s host call, lending this frame's registers:
@@ -12694,6 +12756,7 @@ fn run_frame_at_ic(
             Op::CallValue {
                 dst, callee, args, ..
             } => {
+                note_site!();
                 let handle = object_handle(regs[*callee as usize])?;
                 let (id, caps) = ctx
                     .realm
@@ -12730,6 +12793,7 @@ fn run_frame_at_ic(
                 key,
                 args,
             } => {
+                note_site!();
                 let recv_val = regs[*recv as usize];
                 // `Math.f(n)` over Numbers with the built-in `f`: computed here.
                 if let Some(v) = math_fast::call(&ctx.realm, recv_val, key, args, regs) {
@@ -12925,6 +12989,7 @@ fn run_frame_at_ic(
                 key,
                 args,
             } => {
+                note_site!();
                 let method = regs[*callee as usize];
                 let recv_val = regs[*recv as usize];
                 match call_got_method(
@@ -12947,6 +13012,7 @@ fn run_frame_at_ic(
                 recv,
                 args,
             } => {
+                note_site!();
                 let closure = regs[*callee as usize];
                 let recv_val = regs[*recv as usize];
                 let argv = ArgBuf::from_regs(regs, args);
@@ -12964,6 +13030,7 @@ fn run_frame_at_ic(
                 }
             }
             Op::CallCtor { ctor, recv, args } => {
+                note_site!();
                 let recv_val = regs[*recv as usize];
                 let argv = ArgBuf::from_regs(regs, args);
                 // Publish this frame's registers so a collection at a back-edge inside
@@ -12987,6 +13054,7 @@ fn run_frame_at_ic(
                 }
             }
             Op::CallNative { dst, native, args } => {
+                note_site!();
                 let argv = ArgBuf::from_regs(regs, args);
                 // Shared with the generic-JIT helper via `vm_call_native` so the two
                 // tiers can't diverge (it handles the interpreter-aware natives —
@@ -13031,6 +13099,7 @@ fn run_frame_at_ic(
             // callee is a plain VM function (the compiler only emits this for a
             // strict `return f(...)`), so no fallback is needed.
             Op::TailCall { func, args } => {
+                note_site!();
                 let argv = ArgBuf::from_regs(regs, args);
                 ctx.pending_callee = None;
                 return Ok(FrameExit::Tail {
@@ -13044,6 +13113,7 @@ fn run_frame_at_ic(
             // closure, trampoline (reusing the frame); otherwise degrade to an
             // ordinary call and return its result (semantically `return callee()`).
             Op::TailCallThis { callee, this, args } => {
+                note_site!();
                 let val = regs[*callee as usize];
                 let this_v = regs[*this as usize];
                 let argv = ArgBuf::from_regs(regs, args);
@@ -13075,6 +13145,7 @@ fn run_frame_at_ic(
             // A proper tail call of the call op that follows, once the stack
             // is deep (see `Op::TailCallGuard`); else the call op runs.
             Op::TailCallGuard { callee, this, args } => {
+                note_site!();
                 if tail_deep(ctx) {
                     let val = regs[*callee as usize];
                     if let Some((fid, caps)) = tail_target(ctx, funcs, val) {
@@ -13130,6 +13201,7 @@ fn run_frame_at_ic(
             Op::InlineGuard { dst, .. } => regs[*dst as usize] = NanBox::boolean(false),
             Op::InlineLeave => {}
             Op::TailCallValue { callee, args } => {
+                note_site!();
                 let val = regs[*callee as usize];
                 let argv = ArgBuf::from_regs(regs, args);
                 match val.as_handle().map(Handle::from_raw) {
@@ -19870,7 +19942,7 @@ impl Compiler {
             is_generator,
             source_span: None,
             source: None,
-            positions: Default::default(),
+            positions: srcpos::Positions::Offsets(c.pos_marks),
             origin: None,
             tier: Default::default(),
         })

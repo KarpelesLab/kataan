@@ -506,6 +506,12 @@ pub struct Interp {
     /// `url`); `None` outside module code.
     #[cfg(all(feature = "module", feature = "std"))]
     import_meta: Option<NanBox>,
+    /// The script origin the next [`Interp::run`] stamps on the code it
+    /// compiles (its stack frames' location), taken by that run.
+    pub(crate) script_origin: Option<alloc::rc::Rc<crate::nbvm::srcpos::ScriptOrigin>>,
+    /// While `Error.prepareStackTrace` runs: a stack it reads renders in the
+    /// default format (no recursion into the hook).
+    pub(crate) in_prepare_stack: bool,
     /// A base "referrer" key for dynamic `import()` evaluated from *script* code
     /// (which has no enclosing module). Lets a script's `import("./x.js")`
     /// resolve relative to the script file rather than the process cwd. `None`
@@ -2608,7 +2614,7 @@ const CTOR_KEY: &str = "\u{0}ctor";
 /// `AggregateError`/`SuppressedError` paths) and checked *only* by `Error.isError`.
 /// Like `CTOR_KEY` it uses a `\u{0}` prefix so it is non-enumerable / invisible to
 /// `Object.keys`, `getOwnPropertyNames`, `for-in`, and `JSON.stringify`.
-const ERROR_DATA: &str = "\u{0}errordata";
+pub(crate) const ERROR_DATA: &str = "\u{0}errordata";
 /// Reserved hidden keys for an eager generator's result object: the buffer of
 /// yielded values and the current `next()` cursor.
 /// Sentinel description for a `Symbol()` created with no argument (so its
@@ -3151,6 +3157,7 @@ mod iterator;
 pub(crate) use iterator::coll_iter_step_lean;
 pub(crate) use iterator::{realm_builtin_entry_step, realm_builtin_iter_step};
 mod dataview_fast;
+mod error_stack;
 mod json;
 mod json_parse;
 mod method_dispatch;
@@ -3353,6 +3360,8 @@ impl Interp {
             module_imports: alloc::rc::Rc::new(alloc::collections::BTreeMap::new()),
             #[cfg(all(feature = "module", feature = "std"))]
             import_meta: None,
+            script_origin: None,
+            in_prepare_stack: false,
             #[cfg(all(feature = "module", feature = "std"))]
             script_import_base: None,
             #[cfg(all(feature = "module", feature = "std"))]
@@ -4315,6 +4324,24 @@ impl Interp {
                 self.realm
                     .set_property(ctor, "isError", NanBox::handle(is_error_fn.to_raw()));
                 self.realm.mark_hidden(ctor, "isError");
+                // V8's stack-trace API: `Error.captureStackTrace` and
+                // `Error.stackTraceLimit` (writable, enumerable, configurable
+                // as in V8).
+                let capture = self.new_named_native(
+                    "captureStackTrace",
+                    error_stack::N_ERROR_CAPTURE_STACK_TRACE,
+                );
+                self.realm.set_property(
+                    ctor,
+                    "captureStackTrace",
+                    NanBox::handle(capture.to_raw()),
+                );
+                self.realm.mark_hidden(ctor, "captureStackTrace");
+                self.realm.set_property(
+                    ctor,
+                    "stackTraceLimit",
+                    NanBox::number(crate::nbvm::stack_trace::DEFAULT_LIMIT as f64),
+                );
             }
         }
         install_namespace(
@@ -7419,9 +7446,23 @@ impl Interp {
         // `[[ErrorData]]` brand, not an own data property of each instance.
         // Stamp the `[[ErrorData]]` brand (hidden; see `ERROR_DATA`) so
         // `Error.isError` recognizes this as a genuine Error instance.
-        self.realm
-            .set_hidden_property(obj, ERROR_DATA, NanBox::boolean(true));
+        let data = self.capture_error_stack(obj, false);
+        self.realm.set_hidden_property(obj, ERROR_DATA, data);
         NanBox::handle(obj.to_raw())
+    }
+
+    /// [`make_error`](Self::make_error) for an `Error` constructor's call:
+    /// its stack starts at the call (noted by the calling op) rather than at
+    /// an op that throws.
+    pub(crate) fn make_error_ctor(&mut self, id: u16, message: Option<NanBox>) -> NanBox {
+        let err = self.make_error(id, message);
+        if let Some(h) = err.as_handle().map(Handle::from_raw) {
+            let raw = self.realm.vm_stack_patch.map(|(r, _)| r);
+            if raw == Some(h.to_raw()) {
+                self.realm.vm_stack_patch = None;
+            }
+        }
+        err
     }
 
     /// Allocates a heap string and returns its boxed handle.

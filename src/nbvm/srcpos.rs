@@ -344,4 +344,35 @@ mod tests {
         t.remap(&[0, 1, 1, 1, 2, 3]);
         assert_eq!(t.decode(), alloc::vec![(0, 1, 1), (1, 1, 5), (2, 2, 1)]);
     }
+
+    #[test]
+    fn compiled_functions_get_positions() {
+        let src =
+            "function f() { return new Error('x'); }\nfunction g() {   return    f(); }\ng();\n";
+        let program = crate::parser::Parser::parse_program(src).unwrap();
+        let mut tail = crate::nbvm::ProtoVec::after(0);
+        crate::nbvm::compile_program_tail(&program, true, &mut tail).unwrap();
+        let protos = tail.into_tail();
+        let f = &protos[1];
+        assert_eq!(f.name, "f");
+        // `new Error` at 1:23.
+        let new_pc = f
+            .ops
+            .iter()
+            .position(|op| matches!(op, crate::nbvm::Op::Construct { .. }))
+            .unwrap();
+        assert_eq!(f.positions.lookup(new_pc as u32), Some((1, 23)));
+        let g = &protos[2];
+        let call_pc = g
+            .ops
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    crate::nbvm::Op::Call { .. } | crate::nbvm::Op::CallValue { .. }
+                )
+            })
+            .unwrap();
+        assert_eq!(g.positions.lookup(call_pc as u32), Some((2, 28)));
+    }
 }

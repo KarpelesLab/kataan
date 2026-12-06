@@ -1,0 +1,332 @@
+//! The host half of stack traces: `Error.stackTraceLimit`, the capture an
+//! error makes when it is constructed (see [`crate::nbvm::stack_trace`]),
+//! the lazily rendered and then cached `stack` text, `Error.captureStackTrace`
+//! and V8's `Error.prepareStackTrace` hook with its `CallSite` objects.
+
+use super::{ERROR_DATA, ExecError, Interp};
+use crate::heap::Handle;
+use crate::nanbox::NanBox;
+use crate::nbvm::stack_trace::{self, FrameInfo};
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// `Error.captureStackTrace(targetObject[, constructorOpt])`.
+pub(crate) const N_ERROR_CAPTURE_STACK_TRACE: u16 = 1720;
+/// The first `CallSite.prototype` method; the others follow in
+/// [`CALLSITE_METHODS`] order.
+pub(crate) const N_CALLSITE_FIRST: u16 = 1721;
+/// The `CallSite.prototype` methods, in native-id order from
+/// [`N_CALLSITE_FIRST`].
+pub(crate) const CALLSITE_METHODS: [&str; 20] = [
+    "getThis",
+    "getTypeName",
+    "getFunction",
+    "getFunctionName",
+    "getMethodName",
+    "getFileName",
+    "getLineNumber",
+    "getColumnNumber",
+    "getEvalOrigin",
+    "isToplevel",
+    "isEval",
+    "isNative",
+    "isConstructor",
+    "isAsync",
+    "isPromiseAll",
+    "getPromiseIndex",
+    "getScriptNameOrSourceURL",
+    "getEnclosingLineNumber",
+    "getEnclosingColumnNumber",
+    "toString",
+];
+/// One past the last `CallSite.prototype` method id.
+pub(crate) const N_CALLSITE_END: u16 = N_CALLSITE_FIRST + CALLSITE_METHODS.len() as u16;
+
+/// Hidden key of an error's rendered `stack` (the value its first read
+/// produced, kept for later reads as V8 keeps it).
+pub(crate) const STACK_CACHE: &str = "\u{0}stackstr";
+/// Hidden key of a `CallSite`'s data (see [`Interp::make_callsite`]).
+const CALLSITE_DATA: &str = "\u{0}callsite";
+/// Hidden key, on `%Error%`, of the shared `CallSite.prototype`.
+const CALLSITE_PROTO: &str = "\u{0}callsiteproto";
+
+// The slots of a `CallSite`'s data array.
+const CS_FN_NAME: usize = 0;
+const CS_TYPE_NAME: usize = 1;
+const CS_FILE: usize = 2;
+const CS_LINE: usize = 3;
+const CS_COL: usize = 4;
+const CS_FLAGS: usize = 5;
+const CS_THIS: usize = 6;
+const CS_TEXT: usize = 7;
+
+const CSF_CONSTRUCT: u32 = 1;
+const CSF_ASYNC: u32 = 2;
+const CSF_EVAL: u32 = 4;
+const CSF_TOPLEVEL: u32 = 8;
+
+impl Interp {
+    /// The running realm's `%Error%` constructor.
+    fn error_ctor_handle(&self) -> Option<Handle> {
+        self.intrinsic_global("Error")
+            .and_then(|v| v.as_handle())
+            .map(Handle::from_raw)
+    }
+
+    /// `Error.stackTraceLimit` as a frame count: `None` when it is not a
+    /// Number (or was deleted), in which case errors capture no stack.
+    pub(crate) fn stack_trace_limit(&self) -> Option<usize> {
+        let ctor = self.error_ctor_handle()?;
+        let n = self
+            .realm
+            .get_property(ctor, "stackTraceLimit")?
+            .as_number()?;
+        Some(if n.is_nan() || n <= 0.0 {
+            0
+        } else if n >= 1e9 {
+            usize::MAX
+        } else {
+            n as usize
+        })
+    }
+
+    /// The `[[ErrorData]]` value of the error `err` being made: the stack it
+    /// captures (`true` when there is none). `exact`: the error is made by
+    /// an `Error` constructor, whose call op noted where the innermost
+    /// activation is; otherwise (an engine-thrown error) that position is
+    /// the op that throws it, filled in as it unwinds.
+    pub(crate) fn capture_error_stack(&mut self, err: Handle, exact: bool) -> NanBox {
+        if self.realm.vm_frames.is_empty() {
+            return NanBox::boolean(true);
+        }
+        let Some(limit) = self.stack_trace_limit() else {
+            return NanBox::boolean(true);
+        };
+        match stack_trace::capture(&mut self.realm, limit, None, (!exact).then_some(err)) {
+            Some(a) => NanBox::handle(a.to_raw()),
+            None => NanBox::boolean(true),
+        }
+    }
+
+    /// An error's `stack` header: `name: message` as `Error.prototype.toString`
+    /// renders it.
+    fn error_stack_header(&mut self, h: Handle) -> Result<String, ExecError> {
+        let name = self.read_member(h, "name")?;
+        let name = if name.is_undefined() {
+            String::from("Error")
+        } else {
+            self.realm.to_display_string(name)
+        };
+        let msg = self.read_member(h, "message")?;
+        let msg = if msg.is_undefined() {
+            String::new()
+        } else {
+            self.realm.to_display_string(msg)
+        };
+        Ok(if msg.is_empty() {
+            name
+        } else if name.is_empty() {
+            msg
+        } else {
+            alloc::format!("{name}: {msg}")
+        })
+    }
+
+    /// `get Error.prototype.stack` for the error `h` (it has `[[ErrorData]]`):
+    /// its rendered trace — produced on the first read from the captured
+    /// frames (through `Error.prepareStackTrace` when that is a function) and
+    /// kept for every later read.
+    pub(crate) fn error_stack_get(&mut self, h: Handle) -> Result<NanBox, ExecError> {
+        if let Some(v) = self.realm.get_property(h, STACK_CACHE) {
+            return Ok(v);
+        }
+        let raw = self
+            .realm
+            .get_property(h, ERROR_DATA)
+            .and_then(|v| v.as_handle())
+            .map(Handle::from_raw);
+        let v = self.render_stack(NanBox::handle(h.to_raw()), h, raw)?;
+        if raw.is_some() {
+            self.realm.set_hidden_property(h, STACK_CACHE, v);
+            self.realm
+                .set_hidden_property(h, ERROR_DATA, NanBox::boolean(true));
+        }
+        Ok(v)
+    }
+
+    /// The `stack` value of `err` (header source `h`) from its raw capture
+    /// `raw`: `Error.prepareStackTrace(err, callSites)` when that is a
+    /// function, else the V8-format text.
+    fn render_stack(
+        &mut self,
+        err: NanBox,
+        h: Handle,
+        raw: Option<Handle>,
+    ) -> Result<NanBox, ExecError> {
+        let global = self.global_this.as_handle().map(Handle::from_raw);
+        let frames = raw.map_or_else(Vec::new, |r| stack_trace::frames_of(&self.realm, r, global));
+        if !self.in_prepare_stack
+            && let Some(ctor) = self.error_ctor_handle()
+            && let Some(prep) = self.realm.get_property(ctor, "prepareStackTrace")
+            && self.is_callable_value(prep)
+        {
+            let mut sites = Vec::with_capacity(frames.len());
+            for f in &frames {
+                sites.push(self.make_callsite(f));
+            }
+            let arr = NanBox::handle(self.realm.new_array(sites).to_raw());
+            self.in_prepare_stack = true;
+            let r = self.call_with_this(prep, NanBox::handle(ctor.to_raw()), &[err, arr]);
+            self.in_prepare_stack = false;
+            return r;
+        }
+        let mut text = self.error_stack_header(h)?;
+        text.push_str(&stack_trace::render(&frames));
+        Ok(self.new_str(&text))
+    }
+
+    /// `Error.captureStackTrace(targetObject, constructorOpt)`: gives
+    /// `targetObject` an own `stack` — the live activations, omitting those
+    /// up to and including the innermost call of `constructorOpt`.
+    pub(crate) fn capture_stack_trace(&mut self, args: &[NanBox]) -> Result<NanBox, ExecError> {
+        let target = args.first().copied().unwrap_or(NanBox::undefined());
+        if !self.is_object_value(target) {
+            return Err(self.type_error("Invalid argument"));
+        }
+        let th = Handle::from_raw(target.as_handle().unwrap_or_default());
+        let skip = args
+            .get(1)
+            .and_then(|v| v.as_handle())
+            .and_then(|f| self.realm.vm_function(Handle::from_raw(f)))
+            .map(|(id, _)| id);
+        let raw = match self.stack_trace_limit() {
+            Some(limit) => {
+                // The caller of `captureStackTrace` is the innermost frame.
+                stack_trace::capture(&mut self.realm, limit, skip, None)
+            }
+            None => return Ok(NanBox::undefined()),
+        };
+        let v = self.render_stack(target, th, raw)?;
+        let d = self.realm.new_object();
+        self.realm.set_property(d, "value", v);
+        self.realm
+            .set_property(d, "writable", NanBox::boolean(true));
+        self.realm
+            .set_property(d, "enumerable", NanBox::boolean(false));
+        self.realm
+            .set_property(d, "configurable", NanBox::boolean(true));
+        if !self.apply_descriptor(th, "stack", d, true)? {
+            return Err(self.type_error("Cannot define property stack, object is not extensible"));
+        }
+        if self.realm.has_own(th, STACK_CACHE) {
+            self.realm.set_hidden_property(th, STACK_CACHE, v);
+        }
+        Ok(NanBox::undefined())
+    }
+
+    /// The shared `CallSite.prototype` (made on first use, kept on `%Error%`).
+    fn callsite_proto(&mut self) -> Handle {
+        let ctor = self.error_ctor_handle();
+        if let Some(p) = ctor
+            .and_then(|c| self.realm.get_property(c, CALLSITE_PROTO))
+            .and_then(|v| v.as_handle())
+        {
+            return Handle::from_raw(p);
+        }
+        let proto = self.realm.new_object();
+        for (i, name) in CALLSITE_METHODS.iter().enumerate() {
+            let f = self.new_named_native(name, N_CALLSITE_FIRST + i as u16);
+            self.realm
+                .set_property(proto, name, NanBox::handle(f.to_raw()));
+            self.realm.mark_hidden(proto, name);
+        }
+        if let Some(c) = ctor {
+            self.realm
+                .set_hidden_property(c, CALLSITE_PROTO, NanBox::handle(proto.to_raw()));
+        }
+        proto
+    }
+
+    /// A V8 `CallSite` object for frame `f`.
+    fn make_callsite(&mut self, f: &FrameInfo) -> NanBox {
+        let proto = self.callsite_proto();
+        let o = self.realm.new_object();
+        self.realm.set_object_proto(o, Some(proto));
+        let s = |me: &mut Self, v: Option<&str>| v.map_or(NanBox::null(), |t| me.new_str(t));
+        let mut flags = 0;
+        if f.is_construct {
+            flags |= CSF_CONSTRUCT;
+        }
+        if f.is_async {
+            flags |= CSF_ASYNC;
+        }
+        if f.is_eval {
+            flags |= CSF_EVAL;
+        }
+        if f.is_toplevel {
+            flags |= CSF_TOPLEVEL;
+        }
+        let (line, col) = f
+            .line_col
+            .map_or((NanBox::null(), NanBox::null()), |(l, c)| {
+                (NanBox::number(f64::from(l)), NanBox::number(f64::from(c)))
+            });
+        let text = f.render();
+        let data = alloc::vec![
+            s(self, f.function_name.as_deref()),
+            s(self, f.type_name.as_deref()),
+            s(self, f.file.as_deref()),
+            line,
+            col,
+            NanBox::number(f64::from(flags)),
+            f.this,
+            s(self, Some(&text)),
+        ];
+        let arr = self.realm.new_array(data);
+        self.realm
+            .set_hidden_property(o, CALLSITE_DATA, NanBox::handle(arr.to_raw()));
+        NanBox::handle(o.to_raw())
+    }
+
+    /// A `CallSite.prototype` method (native id `id`) on `this`.
+    pub(crate) fn callsite_method(&mut self, id: u16) -> Result<NanBox, ExecError> {
+        let data = self
+            .this_val
+            .as_handle()
+            .map(Handle::from_raw)
+            .and_then(|h| self.realm.get_property(h, CALLSITE_DATA))
+            .and_then(|v| v.as_handle())
+            .map(Handle::from_raw)
+            .and_then(|a| self.realm.array_elements(a).map(<[NanBox]>::to_vec));
+        let Some(d) = data.filter(|d| d.len() > CS_TEXT) else {
+            return Err(self.type_error("CallSite method called on a non-CallSite"));
+        };
+        let flags = d[CS_FLAGS].as_number().unwrap_or(0.0) as u32;
+        let b = |bit: u32| NanBox::boolean(flags & bit != 0);
+        let name = CALLSITE_METHODS
+            .get(usize::from(id - N_CALLSITE_FIRST))
+            .copied()
+            .unwrap_or("");
+        Ok(match name {
+            "getThis" => d[CS_THIS],
+            "getTypeName" => {
+                if flags & CSF_TOPLEVEL != 0 {
+                    NanBox::null()
+                } else {
+                    d[CS_TYPE_NAME]
+                }
+            }
+            "getFunction" | "getEvalOrigin" | "getPromiseIndex" => NanBox::undefined(),
+            "getFunctionName" | "getMethodName" => d[CS_FN_NAME],
+            "getFileName" | "getScriptNameOrSourceURL" => d[CS_FILE],
+            "getLineNumber" | "getEnclosingLineNumber" => d[CS_LINE],
+            "getColumnNumber" | "getEnclosingColumnNumber" => d[CS_COL],
+            "isToplevel" => b(CSF_TOPLEVEL),
+            "isEval" => b(CSF_EVAL),
+            "isConstructor" => b(CSF_CONSTRUCT),
+            "isAsync" => b(CSF_ASYNC),
+            "isNative" | "isPromiseAll" => NanBox::boolean(false),
+            _ => d[CS_TEXT],
+        })
+    }
+}

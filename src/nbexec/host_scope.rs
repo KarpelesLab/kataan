@@ -852,6 +852,7 @@ impl Interp {
             .vm_callee_stack
             .iter()
             .chain(self.realm.vm_args_buf.iter())
+            .chain(self.realm.vm_frames.iter().map(|f| &f.this))
         {
             if let Some(raw) = v.as_handle() {
                 roots.push(Handle::from_raw(raw));

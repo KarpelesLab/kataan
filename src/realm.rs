@@ -187,6 +187,40 @@ type DictKeyStrings = (u64, u32, Rc<[NanBox]>);
 /// [`Realm::new_string_slice_tree`]) before it is flattened instead.
 const TREE_SLICE_REPEAT: u32 = 32;
 
+/// A live bytecode-VM activation as a stack trace sees it
+/// ([`Realm::vm_frames`]).
+#[derive(Clone, Copy, Debug)]
+pub struct FrameRec {
+    /// The function's id in the VM function table.
+    pub func: u32,
+    /// [`FrameRec::CONSTRUCT`], [`FrameRec::ASYNC`].
+    pub flags: u32,
+    /// Where the activation is, noted when it called out (valid while it is
+    /// not the innermost one; the innermost one's is [`Realm::vm_site`]):
+    /// `0` unknown, an even `(pc + 1) << 1` for a bytecode pc, or an odd
+    /// `op address | 1` for an op compiled code handed back (resolved
+    /// against the function's bodies when a stack is captured).
+    pub site: usize,
+    /// The activation's `this` (a trace names a method's receiver type).
+    pub this: NanBox,
+}
+
+impl FrameRec {
+    /// A `[[Construct]]` activation (`at new F`).
+    pub const CONSTRUCT: u32 = 1;
+    /// A resumed `async` function or generator (`at async f`).
+    pub const ASYNC: u32 = 2;
+    /// An eval code body (no function id: see [`Realm::vm_eval_pos`]).
+    pub const EVAL: u32 = 4;
+
+    /// The site word of bytecode pc `pc`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn pc_site(pc: usize) -> usize {
+        (pc + 1) << 1
+    }
+}
+
 /// An object-model context: the heap, the shared root shape, and the atom table.
 pub struct Realm {
     heap: Heap<Cell>,
@@ -664,6 +698,13 @@ pub struct Realm {
     /// The source text of each VM function id (`Function.prototype.toString`),
     /// parallel to `vm_fn_meta`.
     vm_fn_source: Vec<Option<crate::nbvm::FnSource>>,
+    /// The source positions and script origin of each VM function id (stack
+    /// traces), parallel to `vm_fn_meta`.
+    pub(crate) vm_fn_pos: Vec<crate::nbvm::stack_trace::FnDebug>,
+    /// The positions of the eval code bodies running (they take no function
+    /// id), innermost last: a frame record with [`FrameRec::EVAL`] names the
+    /// entry at its own depth among them.
+    pub(crate) vm_eval_pos: Vec<crate::nbvm::stack_trace::FnDebug>,
     /// Live bytecode-VM activations across *all* nested VM contexts. A hosted
     /// VM run nests a fresh `Ctx` (call depth 0) for every host→VM call, so
     /// recursion bouncing between the tiers is bounded here, not per context.
@@ -823,6 +864,19 @@ pub struct Realm {
     /// eval code and host callbacks see the enclosing activations (the legacy
     /// `fn.caller`). Rooted by the VM's safepoints.
     pub vm_callee_stack: Vec<NanBox>,
+    /// The stack-trace records of the live bytecode-VM activations, innermost
+    /// last, across nested VM runs (see [`FrameRec`]): what an `Error`
+    /// captures as its stack. Their receivers are rooted by every safepoint.
+    pub vm_frames: Vec<FrameRec>,
+    /// Where the innermost activation is: the call-out site its last call
+    /// op noted, encoded as [`FrameRec::site`] (`0`: none noted since it
+    /// was entered).
+    pub vm_site: usize,
+    /// An engine-thrown error whose innermost frame's position is the op
+    /// that throws it (unknown when it was made): the error's raw handle and
+    /// the [`Self::vm_frames`] depth of that frame. The frame's unwinding
+    /// fills the position in ([`Realm::patch_stack_site`]).
+    pub vm_stack_patch: Option<(u64, usize)>,
     /// The frame cells of the sync generators whose compiled body runs on
     /// the register file left in its cell (`nbvm::gen_fast`), innermost
     /// last. Compiled code stores into those registers under no write
@@ -1224,6 +1278,56 @@ impl Realm {
         Self::with_limits(crate::limits::Limits::default())
     }
 
+    /// Enters a VM activation of function `func` in the stack-trace records
+    /// ([`Self::vm_frames`]): the caller's current site is kept in its own
+    /// record, and the new one starts with none. Returns what
+    /// [`Self::pop_frame`] restores.
+    #[inline(always)]
+    pub fn push_frame(&mut self, func: u32, flags: u32, this: NanBox) -> (usize, usize) {
+        let site = self.vm_site;
+        let mark = self.vm_frames.len();
+        if let Some(l) = self.vm_frames.last_mut() {
+            l.site = site;
+        }
+        self.vm_frames.push(FrameRec {
+            func,
+            flags,
+            site: 0,
+            this,
+        });
+        self.vm_site = 0;
+        (mark, site)
+    }
+
+    /// Leaves the activation [`Self::push_frame`] entered (and any above
+    /// it): the caller is innermost again, at the site it called from.
+    #[inline(always)]
+    pub fn pop_frame(&mut self, (mark, site): (usize, usize)) {
+        self.vm_frames.truncate(mark);
+        self.vm_site = site;
+    }
+
+    /// Fills in the innermost frame position of the engine-thrown error
+    /// `thrown` (see [`Self::vm_stack_patch`]) with the site of the op that
+    /// throws it, when that op runs in the frame the error was made in.
+    #[cold]
+    pub fn patch_stack_site(&mut self, thrown: NanBox, site: usize) {
+        let Some((raw, depth)) = self.vm_stack_patch else {
+            return;
+        };
+        if thrown.as_handle() != Some(raw) {
+            return;
+        }
+        if depth != self.vm_frames.len() {
+            if depth > self.vm_frames.len() {
+                self.vm_stack_patch = None;
+            }
+            return;
+        }
+        self.vm_stack_patch = None;
+        crate::nbvm::stack_trace::patch_innermost(self, Handle::from_raw(raw), site);
+    }
+
     /// Notes [`Self::vm_callee_stack`]'s length in [`Self::vm_mark`].
     #[inline]
     pub fn sync_callee_mark(&mut self) {
@@ -1274,6 +1378,9 @@ impl Realm {
             str_int_memo: None,
             str_str_memo: None,
             vm_callee_stack: Vec::new(),
+            vm_frames: Vec::new(),
+            vm_site: 0,
+            vm_stack_patch: None,
             vm_gen_running: Vec::new(),
             vm_gen_native: [0; GEN_NATIVE_MAX],
             vm_gen_native_n: 0,
@@ -1388,6 +1495,8 @@ impl Realm {
             vm_fn_meta: Vec::new(),
             vm_fn_meta_old: 0,
             vm_fn_source: Vec::new(),
+            vm_fn_pos: Vec::new(),
+            vm_eval_pos: Vec::new(),
             vm_total_depth: 0,
             vm_mark: 0,
             throw_type_error_intrinsic: None,
@@ -6081,7 +6190,15 @@ impl Realm {
             let h = self.new_string(&p.name);
             self.vm_fn_meta.push((h, p.length as u32));
             self.vm_fn_source.push(p.source.clone());
+            self.vm_fn_pos
+                .push(crate::nbvm::stack_trace::FnDebug::of(p));
         }
+    }
+
+    /// The `name` (a string handle) of VM function id `func`.
+    #[must_use]
+    pub fn vm_fn_name(&self, func: u32) -> Option<Handle> {
+        self.vm_fn_meta.get(func as usize).map(|(n, _)| *n)
     }
 
     /// The synthesized own `length`/`name` of the VM closure at `handle`: a

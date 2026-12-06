@@ -1070,6 +1070,14 @@ impl Interp {
                     .is_some_and(|h| self.realm.has_own(h, ERROR_DATA));
                 NanBox::boolean(is_err)
             }
+            super::error_stack::N_ERROR_CAPTURE_STACK_TRACE => {
+                return self.capture_stack_trace(args);
+            }
+            id if (super::error_stack::N_CALLSITE_FIRST..super::error_stack::N_CALLSITE_END)
+                .contains(&id) =>
+            {
+                return self.callsite_method(id);
+            }
             N_ERROR_PROTO_STACK_GET => {
                 // `get Error.prototype.stack` (error-stack-accessor):
                 //   1. If `this` is not an Object, throw a TypeError.
@@ -1082,6 +1090,14 @@ impl Interp {
                 let h = Handle::from_raw(this.as_handle().unwrap());
                 if !self.realm.has_own(h, ERROR_DATA) {
                     return Ok(NanBox::undefined());
+                }
+                if self.realm.has_own(h, super::error_stack::STACK_CACHE)
+                    || self
+                        .realm
+                        .get_property(h, ERROR_DATA)
+                        .is_some_and(|v| v.as_handle().is_some())
+                {
+                    return self.error_stack_get(h);
                 }
                 // The proposal leaves the format implementation-defined; render the
                 // error's `"name: message"` first line (the same shape as
@@ -4425,7 +4441,7 @@ impl Interp {
                     }
                     _ => None,
                 };
-                let err = self.make_error(id, msg);
+                let err = self.make_error_ctor(id, msg);
                 if let Some(opts) = opts_arg.and_then(|v| v.as_handle()).map(Handle::from_raw)
                     && let Some(cause) = self.realm.get_property(opts, "cause")
                     && let Some(eh) = err.as_handle()
