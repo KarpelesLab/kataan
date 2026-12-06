@@ -29,6 +29,8 @@ use crate::nbexec::{Ctx, Interp};
 
 /// Install the §4.3 web-platform globals into `interp`.
 pub fn install(interp: &mut Interp) {
+    // `DOMException` (and the host byte bridge, unused here).
+    let _ = super::support::Bridge::install(interp);
     install_encoding(interp);
     install_base64(interp);
     install_url(interp);

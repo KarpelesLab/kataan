@@ -193,6 +193,7 @@ mod imp {
   proc.nextTick = g.__kataan_next_tick;
 
   function makeError(msg, name) {
+    if (typeof g.DOMException === 'function') return new g.DOMException(msg, name);
     var e = new Error(msg);
     e.name = name;
     return e;

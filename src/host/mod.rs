@@ -15,6 +15,9 @@ pub mod node;
 #[cfg(feature = "module")]
 pub mod nodelib;
 pub mod resolve;
+#[cfg(feature = "crypto")]
+pub mod subtle;
+pub(crate) mod support;
 pub mod timers;
 pub mod web;
 
@@ -24,4 +27,6 @@ pub fn install_all(interp: &mut Interp) {
     web::install(interp);
     node::install(interp);
     timers::install(interp);
+    #[cfg(feature = "crypto")]
+    subtle::install(interp);
 }
