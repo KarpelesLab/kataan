@@ -286,25 +286,17 @@ pub struct Interp {
     /// length:2})` skips the absent index 0). `None` for a dense real array (no
     /// holes are tracked — the dense fast path is unchanged).
     array_like_present: Option<alloc::vec::Vec<bool>>,
-    /// Persistent mutable state (memory/globals) of each live WASM instance, keyed
-    /// by an instance id stored on the instance's export wrappers — so a
-    /// `WebAssembly.Instance`'s memory and globals survive across export calls.
-    wasm_states: alloc::collections::BTreeMap<u32, crate::wasm_rt::InstanceState>,
-    /// The decoded `Module` of each live WASM instance, keyed by instance id, so a
-    /// hot loop calling an export reuses the parsed+validated module instead of
-    /// re-`decode_with_limits`-ing the raw bytes every call (S1: the dominant
-    /// per-call cost). A `Module` is immutable once decoded; the mutable per-call
-    /// state lives in `wasm_states`. Borrow-checker note: the module is `take`n out
-    /// for the duration of an export call (so the import-dispatch closure can borrow
-    /// the engine mutably) and put back afterwards.
-    wasm_modules: alloc::collections::BTreeMap<u32, crate::wasm_rt::Module>,
-    /// The canonical `WebAssembly.Memory` object of each live WASM instance that
-    /// exports memory, keyed by instance id. Its `ArrayBuffer`'s `Cell::Bytes` is
-    /// the single shared linear-memory store: copied *into* the instance's
-    /// `Store.mem` before each export call and copied back *out* after, so a JS
-    /// `Uint8Array`/`DataView` over `Memory.buffer` observes wasm writes (and wasm
-    /// observes JS writes made before the call). The `ArrayBuffer` object is stable
-    /// across `grow` — only its bytes store is resized (A5, #11).
+    /// Every live WASM instance (its own store + instance index), keyed by an
+    /// instance id stored on the instance's export wrappers. Checked out for
+    /// the duration of an export call (so the import dispatcher can borrow the
+    /// engine mutably) and put back afterwards.
+    wasm_insts: alloc::collections::BTreeMap<u32, wasm::WasmInst>,
+    /// The JS-visible `WebAssembly.Memory` of each live WASM instance whose
+    /// memory is exported or imported, keyed by instance id. While wasm is idle
+    /// its `ArrayBuffer` owns the linear-memory bytes; during a call they are
+    /// swapped (zero-copy) into the instance's store, and handed back to JS
+    /// around every import call — so views over `Memory.buffer` are live
+    /// whenever JS can run. A wasm `memory.grow` detaches the old buffer.
     wasm_mem_objs: alloc::collections::BTreeMap<u32, crate::heap::Handle>,
     /// Next WASM-instance id to hand out.
     wasm_next_id: u32,
@@ -3184,8 +3176,7 @@ impl Interp {
             json_out_hint: 64,
             json_parse_memo: None,
             array_like_present: None,
-            wasm_states: alloc::collections::BTreeMap::new(),
-            wasm_modules: alloc::collections::BTreeMap::new(),
+            wasm_insts: alloc::collections::BTreeMap::new(),
             wasm_mem_objs: alloc::collections::BTreeMap::new(),
             wasm_next_id: 0,
             symbol_registry: alloc::collections::BTreeMap::new(),

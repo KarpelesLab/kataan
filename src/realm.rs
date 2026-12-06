@@ -3516,6 +3516,21 @@ impl Realm {
         }
     }
 
+    /// Exchanges the contents of the engine-owned byte store at `handle` with
+    /// `other`, zero-copy. Used by the WebAssembly boundary to lend a
+    /// `WebAssembly.Memory`'s bytes to the wasm store for the duration of a
+    /// call. Returns `false` (and changes nothing) for a shared or external
+    /// store.
+    pub fn swap_owned_bytes(&mut self, handle: Handle, other: &mut alloc::vec::Vec<u8>) -> bool {
+        match self.heap.get_mut(handle).and_then(Cell::as_byte_store_mut) {
+            Some(crate::cell::ByteStore::Owned(v)) => {
+                core::mem::swap(v, other);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The length of the byte store at `handle`, if it is one.
     #[must_use]
     pub fn bytes_len(&self, handle: Handle) -> Option<usize> {

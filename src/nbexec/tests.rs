@@ -6356,22 +6356,112 @@ fn wasm_reads_js_write_before_call() {
 }
 
 #[test]
-fn wasm_memory_grow_keeps_same_buffer_object_and_shares() {
-    // `mem.grow(1)` keeps the SAME ArrayBuffer object; a view over the grown
-    // buffer works and still shares the store with wasm.
+fn wasm_memory_grow_detaches_old_buffer_and_shares() {
+    // Per the JS API, `mem.grow(1)` detaches the old ArrayBuffer (and its
+    // views) and installs a new one over the grown bytes, still shared with wasm.
     assert_eq!(
         run_wasm(
             "const inst = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(MOD)));
                  const mem = inst.exports.mem;
                  const before = mem.buffer;
+                 const oldView = new Uint8Array(before);
+                 inst.exports.store(8, 0x55);
                  const old = mem.grow(1);             // grow by one 64KiB page
                  const same = (mem.buffer === before);
                  const u8 = new Uint8Array(mem.buffer);
                  // Write near the top of the newly-grown region from wasm, read in JS.
                  inst.exports.store(70000, 0x7e);
-                 [old, mem.buffer.byteLength, same, u8[70000]].join(',');"
+                 [old, mem.buffer.byteLength, same, before.byteLength, oldView.length,
+                  u8[8], u8[70000]].join(',');"
         ),
-        "1,131072,true,126"
+        "1,131072,false,0,0,85,126"
+    );
+}
+
+#[test]
+fn wasm_internal_grow_refreshes_buffer() {
+    // A `memory.grow` executed by wasm detaches the buffer JS held and the new
+    // `Memory.buffer` spans the grown memory.
+    assert_eq!(
+        run_wasm_grow(
+            "const inst = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(MOD)));
+                 const mem = inst.exports.mem;
+                 const b0 = mem.buffer;
+                 inst.exports.grow_store(1);
+                 [b0.byteLength, mem.buffer === b0, mem.buffer.byteLength].join(',');"
+        ),
+        "0,false,131072"
+    );
+}
+
+#[test]
+fn wasm_memory_is_live_inside_imports() {
+    // An import reads and writes linear memory through a view while the wasm
+    // call that invoked it is still on the stack.
+    let wat = r#"(module
+        (import "env" "peek" (func $peek (param i32) (result i32)))
+        (memory (export "mem") 1)
+        (func (export "run") (result i32)
+          (i32.store8 (i32.const 3) (i32.const 42))
+          (drop (call $peek (i32.const 3)))
+          (i32.load8_u (i32.const 4))))"#;
+    assert_eq!(
+        run_wasm_wat(
+            wat,
+            "let seen = -1, mem;
+             const env = { peek(a) { const u = new Uint8Array(mem.buffer); seen = u[a]; u[a + 1] = 7; return 0; } };
+             const inst = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(MOD)), { env });
+             mem = inst.exports.mem;
+             const r = inst.exports.run();
+             [seen, r].join(',');"
+        ),
+        "42,7"
+    );
+}
+
+#[test]
+fn wasm_imported_memory_is_shared() {
+    // One `WebAssembly.Memory` imported by two instances and viewed from JS:
+    // data segments land in it at instantiation, and every party sees the
+    // others' writes. A re-exported imported memory is the same object.
+    let wat = r#"(module
+        (import "env" "mem" (memory 1))
+        (export "mem" (memory 0))
+        (data (i32.const 0) "\05")
+        (func (export "inc") (param i32)
+          (i32.store8 (local.get 0) (i32.add (i32.load8_u (local.get 0)) (i32.const 1))))
+        (func (export "get") (param i32) (result i32) (i32.load8_u (local.get 0))))"#;
+    assert_eq!(
+        run_wasm_wat(
+            wat,
+            "const mem = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+             const m = new WebAssembly.Module(new Uint8Array(MOD));
+             const a = new WebAssembly.Instance(m, { env: { mem } });
+             new Uint8Array(mem.buffer)[0] = 10;   // overwrite the segment byte
+             const b = new WebAssembly.Instance(m, { env: { mem } }); // re-applies 5
+             a.exports.inc(0); b.exports.inc(0);
+             new Uint8Array(mem.buffer)[1] = 40;
+             [a.exports.get(0), b.exports.get(1), a.exports.mem === mem].join(',');"
+        ),
+        "7,40,true"
+    );
+}
+
+#[test]
+fn wasm_start_runs_once_and_i64_is_bigint() {
+    let wat = r#"(module
+        (global $n (mut i32) (i32.const 0))
+        (func $s (global.set $n (i32.add (global.get $n) (i32.const 1))))
+        (start $s)
+        (func (export "n") (result i32) (global.get $n))
+        (func (export "big") (param i64) (result i64) (i64.add (local.get 0) (i64.const 1))))"#;
+    assert_eq!(
+        run_wasm_wat(
+            wat,
+            "const i = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(MOD)));
+             [i.exports.n(), i.exports.n(), typeof i.exports.big(41n), i.exports.big(41n)].join(',');"
+        ),
+        "1,1,bigint,42"
     );
 }
 

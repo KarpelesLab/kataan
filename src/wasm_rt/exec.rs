@@ -74,6 +74,23 @@ pub(crate) struct InstData {
     pub(crate) datas: Vec<u32>,
 }
 
+/// Access to the store's linear memories from inside a host function call
+/// (the store itself is busy executing). A host that mirrors a memory into
+/// another owner — e.g. a JS `ArrayBuffer` — can move the bytes out before
+/// running foreign code and back in afterwards.
+pub struct HostMemories<'a>(&'a mut Vec<MemInst>);
+
+impl HostMemories<'_> {
+    /// The bytes of memory `addr`.
+    pub fn memory_mut(&mut self, addr: u32) -> Option<&mut Vec<u8>> {
+        self.0.get_mut(addr as usize).map(|m| &mut m.data)
+    }
+}
+
+/// A host-call dispatcher that may also access the store's memories.
+pub type MemHost<'a> =
+    &'a mut dyn FnMut(usize, &[Val], &mut HostMemories) -> Result<Vec<Val>, WasmRtError>;
+
 /// An external value: the store address of a function, table, memory or global
 /// (what an import is satisfied with, and what an export resolves to).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -500,6 +517,21 @@ impl<M: Deref<Target = Module>> Store<M> {
         imports: &[Extern],
         host: ImportHost,
     ) -> Result<u32, InstantiateError> {
+        let mut h = |i: usize, a: &[Val], _: &mut HostMemories| host(i, a);
+        self.instantiate_with_memories(module, imports, &mut h)
+    }
+
+    /// [`instantiate`](Self::instantiate) with a host dispatcher that can
+    /// access the store's memories during host calls.
+    ///
+    /// # Errors
+    /// As [`instantiate`](Self::instantiate).
+    pub fn instantiate_with_memories(
+        &mut self,
+        module: M,
+        imports: &[Extern],
+        host: MemHost,
+    ) -> Result<u32, InstantiateError> {
         let m: &Module = &module;
         if imports.len() != m.imports.len() {
             return Err(InstantiateError::Link(WasmRtError("import count mismatch")));
@@ -611,7 +643,7 @@ impl<M: Deref<Target = Module>> Store<M> {
         }
         if let Some(s) = start {
             let addr = self.instances[inst as usize].funcs[s as usize];
-            self.invoke(addr, &[], host)
+            self.invoke_with_memories(addr, &[], host)
                 .map_err(InstantiateError::Trap)?;
         }
         Ok(inst)
@@ -668,6 +700,21 @@ impl<M: Deref<Target = Module>> Store<M> {
         args: &[Val],
         host: ImportHost,
     ) -> Result<Vec<Val>, WasmRtError> {
+        let mut h = |i: usize, a: &[Val], _: &mut HostMemories| host(i, a);
+        self.invoke_with_memories(addr, args, &mut h)
+    }
+
+    /// [`invoke`](Self::invoke) with a host dispatcher that can access the
+    /// store's memories during host calls.
+    ///
+    /// # Errors
+    /// A type mismatch, or a trap.
+    pub fn invoke_with_memories(
+        &mut self,
+        addr: u32,
+        args: &[Val],
+        host: MemHost,
+    ) -> Result<Vec<Val>, WasmRtError> {
         let ty = self
             .funcs
             .get(addr as usize)
@@ -702,7 +749,7 @@ impl<M: Deref<Target = Module>> Store<M> {
         &mut self,
         entry: u32,
         stack: &mut Vec<u64>,
-        host: ImportHost,
+        host: MemHost,
     ) -> Result<(), WasmRtError> {
         let Store {
             modules,
@@ -722,7 +769,7 @@ impl<M: Deref<Target = Module>> Store<M> {
 
         let (mut inst, mut code_idx) = match &funcs[entry as usize] {
             FuncInst::Host { id, ty } => {
-                return call_host(*id, ty, stack, host);
+                return call_host(*id, ty, stack, host, &mut HostMemories(mems));
             }
             FuncInst::Wasm { inst, code, .. } => (*inst as usize, *code as usize),
         };
@@ -842,7 +889,9 @@ impl<M: Deref<Target = Module>> Store<M> {
                         0
                     };
                     match &funcs[addr as usize] {
-                        FuncInst::Host { id, ty } => call_host(*id, ty, stack, host)?,
+                        FuncInst::Host { id, ty } => {
+                            call_host(*id, ty, stack, host, &mut HostMemories(mems))?;
+                        }
                         FuncInst::Wasm {
                             inst: ni, code: nc, ..
                         } => {
@@ -1102,7 +1151,8 @@ fn call_host(
     id: u32,
     ty: &FuncType,
     stack: &mut Vec<u64>,
-    host: ImportHost,
+    host: MemHost,
+    mems: &mut HostMemories,
 ) -> Result<(), WasmRtError> {
     let n = ty.params.len();
     let base = stack.len() - n;
@@ -1113,7 +1163,7 @@ fn call_host(
         .map(|(t, s)| Val::from_slot(*s, *t))
         .collect();
     stack.truncate(base);
-    let res = host(id as usize, &args)?;
+    let res = host(id as usize, &args, mems)?;
     if res.len() != ty.results.len() || res.iter().zip(&ty.results).any(|(v, t)| v.val_type() != *t)
     {
         return trap("host function returned the wrong result types");

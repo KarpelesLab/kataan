@@ -1396,46 +1396,53 @@ impl Interp {
                     .get_property(target, WASM_MEM_BUFFER)
                     .unwrap_or(NanBox::undefined()));
             }
-            // `WebAssembly.Memory.prototype.grow(delta)` → old page count. The
-            // SAME `ArrayBuffer` object is kept; its canonical `Cell::Bytes` store
-            // is resized in place (zero-extended) and every typed-array/`DataView`
-            // view over it is re-lengthened, so `Memory.buffer` is stable across
-            // grow and the store stays shared with wasm (A5, #11).
+            // `WebAssembly.Memory.prototype.grow(delta)` → old page count. Per the
+            // JS API the current `ArrayBuffer` is detached (its views go to length
+            // 0) and a fresh one over the grown bytes becomes `Memory.buffer`; the
+            // bytes move without a copy, so wasm keeps sharing them.
             if id == N_WASM_MEM_GROW {
-                let delta = args
-                    .first()
-                    .map_or(0.0, |v| self.realm.to_number(*v))
-                    .max(0.0) as usize;
+                let delta = args.first().map_or(0.0, |v| self.realm.to_number(*v));
                 let old_pages = self
                     .realm
                     .get_property(target, WASM_MEM_PAGES)
                     .and_then(|v| v.as_number())
                     .unwrap_or(0.0) as usize;
-                let new_pages = old_pages + delta;
-                if let Some(max) = self
+                let max = self
                     .realm
                     .get_property(target, WASM_MEM_MAX)
                     .and_then(|v| v.as_number())
-                    && new_pages as f64 > max
+                    .map_or(65536.0, |m| m.min(65536.0));
+                if !(0.0..=4_294_967_295.0).contains(&delta) || delta.is_nan() {
+                    let m = self.new_str("WebAssembly.Memory.grow: invalid delta");
+                    return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
+                }
+                let new_pages = old_pages + delta as usize;
+                if new_pages as f64 > max
+                    || new_pages > self.realm.limits.wasm.max_mem_pages as usize
                 {
                     let m = self.new_str("memory.grow exceeds the declared maximum");
                     return Err(ExecError::Throw(self.make_error(N_ERROR_BASE + 2, Some(m))));
                 }
-                if let Some(bytes_h) = self
+                let mut bytes = alloc::vec::Vec::new();
+                let bytes_h = self
                     .realm
                     .get_property(target, WASM_MEM_BUFFER)
                     .and_then(|v| v.as_handle())
                     .map(Handle::from_raw)
-                    .and_then(|ob| self.array_buffer_bytes(ob))
-                {
-                    // `resize_buffer` zero-extends the store and re-lengthens views.
-                    self.realm.resize_buffer(bytes_h, new_pages * WASM_PAGE);
+                    .and_then(|ob| self.array_buffer_bytes(ob));
+                if let Some(bh) = bytes_h {
+                    self.realm.swap_owned_bytes(bh, &mut bytes);
                 }
-                self.realm.set_hidden_property(
-                    target,
-                    WASM_MEM_PAGES,
-                    NanBox::number(new_pages as f64),
-                );
+                let extra = (new_pages * WASM_PAGE).saturating_sub(bytes.len());
+                if bytes.try_reserve_exact(extra).is_err() {
+                    if let Some(bh) = bytes_h {
+                        self.realm.swap_owned_bytes(bh, &mut bytes);
+                    }
+                    let m = self.new_str("WebAssembly.Memory.grow: out of memory");
+                    return Err(ExecError::Throw(self.make_error(N_ERROR_BASE + 2, Some(m))));
+                }
+                bytes.resize(new_pages * WASM_PAGE, 0);
+                self.wasm_mem_replace_buffer(target, bytes);
                 return Ok(NanBox::number(old_pages as f64));
             }
             // `WebAssembly.Table` `.length` getter and `get`/`set`/`grow` methods

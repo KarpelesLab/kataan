@@ -1,13 +1,166 @@
 use super::*;
+use crate::wasm_rt::{Extern, GlobalType, HostMemories, ImportDesc, Module, Store, Val, ValType};
+use alloc::rc::Rc;
+
+/// A live `WebAssembly.Instance`: its own store (holding the instance and the
+/// entities it imported) plus where its linear memory lives.
+///
+/// When the instance's memory is visible to JS (exported, or imported from a
+/// `WebAssembly.Memory`), the Memory's `ArrayBuffer` byte store is the owner of
+/// the bytes while wasm is idle; for the duration of a call they are *swapped*
+/// (zero-copy) into the store, and handed back to JS around every host import
+/// call — so a typed array or `DataView` over `Memory.buffer` is a live view
+/// whenever JS can run, including inside imports.
+pub(crate) struct WasmInst {
+    store: Store<Rc<Module>>,
+    inst: u32,
+    /// The store address of memory 0, if the instance has a memory.
+    mem_addr: Option<u32>,
+}
 
 impl Interp {
-    /// The tag used by `Object.prototype.toString` (`"[object <tag>]"`): a
-    /// `Symbol.toStringTag` string property if present, else the built-in tag.
-    /// Invokes a WASM export wrapper: `data` carries the module bytes and the
-    /// export name. Decodes the module *once* (cached per instance id in
-    /// `wasm_modules` — S1: a repeat call reuses the parsed+validated module rather
-    /// than re-`decode_with_limits`-ing the raw bytes), then marshals `args` across
-    /// the JS↔WASM boundary and returns the (first) result as a JS value.
+    /// The byte store of a `WebAssembly.Memory`'s current `ArrayBuffer`.
+    fn wasm_mem_store(&self, mem_obj: Handle) -> Option<Handle> {
+        self.realm
+            .get_property(mem_obj, WASM_MEM_BUFFER)
+            .and_then(|v| v.as_handle())
+            .map(Handle::from_raw)
+            .and_then(|ab| self.array_buffer_bytes(ab))
+    }
+
+    /// Lends a Memory's bytes to the wasm store: moves them out of the
+    /// `ArrayBuffer` into `dst` (expected empty).
+    fn wasm_mem_lend(&mut self, mem_obj: Handle, dst: &mut Vec<u8>) {
+        if let Some(bh) = self.wasm_mem_store(mem_obj) {
+            self.realm.swap_owned_bytes(bh, dst);
+        }
+    }
+
+    /// Hands the store's bytes in `src` back to the Memory. If wasm grew the
+    /// memory meanwhile, the old `ArrayBuffer` is detached and a fresh one over
+    /// the grown bytes becomes `Memory.buffer` (the JS API's "refresh").
+    fn wasm_mem_return(&mut self, mem_obj: Handle, src: &mut Vec<u8>) {
+        let pages = self
+            .realm
+            .get_property(mem_obj, WASM_MEM_PAGES)
+            .and_then(|v| v.as_number())
+            .unwrap_or(0.0) as usize;
+        if src.len() == pages * WASM_PAGE {
+            if let Some(bh) = self.wasm_mem_store(mem_obj) {
+                self.realm.swap_owned_bytes(bh, src);
+            }
+        } else {
+            let bytes = core::mem::take(src);
+            self.wasm_mem_replace_buffer(mem_obj, bytes);
+        }
+    }
+
+    /// Detaches `Memory.buffer` and installs a new `ArrayBuffer` owning `bytes`.
+    pub(crate) fn wasm_mem_replace_buffer(&mut self, mem_obj: Handle, mut bytes: Vec<u8>) {
+        if let Some(old) = self
+            .realm
+            .get_property(mem_obj, WASM_MEM_BUFFER)
+            .and_then(|v| v.as_handle())
+            .map(Handle::from_raw)
+        {
+            self.detach_array_buffer(old);
+        }
+        let pages = bytes.len() / WASM_PAGE;
+        let buf = self.array_buffer_from_bytes(&[]);
+        if let Some(bh) = self.array_buffer_bytes(buf) {
+            self.realm.swap_owned_bytes(bh, &mut bytes);
+        }
+        self.realm
+            .set_hidden_property(mem_obj, WASM_MEM_BUFFER, NanBox::handle(buf.to_raw()));
+        self.realm
+            .set_hidden_property(mem_obj, WASM_MEM_PAGES, NanBox::number(pages as f64));
+    }
+
+    /// An `ArrayBuffer` that takes ownership of `bytes` (no copy).
+    fn wasm_array_buffer_owning(&mut self, mut bytes: Vec<u8>) -> Handle {
+        let buf = self.array_buffer_from_bytes(&[]);
+        if let Some(bh) = self.array_buffer_bytes(buf) {
+            self.realm.swap_owned_bytes(bh, &mut bytes);
+        }
+        buf
+    }
+
+    /// `importObject[module][field]`, or `undefined`.
+    fn wasm_import_value(&self, imports_obj: NanBox, m: &str, f: &str) -> NanBox {
+        imports_obj
+            .as_handle()
+            .map(Handle::from_raw)
+            .and_then(|h| self.realm.get_property(h, m))
+            .and_then(|ns| ns.as_handle())
+            .map(Handle::from_raw)
+            .and_then(|h| self.realm.get_property(h, f))
+            .unwrap_or(NanBox::undefined())
+    }
+
+    fn wasm_link_error(&mut self, msg: &str) -> ExecError {
+        let m = self.new_str(msg);
+        ExecError::Throw(self.make_error(N_WASM_LINK_ERROR, Some(m)))
+    }
+
+    /// The JS functions bound to a module's function imports, in import order
+    /// (a missing or non-callable one is a `LinkError`).
+    fn wasm_import_fns(
+        &mut self,
+        module: &Module,
+        imports_obj: NanBox,
+    ) -> Result<Vec<NanBox>, ExecError> {
+        let names: Vec<(String, String)> = module
+            .import_names()
+            .iter()
+            .map(|(m, f)| ((*m).into(), (*f).into()))
+            .collect();
+        let mut fns = Vec::with_capacity(names.len());
+        for (m, f) in &names {
+            let func = self.wasm_import_value(imports_obj, m, f);
+            if !func
+                .as_handle()
+                .is_some_and(|raw| self.is_callable(Handle::from_raw(raw)))
+            {
+                return Err(
+                    self.wasm_link_error(&alloc::format!("import {m}.{f} is not a function"))
+                );
+            }
+            fns.push(func);
+        }
+        Ok(fns)
+    }
+
+    /// Marshals a wasm value to JS (an `i64` becomes a `BigInt`).
+    fn wasm_to_js(&mut self, v: Val) -> NanBox {
+        match v {
+            Val::I64(n) => {
+                let big = crate::bignum::BigInt::from_i128(i128::from(n));
+                NanBox::handle(self.realm.new_bigint(big).to_raw())
+            }
+            v => v.to_nanbox(),
+        }
+    }
+
+    /// Marshals a JS value to a wasm value of type `t` (an `i64` takes a
+    /// `BigInt`), or `None` if it cannot be converted.
+    fn js_to_wasm(&mut self, v: NanBox, t: ValType) -> Option<Val> {
+        if t == ValType::I64 {
+            return v
+                .as_handle()
+                .map(Handle::from_raw)
+                .and_then(|h| self.realm.bigint_at(h))
+                .and_then(|b| b.to_i128())
+                .map(|n| Val::I64(n as i64));
+        }
+        if !t.is_ref() {
+            let n = self.realm.to_number(v);
+            return Val::from_nanbox(NanBox::number(n), t);
+        }
+        Val::from_nanbox(v, t)
+    }
+
+    /// Invokes a WASM export wrapper: `data` carries the export name, the
+    /// import object and the instance id keying the live [`WasmInst`].
     pub(crate) fn call_wasm_export(
         &mut self,
         data: crate::heap::Handle,
@@ -28,278 +181,149 @@ impl Interp {
             .realm
             .get_property(data, WASM_INSTANCE_ID)
             .and_then(|v| v.as_number())
-            .map(|n| n as u32);
-
-        // S1: reuse the decoded module across calls. Take the cached `Module` out
-        // for the duration of this call (so the import-dispatch closure below can
-        // borrow the engine mutably without aliasing it); decode on the first call.
-        let mut module = match inst_id.and_then(|id| self.wasm_modules.remove(&id)) {
-            Some(m) => m,
-            None => {
-                let bytes = self
-                    .realm
-                    .get_property(data, WASM_BYTES)
-                    .and_then(|v| self.wasm_bytes(v))
-                    .ok_or_else(|| self.wasm_compile_error("missing module bytes"))?;
-                crate::wasm_rt::Module::decode_with_limits(&bytes, &self.realm.limits.wasm)
-                    .map_err(|_| self.wasm_compile_error("invalid module"))?
-            }
+            .map(|n| n as u32)
+            .ok_or_else(|| self.wasm_compile_error("missing instance"))?;
+        // The instance is checked out for the duration of the call (the import
+        // dispatcher borrows the engine mutably). A call back into the *same*
+        // instance from one of its own imports finds it checked out.
+        let Some(mut wi) = self.wasm_insts.remove(&inst_id) else {
+            return Err(self.wasm_runtime_error(
+                "re-entrant call into a WebAssembly instance from its own import",
+            ));
         };
-        // Run the call against the (cached) module, then put the module back into the
-        // cache regardless of outcome so the next call reuses it.
-        let result = self.call_wasm_export_with_module(&module, &name, imports_obj, inst_id, args);
-        if let Some(id) = inst_id {
-            self.wasm_modules.insert(id, core::mem::take(&mut module));
-        }
+        let result = self.call_wasm_inst(&mut wi, inst_id, &name, imports_obj, args);
+        self.wasm_insts.insert(inst_id, wi);
         result
     }
 
-    /// The body of [`call_wasm_export`] over an already-decoded `module` (cached by
-    /// the caller). Resolves imports, marshals arguments, syncs the JS-shared linear
-    /// memory in/out, runs the export, and persists the instance's mutable state.
-    pub(crate) fn call_wasm_export_with_module(
+    fn call_wasm_inst(
         &mut self,
-        module: &crate::wasm_rt::Module,
+        wi: &mut WasmInst,
+        inst_id: u32,
         name: &str,
         imports_obj: NanBox,
-        inst_id: Option<u32>,
         args: &[NanBox],
     ) -> Result<NanBox, ExecError> {
-        // Resolve each function import to a JS function: importObject[mod][field].
-        let import_names: Vec<(String, String)> = module
-            .import_names()
-            .iter()
-            .map(|(m, f)| ((*m).into(), (*f).into()))
-            .collect();
-        let mut import_fns: Vec<NanBox> = Vec::with_capacity(import_names.len());
-        for (m, f) in &import_names {
-            let ns = imports_obj
-                .as_handle()
-                .map(Handle::from_raw)
-                .and_then(|h| self.realm.get_property(h, m))
-                .unwrap_or(NanBox::undefined());
-            let func = ns
-                .as_handle()
-                .map(Handle::from_raw)
-                .and_then(|h| self.realm.get_property(h, f))
-                .unwrap_or(NanBox::undefined());
-            // A required function import that is absent or not callable is a LinkError.
-            if !func
-                .as_handle()
-                .is_some_and(|raw| self.is_callable(Handle::from_raw(raw)))
-            {
-                let msg = self.new_str(&alloc::format!("import {m}.{f} is not a function"));
-                return Err(ExecError::Throw(
-                    self.make_error(N_WASM_LINK_ERROR, Some(msg)),
-                ));
-            }
-            import_fns.push(func);
-        }
-        // The result type of each import (to marshal the JS return back to a Val).
-        let import_results: Vec<Vec<crate::wasm_rt::ValType>> = (0..import_names.len())
-            .map(|i| {
-                module
-                    .func_type(i as u32)
-                    .map(|t| t.results.clone())
-                    .unwrap_or_default()
-            })
-            .collect();
-
-        // Marshal the export's arguments per its parameter types.
-        let export_idx = module
-            .export(name)
+        let Some(Extern::Func(addr)) = wi.store.export(wi.inst, name) else {
+            return Err(self.wasm_compile_error("no such export"));
+        };
+        let ty = wi
+            .store
+            .func_type(addr)
+            .cloned()
             .ok_or_else(|| self.wasm_compile_error("no such export"))?;
-        let params = module
-            .func_type(export_idx)
-            .map(|t| t.params.clone())
-            .unwrap_or_default();
-        if args.len() != params.len() {
-            return Err(self.wasm_compile_error("argument count mismatch"));
-        }
-        let mut val_args: Vec<crate::wasm_rt::Val> = Vec::with_capacity(params.len());
-        for (t, v) in params.iter().zip(args) {
-            // An `i64` parameter takes a BigInt (its low 64 bits); other types take a
-            // Number/Bool via `from_nanbox`.
-            let val = if *t == crate::wasm_rt::ValType::I64 {
-                match v
-                    .as_handle()
-                    .map(Handle::from_raw)
-                    .and_then(|h| self.realm.bigint_at(h))
-                    .and_then(|b| b.to_i128())
-                {
-                    Some(n) => crate::wasm_rt::Val::I64(n as i64),
-                    None => {
-                        return Err(self.wasm_compile_error("argument not coercible to wasm value"));
-                    }
-                }
-            } else {
-                crate::wasm_rt::Val::from_nanbox(*v, *t).ok_or_else(|| {
-                    self.wasm_compile_error("argument not coercible to wasm value")
-                })?
-            };
+        let module = wi
+            .store
+            .instance_module(wi.inst)
+            .ok_or_else(|| self.wasm_compile_error("missing module"))?
+            .clone();
+        let import_fns = self.wasm_import_fns(&module, imports_obj)?;
+        // Missing arguments are `undefined` (ToNumber → NaN), extra ones ignored.
+        let mut val_args = Vec::with_capacity(ty.params.len());
+        for (i, t) in ty.params.iter().enumerate() {
+            let v = args.get(i).copied().unwrap_or(NanBox::undefined());
+            let val = self
+                .js_to_wasm(v, *t)
+                .ok_or_else(|| self.wasm_type_error("argument not coercible to wasm value"))?;
             val_args.push(val);
         }
+        let results = self.wasm_run(wi, inst_id, &module, &import_fns, |store, host| {
+            store.invoke_with_memories(addr, &val_args, host)
+        })?;
+        let results = results.map_err(|e| self.wasm_runtime_error(e.0))?;
+        Ok(match results.len() {
+            0 => NanBox::undefined(),
+            1 => self.wasm_to_js(results[0]),
+            _ => {
+                let vals: Vec<NanBox> = results.iter().map(|v| self.wasm_to_js(*v)).collect();
+                NanBox::handle(self.realm.new_array(vals).to_raw())
+            }
+        })
+    }
 
-        // Resolve imported globals: importObject[mod][field] is a
-        // `WebAssembly.Global` (its `.value`) or a plain Number/BigInt, coerced to
-        // the imported global's declared type.
-        let global_imports: Vec<(String, String, crate::wasm_rt::ValType)> = module
-            .global_import_names()
-            .iter()
-            .map(|(m, f, t)| ((*m).into(), (*f).into(), *t))
+    /// Runs `f` over the instance's store with the JS import dispatcher,
+    /// lending the JS-visible memory (if any) to the store for the duration
+    /// and handing it back to JS around each import call. Returns the wasm
+    /// result, or the JS exception an import threw.
+    fn wasm_run<T>(
+        &mut self,
+        wi: &mut WasmInst,
+        inst_id: u32,
+        module: &Module,
+        import_fns: &[NanBox],
+        f: impl FnOnce(
+            &mut Store<Rc<Module>>,
+            crate::wasm_rt::MemHost,
+        ) -> Result<T, crate::wasm_rt::WasmRtError>,
+    ) -> Result<Result<T, crate::wasm_rt::WasmRtError>, ExecError> {
+        let import_types: Vec<crate::wasm_rt::FuncType> = (0..import_fns.len())
+            .map(|i| module.func_type(i as u32).cloned().unwrap_or_default())
             .collect();
-        let mut import_global_vals = Vec::with_capacity(global_imports.len());
-        for (m, f, ty) in &global_imports {
-            let ns = imports_obj
-                .as_handle()
-                .map(Handle::from_raw)
-                .and_then(|h| self.realm.get_property(h, m))
-                .unwrap_or(NanBox::undefined());
-            let entry = ns
-                .as_handle()
-                .map(Handle::from_raw)
-                .and_then(|h| self.realm.get_property(h, f))
-                .unwrap_or(NanBox::undefined());
-            // A `WebAssembly.Global` carries its value in a hidden slot; otherwise
-            // the entry is itself the value (a Number/BigInt).
-            let raw_val = entry
-                .as_handle()
-                .map(Handle::from_raw)
-                .and_then(|h| self.realm.get_property(h, WASM_GLOBAL_VALUE))
-                .unwrap_or(entry);
-            let v = crate::wasm_rt::Val::from_nanbox(raw_val, *ty)
-                .ok_or_else(|| self.wasm_compile_error("imported global not coercible"))?;
-            import_global_vals.push(v);
-        }
-
-        let mut inst = if !global_imports.is_empty() {
-            crate::wasm_rt::Instance::with_host_imports_and_globals(module, import_global_vals)
-        } else if import_names.is_empty() {
-            crate::wasm_rt::Instance::new(module)
-        } else {
-            crate::wasm_rt::Instance::with_host_imports(module)
-        }
-        .map_err(|e| self.wasm_compile_error(e.0))?;
-
-        // Resume this instance's persistent memory/globals from its prior call, so
-        // mutable state (a counter global, written linear memory, …) carries over.
-        if let Some(id) = inst_id
-            && let Some(state) = self.wasm_states.get(&id)
+        let mem_obj = self.wasm_mem_objs.get(&inst_id).copied();
+        let mem_addr = wi.mem_addr;
+        if let (Some(mo), Some(a)) = (mem_obj, mem_addr)
+            && let Some(m) = wi.store.memory_mut(a)
         {
-            inst.import_state(state);
+            self.wasm_mem_lend(mo, m);
         }
-        // S2: only sync the JS-shared linear memory when the instance actually
-        // exports a `WebAssembly.Memory` (otherwise there is nothing JS can observe
-        // and no copy is needed). The canonical `Memory.buffer` byte handle is
-        // resolved once here and reused for the post-call copy-out below.
-        let mem_bytes_h = inst_id
-            .and_then(|id| self.wasm_mem_objs.get(&id).copied())
-            .and_then(|mem_obj| {
-                self.realm
-                    .get_property(mem_obj, WASM_MEM_BUFFER)
-                    .and_then(|v| v.as_handle())
-                    .map(Handle::from_raw)
-            })
-            .and_then(|ab| self.array_buffer_bytes(ab));
-        // Copy the canonical, JS-shared linear-memory store INTO the instance
-        // before the call, so wasm reads any JS writes made through a view over
-        // `Memory.buffer` (A5, #11). The Memory's `Cell::Bytes` is authoritative
-        // (it tracks `mem.grow`), so it overrides the resumed `import_state` mem.
-        // Skipped entirely when the store is empty (no memory / zero-length).
-        if let Some(bytes_h) = mem_bytes_h
-            && self.realm.bytes_len(bytes_h).is_some_and(|n| n != 0)
-            && let Some(canon) = self.realm.bytes_at(bytes_h).map(<[u8]>::to_vec)
-        {
-            inst.set_memory(canon);
-        }
-
-        // The import dispatcher: marshal Vals → JS, call the JS import, marshal the
-        // result back. Borrows `self` (the engine) directly — sound because the
-        // instance state (`inst`) is a separate object.
         let mut thrown: Option<ExecError> = None;
-        let results = {
+        let result = {
             let me: &mut Self = self;
-            let mut host = |i: usize, wargs: &[crate::wasm_rt::Val]| {
-                let nbargs: Vec<NanBox> = wargs.iter().map(|v| v.to_nanbox()).collect();
-                match me.call(import_fns[i], &nbargs) {
-                    Ok(r) => import_results[i]
-                        .iter()
-                        .map(|t| {
-                            crate::wasm_rt::Val::from_nanbox(r, *t)
-                                .ok_or(crate::wasm_rt::WasmRtError("import result not coercible"))
-                        })
-                        .collect(),
+            let mut host = |i: usize, wargs: &[Val], mems: &mut HostMemories| {
+                // JS may observe (or grow) the memory while the import runs.
+                if let (Some(mo), Some(a)) = (mem_obj, mem_addr)
+                    && let Some(m) = mems.memory_mut(a)
+                {
+                    me.wasm_mem_return(mo, m);
+                }
+                let nbargs: Vec<NanBox> = wargs.iter().map(|v| me.wasm_to_js(*v)).collect();
+                let r = me.call(import_fns[i], &nbargs);
+                if let (Some(mo), Some(a)) = (mem_obj, mem_addr)
+                    && let Some(m) = mems.memory_mut(a)
+                {
+                    me.wasm_mem_lend(mo, m);
+                }
+                match r {
+                    Ok(r) => {
+                        let results = &import_types[i].results;
+                        let parts: Vec<NanBox> = if results.len() > 1 {
+                            let h = r.as_handle().map(Handle::from_raw);
+                            (0..results.len())
+                                .map(|k| {
+                                    h.map_or(NanBox::undefined(), |h| me.realm.get_element(h, k))
+                                })
+                                .collect()
+                        } else {
+                            alloc::vec![r]
+                        };
+                        results
+                            .iter()
+                            .zip(parts)
+                            .map(|(t, v)| {
+                                me.js_to_wasm(v, *t).ok_or(crate::wasm_rt::WasmRtError(
+                                    "import result not coercible",
+                                ))
+                            })
+                            .collect()
+                    }
                     Err(e) => {
                         thrown = Some(e);
                         Err(crate::wasm_rt::WasmRtError("host import threw"))
                     }
                 }
             };
-            inst.call_export_with_host(name, &val_args, &mut host)
+            f(&mut wi.store, &mut host)
         };
+        // Always hand the memory back, even after a trap or a JS exception.
+        if let (Some(mo), Some(a)) = (mem_obj, mem_addr)
+            && let Some(m) = wi.store.memory_mut(a)
+        {
+            self.wasm_mem_return(mo, m);
+        }
         if let Some(e) = thrown {
-            // A JS exception thrown by an import unwinds the whole call; the
-            // instance's mutable state is discarded (not persisted), matching the
-            // prior behavior, but the cached module is still restored by the caller.
             return Err(e);
         }
-        // An error *executing* an export is a runtime trap (`unreachable`, div-by-zero,
-        // out-of-bounds, an indirect-call type mismatch, …) → `WebAssembly.RuntimeError`,
-        // not a compile error (which is reserved for decode/validation at `Module`).
-        let results = results.map_err(|e| self.wasm_runtime_error(e.0))?;
-        // T6 (grow-during-call): a wasm `memory.grow` inside the call grows only the
-        // instance's `Store.mem`; the canonical JS-shared store still has its old
-        // size. Grow the `Cell::Bytes` to match *before* copying out, so writes the
-        // export made into the newly-grown pages aren't truncated. Also re-length any
-        // views (resize_buffer) so a JS `Uint8Array` over `Memory.buffer` can read
-        // the new region, and keep the Memory's page count in sync.
-        if let Some(bytes_h) = mem_bytes_h {
-            let grown = inst.memory().len();
-            let canon = self.realm.bytes_len(bytes_h).unwrap_or(0);
-            if grown > canon {
-                self.realm.resize_buffer(bytes_h, grown);
-                if let Some(id) = inst_id
-                    && let Some(mem_obj) = self.wasm_mem_objs.get(&id).copied()
-                {
-                    let pages = inst.memory_pages();
-                    self.realm.set_hidden_property(
-                        mem_obj,
-                        WASM_MEM_PAGES,
-                        NanBox::number(pages as f64),
-                    );
-                }
-            }
-        }
-        // S2: move the instance's post-call state out (no clone) so we can persist
-        // it and reuse its memory buffer for the copy-out below.
-        let state = inst.into_state();
-        // Copy the instance's post-call linear memory BACK into the canonical,
-        // JS-shared store, so a `Uint8Array`/`DataView` over `Memory.buffer`
-        // observes the writes the export made (A5, #11). JS and wasm never run
-        // concurrently within a call, so this snapshot is observably live. Only the
-        // instances that export memory have a canonical store to mirror into.
-        if let Some(bytes_h) = mem_bytes_h
-            && let Some(dst) = self.realm.bytes_at_mut(bytes_h)
-        {
-            let n = state.mem.len().min(dst.len());
-            dst[..n].copy_from_slice(&state.mem[..n]);
-        }
-        // Persist the post-call memory/globals so the next call sees them. (For a
-        // memory-exporting instance the canonical store is authoritative and is
-        // re-read into `set_memory` next call, but persisting here keeps globals,
-        // dropped segments, and the no-exported-memory case correct.)
-        if let Some(id) = inst_id {
-            self.wasm_states.insert(id, state);
-        }
-        // An `i64` result becomes a BigInt (other types map directly to a Number).
-        Ok(match results.first() {
-            Some(crate::wasm_rt::Val::I64(n)) => {
-                let big = crate::bignum::BigInt::from_i128(i128::from(*n));
-                NanBox::handle(self.realm.new_bigint(big).to_raw())
-            }
-            Some(v) => v.to_nanbox(),
-            None => NanBox::undefined(),
-        })
+        Ok(result)
     }
 
     /// A thrown `WebAssembly`-style `TypeError` for compile/instantiate failures.
@@ -452,10 +476,13 @@ impl Interp {
         Ok(NanBox::handle(module.to_raw()))
     }
 
-    /// Builds an instance object (`{ exports: {…} }`) from module `bytes_arr` (the
-    /// original `BufferSource`, kept for per-call re-decode) and an optional import
-    /// object. Each export is a callable wrapper bound to `N_WASM_CALL`. Shared by
+    /// Builds an instance object (`{ exports: {…} }`) from module `bytes_arr`
+    /// and an optional import object: resolves every import (functions,
+    /// globals, `WebAssembly.Memory` objects; tables get a fresh table),
+    /// instantiates the module once into its own store (applying segments and
+    /// running the start function), and wraps its exports. Shared by
     /// `WebAssembly.instantiate` and `new WebAssembly.Instance`.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn build_wasm_instance(
         &mut self,
         bytes_arr: NanBox,
@@ -464,155 +491,210 @@ impl Interp {
         let bytes = self
             .wasm_bytes(bytes_arr)
             .ok_or_else(|| self.wasm_compile_error("invalid module source"))?;
-        let module = crate::wasm_rt::Module::decode_with_limits(&bytes, &self.realm.limits.wasm)
+        let module = Module::decode_with_limits(&bytes, &self.realm.limits.wasm)
             .map_err(|_| self.wasm_compile_error("invalid module"))?;
-        // Validate function imports eagerly: a required import that is absent or not
-        // callable makes `new WebAssembly.Instance` fail with a LinkError (rather than the
-        // failure surfacing only when an export is first called).
-        let import_names: Vec<(String, String)> = module
-            .import_names()
-            .iter()
-            .map(|(m, f)| ((*m).into(), (*f).into()))
-            .collect();
-        for (m, f) in &import_names {
-            let func = imports_obj
-                .as_handle()
-                .map(Handle::from_raw)
-                .and_then(|h| self.realm.get_property(h, m))
-                .and_then(|ns| ns.as_handle())
-                .map(Handle::from_raw)
-                .and_then(|h| self.realm.get_property(h, f))
-                .unwrap_or(NanBox::undefined());
-            if !func
-                .as_handle()
-                .is_some_and(|raw| self.is_callable(Handle::from_raw(raw)))
-            {
-                let msg = self.new_str(&alloc::format!("import {m}.{f} is not a function"));
-                return Err(ExecError::Throw(
-                    self.make_error(N_WASM_LINK_ERROR, Some(msg)),
-                ));
-            }
-        }
-        let names: Vec<String> = module.export_names().iter().map(|s| (*s).into()).collect();
-        // A fresh instance id ties every export wrapper to one persistent state
-        // entry, so the instance's memory/globals survive across export calls.
+        let module = Rc::new(module);
+        let import_fns = self.wasm_import_fns(&module, imports_obj)?;
+
         let inst_id = self.wasm_next_id;
         self.wasm_next_id = self.wasm_next_id.wrapping_add(1);
-        let exports = self.realm.new_object();
-        // Map each exported function's index to its JS wrapper, so an exported
-        // table holding a `funcref` to an exported function surfaces that same
-        // callable via `table.get(i)`.
-        let mut fn_wrappers: Vec<(u32, NanBox)> = Vec::new();
-        for name in names {
-            let data = self.realm.new_object();
-            self.realm.set_property(data, WASM_BYTES, bytes_arr);
-            self.realm.set_property(data, WASM_IMPORTS, imports_obj);
-            let name_v = self.new_str(&name);
-            self.realm.set_property(data, WASM_EXPORT, name_v);
-            self.realm
-                .set_property(data, WASM_INSTANCE_ID, NanBox::number(f64::from(inst_id)));
-            let f = self.realm.new_bound_native(N_WASM_CALL, data);
-            let wrapper = NanBox::handle(f.to_raw());
-            if let Some(idx) = module.export(&name) {
-                fn_wrappers.push((idx, wrapper));
-            }
-            self.realm.set_property(exports, &name, wrapper);
-        }
-        // Exported globals become `WebAssembly.Global` objects holding the
-        // instance's value, read at instantiation. Supported for modules with no
-        // imports (so a fresh `Instance::new` reflects the real initial values).
-        let global_exports: Vec<(String, u32)> = module
-            .global_exports()
-            .iter()
-            .map(|(n, i)| ((*n).into(), *i))
-            .collect();
-        if !global_exports.is_empty()
-            && module.import_names().is_empty()
-            && module.global_import_names().is_empty()
-            && let Ok(inst) = crate::wasm_rt::Instance::new(&module)
-        {
-            for (gname, gidx) in &global_exports {
-                if let Some(val) = inst.global_value(*gidx) {
-                    let (value, ty) = self.wasm_global_export_value(val);
-                    let mutable = module.global_is_mutable(*gidx);
-                    let g = self.make_wasm_global(value, ty, mutable);
-                    self.realm.set_property(exports, gname, g);
+
+        // Resolve the imports into store entities.
+        let mut store: Store<Rc<Module>> = Store::new(*module.limits());
+        let mut externs = Vec::with_capacity(module.imports().len());
+        let mut func_i = 0u32;
+        let mut imported_mem: Option<Handle> = None;
+        let imports: Vec<crate::wasm_rt::Import> = module.imports().to_vec();
+        for imp in &imports {
+            let ext = match &imp.desc {
+                ImportDesc::Func(t) => {
+                    let ty = module.types().get(*t as usize).cloned().unwrap_or_default();
+                    let a = store.alloc_host_func(ty, func_i);
+                    func_i += 1;
+                    Extern::Func(a)
                 }
-            }
-        }
-        // Exported memory becomes a `WebAssembly.Memory` whose `ArrayBuffer`'s
-        // `Cell::Bytes` is the *canonical, shared* linear-memory store (A5, #11):
-        // initialized from the instance's post-instantiation memory (data segments
-        // + start), then copied in/out of the instance's `Store.mem` around each
-        // export call so JS and wasm observe each other's writes. A wasm module has
-        // at most one memory; if several names export it they all alias the same
-        // `Memory` object. (Modules with no imports, as for the global-export case.)
-        let memory_exports: Vec<String> = module
-            .memory_exports()
-            .iter()
-            .map(|(n, _)| (*n).into())
-            .collect();
-        if !memory_exports.is_empty()
-            && module.import_names().is_empty()
-            && module.global_import_names().is_empty()
-            && let Ok(inst) = crate::wasm_rt::Instance::new(&module)
-        {
-            let mem_bytes = inst.memory().to_vec();
-            let pages = mem_bytes.len() / WASM_PAGE;
-            let buf = self.make_array_buffer_from_bytes(&mem_bytes);
-            let mem = self.make_wasm_memory_object(buf, pages, None);
-            // Tag the Memory with its instance id so `grow` resizes the canonical
-            // store and the call boundary can find it; register it for sharing.
-            self.realm.set_hidden_property(
-                mem,
-                WASM_INSTANCE_ID,
-                NanBox::number(f64::from(inst_id)),
-            );
-            self.wasm_mem_objs.insert(inst_id, mem);
-            for mname in &memory_exports {
-                self.realm
-                    .set_property(exports, mname, NanBox::handle(mem.to_raw()));
-            }
-        }
-        // Exported tables become introspectable `WebAssembly.Table` objects: the
-        // element array is populated from the instance's initial table contents,
-        // mapping a `funcref` to an exported function to that export's JS wrapper
-        // (a null reference / an unexported funcref / an externref → `null`). This
-        // exposes `table.length` and `table.get(i)` to JS. (The JS-side Table is a
-        // snapshot: `table.set` from JS is not yet mirrored back into the wasm
-        // instance's `call_indirect`; two-way liveness is a follow-up, as with
-        // imported host tables.)
-        let table_exports: Vec<(String, u32)> = module
-            .table_exports()
-            .iter()
-            .map(|(n, i)| ((*n).into(), *i))
-            .collect();
-        if !table_exports.is_empty()
-            && module.import_names().is_empty()
-            && module.global_import_names().is_empty()
-            && let Ok(inst) = crate::wasm_rt::Instance::new(&module)
-        {
-            for (tname, tidx) in &table_exports {
-                let Some(size) = inst.table_size(*tidx) else {
-                    continue;
-                };
-                let mut js_elems: Vec<NanBox> = Vec::with_capacity(size);
-                for i in 0..size {
-                    let v = match inst.table_get(*tidx, i) {
-                        Some(crate::wasm_rt::Val::FuncRef(Some(f))) => fn_wrappers
-                            .iter()
-                            .find(|(idx, _)| *idx == f)
-                            .map_or(NanBox::null(), |(_, w)| *w),
-                        _ => NanBox::null(),
+                ImportDesc::Global(gt) => {
+                    let entry = self.wasm_import_value(imports_obj, &imp.module, &imp.name);
+                    // A `WebAssembly.Global` carries its value in a hidden slot;
+                    // otherwise the entry is itself the value.
+                    let raw = entry
+                        .as_handle()
+                        .map(Handle::from_raw)
+                        .and_then(|h| self.realm.get_property(h, WASM_GLOBAL_VALUE))
+                        .unwrap_or(entry);
+                    let v = self.js_to_wasm(raw, gt.ty).ok_or_else(|| {
+                        self.wasm_link_error(&alloc::format!(
+                            "imported global {}.{} not coercible",
+                            imp.module,
+                            imp.name
+                        ))
+                    })?;
+                    let g = GlobalType {
+                        ty: gt.ty,
+                        mutable: gt.mutable,
                     };
-                    js_elems.push(v);
+                    Extern::Global(
+                        store
+                            .alloc_global(g, v)
+                            .map_err(|e| self.wasm_link_error(e.0))?,
+                    )
                 }
-                let arr = self.realm.new_array(js_elems);
-                let table = self.make_wasm_table_object(arr, None);
-                self.realm
-                    .set_property(exports, tname, NanBox::handle(table.to_raw()));
-            }
+                ImportDesc::Memory(mt) => {
+                    let entry = self.wasm_import_value(imports_obj, &imp.module, &imp.name);
+                    let mo = entry
+                        .as_handle()
+                        .map(Handle::from_raw)
+                        .filter(|h| self.realm.get_property(*h, WASM_MEM_BUFFER).is_some())
+                        .ok_or_else(|| {
+                            self.wasm_link_error(&alloc::format!(
+                                "import {}.{} is not a WebAssembly.Memory",
+                                imp.module,
+                                imp.name
+                            ))
+                        })?;
+                    let max = self
+                        .realm
+                        .get_property(mo, WASM_MEM_MAX)
+                        .and_then(|v| v.as_number())
+                        .map(|m| m as u32);
+                    let _ = mt;
+                    imported_mem = Some(mo);
+                    Extern::Memory(store.alloc_memory_from(Vec::new(), max))
+                }
+                ImportDesc::Table(tt) => Extern::Table(
+                    store
+                        .alloc_table(tt, Val::default_of(tt.elem))
+                        .map_err(|e| self.wasm_link_error(e.0))?,
+                ),
+            };
+            externs.push(ext);
         }
+        let mem_import_addr = externs.iter().find_map(|e| match e {
+            Extern::Memory(a) => Some(*a),
+            _ => None,
+        });
+        // An imported memory is the JS-visible one: `wasm_run` lends its bytes
+        // to the store, so the import limits check, the data segments and the
+        // start function all see (and write) the real memory.
+        if let Some(mo) = imported_mem {
+            self.wasm_mem_objs.insert(inst_id, mo);
+        }
+        let mut wi = WasmInst {
+            store,
+            inst: 0,
+            mem_addr: mem_import_addr,
+        };
+        let r = self.wasm_run(&mut wi, inst_id, &module, &import_fns, |store, host| {
+            store
+                .instantiate_with_memories(module.clone(), &externs, host)
+                .map_err(|e| e.error().clone())
+        });
+        let inst = match r {
+            Ok(Ok(i)) => i,
+            Ok(Err(e)) => {
+                self.wasm_mem_objs.remove(&inst_id);
+                return Err(if e.0.contains("import") {
+                    self.wasm_link_error(e.0)
+                } else {
+                    self.wasm_runtime_error(e.0)
+                });
+            }
+            Err(js) => {
+                self.wasm_mem_objs.remove(&inst_id);
+                return Err(js);
+            }
+        };
+        wi.inst = inst;
+        wi.mem_addr = wi.store.instance_memory(inst, 0);
+
+        let exports = self.realm.new_object();
+        let mut fn_wrappers: Vec<(u32, NanBox)> = Vec::new();
+        let export_list: Vec<crate::wasm_rt::Export> = module.exports().to_vec();
+        for ex in &export_list {
+            let Some(ext) = wi.store.export(inst, &ex.name) else {
+                continue;
+            };
+            let value = match ext {
+                Extern::Func(addr) => {
+                    let data = self.realm.new_object();
+                    self.realm.set_property(data, WASM_BYTES, bytes_arr);
+                    self.realm.set_property(data, WASM_IMPORTS, imports_obj);
+                    let name_v = self.new_str(&ex.name);
+                    self.realm.set_property(data, WASM_EXPORT, name_v);
+                    self.realm.set_property(
+                        data,
+                        WASM_INSTANCE_ID,
+                        NanBox::number(f64::from(inst_id)),
+                    );
+                    let f = self.realm.new_bound_native(N_WASM_CALL, data);
+                    let w = NanBox::handle(f.to_raw());
+                    fn_wrappers.push((addr, w));
+                    w
+                }
+                Extern::Global(a) => {
+                    let Some((gt, val)) = wi.store.global(a) else {
+                        continue;
+                    };
+                    let (value, ty) = self.wasm_global_export_value(val);
+                    self.make_wasm_global(value, ty, gt.mutable)
+                }
+                Extern::Memory(a) => {
+                    // A re-exported imported memory is the same Memory object.
+                    let mo = match self.wasm_mem_objs.get(&inst_id).copied() {
+                        Some(mo) => mo,
+                        None => {
+                            let max = wi.store.memory_max(a).map(|m| m as usize);
+                            let bytes = wi
+                                .store
+                                .memory_mut(a)
+                                .map(core::mem::take)
+                                .unwrap_or_default();
+                            let pages = bytes.len() / WASM_PAGE;
+                            let buf = self.wasm_array_buffer_owning(bytes);
+                            let mo = self.make_wasm_memory_object(buf, pages, max);
+                            self.realm.set_hidden_property(
+                                mo,
+                                WASM_INSTANCE_ID,
+                                NanBox::number(f64::from(inst_id)),
+                            );
+                            self.wasm_mem_objs.insert(inst_id, mo);
+                            mo
+                        }
+                    };
+                    NanBox::handle(mo.to_raw())
+                }
+                Extern::Table(_) => continue, // filled below, once all wrappers exist
+            };
+            self.realm.set_property(exports, &ex.name, value);
+        }
+        // Exported tables: a snapshot `WebAssembly.Table` whose `funcref` slots
+        // holding an exported function surface that export's wrapper (other
+        // references surface as `null`).
+        for ex in &export_list {
+            let Some(Extern::Table(a)) = wi.store.export(inst, &ex.name) else {
+                continue;
+            };
+            let Some((_, size, max)) = wi.store.table_info(a) else {
+                continue;
+            };
+            let mut js_elems: Vec<NanBox> = Vec::with_capacity(size as usize);
+            for i in 0..size {
+                let v = match wi.store.table_get(a, i) {
+                    Some(Val::FuncRef(Some(f))) => fn_wrappers
+                        .iter()
+                        .find(|(addr, _)| *addr == f)
+                        .map_or(NanBox::null(), |(_, w)| *w),
+                    _ => NanBox::null(),
+                };
+                js_elems.push(v);
+            }
+            let arr = self.realm.new_array(js_elems);
+            let table = self.make_wasm_table_object(arr, max.map(|m| m as usize));
+            self.realm
+                .set_property(exports, &ex.name, NanBox::handle(table.to_raw()));
+        }
+        self.wasm_insts.insert(inst_id, wi);
+
         let instance = self.realm.new_object();
         self.realm
             .set_property(instance, "exports", NanBox::handle(exports.to_raw()));

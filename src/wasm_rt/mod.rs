@@ -28,7 +28,7 @@ mod num;
 mod validate;
 
 pub use compat::{HostFunc, Instance, InstanceState};
-pub use exec::{Extern, InstantiateError, Store};
+pub use exec::{Extern, HostMemories, InstantiateError, MemHost, Store};
 
 /// A decode, validation, link or execution error (a static description).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -522,6 +522,12 @@ impl Module {
         self.funcs
             .get(index as usize)
             .and_then(|t| self.types.get(*t as usize))
+    }
+
+    /// The type section: every function type, by type index.
+    #[must_use]
+    pub fn types(&self) -> &[FuncType] {
+        &self.types
     }
 
     /// Every import, in declaration order.
