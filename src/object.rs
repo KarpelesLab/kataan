@@ -2725,6 +2725,16 @@ impl Object {
         if sorted.windows(2).any(|w| w[0].0 == w[1].0) {
             return false;
         }
+        // The attribute index from the same sorted keys (every key hidden,
+        // at its entry's position in the `hidden` list): no second sort.
+        let index: BTreeMap<Box<str>, AttrEntry> = sorted
+            .iter()
+            .map(|(k, slot)| {
+                let mut e = AttrEntry::default();
+                e.marks[Mark::Hidden as usize] = slot.pos as u32 + 1;
+                (Box::from(&**k), e)
+            })
+            .collect();
         let map: BTreeMap<DictKey, DictSlot> = sorted.into_iter().collect();
         self.len = 0;
         self.inline = [NanBox::undefined(); INLINE_SLOTS];
@@ -2734,7 +2744,7 @@ impl Object {
             order: order.into_iter().map(Some).collect(),
             map,
         }));
-        x.build_index();
+        x.index = Some(Box::new(AttrIndex { map: index }));
         self.layout_changed();
         self.shape = Shape::root();
         self.mode = Mode::Dict;
