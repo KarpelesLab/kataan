@@ -1848,7 +1848,7 @@ matched byte for byte. **Left**: `showProxy` prints `Proxy [ target,
 handler ]` but not the hidden internals Node lists for `showHidden` on
 prototypes (`protoProps`); WeakMap / WeakSet entries are never listed (Node
 shows them with `showHidden`); `getStringWidth` approximates East Asian
-widths with ranges (no ICU table); objects print about 3x slower than in
+widths with ranges (no ICU table); `Headers` print lower-cased and sorted (undici keeps the first spelling and insertion order); objects print about 3x slower than in
 Node (about 9 µs for a three-key object), since the formatter is JS on the
 interpreter.
 
