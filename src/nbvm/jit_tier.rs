@@ -5599,6 +5599,32 @@ fn construct_body_of(
     Some((cur, passed))
 }
 
+/// The callee key (`function id | capture count << 32`) a construct of the
+/// VM function `fh` notes as its site's feedback: the function whose body
+/// runs ([`construct_body_of`], past forwarding default constructors), the
+/// callee an inlined construct of it splices in — its guard identifies it by
+/// the site's `ConstructFast` record (`ident`), which names that body too.
+/// `None` for anything else (no VM function).
+pub(super) fn construct_hint_key(ctx: &Ctx, funcs: &[FnProto], fh: Handle) -> Option<u64> {
+    let (fid, caps) = ctx.realm.vm_function(fh)?;
+    let own = u64::from(fid) | ((caps.len() as u64) << 32);
+    // (Only a derived class constructor taking a rest array can forward.)
+    if !funcs
+        .get(fid as usize)
+        .is_some_and(|p| p.derived && p.rest_from == Some(0))
+    {
+        return Some(own);
+    }
+    let Some((body, passed)) = construct_body_of(ctx, funcs, fh) else {
+        return Some(own);
+    };
+    if passed.is_empty() {
+        return Some(own);
+    }
+    let (bid, bcaps) = ctx.realm.vm_function(body)?;
+    Some(u64::from(bid) | ((bcaps.len() as u64) << 32))
+}
+
 /// Points `site` at the constructor `ctor` if the native call sequence may
 /// run its `[[Construct]]` ([`construct_target`]) — for a forwarding
 /// constructor, the one whose body it runs ([`construct_body_of`]).
@@ -6066,13 +6092,11 @@ fn fill_construct_fast(
         pbits: proto.map_or(0, |p| NanBox::handle(p.to_raw()).to_bits()),
         target,
         caps,
-        // (The constructor's own function: no forwarding constructor
-        // between it and the body the way enters.)
-        ident: if passed.is_empty() {
-            u64::from(fid) | ((n_caps as u64) << 32)
-        } else {
-            crate::jit::CallSite::EMPTY
-        },
+        // (The function whose body the way enters — the constructor's own,
+        // or past forwarding constructors the one they forward to, whose
+        // `[[Construct]]` with these arguments and `new.target` theirs is:
+        // an inlined copy of that body serves either.)
+        ident: u64::from(fid) | ((n_caps as u64) << 32),
     };
 }
 

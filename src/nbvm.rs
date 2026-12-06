@@ -2618,6 +2618,35 @@ fn vm_define_data(
     }
 }
 
+/// Whether a class field's static key `k` may be defined by `Op::InitProp`
+/// (named by its text): not an array index or anything that could be one
+/// (no leading digit or `-`), not `__proto__`, no internal or WTF-16 key.
+fn plain_field_key(k: &str) -> bool {
+    k.as_bytes()
+        .first()
+        .is_some_and(|c| !c.is_ascii_digit() && *c != b'-' && *c != 0)
+        && k != "__proto__"
+        && !crate::realm::is_wtf_key(k)
+        && crate::realm::key_text(k) == k
+}
+
+/// The callee feedback a `new` of the VM function `fh` notes: with the JIT,
+/// the function whose body runs (`jit_tier::construct_hint_key`); else its
+/// own key.
+fn construct_hint_key(ctx: &Ctx, funcs: &[FnProto], fh: Handle) -> Option<u64> {
+    #[cfg(all(feature = "jit", jit_native))]
+    {
+        jit_tier::construct_hint_key(ctx, funcs, fh)
+    }
+    #[cfg(not(all(feature = "jit", jit_native)))]
+    {
+        let _ = funcs;
+        ctx.realm
+            .vm_function(fh)
+            .map(|(f, cs)| u64::from(f) | ((cs.len() as u64) << 32))
+    }
+}
+
 /// `Op::InitProp`: defines the own data property `key` of a fresh literal
 /// object `o` (through the site's inline cache when it is a plain append),
 /// else the host's `[[DefineOwnProperty]]`.
@@ -11681,11 +11710,11 @@ fn run_frame_at_ic(
             Op::Construct { dst, ctor, args } => {
                 let c = regs[*ctor as usize];
                 let argv = ArgBuf::from_regs(regs, args);
-                // The callee feedback the machine-code tier inlines from.
+                // The callee feedback the machine-code tier inlines from
+                // (past forwarding default constructors, the body that runs).
                 if let Some(key) = c
                     .as_handle()
-                    .and_then(|h| ctx.realm.vm_function(Handle::from_raw(h)))
-                    .map(|(f, cs)| u64::from(f) | ((cs.len() as u64) << 32))
+                    .and_then(|h| construct_hint_key(ctx, funcs, Handle::from_raw(h)))
                 {
                     site_cache!(site).note_callee(key);
                 }
@@ -20046,6 +20075,8 @@ impl Compiler {
             };
             let this = self.this_reg;
             let key = match &fd.key {
+                // (Not needed by the `Op::InitProp` below.)
+                FieldKey::Static(k) if plain_field_key(k) => Reg::MAX,
                 FieldKey::Static(k) => self.key_constant(k),
                 FieldKey::Hidden(n) => read(self, n)?,
                 FieldKey::Private(n) => {
@@ -20127,6 +20158,20 @@ impl Compiler {
                 (_, None) => self.constant(NanBox::undefined())?,
             };
             let this = self.this_reg;
+            // A static named key (no array index, not `__proto__`, plain
+            // text): the define with the key baked in, through the site's
+            // transition cache (`Op::InitProp`, whose general path is this
+            // `DefineData`'s), which compiled code adds inline.
+            if let FieldKey::Static(k) = &fd.key
+                && plain_field_key(k)
+            {
+                self.ops.push(Op::InitProp {
+                    obj: this,
+                    key: k.clone(),
+                    src: v,
+                });
+                continue;
+            }
             self.ops.push(Op::DefineData {
                 obj: this,
                 key,

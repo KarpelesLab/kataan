@@ -3028,9 +3028,13 @@ impl Object {
     }
 
     /// `CreateDataProperty(key, value)` through a transition cache, for a
-    /// site that always adds the same `key` (an object literal). Returns
-    /// `false`, having changed nothing, unless the define is a plain store
-    /// (see [`is_plain_data_slot_or_absent`](Self::is_plain_data_slot_or_absent)).
+    /// site that always adds the same `key` (an object literal, a class
+    /// field). Returns `false`, having changed nothing, unless the define is
+    /// a plain store (see
+    /// [`is_plain_data_slot_or_absent`](Self::is_plain_data_slot_or_absent))
+    /// on an object no host hook watches (not exotic, not a global object,
+    /// no write the host must see: a class field's `this` may be any object
+    /// a base constructor returned).
     /// A cache hit adds the property by adopting the cached child shape; a
     /// miss goes through [`set`](Self::set) (dictionary conversion included)
     /// and re-arms the cache when the add was a single transition.
@@ -3041,7 +3045,9 @@ impl Object {
         cache: &mut crate::ic::PropertyCache,
         dict_threshold: usize,
     ) -> bool {
-        if !self.is_plain_data_slot_or_absent(key) {
+        if self.flags & (JIT_FLAG_EXOTIC | JIT_FLAG_NO_INLINE_SET | JIT_FLAG_GLOBAL) != 0
+            || !self.is_plain_data_slot_or_absent(key)
+        {
             return false;
         }
         if !self.is_dict()

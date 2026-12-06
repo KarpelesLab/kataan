@@ -184,6 +184,70 @@ fn derived_class_construction() {
 const WANT_DERIVED: &str = "tag setter|7142671|ReferenceError|base|4900|true|id,tag,w,h\n";
 
 #[test]
+fn forwarding_constructors_and_fields() {
+    // Default derived constructors inlined at their `new` site as the body
+    // they forward to; class fields with static keys defined through a
+    // transition cache, on whatever object the base constructor returned.
+    let source = r#"
+        const log = [];
+        class Base { constructor(a, b, c) { this.a = a; this.n = arguments.length; this.nt = new.target.name; this.b = b === undefined ? -1 : b; } sum() { return this.a + this.b + this.n; } }
+        class F1 extends Base {}
+        class F2 extends F1 {}
+        class Mid extends Base { constructor(a, b) { super(a, b, 9); this.m = 1; } }
+        class F3 extends Mid {}
+        class WithField extends Base { f = 7; g = this.a * 2; }
+        class Ret { constructor(x) { if (x === 3) return { a: 100, b: 1, n: 0, nt: 'r', sum() { return 5; } }; this.a = x; this.b = 0; this.n = 1; this.nt = 'R'; } sum() { return this.a; } }
+        class FR extends Ret { q = 1; }
+        let s = 0;
+        for (let i = 0; i < 3000; i++) {
+          const k = i % 6;
+          let o;
+          if (k === 0) o = new F1(i, 2);
+          else if (k === 1) o = new F2(i);
+          else if (k === 2) o = new F3(i, i & 3, 5, 6);
+          else if (k === 3) o = new WithField(i, 1, 2, 3);
+          else if (k === 4) o = new FR(i % 5);
+          else o = new F1(...[i, 1, 2]);
+          s = (s + o.sum() + (o.f | 0) + (o.g | 0) + (o.q | 0) + o.nt.length) | 0;
+          if (i === 1500) Object.setPrototypeOf(F1, class Alt { constructor(a) { this.a = -a; this.b = 0; this.n = 0; this.nt = 'alt'; } sum() { return this.a; } });
+          if (i === 2000) Object.setPrototypeOf(F1, Base);
+          if (i === 2500) { const it = Array.prototype[Symbol.iterator]; Array.prototype[Symbol.iterator] = function* () { log.push('iter'); yield* []; }; o = new F2(1, 2, 3); log.push(o.n, o.a); Array.prototype[Symbol.iterator] = it; }
+        }
+        log.push(s);
+        // A super constructor that throws, a non-extensible `this`, fields on a returned object.
+        class Thr { constructor(x) { if (x === 5) throw new TypeError('no ' + x); this.x = x; } }
+        class FT extends Thr {}
+        let c = 0;
+        for (let i = 0; i < 50; i++) { try { c += new FT(i).x; } catch (e) { log.push(e.message); } }
+        class Frz { constructor(x) { return x ? Object.preventExtensions({ x }) : { x }; } }
+        class FF extends Frz { y = 1; }
+        for (let i = 0; i < 40; i++) { try { c += new FF(i % 20 === 19).y; } catch (e) { log.push(e.constructor.name); } }
+        const g = globalThis;
+        class G { constructor() { return g; } }
+        class FG extends G { zzField = 3; }
+        new FG();
+        log.push(c, g.zzField, Object.getOwnPropertyDescriptor(g, 'zzField').enumerable);
+        class Acc { constructor() { return Object.defineProperty({}, 'p', { get() { return 1; }, configurable: true }); } }
+        class FA extends Acc { p = 2; }
+        for (let i = 0; i < 30; i++) c += new FA().p;
+        class NC { constructor() { return Object.defineProperty({}, 'p', { value: 1, configurable: false }); } }
+        class FN extends NC { p = 2; }
+        try { new FN(); } catch (e) { log.push(e.constructor.name); }
+        class Fz { constructor() { return Object.freeze({ k: 1 }); } }
+        class FZ extends Fz { k = 3; }
+        try { new FZ(); } catch (e) { log.push(e.constructor.name); }
+        class Ar extends Array { len = this.length; }
+        const ar = new Ar(3);
+        log.push(c, ar.len, ar.length, Object.keys(ar).join());
+        console.log(log.join('|'));
+    "#;
+    same_everywhere(
+        source,
+        "3|1|4394788|no 5|TypeError|TypeError|1258|3|true|TypeError|TypeError|1318|3|3|len\n",
+    );
+}
+
+#[test]
 fn switch_dispatch() {
     let source = r#"
         const log = [];
