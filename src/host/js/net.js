@@ -209,7 +209,7 @@ Socket.prototype.connect = function connect() {
   if (this.destroyed) {
     this._readableState.destroyed = this._writableState.destroyed = false;
   }
-  if (opts.path !== undefined) {
+  if (opts.path !== undefined && opts.path !== null) {
     throw codeError(Error, "kataan: IPC (Unix-domain / named-pipe) sockets are not supported", "ERR_NOT_SUPPORTED");
   }
   var port = validatePort(opts.port);
@@ -366,7 +366,7 @@ Server.prototype.listen = function listen() {
   if (this.listening) {
     throw codeError(Error, "Listen method has been called more than once without closing.", "ERR_SERVER_ALREADY_LISTEN");
   }
-  if (opts.path !== undefined) {
+  if (opts.path !== undefined && opts.path !== null) {
     throw codeError(Error, "kataan: IPC (Unix-domain / named-pipe) servers are not supported", "ERR_NOT_SUPPORTED");
   }
   var port = validatePort(opts.port, "options.port");
