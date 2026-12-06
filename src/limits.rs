@@ -139,6 +139,12 @@ pub struct WasmLimits {
     /// apply: a constant expression may read any earlier immutable global,
     /// not only imported ones. On by default; off for the 2.0 spec suite.
     pub gc: bool,
+    /// Whether memory64 (WebAssembly 3.0) is enabled: memories and tables
+    /// with `i64` addresses (limits flag bit 2), and memory offsets read as
+    /// 64-bit LEB128s (then validated against the memory's address type).
+    /// On by default; off for the 2.0 spec suite, whose binary tests reject
+    /// an offset past `u32` as malformed.
+    pub memory64: bool,
 }
 
 impl Default for WasmLimits {
@@ -151,6 +157,7 @@ impl Default for WasmLimits {
             max_locals: DEFAULT_WASM_MAX_LOCALS,
             multi_memory: true,
             gc: true,
+            memory64: true,
         }
     }
 }
@@ -233,6 +240,7 @@ impl Default for Limits {
                 max_locals: DEFAULT_WASM_MAX_LOCALS,
                 multi_memory: true,
                 gc: true,
+                memory64: true,
             },
             test262_host_hooks: false,
         }

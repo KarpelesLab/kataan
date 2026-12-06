@@ -31,8 +31,8 @@ use alloc::vec::Vec;
 use sexpr::Sx;
 
 pub use wat::{
-    F_BULK, F_EXCEPTIONS, F_FUNC_REFS, F_GC, F_MULTI_MEMORY, F_MULTI_VALUE, F_REF_TYPES, F_SAT,
-    F_SIGN_EXT, F_SIMD, F_THREADS,
+    F_BULK, F_EXCEPTIONS, F_FUNC_REFS, F_GC, F_MEMORY64, F_MULTI_MEMORY, F_MULTI_VALUE,
+    F_REF_TYPES, F_SAT, F_SIGN_EXT, F_SIMD, F_THREADS,
 };
 
 /// A spec-test command over a single instantiated module.
@@ -373,6 +373,8 @@ struct Runner {
     store: Store<Rc<Module>>,
     registry: BTreeMap<String, Vec<(String, Extern)>>,
     named: BTreeMap<String, u32>,
+    /// Module definitions (`(module definition $id …)`), by name.
+    definitions: BTreeMap<String, Compiled>,
     current: Option<u32>,
     features: BTreeMap<u32, u32>,
     limits: crate::limits::WasmLimits,
@@ -401,6 +403,7 @@ impl Runner {
             store: Store::new(limits),
             registry: BTreeMap::new(),
             named: BTreeMap::new(),
+            definitions: BTreeMap::new(),
             current: None,
             features: BTreeMap::new(),
             limits,
@@ -582,24 +585,28 @@ impl Runner {
                 .map_err(e)?;
             ex.push((String::from(name), Extern::Global(a)));
         }
-        let t = self
-            .store
-            .alloc_table(
-                &TableType {
-                    elem: ValType::FUNCREF,
-                    min: 10,
-                    max: Some(20),
-                },
-                Val::FuncRef(None),
-            )
-            .map_err(e)?;
-        ex.push((String::from("table"), Extern::Table(t)));
+        for (name, addr64) in [("table", false), ("table64", true)] {
+            let t = self
+                .store
+                .alloc_table(
+                    &TableType {
+                        elem: ValType::FUNCREF,
+                        min: 10,
+                        max: Some(20),
+                        addr64,
+                    },
+                    Val::FuncRef(None),
+                )
+                .map_err(e)?;
+            ex.push((String::from(name), Extern::Table(t)));
+        }
         let m = self
             .store
             .alloc_memory(MemType {
                 min: 1,
                 max: Some(2),
                 shared: false,
+                addr64: false,
             })
             .map_err(e)?;
         ex.push((String::from("memory"), Extern::Memory(m)));
@@ -780,6 +787,45 @@ impl Runner {
         };
         let res: R<()> = (|| {
             match kind {
+                // `(module definition $id? …)`: compiled and validated,
+                // not instantiated; `(module instance $i? $def)`
+                // instantiates a definition.
+                "module" if l.get(1).and_then(Sx::atom) == Some("definition") => {
+                    let mut l2 = alloc::vec![l[0].clone()];
+                    l2.extend_from_slice(&l[2..]);
+                    let c = self.compile(&l2).map_err(|e| String::from(e.msg()))?;
+                    out.features = c.features;
+                    Module::decode_with_limits(&c.bytes, &self.limits)
+                        .map_err(|e| String::from(e.0))?;
+                    if let Some(id) = &c.id {
+                        self.definitions.insert(id.clone(), c);
+                    }
+                    Ok(())
+                }
+                "module" if l.get(1).and_then(Sx::atom) == Some("instance") => {
+                    let names: Vec<&str> = l[2..].iter().filter_map(Sx::atom).collect();
+                    let (id, def) = match names.as_slice() {
+                        [d] => (None, *d),
+                        [i, d] => (Some(*i), *d),
+                        _ => return Err(String::from("bad module instance")),
+                    };
+                    let c = self
+                        .definitions
+                        .get(def)
+                        .ok_or("unknown module definition")?;
+                    let c = Compiled {
+                        id: id.map(String::from),
+                        bytes: c.bytes.clone(),
+                        features: c.features,
+                    };
+                    out.features = c.features;
+                    let inst = self.instantiate(&c).map_err(|e| String::from(e.msg()))?;
+                    if let Some(id) = &c.id {
+                        self.named.insert(id.clone(), inst);
+                    }
+                    self.current = Some(inst);
+                    Ok(())
+                }
                 "module" => {
                     let c = self.compile(l).map_err(|e| String::from(e.msg()))?;
                     out.features = c.features;

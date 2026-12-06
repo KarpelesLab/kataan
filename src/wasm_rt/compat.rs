@@ -200,7 +200,7 @@ impl<'m> Instance<'m> {
                 }
                 ImportDesc::Memory(mt) => match given {
                     Some(ImportVal::Memory(bytes)) => {
-                        Extern::Memory(self.store.alloc_memory_from(bytes, mt.max))
+                        Extern::Memory(self.store.alloc_memory_from(bytes, mt.max, mt.addr64))
                     }
                     _ => Extern::Memory(self.store.alloc_memory(*mt)?),
                 },
@@ -326,14 +326,14 @@ impl<'m> Instance<'m> {
     #[must_use]
     pub fn table_size(&self, index: u32) -> Option<usize> {
         let a = self.store.instance_table(0, index)?;
-        self.store.table_info(a).map(|(_, n, _)| n as usize)
+        self.store.table_info(a).map(|t| t.min as usize)
     }
 
     /// The element at `slot` in table `index`.
     #[must_use]
     pub fn table_get(&self, index: u32, slot: usize) -> Option<Val> {
         let a = self.store.instance_table(0, index)?;
-        self.store.table_get(a, u32::try_from(slot).ok()?)
+        self.store.table_get(a, slot as u64)
     }
 
     /// Sets `slot` of table `index` to `v`.
@@ -345,8 +345,7 @@ impl<'m> Instance<'m> {
             .store
             .instance_table(0, index)
             .ok_or(WasmRtError("bad table index"))?;
-        let slot = u32::try_from(slot).map_err(|_| WasmRtError("out of bounds table access"))?;
-        self.store.table_set(a, slot, v)
+        self.store.table_set(a, slot as u64, v)
     }
 
     /// Grows table `index` by `delta` elements set to `init`, returning the
@@ -356,11 +355,8 @@ impl<'m> Instance<'m> {
         let Some(a) = self.store.instance_table(0, index) else {
             return -1;
         };
-        let Ok(delta) = u32::try_from(delta) else {
-            return -1;
-        };
         self.store
-            .grow_table(a, delta, init)
+            .grow_table(a, delta as u64, init)
             .map_or(-1, |o| o as i32)
     }
 

@@ -54,6 +54,14 @@ copied from each proposal's repository (same layout, same license):
   from the spec repository's `main` branch at the same commit, where both
   proposals are merged (WebAssembly 3.0). The gate runs them with the 3.0
   relaxations of 2.0 rules on (`WasmLimits::gc`, `multi_memory`).
+- `proposals/memory64/` — the memory64 proposal's tests (every
+  `test/core/memory64/*.wast`: 64-bit memories and tables, `address64`,
+  `align64`, `load64`, `memory_grow64`, `table_copy_mixed`, …) from the spec
+  repository's `main` branch at the same commit
+  (`4be0857b2e017869ed4c1e7e834a08bdada5caf8`), where the proposal is merged
+  (WebAssembly 3.0). The gate runs them with the 3.0 rules on, memory64
+  included (`WasmLimits::memory64`: limits flag bit 2, 64-bit memory
+  offsets).
 
 The files are unmodified. They are licensed under the Apache License 2.0 (the
 license of the spec and proposal repositories' `test/` trees); see `LICENSE` in this

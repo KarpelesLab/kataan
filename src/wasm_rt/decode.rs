@@ -64,7 +64,7 @@ impl<'a> Reader<'a> {
     }
 
     /// An unsigned LEB128 of at most `bits` significant bits.
-    fn uleb(&mut self, bits: u32) -> Result<u64, WasmRtError> {
+    pub(crate) fn uleb(&mut self, bits: u32) -> Result<u64, WasmRtError> {
         let mut result: u64 = 0;
         let mut shift = 0u32;
         loop {
@@ -411,30 +411,51 @@ fn type_section(s: &mut Reader, m: &mut Module) -> Result<(), WasmRtError> {
     Ok(())
 }
 
-/// Reads limits; `shareable` admits the threads proposal's shared flag
-/// (bit 1: `0x02` shared without a maximum — rejected by validation —
-/// and `0x03` shared with one). Returns `(min, max, shared)`.
-fn limits(s: &mut Reader, shareable: bool) -> Result<(u32, Option<u32>, bool), WasmRtError> {
+/// Limits as decoded: minimum, optional maximum, shared, 64-bit addresses.
+type Limits = (u64, Option<u64>, bool, bool);
+
+/// Reads limits. The flags byte: bit 0 a maximum follows, bit 1 shared
+/// (threads; only when `shareable` — `0x02`, shared without a maximum, is
+/// rejected by validation), bit 2 `i64` addresses (memory64, whose sizes
+/// are 64-bit LEB128s).
+fn limits(s: &mut Reader, shareable: bool, memory64: bool) -> Result<Limits, WasmRtError> {
     let flag = s.byte()?;
-    let shared = match flag {
-        0x00 | 0x01 => false,
-        0x02 | 0x03 if shareable => true,
-        _ => return err("integer too large"),
+    let known = if memory64 { 0x07 } else { 0x03 };
+    if flag & !known != 0 || (!shareable && flag & 0x02 != 0) {
+        return err("integer too large");
+    }
+    let (shared, addr64) = (flag & 0x02 != 0, flag & 0x04 != 0);
+    let mut size = || {
+        if addr64 {
+            s.uleb(64)
+        } else {
+            s.u32().map(u64::from)
+        }
     };
-    let min = s.u32()?;
-    let max = if flag & 1 == 1 { Some(s.u32()?) } else { None };
-    Ok((min, max, shared))
+    let min = size()?;
+    let max = if flag & 1 == 1 { Some(size()?) } else { None };
+    Ok((min, max, shared, addr64))
 }
 
-fn table_type(s: &mut Reader, kinds: Kinds) -> Result<TableType, WasmRtError> {
+fn table_type(s: &mut Reader, kinds: Kinds, memory64: bool) -> Result<TableType, WasmRtError> {
     let elem = ref_type(s, kinds)?;
-    let (min, max, _) = limits(s, false)?;
-    Ok(TableType { elem, min, max })
+    let (min, max, _, addr64) = limits(s, false, memory64)?;
+    Ok(TableType {
+        elem,
+        min,
+        max,
+        addr64,
+    })
 }
 
-fn mem_type(s: &mut Reader) -> Result<MemType, WasmRtError> {
-    let (min, max, shared) = limits(s, true)?;
-    Ok(MemType { min, max, shared })
+fn mem_type(s: &mut Reader, memory64: bool) -> Result<MemType, WasmRtError> {
+    let (min, max, shared, addr64) = limits(s, true, memory64)?;
+    Ok(MemType {
+        min,
+        max,
+        shared,
+        addr64,
+    })
 }
 
 fn global_type(s: &mut Reader, kinds: Kinds) -> Result<GlobalType, WasmRtError> {
@@ -568,13 +589,13 @@ pub(crate) fn decode<'a>(
                             ImportDesc::Func(t)
                         }
                         1 => {
-                            let t = table_type(&mut s, &module_kinds(&m))?;
+                            let t = table_type(&mut s, &module_kinds(&m), limits.memory64)?;
                             m.tables.push(t.clone());
                             m.n_table_imports += 1;
                             ImportDesc::Table(t)
                         }
                         2 => {
-                            let t = mem_type(&mut s)?;
+                            let t = mem_type(&mut s, limits.memory64)?;
                             m.mems.push(t);
                             m.n_mem_imports += 1;
                             ImportDesc::Memory(t)
@@ -612,7 +633,7 @@ pub(crate) fn decode<'a>(
                         if s.byte()? != 0 {
                             return err("malformed table");
                         }
-                        let t = table_type(&mut s, &module_kinds(&m))?;
+                        let t = table_type(&mut s, &module_kinds(&m), limits.memory64)?;
                         Some((t, const_expr(&mut s, &module_kinds(&m))?))
                     } else {
                         None
@@ -623,7 +644,7 @@ pub(crate) fn decode<'a>(
                             m.table_inits.push(Some(e));
                         }
                         None => {
-                            let t = table_type(&mut s, &module_kinds(&m))?;
+                            let t = table_type(&mut s, &module_kinds(&m), limits.memory64)?;
                             m.tables.push(t);
                             m.table_inits.push(None);
                         }
@@ -633,7 +654,7 @@ pub(crate) fn decode<'a>(
             5 => {
                 let n = s.count()?;
                 for _ in 0..n {
-                    let t = mem_type(&mut s)?;
+                    let t = mem_type(&mut s, limits.memory64)?;
                     m.mems.push(t);
                 }
             }

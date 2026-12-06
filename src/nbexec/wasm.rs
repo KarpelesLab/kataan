@@ -1630,7 +1630,8 @@ impl Interp {
             .realm
             .get_property(mo, WASM_MEM_MAX)
             .and_then(|v| v.as_number())
-            .unwrap_or(65536.0);
+            .unwrap_or(65536.0)
+            .min(65536.0);
         max * WASM_PAGE as f64
     }
 
@@ -1710,7 +1711,7 @@ impl Interp {
             .array_buffer_bytes(buf)
             .and_then(|bh| self.realm.bytes_len(bh))
             .unwrap_or(0);
-        if new_len % WASM_PAGE != 0 {
+        if !new_len.is_multiple_of(WASM_PAGE) {
             return Some(Err(self.wasm_range_error(
                 "a WebAssembly.Memory's buffer can only change by whole pages",
             )));
@@ -1720,11 +1721,7 @@ impl Interp {
                 self.wasm_range_error("a WebAssembly.Memory's buffer cannot shrink")
             ));
         }
-        let Ok(delta) = u32::try_from((new_len - cur) / WASM_PAGE) else {
-            return Some(Err(
-                self.wasm_range_error("WebAssembly.Memory.grow: exceeds the maximum")
-            ));
-        };
+        let delta = ((new_len - cur) / WASM_PAGE) as u64;
         Some(self.wasm_mem_grow_by(mo, delta).map(|_| ()))
     }
 
@@ -1782,30 +1779,32 @@ impl Interp {
         mem
     }
 
-    /// `new WebAssembly.Memory({ initial, maximum? })`: a fresh store memory
-    /// whose bytes its `ArrayBuffer` owns while wasm is idle. The descriptor's
-    /// members are WebIDL `[EnforceRange] unsigned long`s (`TypeError`), and
-    /// sizes beyond 65,536 pages, the configured cap or `maximum` are a
+    /// `new WebAssembly.Memory({ address?, initial, maximum?, shared? })`: a
+    /// fresh store memory whose bytes its `ArrayBuffer` owns while wasm is
+    /// idle. The sizes are address values — WebIDL `[EnforceRange] unsigned
+    /// long`s, or `BigInt`s for `address: "i64"` (memory64) — a `TypeError`
+    /// out of range; sizes beyond the memory type's bound (65,536 pages,
+    /// 2^48 for memory64), the configured cap or `maximum` are a
     /// `RangeError`.
     fn wasm_construct_memory(&mut self, desc: NanBox) -> Result<NanBox, ExecError> {
         const WHAT: &str = "WebAssembly.Memory";
         let dh = self.wasm_descriptor(desc, WHAT)?;
         // Dictionary members in lexicographic order.
-        self.wasm_address_member(dh, WHAT)?;
-        let initial = self.wasm_u32_member(dh, "initial")?;
-        let maximum = self.wasm_u32_member(dh, "maximum")?;
-        let minimum = self.wasm_u32_member(dh, "minimum")?;
+        let addr64 = self.wasm_address_member(dh, WHAT)?;
+        let initial = self.wasm_addr_member(dh, "initial", addr64)?;
+        let maximum = self.wasm_addr_member(dh, "maximum", addr64)?;
+        let minimum = self.wasm_addr_member(dh, "minimum", addr64)?;
         let sv = self.read_member(dh, "shared")?;
         let shared = self.realm.truthy(sv);
         let initial = self.wasm_initial_or_minimum(initial, minimum, WHAT)?;
-        const MAX_PAGES: u32 = 65536;
-        if initial > MAX_PAGES || maximum.is_some_and(|m| m > MAX_PAGES) {
-            return Err(self.wasm_range_error("WebAssembly.Memory: size exceeds 65536 pages"));
+        let type_cap: u64 = if addr64 { 1 << 48 } else { 65536 };
+        if initial > type_cap || maximum.is_some_and(|m| m > type_cap) {
+            return Err(self.wasm_range_error("WebAssembly.Memory: size exceeds the maximum"));
         }
         if maximum.is_some_and(|m| m < initial) {
             return Err(self.wasm_range_error("WebAssembly.Memory: initial exceeds maximum"));
         }
-        if initial > self.realm.limits.wasm.max_mem_pages {
+        if initial > u64::from(self.realm.limits.wasm.max_mem_pages.min(65536)) {
             return Err(self.wasm_range_error("WebAssembly.Memory: size exceeds the memory limit"));
         }
         if shared {
@@ -1819,6 +1818,7 @@ impl Interp {
                 min: initial,
                 max: maximum,
                 shared: true,
+                addr64,
             };
             let addr = self
                 .wasm
@@ -1839,9 +1839,18 @@ impl Interp {
         self.realm.adjust_external_memory(len as isize);
         let buf = self.wasm_array_buffer_owning(bytes);
         let mo = self.make_wasm_memory_object(buf, initial as usize, maximum.map(|m| m as usize));
-        let addr = self.wasm.store.alloc_memory_from(Vec::new(), maximum);
+        let addr = self
+            .wasm
+            .store
+            .alloc_memory_from(Vec::new(), maximum, addr64);
         self.wasm_register_memory(mo, addr);
         Ok(NanBox::handle(mo.to_raw()))
+    }
+
+    /// Whether memory object `mo` is a memory64.
+    fn wasm_mem_addr64(&self, mo: Handle) -> bool {
+        self.wasm_obj_addr(mo, WASM_MEM_ADDR)
+            .is_some_and(|a| self.wasm.store.memory_addr64(a))
     }
 
     /// `Memory.prototype.grow(delta)` → the old page count. The current
@@ -1849,13 +1858,16 @@ impl Interp {
     /// over the grown bytes becomes `Memory.buffer` — even for a zero delta,
     /// as the JS API requires; the bytes move without a copy.
     fn wasm_mem_grow(&mut self, mo: Handle, delta: NanBox) -> Result<NanBox, ExecError> {
-        let delta = self.wasm_index_arg(delta, "delta")?;
+        let addr64 = self.wasm_mem_addr64(mo);
+        let delta = self.wasm_addr_value(delta, addr64, "delta")?;
         self.wasm_mem_grow_by(mo, delta)
     }
 
     /// Grows memory `mo` by `delta` pages (the shared work of
-    /// `Memory.prototype.grow` and a resizable buffer's `resize`/`grow`).
-    fn wasm_mem_grow_by(&mut self, mo: Handle, delta: u32) -> Result<NanBox, ExecError> {
+    /// `Memory.prototype.grow` and a resizable buffer's `resize`/`grow`);
+    /// the old size as an address value.
+    fn wasm_mem_grow_by(&mut self, mo: Handle, delta: u64) -> Result<NanBox, ExecError> {
+        let addr64 = self.wasm_mem_addr64(mo);
         // A shared memory grows in place in its Shared Data Block (every
         // agent's view sees it); `buffer` becomes a new, longer
         // `SharedArrayBuffer`, and the old one is not detached.
@@ -1871,7 +1883,7 @@ impl Interp {
             self.realm
                 .set_hidden_property(mo, WASM_MEM_PAGES, NanBox::number(-1.0));
             self.wasm_shared_buffer_refresh(mo, addr);
-            return Ok(NanBox::number(f64::from(old)));
+            return Ok(self.wasm_addr_to_js(old, addr64));
         }
         let old_pages = self
             .realm
@@ -1883,7 +1895,7 @@ impl Interp {
             .get_property(mo, WASM_MEM_MAX)
             .and_then(|v| v.as_number())
             .map_or(65536, |m| (m as u64).min(65536));
-        let new_pages = old_pages + u64::from(delta);
+        let new_pages = old_pages.saturating_add(delta);
         if new_pages > max || new_pages > u64::from(self.realm.limits.wasm.max_mem_pages) {
             return Err(self.wasm_range_error("WebAssembly.Memory.grow: exceeds the maximum"));
         }
@@ -1906,7 +1918,7 @@ impl Interp {
             .adjust_external_memory(new_len.saturating_sub(bytes.len()) as isize);
         bytes.resize(new_len, 0);
         self.wasm_mem_install_bytes(mo, bytes);
-        Ok(NanBox::number(old_pages as f64))
+        Ok(self.wasm_addr_to_js(old_pages, addr64))
     }
 
     fn wasm_register_memory(&mut self, mo: Handle, addr: u32) {
@@ -2005,7 +2017,7 @@ impl Interp {
         let block = self.wasm.store.memory_shared_block(addr)?;
         // A shared memory always declares a maximum.
         let max = self.wasm.store.memory_max(addr)?;
-        Some((block, max))
+        Some((block, u32::try_from(max).unwrap_or(u32::MAX)))
     }
 
     /// A `WebAssembly.Memory` over an existing shared memory's Shared Data
@@ -2017,7 +2029,10 @@ impl Interp {
         block: alloc::sync::Arc<crate::cell::SharedBlock>,
         max: u32,
     ) -> Handle {
-        let addr = self.wasm.store.alloc_shared_memory(block, Some(max));
+        let addr = self
+            .wasm
+            .store
+            .alloc_shared_memory(block, Some(u64::from(max)), false);
         self.wasm_memory_object(addr)
     }
 
@@ -2151,28 +2166,72 @@ impl Interp {
     /// The `address` member of a memory/table descriptor (memory64's
     /// `AddressType`, `index` in earlier drafts): `"i32"` or absent. A
     /// 64-bit address space is not supported (`TypeError`).
-    fn wasm_address_member(&mut self, dh: Handle, what: &str) -> Result<(), ExecError> {
+    /// A descriptor's `address` member (memory64): `true` for `"i64"`,
+    /// `false` for `"i32"` or none; anything else is a `TypeError`.
+    fn wasm_address_member(&mut self, dh: Handle, what: &str) -> Result<bool, ExecError> {
         let v = self.read_member(dh, "address")?;
         if v.is_undefined() {
-            return Ok(());
+            return Ok(false);
         }
         let s = self.coerce_to_string(v)?;
-        if s != "i32" {
-            return Err(
-                self.wasm_type_error(&alloc::format!("{what}: unsupported address type \"{s}\""))
-            );
+        match s.as_str() {
+            "i32" => Ok(false),
+            "i64" => Ok(true),
+            _ => {
+                Err(self
+                    .wasm_type_error(&alloc::format!("{what}: unsupported address type \"{s}\"")))
+            }
         }
-        Ok(())
+    }
+
+    /// `AddressValueToU64`: an `i32` address value is an `[EnforceRange]
+    /// unsigned long`; an `i64` one (memory64) a `BigInt` in `0..2^64`
+    /// (`ToBigInt`, so a Number is a `TypeError`).
+    fn wasm_addr_value(&mut self, v: NanBox, addr64: bool, what: &str) -> Result<u64, ExecError> {
+        if !addr64 {
+            return self.wasm_index_arg(v, what).map(u64::from);
+        }
+        let big = self.coerce_to_bigint(v)?;
+        let n = big.to_u64_wrapping();
+        let back = crate::bignum::BigInt::from_i128(i128::from(n));
+        if back != big {
+            return Err(self.wasm_type_error(&alloc::format!("WebAssembly: invalid {what}")));
+        }
+        Ok(n)
+    }
+
+    /// `U64ToAddressValue`: a Number for `i32`, a `BigInt` for `i64`.
+    fn wasm_addr_to_js(&mut self, v: u64, addr64: bool) -> NanBox {
+        if addr64 {
+            let big = crate::bignum::BigInt::from_i128(i128::from(v));
+            NanBox::handle(self.realm.new_bigint(big).to_raw())
+        } else {
+            NanBox::number(v as f64)
+        }
+    }
+
+    /// An optional address-value dictionary member.
+    fn wasm_addr_member(
+        &mut self,
+        dh: Handle,
+        name: &str,
+        addr64: bool,
+    ) -> Result<Option<u64>, ExecError> {
+        let v = self.read_member(dh, name)?;
+        if v.is_undefined() {
+            return Ok(None);
+        }
+        Ok(Some(self.wasm_addr_value(v, addr64, name)?))
     }
 
     /// The `initial` and `minimum` members (read by the caller in order):
     /// exactly one of them must be present.
     fn wasm_initial_or_minimum(
         &mut self,
-        initial: Option<u32>,
-        minimum: Option<u32>,
+        initial: Option<u64>,
+        minimum: Option<u64>,
         what: &str,
-    ) -> Result<u32, ExecError> {
+    ) -> Result<u64, ExecError> {
         match (initial, minimum) {
             (Some(n), None) | (None, Some(n)) => Ok(n),
             (Some(_), Some(_)) => {
@@ -2182,15 +2241,6 @@ impl Interp {
                 Err(self.wasm_type_error(&alloc::format!("{what}: missing initial size")))
             }
         }
-    }
-
-    /// An optional `[EnforceRange] unsigned long` dictionary member.
-    fn wasm_u32_member(&mut self, dh: Handle, name: &str) -> Result<Option<u32>, ExecError> {
-        let v = self.read_member(dh, name)?;
-        if v.is_undefined() {
-            return Ok(None);
-        }
-        Ok(Some(self.wasm_index_arg(v, name)?))
     }
 
     // ----- tables -----------------------------------------------------------
@@ -2256,17 +2306,18 @@ impl Interp {
         table: Handle,
         args: &[NanBox],
     ) -> Result<NanBox, ExecError> {
-        let Some((addr, (elem, len, _))) = self
+        let Some((addr, tt)) = self
             .wasm_obj_addr(table, WASM_TABLE_ADDR)
             .and_then(|a| Some((a, self.wasm.store.table_info(a)?)))
         else {
             return Err(self.wasm_type_error("not a WebAssembly.Table"));
         };
+        let (elem, len, addr64) = (tt.elem, tt.min, tt.addr64);
         let arg0 = args.first().copied().unwrap_or(NanBox::undefined());
         match id {
-            N_WASM_TABLE_LEN => Ok(NanBox::number(f64::from(len))),
+            N_WASM_TABLE_LEN => Ok(self.wasm_addr_to_js(len, addr64)),
             N_WASM_TABLE_GET => {
-                let i = self.wasm_index_arg(arg0, "index")?;
+                let i = self.wasm_addr_value(arg0, addr64, "index")?;
                 match self.wasm.store.table_get(addr, i) {
                     Some(v) if js_opaque(v.val_type()) => Err(self.wasm_type_error(V128_JS)),
                     Some(v) => Ok(self.wasm_to_js(v)),
@@ -2276,7 +2327,7 @@ impl Interp {
                 }
             }
             N_WASM_TABLE_SET => {
-                let i = self.wasm_index_arg(arg0, "index")?;
+                let i = self.wasm_addr_value(arg0, addr64, "index")?;
                 if i >= len {
                     return Err(self.wasm_range_error("WebAssembly.Table.set: index out of bounds"));
                 }
@@ -2288,11 +2339,11 @@ impl Interp {
                 Ok(NanBox::undefined())
             }
             _ => {
-                let delta = self.wasm_index_arg(arg0, "delta")?;
+                let delta = self.wasm_addr_value(arg0, addr64, "delta")?;
                 let init = self.wasm_arg_or_default_present(args, 1, elem)?;
                 self.wasm_sync_limits();
                 match self.wasm.store.grow_table(addr, delta, init) {
-                    Some(old) => Ok(NanBox::number(f64::from(old))),
+                    Some(old) => Ok(self.wasm_addr_to_js(old, addr64)),
                     None => {
                         Err(self.wasm_range_error("WebAssembly.Table.grow: failed to grow table"))
                     }
@@ -2311,7 +2362,7 @@ impl Interp {
         let desc = args.first().copied().unwrap_or(NanBox::undefined());
         let dh = self.wasm_descriptor(desc, WHAT)?;
         // Dictionary members in lexicographic order.
-        self.wasm_address_member(dh, WHAT)?;
+        let addr64 = self.wasm_address_member(dh, WHAT)?;
         let ev = self.read_member(dh, "element")?;
         if ev.is_undefined() {
             return Err(self.wasm_type_error("WebAssembly.Table: missing element type"));
@@ -2320,9 +2371,9 @@ impl Interp {
         let elem = parse_val_type(&es)
             .filter(|t| t.is_ref())
             .ok_or_else(|| self.wasm_type_error("WebAssembly.Table: invalid element type"))?;
-        let initial = self.wasm_u32_member(dh, "initial")?;
-        let maximum = self.wasm_u32_member(dh, "maximum")?;
-        let minimum = self.wasm_u32_member(dh, "minimum")?;
+        let initial = self.wasm_addr_member(dh, "initial", addr64)?;
+        let maximum = self.wasm_addr_member(dh, "maximum", addr64)?;
+        let minimum = self.wasm_addr_member(dh, "minimum", addr64)?;
         let initial = self.wasm_initial_or_minimum(initial, minimum, WHAT)?;
         if maximum.is_some_and(|m| m < initial) {
             return Err(self.wasm_range_error("WebAssembly.Table: initial exceeds maximum"));
@@ -2333,6 +2384,7 @@ impl Interp {
             elem,
             min: initial,
             max: maximum,
+            addr64,
         };
         let addr = self
             .wasm
@@ -3304,14 +3356,11 @@ impl Interp {
 
     /// The type reflection proposal's `type()`: a fresh descriptor object,
     /// members in lexicographic order — `{ mutable, value }` for a `Global`,
-    /// `{ maximum?, minimum, shared }` for a `Memory` (its current size),
-    /// `{ element, maximum?, minimum }` for a `Table`, `{ parameters }` for a
+    /// `{ address, maximum?, minimum, shared }` for a `Memory` (its current size),
+    /// `{ address, element, maximum?, minimum }` for a `Table`, `{ parameters }` for a
     /// `Tag`.
     fn wasm_type_reflect(&mut self, id: u16, h: Handle) -> NanBox {
         let obj = self.realm.new_object();
-        let set_num = |me: &mut Self, k: &str, n: u32| {
-            me.realm.set_property(obj, k, NanBox::number(f64::from(n)));
-        };
         let set_str = |me: &mut Self, k: &str, v: &str| {
             let sv = me.new_str(v);
             me.realm.set_property(obj, k, sv);
@@ -3338,23 +3387,30 @@ impl Interp {
                         .and_then(|v| v.as_number())
                         .unwrap_or(0.0) as usize,
                 };
+                let a64 = self.wasm.store.memory_addr64(addr);
+                set_str(self, "address", if a64 { "i64" } else { "i32" });
                 if let Some(m) = self.wasm.store.memory_max(addr) {
-                    set_num(self, "maximum", m);
+                    let v = self.wasm_addr_to_js(m, a64);
+                    self.realm.set_property(obj, "maximum", v);
                 }
-                set_num(self, "minimum", pages as u32);
+                let v = self.wasm_addr_to_js(pages as u64, a64);
+                self.realm.set_property(obj, "minimum", v);
                 self.realm
                     .set_property(obj, "shared", NanBox::boolean(shared.is_some()));
             }
             N_WASM_TABLE_TYPE => {
-                if let Some((elem, len, max)) = self
+                if let Some(tt) = self
                     .wasm_obj_addr(h, WASM_TABLE_ADDR)
                     .and_then(|a| self.wasm.store.table_info(a))
                 {
-                    set_str(self, "element", val_type_name(elem));
-                    if let Some(m) = max {
-                        set_num(self, "maximum", m);
+                    set_str(self, "address", if tt.addr64 { "i64" } else { "i32" });
+                    set_str(self, "element", val_type_name(tt.elem));
+                    if let Some(m) = tt.max {
+                        let v = self.wasm_addr_to_js(m, tt.addr64);
+                        self.realm.set_property(obj, "maximum", v);
                     }
-                    set_num(self, "minimum", len);
+                    let v = self.wasm_addr_to_js(tt.min, tt.addr64);
+                    self.realm.set_property(obj, "minimum", v);
                 }
             }
             _ => {

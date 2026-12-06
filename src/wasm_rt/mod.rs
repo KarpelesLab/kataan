@@ -104,6 +104,8 @@ pub const FEATURE_FUNC_REFS: u32 = 4096;
 /// Feature bit: garbage collection (structs, arrays, `i31`, casts,
 /// recursive types and declared subtyping).
 pub const FEATURE_GC: u32 = 8192;
+/// Feature bit: memory64 (memories and tables with `i64` addresses).
+pub const FEATURE_MEMORY64: u32 = 16384;
 
 /// The bit pattern of a null reference in the engine's untyped value slots.
 pub(crate) const NULL_REF: u64 = u64::MAX;
@@ -482,22 +484,50 @@ pub struct TableType {
     /// The table's element type (`funcref` or `externref`).
     pub elem: ValType,
     /// Minimum size, in elements.
-    pub min: u32,
+    pub min: u64,
     /// Maximum size in elements, if the limits declared one.
-    pub max: Option<u32>,
+    pub max: Option<u64>,
+    /// Indexed by `i64` (memory64's table64) rather than `i32`.
+    pub addr64: bool,
+}
+
+impl TableType {
+    /// The table's address type (`i32`, or `i64` for a table64).
+    #[must_use]
+    pub fn addr_type(&self) -> ValType {
+        if self.addr64 {
+            ValType::I64
+        } else {
+            ValType::I32
+        }
+    }
 }
 
 /// A memory type: limits in 64 KiB pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemType {
     /// Minimum size, in pages.
-    pub min: u32,
+    pub min: u64,
     /// Maximum size in pages, if declared.
-    pub max: Option<u32>,
+    pub max: Option<u64>,
     /// A shared memory (threads proposal): its bytes may be accessed by
     /// several agents at once, it never moves or detaches, and it must
     /// declare a maximum.
     pub shared: bool,
+    /// Addressed by `i64` (memory64) rather than `i32`.
+    pub addr64: bool,
+}
+
+impl MemType {
+    /// The memory's address type (`i32`, or `i64` for a memory64).
+    #[must_use]
+    pub fn addr_type(&self) -> ValType {
+        if self.addr64 {
+            ValType::I64
+        } else {
+            ValType::I32
+        }
+    }
 }
 
 /// A global type: value type + mutability.
@@ -686,6 +716,10 @@ pub(crate) enum Op {
     TableSet(u32),
     Load(MemArg),
     Store(MemArg),
+    /// A memory access whose static offset exceeds 4 GiB (a memory64's):
+    /// always out of bounds, since a memory never exceeds 4 GiB at run
+    /// time — it traps.
+    MemOob,
     /// `memory.size`/`memory.grow` of the given memory index.
     MemorySize(u32),
     MemoryGrow(u32),

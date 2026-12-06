@@ -7,7 +7,7 @@
 //! While encoding it records which post-MVP features a module uses (so the
 //! spec harness can report per-proposal pass counts).
 
-use super::numlit::{parse_f32, parse_f64, parse_int, parse_u32};
+use super::numlit::{parse_f32, parse_f64, parse_int, parse_u32, parse_u64};
 use super::sexpr::Sx;
 use crate::wasm_rt::{CompType, FieldType, StorageType, SubType};
 use crate::wasm_rt::{FuncType, HeapType, RefType, ValType};
@@ -39,6 +39,8 @@ pub const F_MULTI_MEMORY: u32 = crate::wasm_rt::FEATURE_MULTI_MEMORY;
 pub const F_FUNC_REFS: u32 = crate::wasm_rt::FEATURE_FUNC_REFS;
 /// Feature bit: garbage collection.
 pub const F_GC: u32 = crate::wasm_rt::FEATURE_GC;
+/// Feature bit: memory64 (`i64` memories and tables).
+pub const F_MEMORY64: u32 = crate::wasm_rt::FEATURE_MEMORY64;
 
 /// The `0xfe` sub-opcode and natural alignment (log2) of the threads
 /// proposal's memory instruction `kw` (`atomic.fence` excluded).
@@ -779,8 +781,20 @@ struct Ctx {
     elems: Space,
     datas: Space,
     tags: Space,
+    /// Whether each memory (by index) is a memory64.
+    mem64: Vec<bool>,
     features: u32,
     uses_data_ops: bool,
+}
+
+/// Whether a table or memory field (`items` after its keyword) declares
+/// `i64` addresses: its first atom after the optional identifier.
+fn declares_i64(items: &[Sx]) -> bool {
+    items
+        .iter()
+        .filter_map(Sx::atom)
+        .find(|a| !a.starts_with('$'))
+        == Some("i64")
 }
 
 /// A function body's local names and label stack.
@@ -818,6 +832,13 @@ impl<'a> Cur<'a> {
     }
     fn peek_head(&self) -> Option<&'a str> {
         self.peek().and_then(Sx::head)
+    }
+    /// The item `k` places past the next one.
+    fn peek_at(&self, k: usize) -> Option<&'a Sx> {
+        self.items.get(self.pos + k)
+    }
+    fn peek_at_head(&self, k: usize) -> Option<&'a str> {
+        self.peek_at(k).and_then(Sx::head)
     }
     fn next(&mut self) -> Option<&'a Sx> {
         let x = self.items.get(self.pos);
@@ -911,6 +932,7 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
         elems: Space::default(),
         datas: Space::default(),
         tags: Space::default(),
+        mem64: Vec::new(),
         features: 0,
         uses_data_ops: false,
     };
@@ -987,7 +1009,10 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
                 match kind {
                     "func" => cx.funcs.define(id)?,
                     "table" => cx.tables.define(id)?,
-                    "memory" => cx.mems.define(id)?,
+                    "memory" => {
+                        cx.mem64.push(declares_i64(&d[1..]));
+                        cx.mems.define(id)?
+                    }
                     "global" => cx.globals.define(id)?,
                     "tag" => cx.tags.define(id)?,
                     _ => return e("unexpected token"),
@@ -1019,6 +1044,7 @@ pub(crate) fn compile(fields: &[Sx]) -> R<(Vec<u8>, u32)> {
                     }
                     "memory" => {
                         cx.mems.define(id)?;
+                        cx.mem64.push(declares_i64(&l[1..]));
                         if !imported && l.iter().any(|x| x.head() == Some("data")) {
                             cx.datas.define(None)?;
                         }
@@ -1559,19 +1585,47 @@ impl Ctx {
         }
     }
 
-    fn limits(c: &mut Cur, out: &mut Vec<u8>) -> R<()> {
-        let min = parse_u32(c.atom()?)?;
+    /// An optional address type (`i32`, or `i64` for memory64): whether
+    /// it is `i64`.
+    fn addr_type(&mut self, c: &mut Cur) -> bool {
+        match c.peek_atom() {
+            Some("i64") => {
+                c.next();
+                self.features |= F_MEMORY64;
+                true
+            }
+            Some("i32") => {
+                c.next();
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Limits after an optional address type: a memory64's or table64's
+    /// sizes are 64-bit (flag bit 2).
+    fn limits(&mut self, c: &mut Cur, out: &mut Vec<u8>) -> R<()> {
+        let a64 = self.addr_type(c);
+        let size = |s: &str| {
+            if a64 {
+                parse_u64(s)
+            } else {
+                parse_u32(s).map(u64::from)
+            }
+        };
+        let flag = if a64 { 4 } else { 0 };
+        let min = size(c.atom()?)?;
         match c.peek_atom() {
             Some(a) if is_idx(a) && !is_id(a) => {
                 c.next();
-                let max = parse_u32(a)?;
-                out.push(1);
-                leb_u(u64::from(min), out);
-                leb_u(u64::from(max), out);
+                let max = size(a)?;
+                out.push(flag | 1);
+                leb_u(min, out);
+                leb_u(max, out);
             }
             _ => {
-                out.push(0);
-                leb_u(u64::from(min), out);
+                out.push(flag);
+                leb_u(min, out);
             }
         }
         Ok(())
@@ -1580,7 +1634,7 @@ impl Ctx {
     /// A memory type's limits, with the threads proposal's `shared` flag.
     fn mem_limits(&mut self, c: &mut Cur, out: &mut Vec<u8>) -> R<()> {
         let at = out.len();
-        Self::limits(c, out)?;
+        self.limits(c, out)?;
         if c.peek_atom() == Some("shared") {
             c.next();
             out[at] |= 2;
@@ -1618,7 +1672,7 @@ impl Ctx {
             "table" => {
                 out.push(1);
                 let mut lim = Vec::new();
-                Self::limits(c, &mut lim)?;
+                self.limits(c, &mut lim)?;
                 let t = self.rt(c.next())?;
                 if t == ValType::EXTERNREF {
                     self.features |= F_REF_TYPES;
@@ -1648,6 +1702,13 @@ impl Ctx {
     }
 
     fn table_def(&mut self, c: &mut Cur, idx: u32, tables: &mut Sec, elems: &mut Sec) -> R<()> {
+        // `(table i64 reftype (elem …))`: a table64 (the limits path reads
+        // the address type itself).
+        let a64 = c.peek_atom() == Some("i64") && Self::is_rt(c.peek_at(1));
+        if a64 {
+            c.next();
+            self.features |= F_MEMORY64;
+        }
         if Self::is_rt(c.peek()) {
             // (table reftype (elem …))
             let t = self.rt(c.next())?;
@@ -1677,12 +1738,12 @@ impl Ctx {
             }
             tables.add(|o| {
                 enc_vt(t, o);
-                o.push(1);
+                o.push(if a64 { 5 } else { 1 });
                 leb_u(u64::from(n), o);
                 leb_u(u64::from(n), o);
             });
             let mut b = Vec::new();
-            let offset = [0x41u8, 0x00, 0x0b];
+            let offset = [if a64 { 0x42u8 } else { 0x41 }, 0x00, 0x0b];
             if !exprs && idx == 0 && t == ValType::FUNCREF {
                 b.push(0);
                 b.extend_from_slice(&offset);
@@ -1703,7 +1764,7 @@ impl Ctx {
             return Ok(());
         }
         let mut lim = Vec::new();
-        Self::limits(c, &mut lim)?;
+        self.limits(c, &mut lim)?;
         let t = self.rt(c.next())?;
         // An initializer expression: `(table n t expr)`.
         let init = if c.done() {
@@ -1730,6 +1791,13 @@ impl Ctx {
     }
 
     fn memory_def(&mut self, c: &mut Cur, idx: u32, mems: &mut Sec, datas: &mut Sec) -> R<()> {
+        // `(memory i64 (data …))`: a memory64 (the limits path reads the
+        // address type itself).
+        let a64 = c.peek_atom() == Some("i64") && c.peek_at_head(1) == Some("data");
+        if a64 {
+            c.next();
+            self.features |= F_MEMORY64;
+        }
         if c.peek_head() == Some("data") {
             let dl = c.next().and_then(Sx::list).unwrap_or(&[]);
             c.end()?;
@@ -1740,7 +1808,7 @@ impl Ctx {
             }
             let pages = bytes.len().div_ceil(65536) as u64;
             mems.add(|o| {
-                o.push(1);
+                o.push(if a64 { 5 } else { 1 });
                 leb_u(pages, o);
                 leb_u(pages, o);
             });
@@ -1751,7 +1819,7 @@ impl Ctx {
                 b.push(2);
                 leb_u(u64::from(idx), &mut b);
             }
-            b.extend_from_slice(&[0x41, 0x00, 0x0b]);
+            b.extend_from_slice(&[if a64 { 0x42 } else { 0x41 }, 0x00, 0x0b]);
             leb_u(bytes.len() as u64, &mut b);
             b.extend_from_slice(&bytes);
             datas.add(|o| o.extend_from_slice(&b));
@@ -2377,13 +2445,15 @@ impl Ctx {
         if mem != 0 {
             self.features |= F_MULTI_MEMORY;
         }
-        let mut offset = 0u32;
+        let mut offset = 0u64;
         let mut align = natural;
         if let Some(a) = c.peek_atom()
             && let Some(v) = a.strip_prefix("offset=")
         {
             c.next();
-            offset = parse_u32(v)?;
+            // (A memory64's offset is 64-bit; one past `u32` for a 32-bit
+            // memory is encoded as written, for the decoder to refuse.)
+            offset = parse_u64(v)?;
         }
         if let Some(a) = c.peek_atom()
             && let Some(v) = a.strip_prefix("align=")
@@ -2401,7 +2471,7 @@ impl Ctx {
             leb_u(u64::from(align | 0x40), out);
             leb_u(u64::from(mem), out);
         }
-        leb_u(u64::from(offset), out);
+        leb_u(offset, out);
         Ok(())
     }
 

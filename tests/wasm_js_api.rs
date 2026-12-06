@@ -881,6 +881,53 @@ fn jspi_suspended_activations_keep_their_values_across_collections() {
     assert_eq!(run_async(&[m, other], &src), "12,one,1010,100,two,2020,200");
 }
 
+// ---------------------------------------------------------------------------
+// Memory64
+// ---------------------------------------------------------------------------
+
+#[test]
+fn memory64_and_table64_at_the_js_boundary() {
+    let m = r#"(module
+        (import "js" "mem" (memory i64 1))
+        (import "js" "tab" (table i64 2 funcref))
+        (func $f (result i32) (i32.const 7))
+        (elem (table 0) (i64.const 1) func $f)
+        (func (export "store") (param i64 i32) (i32.store8 (local.get 0) (local.get 1)))
+        (func (export "load") (param i64) (result i32) (i32.load8_u (local.get 0)))
+        (func (export "size") (result i64) (memory.size))
+        (func (export "grow") (param i64) (result i64) (memory.grow (local.get 0)))
+        (func (export "call") (param i64) (result i32) (call_indirect (result i32) (local.get 0)))
+        (func (export "tsize") (result i64) (table.size)))"#;
+    let src = format!(
+        "const mem = new WebAssembly.Memory({{address: 'i64', initial: 1n, maximum: 3n}});
+         const tab = new WebAssembly.Table({{address: 'i64', element: 'anyfunc', initial: 2n}});
+         const e = {}.exports;
+         const r = [];
+         e.store(70000n - 65536n, 9);
+         r.push(new Uint8Array(mem.buffer)[70000 - 65536], e.load(4464n));
+         r.push(typeof e.size(), e.size(), e.grow(1n), mem.grow(1n), e.size(), e.grow(1n));
+         r.push(e.call(1n), tab.length, typeof tab.length, tab.get(1n) !== null, tab.grow(1n), e.tsize());
+         const t = mem.type();
+         r.push(t.address, t.minimum, t.maximum, tab.type().address);
+         for (const f of [() => new WebAssembly.Memory({{address: 'i64', initial: 1}}),
+                          () => new WebAssembly.Memory({{address: 'i64', initial: -1n}}),
+                          () => new WebAssembly.Memory({{address: 'i65', initial: 1n}}),
+                          () => mem.grow(1),
+                          () => tab.get(0),
+                          () => new WebAssembly.Instance(new WebAssembly.Module(M0),
+                                  {{js: {{mem: new WebAssembly.Memory({{initial: 1}}), tab}}}})]) {{
+             try {{ f(); r.push('ok'); }} catch (x) {{ r.push(x.constructor.name); }}
+         }}
+         r.join()",
+        inst(0, "{js: {mem, tab}}")
+    );
+    assert_eq!(
+        run(&[m], &src),
+        "9,9,bigint,1,1,2,3,-1,7,2,bigint,true,2,3,i64,3,3,i64,\
+         TypeError,TypeError,TypeError,TypeError,TypeError,LinkError"
+    );
+}
+
 #[test]
 fn memory_buffer_cannot_be_transferred() {
     let src = "const mem = new WebAssembly.Memory({initial: 1});

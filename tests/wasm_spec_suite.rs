@@ -15,7 +15,7 @@
 //! encoder), and under `mvp` when it uses none.
 
 use kataan::wasm_rt::{
-    FEATURE_EXCEPTIONS, FEATURE_EXTENDED_CONST, FEATURE_FUNC_REFS, FEATURE_GC,
+    FEATURE_EXCEPTIONS, FEATURE_EXTENDED_CONST, FEATURE_FUNC_REFS, FEATURE_GC, FEATURE_MEMORY64,
     FEATURE_MULTI_MEMORY, FEATURE_RELAXED_SIMD, FEATURE_SIMD, FEATURE_TAIL_CALL, FEATURE_THREADS,
 };
 use kataan::wasm_spec::{
@@ -41,7 +41,7 @@ fn read_ledger() -> BTreeSet<String> {
         .collect()
 }
 
-const PROPOSALS: [(&str, u32); 14] = [
+const PROPOSALS: [(&str, u32); 15] = [
     ("sign-ext", F_SIGN_EXT),
     ("sat-conversion", F_SAT),
     ("multi-value", F_MULTI_VALUE),
@@ -56,11 +56,16 @@ const PROPOSALS: [(&str, u32); 14] = [
     ("relaxed-simd", FEATURE_RELAXED_SIMD),
     ("function-refs", FEATURE_FUNC_REFS),
     ("gc", FEATURE_GC),
+    ("memory64", FEATURE_MEMORY64),
 ];
 
 /// Test directories written against WebAssembly 3.0 rules (GC relaxations
 /// of constant expressions, multi-memory).
-const WASM3_DIRS: [&str; 2] = ["proposals/function-references/", "proposals/gc/"];
+const WASM3_DIRS: [&str; 3] = [
+    "proposals/function-references/",
+    "proposals/gc/",
+    "proposals/memory64/",
+];
 
 /// Every `.wast` under `dir`, recursively, as `(path relative to base, path)`.
 fn collect(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
@@ -118,6 +123,7 @@ fn wasm_spec_suite() {
         let limits = kataan::limits::WasmLimits {
             multi_memory: name.starts_with("proposals/multi-memory/") || wasm3,
             gc: wasm3,
+            memory64: wasm3,
             ..limits
         };
         let outcomes: Vec<Outcome> = match run_script(&src, &limits) {

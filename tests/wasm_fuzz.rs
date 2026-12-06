@@ -159,6 +159,7 @@ fn mutated_modules_never_panic() {
         max_locals: 10_000,
         multi_memory: true,
         gc: true,
+        memory64: true,
     };
     let corpus = corpus();
     assert!(corpus.len() > 1000, "corpus too small: {}", corpus.len());

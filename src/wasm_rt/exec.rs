@@ -58,7 +58,9 @@ impl FuncInst {
 pub(crate) struct TableInst {
     pub(crate) elems: Vec<u64>,
     pub(crate) ty: ValType,
-    pub(crate) max: Option<u32>,
+    pub(crate) max: Option<u64>,
+    /// A table64 (indexed by `i64`).
+    pub(crate) addr64: bool,
 }
 
 /// A linear-memory instance.
@@ -66,7 +68,9 @@ pub(crate) struct TableInst {
 pub(crate) struct MemInst {
     /// The bytes of an unshared memory (empty for a shared one).
     pub(crate) data: Vec<u8>,
-    pub(crate) max: Option<u32>,
+    pub(crate) max: Option<u64>,
+    /// A memory64 (addressed by `i64`).
+    pub(crate) addr64: bool,
     /// The host holds this memory's bytes (`data` is empty meanwhile): code
     /// of an instance using it must first ask the host for them with a
     /// [`HOST_MEMORY_FAULT`] call (see [`Store::set_memory_external`]).
@@ -696,17 +700,20 @@ fn trap<T>(m: &'static str) -> Result<T, WasmRtError> {
     Err(WasmRtError(m))
 }
 
+/// The most pages a memory of declared maximum `max` may have at run time:
+/// the maximum, within 4 GiB (65,536 pages — a memory64 too) and the
+/// configured cap.
+fn mem_cap(max: Option<u64>, limits: &crate::limits::WasmLimits) -> u64 {
+    let hard = u64::from(super::decode::MAX_PAGES).min(u64::from(limits.max_mem_pages));
+    max.map_or(hard, |m| m.min(hard))
+}
+
 /// Grows `data` by `delta` pages within `max` (and the 4 GiB / configured
 /// caps), returning the old page count or `None` on failure.
-fn grow_memory(m: &mut MemInst, delta: u32, limits: &crate::limits::WasmLimits) -> Option<u32> {
-    let old = (m.len() / PAGE_SIZE) as u32;
+fn grow_memory(m: &mut MemInst, delta: u64, limits: &crate::limits::WasmLimits) -> Option<u64> {
+    let old = (m.len() / PAGE_SIZE) as u64;
     let new = old.checked_add(delta)?;
-    let cap = m
-        .max
-        .unwrap_or(super::decode::MAX_PAGES)
-        .min(super::decode::MAX_PAGES)
-        .min(limits.max_mem_pages);
-    if new > cap {
+    if new > mem_cap(m.max, limits) {
         return None;
     }
     let bytes = (new as usize).checked_mul(PAGE_SIZE)?;
@@ -725,13 +732,17 @@ fn grow_memory(m: &mut MemInst, delta: u32, limits: &crate::limits::WasmLimits) 
 
 fn grow_table(
     t: &mut TableInst,
-    delta: u32,
+    delta: u64,
     init: u64,
     limits: &crate::limits::WasmLimits,
-) -> Option<u32> {
-    let old = t.elems.len() as u32;
+) -> Option<u64> {
+    let old = t.elems.len() as u64;
     let new = old.checked_add(delta)?;
-    let cap = t.max.unwrap_or(u32::MAX).min(limits.max_table_elems);
+    let cap = t
+        .max
+        .unwrap_or(u64::MAX)
+        .min(u64::from(limits.max_table_elems))
+        .min(u64::from(u32::MAX));
     if new > cap {
         return None;
     }
@@ -743,7 +754,7 @@ fn grow_table(
 }
 
 fn new_memory(ty: MemType, limits: &crate::limits::WasmLimits) -> Result<MemInst, WasmRtError> {
-    if ty.min > limits.max_mem_pages {
+    if ty.min > mem_cap(None, limits) {
         return trap("memory size exceeds limit");
     }
     let bytes = (ty.min as usize)
@@ -755,12 +766,7 @@ fn new_memory(ty: MemType, limits: &crate::limits::WasmLimits) -> Result<MemInst
         // reserves its maximum now; when that much address space is not to
         // be had, a smaller reservation still works — `memory.grow` past it
         // then fails, as the spec allows any grow to.
-        let cap = ty
-            .max
-            .unwrap_or(super::decode::MAX_PAGES)
-            .min(super::decode::MAX_PAGES)
-            .min(limits.max_mem_pages)
-            .max(ty.min);
+        let cap = mem_cap(ty.max, limits).max(ty.min);
         let mut pages = cap;
         loop {
             if let Some(b) = crate::cell::SharedBlock::try_new(bytes, pages as usize * PAGE_SIZE) {
@@ -780,6 +786,7 @@ fn new_memory(ty: MemType, limits: &crate::limits::WasmLimits) -> Result<MemInst
     Ok(MemInst {
         data,
         max: ty.max,
+        addr64: ty.addr64,
         external: false,
         shared,
     })
@@ -957,13 +964,14 @@ impl<M: Deref<Target = Module>> Store<M> {
         if !self.val_fits(init, ty.elem) {
             return trap("type mismatch");
         }
-        if ty.min > self.limits.max_table_elems {
+        if ty.min > u64::from(self.limits.max_table_elems) || ty.min > u64::from(u32::MAX) {
             return trap("table size exceeds limit");
         }
         let t = TableInst {
             elems: vec![init.to_slot(); ty.min as usize],
             ty: ty.elem,
             max: ty.max,
+            addr64: ty.addr64,
         };
         Ok(super::gc::place(
             &mut self.tables,
@@ -983,11 +991,13 @@ impl<M: Deref<Target = Module>> Store<M> {
     }
 
     /// Allocates a memory holding exactly `bytes` (whose length should be a
-    /// multiple of the page size), with an optional page maximum.
-    pub fn alloc_memory_from(&mut self, bytes: Vec<u8>, max: Option<u32>) -> u32 {
+    /// multiple of the page size), with an optional page maximum (`addr64`:
+    /// a memory64).
+    pub fn alloc_memory_from(&mut self, bytes: Vec<u8>, max: Option<u64>, addr64: bool) -> u32 {
         let m = MemInst {
             data: bytes,
             max,
+            addr64,
             external: false,
             shared: None,
         };
@@ -1000,11 +1010,13 @@ impl<M: Deref<Target = Module>> Store<M> {
     pub fn alloc_shared_memory(
         &mut self,
         block: Arc<crate::cell::SharedBlock>,
-        max: Option<u32>,
+        max: Option<u64>,
+        addr64: bool,
     ) -> u32 {
         let m = MemInst {
             data: Vec::new(),
             max,
+            addr64,
             external: false,
             shared: Some(SharedMem(block)),
         };
@@ -1222,38 +1234,49 @@ impl<M: Deref<Target = Module>> Store<M> {
 
     /// The declared page maximum of memory `addr`.
     #[must_use]
-    pub fn memory_max(&self, addr: u32) -> Option<u32> {
+    pub fn memory_max(&self, addr: u32) -> Option<u64> {
         self.mems.get(addr as usize).and_then(|m| m.max)
     }
 
+    /// Whether memory `addr` is a memory64 (addressed by `i64`).
+    #[must_use]
+    pub fn memory_addr64(&self, addr: u32) -> bool {
+        self.mems.get(addr as usize).is_some_and(|m| m.addr64)
+    }
+
     /// Grows memory `addr` by `delta` pages; the old size in pages, or `None`.
-    pub fn grow_memory(&mut self, addr: u32, delta: u32) -> Option<u32> {
+    pub fn grow_memory(&mut self, addr: u32, delta: u64) -> Option<u64> {
         let limits = self.limits;
         let old = grow_memory(self.mems.get_mut(addr as usize)?, delta, &limits)?;
         self.mem_allocated += delta as usize * PAGE_SIZE;
         Some(old)
     }
 
-    /// Table `addr`'s element type, current size and maximum.
+    /// Table `addr`'s type: element type, current size (as its minimum),
+    /// maximum and address type.
     #[must_use]
-    pub fn table_info(&self, addr: u32) -> Option<(ValType, u32, Option<u32>)> {
-        self.tables
-            .get(addr as usize)
-            .map(|t| (t.ty, t.elems.len() as u32, t.max))
+    pub fn table_info(&self, addr: u32) -> Option<TableType> {
+        self.tables.get(addr as usize).map(|t| TableType {
+            elem: t.ty,
+            min: t.elems.len() as u64,
+            max: t.max,
+            addr64: t.addr64,
+        })
     }
 
     /// Element `i` of table `addr`.
     #[must_use]
-    pub fn table_get(&self, addr: u32, i: u32) -> Option<Val> {
+    pub fn table_get(&self, addr: u32, i: u64) -> Option<Val> {
         let t = self.tables.get(addr as usize)?;
-        t.elems.get(i as usize).map(|s| Val::from_slot(*s, t.ty))
+        let i = usize::try_from(i).ok()?;
+        t.elems.get(i).map(|s| Val::from_slot(*s, t.ty))
     }
 
     /// Sets element `i` of table `addr`.
     ///
     /// # Errors
     /// Out-of-range address/index, or a value of the wrong type.
-    pub fn table_set(&mut self, addr: u32, i: u32, v: Val) -> Result<(), WasmRtError> {
+    pub fn table_set(&mut self, addr: u32, i: u64, v: Val) -> Result<(), WasmRtError> {
         let ty = self
             .tables
             .get(addr as usize)
@@ -1263,15 +1286,16 @@ impl<M: Deref<Target = Module>> Store<M> {
             return trap("type mismatch");
         }
         let t = &mut self.tables[addr as usize];
-        *t.elems
-            .get_mut(i as usize)
+        *usize::try_from(i)
+            .ok()
+            .and_then(|i| t.elems.get_mut(i))
             .ok_or(WasmRtError("out of bounds table access"))? = v.to_slot();
         Ok(())
     }
 
     /// Grows table `addr` by `delta` slots set to `init`; the old size, or
     /// `None` if the growth is refused.
-    pub fn grow_table(&mut self, addr: u32, delta: u32, init: Val) -> Option<u32> {
+    pub fn grow_table(&mut self, addr: u32, delta: u64, init: Val) -> Option<u64> {
         let limits = self.limits;
         let ty = self.tables.get(addr as usize)?.ty;
         if !self.val_fits(init, ty) {
@@ -1361,7 +1385,7 @@ impl<M: Deref<Target = Module>> Store<M> {
         ext: Extern,
     ) -> Result<(), WasmRtError> {
         let bad = WasmRtError("incompatible import type");
-        let limits_ok = |cur: u32, max: Option<u32>, want_min: u32, want_max: Option<u32>| {
+        let limits_ok = |cur: u64, max: Option<u64>, want_min: u64, want_max: Option<u64>| {
             cur >= want_min
                 && match want_max {
                     None => true,
@@ -1380,15 +1404,19 @@ impl<M: Deref<Target = Module>> Store<M> {
                 let t = self.tables.get(a as usize).ok_or(bad.clone())?;
                 let want = Self::canon_vt(ids, tt.elem);
                 if !(self.types.val_sub(t.ty, want) && self.types.val_sub(want, t.ty))
-                    || !limits_ok(t.elems.len() as u32, t.max, tt.min, tt.max)
+                    || t.addr64 != tt.addr64
+                    || !limits_ok(t.elems.len() as u64, t.max, tt.min, tt.max)
                 {
                     return Err(bad);
                 }
             }
             (ImportDesc::Memory(mt), Extern::Memory(a)) => {
                 let mm = self.mems.get(a as usize).ok_or(bad.clone())?;
-                let pages = (mm.len() / PAGE_SIZE) as u32;
-                if mm.shared.is_some() != mt.shared || !limits_ok(pages, mm.max, mt.min, mt.max) {
+                let pages = (mm.len() / PAGE_SIZE) as u64;
+                if mm.shared.is_some() != mt.shared
+                    || mm.addr64 != mt.addr64
+                    || !limits_ok(pages, mm.max, mt.min, mt.max)
+                {
                     return Err(bad);
                 }
             }
@@ -1604,7 +1632,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                 .push(super::gc::place(&mut self.funcs, &mut self.slots.funcs, f));
         }
         for (k, t) in m.tables[m.n_table_imports..].iter().enumerate() {
-            if t.min > self.limits.max_table_elems {
+            if t.min > u64::from(self.limits.max_table_elems) || t.min > u64::from(u32::MAX) {
                 return Err(InstantiateError::Trap(WasmRtError(
                     "table size exceeds limit",
                 )));
@@ -1617,6 +1645,7 @@ impl<M: Deref<Target = Module>> Store<M> {
                 elems: vec![init; t.min as usize],
                 ty: Self::canon_vt(&d.type_ids, t.elem),
                 max: t.max,
+                addr64: t.addr64,
             };
             d.tables.push(super::gc::place(
                 &mut self.tables,
@@ -1675,22 +1704,27 @@ impl<M: Deref<Target = Module>> Store<M> {
             ));
         }
         // Active segment offsets are evaluated now (globals are final).
-        let elem_offsets: Vec<Option<(u32, u32)>> = m
+        // (An offset has its table's or memory's address type.)
+        let elem_offsets: Vec<Option<(u32, u64)>> = m
             .elems
             .iter()
             .map(|e| match &e.mode {
                 ElemMode::Active { table, offset } => {
-                    Some((*table, self.eval_const(&d, offset) as u32))
+                    let v = self.eval_const(&d, offset) as u64;
+                    let a64 = self.tables[d.tables[*table as usize] as usize].addr64;
+                    Some((*table, if a64 { v } else { u64::from(v as u32) }))
                 }
                 _ => None,
             })
             .collect();
-        let data_offsets: Vec<Option<(u32, u32)>> = m
+        let data_offsets: Vec<Option<(u32, u64)>> = m
             .datas
             .iter()
             .map(|ds| match &ds.mode {
                 DataMode::Active { mem, offset } => {
-                    Some((*mem, self.eval_const(&d, offset) as u32))
+                    let v = self.eval_const(&d, offset) as u64;
+                    let a64 = self.mems[d.mems[*mem as usize] as usize].addr64;
+                    Some((*mem, if a64 { v } else { u64::from(v as u32) }))
                 }
                 DataMode::Passive => None,
             })
@@ -1747,7 +1781,7 @@ impl<M: Deref<Target = Module>> Store<M> {
         inst: u32,
         table: u32,
         elem: u32,
-        d: u32,
+        d: u64,
         s: u32,
         n: u32,
     ) -> Result<(), WasmRtError> {
@@ -1762,7 +1796,7 @@ impl<M: Deref<Target = Module>> Store<M> {
         inst: u32,
         mem: u32,
         x: u32,
-        d: u32,
+        d: u64,
         s: u32,
         n: u32,
     ) -> Result<(), WasmRtError> {
@@ -1860,6 +1894,9 @@ impl<M: Deref<Target = Module>> Store<M> {
     ///
     /// # Errors
     /// A result type mismatch, or a trap.
+    // (Boxed as `Run::Suspended` hands it out: a suspended activation is
+    // large, and the host keeps it boxed while it waits.)
+    #[allow(clippy::boxed_local)]
     pub fn resume(
         &mut self,
         s: Box<Suspended>,
@@ -2148,6 +2185,14 @@ impl<M: Deref<Target = Module>> Store<M> {
                 &mut mems[idata.mems[$m as usize] as usize]
             };
         }
+        // An operand of an address type: a full `i64` for a memory64 or
+        // table64, else an `i32` (its slot's low half).
+        macro_rules! addr {
+            ($v:expr, $a64:expr) => {{
+                let v: u64 = $v;
+                if $a64 { v } else { u64::from(v as u32) }
+            }};
+        }
         macro_rules! branch {
             ($t:expr) => {{
                 let t = $t;
@@ -2280,11 +2325,12 @@ impl<M: Deref<Target = Module>> Store<M> {
                     } else if let Op::CallIndirect { ty, table }
                     | Op::ReturnCallIndirect { ty, table } = op
                     {
-                        let i = pop!() as u32;
+                        let i = pop!();
                         let t = &tables[idata.tables[table as usize] as usize];
-                        let slot = *t
-                            .elems
-                            .get(i as usize)
+                        let i = addr!(i, t.addr64);
+                        let slot = *usize::try_from(i)
+                            .ok()
+                            .and_then(|i| t.elems.get(i))
                             .ok_or(WasmRtError("undefined element"))?;
                         if slot == NULL_REF {
                             return trap("uninitialized element");
@@ -2417,33 +2463,37 @@ impl<M: Deref<Target = Module>> Store<M> {
                     globals[idata.globals[i as usize] as usize].val = u128::from(v);
                 }
                 Op::TableGet(t) => {
-                    let i = pop!() as u32;
+                    let i = pop!();
                     let tb = &tables[idata.tables[t as usize] as usize];
-                    let v = *tb
-                        .elems
-                        .get(i as usize)
+                    let i = addr!(i, tb.addr64);
+                    let v = *usize::try_from(i)
+                        .ok()
+                        .and_then(|i| tb.elems.get(i))
                         .ok_or(WasmRtError("out of bounds table access"))?;
                     stack.push(v);
                 }
                 Op::TableSet(t) => {
                     let v = pop!();
-                    let i = pop!() as u32;
+                    let i = pop!();
                     let tb = &mut tables[idata.tables[t as usize] as usize];
-                    *tb.elems
-                        .get_mut(i as usize)
+                    let i = addr!(i, tb.addr64);
+                    *usize::try_from(i)
+                        .ok()
+                        .and_then(|i| tb.elems.get_mut(i))
                         .ok_or(WasmRtError("out of bounds table access"))? = v;
                 }
+                Op::MemOob => return trap("out of bounds memory access"),
                 Op::Load(ma) => {
-                    let base = pop!() as u32;
+                    let base = pop!();
                     let m = &mems[idata.mems[ma.mem as usize] as usize];
-                    let ea = u64::from(base) + u64::from(ma.offset);
+                    let ea = addr!(base, m.addr64).saturating_add(u64::from(ma.offset));
                     let size: u64 = match ma.op {
                         0x29 | 0x2b => 8,
                         0x28 | 0x2a | 0x34 | 0x35 => 4,
                         0x2e | 0x2f | 0x32 | 0x33 => 2,
                         _ => 1,
                     };
-                    if ea + size > m.len() as u64 {
+                    if ea.saturating_add(size) > m.len() as u64 {
                         return trap("out of bounds memory access");
                     }
                     let a = ea as usize;
@@ -2464,16 +2514,16 @@ impl<M: Deref<Target = Module>> Store<M> {
                 }
                 Op::Store(ma) => {
                     let v = pop!();
-                    let base = pop!() as u32;
+                    let base = pop!();
                     let m = mem!(ma.mem);
-                    let ea = u64::from(base) + u64::from(ma.offset);
+                    let ea = addr!(base, m.addr64).saturating_add(u64::from(ma.offset));
                     let size: usize = match ma.op {
                         0x37 | 0x39 => 8,
                         0x36 | 0x38 | 0x3e => 4,
                         0x3b | 0x3d => 2,
                         _ => 1,
                     };
-                    if ea + size as u64 > m.len() as u64
+                    if ea.saturating_add(size as u64) > m.len() as u64
                         || !m.write(ea as usize, &v.to_le_bytes()[..size])
                     {
                         return trap("out of bounds memory access");
@@ -2493,10 +2543,10 @@ impl<M: Deref<Target = Module>> Store<M> {
                         0x10..=0x16 => (0, 0),
                         _ => (pop!(), 0),
                     };
-                    let base = pop!() as u32;
+                    let base = pop!();
                     let mem_addr = idata.mems[ma.mem as usize];
                     let m = &mut mems[mem_addr as usize];
-                    let ea = u64::from(base) + u64::from(ma.offset);
+                    let ea = addr!(base, m.addr64).saturating_add(u64::from(ma.offset));
                     if ea % size as u64 != 0 {
                         return trap("unaligned atomic");
                     }
@@ -2610,12 +2660,19 @@ impl<M: Deref<Target = Module>> Store<M> {
                     stack.push((mems[idata.mems[m as usize] as usize].len() / PAGE_SIZE) as u64);
                 }
                 Op::MemoryGrow(m) => {
-                    let delta = pop!() as u32;
-                    let r = grow_memory(mem!(m), delta, &limits).unwrap_or(u32::MAX);
-                    if r != u32::MAX {
+                    let mi = mem!(m);
+                    let delta = addr!(pop!(), mi.addr64);
+                    // (-1 of the address type on failure.)
+                    let fail = if mi.addr64 {
+                        u64::MAX
+                    } else {
+                        u64::from(u32::MAX)
+                    };
+                    let r = grow_memory(mi, delta, &limits).unwrap_or(fail);
+                    if r != fail {
                         *mem_allocated += delta as usize * PAGE_SIZE;
                     }
-                    stack.push(u64::from(r));
+                    stack.push(r);
                 }
                 Op::Const(v) => stack.push(v),
                 Op::Num(o) => {
@@ -2952,22 +3009,26 @@ impl<M: Deref<Target = Module>> Store<M> {
                 Op::MemoryInit { data: x, mem } => {
                     let n = pop!() as u32;
                     let s = pop!() as u32;
-                    let d = pop!() as u32;
+                    let d = pop!();
                     let da = idata.datas[x as usize] as usize;
-                    memory_init(mem!(mem), &datas[da], d, s, n)?;
+                    let m = mem!(mem);
+                    let d = addr!(d, m.addr64);
+                    memory_init(m, &datas[da], d, s, n)?;
                 }
                 Op::DataDrop(x) => {
                     datas[idata.datas[x as usize] as usize] = Vec::new();
                 }
                 Op::MemoryCopy { dst, src } => {
-                    let n = pop!() as u32 as u64;
-                    let s = pop!() as u32 as u64;
-                    let d = pop!() as u32 as u64;
                     let (da, sa) = (
                         idata.mems[dst as usize] as usize,
                         idata.mems[src as usize] as usize,
                     );
-                    if s + n > mems[sa].len() as u64 || d + n > mems[da].len() as u64 {
+                    let (d64, s64) = (mems[da].addr64, mems[sa].addr64);
+                    // (The count has the narrower of the two address types.)
+                    let n = addr!(pop!(), d64 && s64);
+                    let s = addr!(pop!(), s64);
+                    let d = addr!(pop!(), d64);
+                    if !fits(s, n, mems[sa].len()) || !fits(d, n, mems[da].len()) {
                         return trap("out of bounds memory access");
                     }
                     let (s, d, n) = (s as usize, d as usize, n as usize);
@@ -2993,20 +3054,22 @@ impl<M: Deref<Target = Module>> Store<M> {
                     }
                 }
                 Op::MemoryFill(m) => {
-                    let n = pop!() as u32 as u64;
+                    let n = pop!();
                     let v = pop!() as u8;
-                    let d = pop!() as u32 as u64;
+                    let d = pop!();
                     let m = mem!(m);
-                    if d + n > m.len() as u64 || !m.fill(d as usize, n as usize, v) {
+                    let (d, n) = (addr!(d, m.addr64), addr!(n, m.addr64));
+                    if !fits(d, n, m.len()) || !m.fill(d as usize, n as usize, v) {
                         return trap("out of bounds memory access");
                     }
                 }
                 Op::TableInit { table, elem } => {
                     let n = pop!() as u32;
                     let s = pop!() as u32;
-                    let d = pop!() as u32;
+                    let d = pop!();
                     let ta = idata.tables[table as usize] as usize;
                     let ea = idata.elems[elem as usize] as usize;
+                    let d = addr!(d, tables[ta].addr64);
                     table_init(&mut tables[ta], &elems[ea], d, s, n)?;
                 }
                 Op::ElemDrop(e) => {
@@ -3031,14 +3094,13 @@ impl<M: Deref<Target = Module>> Store<M> {
                     throw!(v as u32);
                 }
                 Op::TableCopy { dst, src } => {
-                    let n = pop!() as u32 as u64;
-                    let s = pop!() as u32 as u64;
-                    let d = pop!() as u32 as u64;
                     let da = idata.tables[dst as usize] as usize;
                     let sa = idata.tables[src as usize] as usize;
-                    let slen = tables[sa].elems.len() as u64;
-                    let dlen = tables[da].elems.len() as u64;
-                    if s + n > slen || d + n > dlen {
+                    let (d64, s64) = (tables[da].addr64, tables[sa].addr64);
+                    let n = addr!(pop!(), d64 && s64);
+                    let s = addr!(pop!(), s64);
+                    let d = addr!(pop!(), d64);
+                    if !fits(s, n, tables[sa].elems.len()) || !fits(d, n, tables[da].elems.len()) {
                         return trap("out of bounds table access");
                     }
                     if da == sa {
@@ -3051,11 +3113,16 @@ impl<M: Deref<Target = Module>> Store<M> {
                     }
                 }
                 Op::TableGrow(t) => {
-                    let n = pop!() as u32;
-                    let init = pop!();
                     let tb = &mut tables[idata.tables[t as usize] as usize];
-                    let r = grow_table(tb, n, init, &limits).unwrap_or(u32::MAX);
-                    stack.push(u64::from(r));
+                    let n = addr!(pop!(), tb.addr64);
+                    let init = pop!();
+                    let fail = if tb.addr64 {
+                        u64::MAX
+                    } else {
+                        u64::from(u32::MAX)
+                    };
+                    let r = grow_table(tb, n, init, &limits).unwrap_or(fail);
+                    stack.push(r);
                 }
                 Op::TableSize(t) => {
                     let tb = &tables[idata.tables[t as usize] as usize];
@@ -3132,10 +3199,10 @@ impl<M: Deref<Target = Module>> Store<M> {
                     let store = op == 11 || (88..=91).contains(&op);
                     let lane_op = (84..=91).contains(&op);
                     let v = if store || lane_op { pop128(stack) } else { 0 };
-                    let base = pop!() as u32;
+                    let base = pop!();
                     let m = mem!(mem);
-                    let ea = u64::from(base) + u64::from(offset);
-                    if ea + size as u64 > m.len() as u64 {
+                    let ea = addr!(base, m.addr64).saturating_add(u64::from(offset));
+                    if ea.saturating_add(size as u64) > m.len() as u64 {
                         return trap("out of bounds memory access");
                     }
                     let a = ea as usize;
@@ -3161,11 +3228,12 @@ impl<M: Deref<Target = Module>> Store<M> {
                     }
                 }
                 Op::TableFill(t) => {
-                    let n = pop!() as u32 as u64;
+                    let n = pop!();
                     let v = pop!();
-                    let i = pop!() as u32 as u64;
+                    let i = pop!();
                     let tb = &mut tables[idata.tables[t as usize] as usize];
-                    if i + n > tb.elems.len() as u64 {
+                    let (i, n) = (addr!(i, tb.addr64), addr!(n, tb.addr64));
+                    if !fits(i, n, tb.elems.len()) {
                         return trap("out of bounds table access");
                     }
                     tb.elems[i as usize..(i + n) as usize].fill(v);
@@ -3175,9 +3243,15 @@ impl<M: Deref<Target = Module>> Store<M> {
     }
 }
 
-fn table_init(t: &mut TableInst, e: &ElemInst, d: u32, s: u32, n: u32) -> Result<(), WasmRtError> {
-    let (d, s, n) = (u64::from(d), u64::from(s), u64::from(n));
-    if s + n > e.items.len() as u64 || d + n > t.elems.len() as u64 {
+/// Whether `off..off + n` lies within `len` (no overflow).
+#[inline]
+fn fits(off: u64, n: u64, len: usize) -> bool {
+    off.checked_add(n).is_some_and(|e| e <= len as u64)
+}
+
+fn table_init(t: &mut TableInst, e: &ElemInst, d: u64, s: u32, n: u32) -> Result<(), WasmRtError> {
+    let (s, n) = (u64::from(s), u64::from(n));
+    if s + n > e.items.len() as u64 || !fits(d, n, t.elems.len()) {
         return trap("out of bounds table access");
     }
     t.elems[d as usize..(d + n) as usize].copy_from_slice(&e.items[s as usize..(s + n) as usize]);
@@ -3204,9 +3278,9 @@ fn pair_mut(mems: &mut [MemInst], a: usize, b: usize) -> (&mut MemInst, &MemInst
     }
 }
 
-fn memory_init(m: &mut MemInst, data: &[u8], d: u32, s: u32, n: u32) -> Result<(), WasmRtError> {
-    let (d, s, n) = (u64::from(d), u64::from(s), u64::from(n));
-    if s + n > data.len() as u64 || d + n > m.len() as u64 {
+fn memory_init(m: &mut MemInst, data: &[u8], d: u64, s: u32, n: u32) -> Result<(), WasmRtError> {
+    let (s, n) = (u64::from(s), u64::from(n));
+    if s + n > data.len() as u64 || !fits(d, n, m.len()) {
         return trap("out of bounds memory access");
     }
     if !m.write(d as usize, &data[s as usize..(s + n) as usize]) {

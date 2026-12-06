@@ -80,6 +80,15 @@ pub(crate) fn parse_int(s: &str, bits: u32) -> Result<u64, String> {
     Ok(v as u64)
 }
 
+/// Parses an unsigned 64-bit literal (a memory64's limits and `offset=`).
+pub(crate) fn parse_u64(s: &str) -> Result<u64, String> {
+    if s.starts_with('+') || s.starts_with('-') {
+        return Err(String::from("unknown operator"));
+    }
+    let m = magnitude(s).ok_or_else(|| String::from("unknown operator"))?;
+    u64::try_from(m).map_err(|_| String::from("constant out of range"))
+}
+
 /// Parses an unsigned 32-bit literal (an index, `offset=`, `align=`).
 pub(crate) fn parse_u32(s: &str) -> Result<u32, String> {
     if s.starts_with('+') || s.starts_with('-') {
