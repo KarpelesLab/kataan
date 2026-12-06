@@ -15,7 +15,7 @@
 
 use alloc::boxed::Box;
 use core::cell::RefCell;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use crate::nbexec::{ExecError, Interp};
@@ -113,10 +113,7 @@ fn take(wait: Option<Option<Duration>>) -> Option<Msg> {
         match wait {
             None => q.rx.try_recv().ok(),
             Some(None) => q.rx.recv().ok(),
-            Some(Some(d)) => match q.rx.recv_timeout(d) {
-                Ok(m) => Some(m),
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
-            },
+            Some(Some(d)) => q.rx.recv_timeout(d).ok(),
         }
     })
 }

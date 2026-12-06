@@ -7,7 +7,7 @@
 //! fetch runs one HTTP exchange (one redirect hop) on a worker thread that
 //! never touches the interpreter: it posts the response head, then each body
 //! chunk as it arrives, then the outcome, as completions into the event loop
-//! ([`super::pending`]). So a transfer never blocks other JS, `response.body`
+//! (`src/host/pending.rs`). So a transfer never blocks other JS, `response.body`
 //! is a `ReadableStream` that yields chunks while the download is still
 //! running, and an `AbortSignal` cancels the socket ([`rsurl::CancelToken`]).
 //!
@@ -168,7 +168,12 @@ fn throw(e: NanBox) -> ExecError {
 }
 
 impl Callbacks {
-    fn head(self, status: u16, reason: String, headers: Vec<(String, String)>) -> pending::Completion {
+    fn head(
+        self,
+        status: u16,
+        reason: String,
+        headers: Vec<(String, String)>,
+    ) -> pending::Completion {
         Box::new(move |interp: &mut Interp| {
             interp.with_ctx(|cx| {
                 let f = cx.persistent(self.on_head);
@@ -226,7 +231,13 @@ const DEFAULT_HEADERS: [(&str, &str); 4] = [
 ];
 
 /// Worker thread: run one exchange and post its head, chunks and outcome.
-fn run_exchange(ex: Exchange, token: rsurl::CancelToken, id: u64, cbs: Callbacks, handle: IoHandle) {
+fn run_exchange(
+    ex: Exchange,
+    token: rsurl::CancelToken,
+    id: u64,
+    cbs: Callbacks,
+    handle: IoHandle,
+) {
     let built = rsurl::Request::new(&ex.method, &ex.url).map(|req| {
         let mut req = req
             .strict_headers(true)
@@ -356,7 +367,10 @@ mod tests {
     fn data_urls() {
         assert_eq!(
             parse_data_url("data:,Hello%2C%20World!"),
-            Some(("text/plain;charset=US-ASCII".into(), b"Hello, World!".to_vec()))
+            Some((
+                "text/plain;charset=US-ASCII".into(),
+                b"Hello, World!".to_vec()
+            ))
         );
         assert_eq!(
             parse_data_url("data:text/plain;base64,SGVsbG8=#frag"),

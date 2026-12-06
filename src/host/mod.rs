@@ -14,9 +14,9 @@ pub mod fetch;
 #[cfg(feature = "module")]
 pub mod fs;
 pub mod node;
-pub(crate) mod pending;
 #[cfg(feature = "module")]
 pub mod nodelib;
+pub(crate) mod pending;
 pub mod resolve;
 #[cfg(feature = "crypto")]
 pub mod subtle;
