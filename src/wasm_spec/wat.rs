@@ -138,9 +138,9 @@ fn val_type(s: &str) -> R<ValType> {
         "i64" => ValType::I64,
         "f32" => ValType::F32,
         "f64" => ValType::F64,
-        "funcref" => ValType::FuncRef,
-        "externref" => ValType::ExternRef,
-        "exnref" => ValType::ExnRef,
+        "funcref" => ValType::FUNCREF,
+        "externref" => ValType::EXTERNREF,
+        "exnref" => ValType::EXNREF,
         "v128" => ValType::V128,
         _ => return Err(format!("unexpected token {s}")),
     })
@@ -148,9 +148,9 @@ fn val_type(s: &str) -> R<ValType> {
 
 fn ref_type(s: &str) -> R<ValType> {
     match s {
-        "funcref" => Ok(ValType::FuncRef),
-        "externref" => Ok(ValType::ExternRef),
-        "exnref" => Ok(ValType::ExnRef),
+        "funcref" => Ok(ValType::FUNCREF),
+        "externref" => Ok(ValType::EXTERNREF),
+        "exnref" => Ok(ValType::EXNREF),
         _ => Err(format!("unexpected token {s}")),
     }
 }
@@ -161,10 +161,11 @@ fn vt_byte(t: ValType) -> u8 {
         ValType::I64 => 0x7e,
         ValType::F32 => 0x7d,
         ValType::F64 => 0x7c,
-        ValType::FuncRef => 0x70,
-        ValType::ExternRef => 0x6f,
-        ValType::ExnRef => 0x69,
+        ValType::FUNCREF => 0x70,
+        ValType::EXTERNREF => 0x6f,
+        ValType::EXNREF => 0x69,
         ValType::V128 => 0x7b,
+        ValType::Ref(_) => 0x70,
     }
 }
 
@@ -1263,7 +1264,7 @@ impl Ctx {
                 let mut lim = Vec::new();
                 Self::limits(c, &mut lim)?;
                 let t = ref_type(c.atom()?)?;
-                if t == ValType::ExternRef {
+                if t == ValType::EXTERNREF {
                     self.features |= F_REF_TYPES;
                 }
                 out.push(vt_byte(t));
@@ -1306,7 +1307,7 @@ impl Ctx {
             let mut items = Vec::new();
             let exprs = matches!(ec.peek(), Some(Sx::List(..)));
             let n = self.elem_items(&mut ec, exprs, &mut items)?;
-            if t == ValType::ExternRef {
+            if t == ValType::EXTERNREF {
                 self.features |= F_REF_TYPES;
             }
             tables.add(|o| {
@@ -1317,7 +1318,7 @@ impl Ctx {
             });
             let mut b = Vec::new();
             let offset = [0x41u8, 0x00, 0x0b];
-            if !exprs && idx == 0 && t == ValType::FuncRef {
+            if !exprs && idx == 0 && t == ValType::FUNCREF {
                 b.push(0);
                 b.extend_from_slice(&offset);
             } else if !exprs {
@@ -1340,7 +1341,7 @@ impl Ctx {
         Self::limits(c, &mut lim)?;
         let t = ref_type(c.atom()?)?;
         c.end()?;
-        if t == ValType::ExternRef {
+        if t == ValType::EXTERNREF {
             self.features |= F_REF_TYPES;
         }
         tables.add(|o| {
@@ -1466,7 +1467,7 @@ impl Ctx {
         let (ty, exprs) = match c.peek_atom() {
             Some("func") => {
                 c.next();
-                (ValType::FuncRef, false)
+                (ValType::FUNCREF, false)
             }
             Some(a) if ref_type(a).is_ok() => {
                 c.next();
@@ -1476,7 +1477,7 @@ impl Ctx {
                 if !matches!(mode, Mode::Active(_)) && !c.done() {
                     return e("unexpected token");
                 }
-                (ValType::FuncRef, false)
+                (ValType::FUNCREF, false)
             }
         };
         let mut items = Vec::new();
@@ -1484,7 +1485,7 @@ impl Ctx {
         if !matches!(mode, Mode::Active(0)) || exprs {
             self.features |= F_BULK;
         }
-        if ty == ValType::ExternRef || exprs {
+        if ty == ValType::EXTERNREF || exprs {
             self.features |= F_REF_TYPES;
         }
         match mode {
@@ -1492,7 +1493,7 @@ impl Ctx {
                 if t == 0 && !exprs {
                     out.push(0);
                     out.extend_from_slice(&offset);
-                } else if t == 0 && ty == ValType::FuncRef {
+                } else if t == 0 && ty == ValType::FUNCREF {
                     out.push(4);
                     out.extend_from_slice(&offset);
                 } else if !exprs {

@@ -264,9 +264,9 @@ impl<M: Deref<Target = Module>> Store<M> {
         let refs = |r: &mut Reach, ty: ValType, slots: &[u64], found: &mut dyn FnMut(Reached)| {
             for &s in slots.iter().filter(|s| **s != NULL_REF) {
                 match ty {
-                    ValType::FuncRef => self.mark_item(r, Item::Func(s as u32), found),
-                    ValType::ExternRef => found(Reached::ExternRef(s)),
-                    ValType::ExnRef => self.mark_item(r, Item::Exn(s as u32), found),
+                    ValType::FUNCREF => self.mark_item(r, Item::Func(s as u32), found),
+                    ValType::EXTERNREF => found(Reached::ExternRef(s)),
+                    ValType::EXNREF => self.mark_item(r, Item::Exn(s as u32), found),
                     _ => {}
                 }
             }

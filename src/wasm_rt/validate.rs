@@ -180,7 +180,7 @@ pub(crate) fn validate_module(m: &mut Module, bodies: &[RawBody]) -> Result<(), 
         feats |= FEATURE_MULTI_VALUE;
     }
     if m.tables.len() > 1
-        || m.tables.iter().any(|t| t.elem == ValType::ExternRef)
+        || m.tables.iter().any(|t| t.elem == ValType::EXTERNREF)
         || m.globals.iter().any(|g| g.ty.is_ref())
         || m.types
             .iter()
@@ -241,7 +241,7 @@ fn check_const(
                 if f as usize >= m.funcs.len() {
                     return err("unknown function");
                 }
-                stack.push(ValType::FuncRef);
+                stack.push(ValType::FUNCREF);
             }
             ConstOp::GlobalGet(g) => {
                 let gt = m
@@ -1018,7 +1018,7 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
             c.set_unreachable();
         }
         0x0a => {
-            c.pop_expect(ValType::ExnRef)?;
+            c.pop_expect(ValType::EXNREF)?;
             c.features |= FEATURE_EXCEPTIONS;
             c.emit(Op::ThrowRef);
             c.set_unreachable();
@@ -1050,7 +1050,7 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
                     None => Vec::new(),
                 };
                 if push_ref {
-                    want.push(ValType::ExnRef);
+                    want.push(ValType::EXNREF);
                 }
                 if Checker::label_types(c.label(l)?) != want.as_slice() {
                     return err("type mismatch");
@@ -1145,7 +1145,7 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
         0x11 => {
             let ty = r.u32()?;
             let table = r.u32()?;
-            if c.table_elem(table)? != ValType::FuncRef {
+            if c.table_elem(table)? != ValType::FUNCREF {
                 return err("type mismatch");
             }
             let ft =
@@ -1173,7 +1173,7 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
         0x13 => {
             let ty = r.u32()?;
             let table = r.u32()?;
-            if c.table_elem(table)? != ValType::FuncRef {
+            if c.table_elem(table)? != ValType::FUNCREF {
                 return err("type mismatch");
             }
             let ft =
@@ -1378,7 +1378,7 @@ fn step(c: &mut Checker, r: &mut Reader, op: u8) -> Result<(), WasmRtError> {
             if !c.refs.get(f as usize).copied().unwrap_or(false) {
                 return err("undeclared function reference");
             }
-            c.push(ValType::FuncRef);
+            c.push(ValType::FUNCREF);
             c.emit(Op::RefFunc(f));
         }
         0xfc => {

@@ -38,8 +38,8 @@
 
 use super::*;
 use crate::wasm_rt::{
-    Extern, FuncType, GlobalType, ImportDesc, InstantiateError, Module, Store, TableType, Val,
-    ValType, WasmRtError,
+    Extern, Family, FuncType, GlobalType, HeapType, ImportDesc, InstantiateError, Module, Store,
+    TableType, Val, ValType, WasmRtError, anyref,
 };
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
@@ -67,7 +67,7 @@ const WASM_EXN_ADDR: &str = "\u{0}exnaddr";
 
 /// Whether a value type never crosses the JS boundary (`v128`, `exnref`).
 fn js_opaque(t: ValType) -> bool {
-    matches!(t, ValType::V128 | ValType::ExnRef)
+    matches!(t, ValType::V128 | ValType::EXNREF)
 }
 
 /// Whether a function type mentions a type that cannot cross the JS
@@ -124,7 +124,7 @@ impl WasmState {
         let mut store = Store::new(limits);
         let js_tag = store
             .alloc_tag(FuncType {
-                params: alloc::vec![ValType::ExternRef],
+                params: alloc::vec![ValType::EXTERNREF],
                 results: Vec::new(),
             })
             .unwrap_or(0);
@@ -343,9 +343,17 @@ fn val_type_name(t: ValType) -> &'static str {
         ValType::F32 => "f32",
         ValType::F64 => "f64",
         ValType::V128 => "v128",
-        ValType::FuncRef => "funcref",
-        ValType::ExternRef => "externref",
-        ValType::ExnRef => "exnref",
+        ValType::Ref(rt) => match rt.heap {
+            HeapType::Func | HeapType::NoFunc | HeapType::DefFunc(_) => "funcref",
+            HeapType::Extern | HeapType::NoExtern => "externref",
+            HeapType::Exn | HeapType::NoExn => "exnref",
+            HeapType::Eq => "eqref",
+            HeapType::I31 => "i31ref",
+            HeapType::Struct | HeapType::DefStruct(_) => "structref",
+            HeapType::Array | HeapType::DefArray(_) => "arrayref",
+            HeapType::None => "nullref",
+            HeapType::Any => "anyref",
+        },
     }
 }
 
@@ -356,8 +364,8 @@ fn parse_val_type(s: &str) -> Option<ValType> {
         "i64" => ValType::I64,
         "f32" => ValType::F32,
         "f64" => ValType::F64,
-        "externref" => ValType::ExternRef,
-        "anyfunc" | "funcref" => ValType::FuncRef,
+        "externref" => ValType::EXTERNREF,
+        "anyfunc" | "funcref" => ValType::FUNCREF,
         _ => return None,
     })
 }
@@ -528,25 +536,55 @@ impl Interp {
                 Val::F64(self.realm.to_number(n))
             }
             ValType::I64 => Val::I64(self.wasm_to_bigint64(v)?),
-            ValType::V128 | ValType::ExnRef => return Err(self.wasm_type_error(V128_JS)),
-            ValType::ExternRef => {
+            ValType::V128 => return Err(self.wasm_type_error(V128_JS)),
+            ValType::Ref(rt) => {
                 if v.is_null() {
-                    Val::ExternRef(None)
-                } else {
-                    Val::ExternRef(Some(self.wasm_extern_token(v)))
+                    if !rt.nullable {
+                        return Err(self
+                            .wasm_type_error("null is not a value of a non-null reference type"));
+                    }
+                    return Ok(Val::default_of(t));
                 }
-            }
-            ValType::FuncRef => {
-                if v.is_null() {
-                    Val::FuncRef(None)
-                } else {
-                    let a = self.wasm_exported_func_addr(v).ok_or_else(|| {
-                        self.wasm_type_error("funcref value must be null or an exported function")
-                    })?;
-                    Val::FuncRef(Some(a))
+                match rt.heap.family() {
+                    Family::Exn => return Err(self.wasm_type_error(V128_JS)),
+                    Family::Extern => Val::ExternRef(Some(self.wasm_extern_token(v))),
+                    Family::Func => {
+                        let a = self.wasm_exported_func_addr(v).ok_or_else(|| {
+                            self.wasm_type_error(
+                                "funcref value must be null or an exported function",
+                            )
+                        })?;
+                        if let HeapType::DefFunc(id) = rt.heap
+                            && !self.wasm.store.func_has_type(a, id)
+                        {
+                            return Err(self.wasm_type_error("function has the wrong type"));
+                        }
+                        Val::FuncRef(Some(a))
+                    }
+                    Family::Any => self.wasm_js_to_anyref(v, rt.heap)?,
                 }
             }
         })
+    }
+
+    /// `ToWebAssemblyValue` for a non-null JS value and an internal
+    /// (`anyref`-hierarchy) heap type: an integral Number in the 31-bit
+    /// range is an `i31`; any other value (for `any` only) enters as a host
+    /// reference, as `any.convert_extern` would make it.
+    fn wasm_js_to_anyref(&mut self, v: NanBox, heap: HeapType) -> Result<Val, ExecError> {
+        if matches!(heap, HeapType::Any | HeapType::Eq | HeapType::I31)
+            && let Some(n) = v.as_number()
+            && crate::common::FloatExt::fract(n) == 0.0
+            && (-1_073_741_824.0..=1_073_741_823.0).contains(&n)
+            && !(n == 0.0 && n.is_sign_negative())
+        {
+            return Ok(Val::AnyRef(Some(anyref::i31(n as i32 as u32))));
+        }
+        if heap == HeapType::Any {
+            let token = self.wasm_extern_token(v);
+            return Ok(Val::AnyRef(Some(anyref::internalize(token))));
+        }
+        Err(self.wasm_type_error("value is not of the expected reference type"))
     }
 
     /// `ToBigInt64`: a `BigInt` (or boolean / numeric string) wrapped to 64
@@ -558,7 +596,7 @@ impl Interp {
     /// `DefaultValue(t)`: zero, `ref.null func`, or — for `externref` — the
     /// JS `undefined` (the JS API's default for a missing argument).
     fn wasm_default_value(&mut self, t: ValType) -> Val {
-        if t == ValType::ExternRef {
+        if t == ValType::EXTERNREF {
             Val::ExternRef(Some(self.wasm_extern_token(NanBox::undefined())))
         } else {
             Val::default_of(t)
@@ -1762,8 +1800,8 @@ impl Interp {
                     let ok = match gt.ty {
                         ValType::I64 => is_big,
                         ValType::I32 | ValType::F32 | ValType::F64 => v.as_number().is_some(),
-                        ValType::FuncRef | ValType::ExternRef => true,
-                        ValType::V128 | ValType::ExnRef => false,
+                        ValType::V128 => false,
+                        ValType::Ref(rt) => rt.heap.family() != Family::Exn,
                     };
                     if !ok {
                         return Err(self
@@ -2106,6 +2144,10 @@ impl Interp {
                 // `%AbstractModuleSource%` (whose `@@toStringTag` getter
                 // answers "WebAssembly.Module" for a module).
                 let (ams, ams_proto) = self.module_source_intrinsic();
+                // (Built this early, before `Object.prototype` was linked.)
+                if self.realm.object_proto(ams_proto).is_none() {
+                    self.realm.set_object_proto(ams_proto, Some(obj_proto));
+                }
                 self.realm.set_object_proto(ctor, Some(ams));
                 self.realm.set_object_proto(proto, Some(ams_proto));
                 for (s, id, len) in [

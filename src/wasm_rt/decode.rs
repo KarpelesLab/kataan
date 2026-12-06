@@ -185,9 +185,9 @@ pub(crate) fn val_type(b: u8) -> Result<ValType, WasmRtError> {
         0x7e => ValType::I64,
         0x7d => ValType::F32,
         0x7c => ValType::F64,
-        0x70 => ValType::FuncRef,
-        0x6f => ValType::ExternRef,
-        0x69 => ValType::ExnRef,
+        0x70 => ValType::FUNCREF,
+        0x6f => ValType::EXTERNREF,
+        0x69 => ValType::EXNREF,
         0x7b => ValType::V128,
         _ => return err("malformed value type"),
     })
@@ -195,9 +195,9 @@ pub(crate) fn val_type(b: u8) -> Result<ValType, WasmRtError> {
 
 pub(crate) fn ref_type(b: u8) -> Result<ValType, WasmRtError> {
     match b {
-        0x70 => Ok(ValType::FuncRef),
-        0x6f => Ok(ValType::ExternRef),
-        0x69 => Ok(ValType::ExnRef),
+        0x70 => Ok(ValType::FUNCREF),
+        0x6f => Ok(ValType::EXTERNREF),
+        0x69 => Ok(ValType::EXNREF),
         _ => err("malformed reference type"),
     }
 }
@@ -550,14 +550,14 @@ fn elem_segment(s: &mut Reader) -> Result<ElemSegment, WasmRtError> {
     };
     // Forms 0 and 4 have an implicit `funcref`; the others an explicit kind.
     let ty = if flags & 3 == 0 {
-        ValType::FuncRef
+        ValType::FUNCREF
     } else if exprs {
         ref_type(s.byte()?)?
     } else {
         if s.byte()? != 0x00 {
             return err("malformed element kind");
         }
-        ValType::FuncRef
+        ValType::FUNCREF
     };
     let n = s.count()?;
     let mut items = Vec::with_capacity(n.min(MAX_RESERVE));

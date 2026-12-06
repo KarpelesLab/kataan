@@ -40,6 +40,7 @@ mod exec;
 mod gc;
 mod num;
 mod simd;
+mod types;
 mod validate;
 
 pub use compat::{HostFunc, Instance, InstanceState};
@@ -49,6 +50,7 @@ pub use exec::{
     StoreHost, lone_agent_atomic,
 };
 pub use gc::{Reach, Reached, StoreStats};
+pub use types::{Family, HeapType, RefType};
 
 /// A decode, validation, link or execution error (a static description).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,8 +99,8 @@ pub const FEATURE_RELAXED_SIMD: u32 = 2048;
 /// The bit pattern of a null reference in the engine's untyped value slots.
 pub(crate) const NULL_REF: u64 = u64::MAX;
 
-/// A WebAssembly value: the numeric core plus the two reference types
-/// (`funcref`/`externref`) from the reference-types proposal.
+/// A WebAssembly value: the numeric core, `v128`, and references (one
+/// variant per reference hierarchy).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Val {
     /// 32-bit integer (sign-agnostic; ops pick the interpretation).
@@ -114,17 +116,63 @@ pub enum Val {
     /// index; in a shared [`Store`] it is the store-wide function address.
     FuncRef(Option<u32>),
     /// An `externref`: `Some(host_id)` (an opaque token the host maps to a JS
-    /// value) or `None` for `ref.null extern`.
+    /// value) or `None` for `ref.null extern`. An internal reference
+    /// converted with `extern.convert_any` keeps its `anyref` bits.
     ExternRef(Option<u64>),
     /// An `exnref`: `Some(exception address)` in the store, or `None` for
     /// `ref.null exn`.
     ExnRef(Option<u32>),
+    /// An internal reference (`anyref` and below): `Some(bits)` — an `i31`,
+    /// a struct or array in the store, or a host reference converted with
+    /// `any.convert_extern` (see [`anyref`]) — or `None` for null.
+    AnyRef(Option<u64>),
     /// A 128-bit vector (lane 0 in the least significant bits).
     V128(u128),
 }
 
+/// The encoding of internal (`anyref`) references in a value slot: a tag in
+/// the top bits, so the kind of a reference is known from its bits alone.
+pub mod anyref {
+    /// Tag of an `i31`: the low 31 bits are the value.
+    pub const I31: u64 = 0x4000_0000_0000_0000;
+    /// Tag of a struct or array: the low 32 bits are its store address.
+    pub const OBJ: u64 = 0x2000_0000_0000_0000;
+    /// Tag of an external reference internalized by `any.convert_extern`:
+    /// the low bits are the `externref` token.
+    pub const HOST: u64 = 0x1000_0000_0000_0000;
+    /// The tag bits.
+    pub const TAG: u64 = 0x7000_0000_0000_0000;
+
+    /// `ref.i31`: the low 31 bits of `v`.
+    #[must_use]
+    pub fn i31(v: u32) -> u64 {
+        I31 | u64::from(v & 0x7fff_ffff)
+    }
+
+    /// `any.convert_extern` of a non-null `externref` token.
+    #[must_use]
+    pub fn internalize(token: u64) -> u64 {
+        if token & TAG == I31 || token & TAG == OBJ {
+            token
+        } else {
+            HOST | token
+        }
+    }
+
+    /// `extern.convert_any` of a non-null `anyref`.
+    #[must_use]
+    pub fn externalize(bits: u64) -> u64 {
+        if bits & TAG == HOST {
+            bits & !TAG
+        } else {
+            bits
+        }
+    }
+}
+
 impl Val {
-    /// The value type of this runtime value.
+    /// The value type of this runtime value (for a reference: its
+    /// hierarchy's nullable top type).
     #[must_use]
     pub fn val_type(self) -> ValType {
         match self {
@@ -132,17 +180,51 @@ impl Val {
             Val::I64(_) => ValType::I64,
             Val::F32(_) => ValType::F32,
             Val::F64(_) => ValType::F64,
-            Val::FuncRef(_) => ValType::FuncRef,
-            Val::ExternRef(_) => ValType::ExternRef,
-            Val::ExnRef(_) => ValType::ExnRef,
+            Val::FuncRef(_) => ValType::FUNCREF,
+            Val::ExternRef(_) => ValType::EXTERNREF,
+            Val::ExnRef(_) => ValType::EXNREF,
+            Val::AnyRef(_) => ValType::ANYREF,
             Val::V128(_) => ValType::V128,
         }
     }
 
-    /// Whether this value is a reference type (`funcref`/`externref`).
+    /// Whether this value is a reference.
     #[must_use]
     pub fn is_ref(self) -> bool {
-        matches!(self, Val::FuncRef(_) | Val::ExternRef(_) | Val::ExnRef(_))
+        matches!(
+            self,
+            Val::FuncRef(_) | Val::ExternRef(_) | Val::ExnRef(_) | Val::AnyRef(_)
+        )
+    }
+
+    /// Whether this is a null reference.
+    #[must_use]
+    pub fn is_null(self) -> bool {
+        matches!(
+            self,
+            Val::FuncRef(None) | Val::ExternRef(None) | Val::ExnRef(None) | Val::AnyRef(None)
+        )
+    }
+
+    /// Whether this value can be stored where type `t` is expected, judged
+    /// by kind: the same numeric type, or a reference of `t`'s hierarchy
+    /// (null only when `t` is nullable). Concrete defined types are the
+    /// store's to check.
+    #[must_use]
+    pub fn fits(self, t: ValType) -> bool {
+        match (self, t) {
+            (v, ValType::Ref(rt)) => {
+                let fam = match v {
+                    Val::FuncRef(_) => Family::Func,
+                    Val::ExternRef(_) => Family::Extern,
+                    Val::ExnRef(_) => Family::Exn,
+                    Val::AnyRef(_) => Family::Any,
+                    _ => return false,
+                };
+                fam == rt.heap.family() && (rt.nullable || !v.is_null())
+            }
+            (v, t) => v.val_type() == t,
+        }
     }
 
     /// The zero / null value of type `t` (a fresh local, a new table slot).
@@ -153,10 +235,13 @@ impl Val {
             ValType::I64 => Val::I64(0),
             ValType::F32 => Val::F32(0.0),
             ValType::F64 => Val::F64(0.0),
-            ValType::FuncRef => Val::FuncRef(None),
-            ValType::ExternRef => Val::ExternRef(None),
-            ValType::ExnRef => Val::ExnRef(None),
             ValType::V128 => Val::V128(0),
+            ValType::Ref(rt) => match rt.heap.family() {
+                Family::Func => Val::FuncRef(None),
+                Family::Extern => Val::ExternRef(None),
+                Family::Exn => Val::ExnRef(None),
+                Family::Any => Val::AnyRef(None),
+            },
         }
     }
 
@@ -209,7 +294,7 @@ impl Val {
             Val::F32(v) => u64::from(v.to_bits()),
             Val::F64(v) => v.to_bits(),
             Val::FuncRef(f) => f.map_or(NULL_REF, u64::from),
-            Val::ExternRef(e) => e.unwrap_or(NULL_REF),
+            Val::ExternRef(e) | Val::AnyRef(e) => e.unwrap_or(NULL_REF),
             Val::ExnRef(e) => e.map_or(NULL_REF, u64::from),
             Val::V128(v) => v as u64,
         }
@@ -217,15 +302,19 @@ impl Val {
 
     /// Reinterprets an untyped slot as a value of type `t`.
     pub(crate) fn from_slot(s: u64, t: ValType) -> Val {
+        let opt = |s: u64| if s == NULL_REF { None } else { Some(s) };
         match t {
             ValType::I32 => Val::I32(s as u32 as i32),
             ValType::I64 => Val::I64(s as i64),
             ValType::F32 => Val::F32(f32::from_bits(s as u32)),
             ValType::F64 => Val::F64(f64::from_bits(s)),
-            ValType::FuncRef => Val::FuncRef(if s == NULL_REF { None } else { Some(s as u32) }),
-            ValType::ExternRef => Val::ExternRef(if s == NULL_REF { None } else { Some(s) }),
-            ValType::ExnRef => Val::ExnRef(if s == NULL_REF { None } else { Some(s as u32) }),
             ValType::V128 => Val::V128(u128::from(s)),
+            ValType::Ref(rt) => match rt.heap.family() {
+                Family::Func => Val::FuncRef(opt(s).map(|s| s as u32)),
+                Family::Extern => Val::ExternRef(opt(s)),
+                Family::Exn => Val::ExnRef(opt(s).map(|s| s as u32)),
+                Family::Any => Val::AnyRef(opt(s)),
+            },
         }
     }
 
@@ -241,7 +330,9 @@ impl Val {
             // Reference values have no numeric image; the JS boundary marshals
             // them via the host-id side table, so a bare `to_nanbox` maps every
             // reference (null or not) to `null` as a safe fallback.
-            Val::FuncRef(_) | Val::ExternRef(_) | Val::ExnRef(_) => crate::nanbox::NanBox::null(),
+            Val::FuncRef(_) | Val::ExternRef(_) | Val::ExnRef(_) | Val::AnyRef(_) => {
+                crate::nanbox::NanBox::null()
+            }
             // A `v128` never crosses the JS boundary (the JS API throws).
             Val::V128(_) => crate::nanbox::NanBox::undefined(),
         }
@@ -273,9 +364,7 @@ impl Val {
             ValType::I64 => Val::I64(n as i64),
             ValType::F32 => Val::F32(n as f32),
             ValType::F64 => Val::F64(n),
-            ValType::FuncRef | ValType::ExternRef | ValType::ExnRef | ValType::V128 => {
-                return None;
-            }
+            ValType::Ref(_) | ValType::V128 => return None,
         })
     }
 }
@@ -291,24 +380,35 @@ pub enum ValType {
     F32,
     /// `f64`
     F64,
-    /// `funcref` (a reference to a function, or null)
-    FuncRef,
-    /// `externref` (an opaque host reference, or null)
-    ExternRef,
-    /// `exnref` (a caught exception, or null)
-    ExnRef,
     /// `v128` (a 128-bit SIMD vector)
     V128,
+    /// A reference type.
+    Ref(RefType),
 }
 
 impl ValType {
-    /// Whether this is a reference type (`funcref`/`externref`).
+    /// `funcref` (`(ref null func)`).
+    pub const FUNCREF: ValType = ValType::Ref(RefType::null(HeapType::Func));
+    /// `externref` (`(ref null extern)`).
+    pub const EXTERNREF: ValType = ValType::Ref(RefType::null(HeapType::Extern));
+    /// `exnref` (`(ref null exn)`).
+    pub const EXNREF: ValType = ValType::Ref(RefType::null(HeapType::Exn));
+    /// `anyref` (`(ref null any)`).
+    pub const ANYREF: ValType = ValType::Ref(RefType::null(HeapType::Any));
+
+    /// Whether this is a reference type.
     #[must_use]
     pub fn is_ref(self) -> bool {
-        matches!(
-            self,
-            ValType::FuncRef | ValType::ExternRef | ValType::ExnRef
-        )
+        matches!(self, ValType::Ref(_))
+    }
+
+    /// The reference type, if this is one.
+    #[must_use]
+    pub fn as_ref_type(self) -> Option<RefType> {
+        match self {
+            ValType::Ref(rt) => Some(rt),
+            _ => None,
+        }
     }
 
     /// Whether this is a numeric type.
@@ -317,15 +417,49 @@ impl ValType {
         !self.is_ref() && self != ValType::V128
     }
 
+    /// Whether a local of this type has a default value (everything but a
+    /// non-null reference).
+    #[must_use]
+    pub fn defaultable(self) -> bool {
+        !matches!(
+            self,
+            ValType::Ref(RefType {
+                nullable: false,
+                ..
+            })
+        )
+    }
+
     /// The number of 64-bit interpreter slots a value of this type occupies.
     #[must_use]
     pub fn width(self) -> usize {
         if self == ValType::V128 { 2 } else { 1 }
     }
+
+    /// This type with every defined heap type's index replaced by `f(index)`.
+    #[must_use]
+    pub fn map_def(self, f: impl FnOnce(u32) -> u32) -> ValType {
+        match self {
+            ValType::Ref(rt) => ValType::Ref(RefType {
+                nullable: rt.nullable,
+                heap: rt.heap.map_def(f),
+            }),
+            t => t,
+        }
+    }
+
+    /// Whether `self <: other` (numeric types only match themselves;
+    /// `def_sub` decides between two defined types).
+    pub fn sub_of(self, other: ValType, def_sub: &dyn Fn(u32, u32) -> bool) -> bool {
+        match (self, other) {
+            (ValType::Ref(a), ValType::Ref(b)) => a.sub_of(b, def_sub),
+            (a, b) => a == b,
+        }
+    }
 }
 
 /// A function type `(params) -> (results)`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct FuncType {
     /// Parameter types.
     pub params: Vec<ValType>,

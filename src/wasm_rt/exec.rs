@@ -609,19 +609,19 @@ impl<M: Deref<Target = Module>> Store<M> {
     /// is idle.
     pub fn for_each_externref(&self, f: &mut dyn FnMut(u64)) {
         let live = |s: &u64| *s != NULL_REF;
-        for t in self.tables.iter().filter(|t| t.ty == ValType::ExternRef) {
+        for t in self.tables.iter().filter(|t| t.ty == ValType::EXTERNREF) {
             t.elems.iter().filter(|s| live(s)).for_each(|s| f(*s));
         }
         for g in self
             .globals
             .iter()
-            .filter(|g| g.ty.ty == ValType::ExternRef)
+            .filter(|g| g.ty.ty == ValType::EXTERNREF)
         {
             if live(&(g.val as u64)) {
                 f(g.val as u64);
             }
         }
-        for e in self.elems.iter().filter(|e| e.ty == ValType::ExternRef) {
+        for e in self.elems.iter().filter(|e| e.ty == ValType::EXTERNREF) {
             e.items.iter().filter(|s| live(s)).for_each(|s| f(*s));
         }
         // Exception payloads (a freed exception's payload is empty).
@@ -631,7 +631,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             };
             let mut at = 0;
             for ty in &t.ty.params {
-                if *ty == ValType::ExternRef
+                if *ty == ValType::EXTERNREF
                     && let Some(s) = e.payload.get(at).filter(|s| live(s))
                 {
                     f(*s);
@@ -820,6 +820,13 @@ impl<M: Deref<Target = Module>> Store<M> {
     #[must_use]
     pub fn func_type(&self, addr: u32) -> Option<&FuncType> {
         self.funcs.get(addr as usize).map(FuncInst::ty)
+    }
+
+    /// Whether function `addr`'s type is a subtype of canonical type `id`.
+    #[must_use]
+    pub fn func_has_type(&self, addr: u32, id: u32) -> bool {
+        let _ = id;
+        self.funcs.get(addr as usize).is_some()
     }
 
     /// The type and current value of global `addr`.

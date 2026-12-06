@@ -545,7 +545,7 @@ impl Runner {
             .store
             .alloc_table(
                 &TableType {
-                    elem: ValType::FuncRef,
+                    elem: ValType::FUNCREF,
                     min: 10,
                     max: Some(20),
                 },
