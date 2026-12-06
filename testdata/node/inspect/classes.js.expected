@@ -1,0 +1,55 @@
+Foo {}
+Bar { x: 1, y: 'two' }
+Baz { x: 1, y: 'two', z: [ 3 ] }
+[ Foo {}, Bar { x: 1, y: 'two' } ]
+{ foo: Foo {}, nested: { bar: Bar { x: 1, y: 'two' } } }
+{ a: { b: { c: [Bar] } } }
+{ a: { b: { c: [Object] } } }
+[Bar]
+Tagged [TagName] {}
+SameTag {}
+{ a: 1, [Symbol(Symbol.toStringTag)]: 'OwnTag' }
+Object [HiddenTag] { a: 1 }
+[Object: null prototype] [NP] {}
+OldStyle { v: 1 }
+OldStyle { v: 1 }
+{}
+{}
+[class Foo]
+[class Bar]
+[class Baz extends Bar]
+[class (anonymous)]
+[class (anonymous) extends Foo]
+[Function: named]
+[Function (anonymous)]
+[Function (anonymous)]
+[AsyncFunction: af]
+[AsyncFunction (anonymous)]
+[GeneratorFunction: gen]
+[AsyncGeneratorFunction: agen]
+[Function: wp] { prop: 1, other: 'x' }
+[class CP] { staticVal: 3 }
+[class WithStatic] { s: 1 }
+[Function: bound orig]
+[Function: max]
+[Function: Object]
+[ [Function: Array], [Function: Map], [Function: Promise] ]
+[Function (null prototype): npf]
+[class NPC extends [null prototype]]
+[Function (anonymous)]
+{
+  method: [Function: method],
+  am: [AsyncFunction: am],
+  gm: [GeneratorFunction: gm],
+  g: [Getter]
+}
+Foo {}
+Array {}
+S S
+Shape { kind: 'shape' }
+Point { x: 3, y: 4 }
+Point { x: 3, y: 4 }
+Priv { pub: 2 }
+{ a: 1 }
+[Object: null prototype] { constructor: [class Foo] }
+Weird {}

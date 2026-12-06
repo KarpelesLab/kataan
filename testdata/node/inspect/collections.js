@@ -1,0 +1,86 @@
+// Map / Set / WeakMap / WeakSet / Promise / boxed primitives / Date / RegExp.
+const util = require('util');
+console.log(new Map());
+console.log(new Set());
+console.log(new Map([['a', 1], ['b', { c: 2 }]]));
+console.log(new Set([1, 'two', [3], { four: 4 }]));
+console.log(new Map([[{ k: 1 }, new Set([1])], [[1, 2], new Map([['x', 'y']])]]));
+console.log({ m: new Map([['a', new Map([['b', new Map([['c', 1]])]])]]) });
+console.log(util.inspect(new Map([['a', { b: { c: { d: 1 } } }]])));
+const bigMap = new Map();
+for (let i = 0; i < 30; i++) bigMap.set('key' + i, i);
+console.log(bigMap);
+const bigSet = new Set();
+for (let i = 0; i < 120; i++) bigSet.add(i);
+console.log(bigSet);
+console.log(util.inspect(new Set([1, 2, 3, 4, 5]), { maxArrayLength: 2 }));
+console.log(util.inspect(new Map([[1, 2], [3, 4], [5, 6]]), { maxArrayLength: 1 }));
+const mapExtra = new Map([['a', 1]]);
+mapExtra.extra = true;
+console.log(mapExtra);
+const setExtra = new Set();
+setExtra.extra = true;
+console.log(setExtra);
+class MyMap extends Map {}
+console.log(new MyMap([[1, 2]]));
+console.log(new MyMap());
+class MySet extends Set {}
+console.log(new MySet([1]));
+console.log(new WeakMap());
+console.log(new WeakSet());
+const wm = new WeakMap();
+wm.set({}, 1);
+console.log(wm);
+console.log(util.inspect(new WeakMap([[{}, 1]])));
+console.log(Promise.resolve(42));
+console.log(Promise.resolve({ a: [1, 2] }));
+const rejected = Promise.reject(new Error('nope'));
+rejected.catch(() => {});
+const rejectedPlain = Promise.reject('plain');
+rejectedPlain.catch(() => {});
+console.log(rejectedPlain);
+console.log(new Promise(() => {}));
+const pExtra = Promise.resolve(1);
+pExtra.extra = 'x';
+console.log(pExtra);
+console.log([Promise.resolve(undefined), Promise.resolve(null)]);
+class MyPromise extends Promise {}
+console.log(MyPromise.resolve(5));
+console.log(new Number(3), new Number(-0), new String('str'), new Boolean(false));
+console.log(Object(Symbol('boxsym')), Object(10n));
+const boxedExtra = new Number(7);
+boxedExtra.extra = 1;
+console.log(boxedExtra);
+const strExtra = new String('ab');
+strExtra.more = 2;
+console.log(strExtra);
+console.log([new String(''), new Number(NaN)]);
+class MyNum extends Number {}
+console.log(new MyNum(4));
+console.log(new Date(0));
+console.log(new Date(1700000000123));
+console.log(new Date(NaN));
+console.log([new Date(86400000)]);
+const dExtra = new Date(0);
+dExtra.note = 'epoch';
+console.log(dExtra);
+class MyDate extends Date {}
+console.log(new MyDate(0));
+console.log(/abc/gi);
+console.log(/a\/b[c]/);
+console.log(new RegExp('x', 'y'));
+console.log(new RegExp('\n'));
+console.log(new RegExp(''));
+const reExtra = /re/;
+reExtra.extra = 1;
+console.log(reExtra);
+class MyRe extends RegExp {}
+console.log(new MyRe('z', 'g'));
+console.log({ re: /x/m, d: new Date(1e12), m: new Map(), s: new Set([1]) });
+console.log(new Map([['long key number one', 'long value number one'], ['long key number two', 'long value number two']]));
+console.log(util.inspect(new Map([['a', 1]]), { showHidden: true }));
+console.log(new Set([new Set([new Set([new Set([1])])])]));
+console.log(util.inspect(new Map([['b', 1]]), { depth: 0 }));
+console.log(util.inspect({ m: new Map([['b', 1]]) }, { depth: 0 }));
+console.log(util.inspect({ s: new Set([1]), a: [1], o: { x: 1 }, d: new Date(0) }, { depth: 0 }));
+console.log(Object.create(Map.prototype) instanceof Map);

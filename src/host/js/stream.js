@@ -53,6 +53,11 @@ function ReadableState(opts, isDuplex) {
   this.emitClose = opts.emitClose !== false;
   this.pipes = [];
   this.dataEmitted = false;
+  // Set while `_read` runs (and until the first read): a chunk pushed then
+  // is buffered and delivered by the flow. Outside it, a chunk pushed into
+  // an empty, flowing stream with `data` listeners is emitted at once,
+  // inside `push()` — as Node delivers writes through a Transform.
+  this.sync = true;
   if (opts.encoding) this.setEncoding(opts.encoding);
 }
 ReadableState.prototype.setEncoding = function (enc) {
@@ -86,9 +91,15 @@ function addChunk(stream, state, chunk, front) {
     chunk = typeof chunk === "string" ? chunk : state.decoder.write(chunk);
     if (chunk === "") return;
   }
-  state.length += chunkLen(state, chunk);
-  if (front) state.buffer.unshift(chunk); else state.buffer.push(chunk);
-  if (state.readableListening) emitReadableSoon(stream, state);
+  if (state.flowing && state.length === 0 && !state.sync && !front &&
+      stream.listenerCount("data") > 0) {
+    state.dataEmitted = true;
+    stream.emit("data", chunk);
+  } else {
+    state.length += chunkLen(state, chunk);
+    if (front) state.buffer.unshift(chunk); else state.buffer.push(chunk);
+    if (state.readableListening) emitReadableSoon(stream, state);
+  }
   scheduleFlow(stream, state);
 }
 
@@ -135,11 +146,13 @@ function maybeRead(stream, state) {
   if (state.reading || state.ended || state.destroyed || state.length >= state.highWaterMark) return;
   state.reading = true;
   var before = state.length;
+  state.sync = true;
   try {
     stream._read(state.highWaterMark);
   } catch (e) {
     stream.destroy(e);
   }
+  state.sync = false;
   // A synchronous push that delivered nothing leaves `reading` set until
   // the source pushes; an implementation that pushes synchronously clears
   // it. Keep pulling while a synchronous source makes progress.
@@ -492,6 +505,8 @@ function WritableState(opts, isDuplex) {
   this.autoDestroy = opts.autoDestroy !== false;
   this.emitClose = opts.emitClose !== false;
   this.pendingcb = 0;
+  // `end(cb)` callbacks, run just before `finish` is emitted.
+  this.onFinished = [];
 }
 
 function Writable(opts) {
@@ -639,6 +654,8 @@ function finish(stream) {
   var state = stream._writableState;
   if (state.finished || state.destroyed || state.errored) return;
   state.finished = true;
+  var cbs = state.onFinished.splice(0);
+  for (var i = 0; i < cbs.length; i++) cbs[i](null);
   stream.emit("finish");
   if (state.autoDestroy) {
     var rs = stream._readableState;
@@ -654,12 +671,16 @@ W.end = function (chunk, encoding, cb) {
   if (state.corked) { state.corked = 1; this.uncork(); }
   if (typeof cb === "function") {
     if (state.finished) tick(cb);
-    else if (state.ending) this.once("finish", function () { cb(); });
+    else if (state.ending) state.onFinished.push(function () { cb(); });
     else {
       var self = this;
       var onFinish = function () { self.removeListener("error", onErr); cb(); };
-      var onErr = function (e) { self.removeListener("finish", onFinish); cb(e); };
-      this.once("finish", onFinish);
+      var onErr = function (e) {
+        var at = state.onFinished.indexOf(onFinish);
+        if (at !== -1) state.onFinished.splice(at, 1);
+        cb(e);
+      };
+      state.onFinished.push(onFinish);
       this.once("error", onErr);
     }
   }

@@ -1,0 +1,163 @@
+{}
+{ a: 1 }
+{ a: 1, b: 'two', c: [ 3 ], d: { e: null } }
+{
+  '123': 6,
+  'needs quote': 1,
+  valid_id: 2,
+  '$dollar': 3,
+  _u: 4,
+  '1abc': 5,
+  "it's": 7,
+  '': 8,
+  'a-b': 9,
+  'ä': 10
+}
+{ a: { b: { c: [Object] } } }
+{ a: { b: { c: {} } } }
+{ a: { b: { c: [] } } }
+{ a: { b: { c: [Array] } } }
+{ a: [ { b: [Object] } ] }
+{ a: [Object] }
+{ a: { b: [Object] } }
+{
+  a: {
+    b: { c: { d: { e: 1 } } }
+  }
+}
+{
+  a: {
+    b: { c: { d: { e: 1 } } }
+  }
+}
+[Object]
+{ a: { b: { c: [Object] } } }
+{ a: 1 }
+{
+  key0: 0,
+  key1: 1,
+  key2: 2,
+  key3: 3,
+  key4: 4,
+  key5: 5,
+  key6: 6,
+  key7: 7,
+  key8: 8,
+  key9: 9,
+  key10: 10,
+  key11: 11,
+  key12: 12,
+  key13: 13,
+  key14: 14,
+  key15: 15,
+  key16: 16,
+  key17: 17,
+  key18: 18,
+  key19: 19,
+  key20: 20,
+  key21: 21,
+  key22: 22,
+  key23: 23,
+  key24: 24,
+  key25: 25,
+  key26: 26,
+  key27: 27,
+  key28: 28,
+  key29: 29
+}
+{
+  aaaaaaaaaaaa: 1,
+  bbbbbbbbbbbbbb: 2,
+  cccccccccccccc: 3,
+  ddddddddddddd: 4,
+  eeee: 5
+}
+{
+  aaaaaaaaaaaa: 1,
+  bbbbbbbbbbbbbb: 2,
+  cccccccccccccc: 3,
+  ddddddddddddd: 4,
+  eeeeeeee: 5
+}
+{ x: { y: { z: 1, w: 2 }, v: 3 }, u: 4 }
+{ a: { b: { c: 1 } }, d: { e: { f: 2 } } }
+{ a: [ 1, 2, { b: [Array] } ] }
+{
+  regular: 4,
+  [Symbol(s)]: 1,
+  [Symbol()]: 2,
+  [Symbol(Symbol.iterator)]: 3,
+  [Symbol(with space)]: 5
+}
+{ visible: 1 }
+{ visible: 1, [hidden]: 2, [Symbol(hs)]: 3 }
+{ g: [Getter], s: [Setter], gs: [Getter/Setter], plain: 0 }
+{ g: [Getter: 1], s: [Setter], gs: [Getter/Setter: 2], plain: 0 }
+{ g: [Getter: 1], s: [Setter], gs: [Getter/Setter], plain: 0 }
+{ g: [Getter], s: [Setter], gs: [Getter/Setter: 2], plain: 0 }
+{
+  o: [Getter] { deep: [ 1, 2 ] },
+  n: [Getter: null],
+  t: [Getter: <Inspection threw (boom)>],
+  s: [Getter: 'str']
+}
+{ own: 2 }
+{ ['__proto__']: 1 }
+{
+  f: [Function: f],
+  g: [Function: g],
+  h: [Function: h],
+  i: [AsyncFunction: i],
+  j: [GeneratorFunction: j],
+  k: [AsyncGeneratorFunction: k]
+}
+{ undef: undefined, nul: null, nan: NaN }
+{ a: 1, b: 2, c: { y: 2, z: 1 } }
+{ c: 3, b: 2, a: 1 }
+Map(2) { 'a' => 2, 'b' => 1 }
+Set(3) { 'a', 'b', 'c' }
+{
+  a: 1,
+  b: {
+    c: 2
+  }
+}
+{ a: 1, b: { c: 2 } }
+{
+  a: 1,
+  b: {
+    c: 2
+  }
+}
+{
+  a: {
+    b: { c: [Object] }
+  }
+}
+{
+  a: { b: { c: [Object] } }
+}
+{
+  a: { b: { c: { d: 1 } } }
+}
+{
+  a: {
+    b: { c: { d: { e: 1 } } }
+  }
+}
+{ a: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+  b: 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy' }
+{ a:
+   'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' }
+{
+  a: 1,
+  b: 2
+}
+[Object: null prototype] {}
+[Object: null prototype] { x: 1 }
+[ [Object: null prototype] { x: 1 } ]
+{ a: [Object] }
+{ a: [Object: null prototype] }
+{}
+Object <[Object: null prototype] {}> {}
+{ a: 1, b: { c: 2, d: { e: 3, f: [Object] } }, h: [ 5, { i: 6 } ] }

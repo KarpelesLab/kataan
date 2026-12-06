@@ -1,0 +1,82 @@
+// Errors with deterministic stacks: names, extra properties, causes,
+// aggregate errors, nesting and indentation.
+const util = require('util');
+function mk(Ctor, msg, stack, extra) {
+  const e = new Ctor(msg);
+  e.stack = stack;
+  if (extra) Object.assign(e, extra);
+  return e;
+}
+const frames = '\n    at one (file.js:1:1)\n    at two (file.js:2:2)';
+console.log(mk(Error, 'plain', 'Error: plain' + frames));
+console.log(mk(TypeError, 'typed', 'TypeError: typed' + frames));
+console.log(mk(Error, 'nostack', 'Error: nostack'));
+console.log(mk(RangeError, 'r', 'RangeError: r'));
+console.log(mk(Error, 'withcode', 'Error: withcode' + frames, { code: 'E_CODE', errno: -2 }));
+console.log(mk(Error, 'withcode', 'Error: withcode', { code: 'E_CODE' }));
+console.log({ err: mk(Error, 'nested', 'Error: nested' + frames) });
+console.log({ err: mk(Error, 'nested', 'Error: nested') });
+console.log([mk(Error, 'inarr', 'Error: inarr' + frames, { info: { a: 1 } })]);
+class MyError extends Error {}
+console.log(mk(MyError, 'mine', 'Error: mine' + frames));
+console.log(mk(MyError, 'mine', 'Error: mine'));
+class NamedError extends Error { constructor(m) { super(m); this.name = 'NamedError'; } }
+console.log(mk(NamedError, 'named', 'NamedError: named' + frames));
+const nn = mk(NamedError, 'named2', 'NamedError: named2');
+console.log(nn);
+class OtherName extends Error {}
+const on = mk(OtherName, 'x', 'Custom: x' + frames);
+console.log(on);
+const renamed = mk(Error, 'rn', 'Error: rn' + frames);
+renamed.name = 'Renamed';
+console.log(renamed);
+const ownName = mk(Error, 'own', 'Error: own');
+Object.defineProperty(ownName, 'name', { value: 'Weird', enumerable: true });
+console.log(ownName);
+const msgEnum = mk(Error, 'm', 'Error: m');
+Object.defineProperty(msgEnum, 'message', { value: 'm', enumerable: true });
+console.log(msgEnum);
+const msgOther = mk(Error, 'm', 'Error: m');
+Object.defineProperty(msgOther, 'message', { value: 'different', enumerable: true });
+console.log(msgOther);
+const cause = mk(Error, 'root', 'Error: root' + frames);
+console.log(mk(Error, 'top', 'Error: top' + frames, {}), 'x');
+const withCause = new Error('top', { cause });
+withCause.stack = 'Error: top\n    at three (file.js:3:3)' + frames;
+console.log(withCause);
+const primCause = new Error('pc', { cause: 'just a string' });
+primCause.stack = 'Error: pc';
+console.log(primCause);
+const objCause = new Error('oc', { cause: { code: 1 } });
+objCause.stack = 'Error: oc' + frames;
+console.log(objCause);
+const undefCause = new Error('uc', { cause: undefined });
+undefCause.stack = 'Error: uc';
+console.log(undefCause);
+const agg = new AggregateError([mk(Error, 'a1', 'Error: a1'), mk(TypeError, 'a2', 'TypeError: a2')], 'many');
+agg.stack = 'AggregateError: many' + frames;
+console.log(agg);
+const noStack = new Error('ns');
+delete noStack.stack;
+Object.defineProperty(noStack, 'stack', { value: undefined });
+console.log(noStack);
+const emptyMsg = mk(Error, '', 'Error' + frames);
+console.log(emptyMsg);
+const emptyBare = mk(Error, '', 'Error');
+console.log(emptyBare);
+const npErr = mk(Error, 'np', 'Error: np' + frames);
+Object.setPrototypeOf(npErr, null);
+console.log(npErr);
+console.log(util.inspect(mk(Error, 'deep', 'Error: deep' + frames), { compact: false }));
+console.log({ a: { b: mk(Error, 'indent', 'Error: indent' + frames) } });
+console.log(util.inspect({ a: { b: { c: { d: mk(Error, 'tooDeep', 'Error: tooDeep') } } } }));
+const errStackNotString = new Error('sn');
+Object.defineProperty(errStackNotString, 'stack', { value: 42 });
+console.log(errStackNotString);
+const multiline = mk(Error, 'line1\nline2', 'Error: line1\nline2' + frames);
+console.log(multiline);
+const fakeErr = Object.create(Error.prototype);
+console.log(fakeErr instanceof Error);
+console.log(util.format('%s', mk(Error, 'fmt', 'Error: fmt' + frames)));
+console.log(util.format('%s', { toString() { return 'custom toString'; } }));
+console.log(String(mk(Error, 'str', 'Error: str')));

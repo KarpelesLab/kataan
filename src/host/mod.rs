@@ -15,6 +15,7 @@ pub mod cjs_lexer;
 pub mod fetch;
 #[cfg(feature = "module")]
 pub mod fs;
+pub mod inspect;
 pub mod lazy;
 pub mod messaging;
 #[cfg(feature = "net")]

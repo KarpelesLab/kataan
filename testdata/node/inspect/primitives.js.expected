@@ -1,0 +1,86 @@
+0
+-0
+1
+-1
+1.5
+-2.25
+1e+21
+1e-7
+123456789012
+NaN
+Infinity
+-Infinity
+0.30000000000000004
+9007199254740992
+1.7976931348623157e+308
+5e-324
+10n
+-5n
+12345678901234567890n
+true
+false
+undefined
+null
+Symbol()
+Symbol(desc)
+Symbol(Symbol.iterator)
+Symbol(reg)
+Symbol(a b
+c)
+''
+'abc'
+"it's"
+'say "hi"'
+`both ' and "`
+'all \' " `'
+'all \' " ` ${x}'
+'tab\there'
+'nl\nhere'
+'cr\rhere'
+'nul\x00x'
+'bell\x07'
+'esc\x1B[0m'
+'del\x7F'
+'c1\x85\x9F'
+'nbsp ok'
+'back\\slash'
+'v\x0Bf\fb\b'
+'unicode é ü 中文 😀'
+'lone \ud800 high'
+'lone \udc00 low'
+[
+  0,
+  -0,
+  1,
+  -1,
+  1.5,
+  -2.25,
+  1e+21,
+  1e-7,
+  123456789012,
+  NaN,
+  Infinity,
+  -Infinity,
+  0.30000000000000004,
+  9007199254740992,
+  1.7976931348623157e+308,
+  5e-324
+]
+0 -0 1.5 10n true undefined null Symbol(x)
+top level string is bare abc it's
+[ 'nested strings are quoted', "it's", 'say "hi"' ]
+'xxxx'... 6 more characters
+'xxxxxxxxx'... 1 more character
+[ 'abc'... 5 more characters ]
+''... 5 more characters
+1_234_567.891
+-1_234_567
+123
+1_234
+0.000_123_4
+1.234_567_89
+1e+21
+NaN
+123_456_789n
+-123_456_789n
+[ 1_000_000, 2_000.5, 24_300_000n ]

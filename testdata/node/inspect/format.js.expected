@@ -1,0 +1,64 @@
+str
+42 -0 10n null undefined true
+Symbol(sym)
+{ a: [Object] }
+[ 1, [Array] ]
+function fn() {}
+class K {}
+Map(1) { 1 => 2 }
+[Object: null prototype] {}
+prim
+WTS
+42 42 1.9 -1.9 NaN 10n -0
+NaN NaN 0 0
+42 16 12 10n -0 NaN
+3.25 NaN 1e+21 NaN 0
+{"a":[1,"x"]} "str" true
+{
+  a: [ 1, 2, [length]: 2 ],
+  f: [Function: f] { [length]: 0, [name]: 'f' }
+}
+[ 1, 2, 3, [length]: 3 ]
+{ a: { b: { c: [Object] } } }
+{
+  a: {
+    b: { c: { d: { e: [Object] } } }
+  }
+}
+ styled  |
+100% %% % x a%b 1
+only one %s
+a extra 1 { b: 2 }
+%x y
+% 1
+trailing %
+k:%d
+1 2 3
+{ a: 1 } str 2
+
+no args
+%s
+%s 1
+5%
+[ '%s' ] 1
+x [33m1[39m
+{
+  a: 1
+} [
+  1
+]
+{ a: [Object] }
+Bob is 42 years
+'str'
+'str'
+
+literal %z stays
+pct % next
+a
+b
+1 2 3 after
+-0 [ -0 ] NaN 3
+e
+Foo { a: 1 }
+{ toString: null, a: 1 }
+np

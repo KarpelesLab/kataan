@@ -3184,6 +3184,7 @@ mod host_bytes;
 pub use host_bytes::BufferKind;
 mod host_roots;
 mod host_scope;
+mod inspect_probe;
 #[cfg(feature = "std")]
 pub(crate) use agent::AgentCanceller;
 pub use host_scope::{HostScope, Local};

@@ -1,0 +1,195 @@
+Map(0) {}
+Set(0) {}
+Map(2) { 'a' => 1, 'b' => { c: 2 } }
+Set(4) { 1, 'two', [ 3 ], { four: 4 } }
+Map(2) { { k: 1 } => Set(1) { 1 }, [ 1, 2 ] => Map(1) { 'x' => 'y' } }
+{ m: Map(1) { 'a' => Map(1) { 'b' => [Map] } } }
+Map(1) { 'a' => { b: { c: [Object] } } }
+Map(30) {
+  'key0' => 0,
+  'key1' => 1,
+  'key2' => 2,
+  'key3' => 3,
+  'key4' => 4,
+  'key5' => 5,
+  'key6' => 6,
+  'key7' => 7,
+  'key8' => 8,
+  'key9' => 9,
+  'key10' => 10,
+  'key11' => 11,
+  'key12' => 12,
+  'key13' => 13,
+  'key14' => 14,
+  'key15' => 15,
+  'key16' => 16,
+  'key17' => 17,
+  'key18' => 18,
+  'key19' => 19,
+  'key20' => 20,
+  'key21' => 21,
+  'key22' => 22,
+  'key23' => 23,
+  'key24' => 24,
+  'key25' => 25,
+  'key26' => 26,
+  'key27' => 27,
+  'key28' => 28,
+  'key29' => 29
+}
+Set(120) {
+  0,
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15,
+  16,
+  17,
+  18,
+  19,
+  20,
+  21,
+  22,
+  23,
+  24,
+  25,
+  26,
+  27,
+  28,
+  29,
+  30,
+  31,
+  32,
+  33,
+  34,
+  35,
+  36,
+  37,
+  38,
+  39,
+  40,
+  41,
+  42,
+  43,
+  44,
+  45,
+  46,
+  47,
+  48,
+  49,
+  50,
+  51,
+  52,
+  53,
+  54,
+  55,
+  56,
+  57,
+  58,
+  59,
+  60,
+  61,
+  62,
+  63,
+  64,
+  65,
+  66,
+  67,
+  68,
+  69,
+  70,
+  71,
+  72,
+  73,
+  74,
+  75,
+  76,
+  77,
+  78,
+  79,
+  80,
+  81,
+  82,
+  83,
+  84,
+  85,
+  86,
+  87,
+  88,
+  89,
+  90,
+  91,
+  92,
+  93,
+  94,
+  95,
+  96,
+  97,
+  98,
+  99,
+  ... 20 more items
+}
+Set(5) { 1, 2, ... 3 more items }
+Map(3) { 1 => 2, ... 2 more items }
+Map(1) { 'a' => 1, extra: true }
+Set(0) { extra: true }
+MyMap(1) [Map] { 1 => 2 }
+MyMap(0) [Map] {}
+MySet(1) [Set] { 1 }
+WeakMap { <items unknown> }
+WeakSet { <items unknown> }
+WeakMap { <items unknown> }
+WeakMap { <items unknown> }
+Promise { 42 }
+Promise { { a: [ 1, 2 ] } }
+Promise { <rejected> 'plain' }
+Promise { <pending> }
+Promise { 1, extra: 'x' }
+[ Promise { undefined }, Promise { null } ]
+MyPromise [Promise] { 5 }
+[Number: 3] [Number: -0] [String: 'str'] [Boolean: false]
+[Symbol: Symbol(boxsym)] [BigInt: 10n]
+[Number: 7] { extra: 1 }
+[String: 'ab'] { more: 2 }
+[ [String: ''], [Number: NaN] ]
+[Number (MyNum): 4]
+1970-01-01T00:00:00.000Z
+2023-11-14T22:13:20.123Z
+Invalid Date
+[ 1970-01-02T00:00:00.000Z ]
+1970-01-01T00:00:00.000Z { note: 'epoch' }
+MyDate 1970-01-01T00:00:00.000Z
+/abc/gi
+/a\/b[c]/
+/x/y
+/\n/
+/(?:)/
+/re/ { extra: 1 }
+MyRe /z/g
+{
+  re: /x/m,
+  d: 2001-09-09T01:46:40.000Z,
+  m: Map(0) {},
+  s: Set(1) { 1 }
+}
+Map(2) {
+  'long key number one' => 'long value number one',
+  'long key number two' => 'long value number two'
+}
+Map(1) { 'a' => 1 }
+Set(1) { Set(1) { Set(1) { [Set] } } }
+Map(1) { 'b' => 1 }
+{ m: [Map] }
+{ s: [Set], a: [Array], o: [Object], d: 1970-01-01T00:00:00.000Z }
+true

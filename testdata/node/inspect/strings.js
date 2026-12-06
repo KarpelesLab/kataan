@@ -1,0 +1,25 @@
+// Long strings: splitting on newlines, breakLength and indentation.
+const util = require('util');
+const long = 'line one\nline two is a bit longer\nline three\n';
+console.log(util.inspect(long));
+console.log(util.inspect('short\nnl'));
+console.log(util.inspect('0123456789abcdef\n'));
+console.log(util.inspect('0123456789abcdefg\nx'));
+console.log({ s: long });
+console.log({ nested: { deeper: { s: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nb' } } });
+console.log([long, long]);
+console.log(util.inspect('a'.repeat(100)));
+console.log(util.inspect('a'.repeat(100) + '\n' + 'b'.repeat(10)));
+console.log(util.inspect(long, { breakLength: Infinity }));
+console.log(util.inspect(long, { compact: true }));
+console.log(util.inspect(long, { compact: false }));
+console.log(util.inspect('x\n'.repeat(5), { breakLength: 10 }));
+console.log({ key: 'a'.repeat(75) });
+console.log({ key: 'a'.repeat(76) });
+console.log({ key: 'a'.repeat(80) });
+console.log(['a'.repeat(80)]);
+console.log({ a: 'x'.repeat(30), b: 'y'.repeat(30) });
+console.log({ a: 'x'.repeat(30), b: 'y'.repeat(30), c: 1 });
+console.log(util.inspect(new String('boxed\nstring that is long enough to split here')));
+console.log('multi\nline\ttop-level');
+console.log(['multi\nline']);

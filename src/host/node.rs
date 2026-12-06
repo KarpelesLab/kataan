@@ -1326,342 +1326,11 @@ fn cpu_count() -> usize {
 // util
 // ===========================================================================
 
-/// `Object.prototype.toString.call(v)` stripped to the tag word (`"Array"`,
-/// `"Map"`, `"Date"`, `"Object"`, …).
-fn obj_tag(cx: &mut Ctx<'_>, v: NanBox) -> String {
-    let g = cx.global();
-    let tag = (|| -> Result<String, NanBox> {
-        let obj = cx.get(g, "Object")?;
-        let proto = cx.get(obj, "prototype")?;
-        let ts = cx.get(proto, "toString")?;
-        let r = cx.call(ts, v, &[])?;
-        cx.to_string(r)
-    })()
-    .unwrap_or_default();
-    tag.strip_prefix("[object ")
-        .and_then(|s| s.strip_suffix(']'))
-        .map(ToString::to_string)
-        .unwrap_or(tag)
-}
-
-/// Whether an object key needs quoting when printed by `inspect`.
-fn needs_quote(k: &str) -> bool {
-    k.is_empty()
-        || !k.chars().enumerate().all(|(i, c)| {
-            c == '_' || c == '$' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
-        })
-}
-
-/// A depth-limited debug rendering (`util.inspect`), tracking visited objects to
-/// break cycles.
-/// Node's `<Buffer 68 69>` rendering, when `v` is a `Buffer` (a
-/// `Uint8Array` whose constructor is `Buffer`).
-pub(crate) fn inspect_buffer(cx: &mut Ctx<'_>, v: NanBox) -> Option<String> {
-    let ctor = cx.get(v, "constructor").ok()?;
-    let g = cx.global();
-    let buffer = cx.get(g, "Buffer").ok()?;
-    if ctor.as_handle().is_none() || ctor.as_handle() != buffer.as_handle() {
-        return None;
-    }
-    let bytes = read_bytes(cx, v);
-    let mut out = String::from("<Buffer");
-    for b in bytes.iter().take(50) {
-        out.push_str(&format!(" {b:02x}"));
-    }
-    if bytes.len() > 50 {
-        out.push_str(&format!(
-            " ... {} more byte{}",
-            bytes.len() - 50,
-            if bytes.len() == 51 { "" } else { "s" }
-        ));
-    }
-    out.push('>');
-    Some(out)
-}
-
-fn inspect(cx: &mut Ctx<'_>, v: NanBox, depth: i32, seen: &mut Vec<u64>) -> String {
-    match cx.type_of(v) {
-        "undefined" => "undefined".to_string(),
-        "boolean" | "number" | "bigint" => cx.to_string(v).unwrap_or_default(),
-        "symbol" => cx.to_string(v).unwrap_or_default(),
-        "string" => format!(
-            "'{}'",
-            cx.to_string(v).unwrap_or_default().replace('\'', "\\'")
-        ),
-        "function" => {
-            let name = cx.get(v, "name").ok().and_then(|n| cx.to_string(n).ok());
-            match name.filter(|n| !n.is_empty()) {
-                Some(n) => format!("[Function: {n}]"),
-                None => "[Function (anonymous)]".to_string(),
-            }
-        }
-        _ => {
-            if v.is_null() {
-                return "null".to_string();
-            }
-            let handle = v.as_handle().unwrap_or(0);
-            if seen.contains(&handle) {
-                return "[Circular *1]".to_string();
-            }
-            let tag = obj_tag(cx, v);
-            if tag == "Uint8Array"
-                && let Some(s) = inspect_buffer(cx, v)
-            {
-                return s;
-            }
-            if cx.is_array(v) {
-                if depth < 0 {
-                    return "[Array]".to_string();
-                }
-                seen.push(handle);
-                let n = cx.array_len(v).unwrap_or(0);
-                let items: Vec<String> = (0..n)
-                    .map(|i| {
-                        let e = cx.array_get(v, i);
-                        inspect(cx, e, depth - 1, seen)
-                    })
-                    .collect();
-                seen.pop();
-                if items.is_empty() {
-                    "[]".to_string()
-                } else {
-                    format!("[ {} ]", items.join(", "))
-                }
-            } else if tag == "Map" {
-                inspect_collection(cx, v, depth, seen, handle, true)
-            } else if tag == "Set" {
-                inspect_collection(cx, v, depth, seen, handle, false)
-            } else if tag == "Date" {
-                // Prefer the ISO rendering, like Node's inspect.
-                (|| -> Result<String, NanBox> {
-                    let iso = cx.get(v, "toISOString")?;
-                    let r = cx.call(iso, v, &[])?;
-                    cx.to_string(r)
-                })()
-                .unwrap_or_else(|_| cx.to_string(v).unwrap_or_default())
-            } else if tag == "RegExp" || tag == "Error" {
-                cx.to_string(v).unwrap_or_default()
-            } else {
-                if depth < 0 {
-                    return "[Object]".to_string();
-                }
-                seen.push(handle);
-                let keys = cx.own_keys(v);
-                let entries: Vec<String> = keys
-                    .into_iter()
-                    .map(|k| {
-                        let val = cx.get(v, &k).unwrap_or(NanBox::undefined());
-                        let vs = inspect(cx, val, depth - 1, seen);
-                        let ks = if needs_quote(&k) {
-                            format!("'{}'", k.replace('\'', "\\'"))
-                        } else {
-                            k
-                        };
-                        format!("{ks}: {vs}")
-                    })
-                    .collect();
-                seen.pop();
-                let prefix = if tag != "Object" && !tag.is_empty() {
-                    format!("{tag} ")
-                } else {
-                    String::new()
-                };
-                if entries.is_empty() {
-                    format!("{prefix}{{}}")
-                } else {
-                    format!("{prefix}{{ {} }}", entries.join(", "))
-                }
-            }
-        }
-    }
-}
-
-/// Render a `Map`/`Set` by reflecting its entries through `Array.from`.
-fn inspect_collection(
-    cx: &mut Ctx<'_>,
-    v: NanBox,
-    depth: i32,
-    seen: &mut Vec<u64>,
-    handle: u64,
-    is_map: bool,
-) -> String {
-    let size = cx
-        .get(v, "size")
-        .ok()
-        .and_then(|s| cx.to_number(s).ok())
-        .unwrap_or(0.0) as usize;
-    let label = if is_map { "Map" } else { "Set" };
-    if depth < 0 {
-        return format!("[{label}]");
-    }
-    // `Array.from(collection)` → values (Set) or [k, v] pairs (Map).
-    let pairs = (|| -> Result<NanBox, NanBox> {
-        let g = cx.global();
-        let arr_ctor = cx.get(g, "Array")?;
-        let from = cx.get(arr_ctor, "from")?;
-        cx.call(from, NanBox::undefined(), &[v])
-    })()
-    .unwrap_or(NanBox::undefined());
-    seen.push(handle);
-    let n = cx.array_len(pairs).unwrap_or(0);
-    let items: Vec<String> = (0..n)
-        .map(|i| {
-            let entry = cx.array_get(pairs, i);
-            if is_map {
-                let k = cx.array_get(entry, 0);
-                let val = cx.array_get(entry, 1);
-                let ks = inspect(cx, k, depth - 1, seen);
-                let vs = inspect(cx, val, depth - 1, seen);
-                format!("{ks} => {vs}")
-            } else {
-                inspect(cx, entry, depth - 1, seen)
-            }
-        })
-        .collect();
-    seen.pop();
-    if items.is_empty() {
-        format!("{label}(0) {{}}")
-    } else {
-        format!("{label}({size}) {{ {} }}", items.join(", "))
-    }
-}
-
-/// A single `%`-less argument rendered for `util.format` / `console`.
-fn format_value(cx: &mut Ctx<'_>, v: NanBox) -> String {
-    if cx.type_of(v) == "string" {
-        cx.to_string(v).unwrap_or_default()
-    } else {
-        let mut seen = Vec::new();
-        inspect(cx, v, 2, &mut seen)
-    }
-}
-
-/// `util.format(fmt, ...args)` — the `%s/%d/%i/%f/%j/%o/%O/%c/%%` mini-language.
-fn util_format(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<String, NanBox> {
-    if args.is_empty() {
-        return Ok(String::new());
-    }
-    let first = args[0];
-    let mut out = String::new();
-    let mut next = 1usize;
-    if cx.type_of(first) == "string" {
-        let fmt = cx.to_string(first)?;
-        let chars: Vec<char> = fmt.chars().collect();
-        let mut i = 0;
-        while i < chars.len() {
-            if chars[i] == '%' && i + 1 < chars.len() {
-                let spec = chars[i + 1];
-                match spec {
-                    '%' => {
-                        out.push('%');
-                        i += 2;
-                        continue;
-                    }
-                    's' | 'd' | 'i' | 'f' | 'j' | 'o' | 'O' | 'c' => {
-                        if spec == 'c' {
-                            // CSS directive — consumed, produces nothing.
-                            if next < args.len() {
-                                next += 1;
-                            }
-                            i += 2;
-                            continue;
-                        }
-                        if next >= args.len() {
-                            out.push('%');
-                            out.push(spec);
-                            i += 2;
-                            continue;
-                        }
-                        let a = args[next];
-                        next += 1;
-                        let s = match spec {
-                            's' => {
-                                if cx.type_of(a) == "string" || a.is_number() {
-                                    cx.to_string(a).unwrap_or_default()
-                                } else {
-                                    let mut seen = Vec::new();
-                                    inspect(cx, a, 2, &mut seen)
-                                }
-                            }
-                            'd' | 'i' => {
-                                let n = cx.to_number(a).unwrap_or(f64::NAN);
-                                if n.is_nan() {
-                                    "NaN".to_string()
-                                } else {
-                                    format!("{}", n.trunc() as i64)
-                                }
-                            }
-                            'f' => {
-                                let n = cx.to_number(a).unwrap_or(f64::NAN);
-                                cx.to_string(NanBox::number(n)).unwrap_or_default()
-                            }
-                            'j' => json_stringify(cx, a).unwrap_or_else(|| "undefined".to_string()),
-                            'o' | 'O' => {
-                                let mut seen = Vec::new();
-                                inspect(cx, a, 2, &mut seen)
-                            }
-                            _ => String::new(),
-                        };
-                        out.push_str(&s);
-                        i += 2;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            out.push(chars[i]);
-            i += 1;
-        }
-    } else {
-        out.push_str(&format_value(cx, first));
-    }
-    // Trailing args are appended space-separated.
-    for &a in &args[next..] {
-        out.push(' ');
-        out.push_str(&format_value(cx, a));
-    }
-    Ok(out)
-}
-
-/// `JSON.stringify(v)` via the realm's own JSON (returns `None` for `undefined`).
-fn json_stringify(cx: &mut Ctx<'_>, v: NanBox) -> Option<String> {
-    let g = cx.global();
-    let json = cx.get(g, "JSON").ok()?;
-    let stringify = cx.get(json, "stringify").ok()?;
-    let r = cx.call(stringify, NanBox::undefined(), &[v]).ok()?;
-    if r.is_undefined() {
-        None
-    } else {
-        cx.to_string(r).ok()
-    }
-}
-
 fn install_util(interp: &mut Interp) {
     let util = new_ns(interp);
-    set_fn(interp, util, "format", 1, |cx, _t, args| {
-        let s = util_format(cx, args)?;
-        Ok(cx.string(&s))
-    });
-    set_fn(interp, util, "inspect", 2, |cx, _t, args| {
-        let v = arg(args, 0);
-        // Optional `{ depth }`.
-        let depth = match args.get(1).copied().filter(|o| cx.is_object(*o)) {
-            Some(o) => {
-                let d = cx.get(o, "depth")?;
-                if d.is_null() {
-                    i32::MAX
-                } else if d.is_undefined() {
-                    2
-                } else {
-                    cx.to_number(d)? as i32
-                }
-            }
-            None => 2,
-        };
-        let mut seen = Vec::new();
-        let s = inspect(cx, v, depth, &mut seen);
-        Ok(cx.string(&s))
-    });
+    // `inspect` / `format` / `formatWithOptions` /
+    // `stripVTControlCharacters`, loaded on first use (`super::inspect`).
+    super::inspect::install_util(interp, util);
     set_fn(interp, util, "inherits", 2, |cx, _t, args| {
         // Re-link the existing `ctor.prototype` under `superCtor.prototype`
         // (modern Node semantics — preserves the prototype object `new` uses).
@@ -1686,38 +1355,70 @@ fn install_util(interp: &mut Interp) {
     install_promisify(interp, util);
     // `util.types.*`.
     let types = new_ns(interp);
-    for (name, tag) in [
-        ("isDate", "Date"),
-        ("isRegExp", "RegExp"),
-        ("isMap", "Map"),
-        ("isSet", "Set"),
-        ("isWeakMap", "WeakMap"),
-        ("isWeakSet", "WeakSet"),
-        ("isPromise", "Promise"),
-        ("isArrayBuffer", "ArrayBuffer"),
-        ("isProxy", "Proxy"),
-    ] {
-        let want = tag.to_string();
+    // By internal slot (`Interp::inspect_kind`), not by prototype or
+    // `Symbol.toStringTag`.
+    const KINDS: [(&str, &[&str]); 30] = [
+        ("isDate", &["Date"]),
+        ("isRegExp", &["RegExp"]),
+        ("isMap", &["Map"]),
+        ("isSet", &["Set"]),
+        ("isWeakMap", &["WeakMap"]),
+        ("isWeakSet", &["WeakSet"]),
+        ("isPromise", &["Promise"]),
+        ("isArrayBuffer", &["ArrayBuffer"]),
+        ("isSharedArrayBuffer", &["SharedArrayBuffer"]),
+        ("isAnyArrayBuffer", &["ArrayBuffer", "SharedArrayBuffer"]),
+        ("isProxy", &["Proxy"]),
+        ("isNativeError", &["Error"]),
+        ("isDataView", &["DataView"]),
+        ("isArgumentsObject", &["Arguments"]),
+        ("isMapIterator", &["Map Iterator"]),
+        ("isSetIterator", &["Set Iterator"]),
+        ("isNumberObject", &["Number"]),
+        ("isStringObject", &["String"]),
+        ("isBooleanObject", &["Boolean"]),
+        ("isBigIntObject", &["BigInt"]),
+        ("isSymbolObject", &["Symbol"]),
+        (
+            "isBoxedPrimitive",
+            &["Number", "String", "Boolean", "BigInt", "Symbol"],
+        ),
+        ("isUint8Array", &["Uint8Array"]),
+        ("isUint8ClampedArray", &["Uint8ClampedArray"]),
+        ("isUint16Array", &["Uint16Array"]),
+        ("isUint32Array", &["Uint32Array"]),
+        ("isInt8Array", &["Int8Array"]),
+        ("isInt16Array", &["Int16Array"]),
+        ("isInt32Array", &["Int32Array"]),
+        ("isFloat64Array", &["Float64Array"]),
+    ];
+    for (name, kinds) in KINDS {
         set_fn(interp, types, name, 1, move |cx, _t, args| {
-            let v = arg(args, 0);
-            Ok(NanBox::boolean(cx.is_object(v) && obj_tag(cx, v) == want))
+            let k = cx.interp_mut().inspect_kind(arg(args, 0));
+            Ok(NanBox::boolean(k.is_some_and(|k| kinds.contains(&k))))
         });
     }
-    set_fn(interp, types, "isNativeError", 1, |cx, _t, args| {
-        let v = arg(args, 0);
-        Ok(NanBox::boolean(
-            cx.is_object(v) && obj_tag(cx, v) == "Error",
-        ))
-    });
+    for (name, kinds) in [
+        ("isFloat32Array", &["Float32Array"][..]),
+        ("isBigInt64Array", &["BigInt64Array"][..]),
+        ("isBigUint64Array", &["BigUint64Array"][..]),
+    ] {
+        set_fn(interp, types, name, 1, move |cx, _t, args| {
+            let k = cx.interp_mut().inspect_kind(arg(args, 0));
+            Ok(NanBox::boolean(k.is_some_and(|k| kinds.contains(&k))))
+        });
+    }
     set_fn(interp, types, "isTypedArray", 1, |cx, _t, args| {
-        let v = arg(args, 0);
-        // A typed array has both `length` and a `buffer`.
-        Ok(NanBox::boolean(
-            cx.is_object(v)
-                && cx.has(v, "length")
-                && cx.has(v, "buffer")
-                && cx.has(v, "byteOffset"),
-        ))
+        let k = cx.interp_mut().inspect_kind(arg(args, 0));
+        Ok(NanBox::boolean(k.is_some_and(|k| {
+            k.len() > 5 && k.ends_with("Array") && k != "Array"
+        })))
+    });
+    set_fn(interp, types, "isArrayBufferView", 1, |cx, _t, args| {
+        let k = cx.interp_mut().inspect_kind(arg(args, 0));
+        Ok(NanBox::boolean(k.is_some_and(|k| {
+            k == "DataView" || (k.len() > 5 && k.ends_with("Array") && k != "Array")
+        })))
     });
     interp
         .realm_mut()

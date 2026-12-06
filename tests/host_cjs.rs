@@ -227,6 +227,18 @@ fn node_stream() {
     assert_eq!(run("core/stream.js"), expected("core/stream.js"));
 }
 
+/// `node:stream` event timing: a chunk written through a Transform /
+/// PassThrough (or pushed into a flowing Readable outside `_read`) is
+/// emitted inside the `write()` / `push()` call, as in Node; `end(cb)`
+/// callbacks run before `finish`.
+#[test]
+fn node_stream_timing() {
+    assert_eq!(
+        run("core/stream_timing.js"),
+        expected("core/stream_timing.js")
+    );
+}
+
 /// `process` is an EventEmitter; `stdout.write` (no newline), `exit()` runs
 /// the `exit` event and ends the process with the code.
 #[test]

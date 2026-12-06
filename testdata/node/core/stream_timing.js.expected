@@ -1,0 +1,94 @@
+## passthrough data listener then write
+  data a
+  after write a
+  data b
+  after write b
+  data c
+  after end
+  end
+## passthrough after first tick
+  data x
+  after write x (nextTick)
+  data y
+  after write y (microtask)
+  after end()
+  end
+## transform sync callback
+  transform one
+  data ONE
+  write 1 -> true
+  transform two
+  data TWO
+  write 2 -> true
+  flush
+  data !
+  after end
+  end
+  finish
+## transform push multiple
+  data p1:z
+  data p2:z
+  before cb
+  after cb
+  after write
+  end
+## transform async callback
+  w1 true
+  w2 true
+  async cb 1
+  data 1
+  async cb 2
+  data 2
+  end
+## readable push while flowing
+  after early push
+  data early
+  data late
+  after late push
+  after push null
+  end
+## readable paused buffers
+  listener added while paused
+  resume
+  after resume
+  data a
+  data b
+  end
+## readable event
+  after push r1
+  read r1
+  end
+## writable callbacks
+  _write a
+  after write a
+  _write b
+  after write b
+  after end
+  cb a
+  cb b
+  end cb
+  finish
+## writable async write
+  _write aa
+  w1 false
+  w2 false
+  _write bb
+  finish
+## pipe passthrough chain
+  b data piped
+  after a.write
+  after a.end
+  b end
+## duplex push in write
+  data echo:q
+  after write
+  end
+## pipeline
+  sink P
+  sink Q
+  pipeline done ok
+## objectMode transform
+  obj 2
+  obj 4
+  after writes
+  end

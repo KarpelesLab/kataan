@@ -57,27 +57,6 @@ fn global_get(cx: &mut Ctx, name: &str) -> NanBox {
     cx.get(g, name).unwrap_or_else(|_| NanBox::undefined())
 }
 
-/// `Object.prototype.toString.call(v)` → the inner builtin tag, e.g. `"Map"`,
-/// `"Array"`, `"Uint8Array"`, `"Object"`. Empty string on failure.
-fn builtin_tag(cx: &mut Ctx, v: NanBox) -> String {
-    let obj = global_get(cx, "Object");
-    let proto = cx
-        .get(obj, "prototype")
-        .unwrap_or_else(|_| NanBox::undefined());
-    let ts = cx
-        .get(proto, "toString")
-        .unwrap_or_else(|_| NanBox::undefined());
-    let Ok(r) = cx.call(ts, v, &[]) else {
-        return String::new();
-    };
-    let s = cx.to_string(r).unwrap_or_default();
-    // "[object Xxx]" → "Xxx"
-    s.strip_prefix("[object ")
-        .and_then(|s| s.strip_suffix(']'))
-        .map(ToString::to_string)
-        .unwrap_or(s)
-}
-
 /// Attach a host method (`register_fn`) to `target`'s own properties.
 fn add_method<F>(interp: &mut Interp, target: NanBox, name: &str, length: u32, f: F)
 where
@@ -1247,30 +1226,6 @@ fn url_accessor(
     );
 }
 
-/// `[...map]` → the `[k, v]` entries (via `Array.from`).
-fn map_entries(cx: &mut Ctx, m: NanBox) -> Result<Vec<(NanBox, NanBox)>, NanBox> {
-    let arr = array_from(cx, m)?;
-    let n = cx.array_len(arr).unwrap_or(0);
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let pair = cx.array_get(arr, i);
-        out.push((cx.array_get(pair, 0), cx.array_get(pair, 1)));
-    }
-    Ok(out)
-}
-
-fn set_values(cx: &mut Ctx, s: NanBox) -> Result<Vec<NanBox>, NanBox> {
-    let arr = array_from(cx, s)?;
-    let n = cx.array_len(arr).unwrap_or(0);
-    Ok((0..n).map(|i| cx.array_get(arr, i)).collect())
-}
-
-fn array_from(cx: &mut Ctx, iterable: NanBox) -> Result<NanBox, NanBox> {
-    let array = global_get(cx, "Array");
-    let from = cx.get(array, "from")?;
-    cx.call(from, array, &[iterable])
-}
-
 // ===========================================================================
 // performance
 // ===========================================================================
@@ -1497,22 +1452,23 @@ fn install_console(interp: &mut Interp) {
         NanBox::handle(h.to_raw())
     };
 
-    // The printing methods (log/info/warn/error/debug) share a formatter and emit
-    // via the persisted native logger.
+    // The printing methods (log/info/warn/error/debug) share Node's
+    // `formatWithOptions` (src/host/inspect.rs) and emit via the persisted
+    // native logger.
     for name in ["log", "info", "warn", "error", "debug"] {
         let st = state.clone();
         let to_err = matches!(name, "warn" | "error");
         add_method(interp, console, name, 0, move |cx, _this, args| {
-            let line = format_console(cx, args);
+            let line = super::inspect::format_log(cx, args, to_err)?;
             emit_to(cx, log_idx, st.borrow().indent, &line, to_err);
             Ok(NanBox::undefined())
         });
     }
 
-    // dir(obj) — inspect a single value.
+    // dir(obj, options) — `inspect` without custom inspectors.
     let st = state.clone();
     add_method(interp, console, "dir", 1, move |cx, _this, args| {
-        let s = inspect(cx, arg(args, 0), 4, false, &mut Vec::new());
+        let s = super::inspect::inspect_for_dir(cx, arg(args, 0), arg(args, 1))?;
         emit(cx, log_idx, st.borrow().indent, &s);
         Ok(NanBox::undefined())
     });
@@ -1520,35 +1476,48 @@ fn install_console(interp: &mut Interp) {
     // trace(...) — no real stack; prefix "Trace:".
     let st = state.clone();
     add_method(interp, console, "trace", 0, move |cx, _this, args| {
-        let line = format_console(cx, args);
+        let line = super::inspect::format_log(cx, args, true)?;
         let indent = st.borrow().indent;
-        emit_to(cx, log_idx, indent, &format!("Trace: {line}"), true);
+        let text = if args.is_empty() {
+            String::from("Trace")
+        } else {
+            format!("Trace: {line}")
+        };
+        emit_to(cx, log_idx, indent, &text, true);
         Ok(NanBox::undefined())
     });
 
-    // assert(cond, ...msg)
+    // assert(cond, ...msg) — as `console.warn` with an "Assertion failed"
+    // prefix (merged into a string format argument).
     let st = state.clone();
     add_method(interp, console, "assert", 0, move |cx, _this, args| {
-        let cond = cx.to_boolean(arg(args, 0));
-        if !cond {
-            let rest: &[NanBox] = if args.len() > 1 { &args[1..] } else { &[] };
-            let msg = format_console(cx, rest);
-            let indent = st.borrow().indent;
-            let line = if msg.is_empty() {
-                String::from("Assertion failed")
-            } else {
-                format!("Assertion failed: {msg}")
-            };
-            emit_to(cx, log_idx, indent, &line, true);
+        if cx.to_boolean(arg(args, 0)) {
+            return Ok(NanBox::undefined());
         }
+        let mut rest: Vec<NanBox> = args.iter().skip(1).copied().collect();
+        if rest.first().is_some_and(|a| cx.type_of(*a) == "string") {
+            let first = cx.to_string(rest[0])?;
+            rest[0] = cx.string(&format!("Assertion failed: {first}"));
+        } else {
+            let label = cx.string("Assertion failed");
+            rest.insert(0, label);
+        }
+        let line = super::inspect::format_log(cx, &rest, true)?;
+        let indent = st.borrow().indent;
+        emit_to(cx, log_idx, indent, &line, true);
         Ok(NanBox::undefined())
     });
 
-    // table(data) — minimal: fall back to inspection.
+    // table(data, properties) — Node's box-drawn table; non-tabular data is
+    // logged.
     let st = state.clone();
     add_method(interp, console, "table", 1, move |cx, _this, args| {
-        let s = inspect(cx, arg(args, 0), 4, false, &mut Vec::new());
-        emit(cx, log_idx, st.borrow().indent, &s);
+        let data = arg(args, 0);
+        let text = match super::inspect::table(cx, data, arg(args, 1))? {
+            Some(t) => t,
+            None => super::inspect::format_log(cx, &[data], false)?,
+        };
+        emit(cx, log_idx, st.borrow().indent, &text);
         Ok(NanBox::undefined())
     });
 
@@ -1558,7 +1527,7 @@ fn install_console(interp: &mut Interp) {
         add_method(interp, console, name, 0, move |cx, _this, args| {
             let indent = st.borrow().indent;
             if !args.is_empty() {
-                let line = format_console(cx, args);
+                let line = super::inspect::format_log(cx, args, false)?;
                 emit(cx, log_idx, indent, &line);
             }
             st.borrow_mut().indent += 1;
@@ -1672,7 +1641,7 @@ fn emit(cx: &mut Ctx, log_idx: u32, indent: usize, line: &str) {
 /// `to_err` (`console.error` / `warn` / `trace` / `assert`, as in Node).
 fn emit_to(cx: &mut Ctx, log_idx: u32, indent: usize, line: &str, to_err: bool) {
     let mut prefixed = if indent > 0 {
-        format!("{}{}", "  ".repeat(indent), line)
+        super::inspect::indent_lines(line, &"  ".repeat(indent))
     } else {
         line.to_string()
     };
@@ -1688,319 +1657,4 @@ fn emit_to(cx: &mut Ctx, log_idx: u32, indent: usize, line: &str, to_err: bool) 
     let logv = cx.persistent(log_idx);
     let s = cx.string(&prefixed);
     let _ = cx.call(logv, NanBox::undefined(), &[s]);
-}
-
-/// Format a console call's arguments: `%`-substitution when the first arg is a
-/// format string, else the args inspected and space-joined.
-fn format_console(cx: &mut Ctx, args: &[NanBox]) -> String {
-    if args.is_empty() {
-        return String::new();
-    }
-    let first = args[0];
-    if cx.type_of(first) == "string" {
-        let fmt = cx.to_string(first).unwrap_or_default();
-        if fmt.contains('%') {
-            return format_substitute(cx, &fmt, &args[1..]);
-        }
-    }
-    let mut parts: Vec<String> = Vec::with_capacity(args.len());
-    for &a in args {
-        parts.push(inspect(cx, a, 2, true, &mut Vec::new()));
-    }
-    parts.join(" ")
-}
-
-fn format_substitute(cx: &mut Ctx, fmt: &str, args: &[NanBox]) -> String {
-    let mut out = String::new();
-    let mut ai = 0usize;
-    let chars: Vec<char> = fmt.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '%' && i + 1 < chars.len() {
-            let spec = chars[i + 1];
-            match spec {
-                '%' => {
-                    out.push('%');
-                    i += 2;
-                    continue;
-                }
-                's' | 'd' | 'i' | 'f' | 'o' | 'O' | 'j' | 'c' => {
-                    if ai >= args.len() {
-                        // No arg — emit the directive literally.
-                        out.push('%');
-                        out.push(spec);
-                        i += 2;
-                        continue;
-                    }
-                    let a = args[ai];
-                    ai += 1;
-                    match spec {
-                        's' => out.push_str(&cx.to_string(a).unwrap_or_default()),
-                        'd' | 'i' => {
-                            if cx.type_of(a) == "symbol" {
-                                out.push_str("NaN");
-                            } else {
-                                let n = cx.to_number(a).unwrap_or(f64::NAN);
-                                if n.is_nan() {
-                                    out.push_str("NaN");
-                                } else {
-                                    out.push_str(&(n.trunc() as i64).to_string());
-                                }
-                            }
-                        }
-                        'f' => {
-                            let n = cx.to_number(a).unwrap_or(f64::NAN);
-                            out.push_str(&number_string(n));
-                        }
-                        'j' => {
-                            let json = global_get(cx, "JSON");
-                            let s = cx
-                                .get(json, "stringify")
-                                .ok()
-                                .and_then(|f| cx.call(f, NanBox::undefined(), &[a]).ok())
-                                .and_then(|r| cx.to_string(r).ok())
-                                .unwrap_or_else(|| String::from("undefined"));
-                            out.push_str(&s);
-                        }
-                        'o' | 'O' => out.push_str(&inspect(cx, a, 4, false, &mut Vec::new())),
-                        'c' => { /* CSS directive — consume, output nothing */ }
-                        _ => unreachable!(),
-                    }
-                    i += 2;
-                    continue;
-                }
-                _ => {
-                    out.push('%');
-                    i += 1;
-                    continue;
-                }
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    // Trailing (non-substituted) args, space-joined.
-    for &a in &args[ai..] {
-        out.push(' ');
-        out.push_str(&inspect(cx, a, 2, true, &mut Vec::new()));
-    }
-    out
-}
-
-/// Node-ish value inspection. `top` prints bare strings unquoted; nested strings
-/// are single-quoted. `depth` caps recursion.
-fn inspect(cx: &mut Ctx, v: NanBox, depth: i32, top: bool, seen: &mut Vec<u64>) -> String {
-    match cx.type_of(v) {
-        "undefined" => String::from("undefined"),
-        "boolean" => {
-            if cx.to_boolean(v) {
-                String::from("true")
-            } else {
-                String::from("false")
-            }
-        }
-        "number" => number_string(cx.to_number(v).unwrap_or(f64::NAN)),
-        "bigint" => format!("{}n", cx.to_string(v).unwrap_or_default()),
-        "string" => {
-            let s = cx.to_string(v).unwrap_or_default();
-            if top {
-                s
-            } else {
-                format!("'{}'", s.replace('\'', "\\'"))
-            }
-        }
-        "symbol" => cx.to_string(v).unwrap_or_else(|_| String::from("Symbol()")),
-        "function" => {
-            let name = cx
-                .get(v, "name")
-                .ok()
-                .and_then(|n| cx.to_string(n).ok())
-                .unwrap_or_default();
-            if name.is_empty() {
-                String::from("[Function (anonymous)]")
-            } else {
-                format!("[Function: {name}]")
-            }
-        }
-        _ => {
-            if matches!(v.unpack(), Unpacked::Null) {
-                return String::from("null");
-            }
-            let raw = v.as_handle().unwrap_or(0);
-            if seen.contains(&raw) {
-                return String::from("[Circular *1]");
-            }
-            let tag = builtin_tag(cx, v);
-            match tag.as_str() {
-                "Array" => inspect_array(cx, v, depth, raw, seen),
-                "Date" | "RegExp" | "Error" => cx.to_string(v).unwrap_or_default(),
-                "Map" => inspect_collection(cx, v, depth, raw, seen, true),
-                "Set" => inspect_collection(cx, v, depth, raw, seen, false),
-                "Promise" => String::from("Promise { <state> }"),
-                "ArrayBuffer" => {
-                    let n = cx
-                        .get(v, "byteLength")
-                        .ok()
-                        .and_then(|b| cx.to_number(b).ok())
-                        .unwrap_or(0.0);
-                    format!("ArrayBuffer {{ byteLength: {} }}", n as u64)
-                }
-                t if t.ends_with("Array") => {
-                    let buffer = if t == "Uint8Array" {
-                        super::node::inspect_buffer(cx, v)
-                    } else {
-                        None
-                    };
-                    buffer.unwrap_or_else(|| inspect_typed_array(cx, v, &tag, depth, raw, seen))
-                }
-                _ => inspect_object(cx, v, depth, raw, seen),
-            }
-        }
-    }
-}
-
-fn inspect_array(cx: &mut Ctx, v: NanBox, depth: i32, raw: u64, seen: &mut Vec<u64>) -> String {
-    if depth < 0 {
-        return String::from("[Array]");
-    }
-    let n = cx.array_len(v).unwrap_or(0);
-    if n == 0 {
-        return String::from("[]");
-    }
-    seen.push(raw);
-    let mut parts = Vec::with_capacity(n);
-    for i in 0..n {
-        let e = cx.array_get(v, i);
-        parts.push(inspect(cx, e, depth - 1, false, seen));
-    }
-    seen.pop();
-    format!("[ {} ]", parts.join(", "))
-}
-
-fn inspect_typed_array(
-    cx: &mut Ctx,
-    v: NanBox,
-    tag: &str,
-    depth: i32,
-    raw: u64,
-    seen: &mut Vec<u64>,
-) -> String {
-    let n = cx
-        .get(v, "length")
-        .ok()
-        .and_then(|l| cx.to_number(l).ok())
-        .unwrap_or(0.0) as usize;
-    if n == 0 {
-        return format!("{tag}(0) []");
-    }
-    if depth < 0 {
-        return format!("[{tag}]");
-    }
-    seen.push(raw);
-    let mut parts = Vec::with_capacity(n);
-    for i in 0..n {
-        let e = cx
-            .get(v, &i.to_string())
-            .unwrap_or_else(|_| NanBox::undefined());
-        parts.push(inspect(cx, e, depth - 1, false, seen));
-    }
-    seen.pop();
-    format!("{tag}({n}) [ {} ]", parts.join(", "))
-}
-
-fn inspect_collection(
-    cx: &mut Ctx,
-    v: NanBox,
-    depth: i32,
-    raw: u64,
-    seen: &mut Vec<u64>,
-    is_map: bool,
-) -> String {
-    let kind = if is_map { "Map" } else { "Set" };
-    let size = cx
-        .get(v, "size")
-        .ok()
-        .and_then(|s| cx.to_number(s).ok())
-        .unwrap_or(0.0) as usize;
-    if size == 0 {
-        return format!("{kind}(0) {{}}");
-    }
-    if depth < 0 {
-        return format!("[{kind}]");
-    }
-    seen.push(raw);
-    let body = if is_map {
-        let entries = map_entries(cx, v).unwrap_or_default();
-        entries
-            .into_iter()
-            .map(|(k, val)| {
-                let ks = inspect(cx, k, depth - 1, false, seen);
-                let vs = inspect(cx, val, depth - 1, false, seen);
-                format!("{ks} => {vs}")
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    } else {
-        let values = set_values(cx, v).unwrap_or_default();
-        values
-            .into_iter()
-            .map(|val| inspect(cx, val, depth - 1, false, seen))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    seen.pop();
-    format!("{kind}({size}) {{ {body} }}")
-}
-
-fn inspect_object(cx: &mut Ctx, v: NanBox, depth: i32, raw: u64, seen: &mut Vec<u64>) -> String {
-    if depth < 0 {
-        return String::from("[Object]");
-    }
-    let keys = cx.own_keys(v);
-    if keys.is_empty() {
-        return String::from("{}");
-    }
-    seen.push(raw);
-    let mut parts = Vec::with_capacity(keys.len());
-    for k in keys {
-        let val = cx.get(v, &k).unwrap_or_else(|_| NanBox::undefined());
-        let vs = inspect(cx, val, depth - 1, false, seen);
-        let key_disp = if is_ident(&k) {
-            k
-        } else {
-            format!("'{}'", k.replace('\'', "\\'"))
-        };
-        parts.push(format!("{key_disp}: {vs}"));
-    }
-    seen.pop();
-    format!("{{ {} }}", parts.join(", "))
-}
-
-fn is_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c == '_' || c == '$' || c.is_ascii_alphabetic() => {}
-        _ => return false,
-    }
-    chars.all(|c| c == '_' || c == '$' || c.is_ascii_alphanumeric())
-}
-
-/// Render a JS number the way the engine's `String(n)` would for the common
-/// integer / finite cases (used by `%f` and number inspection).
-fn number_string(n: f64) -> String {
-    if n.is_nan() {
-        String::from("NaN")
-    } else if n.is_infinite() {
-        if n < 0.0 {
-            String::from("-Infinity")
-        } else {
-            String::from("Infinity")
-        }
-    } else if n == 0.0 {
-        String::from("0")
-    } else if n.fract() == 0.0 && n.abs() < 1e21 {
-        format!("{}", n as i64)
-    } else {
-        format!("{n}")
-    }
 }

@@ -1,0 +1,52 @@
+<ref *1> { name: 'a', self: [Circular *1] }
+<ref *1> { name: 'b', list: [ [Circular *1], { up: [Circular *1] } ] }
+<ref *1> [ 1, [Circular *1] ]
+<ref *1> Map(1) { 'me' => [Circular *1] }
+<ref *1> Set(1) { [Circular *1] }
+[
+  <ref *1> { id: 'x', y: { id: 'y', x: [Circular *1] } },
+  <ref *2> { id: 'y', x: <ref *1> { id: 'x', y: [Circular *2] } }
+]
+<ref *1> { q: <ref *2> { r: { p: [Circular *1], q: [Circular *2] } } }
+{
+  first: <ref *1> { loop: [Circular *1] },
+  second: <ref *2> { loop: [Circular *2] }
+}
+<ref *1> {
+  inner: <ref *2> { back: [Circular *1], self: [Circular *2] }
+}
+{ one: { v: 1 }, two: { v: 1 } }
+{ target: true }
+Proxy [ { target: true }, { get: [Function: get] } ]
+[ 1, 2 ]
+[Function: pf]
+<Revoked Proxy>
+true false
+Custom<2,function,true>
+{ nested: Custom<1,function,true> }
+{ a: { b: { c: Custom<-1,function,true> } } }
+Custom {}
+{ replaced: [ 1, 2 ] }
+{
+  v: 1,
+  [Symbol(nodejs.util.inspect.custom)]: [Function: [nodejs.util.inspect.custom]]
+}
+{
+  deep: {
+    multi: line1
+    line2
+  }
+}
+Wrapped { inner: [ 1, 2, 3 ] }
+{ a: { b: depth=3 } }
+{ a: depth=null }
+true
+{ inspect: [Function: inspect] }
+breakLength,colors,compact,customInspect,depth,getters,maxArrayLength,maxStringLength,numericSeparator,showHidden,showProxy,sorted
+styled
+[36mstyled[39m
+<ref *1> [ { arr: [Circular *1] } ]
+{ l1: { l2: [Object] } }
+[Circular]
+"json!"
+undefined

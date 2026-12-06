@@ -1,0 +1,49 @@
+'line one\nline two is a bit longer\nline three\n'
+'short\nnl'
+'0123456789abcdef\n'
+'0123456789abcdefg\nx'
+{ s: 'line one\nline two is a bit longer\nline three\n' }
+{
+  nested: {
+    deeper: {
+      s: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' +
+        'b'
+    }
+  }
+}
+[
+  'line one\nline two is a bit longer\nline three\n',
+  'line one\nline two is a bit longer\nline three\n'
+]
+'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' +
+  'bbbbbbbbbb'
+'line one\nline two is a bit longer\nline three\n'
+'line one\nline two is a bit longer\nline three\n'
+'line one\nline two is a bit longer\nline three\n'
+'x\nx\nx\nx\nx\n'
+{
+  key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+}
+{
+  key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+}
+{
+  key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+}
+[
+  'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+]
+{
+  a: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+  b: 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy'
+}
+{
+  a: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+  b: 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy',
+  c: 1
+}
+[String: 'boxed\nstring that is long enough to split here']
+multi
+line	top-level
+[ 'multi\nline' ]

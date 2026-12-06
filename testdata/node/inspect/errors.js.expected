@@ -1,0 +1,100 @@
+Error: plain
+    at one (file.js:1:1)
+    at two (file.js:2:2)
+TypeError: typed
+    at one (file.js:1:1)
+    at two (file.js:2:2)
+[Error: nostack]
+[RangeError: r]
+Error: withcode
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  code: 'E_CODE',
+  errno: -2
+}
+[Error: withcode] { code: 'E_CODE' }
+{
+  err: Error: nested
+      at one (file.js:1:1)
+      at two (file.js:2:2)
+}
+{ err: [Error: nested] }
+[
+  Error: inarr
+      at one (file.js:1:1)
+      at two (file.js:2:2) {
+    info: { a: 1 }
+  }
+]
+MyError: mine
+    at one (file.js:1:1)
+    at two (file.js:2:2)
+[MyError: mine]
+NamedError: named
+    at one (file.js:1:1)
+    at two (file.js:2:2)
+[NamedError: named2]
+Custom: x
+    at one (file.js:1:1)
+    at two (file.js:2:2)
+Error: rn
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  name: 'Renamed'
+}
+[Error: own] { name: 'Weird' }
+[Error: m]
+[Error: m] { message: 'different' }
+Error: top
+    at one (file.js:1:1)
+    at two (file.js:2:2) x
+Error: top
+    at three (file.js:3:3)
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  [cause]: Error: root
+      at one (file.js:1:1)
+      at two (file.js:2:2)
+}
+[Error: pc] { [cause]: 'just a string' }
+Error: oc
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  [cause]: { code: 1 }
+}
+[Error: uc] { [cause]: undefined }
+AggregateError: many
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  [errors]: [ [Error: a1], [TypeError: a2] ]
+}
+[Error: ns]
+Error
+    at one (file.js:1:1)
+    at two (file.js:2:2)
+[Error]
+[Error: null prototype]: np
+    at one (file.js:1:1)
+    at two (file.js:2:2)
+Error: deep
+    at one (file.js:1:1)
+    at two (file.js:2:2)
+{
+  a: {
+    b: Error: indent
+        at one (file.js:1:1)
+        at two (file.js:2:2)
+  }
+}
+{ a: { b: { c: [Object] } } }
+[42]
+Error: line1
+line2
+    at one (file.js:1:1)
+    at two (file.js:2:2)
+true
+Error: fmt
+    at one (file.js:1:1)
+    at two (file.js:2:2)
+custom toString
+Error: str
