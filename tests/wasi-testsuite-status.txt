@@ -1,0 +1,9 @@
+# Expected failures of tests/wasi_testsuite.rs (the vendored official WASI
+# test suite, preview1). One `suite/test` per line; `#` starts a comment.
+# A listed test that passes fails the gate (take it off the list).
+
+# Sets a symlink's own timestamps (`path_filestat_set_times` without
+# SYMLINK_FOLLOW). That needs `utimensat(AT_SYMLINK_NOFOLLOW)` / `lutimes`,
+# which `std` does not expose; the call reports ENOTSUP rather than adding
+# an `unsafe` libc binding.
+rust/symlink_filestat
