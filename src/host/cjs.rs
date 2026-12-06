@@ -1,0 +1,510 @@
+//! The **CommonJS loader** and the Node-style **ESM host** (ROADMAP §4.2).
+//!
+//! ## CommonJS
+//!
+//! `require`, `module`, `exports`, `__filename`, `__dirname`, `require.cache`,
+//! `require.resolve`, `require.main` and `module.createRequire` are implemented
+//! by a small JavaScript prelude ([`PRELUDE`]) over four leaf host primitives
+//! (`resolve`, `format`, `read`, `addBuiltin`). The loader logic lives in JS on
+//! purpose: a host function may not re-enter itself (see
+//! [`Interp::register_fn`]), and loading a module runs its body, which calls
+//! `require` again. The primitives never call back into JS, so nesting is
+//! unbounded.
+//!
+//! A module body is compiled with the realm's `Function` constructor as
+//! `function (exports, require, module, __filename, __dirname) { … }` and called
+//! with `this = module.exports`. The `Module` record is put in the cache
+//! *before* the body runs, so a cycle sees the partial `exports` of the module
+//! still loading, as in Node. A body that throws is evicted from the cache.
+//! `.json` files are `JSON.parse`d; `require` of an ES module throws
+//! `ERR_REQUIRE_ESM` (the pre-22 Node behaviour — see ROADMAP §4.2).
+//!
+//! ## ESM
+//!
+//! [`NodeModuleHost`] is a [`ModuleHost`] that resolves with the same
+//! [`Resolver`] (with the `import` condition) and serves:
+//!
+//! - an ES module's own text;
+//! - for a CommonJS file, a generated facade module whose `default` export is
+//!   `module.exports` (loaded through the shared CommonJS cache) plus the
+//!   named exports [`cjs_lexer`](super::cjs_lexer) detects statically;
+//! - for `node:x` / a builtin name, a facade over the builtin's object with
+//!   `default` plus one named export per own enumerable key;
+//! - a `.json` file imported without an attribute as a `default` export.
+
+use super::resolve::{Format, Kind, Resolved, Resolver};
+use crate::nanbox::NanBox;
+use crate::nbexec::module::{MODULE_SOURCE_KEY, ModuleHost};
+use crate::nbexec::{Ctx, ExecError, Interp};
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use std::path::{Path, PathBuf};
+
+/// The CommonJS loader, in JavaScript. It receives the host primitives as `h`
+/// and installs its public surface as the non-enumerable global property
+/// `Symbol.for("kataan.cjs")` (what the ESM facades call).
+pub const PRELUDE: &str = r#"(function (h) {
+"use strict";
+var g = globalThis;
+var F = g.Function, apply = g.Reflect.apply, jsonParse = g.JSON.parse;
+var defProp = g.Object.defineProperty, create = g.Object.create, keys = g.Object.keys;
+var TypeErr = g.TypeError, Err = g.Error;
+var hResolve = h.resolve, hFormat = h.format, hRead = h.read, hAdd = h.addBuiltin, hCwd = h.cwd;
+var cache = create(null);
+var builtins = create(null);
+var mainModule;
+
+function codeError(msg, code, Ctor) {
+  var e = new (Ctor || Err)(msg);
+  e.code = code;
+  return e;
+}
+function sepIndex(p) { return Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")); }
+function dirname(p) {
+  var i = sepIndex(p);
+  return i < 0 ? "." : i === 0 ? p.slice(0, 1) : p.slice(0, i);
+}
+function nodeModulePaths(dir) {
+  var out = [], d = dir;
+  for (;;) {
+    var i = sepIndex(d), base = i < 0 ? d : d.slice(i + 1);
+    if (base !== "node_modules") out.push((d === "/" ? "" : d) + "/node_modules");
+    if (i <= 0) { if (i === 0 && d !== "/") out.push("/node_modules"); break; }
+    d = d.slice(0, i);
+  }
+  return out;
+}
+function stripBOM(s) { return s.charCodeAt(0) === 0xFEFF ? s.slice(1) : s; }
+
+function Module(id, parent) {
+  this.id = id;
+  this.path = dirname(id);
+  this.exports = {};
+  this.filename = id;
+  this.loaded = false;
+  this.children = [];
+  this.paths = nodeModulePaths(this.path);
+  defProp(this, "parent", { value: parent, writable: true, configurable: true });
+  if (parent) parent.children.push(this);
+}
+Module.prototype.require = function require(id) { return requireFrom(this, id); };
+
+function resolveFrom(mod, id) {
+  if (typeof id !== "string") {
+    throw codeError('The "id" argument must be of type string. Received ' + (id === null ? "null" : typeof id), "ERR_INVALID_ARG_TYPE", TypeErr);
+  }
+  if (id === "") throw codeError("The argument 'id' must be a non-empty string. Received ''", "ERR_INVALID_ARG_VALUE", TypeErr);
+  return hResolve(id, mod ? mod.path : hCwd(), "require");
+}
+function requireFrom(mod, id) { return loadKey(resolveFrom(mod, id), mod, false); }
+
+function builtin(name) {
+  var b = builtins[name];
+  if (b === undefined) throw codeError("Cannot find module '" + name + "'", "MODULE_NOT_FOUND");
+  return b;
+}
+
+function loadKey(key, parent, isMain) {
+  if (key.slice(0, 5) === "node:") return builtin(key.slice(5));
+  var cached = cache[key];
+  if (cached !== undefined) {
+    if (parent && parent.children.indexOf(cached) < 0) parent.children.push(cached);
+    return cached.exports;
+  }
+  var fmt = hFormat(key);
+  if (fmt === "module") {
+    throw codeError("require() of ES Module " + key + " is not supported: load it with import() instead", "ERR_REQUIRE_ESM");
+  }
+  if (fmt === "addon") throw codeError("Cannot load native addon " + key + ": native addons are not supported", "ERR_DLOPEN_FAILED");
+  var m = new Module(key, parent);
+  if (isMain) { mainModule = m; m.id = "."; if (g.process) g.process.mainModule = m; }
+  cache[key] = m;
+  var ok = false;
+  try {
+    if (fmt === "json") {
+      try { m.exports = jsonParse(stripBOM(hRead(key))); }
+      catch (e) { if (e && typeof e === "object") e.message = key + ": " + e.message; throw e; }
+    } else {
+      var src = stripBOM(hRead(key));
+      if (src.charCodeAt(0) === 35 && src.charCodeAt(1) === 33) src = "//" + src.slice(2);
+      var fn;
+      try { fn = F("exports", "require", "module", "__filename", "__dirname", src); }
+      catch (e) { if (e && typeof e === "object") e.message = key + ": " + e.message; throw e; }
+      apply(fn, m.exports, [m.exports, makeRequire(m), m, m.filename, m.path]);
+    }
+    ok = true;
+  } finally {
+    if (!ok) {
+      delete cache[key];
+      if (parent) { var i = parent.children.indexOf(m); if (i >= 0) parent.children.splice(i, 1); }
+    }
+  }
+  m.loaded = true;
+  return m.exports;
+}
+
+function makeRequire(mod) {
+  var require = function require(id) { return requireFrom(mod, id); };
+  var resolve = function resolve(id) {
+    var k = resolveFrom(mod, id);
+    if (k.slice(0, 5) !== "node:") return k;
+    return id.slice(0, 5) === "node:" ? id : k.slice(5);
+  };
+  resolve.paths = function paths(id) {
+    if (id.slice(0, 5) === "node:" || builtins[id] !== undefined) return null;
+    return mod ? mod.paths.slice() : nodeModulePaths(hCwd());
+  };
+  require.resolve = resolve;
+  require.main = mainModule;
+  require.cache = cache;
+  return require;
+}
+
+function pathOfUrl(u) {
+  var s = typeof u === "string" ? u : String(u && u.href);
+  if (s.slice(0, 7) !== "file://") throw codeError("The URL must be of scheme file", "ERR_INVALID_URL_SCHEME", TypeErr);
+  s = s.slice(7);
+  if (s.slice(0, 9) === "localhost") s = s.slice(9);
+  if (s.charAt(0) !== "/") throw codeError("File URL host must be \"localhost\" or empty", "ERR_INVALID_FILE_URL_HOST", TypeErr);
+  var q = s.search(/[?#]/);
+  if (q >= 0) s = s.slice(0, q);
+  if (/%2f/i.test(s)) throw codeError("File URL path must not include encoded / characters", "ERR_INVALID_FILE_URL_PATH", TypeErr);
+  return decodeURIComponent(s);
+}
+function fileURLToPath(u) { return pathOfUrl(u); }
+function pathToFileURL(p) {
+  var abs = g.path && g.path.resolve ? g.path.resolve(String(p)) : String(p);
+  var enc = encodeURI(abs).replace(/[?#]/g, function (c) { return c === "?" ? "%3F" : "%23"; });
+  var href = "file://" + enc;
+  return typeof g.URL === "function" ? new g.URL(href) : href;
+}
+
+function createRequire(filename) {
+  var p = filename;
+  if (typeof p !== "string" || p.slice(0, 7) === "file://") p = pathOfUrl(p);
+  if (p.charAt(0) !== "/" && !/^[A-Za-z]:[\\/]/.test(p)) {
+    throw codeError("The argument 'filename' must be a file URL object, file URL string, or absolute path string. Received " + String(filename), "ERR_INVALID_ARG_VALUE", TypeErr);
+  }
+  if (/[\\/]$/.test(p)) p = p + "noop.js";
+  return makeRequire(new Module(p, null));
+}
+
+function addBuiltin(name, obj) {
+  if (obj === undefined || obj === null) return;
+  builtins[name] = obj;
+  hAdd(name, keys(obj));
+}
+["path", "os", "util", "querystring", "process"].forEach(function (n) { addBuiltin(n, g[n]); });
+if (g.Buffer) addBuiltin("buffer", { Buffer: g.Buffer, atob: g.atob, btoa: g.btoa, Blob: g.Blob });
+if (g.URL) addBuiltin("url", { URL: g.URL, URLSearchParams: g.URLSearchParams, fileURLToPath: fileURLToPath, pathToFileURL: pathToFileURL });
+if (g.setTimeout) {
+  var t = {};
+  ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate"].forEach(function (n) { if (g[n]) t[n] = g[n]; });
+  addBuiltin("timers", t);
+}
+Module.Module = Module;
+Module.createRequire = createRequire;
+Module._cache = cache;
+Module.builtinModules = keys(builtins).concat(["module"]).sort();
+Module.isBuiltin = function isBuiltin(id) {
+  var n = String(id);
+  if (n.slice(0, 5) === "node:") n = n.slice(5);
+  return n === "module" || builtins[n] !== undefined;
+};
+addBuiltin("module", Module);
+
+defProp(g, Symbol.for("kataan.cjs"), { value: {
+  load: function (key) { return loadKey(key, null, false); },
+  runMain: function (key) { loadKey(key, null, true); },
+  builtin: builtin,
+  createRequire: createRequire
+} });
+})(globalThis.__kataan_cjs_host);
+delete globalThis.__kataan_cjs_host;
+"#;
+
+/// A resolution failure as a JS `Error` carrying Node's `code`.
+fn coded_error(cx: &mut Ctx<'_>, message: &str, code: &str) -> NanBox {
+    let e = cx.error(message);
+    let c = cx.string(code);
+    cx.set(e, "code", c);
+    e
+}
+
+fn str_arg(cx: &mut Ctx<'_>, args: &[NanBox], i: usize) -> Result<String, NanBox> {
+    let v = args.get(i).copied().unwrap_or(NanBox::undefined());
+    cx.to_string(v)
+}
+
+/// The string a resolution result is passed to JS as: `node:<name>` for a
+/// builtin, else the absolute path.
+fn resolved_key(r: &Resolved) -> String {
+    match r {
+        Resolved::Builtin(n) => alloc::format!("node:{n}"),
+        Resolved::File(p) => p.to_string_lossy().into_owned(),
+    }
+}
+
+/// Installs the CommonJS loader into `interp` (after the Node-compat and web
+/// builtins it exposes as `node:` modules) and returns the ESM host that
+/// shares its resolver and module cache. Install it once per interpreter.
+///
+/// # Panics
+/// If the loader prelude fails to run, which is an engine bug.
+pub fn install(interp: &mut Interp) -> NodeModuleHost {
+    let resolver = Rc::new(Resolver::new());
+    let h = interp.realm_mut().new_object();
+    let r = resolver.clone();
+    let resolve = interp.register_fn("resolve", 3, move |cx, _t, args| {
+        let spec = str_arg(cx, args, 0)?;
+        let dir = str_arg(cx, args, 1)?;
+        let kind = if str_arg(cx, args, 2)? == "import" {
+            Kind::Import
+        } else {
+            Kind::Require
+        };
+        match r.resolve(&spec, Path::new(&dir), kind) {
+            Ok(res) => Ok(cx.string(&resolved_key(&res))),
+            Err(e) => Err(coded_error(cx, &e.message, e.code)),
+        }
+    });
+    let r = resolver.clone();
+    let format = interp.register_fn("format", 1, move |cx, _t, args| {
+        let p = str_arg(cx, args, 0)?;
+        Ok(cx.string(r.format_of(Path::new(&p)).as_str()))
+    });
+    let read = interp.register_fn("read", 1, |cx, _t, args| {
+        let p = str_arg(cx, args, 0)?;
+        match std::fs::read_to_string(&p) {
+            Ok(s) => Ok(cx.string(&s)),
+            Err(e) => Err(coded_error(
+                cx,
+                &alloc::format!("cannot read {p}: {e}"),
+                "ENOENT",
+            )),
+        }
+    });
+    let r = resolver.clone();
+    let add = interp.register_fn("addBuiltin", 2, move |cx, _t, args| {
+        let name = str_arg(cx, args, 0)?;
+        let list = args.get(1).copied().unwrap_or(NanBox::undefined());
+        let mut names = Vec::new();
+        for i in 0..cx.array_len(list).unwrap_or(0) {
+            let v = cx.array_get(list, i);
+            names.push(cx.to_string(v)?);
+        }
+        r.add_builtin(&name, names);
+        Ok(NanBox::undefined())
+    });
+    let cwd = interp.register_fn("cwd", 0, |cx, _t, _a| {
+        let d = std::env::current_dir()
+            .map_or_else(|_| ".".to_string(), |p| p.to_string_lossy().into_owned());
+        Ok(cx.string(&d))
+    });
+    for (name, f) in [
+        ("resolve", resolve),
+        ("format", format),
+        ("read", read),
+        ("addBuiltin", add),
+        ("cwd", cwd),
+    ] {
+        interp.realm_mut().set_property(h, name, f);
+    }
+    let g = interp.global_object().expect("global object");
+    interp
+        .realm_mut()
+        .set_property(g, "__kataan_cjs_host", NanBox::handle(h.to_raw()));
+    run_source(interp, PRELUDE).expect("the CommonJS loader prelude runs");
+    let host = NodeModuleHost { resolver };
+    interp.set_module_host(Rc::new(host.clone()));
+    host
+}
+
+/// Parses and runs `source` as a script on `interp` (its AST is leaked: the
+/// closures it creates outlive this call).
+fn run_source(interp: &mut Interp, source: &str) -> Result<NanBox, ExecError> {
+    let program = crate::parser::Parser::parse_program(source)
+        .map_err(|_| ExecError::Unsupported("a host-generated script failed to parse"))?;
+    let program: &'static crate::ast::Program =
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(program));
+    interp.run(program)
+}
+
+/// A JavaScript string literal for `s`.
+#[must_use]
+pub fn js_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if (c as u32) < 0x20 => out.push_str(&alloc::format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Runs the CommonJS file at `path` (canonical) as the main module
+/// (`require.main === module`), on an interpreter where [`install`] ran.
+///
+/// # Errors
+/// The module's uncaught throw (or a resolution / read failure).
+pub fn run_main(interp: &mut Interp, path: &str) -> Result<NanBox, ExecError> {
+    let src = alloc::format!(
+        "globalThis[Symbol.for(\"kataan.cjs\")].runMain({});",
+        js_string(path)
+    );
+    run_source(interp, &src)
+}
+
+/// The Node-style [`ModuleHost`] (see the module docs). Cloning shares the
+/// resolver and its caches.
+#[derive(Clone)]
+pub struct NodeModuleHost {
+    resolver: Rc<Resolver>,
+}
+
+impl NodeModuleHost {
+    /// The shared resolver.
+    #[must_use]
+    pub fn resolver(&self) -> &Resolver {
+        &self.resolver
+    }
+
+    /// The facade module for builtin `name`.
+    fn builtin_facade(&self, name: &str) -> Result<String, String> {
+        let names = self
+            .resolver
+            .builtin_exports(name)
+            .ok_or_else(|| alloc::format!("No such built-in module: node:{name}"))?;
+        let head = alloc::format!(
+            "const __kataan_m = globalThis[Symbol.for(\"kataan.cjs\")].builtin({});\n",
+            js_string(name)
+        );
+        Ok(facade(head, &names))
+    }
+
+    /// The facade module for the CommonJS file at `path`.
+    fn cjs_facade(&self, path: &Path, source: &str) -> String {
+        let mut names = Vec::new();
+        let mut seen = Vec::new();
+        self.cjs_names(path, source, 0, &mut seen, &mut names);
+        let head = alloc::format!(
+            "const __kataan_m = globalThis[Symbol.for(\"kataan.cjs\")].load({});\n",
+            js_string(&path.to_string_lossy())
+        );
+        facade(head, &names)
+    }
+
+    /// The statically detected export names of CommonJS `source` (at `path`),
+    /// following its re-exports a few levels deep.
+    fn cjs_names(
+        &self,
+        path: &Path,
+        source: &str,
+        depth: u32,
+        seen: &mut Vec<PathBuf>,
+        out: &mut Vec<String>,
+    ) {
+        if depth > 8 || seen.iter().any(|p| p == path) {
+            return;
+        }
+        seen.push(path.to_path_buf());
+        let found = super::cjs_lexer::detect(source);
+        for n in found.names {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+        let dir = path.parent().unwrap_or(Path::new("/"));
+        for spec in found.reexports {
+            match self.resolver.resolve(&spec, dir, Kind::Require) {
+                Ok(Resolved::File(p)) if self.resolver.format_of(&p) == Format::CommonJs => {
+                    if let Ok(src) = std::fs::read_to_string(&p) {
+                        self.cjs_names(&p, &src, depth + 1, seen, out);
+                    }
+                }
+                Ok(Resolved::Builtin(b)) => {
+                    for n in self.resolver.builtin_exports(&b).unwrap_or_default() {
+                        if n != "default" && !out.contains(&n) {
+                            out.push(n);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A facade module: `head` binds `__kataan_m`, which becomes `default`, and
+/// each of `names` is exported as a snapshot of that property.
+fn facade(mut head: String, names: &[String]) -> String {
+    head.push_str("export default __kataan_m;\n");
+    for (i, n) in names.iter().filter(|n| *n != "default").enumerate() {
+        head.push_str(&alloc::format!(
+            "const __kataan_e{i} = __kataan_m == null ? undefined : __kataan_m[{lit}];\nexport {{ __kataan_e{i} as {lit} }};\n",
+            lit = js_string(n)
+        ));
+    }
+    head
+}
+
+impl ModuleHost for NodeModuleHost {
+    fn resolve(&self, specifier: &str, referrer: Option<&str>) -> Result<String, String> {
+        if specifier == MODULE_SOURCE_KEY {
+            return Ok(MODULE_SOURCE_KEY.to_string());
+        }
+        let base = match referrer {
+            Some(r) if !r.starts_with("node:") => Path::new(r)
+                .parent()
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+            _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
+        self.resolver
+            .resolve(specifier, &base, Kind::Import)
+            .map(|r| resolved_key(&r))
+            .map_err(|e| e.message)
+    }
+
+    fn load(&self, key: &str) -> Result<String, String> {
+        self.load_typed(key, None)
+    }
+
+    fn load_typed(&self, key: &str, type_attr: Option<&str>) -> Result<String, String> {
+        if let Some(name) = key.strip_prefix("node:") {
+            return self.builtin_facade(name);
+        }
+        let read = || {
+            std::fs::read_to_string(key)
+                .map_err(|e| alloc::format!("cannot load module {key}: {e}"))
+        };
+        if type_attr.is_some() {
+            return read();
+        }
+        let path = Path::new(key);
+        match self.resolver.format_of(path) {
+            Format::Module => read(),
+            Format::CommonJs => Ok(self.cjs_facade(path, &read()?)),
+            Format::Json => Ok(alloc::format!(
+                "export default JSON.parse({});\n",
+                js_string(read()?.trim_start_matches('\u{feff}'))
+            )),
+            Format::Addon => Err(alloc::format!(
+                "cannot load native addon {key}: native addons are not supported"
+            )),
+        }
+    }
+
+    fn load_bytes(&self, key: &str) -> Result<Vec<u8>, String> {
+        std::fs::read(key).map_err(|e| alloc::format!("cannot load module {key}: {e}"))
+    }
+}

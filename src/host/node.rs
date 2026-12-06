@@ -20,9 +20,11 @@
 //!
 //! ## Exposure
 //!
-//! `path`/`os`/`util`/`querystring` are installed as globals (CommonJS `require`
-//! is not implemented yet — ROADMAP §4.2), and additionally reachable through a
-//! `require('node:path' | 'path' | …)` / `require('buffer').Buffer` shim.
+//! `path`/`os`/`util`/`querystring` are installed as globals, and additionally
+//! reachable through a global `require('node:path' | 'path' | …)` /
+//! `require('buffer').Buffer` shim for plain scripts. Real CommonJS modules
+//! (and `import "node:path"` from ESM) go through the loader in
+//! [`super::cjs`], which exposes the same objects as `node:` builtins.
 //! `Buffer` and `process` are genuine globals.
 
 use crate::heap::Handle;
@@ -1777,6 +1779,27 @@ fn install_process(interp: &mut Interp) {
         .set_property(proc, "env", NanBox::handle(env.to_raw()));
 
     set_fn(interp, proc, "cwd", 0, |cx, _t, _a| Ok(cx.string(&cwd())));
+}
+
+/// Sets `process.argv` to `args` (Node's shape: the runtime, then the script
+/// path, then the script's own arguments).
+pub fn set_argv(interp: &mut Interp, args: &[&str]) {
+    let g = interp.global_object().expect("global");
+    let Some(proc) = interp
+        .realm()
+        .get_property(g, "process")
+        .and_then(|v| v.as_handle().map(Handle::from_raw))
+    else {
+        return;
+    };
+    let argv = interp.realm_mut().new_array(vec![]);
+    for (i, a) in args.iter().enumerate() {
+        let v = str_val(interp, a);
+        interp.realm_mut().set_element(argv, i, v);
+    }
+    interp
+        .realm_mut()
+        .set_property(proc, "argv", NanBox::handle(argv.to_raw()));
 }
 
 // ===========================================================================

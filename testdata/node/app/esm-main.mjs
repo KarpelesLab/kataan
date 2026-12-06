@@ -1,0 +1,23 @@
+import path, { basename } from 'node:path';
+import { join } from 'path';
+import dual, { format } from 'dual';
+import { which } from 'dual/feature';
+import util, { twice, name } from './lib/util.js';
+import cjsLib, { add, version, more, defined } from 'cjs-lib';
+import esmOnly, { esmOnly as named } from 'esm-only';
+import data from './lib/data.json' with { type: 'json' };
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import * as ns from './lib/util.js';
+
+console.log('esm-builtin', path.join === join, basename('/a/b.txt'));
+console.log('esm-exports', format, dual.format, which);
+console.log('esm-cjs', name, twice(4), util.name, Object.keys(ns).sort().join());
+console.log('esm-cjs-pkg', add(2, 3), version, more, defined, typeof cjsLib.add);
+console.log('esm-only', esmOnly, named);
+console.log('esm-json', data.answer, data.list.length);
+const require = createRequire(import.meta.url);
+console.log('esm-require', require('./lib/util') === util, require('dual').format);
+console.log('esm-meta', basename(fileURLToPath(import.meta.url)));
+const dyn = await import('#util');
+console.log('esm-dynamic', dyn.default === util, (await import('node:os')).default === require('os'));

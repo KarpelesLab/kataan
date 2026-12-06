@@ -1,0 +1,13 @@
+{
+  "name": "app",
+  "type": "commonjs",
+  "imports": {
+    "#util": "./lib/util.js",
+    "#dep/*": "./lib/dep-*.js",
+    "#dual": "dual",
+    "#cond": {
+      "require": "./lib/cond-require.js",
+      "default": "./lib/cond-default.js"
+    }
+  }
+}

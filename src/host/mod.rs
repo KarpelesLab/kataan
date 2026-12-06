@@ -6,7 +6,11 @@
 //! independently testable; `install_all` wires them together for the CLI.
 use crate::nbexec::Interp;
 
+#[cfg(feature = "module")]
+pub mod cjs;
+pub mod cjs_lexer;
 pub mod node;
+pub mod resolve;
 pub mod timers;
 pub mod web;
 

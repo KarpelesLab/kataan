@@ -104,11 +104,14 @@ fn run_main() -> ExitCode {
         // by its `KTBC` magic).
         ["eval" | "run", path] => match std::fs::read(path) {
             Ok(bytes) if bytes.starts_with(b"KTBC") => run_bytecode(&bytes, path),
-            // An ES module (a `.mjs` file, or module syntax in another file,
-            // as Node detects it) runs as the entry of a module graph whose
-            // imports resolve relative to it.
-            Ok(bytes) if runs_as_module(path, &String::from_utf8_lossy(&bytes)) => run_module(path),
-            Ok(bytes) => run_eval_nb(&String::from_utf8_lossy(&bytes), path),
+            // An ES module (a `.mjs` file, a `.js` file in a `"type":
+            // "module"` package, or module syntax, as Node detects it) runs as
+            // the entry of a Node-resolved module graph; a CommonJS file runs
+            // through the CommonJS loader; anything else is a plain script.
+            Ok(bytes) => match entry_kind(path, &String::from_utf8_lossy(&bytes)) {
+                Entry::Script => run_eval_nb(&String::from_utf8_lossy(&bytes), path),
+                kind => run_node(path, kind),
+            },
             Err(e) => {
                 eprintln!("kataan: cannot read {path}: {e}");
                 ExitCode::FAILURE
@@ -119,8 +122,10 @@ fn run_main() -> ExitCode {
         // `nbrun` is a legacy alias of `run` (there is one engine).
         ["nbrun", "-e", source] => run_eval_nb(source, "<argv>"),
         ["nbrun", path] => match std::fs::read_to_string(path) {
-            Ok(source) if runs_as_module(path, &source) => run_module(path),
-            Ok(source) => run_eval_nb(&source, path),
+            Ok(source) => match entry_kind(path, &source) {
+                Entry::Script => run_eval_nb(&source, path),
+                kind => run_node(path, kind),
+            },
             Err(e) => {
                 eprintln!("kataan: cannot read {path}: {e}");
                 ExitCode::FAILURE
@@ -132,8 +137,10 @@ fn run_main() -> ExitCode {
         // process exits.
         ["hostrun", "-e", source] => run_host(source, "<argv>"),
         ["hostrun", path] => match std::fs::read_to_string(path) {
-            Ok(source) if runs_as_module(path, &source) => run_host_module(path),
-            Ok(source) => run_host(&source, path),
+            Ok(source) => match entry_kind(path, &source) {
+                Entry::Script => run_host(&source, path),
+                kind => run_node(path, kind),
+            },
             Err(e) => {
                 eprintln!("kataan: cannot read {path}: {e}");
                 ExitCode::FAILURE
@@ -244,26 +251,99 @@ fn script_key(path: &str) -> String {
         .unwrap_or_else(|_| path.to_string())
 }
 
-/// Whether the file at `path` runs as an ES module: a `.mjs` file always, a
-/// `.cjs` file never, and any other file when its text is module code (Node's
-/// syntax detection): it has a top-level `import`/`export` declaration, or it
-/// does not parse as a script but does as a module (top-level `await`,
-/// `import.meta`).
-fn runs_as_module(path: &str, source: &str) -> bool {
-    if path.ends_with(".mjs") {
-        return true;
+/// How `kataan run <FILE>` runs a source file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    /// An ES module: the entry of a Node-resolved module graph.
+    Module,
+    /// A CommonJS module, run through the CommonJS loader.
+    CommonJs,
+    /// A plain script (no module features used).
+    Script,
+}
+
+/// How the file at `path` runs (ROADMAP §4.2):
+///
+/// - CommonJS when it is a `.cjs` file;
+/// - an ES module when it is a `.mjs` file, sits in a package whose
+///   `package.json` says `"type": "module"`, or its text is module code
+///   (Node's syntax detection: a top-level `import`/`export`, or it parses
+///   only as a module — top-level `await`, `import.meta`);
+/// - CommonJS when it sits in a `"type": "commonjs"` package or uses
+///   `require` / `module` / `exports` / `__filename` / `__dirname`;
+/// - otherwise a plain script, as before modules existed: it keeps its
+///   global-scope semantics and its printed completion value.
+fn entry_kind(path: &str, source: &str) -> Entry {
+    if path.ends_with(".cjs") {
+        return Entry::CommonJs;
     }
-    if path.ends_with(".cjs")
-        || !["import", "export", "await"]
-            .iter()
-            .any(|k| source.contains(k))
+    let resolver = kataan::host::resolve::Resolver::new();
+    let declared = resolver.declared_type(std::path::Path::new(&script_key(path)));
+    if path.ends_with(".mjs")
+        || declared.as_deref() == Some("module")
+        || kataan::host::resolve::looks_like_esm(source)
     {
+        return Entry::Module;
+    }
+    if declared.as_deref() == Some("commonjs") || uses_commonjs(source) {
+        return Entry::CommonJs;
+    }
+    Entry::Script
+}
+
+/// Whether `source` refers to one of the CommonJS module-scope bindings.
+fn uses_commonjs(source: &str) -> bool {
+    const NAMES: [&str; 5] = ["require", "module", "exports", "__filename", "__dirname"];
+    if !NAMES.iter().any(|n| source.contains(n)) {
         return false;
     }
-    match kataan::parser::Parser::parse_program(source) {
-        Ok(program) => program.source_type == kataan::ast::SourceType::Module,
-        Err(_) => kataan::parser::Parser::parse_module(source).is_ok(),
-    }
+    let Ok(tokens) = Lexer::new(source).tokenize() else {
+        return false;
+    };
+    tokens.iter().any(|t| {
+        t.kind == TokenKind::Identifier
+            && NAMES
+                .iter()
+                .any(|n| t.text(source.as_bytes()) == n.as_bytes())
+    })
+}
+
+/// Runs the file at `path` as a Node-style entry — an ES module graph or a
+/// CommonJS main module — with the full host runtime installed (`process`,
+/// `Buffer`, web globals, timers, `require` and the `node:` builtins), then
+/// drives the event loop to quiescence.
+fn run_node(path: &str, kind: Entry) -> ExitCode {
+    use std::io::Write;
+    let key = script_key(path);
+    let mut interp = kataan::nbexec::Interp::new_with_limits(cli_limits());
+    kataan::host::install_all(&mut interp);
+    let host = kataan::host::cjs::install(&mut interp);
+    kataan::host::node::set_argv(&mut interp, &["kataan", &key]);
+    let outcome = if kind == Entry::Module {
+        kataan::nbvm::evaluate_module_on(&mut interp, &key, &host).map(|_| ())
+    } else {
+        interp.set_script_import_base(Some(key.clone()));
+        kataan::host::cjs::run_main(&mut interp, &key)
+            .map(|_| ())
+            .map_err(|e| interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime))
+    };
+    let outcome = outcome.and_then(|()| {
+        kataan::host::timers::run_event_loop(&mut interp)
+            .map_err(|e| interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime))
+    });
+    print!("{}", interp.output());
+    let code = match outcome {
+        Ok(()) => 0,
+        Err(t) => {
+            eprintln!("kataan: {path}: uncaught {}", thrown_text(&t));
+            1
+        }
+    };
+    // The process ends here: let the exit reclaim the heap at once rather
+    // than freeing it object by object.
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(code);
 }
 
 /// `name: message` for an uncaught error (just the name when there is no
@@ -287,44 +367,6 @@ fn host_uncaught(
     let t = interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime);
     eprintln!("kataan: {origin}: uncaught {}", thrown_text(&t));
     ExitCode::FAILURE
-}
-
-/// Runs the `.mjs` file at `path` as the entry module of an ES-module graph.
-fn run_module(path: &str) -> ExitCode {
-    let key = script_key(path);
-    let (output, outcome) = kataan::nbvm::execute_module_capturing(
-        &key,
-        &kataan::nbexec::module::FileModuleHost,
-        cli_limits(),
-    );
-    print!("{output}");
-    match outcome {
-        Ok(_) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("kataan: {path}: {e}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-/// `hostrun` for a `.mjs` entry: the module graph runs with the host timers
-/// installed, then the event loop drains to quiescence.
-fn run_host_module(path: &str) -> ExitCode {
-    let key = script_key(path);
-    let mut interp: kataan::nbexec::Interp = kataan::nbexec::Interp::new();
-    kataan::host::timers::install(&mut interp);
-    if let Err(t) =
-        kataan::nbvm::evaluate_module_on(&mut interp, &key, &kataan::nbexec::module::FileModuleHost)
-    {
-        print!("{}", interp.output());
-        eprintln!("kataan: {path}: {}", thrown_text(&t));
-        return ExitCode::FAILURE;
-    }
-    if let Err(e) = kataan::host::timers::run_event_loop(&mut interp) {
-        return host_uncaught(&interp, path, e);
-    }
-    print!("{}", interp.output());
-    ExitCode::SUCCESS
 }
 
 /// Compiles `path`'s JavaScript to a portable `.ktbc` bytecode artifact written
@@ -506,7 +548,7 @@ fn print_usage() {
          kataan lex -e <SOURCE>    tokenize a source string\n    \
          kataan parse <FILE>       parse a program and dump its AST\n    \
          kataan parse -e <SOURCE>  parse a source string and dump its AST\n    \
-         kataan run <FILE>         run a script, a .mjs module or a .ktbc artifact\n    \
+         kataan run <FILE>         run a script, an ES or CommonJS module, or a .ktbc file\n    \
          kataan run -e <SOURCE>    run a source string\n    \
          kataan eval <FILE>        alias for `run`\n    \
          kataan eval -e <SOURCE>   alias for `run -e`\n    \
