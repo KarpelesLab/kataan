@@ -1803,6 +1803,55 @@ through `kataan run` by `tests/host_cjs.rs`).
 `FormData`, `EventTarget`/`Event`, `MessageChannel`/`MessagePort`, `WebSocket`,
 `btoa` + base64 helpers, timers as globals.
 
+**`console` / `util.inspect` — Node-exact (2026-12-07).** `console.log`
+and friends print through `util.formatWithOptions`, and `util.inspect` /
+`util.format` / `util.formatWithOptions` / `util.stripVTControlCharacters`
+are one original JS prelude (`src/host/js/inspect.js`, glue in
+`src/host/inspect.rs`) evaluated on first use — the first `console.log` of
+anything but strings / numbers / booleans / `null` / `undefined` (those keep
+a native fast path: a 100k-line `console.log` loop costs what it did) or the
+first read of `util.inspect`. It reproduces Node 22's layout rules:
+`breakLength` 80, `compact: 3` (objects stay on one line when they hold at
+most three nested levels and fit), short array items grouped into aligned
+columns (numbers right-aligned, up to 16 per row by the √(2.5·n) square
+heuristic), `depth` 2 → `[Object]` / `[Array]` / `[ClassName]`,
+`maxArrayLength` 100 → `... N more items`, `maxStringLength`, long strings
+split on newlines with `+`, quotes chosen by content, escapes, `-0`;
+`Map(n) {}` / `Set(n) {}` / `WeakMap { <items unknown> }` / `[Map Entries]`
+/ `[Set Iterator]`, `Promise { <pending> | value | <rejected> v }`, boxed
+primitives (`[Number: 3]`, `[String: 'x']`), `Date` (ISO) / `RegExp`,
+class instances (`Foo {}`, `Foo [Tag] {}`, `[Object: null prototype]`,
+`Object <Complex prototype>`), functions and classes (`[class A extends
+B]`, `[AsyncFunction: f]`, `[Function (anonymous)]`), getters
+(`[Getter]` / `[Getter/Setter]`, `getters` option), symbol keys, hidden
+keys with `showHidden`, `<ref *1>` / `[Circular *1]`, errors (the stack
+with Node's name / class fix-ups, own extra keys, `[cause]` and
+`[errors]`, frames shared with the cause folded into `... N lines matching
+cause stack trace ...`, `[Error: msg]` without frames), typed arrays,
+`ArrayBuffer { [Uint8Contents]: <01 02>, byteLength: 2 }`, `DataView`,
+`<Buffer 68 69>`, `util.inspect.custom` (depth / options / inspect
+arguments), `colors` (with `inspect.colors` / `inspect.styles`), `sorted`,
+`numericSeparator`, `defaultOptions`, and Node's own inspectors for `URL`,
+`URLSearchParams`, `AbortController` / `AbortSignal`, `Blob` / `File` and
+`Headers`. `util.format` has `%s %d %i %f %j %o %O %c %%` with Node's
+argument rules (`%s` inspects objects whose `toString` is built in). Native
+probes (`src/nbexec/inspect_probe.rs`) read internal slots — an object's
+builtin kind, a proxy's target, a promise's state, a wrapper's primitive, a
+live Map / Set iterator's remaining items — and back `util.types.*` too.
+`console.dir` (options, no custom inspectors), `console.table` (Node's
+box-drawn tables for arrays, objects, Maps and Sets, `properties` filter),
+`console.group` (every line indented), `console.assert` and colors on a
+terminal (`NO_COLOR` / `NODE_DISABLE_COLORS` / `FORCE_COLOR` / `TERM=dumb`)
+follow Node. **Verified** by `tests/host_inspect.rs`: 13 fixtures in
+`testdata/node/inspect/` (~550 cases, ~1530 output lines) recorded from Node 22 and
+matched byte for byte. **Left**: `showProxy` prints `Proxy [ target,
+handler ]` but not the hidden internals Node lists for `showHidden` on
+prototypes (`protoProps`); WeakMap / WeakSet entries are never listed (Node
+shows them with `showHidden`); `getStringWidth` approximates East Asian
+widths with ranges (no ICU table); objects print about 3x slower than in
+Node (about 9 µs for a three-key object), since the formatter is JS on the
+interpreter.
+
 **Structured clone and message passing — landed (2026-12-06).**
 `src/nbexec/structured_clone.rs` is HTML `StructuredSerializeWithTransfer`
 into a `Serialized` value that holds no heap reference (so it is `Send`) and
@@ -2005,7 +2054,14 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   `destroy` with `error`/`close`, `pipeline` (streams, iterables,
   async-generator stages, callback) and `finished`; `stream/promises`;
   `string_decoder`. A `Transform` holds its write callback while its
-  readable side is full, so backpressure reaches the writer.
+  readable side is full, so backpressure reaches the writer. **Timing
+  follows Node** (2026-12-07): a chunk pushed outside `_read` into an empty,
+  flowing stream with `data` listeners is emitted inside the `push()` —
+  so a write through a `Transform` / `PassThrough` (or a pipe chain, or a
+  `Duplex` pushing from `_write`) delivers `data` before `write()`
+  returns, as in Node, while pushes from `_read` and before the first read
+  stay buffered; `end(cb)` callbacks run just before `finish` (fixture
+  `testdata/node/core/stream_timing.js`, 14 scenarios recorded from Node).
 - **`assert`** / **`assert/strict`**: `ok`, `equal`/`notEqual`,
   `strictEqual`/`notStrictEqual`, `deepEqual`/`deepStrictEqual` (+ `not`
   forms; Map/Set/Date/RegExp/Error/typed arrays/boxed primitives/cycles),
@@ -2215,11 +2271,46 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     `tlsClientError`, `setSecureContext`), `createSecureContext`; https
     `createServer`, `request` / `get`, `Agent` / `globalAgent` — http's
     server and client over TLS sockets (§4.4 for the engine).
+  - **Unix-domain sockets** (2026-12-07, Unix only): `server.listen(path)` /
+    `listen({ path })`, `net.connect(path)` / `connect({ path })`, over
+    std's `UnixListener` / `UnixStream` — a `NetStream` enum lets them share
+    the TCP connections' reader / writer threads, credits and
+    backpressure; `server.address()` is the path, `close()` removes the
+    socket file (as libuv does), no addresses on the sockets, Node's errors
+    (`connect ENOENT <path>`, `listen EADDRINUSE: address already in use
+    <path>`). `http.createServer().listen(path)` and `http.request({
+    socketPath })` / `http.get` work through the agent (the socket path is
+    part of the pool key). Windows named pipes need OS bindings std does
+    not expose: there `listen(path)` / `connect({ path })` keep throwing
+    `ERR_NOT_SUPPORTED`.
   - **`dns`**: `lookup` (family, `all`, `order` / `verbatim`, IP literals
     without a query) through the system resolver on the I/O pool, its
     promise form (`dns/promises`), `setDefaultResultOrder` /
     `getDefaultResultOrder`, the hint constants; errors as
-    `getaddrinfo ENOTFOUND host`.
+    `getaddrinfo ENOTFOUND host`. **Queries** (2026-12-07): `resolve` /
+    `resolve4` / `resolve6` (`{ ttl }`) / `resolveAny` / `resolveCaa` /
+    `resolveCname` / `resolveMx` / `resolveNaptr` / `resolveNs` /
+    `resolvePtr` / `resolveSoa` / `resolveSrv` / `resolveTxt`, `reverse`,
+    `lookupService` (the hosts / services databases, then a PTR query),
+    `getServers` / `setServers` (`ip`, `ip:port`, `[v6]:port`),
+    `Resolver` (`timeout`, `tries`, `cancel` → `ECANCELLED`,
+    `setLocalAddress` accepted), the error-code constants, and all of it
+    under `dns.promises` (+ `promises.Resolver`). Node runs these through
+    c-ares; here `src/host/dns.rs` is a small stub resolver: RFC 1035
+    queries (random ids, recursion desired) sent over UDP from a thread per
+    query (never the loop or the I/O pool), servers tried in order with the
+    resolver's timeout and tries, a truncated answer asked again over TCP,
+    replies matched by id and question and parsed with name decompression
+    (A, AAAA, CNAME, NS, PTR, MX, TXT, SRV, SOA, CAA, NAPTR). Record shapes,
+    CNAME-chain filtering, `ENODATA` / `ENOTFOUND` / `ESERVFAIL` /
+    `EREFUSED` / `ETIMEOUT` and the error shape (`queryA ENOTFOUND host`,
+    `errno` undefined, `syscall`, `hostname`) are Node's. The system
+    servers come from `/etc/resolv.conf`; on Windows (registry-held
+    configuration std cannot read) and wherever none is configured, the
+    default is `127.0.0.1`, c-ares' own fallback — `setServers` picks
+    others. Verified against a local UDP + TCP responder in
+    `tests/host_net.rs` (no external network), the expected output recorded
+    from Node against the same responder (`KATAAN_RECORD_DNS=1`).
   - **`readline`** / **`readline/promises`**: `createInterface` over any
     `Readable` (options object or positional), `line` (`\n`, `\r\n`, `\r`,
     split chunks, `crlfDelay`, multi-byte characters), `close` at the
@@ -2239,10 +2330,9 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     trailers, keep-alive reuse, 100-continue, upgrade, response
     backpressure, TLS 1.3 with a test CA and its failure codes, https
     through the agent, readline over streams and a stdin pipe, dns
-    lookups, ESM imports).
-  - **Gaps**: no IPC (Unix-domain socket / named pipe) servers or clients
-    (`listen(path)` / `connect({ path })` throw `ERR_NOT_SUPPORTED`); std
-    offers no `SO_KEEPALIVE` / backlog / `IPV6_V6ONLY` / `SO_REUSEPORT`
+    lookups and queries, Unix-domain sockets, ESM imports).
+  - **Gaps**: no Windows named pipes (`ERR_NOT_SUPPORTED`), no TLS over a
+    Unix-domain socket; std offers no `SO_KEEPALIVE` / backlog / `IPV6_V6ONLY` / `SO_REUSEPORT`
     control, so `setKeepAlive` is accepted but not applied, `backlog` is
     the OS default (128), and a server without a host binds `::` (dual
     stack where the OS defaults to it) or, on Windows, `0.0.0.0`; sockets
@@ -2256,8 +2346,10 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     verification is off (the chain is then not checked at all); purecrypto
     has no TLS half-close, so `end()` on a TLS socket whose peer is still
     sending closes TCP's write side without a `close_notify` (sent once
-    both directions are done); `dns` has no `resolve*` / `reverse` /
-    `Resolver` (c-ares queries) or `lookupService`; readline does no
+    both directions are done); `dns` queries do no EDNS0, DNSSEC, search
+    domains or `resolv.conf` `options` (timeout / attempts / ndots), and
+    Windows uses `127.0.0.1` unless `setServers` says otherwise; readline
+    does no
     in-line editing, history recall or completion on a TTY (input is
     processed as a plain stream).
 

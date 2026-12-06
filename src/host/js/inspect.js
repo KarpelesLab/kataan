@@ -477,7 +477,10 @@
     if (ctx.customInspect) {
       var custom;
       try { custom = value[customSymbol]; } catch (e) { custom = undefined; }
-      if (custom === undefined && kind === 'Uint8Array' && isBuffer(value)) return formatBuffer(ctx, value);
+      if (custom === undefined) {
+        if (kind === 'Uint8Array' && isBuffer(value)) return formatBuffer(ctx, value);
+        if (kind === undefined) custom = webInspector(value);
+      }
       if (typeof custom === 'function' && custom !== inspect &&
           !(value.constructor && value.constructor.prototype === value)) {
         var depth = ctx.depth === null ? null : ctx.depth - recurseTimes;
@@ -503,6 +506,80 @@
       return ctx.stylize('[Circular *' + index + ']', 'special');
     }
     return formatRaw(ctx, value, recurseTimes, typedArray, kind);
+  }
+
+  // The inspectors Node's own web classes carry (the host's versions of
+  // these classes have none): URL, URLSearchParams, AbortController /
+  // AbortSignal, Blob / File, Headers, TextEncoder.
+  function withDepth(opts, delta) {
+    var o = {};
+    var ks = ObjectKeys(opts);
+    for (var i = 0; i < ks.length; i++) o[ks[i]] = opts[ks[i]];
+    if (delta !== 0) o.depth = opts.depth == null ? null : opts.depth + delta;
+    return o;
+  }
+  function plainInspect(build, delta) {
+    return function (depth, opts) {
+      if (typeof depth === 'number' && depth < 0) return this;
+      var proto = getProto(this);
+      var name = proto && typeof proto.constructor === 'function' ? proto.constructor.name : 'Object';
+      return name + ' ' + inspect(build(this), withDepth(opts, delta));
+    };
+  }
+  var webInspectors = {
+    __proto__: null,
+    URL: plainInspect(function (u) {
+      return {
+        href: u.href, origin: u.origin, protocol: u.protocol, username: u.username,
+        password: u.password, host: u.host, hostname: u.hostname, port: u.port,
+        pathname: u.pathname, search: u.search, searchParams: u.searchParams, hash: u.hash,
+      };
+    }, 0),
+    URLSearchParams: function (depth, opts) {
+      if (typeof depth === 'number' && depth < 0) return opts.stylize('[Object]', 'special');
+      var inner = withDepth(opts, 0);
+      if (depth !== null) inner.depth = depth - 1;
+      var out = [];
+      var self = this;
+      self.forEach(function (v, k) { out.push(inspect(k, inner) + ' => ' + inspect(v, inner)); });
+      var length = -2;
+      for (var i = 0; i < out.length; i++) length += removeColors(out[i]).length + 2;
+      var name = self.constructor.name;
+      if (length > opts.breakLength) return name + ' {\n  ' + out.join(',\n  ') + ' }';
+      if (out.length) return name + ' { ' + out.join(', ') + ' }';
+      return name + ' {}';
+    },
+    AbortSignal: plainInspect(function (s) { return { aborted: s.aborted }; }, -1),
+    AbortController: plainInspect(function (c) { return { signal: c.signal }; }, -1),
+    Blob: function (depth, opts) {
+      if (depth < 0) return this;
+      return 'Blob ' + inspect({ size: this.size, type: this.type }, withDepth(opts, -1));
+    },
+    File: function (depth, opts) {
+      if (depth < 0) return this;
+      return 'File ' + inspect({ size: this.size, type: this.type, name: this.name,
+        lastModified: this.lastModified }, withDepth(opts, -1));
+    },
+    TextEncoder: function (depth, opts) {
+      if (typeof depth === 'number' && depth < 0) return this;
+      return inspect({ encoding: this.encoding }, opts);
+    },
+    Headers: function (depth, opts) {
+      var o = withDepth(opts, 0);
+      if (o.depth == null) o.depth = depth;
+      var entries = {};
+      this.forEach(function (v, k) { entries[k] = v; });
+      return 'Headers ' + formatWithOptions(o, entries);
+    },
+  };
+  function webInspector(value) {
+    var proto = getProto(value);
+    if (proto === null) return undefined;
+    var ctor = proto.constructor;
+    if (typeof ctor !== 'function') return undefined;
+    var f = webInspectors[ctor.name];
+    if (f === undefined || globalThis[ctor.name] !== ctor) return undefined;
+    return f;
   }
 
   // Node's Buffer prints through its own inspector: `<Buffer 68 69>`.

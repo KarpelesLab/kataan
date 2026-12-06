@@ -78,6 +78,7 @@ const FIXTURES: &[&str] = &[
     "objects.js",
     "primitives.js",
     "strings.js",
+    "web.js",
 ];
 
 #[test]
@@ -127,4 +128,8 @@ fn primitives() {
 #[test]
 fn strings() {
     check("strings.js");
+}
+#[test]
+fn web() {
+    check("web.js");
 }

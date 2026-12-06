@@ -1,0 +1,58 @@
+URL {
+  href: 'https://user:pw@example.com:8080/p/a?x=1#h',
+  origin: 'https://example.com:8080',
+  protocol: 'https:',
+  username: 'user',
+  password: 'pw',
+  host: 'example.com:8080',
+  hostname: 'example.com',
+  port: '8080',
+  pathname: '/p/a',
+  search: '?x=1',
+  searchParams: URLSearchParams { 'x' => '1' },
+  hash: '#h'
+}
+[
+  URL {
+    href: 'http://a/',
+    origin: 'http://a',
+    protocol: 'http:',
+    username: '',
+    password: '',
+    host: 'a',
+    hostname: 'a',
+    port: '',
+    pathname: '/',
+    search: '',
+    searchParams: URLSearchParams {},
+    hash: ''
+  }
+]
+{
+  u: URL {
+    href: 'file:///tmp/x',
+    origin: 'null',
+    protocol: 'file:',
+    username: '',
+    password: '',
+    host: '',
+    hostname: '',
+    port: '',
+    pathname: '/tmp/x',
+    search: '',
+    searchParams: URLSearchParams {},
+    hash: ''
+  }
+}
+URLSearchParams { 'a' => '1', 'b' => '2', 'a' => '3' }
+URLSearchParams {}
+URLSearchParams {
+  'long' => 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+  'longer' => 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy' }
+[Object]
+{ encoding: 'utf-8' }
+TextDecoder { encoding: 'utf-8', fatal: false, ignoreBOM: false }
+AbortController { signal: AbortSignal { aborted: false } }
+AbortSignal { aborted: true }
+Blob { size: 3, type: 'text/plain' }
+{ nested: { deeper: URL {} } }
