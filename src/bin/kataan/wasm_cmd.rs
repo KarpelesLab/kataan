@@ -64,7 +64,7 @@ fn run_wasi(args: &[&str]) -> ExitCode {
         };
         match a {
             "-h" | "--help" => {
-                usage();
+                let _ = usage();
                 return ExitCode::SUCCESS;
             }
             "--dir" => {

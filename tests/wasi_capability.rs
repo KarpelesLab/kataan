@@ -9,6 +9,8 @@ use kataan::wasi::{Wasi, WasiConfig, WasiInput, WasiOutput, run::default_limits,
 use std::path::{Path, PathBuf};
 
 const ENOENT: i32 = 44;
+/// Only the symlink cases (Unix) expect it.
+#[cfg(unix)]
 const ELOOP: i32 = 32;
 const ENOTCAPABLE: i32 = 76;
 
