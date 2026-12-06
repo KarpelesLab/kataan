@@ -307,6 +307,9 @@ pub struct Store<M: Deref<Target = Module>> {
     pub(crate) limits: crate::limits::WasmLimits,
     /// Which slots of each entity vector are free (see `gc`).
     pub(crate) slots: super::gc::StoreSlots,
+    /// Linear-memory bytes allocated (new memories, growth) since the host
+    /// last took the count ([`Store::take_memory_allocated`]).
+    pub(crate) mem_allocated: usize,
 }
 
 fn trap<T>(m: &'static str) -> Result<T, WasmRtError> {
@@ -390,6 +393,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             exception: None,
             limits,
             slots: super::gc::StoreSlots::default(),
+            mem_allocated: 0,
         }
     }
 
@@ -499,6 +503,7 @@ impl<M: Deref<Target = Module>> Store<M> {
     /// If the size exceeds the caps or cannot be allocated.
     pub fn alloc_memory(&mut self, ty: MemType) -> Result<u32, WasmRtError> {
         let m = new_memory(ty, &self.limits)?;
+        self.mem_allocated += m.data.len();
         Ok(super::gc::place(&mut self.mems, &mut self.slots.mems, m))
     }
 
@@ -648,6 +653,13 @@ impl<M: Deref<Target = Module>> Store<M> {
         self.mems.get_mut(addr as usize).map(|m| &mut m.data)
     }
 
+    /// Takes the count of linear-memory bytes allocated (new memories and
+    /// growth) since the last call — for a host that schedules its garbage
+    /// collector by memory pressure.
+    pub fn take_memory_allocated(&mut self) -> usize {
+        core::mem::take(&mut self.mem_allocated)
+    }
+
     /// The declared page maximum of memory `addr`.
     #[must_use]
     pub fn memory_max(&self, addr: u32) -> Option<u32> {
@@ -657,7 +669,9 @@ impl<M: Deref<Target = Module>> Store<M> {
     /// Grows memory `addr` by `delta` pages; the old size in pages, or `None`.
     pub fn grow_memory(&mut self, addr: u32, delta: u32) -> Option<u32> {
         let limits = self.limits;
-        grow_memory(self.mems.get_mut(addr as usize)?, delta, &limits)
+        let old = grow_memory(self.mems.get_mut(addr as usize)?, delta, &limits)?;
+        self.mem_allocated += delta as usize * PAGE_SIZE;
+        Some(old)
     }
 
     /// Table `addr`'s element type, current size and maximum.
@@ -940,6 +954,7 @@ impl<M: Deref<Target = Module>> Store<M> {
         }
         for mt in &m.mems[m.n_mem_imports..] {
             let mem = new_memory(*mt, &self.limits).map_err(InstantiateError::Trap)?;
+            self.mem_allocated += mem.data.len();
             d.mems
                 .push(super::gc::place(&mut self.mems, &mut self.slots.mems, mem));
         }
@@ -1257,6 +1272,7 @@ impl<M: Deref<Target = Module>> Store<M> {
             exception,
             limits,
             slots,
+            mem_allocated,
         } = self;
         let limits = *limits;
         let metered = limits.fuel.is_some();
@@ -1599,6 +1615,9 @@ impl<M: Deref<Target = Module>> Store<M> {
                 Op::MemoryGrow => {
                     let delta = pop!() as u32;
                     let r = grow_memory(mem!(), delta, &limits).unwrap_or(u32::MAX);
+                    if r != u32::MAX {
+                        *mem_allocated += delta as usize * PAGE_SIZE;
+                    }
                     stack.push(u64::from(r));
                 }
                 Op::Const(v) => stack.push(v),

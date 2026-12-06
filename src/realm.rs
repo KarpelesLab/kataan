@@ -879,6 +879,41 @@ pub struct Realm {
     /// nursery survived (up to [`GC_NURSERY_MAX`]) and halved back once few
     /// do (see [`adapt_nursery`](Self::adapt_nursery)).
     gc_nursery: usize,
+    /// External-memory accounting (see
+    /// [`adjust_external_memory`](Self::adjust_external_memory)): the bytes
+    /// outside the object heap — `ArrayBuffer` backing stores, WebAssembly
+    /// linear memories — that the allocation count does not see.
+    ext: ExternalMemory,
+}
+
+/// The collector's view of memory held outside the object heap (byte stores of
+/// `ArrayBuffer`s, linear memories of the WebAssembly store). A collection is
+/// scheduled by allocation *count*, so a loop allocating few but large buffers
+/// would otherwise grow without bound before the count triggers one; external
+/// bytes allocated since the last full collection trigger one too, once they
+/// reach the live external bytes that collection left (at least
+/// [`GC_EXTERNAL_MIN`]) — so peak external memory stays proportional to the
+/// live set.
+#[derive(Default)]
+struct ExternalMemory {
+    /// External bytes allocated since the last full collection.
+    since_gc: usize,
+    /// The estimated live external bytes: what the last full collection
+    /// counted, plus allocations since, minus reported frees.
+    live: usize,
+    /// The part of `live` held off the heap (by the WebAssembly store), as
+    /// the embedder last reported it ([`Realm::set_external_offheap`]).
+    offheap: usize,
+    /// Whether any external memory was ever allocated (else the post-collection
+    /// recount is skipped).
+    seen: bool,
+    /// A collection is due because of external pressure, and must be a full
+    /// one (old objects may hold the bytes).
+    force_major: bool,
+    /// The allocation budget until the next external-pressure collection:
+    /// the live external bytes the last full collection left, at least
+    /// [`GC_EXTERNAL_MIN`] (`0` until the first one: the minimum applies).
+    limit: usize,
 }
 
 /// The remaining handle-keyed side tables [`Realm::ephemeron_prune`] must sweep,
@@ -958,6 +993,11 @@ const GC_FREE_RESERVE_MAX: usize = 65_536;
 /// nursery counts objects, and a grown one of large temporary arrays would
 /// hold that many more of them between collections.
 const GC_NURSERY_GARBAGE_WORDS: usize = 1 << 21;
+
+/// The least external-memory allocation (bytes since the last full
+/// collection) that triggers a collection on its own; above it the budget
+/// is the live external bytes, so the trigger scales with the live set.
+pub const GC_EXTERNAL_MIN: usize = 32 << 20;
 
 /// The mutable state behind the Annex B.2.5 RegExp legacy static accessors
 /// (`RegExp.input`/`$_`, `RegExp.lastMatch`/`$&`, `RegExp.lastParen`/`$+`,
@@ -1379,6 +1419,7 @@ impl Realm {
             gc_major_limit: GC_MIN_THRESHOLD,
             gc_cycles: 0,
             gc_nursery: GC_NURSERY,
+            ext: ExternalMemory::default(),
         }
     }
 
@@ -3411,6 +3452,7 @@ impl Realm {
     /// Allocates a contiguous byte store (the backing of an `ArrayBuffer`) from
     /// engine-owned bytes and returns its handle.
     pub fn new_bytes(&mut self, data: alloc::vec::Vec<u8>) -> Handle {
+        self.adjust_external_memory(data.len() as isize);
         self.heap
             .alloc(Cell::Bytes(crate::cell::ByteStore::Owned(data)))
     }
@@ -3420,6 +3462,7 @@ impl Realm {
     /// `ArrayBuffer` object in another agent's heap (see
     /// [`Realm::new_bytes_over_shared`]).
     pub fn new_shared_bytes(&mut self, len: usize) -> Handle {
+        self.adjust_external_memory(len as isize);
         let block = alloc::sync::Arc::new(crate::cell::SharedBlock::zeroed(len));
         self.heap
             .alloc(Cell::Bytes(crate::cell::ByteStore::Shared(block)))
@@ -3445,6 +3488,7 @@ impl Realm {
             Some(Cell::Bytes(crate::cell::ByteStore::Owned(v))) => v.clone(),
             _ => return,
         };
+        self.adjust_external_memory(data.len() as isize);
         let block = alloc::sync::Arc::new(crate::cell::SharedBlock::zeroed(data.len()));
         block.as_mut_slice().copy_from_slice(&data);
         if let Some(cell) = self.heap.get_mut(handle) {
@@ -3482,6 +3526,7 @@ impl Realm {
         // SAFETY: forwarded to the caller's contract on `wrap_external_bytes`.
         #[allow(unsafe_code)]
         let store = unsafe { crate::cell::ByteStore::external(ptr, len, free) };
+        self.adjust_external_memory(len as isize);
         self.heap.alloc(Cell::Bytes(store))
     }
 
@@ -9788,6 +9833,83 @@ impl Realm {
         self.heap.allocs_since_gc() >= self.gc_threshold
     }
 
+    /// Tells the collector about memory outside the object heap: `delta`
+    /// bytes allocated (positive) or freed (negative) — an `ArrayBuffer`'s
+    /// backing store, a WebAssembly linear memory. Allocation does not count
+    /// towards the object-count trigger, so without this a loop creating
+    /// large buffers grows the process long before a collection runs. Once
+    /// the external bytes allocated since the last full collection reach the
+    /// live external bytes it left (at least [`GC_EXTERNAL_MIN`]), the next
+    /// safepoint runs a full collection.
+    ///
+    /// [`Realm::new_bytes`] and the other byte-store constructors report
+    /// their own allocations; an embedder reports memory it keeps elsewhere
+    /// on behalf of heap objects (and [`set_external_offheap`](Self::set_external_offheap)
+    /// after a collection).
+    pub fn adjust_external_memory(&mut self, delta: isize) {
+        let d = delta.unsigned_abs();
+        if delta <= 0 {
+            self.ext.live = self.ext.live.saturating_sub(d);
+            return;
+        }
+        self.ext.seen = true;
+        self.ext.live = self.ext.live.saturating_add(d);
+        self.ext.since_gc = self.ext.since_gc.saturating_add(d);
+        if self.ext.since_gc >= self.ext.limit.max(GC_EXTERNAL_MIN) {
+            self.ext.force_major = true;
+            // Due at the next safepoint (compiled code reads the same pair).
+            self.gc_threshold = self.gc_threshold.min(self.heap.allocs_since_gc());
+        }
+    }
+
+    /// Reports the external bytes held off the heap on behalf of heap objects
+    /// (the WebAssembly store's linear memories) as they stand now — after a
+    /// collection, once what it freed is gone — so the next external budget
+    /// counts them.
+    pub fn set_external_offheap(&mut self, bytes: usize) {
+        self.ext.live = self
+            .ext
+            .live
+            .saturating_sub(self.ext.offheap)
+            .saturating_add(bytes);
+        self.ext.offheap = bytes;
+        if self.ext.since_gc == 0 {
+            self.ext.limit = self.ext.live.max(GC_EXTERNAL_MIN);
+        }
+    }
+
+    /// The external-memory accounting as `(estimated live bytes, bytes
+    /// allocated since the last full collection, budget)`.
+    #[must_use]
+    pub fn external_memory(&self) -> (usize, usize, usize) {
+        (
+            self.ext.live,
+            self.ext.since_gc,
+            self.ext.limit.max(GC_EXTERNAL_MIN),
+        )
+    }
+
+    /// After a full collection: recounts the live external bytes (every
+    /// surviving byte store, plus what is held off the heap) and re-arms the
+    /// external budget.
+    fn recount_external(&mut self) {
+        if !self.ext.seen {
+            return;
+        }
+        let mut bytes = 0usize;
+        for i in 0..self.heap.slot_capacity() {
+            if let Some(h) = self.heap.live_handle_at(i as u32)
+                && let Some(Cell::Bytes(b)) = self.heap.get(h)
+            {
+                bytes = bytes.saturating_add(b.len());
+            }
+        }
+        self.ext.live = bytes.saturating_add(self.ext.offheap);
+        self.ext.since_gc = 0;
+        self.ext.force_major = false;
+        self.ext.limit = self.ext.live.max(GC_EXTERNAL_MIN);
+    }
+
     /// Whether the next collection [`maybe_collect_with`](Self::maybe_collect_with)
     /// runs is a full one: always without generations, whenever an
     /// incremental marking cycle is in flight, once the heap has outgrown the
@@ -9797,6 +9919,7 @@ impl Realm {
     #[must_use]
     pub fn next_collection_is_major(&self) -> bool {
         !self.gc_generational
+            || self.ext.force_major
             || self.incremental.is_some()
             || self.heap.len() >= self.gc_major_limit
             || (self.gc_threshold_pinned.is_some() && self.gc_cycles % 4 == 3)
@@ -9877,6 +10000,9 @@ impl Realm {
                 grown()
             }
         });
+        if major {
+            self.recount_external();
+        }
         // Free slots for the allocations until the next collection (up to a
         // bound), so compiled code's inline allocation keeps finding one
         // (`Heap::reserve_free`).

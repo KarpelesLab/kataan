@@ -182,6 +182,12 @@ impl WasmState {
         self.depth != 0 || self.marshaling != 0
     }
 
+    /// Linear-memory bytes the store holds itself (memories JS can see keep
+    /// theirs in their `ArrayBuffer`s while wasm is idle).
+    pub(crate) fn store_memory_bytes(&self) -> usize {
+        self.store.stats().memory_bytes
+    }
+
     /// Live-entity counts of the shared store (tests and diagnostics).
     pub(crate) fn stats(&self) -> crate::wasm_rt::StoreStats {
         self.store.stats()
@@ -632,6 +638,12 @@ impl Interp {
         };
         self.wasm.depth -= 1;
         self.wasm_mem_return_all(&mut store);
+        // Linear memory the call created or grew is memory pressure the
+        // collector's allocation count does not see.
+        let grown = store.take_memory_allocated();
+        if grown != 0 {
+            self.realm.adjust_external_memory(grown as isize);
+        }
         self.wasm.store = store;
         if let Some(e) = thrown {
             return Err(e);
@@ -1064,6 +1076,7 @@ impl Interp {
             return Err(self.wasm_range_error("WebAssembly.Memory: out of memory"));
         }
         bytes.resize(len, 0);
+        self.realm.adjust_external_memory(len as isize);
         let buf = self.wasm_array_buffer_owning(bytes);
         let mo = self.make_wasm_memory_object(buf, initial as usize, maximum.map(|m| m as usize));
         let addr = self.wasm.store.alloc_memory_from(Vec::new(), maximum);
@@ -1106,6 +1119,8 @@ impl Interp {
             }
             return Err(self.wasm_range_error("WebAssembly.Memory.grow: out of memory"));
         }
+        self.realm
+            .adjust_external_memory(new_len.saturating_sub(bytes.len()) as isize);
         bytes.resize(new_len, 0);
         self.wasm_mem_replace_buffer(mo, bytes);
         Ok(NanBox::number(old_pages as f64))

@@ -308,3 +308,53 @@ fn store_reach_and_sweep_follow_the_spec_edges() {
     store.instantiate(ma, &[], &mut no_host).unwrap();
     assert_eq!(store.stats().slots, slots);
 }
+
+/// Linear memories and `ArrayBuffer` backing stores are external memory the
+/// allocation count does not see; their bytes schedule collections too, so
+/// a loop that allocates only a few objects per iteration — each holding a
+/// 64 KiB page — keeps a bounded number of them alive (here 4,000 pages,
+/// 250 MiB, of which the collector keeps well under 64 MiB).
+#[test]
+fn external_memory_pressure_schedules_collections() {
+    const ONE_PAGE: &str = r#"(module
+        (memory (export "m") 1)
+        (func (export "f") (result i32) (i32.load (i32.const 0))))"#;
+    const PRIVATE_PAGE: &str = r#"(module
+        (memory 1)
+        (func (export "f") (result i32) (i32.load (i32.const 0))))"#;
+    let limit = 64usize << 20;
+    for (what, src) in [
+        (
+            "exported memories",
+            "const mod = new WebAssembly.Module(M0); let s = 0;
+             for (let i = 0; i < 4000; i++) s += new WebAssembly.Instance(mod, {}).exports.f();
+             s",
+        ),
+        (
+            "private memories",
+            "const mod = new WebAssembly.Module(M1); let s = 0;
+             for (let i = 0; i < 4000; i++) s += new WebAssembly.Instance(mod, {}).exports.f();
+             s",
+        ),
+        (
+            "WebAssembly.Memory",
+            "let s = 0;
+             for (let i = 0; i < 4000; i++) s += new WebAssembly.Memory({ initial: 1 }).buffer.byteLength;
+             s / 65536 - 4000",
+        ),
+        (
+            "ArrayBuffer",
+            "let s = 0;
+             for (let i = 0; i < 4000; i++) s += new ArrayBuffer(65536).byteLength;
+             s / 65536 - 4000",
+        ),
+    ] {
+        let (out, interp) = run(&[ONE_PAGE, PRIVATE_PAGE], src);
+        assert_eq!(out, "0", "{what}");
+        let (live, _, budget) = interp.realm().external_memory();
+        assert!(live < limit, "{what}: {live} external bytes live");
+        assert!(budget < limit, "{what}: budget {budget}");
+        let mems = interp.wasm_store_stats().memories;
+        assert!(mems < 1100, "{what}: {mems} memories alive");
+    }
+}

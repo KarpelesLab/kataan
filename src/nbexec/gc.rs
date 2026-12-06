@@ -160,6 +160,10 @@ impl Interp {
             for s in self.rooted_scopes().into_iter().flatten() {
                 s.gc_log_reset();
             }
+            // The store's own linear memories (those JS never saw), now that
+            // the collection freed the unreachable ones.
+            let offheap = self.wasm.store_memory_bytes();
+            self.realm.set_external_offheap(offheap);
         }
         true
     }
