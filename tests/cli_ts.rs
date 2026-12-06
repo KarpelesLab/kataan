@@ -47,6 +47,13 @@ fn erasable_syntax_matches_node() {
     check("basics.ts");
 }
 
+/// ASI around erased syntax, multi-line arrow return types, `<T>x`
+/// assertions, regex vs division, comparisons that look like generics.
+#[test]
+fn erasure_edge_cases_match_node() {
+    check("tricky.ts");
+}
+
 /// Enums, parameter properties and namespaces are rewritten in place.
 #[test]
 fn enums_namespaces_parameter_properties_match_node() {

@@ -151,6 +151,7 @@ struct Snap {
     no_ret_ann: bool,
     no_in: bool,
     no_cond: bool,
+    scopes: usize,
 }
 
 /// An enum member: its name token, its initializer's span, and its end
@@ -188,6 +189,10 @@ struct Stripper<'a> {
     last_name: Option<(usize, usize)>,
     /// Just past the `{` of the class body being walked.
     class_open: usize,
+    /// The function / class / enum / namespace names declared so far in each
+    /// enclosing scope, innermost last: an enum or namespace merging with one
+    /// of them must not declare its name again.
+    scopes: Vec<Vec<&'a str>>,
 }
 
 fn is_binop(t: &str) -> bool {
@@ -342,6 +347,7 @@ impl<'a> Stripper<'a> {
             no_cond: false,
             last_name: None,
             class_open: 0,
+            scopes: alloc::vec![Vec::new()],
         };
         s.tok = s.scan();
         s
@@ -519,6 +525,8 @@ impl<'a> Stripper<'a> {
         while j < b.len() {
             match b[j] {
                 c if c == q => return Some(j + 1),
+                // A backslash before CRLF is one line continuation.
+                b'\\' if b.get(j + 1) == Some(&b'\r') && b.get(j + 2) == Some(&b'\n') => j += 3,
                 b'\\' => j += 2,
                 b'\n' | b'\r' => return None,
                 _ => j += 1,
@@ -718,6 +726,7 @@ impl<'a> Stripper<'a> {
             no_ret_ann: self.no_ret_ann,
             no_in: self.no_in,
             no_cond: self.no_cond,
+            scopes: self.scopes.len(),
         }
     }
 
@@ -730,6 +739,7 @@ impl<'a> Stripper<'a> {
         self.no_ret_ann = s.no_ret_ann;
         self.no_in = s.no_in;
         self.no_cond = s.no_cond;
+        self.scopes.truncate(s.scopes);
     }
 
     fn enter(&mut self) -> R<()> {
@@ -739,6 +749,27 @@ impl<'a> Stripper<'a> {
             return self.fail(self.tok.start, "nesting too deep");
         }
         Ok(())
+    }
+
+    /// Records `name` as declared in the current scope; whether it already
+    /// was.
+    fn declare_name(&mut self, name: &'a str) -> bool {
+        let scope = self.scopes.last_mut().expect("a scope");
+        if scope.contains(&name) {
+            return true;
+        }
+        scope.push(name);
+        false
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(Vec::new());
+    }
+
+    fn pop_scope(&mut self) {
+        if self.scopes.len() > 1 {
+            self.scopes.pop();
+        }
     }
 
     /// Whether `t` can begin an expression.
@@ -910,12 +941,14 @@ impl<'a> Stripper<'a> {
 
     fn block(&mut self) -> R<()> {
         self.expect("{")?;
+        self.push_scope();
         while !self.is("}") {
             if matches!(self.tok.k, K::Eof | K::Bad) {
                 return self.unexpected();
             }
             self.statement()?;
         }
+        self.pop_scope();
         self.bump();
         Ok(())
     }
@@ -1011,6 +1044,7 @@ impl<'a> Stripper<'a> {
             }
             "class" => {
                 self.class()?;
+                self.declare_last();
                 true
             }
             "if" => {
@@ -1109,9 +1143,16 @@ impl<'a> Stripper<'a> {
                 self.blank(self.tok.start, self.tok.end);
                 self.bump();
                 self.class()?;
+                self.declare_last();
                 true
             }
             "enum" if p.k == K::Name => return self.enum_decl(s, false).map(Some),
+            // `global { … }` inside a `declare module`.
+            "global" if self.ambient > 0 && self.tis(p, "{") => {
+                self.bump();
+                self.block()?;
+                false
+            }
             "namespace" | "module"
                 if !p.nl && (p.k == K::Name || (t == "module" && p.k == K::Str)) =>
             {
@@ -1309,6 +1350,9 @@ impl<'a> Stripper<'a> {
         if self.is("{") {
             self.body(&[], false)?;
             self.last_name = name;
+            if stmt && let Some((a, b)) = name {
+                self.declare_name(&self.src[a..b]);
+            }
             return Ok(true);
         }
         if !stmt {
@@ -1400,6 +1444,7 @@ impl<'a> Stripper<'a> {
     fn body_inner(&mut self, props: &[(usize, usize)], derived: bool) -> R<()> {
         let open = self.tok.end;
         self.expect("{")?;
+        self.push_scope();
         let mut at = if props.is_empty() || derived {
             None
         } else {
@@ -1416,6 +1461,7 @@ impl<'a> Stripper<'a> {
                 at = Some(self.prev_end);
             }
         }
+        self.pop_scope();
         self.bump();
         if !props.is_empty() && self.ambient == 0 {
             let Some(at) = at else {
@@ -1521,6 +1567,13 @@ impl<'a> Stripper<'a> {
         self.bump();
         self.last_name = name;
         Ok(())
+    }
+
+    /// Records the class just walked as declared in the current scope.
+    fn declare_last(&mut self) {
+        if let Some((a, b)) = self.last_name {
+            self.declare_name(&self.src[a..b]);
+        }
     }
 
     /// Whether `p` (after a modifier keyword) makes that keyword a modifier
@@ -1740,13 +1793,34 @@ impl<'a> Stripper<'a> {
             return Ok(false);
         }
         self.params(false)?;
-        if self.is(":") {
-            if self.no_ret_ann {
-                return Ok(false);
-            }
-            self.ret_ann()?;
+        if !self.is(":") {
+            return Ok(self.is("=>") && !self.tok.nl);
         }
-        Ok(self.is("=>") && !self.tok.nl)
+        if self.no_ret_ann {
+            return Ok(false);
+        }
+        let a = self.tok.start;
+        self.ret_ann()?;
+        if !(self.is("=>") && !self.tok.nl) {
+            return Ok(false);
+        }
+        if self.src[a..self.tok.start].contains(is_line_term) {
+            // Erasing a return type that spans lines would leave a line break
+            // before `=>`, which JavaScript forbids: the arrow moves up to
+            // where the type began.
+            let b = self.prev_end;
+            if self
+                .edits
+                .last()
+                .is_some_and(|e| e.text.is_none() && e.start == a && e.end == b)
+            {
+                self.edits.pop();
+            }
+            self.replace(a, a + 1, "=>".to_string());
+            self.blank(a + 1, b);
+            self.blank(self.tok.start, self.tok.end);
+        }
+        Ok(true)
     }
 
     fn arrow_body(&mut self) -> R<()> {
@@ -2569,16 +2643,14 @@ impl<'a> Stripper<'a> {
             return Ok(false);
         }
         let n = self.text(name);
-        let decl = if exported && self.ns.is_empty() {
-            "export var"
+        let decl = if self.declare_name(n) {
+            String::new()
+        } else if exported && self.ns.is_empty() {
+            format!("export var {n}; ")
         } else {
-            "var"
+            format!("var {n}; ")
         };
-        self.replace(
-            s,
-            head_end,
-            format!("{decl} {n}; (function ({n}) {{ var __kt_v;"),
-        );
+        self.replace(s, head_end, format!("{decl}(function ({n}) {{ var __kt_v;"));
         for (i, &(m, init, end)) in members.iter().enumerate() {
             let mt = self.text(m);
             let key = if m.k == K::Str {
@@ -2659,6 +2731,7 @@ impl<'a> Stripper<'a> {
         // Exports inside go to the innermost name.
         let inner = names.last().copied().unwrap_or_default();
         self.ns.push(inner.to_string());
+        self.push_scope();
         let mut runtime = false;
         let walked = (|| {
             while !self.is("}") {
@@ -2671,6 +2744,7 @@ impl<'a> Stripper<'a> {
         })();
         self.ns.truncate(depth);
         walked?;
+        self.pop_scope();
         let close = self.tok;
         self.bump();
         if !runtime || self.ambient > 0 {
@@ -2682,13 +2756,19 @@ impl<'a> Stripper<'a> {
         // its parent.
         let mut head = String::new();
         let mut tail = String::new();
+        let merged = self.declare_name(names[0]);
         for (i, n) in names.iter().enumerate() {
-            let decl = if i == 0 && exported && self.ns.is_empty() {
-                "export var"
+            if i > 0 {
+                head.push_str(&format!("let {n}; "));
+            } else if merged {
+                // Merging with a function, class, enum or namespace declared
+                // before: the binding exists.
+            } else if exported && self.ns.is_empty() {
+                head.push_str(&format!("export var {n}; "));
             } else {
-                "var"
-            };
-            head.push_str(&format!("{decl} {n}; (function ({n}) {{ "));
+                head.push_str(&format!("var {n}; "));
+            }
+            head.push_str(&format!("(function ({n}) {{ "));
         }
         for (i, n) in names.iter().enumerate().rev() {
             if i > 0 {
@@ -2998,6 +3078,7 @@ impl<'a> Stripper<'a> {
                 self.bump();
             }
             self.class()?;
+            self.declare_last();
             self.last_name.into_iter().collect()
         } else {
             return self.fail(s, "this kind of export is not supported in a namespace");
@@ -3065,6 +3146,18 @@ mod tests {
             strip("`a${b as T}c${`d${e!}`}`"),
             "`a${b     }c${`d${e }`}`"
         );
+    }
+
+    #[test]
+    fn multiline_arrow_return_type_keeps_the_arrow_on_its_line() {
+        let out = strip("f = (a: A): B<\n  C\n> => a;");
+        assert_eq!(out, "f = (a   )=>   \n   \n     a;");
+    }
+
+    #[test]
+    fn namespace_merging_with_function() {
+        let out = strip("function f() {}\nnamespace f { export const x = 1; }");
+        assert!(out.contains("\n(function (f) {"), "{out}");
     }
 
     #[test]
