@@ -116,15 +116,16 @@
     }
     return out;
   }
-  // Every usage must be in `allowed`; returns them in KeyUsage order.
+  // Every usage must be in `allowed`; returns them de-duplicated.
   function checkUsages(usages, allowed) {
     for (var i = 0; i < usages.length; i++) {
       if (allowed.indexOf(usages[i]) < 0) throw E('SyntaxError', 'Unsupported key usage: ' + usages[i]);
     }
-    return USAGES.filter(function (u) { return usages.indexOf(u) >= 0; });
+    return intersect(usages, allowed);
   }
+  // The usages also in `allowed`, de-duplicated, in the caller's order.
   function intersect(usages, allowed) {
-    return USAGES.filter(function (u) { return usages.indexOf(u) >= 0 && allowed.indexOf(u) >= 0; });
+    return usages.filter(function (u, i) { return allowed.indexOf(u) >= 0 && usages.indexOf(u) === i; });
   }
   function needUsage(key, s, alg, usage) {
     if (s.algorithm.name !== alg) {

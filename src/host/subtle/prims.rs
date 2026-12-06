@@ -7,6 +7,7 @@
 //! Each primitive validates what only Rust can (key sizes, encodings, curve
 //! membership) and fails with a spec-named `DOMException`.
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -46,9 +47,9 @@ pub(super) enum Material {
     /// HMAC / AES / PBKDF2 / HKDF key bytes.
     Secret(Secret),
     /// An RSA private key.
-    RsaPrivate(BoxedRsaPrivateKey),
+    RsaPrivate(Box<BoxedRsaPrivateKey>),
     /// An RSA public key.
-    RsaPublic(BoxedRsaPublicKey),
+    RsaPublic(Box<BoxedRsaPublicKey>),
     /// An EC private scalar plus its public point (uncompressed SEC1).
     EcPrivate {
         curve: CurveId,
@@ -121,6 +122,9 @@ pub(super) struct St {
 }
 
 type R = Result<NanBox, NanBox>;
+
+/// A boxed primitive body.
+type Prim = Box<dyn FnMut(&mut Ctx<'_>, &[NanBox]) -> R>;
 
 impl St {
     /// A `DOMException` named `name`.
@@ -230,7 +234,7 @@ fn uint_bytes(u: &BoxedUint) -> Vec<u8> {
 fn rsa_public_of(m: &Material) -> Option<BoxedRsaPublicKey> {
     match m {
         Material::RsaPrivate(k) => Some(k.public_key()),
-        Material::RsaPublic(k) => Some(k.clone()),
+        Material::RsaPublic(k) => Some((**k).clone()),
         _ => None,
     }
 }
@@ -262,8 +266,16 @@ fn rsa_private_components(k: &BoxedRsaPrivateKey) -> Option<Vec<Vec<u8>>> {
     let mut out = Vec::with_capacity(8);
     for _ in 0..8 {
         let b = seq.read_unsigned_integer_bytes().ok()?;
-        let b = if b.is_empty() { &[0u8][..] } else { b };
-        out.push(b.to_vec());
+        // Drop the DER sign octet(s): JWK integers are minimal big-endian.
+        let start = b
+            .iter()
+            .position(|&x| x != 0)
+            .unwrap_or(b.len().saturating_sub(1));
+        out.push(if b.is_empty() {
+            vec![0]
+        } else {
+            b[start..].to_vec()
+        });
     }
     Some(out)
 }
@@ -275,9 +287,7 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
         let o = cx.new_object();
         cx.persist(o)
     });
-    let add = |interp: &mut Interp,
-               name: &str,
-               f: alloc::boxed::Box<dyn FnMut(&mut Ctx<'_>, &[NanBox]) -> R>| {
+    let add = |interp: &mut Interp, name: &str, f: Prim| {
         let mut f = f;
         let func = interp.register_fn(name, 0, move |cx, _this, args| f(cx, args));
         interp.with_ctx(|cx| {
@@ -285,7 +295,6 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
             cx.set(o, name, func);
         });
     };
-    use alloc::boxed::Box;
 
     // --- digest -----------------------------------------------------------
     add(
@@ -826,8 +835,8 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
             match BoxedRsaPrivateKey::try_generate(bits as usize, e, &mut OsRng, 0) {
                 Ok(sk) => {
                     let pk = sk.public_key();
-                    cx.set_native_state(arg(a, 0), Material::RsaPrivate(sk));
-                    cx.set_native_state(arg(a, 1), Material::RsaPublic(pk));
+                    cx.set_native_state(arg(a, 0), Material::RsaPrivate(Box::new(sk)));
+                    cx.set_native_state(arg(a, 1), Material::RsaPublic(Box::new(pk)));
                     Ok(cx.undefined())
                 }
                 Err(_) => Err(st.op(cx, "Unsupported RSA publicExponent")),
@@ -842,11 +851,11 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
             let data = st.bytes(cx, arg(a, 2))?;
             let m = match format.as_str() {
                 "spki" => match BoxedRsaPublicKey::from_spki_der_insecure(&data) {
-                    Ok(k) => Material::RsaPublic(k),
+                    Ok(k) => Material::RsaPublic(Box::new(k)),
                     Err(_) => return Err(st.data(cx, "Invalid SPKI RSA public key")),
                 },
                 "pkcs8" => match BoxedRsaPrivateKey::from_pkcs8_der_insecure(&data) {
-                    Ok(k) => Material::RsaPrivate(k),
+                    Ok(k) => Material::RsaPrivate(Box::new(k)),
                     Err(_) => return Err(st.data(cx, "Invalid PKCS#8 RSA private key")),
                 },
                 _ => return Err(st.err(cx, "NotSupportedError", "Unsupported key format")),
@@ -874,7 +883,7 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
             };
             let m = match u(2) {
                 None => match BoxedRsaPublicKey::try_new_insecure(n, e) {
-                    Ok(k) => Material::RsaPublic(k),
+                    Ok(k) => Material::RsaPublic(Box::new(k)),
                     Err(_) => return Err(st.data(cx, "Invalid JWK RSA public key")),
                 },
                 Some(d) => {
@@ -888,7 +897,7 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
                         ));
                     };
                     match BoxedRsaPrivateKey::from_crt_components(n, e, d, p, q, dp, dq, qi) {
-                        Ok(k) => Material::RsaPrivate(k),
+                        Ok(k) => Material::RsaPrivate(Box::new(k)),
                         Err(_) => return Err(st.data(cx, "Invalid JWK RSA private key")),
                     }
                 }
