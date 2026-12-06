@@ -31,6 +31,13 @@
 //! in the ledger (a regression), and reports ledger entries that now pass (stale —
 //! remove them). Regenerate the ledger from the current run with
 //! `KATAAN_TEST262_BLESS=1`. The ledger's target is **empty** (literal 100%).
+//!
+//! A failure outside the ledger is retried once, alone, after the sweep (a
+//! handful of tests race real-time deadlines that a saturated machine can
+//! miss); one that then passes is printed as `FLAKY:` and does not fail the
+//! gate, one that fails again is a `REGRESSION:` (both lines greppable, the
+//! regressions repeated in the panic message). `KATAAN_T262_NO_RETRY=1` turns
+//! the retry off.
 
 use std::collections::HashSet;
 use std::io::Write as _;
