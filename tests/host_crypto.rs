@@ -472,6 +472,143 @@ fn random_values_and_uuid() {
     );
 }
 
+/// RFC 8032 §7.1 TEST 1 and RFC 7748 §6.1 keys, with their PKCS#8 / SPKI /
+/// JWK encodings as Node.js 22's WebCrypto exports them.
+const OKP: &str = r#"{
+  "ed": {"seed": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    "pkcs8": "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    "spki": "302a300506032b6570032100d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "raw": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo", "d": "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A",
+    "sig": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"},
+  "x": {"pkcs8": "302e020100300506032b656e0422042077076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+    "spki": "302a300506032b656e0321008520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+    "x": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo", "d": "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo",
+    "bobPub": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+    "bobPriv": "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
+    "shared": "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"}
+}"#;
+
+#[test]
+fn ed25519_rfc8032_and_formats() {
+    check(
+        &format!(
+            r"
+        const O = {OKP}.ed;
+        const sk = await S.importKey('pkcs8', unhex(O.pkcs8), 'Ed25519', true, ['sign']);
+        console.log(sk.type, sk.algorithm.name, sk.usages.join(), sk.extractable);
+        console.log(hex(await S.sign('Ed25519', sk, new Uint8Array(0))) === O.sig);
+        const pk = await S.importKey('raw', unhex(O.raw), {{name: 'Ed25519'}}, true, ['verify']);
+        console.log(await S.verify('Ed25519', pk, unhex(O.sig), new Uint8Array(0)));
+        console.log(await S.verify('Ed25519', pk, unhex(O.sig), new Uint8Array(1)));
+        console.log(await S.verify('Ed25519', pk, unhex(O.sig).slice(1), new Uint8Array(0)));
+        console.log(hex(await S.exportKey('spki', pk)) === O.spki, hex(await S.exportKey('pkcs8', sk)) === O.pkcs8);
+        const jwk = await S.exportKey('jwk', sk);
+        console.log(jwk.kty, jwk.crv, jwk.x === O.x, jwk.d === O.d, jwk.key_ops.join(), jwk.ext, jwk.alg);
+        const pj = await S.exportKey('jwk', pk);
+        console.log(pj.x === O.x, pj.d, pj.key_ops.join());
+        const sk2 = await S.importKey('jwk', {{kty: 'OKP', crv: 'Ed25519', x: O.x, d: O.d}}, 'Ed25519', false, ['sign']);
+        const pk2 = await S.importKey('spki', unhex(O.spki), 'Ed25519', false, ['verify']);
+        console.log(hex(await S.sign('Ed25519', sk2, te.encode('hi'))) === hex(await S.sign('Ed25519', sk, te.encode('hi'))));
+        console.log(await S.verify('Ed25519', pk2, await S.sign('Ed25519', sk2, te.encode('hi')), te.encode('hi')));
+        const g = await S.generateKey('Ed25519', true, ['sign', 'verify']);
+        console.log(g.publicKey.usages.join(), g.privateKey.usages.join(), g.publicKey.algorithm.name);
+        const m = te.encode('message');
+        console.log(await S.verify('Ed25519', g.publicKey, await S.sign('Ed25519', g.privateKey, m), m));
+        console.log(hex(await S.exportKey('raw', g.publicKey)).length);
+        console.log(await fail(S.importKey('raw', new Uint8Array(31), 'Ed25519', true, ['verify'])));
+        console.log(await fail(S.generateKey('Ed25519', true, ['encrypt'])));
+        console.log(await fail(S.importKey('jwk', {{kty: 'OKP', crv: 'Ed25519', x: O.x, d: O.x}}, 'Ed25519', true, ['sign'])));
+        console.log(await fail(S.importKey('jwk', {{kty: 'OKP', crv: 'X25519', x: O.x}}, 'Ed25519', true, ['verify'])));
+        console.log(await fail(S.importKey('spki', unhex(O.spki.slice(0, -2)), 'Ed25519', true, ['verify'])));
+        console.log(await fail(S.importKey('pkcs8', unhex({OKP}.x.pkcs8), 'Ed25519', true, ['sign'])));
+        console.log(await fail(S.exportKey('raw', sk)));
+        console.log(await fail(S.sign('Ed25519', pk, m)));
+        "
+        ),
+        &[
+            "private Ed25519 sign true",
+            "true",
+            "true",
+            "false",
+            "false",
+            "true true",
+            "OKP Ed25519 true true sign true undefined",
+            "true undefined verify",
+            "true",
+            "true",
+            "verify sign Ed25519",
+            "true",
+            "64",
+            "DataError",
+            "SyntaxError",
+            "DataError",
+            "DataError",
+            "DataError",
+            "DataError",
+            "InvalidAccessError",
+            "InvalidAccessError",
+        ],
+    );
+}
+
+#[test]
+fn x25519_rfc7748_and_derive() {
+    check(
+        &format!(
+            r"
+        const O = {OKP}.x;
+        const alice = await S.importKey('pkcs8', unhex(O.pkcs8), 'X25519', true, ['deriveBits', 'deriveKey']);
+        const bobPub = await S.importKey('raw', unhex(O.bobPub), 'X25519', true, []);
+        console.log(alice.algorithm.name, alice.usages.join(), bobPub.type, bobPub.usages.length);
+        console.log(hex(await S.deriveBits({{name: 'X25519', public: bobPub}}, alice, 256)) === O.shared);
+        console.log(hex(await S.deriveBits({{name: 'X25519', public: bobPub}}, alice, null)) === O.shared);
+        console.log(hex(await S.deriveBits({{name: 'X25519', public: bobPub}}, alice, 12)));
+        // Bob's side, from a JWK private key built from his raw scalar.
+        const alicePub = await S.importKey('spki', unhex(O.spki), 'X25519', true, []);
+        const bob = await S.importKey('pkcs8', unhex('302e020100300506032b656e04220420' + O.bobPriv), 'X25519', false, ['deriveBits']);
+        console.log(hex(await S.deriveBits({{name: 'X25519', public: alicePub}}, bob, 256)) === O.shared);
+        const jwk = await S.exportKey('jwk', alice);
+        console.log(jwk.kty, jwk.crv, jwk.x === O.x, jwk.d === O.d, jwk.key_ops.join());
+        console.log(hex(await S.exportKey('spki', alicePub)) === O.spki, hex(await S.exportKey('pkcs8', alice)) === O.pkcs8);
+        const a2 = await S.importKey('jwk', {{kty: 'OKP', crv: 'X25519', x: O.x, d: O.d}}, 'X25519', false, ['deriveKey']);
+        const aes = await S.deriveKey({{name: 'X25519', public: bobPub}}, a2, {{name: 'AES-GCM', length: 256}}, true, ['encrypt']);
+        console.log(aes.algorithm.name, hex(await S.exportKey('raw', aes)) === O.shared);
+        const g1 = await S.generateKey('X25519', true, ['deriveBits']);
+        const g2 = await S.generateKey({{name: 'X25519'}}, false, ['deriveBits']);
+        console.log(g1.publicKey.usages.length, g1.privateKey.usages.join());
+        const s1 = hex(await S.deriveBits({{name: 'X25519', public: g2.publicKey}}, g1.privateKey, 256));
+        const s2 = hex(await S.deriveBits({{name: 'X25519', public: g1.publicKey}}, g2.privateKey, 256));
+        console.log(s1 === s2, s1.length);
+        const zero = await S.importKey('raw', new Uint8Array(32), 'X25519', true, []);
+        console.log(await fail(S.deriveBits({{name: 'X25519', public: zero}}, alice, 256)));
+        console.log(await fail(S.deriveBits({{name: 'X25519', public: bobPub}}, alice, 512)));
+        console.log(await fail(S.importKey('raw', unhex(O.bobPub), 'X25519', true, ['deriveBits'])));
+        const ed = await S.generateKey('Ed25519', true, ['sign', 'verify']);
+        console.log(await fail(S.deriveBits({{name: 'X25519', public: ed.publicKey}}, alice, 256)));
+        console.log(await fail(S.sign('Ed25519', alice, new Uint8Array(1))));
+        "
+        ),
+        &[
+            "X25519 deriveBits,deriveKey public 0",
+            "true",
+            "true",
+            "4a50",
+            "true",
+            "OKP X25519 true true deriveBits,deriveKey",
+            "true true",
+            "AES-GCM true",
+            "0 deriveBits",
+            "true 64",
+            "OperationError",
+            "OperationError",
+            "SyntaxError",
+            "InvalidAccessError",
+            "InvalidAccessError",
+        ],
+    );
+}
+
 #[test]
 fn expensive_operations_run_off_the_loop() {
     // PBKDF2, RSA key generation and large digests run on worker threads:

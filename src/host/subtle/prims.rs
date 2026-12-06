@@ -12,6 +12,7 @@
 //! event loop keeps running other JS meanwhile.
 
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -19,9 +20,11 @@ use alloc::vec::Vec;
 use purecrypto::bignum::BoxedUint;
 use purecrypto::cipher::{Aes128, Aes192, Aes256, AesKw, BlockCipher, Cbc, Gcm, kw_ciphertext_len};
 use purecrypto::der::{Reader, encode_bit_string, encode_sequence, oid_tlv, parse_oid};
-use purecrypto::ec::CurveId;
 use purecrypto::ec::boxed::{
     BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, BoxedEcdsaPublicKey, BoxedEcdsaSignature,
+};
+use purecrypto::ec::{
+    CurveId, Ed25519PrivateKey, Ed25519PublicKey, Ed25519Signature, X25519PrivateKey,
 };
 use purecrypto::hash::{Digest, Hmac, Sha1, Sha256, Sha384, Sha512};
 use purecrypto::kdf::{try_hkdf, try_pbkdf2};
@@ -64,6 +67,87 @@ pub(super) enum Material {
     },
     /// An EC public point (uncompressed SEC1).
     EcPublic { curve: CurveId, point: Vec<u8> },
+    /// An Ed25519 or X25519 key: the public key, plus the 32-byte private
+    /// seed (Ed25519) or scalar (X25519) of a private key.
+    Okp {
+        kind: Okp,
+        private: Option<Secret>,
+        public: [u8; 32],
+    },
+}
+
+/// The Secure Curves algorithms (RFC 8032 / RFC 7748 keys).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Okp {
+    Ed25519,
+    X25519,
+}
+
+impl Okp {
+    fn name(self) -> &'static str {
+        match self {
+            Okp::Ed25519 => "Ed25519",
+            Okp::X25519 => "X25519",
+        }
+    }
+
+    /// The last arc of the RFC 8410 algorithm OID (`1.3.101.x`).
+    fn oid_arc(self) -> u8 {
+        match self {
+            Okp::Ed25519 => 112,
+            Okp::X25519 => 110,
+        }
+    }
+
+    /// The DER of an RFC 8410 `SubjectPublicKeyInfo` up to the 32-byte key.
+    fn spki_prefix(self) -> [u8; 12] {
+        [
+            0x30,
+            0x2a,
+            0x30,
+            0x05,
+            0x06,
+            0x03,
+            0x2b,
+            0x65,
+            self.oid_arc(),
+            0x03,
+            0x21,
+            0x00,
+        ]
+    }
+
+    /// The DER of an RFC 8410 PKCS#8 v1 `PrivateKeyInfo` up to the 32-byte key.
+    fn pkcs8_prefix(self) -> [u8; 16] {
+        [
+            0x30,
+            0x2e,
+            0x02,
+            0x01,
+            0x00,
+            0x30,
+            0x05,
+            0x06,
+            0x03,
+            0x2b,
+            0x65,
+            self.oid_arc(),
+            0x04,
+            0x22,
+            0x04,
+            0x20,
+        ]
+    }
+
+    /// The public key of a private seed / scalar.
+    fn public_of(self, private: &[u8; 32]) -> [u8; 32] {
+        match self {
+            Okp::Ed25519 => Ed25519PrivateKey::from_bytes(*private)
+                .public_key()
+                .to_bytes(),
+            Okp::X25519 => X25519PrivateKey::from_bytes(*private).public_key(),
+        }
+    }
 }
 
 /// The SHA family WebCrypto names.
@@ -176,6 +260,14 @@ impl St {
         match curve_by_name(&s) {
             Some(c) => Ok(c),
             None => Err(self.err(cx, "NotSupportedError", "Unrecognized namedCurve")),
+        }
+    }
+
+    fn okp(self, cx: &mut Ctx<'_>, v: NanBox) -> Result<Okp, NanBox> {
+        match cx.to_string(v)?.as_str() {
+            "Ed25519" => Ok(Okp::Ed25519),
+            "X25519" => Ok(Okp::X25519),
+            _ => Err(self.err(cx, "NotSupportedError", "Unrecognized algorithm name")),
         }
     }
 
@@ -914,6 +1006,285 @@ pub(super) fn build(interp: &mut Interp, st: St) -> NanBox {
                     st.ab(cx, &s.0)
                 }
                 None => Err(st.op(cx, "ECDH key agreement failed")),
+            }
+        }),
+    );
+
+    // --- Ed25519 / X25519 (Secure Curves) --------------------------------------------
+    add(
+        interp,
+        "okpGenerate",
+        Box::new(move |cx, a| {
+            let kind = st.okp(cx, arg(a, 2))?;
+            let mut seed = [0u8; 32];
+            purecrypto::rng::RngCore::fill_bytes(&mut OsRng, &mut seed);
+            let public = kind.public_of(&seed);
+            let private = Secret(seed.to_vec());
+            seed.zeroize();
+            cx.set_native_state(
+                arg(a, 0),
+                Material::Okp {
+                    kind,
+                    private: Some(private),
+                    public,
+                },
+            );
+            cx.set_native_state(
+                arg(a, 1),
+                Material::Okp {
+                    kind,
+                    private: None,
+                    public,
+                },
+            );
+            Ok(cx.undefined())
+        }),
+    );
+    add(
+        interp,
+        "okpImport",
+        Box::new(move |cx, a| {
+            let kind = st.okp(cx, arg(a, 1))?;
+            let format = cx.to_string(arg(a, 2))?;
+            let data = st.bytes(cx, arg(a, 3))?;
+            let name = kind.name();
+            let m = match format.as_str() {
+                "raw" => match <[u8; 32]>::try_from(data.as_slice()) {
+                    Ok(public) => Material::Okp {
+                        kind,
+                        private: None,
+                        public,
+                    },
+                    Err(_) => {
+                        let msg = format!("{name} raw keys must be exactly 32 bytes");
+                        return Err(st.data(cx, &msg));
+                    }
+                },
+                "spki" => match data.strip_prefix(kind.spki_prefix().as_slice()) {
+                    Some(rest) if rest.len() == 32 => {
+                        let mut public = [0u8; 32];
+                        public.copy_from_slice(rest);
+                        Material::Okp {
+                            kind,
+                            private: None,
+                            public,
+                        }
+                    }
+                    _ => {
+                        let msg = format!("Invalid SPKI {name} public key");
+                        return Err(st.data(cx, &msg));
+                    }
+                },
+                "pkcs8" => {
+                    let seed = match kind {
+                        Okp::Ed25519 => {
+                            Ed25519PrivateKey::from_pkcs8_der(&data).map(|k| k.to_bytes())
+                        }
+                        Okp::X25519 => {
+                            X25519PrivateKey::from_pkcs8_der(&data).map(|k| k.to_bytes())
+                        }
+                    };
+                    match seed {
+                        Ok(mut seed) => {
+                            let public = kind.public_of(&seed);
+                            let private = Secret(seed.to_vec());
+                            seed.zeroize();
+                            Material::Okp {
+                                kind,
+                                private: Some(private),
+                                public,
+                            }
+                        }
+                        Err(_) => {
+                            let msg = format!("Invalid PKCS#8 {name} private key");
+                            return Err(st.data(cx, &msg));
+                        }
+                    }
+                }
+                _ => return Err(st.err(cx, "NotSupportedError", "Unsupported key format")),
+            };
+            let private = matches!(
+                m,
+                Material::Okp {
+                    private: Some(_),
+                    ..
+                }
+            );
+            cx.set_native_state(arg(a, 0), m);
+            Ok(cx.boolean(private))
+        }),
+    );
+    add(
+        interp,
+        "okpImportJwk",
+        Box::new(move |cx, a| {
+            let kind = st.okp(cx, arg(a, 1))?;
+            let x = st.bytes(cx, arg(a, 2))?;
+            let Ok(public) = <[u8; 32]>::try_from(x.as_slice()) else {
+                return Err(st.data(cx, "Invalid JWK 'x' length"));
+            };
+            let private = if matches!(cx.type_of(arg(a, 3)), "undefined") {
+                None
+            } else {
+                let d = Secret(st.bytes(cx, arg(a, 3))?);
+                let Ok(seed) = <&[u8; 32]>::try_from(d.0.as_slice()) else {
+                    return Err(st.data(cx, "Invalid JWK 'd' length"));
+                };
+                if kind.public_of(seed) != public {
+                    return Err(st.data(cx, "The JWK 'd' member does not match 'x'"));
+                }
+                Some(d)
+            };
+            cx.set_native_state(
+                arg(a, 0),
+                Material::Okp {
+                    kind,
+                    private,
+                    public,
+                },
+            );
+            Ok(cx.undefined())
+        }),
+    );
+    add(
+        interp,
+        "okpExport",
+        Box::new(move |cx, a| {
+            let m = st.material(cx, arg(a, 0))?;
+            let format = cx.to_string(arg(a, 1))?;
+            let out = match (&m, format.as_str()) {
+                (
+                    Material::Okp {
+                        private: None,
+                        public,
+                        ..
+                    },
+                    "raw",
+                ) => public.to_vec(),
+                (
+                    Material::Okp {
+                        kind,
+                        private: None,
+                        public,
+                    },
+                    "spki",
+                ) => [kind.spki_prefix().as_slice(), public].concat(),
+                (
+                    Material::Okp {
+                        kind,
+                        private: Some(d),
+                        ..
+                    },
+                    "pkcs8",
+                ) => [kind.pkcs8_prefix().as_slice(), &d.0].concat(),
+                _ => {
+                    return Err(st.err(
+                        cx,
+                        "InvalidAccessError",
+                        "The key type does not support this export format",
+                    ));
+                }
+            };
+            let out = Secret(out);
+            st.ab(cx, &out.0)
+        }),
+    );
+    add(
+        interp,
+        "okpExportJwk",
+        Box::new(move |cx, a| {
+            let Material::Okp {
+                private, public, ..
+            } = st.material(cx, arg(a, 0))?
+            else {
+                return Err(st.err(cx, "InvalidAccessError", "Not an OKP key"));
+            };
+            let mut parts = vec![st.bridge.u8array(cx, &public)?];
+            if let Some(d) = private {
+                parts.push(st.bridge.u8array(cx, &d.0)?);
+            }
+            Ok(cx.new_array(parts))
+        }),
+    );
+    add(
+        interp,
+        "edSign",
+        Box::new(move |cx, a| {
+            let m = st.material(cx, arg(a, 0))?;
+            let data = st.bytes(cx, arg(a, 1))?;
+            let Material::Okp {
+                kind: Okp::Ed25519,
+                private: Some(d),
+                ..
+            } = m
+            else {
+                return Err(st.err(cx, "InvalidAccessError", "Not an Ed25519 private key"));
+            };
+            let Ok(seed) = <[u8; 32]>::try_from(d.0.as_slice()) else {
+                return Err(st.op(cx, "Invalid Ed25519 private key"));
+            };
+            let sig = Ed25519PrivateKey::from_bytes(seed).sign(&data).to_bytes();
+            st.ab(cx, &sig)
+        }),
+    );
+    add(
+        interp,
+        "edVerify",
+        Box::new(move |cx, a| {
+            let m = st.material(cx, arg(a, 0))?;
+            let sig = st.bytes(cx, arg(a, 1))?;
+            let data = st.bytes(cx, arg(a, 2))?;
+            let Material::Okp {
+                kind: Okp::Ed25519,
+                private: None,
+                public,
+            } = m
+            else {
+                return Err(st.err(cx, "InvalidAccessError", "Not an Ed25519 public key"));
+            };
+            let ok = <[u8; 64]>::try_from(sig.as_slice()).is_ok_and(|s| {
+                Ed25519PublicKey::from_bytes(public)
+                    .verify(&data, &Ed25519Signature::from_bytes(s))
+                    .is_ok()
+            });
+            Ok(cx.boolean(ok))
+        }),
+    );
+    add(
+        interp,
+        "x25519",
+        Box::new(move |cx, a| {
+            let mine = st.material(cx, arg(a, 0))?;
+            let theirs = st.material(cx, arg(a, 1))?;
+            let (
+                Material::Okp {
+                    kind: Okp::X25519,
+                    private: Some(d),
+                    ..
+                },
+                Material::Okp {
+                    kind: Okp::X25519,
+                    private: None,
+                    public,
+                },
+            ) = (mine, theirs)
+            else {
+                return Err(st.err(
+                    cx,
+                    "InvalidAccessError",
+                    "X25519 needs a private and a public key",
+                ));
+            };
+            let Ok(scalar) = <[u8; 32]>::try_from(d.0.as_slice()) else {
+                return Err(st.op(cx, "Invalid X25519 private key"));
+            };
+            // An all-zero result (a small-order peer point) is an error.
+            match X25519PrivateKey::from_bytes(scalar).diffie_hellman(&public) {
+                Ok(shared) => {
+                    let s = Secret(shared.to_vec());
+                    st.ab(cx, &s.0)
+                }
+                Err(_) => Err(st.op(cx, "The X25519 shared secret is all zero")),
             }
         }),
     );

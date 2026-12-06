@@ -31,17 +31,18 @@
   var EC = ['ECDSA', 'ECDH'];
   var RSA = ['RSASSA-PKCS1-v1_5', 'RSA-PSS', 'RSA-OAEP'];
   var KDF = ['PBKDF2', 'HKDF'];
+  var OKP = ['Ed25519', 'X25519'];
   var CANON = {};
-  SHA.concat(['HMAC'], AES, EC, RSA, KDF).forEach(function (n) { CANON[n.toUpperCase()] = n; });
+  SHA.concat(['HMAC'], AES, EC, RSA, KDF, OKP).forEach(function (n) { CANON[n.toUpperCase()] = n; });
   var OPS = {
     digest: SHA,
-    sign: ['HMAC', 'ECDSA', 'RSASSA-PKCS1-v1_5', 'RSA-PSS'],
-    verify: ['HMAC', 'ECDSA', 'RSASSA-PKCS1-v1_5', 'RSA-PSS'],
+    sign: ['HMAC', 'ECDSA', 'RSASSA-PKCS1-v1_5', 'RSA-PSS', 'Ed25519'],
+    verify: ['HMAC', 'ECDSA', 'RSASSA-PKCS1-v1_5', 'RSA-PSS', 'Ed25519'],
     encrypt: ['AES-GCM', 'AES-CBC', 'AES-CTR', 'RSA-OAEP'],
     decrypt: ['AES-GCM', 'AES-CBC', 'AES-CTR', 'RSA-OAEP'],
-    generateKey: ['HMAC'].concat(AES, EC, RSA),
-    importKey: ['HMAC'].concat(AES, EC, RSA, KDF),
-    deriveBits: ['PBKDF2', 'HKDF', 'ECDH'],
+    generateKey: ['HMAC'].concat(AES, EC, RSA, OKP),
+    importKey: ['HMAC'].concat(AES, EC, RSA, KDF, OKP),
+    deriveBits: ['PBKDF2', 'HKDF', 'ECDH', 'X25519'],
     wrapKey: ['AES-KW'],
     getKeyLength: ['HMAC'].concat(AES, KDF)
   };
@@ -223,7 +224,9 @@
   };
   var EC_USAGES = {
     ECDSA: [['sign'], ['verify']],
-    ECDH: [['deriveKey', 'deriveBits'], []]
+    ECDH: [['deriveKey', 'deriveBits'], []],
+    Ed25519: [['sign'], ['verify']],
+    X25519: [['deriveKey', 'deriveBits'], []]
   };
 
   function generateKey(alg, extractable, usages) {
@@ -261,6 +264,15 @@
         nonEmpty('private', slotOf(priv).usages);
         P.ecGenerate(priv, pub, curve);
         return { publicKey: pub, privateKey: priv };
+      }
+      case 'Ed25519': case 'X25519': {
+        var okp = EC_USAGES[a.name];
+        checkUsages(usages, okp[0].concat(okp[1]));
+        var oPriv = makeKey('private', extractable, { name: a.name }, intersect(usages, okp[0]));
+        var oPub = makeKey('public', true, { name: a.name }, intersect(usages, okp[1]));
+        nonEmpty('private', slotOf(oPriv).usages);
+        P.okpGenerate(oPriv, oPub, a.name);
+        return { publicKey: oPub, privateKey: oPriv };
       }
       default: { // RSA
         var r = RSA_USAGES[a.name];
@@ -369,6 +381,30 @@
         nonEmpty(slotOf(key).type, usages);
         return key;
       }
+      case 'Ed25519': case 'X25519': {
+        var okp = EC_USAGES[a.name];
+        var okPriv;
+        if (format === 'jwk') {
+          okPriv = keyData.d !== undefined;
+          usages = checkUsages(usages, okPriv ? okp[0] : okp[1]);
+          jwkCommon(keyData, 'OKP', extractable, usages, a.name === 'Ed25519' ? 'sig' : 'enc');
+          if (keyData.crv !== a.name) throw E('DataError', "The JWK 'crv' member is not '" + a.name + "'");
+          if (a.name === 'Ed25519' && keyData.alg !== undefined && keyData.alg !== 'Ed25519' &&
+              keyData.alg !== 'EdDSA') {
+            throw E('DataError', "The JWK 'alg' member was not 'Ed25519'");
+          }
+          key = makeKey(okPriv ? 'private' : 'public', extractable, { name: a.name }, usages);
+          P.okpImportJwk(key, a.name, unb64u(keyData.x, 'x'),
+            okPriv ? unb64u(keyData.d, 'd') : undefined);
+        } else {
+          okPriv = format === 'pkcs8';
+          usages = checkUsages(usages, okPriv ? okp[0] : okp[1]);
+          key = makeKey(okPriv ? 'private' : 'public', extractable, { name: a.name }, usages);
+          P.okpImport(key, a.name, format, keyData);
+        }
+        nonEmpty(slotOf(key).type, usages);
+        return key;
+      }
       default: { // RSA
         var r = RSA_USAGES[a.name];
         var h = hashOf(p);
@@ -415,6 +451,11 @@
       var parts = P.ecExportJwk(key);
       jwk = { kty: 'EC', crv: s.algorithm.namedCurve, x: b64u(parts[0]), y: b64u(parts[1]) };
       if (parts[2]) jwk.d = b64u(parts[2]);
+    } else if (OKP.indexOf(name) >= 0) {
+      if (format !== 'jwk') return P.okpExport(key, format);
+      var op = P.okpExportJwk(key);
+      jwk = { kty: 'OKP', crv: name, x: b64u(op[0]) };
+      if (op[1]) jwk.d = b64u(op[1]);
     } else if (RSA.indexOf(name) >= 0) {
       if (format === 'raw') throw E('NotSupportedError', 'Unsupported export format for ' + name);
       if (format !== 'jwk') return P.rsaExport(key, format);
@@ -443,6 +484,8 @@
       case 'HMAC':
         return verify ? P.hmacVerify(key, s.algorithm.hash.name, signature, data)
           : P.hmacSign(key, s.algorithm.hash.name, data);
+      case 'Ed25519':
+        return verify ? P.edVerify(key, signature, data) : P.edSign(key, data);
       case 'ECDSA': {
         var h = hashOf(a.p);
         return verify ? P.ecdsaVerify(key, h, signature, data) : P.ecdsaSign(key, h, data);
@@ -506,7 +549,7 @@
         }
         return P.hkdf(key, h, salt, bufferSource(required(p, 'info'), 'info'), length);
       }
-      default: { // ECDH
+      default: { // ECDH, X25519
         var pub = required(p, 'public');
         var ps = slotOf(pub, 'public');
         var ks = slotOf(key);
@@ -514,7 +557,7 @@
         if (ps.algorithm.name !== ks.algorithm.name || ps.algorithm.namedCurve !== ks.algorithm.namedCurve) {
           throw E('InvalidAccessError', 'algorithm.public does not match the base key');
         }
-        var secret = P.ecdh(key, pub);
+        var secret = a.name === 'X25519' ? P.x25519(key, pub) : P.ecdh(key, pub);
         if (length === null) return secret;
         if (length > secret.byteLength * 8) throw E('OperationError', 'length is too large');
         var out = new U8(secret, 0, Math.ceil(length / 8)).slice();
