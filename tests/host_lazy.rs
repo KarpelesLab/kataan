@@ -56,6 +56,12 @@ fn deferred_lists_match_the_installers() {
         added(&k1, &k2),
         sorted(DEFERRED_GLOBALS[Group::Fetch as usize])
     );
+    kataan::host::messaging::install(&mut i);
+    let k3 = own_keys(&mut i);
+    assert_eq!(
+        added(&k2, &k3),
+        sorted(DEFERRED_GLOBALS[Group::Messaging as usize])
+    );
 }
 
 #[test]
@@ -68,6 +74,7 @@ fn groups_install_on_first_use() {
         Group::Process,
         Group::Dom,
         Group::Abort,
+        Group::Messaging,
     ] {
         assert!(!d.is_loaded(g), "{g:?} installed eagerly");
     }

@@ -141,10 +141,14 @@ pub(super) fn joined_agents(interp: &Interp) {
     });
 }
 
-/// Whether this thread is a worker that called `process.exit()` (what it
-/// posts after that is dropped: the worker is ending).
+/// Whether this thread is a worker on its way out — it called
+/// `process.exit()` or was `terminate()`d — so what it posts now is dropped.
 pub(super) fn is_exiting() -> bool {
-    SELF.with(|s| s.borrow().as_ref().is_some_and(|me| me.exit.is_some()))
+    SELF.with(|s| {
+        s.borrow()
+            .as_ref()
+            .is_some_and(|me| me.exit.is_some() || me.interrupt.is_tripped())
+    })
 }
 
 /// `workerInfo()` — `{ isMain, threadId, port?, data?, env?, limits? }` for

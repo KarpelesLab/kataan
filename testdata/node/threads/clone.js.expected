@@ -1,0 +1,48 @@
+prims 0 -0 NaN Infinity 1.5 héllo 😀 true null undefined 123456789012345678901234567890n -5n
+wrappers object:[object Number]:3 object:[object String]:ab object:[object Boolean]:false object:[object BigInt]:7n
+regexp true x+y gimsu 0
+date 2020-02-29T00:00:00.000Z Invalid Date
+object {"a":1,"g":"got","nested":{"deep":[1,{"two":2}]}} 0 false
+class instance false true {"x":1}
+array 5 false 3 x
+cycle true true
+shared true true true as key
+views true true 2 3 4 8 5 1 16
+view kinds Int8Array,Uint8ClampedArray,Int32Array,BigInt64Array,Float32Array
+resizable true 64
+length tracking 4 true
+transfer 0 true 0 8 42 true
+detached DataCloneError An ArrayBuffer is detached and could not be cloned.
+detached in transfer DataCloneError Cannot transfer object of unsupported type.
+duplicate DataCloneError Transfer list contains duplicate ArrayBuffer
+not transferable DataCloneError Found invalid value in transferList.
+sab in transfer DataCloneError Found invalid value in transferList.
+untransferable DataCloneError Cannot transfer object of unsupported type. 4
+marked true false false
+sab true true 99
+sab view 7
+error Error e true undefined 0
+error TypeError t true {"why":1} 0
+error RangeError r true undefined 0
+error SyntaxError s true undefined 0
+error EvalError v true undefined 0
+error URIError u true undefined 0
+error ReferenceError f true undefined 0
+subclass RangeError RangeError undefined
+renamed TypeError
+cause cycle true
+blob true 10 text/plain hello blob
+file true false 1 x/y
+function DataCloneError function named() {} could not be cloned. 25 true
+arrow DataCloneError () => 1 could not be cloned. 25 true
+symbol DataCloneError Symbol(q) could not be cloned. 25 true
+symbol prop DataCloneError Symbol(w) could not be cloned. 25 true
+weakmap DataCloneError #<WeakMap> could not be cloned. 25 true
+weakset DataCloneError #<WeakSet> could not be cloned. 25 true
+promise DataCloneError #<Promise> could not be cloned. 25 true
+proxy DataCloneError #<Object> could not be cloned. 25 true
+generator DataCloneError [object Generator] could not be cloned. 25 true
+symbol object DataCloneError [object Symbol] could not be cloned. 25 true
+no args TypeError
+bad options TypeError
+options null 5 6

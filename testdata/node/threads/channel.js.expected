@@ -1,0 +1,27 @@
+globals true true true function function function
+dispatch true true h1:ping:true:2 once obj:ping h1:ping:true:2 obj:ping
+cancel false true true false 2
+message event true {"d":1} o l 0 null
+event needs type TypeError
+port ctor TypeError Constructor cannot be called
+receive 0 4 3 second undefined
+DataCloneError Transfer list contains source port
+DataCloneError Object that needs transfer was found in message but not listed in transferList
+DataCloneError () => {} could not be cloned.
+receive non-port ERR_INVALID_ARG_TYPE
+detached post ignored
+hasRef false
+on message {"a":1}
+event MessageEvent message {"a":1} true 0
+on message "two"
+event MessageEvent message "two" true 0
+onmessage 5 function
+got port true true
+bc2 {"hi":[1,2]} MessageEvent chan
+closed bc InvalidStateError
+moved port sent before the transfer
+moved port sent after
+port1 close
+port2 close
+late queued 1
+late queued 2

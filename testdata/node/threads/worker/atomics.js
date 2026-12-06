@@ -13,7 +13,7 @@ if (workerData && workerData.role === 'adder') {
   Atomics.wait(ia, 7, 0);
   parentPort.postMessage('woke up (not expected)');
 } else {
-  parentPort.once('message', ({ sab, mem }) => {
+  parentPort.once('message', ({ sab, mem, memory }) => {
     const ia = new Int32Array(sab);
     // Publish a payload, then raise the ready flag and wake the main thread.
     Atomics.store(ia, 1, 42);
@@ -26,6 +26,8 @@ if (workerData && workerData.role === 'adder') {
     const r = Atomics.wait(ia, 3, 0);
     // A shared WebAssembly.Memory's buffer, written here, read there.
     new Uint8Array(mem)[10] = 77;
+    // The WebAssembly.Memory object itself crosses too (same bytes).
+    new Uint8Array(memory.buffer)[11] = memory instanceof WebAssembly.Memory ? 88 : 1;
     // Wake the main thread's waitAsync.
     Atomics.store(ia, 6, 1);
     Atomics.notify(ia, 6);

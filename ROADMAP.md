@@ -709,10 +709,10 @@ Remaining:
 
 - **Post-MVP proposals (prioritized):** relaxed SIMD, then function
   references / GC types, memory64.
-- **Threads edges:** `node:worker_threads` `postMessage` does not carry a
-  shared `WebAssembly.Memory` yet (its wire encoder is string-based; the
-  engine side is ready — `Interp::wasm_shared_memory_parts` /
-  `wasm_memory_over_shared` — for the worker-messaging work to use); an old `SharedArrayBuffer` of a grown
+- **Threads edges:** (`node:worker_threads` `postMessage` carries a shared
+  `WebAssembly.Memory` and its buffer now: the structured clone of §4.3
+  routes them through `wasm_shared_memory_parts` / `wasm_memory_over_shared`.)
+  An old `SharedArrayBuffer` of a grown
   shared memory reports the new length (its length is the block's); a wait in
   a lone agent (no pool) times out at once instead of sleeping; without a
   pool, a wasm notify does not see JS `Atomics.waitAsync` waiters (those are
@@ -1356,6 +1356,40 @@ through `kataan run` by `tests/host_cjs.rs`).
 `FormData`, `EventTarget`/`Event`, `MessageChannel`/`MessagePort`, `WebSocket`,
 `btoa` + base64 helpers, timers as globals.
 
+**Structured clone and message passing — landed (2026-12-06).**
+`src/nbexec/structured_clone.rs` is HTML `StructuredSerializeWithTransfer`
+into a `Serialized` value that holds no heap reference (so it is `Send`) and
+`StructuredDeserializeWithTransfer` back into any interpreter's heap;
+`structuredClone(value, { transfer })` is the two back to back, and every
+host `postMessage` uses the same pair. Covered: primitives (incl. `-0`,
+BigInt), wrappers, `Date`, `RegExp`, own enumerable properties (getters run;
+arrays keep holes and length), `Map`/`Set`, shared and cyclic references,
+`ArrayBuffer` (resizable kept) and every view kind (length-tracking kept;
+views over one buffer stay on one buffer), transfer lists (sources
+detached; duplicates, detached and non-transferables rejected;
+`markAsUntransferable`), errors (standard constructor, message, `stack`,
+`cause`, cause cycles), **`SharedArrayBuffer` and shared
+`WebAssembly.Memory` shared, not copied** (a new object over the same data
+block, in whichever thread deserializes it), and host platform objects by
+tag (`Blob`; `File` clones to a `Blob`, as in Node; `MessagePort`, only by
+transfer). `DataCloneError` is a `DOMException` (code 25) with V8's
+messages (`#<WeakMap> could not be cloned.`, a function's source, ...).
+`Serialized::to_bytes` gives a byte form for values that stay in-process
+free (no shared memory, no transferred ports). `EventTarget` / `Event` /
+`MessageEvent`, `MessageChannel` / `MessagePort` / `BroadcastChannel`
+(`src/host/messaging.rs` + `js/messaging.js`, a deferred group of the CLI):
+a process-wide registry of entangled ports and their queues; each thread's
+event loop has one hub source that delivers its ports' messages one per loop
+event; a transferred port takes its queue to the adopting thread;
+`start` / `close` (both ends get `close`, after what was sent) / `onmessage`
+/ Node's `on` / `once` / `ref` / `unref` / `hasRef` (a `message` listener
+starts and refs a port); `BroadcastChannel` clones to every other channel of
+the name in any thread. Verified by `tests/host_threads.rs` (fixtures in
+`testdata/node/threads/` recorded from Node 22). Left: `MessageEvent.ports`
+lists only ports near the top of the value; transferable streams; a port
+that is garbage-collected while open is never closed (its peer gets no
+`close`).
+
 **Streams — landed (2026-12-06).** `src/host/streams.rs` + `js/streams.js`
 implement the WHATWG Streams Living Standard step by step (abstract
 operations by their spec names over internal records; intrinsics captured so
@@ -1589,18 +1623,33 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   `fs.Dir` stream entries from an OS directory handle `bufferSize` at a
   time.
 - **`worker_threads`** (`src/host/worker.rs`, `js/worker_threads.js`):
-  `Worker` runs a CommonJS or ES module file (path or `file:` URL) in a
-  fresh interpreter with the full host runtime on its own OS thread.
-  `workerData` and `postMessage` values cross as a structured clone:
-  primitives incl. `-0`/BigInt, objects, arrays, `Date`, `RegExp`, `Map`,
-  `Set`, `ArrayBuffer` / typed arrays (Buffer → Uint8Array), errors, shared
-  and cyclic references; `DataCloneError` for functions / symbols.
-  Supported: `isMainThread`, `threadId`, `parentPort` (`postMessage` /
-  `message` / `close` / `ref` / `unref`), `online` / `message` / `error` /
-  `exit` events, `ref` / `unref`. `terminate()` trips the worker's
-  interrupt, so even a busy loop stops. `process.exit()` ends only the
-  worker; an uncaught error goes to the worker's own `uncaughtException`
-  listeners first, else ends the worker (`error`, then `exit` 1).
+  `Worker` runs a CommonJS or ES module file (path or `file:` URL), or with
+  `eval: true` a source string (a CommonJS `[worker eval]` main), in a
+  fresh interpreter with the full host runtime on its own OS thread. The
+  `Worker` and `parentPort` are the two ends of a `MessagePort` pair (§4.3),
+  so `postMessage(value, transferList)` is the full structured clone both
+  ways: transfer lists detach buffers, ports transfer to and from workers
+  (and between workers), `BroadcastChannel` reaches every thread.
+  `workerData` (+ `transferList`), `setEnvironmentData` /
+  `getEnvironmentData` (copied at `new Worker`), `receiveMessageOnPort`,
+  `markAsUntransferable` / `isMarkedAsUntransferable`, `MessageChannel` /
+  `MessagePort` / `BroadcastChannel` exports, `resourceLimits` (reported on
+  both sides, not enforced), `isMainThread`, `threadId`, `online` /
+  `message` / `messageerror` / `error` / `exit` events, `ref` / `unref`.
+  **Shared memory**: a `SharedArrayBuffer` (or shared `WebAssembly.Memory`)
+  in a message makes its sender and receiver agents of the engine's agent
+  scheduler (`Interp::join_host_agents`, the `$262.agent` pool with 2ms time
+  slices): they run JS one at a time, which is what keeps the shared block
+  race-free without `unsafe`, and `Atomics.wait` in one thread is woken by
+  `Atomics.notify` in another (`waitAsync` too: the host loop polls the
+  pool); a host loop releases the baton while it waits for events, threads
+  that share nothing still run in parallel. `terminate()` trips the
+  worker's interrupt (a busy loop stops) and wakes it from `Atomics.wait`.
+  `process.exit()` ends only the worker (what it posts afterwards is
+  dropped); an uncaught error goes to the worker's own `uncaughtException`
+  listeners first, else ends the worker (`error` with the structured clone
+  of the thrown value, then `exit` 1). The ports a worker still owns close
+  when it ends.
 - **No sandbox**: the CLI has no permission model yet (§4.6), so `fs` and
   `child_process` reach the whole filesystem and may run programs — exactly
   like Node without `--permission`. An embedder that wants a sandbox installs
@@ -1609,16 +1658,18 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   prints without Node's `file:line` / source line / `at …` trace (only a
   `SyntaxError` names its position); `fork`'s channel speaks only to a
   kataan child (a `node` child looks for `NODE_CHANNEL_FD`), carries JSON
-  only (`serialization: 'advanced'` and handle passing are not supported),
+  or, with `serialization: 'advanced'`, the structured clone in its byte
+  form (base64 lines; no shared memory, handle passing not supported),
   and Node's `'close'`-after-parent-`disconnect()` quirk is not
   reproduced; `fs.watch` polls (50ms) rather than using OS notifications;
   `access` is approximated from the permission bits; inside `fs.cp`,
   FIFOs, sockets and devices fail as `ERR_FS_CP_UNKNOWN`, `mode` is
   ignored; an unclosed `fs.Dir` is not closed on GC; `worker_threads` has
-  no `eval: true`, `MessageChannel` / `MessagePort` transfer,
-  `SharedArrayBuffer` sharing, transfer lists, `resourceLimits`, worker
-  `stdout` / `stderr` options or environment-data passing, and code may run
-  briefly after a worker's `process.exit()` until the next interrupt check;
+  no worker `stdout` / `stderr` / `stdin` options, `SHARE_ENV`,
+  `getHeapSnapshot` / `performance`, enforced `resourceLimits`, and agents
+  sharing memory are serialized (no parallel speed-up while they share);
+  code may run briefly after a worker's `process.exit()` until the next
+  interrupt check;
   `net`/`http`/`zlib` are not started.
 - **Bytes** (2026-12-06): Buffers and file / child-process data cross the host
   boundary through the byte API (§4.0) with one copy or none: a 50 MB

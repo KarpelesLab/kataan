@@ -1,0 +1,14 @@
+workerData buffer moved 0
+hello {"kind":"hello","isMainThread":false,"threadId":true,"env":{"from":"main"},"data":"data","bufLen":4,"first":9}
+via port {"kind":"via port","got":[1,2]}
+port closed by the worker
+sent buffer detached 0
+buffer back 10 4
+clone back true true 0 true te 10n
+uncloneable DataCloneError
+broadcast reply {"from":"worker","echo":"ping"}
+exit 0
+limits 64 codeRangeSizeMb,maxOldGenerationSizeMb,maxYoungGenerationSizeMb,stackSizeMb
+eval worker {"twice":42,"file":"[worker eval]","limit":64,"path":"function"}
+eval exit 0 {}
+eval error true from eval 1

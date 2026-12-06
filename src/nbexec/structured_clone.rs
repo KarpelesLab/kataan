@@ -16,7 +16,8 @@
 //!   object over the *same* data block, in whichever heap deserializes it),
 //!   and a view (typed array / DataView) is rebuilt over its cloned buffer at
 //!   the same offset and length, so two views over one buffer still share a
-//!   buffer;
+//!   buffer; a shared `WebAssembly.Memory` likewise becomes a new Memory
+//!   over the same block (an unshared one is a `DataCloneError`);
 //! - Map / Set entries are cloned deeply; an Error keeps its standard name
 //!   (`Error` for any other), its own data `message` (as a string), its
 //!   `stack` string and its own data `cause`;
@@ -111,6 +112,12 @@ enum Obj {
         buffer: Node,
         offset: f64,
         length: Option<f64>,
+    },
+    /// A shared `WebAssembly.Memory`: its Shared Data Block and maximum
+    /// page count (the clone is a new Memory over the same block).
+    WasmMemory {
+        block: alloc::sync::Arc<crate::cell::SharedBlock>,
+        max: u32,
     },
     Map(Vec<(Node, Node)>),
     Set(Vec<Node>),
@@ -248,7 +255,7 @@ impl Node {
             return false;
         };
         match &**o {
-            Obj::Shared { .. } => true,
+            Obj::Shared { .. } | Obj::WasmMemory { .. } => true,
             Obj::View { buffer, .. } => buffer.has_shared(),
             Obj::Map(es) => es.iter().any(|(k, v)| k.has_shared() || v.has_shared()),
             Obj::Set(vs) => vs.iter().any(Node::has_shared),
@@ -313,7 +320,7 @@ impl Obj {
                 put_bytes(out, bytes);
                 put_opt_num(out, *max);
             }
-            Obj::Shared { .. } => return None,
+            Obj::Shared { .. } | Obj::WasmMemory { .. } => return None,
             Obj::View {
                 kind,
                 buffer,
@@ -670,7 +677,9 @@ impl Interp {
                     return Err(self.data_clone_error(msg));
                 }
                 if self.realm.get_property(h, UNTRANSFERABLE).is_some() {
-                    return Err(self.data_clone_error("Cannot transfer object of unsupported type."));
+                    return Err(
+                        self.data_clone_error("Cannot transfer object of unsupported type.")
+                    );
                 }
                 if self.is_plain_array_buffer(h) {
                     if self.array_buffer_is_detached(h) {
@@ -722,8 +731,11 @@ impl Interp {
                 Moved::Buffer { bytes, max } => {
                     let nb = self.make_array_buffer_from_bytes(&bytes);
                     if let Some(max) = max {
-                        self.realm
-                            .set_hidden_property(nb, ARRAY_BUFFER_MAXLEN, NanBox::number(max));
+                        self.realm.set_hidden_property(
+                            nb,
+                            ARRAY_BUFFER_MAXLEN,
+                            NanBox::number(max),
+                        );
                     }
                     NanBox::handle(nb.to_raw())
                 }
@@ -739,7 +751,11 @@ impl Interp {
     /// `"DataCloneError"`.
     fn data_clone_error(&mut self, message: &str) -> ExecError {
         let m = self.new_str(message);
-        if let Some(f) = self.clone_hooks.error.and_then(|i| self.realm.persistent(i)) {
+        if let Some(f) = self
+            .clone_hooks
+            .error
+            .and_then(|i| self.realm.persistent(i))
+        {
             return match self.call_with_this(f, NanBox::undefined(), &[m]) {
                 Ok(e) | Err(ExecError::Throw(e)) => ExecError::Throw(e),
                 Err(other) => other,
@@ -760,6 +776,8 @@ impl Interp {
         let h = Handle::from_raw(v.as_handle().unwrap_or_default());
         let what = if let Some((desc, _)) = self.realm.symbol_at(h) {
             alloc::format!("Symbol({desc})")
+        } else if self.realm.proxy_at(h).is_some() {
+            String::from("#<Object>")
         } else if self.is_callable(h) {
             self.coerce_to_string(v)
                 .unwrap_or_else(|_| String::from("value"))
@@ -969,9 +987,8 @@ impl Interp {
         // clone is a new Memory over the same Shared Data Block. An unshared
         // one falls through to the `DataCloneError` below.
         if let Some((block, max)) = self.wasm_shared_memory_parts(h) {
-            let c = NanBox::handle(self.wasm_memory_over_shared(block, max).to_raw());
-            st.memory.insert(raw, c);
-            return Ok(c);
+            let id = st.id_for(raw);
+            return Ok(Node::Obj(id, Box::new(Obj::WasmMemory { block, max })));
         }
         // An object with an internal slot the algorithm does not know (a
         // promise, generator, iterator, `arguments`, WeakRef, Intl object, …)
@@ -1096,7 +1113,9 @@ impl Interp {
             return Ok(Node::Obj(id, Box::new(Obj::Shared { block, max })));
         }
         if self.array_buffer_is_detached(h) {
-            return Err(self.data_clone_error("An ArrayBuffer is detached and could not be cloned."));
+            return Err(
+                self.data_clone_error("An ArrayBuffer is detached and could not be cloned.")
+            );
         }
         let bytes = self
             .array_buffer_bytes(h)
@@ -1108,12 +1127,18 @@ impl Interp {
     }
 
     /// The serialized buffer of a view (detached → `DataCloneError`).
-    fn ser_view_buffer(&mut self, buf: Option<Handle>, st: &mut SerState) -> Result<Node, ExecError> {
+    fn ser_view_buffer(
+        &mut self,
+        buf: Option<Handle>,
+        st: &mut SerState,
+    ) -> Result<Node, ExecError> {
         let Some(buf) = buf else {
             return Err(self.data_clone_error("The view could not be cloned."));
         };
         if self.array_buffer_is_detached(buf) {
-            return Err(self.data_clone_error("An ArrayBuffer is detached and could not be cloned."));
+            return Err(
+                self.data_clone_error("An ArrayBuffer is detached and could not be cloned.")
+            );
         }
         self.ser_value(NanBox::handle(buf.to_raw()), st)
     }
@@ -1122,8 +1147,8 @@ impl Interp {
         let kind = self.realm.typed_kind(h).unwrap_or(0);
         let buffer = self.ser_view_buffer(self.realm.typed_array_object(h), st)?;
         let offset = self.realm.typed_byte_offset(h).unwrap_or(0) as f64;
-        let length =
-            (!self.realm.is_length_tracking(h)).then(|| self.realm.typed_len(h).unwrap_or(0) as f64);
+        let length = (!self.realm.is_length_tracking(h))
+            .then(|| self.realm.typed_len(h).unwrap_or(0) as f64);
         let id = st.id_for(h.to_raw());
         Ok(Node::Obj(
             id,
@@ -1136,7 +1161,12 @@ impl Interp {
         ))
     }
 
-    fn ser_data_view(&mut self, h: Handle, buf: NanBox, st: &mut SerState) -> Result<Node, ExecError> {
+    fn ser_data_view(
+        &mut self,
+        h: Handle,
+        buf: NanBox,
+        st: &mut SerState,
+    ) -> Result<Node, ExecError> {
         let buffer = self.ser_view_buffer(buf.as_handle().map(Handle::from_raw), st)?;
         let offset = self
             .realm
@@ -1228,6 +1258,9 @@ impl Interp {
                     self.realm.set_object_proto(obj, Some(proto));
                 }
                 NanBox::handle(obj.to_raw())
+            }
+            Obj::WasmMemory { block, max } => {
+                NanBox::handle(self.wasm_memory_over_shared(block, max).to_raw())
             }
             Obj::View {
                 kind,
@@ -1371,11 +1404,7 @@ impl Ctx<'_> {
     /// payload (plain cloneable data; for a transfer it also detaches the
     /// object) or throws; `deserialize(tag, payload)` builds the object back.
     pub fn set_clone_hooks(&mut self, error: NanBox, serialize: NanBox, deserialize: NanBox) {
-        let hooks = [
-            (error, 0usize),
-            (serialize, 1usize),
-            (deserialize, 2usize),
-        ];
+        let hooks = [(error, 0usize), (serialize, 1usize), (deserialize, 2usize)];
         for (f, which) in hooks {
             if f.is_undefined() {
                 continue;

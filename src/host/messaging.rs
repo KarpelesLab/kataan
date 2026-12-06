@@ -257,7 +257,11 @@ fn on_hub_event(cx: &mut Ctx<'_>, ev: SourceEvent) -> Result<(), NanBox> {
             }
         }
         HubEvent::Broadcast(id, s) => {
-            let open = HUB.with(|h| h.borrow().as_ref().is_some_and(|h| h.channels.contains(&id)));
+            let open = HUB.with(|h| {
+                h.borrow()
+                    .as_ref()
+                    .is_some_and(|h| h.channels.contains(&id))
+            });
             if open {
                 deliver(cx, "message", id, s)
             } else {

@@ -17,7 +17,7 @@ async function main() {
 
   const w = new Worker(file);
   const done = once(w, 'message');
-  w.postMessage({ sab, mem: mem.buffer });
+  w.postMessage({ sab, mem: mem.buffer, memory: mem });
   // The worker raises slot 0; this blocks until it did (or sees it raised).
   Atomics.wait(ia, 0, 0);
   console.log('payload', Atomics.load(ia, 1));
@@ -32,7 +32,7 @@ async function main() {
   const reply = await done;
   console.log('worker saw', reply.answer, reply.wait);
   console.log('waitAsync', asyncWait.async, await asyncWait.value);
-  console.log('wasm memory written by the worker', new Uint8Array(mem.buffer)[10]);
+  console.log('wasm memory written by the worker', new Uint8Array(mem.buffer)[10], new Uint8Array(mem.buffer)[11]);
   console.log('exit', await once(w, 'exit'));
 
   // Four workers add 1000 each to one counter.

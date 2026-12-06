@@ -33,13 +33,14 @@ try { new MessagePort(); } catch (e) { log('port ctor', e.name, e.message); }
 // Messages, in order, to `on` and `addEventListener` listeners; close on
 // both ends after what was sent.
 const { port1, port2 } = new MessageChannel();
-port2.on('message', (m) => log('on message', JSON.stringify(m)));
+port2.on('message', (m) => {
+  log('on message', JSON.stringify(m));
+});
 port2.addEventListener('message', (e) => log('event', e.constructor.name, e.type, JSON.stringify(e.data), e.target === port2, e.ports.length));
 port1.postMessage({ a: 1 });
 port1.postMessage('two');
 port1.on('close', () => log('port1 close'));
-port2.on('close', () => log('port2 close'));
-setTimeout(() => port1.close(), 5);
+port2.on('close', () => { log('port2 close'); startLate(); });
 
 // `onmessage` starts the port.
 const c2 = new MessageChannel();
@@ -50,13 +51,13 @@ c2.port1.postMessage(5);
 const c3 = new MessageChannel();
 c3.port1.postMessage('queued 1');
 c3.port1.postMessage('queued 2');
-setTimeout(() => {
+const startLate = () => {
   c3.port2.addEventListener('message', (e) => {
     log('late', e.data);
     if (e.data === 'queued 2') c3.port2.close();
   });
   c3.port2.start();
-}, 10);
+};
 
 // receiveMessageOnPort, synchronously; a transfer list detaches buffers.
 const c4 = new MessageChannel();
@@ -83,7 +84,7 @@ outer.port2.once('message', ({ port }) => {
   log('got port', port instanceof MessagePort, port !== inner.port2);
   port.on('message', (m) => {
     log('moved port', m);
-    if (m === 'sent after') { port.close(); outer.port1.close(); }
+    if (m === 'sent after') { port.close(); outer.port1.close(); setTimeout(() => port1.close(), 1); }
   });
   inner.port1.postMessage('sent after');
 });

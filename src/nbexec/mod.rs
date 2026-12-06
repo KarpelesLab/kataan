@@ -3139,10 +3139,10 @@ mod host_bytes;
 pub use host_bytes::BufferKind;
 mod host_roots;
 mod host_scope;
-pub use host_scope::{HostScope, Local};
-pub use structured_clone::Serialized;
 #[cfg(feature = "std")]
 pub(crate) use agent::AgentCanceller;
+pub use host_scope::{HostScope, Local};
+pub use structured_clone::Serialized;
 mod intl_aliases;
 mod intl_fmt;
 mod iter_plain;

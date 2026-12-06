@@ -1,0 +1,6 @@
+bad serialization ERR_INVALID_ARG_VALUE
+ready true bigint 1180591620717411303424n
+kinds map:[object Map] set:[object Set] date:[object Date] re:[object RegExp] big:[object BigInt] bytes:[object Uint16Array] err:[object Error] undef:[object Undefined] nan:[object Number] a:[object Object] b:[object Object]
+values [["k",[1,2]]] 1,two 1970-01-02T00:00:00.000Z /a|b/g -12345678901234567890n 1,65535 true syn true undefined NaN true
+uncloneable Error
+child exit 0

@@ -1,0 +1,9 @@
+wasm memory buffer shared true
+payload 42
+woke the worker 1
+worker saw 7 ok
+waitAsync true ok
+wasm memory written by the worker 77 88
+exit 0
+counter 4000
+terminated 1 sleeping
