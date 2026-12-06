@@ -93,6 +93,14 @@ impl NetStream {
         }
     }
 
+    fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_nonblocking(on),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_nonblocking(on),
+        }
+    }
+
     /// `TCP_NODELAY` (nothing to do for a Unix-domain socket).
     fn set_nodelay(&self, on: bool) -> io::Result<()> {
         match self {
@@ -546,6 +554,9 @@ enum WMsg {
     Flush,
     /// Shut the write side down once everything before it is written.
     Shutdown,
+    /// The socket was destroyed: close it once what is queued before this
+    /// is written (as far as the kernel takes it at once).
+    Close,
 }
 
 /// What both the loop thread and a connection's threads see.
@@ -559,6 +570,10 @@ struct Shared {
     want_drain: AtomicBool,
     /// The reader has seen the end of the peer's data.
     read_done: AtomicBool,
+    /// The writer is inside a socket write (it may block there).
+    writing: AtomicBool,
+    /// The writer thread is done (set under the `ctl` lock).
+    writer_done: AtomicBool,
 }
 
 impl Shared {
@@ -568,6 +583,8 @@ impl Shared {
             out: AtomicUsize::new(0),
             want_drain: AtomicBool::new(false),
             read_done: AtomicBool::new(false),
+            writing: AtomicBool::new(false),
+            writer_done: AtomicBool::new(false),
         })
     }
 
@@ -1124,7 +1141,25 @@ fn writer(
     shared: &Shared,
     ev: &LoopSender,
 ) {
-    let wire = |s: &mut NetStream, tls: Option<&Tls>, data: Option<&[u8]>, close: bool| {
+    write_queue(&mut s, tls, rx, shared, ev);
+    // (Under the lock: `net_destroy` either sees the writer gone and shuts
+    // the socket down itself, or leaves that to it.)
+    let g = shared.lock();
+    shared.writer_done.store(true, Ordering::Release);
+    if g.1 {
+        let _ = s.shutdown(Shutdown::Both);
+    }
+}
+
+/// The writer's work: the queue, until it is shut down, closed or failing.
+fn write_queue(
+    s: &mut NetStream,
+    tls: Option<&Tls>,
+    rx: &Receiver<WMsg>,
+    shared: &Shared,
+    ev: &LoopSender,
+) {
+    let put = |s: &mut NetStream, tls: Option<&Tls>, data: Option<&[u8]>, close: bool| {
         let bytes = match tls {
             None => return data.map_or(Ok(()), |d| s.write_all(d)),
             Some(t) => {
@@ -1148,23 +1183,36 @@ fn writer(
             s.write_all(&bytes)
         }
     };
+    let wire = |s: &mut NetStream, tls: Option<&Tls>, data: Option<&[u8]>, close: bool| {
+        // Once the socket is destroyed, what the kernel does not take at
+        // once is dropped. (SeqCst: `net_destroy` marks the socket dead,
+        // then reads `writing`; a write it does not see sees it dead.)
+        shared.writing.store(true, Ordering::SeqCst);
+        if shared.dead() {
+            let _ = s.set_nonblocking(true);
+        }
+        let r = put(s, tls, data, close);
+        shared.writing.store(false, Ordering::SeqCst);
+        r
+    };
     for msg in rx {
         let r = match msg {
+            WMsg::Close => return,
             WMsg::Data(b) => {
-                let r = wire(&mut s, tls, Some(&b), false);
+                let r = wire(s, tls, Some(&b), false);
                 let left = shared.out.fetch_sub(b.len(), Ordering::AcqRel) - b.len();
                 if left <= WRITE_LOW && shared.want_drain.swap(false, Ordering::AcqRel) {
                     ev.send(Box::new(Ev::Drain));
                 }
                 r
             }
-            WMsg::Flush => wire(&mut s, tls, None, false),
+            WMsg::Flush => wire(s, tls, None, false),
             WMsg::Shutdown => {
                 // A TLS `close_notify` ends the whole session for the
                 // engine (no half-close), so it goes out only once the peer
                 // is done sending too; a half-close is a bare TCP one.
                 let full = shared.read_done.load(Ordering::Acquire);
-                let r = wire(&mut s, tls, None, full);
+                let r = wire(s, tls, None, full);
                 if r.is_ok() {
                     // (Reported before the peer can see the end, so it
                     // precedes anything the peer sends in reply.)
@@ -1516,15 +1564,47 @@ fn net_flow(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     Ok(NanBox::undefined())
 }
 
-/// `netDestroy(id)` — closes the socket at once (both directions; queued
-/// writes are dropped). Its source no longer keeps the loop alive.
+/// How long a destroyed socket's writer may stay blocked in a write (a
+/// peer that does not read) before the socket is closed under it.
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
+
+/// `netDestroy(id)` — closes the socket (both directions). Its source no
+/// longer keeps the loop alive.
+///
+/// Bytes already queued still go out as far as the kernel takes them at
+/// once: libuv writes synchronously when it can, so in Node `end(data)` or
+/// `write(data)` followed by `destroy()` delivers `data` (the `400 Bad
+/// Request` an HTTP server answers a malformed request with). Shutting the
+/// socket down at once would race the writer thread and drop them.
 fn net_destroy(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let id = id_arg(cx, args)?;
     if let Some(s) = SOCKS.with(|m| m.borrow_mut().remove(&id)) {
-        let mut g = s.shared.lock();
+        let sh = &s.shared;
+        let mut g = sh.lock();
         g.1 = true;
         if let Some(st) = g.0.take() {
-            let _ = st.shutdown(Shutdown::Both);
+            // The writer still has bytes to write: queued ones, or (once
+            // `end()` queued the shutdown) the last ones before it.
+            let busy = !sh.writer_done.load(Ordering::Acquire)
+                && (sh.out.load(Ordering::Acquire) > 0 || s.tx.is_none());
+            if !busy {
+                let _ = st.shutdown(Shutdown::Both);
+            } else {
+                // It shuts the socket down once done (seeing it dead); the
+                // `Close` stops it waiting for more (a TLS reader holds a
+                // sender too).
+                if let Some(tx) = &s.tx {
+                    let _ = tx.send(WMsg::Close);
+                }
+                if sh.writing.load(Ordering::SeqCst) {
+                    // A write that began blocking may wait on a peer that
+                    // does not read forever.
+                    let _ = spawn(PLAIN_STACK, move || {
+                        std::thread::sleep(CLOSE_GRACE);
+                        let _ = st.shutdown(Shutdown::Both);
+                    });
+                }
+            }
         }
     }
     super::timers::set_source_ref(id, false);
