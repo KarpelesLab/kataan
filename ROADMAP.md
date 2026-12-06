@@ -425,11 +425,19 @@ These make Kataan more than a fast interpreter. They are *engine* capabilities
 > back-edges poll interrupt/agents/GC. `jit` is a default feature (inert off x86-64 Linux).
 > Knobs: `KATAAN_JIT_LOG=1|2` (what compiled and why not), `KATAAN_JIT=0|eager`.
 >
-> **Remaining:** a native `call` from machine code into a compiled callee (calls still
-> cross one Rust helper, ~1,000 instructions per `fib` call); inline caching of the
-> callee in the emitted code;
-> generators/async bodies; the **Cranelift-style shared backend +
-> aarch64** portability below.
+> **Done since (verified 2026-12-06):** compiled code calls compiled callees
+> natively (`call *entry` with a monomorphic/polymorphic callee check in
+> `src/jit/call_seq.rs`, ~93 instructions per `fib` activation incl. its body, no
+> Rust frame); an aarch64 backend (`src/jit/a64*.rs`) with native calls;
+> generator, async and async-generator bodies compile, incl. async `yield*` and
+> `await using` (20e8cb52).
+>
+> **Remaining:** direct `eval` / `Env` bodies and `TailCallThis` still keep a
+> function interpreted; the aarch64 native entry builds no rest array /
+> `arguments` object, so such callees take the slower `call_compiled_with` path
+> there (f8c40a63); the generic tier keeps every value in memory, so call-heavy
+> code is ~1.7x node (`fib(35)` 108 ms vs 62 ms) — register allocation or
+> inlining, not call plumbing; the **Cranelift-style shared backend** below.
 
 Today the JIT compiles integer/float numeric functions and bails to the
 interpreter for everything else. "Complete" means hot functions JIT regardless of
