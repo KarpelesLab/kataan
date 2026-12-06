@@ -254,6 +254,17 @@ addBuiltin("module", Module);
 defProp(g, Symbol.for("kataan.cjs"), { value: {
   load: function (key) { return loadKey(key, null, false); },
   runMain: function (key) { loadKey(key, null, true); },
+  // A worker's `eval: true` source, as a CommonJS main module named
+  // `[worker eval]` whose `require` resolves from the working directory.
+  runEval: function (src) {
+    var m = new Module(hCwd() + SEP + "[worker eval]", null);
+    m.id = m.filename = "[worker eval]";
+    mainModule = m;
+    if (g.process) g.process.mainModule = m;
+    var fn = hCompile(stripBOM(String(src)), "[worker eval]");
+    apply(fn, m.exports, [m.exports, makeRequire(m), m, m.filename, "."]);
+    m.loaded = true;
+  },
   builtin: builtin,
   createRequire: createRequire
 } });
@@ -485,6 +496,20 @@ pub fn run_main(interp: &mut Interp, path: &str) -> Result<NanBox, ExecError> {
         "globalThis[Symbol.for(\"kataan.cjs\")].runMain({});\n\
          (function () {{ var p = globalThis.process, t = p && p[Symbol.for(\"kataan.runTicks\")]; if (t) t(); }})();",
         js_string(path)
+    );
+    run_source(interp, &src)
+}
+
+/// Runs `source` as a worker's `eval: true` main module (CommonJS, named
+/// `[worker eval]`), on an interpreter where [`install`] ran.
+///
+/// # Errors
+/// The module's uncaught throw.
+pub fn run_eval_main(interp: &mut Interp, source: &str) -> Result<NanBox, ExecError> {
+    let src = alloc::format!(
+        "globalThis[Symbol.for(\"kataan.cjs\")].runEval({});\n\
+         (function () {{ var p = globalThis.process, t = p && p[Symbol.for(\"kataan.runTicks\")]; if (t) t(); }})();",
+        js_string(source)
     );
     run_source(interp, &src)
 }

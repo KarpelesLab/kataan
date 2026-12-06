@@ -197,6 +197,7 @@ pub fn install_with_streams(interp: &mut Interp, streams: NanBox) {
             }
         }),
     ];
+    let clone = super::messaging::primitives(interp);
     let factory = run_prelude(interp, "fetch", include_str!("js/fetch.js"));
     let out = interp.with_ctx(|cx| {
         let u = cx.undefined();
@@ -207,6 +208,7 @@ pub fn install_with_streams(interp: &mut Interp, streams: NanBox) {
         };
         let mut args = prims.to_vec();
         args.push(streams);
+        args.push(clone);
         cx.call(factory, u, &args)
     });
     out.expect("kataan fetch prelude must install");

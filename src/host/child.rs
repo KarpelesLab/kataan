@@ -28,7 +28,7 @@
 use super::node::make_buffer;
 use crate::heap::Handle;
 use crate::nanbox::NanBox;
-use crate::nbexec::{Ctx, Interp};
+use crate::nbexec::{Ctx, Interp, Serialized};
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -79,6 +79,10 @@ enum IpcOut {
 /// Whether this process already claimed the channel to its parent (only
 /// the first interpreter does: not a worker thread's).
 static IPC_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+/// Set (to `advanced`) in a forked child whose channel uses the structured
+/// clone (`serialization: 'advanced'`) instead of JSON.
+const IPC_SERIALIZATION_ENV: &str = "KATAAN_IPC_SERIALIZATION";
 
 // ------------------------------------------------------------ IPC sockets
 
@@ -352,6 +356,7 @@ fn spawn_async(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     }
     // The channel to our own parent is not a grandchild's.
     cmd.env_remove(super::IPC_ENV);
+    cmd.env_remove(IPC_SERIALIZATION_ENV);
     let env = get(cx, "env");
     if cx.is_array(env) {
         cmd.env_clear();
@@ -397,6 +402,10 @@ fn spawn_async(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
             Ok((listener, addr)) => {
                 let token = alloc::format!("{:016x}{:016x}", random_u64(), random_u64());
                 cmd.env(super::IPC_ENV, alloc::format!("{token}@{addr}"));
+                let advanced = get(cx, "ipcSerialization");
+                if cx.to_string(advanced).is_ok_and(|m| m == "advanced") {
+                    cmd.env(IPC_SERIALIZATION_ENV, "advanced");
+                }
                 Some((listener, token))
             }
             Err(e) => return Err(super::fs::spawn_error(cx, &e, &file)),
@@ -608,6 +617,32 @@ fn ipc_send(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     Ok(NanBox::boolean(ok))
 }
 
+/// `ipcPack(value)` — `value` in `fork`'s `'advanced'` serialization: the
+/// engine's structured clone in its byte form, base64 on one line.
+fn ipc_pack(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let s = cx.serialize(arg(args, 0), NanBox::undefined())?;
+    let Some(bytes) = s.to_bytes() else {
+        let g = cx.global();
+        let ctor = cx.get(g, "DOMException")?;
+        let m = cx.string("A SharedArrayBuffer could not be serialized for another process.");
+        let n = cx.string("DataCloneError");
+        return Err(cx.construct(ctor, &[m, n])?);
+    };
+    let text = super::web::b64_encode(&bytes);
+    Ok(cx.string(&text))
+}
+
+/// `ipcUnpack(text)` — the value an `'advanced'` message line carries
+/// (`undefined` when the line is malformed).
+fn ipc_unpack(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let text = cx.to_string(arg(args, 0))?;
+    let Some(s) = super::support::b64_decode(text.trim()).and_then(|b| Serialized::from_bytes(&b))
+    else {
+        return Ok(NanBox::undefined());
+    };
+    cx.deserialize(s)
+}
+
 /// `ipcClose(id)` — `disconnect()`: closes IPC channel `id` once what is
 /// queued is written.
 fn ipc_close(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
@@ -722,7 +757,7 @@ fn child_kill(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 /// Adds the asynchronous child-process primitives to the host object `h`.
 pub(super) fn install(interp: &mut Interp, h: Handle) {
     type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> Result<NanBox, NanBox>;
-    let prims: [(&str, u32, Prim); 9] = [
+    let prims: [(&str, u32, Prim); 11] = [
         ("spawnAsync", 4, spawn_async),
         ("childWrite", 2, child_write),
         ("childEnd", 1, child_end),
@@ -730,6 +765,8 @@ pub(super) fn install(interp: &mut Interp, h: Handle) {
         ("childFlow", 3, child_flow),
         ("ipcSend", 2, ipc_send),
         ("ipcClose", 1, ipc_close),
+        ("ipcPack", 1, ipc_pack),
+        ("ipcUnpack", 1, ipc_unpack),
         ("ipcOpen", 1, ipc_open),
         ("execPath", 0, exec_path),
     ];

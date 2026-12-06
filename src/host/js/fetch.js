@@ -5,7 +5,7 @@
 // has them). Evaluates to a factory taking the host primitives from
 // src/host/fetch.rs and the streams internals. Written against the WHATWG
 // Fetch / File API specifications.
-(function (start, abortTransfer, resumeTransfer, uploadChunk, dataUrl, utf8Encode, utf8Decode, streams) {
+(function (start, abortTransfer, resumeTransfer, uploadChunk, dataUrl, utf8Encode, utf8Decode, streams, clone) {
   'use strict';
   var g = globalThis;
   var EMPTY = new Uint8Array(0);
@@ -103,6 +103,7 @@
         }
         var type = options && options.type !== undefined ? normalizeType(options.type) : '';
         BLOB.set(this, { bytes: chunks.length ? concat(chunks, total).slice() : EMPTY, type: type });
+        clone.cloneTag(this, 'Blob');
       }
       get size() { return BLOB.get(this).bytes.length; }
       get type() { return BLOB.get(this).type; }
@@ -123,6 +124,17 @@
     };
     tag(Blob, 'Blob');
     define('Blob', Blob);
+    // The structured clone of a Blob (or File: as in Node, the clone is a
+    // plain Blob) is its bytes and type.
+    clone.cloneRegister('Blob', function (b) {
+      var st = BLOB.get(b);
+      if (!st) throw new g.DOMException('Blob could not be cloned.', 'DataCloneError');
+      return { bytes: st.bytes, type: st.type };
+    }, function (p) {
+      var out = new Blob([], { type: p.type });
+      BLOB.get(out).bytes = p.bytes;
+      return out;
+    });
     var File = class File extends Blob {
       constructor(bits, name, options) {
         if (arguments.length < 2) {

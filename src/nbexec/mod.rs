@@ -551,6 +551,8 @@ pub struct Interp {
     host_fns: Vec<Option<HostFn>>,
     /// Test262 `$262.agent` cooperative-scheduler state (see [`agent`]).
     agent: AgentState,
+    /// The host's structured-clone hooks (see `structured_clone`).
+    clone_hooks: structured_clone::CloneHooks,
     /// Two-entry memo of the last regex subjects' UTF-16 code units (most recent
     /// first), keyed by the string cell's raw handle. `RegExpBuiltinExec` needs
     /// the subject as `[u16]`, and every `@@replace`/`@@match`/`@@split` — plus
@@ -3138,6 +3140,9 @@ pub use host_bytes::BufferKind;
 mod host_roots;
 mod host_scope;
 pub use host_scope::{HostScope, Local};
+pub use structured_clone::Serialized;
+#[cfg(feature = "std")]
+pub(crate) use agent::AgentCanceller;
 mod intl_aliases;
 mod intl_fmt;
 mod iter_plain;
@@ -3325,6 +3330,7 @@ impl Interp {
             active_module_key: None,
             host_fns: Vec::new(),
             agent: AgentState::default(),
+            clone_hooks: structured_clone::CloneHooks::default(),
             arg_maps: alloc::collections::BTreeMap::new(),
             vm_table: None,
             vm_ext_table: None,

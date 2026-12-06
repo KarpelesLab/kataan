@@ -37,7 +37,7 @@ use crate::nbexec::{Ctx, Interp};
 
 /// The globals of each deferred group, in [`Group`] order. A test checks the
 /// lists against what the installers define.
-pub const DEFERRED_GLOBALS: [&[&str]; 5] = [
+pub const DEFERRED_GLOBALS: [&[&str]; 6] = [
     &["Crypto", "crypto", "SubtleCrypto", "CryptoKey"],
     &[
         "Blob",
@@ -69,6 +69,14 @@ pub const DEFERRED_GLOBALS: [&[&str]; 5] = [
     &[],
     &["DOMException"],
     &["AbortSignal", "AbortController"],
+    &[
+        "BroadcastChannel",
+        "Event",
+        "EventTarget",
+        "MessageChannel",
+        "MessageEvent",
+        "MessagePort",
+    ],
 ];
 
 /// A deferred group.
@@ -87,14 +95,18 @@ pub enum Group {
     Dom = 3,
     /// `AbortController` / `AbortSignal`.
     Abort = 4,
+    /// `EventTarget` / `Event` / `MessageEvent` and `MessageChannel` /
+    /// `MessagePort` / `BroadcastChannel`.
+    Messaging = 5,
 }
 
-const GROUPS: [Group; 5] = [
+const GROUPS: [Group; 6] = [
     Group::Crypto,
     Group::Fetch,
     Group::Process,
     Group::Dom,
     Group::Abort,
+    Group::Messaging,
 ];
 
 /// A global trigger: its group, name and getter (a persistent slot).
@@ -104,7 +116,7 @@ type Trigger = (Group, &'static str, u32);
 /// closures).
 #[derive(Clone, Debug, Default)]
 pub struct Deferred {
-    loaded: Rc<[Cell<bool>; 5]>,
+    loaded: Rc<[Cell<bool>; 6]>,
     /// Each global trigger: its group, name and getter (a persistent slot),
     /// so installing a group removes only accessors that are still ours.
     triggers: Rc<RefCell<Vec<Trigger>>>,
@@ -133,7 +145,7 @@ pub fn install(interp: &mut Interp, defer_process: bool) -> Deferred {
             Group::Crypto => cfg!(feature = "crypto"),
             Group::Fetch => true,
             Group::Process => defer_process,
-            Group::Dom | Group::Abort => true,
+            Group::Dom | Group::Abort | Group::Messaging => true,
         };
         deferred.loaded[g as usize].set(!on);
     }
@@ -154,6 +166,8 @@ pub fn install(interp: &mut Interp, defer_process: bool) -> Deferred {
     super::node::install(interp);
     super::timers::install_without_abort(interp);
     define_triggers(interp, holder, &deferred, Group::Abort);
+    define_triggers(interp, holder, &deferred, Group::Messaging);
+    super::messaging::install_clone_hooks(interp);
     define_triggers(interp, holder, &deferred, Group::Crypto);
     define_triggers(interp, holder, &deferred, Group::Fetch);
     if defer_process {
@@ -319,7 +333,7 @@ pub fn load_group(cx: &mut Ctx<'_>, state: &Deferred, group: Group) -> Result<()
     }
     // Their installers construct `DOMException`s (and `fetch` wires
     // `AbortSignal`s).
-    if matches!(group, Group::Crypto | Group::Fetch) {
+    if matches!(group, Group::Crypto | Group::Fetch | Group::Messaging) {
         load_group(cx, state, Group::Dom)?;
     }
     if group == Group::Fetch {
@@ -341,6 +355,7 @@ pub fn load_group(cx: &mut Ctx<'_>, state: &Deferred, group: Group) -> Result<()
         }
         Group::Dom => super::support::install_dom_exception(interp),
         Group::Abort => super::timers::install_abort(interp),
+        Group::Messaging => super::messaging::install(interp),
         #[allow(unreachable_patterns)]
         _ => {}
     }

@@ -36,6 +36,23 @@
 
 use super::*;
 
+/// Stops one agent's blocking `Atomics.wait` from another thread (see
+/// [`Interp::agent_canceller`]).
+#[cfg(feature = "std")]
+#[derive(Clone)]
+pub(crate) struct AgentCanceller {
+    pool: alloc::sync::Arc<super::agent_pool::AgentPool>,
+    id: usize,
+}
+
+#[cfg(feature = "std")]
+impl AgentCanceller {
+    /// Makes the agent's current and future waits return at once.
+    pub(crate) fn cancel(&self) {
+        self.pool.cancel(self.id);
+    }
+}
+
 /// The worker-side JS prelude `$262.agent.start` prepends to the worker source,
 /// building a `$262.agent` bound to the host natives installed in every realm.
 const WORKER_AGENT_PRELUDE: &str = r#"
@@ -159,6 +176,83 @@ impl Interp {
             return Err(ExecError::Unsupported("$262.agent shutdown"));
         }
         Ok(())
+    }
+
+    /// Makes this interpreter an agent of the host's shared scheduler (one
+    /// per process; the `worker_threads` agents that share memory): from now
+    /// on it runs JS only while it holds the baton, so its accesses to a
+    /// `SharedArrayBuffer`'s block never race another thread's, and its
+    /// `Atomics.wait` / `notify` reach the other agents. Called before a
+    /// shared block crosses to or from another thread; a no-op once joined.
+    /// Returns this agent's id in the pool.
+    #[cfg(feature = "std")]
+    pub(crate) fn join_host_agents(&mut self) -> usize {
+        if self.agent.pool.is_some() {
+            return self.agent.id;
+        }
+        static HOST_POOL: std::sync::OnceLock<alloc::sync::Arc<super::agent_pool::AgentPool>> =
+            std::sync::OnceLock::new();
+        let pool = HOST_POOL
+            .get_or_init(|| {
+                alloc::sync::Arc::new(super::agent_pool::AgentPool::with_slice(
+                    core::time::Duration::from_millis(2),
+                ))
+            })
+            .clone();
+        let id = pool.register();
+        pool.acquire();
+        self.agent.pool = Some(pool);
+        self.agent.id = id;
+        self.realm.agents_active = true;
+        id
+    }
+
+    /// Whether this interpreter is an agent of a scheduler.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub(crate) fn in_agent_pool(&self) -> bool {
+        self.agent.pool.is_some()
+    }
+
+    /// Runs `f` (a host's blocking wait outside JS: its event loop's poll)
+    /// with the baton released, so the other agents run meanwhile.
+    #[cfg(feature = "std")]
+    pub(crate) fn agent_blocking<R>(&self, f: impl FnOnce() -> R) -> R {
+        let Some(pool) = &self.agent.pool else {
+            return f();
+        };
+        pool.release();
+        let r = f();
+        pool.acquire();
+        r
+    }
+
+    /// This host agent's thread is ending: leave the scheduler, handing the
+    /// baton on.
+    #[cfg(feature = "std")]
+    pub(crate) fn leave_host_agents(&mut self) {
+        if let Some(pool) = self.agent.pool.take() {
+            pool.leave(self.agent.id);
+            self.realm.agents_active = false;
+        }
+    }
+
+    /// A handle that stops this agent's blocking waits from another thread
+    /// (`worker.terminate()`): `None` until it joined a scheduler.
+    #[cfg(feature = "std")]
+    pub(crate) fn agent_canceller(&self) -> Option<AgentCanceller> {
+        Some(AgentCanceller {
+            pool: self.agent.pool.clone()?,
+            id: self.agent.id,
+        })
+    }
+
+    /// Whether `Atomics.waitAsync` promises of this agent wait on the
+    /// scheduler (a host's event loop then polls them).
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub(crate) fn has_pool_waiters(&self) -> bool {
+        !self.agent.pool_waiters.is_empty()
     }
 
     /// `$262.agent.start(src)` — spawn a worker agent.

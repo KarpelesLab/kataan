@@ -173,8 +173,9 @@ function ipcError(code, msg) {
   e.code = code;
   return e;
 }
-// Sends `message` over IPC channel `id` as one line of JSON ('json'
-// serialization); errors go to `callback` or the emitter's 'error'.
+// Sends `message` over IPC channel `id` as one line: JSON ('json'
+// serialization), or the engine's structured clone in base64 ('advanced',
+// src/host/child.rs); errors go to `callback` or the emitter's 'error'.
 function ipcSend(emitter, id, message, callback) {
   if (message === undefined) {
     var me = new TypeError('The "message" argument must be specified');
@@ -187,15 +188,28 @@ function ipcSend(emitter, id, message, callback) {
     return false;
   };
   if (!emitter.connected) return fail(ipcError("ERR_IPC_CHANNEL_CLOSED", "Channel closed"));
-  var text = JSON.stringify(message);
-  if (text === undefined) text = "null";
+  var text;
+  if (emitter._ipcAdvanced) {
+    // (As v8.serialize does, an uncloneable value is a plain Error.)
+    try { text = h.ipcPack(message); } catch (e) {
+      if (e && e.name === "DataCloneError") throw new Error(e.message);
+      throw e;
+    }
+  }
+  else {
+    text = JSON.stringify(message);
+    if (text === undefined) text = "null";
+  }
   if (!h.ipcSend(id, text)) return fail(ipcError("ERR_IPC_CHANNEL_CLOSED", "Channel closed"));
   if (typeof callback === "function") g.process.nextTick(callback, null);
   return true;
 }
 function ipcMessage(emitter, text) {
   var msg;
-  try { msg = JSON.parse(text); } catch (e) { return; }
+  if (emitter._ipcAdvanced) msg = h.ipcUnpack(text);
+  else {
+    try { msg = JSON.parse(text); } catch (e) { return; }
+  }
   emitter.emit("message", msg, undefined);
 }
 
@@ -263,7 +277,8 @@ function spawn(file, args, opts) {
     cwd: opts.cwd === undefined || opts.cwd === null ? undefined : String(opts.cwd),
     env: envPairs(opts.env),
     stdio: modes,
-    ipc: !!opts._ipc
+    ipc: !!opts._ipc,
+    ipcSerialization: opts._ipcSerialization
   }, function (kind, a, b) {
     if (kind === "data") {
       var s = outs[a];
@@ -308,6 +323,7 @@ function spawn(file, args, opts) {
   cp.pid = res.pid;
   cp._id = res.id;
   if (opts._ipc) {
+    cp._ipcAdvanced = opts._ipcSerialization === "advanced";
     cp._ipc = true;
     cp._hadIpc = true;
     cp.connected = true;
@@ -408,12 +424,18 @@ function fork(modulePath, args, opts) {
   else stdio = stdio.filter(function (m) { return m !== "ipc"; });
   // Our own executable runs the module with `run`; another one (`node`)
   // is given the module directly — it gets no channel it understands.
+  var serialization = opts.serialization === undefined ? "json" : opts.serialization;
+  if (serialization !== "json" && serialization !== "advanced") {
+    var se = new TypeError("The property 'options.serialization' must be one of: 'json', 'advanced'. Received " + (typeof serialization === "string" ? "'" + serialization + "'" : String(serialization)));
+    se.code = "ERR_INVALID_ARG_VALUE";
+    throw se;
+  }
   var execPath = opts.execPath || g.process.execPath;
   var execArgv = opts.execArgv || g.process.execArgv || [];
   var argv = execArgv.concat(opts.execPath ? [] : ["run"], [modulePath], args.map(String));
   return spawn(execPath, argv, {
     cwd: opts.cwd, env: opts.env, signal: opts.signal, timeout: opts.timeout,
-    killSignal: opts.killSignal, stdio: stdio, _ipc: true
+    killSignal: opts.killSignal, stdio: stdio, _ipc: true, _ipcSerialization: serialization
   });
 }
 
@@ -463,7 +485,11 @@ lib.child_process = {
     else if (kind === "disconnect") gone();
   });
   if (id === null || id === undefined) return;
-  if (proc.env) delete proc.env.KATAAN_IPC;
+  if (proc.env) {
+    Object.defineProperty(proc, "_ipcAdvanced", { value: proc.env.KATAAN_IPC_SERIALIZATION === "advanced", configurable: true, writable: true });
+    delete proc.env.KATAAN_IPC;
+    delete proc.env.KATAAN_IPC_SERIALIZATION;
+  }
   var open = true;
   var refed = false;
   var sync = function () {

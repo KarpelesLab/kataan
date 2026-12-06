@@ -16,6 +16,7 @@ pub mod fetch;
 #[cfg(feature = "module")]
 pub mod fs;
 pub mod lazy;
+pub mod messaging;
 pub mod node;
 #[cfg(feature = "module")]
 pub mod nodelib;
@@ -45,6 +46,8 @@ pub fn install_all(interp: &mut Interp) {
     web::install(interp);
     node::install(interp);
     timers::install(interp);
+    messaging::install_clone_hooks(interp);
+    messaging::install(interp);
     #[cfg(feature = "crypto")]
     subtle::install(interp);
     let streams = streams::install(interp);

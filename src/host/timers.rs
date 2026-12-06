@@ -1223,30 +1223,44 @@ mod imp {
             with_store(TimerStore::update_now);
             budget += run_timers(interp)?;
 
+            // `Atomics.waitAsync` promises parked on the agents' scheduler
+            // (a `worker_threads` agent sharing memory) settle here, and keep
+            // the loop alive meanwhile.
+            let async_waits = interp.has_pool_waiters();
+            if async_waits && interp.agent_settle_async_wakes() {
+                let r = drain_jobs(interp);
+                recover(interp, r)?;
+            }
+
             // 2. poll: wait for I/O (no longer than the next timer; not at all
             // with immediates pending), then run what arrived.
             let wait = with_store(|s| {
-                if !s.alive() {
+                if !s.alive() && !async_waits {
                     return None;
                 }
                 if !s.immediate_order.is_empty() {
                     return Some(Some(0.0));
                 }
-                match s.first() {
-                    Some((_, due)) => Some(Some((due - s.real_now()).max(0.0))),
-                    None => Some(None),
+                let next = s.first().map(|(_, due)| (due - s.real_now()).max(0.0));
+                if async_waits {
+                    return Some(Some(next.map_or(5.0, |ms| ms.min(5.0))));
                 }
+                Some(next)
             });
             let Some(wait) = wait else { break };
-            let first = with_store(|s| match wait {
-                Some(ms) if ms <= 0.0 => s.rx.try_recv().ok(),
-                // Virtual time with nothing else in flight: jump to the timer.
-                Some(ms) if s.virtual_time && s.refed_sources == 0 && s.pending_io == 0 => {
-                    s.skew += ms;
-                    s.rx.try_recv().ok()
-                }
-                Some(ms) => s.rx.recv_timeout(Duration::from_secs_f64(ms / 1000.0)).ok(),
-                None => s.rx.recv().ok(),
+            // (An agent sharing memory releases the scheduler's baton while
+            // it blocks here.)
+            let first = interp.agent_blocking(|| {
+                with_store(|s| match wait {
+                    Some(ms) if ms <= 0.0 => s.rx.try_recv().ok(),
+                    // Virtual time with nothing else in flight: jump to the timer.
+                    Some(ms) if s.virtual_time && s.refed_sources == 0 && s.pending_io == 0 => {
+                        s.skew += ms;
+                        s.rx.try_recv().ok()
+                    }
+                    Some(ms) => s.rx.recv_timeout(Duration::from_secs_f64(ms / 1000.0)).ok(),
+                    None => s.rx.recv().ok(),
+                })
             });
             with_store(TimerStore::update_now);
             if let Some(w) = first {

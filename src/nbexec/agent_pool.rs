@@ -155,6 +155,11 @@ struct PoolState {
     next_waiter_id: u64,
     /// Set at teardown: every parked agent unblocks and its thread exits.
     shutdown: bool,
+    /// Per-agent: a host stopped the agent (`worker.terminate()`), so a wait
+    /// it is parked in (or starts) returns at once.
+    cancelled: Vec<bool>,
+    /// When the current baton holder took it (time slicing, below).
+    held_since: Option<Instant>,
 }
 
 impl PoolState {
@@ -182,12 +187,24 @@ impl PoolState {
 pub(crate) struct AgentPool {
     state: Mutex<PoolState>,
     cv: Condvar,
+    /// The least time an agent keeps the baton before a back-edge hands it
+    /// on. Zero for the Test262 agents (every back-edge is a handoff, for a
+    /// deterministic interleaving); a host's `worker_threads` agents run in
+    /// slices instead, so two busy agents do not hand over on every loop
+    /// iteration.
+    min_slice: Duration,
 }
 
 impl AgentPool {
     /// A pool with the main agent (id 0) registered and *not yet* holding the
     /// baton — the caller takes it with [`AgentPool::acquire`].
     pub(crate) fn new() -> Self {
+        Self::with_slice(Duration::ZERO)
+    }
+
+    /// [`AgentPool::new`] whose agents keep the baton for at least `slice`
+    /// before a back-edge hands it on.
+    pub(crate) fn with_slice(slice: Duration) -> Self {
         AgentPool {
             state: Mutex::new(PoolState {
                 baton_held: false,
@@ -199,8 +216,11 @@ impl AgentPool {
                 waiters: Vec::new(),
                 next_waiter_id: 1,
                 shutdown: false,
+                cancelled: alloc::vec![false],
+                held_since: None,
             }),
             cv: Condvar::new(),
+            min_slice: slice,
         }
     }
 
@@ -209,7 +229,19 @@ impl AgentPool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.agents.push(Status::Running);
         s.inbox.push(VecDeque::new());
+        s.cancelled.push(false);
         s.agents.len() - 1
+    }
+
+    /// A host stopped `agent`: a blocking wait it is parked in returns
+    /// `"timed-out"` now, and any later one at once (its interpreter's
+    /// interrupt then unwinds it).
+    pub(crate) fn cancel(&self, agent: usize) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = s.cancelled.get_mut(agent) {
+            *c = true;
+        }
+        self.cv.notify_all();
     }
 
     // --- the baton ---
@@ -233,6 +265,9 @@ impl AgentPool {
         }
         s.queue.pop_front();
         s.baton_held = true;
+        if !self.min_slice.is_zero() {
+            s.held_since = Some(Instant::now());
+        }
         s
     }
 
@@ -254,6 +289,9 @@ impl AgentPool {
         }
         // Nobody else is queued: keep running rather than pay a futex round-trip.
         if s.queue.is_empty() {
+            return false;
+        }
+        if !self.min_slice.is_zero() && s.held_since.is_some_and(|t| t.elapsed() < self.min_slice) {
             return false;
         }
         s.baton_held = false;
@@ -355,6 +393,17 @@ impl AgentPool {
         block
     }
 
+    /// A host agent leaves for good (its thread is ending) while holding
+    /// the baton: marks it finished and hands the baton on.
+    pub(crate) fn leave(&self, agent: usize) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = s.agents.get_mut(agent) {
+            *st = Status::Finished;
+        }
+        s.baton_held = false;
+        self.cv.notify_all();
+    }
+
     /// Marks an agent finished (its thread is about to exit).
     pub(crate) fn finish(&self, agent: usize) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -406,7 +455,7 @@ impl AgentPool {
                 Some((_, true)) | None => break WaitOutcome::TimedOut,
                 _ => {}
             }
-            if s.shutdown {
+            if s.shutdown || s.cancelled[agent] {
                 break WaitOutcome::TimedOut;
             }
             if s.is_deadlocked() {
@@ -537,7 +586,7 @@ impl AgentPool {
             {
                 break true;
             }
-            if s.shutdown {
+            if s.shutdown || s.cancelled[agent] {
                 break false;
             }
             if s.is_deadlocked() {
