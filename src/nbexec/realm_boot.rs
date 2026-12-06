@@ -183,6 +183,7 @@ impl Interp {
             eval_param_names: _,
             microtasks,
             rejection_tracker: _,
+            clone_hooks,
             async_batch: _,
             async_batch_gc: _,
             job_gc: _,
@@ -268,6 +269,9 @@ impl Interp {
             || eval_var_scope.is_some()
             || !created_realms.is_empty()
             || !host_fns.is_empty()
+            // Host clone hooks are persistent slots into this heap; a fork
+            // starts without them (the host installs its own).
+            || !clone_hooks.is_empty()
             || !microtasks.is_empty()
             || !arg_maps.is_empty()
             || !vm_realm_guards.is_empty()

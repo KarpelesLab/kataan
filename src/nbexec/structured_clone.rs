@@ -148,6 +148,13 @@ pub(crate) struct CloneHooks {
     deserialize: Option<u32>,
 }
 
+impl CloneHooks {
+    /// No hook registered (a pristine interpreter's state).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.error.is_none() && self.serialize.is_none() && self.deserialize.is_none()
+    }
+}
+
 /// What a transfer-list entry is.
 enum TransferKind {
     Buffer,
