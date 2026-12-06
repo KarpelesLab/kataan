@@ -52,6 +52,20 @@ pub trait ModuleHost {
     /// Returns a human-readable message if the source cannot be read.
     fn load(&self, key: &str) -> Result<String, String>;
 
+    /// Loads the source text for a resolved key requested with the `type`
+    /// import attribute `type_attr` (`None` for an ordinary JavaScript
+    /// import). The default ignores the attribute and calls [`Self::load`]; a
+    /// host that serves some files through a generated JavaScript facade (a
+    /// CommonJS module seen from ESM, say) overrides it so a JSON / text
+    /// import of the same file still gets the file's own text.
+    ///
+    /// # Errors
+    /// Returns a human-readable message if the source cannot be read.
+    fn load_typed(&self, key: &str, type_attr: Option<&str>) -> Result<String, String> {
+        let _ = type_attr;
+        self.load(key)
+    }
+
     /// Loads the raw bytes of a resolved key, for `import … with { type:
     /// "bytes" }` (the import-bytes proposal). The default reads the key as
     /// source text and returns its UTF-8 encoding, so a host that only serves
@@ -392,6 +406,10 @@ pub struct ModuleRegistry {
     /// (what `vm_compile_pending` compiles), so a link does not scan every
     /// loaded module: that made N dynamic imports O(N²).
     vm_pending: Vec<String>,
+    /// The host that dynamic `import()` (and `ShadowRealm.importValue`)
+    /// resolves and loads through; `None` means [`FileModuleHost`]. Set by an
+    /// embedder with its own resolution scheme (`Interp::set_module_host`).
+    host: Option<Rc<dyn ModuleHost>>,
 }
 
 /// A VM module's environment: its scope and its import alias table.
@@ -415,6 +433,7 @@ impl ModuleRegistry {
             vm_note: None,
             vm_fault: false,
             vm_pending: Vec::new(),
+            host: None,
         }
     }
 
@@ -553,7 +572,7 @@ impl Interp {
             self.build_bytes_module(key, &bytes)
         } else {
             let source = host
-                .load(module_load_path(key))
+                .load_typed(module_load_path(key), type_attr)
                 .map_err(|e| self.module_load_error(&e))?;
             match type_attr {
                 Some("json") => self.build_json_module(key, &source)?,
@@ -2067,7 +2086,7 @@ impl Interp {
         options: Option<NanBox>,
     ) -> NanBox {
         let promise = self.fresh_promise();
-        let host = FileModuleHost;
+        let host = self.module_host();
         let resolved: Result<(String, Option<String>), ExecError> = (|this: &mut Self| {
             // `ToString(specifier)` is part of the ImportCall steps, so a throwing
             // `toString`/`Symbol.toPrimitive`/`valueOf` *rejects the promise*
@@ -2108,9 +2127,9 @@ impl Interp {
             self.defer_dynamic_import(dep, type_attr, promise, false);
             return;
         }
-        let host = FileModuleHost;
+        let host = self.module_host();
         let outcome: Result<(), ExecError> = (|this: &mut Self| {
-            this.load_module(dep, &host, type_attr)?;
+            this.load_module(dep, &*host, type_attr)?;
             this.link_module(dep)?;
             let evaluated = this.evaluate_module(dep)?;
             this.settle_namespace_when(evaluated, dep, promise, false);
@@ -2133,9 +2152,9 @@ impl Interp {
             self.defer_dynamic_import(dep, None, promise, true);
             return;
         }
-        let host = FileModuleHost;
+        let host = self.module_host();
         let outcome: Result<(), ExecError> = (|this: &mut Self| {
-            this.load_module(dep, &host, None)?;
+            this.load_module(dep, &*host, None)?;
             this.link_module(dep)?;
             // Deliberately NOT evaluated — deferred until first namespace access —
             // except for the asynchronous transitive dependencies, which cannot be
@@ -2416,7 +2435,7 @@ impl Interp {
         referrer: Option<&str>,
         export_name: &str,
     ) -> Result<NanBox, ExecError> {
-        let host = FileModuleHost;
+        let host = self.module_host();
         let dep = host
             .resolve(specifier, referrer)
             .map_err(|e| self.type_error(&e))?;
@@ -2458,7 +2477,7 @@ impl Interp {
             // (`importValue` reads the export synchronously here, so a fixture
             // with top-level `await` would not have finished — the ShadowRealm
             // integration has no event loop of its own to drive it.)
-            this.load_module(&dep, &host, None)?;
+            this.load_module(&dep, &*host, None)?;
             this.link_module(&dep)?;
             this.evaluate_module_now(&dep)?;
             let ns = this.namespace_object(&dep)?;
@@ -2586,6 +2605,22 @@ impl Interp {
     /// script's own path), so `import("./sib.js")` resolves relative to it.
     pub fn set_script_import_base(&mut self, base: Option<String>) {
         self.script_import_base = base;
+    }
+
+    /// Sets the [`ModuleHost`] that dynamic `import()` resolves and loads
+    /// through (the default is [`FileModuleHost`]). A static graph is loaded
+    /// through the host passed to its entry point; this one serves the imports
+    /// that start at run time.
+    pub fn set_module_host(&mut self, host: Rc<dyn ModuleHost>) {
+        self.modules.host = Some(host);
+    }
+
+    /// The host dynamic `import()` uses (see [`Self::set_module_host`]).
+    fn module_host(&self) -> Rc<dyn ModuleHost> {
+        match &self.modules.host {
+            Some(h) => h.clone(),
+            None => Rc::new(FileModuleHost),
+        }
     }
 }
 
@@ -2936,7 +2971,7 @@ impl Interp {
             0 => Ok(self.dynamic_import_from(referrer, spec, options)),
             1 => {
                 let promise = self.fresh_promise();
-                let host = FileModuleHost;
+                let host = self.module_host();
                 let resolved: Result<String, ExecError> = (|this: &mut Self| {
                     let spec_str = this.coerce_to_string(spec)?;
                     host.resolve(&spec_str, referrer.as_deref())
