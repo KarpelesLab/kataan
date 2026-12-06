@@ -994,6 +994,13 @@ impl<'c> Ctx<'c> {
         self.interp.output.push_str(text);
     }
 
+    /// Removes and returns the captured program output so far (a host that
+    /// hands the real stdout to someone else — a child process, an exiting
+    /// process — flushes it first).
+    pub fn take_output(&mut self) -> String {
+        core::mem::take(&mut self.interp.output)
+    }
+
     /// `Function(...params, body)` — a sloppy global-scope function built
     /// from source, exactly as the `Function` constructor would — except that
     /// a dynamic `import()` inside it resolves against `referrer` (a file

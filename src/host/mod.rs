@@ -9,7 +9,11 @@ use crate::nbexec::Interp;
 #[cfg(feature = "module")]
 pub mod cjs;
 pub mod cjs_lexer;
+#[cfg(feature = "module")]
+pub mod fs;
 pub mod node;
+#[cfg(feature = "module")]
+pub mod nodelib;
 pub mod resolve;
 pub mod timers;
 pub mod web;

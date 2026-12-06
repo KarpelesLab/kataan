@@ -331,9 +331,14 @@ fn run_node(path: &str, kind: Entry) -> ExitCode {
         kataan::host::timers::run_event_loop(&mut interp)
             .map_err(|e| interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime))
     });
+    // The `exit` event, and `process.exitCode`.
+    let outcome = outcome.and_then(|()| {
+        kataan::host::cjs::finish(&mut interp)
+            .map_err(|e| interp.exec_error_to_thrown(e, kataan::nbexec::ErrorPhase::Runtime))
+    });
     print!("{}", interp.output());
     let code = match outcome {
-        Ok(()) => 0,
+        Ok(code) => code,
         Err(t) => {
             eprintln!("kataan: {path}: uncaught {}", thrown_text(&t));
             1

@@ -309,7 +309,7 @@ fn attach_overrides(cx: &mut Ctx<'_>, buf: NanBox) -> Result<(), NanBox> {
 
 /// Build a `Buffer` (a `Uint8Array` whose `[[Prototype]]` is `Buffer.prototype`)
 /// that owns a fresh copy of `bytes`.
-fn make_buffer(cx: &mut Ctx<'_>, bytes: &[u8]) -> Result<NanBox, NanBox> {
+pub(crate) fn make_buffer(cx: &mut Ctx<'_>, bytes: &[u8]) -> Result<NanBox, NanBox> {
     let nums: Vec<NanBox> = bytes
         .iter()
         .map(|&b| NanBox::number(f64::from(b)))
@@ -344,7 +344,7 @@ fn make_buffer_view(
 }
 
 /// Read every byte of a `Buffer`/`Uint8Array`/array-like `this` value.
-fn read_bytes(cx: &mut Ctx<'_>, v: NanBox) -> Vec<u8> {
+pub(crate) fn read_bytes(cx: &mut Ctx<'_>, v: NanBox) -> Vec<u8> {
     let len = cx
         .get(v, "length")
         .ok()
@@ -1181,6 +1181,31 @@ fn needs_quote(k: &str) -> bool {
 
 /// A depth-limited debug rendering (`util.inspect`), tracking visited objects to
 /// break cycles.
+/// Node's `<Buffer 68 69>` rendering, when `v` is a `Buffer` (a
+/// `Uint8Array` whose constructor is `Buffer`).
+pub(crate) fn inspect_buffer(cx: &mut Ctx<'_>, v: NanBox) -> Option<String> {
+    let ctor = cx.get(v, "constructor").ok()?;
+    let g = cx.global();
+    let buffer = cx.get(g, "Buffer").ok()?;
+    if ctor.as_handle().is_none() || ctor.as_handle() != buffer.as_handle() {
+        return None;
+    }
+    let bytes = read_bytes(cx, v);
+    let mut out = String::from("<Buffer");
+    for b in bytes.iter().take(50) {
+        out.push_str(&format!(" {b:02x}"));
+    }
+    if bytes.len() > 50 {
+        out.push_str(&format!(
+            " ... {} more byte{}",
+            bytes.len() - 50,
+            if bytes.len() == 51 { "" } else { "s" }
+        ));
+    }
+    out.push('>');
+    Some(out)
+}
+
 fn inspect(cx: &mut Ctx<'_>, v: NanBox, depth: i32, seen: &mut Vec<u64>) -> String {
     match cx.type_of(v) {
         "undefined" => "undefined".to_string(),
@@ -1206,6 +1231,11 @@ fn inspect(cx: &mut Ctx<'_>, v: NanBox, depth: i32, seen: &mut Vec<u64>) -> Stri
                 return "[Circular *1]".to_string();
             }
             let tag = obj_tag(cx, v);
+            if tag == "Uint8Array"
+                && let Some(s) = inspect_buffer(cx, v)
+            {
+                return s;
+            }
             if cx.is_array(v) {
                 if depth < 0 {
                     return "[Array]".to_string();
@@ -1747,7 +1777,7 @@ fn install_process(interp: &mut Interp) {
     set_str(interp, proc, "platform", os_platform());
     set_str(interp, proc, "arch", os_arch());
     set_str(interp, proc, "version", "v20.0.0");
-    set_num(interp, proc, "pid", 1.0);
+    set_num(interp, proc, "pid", f64::from(std::process::id()));
 
     // `process.versions`.
     let versions = interp.realm_mut().new_object();

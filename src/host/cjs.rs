@@ -196,10 +196,49 @@ function addBuiltin(name, obj) {
 ["path", "os", "util", "querystring", "process"].forEach(function (n) { addBuiltin(n, g[n]); });
 if (g.Buffer) addBuiltin("buffer", { Buffer: g.Buffer, atob: g.atob, btoa: g.btoa, Blob: g.Blob });
 if (g.URL) addBuiltin("url", { URL: g.URL, URLSearchParams: g.URLSearchParams, fileURLToPath: fileURLToPath, pathToFileURL: pathToFileURL });
+var lib = h.lib || {};
+keys(lib).forEach(function (n) { addBuiltin(n, lib[n]); });
 if (g.setTimeout) {
   var t = {};
   ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate"].forEach(function (n) { if (g[n]) t[n] = g[n]; });
+  var abortErr = function (signal) {
+    var e = new Err("The operation was aborted");
+    e.name = "AbortError";
+    e.code = "ABORT_ERR";
+    if (signal && signal.reason !== undefined) e.cause = signal.reason;
+    return e;
+  };
+  var later = function (schedule, cancel, value, opts) {
+    var signal = opts && opts.signal;
+    return new Promise(function (resolve, reject) {
+      if (signal && signal.aborted) { reject(abortErr(signal)); return; }
+      var onAbort;
+      var id = schedule(function () {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      });
+      if (signal) {
+        onAbort = function () { cancel(id); reject(abortErr(signal)); };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+  };
+  var tp = {
+    setTimeout: function setTimeout(ms, value, opts) {
+      return later(function (f) { return g.setTimeout(f, ms); }, g.clearTimeout, value, opts);
+    },
+    setImmediate: function setImmediate(value, opts) {
+      var sched = g.setImmediate || function (f) { return g.setTimeout(f, 0); };
+      return later(sched, g.clearImmediate || g.clearTimeout, value, opts);
+    }
+  };
+  tp.scheduler = {
+    wait: function wait(ms, opts) { return tp.setTimeout(ms, undefined, opts); },
+    yield: function yield_() { return tp.setImmediate(); }
+  };
+  t.promises = tp;
   addBuiltin("timers", t);
+  addBuiltin("timers/promises", tp);
 }
 Module.Module = Module;
 Module.createRequire = createRequire;
@@ -252,7 +291,9 @@ fn resolved_key(r: &Resolved) -> String {
 /// If the loader prelude fails to run, which is an engine bug.
 pub fn install(interp: &mut Interp) -> NodeModuleHost {
     let resolver = Rc::new(Resolver::new());
+    let lib = super::nodelib::install(interp);
     let h = interp.realm_mut().new_object();
+    interp.realm_mut().set_property(h, "lib", lib);
     let r = resolver.clone();
     let resolve = interp.register_fn("resolve", 3, move |cx, _t, args| {
         let spec = str_arg(cx, args, 0)?;
@@ -345,6 +386,12 @@ fn line_col(src: &str, offset: usize) -> (usize, usize) {
 /// is reported at `file:line:col` of the module's own text (not of the
 /// wrapper); the function's dynamic `import()` resolves against `file`.
 fn compile_wrapper(cx: &mut Ctx<'_>, src: &str, file: &str) -> Result<NanBox, NanBox> {
+    let compiled = cx.compile_function_with_referrer(&WRAPPER_PARAMS, src, file);
+    let Err(thrown) = compiled else {
+        return compiled;
+    };
+    // Locate the failure in the module's own text: the wrapper head sits on
+    // the body's first line, so offsets past it are offsets into `src`.
     let mut text = String::with_capacity(src.len() + 80);
     text.push_str("(function (");
     text.push_str(&WRAPPER_PARAMS.join(", "));
@@ -366,12 +413,12 @@ fn compile_wrapper(cx: &mut Ctx<'_>, src: &str, file: &str) -> Result<NanBox, Na
         let m = cx.string(&alloc::format!("{file}:{line}:{col}: {msg}"));
         return Err(cx.construct(ctor, &[m]).unwrap_or(m));
     }
-    cx.compile_function_with_referrer(&WRAPPER_PARAMS, src, file)
+    Err(thrown)
 }
 
 /// Parses and runs `source` as a script on `interp` (its AST is leaked: the
 /// closures it creates outlive this call).
-fn run_source(interp: &mut Interp, source: &str) -> Result<NanBox, ExecError> {
+pub(super) fn run_source(interp: &mut Interp, source: &str) -> Result<NanBox, ExecError> {
     let program = crate::parser::Parser::parse_program(source)
         .map_err(|_| ExecError::Unsupported("a host-generated script failed to parse"))?;
     let program: &'static crate::ast::Program =
@@ -587,4 +634,17 @@ impl ModuleHost for NodeModuleHost {
     fn load_bytes(&self, key: &str) -> Result<Vec<u8>, String> {
         std::fs::read(key).map_err(|e| alloc::format!("cannot load module {key}: {e}"))
     }
+}
+
+/// Ends a Node-style run: emits `process`'s `exit` event (once) and returns
+/// the exit code — `process.exitCode`, or 0.
+///
+/// # Errors
+/// What an `exit` listener throws.
+pub fn finish(interp: &mut Interp) -> Result<i32, ExecError> {
+    let v = run_source(
+        interp,
+        "(function () { var p = globalThis.process, f = p && p[Symbol.for(\"kataan.exit\")]; return f ? f() : 0; })()",
+    )?;
+    Ok(v.as_number().map_or(0, |n| n as i32))
 }

@@ -727,7 +727,18 @@ fn parse_absolute(input: &str) -> Option<UrlState> {
         special,
         ..UrlState::default()
     };
-    if special {
+    if st.scheme == "file" {
+        // `file:///p` and `file:/p` have an empty host; `file://h/p` names
+        // host `h`.
+        st.has_authority = true;
+        let r = rest.replace('\\', "/");
+        match r.strip_prefix("//") {
+            Some(after) => parse_authority_and_path(after, &mut st),
+            None => {
+                parse_authority_and_path(&alloc::format!("/{}", r.trim_start_matches('/')), &mut st)
+            }
+        }
+    } else if special {
         let after = rest.trim_start_matches(['/', '\\']);
         st.has_authority = true;
         parse_authority_and_path(after, &mut st);
@@ -1851,7 +1862,14 @@ fn inspect(cx: &mut Ctx, v: NanBox, depth: i32, top: bool, seen: &mut Vec<u64>) 
                         .unwrap_or(0.0);
                     format!("ArrayBuffer {{ byteLength: {} }}", n as u64)
                 }
-                t if t.ends_with("Array") => inspect_typed_array(cx, v, &tag, depth, raw, seen),
+                t if t.ends_with("Array") => {
+                    let buffer = if t == "Uint8Array" {
+                        super::node::inspect_buffer(cx, v)
+                    } else {
+                        None
+                    };
+                    buffer.unwrap_or_else(|| inspect_typed_array(cx, v, &tag, depth, raw, seen))
+                }
                 _ => inspect_object(cx, v, depth, raw, seen),
             }
         }
