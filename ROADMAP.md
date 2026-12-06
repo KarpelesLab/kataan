@@ -1144,7 +1144,8 @@ helper edges, `Iterator.zip`/`zipKeyed`), **String** (54), **Function** (59 —
   it leaves the VM's back-edges free of scheduling points.
   Measured (`tests/shared_memory_parallel.rs`, 32-core x86-64): summing a
   4M-element shared `Int32Array` 8 times, split over 1 / 2 / 4 / 8 workers,
-  takes 1081 / 543 / 273 / 217 ms (3.96x at 4; memory-bound past that).
+  takes 1081 / 543 / 273 / 217 ms (3.96x at 4; memory-bound past that);
+  with the old turn-taking it took 1198 / 1737 / 1795 ms at 1 / 2 / 4.
   Verified by racing plain writes beside `Atomics` counters and a
   `compareExchange` lock (exact totals, no torn elements), a 1000-round
   cross-thread `wait`/`notify` ping-pong, and hot typed-array / `DataView` /
