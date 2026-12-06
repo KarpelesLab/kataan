@@ -328,7 +328,7 @@ impl Obj {
                 length,
             } => {
                 out.push(4);
-                out.push(kind.map_or(255, |k| k));
+                out.push(kind.unwrap_or(255));
                 buffer.write(out)?;
                 out.extend_from_slice(&offset.to_bits().to_le_bytes());
                 put_opt_num(out, *length);

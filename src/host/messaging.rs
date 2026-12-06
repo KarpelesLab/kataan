@@ -17,13 +17,13 @@
 //!
 //! A message holding a `SharedArrayBuffer` makes its sender, and then its
 //! receiver, agents of the engine's agent scheduler
-//! ([`Interp::join_host_agents`]) before the memory crosses: their
+//! (`Interp::join_host_agents`) before the memory crosses: their
 //! accesses to the shared block are then serialized by the scheduler's baton,
 //! and `Atomics.wait` / `notify` reach between the threads.
 //!
 //! The clone hooks: a `DataCloneError` is the global `DOMException`; a
 //! platform object the preludes tagged (`Blob`, `MessagePort`) is serialized
-//! by the functions registered for its tag ([`register_tag`]).
+//! by the functions registered for its tag (the `cloneRegister` primitive).
 
 use crate::nanbox::NanBox;
 use crate::nbexec::{Ctx, Interp, Serialized};
@@ -533,12 +533,12 @@ fn bc_post(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 fn bc_close(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let id = id_arg(cx, args, 0)?;
     let mut reg = registry();
-    if let Some(name) = reg.channel_names.remove(&id) {
-        if let Some(list) = reg.channels.get_mut(&name) {
-            list.retain(|(c, _)| *c != id);
-            if list.is_empty() {
-                reg.channels.remove(&name);
-            }
+    if let Some(name) = reg.channel_names.remove(&id)
+        && let Some(list) = reg.channels.get_mut(&name)
+    {
+        list.retain(|(c, _)| *c != id);
+        if list.is_empty() {
+            reg.channels.remove(&name);
         }
     }
     drop(reg);
