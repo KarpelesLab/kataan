@@ -1073,6 +1073,10 @@ impl Interp {
             super::error_stack::N_ERROR_CAPTURE_STACK_TRACE => {
                 return self.capture_stack_trace(args);
             }
+            super::error_stack::N_CAPTURED_STACK_GET => {
+                return self.captured_stack_get();
+            }
+            super::error_stack::N_CAPTURED_STACK_SET => self.captured_stack_set(arg(0)),
             id if (super::error_stack::N_CALLSITE_FIRST..super::error_stack::N_CALLSITE_END)
                 .contains(&id) =>
             {

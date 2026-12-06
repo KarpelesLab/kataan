@@ -41,6 +41,10 @@ pub(crate) const CALLSITE_METHODS: [&str; 20] = [
 ];
 /// One past the last `CallSite.prototype` method id.
 pub(crate) const N_CALLSITE_END: u16 = N_CALLSITE_FIRST + CALLSITE_METHODS.len() as u16;
+/// The getter of a `captureStackTrace` target's own `stack`.
+pub(crate) const N_CAPTURED_STACK_GET: u16 = 1745;
+/// The setter of a `captureStackTrace` target's own `stack`.
+pub(crate) const N_CAPTURED_STACK_SET: u16 = 1746;
 
 /// Hidden key of an error's rendered `stack` (the value its first read
 /// produced, kept for later reads as V8 keeps it).
@@ -49,6 +53,16 @@ pub(crate) const STACK_CACHE: &str = "\u{0}stackstr";
 const CALLSITE_DATA: &str = "\u{0}callsite";
 /// Hidden key, on `%Error%`, of the shared `CallSite.prototype`.
 const CALLSITE_PROTO: &str = "\u{0}callsiteproto";
+/// Hidden keys, on `%Error%`, of a `captureStackTrace` target's `stack`
+/// getter and setter.
+const CAPTURED_GET: &str = "\u{0}capstackget";
+const CAPTURED_SET: &str = "\u{0}capstackset";
+/// Hidden key of a `captureStackTrace` target's raw capture (`null` once
+/// rendered or assigned).
+const CAPTURED: &str = "\u{0}capstack";
+/// Hidden key of a `captureStackTrace` target's rendered (or assigned)
+/// `stack` (`undefined` until then).
+const CAPTURED_TEXT: &str = "\u{0}capstacktext";
 
 // The slots of a `CallSite`'s data array.
 const CS_FN_NAME: usize = 0;
@@ -208,8 +222,9 @@ impl Interp {
     }
 
     /// `Error.captureStackTrace(targetObject, constructorOpt)`: gives
-    /// `targetObject` an own `stack` — the live activations, omitting those
-    /// up to and including the innermost call of `constructorOpt`.
+    /// `targetObject` an own `stack` accessor (as V8 does) over the live
+    /// activations, omitting those up to and including the innermost call of
+    /// `constructorOpt` — rendered on its first read, like an error's.
     pub(crate) fn capture_stack_trace(&mut self, args: &[NanBox]) -> Result<NanBox, ExecError> {
         let target = args.first().copied().unwrap_or(NanBox::undefined());
         if !self.is_object_value(target) {
@@ -221,18 +236,15 @@ impl Interp {
             .and_then(|v| v.as_handle())
             .and_then(|f| self.realm.vm_function(Handle::from_raw(f)))
             .map(|(id, _)| id);
-        let raw = match self.stack_trace_limit() {
-            Some(limit) => {
-                // The caller of `captureStackTrace` is the innermost frame.
-                stack_trace::capture(&mut self.realm, limit, skip, None)
-            }
-            None => return Ok(NanBox::undefined()),
+        let Some(limit) = self.stack_trace_limit() else {
+            return Ok(NanBox::undefined());
         };
-        let v = self.render_stack(target, th, raw)?;
+        // The caller of `captureStackTrace` is the innermost frame.
+        let raw = stack_trace::capture(&mut self.realm, limit, skip, None);
+        let (get, set) = self.captured_stack_accessors();
         let d = self.realm.new_object();
-        self.realm.set_property(d, "value", v);
-        self.realm
-            .set_property(d, "writable", NanBox::boolean(true));
+        self.realm.set_property(d, "get", get);
+        self.realm.set_property(d, "set", set);
         self.realm
             .set_property(d, "enumerable", NanBox::boolean(false));
         self.realm
@@ -240,10 +252,63 @@ impl Interp {
         if !self.apply_descriptor(th, "stack", d, true)? {
             return Err(self.type_error("Cannot define property stack, object is not extensible"));
         }
-        if self.realm.has_own(th, STACK_CACHE) {
-            self.realm.set_hidden_property(th, STACK_CACHE, v);
-        }
+        let raw = raw.map_or(NanBox::null(), |a| NanBox::handle(a.to_raw()));
+        self.realm.set_hidden_property(th, CAPTURED, raw);
+        self.realm
+            .set_hidden_property(th, CAPTURED_TEXT, NanBox::undefined());
         Ok(NanBox::undefined())
+    }
+
+    /// The getter and setter of a `captureStackTrace` target's own `stack`
+    /// (made once per realm, kept on `%Error%`).
+    fn captured_stack_accessors(&mut self) -> (NanBox, NanBox) {
+        let ctor = self.error_ctor_handle();
+        let kept = |me: &Self, key: &str| ctor.and_then(|c| me.realm.get_property(c, key));
+        if let (Some(g), Some(s)) = (kept(self, CAPTURED_GET), kept(self, CAPTURED_SET)) {
+            return (g, s);
+        }
+        let g = NanBox::handle(self.new_named_native("", N_CAPTURED_STACK_GET).to_raw());
+        let s = NanBox::handle(self.new_named_native("", N_CAPTURED_STACK_SET).to_raw());
+        if let Some(c) = ctor {
+            self.realm.set_hidden_property(c, CAPTURED_GET, g);
+            self.realm.set_hidden_property(c, CAPTURED_SET, s);
+        }
+        (g, s)
+    }
+
+    /// The getter of a `captureStackTrace` target's `stack`: its trace,
+    /// rendered on the first read (or what was assigned to it since).
+    pub(crate) fn captured_stack_get(&mut self) -> Result<NanBox, ExecError> {
+        let Some(h) = self.this_val.as_handle().map(Handle::from_raw) else {
+            return Ok(NanBox::undefined());
+        };
+        let Some(raw) = self.realm.get_property(h, CAPTURED) else {
+            return Ok(NanBox::undefined());
+        };
+        if let Some(v) = self
+            .realm
+            .get_property(h, CAPTURED_TEXT)
+            .filter(|v| !v.is_undefined())
+        {
+            return Ok(v);
+        }
+        let raw = raw.as_handle().map(Handle::from_raw);
+        let v = self.render_stack(NanBox::handle(h.to_raw()), h, raw)?;
+        self.realm.set_hidden_property(h, CAPTURED_TEXT, v);
+        self.realm.set_hidden_property(h, CAPTURED, NanBox::null());
+        Ok(v)
+    }
+
+    /// The setter of a `captureStackTrace` target's `stack`: later reads
+    /// return `v` (V8 keeps the accessor).
+    pub(crate) fn captured_stack_set(&mut self, v: NanBox) -> NanBox {
+        if let Some(h) = self.this_val.as_handle().map(Handle::from_raw)
+            && self.realm.has_own(h, CAPTURED)
+        {
+            self.realm.set_hidden_property(h, CAPTURED_TEXT, v);
+            self.realm.set_hidden_property(h, CAPTURED, NanBox::null());
+        }
+        NanBox::undefined()
     }
 
     /// The shared `CallSite.prototype` (made on first use, kept on `%Error%`).

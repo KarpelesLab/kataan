@@ -2406,6 +2406,7 @@ fn builtin_native_arity(id: u16) -> u32 {
         | N_SYMBOL_PROTO_DESC_GET
         // `get Error.prototype.stack` takes no arguments.
         | N_ERROR_PROTO_STACK_GET
+        | error_stack::N_CAPTURED_STACK_GET
         // Constructors whose sole argument is optional have `length` 0:
         // `Map`/`Set`/`WeakMap`/`WeakSet`([iterable]), `Symbol`([description]),
         // `Iterator`() (abstract).

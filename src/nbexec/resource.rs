@@ -133,9 +133,14 @@ impl Interp {
         self.realm.set_property(obj, "suppressed", suppressed);
         self.realm.mark_hidden(obj, "suppressed");
         // `SuppressedError` is an Error subclass: stamp the `[[ErrorData]]` brand
-        // (hidden; see `ERROR_DATA`) so `Error.isError` recognizes it.
-        self.realm
-            .set_hidden_property(obj, ERROR_DATA, NanBox::boolean(true));
+        // (hidden; see `ERROR_DATA`) so `Error.isError` recognizes it — holding
+        // the stack it captures, as any `Error` constructor's.
+        let skip = new_target
+            .as_handle()
+            .and_then(|f| self.realm.vm_function(Handle::from_raw(f)))
+            .map(|(id, _)| id);
+        let data = self.capture_error_stack_ctor(skip);
+        self.realm.set_hidden_property(obj, ERROR_DATA, data);
         Ok(NanBox::handle(obj.to_raw()))
     }
 
