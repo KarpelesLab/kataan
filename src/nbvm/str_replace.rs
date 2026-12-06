@@ -76,6 +76,27 @@ pub(super) fn try_run(
     args: &[Reg],
     all: bool,
 ) -> Option<Result<NanBox, VmError>> {
+    // (The built-in's activation, for stack traces: `at String.replace`.)
+    let name = if all {
+        super::stack_trace::NativeName::ReplaceAll
+    } else {
+        super::stack_trace::NativeName::Replace
+    };
+    let frame = ctx.realm.push_native_frame(name.code(), recv, false);
+    let r = try_run_unframed(ctx, funcs, regs, recv, args, all);
+    ctx.realm.pop_native_frame(frame);
+    r
+}
+
+/// [`try_run`] once the built-in's frame is entered.
+fn try_run_unframed(
+    ctx: &mut Ctx,
+    funcs: &[FnProto],
+    regs: &[NanBox],
+    recv: NanBox,
+    args: &[Reg],
+    all: bool,
+) -> Option<Result<NanBox, VmError>> {
     let arg = |i: usize| {
         args.get(i)
             .map_or(NanBox::undefined(), |r| regs[*r as usize])
@@ -129,6 +150,25 @@ pub(super) fn lean_on() -> bool {
 #[cfg(all(feature = "jit", jit_native))]
 #[inline]
 pub(super) fn try_lean(
+    ctx: &mut Ctx,
+    funcs: &[FnProto],
+    regs: &[NanBox],
+    recv: NanBox,
+    recv_h: Handle,
+    args: &[Reg],
+) -> Option<Result<NanBox, VmError>> {
+    let frame = ctx.realm.push_native_frame(
+        super::stack_trace::NativeName::Replace.code(),
+        recv,
+        false,
+    );
+    let r = try_lean_unframed(ctx, funcs, regs, recv, recv_h, args);
+    ctx.realm.pop_native_frame(frame);
+    r
+}
+
+/// [`try_lean`] once the built-in's frame is entered.
+fn try_lean_unframed(
     ctx: &mut Ctx,
     funcs: &[FnProto],
     regs: &[NanBox],

@@ -393,7 +393,27 @@ impl Interp {
         self.call_with_this(NanBox::handle(target.to_raw()), this_val, args)
     }
 
+    /// [`call_with_this`](Self::call_with_this)'s call of `callee`, once in
+    /// its realm: a built-in called while VM code runs is an activation of
+    /// its own in stack traces (`at Array.map (<anonymous>)`).
+    #[inline]
     fn call_with_this_inner(
+        &mut self,
+        callee: NanBox,
+        this_val: NanBox,
+        args: &[NanBox],
+    ) -> Result<NanBox, ExecError> {
+        if self.realm.vm_frames.is_empty() || !self.builtin_has_frame(callee) {
+            return self.call_with_this_dispatch(callee, this_val, args);
+        }
+        let mark = self.realm.push_native_frame(callee, this_val, false);
+        let r = self.call_with_this_dispatch(callee, this_val, args);
+        self.realm.pop_native_frame(mark);
+        r
+    }
+
+    /// The body of [`call_with_this_inner`](Self::call_with_this_inner).
+    fn call_with_this_dispatch(
         &mut self,
         callee: NanBox,
         this_val: NanBox,
@@ -2076,6 +2096,23 @@ impl Interp {
     /// argument coercions of `Date` / `Error` / `RegExp` (each holding
     /// nothing those calls' roots do not cover).
     fn construct_serial(&mut self, callee: NanBox, args: &[NanBox]) -> Result<NanBox, ExecError> {
+        // A built-in constructor called while VM code runs: an activation in
+        // stack traces (`at new Promise (<anonymous>)`).
+        if !self.realm.vm_frames.is_empty() && self.builtin_has_frame(callee) {
+            let mark = self.realm.push_native_frame(callee, NanBox::undefined(), true);
+            let r = self.construct_serial_framed(callee, args);
+            self.realm.pop_native_frame(mark);
+            return r;
+        }
+        self.construct_serial_framed(callee, args)
+    }
+
+    /// [`construct_serial`](Self::construct_serial) once its frame is entered.
+    fn construct_serial_framed(
+        &mut self,
+        callee: NanBox,
+        args: &[NanBox],
+    ) -> Result<NanBox, ExecError> {
         if self.realm.host_roots.activation(self.call_serial) != 0 && self.audited_ctor(callee) {
             let mut sc = self.audited_scope(&[callee]);
             sc.realm.host_roots.vals.extend_from_slice(args);

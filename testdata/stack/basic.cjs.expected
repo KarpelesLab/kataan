@@ -47,6 +47,7 @@ ReferenceError: undefinedVar is not defined
 --- callback
 TypeError: in callback
     at cb (<dir>/basic.cjs:48:37)
+    at Array.map (<anonymous>)
     at Object.<anonymous> (<dir>/basic.cjs:48:11)
 --- arrow IIFE
 Error: arrow
@@ -54,6 +55,7 @@ Error: arrow
     at Object.<anonymous> (<dir>/basic.cjs:49:44)
 --- JSON.parse SyntaxError
 SyntaxError: bad JSON
+    at JSON.parse (<anonymous>)
     at Object.<anonymous> (<dir>/basic.cjs:50:12)
 --- stackTraceLimit 10 (default)
 Error: deep

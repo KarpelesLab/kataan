@@ -4550,7 +4550,17 @@ fn vm_agen_enqueue_at(
         // (The promise stays rooted once its request leaves the queue.)
         let mark = ctx.frame_shadow.len();
         ctx.frame_shadow.push(p);
+        // The resuming built-in, in a stack trace (`at ag.next`).
+        let name = match kind {
+            0 => stack_trace::NativeName::GenNext,
+            1 => stack_trace::NativeName::GenThrow,
+            _ => stack_trace::NativeName::GenReturn,
+        };
+        let native = ctx
+            .realm
+            .push_native_frame(name.code(), NanBox::handle(st.state.to_raw()), false);
         let r = agen_drain(ctx, funcs, generator, st.state);
+        ctx.realm.pop_native_frame(native);
         ctx.frame_shadow.truncate(mark);
         r?;
     }
@@ -7776,6 +7786,35 @@ fn vm_add_prims(ctx: &mut Ctx, a: NanBox, b: NanBox) -> Result<NanBox, VmError> 
 /// exactly as the VM loop did inline; everything else defers to the pure
 /// [`call_native`]. A user side effect runs exactly once per evaluation.
 fn vm_call_native(
+    ctx: &mut Ctx,
+    funcs: &[FnProto],
+    native: u16,
+    args: &[NanBox],
+    regs: Option<&[NanBox]>,
+) -> Result<NanBox, VmError> {
+    // The built-ins that may run code or throw are activations of their own
+    // in stack traces (`at JSON.parse (<anonymous>)`).
+    let name = match native {
+        NB_JSON_STRINGIFY => stack_trace::NativeName::JsonStringify,
+        NB_JSON_PARSE => stack_trace::NativeName::JsonParse,
+        NB_ARRAY_FROM => stack_trace::NativeName::ArrayFrom,
+        NB_OBJECT_KEYS => stack_trace::NativeName::ObjectKeys,
+        NB_OBJECT_VALUES => stack_trace::NativeName::ObjectValues,
+        NB_OBJECT_ENTRIES => stack_trace::NativeName::ObjectEntries,
+        NB_STRING => stack_trace::NativeName::String,
+        NB_NUMBER => stack_trace::NativeName::Number,
+        _ => return vm_call_native_unframed(ctx, funcs, native, args, regs),
+    };
+    let frame = ctx
+        .realm
+        .push_native_frame(name.code(), NanBox::undefined(), false);
+    let r = vm_call_native_unframed(ctx, funcs, native, args, regs);
+    ctx.realm.pop_native_frame(frame);
+    r
+}
+
+/// [`vm_call_native`] once the built-in's frame is entered.
+fn vm_call_native_unframed(
     ctx: &mut Ctx,
     funcs: &[FnProto],
     native: u16,
@@ -16918,9 +16957,26 @@ fn expr_pos(e: &Expr) -> Option<u32> {
             _ => after_object,
         }
     }
+    // A reserved word as a method name (`it.return()`): V8 places the call
+    // at its `(`.
+    fn reserved(n: &str) -> bool {
+        matches!(
+            n,
+            "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger"
+                | "default" | "delete" | "do" | "else" | "enum" | "export" | "extends"
+                | "false" | "finally" | "for" | "function" | "if" | "import" | "in"
+                | "instanceof" | "new" | "null" | "return" | "super" | "switch" | "this"
+                | "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with"
+        )
+    }
     match e {
         Expr::Call { callee, .. } => Some(match &**callee {
             Expr::Ident(id) => id.span.start,
+            Expr::Member {
+                property: PropertyKey::Ident(n),
+                span,
+                ..
+            } if reserved(n) => span.end | srcpos::SEEK_PAREN,
             Expr::Member {
                 object,
                 property: property @ (PropertyKey::Ident(_) | PropertyKey::Private(_)),

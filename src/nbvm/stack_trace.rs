@@ -172,10 +172,16 @@ pub enum NativeName {
     Replace,
     /// `String.prototype.replaceAll`.
     ReplaceAll,
+    /// A generator's `next` (the record's receiver is its frame cell).
+    GenNext,
+    /// A generator's `throw`.
+    GenThrow,
+    /// A generator's `return`.
+    GenReturn,
 }
 
 impl NativeName {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 27] = [
         Self::JsonParse,
         Self::JsonStringify,
         Self::ArrayFrom,
@@ -200,6 +206,9 @@ impl NativeName {
         Self::ToSorted,
         Self::Replace,
         Self::ReplaceAll,
+        Self::GenNext,
+        Self::GenThrow,
+        Self::GenReturn,
     ];
 
     /// The record `callee` naming it.
@@ -261,6 +270,9 @@ impl NativeName {
             Self::ToSorted => (None, "toSorted"),
             Self::Replace => (None, "replace"),
             Self::ReplaceAll => (None, "replaceAll"),
+            Self::GenNext => (None, "next"),
+            Self::GenThrow => (None, "throw"),
+            Self::GenReturn => (None, "return"),
         }
     }
 }
@@ -619,11 +631,16 @@ fn native_type_name(realm: &Realm, this: NanBox, tag_key: Option<&str>) -> Strin
     if realm.is_callable_cell(h) || realm.is_vm_function(h) {
         return String::from("Function");
     }
+    // (A generator, or its frame cell.)
     if let Some(f) = realm
-        .get_property(h, super::VM_GEN)
-        .or_else(|| realm.get_property(h, super::VM_AGEN))
-        .and_then(|v| v.as_handle())
-        .and_then(|c| realm.vm_frame(Handle::from_raw(c)))
+        .vm_frame(h)
+        .or_else(|| {
+            realm
+                .get_property(h, super::VM_GEN)
+                .or_else(|| realm.get_property(h, super::VM_AGEN))
+                .and_then(|v| v.as_handle())
+                .and_then(|c| realm.vm_frame(Handle::from_raw(c)))
+        })
         && let Some(name) = realm
             .vm_fn_name(f.func)
             .and_then(|n| realm.string_value(n))
@@ -669,10 +686,16 @@ fn native_frame(
             .map(|v| realm.to_display_string(v))?;
         (None, name)
     };
-    if name.is_empty() {
+    let this = info.this;
+    // (V8 shows no frame for `Function.prototype.call` / `apply`.)
+    let callable = |v: NanBox| {
+        v.as_handle()
+            .map(Handle::from_raw)
+            .is_some_and(|h| realm.is_callable_cell(h) || realm.is_vm_function(h))
+    };
+    if name.is_empty() || (matches!(name.as_str(), "call" | "apply") && callable(this)) {
         return None;
     }
-    let this = info.this;
     info.is_native = true;
     info.function_name = Some(name);
     // (The global object, `undefined` or `null`: a plain call.)

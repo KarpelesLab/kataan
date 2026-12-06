@@ -1,8 +1,8 @@
 //! Stack traces (`Error.prototype.stack`, `Error.captureStackTrace`,
 //! `Error.stackTraceLimit`, `Error.prepareStackTrace`) driven through
 //! `kataan run` over the fixtures in `testdata/stack/`. Each fixture prints
-//! the frames of its own files (the runtime's are left out, the directory
-//! stripped) and is compared with `<fixture>.expected`, recorded from Node 22:
+//! the frames of its own files and of the built-ins between them (Node's
+//! runtime's are left out, the directory stripped) and is compared with `<fixture>.expected`, recorded from Node 22:
 //! user frames name the same functions at the same lines and columns. Every
 //! fixture runs interpreted (`KATAAN_JIT=0`), with the default tiering, and
 //! with every function compiled on its first call (`KATAAN_JIT=eager`), which
@@ -71,6 +71,13 @@ fn typescript_keeps_positions() {
 #[test]
 fn resumed_frames_match_node() {
     check("async.cjs");
+}
+
+/// Built-ins between user frames (`at Array.map (<anonymous>)`,
+/// `at new Promise (<anonymous>)`, `at g.next (<anonymous>)`).
+#[test]
+fn builtin_frames_match_node() {
+    check("builtins.cjs");
 }
 
 /// Errors made in hot code: compiled bodies, callees they inlined or

@@ -1,0 +1,238 @@
+--- map
+TypeError
+    at cb (<dir>/builtins.cjs:24:52)
+    at Array.map (<anonymous>)
+    at <dir>/builtins.cjs:24:26
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:24:1)
+--- forEach arrow
+Error
+    at <dir>/builtins.cjs:25:58
+    at Array.forEach (<anonymous>)
+    at <dir>/builtins.cjs:25:36
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:25:1)
+--- nested map
+Error
+    at inner (<dir>/builtins.cjs:26:96)
+    at Array.map (<anonymous>)
+    at outer (<dir>/builtins.cjs:26:67)
+    at Array.map (<anonymous>)
+    at <dir>/builtins.cjs:26:33
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:26:1)
+--- filter some every find
+Error
+    at <dir>/builtins.cjs:27:115
+    at Array.find (<anonymous>)
+    at <dir>/builtins.cjs:27:96
+    at Array.every (<anonymous>)
+    at <dir>/builtins.cjs:27:79
+    at Array.some (<anonymous>)
+    at <dir>/builtins.cjs:27:63
+    at Array.filter (<anonymous>)
+    at <dir>/builtins.cjs:27:45
+    at attempt (<dir>/builtins.cjs:21:9)
+--- reduce
+Error
+    at rd (<dir>/builtins.cjs:28:58)
+    at Array.reduce (<anonymous>)
+    at <dir>/builtins.cjs:28:29
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:28:1)
+--- sort
+Error
+    at <dir>/builtins.cjs:29:52
+    at Array.sort (<anonymous>)
+    at <dir>/builtins.cjs:29:33
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:29:1)
+--- flatMap
+Error
+    at fm (<dir>/builtins.cjs:30:60)
+    at Array.flatMap (<anonymous>)
+    at <dir>/builtins.cjs:30:30
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:30:1)
+--- Promise executor
+Error
+    at ex (<dir>/builtins.cjs:31:74)
+    at new Promise (<anonymous>)
+    at <dir>/builtins.cjs:31:42
+    at Object.<anonymous> (<dir>/builtins.cjs:31:107)
+--- Promise executor throws
+Error
+    at <dir>/builtins.cjs:32:75
+    at new Promise (<anonymous>)
+    at <dir>/builtins.cjs:32:51
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:32:1)
+--- JSON.parse
+SyntaxError
+    at JSON.parse (<anonymous>)
+    at <dir>/builtins.cjs:33:34
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:33:1)
+--- JSON.parse reviver
+Error
+    at Object.rv (<dir>/builtins.cjs:34:81)
+    at JSON.parse (<anonymous>)
+    at <dir>/builtins.cjs:34:42
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:34:1)
+--- JSON.stringify toJSON
+Error
+    at Object.toJSON (<dir>/builtins.cjs:35:74)
+    at JSON.stringify (<anonymous>)
+    at <dir>/builtins.cjs:35:45
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:35:1)
+--- String.replace
+Error
+    at <dir>/builtins.cjs:36:66
+    at String.replace (<anonymous>)
+    at <dir>/builtins.cjs:36:39
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:36:1)
+--- Array.from
+Error
+    at af (<dir>/builtins.cjs:37:67)
+    at Function.from (<anonymous>)
+    at <dir>/builtins.cjs:37:35
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:37:1)
+--- Map.forEach
+Error
+    at mf (<dir>/builtins.cjs:38:78)
+    at Map.forEach (<anonymous>)
+    at <dir>/builtins.cjs:38:48
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:38:1)
+--- Set.forEach
+Error
+    at sf (<dir>/builtins.cjs:39:73)
+    at Set.forEach (<anonymous>)
+    at <dir>/builtins.cjs:39:43
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:39:1)
+--- String()
+Error
+    at Object.toString (<dir>/builtins.cjs:40:55)
+    at String (<anonymous>)
+    at <dir>/builtins.cjs:40:27
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:40:1)
+--- Object.keys of a proxy
+Error
+    at Object.ownKeys (<dir>/builtins.cjs:41:87)
+    at Function.keys (<anonymous>)
+    at <dir>/builtins.cjs:41:48
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:41:1)
+--- toFixed
+RangeError
+    at Number.toFixed (<anonymous>)
+    at <dir>/builtins.cjs:42:30
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:42:1)
+--- toFixed in map
+RangeError
+    at Number.toFixed (<anonymous>)
+    at Array.map (<anonymous>)
+    at <dir>/builtins.cjs:43:37
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:43:1)
+--- Object.defineProperty
+TypeError
+    at Function.defineProperty (<anonymous>)
+    at <dir>/builtins.cjs:44:47
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:44:1)
+--- BigInt
+RangeError
+    at BigInt (<anonymous>)
+    at <dir>/builtins.cjs:45:25
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:45:1)
+--- then on a number
+TypeError
+    at Number.then (<anonymous>)
+    at <dir>/builtins.cjs:46:58
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:46:1)
+--- map called on null
+TypeError
+    at map (<anonymous>)
+    at <dir>/builtins.cjs:47:57
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:47:1)
+--- call
+Error
+    at fc (<dir>/builtins.cjs:48:46)
+    at <dir>/builtins.cjs:48:66
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:48:1)
+--- apply
+Error
+    at fa (<dir>/builtins.cjs:49:47)
+    at <dir>/builtins.cjs:49:67
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:49:1)
+--- Reflect.apply
+Error
+    at ra (<dir>/builtins.cjs:50:68)
+    at <dir>/builtins.cjs:50:40
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:50:1)
+--- new Array
+RangeError
+    at <dir>/builtins.cjs:51:28
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:51:1)
+--- generator next
+Error
+    at g (<dir>/builtins.cjs:52:32)
+    at g.next (<anonymous>)
+    at <dir>/builtins.cjs:53:65
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:53:1)
+--- Array.from a generator
+Error
+    at g (<dir>/builtins.cjs:52:32)
+    at g.next (<anonymous>)
+    at Function.from (<anonymous>)
+    at <dir>/builtins.cjs:54:47
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:54:1)
+--- new Set of a generator
+Error
+    at g (<dir>/builtins.cjs:52:32)
+    at g.next (<anonymous>)
+    at new Set (<anonymous>)
+    at <dir>/builtins.cjs:55:41
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:55:1)
+--- generator return
+Error
+    at h (<dir>/builtins.cjs:56:50)
+    at h.return (<anonymous>)
+    at <dir>/builtins.cjs:57:73
+    at attempt (<dir>/builtins.cjs:21:9)
+    at Object.<anonymous> (<dir>/builtins.cjs:57:1)
+--- hot map
+RangeError
+    at hm (<dir>/builtins.cjs:60:76)
+    at Array.map (<anonymous>)
+    at hotMap (<dir>/builtins.cjs:60:33)
+    at Object.<anonymous> (<dir>/builtins.cjs:62:40)
+--- hot JSON.parse
+SyntaxError
+    at JSON.parse (<anonymous>)
+    at hotParse (<dir>/builtins.cjs:64:36)
+    at Object.<anonymous> (<dir>/builtins.cjs:65:40)
+--- hot generator
+Error
+    at hg (<dir>/builtins.cjs:67:50)
+    at hg.next (<anonymous>)
+    at hotGen (<dir>/builtins.cjs:68:61)
+    at Object.<anonymous> (<dir>/builtins.cjs:69:40)

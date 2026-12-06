@@ -58,6 +58,23 @@ pub(super) fn new_set_from_gen(
     ctor: NanBox,
     args: &[NanBox],
 ) -> Option<Result<NanBox, VmError>> {
+    // (The constructor's activation, for stack traces: `at new Set`.)
+    let frame = ctx
+        .realm
+        .push_native_frame(ctor, NanBox::undefined(), true);
+    let r = new_set_from_gen_unframed(ctx, funcs, regs, ctor, args);
+    ctx.realm.pop_native_frame(frame);
+    r
+}
+
+/// [`new_set_from_gen`] once the constructor's frame is entered.
+fn new_set_from_gen_unframed(
+    ctx: &mut Ctx,
+    funcs: &[FnProto],
+    regs: &[NanBox],
+    ctor: NanBox,
+    args: &[NanBox],
+) -> Option<Result<NanBox, VmError>> {
     let [items] = *args else {
         return None;
     };

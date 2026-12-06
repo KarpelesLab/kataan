@@ -33,6 +33,27 @@ pub(super) fn for_each(
     set: bool,
     args: &[NanBox],
 ) -> Option<Result<NanBox, VmError>> {
+    // (The built-in's activation, for stack traces: `at Map.forEach`.)
+    let frame = ctx.realm.push_native_frame(
+        super::stack_trace::NativeName::ForEach.code(),
+        recv,
+        false,
+    );
+    let r = for_each_unframed(ctx, funcs, regs, recv, h, set, args);
+    ctx.realm.pop_native_frame(frame);
+    r
+}
+
+/// [`for_each`] once the built-in's frame is entered.
+fn for_each_unframed(
+    ctx: &mut Ctx,
+    funcs: &[FnProto],
+    regs: &[NanBox],
+    recv: NanBox,
+    h: Handle,
+    set: bool,
+    args: &[NanBox],
+) -> Option<Result<NanBox, VmError>> {
     let cb = args.first().copied()?;
     if ctx.realm.multi_realm
         || ctx.realm.collection_is_set(h) != Some(set)

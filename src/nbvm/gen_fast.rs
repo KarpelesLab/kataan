@@ -258,16 +258,42 @@ fn resume_state(
     v: NanBox,
 ) -> Result<GenOut, VmError> {
     let at = FrameAt::read(ctx, fh).ok_or(VmError::NotAnObject)?;
-    // The generator's frame in a stack trace.
+    let traced = enter_traced(ctx, fh, at.id, mode);
+    let r = resume_state_at(ctx, funcs, fh, at, mode, v);
+    leave_traced(ctx, traced);
+    r
+}
+
+/// What [`enter_traced`] entered.
+type Traced = (Option<(usize, u64)>, (usize, u64));
+
+/// Enters the stack-trace records of a resumption by `mode` (0 `next`, 1
+/// `throw`, 2 `return`) of the generator whose frame cell is `fh`: the
+/// resuming built-in (`at g.next (<anonymous>)`, named by the cell's
+/// function) and the activation of the generator's function `id`.
+#[inline(always)]
+fn enter_traced(ctx: &mut Ctx, fh: Handle, id: usize, mode: u8) -> Traced {
+    let name = match mode {
+        0 => super::stack_trace::NativeName::GenNext,
+        1 => super::stack_trace::NativeName::GenThrow,
+        _ => super::stack_trace::NativeName::GenReturn,
+    };
+    let native = ctx
+        .realm
+        .push_native_frame(name.code(), NanBox::handle(fh.to_raw()), false);
     let frame = ctx.realm.push_frame(
-        u32::try_from(at.id).unwrap_or(u32::MAX),
+        u32::try_from(id).unwrap_or(u32::MAX),
         0,
         NanBox::undefined(),
         NanBox::undefined(),
     );
-    let r = resume_state_at(ctx, funcs, fh, at, mode, v);
-    ctx.realm.pop_frame(frame);
-    r
+    (native, frame)
+}
+
+/// Leaves what [`enter_traced`] entered.
+#[inline(always)]
+fn leave_traced(ctx: &mut Ctx, (native, frame): Traced) {
+    ctx.realm.pop_frame(native.unwrap_or(frame));
 }
 
 /// What a resumption reads of a generator's frame cell before it runs.
@@ -801,8 +827,10 @@ fn lean_next(ctx: &mut Ctx, funcs: &[FnProto], fh: Handle, v: NanBox) -> Lean {
     // SAFETY: as `run_in_cell`.
     #[allow(unsafe_code)]
     let regs = unsafe { core::slice::from_raw_parts_mut(ptr, rlen) };
+    let traced = enter_traced(ctx, fh, id, 0);
     let run =
         super::jit_tier::run_generator_body_in_place(ctx, funcs, &jit, regs, pc, &mut handlers);
+    leave_traced(ctx, traced);
     ctx.realm.vm_gen_running.pop();
     ctx.call_depth -= 1;
     ctx.realm.vm_total_depth -= 1;
@@ -1229,7 +1257,9 @@ pub(super) fn jit_for_of_step(
     let mark = publish(ctx, regs, regs[iter as usize], NanBox::undefined());
     ctx.call_depth += 1;
     ctx.realm.vm_total_depth += 1;
+    let traced = enter_traced(ctx, fh, id, 0);
     let r = hot_next(ctx, funcs, fh, id, state, pc, dst, NanBox::undefined());
+    leave_traced(ctx, traced);
     ctx.call_depth -= 1;
     ctx.realm.vm_total_depth -= 1;
     unpublish(ctx, mark);
@@ -1712,7 +1742,10 @@ fn site_resume(
     }
     Some(
         nested(ctx, regs, recv, v, |ctx| {
-            resume_state_at(ctx, funcs, fh, at, mode, v)
+            let traced = enter_traced(ctx, fh, at.id, mode);
+            let r = resume_state_at(ctx, funcs, fh, at, mode, v);
+            leave_traced(ctx, traced);
+            r
         })
         .map(|o| result_object(ctx, o)),
     )
@@ -1783,7 +1816,9 @@ fn site_next_hot(
     };
     ctx.call_depth += 1;
     ctx.realm.vm_total_depth += 1;
+    let traced = enter_traced(ctx, fh, id, 0);
     let out = run_in_cell(ctx, funcs, proto, &jit, fh, pc, land, v);
+    leave_traced(ctx, traced);
     ctx.call_depth -= 1;
     ctx.realm.vm_total_depth -= 1;
     if mark == usize::MAX {

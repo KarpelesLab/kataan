@@ -82,6 +82,31 @@ const CSF_TOPLEVEL: u32 = 8;
 const CSF_PROMISE_ALL: u32 = 16;
 
 impl Interp {
+    /// Whether a call of `callee` is a built-in's activation that stack
+    /// traces show (V8 shows its built-ins' frames, but not the `Error`
+    /// constructors', `Error.captureStackTrace`'s, `Reflect.apply`'s or
+    /// `Reflect.construct`'s, nor `new Array`'s; `Function.prototype.call`
+    /// and `apply` are left out when rendered). Anonymous built-ins (a
+    /// promise's resolve functions) are recorded but never shown.
+    #[inline]
+    pub(crate) fn builtin_has_frame(&self, callee: NanBox) -> bool {
+        let Some(h) = callee.as_handle().map(Handle::from_raw) else {
+            return false;
+        };
+        match self.realm.native_at(h) {
+            Some(id) => !matches!(
+                id,
+                N_ERROR_CAPTURE_STACK_TRACE
+                    | super::N_REFLECT_APPLY
+                    | super::N_REFLECT_CONSTRUCT
+                    | super::N_BASE_ARRAY
+                    | super::N_SUPPRESSED_ERROR
+                    | super::N_ERROR_BASE..=super::N_EVAL_ERROR
+            ),
+            None => self.realm.bound_native_at(h).is_some(),
+        }
+    }
+
     /// The running realm's `%Error%` constructor.
     fn error_ctor_handle(&self) -> Option<Handle> {
         self.intrinsic_global("Error")
@@ -378,7 +403,8 @@ impl Interp {
             line,
             col,
             NanBox::number(f64::from(flags)),
-            f.this,
+            // (A built-in's receiver may be an engine-internal cell.)
+            if f.is_native { NanBox::undefined() } else { f.this },
             s(self, Some(&text)),
             f.promise_index
                 .map_or(NanBox::null(), |i| NanBox::number(f64::from(i))),

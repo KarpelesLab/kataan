@@ -6,7 +6,7 @@ const dir = __dirname;
 function clean(stack) {
   return stack
     .split('\n')
-    .filter((l) => !/^\s+at /.test(l) || (l.includes(dir) && !l.includes('node:')))
+    .filter((l) => !/^\s+at /.test(l) || ((l.includes(dir) || l.includes('(<anonymous>)')) && !l.includes('node:')))
     .map((l) => l.split(dir).join('<dir>').replace(/\\/g, '/'))
     .join('\n');
 }

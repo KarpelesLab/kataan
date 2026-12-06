@@ -1,5 +1,60 @@
 Error: in generator
     at gen (<dir>/async.cjs:17:34)
+    at gen.next (<anonymous>)
     at Object.<anonymous> (<dir>/async.cjs:20:22)
+--- resumed
 Error: after await
     at af (<dir>/async.cjs:15:41)
+    at async ag (<dir>/async.cjs:16:23)
+    at async <dir>/async.cjs:49:11
+--- chain
+Error: chain
+    at a (<dir>/async.cjs:22:40)
+    at async b (<dir>/async.cjs:23:22)
+    at async c (<dir>/async.cjs:24:32)
+    at async <dir>/async.cjs:49:11
+--- sync part
+Error: sync part
+    at d (<dir>/async.cjs:25:28)
+    at e (<dir>/async.cjs:26:28)
+    at <dir>/async.cjs:49:17
+--- timer
+Error: timer
+    at f (<dir>/async.cjs:27:72)
+    at async g (<dir>/async.cjs:28:35)
+    at async <dir>/async.cjs:49:11
+--- Promise.all
+Error: timer
+    at f (<dir>/async.cjs:27:72)
+    at async Promise.all (index 1)
+    at async <dir>/async.cjs:49:11
+--- Promise.allSettled
+Error: timer
+    at f (<dir>/async.cjs:27:72)
+    at async Promise.allSettled (index 0)
+    at async settled (<dir>/async.cjs:30:40)
+    at async <dir>/async.cjs:49:11
+--- Promise.any
+AggregateError: All promises were rejected
+--- methods
+Error: method
+    at K.m (<dir>/async.cjs:33:33)
+    at async K.n (<dir>/async.cjs:34:15)
+    at async s (<dir>/async.cjs:35:22)
+    at async <dir>/async.cjs:49:11
+--- made after await
+Error: made
+    at made (<dir>/async.cjs:37:44)
+    at async shows (<dir>/async.cjs:38:39)
+    at async <dir>/async.cjs:52:15
+--- sync call
+Error: sync helper
+    at helper (<dir>/async.cjs:40:28)
+    at sync (<dir>/async.cjs:39:32)
+    at <dir>/async.cjs:54:28
+--- resumed then sync
+Error: sync helper
+    at helper (<dir>/async.cjs:40:28)
+    at resumedSync (<dir>/async.cjs:41:51)
+    at async outer (<dir>/async.cjs:42:36)
+    at async <dir>/async.cjs:56:22

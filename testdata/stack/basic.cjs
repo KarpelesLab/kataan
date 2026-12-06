@@ -1,15 +1,15 @@
 // Stack traces of user code, compared line for line with Node 22's
-// (`basic.cjs.expected`, recorded with `node basic.cjs`). Frames of the
-// runtime itself (Node's `node:internal/...`, built-ins' `(<anonymous>)`)
-// are left out: only this file's frames are printed, with the directory
-// stripped.
+// (`basic.cjs.expected`, recorded with `node basic.cjs`): this file's
+// frames, with the directory stripped, and the built-ins' between them
+// (`at Array.map (<anonymous>)`). Frames of Node's own runtime
+// (`node:internal/...`) are left out.
 'use strict';
 const dir = __dirname;
 function clean(stack) {
   if (typeof stack !== 'string') return String(stack);
   return stack
     .split('\n')
-    .filter((l) => !/^\s+at /.test(l) || (l.includes(dir) && !l.includes('node:')))
+    .filter((l) => !/^\s+at /.test(l) || ((l.includes(dir) || l.includes('(<anonymous>)')) && !l.includes('node:')))
     .map((l) => l.split(dir).join('<dir>').replace(/\\/g, '/'))
     .join('\n');
 }

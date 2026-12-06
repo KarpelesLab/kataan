@@ -41,6 +41,7 @@ use super::{
     Ctx, FnProto, HostError, Realm, VmError, call_closure, host_get, host_get_str, vm_error,
     with_host,
 };
+use super::stack_trace::NativeName;
 use crate::heap::Handle;
 use crate::nanbox::NanBox;
 use crate::nbexec::{N_ARRAY_PROTO_FN, N_BASE_ARRAY, N_TYPED_ARRAY_SPECIES};
@@ -283,6 +284,43 @@ pub(super) fn run(
     op: Hof,
     args: &[NanBox],
 ) -> Option<Result<NanBox, VmError>> {
+    // (The built-in's activation, for stack traces: `at Array.map`.)
+    let frame = ctx
+        .realm
+        .push_native_frame(hof_name(op).code(), recv, false);
+    let r = run_unframed(ctx, funcs, regs, recv, op, args);
+    ctx.realm.pop_native_frame(frame);
+    r
+}
+
+/// The stack-trace name of `op`.
+fn hof_name(op: Hof) -> NativeName {
+    match op {
+        Hof::ForEach => NativeName::ForEach,
+        Hof::Map => NativeName::Map,
+        Hof::Filter => NativeName::Filter,
+        Hof::Some => NativeName::Some,
+        Hof::Every => NativeName::Every,
+        Hof::Find => NativeName::Find,
+        Hof::FindIndex => NativeName::FindIndex,
+        Hof::FindLast => NativeName::FindLast,
+        Hof::FindLastIndex => NativeName::FindLastIndex,
+        Hof::Reduce => NativeName::Reduce,
+        Hof::ReduceRight => NativeName::ReduceRight,
+        Hof::Sort => NativeName::Sort,
+        Hof::FlatMap => NativeName::FlatMap,
+    }
+}
+
+/// [`run`] once the built-in's frame is entered.
+fn run_unframed(
+    ctx: &mut Ctx,
+    funcs: &[FnProto],
+    regs: &[NanBox],
+    recv: NanBox,
+    op: Hof,
+    args: &[NanBox],
+) -> Option<Result<NanBox, VmError>> {
     let h = Handle::from_raw(recv.as_handle()?);
     let len = ctx.realm.array_elements(h)?.len();
     let cb = args.first().copied()?;
@@ -364,6 +402,27 @@ pub(super) fn run(
 /// else (the host's built-in).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn from_string(
+    ctx: &mut Ctx,
+    funcs: &[FnProto],
+    regs: &[NanBox],
+    ctor: Handle,
+    items: NanBox,
+    map_fn: NanBox,
+    this_arg: NanBox,
+) -> Option<Result<NanBox, VmError>> {
+    let frame = ctx.realm.push_native_frame(
+        NativeName::ArrayFrom.code(),
+        NanBox::handle(ctor.to_raw()),
+        false,
+    );
+    let r = from_string_unframed(ctx, funcs, regs, ctor, items, map_fn, this_arg);
+    ctx.realm.pop_native_frame(frame);
+    r
+}
+
+/// [`from_string`] once the built-in's frame is entered.
+#[allow(clippy::too_many_arguments)]
+fn from_string_unframed(
     ctx: &mut Ctx,
     funcs: &[FnProto],
     regs: &[NanBox],

@@ -2383,6 +2383,11 @@ pub(crate) fn jit_helper_iter_next(
         regs[dst as usize] = step.unwrap_or(NanBox::undefined());
         return 0;
     }
+    // (A step that may run code: where this activation is, for a stack
+    // trace made under it.)
+    // SAFETY: the calling `JitProto`'s owned bytecode.
+    #[allow(unsafe_code)]
+    note_jit_site(ctx, funcs, unsafe { &*op });
     let r = match super::gen_fast::jit_for_of_step(ctx, funcs, regs, done, iter, next) {
         Some(r) => r,
         None => super::vm_iter_step(ctx, funcs, regs, done, iter, next),
