@@ -1294,7 +1294,7 @@ over `purecrypto`.
   (RFC 5649, not a WebCrypto algorithm), or private RSA JWKs without CRT
   parameters.
 
-### 4.5 Node-compat builtins — **core I/O modules landed** (fs, events, stream, assert, child_process)
+### 4.5 Node-compat builtins — **core I/O modules landed** (fs, events, stream, assert, child_process, worker_threads)
 
 A useful, documented subset, `node:`-prefixed: `fs` (sync + promises),
 `path`, `os`, `url`, `util` (`inspect`/`promisify`/`TextEncoder`), `events`
@@ -1363,13 +1363,45 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   events, `kill(signal)` (via the `kill` utility, `taskkill` on Windows),
   `ref`/`unref`, `timeout`, `signal`; `exec` / `execFile` on top of it
   (`encoding`, `maxBuffer`, `timeout` / `killSignal`, Node's error shape,
-  `util.promisify` → `{ stdout, stderr }`).
+  `util.promisify` → `{ stdout, stderr }`). **Backpressure**: a pipe's
+  reader thread waits for a credit after every chunk, granted while the
+  child's stream is under its high-water mark — a paused child stdout stops
+  the reads, the pipe fills and the child blocks; `resume()` restarts it (a
+  destroyed stream drains unpaced). **`fork`** runs `process.execPath run
+  <module> args…` (`kataan file.js args…` also works now, as `node` takes
+  it) with an IPC channel: a local socket (Unix-domain socket in the temp
+  dir on Unix, loopback TCP on Windows) whose address and a random token
+  travel in `KATAAN_IPC` — std cannot map an extra fd into a child without
+  `unsafe`. Newline-delimited JSON (Node's `'json'` serialization):
+  `child.send` / `process.send` (+ callbacks), `'message'` on both sides,
+  `disconnect()` from either side with `'disconnect'` events,
+  `connected`, `channel.ref/unref`, `ERR_IPC_CHANNEL_CLOSED` after the
+  channel closed; `silent`, `stdio`, `execPath`, `execArgv`, `cwd`, `env`.
+  The child's channel keeps it alive only while `process` has `'message'`
+  listeners, as in Node.
 - **`process`**: an `EventEmitter`; `stdout`/`stderr` streams (`write`
   without a newline, ordered with `console.log`; `isTTY` on a terminal),
   `stdin` (chunks as they arrive, read on the I/O pool), `exit()` (runs
   `exit` listeners, flushes output), `exitCode`, `beforeExit`,
   the `exit` event on a natural finish, `emitWarning`, `hrtime`
-  (+ `.bigint`), `uptime`, real `pid`. `console.log` / `util.inspect` print a
+  (+ `.bigint`), `uptime`, real `pid`, `execPath` (the running binary).
+  **Uncaught errors**: the engine now implements HostPromiseRejectionTracker
+  (`[[PromiseIsHandled]]`, opt-in via `Interp::track_promise_rejections`),
+  and the event loop hands every throw nothing caught — from the main module
+  (CommonJS or ESM), timers, immediates, I/O callbacks, nextTicks,
+  `queueMicrotask` — to `process`: `uncaughtExceptionMonitor`, then
+  `uncaughtException` listeners (the program carries on), else the error is
+  printed (`Name: message` with its own properties such as `code`, and
+  `file:line` + the source line when the error's stack names a frame) and
+  the process exits 1 after its `exit` listeners (7, without them, when an
+  `uncaughtException` listener throws). After each nextTick / microtask
+  checkpoint, rejections still unhandled emit `unhandledRejection` (a late
+  handler: `rejectionHandled`); `--unhandled-rejections=throw|strict|warn|
+  none|warn-with-error-code` (from `NODE_OPTIONS`) as Node defines the
+  modes, `throw` by default (a non-Error reason becomes Node's
+  `ERR_UNHANDLED_REJECTION` error). An ES module's top-level throw has
+  origin `unhandledRejection`, as in Node. Verified against Node-recorded
+  fixtures in `testdata/node/uncaught/`. `console.log` / `util.inspect` print a
   Buffer as `<Buffer 68 69>`.
 - **Streaming stdio** (`src/host/stdio.rs`): `kataan run` writes
   `console.log` / `process.stdout` as the program runs — through at once on
@@ -1382,20 +1414,49 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   `file:` URLs convert by Windows rules (`file:///C:/x`, UNC hosts), and
   `canonicalize`'s verbatim `\\?\` prefix is dropped
   (`src/host/winpath.rs`, unit-tested with Windows inputs on every host).
+- **`fs` trees**: recursive `readdir` and `fs.cp` (callback / promise forms)
+  run as single jobs on the I/O pool — `cp` with `recursive`, `force`,
+  `errorOnExist`, `dereference`, `preserveTimestamps`, `verbatimSymlinks`,
+  Node's up-front checks and both of Node 22's error wordings (native
+  `cpSync` messages; `SystemError`s from the async forms). A `filter` runs
+  on the loop thread over a pooled listing (async filters awaited), and the
+  rejected entries go to the copy job as a skip list. `fs.opendir` /
+  `fs.Dir` stream entries from an OS directory handle `bufferSize` at a
+  time.
+- **`worker_threads`** (`src/host/worker.rs`, `js/worker_threads.js`):
+  `Worker` runs a CommonJS or ES module file (path or `file:` URL) in a
+  fresh interpreter with the full host runtime on its own OS thread.
+  `workerData` and `postMessage` values cross as a structured clone:
+  primitives incl. `-0`/BigInt, objects, arrays, `Date`, `RegExp`, `Map`,
+  `Set`, `ArrayBuffer` / typed arrays (Buffer → Uint8Array), errors, shared
+  and cyclic references; `DataCloneError` for functions / symbols.
+  Supported: `isMainThread`, `threadId`, `parentPort` (`postMessage` /
+  `message` / `close` / `ref` / `unref`), `online` / `message` / `error` /
+  `exit` events, `ref` / `unref`. `terminate()` trips the worker's
+  interrupt, so even a busy loop stops. `process.exit()` ends only the
+  worker; an uncaught error goes to the worker's own `uncaughtException`
+  listeners first, else ends the worker (`error`, then `exit` 1).
 - **No sandbox**: the CLI has no permission model yet (§4.6), so `fs` and
   `child_process` reach the whole filesystem and may run programs — exactly
   like Node without `--permission`. An embedder that wants a sandbox installs
   `host::install_all` without `host::cjs` / `host::nodelib`.
-- **Gaps**: `fork` (no IPC channel) throws
-  `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`; a child's stdout is not paused
-  when its stream is (no backpressure towards the child); `fs.cp` and
-  recursive `readdir` in callback / promise form run on the loop thread;
-  `fs.watch` polls (50ms) rather than using OS notifications, and
-  `opendir` reads the whole directory at open; `access` is approximated
-  from the permission bits; Buffers cross the host boundary byte by byte
-  (large reads are slow); a plain script (no `require` / `import`) still
-  prints its output at exit; no `uncaughtException` / `unhandledRejection`
-  events; `net`/`http`/`zlib`/`worker_threads` are not started.
+- **Gaps**: the engine records no stack frames, so an uncaught error
+  prints without Node's `file:line` / source line / `at …` trace (only a
+  `SyntaxError` names its position); `fork`'s channel speaks only to a
+  kataan child (a `node` child looks for `NODE_CHANNEL_FD`), carries JSON
+  only (`serialization: 'advanced'` and handle passing are not supported),
+  and Node's `'close'`-after-parent-`disconnect()` quirk is not
+  reproduced; `fs.watch` polls (50ms) rather than using OS notifications;
+  `access` is approximated from the permission bits; Buffers cross the
+  host boundary byte by byte (large reads are slow); a plain script (no
+  `require` / `import`) still prints its output at exit; inside `fs.cp`,
+  FIFOs, sockets and devices fail as `ERR_FS_CP_UNKNOWN`, `mode` is
+  ignored; an unclosed `fs.Dir` is not closed on GC; `worker_threads` has
+  no `eval: true`, `MessageChannel` / `MessagePort` transfer,
+  `SharedArrayBuffer` sharing, transfer lists, `resourceLimits`, worker
+  `stdout` / `stderr` options or environment-data passing, and code may run
+  briefly after a worker's `process.exit()` until the next interrupt check;
+  `net`/`http`/`zlib` are not started.
 
 ### 4.6 CLI / runtime ergonomics (the Bun/Deno bar)
 

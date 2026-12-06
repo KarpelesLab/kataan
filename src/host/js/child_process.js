@@ -110,13 +110,6 @@ function execFileSync(file, args, opts) {
   return checkResult(ret, [file].concat(args).join(" "), opts);
 }
 
-function unsupported(name) {
-  return function () {
-    var e = new Error("child_process." + name + "() is not supported by this runtime: use " + name + "Sync()");
-    e.code = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
-    throw e;
-  };
-}
 // ------------------------------------------------------------------ spawn
 // A child runs alongside the program: its output arrives through the event
 // loop as it is produced (src/host/child.rs).
@@ -149,8 +142,62 @@ ChildProcess.prototype.kill = function kill(sig) {
 };
 ChildProcess.prototype.ref = function ref() { if (this._id !== null) h.refSource(this._id, true); };
 ChildProcess.prototype.unref = function unref() { if (this._id !== null) h.refSource(this._id, false); };
-ChildProcess.prototype.disconnect = function disconnect() {};
+ChildProcess.prototype.disconnect = function disconnect() {
+  if (!this.connected) {
+    this.emit("error", ipcError("ERR_IPC_DISCONNECTED", "IPC channel is already disconnected"));
+    return;
+  }
+  this.connected = false;
+  if (this._id !== null) h.ipcClose(this._id);
+  var self = this;
+  g.process.nextTick(function () { self._ipcGone(); });
+};
+ChildProcess.prototype.send = function send(message, handle, options, callback) {
+  if (typeof handle === "function") { callback = handle; handle = undefined; }
+  else if (typeof options === "function") { callback = options; options = undefined; }
+  if (!this._hadIpc) throw ipcError("ERR_IPC_CHANNEL_CLOSED", "Channel closed");
+  return ipcSend(this, this._id, message, callback);
+};
+// The channel is gone (our disconnect(), or the other side's): once.
+ChildProcess.prototype._ipcGone = function () {
+  if (!this._ipc) return;
+  this._ipc = false;
+  this.connected = false;
+  this.channel = undefined;
+  this.emit("disconnect");
+};
 if (Symbol.dispose) ChildProcess.prototype[Symbol.dispose] = function () { if (!this.killed) this.kill(); };
+
+function ipcError(code, msg) {
+  var e = new Error(msg);
+  e.code = code;
+  return e;
+}
+// Sends `message` over IPC channel `id` as one line of JSON ('json'
+// serialization); errors go to `callback` or the emitter's 'error'.
+function ipcSend(emitter, id, message, callback) {
+  if (message === undefined) {
+    var me = new TypeError('The "message" argument must be specified');
+    me.code = "ERR_MISSING_ARGS";
+    throw me;
+  }
+  var fail = function (e) {
+    if (typeof callback === "function") g.process.nextTick(callback, e);
+    else g.process.nextTick(function () { emitter.emit("error", e); });
+    return false;
+  };
+  if (!emitter.connected) return fail(ipcError("ERR_IPC_CHANNEL_CLOSED", "Channel closed"));
+  var text = JSON.stringify(message);
+  if (text === undefined) text = "null";
+  if (!h.ipcSend(id, text)) return fail(ipcError("ERR_IPC_CHANNEL_CLOSED", "Channel closed"));
+  if (typeof callback === "function") g.process.nextTick(callback, null);
+  return true;
+}
+function ipcMessage(emitter, text) {
+  var msg;
+  try { msg = JSON.parse(text); } catch (e) { return; }
+  emitter.emit("message", msg, undefined);
+}
 
 function invalidArg(name, expected, v) {
   var e = new TypeError('The "' + name + '" argument must be ' + expected + ". Received " + (v === null ? "null" : typeof v));
@@ -173,8 +220,23 @@ function spawn(file, args, opts) {
   cp.spawnfile = cmdFile;
   cp.spawnargs = [cmdFile].concat(cmdArgs);
   var outs = [null, null, null];
-  if (modes[1] === "pipe") outs[1] = cp.stdout = new stream.Readable({ read: function () {} });
-  if (modes[2] === "pipe") outs[2] = cp.stderr = new stream.Readable({ read: function () {} });
+  // Each pipe's reader waits for a credit after every chunk: granted at once
+  // while the stream takes more, else when it next asks to read — so a
+  // paused stream stops the reads and the child blocks on a full pipe.
+  var owed = [false, false, false];
+  var grant = function (fd) {
+    if (owed[fd] && cp._id !== null) {
+      owed[fd] = false;
+      h.childFlow(cp._id, fd, true);
+    }
+  };
+  var reader = function (fd) {
+    var r = new stream.Readable({ read: function () { grant(fd); } });
+    r.on("close", function () { if (cp._id !== null) h.childFlow(cp._id, fd, false); });
+    return r;
+  };
+  if (modes[1] === "pipe") outs[1] = cp.stdout = reader(1);
+  if (modes[2] === "pipe") outs[2] = cp.stderr = reader(2);
   if (modes[0] === "pipe") {
     cp.stdin = new stream.Writable({
       write: function (chunk, enc, cb) {
@@ -190,24 +252,37 @@ function spawn(file, args, opts) {
   }
   cp.stdio = [cp.stdin, cp.stdout, cp.stderr];
   var open = (outs[1] ? 1 : 0) + (outs[2] ? 1 : 0);
-  var exited = false;
+  var exited = false, closed = false;
   var maybeClose = function () {
-    if (!exited || open > 0) return;
+    if (!exited || open > 0 || cp._ipc || closed) return;
+    closed = true;
     // After the streams' own 'end' / 'close'.
     g.setImmediate(function () { cp.emit("close", cp.exitCode, cp.signalCode); });
   };
   var res = h.spawnAsync(cmdFile, cmdArgs, {
     cwd: opts.cwd === undefined || opts.cwd === null ? undefined : String(opts.cwd),
     env: envPairs(opts.env),
-    stdio: modes
+    stdio: modes,
+    ipc: !!opts._ipc
   }, function (kind, a, b) {
     if (kind === "data") {
       var s = outs[a];
-      if (s && !s.destroyed) s.push(b);
+      owed[a] = true;
+      if (s && !s.destroyed) {
+        if (s.push(b)) grant(a);
+      } else {
+        h.childFlow(cp._id, a, false);
+      }
     } else if (kind === "end") {
       var t = outs[a];
       if (t && !t.destroyed) t.push(null);
+      h.childFlow(cp._id, a, false);
       open--;
+      maybeClose();
+    } else if (kind === "message") {
+      ipcMessage(cp, a);
+    } else if (kind === "disconnect") {
+      cp._ipcGone();
       maybeClose();
     } else if (kind === "exit") {
       exited = true;
@@ -232,6 +307,12 @@ function spawn(file, args, opts) {
   }
   cp.pid = res.pid;
   cp._id = res.id;
+  if (opts._ipc) {
+    cp._ipc = true;
+    cp._hadIpc = true;
+    cp.connected = true;
+    cp.channel = { ref: function () {}, unref: function () {} };
+  }
   g.process.nextTick(function () { cp.emit("spawn"); });
   if (opts.timeout > 0) {
     cp._timer = g.setTimeout(function () { cp.kill(opts.killSignal || "SIGTERM"); }, opts.timeout);
@@ -310,6 +391,32 @@ function execFile(file, args, opts, cb) {
   child.on("close", function (code, signal) { done(null, code, signal); });
   return child;
 }
+// fork: a kataan child running `modulePath`, with an IPC channel
+// (src/host/child.rs: a local socket named in KATAAN_IPC).
+function fork(modulePath, args, opts) {
+  if (typeof modulePath !== "string" && !(modulePath instanceof URL)) throw invalidArg("modulePath", "of type string or an instance of URL", modulePath);
+  if (modulePath instanceof URL) modulePath = lib.url && lib.url.fileURLToPath ? lib.url.fileURLToPath(modulePath) : decodeURIComponent(modulePath.pathname);
+  if (!Array.isArray(args)) {
+    if (args !== undefined && args !== null && typeof args !== "object") throw invalidArg("args", "an instance of Array", args);
+    opts = args;
+    args = [];
+  }
+  opts = Object.assign({}, opts);
+  var stdio = opts.stdio;
+  if (stdio === undefined) stdio = opts.silent ? ["pipe", "pipe", "pipe"] : ["inherit", "inherit", "inherit"];
+  else if (typeof stdio === "string") stdio = [stdio, stdio, stdio];
+  else stdio = stdio.filter(function (m) { return m !== "ipc"; });
+  // Our own executable runs the module with `run`; another one (`node`)
+  // is given the module directly — it gets no channel it understands.
+  var execPath = opts.execPath || g.process.execPath;
+  var execArgv = opts.execArgv || g.process.execArgv || [];
+  var argv = execArgv.concat(opts.execPath ? [] : ["run"], [modulePath], args.map(String));
+  return spawn(execPath, argv, {
+    cwd: opts.cwd, env: opts.env, signal: opts.signal, timeout: opts.timeout,
+    killSignal: opts.killSignal, stdio: stdio, _ipc: true
+  });
+}
+
 function exec(command, opts, cb) {
   if (typeof opts === "function") { cb = opts; opts = {}; }
   opts = Object.assign({}, opts);
@@ -342,6 +449,57 @@ lib.child_process = {
   execFile: execFile,
   execSync: execSync,
   execFileSync: execFileSync,
-  fork: unsupported("fork")
+  fork: fork
 };
+
+// In a child `fork` started: `process.send`, `process.connected`,
+// `process.disconnect()`, and its 'message' / 'disconnect' events. The
+// channel keeps the program alive while `process` has 'message' listeners.
+(function () {
+  var proc = g.process;
+  if (!proc || typeof h.ipcOpen !== "function") return;
+  var id = h.ipcOpen(function (kind, text) {
+    if (kind === "message") ipcMessage(proc, text);
+    else if (kind === "disconnect") gone();
+  });
+  if (id === null || id === undefined) return;
+  if (proc.env) delete proc.env.KATAAN_IPC;
+  var open = true;
+  var refed = false;
+  var sync = function () {
+    var want = open && proc.listenerCount("message") > 0;
+    if (want !== refed) { refed = want; h.refSource(id, want); }
+  };
+  var gone = function () {
+    if (!open) return;
+    open = false;
+    proc.connected = false;
+    proc.channel = undefined;
+    sync();
+    proc.emit("disconnect");
+  };
+  var closing = false;
+  proc.connected = true;
+  proc.channel = {
+    ref: function () { if (open && !refed) { refed = true; h.refSource(id, true); } },
+    unref: function () { if (refed) { refed = false; h.refSource(id, false); } }
+  };
+  proc.send = function send(message, handle, options, callback) {
+    if (typeof handle === "function") { callback = handle; handle = undefined; }
+    else if (typeof options === "function") { callback = options; options = undefined; }
+    return ipcSend(proc, id, message, callback);
+  };
+  proc.disconnect = function disconnect() {
+    if (!open || closing) {
+      proc.emit("error", ipcError("ERR_IPC_DISCONNECTED", "IPC channel is already disconnected"));
+      return;
+    }
+    closing = true;
+    proc.connected = false;
+    h.ipcClose(id);
+    g.process.nextTick(gone);
+  };
+  proc.on("newListener", function (ev) { if (ev === "message") g.process.nextTick(sync); });
+  proc.on("removeListener", function (ev) { if (ev === "message") sync(); });
+})();
 })

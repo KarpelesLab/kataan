@@ -1,0 +1,14 @@
+connected at start undefined undefined
+child connected true
+message {"ready":true}
+message {"got":{"n":1,"text":"héllo","list":[1,2,{"deep":true}],"nil":null},"n":1}
+message {"got":{"n":2},"n":2}
+message {"got":{"n":3},"n":3}
+disconnect | exit 0 null connected false
+message {"bye":"now"}
+disconnect | exit 4 null
+child after disconnect false
+message {"args":["info","a b","c"],"connected":true,"send":"function","channel":"object","env":false}
+disconnect | exit 0 null
+late send returned false
+late send ERR_IPC_CHANNEL_CLOSED

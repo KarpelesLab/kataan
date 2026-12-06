@@ -378,3 +378,120 @@ fn output_streams_before_exit() {
     assert_eq!(rest, "got go\n");
     assert!(status.success());
 }
+
+// ------------------------------------------------- uncaught errors, IPC
+
+/// Runs `kataan run <fixture>` with extra environment variables and
+/// returns (stdout, stderr, exit code).
+fn run_env(rel: &str, env: &[(&str, &str)]) -> (String, String, Option<i32>) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kataan"));
+    cmd.args(["run", fixture(rel).to_str().expect("utf-8 path")])
+        .current_dir(std::env::temp_dir())
+        .env_remove("NODE_OPTIONS");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("spawn kataan");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code(),
+    )
+}
+
+/// `uncaughtException` / `uncaughtExceptionMonitor` / `unhandledRejection`
+/// / `rejectionHandled` listeners see throws from the main module, timers,
+/// immediates, nextTicks and microtasks and the rejections nothing handled
+/// (not the ones handled within the same turn), and the program carries on
+/// to exit with its `process.exitCode`.
+#[test]
+fn uncaught_with_listeners() {
+    let (stdout, stderr, code) = run_env("uncaught/handlers.cjs", &[]);
+    assert_eq!(
+        stdout,
+        expected("uncaught/handlers.cjs"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(code, Some(3));
+}
+
+/// Without listeners an uncaught throw or rejection is printed (name,
+/// message, own properties such as `code`) and the process exits 1 after
+/// its `exit` listeners; a throwing `uncaughtException` listener exits 7
+/// without them; an ES module's top-level throw has origin
+/// `unhandledRejection`.
+#[test]
+fn uncaught_fatal() {
+    let (stdout, stderr, code) = run_env("uncaught/fatal-throw.cjs", &[]);
+    assert_eq!(stdout, expected("uncaught/fatal-throw.cjs"));
+    assert!(
+        stderr.contains("Error: fatal boom") && stderr.contains("code: 'E_FATAL'"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(code, Some(1));
+
+    let (stdout, stderr, code) = run_env("uncaught/fatal-rejection.cjs", &[]);
+    assert_eq!(stdout, expected("uncaught/fatal-rejection.cjs"));
+    assert!(
+        stderr.contains("Error: second rejection"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(code, Some(1));
+
+    let (stdout, stderr, code) = run_env("uncaught/handler-throws.cjs", &[]);
+    assert_eq!(stdout, expected("uncaught/handler-throws.cjs"));
+    assert!(stderr.contains("Error: handler failed"), "stderr: {stderr}");
+    assert_eq!(code, Some(7));
+
+    let (stdout, stderr, code) = run_env("uncaught/esm.mjs", &[]);
+    assert_eq!(stdout, expected("uncaught/esm.mjs"), "stderr: {stderr}");
+    assert_eq!(code, Some(0));
+}
+
+/// `--unhandled-rejections=<mode>` (through `NODE_OPTIONS`), with and
+/// without an `unhandledRejection` listener.
+#[test]
+fn unhandled_rejection_modes() {
+    for mode in ["throw", "strict", "warn", "none", "warn-with-error-code"] {
+        for listener in ["", "1"] {
+            let opt = format!("--unhandled-rejections={mode}");
+            let (stdout, stderr, code) = run_env(
+                "uncaught/modes.cjs",
+                &[("NODE_OPTIONS", &opt), ("WITH_LISTENER", listener)],
+            );
+            let want = expected(&format!("uncaught/modes.cjs.{mode}{listener}"));
+            assert_eq!(stdout, want, "mode {mode} listener {listener:?}: {stderr}");
+            let failed = mode == "warn-with-error-code" && listener.is_empty();
+            assert_eq!(code, Some(i32::from(failed)), "mode {mode}");
+            let warned = match mode {
+                "warn" => true,
+                "strict" | "warn-with-error-code" => listener.is_empty(),
+                _ => false,
+            };
+            assert_eq!(
+                stderr.contains("UnhandledPromiseRejectionWarning"),
+                warned,
+                "mode {mode} listener {listener:?}: {stderr}"
+            );
+        }
+    }
+}
+
+/// `child_process.fork`: JSON messages both ways over the IPC channel,
+/// `disconnect` from either side, the child's exit code, arguments, and a
+/// send after the channel closed.
+#[test]
+fn fork_ipc() {
+    let (stdout, stderr, code) = run_env("fork/parent.js", &[]);
+    assert_eq!(stdout, expected("fork/parent.js"), "stderr: {stderr}");
+    assert_eq!(code, Some(0));
+}
+
+/// A paused child stdout stream stops the reads from the pipe, so the child
+/// blocks until the stream resumes.
+#[test]
+fn child_stdout_backpressure() {
+    let (stdout, stderr, code) = run_env("loop/child-pause.js", &[]);
+    assert_eq!(stdout, expected("loop/child-pause.js"), "stderr: {stderr}");
+    assert_eq!(code, Some(0));
+}

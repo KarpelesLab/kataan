@@ -8,6 +8,21 @@
 //! JavaScript `ChildProcess` (in `js/child_process.js`) turns these into
 //! streams and `exit` / `close` events.
 //!
+//! A pipe's reader thread reads one chunk at a time and then waits for a
+//! **credit** from the loop thread, which the JavaScript side grants while
+//! the stream wants more data (its buffer is under the high-water mark): a
+//! paused, full stream stops the reads, the pipe fills, and the child blocks
+//! in its write — as in Node.
+//!
+//! `fork`'s **IPC channel** is a local socket rather than an inherited file
+//! descriptor (std cannot map an extra fd into a child without `unsafe`): a
+//! Unix-domain socket in the temporary directory on Unix, a loopback TCP
+//! socket elsewhere. The parent listens, passes the address and a random
+//! token in the `KATAAN_IPC` environment variable, and accepts the one
+//! connection that presents the token. Messages are newline-delimited JSON,
+//! as Node's `'json'` serialization frames them. Only a kataan child
+//! understands the channel (a `node` child would look for `NODE_CHANNEL_FD`).
+//!
 //! **No sandbox**: like Node without `--permission`, any program may run.
 
 use super::node::make_buffer;
@@ -19,9 +34,12 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
 
 /// What the child's threads report.
 enum ChildEvent {
@@ -31,11 +49,261 @@ enum ChildEvent {
     End(u8),
     /// The exit code, or the terminating signal.
     Exit(Option<i32>, Option<String>),
+    /// One IPC message (a line of JSON).
+    Message(String),
+    /// The IPC channel closed.
+    Disconnect,
 }
 
 std::thread_local! {
     /// The stdin queues of the running children, by source id.
     static STDIN: RefCell<HashMap<u64, Sender<Vec<u8>>>> = RefCell::new(HashMap::new());
+    /// The read credits of the children's stdout / stderr readers, by
+    /// (source id, fd).
+    static CREDITS: RefCell<HashMap<(u64, u8), Sender<()>>> = RefCell::new(HashMap::new());
+    /// The open IPC channels' outgoing queues, by source id (a forked
+    /// child's, in the parent; the channel to the parent, in a child).
+    static IPC: RefCell<HashMap<u64, Sender<Vec<u8>>>> = RefCell::new(HashMap::new());
+}
+
+/// Whether this process already claimed the channel to its parent (only
+/// the first interpreter does: not a worker thread's).
+static IPC_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+// ------------------------------------------------------------ IPC sockets
+
+/// One end of an IPC channel.
+enum IpcStream {
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+    Tcp(std::net::TcpStream),
+}
+
+impl IpcStream {
+    fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.try_clone().map(Self::Unix),
+            Self::Tcp(s) => s.try_clone().map(Self::Tcp),
+        }
+    }
+
+    fn shutdown(&self) {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            Self::Tcp(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    fn set_blocking(&self) {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let _ = s.set_nonblocking(false);
+            }
+            Self::Tcp(s) => {
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_nodelay(true);
+            }
+        }
+    }
+
+    /// Connects to the address `KATAAN_IPC` names (`unix:PATH` /
+    /// `tcp:HOST:PORT`).
+    fn connect(addr: &str) -> std::io::Result<Self> {
+        if let Some(a) = addr.strip_prefix("tcp:") {
+            return std::net::TcpStream::connect(a).map(Self::Tcp);
+        }
+        #[cfg(unix)]
+        if let Some(p) = addr.strip_prefix("unix:") {
+            return std::os::unix::net::UnixStream::connect(p).map(Self::Unix);
+        }
+        Err(std::io::Error::other("bad IPC address"))
+    }
+}
+
+impl Read for IpcStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+            Self::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for IpcStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+            Self::Tcp(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+            Self::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+/// The listening side, in the parent.
+enum IpcListener {
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixListener, std::path::PathBuf),
+    Tcp(std::net::TcpListener),
+}
+
+impl IpcListener {
+    /// Listens on a fresh local address; returns it with its `KATAAN_IPC`
+    /// spelling.
+    fn bind() -> std::io::Result<(Self, String)> {
+        #[cfg(unix)]
+        {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let name = alloc::format!(
+                "kataan-ipc-{}-{}-{:x}.sock",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed),
+                random_u64() & 0xffff_ffff
+            );
+            let path = std::env::temp_dir().join(name);
+            // (A socket path longer than sockaddr_un allows falls back to TCP.)
+            if let Ok(l) = std::os::unix::net::UnixListener::bind(&path) {
+                l.set_nonblocking(true)?;
+                let addr = alloc::format!("unix:{}", path.display());
+                return Ok((Self::Unix(l, path), addr));
+            }
+        }
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        l.set_nonblocking(true)?;
+        let addr = alloc::format!("tcp:{}", l.local_addr()?);
+        Ok((Self::Tcp(l), addr))
+    }
+
+    fn accept(&self) -> std::io::Result<IpcStream> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(l, _) => l.accept().map(|(s, _)| IpcStream::Unix(s)),
+            Self::Tcp(l) => l.accept().map(|(s, _)| IpcStream::Tcp(s)),
+        }
+    }
+}
+
+impl Drop for IpcListener {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Self::Unix(_, path) = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 64 random bits from the standard library's per-process hash keys (an
+/// IPC token: it only has to be unguessable by other local programs).
+fn random_u64() -> u64 {
+    use core::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64),
+    );
+    h.finish()
+}
+
+/// Reads newline-delimited messages from `stream` into `s` until the
+/// channel closes, then reports the disconnect.
+fn ipc_reader(stream: IpcStream, s: &super::timers::LoopSender) {
+    let mut r = BufReader::new(stream);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match r.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if line.last() == Some(&b'\n') {
+                    line.pop();
+                }
+                let text = String::from_utf8_lossy(&line).into_owned();
+                if !s.send(Box::new(ChildEvent::Message(text))) {
+                    return;
+                }
+            }
+        }
+    }
+    s.send(Box::new(ChildEvent::Disconnect));
+}
+
+/// Writes the queued messages to `stream` until the queue's sender is
+/// dropped (`disconnect()`), then shuts the channel down.
+fn ipc_writer(mut stream: IpcStream, rx: &Receiver<Vec<u8>>) {
+    for msg in rx {
+        if stream.write_all(&msg).is_err() {
+            break;
+        }
+    }
+    stream.shutdown();
+}
+
+/// The parent's side of a forked child's channel: waits (polling, so a
+/// child that never connects cannot leak the thread past its exit) for the
+/// connection that presents `token`, then reads and writes it.
+fn ipc_serve(
+    listener: IpcListener,
+    token: String,
+    gone: &Arc<AtomicBool>,
+    s: super::timers::LoopSender,
+    rx: &Receiver<Vec<u8>>,
+) {
+    let stream = loop {
+        if gone.load(Ordering::Acquire) {
+            s.send(Box::new(ChildEvent::Disconnect));
+            return;
+        }
+        match listener.accept() {
+            Ok(st) => {
+                st.set_blocking();
+                let Ok(mut reader) = st.try_clone() else {
+                    continue;
+                };
+                // The first line is the token.
+                let mut got = Vec::new();
+                let mut byte = [0u8; 1];
+                while got.len() <= token.len() {
+                    match reader.read(&mut byte) {
+                        Ok(1) if byte[0] != b'\n' => got.push(byte[0]),
+                        _ => break,
+                    }
+                }
+                if got == token.as_bytes() {
+                    break st;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                s.send(Box::new(ChildEvent::Disconnect));
+                return;
+            }
+        }
+    };
+    drop(listener);
+    let Ok(read_half) = stream.try_clone() else {
+        s.send(Box::new(ChildEvent::Disconnect));
+        return;
+    };
+    std::thread::spawn(move || ipc_reader(read_half, &s));
+    ipc_writer(stream, rx);
 }
 
 fn arg(args: &[NanBox], i: usize) -> NanBox {
@@ -68,6 +336,8 @@ fn spawn_async(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     if !cwd.is_undefined() && !cwd.is_null() {
         cmd.current_dir(cx.to_string(cwd)?);
     }
+    // The channel to our own parent is not a grandchild's.
+    cmd.env_remove(super::IPC_ENV);
     let env = get(cx, "env");
     if cx.is_array(env) {
         cmd.env_clear();
@@ -106,6 +376,20 @@ fn spawn_async(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         super::stdio::write_stdout(out.as_bytes());
         super::stdio::flush();
     }
+    // `fork`: listen for the child's IPC connection.
+    let ipc = get(cx, "ipc");
+    let ipc = if cx.to_boolean(ipc) {
+        match IpcListener::bind() {
+            Ok((listener, addr)) => {
+                let token = alloc::format!("{:016x}{:016x}", random_u64(), random_u64());
+                cmd.env(super::IPC_ENV, alloc::format!("{token}@{addr}"));
+                Some((listener, token))
+            }
+            Err(e) => return Err(super::fs::spawn_error(cx, &e, &file)),
+        }
+    } else {
+        None
+    };
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -143,6 +427,11 @@ fn spawn_async(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
                     };
                     alloc::vec![kind, code, sig]
                 }
+                ChildEvent::Message(text) => {
+                    let kind = cx.string("message");
+                    alloc::vec![kind, cx.string(&text)]
+                }
+                ChildEvent::Disconnect => alloc::vec![cx.string("disconnect")],
             };
             cx.call(f, u, &call_args).map(|_| ())
         }
@@ -153,10 +442,16 @@ fn spawn_async(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     });
     let id = sender.id();
 
-    // stdout / stderr readers.
-    fn pump(mut r: impl Read + Send + 'static, fd: u8, s: super::timers::LoopSender) {
+    // stdout / stderr readers, each paced by its credits.
+    fn pump(
+        mut r: impl Read + Send + 'static,
+        fd: u8,
+        s: super::timers::LoopSender,
+        credit: Receiver<()>,
+    ) {
         std::thread::spawn(move || {
             let mut buf = alloc::vec![0u8; 65536];
+            let mut paced = true;
             loop {
                 match r.read(&mut buf) {
                     Ok(0) | Err(_) => break,
@@ -164,17 +459,45 @@ fn spawn_async(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
                         if !s.send(Box::new(ChildEvent::Data(fd, buf[..n].to_vec()))) {
                             return;
                         }
+                        // Wait until the stream wants more (a dropped credit
+                        // sender: unpaced from now on).
+                        if paced && credit.recv().is_err() {
+                            paced = false;
+                        }
                     }
                 }
             }
             s.send(Box::new(ChildEvent::End(fd)));
         });
     }
-    if let Some(out) = child.stdout.take() {
-        pump(out, 1, sender.clone());
-    }
-    if let Some(err) = child.stderr.take() {
-        pump(err, 2, sender.clone());
+    let pipe = |r: Option<Box<dyn Read + Send>>, fd: u8| {
+        if let Some(r) = r {
+            let (tx, rx) = mpsc::channel::<()>();
+            CREDITS.with(|m| m.borrow_mut().insert((id, fd), tx));
+            pump(r, fd, sender.clone(), rx);
+        }
+    };
+    pipe(
+        child
+            .stdout
+            .take()
+            .map(|o| Box::new(o) as Box<dyn Read + Send>),
+        1,
+    );
+    pipe(
+        child
+            .stderr
+            .take()
+            .map(|o| Box::new(o) as Box<dyn Read + Send>),
+        2,
+    );
+    // The IPC channel.
+    let gone = Arc::new(AtomicBool::new(false));
+    if let Some((listener, token)) = ipc {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        IPC.with(|m| m.borrow_mut().insert(id, tx));
+        let (s, gone) = (sender.clone(), gone.clone());
+        std::thread::spawn(move || ipc_serve(listener, token, &gone, s, &rx));
     }
     // stdin writer.
     if let Some(mut sin) = child.stdin.take() {
@@ -204,6 +527,7 @@ fn spawn_async(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
             }
             Err(_) => (None, None),
         };
+        gone.store(true, Ordering::Release);
         sender.send(Box::new(ChildEvent::Exit(code, signal)));
     });
 
@@ -232,6 +556,108 @@ fn child_end(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let id = cx.to_number(arg(args, 0))? as u64;
     STDIN.with(|m| m.borrow_mut().remove(&id));
     Ok(NanBox::undefined())
+}
+
+/// `childFlow(id, fd, more)` — `more`: let the reader of the child's `fd`
+/// read its next chunk; otherwise stop pacing it (its stream is gone:
+/// drain the pipe so the child never blocks on it).
+fn child_flow(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let id = cx.to_number(arg(args, 0))? as u64;
+    let fd = cx.to_number(arg(args, 1))? as u8;
+    let more = cx.to_boolean(arg(args, 2));
+    CREDITS.with(|m| {
+        let mut m = m.borrow_mut();
+        if more {
+            if let Some(tx) = m.get(&(id, fd))
+                && tx.send(()).is_err()
+            {
+                m.remove(&(id, fd));
+            }
+        } else {
+            m.remove(&(id, fd));
+        }
+    });
+    Ok(NanBox::undefined())
+}
+
+/// `ipcSend(id, text)` — queues one message (a line of JSON) on IPC
+/// channel `id`; `false` once it is closed.
+fn ipc_send(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let id = cx.to_number(arg(args, 0))? as u64;
+    let mut line = cx.to_string(arg(args, 1))?.into_bytes();
+    line.push(b'\n');
+    let ok = IPC.with(|m| m.borrow().get(&id).is_some_and(|tx| tx.send(line).is_ok()));
+    Ok(NanBox::boolean(ok))
+}
+
+/// `ipcClose(id)` — `disconnect()`: closes IPC channel `id` once what is
+/// queued is written.
+fn ipc_close(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let id = cx.to_number(arg(args, 0))? as u64;
+    IPC.with(|m| m.borrow_mut().remove(&id));
+    Ok(NanBox::undefined())
+}
+
+/// `ipcOpen(onEvent)` — in a child `fork` started, connects to the parent's
+/// channel and returns its id (a source, unref'd: the caller refs it while
+/// `process` has `message` listeners), or `null` without one. `onEvent`
+/// gets `("message", text)` and `("disconnect")`.
+fn ipc_open(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let Ok(spec) = std::env::var(super::IPC_ENV) else {
+        return Ok(NanBox::null());
+    };
+    if IPC_CLAIMED.swap(true, Ordering::AcqRel) {
+        return Ok(NanBox::null());
+    }
+    let Some((token, addr)) = spec.split_once('@') else {
+        return Ok(NanBox::null());
+    };
+    let Ok(mut stream) = IpcStream::connect(addr) else {
+        return Ok(NanBox::null());
+    };
+    if stream
+        .write_all(alloc::format!("{token}\n").as_bytes())
+        .is_err()
+    {
+        return Ok(NanBox::null());
+    }
+    let Ok(read_half) = stream.try_clone() else {
+        return Ok(NanBox::null());
+    };
+    let cb = cx.persist(arg(args, 0));
+    let sender = super::timers::open_source(move |cx, ev| match ev {
+        super::timers::SourceEvent::Data(b) => {
+            let Ok(ev) = b.downcast::<ChildEvent>() else {
+                return Ok(());
+            };
+            let f = cx.persistent(cb);
+            let call_args = match *ev {
+                ChildEvent::Message(text) => alloc::vec![cx.string("message"), cx.string(&text)],
+                ChildEvent::Disconnect => alloc::vec![cx.string("disconnect")],
+                _ => return Ok(()),
+            };
+            cx.call(f, NanBox::undefined(), &call_args).map(|_| ())
+        }
+        super::timers::SourceEvent::Closed => {
+            cx.release_persistent(cb);
+            Ok(())
+        }
+    });
+    let id = sender.id();
+    super::timers::set_source_ref(id, false);
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    IPC.with(|m| m.borrow_mut().insert(id, tx));
+    std::thread::spawn(move || ipc_reader(read_half, &sender));
+    std::thread::spawn(move || ipc_writer(stream, &rx));
+    Ok(NanBox::number(id as f64))
+}
+
+/// `execPath()` — the running executable's absolute path.
+fn exec_path(cx: &mut Ctx<'_>, _args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let p = std::env::current_exe()
+        .map(|p| super::winpath::strip_verbatim(&p.to_string_lossy()))
+        .unwrap_or_else(|_| String::from("kataan"));
+    Ok(cx.string(&p))
 }
 
 /// `childKill(pid, signal)` — sends `signal` (a name such as `"SIGTERM"`, or
@@ -278,11 +704,16 @@ fn child_kill(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 /// Adds the asynchronous child-process primitives to the host object `h`.
 pub(super) fn install(interp: &mut Interp, h: Handle) {
     type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> Result<NanBox, NanBox>;
-    let prims: [(&str, u32, Prim); 4] = [
+    let prims: [(&str, u32, Prim); 9] = [
         ("spawnAsync", 4, spawn_async),
         ("childWrite", 2, child_write),
         ("childEnd", 1, child_end),
         ("childKill", 2, child_kill),
+        ("childFlow", 3, child_flow),
+        ("ipcSend", 2, ipc_send),
+        ("ipcClose", 1, ipc_close),
+        ("ipcOpen", 1, ipc_open),
+        ("execPath", 0, exec_path),
     ];
     for (name, len, f) in prims {
         let v = interp.register_fn(name, len, move |cx, _t, args| f(cx, args));
