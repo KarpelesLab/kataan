@@ -28,9 +28,9 @@ assert.sameValue(seen.join(","), "5", "import saw its argument");
 // Missing / wrong-type imports throw a LinkError eagerly at instantiation.
 function linkErr(fn) { try { fn(); return null; } catch (e) { return e; } }
 var e1 = linkErr(function () { return new WebAssembly.Instance(compile(), {}); });
-assert.sameValue(e1 instanceof WebAssembly.LinkError, true, "missing import key -> LinkError");
+assert.sameValue(e1 instanceof TypeError, true, "missing import module -> TypeError (JS API ReadImports)");
 var e2 = linkErr(function () { return new WebAssembly.Instance(compile()); });
-assert.sameValue(e2 instanceof WebAssembly.LinkError, true, "missing import object -> LinkError");
+assert.sameValue(e2 instanceof TypeError, true, "missing import object -> TypeError (JS API)");
 var e3 = linkErr(function () { return new WebAssembly.Instance(compile(), { env: { imp: 42 } }); });
 assert.sameValue(e3 instanceof WebAssembly.LinkError, true, "non-callable import -> LinkError");
 

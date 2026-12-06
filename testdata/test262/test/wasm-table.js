@@ -9,8 +9,16 @@ var t = new WebAssembly.Table({ element: "anyfunc", initial: 2 });
 assert.sameValue(t.length, 2, "initial length");
 assert.sameValue(t.get(0), null, "slots start null");
 
-// set stores a callable; get returns it.
-function f() { return 42; }
+// set stores an exported wasm function; get returns it. (A plain JS function
+// is not a funcref: the JS API requires an exported function.)
+assert.throws(TypeError, function () { t.set(0, function () {}); }, "plain JS function is not a funcref");
+// (func (result i32) i32.const 42) exported as "f".
+var f = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([
+  0, 97, 115, 109, 1, 0, 0, 0,
+  1, 5, 1, 0x60, 0, 1, 0x7f,
+  3, 2, 1, 0,
+  7, 5, 1, 1, 0x66, 0, 0,
+  10, 6, 1, 4, 0, 0x41, 42, 0x0b]))).exports.f;
 t.set(0, f);
 assert.sameValue(t.get(0)(), 42, "stored function is callable");
 
