@@ -1549,14 +1549,19 @@ same host as a module entry: web globals, `process` / `Buffer` / `path` / ...,
 timers, `fetch` + web streams, `crypto`, the Node half of `process`, the event
 loop with `beforeExit` / `exit`, `process.exitCode`, and streaming stdout /
 stderr (`src/host/stdio.rs`) — output appears as it is written, not at exit.
-Startup is unchanged (`kataan run empty.js` ~2.7 ms before and after) because
-`src/host/lazy.rs` defers the groups that evaluate large JS preludes: the
-`crypto` and `fetch` globals start as accessors that install their group on
-first read or write, and `process`'s Node half sits behind a `Proxy` in its
+Startup is unchanged (`kataan run empty.js` ~2.2 ms before and after, best of
+40; 5.5M instructions vs 4.7M with no host at all, 6.8M with the whole host
+eager; `bench/run.sh` rows unchanged) because `src/host/lazy.rs` defers the
+groups that evaluate JS preludes: `crypto`, `fetch` + streams, `DOMException`
+and `AbortController` / `AbortSignal` start as accessors on an object spliced
+into the global object's prototype chain that install their group on first
+read or write, and `process`'s Node half sits behind a `Proxy` in `process`'s
 prototype chain that installs the core modules on the first lookup missing
-`process`'s own eager properties. CommonJS / ESM entries defer `crypto` /
-`fetch` the same way (startup ~26 → ~20 ms). Divergence: timer handles are
-numbers in a plain script until `process`'s Node half is installed.
+`process`'s own eager properties. An installer never replaces a global the
+script defined first. CommonJS / ESM entries defer the same groups except
+`process` (startup ~24 → ~18 ms). Divergences until a group is installed:
+reflection (`Object.getOwnPropertyNames(globalThis)` lacks its names) and timer
+handles, which are numbers until `process`'s Node half is installed.
 
 **Landed — TypeScript type stripping on load** (`src/ts_strip.rs`, alloc-only,
 so the `no_std` core has it too). Node's "erasable syntax" model: type syntax
