@@ -1815,7 +1815,43 @@ objects (1.8M before) with every held value (an object graph, a string, kept
 results, its arguments) intact, also from a `forEach` callback and nested inside
 another scoped call; construct/throw/panic paths leave no handle or root-scope
 state; under `KATAAN_GC_VERIFY=panic KATAAN_GC_THRESHOLD=256`, `KATAAN_GC_MINOR=0`
-and `KATAAN_JIT=eager|0`. `examples/embed_host_fn.rs` shows it. **Byte-level
+and `KATAAN_JIT=eager|0`. `examples/embed_host_fn.rs` shows it. **Scripts run
+from inside a host call collect (2026-12-08):** a script a host function runs
+from inside its call (`Interp::run` there is a *nested* run: a lazy global's
+prelude, a bundled `node:` module) never collected — since the fix that
+stopped such a run from freeing an awaiting async function's frame cell — so
+a long nested run grew without bound. `Interp::run_rooted(program, keep)`
+(crate-internal) and the public `HostScope::run_script(program)` now let it
+collect when the call vouches for its own frame (it holds nothing but `keep`,
+persistent handles and scoped locals) and is in an active root-scope position:
+its call (raw closures included: `call_host_fn` notes the activation it got,
+`Interp::run_gc`) was the first host call since a linked relay crossing, or
+one an active scope or the collecting event loop relayed to, and that
+crossing is still the innermost (`HostRoots::current`). Everything below is
+then rooted as for an armed nested entry — linked contexts' published frames,
+lent register files and microtasks, the root and handle stacks, the host's
+pending jobs and timers (`enable_host_gc`), the thread's JIT register stack —
+and the run's entry takes the one-shot `HostRoots::run_collect` set right
+before it. A plain `Interp::run` from inside a call, a run whose crossing is
+not linked (an async function resumed by a non-collecting loop: the original
+reproducer), a `HostScope::with_ctx` closure, and a call from the embedder at
+the top level still never collect. Tests (`nbexec::gc_tests`): a 400k-object
+nested run from a function peaks at ~22k live objects through `run_rooted` and
+`run_script` (403k through plain `run`) with the caller's registers, a
+suspended generator, a pending reaction and the scoped function's locals
+intact; the same under an async function resumed by the outermost run's loop
+(directly, and through a constructor, a getter and a promise executor), the
+awaiting frame surviving into its next `await`; the original reproducer for
+all three; also under `KATAAN_GC_THRESHOLD=256 KATAAN_GC_VERIFY=panic`. Left:
+the host runtime's own nested runs (`host::cjs::run_source`,
+`host::support::run_prelude`) still use plain `run` — their installers hold
+bare handles across it (`subtle::install` keeps the `random` host function in
+a local across `run_prelude`), so each must root what it holds before
+switching to `run_rooted`; and a bundled module's factory runs through a raw
+closure's `cx.call`, which never collects. (A user CommonJS module `require`d
+from a function is no nested run — its wrapper is an ordinary VM call — and
+already collected: a module allocating 4M objects required from an async
+function peaks at ~19 MB RSS, as when run directly.) **Byte-level
 access has landed** (`src/nbexec/host_bytes.rs`, 2026-12-06):
 `Ctx::new_array_buffer` / `new_uint8_array` take `impl Into<Vec<u8>>` — a `Vec`
 *becomes* the buffer's store (no copy), a slice is copied once;
@@ -3219,9 +3255,33 @@ of engine-thrown errors +10% (`x.a.b` on `{}`) to +30% (`o.nope()`, whose
 message is rewritten). Fixtures: `native.cjs`, `dstr.cjs`, `spread.cjs`,
 `messages.cjs` (recorded from Node 22), `sourcemap/url.cjs`.
 Gaps (left after the rounds below): a few parser reasons with no V8
-counterpart (kept as the parser words them, see *Messages, the rest*); a natively entered method whose caller's
-compiled bodies differ in window size, or entered it from several sites,
-shows no receiver.
+counterpart (kept as the parser words them, see *Messages, the rest*). *Natively entered methods, re-checked
+(2026-12-08):* the gap noted here — a method whose caller's compiled bodies
+differ in window size, or which it entered from several sites, showed no
+receiver — is closed by the register-stack walk (`jit_tier::native_path`,
+under "Stack traces of compiled code" in §5): the `CallerSite` fallback no
+longer runs in any fixture, and probes (one method from two sites of a
+caller, receivers of two classes, callers of different window sizes,
+constructs from two sites, three-level chains entered from two sites each,
+spreads, getters, `.call`, recursion, a caller recompiled after a type
+change, `map` callbacks; CommonJS and ESM) print Node 22's stacks in all
+three tiers. What is left is a *tie*: the walk ranks a caller body's call
+sites that cached the callee by how well its registers fit (callee
+register, arguments against the callee's parameters), and when two sites
+fit equally with the same callee window (a caller's headerless calls all lay
+the callee's window at its top) it takes the first, which can be wrong —
+`rc.down(2, i - 1) || rc2.down(3, i)` with `down` recursing shows `at
+Rec.down` and the first call's column under default tiering where Node shows
+`at Rec2.down` and the second's. There is no sound fix from what the
+register stack holds: a native call records no site (no return address
+there; a headerless call no header), argument temporaries are reused
+between sites, and a callee's `this` register is filled only when its body
+reads `this`. Reporting ties as unknown instead would drop positions that
+are right today (`messages.cjs` alone has 39 ties, each resolved as Node
+does). The sound fix is for the call sequence to record its site — one store
+per native call, headerless ones included, of the call op's site word where
+a capture finds it — a change to the JIT's call paths (`src/jit/call_seq.rs`,
+the aarch64 generic body) with a per-call cost, not made here.
 
 **Errors' own `stack`, native `inspect` of errors, syntax-error reports
 (2026-12-08).**
