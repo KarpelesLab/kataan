@@ -1398,6 +1398,17 @@ pub(crate) struct TypedCellLayout {
     pub data_ptr_off: usize,
     /// An `Owned` store's `Vec` length.
     pub data_len_off: usize,
+    /// The tags of `ByteStore::Shared` and `ByteStore::SharedFixed`.
+    pub shared_tag: u8,
+    pub shared_fixed_tag: u8,
+    /// Where those two variants keep their `Arc<SharedBlock>` pointer.
+    pub shared_arc_off: usize,
+    pub shared_fixed_arc_off: usize,
+    /// The offset from that pointer to the block's `jit` mirror's address
+    /// slot ([`SharedBlock`]); `None` when the mirror cannot stand in for an
+    /// owned store's `Vec` (the length word more than two words from the
+    /// pointer word), so compiled code leaves shared stores to the helpers.
+    pub shared_base_off: Option<isize>,
 }
 
 /// Derives [`TypedCellLayout`] from real `Cell::TypedArray` and `Cell::Bytes`
@@ -1470,14 +1481,45 @@ pub(crate) fn jit_typed_layout() -> TypedCellLayout {
         .position(|&w| w == v.len())
         .expect("a Vec holds its length");
     let off = vec_base - bbase;
-    let other = Cell::Bytes(ByteStore::Shared(alloc::sync::Arc::new(
-        SharedBlock::zeroed(1),
-    )));
-    // SAFETY: as above.
-    #[allow(unsafe_code)]
-    let shared_tag =
-        unsafe { *((core::ptr::addr_of!(other) as usize + store_tag_off) as *const u8) };
+    let block = alloc::sync::Arc::new(SharedBlock::zeroed(1));
+    let block_addr = alloc::sync::Arc::as_ptr(&block) as usize;
+    let jit_base = block.jit_base_offset();
+    // A shared store's tag, the offset of its `Arc` in the cell, and the
+    // `Arc`'s pointer word.
+    let probe_shared = |cell: &Cell| -> (u8, usize, usize) {
+        let cbase = core::ptr::addr_of!(*cell) as usize;
+        // SAFETY: as above.
+        #[allow(unsafe_code)]
+        let tag = unsafe { *((cbase + store_tag_off) as *const u8) };
+        let arc = match cell {
+            Cell::Bytes(ByteStore::Shared(a) | ByteStore::SharedFixed(a, _)) => a,
+            _ => unreachable!("just built a shared store"),
+        };
+        assert_eq!(
+            core::mem::size_of::<alloc::sync::Arc<SharedBlock>>(),
+            8,
+            "an Arc is one pointer word"
+        );
+        // SAFETY: an `Arc` is one initialized pointer-sized word (asserted),
+        // read as the address it holds.
+        #[allow(unsafe_code)]
+        let word = unsafe { core::ptr::read(core::ptr::addr_of!(*arc).cast::<usize>()) };
+        (tag, core::ptr::addr_of!(*arc) as usize - cbase, word)
+    };
+    let shared = Cell::Bytes(ByteStore::Shared(block.clone()));
+    let fixed = Cell::Bytes(ByteStore::SharedFixed(block.clone(), 1));
+    let (shared_tag, shared_arc_off, word) = probe_shared(&shared);
+    let (shared_fixed_tag, shared_fixed_arc_off, word2) = probe_shared(&fixed);
+    assert_eq!(word, word2, "both variants hold the same Arc pointer");
     assert_ne!(shared_tag, owned_tag, "store tags differ");
+    assert_ne!(shared_fixed_tag, owned_tag, "store tags differ");
+    assert_ne!(shared_fixed_tag, shared_tag, "store tags differ");
+    // The `Arc`'s word points a fixed distance before (or at) the block.
+    let to_block = block_addr.wrapping_sub(word) as isize;
+    let gap = (len_word as isize - ptr_word as isize).unsigned_abs();
+    let shared_base_off = (gap <= shared::JIT_BASE && (0..4096).contains(&to_block))
+        .then_some(to_block + jit_base as isize);
+    drop((shared, fixed));
     TypedCellLayout {
         typed_disc,
         buffer_index_off: buffer_off + index_in_handle,
@@ -1490,6 +1532,11 @@ pub(crate) fn jit_typed_layout() -> TypedCellLayout {
         owned_tag,
         data_ptr_off: off + 8 * ptr_word,
         data_len_off: off + 8 * len_word,
+        shared_tag,
+        shared_fixed_tag,
+        shared_arc_off,
+        shared_fixed_arc_off,
+        shared_base_off,
     }
 }
 

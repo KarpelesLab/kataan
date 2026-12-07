@@ -46,6 +46,21 @@
 //! The only `unsafe` here is that zeroed allocation (see
 //! [`zeroed_words`]): every access afterwards is a safe method of
 //! `AtomicU64`.
+//!
+//! # Compiled code
+//!
+//! The JIT reads and writes elements of a shared typed array inline, with
+//! one plain load or store of the element's own width at its address: on
+//! x86-64 and AArch64 an aligned access of 1, 2, 4 or 8 bytes is
+//! single-copy atomic, so it is the `Relaxed` access the JS memory model
+//! asks of an unordered one, and it never tears an element. It is coherent
+//! with the word-wide accesses Rust makes here: a narrow store into a word
+//! makes a concurrent [`write_partial`](SharedBlock::write_partial) /
+//! `Atomics` compare-and-swap of that word fail and retry, so neither loses
+//! the other's bytes. Elements are little-endian in the words' native
+//! (little-endian) byte order, exactly what such a load sees. To find the
+//! bytes and the length, compiled code reads [`SharedBlock::jit`] (see
+//! there).
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -86,7 +101,18 @@ pub struct SharedBlock {
     words: Box<[AtomicU64]>,
     /// The published length in bytes (`<= words.len() * 8`); only grows.
     len: AtomicUsize,
+    /// What compiled code reads (`jit::typed`): the words' address in the
+    /// middle slot ([`JIT_BASE`]), and in every other slot a copy of the
+    /// length, raised after `len` (so never above it). An inline access
+    /// reads a view's store as the `Vec` of an owned one, whose length word
+    /// is a word or two before or after its pointer word (an order the
+    /// compiler picks): with the length on both sides, the same two
+    /// displacements find the address and a length here.
+    jit: [AtomicUsize; 5],
 }
+
+/// The slot of [`SharedBlock`]'s `jit` mirror holding the words' address.
+pub(crate) const JIT_BASE: usize = 2;
 
 impl SharedBlock {
     /// A zeroed block of `len` bytes that cannot grow.
@@ -107,9 +133,14 @@ impl SharedBlock {
         if max < len {
             return None;
         }
+        let words = zeroed_words(max.div_ceil(W))?;
+        let base = words.as_ptr() as usize;
+        let jit =
+            core::array::from_fn(|i| AtomicUsize::new(if i == JIT_BASE { base } else { len }));
         Some(SharedBlock {
-            words: zeroed_words(max.div_ceil(W))?,
+            words,
             len: AtomicUsize::new(len),
+            jit,
         })
     }
 
@@ -159,7 +190,19 @@ impl SharedBlock {
             return false;
         }
         self.len.fetch_max(new_len, Ordering::SeqCst);
+        for (i, m) in self.jit.iter().enumerate() {
+            if i != JIT_BASE {
+                m.fetch_max(new_len, Ordering::SeqCst);
+            }
+        }
         true
+    }
+
+    /// The offset of the `jit` mirror's address slot from the block's own
+    /// address (for the JIT's layout probe).
+    #[cfg(all(feature = "jit", jit_native))]
+    pub(crate) fn jit_base_offset(&self) -> usize {
+        core::ptr::addr_of!(self.jit[JIT_BASE]) as usize - core::ptr::from_ref(self) as usize
     }
 
     /// Whether `off..off + n` lies inside the current length.
@@ -450,6 +493,26 @@ mod tests {
         assert!(b.grow(10), "a smaller length is a no-op");
         assert_eq!(b.len(), 66);
         assert!(SharedBlock::try_new(4, 3).is_none());
+    }
+
+    #[test]
+    fn jit_mirror_follows_growth() {
+        let b = SharedBlock::try_new(3, 70).unwrap();
+        let base = b.words.as_ptr() as usize;
+        let lens = |b: &SharedBlock| {
+            b.jit
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != JIT_BASE)
+                .map(|(_, m)| m.load(Ordering::Relaxed))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(b.jit[JIT_BASE].load(Ordering::Relaxed), base);
+        assert_eq!(lens(&b), [3; 4]);
+        assert!(b.grow(66));
+        assert!(b.grow(10));
+        assert_eq!(lens(&b), [66; 4]);
+        assert_eq!(b.jit[JIT_BASE].load(Ordering::Relaxed), base);
     }
 
     #[cfg(feature = "std")]

@@ -310,3 +310,99 @@ for (let i = 0; i < 4; i++) new Worker('1', { eval: true }).on('exit', () => { i
     assert_eq!(out.trim(), "all exited");
     assert!(t.elapsed().as_secs() < 20);
 }
+
+/// Runs `src` under `KATAAN_JIT=0`, `eager` and the default, expecting
+/// `want` from each.
+fn in_every_jit_mode(src: &str, want: &str) {
+    for jit in ["0", "eager", "default"] {
+        let env: &[(&str, &str)] = if jit == "default" {
+            &[]
+        } else {
+            &[("KATAAN_JIT", jit)]
+        };
+        assert_eq!(run(src, env).trim(), want, "KATAAN_JIT={jit}");
+    }
+}
+
+/// Compiled code reads and writes shared elements inline (plain aligned
+/// accesses of the element's width): four workers write their own byte lane
+/// of the same words from hot functions while they `Atomics.add` the other
+/// half of each word, and read back their own lanes. No write may be lost
+/// to another lane's store or to the compare-and-swap of an `Atomics` op on
+/// the same word.
+#[test]
+fn inline_shared_stores_keep_neighbouring_lanes() {
+    let src = r#"
+const { Worker } = require('worker_threads');
+const N = 4, WORDS = 2048, ROUNDS = 30;
+const sab = new SharedArrayBuffer(8 * WORDS);
+const src = `
+const { workerData, parentPort } = require('worker_threads');
+const { sab, id, words, rounds } = workerData;
+const u8 = new Uint8Array(sab), i32 = new Int32Array(sab);
+function lanes(u8, i32, r) {
+  for (let w = 0; w < words; w++) {
+    u8[w * 8 + id] = (r + id) & 255;
+    Atomics.add(i32, w * 2 + 1, 1);
+  }
+}
+function check(u8, r) {
+  let ok = true;
+  for (let w = 0; w < words; w++) ok = ok && u8[w * 8 + id] === ((r + id) & 255);
+  return ok;
+}
+let ok = true;
+for (let r = 0; r < rounds; r++) { lanes(u8, i32, r); ok = check(u8, r) && ok; }
+parentPort.postMessage(ok);
+`;
+const done = [];
+for (let id = 0; id < N; id++) {
+  const w = new Worker(src, { eval: true, workerData: { sab, id, words: WORDS, rounds: ROUNDS } });
+  done.push(new Promise((res) => w.once('message', res)));
+}
+Promise.all(done).then((oks) => {
+  const u8 = new Uint8Array(sab), i32 = new Int32Array(sab);
+  let lanes = true, counts = true;
+  for (let w = 0; w < WORDS; w++) {
+    for (let id = 0; id < N; id++) lanes = lanes && u8[w * 8 + id] === ((ROUNDS - 1 + id) & 255);
+    counts = counts && i32[w * 2 + 1] === N * ROUNDS;
+  }
+  console.log(oks.every((x) => x), lanes, counts);
+});
+"#;
+    in_every_jit_mode(src, "true true true");
+}
+
+/// Every element kind reads and writes the same over a shared buffer
+/// (fixed-length, growable, a shared `WebAssembly.Memory`'s) as over an
+/// unshared one from compiled code: conversions, clamping, wrap-around,
+/// Float32 rounding, NaN, indices past the end, a view at an offset.
+#[test]
+fn shared_elements_match_unshared_in_compiled_code() {
+    let src = r#"
+const kinds = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
+  Int32Array, Uint32Array, Float32Array, Float64Array];
+const vals = [0, 1, -1, 127.5, 128, 255.5, 256, -129, 65535, 65536, -32769,
+  2147483647, 2147483648, -2147483649, 4294967296, 0.1, -0.5, 1e20, NaN, Infinity, -Infinity];
+function write(a, n) { for (let i = 0; i < n + 3; i++) a[i] = vals[i % vals.length] + (i / vals.length | 0); }
+function read(a, n) { const out = []; for (let i = 0; i < n + 3; i++) out.push(a[i]); return out.join(); }
+function sum(a) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return String(s); }
+const mem = new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true });
+let same = true;
+for (let rep = 0; rep < 60; rep++) {
+  for (const K of kinds) {
+    const n = 64, bytes = K.BYTES_PER_ELEMENT * (n + 8), off = 8;
+    const p = new K(new ArrayBuffer(bytes), off, n);
+    const s = new K(new SharedArrayBuffer(bytes), off, n);
+    const g = new K(new SharedArrayBuffer(bytes, { maxByteLength: bytes * 2 }), off, n);
+    const m = new K(mem.buffer, off + rep * 1024, n);
+    write(p, n); write(s, n); write(g, n); write(m, n);
+    const want = read(p, n);
+    if (read(s, n) !== want || read(g, n) !== want || read(m, n) !== want) same = false;
+    if (sum(s) !== sum(p) || sum(m) !== sum(p)) same = false;
+  }
+}
+console.log(same);
+"#;
+    in_every_jit_mode(src, "true");
+}

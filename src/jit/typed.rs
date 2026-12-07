@@ -12,9 +12,14 @@
 //! only when its offset does), so the index names bytes that exist and
 //! `IsValidIntegerIndex` holds: a read is the element, a write stores it, no
 //! prototype is consulted (integer-indexed exotic objects never do for a
-//! numeric key). Every other case — out of bounds (`undefined` / a no-op), a
-//! detached buffer (its views have length 0 and its store none), a shared or
-//! external store, a BigInt or Float16 view — goes to the helper, which runs
+//! numeric key). A view over a Shared Data Block (`SharedArrayBuffer`,
+//! shared `WebAssembly.Memory`) is served the same way through the block's
+//! `jit` mirror (`cell::shared`): its elements are aligned plain loads and
+//! stores, the relaxed accesses an unordered one is. Every other case — out
+//! of bounds (`undefined` / a no-op), a detached buffer (its views have
+//! length 0 and its store none), an external store, a length-tracking view
+//! over a growable shared buffer (its length is another agent's to change),
+//! a BigInt or Float16 view — goes to the helper, which runs
 //! the general algorithm. Nothing is cached across accesses: the view's
 //! length, offset and kind and the store's pointer and length are read on
 //! every access, so a resize, a detach or a transfer between two accesses
@@ -56,6 +61,18 @@ pub(crate) struct TypedLayout {
     /// An `Owned` store's data pointer and length.
     pub off_data_ptr: i32,
     pub off_data_len: i32,
+    /// `ByteStore::Shared`'s and `ByteStore::SharedFixed`'s tags, and where
+    /// each keeps its `Arc<SharedBlock>` pointer (slot-relative).
+    pub shared_tag: u8,
+    pub shared_fixed_tag: u8,
+    pub off_shared_arc: i32,
+    pub off_shared_fixed_arc: i32,
+    /// What [`t_view`](X64Assembler::t_view) adds to a shared store's `Arc`
+    /// pointer so that `off_data_ptr` / `off_data_len` from the sum read
+    /// the block's `jit` mirror ([`crate::cell::SharedBlock`]): the words'
+    /// address and a copy of the length. `None`: shared stores are the
+    /// helpers'.
+    pub shared_adjust: Option<i32>,
 }
 
 /// The process's [`TypedLayout`] (probed once).
@@ -89,8 +106,24 @@ pub(crate) fn typed_layout() -> &'static TypedLayout {
             owned_tag: t.owned_tag,
             off_data_ptr: at(t.data_ptr_off),
             off_data_len: at(t.data_len_off),
+            shared_tag: t.shared_tag,
+            shared_fixed_tag: t.shared_fixed_tag,
+            off_shared_arc: at(t.shared_arc_off),
+            off_shared_fixed_arc: at(t.shared_fixed_arc_off),
+            shared_adjust: t
+                .shared_base_off
+                .and_then(|b| i32::try_from(b).ok())
+                .and_then(|b| b.checked_sub(at(t.data_ptr_off)))
+                .filter(|_| shared_inline_enabled()),
         }
     })
+}
+
+/// Whether compiled code reads and writes shared (`SharedArrayBuffer`,
+/// shared `WebAssembly.Memory`) typed-array elements inline
+/// (`KATAAN_JIT_SHARED=0` leaves them to the helpers).
+fn shared_inline_enabled() -> bool {
+    std::env::var_os("KATAAN_JIT_SHARED").is_none_or(|v| v != "0")
 }
 
 /// Whether a later site of the same iteration takes op `pc`'s way as filled
@@ -403,8 +436,10 @@ const CC_LE: u8 = 0xe;
 impl X64Assembler {
     /// With `rcx` the slot of a rooted cell (its walk done, the arena
     /// loaded): to `miss` unless the cell is a typed-array view over an
-    /// `Owned` byte store, whose slot is then in `r9`. Clobbers `rax`,
-    /// `r8` (audit mode) and `r11`.
+    /// `Owned` byte store, whose slot is then in `r9`, or over a shared one
+    /// ([`TypedLayout::shared_adjust`]), when `r9` reads as one: its data
+    /// pointer and length at the same displacements. Clobbers `rax`, `r8`
+    /// (audit mode) and `r11`.
     pub(crate) fn t_view(&mut self, l: &JitLayout, t: &TypedLayout, miss: Label) {
         self.g_cmp_byte_imm(r::RCX, l.off_cell_tag, t.typed_disc);
         self.g_jcc(cc::NE, miss);
@@ -419,8 +454,38 @@ impl X64Assembler {
         self.p_slot_rooted(l, r::R9, miss);
         self.g_cmp_byte_imm(r::R9, l.off_cell_tag, t.bytes_disc);
         self.g_jcc(cc::NE, miss);
-        self.g_cmp_byte_imm(r::R9, t.off_store_tag, t.owned_tag);
-        self.g_jcc(cc::NE, miss);
+        match t.shared_adjust {
+            None => {
+                self.g_cmp_byte_imm(r::R9, t.off_store_tag, t.owned_tag);
+                self.g_jcc(cc::NE, miss);
+            }
+            Some(adjust) => {
+                // A Shared Data Block: `r9` = its `Arc` pointer, adjusted so
+                // the owned store's two displacements read the block's
+                // `jit` mirror (the words' address and its length). Its
+                // elements are then plain aligned loads and stores, the
+                // relaxed accesses the memory model asks of a
+                // non-`Atomics` access (see `cell::shared`). A
+                // `SharedFixed` store's own length is never below a view's
+                // extent: the block's (only ever larger) length does too.
+                let owned = self.new_label();
+                let fixed = self.new_label();
+                let arc = self.new_label();
+                self.g_cmp_byte_imm(r::R9, t.off_store_tag, t.owned_tag);
+                self.g_jcc(cc::E, owned);
+                self.g_cmp_byte_imm(r::R9, t.off_store_tag, t.shared_fixed_tag);
+                self.g_jcc(cc::E, fixed);
+                self.g_cmp_byte_imm(r::R9, t.off_store_tag, t.shared_tag);
+                self.g_jcc(cc::NE, miss);
+                self.g_load(r::R9, r::R9, t.off_shared_arc);
+                self.jmp(arc);
+                self.bind(fixed);
+                self.g_load(r::R9, r::R9, t.off_shared_fixed_arc);
+                self.bind(arc);
+                self.g_lea(r::R9, r::R9, adjust);
+                self.bind(owned);
+            }
+        }
     }
 
     /// With `rax` an integer index (and, for [`Src::View`], `rcx` / `r9`
@@ -1149,6 +1214,50 @@ mod tests {
             assert!(off > l.off_cell_tag && off < l.slot_stride, "{off}");
         }
         assert_ne!(t.off_data_ptr, t.off_data_len);
+        assert!(t.off_shared_arc > l.off_cell_tag && t.off_shared_arc < l.slot_stride);
+        assert!(t.off_shared_fixed_arc > l.off_cell_tag && t.off_shared_fixed_arc < l.slot_stride);
+    }
+
+    /// Through a shared store's adjusted `Arc` pointer, the owned store's
+    /// displacements read the block's words address and its length.
+    #[test]
+    fn shared_store_reads_as_owned() {
+        let t = typed_layout();
+        let Some(adjust) = t.shared_adjust else {
+            return;
+        };
+        let block = alloc::sync::Arc::new(crate::cell::SharedBlock::try_new(24, 64).unwrap());
+        assert!(block.grow(40));
+        let store = crate::cell::ByteStore::Shared(block.clone());
+        // The `Arc`'s word, as compiled code loads it.
+        let word: usize = {
+            let crate::cell::ByteStore::Shared(a) = &store else {
+                unreachable!()
+            };
+            // SAFETY: an `Arc` is one pointer word (the layout probe asserts it).
+            #[allow(unsafe_code)]
+            unsafe {
+                core::ptr::read(core::ptr::addr_of!(*a).cast::<usize>())
+            }
+        };
+        let at = |d: i32| {
+            let p = (word as isize + adjust as isize + d as isize) as *const usize;
+            // SAFETY: inside the live block's `jit` mirror (what this checks).
+            #[allow(unsafe_code)]
+            unsafe {
+                p.read()
+            }
+        };
+        let mut v = [0u8; 1];
+        assert!(block.read(39, &mut v));
+        assert_eq!(at(t.off_data_len), 40);
+        let base = at(t.off_data_ptr);
+        assert_eq!(base % 8, 0);
+        block.write(16, &[0xAB]);
+        // SAFETY: byte 16 of the live block's words.
+        #[allow(unsafe_code)]
+        let b16 = unsafe { ((base + 16) as *const u8).read_volatile() };
+        assert_eq!(b16, 0xAB);
     }
 
     /// The SIB element operand encodes `[r8 + rax*scale]`.
