@@ -927,14 +927,14 @@ impl Interp {
             // `({}).toString()`) still resolves through the normal property lookup.
             let m = match method {
                 "bind" => String::from("Bind must be called on a function"),
-                "apply" => {
-                    let this = recv;
-                    alloc::format!(
-                        "Function.prototype.apply was called on {}, which is {} and not a function",
-                        self.realm.message_object_text(this),
-                        self.realm.message_type_article(this)
-                    )
-                }
+                // (V8 names the script call that reached it — `f.call is
+                // not a function` — else the value.)
+                "call" | "apply" => match crate::nbvm::msg_hint::forwarded_call_text(&self.realm) {
+                    Some(text) => alloc::format!("{text} is not a function"),
+                    None => {
+                        alloc::format!("{} is not a function", self.realm.message_value_desc(recv))
+                    }
+                },
                 _ => alloc::format!("Function.prototype.{method} called on non-callable receiver"),
             };
             return Err(self.type_error(&m));
@@ -1039,7 +1039,9 @@ impl Interp {
             use crate::bignum::BigInt;
             // Spec order: ToIndex(bits) first (which may throw a RangeError or run
             // user coercion), then ToBigInt(bigint).
-            let bits = self.coerce_to_index(arg(0))?;
+            let bits = self.coerce_to_index_or(arg(0), |_| {
+                String::from("Invalid value: not (convertible to) a safe integer")
+            })?;
             let x = self.coerce_to_bigint(arg(1))?;
             // `2^bits` is the modulus; an attacker-supplied `bits` (e.g.
             // `BigInt.asUintN(1e18, 0n)`) would otherwise build a ~10^17-byte

@@ -66,11 +66,17 @@ pub(super) fn exec(
                     regs[*dst as usize] = NanBox::boolean(ctx.realm.has_own(h, &ks));
                 }
                 None => {
-                    let e = vm_error(
-                        ctx,
-                        "TypeError",
-                        "Cannot use 'in' operator to search for a private field in a non-object",
+                    let ks = ctx.realm.to_display_string(k);
+                    let shown = if ctx.realm.type_of_value(o) == "symbol" {
+                        alloc::string::String::from("Symbol()")
+                    } else {
+                        ctx.realm.to_display_string(o)
+                    };
+                    let m = alloc::format!(
+                        "Cannot use 'in' operator to search for '{}' in {shown}",
+                        display_name(&ks)
                     );
+                    let e = vm_error(ctx, "TypeError", &m);
                     return Err(VmError::Thrown(e));
                 }
             }
@@ -108,6 +114,26 @@ pub(super) fn exec(
         _ => {}
     }
     Ok(())
+}
+
+/// What separates a private method's or accessor's name from its class's
+/// in its key (`\0#m\u{1}iP@v7m`: `#m` of instances of class `P`).
+pub(crate) const CLASS_SEP: char = '\u{1}';
+
+/// The source name (`#m`) of the private key `key`.
+pub(crate) fn display_name(key: &str) -> &str {
+    let name = key.split('@').next().unwrap_or("").trim_start_matches('\0');
+    name.split(CLASS_SEP).next().unwrap_or(name)
+}
+
+/// Whether the private method or accessor of key `key` is a static one, and
+/// the name of its class (`anonymous` for an unnamed class).
+pub(crate) fn class_of(key: &str) -> Option<(bool, &str)> {
+    let head = key.split('@').next()?;
+    let (_, rest) = head.split_once(CLASS_SEP)?;
+    let mut chars = rest.chars();
+    let is_static = chars.next()? == 's';
+    Some((is_static, chars.as_str()))
 }
 
 /// A private name's key text, copied out of the realm without allocating

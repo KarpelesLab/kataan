@@ -2593,7 +2593,8 @@ impl Interp {
                 },
                 BinaryOp::Exp => {
                     if y.is_negative() {
-                        return Err(range_throw(self, "Exponent must be non-negative"));
+                        // (V8's wording, as Node 22 shows it.)
+                        return Err(range_throw(self, "undefined must be positive"));
                     }
                     let Some(e) = y.to_i128().and_then(|v| u64::try_from(v).ok()) else {
                         // An exponent of 2^64 or more: only 0, 1 and -1 have a

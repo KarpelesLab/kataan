@@ -105,8 +105,18 @@ fn op_site_chain(site: u64) -> Option<Vec<(u32, usize)>> {
 /// function — an inlined callee's, if so — whose op it is.
 #[must_use]
 pub fn site_hints(realm: &Realm, site: u64) -> Option<(super::msg_hint::Hints, u32)> {
+    site_hints_at(realm, realm.vm_frames.len().checked_sub(1)?, site)
+}
+
+/// [`site_hints`] of the activation of record `at` (an eval body's only
+/// when it is the innermost one) at its site word `site`.
+#[must_use]
+pub fn site_hints_at(realm: &Realm, at: usize, site: u64) -> Option<(super::msg_hint::Hints, u32)> {
     if let Some(pc) = site_pc(site) {
-        let f = realm.vm_frames.last()?;
+        let f = realm.vm_frames.get(at)?;
+        if f.flags & FrameRec::EVAL != 0 && at + 1 != realm.vm_frames.len() {
+            return None;
+        }
         let debug = if f.flags & FrameRec::EVAL != 0 {
             realm.vm_eval_pos.last()?
         } else {

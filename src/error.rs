@@ -87,9 +87,26 @@ impl Error {
                 .map(|s| String::from_utf8_lossy(s).into_owned())
                 .unwrap_or_default()
         };
+        if let Some((m, ..)) = v8_reframed(message, source, span.start as usize) {
+            return m;
+        }
         let slice = at(span.start, span.end);
         let before = at(span.start.saturating_sub(2), span.start);
         v8_syntax_message(message, &slice, &before)
+    }
+
+    /// Where V8 points at this syntax error in `source`: the parser's span,
+    /// or another one where V8 reports the error elsewhere (an `await`
+    /// outside an async function at the `await`, a rest parameter's error at
+    /// the parameter).
+    fn v8_span(&self, source: &[u8]) -> Option<(usize, usize)> {
+        let Error::Syntax { message, span } = self else {
+            return None;
+        };
+        Some(
+            v8_reframed(message, source, span.start as usize)
+                .map_or((span.start as usize, span.end as usize), |(_, a, b)| (a, b)),
+        )
     }
 
     /// The head of Node's report of this syntax error in `source`, shifted
@@ -98,15 +115,180 @@ impl Error {
     /// another error.
     #[must_use]
     pub fn source_context(&self, file: &str, source: &[u8], skip: usize) -> String {
-        let Error::Syntax { span, .. } = self else {
+        // (The span in the text with the head, `source` without it.)
+        let Some((start, end)) = self.v8_span_skipped(source, skip) else {
             return String::new();
         };
-        syntax_context(
-            file,
-            source,
-            (span.start as usize).saturating_sub(skip),
-            (span.end as usize).saturating_sub(skip),
-        )
+        syntax_context(file, source, start, end)
+    }
+}
+
+impl Error {
+    /// [`Self::v8_span`] for `source` read with a `skip`-byte head before
+    /// it that the span counts (a wrapper's): rebuilt only when needed.
+    fn v8_span_skipped(&self, source: &[u8], skip: usize) -> Option<(usize, usize)> {
+        let Error::Syntax { span, .. } = self else {
+            return None;
+        };
+        let (a, b) = if skip == 0 {
+            self.v8_span(source)?
+        } else {
+            let mut text = alloc::vec![b' '; skip];
+            text.extend_from_slice(source);
+            self.v8_span(&text)
+                .unwrap_or((span.start as usize, span.end as usize))
+        };
+        Some((a.saturating_sub(skip), b.saturating_sub(skip)))
+    }
+}
+
+/// The identifier ending right before byte `at` of `src` (whitespace
+/// between), as its span.
+fn word_before(src: &[u8], at: usize) -> Option<(usize, usize)> {
+    let end = at.min(src.len())
+        - src[..at.min(src.len())]
+            .iter()
+            .rev()
+            .take_while(|c| c.is_ascii_whitespace())
+            .count();
+    let ident = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$';
+    let start = end - src[..end].iter().rev().take_while(|c| ident(c)).count();
+    (start < end).then_some((start, end))
+}
+
+/// Whether byte `at` of `src` sits inside the parentheses of an arrow
+/// function's parameters: the innermost `(` open before it closes before an
+/// `=>` (strings and comments not told apart: this only words a message).
+fn in_arrow_params(src: &[u8], at: usize) -> bool {
+    let at = at.min(src.len());
+    let mut depth = 0usize;
+    let mut open = None;
+    for i in (0..at).rev() {
+        match src[i] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' if depth == 0 => {
+                open = Some(i);
+                break;
+            }
+            b'(' | b'[' | b'{' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let Some(open) = open else {
+        return false;
+    };
+    let mut depth = 0usize;
+    for i in open..src.len() {
+        match src[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let rest = &src[i + 1..];
+                    let skip = rest
+                        .iter()
+                        .take_while(|c| *c == &b' ' || *c == &b'\t')
+                        .count();
+                    return rest[skip..].starts_with(b"=>");
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The parameter of an arrow's list holding byte `at` when it is a rest
+/// one (`...x`): the span of its target's last character.
+fn rest_param_before(src: &[u8], at: usize) -> Option<(usize, usize)> {
+    let mut depth = 0usize;
+    let mut i = at.min(src.len());
+    while i > 0 {
+        i -= 1;
+        match src[i] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' if depth == 0 => return None,
+            b'(' | b'[' | b'{' => depth -= 1,
+            b',' if depth == 0 => return None,
+            b'.' if depth == 0 && i >= 2 && &src[i - 2..=i] == b"..." => {
+                let end = at
+                    - src[..at]
+                        .iter()
+                        .rev()
+                        .take_while(|c| c.is_ascii_whitespace())
+                        .count();
+                return (end > i + 1).then(|| (end - 1, end));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// V8's message and span for a syntax error the parser reports elsewhere
+/// or otherwise (at byte `start` of `src`, worded `message`): `await`
+/// used outside an async function, a misplaced or initialized rest
+/// parameter, an arrow parameter that is no binding, `for await` outside
+/// an async function, a duplicate parameter.
+fn v8_reframed(message: &str, src: &[u8], start: usize) -> Option<(String, usize, usize)> {
+    let start = start.min(src.len());
+    let own = |m: &str, a: usize, b: usize| Some((String::from(m), a, b));
+    if message.starts_with("expected a semicolon or newline, found ")
+        && let Some((a, b)) = word_before(src, start)
+        && &src[a..b] == b"await"
+    {
+        return own(
+            "await is only valid in async functions and the top level bodies of modules",
+            a,
+            b,
+        );
+    }
+    if message == "unterminated template literal" {
+        return own("Unexpected end of input", src.len(), src.len());
+    }
+    if message == "`for await (… of …)` is only valid in async functions and modules" {
+        let at = src[..start].windows(5).rposition(|w| w == b"await")?;
+        return own("Unexpected reserved word", at, at + 5);
+    }
+    if message == "duplicate parameter name not allowed here" {
+        let end = start
+            + src[start..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_' || **c == b'$')
+                .count();
+        return own(
+            "Duplicate parameter name not allowed in this context",
+            start,
+            end.max(start + 1),
+        );
+    }
+    if !in_arrow_params(src, start) {
+        return None;
+    }
+    match message {
+        "expected RParen, found Comma" => {
+            let (a, b) = rest_param_before(src, start)?;
+            own("Rest parameter must be last formal parameter", a, b)
+        }
+        "expected RParen, found Eq" => {
+            let (a, b) = rest_param_before(src, start)?;
+            own("Rest parameter may not have a default initializer", a, b)
+        }
+        "expected a binding name, found Number" => {
+            own("Invalid destructuring assignment target", start, start + 1)
+        }
+        "expected RParen, found Dot" => {
+            // (The member expression: `a.b`.)
+            let (a, _) = word_before(src, start)?;
+            let end = start
+                + 1
+                + src[start + 1..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_' || **c == b'$')
+                    .count();
+            own("Invalid destructuring assignment target", a, end)
+        }
+        _ => None,
     }
 }
 

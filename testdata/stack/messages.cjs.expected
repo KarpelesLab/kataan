@@ -252,5 +252,38 @@ JSON.parse "{\"a\":1]" -> SyntaxError: Expected ',' or '}' after property value 
 JSON.parse "[1" -> SyntaxError: Expected ',' or ']' after array element in JSON at position 2 (line 1 column 3)
 JSON.parse "{\"a\":1," -> SyntaxError: Expected double-quoted property name in JSON at position 7 (line 1 column 8)
 JSON.parse "\"\\u12" -> SyntaxError: Bad Unicode escape in JSON at position 5 (line 1 column 6)
+Function body await 1 -> SyntaxError: await is only valid in async functions and the top level bodies of modules
+Function body x = await 1 -> SyntaxError: await is only valid in async functions and the top level bodies of modules
+Function body let x = await f() -> SyntaxError: await is only valid in async functions and the top level bodies of modules
+Function body for await (x of y); -> SyntaxError: Unexpected reserved word
+Function body (a,a)=>1 -> SyntaxError: Duplicate parameter name not allowed in this context
+Function body (1)=>1 -> SyntaxError: Invalid destructuring assignment target
+Function body (a, ...b,) => 1 -> SyntaxError: Rest parameter must be last formal parameter
+Function body (x, ...y = 1) => 1 -> SyntaxError: Rest parameter may not have a default initializer
+Function body (a.b) => 1 -> SyntaxError: Invalid destructuring assignment target
+Function body ({a: 1}) => 1 -> SyntaxError: Invalid destructuring assignment target
+Function body (a, ...[b], c) => 1 -> SyntaxError: Rest parameter must be last formal parameter
+Function body (...a = 1) => 1 -> SyntaxError: Rest parameter may not have a default initializer
+Function body (a, b c) => 1 -> SyntaxError: Unexpected identifier 'c'
+Function body function f(a,a){"use strict"} -> SyntaxError: Duplicate parameter name not allowed in this context
+private method brand -> TypeError: Receiver must be an instance of class Priv
+private field read brand -> TypeError: Cannot read private member #x from an object whose class did not declare it
+private field write brand -> TypeError: Cannot write private member #x to an object whose class did not declare it
+private getter brand -> TypeError: Receiver must be an instance of class Priv
+private method write -> TypeError: Private method '#m' is not writable
+private setter-only read -> TypeError: '#s' was defined without a getter
+private getter-only write -> TypeError: '#g' was defined without a setter
+private in primitive -> TypeError: Cannot use 'in' operator to search for '#x' in 1
+private in string -> TypeError: Cannot use 'in' operator to search for '#x' in str
+static private method brand -> TypeError: Receiver must be class Priv
+static private field brand -> TypeError: Cannot read private member #sf from an object whose class did not declare it
+anonymous class brand -> TypeError: Receiver must be an instance of class anonymous
+call.call -> TypeError: Function.prototype.call.call is not a function
+apply.call -> TypeError: Function.prototype.apply.call is not a function
+call.apply -> TypeError: fcall.apply is not a function
+Reflect.apply call -> TypeError: Reflect.apply is not a function
+bind.call -> TypeError: Bind must be called on a function
+BigInt negative exponent -> RangeError: undefined must be positive
+BigInt asIntN -> RangeError: Invalid value: not (convertible to) a safe integer
 eval syntax -> SyntaxError: Unexpected end of input
 eval ReferenceError -> ReferenceError: zzz is not defined

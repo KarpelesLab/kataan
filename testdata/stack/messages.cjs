@@ -1,10 +1,6 @@
 // The messages V8 gives the common TypeErrors, RangeErrors,
 // ReferenceErrors and SyntaxErrors (`messages.cjs.expected`, recorded with
-// `node messages.cjs`). Each case prints `label -> Name: message`. (Left
-// out, still worded otherwise: `Function.prototype.call.call(1)`, which V8
-// words after the call site; a private method's brand check, which names
-// the class; `await` and an arrow's invalid parameters in a `Function`
-// body; V8's `undefined must be positive` for a negative BigInt exponent.)
+// `node messages.cjs`). Each case prints `label -> Name: message`.
 'use strict';
 const cases = [];
 function t(label, f) { cases.push([label, f]); }
@@ -211,6 +207,45 @@ for (const src of ['', ' ', '{', '[', '{x}', '{"a"}', '{"a" 1}', '{"a":1,}', '{"
   '{"a":1}\n\n  x', 'abcdefghijklmnopqrstuvwxyz', '[1,2,3,4,5,6,7,8,9,10,11,x]',
   'x123456789012345678901234567890 ', '"\u00e9" x', '\u00e9', '{"a":[1,2}', '{"a":1]', '[1',
   '{"a":1,', '"\\u12']) t('JSON.parse ' + JSON.stringify(src), () => { JSON.parse(src); });
+// Arrow parameters and `await` in a `Function` body (V8 points at the
+// parameter, the `await`).
+for (const src of [
+  'await 1', 'x = await 1', 'let x = await f()', 'for await (x of y);', '(a,a)=>1', '(1)=>1',
+  '(a, ...b,) => 1', '(x, ...y = 1) => 1', '(a.b) => 1', '({a: 1}) => 1', '(a, ...[b], c) => 1',
+  '(...a = 1) => 1', '(a, b c) => 1', 'function f(a,a){"use strict"}',
+]) t('Function body ' + src, () => { Function(src); });
+// Private members: brand checks name the class (`anonymous` for an
+// unnamed one), writes and missing accessor halves name the member.
+class Priv {
+  #m() {} #x = 1; get #g() { return 1; } set #s(v) {} static #sm() {} static #sf = 1;
+  static callM(o) { return o.#m(); } static getX(o) { return o.#x; } static setX(o) { o.#x = 2; }
+  static getG(o) { return o.#g; } static writeM(o) { o.#m = 1; } static readS(o) { return o.#s; }
+  static writeG(o) { o.#g = 1; } static has(o) { return #x in o; } static callSm(o) { return o.#sm(); }
+  static getSf(o) { return o.#sf; }
+}
+const Anon = class { #m() {} static callM(o) { return o.#m(); } };
+t('private method brand', () => Priv.callM({}));
+t('private field read brand', () => Priv.getX({}));
+t('private field write brand', () => Priv.setX({}));
+t('private getter brand', () => Priv.getG({}));
+t('private method write', () => Priv.writeM(new Priv()));
+t('private setter-only read', () => Priv.readS(new Priv()));
+t('private getter-only write', () => Priv.writeG(new Priv()));
+t('private in primitive', () => Priv.has(1));
+t('private in string', () => Priv.has('str'));
+t('static private method brand', () => Priv.callSm({}));
+t('static private field brand', () => Priv.getSf({}));
+t('anonymous class brand', () => Anon.callM({}));
+// `Function.prototype.call` / `apply` on no function: V8 names the call.
+const fcall = Function.prototype.call;
+t('call.call', () => Function.prototype.call.call(1));
+t('apply.call', () => Function.prototype.apply.call(1));
+t('call.apply', () => fcall.apply(2));
+t('Reflect.apply call', () => Reflect.apply(fcall, 3, []));
+t('bind.call', () => Function.prototype.bind.call(1));
+// BigInt: a negative exponent (V8 22's wording), a width out of range.
+t('BigInt negative exponent', () => 2n ** -1n);
+t('BigInt asIntN', () => BigInt.asIntN(-1, 1n));
 t('eval syntax', () => { eval('1 +'); });
 t('eval ReferenceError', () => { eval('zzz'); });
 for (const [label, f] of cases) {

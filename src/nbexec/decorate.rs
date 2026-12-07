@@ -257,12 +257,7 @@ impl Interp {
                     .as_handle()
                     .and_then(|h| self.realm.string_value(Handle::from_raw(h)))
                     .unwrap_or_default();
-                let desc = text
-                    .trim_start_matches('\0')
-                    .rsplit_once('@')
-                    .map_or(text.as_str(), |(d, _)| d)
-                    .trim_start_matches('\0');
-                let desc = String::from(desc);
+                let desc = String::from(crate::nbvm::private_ops::display_name(&text));
                 self.new_str(&desc)
             } else {
                 key
@@ -391,7 +386,7 @@ impl Interp {
         if self.realm.has_own(h, k) {
             return Ok(());
         }
-        let name = k.split('@').next().unwrap_or("").trim_start_matches('\0');
+        let name = crate::nbvm::private_ops::display_name(k);
         Err(self.type_error(&alloc::format!(
             "Cannot access private member {name} from an object whose class did not declare it"
         )))

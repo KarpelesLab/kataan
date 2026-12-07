@@ -73,7 +73,7 @@ pub mod msg_hint;
 pub(crate) mod native_call;
 pub(crate) mod num_switch;
 pub mod objlit;
-mod private_ops;
+pub(crate) mod private_ops;
 mod proxy_ops;
 pub mod source_map;
 pub mod srcpos;
@@ -3375,8 +3375,14 @@ fn private_brand(ctx: &mut Ctx, h: Handle, key: &str, write: bool) -> Result<(),
     if ctx.realm.has_own(h, key) {
         return Ok(());
     }
-    let name = key.split('@').next().unwrap_or("").trim_start_matches('\0');
-    let m = if write {
+    let name = private_ops::display_name(key);
+    let m = if let Some((is_static, class)) = private_ops::class_of(key) {
+        if is_static {
+            alloc::format!("Receiver must be class {class}")
+        } else {
+            alloc::format!("Receiver must be an instance of class {class}")
+        }
+    } else if write {
         alloc::format!(
             "Cannot write private member {name} to an object whose class did not declare it"
         )
@@ -3399,11 +3405,11 @@ fn private_get(ctx: &mut Ctx, funcs: &[FnProto], o: NanBox, k: NanBox) -> Result
             .get_property(h, key.with_suffix(":g").as_str())
             .unwrap_or(NanBox::undefined());
         if g.as_handle().is_none() {
-            let e = vm_error(
-                ctx,
-                "TypeError",
-                "'#' accessor was defined without a getter",
+            let m = alloc::format!(
+                "'{}' was defined without a getter",
+                private_ops::display_name(key.as_str())
             );
+            let e = vm_error(ctx, "TypeError", &m);
             return Err(VmError::Thrown(e));
         }
         return call_closure(ctx, funcs, g, &[], o);
@@ -3426,7 +3432,11 @@ fn private_set(
     private_brand(ctx, h, key.as_str(), true)?;
     match kind {
         PRIV_METHOD => {
-            let e = vm_error(ctx, "TypeError", "Private method is not writable");
+            let m = alloc::format!(
+                "Private method '{}' is not writable",
+                private_ops::display_name(key.as_str())
+            );
+            let e = vm_error(ctx, "TypeError", &m);
             Err(VmError::Thrown(e))
         }
         PRIV_ACCESSOR => {
@@ -3435,11 +3445,11 @@ fn private_set(
                 .get_property(h, key.with_suffix(":s").as_str())
                 .unwrap_or(NanBox::undefined());
             if st.as_handle().is_none() {
-                let e = vm_error(
-                    ctx,
-                    "TypeError",
-                    "'#' accessor was defined without a setter",
+                let m = alloc::format!(
+                    "'{}' was defined without a setter",
+                    private_ops::display_name(key.as_str())
                 );
+                let e = vm_error(ctx, "TypeError", &m);
                 return Err(VmError::Thrown(e));
             }
             call_closure(ctx, funcs, st, &[v], o).map(|_| ())
@@ -28228,9 +28238,9 @@ impl Compiler {
             let ctor_b = self.bind_hidden_cell(CTOR_NAME, true, false)?;
             let proto_b = self.bind_hidden_cell(PROTO_NAME, true, false)?;
             // A fresh private name per `#name` the body declares.
-            let mut private_kinds: Vec<(String, u8)> = Vec::new();
+            let mut private_kinds: Vec<(String, u8, bool)> = Vec::new();
             for m in &class.body {
-                let (n, kind) = match m {
+                let (n, kind, is_static) = match m {
                     ClassMember::Method(m) => match &m.key {
                         PropertyKey::Private(n) => (
                             n,
@@ -28239,25 +28249,39 @@ impl Compiler {
                             } else {
                                 PRIV_METHOD
                             },
+                            m.is_static,
                         ),
                         _ => continue,
                     },
                     ClassMember::Field(f) => match &f.key {
-                        PropertyKey::Private(n) => (n, PRIV_FIELD),
+                        PropertyKey::Private(n) => (n, PRIV_FIELD, f.is_static),
                         _ => continue,
                     },
                     ClassMember::StaticBlock { .. } => continue,
                 };
-                if !private_kinds.iter().any(|(x, _)| x == &**n) {
-                    private_kinds.push((String::from(&**n), kind));
+                if !private_kinds.iter().any(|(x, ..)| x == &**n) {
+                    private_kinds.push((String::from(&**n), kind, is_static));
                 }
             }
-            for (n, kind) in &private_kinds {
+            for (n, kind, is_static) in &private_kinds {
                 let b = self.bind_hidden_cell(&private_binding(n), true, false)?;
                 let k = self.alloc();
+                // (A method's or accessor's name carries its class's name and
+                // whether it is static, for V8's brand-check message: see
+                // `private_ops::class_of`.)
+                let name = if *kind == PRIV_FIELD {
+                    n.clone()
+                } else {
+                    alloc::format!(
+                        "{n}{}{}{}",
+                        private_ops::CLASS_SEP,
+                        if *is_static { 's' } else { 'i' },
+                        inner.as_deref().unwrap_or("anonymous")
+                    )
+                };
                 self.ops.push(Op::NewPrivateName {
                     dst: k,
-                    name: n.clone(),
+                    name,
                     kind: *kind,
                 });
                 self.write_var(b, k);

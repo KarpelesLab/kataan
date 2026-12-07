@@ -330,6 +330,45 @@ fn innermost<'a>(hints: &'a [MsgHint], pc: u32, kinds: &[HintKind]) -> Option<&'
         .max_by_key(|h| (h.start, core::cmp::Reverse(h.end)))
 }
 
+/// The text of the script call that reached a built-in forwarding a call
+/// (`Function.prototype.call` / `apply`, directly or through
+/// `Reflect.apply`, which keeps no record), as V8 names it when the callee
+/// that built-in was given is no function: `None` when another built-in is
+/// on the way (V8 then describes the value).
+#[must_use]
+pub fn forwarded_call_text(realm: &Realm) -> Option<String> {
+    use crate::realm::FrameRec;
+    let frames = &realm.vm_frames;
+    let mut site = realm.vm_site;
+    let mut i = frames.len();
+    while i > 0 {
+        i -= 1;
+        let f = &frames[i];
+        if f.flags & FrameRec::NATIVE != 0 {
+            let name = f
+                .callee
+                .as_handle()
+                .map(Handle::from_raw)
+                .and_then(|h| realm.get_property(h, "name"))
+                .filter(|v| realm.type_of_value(*v) == "string")
+                .map(|v| realm.to_display_string(v));
+            if !matches!(
+                name.as_deref(),
+                Some("call" | "apply" | "bound call" | "bound apply")
+            ) {
+                return None;
+            }
+            site = frames.get(i.checked_sub(1)?)?.site;
+            continue;
+        }
+        let (hints, pc) = super::stack_trace::site_hints_at(realm, i, site)?;
+        return innermost(&hints, pc, &[HintKind::Call])
+            .filter(|h| !h.text.is_empty())
+            .map(|h| String::from(&*h.text));
+    }
+    None
+}
+
 /// The plain message of a TDZ check (`Op::CheckTdz`).
 pub(crate) const TDZ_MSG: &str = "Cannot access a lexical binding before initialization";
 
