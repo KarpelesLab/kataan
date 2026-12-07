@@ -2676,6 +2676,12 @@ const CTOR_KEY: &str = "\u{0}ctor";
 /// Like `CTOR_KEY` it uses a `\u{0}` prefix so it is non-enumerable / invisible to
 /// `Object.keys`, `getOwnPropertyNames`, `for-in`, and `JSON.stringify`.
 pub(crate) const ERROR_DATA: &str = "\u{0}errordata";
+/// The native error class an error was made by, as V8 keeps it past its
+/// prototype (`util.inspect` names a null-prototype `URIError` cut at the
+/// depth limit `[URIError: null prototype]`): the index in [`ERROR_NAMES`]
+/// of the class whose intrinsic prototype the error left (noted by
+/// [`Interp::note_error_class`]); absent while it has not (`Error`).
+pub(crate) const ERROR_CLASS: &str = "\u{0}errclass";
 /// Reserved hidden keys for an eager generator's result object: the buffer of
 /// yielded values and the current `next()` cursor.
 /// Sentinel description for a `Symbol()` created with no argument (so its
@@ -7751,6 +7757,48 @@ impl Interp {
         let err = self.make_error(id, message);
         self.error_ctor_skip = None;
         err
+    }
+
+    /// Notes the native error class of the error `obj` whose prototype is
+    /// about to change from `current` (see [`ERROR_CLASS`]): the class whose
+    /// intrinsic prototype `current` is, other than `Error`'s — a subclass's
+    /// instance stays an `Error`, as in V8. (Kept here rather than at
+    /// creation, which no error then pays for.)
+    pub(crate) fn note_error_class(&mut self, obj: Handle, current: Option<Handle>) {
+        let Some(current) = current else {
+            return;
+        };
+        if !self.realm.has_own(obj, ERROR_DATA) || self.realm.has_own(obj, ERROR_CLASS) {
+            return;
+        }
+        for i in 1..ERROR_NAMES.len() {
+            let proto = self
+                .error_ctor_cached(i)
+                .and_then(|c| c.as_handle())
+                .and_then(|c| self.realm.get_property(Handle::from_raw(c), "prototype"))
+                .and_then(|p| p.as_handle());
+            if proto == Some(current.to_raw()) {
+                self.realm
+                    .set_hidden_property(obj, ERROR_CLASS, NanBox::number(i as f64));
+                return;
+            }
+        }
+    }
+
+    /// The native error class V8 names the error `v` by past its prototype
+    /// (see [`ERROR_CLASS`]): `None` for no error.
+    #[must_use]
+    pub fn error_class_name(&self, v: NanBox) -> Option<&'static str> {
+        let h = v.as_handle().map(Handle::from_raw)?;
+        if !self.realm.has_own(h, ERROR_DATA) {
+            return None;
+        }
+        let i = self
+            .realm
+            .get_property(h, ERROR_CLASS)
+            .and_then(|n| n.as_number())
+            .map_or(0, |n| n as usize);
+        Some(ERROR_NAMES.get(i).copied().unwrap_or("Error"))
     }
 
     /// Allocates a heap string and returns its boxed handle.

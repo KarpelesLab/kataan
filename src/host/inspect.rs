@@ -64,6 +64,17 @@ fn probes(interp: &mut Interp) -> NanBox {
         }
     });
     interp.realm_mut().set_property(nat, "kind", kind);
+    // (The native class an error was made by: `URIError`.)
+    let error_class = interp.register_fn("errorClass", 1, |cx, _this, args| {
+        let v = args.first().copied().unwrap_or_else(NanBox::undefined);
+        match cx.interp_mut().error_class_name(v) {
+            Some(k) => Ok(cx.string(k)),
+            None => Ok(NanBox::undefined()),
+        }
+    });
+    interp
+        .realm_mut()
+        .set_property(nat, "errorClass", error_class);
     let proxy = interp.register_fn("proxy", 1, |cx, _this, args| {
         let v = args.first().copied().unwrap_or_else(NanBox::undefined);
         let Some(h) = v.as_handle().map(Handle::from_raw) else {

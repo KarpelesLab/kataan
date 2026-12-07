@@ -569,6 +569,7 @@ impl Interp {
             }
             cur = self.realm.object_proto(p);
         }
+        self.note_error_class(obj, current);
         self.realm.set_object_proto(obj, proto);
         Ok(true)
     }

@@ -1,0 +1,18 @@
+URIError -> { a: { b: { c: [URIError: null prototype] } } }
+TypeError -> { a: { b: { c: [TypeError: null prototype] } } }
+Error -> { a: { b: { c: [Error: null prototype] } } }
+subclass of Error -> { a: { b: { c: [Error: null prototype] } } }
+subclass of TypeError -> { a: { b: { c: [Error: null prototype] } } }
+AggregateError -> { a: { b: { c: [AggregateError: null prototype] } } }
+EvalError via __proto__ -> { a: { b: { c: [EvalError: null prototype] } } }
+SyntaxError via Reflect -> { a: { b: { c: [SyntaxError: null prototype] } } }
+RangeError, then another prototype -> { a: { b: { c: [RangeError: null prototype] } } }
+stack overflow -> { a: { b: { c: [RangeError: null prototype] } } }
+engine ReferenceError -> { a: { b: { c: [ReferenceError: null prototype] } } }
+Object.create(Error.prototype) -> { a: { b: { c: [Object: null prototype] } } }
+[Error: null prototype]: top
+[Error: null prototype]: top
+[URIError: null prototype]
+[Error: null prototype]: deep
+{ a: { b: { c: [TypeError: null prototype] } } }
+[Object: null prototype] {} true

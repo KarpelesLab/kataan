@@ -400,7 +400,7 @@
   // The engine's class name for an object whose prototype chain names none.
   function internalName(o) {
     var k = kindOf(o);
-    if (k === 'Error') return 'Error';
+    if (k === 'Error') return nat.errorClass(o) || 'Error';
     if (typeof o === 'function') return 'Function';
     if (isArray(o)) return 'Array';
     return k && k !== 'Arguments' ? k : 'Object';
