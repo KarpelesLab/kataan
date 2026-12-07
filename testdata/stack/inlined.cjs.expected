@@ -1,0 +1,36 @@
+Error: method
+    at P.b (<dir>/inlined.cjs:31:34)
+    at viaMethod (<dir>/inlined.cjs:42:37)
+    at hot (<dir>/inlined.cjs:21:17)
+    at Object.<anonymous> (<dir>/inlined.cjs:43:1)
+Error: method
+    at Q.b (<dir>/inlined.cjs:31:34)
+    at viaSub (<dir>/inlined.cjs:44:34)
+    at hot (<dir>/inlined.cjs:21:17)
+    at Object.<anonymous> (<dir>/inlined.cjs:45:1)
+Error: literal
+    at Object.m (<dir>/inlined.cjs:39:44)
+    at viaLiteral (<dir>/inlined.cjs:46:38)
+    at hot (<dir>/inlined.cjs:21:17)
+    at Object.<anonymous> (<dir>/inlined.cjs:47:1)
+TypeError: Cannot read properties of null (reading 'x')
+    at P.t (<dir>/inlined.cjs:32:32)
+    at viaThrow (<dir>/inlined.cjs:48:36)
+    at hot (<dir>/inlined.cjs:21:17)
+    at Object.<anonymous> (<dir>/inlined.cjs:49:1)
+Error: getter
+    at get g (<dir>/inlined.cjs:33:39)
+    at viaGetter (<dir>/inlined.cjs:50:46)
+    at hot (<dir>/inlined.cjs:21:17)
+    at Object.<anonymous> (<dir>/inlined.cjs:51:1)
+Error: ctor
+    at new V (<dir>/inlined.cjs:40:51)
+    at viaNew (<dir>/inlined.cjs:52:32)
+    at hot (<dir>/inlined.cjs:21:17)
+    at Object.<anonymous> (<dir>/inlined.cjs:53:1)
+Error: method
+    at P.b (<dir>/inlined.cjs:31:34)
+    at P.outer (<dir>/inlined.cjs:34:26)
+    at viaNested (<dir>/inlined.cjs:54:37)
+    at hot (<dir>/inlined.cjs:21:17)
+    at Object.<anonymous> (<dir>/inlined.cjs:55:1)

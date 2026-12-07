@@ -178,6 +178,7 @@ impl Realm {
             vm_callee_stack: fresh.vm_callee_stack,
             vm_frames: fresh.vm_frames,
             vm_site: fresh.vm_site,
+            vm_site_regs: fresh.vm_site_regs,
             vm_stack_patch: fresh.vm_stack_patch,
             vm_resumed: fresh.vm_resumed,
             vm_throw_at: fresh.vm_throw_at,

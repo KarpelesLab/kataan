@@ -109,6 +109,14 @@ fn deep_compiled_frames_match_node() {
     check("compiled.cjs");
 }
 
+/// Callees a hot caller's compiled body inlined: a method (`at P.b`, also
+/// one inherited by a subclass's instance), an object literal's method, a
+/// getter, a constructor, a method an inlined method inlined.
+#[test]
+fn inlined_frames_match_node() {
+    check("inlined.cjs");
+}
+
 /// The columns V8 gives throwing expressions: operators, assignments,
 /// template substitutions, iteration, destructuring, class heritage.
 #[test]

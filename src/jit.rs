@@ -6065,18 +6065,35 @@ impl JitProto {
     /// body that inlined nothing. (Stack traces: `nbvm::stack_trace`.)
     #[must_use]
     pub(crate) fn inline_chain(&self, pc: usize) -> Vec<(u32, usize)> {
+        self.inline_walk(pc)
+            .into_iter()
+            .map(|(f, p, _)| (f, p))
+            .collect()
+    }
+
+    /// The bytecode a generic body was lowered from (empty for another).
+    #[must_use]
+    pub(crate) fn ops(&self) -> &[crate::nbvm::Op] {
+        self.bytecode.as_deref().unwrap_or(&[])
+    }
+
+    /// [`Self::inline_chain`], each entry with the body pc of the
+    /// `Op::InlineGuard` that opened its inlined activation (`usize::MAX`
+    /// for the function's own, or none found).
+    #[must_use]
+    pub(crate) fn inline_walk(&self, pc: usize) -> Vec<(u32, usize, usize)> {
         let (Some(m), Some(ops)) = (&self.pc_map, self.bytecode.as_deref()) else {
-            return alloc::vec![(u32::MAX, pc)];
+            return alloc::vec![(u32::MAX, pc, usize::MAX)];
         };
         let mut chain = Vec::new();
         let mut p = pc;
         loop {
             match m.2.get(p).copied() {
                 Some(src) if src != inline::NO_SRC => {
-                    chain.push(((src >> 32) as u32, (src & 0xffff_ffff) as usize));
+                    chain.push(((src >> 32) as u32, (src & 0xffff_ffff) as usize, usize::MAX));
                 }
                 _ => {
-                    chain.push((u32::MAX, self.orig_pc(p)));
+                    chain.push((u32::MAX, self.orig_pc(p), usize::MAX));
                     return chain;
                 }
             }
@@ -6097,9 +6114,14 @@ impl JitProto {
                 }
             };
             match guard {
-                Some(g) => p = g,
+                Some(g) => {
+                    if let Some(last) = chain.last_mut() {
+                        last.2 = g;
+                    }
+                    p = g;
+                }
                 None => {
-                    chain.push((u32::MAX, usize::MAX));
+                    chain.push((u32::MAX, usize::MAX, usize::MAX));
                     return chain;
                 }
             }

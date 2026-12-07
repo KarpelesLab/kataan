@@ -6902,11 +6902,12 @@ fn call_with_inner(
                 .is_some_and(|f| f.func as usize == id)
                 .then(|| ctx.realm.vm_frames.pop())
                 .flatten();
-            let site = ctx.realm.vm_site;
+            let (site, regs) = (ctx.realm.vm_site, ctx.realm.vm_site_regs);
             if own.is_some()
                 && let Some(caller) = ctx.realm.vm_frames.last()
             {
                 ctx.realm.vm_site = caller.site;
+                ctx.realm.vm_site_regs = caller.regs;
             }
             let msg = if proto.name.is_empty() {
                 String::from("Class constructor cannot be invoked without 'new'")
@@ -6921,6 +6922,7 @@ fn call_with_inner(
                 ctx.realm.vm_frames.push(f);
             }
             ctx.realm.vm_site = site;
+            ctx.realm.vm_site_regs = regs;
             return Err(VmError::Thrown(e));
         }
         // A hot function with Int/Float-tier native code runs on its

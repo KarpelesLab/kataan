@@ -216,6 +216,11 @@ pub struct FrameRec {
     /// The function value called, when the call site knew it (`undefined`
     /// otherwise): a trace names a method by its closure's `name`.
     pub callee: NanBox,
+    /// With a compiled-code [`Self::site`]: the register window of the
+    /// compiled activation it is an op of (`0` unknown), which holds the
+    /// receivers and callees of the calls it inlined (see
+    /// [`Realm::vm_site_regs`]).
+    pub regs: u64,
 }
 
 impl FrameRec {
@@ -894,6 +899,10 @@ pub struct Realm {
     /// op noted, encoded as [`FrameRec::site`] (`0`: none noted since it
     /// was entered).
     pub vm_site: u64,
+    /// The register window (its address; `0` unknown) of the compiled
+    /// activation whose op [`Self::vm_site`] names, noted with it: a stack
+    /// trace reads an inlined call's receiver and callee from it.
+    pub vm_site_regs: u64,
     /// An engine-thrown error whose innermost frame's position is the op
     /// that throws it (unknown when it was made): the error's raw handle and
     /// the [`Self::vm_frames`] depth of that frame. The frame's unwinding
@@ -1328,6 +1337,7 @@ impl Realm {
         let mark = self.vm_frames.len();
         if let Some(l) = self.vm_frames.last_mut() {
             l.site = site;
+            l.regs = self.vm_site_regs;
         }
         self.vm_frames.push(FrameRec {
             func,
@@ -1335,6 +1345,7 @@ impl Realm {
             site: 0,
             this,
             callee,
+            regs: 0,
         });
         self.vm_site = 0;
         (mark, site)
@@ -1372,6 +1383,7 @@ impl Realm {
     pub fn pop_frame(&mut self, (mark, site): (usize, u64)) {
         self.vm_frames.truncate(mark);
         self.vm_site = site;
+        self.vm_site_regs = self.vm_frames.last().map_or(0, |f| f.regs);
     }
 
     /// Fills in the innermost frame position of the engine-thrown error
@@ -1455,6 +1467,7 @@ impl Realm {
             vm_callee_stack: Vec::new(),
             vm_frames: Vec::new(),
             vm_site: 0,
+            vm_site_regs: 0,
             vm_stack_patch: None,
             vm_resumed: None,
             vm_throw_at: (0, 0, 0),

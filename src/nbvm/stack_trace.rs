@@ -61,7 +61,8 @@ impl FnDebug {
 
 /// Values per captured frame in the raw array: the function id (`-1` for an
 /// eval body), the pc (`-1` unknown; an eval body's line), the flags, the
-/// receiver, an eval body's column, and the callee.
+/// receiver, an eval body's column (an inlined accessor's name, from its
+/// op), and the callee.
 const SLOTS: usize = 6;
 
 /// The default `Error.stackTraceLimit`.
@@ -92,6 +93,56 @@ fn op_site_chain(site: u64) -> Option<Vec<(u32, usize)>> {
     {
         None
     }
+}
+
+/// [`op_site_chain`] of `site`, each entry with its raw-array values
+/// `(this, callee, flags, name)` — an inlined activation's read from the
+/// register window `regs` (see `jit_tier::site_frames`), none for the
+/// body's own. `None` for no compiled-code site.
+fn op_site_frames(
+    realm: &mut Realm,
+    site: u64,
+    regs: u64,
+) -> Option<Vec<(u32, usize, [NanBox; 4])>> {
+    if site & 1 == 0 {
+        return None;
+    }
+    #[cfg(all(feature = "jit", jit_native))]
+    {
+        super::jit_tier::site_frames(realm, site, regs)
+    }
+    #[cfg(not(all(feature = "jit", jit_native)))]
+    {
+        let _ = (realm, regs);
+        None
+    }
+}
+
+/// The flag of an inlined method call's raw frame whose callee is unknown
+/// (`jit_tier::InlineAct::METHOD`): its name is the property of its receiver
+/// (or a prototype) that holds a closure of its function, looked up when
+/// the trace is formatted; without one, the receiver is not shown.
+const INLINED_METHOD: u32 = 1 << 8;
+#[cfg(all(feature = "jit", jit_native))]
+const _: () = assert!(INLINED_METHOD == super::jit_tier::InlineAct::METHOD);
+
+/// The key of the data property of `this` or its prototypes holding a
+/// closure of function `func` (nothing runs: accessors are not called).
+fn method_key(realm: &Realm, this: NanBox, func: u32) -> Option<String> {
+    let mut h = Handle::from_raw(this.as_handle()?);
+    for _ in 0..64 {
+        for k in realm.own_property_names(h).unwrap_or_default() {
+            if let Some(v) = realm.get_property(h, &k)
+                && v.as_handle()
+                    .and_then(|f| realm.vm_function(Handle::from_raw(f)))
+                    .is_some_and(|(f, _)| f == func)
+            {
+                return Some(k);
+            }
+        }
+        h = realm.object_proto(h)?;
+    }
+    None
 }
 
 /// The pc of an activation of `caller` that entered `callee` by a compiled
@@ -446,25 +497,27 @@ pub fn capture(
         // A compiled-code site: the activations its op runs in. Those of
         // inlined callees (and of a compiled activation a compiled caller
         // entered with no record of its own) come before the record's.
-        if let Some(chain) = op_site_chain(site) {
-            let (own, own_pc) = chain.last().copied().unwrap_or((u32::MAX, usize::MAX));
+        let regs = if i + 1 == n {
+            realm.vm_site_regs
+        } else {
+            f.regs
+        };
+        if let Some(chain) = op_site_frames(realm, site, regs) {
+            let (own, own_pc) = chain.last().map_or((u32::MAX, usize::MAX), |e| (e.0, e.1));
             let ours = own == f.func && !is_eval;
             let extra = if ours {
                 &chain[..chain.len() - 1]
             } else {
                 &chain[..]
             };
-            for &(func, p) in extra {
+            for &(func, p, [this, callee, flags, name]) in extra {
                 if vals.len() >= limit * SLOTS {
                     break;
                 }
-                vals.extend_from_slice(&frame_vals(
-                    func,
-                    u32::try_from(p).ok(),
-                    0,
-                    NanBox::undefined(),
-                    NanBox::undefined(),
-                ));
+                let mut v = frame_vals(func, u32::try_from(p).ok(), 0, this, callee);
+                v[2] = flags;
+                v[4] = name;
+                vals.extend_from_slice(&v);
             }
             pc = if ours {
                 u32::try_from(own_pc).ok()
@@ -869,7 +922,18 @@ pub fn frames_of(
             .filter(|v| realm.type_of_value(*v) == "string")
             .map(|v| realm.to_display_string(v))
             .or_else(|| realm.vm_fn_name(id).and_then(|h| realm.string_value(h)))
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            // (An inlined accessor's, by its op.)
+            .or_else(|| {
+                c[4].as_handle()
+                    .and_then(|h| realm.string_value(Handle::from_raw(h)))
+            });
+        if flags & INLINED_METHOD != 0 && info.function_name.is_none() {
+            info.function_name = method_key(realm, this, id);
+            if info.function_name.is_none() {
+                info.is_toplevel = true;
+            }
+        }
         let debug = realm.vm_fn_pos.get(id as usize);
         let origin = debug.and_then(|d| d.origin.as_deref());
         // (An activation whose position nobody noted shows none.)

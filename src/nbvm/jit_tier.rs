@@ -617,6 +617,8 @@ fn run_compiled_at(
         // SAFETY: as above.
         #[allow(unsafe_code)]
         let frames = unsafe { (*st).frames };
+        // (Its window, until an op of its notes it: see `note_cache_site`.)
+        ctx.realm.vm_site_regs = window.as_ptr() as u64;
         let raw = jit.call_frame_raw(ctx_ptr, window, entry);
         // Every activation the body pushed (calls, inlined calls) is gone.
         #[allow(unsafe_code)]
@@ -2394,7 +2396,7 @@ pub(crate) fn jit_helper_iter_next(
     // trace made under it.)
     // SAFETY: the calling `JitProto`'s owned bytecode.
     #[allow(unsafe_code)]
-    note_jit_site(ctx, funcs, unsafe { &*op });
+    note_jit_site(ctx, funcs, regs.as_mut_ptr().cast(), unsafe { &*op });
     let r = match super::gen_fast::jit_for_of_step(ctx, funcs, regs, done, iter, next) {
         Some(r) => r,
         None => super::vm_iter_step(ctx, funcs, regs, done, iter, next),
@@ -2604,7 +2606,7 @@ pub(crate) fn patch_cache_throw(ctx: &mut Ctx, funcs: &[FnProto], cache: usize, 
 
 /// [`note_jit_site`] from a helper's raw context, before the helper takes
 /// its own borrow of it.
-fn note_jit_site_raw(ctx: *mut core::ffi::c_void, op: &Op) {
+fn note_jit_site_raw(ctx: *mut core::ffi::c_void, regs: *mut u64, op: &Op) {
     // SAFETY: the helper's live `Ctx`, not otherwise borrowed: this borrow
     // ends before the helper takes its own.
     #[allow(unsafe_code)]
@@ -2615,17 +2617,20 @@ fn note_jit_site_raw(ctx: *mut core::ffi::c_void, op: &Op) {
     // SAFETY: `jit_funcs` outlives this call (borrowed down the call tree).
     #[allow(unsafe_code)]
     let funcs = unsafe { &*funcs };
-    note_jit_site(ctx, funcs, op);
+    note_jit_site(ctx, funcs, regs, op);
 }
 
 /// Notes the op `op` compiled code hands back as where the innermost
 /// activation is (`Realm::vm_site`): its address, tagged (see
 /// [`crate::realm::FrameRec::site`]), which a stack capture maps to the
 /// function and pc — and the inlined activations — it belongs to through
-/// the bodies registered as they were compiled ([`resolve_op_site`]).
+/// the bodies registered as they were compiled ([`resolve_op_site`]); and
+/// that activation's register window `regs` (`Realm::vm_site_regs`), where
+/// the capture finds the receivers of the calls it inlined.
 #[inline]
-fn note_jit_site(ctx: &mut Ctx, _funcs: &[FnProto], op: &Op) {
+fn note_jit_site(ctx: &mut Ctx, _funcs: &[FnProto], regs: *mut u64, op: &Op) {
     ctx.realm.vm_site = (core::ptr::from_ref(op) as usize as u64) | 1;
+    ctx.realm.vm_site_regs = regs as u64;
 }
 
 /// The activations an op of compiled code at address `addr` (a tagged site
@@ -2773,6 +2778,10 @@ pub(crate) fn native_chain(
 #[inline(always)]
 pub(crate) fn note_cache_site(ctx: &mut Ctx, cache: usize) {
     ctx.realm.vm_site = (cache as u64) | 3;
+    // (A property helper has no register window at hand: the one noted
+    // last stays, most often this activation's own. A capture keeps only
+    // what it reads there that names the inlined function: see
+    // `inline_acts`.)
 }
 
 /// The activations the property site whose inline cache is at `cache` runs
@@ -2792,6 +2801,157 @@ pub(crate) fn resolve_cache_site(cache: usize) -> Option<alloc::vec::Vec<(u32, u
         }
         Some(chain)
     })
+}
+
+/// An inlined activation as a stack trace shows it ([`site_frames`]).
+#[derive(Clone, Debug)]
+pub(crate) struct InlineAct {
+    /// Its receiver (`undefined` when it is a plain call's, or unknown).
+    pub this: NanBox,
+    /// The function called (`undefined` when unknown).
+    pub callee: NanBox,
+    /// `FrameRec::CONSTRUCT` for an inlined `new`; [`Self::METHOD`] for a
+    /// method call whose callee is not at hand (its name is the receiver's
+    /// property holding the function, looked up when the trace is
+    /// formatted); else `0`.
+    pub flags: u32,
+    /// An inlined accessor's name (`get key` / `set key`), from its op.
+    pub accessor: Option<(&'static str, alloc::string::String)>,
+}
+
+impl InlineAct {
+    /// See [`Self::flags`].
+    pub(crate) const METHOD: u32 = 1 << 8;
+}
+
+/// The activations the compiled-code site word `site` (an `op address |
+/// 0b01` or a `cache address | 0b11`) runs in, as [`resolve_op_site`]
+/// gives them, each with what a stack trace shows of it as its raw array
+/// holds that (`this`, callee, flags, an accessor's name; nothing for the
+/// body's own activation, the last). For an inlined one: the receiver and callee
+/// of the call op its guard inlined, read from `regs` — the register window
+/// of the compiled activation whose op it is ([`Realm::vm_site_regs`]),
+/// each word bounds-checked against the live register stack. A callee read
+/// is kept only when it is a closure of the inlined function; a method
+/// call's receiver is kept to be checked when the trace is formatted (no
+/// lookup here: a capture stays cheap). One walk of the body's pc maps.
+pub(crate) fn site_frames(
+    realm: &mut crate::realm::Realm,
+    site: u64,
+    regs: u64,
+) -> Option<alloc::vec::Vec<(u32, usize, [NanBox; 4])>> {
+    let (own, j, pc) = if site & 3 == 3 {
+        let cache = usize::try_from(site & !3).ok()?;
+        let bodies: alloc::vec::Vec<(u32, Rc<crate::jit::JitProto>)> = BODIES.with(|b| {
+            b.borrow()
+                .values()
+                .filter_map(|e| Some((e.1, e.2.upgrade()?)))
+                .collect()
+        });
+        bodies
+            .into_iter()
+            .find_map(|(func, j)| Some((func, j.clone(), j.cache_site_pc(cache)?)))?
+    } else {
+        let addr = usize::try_from(site & !1).ok()?;
+        let (lo, _, func, j) = registered_body(addr)?;
+        (func, j, (addr - lo) / core::mem::size_of::<Op>())
+    };
+    let walk = j.inline_walk(pc);
+    let ops = j.ops();
+    // A register of the window, when it is one of the live register stack's
+    // words (each a value the collector roots).
+    let read = |r: u16| -> Option<NanBox> {
+        if regs == 0 || !regs.is_multiple_of(8) {
+            return None;
+        }
+        let p = STACK_PTR.with(core::cell::Cell::get);
+        if p.is_null() {
+            return None;
+        }
+        let at = usize::try_from(regs)
+            .ok()?
+            .checked_add(usize::from(r) * 8)?;
+        // SAFETY: `p` is this thread's live stack; a capture runs while the
+        // compiled activation owning `regs` is suspended in a call, and every
+        // word of `base..top` is an initialized value (see `JitStack`).
+        #[allow(unsafe_code)]
+        unsafe {
+            let (base, top) = ((*p).base as usize, (*p).top as usize);
+            (at >= base && at + 8 <= top).then(|| NanBox::from_bits((at as *const u64).read()))
+        }
+    };
+    let is_closure_of = |realm: &crate::realm::Realm, v: NanBox, func: u32| {
+        v.as_handle()
+            .and_then(|h| realm.vm_function(Handle::from_raw(h)))
+            .is_some_and(|(f, _)| f == func)
+    };
+    let last = walk.len().saturating_sub(1);
+    let mut out = alloc::vec::Vec::with_capacity(walk.len());
+    for (k, &(func, at, g)) in walk.iter().enumerate() {
+        let mut act = InlineAct {
+            this: NanBox::undefined(),
+            callee: NanBox::undefined(),
+            flags: 0,
+            accessor: None,
+        };
+        let call = match ops.get(g) {
+            Some(Op::InlineGuard { call, .. }) => ops.get(*call),
+            _ => None,
+        };
+        match call {
+            Some(Op::CallMethod { recv, .. }) => {
+                if let Some(t) = read(*recv).filter(|t| t.as_handle().is_some()) {
+                    act.this = t;
+                    act.flags = InlineAct::METHOD;
+                }
+            }
+            Some(Op::CallWithMethod { callee, recv, .. }) => {
+                if let (Some(c), Some(t)) = (read(*callee), read(*recv))
+                    && is_closure_of(realm, c, func)
+                {
+                    act.this = t;
+                    act.callee = c;
+                }
+            }
+            Some(Op::CallValue { callee, .. }) => {
+                if let Some(c) = read(*callee).filter(|&c| is_closure_of(realm, c, func)) {
+                    act.callee = c;
+                }
+            }
+            Some(Op::Construct { ctor, .. } | Op::SuperCallArgs { ctor, .. }) => {
+                act.flags = crate::realm::FrameRec::CONSTRUCT;
+                if let Some(c) = read(*ctor).filter(|&c| is_closure_of(realm, c, func)) {
+                    act.callee = c;
+                }
+            }
+            // (An accessor's frame shows no receiver: `at get x`.)
+            Some(Op::GetProp { key, .. }) => act.accessor = Some(("get ", key.clone())),
+            Some(Op::SetProp { key, .. } | Op::SetPropStrict { key, .. }) => {
+                act.accessor = Some(("set ", key.clone()));
+            }
+            _ => {}
+        }
+        // (As a stack capture's raw array holds it: `this`, the callee,
+        // the flags, an accessor's name.)
+        let name = match &act.accessor {
+            Some((prefix, key)) => {
+                NanBox::handle(realm.new_string(&alloc::format!("{prefix}{key}")).to_raw())
+            }
+            None => NanBox::number(0.0),
+        };
+        let func = if k == last { own } else { func };
+        out.push((
+            func,
+            at,
+            [
+                act.this,
+                act.callee,
+                NanBox::number(f64::from(act.flags)),
+                name,
+            ],
+        ));
+    }
+    Some(out)
 }
 
 fn live_bodies() -> alloc::vec::Vec<Rc<crate::jit::JitProto>> {
@@ -2856,7 +3016,7 @@ pub(crate) fn jit_helper_exec_op(
     #[allow(unsafe_code)]
     let op = unsafe { &*op };
     if !matches!(op, Op::LoadGlobal { .. } | Op::StoreGlobal { .. }) {
-        note_jit_site(ctx, funcs, op);
+        note_jit_site(ctx, funcs, regs.as_mut_ptr().cast(), op);
     }
     // Direct forms of the hottest handed-back ops — each exactly its
     // interpreter arm, without setting up a one-op frame.
@@ -4396,7 +4556,7 @@ pub(crate) fn jit_helper_call_method(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
-    note_jit_site_raw(ctx_raw, op);
+    note_jit_site_raw(ctx_raw, regs_raw, op);
     if let Op::CallMethod {
         dst,
         recv,
@@ -4560,7 +4720,7 @@ pub(crate) fn jit_helper_coll_call(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
-    note_jit_site_raw(ctx_raw, op);
+    note_jit_site_raw(ctx_raw, regs_raw, op);
     let Op::CallMethod {
         dst, recv, args, ..
     } = op
@@ -4610,7 +4770,7 @@ pub(crate) fn jit_helper_hof_call(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
-    note_jit_site_raw(ctx_raw, op);
+    note_jit_site_raw(ctx_raw, regs_raw, op);
     let Op::CallMethod {
         dst, recv, args, ..
     } = op
@@ -4671,7 +4831,7 @@ pub(crate) fn jit_helper_concat(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
-    note_jit_site_raw(ctx_raw, op);
+    note_jit_site_raw(ctx_raw, regs_raw, op);
     let Op::Concat { dst, parts } = op else {
         return 1;
     };
@@ -4719,7 +4879,7 @@ pub(crate) fn jit_helper_str_call(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
-    note_jit_site_raw(ctx_raw, op);
+    note_jit_site_raw(ctx_raw, regs_raw, op);
     let (dst, recv, args) = match op {
         Op::CallMethod {
             dst, recv, args, ..
@@ -4832,7 +4992,7 @@ pub(crate) fn jit_helper_gen_native_finish(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
-    note_jit_site_raw(ctx_raw, op);
+    note_jit_site_raw(ctx_raw, regs_raw, op);
     // SAFETY: see the function contract.
     #[allow(unsafe_code)]
     let ctx = unsafe { &mut *(ctx_raw as *mut Ctx) };
@@ -4960,7 +5120,7 @@ fn gen_call(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
-    note_jit_site_raw(ctx_raw, op);
+    note_jit_site_raw(ctx_raw, regs_raw, op);
     let Op::CallMethod {
         dst, recv, args, ..
     } = op
@@ -5059,7 +5219,7 @@ pub(crate) fn jit_helper_call_with_method(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
-    note_jit_site_raw(ctx_raw, op);
+    note_jit_site_raw(ctx_raw, regs_raw, op);
     let Op::CallWithMethod {
         dst,
         callee,
@@ -5175,8 +5335,8 @@ pub(crate) fn jit_helper_call_native_got(
         // SAFETY: see the function contract (as `jit_helper_exec_op`).
         #[allow(unsafe_code)]
         let op = unsafe { &*op_raw };
-        note_jit_site_raw(ctx_raw, op);
-    note_jit_site_raw(ctx_raw, op);
+        note_jit_site_raw(ctx_raw, regs_raw, op);
+    note_jit_site_raw(ctx_raw, regs_raw, op);
         let Op::CallWithMethod {
             dst,
             callee,
@@ -5320,7 +5480,7 @@ pub(crate) fn jit_helper_call_value(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
-    note_jit_site_raw(ctx_raw, op);
+    note_jit_site_raw(ctx_raw, regs_raw, op);
     if let Op::CallValue {
         callee, dst, args, ..
     } = op
@@ -5442,7 +5602,7 @@ pub(crate) fn jit_helper_tail_call(
     // SAFETY: `op` points into the `JitProto`'s owned bytecode.
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
-    note_jit_site_raw(ctx_raw, op);
+    note_jit_site_raw(ctx_raw, regs_raw, op);
     let hand_back = !deep.is_null() && regs_addr == ctx.jit_rt.exit_regs;
     // A tail call guard (`Op::TailCallGuard` and kin, always on its deep
     // path): `this` is the call's receiver, and a callee that is not a VM
@@ -5701,7 +5861,7 @@ pub(crate) fn jit_helper_construct(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
-    note_jit_site_raw(ctx_raw, op);
+    note_jit_site_raw(ctx_raw, regs_raw, op);
     if let Op::Construct { dst, ctor, args } = op {
         // SAFETY: see the function contract.
         #[allow(unsafe_code)]
@@ -5800,7 +5960,7 @@ pub(crate) fn jit_helper_call_spread(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
-    note_jit_site_raw(ctx_raw, op);
+    note_jit_site_raw(ctx_raw, regs_raw, op);
     if let Op::CallSpreadPlain { callee, src, .. } = op {
         // SAFETY: see the function contract.
         #[allow(unsafe_code)]
@@ -5838,7 +5998,7 @@ pub(crate) fn jit_helper_super_call(
     // SAFETY: see the function contract (as `jit_helper_exec_op`).
     #[allow(unsafe_code)]
     let op = unsafe { &*op_raw };
-    note_jit_site_raw(ctx_raw, op);
+    note_jit_site_raw(ctx_raw, regs_raw, op);
     if let Op::SuperCallArgs { ctor, .. } | Op::SuperCall { ctor, .. } = op {
         // SAFETY: see the function contract.
         #[allow(unsafe_code)]
