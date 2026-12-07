@@ -400,7 +400,14 @@
     'Date', 'Promise', 'RegExp', 'Error', 'Map', 'Set', 'WeakMap', 'WeakSet',
     'ArrayBuffer', 'DataView', 'BigInt'].forEach(function (n) { builtinNames[n] = true; });
 
-  function kindOf(v) { return nat.kind(v); }
+  // (A `DOMException` is no native error to V8: once its prototype is
+  // gone it prints as an object, named by its class — a subclass's
+  // instance as an `Object`.)
+  function kindOf(v) {
+    var k = nat.kind(v);
+    if (k === 'Error' && getProto(v) === null) return nat.domException(v) || k;
+    return k;
+  }
 
   function isError(v, kind) {
     if (kind === 'Error') return true;
@@ -445,6 +452,7 @@
   // The engine's class name for an object whose prototype chain names none.
   function internalName(o) {
     var k = kindOf(o);
+    if (k === 'DOMException') return k;
     if (k === 'Error') return nat.errorClass(o) || 'Error';
     if (typeof o === 'function') return 'Function';
     if (isArray(o)) return 'Array';
@@ -512,7 +520,7 @@
       if (quick !== undefined) return quick;
     }
     var context = value;
-    var kind = nat.kind(value);
+    var kind = kindOf(value);
     var proxy = kind === 'Proxy' ? nat.proxy(value) : undefined;
     if (proxy !== undefined) {
       if (proxy === null || proxy[0] === null) return ctx.stylize('<Revoked Proxy>', 'special');
@@ -525,7 +533,7 @@
         if (inner === null || inner[0] === null) return ctx.stylize('<Revoked Proxy>', 'special');
         value = inner[0];
       }
-      kind = nat.kind(value);
+      kind = kindOf(value);
     }
     if (ctx.customInspect) {
       var custom;
@@ -821,8 +829,9 @@
         base = getBoxedBase(value, ctx, keys, constructor, tag, kind);
         if (keys.length === 0) return base;
       } else {
-        if (keys.length === 0) return getPrefix(constructor, tag, 'Object') + '{}';
-        braces[0] = getPrefix(constructor, tag, 'Object') + '{';
+        var oname = kind === 'DOMException' ? kind : 'Object';
+        if (keys.length === 0) return getPrefix(constructor, tag, oname) + '{}';
+        braces[0] = getPrefix(constructor, tag, oname) + '{';
       }
     }
 

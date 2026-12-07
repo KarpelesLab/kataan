@@ -75,6 +75,24 @@ fn probes(interp: &mut Interp) -> NanBox {
     interp
         .realm_mut()
         .set_property(nat, "errorClass", error_class);
+    // (Whether a value is a `DOMException`, its prototype gone or not: V8
+    // still names it by its class — 'DOMException', 'Object' for one a
+    // subclass made, '' for none.)
+    let dom_exception = interp.register_fn("domException", 1, |cx, _this, args| {
+        let v = args.first().copied().unwrap_or_else(NanBox::undefined);
+        let brand = cx.interp_mut().global_object().and_then(|g| {
+            cx.interp_mut()
+                .realm()
+                .get_property(g, super::support::DOM_BRAND_SLOT)
+        });
+        let Some(brand) = brand else {
+            return Ok(cx.string(""));
+        };
+        cx.call(brand, NanBox::undefined(), &[v])
+    });
+    interp
+        .realm_mut()
+        .set_property(nat, "domException", dom_exception);
     let proxy = interp.register_fn("proxy", 1, |cx, _this, args| {
         let v = args.first().copied().unwrap_or_else(NanBox::undefined);
         let Some(h) = v.as_handle().map(Handle::from_raw) else {

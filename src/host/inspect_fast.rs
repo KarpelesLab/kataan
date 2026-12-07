@@ -841,6 +841,17 @@ impl Fmt<'_> {
             Some(k @ ("Number" | "String" | "Boolean" | "BigInt")) => self.boxed(h, k),
             Some(k) if k.len() > 5 && k.ends_with("Array") && k != "Array" => self.typed(h, k),
             Some("Error") if self.interp.realm().is_object_cell(h) => {
+                // (One without a prototype may be a `DOMException`, which
+                // prints as an object then: `js/inspect.js` tells.)
+                if self.interp.realm().object_proto(h).is_none()
+                    && self.interp.global_object().is_some_and(|g| {
+                        self.interp
+                            .realm()
+                            .has_own(g, super::support::DOM_BRAND_SLOT)
+                    })
+                {
+                    return None;
+                }
                 let chain = self.chain(h, None)?;
                 self.error(h, chain)
             }

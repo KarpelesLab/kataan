@@ -16,3 +16,9 @@ Object.create(Error.prototype) -> { a: { b: { c: [Object: null prototype] } } }
 [Error: null prototype]: deep
 { a: { b: { c: [TypeError: null prototype] } } }
 [Object: null prototype] {} true
+DOMException -> { a: { b: { c: [DOMException: null prototype] {} } } }
+DOMException with a key -> { a: { b: { c: [DOMException: null prototype] } } }
+[DOMException: null prototype] {} [DOMException: null prototype] {}
+[DOMException: null prototype] { extra: 1 } [DOMException: null prototype]
+subclass of DOMException -> { a: { b: { c: [Object: null prototype] {} } } }
+DOMException at the cut ->       c: DOMException [Error]: m

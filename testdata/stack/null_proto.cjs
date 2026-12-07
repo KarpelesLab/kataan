@@ -50,3 +50,13 @@ console.log(cut(bare(atLimit)));
 let thrown;
 function t() { try { t(); } catch (e) { if (!thrown) thrown = Object.create(null); throw thrown; } }
 try { t(); } catch (e) { console.log(util.inspect(e), e === thrown); }
+// A `DOMException` is no native error to V8: with no prototype it prints
+// as an object named by its class (a subclass's instance as an `Object`).
+const dom = () => Object.setPrototypeOf(new DOMException('m', 'AbortError'), null);
+console.log('DOMException -> ' + cut(dom()));
+console.log('DOMException with a key -> ' + cut(bare(dom())));
+console.log(util.inspect(dom()), util.inspect(dom(), { depth: -1 }));
+console.log(util.inspect(bare(dom())), util.inspect(bare(dom()), { depth: -1 }));
+class SubDom extends DOMException {}
+console.log('subclass of DOMException -> ' + cut(Object.setPrototypeOf(new SubDom('s'), null)));
+console.log('DOMException at the cut -> ' + cut(new DOMException('m')).split('\n')[3]);

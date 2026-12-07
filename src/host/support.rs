@@ -59,9 +59,20 @@ const PRELUDE: &str = r#"
   // (As Node's: `name`, `message` and `code` are prototype getters over
   // private state, so an instance's only own key is its `stack` — and a
   // `cause` from the options bag.)
+  // (Its brand check, for `util.inspect` to name an instance whose
+  // prototype is gone as V8 still does: 'DOMException', 'Object' for one a
+  // subclass made, '' for no instance — `DOM_BRAND_SLOT`.)
+  var isDOMException;
   class DOMException extends Error {
     #name;
     #message;
+    #direct;
+    static {
+      isDOMException = function (o) {
+        if (o === null || typeof o !== 'object' || !(#name in o)) return '';
+        return o.#direct ? 'DOMException' : 'Object';
+      };
+    }
     static #check(o) {
       if (o === null || typeof o !== 'object' || !(#name in o)) {
         var e = new TypeError('Value of "this" must be of DOMException');
@@ -71,6 +82,7 @@ const PRELUDE: &str = r#"
     }
     constructor(message = '', options = 'Error') {
       super();
+      this.#direct = new.target === DOMException;
       this.#message = String(message);
       if (options !== null && typeof options === 'object') {
         this.#name = 'name' in options ? String(options.name) : 'Error';
@@ -108,6 +120,7 @@ const PRELUDE: &str = r#"
   }
   Object.defineProperty(g, 'DOMException',
     { value: DOMException, writable: true, configurable: true });
+  return isDOMException;
 })()
 "#;
 
@@ -135,9 +148,20 @@ pub(crate) fn bytes_arg(cx: &mut Ctx<'_>, v: NanBox, what: &str) -> Result<Vec<u
     }
 }
 
+/// The hidden global slot holding `DOMException`'s brand check (a function
+/// telling its instances, their prototype gone or not).
+pub(crate) const DOM_BRAND_SLOT: &str = "\u{0}domExceptionBrand";
+
 /// Defines the `DOMException` global (unconditionally).
 pub(crate) fn install_dom_exception(interp: &mut Interp) {
-    run_prelude(interp, "support", PRELUDE);
+    let brand = run_prelude(interp, "support", PRELUDE);
+    if brand.as_handle().is_some()
+        && let Some(g) = interp.global_object()
+    {
+        interp
+            .realm_mut()
+            .set_hidden_property(g, DOM_BRAND_SLOT, brand);
+    }
 }
 
 /// Decodes standard or URL-safe base64, padded or not; `None` on bad input
