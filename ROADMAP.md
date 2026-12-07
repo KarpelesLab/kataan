@@ -1500,11 +1500,18 @@ helper edges, `Iterator.zip`/`zipKeyed`), **String** (54), **Function** (59 —
   sees another agent's growth at once (`Realm::typed_view` reads the
   block's length; its cell keeps the last-seen one, a sound bound for the
   inline element paths, whose misses refresh it), and a snapshot-restored
-  growable SAB reserves its maximum again. **Gaps**: in a realm that has a
-  length-tracking view over a growable SAB, `.length` of any view over a
-  shared store is the helper's (~25 ns, so `i < ta.length` loops pay it);
-  a typed-array loop at a CommonJS module's (or worker script's) top level
-  runs at ~50 ns an element, shared or not (in a function: ~1 ns).
+  growable SAB reserves its maximum again. (2026-12-08) `.length` is
+  inline for every view over shared memory again: a length-tracking view
+  over a growable SAB carries a `shared_tracking` flag in its cell
+  (`Realm::mark_length_tracking`), and compiled code computes its length
+  from the block's `jit` mirror (`(byteLength - byteOffset) >> size`, a
+  load-acquire on aarch64), so a loop waiting on `.length` sees another
+  agent's growth; every other view reads its cell's length as before. In
+  a realm with such a view, an `i < ta.length` loop over a fixed-length
+  shared view went from ~22 to ~0.85 ns an element, over the
+  length-tracking view itself from ~26 to ~3 ns. Top-level loops: see
+  §5.1 (a CJS / worker / ESM top-level typed-array loop now runs at
+  ~1–1.5 ns an element).
 
 
 ### 3.9 Whole subsystems currently skipped (each a project)
@@ -3315,6 +3322,43 @@ Startup is 3–6 ms against node's ~14 ms. (2026-12-07: `kataan run empty.js`
 5.71M → 5.07M instructions, `Interp::new` 3.56M → 2.94M — the global object
 built as the dictionary it becomes; see §2.3, realm boot.)
 
+
+- **Top-level loops compiled (2026-12-08).** A hot loop at the top level
+  of a CommonJS module, a worker script or an ES module ran interpreted
+  or worse. A CJS (and worker, and `new Function`) body is built as eval
+  code whose free names were `Op::Env` loads, and the generic tier refused
+  any body with an environment op, so the wrapper — and every function
+  nested in it — never compiled. A `Function`-made function closes over
+  the global environment alone, so its free names now compile as a
+  script function's do (`LoadGlobal` / `StoreGlobal` / …, slot-cached,
+  inline in compiled code); and the generic tier refuses only a direct
+  `eval`, handing every other environment op (eval code's, a `with`
+  body's) back to its interpreter arm and splicing it when it inlines its
+  function (it touches only the registers it names). An ES module's own top-level
+  bindings went through the host's by-name resolution (cloning the import
+  table each access, ~70 ns); they are now slot-cached in the module's
+  scope, and `jit_helper_global_ref` validates their addresses for
+  compiled code (a module scope bumps the global binding epoch like a
+  root scope). A classic script's global `var`s were already compiled
+  through the global binding cache on x86-64; the aarch64 tier had never
+  planned the global-object mirror of such a write, so each one called
+  the validation helper and then the interpreter (slower than not
+  compiling) — it now mirrors inline, and reads typed arrays' `.length`
+  inline too. x86-64, ns per element of a 4M-element `Int32Array` write
+  loop plus four sum loops (`i < ta.length`), before → after: classic
+  script (`var`) 2.5 → 2.9 (noise), classic script (`let`) 1.1 → 1.2,
+  CJS 43 → 0.95, CJS body's nested function 43 → 0.9, worker
+  (`eval: true`) 44 → 0.85, ESM 290 → 1.4 (interpreted: 280 → 80), CJS
+  over a SAB 46 → 0.85. Verified on aarch64 under qemu (outputs; the
+  classic-script `var` loop went from 2215 to 112 qemu-ns, i.e. it now
+  beats the interpreter). **Open (stack traces)**: with CJS code compiled,
+  `tests/stack_traces.rs`' `.cjs` fixtures `hot`, `inlined`, `columns`,
+  `compiled`, `native` and `spread` show the compiled-code frame gaps
+  that the very same programs already show on master as a classic script
+  or a strict IIFE (natively entered recursion, a callee reached from two
+  sites, fault sites in eager top-level code, …: identical diff counts,
+  e.g. `hot` 4 lines, `native` 10) — they passed only because no CJS code
+  compiled. Closing them is `nbvm::stack_trace`'s work.
 
 - **Interpreter:** IC tuning, array element-kind fast paths, rope tuning,
   bump-allocation throughput.
