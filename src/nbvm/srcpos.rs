@@ -318,6 +318,86 @@ fn decode_bytes(bytes: &[u8]) -> Option<Vec<(u32, u32, u32)>> {
     Some(out)
 }
 
+/// A position in a sweep over source text: the byte offset reached and the
+/// 1-based line and 0-based UTF-16 column there.
+struct Cursor {
+    at: usize,
+    line: u32,
+    col: u32,
+}
+
+impl Default for Cursor {
+    fn default() -> Self {
+        Self {
+            at: 0,
+            line: 1,
+            col: 0,
+        }
+    }
+}
+
+/// Whether some byte of `w` is zero.
+const fn has_zero_byte(w: u64) -> bool {
+    w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080 != 0
+}
+
+impl Cursor {
+    /// Moves to byte offset `to` (at most `bytes.len()`, not before the
+    /// current offset) of the UTF-8 text `bytes`. Lines split at every
+    /// ECMAScript line terminator (`\r\n` counting once); a column counts
+    /// UTF-16 code units. An offset inside a character lands past it.
+    fn advance(&mut self, bytes: &[u8], to: usize) {
+        let (mut i, mut line, mut col) = (self.at, self.line, self.col);
+        while i < to {
+            // Eight plain ASCII characters at a time (no line terminator).
+            if let Some(chunk) = bytes.get(i..i + 8)
+                && i + 8 <= to
+            {
+                let mut word = [0u8; 8];
+                word.copy_from_slice(chunk);
+                let w = u64::from_le_bytes(word);
+                if w & 0x8080_8080_8080_8080 == 0
+                    && !has_zero_byte(w ^ 0x0a0a_0a0a_0a0a_0a0a)
+                    && !has_zero_byte(w ^ 0x0d0d_0d0d_0d0d_0d0d)
+                {
+                    i += 8;
+                    col += 8;
+                    continue;
+                }
+            }
+            match bytes[i] {
+                b'\n' => {
+                    line += 1;
+                    col = 0;
+                }
+                // `\r\n` is one terminator, counted at its `\n`.
+                b'\r' => {
+                    if bytes.get(i + 1) != Some(&b'\n') {
+                        line += 1;
+                        col = 0;
+                    }
+                }
+                // U+2028, U+2029 (E2 80 A8 / A9).
+                0xe2 if bytes.get(i + 1) == Some(&0x80)
+                    && matches!(bytes.get(i + 2), Some(0xa8 | 0xa9)) =>
+                {
+                    line += 1;
+                    col = 0;
+                    i += 3;
+                    continue;
+                }
+                // A continuation byte: its character was counted at its lead.
+                0x80..=0xbf => {}
+                // A four-byte character: a surrogate pair.
+                0xf0..=0xff => col += 2,
+                _ => col += 1,
+            }
+            i += 1;
+        }
+        *self = Self { at: i, line, col };
+    }
+}
+
 /// Resolves the byte-offset marks of `protos` (one program's functions,
 /// compiled from `source`) into encoded `(line, column)` tables, in one
 /// sweep over the source: lines are 1-based and split at every ECMAScript
@@ -355,33 +435,11 @@ pub(crate) fn resolve(protos: &mut [super::FnProto], source: &str) {
     offsets.dedup();
     // The (line, column) of each distinct offset, in `offsets` order.
     let mut at: Vec<(u32, u32)> = Vec::with_capacity(offsets.len());
-    let (mut line, mut col) = (1u32, 0u32);
+    let mut cur = Cursor::default();
     let bytes = source.as_bytes();
-    let mut k = 0;
-    for (i, ch) in source.char_indices() {
-        while k < offsets.len() && offsets[k] as usize <= i {
-            at.push((line, col + 1));
-            k += 1;
-        }
-        if k == offsets.len() {
-            break;
-        }
-        match ch {
-            '\n' | '\u{2028}' | '\u{2029}' => {
-                line += 1;
-                col = 0;
-            }
-            '\r' if bytes.get(i + 1) != Some(&b'\n') => {
-                line += 1;
-                col = 0;
-            }
-            '\r' => {}
-            c => col += c.len_utf16() as u32,
-        }
-    }
-    while k < offsets.len() {
-        at.push((line, col + 1));
-        k += 1;
+    for &off in &offsets {
+        cur.advance(bytes, (off as usize).min(bytes.len()));
+        at.push((cur.line, cur.col + 1));
     }
     for p in protos.iter_mut() {
         let Positions::Offsets(marks) = &p.positions else {
@@ -430,6 +488,46 @@ mod tests {
         // Ops 1 and 2 deleted: 0→0, 1→1, 2→1, 3→1, 4→2.
         t.remap(&[0, 1, 1, 1, 2, 3]);
         assert_eq!(t.decode(), alloc::vec![(0, 1, 1), (1, 1, 5), (2, 2, 1)]);
+    }
+
+    #[test]
+    fn cursor_matches_char_walk() {
+        // The reference: walk characters one at a time.
+        fn walk(src: &str, off: usize) -> (u32, u32) {
+            let (mut line, mut col) = (1u32, 0u32);
+            for (i, ch) in src.char_indices() {
+                if i >= off {
+                    break;
+                }
+                match ch {
+                    '\n' | '\u{2028}' | '\u{2029}' => {
+                        line += 1;
+                        col = 0;
+                    }
+                    '\r' if src.as_bytes().get(i + 1) != Some(&b'\n') => {
+                        line += 1;
+                        col = 0;
+                    }
+                    '\r' => {}
+                    c => col += c.len_utf16() as u32,
+                }
+            }
+            (line, col)
+        }
+        let src = "let a = 1;\r\nconst bb = 'caf\u{e9}';\rx\u{2028}y\u{2029}z \u{1f600} long ascii run here!\n\
+                   \u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac} q\r\n\r\n end";
+        let boundaries: Vec<usize> = src
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain([src.len()])
+            .collect();
+        for start in [0usize, 3, 11] {
+            let mut cur = Cursor::default();
+            for &b in boundaries.iter().filter(|&&b| b >= start) {
+                cur.advance(src.as_bytes(), b);
+                assert_eq!((cur.line, cur.col), walk(src, b), "offset {b}");
+            }
+        }
     }
 
     #[test]
