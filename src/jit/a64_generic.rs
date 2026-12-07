@@ -273,15 +273,17 @@ impl Sites {
     /// constructions, a method load's getter call — whose native call
     /// sequence has entered function `func` (a stack trace places a caller
     /// that entered it with no record of its own there).
-    pub(crate) fn call_pcs_to(&self, ops: &[Op], func: u32) -> Vec<usize> {
-        let enters = |c: &core::cell::UnsafeCell<super::CallSite>| {
+    pub(crate) fn call_ways(&self, ops: &[Op]) -> Vec<(usize, Vec<super::call_seq::CallTarget>)> {
+        let ways = |c: &core::cell::UnsafeCell<super::CallSite>| {
             // SAFETY: a read of the site's cached callees while the body is
             // suspended in a call (single-threaded: nothing writes it now).
             #[allow(unsafe_code)]
             let c = unsafe { &*c.get() };
             c.targets
                 .iter()
-                .any(|t| t.key != super::CallSite::EMPTY && (t.key & 0xffff_ffff) as u32 == func)
+                .filter(|t| t.key != super::CallSite::EMPTY)
+                .copied()
+                .collect::<Vec<_>>()
         };
         let calls = ops.iter().enumerate().filter(|(_, op)| {
             matches!(
@@ -295,14 +297,13 @@ impl Sites {
             .filter(|(_, op)| matches!(op, Op::GetMethod { .. }));
         calls
             .zip(self.calls.iter())
-            .filter(|(_, c)| enters(c))
-            .map(|((pc, _), _)| pc)
+            .map(|((pc, _), c)| (pc, ways(c)))
             .chain(
                 getters
                     .zip(self.methods.iter())
-                    .filter(|(_, (_, c))| enters(c))
-                    .map(|((pc, _), _)| pc),
+                    .map(|((pc, _), (_, c))| (pc, ways(c))),
             )
+            .filter(|(_, ts)| !ts.is_empty())
             .collect()
     }
 }
@@ -940,6 +941,22 @@ pub(crate) fn compile(
     // `x2` = 1, for the helper.
     let typed_get_sub = a.new_label();
     let typed_set_sub = a.new_label();
+    // Before a helper that may throw an engine error or run code without
+    // noting its op: the op's site and the window (`Realm::vm_site`,
+    // `vm_site_regs`), through `ip0` / `ip1` (free at a call).
+    let note_site = |a: &mut A64Assembler, op: &Op| {
+        use super::a64::{IP0, IP1};
+        let vs = core::mem::offset_of!(crate::realm::Realm, vm_site) as u64;
+        let vr = core::mem::offset_of!(crate::realm::Realm, vm_site_regs) as u64;
+        a.ldr(IP1, CTX, i64::from(l.realm));
+        a.mov_imm(IP0, vs);
+        a.add(IP1, IP1, IP0);
+        a.mov_imm(IP0, core::ptr::from_ref(op) as usize as u64 | 1);
+        a.str(IP0, IP1, 0);
+        a.mov_imm(IP0, vr.wrapping_sub(vs));
+        a.add(IP1, IP1, IP0);
+        a.str(REGS, IP1, 0);
+    };
     for (pc, op) in ops.iter().enumerate() {
         a.bind(labels[pc]);
         let cache = if cache_op(op) {
@@ -1058,9 +1075,15 @@ pub(crate) fn compile(
                             _ => crate::nbvm::GA_DIV,
                         };
                         a.mov_imm(3, u64::from(ga));
-                        a.call_abs(h.arith);
+                        {
+                            note_site(&mut a, op);
+                            a.call_abs(h.arith)
+                        };
                     }
-                    _ => a.call_abs(h.add),
+                    _ => {
+                        note_site(&mut a, op);
+                        a.call_abs(h.add)
+                    }
                 }
                 a.mov_imm(9, throw_bits);
                 a.cmp(0, 9);
@@ -1385,7 +1408,10 @@ pub(crate) fn compile(
                 a.mov(0, CTX);
                 a.ldr(1, REGS, slot(obj));
                 a.ldr(2, REGS, slot(key));
-                a.call_abs(h.get_elem);
+                {
+                    note_site(&mut a, op);
+                    a.call_abs(h.get_elem)
+                };
                 a.mov_imm(9, throw_bits);
                 a.cmp(0, 9);
                 a.b_cond(Cond::Eq, thrown);
@@ -1472,7 +1498,10 @@ pub(crate) fn compile(
                 a.ldr(2, REGS, slot(key));
                 a.ldr(3, REGS, slot(src));
                 a.mov_imm(4, u64::from(matches!(op, Op::SetKeyStrict { .. })));
-                a.call_abs(h.set_elem);
+                {
+                    note_site(&mut a, op);
+                    a.call_abs(h.set_elem)
+                };
                 a.mov_imm(9, throw_bits);
                 a.cmp(0, 9);
                 a.b_cond(Cond::Eq, thrown);
@@ -1499,7 +1528,10 @@ pub(crate) fn compile(
                 a.bind(miss);
                 a.mov(0, CTX);
                 a.ldr(1, REGS, slot(arr));
-                a.call_abs(h.array_len);
+                {
+                    note_site(&mut a, op);
+                    a.call_abs(h.array_len)
+                };
                 a.mov_imm(9, throw_bits);
                 a.cmp(0, 9);
                 a.b_cond(Cond::Eq, thrown);
@@ -1623,7 +1655,10 @@ pub(crate) fn compile(
                 a.mov(1, 9);
                 a.mov(2, 10);
                 a.mov_imm(3, u64::from(vb));
-                a.call_abs(h.value_bin);
+                {
+                    note_site(&mut a, op);
+                    a.call_abs(h.value_bin)
+                };
                 a.mov_imm(9, throw_bits);
                 a.cmp(0, 9);
                 a.b_cond(Cond::Eq, thrown);
@@ -1675,7 +1710,10 @@ pub(crate) fn compile(
                 a.mov(1, 9);
                 a.mov(2, 10);
                 a.mov_imm(3, u64::from(crate::nbvm::GA_MOD));
-                a.call_abs(h.arith);
+                {
+                    note_site(&mut a, op);
+                    a.call_abs(h.arith)
+                };
                 a.mov_imm(9, throw_bits);
                 a.cmp(0, 9);
                 a.b_cond(Cond::Eq, thrown);

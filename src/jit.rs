@@ -6102,7 +6102,7 @@ impl JitProto {
                     chain.push(((src >> 32) as u32, (src & 0xffff_ffff) as usize, usize::MAX));
                 }
                 _ => {
-                    chain.push((u32::MAX, self.orig_pc(p), usize::MAX));
+                    chain.push((u32::MAX, self.orig_pc_or_guard(p), usize::MAX));
                     return chain;
                 }
             }
@@ -6142,28 +6142,43 @@ impl JitProto {
     /// activation of this body that called it natively is (stack traces).
     #[must_use]
     pub(crate) fn call_pcs_to(&self, func: u32) -> Vec<usize> {
+        self.call_ways()
+            .into_iter()
+            .filter(|(_, ts)| ts.iter().any(|t| (t.key & 0xffff_ffff) as u32 == func))
+            .map(|(pc, _)| pc)
+            .collect()
+    }
+
+    /// The body pcs of the call sites with a native call sequence, each
+    /// with the callees it has cached (the ways it may have entered one
+    /// natively by): where an activation of this body suspended in a
+    /// native call may be, and what it called (stack traces).
+    #[must_use]
+    pub(crate) fn call_ways(&self) -> Vec<(usize, Vec<call_seq::CallTarget>)> {
         let Some(s) = self.sites.as_ref() else {
             // (The aarch64 baseline body keeps its sites apart.)
             return match (&self.a64, self.bytecode.as_deref()) {
-                (Some(a), Some(ops)) => a.call_pcs_to(ops, func),
+                (Some(a), Some(ops)) => a.call_ways(ops),
                 _ => Vec::new(),
             };
         };
         s.call_pcs
             .iter()
-            .filter(|&&(_, site)| {
-                s.calls.get(usize::from(site)).is_some_and(|c| {
-                    // SAFETY: a read of the site's cached callees while the
-                    // body is suspended in a call (single-threaded: nothing
-                    // writes the cache meanwhile).
-                    #[allow(unsafe_code)]
-                    let c = unsafe { &*c.get() };
-                    c.targets
-                        .iter()
-                        .any(|t| t.key != CallSite::EMPTY && (t.key & 0xffff_ffff) as u32 == func)
-                })
+            .filter_map(|&(pc, site)| {
+                let c = s.calls.get(usize::from(site))?;
+                // SAFETY: a read of the site's cached callees while the
+                // body is suspended in a call (single-threaded: nothing
+                // writes the cache meanwhile).
+                #[allow(unsafe_code)]
+                let c = unsafe { &*c.get() };
+                let ts: Vec<call_seq::CallTarget> = c
+                    .targets
+                    .iter()
+                    .filter(|t| t.key != CallSite::EMPTY)
+                    .copied()
+                    .collect();
+                (!ts.is_empty()).then_some((pc as usize, ts))
             })
-            .map(|&(pc, _)| pc as usize)
             .collect()
     }
 
@@ -6191,6 +6206,21 @@ impl JitProto {
             .iter()
             .find(|&&(_, site)| site == i)
             .map(|&(pc, _)| pc)
+    }
+
+    /// [`Self::orig_pc`], or for the call an inlined call's guard falls
+    /// back on (a call op the splice added, with no pc of its own), the
+    /// guard's: the call the source made there.
+    #[must_use]
+    pub(crate) fn orig_pc_or_guard(&self, pc: usize) -> usize {
+        let o = self.orig_pc(pc);
+        if o != usize::MAX {
+            return o;
+        }
+        self.ops()
+            .iter()
+            .position(|op| matches!(op, crate::nbvm::Op::InlineGuard { call, .. } if *call == pc))
+            .map_or(usize::MAX, |g| self.orig_pc(g))
     }
 
     /// The function's own pc of the body's pc `pc` (`usize::MAX` inside an
@@ -6517,6 +6547,14 @@ pub struct X64Assembler {
     /// (`name@op`), wherever their code ends up (a cold region).
     #[cfg_attr(not(jit_native), allow(dead_code))]
     pub(crate) dbg_op: Option<usize>,
+    /// The site the op being emitted notes before it calls one of the
+    /// helpers in [`Self::noting`] (`Realm::vm_site`, with its window in
+    /// `Realm::vm_site_regs`): the realm pointer's `ctx` displacement and
+    /// the op's site word. A helper that throws an engine error or runs
+    /// code without noting its op then leaves the right position.
+    pub(crate) site_note: Option<(i32, u64)>,
+    /// The helpers whose calls note the op's site ([`Self::site_note`]).
+    pub(crate) noting: Vec<u64>,
     /// The code-size attribution (`KATAAN_JIT_SIZEMAP`), when on.
     pub(crate) size_map: Option<alloc::boxed::Box<SizeMap>>,
     /// Per-label byte offset (`usize::MAX` until [`bind`](Self::bind)).
@@ -8292,6 +8330,25 @@ impl X64Assembler {
     }
     /// `movabs rax, imm64`.
     pub fn movabs_rax(&mut self, imm: i64) {
+        if let Some((realm, site)) = self.site_note
+            && self.noting.contains(&(imm as u64))
+        {
+            // The site and the window, through the realm pointer (`r11`
+            // and `rax`: free, as a call clobbers them).
+            let at = |off: usize| i32::try_from(off).unwrap_or(i32::MAX);
+            self.g_load(call_seq::r::R11, call_seq::r::R15, realm);
+            self.mov_imm64(0, site);
+            self.g_store(
+                call_seq::r::R11,
+                at(core::mem::offset_of!(crate::realm::Realm, vm_site)),
+                call_seq::r::RAX,
+            );
+            self.g_store(
+                call_seq::r::R11,
+                at(core::mem::offset_of!(crate::realm::Realm, vm_site_regs)),
+                call_seq::r::RBX,
+            );
+        }
         self.mov_imm64(0, imm as u64);
     }
     /// `sub rax, rcx`.
@@ -11769,6 +11826,21 @@ impl JitFunction {
         a.code.reserve(ops.len() * 1024 + 4096);
         a.size_map = SizeMap::new_if_on();
         a.fixups.reserve(ops.len() * 48 + 256);
+        // (The helpers that may throw an engine error or run code without
+        // noting their op: its site is noted at their call.)
+        a.noting = alloc::vec![
+            add_helper,
+            arith_helper,
+            value_bin_helper,
+            lt_helper,
+            get_elem_helper,
+            get_elem_key_helper,
+            set_elem_helper,
+            has_prop_helper,
+            array_len_helper,
+            enum_keys_helper,
+            call_native_helper,
+        ];
         a.set_rbx_frame(true);
         a.call_saved_top = call_seq::headerless_enabled().then(|| -(frame as i32));
         // Per body op: whether its call sites make only calls with a header
@@ -13066,6 +13138,12 @@ impl JitFunction {
                 a.bind(pre_resume.swap_remove(k).2);
             }
             a.dbg_op = Some(op_idx);
+            a.site_note = bytecode.get(op_idx).map(|op| {
+                (
+                    helpers.call_layout.realm,
+                    core::ptr::from_ref(op) as usize as u64 | 1,
+                )
+            });
             if a.size_map.is_some() {
                 let name = alloc::format!("{:?}", ops[op_idx]);
                 a.size_op(name.split([' ', '{', '(']).next().unwrap_or(""));
@@ -21123,6 +21201,7 @@ impl JitFunction {
         a.set_recv_survive(Vec::new(), layout);
         num.set_copy(false);
         a.dbg_op = None;
+        a.site_note = None;
         if a.size_map.is_some() {
             a.size_op("post");
         }
@@ -21149,6 +21228,7 @@ impl JitFunction {
         // is often one of theirs.)
         a.ool_tail = false;
         num.finish(&mut a, &labels, throw_exit);
+        a.site_note = None;
         a.ool_tail = true;
         // The global binding cache's resets: the epoch changed since the
         // slots were validated, so empty them all, note the current epoch

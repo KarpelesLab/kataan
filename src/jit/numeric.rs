@@ -7762,6 +7762,10 @@ impl NumGen {
                 StubKind::Truthy { .. } => "n-truthy",
             });
             a.set_plain_lazy(s.plain.clone());
+            // (A helper it calls notes the op's site: `X64Assembler::noting`.)
+            a.site_note = self
+                .bc(s.pc)
+                .map(|op| (self.env.realm, core::ptr::from_ref(op) as usize as u64 | 1));
             self.cur_pc = s.pc;
             self.copy = s.copy;
             self.imode = if s.int { s.region } else { None };

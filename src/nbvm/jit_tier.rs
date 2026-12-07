@@ -21,7 +21,9 @@ use alloc::rc::Rc;
 mod deopt;
 pub(crate) use deopt::{jit_helper_deopt, jit_helper_get_virtual};
 mod getkey;
+mod native_path;
 pub(crate) use getkey::{jit_helper_get_elem_acc, jit_helper_get_elem_site};
+pub(crate) use native_path::{NativeStep, native_path};
 
 /// Back-edges an interpreted activation runs before it tries to continue in
 /// native code (on-stack replacement).
@@ -619,7 +621,16 @@ fn run_compiled_at(
         let frames = unsafe { (*st).frames };
         // (Its window, until an op of its notes it: see `note_cache_site`.)
         ctx.realm.vm_site_regs = window.as_ptr() as u64;
+        let w = window.as_ptr() as u64;
+        let noted = native_path::note_entry(
+            &ctx.realm,
+            ctx.realm.vm_frames.len(),
+            w,
+            w + (n * 8) as u64,
+            jit,
+        );
         let raw = jit.call_frame_raw(ctx_ptr, window, entry);
+        native_path::leave(noted);
         // Every activation the body pushed (calls, inlined calls) is gone.
         #[allow(unsafe_code)]
         let after = unsafe { (*st).frames };
@@ -2905,10 +2916,51 @@ pub(crate) fn native_acts(
 #[inline(always)]
 pub(crate) fn note_cache_site(ctx: &mut Ctx, cache: usize) {
     ctx.realm.vm_site = (cache as u64) | 3;
-    // (A property helper has no register window at hand: the one noted
-    // last stays, most often this activation's own. A capture keeps only
-    // what it reads there that names the inlined function: see
-    // `inline_acts`.)
+    // A property helper has no register window at hand, but the running
+    // activation's ends at the stack top: noted tagged `0b10`, which a
+    // capture turns into the window by the site's body's size
+    // ([`site_regs`]).
+    let st = ctx.jit_rt.stack.0;
+    if !st.is_null() {
+        // SAFETY: `st` is this thread's live register stack; compiled code
+        // called this helper, so nothing writes it meanwhile.
+        #[allow(unsafe_code)]
+        let top = unsafe { (*st).top } as u64;
+        ctx.realm.vm_site_regs = top | 2;
+    }
+}
+
+/// The register window a site word `site` and window word `regs` (see
+/// [`note_cache_site`]) name: `regs` itself, or for a stack top tagged
+/// `0b10` the window of the site's body ending there.
+pub(crate) fn site_regs(site: u64, regs: u64) -> u64 {
+    if regs & 2 == 0 {
+        return regs;
+    }
+    let top = regs & !7;
+    // (A Rust-entered activation's window may be larger than its body's.)
+    if let Some(w) = native_path::window_ending_at(top) {
+        return w;
+    }
+    let body = if site & 3 == 3 {
+        usize::try_from(site & !3).ok().and_then(|cache| {
+            BODIES.with(|b| {
+                b.borrow()
+                    .values()
+                    .filter_map(|e| e.2.upgrade())
+                    .find(|j| j.cache_site_pc(cache).is_some())
+            })
+        })
+    } else if site & 1 == 1 {
+        usize::try_from(site & !1)
+            .ok()
+            .and_then(registered_body)
+            .map(|b| b.3)
+    } else {
+        None
+    };
+    body.and_then(|j| top.checked_sub((j.n_regs() * 8) as u64))
+        .unwrap_or(0)
 }
 
 /// The activations the property site whose inline cache is at `cache` runs
@@ -3790,6 +3842,15 @@ pub(crate) fn jit_helper_exec_op(
         return match r {
             Ok(()) => 0,
             Err(e) => {
+                // A global op notes no site on its way (the common case
+                // succeeds): the error it made is placed at it now.
+                if matches!(op, Op::LoadGlobal { .. } | Op::StoreGlobal { .. }) {
+                    note_jit_site(ctx, funcs, regs.as_mut_ptr().cast(), op);
+                    if let VmError::Thrown(v) = &e {
+                        let site = ctx.realm.vm_site;
+                        ctx.realm.patch_stack_site(*v, site);
+                    }
+                }
                 ctx.jit_pending_fault = Some(e);
                 NanBox::jit_throw_bits()
             }
@@ -4214,6 +4275,14 @@ unsafe fn enter_native(
     // SAFETY: the window, header and arguments were laid out above as the
     // entry's contract requires; `caps` is the caller's (see the function
     // contract).
+    let w = window as u64;
+    let noted = native_path::note_entry(
+        &ctx.realm,
+        ctx.realm.vm_frames.len(),
+        w,
+        w + (n_regs * 8) as u64,
+        jit,
+    );
     #[allow(unsafe_code)]
     let raw = unsafe {
         jit.call_native_entry(
@@ -4225,6 +4294,7 @@ unsafe fn enter_native(
             this.to_bits(),
         )
     };
+    native_path::leave(noted);
     ctx.jit_funcs = saved;
     // SAFETY: as above; the activation is over (the callee restored the
     // stack it used), so its header and window are released.

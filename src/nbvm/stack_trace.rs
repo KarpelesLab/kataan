@@ -306,6 +306,117 @@ fn native_acts(
     }
 }
 
+/// The register window a record's site word `site` and window word `regs`
+/// name (see `jit_tier::site_regs`).
+fn site_regs(site: u64, regs: u64) -> u64 {
+    #[cfg(all(feature = "jit", jit_native))]
+    {
+        super::jit_tier::site_regs(site, regs)
+    }
+    #[cfg(not(all(feature = "jit", jit_native)))]
+    {
+        let _ = site;
+        regs
+    }
+}
+
+/// The native calls from the activation of record `record` (function
+/// `outer`) to that of the op whose activations are `chain` (the op's
+/// function's last), outermost first, with the op's register window, when
+/// the register stack shows them (see `jit_tier::native_path`; `raw` is
+/// the record's window word).
+fn native_steps(
+    realm: &Realm,
+    record: usize,
+    outer: u32,
+    chain: &[(u32, usize, [NanBox; 4])],
+    raw: u64,
+) -> Option<(u64, Vec<NativeStepOf>)> {
+    #[cfg(all(feature = "jit", jit_native))]
+    {
+        let inner = chain.last()?.0;
+        let p = super::jit_tier::native_path(realm, record, outer, inner, raw)?;
+        Some((p.window, p.steps))
+    }
+    #[cfg(not(all(feature = "jit", jit_native)))]
+    {
+        let _ = (realm, record, outer, chain, raw);
+        None
+    }
+}
+
+#[cfg(all(feature = "jit", jit_native))]
+type NativeStepOf = super::jit_tier::NativeStep;
+#[cfg(not(all(feature = "jit", jit_native)))]
+type NativeStepOf = ();
+
+/// The frames of the activations from an op's (`chain`, innermost first)
+/// out to the record's of function `outer` through the native calls
+/// `steps` (outermost first) — each natively entered activation's
+/// receiver and `[[Construct]]` read at the call that entered it — pushed
+/// onto `vals`, but for the record's own; returns the record's pc.
+fn steps_frames(
+    realm: &mut Realm,
+    outer: u32,
+    chain: &[(u32, usize, [NanBox; 4])],
+    steps: &[NativeStepOf],
+    vals: &mut Vec<NanBox>,
+    limit: usize,
+) -> Option<u32> {
+    #[cfg(all(feature = "jit", jit_native))]
+    {
+        let push = |vals: &mut Vec<NanBox>,
+                    frames: &[(u32, usize, [NanBox; 4])],
+                    entered: Option<&NativeStepOf>| {
+            let last = frames.len().saturating_sub(1);
+            for (k, &(func, p, [this, callee, flags, name])) in frames.iter().enumerate() {
+                if vals.len() >= limit * SLOTS {
+                    return;
+                }
+                let mut v = frame_vals(func, u32::try_from(p).ok(), 0, this, callee);
+                v[2] = flags;
+                v[4] = name;
+                if k == last
+                    && let Some(s) = entered
+                {
+                    if s.construct {
+                        v[2] = NanBox::number(f64::from(receiver_flags(true)));
+                        v[3] = NanBox::undefined();
+                    } else if s.this.as_handle().is_some() {
+                        v[2] = NanBox::number(f64::from(receiver_flags(false)));
+                        v[3] = s.this;
+                    } else {
+                        v[2] = NanBox::number(0.0);
+                        v[3] = NanBox::undefined();
+                    }
+                    if !s.callee_val.is_undefined() {
+                        v[5] = s.callee_val;
+                    }
+                }
+                vals.extend_from_slice(&v);
+            }
+        };
+        push(vals, chain, steps.last());
+        for k in (1..steps.len()).rev() {
+            let s = &steps[k];
+            let frames = op_site_frames(realm, s.word, s.window).unwrap_or_default();
+            push(vals, &frames, Some(&steps[k - 1]));
+        }
+        let s = steps.first()?;
+        let frames = op_site_frames(realm, s.word, s.window).unwrap_or_default();
+        let (own, rest) = frames.split_last()?;
+        push(vals, rest, None);
+        (own.0 == outer)
+            .then(|| u32::try_from(own.1).ok())
+            .flatten()
+    }
+    #[cfg(not(all(feature = "jit", jit_native)))]
+    {
+        let _ = (realm, outer, chain, steps, vals, limit);
+        None
+    }
+}
+
 /// The raw-array values of frame `func` at `pc` (`None`: unknown).
 fn frame_vals(
     func: u32,
@@ -629,12 +740,35 @@ pub fn capture(
         // A compiled-code site: the activations its op runs in. Those of
         // inlined callees (and of a compiled activation a compiled caller
         // entered with no record of its own) come before the record's.
-        let regs = if i + 1 == n {
+        let raw = if i + 1 == n {
             realm.vm_site_regs
         } else {
             f.regs
         };
-        if let Some(chain) = op_site_frames(realm, site, regs) {
+        let mut regs = site_regs(site, raw);
+        let mut chain = op_site_frames(realm, site, regs);
+        // The native calls between the record's activation and the op's,
+        // read off the register stack (`jit_tier::native_path`), which also
+        // tells the op's window exactly.
+        let mut steps = Vec::new();
+        if let Some(c) = &chain
+            && !is_eval
+            && let Some((window, s)) = native_steps(realm, i, f.func, c, raw)
+        {
+            if window != regs {
+                regs = window;
+                chain = op_site_frames(realm, site, regs);
+            }
+            steps = s;
+        }
+        if let Some(chain) = &chain
+            && !steps.is_empty()
+        {
+            pc = steps_frames(realm, f.func, chain, &steps, &mut vals, limit);
+            if vals.len() >= limit * SLOTS {
+                break;
+            }
+        } else if let Some(chain) = chain {
             let (own, own_pc) = chain.last().map_or((u32::MAX, usize::MAX), |e| (e.0, e.1));
             let ours = own == f.func && !is_eval;
             let extra = if ours {
