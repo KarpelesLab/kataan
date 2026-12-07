@@ -443,3 +443,39 @@ console.log([gsab.byteLength, track.length, len(track), track[10], get(track, 10
 "#;
     in_every_jit_mode(src, "48,12,12,42,42,7,4,10,0,12,48,3,12,12,61");
 }
+
+/// Compiled code computes a length-tracking view's `.length` over a
+/// growable `SharedArrayBuffer` from the buffer's current byte length, so a
+/// hot loop that waits on it sees another agent's growth (with no call or
+/// helper in the loop to refresh it), while fixed-length views over the
+/// same buffer, and views over other shared buffers, keep reading their
+/// own (inline) length. Every element kind, at an offset.
+#[test]
+fn compiled_tracking_length_follows_another_agents_growth() {
+    let src = r#"
+const { Worker } = require('worker_threads');
+const gsab = new SharedArrayBuffer(16, { maxByteLength: 64 });
+const track = new Int32Array(gsab);
+const fixed = new Int32Array(gsab, 0, 2);
+const other = new Int32Array(new SharedArrayBuffer(16, { maxByteLength: 64 }), 4);
+const kinds = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
+  Int32Array, Uint32Array, Float32Array, Float64Array];
+const all = kinds.map((K) => new K(gsab, 8));
+function spin(a) { let n = 0; while (a.length === 4 && n < 2e9) n++; return [a.length, n < 2e9]; }
+function lens(a, b, c) { let s = 0; for (let i = 0; i < 1000; i++) s += a.length + b.length + c.length; return s; }
+function each(vs) { const out = []; for (const v of vs) out.push(v.length); return out.join(' '); }
+for (let i = 0; i < 50; i++) { lens(track, fixed, other); each(all); }
+const before = each(all);
+new Worker(`
+const { workerData } = require('worker_threads');
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+workerData.grow(40);
+`, { eval: true, workerData: gsab });
+const r = spin(track);
+console.log([r.join(), lens(track, fixed, other), before, each(all)].join('|'));
+"#;
+    in_every_jit_mode(
+        src,
+        "10,true|15000|8 8 8 4 4 2 2 2 1|32 32 32 16 16 8 8 8 4",
+    );
+}

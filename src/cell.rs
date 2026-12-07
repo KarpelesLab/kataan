@@ -508,6 +508,14 @@ pub enum Cell {
         length: usize,
         /// Element kind index into `TYPED_ARRAY_KINDS` (0..=8).
         kind: u8,
+        /// A length-tracking view over a growable Shared Data Block
+        /// (`Realm::mark_length_tracking`): its length is the block's
+        /// current one past `byte_offset`, in elements — another agent may
+        /// grow the block at any time — and `length` only the one it last
+        /// saw (a sound bound for an element access, as a block never
+        /// shrinks). Compiled code reads the block's length for such a
+        /// view's `.length` (`jit::typed`).
+        shared_tracking: bool,
     },
     /// A bytecode-VM closure: an index into the running VM program's function
     /// table plus the captured cells (one-element arrays) it closes over. Its
@@ -1388,6 +1396,8 @@ pub(crate) struct TypedCellLayout {
     pub length_off: usize,
     /// The view's `kind` (a `u8`).
     pub kind_off: usize,
+    /// The view's `shared_tracking` flag (a `bool` byte).
+    pub shared_tracking_off: usize,
     /// The `Cell::Bytes` discriminant byte.
     pub bytes_disc: u8,
     /// The `ByteStore` tag byte.
@@ -1422,6 +1432,7 @@ pub(crate) fn jit_typed_layout() -> TypedCellLayout {
         byte_offset: 8,
         length: 4,
         kind: 5,
+        shared_tracking: true,
     };
     let base = core::ptr::addr_of!(view) as usize;
     // SAFETY: `view` is a live, initialized `Cell`; its tag byte (the first,
@@ -1433,6 +1444,7 @@ pub(crate) fn jit_typed_layout() -> TypedCellLayout {
         byte_offset,
         length,
         kind,
+        shared_tracking,
         ..
     } = &view
     else {
@@ -1442,6 +1454,7 @@ pub(crate) fn jit_typed_layout() -> TypedCellLayout {
     let byte_offset_off = core::ptr::addr_of!(*byte_offset) as usize - base;
     let length_off = core::ptr::addr_of!(*length) as usize - base;
     let kind_off = core::ptr::addr_of!(*kind) as usize - base;
+    let shared_tracking_off = core::ptr::addr_of!(*shared_tracking) as usize - base;
     // Capacity 16, length 3: the `Vec`'s three words all differ.
     let mut data = Vec::with_capacity(16);
     data.extend_from_slice(&[1u8, 2, 3]);
@@ -1527,6 +1540,7 @@ pub(crate) fn jit_typed_layout() -> TypedCellLayout {
         byte_offset_off,
         length_off,
         kind_off,
+        shared_tracking_off,
         bytes_disc,
         store_tag_off,
         owned_tag,
@@ -1764,12 +1778,14 @@ impl Cell {
                 byte_offset,
                 length,
                 kind,
+                shared_tracking,
             } => Cell::TypedArray {
                 buffer: *buffer,
                 array_buffer: *array_buffer,
                 byte_offset: *byte_offset,
                 length: *length,
                 kind: *kind,
+                shared_tracking: *shared_tracking,
             },
             Cell::VmFunction {
                 func,

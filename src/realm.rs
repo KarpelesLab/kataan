@@ -1992,16 +1992,6 @@ impl Realm {
         core::mem::offset_of!(Realm, jit_typed_len_stamp)
     }
 
-    /// `Realm`-relative offset of the flag saying a length-tracking view
-    /// over a growable shared buffer exists (`shared_tracking`, a `bool`):
-    /// compiled code then reads no `.length` of a view over a shared store
-    /// from its cell, which may be behind the buffer's.
-    #[cfg(all(feature = "jit", jit_native))]
-    #[must_use]
-    pub(crate) fn jit_shared_tracking_offset() -> usize {
-        core::mem::offset_of!(Realm, shared_tracking)
-    }
-
     /// The hook for a change to a non-object cell's `[[Prototype]]` or
     /// auxiliary object: bumps the prototype epoch when a method-site cache
     /// watches the cell (see [`Self::watched_cells`]).
@@ -2403,8 +2393,14 @@ impl Realm {
         // last saw, which bounds compiled code's inline element accesses
         // (any index past it takes the helper, which brings the cell up to
         // date) but can no longer be its `.length`.
-        if !self.shared_tracking && self.typed_over_shared(handle) {
+        if self.typed_over_shared(handle) {
             self.shared_tracking = true;
+            if let Some(Cell::TypedArray {
+                shared_tracking, ..
+            }) = self.heap.get_mut(handle)
+            {
+                *shared_tracking = true;
+            }
         }
         self.gc_side_log.push(handle.to_raw());
     }
@@ -3906,6 +3902,7 @@ impl Realm {
             byte_offset,
             length,
             kind,
+            shared_tracking: false,
         })
     }
 

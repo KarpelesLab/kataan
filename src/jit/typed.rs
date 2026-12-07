@@ -18,8 +18,9 @@
 //! stores, the relaxed accesses an unordered one is. (A length-tracking view
 //! over a growable shared buffer keeps in its cell only the length it last
 //! saw, as another agent may grow the buffer: a sound bound for an element
-//! access, as a shared block never shrinks, but not its `.length` — see
-//! `t_shared_len_stale`.) Every other case — out of bounds (`undefined` / a
+//! access, as a shared block never shrinks, but not its `.length`, which
+//! [`t_len`](X64Assembler::t_len) computes from the block's current length,
+//! see `t_shared_len_stale`.) Every other case — out of bounds (`undefined` / a
 //! no-op), a detached buffer (its views have length 0 and its store none),
 //! an external store, a BigInt or Float16 view — goes to the helper, which
 //! runs the general algorithm. Nothing is cached across accesses: the view's
@@ -55,6 +56,9 @@ pub(crate) struct TypedLayout {
     pub off_byte_offset: i32,
     pub off_length: i32,
     pub off_kind: i32,
+    /// A view's `shared_tracking` flag (a `bool` byte): a length-tracking
+    /// view over a growable Shared Data Block.
+    pub off_shared_tracking: i32,
     /// `Cell::Bytes`'s discriminant byte.
     pub bytes_disc: u8,
     /// The byte store's tag byte, and `ByteStore::Owned`'s tag.
@@ -103,6 +107,7 @@ pub(crate) fn typed_layout() -> &'static TypedLayout {
             off_byte_offset: at(t.byte_offset_off),
             off_length: at(t.length_off),
             off_kind: at(t.kind_off),
+            off_shared_tracking: at(t.shared_tracking_off),
             bytes_disc: t.bytes_disc,
             off_store_tag: at(t.store_tag_off),
             owned_tag: t.owned_tag,
@@ -434,6 +439,7 @@ const CC_P: u8 = 0xa;
 const CC_NS: u8 = 0x9;
 const CC_S: u8 = 0x8;
 const CC_LE: u8 = 0xe;
+const CC_B: u8 = 0x2;
 
 impl X64Assembler {
     /// With `rcx` the slot of a rooted cell (its walk done, the arena
@@ -875,7 +881,7 @@ impl X64Assembler {
         self.g_store_imm32(r::RBP, v.kind, 0);
         if t.shared_adjust.is_some() {
             let fresh = self.new_label();
-            self.t_shared_len_stale(realm, fresh);
+            self.t_shared_len_stale(t, fresh);
             self.g_store_imm32(r::RBP, v.kind, 0x100);
             self.bind(fresh);
         }
@@ -958,19 +964,15 @@ impl X64Assembler {
     }
 
     /// Right after [`t_view`](Self::t_view) (`r11` = 1 for a shared store):
-    /// on to `fresh` unless the view is over a shared store and the realm
-    /// has a length-tracking view over a growable shared buffer, whose
-    /// length in its cell may be behind the buffer's (another agent grew
-    /// it): then the view's `.length` is the helper's, which reads the
-    /// buffer's. `realm` is the realm pointer's `ctx` (`r15`)
-    /// displacement. Clobbers `r11`.
-    fn t_shared_len_stale(&mut self, realm: i32, fresh: Label) {
-        let flag =
-            i32::try_from(crate::realm::Realm::jit_shared_tracking_offset()).unwrap_or(i32::MAX);
+    /// on to `fresh` unless the view is a length-tracking one over a
+    /// growable shared buffer (its `shared_tracking` flag), whose length in
+    /// its cell may be behind the buffer's (another agent grew it): its
+    /// `.length` is then the block's current length past its offset (see
+    /// [`t_len`](Self::t_len)), which a hoisted view's slots cannot hold.
+    fn t_shared_len_stale(&mut self, t: &TypedLayout, fresh: Label) {
         self.raw(&[0x4d, 0x85, 0xdb]); // test r11, r11
         self.g_jcc(cc::E, fresh);
-        self.g_load(r::R11, r::R15, realm);
-        self.g_cmp_byte_imm(r::R11, flag, 0);
+        self.g_cmp_byte_imm(r::RCX, t.off_shared_tracking, 0);
         self.g_jcc(cc::E, fresh);
     }
 
@@ -1005,10 +1007,11 @@ impl X64Assembler {
     /// [`t_view`](Self::t_view), `rax` = the length (an integer) and on to
     /// `got`, else to `miss`. Clobbers `r11`.
     pub(crate) fn t_len(&mut self, t: &TypedLayout, realm: i32, miss: Label, got: Label) {
+        let tracking = self.new_label();
         if t.shared_adjust.is_some() {
             let fresh = self.new_label();
-            self.t_shared_len_stale(realm, fresh);
-            self.jmp(miss);
+            self.t_shared_len_stale(t, fresh);
+            self.jmp(tracking);
             self.bind(fresh);
         }
         let intact = self.new_label();
@@ -1025,6 +1028,36 @@ impl X64Assembler {
             self.bind(next);
         }
         self.jmp(miss);
+        if t.shared_adjust.is_some() {
+            // A length-tracking view over a growable shared buffer: its
+            // length is `(byteLength - byteOffset) / size` of the block's
+            // current length (`Realm::typed_view`), read from its `jit`
+            // mirror — a copy raised right after the length, by the growing
+            // agent's sequentially consistent RMW, so a plain load here is
+            // the sequentially consistent read `ArrayBufferByteLength`
+            // makes (x86-64 orders it). An offset past the length (never,
+            // as a block never shrinks) goes to the helper.
+            self.bind(tracking);
+            let intact = self.new_label();
+            self.t_len_intact(realm, r::RAX, intact);
+            self.jmp(miss);
+            self.bind(intact);
+            for (last, s) in [(UINT8_CLAMPED, 0), (UINT16, 1), (FLOAT32, 2), (FLOAT64, 3)] {
+                let next = self.new_label();
+                self.g_cmp_byte_imm(r::RCX, t.off_kind, last);
+                self.g_jcc(cc::A, next);
+                self.g_load(r::RAX, r::R9, t.off_data_len);
+                self.g_load(r::R11, r::RCX, t.off_byte_offset);
+                self.raw(&[0x4c, 0x29, 0xd8]); // sub rax, r11
+                self.g_jcc(CC_B, miss);
+                if s > 0 {
+                    self.raw(&[0x48, 0xc1, 0xe8, s]); // shr rax, s
+                }
+                self.jmp(got);
+                self.bind(next);
+            }
+            self.jmp(miss);
+        }
     }
 
     /// The element write of the Number in `xmm0`: with `rax` an integer
