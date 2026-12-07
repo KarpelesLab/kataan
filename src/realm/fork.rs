@@ -181,6 +181,7 @@ impl Realm {
             vm_site: fresh.vm_site,
             vm_site_regs: fresh.vm_site_regs,
             vm_stack_patch: fresh.vm_stack_patch,
+            private_classes: alloc::collections::BTreeMap::new(),
             vm_resumed: fresh.vm_resumed,
             vm_throw_at: fresh.vm_throw_at,
             vm_eval_pos: fresh.vm_eval_pos,

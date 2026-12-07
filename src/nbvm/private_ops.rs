@@ -117,23 +117,42 @@ pub(super) fn exec(
 }
 
 /// What separates a private method's or accessor's name from its class's
-/// in its key (`\0#m\u{1}iP@v7m`: `#m` of instances of class `P`).
+/// in `Op::NewPrivateName`'s name (`m\u{1}iP`: `#m` of instances of class
+/// `P`, `s` for a static one).
 pub(crate) const CLASS_SEP: char = '\u{1}';
+
+/// How many private names' classes a realm keeps (class evaluations in a
+/// loop mint new ones; past this, a brand check names none).
+const CLASSES_KEPT: usize = 4096;
+
+/// The name a `Op::NewPrivateName` keys its private name by, its class (if
+/// its op names one) noted for brand id `id`.
+pub(crate) fn note_class<'a>(realm: &mut crate::realm::Realm, id: u64, name: &'a str) -> &'a str {
+    let Some((n, rest)) = name.split_once(CLASS_SEP) else {
+        return name;
+    };
+    let mut chars = rest.chars();
+    let is_static = chars.next() == Some('s');
+    if realm.private_classes.len() < CLASSES_KEPT {
+        realm
+            .private_classes
+            .insert(id, (alloc::boxed::Box::from(chars.as_str()), is_static));
+    }
+    n
+}
 
 /// The source name (`#m`) of the private key `key`.
 pub(crate) fn display_name(key: &str) -> &str {
-    let name = key.split('@').next().unwrap_or("").trim_start_matches('\0');
-    name.split(CLASS_SEP).next().unwrap_or(name)
+    key.split('@').next().unwrap_or("").trim_start_matches('\0')
 }
 
 /// Whether the private method or accessor of key `key` is a static one, and
 /// the name of its class (`anonymous` for an unnamed class).
-pub(crate) fn class_of(key: &str) -> Option<(bool, &str)> {
-    let head = key.split('@').next()?;
-    let (_, rest) = head.split_once(CLASS_SEP)?;
-    let mut chars = rest.chars();
-    let is_static = chars.next()? == 's';
-    Some((is_static, chars.as_str()))
+pub(crate) fn class_of<'r>(realm: &'r crate::realm::Realm, key: &str) -> Option<(bool, &'r str)> {
+    let (_, tail) = key.rsplit_once("@v")?;
+    let digits = tail.len() - tail.chars().last()?.len_utf8();
+    let id: u64 = tail[..digits].parse().ok()?;
+    realm.private_classes.get(&id).map(|(c, s)| (*s, &**c))
 }
 
 /// A private name's key text, copied out of the realm without allocating

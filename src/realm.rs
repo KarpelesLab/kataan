@@ -911,6 +911,11 @@ pub struct Realm {
     /// the [`Self::vm_frames`] depth of that frame. The frame's unwinding
     /// fills the position in ([`Realm::patch_stack_site`]).
     pub vm_stack_patch: Option<(u64, usize, usize)>,
+    /// Per private-name brand id of a private method or accessor: its
+    /// class's name and whether it is static, for V8's brand-check message
+    /// (`Receiver must be an instance of class P`; bounded, see
+    /// `nbvm::private_ops::note_class`).
+    pub private_classes: alloc::collections::BTreeMap<u64, (alloc::boxed::Box<str>, bool)>,
     /// The async function (or async generator) a promise job resumed, while
     /// it runs: the [`Self::vm_frames`] index of its record and its frame
     /// cell (or generator), from whose result promise a stack trace follows
@@ -1488,6 +1493,7 @@ impl Realm {
             vm_site: 0,
             vm_site_regs: 0,
             vm_stack_patch: None,
+            private_classes: alloc::collections::BTreeMap::new(),
             vm_resumed: None,
             vm_throw_at: (0, 0, 0),
             vm_gen_running: Vec::new(),

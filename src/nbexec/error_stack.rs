@@ -328,6 +328,7 @@ impl Interp {
 
     /// The data value `key` reads on `h` with no code run: `None` when an
     /// accessor or a proxy is on the way (`undefined` when nothing has it).
+    #[cfg(feature = "host")]
     pub(crate) fn data_without_code(&self, h: Handle, key: &str) -> Option<NanBox> {
         let mut link = Some(h);
         for _ in 0..64 {
@@ -353,6 +354,7 @@ impl Interp {
     /// `Error.prepareStackTrace` to call and data `name` / `message`
     /// strings to head it, or a data property); `None` when it could run
     /// some. A trace rendered here is kept, as a read keeps it.
+    #[cfg(feature = "host")]
     pub(crate) fn stack_without_code(&mut self, h: Handle) -> Option<NanBox> {
         let mut link = Some(h);
         let mut found = None;

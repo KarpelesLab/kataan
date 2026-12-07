@@ -3376,7 +3376,7 @@ fn private_brand(ctx: &mut Ctx, h: Handle, key: &str, write: bool) -> Result<(),
         return Ok(());
     }
     let name = private_ops::display_name(key);
-    let m = if let Some((is_static, class)) = private_ops::class_of(key) {
+    let m = if let Some((is_static, class)) = private_ops::class_of(&ctx.realm, key) {
         if is_static {
             alloc::format!("Receiver must be class {class}")
         } else {
@@ -11095,6 +11095,7 @@ fn run_frame_at_ic(
             }
             Op::NewPrivateName { dst, name, kind } => {
                 let id = fresh_private_name_id();
+                let name = private_ops::note_class(&mut ctx.realm, id, name);
                 let k = alloc::format!("\0#{name}@v{id}{}", char::from(*kind));
                 regs[*dst as usize] = NanBox::handle(ctx.realm.new_string(&k).to_raw());
             }
