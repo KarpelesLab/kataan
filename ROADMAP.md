@@ -652,8 +652,10 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
   host call's results — or with an exception raised at the call (a tail
   call's frame is popped first, as on a normal return), and it may suspend
   again. `WebAssembly.promising(f)` (an Exported Function, else a
-  `TypeError`) runs `f` that way and returns a promise settled by its
-  results, exception or trap; `new WebAssembly.Suspending(fn)` is an import
+  `TypeError`) returns a plain built-in function — the JSPI spec's
+  `CreateBuiltinFunction(…, 1, "")`, so `length` 1 and `name` "" whatever
+  `f`'s arity, and not a `WebAssembly.Function` — that runs `f` that way and
+  returns a promise settled by its results, exception or trap; `new WebAssembly.Suspending(fn)` is an import
   value whose call runs `fn` and suspends its caller on
   `PromiseResolve(fn's result)` (so a non-promise result suspends too),
   resuming in the promise's reaction job with the fulfilled value converted
@@ -770,6 +772,17 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
   every Exported Function inherits `WebAssembly.Function.prototype` (whose
   `type()` reflects `{parameters, results}`), which chains to
   `Function.prototype`, and `WebAssembly.Function` itself extends `Function`;
+  `Module.exports`/`imports` descriptors carry the type-reflection `type`
+  (`ExternType`: a function's `{parameters, results}`, a table's, memory's,
+  global's or tag's descriptor); value types reflect as V8 spells them —
+  the numeric names, a nullable abstract reference by its shorthand
+  (`funcref`, `externref`, `anyref`, `eqref`, `i31ref`, `structref`,
+  `arrayref`, `exnref`, `nullref`, `nullfuncref`, `nullexternref`,
+  `nullexnref`), anything else in the text format (`"(ref func)"`,
+  `"(ref null 3)"`) — and every abstract one is accepted back by
+  `Global`/`Table`/`Tag`/`Function` descriptors (`"anyfunc"` too; a
+  non-nullable type then needs an initial value); `WebAssembly.Function`
+  objects have `name` "" (no defining module), `length` their arity;
   `Exception.getArg` range errors; `traceStack: true` captures the engine's
   real stack (the one an `Error` made there carries); `customSections`
   compares names as code units; `WebAssembly.Module` extends
@@ -933,8 +946,7 @@ Remaining:
   so a promise that never settles keeps the whole wasm world alive; a
   precise tracer over suspended stacks (typed slots) would lift that.
   `Suspending` suspends only the innermost activation (JS frames in
-  between are a `SuspendError`, as the spec requires); there is no
-  `WebAssembly.Function`-based wrapping of `promising` results.
+  between are a `SuspendError`, as the spec requires).
 - **GC edges:** objects are only freed by a store sweep (no generational
   or concurrent collection of wasm objects); packed `i8`/`i16` elements
   take a full 8-byte slot each (an `array.new_data` of bytes is 8× its
@@ -952,9 +964,16 @@ Remaining:
   ordinary (non-memory) `SharedArrayBuffer`.
 - **JS API edges:** `WebAssembly.Function` follows the type-reflection
   proposal (Exported Functions inherit `WebAssembly.Function.prototype`,
-  where the JS API spec without it keeps `Function.prototype`); its value
-  types are the numeric ones plus `externref`/`funcref`/`anyref` (no
-  concrete `(ref $t)` types can be named from JS).
+  where the JS API spec without it keeps `Function.prototype`). No spec
+  (JS API, type reflection, GC JS API) defines a JS-side name for a
+  concrete `(ref $t)`, so descriptors take only the abstract references; a
+  concrete one reflects as `"(ref null N)"` with `N` the module's type index
+  in `Module.exports`/`imports` but the store's canonical type id on a live
+  function/table/global/tag (V8 shows the module index there too).
+  `WebAssembly.Module`'s `[[Prototype]]` is `%AbstractModuleSource%` (source
+  phase imports), not `Function.prototype` as in V8 without that proposal;
+  the constructors' `length` follows WebIDL (`Function` and `Exception` 2,
+  where V8 says 1), and they carry no V8-style own `arguments`/`caller`.
 - **Store lifetime:** a minor collection frees only entities whose wrappers
   died young (external pressure always forces a full one). Exceptions thrown
   inside one long wasm call accumulate until the next collection; memory

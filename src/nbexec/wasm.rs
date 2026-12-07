@@ -121,9 +121,14 @@ const WASM_OBJ_ADDR: &str = "\u{0}gcobjaddr";
 /// Hidden slot of a `WebAssembly.Exception`: its store address.
 const WASM_EXN_ADDR: &str = "\u{0}exnaddr";
 
-/// Whether a value type never crosses the JS boundary (`v128`, `exnref`).
+/// Whether a value type never crosses the JS boundary (`v128`, and every
+/// type matching `exnref`: `(ref exn)`, `nullexnref` too).
 fn js_opaque(t: ValType) -> bool {
-    matches!(t, ValType::V128 | ValType::EXNREF)
+    match t {
+        ValType::V128 => true,
+        ValType::Ref(rt) => rt.heap.family() == Family::Exn,
+        _ => false,
+    }
 }
 
 /// Whether a function type mentions a type that cannot cross the JS
@@ -433,39 +438,88 @@ impl<'a> WasmGc<'a> {
     }
 }
 
-/// The JS API's name of a value type (type reflection).
-fn val_type_name(t: ValType) -> &'static str {
-    match t {
+/// The abstract heap types: `(heap, text name, JS API shorthand of the
+/// nullable reference)`. The shorthands beyond the JS API's `funcref` /
+/// `externref` are the GC and exception-handling proposals' (V8's
+/// spellings).
+const ABSTRACT_HEAPS: [(HeapType, &str, &str); 12] = [
+    (HeapType::Func, "func", "funcref"),
+    (HeapType::Extern, "extern", "externref"),
+    (HeapType::Any, "any", "anyref"),
+    (HeapType::Eq, "eq", "eqref"),
+    (HeapType::I31, "i31", "i31ref"),
+    (HeapType::Struct, "struct", "structref"),
+    (HeapType::Array, "array", "arrayref"),
+    (HeapType::Exn, "exn", "exnref"),
+    (HeapType::None, "none", "nullref"),
+    (HeapType::NoFunc, "nofunc", "nullfuncref"),
+    (HeapType::NoExtern, "noextern", "nullexternref"),
+    (HeapType::NoExn, "noexn", "nullexnref"),
+];
+
+/// The JS API's name of a value type (type reflection): the numeric types
+/// by name, a nullable abstract reference by its shorthand (`"funcref"`,
+/// `"eqref"`, `"nullref"`, …), any other reference in the text format —
+/// `"(ref func)"`, `"(ref null 3)"` (a concrete type by its index: in the
+/// module for `Module.exports`/`imports`, the store's canonical type id for
+/// a live function, table, global or tag), as V8 spells them.
+fn val_type_name(t: ValType) -> String {
+    let s = match t {
         ValType::I32 => "i32",
         ValType::I64 => "i64",
         ValType::F32 => "f32",
         ValType::F64 => "f64",
         ValType::V128 => "v128",
-        ValType::Ref(rt) => match rt.heap {
-            HeapType::Func | HeapType::NoFunc | HeapType::DefFunc(_) => "funcref",
-            HeapType::Extern | HeapType::NoExtern => "externref",
-            HeapType::Exn | HeapType::NoExn => "exnref",
-            HeapType::Eq => "eqref",
-            HeapType::I31 => "i31ref",
-            HeapType::Struct | HeapType::DefStruct(_) => "structref",
-            HeapType::Array | HeapType::DefArray(_) => "arrayref",
-            HeapType::None => "nullref",
-            HeapType::Any => "anyref",
-        },
-    }
+        ValType::Ref(rt) => {
+            let abs = ABSTRACT_HEAPS.iter().find(|(h, ..)| *h == rt.heap);
+            return match (abs, rt.nullable) {
+                (Some(&(_, _, short)), true) => String::from(short),
+                (Some(&(_, name, _)), false) => alloc::format!("(ref {name})"),
+                (None, nullable) => {
+                    let null = if nullable { "null " } else { "" };
+                    let i = rt.heap.def_index().unwrap_or(0);
+                    alloc::format!("(ref {null}{i})")
+                }
+            };
+        }
+    };
+    String::from(s)
 }
 
-/// Parses a JS API value-type string (`"anyfunc"` is the legacy `funcref`).
+/// Parses a JS API value-type string: a numeric type (`"v128"` included —
+/// callers that cannot hold one reject it), a nullable abstract reference
+/// shorthand (`"anyfunc"` is the legacy `funcref`), or an abstract
+/// reference in the text format, `"(ref null? <heap>)"`. A concrete
+/// `(ref $t)` has no meaning outside a module, so it is not accepted.
 fn parse_val_type(s: &str) -> Option<ValType> {
+    use crate::wasm_rt::RefType;
     Some(match s {
         "i32" => ValType::I32,
         "i64" => ValType::I64,
         "f32" => ValType::F32,
         "f64" => ValType::F64,
-        "externref" => ValType::EXTERNREF,
-        "anyfunc" | "funcref" => ValType::FUNCREF,
-        "anyref" => ValType::ANYREF,
-        _ => return None,
+        "v128" => ValType::V128,
+        "anyfunc" => ValType::FUNCREF,
+        _ => {
+            if let Some(&(h, ..)) = ABSTRACT_HEAPS.iter().find(|(.., short)| *short == s) {
+                return Some(ValType::Ref(RefType::null(h)));
+            }
+            let inner = s.strip_prefix('(')?.strip_suffix(')')?;
+            let mut words = inner.split_ascii_whitespace();
+            if words.next()? != "ref" {
+                return None;
+            }
+            let mut heap = words.next()?;
+            let nullable = heap == "null";
+            if nullable {
+                heap = words.next()?;
+            }
+            if words.next().is_some() {
+                return None;
+            }
+            let &(h, ..) = ABSTRACT_HEAPS.iter().find(|(_, name, _)| *name == heap)?;
+            ValType::Ref(RefType { nullable, heap: h })
+        }
     })
 }
 
@@ -777,11 +831,18 @@ impl Interp {
 
     /// `DefaultValue(t)`: zero, `ref.null func`, or — for `externref` — the
     /// JS `undefined` (the JS API's default for a missing argument).
-    fn wasm_default_value(&mut self, t: ValType) -> Val {
-        if matches!(t, ValType::Ref(rt) if rt.heap == HeapType::Extern) {
-            Val::ExternRef(Some(self.wasm_extern_token(NanBox::undefined())))
-        } else {
-            Val::default_of(t)
+    ///
+    /// A non-nullable reference type has no default (a `TypeError`), except
+    /// `(ref extern)`, which takes `undefined` as the nullable one does.
+    fn wasm_default_value(&mut self, t: ValType) -> Result<Val, ExecError> {
+        match t {
+            ValType::Ref(rt) if rt.heap == HeapType::Extern => Ok(Val::ExternRef(Some(
+                self.wasm_extern_token(NanBox::undefined()),
+            ))),
+            ValType::Ref(rt) if !rt.nullable => {
+                Err(self.wasm_type_error("a value is required for a non-nullable reference type"))
+            }
+            _ => Ok(Val::default_of(t)),
         }
     }
 
@@ -794,7 +855,7 @@ impl Interp {
     ) -> Result<Val, ExecError> {
         match args.get(i) {
             Some(v) if !v.is_undefined() => self.js_to_wasm(*v, t),
-            _ => Ok(self.wasm_default_value(t)),
+            _ => self.wasm_default_value(t),
         }
     }
 
@@ -809,7 +870,7 @@ impl Interp {
     ) -> Result<Val, ExecError> {
         match args.get(i) {
             Some(v) => self.js_to_wasm(*v, t),
-            None => Ok(self.wasm_default_value(t)),
+            None => self.wasm_default_value(t),
         }
     }
 
@@ -1118,12 +1179,9 @@ impl Interp {
         self.realm
             .set_hidden_property(data, WASM_FUNC_ADDR, NanBox::number(f64::from(addr)));
         let w = self.realm.new_bound_native(N_WASM_PROMISING_CALL, data);
-        let arity = self
-            .wasm
-            .store
-            .func_type(addr)
-            .map_or(0, |t| t.params.len() as u32);
-        self.install_fn_name_length(w, "", arity);
+        // A plain built-in (not an Exported Function): the JSPI spec's
+        // `CreateBuiltinFunction(builder, 1, "", « »)`, whatever the arity.
+        self.install_fn_name_length(w, "", 1);
         Ok(NanBox::handle(w.to_raw()))
     }
 
@@ -1376,11 +1434,8 @@ impl Interp {
         let mut params = Vec::with_capacity(list.len());
         for v in list {
             let s = self.coerce_to_string(v)?;
-            let t = match s.as_str() {
-                "v128" => ValType::V128,
-                s => parse_val_type(s)
-                    .ok_or_else(|| self.wasm_type_error("WebAssembly.Tag: invalid value type"))?,
-            };
+            let t = parse_val_type(&s)
+                .ok_or_else(|| self.wasm_type_error("WebAssembly.Tag: invalid value type"))?;
             params.push(t);
         }
         let addr = self
@@ -3101,6 +3156,7 @@ impl Interp {
             "instantiate",
             "compileStreaming",
             "instantiateStreaming",
+            "promising",
         ] {
             if let Some(f) = self.realm.get_property(ns, op) {
                 self.realm.delete_property(ns, op);
@@ -3385,17 +3441,84 @@ impl Interp {
     /// results }` of the function's value-type names.
     fn wasm_func_type_reflect(&mut self, addr: u32) -> NanBox {
         let ty = self.wasm.store.func_type(addr).cloned().unwrap_or_default();
+        self.wasm_func_type_obj(&ty, false)
+    }
+
+    /// A `FunctionType` dictionary `{ parameters, results }` (a tag's
+    /// `{ parameters }` when `tag`).
+    fn wasm_func_type_obj(&mut self, ty: &FuncType, tag: bool) -> NanBox {
         let obj = self.realm.new_object();
-        for (key, list) in [("parameters", &ty.params), ("results", &ty.results)] {
+        let lists: &[(&str, &[ValType])] = if tag {
+            &[("parameters", &ty.params)]
+        } else {
+            &[("parameters", &ty.params), ("results", &ty.results)]
+        };
+        for &(key, list) in lists {
             let names: Vec<NanBox> = list
                 .iter()
-                .map(|t| self.new_str(val_type_name(*t)))
+                .map(|t| self.new_str(&val_type_name(*t)))
                 .collect();
             let arr = self.realm.new_array(names);
             self.realm
                 .set_property(obj, key, NanBox::handle(arr.to_raw()));
         }
         NanBox::handle(obj.to_raw())
+    }
+
+    /// A `GlobalType` dictionary `{ mutable, value }`.
+    fn wasm_global_type_obj(&mut self, gt: GlobalType) -> NanBox {
+        let obj = self.realm.new_object();
+        self.realm
+            .set_property(obj, "mutable", NanBox::boolean(gt.mutable));
+        let v = self.new_str(&val_type_name(gt.ty));
+        self.realm.set_property(obj, "value", v);
+        NanBox::handle(obj.to_raw())
+    }
+
+    /// A `TableType` dictionary `{ address, element, maximum?, minimum }`.
+    fn wasm_table_type_obj(&mut self, tt: &TableType) -> NanBox {
+        let obj = self.realm.new_object();
+        let a = self.new_str(if tt.addr64 { "i64" } else { "i32" });
+        self.realm.set_property(obj, "address", a);
+        let e = self.new_str(&val_type_name(tt.elem));
+        self.realm.set_property(obj, "element", e);
+        if let Some(m) = tt.max {
+            let v = self.wasm_addr_to_js(m, tt.addr64);
+            self.realm.set_property(obj, "maximum", v);
+        }
+        let v = self.wasm_addr_to_js(tt.min, tt.addr64);
+        self.realm.set_property(obj, "minimum", v);
+        NanBox::handle(obj.to_raw())
+    }
+
+    /// A `MemoryType` dictionary `{ address, maximum?, minimum, shared }`
+    /// (sizes in pages).
+    fn wasm_mem_type_obj(&mut self, mt: crate::wasm_rt::MemType) -> NanBox {
+        let obj = self.realm.new_object();
+        let a = self.new_str(if mt.addr64 { "i64" } else { "i32" });
+        self.realm.set_property(obj, "address", a);
+        if let Some(m) = mt.max {
+            let v = self.wasm_addr_to_js(m, mt.addr64);
+            self.realm.set_property(obj, "maximum", v);
+        }
+        let v = self.wasm_addr_to_js(mt.min, mt.addr64);
+        self.realm.set_property(obj, "minimum", v);
+        self.realm
+            .set_property(obj, "shared", NanBox::boolean(mt.shared));
+        NanBox::handle(obj.to_raw())
+    }
+
+    /// The type reflection of an import's or export's type (`type` of a
+    /// `Module.imports`/`exports` descriptor).
+    fn wasm_extern_type_obj(&mut self, t: &crate::wasm_rt::ExternType<'_>) -> NanBox {
+        use crate::wasm_rt::ExternType as E;
+        match t {
+            E::Func(f) => self.wasm_func_type_obj(f, false),
+            E::Tag(f) => self.wasm_func_type_obj(f, true),
+            E::Global(g) => self.wasm_global_type_obj(*g),
+            E::Table(tt) => self.wasm_table_type_obj(tt),
+            E::Memory(m) => self.wasm_mem_type_obj(*m),
+        }
     }
 
     /// `new WebAssembly.Function(type, callable)` (type reflection): a host
@@ -3437,14 +3560,11 @@ impl Interp {
             let what = alloc::format!("WebAssembly.Function: type.{key}");
             for e in self.wasm_sequence(v, &what)? {
                 let s = self.coerce_to_string(e)?;
-                let t = match s.as_str() {
-                    "v128" => ValType::V128,
-                    s => parse_val_type(s).ok_or_else(|| {
-                        self.wasm_type_error(&alloc::format!(
-                            "WebAssembly.Function: invalid value type '{s}'"
-                        ))
-                    })?,
-                };
+                let t = parse_val_type(&s).ok_or_else(|| {
+                    self.wasm_type_error(&alloc::format!(
+                        "WebAssembly.Function: invalid value type '{s}'"
+                    ))
+                })?;
                 lists[i].push(t);
             }
         }
@@ -3466,8 +3586,13 @@ impl Interp {
         };
         let a = self.wasm.store.alloc_host_func(ty, id);
         let ty = self.wasm.store.func_type(a).cloned().unwrap_or_default();
+        let arity = ty.params.len() as u32;
         self.wasm.host_fns[id as usize].1 = ty;
-        Ok(NanBox::handle(self.wasm_func_object(a).to_raw()))
+        let f = self.wasm_func_object(a);
+        // No module defines it, so it has no index to be named by: its
+        // `name` is empty (as V8 has it); `length` is still the arity.
+        self.install_fn_name_length(f, "", arity);
+        Ok(NanBox::handle(f.to_raw()))
     }
 
     /// The type reflection proposal's `type()`: a fresh descriptor object,
@@ -3476,21 +3601,19 @@ impl Interp {
     /// `{ address, element, maximum?, minimum }` for a `Table`, `{ parameters }` for a
     /// `Tag`.
     fn wasm_type_reflect(&mut self, id: u16, h: Handle) -> NanBox {
-        let obj = self.realm.new_object();
-        let set_str = |me: &mut Self, k: &str, v: &str| {
-            let sv = me.new_str(v);
-            me.realm.set_property(obj, k, sv);
-        };
         match id {
             N_WASM_GLOBAL_TYPE => {
-                if let Some((gt, _)) = self
+                let gt = self
                     .wasm_obj_addr(h, WASM_GLOBAL_ADDR)
                     .and_then(|a| self.wasm.store.global(a))
-                {
-                    self.realm
-                        .set_property(obj, "mutable", NanBox::boolean(gt.mutable));
-                    set_str(self, "value", val_type_name(gt.ty));
-                }
+                    .map_or(
+                        GlobalType {
+                            ty: ValType::I32,
+                            mutable: false,
+                        },
+                        |(gt, _)| gt,
+                    );
+                self.wasm_global_type_obj(gt)
             }
             N_WASM_MEM_TYPE => {
                 let addr = self.wasm_obj_addr(h, WASM_MEM_ADDR).unwrap_or(u32::MAX);
@@ -3503,48 +3626,34 @@ impl Interp {
                         .and_then(|v| v.as_number())
                         .unwrap_or(0.0) as usize,
                 };
-                let a64 = self.wasm.store.memory_addr64(addr);
-                set_str(self, "address", if a64 { "i64" } else { "i32" });
-                if let Some(m) = self.wasm.store.memory_max(addr) {
-                    let v = self.wasm_addr_to_js(m, a64);
-                    self.realm.set_property(obj, "maximum", v);
-                }
-                let v = self.wasm_addr_to_js(pages as u64, a64);
-                self.realm.set_property(obj, "minimum", v);
-                self.realm
-                    .set_property(obj, "shared", NanBox::boolean(shared.is_some()));
+                self.wasm_mem_type_obj(crate::wasm_rt::MemType {
+                    min: pages as u64,
+                    max: self.wasm.store.memory_max(addr),
+                    shared: shared.is_some(),
+                    addr64: self.wasm.store.memory_addr64(addr),
+                })
             }
             N_WASM_TABLE_TYPE => {
-                if let Some(tt) = self
+                let tt = self
                     .wasm_obj_addr(h, WASM_TABLE_ADDR)
                     .and_then(|a| self.wasm.store.table_info(a))
-                {
-                    set_str(self, "address", if tt.addr64 { "i64" } else { "i32" });
-                    set_str(self, "element", val_type_name(tt.elem));
-                    if let Some(m) = tt.max {
-                        let v = self.wasm_addr_to_js(m, tt.addr64);
-                        self.realm.set_property(obj, "maximum", v);
-                    }
-                    let v = self.wasm_addr_to_js(tt.min, tt.addr64);
-                    self.realm.set_property(obj, "minimum", v);
-                }
+                    .unwrap_or(TableType {
+                        elem: ValType::FUNCREF,
+                        min: 0,
+                        max: None,
+                        addr64: false,
+                    });
+                self.wasm_table_type_obj(&tt)
             }
             _ => {
-                let params = self
+                let ty = self
                     .wasm_obj_addr(h, WASM_TAG_ADDR)
                     .and_then(|a| self.wasm.store.tag_type(a))
-                    .map(|t| t.params.clone())
+                    .cloned()
                     .unwrap_or_default();
-                let names: Vec<NanBox> = params
-                    .iter()
-                    .map(|t| self.new_str(val_type_name(*t)))
-                    .collect();
-                let arr = self.realm.new_array(names);
-                self.realm
-                    .set_property(obj, "parameters", NanBox::handle(arr.to_raw()));
+                self.wasm_func_type_obj(&ty, true)
             }
         }
-        NanBox::handle(obj.to_raw())
     }
 
     /// `WebAssembly.Module.exports(m)` / `imports(m)` /
@@ -3568,18 +3677,28 @@ impl Interp {
         let mut out = Vec::new();
         match id {
             N_WASM_MODULE_EXPORTS => {
-                for (n, k) in module.export_descriptors() {
+                let types = module.export_types();
+                for ((n, k), t) in module.export_descriptors().into_iter().zip(&types) {
                     let obj = self.realm.new_object();
                     let nv = self.new_str(n);
                     self.realm.set_property(obj, "name", nv);
                     let kv = self.new_str(kind(k));
                     self.realm.set_property(obj, "kind", kv);
+                    // Type reflection: `ModuleExportDescriptor : ExternType`.
+                    let tv = self.wasm_extern_type_obj(t);
+                    self.realm.set_property(obj, "type", tv);
                     out.push(NanBox::handle(obj.to_raw()));
                 }
             }
             N_WASM_MODULE_IMPORTS => {
                 let opts = self.wasm_module_opts(m);
-                for (imp, (mo, n, k)) in module.imports().iter().zip(module.import_descriptors()) {
+                let types = module.import_types();
+                for ((imp, (mo, n, k)), t) in module
+                    .imports()
+                    .iter()
+                    .zip(module.import_descriptors())
+                    .zip(&types)
+                {
                     if opts.provides(imp) {
                         continue;
                     }
@@ -3590,6 +3709,8 @@ impl Interp {
                     self.realm.set_property(obj, "name", nv);
                     let kv = self.new_str(kind(k));
                     self.realm.set_property(obj, "kind", kv);
+                    let tv = self.wasm_extern_type_obj(t);
+                    self.realm.set_property(obj, "type", tv);
                     out.push(NanBox::handle(obj.to_raw()));
                 }
             }

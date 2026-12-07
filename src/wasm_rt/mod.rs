@@ -469,6 +469,27 @@ impl ValType {
     }
 }
 
+/// The type of an import or export (type reflection).
+#[derive(Debug, Clone)]
+pub enum ExternType<'a> {
+    /// A function of this type.
+    Func(&'a FuncType),
+    /// A table.
+    Table(TableType),
+    /// A linear memory.
+    Memory(MemType),
+    /// A global.
+    Global(GlobalType),
+    /// A tag whose parameters are this type's.
+    Tag(&'a FuncType),
+}
+
+/// The empty function type `[] -> []`.
+static EMPTY_FUNC_TYPE: FuncType = FuncType {
+    params: Vec::new(),
+    results: Vec::new(),
+};
+
 /// A function type `(params) -> (results)`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct FuncType {
@@ -1131,6 +1152,66 @@ impl Module {
                     ImportDesc::Tag(_) => 4,
                 };
                 (i.module.as_str(), i.name.as_str(), k)
+            })
+            .collect()
+    }
+
+    /// The type of every export, in declaration order (type reflection's
+    /// `Module.exports(m)[i].type`). Concrete types keep module indices.
+    #[must_use]
+    pub fn export_types(&self) -> Vec<ExternType<'_>> {
+        let func = |t: Option<&u32>| t.and_then(|t| self.types.get(*t as usize));
+        self.exports
+            .iter()
+            .map(|e| {
+                let i = e.index as usize;
+                match e.kind {
+                    ExternKind::Func => {
+                        ExternType::Func(func(self.funcs.get(i)).unwrap_or(&EMPTY_FUNC_TYPE))
+                    }
+                    ExternKind::Table => {
+                        ExternType::Table(self.tables.get(i).cloned().unwrap_or(TableType {
+                            elem: ValType::FUNCREF,
+                            min: 0,
+                            max: None,
+                            addr64: false,
+                        }))
+                    }
+                    ExternKind::Memory => {
+                        ExternType::Memory(self.mems.get(i).copied().unwrap_or(MemType {
+                            min: 0,
+                            max: None,
+                            shared: false,
+                            addr64: false,
+                        }))
+                    }
+                    ExternKind::Global => {
+                        ExternType::Global(self.globals.get(i).copied().unwrap_or(GlobalType {
+                            ty: ValType::I32,
+                            mutable: false,
+                        }))
+                    }
+                    ExternKind::Tag => {
+                        ExternType::Tag(func(self.tags.get(i)).unwrap_or(&EMPTY_FUNC_TYPE))
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// The type of every import, in declaration order (type reflection's
+    /// `Module.imports(m)[i].type`). Concrete types keep module indices.
+    #[must_use]
+    pub fn import_types(&self) -> Vec<ExternType<'_>> {
+        let func = |t: u32| self.types.get(t as usize).unwrap_or(&EMPTY_FUNC_TYPE);
+        self.imports
+            .iter()
+            .map(|i| match &i.desc {
+                ImportDesc::Func(t) => ExternType::Func(func(*t)),
+                ImportDesc::Table(t) => ExternType::Table(t.clone()),
+                ImportDesc::Memory(m) => ExternType::Memory(*m),
+                ImportDesc::Global(g) => ExternType::Global(*g),
+                ImportDesc::Tag(t) => ExternType::Tag(func(*t)),
             })
             .collect()
     }

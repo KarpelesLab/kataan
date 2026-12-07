@@ -521,7 +521,6 @@ globalThis.WebAssembly object proto=object globalThis.__proto__
   LinkError w-c function globalThis.WebAssembly.LinkError
   RuntimeError w-c function globalThis.WebAssembly.RuntimeError
   SuspendError w-c function globalThis.WebAssembly.SuspendError
-  promising w-c function globalThis.WebAssembly.promising
   Suspending w-c function globalThis.WebAssembly.Suspending
   Function w-c function globalThis.WebAssembly.Function
   validate wec function globalThis.WebAssembly.validate
@@ -529,6 +528,7 @@ globalThis.WebAssembly object proto=object globalThis.__proto__
   instantiate wec function globalThis.WebAssembly.instantiate
   compileStreaming wec function globalThis.WebAssembly.compileStreaming
   instantiateStreaming wec function globalThis.WebAssembly.instantiateStreaming
+  promising wec function globalThis.WebAssembly.promising
   JSTag --c object globalThis.WebAssembly.JSTag
   [Symbol.toStringTag] --c "WebAssembly"
 globalThis.atob function proto=function globalThis.Array.__proto__
@@ -1712,9 +1712,6 @@ globalThis.WebAssembly.SuspendError function proto=function globalThis.Error
   length --c 1
   name --c "SuspendError"
   prototype --- object globalThis.WebAssembly.SuspendError.prototype
-globalThis.WebAssembly.promising function proto=function globalThis.Array.__proto__
-  length --c 1
-  name --c "promising"
 globalThis.WebAssembly.Suspending function proto=function globalThis.Array.__proto__
   length --c 1
   name --c "Suspending"
@@ -1738,6 +1735,9 @@ globalThis.WebAssembly.compileStreaming function proto=function globalThis.Array
 globalThis.WebAssembly.instantiateStreaming function proto=function globalThis.Array.__proto__
   length --c 1
   name --c "instantiateStreaming"
+globalThis.WebAssembly.promising function proto=function globalThis.Array.__proto__
+  length --c 1
+  name --c "promising"
 globalThis.WebAssembly.JSTag object proto=object globalThis.WebAssembly.Tag.prototype
 globalThis.console.log function proto=function globalThis.Array.__proto__
   length --c 1

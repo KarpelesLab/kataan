@@ -597,7 +597,7 @@ fn interfaces_have_real_prototypes_and_tags() {
          r.join('|')";
     assert_eq!(
         run(&[m], src),
-        "[object WebAssembly]|compile/compileStreaming/instantiate/instantiateStreaming/validate|\
+        "[object WebAssembly]|compile/compileStreaming/instantiate/instantiateStreaming/promising/validate|\
          true true true [object WebAssembly.Module] 0 false 1|\
          true true true [object WebAssembly.Instance] 0 true 1|\
          true true true [object WebAssembly.Memory] 0 true 1|\
@@ -714,7 +714,7 @@ fn module_statics_and_custom_sections() {
          r.join(' ')";
     assert_eq!(
         run(&[m], src),
-        r#"[{"name":"g","kind":"function"},{"name":"x","kind":"global"}] [{"module":"m","name":"f","kind":"function"},{"module":"m","name":"mem","kind":"memory"}] 2 true 123 4 0 2 true"#
+        r#"[{"name":"g","kind":"function","type":{"parameters":[],"results":[]}},{"name":"x","kind":"global","type":{"mutable":false,"value":"i32"}}] [{"module":"m","name":"f","kind":"function","type":{"parameters":[],"results":[]}},{"module":"m","name":"mem","kind":"memory","type":{"address":"i32","minimum":1,"shared":false}}] 2 true 123 4 0 2 true"#
     );
 }
 
@@ -1008,5 +1008,84 @@ fn growable_shared_memory_buffer() {
     assert_eq!(
         run(&[m], &src),
         "65536,true,262144,true,true,131072,131072,65536,3,RangeError,true,false,196608,196608"
+    );
+}
+
+#[test]
+fn type_reflection_names_every_reference_type() {
+    let m = r#"(module
+        (type $t (func (param (ref null $t)) (result (ref $t))))
+        (import "m" "g" (global $ig (mut eqref)))
+        (import "m" "tag" (tag (param i31ref)))
+        (func $f (export "f") (type $t) (ref.func $f))
+        (table (export "t") 1 (ref null $t))
+        (memory (export "mem") 1 2)
+        (global (export "n") nullref (ref.null none))
+        (global (export "nf") nullfuncref (ref.null nofunc))
+        (global (export "rf") (ref func) (ref.func $f))
+        (global (export "i") i31ref (ref.i31 (i32.const 5))))"#;
+    let src = "const mod = new WebAssembly.Module(M0);
+         const ex = WebAssembly.Module.exports(mod).map(d => d.name + ':' + JSON.stringify(d.type));
+         const im = WebAssembly.Module.imports(mod).map(d => d.name + ':' + JSON.stringify(d.type));
+         const g = new WebAssembly.Global({value: 'eqref', mutable: true}, 7);
+         const tag = new WebAssembly.Tag({parameters: ['i31ref']});
+         const e = new WebAssembly.Instance(mod, {m: {g, tag}}).exports;
+         const names = ['funcref', 'anyfunc', 'externref', 'anyref', 'eqref', 'i31ref', 'structref',
+           'arrayref', 'nullref', 'nullfuncref', 'nullexternref', '(ref null any)', '(ref  eq)']
+           .map(n => new WebAssembly.Global({value: n, mutable: true}, n === '(ref  eq)' ? 1 : undefined).type().value);
+         const rejected = ['(ref 0)', '(ref null 0)', 'stringref', '(ref)', '(ref null)', 'exnref', '(ref exn)']
+           .filter(n => { try { new WebAssembly.Global({value: n}); return false; } catch (x) { return x instanceof TypeError; } }).length;
+         let noInit = false;
+         try { new WebAssembly.Table({element: '(ref func)', initial: 1}); } catch (x) { noInit = x instanceof TypeError; }
+         const tbl = new WebAssembly.Table({element: '(ref func)', initial: 2}, e.f);
+         const wf = new WebAssembly.Function({parameters: ['i32', 'nullexternref'], results: ['(ref null struct)']}, () => null);
+         [ex.join(' '), im.join(' '), e.n.type().value, e.rf.type().value, e.i.value,
+           names.join(), rejected, noInit, JSON.stringify(tbl.type()), tbl.get(1) === e.f,
+           JSON.stringify(wf.type()), JSON.stringify(wf.name), wf.length].join(' | ')";
+    let want = [
+        concat!(
+            r#"f:{"parameters":["(ref null 0)"],"results":["(ref 0)"]} "#,
+            r#"t:{"address":"i32","element":"(ref null 0)","minimum":1} "#,
+            r#"mem:{"address":"i32","maximum":2,"minimum":1,"shared":false} "#,
+            r#"n:{"mutable":false,"value":"nullref"} "#,
+            r#"nf:{"mutable":false,"value":"nullfuncref"} "#,
+            r#"rf:{"mutable":false,"value":"(ref func)"} "#,
+            r#"i:{"mutable":false,"value":"i31ref"}"#
+        ),
+        r#"g:{"mutable":true,"value":"eqref"} tag:{"parameters":["i31ref"]}"#,
+        "nullref",
+        "(ref func)",
+        "5",
+        "funcref,funcref,externref,anyref,eqref,i31ref,structref,arrayref,nullref,nullfuncref,\
+         nullexternref,anyref,(ref eq)",
+        "7",
+        "true",
+        r#"{"address":"i32","element":"(ref func)","minimum":2}"#,
+        "true",
+        r#"{"parameters":["i32","nullexternref"],"results":["structref"]}"#,
+        r#""""#,
+        "2",
+    ]
+    .join(" | ");
+    assert_eq!(run(&[m], src), want);
+}
+
+#[test]
+fn promising_returns_a_plain_builtin() {
+    let m = r#"(module (func (export "add") (param i32 i32) (result i32)
+        (i32.add (local.get 0) (local.get 1))))"#;
+    let src = format!(
+        "const e = {}.exports;
+         const p = WebAssembly.promising(e.add);
+         const d = Object.getOwnPropertyDescriptor(WebAssembly, 'promising');
+         [p.length, JSON.stringify(p.name), Object.getPrototypeOf(p) === Function.prototype,
+           p instanceof WebAssembly.Function, d.enumerable, d.writable, d.configurable,
+           Object.keys(WebAssembly).join()].join()",
+        inst(0, "{}")
+    );
+    assert_eq!(
+        run(&[m], &src),
+        "1,\"\",true,false,true,true,true,\
+         validate,compile,instantiate,compileStreaming,instantiateStreaming,promising"
     );
 }
