@@ -30,11 +30,14 @@ use crate::shape::Shape;
 /// The layouts whose key plans are remembered.
 const PLAN_CAP: usize = 32;
 
+/// A layout's key slots and printed `name: ` prefixes.
+type Keys = (Rc<[u32]>, Rc<[String]>);
+
 /// How the objects of one layout print: each key's slot and its printed
 /// `name: ` prefix; `None` when the layout is not one the fast path takes.
 struct KeyPlan {
     shape: Rc<Shape>,
-    keys: Option<(Rc<[u32]>, Rc<[String]>)>,
+    keys: Option<Keys>,
 }
 
 /// The fast path's state, kept across calls (the closure's own).
@@ -324,7 +327,7 @@ impl Fmt<'_> {
     /// The slots and printed names of `h`'s keys (of layout `shape`), or
     /// `None` when a key is internal, escaped, or `constructor` (which
     /// changes the printed class name).
-    fn plan_keys(&self, h: Handle, shape: &Rc<Shape>) -> Option<(Rc<[u32]>, Rc<[String]>)> {
+    fn plan_keys(&self, h: Handle, shape: &Rc<Shape>) -> Option<Keys> {
         if shape
             .keys()
             .iter()
