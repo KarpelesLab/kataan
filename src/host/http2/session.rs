@@ -1,18 +1,20 @@
 //! An HTTP/2 connection (RFC 9113) without I/O: the bytes read from the
 //! transport go into [`Session::receive`], the API calls ([`Session::request`],
-//! [`Session::send_headers`], [`Session::send_data`], ...) queue frames, and
-//! [`Session::take_output`] / [`Session::take_events`] hand back the bytes to
-//! write and what happened, in order.
+//! [`Session::send_headers`], [`Session::send_data`], ...) queue frames (DATA,
+//! END_STREAMs and trailers wait for [`Session::send`], the embedder's
+//! scheduled write), and [`Session::take_output`] / [`Session::take_events`]
+//! hand back the bytes to write and what happened, in order.
 //!
 //! It owns the framing (frame layout, HEADERS + CONTINUATION, padding both
-//! ways, PRIORITY parsed and ignored), HPACK, the stream state machine,
+//! ways, PRIORITY length-checked and ignored), HPACK, the stream state machine,
 //! connection and stream flow control in both directions (DATA waits for
 //! window; the connection window is given back as DATA arrives, a stream's
 //! as the embedder reports it consumed with [`Session::consume`]), SETTINGS
 //! with their acknowledgements (custom parameters included), PING, GOAWAY,
 //! RST_STREAM, server push (PUSH_PROMISE both ways), the ALTSVC and ORIGIN
 //! extension frames (RFC 7838, RFC 8336), the peer's concurrency limit
-//! (requests beyond it wait for a slot), the header checks of RFC 9113 §8
+//! (requests and pushed responses beyond it wait for a slot), the header
+//! checks of RFC 9113 §8
 //! on what it receives, and the limits of [`Options`].
 
 use alloc::collections::{BTreeMap, VecDeque};
@@ -1238,8 +1240,8 @@ impl Session {
             DATA => self.on_data(flags, id, p),
             HEADERS => self.on_headers(flags, id, p),
             // RFC 9113 deprecates the RFC 7540 priority scheme and, as
-            // nghttp2 does since it did, PRIORITY frames are checked for
-            // their length and otherwise ignored (on stream 0 too).
+            // Node 22's nghttp2 does, PRIORITY frames are checked for their
+            // length and otherwise ignored (on stream 0 too).
             PRIORITY => {
                 if p.len() != 5 {
                     self.conn_error(FRAME_SIZE_ERROR, "bad PRIORITY length");
