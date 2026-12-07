@@ -585,7 +585,13 @@ impl SourceMaps {
                     (read(&sm::file_path(&at))?, at)
                 }
             };
-            Some(alloc::rc::Rc::new((base, sm::SourceMap::parse(&json)?)))
+            // (An index map's sections may name their maps by URL, beside it.)
+            let mut fetch = |u: &str| match sm::data_url_text(u) {
+                Some(j) => Some(j),
+                None => read(&sm::file_path(&sm::resolve(&base, u))),
+            };
+            let map = sm::SourceMap::parse_with(&json, &mut fetch)?;
+            Some(alloc::rc::Rc::new((base, map)))
         };
         let m = load();
         self.maps.insert(String::from(file), m.clone());

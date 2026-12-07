@@ -31,20 +31,33 @@ pub struct SourceMap {
 impl SourceMap {
     /// The map in the JSON text `json` (`None` when it is not a revision 3
     /// map this reads). An index map's `sections` are flattened into one
-    /// map (a section's `url` form, which names a map to fetch, is not
-    /// read).
+    /// map (a section in the `url` form, which names a map to fetch, is left
+    /// out: see [`Self::parse_with`]).
     #[must_use]
     pub fn parse(json: &str) -> Option<Self> {
+        Self::parse_with(json, &mut |_| None)
+    }
+
+    /// [`Self::parse`], the map a section of an index map names by `url`
+    /// read as `fetch(url)` gives its text (the URL as written: relative to
+    /// the index map). Its sources are relative to it, as written to its
+    /// own `sourceRoot`.
+    #[must_use]
+    pub fn parse_with(json: &str, fetch: &mut dyn FnMut(&str) -> Option<String>) -> Option<Self> {
         let mut r = Reader {
             s: json.as_bytes(),
             i: 0,
         };
         r.ws();
-        Self::read(&mut r, 0)
+        Self::read(&mut r, 0, fetch)
     }
 
     /// The map object at `r` (`depth`: how many index maps enclose it).
-    fn read(r: &mut Reader<'_>, depth: u32) -> Option<Self> {
+    fn read(
+        r: &mut Reader<'_>,
+        depth: u32,
+        fetch: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> Option<Self> {
         let mut sources = Vec::new();
         let mut contents = Vec::new();
         let mut root = String::new();
@@ -66,7 +79,9 @@ impl SourceMap {
                 "sourceRoot" if r.peek() == Some(b'"') => root = r.string()?,
                 "mappings" => mappings = Some(r.string()?),
                 // (Index maps nest only as deep as anyone writes them.)
-                "sections" if depth < 4 => sections = Some(Self::read_sections(r, depth)?),
+                "sections" if depth < 4 => {
+                    sections = Some(Self::read_sections(r, depth, fetch)?);
+                }
                 _ => r.skip_value()?,
             }
             r.ws();
@@ -96,8 +111,14 @@ impl SourceMap {
 
     /// An index map's `sections` array at `r`, flattened: each section's
     /// mappings moved by its `offset` (its column only on its first line)
-    /// and its source indices past the earlier sections'.
-    fn read_sections(r: &mut Reader<'_>, depth: u32) -> Option<Self> {
+    /// and its source indices past the earlier sections'. A section's map
+    /// is inline (`map`) or named by `url` (fetched; one that cannot be read
+    /// maps nothing).
+    fn read_sections(
+        r: &mut Reader<'_>,
+        depth: u32,
+        fetch: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> Option<Self> {
         let mut out = Self::default();
         r.eat(b'[')?;
         loop {
@@ -139,7 +160,36 @@ impl SourceMap {
                             let _ = r.eat(b',');
                         }
                     }
-                    "map" => map = Some(Self::read(r, depth + 1)?),
+                    "map" => map = Some(Self::read(r, depth + 1, fetch)?),
+                    "url" => {
+                        let url = r.string()?;
+                        map = fetch(&url)
+                            .and_then(|text| {
+                                let mut sub = Reader {
+                                    s: text.as_bytes(),
+                                    i: 0,
+                                };
+                                sub.ws();
+                                // (Its own sections' URLs are not followed.)
+                                Self::read(&mut sub, depth + 1, &mut |_| None)
+                            })
+                            .map(|mut m| {
+                                for s in &mut m.sources {
+                                    if s.is_empty() || is_absolute(s) {
+                                        continue;
+                                    }
+                                    // (A relative URL stays relative to the
+                                    // index map, its `..` folded.)
+                                    *s = if is_absolute(&url) {
+                                        resolve(&url, s)
+                                    } else {
+                                        let r = resolve(&alloc::format!("/{url}"), s);
+                                        String::from(r.strip_prefix('/').unwrap_or(&r))
+                                    };
+                                }
+                                m
+                            });
+                    }
                     _ => r.skip_value()?,
                 }
                 r.ws();
@@ -551,6 +601,33 @@ mod tests {
         assert_eq!(m.lookup(3, 2), Some(("r/b.ts", 2, 1)));
         assert_eq!(m.content_of("a.ts"), Some("let a;\n"));
         assert_eq!(m.content_of("r/b.ts"), None);
+    }
+
+    #[test]
+    fn reads_index_sections_by_url() {
+        // A section at (1,0) naming `maps/b.map`, whose source is beside it;
+        // one naming a map that cannot be read maps nothing.
+        let mut fetch = |u: &str| {
+            (u == "maps/b.map").then(|| {
+                String::from(r#"{"version":3,"sources":["../src/b.ts"],"mappings":"AACA"}"#)
+            })
+        };
+        let m = SourceMap::parse_with(
+            r#"{"version":3,"sections":[
+              {"offset":{"line":0,"column":0},"url":"maps/missing.map"},
+              {"offset":{"line":1,"column":0},"url":"maps/b.map"}
+            ]}"#,
+            &mut fetch,
+        )
+        .expect("index map");
+        assert_eq!(m.lookup(1, 3), Some(("src/b.ts", 1, 0)));
+        assert_eq!(m.lookup(0, 0), None);
+        // (Without a fetch, the section is left out.)
+        let m = SourceMap::parse(
+            r#"{"version":3,"sections":[{"offset":{"line":0,"column":0},"url":"x"}]}"#,
+        )
+        .expect("index map");
+        assert_eq!(m.lookup(0, 0), None);
     }
 
     #[test]

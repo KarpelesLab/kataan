@@ -1,0 +1,1 @@
+{"version": 3, "sources": ["virtual.ts"], "sourceRoot": "../src", "sourcesContent": ["function boom(o) {\n    return o.missing.x;\n}\n\nboom({});\n"], "names": [], "mappings": "AAAA,SAAS;EACL,OAAO,EAAE,QAAQ;AACrB;AAEA"}

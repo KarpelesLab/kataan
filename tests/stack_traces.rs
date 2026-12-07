@@ -177,6 +177,10 @@ fn source_mapped_frames_match_node() {
         // none, so `index.cjs.expected` holds what its `module.SourceMap`'s
         // `findEntry` gives for each frame).
         "sourcemap/index.cjs",
+        // (An index map whose sections name their maps by `url`, beside it,
+        // their sources relative to them: the same positions as
+        // `index.cjs`'s inline sections give.)
+        "sourcemap/url.cjs",
     ] {
         let want = expected(rel);
         for jit in ["0", "1", "eager"] {
