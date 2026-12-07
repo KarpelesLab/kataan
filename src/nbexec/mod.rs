@@ -6309,6 +6309,8 @@ impl Interp {
         let hr = &mut self.realm.host_roots;
         hr.serial = hr.serial.wrapping_add(1);
         self.call_serial = hr.serial;
+        let outer_calls = hr.host_calls;
+        hr.host_calls = outer_calls.saturating_add(1);
         let saved = self.scoped_saved();
         let caught = {
             let interp = &mut *self;
@@ -6330,6 +6332,7 @@ impl Interp {
             self.unwind_scoped_host_fn(saved);
         }
         // The `&mut self` borrow is free; restore the closure to its slot.
+        self.realm.host_roots.host_calls = outer_calls;
         self.call_serial = outer_serial;
         self.host_fns[id as usize] = Some(hf);
         match caught {

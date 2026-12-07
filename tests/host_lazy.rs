@@ -225,3 +225,24 @@ fn first_use_from_jobs_and_generators() {
     );
     assert!(d.is_loaded(Group::Fetch) && d.is_loaded(Group::Crypto));
 }
+
+/// A group's install runs no pending promise job: the job queued before the
+/// first use runs after the code that made it, as with the group installed
+/// eagerly.
+#[test]
+fn first_use_leaves_pending_jobs_queued() {
+    let mut i = Interp::new();
+    let d = lazy::install(&mut i, true);
+    assert_eq!(
+        eval(
+            &mut i,
+            "var log = [];\
+             Promise.resolve().then(function () { log.push('job'); });\
+             log.push(typeof DOMException, typeof Blob);\
+             log.join()"
+        ),
+        "function,function"
+    );
+    assert!(d.is_loaded(Group::Fetch));
+    assert_eq!(eval(&mut i, "log.join()"), "function,function,job");
+}

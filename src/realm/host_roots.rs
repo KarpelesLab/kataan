@@ -104,6 +104,10 @@ pub(crate) struct HostRoots {
     pub(crate) handles: Vec<NanBox>,
     /// VM-to-host crossings currently on the Rust stack.
     pub(crate) crossings: u32,
+    /// Calls of registered host functions currently on the Rust stack
+    /// (`Interp::call_host_fn`): with one, a script the host runs is not the
+    /// outermost run, even with no VM activation below it.
+    pub(crate) host_calls: u32,
     /// The crossings among them made from a fully published context,
     /// innermost last.
     pub(crate) links: Vec<HostLink>,

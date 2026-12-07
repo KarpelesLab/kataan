@@ -1158,3 +1158,128 @@ fn with_scope_reads_and_builds_values_at_top_level() {
     });
     assert_eq!(got, "kept,Some(2.5)");
 }
+
+/// An interpreter with `nested(src)`: a host function that runs `src` as a
+/// script of its own from inside the call, as the CLI host runs a lazily
+/// installed global's prelude or a bundled module `require` loads.
+#[cfg(feature = "host")]
+fn nested_run_interp() -> Interp {
+    use crate::nanbox::NanBox;
+    let mut interp = Interp::new();
+    let f = interp.register_fn("nested", 1, |cx, _this, args| {
+        let src = args.first().copied().unwrap_or(NanBox::undefined());
+        let src = cx.to_string(src)?;
+        let program = Parser::parse_program(&src).expect("parse");
+        let program: &'static crate::ast::Program =
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(program));
+        cx.interp_mut()
+            .run(program)
+            .map_err(|_| NanBox::undefined())
+    });
+    interp.with_ctx(|cx| {
+        let g = cx.global();
+        cx.set_property(g, "nested", f).expect("define nested");
+    });
+    interp
+}
+
+/// A script run from inside a call is not the outermost run: it may not
+/// collect, as the activations below it are invisible to its safepoints.
+/// Here the run is reached from an async function resumed by a job of an
+/// event loop that does not collect (the CLI host's): the resumed frame's
+/// context is not linked for collection, so its frame cell and registers
+/// were held by nothing a collection saw. A collection in the nested run
+/// freed the frame cell, and the function faulted at its next `await`
+/// ("bytecode VM fault").
+#[cfg(feature = "host")]
+#[test]
+fn a_nested_script_run_does_not_collect_the_frames_below_it() {
+    use crate::nanbox::NanBox;
+    // How the body reaches the nested run: directly, and through the
+    // activations of a constructor, a getter and a promise executor between.
+    for (i, reach) in [
+        "nested(CHURN)",
+        "new C()",
+        "o.g",
+        "new Promise(function (r) { o.g; r(); })",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut interp = nested_run_interp();
+        run_on(
+            &mut interp,
+            &format!(
+                "var CHURN = {CHURN:?};
+                 class C {{ constructor() {{ nested(CHURN); }} }}
+                 var o = {{ get g() {{ return new C(); }} }};
+                 var out = 'pending', go;
+                 async function f() {{
+                   await new Promise(function (r) {{ go = r; }});
+                   var keep = {{ v: 42 }};
+                   {reach};
+                   await null;
+                   return keep.v;
+                 }}
+                 f().then(function (v) {{ out = v; }}, function (e) {{ out = 'threw ' + e; }});
+                 0"
+            ),
+        );
+        // Settle the awaited promise from the host, then run the jobs as a
+        // loop that does not collect itself.
+        interp.with_ctx(|cx| {
+            let g = cx.global();
+            let go = cx.get(g, "go").expect("go");
+            cx.call(go, NanBox::undefined(), &[]).expect("settle");
+        });
+        interp.run_event_loop().expect("jobs");
+        // (Allocation that would reuse a wrongly freed slot.)
+        run_on(&mut interp, &format!("{CHURN} 0"));
+        assert_eq!(run_on(&mut interp, "out"), "42", "case {i}: {reach}");
+        assert_eq!(interp.realm().gc_verify_hits(), 0, "case {i}: {reach}");
+    }
+}
+
+/// Nor does a nested run drain the job queue: a promise job queued before
+/// it runs after the code that made the call, not in the middle of it.
+#[cfg(feature = "host")]
+#[test]
+fn a_nested_script_run_leaves_pending_jobs_queued() {
+    let mut interp = nested_run_interp();
+    run_on(
+        &mut interp,
+        "var log = [];
+         Promise.resolve().then(function () { log.push('job'); });
+         nested('1 + 1');
+         log.push('sync');
+         0",
+    );
+    assert_eq!(run_on(&mut interp, "log.join()"), "sync,job");
+}
+
+/// A script run from a host function the embedder called (no VM activation
+/// below it, the host function's own Rust frame the only caller) is nested
+/// too: it leaves the jobs queued for the embedder's loop.
+#[cfg(feature = "host")]
+#[test]
+fn a_script_run_from_a_host_call_at_the_top_is_nested() {
+    use crate::nanbox::NanBox;
+    let mut interp = nested_run_interp();
+    run_on(
+        &mut interp,
+        "var log = [];
+         function queue() { Promise.resolve().then(function () { log.push('job'); }); }
+         0",
+    );
+    interp.with_ctx(|cx| {
+        let g = cx.global();
+        let queue = cx.get(g, "queue").expect("queue");
+        cx.call(queue, NanBox::undefined(), &[]).expect("queue");
+        let nested = cx.get(g, "nested").expect("nested");
+        let src = cx.string("log.push('nested')");
+        cx.call(nested, NanBox::undefined(), &[src])
+            .expect("nested");
+    });
+    interp.run_event_loop().expect("jobs");
+    assert_eq!(run_on(&mut interp, "log.join()"), "nested,job");
+}

@@ -6653,18 +6653,34 @@ pub fn run_program_hosted(
     let previous = host.set_vm_table(Some(funcs.clone()));
     // VM closures' own `name`/`length` are synthesized by the realm from this.
     host.realm_slot().register_vm_fn_meta(funcs);
+    // A run entered while a VM activation or a host function call is live —
+    // a script the host runs from inside a call (a lazily installed global's
+    // prelude, a bundled `node:` module `require` loads) — is not the
+    // outermost run.
+    let nested = {
+        let realm = host.realm_slot();
+        realm.vm_total_depth != 0 || realm.host_roots.host_calls != 0
+    };
     let mut ctx = hosted_ctx(host.take_realm(), host);
     let result = {
         // The outermost hosted run may collect (through the host, which roots
-        // its own state); a nested one — a VM callback inside a host call — may
-        // not, as the host's Rust frames below it hold unpublished values.
-        ctx.gc_enabled = true;
+        // its own state); a nested one may not: the activations below it, and
+        // the host's Rust frames between, hold values its safepoints cannot
+        // see (a collection there freed a resumed async function's frame
+        // cell, and the frame faulted at its next `await`).
+        ctx.gc_enabled = !nested;
         // A script body runs with `this` = the global object.
         let this = ctx
             .host
             .as_deref()
             .map_or(NanBox::undefined(), VmHost::global_this);
         call_with(&mut ctx, funcs, id, args, &[], this).and_then(|v| {
+            // A nested run leaves the host's jobs to the loop that runs them:
+            // a promise job must not run in the middle of the code below it.
+            if nested {
+                drain_microtasks(&mut ctx, funcs, &[v])?;
+                return Ok(v);
+            }
             // Both job queues run to quiescence: the VM's own promise jobs and
             // the host's (reactions to promises its built-ins created, timers).
             // Each may enqueue work on the other.
