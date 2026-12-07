@@ -128,7 +128,7 @@ impl FnTable {
                 len,
             },
             Err(tail) => {
-                let buf = FnBuf::with_capacity(len.max(self.len * 2).max(16));
+                let buf = FnBuf::with_capacity((len * 2).max(16));
                 let copied = buf.push_at(0, self.to_vec()).is_ok();
                 let appended = buf.push_at(self.len, tail).is_ok();
                 debug_assert!(copied && appended, "a fresh buffer holds both");
@@ -331,6 +331,19 @@ mod tests {
             assert_eq!(t.len(), i + 1);
         }
         assert!(bufs <= 8, "{bufs} reallocations");
+        // So does one whose tails are as long as the table (a fresh buffer
+        // has room to double its new length, not only the old one).
+        let mut t = FnTable::new();
+        let mut bufs = 0;
+        for i in 0..12 {
+            let n = t.len().max(1) + i % 3;
+            let next = t.extended((0..n).map(|_| proto("g")).collect());
+            if !Rc::ptr_eq(&next.buf, &t.buf) {
+                bufs += 1;
+            }
+            t = next;
+        }
+        assert!(bufs <= 7, "{bufs} reallocations");
     }
 
     #[test]
