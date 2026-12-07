@@ -1,0 +1,2327 @@
+#0 {"breakLength":null}
+[SyntaxError] { message: 'has: colon', code: 42 }
+#1 {"depth":null}
+<ref *1> Error
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  message: 'with [brackets]',
+  name: 'TypeError',
+  code: 'ERR_Y',
+  self: [Circular *1],
+  [Symbol(sym)]: 1
+}
+#2 {"depth":1}
+{ a: { b: [Object] } }
+#3 {"compact":false}
+{
+  a: {
+    b: {
+      c: [Error]
+    }
+  }
+}
+#4 {"breakLength":null}
+{ err: <ref *1> [TypeError] { message: 'two words', code: 42, self: [Circular *1] } }
+#5 {"breakLength":40}
+{
+  err: [has: colon] {
+    code: 'E_X',
+    [errors]: [
+      [Error],
+      [AggregateError]
+    ]
+  }
+}
+#6 {"breakLength":40}
+AggregateError: two words
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  message: 'has: colon',
+  name: undefined,
+  code: 'E_X',
+  [errors]: [
+    [X: two words] {
+      code: 'E_X'
+    },
+    [AggregateError] {
+      message: 'has: colon',
+      code: 'ERR_Y',
+      info: [Object],
+      [Symbol(sym)]: 1,
+      [errors]: [Array]
+    }
+  ]
+}
+#7 {"depth":null}
+[My Error: null prototype]: with [brackets]
+    at one (file.js:1:1)
+    at two (file.js:2:2)
+#8 {"depth":null}
+{
+  err: Error: with [brackets]
+      at one (file.js:1:1)
+      at two (file.js:2:2) {
+    name: 'Weird',
+    code: 42
+  }
+}
+#9 {"breakLength":40}
+[Error: has: colon] {
+  name: 'TypeError',
+  code: 'E_X',
+  [Symbol(sym)]: 1
+}
+#10 {"depth":null}
+[AggregateError: two words] {
+  name: undefined,
+  code: 'ERR_Y',
+  [Symbol(sym)]: 1,
+  [errors]: [
+    RangeError: has: colon
+        at one (file.js:1:1)
+        at two (file.js:2:2) {
+      name: 'TypeError',
+      code: 'ERR_Y',
+      info: {
+        deep: { deeper: { deepest: [ 1, 2, 3 ] } }
+      },
+      [Symbol(sym)]: 1
+    }
+  ]
+}
+#11 {"depth":0}
+Error: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  message: 'with [brackets]',
+  code: 42,
+  info: [Object]
+}
+#12 {"breakLength":40}
+{
+  a: {
+    b: { c: [ReferenceError] }
+  }
+}
+#13 undefined
+{
+  err: X: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+      at one (file.js:1:1)
+      at two (file.js:2:2) {
+    message: 'with [brackets]',
+    name: 'CustomError',
+    code: 'ERR_Y',
+    info: { deep: [Object] },
+    [errors]: [ [[NamedError: null prototype]: has: colon], [AggregateError] ]
+  }
+}
+#14 {"breakLength":40}
+{
+  a: {
+    b: { c: [AggregateError] }
+  }
+}
+#15 {"compact":5}
+Error: with [brackets]
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  message: 'two words',
+  name: 'RangeError',
+  code: 'ERR_Y',
+  [errors]: []
+}
+#16 {"depth":null}
+{ err: [RangeError [My Error]] { code: 42 } }
+#17 {"compact":false}
+{
+  a: {
+    b: {
+      c: [AggregateError]
+    }
+  }
+}
+#18 undefined
+{ a: { b: { c: [AggregateError] } } }
+#19 {"compact":false}
+{
+  a: {
+    b: {
+      c: [AggregateError]
+    }
+  }
+}
+#20 {"compact":1}
+{
+  a: {
+    b: { c: [AggregateError] }
+  }
+}
+#21 {"depth":1}
+{
+  err: Error: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+      at one (file.js:1:1)
+      at two (file.js:2:2) {
+    name: 'My Error',
+    code: 'E_X'
+  }
+}
+#22 {"breakLength":40}
+{
+  a: { b: { c: [RangeError] } }
+}
+#23 {"breakLength":null}
+{ a: { b: { c: [URIError] } } }
+#24 {"breakLength":null}
+{ err: [has: colon] { code: 'E_X', [Symbol(sym)]: 1, [errors]: [] } }
+#25 {"compact":1}
+Error: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  code: 'ERR_Y',
+  info: {
+    deep: { deeper: [Object] }
+  }
+}
+#26 {"compact":1}
+{
+  err: [two words] {
+    code: 'E_X',
+    info: { deep: [Object] },
+    [Symbol(sym)]: 1
+  }
+}
+#27 {"compact":1}
+[Error: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+  name: 'TypeError',
+  code: 'E_X'
+}
+#28 {"breakLength":40}
+{
+  err: [X: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+    message: 'has: colon',
+    name: 'RangeError',
+    code: 'ERR_Y'
+  }
+}
+#29 undefined
+{
+  err: [RangeError: with [brackets]] { message: 'has: colon', code: 42 }
+}
+#30 undefined
+AggregateError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  message: 'has: colon',
+  name: 'Weird',
+  code: 'ERR_Y',
+  [errors]: [
+    Custom: x
+        at one (file.js:1:1)
+        at two (file.js:2:2) {
+      message: 'has: colon',
+      name: undefined,
+      code: 'ERR_Y'
+    }
+  ]
+}
+#31 {"depth":1}
+[ReferenceError: with [brackets]] {
+  name: undefined,
+  code: 42,
+  info: { deep: [Object] }
+}
+#32 {"depth":1}
+<ref *1> [X: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+  name: 'Weird',
+  code: 'ERR_Y',
+  self: [Circular *1]
+}
+#33 {"depth":1}
+{
+  err: AggregateError
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+    name: 'Weird',
+    code: 42,
+    [errors]: [Array]
+  }
+}
+#34 {"breakLength":null}
+{ a: { b: { c: [AggregateError] } } }
+#35 {"compact":5}
+{ a: { b: { c: [AggregateError] } } }
+#36 {"breakLength":40}
+{
+  err: <ref *1> AggregateError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    message: 'with [brackets]',
+    name: 'My Error',
+    code: 42,
+    self: [Circular *1],
+    [Symbol(sym)]: 1,
+    [errors]: [ [AggregateError] ]
+  }
+}
+#37 {"breakLength":40}
+ReferenceError: with [brackets]
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  message: 'has: colon',
+  name: 'X',
+  code: 'ERR_Y'
+}
+#38 {"depth":null}
+RangeError [TypeError]: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  message: 'with [brackets]',
+  code: 'ERR_Y'
+}
+#39 {"breakLength":40}
+{
+  err: <ref *1> [RangeError: has: colon] {
+    name: 'X',
+    code: 'E_X',
+    self: [Circular *1],
+    [Symbol(sym)]: 1
+  }
+}
+#40 {"compact":5}
+{
+  err: [TypeError] {
+    message: 'has: colon',
+    name: 'Shown',
+    code: 'E_X',
+    cause: 24
+  }
+}
+#41 {"depth":1}
+{ a: { b: [Object] } }
+#42 undefined
+{ a: { b: { c: [URIError] } } }
+#43 {"compact":false}
+RangeError
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  message: 'has: colon',
+  code: 'E_X',
+  info: {
+    deep: {
+      deeper: [Object]
+    }
+  },
+  [Symbol(sym)]: 1
+}
+#44 {"depth":0}
+{
+  err: [[Error: null prototype]: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
+}
+#45 {"depth":1}
+{
+  err: [ReferenceError] {
+    message: 'two words',
+    name: 'TypeError',
+    code: 'E_X'
+  }
+}
+#46 {"compact":1}
+{
+  a: {
+    b: { c: [ReferenceError] }
+  }
+}
+#47 {"breakLength":40}
+{
+  err: NamedError: has: colon
+      at one (file.js:1:1)
+      at two (file.js:2:2) {
+    code: 'E_X',
+    info: { deep: [Object] }
+  }
+}
+#48 {"compact":1}
+[RangeError: null prototype]: two words
+    at one (file.js:1:1)
+    at two (file.js:2:2)
+#49 {"breakLength":40}
+{
+  a: {
+    b: { c: [AggregateError] }
+  }
+}
+#50 {"depth":1}
+{ a: { b: [Object] } }
+#51 {"compact":5}
+{ err: [TypeError] { code: 'ERR_Y', [errors]: [] } }
+#52 {"depth":1}
+{ a: { b: [Object] } }
+#53 {"breakLength":40}
+{
+  a: { b: { c: [NamedError] } }
+}
+#54 undefined
+{
+  err: <ref *1> [AggregateError: two words] {
+    message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+    code: 42,
+    info: { deep: [Object] },
+    self: [Circular *1],
+    [errors]: [ [Error], [Error] ]
+  }
+}
+#55 {"depth":0}
+[Shown: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+  code: 'E_X',
+  info: [Object]
+}
+#56 {"depth":0}
+Error: has: colon
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  message: 'two words',
+  name: 'RangeError',
+  code: 42,
+  cause: 72,
+  [errors]: []
+}
+#57 undefined
+{ a: { b: { c: [URIError] } } }
+#58 {"depth":null}
+{
+  a: {
+    b: {
+      c: [NamedError: two words] {
+        message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+        code: 'ERR_Y'
+      }
+    }
+  }
+}
+#59 {"compact":false}
+{
+  err: [RangeError [TypeError]] {
+    code: 42
+  }
+}
+#60 {"depth":1}
+[just text] {
+  message: 'with [brackets]',
+  code: 42,
+  info: { deep: [Object] },
+  [Symbol(sym)]: 1,
+  [errors]: [ [URIError], [Error] ]
+}
+#61 {"depth":null}
+{
+  a: {
+    b: {
+      c: TypeError: two words
+          at a (x.js:1:1)
+          at b (x.js:2:2)
+          at c (x.js:3:3)
+          at d (x.js:4:4)
+          at e (x.js:5:5)
+          at f (x.js:6:6) {
+        name: 'My Error',
+        code: 'E_X'
+      }
+    }
+  }
+}
+#62 {"depth":null}
+{
+  a: {
+    b: {
+      c: X
+          at a (x.js:1:1)
+          at b (x.js:2:2)
+          at c (x.js:3:3)
+          at d (x.js:4:4)
+          at e (x.js:5:5)
+          at f (x.js:6:6) {
+        message: 'two words',
+        name: 'Weird',
+        code: 'E_X',
+        info: {
+          deep: { deeper: { deepest: [ 1, 2, 3 ] } }
+        },
+        [errors]: []
+      }
+    }
+  }
+}
+#63 {"depth":0}
+{ err: [AggregateError] }
+#64 undefined
+{
+  err: <ref *1> [Error: two words] {
+    message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+    name: 'TypeError',
+    code: 'E_X',
+    info: { deep: [Object] },
+    self: [Circular *1]
+  }
+}
+#65 {"depth":0}
+{ a: [Object] }
+#66 {"breakLength":40}
+[NamedError [CustomError]: has: colon] {
+  code: 'ERR_Y',
+  info: {
+    deep: { deeper: [Object] }
+  },
+  cause: 32
+}
+#67 {"compact":false}
+[ReferenceError: with [brackets]] {
+  message: 'two words',
+  code: 'E_X',
+  info: {
+    deep: {
+      deeper: [Object]
+    }
+  }
+}
+#68 {"depth":1}
+<ref *1> [my-thing-Error] {
+  message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+  code: 42,
+  self: [Circular *1]
+}
+#69 {"breakLength":null}
+{ a: { b: { c: [AggregateError] } } }
+#70 {"compact":1}
+{
+  a: {
+    b: { c: [ReferenceError] }
+  }
+}
+#71 {"depth":0}
+{ a: [Object] }
+#72 undefined
+{
+  err: Custom: x
+      at one (file.js:1:1)
+      at two (file.js:2:2) {
+    message: 'two words',
+    code: 'E_X',
+    info: { deep: [Object] }
+  }
+}
+#73 {"breakLength":40}
+<ref *1> [Shown] {
+  code: 'ERR_Y',
+  info: {
+    deep: { deeper: [Object] }
+  },
+  self: [Circular *1],
+  [Symbol(sym)]: 1
+}
+#74 undefined
+{ a: { b: { c: [ReferenceError] } } }
+#75 {"depth":null}
+{
+  err: [just text] {
+    message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+    name: 'Error',
+    code: 42,
+    [Symbol(sym)]: 1
+  }
+}
+#76 {"breakLength":null}
+{
+  err: Custom: x
+      at one (file.js:1:1)
+      at two (file.js:2:2) {
+    message: 'with [brackets]',
+    name: 'My Error',
+    code: 42
+  }
+}
+#77 {"compact":5}
+{ a: { b: { c: [Error] } } }
+#78 {"depth":1}
+{ a: { b: [Object] } }
+#79 {"compact":1}
+[just text] { message: 'two words', code: 'E_X', [Symbol(sym)]: 1 }
+#80 undefined
+{
+  err: [AggregateError] {
+    message: 'with [brackets]',
+    code: 'ERR_Y',
+    [Symbol(sym)]: 1,
+    [errors]: [ [AggregateError], [ReferenceError] ]
+  }
+}
+#81 {"depth":0}
+{ a: [Object] }
+#82 {"breakLength":40}
+{
+  a: {
+    b: { c: [AggregateError] }
+  }
+}
+#83 {"depth":1}
+[RangeError] { name: 'TypeError', code: 42, [errors]: [ [NamedError] ] }
+#84 {"breakLength":40}
+{
+  err: [Weird: with [brackets]] {
+    code: 'E_X',
+    info: { deep: [Object] }
+  }
+}
+#85 {"compact":1}
+{
+  err: [AggregateError: with [brackets]] {
+    name: 'My Error',
+    code: 42,
+    info: { deep: [Object] },
+    [errors]: [ [RangeError] ]
+  }
+}
+#86 {"depth":null}
+{
+  a: {
+    b: {
+      c: CustomError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+          at a (x.js:1:1)
+          at b (x.js:2:2)
+          at c (x.js:3:3)
+          at d (x.js:4:4)
+          at e (x.js:5:5)
+          at f (x.js:6:6) {
+        message: 'with [brackets]',
+        name: 'Shown',
+        code: 'E_X',
+        [Symbol(sym)]: 1
+      }
+    }
+  }
+}
+#87 {"depth":0}
+{ a: [Object] }
+#88 undefined
+{
+  err: [AggregateError [My Error]: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+    code: 42,
+    [errors]: []
+  }
+}
+#89 {"breakLength":null}
+{ a: { b: { c: [URIError] } } }
+#90 {"breakLength":40}
+{ a: { b: { c: [URIError] } } }
+#91 {"depth":1}
+<ref *1> ReferenceError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  message: 'has: colon',
+  name: 'My Error',
+  code: 'ERR_Y',
+  self: [Circular *1]
+}
+#92 {"depth":0}
+{ err: [AggregateError] }
+#93 {"breakLength":40}
+{
+  err: <ref *1> Error: two words
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    name: 'Weird',
+    code: 'E_X',
+    self: [Circular *1]
+  }
+}
+#94 {"compact":1}
+[AggregateError: with [brackets]] {
+  code: 42,
+  info: {
+    deep: { deeper: [Object] }
+  },
+  [errors]: [
+    URIError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+        at a (x.js:1:1)
+        at b (x.js:2:2)
+        at c (x.js:3:3)
+        at d (x.js:4:4)
+        at e (x.js:5:5)
+        at f (x.js:6:6) {
+      message: 'has: colon',
+      name: 'TypeError',
+      code: 'E_X'
+    },
+    AggregateError: two words
+        at a (x.js:1:1)
+        at b (x.js:2:2)
+        at c (x.js:3:3)
+        at d (x.js:4:4)
+        at e (x.js:5:5)
+        at f (x.js:6:6) {
+      code: 'E_X',
+      [Symbol(sym)]: 1,
+      [errors]: [Array]
+    }
+  ]
+}
+#95 {"compact":false}
+{
+  err: Error: two words
+      at one (file.js:1:1)
+      at two (file.js:2:2) {
+    message: 'with [brackets]',
+    code: 'E_X'
+  }
+}
+#96 {"compact":false}
+[Weird: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+  message: 'two words',
+  name: 'Error',
+  code: 'E_X',
+  [Symbol(sym)]: 1
+}
+#97 {"depth":null}
+[[Error: null prototype]: two words]
+#98 {"depth":1}
+ReferenceError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  name: 'My Error',
+  code: 'E_X'
+}
+#99 {"depth":null}
+{
+  a: {
+    b: {
+      c: [AggregateError [My Error]: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+        code: 42,
+        [errors]: []
+      }
+    }
+  }
+}
+#100 {"depth":1}
+{
+  err: RangeError: two words
+      at one (file.js:1:1)
+      at two (file.js:2:2) {
+    message: 'line1\nline2',
+    code: 'ERR_Y'
+  }
+}
+#101 {"compact":false}
+{
+  a: {
+    b: {
+      c: [URIError]
+    }
+  }
+}
+#102 {"compact":false}
+{
+  a: {
+    b: {
+      c: [AggregateError]
+    }
+  }
+}
+#103 {"compact":5}
+{
+  err: [URIError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+    message: 'two words',
+    name: 'TypeError',
+    code: 'ERR_Y'
+  }
+}
+#104 {"compact":1}
+{
+  err: [AggregateError: with [brackets]] {
+    code: 'E_X',
+    [Symbol(sym)]: 1,
+    [errors]: [ [URIError], [Error] ]
+  }
+}
+#105 undefined
+{ a: { b: { c: [NamedError] } } }
+#106 undefined
+RangeError: has: colon
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  code: 42,
+  info: { deep: { deeper: [Object] } },
+  [errors]: []
+}
+#107 {"breakLength":40}
+{ a: { b: { c: [URIError] } } }
+#108 undefined
+{ a: { b: { c: [ReferenceError] } } }
+#109 {"breakLength":40}
+<ref *1> [AggregateError: with [brackets]] {
+  name: 'RangeError',
+  code: 'ERR_Y',
+  self: [Circular *1],
+  [Symbol(sym)]: 1,
+  [errors]: [
+    AggregateError: has: colon
+        at one (file.js:1:1)
+        at two (file.js:2:2) {
+      message: 'with [brackets]',
+      name: undefined,
+      code: 42,
+      [Symbol(sym)]: 1,
+      [errors]: [Array]
+    }
+  ]
+}
+#110 undefined
+{
+  err: <ref *1> [just text] {
+    message: 'has: colon',
+    code: 'ERR_Y',
+    self: [Circular *1],
+    [Symbol(sym)]: 1
+  }
+}
+#111 {"breakLength":40}
+<ref *1> RangeError: with [brackets]
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  name: 'X',
+  code: 'ERR_Y',
+  self: [Circular *1]
+}
+#112 {"depth":null}
+{
+  a: {
+    b: {
+      c: [Error] {
+        message: 'with [brackets]',
+        name: 'My Error',
+        code: 'E_X',
+        info: {
+          deep: { deeper: { deepest: [ 1, 2, 3 ] } }
+        }
+      }
+    }
+  }
+}
+#113 {"depth":null}
+[AggregateError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+  message: 'with [brackets]',
+  name: 'CustomError',
+  code: 'E_X',
+  [Symbol(sym)]: 1,
+  [errors]: []
+}
+#114 {"depth":0}
+{ a: [Object] }
+#115 {"depth":1}
+{ a: { b: [Object] } }
+#116 {"breakLength":null}
+{ a: { b: { c: [NamedError] } } }
+#117 {"depth":1}
+Custom: x
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  message: 'has: colon',
+  name: 'RangeError',
+  code: 'E_X',
+  [errors]: []
+}
+#118 {"depth":0}
+{ err: [URIError] }
+#119 undefined
+{
+  err: [TypeError] {
+    message: 'has: colon',
+    code: 42,
+    cause: 64,
+    [Symbol(sym)]: 1,
+    [errors]: [
+      [Error: null prototype]: X: two words
+          at a (x.js:1:1)
+          at b (x.js:2:2)
+          at c (x.js:3:3)
+          at d (x.js:4:4)
+          at e (x.js:5:5)
+          at f (x.js:6:6),
+      [ReferenceError]
+    ]
+  }
+}
+#120 {"compact":false}
+{
+  err: RangeError: two words
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    message: 'with [brackets]',
+    name: 'TypeError',
+    code: 42
+  }
+}
+#121 {"compact":1}
+{
+  err: ReferenceError: with [brackets]
+      at one (file.js:1:1)
+      at two (file.js:2:2) {
+    name: 'RangeError',
+    code: 'ERR_Y'
+  }
+}
+#122 {"breakLength":null}
+{ a: { b: { c: [Error] } } }
+#123 {"compact":false}
+AggregateError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  message: 'with [brackets]',
+  code: 42,
+  [errors]: [
+    <ref *1> NamedError: with [brackets]
+        at a (x.js:1:1)
+        at b (x.js:2:2)
+        at c (x.js:3:3)
+        at d (x.js:4:4)
+        at e (x.js:5:5)
+        at f (x.js:6:6) {
+      message: 'two words',
+      name: 'Shown',
+      code: 'E_X',
+      info: [Object],
+      self: [Circular *1]
+    }
+  ]
+}
+#124 {"depth":0}
+{ a: [Object] }
+#125 {"compact":5}
+{
+  err: <ref *1> X: has: colon
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    message: 'with [brackets]',
+    name: 'RangeError',
+    code: 42,
+    self: [Circular *1],
+    [errors]: [ [NamedError] ]
+  }
+}
+#126 {"compact":1}
+<ref *1> AggregateError
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  message: 'two words',
+  name: 'TypeError',
+  code: 'E_X',
+  self: [Circular *1],
+  [Symbol(sym)]: 1,
+  [errors]: [
+    [TypeError] {
+      message: 'with [brackets]',
+      name: 'RangeError',
+      code: 'E_X',
+      [Symbol(sym)]: 1
+    }
+  ]
+}
+#127 {"compact":false}
+<ref *1> URIError: two words
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  code: 42,
+  info: {
+    deep: {
+      deeper: [Object]
+    }
+  },
+  self: [Circular *1]
+}
+#128 {"compact":1}
+{
+  err: [AggregateError: with [brackets]] {
+    name: undefined,
+    code: 'E_X',
+    [errors]: [ [Error] ]
+  }
+}
+#129 {"compact":5}
+{
+  err: <ref *1> RangeError: with [brackets]
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    message: 'two words',
+    name: 'My Error',
+    code: 'E_X',
+    self: [Circular *1],
+    [Symbol(sym)]: 1
+  }
+}
+#130 {"depth":0}
+Error
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  message: 'has: colon',
+  name: 'RangeError',
+  code: 42,
+  info: [Object],
+  [Symbol(sym)]: 1
+}
+#131 {"depth":0}
+URIError: with [brackets]
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  message: 'two words',
+  name: 'My Error',
+  code: 'ERR_Y'
+}
+#132 {"depth":0}
+{ a: [Object] }
+#133 {"compact":1}
+<ref *1> [AggregateError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+  message: 'has: colon',
+  name: 'TypeError',
+  code: 'ERR_Y',
+  info: {
+    deep: { deeper: [Object] }
+  },
+  self: [Circular *1],
+  [Symbol(sym)]: 1,
+  [errors]: [
+    ReferenceError: has: colon
+        at a (x.js:1:1)
+        at b (x.js:2:2)
+        at c (x.js:3:3)
+        at d (x.js:4:4)
+        at e (x.js:5:5)
+        at f (x.js:6:6) {
+      message: 'with [brackets]',
+      name: 'Weird',
+      code: 42,
+      info: [Object]
+    }
+  ]
+}
+#134 {"breakLength":40}
+{
+  a: {
+    b: { c: [AggregateError] }
+  }
+}
+#135 {"compact":1}
+[TypeError] {
+  name: undefined,
+  code: 'E_X',
+  info: {
+    deep: { deeper: [Object] }
+  },
+  [errors]: [
+    <ref *1> [ReferenceError [CustomError]: has: colon] {
+      code: 42,
+      self: [Circular *1]
+    },
+    AggregateError: with [brackets]
+        at a (x.js:1:1)
+        at b (x.js:2:2)
+        at c (x.js:3:3)
+        at d (x.js:4:4)
+        at e (x.js:5:5)
+        at f (x.js:6:6) {
+      message: 'has: colon',
+      name: 'TypeError',
+      code: 42,
+      [Symbol(sym)]: 1,
+      [errors]: []
+    }
+  ]
+}
+#136 {"compact":1}
+{
+  a: {
+    b: { c: [Error] }
+  }
+}
+#137 {"compact":5}
+[ReferenceError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+  name: undefined,
+  code: 42,
+  info: { deep: { deeper: [Object] } }
+}
+#138 {"breakLength":null}
+{ a: { b: { c: [Error] } } }
+#139 {"depth":0}
+{ err: [RangeError] }
+#140 undefined
+{ a: { b: { c: [AggregateError] } } }
+#141 {"breakLength":40}
+{
+  err: [RangeError: two words] {
+    name: 'TypeError',
+    code: 'ERR_Y',
+    [Symbol(sym)]: 1
+  }
+}
+#142 {"breakLength":null}
+{ a: { b: { c: [Error] } } }
+#143 {"depth":1}
+{ err: [Shown: with [brackets]] { code: 42 } }
+#144 {"compact":1}
+{
+  err: RangeError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    message: 'has: colon',
+    name: 'My Error',
+    code: 'ERR_Y'
+  }
+}
+#145 undefined
+[xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+  code: 'ERR_Y'
+}
+#146 {"depth":null}
+URIError: has: colon
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  message: 'with [brackets]',
+  name: 'RangeError',
+  code: 'ERR_Y',
+  [Symbol(sym)]: 1
+}
+#147 {"compact":1}
+{
+  err: <ref *1> CustomError: has: colon
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+    name: 'TypeError',
+    code: 'E_X',
+    self: [Circular *1],
+    [errors]: [ [AggregateError], [AggregateError] ]
+  }
+}
+#148 {"compact":1}
+{
+  a: {
+    b: { c: [URIError] }
+  }
+}
+#149 {"compact":false}
+<ref *1> NamedError: has: colon
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  code: 42,
+  info: {
+    deep: {
+      deeper: [Object]
+    }
+  },
+  self: [Circular *1]
+}
+#150 {"compact":false}
+X: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  message: 'with [brackets]',
+  name: 'Weird',
+  code: 42
+}
+#151 {"depth":0}
+{ err: [AggregateError] }
+#152 {"breakLength":40}
+{
+  a: { b: { c: [NamedError] } }
+}
+#153 {"breakLength":null}
+{
+  err: Error
+      at one (file.js:1:1)
+      at two (file.js:2:2) {
+    message: 'has: colon',
+    name: 'X',
+    code: 'ERR_Y',
+    info: { deep: [Object] },
+    cause: 8
+  }
+}
+#154 {"depth":1}
+{ a: { b: [Object] } }
+#155 undefined
+{
+  err: URIError
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    message: 'has: colon',
+    name: 'TypeError',
+    code: 42,
+    info: { deep: [Object] }
+  }
+}
+#156 undefined
+Error
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  message: 'has: colon',
+  name: 'TypeError',
+  code: 42,
+  [errors]: [
+    [TypeError] {
+      message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+      name: 'Shown',
+      code: 'E_X',
+      info: [Object],
+      [Symbol(sym)]: 1
+    }
+  ]
+}
+#157 {"compact":false}
+{
+  err: AggregateError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    name: 'RangeError',
+    code: 'ERR_Y',
+    info: {
+      deep: [Object]
+    },
+    [errors]: []
+  }
+}
+#158 undefined
+{ a: { b: { c: [URIError] } } }
+#159 {"breakLength":null}
+[TypeError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] { message: 'with [brackets]', name: 'X', code: 'E_X', info: { deep: { deeper: [Object] } } }
+#160 {"breakLength":40}
+{
+  err: RangeError: has: colon
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    code: 42,
+    info: { deep: [Object] },
+    [Symbol(sym)]: 1
+  }
+}
+#161 {"compact":false}
+{
+  err: [just text] {
+    message: 'two words',
+    name: 'Shown',
+    code: 'ERR_Y',
+    info: {
+      deep: [Object]
+    },
+    [errors]: []
+  }
+}
+#162 {"compact":false}
+{
+  a: {
+    b: {
+      c: [Error]
+    }
+  }
+}
+#163 {"depth":1}
+RangeError: has: colon
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  message: 'with [brackets]',
+  name: 'TypeError',
+  code: 'ERR_Y'
+}
+#164 {"depth":null}
+{
+  a: {
+    b: {
+      c: [just text] {
+        message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+        name: 'My Error',
+        code: 'E_X',
+        cause: 36,
+        [Symbol(sym)]: 1,
+        [errors]: [
+          AggregateError: has: colon
+              at one (file.js:1:1)
+              at two (file.js:2:2) {
+            code: 'E_X',
+            [Symbol(sym)]: 1,
+            [errors]: [
+              Error: has: colon
+                  at a (x.js:1:1)
+                  at b (x.js:2:2)
+                  at c (x.js:3:3)
+                  at d (x.js:4:4)
+                  at e (x.js:5:5)
+                  at f (x.js:6:6) {
+                message: 'two words',
+                code: 'ERR_Y'
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}
+#165 {"depth":null}
+{
+  a: {
+    b: {
+      c: <ref *1> [Error: with [brackets]] {
+        message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+        name: 'X',
+        code: 'E_X',
+        self: [Circular *1],
+        [Symbol(sym)]: 1
+      }
+    }
+  }
+}
+#166 {"depth":null}
+{
+  a: {
+    b: {
+      c: [RangeError: two words] {
+        message: 'has: colon',
+        code: 'ERR_Y',
+        info: {
+          deep: { deeper: { deepest: [ 1, 2, 3 ] } }
+        }
+      }
+    }
+  }
+}
+#167 {"depth":0}
+[URIError: has: colon] {
+  message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+  name: 'My Error',
+  code: 'ERR_Y'
+}
+#168 {"depth":null}
+{
+  a: {
+    b: {
+      c: [TypeError] { message: 'has: colon', name: 'Shown', code: 42 }
+    }
+  }
+}
+#169 {"depth":null}
+Error: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  message: 'has: colon',
+  name: undefined,
+  code: 'ERR_Y'
+}
+#170 {"compact":false}
+{
+  a: {
+    b: {
+      c: [Error]
+    }
+  }
+}
+#171 {"compact":false}
+{
+  a: {
+    b: {
+      c: [URIError]
+    }
+  }
+}
+#172 {"compact":false}
+[Weird: has: colon] {
+  code: 'ERR_Y',
+  [errors]: [
+    [X: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+      code: 'E_X',
+      [Symbol(sym)]: 1
+    }
+  ]
+}
+#173 undefined
+{ a: { b: { c: [RangeError] } } }
+#174 {"depth":1}
+{
+  err: [ReferenceError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+    name: 'Weird',
+    code: 'ERR_Y'
+  }
+}
+#175 {"depth":null}
+[AggregateError: has: colon] {
+  name: 'TypeError',
+  code: 42,
+  info: {
+    deep: { deeper: { deepest: [ 1, 2, 3 ] } }
+  },
+  [errors]: [
+    [CustomError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+      message: 'with [brackets]',
+      name: 'My Error',
+      code: 'E_X',
+      info: {
+        deep: { deeper: { deepest: [ 1, 2, 3 ] } }
+      }
+    }
+  ]
+}
+#176 {"depth":0}
+{ err: [URIError] }
+#177 {"compact":false}
+{
+  err: RangeError
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    message: 'has: colon',
+    name: undefined,
+    code: 'ERR_Y',
+    info: {
+      deep: [Object]
+    },
+    [Symbol(sym)]: 1
+  }
+}
+#178 {"depth":0}
+{ a: [Object] }
+#179 {"depth":null}
+{
+  a: {
+    b: {
+      c: [URIError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+        code: 'E_X'
+      }
+    }
+  }
+}
+#180 {"breakLength":40}
+[[NamedError: null prototype]: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
+#181 {"breakLength":40}
+{
+  err: [AggregateError [RangeError]: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+    code: 42,
+    info: { deep: [Object] },
+    [errors]: [ [NamedError] ]
+  }
+}
+#182 {"compact":false}
+{
+  a: {
+    b: {
+      c: [ReferenceError]
+    }
+  }
+}
+#183 {"depth":null}
+{
+  err: NamedError: has: colon
+      at one (file.js:1:1)
+      at two (file.js:2:2) {
+    name: 'TypeError',
+    code: 'ERR_Y',
+    info: {
+      deep: { deeper: { deepest: [ 1, 2, 3 ] } }
+    },
+    [Symbol(sym)]: 1
+  }
+}
+#184 {"depth":null}
+[[Error: null prototype]]
+#185 {"depth":0}
+{ err: [ReferenceError] }
+#186 undefined
+{ a: { b: { c: [AggregateError] } } }
+#187 undefined
+{
+  err: [NamedError [CustomError]: with [brackets]] {
+    code: 'E_X',
+    [Symbol(sym)]: 1
+  }
+}
+#188 {"compact":1}
+{
+  err: [AggregateError: with [brackets]] {
+    name: 'RangeError',
+    code: 42,
+    info: { deep: [Object] },
+    [errors]: [ [Error], [URIError] ]
+  }
+}
+#189 {"compact":1}
+<ref *1> [xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+  code: 'ERR_Y',
+  self: [Circular *1],
+  [errors]: [
+    RangeError: two words
+        at one (file.js:1:1)
+        at two (file.js:2:2) {
+      message: 'with [brackets]',
+      name: 'Weird',
+      code: 'ERR_Y',
+      cause: 28,
+      [Symbol(sym)]: 1
+    },
+    [AggregateError: two words] {
+      message: 'has: colon',
+      name: undefined,
+      code: 42,
+      [errors]: []
+    }
+  ]
+}
+#190 {"breakLength":40}
+{
+  a: {
+    b: { c: [ReferenceError] }
+  }
+}
+#191 {"depth":0}
+<ref *1> RangeError: has: colon
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  name: undefined,
+  code: 'ERR_Y',
+  self: [Circular *1]
+}
+#192 {"compact":false}
+{
+  err: [with [brackets]] {
+    code: 'E_X',
+    [errors]: []
+  }
+}
+#193 {"breakLength":null}
+{ a: { b: { c: [AggregateError] } } }
+#194 {"breakLength":null}
+{ a: { b: { c: [AggregateError] } } }
+#195 {"depth":null}
+[[Error: null prototype]]
+#196 {"compact":5}
+Error: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  message: 'with [brackets]',
+  name: 'Weird',
+  code: 'E_X'
+}
+#197 {"depth":0}
+{ a: [Object] }
+#198 {"compact":5}
+Map(1) {
+  'k' => <ref *1> [AggregateError: has: colon] {
+    message: 'two words',
+    code: 42,
+    self: [Circular *1],
+    [errors]: [ [AggregateError] ]
+  }
+}
+#199 {"depth":0}
+[AggregateError: has: colon] {
+  name: undefined,
+  code: 42,
+  info: [Object],
+  [errors]: [Array]
+}
+#200 undefined
+[my-thing-Error] { message: 'line1\nline2', code: 42 }
+#201 {"depth":1}
+RangeError
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+  code: 42,
+  [Symbol(sym)]: 1
+}
+#202 {"breakLength":40}
+ReferenceError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  name: 'Shown',
+  code: 42
+}
+#203 {"breakLength":40}
+{
+  err: [RangeError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+    code: 'E_X',
+    info: { deep: [Object] }
+  }
+}
+#204 undefined
+{ a: { b: { c: [AggregateError] } } }
+#205 undefined
+{
+  err: RangeError: has: colon
+      at one (file.js:1:1)
+      at two (file.js:2:2) {
+    name: 'Shown',
+    code: 'E_X',
+    info: { deep: [Object] },
+    cause: 8,
+    [Symbol(sym)]: 1
+  }
+}
+#206 {"depth":1}
+{
+  err: URIError
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    message: 'has: colon',
+    name: 'Shown',
+    code: 42
+  }
+}
+#207 {"compact":false}
+RangeError: has: colon
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  message: 'with [brackets]',
+  name: 'TypeError',
+  code: 'E_X',
+  [Symbol(sym)]: 1
+}
+#208 {"breakLength":null}
+{
+  a: {
+    b: {
+      c: [Error: null prototype]: has: colon
+          at one (file.js:1:1)
+          at two (file.js:2:2)
+    }
+  }
+}
+#209 {"breakLength":40}
+[Error: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+  message: 'two words',
+  name: 'My Error',
+  code: 'ERR_Y'
+}
+#210 {"compact":5}
+{ a: { b: { c: [URIError] } } }
+#211 {"breakLength":null}
+{ a: { b: { c: [ReferenceError] } } }
+#212 {"depth":1}
+AggregateError: with [brackets]
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  code: 'ERR_Y',
+  [Symbol(sym)]: 1,
+  [errors]: [ [AggregateError] ]
+}
+#213 {"depth":0}
+{ a: [Object] }
+#214 {"compact":1}
+{
+  err: [ReferenceError] { name: undefined, code: 'ERR_Y', cause: 56 }
+}
+#215 {"breakLength":null}
+{ a: { b: { c: [AggregateError] } } }
+#216 {"compact":false}
+{
+  err: [AggregateError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+    message: 'with [brackets]',
+    code: 42,
+    [errors]: []
+  }
+}
+#217 {"depth":0}
+{ a: [Object] }
+#218 {"breakLength":40}
+{
+  err: [with [brackets]] {
+    code: 'E_X'
+  }
+}
+#219 {"depth":1}
+{
+  err: <ref *1> [Error: with [brackets]] { code: 42, self: [Circular *1] }
+}
+#220 {"breakLength":40}
+{
+  a: { b: { c: [RangeError] } }
+}
+#221 {"depth":null}
+X
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  name: 'TypeError',
+  code: 'E_X',
+  info: {
+    deep: { deeper: { deepest: [ 1, 2, 3 ] } }
+  },
+  [errors]: []
+}
+#222 {"compact":false}
+{
+  err: AggregateError: two words
+      at one (file.js:1:1)
+      at two (file.js:2:2) {
+    message: 'with [brackets]',
+    name: 'TypeError',
+    code: 'ERR_Y',
+    [errors]: [
+      [URIError]
+    ]
+  }
+}
+#223 {"depth":null}
+Weird: two words
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  name: 'Shown',
+  code: 'ERR_Y',
+  info: {
+    deep: { deeper: { deepest: [ 1, 2, 3 ] } }
+  },
+  [errors]: []
+}
+#224 {"compact":1}
+{
+  a: {
+    b: { c: [AggregateError] }
+  }
+}
+#225 {"compact":1}
+{
+  a: {
+    b: { c: [Error] }
+  }
+}
+#226 {"depth":0}
+{ a: [Object] }
+#227 {"compact":1}
+{
+  a: {
+    b: { c: [URIError] }
+  }
+}
+#228 {"compact":5}
+
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  message: 'two words',
+  name: 'Error',
+  code: 'ERR_Y',
+  [errors]: []
+}
+#229 {"compact":1}
+{
+  a: {
+    b: { c: [URIError] }
+  }
+}
+#230 {"compact":5}
+[TypeError] {
+  name: 'CustomError',
+  code: 'E_X',
+  [errors]: [ [Error: with [brackets]] { code: 'ERR_Y', cause: 12 } ]
+}
+#231 {"breakLength":null}
+[URIError: with [brackets]] { name: 'Weird', code: 42, info: { deep: { deeper: [Object] } } }
+#232 {"depth":0}
+[AggregateError [My Error]: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+  code: 'E_X',
+  [Symbol(sym)]: 1,
+  [errors]: [Array]
+}
+#233 {"breakLength":null}
+{ err: [AggregateError: two words] { message: 'with [brackets]', name: 'Shown', code: 'ERR_Y', [Symbol(sym)]: 1, [errors]: [ [AggregateError], [URIError] ] } }
+#234 {"compact":1}
+{
+  a: {
+    b: { c: [RangeError] }
+  }
+}
+#235 {"depth":null}
+{
+  err: [just text] {
+    message: 'two words',
+    name: 'TypeError',
+    code: 'ERR_Y',
+    info: {
+      deep: { deeper: { deepest: [ 1, 2, 3 ] } }
+    },
+    [Symbol(sym)]: 1
+  }
+}
+#236 {"compact":1}
+[AggregateError: has: colon] {
+  message: 'with [brackets]',
+  name: 'RangeError',
+  code: 'E_X',
+  info: {
+    deep: { deeper: [Object] }
+  },
+  [errors]: [
+    Error: with [brackets]
+        at a (x.js:1:1)
+        at b (x.js:2:2)
+        at c (x.js:3:3)
+        at d (x.js:4:4)
+        at e (x.js:5:5)
+        at f (x.js:6:6) {
+      message: 'two words',
+      name: 'CustomError',
+      code: 'E_X'
+    },
+    [[NamedError: null prototype]: with [brackets]]
+  ]
+}
+#237 {"depth":0}
+{ err: [Error] }
+#238 {"depth":1}
+{
+  err: URIError: two words
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    code: 'E_X'
+  }
+}
+#239 {"depth":null}
+[TypeError] {
+  message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+  name: 'X',
+  code: 'E_X',
+  [errors]: [
+    Error: two words
+        at one (file.js:1:1)
+        at two (file.js:2:2) {
+      name: 'RangeError',
+      code: 42,
+      [Symbol(sym)]: 1,
+      [errors]: [ [AggregateError] { code: 'E_X', [errors]: [] } ]
+    },
+    [AggregateError: two words] {
+      message: 'with [brackets]',
+      code: 42,
+      [Symbol(sym)]: 1,
+      [errors]: []
+    }
+  ]
+}
+#240 {"compact":5}
+{ a: { b: { c: [URIError] } } }
+#241 {"depth":0}
+{ a: [Object] }
+#242 {"depth":1}
+{ err: [Shown: two words] { code: 42 } }
+#243 {"depth":1}
+[NamedError: has: colon] {
+  message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+  code: 42
+}
+#244 {"compact":1}
+{
+  a: {
+    b: { c: [Error] }
+  }
+}
+#245 {"breakLength":40}
+{
+  a: {
+    b: { c: [AggregateError] }
+  }
+}
+#246 {"compact":1}
+{
+  a: {
+    b: { c: [NamedError] }
+  }
+}
+#247 {"compact":false}
+{
+  a: {
+    b: {
+      c: [NamedError]
+    }
+  }
+}
+#248 {"depth":0}
+{ err: [Error] }
+#249 {"breakLength":null}
+{ a: { b: { c: [AggregateError] } } }
+#250 {"breakLength":40}
+{ a: { b: { c: [URIError] } } }
+#251 {"breakLength":null}
+{ a: { b: { c: [URIError] } } }
+#252 {"breakLength":null}
+[URIError: two words] { message: 'with [brackets]', code: 42 }
+#253 {"breakLength":null}
+{ a: { b: { c: [AggregateError] } } }
+#254 {"compact":5}
+<ref *1> [ReferenceError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+  message: 'has: colon',
+  name: 'CustomError',
+  code: 'E_X',
+  info: { deep: { deeper: [Object] } },
+  self: [Circular *1]
+}
+#255 {"breakLength":40}
+[ReferenceError [My Error]: two words] {
+  code: 'E_X'
+}
+#256 {"breakLength":null}
+<ref *1> [AggregateError [TypeError]: two words] { code: 'ERR_Y', self: [Circular *1], [errors]: [ [Error: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] { name: 'Weird', code: 'ERR_Y', [Symbol(sym)]: 1 }, [ReferenceError: with [brackets]] { message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', name: 'RangeError', code: 'ERR_Y' } ] }
+#257 {"breakLength":40}
+{ a: { b: { c: [Error] } } }
+#258 undefined
+[AggregateError [TypeError]] {
+  code: 'ERR_Y',
+  info: { deep: { deeper: [Object] } },
+  [errors]: [
+    TypeError: has: colon
+        at one (file.js:1:1)
+        at two (file.js:2:2) {
+      name: 'My Error',
+      code: 'ERR_Y',
+      info: [Object],
+      cause: 4
+    },
+    [my-thing-Error] {
+      message: 'with [brackets]',
+      name: 'RangeError',
+      code: 42
+    }
+  ]
+}
+#259 {"depth":1}
+{ a: { b: [Object] } }
+#260 {"compact":1}
+{
+  a: {
+    b: { c: [AggregateError] }
+  }
+}
+#261 undefined
+{ a: { b: { c: [NamedError] } } }
+#262 {"depth":null}
+{
+  a: {
+    b: {
+      c: [URIError: null prototype]: with [brackets]
+          at one (file.js:1:1)
+          at two (file.js:2:2)
+    }
+  }
+}
+#263 {"breakLength":null}
+{ a: { b: { c: [AggregateError] } } }
+#264 undefined
+[TypeError] {
+  message: 'has: colon',
+  name: 'My Error',
+  code: 42,
+  [Symbol(sym)]: 1
+}
+#265 {"depth":0}
+[Error [RangeError]: two words] { code: 'ERR_Y' }
+#266 {"breakLength":null}
+{ err: [just text] { message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', name: 'Error', code: 'E_X', [errors]: [] } }
+#267 {"compact":1}
+[X: with [brackets]] { code: 42, [Symbol(sym)]: 1 }
+#268 {"depth":1}
+{ a: { b: [Object] } }
+#269 {"compact":false}
+{
+  err: Custom: x
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    message: 'two words',
+    name: 'X',
+    code: 'ERR_Y'
+  }
+}
+#270 {"depth":1}
+{
+  err: URIError: has: colon
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    code: 'E_X',
+    [Symbol(sym)]: 1
+  }
+}
+#271 {"compact":false}
+RangeError [My Error]: two words
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  code: 42
+}
+#272 {"compact":5}
+AggregateError: has: colon
+    at a (x.js:1:1)
+    at b (x.js:2:2)
+    at c (x.js:3:3)
+    at d (x.js:4:4)
+    at e (x.js:5:5)
+    at f (x.js:6:6) {
+  name: 'CustomError',
+  code: 'ERR_Y',
+  [Symbol(sym)]: 1,
+  [errors]: [
+    [just text] { name: 'TypeError', code: 42, [errors]: [] },
+    AggregateError
+        at a (x.js:1:1)
+        at b (x.js:2:2)
+        at c (x.js:3:3)
+        at d (x.js:4:4)
+        at e (x.js:5:5)
+        at f (x.js:6:6) {
+      message: 'two words',
+      name: 'RangeError',
+      code: 42,
+      info: [Object],
+      [Symbol(sym)]: 1,
+      [errors]: [Array]
+    }
+  ]
+}
+#273 undefined
+{ a: { b: { c: [URIError] } } }
+#274 {"compact":false}
+{
+  err: <ref *1> RangeError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    code: 'ERR_Y',
+    info: {
+      deep: [Object]
+    },
+    self: [Circular *1],
+    cause: 32
+  }
+}
+#275 {"breakLength":40}
+{
+  a: { b: { c: [RangeError] } }
+}
+#276 {"compact":false}
+<ref *1> [just text] {
+  message: 'has: colon',
+  code: 42,
+  self: [Circular *1]
+}
+#277 {"depth":1}
+{ a: { b: [Object] } }
+#278 undefined
+{ a: { b: { c: [NamedError] } } }
+#279 {"depth":0}
+{ err: [RangeError] }
+#280 {"breakLength":40}
+{
+  a: {
+    b: { c: [AggregateError] }
+  }
+}
+#281 {"breakLength":null}
+{ a: { b: { c: [Error] } } }
+#282 {"depth":1}
+{
+  err: Error: two words
+      at one (file.js:1:1)
+      at two (file.js:2:2) {
+    message: 'has: colon',
+    name: 'RangeError',
+    code: 'ERR_Y'
+  }
+}
+#283 {"breakLength":null}
+{ a: { b: { c: [RangeError] } } }
+#284 {"breakLength":null}
+[RangeError: null prototype]: with [brackets]
+    at one (file.js:1:1)
+    at two (file.js:2:2)
+#285 {"compact":5}
+{ a: { b: { c: [URIError] } } }
+#286 undefined
+{
+  err: RangeError [TypeError]: two words
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    message: 'with [brackets]',
+    code: 'ERR_Y',
+    [Symbol(sym)]: 1
+  }
+}
+#287 {"compact":5}
+X: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    at one (file.js:1:1)
+    at two (file.js:2:2) {
+  name: 'Error',
+  code: 'ERR_Y',
+  [errors]: [
+    NamedError
+        at a (x.js:1:1)
+        at b (x.js:2:2)
+        at c (x.js:3:3)
+        at d (x.js:4:4)
+        at e (x.js:5:5)
+        at f (x.js:6:6) {
+      message: 'two words',
+      code: 'E_X',
+      [Symbol(sym)]: 1
+    }
+  ]
+}
+#288 {"compact":1}
+{
+  err: URIError: has: colon
+      at a (x.js:1:1)
+      at b (x.js:2:2)
+      at c (x.js:3:3)
+      at d (x.js:4:4)
+      at e (x.js:5:5)
+      at f (x.js:6:6) {
+    name: undefined,
+    code: 42
+  }
+}
+#289 {"compact":5}
+{ a: { b: { c: [AggregateError] } } }
+#290 undefined
+[Weird: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] {
+  code: 'ERR_Y',
+  info: { deep: { deeper: [Object] } }
+}
+#291 {"depth":0}
+{ a: [Object] }
+#292 {"depth":0}
+{ err: [AggregateError] }
+#293 {"depth":0}
+{ a: [Object] }
+#294 {"depth":null}
+{
+  a: {
+    b: {
+      c: <ref *1> [URIError: with [brackets]] {
+        name: undefined,
+        code: 'E_X',
+        self: [Circular *1]
+      }
+    }
+  }
+}
+#295 {"depth":1}
+{ a: { b: [Object] } }
+#296 {"compact":1}
+{
+  a: {
+    b: { c: [RangeError] }
+  }
+}
+#297 {"compact":1}
+{
+  a: {
+    b: { c: [RangeError] }
+  }
+}
+#298 {"compact":5}
+{ err: [two words] { code: 'E_X' } }
+#299 {"depth":null}
+{
+  a: {
+    b: {
+      c: AggregateError
+          at one (file.js:1:1)
+          at two (file.js:2:2) {
+        message: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+        name: undefined,
+        code: 'ERR_Y',
+        info: {
+          deep: { deeper: { deepest: [ 1, 2, 3 ] } }
+        },
+        cause: 0,
+        [errors]: [
+          Custom: x
+              at a (x.js:1:1)
+              at b (x.js:2:2)
+              at c (x.js:3:3)
+              at d (x.js:4:4)
+              at e (x.js:5:5)
+              at f (x.js:6:6) {
+            message: 'has: colon',
+            name: 'TypeError',
+            code: 'E_X',
+            info: {
+              deep: { deeper: { deepest: [ 1, 2, 3 ] } }
+            }
+          }
+        ]
+      }
+    }
+  }
+}
+[FromGetter: g]
+[TypeError: computed]
+[PREPARED lazy 0] { in: [PREPARED obj 0] }
+[DOMException [AbortError]: dom]
+[DOMException [DataCloneError]: dom2]
+[Renamed: second]
+[Error: p]
+[AggregateError: agg] {
+  [cause]: [Error: why],
+  [errors]: [ [Error: one], 'two' ]
+}
+[ [AggregateError] ] {
+  ae: [AggregateError: agg] {
+    [cause]: [Error: why],
+    [errors]: [
+      [Error: one],
+      'two'
+    ]
+  }
+}

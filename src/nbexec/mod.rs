@@ -512,6 +512,16 @@ pub struct Interp {
     /// While `Error.prepareStackTrace` runs: a stack it reads renders in the
     /// default format (no recursion into the hook).
     pub(crate) in_prepare_stack: bool,
+    /// V8's error shape (a Node host turns it on, [`Interp::set_v8_error_stack`]):
+    /// each error has its own `stack` accessor, `Error.prototype` none.
+    pub(crate) own_stack: bool,
+    /// The persistent slots of the getter and setter every own `stack` shares
+    /// (made on first use).
+    pub(crate) stack_pair: Option<(u32, u32)>,
+    /// The persistent slots of a realm's global object, then of its
+    /// intrinsic constructor of each `ERROR_NAMES` entry, once looked up
+    /// ([`Interp::error_ctor_cached`]).
+    error_ctor_cache: alloc::vec::Vec<Option<u32>>,
     /// `--enable-source-maps`: stack frames map through their scripts'
     /// source maps (see [`Interp::enable_source_maps`]).
     pub(crate) source_maps: Option<alloc::boxed::Box<error_stack::SourceMaps>>,
@@ -3416,6 +3426,9 @@ impl Interp {
             import_meta: None,
             script_origin: None,
             in_prepare_stack: false,
+            own_stack: false,
+            stack_pair: None,
+            error_ctor_cache: alloc::vec::Vec::new(),
             source_maps: None,
             error_ctor_skip: None,
             #[cfg(all(feature = "module", feature = "std"))]
@@ -5853,6 +5866,14 @@ impl Interp {
     /// realm is still being installed, when `global_this` may still be the
     /// creating realm's) it is the realm's own global binding.
     pub(crate) fn intrinsic_global(&self, name: &str) -> Option<NanBox> {
+        self.captured_global(name)
+            .or_else(|| self.global_scope.get(name))
+    }
+
+    /// The running realm's own (captured) value of the global `name`, which
+    /// no script can rebind ([`intrinsic_global`](Self::intrinsic_global)
+    /// without its fallback).
+    fn captured_global(&self, name: &str) -> Option<NanBox> {
         if let Some(gt) = self.global_this.as_handle().map(Handle::from_raw)
             && self
                 .global_scope
@@ -5879,7 +5900,44 @@ impl Interp {
         {
             return Some(v);
         }
-        self.global_scope.get(name)
+        None
+    }
+
+    /// The running realm's intrinsic constructor of `ERROR_NAMES[idx]` when
+    /// it is a captured global (see [`captured_global`](Self::captured_global)),
+    /// kept per realm (by its global object) so making an error looks it up
+    /// once.
+    pub(crate) fn error_ctor_cached(&mut self, idx: usize) -> Option<NanBox> {
+        let gt = self.global_this;
+        // (The realm's global object is held, so no other takes its place.)
+        let same = self
+            .error_ctor_cache
+            .first()
+            .copied()
+            .flatten()
+            .and_then(|g| self.realm.persistent(g))
+            == Some(gt);
+        if same
+            && let Some(v) = self
+                .error_ctor_cache
+                .get(idx + 1)
+                .copied()
+                .flatten()
+                .and_then(|slot| self.realm.persistent(slot))
+        {
+            return Some(v);
+        }
+        let v = self.captured_global(ERROR_NAMES.get(idx)?)?;
+        if !same {
+            for slot in self.error_ctor_cache.drain(..).flatten() {
+                self.realm.release_persistent(slot);
+            }
+            let g = self.realm.persist(gt);
+            self.error_ctor_cache.resize(ERROR_NAMES.len() + 1, None);
+            self.error_ctor_cache[0] = Some(g);
+        }
+        self.error_ctor_cache[idx + 1] = Some(self.realm.persist(v));
+        Some(v)
     }
 
     /// The global object (`globalThis`) handle, if the realm is initialized.
@@ -7606,7 +7664,10 @@ impl Interp {
         });
         let ctor = match realm_ctor {
             Some(c) => Some(c),
-            None => self.error_ctor_by_name(name),
+            None => match self.error_ctor_cached((id - N_ERROR_BASE) as usize) {
+                Some(c) => Some(c),
+                None => self.error_ctor_by_name(name),
+            },
         };
         let linked = if let Some(proto) = ctor
             .and_then(|v| v.as_handle())
@@ -7635,6 +7696,19 @@ impl Interp {
         // the Error constructor step: `If message is not undefined …`). Otherwise
         // the instance inherits `Error.prototype.message` (the empty string), and
         // `err.hasOwnProperty("message")` is `false`.
+        // The stack first (nothing here can observe the order). Per the
+        // error-stack-accessor proposal, `stack` is an inherited accessor on
+        // `Error.prototype` (see `N_ERROR_PROTO_STACK_GET`/`_SET`) driven by
+        // the `[[ErrorData]]` brand, not an own property of each instance;
+        // in V8's shape (`own_stack`, a Node host) it is an own accessor,
+        // the first own key.
+        let data = match self.error_ctor_skip.take() {
+            Some(skip) => self.capture_error_stack_ctor(skip),
+            None => self.capture_error_stack(obj, false),
+        };
+        if self.own_stack {
+            self.install_own_stack(obj, data != NanBox::boolean(false));
+        }
         if let Some(m) = message
             && !matches!(m.unpack(), Unpacked::Undefined)
         {
@@ -7643,16 +7717,8 @@ impl Interp {
             self.realm.set_property(obj, "message", msg);
             self.realm.mark_hidden(obj, "message");
         }
-        // No own `stack` property: per the error-stack-accessor proposal, `stack`
-        // is an inherited accessor on `Error.prototype` (see
-        // `N_ERROR_PROTO_STACK_GET`/`N_ERROR_PROTO_STACK_SET`) driven by the
-        // `[[ErrorData]]` brand, not an own data property of each instance.
         // Stamp the `[[ErrorData]]` brand (hidden; see `ERROR_DATA`) so
         // `Error.isError` recognizes this as a genuine Error instance.
-        let data = match self.error_ctor_skip.take() {
-            Some(skip) => self.capture_error_stack_ctor(skip),
-            None => self.capture_error_stack(obj, false),
-        };
         self.realm.set_hidden_property(obj, ERROR_DATA, data);
         NanBox::handle(obj.to_raw())
     }

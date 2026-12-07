@@ -1,0 +1,61 @@
+message changed before the first read "Error: b"
+name changed before the first read "X: a"
+first read "Error: a"
+kept after "Error: a"
+limit 0 "Error: zz"
+no limit undefined
+no limit keys ["stack","message"]
+no limit, engine error undefined
+no limit, captured [["stack"],null]
+delete true
+deleted undefined
+deleted keys ["message"]
+assigned a number 5
+still an accessor ["get","set","enumerable","configurable"]
+assigned undefined undefined
+keys []
+redefined ["D",false]
+JSON "{\"code\":\"X\"}"
+spread ["code"]
+assign ["code"]
+for-in ["code"]
+own names ["stack","message","code"]
+JSON with own names ["stack","message","code"]
+AggregateError ["stack","message","cause","errors"]
+cause ["stack","message","cause"]
+TypeError ["stack","message"]
+RangeError ["stack","message"]
+SyntaxError ["stack","message"]
+ReferenceError ["stack","message"]
+EvalError ["stack","message"]
+URIError ["stack","message"]
+subclass ["stack","message","name"]
+subclass stack "MyErr: q"
+engine-thrown ["stack","message"]
+built-in thrown ["stack","message"]
+wasm ["stack","message"]
+DOMException ["stack"]
+DOMException stack "AbortError: m"
+DOMException cause ["stack","cause"]
+captureStackTrace [["stack"],"Error"]
+captured header "N: M"
+inherited ["Error: proto",false]
+Error.prototype has stack false
+shared accessor [true,true,false,true]
+getter ["function","",0,"",1,false]
+getter on a plain object undefined
+getter on a primitive undefined
+setter called "SET"
+setter on a plain object []
+frozen "Error: fz"
+frozen, assigned "no"
+frozen, assigned first "early"
+clone [["stack","message"],"RangeError: r"]
+clone of an assigned stack "custom"
+clone of a non-string stack undefined
+made 1
+descriptor read "function"
+prepareStackTrace runs true
+first read "PREP"
+second read "PREP"
+installed after construction "LATE"

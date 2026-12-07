@@ -73,6 +73,7 @@ const FIXTURES: &[&str] = &[
     "collections.js",
     "colors.js",
     "errors.js",
+    "errors_gen.js",
     "format.js",
     "misc.js",
     "native.js",
@@ -110,6 +111,12 @@ fn colors() {
 #[test]
 fn errors() {
     check("errors.js");
+}
+/// Errors the native path formats (generated shapes under several option
+/// sets) and the ones whose reads could run code, left to the JS formatter.
+#[test]
+fn errors_gen() {
+    check("errors_gen.js");
 }
 #[test]
 fn format() {

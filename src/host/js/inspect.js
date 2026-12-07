@@ -782,7 +782,9 @@
     }
 
     if (recurseTimes > ctx.depth && ctx.depth !== null) {
-      var name = getPrefix(constructor, tag, 'Object').slice(0, -1);
+      // (`getCtxStyle`: a null-prototype object is named by its kind.)
+      var internal = constructor === null ? internalName(value) : 'Object';
+      var name = getPrefix(constructor, tag, internal === tag ? 'Object' : internal).slice(0, -1);
       if (constructor !== null) name = '[' + name + ']';
       return ctx.stylize(name, 'special');
     }
@@ -919,15 +921,13 @@
     try { name = err.name != null ? String(err.name) : 'Error'; } catch (e) { name = 'Error'; }
     try { message = err.message; } catch (e) { message = undefined; }
     var stack = stackString(err);
-    // Drop name / message / stack own keys already shown by the stack.
+    // Drop name / message / stack own keys already shown by the stack
+    // (`includes` converts the value).
     if (!ctx.showHidden && keys.length !== 0) {
       var dup = ['name', 'message', 'stack'];
       for (var d = 0; d < dup.length; d++) {
         var at = keys.indexOf(dup[d]);
-        if (at !== -1) {
-          var val = err[dup[d]];
-          if (typeof val !== 'string' || stack.indexOf(val) !== -1) keys.splice(at, 1);
-        }
+        if (at !== -1 && stack.indexOf(String(err[dup[d]])) !== -1) keys.splice(at, 1);
       }
     }
     var hasCause;
@@ -980,7 +980,7 @@
          (stack.length === len || stack[len] === ':' || stack[len] === '\n'))) {
       var fallback = 'Error';
       if (constructor === null) {
-        var m = /^([A-Z][a-z_ A-Z0-9[\]()-]+)(?::|\n\s+at)/.exec(stack) ||
+        var m = /^([A-Z][a-z_ A-Z0-9[\]()-]+)(?::|\n {4}at)/.exec(stack) ||
           /^([a-z_A-Z0-9-]*Error)$/.exec(stack);
         fallback = (m && m[1]) || '';
         len = fallback.length;

@@ -122,6 +122,9 @@ impl Interp {
         if let Some(proto) = self.resource_instance_proto(new_target, callee, default)? {
             self.realm.set_object_proto(obj, Some(proto));
         }
+        if self.own_stack {
+            self.install_own_stack(obj, true);
+        }
         if !matches!(message.unpack(), Unpacked::Undefined) {
             let s = self.coerce_to_string(message)?;
             let m = self.new_str(&s);
@@ -140,6 +143,9 @@ impl Interp {
             .and_then(|f| self.realm.vm_function(Handle::from_raw(f)))
             .map(|(id, _)| id);
         let data = self.capture_error_stack_ctor(skip);
+        if self.own_stack && data == NanBox::boolean(false) {
+            self.install_own_stack(obj, false);
+        }
         self.realm.set_hidden_property(obj, ERROR_DATA, data);
         Ok(NanBox::handle(obj.to_raw()))
     }
@@ -413,6 +419,9 @@ impl Interp {
         // short-circuiting on the parent realm's cached entries.
         let saved_intl_protos = self.realm.take_intl_protos();
         self.install_globals();
+        if self.own_stack {
+            self.drop_proto_stack();
+        }
         let new_global_this = self.global_this;
         let new_global_scope = self.global_scope.clone();
         let new_intrinsics = self.realm.intrinsics_snapshot();

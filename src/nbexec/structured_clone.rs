@@ -1547,7 +1547,18 @@ impl Interp {
                 let e = self.sc_construct(name, &[message])?;
                 Self::remember(memory, id, e);
                 if let Some(eh) = e.as_handle().map(Handle::from_raw) {
-                    if let Some(s) = stack {
+                    if self.own_stack {
+                        // (V8's shape: the clone's own `stack` accessor reads
+                        // the original's text, `undefined` when it was none.)
+                        let s = stack.map_or(NanBox::undefined(), |s| self.new_str_bytes(s));
+                        self.realm
+                            .set_hidden_property(eh, super::error_stack::STACK_CACHE, s);
+                        self.realm.set_hidden_property(
+                            eh,
+                            super::ERROR_DATA,
+                            NanBox::boolean(true),
+                        );
+                    } else if let Some(s) = stack {
                         let s = self.new_str_bytes(s);
                         self.realm.set_property(eh, "stack", s);
                         self.realm.mark_hidden(eh, "stack");

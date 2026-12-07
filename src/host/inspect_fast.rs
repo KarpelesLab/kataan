@@ -404,6 +404,9 @@ enum Kind {
     Boxed(String, NanBox, String),
     /// Formatted whole (a `Date`, a `Buffer`).
     Text(String),
+    /// An error: its class, `formatError`'s text and the properties shown
+    /// after it.
+    Error(Class, String, Vec<(String, Prop)>),
 }
 
 impl Fmt<'_> {
@@ -508,6 +511,10 @@ impl Fmt<'_> {
             Some("Date") => self.date(h),
             Some(k @ ("Number" | "String" | "Boolean" | "BigInt")) => self.boxed(h, k),
             Some(k) if k.len() > 5 && k.ends_with("Array") && k != "Array" => self.typed(h, k),
+            Some("Error") if self.interp.realm().is_object_cell(h) => {
+                let chain = self.chain(h, None)?;
+                self.error(h, chain)
+            }
             _ => None,
         }
     }
@@ -527,11 +534,11 @@ impl Fmt<'_> {
             None
         } else {
             let chain = self.chain(h, None)?;
-            if chain.error {
-                return None;
-            }
             if self.env.custom.is_some() && proto.is_some() && !self.web_safe(chain.first_ctor)? {
                 return None;
+            }
+            if chain.error {
+                return self.error(h, chain);
             }
             Some(chain.class)
         };
@@ -540,6 +547,261 @@ impl Fmt<'_> {
             None => self.props(h)?,
         };
         Some(Kind::Object(class, props))
+    }
+
+    /// An error (`isError`): `formatError`'s text, with the own enumerable
+    /// properties it does not repeat and its `cause` / `errors` after it;
+    /// `None` when a read on the way could run code (an accessor, a proxy,
+    /// a trace `Error.prepareStackTrace` would render).
+    fn error(&mut self, h: Handle, chain: Chain) -> Option<Kind> {
+        let realm = self.interp.realm();
+        if !realm.is_object_cell(h) || realm.proxy_at(h).is_some() {
+            return None;
+        }
+        // `getKeys`: own enumerable keys, strings then symbols.
+        let mut keys: Vec<(String, String, Prop)> = Vec::new();
+        let mut syms = Vec::new();
+        for k in realm.object_keys_with_symbols(h) {
+            if k.starts_with(crate::shape::SYMBOL_KEY_PREFIX) {
+                syms.push(k);
+            } else if k.starts_with('\0') {
+                return None;
+            } else {
+                let p = self.prop(h, &k)?;
+                keys.push((key_name(&k), k, p));
+            }
+        }
+        for k in syms {
+            let id = k[crate::shape::SYMBOL_KEY_PREFIX.len()..]
+                .parse::<u64>()
+                .ok()?;
+            let sym = realm.symbol_for_id(id)?;
+            let text = String::from_utf8(realm.symbol_descriptive_wtf8(sym)?).ok()?;
+            let mut name = String::from("[");
+            escape_key(&mut name, &text);
+            name.push_str("]: ");
+            let p = self.prop(h, &k)?;
+            keys.push((name, k, p));
+        }
+        let interp = &*self.interp;
+        let name = match interp.data_without_code(h, "name")?.unpack() {
+            Unpacked::Undefined | Unpacked::Null => String::from("Error"),
+            _ => self.plain_text(interp.data_without_code(h, "name")?)?,
+        };
+        // (Only a string message moves where the frames are looked for; a
+        // primitive other one is converted, an object's conversion could run
+        // code.)
+        let message = interp.data_without_code(h, "message")?;
+        let message = match message.unpack() {
+            _ if self.interp.realm().type_of_value(message) == "string" => {
+                Some(self.plain_text(message)?)
+            }
+            _ if message.as_handle().is_some() => return None,
+            _ => None,
+        };
+        let mut stack = self.stack_string(h)?;
+        // (`removeDuplicateErrorKeys`: the name, message or stack own keys
+        // whose text the stack includes.)
+        let mut kept = Vec::with_capacity(keys.len());
+        for (n, k, p) in keys {
+            if matches!(k.as_str(), "name" | "message" | "stack") {
+                // (`err[key]` would run an accessor.)
+                let Prop::Value(v) = p else {
+                    return None;
+                };
+                if v.as_handle().is_some() && self.interp.realm().type_of_value(v) != "string" {
+                    return None;
+                }
+                if stack.contains(self.plain_text(v)?.as_str()) {
+                    continue;
+                }
+                kept.push((n, k, Prop::Value(v)));
+            } else {
+                kept.push((n, k, p));
+            }
+        }
+        let mut keys = kept;
+        // `cause` (also inherited or hidden) and an `errors` array.
+        let mut has_cause = false;
+        {
+            let realm = self.interp.realm();
+            let mut link = Some(h);
+            for _ in 0..CHAIN_MAX {
+                let Some(o) = link else { break };
+                if realm.proxy_at(o).is_some() || realm.is_host_exotic(o) {
+                    return None;
+                }
+                if realm.has_own(o, "cause") {
+                    has_cause = true;
+                    break;
+                }
+                link = realm.object_proto(o);
+            }
+            if link.is_some() && !has_cause {
+                return None;
+            }
+        }
+        if has_cause && !keys.iter().any(|(_, k, _)| k == "cause") {
+            keys.push(self.extra_key(h, "cause")?);
+        }
+        let errors = self.interp.data_without_code(h, "errors")?;
+        if errors
+            .as_handle()
+            .is_some_and(|e| self.interp.realm().is_array(Handle::from_raw(e)))
+            && !keys.iter().any(|(_, k, _)| k == "errors")
+        {
+            keys.push(self.extra_key(h, "errors")?);
+        }
+        stack = improve_stack(stack, &chain.class, &name);
+        // (`(message && stack.indexOf(message)) || -1`: a message found at 0
+        // counts as not found.)
+        let pos = match &message {
+            Some(m) if !m.is_empty() => match stack.find(m.as_str()) {
+                Some(0) | None => 0,
+                Some(i) => i + m.len(),
+            },
+            _ => 0,
+        };
+        match stack
+            .get(pos..)
+            .and_then(|t| t.find("\n    at"))
+            .map(|i| i + pos)
+        {
+            None => {
+                stack.insert(0, '[');
+                stack.push(']');
+            }
+            Some(at) => {
+                let mut frames: Vec<String> =
+                    stack[at + 1..].split('\n').map(String::from).collect();
+                self.cause_frames(h, &mut frames)?;
+                stack.truncate(at);
+                for f in frames {
+                    stack.push('\n');
+                    stack.push_str(&f);
+                }
+            }
+        }
+        let list = keys.into_iter().map(|(n, _, p)| (n, p)).collect();
+        Some(Kind::Error(chain.class, stack, list))
+    }
+
+    /// The text `String(v)` gives for a primitive `v` with no code run.
+    fn plain_text(&self, v: NanBox) -> Option<String> {
+        let realm = self.interp.realm();
+        match v.unpack() {
+            Unpacked::Number(n) => Some(number_text(n)),
+            Unpacked::Bool(b) => Some(String::from(if b { "true" } else { "false" })),
+            Unpacked::Undefined => Some(String::from("undefined")),
+            Unpacked::Null => Some(String::from("null")),
+            _ if realm.type_of_value(v) == "string" => {
+                let bytes = realm.string_bytes(Handle::from_raw(v.as_handle()?))?;
+                String::from_utf8(bytes).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// `stackString(err)`: its `stack` when truthy (as a string), else
+    /// `Error.prototype.toString` of it.
+    fn stack_string(&mut self, h: Handle) -> Option<String> {
+        let s = self.interp.stack_without_code(h)?;
+        let truthy = self.interp.realm().truthy(s);
+        if truthy {
+            if self.interp.realm().type_of_value(s) == "object"
+                || self.interp.realm().type_of_value(s) == "function"
+            {
+                return None;
+            }
+            return self.plain_text(s);
+        }
+        let interp = &*self.interp;
+        let name = interp.data_without_code(h, "name")?;
+        let msg = interp.data_without_code(h, "message")?;
+        let name = if name.is_undefined() {
+            String::from("Error")
+        } else {
+            self.plain_text(name)?
+        };
+        let msg = if msg.is_undefined() {
+            String::new()
+        } else {
+            self.plain_text(msg)?
+        };
+        Some(if name.is_empty() {
+            msg
+        } else if msg.is_empty() {
+            name
+        } else {
+            format!("{name}: {msg}")
+        })
+    }
+
+    /// The `cause` or `errors` key `formatError` adds: own (hidden: `[k]`)
+    /// or inherited (as an enumerable data property).
+    fn extra_key(&self, h: Handle, k: &str) -> Option<(String, String, Prop)> {
+        let realm = self.interp.realm();
+        if realm.has_own(h, k) {
+            let p = self.prop(h, k)?;
+            let mut n = String::from("[");
+            escape_key(&mut n, k);
+            n.push_str("]: ");
+            // (An enumerable own one is listed already.)
+            return Some((n, String::from(k), p));
+        }
+        let v = self.interp.data_without_code(h, k)?;
+        Some((key_name(k), String::from(k), Prop::Value(v)))
+    }
+
+    /// `stackFrames`: the frames an error's cause shares with it (four or
+    /// more in a row) folded into `... n lines matching cause stack trace
+    /// ...`.
+    fn cause_frames(&mut self, h: Handle, frames: &mut Vec<String>) -> Option<()> {
+        let cause = self.interp.data_without_code(h, "cause")?;
+        let Some(c) = cause
+            .as_handle()
+            .map(Handle::from_raw)
+            .filter(|_| self.interp.realm().type_of_value(cause) == "object")
+        else {
+            return Some(());
+        };
+        if !self.is_error(c)? {
+            return Some(());
+        }
+        let cs = self.stack_string(c)?;
+        let Some(at) = cs.find("\n    at") else {
+            return Some(());
+        };
+        let theirs: Vec<&str> = cs[at + 1..].split('\n').collect();
+        if let Some((len, offset)) = identical_range(frames, &theirs) {
+            let skipped = len - 2;
+            let msg = format!("    ... {skipped} lines matching cause stack trace ...");
+            frames.splice(offset + 1..offset + 1 + skipped, [msg]);
+        }
+        Some(())
+    }
+
+    /// `isError(v, kindOf(v))`: an error's internal slot, or
+    /// `Error.prototype` on its chain; `None` when the walk meets a proxy.
+    fn is_error(&self, h: Handle) -> Option<bool> {
+        let realm = self.interp.realm();
+        if realm.has_own(h, crate::nbexec::ERROR_DATA) {
+            return Some(true);
+        }
+        let mut link = Some(h);
+        for _ in 0..CHAIN_MAX {
+            let Some(o) = link else {
+                return Some(false);
+            };
+            if realm.proxy_at(o).is_some() {
+                return None;
+            }
+            if Some(o) == self.env.err_proto {
+                return Some(true);
+            }
+            link = realm.object_proto(o);
+        }
+        None
     }
 
     /// Whether `webInspector` finds no inspector for an object whose
@@ -1065,6 +1327,40 @@ impl Fmt<'_> {
                 let base = self.base(h);
                 Some(self.reduce(output, &base, &open, "}", None, rt, indent))
             }
+            Kind::Error(class, mut text, list) => {
+                if indent != 0 {
+                    let mut sep = String::from("\n");
+                    push_spaces(&mut sep, indent);
+                    text = text.replace('\n', &sep);
+                }
+                if list.is_empty() {
+                    return Some(text);
+                }
+                if depth_cut {
+                    // (A null-prototype error is named by its engine class
+                    // there: the JS formatter's.)
+                    class.ctor.as_ref()?;
+                    return Some(class.cut());
+                }
+                let rt = recurse + 1.0;
+                self.current_depth = Some(rt);
+                self.stack.push(h.to_raw());
+                let mut output = Vec::with_capacity(list.len());
+                for (mut e, p) in list {
+                    match p {
+                        Prop::Value(v) => e.push_str(&self.value(v, rt, indent + 2)?),
+                        Prop::Text(t) => e.push_str(t),
+                    }
+                    output.push(e);
+                }
+                self.stack.pop();
+                let mut base = self.base(h);
+                if !base.is_empty() {
+                    base.push(' ');
+                }
+                base.push_str(&text);
+                Some(self.reduce(output, &base, "{", "}", None, rt, indent))
+            }
             Kind::Coll(class, set) => {
                 let size = self.interp.realm().collection_size(h)?;
                 let prefix = class.prefix(if set { "Set" } else { "Map" }, &format!("({size})"));
@@ -1428,6 +1724,88 @@ impl Fmt<'_> {
 }
 
 /// `... n more item(s)`.
+/// `improveStack`: the stack's head names the class (and the error's own
+/// name when it differs), as `formatError` shows it.
+fn improve_stack(stack: String, class: &Class, name: &str) -> String {
+    let null_proto = class.ctor.is_none();
+    let starts = stack.starts_with(name)
+        && matches!(stack.as_bytes().get(name.len()), None | Some(b':' | b'\n'));
+    if !null_proto && !(name.ends_with("Error") && starts) {
+        return stack;
+    }
+    let mut len = name.len();
+    let fallback = if null_proto {
+        let f = null_proto_name(&stack);
+        len = f.len();
+        if f.is_empty() { "Error" } else { f }
+    } else {
+        "Error"
+    };
+    let mut prefix = class.prefix(fallback, "");
+    prefix.pop();
+    if name == prefix {
+        return stack;
+    }
+    let rest = stack.get(len..).unwrap_or("");
+    if prefix.contains(name) {
+        if len == 0 {
+            format!("{prefix}: {stack}")
+        } else {
+            format!("{prefix}{rest}")
+        }
+    } else {
+        format!("{prefix} [{name}]{rest}")
+    }
+}
+
+/// The class name a null-prototype error's stack starts with:
+/// `/^([A-Z][a-z_ A-Z0-9[\]()-]+)(?::|\n {4}at)/` or
+/// `/^([a-z_A-Z0-9-]*Error)$/`'s group, else empty.
+fn null_proto_name(stack: &str) -> &str {
+    let b = stack.as_bytes();
+    let in_set = |c: u8| c.is_ascii_alphanumeric() || b"_ []()-".contains(&c);
+    if b.first().is_some_and(u8::is_ascii_uppercase) {
+        let end = 1 + b[1..].iter().take_while(|&&c| in_set(c)).count();
+        if end > 1 {
+            let rest = &stack[end..];
+            let ok = rest.starts_with(':') || rest.starts_with("\n    at");
+            if ok {
+                return &stack[..end];
+            }
+        }
+    }
+    if stack.ends_with("Error")
+        && b.iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    {
+        return stack;
+    }
+    ""
+}
+
+/// `identicalRange(a, b)`: the first run of more than three of `a`'s lines
+/// that `b` also has in a row (with more than three lines from there on):
+/// `(len, offset in a)`.
+fn identical_range(a: &[String], b: &[&str]) -> Option<(usize, usize)> {
+    for i in 0..a.len().saturating_sub(3) {
+        let Some(pos) = b.iter().position(|l| *l == a[i]) else {
+            continue;
+        };
+        let rest = b.len() - pos;
+        if rest > 3 {
+            let mut len = 1;
+            let max = (a.len() - i).min(rest);
+            while max > len && a[i + len] == b[pos + len] {
+                len += 1;
+            }
+            if len > 3 {
+                return Some((len, i));
+            }
+        }
+    }
+    None
+}
+
 fn more_items(n: usize) -> String {
     format!("... {n} more item{}", if n > 1 { "s" } else { "" })
 }

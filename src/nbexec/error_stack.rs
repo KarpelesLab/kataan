@@ -53,12 +53,9 @@ pub(crate) const STACK_CACHE: &str = "\u{0}stackstr";
 const CALLSITE_DATA: &str = "\u{0}callsite";
 /// Hidden key, on `%Error%`, of the shared `CallSite.prototype`.
 const CALLSITE_PROTO: &str = "\u{0}callsiteproto";
-/// Hidden keys, on `%Error%`, of a `captureStackTrace` target's `stack`
-/// getter and setter.
-const CAPTURED_GET: &str = "\u{0}capstackget";
-const CAPTURED_SET: &str = "\u{0}capstackset";
-/// Hidden key of a `captureStackTrace` target's raw capture (`null` once
-/// rendered or assigned).
+/// Hidden key of a `captureStackTrace` target's raw capture (`true`: no
+/// frames; `null` once rendered or assigned, or when there was no
+/// `Error.stackTraceLimit` to capture with).
 const CAPTURED: &str = "\u{0}capstack";
 /// Hidden key of a `captureStackTrace` target's rendered (or assigned)
 /// `stack` (`undefined` until then).
@@ -109,15 +106,16 @@ impl Interp {
     }
 
     /// The running realm's `%Error%` constructor.
-    fn error_ctor_handle(&self) -> Option<Handle> {
-        self.intrinsic_global("Error")
+    fn error_ctor_handle(&mut self) -> Option<Handle> {
+        self.error_ctor_cached(0)
+            .or_else(|| self.intrinsic_global("Error"))
             .and_then(|v| v.as_handle())
             .map(Handle::from_raw)
     }
 
     /// `Error.stackTraceLimit` as a frame count: `None` when it is not a
     /// Number (or was deleted), in which case errors capture no stack.
-    pub(crate) fn stack_trace_limit(&self) -> Option<usize> {
+    pub(crate) fn stack_trace_limit(&mut self) -> Option<usize> {
         let ctor = self.error_ctor_handle()?;
         let n = self
             .realm
@@ -133,16 +131,23 @@ impl Interp {
     }
 
     /// The `[[ErrorData]]` value of the error `err` being made: the stack it
-    /// captures (`true` when there is none). `exact`: the error is made by
-    /// an `Error` constructor, whose call op noted where the innermost
-    /// activation is; otherwise (an engine-thrown error) that position is
-    /// the op that throws it, filled in as it unwinds.
+    /// captures (`true` when there is none; `false` when
+    /// `Error.stackTraceLimit` is no Number, so there is no `stack` in V8's
+    /// shape). `exact`: the error is made by an `Error` constructor, whose
+    /// call op noted where the innermost activation is; otherwise (an
+    /// engine-thrown error) that position is the op that throws it, filled
+    /// in as it unwinds.
     pub(crate) fn capture_error_stack(&mut self, err: Handle, exact: bool) -> NanBox {
+        let limit = self.stack_trace_limit();
         if self.realm.vm_frames.is_empty() {
-            return NanBox::boolean(true);
+            return NanBox::boolean(limit.is_some());
         }
-        let limit = self.stack_trace_limit().unwrap_or(0);
-        match stack_trace::capture(&mut self.realm, limit, None, (!exact).then_some(err)) {
+        match stack_trace::capture(
+            &mut self.realm,
+            limit.unwrap_or(0),
+            None,
+            (!exact).then_some(err),
+        ) {
             Some(a) => NanBox::handle(a.to_raw()),
             None => {
                 // (No frames to record, but the unwinding still names the
@@ -150,7 +155,7 @@ impl Interp {
                 if !exact {
                     self.realm.vm_stack_patch = Some((err.to_raw(), self.realm.vm_frames.len(), 0));
                 }
-                NanBox::boolean(true)
+                NanBox::boolean(limit.is_some())
             }
         }
     }
@@ -159,12 +164,12 @@ impl Interp {
     /// constructor's error: positioned at the constructing call, and below
     /// the innermost frame of `skip` (a subclass constructor) when it runs.
     pub(crate) fn capture_error_stack_ctor(&mut self, skip: Option<u32>) -> NanBox {
+        let Some(limit) = self.stack_trace_limit() else {
+            return NanBox::boolean(false);
+        };
         if self.realm.vm_frames.is_empty() {
             return NanBox::boolean(true);
         }
-        let Some(limit) = self.stack_trace_limit() else {
-            return NanBox::boolean(true);
-        };
         let skip = skip.filter(|&f| {
             self.realm
                 .vm_frames
@@ -216,9 +221,8 @@ impl Interp {
             .map(Handle::from_raw);
         let v = self.render_stack(NanBox::handle(h.to_raw()), h, raw)?;
         if raw.is_some() {
-            self.realm.set_hidden_property(h, STACK_CACHE, v);
-            self.realm
-                .set_hidden_property(h, ERROR_DATA, NanBox::boolean(true));
+            self.set_slot(h, STACK_CACHE, v);
+            self.set_slot(h, ERROR_DATA, NanBox::boolean(true));
         }
         Ok(v)
     }
@@ -279,11 +283,13 @@ impl Interp {
             .and_then(|v| v.as_handle())
             .and_then(|f| self.realm.vm_function(Handle::from_raw(f)))
             .map(|(id, _)| id);
-        let Some(limit) = self.stack_trace_limit() else {
-            return Ok(NanBox::undefined());
-        };
+        // (No `Error.stackTraceLimit` Number: a `stack` reading `undefined`.)
+        let limit = self.stack_trace_limit();
         // The caller of `captureStackTrace` is the innermost frame.
-        let raw = stack_trace::capture(&mut self.realm, limit, skip, None);
+        let raw = limit.map(|n| {
+            stack_trace::capture(&mut self.realm, n, skip, None)
+                .map_or(NanBox::boolean(true), |a| NanBox::handle(a.to_raw()))
+        });
         let (get, set) = self.captured_stack_accessors();
         let d = self.realm.new_object();
         self.realm.set_property(d, "get", get);
@@ -295,63 +301,241 @@ impl Interp {
         if !self.apply_descriptor(th, "stack", d, true)? {
             return Err(self.type_error("Cannot define property stack, object is not extensible"));
         }
-        let raw = raw.map_or(NanBox::null(), |a| NanBox::handle(a.to_raw()));
-        self.realm.set_hidden_property(th, CAPTURED, raw);
+        self.realm
+            .set_hidden_property(th, CAPTURED, raw.unwrap_or(NanBox::null()));
         self.realm
             .set_hidden_property(th, CAPTURED_TEXT, NanBox::undefined());
         Ok(NanBox::undefined())
     }
 
-    /// The getter and setter of a `captureStackTrace` target's own `stack`
-    /// (made once per realm, kept on `%Error%`).
+    /// The getter and setter of every own `stack` (an error's in V8's shape,
+    /// a `captureStackTrace` target's): made once, shared by every realm.
     fn captured_stack_accessors(&mut self) -> (NanBox, NanBox) {
-        let ctor = self.error_ctor_handle();
-        let kept = |me: &Self, key: &str| ctor.and_then(|c| me.realm.get_property(c, key));
-        if let (Some(g), Some(s)) = (kept(self, CAPTURED_GET), kept(self, CAPTURED_SET)) {
+        if let Some((g, s)) = self.stack_pair
+            && let (Some(g), Some(s)) = (self.realm.persistent(g), self.realm.persistent(s))
+        {
             return (g, s);
         }
         let g = NanBox::handle(self.new_named_native("", N_CAPTURED_STACK_GET).to_raw());
         let s = NanBox::handle(self.new_named_native("", N_CAPTURED_STACK_SET).to_raw());
-        if let Some(c) = ctor {
-            self.realm.set_hidden_property(c, CAPTURED_GET, g);
-            self.realm.set_hidden_property(c, CAPTURED_SET, s);
-        }
+        self.stack_pair = Some((self.realm.persist(g), self.realm.persist(s)));
         (g, s)
     }
 
-    /// The getter of a `captureStackTrace` target's `stack`: its trace,
-    /// rendered on the first read (or what was assigned to it since).
-    pub(crate) fn captured_stack_get(&mut self) -> Result<NanBox, ExecError> {
-        let Some(h) = self.this_val.as_handle().map(Handle::from_raw) else {
-            return Ok(NanBox::undefined());
+    /// The data value `key` reads on `h` with no code run: `None` when an
+    /// accessor or a proxy is on the way (`undefined` when nothing has it).
+    pub(crate) fn data_without_code(&self, h: Handle, key: &str) -> Option<NanBox> {
+        let mut link = Some(h);
+        for _ in 0..64 {
+            let Some(o) = link else {
+                return Some(NanBox::undefined());
+            };
+            if self.realm.proxy_at(o).is_some() || self.realm.is_host_exotic(o) {
+                return None;
+            }
+            if self.realm.has_own(o, key) {
+                if self.realm.accessor(o, key).is_some() {
+                    return None;
+                }
+                return self.realm.get_property(o, key);
+            }
+            link = self.realm.object_proto(o);
+        }
+        None
+    }
+
+    /// What reading `h.stack` gives when that runs no script code (the
+    /// shared own accessor over a trace kept or rendered here, with no
+    /// `Error.prepareStackTrace` to call and data `name` / `message`
+    /// strings to head it, or a data property); `None` when it could run
+    /// some. A trace rendered here is kept, as a read keeps it.
+    pub(crate) fn stack_without_code(&mut self, h: Handle) -> Option<NanBox> {
+        let mut link = Some(h);
+        let mut found = None;
+        for _ in 0..64 {
+            let Some(o) = link else {
+                return Some(NanBox::undefined());
+            };
+            if self.realm.proxy_at(o).is_some() || self.realm.is_host_exotic(o) {
+                return None;
+            }
+            if self.realm.has_own(o, "stack") {
+                match self.realm.accessor(o, "stack") {
+                    Some((g, _)) => found = Some(g),
+                    None => return self.realm.get_property(o, "stack"),
+                }
+                break;
+            }
+            link = self.realm.object_proto(o);
+        }
+        let g = Handle::from_raw(found?.as_handle()?);
+        if self.realm.native_at(g) != Some(N_CAPTURED_STACK_GET) {
+            return None;
+        }
+        let Some((holder, captured)) = self.stack_holder(h) else {
+            return Some(NanBox::undefined());
         };
-        let Some(raw) = self.realm.get_property(h, CAPTURED) else {
-            return Ok(NanBox::undefined());
+        let kept = if captured {
+            self.realm
+                .get_property(holder, CAPTURED)
+                .filter(|v| v.is_null())
+                .map(|_| {
+                    self.realm
+                        .get_property(holder, CAPTURED_TEXT)
+                        .unwrap_or(NanBox::undefined())
+                })
+        } else {
+            self.realm.get_property(holder, STACK_CACHE)
         };
-        if let Some(v) = self
-            .realm
-            .get_property(h, CAPTURED_TEXT)
-            .filter(|v| !v.is_undefined())
+        if kept.is_some() {
+            return kept;
+        }
+        // (Rendering here must run nothing either.)
+        let ctor = self.error_ctor_handle()?;
+        if self.realm.accessor(ctor, "prepareStackTrace").is_some()
+            || self
+                .realm
+                .get_property(ctor, "prepareStackTrace")
+                .is_some_and(|p| self.is_callable_value(p))
         {
-            return Ok(v);
+            return None;
+        }
+        for key in ["name", "message"] {
+            let v = self.data_without_code(holder, key)?;
+            if !v.is_undefined() && self.realm.type_of_value(v) != "string" {
+                return None;
+            }
+        }
+        if captured {
+            let saved = core::mem::replace(&mut self.this_val, NanBox::handle(holder.to_raw()));
+            let r = self.captured_stack_get();
+            self.this_val = saved;
+            r.ok()
+        } else {
+            self.error_stack_get(holder).ok()
+        }
+    }
+
+    /// Writes the hidden stack slot `key` of `h`, a frozen object's too (V8's
+    /// `stack` setter ignores frozenness).
+    fn set_slot(&mut self, h: Handle, key: &str, v: NanBox) {
+        self.realm.force_set_property(h, key, v);
+        self.realm.mark_hidden(h, key);
+    }
+
+    /// The object whose `stack` the shared accessor reads for receiver `h`
+    /// (as V8's): the first of `h`'s prototype chain that an error
+    /// constructor or `captureStackTrace` gave a trace (no trap runs), and
+    /// whether it was `captureStackTrace`.
+    fn stack_holder(&self, h: Handle) -> Option<(Handle, bool)> {
+        let mut link = Some(h);
+        for _ in 0..64 {
+            let o = link?;
+            if self.realm.proxy_at(o).is_some() {
+                return None;
+            }
+            if self.realm.has_own(o, CAPTURED) {
+                return Some((o, true));
+            }
+            if self.realm.has_own(o, ERROR_DATA) {
+                return Some((o, false));
+            }
+            link = self.realm.object_proto(o);
+        }
+        None
+    }
+
+    /// The getter of an error's own `stack` (V8 shape, [`Self::own_stack`])
+    /// or a `captureStackTrace` target's: its trace, rendered on the first
+    /// read (or what was assigned to it since); `undefined` for an object
+    /// with no trace on its chain.
+    pub(crate) fn captured_stack_get(&mut self) -> Result<NanBox, ExecError> {
+        let Some(h) = self
+            .this_val
+            .as_handle()
+            .map(Handle::from_raw)
+            .filter(|_| self.is_object_value(self.this_val))
+        else {
+            return Ok(NanBox::undefined());
+        };
+        let Some((h, captured)) = self.stack_holder(h) else {
+            return Ok(NanBox::undefined());
+        };
+        if !captured {
+            return self.error_stack_get(h);
+        }
+        let raw = self
+            .realm
+            .get_property(h, CAPTURED)
+            .unwrap_or(NanBox::null());
+        if raw.is_null() {
+            return Ok(self
+                .realm
+                .get_property(h, CAPTURED_TEXT)
+                .unwrap_or(NanBox::undefined()));
         }
         let raw = raw.as_handle().map(Handle::from_raw);
         let v = self.render_stack(NanBox::handle(h.to_raw()), h, raw)?;
-        self.realm.set_hidden_property(h, CAPTURED_TEXT, v);
-        self.realm.set_hidden_property(h, CAPTURED, NanBox::null());
+        self.set_slot(h, CAPTURED_TEXT, v);
+        self.set_slot(h, CAPTURED, NanBox::null());
         Ok(v)
     }
 
-    /// The setter of a `captureStackTrace` target's `stack`: later reads
-    /// return `v` (V8 keeps the accessor).
+    /// The setter of an error's or a `captureStackTrace` target's `stack`:
+    /// later reads return `v`, whatever it is (V8 keeps the accessor).
     pub(crate) fn captured_stack_set(&mut self, v: NanBox) -> NanBox {
-        if let Some(h) = self.this_val.as_handle().map(Handle::from_raw)
-            && self.realm.has_own(h, CAPTURED)
-        {
-            self.realm.set_hidden_property(h, CAPTURED_TEXT, v);
-            self.realm.set_hidden_property(h, CAPTURED, NanBox::null());
+        let Some((h, captured)) = self
+            .this_val
+            .as_handle()
+            .map(Handle::from_raw)
+            .filter(|_| self.is_object_value(self.this_val))
+            .and_then(|h| self.stack_holder(h))
+        else {
+            return NanBox::undefined();
+        };
+        if captured {
+            self.set_slot(h, CAPTURED_TEXT, v);
+            self.set_slot(h, CAPTURED, NanBox::null());
+        } else {
+            self.set_slot(h, STACK_CACHE, v);
+            self.set_slot(h, ERROR_DATA, NanBox::boolean(true));
         }
         NanBox::undefined()
+    }
+
+    /// Gives the new error `h` V8's own `stack` accessor (the one
+    /// `captureStackTrace` installs), before any other own key. `traced`:
+    /// whether `Error.stackTraceLimit` was a Number when it was made — one
+    /// made without reads `undefined`, as in V8.
+    pub(crate) fn install_own_stack(&mut self, h: Handle, traced: bool) {
+        let (g, s) = self.captured_stack_accessors();
+        self.realm.define_accessor(h, "stack", g, s);
+        self.realm.mark_hidden(h, "stack");
+        if !traced {
+            self.realm
+                .set_hidden_property(h, STACK_CACHE, NanBox::undefined());
+        }
+    }
+
+    /// Gives errors V8's shape (`on`): an own `stack` accessor on each
+    /// error (a native error, an `AggregateError`, an engine-thrown or a
+    /// host's), rendered on its first read, and no `Error.prototype.stack`.
+    /// That is Node's behaviour, which the error-stack-accessor proposal
+    /// (Test262's `Error/prototype/stack` tests: no own `stack`, an
+    /// inherited accessor whose setter takes only strings) contradicts: a
+    /// Node host turns it on, the bare engine keeps the proposal's shape.
+    pub fn set_v8_error_stack(&mut self, on: bool) {
+        self.own_stack = on;
+        if on {
+            self.drop_proto_stack();
+        }
+    }
+
+    /// Removes the running realm's `Error.prototype.stack` (V8 shape).
+    pub(crate) fn drop_proto_stack(&mut self) {
+        if let Some(p) = self.intrinsic_proto("Error") {
+            self.realm.delete_property(p, "stack");
+        }
     }
 
     /// The shared `CallSite.prototype` (made on first use, kept on `%Error%`).

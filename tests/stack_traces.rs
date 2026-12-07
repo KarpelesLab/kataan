@@ -156,6 +156,14 @@ fn error_messages_match_node() {
     check("messages.cjs");
 }
 
+/// Errors carry their own `stack` accessor as V8's do (first own key,
+/// rendered on the first read, any value assignable, kept by `delete`,
+/// `JSON.stringify`, spread, `structuredClone`, `Object.freeze`).
+#[test]
+fn own_stack_matches_node() {
+    check("own.cjs");
+}
+
 /// Errors made in hot code: compiled bodies, callees they inlined or
 /// entered by a compiled call.
 #[test]

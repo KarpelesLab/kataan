@@ -37,6 +37,8 @@ use alloc::vec::Vec;
 
 /// Install the §4.5 Node-compat surface into `interp`.
 pub fn install(interp: &mut Interp) {
+    // (Errors as V8 shapes them: an own `stack` each.)
+    interp.set_v8_error_stack(true);
     super::buffer::install(interp);
     install_path(interp);
     install_os(interp);

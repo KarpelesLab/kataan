@@ -56,14 +56,39 @@ const PRELUDE: &str = r#"
     URLMismatchError: 21, QuotaExceededError: 22, TimeoutError: 23,
     InvalidNodeTypeError: 24, DataCloneError: 25
   };
+  // (As Node's: `name`, `message` and `code` are prototype getters over
+  // private state, so an instance's only own key is its `stack` — and a
+  // `cause` from the options bag.)
   class DOMException extends Error {
-    constructor(message, name) {
-      super(message === undefined ? '' : String(message));
-      var n = name === undefined ? 'Error' : String(name);
-      Object.defineProperty(this, 'name', { value: n, writable: true, configurable: true });
+    #name;
+    #message;
+    static #check(o) {
+      if (o === null || typeof o !== 'object' || !(#name in o)) {
+        var e = new TypeError('Value of "this" must be of DOMException');
+        e.code = 'ERR_INVALID_THIS';
+        throw e;
+      }
     }
-    get code() { return CODES[this.name] || 0; }
+    constructor(message = '', options = 'Error') {
+      super();
+      this.#message = String(message);
+      if (options !== null && typeof options === 'object') {
+        this.#name = 'name' in options ? String(options.name) : 'Error';
+        if ('cause' in options) {
+          Object.defineProperty(this, 'cause',
+            { value: options.cause, writable: true, enumerable: false, configurable: true });
+        }
+      } else {
+        this.#name = String(options);
+      }
+    }
+    get name() { DOMException.#check(this); return this.#name; }
+    get message() { DOMException.#check(this); return this.#message; }
+    get code() { DOMException.#check(this); return CODES[this.#name] || 0; }
   }
+  ['name', 'message', 'code'].forEach(function (k) {
+    Object.defineProperty(DOMException.prototype, k, { enumerable: true });
+  });
   Object.defineProperty(DOMException.prototype, Symbol.toStringTag,
     { value: 'DOMException', configurable: true });
   var CONSTS = [
@@ -79,6 +104,7 @@ const PRELUDE: &str = r#"
   ];
   for (var i = 0; i < CONSTS.length; i += 2) {
     Object.defineProperty(DOMException, CONSTS[i], { value: CONSTS[i + 1], enumerable: true });
+    Object.defineProperty(DOMException.prototype, CONSTS[i], { value: CONSTS[i + 1], enumerable: true });
   }
   Object.defineProperty(g, 'DOMException',
     { value: DOMException, writable: true, configurable: true });
