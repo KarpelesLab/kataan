@@ -1,0 +1,47 @@
+TypeError
+    at Object.<anonymous> (<dir>/dstr.cjs:21:20)
+TypeError
+    at Object.<anonymous> (<dir>/dstr.cjs:22:23)
+TypeError
+    at Object.<anonymous> (<dir>/dstr.cjs:23:17)
+TypeError
+    at Object.<anonymous> (<dir>/dstr.cjs:24:19)
+Error
+    at get a (<dir>/dstr.cjs:17:35)
+    at Object.<anonymous> (<dir>/dstr.cjs:25:15)
+Error
+    at get a (<dir>/dstr.cjs:17:35)
+    at Object.<anonymous> (<dir>/dstr.cjs:26:18)
+Error
+    at boom (<dir>/dstr.cjs:20:25)
+    at Object.<anonymous> (<dir>/dstr.cjs:27:19)
+Error
+    at boom (<dir>/dstr.cjs:20:25)
+    at Object.<anonymous> (<dir>/dstr.cjs:28:18)
+Error
+    at Object.next (<dir>/dstr.cjs:18:65)
+    at Object.<anonymous> (<dir>/dstr.cjs:29:14)
+TypeError
+    at Object.<anonymous> (<dir>/dstr.cjs:30:14)
+Error
+    at Object.next (<dir>/dstr.cjs:18:65)
+    at Object.<anonymous> (<dir>/dstr.cjs:31:14)
+TypeError
+    at Object.<anonymous> (<dir>/dstr.cjs:32:31)
+TypeError
+    at Object.<anonymous> (<dir>/dstr.cjs:33:21)
+Error
+    at get a (<dir>/dstr.cjs:17:35)
+    at Object.<anonymous> (<dir>/dstr.cjs:34:17)
+TypeError
+    at <dir>/dstr.cjs:35:16
+    at Object.<anonymous> (<dir>/dstr.cjs:35:28)
+TypeError
+    at <dir>/dstr.cjs:36:13
+    at Object.<anonymous> (<dir>/dstr.cjs:36:24)
+TypeError
+    at Object.<anonymous> (<dir>/dstr.cjs:37:25)
+TypeError
+    at Object.<anonymous> (<dir>/dstr.cjs:38:22)
+TypeError
+    at Object.<anonymous> (<dir>/dstr.cjs:43:7)

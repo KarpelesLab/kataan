@@ -124,6 +124,30 @@ fn columns_match_node() {
     check("columns.cjs");
 }
 
+/// Destructuring steps at their elements: a nested pattern's check at its
+/// first target, a property read at its property, an array step at its
+/// element, in declarations, assignments, parameters and `for-of` heads.
+#[test]
+fn destructuring_columns_match_node() {
+    check("dstr.cjs");
+}
+
+/// Methods a hot compiled caller calls natively (not inlined) name their
+/// receiver's type and themselves (`at P.far`), as V8's frames do.
+#[test]
+fn natively_called_methods_match_node() {
+    check("native.cjs");
+}
+
+/// Engine error messages worded as V8's (`o.nope is not a function`,
+/// `Cannot destructure property 'a' of 'u' as it is undefined.`, `Cannot
+/// mix BigInt and other types, use explicit conversions`, `JSON.parse`'s
+/// positions, …), interpreted and compiled alike.
+#[test]
+fn error_messages_match_node() {
+    check("messages.cjs");
+}
+
 /// Errors made in hot code: compiled bodies, callees they inlined or
 /// entered by a compiled call.
 #[test]

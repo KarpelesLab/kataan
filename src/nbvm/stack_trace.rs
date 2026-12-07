@@ -149,6 +149,12 @@ fn op_site_frames(
 /// (or a prototype) that holds a closure of its function, looked up when
 /// the trace is formatted; without one, the receiver is not shown.
 const INLINED_METHOD: u32 = 1 << 8;
+
+/// The flag of a natively entered activation's raw frame whose receiver was
+/// read off its caller's register window: it is shown only if it holds the
+/// frame's function as a method ([`method_key`]), else the frame is shown
+/// without one.
+const GUESSED_RECEIVER: u32 = 1 << 9;
 #[cfg(all(feature = "jit", jit_native))]
 const _: () = assert!(INLINED_METHOD == super::jit_tier::InlineAct::METHOD);
 
@@ -186,17 +192,81 @@ fn hidden_caller_pc(caller: u32, callee: u32) -> Option<u32> {
     }
 }
 
-/// The functions of the compiled activations natively entered between one
-/// of `inner` and the nearest one of `outer` (see
-/// `jit_tier::native_chain`).
-fn native_chain(realm: &Realm, inner: u32, outer: u32) -> Option<Vec<u32>> {
+/// A compiled activation natively entered between an op site's and the
+/// record's (see [`native_acts`]), as a capture shows it.
+struct NativeAct {
+    /// Its function.
+    func: u32,
+    /// The pc of its call site that entered the one inside it.
+    at: u32,
+    /// The function value its header names.
+    callee: NanBox,
+    /// Its header's address.
+    hdr: u64,
+    /// Its register window's address.
+    window: u64,
+}
+
+/// The compiled activations natively entered between one of `inner` and
+/// the nearest one of `outer`, with their headers' callees and addresses
+/// and their windows; and the header of the one of `inner`, if it has one
+/// (see `jit_tier::native_acts`).
+#[allow(clippy::type_complexity)]
+fn native_acts(
+    realm: &Realm,
+    inner: u32,
+    outer: u32,
+) -> (Option<u64>, Vec<(u32, NanBox, u64, u64)>) {
     #[cfg(all(feature = "jit", jit_native))]
     {
-        super::jit_tier::native_chain(realm, inner, outer)
+        super::jit_tier::native_acts(realm, inner, outer)
     }
     #[cfg(not(all(feature = "jit", jit_native)))]
     {
         let _ = (realm, inner, outer);
+        (None, Vec::new())
+    }
+}
+
+/// The receiver the activation of `caller` whose window is at `window`
+/// passed `callee` at the call site that entered it (see
+/// `jit_tier::call_receiver`).
+fn call_receiver(caller: u32, callee: u32, window: u64) -> Option<NanBox> {
+    #[cfg(all(feature = "jit", jit_native))]
+    {
+        super::jit_tier::call_receiver(caller, callee, window)
+    }
+    #[cfg(not(all(feature = "jit", jit_native)))]
+    {
+        let _ = (caller, callee, window);
+        None
+    }
+}
+
+/// The site word of `caller`'s one compiled call op that entered `callee`
+/// (see `jit_tier::caller_site_word`).
+fn caller_site_word(caller: u32, callee: u32) -> Option<u64> {
+    #[cfg(all(feature = "jit", jit_native))]
+    {
+        super::jit_tier::caller_site_word(caller, callee)
+    }
+    #[cfg(not(all(feature = "jit", jit_native)))]
+    {
+        let _ = (caller, callee);
+        None
+    }
+}
+
+/// The window size of `caller`'s compiled bodies that entered `callee` (see
+/// `jit_tier::caller_window_words`).
+fn caller_window_words(caller: u32, callee: u32) -> Option<usize> {
+    #[cfg(all(feature = "jit", jit_native))]
+    {
+        super::jit_tier::caller_window_words(caller, callee)
+    }
+    #[cfg(not(all(feature = "jit", jit_native)))]
+    {
+        let _ = (caller, callee);
         None
     }
 }
@@ -536,56 +606,121 @@ pub fn capture(
             } else {
                 &chain[..]
             };
-            for &(func, p, [this, callee, flags, name]) in extra {
+            // (Compiled activations that natively entered one another
+            // between the op's and the record's, from the register stack's
+            // call headers: each the caller, at its one call site, of the
+            // one inside it, and the record's function the caller of the
+            // outermost — else none is shown.)
+            let (own_hdr, acts) = if ours {
+                (None, Vec::new())
+            } else {
+                native_acts(realm, own, f.func)
+            };
+            let mut mids: Vec<NativeAct> = Vec::new();
+            let mut inner = own;
+            for &(mid, callee, hdr, window) in &acts {
+                if hidden_caller_pc(f.func, inner).is_some() {
+                    break;
+                }
+                let Some(at) = hidden_caller_pc(mid, inner) else {
+                    break;
+                };
+                mids.push(NativeAct {
+                    func: mid,
+                    at,
+                    callee,
+                    hdr,
+                    window,
+                });
+                inner = mid;
+            }
+            let own_at = if ours {
+                None
+            } else {
+                hidden_caller_pc(f.func, inner)
+            };
+            if !ours && own_at.is_none() {
+                mids.clear();
+            }
+            // The receivers of the natively entered activations: each read
+            // off its caller's window at the call site that entered it (the
+            // record's window ends where the outermost one's header, or
+            // window, begins), kept when formatted only if they hold the
+            // method (`GUESSED_RECEIVER`).
+            let receiver = |k: usize, func: u32, area: u64| match mids.get(k) {
+                Some(caller) => call_receiver(caller.func, func, caller.window),
+                None => caller_window_words(f.func, func).and_then(|n| {
+                    let w = area.checked_sub(u64::try_from(n * 8).ok()?)?;
+                    call_receiver(f.func, func, w)
+                }),
+            };
+            let own_this = if ours || regs == 0 {
+                None
+            } else {
+                receiver(0, own, own_hdr.unwrap_or(regs))
+            };
+            let last = extra.len().saturating_sub(1);
+            for (k, &(func, p, [this, callee, flags, name])) in extra.iter().enumerate() {
                 if vals.len() >= limit * SLOTS {
                     break;
                 }
                 let mut v = frame_vals(func, u32::try_from(p).ok(), 0, this, callee);
                 v[2] = flags;
                 v[4] = name;
+                if k == last
+                    && let Some(t) = own_this
+                {
+                    v[3] = t;
+                    v[2] = NanBox::number(f64::from(GUESSED_RECEIVER | INLINED_METHOD));
+                }
                 vals.extend_from_slice(&v);
             }
             pc = if ours {
                 u32::try_from(own_pc).ok()
             } else {
-                // (Compiled activations that natively entered one another
-                // between the op's and the record's, from the register
-                // stack's call headers: each the caller, at its one call
-                // site, of the one inside it, and the record's function
-                // the caller of the outermost — else none is shown.)
-                let mut mids: Vec<(u32, Option<u32>)> = Vec::new();
-                let mut inner = own;
-                for mid in native_chain(realm, own, f.func).unwrap_or_default() {
-                    if hidden_caller_pc(f.func, inner).is_some() {
-                        break;
-                    }
-                    let Some(at) = hidden_caller_pc(mid, inner) else {
-                        break;
-                    };
-                    mids.push((mid, Some(at)));
-                    inner = mid;
-                }
-                let own_at = hidden_caller_pc(f.func, inner);
-                if own_at.is_none() {
-                    mids.clear();
-                    inner = own;
-                }
-                for (mid, at) in mids {
+                for (k, m) in mids.iter().enumerate() {
                     if vals.len() >= limit * SLOTS {
                         break;
                     }
+                    let this = receiver(k + 1, m.func, m.hdr);
                     vals.extend_from_slice(&frame_vals(
-                        mid,
-                        at,
-                        0,
-                        NanBox::undefined(),
-                        NanBox::undefined(),
+                        m.func,
+                        Some(m.at),
+                        if this.is_some() {
+                            GUESSED_RECEIVER | INLINED_METHOD
+                        } else {
+                            0
+                        },
+                        this.unwrap_or(NanBox::undefined()),
+                        m.callee,
                     ));
                 }
                 if own_at.is_some() {
                     own_at
+                } else if let Some(word) = caller_site_word(f.func, own) {
+                    // (A call from a callee the record's body inlined: that
+                    // activation's frames, at the call, then the record's.)
+                    let window = own_hdr
+                        .or((regs != 0).then_some(regs))
+                        .zip(caller_window_words(f.func, own))
+                        .and_then(|(a, n)| a.checked_sub(u64::try_from(n * 8).ok()?))
+                        .unwrap_or(0);
+                    let chain = op_site_frames(realm, word, window).unwrap_or_default();
+                    let own_pc = chain.last().filter(|e| e.0 == f.func).map(|e| e.1);
+                    if own_pc.is_some() {
+                        for &(func, p, [this, callee, flags, name]) in &chain[..chain.len() - 1] {
+                            if vals.len() >= limit * SLOTS {
+                                break;
+                            }
+                            let mut v = frame_vals(func, u32::try_from(p).ok(), 0, this, callee);
+                            v[2] = flags;
+                            v[4] = name;
+                            vals.extend_from_slice(&v);
+                        }
+                    }
+                    own_pc.and_then(|p| u32::try_from(p).ok())
                 } else {
-                    hidden_caller_pc(f.func, inner)
+                    None
                 }
             };
             if vals.len() >= limit * SLOTS {
@@ -954,8 +1089,17 @@ pub fn frames_of(
                 c[4].as_handle()
                     .and_then(|h| realm.string_value(Handle::from_raw(h)))
             });
+        let key = if flags & (GUESSED_RECEIVER | INLINED_METHOD) != 0 {
+            method_key(realm, this, id)
+        } else {
+            None
+        };
+        if flags & GUESSED_RECEIVER != 0 && key.is_none() {
+            info.this = NanBox::undefined();
+            info.is_toplevel = true;
+        }
         if flags & INLINED_METHOD != 0 && info.function_name.is_none() {
-            info.function_name = method_key(realm, this, id);
+            info.function_name = key;
             if info.function_name.is_none() {
                 info.is_toplevel = true;
             }

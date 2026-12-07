@@ -2734,22 +2734,128 @@ pub(crate) fn caller_site_of(caller: u32, callee: u32) -> Option<usize> {
     found
 }
 
-/// Every registered body still alive.
-/// The functions of the activations compiled code entered natively outside
-/// the innermost one of function `inner`, innermost first, up to (not
-/// including) one of `outer` or the last — read from the register stack's
-/// native-call headers, each naming its callee (see [`JitStack::frames`]).
-/// A stack capture takes from it the activations between an op site's and
-/// the innermost record's (it checks that each called the one inside it).
-/// `None` when no header names `inner`.
-pub(crate) fn native_chain(
-    realm: &crate::realm::Realm,
-    inner: u32,
-    outer: u32,
-) -> Option<alloc::vec::Vec<u32>> {
+/// The value in the word of this thread's live register stack at address
+/// `at` (`None` unless the word lies in its `base..top`, each word of which
+/// is an initialized value the collector roots).
+fn stack_word(at: u64) -> Option<NanBox> {
+    if at == 0 || !at.is_multiple_of(8) {
+        return None;
+    }
     let p = STACK_PTR.with(core::cell::Cell::get);
     if p.is_null() {
         return None;
+    }
+    let at = usize::try_from(at).ok()?;
+    // SAFETY: `p` is this thread's live stack; a capture runs while the
+    // compiled activations whose windows it reads are suspended in a call,
+    // and every word of `base..top` is an initialized value (`JitStack`).
+    #[allow(unsafe_code)]
+    unsafe {
+        let (base, top) = ((*p).base as usize, (*p).top as usize);
+        (at >= base && at.checked_add(8)? <= top)
+            .then(|| NanBox::from_bits((at as *const u64).read()))
+    }
+}
+
+/// The receiver the compiled caller of function `caller`, whose register
+/// window is at `window`, passed function `callee` at its call site that
+/// entered it (a method call's receiver register): a stack trace names a
+/// method compiled code entered natively by it (`at P.far`), the method's
+/// own window keeping no `this` unless its body reads it. `None` without
+/// such a site or an object there (the trace checks, when formatted, that
+/// the object holds the method).
+pub(crate) fn call_receiver(caller: u32, callee: u32, window: u64) -> Option<NanBox> {
+    let bodies: alloc::vec::Vec<Rc<crate::jit::JitProto>> = BODIES.with(|b| {
+        b.borrow()
+            .values()
+            .filter(|e| e.1 == caller)
+            .filter_map(|e| e.2.upgrade())
+            .collect()
+    });
+    bodies.iter().find_map(|j| {
+        j.call_pcs_to(callee).into_iter().find_map(|pc| {
+            let recv = match j.ops().get(pc)? {
+                Op::CallMethod { recv, .. } | Op::CallWithMethod { recv, .. } => *recv,
+                _ => return None,
+            };
+            stack_word(window.checked_add(u64::from(recv) * 8)?).filter(|t| t.as_handle().is_some())
+        })
+    })
+}
+
+/// The site word (an `op address | 1`, as `note_jit_site` notes) of the one
+/// call op of a compiled body of function `caller` that has entered
+/// function `callee` (`None` when there is none, or several): for a call
+/// made from a callee `caller`'s body inlined, which has no pc of
+/// `caller`'s own, the trace takes the inlined activations from it.
+pub(crate) fn caller_site_word(caller: u32, callee: u32) -> Option<u64> {
+    let bodies: alloc::vec::Vec<Rc<crate::jit::JitProto>> = BODIES.with(|b| {
+        b.borrow()
+            .values()
+            .filter(|e| e.1 == caller)
+            .filter_map(|e| e.2.upgrade())
+            .collect()
+    });
+    let mut found = None;
+    for j in bodies {
+        let Some((lo, _)) = j.bytecode_span() else {
+            continue;
+        };
+        for body_pc in j.call_pcs_to(callee) {
+            let word = (lo + body_pc * core::mem::size_of::<Op>()) as u64 | 1;
+            if found.is_some_and(|f| f != word) {
+                return None;
+            }
+            found = Some(word);
+        }
+    }
+    found
+}
+
+/// The register-window size in words of the compiled bodies of function
+/// `caller` that have entered function `callee` (`None` when there is none,
+/// or they differ): where a window ends, the next activation's header or
+/// window begins.
+pub(crate) fn caller_window_words(caller: u32, callee: u32) -> Option<usize> {
+    let bodies: alloc::vec::Vec<Rc<crate::jit::JitProto>> = BODIES.with(|b| {
+        b.borrow()
+            .values()
+            .filter(|e| e.1 == caller)
+            .filter_map(|e| e.2.upgrade())
+            .collect()
+    });
+    let mut found = None;
+    for j in bodies {
+        if j.call_pcs_to(callee).is_empty() {
+            continue;
+        }
+        if found.is_some_and(|n| n != j.n_regs()) {
+            return None;
+        }
+        found = Some(j.n_regs());
+    }
+    found
+}
+
+/// The activations compiled code entered natively outside the innermost
+/// one of function `inner`, innermost first, up to (not including) one of
+/// `outer` or the last — read from the register stack's native-call headers,
+/// each naming its callee (see [`JitStack::frames`]) — each as its function,
+/// its header's callee value, the header's address and that of its register
+/// window (after the header and its arguments); and the address of the
+/// header of the innermost one of `inner` (`None` when no header names it:
+/// it was entered headerless, and none is listed). A stack capture takes
+/// from it the activations between an op site's and the innermost record's
+/// (it checks that each called the one inside it).
+#[allow(clippy::type_complexity)]
+pub(crate) fn native_acts(
+    realm: &crate::realm::Realm,
+    inner: u32,
+    outer: u32,
+) -> (Option<u64>, alloc::vec::Vec<(u32, NanBox, u64, u64)>) {
+    let p = STACK_PTR.with(core::cell::Cell::get);
+    if p.is_null() {
+        return (None, alloc::vec::Vec::new());
     }
     let func = |bits: u64| {
         NanBox::from_bits(bits)
@@ -2757,8 +2863,8 @@ pub(crate) fn native_chain(
             .and_then(|h| realm.vm_function(Handle::from_raw(h)))
             .map(|(id, _)| id)
     };
-    let mut mids = alloc::vec::Vec::new();
-    let mut seen = false;
+    let mut acts = alloc::vec::Vec::new();
+    let mut first = None;
     // SAFETY: `p` is this thread's live register stack; a capture runs while
     // the compiled activations whose headers it holds are suspended in a
     // call, so every header on the list (`frames`, then each one's first
@@ -2770,21 +2876,29 @@ pub(crate) fn native_chain(
             if h.is_null() {
                 break;
             }
-            let f = func(h.add(1).read());
-            if !seen {
-                seen = f == Some(inner);
+            let callee = h.add(1).read();
+            let f = func(callee);
+            let window =
+                h as u64 + ((FRAME_HEADER + crate::jit::header_argc(h.add(3).read())) * 8) as u64;
+            if first.is_none() {
+                if f == Some(inner) {
+                    first = Some(h as u64);
+                }
             } else if f == Some(outer) {
                 break;
             } else {
                 match f {
-                    Some(f) => mids.push(f),
+                    Some(f) => acts.push((f, NanBox::from_bits(callee), h as u64, window)),
                     None => break,
                 }
             }
             h = h.read() as *mut u64;
         }
     }
-    seen.then_some(mids)
+    if first.is_none() {
+        acts.clear();
+    }
+    (first, acts)
 }
 
 /// Notes the property site whose inline cache is at `cache` as where the
@@ -2971,6 +3085,7 @@ pub(crate) fn site_frames(
     Some(out)
 }
 
+/// Every registered body still alive.
 fn live_bodies() -> alloc::vec::Vec<Rc<crate::jit::JitProto>> {
     BODIES.with(|b| b.borrow().values().filter_map(|e| e.2.upgrade()).collect())
 }

@@ -21763,15 +21763,19 @@ impl Compiler {
                 self.member_write(obj, property, value_reg)
             }
             Expr::Array { elements, .. } if self.hosted => {
-                let els = elements
+                let (els, starts): (Vec<_>, Vec<_>) = elements
                     .iter()
                     .map(|el| match el {
-                        ArrayElement::Hole => ArrayDstr::Hole,
-                        ArrayElement::Item(e) => ArrayDstr::Assign(e),
-                        ArrayElement::Spread(e) => ArrayDstr::AssignRest(e),
+                        ArrayElement::Hole => (ArrayDstr::Hole, None),
+                        ArrayElement::Item(e) => (ArrayDstr::Assign(e), Some(e.span().start)),
+                        // (At the `...`.)
+                        ArrayElement::Spread(e) => (
+                            ArrayDstr::AssignRest(e),
+                            Some(e.span().start.saturating_sub(3)),
+                        ),
                     })
-                    .collect();
-                self.array_destructure_hosted(value_reg, els)
+                    .unzip();
+                self.array_destructure_hosted(value_reg, els, &starts)
             }
             Expr::Array { elements, .. } => {
                 for (i, el) in elements.iter().enumerate() {
@@ -21815,10 +21819,27 @@ impl Compiler {
                     ),
                     _ => (None, false),
                 };
+                // (The check at the first property's target, each read at
+                // its property, as V8 places them.)
+                let saved = self.cur_pos;
+                if let Some(ObjectMember::Property { value, .. }) = members.first() {
+                    let target = match &**value {
+                        Expr::Assign {
+                            op: crate::ast::AssignOp::Assign,
+                            target,
+                            ..
+                        } => &**target,
+                        other => other,
+                    };
+                    self.mark_pos(target.span().start);
+                }
                 self.pattern_check(value_reg, first, defaulted);
                 let mut named: Vec<String> = Vec::new();
                 let mut dyn_keys: Vec<Reg> = Vec::new();
                 for m in members {
+                    if let ObjectMember::Property { span, .. } = m {
+                        self.mark_pos(span.start);
+                    }
                     match m {
                         // KeyedDestructuringAssignmentEvaluation: the key, then a
                         // member target's reference, then the property read.
@@ -21919,6 +21940,7 @@ impl Compiler {
                         }
                     }
                 }
+                self.mark_pos(saved);
                 Ok(())
             }
             Expr::Call { .. } if self.hosted => self.assign_to_call(target).map(|_| ()),
@@ -22048,14 +22070,19 @@ impl Compiler {
                     .elements
                     .iter()
                     .map(|el| match el {
-                        ArrayPatternElement::Hole => ArrayDstr::Hole,
+                        ArrayPatternElement::Hole => (ArrayDstr::Hole, None),
                         ArrayPatternElement::Item {
-                            target, default, ..
-                        } => ArrayDstr::Bind(target, default.as_ref()),
-                        ArrayPatternElement::Rest { target, .. } => ArrayDstr::BindRest(target),
+                            target,
+                            default,
+                            span,
+                        } => (ArrayDstr::Bind(target, default.as_ref()), Some(span.start)),
+                        ArrayPatternElement::Rest { target, span } => {
+                            (ArrayDstr::BindRest(target), Some(span.start))
+                        }
                     })
-                    .collect();
-                self.array_destructure_hosted(value_reg, els)
+                    .unzip();
+                let (els, starts): (Vec<_>, Vec<_>) = els;
+                self.array_destructure_hosted(value_reg, els, &starts)
             }
             BindingTarget::Array(pat) => {
                 use crate::ast::ArrayPatternElement;
@@ -22096,7 +22123,7 @@ impl Compiler {
                 self.mark_pos(
                     pat.properties
                         .first()
-                        .map_or(pat.span.start, |p| p.span.start),
+                        .map_or(pat.span.start, |p| binding_start(&p.value)),
                 );
                 let first = pat.properties.first();
                 self.pattern_check(
@@ -22108,6 +22135,8 @@ impl Compiler {
                 let mut named: Vec<String> = Vec::new();
                 let mut dyn_keys: Vec<Reg> = Vec::new();
                 for prop in &pat.properties {
+                    // (Its read at its key, as V8 places it.)
+                    self.mark_pos(prop.span.start);
                     // Dynamic scoping: a `var` leaf's reference is resolved after
                     // the key and before the property read.
                     if self.dyn_fn
@@ -22130,6 +22159,7 @@ impl Compiler {
                     self.apply_default_named(v, prop.default.as_ref(), Some(&prop.value))?;
                     self.bind_pattern(&prop.value, v)?;
                 }
+                self.mark_pos(saved);
                 // `...rest` = a new object of the remaining own properties.
                 if let Some(rest) = &pat.rest {
                     let r = self.alloc();
@@ -22311,6 +22341,7 @@ impl Compiler {
         &mut self,
         value_reg: Reg,
         els: Vec<ArrayDstr<'_>>,
+        starts: &[Option<u32>],
     ) -> Result<(), CompileError> {
         let hint = self.pending_iter_hint.take();
         let hint_start = self.ops.len();
@@ -22449,7 +22480,16 @@ impl Compiler {
             });
             self.handler_depth += 1;
         }
-        for el in els {
+        // (Each element's step, and what it binds, at the element, as V8
+        // places them.)
+        let saved_pos = self.cur_pos;
+        for (el, at) in els
+            .into_iter()
+            .zip(starts.iter().copied().chain(core::iter::repeat(None)))
+        {
+            if let Some(at) = at {
+                self.mark_pos(at);
+            }
             match el {
                 ArrayDstr::Hole => {
                     step!(false);
@@ -22495,6 +22535,7 @@ impl Compiler {
                 }
             }
         }
+        self.mark_pos(saved_pos);
         if guarded {
             self.handler_depth -= 1;
             self.finally_frames.pop();

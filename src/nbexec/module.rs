@@ -868,7 +868,7 @@ impl Interp {
             return Ok(record);
         }
         let program = crate::parser::Parser::parse_module(source)
-            .map_err(|e| self.syntax_error(&alloc::format!("{e}")))?;
+            .map_err(|e| self.syntax_error(&e.js_message(source.as_bytes())))?;
         // A source with no import/export is still a valid module (a script-shaped
         // module). Leak it like the eval cache so its AST is `'static`/`'a`.
         let program: &'static Program = alloc::boxed::Box::leak(alloc::boxed::Box::new(program));

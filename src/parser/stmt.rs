@@ -570,11 +570,17 @@ impl<'src> Parser<'src> {
         while self.eat(TokenKind::Comma) {
             declarations.push(self.parse_declarator()?);
         }
-        if kind == VarDeclKind::Const {
-            for d in &declarations {
-                if d.init.is_none() {
-                    return Err(self.err_at(d.span, "`const` declaration must be initialized"));
-                }
+        for d in &declarations {
+            if d.init.is_some() {
+                continue;
+            }
+            if kind == VarDeclKind::Const {
+                return Err(self.err_at(d.span, "`const` declaration must be initialized"));
+            }
+            // (A pattern always needs one: only a `for-in`/`of` head binds
+            // one without.)
+            if !matches!(d.target, crate::ast::BindingTarget::Ident(_)) {
+                return Err(self.err_at(d.span, "a destructuring declaration must be initialized"));
             }
         }
         Ok(VarDecl {

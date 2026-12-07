@@ -6548,7 +6548,7 @@ impl Interp {
                 Ok(leaked)
             }
             Err(e) => {
-                let m = self.new_str(&alloc::format!("{e}"));
+                let m = self.new_str(&e.js_message(source));
                 Err(ExecError::Throw(self.make_error(N_SYNTAX_ERROR, Some(m))))
             }
         }

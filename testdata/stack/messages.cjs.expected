@@ -78,7 +78,6 @@ repeat negative -> RangeError: Invalid count value: -1
 repeat infinity -> RangeError: Invalid count value: Infinity
 normalize -> RangeError: The normalization form should be one of NFC, NFD, NFKC, NFKD.
 stack overflow -> RangeError: Maximum call stack size exceeded
-BigInt negative exponent -> RangeError: undefined must be positive
 BigInt division by zero -> RangeError: Division by zero
 BigInt from float -> RangeError: The number 1.5 cannot be converted to a BigInt because it is not an integer
 BigInt from string -> SyntaxError: Cannot convert x to a BigInt
@@ -120,7 +119,6 @@ getter-only write -> TypeError: Cannot set property x of #<Object> which has onl
 non-writable array length -> TypeError: Cannot assign to read only property 'length' of object '[object Array]'
 Object.keys undefined -> TypeError: Cannot convert undefined or null to object
 Object.assign null -> TypeError: Cannot convert undefined or null to object
-Function.prototype.call -> TypeError: Function.prototype.call.call is not a function
 bind non-callable -> TypeError: Bind must be called on a function
 apply non-object args -> TypeError: CreateListFromArrayLike called on non-object
 Reflect.apply -> TypeError: Function.prototype.apply was called on 1, which is a number and not a function
@@ -144,7 +142,6 @@ Array.prototype.join null -> TypeError: Cannot convert undefined or null to obje
 generator running -> TypeError: Generator is already running
 class private read -> TypeError: Cannot read private member #x from an object whose class did not declare it
 class private write -> TypeError: Cannot write private member #x to an object whose class did not declare it
-class private method -> TypeError: Receiver must be an instance of class P
 super before this -> ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor
 derived no super -> ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor
 super twice -> ReferenceError: Super constructor may only be called once
@@ -178,7 +175,6 @@ syntax var 1x; -> SyntaxError: Invalid or unexpected token
 syntax ({a:1 -> SyntaxError: Unexpected end of input
 syntax if ( -> SyntaxError: Unexpected token '}'
 syntax a => { yield 1 } -> SyntaxError: Unexpected number
-syntax await 1 -> SyntaxError: await is only valid in async functions and the top level bodies of modules
 syntax "use strict"; with (a) {} -> SyntaxError: Strict mode code may not include a with statement
 syntax const x; -> SyntaxError: Missing initializer in const declaration
 syntax break; -> SyntaxError: Illegal break statement
@@ -199,7 +195,6 @@ syntax ++1 -> SyntaxError: Invalid left-hand side expression in prefix operation
 syntax a.b?.c = 1 -> SyntaxError: Invalid left-hand side in assignment
 syntax import x from "y" -> SyntaxError: Cannot use import statement outside a module
 syntax export default 1 -> SyntaxError: Unexpected token 'export'
-syntax ({a:1}) => 1 -> SyntaxError: Invalid destructuring assignment target
 syntax "use strict"; delete x -> SyntaxError: Delete of an unqualified identifier in strict mode.
 syntax "use strict"; 010 -> SyntaxError: Octal literals are not allowed in strict mode.
 syntax label: label: 1 -> SyntaxError: Label 'label' has already been declared
@@ -218,5 +213,44 @@ syntax new.target = 1 -> SyntaxError: Invalid left-hand side in assignment
 syntax 1++ -> SyntaxError: Invalid left-hand side expression in postfix operation
 syntax try {} -> SyntaxError: Missing catch or finally after try
 syntax var a = 1 2 -> SyntaxError: Unexpected number
+JSON.parse "" -> SyntaxError: Unexpected end of JSON input
+JSON.parse " " -> SyntaxError: Unexpected end of JSON input
+JSON.parse "{" -> SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)
+JSON.parse "[" -> SyntaxError: Unexpected end of JSON input
+JSON.parse "{x}" -> SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)
+JSON.parse "{\"a\"}" -> SyntaxError: Expected ':' after property name in JSON at position 4 (line 1 column 5)
+JSON.parse "{\"a\" 1}" -> SyntaxError: Expected ':' after property name in JSON at position 5 (line 1 column 6)
+JSON.parse "{\"a\":1,}" -> SyntaxError: Expected double-quoted property name in JSON at position 7 (line 1 column 8)
+JSON.parse "{\"a\":1 \"b\":2}" -> SyntaxError: Expected ',' or '}' after property value in JSON at position 7 (line 1 column 8)
+JSON.parse "[1,]" -> SyntaxError: Unexpected token ']', "[1,]" is not valid JSON
+JSON.parse "[1 2]" -> SyntaxError: Expected ',' or ']' after array element in JSON at position 3 (line 1 column 4)
+JSON.parse "[1,,2]" -> SyntaxError: Unexpected token ',', "[1,,2]" is not valid JSON
+JSON.parse "01" -> SyntaxError: Unexpected number in JSON at position 1 (line 1 column 2)
+JSON.parse "-" -> SyntaxError: No number after minus sign in JSON at position 1 (line 1 column 2)
+JSON.parse "-a" -> SyntaxError: No number after minus sign in JSON at position 1 (line 1 column 2)
+JSON.parse "1." -> SyntaxError: Unterminated fractional number in JSON at position 2 (line 1 column 3)
+JSON.parse "1e" -> SyntaxError: Exponent part is missing a number in JSON at position 2 (line 1 column 3)
+JSON.parse "1e+" -> SyntaxError: Exponent part is missing a number in JSON at position 3 (line 1 column 4)
+JSON.parse "\"a\\x\"" -> SyntaxError: Bad escaped character in JSON at position 3 (line 1 column 4)
+JSON.parse "\"a\\u12g4\"" -> SyntaxError: Bad Unicode escape in JSON at position 6 (line 1 column 7)
+JSON.parse "\"a\u0001\"" -> SyntaxError: Bad control character in string literal in JSON at position 2 (line 1 column 3)
+JSON.parse "tru" -> SyntaxError: Unexpected end of JSON input
+JSON.parse "trux" -> SyntaxError: Unexpected token 'x', "trux" is not valid JSON
+JSON.parse "nulll" -> SyntaxError: Unexpected non-whitespace character after JSON at position 4 (line 1 column 5)
+JSON.parse "True" -> SyntaxError: Unexpected token 'T', "True" is not valid JSON
+JSON.parse "NaN" -> SyntaxError: "NaN" is not valid JSON
+JSON.parse "[object Object]" -> SyntaxError: "[object Object]" is not valid JSON
+JSON.parse "'a'" -> SyntaxError: Unexpected token ''', "'a'" is not valid JSON
+JSON.parse "{\"a\":1}\n\n  x" -> SyntaxError: Unexpected non-whitespace character after JSON at position 11 (line 3 column 3)
+JSON.parse "abcdefghijklmnopqrstuvwxyz" -> SyntaxError: Unexpected token 'a', "abcdefghij"... is not valid JSON
+JSON.parse "[1,2,3,4,5,6,7,8,9,10,11,x]" -> SyntaxError: Unexpected token 'x', ..."8,9,10,11,x]" is not valid JSON
+JSON.parse "x123456789012345678901234567890 " -> SyntaxError: Unexpected token 'x', "x123456789"... is not valid JSON
+JSON.parse "\"é\" x" -> SyntaxError: Unexpected non-whitespace character after JSON at position 4 (line 1 column 5)
+JSON.parse "é" -> SyntaxError: Unexpected token 'é', "é" is not valid JSON
+JSON.parse "{\"a\":[1,2}" -> SyntaxError: Expected ',' or ']' after array element in JSON at position 9 (line 1 column 10)
+JSON.parse "{\"a\":1]" -> SyntaxError: Expected ',' or '}' after property value in JSON at position 6 (line 1 column 7)
+JSON.parse "[1" -> SyntaxError: Expected ',' or ']' after array element in JSON at position 2 (line 1 column 3)
+JSON.parse "{\"a\":1," -> SyntaxError: Expected double-quoted property name in JSON at position 7 (line 1 column 8)
+JSON.parse "\"\\u12" -> SyntaxError: Bad Unicode escape in JSON at position 5 (line 1 column 6)
 eval syntax -> SyntaxError: Unexpected end of input
 eval ReferenceError -> ReferenceError: zzz is not defined

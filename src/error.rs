@@ -69,3 +69,218 @@ impl fmt::Display for Error {
 
 #[cfg(feature = "std")]
 impl std::error::Error for Error {}
+
+impl Error {
+    /// The message of the JavaScript `SyntaxError` this error becomes for
+    /// code parsed from `source` (`eval`, `Function(…)`, a module), worded
+    /// as V8's where the parser's reason has a V8 counterpart (`Unexpected
+    /// token '}'`, `Identifier 'a' has already been declared`, `Missing
+    /// initializer in const declaration`); else the parser's own reason.
+    #[must_use]
+    pub fn js_message(&self, source: &[u8]) -> String {
+        let Error::Syntax { message, span } = self else {
+            return alloc::format!("{self}");
+        };
+        let at = |a: u32, b: u32| {
+            source
+                .get(a as usize..(b as usize).min(source.len()))
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .unwrap_or_default()
+        };
+        let slice = at(span.start, span.end);
+        let before = at(span.start.saturating_sub(2), span.start);
+        v8_syntax_message(message, &slice, &before)
+    }
+}
+
+/// What V8 says of an unexpected token whose source text is `tok`
+/// (`Unexpected end of input`, `Unexpected number`, `Unexpected token '}'`).
+fn unexpected(tok: &str) -> String {
+    const KEYWORDS: &[&str] = &[
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "debugger",
+        "default",
+        "delete",
+        "do",
+        "else",
+        "export",
+        "extends",
+        "finally",
+        "for",
+        "function",
+        "if",
+        "import",
+        "in",
+        "instanceof",
+        "new",
+        "return",
+        "super",
+        "switch",
+        "this",
+        "throw",
+        "try",
+        "typeof",
+        "var",
+        "void",
+        "while",
+        "with",
+        "null",
+        "true",
+        "false",
+        "enum",
+    ];
+    let tok = tok.trim();
+    match tok.chars().next() {
+        None => String::from("Unexpected end of input"),
+        Some('0'..='9') => String::from("Unexpected number"),
+        Some('.') if tok.as_bytes().get(1).is_some_and(u8::is_ascii_digit) => {
+            String::from("Unexpected number")
+        }
+        Some('"' | '\'') => String::from("Unexpected string"),
+        Some('`') => String::from("Unexpected template string"),
+        Some(c) if (c.is_alphabetic() || c == '_' || c == '$') && !KEYWORDS.contains(&tok) => {
+            alloc::format!("Unexpected identifier '{tok}'")
+        }
+        Some(_) => alloc::format!("Unexpected token '{tok}'"),
+    }
+}
+
+/// V8's wording of the parser's syntax error `message`, reported at the
+/// source text `slice` (preceded by `before`).
+fn v8_syntax_message(message: &str, slice: &str, before: &str) -> String {
+    let fixed = match message {
+        "duplicate lexical declaration in this scope" | "duplicate private name in class body" => {
+            let name: String = slice
+                .chars()
+                .take_while(|&c| c.is_alphanumeric() || matches!(c, '_' | '$' | '#'))
+                .collect();
+            return alloc::format!("Identifier '{name}' has already been declared");
+        }
+        "label has already been declared" => {
+            let name = slice.trim_end_matches(':');
+            return alloc::format!("Label '{name}' has already been declared");
+        }
+        "reference to undeclared private name"
+        | "a private name is only allowed as the left operand of `in`" => {
+            let name = slice.rsplit('.').next().unwrap_or(slice);
+            return alloc::format!("Private field '{name}' must be declared in an enclosing class");
+        }
+        "invalid operand for `++`/`--`" => {
+            return String::from(if before.ends_with("++") || before.ends_with("--") {
+                "Invalid left-hand side expression in prefix operation"
+            } else {
+                "Invalid left-hand side expression in postfix operation"
+            });
+        }
+        "identifier directly after numeric literal"
+        | "a BigInt literal may not have a leading zero" => "Invalid or unexpected token",
+        "`with` is not allowed in strict mode" => {
+            "Strict mode code may not include a with statement"
+        }
+        "`const` declaration must be initialized" => "Missing initializer in const declaration",
+        "a destructuring declaration must be initialized" => {
+            "Missing initializer in destructuring declaration"
+        }
+        "`break` must be inside a loop or `switch`" => "Illegal break statement",
+        "`continue` must be inside a loop" => {
+            "Illegal continue statement: no surrounding iteration statement"
+        }
+        "unterminated template literal" => "Unexpected end of input",
+        "a class declaration requires a name" => "Unexpected token '{'",
+        "a function declaration requires a name" => "Function statements require a function name",
+        "`super()` is only valid in a derived class constructor" => {
+            "'super' keyword unexpected here"
+        }
+        "`let` is not a valid lexical binding name" => {
+            "let is disallowed as a lexically bound name"
+        }
+        "`eval` and `arguments` may not be bound in strict mode" => {
+            "Unexpected eval or arguments in strict mode"
+        }
+        "invalid assignment target" => "Invalid left-hand side in assignment",
+        "`import` is only allowed at the top level of a module" => {
+            "Cannot use import statement outside a module"
+        }
+        "`export` is only allowed at the top level of a module" => "Unexpected token 'export'",
+        "`delete` of an unqualified identifier is not allowed in strict mode" => {
+            "Delete of an unqualified identifier in strict mode."
+        }
+        "legacy octal / non-octal-decimal literals are not allowed in strict mode" => {
+            "Octal literals are not allowed in strict mode."
+        }
+        "invalid Unicode escape sequence in identifier" => "Invalid Unicode escape sequence",
+        "tagged template is not allowed in an optional chain" => {
+            "Invalid tagged template on optional chain"
+        }
+        "`try` must be followed by `catch` and/or `finally`" => {
+            "Missing catch or finally after try"
+        }
+        m if m.starts_with("unterminated string literal") => "Invalid or unexpected token",
+        m if m.starts_with("unterminated regular expression literal") => {
+            "Invalid regular expression: missing /"
+        }
+        m if m.starts_with("unexpected token ")
+            || (m.starts_with("expected ") && m.contains(", found ")) =>
+        {
+            return unexpected(slice);
+        }
+        m => m,
+    };
+    String::from(fixed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::v8_syntax_message;
+
+    #[test]
+    fn worded_as_v8() {
+        for (msg, slice, before, want) in [
+            ("unexpected token RBrace", "}", "", "Unexpected token '}'"),
+            (
+                "expected RBrace, found Eof",
+                "",
+                "",
+                "Unexpected end of input",
+            ),
+            (
+                "expected a semicolon or newline, found Number",
+                "1",
+                "",
+                "Unexpected number",
+            ),
+            (
+                "expected a semicolon or newline, found Ident",
+                "x",
+                "",
+                "Unexpected identifier 'x'",
+            ),
+            (
+                "duplicate lexical declaration in this scope",
+                "a",
+                "",
+                "Identifier 'a' has already been declared",
+            ),
+            (
+                "invalid operand for `++`/`--`",
+                "1",
+                "++",
+                "Invalid left-hand side expression in prefix operation",
+            ),
+            (
+                "invalid operand for `++`/`--`",
+                "1",
+                "",
+                "Invalid left-hand side expression in postfix operation",
+            ),
+            ("something else", "", "", "something else"),
+        ] {
+            assert_eq!(v8_syntax_message(msg, slice, before), want, "{msg}");
+        }
+    }
+}
