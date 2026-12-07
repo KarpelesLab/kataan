@@ -347,3 +347,19 @@ var a\u00	Invalid Unicode escape sequence	f:1:-1+0
 x = "\u{10FFFF}\u{110000}"	Undefined Unicode code-point	f:1:15+9
 `\u{10FFFF}`	(ok)
 a = 1;\n"\x"	Invalid hexadecimal escape sequence	f:2:-1+0
+x = /(/;	Invalid regular expression: /(/: Unterminated group	f:1:4+3
+x = /a)/	Invalid regular expression: /a)/: Unmatched ')'	f:1:4+4
+/a**/	Invalid regular expression: /a**/: Nothing to repeat	f:1:0+5
+/(?<a>x)(?<a>y)/	Invalid regular expression: /(?<a>x)(?<a>y)/: Duplicate capture group name	f:1:0+16
+/\k<a>/u	Invalid regular expression: /\k<a>/u: Invalid named capture referenced	f:1:0+8
+/x{2,1}/	Invalid regular expression: /x{2,1}/: numbers out of order in {} quantifier	f:1:0+8
+/(?<1a>x)/	Invalid regular expression: /(?<1a>x)/: Invalid capture group name	f:1:0+10
+/a\	Invalid regular expression: missing /	f:1:0+1
+/a\n/	Invalid regular expression: missing /	f:1:0+1
+/\p{Foo}/u	Invalid regular expression: /\p{Foo}/u: Invalid property name	f:1:0+10
+/(?/	Invalid regular expression: /(?/: Invalid group	f:1:0+4
+x = 1;\n/+/	Invalid regular expression: /+/: Nothing to repeat	f:2:0+3
+/\1(a)/u	(ok)
+/\2(a)/u	Invalid regular expression: /\2(a)/u: Invalid escape	f:1:0+8
+/\1/u	Invalid regular expression: /\1/u: Invalid escape	f:1:0+5
+/[(]/v	Invalid regular expression: /[(]/v: Invalid character in character class	f:1:0+6

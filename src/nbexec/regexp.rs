@@ -2775,6 +2775,15 @@ pub(crate) fn regexp_syntax_message(pat: &str, flags: &str) -> String {
         ("invalid identity escape", "Invalid escape"),
         ("invalid decimal escape", "Invalid decimal escape"),
         ("invalid class set escape", "Invalid escape"),
+        ("backreference to nonexistent group", "Invalid escape"),
+        (
+            "unescaped reserved character in class set",
+            "Invalid character in character class",
+        ),
+        (
+            "reserved double punctuator in class set",
+            "Invalid character in character class",
+        ),
         ("`\\u{", "Invalid Unicode escape"),
         ("not a valid code point", "Invalid Unicode escape"),
         ("property escape", "Invalid property name"),
