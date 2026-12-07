@@ -4,7 +4,9 @@
 // (src/host/http2/), driven from here: what a socket reads goes to the
 // native session, what it produces is written back, and its events become
 // the session / stream events of Node's API, plus the compatibility
-// request / response objects. Loaded on first use.
+// request / response objects. A stream's receive window is given back as
+// its reader takes the data (so a paused stream stalls its sender), as
+// Node does. Loaded on first use.
 (function (lib, h) {
 "use strict";
 var g = globalThis;
@@ -138,6 +140,13 @@ var E = {
   OUT_OF_STREAMS: function () { return nodeError(Error, "ERR_HTTP2_OUT_OF_STREAMS", "No stream ID is available because maximum stream ID has been reached"); },
   UNSUPPORTED_PROTOCOL: function (p) { return nodeError(Error, "ERR_HTTP2_UNSUPPORTED_PROTOCOL", 'protocol "' + p + '" is unsupported.'); },
   PUSH_DISABLED: function () { return nodeError(Error, "ERR_HTTP2_PUSH_DISABLED", "HTTP/2 client has disabled push streams"); },
+  NESTED_PUSH: function () { return nodeError(Error, "ERR_HTTP2_NESTED_PUSH", "A push stream cannot initiate another push stream."); },
+  ALTSVC_INVALID_ORIGIN: function () { return nodeError(TypeError, "ERR_HTTP2_ALTSVC_INVALID_ORIGIN", "HTTP/2 ALTSVC frames require a valid origin"); },
+  ALTSVC_LENGTH: function () { return nodeError(TypeError, "ERR_HTTP2_ALTSVC_LENGTH", "HTTP/2 ALTSVC frames are limited to 16382 bytes"); },
+  INVALID_ORIGIN: function () { return nodeError(TypeError, "ERR_HTTP2_INVALID_ORIGIN", "HTTP/2 ORIGIN frames require a valid origin"); },
+  ORIGIN_LENGTH: function () { return nodeError(TypeError, "ERR_HTTP2_ORIGIN_LENGTH", "HTTP/2 ORIGIN frames are limited to 16382 bytes"); },
+  SOCKET_UNBOUND: function () { return nodeError(Error, "ERR_HTTP2_SOCKET_UNBOUND", "The socket has been disconnected from the Http2Session"); },
+  TOO_MANY_CUSTOM_SETTINGS: function () { return nodeError(Error, "ERR_HTTP2_TOO_MANY_CUSTOM_SETTINGS", "Number of custom settings exceeds MAX_ADDITIONAL_SETTINGS"); },
   SOCKET_BOUND: function () { return nodeError(Error, "ERR_HTTP2_SOCKET_BOUND", "The socket is already bound to an Http2Session"); },
   NO_SOCKET_MANIPULATION: function () { return nodeError(Error, "ERR_HTTP2_NO_SOCKET_MANIPULATION", "HTTP/2 sockets should not be directly manipulated (e.g. read and written)"); },
   SEND_FILE: function () { return nodeError(Error, "ERR_HTTP2_SEND_FILE", "Directories cannot be sent"); },
@@ -173,8 +182,22 @@ function settingValueError(name, v, min, max) {
   return e;
 }
 var MAX_INT = 4294967295;
+var MAX_CUSTOM_SETTINGS = 10;
 function validateSettings(s) {
   if (s === undefined) return;
+  var custom = s.customSettings;
+  if (custom !== undefined && (custom === null || typeof custom !== "object" || Array.isArray(custom))) {
+    throw argType("customSettings", "an instance of Number", custom);
+  }
+  if (custom) {
+    var ids = Object.keys(custom);
+    if (ids.length > MAX_CUSTOM_SETTINGS) throw E.TOO_MANY_CUSTOM_SETTINGS();
+    ids.forEach(function (k) {
+      var id = Number(k), v = Number(custom[k]);
+      if (id < 0 || id > 0xffff) throw settingValueError("customSettings:id", id, 0, 0xffff);
+      if (v < 0 || v > MAX_INT) throw settingValueError("customSettings:value", v, 0, MAX_INT);
+    });
+  }
   var ranges = [["headerTableSize", 0, MAX_INT], ["initialWindowSize", 0, MAX_INT], ["maxFrameSize", 16384, 16777215],
     ["maxConcurrentStreams", 0, MAX_INT], ["maxHeaderListSize", 0, MAX_INT], ["maxHeaderSize", 0, MAX_INT]];
   ranges.forEach(function (r) {
@@ -300,8 +323,6 @@ function getDefaultSettings() {
   o.enableConnectProtocol = false;
   return o;
 }
-// The defaults this side announces (Node's `maxHeaderListSize` is 65535).
-var LOCAL_DEFAULTS = { maxHeaderListSize: 65535 };
 var SETTING_IDS = [["headerTableSize", 1], ["enablePush", 2], ["maxConcurrentStreams", 3],
   ["initialWindowSize", 4], ["maxFrameSize", 5], ["maxHeaderListSize", 6], ["enableConnectProtocol", 8]];
 function getPackedSettings(settings) {
@@ -318,7 +339,32 @@ function getPackedSettings(settings) {
     b.writeUInt32BE(typeof v === "boolean" ? Number(v) : v, 2);
     out.push(b);
   });
+  var custom = settings.customSettings;
+  if (custom) {
+    Object.keys(custom).forEach(function (k) {
+      var b = Buf.alloc(6);
+      b.writeUInt16BE(Number(k), 0);
+      b.writeUInt32BE(Number(custom[k]), 2);
+      out.push(b);
+    });
+  }
   return Buf.concat(out);
+}
+// `options.remoteCustomSettings`: an array of at most ten ids.
+function validateRemoteCustom(options) {
+  var rc = options.remoteCustomSettings;
+  if (rc === undefined) return;
+  if (!Array.isArray(rc)) {
+    throw nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "options.remoteCustomSettings" property must be an instance of Array. Received ' + describe(rc));
+  }
+  options.remoteCustomSettings = rc.slice();
+  if (rc.length > MAX_CUSTOM_SETTINGS) throw E.TOO_MANY_CUSTOM_SETTINGS();
+}
+function validateUint32(v, name) {
+  if (typeof v !== "number") throw argType(name, "of type number", v);
+  if (v % 1 !== 0 || v < 0 || v > MAX_INT) {
+    throw nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "' + name + '" is out of range. It must be >= 0 && <= 4294967295. Received ' + String(v));
+  }
 }
 function getUnpackedSettings(buf, options) {
   if (!ArrayBuffer.isView(buf) || buf.length === undefined) {
@@ -375,6 +421,8 @@ function Http2Session(type, options, socket) {
   this._timeoutMs = 0;
   this._pumping = false;
   this._ready = false;
+  this._proxySocket = null;
+  this._originSet = undefined;
   var self = this;
   this._onSocketData = function (chunk) { self._receive(chunk); };
   this._onSocketError = function (err) {
@@ -409,7 +457,10 @@ Http2Session.prototype._setup = function () {
   if (this._destroyed) { tick(emitConnect, this, socket); return; }
   this._ready = true;
   var settings = typeof this._options.settings === "object" && this._options.settings ? this._options.settings : {};
-  this._h = H.create(this._type === SERVER, nativeSettings(Object.assign({}, LOCAL_DEFAULTS, settings)));
+  var opts = Object.assign({}, this._options);
+  // (At least the request pseudo-headers on a server.)
+  if (typeof opts.maxHeaderListPairs === "number") opts.maxHeaderListPairs = Math.max(opts.maxHeaderListPairs, this._type === SERVER ? 4 : 1);
+  this._h = H.create(this._type === SERVER, nativeSettings(settings), opts);
   this._pendingAck = 1;
   this._settingsCbs.push(null);
   if (socket.encrypted) {
@@ -420,6 +471,7 @@ Http2Session.prototype._setup = function () {
     this._encrypted = false;
   }
   socket.on("data", this._onSocketData);
+  if (this._type === SERVER && Array.isArray(this._options.origins)) this.origin.apply(this, this._options.origins);
   this._pump();
   tick(emitConnect, this, socket);
 };
@@ -456,7 +508,16 @@ Http2Session.prototype._onEvent = function (ev) {
     // at those events.)
     case 2: {
       var st = this._streams.get(ev[1]);
-      if (st && !st.destroyed) tick(deliverData, st, ev[2], ev[3]);
+      if (st && !st.destroyed) {
+        // (Given back to the sender now if the stream is being read, else
+        // once it is.)
+        var n = ev[2].length;
+        if (n > 0) {
+          if (st._reading) H.consume(this._h, ev[1], n);
+          else st._unconsumed += n;
+        }
+        tick(deliverData, st, ev[2], ev[3]);
+      }
       break;
     }
     case 3: {
@@ -501,8 +562,60 @@ Http2Session.prototype._onEvent = function (ev) {
       this._goawaySent = true;
       this.destroy(E.PROTOCOL(ev[2]), ev[1]);
       break;
+    case 10: this._onPush(ev[1], ev[2], ev[3], ev[4]); break;
+    case 11:
+      this._updateTimer();
+      this.emit("altsvc", ev[3], ev[2], ev[1]);
+      break;
+    case 12:
+      this._updateTimer();
+      if (this._encrypted) {
+        var set = initOriginSet(this);
+        for (var o = 0; o < ev[1].length; o++) set.add(ev[1][o]);
+        this.emit("origin", ev[1]);
+      }
+      break;
+    case 13: this._onFrameError(ev[1], ev[2], ev[3]); break;
   }
 };
+// A frame could not be sent: `frameError` on its stream (or the session),
+// then the stream and the session close.
+Http2Session.prototype._onFrameError = function (id, type, code) {
+  var self = this;
+  var s = this._streams.get(id);
+  var emitter = s || this;
+  tick(function () {
+    if (self._destroyed) return;
+    emitter.emit("frameError", type, code, id);
+    later(function () {
+      if (s && !s.destroyed) s.close(code);
+      self.close();
+    });
+  });
+};
+// The server promised stream `id` on our stream `parent`.
+Http2Session.prototype._onPush = function (parent, id, flat, sensitive) {
+  this._updateTimer();
+  var obj = toHeaderObject(flat, sensitive);
+  if (this._closed) { H.rst(this._h, id, REFUSED_STREAM); return; }
+  var s = new ClientHttp2Stream(this, id, {});
+  // (Nothing is ever sent on it.)
+  s._st.endSent = true;
+  s.end();
+  tick(emitStream, this, s, obj, 4, flat);
+};
+function initOriginSet(session) {
+  if (session._originSet === undefined) {
+    var set = session._originSet = new Set();
+    var socket = session._socket;
+    if (socket && socket.servername != null) {
+      var o = "https://" + socket.servername;
+      if (socket.remotePort != null) o += ":" + socket.remotePort;
+      set.add(new URL(o).origin);
+    }
+  }
+  return session._originSet;
+}
 function deliverData(s, buf, end) { if (!s.destroyed) s._onData(buf, end); }
 function deliverClose(s, code) { s._onClose(code); }
 function nowMs() { return g.performance && g.performance.now ? g.performance.now() : Date.now(); }
@@ -525,7 +638,9 @@ Http2Session.prototype._onHeaders = function (id, flat, end, kind, sensitive) {
   var event;
   if (kind === 1) event = "response";
   else if (kind === 2) event = "headers";
+  else if (kind === 4) event = "push";
   else event = "trailers";
+  if (obj[":status"] === 421 && this._originSet !== undefined) this._originSet.delete(s._origin);
   tick(emitOn, s, event, obj, flags, flat);
   if (end) tick(deliverData, s, Buf.alloc(0), true);
 };
@@ -535,11 +650,19 @@ function emitOn(target, event, a, b, c) { target.emit(event, a, b, c); }
 getters(Http2Session.prototype, {
   encrypted: function () { return this._encrypted; },
   alpnProtocol: function () { return this._alpnProtocol; },
-  originSet: function () { if (this._encrypted) return []; },
+  originSet: function () {
+    if (!this._encrypted || this._destroyed) return undefined;
+    return Array.from(initOriginSet(this));
+  },
   connecting: function () { return !this._ready && !this._destroyed; },
   closed: function () { return this._closed; },
   destroyed: function () { return this._destroyed; },
-  socket: function () { return this._socket; },
+  // (A guard over the socket: reading or writing it would corrupt the
+  // session.)
+  socket: function () {
+    if (this._proxySocket === null) this._proxySocket = new Proxy(this, sessionSocketHandler);
+    return this._proxySocket;
+  },
   type: function () { return this._type; },
   pendingSettingsAck: function () { return this._pendingAck > 0; },
   state: function () {
@@ -568,6 +691,32 @@ getters(Http2Session.prototype, {
     return (this._remoteSettings = H.remoteSettings(this._h));
   }
 });
+var FORBIDDEN_SOCKET_OPS = new Set(["destroy", "emit", "end", "pause", "read", "resume", "write",
+  "setEncoding", "setKeepAlive", "setNoDelay"]);
+var SESSION_OWN_OPS = new Set(["setTimeout", "ref", "unref"]);
+function boundSocket(session) {
+  var socket = session._socket;
+  if (socket === undefined) throw E.SOCKET_UNBOUND();
+  return socket;
+}
+var sessionSocketHandler = {
+  get: function (session, prop) {
+    if (SESSION_OWN_OPS.has(prop)) return session[prop].bind(session);
+    if (FORBIDDEN_SOCKET_OPS.has(prop)) throw E.NO_SOCKET_MANIPULATION();
+    var socket = boundSocket(session);
+    var v = socket[prop];
+    return typeof v === "function" ? v.bind(socket) : v;
+  },
+  getPrototypeOf: function (session) {
+    return Object.getPrototypeOf(boundSocket(session));
+  },
+  set: function (session, prop, value) {
+    if (SESSION_OWN_OPS.has(prop)) { session[prop] = value; return true; }
+    if (FORBIDDEN_SOCKET_OPS.has(prop)) throw E.NO_SOCKET_MANIPULATION();
+    boundSocket(session)[prop] = value;
+    return true;
+  }
+};
 Http2Session.prototype._updateTimer = function () {
   if (this._timer && typeof this._timer.refresh === "function") this._timer.refresh();
 };
@@ -691,15 +840,17 @@ Http2Session.prototype.destroy = function destroy(error, code) {
   pings.forEach(function (p) { tick(p.cb, E.PING_CANCEL()); });
   var socket = this._socket;
   if (this._h && socket && !socket.destroyed) {
-    if (!this._goawaySent) {
-      this._goawaySent = true;
-      H.goaway(this._h, this._destroyCode, -1, Buf.alloc(0));
-    }
-    // (Whatever is queued — the GOAWAY included — goes out first.)
+    // A closing GOAWAY, even after one from close() (the streams destroyed
+    // above sent no RST_STREAM: like nghttp2's terminating GOAWAY, it is
+    // the last frame).
+    this._goawaySent = true;
+    H.goaway(this._h, this._destroyCode, -1, Buf.alloc(0));
     var r = H.take(this._h);
     if (r && r[0] && !socket.writableEnded) socket.write(r[0]);
   }
   this._h = null;
+  this._socket = undefined;
+  this._proxySocket = undefined;
   if (socket) {
     socket.removeListener("data", this._onSocketData);
     socket._h2session = undefined;
@@ -729,8 +880,63 @@ function ServerHttp2Session(options, socket, server) {
 }
 inherit(ServerHttp2Session, Http2Session);
 getters(ServerHttp2Session.prototype, { server: function () { return this._server; } });
-ServerHttp2Session.prototype.altsvc = function altsvc() {};
-ServerHttp2Session.prototype.origin = function origin() {};
+var MAX_ALTSVC = 16382;
+function urlOrigin(s) {
+  var u;
+  try { u = new URL(s); } catch (e) {
+    var err = nodeError(TypeError, "ERR_INVALID_URL", "Invalid URL");
+    err.input = s;
+    throw err;
+  }
+  return u.origin;
+}
+// RFC 7838's quoted-string characters.
+var ALTSVC_VALUE = /^[\x09\x20-\x5b\x5d-\x7e\x80-\xff]*$/;
+// Sends an ALTSVC frame: for an origin (a URL string, a URL, an object
+// with an `origin`), or for a stream id.
+ServerHttp2Session.prototype.altsvc = function altsvc(alt, originOrStream) {
+  if (this._destroyed) throw E.INVALID_SESSION();
+  var id = 0, origin;
+  if (typeof originOrStream === "string") {
+    origin = urlOrigin(originOrStream);
+    if (origin === "null") throw E.ALTSVC_INVALID_ORIGIN();
+  } else if (typeof originOrStream === "number") {
+    if (originOrStream >>> 0 !== originOrStream || originOrStream === 0) {
+      throw nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "originOrStream" is out of range. It must be > 0 && < 4294967296. Received ' + String(originOrStream));
+    }
+    id = originOrStream;
+  } else if (originOrStream !== undefined) {
+    if (originOrStream !== null && typeof originOrStream === "object") origin = originOrStream.origin;
+    if (typeof origin !== "string") {
+      throw argType("originOrStream", "one of type string or number or an instance of URL or Object", originOrStream);
+    }
+    if (origin === "null" || origin.length === 0) throw E.ALTSVC_INVALID_ORIGIN();
+  }
+  if (typeof alt !== "string") throw argType("alt", "of type string", alt);
+  if (!ALTSVC_VALUE.test(alt)) throw nodeError(TypeError, "ERR_INVALID_CHAR", "Invalid character in alt");
+  if (alt.length + (origin !== undefined ? origin.length : 0) > MAX_ALTSVC) throw E.ALTSVC_LENGTH();
+  H.altsvc(this._h, id, origin || "", alt);
+  this._pump();
+};
+// Sends an ORIGIN frame listing the origins (URL strings, URLs, objects
+// with an `origin`).
+ServerHttp2Session.prototype.origin = function origin() {
+  if (this._destroyed) throw E.INVALID_SESSION();
+  if (arguments.length === 0) return;
+  var list = [], len = 0;
+  for (var i = 0; i < arguments.length; i++) {
+    var o = arguments[i];
+    if (typeof o === "string") o = urlOrigin(o);
+    else if (o !== null && o !== undefined && typeof o === "object") o = o.origin;
+    if (typeof o !== "string") throw argType("origin", "of type string", o);
+    if (o === "null") throw E.INVALID_ORIGIN();
+    list.push(o);
+    len += o.length;
+  }
+  if (len > MAX_ALTSVC) throw E.ORIGIN_LENGTH();
+  H.origin(this._h, list);
+  this._pump();
+};
 
 // ------------------------------------------------------------ ClientHttp2Session
 function ClientHttp2Session(options, socket) {
@@ -778,6 +984,7 @@ ClientHttp2Session.prototype.request = function request(headers, options) {
   var list = mapToHeaders(hs);
   var s = new ClientHttp2Stream(this, undefined, {});
   s._sentHeaders = hs;
+  s._origin = hs[":scheme"] + "://" + getAuthority(hs);
   if (options.endStream) s.end();
   if (options.waitForTrailers) s._st.hasTrailers = true;
   var signal = options.signal;
@@ -856,8 +1063,40 @@ function Http2Stream(session, options) {
   this._timeoutMs = 0;
   this._request = undefined;
   this._response = undefined;
+  this._proxySocket = null;
+  // Whether data is given back to the sender as it arrives; what arrived
+  // while not (given back once reading starts).
+  this._reading = false;
+  this._unconsumed = 0;
+  this._explicitRead = false;
+  this.on("pause", streamOnPause);
+  this.on("resume", streamOnResume);
 }
 inherit(Http2Stream, Duplex);
+function streamOnPause() { this._reading = false; }
+function streamOnResume() { this._startReading(); }
+Http2Stream.prototype._startReading = function () {
+  if (this.destroyed) return;
+  if (this._id === undefined) {
+    if (!this._readOnReady) {
+      this._readOnReady = true;
+      this.once("ready", function () { this._readOnReady = false; this._startReading(); });
+    }
+    return;
+  }
+  this._reading = true;
+  var n = this._unconsumed;
+  var session = this._session;
+  if (n > 0 && session && session._h) {
+    this._unconsumed = 0;
+    H.consume(session._h, this._id, n);
+    session._pump();
+  }
+};
+Http2Stream.prototype.read = function read(n) {
+  this._explicitRead = true;
+  return Duplex.prototype.read.call(this, n);
+};
 
 Http2Stream.prototype._init = function (id) {
   var session = this._session;
@@ -880,7 +1119,7 @@ Http2Stream.prototype._onTimeout = function () {
 };
 Http2Stream.prototype._onData = function (buf, end) {
   this._updateTimer();
-  if (buf.length) this.push(buf);
+  if (buf.length && !this.push(buf)) this._reading = false;
   if (end) this.push(null);
 };
 Http2Stream.prototype._onDrain = function () {
@@ -936,7 +1175,9 @@ function closeStream(s, code, rst, force) {
 function finishCloseStream(s, code) {
   var send = function () {
     var session = s._session || s._lastSession;
-    if (session && session._h && s._id !== undefined) {
+    // (Not while the session is being destroyed: its GOAWAY is the last
+    // frame.)
+    if (session && session._h && !session._destroyed && s._id !== undefined) {
       H.rst(session._h, s._id, code);
       session._pump();
     }
@@ -971,7 +1212,7 @@ Http2Stream.prototype._final = function (cb) {
     return;
   }
   var session = this._session;
-  if (this.destroyed || !session || !session._h) { cb(); return; }
+  if (this.destroyed || !session || !session._h || session._destroyed) { cb(); return; }
   if (!this._st.headersSent) {
     // (A server stream ends with its response: `respond()` finishes it.)
     this._st.finalCb = cb;
@@ -995,7 +1236,15 @@ Http2Stream.prototype._final = function (cb) {
 };
 Http2Stream.prototype._read = function () {
   if (this.destroyed) { this.push(null); return; }
+  var rs = this._readableState;
+  if (rs.flowing === null && !rs.readableListening && !this._explicitRead) {
+    // (The stream asking itself for data, not a reader: the sender waits
+    // until there is one.)
+    rs.reading = false;
+    return;
+  }
   this._st.didRead = true;
+  this._startReading();
 };
 Http2Stream.prototype._proceed = function () {};
 Http2Stream.prototype.priority = function priority(options) {
@@ -1096,11 +1345,50 @@ function ServerHttp2Stream(session, id, options, headers) {
 }
 inherit(ServerHttp2Stream, Http2Stream);
 getters(ServerHttp2Stream.prototype, {
-  // (Server push is not implemented.)
-  pushAllowed: function () { return false; }
+  pushAllowed: function () {
+    var session = this._session;
+    return !this.destroyed && !this._st.closed && !!session && !session._closed && !session._destroyed &&
+      session.remoteSettings.enablePush === true;
+  }
 });
-ServerHttp2Stream.prototype.pushStream = function pushStream() {
-  throw E.PUSH_DISABLED();
+// Promises a pushed stream (PUSH_PROMISE with these request headers) and
+// hands it to `callback(err, pushStream, headers, flags)` to respond on.
+ServerHttp2Stream.prototype.pushStream = function pushStream(headers, options, callback) {
+  if (!this.pushAllowed) throw E.PUSH_DISABLED();
+  if (this._id % 2 === 0) throw E.NESTED_PUSH();
+  var session = this._session;
+  this._updateTimer();
+  if (typeof options === "function") { callback = options; options = undefined; }
+  if (typeof callback !== "function") throw argType("callback", "of type function", callback);
+  assertObject(options, "options");
+  options = Object.assign({}, options);
+  options.endStream = !!options.endStream;
+  assertObject(headers, "headers");
+  var hs = Object.assign(Object.create(null), headers);
+  if (hs[":method"] === undefined) hs[":method"] = "GET";
+  if (getAuthority(hs) === undefined) hs[":authority"] = this._authority;
+  if (hs[":scheme"] === undefined) hs[":scheme"] = this._protocol;
+  if (hs[":path"] === undefined) hs[":path"] = "/";
+  var headRequest = false;
+  if (hs[":method"] === "HEAD") headRequest = options.endStream = true;
+  var list = mapToHeaders(hs);
+  var ret = H.pushPromise(session._h, this._id, list[0], list[1]);
+  session._pump();
+  if (typeof ret === "string") {
+    var err;
+    if (ret === "ids") err = E.OUT_OF_STREAMS();
+    else if (ret === "disabled") err = E.PUSH_DISABLED();
+    else if (ret === "goaway") err = E.GOAWAY_SESSION();
+    else err = E.INVALID_STREAM();
+    tick(callback, err);
+    return;
+  }
+  var s = new ServerHttp2Stream(session, ret, options, hs);
+  s._sentHeaders = hs;
+  s.push(null);
+  if (options.endStream) s.end();
+  if (headRequest) s._st.headRequest = true;
+  tick(callback, null, s, hs, 0);
 };
 function processHeaders(old, options) {
   assertObject(old, "headers");
@@ -1223,6 +1511,56 @@ function ClientHttp2Stream(session, id, options) {
 inherit(ClientHttp2Stream, Http2Stream);
 
 // ------------------------------------------------------------ compatibility API
+// The compatibility API's `socket`: the stream's session socket, guarded
+// (no reads or writes), with a few operations mapped onto the stream.
+var STREAM_SOCKET_OPS = new Set(["on", "once", "end", "emit", "destroy"]);
+var STREAM_FORBIDDEN_OPS = new Set(["write", "read", "pause", "resume"]);
+function socketRef(stream) {
+  var session = stream.session;
+  return session !== undefined ? session._socket : stream;
+}
+var compatSocketHandler = {
+  has: function (stream, prop) { return (prop in stream) || (prop in Object(socketRef(stream))); },
+  get: function (stream, prop) {
+    if (STREAM_SOCKET_OPS.has(prop)) return stream[prop].bind(stream);
+    if (prop === "writable" || prop === "destroyed") return stream[prop];
+    if (prop === "readable") {
+      if (stream.destroyed) return false;
+      var req = stream._request;
+      return req ? req.readable : stream.readable;
+    }
+    if (prop === "setTimeout") {
+      var session = stream.session;
+      return session !== undefined ? session.setTimeout.bind(session) : stream.setTimeout.bind(stream);
+    }
+    if (STREAM_FORBIDDEN_OPS.has(prop)) throw E.NO_SOCKET_MANIPULATION();
+    var ref = socketRef(stream);
+    var v = ref[prop];
+    return typeof v === "function" ? v.bind(ref) : v;
+  },
+  getPrototypeOf: function (stream) { return Object.getPrototypeOf(socketRef(stream)); },
+  set: function (stream, prop, value) {
+    if (STREAM_SOCKET_OPS.has(prop) || prop === "writable" || prop === "readable" || prop === "destroyed") {
+      stream[prop] = value;
+      return true;
+    }
+    if (prop === "setTimeout") {
+      var session = stream.session;
+      if (session !== undefined) session.setTimeout = value;
+      else stream.setTimeout = value;
+      return true;
+    }
+    if (STREAM_FORBIDDEN_OPS.has(prop)) throw E.NO_SOCKET_MANIPULATION();
+    socketRef(stream)[prop] = value;
+    return true;
+  }
+};
+function compatSocket(stream) {
+  if (!stream) return null;
+  if (!stream._proxySocket) stream._proxySocket = new Proxy(stream, compatSocketHandler);
+  return stream._proxySocket;
+}
+
 function Http2ServerRequest(stream, headers, options, rawHeaders) {
   Readable.call(this, Object.assign({ autoDestroy: false }, options));
   this._state = { closed: false, didRead: false };
@@ -1285,7 +1623,7 @@ getters(Http2ServerRequest.prototype, {
   httpVersionMajor: function () { return 2; },
   httpVersionMinor: function () { return 0; },
   httpVersion: function () { return "2.0"; },
-  socket: function () { var s = this._stream; return s && s.session ? s.session.socket : null; },
+  socket: function () { return compatSocket(this._stream); },
   connection: function () { return this.socket; },
   authority: function () { return getAuthority(this._headers); },
   scheme: function () { return this._headers[":scheme"]; }
@@ -1334,7 +1672,7 @@ getters(Http2ServerResponse.prototype, {
   _header: function () { return this.headersSent; },
   writableEnded: function () { return this._state.ending; },
   finished: function () { return this._state.ending; },
-  socket: function () { var s = this._stream; return s && s.session ? s.session.socket : null; },
+  socket: function () { return compatSocket(this._stream); },
   connection: function () { return this.socket; },
   stream: function () { return this._stream; },
   headersSent: function () { return this._stream.headersSent; },
@@ -1509,7 +1847,11 @@ Http2ServerResponse.prototype.createPushResponse = function createPushResponse(h
   if (typeof cb !== "function") throw argType("callback", "of type function", cb);
   var st = this._state;
   if (st.closed) { tick(cb, E.INVALID_STREAM()); return; }
-  tick(cb, E.PUSH_DISABLED());
+  var Res = this.constructor;
+  this._stream.pushStream(headers, {}, function (err, stream) {
+    if (err) { cb(err); return; }
+    cb(null, new Res(stream));
+  });
 };
 Http2ServerResponse.prototype.writeContinue = function writeContinue() {
   var s = this._stream;
@@ -1562,7 +1904,9 @@ function initializeOptions(options) {
   options = Object.assign({}, options);
   assertObject(options.settings, "options.settings");
   options.settings = Object.assign({}, options.settings);
-  if (options.unknownProtocolTimeout === undefined) options.unknownProtocolTimeout = 10000;
+  validateRemoteCustom(options);
+  if (options.unknownProtocolTimeout !== undefined) validateUint32(options.unknownProtocolTimeout, "unknownProtocolTimeout");
+  else options.unknownProtocolTimeout = 10000;
   options.Http2ServerRequest = options.Http2ServerRequest || Http2ServerRequest;
   options.Http2ServerResponse = options.Http2ServerResponse || Http2ServerResponse;
   return options;
@@ -1690,6 +2034,7 @@ function connect(authority, options, listener) {
   if (typeof options === "function") { listener = options; options = undefined; }
   assertObject(options, "options");
   options = Object.assign({}, options);
+  validateRemoteCustom(options);
   if (typeof authority === "string") authority = new URL(authority);
   if (authority === null || typeof authority !== "object") throw argType("authority", "of type string or an instance of Object or URL", authority);
   var protocol = authority.protocol || options.protocol || "https:";
