@@ -2333,9 +2333,31 @@ over `purecrypto`.
   `hash('sha1', 64 B)` 1.61 → 0.64 [0.22],
   `hash('sha256', 200 B)` 1.83 → 0.75 [0.28],
   `randomUUID()` 3.02 → 0.39 [0.12], `randomBytes(16)` 1.86 → 0.65 [0.88].
-  What is left is mostly general VM cost (a host call, a 9-deep property
-  add) and purecrypto's portable SHA-256 compression (~15k instructions
-  per block).
+  **Native methods** (2026-12-08): `Hash` / `Hmac` `update` and `digest`
+  are the host functions themselves (named and sized as Node's, reading
+  `this`), so a call runs no JS wrapper frame; the native constructor half
+  sets the own `_options` directly instead of a property add through the
+  9-deep prototype chain; digest names resolve from the string's bytes
+  without a copy; `hash()` takes `'buffer'` and a string algorithm without
+  the general checks; a foreign `this` throws Node's TypeError. Profiled
+  with callgrind (no `perf` on the machine; valgrind hides SHA-NI, so its
+  SHA-256 rounds are the portable ones and are left out of these counts),
+  instructions per call over a 32 B string: `createHash().update()
+  .digest()` 30.3k → 22.7k, `update()` alone 5.4k → 2.1k, `hash()` 24.2k →
+  17.4k. µs per call (before → after; Node 22.13 in brackets):
+  `createHash('sha256').update(32 B).digest()` 1.56 → 1.10 [0.71] (string
+  or Buffer input alike), `…digest('hex')` 1.25 → 0.87 [0.41],
+  `hash('sha256', 32 B, 'buffer')` 1.14 → 0.70 [0.47]; 1 MB: 380 [379]
+  from a Buffer, 565 [581] from a string — at parity, purecrypto's SHA-NI
+  path is as fast as OpenSSL's. (The ROADMAP's earlier "~15k instructions
+  per block" was valgrind's view; natively the compression is hardware.)
+  What is left is engine cost outside `node:crypto`: of the remaining
+  ~20k instructions, the result `Buffer` alone is ~5.8k (a bare `new
+  Uint8Array(32)` costs the same: `ArrayBuffer` + view creation, the
+  native-state map insert), the `Hash` construction ~8.6k (two JS frames —
+  `createHash` and the constructor — a host call, a native-state insert,
+  and the `_options` shape add), and each native method call ~2k (the
+  host-call path: argument buffer, dispatch, `this` checks).
 - **Tests:** `tests/host_fetch.rs` (local `127.0.0.1:0` server: methods,
   bodies, redirects, streaming while timers run, abort before/mid-head/
   mid-body/timeout, schemes, download backpressure measured at the server,
@@ -2347,8 +2369,26 @@ over `purecrypto`.
   RFC 7748 vectors and Node-generated fixtures for RSA, EC, AES and the
   25519 key formats, embedded — no node at runtime; a test proves timers and
   microtasks run while RSA keygen and PBKDF2 are in flight).
+- **HTTP/1.1 only — matches Node** (2026-12-08). Node 22's fetch (undici,
+  `allowH2` off, and Node exposes no option to turn it on) offers ALPN
+  `http/1.1` alone and never negotiates h2 — checked against Node 22.13
+  with a TLS server's `ALPNCallback` (offered `["http/1.1"]`, served
+  HTTP/1.1 by a server that prefers h2; an h2-only server fails the fetch,
+  `ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL`). Only undici's own
+  `dispatcher` extension — an `Agent({ allowH2: true })` taken from the
+  npm `undici` package or from Node's internal global-dispatcher symbol —
+  reaches h2, and Kataan's fetch has no dispatchers, so HTTP/2 fetch is
+  deliberately not implemented. Kataan used to take rsurl's default
+  (offer `h2`, switch to HTTP/2 when picked); now buffered requests use
+  rsurl's HTTP/1.1 mode and streamed uploads, over fetch's own client,
+  offer `http/1.1` as undici does (`host_fetch`'s
+  `https_fetch_never_offers_h2` reads each ClientHello). Upstream gap:
+  rsurl's HTTP/1.1 mode sends no ALPN extension at all (it has no setting
+  for the offered list), where undici sends `http/1.1` — invisible to a
+  server unless it insists on ALPN (an h2-only server then fails after the
+  handshake instead of in it, a `fetch failed` either way).
 - **Left:** streamed uploads always use a direct HTTP/1.1 connection (no
-  proxy, no HTTP/2; Node 22 has no full duplex over HTTP/2 either); rsurl
+  proxy); rsurl
   itself buffers a
   compressed body that is chunked, `deflate`-coded or multi-layer, so for
   those the socket is drained before backpressure applies; no cookies, cache
@@ -2497,6 +2537,22 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   returns, as in Node, while pushes from `_read` and before the first read
   stay buffered; `end(cb)` callbacks run just before `finish` (fixture
   `testdata/node/core/stream_timing.js`, 14 scenarios recorded from Node).
+  **`_writev` batching** (2026-12-08): writes made while one is in flight
+  or while corked wait as `{ chunk, encoding, callback }` entries and go
+  out together through `_writev` (the array carrying `allBuffers`) when
+  the stream has one, else one by one through `_write`; `cork()` nests,
+  `uncork()` / `end()` flush; the next batch starts before the completed
+  write's callback runs, `drain` precedes the callbacks, callbacks of
+  synchronous writes run on the next tick (consecutive ones sharing a
+  callback function in one batch), `write()` measures the buffer after
+  `_write` ran; a write error or `destroy()` fails the buffered writes and
+  the `end()` callbacks with the error (or `ERR_STREAM_DESTROYED`) once
+  nothing is in flight; `_final` runs inside `end()`; `end()` after
+  `finish` gives `ERR_STREAM_ALREADY_FINISHED`; `writableBuffer`;
+  `Writable.prototype._writev === null`; encodings checked as Node does
+  (`ERR_UNKNOWN_ENCODING`; objectMode passes them through). Fixture
+  `testdata/node/core/stream_writev.js` (36 scenarios of event and
+  callback order, recorded from Node 22.13).
 - **`assert`** / **`assert/strict`**: `ok`, `equal`/`notEqual`,
   `strictEqual`/`notStrictEqual`, `deepEqual`/`deepStrictEqual` (+ `not`
   forms; Map/Set/Date/RegExp/Error/typed arrays/boxed primitives/cycles),
@@ -2842,7 +2898,11 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     ALTSVC and ORIGIN frames, the peer's `maxConcurrentStreams` queuing
     requests and pushed responses (promises go out, the HEADERS wait), DATA
     framed on a scheduled write so END_STREAM rides the last DATA frame
-    where nghttp2 puts it, the §8 header checks on what it receives) —
+    where nghttp2 puts it, writes queued behind one in flight or corked
+    handed over through the stream's `_writev` and framed together as
+    Node's are (a stream is corked until it has an id, as Node's, so a
+    request's early writes go out in one DATA frame), the §8 header checks
+    on what it receives) —
     under Node's API
     in `js/http2.js` over node:net / node:tls sockets: `createServer` (h2c,
     prior knowledge), `createSecureServer` (ALPN `h2`; `allowHTTP1` hands
@@ -2885,10 +2945,11 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     counts the session and its streams at costs calibrated on Node 22 (a
     1 MB and a 2 MB session refuse the same stream Node's do), queued
     output and the HPACK tables, not nghttp2's actual allocations, so other
-    limits or loads drift from Node's by a few percent; writes buffered
-    behind an unfinished one are framed one per write where Node's
-    `_writev` hands them over (and frames them) together, as the shared
-    `Writable` has no `_writev` batching; the input is parsed whole before
+    limits or loads drift from Node's by a few percent; END_STREAM after a
+    write issued from a write's completion (in a later send round) still
+    rides that write's DATA frame where nghttp2 sometimes sends it on an
+    empty frame of its own (its send rounds are not modelled exactly; the
+    payload sizes match); the input is parsed whole before
     its events reach the script, so a `stream.state` read from a handler
     may already reflect frames later in the same read, where Node's
     callbacks run mid-parse; a session failed by nghttp2 itself (a
@@ -2911,8 +2972,8 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     readline over streams and a stdin
     pipe, dns lookups and queries, Unix-domain sockets, ESM imports);
     `tests/host_http2.rs` over its `http2*.js` fixtures (h2c and TLS;
-    flow control, padding and END_STREAM placement observed by a raw-socket
-    peer, push and push past the client's limit both ways, priorities,
+    flow control, padding, write batching and END_STREAM placement
+    observed by a raw-socket peer, push and push past the client's limit both ways, priorities,
     ALTSVC / ORIGIN, the socket proxies, limits, shutdown ordering).
   - **Gaps**: no Windows named pipes (`ERR_NOT_SUPPORTED`); std offers no `SO_KEEPALIVE` / backlog / `IPV6_V6ONLY` / `SO_REUSEPORT`
     control, so `setKeepAlive` is accepted but not applied, `backlog` is
