@@ -430,3 +430,22 @@ async function f(){ function g(){ a await } }	Unexpected reserved word	f:1:36+5
 "use strict"; "\8"	\8 and \9 are not allowed in strict mode.	f:1:15+1
 `\08`	Octal escape sequences are not allowed in template strings.	f:1:-1+0
 "\u{FFFFFFF}"	Undefined Unicode code-point	f:1:1+9
+x = { a, b } => 1	Malformed arrow function parameter list	f:1:4+7
+1 => 2	Malformed arrow function parameter list	f:1:-1+0
+a.b => 1	Malformed arrow function parameter list	f:1:-1+0
+[a] => 1	Malformed arrow function parameter list	f:1:0+2
+f() => 1	Malformed arrow function parameter list	f:1:0+2
+(a) + b => 1	Malformed arrow function parameter list	f:1:4+2
+a + b => 1	Malformed arrow function parameter list	f:1:2+2
+x = [a, b] => 1	Malformed arrow function parameter list	f:1:4+5
+{} => 1	Unexpected token '=>'	f:1:3+2
+({}) => 1	(ok)
+a => b => 1	(ok)
+f(a, {b} => 1)	Malformed arrow function parameter list	f:1:5+2
+x = a\n=> 1	Unexpected token '=>'	f:2:0+2
+async a\n=> 1	Unexpected token '=>'	f:2:0+2
+(a)\n=> 1	Unexpected token '=>'	f:2:0+2
+x ? y : z => 1	(ok)
+"s" => 1	Malformed arrow function parameter list	f:1:-1+0
+this => 1	Malformed arrow function parameter list	f:1:-1+0
+...a => 1	Unexpected token '...'	f:1:0+3

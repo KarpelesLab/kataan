@@ -430,3 +430,22 @@ async function f(){ function g(){ a await } }
 "use strict"; "\8"
 `\08`
 "\u{FFFFFFF}"
+x = { a, b } => 1
+1 => 2
+a.b => 1
+[a] => 1
+f() => 1
+(a) + b => 1
+a + b => 1
+x = [a, b] => 1
+{} => 1
+({}) => 1
+a => b => 1
+f(a, {b} => 1)
+x = a\n=> 1
+async a\n=> 1
+(a)\n=> 1
+x ? y : z => 1
+"s" => 1
+this => 1
+...a => 1

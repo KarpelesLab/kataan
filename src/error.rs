@@ -781,6 +781,15 @@ fn v8_respanned(
                 op,
             )
         }
+        "malformed arrow function parameter list" => {
+            // (V8's span ends two characters before the `=>`; one ending
+            // before it starts draws no carets.)
+            own(
+                "Malformed arrow function parameter list",
+                start,
+                end.saturating_sub(2),
+            )
+        }
         REST_INITIALIZER => {
             // (From the `...`.)
             let a = src[..start].windows(3).rposition(|w| w == b"...")?;
@@ -1022,6 +1031,8 @@ pub fn syntax_context(file: &str, source: &[u8], start: usize, end: usize) -> St
 /// indent alone. (Else an empty span inside the line shows one caret, and
 /// one running past the line is cut there.)
 fn node_context(file: &str, source: &[u8], start: usize, end: usize, exact: bool) -> String {
+    // (Node draws nothing for a span ending before it starts.)
+    let backwards = exact && end < start;
     let start = start.min(source.len());
     let past = end;
     let end = end.clamp(start, source.len());
@@ -1052,7 +1063,7 @@ fn node_context(file: &str, source: &[u8], start: usize, end: usize, exact: bool
         carets
     };
     let mut out = alloc::format!("{file}:{line_no}\n{text}\n");
-    if !(exact && past > line_end) && (carets > 0 || exact) {
+    if !(exact && past > line_end) && !backwards && (carets > 0 || exact) {
         out.push_str(&pad);
         out.extend(core::iter::repeat_n('^', carets));
     }
@@ -1230,6 +1241,7 @@ fn v8_syntax_message(message: &str, slice: &str, before: &str) -> String {
             "Invalid left-hand side in for-loop"
         }
         REST_NOT_LAST => "Rest element must be last element",
+        "no line terminator is allowed before `=>`" => "Unexpected token '=>'",
         "invalid target for compound assignment" => "Invalid left-hand side in assignment",
         "a shorthand property with an initializer (`{ a = … }`) is only valid as a destructuring assignment target" => {
             "Invalid shorthand property initializer"

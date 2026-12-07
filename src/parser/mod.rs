@@ -586,9 +586,47 @@ impl<'src> Parser<'src> {
         }
         let left = self.parse_conditional()?;
         if assign_op(self.peek()).is_none() {
+            if self.at(TokenKind::Arrow) && !self.peek_tok().newline_before {
+                return Err(self.malformed_arrow(&left));
+            }
             return Ok(left);
         }
         self.parse_assignment_rest(left)
+    }
+
+    /// The error for an `=>` after `left`, an expression that is no arrow
+    /// function's parameters (`{ a, b } => 1`), spanning from where V8 places
+    /// `left` (a binary operation at its operator; an expression it does not
+    /// place, at the `=>`) to the `=>`.
+    #[cold]
+    fn malformed_arrow(&self, left: &Expr) -> Error {
+        let arrow = self.cur_span();
+        let at = match left {
+            Expr::Object { span, .. }
+            | Expr::Array { span, .. }
+            | Expr::Call { span, .. }
+            | Expr::New { span, .. } => span.start,
+            Expr::Binary {
+                left: l, right: r, ..
+            }
+            | Expr::Logical {
+                left: l, right: r, ..
+            } => {
+                let (a, b) = (l.span().end as usize, r.span().start as usize);
+                self.source
+                    .get(a..b)
+                    .and_then(|gap| {
+                        gap.iter()
+                            .position(|c| !c.is_ascii_whitespace() && *c != b')')
+                    })
+                    .map_or(arrow.start, |i| (a + i) as u32)
+            }
+            _ => arrow.start,
+        };
+        self.err_at(
+            Span::new(at, arrow.start),
+            "malformed arrow function parameter list",
+        )
     }
 
     /// The `= …` / `op= …` continuation of [`Self::parse_assignment_inner`],
