@@ -1585,7 +1585,10 @@ fn net_destroy(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         if let Some(st) = g.0.take() {
             // The writer still has bytes to write: queued ones, or (once
             // `end()` queued the shutdown) the last ones before it.
-            let busy = !sh.writer_done.load(Ordering::Acquire)
+            // (Unix only: on Windows the deferred close hung the HTTP
+            // fixture in CI, so it keeps the immediate shutdown there.)
+            let busy = cfg!(unix)
+                && !sh.writer_done.load(Ordering::Acquire)
                 && (sh.out.load(Ordering::Acquire) > 0 || s.tx.is_none());
             if !busy {
                 let _ = st.shutdown(Shutdown::Both);
