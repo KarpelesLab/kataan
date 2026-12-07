@@ -523,6 +523,7 @@ globalThis.WebAssembly object proto=object globalThis.__proto__
   SuspendError w-c function globalThis.WebAssembly.SuspendError
   promising w-c function globalThis.WebAssembly.promising
   Suspending w-c function globalThis.WebAssembly.Suspending
+  Function w-c function globalThis.WebAssembly.Function
   validate wec function globalThis.WebAssembly.validate
   compile wec function globalThis.WebAssembly.compile
   instantiate wec function globalThis.WebAssembly.instantiate
@@ -1718,6 +1719,10 @@ globalThis.WebAssembly.Suspending function proto=function globalThis.Array.__pro
   length --c 1
   name --c "Suspending"
   prototype --- object globalThis.WebAssembly.Suspending.prototype
+globalThis.WebAssembly.Function function proto=function globalThis.Function
+  length --c 2
+  name --c "Function"
+  prototype --- object globalThis.WebAssembly.Function.prototype
 globalThis.WebAssembly.validate function proto=function globalThis.Array.__proto__
   length --c 1
   name --c "validate"
@@ -3170,6 +3175,10 @@ globalThis.WebAssembly.SuspendError.prototype object proto=object globalThis.Err
 globalThis.WebAssembly.Suspending.prototype object proto=object globalThis.__proto__
   constructor w-c function globalThis.WebAssembly.Suspending
   [Symbol.toStringTag] --c "WebAssembly.Suspending"
+globalThis.WebAssembly.Function.prototype object proto=function globalThis.Array.__proto__
+  constructor w-c function globalThis.WebAssembly.Function
+  type wec function globalThis.WebAssembly.Function.prototype.type
+  [Symbol.toStringTag] --c "WebAssembly.Function"
 globalThis.BigInt64Array.__proto__.prototype.at function proto=function globalThis.Array.__proto__
   length --c 1
   name --c "at"
@@ -4085,3 +4094,6 @@ globalThis.WebAssembly.Exception.prototype.getArg function proto=function global
 globalThis.WebAssembly.Exception.prototype.is function proto=function globalThis.Array.__proto__
   length --c 1
   name --c "is"
+globalThis.WebAssembly.Function.prototype.type function proto=function globalThis.Array.__proto__
+  length --c 0
+  name --c "type"
