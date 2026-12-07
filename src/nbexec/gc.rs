@@ -46,7 +46,10 @@
 //!   slice, whatever the closure built and keeps in Rust locals — are not
 //!   rooted, and need not be: **no collection runs while a host closure's
 //!   frame is on the stack.** The only collecting contexts are the outermost
-//!   hosted run (`Interp::run`, unreachable from a `Ctx`), the collecting
+//!   hosted run (`Interp::run` with no VM activation and no host function
+//!   call live: a script the host runs from inside one — a lazily installed
+//!   global's prelude, a bundled module — neither collects nor drains the
+//!   jobs, see `nbvm::run_program_hosted`), the collecting
 //!   event loop between jobs, and a nested VM entry a root scope armed
 //!   (`crate::realm::host_roots`). A host closure runs under a call number
 //!   of its own (`Interp::call_host_fn`), so it never counts as a built-in
