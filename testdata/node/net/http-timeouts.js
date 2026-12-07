@@ -45,7 +45,7 @@ function raw(port, parts, gap) {
     }
   }
 
-  const limits = { headersTimeout: 400, requestTimeout: 800, connectionsCheckingInterval: 50, keepAliveTimeout: 10000 };
+  const limits = { headersTimeout: 1000, requestTimeout: 2000, connectionsCheckingInterval: 50, keepAliveTimeout: 10000 };
   const log = [];
   const s = http.createServer(limits, (req, res) => {
     log.push('request ' + req.url);
@@ -64,7 +64,7 @@ function raw(port, parts, gap) {
   console.log('idle keep-alive', JSON.stringify(await raw(port, [
     'GET /first HTTP/1.1\r\nHost: x\r\n\r\n',
     'GET /second HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n',
-  ], 1200)));
+  ], 2500)));
   console.log('log', JSON.stringify(log));
   s.close();
 

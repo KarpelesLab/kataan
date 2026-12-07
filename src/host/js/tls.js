@@ -139,7 +139,7 @@ function clientOptions(opts, host) {
 function TLSSocket(socket, options) {
   if (!(this instanceof TLSSocket)) return new TLSSocket(socket, options);
   options = options || {};
-  net.Socket.call(this, { allowHalfOpen: options.allowHalfOpen || (socket ? socket.allowHalfOpen : false) });
+  net.Socket.call(this, Object.assign({}, options, { allowHalfOpen: options.allowHalfOpen || (socket ? socket.allowHalfOpen : false) }));
   this.encrypted = true;
   this.authorized = false;
   this.authorizationError = null;
@@ -362,6 +362,10 @@ TLSSocket.prototype._destroy = function (err, cb) {
   if (!this._parent.destroyed) this._parent.destroy();
   cb(err);
 };
+Object.defineProperty(TLSSocket.prototype, "pending", {
+  configurable: true,
+  get: function () { return this._wrap ? !this._wrap.started || this.connecting : this._id === null || this.connecting; }
+});
 ["setNoDelay", "setKeepAlive", "ref", "unref"].forEach(function (name) {
   var base = net.Socket.prototype[name];
   TLSSocket.prototype[name] = function () {
