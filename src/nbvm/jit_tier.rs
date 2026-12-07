@@ -2653,7 +2653,12 @@ std::thread_local! {
 
 /// Registers `j`, a compiled body of function `id`, for [`resolve_op_site`]
 /// (a stack trace maps its handed-back ops to their function and pc). The
-/// entries of bodies freed since are dropped as the registry grows.
+/// entries of bodies freed since are dropped as the registry grows, and at
+/// once those whose range the new body's bytecode now occupies: a freed
+/// body's entry starting inside a live body's range would otherwise be the
+/// nearest one below that body's later ops, which then resolved to
+/// nothing (frames without a position, depending on where the allocator
+/// placed the bytecode).
 pub(super) fn register_body(id: usize, j: &Rc<crate::jit::JitProto>) {
     let Some((lo, hi)) = j.bytecode_span() else {
         return;
@@ -2668,6 +2673,15 @@ pub(super) fn register_body(id: usize, j: &Rc<crate::jit::JitProto>) {
         }
         if b.len() >= 64 && b.len().is_power_of_two() {
             b.retain(|_, e| e.2.strong_count() > 0);
+        }
+        // (Live bodies' bytecode never overlaps: those are freed bodies'.)
+        let stale: alloc::vec::Vec<usize> = b
+            .range(..hi)
+            .filter(|(_, e)| e.0 > lo)
+            .map(|(&k, _)| k)
+            .collect();
+        for k in stale {
+            b.remove(&k);
         }
         b.insert(lo, (hi, id, Rc::downgrade(j)));
     });
@@ -2789,10 +2803,13 @@ fn live_bodies() -> alloc::vec::Vec<Rc<crate::jit::JitProto>> {
 fn registered_body(a: usize) -> Option<(usize, usize, u32, Rc<crate::jit::JitProto>)> {
     BODIES.with(|b| {
         let b = b.borrow();
-        let (&lo, (hi, id, w)) = b.range(..=a).next_back()?;
-        let j = w.upgrade()?;
-        ((lo..*hi).contains(&a) && j.bytecode_span() == Some((lo, *hi)))
-            .then_some((lo, *hi, *id, j))
+        // (The nearest live entry holding `a`: past a freed body's, should
+        // one still start inside the live body's range.)
+        b.range(..=a).rev().take(8).find_map(|(&lo, (hi, id, w))| {
+            let j = w.upgrade()?;
+            ((lo..*hi).contains(&a) && j.bytecode_span() == Some((lo, *hi)))
+                .then_some((lo, *hi, *id, j))
+        })
     })
 }
 
@@ -7840,6 +7857,52 @@ pub(crate) fn jit_helper_get_prop_site(
     }
     r
 }
+}
+
+#[cfg(test)]
+mod site_registry_tests {
+    use super::super::{FnProto, Op, compile_program, jit_generic_helpers};
+    use super::{BODIES, Rc, register_body, resolve_op_site};
+    use alloc::vec::Vec;
+
+    /// An op of a registered body resolves to its function and pc even when
+    /// a freed body's entry starts inside the live body's range (its
+    /// bytecode was allocated where the freed body's had been): the lookup
+    /// passes over it, and registering a body drops the entries it
+    /// overlaps. (Which addresses the allocator reuses differs by platform:
+    /// on Windows the module top level's later ops lost their positions.)
+    #[test]
+    fn a_freed_body_inside_a_live_ones_range_hides_none_of_its_ops() {
+        let program = crate::parser::Parser::parse_program(
+            "function f(o, k) { let s = 0; for (const x of o) s += x.a + k; return s; }",
+        )
+        .expect("parse");
+        let funcs: Vec<FnProto> = compile_program(&program).expect("compile");
+        let f = funcs.iter().position(|p| p.name == "f").expect("f");
+        let h = jit_generic_helpers();
+        let j = Rc::new(crate::jit::JitProto::compile_generic(&funcs[f], &h).expect("body"));
+        let (lo, hi) = j.bytecode_span().expect("span");
+        let size = core::mem::size_of::<Op>();
+        let n = (hi - lo) / size;
+        assert!(n >= 4, "{n} ops");
+        register_body(f, &j);
+        let stale = lo + size;
+        let freed = alloc::rc::Weak::new();
+        BODIES.with(|b| {
+            b.borrow_mut()
+                .insert(stale, (stale + size, 7, freed.clone()))
+        });
+        let at = |pc: usize| resolve_op_site(lo + pc * size).and_then(|c| c.last().copied());
+        assert_eq!(at(n - 1).map(|e| e.0), Some(f as u32));
+        assert_eq!(at(0).map(|e| e.0), Some(f as u32));
+        // Registering it again (as a recompilation's body would be, over
+        // the freed one's memory) drops the overlapped entry.
+        BODIES.with(|b| b.borrow_mut().remove(&lo));
+        register_body(f, &j);
+        assert!(BODIES.with(|b| !b.borrow().contains_key(&stale)));
+        assert_eq!(at(n - 1).map(|e| e.0), Some(f as u32));
+        BODIES.with(|b| b.borrow_mut().remove(&lo));
+    }
 }
 
 #[cfg(test)]
