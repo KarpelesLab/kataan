@@ -252,27 +252,29 @@ fn substitute_numbering_digits(nu: &str, s: String) -> String {
     }
 }
 
-/// The currency codes `Intl.supportedValuesOf("currency")` reports.
-///
-/// Shared with `Intl.DisplayNames`, which must name **exactly** this set: the
-/// conformance test asserts both directions, so a code DisplayNames can name but
-/// `supportedValuesOf` omits — or vice versa — is a failure. A supported code
-/// with no localized name displays as the code itself, which is CLDR's own
-/// behaviour for a currency whose `displayName` is absent.
-pub(crate) static SUPPORTED_CURRENCIES: &[&str] = &[
-    "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM", "BBD", "BDT",
-    "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BRL", "BSD", "BTN", "BWP", "BYN", "BZD", "CAD",
-    "CDF", "CHF", "CLP", "CNY", "COP", "CRC", "CUP", "CVE", "CZK", "DJF", "DKK", "DOP", "DZD",
-    "EGP", "ERN", "ETB", "EUR", "FJD", "FKP", "GBP", "GEL", "GHS", "GIP", "GMD", "GNF", "GTQ",
-    "GYD", "HKD", "HNL", "HRK", "HTG", "HUF", "IDR", "ILS", "INR", "IQD", "IRR", "ISK", "JMD",
-    "JOD", "JPY", "KES", "KGS", "KHR", "KMF", "KPW", "KRW", "KWD", "KYD", "KZT", "LAK", "LBP",
-    "LKR", "LRD", "LSL", "LYD", "MAD", "MDL", "MGA", "MKD", "MMK", "MNT", "MOP", "MRU", "MUR",
-    "MVR", "MWK", "MXN", "MYR", "MZN", "NAD", "NGN", "NIO", "NOK", "NPR", "NZD", "OMR", "PAB",
-    "PEN", "PGK", "PHP", "PKR", "PLN", "PYG", "QAR", "RON", "RSD", "RUB", "RWF", "SAR", "SBD",
-    "SCR", "SDG", "SEK", "SGD", "SHP", "SLE", "SOS", "SRD", "SSP", "STN", "SVC", "SYP", "SZL",
-    "THB", "TJS", "TMT", "TND", "TOP", "TRY", "TTD", "TWD", "TZS", "UAH", "UGX", "USD", "UYU",
-    "UZS", "VES", "VND", "VUV", "WST", "XAF", "XCD", "XOF", "XPF", "YER", "ZAR", "ZMW", "ZWL",
-];
+crate::strtab::str_table! {
+    /// The currency codes `Intl.supportedValuesOf("currency")` reports.
+    ///
+    /// Shared with `Intl.DisplayNames`, which must name **exactly** this set: the
+    /// conformance test asserts both directions, so a code DisplayNames can name but
+    /// `supportedValuesOf` omits — or vice versa — is a failure. A supported code
+    /// with no localized name displays as the code itself, which is CLDR's own
+    /// behaviour for a currency whose `displayName` is absent.
+    pub(crate) static SUPPORTED_CURRENCIES = [
+        "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM", "BBD", "BDT",
+        "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BRL", "BSD", "BTN", "BWP", "BYN", "BZD", "CAD",
+        "CDF", "CHF", "CLP", "CNY", "COP", "CRC", "CUP", "CVE", "CZK", "DJF", "DKK", "DOP", "DZD",
+        "EGP", "ERN", "ETB", "EUR", "FJD", "FKP", "GBP", "GEL", "GHS", "GIP", "GMD", "GNF", "GTQ",
+        "GYD", "HKD", "HNL", "HRK", "HTG", "HUF", "IDR", "ILS", "INR", "IQD", "IRR", "ISK", "JMD",
+        "JOD", "JPY", "KES", "KGS", "KHR", "KMF", "KPW", "KRW", "KWD", "KYD", "KZT", "LAK", "LBP",
+        "LKR", "LRD", "LSL", "LYD", "MAD", "MDL", "MGA", "MKD", "MMK", "MNT", "MOP", "MRU", "MUR",
+        "MVR", "MWK", "MXN", "MYR", "MZN", "NAD", "NGN", "NIO", "NOK", "NPR", "NZD", "OMR", "PAB",
+        "PEN", "PGK", "PHP", "PKR", "PLN", "PYG", "QAR", "RON", "RSD", "RUB", "RWF", "SAR", "SBD",
+        "SCR", "SDG", "SEK", "SGD", "SHP", "SLE", "SOS", "SRD", "SSP", "STN", "SVC", "SYP", "SZL",
+        "THB", "TJS", "TMT", "TND", "TOP", "TRY", "TTD", "TWD", "TZS", "UAH", "UGX", "USD", "UYU",
+        "UZS", "VES", "VND", "VUV", "WST", "XAF", "XCD", "XOF", "XPF", "YER", "ZAR", "ZMW", "ZWL",
+    ];
+}
 
 /// Whether `c` is a digit of numbering system `nu`.
 ///
@@ -1502,61 +1504,63 @@ fn is_well_formed_currency(code: &str) -> bool {
     code.len() == 3 && code.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-/// The ECMA-402 sanctioned single-unit identifiers (Table: "Single units
-/// sanctioned for use in ECMAScript"). Shared by `Intl.supportedValuesOf("unit")`
-/// and `IsWellFormedUnitIdentifier`.
-pub(crate) const SANCTIONED_UNITS: &[&str] = &[
-    "acre",
-    "bit",
-    "byte",
-    "celsius",
-    "centimeter",
-    "day",
-    "degree",
-    "fahrenheit",
-    "fluid-ounce",
-    "foot",
-    "gallon",
-    "gigabit",
-    "gigabyte",
-    "gram",
-    "hectare",
-    "hour",
-    "inch",
-    "kilobit",
-    "kilobyte",
-    "kilogram",
-    "kilometer",
-    "liter",
-    "megabit",
-    "megabyte",
-    "meter",
-    "microsecond",
-    "mile",
-    "mile-scandinavian",
-    "milliliter",
-    "millimeter",
-    "millisecond",
-    "minute",
-    "month",
-    "nanosecond",
-    "ounce",
-    "percent",
-    "petabyte",
-    "pound",
-    "second",
-    "stone",
-    "terabit",
-    "terabyte",
-    "week",
-    "yard",
-    "year",
-];
+crate::strtab::str_table! {
+    /// The ECMA-402 sanctioned single-unit identifiers (Table: "Single units
+    /// sanctioned for use in ECMAScript"). Shared by `Intl.supportedValuesOf("unit")`
+    /// and `IsWellFormedUnitIdentifier`.
+    pub(crate) static SANCTIONED_UNITS = [
+        "acre",
+        "bit",
+        "byte",
+        "celsius",
+        "centimeter",
+        "day",
+        "degree",
+        "fahrenheit",
+        "fluid-ounce",
+        "foot",
+        "gallon",
+        "gigabit",
+        "gigabyte",
+        "gram",
+        "hectare",
+        "hour",
+        "inch",
+        "kilobit",
+        "kilobyte",
+        "kilogram",
+        "kilometer",
+        "liter",
+        "megabit",
+        "megabyte",
+        "meter",
+        "microsecond",
+        "mile",
+        "mile-scandinavian",
+        "milliliter",
+        "millimeter",
+        "millisecond",
+        "minute",
+        "month",
+        "nanosecond",
+        "ounce",
+        "percent",
+        "petabyte",
+        "pound",
+        "second",
+        "stone",
+        "terabit",
+        "terabyte",
+        "week",
+        "yard",
+        "year",
+    ];
+}
 
 /// `IsWellFormedUnitIdentifier(unit)`: a sanctioned single unit, or a
 /// `<numerator>-per-<denominator>` compound of two sanctioned single units.
 fn is_well_formed_unit(unit: &str) -> bool {
-    let valid_single = |u: &str| SANCTIONED_UNITS.contains(&u);
+    let valid_single = |u: &str| SANCTIONED_UNITS.contains(u);
     match unit.split_once("-per-") {
         Some((a, b)) => valid_single(a) && valid_single(b),
         None => valid_single(unit),
@@ -1605,9 +1609,9 @@ pub(crate) fn unicode_type_alias(key: &str, value: &str) -> Option<&'static str>
         ("ms", "imperial") => "uksystem",
         // -u-tz- (time zone) and -u-rg-/-u-sd- (region override / subdivision):
         // the CLDR deprecation tables, generated into `intl_aliases`.
-        ("tz", v) => return super::intl_aliases::lookup(super::intl_aliases::TIMEZONE, v),
+        ("tz", v) => return super::intl_aliases::lookup(&super::intl_aliases::TIMEZONE, v),
         ("rg" | "sd", v) => {
-            return super::intl_aliases::lookup(super::intl_aliases::SUBDIVISION, v);
+            return super::intl_aliases::lookup(&super::intl_aliases::SUBDIVISION, v);
         }
         _ => return None,
     })
@@ -1616,7 +1620,7 @@ pub(crate) fn unicode_type_alias(key: &str, value: &str) -> Option<&'static str>
 /// The preferred form of a `-t-` *tvalue* (`m0-names` → `m0-prprname`), from
 /// CLDR's `bcp47/transform.xml` deprecation aliases.
 pub(crate) fn transform_value_alias(value: &str) -> Option<&'static str> {
-    super::intl_aliases::lookup(super::intl_aliases::TRANSFORM_VALUE, value)
+    super::intl_aliases::lookup(&super::intl_aliases::TRANSFORM_VALUE, value)
 }
 
 /// Extracts the `-u-ca-<calendar>` value from a BCP-47 locale tag, if present
@@ -1966,26 +1970,28 @@ fn cldr_month_index(cal: &str, month_code: &str, ordinal: i64, leap_year: bool) 
     }
 }
 
-/// The complete set of CLDR numbering-system identifiers (BCP-47 `nu` types).
-/// Mirrors ECMA-402's `AvailableNumberingSystems`; used by
-/// `Intl.supportedValuesOf("numberingSystem")` and to validate the
-/// `numberingSystem` option against known systems in the Intl formatters.
-pub(crate) const NUMBERING_SYSTEMS: &[&str] = &[
-    "adlm", "ahom", "arab", "arabext", "armn", "armnlow", "bali", "beng", "bhks", "brah", "cakm",
-    "cham", "cyrl", "deva", "diak", "ethi", "finance", "fullwide", "gara", "geor", "gong", "gonm",
-    "grek", "greklow", "gujr", "gukh", "guru", "hanidays", "hanidec", "hans", "hansfin", "hant",
-    "hantfin", "hebr", "hmng", "hmnp", "java", "jpan", "jpanfin", "jpanyear", "kali", "kawi",
-    "khmr", "knda", "krai", "lana", "lanatham", "laoo", "latn", "lepc", "limb", "mathbold",
-    "mathdbl", "mathmono", "mathsanb", "mathsans", "mlym", "modi", "mong", "mroo", "mtei", "mymr",
-    "mymrepka", "mymrpao", "mymrshan", "mymrtlng", "nagm", "native", "newa", "nkoo", "olck",
-    "onao", "orya", "osma", "outlined", "rohg", "roman", "romanlow", "saur", "segment", "shrd",
-    "sind", "sinh", "sora", "sund", "sunu", "takr", "talu", "taml", "tamldec", "tnsa", "telu",
-    "thai", "tirh", "tibt", "tols", "traditio", "vaii", "wara", "wcho",
-];
+crate::strtab::str_table! {
+    /// The complete set of CLDR numbering-system identifiers (BCP-47 `nu` types).
+    /// Mirrors ECMA-402's `AvailableNumberingSystems`; used by
+    /// `Intl.supportedValuesOf("numberingSystem")` and to validate the
+    /// `numberingSystem` option against known systems in the Intl formatters.
+    pub(crate) static NUMBERING_SYSTEMS = [
+        "adlm", "ahom", "arab", "arabext", "armn", "armnlow", "bali", "beng", "bhks", "brah", "cakm",
+        "cham", "cyrl", "deva", "diak", "ethi", "finance", "fullwide", "gara", "geor", "gong", "gonm",
+        "grek", "greklow", "gujr", "gukh", "guru", "hanidays", "hanidec", "hans", "hansfin", "hant",
+        "hantfin", "hebr", "hmng", "hmnp", "java", "jpan", "jpanfin", "jpanyear", "kali", "kawi",
+        "khmr", "knda", "krai", "lana", "lanatham", "laoo", "latn", "lepc", "limb", "mathbold",
+        "mathdbl", "mathmono", "mathsanb", "mathsans", "mlym", "modi", "mong", "mroo", "mtei", "mymr",
+        "mymrepka", "mymrpao", "mymrshan", "mymrtlng", "nagm", "native", "newa", "nkoo", "olck",
+        "onao", "orya", "osma", "outlined", "rohg", "roman", "romanlow", "saur", "segment", "shrd",
+        "sind", "sinh", "sora", "sund", "sunu", "takr", "talu", "taml", "tamldec", "tnsa", "telu",
+        "thai", "tirh", "tibt", "tols", "traditio", "vaii", "wara", "wcho",
+    ];
+}
 
 /// Whether `nu` is a known CLDR numbering-system identifier.
 pub(crate) fn is_known_numbering_system(nu: &str) -> bool {
-    NUMBERING_SYSTEMS.contains(&nu)
+    NUMBERING_SYSTEMS.contains(nu)
 }
 
 /// `floor(log10(a))` for `a > 0`, computed by scaling so it is exact at powers
@@ -9904,17 +9910,18 @@ impl Interp {
     /// **RangeError**.
     pub(crate) fn intl_supported_values_of(&mut self, key: NanBox) -> Result<NanBox, ExecError> {
         let k = self.coerce_to_string(key)?;
-        let values: &[&str] = match k.as_str() {
+        let values: Vec<&str> = match k.as_str() {
             // `AvailableCalendars`: the concrete calendar types (the deprecated
             // `islamic`/`islamic-rgsa` aliases are resolved away, not reported).
-            "calendar" => &AVAILABLE_CALENDARS,
-            "collation" => &[
+            "calendar" => AVAILABLE_CALENDARS.to_vec(),
+            "collation" => [
                 "compat", "dict", "emoji", "eor", "phonebk", "phonetic", "pinyin", "searchjl",
                 "stroke", "trad", "unihan", "zhuyin",
-            ],
-            "currency" => SUPPORTED_CURRENCIES,
+            ]
+            .to_vec(),
+            "currency" => SUPPORTED_CURRENCIES.iter().collect(),
 
-            "numberingSystem" => NUMBERING_SYSTEMS,
+            "numberingSystem" => NUMBERING_SYSTEMS.iter().collect(),
             // AvailablePrimaryTimeZoneIdentifiers: every IANA zone the embedded
             // tzdb ships that is its own primary identifier (links resolve to
             // their target and are therefore not reported), plus "UTC".
@@ -9932,13 +9939,13 @@ impl Interp {
                 let elems: Vec<NanBox> = zones.iter().map(|s| self.new_str(s)).collect();
                 return Ok(NanBox::handle(self.realm.new_array(elems).to_raw()));
             }
-            "unit" => SANCTIONED_UNITS,
+            "unit" => SANCTIONED_UNITS.iter().collect(),
             _ => {
                 let m = self.new_str(&alloc::format!("invalid key: {k}"));
                 return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
             }
         };
-        let mut sorted: Vec<&str> = values.to_vec();
+        let mut sorted = values;
         // The generic/algorithmic numbering aliases (`native`/`traditio`/`finance`)
         // have no fixed digit mapping and are not selectable via the `nu` key, so
         // they are not reported by `supportedValuesOf` either.

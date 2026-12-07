@@ -82,6 +82,8 @@ pub mod lexer;
 pub mod nanbox;
 pub mod parser;
 pub mod stack;
+#[doc(hidden)]
+pub mod strtab;
 
 /// The managed heap (generational handle table) that NaN-boxed handles index
 /// into — groundwork for the object model & GC. Needs `alloc`.

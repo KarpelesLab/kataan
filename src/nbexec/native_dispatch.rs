@@ -3776,7 +3776,7 @@ impl Interp {
                     // which is CLDR's own behaviour for an absent `displayName`.
                     let unknown_currency = ty == "currency"
                         && !crate::nbexec::intl_fmt::SUPPORTED_CURRENCIES
-                            .contains(&code.to_ascii_uppercase().as_str());
+                            .contains(code.to_ascii_uppercase().as_str());
                     match crate_name {
                         Some(n) => self.new_str(n),
                         // No name available: honor `fallback` — "none" → undefined,
