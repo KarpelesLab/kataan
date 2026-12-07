@@ -2922,14 +2922,67 @@ loops and call-heavy code +0.2–0.6% (one more word per frame record);
 with the erroring callee inlined into a hot compiled caller, `new Error()`
 +5% and throw–catch +3.6% (the register reads at capture). Fixtures:
 `plain.js`, `inlined.cjs`, `sourcemap/index.cjs`, `sourcemap/content.cjs`.
-Gaps: a method compiled code entered by a native call (not inlined, no
-record of its own) shows no receiver or name (`at file:l:c` for V8's
-`at P.far`: its `this` is only in its window when its body reads it); a
-compiled body without a pc map (an optimized one) can misplace a
-spread's frame; destructuring steps are at the initializer, not each
-element; an index map's `url` sections are not fetched; error *messages*
-still differ from V8's in places (`o.nope is not a function`, `Cannot mix
-BigInt …`).
+
+**Stack traces and error messages, the last gaps closed (2026-12-07).**
+- *Natively entered methods*: a method compiled code enters by a native
+  call (not inlined, no record) shows as V8's, `at P.far` (`at new W` for
+  a construct): at capture, its receiver is read off its caller's register
+  window at the call site that entered it — a natively entered caller's
+  window from its header, the record's from where the callee's header or
+  window begins (less the caller body's window size) — and kept, when the
+  trace is formatted, only if it holds the method (`GUESSED_RECEIVER`). A
+  call made from a callee the record's body inlined gives that inlined
+  activation's frame too (`at R.mid`). A capture looks each call site up
+  once (`stack_trace::CallerSite`). Nothing is added to the call sequence.
+- *Destructuring columns*: an object pattern's check at its first
+  property's target, each property read at its property, an array
+  pattern's step (and what it binds) at its element — declarations,
+  assignments, parameters, `for-of` heads; `super(…)` at `super`.
+- *Spreads*: a method a spread call entered names its receiver (the call's
+  `this` register). The pc-map case the last round noted did not
+  reproduce: `spread.cjs` (spread calls of methods, constructors, `super`,
+  tail calls; iterators; non-iterables; frames below spread callees) gives
+  Node's stacks in all three tiers.
+- *Source maps*: an index map's sections in the `url` form are read beside
+  it (or from a `data:` URL), their sources relative to them.
+- *Error messages*: engine-thrown errors name the expression at fault, as
+  V8's do — the compiler notes per op range the source text a failure
+  names (`nbvm::msg_hint`: callee, iterable, destructured value, TDZ
+  binding; kept with the positions, in the KTBC debug section), and the
+  unwinding through the failing op rewrites the plain message (only when
+  it is exactly the form that op makes): `o.a.nope is not a function`,
+  `fn(...) is not a function`, `(0 , o.nope) is not a function`, `x is not
+  a constructor`, `o.a is not iterable`, `f is not a function or its
+  return value is not iterable`, `Spread syntax requires
+  ...iterable[Symbol.iterator] to be a function`, `Cannot destructure
+  property 'a' of 'u' as it is undefined.`, `Cannot access 'x' before
+  initialization`. Built-ins: V8's value descriptions (`number 1 is not a
+  function`, `object is not iterable (cannot read property
+  Symbol(Symbol.iterator))`, `Iterator result 1 is not an object`),
+  incompatible receivers, read-only / non-extensible / getter-only writes
+  and deletes with `#<Object>`, prototype values, `Cyclic __proto__ value`,
+  revoked proxies naming the trap, weak keys, `Constructor Map requires
+  'new'`, RangeErrors naming the value, BigInt mixing, private members,
+  class heritage, `JSON.parse` (the position with line and column, or the
+  token in context: `nbexec::json_msg`), `JSON.stringify`'s cycle path,
+  RegExp flags and reasons, and `eval` / `Function` / module syntax errors
+  (`Unexpected token '}'`, `Identifier 'a' has already been declared`, …:
+  `Error::js_message`). Fix: a destructuring declaration without an
+  initializer (`let [a];`) is the early SyntaxError it should be.
+Cost (instructions, cachegrind, against 631fc1a3): `bench/js` call-heavy
+programs ±0.01%, `json` +0.13%; `new Error()` loop +1.25%, throw–catch
++0.7%, `new Error()` in a natively entered hot method +0.75%; a hot loop
+of engine-thrown errors +10% (`x.a.b` on `{}`) to +30% (`o.nope()`, whose
+message is rewritten). Fixtures: `native.cjs`, `dstr.cjs`, `spread.cjs`,
+`messages.cjs` (recorded from Node 22), `sourcemap/url.cjs`.
+Gaps: messages V8 words after the call site of a built-in
+(`Function.prototype.call.call is not a function`), a private method's
+brand check (`Receiver must be an instance of class P`), `await` and an
+arrow's invalid parameters in a `Function` body, parser reasons with no
+V8 counterpart (kept as the parser words them), and the CLI's report of a
+script file's own syntax error; a natively entered method whose caller's
+compiled bodies differ in window size, or entered it from several sites,
+shows no receiver.
 
 Still open: a permission model, JSX.
 
