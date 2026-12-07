@@ -3004,6 +3004,15 @@ impl Interp {
         }
     }
 
+    /// VM module `index`'s top-level scope, borrowed (see
+    /// `crate::nbvm::VmHost::module_scope`).
+    pub(crate) fn vm_module_own_scope(&self, index: u32) -> Option<&Scope> {
+        match self.modules.vm_envs.get(index as usize) {
+            Some(Some((scope, _))) => Some(scope),
+            _ => None,
+        }
+    }
+
     /// The fault for an environment access of an unknown VM module.
     fn no_vm_module() -> ExecError {
         ExecError::Unsupported("unknown VM module")

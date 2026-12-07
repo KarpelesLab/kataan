@@ -213,6 +213,15 @@ struct ScopeData {
 }
 
 impl ScopeData {
+    /// Whether changes to this frame's bindings retire compiled code's
+    /// validated binding addresses ([`bump_global_binding_epoch`]): a root
+    /// scope's, and a module's top-level scope's (compiled module code
+    /// reads and writes its own bindings through such addresses, see
+    /// `jit_helper_global_ref`).
+    fn epoch_tracked(&self) -> bool {
+        self.parent.is_none() || self.module_imports.is_some()
+    }
+
     /// The write barrier of the binding at slot `i`, just assigned `value`:
     /// lists the slot in the frame's write log, when it keeps one, if
     /// `value` is a heap handle.
@@ -242,7 +251,7 @@ impl ScopeData {
     /// Binds `name` to `value` in this frame, keeping an existing binding's slot
     /// and flags; returns the binding.
     fn bind(&mut self, name: &str, value: NanBox) -> &mut Binding {
-        if self.parent.is_none() {
+        if self.epoch_tracked() {
             // A new binding (its storage may move), a redeclaration (back in
             // its temporal dead zone, say) or a kind change to follow.
             bump_global_binding_epoch();
@@ -547,7 +556,7 @@ impl Scope {
     /// a deletable binding.
     pub fn delete_local(&self, name: &str) -> bool {
         let mut data = self.0.borrow_mut();
-        if data.parent.is_none() {
+        if data.epoch_tracked() {
             bump_global_binding_epoch();
         }
         let removed = match data.names.remove(name) {
@@ -583,6 +592,8 @@ impl Scope {
     /// import-alias table). Set once, at link time.
     #[allow(clippy::type_complexity)]
     pub fn set_module_imports(&self, imports: Rc<BTreeMap<String, (Scope, String)>>) {
+        // (Its bindings' changes are tracked from now on.)
+        bump_global_binding_epoch();
         self.0.borrow_mut().module_imports = Some(imports);
     }
 
@@ -638,7 +649,7 @@ impl Scope {
     /// bound by the generic pattern walker and only then known to be `const`.
     pub fn mark_const(&self, name: &str) {
         let mut data = self.0.borrow_mut();
-        if data.parent.is_none() {
+        if data.epoch_tracked() {
             bump_global_binding_epoch();
         }
         if let Some(b) = data.slot_of_mut(name) {

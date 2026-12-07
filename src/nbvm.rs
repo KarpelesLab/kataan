@@ -1400,6 +1400,14 @@ pub trait VmHost {
     fn global_object_record(&self) -> Option<(&crate::env::Scope, NanBox)> {
         None
     }
+    /// VM module `index`'s top-level scope (`split_module_name`): where
+    /// its own top-level bindings live — the first place a module-tagged
+    /// name resolves (its imports and the global environment come after).
+    /// `None` when the host has no such module. Needs no realm.
+    fn module_scope(&self, index: u32) -> Option<&crate::env::Scope> {
+        let _ = index;
+        None
+    }
     /// A real `name` error instance (`TypeError`, …) with `message`, linked to
     /// the intrinsic prototype exactly as the interpreter's own errors are.
     fn make_error(&mut self, name: &str, message: &str) -> NanBox;
@@ -5735,6 +5743,16 @@ fn link_function_proto(ctx: &mut Ctx, f: Handle) {
 /// takes the host's full resolution. Without a host the run cannot resolve
 /// globals at all, so it faults to the interpreter.
 fn vm_load_global(ctx: &mut Ctx, name: &str, cache: &SlotCache) -> Result<NanBox, VmError> {
+    // A module's own top-level binding, slot-cached in its scope.
+    if name.starts_with('\u{1}') {
+        if let Some(v) = module_own_get(ctx, name, cache) {
+            return Ok(v);
+        }
+        return match with_host(ctx, |h| h.read_global(name)) {
+            Some(r) => r.map_err(VmError::from),
+            None => Err(VmError::Unsupported),
+        };
+    }
     // The slot-cached form of the `global` read below, for a name the global
     // scope binds itself.
     if let Some(v) = ctx
@@ -5830,10 +5848,32 @@ fn vm_cell_set(ctx: &mut Ctx, cell: Handle, v: NanBox) {
     }
 }
 
+/// The value of module-tagged `name` (`split_module_name`) when its module's
+/// own top-level scope binds it, initialized: exactly what the host's
+/// resolution of the name in the module finds first (an own binding
+/// shadows nothing it could miss — an import never shares a local's name).
+#[inline]
+fn module_own_get(ctx: &Ctx, name: &str, cache: &SlotCache) -> Option<NanBox> {
+    let (m, plain) = split_module_name(name)?;
+    ctx.host
+        .as_deref()?
+        .module_scope(m)?
+        .cached_get_local(plain, cache)
+        .filter(|v| !v.is_tdz())
+}
+
 fn vm_store_global_fast(ctx: &mut Ctx, name: &str, cache: &StoreGlobalCache, v: NanBox) -> bool {
-    // A module-environment name (`split_module_name`) is never the global's.
+    // A module-environment name (`split_module_name`): its module's own
+    // plain (mutable, initialized) top-level binding is assigned in place —
+    // module code is strict, and an import is no own binding; anything
+    // else takes the host's general path.
     if name.starts_with('\u{1}') {
-        return false;
+        return split_module_name(name).is_some_and(|(m, plain)| {
+            ctx.host
+                .as_deref()
+                .and_then(|h| h.module_scope(m))
+                .is_some_and(|s| s.cached_set_plain_local(plain, &cache.slot, v))
+        });
     }
     let Some(host) = ctx.host.as_deref() else {
         return false;

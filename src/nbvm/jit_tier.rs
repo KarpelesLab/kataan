@@ -1687,6 +1687,19 @@ fn store_memo_hit(ctx: &Ctx, cache: &super::StoreGlobalCache) -> Option<u64> {
 #[inline(never)]
 fn global_ref_slow(ctx: &mut Ctx, op: &Op) -> u64 {
     let p = match op {
+        // A module's own top-level binding (`module_binding_ref`).
+        Op::LoadGlobal { name, cache, .. } if name.starts_with('\u{1}') => {
+            module_binding_ref(ctx, name, cache, false)
+        }
+        Op::StoreGlobal {
+            name,
+            strict,
+            resolved,
+            cache,
+            ..
+        } if !(*strict && resolved.is_some()) && name.starts_with('\u{1}') => {
+            module_binding_ref(ctx, name, &cache.slot, true)
+        }
         Op::LoadGlobal { name, cache, .. } => ctx
             .host
             .as_deref()
@@ -1704,6 +1717,26 @@ fn global_ref_slow(ctx: &mut Ctx, op: &Op) -> u64 {
         _ => None,
     };
     p.map_or(0, |p| p as usize as u64)
+}
+
+/// [`jit_helper_global_ref`] of a module-tagged name
+/// (`super::split_module_name`): the address of its module's own top-level
+/// binding of the name, when that is initialized and — for a write
+/// (`plain`) — mutable, exactly where `vm_load_global` reads it and
+/// `vm_store_global_fast` assigns it. A module's top-level scope retires
+/// such addresses as a root scope does (the global binding epoch, see
+/// `crate::env`), and nothing else reads or writes the binding's word.
+fn module_binding_ref(
+    ctx: &Ctx,
+    name: &str,
+    cache: &crate::env::SlotCache,
+    plain: bool,
+) -> Option<*mut NanBox> {
+    let (m, plain_name) = super::split_module_name(name)?;
+    ctx.host
+        .as_deref()?
+        .module_scope(m)?
+        .jit_binding_ptr(plain_name, cache, plain)
 }
 
 /// [`jit_helper_global_ref`] of a `StoreGlobal` of `name`.

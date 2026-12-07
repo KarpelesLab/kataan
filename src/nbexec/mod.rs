@@ -10155,6 +10155,18 @@ impl crate::nbvm::VmHost for Interp {
         Some((&self.global_scope, self.global_this))
     }
 
+    fn module_scope(&self, index: u32) -> Option<&Scope> {
+        #[cfg(all(feature = "module", feature = "std"))]
+        {
+            self.vm_module_own_scope(index)
+        }
+        #[cfg(not(all(feature = "module", feature = "std")))]
+        {
+            let _ = index;
+            None
+        }
+    }
+
     fn global_object_record(&self) -> Option<(&Scope, NanBox)> {
         #[cfg(all(feature = "module", feature = "std"))]
         if !self.module_imports.is_empty() {
