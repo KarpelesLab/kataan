@@ -1870,7 +1870,41 @@ and the registry intact; each deferred group installed from a function (via
 getter, setter and proxy traps) keeps what its callers hold, those with a
 looping prelude collecting inside; a 400k-object script run through
 `run_source` / `run_prelude` from a function peaks under 200k objects (over
-400k unrooted). (A user CommonJS module `require`d
+400k unrooted). **Host calls the engine makes on its own behalf
+(2026-12-08):** a crossing's first host call qualified as active whatever
+host entry the VM crossed into, so a host trap reached from `for-in`
+(`for_in_enumerate`, no audited segment) collected while the enumeration
+held its key list — fresh index-key strings — unrooted: a scoped or
+`run_rooted` host function as the `ownKeys` / `getOwnPropertyDescriptor` /
+`getPrototypeOf` trap of a proxy on the chain had 40-56 swept objects used
+after it returned. The rule is now default-deny: a linked relay's first call
+is active only when the host entry **vouched** for the crossing
+(`HostLink::vouched`, `HostRoots::vouch`) — the call, construct,
+method-call and iterator-step entries (the callee is that first call; not a
+built-in array iterator's `next`, stepped without one) and every audited VM
+operation (`audited_op`: member get / set / delete with and without a
+receiver, spread / rest, key and string coercions, operators). `for-in` and
+a `RegExp` method dispatched without a numbered call of its own
+(`call_regexp_method`'s fast path) no longer vouch, so what they run never
+collects; an intrinsic `then` reached from a method call is numbered as its
+built-in call. Tests (`nbexec::gc_reentry_tests`, in GC-verification mode
+under a pinned trigger of 64, many minor and full collections per call): a
+scoped host function and a raw one running a script through `run_rooted`,
+each as a getter, setter, proxy trap (get / set / has / deleteProperty /
+ownKeys / getOwnPropertyDescriptor / getPrototypeOf / defineProperty /
+apply / construct, a handler that is itself a proxy, a trap revoking its
+proxy, a trap emptying the key list it returned), `valueOf` / `toString` /
+`@@toPrimitive`, `Symbol.hasInstance`, an iterator's `next`, a `toJSON` /
+replacer / callback, reached through member access, computed keys,
+compound assignment, `in`, `delete`, `super`, spread, rest and nested
+destructuring, `for-in` / `for-of`, template literals, operators,
+`instanceof`, `Reflect` / `Object` / `Array` / `JSON` / `RegExp` built-ins,
+`call` / `apply` / `bind`: 46 scenarios each, every result checked, no
+swept object used, under `KATAAN_JIT=0|eager` and `KATAAN_GC_MINOR=0`.
+Still uncollected: a bare global read's lazy trigger (`read_global` crosses
+without a link: it would need the VM's global-read paths, the JIT's
+included, to lend their frame), straight-line preludes (no safepoint but a
+loop back-edge), and `for-in` over a proxy. (A user CommonJS module `require`d
 from a function is no nested run — its wrapper is an ordinary VM call — and
 already collected: a module allocating 4M objects required from an async
 function peaks at ~19 MB RSS, as when run directly.) **Byte-level
