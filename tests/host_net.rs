@@ -93,6 +93,14 @@ fn http_server_and_client() {
     assert_eq!(run("http.js"), expected("http.js"));
 }
 
+/// HTTP server limits: `headersTimeout` / `requestTimeout` (408, or
+/// `clientError`), their defaults and validation, idle keep-alive
+/// connections left alone, `maxRequestsPerSocket` with `'dropRequest'`.
+#[test]
+fn http_server_timeouts_and_request_limits() {
+    assert_eq!(run("http-timeouts.js"), expected("http-timeouts.js"));
+}
+
 /// TLS 1.3 against a test CA: ALPN, peer certificate details, a large
 /// echo, the verification failures by OpenSSL's codes
 /// (`UNABLE_TO_VERIFY_LEAF_SIGNATURE`, `ERR_TLS_CERT_ALTNAME_INVALID`),

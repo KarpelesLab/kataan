@@ -74,15 +74,16 @@ function validateHeaderValue(name, value) {
 // Incremental HTTP/1.x message parser. `kind` is "request" or "response";
 // the callbacks are set by the owner: onHead(info) (returning "skip" for a
 // response without a body, "upgrade" to stop parsing), onBody(chunk),
-// onDone(rawTrailers), onError(err).
+// onDone(rawTrailers), onError(err), and onBegin() at a message's first byte.
 function Parser(kind) {
   this.kind = kind;
   this.buf = null;
   this.state = "head";
   this.left = 0;
   this.trailers = [];
-  this.onHead = this.onBody = this.onDone = this.onError = null;
+  this.onHead = this.onBody = this.onDone = this.onError = this.onBegin = null;
   this.failed = false;
+  this.begun = false;
 }
 function parseError(code, msg) {
   var e = new Error("Parse Error: " + msg);
@@ -125,6 +126,10 @@ Parser.prototype.step = function () {
       while (b.length && (b[0] === 13 || b[0] === 10)) b = b.subarray(1);
       this.buf = b;
       if (!b.length) return false;
+      if (!this.begun) {
+        this.begun = true;
+        if (this.onBegin) this.onBegin();
+      }
       var end = headEnd(b);
       if (end < 0) {
         if (b.length > MAX_HEADER_SIZE) this.fail("HPE_HEADER_OVERFLOW", "Header overflow");
@@ -256,6 +261,7 @@ Parser.prototype.head = function (text) {
   }
   if (this.kind === "response" && info.statusCode >= 100 && info.statusCode < 200 && info.statusCode !== 101) {
     this.state = "head";
+    this.begun = false;
     return;
   }
   this.trailers = [];
@@ -277,6 +283,7 @@ Parser.prototype.head = function (text) {
 };
 Parser.prototype.done = function () {
   this.state = "head";
+  this.begun = false;
   var t = this.trailers;
   this.trailers = [];
   this.onDone(t);
@@ -519,7 +526,9 @@ OutgoingMessage.prototype._storeHeader = function (firstLine, extra) {
     var keep = this.shouldKeepAlive && !this._last;
     if (keep) {
       text += "Connection: keep-alive" + CRLF;
-      if (this._keepAliveTimeout && !seen.keepAlive) text += "Keep-Alive: timeout=" + Math.floor(this._keepAliveTimeout / 1000) + CRLF;
+      if (this._keepAliveTimeout && !seen.keepAlive) {
+        text += "Keep-Alive: timeout=" + Math.floor(this._keepAliveTimeout / 1000) + (this._maxRequestsPerSocket > 0 ? ", max=" + this._maxRequestsPerSocket : "") + CRLF;
+      }
     } else {
       this._last = true;
       text += "Connection: close" + CRLF;
@@ -777,18 +786,56 @@ function httpInit(server, options, listener, event) {
   server.IncomingMessage = options.IncomingMessage || IncomingMessage;
   server.ServerResponse = options.ServerResponse || ServerResponse;
   server.timeout = 0;
-  server.keepAliveTimeout = options.keepAliveTimeout !== undefined ? options.keepAliveTimeout : 5000;
-  server.requestTimeout = options.requestTimeout !== undefined ? options.requestTimeout : 300000;
-  server.headersTimeout = options.headersTimeout !== undefined ? options.headersTimeout : 60000;
+  server.keepAliveTimeout = msOption(options, "keepAliveTimeout", 5000);
+  server.requestTimeout = msOption(options, "requestTimeout", 300000);
+  server.headersTimeout = msOption(options, "headersTimeout", Math.min(60000, server.requestTimeout));
+  if (server.requestTimeout > 0 && server.headersTimeout > 0 && server.headersTimeout > server.requestTimeout) {
+    throw codeError(RangeError, 'The value of "headersTimeout" is out of range. It must be <= requestTimeout. Received ' + options.headersTimeout, "ERR_OUT_OF_RANGE");
+  }
+  server.connectionsCheckingInterval = msOption(options, "connectionsCheckingInterval", 30000);
   server.maxHeadersCount = null;
-  server.maxRequestsPerSocket = options.maxRequestsPerSocket || 0;
+  // (Only ever set as a property: Node ignores the option.)
+  server.maxRequestsPerSocket = 0;
   server._httpConns = new Set();
+  // Every `connectionsCheckingInterval` the requests that are over
+  // `headersTimeout` (still in their head) or `requestTimeout` get a 408.
+  server._connCheck = g.setInterval(function () { checkConnections(server); }, server.connectionsCheckingInterval);
+  if (server._connCheck && typeof server._connCheck.unref === "function") server._connCheck.unref();
   if (typeof listener === "function") server.on("request", listener);
   server.on(event, function (socket) { serveConnection(server, socket); });
+}
+function msOption(options, name, dflt) {
+  var v = options[name];
+  if (v === undefined) return dflt;
+  if (typeof v !== "number") {
+    throw codeError(TypeError, 'The "' + name + '" argument must be of type number. Received type ' + typeof v + (typeof v === "string" ? " ('" + v + "')" : " (" + String(v) + ")"), "ERR_INVALID_ARG_TYPE");
+  }
+  if (!Number.isInteger(v) || v < 0) {
+    throw codeError(RangeError, 'The value of "' + name + '" is out of range. It must be ' + (Number.isInteger(v) ? ">= 0 && <= 9007199254740991" : "an integer") + ". Received " + String(v), "ERR_OUT_OF_RANGE");
+  }
+  return v;
+}
+var REQUEST_TIMEOUT = "HTTP/1.1 408 Request Timeout" + CRLF + "Connection: close" + CRLF + CRLF;
+function monotonic() { return g.performance && typeof g.performance.now === "function" ? g.performance.now() : Date.now(); }
+// (A connection is checked from its first byte, or its creation, to the
+// end of the request; between keep-alive requests it is not.)
+function checkConnections(server) {
+  if (server.headersTimeout === 0 && server.requestTimeout === 0) return;
+  var now = monotonic();
+  server._httpConns.forEach(function (c) {
+    if (!c.active) return;
+    var age = now - c.start;
+    if ((!c.headersDone && server.headersTimeout > 0 && age > server.headersTimeout) ||
+        (server.requestTimeout > 0 && age > server.requestTimeout)) {
+      c.active = false;
+      c.timedOut();
+    }
+  });
 }
 function httpServerMethods(proto, base) {
   proto.close = function close(cb) {
     this._closing = true;
+    if (this._connCheck) { g.clearInterval(this._connCheck); this._connCheck = null; }
     this.closeIdleConnections();
     return base.close.call(this, cb);
   };
@@ -807,9 +854,26 @@ function httpServerMethods(proto, base) {
 httpServerMethods(Server.prototype, net.Server.prototype);
 
 function serveConnection(server, socket) {
-  var conn = { socket: socket, queue: [], reading: false, req: null, requests: 0, upgraded: false };
+  var conn = { socket: socket, queue: [], reading: false, req: null, requests: 0, upgraded: false,
+    active: true, start: monotonic(), headersDone: false, timedOut: null };
   server._httpConns.add(conn);
   var parser = new Parser("request");
+  parser.onBegin = function () {
+    if (conn.active) return;
+    conn.active = true;
+    conn.start = monotonic();
+    conn.headersDone = false;
+  };
+  // `headersTimeout` / `requestTimeout` ran out: a 408 unless the server
+  // takes it (`clientError`) or the response has begun.
+  conn.timedOut = function () {
+    var err = codeError(Error, "Request timeout", "ERR_HTTP_REQUEST_TIMEOUT");
+    detachErrors();
+    if (server.emit("clientError", err, socket)) return;
+    var res = conn.queue[0];
+    if (socket.writable && !(res && res.headersSent)) socket.write(REQUEST_TIMEOUT);
+    socket.destroy();
+  };
   // One idle timer per connection: between requests it is the keep-alive
   // timeout, during one the server's `timeout`.
   var idleMode = true;
@@ -826,6 +890,7 @@ function serveConnection(server, socket) {
   };
   parser.onHead = function (info) {
     busy();
+    conn.headersDone = true;
     conn.reading = true;
     conn.requests++;
     var req = new server.IncomingMessage(socket);
@@ -848,11 +913,24 @@ function serveConnection(server, socket) {
     req.upgrade = !!info.upgrade;
     var res = new server.ServerResponse(req);
     res._server = server;
-    if (server.maxRequestsPerSocket && conn.requests >= server.maxRequestsPerSocket) res.shouldKeepAlive = false;
+    // (`maxRequestsPerSocket` counts HTTP/1.1 requests: the last one allowed
+    // closes the connection, any more pipelined are dropped with a 503.)
+    var limit = typeof server.maxRequestsPerSocket === "number" && server.maxRequestsPerSocket > 0 && info.major === 1 && info.minor === 1;
+    if (limit) {
+      conn.counted = (conn.counted || 0) + 1;
+      res._maxRequestsPerSocket = server.maxRequestsPerSocket;
+      if (conn.counted >= server.maxRequestsPerSocket) res.shouldKeepAlive = false;
+    }
     if (server._closing) res.shouldKeepAlive = false;
     conn.queue.push(res);
     if (conn.queue.length === 1) res.assignSocket(socket);
     res.on("finish", function () { responseDone(res, req); });
+    if (limit && conn.counted > server.maxRequestsPerSocket) {
+      server.emit("dropRequest", req, socket);
+      res.writeHead(503);
+      res.end();
+      return;
+    }
     var expect = req.headers.expect;
     if (expect !== undefined && info.major === 1 && info.minor >= 1) {
       if (/^100-continue$/i.test(expect)) {
@@ -871,6 +949,7 @@ function serveConnection(server, socket) {
   parser.onBody = function (chunk) { if (conn.req) conn.req._addBody(chunk); };
   parser.onDone = function (trailers) {
     var req = conn.req;
+    conn.active = false;
     conn.reading = false;
     if (!req) return;
     req.rawTrailers = trailers;
@@ -896,6 +975,12 @@ function serveConnection(server, socket) {
     // (An unread request body is discarded so the next request can come.)
     if (!req.complete || !req.readableEnded) req._dump();
     if (res._last || !res.shouldKeepAlive) {
+      // (Responses already complete behind the last one still go out: the
+      // 503s of requests `maxRequestsPerSocket` dropped.)
+      if (conn.queue.length && conn.queue[0].writableEnded) {
+        conn.queue[0].assignSocket(socket);
+        return;
+      }
       if (conn.queue.length) conn.queue.forEach(function (r) { r.destroy(); });
       conn.queue = [];
       socket.destroySoon();
@@ -936,6 +1021,11 @@ function serveConnection(server, socket) {
     socket.removeListener("end", onend);
     socket.removeListener("close", onclose);
     socket.removeListener("error", onerror);
+  }
+  // (After a timeout, later socket errors are nobody's business.)
+  function detachErrors() {
+    socket.removeListener("error", onerror);
+    socket.on("error", function () {});
   }
   socket.on("data", ondata);
   socket.on("end", onend);

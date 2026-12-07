@@ -1,0 +1,17 @@
+defaults 60000 300000 30000 5000 0
+headersTimeout follows a shorter requestTimeout 30000
+option ignored: maxRequestsPerSocket 0
+{"requestTimeout":1000,"headersTimeout":2000} ERR_OUT_OF_RANGE The value of "headersTimeout" is out of range. It must be <= requestTimeout. Received 2000
+{"headersTimeout":-1} ERR_OUT_OF_RANGE The value of "headersTimeout" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+{"requestTimeout":"5"} ERR_INVALID_ARG_TYPE The "requestTimeout" argument must be of type number. Received type string ('5')
+head never finished "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n"
+nothing sent "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n"
+body never finished "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n"
+idle keep-alive "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=10\r\nContent-Length: 9\r\n\r\nok /firstHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10\r\n\r\nok /second"
+log ["request /slow-body","aborted /slow-body","request error /slow-body ECONNRESET","request /first","request /second"]
+clientError ERR_HTTP_REQUEST_TIMEOUT Request timeout true
+custom "HTTP/1.1 408 Too Slow\r\nConnection: close\r\n\r\n"
+pipelined "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5, max=2\r\nContent-Length: 5\r\n\r\nok /1HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nok /2HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+one by one "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5, max=2\r\nContent-Length: 5\r\n\r\nok /aHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nok /b"
+dropRequest ["/3 true"]
+done
