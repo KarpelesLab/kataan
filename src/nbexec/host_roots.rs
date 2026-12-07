@@ -87,8 +87,11 @@ impl Interp {
     /// Runs the VM operation `f` the host performs for a VM frame (an
     /// operator's coercions, a property access...) as an audited host call:
     /// numbered as a built-in's call is ([`as_host_call`](Self::as_host_call)),
-    /// under an [`audited_scope`](Self::audited_scope) over `vals`.
+    /// under an [`audited_scope`](Self::audited_scope) over `vals`, vouching
+    /// for the crossing (`crate::realm::host_roots::HostLink::vouched`).
     pub(crate) fn audited_op<R>(&mut self, vals: &[NanBox], f: impl FnOnce(&mut Self) -> R) -> R {
+        // (Its own numbered call is the first since the crossing: vouched.)
+        self.realm.host_roots.vouch();
         self.as_host_call(|i| {
             let mut sc = i.audited_scope(vals);
             f(&mut sc)

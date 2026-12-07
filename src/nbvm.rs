@@ -6205,6 +6205,7 @@ fn with_host_in<R>(
             regs_len,
             serial: hr.serial,
             relay,
+            vouched: false,
         });
     }
     core::mem::swap(&mut ctx.realm, host.realm_slot());

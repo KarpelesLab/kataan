@@ -348,7 +348,8 @@ impl Interp {
             && let Some(h) = recv.as_handle().map(Handle::from_raw)
             && self.has_intrinsic_then(h)
         {
-            return self.promise_then_call(h, args);
+            // (Numbered as the built-in's call `call_with_this` would make.)
+            return self.as_host_call(|i| i.promise_then_call(h, args));
         }
         let f = self.get_v(recv, name)?;
         self.call_got_named(f, recv, name, args)
@@ -374,7 +375,7 @@ impl Interp {
             && self.is_intrinsic_then(f)
             && self.realm.is_promise(h)
         {
-            return self.promise_then_call(h, args);
+            return self.as_host_call(|i| i.promise_then_call(h, args));
         }
         self.call_with_this(f, recv, args)
     }

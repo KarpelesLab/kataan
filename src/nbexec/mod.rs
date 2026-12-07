@@ -10455,6 +10455,8 @@ impl crate::nbvm::VmHost for Interp {
         this: NanBox,
         args: &[NanBox],
     ) -> Result<NanBox, crate::nbvm::HostError> {
+        // (The callee is the first host call: vouched, see `host_roots`.)
+        self.realm.host_roots.vouch();
         self.call_with_this(callee, this, args)
             .map_err(exec_to_host)
     }
@@ -10476,10 +10478,14 @@ impl crate::nbvm::VmHost for Interp {
                     regexp::regexp_method_name(self.realm.string_leaf_bytes(target)?)
                 })
         {
+            // (Dispatched without a numbered call of its own: not vouched,
+            // so the user code it runs — a host `exec`, a replacer, a
+            // coercion — never collects with its matches unrooted.)
             return self
                 .regexp_proto_dispatch(name, this, args)
                 .map_err(exec_to_host);
         }
+        self.realm.host_roots.vouch();
         self.call_with_this(method, this, args)
             .map_err(exec_to_host)
     }
@@ -10597,6 +10603,8 @@ impl crate::nbvm::VmHost for Interp {
         ctor: NanBox,
         args: &[NanBox],
     ) -> Result<NanBox, crate::nbvm::HostError> {
+        // (The constructor is the first host call: vouched.)
+        self.realm.host_roots.vouch();
         self.construct(ctor, args).map_err(exec_to_host)
     }
 
@@ -10607,6 +10615,7 @@ impl crate::nbvm::VmHost for Interp {
         new_target: NanBox,
     ) -> Result<NanBox, crate::nbvm::HostError> {
         self.reflect_new_target = Some(new_target);
+        self.realm.host_roots.vouch();
         let r = self.construct(ctor, args).map_err(exec_to_host);
         self.reflect_new_target = None;
         r
@@ -10618,6 +10627,9 @@ impl crate::nbvm::VmHost for Interp {
         name: &str,
         args: &[NanBox],
     ) -> Result<NanBox, crate::nbvm::HostError> {
+        // (Vouched: the first host call is the method's getter, holding
+        // only the frame's receiver and arguments, or the method itself.)
+        self.realm.host_roots.vouch();
         self.call_member_named(recv, name, args)
             .map_err(exec_to_host)
     }
@@ -10629,6 +10641,8 @@ impl crate::nbvm::VmHost for Interp {
         name: &str,
         args: &[NanBox],
     ) -> Result<NanBox, crate::nbvm::HostError> {
+        // (Vouched: the method is the first host call.)
+        self.realm.host_roots.vouch();
         self.call_got_named(method, recv, name, args)
             .map_err(exec_to_host)
     }
@@ -10750,6 +10764,15 @@ impl crate::nbvm::VmHost for Interp {
             .as_handle()
             .map(Handle::from_raw)
             .ok_or(crate::nbvm::HostError::Fault)?;
+        // Vouched when `next` is the first host call; not for a built-in
+        // array iterator's `next`, stepped without a call of its own (a
+        // hole's or an array-like's getter would be first).
+        if next
+            .as_handle()
+            .is_none_or(|nh| self.realm.native_at(Handle::from_raw(nh)) != Some(N_GEN_ITER_NEXT))
+        {
+            self.realm.host_roots.vouch();
+        }
         Interp::iter_step(self, it, next).map_err(exec_to_host)
     }
 
@@ -11120,6 +11143,8 @@ impl crate::nbvm::VmHost for Interp {
         let Some(ih) = iter.as_handle().map(Handle::from_raw) else {
             return Err(crate::nbvm::HostError::Fault);
         };
+        // (Vouched: run as a built-in's numbered call.)
+        self.realm.host_roots.vouch();
         let p = self
             .as_host_call(|i| i.async_from_sync_next_pub(ih, next))
             .map_err(exec_to_host)?;
@@ -11160,6 +11185,7 @@ impl crate::nbvm::VmHost for Interp {
         let Some(ih) = iter.as_handle().map(Handle::from_raw) else {
             return Err(crate::nbvm::HostError::Fault);
         };
+        self.realm.host_roots.vouch();
         let p = self
             .as_host_call(|i| i.async_from_sync_next_args(ih, next, &[v]))
             .map_err(exec_to_host)?;

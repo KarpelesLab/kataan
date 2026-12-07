@@ -24,9 +24,10 @@
 //!   **root scope** (`Interp::root_scope`): it pushes the values it holds onto
 //!   [`vals`](HostRoots::vals) (a root of every collection). The scope is
 //!   *active* only when no host frame between the VM and the built-in holds
-//!   values of its own: the innermost crossing is a linked relay and the
-//!   built-in's own call is the first host call made since it (its serial is
-//!   the link's plus one), or an active scope stepping an iterator relayed to
+//!   values of its own: the innermost crossing is a linked relay the host
+//!   entry vouched for ([`HostLink::vouched`]: a call site's callee, or an
+//!   audited VM operation) and the built-in's own call is the first host
+//!   call made since it (its serial is the link's plus one), or an active scope stepping an iterator relayed to
 //!   it the same way ([`relay`](HostRoots::relay)). An active scope records
 //!   its crossing in [`scope`](HostRoots::scope). The scope closes (values
 //!   popped, state restored) when its guard drops, on every path including a
@@ -99,6 +100,15 @@ pub(crate) struct HostLink {
     /// Whether the crossing is a call of a host function (a relay: the
     /// first host call it makes may open an active root scope).
     pub(crate) relay: bool,
+    /// Whether the host entry the crossing reached **vouched** for it
+    /// ([`HostRoots::vouch`]): its first numbered host call is either the
+    /// callee itself (a call, construct or iterator-step site) or made
+    /// inside an audited segment of its own (`Interp::audited_op`). Only a
+    /// vouched relay's first call is active: any other host operation a VM
+    /// frame crosses into (a `for-in` enumeration, a built-in dispatched
+    /// without a numbered call of its own) may hold unrooted values across
+    /// the getters, traps and coercions it runs, so those never collect.
+    pub(crate) vouched: bool,
 }
 
 /// See the module docs.
@@ -248,7 +258,7 @@ impl HostRoots {
         let Some(link) = self.links.last().filter(|l| c != 0 && l.crossing == c) else {
             return 0;
         };
-        if link.relay && call == link.serial.wrapping_add(1) {
+        if link.relay && link.vouched && call == link.serial.wrapping_add(1) {
             return c;
         }
         if let Some((rc, rs)) = self.relay
@@ -278,6 +288,21 @@ impl HostRoots {
     #[inline]
     pub(crate) fn live(&self) -> bool {
         self.scope != 0 && self.scope & !LOOP == self.crossings
+    }
+
+    /// Vouches for the innermost crossing, when it is linked (see
+    /// [`HostLink::vouched`]): called by a host entry a VM frame crossed
+    /// into, before it makes any numbered host call, when that first call
+    /// is the callee of the VM's own call (the call, construct and
+    /// iterator-step entries) or is made inside its own audited segment.
+    #[inline]
+    pub(crate) fn vouch(&mut self) {
+        let c = self.crossings;
+        if let Some(l) = self.links.last_mut()
+            && l.crossing == c
+        {
+            l.vouched = true;
+        }
     }
 
     /// Whether the innermost crossing is linked (made from a fully published
