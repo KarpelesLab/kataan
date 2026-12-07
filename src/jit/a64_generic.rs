@@ -75,6 +75,9 @@ pub(crate) struct Helpers {
     pub call_method: u64,
     /// `jit_helper_global_ref(ctx, op) -> binding address | 0`.
     pub global_ref: u64,
+    /// `jit_helper_global_mirror(ctx, op, v) -> 0 | 1`: a global `var`
+    /// write's mirror of a heap handle onto the global object.
+    pub global_mirror: u64,
     /// `jit_helper_get_elem(ctx, recv, key) -> value | throw`.
     pub get_elem: u64,
     /// `jit_helper_set_elem(ctx, recv, key, value, strict) -> _ | throw`.
@@ -694,7 +697,11 @@ pub(crate) fn compile(
     // the index, `x12` = the length, `x4` = its byte offset, `x3` = the
     // address of its first element and `x5` = its store's byte length;
     // else to `miss`. Clobbers `x2`, `x11`, `x13`, `x15`, `d0`, `d1`.
-    let typed_elem = |a: &mut A64Assembler, t: &super::typed::TypedLayout, miss: Label| {
+    // With `x14` the arena slot of the receiver the walk found: `x15` =
+    // the slot of its byte store when it is a typed-array view over a store
+    // the inline path serves (as `typed_elem`), read as an owned one's, and
+    // `x10` = the store's tag; else to `miss`. Clobbers `x2`, `x11..x13`.
+    let typed_view = |a: &mut A64Assembler, t: &super::typed::TypedLayout, miss: Label| {
         let ok = a.new_label();
         a.ldrb(10, 14, i64::from(l.off_cell_tag));
         a.cmp_imm(10, i64::from(t.typed_disc));
@@ -738,6 +745,9 @@ pub(crate) fn compile(
             }
         }
         a.bind(ok);
+    };
+    let typed_elem = |a: &mut A64Assembler, t: &super::typed::TypedLayout, miss: Label| {
+        typed_view(a, t, miss);
         // The index: an integral Number below the length.
         a.and(2, 1, QNAN_R);
         a.cmp(2, QNAN_R);
@@ -755,6 +765,77 @@ pub(crate) fn compile(
         a.ldr(3, 15, i64::from(t.off_data_ptr));
         a.add(3, 3, 4);
         a.ldr(5, 15, i64::from(t.off_data_len));
+    };
+    // With `x14` the arena slot of the receiver the walk found: `x12` =
+    // its `length` when it is a typed-array view `typed_view` serves,
+    // wholly inside its store's bytes (so in bounds), and a typed array's
+    // `.length` is its length (`typed::X64Assembler::t_len_intact`: the
+    // realm proved no own property or prototype redefines it, at the
+    // current prototype epoch); else to `miss`. A length-tracking view
+    // over a growable shared buffer (its `shared_tracking` flag) has the
+    // length of the block's current byte length past its offset, read
+    // with a load-acquire (the sequentially consistent read
+    // `ArrayBufferByteLength` makes) from the block's `jit` mirror.
+    // Clobbers `x2`, `x4`, `x5`, `x10`, `x11`, `x13`, `x15`.
+    let typed_len = |a: &mut A64Assembler, t: &super::typed::TypedLayout, miss: Label| {
+        let stamp = crate::realm::Realm::jit_typed_len_stamp_offset();
+        let have = a.new_label();
+        let fixed = a.new_label();
+        typed_view(a, t, miss);
+        a.ldr(11, CTX, i64::from(l.realm));
+        a.ldr(11, 11, stamp as i64);
+        a.mov_imm(13, crate::object::proto_epoch_addr() as u64);
+        a.ldr(13, 13, 0);
+        a.cmp(11, 13);
+        a.b_cond(Cond::Ne, miss);
+        a.ldr(4, 14, i64::from(t.off_byte_offset));
+        if t.shared_adjust.is_some() {
+            a.cmp_imm(10, i64::from(t.owned_tag));
+            a.b_cond(Cond::Eq, fixed);
+            a.ldrb(11, 14, i64::from(t.off_shared_tracking));
+            a.cbz(11, fixed);
+            a.add_imm(13, 15, i64::from(t.off_data_len));
+            a.ldar(12, 13);
+            a.subs(12, 12, 4);
+            a.b_cond(Cond::Lo, miss);
+            a.ldrb(10, 14, i64::from(t.off_kind));
+            for (last, s) in [
+                (super::typed::UINT8_CLAMPED, 0),
+                (super::typed::UINT16, 1),
+                (super::typed::FLOAT32, 2),
+                (super::typed::FLOAT64, 3),
+            ] {
+                let next = a.new_label();
+                a.cmp_imm(10, i64::from(last));
+                a.b_cond(Cond::Hi, next);
+                a.lsr_imm(12, 12, s);
+                a.b(have);
+                a.bind(next);
+            }
+            a.b(miss);
+        }
+        a.bind(fixed);
+        a.ldr(12, 14, i64::from(t.off_length));
+        a.ldr(5, 15, i64::from(t.off_data_len));
+        a.ldrb(10, 14, i64::from(t.off_kind));
+        for (last, s) in [
+            (super::typed::UINT8_CLAMPED, 0),
+            (super::typed::UINT16, 1),
+            (super::typed::FLOAT32, 2),
+            (super::typed::FLOAT64, 3),
+        ] {
+            let next = a.new_label();
+            a.cmp_imm(10, i64::from(last));
+            a.b_cond(Cond::Hi, next);
+            a.lsl_imm(2, 12, s);
+            a.add(2, 2, 4);
+            a.cmp(2, 5);
+            a.b_cond(Cond::Hi, miss);
+            a.b(have);
+            a.bind(next);
+        }
+        a.b(miss);
+        a.bind(have);
     };
     // After `typed_elem`: to `other` unless the view's kind is `kind`, then
     // to `miss` unless its whole extent lies in its store's bytes; then
@@ -1221,6 +1302,31 @@ pub(crate) fn compile(
                 } else {
                     a.ldr(9, REGS, slot(dst));
                     a.str(9, 13, 0);
+                    // A global `var`'s write goes to the global object's
+                    // property too (`crate::nbvm::global_mirror`): at the
+                    // target validated with the binding's address (none:
+                    // `0`); a heap handle, which needs the write barrier,
+                    // through the helper (else the interpreter's op).
+                    if let Op::StoreGlobal { cache: c, .. } = op
+                        && c.jit.on()
+                    {
+                        let handle = a.new_label();
+                        a.mov_imm(11, c.jit.ptr_addr() as u64);
+                        a.ldr(11, 11, 0);
+                        a.cbz(11, done);
+                        a.mov_imm(10, NanBox::handle(0).to_bits());
+                        a.cmp(9, 10);
+                        a.b_cond(Cond::Hs, handle);
+                        a.str(9, 11, 0);
+                        a.b(done);
+                        a.bind(handle);
+                        a.mov(0, CTX);
+                        a.mov_imm(1, core::ptr::from_ref(op) as u64);
+                        a.mov(2, 9);
+                        a.call_abs(h.global_mirror);
+                        a.cbz(0, done);
+                        exec_op(&mut a, pc);
+                    }
                 }
                 a.b(done);
                 a.bind(fetch);
@@ -1375,12 +1481,21 @@ pub(crate) fn compile(
             Op::ArrayLen { dst, arr } => {
                 let miss = a.new_label();
                 let done = a.new_label();
+                let not_array = a.new_label();
+                let got = a.new_label();
                 a.ldr(9, REGS, slot(arr));
                 walk(&mut a, miss);
-                array(&mut a, miss);
+                array(&mut a, not_array);
+                a.bind(got);
                 a.scvtf(0, 12);
                 a.str_d(0, REGS, slot(dst));
                 a.b(done);
+                a.bind(not_array);
+                // A typed array's `.length`.
+                if let Some(t) = &l.typed {
+                    typed_len(&mut a, t, miss);
+                    a.b(got);
+                }
                 a.bind(miss);
                 a.mov(0, CTX);
                 a.ldr(1, REGS, slot(arr));
@@ -2122,6 +2237,9 @@ impl super::JitProto {
         }
         // The body's own copy of the bytecode: the code points into it.
         let bytecode: alloc::boxed::Box<[Op]> = proto.ops.to_vec().into_boxed_slice();
+        // Which of its global writes mirror onto the global object (a
+        // global `var`'s), on that copy (`crate::nbvm::global_mirror`).
+        crate::nbvm::plan_global_mirrors(&bytecode);
         let kind = (proto.is_async, proto.is_generator);
         let mut entries = osr_entries(&bytecode);
         entries.extend(resume_pcs(&bytecode, kind.0, kind.1));
@@ -2145,6 +2263,7 @@ impl super::JitProto {
             construct_info: helpers.construct_info as usize as u64,
             construct_result: helpers.construct_result as usize as u64,
             global_ref: helpers.global_ref as usize as u64,
+            global_mirror: helpers.global_mirror as usize as u64,
             get_elem: helpers.get_elem as usize as u64,
             set_elem: helpers.set_elem as usize as u64,
             array_len: helpers.array_len as usize as u64,
@@ -2273,6 +2392,7 @@ mod tests {
         construct_info: 0x1_9000,
         construct_result: 0x1_a000,
         global_ref: 0xd000,
+        global_mirror: 0x1_f000,
         get_elem: 0xe000,
         set_elem: 0xf000,
         array_len: 0x1_0000,

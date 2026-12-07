@@ -154,6 +154,8 @@ fn cases() -> Vec<Case> {
         case!("stur s3, [x4, #-8]", |a| a.str_s(3, 4, -8), [0xbc1f8083]),
         case!("fcvt d1, s2", |a| a.fcvt_d_s(1, 2), [0x1e22c041]),
         case!("fcvt s3, d4", |a| a.fcvt_s_d(3, 4), [0x1e624083]),
+        case!("ldar x12, [x13]", |a| a.ldar(12, 13), [0xc8dffdac]),
+        case!("ldar x0, [x1]", |a| a.ldar(0, 1), [0xc8dffc20]),
         // A64ENC-END
     ]
 }

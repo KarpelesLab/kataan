@@ -95,6 +95,11 @@ pub(crate) use vm_eval::{
 mod vm_module;
 #[cfg(all(feature = "std", feature = "module"))]
 pub use vm_module::{ModuleProtos, compile_module_into, split_module_name};
+/// No name is a VM module's without VM modules (see `vm_module::split_module_name`).
+#[cfg(not(all(feature = "std", feature = "module")))]
+fn split_module_name(_: &str) -> Option<(u32, &str)> {
+    None
+}
 
 /// A register index.
 pub type Reg = u16;

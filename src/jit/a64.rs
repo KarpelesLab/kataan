@@ -609,6 +609,12 @@ impl A64Assembler {
         self.ldst(0x7940_0000, 0x7840_0000, 2, t, base, disp);
     }
 
+    /// `ldar xt, [xn]` (a load-acquire: the sequentially consistent
+    /// atomic load).
+    pub(crate) fn ldar(&mut self, t: Reg, base: Reg) {
+        self.emit(0xC8DF_FC00 | rn(base) | rd(t));
+    }
+
     /// `ldrb wt, [xn, #disp]`.
     pub(crate) fn ldrb(&mut self, t: Reg, base: Reg, disp: i64) {
         self.ldst(0x3940_0000, 0x3840_0000, 1, t, base, disp);
