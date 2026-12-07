@@ -21,6 +21,19 @@ pub(crate) const AWAIT_BINDING: &str = "expected a binding name, found Keyword(A
 pub(crate) const ASYNC_ARROW_AWAIT_PARAM: &str =
     "`await` may not name a parameter of an async arrow function";
 
+/// The parser's reason for a rest element followed by a comma in a pattern
+/// (`[...a,] = 1`, `let {...a, b} = 1`).
+pub(crate) const REST_NOT_LAST: &str = "a rest element must be the last element of a pattern";
+
+/// The parser's reason for a rest element with an initializer in an
+/// assignment pattern (`[...a = 1] = 1`).
+pub(crate) const REST_INITIALIZER: &str = "a rest element may not have an initializer";
+
+/// The parser's reason for an element of an assignment pattern that is
+/// neither a reference nor a pattern (`[1] = 1`, `({a: b()} = 1)`).
+pub(crate) const BAD_DESTRUCTURING_TARGET: &str =
+    "a destructuring assignment target must be a reference or a pattern";
+
 /// A specialized [`Result`](core::result::Result) for engine operations.
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -642,6 +655,21 @@ fn v8_respanned(
                 op,
             )
         }
+        REST_INITIALIZER => {
+            // (From the `...`.)
+            let a = src[..start].windows(3).rposition(|w| w == b"...")?;
+            own("Invalid destructuring assignment target", a, end)
+        }
+        BAD_DESTRUCTURING_TARGET
+        | "a parenthesized destructuring target must be a simple assignment target" => {
+            // (A parenthesized target: the parentheses too.)
+            let (mut a, mut b) = (start, end);
+            while a > 0 && src[a - 1] == b'(' && src.get(b) == Some(&b')') {
+                a -= 1;
+                b += 1;
+            }
+            own("Invalid destructuring assignment target", a, b)
+        }
         "dynamic import requires a specifier argument" if start > 0 && src[start - 1] == b'(' => {
             own("import() requires a specifier", start - 1, start)
         }
@@ -1062,6 +1090,12 @@ fn v8_syntax_message(message: &str, slice: &str, before: &str) -> String {
         "invalid left-hand side in for-in/of (not an assignment target)" => {
             "Invalid left-hand side in for-loop"
         }
+        REST_NOT_LAST => "Rest element must be last element",
+        "invalid target for compound assignment" => "Invalid left-hand side in assignment",
+        "a shorthand property with an initializer (`{ a = … }`) is only valid as a destructuring assignment target" => {
+            "Invalid shorthand property initializer"
+        }
+        BAD_DESTRUCTURING_TARGET | REST_INITIALIZER => "Invalid destructuring assignment target",
         "invalid hexadecimal escape sequence" => "Invalid hexadecimal escape sequence",
         "invalid Unicode escape sequence"
         | "invalid Unicode code-point escape"

@@ -539,7 +539,49 @@ fn deferred_features() {
     assert_eq!(sx("new.target"), "new.target");
     assert!(perr("new.foo").contains("expected `target`"));
     // A non-pattern array element is still an invalid destructuring target.
-    assert!(perr("[a + b] = c").contains("invalid assignment target"));
+    assert!(perr("[a + b] = c").contains(crate::error::BAD_DESTRUCTURING_TARGET));
+}
+
+#[test]
+fn rest_element_must_be_last() {
+    // A rest element followed by a comma — trailing or not — is no pattern,
+    // in an assignment (nested or not), a `for` head or a binding.
+    for src in [
+        "({...a,} = 1)",
+        "({...a, b} = 1)",
+        "({b: {...a,}} = 1)",
+        "[{...a,}] = 1",
+        "[...a,] = 1",
+        "[[...a,]] = 1",
+        "x = ({...a,} = 1)",
+        "for ({...a,} of []) ;",
+        "for ({...a,} in {}) ;",
+        "for ([...a,] of []) ;",
+        "let {...a,} = 1;",
+        "let [...a,] = 1;",
+        "({...a,}) => 1",
+        "([...a,]) => 1",
+        "function f({...a,}){}",
+        "try {} catch ({...a,}) {}",
+    ] {
+        let err = Parser::parse_program(src).expect_err(src);
+        assert!(
+            matches!(&err, crate::Error::Syntax { message, .. } if &**message == crate::error::REST_NOT_LAST),
+            "{src}: {err}"
+        );
+    }
+    // (An object rest names a reference, not a pattern.)
+    assert!(Parser::parse_program("({...{a}} = 1)").is_err());
+    // As literals, they are fine.
+    for src in [
+        "({...a,});",
+        "[...a,];",
+        "({...a, b});",
+        "({...a} = 1)",
+        "[...a] = 1",
+    ] {
+        assert!(Parser::parse_program(src).is_ok(), "{src}");
+    }
 }
 
 #[test]

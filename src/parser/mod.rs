@@ -573,6 +573,11 @@ impl<'src> Parser<'src> {
                     | crate::ast::AssignOp::NullishAssign
             );
             if logical || !left.is_web_compat_call_target() {
+                if op == AssignOp::Assign
+                    && let Some((reason, at)) = validate::pattern_fault(&left)
+                {
+                    return Err(self.err_at(at, reason));
+                }
                 return Err(self.err_at(left.span(), "invalid assignment target"));
             }
         }
@@ -1665,12 +1670,11 @@ impl<'src> Parser<'src> {
     fn parse_array(&mut self) -> Result<Expr> {
         let start = self.expect(TokenKind::LBracket)?.span;
         let mut elements = Vec::new();
-        // Records whether a spread element was immediately followed by a comma.
-        // Valid in an array literal, but an early error if the literal is later
-        // reinterpreted as an array assignment pattern (a rest may not be
-        // followed by a comma). The trailing comma is otherwise dropped, so we
-        // capture it here.
-        let mut rest_trailing_comma = false;
+        // The first spread element followed by a comma. Valid in an array
+        // literal, but an early error if the literal is later reinterpreted as
+        // an array assignment pattern (a rest may not be followed by a comma).
+        // A trailing comma is otherwise dropped, so we capture it here.
+        let mut rest_not_last = None;
         while !self.at(TokenKind::RBracket) {
             if self.at(TokenKind::Comma) {
                 self.bump();
@@ -1680,6 +1684,7 @@ impl<'src> Parser<'src> {
             // An array literal's contents are `[+In]` even inside a `for` header
             // (where `no_in` is set to disambiguate `for (x in y)`): a default
             // initializer like `[ x = 'a' in {} ]` must accept `in`.
+            let dots = self.cur_span();
             let is_spread = self.eat(TokenKind::DotDotDot);
             if is_spread {
                 elements.push(ArrayElement::Spread(
@@ -1691,8 +1696,8 @@ impl<'src> Parser<'src> {
                 ));
             }
             if !self.at(TokenKind::RBracket) {
-                if is_spread {
-                    rest_trailing_comma = true;
+                if is_spread && rest_not_last.is_none() {
+                    rest_not_last = Some(dots.to(self.prev_span()));
                 }
                 self.expect(TokenKind::Comma)?;
             }
@@ -1700,7 +1705,7 @@ impl<'src> Parser<'src> {
         let end = self.expect(TokenKind::RBracket)?.span;
         Ok(Expr::Array {
             elements,
-            rest_trailing_comma,
+            rest_not_last,
             span: start.to(end),
         })
     }
@@ -1712,15 +1717,24 @@ impl<'src> Parser<'src> {
         // An object literal's contents are `[+In]` even inside a `for` header
         // (where `no_in` is set): a value/default like `{ x: y = 'a' in {} }` or
         // shorthand `{ x = 'a' in {} }` must accept `in`.
+        // (The first spread member followed by a comma, as in `parse_array`:
+        // its last token.)
+        let mut rest_not_last = None;
         while !self.at(TokenKind::RBrace) {
             members.push(self.without_no_in(Self::parse_object_member)?);
             if !self.at(TokenKind::RBrace) {
+                if rest_not_last.is_none()
+                    && matches!(members.last(), Some(ObjectMember::Spread { .. }))
+                {
+                    rest_not_last = Some(self.prev_span());
+                }
                 self.expect(TokenKind::Comma)?;
             }
         }
         let end = self.expect(TokenKind::RBrace)?.span;
         Ok(Expr::Object {
             members,
+            rest_not_last,
             span: start.to(end),
         })
     }

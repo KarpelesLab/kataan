@@ -632,10 +632,11 @@ impl<'src> Parser<'src> {
             if self.at(TokenKind::DotDotDot) {
                 let rest_start = self.bump().span;
                 let target = self.parse_binding_target()?;
-                elements.push(ArrayPatternElement::Rest {
-                    span: rest_start.to(self.prev_span()),
-                    target,
-                });
+                let span = rest_start.to(self.prev_span());
+                if self.at(TokenKind::Comma) {
+                    return Err(self.err_at(span, crate::error::REST_NOT_LAST));
+                }
+                elements.push(ArrayPatternElement::Rest { span, target });
                 break; // a rest element must be last
             }
             let el_start = self.cur_span();
@@ -666,6 +667,10 @@ impl<'src> Parser<'src> {
             if self.at(TokenKind::DotDotDot) {
                 self.bump();
                 rest = Some(Box::new(self.parse_binding_target()?));
+                if self.at(TokenKind::Comma) {
+                    // (At the rest's last token, as V8 points.)
+                    return Err(self.err_at(self.prev_span(), crate::error::REST_NOT_LAST));
+                }
                 break; // a rest element must be last
             }
             properties.push(self.parse_object_pattern_prop()?);
@@ -1095,6 +1100,9 @@ impl<'src> Parser<'src> {
         // (`for (f() in x)`) parses in sloppy code and is a runtime ReferenceError;
         // strict mode rejects it in the validator.
         if !expr.is_assignment_target() && !expr.is_web_compat_call_target() {
+            if let Some((reason, at)) = super::validate::pattern_fault(&expr) {
+                return Err(self.err_at(at, reason));
+            }
             return Err(self.err_at(
                 expr.span(),
                 "invalid left-hand side in for-in/of (not an assignment target)",

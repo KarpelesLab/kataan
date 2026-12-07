@@ -657,6 +657,9 @@ impl Validator {
                     // AnnexB web-compat allows a CallExpression for-in/of LHS in
                     // sloppy code (a runtime ReferenceError); it stays a SyntaxError
                     // in strict mode and for every other invalid target.
+                    if let Some((reason, at)) = pattern_fault(e) {
+                        return Err(self.err(at, reason));
+                    }
                     return Err(self.err(e.span(), "invalid for-in/of assignment target"));
                 }
                 if ctx.strict {
@@ -1666,6 +1669,9 @@ impl Validator {
                 let web_compat_call = !logical && !ctx.strict && target.is_web_compat_call_target();
                 if simple_assign {
                     if !is_valid_assign_target(target) && !web_compat_call {
+                        if let Some((reason, at)) = pattern_fault(target) {
+                            return Err(self.err(at, reason));
+                        }
                         return Err(self.err(target.span(), "invalid assignment target"));
                     }
                 } else if !is_simple_update_target(target) && !web_compat_call {
@@ -2584,12 +2590,12 @@ fn is_valid_assign_target(e: &Expr) -> bool {
         Expr::Ident(_) => true,
         Expr::Array {
             elements,
-            rest_trailing_comma,
+            rest_not_last,
             ..
         } => {
             // An `AssignmentRestElement` may not be followed by a comma — even a
             // trailing one (`[...x,]`), which the literal grammar otherwise drops.
-            if *rest_trailing_comma {
+            if rest_not_last.is_some() {
                 return false;
             }
             for (i, el) in elements.iter().enumerate() {
@@ -2611,7 +2617,15 @@ fn is_valid_assign_target(e: &Expr) -> bool {
             }
             true
         }
-        Expr::Object { members, .. } => {
+        Expr::Object {
+            members,
+            rest_not_last,
+            ..
+        } => {
+            // (Likewise an object's `AssignmentRestProperty`: `({...x,} = 1)`.)
+            if rest_not_last.is_some() {
+                return false;
+            }
             for (i, m) in members.iter().enumerate() {
                 match m {
                     ObjectMember::Property { value, .. } => {
@@ -2620,8 +2634,9 @@ fn is_valid_assign_target(e: &Expr) -> bool {
                         }
                     }
                     ObjectMember::Spread { value, .. } => {
-                        // An object rest must be last and a plain reference.
-                        if i + 1 != members.len() || !is_valid_assign_target(value) {
+                        // An object rest must be last and a plain reference
+                        // (no nested pattern: `({...{a}} = 1)`).
+                        if i + 1 != members.len() || !is_simple_update_target(value) {
                             return false;
                         }
                     }
@@ -2644,6 +2659,108 @@ fn is_pattern_element(e: &Expr) -> bool {
             ..
         } => is_valid_assign_target(target),
         _ => is_valid_assign_target(e),
+    }
+}
+
+/// The first fault, in source order, that keeps the object / array literal
+/// `e` from being an assignment pattern, as the parser's reason and its span:
+/// a rest element followed by a comma ([`crate::error::REST_NOT_LAST`]), a
+/// rest element with an initializer, an object rest naming a pattern, or a
+/// target that is no reference ([`crate::error::BAD_DESTRUCTURING_TARGET`]).
+/// `None` when none is found (`e` is valid, or invalid otherwise).
+pub(super) fn pattern_fault(e: &Expr) -> Option<(&'static str, Span)> {
+    use crate::error::{BAD_DESTRUCTURING_TARGET, REST_INITIALIZER, REST_NOT_LAST};
+    // (A target: a reference, or a nested pattern.)
+    fn target(x: &Expr) -> Option<(&'static str, Span)> {
+        match x {
+            Expr::Array { .. } | Expr::Object { .. } => pattern_fault(x),
+            _ if is_simple_update_target(x) => None,
+            _ => Some((BAD_DESTRUCTURING_TARGET, x.span())),
+        }
+    }
+    // (An element: a target, with a `= default` or not.)
+    fn element(x: &Expr) -> Option<(&'static str, Span)> {
+        match x {
+            Expr::Assign {
+                op: crate::ast::AssignOp::Assign,
+                target: t,
+                ..
+            } => target(t),
+            _ => target(x),
+        }
+    }
+    match e {
+        Expr::Array {
+            elements,
+            rest_not_last,
+            ..
+        } => {
+            // (The first spread is the one a comma follows, if any is.)
+            let mut first_spread = true;
+            for el in elements {
+                match el {
+                    crate::ast::ArrayElement::Hole => {}
+                    crate::ast::ArrayElement::Item(x) => {
+                        if let Some(f) = element(x) {
+                            return Some(f);
+                        }
+                    }
+                    crate::ast::ArrayElement::Spread(x) => {
+                        if let Expr::Assign { .. } = x {
+                            return Some((REST_INITIALIZER, x.span()));
+                        }
+                        if let Some(f) = target(x) {
+                            return Some(f);
+                        }
+                        if first_spread && let Some(at) = rest_not_last {
+                            return Some((REST_NOT_LAST, *at));
+                        }
+                        first_spread = false;
+                    }
+                }
+            }
+            None
+        }
+        Expr::Object {
+            members,
+            rest_not_last,
+            ..
+        } => {
+            let mut first_spread = true;
+            for m in members {
+                match m {
+                    ObjectMember::Property {
+                        value,
+                        method: false,
+                        ..
+                    } => {
+                        if let Some(f) = element(value) {
+                            return Some(f);
+                        }
+                    }
+                    ObjectMember::Property { span, .. } | ObjectMember::Accessor { span, .. } => {
+                        return Some((BAD_DESTRUCTURING_TARGET, *span));
+                    }
+                    ObjectMember::Spread { value, .. } => {
+                        if matches!(**value, Expr::Array { .. } | Expr::Object { .. }) {
+                            return Some((
+                                "`...` must be followed by an assignable reference in assignment contexts",
+                                value.span(),
+                            ));
+                        }
+                        if let Some(f) = target(value) {
+                            return Some(f);
+                        }
+                        if first_spread && let Some(at) = rest_not_last {
+                            return Some((REST_NOT_LAST, *at));
+                        }
+                        first_spread = false;
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 

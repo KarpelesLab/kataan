@@ -82,19 +82,23 @@ pub enum Expr {
     /// [`ArrayElement::Hole`].
     Array {
         elements: Vec<ArrayElement>,
-        /// True if a spread element is immediately followed by a comma (a
-        /// trailing comma or further elision). This is harmless in an array
-        /// *literal*, but when the literal is reinterpreted as an
-        /// `ArrayAssignmentPattern` the `AssignmentRestElement` may not be
-        /// followed by a comma, so it is an early Syntax Error there. (An element
-        /// *after* the spread is recorded structurally; only the dangling comma
-        /// would otherwise be lost.)
-        rest_trailing_comma: bool,
+        /// The first spread element followed by a comma (a trailing comma,
+        /// an elision or another element), from its `...` through its
+        /// operand. This is harmless in an array *literal*, but when the
+        /// literal is reinterpreted as an `ArrayAssignmentPattern` the
+        /// `AssignmentRestElement` may not be followed by a comma, so it is an
+        /// early Syntax Error there. (A dangling comma would otherwise be
+        /// lost.)
+        rest_not_last: Option<Span>,
         span: Span,
     },
     /// An object literal, e.g. `{ a: 1, b, ...rest }`.
     Object {
         members: Vec<ObjectMember>,
+        /// The last token of the first spread member followed by a comma: as
+        /// for [`Expr::Array`]'s, an early Syntax Error once the literal is
+        /// reinterpreted as an `ObjectAssignmentPattern` (`({...a,} = 1)`).
+        rest_not_last: Option<Span>,
         span: Span,
     },
 
