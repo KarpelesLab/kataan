@@ -316,7 +316,52 @@ impl Captures {
     }
 }
 
+/// Whether compiling `node` could fail where parsing it did not: a counted
+/// repeat (`{n}`, `{n,m}`, which expands into copies that may outgrow the
+/// program budget) or a `v`-mode class (a negated one may not contain
+/// strings, which the compiler checks).
+fn may_fail_compile(node: &parser::Node) -> bool {
+    use parser::Node;
+    match node {
+        Node::ClassSet { .. } => true,
+        Node::Repeat {
+            inner, min, max, ..
+        } => *min > 1 || max.is_some_and(|m| m > 1) || may_fail_compile(inner),
+        Node::Group { inner, .. }
+        | Node::Modifier { inner, .. }
+        | Node::Look { inner, .. }
+        | Node::LookBehind { inner, .. } => may_fail_compile(inner),
+        Node::Concat(nodes) | Node::Alt(nodes) => nodes.iter().any(may_fail_compile),
+        Node::Empty
+        | Node::Char(_)
+        | Node::Any
+        | Node::Class { .. }
+        | Node::Start
+        | Node::End
+        | Node::WordBoundary { .. }
+        | Node::Backref(_)
+        | Node::NamedBackref(_) => false,
+    }
+}
+
 impl Regex {
+    /// Checks `pattern` with `flags` as [`Regex::new`] would, failing with
+    /// the same error, without building the matcher when it need not: a
+    /// regular expression literal is checked when its script is parsed (an
+    /// early `SyntaxError`) and compiled only when it is first evaluated.
+    pub fn validate(pattern: &str, flags: &str) -> Result<(), RegexError> {
+        let parsed = Flags::parse(flags)?;
+        let (ast, _, group_names) = parser::parse(pattern, parsed.unicode, parsed.unicode_sets)?;
+        // Without counted repeats a program grows with the pattern, a few
+        // instructions a character: only a long pattern could outgrow the
+        // budget.
+        if may_fail_compile(&ast) || pattern.len() > crate::limits::DEFAULT_REGEX_MAX_PROG_SIZE / 8
+        {
+            compile::compile(&ast, &group_names, parsed.unicode)?;
+        }
+        Ok(())
+    }
+
     /// Compiles `pattern` with the given `flags` string.
     pub fn new(pattern: &str, flags: &str) -> Result<Regex, RegexError> {
         let flags = Flags::parse(flags)?;

@@ -1335,3 +1335,31 @@ fn end_anchored_runs_stay_linear() {
     let n = spaces.len();
     assert_eq!(re(r"\s+$", "").find_in_u16(&spaces, 0), Some((n - 3, n)));
 }
+
+/// `validate` (a regex literal's parse-time check) fails exactly where
+/// `new` does, with the same message, though it builds no matcher.
+#[test]
+fn validate_agrees_with_new() {
+    let long = "ab".repeat(8_000);
+    for (src, flags) in [
+        ("a+b*c?", ""),
+        ("(a|b)\\1", ""),
+        ("x{2,5}", ""),
+        ("a{60000}b{60000}", ""),
+        ("(?:ab){50000}", ""),
+        ("[^\\q{ab}]", "v"),
+        ("[\\q{ab}]", "v"),
+        ("[", ""),
+        ("a", "gg"),
+        ("a", "uv"),
+        ("\\p{Letter}", "u"),
+        ("(?<n>a)\\k<m>", ""),
+        (long.as_str(), "i"),
+    ] {
+        let new = Regex::new(src, flags)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        let checked = Regex::validate(src, flags).map_err(|e| e.to_string());
+        assert_eq!(new, checked, "/{src}/{flags}");
+    }
+}

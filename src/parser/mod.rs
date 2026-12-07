@@ -1302,8 +1302,10 @@ impl<'src> Parser<'src> {
                 // A regex *literal* is validated at parse time: an invalid pattern
                 // or invalid/duplicate flags is an early (parse-phase) SyntaxError,
                 // per `RegExp` literal evaluation. Running the regex engine's own
-                // parser/compiler here surfaces the same diagnostics the runtime
-                // `new RegExp(...)` path produces, but at the Parse phase. (Lazily
+                // checks here (`Regex::validate`: its parser, and its compiler
+                // only where that can fail) surfaces the same diagnostics the
+                // runtime `new RegExp(...)` path produces, but at the Parse
+                // phase; the matcher is built when the literal runs. (Lazily
                 // compiled literals would otherwise never be validated until first
                 // matched.) Gated on the `regex` feature: without it there is no
                 // engine to validate against and the lenient behavior is kept.
@@ -1312,7 +1314,7 @@ impl<'src> Parser<'src> {
                 // rejecting the literal at parse, so a never-matched such literal
                 // keeps working. Only genuine syntax errors fail the parse.
                 #[cfg(feature = "regex")]
-                if let Err(e) = crate::regex::Regex::new(&pattern_str, flags)
+                if let Err(e) = crate::regex::Regex::validate(&pattern_str, flags)
                     && !e.is_unsupported()
                 {
                     return Err(self.err_at(tok.span, alloc::format!("{e}")));
