@@ -2782,7 +2782,16 @@ fn generic_refuses(op: &crate::nbvm::Op) -> Option<&'static str> {
         // call depth is shallow, else a hand-back to the trampoline, see
         // `GenericOp::CallValue::tail`.)
         Op::TailCallThis { .. } => Some("tail call"),
-        Op::DirectEval { .. } | Op::Env { .. } => Some("direct eval / environment"),
+        // A direct `eval` runs code that can declare in the caller's scope
+        // and names the caller's frame; every other environment op only
+        // reads its operand registers, calls the host and writes its
+        // named registers (`Op::Env`'s registers are all it touches: the
+        // bindings live in the environment objects, not in the frame), so
+        // it is handed back to its interpreter arm like any other op —
+        // which compiles a CommonJS module's body (a `Function` built as
+        // eval code, whose free names are environment loads).
+        Op::DirectEval { .. } => Some("direct eval"),
+        Op::Env { kind, .. } if *kind == crate::nbvm::EK_EVAL => Some("direct eval"),
         _ => None,
     }
 }

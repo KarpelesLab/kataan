@@ -362,7 +362,10 @@ pub(crate) fn refusal(ops: &[Op], is_async: bool, is_generator: bool) -> Option<
             | Op::TailSpreadGuard { .. }
             | Op::TailMethodGuard { .. } => "tail call",
             Op::InlineGuard { .. } | Op::InlineLeave => "inlined activation",
-            Op::DirectEval { .. } | Op::Env { .. } => "direct eval / environment",
+            // (Every other environment op is handed back: see
+            // `jit::generic_refuses`.)
+            Op::DirectEval { .. } => "direct eval",
+            Op::Env { kind, .. } if *kind == crate::nbvm::EK_EVAL => "direct eval",
             Op::Jump { target }
             | Op::JumpIfFalse { target, .. }
             | Op::PushHandler { target, .. }
