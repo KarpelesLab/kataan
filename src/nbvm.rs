@@ -17614,6 +17614,8 @@ pub(crate) struct FnRefs {
     pub(crate) nested: NameSet,
     /// Its free variables.
     pub(crate) free: NameSet,
+    /// The names it binds (parameters and its own declarations).
+    pub(crate) bound: NameSet,
 }
 
 /// The [`FnRefs`] of the function with `params` and `body`: computed once
@@ -17666,6 +17668,7 @@ fn fn_refs_scan(params: &[crate::ast::Param], body: &[Stmt]) -> FnRefs {
         direct,
         nested,
         free,
+        bound,
     }
 }
 
@@ -17768,9 +17771,10 @@ fn stmt_can_exit_abruptly(s: &Stmt) -> bool {
 fn captured_names(params: &[crate::ast::Param], body: &[Stmt]) -> BTreeSet<String> {
     // (A closure in a parameter default captures too: `(a, g = () => a) => …`.)
     let refs = fn_refs(params, body);
-    bound_names(params, body)
-        .into_iter()
+    refs.bound
+        .iter()
         .filter(|n| refs.nested.contains(n))
+        .map(String::from)
         .collect()
 }
 
@@ -19623,6 +19627,10 @@ impl Compiler {
         // them strictly left to right (`param_tdz`).
         let mut param_tdz = false;
         for (i, p) in params.iter().enumerate() {
+            // (A plain name without a default references nothing.)
+            if p.default.is_none() && matches!(p.target, BindingTarget::Ident(_)) {
+                continue;
+            }
             let mut later = NameSet::new();
             for q in &params[i..] {
                 pattern_names(&q.target, &mut later);
