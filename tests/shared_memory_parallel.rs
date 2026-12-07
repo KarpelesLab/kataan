@@ -105,7 +105,9 @@ fn parse_sum_run(out: &str) -> (u64, u64) {
 #[test]
 fn disjoint_slice_sum_scales_with_workers() {
     const LEN: usize = 1 << 20;
-    const REPS: usize = 6;
+    // (A worker script's top-level loop runs compiled, ~1 ns an element:
+    // enough repetitions that the split, not the start-up, is measured.)
+    const REPS: usize = 120;
     let expected: u64 = (0..LEN as u64).map(|i| i & 1023).sum::<u64>() * REPS as u64;
     let mut times = Vec::new();
     for workers in [1usize, 2, 4] {
