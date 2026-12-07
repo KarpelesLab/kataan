@@ -1816,6 +1816,10 @@ const N_WASM_SUSPENDING: u16 = 1908;
 const N_WASM_PROMISING_CALL: u16 = 1909;
 const N_WASM_JSPI_FULFILLED: u16 = 1910;
 const N_WASM_JSPI_REJECTED: u16 = 1911;
+/// Type reflection: `new WebAssembly.Function(type, callable)` and
+/// `WebAssembly.Function.prototype.type()`.
+const N_WASM_FUNCTION: u16 = 1912;
+const N_WASM_FUNC_TYPE: u16 = 1913;
 /// A decorator context's `addInitializer` (bound to its state object).
 const N_DEC_ADD_INIT: u16 = 1510;
 /// A decorator access object's `get` (bound to its state object).
@@ -2579,6 +2583,7 @@ fn is_native_constructor(id: u16) -> bool {
             | N_WASM_MEMORY
             | N_WASM_TABLE
             | N_WASM_SUSPENDING
+            | N_WASM_FUNCTION
             | N_WASM_TAG
             | N_WASM_EXCEPTION
             | N_INTL_NUMBER_FORMAT
@@ -4872,6 +4877,7 @@ impl Interp {
                 ("SuspendError", N_WASM_SUSPEND_ERROR),
                 ("promising", N_WASM_PROMISING),
                 ("Suspending", N_WASM_SUSPENDING),
+                ("Function", N_WASM_FUNCTION),
             ],
         );
         // A minimal `Object.prototype` carrying the methods commonly invoked via

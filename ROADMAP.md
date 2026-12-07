@@ -520,10 +520,10 @@ exception handling, threads, multi-memory, typed function references, GC
 and memory64 included — is wired in and fully passes (66,103 / 66,103
 commands); the JS API boundary is live, with real interface objects and
 shared memories that work across `$262.agent` workers, and is gated by the
-web-platform-tests `wasm/jsapi` suite (1,066 / 1,082 subtests — JS String
+web-platform-tests `wasm/jsapi` suite (1,082 / 1,082 subtests — JS String
 Builtins, JS Promise Integration, resizable memory buffers and the exotic
-GC objects included; only the unimplemented `WebAssembly.Function` /
-type-reflection file remains); the shared store is garbage-collected (GC
+GC objects and the type-reflection `WebAssembly.Function` included; the
+ledger is empty); the shared store is garbage-collected (GC
 structs and arrays with it), and linear memory counts as memory pressure. WASI preview1 runs real `.wasm` CLIs
 (`kataan wasm`, `node:wasi`), capability-confined, passing 71/72 of the
 official WASI test suite's preview1 tests.**
@@ -748,10 +748,10 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
   under the streams suite's `testharness.js` (which gained `setup(fn)`,
   `assert_implements`, `assert_not_own_property`), each file's `META:
   script` helpers (`wasm-module-builder.js`, …) loaded from the tree, gated
-  by the ledger `tests/wasm-wpt-status.txt`: **1,066 / 1,082 subtests
+  by the ledger `tests/wasm-wpt-status.txt` (empty): **1,082 / 1,082 subtests
   pass** — constructor 347/347, global 145/145, instance 142/142, table
   95/95, module 49/49, js-string 46/46, gc 36/36, exception 22/22, tag
-  14/14, memory 72/72, jspi 21/21, top level 77/77, function 0/16. What
+  14/14, memory 72/72, jspi 21/21, top level 77/77, function 16/16. What
   the suite fixed:
   `validate`/`compile`/`Module`/`instantiate` take only a `BufferSource`
   (a `DataView` too; a plain array is a `TypeError` — the in-repo test262
@@ -764,6 +764,12 @@ What it took (the engine was rebuilt; `src/wasm_rt/`):
   type-reflection `minimum` alternative to `initial`; `Table`'s
   `set`/`grow` tell a missing value from an explicit `undefined`; type
   reflection `type()` on `Global`, `Memory`, `Table`, `Tag`;
+  `new WebAssembly.Function({parameters, results}, callable)` makes a host
+  function in the store and returns its Exported Function (so it links as
+  an import with no JS hop and `table.get` hands back the same object);
+  every Exported Function inherits `WebAssembly.Function.prototype` (whose
+  `type()` reflects `{parameters, results}`), which chains to
+  `Function.prototype`, and `WebAssembly.Function` itself extends `Function`;
   `Exception.getArg` range errors; `traceStack: true` captures the engine's
   real stack (the one an `Error` made there carries); `customSections`
   compares names as code units; `WebAssembly.Module` extends
@@ -944,10 +950,11 @@ Remaining:
   when wasm or another agent grows it meanwhile (its `byteLength` is
   always current); a structured-cloned memory buffer arrives as an
   ordinary (non-memory) `SharedArrayBuffer`.
-- **JS API edges** (the WPT ledger's remaining 16): `WebAssembly.Function`
-  and function type reflection (16 — the js-types proposal is not
-  implemented: Exported Functions keep `Function.prototype`, as the
-  current spec says).
+- **JS API edges:** `WebAssembly.Function` follows the type-reflection
+  proposal (Exported Functions inherit `WebAssembly.Function.prototype`,
+  where the JS API spec without it keeps `Function.prototype`); its value
+  types are the numeric ones plus `externref`/`funcref`/`anyref` (no
+  concrete `(ref $t)` types can be named from JS).
 - **Store lifetime:** a minor collection frees only entities whose wrappers
   died young (external pressure always forces a full one). Exceptions thrown
   inside one long wasm call accumulate until the next collection; memory

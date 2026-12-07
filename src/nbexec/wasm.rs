@@ -579,6 +579,10 @@ impl Interp {
         let arity = st.func_type(addr).map_or(0, |t| t.params.len() as u32);
         let name = alloc::format!("{}", index.unwrap_or(addr));
         self.install_fn_name_length(f, &name, arity);
+        // Type reflection: every Exported Function is a `WebAssembly.Function`.
+        if let Some(proto) = self.wasm_interface_proto("Function") {
+            self.realm.set_object_proto(f, Some(proto));
+        }
         self.wasm.func_objs.insert(addr, f);
         f
     }
@@ -3106,8 +3110,9 @@ impl Interp {
         // (name, [(accessor, getter id, setter id)], [(method, id, length)])
         type Accessor = (&'static str, u16, Option<u16>);
         type Method = (&'static str, u16, u32);
-        let ifaces: [(&str, &[Accessor], &[Method]); 8] = [
+        let ifaces: [(&str, &[Accessor], &[Method]); 9] = [
             ("Module", &[], &[]),
+            ("Function", &[], &[("type", N_WASM_FUNC_TYPE, 0)]),
             ("Suspending", &[], &[]),
             ("Tag", &[], &[("type", N_WASM_TAG_TYPE, 0)]),
             (
@@ -3158,9 +3163,23 @@ impl Interp {
             else {
                 continue;
             };
-            let proto = self.realm.new_object_with_proto(Some(obj_proto));
+            // `WebAssembly.Function` extends the global `Function` (its
+            // prototype chains to `Function.prototype`).
+            let js_function = (name == "Function")
+                .then(|| self.current.get("Function").and_then(|v| v.as_handle()))
+                .flatten()
+                .map(Handle::from_raw);
+            let parent = js_function
+                .and_then(|f| self.realm.get_property(f, "prototype"))
+                .and_then(|v| v.as_handle())
+                .map_or(obj_proto, Handle::from_raw);
+            let proto = self.realm.new_object_with_proto(Some(parent));
             self.realm
                 .set_hidden_property(proto, "constructor", NanBox::handle(ctor.to_raw()));
+            if let Some(f) = js_function {
+                self.realm.set_object_proto(ctor, Some(f));
+                self.install_fn_name_length(ctor, "Function", 2);
+            }
             for &(attr, get_id, set_id) in accessors {
                 let getter = self.realm.new_bound_native(get_id, proto);
                 self.install_fn_name_length(getter, &alloc::format!("get {attr}"), 0);
@@ -3243,6 +3262,7 @@ impl Interp {
             N_WASM_TAG => "Tag",
             N_WASM_EXCEPTION => "Exception",
             N_WASM_SUSPENDING => "Suspending",
+            N_WASM_FUNCTION => "Function",
             _ => "Global",
         };
         let default = self.wasm_interface_proto(name);
@@ -3278,6 +3298,7 @@ impl Interp {
                 return Ok(o);
             }
             N_WASM_TABLE => self.wasm_construct_table(args)?,
+            N_WASM_FUNCTION => self.wasm_construct_function(args)?,
             _ => self.wasm_construct_global(args)?,
         };
         // A fresh wrapper (a new store entity): give it `new_target`'s prototype.
@@ -3298,6 +3319,12 @@ impl Interp {
         this: NanBox,
         args: &[NanBox],
     ) -> Result<NanBox, ExecError> {
+        if id == N_WASM_FUNC_TYPE {
+            let Some(addr) = self.wasm_exported_func_addr(this) else {
+                return Err(self.wasm_type_error("receiver is not a WebAssembly.Function"));
+            };
+            return Ok(self.wasm_func_type_reflect(addr));
+        }
         let (slot, what) = match id {
             N_WASM_GLOBAL_GET | N_WASM_GLOBAL_SET | N_WASM_GLOBAL_TYPE => {
                 (WASM_GLOBAL_ADDR, "Global")
@@ -3352,6 +3379,95 @@ impl Interp {
                 .unwrap_or(NanBox::undefined())),
             _ => self.wasm_table_native(id, h, args),
         }
+    }
+
+    /// `WebAssembly.Function.prototype.type()`: a fresh `{ parameters,
+    /// results }` of the function's value-type names.
+    fn wasm_func_type_reflect(&mut self, addr: u32) -> NanBox {
+        let ty = self.wasm.store.func_type(addr).cloned().unwrap_or_default();
+        let obj = self.realm.new_object();
+        for (key, list) in [("parameters", &ty.params), ("results", &ty.results)] {
+            let names: Vec<NanBox> = list
+                .iter()
+                .map(|t| self.new_str(val_type_name(*t)))
+                .collect();
+            let arr = self.realm.new_array(names);
+            self.realm
+                .set_property(obj, key, NanBox::handle(arr.to_raw()));
+        }
+        NanBox::handle(obj.to_raw())
+    }
+
+    /// `new WebAssembly.Function(type, callable)` (type reflection): a host
+    /// function of `type` calling `callable`, returned as its Exported
+    /// Function (so it links into imports and tables without a JS hop and
+    /// `table.get` hands back this very object). `type` is a WebIDL
+    /// `FunctionType` dictionary (`parameters` then `results`, both
+    /// required sequences of value-type names); `callable` must be callable.
+    fn wasm_construct_function(&mut self, args: &[NanBox]) -> Result<NanBox, ExecError> {
+        if args.len() < 2 {
+            return Err(self.wasm_type_error("WebAssembly.Function: expected 2 arguments"));
+        }
+        let desc = args[0];
+        // A dictionary converts from `undefined`/`null` too (then a required
+        // member is missing); any other non-object is a TypeError.
+        let dh = if desc.is_undefined() || desc.is_null() {
+            None
+        } else {
+            Some(
+                desc.as_handle()
+                    .map(Handle::from_raw)
+                    .filter(|_| self.is_object_value(desc))
+                    .ok_or_else(|| {
+                        self.wasm_type_error("WebAssembly.Function: type must be an object")
+                    })?,
+            )
+        };
+        let mut lists: [Vec<ValType>; 2] = [Vec::new(), Vec::new()];
+        for (i, key) in ["parameters", "results"].into_iter().enumerate() {
+            let v = match dh {
+                Some(h) => self.read_member(h, key)?,
+                None => NanBox::undefined(),
+            };
+            if v.is_undefined() {
+                return Err(self.wasm_type_error(&alloc::format!(
+                    "WebAssembly.Function: type.{key} is required"
+                )));
+            }
+            let what = alloc::format!("WebAssembly.Function: type.{key}");
+            for e in self.wasm_sequence(v, &what)? {
+                let s = self.coerce_to_string(e)?;
+                let t = match s.as_str() {
+                    "v128" => ValType::V128,
+                    s => parse_val_type(s).ok_or_else(|| {
+                        self.wasm_type_error(&alloc::format!(
+                            "WebAssembly.Function: invalid value type '{s}'"
+                        ))
+                    })?,
+                };
+                lists[i].push(t);
+            }
+        }
+        let callable = args[1];
+        if !callable
+            .as_handle()
+            .is_some_and(|h| self.is_callable(Handle::from_raw(h)))
+        {
+            return Err(self.wasm_type_error("WebAssembly.Function: callable must be a function"));
+        }
+        let [params, results] = lists;
+        let ty = FuncType { params, results };
+        let id = if let Some(id) = self.wasm.host_free.pop() {
+            self.wasm.host_fns[id as usize] = (callable, FuncType::default());
+            id
+        } else {
+            self.wasm.host_fns.push((callable, FuncType::default()));
+            (self.wasm.host_fns.len() - 1) as u32
+        };
+        let a = self.wasm.store.alloc_host_func(ty, id);
+        let ty = self.wasm.store.func_type(a).cloned().unwrap_or_default();
+        self.wasm.host_fns[id as usize].1 = ty;
+        Ok(NanBox::handle(self.wasm_func_object(a).to_raw()))
     }
 
     /// The type reflection proposal's `type()`: a fresh descriptor object,

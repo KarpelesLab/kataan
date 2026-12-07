@@ -1419,6 +1419,7 @@ impl Interp {
                     | N_WASM_MEM_TYPE
                     | N_WASM_TABLE_TYPE
                     | N_WASM_TAG_TYPE
+                    | N_WASM_FUNC_TYPE
             ) {
                 return self.wasm_proto_call(id, this_val, args);
             }
@@ -2406,6 +2407,7 @@ impl Interp {
                 | N_WASM_TAG
                 | N_WASM_EXCEPTION
                 | N_WASM_SUSPENDING
+                | N_WASM_FUNCTION
         ) {
             return self.wasm_construct(id, callee, native_new_target, args);
         }

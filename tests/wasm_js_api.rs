@@ -644,12 +644,49 @@ fn exports_object_is_frozen_with_a_null_prototype() {
          // one object per function, whichever way it is reached.
          r.push(e.a.name, e.a.length, e.b.name, e.b.length, e.a === e.a2,
                 e.t.get(0) === e.a, e.t.get(1) === e.b,
-                Object.getPrototypeOf(e.a) === Function.prototype);
+                Object.getPrototypeOf(e.a) === WebAssembly.Function.prototype,
+                e.a instanceof Function);
          try { new e.a(); r.push('constructed'); } catch (x) { r.push(x instanceof TypeError); }
          r.join(',')";
     assert_eq!(
         run(&[m], src),
-        "true,true,a/b/a2/t,true,function,0,2,1,0,true,true,true,true,true"
+        "true,true,a/b/a2/t,true,function,0,2,1,0,true,true,true,true,true,true"
+    );
+}
+
+#[test]
+fn webassembly_function_type_reflection() {
+    // `new WebAssembly.Function(type, callable)` is a host function in the
+    // store: it links as an import without a JS hop, goes in tables as
+    // itself, and reflects its type; exported functions reflect theirs.
+    let m = r#"(module
+        (import "m" "f" (func $f (param i32 i32) (result i32)))
+        (func (export "g") (param i32) (result i32)
+          (call $f (local.get 0) (i32.const 10)))
+        (export "f" (func $f)))"#;
+    let src = "const F = WebAssembly.Function;
+         const add = new F({parameters: ['i32', 'i32'], results: ['i32']}, (a, b) => a + b);
+         const inst = new WebAssembly.Instance(new WebAssembly.Module(M0), {m: {f: add}});
+         const r = [F.name, F.length, Object.getPrototypeOf(F) === Function,
+                    Object.getPrototypeOf(F.prototype) === Function.prototype,
+                    add(2, 3), inst.exports.g(5), inst.exports.f === add,
+                    JSON.stringify(inst.exports.g.type())];
+         const t = new WebAssembly.Table({element: 'anyfunc', initial: 1});
+         t.set(0, add);
+         r.push(t.get(0) === add);
+         for (const bad of [() => F({parameters: [], results: []}, () => 0),
+                            () => new F({parameters: []}, () => 0),
+                            () => new F({parameters: ['x'], results: []}, () => 0),
+                            () => new F({parameters: [], results: []}, {}),
+                            () => new add(),
+                            () => F.prototype.type.call(() => 0)]) {
+           try { bad(); r.push('no throw'); } catch (x) { r.push(x instanceof TypeError); }
+         }
+         r.join(',')";
+    assert_eq!(
+        run(&[m], src),
+        "Function,2,true,true,5,15,true,{\"parameters\":[\"i32\"],\"results\":[\"i32\"]},\
+         true,true,true,true,true,true,true"
     );
 }
 

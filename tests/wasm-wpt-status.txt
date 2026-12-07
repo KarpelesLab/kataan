@@ -1,18 +1,2 @@
 # Known-failing WPT wasm/jsapi subtests (tests/wasm_wpt.rs). Regenerate with
 # `WPT_BLESS=1 cargo test --test wasm_wpt`.
-wasm/jsapi/function/call.tentative.any.js :: test calling function
-wasm/jsapi/function/call.tentative.any.js :: test constructing function
-wasm/jsapi/function/constructor.tentative.any.js :: name
-wasm/jsapi/function/constructor.tentative.any.js :: length
-wasm/jsapi/function/constructor.tentative.any.js :: Too few arguments
-wasm/jsapi/function/constructor.tentative.any.js :: Calling
-wasm/jsapi/function/constructor.tentative.any.js :: construct with JS function
-wasm/jsapi/function/constructor.tentative.any.js :: fail with missing results
-wasm/jsapi/function/constructor.tentative.any.js :: fail with missing parameters
-wasm/jsapi/function/constructor.tentative.any.js :: fail with non-string parameters & results
-wasm/jsapi/function/constructor.tentative.any.js :: fail with non-existent parameter and result type
-wasm/jsapi/function/constructor.tentative.any.js :: fail with non-function object
-wasm/jsapi/function/constructor.tentative.any.js :: fail to construct with non-callable object
-wasm/jsapi/function/table.tentative.any.js :: Test insertion into table
-wasm/jsapi/function/type.tentative.any.js :: Check empty results and parameters
-wasm/jsapi/function/type.tentative.any.js :: Check all types
