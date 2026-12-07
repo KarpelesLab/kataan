@@ -258,15 +258,19 @@ fn b64_decode(s: &[u8]) -> Vec<u8> {
     out
 }
 
+/// [`encode_str`] of a string whose UTF-16 length `units` is known.
+fn encode_str_units(s: &[u8], enc: Enc, units: usize) -> Vec<u8> {
+    match enc {
+        Enc::Utf16le => wtf8_to_utf16le(s, Some(units)),
+        _ => encode_str(s, enc),
+    }
+}
+
 /// The bytes of the string (WTF-8 `s`) under `enc`.
 pub(crate) fn encode_str(s: &[u8], enc: Enc) -> Vec<u8> {
     match enc {
         Enc::Utf8 => wtf8_to_utf8(s),
-        Enc::Utf16le => {
-            let mut out = Vec::with_capacity(s.len() * 2);
-            for_each_unit(s, |u| out.extend_from_slice(&u.to_le_bytes()));
-            out
-        }
+        Enc::Utf16le => wtf8_to_utf16le(s, None),
         Enc::Latin1 | Enc::Ascii => {
             if s.is_ascii() {
                 return s.to_vec();
@@ -280,16 +284,100 @@ pub(crate) fn encode_str(s: &[u8], enc: Enc) -> Vec<u8> {
     }
 }
 
+/// Whether the UTF-16 unit `u` takes three bytes in WTF-8 and is no
+/// surrogate (U+0800..U+D7FF, U+E000..U+FFFF: most of the BMP, CJK
+/// included).
+#[inline]
+fn three_byte_unit(u: u16) -> bool {
+    u >= 0x800 && !(0xD800..0xE000).contains(&u)
+}
+
+/// WTF-8 → UTF-16LE bytes, of `units` UTF-16 units when known. The output
+/// is reserved once at its exact size (else counted: one unit per byte
+/// that is not a continuation, two for a 4-byte sequence) and never
+/// zeroed. The input is walked in 32-byte windows: an all-ASCII one starts
+/// a bulk run (eight bytes a step, one exact-length extend); otherwise
+/// the window goes one sequence at a time, with a long run of 3-byte
+/// sequences (most of the BMP, CJK included) converted in bulk too. (No
+/// per-character lookahead: on text that changes class every few
+/// characters it costs more in mispredicted branches than it saves.)
+fn wtf8_to_utf16le(s: &[u8], units: Option<usize>) -> Vec<u8> {
+    // (Counted in blocks with a narrow sum, which vectorizes.)
+    let units = units.unwrap_or_else(|| {
+        s.chunks(4096)
+            .map(|c| {
+                usize::from(c.iter().fold(0u16, |a, &b| {
+                    a + u16::from((b as i8) >= -64) + u16::from(b >= 0xF0)
+                }))
+            })
+            .sum()
+    });
+    let ascii = |q: &[u8]| q.iter().fold(0u8, |a, &b| a | b) < 0x80;
+    let mut out: Vec<u8> = Vec::with_capacity(units * 2);
+    let mut i = 0;
+    while i < s.len() {
+        let end = (i + 32).min(s.len());
+        if end - i == 32 && ascii(&s[i..end]) {
+            let mut e = end;
+            while s.get(e..e + 8).is_some_and(ascii) {
+                e += 8;
+            }
+            out.extend(s[i..e].iter().flat_map(|&b| [b, 0]));
+            i = e;
+            continue;
+        }
+        let at = |k: usize| u16::from(s.get(k).copied().unwrap_or(0) & 0x3F);
+        while i < end {
+            let c = s[i];
+            if c < 0x80 {
+                out.extend_from_slice(&[c, 0]);
+                i += 1;
+            } else if c < 0xE0 {
+                out.extend_from_slice(&((u16::from(c & 0x1F) << 6) | at(i + 1)).to_le_bytes());
+                i += 2;
+            } else if c < 0xF0 {
+                // (WTF-8 keeps a lone surrogate as its 3-byte form, which
+                // is its unit.)
+                if s.get(i + 21).is_some_and(|&b| b & 0xF0 == 0xE0) {
+                    // Likely a long run (the eighth sequence is one too).
+                    let (seqs, _) = s[i..].as_chunks::<3>();
+                    let k = seqs.iter().take_while(|q| q[0] & 0xF0 == 0xE0).count();
+                    out.extend(seqs[..k].iter().flat_map(|q| {
+                        let u = (u16::from(q[0] & 0x0F) << 12)
+                            | (u16::from(q[1] & 0x3F) << 6)
+                            | u16::from(q[2] & 0x3F);
+                        u.to_le_bytes()
+                    }));
+                    i += 3 * k;
+                    break;
+                }
+                out.extend_from_slice(
+                    &((u16::from(c & 0x0F) << 12) | (at(i + 1) << 6) | at(i + 2)).to_le_bytes(),
+                );
+                i += 3;
+            } else {
+                let (cp, n) = crate::wtf8::decode_code_point(s, i);
+                i += n.max(1);
+                let v = cp.wrapping_sub(0x1_0000);
+                out.extend_from_slice(&((0xD800 | (v >> 10)) as u16).to_le_bytes());
+                out.extend_from_slice(&((0xDC00 | (v & 0x3FF)) as u16).to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
 /// UTF-16LE bytes (an odd last byte ignored) → WTF-8 (a pair combines; a
-/// lone surrogate stays), with the number of UTF-16 code units. Written
-/// into a buffer sized for the worst case (3 bytes a unit): ASCII four
-/// units at a time, runs of 3-byte characters (most of the BMP) in a
-/// tight loop.
+/// lone surrogate stays), with the number of UTF-16 code units. The output
+/// is reserved for the worst case (3 bytes a unit) but never zeroed, and
+/// filled a block at a time: four ASCII units, or eight 3-byte units (most
+/// of the BMP, CJK included), checked and converted together; anything
+/// else one unit (or pair) at a time.
 fn utf16le_to_wtf8(b: &[u8]) -> (Vec<u8>, usize) {
     let (units, _) = b.as_chunks::<2>();
     let n = units.len();
-    let mut out = vec![0u8; n * 3];
-    let (mut i, mut o) = (0, 0);
+    let mut out = Vec::with_capacity(n * 3);
+    let mut i = 0;
     while let Some(&unit) = units.get(i) {
         let u = u16::from_le_bytes(unit);
         if u < 0x80 {
@@ -298,43 +386,57 @@ fn utf16le_to_wtf8(b: &[u8]) -> (Vec<u8>, usize) {
                 if w & 0xFF80_FF80_FF80_FF80 != 0 {
                     break;
                 }
-                if let Some(d) = out.get_mut(o..o + 4) {
-                    d.copy_from_slice(&[q[0], q[2], q[4], q[6]]);
-                }
-                o += 4;
+                out.extend_from_slice(&[q[0], q[2], q[4], q[6]]);
                 i += 4;
             }
             while let Some(&[lo, 0]) = units.get(i)
                 && lo < 0x80
             {
-                out[o] = lo;
-                o += 1;
+                out.push(lo);
                 i += 1;
             }
             continue;
         }
-        if u >= 0x800 && !(0xD800..0xE000).contains(&u) {
-            let mut k = 0;
-            for (d, &[lo, hi]) in out[o..].as_chunks_mut::<3>().0.iter_mut().zip(&units[i..]) {
-                let u = u16::from_le_bytes([lo, hi]);
-                if u < 0x800 || (0xD800..0xE000).contains(&u) {
+        if three_byte_unit(u) {
+            // (Blocks only when the run likely lasts: its eighth unit is
+            // one too.)
+            while let Some(blk) = units
+                .get(i..i + 8)
+                .filter(|b| three_byte_unit(u16::from_le_bytes(b[7])))
+            {
+                let mut d = [0u8; 24];
+                let mut ok = true;
+                for (d, &[lo, hi]) in d.as_chunks_mut::<3>().0.iter_mut().zip(blk) {
+                    let u = u16::from_le_bytes([lo, hi]);
+                    ok &= three_byte_unit(u);
+                    d[0] = 0xE0 | (u >> 12) as u8;
+                    d[1] = 0x80 | ((u >> 6) & 0x3F) as u8;
+                    d[2] = 0x80 | (u & 0x3F) as u8;
+                }
+                if !ok {
                     break;
                 }
-                d[0] = 0xE0 | (u >> 12) as u8;
-                d[1] = 0x80 | ((u >> 6) & 0x3F) as u8;
-                d[2] = 0x80 | (u & 0x3F) as u8;
-                k += 1;
+                out.extend_from_slice(&d);
+                i += 8;
             }
-            i += k;
-            o += 3 * k;
+            while let Some(&unit) = units.get(i) {
+                let u = u16::from_le_bytes(unit);
+                if !three_byte_unit(u) {
+                    break;
+                }
+                out.extend_from_slice(&[
+                    0xE0 | (u >> 12) as u8,
+                    0x80 | ((u >> 6) & 0x3F) as u8,
+                    0x80 | (u & 0x3F) as u8,
+                ]);
+                i += 1;
+            }
             continue;
         }
         let u = u32::from(u);
         i += 1;
         if u < 0x800 {
-            out[o] = 0xC0 | (u >> 6) as u8;
-            out[o + 1] = 0x80 | (u & 0x3F) as u8;
-            o += 2;
+            out.extend_from_slice(&[0xC0 | (u >> 6) as u8, 0x80 | (u & 0x3F) as u8]);
         } else if u < 0xDC00
             && let Some(&next) = units.get(i)
             && (0xDC00..0xE000).contains(&u16::from_le_bytes(next))
@@ -343,29 +445,61 @@ fn utf16le_to_wtf8(b: &[u8]) -> (Vec<u8>, usize) {
             i += 1;
             let cp =
                 0x10000 + ((u - 0xD800) << 10) + (u32::from(u16::from_le_bytes(next)) - 0xDC00);
-            if let Some(d) = out.get_mut(o..o + 4) {
-                d.copy_from_slice(&[
-                    0xF0 | (cp >> 18) as u8,
-                    0x80 | ((cp >> 12) & 0x3F) as u8,
-                    0x80 | ((cp >> 6) & 0x3F) as u8,
-                    0x80 | (cp & 0x3F) as u8,
-                ]);
-            }
-            o += 4;
+            out.extend_from_slice(&[
+                0xF0 | (cp >> 18) as u8,
+                0x80 | ((cp >> 12) & 0x3F) as u8,
+                0x80 | ((cp >> 6) & 0x3F) as u8,
+                0x80 | (cp & 0x3F) as u8,
+            ]);
         } else {
             // A lone surrogate, kept (3 bytes).
-            out[o] = 0xE0 | (u >> 12) as u8;
-            out[o + 1] = 0x80 | ((u >> 6) & 0x3F) as u8;
-            out[o + 2] = 0x80 | (u & 0x3F) as u8;
-            o += 3;
+            out.extend_from_slice(&[
+                0xE0 | (u >> 12) as u8,
+                0x80 | ((u >> 6) & 0x3F) as u8,
+                0x80 | (u & 0x3F) as u8,
+            ]);
         }
     }
-    out.truncate(o);
     (out, n)
+}
+
+/// Flattens the string `v` in place when it is a large rope (a slice or a
+/// concatenation), so the encoders read its bytes without copying them out
+/// on every call (unobservable: the string keeps its value).
+fn flatten_big(cx: &mut Ctx<'_>, v: NanBox) {
+    let Some(h) = v.as_handle().map(crate::heap::Handle::from_raw) else {
+        return;
+    };
+    let realm = cx.interp_mut().realm_mut();
+    if realm.is_string_handle(h)
+        && realm
+            .string_rope(h)
+            .is_some_and(|r| r.as_leaf_bytes().is_none() && r.utf16_len() >= BIG_STRING)
+    {
+        realm.flatten_string(h);
+    }
+}
+
+/// Strings at least this long (in bytes) count as external memory.
+const BIG_STRING: usize = 16 * 1024;
+
+/// Reports a decoded string of `len` bytes to the collector when it is
+/// large: string storage lives outside the object heap, so a loop decoding
+/// big buffers would otherwise grow the process (and fault in fresh pages
+/// for every result) long before the object-count trigger runs a
+/// collection. The estimate is dropped at the next full collection's
+/// recount, which counts byte stores only.
+fn note_big_string(cx: &mut Ctx<'_>, len: usize) {
+    if len >= BIG_STRING {
+        cx.interp_mut()
+            .realm_mut()
+            .adjust_external_memory(len as isize);
+    }
 }
 
 /// The JS string of `bytes` decoded under `enc`.
 pub(crate) fn decode_to_js(cx: &mut Ctx<'_>, bytes: &[u8], enc: Enc) -> NanBox {
+    note_big_string(cx, bytes.len());
     match enc {
         Enc::Utf8 => {
             if bytes.is_ascii() {
@@ -1051,8 +1185,9 @@ fn from_string(cx: &mut Ctx<'_>, pool: &Pool, s: NanBox, enc: NanBox) -> R {
         Enc::Utf8
     };
     let units = cx.string_utf16_len(s).unwrap_or(0);
+    flatten_big(cx, s);
     let bytes = cx
-        .with_string_wtf8(s, |b| encode_str(b, enc))
+        .with_string_wtf8(s, |b| encode_str_units(b, enc, units))
         .unwrap_or_default();
     if units == 0 {
         return make_buffer(cx, Vec::new());
@@ -1242,8 +1377,10 @@ fn write_str(cx: &mut Ctx<'_>, this: NanBox, s: NanBox, offset: usize, max: usiz
             "argument must be a string",
         ));
     }
+    flatten_big(cx, s);
+    let units = cx.string_utf16_len(s).unwrap_or(0);
     let bytes = cx
-        .with_string_wtf8(s, |b| encode_str(b, enc))
+        .with_string_wtf8(s, |b| encode_str_units(b, enc, units))
         .unwrap_or_default();
     let n = cx
         .with_bytes_mut(this, |dst| {
@@ -1345,6 +1482,7 @@ fn slice_to_js(cx: &mut Ctx<'_>, this: NanBox, start: usize, end: usize, enc: En
                 utf16le_to_wtf8(b.get(start..end.min(b.len())).unwrap_or(&[]))
             })
             .unwrap_or_default();
+        note_big_string(cx, s.len());
         return Ok(cx.string_from_wtf8_units(s, units));
     }
     let bytes = cx
@@ -2023,6 +2161,9 @@ fn install_statics(interp: &mut Interp, bctor: crate::heap::Handle, pool: &Pool)
             Enc::Utf8
         };
         let units = cx.string_utf16_len(v).unwrap_or(0);
+        if matches!(enc, Enc::Utf8 | Enc::Base64 | Enc::Base64Url) {
+            flatten_big(cx, v);
+        }
         let n = match enc {
             // (WTF-8 and the UTF-8 Node writes have the same length: a lone
             // surrogate is 3 bytes either way.)

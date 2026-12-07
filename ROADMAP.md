@@ -2363,6 +2363,23 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   `allocUnsafe(16)` 0.40 → 0.35 µs [0.04] (the call itself dominates).
   Cases added to `core/buffer.js` (pool offsets relative to a fresh pool,
   `from` of objects, `utf16le` pairs / lone surrogates / odd lengths).
+  **`utf16le` bulk paths (2026-12-08):** encoding reserves the exact
+  output (the string's memoized UTF-16 length) without zeroing it and
+  fills it run by run — an all-ASCII 32-byte window starts a bulk ASCII
+  run, a long run of 3-byte sequences (CJK) converts with one exact-length
+  extend — and decoding no longer zeroes its worst-case buffer; a large
+  rope is flattened once instead of copied out per call; a decoded string
+  of 16 KB or more counts as external memory, so a decode loop collects
+  instead of growing (400 × 1 MB CJK decodes: RSS 648 → 68 MB, minor
+  faults 158k → 22k). ms per 1 MB, before → after [Node 22]:
+  `from(cjk, 'utf16le')` 0.52 → 0.32 [0.12], ASCII (2 MB out) 0.46 →
+  0.24 [0.20], mixed Latin/CJK 0.47 → 0.51 [0.15]; `toString('utf16le')`
+  CJK 0.63 → 0.37 [0.22], mixed 0.87 → 0.66 [0.27], ASCII 0.49 → 0.40
+  [0.34]; `write(cjk, 'utf16le')` 0.50 → 0.29 [0.02]. What is left is
+  the transcoding itself (V8 keeps such text as UTF-16, kataan as WTF-8):
+  about 20 instructions a unit, scalar. `core/buffer_utf16.js` (300
+  generated strings and byte runs, digests) matches Node, as did 8 000
+  more cases over 8 seeds.
 - **`events`**: `EventEmitter` (`on`/`addListener`, `once`, `prepend*`,
   `off`/`removeListener`, `removeAllListeners`, `emit`, `listeners`,
   `rawListeners`, `listenerCount`, `eventNames`, `set`/`getMaxListeners` with

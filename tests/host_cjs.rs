@@ -210,6 +210,17 @@ fn node_buffer() {
     assert_eq!(got.lines().count(), want.lines().count());
 }
 
+/// `utf16le` encode / decode against Node 22 over generated strings and
+/// byte runs (the bulk ASCII / 3-byte paths, pairs, lone surrogates, odd
+/// lengths, `write` cuts, slices of ropes).
+#[test]
+fn node_buffer_utf16() {
+    assert_eq!(
+        run("core/buffer_utf16.js"),
+        expected("core/buffer_utf16.js")
+    );
+}
+
 /// `node:events`: EventEmitter ordering, `once` / `prepend*`, `error`
 /// semantics, `newListener` / `removeListener`, subclassing (class and
 /// `util.inherits`), `events.once` / `events.on`, the max-listeners warning.
