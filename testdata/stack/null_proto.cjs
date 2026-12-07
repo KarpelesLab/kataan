@@ -43,7 +43,7 @@ console.log(util.inspect(Object.setPrototypeOf(bare(new URIError('k')), null), {
 // Made at the stack-depth limit with no prototype; a null-prototype
 // object thrown there.
 let atLimit;
-function s() { try { s(); } catch (e) { if (!atLimit) { atLimit = new TypeError('deep'); Object.setPrototypeOf(atLimit, null); } } }
+function s() { try { s(); } catch (e) { if (!atLimit) { const d = new TypeError('deep'); Object.setPrototypeOf(d, null); atLimit = d; } } }
 s();
 console.log(util.inspect(atLimit).split('\n')[0]);
 console.log(cut(bare(atLimit)));
