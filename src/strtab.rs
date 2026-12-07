@@ -9,7 +9,7 @@
 //! from the original literal list, so a table costs one relocation and its
 //! offsets stay in shared, read-only pages until something reads them.
 //!
-//! [`str_table!`], [`pair_table!`] and [`keyed_table!`] take the literal list
+//! `str_table!`, `pair_table!` and `keyed_table!` (crate-internal macros) take the literal list
 //! a plain `static` would have held and define the packed `static` (the list
 //! itself is a `const`, used only by the compile-time builders, so it emits
 //! nothing):
