@@ -1257,7 +1257,8 @@ parse-phase. **Residual:**
 - **Top-level-await ordering** + the strict-mode-loss-after-`await` bug (shared
   with the async/generator model — §3.5).
 - **`import.source` / `import.defer`** (source-phase + deferred-import proposals)
-  and **import attributes/assertions** — unimplemented (rejected as SyntaxError).
+  — unimplemented (rejected as SyntaxError). (Import attributes / assertions
+  are implemented, with JSON and text modules: see below.)
 - **CLI:** no first-class `kataan run x.mjs` module entry (§4.6).
 - (Checked 2026-12-07, not a bug: `x = 1; export\n{ x }` is rejected by both
   goals — exporting an undeclared name is a module early error and `export`
