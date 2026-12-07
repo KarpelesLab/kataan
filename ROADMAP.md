@@ -2110,7 +2110,22 @@ over `purecrypto`.
   small HTTP/1.1 client (TCP, TLS via `rsurl::tls`, `Content-Encoding` decoded
   with `compcol`) — never buffered whole; only a 303 redirect is followed with
   a stream body (as the Fetch spec requires), and stream errors or aborts
-  reject the fetch. Redirects follow the Fetch
+  reject the fetch. **Full duplex** (2026-12-08): the upload runs on a thread
+  of its own while the response is read, so the response head and body
+  arrive while the body is still being sent (a client can stream each chunk
+  in answer to the server's last one) — what Node 22's fetch does over
+  HTTP/1.1, where `duplex: 'half'` is the only accepted value (`'full'` is
+  refused with Node's message). Every socket write (TLS records included,
+  through rsurl's concurrent TLS connection over a queueing transport) goes
+  through one writer thread per connection, so neither side blocks on the
+  network holding a lock. An upload failing after the head ends the response
+  body (`TypeError: terminated`, cause the stream's error); chunks are
+  written as Node writes them (strings as UTF-8, any view's bytes,
+  `ERR_INVALID_ARG_TYPE` for an `ArrayBuffer` or anything else).
+  `RequestInit` is converted first, in Node's member order and words (`Request
+  constructor: x is not an accepted type. Expected one of half.`, symbols in
+  string members, `invalid request mode navigate.`), so a bad `duplex` is
+  refused without a body too. Redirects follow the Fetch
   spec (`follow`/`error`/`manual`, 20 hops, 301/302 POST and 303 → GET with
   body headers dropped, credentials dropped cross-origin, non-HTTP(S) targets
   rejected); `redirected`/`url` reflect the chain. `AbortSignal` rejects with
@@ -2218,13 +2233,16 @@ over `purecrypto`.
   bodies, redirects, streaming while timers run, abort before/mid-head/
   mid-body/timeout, schemes, download backpressure measured at the server,
   chunked streamed uploads reaching the server before the body ends, upload
-  errors/aborts/redirects, byte-stream bodies) and `tests/host_crypto.rs`
+  errors/aborts/redirects, byte-stream bodies, a full-duplex ping-pong where
+  each chunk waits for the echo of the last, `RequestInit` errors recorded
+  from Node 22) and `tests/host_crypto.rs`
   (FIPS 180 / RFC 4231 / RFC 5869 / PBKDF2 / GCM / RFC 3394 / RFC 8032 /
   RFC 7748 vectors and Node-generated fixtures for RSA, EC, AES and the
   25519 key formats, embedded — no node at runtime; a test proves timers and
   microtasks run while RSA keygen and PBKDF2 are in flight).
 - **Left:** streamed uploads always use a direct HTTP/1.1 connection (no
-  proxy, no HTTP/2) and there is no `duplex: 'full'`; rsurl itself buffers a
+  proxy, no HTTP/2; Node 22 has no full duplex over HTTP/2 either); rsurl
+  itself buffers a
   compressed body that is chunked, `deflate`-coded or multi-layer, so for
   those the socket is drained before backpressure applies; no cookies, cache
   modes or CORS. (Every `kataan run` entry, plain scripts included, has
@@ -2617,6 +2635,15 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     `ERR_TLS_RENEGOTIATION_DISABLED` after `disableRenegotiation()` (on
     sockets a `tls.Server` handed out, as in Node; the handshake goes on
     unless the socket is destroyed). Interoperates with Node 22 both ways.
+    `renegotiate({ requestCert, rejectUnauthorized })` (2026-12-08) replaces
+    the socket's own settings as Node does: a server judges the client
+    certificate the renegotiation leaves it with by them
+    (`UNABLE_TO_GET_ISSUER_CERT` without one, destroyed when it must reject;
+    `authorized` never taken back), a client keeps the checks it connected
+    with (Node's do too), and a client emits `secureConnect` again after
+    each renegotiation. A peer may present another certificate on a
+    renegotiation, as OpenSSL allows (purecrypto ≥ 0.10.7's
+    `allow_peer_certificate_change`; the new chain is verified in full).
     **Key exchange** (2026-12-07): without `ecdhCurve` (or with `auto`)
     both ends use OpenSSL 3's default list as Node 22 sends it —
     `x25519:secp256r1:secp521r1:secp384r1:ffdhe2048…8192`, less `x448`
@@ -2738,8 +2765,8 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     codes, client certificates (a second test CA, `certs/gen-client-certs.sh`),
     PKCS#12, session resumption, STARTTLS and TLS over a Duplex or a socket
     path, certificate / cipher / keying-material details and encrypted keys
-    (an RSA test CA, `certs/gen-rsa-certs.sh`), TLS 1.2 renegotiation and
-    its limits, key-exchange groups (`tls-kex-pq.js`, the post-quantum
+    (an RSA test CA, `certs/gen-rsa-certs.sh`), TLS 1.2 renegotiation,
+    its limits and its certificate options, key-exchange groups (`tls-kex-pq.js`, the post-quantum
     hybrid, recorded from Node 24), https through the agent,
     readline over streams and a stdin
     pipe, dns lookups and queries, Unix-domain sockets, ESM imports);
@@ -2771,11 +2798,26 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     `getTLSTicket()` is `undefined`. purecrypto exposes neither the
     Finished messages nor the peer's `signature_algorithms`, so
     `getFinished()` / `getPeerFinished()` are `undefined` and
-    `getSharedSigalgs()` is `[]`. Renegotiation: purecrypto fixes a
-    connection's certificate checks when it starts, so `renegotiate({
-    requestCert, rejectUnauthorized })` cannot change them (a server's
-    `requestCert` asks on every handshake), and it refuses a peer whose
-    leaf certificate changes across a renegotiation (OpenSSL allows it).
+    `getSharedSigalgs()` is `[]`. Renegotiation: what a purecrypto server
+    asks of the client is fixed when the connection starts, so a
+    renegotiation started by `renegotiate({ requestCert: true })` sends no
+    `CertificateRequest` (the client presents nothing: `authorized` false,
+    `UNABLE_TO_GET_ISSUER_CERT`), and one with `requestCert: false` on a
+    server created with `requestCert` still asks. Node 22 shows the same by
+    default — its server-initiated renegotiation resumes the client's
+    session, which carries no new certificate exchange (`tls-reneg.js`
+    records it) — but differs where OpenSSL runs a full handshake
+    (`SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION`, or a client that
+    offers no session, such as a Kataan one: purecrypto never resumes on a
+    renegotiation), where certificate-on-demand works. Missing upstream: a
+    per-connection client-auth setting for the next TLS 1.2 handshake — e.g.
+    `Connection::set_client_auth(&mut self, auth: Option<ClientAuth>) ->
+    Result<(), Error>` on a TLS 1.2 server, taking effect for the next
+    renegotiation it starts or accepts (whether a `CertificateRequest` is
+    sent, its CA list from `auth.roots`, and `auth.required`), refused with
+    `InappropriateState` mid-handshake — together with the
+    optional-verification mode above, so `rejectUnauthorized: false` admits
+    an untrusted certificate there too.
     `ecdhCurve` on a TLS 1.2 *server* has no effect, nor on a client capped
     at TLS 1.2 (purecrypto 0.10.8: `Config::key_exchange_groups` is inert
     on TLS 1.2 — the 1.2 server picks from its fixed `GROUPS_12` order,
