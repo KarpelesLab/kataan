@@ -290,3 +290,60 @@ for ([1] of []);
 [{a: 1}] = 1
 ({a: "x"} = 1)
 [this] = 1
+"\x";1
+"\xg";1
+"\x1";1
+"\x1g";1
+"\u";1
+"\u1";1
+"\u12";1
+"\u123";1
+"\u123g";1
+"\ug";1
+"\u{}";1
+"\u{g}";1
+"\u{1g}";1
+"\u{12345";1
+"\u{110000}";1
+"\u{0000110000}";1
+"\u{1100000}";1
+"\u{FFFFFFF}";1
+"use strict"; "\010";1
+"use strict"; "\01";1
+"use strict"; "\1";1
+"use strict"; "\12";1
+"use strict"; "\123";1
+"use strict"; "\1234";1
+"use strict"; "\7";1
+"use strict"; "\08";1
+"use strict"; "\00";1
+"use strict"; "\8";1
+"use strict"; "\9";1
+"use strict"; "a\8";1
+`\08`;1
+`\01`;1
+`\1`;1
+`\8`;1
+`\x`;1
+`\u{}`;1
+`\u12`;1
+`\u{110000}`;1
+'\u{}'
+a0
+\u{}
+a\u{110000}
+a\x41
+"\u{zz}"
+"a\x41\xg"
+"\\x\x"
+`${1}\x`
+`a${1}b${2}\u{110000}`
+"use strict"; "\\1\1"
+"use strict"; "\x41\08"
+function f(){"use strict"; "\012"}
+"\01"; "use strict"
+var \u{zz};
+var a\u00
+x = "\u{10FFFF}\u{110000}"
+`\u{10FFFF}`
+a = 1;\n"\x"

@@ -122,13 +122,16 @@ impl Error {
     /// or another one where V8 reports the error elsewhere (an `await`
     /// outside an async function at the `await`, a rest parameter's error at
     /// the parameter).
-    fn v8_span(&self, source: &[u8]) -> Option<(usize, usize)> {
+    /// (Also whether the span is V8's own — see [`node_context`].)
+    fn v8_span(&self, source: &[u8]) -> Option<(usize, usize, bool)> {
         let Error::Syntax { message, span } = self else {
             return None;
         };
         Some(
-            v8_reframed(message, source, span.start as usize, span.end as usize)
-                .map_or((span.start as usize, span.end as usize), |(_, a, b)| (a, b)),
+            v8_reframed(message, source, span.start as usize, span.end as usize).map_or(
+                (span.start as usize, span.end as usize, false),
+                |(_, a, b)| (a, b, true),
+            ),
         )
     }
 
@@ -139,29 +142,29 @@ impl Error {
     #[must_use]
     pub fn source_context(&self, file: &str, source: &[u8], skip: usize) -> String {
         // (The span in the text with the head, `source` without it.)
-        let Some((start, end)) = self.v8_span_skipped(source, skip) else {
+        let Some((start, end, exact)) = self.v8_span_skipped(source, skip) else {
             return String::new();
         };
-        syntax_context(file, source, start, end)
+        node_context(file, source, start, end, exact)
     }
 }
 
 impl Error {
     /// [`Self::v8_span`] for `source` read with a `skip`-byte head before
     /// it that the span counts (a wrapper's): rebuilt only when needed.
-    fn v8_span_skipped(&self, source: &[u8], skip: usize) -> Option<(usize, usize)> {
+    fn v8_span_skipped(&self, source: &[u8], skip: usize) -> Option<(usize, usize, bool)> {
         let Error::Syntax { span, .. } = self else {
             return None;
         };
-        let (a, b) = if skip == 0 {
+        let (a, b, exact) = if skip == 0 {
             self.v8_span(source)?
         } else {
             let mut text = alloc::vec![b' '; skip];
             text.extend_from_slice(source);
             self.v8_span(&text)
-                .unwrap_or((span.start as usize, span.end as usize))
+                .unwrap_or((span.start as usize, span.end as usize, false))
         };
-        Some((a.saturating_sub(skip), b.saturating_sub(skip)))
+        Some((a.saturating_sub(skip), b.saturating_sub(skip), exact))
     }
 }
 
@@ -297,6 +300,9 @@ fn v8_reframed(
             _ => {}
         }
     }
+    if let Some(r) = escape_fault(message, src, start, end) {
+        return Some(r);
+    }
     if message == "unterminated template literal" {
         return own("Unexpected end of input", src.len(), src.len());
     }
@@ -384,6 +390,105 @@ fn v8_reframed(
         }
         _ => None,
     }
+}
+
+/// V8's message and span for an escape the parser rejected (worded
+/// `message`) in the string or template literal — or identifier — at bytes
+/// `start..end` of `src`: the first faulty escape there. A bad `\x` from
+/// its `\` through four characters, a bad `\uXXXX` through six, a bad
+/// `\u{…}` at its first wrong character, or from its `\` through the digit
+/// past U+10FFFF; a legacy octal escape from its second character to its
+/// last (an empty span for one digit); `\8` / `\9` at the `\`. (The span may
+/// end past the line: Node then draws no carets.)
+fn escape_fault(
+    message: &str,
+    src: &[u8],
+    start: usize,
+    end: usize,
+) -> Option<(String, usize, usize)> {
+    let template = message.contains("template");
+    let octal = match message {
+        "legacy octal / non-octal escape sequences are not allowed in strict mode"
+        | "octal escape sequences are not allowed in template literals" => true,
+        "invalid hexadecimal escape sequence"
+        | "invalid Unicode code-point escape"
+        | "invalid Unicode escape sequence"
+        | "invalid escape sequence"
+        | "invalid Unicode escape sequence in template literal"
+        | "invalid hexadecimal escape sequence in template literal"
+        | "invalid Unicode code-point escape in identifier"
+        | "invalid Unicode escape sequence in identifier"
+        | "invalid code point in identifier escape" => false,
+        _ => return None,
+    };
+    let own = |m: &str, a: usize, b: usize| Some((String::from(m), a, b));
+    let hex = |i: usize| src.get(i).is_some_and(u8::is_ascii_hexdigit);
+    let mut i = start;
+    while i < end.min(src.len()) {
+        if src[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let b = i;
+        let c = *src.get(b + 1)?;
+        i = b + 2;
+        match c {
+            b'x' if !octal => {
+                if !(hex(b + 2) && hex(b + 3)) {
+                    return own("Invalid hexadecimal escape sequence", b, b + 4);
+                }
+            }
+            b'u' if !octal && src.get(b + 2) == Some(&b'{') => {
+                let mut p = b + 3;
+                let mut value = 0u32;
+                while hex(p) {
+                    let digit = char::from(src[p]).to_digit(16).unwrap_or(0);
+                    value = value.saturating_mul(16).saturating_add(digit);
+                    if value > 0x10_FFFF {
+                        return own("Undefined Unicode code-point", b, p + 1);
+                    }
+                    p += 1;
+                }
+                if p == b + 3 || src.get(p) != Some(&b'}') {
+                    return own("Invalid Unicode escape sequence", p, p + 1);
+                }
+                i = p + 1;
+            }
+            b'u' if !octal => {
+                if !(2..6).all(|k| hex(b + k)) {
+                    return own("Invalid Unicode escape sequence", b, b + 6);
+                }
+            }
+            b'0'..=b'7' if octal => {
+                // (`\0` alone is no octal escape.)
+                if c == b'0' && !src.get(b + 2).is_some_and(u8::is_ascii_digit) {
+                    continue;
+                }
+                let max = if c <= b'3' { 3 } else { 2 };
+                let n = 1 + src[b + 2..]
+                    .iter()
+                    .take(max - 1)
+                    .take_while(|d| (b'0'..=b'7').contains(*d))
+                    .count();
+                let m = if template {
+                    "Octal escape sequences are not allowed in template strings."
+                } else {
+                    "Octal escape sequences are not allowed in strict mode."
+                };
+                return own(m, b + 1, b + n);
+            }
+            b'8' | b'9' if octal => {
+                let m = if template {
+                    "\\8 and \\9 are not allowed in template strings."
+                } else {
+                    "\\8 and \\9 are not allowed in strict mode."
+                };
+                return own(m, b, b + 1);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// V8's message for a parser reason whose span V8 draws narrower or wider
@@ -888,7 +993,16 @@ fn in_loop_body(src: &[u8], at: usize) -> bool {
 /// input), then a blank line.
 #[must_use]
 pub fn syntax_context(file: &str, source: &[u8], start: usize, end: usize) -> String {
+    node_context(file, source, start, end, false)
+}
+
+/// [`syntax_context`]; with `exact`, `start..end` is V8's own span, drawn
+/// as Node draws it: none past the end of its line, an empty one as the
+/// indent alone. (Else an empty span inside the line shows one caret, and
+/// one running past the line is cut there.)
+fn node_context(file: &str, source: &[u8], start: usize, end: usize, exact: bool) -> String {
     let start = start.min(source.len());
+    let past = end;
     let end = end.clamp(start, source.len());
     let line_start = source[..start]
         .iter()
@@ -911,13 +1025,13 @@ pub fn syntax_context(file: &str, source: &[u8], start: usize, end: usize) -> St
         .encode_utf16()
         .count();
     // (An empty span inside the line still points at its character.)
-    let carets = if carets == 0 && start < line_end {
+    let carets = if carets == 0 && start < line_end && !exact {
         1
     } else {
         carets
     };
     let mut out = alloc::format!("{file}:{line_no}\n{text}\n");
-    if carets > 0 {
+    if !(exact && past > line_end) && (carets > 0 || exact) {
         out.push_str(&pad);
         out.extend(core::iter::repeat_n('^', carets));
     }
@@ -1273,7 +1387,11 @@ mod tests {
         ] {
             let e = crate::parser::Parser::parse_program(src).expect_err(src);
             assert_eq!(e.js_message(src.as_bytes()), want, "{src}");
-            assert_eq!(e.v8_span(src.as_bytes()), Some(at), "{src}");
+            assert_eq!(
+                e.v8_span(src.as_bytes()).map(|(a, b, _)| (a, b)),
+                Some(at),
+                "{src}"
+            );
         }
     }
 }
