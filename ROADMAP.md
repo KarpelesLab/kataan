@@ -1447,11 +1447,24 @@ helper edges, `Iterator.zip`/`zipKeyed`), **String** (54), **Function** (59 —
   `compareExchange` lock (exact totals, no torn elements), a 1000-round
   cross-thread `wait`/`notify` ping-pong, and hot typed-array / `DataView` /
   shared-wasm-memory loops from four workers under `KATAAN_JIT=0|eager|`
-  default. **Gaps**: a shared element read costs ~14 ns against ~1 ns for an
-  unshared one the JIT inlines (an inlined relaxed load for `Shared` stores
-  is the next step); another agent's growth of a growable SAB is not
-  reflected in this agent's *length-tracking* views until it next resizes;
-  a snapshot-restored growable SAB reserves only its current length.
+  default. Compiled code (x86-64 and aarch64) reads and writes shared
+  typed-array elements inline (2026-12-07): one plain aligned load / store
+  of the element's width, the relaxed access an unordered one is (single-
+  copy atomic, coherent with the block's word CAS), found through a small
+  `jit` mirror in the `SharedBlock` that reads as an owned store's `Vec`.
+  A hot `Int32Array` / `Float64Array` loop over a SAB went from ~28 ns to
+  ~0.5–0.8 ns an element (the same as unshared); the four-worker
+  read-modify-write sum from ~43 to ~2 ns per element per worker. The
+  aarch64 generic tier gained inline typed-array element access for owned
+  stores too (it had none). A length-tracking view over a growable SAB
+  sees another agent's growth at once (`Realm::typed_view` reads the
+  block's length; its cell keeps the last-seen one, a sound bound for the
+  inline element paths, whose misses refresh it), and a snapshot-restored
+  growable SAB reserves its maximum again. **Gaps**: in a realm that has a
+  length-tracking view over a growable SAB, `.length` of any view over a
+  shared store is the helper's (~25 ns, so `i < ta.length` loops pay it);
+  a CommonJS module's (or worker script's) top-level loop is not compiled
+  as a function's is (~50 ns an element, shared or not).
 
 
 ### 3.9 Whole subsystems currently skipped (each a project)
@@ -2416,8 +2429,6 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   no worker `stdout` / `stderr` / `stdin` options, `SHARE_ENV`,
   `getHeapSnapshot` / `performance`, and enforced `resourceLimits` (the
   engine has no heap-size cap to trip `ERR_WORKER_OUT_OF_MEMORY` with yet);
-  a shared typed-array element costs ~14 ns where the JIT inlines an
-  unshared one in ~1 ns;
 
   code may run briefly after a worker's `process.exit()` until the next
   interrupt check;

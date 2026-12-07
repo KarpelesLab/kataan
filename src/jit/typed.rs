@@ -15,12 +15,14 @@
 //! numeric key). A view over a Shared Data Block (`SharedArrayBuffer`,
 //! shared `WebAssembly.Memory`) is served the same way through the block's
 //! `jit` mirror (`cell::shared`): its elements are aligned plain loads and
-//! stores, the relaxed accesses an unordered one is. Every other case — out
-//! of bounds (`undefined` / a no-op), a detached buffer (its views have
-//! length 0 and its store none), an external store, a length-tracking view
-//! over a growable shared buffer (its length is another agent's to change),
-//! a BigInt or Float16 view — goes to the helper, which runs
-//! the general algorithm. Nothing is cached across accesses: the view's
+//! stores, the relaxed accesses an unordered one is. (A length-tracking view
+//! over a growable shared buffer keeps in its cell only the length it last
+//! saw, as another agent may grow the buffer: a sound bound for an element
+//! access, as a shared block never shrinks, but not its `.length` — see
+//! `t_shared_len_stale`.) Every other case — out of bounds (`undefined` / a
+//! no-op), a detached buffer (its views have length 0 and its store none),
+//! an external store, a BigInt or Float16 view — goes to the helper, which
+//! runs the general algorithm. Nothing is cached across accesses: the view's
 //! length, offset and kind and the store's pointer and length are read on
 //! every access, so a resize, a detach or a transfer between two accesses
 //! is seen by the next one.
