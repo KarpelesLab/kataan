@@ -310,6 +310,9 @@ pub enum SnapCell {
         data: Vec<u8>,
         /// a `SharedArrayBuffer` block
         shared: bool,
+        /// a growable shared block's reserved capacity in bytes (what it
+        /// can grow to without moving), when above its length; else 0
+        reserve: u64,
     },
     /// a typed-array view
     TypedArray {
@@ -729,6 +732,7 @@ impl Cap<'_> {
                     .map(|b| b.to_vec_all())
                     .unwrap_or_default(),
                 shared: realm.snap_bytes_shared(h),
+                reserve: realm.snap_shared_reserve(h).map_or(0, |n| n as u64),
             },
             SnapKind::TypedArray => {
                 let buffer = realm
@@ -1347,9 +1351,15 @@ pub fn restore_full(
                 Some(k) => host.registered_symbol(realm, k, description),
                 None => realm.new_symbol(description),
             },
-            SnapCell::Bytes { data, shared } => {
+            SnapCell::Bytes {
+                data,
+                shared,
+                reserve,
+            } => {
                 if *shared {
-                    realm.snap_new_shared_bytes(data)
+                    let reserve = usize::try_from(*reserve)
+                        .map_err(|_| SnapError::BadValue("shared block reserve"))?;
+                    realm.snap_new_shared_bytes(data, reserve)
                 } else {
                     realm.new_bytes(data.clone())
                 }
@@ -1861,6 +1871,7 @@ const MAGIC: &[u8; 4] = b"KSNP";
 /// | 4 | tag 5 (tree-walker AST closures) retired |
 /// | 5 | the common artifact envelope (byte order, flags, length, checksum); every cell kind round-trips or is refused; property attributes, prototypes and integrity on every object-like cell; Symbol keys; holes/TDZ; suspended frames; pending reactions; weak collections; shared buffers; intrinsic paths |
 /// | 6 | a **globals** section after the cells: `u32` count, then per binding its name, kind (`GLOBAL_*`) and value ([`Snapshot::globals`]) |
+/// | 6 | (additive) a growable shared block's `Bytes` record: tag byte 2 where the shared flag goes, then its reserved capacity (`u64`), so a restored growable `SharedArrayBuffer` can grow to its `maxByteLength` |
 /// | 6 + flag 1 | [`FLAG_TIMERS`]: a **timers** section after the globals: `u32` count, then per timer its id (`u64`), remaining ms and delay (`f64`s), period (`u8` tag + `f64`), ref'd (`u8`), callback value and argument values ([`Snapshot::timers`]); additive — written only when there are timers |
 const VERSION: u16 = 6;
 
@@ -2104,10 +2115,21 @@ pub fn serialize_in(snap: &Snapshot, order: ByteOrder) -> Vec<u8> {
                     }
                 }
             }
-            SnapCell::Bytes { data, shared } => {
+            SnapCell::Bytes {
+                data,
+                shared,
+                reserve,
+            } => {
                 w.u8(11);
                 w.bytes(data);
-                w.bool(*shared);
+                // 0 / 1: (not) shared; 2: shared and growable, its
+                // reserve after.
+                if *shared && *reserve > 0 {
+                    w.u8(2);
+                    w.u64(*reserve);
+                } else {
+                    w.bool(*shared);
+                }
             }
             SnapCell::TypedArray {
                 buffer,
@@ -2474,10 +2496,20 @@ fn decode_payload(payload: &[u8], order: ByteOrder, flags: u32) -> Result<Snapsh
                     registry_key,
                 }
             }
-            11 => SnapCell::Bytes {
-                data: r.bytes()?,
-                shared: r.bool()?,
-            },
+            11 => {
+                let data = r.bytes()?;
+                let (shared, reserve) = match r.u8()? {
+                    0 => (false, 0),
+                    1 => (true, 0),
+                    2 => (true, r.u64()?),
+                    t => return Err(SnapError::BadTag(t)),
+                };
+                SnapCell::Bytes {
+                    data,
+                    shared,
+                    reserve,
+                }
+            }
             12 => SnapCell::TypedArray {
                 buffer: r.val()?,
                 array_buffer: r.val()?,
@@ -2860,6 +2892,28 @@ mod tests {
             realm2.plain_bytes_at(roots[0]),
             Some(&[0u8, 1, 2, 250, 255][..])
         );
+    }
+
+    /// A growable shared block restores with the capacity it reserved, so
+    /// it can still grow to its maximum; a fixed one round-trips as before.
+    #[test]
+    fn round_trips_a_growable_shared_block() {
+        let mut realm = Realm::new();
+        let grow = realm.try_new_shared_bytes(4, 64).unwrap();
+        realm.bytes_at_mut(grow).unwrap().write(0, &[1, 2, 3, 4]);
+        let fixed = realm.new_shared_bytes(3);
+        let snap = capture(&mut realm, &[grow, fixed]).unwrap();
+        let snap2 = deserialize(&serialize(&snap)).expect("decode");
+        let mut realm2 = Realm::new();
+        let roots = restore(&mut realm2, &snap2).unwrap();
+        let block = |r: &Realm, h| r.shared_block_at(h).expect("a shared block");
+        let g = block(&realm2, roots[0]);
+        assert_eq!(g.len(), 4);
+        assert_eq!(g.capacity(), 64);
+        assert_eq!(g.to_vec(0, 4), Some(alloc::vec![1, 2, 3, 4]));
+        assert!(g.grow(64), "grows to its maximum after a restore");
+        let f = block(&realm2, roots[1]);
+        assert_eq!((f.len(), f.capacity()), (3, 8));
     }
 
     #[test]

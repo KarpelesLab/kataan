@@ -266,9 +266,28 @@ impl Realm {
         )
     }
 
-    /// A shared data block holding `data` (a restored `SharedArrayBuffer`).
-    pub(crate) fn snap_new_shared_bytes(&mut self, data: &[u8]) -> Handle {
-        let h = self.new_shared_bytes(data.len());
+    /// The capacity a growable `SharedArrayBuffer`'s block at `h` reserved,
+    /// when above its length (`None` for any other store).
+    pub(crate) fn snap_shared_reserve(&self, h: Handle) -> Option<usize> {
+        match self.heap.get(h) {
+            Some(Cell::Bytes(crate::cell::ByteStore::Shared(b))) => {
+                Some(b.capacity()).filter(|&c| c > b.len().next_multiple_of(8))
+            }
+            _ => None,
+        }
+    }
+
+    /// A shared data block holding `data` (a restored `SharedArrayBuffer`),
+    /// reserving `reserve` bytes when that is more (a growable one, which
+    /// can then grow to its maximum; when the reservation fails, only
+    /// `data`'s length).
+    pub(crate) fn snap_new_shared_bytes(&mut self, data: &[u8], reserve: usize) -> Handle {
+        let h = if reserve > data.len() {
+            self.try_new_shared_bytes(data.len(), reserve)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| self.new_shared_bytes(data.len()));
         if let Some(mut b) = self.bytes_at_mut(h) {
             b.write(0, data);
         }
