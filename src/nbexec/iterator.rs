@@ -270,7 +270,7 @@ impl Interp {
     /// object; its `done` is read, and the result returned while not done.
     fn iter_result_done(&mut self, res: NanBox) -> Result<Option<Handle>, ExecError> {
         if !self.is_object_value(res) {
-            return Err(self.type_error("iterator result is not an object"));
+            return Err({ let m = self.realm.iter_result_message(res); self.type_error(&m) });
         }
         let rh = Handle::from_raw(res.as_handle().unwrap());
         // `done`/`value` of an ordinary result object are plain own data slots
@@ -1286,23 +1286,23 @@ impl Interp {
             // called with the *primitive* as its `this` — so a strict
             // `Number.prototype[@@iterator]` sees `typeof this === "number"`.
             if matches!(value.unpack(), Unpacked::Undefined | Unpacked::Null) {
-                return Err(self.type_error("value is not iterable"));
+                return Err(self.not_iterable(value));
             }
             let boxed = self.coerce_to_object(value);
             let Some(bh) = boxed.as_handle().map(Handle::from_raw) else {
-                return Err(self.type_error("value is not iterable"));
+                return Err(self.not_iterable(value));
             };
             let f = self.find_iterator_fn_recv(bh, value)?.filter(|f| {
                 f.as_handle()
                     .is_some_and(|r| self.is_callable(Handle::from_raw(r)))
             });
             let Some(fv) = f else {
-                return Err(self.type_error("value is not iterable"));
+                return Err(self.not_iterable(value));
             };
             let it = self.call_with_this(fv, value, &[])?;
             return match it.as_handle().map(Handle::from_raw) {
                 Some(ih) => Ok(ih),
-                None => Err(self.type_error("[Symbol.iterator] did not return an object")),
+                None => Err(self.type_error("Result of the Symbol.iterator method is not an object")),
             };
         };
         let iter_fn = self.find_iterator_fn(vh)?;
@@ -1314,7 +1314,7 @@ impl Interp {
             let it = self.call_with_this(fv, value, &[])?;
             return match it.as_handle().map(Handle::from_raw) {
                 Some(ih) => Ok(ih),
-                None => Err(self.type_error("[Symbol.iterator] did not return an object")),
+                None => Err(self.type_error("Result of the Symbol.iterator method is not an object")),
             };
         }
         // (An Array or a string with no `@@iterator` anywhere on its chain is
@@ -1326,7 +1326,7 @@ impl Interp {
             let g = self.make_generator(vals);
             return Ok(g.as_handle().map(Handle::from_raw).unwrap());
         }
-        Err(self.type_error("value is not iterable"))
+        Err(self.not_iterable(value))
     }
 
     /// `Iterator.zip(iterables, options)` / `Iterator.zipKeyed(iterables, options)`
@@ -1897,7 +1897,7 @@ impl Interp {
     fn iter_step_done(&mut self, it: Handle, next: NanBox) -> Result<bool, ExecError> {
         let res = self.call_with_this(next, NanBox::handle(it.to_raw()), &[])?;
         if !self.is_object_value(res) {
-            return Err(self.type_error("iterator result is not an object"));
+            return Err({ let m = self.realm.iter_result_message(res); self.type_error(&m) });
         }
         let rh = Handle::from_raw(res.as_handle().unwrap());
         let done = self.read_member(rh, "done")?;
@@ -2415,7 +2415,7 @@ impl Interp {
     /// value (already awaited by the async-from-sync wrapper for a sync one).
     fn fa_after_next(&mut self, s: Handle, res: NanBox) -> Result<(), ExecError> {
         if !self.is_object_value(res) {
-            return Err(self.type_error("iterator result is not an object"));
+            return Err({ let m = self.realm.iter_result_message(res); self.type_error(&m) });
         }
         let rh = Handle::from_raw(res.as_handle().expect("checked object"));
         let done = self.read_member(rh, "done")?;
@@ -2712,8 +2712,7 @@ impl Interp {
         keep: Option<&[NanBox]>,
     ) -> Result<Vec<NanBox>, ExecError> {
         let Some(h) = v.as_handle().map(Handle::from_raw) else {
-            let m = self.new_str("is not iterable");
-            return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
+            return Err(self.not_iterable(v));
         };
         // A `String` wrapper object iterates its characters (a `Number`/`Boolean`
         // wrapper is not iterable — falls through to the error).
@@ -2839,7 +2838,7 @@ impl Interp {
                 let next_fn = self.read_member(ih, "next")?;
                 let res = self.call_with_this(next_fn, iterator, &[])?;
                 if !self.is_object_value(res) {
-                    return Err(self.type_error("iterator result is not an object"));
+                    return Err({ let m = self.realm.iter_result_message(res); self.type_error(&m) });
                 }
                 let rh = Handle::from_raw(res.as_handle().unwrap());
                 let done = self.read_member(rh, "done")?;
@@ -2853,8 +2852,7 @@ impl Interp {
             }
             return Ok(out);
         }
-        let m = self.new_str("is not iterable");
-        Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))))
+        Err(self.not_iterable(v))
     }
 
     /// Resolves an object's `[Symbol.iterator]` method (`GetMethod`), looking up
@@ -3148,8 +3146,7 @@ impl Interp {
             .and_then(|f| f.as_handle().map(Handle::from_raw))
             .is_some_and(|r| self.is_callable(r));
         if !callable {
-            let m = self.new_str("is not iterable");
-            return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
+            return Err(self.not_iterable(v));
         }
         Ok(())
     }

@@ -1409,6 +1409,10 @@ impl Realm {
         }
         self.vm_stack_patch = None;
         self.vm_site = site;
+        crate::nbvm::msg_hint::fix_message(self, Handle::from_raw(raw), site);
+        if limit == 0 {
+            return;
+        }
         if let Some(arr) = crate::nbvm::stack_trace::capture(self, limit, None, None) {
             self.set_hidden_property(
                 Handle::from_raw(raw),

@@ -1,0 +1,222 @@
+call ident -> TypeError: x is not a function
+call member -> TypeError: o.nope is not a function
+call nested member -> TypeError: o.a.nope is not a function
+call computed str -> TypeError: o.nope is not a function
+call computed var -> TypeError: o[k] is not a function
+call computed num -> TypeError: o.arr[0] is not a function
+call string prop -> TypeError: o.s is not a function
+call number prop -> TypeError: o.num is not a function
+call this member -> TypeError: this.q is not a function
+call result -> TypeError: fn(...) is not a function
+call paren comma -> TypeError: (0 , o.nope) is not a function
+call undefined var -> TypeError: u is not a function
+call null var -> TypeError: n is not a function
+call optional -> TypeError: o.s is not a function
+call in new -> TypeError: o.nope is not a constructor
+new non-ctor arrow -> TypeError: arrow is not a constructor
+new non-ctor method -> TypeError: K.prototype.m is not a constructor
+new number -> TypeError: x is not a constructor
+new undefined -> TypeError: u is not a constructor
+new member -> TypeError: o.a is not a constructor
+class call -> TypeError: Class constructor K cannot be invoked without 'new'
+call symbol -> TypeError: sym is not a function
+call tagged -> TypeError: o.nope is not a function
+call array method -> TypeError: [].nope is not a function
+call Math -> TypeError: Math.nope is not a function
+read undefined -> TypeError: Cannot read properties of undefined (reading 'x')
+read null -> TypeError: Cannot read properties of null (reading 'x')
+read nested -> TypeError: Cannot read properties of undefined (reading 'c')
+read computed -> TypeError: Cannot read properties of undefined (reading '0')
+read computed str -> TypeError: Cannot read properties of null (reading 'kk')
+read sym -> TypeError: Cannot read properties of undefined (reading 'Symbol(s)')
+write undefined -> TypeError: Cannot set properties of undefined (setting 'x')
+write null -> TypeError: Cannot set properties of null (setting 'x')
+write nested -> TypeError: Cannot set properties of undefined (setting 'c')
+call on undefined -> TypeError: Cannot read properties of undefined (reading 'x')
+call on nested undefined -> TypeError: Cannot read properties of undefined (reading 'c')
+destructure undefined -> TypeError: Cannot destructure property 'a' of 'u' as it is undefined.
+destructure null -> TypeError: Cannot destructure property 'a' of 'n' as it is null.
+destructure empty pattern -> TypeError: Cannot destructure 'n' as it is null.
+destructure nested -> TypeError: Cannot read properties of undefined (reading 'b')
+destructure param -> TypeError: Cannot destructure property 'a' of 'undefined' as it is undefined.
+destructure assign -> TypeError: Cannot destructure property 'a' of 'n' as it is null.
+in on primitive -> TypeError: Cannot use 'in' operator to search for 'x' in 1
+in on string -> TypeError: Cannot use 'in' operator to search for 'x' in str
+instanceof non-object -> TypeError: Right-hand side of 'instanceof' is not an object
+instanceof non-callable -> TypeError: Right-hand side of 'instanceof' is not callable
+spread number -> TypeError: 1 is not iterable
+spread undefined -> TypeError: u is not iterable
+spread object -> TypeError: o is not iterable
+spread call arg -> TypeError: Spread syntax requires ...iterable[Symbol.iterator] to be a function
+for-of object -> TypeError: o is not iterable
+for-of undefined -> TypeError: u is not iterable
+array destructure number -> TypeError: 1 is not iterable
+array destructure object -> TypeError: o is not iterable
+array destructure undefined -> TypeError: u is not iterable
+array destructure member -> TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))
+Array.from non-iterable sym -> TypeError: %Array%.from requires that the property of the first argument, items[Symbol.iterator], when exists, be a function
+new Map number -> TypeError: number 1 is not iterable (cannot read property Symbol(Symbol.iterator))
+new Set object -> TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))
+yield* non-iterable -> TypeError: number 1 is not iterable (cannot read property Symbol(Symbol.iterator))
+iterator result not object -> TypeError: Iterator result 1 is not an object
+const assign -> TypeError: Assignment to constant variable.
+const compound -> TypeError: Assignment to constant variable.
+const increment -> TypeError: Assignment to constant variable.
+tdz read -> ReferenceError: Cannot access 'x' before initialization
+tdz class -> ReferenceError: Cannot access 'C' before initialization
+tdz typeof -> ReferenceError: Cannot access 'y' before initialization
+undeclared read -> ReferenceError: notDefined is not defined
+undeclared assign strict -> ReferenceError: notDefined2 is not defined
+undeclared call -> ReferenceError: notDefinedFn is not defined
+array length -> RangeError: Invalid array length
+array length float -> RangeError: Invalid array length
+array length set -> RangeError: Invalid array length
+toFixed -> RangeError: toFixed() digits argument must be between 0 and 100
+toPrecision -> RangeError: toPrecision() argument must be between 1 and 100
+toString radix -> RangeError: toString() radix argument must be between 2 and 36
+repeat negative -> RangeError: Invalid count value: -1
+repeat infinity -> RangeError: Invalid count value: Infinity
+normalize -> RangeError: The normalization form should be one of NFC, NFD, NFKC, NFKD.
+stack overflow -> RangeError: Maximum call stack size exceeded
+BigInt negative exponent -> RangeError: undefined must be positive
+BigInt division by zero -> RangeError: Division by zero
+BigInt from float -> RangeError: The number 1.5 cannot be converted to a BigInt because it is not an integer
+BigInt from string -> SyntaxError: Cannot convert x to a BigInt
+Date toISOString -> RangeError: Invalid time value
+String.fromCodePoint -> RangeError: Invalid code point -1
+typed array length -> RangeError: Invalid typed array length: -1
+ArrayBuffer length -> RangeError: Invalid array buffer length
+DataView offset -> RangeError: Start offset 2 is outside the bounds of the buffer
+DataView get -> RangeError: Offset is outside the bounds of the DataView
+BigInt mix add -> TypeError: Cannot mix BigInt and other types, use explicit conversions
+BigInt mix mul -> TypeError: Cannot mix BigInt and other types, use explicit conversions
+BigInt unary plus -> TypeError: Cannot convert a BigInt value to a number
+BigInt Math -> TypeError: Cannot convert a BigInt value to a number
+BigInt >>> -> TypeError: BigInts have no unsigned right shift, use >> instead
+symbol to string -> TypeError: Cannot convert a Symbol value to a string
+symbol template -> TypeError: Cannot convert a Symbol value to a string
+symbol to number -> TypeError: Cannot convert a Symbol value to a number
+symbol unary minus -> TypeError: Cannot convert a Symbol value to a number
+no primitive -> TypeError: Cannot convert object to primitive value
+null proto toString -> TypeError: Cannot convert object to primitive value
+Symbol new -> TypeError: Symbol is not a constructor
+BigInt new -> TypeError: BigInt is not a constructor
+reduce empty -> TypeError: Reduce of empty array with no initial value
+reduceRight empty -> TypeError: Reduce of empty array with no initial value
+map non-callable -> TypeError: number 1 is not a function
+forEach non-callable -> TypeError: object is not a function
+filter undefined -> TypeError: undefined is not a function
+sort comparator -> TypeError: The comparison function must be either a function or undefined: 1
+Object.defineProperty non-object -> TypeError: Object.defineProperty called on non-object
+Object.defineProperty frozen -> TypeError: Cannot define property x, object is not extensible
+Object.create -> TypeError: Object prototype may only be an Object or null: 1
+Object.setPrototypeOf -> TypeError: Object prototype may only be an Object or null: 1
+setPrototypeOf cycle -> TypeError: Cyclic __proto__ value
+frozen write -> TypeError: Cannot assign to read only property 'q' of object '#<Object>'
+frozen add -> TypeError: Cannot add property q, object is not extensible
+frozen delete -> TypeError: Cannot delete property 'q' of #<Object>
+frozen array push -> TypeError: Cannot add property 0, object is not extensible
+getter-only write -> TypeError: Cannot set property x of #<Object> which has only a getter
+non-writable array length -> TypeError: Cannot assign to read only property 'length' of object '[object Array]'
+Object.keys undefined -> TypeError: Cannot convert undefined or null to object
+Object.assign null -> TypeError: Cannot convert undefined or null to object
+Function.prototype.call -> TypeError: Function.prototype.call.call is not a function
+bind non-callable -> TypeError: Bind must be called on a function
+apply non-object args -> TypeError: CreateListFromArrayLike called on non-object
+Reflect.apply -> TypeError: Function.prototype.apply was called on 1, which is a number and not a function
+Reflect.construct -> TypeError: () => {} is not a constructor
+Reflect.get -> TypeError: Reflect.get called on non-object
+Proxy revoked -> TypeError: Cannot perform 'get' on a proxy that has been revoked
+Proxy non-object -> TypeError: Cannot create proxy with a non-object as target or handler
+Proxy without new -> TypeError: Constructor Proxy requires 'new'
+Map without new -> TypeError: Constructor Map requires 'new'
+Promise without new -> TypeError: Promise constructor cannot be invoked without 'new'
+Promise resolver -> TypeError: Promise resolver 1 is not a function
+Map.prototype.get on object -> TypeError: Method Map.prototype.get called on incompatible receiver #<Object>
+Set.prototype.add on object -> TypeError: Method Set.prototype.add called on incompatible receiver #<Object>
+Date method on object -> TypeError: this is not a Date object.
+WeakMap key -> TypeError: Invalid value used as weak map key
+WeakSet value -> TypeError: Invalid value used in weak set
+WeakRef target -> TypeError: WeakRef: invalid target
+Symbol.prototype.toString -> TypeError: Symbol.prototype.toString requires that 'this' be a Symbol
+String.prototype.trim null -> TypeError: String.prototype.trim called on null or undefined
+Array.prototype.join null -> TypeError: Cannot convert undefined or null to object
+generator running -> TypeError: Generator is already running
+class private read -> TypeError: Cannot read private member #x from an object whose class did not declare it
+class private write -> TypeError: Cannot write private member #x to an object whose class did not declare it
+class private method -> TypeError: Receiver must be an instance of class P
+super before this -> ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor
+derived no super -> ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor
+super twice -> ReferenceError: Super constructor may only be called once
+extends non-ctor -> TypeError: Class extends value undefined is not a constructor or null
+extends object -> TypeError: Class extends value #<Object> is not a constructor or null
+extends bad prototype -> TypeError: Class extends value does not have valid prototype property 1
+JSON.stringify cycle -> TypeError: Converting circular structure to JSON
+    --> starting at object with constructor 'Object'
+    --- property 'c' closes the circle
+JSON.stringify BigInt -> TypeError: Do not know how to serialize a BigInt
+JSON.parse empty -> SyntaxError: Unexpected end of JSON input
+JSON.parse token -> SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)
+JSON.parse trailing -> SyntaxError: Unexpected token ']', "[1,]" is not valid JSON
+JSON.parse end -> SyntaxError: Unexpected end of JSON input
+JSON.parse after -> SyntaxError: Unexpected non-whitespace character after JSON at position 2 (line 1 column 3)
+JSON.parse undefined -> SyntaxError: "undefined" is not valid JSON
+JSON.parse string -> SyntaxError: Unterminated string in JSON at position 4 (line 1 column 5)
+JSON.parse long -> SyntaxError: Unexpected token 'x', ..."bbbbbbb": x}" is not valid JSON
+RegExp invalid -> SyntaxError: Invalid regular expression: /(/: Unterminated group
+RegExp flags -> SyntaxError: Invalid flags supplied to RegExp constructor 'zz'
+RegExp range -> SyntaxError: Invalid regular expression: /[b-a]/: Range out of order in character class
+matchAll non-global -> TypeError: String.prototype.matchAll called with a non-global RegExp argument
+replaceAll non-global -> TypeError: String.prototype.replaceAll called with a non-global RegExp argument
+Object.fromEntries -> TypeError: Iterator value 1 is not an entry object
+array length 2**32 -> RangeError: Invalid array length
+decodeURIComponent -> URIError: URI malformed
+encodeURIComponent -> URIError: URI malformed
+Atomics float -> TypeError: [object Float64Array] is not an integer typed array.
+syntax let a; let a; -> SyntaxError: Identifier 'a' has already been declared
+syntax var 1x; -> SyntaxError: Invalid or unexpected token
+syntax ({a:1 -> SyntaxError: Unexpected end of input
+syntax if ( -> SyntaxError: Unexpected token '}'
+syntax a => { yield 1 } -> SyntaxError: Unexpected number
+syntax await 1 -> SyntaxError: await is only valid in async functions and the top level bodies of modules
+syntax "use strict"; with (a) {} -> SyntaxError: Strict mode code may not include a with statement
+syntax const x; -> SyntaxError: Missing initializer in const declaration
+syntax break; -> SyntaxError: Illegal break statement
+syntax continue; -> SyntaxError: Illegal continue statement: no surrounding iteration statement
+syntax x = 08n -> SyntaxError: Invalid or unexpected token
+syntax "unterminated -> SyntaxError: Invalid or unexpected token
+syntax `unterminated -> SyntaxError: Unexpected end of input
+syntax /unterminated -> SyntaxError: Invalid regular expression: missing /
+syntax a ? b -> SyntaxError: Unexpected token '}'
+syntax class { } -> SyntaxError: Unexpected token '{'
+syntax function () {} -> SyntaxError: Function statements require a function name
+syntax super() -> SyntaxError: 'super' keyword unexpected here
+syntax let let = 1 -> SyntaxError: let is disallowed as a lexically bound name
+syntax "use strict"; var eval = 1 -> SyntaxError: Unexpected eval or arguments in strict mode
+syntax for (const x of [] ) { } ;} -> SyntaxError: Unexpected token '}'
+syntax 1 = 2 -> SyntaxError: Invalid left-hand side in assignment
+syntax ++1 -> SyntaxError: Invalid left-hand side expression in prefix operation
+syntax a.b?.c = 1 -> SyntaxError: Invalid left-hand side in assignment
+syntax import x from "y" -> SyntaxError: Cannot use import statement outside a module
+syntax export default 1 -> SyntaxError: Unexpected token 'export'
+syntax ({a:1}) => 1 -> SyntaxError: Invalid destructuring assignment target
+syntax "use strict"; delete x -> SyntaxError: Delete of an unqualified identifier in strict mode.
+syntax "use strict"; 010 -> SyntaxError: Octal literals are not allowed in strict mode.
+syntax label: label: 1 -> SyntaxError: Label 'label' has already been declared
+syntax x\u0 -> SyntaxError: Invalid Unicode escape sequence
+syntax { -> SyntaxError: Unexpected token ')'
+syntax } -> SyntaxError: Unexpected token '}'
+syntax ) -> SyntaxError: Unexpected token ')'
+syntax let [a] ; -> SyntaxError: Missing initializer in destructuring declaration
+syntax async function f() { await } -> SyntaxError: Unexpected token '}'
+syntax function* g() { yield = 1 } -> SyntaxError: Unexpected token '='
+syntax #x -> SyntaxError: Private field '#x' must be declared in an enclosing class
+syntax class A { #x; #x; } -> SyntaxError: Identifier '#x' has already been declared
+syntax class A { m() { this.#y } } -> SyntaxError: Private field '#y' must be declared in an enclosing class
+syntax a?.b`c` -> SyntaxError: Invalid tagged template on optional chain
+syntax new.target = 1 -> SyntaxError: Invalid left-hand side in assignment
+syntax 1++ -> SyntaxError: Invalid left-hand side expression in postfix operation
+syntax try {} -> SyntaxError: Missing catch or finally after try
+syntax var a = 1 2 -> SyntaxError: Unexpected number
+eval syntax -> SyntaxError: Unexpected end of input
+eval ReferenceError -> ReferenceError: zzz is not defined

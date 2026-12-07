@@ -1373,17 +1373,24 @@ pub fn serialize_in(protos: &[FnProto], order: ByteOrder) -> Vec<u8> {
         let body_len = (out.buf.len() - at - 4) as u32;
         out.buf[at..at + 4].copy_from_slice(&order.u32_bytes(body_len));
         w_bytes(p.positions.bytes(), &mut out);
+        // (`ORIGIN_HINTS` set: the message hints follow the origin.)
+        let hinted = if p.msg_hints.is_empty() { 0 } else { ORIGIN_HINTS };
         match &p.origin {
-            None => w_u8(0, &mut out),
+            None => w_u8(hinted, &mut out),
             Some(o) if prev_origin.is_some_and(|q| alloc::rc::Rc::ptr_eq(q, o) || **q == **o) => {
-                w_u8(1, &mut out);
+                w_u8(1 | hinted, &mut out);
             }
             Some(o) => {
-                w_u8(2, &mut out);
+                w_u8(2 | hinted, &mut out);
                 w_str(&o.name, &mut out);
                 w_u32(o.line_offset, &mut out);
                 w_u8(o.kind as u8, &mut out);
             }
+        }
+        if hinted != 0 {
+            let mut b = Vec::new();
+            crate::nbvm::msg_hint::encode(&p.msg_hints, &mut b);
+            w_bytes(&b, &mut out);
         }
         if p.origin.is_some() {
             prev_origin = p.origin.as_ref();
@@ -1467,28 +1474,37 @@ impl ProtoHeader {
             source_span: None,
             source: None,
             positions: Default::default(),
+            msg_hints: Default::default(),
             origin: None,
             tier: Default::default(),
         }
     }
 }
 
+/// The bit of a debug section's origin tag saying that the function's
+/// message hints ([`crate::nbvm::msg_hint`], a length-prefixed record)
+/// follow the origin. Additive within VERSION 6: an older build rejects the
+/// tag (`BadTag` → recompile).
+const ORIGIN_HINTS: u8 = 0x80;
+
+/// What a proto record's debug section holds.
+type DebugSection = (
+    crate::nbvm::srcpos::Positions,
+    Option<Rc<crate::nbvm::srcpos::ScriptOrigin>>,
+    crate::nbvm::msg_hint::Hints,
+);
+
 /// Reads a proto record's debug section (after its body, VERSION 6): its
-/// source positions and script origin (`1` repeats `prev`'s, which a new
-/// origin replaces).
+/// source positions, script origin (`1` repeats `prev`'s, which a new
+/// origin replaces) and message hints ([`ORIGIN_HINTS`]).
 fn read_debug(
     r: &mut Reader,
     prev: &mut Option<Rc<crate::nbvm::srcpos::ScriptOrigin>>,
-) -> Result<
-    (
-        crate::nbvm::srcpos::Positions,
-        Option<Rc<crate::nbvm::srcpos::ScriptOrigin>>,
-    ),
-    DecodeError,
-> {
+) -> Result<DebugSection, DecodeError> {
     let positions = crate::nbvm::srcpos::Positions::from_bytes(&r.byte_string()?)
         .ok_or(DecodeError::Corrupt)?;
-    let origin = match r.u8()? {
+    let tag = r.u8()?;
+    let origin = match tag & !ORIGIN_HINTS {
         0 => None,
         1 => prev.clone(),
         2 => {
@@ -1508,7 +1524,12 @@ fn read_debug(
     if origin.is_some() {
         prev.clone_from(&origin);
     }
-    Ok((positions, origin))
+    let hints = if tag & ORIGIN_HINTS != 0 {
+        crate::nbvm::msg_hint::decode(&r.byte_string()?).ok_or(DecodeError::Corrupt)?
+    } else {
+        crate::nbvm::msg_hint::Hints::default()
+    };
+    Ok((positions, origin, hints))
 }
 
 /// Decodes `n_ops` ops from `r`, clamping the reservation to the input.
@@ -1578,7 +1599,7 @@ pub fn deserialize_lazy_at(
         let body_len = hd.body_len.unwrap_or(0);
         let start = r.pos;
         r.take(body_len)?;
-        let (positions, origin) = read_debug(&mut r, &mut prev_origin)?;
+        let (positions, origin, msg_hints) = read_debug(&mut r, &mut prev_origin)?;
         let lazy = crate::nbvm::body::LazyBody {
             bytes: bytes.clone(),
             start: base + start,
@@ -1594,6 +1615,7 @@ pub fn deserialize_lazy_at(
         let mut p = hd.into_proto(crate::nbvm::Body::lazy(lazy));
         p.positions = positions;
         p.origin = origin;
+        p.msg_hints = msg_hints;
         verify_header(func as u32, &p)?;
         protos.push(p);
     }
@@ -1715,10 +1737,11 @@ pub fn deserialize(bytes: &[u8]) -> Result<Vec<FnProto>, DecodeError> {
         if hd.body_len.is_some_and(|len| r.pos - start != len) {
             return Err(DecodeError::Corrupt);
         }
-        let (positions, origin) = read_debug(&mut r, &mut prev_origin)?;
+        let (positions, origin, msg_hints) = read_debug(&mut r, &mut prev_origin)?;
         let mut p = hd.into_proto(ops.into());
         p.positions = positions;
         p.origin = origin;
+        p.msg_hints = msg_hints;
         protos.push(p);
     }
     if r.remaining() != 0 {
@@ -4000,6 +4023,7 @@ mod tests {
             source_span: None,
             source: None,
             positions: Default::default(),
+            msg_hints: Default::default(),
             origin: None,
             tier: Default::default(),
         };

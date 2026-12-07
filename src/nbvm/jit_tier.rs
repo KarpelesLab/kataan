@@ -703,6 +703,21 @@ pub(super) fn take_deopt(ctx: &mut Ctx) -> Option<(usize, alloc::vec::Vec<(usize
     ctx.jit_rt.deopt.take()
 }
 
+/// Places the engine-thrown error a compiled helper left pending (made
+/// while it ran the op it noted last, `Realm::vm_site`) at that op, as the
+/// interpreter's unwinding does for its own ops (`Realm::patch_stack_site`,
+/// which also names the expression at fault in its message).
+#[cold]
+fn patch_pending_site(ctx: &mut Ctx) {
+    if ctx.realm.vm_stack_patch.is_none() {
+        return;
+    }
+    if let Some(VmError::Thrown(v)) = &ctx.jit_pending_fault {
+        let (v, site) = (*v, ctx.realm.vm_site);
+        ctx.realm.patch_stack_site(v, site);
+    }
+}
+
 /// A compiled activation's raw result word as the interpreter's frame
 /// outcome.
 fn finish_raw(ctx: &mut Ctx, raw: u64) -> Result<FrameExit, VmError> {
@@ -711,6 +726,7 @@ fn finish_raw(ctx: &mut Ctx, raw: u64) -> Result<FrameExit, VmError> {
     }
     let nb = NanBox::from_bits(raw);
     if nb.is_jit_throw_sentinel() {
+        patch_pending_site(ctx);
         let err = ctx
             .jit_pending_fault
             .take()
@@ -1569,6 +1585,7 @@ pub(crate) fn jit_helper_unwind(
     // SAFETY: the activation's register file, live and unaliased for this call.
     #[allow(unsafe_code)]
     let regs = unsafe { core::slice::from_raw_parts_mut(regs.cast::<NanBox>(), n_regs) };
+    patch_pending_site(ctx);
     if ctx.jit_rt.handlers.len() <= ctx.jit_rt.base {
         return crate::jit::NO_HANDLER;
     }
@@ -4114,6 +4131,7 @@ unsafe fn enter_native(
     }
     let nb = NanBox::from_bits(raw);
     if nb.is_jit_throw_sentinel() {
+        patch_pending_site(ctx);
         let err = ctx
             .jit_pending_fault
             .take()

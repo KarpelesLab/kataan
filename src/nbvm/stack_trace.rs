@@ -44,6 +44,9 @@ pub struct FnDebug {
     /// The top level of a [`OriginKind::NodeScript`] script: its frame is
     /// `Object.<anonymous>`, as Node's CommonJS wrapper's.
     pub node_main: bool,
+    /// The expression texts its engine-thrown errors name (see
+    /// [`super::msg_hint`]).
+    pub hints: super::msg_hint::Hints,
 }
 
 impl FnDebug {
@@ -55,6 +58,7 @@ impl FnDebug {
             origin: p.origin.clone(),
             this_reg: u32::try_from(p.n_params + p.n_captures).unwrap_or(u32::MAX),
             node_main: false,
+            hints: p.msg_hints.clone(),
         }
     }
 }
@@ -93,6 +97,28 @@ fn op_site_chain(site: u64) -> Option<Vec<(u32, usize)>> {
     {
         None
     }
+}
+
+/// The message hints and the pc of the op the innermost activation is at,
+/// by its site word `site` (`Realm::vm_site`): an interpreted op's of the
+/// innermost record's function (or eval code), a compiled op's of the
+/// function — an inlined callee's, if so — whose op it is.
+#[must_use]
+pub fn site_hints(realm: &Realm, site: u64) -> Option<(super::msg_hint::Hints, u32)> {
+    if let Some(pc) = site_pc(site) {
+        let f = realm.vm_frames.last()?;
+        let debug = if f.flags & FrameRec::EVAL != 0 {
+            realm.vm_eval_pos.last()?
+        } else {
+            realm.vm_fn_pos.get(f.func as usize)?
+        };
+        return Some((debug.hints.clone(), pc));
+    }
+    let &(func, pc) = op_site_chain(site)?.first()?;
+    Some((
+        realm.vm_fn_pos.get(func as usize)?.hints.clone(),
+        u32::try_from(pc).ok()?,
+    ))
 }
 
 /// [`op_site_chain`] of `site`, each entry with its raw-array values

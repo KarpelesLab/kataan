@@ -7477,6 +7477,13 @@ impl Interp {
         ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m)))
     }
 
+    /// The `TypeError` of iterating `v`, which has no `@@iterator` method
+    /// (`Realm::not_iterable_message`).
+    pub(crate) fn not_iterable(&mut self, v: NanBox) -> ExecError {
+        let m = self.realm.not_iterable_message(v);
+        self.type_error(&m)
+    }
+
     /// The constructor for an [`ERROR_NAMES`] entry. Most are global bindings;
     /// `CompileError`/`LinkError`/`RuntimeError` are reachable only through the
     /// `WebAssembly` namespace object, so a plain scope lookup misses them.
@@ -10422,10 +10429,7 @@ impl crate::nbvm::VmHost for Interp {
                     .is_some_and(|r| self.is_callable(Handle::from_raw(r)))
             });
             let Some(f) = f else {
-                let m = self.new_str("is not iterable");
-                return Err(crate::nbvm::HostError::Thrown(
-                    self.make_error(N_TYPE_ERROR, Some(m)),
-                ));
+                return Err(exec_to_host(self.not_iterable(v)));
             };
             let it = self.call_with_this(f, v, &[]).map_err(exec_to_host)?;
             match it.as_handle().map(Handle::from_raw) {

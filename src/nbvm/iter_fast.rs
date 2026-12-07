@@ -312,7 +312,8 @@ pub(super) fn vm_next_step(
     Some((|| {
         let res = super::call_closure_compiled(ctx, funcs, Some(regs), nx, &[], it)?;
         if !super::is_object_value(&ctx.realm, res) {
-            let e = super::vm_error(ctx, "TypeError", "Iterator result is not an object");
+            let m = ctx.realm.iter_result_message(res);
+            let e = super::vm_error(ctx, "TypeError", &m);
             return Err(VmError::Thrown(e));
         }
         let d = super::get_str_plain(ctx, res, "done")?;

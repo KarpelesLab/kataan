@@ -33,6 +33,54 @@ impl Realm {
         })
     }
 
+    /// `v` as V8 describes a value in a message that has no expression to
+    /// name (`number 1 is not a function`, `object is not iterable …`): a
+    /// Number's, a string's (quoted) and a boolean's type and value,
+    /// `undefined`, `object null`, else the type alone (`object`,
+    /// `function`, `symbol`, `bigint`).
+    #[must_use]
+    pub fn message_value_desc(&self, v: NanBox) -> String {
+        use crate::nanbox::Unpacked;
+        match v.unpack() {
+            Unpacked::Undefined => String::from("undefined"),
+            Unpacked::Null => String::from("object null"),
+            Unpacked::Bool(b) => alloc::format!("boolean {b}"),
+            Unpacked::Number(n) => {
+                alloc::format!("number {}", super::js_number_string(n))
+            }
+            _ => match self.type_of_value(v) {
+                "string" => alloc::format!(
+                    "string \"{}\"",
+                    self.string_value(Handle::from_raw(v.as_handle().unwrap_or(0)))
+                        .unwrap_or_default()
+                ),
+                t => String::from(t),
+            },
+        }
+    }
+
+    /// `<v> is not iterable (cannot read property Symbol(Symbol.iterator))`,
+    /// V8's message for a value with no `@@iterator` method to call
+    /// ([`message_value_desc`](Self::message_value_desc)); a compiled
+    /// iteration names its expression instead (`crate::nbvm::msg_hint`).
+    #[must_use]
+    pub fn not_iterable_message(&self, v: NanBox) -> String {
+        alloc::format!(
+            "{} is not iterable (cannot read property Symbol(Symbol.iterator))",
+            self.message_value_desc(v)
+        )
+    }
+
+    /// `Iterator result <v> is not an object`, for the non-object `v` an
+    /// iterator's `next` (or `return`, `throw`) returned.
+    #[must_use]
+    pub fn iter_result_message(&self, v: NanBox) -> String {
+        alloc::format!(
+            "Iterator result {} is not an object",
+            self.message_key_text(v).unwrap_or_default()
+        )
+    }
+
     /// `Cannot read properties of null (reading 'k')` (or `set` … `setting`)
     /// for a nullish `recv` and the text of the key (see
     /// [`message_key_text`](Self::message_key_text); the key part is left out

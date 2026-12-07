@@ -74,6 +74,7 @@ pub(crate) mod num_switch;
 pub mod objlit;
 mod private_ops;
 mod proxy_ops;
+pub mod msg_hint;
 pub mod source_map;
 pub mod srcpos;
 pub mod stack_trace;
@@ -1268,6 +1269,7 @@ pub(crate) fn placeholder_proto() -> FnProto {
         source_span: None,
         source: None,
         positions: Default::default(),
+        msg_hints: Default::default(),
         origin: None,
         tier: TierSlot::default(),
     }
@@ -1335,6 +1337,9 @@ pub struct FnProto {
     /// while compiling, an encoded `(line, column)` table once the program is
     /// resolved (see [`srcpos`]).
     pub positions: srcpos::Positions,
+    /// The expression texts its engine-thrown errors name (`o.nope is not a
+    /// function`), by op range (see [`msg_hint`]).
+    pub msg_hints: msg_hint::Hints,
     /// Where the function's code came from (its script's name), shared by a
     /// program's functions; `None` when nobody named it.
     pub origin: Option<alloc::rc::Rc<srcpos::ScriptOrigin>>,
@@ -3767,7 +3772,8 @@ fn yield_delegate_step(
 /// The rest of a [`yield_delegate_step`] once the inner method returned `res`.
 fn yield_delegate_result(ctx: &mut Ctx, res: NanBox, mode: u8) -> Result<DelegateStep, VmError> {
     if !is_object_value(&ctx.realm, res) {
-        let e = vm_error(ctx, "TypeError", "Iterator result is not an object");
+        let m = ctx.realm.iter_result_message(res);
+        let e = vm_error(ctx, "TypeError", &m);
         return Err(VmError::Thrown(e));
     }
     let done = get_str_plain(ctx, res, "done")?;
@@ -11201,7 +11207,8 @@ fn run_frame_at_ic(
             }
             Op::CheckObject { src } => {
                 if !is_object_value(&ctx.realm, regs[*src as usize]) {
-                    let e = vm_error(ctx, "TypeError", "Iterator result is not an object");
+                    let m = ctx.realm.iter_result_message(regs[*src as usize]);
+                    let e = vm_error(ctx, "TypeError", &m);
                     handle_throw!(VmError::Thrown(e));
                 }
             }
@@ -11870,11 +11877,7 @@ fn run_frame_at_ic(
             }
             Op::CheckTdz { src } => {
                 if regs[*src as usize].is_tdz() {
-                    let e = vm_error(
-                        ctx,
-                        "ReferenceError",
-                        "Cannot access a lexical binding before initialization",
-                    );
+                    let e = vm_error(ctx, "ReferenceError", msg_hint::TDZ_MSG);
                     handle_throw!(VmError::Thrown(e));
                 }
             }
@@ -19240,6 +19243,17 @@ struct Compiler {
     /// The source positions of the ops emitted so far: `(pc, byte offset)`
     /// marks, pc ascending (see [`srcpos`] and [`Compiler::mark_pos`]).
     pos_marks: Vec<(u32, u32)>,
+    /// The message hints of the ops emitted so far (see [`msg_hint`]).
+    msg_hints: Vec<msg_hint::MsgHint>,
+    /// How many destructuring patterns are being bound or assigned (`1`: a
+    /// top-level one, whose check names its source in a failure's message).
+    pattern_depth: u32,
+    /// The source text of the value the next top-level object pattern
+    /// destructures (`Cannot destructure property 'a' of '<text>' …`).
+    dstr_text: Option<Box<str>>,
+    /// The message hint of the next array pattern's `GetIterator` (a
+    /// declaration's, naming its initializer).
+    pending_iter_hint: Option<(msg_hint::HintKind, Box<str>)>,
     /// The byte offset the ops emitted from now on came from.
     cur_pos: u32,
 }
@@ -20285,6 +20299,7 @@ impl Compiler {
             source_span: None,
             source: None,
             positions: srcpos::Positions::Offsets(c.pos_marks),
+            msg_hints: c.msg_hints.into(),
             origin: None,
             tier: Default::default(),
         })
@@ -20682,6 +20697,7 @@ impl Compiler {
             source_span: None,
             source: None,
             positions: srcpos::Positions::Offsets(core::mem::take(&mut c.pos_marks)),
+            msg_hints: core::mem::take(&mut c.msg_hints).into(),
             origin: None,
             tier: Default::default(),
         })
@@ -21652,6 +21668,22 @@ impl Compiler {
         self.scopes.iter().rev().find_map(|s| s.get(name).copied())
     }
 
+    /// Emits the TDZ check of `src`, the value of binding `b`, its error
+    /// naming the binding ([`msg_hint::HintKind::Tdz`]).
+    fn check_tdz(&mut self, src: Reg, b: Binding) {
+        let start = self.ops.len();
+        self.ops.push(Op::CheckTdz { src });
+        let name = self.scopes.iter().rev().find_map(|s| {
+            s.iter()
+                .find(|(_, x)| x.reg == b.reg && x.cell == b.cell && x.global.is_none())
+                .map(|(n, _)| n.clone())
+        });
+        if let Some(name) = name {
+            let name = if name == THIS_NAME { String::from("this") } else { name };
+            self.note_hint(msg_hint::HintKind::Tdz, start, name.into(), "".into());
+        }
+    }
+
     /// Binds a (possibly destructuring) target to the value in `value_reg`,
     /// declaring the names it introduces. Array/object patterns read elements/
     /// properties via `GetElem`/`GetProp` with `=`-defaults; rest patterns fall
@@ -21660,6 +21692,43 @@ impl Compiler {
     /// `({ x } = …)`) — the mirror of `bind_pattern` that writes to existing
     /// variables / members rather than declaring.
     fn assign_pattern(&mut self, target: &Expr, value_reg: Reg) -> Result<(), CompileError> {
+        self.pattern_depth += 1;
+        let r = self.assign_pattern_at(target, value_reg);
+        self.pattern_depth -= 1;
+        r
+    }
+
+    /// The object-coercible check of a destructuring pattern's value `src`,
+    /// whose first property reads `first` (with a default: `defaulted`). A
+    /// top-level pattern's failure names its source ([`Self::dstr_text`],
+    /// none for a parameter's) and that key, as V8's does (`Cannot
+    /// destructure property 'a' of 'u' as it is undefined.`); a nested one's,
+    /// or one whose first property has a default, reads as the property read
+    /// (`Cannot read properties of undefined (reading 'a')`).
+    fn pattern_check(&mut self, src: Reg, first: Option<&PropertyKey>, defaulted: bool) {
+        let key: Box<str> = match first {
+            Some(PropertyKey::Ident(k) | PropertyKey::Str(k)) => k.clone(),
+            Some(PropertyKey::Number(n)) => crate::realm::js_number_string(*n).into(),
+            _ => "".into(),
+        };
+        let text = if self.pattern_depth == 1 {
+            self.dstr_text.take()
+        } else {
+            None
+        };
+        if self.pattern_depth == 1 && !defaulted {
+            let start = self.ops.len();
+            self.ops.push(Op::RequireObjectCoercible { src, key: None });
+            self.note_hint(msg_hint::HintKind::Destructure, start, text.unwrap_or_default(), key);
+        } else {
+            self.ops.push(Op::RequireObjectCoercible {
+                src,
+                key: (!key.is_empty()).then_some(key),
+            });
+        }
+    }
+
+    fn assign_pattern_at(&mut self, target: &Expr, value_reg: Reg) -> Result<(), CompileError> {
         match target {
             Expr::Ident(id) => {
                 let b = self
@@ -21727,10 +21796,20 @@ impl Compiler {
                 Ok(())
             }
             Expr::Object { members, .. } => {
-                self.ops.push(Op::RequireObjectCoercible {
-                    src: value_reg,
-                    key: None,
-                });
+                let (first, defaulted) = match members.first() {
+                    Some(ObjectMember::Property { key, value, .. }) => (
+                        Some(key),
+                        matches!(
+                            &**value,
+                            Expr::Assign {
+                                op: crate::ast::AssignOp::Assign,
+                                ..
+                            }
+                        ),
+                    ),
+                    _ => (None, false),
+                };
+                self.pattern_check(value_reg, first, defaulted);
                 let mut named: Vec<String> = Vec::new();
                 let mut dyn_keys: Vec<Reg> = Vec::new();
                 for m in members {
@@ -21940,6 +22019,17 @@ impl Compiler {
     }
 
     fn bind_pattern(&mut self, target: &BindingTarget, value_reg: Reg) -> Result<(), CompileError> {
+        self.pattern_depth += 1;
+        let r = self.bind_pattern_at(target, value_reg);
+        self.pattern_depth -= 1;
+        r
+    }
+
+    fn bind_pattern_at(
+        &mut self,
+        target: &BindingTarget,
+        value_reg: Reg,
+    ) -> Result<(), CompileError> {
         match target {
             BindingTarget::Ident(Ident { name, .. }) => {
                 let b = self.declare(name);
@@ -22002,10 +22092,12 @@ impl Compiler {
                         .first()
                         .map_or(pat.span.start, |p| p.span.start),
                 );
-                self.ops.push(Op::RequireObjectCoercible {
-                    src: value_reg,
-                    key: None,
-                });
+                let first = pat.properties.first();
+                self.pattern_check(
+                    value_reg,
+                    first.map(|p| &p.key),
+                    first.is_some_and(|p| p.default.is_some()),
+                );
                 self.mark_pos(saved);
                 let mut named: Vec<String> = Vec::new();
                 let mut dyn_keys: Vec<Reg> = Vec::new();
@@ -22214,6 +22306,8 @@ impl Compiler {
         value_reg: Reg,
         els: Vec<ArrayDstr<'_>>,
     ) -> Result<(), CompileError> {
+        let hint = self.pending_iter_hint.take();
+        let hint_start = self.ops.len();
         let iter = self.alloc();
         let next = self.alloc();
         let done = self.alloc();
@@ -22265,6 +22359,9 @@ impl Compiler {
             });
             let f = self.constant(NanBox::boolean(false))?;
             self.ops.push(Op::Move { dst: done, src: f });
+        }
+        if let Some((kind, text)) = hint {
+            self.note_hint(kind, hint_start, text, "".into());
         }
         // One step (`rest`: the rest element's drain) into a register: the
         // unpacked value's when the pattern was unpacked.
@@ -22573,12 +22670,12 @@ impl Compiler {
             let dst = self.alloc();
             self.ops.push(Op::CellGet { dst, cell: b.reg });
             if b.tdz {
-                self.ops.push(Op::CheckTdz { src: dst });
+                self.check_tdz(dst, b);
             }
             dst
         } else {
             if b.tdz {
-                self.ops.push(Op::CheckTdz { src: b.reg });
+                self.check_tdz(b.reg, b);
             }
             b.reg
         }
@@ -22600,7 +22697,7 @@ impl Compiler {
         if b.tdz {
             let unchecked = Binding { tdz: false, ..b };
             let cur = self.read_var(unchecked);
-            self.ops.push(Op::CheckTdz { src: cur });
+            self.check_tdz(cur, b);
         }
         if !(b.fn_name && !self.strict) {
             self.ops.push(Op::ThrowTypeError {
@@ -22618,7 +22715,7 @@ impl Compiler {
             // An assignment before the declaration is a ReferenceError too.
             let unchecked = Binding { tdz: false, ..b };
             let cur = self.read_var(unchecked);
-            self.ops.push(Op::CheckTdz { src: cur });
+            self.check_tdz(cur, b);
         }
         if let Some((idx, _)) = b.global
             && let Some(site) = self.env_sites.get(&idx).copied()
@@ -23363,7 +23460,27 @@ impl Compiler {
                     if let (BindingTarget::Array(_), Some(e)) = (&d.target, &d.init) {
                         self.mark_pos(e.span().start);
                     }
+                    // (A failure of the pattern's first step names the
+                    // initializer.)
+                    if let Some(e) = &d.init {
+                        match &d.target {
+                            BindingTarget::Object(_) => self.dstr_text = msg_hint::expr_text(e),
+                            BindingTarget::Array(_) => {
+                                self.pending_iter_hint = match e {
+                                    Expr::Call { callee, .. } => msg_hint::expr_text(callee)
+                                        .map(|t| (msg_hint::HintKind::IterateCall, t)),
+                                    // (V8 names no member initializer.)
+                                    Expr::Member { .. } | Expr::OptChain { .. } => None,
+                                    _ => msg_hint::expr_text(e)
+                                        .map(|t| (msg_hint::HintKind::Iterate, t)),
+                                };
+                            }
+                            BindingTarget::Ident(_) => {}
+                        }
+                    }
                     let bound = self.bind_pattern(&d.target, value);
+                    self.dstr_text = None;
+                    self.pending_iter_hint = None;
                     self.mark_pos(saved_pos);
                     self.decl_kind = saved_kind;
                     bound?;
@@ -24191,14 +24308,65 @@ impl Compiler {
     /// the position a stack trace reports for it ([`expr_pos`]), and the
     /// enclosing expression's restored after them.
     fn expr_any(&mut self, expr: &Expr) -> Result<Reg, CompileError> {
+        // A call's or a `new`'s ops name its callee in their errors.
+        let hint = match expr {
+            Expr::Call { callee, .. } | Expr::TaggedTemplate { tag: callee, .. } => {
+                Some((msg_hint::HintKind::Call, callee))
+            }
+            Expr::New { callee, .. } => Some((msg_hint::HintKind::Construct, callee)),
+            _ => None,
+        };
+        let start = self.ops.len();
         let Some(at) = expr_pos(expr) else {
-            return self.expr_any_inner(expr);
+            let r = self.expr_any_inner(expr);
+            if let Some((kind, callee)) = hint {
+                self.note_callee_hint(kind, callee, start);
+            }
+            return r;
         };
         let saved = self.cur_pos;
         self.mark_pos(at);
         let r = self.expr_any_inner(expr);
         self.mark_pos(saved);
+        if let Some((kind, callee)) = hint {
+            self.note_callee_hint(kind, callee, start);
+        }
         r
+    }
+
+    /// Notes that a failure of the ops emitted since `start` names the
+    /// expression `e` (see [`msg_hint`]): `kind` says which failure.
+    fn note_hint(&mut self, kind: msg_hint::HintKind, start: usize, text: Box<str>, key: Box<str>) {
+        let end = self.ops.len();
+        if end <= start {
+            return;
+        }
+        self.msg_hints.push(msg_hint::MsgHint {
+            start: u32::try_from(start).unwrap_or(u32::MAX),
+            end: u32::try_from(end).unwrap_or(u32::MAX),
+            kind,
+            text,
+            key,
+        });
+    }
+
+    /// [`Self::note_hint`] for the iterable `e` iterated by the ops emitted
+    /// since `start` (a call's result names its callee).
+    fn note_iter_hint(&mut self, start: usize, e: &Expr) {
+        let (kind, text) = match e {
+            Expr::Call { callee, .. } => (msg_hint::HintKind::IterateCall, msg_hint::expr_text(callee)),
+            _ => (msg_hint::HintKind::Iterate, msg_hint::expr_text(e)),
+        };
+        if let Some(text) = text {
+            self.note_hint(kind, start, text, "".into());
+        }
+    }
+
+    /// [`Self::note_hint`] for the callee `callee` of a call or `new`.
+    fn note_callee_hint(&mut self, kind: msg_hint::HintKind, callee: &Expr, start: usize) {
+        if let Some((text, key)) = msg_hint::callee_hint(callee) {
+            self.note_hint(kind, start, text, key);
+        }
     }
 
     #[inline(never)]
@@ -24711,6 +24879,7 @@ impl Compiler {
                             self.ops.push(Op::ArrayPush { arr: dst, src: u });
                         }
                         ArrayElement::Spread(e) if self.hosted => {
+                            let start = self.ops.len();
                             let s = self.expr(e)?;
                             // (At the spread's argument, as V8 places it.)
                             let saved = self.cur_pos;
@@ -24718,6 +24887,7 @@ impl Compiler {
                             let rest = self.iterate_to_array(s);
                             self.mark_pos(saved);
                             let rest = rest?;
+                            self.note_iter_hint(start, e);
                             self.ops.push(Op::ArrayExtend {
                                 arr: dst,
                                 src: rest,
@@ -25690,7 +25860,12 @@ impl Compiler {
                     // Destructuring assignment (`[a, b] = …`, `({ x } = …)`).
                     Expr::Array { .. } | Expr::Object { .. } if !compound => {
                         let v = self.expr(value)?;
-                        self.assign_pattern(target, v)?;
+                        if matches!(&**target, Expr::Object { .. }) {
+                            self.dstr_text = msg_hint::expr_text(value);
+                        }
+                        let r = self.assign_pattern(target, v);
+                        self.dstr_text = None;
+                        r?;
                         Ok(v)
                     }
                     Expr::Call { .. } if self.hosted => self.assign_to_call(target),
@@ -26681,9 +26856,13 @@ impl Compiler {
                     self.ops.push(Op::ArrayPush { arr, src: v });
                 }
                 crate::ast::Argument::Spread(e) => {
+                    let start = self.ops.len();
                     let src = self.expr(e)?;
                     let rest = self.iterate_to_array(src)?;
                     self.ops.push(Op::ArrayExtend { arr, src: rest });
+                    if let Some(text) = msg_hint::expr_text(e) {
+                        self.note_hint(msg_hint::HintKind::SpreadArg, start, text, "".into());
+                    }
                 }
             }
         }
@@ -26944,6 +27123,7 @@ impl Compiler {
                 source_span: None,
                 source: None,
                 positions: Default::default(),
+                msg_hints: Default::default(),
                 origin: None,
                 tier: Default::default(),
             });
@@ -29560,7 +29740,9 @@ impl Compiler {
             Some(b) => self.read_var(b),
             None if self.derived_ctor => {
                 let t = self.this_reg;
+                let start = self.ops.len();
                 self.ops.push(Op::CheckTdz { src: t });
+                self.note_hint(msg_hint::HintKind::Tdz, start, "this".into(), "".into());
                 t
             }
             None => self.this_reg,
@@ -30008,6 +30190,7 @@ impl Compiler {
         body: &Stmt,
     ) -> Result<Option<Reg>, CompileError> {
         self.scopes.push(alloc::collections::BTreeMap::new());
+        let start = self.ops.len();
         let src = self.for_head_expr(&bind, right)?;
         let (iter, next, done) = (self.alloc(), self.alloc(), self.alloc());
         // (V8 places `GetIterator` at the iterable, each step at the
@@ -30016,6 +30199,7 @@ impl Compiler {
         self.mark_pos(right.span().start);
         self.ops.push(Op::IterOpen { iter, next, src });
         self.mark_pos(saved);
+        self.note_iter_hint(start, right);
         let step_at = match &bind {
             ForBind::Decl(_, t) => binding_start(t),
             ForBind::Target(e) => e.span().start,
@@ -33807,6 +33991,7 @@ mod generic_jit_tests {
             source_span: None,
             source: None,
             positions: Default::default(),
+            msg_hints: Default::default(),
             origin: None,
             tier: Default::default(),
         });
@@ -34006,6 +34191,7 @@ mod generic_jit_tests {
             source_span: None,
             source: None,
             positions: Default::default(),
+            msg_hints: Default::default(),
             origin: None,
             tier: Default::default(),
         });

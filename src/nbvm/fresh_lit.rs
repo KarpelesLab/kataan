@@ -92,7 +92,7 @@ fn optimize_one(p: &mut FnProto) {
             start = end + 1;
         }
         if nops.iter().any(|&n| n) {
-            remove(&mut p.ops, &mut p.positions, &nops);
+            remove(&mut p.ops, &mut p.positions, &mut p.msg_hints, &nops);
         }
     }
     if changed || has_loop {
@@ -651,14 +651,19 @@ fn drop_dead_writes(p: &mut FnProto) {
         if !any {
             return;
         }
-        remove(&mut p.ops, &mut p.positions, &nops);
+        remove(&mut p.ops, &mut p.positions, &mut p.msg_hints, &nops);
     }
 }
 
 /// Deletes the marked ops, renumbering the branches. A stream's last op is
 /// never a plain fall-through off its end, and a removed op is never one that
 /// transfers control, so every target maps to the next op that stays.
-fn remove(ops: &mut Vec<Op>, positions: &mut super::srcpos::Positions, nops: &[bool]) {
+fn remove(
+    ops: &mut Vec<Op>,
+    positions: &mut super::srcpos::Positions,
+    hints: &mut super::msg_hint::Hints,
+    nops: &[bool],
+) {
     let mut map = Vec::with_capacity(nops.len() + 1);
     let mut k = 0;
     for &gone in nops {
@@ -669,6 +674,7 @@ fn remove(ops: &mut Vec<Op>, positions: &mut super::srcpos::Positions, nops: &[b
     }
     map.push(k);
     positions.remap(&map);
+    super::msg_hint::remap(hints, &map);
     let mut i = 0;
     ops.retain_mut(|op| {
         let gone = nops[i];

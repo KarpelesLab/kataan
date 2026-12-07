@@ -226,6 +226,7 @@ fn finish_eval_proto(mut c: Compiler, n_captures: usize) -> FnProto {
         source_span: None,
         source: None,
         positions: super::srcpos::Positions::Offsets(core::mem::take(&mut c.pos_marks)),
+        msg_hints: core::mem::take(&mut c.msg_hints).into(),
         origin: None,
         tier: Default::default(),
     }

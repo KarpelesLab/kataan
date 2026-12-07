@@ -141,12 +141,18 @@ impl Interp {
         if self.realm.vm_frames.is_empty() {
             return NanBox::boolean(true);
         }
-        let Some(limit) = self.stack_trace_limit() else {
-            return NanBox::boolean(true);
-        };
+        let limit = self.stack_trace_limit().unwrap_or(0);
         match stack_trace::capture(&mut self.realm, limit, None, (!exact).then_some(err)) {
             Some(a) => NanBox::handle(a.to_raw()),
-            None => NanBox::boolean(true),
+            None => {
+                // (No frames to record, but the unwinding still names the
+                // expression at fault in the message: `msg_hint`.)
+                if !exact {
+                    self.realm.vm_stack_patch =
+                        Some((err.to_raw(), self.realm.vm_frames.len(), 0));
+                }
+                NanBox::boolean(true)
+            }
         }
     }
 

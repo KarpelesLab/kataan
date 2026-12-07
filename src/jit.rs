@@ -22738,6 +22738,7 @@ mod tests {
             source_span: None,
             source: None,
             positions: Default::default(),
+            msg_hints: Default::default(),
             origin: None,
             tier: Default::default(),
         };
@@ -22771,6 +22772,7 @@ mod tests {
             source_span: None,
             source: None,
             positions: Default::default(),
+            msg_hints: Default::default(),
             origin: None,
             tier: Default::default(),
         };
@@ -22806,6 +22808,7 @@ mod tests {
             source_span: None,
             source: None,
             positions: Default::default(),
+            msg_hints: Default::default(),
             origin: None,
             tier: Default::default(),
         };
@@ -22841,6 +22844,7 @@ mod tests {
             source_span: None,
             source: None,
             positions: Default::default(),
+            msg_hints: Default::default(),
             origin: None,
             tier: Default::default(),
         };
