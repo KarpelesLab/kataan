@@ -49,6 +49,10 @@ pub(crate) const N_CAPTURED_STACK_SET: u16 = 1746;
 /// Hidden key of an error's rendered `stack` (the value its first read
 /// produced, kept for later reads as V8 keeps it).
 pub(crate) const STACK_CACHE: &str = "\u{0}stackstr";
+/// Hidden key marking an error whose `stack` starts with the source context
+/// of a syntax error (Node's decorated stack: an uncaught report shows no
+/// other).
+pub(crate) const DECORATED: &str = "\u{0}decorated";
 /// Hidden key of a `CallSite`'s data (see [`Interp::make_callsite`]).
 const CALLSITE_DATA: &str = "\u{0}callsite";
 /// Hidden key, on `%Error%`, of the shared `CallSite.prototype`.
@@ -416,6 +420,46 @@ impl Interp {
         }
     }
 
+    /// Puts `head` (a syntax error's source context) above the error `err`'s
+    /// stack, as Node decorates a module's syntax error, and marks it so the
+    /// report of it uncaught shows no other context.
+    pub fn decorate_error_stack(&mut self, err: NanBox, head: &str) {
+        let Some(h) = err
+            .as_handle()
+            .map(Handle::from_raw)
+            .filter(|h| self.realm.has_own(*h, ERROR_DATA))
+        else {
+            return;
+        };
+        let Ok(v) = self.error_stack_get(h) else {
+            return;
+        };
+        if self.realm.type_of_value(v) != "string" {
+            return;
+        }
+        let text = alloc::format!("{head}{}", self.realm.to_display_string(v));
+        let s = self.new_str(&text);
+        self.set_slot(h, STACK_CACHE, s);
+        self.set_slot(h, ERROR_DATA, NanBox::boolean(true));
+        self.set_slot(h, DECORATED, NanBox::boolean(true));
+    }
+
+    /// Whether `v` is an error whose stack [`Self::decorate_error_stack`]
+    /// headed with its source context.
+    #[must_use]
+    pub fn is_decorated_error(&self, v: NanBox) -> bool {
+        v.as_handle()
+            .is_some_and(|h| self.realm.has_own(Handle::from_raw(h), DECORATED))
+    }
+
+    /// The head of Node's report of the last module that failed to parse
+    /// (`file:///…:line`, the line, carets under the offending text, a
+    /// blank line), taken.
+    #[cfg(all(feature = "module", feature = "std"))]
+    pub fn take_module_syntax_context(&mut self) -> Option<String> {
+        self.module_syntax_note.take()
+    }
+
     /// Writes the hidden stack slot `key` of `h`, a frozen object's too (V8's
     /// `stack` setter ignores frozenness).
     fn set_slot(&mut self, h: Handle, key: &str, v: NanBox) {
@@ -680,7 +724,11 @@ impl Interp {
             .get(func as usize)
             .and_then(|d| d.origin.as_deref())
             .is_some_and(|o| o.kind == crate::nbvm::srcpos::OriginKind::Module);
-        let thrown_at = (bits != 0 && bits == thrown.to_bits() && !module)
+        // (A decorated stack carries its own context.)
+        let decorated = thrown
+            .as_handle()
+            .is_some_and(|h| self.realm.has_own(Handle::from_raw(h), DECORATED));
+        let thrown_at = (bits != 0 && bits == thrown.to_bits() && !module && !decorated)
             .then(|| stack_trace::site_location(&self.realm, func, site))
             .flatten();
         let stack = thrown
@@ -703,7 +751,12 @@ impl Interp {
             },
             (_, t) => t,
         };
-        let at = thrown_at.or_else(|| stack.as_deref().and_then(first_script_frame));
+        let at = thrown_at.or_else(|| {
+            stack
+                .as_deref()
+                .filter(|_| !decorated)
+                .and_then(first_script_frame)
+        });
         // (A stack frame's position is mapped already: an original source
         // is a file no script lookup went through.)
         if let (Some(sm), Some(a), false) = (self.source_maps.as_deref(), &at, mapped) {

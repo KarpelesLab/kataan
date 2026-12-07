@@ -91,6 +91,66 @@ impl Error {
         let before = at(span.start.saturating_sub(2), span.start);
         v8_syntax_message(message, &slice, &before)
     }
+
+    /// The head of Node's report of this syntax error in `source`, shifted
+    /// back by `skip` bytes (a wrapper's head before the file's own text),
+    /// for the file shown as `file` — see [`syntax_context`]; empty for
+    /// another error.
+    #[must_use]
+    pub fn source_context(&self, file: &str, source: &[u8], skip: usize) -> String {
+        let Error::Syntax { span, .. } = self else {
+            return String::new();
+        };
+        syntax_context(
+            file,
+            source,
+            (span.start as usize).saturating_sub(skip),
+            (span.end as usize).saturating_sub(skip),
+        )
+    }
+}
+
+/// The head of Node's report of a syntax error at bytes `start..end` of
+/// `source` (the file shown as `file`): `file:line`, that line, carets under
+/// the offending text on it (one per UTF-16 unit; none at the end of the
+/// input), then a blank line.
+#[must_use]
+pub fn syntax_context(file: &str, source: &[u8], start: usize, end: usize) -> String {
+    let start = start.min(source.len());
+    let end = end.clamp(start, source.len());
+    let line_start = source[..start]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let line_no = source[..start].iter().filter(|&&b| b == b'\n').count() + 1;
+    let line_end = source[start..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(source.len(), |i| start + i);
+    let text = String::from_utf8_lossy(&source[line_start..line_end]);
+    let text = text.strip_suffix('\r').unwrap_or(&text);
+    // (Columns count UTF-16 units; a tab stays a tab.)
+    let pad: String = String::from_utf8_lossy(&source[line_start..start])
+        .encode_utf16()
+        .map(|u| if u == u16::from(b'\t') { '\t' } else { ' ' })
+        .collect();
+    let carets = String::from_utf8_lossy(&source[start..end.min(line_end)])
+        .trim_end_matches('\r')
+        .encode_utf16()
+        .count();
+    // (An empty span inside the line still points at its character.)
+    let carets = if carets == 0 && start < line_end {
+        1
+    } else {
+        carets
+    };
+    let mut out = alloc::format!("{file}:{line_no}\n{text}\n");
+    if carets > 0 {
+        out.push_str(&pad);
+        out.extend(core::iter::repeat_n('^', carets));
+    }
+    out.push_str("\n\n");
+    out
 }
 
 /// What V8 says of an unexpected token whose source text is `tok`

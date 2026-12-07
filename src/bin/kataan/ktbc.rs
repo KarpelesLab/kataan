@@ -224,10 +224,7 @@ pub(crate) fn cached_script(
     }
     let program = match kataan::parser::Parser::parse_program(source) {
         Ok(p) => p,
-        Err(e) => {
-            eprintln!("kataan: {origin}: {e}");
-            return Err(ExitCode::FAILURE);
-        }
+        Err(e) => return Err(crate::report_syntax_error(origin, source, &e)),
     };
     match script::compile(&program, 0) {
         Ok(s) => {

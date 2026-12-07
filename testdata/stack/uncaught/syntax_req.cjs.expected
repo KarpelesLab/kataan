@@ -1,0 +1,7 @@
+<dir>/uncaught/syntax_dep.cjs:4
+
+
+
+SyntaxError: Unexpected end of input
+    at Object.<anonymous> (<dir>/uncaught/syntax_req.cjs:3:1)
+

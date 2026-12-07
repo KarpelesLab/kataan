@@ -106,12 +106,20 @@ fn ts_syntax_error_has_position() {
     assert!(stderr.contains("(TypeScript)"), "stderr: {stderr}");
 }
 
-/// A JavaScript syntax error in the stripped text points at the source line.
+/// A JavaScript syntax error in the stripped text points at the source line
+/// (as Node's report: the stripped line, carets under the token).
 #[test]
 fn js_syntax_error_keeps_line() {
     let (_, stderr, ok) = kataan(&dir().join("errors"), &["run", "jsline.ts"]);
     assert!(!ok);
-    assert!(stderr.contains("jsline.ts:5:9"), "stderr: {stderr}");
+    let stderr = stderr.replace("\r\n", "\n");
+    assert!(
+        stderr.contains(
+            "jsline.ts:5\n  const missing   ;\n        ^^^^^^^\n\n\
+             SyntaxError: Missing initializer in const declaration\n"
+        ),
+        "stderr: {stderr}"
+    );
 }
 
 /// Unsupported constructs are refused with a clear message.

@@ -273,11 +273,37 @@ fn run_script(source: &str, origin: &str) -> ExitCode {
         // Leaked: closures the script leaves behind (timers, promise
         // reactions) reference its AST until the process exits.
         Ok(p) => Ok(ktbc::Prepared::Program(Box::leak(Box::new(p)))),
-        Err(e) => {
-            eprintln!("kataan: {origin}: {e}");
-            Err(ExitCode::FAILURE)
-        }
+        Err(e) => Err(report_syntax_error(origin, source, &e)),
     })
+}
+
+/// Prints Node's report of the script `origin`'s syntax error `e` in
+/// `source` — `file:line`, the line with carets under the offending text, a
+/// blank line, `SyntaxError: message` worded as V8's, the version line —
+/// to stderr: exit code 1.
+pub(crate) fn report_syntax_error(
+    origin: &str,
+    source: &str,
+    e: &kataan::error::Error,
+) -> ExitCode {
+    let text = match e {
+        kataan::error::Error::Syntax { .. } => {
+            let file = if origin == "<argv>" {
+                String::from("[eval]")
+            } else {
+                script_key(origin)
+            };
+            let mut out = e.source_context(&file, source.as_bytes(), 0);
+            out.push_str("SyntaxError: ");
+            out.push_str(&e.js_message(source.as_bytes()));
+            out.push_str(&format!("\n\nKataan v{}\n", kataan::VERSION));
+            out
+        }
+        _ => format!("kataan: {origin}: {e}\n"),
+    };
+    kataan::host::stdio::write_stderr(text.as_bytes());
+    kataan::host::stdio::flush();
+    ExitCode::FAILURE
 }
 
 /// [`run_script`] of the script `prepare` yields — parsed, or compiled ahead
@@ -547,6 +573,15 @@ fn run_node(path: &str, kind: Entry, rest: &[&str]) -> ExitCode {
     stdio::write_stdout(interp.output().as_bytes());
     let code = match outcome {
         Ok(code) => code,
+        // A module of the graph that does not parse: Node's report, with
+        // where it is.
+        Err(t) if t.name == "SyntaxError" && t.phase == kataan::nbexec::ErrorPhase::Parse => {
+            let head = interp.take_module_syntax_context().unwrap_or_default();
+            stdio::write_stderr(
+                format!("{head}{}\n\nKataan v{}\n", thrown_text(&t), kataan::VERSION).as_bytes(),
+            );
+            1
+        }
         Err(t) => {
             stdio::write_stderr(
                 format!("kataan: {path}: uncaught {}\n", thrown_text(&t)).as_bytes(),

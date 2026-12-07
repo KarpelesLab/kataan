@@ -2092,6 +2092,10 @@ pub fn primitives(interp: &mut Interp) -> NanBox {
         // fatal report shows it: `file:line`, the line and a caret, or "".
         ("uncaughtSource", 1, |cx, args| {
             let v = args.first().copied().unwrap_or(NanBox::undefined());
+            // (`null`: its stack carries its context.)
+            if cx.interp_mut().is_decorated_error(v) {
+                return Ok(NanBox::null());
+            }
             let parts = super::uncaught::parts(cx.interp_mut(), v);
             Ok(cx.string(&super::uncaught::context(&parts)))
         }),

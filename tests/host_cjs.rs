@@ -281,14 +281,18 @@ fn import_meta_and_nested_dynamic_import() {
     assert_eq!(run("meta/main.cjs"), expected("meta/main.cjs"));
 }
 
-/// A syntax error in a required file is reported at its own line and
-/// column, not the wrapper's.
+/// A syntax error in a required file is reported as Node reports it: at its
+/// own line (not the wrapper's) with a caret under the token, then V8's
+/// message.
 #[test]
 fn cjs_syntax_error_position() {
     let (stdout, stderr, ok) = run_mode("run", "meta/syntax.cjs");
     assert_eq!(stdout, "");
+    let stderr = stderr.replace("\r\n", "\n");
     assert!(
-        stderr.contains("SyntaxError") && stderr.contains("bad.cjs:3:13"),
+        stderr.contains(
+            "bad.cjs:3\nexports.x = ;\n            ^\n\nSyntaxError: Unexpected token ';'\n"
+        ),
         "stderr: {stderr}"
     );
     assert!(!ok);

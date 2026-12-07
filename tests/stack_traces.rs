@@ -223,6 +223,14 @@ fn uncaught_reports_match_node() {
         "uncaught/engine.cjs",
         "uncaught/builtin.cjs",
         "uncaught/module.mjs",
+        // (A file that does not parse: its line with carets under the
+        // offending text — a plain script's, a CommonJS module's, an ES
+        // module's by its URL, a required module's from its decorated
+        // stack.)
+        "uncaught/syntax.js",
+        "uncaught/syntax.cjs",
+        "uncaught/syntax.mjs",
+        "uncaught/syntax_req.cjs",
         // (Source-mapped: the original line, after one more blank line.)
         "sourcemap/uncaught.cjs",
         // (From the map's `sourcesContent`: the original file is not there.)

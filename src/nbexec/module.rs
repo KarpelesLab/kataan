@@ -867,8 +867,16 @@ impl Interp {
             record.precompiled = Some(unit);
             return Ok(record);
         }
-        let program = crate::parser::Parser::parse_module(source)
-            .map_err(|e| self.syntax_error(&e.js_message(source.as_bytes())))?;
+        let program = crate::parser::Parser::parse_module(source).map_err(|e| {
+            // (What Node's report of it shows above the error, by its URL.)
+            let url = if key.contains("://") || key.starts_with("node:") {
+                String::from(key)
+            } else {
+                file_url_of_path(key)
+            };
+            self.module_syntax_note = Some(e.source_context(&url, source.as_bytes(), 0));
+            self.syntax_error(&e.js_message(source.as_bytes()))
+        })?;
         // A source with no import/export is still a valid module (a script-shaped
         // module). Leak it like the eval cache so its AST is `'static`/`'a`.
         let program: &'static Program = alloc::boxed::Box::leak(alloc::boxed::Box::new(program));

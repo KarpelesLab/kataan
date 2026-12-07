@@ -128,7 +128,12 @@ function isErrorLike(v) {
 function sourceContext(err) {
   // Where the engine saw it thrown (the throw's own line), when it did.
   if (typeof h.uncaughtSource === "function") {
-    try { var at = h.uncaughtSource(err); if (at) return at; } catch (e) { /* the stack's frames */ }
+    try {
+      var at = h.uncaughtSource(err);
+      // (`null`: a syntax error's stack that shows where it is.)
+      if (at === null) return "";
+      if (at) return at;
+    } catch (e) { /* the stack's frames */ }
   }
   if (!isErrorLike(err)) return "";
   var lines = err.stack.split("\n");

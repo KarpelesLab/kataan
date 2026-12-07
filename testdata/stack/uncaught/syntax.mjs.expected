@@ -1,0 +1,6 @@
+file://<dir>/uncaught/syntax.mjs:3
+import b from "./x.mjs" + 1;
+                        ^
+
+SyntaxError: Unexpected token '+'
+

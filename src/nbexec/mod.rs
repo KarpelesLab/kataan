@@ -518,6 +518,10 @@ pub struct Interp {
     /// The persistent slots of the getter and setter every own `stack` shares
     /// (made on first use).
     pub(crate) stack_pair: Option<(u32, u32)>,
+    /// The head of Node's report of the last module that failed to parse
+    /// (`file:///…:line`, the line, carets; [`Interp::take_module_syntax_context`]).
+    #[cfg(all(feature = "module", feature = "std"))]
+    pub(crate) module_syntax_note: Option<String>,
     /// The persistent slots of a realm's global object, then of its
     /// intrinsic constructor of each `ERROR_NAMES` entry, once looked up
     /// ([`Interp::error_ctor_cached`]).
@@ -3428,6 +3432,8 @@ impl Interp {
             in_prepare_stack: false,
             own_stack: false,
             stack_pair: None,
+            #[cfg(all(feature = "module", feature = "std"))]
+            module_syntax_note: None,
             error_ctor_cache: alloc::vec::Vec::new(),
             source_maps: None,
             error_ctor_skip: None,

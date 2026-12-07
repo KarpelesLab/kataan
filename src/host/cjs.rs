@@ -436,22 +436,10 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
 /// The CommonJS wrapper's parameters.
 const WRAPPER_PARAMS: [&str; 5] = ["exports", "require", "module", "__filename", "__dirname"];
 
-/// The 1-based line and column of byte `offset` in `src`.
-fn line_col(src: &str, offset: usize) -> (usize, usize) {
-    let offset = offset.min(src.len());
-    let before = &src.as_bytes()[..offset];
-    let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
-    let start = before
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(0, |i| i + 1);
-    let col = String::from_utf8_lossy(&before[start..]).chars().count() + 1;
-    (line, col)
-}
-
 /// Compiles a CommonJS module body into its wrapper function. A syntax error
-/// is reported at `file:line:col` of the module's own text (not of the
-/// wrapper); the function's dynamic `import()` resolves against `file`.
+/// is a `SyntaxError` worded as V8's whose stack starts, as Node's does,
+/// with where it is in the module's own text (not the wrapper's); the
+/// function's dynamic `import()` resolves against `file`.
 fn compile_wrapper(cx: &mut Ctx<'_>, src: &str, file: &str) -> Result<NanBox, NanBox> {
     let compiled = cx.compile_function_with_referrer(&WRAPPER_PARAMS, src, file);
     let Err(thrown) = compiled else {
@@ -467,18 +455,29 @@ fn compile_wrapper(cx: &mut Ctx<'_>, src: &str, file: &str) -> Result<NanBox, Na
     text.push_str(src);
     text.push_str("\n})");
     if let Err(e) = crate::parser::Parser::parse_program(&text) {
-        let (msg, at) = match &e {
-            crate::error::Error::Syntax { message, span } => (
-                message.to_string(),
-                (span.start as usize).saturating_sub(prefix),
-            ),
-            other => (other.to_string(), 0),
+        // (A failure in the wrapper's tail is the body's end of input.)
+        let past_end = e
+            .span()
+            .is_some_and(|s| s.start as usize >= prefix + src.len());
+        let (msg, head) = if past_end {
+            let at = src.len();
+            (
+                String::from("Unexpected end of input"),
+                crate::error::syntax_context(file, src.as_bytes(), at, at),
+            )
+        } else {
+            (
+                e.js_message(text.as_bytes()),
+                e.source_context(file, src.as_bytes(), prefix),
+            )
         };
-        let (line, col) = line_col(src, at);
         let g = cx.global();
         let ctor = cx.get(g, "SyntaxError")?;
-        let m = cx.string(&alloc::format!("{file}:{line}:{col}: {msg}"));
-        return Err(cx.construct(ctor, &[m]).unwrap_or(m));
+        let m = cx.string(&msg);
+        let err = cx.construct(ctor, &[m]).unwrap_or(m);
+        // (Node's stack of it starts with where it is.)
+        cx.interp_mut().decorate_error_stack(err, &head);
+        return Err(err);
     }
     Err(thrown)
 }

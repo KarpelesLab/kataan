@@ -1,0 +1,6 @@
+<dir>/uncaught/syntax.js:4
+let b = (ok +;
+             ^
+
+SyntaxError: Unexpected token ';'
+

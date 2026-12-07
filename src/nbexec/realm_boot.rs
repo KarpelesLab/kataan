@@ -260,6 +260,8 @@ impl Interp {
             in_prepare_stack: _,
             own_stack: _,
             stack_pair: _,
+            #[cfg(all(feature = "module", feature = "std"))]
+                module_syntax_note: _,
             error_ctor_cache: _,
             source_maps: _,
             error_ctor_skip: _,
