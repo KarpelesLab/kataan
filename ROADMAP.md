@@ -3064,14 +3064,66 @@ programs ±0.01%, `json` +0.13%; `new Error()` loop +1.25%, throw–catch
 of engine-thrown errors +10% (`x.a.b` on `{}`) to +30% (`o.nope()`, whose
 message is rewritten). Fixtures: `native.cjs`, `dstr.cjs`, `spread.cjs`,
 `messages.cjs` (recorded from Node 22), `sourcemap/url.cjs`.
-Gaps: messages V8 words after the call site of a built-in
-(`Function.prototype.call.call is not a function`), a private method's
-brand check (`Receiver must be an instance of class P`), `await` and an
-arrow's invalid parameters in a `Function` body, parser reasons with no
-V8 counterpart (kept as the parser words them), and the CLI's report of a
-script file's own syntax error; a natively entered method whose caller's
+Gaps (left after the round below): parser reasons with no V8 counterpart
+(kept as the parser words them); a natively entered method whose caller's
 compiled bodies differ in window size, or entered it from several sites,
 shows no receiver.
+
+**Errors' own `stack`, native `inspect` of errors, syntax-error reports
+(2026-12-08).**
+- *Own `stack` (V8's shape)*: under a Node host
+  (`Interp::set_v8_error_stack`, turned on by `host::node::install`) every
+  error — native errors, `AggregateError`, engine- and host-thrown ones,
+  `DOMException`, WebAssembly errors, `structuredClone` copies — has an own
+  `stack` accessor as its first own key (`['stack', 'message', ...]`),
+  the getter / setter pair `Error.captureStackTrace` installs (anonymous,
+  shared), and `Error.prototype` has none. The trace is still captured raw
+  and rendered on the first read (`Error.prepareStackTrace` runs then, as
+  in V8); the setter takes any value, frozen errors included; `delete
+  e.stack` leaves `undefined`; an error made while `Error.stackTraceLimit`
+  is no Number reads `undefined`. **Test262 conflict:** the
+  error-stack-accessor proposal's tests (`built-ins/Error/prototype/stack/`:
+  no own `stack`, an inherited accessor whose setter takes only strings and
+  makes an enumerable data property) contradict V8, so the bare engine
+  (Test262's runs) keeps the proposal's shape and only a Node host takes
+  V8's. Node 22 shows an accessor, not the data property newer V8s make.
+  `DOMException`'s `name` / `message` / `code` are prototype getters over
+  private state, as Node's (own keys: `stack`, a `cause`).
+  Cost (cachegrind instructions): making an error now looks its
+  constructor up once per realm (`Interp::error_ctor_cached`), so `new
+  Error()` and throw–catch loops cost less than before: −4.9% / −9.1%.
+- *`util.inspect` of errors natively* (`inspect_fast.rs`): `formatError`,
+  `improveStack`, the frames shared with a cause folded, `[cause]` /
+  `[errors]`, own extra keys, cycles — for an error whose `stack` read runs
+  no code (kept already, or rendered here with no
+  `Error.prepareStackTrace` and data `name` / `message`); anything else
+  (getters, a hook, a proxy) is the JS formatter's, whose duplicate-key,
+  regex and null-prototype depth-cut forms now match Node's too. Per call
+  (µs, before → after [Node 22]): an error 5.0 → 2.2 [0.9], with `code`
+  6.4 → 2.2 [1.3], nested with a cause 17.5 → 3.9 [3.5]. 12 000
+  generated cases (30 seeds) match Node byte for byte; with real frames
+  the native and JS formatters agree (`testdata/node/inspect/errors_gen.js`).
+  Gap: a null-prototype error with own keys cut at the depth limit is
+  named by V8's class of it (`[URIError: null prototype]`), which kataan
+  does not keep (`[Error: null prototype]`).
+- *Syntax errors in files*: `kataan run` of a plain script, a CommonJS
+  module (entry or `require`d — its `SyntaxError`'s stack is decorated
+  with the context, as Node's), TypeScript or an ES module (by its URL)
+  prints `file:line`, the line, carets under the token (one per UTF-16
+  unit, none at end of input), a blank line, `SyntaxError: <V8 message>`;
+  exit 1 (`uncaught/syntax*`).
+- *Messages*: a private method's / accessor's brand check names its class
+  (`Receiver must be an instance of class P`, `Receiver must be class Q`,
+  `anonymous`), writes and missing accessor halves name the member,
+  `#x in 1` names both; `Function.prototype.call` / `apply` on no function
+  name the script call that reached them (`Reflect.apply is not a
+  function`); `await` outside an async function, misplaced / initialized
+  rest parameters, non-binding arrow parameters, `for await` outside an
+  async function: V8's messages and positions; `2n ** -1n` reads Node
+  22's `undefined must be positive`. Left: `(await) => 1` in an async
+  function (V8: `Unexpected token ')'`), a bound `call`'s receiver
+  (`f.bind(5)()`), `[1].map(Function.prototype.call)` (V8: `undefined is
+  not a function`, kataan converts the receiver first).
 
 Still open: a permission model, JSX.
 
