@@ -2331,7 +2331,13 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     `checkExpectation` / 417, `upgrade` and `connect` with the head bytes,
     `clientError` (default: `400 Bad Request`), keep-alive with
     `keepAliveTimeout` (`Keep-Alive: timeout=5`), pipelining (responses
-    queue in order), `maxRequestsPerSocket`, `close()` dropping idle
+    queue in order), `maxRequestsPerSocket` (`Keep-Alive: …, max=N`, the
+    last request closing, pipelined ones past it a 503 and
+    `'dropRequest'`), `headersTimeout` / `requestTimeout` (Node's defaults
+    and validation; every `connectionsCheckingInterval` a request still in
+    its head or body past them gets `408 Request Timeout`, or
+    `clientError` with `ERR_HTTP_REQUEST_TIMEOUT`; idle keep-alive
+    connections are not counted), `close()` dropping idle
     connections, `closeAllConnections` / `closeIdleConnections`,
     `setTimeout`); `IncomingMessage` (a `Readable` whose full buffer pauses
     the socket: request-body backpressure; `headers` with Node's
@@ -2364,6 +2370,26 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     `tlsClientError`, `setSecureContext`), `createSecureContext`; https
     `createServer`, `request` / `get`, `Agent` / `globalAgent` — http's
     server and client over TLS sockets (§4.4 for the engine).
+    (2026-12-07, `src/host/tls.rs`) Client certificates: `requestCert` /
+    `rejectUnauthorized` / `ca` on a server (purecrypto's `ClientAuth`;
+    `authorized`, `authorizationError` — `UNABLE_TO_GET_ISSUER_CERT`
+    without one — and the client's `getPeerCertificate()`; a missing
+    certificate fails as `ERR_SSL_PEER_DID_NOT_RETURN_A_CERTIFICATE` / the
+    client's `ERR_SSL_TLSV13_ALERT_CERTIFICATE_REQUIRED`, an untrusted one
+    closes the connection without an alert, as Node does), `key` / `cert`
+    (or a secure context) on a client and through https. **TLS over an
+    existing stream** — `tls.connect({ socket })`, `new TLSSocket(socket, {
+    isServer, secureContext })` — runs the engine on the loop thread over
+    any `Duplex` (a STARTTLS-upgraded socket, one still connecting, a
+    tunnel). **PKCS#12** `pfx` / `passphrase` (also `[{ buf, passphrase
+    }]`) through purecrypto's parser (`mac verify failure` on a wrong
+    passphrase; the file's CA certificates are trusted, replacing the
+    embedded roots when no `ca` is given). **Session resumption**: servers
+    issue TLS 1.3 tickets (`ticketKeys`, `getTicketKeys` /
+    `setTicketKeys`), clients get `'session'`, `getSession()`, `session`,
+    `isSessionReused()`, and the https agent keeps the last session per
+    pool key (`maxCachedSessions`). `tls.rootCertificates` is the embedded
+    `cacrt` bundle as PEM.
   - **Unix-domain sockets** (2026-12-07, Unix only): `server.listen(path)` /
     `listen({ path })`, `net.connect(path)` / `connect({ path })`, over
     std's `UnixListener` / `UnixStream` — a `NetStream` enum lets them share
@@ -2373,7 +2399,8 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     (`connect ENOENT <path>`, `listen EADDRINUSE: address already in use
     <path>`). `http.createServer().listen(path)` and `http.request({
     socketPath })` / `http.get` work through the agent (the socket path is
-    part of the pool key). Windows named pipes need OS bindings std does
+    part of the pool key), and so do `tls.createServer().listen(path)` /
+    `tls.connect({ path })`. Windows named pipes need OS bindings std does
     not expose: there `listen(path)` / `connect({ path })` keep throwing
     `ERR_NOT_SUPPORTED`.
   - **`dns`**: `lookup` (family, `all`, `order` / `verbatim`, IP literals
@@ -2421,21 +2448,34 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     in-use errors, 50 concurrent connections, an 8 MiB transfer stalled by
     a paused reader, HTTP framing on the wire incl. pipelining and
     trailers, keep-alive reuse, 100-continue, upgrade, response
-    backpressure, TLS 1.3 with a test CA and its failure codes, https
-    through the agent, readline over streams and a stdin pipe, dns
-    lookups and queries, Unix-domain sockets, ESM imports).
-  - **Gaps**: no Windows named pipes (`ERR_NOT_SUPPORTED`), no TLS over a
-    Unix-domain socket; std offers no `SO_KEEPALIVE` / backlog / `IPV6_V6ONLY` / `SO_REUSEPORT`
+    backpressure, HTTP 408s on `headersTimeout` / `requestTimeout` and
+    `maxRequestsPerSocket` drops, TLS 1.3 with a test CA and its failure
+    codes, client certificates (a second test CA, `certs/gen-client-certs.sh`),
+    PKCS#12, session resumption, STARTTLS and TLS over a Duplex or a socket
+    path, https through the agent, readline over streams and a stdin
+    pipe, dns lookups and queries, Unix-domain sockets, ESM imports).
+  - **Gaps**: no Windows named pipes (`ERR_NOT_SUPPORTED`); std offers no `SO_KEEPALIVE` / backlog / `IPV6_V6ONLY` / `SO_REUSEPORT`
     control, so `setKeepAlive` is accepted but not applied, `backlog` is
     the OS default (128), and a server without a host binds `::` (dual
     stack where the OS defaults to it) or, on Windows, `0.0.0.0`; sockets
     get `TCP_NODELAY` by default; no `autoSelectFamily` racing (addresses
-    are tried in order); no HTTP `headersTimeout` / `requestTimeout`
-    enforcement, HTTP/2 or `http.Server` `'dropRequest'`; TLS: no session
-    resumption or tickets, no client certificates (mTLS), no PFX, no
-    `tls.connect({ socket })` (upgrading an existing socket), no
-    renegotiation or `exportKeyingMaterial`, an empty
-    `tls.rootCertificates`, and `authorized` is `false` whenever
+    are tried in order); no HTTP/2. TLS: purecrypto's server always
+    verifies a client certificate it receives (no equivalent of OpenSSL's
+    accept-anything verify callback), so `requestCert: true,
+    rejectUnauthorized: false` admits clients without a certificate
+    (`authorizationError` `UNABLE_TO_GET_ISSUER_CERT`) but refuses an
+    untrusted one in the handshake (`tlsClientError`) where Node lets it
+    in with `authorized === false`; purecrypto's resumable sessions have
+    no serialized form, so a `getSession()` / `'session'` buffer is a token
+    valid in this process only (another process's falls back to a full
+    handshake), `getSession()` is `undefined` until a ticket arrives and on
+    servers, a server sends one TLS 1.3 ticket (OpenSSL two), and
+    `getTLSTicket()` is `undefined`; no encrypted PEM keys (`passphrase`
+    applies to `pfx` only) and no RC2-encrypted (legacy) PKCS#12 files;
+    `getPeerCertificate()` lacks `bits` / `pubkey` / `serialNumber` /
+    `ext_key_usage` / `fingerprint` / `fingerprint512`; no renegotiation
+    or `exportKeyingMaterial` (purecrypto has both, not wired), and
+    `authorized` is `false` whenever
     verification is off (the chain is then not checked at all); purecrypto
     has no TLS half-close, so `end()` on a TLS socket whose peer is still
     sending closes TCP's write side without a `close_notify` (sent once

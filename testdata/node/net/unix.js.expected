@@ -20,4 +20,7 @@ http client: 200 text/plain
 http body: via unix socket
 http server: GET /again localhost
 second request 200
+## tls over a socket path
+tls client: secureConnect authorized=true
+tls client: secret over TLSv1.3
 done

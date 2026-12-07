@@ -1,9 +1,11 @@
 // Unix-domain sockets: net servers and clients on a path, server.address(),
 // the socket file's lifetime, errors, and HTTP over a socket path
-// (createServer().listen(path) / http.request({ socketPath })).
+// (createServer().listen(path) / http.request({ socketPath })), and TLS over
+// one (tls.createServer().listen(path) / tls.connect({ path })).
 // Unix only (tests/host_net.rs skips it on Windows).
 const net = require('net');
 const http = require('http');
+const tls = require('tls');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -128,6 +130,28 @@ step('http over a socket path', (done) => {
       });
     });
     req.end('payload');
+  });
+});
+
+step('tls over a socket path', (done) => {
+  const p = sock('tls.sock');
+  const certs = path.join(__dirname, 'certs');
+  const read = (f) => fs.readFileSync(path.join(certs, f));
+  const server = tls.createServer({ key: read('key.pem'), cert: read('cert.pem') }, (s) => {
+    s.end('secret over ' + s.getProtocol());
+  });
+  server.listen(p, () => {
+    const c = tls.connect({ path: p, ca: read('ca-cert.pem'), servername: 'localhost' }, () => {
+      console.log('tls client: secureConnect authorized=' + c.authorized);
+    });
+    let got = '';
+    c.setEncoding('utf8');
+    c.on('data', (d) => { got += d; });
+    c.on('error', (e) => console.log('tls client error', e.code));
+    c.on('close', () => {
+      console.log('tls client:', got);
+      server.close(done);
+    });
   });
 });
 

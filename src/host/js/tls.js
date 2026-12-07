@@ -386,8 +386,10 @@ function connect() {
   var s = new TLSSocket(null, opts);
   s._tlsOptions = clientOptions(opts, host);
   if (cb) s.once("secureConnect", cb);
-  if (opts.socket) {
-    s._wrapSocket(opts.socket, {});
+  // (A Unix-domain socket client runs TLS over its own socket.)
+  var socket = opts.socket || (opts.path !== undefined && opts.path !== null ? net.connect({ path: opts.path }) : null);
+  if (socket) {
+    s._wrapSocket(socket, {});
     s._wrapStart();
     return s;
   }
