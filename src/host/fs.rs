@@ -1739,7 +1739,7 @@ fn p_exit(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let code = num_arg(cx, args, 0).map_or(0, |c| c as i32);
     flush_output(cx);
     let _ = io::stderr().flush();
-    std::process::exit(code);
+    super::timers::exit_process(code);
 }
 
 fn p_stdin(cx: &mut Ctx<'_>, _args: &[NanBox]) -> Result<NanBox, NanBox> {

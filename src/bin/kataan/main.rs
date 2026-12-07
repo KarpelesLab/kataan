@@ -386,7 +386,7 @@ fn run_script_prepared(
     };
     // The process ends here: let the exit reclaim the heap at once.
     stdio::flush();
-    std::process::exit(code);
+    kataan::host::timers::exit_process(code);
 }
 
 /// `--enable-source-maps` (Node's flag), given before the command or right
@@ -592,7 +592,7 @@ fn run_node(path: &str, kind: Entry, rest: &[&str]) -> ExitCode {
     // The process ends here: let the exit reclaim the heap at once rather
     // than freeing it object by object.
     stdio::flush();
-    std::process::exit(code);
+    kataan::host::timers::exit_process(code);
 }
 
 /// `name: message` for an uncaught error (just the name when there is no

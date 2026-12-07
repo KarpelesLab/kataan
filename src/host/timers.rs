@@ -66,6 +66,19 @@ pub use imp::{
     snapshot_with_timers, spawn_blocking, spawn_pool, timer_has_ref, update_loop_time,
 };
 
+/// Ends the process with `code`, as `std::process::exit` does, first
+/// telling the thread-local destructors that still run that the process is
+/// going away. On Windows the exit runs this thread's destructors after the
+/// OS has killed every other thread, possibly mid-way through holding a
+/// lock: an event source's sender closing then must not wake the loop (its
+/// channel's lock may be held by a dead thread, and the loop is ending
+/// anyway).
+#[cfg(feature = "std")]
+pub fn exit_process(code: i32) -> ! {
+    imp::PROCESS_EXITING.store(true, core::sync::atomic::Ordering::SeqCst);
+    std::process::exit(code)
+}
+
 /// Installs the timer / event-loop globals (and `AbortController` /
 /// `AbortSignal`, `process.nextTick`) into `interp`. Additive: an existing
 /// `process` object is extended, not replaced.
@@ -130,6 +143,9 @@ mod imp {
     use std::sync::Mutex;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::time::{Duration, Instant};
+
+    /// Set by [`super::exit_process`]: the process is exiting.
+    pub(super) static PROCESS_EXITING: AtomicBool = AtomicBool::new(false);
 
     /// A guard against a never-cleared `setInterval` hanging the loop forever.
     /// Far above any realistic program's macrotask count; a conformant loop
@@ -416,6 +432,10 @@ mod imp {
 
     impl Drop for SenderInner {
         fn drop(&mut self) {
+            // At process exit, a dead thread may hold the channel's lock.
+            if PROCESS_EXITING.load(Ordering::SeqCst) {
+                return;
+            }
             let _ = self.tx.send(Wake::Closed(self.id));
         }
     }
