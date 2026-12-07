@@ -284,6 +284,12 @@ call.apply -> TypeError: fcall.apply is not a function
 Reflect.apply call -> TypeError: Reflect.apply is not a function
 bind.call -> TypeError: Bind must be called on a function
 call no this -> TypeError: fcall is not a function
+call no this tail -> TypeError: fcall is not a function
+call no this return -> TypeError: fcall is not a function
+tail call parameter -> TypeError: h is not a function
+tail call return -> TypeError: h is not a function
+tail call tag -> TypeError: f is not a function
+tail call sequence -> TypeError: h is not a function
 call.call undefined -> TypeError: fcall.call is not a function
 call.call null -> TypeError: fcall.call is not a function
 apply no this -> TypeError: fapply is not a function

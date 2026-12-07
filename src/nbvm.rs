@@ -20365,6 +20365,21 @@ impl Compiler {
             .take_while(|p| !p.rest && p.default.is_none())
             .count();
         c.apply_elisions()?;
+        // A body of one op reads as the one-op program compiled code hands
+        // the interpreter, which notes no site of its own (`note_site!`): a
+        // lone terminal op (`(h) => h()`) is followed by an unreachable copy
+        // of itself, so what it throws is placed and named at it.
+        if let [
+            op @ (Op::TailCall { .. }
+            | Op::TailCallValue { .. }
+            | Op::TailCallThis { .. }
+            | Op::Return { .. }
+            | Op::Throw { .. }),
+        ] = c.ops.as_slice()
+        {
+            let op = op.clone();
+            c.ops.push(op);
+        }
         Ok(FnProto {
             n_regs: c.next_reg.max(c.reg_high) as usize,
             n_params: params.len(),
@@ -24125,6 +24140,7 @@ impl Compiler {
                 if let Some(at) = expr_pos(e) {
                     self.mark_pos(at);
                 }
+                let start = self.ops.len();
                 if (self.hosted && is_import_form(e))
                     || !self.try_emit_tail_call(callee, arguments)?
                 {
@@ -24134,6 +24150,11 @@ impl Compiler {
                     let src = self.expr(e);
                     self.tail_next = false;
                     self.ops.push(Op::Return { src: src? });
+                } else {
+                    // (A proper tail call is no `expr_any`: the callee hint
+                    // its errors are named by — `fcall is not a function`,
+                    // here or in a built-in it reaches — is noted here.)
+                    self.note_callee_hint(msg_hint::HintKind::Call, callee, start);
                 }
                 Ok(())
             }
@@ -24143,6 +24164,7 @@ impl Compiler {
             Expr::TaggedTemplate { tag, quasi, .. }
                 if self.hosted && !matches!(&**tag, Expr::Member { .. } | Expr::Super(_)) =>
             {
+                let start = self.ops.len();
                 let callee = self.expr(tag)?;
                 let strings = self.alloc();
                 self.ops.push(Op::TemplateObject {
@@ -24162,6 +24184,7 @@ impl Compiler {
                     args.push(self.pin_operand(r, later));
                 }
                 self.ops.push(Op::TailCallValue { callee, args });
+                self.note_callee_hint(msg_hint::HintKind::Call, tag, start);
                 Ok(())
             }
             // A member tag: the ordinary method call, guarded.

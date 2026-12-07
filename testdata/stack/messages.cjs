@@ -248,6 +248,18 @@ t('bind.call', () => Function.prototype.bind.call(1));
 // receiver (`apply` in its own words).
 const fapply = Function.prototype.apply, fbind = Function.prototype.bind;
 t('call no this', () => { fcall(); });
+// (In tail position — a strict arrow's body, a `return` — named all the
+// same: a one-op body, hot code, a tag.)
+t('call no this tail', () => fcall());
+t('call no this return', function () { return fcall(1); });
+const tailParam = (h) => h();
+function tailReturn(h, x) { return h(x); }
+const tailTag = (f) => f`x`;
+for (let i = 0; i < 20000; i++) { tailParam(() => 1); tailReturn((x) => x, 1); }
+t('tail call parameter', () => tailParam(5));
+t('tail call return', () => tailReturn({}, 1));
+t('tail call tag', () => tailTag(1));
+t('tail call sequence', () => (0, tailParam)());
 t('call.call undefined', () => { fcall.call(undefined); });
 t('call.call null', () => { fcall.call(null); });
 t('apply no this', () => { fapply(); });
