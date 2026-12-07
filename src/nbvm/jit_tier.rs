@@ -2757,14 +2757,15 @@ fn stack_word(at: u64) -> Option<NanBox> {
     }
 }
 
-/// The receiver the compiled caller of function `caller`, whose register
-/// window is at `window`, passed function `callee` at its call site that
-/// entered it (a method call's receiver register): a stack trace names a
-/// method compiled code entered natively by it (`at P.far`), the method's
-/// own window keeping no `this` unless its body reads it. `None` without
-/// such a site or an object there (the trace checks, when formatted, that
-/// the object holds the method).
-pub(crate) fn call_receiver(caller: u32, callee: u32, window: u64) -> Option<NanBox> {
+/// How the compiled caller of function `caller`, whose register window is
+/// at `window`, entered function `callee` at its call site that did: the
+/// receiver a method call passed (read off its receiver register: a stack
+/// trace names a method compiled code entered natively by it, `at P.far`,
+/// the method's own window keeping no `this` unless its body reads it), or
+/// `undefined` and `true` for a `new` (`at new W`). `None` without such a
+/// site, or no object there (the trace checks, when formatted, that the
+/// object holds the method).
+pub(crate) fn call_receiver(caller: u32, callee: u32, window: u64) -> Option<(NanBox, bool)> {
     let bodies: alloc::vec::Vec<Rc<crate::jit::JitProto>> = BODIES.with(|b| {
         b.borrow()
             .values()
@@ -2776,9 +2777,14 @@ pub(crate) fn call_receiver(caller: u32, callee: u32, window: u64) -> Option<Nan
         j.call_pcs_to(callee).into_iter().find_map(|pc| {
             let recv = match j.ops().get(pc)? {
                 Op::CallMethod { recv, .. } | Op::CallWithMethod { recv, .. } => *recv,
+                Op::Construct { .. } | Op::SuperCallArgs { .. } | Op::SuperCall { .. } => {
+                    return Some((NanBox::undefined(), true));
+                }
                 _ => return None,
             };
-            stack_word(window.checked_add(u64::from(recv) * 8)?).filter(|t| t.as_handle().is_some())
+            stack_word(window.checked_add(u64::from(recv) * 8)?)
+                .filter(|t| t.as_handle().is_some())
+                .map(|t| (t, false))
         })
     })
 }

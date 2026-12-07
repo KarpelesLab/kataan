@@ -17100,6 +17100,8 @@ fn expr_pos(e: &Expr) -> Option<u32> {
     match e {
         Expr::Call { callee, .. } => Some(match &**callee {
             Expr::Ident(id) => id.span.start,
+            // (`super(…)` at `super`, as V8 places it.)
+            Expr::Super(span) => span.start,
             Expr::Member {
                 property: PropertyKey::Ident(n),
                 span,

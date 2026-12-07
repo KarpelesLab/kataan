@@ -192,6 +192,17 @@ fn hidden_caller_pc(caller: u32, callee: u32) -> Option<u32> {
     }
 }
 
+/// The raw-frame flags of a natively entered activation whose call site
+/// [`call_receiver`] read: `[[Construct]]`'s, or a method call's receiver
+/// to check when formatted.
+fn receiver_flags(construct: bool) -> u32 {
+    if construct {
+        FrameRec::CONSTRUCT
+    } else {
+        GUESSED_RECEIVER | INLINED_METHOD
+    }
+}
+
 /// A compiled activation natively entered between an op site's and the
 /// record's (see [`native_acts`]), as a capture shows it.
 struct NativeAct {
@@ -229,9 +240,9 @@ fn native_acts(
 }
 
 /// The receiver the activation of `caller` whose window is at `window`
-/// passed `callee` at the call site that entered it (see
-/// `jit_tier::call_receiver`).
-fn call_receiver(caller: u32, callee: u32, window: u64) -> Option<NanBox> {
+/// passed `callee` at the call site that entered it, or that it constructed
+/// it (see `jit_tier::call_receiver`).
+fn call_receiver(caller: u32, callee: u32, window: u64) -> Option<(NanBox, bool)> {
     #[cfg(all(feature = "jit", jit_native))]
     {
         super::jit_tier::call_receiver(caller, callee, window)
@@ -668,10 +679,10 @@ pub fn capture(
                 v[2] = flags;
                 v[4] = name;
                 if k == last
-                    && let Some(t) = own_this
+                    && let Some((t, construct)) = own_this
                 {
                     v[3] = t;
-                    v[2] = NanBox::number(f64::from(GUESSED_RECEIVER | INLINED_METHOD));
+                    v[2] = NanBox::number(f64::from(receiver_flags(construct)));
                 }
                 vals.extend_from_slice(&v);
             }
@@ -682,16 +693,12 @@ pub fn capture(
                     if vals.len() >= limit * SLOTS {
                         break;
                     }
-                    let this = receiver(k + 1, m.func, m.hdr);
+                    let how = receiver(k + 1, m.func, m.hdr);
                     vals.extend_from_slice(&frame_vals(
                         m.func,
                         Some(m.at),
-                        if this.is_some() {
-                            GUESSED_RECEIVER | INLINED_METHOD
-                        } else {
-                            0
-                        },
-                        this.unwrap_or(NanBox::undefined()),
+                        how.map_or(0, |(_, c)| receiver_flags(c)),
+                        how.map_or(NanBox::undefined(), |(t, _)| t),
                         m.callee,
                     ));
                 }

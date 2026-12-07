@@ -139,6 +139,14 @@ fn natively_called_methods_match_node() {
     check("native.cjs");
 }
 
+/// Spreads in hot code: a spread call's callee (a method, a constructor,
+/// `super(...)`, a tail call), an iterator a spread steps, a value that is
+/// not iterable, compiled or not.
+#[test]
+fn spread_frames_match_node() {
+    check("spread.cjs");
+}
+
 /// Engine error messages worded as V8's (`o.nope is not a function`,
 /// `Cannot destructure property 'a' of 'u' as it is undefined.`, `Cannot
 /// mix BigInt and other types, use explicit conversions`, `JSON.parse`'s

@@ -1,0 +1,56 @@
+Error: callee
+    at callee (<dir>/spread.cjs:27:52)
+    at spreadCall (<dir>/spread.cjs:39:60)
+    at hot (<dir>/spread.cjs:19:17)
+    at Object.<anonymous> (<dir>/spread.cjs:40:1)
+RangeError: thrower
+    at thrower (<dir>/spread.cjs:28:46)
+    at spreadThrow (<dir>/spread.cjs:41:59)
+    at hot (<dir>/spread.cjs:19:17)
+    at Object.<anonymous> (<dir>/spread.cjs:42:1)
+TypeError: next
+    at Object.next (<dir>/spread.cjs:34:41)
+    at spreadIter (<dir>/spread.cjs:43:43)
+    at hot (<dir>/spread.cjs:19:17)
+    at Object.<anonymous> (<dir>/spread.cjs:44:1)
+TypeError: next
+    at Object.next (<dir>/spread.cjs:34:41)
+    at spreadArgsIter (<dir>/spread.cjs:45:45)
+    at hot (<dir>/spread.cjs:19:17)
+    at Object.<anonymous> (<dir>/spread.cjs:46:1)
+TypeError: v is not iterable
+    at notIterable (<dir>/spread.cjs:47:74)
+    at hot (<dir>/spread.cjs:19:17)
+    at Object.<anonymous> (<dir>/spread.cjs:48:1)
+Error: callee
+    at callee (<dir>/spread.cjs:27:52)
+    at mixed (<dir>/spread.cjs:52:13)
+    at hot (<dir>/spread.cjs:19:17)
+    at Object.<anonymous> (<dir>/spread.cjs:55:1)
+Error: method
+    at Object.m (<dir>/spread.cjs:57:37)
+    at spreadMethod (<dir>/spread.cjs:65:40)
+    at hot (<dir>/spread.cjs:19:17)
+    at Object.<anonymous> (<dir>/spread.cjs:66:1)
+Error: big 3
+    at Object.big (<dir>/spread.cjs:61:29)
+    at spreadBig (<dir>/spread.cjs:67:37)
+    at hot (<dir>/spread.cjs:19:17)
+    at Object.<anonymous> (<dir>/spread.cjs:68:1)
+Error: ctor
+    at new C (<dir>/spread.cjs:69:51)
+    at spreadNew (<dir>/spread.cjs:70:32)
+    at hot (<dir>/spread.cjs:19:17)
+    at Object.<anonymous> (<dir>/spread.cjs:71:1)
+Error: ctor
+    at new C (<dir>/spread.cjs:69:51)
+    at new D (<dir>/spread.cjs:72:41)
+    at spreadSuper (<dir>/spread.cjs:73:34)
+    at hot (<dir>/spread.cjs:19:17)
+    at Object.<anonymous> (<dir>/spread.cjs:74:1)
+Error: callee
+    at callee (<dir>/spread.cjs:27:52)
+    at tail (<dir>/spread.cjs:75:41)
+    at spreadTail (<dir>/spread.cjs:76:36)
+    at hot (<dir>/spread.cjs:19:17)
+    at Object.<anonymous> (<dir>/spread.cjs:77:1)
