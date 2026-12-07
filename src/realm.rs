@@ -10446,6 +10446,20 @@ impl Realm {
         self.heap.gc_verify_hits()
     }
 
+    /// How many collections have run (a test probe).
+    #[cfg(test)]
+    pub(crate) fn gc_cycle_count(&self) -> u32 {
+        self.gc_cycles
+    }
+
+    /// Pins the allocation-pressure trigger at `n` objects, as
+    /// `KATAAN_GC_THRESHOLD=<n>` does (a test knob).
+    #[cfg(test)]
+    pub(crate) fn pin_gc_threshold(&mut self, n: usize) {
+        self.gc_threshold = n;
+        self.gc_threshold_pinned = Some(n);
+    }
+
     /// Pins `value` as a **persistent handle** and returns its slot index (see
     /// `host_persistent`). The value survives GC and stays
     /// valid across compaction until [`release_persistent`](Self::release_persistent).

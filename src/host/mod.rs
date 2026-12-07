@@ -20,6 +20,8 @@ mod dns;
 pub mod fetch;
 #[cfg(feature = "module")]
 pub mod fs;
+#[cfg(all(test, feature = "module", feature = "crypto", feature = "fetch"))]
+mod gc_tests;
 #[cfg(feature = "net")]
 mod http2;
 pub mod inspect;
