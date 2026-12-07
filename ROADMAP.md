@@ -1244,7 +1244,47 @@ moving GC. "Complete" means *any* live heap snapshots, reloads zero-copy, and
   run on a loaded machine, base and new within 2% over 200 interleaved
   runs): the process is mostly kernel time — a run takes ~350 more minor
   page faults than `kataan --version` (~670 vs ~320), so pages touched, not
-  instructions, are the next startup lever. The in-process fork, the floor for any restore (it clones cells
+  instructions, are the next startup lever. **Pages touched — measured
+  (2026-12, release, x86-64, `getrusage` minor faults and wall over 300
+  interleaved runs, instructions by callgrind):** `kataan --version` 433
+  faults / 1.16M instructions / 1.35 ms; `kataan run empty.js` (and `run
+  -e 0`) 799 / 5.34M / 2.77 ms; a CommonJS or ESM hello world 3,910 /
+  154M / ~25 ms (1,960 faults / ~10.7 ms with a code cache, of which 19%
+  of the instructions are the JIT compiling prelude loops during startup).
+  Of an empty run's faults: **~210 are relocations** — the loader writes
+  every page of `.data.rel.ro` (196 private copies) and reads the 1.2 MB
+  `.rela.dyn` (~20 fault-around windows); the same build linked non-PIE
+  (`-C relocation-model=static` on the binary only) has no relative
+  relocations and takes 221 / 591 faults and 0.80 / 2.28 ms for
+  `--version` / `run empty.js` (0.69M fewer instructions, −0.4 ms, −15% to
+  −30%), at the price of a fixed load address for the executable — not
+  adopted. Who owns the relocations (from a link map): the `intl` crate
+  27,918 (79 relro pages: LLVM switch tables of pointers for its generated
+  `match` functions — `cldr::units::pattern`, `unicode::normalization`,
+  `unicode::collation`), kataan 10,869 (55 pages, of which ~4,200 are
+  one-pointer items, mostly panic `Location`s, and ~3,400 sit in string
+  tables), `timezone_data` 6,386 (43 pages), the GOT 2,626, `purecrypto`
+  1,667, `compcol` 1,282 — so the remaining relocation lever is upstream.
+  ~220 anonymous pages are the realm being built (the cell vector ~68, two
+  256 KiB pool arenas filled by shapes, key strings, function-name
+  strings and side tables 128, the engine thread's malloc arena 38), ~117
+  are 64 KiB text windows and ~24 rodata windows. Done: the timers
+  installer no longer parses, compiles and runs a JS prelude to hand
+  `process` its `nextTick` / `runTicks` / `loopHooks` primitives (the same
+  property operations, natively: −0.36M instructions, ~30 fewer faults —
+  an empty program no longer touches the compiler's pages); the largest
+  string tables (IANA links, CLDR extension aliases, Intl currency / unit /
+  numbering-system lists, WAT instruction names, hash names) are packed
+  relocation-free (`src/strtab.rs`: one `&'static str` plus `u32` end
+  offsets per table, built by `const fn`s from the literal list):
+  relocations 52,279 → 50,785, `.data.rel.ro` 805 → 786 KB. Now:
+  `--version` 427 / 1.14M / 1.35 ms; `run empty.js` 765 / 4.92M / 2.56 ms
+  (−4% faults, −8% instructions, −8% wall); the hello worlds 3,900 /
+  154M (their cost is the `node:` preludes' compile, untouched). Left: the
+  dependency crates' pointer tables (or a non-PIE CLI), the boot's
+  per-property shape node + key string allocations, and lazily installed
+  builtins (`tests/global_graph.rs` pins the graph a lazy install must
+  reproduce). The in-process fork, the floor for any restore (it clones cells
   instead of decoding them), costs 0.8M (`KATAAN_REALM_BOOT=template`: 6.49M
   = fresh + fork), so an image could save at most ~2.7M instructions (~0.4
   ms) of a ~2 ms process, against serializing every `Cell` variant, the shape
