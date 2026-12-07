@@ -3163,8 +3163,8 @@ programs ±0.01%, `json` +0.13%; `new Error()` loop +1.25%, throw–catch
 of engine-thrown errors +10% (`x.a.b` on `{}`) to +30% (`o.nope()`, whose
 message is rewritten). Fixtures: `native.cjs`, `dstr.cjs`, `spread.cjs`,
 `messages.cjs` (recorded from Node 22), `sourcemap/url.cjs`.
-Gaps (left after the round below): parser reasons with no V8 counterpart
-(kept as the parser words them); a natively entered method whose caller's
+Gaps (left after the rounds below): a few parser reasons with no V8
+counterpart (kept as the parser words them, see *Messages, the rest*); a natively entered method whose caller's
 compiled bodies differ in window size, or entered it from several sites,
 shows no receiver.
 
@@ -3202,9 +3202,13 @@ shows no receiver.
   6.4 → 2.2 [1.3], nested with a cause 17.5 → 3.9 [3.5]. 12 000
   generated cases (30 seeds) match Node byte for byte; with real frames
   the native and JS formatters agree (`testdata/node/inspect/errors_gen.js`).
-  Gap: a null-prototype error with own keys cut at the depth limit is
-  named by V8's class of it (`[URIError: null prototype]`), which kataan
-  does not keep (`[Error: null prototype]`).
+  A null-prototype error cut at the depth limit is named by the native
+  class that made it, as V8 keeps it (`[URIError: null prototype]`, a
+  stack overflow's `[RangeError: …]`, a subclass's instance `[Error: …]`):
+  [[SetPrototypeOf]] notes the class when an error leaves its intrinsic
+  prototype (`ERROR_CLASS`), so making an error costs nothing more
+  (`null_proto.cjs`). Gap: `DOMException` (a class over `Error` here, a
+  plain class in Node) reads `[Error: null prototype]` there.
 - *Syntax errors in files*: `kataan run` of a plain script, a CommonJS
   module (entry or `require`d — its `SyntaxError`'s stack is decorated
   with the context, as Node's), TypeScript or an ES module (by its URL)
@@ -3219,10 +3223,29 @@ shows no receiver.
   function`); `await` outside an async function, misplaced / initialized
   rest parameters, non-binding arrow parameters, `for await` outside an
   async function: V8's messages and positions; `2n ** -1n` reads Node
-  22's `undefined must be positive`. Left: `(await) => 1` in an async
-  function (V8: `Unexpected token ')'`), a bound `call`'s receiver
-  (`f.bind(5)()`), `[1].map(Function.prototype.call)` (V8: `undefined is
-  not a function`, kataan converts the receiver first).
+  22's `undefined must be positive`.
+- *Messages, the rest (2026-12-08)*: `Function.prototype.call` / `apply` /
+  `bind` check a non-callable receiver before boxing it: the call that
+  reached them (`fcall is not a function`, `f.bind(...) is not a
+  function`), else, from a built-in, the value (`[1].map(fcall)`:
+  `undefined is not a function`; `apply`'s own `Function.prototype.apply
+  was called on 7, which is a number and not a function`). Syntax errors:
+  of 239 surveyed against Node 22 (`testdata/stack/syntax/`, recorded by
+  its `record.cjs`), 165 were worded or placed otherwise; 218 now match
+  in message, line, caret column and width — `(await) => 1` in an async
+  function (`Unexpected token ')'`) and in an async arrow's own
+  parameters (`'await' is not a valid identifier name …`), `missing )
+  after argument list`, strict-mode words, class constructors,
+  accessors, single-statement declarations, numeric separators, escapes,
+  regexp literals and more (`Error::js_message`; the parser's reasons are
+  kept). Left (21): escapes' and regexp bodies' carets, a rest element
+  in an assignment pattern (`[a, ...b,] = 1`), `export` in a script
+  (kataan infers a module), `static` / `await` read as reserved words
+  where only the parser knows the context, `({ a, b }) => …` after `=`
+  (`Malformed arrow function parameter list`); also `fcall()` in a
+  strict tail position names no call (`undefined is not a function`).
+  Not a message: `({...a,} = 1)` parses (V8: `Rest element must be last
+  element`).
 
 Still open: a permission model, JSX.
 
