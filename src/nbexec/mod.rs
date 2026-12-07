@@ -3230,6 +3230,8 @@ mod decorate;
 mod expr;
 mod gc;
 #[cfg(test)]
+mod gc_reentry_tests;
+#[cfg(test)]
 mod gc_tests;
 mod generator;
 mod host_bytes;

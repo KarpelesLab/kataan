@@ -271,6 +271,12 @@ impl<'s> HostScope<'s> {
         self.interp.realm.object_count()
     }
 
+    /// How many collections have run (a test probe).
+    #[cfg(test)]
+    pub(crate) fn interp_cycles(&self) -> u32 {
+        self.interp.realm.gc_cycle_count()
+    }
+
     /// Runs `f` in a nested scope, whose locals are released when it returns
     /// (a loop body opens one per iteration so its temporaries do not pile
     /// up). `f`'s result cannot carry the nested scope's locals out; see

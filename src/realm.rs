@@ -10452,6 +10452,16 @@ impl Realm {
         self.gc_cycles
     }
 
+    /// Turns on GC-verification mode, as `KATAAN_GC_VERIFY` does (a test
+    /// knob): swept objects are kept and every later use of one counted
+    /// (`panic`: fatal).
+    #[cfg(test)]
+    pub(crate) fn enable_gc_verify(&mut self, panic: bool) {
+        if !self.heap.gc_verify() {
+            self.heap.enable_gc_verify(panic);
+        }
+    }
+
     /// Pins the allocation-pressure trigger at `n` objects, as
     /// `KATAAN_GC_THRESHOLD=<n>` does (a test knob).
     #[cfg(test)]
