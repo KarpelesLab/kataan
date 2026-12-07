@@ -310,9 +310,12 @@ impl<'s> HostScope<'s> {
     ) -> Result<Local<'s>, Local<'s>> {
         let vals = self.values(args);
         let hr = &mut self.interp.realm.host_roots;
-        // (No active scope: what `f` re-enters cannot be armed.)
+        // (No active scope: what `f` re-enters cannot be armed, nor a script
+        // it runs collect.)
         let prev = core::mem::take(&mut hr.scope);
+        let prev_run = core::mem::take(&mut self.interp.run_gc);
         let r = f(&mut self.cx(), &vals);
+        self.interp.run_gc = prev_run;
         self.interp.realm.host_roots.scope = prev;
         self.result(r)
     }
@@ -565,6 +568,23 @@ impl<'s> HostScope<'s> {
         let (f, t) = (self.value(callee), self.value(this));
         let a = self.values(args);
         let r = self.interp.scope_call(f, t, &a);
+        self.exec_result(r)
+    }
+
+    /// Runs `program` as a script ([`Interp::run`]: its global declarations
+    /// join the global environment, its completion value is returned) from
+    /// inside this scoped call. When the call qualifies (see
+    /// [`call`](Self::call)), the script's own loops may collect garbage, as
+    /// `call`'s callee may: everything below is rooted (the locals of this
+    /// and every enclosing scope included). A script run from inside a call
+    /// leaves pending promise jobs and timers queued for the event loop that
+    /// runs them. As with [`Interp::run`], the program must outlive the
+    /// functions it defines.
+    ///
+    /// # Errors
+    /// What the script throws (an early error included).
+    pub fn run_script(&mut self, program: &crate::ast::Program) -> Result<Local<'s>, Local<'s>> {
+        let r = self.interp.run_rooted(program, &[]);
         self.exec_result(r)
     }
 

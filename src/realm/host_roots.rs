@@ -40,6 +40,15 @@
 //!   The nested context then collects as an outermost one would, adding the
 //!   linked contexts' frames to its roots.
 //!
+//! * A script a host function runs from inside its call (`Interp::run`
+//!   there is a *nested* run, which never collects) collects when the
+//!   function asks for it with `Interp::run_rooted` (a scoped function:
+//!   `HostScope::run_script`) and its call got an activation — it was the
+//!   first host call since a linked relay, or one an active scope relayed
+//!   to — that is still [`current`](HostRoots::current): the call vouches
+//!   for its own frame (it roots what it holds), and below it everything is
+//!   rooted as for an armed entry. The run's entry takes
+//!   [`run_collect`](HostRoots::run_collect), set right before it.
 //! * The collecting event loop's own job runs under a scope of the loop's
 //!   ([`LOOP`]): its handler, when a VM function, is an armed re-entry, and
 //!   a host handler (a built-in's continuation) may open an active scope as
@@ -137,6 +146,12 @@ pub(crate) struct HostRoots {
     /// Publishing by address, where a call copies its registers into its
     /// context's `frame_shadow`, and with no allocation.
     pub(crate) lent: usize,
+    /// Set by `Interp::run_rooted` right before the script run it starts
+    /// from inside a host call in an active position, and taken by that
+    /// run's entry (`nbvm::run_program_hosted`) first thing: the nested run
+    /// may then collect, as an armed nested entry does (see
+    /// [`current`](Self::current)).
+    pub(crate) run_collect: bool,
 }
 
 /// One frame's register file lent to a callee (see [`HostRoots::lent`]).
@@ -279,6 +294,20 @@ impl HostRoots {
     #[inline]
     pub(crate) fn audited(&self, call: u32) -> bool {
         self.audit != 0 && self.audit == call && self.live()
+    }
+
+    /// Whether `at`, an [`activation`](Self::activation) a host call got,
+    /// still names the running segment: no crossing made since is still on
+    /// the stack, and (but at the event loop's level) its crossing is the
+    /// innermost and linked. Then everything below the host call is rooted
+    /// — the linked contexts' frames, the root stack, the handle stack, the
+    /// lent register files — as for an armed entry ([`take_arm`](Self::take_arm)).
+    #[inline]
+    pub(crate) fn current(&self, at: u32) -> bool {
+        if at & LOOP != 0 {
+            return at & !LOOP == self.crossings;
+        }
+        at != 0 && at == self.crossings && self.links.last().is_some_and(|l| l.crossing == at)
     }
 
     /// Takes the arm for a nested VM entry made now: whether the entry may

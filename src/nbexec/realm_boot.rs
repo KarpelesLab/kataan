@@ -188,6 +188,7 @@ impl Interp {
             async_batch_gc: _,
             job_gc: _,
             call_serial: _,
+            run_gc: _,
             loop_keep: _,
             promise_ctor_ic: _,
             promise_then_ic: _,

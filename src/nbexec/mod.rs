@@ -396,6 +396,14 @@ pub struct Interp {
     /// `crate::realm::host_roots`): whether a built-in's call was the first
     /// one a VM crossing (or a stepping root scope) made.
     call_serial: u32,
+    /// The running host function call's number and the root-scope
+    /// activation it got (`HostRoots::activation` of the call
+    /// `call_with_this` made: nonzero when it is the first host call since
+    /// a linked crossing, or one relayed to): what
+    /// [`run_rooted`](Self::run_rooted) checks before letting a script it
+    /// runs collect. `(0, 0)` outside host calls, and inside a scoped call's
+    /// `HostScope::with_ctx` (whose closure holds bare values).
+    run_gc: (u32, u32),
     /// The values the collecting event loop keeps alive (the script's
     /// completion value) while it runs, rooted by [`gc_roots`](Self::gc_roots)
     /// for a collection inside one of its jobs.
@@ -3411,6 +3419,7 @@ impl Interp {
             async_batch_gc: false,
             job_gc: false,
             call_serial: 0,
+            run_gc: (0, 0),
             loop_keep: Vec::new(),
             promise_ctor_ic: crate::ic::PropertyCache::default(),
             promise_then_ic: crate::ic::PropertyCache::default(),
@@ -6305,18 +6314,24 @@ impl Interp {
         // as "the first host call since the crossing", so nothing between it
         // and the code it re-enters is ever armed to collect — the values a
         // bare closure's Rust frame holds (`this`, `args`, its locals) need no
-        // rooting (see "Host functions" in `gc`). A scoped closure holds
+        // rooting (see "Host functions" in `gc`) — but for a script it runs
+        // through `run_rooted`, which vouches for them. A scoped closure holds
         // nothing but rooted locals: when its own call (numbered before the
         // bump) is the first since a linked crossing, it runs in an active
         // scope over it, and the VM functions it calls may collect.
+        // (A raw closure's activation opens no scope: it only says whether a
+        // script the closure runs through `run_rooted` may collect.)
+        let activation = self.realm.host_roots.activation(self.call_serial);
         let active = match hf.call {
-            HostCall::Scoped(_) => self.realm.host_roots.activation(self.call_serial),
+            HostCall::Scoped(_) => activation,
             HostCall::Raw(_) => 0,
         };
         let outer_serial = self.call_serial;
+        let outer_run_gc = self.run_gc;
         let hr = &mut self.realm.host_roots;
         hr.serial = hr.serial.wrapping_add(1);
         self.call_serial = hr.serial;
+        self.run_gc = (hr.serial, activation);
         let outer_calls = hr.host_calls;
         hr.host_calls = outer_calls.saturating_add(1);
         let saved = self.scoped_saved();
@@ -6342,6 +6357,7 @@ impl Interp {
         // The `&mut self` borrow is free; restore the closure to its slot.
         self.realm.host_roots.host_calls = outer_calls;
         self.call_serial = outer_serial;
+        self.run_gc = outer_run_gc;
         self.host_fns[id as usize] = Some(hf);
         match caught {
             Ok(Ok(v)) => Ok(v),
@@ -6474,6 +6490,60 @@ impl Interp {
     /// ([`ExecError::Throw`]), a host interrupt, or
     /// [`ExecError::Unsupported`] for a program the bytecode compiler refuses.
     pub fn run(&mut self, program: &Program) -> Result<NanBox, ExecError> {
+        self.run_script(program, false)
+    }
+
+    /// [`run`](Self::run) of a script a host function runs from inside its
+    /// call (a lazily installed global's prelude, a bundled module), letting
+    /// it collect garbage — which a script run from inside a call otherwise
+    /// never does (see `nbvm::run_program_hosted`) — when that is sound:
+    /// the call is in an active root-scope position
+    /// (`crate::realm::host_roots`): made by a VM call site of a fully
+    /// published context (or relayed to by an active scope, or the
+    /// collecting event loop's job), so every VM frame, register file,
+    /// pending job and suspended async or generator frame below it is
+    /// rooted, as for an armed nested entry. Elsewhere it is the plain
+    /// [`run`](Self::run).
+    ///
+    /// The caller's contract: across the call, its own Rust frame holds no
+    /// heap value but those in `keep` (its `this` and arguments included,
+    /// if it uses them afterwards), persistent handles and a scoped
+    /// function's locals. The values `keep` lists are rooted for the run.
+    ///
+    /// # Errors
+    /// As [`run`](Self::run).
+    pub(crate) fn run_rooted(
+        &mut self,
+        program: &Program,
+        keep: &[NanBox],
+    ) -> Result<NanBox, ExecError> {
+        let (serial, at) = self.run_gc;
+        let hr = &self.realm.host_roots;
+        if at == 0 || serial != self.call_serial || hr.host_calls == 0 || !hr.current(at) {
+            return self.run(program);
+        }
+        let (this, nt) = (self.this_val, self.new_target);
+        let hr = &mut self.realm.host_roots;
+        let mark = hr.vals.len();
+        let prev_scope = hr.scope;
+        hr.vals.push(this);
+        hr.vals.push(nt);
+        hr.vals.extend_from_slice(keep);
+        // (Its segment holds an active scope while the script compiles and
+        // starts: what the run's entry finds below it is rooted.)
+        hr.scope = at;
+        let r = self.run_script(program, true);
+        let hr = &mut self.realm.host_roots;
+        hr.vals.truncate(mark);
+        hr.scope = prev_scope;
+        hr.armed = 0;
+        hr.run_collect = false;
+        r
+    }
+
+    /// [`run`](Self::run), its run collecting when `collect` (see
+    /// [`run_rooted`](Self::run_rooted)).
+    fn run_script(&mut self, program: &Program, collect: bool) -> Result<NanBox, ExecError> {
         // A unit with a top-level `import`/`export` is a Module; this entry runs
         // Scripts (modules go through the module loader).
         if program.source_type == crate::ast::SourceType::Module {
@@ -6499,6 +6569,8 @@ impl Interp {
         self.install_vm_table(table.clone());
         self.mark_node_main(node_main, main as usize);
         self.prepare_script_for_vm(program)?;
+        // (Taken by the entry first thing: no other run sees it.)
+        self.realm.host_roots.run_collect = collect;
         crate::nbvm::run_program_hosted(self, &table, main as usize, &[]).map_err(vm_to_exec)
     }
 

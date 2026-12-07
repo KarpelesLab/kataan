@@ -6702,18 +6702,31 @@ pub fn run_program_hosted(
     // a script the host runs from inside a call (a lazily installed global's
     // prelude, a bundled `node:` module `require` loads) — is not the
     // outermost run.
-    let nested = {
+    let (nested, rooted) = {
         let realm = host.realm_slot();
-        realm.vm_total_depth != 0 || realm.host_roots.host_calls != 0
+        // (Set for this run alone by `Interp::run_rooted`: taken first.)
+        let rooted = core::mem::take(&mut realm.host_roots.run_collect);
+        (
+            realm.vm_total_depth != 0 || realm.host_roots.host_calls != 0,
+            rooted,
+        )
     };
     let mut ctx = hosted_ctx(host.take_realm(), host);
     let result = {
         // The outermost hosted run may collect (through the host, which roots
-        // its own state); a nested one may not: the activations below it, and
-        // the host's Rust frames between, hold values its safepoints cannot
-        // see (a collection there freed a resumed async function's frame
-        // cell, and the frame faulted at its next `await`).
+        // its own state); a nested one may not, unless its host call vouched
+        // for everything below it (`Interp::run_rooted`): the activations
+        // below it, and the host's Rust frames between, hold values its
+        // safepoints cannot see (a collection there freed a resumed async
+        // function's frame cell, and the frame faulted at its next `await`).
+        // A vouched-for one collects as an armed nested entry does: the
+        // linked contexts' frames and microtasks (`link_roots`), the root and
+        // handle stacks, the lent register files, and the host's pending
+        // jobs and timers are its roots.
         ctx.gc_enabled = !nested;
+        if nested && rooted {
+            enable_host_gc(&mut ctx);
+        }
         // A script body runs with `this` = the global object.
         let this = ctx
             .host

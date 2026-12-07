@@ -50,8 +50,14 @@
 //!   call live: a script the host runs from inside one — a lazily installed
 //!   global's prelude, a bundled module — neither collects nor drains the
 //!   jobs, see `nbvm::run_program_hosted`), the collecting
-//!   event loop between jobs, and a nested VM entry a root scope armed
-//!   (`crate::realm::host_roots`). A host closure runs under a call number
+//!   event loop between jobs, a nested VM entry a root scope armed
+//!   (`crate::realm::host_roots`), and a script run from inside a host call
+//!   that vouched for its frame (`Interp::run_rooted`, which a scoped
+//!   function's `HostScope::run_script` uses: the closure holds nothing but
+//!   locals, persistent handles and the values it passes to be rooted)
+//!   while the call is in an active position — made from a VM call site of
+//!   a fully published context, or relayed to — so everything below it is
+//!   rooted as for an armed entry. A host closure runs under a call number
 //!   of its own (`Interp::call_host_fn`), so it never counts as a built-in
 //!   "first called since the crossing", and no root scope can become active
 //!   — nothing can be armed — anywhere between it and the code it re-enters;

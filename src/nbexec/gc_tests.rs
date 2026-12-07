@@ -1176,12 +1176,53 @@ fn nested_run_interp() -> Interp {
             .run(program)
             .map_err(|_| NanBox::undefined())
     });
+    // `nestedRooted(src)`: the same run through `run_rooted`, the closure
+    // holding nothing across it (it reads its argument first).
+    let rooted = interp.register_fn("nestedRooted", 1, |cx, _this, args| {
+        let src = args.first().copied().unwrap_or(NanBox::undefined());
+        let src = cx.to_string(src)?;
+        let program = Parser::parse_program(&src).expect("parse");
+        let program: &'static crate::ast::Program =
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(program));
+        let interp = cx.interp_mut();
+        interp
+            .run_rooted(program, &[])
+            .map_err(|e| interp.exec_error_value(e))
+    });
+    // `nestedScoped(src)`: a scoped host function running `src`, holding an
+    // object graph of its own (locals) across the run; returns the run's
+    // completion value and the graph's tag, read back afterwards.
+    interp.register_global_scoped_fn("nestedScoped", 1, |s, _this, args| {
+        let src = args.first().copied().unwrap_or(s.undefined());
+        let held = s.new_object();
+        let tag = s.string("held");
+        let inner = s.new_array(&[tag]);
+        s.set(held, "inner", inner);
+        let src = s.to_string(src)?;
+        let program = Parser::parse_program(&src).expect("parse");
+        let program: &'static crate::ast::Program =
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(program));
+        let v = s.run_script(program)?;
+        let v = s.to_string(v)?;
+        let inner = s.get(held, "inner")?;
+        let tag = s.array_get(inner, 0);
+        let tag = s.to_string(tag)?;
+        Ok(s.string(&format!("{v}/{tag}")))
+    });
     interp.with_ctx(|cx| {
         let g = cx.global();
         cx.set_property(g, "nested", f).expect("define nested");
+        cx.set_property(g, "nestedRooted", rooted)
+            .expect("define nestedRooted");
     });
     interp
 }
+
+/// The ways [`nested_run_interp`] runs a script from inside a call: the
+/// plain run (never collects) and the two that may (`Interp::run_rooted`,
+/// `HostScope::run_script`).
+#[cfg(feature = "host")]
+const NESTED_RUNS: [&str; 3] = ["nested", "nestedRooted", "nestedScoped"];
 
 /// A script run from inside a call is not the outermost run: it may not
 /// collect, as the activations below it are invisible to its safepoints.
@@ -1191,6 +1232,9 @@ fn nested_run_interp() -> Interp {
 /// were held by nothing a collection saw. A collection in the nested run
 /// freed the frame cell, and the function faulted at its next `await`
 /// ("bytecode VM fault").
+///
+/// A rooted run (`Interp::run_rooted`, `HostScope::run_script`) from the same
+/// places must not collect either: the crossing below it is not linked.
 #[cfg(feature = "host")]
 #[test]
 fn a_nested_script_run_does_not_collect_the_frames_below_it() {
@@ -1206,12 +1250,14 @@ fn a_nested_script_run_does_not_collect_the_frames_below_it() {
     .iter()
     .enumerate()
     {
-        let mut interp = nested_run_interp();
-        run_on(
-            &mut interp,
-            &format!(
-                "var CHURN = {CHURN:?};
-                 class C {{ constructor() {{ nested(CHURN); }} }}
+        for run in NESTED_RUNS {
+            let reach = reach.replace("nested(", &format!("{run}("));
+            let mut interp = nested_run_interp();
+            run_on(
+                &mut interp,
+                &format!(
+                    "var CHURN = {CHURN:?};
+                 class C {{ constructor() {{ {run}(CHURN); }} }}
                  var o = {{ get g() {{ return new C(); }} }};
                  var out = 'pending', go;
                  async function f() {{
@@ -1223,21 +1269,164 @@ fn a_nested_script_run_does_not_collect_the_frames_below_it() {
                  }}
                  f().then(function (v) {{ out = v; }}, function (e) {{ out = 'threw ' + e; }});
                  0"
+                ),
+            );
+            // Settle the awaited promise from the host, then run the jobs as a
+            // loop that does not collect itself.
+            interp.with_ctx(|cx| {
+                let g = cx.global();
+                let go = cx.get(g, "go").expect("go");
+                cx.call(go, NanBox::undefined(), &[]).expect("settle");
+            });
+            interp.run_event_loop().expect("jobs");
+            // (Allocation that would reuse a wrongly freed slot.)
+            run_on(&mut interp, &format!("{CHURN} 0"));
+            assert_eq!(run_on(&mut interp, "out"), "42", "case {i}: {reach}");
+            assert_eq!(interp.realm().gc_verify_hits(), 0, "case {i}: {reach}");
+        }
+    }
+}
+
+/// The CHURN script with a completion value, for a nested run.
+#[cfg(feature = "host")]
+fn churn_script() -> String {
+    format!("{CHURN} 'ran'")
+}
+
+/// A rooted nested run (a script a host function runs from inside its call
+/// through `Interp::run_rooted` or `HostScope::run_script`, as a bundled
+/// module `require` loads) collects its own garbage: a module body
+/// allocating heavily, run from a function, stays bounded. Everything below
+/// it survives: the caller's registers, a suspended generator, a pending
+/// promise's reaction, the scoped function's own locals. A plain nested
+/// run still never collects (the contrast that shows the bound is the
+/// collector's work).
+#[cfg(feature = "host")]
+#[test]
+fn a_rooted_nested_run_collects_its_garbage() {
+    for run in NESTED_RUNS {
+        let mut interp = nested_run_interp();
+        run_on(
+            &mut interp,
+            &format!(
+                "var CHURN = {:?};
+                 var log = [];
+                 function* gen(o) {{ yield o.v; yield o.v + 1; }}
+                 function load(tag) {{
+                   var keep = {{ v: 42, deep: [{{ s: tag }}] }};
+                   var it = gen({{ v: 7 }});
+                   it.next();
+                   var p = Promise.resolve({{ w: 'job' }});
+                   p.then(function (x) {{ log.push(x.w + keep.v); }});
+                   var r = {run}(CHURN);
+                   return [r, keep.v, keep.deep[0].s, it.next().value].join();
+                 }}
+                 var out = load('a') + ';' + load('b');
+                 0",
+                churn_script()
             ),
         );
-        // Settle the awaited promise from the host, then run the jobs as a
-        // loop that does not collect itself.
-        interp.with_ctx(|cx| {
-            let g = cx.global();
-            let go = cx.get(g, "go").expect("go");
-            cx.call(go, NanBox::undefined(), &[]).expect("settle");
-        });
-        interp.run_event_loop().expect("jobs");
-        // (Allocation that would reuse a wrongly freed slot.)
-        run_on(&mut interp, &format!("{CHURN} 0"));
-        assert_eq!(run_on(&mut interp, "out"), "42", "case {i}: {reach}");
-        assert_eq!(interp.realm().gc_verify_hits(), 0, "case {i}: {reach}");
+        let peak = interp.realm().heap_high_water();
+        let ran = if run == "nestedScoped" {
+            "ran/held"
+        } else {
+            "ran"
+        };
+        assert_eq!(
+            run_on(&mut interp, "out + ';' + log.join()"),
+            format!("{ran},42,a,8;{ran},42,b,8;job42,job42"),
+            "{run}"
+        );
+        assert_eq!(interp.realm().gc_verify_hits(), 0, "{run}");
+        if verifying() {
+            continue;
+        }
+        if run == "nested" {
+            assert!(peak > 400_000, "{run}: {peak} objects at once");
+        } else {
+            assert!(
+                peak < 200_000,
+                "{run}: no collection ran inside the nested run: {peak} objects at once"
+            );
+        }
     }
+}
+
+/// A rooted nested run below an async function's resumed frame — resumed
+/// by the outermost run's own event loop, which collects — collects, and
+/// the awaiting frame (its frame cell, its registers) survives into its
+/// next `await`: the reproducer of the fix that made nested runs never
+/// collect, with collection back on.
+#[cfg(feature = "host")]
+#[test]
+fn a_rooted_nested_run_keeps_an_awaiting_async_frame() {
+    for (i, reach) in [
+        "nested(CHURN)",
+        "new C()",
+        "o.g",
+        "new Promise(function (r) { o.g; r(); })",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for run in NESTED_RUNS {
+            let reach = reach.replace("nested(", &format!("{run}("));
+            let mut interp = nested_run_interp();
+            run_on(
+                &mut interp,
+                &format!(
+                    "var CHURN = {:?};
+                     class C {{ constructor() {{ {run}(CHURN); }} }}
+                     var o = {{ get g() {{ return new C(); }} }};
+                     var out = 'pending';
+                     async function f() {{
+                       await null;
+                       var keep = {{ v: 42 }};
+                       {reach};
+                       await null;
+                       return keep.v;
+                     }}
+                     f().then(function (v) {{ out = v; }}, function (e) {{ out = 'threw ' + e; }});
+                     0",
+                    churn_script()
+                ),
+            );
+            // (A rooted run collected under the awaiting frame — through
+            // the constructor, getter and executor between too.)
+            let peak = interp.realm().heap_high_water();
+            assert!(
+                verifying() || (run == "nested") == (peak > 400_000),
+                "case {i}: {reach}: {peak} objects at once"
+            );
+            run_on(&mut interp, &format!("{CHURN} 0"));
+            assert_eq!(run_on(&mut interp, "out"), "42", "case {i}: {reach}");
+            assert_eq!(interp.realm().gc_verify_hits(), 0, "case {i}: {reach}");
+        }
+    }
+}
+
+/// A rooted nested run started from a host function the embedder called at
+/// the top (no VM frame below, the closure's own frame the caller) does not
+/// collect: nothing vouches for the closure's Rust frame.
+#[cfg(feature = "host")]
+#[test]
+fn a_rooted_run_from_a_top_level_host_call_does_not_collect() {
+    use crate::nanbox::NanBox;
+    let mut interp = nested_run_interp();
+    run_on(&mut interp, "0");
+    let before = interp.realm().heap_high_water();
+    interp.with_ctx(|cx| {
+        let g = cx.global();
+        let f = cx.get(g, "nestedRooted").expect("nestedRooted");
+        let src = cx.string(&churn_script());
+        let r = cx.call(f, NanBox::undefined(), &[src]).expect("runs");
+        assert_eq!(cx.to_string(r).expect("string"), "ran");
+    });
+    let peak = interp.realm().heap_high_water();
+    assert!(
+        verifying() || peak >= before + 400_000,
+        "a run nothing vouched for collected: {before} -> {peak}"
+    );
 }
 
 /// Nor does a nested run drain the job queue: a promise job queued before
