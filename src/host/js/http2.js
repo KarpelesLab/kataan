@@ -1129,6 +1129,9 @@ function Http2Stream(session, options) {
   this._explicitRead = false;
   this.on("pause", streamOnPause);
   this.on("resume", streamOnResume);
+  // Corked until it has an id, as Node's: writes made before then go out
+  // together (one `_writev`, so one DATA frame) once it is ready.
+  this.cork();
 }
 inherit(Http2Stream, Duplex);
 function streamOnPause() { this._reading = false; }
@@ -1161,6 +1164,7 @@ Http2Stream.prototype._init = function (id) {
   session._pendingStreams.delete(this);
   session._streams.set(id, this);
   this._id = id;
+  this.uncork();
   this.emit("ready");
 };
 Http2Stream.prototype._updateTimer = function () {
@@ -1265,6 +1269,16 @@ Http2Stream.prototype._write = function (chunk, encoding, cb) {
   if (r === false) this._drainCbs.push(function () { cb(); });
   session._pump();
   if (r !== false) cb();
+};
+// Writes buffered behind one in flight (or while corked) are handed over
+// together and framed as one run of DATA, as Node's `_writev` does.
+Http2Stream.prototype._writev = function (chunks, cb) {
+  var parts = new Array(chunks.length);
+  for (var i = 0; i < chunks.length; i++) {
+    var c = chunks[i].chunk;
+    parts[i] = typeof c === "string" ? Buf.from(c, chunks[i].encoding) : c;
+  }
+  this._write(Buf.concat(parts), "buffer", cb);
 };
 // As Node: when the writable side is ending with nothing more buffered, the
 // stream ends right after this write, so its last DATA frame carries

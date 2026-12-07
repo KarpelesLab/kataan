@@ -2,7 +2,9 @@
 // where END_STREAM goes (folded into the last DATA frame when the stream
 // ends in the turn it last wrote, as nghttp2 under Node does; an empty DATA
 // frame of its own when it ends later), on server responses and client
-// requests; and the padding strategies with `selectPadding` (accepted and
+// requests; writes queued behind one in flight, or corked, framed together
+// (Node's `_writev`), and a client stream corked until it has an id; and
+// the padding strategies with `selectPadding` (accepted and
 // never called by Node 22, whose PADDING_STRATEGY_CALLBACK is ALIGNED).
 // Prints only what does not depend on ports or timing.
 "use strict";
@@ -68,15 +70,31 @@ const responses = {
     s.end();
   },
   "past the windows": (s) => { s.respond({ ":status": 200 }); s.end(big); },
+  // Writes queued behind the first go out through _writev together.
+  "three writes, end()": (s) => { s.respond({ ":status": 200 }); s.write("a"); s.write("bb"); s.write("ccc"); s.end(); },
+  "three writes, end(body)": (s) => { s.respond({ ":status": 200 }); s.write("a"); s.write("bb"); s.write("ccc"); s.end("dddd"); },
+  "three writes, end() later": (s) => {
+    s.respond({ ":status": 200 }); s.write("a"); s.write("bb"); s.write("ccc"); setTimeout(() => s.end(), 20);
+  },
+  "cork, three writes, uncork, end()": (s) => {
+    s.respond({ ":status": 200 }); s.cork(); s.write("a"); s.write("bb"); s.write("ccc"); s.uncork(); s.end();
+  },
+  "cork, writes, end(body)": (s) => { s.respond({ ":status": 200 }); s.cork(); s.write("a"); s.write("bb"); s.end("ccc"); },
+  "queued writes past a frame": (s) => {
+    s.respond({ ":status": 200 }); s.write("a"); s.write("x".repeat(10000)); s.write("y".repeat(10000)); s.end();
+  },
+  "compat res.write x3, end()": (s) => null,
   "compat res.end(body)": null,
 };
 
 async function serverSide() {
   console.log("--- server responses");
   for (const name of Object.keys(responses)) {
-    const server = responses[name]
-      ? http2.createServer().on("stream", (s) => responses[name](s))
-      : http2.createServer((req, res) => res.end("compat"));
+    const server = name === "compat res.write x3, end()"
+      ? http2.createServer((req, res) => { res.write("a"); res.write("bb"); res.write("ccc"); res.end(); })
+      : responses[name]
+        ? http2.createServer().on("stream", (s) => responses[name](s))
+        : http2.createServer((req, res) => res.end("compat"));
     const port = await listen(server);
     const sock = net.connect(port, "127.0.0.1");
     const seen = [];
@@ -106,6 +124,12 @@ const requests = {
   "write, end()": (c) => { const r = c.request({ ":method": "POST" }); r.write("ab"); r.end(); return r; },
   "write, end() later": (c) => { const r = c.request({ ":method": "POST" }); r.write("ab"); setTimeout(() => r.end(), 20); return r; },
   "end()": (c) => c.request({ ":method": "POST" }).end(),
+  "three writes, end()": (c) => {
+    const r = c.request({ ":method": "POST" }); r.write("a"); r.write("bb"); r.write("ccc"); r.end(); return r;
+  },
+  "cork, writes, end(body)": (c) => {
+    const r = c.request({ ":method": "POST" }); r.cork(); r.write("a"); r.write("bb"); r.end("ccc"); return r;
+  },
 };
 
 // A raw server answering each request once it has ended.

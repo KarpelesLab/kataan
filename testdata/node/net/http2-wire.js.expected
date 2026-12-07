@@ -12,6 +12,13 @@ respond, end(body) later: H D1+ES
 trailers: H D4 H+ES
 trailers, no body: H H+ES
 past the windows: H D16384 D16384 D16384 D16383 D4465+ES
+three writes, end(): H D1 D5+ES
+three writes, end(body): H D1 D9+ES
+three writes, end() later: H D1 D5 D0+ES
+cork, three writes, uncork, end(): H D6+ES
+cork, writes, end(body): H D6+ES
+queued writes past a frame: H D1 D16384 D3616+ES
+compat res.write x3, end(): H D1 D5 D0+ES
 compat res.end(body): H D6 D0+ES
 --- client requests
 GET: H+ES
@@ -20,6 +27,8 @@ end(body): H D4+ES
 write, end(): H D2+ES
 write, end() later: H D2 D0+ES
 end(): H D0+ES
+three writes, end(): H D6+ES
+cork, writes, end(body): H D6+ES
 --- padding
 CALLBACK is ALIGNED: true
 paddingStrategy CALLBACK: HEADERS padded true aligned true; DATA flags 9 length 7 pad 1
