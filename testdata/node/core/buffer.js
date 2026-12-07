@@ -155,3 +155,68 @@ section('module', [
   () => Buffer.from('aGVsbG8gd29ybGQ', 'base64url').toString(),
   () => Buffer.from([1, 2, 3]).toString('UCS-2'),
 ]);
+// The allocation pool: offsets are printed relative to a pool made fresh
+// inside the same case (console.log between cases may slice the pool too).
+function fresh(size) {
+  Buffer.poolSize = size;
+  let b;
+  do { b = Buffer.allocUnsafe(1); } while (b.byteOffset !== 0);
+  return b;
+}
+function pool(f) {
+  try { return f(); } finally { Buffer.poolSize = 8192; }
+}
+const where = (z, b) => [b.byteOffset, b.length, b.buffer === z.buffer, b.buffer.byteLength].join('/');
+section('pool', [
+  () => pool(() => { const z = fresh(64); return [Buffer.allocUnsafe(5), Buffer.allocUnsafe(9), Buffer.allocUnsafe(1)].map((b) => where(z, b)).join(' '); }),
+  () => pool(() => { const z = fresh(64); return [Buffer.allocUnsafe(31), Buffer.allocUnsafe(31), Buffer.allocUnsafe(31)].map((b) => where(z, b)).join(' '); }),
+  () => pool(() => { const z = fresh(64); return [Buffer.allocUnsafe(32), Buffer.allocUnsafe(0), Buffer.allocUnsafeSlow(5), Buffer.alloc(5), Buffer.of(1, 2)].map((b) => where(z, b)).join(' '); }),
+  () => pool(() => { const z = fresh(100); return [Buffer.allocUnsafe(49), Buffer.allocUnsafe(50)].map((b) => where(z, b)).join(' '); }),
+  () => pool(() => { const z = fresh(64); return [Buffer.from('abc'), Buffer.from(''), Buffer.from('é'), Buffer.from('6869', 'hex'), Buffer.from('aGk=', 'base64'), Buffer.from('ab', 'utf16le')].map((b) => where(z, b)).join(' '); }),
+  () => pool(() => { const z = fresh(64); Buffer.allocUnsafe(24); Buffer.allocUnsafe(24); return [Buffer.from('aa'), Buffer.from('abc')].map((b) => where(z, b)).join(' '); }),
+  () => pool(() => { const z = fresh(64); Buffer.allocUnsafe(24); Buffer.allocUnsafe(24); return [Buffer.from('abc', 'latin1')].map((b) => where(z, b)).join(' '); }),
+  () => pool(() => { const z = fresh(64); return [Buffer.from('x'.repeat(31)), Buffer.from('x'.repeat(32)), Buffer.from('é'.repeat(10))].map((b) => where(z, b)).join(' '); }),
+  () => pool(() => { const z = fresh(64); return [Buffer.from([1, 2, 3]), Buffer.from(new Uint16Array([1, 258])), Buffer.from({ length: 2, 0: 1, 1: 2 }), Buffer.from([]), Buffer.from(new Uint8Array(40))].map((b) => where(z, b)).join(' '); }),
+  () => pool(() => { const z = fresh(64); const ab = new ArrayBuffer(8); return [Buffer.from(ab, 2, 3), Buffer.from(Buffer.from('ab')), Buffer.copyBytesFrom(new Uint8Array([1, 2, 3]))].map((b) => where(z, b)).join(' ') + ' ' + (Buffer.from(ab, 2).buffer === ab); }),
+  () => pool(() => { const z = fresh(64); const a = Buffer.from('ab'); return [Buffer.concat([a, a]), Buffer.concat([]), Buffer.concat([a], 0), Buffer.concat([a], 40)].map((b) => where(z, b)).join(' '); }),
+  () => pool(() => { const z = fresh(64); const a = Buffer.allocUnsafe(10); return [a.subarray(2), a.slice(3, 5)].map((b) => where(z, b)).join(' '); }),
+  () => pool(() => { const z = fresh(64); return [new Buffer('ab'), Buffer('cd'), new Buffer(3)].map((b) => where(z, b)).join(' '); }),
+  () => pool(() => { fresh(64); const a = Buffer.allocUnsafe(8); a.fill(1); const b = Buffer.allocUnsafe(8); b.fill(2); return a.toString('hex') + ' ' + b.toString('hex'); }),
+  () => Buffer.allocUnsafe(5).length + ' ' + Buffer.allocUnsafe(5000).buffer.byteLength,
+  () => Buffer.allocUnsafe(-1), () => Buffer.allocUnsafe('5'),
+]);
+section('from objects', [
+  () => Buffer.from(new String('abc')), () => Buffer.from(new String('6162'), 'hex'), () => Buffer.from(Object('aGk='), 'base64'),
+  () => Buffer.from({ [Symbol.toPrimitive](hint) { return 'xyz-' + hint; } }),
+  () => Buffer.from({ [Symbol.toPrimitive]() { return '6869'; } }, 'hex'),
+  () => Buffer.from({ [Symbol.toPrimitive]() { return 5; } }),
+  () => Buffer.from({ [Symbol.toPrimitive]: 'nope' }),
+  () => Buffer.from({ [Symbol.toPrimitive]() { throw new Error('boom'); } }),
+  () => Buffer.from({ valueOf() { return 'q'; } }), () => Buffer.from({ valueOf() { return [1, 2]; } }),
+  () => Buffer.from({ valueOf() { return new Uint16Array([300]); } }),
+  () => Buffer.from({ valueOf() { return this; }, length: 1, 0: 7 }),
+  () => Buffer.from({ valueOf: 1 }), () => Buffer.from({ valueOf: 0, length: 1, 0: 9 }),
+  () => Buffer.from({ valueOf() { return 'v'; }, [Symbol.toPrimitive]() { return 'p'; } }),
+  () => Buffer.from({ valueOf() { return 5; }, [Symbol.toPrimitive]() { return 'p'; } }),
+  () => Buffer.from({ valueOf() { throw new Error('vo'); } }),
+  () => { const a = [1, 2]; a.valueOf = () => 'hi'; return Buffer.from(a); },
+  () => { const t = new Uint8Array([1, 2]); t.valueOf = () => 'ta'; return Buffer.from(t); },
+  () => Buffer.from(new Number(5)), () => Buffer.from(Object(Symbol('s'))), () => Buffer.from(Object(5n)),
+  () => Buffer.from({ length: 'x' }), () => Buffer.from({ buffer: new ArrayBuffer(2) }), () => Buffer.from(new DataView(new ArrayBuffer(4))),
+  () => Buffer.from({ type: 'Buffer', data: 'ab' }), () => Buffer.from({ type: 'buffer', data: [1] }),
+  () => Buffer.from(function f() {}), () => Buffer.from(Symbol('x')), () => Buffer.from(5n),
+]);
+section('utf16le', [
+  () => Buffer.from('abcdéfgh😀ijkl\ud800mn\udc00', 'utf16le').toString('utf16le'),
+  () => Buffer.from([0x41, 0, 0x42, 0, 0x43, 0, 0x44, 0, 0xe9, 0, 0x45]).toString('utf16le'),
+  () => Buffer.from('a😀b', 'utf16le').toString('utf16le', 0, 4),
+  () => Buffer.from('a😀b', 'utf16le').toString('utf16le', 4),
+  () => Buffer.from('a😀b', 'utf16le').toString('utf16le', 1, 7),
+  () => { const s = Buffer.from('x😀y\ud800'.repeat(50), 'utf16le').toString('utf16le'); return s.length + ' ' + s.charCodeAt(199) + ' ' + s.codePointAt(1); },
+  () => { const s = Buffer.from('abcdefgh'.repeat(100) + 'é', 'utf16le').toString('ucs2'); return s.length + ' ' + s.slice(-3); },
+  () => { const s = Buffer.from('日本語'.repeat(300) + 'end', 'utf16le').toString('utf16le'); return s.length + ' ' + s.slice(-5) + ' ' + s.indexOf('end'); },
+  () => Buffer.from([0x00, 0xd8, 0x00, 0xdc, 0x00, 0xdc, 0x00, 0xd8]).toString('utf16le'),
+  () => Buffer.from([0xff, 0x00, 0x00, 0x01, 0x7f, 0x00, 0x80, 0x00, 0xff, 0x07, 0x00, 0x08, 0xff, 0xff]).toString('utf16le'),
+  () => Buffer.from([0x61]).toString('utf16le'), () => Buffer.alloc(0).toString('utf16le'),
+  () => Buffer.from('hi there', 'utf16le').toString('utf16le').length,
+]);

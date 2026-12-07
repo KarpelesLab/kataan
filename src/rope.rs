@@ -698,6 +698,21 @@ impl Rope {
         )
     }
 
+    /// [`from_wtf8`](Self::from_wtf8) of bytes whose UTF-16 length the
+    /// caller knows (`units`, which must be exact): recorded up front, so a
+    /// later `.length` or indexed read needs no scan.
+    #[must_use]
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    pub(crate) fn from_wtf8_units(bytes: Vec<u8>, units: usize) -> Self {
+        let r = Self::from_wtf8(bytes);
+        match &*r.0 {
+            Node::Small { u16, .. } => u16.set(units as u8),
+            Node::Leaf(_, cell) => cell.set(units),
+            _ => {}
+        }
+        r
+    }
+
     /// A flat `node` with its UTF-16 length memo set to `units`.
     #[inline]
     fn with_known_utf16(node: Node, units: usize) -> Self {

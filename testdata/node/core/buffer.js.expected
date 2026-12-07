@@ -279,3 +279,66 @@
 3: true
 4: "hello world"
 5: "ȁ"
+# pool
+0: "8/5/true/64 16/9/true/64 32/1/true/64"
+1: "8/31/true/64 0/31/false/64 32/31/false/64"
+2: "0/32/false/32 0/0/false/0 0/5/false/5 0/5/false/5 0/2/false/2"
+3: "8/49/true/100 0/50/false/50"
+4: "8/3/true/64 0/0/false/0 16/2/true/64 24/2/true/64 32/2/true/64 40/4/true/64"
+5: "56/2/true/64 0/3/false/64"
+6: "0/3/false/64"
+7: "8/31/true/64 0/32/false/32 40/20/true/64"
+8: "8/3/true/64 16/2/true/64 24/2/true/64 0/0/false/0 0/40/false/40"
+9: "2/3/false/8 16/2/true/64 24/3/true/64 true"
+10: "16/4/true/64 0/0/false/0 0/0/false/0 0/40/false/40"
+11: "10/8/true/64 11/2/true/64"
+12: "8/2/true/64 16/2/true/64 0/3/false/3"
+13: "0101010101010101 0202020202020202"
+14: "5 5000"
+15: THROW RangeError ERR_OUT_OF_RANGE: The value of "size" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+16: THROW TypeError ERR_INVALID_ARG_TYPE: The "size" argument must be of type number. Received type string ('5')
+# from objects
+0: 616263 (buf)
+1: 6162 (buf)
+2: 6869 (buf)
+3: 78797a2d737472696e67 (buf)
+4: 6869 (buf)
+5: THROW TypeError ERR_INVALID_ARG_TYPE: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Object
+6: THROW TypeError ERR_INVALID_ARG_TYPE: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Object
+7: THROW Error undefined: boom
+8: 71 (buf)
+9: 0102 (buf)
+10: 2c (buf)
+11: 07 (buf)
+12: THROW TypeError undefined: value.valueOf is not a function
+13: 09 (buf)
+14: 76 (buf)
+15: 70 (buf)
+16: THROW Error undefined: vo
+17: 6869 (buf)
+18: 7461 (buf)
+19: THROW TypeError ERR_INVALID_ARG_TYPE: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Number
+20: THROW TypeError ERR_INVALID_ARG_TYPE: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Symbol
+21: THROW TypeError ERR_INVALID_ARG_TYPE: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of BigInt
+22:  (buf)
+23:  (buf)
+24:  (buf)
+25: THROW TypeError ERR_INVALID_ARG_TYPE: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Object
+26: THROW TypeError ERR_INVALID_ARG_TYPE: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Object
+27: THROW TypeError ERR_INVALID_ARG_TYPE: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received function f
+28: THROW TypeError ERR_INVALID_ARG_TYPE: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received type symbol (Symbol(x))
+29: THROW TypeError ERR_INVALID_ARG_TYPE: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received type bigint (5n)
+# utf16le
+0: "abcdéfgh😀ijkl\ud800mn\udc00"
+1: "ABCDé"
+2: "a\ud83d"
+3: "\ude00b"
+4: "㴀Ø拞"
+5: "250 55296 128512"
+6: "801 ghé"
+7: "903 本語end 900"
+8: "𐀀\udc00\ud800"
+9: "ÿĀ߿ࠀ￿"
+10: ""
+11: ""
+12: 8

@@ -358,6 +358,13 @@ impl Ctx<'_> {
         NanBox::handle(self.interp.realm.new_string_wtf8(bytes).to_raw())
     }
 
+    /// A string from WTF-8 `bytes` (moved in) whose UTF-16 length `units`
+    /// the caller knows exactly.
+    pub(crate) fn string_from_wtf8_units(&mut self, bytes: Vec<u8>, units: usize) -> NanBox {
+        let rope = crate::rope::Rope::from_wtf8_units(bytes, units);
+        NanBox::handle(self.interp.realm.new_string_from_rope(rope).to_raw())
+    }
+
     /// A string from ASCII `bytes` (its UTF-16 length known up front).
     pub(crate) fn string_from_ascii(&mut self, bytes: &[u8]) -> NanBox {
         debug_assert!(bytes.is_ascii());

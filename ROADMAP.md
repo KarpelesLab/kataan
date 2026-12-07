@@ -1898,15 +1898,16 @@ live Map / Set iterator's remaining items — and back `util.types.*` too.
 box-drawn tables for arrays, objects, Maps and Sets, `properties` filter),
 `console.group` (every line indented), `console.assert` and colors on a
 terminal (`NO_COLOR` / `NODE_DISABLE_COLORS` / `FORCE_COLOR` / `TERM=dumb`)
-follow Node. **Verified** by `tests/host_inspect.rs`: 14 fixtures in
+follow Node. **Verified** by `tests/host_inspect.rs`: 15 fixtures in
 `testdata/node/inspect/` (~1000 cases, ~3900 output lines) recorded from Node 22 and
 matched byte for byte. **Left**: `showProxy` prints `Proxy [ target,
 handler ]` but not the hidden internals Node lists for `showHidden` on
 prototypes (`protoProps`); WeakMap / WeakSet entries are never listed (Node
 shows them with `showHidden`); `getStringWidth` approximates East Asian
-widths with ranges (no ICU table); `Headers` print lower-cased and sorted (undici keeps the first spelling and insertion order); the JS formatter still handles
-everything but plain objects / arrays / primitives (a Map, Date or class
-instance costs 3-4 µs, several times Node's).
+widths with ranges (no ICU table); `Headers` print lower-cased and sorted (undici keeps the first spelling and insertion order); errors, functions, proxies,
+WeakMaps, iterators, promises and anything under `colors` / `sorted` /
+`showHidden` / `compact: true` / `getters` still go through the JS
+formatter (an `Error` costs 4.2 µs, Node 1.1 µs).
 **Performance (2026-12-07):** plain objects (intrinsic `Object.prototype`,
 own properties exactly their layout's enumerable data keys), arrays with
 no hole or named property, and primitives are formatted natively
@@ -1918,6 +1919,31 @@ to a pipe: 8.4 µs → 1.5 µs (Node: 1.8 µs); a 200-record array at depth 4:
 3.2 ms → 0.1 ms (Node: 0.38 ms). `testdata/node/inspect/native.js` (400
 generated values under 19 option sets, plus the cases the native path must
 leave alone) is matched byte for byte against Node.
+**Part 2 (2026-12-07):** the native path also takes class instances
+(`Point { x: 1 }`, `Foo [Tag] {}`), null-prototype objects, Maps and Sets,
+typed arrays, `Buffer`s (`<Buffer 01 02>`), Dates, `Number` / `String` /
+`Boolean` / `BigInt` wrappers, symbol keys, accessors (`[Getter]`,
+`[Setter]`, `[Getter/Setter]`), arrays with holes (`<1 empty item>`) and
+cycles inside the value (`<ref *1>` / `[Circular *1]`). It walks each
+prototype chain for what the JS formatter reads — `getConstructorName`
+with its `instanceof` check, `Symbol.toStringTag`, the custom inspector,
+`Symbol.iterator`, `Error.prototype`, Node's web-class inspectors — and
+gives up (before printing anything) on any step that could run code: a
+proxy, an accessor `constructor` / `name` / tag, a custom
+`Symbol.hasInstance`, the `getters` option. `util.inspect` per call
+(µs, before → after, Node 22 in brackets): Map of 2 4.8 → 1.6 [1.2], Set
+of 3 4.6 → 1.5 [1.0], class instance 5.4 → 1.5 [1.4], null-prototype
+3.8 → 1.2 [1.7], `Buffer` of 4 5.0 → 1.8 [1.4], `Uint8Array` 6.1 → 1.7
+[1.2], Date 3.4 → 1.5 [1.2], `[Number: 3]` 3.6 → 1.5 [0.4], symbol key
+4.9 → 1.6 [1.9], getter 5.8 → 1.8 [2.5], holes 5.8 → 1.1 [1.5], cycle
+5.3 → 1.2 [1.3], a nested object of class instances, a Map and arrays
+22.7 → 3.2 [6.3]; plain `{ a, b, c: [..] }` 1.1 → 1.2 [1.9].
+`testdata/node/inspect/native_kinds.js` (400 generated values of these
+kinds under 24 option sets — depth, compact, breakLength, sorted,
+showHidden, colors, maxArrayLength, maxStringLength, getters,
+customInspect — plus hand-picked layouts and the values the native path
+must leave alone) matches Node byte for byte, as did 40 000 more
+generated cases (10 seeds) compared against Node 22.13 directly.
 
 **Structured clone and message passing — landed (2026-12-06).**
 `src/nbexec/structured_clone.rs` is HTML `StructuredSerializeWithTransfer`
@@ -2206,7 +2232,26 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   17.5 → 1.5 [0.8], `toString('base64')` 1.8 → 0.7 [0.3],
   `from(b64, 'base64')` 2.1 → 0.8 [0.2], `toString('utf16le')` (was
   unsupported) 1.4 [0.4], `byteLength` (utf8) 0.8 → 0.2 [0.3].
-  `allocUnsafe` still zero-fills.
+  **Pool (2026-12-07):** `allocUnsafe`, `concat`, `from(string)`,
+  `from(arrayLike / typedArray / buffer)` and `copyBytesFrom` slice a
+  shared `Buffer.poolSize` (8 KiB) `ArrayBuffer` as Node does — requests
+  below `poolSize >>> 1`, 8-byte aligned, a fresh pool when the next one
+  does not fit (`from(string)` sizing it by Node's 4-bytes-a-unit bound),
+  so `buf.buffer` is the pool and `byteOffset` nonzero; `alloc`,
+  `allocUnsafeSlow`, `of` and empty results get their own memory. The pool
+  is zeroed when made and never hands a byte out twice (no stale data).
+  `Buffer.from(obj)` follows Node's order: `valueOf()` (a string or object
+  result is converted instead; the intrinsic `Object.prototype.valueOf` is
+  not called), array-likes (`length`, or a `buffer` that is an
+  `ArrayBuffer`), `{ type: 'Buffer', data }`, then
+  `obj[Symbol.toPrimitive]('string')` (`new String('abc')`, objects with
+  `Symbol.toPrimitive`). `utf16le` decoding writes WTF-8 in one pass
+  (ASCII four units a step, 3-byte runs in a tight loop) straight from the
+  store with the UTF-16 length recorded: 1 KB ASCII 0.94 → 0.60 µs [0.58],
+  1 MB ASCII 0.57 → 0.31 ms [0.28], 1 MB CJK 1.46 → 0.99 ms [0.32];
+  `allocUnsafe(16)` 0.40 → 0.35 µs [0.04] (the call itself dominates).
+  Cases added to `core/buffer.js` (pool offsets relative to a fresh pool,
+  `from` of objects, `utf16le` pairs / lone surrogates / odd lengths).
 - **`events`**: `EventEmitter` (`on`/`addListener`, `once`, `prepend*`,
   `off`/`removeListener`, `removeAllListeners`, `emit`, `listeners`,
   `rawListeners`, `listenerCount`, `eventNames`, `set`/`getMaxListeners` with

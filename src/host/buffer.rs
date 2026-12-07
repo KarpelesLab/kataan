@@ -20,9 +20,11 @@
 use crate::nanbox::NanBox;
 use crate::nbexec::{Ctx, Interp};
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 type R = Result<NanBox, NanBox>;
 
@@ -278,42 +280,88 @@ pub(crate) fn encode_str(s: &[u8], enc: Enc) -> Vec<u8> {
     }
 }
 
-/// UTF-16LE code units → WTF-8 (a pair combines; a lone surrogate stays).
-fn utf16le_to_wtf8(units: &[[u8; 2]]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(units.len() * 3);
-    let mut i = 0;
-    while i < units.len() {
-        let u = u32::from(u16::from_le_bytes(units[i]));
+/// UTF-16LE bytes (an odd last byte ignored) → WTF-8 (a pair combines; a
+/// lone surrogate stays), with the number of UTF-16 code units. Written
+/// into a buffer sized for the worst case (3 bytes a unit): ASCII four
+/// units at a time, runs of 3-byte characters (most of the BMP) in a
+/// tight loop.
+fn utf16le_to_wtf8(b: &[u8]) -> (Vec<u8>, usize) {
+    let (units, _) = b.as_chunks::<2>();
+    let n = units.len();
+    let mut out = vec![0u8; n * 3];
+    let (mut i, mut o) = (0, 0);
+    while let Some(&unit) = units.get(i) {
+        let u = u16::from_le_bytes(unit);
+        if u < 0x80 {
+            while let Some(q) = b.get(2 * i..2 * i + 8) {
+                let w = u64::from_le_bytes([q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]]);
+                if w & 0xFF80_FF80_FF80_FF80 != 0 {
+                    break;
+                }
+                if let Some(d) = out.get_mut(o..o + 4) {
+                    d.copy_from_slice(&[q[0], q[2], q[4], q[6]]);
+                }
+                o += 4;
+                i += 4;
+            }
+            while let Some(&[lo, 0]) = units.get(i)
+                && lo < 0x80
+            {
+                out[o] = lo;
+                o += 1;
+                i += 1;
+            }
+            continue;
+        }
+        if u >= 0x800 && !(0xD800..0xE000).contains(&u) {
+            let mut k = 0;
+            for (d, &[lo, hi]) in out[o..].as_chunks_mut::<3>().0.iter_mut().zip(&units[i..]) {
+                let u = u16::from_le_bytes([lo, hi]);
+                if u < 0x800 || (0xD800..0xE000).contains(&u) {
+                    break;
+                }
+                d[0] = 0xE0 | (u >> 12) as u8;
+                d[1] = 0x80 | ((u >> 6) & 0x3F) as u8;
+                d[2] = 0x80 | (u & 0x3F) as u8;
+                k += 1;
+            }
+            i += k;
+            o += 3 * k;
+            continue;
+        }
+        let u = u32::from(u);
         i += 1;
-        let cp = if (0xD800..0xDC00).contains(&u)
+        if u < 0x800 {
+            out[o] = 0xC0 | (u >> 6) as u8;
+            out[o + 1] = 0x80 | (u & 0x3F) as u8;
+            o += 2;
+        } else if u < 0xDC00
             && let Some(&next) = units.get(i)
-            && (0xDC00..0xE000).contains(&u32::from(u16::from_le_bytes(next)))
+            && (0xDC00..0xE000).contains(&u16::from_le_bytes(next))
         {
+            // A surrogate pair: 4 bytes for its 2 units.
             i += 1;
-            0x10000 + ((u - 0xD800) << 10) + (u32::from(u16::from_le_bytes(next)) - 0xDC00)
+            let cp =
+                0x10000 + ((u - 0xD800) << 10) + (u32::from(u16::from_le_bytes(next)) - 0xDC00);
+            if let Some(d) = out.get_mut(o..o + 4) {
+                d.copy_from_slice(&[
+                    0xF0 | (cp >> 18) as u8,
+                    0x80 | ((cp >> 12) & 0x3F) as u8,
+                    0x80 | ((cp >> 6) & 0x3F) as u8,
+                    0x80 | (cp & 0x3F) as u8,
+                ]);
+            }
+            o += 4;
         } else {
-            u
-        };
-        if cp < 0x80 {
-            out.push(cp as u8);
-        } else if cp < 0x800 {
-            out.extend_from_slice(&[0xC0 | (cp >> 6) as u8, 0x80 | (cp & 0x3F) as u8]);
-        } else if cp < 0x10000 {
-            out.extend_from_slice(&[
-                0xE0 | (cp >> 12) as u8,
-                0x80 | ((cp >> 6) & 0x3F) as u8,
-                0x80 | (cp & 0x3F) as u8,
-            ]);
-        } else {
-            out.extend_from_slice(&[
-                0xF0 | (cp >> 18) as u8,
-                0x80 | ((cp >> 12) & 0x3F) as u8,
-                0x80 | ((cp >> 6) & 0x3F) as u8,
-                0x80 | (cp & 0x3F) as u8,
-            ]);
+            // A lone surrogate, kept (3 bytes).
+            out[o] = 0xE0 | (u >> 12) as u8;
+            out[o + 1] = 0x80 | ((u >> 6) & 0x3F) as u8;
+            out[o + 2] = 0x80 | (u & 0x3F) as u8;
+            o += 3;
         }
     }
-    out
+    out.truncate(o);
+    (out, n)
 }
 
 /// The JS string of `bytes` decoded under `enc`.
@@ -332,12 +380,8 @@ pub(crate) fn decode_to_js(cx: &mut Ctx<'_>, bytes: &[u8], enc: Enc) -> NanBox {
             }
         }
         Enc::Utf16le => {
-            let units = bytes.as_chunks::<2>().0;
-            if units.iter().all(|&[lo, hi]| hi == 0 && lo < 0x80) {
-                let ascii: Vec<u8> = units.iter().map(|&[lo, _]| lo).collect();
-                return cx.string_from_ascii(&ascii);
-            }
-            cx.string_from_wtf8(utf16le_to_wtf8(units))
+            let (s, units) = utf16le_to_wtf8(bytes);
+            cx.string_from_wtf8_units(s, units)
         }
         Enc::Latin1 => {
             if bytes.is_ascii() {
@@ -492,7 +536,17 @@ fn received(cx: &mut Ctx<'_>, v: NanBox) -> String {
             format!("Received type bigint ({s}n)")
         }
         "boolean" => format!("Received type boolean ({})", cx.to_boolean(v)),
-        "symbol" => "Received type symbol".into(),
+        "symbol" => {
+            let d = v
+                .as_handle()
+                .and_then(|h| {
+                    cx.interp_mut()
+                        .realm()
+                        .symbol_descriptive_wtf8(crate::heap::Handle::from_raw(h))
+                })
+                .unwrap_or_default();
+            format!("Received type symbol ({})", String::from_utf8_lossy(&d))
+        }
         t => format!("Received type {t}"),
     }
 }
@@ -687,6 +741,137 @@ fn zeroed(cx: &mut Ctx<'_>, n: usize) -> Result<Vec<u8>, NanBox> {
     Ok(v)
 }
 
+// ---------------------------------------------------------------------------
+// the allocation pool
+// ---------------------------------------------------------------------------
+//
+// As Node's: `allocUnsafe` (and `concat`, `from(string)`, `from(arrayLike)`,
+// `copyBytesFrom`) carve a small buffer out of a shared `ArrayBuffer` of
+// `Buffer.poolSize` bytes (read when a pool is made), so `buf.buffer` is the
+// pool and `buf.byteOffset` where the slice starts; the next slice starts at
+// the following multiple of 8, and a request that does not fit makes a new
+// pool. A size of `Buffer.poolSize >>> 1` or more gets its own memory. The
+// pool is zero-filled when made and no byte of it is handed out twice, so an
+// `allocUnsafe` slice reads zeros unless the program wrote to the pool itself.
+
+/// The pool's state, shared by the functions that slice it.
+#[derive(Default)]
+struct PoolState {
+    /// The persistent slot of the pool's `ArrayBuffer`, its size and the
+    /// next free offset.
+    buf: Option<u32>,
+    size: usize,
+    off: usize,
+    /// The persistent slots of `Buffer` (whose `poolSize` is read) and of
+    /// `Object.prototype.valueOf` (which `Buffer.from` need not call).
+    ctor: Option<u32>,
+    value_of: Option<u32>,
+}
+
+type Pool = Rc<RefCell<PoolState>>;
+
+/// `Buffer.poolSize` as a number (a plain, writable property).
+fn pool_size(cx: &mut Ctx<'_>, pool: &Pool) -> Result<f64, NanBox> {
+    let Some(slot) = pool.borrow().ctor else {
+        return Ok(8192.0);
+    };
+    let c = cx.persistent(slot);
+    let data = c.as_handle().and_then(|h| {
+        let realm = cx.interp_mut().realm();
+        let h = crate::heap::Handle::from_raw(h);
+        if realm.accessor(h, "poolSize").is_some() {
+            None
+        } else {
+            realm.get_property(h, "poolSize")
+        }
+    });
+    let v = match data {
+        Some(v) => v,
+        None => cx.get(c, "poolSize")?,
+    };
+    match v.as_number() {
+        Some(n) => Ok(n),
+        None => cx.to_number(v),
+    }
+}
+
+/// `Buffer.poolSize >>> 1`: requests below it come from the pool.
+fn pool_half(cx: &mut Ctx<'_>, pool: &Pool) -> Result<usize, NanBox> {
+    Ok((to_uint32(pool_size(cx, pool)?) >> 1) as usize)
+}
+
+/// Makes a new pool of `Buffer.poolSize` bytes: its `ArrayBuffer`.
+fn new_pool(cx: &mut Ctx<'_>, pool: &Pool) -> R {
+    let n = pool_size(cx, pool)?;
+    let n = if n.is_nan() { 0.0 } else { n.trunc() };
+    if !(0.0..=K_MAX_LENGTH).contains(&n) {
+        let s = num_str(cx, n);
+        return Err(cx.range_error(&format!("Invalid typed array length: {s}")));
+    }
+    let bytes = zeroed(cx, n as usize)?;
+    let ab = cx.new_array_buffer(bytes);
+    let slot = cx.persist(ab);
+    let old = pool.borrow_mut().buf.replace(slot);
+    if let Some(old) = old {
+        cx.release_persistent(old);
+    }
+    let mut p = pool.borrow_mut();
+    p.size = n as usize;
+    p.off = 0;
+    Ok(ab)
+}
+
+/// A `Buffer` of `len` bytes sliced from the pool, which is replaced first
+/// when fewer than `need` bytes are left in it.
+fn pool_slice(cx: &mut Ctx<'_>, pool: &Pool, len: usize, need: usize) -> R {
+    let (buf, size, off) = {
+        let p = pool.borrow();
+        (p.buf, p.size, p.off)
+    };
+    let ab = match buf {
+        Some(slot) if need <= size.saturating_sub(off) => cx.persistent(slot),
+        _ => new_pool(cx, pool)?,
+    };
+    let off = pool.borrow().off;
+    let view = match make_view(cx, ab, off, len) {
+        Ok(v) => v,
+        // (The pool's memory was taken away, by a transfer: a new one.)
+        Err(_) => {
+            let ab = new_pool(cx, pool)?;
+            make_view(cx, ab, 0, len)?
+        }
+    };
+    let mut p = pool.borrow_mut();
+    let mut next = p.off + len;
+    if next & 7 != 0 {
+        next = (next | 7) + 1;
+    }
+    p.off = next;
+    Ok(view)
+}
+
+/// `Buffer.allocUnsafe(n)`: a pool slice below half the pool size, its own
+/// (zeroed) memory otherwise.
+fn alloc_unsafe(cx: &mut Ctx<'_>, pool: &Pool, n: usize) -> R {
+    if n > 0 && n < pool_half(cx, pool)? {
+        return pool_slice(cx, pool, n, n);
+    }
+    let v = zeroed(cx, n)?;
+    make_buffer(cx, v)
+}
+
+/// A `Buffer` holding `bytes`, sliced from the pool when they are few
+/// (Node's `fromArrayLike`, and `concat`'s `allocUnsafe`).
+fn pooled(cx: &mut Ctx<'_>, pool: &Pool, bytes: Vec<u8>) -> R {
+    let n = bytes.len();
+    if n == 0 || n >= pool_half(cx, pool)? {
+        return make_buffer(cx, bytes);
+    }
+    let view = pool_slice(cx, pool, n, n)?;
+    cx.with_bytes_mut(view, |b| b.copy_from_slice(&bytes));
+    Ok(view)
+}
+
 /// Every byte of a `Buffer` / `Uint8Array` / array-like: a `BufferSource`'s
 /// viewed bytes straight from its store, anything else element by element.
 pub(crate) fn read_bytes(cx: &mut Ctx<'_>, v: NanBox) -> Vec<u8> {
@@ -752,70 +937,109 @@ fn typed_elements(cx: &mut Ctx<'_>, v: NanBox, kind: u8) -> Result<Vec<u8>, NanB
 
 const FROM_EXPECTED: &str = "The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object.";
 
-/// `Buffer.from(...)` (also the constructor's non-numeric path).
-fn buffer_from(cx: &mut Ctx<'_>, args: &[NanBox]) -> R {
+/// `Buffer.from(...)` (also the constructor's non-numeric path), in Node's
+/// order: a string; an `ArrayBuffer`; the `valueOf()` of an object when it is
+/// another string or object; an array-like (`length`, or a `buffer` that is
+/// an `ArrayBuffer`); a `{ type: 'Buffer', data: [...] }`; and the string an
+/// object's `Symbol.toPrimitive` gives for the hint `'string'`.
+fn buffer_from(cx: &mut Ctx<'_>, pool: &Pool, args: &[NanBox]) -> R {
     let a0 = arg(args, 0);
     if is_string(cx, a0) {
-        return from_string(cx, a0, arg(args, 1));
+        return from_string(cx, pool, a0, arg(args, 1));
     }
-    if !cx.is_object(a0) {
-        let r = received(cx, a0);
-        let msg = format!("{FROM_EXPECTED} {r}");
-        return Err(coded(cx, Kind::Type, "ERR_INVALID_ARG_TYPE", &msg));
+    if !cx.is_object(a0) || cx.is_callable(a0) {
+        return Err(from_type_error(cx, a0));
     }
-    match cx.buffer_kind(a0) {
-        Some(
-            crate::nbexec::BufferKind::ArrayBuffer | crate::nbexec::BufferKind::SharedArrayBuffer,
-        ) => {
-            return from_array_buffer(cx, a0, arg(args, 1), arg(args, 2));
-        }
-        Some(crate::nbexec::BufferKind::TypedArray) => {
-            let (kind, _) = cx.typed_array_info(a0).unwrap_or((1, 0));
-            let bytes = typed_elements(cx, a0, kind)?;
-            return make_buffer(cx, bytes);
-        }
-        Some(crate::nbexec::BufferKind::DataView) => return make_buffer(cx, Vec::new()),
-        None => {}
+    let kind = cx.buffer_kind(a0);
+    if matches!(
+        kind,
+        Some(crate::nbexec::BufferKind::ArrayBuffer | crate::nbexec::BufferKind::SharedArrayBuffer)
+    ) {
+        return from_array_buffer(cx, a0, arg(args, 1), arg(args, 2));
     }
-    if cx.is_array(a0) {
-        let bytes = array_like_bytes(cx, a0)?;
-        return make_buffer(cx, bytes);
-    }
-    // An object whose `valueOf()` is another value (`new String("ab")`).
+    // `value.valueOf && value.valueOf()` (skipped when it is the intrinsic
+    // `Object.prototype.valueOf`, which gives `value` back).
     let value_of = cx.get(a0, "valueOf")?;
-    if cx.is_callable(value_of) {
+    if cx.to_boolean(value_of) && !is_object_value_of(cx, pool, value_of) {
+        if !cx.is_callable(value_of) {
+            return Err(cx.type_error("value.valueOf is not a function"));
+        }
         let p = cx.call(value_of, a0, &[])?;
         if !p.is_null()
             && !p.is_undefined()
             && p.to_bits() != a0.to_bits()
-            && (is_string(cx, p) || cx.is_object(p))
+            && (is_string(cx, p) || (cx.is_object(p) && !cx.is_callable(p)))
         {
             let rest: Vec<NanBox> = [p, arg(args, 1), arg(args, 2)].to_vec();
-            return buffer_from(cx, &rest);
+            return buffer_from(cx, pool, &rest);
         }
     }
+    if let Some(crate::nbexec::BufferKind::TypedArray) = kind {
+        let (k, _) = cx.typed_array_info(a0).unwrap_or((1, 0));
+        let bytes = typed_elements(cx, a0, k)?;
+        return pooled(cx, pool, bytes);
+    }
+    if cx.is_array(a0) {
+        let bytes = array_like_bytes(cx, a0)?;
+        return pooled(cx, pool, bytes);
+    }
     let len = cx.get(a0, "length")?;
-    if !len.is_undefined() {
-        if len.as_number().is_some() {
-            let bytes = array_like_bytes(cx, a0)?;
-            return make_buffer(cx, bytes);
+    let array_like = !len.is_undefined() || {
+        let b = cx.get(a0, "buffer")?;
+        matches!(
+            cx.buffer_kind(b),
+            Some(
+                crate::nbexec::BufferKind::ArrayBuffer
+                    | crate::nbexec::BufferKind::SharedArrayBuffer
+            )
+        )
+    };
+    if array_like {
+        if len.as_number().is_none() {
+            return make_buffer(cx, Vec::new());
         }
-        return make_buffer(cx, Vec::new());
+        let bytes = array_like_bytes(cx, a0)?;
+        return pooled(cx, pool, bytes);
     }
     let ty = cx.get(a0, "type")?;
     if is_string(cx, ty) && cx.to_string(ty)? == "Buffer" {
         let data = cx.get(a0, "data")?;
         if cx.is_array(data) {
             let bytes = array_like_bytes(cx, data)?;
-            return make_buffer(cx, bytes);
+            return pooled(cx, pool, bytes);
         }
     }
-    let r = received(cx, a0);
-    let msg = format!("{FROM_EXPECTED} {r}");
-    Err(coded(cx, Kind::Type, "ERR_INVALID_ARG_TYPE", &msg))
+    let sym = cx.interp_mut().well_known_symbol("toPrimitive");
+    let key = cx.interp_mut().member_key(sym);
+    let to_prim = cx.get(a0, &key)?;
+    if cx.is_callable(to_prim) {
+        let hint = cx.string("string");
+        let p = cx.call(to_prim, a0, &[hint])?;
+        if is_string(cx, p) {
+            return from_string(cx, pool, p, arg(args, 1));
+        }
+    }
+    Err(from_type_error(cx, a0))
 }
 
-fn from_string(cx: &mut Ctx<'_>, s: NanBox, enc: NanBox) -> R {
+/// `Buffer.from`'s `ERR_INVALID_ARG_TYPE` for `v`.
+fn from_type_error(cx: &mut Ctx<'_>, v: NanBox) -> NanBox {
+    let r = received(cx, v);
+    let msg = format!("{FROM_EXPECTED} {r}");
+    coded(cx, Kind::Type, "ERR_INVALID_ARG_TYPE", &msg)
+}
+
+/// Whether `f` is the intrinsic `Object.prototype.valueOf`.
+fn is_object_value_of(cx: &mut Ctx<'_>, pool: &Pool, f: NanBox) -> bool {
+    let slot = pool.borrow().value_of;
+    slot.is_some_and(|s| cx.persistent(s) == f)
+}
+
+/// `Buffer.from(string, encoding)`, as Node's `fromStringFast`: the empty
+/// string and a long one get their own memory; otherwise the pool is
+/// replaced when it has less room than the bytes' upper bound (4 per UTF-16
+/// unit, or the exact length when that bound reaches half the pool size).
+fn from_string(cx: &mut Ctx<'_>, pool: &Pool, s: NanBox, enc: NanBox) -> R {
     let enc = if is_string(cx, enc) {
         let name = cx.to_string(enc)?;
         if name.is_empty() {
@@ -826,10 +1050,24 @@ fn from_string(cx: &mut Ctx<'_>, s: NanBox, enc: NanBox) -> R {
     } else {
         Enc::Utf8
     };
+    let units = cx.string_utf16_len(s).unwrap_or(0);
     let bytes = cx
         .with_string_wtf8(s, |b| encode_str(b, enc))
         .unwrap_or_default();
-    make_buffer(cx, bytes)
+    if units == 0 {
+        return make_buffer(cx, Vec::new());
+    }
+    let half = pool_half(cx, pool)?;
+    let mut need = units.saturating_mul(4);
+    if need >= half {
+        need = bytes.len();
+    }
+    if units >= half || need >= half {
+        return make_buffer(cx, bytes);
+    }
+    let view = pool_slice(cx, pool, bytes.len(), need)?;
+    cx.with_bytes_mut(view, |b| b.copy_from_slice(&bytes));
+    Ok(view)
 }
 
 fn from_array_buffer(cx: &mut Ctx<'_>, ab: NanBox, off: NanBox, len: NanBox) -> R {
@@ -1100,6 +1338,15 @@ fn buf_to_string(cx: &mut Ctx<'_>, this: NanBox, args: &[NanBox]) -> R {
 }
 
 fn slice_to_js(cx: &mut Ctx<'_>, this: NanBox, start: usize, end: usize, enc: Enc) -> R {
+    if enc == Enc::Utf16le {
+        // (Decoded straight from the store: no copy of the bytes first.)
+        let (s, units) = cx
+            .with_bytes(this, |b| {
+                utf16le_to_wtf8(b.get(start..end.min(b.len())).unwrap_or(&[]))
+            })
+            .unwrap_or_default();
+        return Ok(cx.string_from_wtf8_units(s, units));
+    }
     let bytes = cx
         .with_bytes(this, |b| b.get(start..end.min(b.len())).map(<[u8]>::to_vec))
         .flatten()
@@ -1612,7 +1859,9 @@ where
 
 /// Installs the `Buffer` global (and the `node:buffer` extras).
 pub(crate) fn install(interp: &mut Interp) {
-    let buffer = interp.register_global_constructor("Buffer", 3, |cx, _this, args| {
+    let pool: Pool = Rc::default();
+    let ctor_pool = Rc::clone(&pool);
+    let buffer = interp.register_global_constructor("Buffer", 3, move |cx, _this, args| {
         let a0 = arg(args, 0);
         if a0.as_number().is_some() {
             if is_string(cx, arg(args, 1)) {
@@ -1622,7 +1871,7 @@ pub(crate) fn install(interp: &mut Interp) {
             let v = zeroed(cx, n)?;
             return make_buffer(cx, v);
         }
-        buffer_from(cx, args)
+        buffer_from(cx, &ctor_pool, args)
     });
     let Some(bctor) = buffer.as_handle().map(crate::heap::Handle::from_raw) else {
         return;
@@ -1639,7 +1888,15 @@ pub(crate) fn install(interp: &mut Interp) {
             .realm_mut()
             .set_hidden_property(g, PROTO_KEY, NanBox::handle(bproto.to_raw()));
     }
-    install_statics(interp, bctor);
+    let value_of = interp
+        .intrinsic_proto("Object")
+        .and_then(|p| interp.realm().get_property(p, "valueOf"));
+    {
+        let mut p = pool.borrow_mut();
+        p.ctor = Some(interp.persist(buffer));
+        p.value_of = value_of.map(|v| interp.persist(v));
+    }
+    install_statics(interp, bctor, &pool);
     install_proto(interp, bproto);
     install_module(interp);
 }
@@ -1658,12 +1915,13 @@ fn proto_pair(
     Some((bproto, u8proto))
 }
 
-fn install_statics(interp: &mut Interp, bctor: crate::heap::Handle) {
+fn install_statics(interp: &mut Interp, bctor: crate::heap::Handle, pool: &Pool) {
     interp
         .realm_mut()
         .set_property(bctor, "poolSize", NanBox::number(8192.0));
-    set_fn(interp, bctor, "from", 3, |cx, _t, args| {
-        buffer_from(cx, args)
+    let p = Rc::clone(pool);
+    set_fn(interp, bctor, "from", 3, move |cx, _t, args| {
+        buffer_from(cx, &p, args)
     });
     set_fn(interp, bctor, "of", 0, |cx, _t, args| {
         let bytes: Vec<u8> = {
@@ -1696,20 +1954,27 @@ fn install_statics(interp: &mut Interp, bctor: crate::heap::Handle) {
         }
         Ok(buf)
     });
-    // (`allocUnsafe` cannot expose uninitialized memory safely: the bytes
-    // are zeroed — defined, not garbage.)
-    for name in ["allocUnsafe", "allocUnsafeSlow"] {
-        set_fn(interp, bctor, name, 1, |cx, _t, args| {
-            let n = size_arg(cx, arg(args, 0))?;
-            let v = zeroed(cx, n)?;
-            make_buffer(cx, v)
-        });
-    }
-    set_fn(interp, bctor, "concat", 2, |cx, _t, args| {
+    let p = Rc::clone(pool);
+    set_fn(interp, bctor, "allocUnsafe", 1, move |cx, _t, args| {
+        let n = size_arg(cx, arg(args, 0))?;
+        alloc_unsafe(cx, &p, n)
+    });
+    // (Its own memory, zeroed: never uninitialized bytes.)
+    set_fn(interp, bctor, "allocUnsafeSlow", 1, |cx, _t, args| {
+        let n = size_arg(cx, arg(args, 0))?;
+        let v = zeroed(cx, n)?;
+        make_buffer(cx, v)
+    });
+    let pool_c = Rc::clone(pool);
+    set_fn(interp, bctor, "concat", 2, move |cx, _t, args| {
+        let pool = &pool_c;
         let list = arg(args, 0);
         let Some(n) = cx.array_len(list) else {
             return Err(arg_type(cx, "list", "an instance of Array", list));
         };
+        if n == 0 {
+            return make_buffer(cx, Vec::new());
+        }
         let mut all: Vec<u8> = Vec::new();
         for i in 0..n {
             let item = cx.array_get(list, i);
@@ -1723,7 +1988,7 @@ fn install_statics(interp: &mut Interp, bctor: crate::heap::Handle) {
             let t = validate_offset(cx, total, "length", 0.0, K_MAX_LENGTH)? as usize;
             all.resize(t, 0);
         }
-        make_buffer(cx, all)
+        pooled(cx, pool, all)
     });
     set_fn(interp, bctor, "isBuffer", 1, |cx, _t, args| {
         let v = arg(args, 0);
@@ -1792,7 +2057,9 @@ fn install_statics(interp: &mut Interp, bctor: crate::heap::Handle) {
         let r = cx.with_bytes(b, |y| cmp_bytes(&x, y)).unwrap_or(0.0);
         Ok(NanBox::number(r))
     });
-    set_fn(interp, bctor, "copyBytesFrom", 3, |cx, _t, args| {
+    let pool_c = Rc::clone(pool);
+    set_fn(interp, bctor, "copyBytesFrom", 3, move |cx, _t, args| {
+        let pool = &pool_c;
         let view = arg(args, 0);
         let Some((kind, count)) = cx.typed_array_info(view) else {
             return Err(arg_type(cx, "view", "an instance of TypedArray", view));
@@ -1818,7 +2085,7 @@ fn install_statics(interp: &mut Interp, bctor: crate::heap::Handle) {
         let bytes = cx
             .with_bytes(view, |b| b[start * el..end.max(start) * el].to_vec())
             .unwrap_or_default();
-        make_buffer(cx, bytes)
+        pooled(cx, pool, bytes)
     });
 }
 
