@@ -127,6 +127,20 @@ fn tls_over_existing_streams() {
     assert_eq!(run("tls-upgrade.js"), expected("tls-upgrade.js"));
 }
 
+/// Session and certificate details: `getPeerCertificate(true)` (RSA and EC
+/// fields, the issuer chain to a self-signed root), `getCertificate`,
+/// `getX509Certificate` / `getPeerX509Certificate`, `getCipher` /
+/// `getEphemeralKeyInfo`, `exportKeyingMaterial` agreeing on both ends
+/// (sockets and wrapped streams), `renegotiate` under TLS 1.3, a server's
+/// `getSession`, `minVersion` / `maxVersion` / `ecdhCurve` / `ciphers`, and
+/// encrypted PEM keys with `passphrase`. (Certificates are
+/// `node:crypto` `X509Certificate`s, hence the feature.)
+#[cfg(feature = "crypto")]
+#[test]
+fn tls_session_and_certificate_details() {
+    assert_eq!(run("tls-details.js"), expected("tls-details.js"));
+}
+
 /// readline over in-memory streams: line splitting, `question`, async
 /// iteration, the promise API, the cursor escapes.
 #[test]

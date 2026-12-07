@@ -1,0 +1,235 @@
+pkcs8 pbes2 ok
+pkcs8 pbes2 wrong passphrase throws Error ERR_OSSL_BAD_DECRYPT error:1C800064:Provider routines::bad decrypt Provider routines bad decrypt
+pkcs8 pbes2 no passphrase throws Error ERR_OSSL_BAD_DECRYPT error:1C800064:Provider routines::bad decrypt Provider routines bad decrypt
+traditional rsa ok
+traditional rsa wrong passphrase throws Error ERR_OSSL_BAD_DECRYPT error:1C800064:Provider routines::bad decrypt Provider routines bad decrypt
+traditional ec ok
+traditional ec no passphrase throws Error ERR_OSSL_BAD_DECRYPT error:1C800064:Provider routines::bad decrypt Provider routines bad decrypt
+key list passphrase ok
+key list outer passphrase ok
+plain key with passphrase ok
+bad minVersion throws TypeError ERR_TLS_INVALID_PROTOCOL_VERSION "TLSv1.4" is not a valid minimum TLS protocol version undefined undefined
+bad maxVersion throws TypeError ERR_TLS_INVALID_PROTOCOL_VERSION "SSLv3" is not a valid maximum TLS protocol version undefined undefined
+bad ecdhCurve throws Error ERR_CRYPTO_OPERATION_FAILED Failed to set ECDH curve undefined undefined
+bad ciphers throws Error ERR_SSL_NO_CIPHER_MATCH error:0A0000B9:SSL routines::no cipher match SSL routines no cipher match
+good tuning ok
+rsa13 server: protocol TLSv1.3
+rsa13 server: cipher {"name":"TLS_AES_256_GCM_SHA384","standardName":"TLS_AES_256_GCM_SHA384","version":"TLSv1.3"}
+rsa13 server: ephemeral null
+rsa13 server: peer[0] keys subject,issuer,ca,bits,pubkey,asn1Curve,nistCurve,valid_from,valid_to,fingerprint,fingerprint256,fingerprint512,ext_key_usage,serialNumber,raw,issuerCertificate
+rsa13 server: peer[0] subject [null proto] {"O":"Kataan","CN":"Kataan Test Client"}
+rsa13 server: peer[0] issuer [null proto] {"CN":"Kataan Test Client CA"}
+rsa13 server: peer[0] ca false
+rsa13 server: peer[0] bits 256
+rsa13 server: peer[0] pubkey Buffer 04608a96c8d50e1091afcd4932c451145a9baa2251badebff36e9bee77a190e5e556b560eb2c581b5992a675723719e0ccb34d76c14878e8ee8c8d5f3e2566056f
+rsa13 server: peer[0] asn1Curve "prime256v1"
+rsa13 server: peer[0] nistCurve "P-256"
+rsa13 server: peer[0] valid_from "Dec  7 10:30:44 2026 GMT"
+rsa13 server: peer[0] valid_to "Nov 13 10:30:44 2126 GMT"
+rsa13 server: peer[0] fingerprint "E4:47:7D:90:20:F6:85:38:9E:9B:69:2B:B5:44:5C:CD:16:31:74:C8"
+rsa13 server: peer[0] fingerprint256 "5F:25:0B:F7:FD:F8:A0:D2:89:49:D8:48:C5:33:C6:C7:AF:54:54:F7:CC:DE:E8:E7:A4:9F:65:7A:B5:BD:D8:C8"
+rsa13 server: peer[0] fingerprint512 "8F:4A:5D:66:76:8F:08:57:CB:93:4F:AB:7C:BB:FF:90:77:C8:A0:81:B5:BF:15:E7:FD:3F:4A:AA:A1:0B:34:00:B5:7B:8B:C2:8B:0B:02:E1:DE:BD:DC:2B:23:B8:01:40:9F:77:88:C2:37:43:1D:4D:07:1F:6A:59:6A:96:9E:59"
+rsa13 server: peer[0] ext_key_usage ["1.3.6.1.5.5.7.3.2"]
+rsa13 server: peer[0] serialNumber "1E271F867146F564BE2770360A4A4882FDEED597"
+rsa13 server: peer[0] raw Buffer 308201c43082016aa00302010202141e271f867146f564be2770360a4a4882fdeed597300a06082a8648ce3d0403023020311e301c06035504030c154b617461616e205465737420436c69656e742043413020170d3236313230373130333034345a180f32313236313131333130333034345a302e310f300d060355040a0c064b617461616e311b301906035504030c124b617461616e205465737420436c69656e743059301306072a8648ce3d020106082a8648ce3d03010703420004608a96c8d50e1091afcd4932c451145a9baa2251badebff36e9bee77a190e5e556b560eb2c581b5992a675723719e0ccb34d76c14878e8ee8c8d5f3e2566056fa372307030090603551d130402300030130603551d25040c300a06082b06010505070302300e0603551d0f0101ff040403020780301d0603551d0e04160414ceea14c45b2673191f5a5330cbb1107188d8710a301f0603551d230418301680142c2549ebf620fb719302755a3b4efd71a09deca8300a06082a8648ce3d0403020348003045022100c22860eabede9c30e32976af6588ed6a941524a17d9e75d7dc624cf6bedd7b8302206d8949d19d553217b84fe3919cff0d35c71b1001f6f002ff4e6441995d580aee
+rsa13 server: peer[1] keys subject,issuer,ca,bits,pubkey,asn1Curve,nistCurve,valid_from,valid_to,fingerprint,fingerprint256,fingerprint512,serialNumber,raw,issuerCertificate
+rsa13 server: peer[1] subject [null proto] {"CN":"Kataan Test Client CA"}
+rsa13 server: peer[1] issuer [null proto] {"CN":"Kataan Test Client CA"}
+rsa13 server: peer[1] ca true
+rsa13 server: peer[1] bits 256
+rsa13 server: peer[1] pubkey Buffer 04812584aa1d17444aec20d8cbfcbe8b04815a1175d61376bc8cf70be8f2a621461469790e7d7e08953ab6123e6fffa9c44564cced49738f47af9e18624cec6026
+rsa13 server: peer[1] asn1Curve "prime256v1"
+rsa13 server: peer[1] nistCurve "P-256"
+rsa13 server: peer[1] valid_from "Dec  7 10:30:44 2026 GMT"
+rsa13 server: peer[1] valid_to "Nov 13 10:30:44 2126 GMT"
+rsa13 server: peer[1] fingerprint "1F:29:66:8A:98:49:6D:9B:8A:D1:E3:88:6D:DE:3A:E2:F5:A2:A0:F2"
+rsa13 server: peer[1] fingerprint256 "77:5E:09:4E:21:51:E4:D1:C4:26:90:CF:93:4E:3C:AD:3F:39:71:AB:E6:89:C5:38:57:FC:35:6D:65:5F:F8:E0"
+rsa13 server: peer[1] fingerprint512 "D7:27:BD:BE:EE:A3:09:C1:67:1B:C3:61:56:5D:60:39:A9:8E:AA:2A:73:2F:78:F5:5B:35:81:83:8C:1B:40:1D:F3:B8:E4:8E:A4:31:BA:B0:D9:50:AD:D9:7C:91:24:A0:87:7F:E7:6B:CA:36:E6:08:6A:5E:04:A4:50:A4:C2:26"
+rsa13 server: peer[1] serialNumber "17BCDC23F5B9ADAE78A2B87FEC2222EEC8840F3D"
+rsa13 server: peer[1] raw Buffer 308201a73082014da003020102021417bcdc23f5b9adae78a2b87fec2222eec8840f3d300a06082a8648ce3d0403023020311e301c06035504030c154b617461616e205465737420436c69656e742043413020170d3236313230373130333034345a180f32313236313131333130333034345a3020311e301c06035504030c154b617461616e205465737420436c69656e742043413059301306072a8648ce3d020106082a8648ce3d03010703420004812584aa1d17444aec20d8cbfcbe8b04815a1175d61376bc8cf70be8f2a621461469790e7d7e08953ab6123e6fffa9c44564cced49738f47af9e18624cec6026a3633061301d0603551d0e041604142c2549ebf620fb719302755a3b4efd71a09deca8301f0603551d230418301680142c2549ebf620fb719302755a3b4efd71a09deca8300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300a06082a8648ce3d04030203480030450221008d64054779f01b6d9a6c148987852bcc3b9c6dfd2201789765d9aee31c371ab002206d42ff52a132f122309165965c8f83cafbb4aadbdb0b5ede32dbef41c006f92f
+rsa13 server: peer[1] issuerCertificate is [1]
+rsa13 server: brief keys subject,issuer,ca,bits,pubkey,asn1Curve,nistCurve,valid_from,valid_to,fingerprint,fingerprint256,fingerprint512,ext_key_usage,serialNumber,raw issuerCertificate false
+rsa13 server: own localhost B9:E9:65:48:65:9C:6D:4B:CF:07:97:99:B1:02:36:2B:4E:DE:0C:E7:6D:6D:0E:5E:1C:0B:F2:E6:FB:DA:2C:F8
+rsa13 server: x509 true C=JP/O=Kataan/OU=Tests/CN=localhost
+rsa13 server: peer x509 true O=Kataan/CN=Kataan Test Client true
+rsa13 server: ekm(0 args) ERR_INVALID_ARG_TYPE The "length" argument must be of type number. Received undefined
+rsa13 server: ekm(1 args) ERR_INVALID_ARG_TYPE The "label" argument must be of type string. Received undefined
+rsa13 server: ekm(3 args) ERR_INVALID_ARG_TYPE The "context" argument must be an instance of Buffer, TypedArray, or DataView. Received type string ('ctx')
+rsa13 server: renegotiate throws ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received type number (1)
+rsa13 server: renegotiate throws ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type number (1)
+rsa13 server: renegotiate false
+rsa13 server: authorized true null
+rsa13 server: getSession true true
+rsa13 server: renegotiate callback ERR_SSL_WRONG_SSL_VERSION error:0A00010A:SSL routines::wrong ssl version
+rsa13 server: ekm matches client true
+rsa13 client: ekm before handshake ERR_TLS_INVALID_STATE TLS socket connection must be securely established
+rsa13 client: protocol TLSv1.3
+rsa13 client: cipher {"name":"TLS_AES_256_GCM_SHA384","standardName":"TLS_AES_256_GCM_SHA384","version":"TLSv1.3"}
+rsa13 client: ephemeral {"type":"ECDH","name":"X25519","size":253}
+rsa13 client: peer[0] keys subject,issuer,subjectaltname,infoAccess,ca,modulus,bits,exponent,pubkey,valid_from,valid_to,fingerprint,fingerprint256,fingerprint512,ext_key_usage,serialNumber,raw,issuerCertificate
+rsa13 client: peer[0] subject [null proto] {"C":"JP","O":"Kataan","OU":"Tests","CN":"localhost"}
+rsa13 client: peer[0] issuer [null proto] {"C":"JP","O":"Kataan","CN":"Kataan Test RSA CA"}
+rsa13 client: peer[0] subjectaltname "DNS:localhost, DNS:*.localhost, IP Address:127.0.0.1"
+rsa13 client: peer[0] infoAccess [null proto] {"OCSP - URI":["http://ocsp.kataan.invalid/"],"CA Issuers - URI":["http://ca.kataan.invalid/rsa-ca.der"]}
+rsa13 client: peer[0] ca false
+rsa13 client: peer[0] modulus "D956440265F27AA5D2A96BD66C74847C2DBEEFF3CD08A18EE3E9A862E6F1C2A1E93215270183B7BFD2FACA79CBEEBAFA81FE2F6133C0CDCAACCB7B1A52495459B4CEF04399CC72C81FEC9A013947BC0C8FC97D1F6FB4D59D71741CDF1CCE0079A6FCE203C788D9B9CE4D86017FE270E7FCC9A5B8E23175E13BAED3A13CA0D093C813BBD43E9BC8440486973F3E9D060C5EF0BE3926AC0412BFFE439E6C038A3536CC47CE42B9BA3DDC8EFABBE565CCAA908EAE1E8267B1AD33BB8AD59CF7F62B679BA0A4043DEDC2B28425FA35E0C3AA7CE24B643F5E3BB1079A5BD5810882B943E2C3802256E36AFDAC01560B069C5A07C0582176E2E3848BB3392A85678977"
+rsa13 client: peer[0] bits 2048
+rsa13 client: peer[0] exponent "0x10001"
+rsa13 client: peer[0] pubkey Buffer 30820122300d06092a864886f70d01010105000382010f003082010a0282010100d956440265f27aa5d2a96bd66c74847c2dbeeff3cd08a18ee3e9a862e6f1c2a1e93215270183b7bfd2faca79cbeebafa81fe2f6133c0cdcaaccb7b1a52495459b4cef04399cc72c81fec9a013947bc0c8fc97d1f6fb4d59d71741cdf1cce0079a6fce203c788d9b9ce4d86017fe270e7fcc9a5b8e23175e13baed3a13ca0d093c813bbd43e9bc8440486973f3e9d060c5ef0be3926ac0412bffe439e6c038a3536cc47ce42b9ba3ddc8efabbe565ccaa908eae1e8267b1ad33bb8ad59cf7f62b679ba0a4043dedc2b28425fa35e0c3aa7ce24b643f5e3bb1079a5bd5810882b943e2c3802256e36afdac01560b069c5a07c0582176e2e3848bb3392a856789770203010001
+rsa13 client: peer[0] valid_from "Dec  7 12:02:58 2026 GMT"
+rsa13 client: peer[0] valid_to "Nov 13 12:02:58 2126 GMT"
+rsa13 client: peer[0] fingerprint "E4:49:57:DA:2C:01:AC:D0:CA:B1:D6:2C:12:05:35:34:B8:10:5F:68"
+rsa13 client: peer[0] fingerprint256 "B9:E9:65:48:65:9C:6D:4B:CF:07:97:99:B1:02:36:2B:4E:DE:0C:E7:6D:6D:0E:5E:1C:0B:F2:E6:FB:DA:2C:F8"
+rsa13 client: peer[0] fingerprint512 "96:ED:57:42:4A:9B:D2:3D:45:DA:E8:D4:CD:03:26:17:45:73:D6:75:65:A5:65:E5:7B:25:15:72:B2:B3:27:98:BB:04:DD:37:8E:2A:5F:3A:BA:8C:83:84:35:F3:82:0F:C7:B9:1F:F4:2A:F7:35:B6:69:90:73:95:E2:5A:9B:B7"
+rsa13 client: peer[0] ext_key_usage ["1.3.6.1.5.5.7.3.1","1.3.6.1.5.5.7.3.2"]
+rsa13 client: peer[0] serialNumber "71C50DC6DE40C4F684D3F59E2322C98BC0C8079A"
+rsa13 client: peer[0] raw Buffer 3082042030820308a003020102021471c50dc6de40c4f684d3f59e2322c98bc0c8079a300d06092a864886f70d01010b0500303b310b3009060355040613024a50310f300d060355040a0c064b617461616e311b301906035504030c124b617461616e2054657374205253412043413020170d3236313230373132303235385a180f32313236313131333132303235385a3042310b3009060355040613024a50310f300d060355040a0c064b617461616e310e300c060355040b0c0554657374733112301006035504030c096c6f63616c686f737430820122300d06092a864886f70d01010105000382010f003082010a0282010100d956440265f27aa5d2a96bd66c74847c2dbeeff3cd08a18ee3e9a862e6f1c2a1e93215270183b7bfd2faca79cbeebafa81fe2f6133c0cdcaaccb7b1a52495459b4cef04399cc72c81fec9a013947bc0c8fc97d1f6fb4d59d71741cdf1cce0079a6fce203c788d9b9ce4d86017fe270e7fcc9a5b8e23175e13baed3a13ca0d093c813bbd43e9bc8440486973f3e9d060c5ef0be3926ac0412bffe439e6c038a3536cc47ce42b9ba3ddc8efabbe565ccaa908eae1e8267b1ad33bb8ad59cf7f62b679ba0a4043dedc2b28425fa35e0c3aa7ce24b643f5e3bb1079a5bd5810882b943e2c3802256e36afdac01560b069c5a07c0582176e2e3848bb3392a856789770203010001a38201113082010d30090603551d1304023000300e0603551d0f0101ff0404030205a0301d0603551d250416301406082b0601050507030106082b0601050507030230270603551d110420301e82096c6f63616c686f7374820b2a2e6c6f63616c686f737487047f000001306806082b06010505070101045c305a302706082b06010505073001861b687474703a2f2f6f6373702e6b617461616e2e696e76616c69642f302f06082b060105050730028623687474703a2f2f63612e6b617461616e2e696e76616c69642f7273612d63612e646572301d0603551d0e0416041456ab2e08deb848a7c973cb5d1b83e5fe034ccf6a301f0603551d23041830168014792baed925baced63d7b514c97401029ef9fbe7f300d06092a864886f70d01010b05000382010100972a98b614b728b79775d8d250481562dc2d5cebdd06eb1a8c68823bd4de9b17d3d7c5a9695aedcf97b73ba37c4d08dc40f0fe5215301b3583549031cd45b6419528e5477c9726c5f76087461cd1e2ae4a71e0ac830c22c7a38fd3e16e7bde25132853c61cf634e2d9eb197d2568cc1a0726db578b94b70d6ab42400d37cfe7b68818b12fb35c0441ed319c4bb1701ae1d079b2f2c9802df7d6023580a852535fdc55733136ca067399b25d1b5d8f6a034db68319c0b88ad1ca3bd7a9a8a0c59a0058dc6b635c9805385e53a6b06894e6782ddfba433d0a2152a0ec51942560c312c0fc80b675374f40a5f475192c67bdce1cc4cb568f3871b3a650b4958493b
+rsa13 client: peer[1] keys subject,issuer,ca,modulus,bits,exponent,pubkey,valid_from,valid_to,fingerprint,fingerprint256,fingerprint512,serialNumber,raw,issuerCertificate
+rsa13 client: peer[1] subject [null proto] {"C":"JP","O":"Kataan","CN":"Kataan Test RSA CA"}
+rsa13 client: peer[1] issuer [null proto] {"C":"JP","O":"Kataan","CN":"Kataan Test RSA CA"}
+rsa13 client: peer[1] ca true
+rsa13 client: peer[1] modulus "AF3A5201EE5538B1B5C45E2C767487870074F3409826B48581A83D0C24DE8A43B66A797C0F3DC4EC534D1853BCC120305E046383DC17A4981EE920376E4349A47B0A947714B55B3240DF60F94E5587E5425E4DCA60154870B9D37A408FC38808398461CC350DABE6ABB2F681578FF5C78977A54BC140A6B6FF504C9CF3C163A7A94579D98355214C3013A49DA71026AB2ABF0190DC2F4FBD4C702CD62D83115F407FAEB42D9AECB6BF14C9586EA48109DEC004768EDC14DCA8668ACB0FEFDAE3657CB0085842A4E46DC1C3D069729A9437FC72152724090CE1AE0EE4E6D26C656B520D884F795D4EEB920A6107EC4635AA3A0C3C3A3E0F55A4F597E5723FD277"
+rsa13 client: peer[1] bits 2048
+rsa13 client: peer[1] exponent "0x10001"
+rsa13 client: peer[1] pubkey Buffer 30820122300d06092a864886f70d01010105000382010f003082010a0282010100af3a5201ee5538b1b5c45e2c767487870074f3409826b48581a83d0c24de8a43b66a797c0f3dc4ec534d1853bcc120305e046383dc17a4981ee920376e4349a47b0a947714b55b3240df60f94e5587e5425e4dca60154870b9d37a408fc38808398461cc350dabe6abb2f681578ff5c78977a54bc140a6b6ff504c9cf3c163a7a94579d98355214c3013a49da71026ab2abf0190dc2f4fbd4c702cd62d83115f407faeb42d9aecb6bf14c9586ea48109dec004768edc14dca8668acb0fefdae3657cb0085842a4e46dc1c3d069729a9437fc72152724090ce1ae0ee4e6d26c656b520d884f795d4eeb920a6107ec4635aa3a0c3c3a3e0f55a4f597e5723fd2770203010001
+rsa13 client: peer[1] valid_from "Dec  7 12:02:58 2026 GMT"
+rsa13 client: peer[1] valid_to "Nov 13 12:02:58 2126 GMT"
+rsa13 client: peer[1] fingerprint "9E:F5:19:1A:8A:EF:E2:B1:9D:42:42:C9:3C:2B:F2:BE:B8:67:14:50"
+rsa13 client: peer[1] fingerprint256 "A3:48:C1:5B:61:E5:81:23:C1:6A:3C:36:AD:69:27:99:59:8D:D8:C9:5D:45:19:5E:FD:89:7A:22:B7:4D:96:32"
+rsa13 client: peer[1] fingerprint512 "E9:7A:1D:86:C4:9E:9F:6F:3C:DD:43:3A:6F:B1:29:41:96:6F:EF:81:B1:39:77:E1:EF:67:4E:BC:5C:2F:7C:79:1C:72:D7:2E:D9:00:BF:29:F2:A4:E5:77:60:B6:D5:E3:15:CE:65:A3:04:71:E3:1A:0E:83:37:7C:14:6D:BB:4F"
+rsa13 client: peer[1] serialNumber "0859B1C36CD6A4FFE777C1E361A59494CF2BA9A4"
+rsa13 client: peer[1] raw Buffer 3082036930820251a00302010202140859b1c36cd6a4ffe777c1e361a59494cf2ba9a4300d06092a864886f70d01010b0500303b310b3009060355040613024a50310f300d060355040a0c064b617461616e311b301906035504030c124b617461616e2054657374205253412043413020170d3236313230373132303235385a180f32313236313131333132303235385a303b310b3009060355040613024a50310f300d060355040a0c064b617461616e311b301906035504030c124b617461616e20546573742052534120434130820122300d06092a864886f70d01010105000382010f003082010a0282010100af3a5201ee5538b1b5c45e2c767487870074f3409826b48581a83d0c24de8a43b66a797c0f3dc4ec534d1853bcc120305e046383dc17a4981ee920376e4349a47b0a947714b55b3240df60f94e5587e5425e4dca60154870b9d37a408fc38808398461cc350dabe6abb2f681578ff5c78977a54bc140a6b6ff504c9cf3c163a7a94579d98355214c3013a49da71026ab2abf0190dc2f4fbd4c702cd62d83115f407faeb42d9aecb6bf14c9586ea48109dec004768edc14dca8668acb0fefdae3657cb0085842a4e46dc1c3d069729a9437fc72152724090ce1ae0ee4e6d26c656b520d884f795d4eeb920a6107ec4635aa3a0c3c3a3e0f55a4f597e5723fd2770203010001a3633061301d0603551d0e04160414792baed925baced63d7b514c97401029ef9fbe7f301f0603551d23041830168014792baed925baced63d7b514c97401029ef9fbe7f300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300d06092a864886f70d01010b05000382010100a7fa51b9258b1330e8aac9f9950689e6b4302da65cf752528796758a986dbb614b2cbc68caaf8dceeb7760567422e3ee13177105861ad8e46403b0455fdc758a5dcd2bbf3fd496bc52738602fc1cca46c506e39c9f45db52be289d6f49c22f8423c930e6654726669ca3f8599123443051ec60d1dc629243ef2a80e04fe5ccc7223c27301a430648db25393817622542a4dd6cae66862eab9d5e76b66fb8f5d1920be5872dbe51c8f8f1bd03e36b9da2214222a5e7ececbd33fdfb3f086c7a9e7f6c804c097a209cec78e88c7ae8e4405911532c76027346f98d2cc1a89c005a8956e521f7b3c108b3d48c39c0c4ed60aba0d5dcfd31f688e6c95b8043ff1177
+rsa13 client: peer[1] issuerCertificate is [1]
+rsa13 client: brief keys subject,issuer,subjectaltname,infoAccess,ca,modulus,bits,exponent,pubkey,valid_from,valid_to,fingerprint,fingerprint256,fingerprint512,ext_key_usage,serialNumber,raw issuerCertificate false
+rsa13 client: own Kataan Test Client 5F:25:0B:F7:FD:F8:A0:D2:89:49:D8:48:C5:33:C6:C7:AF:54:54:F7:CC:DE:E8:E7:A4:9F:65:7A:B5:BD:D8:C8
+rsa13 client: x509 true O=Kataan/CN=Kataan Test Client
+rsa13 client: peer x509 true C=JP/O=Kataan/OU=Tests/CN=localhost true
+rsa13 client: ekm(0 args) ERR_INVALID_ARG_TYPE The "length" argument must be of type number. Received undefined
+rsa13 client: ekm(1 args) ERR_INVALID_ARG_TYPE The "label" argument must be of type string. Received undefined
+rsa13 client: ekm(3 args) ERR_INVALID_ARG_TYPE The "context" argument must be an instance of Buffer, TypedArray, or DataView. Received type string ('ctx')
+rsa13 client: renegotiate throws ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received type number (1)
+rsa13 client: renegotiate throws ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type number (1)
+rsa13 client: renegotiate false
+rsa13 client: ekm true 32
+rsa13 client: ekm other label differs true
+rsa13 client: renegotiate callback ERR_SSL_WRONG_SSL_VERSION error:0A00010A:SSL routines::wrong ssl version
+ec12 server: protocol TLSv1.2
+ec12 server: cipher {"name":"ECDHE-ECDSA-AES256-GCM-SHA384","standardName":"TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384","version":"TLSv1.2"}
+ec12 server: ephemeral null
+ec12 server: peer[0] keys 
+ec12 server: peer[0] no issuerCertificate
+ec12 server: brief keys  issuerCertificate false
+ec12 server: own localhost AD:D3:E0:0B:1B:DA:7E:76:75:AB:D5:E4:1F:1F:05:05:60:EE:0D:38:03:A2:79:EA:2C:F1:8D:EF:E9:16:EF:EF
+ec12 server: x509 true CN=localhost
+ec12 server: peer x509 false undefined undefined
+ec12 server: ekm(0 args) ERR_INVALID_ARG_TYPE The "length" argument must be of type number. Received undefined
+ec12 server: ekm(1 args) ERR_INVALID_ARG_TYPE The "label" argument must be of type string. Received undefined
+ec12 server: ekm(3 args) ERR_INVALID_ARG_TYPE The "context" argument must be an instance of Buffer, TypedArray, or DataView. Received type string ('ctx')
+ec12 server: authorized false null
+ec12 server: getSession true true
+ec12 server: ekm matches client true
+ec12 client: ekm before handshake ERR_TLS_INVALID_STATE TLS socket connection must be securely established
+ec12 client: protocol TLSv1.2
+ec12 client: cipher {"name":"ECDHE-ECDSA-AES256-GCM-SHA384","standardName":"TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384","version":"TLSv1.2"}
+ec12 client: ephemeral {"type":"ECDH","name":"X25519","size":253}
+ec12 client: peer[0] keys subject,issuer,subjectaltname,ca,bits,pubkey,asn1Curve,nistCurve,valid_from,valid_to,fingerprint,fingerprint256,fingerprint512,ext_key_usage,serialNumber,raw,issuerCertificate
+ec12 client: peer[0] subject [null proto] {"CN":"localhost"}
+ec12 client: peer[0] issuer [null proto] {"CN":"Kataan Test CA"}
+ec12 client: peer[0] subjectaltname "DNS:localhost, IP Address:127.0.0.1"
+ec12 client: peer[0] ca false
+ec12 client: peer[0] bits 256
+ec12 client: peer[0] pubkey Buffer 04958f01a671210f406d78689a5c65d9c7fbebd5dfe74de2509b1406ae4bcc04b0c7634ff9a85ba0c382966d870fbd72d46b44ee9a02d7d772887ab0c837988bcf
+ec12 client: peer[0] asn1Curve "prime256v1"
+ec12 client: peer[0] nistCurve "P-256"
+ec12 client: peer[0] valid_from "Dec  6 14:39:06 2026 GMT"
+ec12 client: peer[0] valid_to "Nov 12 14:39:06 2126 GMT"
+ec12 client: peer[0] fingerprint "15:8E:70:63:14:60:79:83:12:52:6D:25:46:65:8E:F6:31:E5:18:BC"
+ec12 client: peer[0] fingerprint256 "AD:D3:E0:0B:1B:DA:7E:76:75:AB:D5:E4:1F:1F:05:05:60:EE:0D:38:03:A2:79:EA:2C:F1:8D:EF:E9:16:EF:EF"
+ec12 client: peer[0] fingerprint512 "E9:73:10:94:CA:B7:1C:D6:5A:E2:7C:B0:B3:81:EC:57:39:29:C2:4C:41:ED:CD:D4:4F:19:0E:BB:4B:1E:E0:47:1D:FE:37:1E:AD:51:20:68:FB:77:85:5C:31:0A:93:81:38:AA:03:C2:48:57:A3:7F:A9:36:3C:C0:1F:10:8D:59"
+ec12 client: peer[0] ext_key_usage ["1.3.6.1.5.5.7.3.1"]
+ec12 client: peer[0] serialNumber "50B9C47C80B9E73EF9AF9B43C2BCD84AD3732EED"
+ec12 client: peer[0] raw Buffer 308201be30820164a003020102021450b9c47c80b9e73ef9af9b43c2bcd84ad3732eed300a06082a8648ce3d04030230193117301506035504030c0e4b617461616e20546573742043413020170d3236313230363134333930365a180f32313236313131323134333930365a30143112301006035504030c096c6f63616c686f73743059301306072a8648ce3d020106082a8648ce3d03010703420004958f01a671210f406d78689a5c65d9c7fbebd5dfe74de2509b1406ae4bcc04b0c7634ff9a85ba0c382966d870fbd72d46b44ee9a02d7d772887ab0c837988bcfa3818c308189301a0603551d110413301182096c6f63616c686f737487047f00000130090603551d1304023000300b0603551d0f04040302078030130603551d25040c300a06082b06010505070301301d0603551d0e041604147ecd67ded6aa7e16d83d77fb0fcb0333235750f3301f0603551d23041830168014c22380e2f1306bb50cab325763ad6cf2bd8cb99d300a06082a8648ce3d0403020348003045022100a59d0feaf18b318ca2e7cc4a5e225a271295f6c113d02c5a61c51fa1c176cb9f02204ab456c46bbcc9f32e7e95c623df566d2f0c718afeb35c465f3d5c52a1443825
+ec12 client: peer[1] keys subject,issuer,ca,bits,pubkey,asn1Curve,nistCurve,valid_from,valid_to,fingerprint,fingerprint256,fingerprint512,serialNumber,raw,issuerCertificate
+ec12 client: peer[1] subject [null proto] {"CN":"Kataan Test CA"}
+ec12 client: peer[1] issuer [null proto] {"CN":"Kataan Test CA"}
+ec12 client: peer[1] ca true
+ec12 client: peer[1] bits 256
+ec12 client: peer[1] pubkey Buffer 04b97473afaa59e59958012a286e088ba1d7b8f269527eee53e6a1580c06fce46c67e7cb8308a3e998e749fed292ec7f41b1dec072f327153cdaf15baa6aea1f7b
+ec12 client: peer[1] asn1Curve "prime256v1"
+ec12 client: peer[1] nistCurve "P-256"
+ec12 client: peer[1] valid_from "Dec  6 14:39:06 2026 GMT"
+ec12 client: peer[1] valid_to "Nov 12 14:39:06 2126 GMT"
+ec12 client: peer[1] fingerprint "C6:DA:AB:9A:B4:E1:98:B9:A6:A4:DD:95:3B:85:10:53:90:17:AE:C8"
+ec12 client: peer[1] fingerprint256 "0D:50:E0:BE:B8:40:DE:89:34:00:1B:8B:5A:3D:26:60:02:78:96:4C:09:2C:86:69:7B:FE:8D:B7:C6:A5:EE:04"
+ec12 client: peer[1] fingerprint512 "74:7F:3C:7B:27:4C:D2:F8:00:54:10:A1:F8:36:3F:9C:59:0C:4D:AD:5D:61:73:B9:C6:72:BF:0B:CE:E8:01:DC:43:A7:9E:69:3A:15:67:90:5B:72:CD:82:64:C1:C4:06:46:68:0D:A8:03:EE:D3:77:3C:70:33:45:32:00:F6:0B"
+ec12 client: peer[1] serialNumber "1E8A63D0530447F0C75201A63E30EA33E627CA86"
+ec12 client: peer[1] raw Buffer 3082019a3082013fa00302010202141e8a63d0530447f0c75201a63e30ea33e627ca86300a06082a8648ce3d04030230193117301506035504030c0e4b617461616e20546573742043413020170d3236313230363134333930365a180f32313236313131323134333930365a30193117301506035504030c0e4b617461616e20546573742043413059301306072a8648ce3d020106082a8648ce3d03010703420004b97473afaa59e59958012a286e088ba1d7b8f269527eee53e6a1580c06fce46c67e7cb8308a3e998e749fed292ec7f41b1dec072f327153cdaf15baa6aea1f7ba3633061301d0603551d0e04160414c22380e2f1306bb50cab325763ad6cf2bd8cb99d301f0603551d23041830168014c22380e2f1306bb50cab325763ad6cf2bd8cb99d300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300a06082a8648ce3d040302034900304602210086424b7ad20fa7ffecdcfb323a8df21ada90164835bd262d98eefaa5ebb50906022100fb0a61f1066436da802b2adfd3e80527af92cb4fe9305ddd2c65ed7a99f80c25
+ec12 client: peer[1] issuerCertificate is [1]
+ec12 client: brief keys subject,issuer,subjectaltname,ca,bits,pubkey,asn1Curve,nistCurve,valid_from,valid_to,fingerprint,fingerprint256,fingerprint512,ext_key_usage,serialNumber,raw issuerCertificate false
+ec12 client: own {}
+ec12 client: x509 false undefined
+ec12 client: peer x509 true CN=localhost true
+ec12 client: ekm(0 args) ERR_INVALID_ARG_TYPE The "length" argument must be of type number. Received undefined
+ec12 client: ekm(1 args) ERR_INVALID_ARG_TYPE The "label" argument must be of type string. Received undefined
+ec12 client: ekm(3 args) ERR_INVALID_ARG_TYPE The "context" argument must be an instance of Buffer, TypedArray, or DataView. Received type string ('ctx')
+ec12 client: ekm true 32
+ec12 client: ekm other label differs true
+unverified server: protocol TLSv1.3
+unverified server: cipher {"name":"TLS_AES_256_GCM_SHA384","standardName":"TLS_AES_256_GCM_SHA384","version":"TLSv1.3"}
+unverified server: ephemeral null
+unverified server: peer[0] keys 
+unverified server: peer[0] no issuerCertificate
+unverified server: brief keys  issuerCertificate false
+unverified server: own localhost AD:D3:E0:0B:1B:DA:7E:76:75:AB:D5:E4:1F:1F:05:05:60:EE:0D:38:03:A2:79:EA:2C:F1:8D:EF:E9:16:EF:EF
+unverified server: x509 true CN=localhost
+unverified server: peer x509 false undefined undefined
+unverified server: ekm(0 args) ERR_INVALID_ARG_TYPE The "length" argument must be of type number. Received undefined
+unverified server: ekm(1 args) ERR_INVALID_ARG_TYPE The "label" argument must be of type string. Received undefined
+unverified server: ekm(3 args) ERR_INVALID_ARG_TYPE The "context" argument must be an instance of Buffer, TypedArray, or DataView. Received type string ('ctx')
+unverified server: renegotiate throws ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received type number (1)
+unverified server: renegotiate throws ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type number (1)
+unverified server: renegotiate false
+unverified server: authorized false null
+unverified server: getSession true true
+unverified server: renegotiate callback ERR_SSL_WRONG_SSL_VERSION error:0A00010A:SSL routines::wrong ssl version
+unverified server: ekm matches client true
+unverified client: ekm before handshake ERR_TLS_INVALID_STATE TLS socket connection must be securely established
+unverified client: protocol TLSv1.3
+unverified client: cipher {"name":"TLS_AES_256_GCM_SHA384","standardName":"TLS_AES_256_GCM_SHA384","version":"TLSv1.3"}
+unverified client: ephemeral {"type":"ECDH","name":"secp384r1","size":384}
+unverified client: peer[0] keys subject,issuer,subjectaltname,ca,bits,pubkey,asn1Curve,nistCurve,valid_from,valid_to,fingerprint,fingerprint256,fingerprint512,ext_key_usage,serialNumber,raw
+unverified client: peer[0] subject [null proto] {"CN":"localhost"}
+unverified client: peer[0] issuer [null proto] {"CN":"Kataan Test CA"}
+unverified client: peer[0] subjectaltname "DNS:localhost, IP Address:127.0.0.1"
+unverified client: peer[0] ca false
+unverified client: peer[0] bits 256
+unverified client: peer[0] pubkey Buffer 04958f01a671210f406d78689a5c65d9c7fbebd5dfe74de2509b1406ae4bcc04b0c7634ff9a85ba0c382966d870fbd72d46b44ee9a02d7d772887ab0c837988bcf
+unverified client: peer[0] asn1Curve "prime256v1"
+unverified client: peer[0] nistCurve "P-256"
+unverified client: peer[0] valid_from "Dec  6 14:39:06 2026 GMT"
+unverified client: peer[0] valid_to "Nov 12 14:39:06 2126 GMT"
+unverified client: peer[0] fingerprint "15:8E:70:63:14:60:79:83:12:52:6D:25:46:65:8E:F6:31:E5:18:BC"
+unverified client: peer[0] fingerprint256 "AD:D3:E0:0B:1B:DA:7E:76:75:AB:D5:E4:1F:1F:05:05:60:EE:0D:38:03:A2:79:EA:2C:F1:8D:EF:E9:16:EF:EF"
+unverified client: peer[0] fingerprint512 "E9:73:10:94:CA:B7:1C:D6:5A:E2:7C:B0:B3:81:EC:57:39:29:C2:4C:41:ED:CD:D4:4F:19:0E:BB:4B:1E:E0:47:1D:FE:37:1E:AD:51:20:68:FB:77:85:5C:31:0A:93:81:38:AA:03:C2:48:57:A3:7F:A9:36:3C:C0:1F:10:8D:59"
+unverified client: peer[0] ext_key_usage ["1.3.6.1.5.5.7.3.1"]
+unverified client: peer[0] serialNumber "50B9C47C80B9E73EF9AF9B43C2BCD84AD3732EED"
+unverified client: peer[0] raw Buffer 308201be30820164a003020102021450b9c47c80b9e73ef9af9b43c2bcd84ad3732eed300a06082a8648ce3d04030230193117301506035504030c0e4b617461616e20546573742043413020170d3236313230363134333930365a180f32313236313131323134333930365a30143112301006035504030c096c6f63616c686f73743059301306072a8648ce3d020106082a8648ce3d03010703420004958f01a671210f406d78689a5c65d9c7fbebd5dfe74de2509b1406ae4bcc04b0c7634ff9a85ba0c382966d870fbd72d46b44ee9a02d7d772887ab0c837988bcfa3818c308189301a0603551d110413301182096c6f63616c686f737487047f00000130090603551d1304023000300b0603551d0f04040302078030130603551d25040c300a06082b06010505070301301d0603551d0e041604147ecd67ded6aa7e16d83d77fb0fcb0333235750f3301f0603551d23041830168014c22380e2f1306bb50cab325763ad6cf2bd8cb99d300a06082a8648ce3d0403020348003045022100a59d0feaf18b318ca2e7cc4a5e225a271295f6c113d02c5a61c51fa1c176cb9f02204ab456c46bbcc9f32e7e95c623df566d2f0c718afeb35c465f3d5c52a1443825
+unverified client: peer[0] no issuerCertificate
+unverified client: brief keys subject,issuer,subjectaltname,ca,bits,pubkey,asn1Curve,nistCurve,valid_from,valid_to,fingerprint,fingerprint256,fingerprint512,ext_key_usage,serialNumber,raw issuerCertificate false
+unverified client: own {}
+unverified client: x509 false undefined
+unverified client: peer x509 true CN=localhost true
+unverified client: ekm(0 args) ERR_INVALID_ARG_TYPE The "length" argument must be of type number. Received undefined
+unverified client: ekm(1 args) ERR_INVALID_ARG_TYPE The "label" argument must be of type string. Received undefined
+unverified client: ekm(3 args) ERR_INVALID_ARG_TYPE The "context" argument must be an instance of Buffer, TypedArray, or DataView. Received type string ('ctx')
+unverified client: renegotiate throws ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received type number (1)
+unverified client: renegotiate throws ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type number (1)
+unverified client: renegotiate false
+unverified client: ekm true 32
+unverified client: ekm other label differs true
+unverified client: renegotiate callback ERR_SSL_WRONG_SSL_VERSION error:0A00010A:SSL routines::wrong ssl version
+wrapped client protocol TLSv1.3 ephemeral {"type":"ECDH","name":"X25519","size":253}
+wrapped client peer localhost bits 2048 exponent 0x10001 issuer Kataan Test RSA CA root loops true
+wrapped server own localhost 2048 x509 true ephemeral null session true
+wrapped server ekm matches client true 40
+done
