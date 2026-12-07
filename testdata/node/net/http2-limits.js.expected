@@ -11,7 +11,13 @@
 server frameError 1 6 3
 --- maxSessionMemory
 accepted some true but not all true first refused is the first not accepted true
+about as many as Node true
 refused: ERR_HTTP2_STREAM_ERROR Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM true
+--- maxSessionRejectedStreams
+client goaway 2 naming the stream refused last true
+client error ERR_HTTP2_SESSION_ERROR Session closed with error code 2
+refused with ENHANCE_YOUR_CALM 5 every stream failed true
+server session error ERR_HTTP2_ERROR The user callback function failed
 --- peerMaxConcurrentStreams
 before connect undefined
 after the server's SETTINGS 2

@@ -1,7 +1,7 @@
 // node:http2 limits: received header lists over `maxHeaderListSize` /
 // `maxHeaderListPairs` (refused with ENHANCE_YOUR_CALM), header blocks over
 // `maxSendHeaderBlockLength` (`frameError`), `maxSessionMemory` refusing
-// new streams, `peerMaxConcurrentStreams` until the peer's SETTINGS,
+// new streams (about where Node does) and `maxSessionRejectedStreams`, `peerMaxConcurrentStreams` until the peer's SETTINGS,
 // `paddingStrategy` (observed by a hand-written peer on a raw socket), and
 // `unknownProtocolTimeout`'s validation. Prints only what does not depend
 // on ports or timing.
@@ -103,9 +103,49 @@ async function sessionMemory() {
   // Every stream is either refused or with the server.
   while (accepted + refused < N) await new Promise((resolve) => setTimeout(resolve, 20));
   console.log("accepted some", accepted > 1000, "but not all", accepted < N, "first refused is the first not accepted", firstRefused === accepted);
+  // (Node 22 takes 1717 here: each stream and the session itself count
+  // what its allocations take, which only approximately carries over.)
+  console.log("about as many as Node", Math.abs(accepted - 1717) <= 17);
   for (const [k, v] of codes) console.log("refused:", k, v === N - accepted);
   reqs.forEach((r) => r.close());
   client.destroy();
+  await new Promise((resolve) => server.close(resolve));
+}
+
+// Past `maxSessionRejectedStreams` refusals (Node refuses two more than
+// it), the session fails: GOAWAY INTERNAL_ERROR naming the stream refused
+// last.
+async function rejectedStreams() {
+  console.log("--- maxSessionRejectedStreams");
+  const N = 2000, R = 3;
+  const server = http2.createServer({ maxSessionMemory: 1, maxSessionRejectedStreams: R });
+  let accepted = 0;
+  server.on("stream", (stream) => {
+    accepted++;
+    stream.on("error", () => {});
+  });
+  const serverLog = [];
+  const serverClosed = new Promise((resolve) => server.on("session", (s) => {
+    s.on("error", (e) => serverLog.push("server session error " + e.code + " " + e.message));
+    s.on("close", resolve);
+  }));
+  const port = await listen(server);
+  const client = http2.connect("http://127.0.0.1:" + port);
+  client.on("error", (e) => console.log("client error", e.code, e.message));
+  client.on("goaway", (c, last) => console.log("client goaway", c, "naming the stream refused last", last === 2 * (accepted + R + 3) - 1));
+  let calm = 0, errors = 0, closed = 0;
+  for (let i = 0; i < N; i++) {
+    const req = client.request({ ":path": "/" + i }, { endStream: false });
+    req.on("error", (e) => {
+      errors++;
+      if (req.rstCode === http2.constants.NGHTTP2_ENHANCE_YOUR_CALM) calm++;
+    });
+    req.on("close", () => closed++);
+  }
+  while (closed < N) await new Promise((resolve) => setTimeout(resolve, 20));
+  await serverClosed;
+  console.log("refused with ENHANCE_YOUR_CALM", calm, "every stream failed", errors === N);
+  serverLog.forEach((l) => console.log(l));
   await new Promise((resolve) => server.close(resolve));
 }
 
@@ -182,6 +222,7 @@ async function padding() {
 (async () => {
   await headerLimits();
   await sessionMemory();
+  await rejectedStreams();
   await peerMaxConcurrent();
   await padding();
   console.log("done");

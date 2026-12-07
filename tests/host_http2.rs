@@ -87,8 +87,9 @@ fn http2_extensions() {
     assert_eq!(run("http2-ext.js"), expected("http2-ext.js"));
 }
 
-/// Header list and header block limits, `maxSessionMemory`,
-/// `peerMaxConcurrentStreams`, `paddingStrategy`.
+/// Header list and header block limits, `maxSessionMemory` (about where
+/// Node refuses) and `maxSessionRejectedStreams`, `peerMaxConcurrentStreams`,
+/// `paddingStrategy`.
 #[test]
 fn http2_limits() {
     assert_eq!(run("http2-limits.js"), expected("http2-limits.js"));
@@ -98,4 +99,26 @@ fn http2_limits() {
 #[test]
 fn http2_shutdown() {
     assert_eq!(run("http2-shutdown.js"), expected("http2-shutdown.js"));
+}
+
+/// The wire as a raw-socket peer sees it: END_STREAM folded into the last
+/// DATA frame (or not) for each way a response or request ends, and the
+/// padding strategies with `selectPadding`.
+#[test]
+fn http2_wire() {
+    assert_eq!(run("http2-wire.js"), expected("http2-wire.js"));
+}
+
+/// Stream priorities as Node 22 has them: the options validated, then
+/// ignored both ways; malformed PRIORITY frames and self-dependencies.
+#[test]
+fn http2_priority() {
+    assert_eq!(run("http2-priority.js"), expected("http2-priority.js"));
+}
+
+/// Server push past the client's `maxConcurrentStreams`: responses held
+/// back on the server, promises refused on the client.
+#[test]
+fn http2_push_limit() {
+    assert_eq!(run("http2-push-limit.js"), expected("http2-push-limit.js"));
 }

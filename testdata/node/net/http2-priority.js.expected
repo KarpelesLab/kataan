@@ -1,0 +1,69 @@
+--- validation
+request {"weight":"x"} TypeError ERR_INVALID_ARG_TYPE: The "options.weight" property must be of type number. Received type string ('x')
+request {"weight":0} ok (object)
+request {"weight":300} ok (object)
+request {"weight":1.5} ok (object)
+request {"weight":null} ok (object)
+request {"weight":{}} TypeError ERR_INVALID_ARG_TYPE: The "options.weight" property must be of type number. Received an instance of Object
+request {"parent":"x"} TypeError ERR_INVALID_ARG_TYPE: The "options.parent" property must be of type number. Received type string ('x')
+request {"parent":-1} RangeError ERR_OUT_OF_RANGE: The value of "options.parent" is out of range. It must be >= 0. Received -1
+request {"parent":null} RangeError ERR_OUT_OF_RANGE: The value of "options.parent" is out of range. It must be >= 0. Received NaN
+request {"parent":1.5} ok (object)
+request {"parent":2147483648} ok (object)
+request {"parent":-1099511627776} RangeError ERR_OUT_OF_RANGE: The value of "options.parent" is out of range. It must be >= 0. Received -1_099_511_627_776
+request {"exclusive":1} TypeError ERR_INVALID_ARG_TYPE: The "options.exclusive" property must be of type boolean. Received type number (1)
+request {"exclusive":"x"} TypeError ERR_INVALID_ARG_TYPE: The "options.exclusive" property must be of type boolean. Received type string ('x')
+request {"silent":1} TypeError ERR_INVALID_ARG_TYPE: The "options.silent" property must be of type boolean. Received type number (1)
+request {"weight":"x","parent":"x"} TypeError ERR_INVALID_ARG_TYPE: The "options.weight" property must be of type number. Received type string ('x')
+request {"parent":"x","exclusive":1} TypeError ERR_INVALID_ARG_TYPE: The "options.parent" property must be of type number. Received type string ('x')
+request {"exclusive":1,"silent":1} TypeError ERR_INVALID_ARG_TYPE: The "options.exclusive" property must be of type boolean. Received type number (1)
+request {"silent":1,"weight":"x"} TypeError ERR_INVALID_ARG_TYPE: The "options.weight" property must be of type number. Received type string ('x')
+request {"weight":1,"parent":0,"exclusive":true,"silent":true} ok (object)
+priority while pending ok true
+priority while pending, bad TypeError ERR_INVALID_ARG_TYPE: The "options.weight" property must be of type number. Received type string ('5')
+priority undefined ok
+priority null TypeError ERR_INVALID_ARG_TYPE: The "options" argument must be of type object. Received null
+priority 1 TypeError ERR_INVALID_ARG_TYPE: The "options" argument must be of type object. Received type number (1)
+priority "x" TypeError ERR_INVALID_ARG_TYPE: The "options" argument must be of type object. Received type string ('x')
+priority [] TypeError ERR_INVALID_ARG_TYPE: The "options" argument must be of type object. Received an instance of Array
+priority {} ok
+priority {"weight":"x"} TypeError ERR_INVALID_ARG_TYPE: The "options.weight" property must be of type number. Received type string ('x')
+priority {"weight":0} ok
+priority {"weight":300} ok
+priority {"weight":1.5} ok
+priority {"weight":null} ok
+priority {"weight":{}} TypeError ERR_INVALID_ARG_TYPE: The "options.weight" property must be of type number. Received an instance of Object
+priority {"parent":"x"} TypeError ERR_INVALID_ARG_TYPE: The "options.parent" property must be of type number. Received type string ('x')
+priority {"parent":-1} RangeError ERR_OUT_OF_RANGE: The value of "options.parent" is out of range. It must be >= 0. Received -1
+priority {"parent":null} RangeError ERR_OUT_OF_RANGE: The value of "options.parent" is out of range. It must be >= 0. Received NaN
+priority {"parent":1.5} ok
+priority {"parent":2147483648} ok
+priority {"parent":-1099511627776} RangeError ERR_OUT_OF_RANGE: The value of "options.parent" is out of range. It must be >= 0. Received -1_099_511_627_776
+priority {"exclusive":1} TypeError ERR_INVALID_ARG_TYPE: The "options.exclusive" property must be of type boolean. Received type number (1)
+priority {"exclusive":"x"} TypeError ERR_INVALID_ARG_TYPE: The "options.exclusive" property must be of type boolean. Received type string ('x')
+priority {"silent":1} TypeError ERR_INVALID_ARG_TYPE: The "options.silent" property must be of type boolean. Received type number (1)
+priority {"weight":"x","parent":"x"} TypeError ERR_INVALID_ARG_TYPE: The "options.weight" property must be of type number. Received type string ('x')
+priority {"parent":"x","exclusive":1} TypeError ERR_INVALID_ARG_TYPE: The "options.parent" property must be of type number. Received type string ('x')
+priority {"exclusive":1,"silent":1} TypeError ERR_INVALID_ARG_TYPE: The "options.exclusive" property must be of type boolean. Received type number (1)
+priority {"silent":1,"weight":"x"} TypeError ERR_INVALID_ARG_TYPE: The "options.weight" property must be of type number. Received type string ('x')
+priority {"weight":1,"parent":0,"exclusive":true,"silent":true} ok
+priority {"parent":15} ok
+priority after close Error ERR_HTTP2_INVALID_STREAM: The stream has been destroyed
+--- sent by a client
+a weight 16 sumDependencyWeight 0 b weight 16 sumDependencyWeight 0
+HEADERS 1 flags 5
+HEADERS 3 flags 5
+--- received by a server
+HEADERS with a priority: HEADERS 1, HEADERS 31
+  stream 1 weight 16 sumDependencyWeight 0
+  stream 31 weight 16 sumDependencyWeight 0
+PRIORITY frames: HEADERS 1, HEADERS 31
+  stream 1 weight 16 sumDependencyWeight 0
+  stream 31 weight 16 sumDependencyWeight 0
+PRIORITY before its stream: HEADERS 31
+  stream 31 weight 16 sumDependencyWeight 0
+PRIORITY of 4 octets: GOAWAY last 0 code 6
+PRIORITY of 6 octets: GOAWAY last 0 code 6
+HEADERS depending on themselves: GOAWAY last 0 code 2
+  session error ERR_HTTP2_ERROR Protocol error
+done

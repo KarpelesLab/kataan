@@ -1,0 +1,81 @@
+--- a server pushing 5 past a limit of 2, the pushes staying open
+client got PUSH_PROMISE 1 promised 2
+client got PUSH_PROMISE 1 promised 4
+client got PUSH_PROMISE 1 promised 6
+client got PUSH_PROMISE 1 promised 8
+client got PUSH_PROMISE 1 promised 10
+client got HEADERS 1
+client got HEADERS 2
+client got HEADERS 4
+client got DATA 2
+client got DATA 4
+client got HEADERS 6
+client got DATA 6
+server: push 0 id 2 state 3 localClose 0 remoteClose 1
+server: push 1 id 4 state 3 localClose 0 remoteClose 1
+server: push 2 id 6 state 3 localClose 0 remoteClose 1
+server: push 3 id 8 state 3 localClose 0 remoteClose 1
+server: push 4 id 10 state 3 localClose 0 remoteClose 1
+server: at ping: 2 state 6 localClose 0 remoteClose 1, 4 state 6 localClose 0 remoteClose 1, 6 state 3 localClose 0 remoteClose 1, 8 state 3 localClose 0 remoteClose 1, 10 state 3 localClose 0 remoteClose 1
+server: push 2 close 8
+server: at ping: 2 closed, 4 state 6 localClose 0 remoteClose 1, 6 state 6 localClose 0 remoteClose 1, 8 state 3 localClose 0 remoteClose 1, 10 state 3 localClose 0 remoteClose 1
+server: push 4 close 8
+server: push 6 close 8
+server: push 8 close 8
+server: push 10 close 8
+--- a server pushing 5 past a limit of 2, the pushes ending at once
+client got PUSH_PROMISE 1 promised 2
+client got PUSH_PROMISE 1 promised 4
+client got PUSH_PROMISE 1 promised 6
+client got PUSH_PROMISE 1 promised 8
+client got PUSH_PROMISE 1 promised 10
+client got HEADERS 1
+client got HEADERS 2
+client got HEADERS 4
+client got DATA 2 END_STREAM
+client got HEADERS 6
+client got DATA 4 END_STREAM
+client got HEADERS 8
+client got DATA 6 END_STREAM
+client got HEADERS 10
+client got DATA 8 END_STREAM
+client got DATA 10 END_STREAM
+client got DATA 1 END_STREAM
+server: push 0 id 2 state 3 localClose 0 remoteClose 1
+server: push 1 id 4 state 3 localClose 0 remoteClose 1
+server: push 2 id 6 state 3 localClose 0 remoteClose 1
+server: push 3 id 8 state 3 localClose 0 remoteClose 1
+server: push 4 id 10 state 3 localClose 0 remoteClose 1
+server: push 2 close 0
+server: push 4 close 0
+server: push 6 close 0
+server: push 8 close 0
+server: push 10 close 0
+server: at ping: 2 closed, 4 closed, 6 closed, 8 closed, 10 closed
+--- a client allowing 2 concurrent streams, promised 5
+client: pushed 2 /
+client: push response on 2
+client: push 2 close 0
+server got RST_STREAM 4 code 11
+server got RST_STREAM 6 code 11
+server got RST_STREAM 8 code 11
+server got RST_STREAM 10 code 11
+server got GOAWAY 0 last 10 code 0
+server got GOAWAY 0 last 10 code 0
+--- a client allowing 0 concurrent streams, promised 5
+server got RST_STREAM 2 code 11
+server got RST_STREAM 4 code 11
+server got RST_STREAM 6 code 11
+server got RST_STREAM 8 code 11
+server got RST_STREAM 10 code 11
+server got GOAWAY 0 last 10 code 0
+server got GOAWAY 0 last 10 code 0
+--- node:http2 on both ends, 6 pushes past a limit of 2
+client got 2 /p0=push 0
+server: push 2 close 0
+server: push 4 close 0
+server: push 6 close 0
+server: push 8 close 0
+server: push 10 close 0
+server: push 12 close 0
+done

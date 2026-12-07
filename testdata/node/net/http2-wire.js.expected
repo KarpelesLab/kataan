@@ -1,0 +1,37 @@
+--- server responses
+end(body): H D5+ES
+write, end(body): H D1 D1+ES
+write, end(): H D1+ES
+write, end() on the next tick: H D1 D0+ES
+write, end() on an immediate: H D1 D0+ES
+write, end() later: H D1 D0+ES
+write, end(body) from its callback: H D1 D1+ES
+end(): H D0+ES
+endStream: H+ES
+respond, end(body) later: H D1+ES
+trailers: H D4 H+ES
+trailers, no body: H H+ES
+past the windows: H D16384 D16384 D16384 D16383 D4465+ES
+compat res.end(body): H D6 D0+ES
+--- client requests
+GET: H+ES
+endStream: true: H+ES
+end(body): H D4+ES
+write, end(): H D2+ES
+write, end() later: H D2 D0+ES
+end(): H D0+ES
+--- padding
+CALLBACK is ALIGNED: true
+paddingStrategy CALLBACK: HEADERS padded true aligned true; DATA flags 9 length 7 pad 1
+paddingStrategy ALIGNED: HEADERS padded true aligned true; DATA flags 9 length 7 pad 1
+paddingStrategy 3: HEADERS padded false aligned false; DATA flags 1 length 5 pad -1
+paddingStrategy -1: HEADERS padded false aligned false; DATA flags 1 length 5 pad -1
+paddingStrategy 2.5: HEADERS padded true aligned false; DATA flags 9 length 261 pad 255
+paddingStrategy '2': HEADERS padded false aligned false; DATA flags 1 length 5 pad -1
+paddingStrategy none: HEADERS padded false aligned false; DATA flags 1 length 5 pad -1
+selectPadding calls 0
+{"selectPadding":1} accepted
+{"selectPadding":"x"} accepted
+{"paddingStrategy":"x"} accepted
+{"paddingStrategy":99} accepted
+done
