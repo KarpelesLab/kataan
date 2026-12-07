@@ -703,10 +703,10 @@ pub(super) fn take_deopt(ctx: &mut Ctx) -> Option<(usize, alloc::vec::Vec<(usize
     ctx.jit_rt.deopt.take()
 }
 
-/// Places the engine-thrown error a compiled helper left pending (made
-/// while it ran the op it noted last, `Realm::vm_site`) at that op, as the
-/// interpreter's unwinding does for its own ops (`Realm::patch_stack_site`,
-/// which also names the expression at fault in its message).
+/// Names the expression at fault in the message of the engine-thrown error
+/// a compiled helper left pending, made while it ran the op it noted last
+/// (`Realm::vm_site`, where its stack was captured), as the interpreter's
+/// unwinding does for its own ops (`Realm::patch_thrown_message`).
 #[cold]
 fn patch_pending_site(ctx: &mut Ctx) {
     if ctx.realm.vm_stack_patch.is_none() {
@@ -714,7 +714,7 @@ fn patch_pending_site(ctx: &mut Ctx) {
     }
     if let Some(VmError::Thrown(v)) = &ctx.jit_pending_fault {
         let (v, site) = (*v, ctx.realm.vm_site);
-        ctx.realm.patch_stack_site(v, site);
+        ctx.realm.patch_thrown_message(v, site);
     }
 }
 
@@ -2709,11 +2709,14 @@ pub(super) fn register_body(id: usize, j: &Rc<crate::jit::JitProto>) {
     });
 }
 
-/// Where an activation of function `caller` is that entered function
-/// `callee` with a compiled native call (which notes no site): the pc of
-/// its one compiled call site that has entered `callee` (`None` when there
-/// is no such site, or several).
-pub(crate) fn caller_site_of(caller: u32, callee: u32) -> Option<usize> {
+/// Where the compiled bodies of function `caller` entered function `callee`
+/// with a compiled native call (which notes no site): their call op that
+/// has (`None` when there is none) — its pc in `caller`'s bytecode when
+/// every such op is at one (`None` for one a callee's body inlined there),
+/// its site word when there is one such op, and what a stack trace reads
+/// of it (the body's window size, a method call's receiver register,
+/// whether it constructs).
+pub(crate) fn caller_site(caller: u32, callee: u32) -> Option<super::stack_trace::CallerSite> {
     let bodies: alloc::vec::Vec<Rc<crate::jit::JitProto>> = BODIES.with(|b| {
         b.borrow()
             .values()
@@ -2721,23 +2724,63 @@ pub(crate) fn caller_site_of(caller: u32, callee: u32) -> Option<usize> {
             .filter_map(|e| e.2.upgrade())
             .collect()
     });
-    let mut found = None;
+    let mut out: Option<super::stack_trace::CallerSite> = None;
+    let mut pc_ok = true;
     for j in bodies {
+        let lo = j.bytecode_span().map(|s| s.0);
         for body_pc in j.call_pcs_to(callee) {
             let pc = j.orig_pc(body_pc);
-            if pc == usize::MAX || found.is_some_and(|f| f != pc) {
-                return None;
+            let pc = (pc != usize::MAX).then(|| u32::try_from(pc).ok()).flatten();
+            let word = lo.map_or(0, |lo| {
+                (lo + body_pc * core::mem::size_of::<Op>()) as u64 | 1
+            });
+            match &mut out {
+                None => {
+                    let (recv, construct) = match j.ops().get(body_pc) {
+                        Some(
+                            Op::CallMethod { recv, .. }
+                            | Op::CallWithMethod { recv, .. }
+                            | Op::CallSpread { this: recv, .. }
+                            | Op::CallSpreadPlain { this: recv, .. }
+                            | Op::CallSpreadMid { this: recv, .. },
+                        ) => (Some(*recv), false),
+                        Some(
+                            Op::Construct { .. } | Op::SuperCallArgs { .. } | Op::SuperCall { .. },
+                        ) => (None, true),
+                        _ => (None, false),
+                    };
+                    pc_ok = pc.is_some();
+                    out = Some(super::stack_trace::CallerSite {
+                        pc,
+                        word,
+                        n_regs: j.n_regs(),
+                        recv,
+                        construct,
+                    });
+                }
+                Some(site) => {
+                    if site.pc != pc {
+                        pc_ok = false;
+                    }
+                    if site.word != word {
+                        site.word = 0;
+                    }
+                }
             }
-            found = Some(pc);
         }
     }
-    found
+    if let Some(site) = &mut out
+        && !pc_ok
+    {
+        site.pc = None;
+    }
+    out
 }
 
 /// The value in the word of this thread's live register stack at address
 /// `at` (`None` unless the word lies in its `base..top`, each word of which
 /// is an initialized value the collector roots).
-fn stack_word(at: u64) -> Option<NanBox> {
+pub(crate) fn stack_word(at: u64) -> Option<NanBox> {
     if at == 0 || !at.is_multiple_of(8) {
         return None;
     }
@@ -2755,95 +2798,6 @@ fn stack_word(at: u64) -> Option<NanBox> {
         (at >= base && at.checked_add(8)? <= top)
             .then(|| NanBox::from_bits((at as *const u64).read()))
     }
-}
-
-/// How the compiled caller of function `caller`, whose register window is
-/// at `window`, entered function `callee` at its call site that did: the
-/// receiver a method call passed (read off its receiver register: a stack
-/// trace names a method compiled code entered natively by it, `at P.far`,
-/// the method's own window keeping no `this` unless its body reads it), or
-/// `undefined` and `true` for a `new` (`at new W`). `None` without such a
-/// site, or no object there (the trace checks, when formatted, that the
-/// object holds the method).
-pub(crate) fn call_receiver(caller: u32, callee: u32, window: u64) -> Option<(NanBox, bool)> {
-    let bodies: alloc::vec::Vec<Rc<crate::jit::JitProto>> = BODIES.with(|b| {
-        b.borrow()
-            .values()
-            .filter(|e| e.1 == caller)
-            .filter_map(|e| e.2.upgrade())
-            .collect()
-    });
-    bodies.iter().find_map(|j| {
-        j.call_pcs_to(callee).into_iter().find_map(|pc| {
-            let recv = match j.ops().get(pc)? {
-                Op::CallMethod { recv, .. } | Op::CallWithMethod { recv, .. } => *recv,
-                Op::CallSpread { this, .. }
-                | Op::CallSpreadPlain { this, .. }
-                | Op::CallSpreadMid { this, .. } => *this,
-                Op::Construct { .. } | Op::SuperCallArgs { .. } | Op::SuperCall { .. } => {
-                    return Some((NanBox::undefined(), true));
-                }
-                _ => return None,
-            };
-            stack_word(window.checked_add(u64::from(recv) * 8)?)
-                .filter(|t| t.as_handle().is_some())
-                .map(|t| (t, false))
-        })
-    })
-}
-
-/// The site word (an `op address | 1`, as `note_jit_site` notes) of the one
-/// call op of a compiled body of function `caller` that has entered
-/// function `callee` (`None` when there is none, or several): for a call
-/// made from a callee `caller`'s body inlined, which has no pc of
-/// `caller`'s own, the trace takes the inlined activations from it.
-pub(crate) fn caller_site_word(caller: u32, callee: u32) -> Option<u64> {
-    let bodies: alloc::vec::Vec<Rc<crate::jit::JitProto>> = BODIES.with(|b| {
-        b.borrow()
-            .values()
-            .filter(|e| e.1 == caller)
-            .filter_map(|e| e.2.upgrade())
-            .collect()
-    });
-    let mut found = None;
-    for j in bodies {
-        let Some((lo, _)) = j.bytecode_span() else {
-            continue;
-        };
-        for body_pc in j.call_pcs_to(callee) {
-            let word = (lo + body_pc * core::mem::size_of::<Op>()) as u64 | 1;
-            if found.is_some_and(|f| f != word) {
-                return None;
-            }
-            found = Some(word);
-        }
-    }
-    found
-}
-
-/// The register-window size in words of the compiled bodies of function
-/// `caller` that have entered function `callee` (`None` when there is none,
-/// or they differ): where a window ends, the next activation's header or
-/// window begins.
-pub(crate) fn caller_window_words(caller: u32, callee: u32) -> Option<usize> {
-    let bodies: alloc::vec::Vec<Rc<crate::jit::JitProto>> = BODIES.with(|b| {
-        b.borrow()
-            .values()
-            .filter(|e| e.1 == caller)
-            .filter_map(|e| e.2.upgrade())
-            .collect()
-    });
-    let mut found = None;
-    for j in bodies {
-        if j.call_pcs_to(callee).is_empty() {
-            continue;
-        }
-        if found.is_some_and(|n| n != j.n_regs()) {
-            return None;
-        }
-        found = Some(j.n_regs());
-    }
-    found
 }
 
 /// The activations compiled code entered natively outside the innermost

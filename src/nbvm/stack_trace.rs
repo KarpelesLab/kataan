@@ -177,17 +177,74 @@ fn method_key(realm: &Realm, this: NanBox, func: u32) -> Option<String> {
     None
 }
 
-/// The pc of an activation of `caller` that entered `callee` by a compiled
-/// native call (which notes no site), when its compiled body has one call
-/// site that did.
-fn hidden_caller_pc(caller: u32, callee: u32) -> Option<u32> {
+/// Where a compiled body of `caller` entered `callee` by a native call
+/// (which notes no site): its one call op that did (`jit_tier::caller_site`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CallerSite {
+    /// The op's pc in `caller`'s bytecode (`None`: the op is a callee's the
+    /// body inlined, or the bodies' sites differ).
+    pub pc: Option<u32>,
+    /// The op's site word (`0`: none, the bodies' ops differ).
+    pub word: u64,
+    /// The body's register-window size in words.
+    pub n_regs: usize,
+    /// A method call's receiver register.
+    pub recv: Option<u16>,
+    /// A `new` (or `super(…)`).
+    pub construct: bool,
+}
+
+/// The call sites a capture looks up, each once.
+#[derive(Default)]
+struct CallerSites(Vec<(u32, u32, Option<CallerSite>)>);
+
+impl CallerSites {
+    /// The site where `caller` entered `callee` (see [`CallerSite`]).
+    fn get(&mut self, caller: u32, callee: u32) -> Option<CallerSite> {
+        if let Some(e) = self.0.iter().find(|e| e.0 == caller && e.1 == callee) {
+            return e.2;
+        }
+        #[cfg(all(feature = "jit", jit_native))]
+        let site = super::jit_tier::caller_site(caller, callee);
+        #[cfg(not(all(feature = "jit", jit_native)))]
+        let site = None;
+        self.0.push((caller, callee, site));
+        site
+    }
+
+    /// The pc of an activation of `caller` that entered `callee` by a
+    /// compiled native call, when its compiled body has one call site that
+    /// did.
+    fn pc(&mut self, caller: u32, callee: u32) -> Option<u32> {
+        self.get(caller, callee)?.pc
+    }
+
+    /// The receiver the activation of `caller` whose window is at `window`
+    /// passed `callee` at the call site that entered it, or `undefined` and
+    /// `true` for one that constructed it (a receiver that is not an object
+    /// is none).
+    fn receiver(&mut self, caller: u32, callee: u32, window: u64) -> Option<(NanBox, bool)> {
+        let site = self.get(caller, callee)?;
+        if site.construct {
+            return Some((NanBox::undefined(), true));
+        }
+        let at = window.checked_add(u64::from(site.recv?) * 8)?;
+        stack_word(at)
+            .filter(|t| t.as_handle().is_some())
+            .map(|t| (t, false))
+    }
+}
+
+/// The value in the word of the live register stack at address `at` (see
+/// `jit_tier::stack_word`).
+fn stack_word(at: u64) -> Option<NanBox> {
     #[cfg(all(feature = "jit", jit_native))]
     {
-        super::jit_tier::caller_site_of(caller, callee).and_then(|p| u32::try_from(p).ok())
+        super::jit_tier::stack_word(at)
     }
     #[cfg(not(all(feature = "jit", jit_native)))]
     {
-        let _ = (caller, callee);
+        let _ = at;
         None
     }
 }
@@ -236,49 +293,6 @@ fn native_acts(
     {
         let _ = (realm, inner, outer);
         (None, Vec::new())
-    }
-}
-
-/// The receiver the activation of `caller` whose window is at `window`
-/// passed `callee` at the call site that entered it, or that it constructed
-/// it (see `jit_tier::call_receiver`).
-fn call_receiver(caller: u32, callee: u32, window: u64) -> Option<(NanBox, bool)> {
-    #[cfg(all(feature = "jit", jit_native))]
-    {
-        super::jit_tier::call_receiver(caller, callee, window)
-    }
-    #[cfg(not(all(feature = "jit", jit_native)))]
-    {
-        let _ = (caller, callee, window);
-        None
-    }
-}
-
-/// The site word of `caller`'s one compiled call op that entered `callee`
-/// (see `jit_tier::caller_site_word`).
-fn caller_site_word(caller: u32, callee: u32) -> Option<u64> {
-    #[cfg(all(feature = "jit", jit_native))]
-    {
-        super::jit_tier::caller_site_word(caller, callee)
-    }
-    #[cfg(not(all(feature = "jit", jit_native)))]
-    {
-        let _ = (caller, callee);
-        None
-    }
-}
-
-/// The window size of `caller`'s compiled bodies that entered `callee` (see
-/// `jit_tier::caller_window_words`).
-fn caller_window_words(caller: u32, callee: u32) -> Option<usize> {
-    #[cfg(all(feature = "jit", jit_native))]
-    {
-        super::jit_tier::caller_window_words(caller, callee)
-    }
-    #[cfg(not(all(feature = "jit", jit_native)))]
-    {
-        let _ = (caller, callee);
-        None
     }
 }
 
@@ -573,6 +587,7 @@ pub fn capture(
     let mut vals: Vec<NanBox> = Vec::with_capacity(limit.min(n) * SLOTS);
     let mut skipping = skip.is_some();
     let mut eval_k = realm.vm_eval_pos.len();
+    let mut sites = CallerSites::default();
     for i in (0..n).rev() {
         let f = realm.vm_frames[i];
         let site = if i + 1 == n { realm.vm_site } else { f.site };
@@ -630,10 +645,10 @@ pub fn capture(
             let mut mids: Vec<NativeAct> = Vec::new();
             let mut inner = own;
             for &(mid, callee, hdr, window) in &acts {
-                if hidden_caller_pc(f.func, inner).is_some() {
+                if sites.pc(f.func, inner).is_some() {
                     break;
                 }
-                let Some(at) = hidden_caller_pc(mid, inner) else {
+                let Some(at) = sites.pc(mid, inner) else {
                     break;
                 };
                 mids.push(NativeAct {
@@ -645,11 +660,7 @@ pub fn capture(
                 });
                 inner = mid;
             }
-            let own_at = if ours {
-                None
-            } else {
-                hidden_caller_pc(f.func, inner)
-            };
+            let own_at = if ours { None } else { sites.pc(f.func, inner) };
             if !ours && own_at.is_none() {
                 mids.clear();
             }
@@ -658,17 +669,19 @@ pub fn capture(
             // record's window ends where the outermost one's header, or
             // window, begins), kept when formatted only if they hold the
             // method (`GUESSED_RECEIVER`).
-            let receiver = |k: usize, func: u32, area: u64| match mids.get(k) {
-                Some(caller) => call_receiver(caller.func, func, caller.window),
-                None => caller_window_words(f.func, func).and_then(|n| {
-                    let w = area.checked_sub(u64::try_from(n * 8).ok()?)?;
-                    call_receiver(f.func, func, w)
-                }),
-            };
+            let receiver =
+                |sites: &mut CallerSites, k: usize, func: u32, area: u64| match mids.get(k) {
+                    Some(caller) => sites.receiver(caller.func, func, caller.window),
+                    None => {
+                        let n = sites.get(f.func, func)?.n_regs;
+                        let w = area.checked_sub(u64::try_from(n * 8).ok()?)?;
+                        sites.receiver(f.func, func, w)
+                    }
+                };
             let own_this = if ours || regs == 0 {
                 None
             } else {
-                receiver(0, own, own_hdr.unwrap_or(regs))
+                receiver(&mut sites, 0, own, own_hdr.unwrap_or(regs))
             };
             let last = extra.len().saturating_sub(1);
             for (k, &(func, p, [this, callee, flags, name])) in extra.iter().enumerate() {
@@ -693,7 +706,7 @@ pub fn capture(
                     if vals.len() >= limit * SLOTS {
                         break;
                     }
-                    let how = receiver(k + 1, m.func, m.hdr);
+                    let how = receiver(&mut sites, k + 1, m.func, m.hdr);
                     vals.extend_from_slice(&frame_vals(
                         m.func,
                         Some(m.at),
@@ -704,13 +717,13 @@ pub fn capture(
                 }
                 if own_at.is_some() {
                     own_at
-                } else if let Some(word) = caller_site_word(f.func, own) {
+                } else if let Some(site) = sites.get(f.func, own).filter(|s| s.word != 0) {
                     // (A call from a callee the record's body inlined: that
                     // activation's frames, at the call, then the record's.)
+                    let word = site.word;
                     let window = own_hdr
                         .or((regs != 0).then_some(regs))
-                        .zip(caller_window_words(f.func, own))
-                        .and_then(|(a, n)| a.checked_sub(u64::try_from(n * 8).ok()?))
+                        .and_then(|a| a.checked_sub(u64::try_from(site.n_regs * 8).ok()?))
                         .unwrap_or(0);
                     let chain = op_site_frames(realm, word, window).unwrap_or_default();
                     let own_pc = chain.last().filter(|e| e.0 == f.func).map(|e| e.1);

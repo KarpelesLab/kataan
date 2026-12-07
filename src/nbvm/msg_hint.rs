@@ -341,12 +341,6 @@ const NOT_ITERABLE_TAIL: &str = " is not iterable (cannot read property Symbol(S
 /// a hint there gives (see the module documentation). Leaves any other
 /// message as it is.
 pub fn fix_message(realm: &mut Realm, err: Handle, site: u64) {
-    let Some((hints, pc)) = super::stack_trace::site_hints(realm, site) else {
-        return;
-    };
-    if hints.is_empty() {
-        return;
-    }
     let Some(msg) = realm
         .plain_own_data(err, "message")
         .and_then(|m| m.as_handle())
@@ -354,6 +348,23 @@ pub fn fix_message(realm: &mut Realm, err: Handle, site: u64) {
     else {
         return;
     };
+    // (Only a message in a plain form a hint rewrites is worth resolving
+    // the site for: that walks a compiled body's pc maps.)
+    let candidate = msg.ends_with("is not a function")
+        || msg.ends_with("not a constructor")
+        || msg.ends_with(NOT_ITERABLE_TAIL)
+        || msg == "Cannot read properties of undefined"
+        || msg == "Cannot read properties of null"
+        || msg == TDZ_MSG;
+    if !candidate {
+        return;
+    }
+    let Some((hints, pc)) = super::stack_trace::site_hints(realm, site) else {
+        return;
+    };
+    if hints.is_empty() {
+        return;
+    }
     let named = |h: &MsgHint, what: &str| {
         msg == what
             || (!h.key.is_empty()

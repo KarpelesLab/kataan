@@ -1395,6 +1395,18 @@ impl Realm {
     /// stack is captured again from there.
     #[cold]
     pub fn patch_stack_site(&mut self, thrown: NanBox, site: u64) {
+        self.patch_thrown(thrown, site, true);
+    }
+
+    /// [`Self::patch_stack_site`] for an error whose stack was captured at
+    /// the op that throws it (a compiled helper's, which noted its site
+    /// first): only its message names the expression at fault.
+    #[cold]
+    pub fn patch_thrown_message(&mut self, thrown: NanBox, site: u64) {
+        self.patch_thrown(thrown, site, false);
+    }
+
+    fn patch_thrown(&mut self, thrown: NanBox, site: u64, recapture: bool) {
         let Some((raw, depth, limit)) = self.vm_stack_patch else {
             return;
         };
@@ -1410,7 +1422,7 @@ impl Realm {
         self.vm_stack_patch = None;
         self.vm_site = site;
         crate::nbvm::msg_hint::fix_message(self, Handle::from_raw(raw), site);
-        if limit == 0 {
+        if limit == 0 || !recapture {
             return;
         }
         if let Some(arr) = crate::nbvm::stack_trace::capture(self, limit, None, None) {
