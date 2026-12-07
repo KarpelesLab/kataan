@@ -3351,14 +3351,27 @@ built as the dictionary it becomes; see §2.3, realm boot.)
   (`eval: true`) 44 → 0.85, ESM 290 → 1.4 (interpreted: 280 → 80), CJS
   over a SAB 46 → 0.85. Verified on aarch64 under qemu (outputs; the
   classic-script `var` loop went from 2215 to 112 qemu-ns, i.e. it now
-  beats the interpreter). **Open (stack traces)**: with CJS code compiled,
-  `tests/stack_traces.rs`' `.cjs` fixtures `hot`, `inlined`, `columns`,
-  `compiled`, `native` and `spread` show the compiled-code frame gaps
-  that the very same programs already show on master as a classic script
-  or a strict IIFE (natively entered recursion, a callee reached from two
-  sites, fault sites in eager top-level code, …: identical diff counts,
-  e.g. `hot` 4 lines, `native` 10) — they passed only because no CJS code
-  compiled. Closing them is `nbvm::stack_trace`'s work.
+  beats the interpreter). **Stack traces of compiled code** (2026-12-08):
+  with CJS code compiled, `tests/stack_traces.rs`' `.cjs` fixtures `hot`,
+  `inlined`, `columns`, `compiled`, `native` and `spread` showed the
+  compiled-code frame gaps the same programs already had as classic
+  scripts (natively entered recursion, a callee reached from two sites or
+  a polymorphic one, an inlined call's fallback op with no pc, receivers
+  read from a stale window at a property helper's fault, engine errors in
+  eager top-level code placed at the previous noted op). Now every
+  Rust-entered compiled activation notes its register window
+  (`jit_tier::native_path`), and a capture walks the register stack from
+  there to the op's window: each activation's callee lies right after its
+  window (past a call header when there is one), the call site and callee
+  read from its body's cached call ways and checked against its callee and
+  argument registers. A property helper notes the stack top; the value
+  helpers' slow-path calls (add, arith, value_bin, lt, element and length
+  reads and writes, `in`, for-in keys, `call_native`) note their op's site
+  and window first (x86-64 and aarch64), and a global op's error is placed
+  at its op. All six fixtures match node in every tier. Cost
+  (cachegrind, 200k iterations, against master): `new Error` three calls
+  deep +1.7% instructions, throw/catch from a callee +1.8%, a property
+  read of `null` caught +2.7%, `fib(30)` unchanged.
 
 - **Interpreter:** IC tuning, array element-kind fast paths, rope tuning,
   bump-allocation throughput.
