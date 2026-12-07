@@ -9,7 +9,6 @@
 //! error.
 
 use super::Realm;
-use crate::cell::Cell;
 use crate::heap::Handle;
 use crate::nanbox::NanBox;
 use crate::nbexec::{ARRAY_BUFFER_DETACHED, ARRAY_BUFFER_IMMUTABLE, decode_typed_element};
@@ -97,7 +96,7 @@ impl Realm {
     /// non-BigInt view lying wholly inside an attached buffer; `None`
     /// otherwise.
     fn ta_region(&self, h: Handle) -> Option<Region> {
-        let (bytes, off, len, kind) = self.heap.get(h)?.as_typed_array()?;
+        let (bytes, off, len, kind) = self.typed_view(h)?;
         if !super::typed_fast::fast_kind(kind) || self.length_tracking_views.contains(&h.to_raw()) {
             return None;
         }
@@ -174,7 +173,7 @@ impl Realm {
                 }
                 let offset = offset as usize;
                 let src = Handle::from_raw(arg(0)?.as_handle()?);
-                if self.heap.get(src).and_then(Cell::as_typed_array).is_some() {
+                if self.typed_view(src).is_some() {
                     // A typed-array source of a non-BigInt kind, in bounds.
                     let s = self.ta_region(src)?;
                     if offset.checked_add(s.len)? > r.len {

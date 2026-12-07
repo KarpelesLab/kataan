@@ -2361,6 +2361,23 @@ impl Realm {
     /// with no explicit length over a resizable buffer).
     pub fn mark_length_tracking(&mut self, handle: Handle) {
         self.length_tracking_views.insert(handle.to_raw());
+        // Over a growable Shared Data Block, other agents grow the buffer
+        // too: the view's length is read from the block on every use
+        // ([`Realm::typed_view`]), not kept in the cell.
+        let buffer = self
+            .heap
+            .get(handle)
+            .and_then(Cell::as_typed_array)
+            .map(|v| v.0);
+        if buffer.is_some_and(|b| {
+            matches!(
+                self.heap.get(b),
+                Some(Cell::Bytes(crate::cell::ByteStore::Shared(_)))
+            )
+        }) && let Some(Cell::TypedArray { kind, .. }) = self.heap.get_mut(handle)
+        {
+            *kind |= crate::cell::KIND_TRACKS_SHARED;
+        }
         self.gc_side_log.push(handle.to_raw());
     }
 
@@ -2704,8 +2721,7 @@ impl Realm {
     /// non-view.
     #[must_use]
     pub fn typed_array_out_of_bounds(&self, handle: Handle) -> bool {
-        let Some((bytes, off, len, kind)) = self.heap.get(handle).and_then(Cell::as_typed_array)
-        else {
+        let Some((bytes, off, len, kind)) = self.typed_view(handle) else {
             return false;
         };
         let cur = self.bytes_len(bytes).unwrap_or(0);
@@ -3983,14 +3999,32 @@ impl Realm {
         ))
     }
 
+    /// The typed-array view at `handle` as `(buffer, byte_offset, length,
+    /// kind)`, if it is one ([`Cell::as_typed_array`]), with the current
+    /// length of a view that tracks a growable shared buffer's
+    /// ([`crate::cell::KIND_TRACKS_SHARED`]): another agent may have grown
+    /// it since this one last looked, and a shared buffer's byte length is
+    /// read afresh (`ArrayBufferByteLength`).
+    #[must_use]
+    pub(crate) fn typed_view(&self, handle: Handle) -> Option<(Handle, usize, usize, u8)> {
+        let cell = self.heap.get(handle)?;
+        let (buffer, off, len, kind) = cell.as_typed_array()?;
+        if !cell.typed_tracks_shared() {
+            return Some((buffer, off, len, kind));
+        }
+        let cur = self.bytes_len(buffer).unwrap_or(0);
+        Some((
+            buffer,
+            off,
+            cur.saturating_sub(off) / typed_elem_size(kind),
+            kind,
+        ))
+    }
+
     /// The element count of the typed-array view at `handle`, if it is one.
     #[must_use]
     pub fn typed_len(&self, handle: Handle) -> Option<usize> {
-        let l = self
-            .heap
-            .get(handle)?
-            .as_typed_array()
-            .map(|(_, _, l, _)| l)?;
+        let (_, _, l, _) = self.typed_view(handle)?;
         // An out-of-bounds fixed-length view (resizable buffer shrank below its
         // extent) reports length 0 — its `.length`, iteration count, and index
         // bounds all collapse to empty until the buffer is grown back.
@@ -4050,7 +4084,7 @@ impl Realm {
         if let Some(v) = self.typed_get_fast(handle, i) {
             return Some(v);
         }
-        let (buffer, byte_offset, length, kind) = self.heap.get(handle)?.as_typed_array()?;
+        let (buffer, byte_offset, length, kind) = self.typed_view(handle)?;
         // A fixed-length view whose resizable buffer shrank below its extent is
         // out of bounds: every integer-indexed read is `undefined` (IsValidInteger
         // Index is false), per spec — never a decoded zero from the truncated bytes.
@@ -4083,9 +4117,7 @@ impl Realm {
         {
             return true;
         }
-        let Some((buffer, byte_offset, length, kind)) =
-            self.heap.get(handle).and_then(Cell::as_typed_array)
-        else {
+        let Some((buffer, byte_offset, length, kind)) = self.typed_view(handle) else {
             return false;
         };
         if i >= length {
@@ -4135,7 +4167,7 @@ impl Realm {
         i: usize,
         mut f: impl FnMut(u64) -> Option<u64>,
     ) -> Option<u64> {
-        let (buffer, byte_offset, _, kind) = self.heap.get(handle)?.as_typed_array()?;
+        let (buffer, byte_offset, _, kind) = self.typed_view(handle)?;
         let size = typed_elem_size(kind);
         let at = i.checked_mul(size)?.checked_add(byte_offset)?;
         match self.bytes_at_mut(buffer)? {
@@ -4162,7 +4194,7 @@ impl Realm {
     /// bits (little-endian, zero-extended), read with sequential consistency
     /// from a shared buffer. `None` as for [`Realm::typed_atomic_rmw`].
     pub fn typed_atomic_load(&self, handle: Handle, i: usize) -> Option<u64> {
-        let (buffer, byte_offset, _, kind) = self.heap.get(handle)?.as_typed_array()?;
+        let (buffer, byte_offset, _, kind) = self.typed_view(handle)?;
         let size = typed_elem_size(kind);
         let at = i.checked_mul(size)?.checked_add(byte_offset)?;
         match self.bytes_at(buffer)? {
@@ -4184,9 +4216,7 @@ impl Realm {
     /// no per-element heap lookup or `Vec` allocation. `start`/`end` are clamped to
     /// the view length. No-op if `handle` is not a view.
     pub fn typed_fill_range(&mut self, handle: Handle, value: NanBox, start: usize, end: usize) {
-        let Some((buffer, byte_offset, length, kind)) =
-            self.heap.get(handle).and_then(Cell::as_typed_array)
-        else {
+        let Some((buffer, byte_offset, length, kind)) = self.typed_view(handle) else {
             return;
         };
         let size = typed_elem_size(kind);
@@ -4243,9 +4273,7 @@ impl Realm {
     /// overlap correctly), resolving the view geometry once. `dst`/`src`/`count`
     /// are clamped to the view length. No-op if `handle` is not a view.
     pub fn typed_copy_within(&mut self, handle: Handle, dst: usize, src: usize, count: usize) {
-        let Some((buffer, byte_offset, length, kind)) =
-            self.heap.get(handle).and_then(Cell::as_typed_array)
-        else {
+        let Some((buffer, byte_offset, length, kind)) = self.typed_view(handle) else {
             return;
         };
         let size = typed_elem_size(kind);
@@ -4274,7 +4302,7 @@ impl Realm {
     /// a single borrow of the backing bytes. Out-of-range slots are skipped. No-op
     /// if `handle` is not a view.
     pub fn typed_set_from_numbers(&mut self, handle: Handle, offset: usize, values: &[NanBox]) {
-        let Some((.., kind)) = self.heap.get(handle).and_then(Cell::as_typed_array) else {
+        let Some((.., kind)) = self.typed_view(handle) else {
             return;
         };
         if is_bigint_kind(kind) {
@@ -4292,9 +4320,7 @@ impl Realm {
                         .map(|b| encode_bigint_element(&b))
                 })
                 .collect();
-            let Some((buffer, byte_offset, length, _)) =
-                self.heap.get(handle).and_then(Cell::as_typed_array)
-            else {
+            let Some((buffer, byte_offset, length, _)) = self.typed_view(handle) else {
                 return;
             };
             if let Some(mut bytes) = self.bytes_at_mut(buffer) {
@@ -4318,9 +4344,7 @@ impl Realm {
         let nums: Vec<f64> = values.iter().map(|&v| self.to_number(v)).collect();
         // Re-resolve geometry after coercion (a `valueOf` could have detached or
         // resized the buffer).
-        let Some((buffer, byte_offset, length, _)) =
-            self.heap.get(handle).and_then(Cell::as_typed_array)
-        else {
+        let Some((buffer, byte_offset, length, _)) = self.typed_view(handle) else {
             return;
         };
         let size = typed_elem_size(kind);
@@ -4347,12 +4371,7 @@ impl Realm {
     /// the generic path) if either is not a view, the kinds differ, or the copy
     /// would not fit. `offset + src.len() <= dst.len()` must already hold.
     pub fn typed_set_same_kind(&mut self, dst: Handle, src: Handle, offset: usize) -> bool {
-        let Some(slen) = self
-            .heap
-            .get(src)
-            .and_then(Cell::as_typed_array)
-            .map(|t| t.2)
-        else {
+        let Some(slen) = self.typed_view(src).map(|t| t.2) else {
             return false;
         };
         // `SetTypedArrayFromTypedArray` *clones* the source buffer when the two
@@ -4397,10 +4416,9 @@ impl Realm {
         count: usize,
         memmove: bool,
     ) -> bool {
-        let (Some((dbuf, doff, dlen, dkind)), Some((sbuf, soff, slen, skind))) = (
-            self.heap.get(dst).and_then(Cell::as_typed_array),
-            self.heap.get(src).and_then(Cell::as_typed_array),
-        ) else {
+        let (Some((dbuf, doff, dlen, dkind)), Some((sbuf, soff, slen, skind))) =
+            (self.typed_view(dst), self.typed_view(src))
+        else {
             return false;
         };
         if dkind != skind
@@ -4459,7 +4477,7 @@ impl Realm {
     /// vector, or `None` if it is not a view. `BigInt64Array`/`BigUint64Array`
     /// elements decode to freshly allocated `BigInt`s (hence `&mut self`).
     pub fn typed_elements(&mut self, handle: Handle) -> Option<Vec<NanBox>> {
-        let (buffer, byte_offset, _len, kind) = self.heap.get(handle)?.as_typed_array()?;
+        let (buffer, byte_offset, _len, kind) = self.typed_view(handle)?;
         // Use the *effective* element count (0 for an out-of-bounds view whose
         // resizable buffer shrank below its extent/offset), not the stored
         // `[[ArrayLength]]`, so every reader (iteration, spread, generic
@@ -7258,14 +7276,8 @@ impl Realm {
                         .map_or(dense, |s| s.len.max(dense)),
                 )
             }
-            Cell::TypedArray { length, .. } => {
-                // An out-of-bounds fixed-length view reports length 0.
-                if self.typed_array_out_of_bounds(handle) {
-                    Some(0)
-                } else {
-                    Some(*length)
-                }
-            }
+            // (An out-of-bounds fixed-length view reports length 0.)
+            Cell::TypedArray { .. } => self.typed_len(handle),
             _ => None,
         }
     }
@@ -9690,7 +9702,7 @@ impl Realm {
         }
         // A typed-array in-range canonical integer index is an enumerable own data
         // property (ES2021+: enumerable, writable, configurable).
-        if let Some((_, _, len, _)) = self.heap.get(handle).and_then(Cell::as_typed_array)
+        if let Some((_, _, len, _)) = self.typed_view(handle)
             && let Ok(i) = key.parse::<usize>()
             && i < len
             && crate::realm::is_canonical_decimal(key)
