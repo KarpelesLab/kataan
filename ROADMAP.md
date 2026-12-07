@@ -1463,8 +1463,8 @@ helper edges, `Iterator.zip`/`zipKeyed`), **String** (54), **Function** (59 —
   growable SAB reserves its maximum again. **Gaps**: in a realm that has a
   length-tracking view over a growable SAB, `.length` of any view over a
   shared store is the helper's (~25 ns, so `i < ta.length` loops pay it);
-  a CommonJS module's (or worker script's) top-level loop is not compiled
-  as a function's is (~50 ns an element, shared or not).
+  a typed-array loop at a CommonJS module's (or worker script's) top level
+  runs at ~50 ns an element, shared or not (in a function: ~1 ns).
 
 
 ### 3.9 Whole subsystems currently skipped (each a project)
