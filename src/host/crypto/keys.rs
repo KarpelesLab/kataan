@@ -715,6 +715,43 @@ fn pem_traditional(p: &Pem, pass: Option<&[u8]>) -> Result<Vec<u8>, NodeError> {
     super::cipher::cbc(c.0, &key.0, &iv, &p.der, true).ok_or_else(bad_decrypt)
 }
 
+/// For `node:tls` keys: the first encrypted private key in `text` (PKCS#8
+/// PBES2 or traditional `Proc-Type: 4,ENCRYPTED`) decrypted with `pass`, as
+/// its plain PEM label and DER. `Ok(None)` when the first private key is
+/// not encrypted; `Err(())` when it does not decrypt.
+#[cfg(feature = "net")]
+pub(in crate::host) fn decrypt_private_pem(
+    text: &str,
+    pass: Option<&[u8]>,
+) -> Result<Option<(&'static str, Vec<u8>)>, ()> {
+    for p in &pem_blocks(text) {
+        let label = match p.label.as_str() {
+            "ENCRYPTED PRIVATE KEY" => {
+                let pw = pass.ok_or(())?;
+                return pbes2_decrypt(&p.der, pw)
+                    .map(|d| Some(("PRIVATE KEY", d)))
+                    .map_err(|_| ());
+            }
+            "RSA PRIVATE KEY" => "RSA PRIVATE KEY",
+            "EC PRIVATE KEY" => "EC PRIVATE KEY",
+            "PRIVATE KEY" => return Ok(None),
+            _ => continue,
+        };
+        if !p
+            .headers
+            .iter()
+            .any(|(n, v)| n == "Proc-Type" && v.contains("ENCRYPTED"))
+        {
+            return Ok(None);
+        }
+        let pw = pass.ok_or(())?;
+        return pem_traditional(p, Some(pw))
+            .map(|d| Some((label, d)))
+            .map_err(|_| ());
+    }
+    Ok(None)
+}
+
 fn missing_passphrase() -> NodeError {
     NodeError::ossl(
         "ERR_OSSL_CRYPTO_INTERRUPTED_OR_CANCELLED",

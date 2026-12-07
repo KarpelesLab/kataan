@@ -32,6 +32,10 @@ mod hash;
 mod keys;
 mod x509;
 
+// (`node:tls` reads encrypted PEM keys with this.)
+#[cfg(feature = "net")]
+pub(super) use keys::decrypt_private_pem;
+
 type R = Result<NanBox, NanBox>;
 
 /// A native primitive: `(cx, args) -> result`.
