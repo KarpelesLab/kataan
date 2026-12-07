@@ -573,6 +573,14 @@ pub(super) struct SecureInfo {
     servername: Option<String>,
     /// The handshake resumed an earlier session.
     resumed: bool,
+    /// The negotiated suite's IANA code.
+    cipher_id: Option<u16>,
+    /// The key-exchange group.
+    group: Option<purecrypto::tls::NamedGroup>,
+    /// The peer's whole chain as sent (DER, leaf first).
+    chain: Vec<Vec<u8>>,
+    /// This side's own leaf certificate, if it presented one.
+    own_cert: Option<Vec<u8>>,
 }
 
 /// What a connection's threads report.
@@ -618,6 +626,8 @@ struct Shared {
     writing: AtomicBool,
     /// The writer thread is done (set under the `ctl` lock).
     writer_done: AtomicBool,
+    /// The TLS engine once the handshake is done (keying-material exports).
+    tls: std::sync::OnceLock<Arc<Tls>>,
 }
 
 impl Shared {
@@ -629,6 +639,7 @@ impl Shared {
             read_done: AtomicBool::new(false),
             writing: AtomicBool::new(false),
             writer_done: AtomicBool::new(false),
+            tls: std::sync::OnceLock::new(),
         })
     }
 
@@ -782,6 +793,15 @@ pub(super) struct ClientTls {
     identity: Option<(Vec<Vec<u8>>, purecrypto::tls::SigningKey)>,
     /// A session to resume (`session` option).
     session: Option<purecrypto::tls::ResumptionSession>,
+    /// Versions, groups and suites (`minVersion`, `ecdhCurve`, `ciphers`…).
+    tune: super::tls::Tuning,
+}
+
+impl ClientTls {
+    /// The client's own leaf certificate, if it has one.
+    pub(super) fn own_cert(&self) -> Option<Vec<u8>> {
+        self.identity.as_ref().and_then(|(c, _)| c.first().cloned())
+    }
 }
 
 /// purecrypto's embedded CA roots, parsed once per process.
@@ -828,7 +848,7 @@ pub(super) fn client_config(t: &ClientTls) -> Result<purecrypto::tls::Config, Ne
     if let Some(s) = &t.session {
         b = b.resumption_session(s.clone());
     }
-    Ok(b.build())
+    Ok(t.tune.apply(b).build())
 }
 
 /// The DER bodies of the PEM blocks labelled `label` in `pem`.
@@ -935,7 +955,11 @@ fn handshake(eng: &mut Eng, s: &mut NetStream, host: Option<&str>) -> Result<(),
     }
 }
 
-pub(super) fn secure_info(conn: &purecrypto::tls::Connection) -> SecureInfo {
+/// What `conn` negotiated; `own_cert`: the leaf this side presented.
+pub(super) fn secure_info(
+    conn: &purecrypto::tls::Connection,
+    own_cert: Option<Vec<u8>>,
+) -> SecureInfo {
     let protocol = match conn.negotiated_version() {
         Some(purecrypto::tls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
         Some(_) => "TLSv1.2",
@@ -953,6 +977,10 @@ pub(super) fn secure_info(conn: &purecrypto::tls::Connection) -> SecureInfo {
             .map(|d| (d.clone(), cert_info(d))),
         servername: conn.peer_server_name().map(ToString::to_string),
         resumed: conn.resumed(),
+        cipher_id: conn.negotiated_cipher_suite(),
+        group: conn.negotiated_group(),
+        chain: conn.peer_certificates().to_vec(),
+        own_cert,
     }
 }
 
@@ -1057,18 +1085,24 @@ fn run_conn(mut stream: NetStream, mode: Mode, c: Conn) {
                 Err(e) => return report(&c.ev, e),
             };
             match purecrypto::tls::Connection::client(&cfg) {
-                Ok(conn) => Some((conn, Some(t.servername))),
+                Ok(conn) => Some((conn, Some(t.servername.clone()), t.own_cert())),
                 Err(e) => return report(&c.ev, tls_error(&e)),
             }
         }
         Mode::Server(cfg) => match purecrypto::tls::Connection::server(&cfg) {
-            Ok(conn) => Some((conn, None)),
+            Ok(conn) => Some((
+                conn,
+                None,
+                cfg.identity
+                    .as_ref()
+                    .and_then(|i| i.cert_chain.first().cloned()),
+            )),
             Err(e) => return report(&c.ev, tls_error(&e)),
         },
     };
     let tls = match tls {
         None => None,
-        Some((conn, host)) => {
+        Some((conn, host, own)) => {
             let mut eng = Eng {
                 conn,
                 pending: Vec::new(),
@@ -1080,10 +1114,12 @@ fn run_conn(mut stream: NetStream, mode: Mode, c: Conn) {
                 let _ = stream.shutdown(Shutdown::Both);
                 return;
             }
-            c.ev.send(Box::new(Ev::Secure(Box::new(secure_info(&eng.conn)))));
-            Some(Arc::new(Tls {
+            c.ev.send(Box::new(Ev::Secure(Box::new(secure_info(&eng.conn, own)))));
+            let t = Arc::new(Tls {
                 eng: Mutex::new(eng),
-            }))
+            });
+            let _ = c.shared.tls.set(t.clone());
+            Some(t)
         }
     };
     let Ok(wstream) = stream.try_clone() else {
@@ -1385,6 +1421,27 @@ pub(super) fn secure_value(cx: &mut Ctx<'_>, info: SecureInfo) -> Result<NanBox,
         cx.set(o, "servername", v);
     }
     cx.set(o, "resumed", NanBox::boolean(info.resumed));
+    if let Some(id) = info.cipher_id {
+        cx.set(o, "cipherId", NanBox::number(f64::from(id)));
+        if let Some(n) = super::tls::openssl_suite_name(id) {
+            let v = cx.string(n);
+            cx.set(o, "cipherName", v);
+        }
+    }
+    if let Some(g) = info.group {
+        let v = super::tls::group_value(cx, g);
+        cx.set(o, "group", v);
+    }
+    let mut chain = Vec::with_capacity(info.chain.len());
+    for der in info.chain {
+        chain.push(make_buffer(cx, der)?);
+    }
+    let chain = cx.new_array(chain);
+    cx.set(o, "chain", chain);
+    if let Some(der) = info.own_cert {
+        let v = make_buffer(cx, der)?;
+        cx.set(o, "ownCert", v);
+    }
     if let Some((der, details)) = info.peer_cert {
         let v = make_buffer(cx, der)?;
         cx.set(o, "cert", v);
@@ -1535,6 +1592,7 @@ pub(super) fn client_tls(cx: &mut Ctx<'_>, o: NanBox) -> Result<Option<Box<Clien
     } else {
         super::tls::find_session(&super::node::read_bytes(cx, session))
     };
+    let tune = super::tls::tuning(cx, o)?;
     Ok(Some(Box::new(ClientTls {
         servername,
         verify,
@@ -1542,6 +1600,7 @@ pub(super) fn client_tls(cx: &mut Ctx<'_>, o: NanBox) -> Result<Option<Box<Clien
         alpn,
         identity,
         session,
+        tune,
     })))
 }
 
@@ -2118,6 +2177,17 @@ pub(super) fn install(cx: &mut Ctx<'_>, h: Handle) {
         }
     }
     super::tls::install(cx, h);
+}
+
+/// Runs `f` on socket `id`'s TLS engine, once its handshake is done.
+pub(super) fn with_sock_tls<T>(id: u64, f: impl FnOnce(&mut Eng) -> T) -> Option<T> {
+    let t = SOCKS.with(|m| {
+        m.borrow()
+            .get(&id)
+            .and_then(|s| s.shared.tls.get().cloned())
+    })?;
+    let mut e = t.lock();
+    Some(f(&mut e))
 }
 
 /// Registers a server's TLS configuration; returns its id.

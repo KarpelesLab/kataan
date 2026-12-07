@@ -12,7 +12,7 @@ function inherit(Child, Parent) {
 }
 
 // ------------------------------------------------------------ Agent
-var TLS_KEYS = ["ca", "cert", "key", "pfx", "passphrase", "rejectUnauthorized", "servername", "ALPNProtocols"];
+var TLS_KEYS = ["ca", "cert", "key", "pfx", "passphrase", "rejectUnauthorized", "servername", "ALPNProtocols", "ciphers", "minVersion", "maxVersion", "ecdhCurve"];
 function Agent(options) {
   if (!(this instanceof Agent)) return new Agent(options);
   http.Agent.call(this, options);

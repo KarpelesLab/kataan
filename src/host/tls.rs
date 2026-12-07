@@ -127,6 +127,7 @@ pub(super) fn identity(
         return Ok(None);
     }
     let key = cx.to_string(key)?;
+    let key = plain_key(cx, key, o)?;
     let cert = cx.to_string(cert)?;
     let Some(sk) = signing_key(&key) else {
         return Err(js_error(
@@ -158,6 +159,281 @@ pub(super) fn identity(
         key: sk,
         extra: Vec::new(),
     }))
+}
+
+/// `pem` with an encrypted private key (PKCS#8 PBES2 or traditional
+/// `Proc-Type: 4,ENCRYPTED`) decrypted under `o.passphrase`; a plain key as
+/// is. A key that does not decrypt (or no passphrase) throws OpenSSL's `bad
+/// decrypt`, as in Node.
+fn plain_key(cx: &mut Ctx<'_>, pem: String, o: NanBox) -> Result<String, NanBox> {
+    let pass = opt(cx, o, "passphrase");
+    let pass = if pass.is_undefined() || pass.is_null() {
+        None
+    } else {
+        Some(cx.to_string(pass)?)
+    };
+    #[cfg(feature = "crypto")]
+    {
+        match super::crypto::decrypt_private_pem(&pem, pass.as_deref().map(str::as_bytes)) {
+            Ok(None) => Ok(pem),
+            Ok(Some((label, mut der))) => {
+                let body = super::web::b64_encode(&der);
+                der.fill(0);
+                Ok(alloc::format!(
+                    "-----BEGIN {label}-----\n{body}\n-----END {label}-----\n"
+                ))
+            }
+            Err(()) => {
+                let e = js_error(
+                    cx,
+                    "error:1C800064:Provider routines::bad decrypt",
+                    "ERR_OSSL_BAD_DECRYPT",
+                );
+                let l = cx.string("Provider routines");
+                cx.set(e, "library", l);
+                let r = cx.string("bad decrypt");
+                cx.set(e, "reason", r);
+                Err(e)
+            }
+        }
+    }
+    #[cfg(not(feature = "crypto"))]
+    {
+        let _ = pass;
+        if pem.contains("ENCRYPTED") {
+            return Err(js_error(
+                cx,
+                "encrypted private keys need the crypto feature",
+                "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
+            ));
+        }
+        Ok(pem)
+    }
+}
+
+// ------------------------------------------------------------- tuning
+
+/// The cipher suites purecrypto negotiates: IANA code and OpenSSL's name.
+const SUITES: [(u16, &str); 9] = [
+    (0x1302, "TLS_AES_256_GCM_SHA384"),
+    (0x1303, "TLS_CHACHA20_POLY1305_SHA256"),
+    (0x1301, "TLS_AES_128_GCM_SHA256"),
+    (0xC02F, "ECDHE-RSA-AES128-GCM-SHA256"),
+    (0xC02B, "ECDHE-ECDSA-AES128-GCM-SHA256"),
+    (0xC030, "ECDHE-RSA-AES256-GCM-SHA384"),
+    (0xC02C, "ECDHE-ECDSA-AES256-GCM-SHA384"),
+    (0xCCA8, "ECDHE-RSA-CHACHA20-POLY1305"),
+    (0xCCA9, "ECDHE-ECDSA-CHACHA20-POLY1305"),
+];
+
+/// OpenSSL's name of suite `id` (`getCipher().name`).
+pub(super) fn openssl_suite_name(id: u16) -> Option<&'static str> {
+    SUITES.iter().find(|s| s.0 == id).map(|s| s.1)
+}
+
+/// A key-exchange group of `ecdhCurve` by its OpenSSL / NIST name.
+fn group_by_name(name: &str) -> Option<purecrypto::tls::NamedGroup> {
+    use purecrypto::tls::NamedGroup as G;
+    let n = name.to_ascii_lowercase();
+    Some(match n.as_str() {
+        "x25519" => G::X25519,
+        "p-256" | "prime256v1" | "secp256r1" => G::Secp256r1,
+        "p-384" | "secp384r1" => G::Secp384r1,
+        "p-521" | "secp521r1" => G::Secp521r1,
+        "x25519mlkem768" => G::X25519MlKem768,
+        "secp256r1mlkem768" => G::SecP256r1MlKem768,
+        "secp384r1mlkem1024" => G::SecP384r1MlKem1024,
+        "ffdhe2048" => G::Ffdhe2048,
+        "ffdhe3072" => G::Ffdhe3072,
+        "ffdhe4096" => G::Ffdhe4096,
+        "ffdhe6144" => G::Ffdhe6144,
+        "ffdhe8192" => G::Ffdhe8192,
+        _ => return None,
+    })
+}
+
+/// `getEphemeralKeyInfo()` of group `g`: `{ type, name, size }` for an
+/// (EC)DH group, `{}` for a hybrid KEM (OpenSSL has no key to describe).
+pub(super) fn group_value(cx: &mut Ctx<'_>, g: purecrypto::tls::NamedGroup) -> NanBox {
+    use purecrypto::tls::NamedGroup as G;
+    let (typ, name, size) = match g {
+        G::X25519 => ("ECDH", Some("X25519"), 253),
+        G::Secp256r1 => ("ECDH", Some("prime256v1"), 256),
+        G::Secp384r1 => ("ECDH", Some("secp384r1"), 384),
+        G::Secp521r1 => ("ECDH", Some("secp521r1"), 521),
+        G::Ffdhe2048 => ("DH", None, 2048),
+        G::Ffdhe3072 => ("DH", None, 3072),
+        G::Ffdhe4096 => ("DH", None, 4096),
+        G::Ffdhe6144 => ("DH", None, 6144),
+        G::Ffdhe8192 => ("DH", None, 8192),
+        _ => return cx.new_object(),
+    };
+    let o = cx.new_object();
+    let t = cx.string(typ);
+    cx.set(o, "type", t);
+    if let Some(n) = name {
+        let n = cx.string(n);
+        cx.set(o, "name", n);
+    }
+    cx.set(o, "size", NanBox::number(f64::from(size)));
+    o
+}
+
+/// Protocol versions, key-exchange groups and cipher suites of a client or
+/// a server context (`minVersion` / `maxVersion`, `ecdhCurve`, `ciphers`,
+/// `honorCipherOrder`).
+#[derive(Clone, Default)]
+pub(super) struct Tuning {
+    min: Option<purecrypto::tls::ProtocolVersion>,
+    max: Option<purecrypto::tls::ProtocolVersion>,
+    groups: Option<Vec<purecrypto::tls::NamedGroup>>,
+    /// The suites in preference order; `None`: Node's default order.
+    suites: Option<Vec<u16>>,
+    /// A server picks the suite in its own order (else the client's).
+    honor_order: bool,
+}
+
+impl Tuning {
+    pub(super) fn apply(
+        &self,
+        mut b: purecrypto::tls::ConfigBuilder,
+    ) -> purecrypto::tls::ConfigBuilder {
+        if let Some(v) = self.min {
+            b = b.min_version(v);
+        }
+        if let Some(v) = self.max {
+            b = b.max_version(v);
+        }
+        if let Some(g) = &self.groups {
+            b = b.key_exchange_groups(g);
+        }
+        // (Node's default list, in its order, so a suite is picked as
+        // OpenSSL would — servers follow the client unless told otherwise.)
+        let all: Vec<u16> = SUITES.iter().map(|s| s.0).collect();
+        b.cipher_suites(self.suites.as_deref().unwrap_or(&all))
+            .prefer_server_cipher_order(self.honor_order)
+    }
+}
+
+/// The [`Tuning`] in `o`. (The JavaScript side validated the version
+/// names; TLS 1.0 / 1.1 are not implemented, so they mean TLS 1.2.)
+pub(super) fn tuning(cx: &mut Ctx<'_>, o: NanBox) -> Result<Tuning, NanBox> {
+    use purecrypto::tls::ProtocolVersion as V;
+    let mut t = Tuning::default();
+    let version = |cx: &mut Ctx<'_>, k: &str| -> Result<Option<V>, NanBox> {
+        let v = opt(cx, o, k);
+        if v.is_undefined() || v.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(if cx.to_string(v)? == "TLSv1.3" {
+            V::TLSv1_3
+        } else {
+            V::TLSv1_2
+        }))
+    };
+    t.min = version(cx, "minVersion")?;
+    t.max = version(cx, "maxVersion")?;
+    let curve = opt(cx, o, "ecdhCurve");
+    if !curve.is_undefined() && !curve.is_null() {
+        let curve = cx.to_string(curve)?;
+        if curve != "auto" {
+            let mut groups = Vec::new();
+            for n in curve.split(':') {
+                let Some(g) = group_by_name(n.trim()) else {
+                    return Err(js_error(
+                        cx,
+                        "Failed to set ECDH curve",
+                        "ERR_CRYPTO_OPERATION_FAILED",
+                    ));
+                };
+                groups.push(g);
+            }
+            t.groups = Some(groups);
+        }
+    }
+    let honor = opt(cx, o, "honorCipherOrder");
+    t.honor_order = cx.to_boolean(honor);
+    let ciphers = opt(cx, o, "ciphers");
+    if !ciphers.is_undefined() && !ciphers.is_null() {
+        let list = cx.to_string(ciphers)?;
+        t.suites = suites(&list).map_err(|()| {
+            let e = js_error(
+                cx,
+                "error:0A0000B9:SSL routines::no cipher match",
+                "ERR_SSL_NO_CIPHER_MATCH",
+            );
+            let l = cx.string("SSL routines");
+            cx.set(e, "library", l);
+            let r = cx.string("no cipher match");
+            cx.set(e, "reason", r);
+            e
+        })?;
+    }
+    Ok(t)
+}
+
+/// OpenSSL cipher-list keywords (`HIGH`, `ECDHE+AESGCM`, …): a list using
+/// them is taken as the default set rather than interpreted.
+const KEYWORDS: [&str; 24] = [
+    "ALL",
+    "DEFAULT",
+    "HIGH",
+    "MEDIUM",
+    "SECLEVEL",
+    "ECDHE",
+    "EECDH",
+    "ECDH",
+    "kECDHE",
+    "kEECDH",
+    "AES",
+    "AESGCM",
+    "AES128",
+    "AES256",
+    "CHACHA20",
+    "ECDSA",
+    "aECDSA",
+    "RSA",
+    "aRSA",
+    "SHA256",
+    "SHA384",
+    "TLSv1.2",
+    "SUITEB128",
+    "SUITEB192",
+];
+
+/// The suites an OpenSSL cipher list names. Named TLS 1.2 suites restrict
+/// TLS 1.2; named TLS 1.3 suites restrict TLS 1.3, else its defaults stay
+/// (OpenSSL configures them apart). A list using keywords leaves the
+/// default set (`None`); unknown names are skipped, and a list naming
+/// nothing at all fails.
+fn suites(list: &str) -> Result<Option<Vec<u16>>, ()> {
+    let mut tls12 = Vec::new();
+    let mut tls13 = Vec::new();
+    let mut loose = false;
+    for tok in list.split([':', ',', ' ']).map(str::trim) {
+        if tok.is_empty() || tok.starts_with(['!', '-', '+', '@']) {
+            continue;
+        }
+        match SUITES.iter().find(|s| s.1.eq_ignore_ascii_case(tok)) {
+            Some(&(id, _)) if id < 0x1400 => tls13.push(id),
+            Some(&(id, _)) => tls12.push(id),
+            None => {
+                let word = |w: &str| KEYWORDS.iter().any(|k| w.split('=').next() == Some(*k));
+                loose |= tok.split('+').all(word);
+            }
+        }
+    }
+    if loose {
+        return Ok(None);
+    }
+    if tls12.is_empty() && tls13.is_empty() {
+        return Err(());
+    }
+    if tls13.is_empty() {
+        tls13 = SUITES[..3].iter().map(|s| s.0).collect();
+    }
+    tls13.extend(tls12);
+    Ok(Some(tls13))
 }
 
 /// The key and certificates of a PKCS#12 file: the certificate the key
@@ -250,6 +526,7 @@ fn tls_context(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         }
         b = b.client_auth(ClientAuth::new(roots, required));
     }
+    b = tuning(cx, o)?.apply(b);
     let keys_v = opt(cx, o, "ticketKeys");
     let keys = if keys_v.is_undefined() || keys_v.is_null() {
         random_bytes(48)
@@ -293,13 +570,19 @@ struct Wrap {
     secured: bool,
     /// The handshake or a record failed; nothing more goes through.
     failed: bool,
+    /// This side's leaf certificate, if it presents one.
+    own: Option<Vec<u8>>,
 }
 
 std::thread_local! {
     static WRAPS: RefCell<HashMap<u64, Wrap>> = RefCell::new(HashMap::new());
 }
 
-fn new_wrap(conn: purecrypto::tls::Connection, host: Option<String>) -> NanBox {
+fn new_wrap(
+    conn: purecrypto::tls::Connection,
+    host: Option<String>,
+    own: Option<Vec<u8>>,
+) -> NanBox {
     let id = next_id();
     let w = Wrap {
         eng: Eng {
@@ -309,6 +592,7 @@ fn new_wrap(conn: purecrypto::tls::Connection, host: Option<String>) -> NanBox {
         host,
         secured: false,
         failed: false,
+        own,
     };
     WRAPS.with(|m| m.borrow_mut().insert(id, w));
     NanBox::number(id as f64)
@@ -323,7 +607,7 @@ fn tls_wrap_client(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> 
     let fail = |cx: &mut Ctx<'_>, e: &NetError| error_value(cx, e);
     let cfg = client_config(&t).map_err(|e| fail(cx, &e))?;
     let conn = purecrypto::tls::Connection::client(&cfg).map_err(|e| fail(cx, &tls_error(&e)))?;
-    Ok(new_wrap(conn, Some(t.servername.clone())))
+    Ok(new_wrap(conn, Some(t.servername.clone()), t.own_cert()))
 }
 
 /// `tlsWrapServer(contextId)` — a server engine under a secure context.
@@ -340,7 +624,11 @@ fn tls_wrap_server(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> 
         let e = tls_error(&e);
         error_value(cx, &e)
     })?;
-    Ok(new_wrap(conn, None))
+    let own = cfg
+        .identity
+        .as_ref()
+        .and_then(|i| i.cert_chain.first().cloned());
+    Ok(new_wrap(conn, None, own))
 }
 
 /// What one pump of a wrapped engine produced.
@@ -389,7 +677,7 @@ impl Wrap {
             match self.eng.conn.handshake()? {
                 HandshakeStatus::Complete => {
                     self.secured = true;
-                    p.secure = Some(secure_info(&self.eng.conn));
+                    p.secure = Some(secure_info(&self.eng.conn, self.own.clone()));
                 }
                 HandshakeStatus::WantWrite => {}
                 HandshakeStatus::WantRead => break,
@@ -497,6 +785,50 @@ fn tls_wrap_close(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     make_buffer(cx, out)
 }
 
+/// `tlsExport(socketId, wrapId, length, label, context?)` — RFC 5705 / 8446
+/// keying material of a TLS socket (`socketId`) or a wrapped stream
+/// (`wrapId`, when not `null`); throws before the handshake completed.
+fn tls_export(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let len = cx.to_number(arg(args, 2))?;
+    let len = if len.is_finite() && len >= 0.0 {
+        len as usize
+    } else {
+        0
+    };
+    let label = cx.to_string(arg(args, 3))?;
+    let c = arg(args, 4);
+    let context = if c.is_undefined() || c.is_null() {
+        Vec::new()
+    } else {
+        super::node::read_bytes(cx, c)
+    };
+    let mut out = alloc::vec![0u8; len];
+    let mut run = |e: &mut Eng| e.conn.tls_exporter(label.as_bytes(), &context, &mut out);
+    let w = arg(args, 1);
+    let r = if w.is_undefined() || w.is_null() {
+        let id = cx.to_number(arg(args, 0))? as u64;
+        super::net::with_sock_tls(id, run)
+    } else {
+        let id = cx.to_number(w)? as u64;
+        wrap_op(id, |w| {
+            if w.secured && !w.failed {
+                Some(run(&mut w.eng))
+            } else {
+                None
+            }
+        })
+        .flatten()
+    };
+    match r {
+        Some(Ok(())) => make_buffer(cx, out),
+        _ => Err(js_error(
+            cx,
+            "TLS socket connection must be securely established",
+            "ERR_TLS_INVALID_STATE",
+        )),
+    }
+}
+
 /// `tlsWrapFree(id)` — drops the engine.
 fn tls_wrap_free(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let id = id_arg(cx, args)?;
@@ -507,7 +839,11 @@ fn tls_wrap_free(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 /// Adds the TLS primitives to the host object `h`.
 pub(super) fn install(cx: &mut Ctx<'_>, h: NanBox) {
     type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> Result<NanBox, NanBox>;
-    let prims: [(&str, u32, Prim); 8] = [
+    let prims: [(&str, u32, Prim); 10] = [
+        ("tlsExport", 5, tls_export),
+        ("tlsCheckTuning", 1, |cx, args| {
+            tuning(cx, arg(args, 0)).map(|_| NanBox::undefined())
+        }),
         ("tlsContext", 1, tls_context),
         ("tlsRootCertificates", 0, tls_root_certificates),
         ("tlsWrapClient", 1, tls_wrap_client),

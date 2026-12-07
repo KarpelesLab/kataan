@@ -39,6 +39,29 @@ function keyString(key) {
   else if (key && key.pem !== undefined) key = key.pem;
   return pemString(key);
 }
+// The passphrase of an encrypted `key`: its own, else `passphrase`.
+function keyPassphrase(key, passphrase) {
+  var k = Array.isArray(key) ? key[0] : key;
+  if (k && typeof k === "object" && k.pem !== undefined && k.passphrase !== undefined) passphrase = k.passphrase;
+  return passphrase === undefined || passphrase === null ? undefined : String(passphrase);
+}
+// `minVersion` / `maxVersion`, `ecdhCurve`, `ciphers` of `options`
+// (validated here, the names by the native side).
+var VERSIONS = ["TLSv1.3", "TLSv1.2", "TLSv1.1", "TLSv1"];
+function tuneOptions(options) {
+  var t = {};
+  [["minVersion", "minimum"], ["maxVersion", "maximum"]].forEach(function (p) {
+    var v = options[p[0]];
+    if (v === undefined || v === null) return;
+    if (VERSIONS.indexOf(v) < 0) throw codeError(TypeError, JSON.stringify(String(v)) + " is not a valid " + p[1] + " TLS protocol version", "ERR_TLS_INVALID_PROTOCOL_VERSION");
+    t[p[0]] = v;
+  });
+  if (options.ecdhCurve !== undefined && options.ecdhCurve !== null) t.ecdhCurve = String(options.ecdhCurve);
+  if (options.ciphers !== undefined && options.ciphers !== null) t.ciphers = String(options.ciphers);
+  if (t.ecdhCurve !== undefined || t.ciphers !== undefined) h.tlsCheckTuning(t);
+  return t;
+}
+function tuneKey(t) { return [t.minVersion, t.maxVersion, t.ecdhCurve, t.ciphers].join("|"); }
 // `pfx` may be a list of `{ buf, passphrase }` objects.
 function pfxOption(pfx, passphrase) {
   if (pfx === undefined || pfx === null) return null;
@@ -65,6 +88,7 @@ function nativeIdentity(options) {
   else if (options.key !== undefined && options.key !== null && options.cert !== undefined && options.cert !== null) {
     o.key = keyString(options.key);
     o.cert = pemString(options.cert);
+    o.passphrase = keyPassphrase(options.key, options.passphrase);
   }
   return o;
 }
@@ -76,11 +100,12 @@ function SecureContext(options) {
   this._ca = pemList(options.ca);
   this._ident = nativeIdentity(options);
   this._alpn = alpnList(options.ALPNProtocols);
+  this._tune = tuneOptions(options);
   this._id = null;
   this._ticketKeys = null;
   if (this._ident.pfx || this._ident.key !== undefined) {
     // (Loads the identity now, so a bad one throws here as in Node.)
-    var res = h.tlsContext(Object.assign({ alpn: this._alpn, ticketKeys: options.ticketKeys }, this._ident));
+    var res = h.tlsContext(Object.assign({ alpn: this._alpn, ticketKeys: options.ticketKeys }, this._tune, this._ident));
     this._id = res.id;
     this._ticketKeys = res.ticketKeys;
   }
@@ -96,6 +121,7 @@ function serverContext(options, ticketKeys) {
   if (!ident.pfx && ident.key === undefined) return null;
   var ca = options.ca !== undefined ? pemList(options.ca) : sc ? sc._ca : null;
   var alpn = options.ALPNProtocols !== undefined ? alpnList(options.ALPNProtocols) : sc ? sc._alpn : [];
+  var tune = Object.assign({}, sc ? sc._tune : {}, tuneOptions(options));
   var o = {
     alpn: alpn,
     ca: ca,
@@ -107,12 +133,14 @@ function serverContext(options, ticketKeys) {
   // server wraps every connection under the same one.)
   var key = null;
   if (sc) {
-    key = [o.requestCert, o.rejectUnauthorized, ca ? ca.join("") : "-", alpn.join(","), o.ticketKeys ? Buf.from(o.ticketKeys).toString("hex") : ""].join("|");
+    key = [o.requestCert, o.rejectUnauthorized, ca ? ca.join("") : "-", alpn.join(","), o.ticketKeys ? Buf.from(o.ticketKeys).toString("hex") : "", tuneKey(tune)].join("|");
     if (!sc._native) sc._native = new Map();
     var hit = sc._native.get(key);
     if (hit) return hit;
   }
-  var res = h.tlsContext(Object.assign(o, ident));
+  var res = h.tlsContext(Object.assign(o, tune, ident));
+  // (The trust list, for a detailed peer certificate's issuers.)
+  res.ca = ca;
   if (sc) sc._native.set(key, res);
   return res;
 }
@@ -130,7 +158,7 @@ function clientOptions(opts, host) {
     alpn: alpnList(opts.ALPNProtocols)
   };
   var ident = sc && (sc._ident.pfx || sc._ident.key !== undefined) && opts.key === undefined && opts.pfx === undefined ? sc._ident : nativeIdentity(opts);
-  Object.assign(o, ident);
+  Object.assign(o, ident, sc ? sc._tune : {}, tuneOptions(opts));
   if (opts.session) o.session = Buf.from(opts.session);
   return o;
 }
@@ -154,6 +182,7 @@ function TLSSocket(socket, options) {
   this._connectEvent = "secureConnect";
   this._parent = null;
   this._wrap = null;
+  this._caList = null;
   if (socket) this._wrapSocket(socket, options);
 }
 inherit(TLSSocket, net.Socket);
@@ -164,6 +193,9 @@ TLSSocket.prototype._onSecure = function (info) {
   this.alpnProtocol = info.alpn || false;
   if (this._isServer) {
     this.servername = info.servername || false;
+    // (A server's session names nothing a client can resume: purecrypto
+    // keeps none on that side.)
+    this._session = Buf.from("kataan-tls-server-session:" + (++serverSessions));
     if (this._requestCert) {
       // (A server that requires a certificate refused the handshake of a
       // client without a trusted one; the rest got here.)
@@ -196,6 +228,7 @@ TLSSocket.prototype._onPreSecureError = function (err) {
   return true;
 };
 var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+var serverSessions = 0;
 // OpenSSL's date form: `Nov  4 12:00:00 2026 GMT`.
 function certDate(secs) {
   var d = new Date(secs * 1000);
@@ -203,23 +236,142 @@ function certDate(secs) {
   var p = function (n) { return n < 10 ? "0" + n : String(n); };
   return MONTHS[d.getUTCMonth()] + " " + (day.length < 2 ? " " + day : day) + " " + p(d.getUTCHours()) + ":" + p(d.getUTCMinutes()) + ":" + p(d.getUTCSeconds()) + " " + d.getUTCFullYear() + " GMT";
 }
-TLSSocket.prototype.getPeerCertificate = function getPeerCertificate() {
-  if (!this._info || !this._info.cert) return this._info ? {} : null;
-  var c = this._info.certInfo || {};
+// node:crypto's X509Certificate (false without the crypto feature).
+var X509 = null;
+function x509Class() {
+  if (X509 === null) {
+    try { X509 = lib.crypto && lib.crypto.X509Certificate || false; } catch (e) { X509 = false; }
+  }
+  return X509;
+}
+function x509Of(der) {
+  var C = x509Class();
+  if (!C || !der) return undefined;
+  try { return new C(der); } catch (e) { return undefined; }
+}
+// A distinguished name's text form (`C=JP\nCN=x`) as Node's object.
+function nameObject(text) {
+  var o = Object.create(null);
+  (text || "").split("\n").forEach(function (line) {
+    var i = line.indexOf("=");
+    if (i < 0) return;
+    var k = line.slice(0, i), v = line.slice(i + 1);
+    if (o[k] === undefined) o[k] = v;
+    else if (Array.isArray(o[k])) o[k].push(v);
+    else o[k] = [o[k], v];
+  });
+  return o;
+}
+var NIST = { prime256v1: "P-256", secp384r1: "P-384", secp521r1: "P-521" };
+var CURVE_BITS = { prime256v1: 256, secp256k1: 256, secp384r1: 384, secp521r1: 521 };
+// What getPeerCertificate() shows of certificate `x`, in Node's order.
+function certObject(x) {
+  var o = { subject: nameObject(x.subject), issuer: nameObject(x.issuer) };
+  if (x.subjectAltName !== undefined) o.subjectaltname = x.subjectAltName;
+  if (x.infoAccess !== undefined) {
+    var ia = Object.create(null);
+    x.infoAccess.split("\n").forEach(function (line) {
+      var m = /^(.*? - [^:]+):(.*)$/.exec(line);
+      if (m) (ia[m[1]] || (ia[m[1]] = [])).push(m[2]);
+    });
+    o.infoAccess = ia;
+  }
+  o.ca = x.ca;
+  var pk;
+  try { pk = x.publicKey; } catch (e) { pk = null; }
+  if (pk && pk.asymmetricKeyType === "rsa") {
+    var d = pk.asymmetricKeyDetails;
+    o.modulus = Buf.from(pk.export({ format: "jwk" }).n, "base64url").toString("hex").toUpperCase();
+    o.bits = d.modulusLength;
+    o.exponent = "0x" + d.publicExponent.toString(16);
+    o.pubkey = pk.export({ format: "der", type: "spki" });
+  } else if (pk && pk.asymmetricKeyType === "ec") {
+    var crv = pk.asymmetricKeyDetails.namedCurve;
+    var jwk = pk.export({ format: "jwk" });
+    o.bits = CURVE_BITS[crv] || Buf.from(jwk.x, "base64url").length * 8;
+    o.pubkey = Buf.concat([Buf.from([4]), Buf.from(jwk.x, "base64url"), Buf.from(jwk.y, "base64url")]);
+    o.asn1Curve = crv;
+    if (NIST[crv]) o.nistCurve = NIST[crv];
+  }
+  o.valid_from = x.validFrom;
+  o.valid_to = x.validTo;
+  o.fingerprint = x.fingerprint;
+  o.fingerprint256 = x.fingerprint256;
+  o.fingerprint512 = x.fingerprint512;
+  if (x.keyUsage) o.ext_key_usage = x.keyUsage;
+  o.serialNumber = x.serialNumber;
+  o.raw = Buf.from(x.raw);
+  return o;
+}
+// Without node:crypto: what the native side parsed of the peer's leaf.
+function basicCertObject(info) {
+  var c = info.certInfo || {};
   var out = { subject: c.subject || {}, issuer: c.issuer || {} };
   if (c.subjectaltname !== undefined) out.subjectaltname = c.subjectaltname;
   if (c.valid_from !== undefined) out.valid_from = certDate(c.valid_from);
   if (c.valid_to !== undefined) out.valid_to = certDate(c.valid_to);
   if (c.fingerprint256 !== undefined) out.fingerprint256 = c.fingerprint256;
-  out.raw = this._info.cert;
+  out.raw = info.cert;
+  return out;
+}
+var rootX509 = null;
+// The certificates that may issue the peer's chain: the rest of the chain
+// it sent, then this side's trust list (`ca`, else the embedded roots).
+TLSSocket.prototype._issuerPool = function () {
+  var pool = [];
+  var chain = this._info.chain || [];
+  for (var i = 1; i < chain.length; i++) { var x = x509Of(chain[i]); if (x) pool.push(x); }
+  var ca = this._isServer ? this._caList : this._tlsOptions && this._tlsOptions.ca;
+  if (ca) {
+    ca.forEach(function (pem) {
+      pem.split(/(?=-----BEGIN CERTIFICATE-----)/).forEach(function (one) {
+        if (one.indexOf("-----BEGIN CERTIFICATE-----") >= 0) { var x = x509Of(one); if (x) pool.push(x); }
+      });
+    });
+  } else {
+    if (!rootX509) rootX509 = exports.rootCertificates.map(x509Of).filter(Boolean);
+    pool = pool.concat(rootX509);
+  }
+  return pool;
+};
+TLSSocket.prototype.getPeerCertificate = function getPeerCertificate(detailed) {
+  if (!this._info) return null;
+  if (!this._info.cert) return {};
+  var x = x509Of(this._info.cert);
+  if (!x) return basicCertObject(this._info);
+  var out = certObject(x);
+  if (!detailed) return out;
+  // The issuers, up to a self-signed root (its own issuer, as in Node).
+  var pool = this._issuerPool(), cur = out, seen = [x];
+  for (;;) {
+    if (x.checkIssued(x)) { cur.issuerCertificate = cur; break; }
+    var next = null;
+    for (var i = 0; i < pool.length && !next; i++) {
+      if (seen.indexOf(pool[i]) < 0 && x.checkIssued(pool[i])) next = pool[i];
+    }
+    if (!next) break;
+    seen.push(next);
+    cur = cur.issuerCertificate = certObject(next);
+    x = next;
+  }
   return out;
 };
-TLSSocket.prototype.getCertificate = function getCertificate() { return this._info ? {} : null; };
+TLSSocket.prototype.getCertificate = function getCertificate() {
+  if (!this._info) return null;
+  var x = x509Of(this._info.ownCert);
+  return x ? certObject(x) : {};
+};
+TLSSocket.prototype.getX509Certificate = function getX509Certificate() {
+  return this._info ? x509Of(this._info.ownCert) : undefined;
+};
+TLSSocket.prototype.getPeerX509Certificate = function getPeerX509Certificate() {
+  return this._info ? x509Of(this._info.cert) : undefined;
+};
 TLSSocket.prototype.getProtocol = function getProtocol() { return this._info ? this._info.protocol : null; };
 TLSSocket.prototype.getCipher = function getCipher() {
   if (!this._info) return null;
-  var name = this._info.cipher || "unknown";
-  return { name: name, standardName: name, version: this._info.protocol };
+  var std = this._info.cipher || "unknown";
+  return { name: this._info.cipherName || std, standardName: std, version: this._info.protocol };
 };
 // (A session is an opaque token naming one this process keeps: it resumes
 // within the process only.)
@@ -229,20 +381,52 @@ TLSSocket.prototype.isSessionReused = function isSessionReused() { return !!(thi
 TLSSocket.prototype.setSession = function setSession(session) {
   if (this._tlsOptions) this._tlsOptions.session = Buf.from(session);
 };
-TLSSocket.prototype.getEphemeralKeyInfo = function getEphemeralKeyInfo() { return this._isServer ? null : {}; };
+// The key exchange's ephemeral key (a client's view; servers get null).
+TLSSocket.prototype.getEphemeralKeyInfo = function getEphemeralKeyInfo() {
+  if (!this._info || this._isServer) return null;
+  return Object.assign({}, this._info.group || {});
+};
 TLSSocket.prototype.getFinished = function getFinished() { return undefined; };
 TLSSocket.prototype.getPeerFinished = function getPeerFinished() { return undefined; };
 TLSSocket.prototype.getSharedSigalgs = function getSharedSigalgs() { return []; };
 TLSSocket.prototype.setServername = function setServername() {};
 TLSSocket.prototype.setMaxSendFragment = function setMaxSendFragment() { return false; };
 TLSSocket.prototype.enableTrace = function enableTrace() {};
+function typeName(v) {
+  if (v === null) return "null";
+  if (typeof v === "function") return "function " + v.name;
+  if (typeof v === "object") return v.constructor && v.constructor.name ? "an instance of " + v.constructor.name : typeof v;
+  var shown = typeof v === "string" ? "'" + v + "'" : String(v);
+  return "type " + typeof v + " (" + shown + ")";
+}
+function argType(name, what, v) {
+  return codeError(TypeError, "The \"" + name + "\" argument must be " + what + ". Received " + (v === undefined ? "undefined" : typeName(v)), "ERR_INVALID_ARG_TYPE");
+}
 TLSSocket.prototype.renegotiate = function renegotiate(options, cb) {
-  var err = codeError(Error, "TLS session renegotiation is not supported", "ERR_TLS_RENEGOTIATION_DISABLED");
-  if (typeof cb === "function") tick(cb, err);
+  if (options === null || typeof options !== "object") throw argType("options", "of type object", options);
+  if (cb !== undefined && typeof cb !== "function") throw argType("callback", "of type function", cb);
+  if (this.destroyed) return;
+  var err;
+  if (this._info && this._info.protocol === "TLSv1.3") {
+    // (TLS 1.3 has no renegotiation; OpenSSL refuses it so.)
+    err = codeError(Error, "error:0A00010A:SSL routines::wrong ssl version", "ERR_SSL_WRONG_SSL_VERSION");
+    err.library = "SSL routines";
+    err.reason = "wrong ssl version";
+  } else {
+    err = codeError(Error, "TLS session renegotiation is not supported", "ERR_TLS_RENEGOTIATION_DISABLED");
+  }
+  if (cb) tick(cb, err);
   return false;
 };
-TLSSocket.prototype.exportKeyingMaterial = function exportKeyingMaterial() {
-  throw codeError(Error, "kataan: exportKeyingMaterial is not supported", "ERR_NOT_SUPPORTED");
+TLSSocket.prototype.exportKeyingMaterial = function exportKeyingMaterial(length, label, context) {
+  if (typeof length !== "number") throw argType("length", "of type number", length);
+  if (typeof label !== "string") throw argType("label", "of type string", label);
+  if (context !== undefined && !ArrayBuffer.isView(context)) {
+    throw argType("context", "an instance of Buffer, TypedArray, or DataView", context);
+  }
+  if (!this._secured || this.destroyed) throw codeError(Error, "TLS socket connection must be securely established", "ERR_TLS_INVALID_STATE");
+  var w = this._wrap;
+  return h.tlsExport(this._id, w ? w.id : null, length, label, context);
 };
 
 // ------------------------------------------------------------ TLS over a stream
@@ -255,6 +439,7 @@ TLSSocket.prototype._wrapSocket = function (socket, options) {
   if (this._isServer) {
     var ctx = serverContext(options);
     if (!ctx) throw codeError(Error, "A TLS server socket needs a secureContext (or key and cert)", "ERR_TLS_MISSING_IDENTITY");
+    this._caList = ctx.ca;
     this._wrap.id = h.tlsWrapServer(ctx.id);
     if (options.server) this._server = this.server = options.server;
   }
@@ -426,6 +611,7 @@ Server.prototype._adopt = function (aid, local, remote) {
   s._sockname = local;
   s._peername = remote;
   s._server = this;
+  s._caList = this._ctx.ca;
   s.once("secure", function () { self.emit("secureConnection", s); });
   s._id = h.netStart(aid, this._ctx.id, s._onNative.bind(s));
   return s;
