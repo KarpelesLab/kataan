@@ -1,6 +1,84 @@
 use super::*;
 
 impl Interp {
+    /// V8's message for `Function.prototype.<method>` (`call`, `apply`,
+    /// `bind`) reached with the non-callable receiver `recv`: `bind`'s
+    /// fixed text; else the script call that reached it (`f.call is not a
+    /// function`, `fn is not a function`), else — called from a built-in
+    /// (`[1].map(Function.prototype.call)`) — the receiver itself, as
+    /// `call` (`number 7 is not a function`) and `apply`
+    /// (`Function.prototype.apply was called on 7, which is a number and
+    /// not a function`) each word it. `recv` is the raw receiver, never boxed.
+    pub(crate) fn fn_proto_non_callable_message(&self, method: &str, recv: NanBox) -> String {
+        if method == "bind" {
+            return String::from("Bind must be called on a function");
+        }
+        if let Some(text) = crate::nbvm::msg_hint::forwarded_call_text(&self.realm) {
+            return alloc::format!("{text} is not a function");
+        }
+        if method != "apply" {
+            return alloc::format!("{} is not a function", self.realm.message_value_desc(recv));
+        }
+        let kind = match self.realm.type_of_value(recv) {
+            _ if matches!(recv.unpack(), Unpacked::Null) => String::from("null"),
+            "object" => String::from("an object"),
+            t => alloc::format!("a {t}"),
+        };
+        alloc::format!(
+            "Function.prototype.apply was called on {}, which is {kind} and not a function",
+            self.message_receiver_text(recv)
+        )
+    }
+
+    /// `v` as V8 shows a receiver in a message without running code: a
+    /// primitive's string form (`abc`, `1` for `1n`, `Symbol(q)`), an error
+    /// as `Name: message`, an array or a primitive wrapper as `[object
+    /// Array]` / `[object Number]` (a Date, a RegExp likewise), another
+    /// object as `#<Ctor>`.
+    fn message_receiver_text(&self, v: NanBox) -> String {
+        let Some(h) = v.as_handle().map(Handle::from_raw) else {
+            return self.realm.to_display_string(v);
+        };
+        if self.realm.symbol_at(h).is_some()
+            || self.realm.string_value(h).is_some()
+            || self.realm.is_bigint(h)
+        {
+            return self.realm.to_display_string(v);
+        }
+        if self.realm.date_at(h).is_some() {
+            return String::from("[object Date]");
+        }
+        if self.realm.regexp_at(h).is_some() {
+            return String::from("[object RegExp]");
+        }
+        let text = |k: &str| {
+            self.realm
+                .get_property(h, k)
+                .filter(|s| self.realm.type_of_value(*s) == "string")
+                .map(|s| self.realm.to_display_string(s))
+        };
+        if self.realm.get_property(h, ERROR_DATA).is_some() {
+            let name = text("name").unwrap_or_else(|| String::from("Error"));
+            return match text("message").filter(|m| !m.is_empty()) {
+                Some(m) if !name.is_empty() => alloc::format!("{name}: {m}"),
+                Some(m) => m,
+                None => name,
+            };
+        }
+        if let Some(prim) = self.realm.get_property(h, PRIM_WRAP) {
+            let tag = match self.realm.type_of_value(prim) {
+                "number" => "Number",
+                "string" => "String",
+                "boolean" => "Boolean",
+                "bigint" => "BigInt",
+                "symbol" => "Symbol",
+                _ => "Object",
+            };
+            return alloc::format!("[object {tag}]");
+        }
+        self.realm.message_object_text(v)
+    }
+
     /// `Function.prototype.toString` source-representation for the callable
     /// `handle`: `class <Name> { }` for a class, else NativeFunction syntax
     /// (`function <name>() { [native code] }` — the engine retains no source).
@@ -926,15 +1004,7 @@ impl Interp {
             // inherited on a non-callable object (`new M().call()`,
             // `({}).toString()`) still resolves through the normal property lookup.
             let m = match method {
-                "bind" => String::from("Bind must be called on a function"),
-                // (V8 names the script call that reached it — `f.call is
-                // not a function` — else the value.)
-                "call" | "apply" => match crate::nbvm::msg_hint::forwarded_call_text(&self.realm) {
-                    Some(text) => alloc::format!("{text} is not a function"),
-                    None => {
-                        alloc::format!("{} is not a function", self.realm.message_value_desc(recv))
-                    }
-                },
+                "bind" | "call" | "apply" => self.fn_proto_non_callable_message(method, recv),
                 _ => alloc::format!("Function.prototype.{method} called on non-callable receiver"),
             };
             return Err(self.type_error(&m));

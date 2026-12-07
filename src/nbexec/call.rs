@@ -1313,6 +1313,15 @@ impl Interp {
                 if matches!(name.as_str(), "then" | "catch" | "finally") {
                     return self.promise_proto_dispatch(&name, this_val, args);
                 }
+                // `Function.prototype.{call,apply,bind}` (no `Array.prototype`
+                // method shares their names) reject a non-callable `this`
+                // before any boxing: V8's message names the raw receiver.
+                if matches!(name.as_str(), "call" | "apply" | "bind")
+                    && !self.is_callable_value(this_val)
+                {
+                    let m = self.fn_proto_non_callable_message(&name, this_val);
+                    return Err(self.type_error(&m));
+                }
                 // Every `Array.prototype` method begins with `ToObject(this value)`,
                 // which throws a TypeError for `null`/`undefined`.
                 if matches!(this_val.unpack(), Unpacked::Null | Unpacked::Undefined) {
