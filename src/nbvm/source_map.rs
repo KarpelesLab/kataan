@@ -235,8 +235,9 @@ fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
-/// The local path a `file://` URL names (percent-decoded; on Windows,
-/// `file:///C:/x` is `C:/x`); any other name as is.
+/// The local path a `file://` URL names (percent-decoded; a drive-letter
+/// URL, `file:///C:/x/y`, is the Windows path `C:\x\y`, as Node's
+/// `fileURLToPath` gives it there); any other name as is.
 #[must_use]
 pub fn file_path(name: &str) -> String {
     let Some(p) = name.strip_prefix("file://") else {
@@ -245,7 +246,7 @@ pub fn file_path(name: &str) -> String {
     let s = String::from_utf8_lossy(&percent_decode(p)).into_owned();
     let b = s.as_bytes();
     if b.len() > 2 && b[0] == b'/' && b[2] == b':' && b[1].is_ascii_alphabetic() {
-        return String::from(&s[1..]);
+        return s[1..].replace('/', "\\");
     }
     s
 }
@@ -423,5 +424,7 @@ mod tests {
             "file:///a/b/orig.ts"
         );
         assert_eq!(resolve("C:\\a\\gen.js", "o.ts"), "C:\\a\\o.ts");
+        assert_eq!(file_path("file:///C:/a/b%20c/o.ts"), "C:\\a\\b c\\o.ts");
+        assert_eq!(file_path("file:///a/b/o.ts"), "/a/b/o.ts");
     }
 }
