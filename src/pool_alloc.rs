@@ -165,6 +165,24 @@ unsafe impl Sync for Stash {}
 /// stale value only costs one wasted lock or one bump instead of a reuse.
 static STASH_HAS: [AtomicBool; NCLASS] = [const { AtomicBool::new(false) }; NCLASS];
 
+/// Set once a thread's exit teardown could not take the stash lock within
+/// [`EXIT_PATIENCE`]: its holder is gone. On Windows, `ExitProcess` kills
+/// every other thread (one may be inside `Stash::with`) and only then runs
+/// the exiting thread's thread-local destructors, the teardown among them.
+/// From then on nothing takes the lock: caches keep what they free, refill
+/// from the system, and cacheless frees are leaked.
+static ABANDONED: AtomicBool = AtomicBool::new(false);
+
+/// How long a thread's exit teardown waits for the stash lock before taking
+/// it for abandoned (the lock guards a few list splices: any live holder
+/// releases it within microseconds).
+const EXIT_PATIENCE: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[inline]
+fn abandoned() -> bool {
+    ABANDONED.load(Ordering::Relaxed)
+}
+
 static STASH: Stash = Stash {
     lock: AtomicBool::new(false),
     lists: UnsafeCell::new([List::EMPTY; NCLASS]),
@@ -190,6 +208,38 @@ impl Stash {
         let r = unsafe { f(&mut *self.lists.get(), &mut *self.spare.get()) };
         self.lock.store(false, Ordering::Release);
         r
+    }
+
+    /// [`Stash::with`], giving up (`None`) when the lock stays held for
+    /// `patience`.
+    fn try_with<R>(
+        &self,
+        patience: std::time::Duration,
+        f: impl FnOnce(&mut [List; NCLASS], &mut *mut Spare) -> R,
+    ) -> Option<R> {
+        let mut since: Option<std::time::Instant> = None;
+        let mut spins = 0u32;
+        while self
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            spins += 1;
+            if spins < 1024 {
+                core::hint::spin_loop();
+                continue;
+            }
+            // (`Instant` and `yield_now` do not allocate.)
+            let t0 = *since.get_or_insert_with(std::time::Instant::now);
+            if t0.elapsed() >= patience {
+                return None;
+            }
+            std::thread::yield_now();
+        }
+        // SAFETY: as in `with`: the lock is held until the store below.
+        let r = unsafe { f(&mut *self.lists.get(), &mut *self.spare.get()) };
+        self.lock.store(false, Ordering::Release);
+        Some(r)
     }
 }
 
@@ -244,7 +294,7 @@ impl Cache {
     #[cold]
     fn refill(&mut self, c: usize) -> *mut u8 {
         let size = class_size(c);
-        let stolen = if STASH_HAS[c].load(Ordering::Relaxed) {
+        let stolen = if STASH_HAS[c].load(Ordering::Relaxed) && !abandoned() {
             STASH.with(|lists, _| {
                 STASH_HAS[c].store(false, Ordering::Relaxed);
                 core::mem::replace(&mut lists[c], List::EMPTY)
@@ -274,15 +324,19 @@ impl Cache {
     /// or a fresh chunk from the system. The old arena's tail (less than one
     /// block of the class that needed it) is abandoned.
     fn new_arena(&mut self) {
-        let spare = STASH.with(|_, spare| {
-            let s = *spare;
-            if !s.is_null() {
-                // SAFETY: `s` heads the spare list (under the lock); its
-                // header was written by `Cache::tear_down`.
-                *spare = unsafe { (*s).next };
-            }
-            s
-        });
+        let spare = if abandoned() {
+            ptr::null_mut()
+        } else {
+            STASH.with(|_, spare| {
+                let s = *spare;
+                if !s.is_null() {
+                    // SAFETY: `s` heads the spare list (under the lock); its
+                    // header was written by `Cache::tear_down`.
+                    *spare = unsafe { (*s).next };
+                }
+                s
+            })
+        };
         if !spare.is_null() {
             self.bump = spare.cast();
             // SAFETY: as above; the header is read before the region is reused.
@@ -310,6 +364,9 @@ impl Cache {
         }
         let l = &mut self.lists[c];
         l.push(p);
+        if abandoned() {
+            return;
+        }
         let full = core::mem::replace(l, List::EMPTY);
         STASH.with(|lists, _| {
             lists[c].append(full);
@@ -320,7 +377,17 @@ impl Cache {
     /// Hands every list and the unused arena tail back to the stash and marks
     /// the cache [`DEAD`], so whatever this thread frees or allocates later
     /// (in other thread-local destructors) goes through the stash.
+    ///
+    /// When the stash lock looks abandoned (see [`ABANDONED`]) the cache
+    /// stays live instead, keeping its blocks: the process is ending.
     fn tear_down(&mut self) {
+        if abandoned() {
+            return;
+        }
+        let Some(()) = STASH.try_with(EXIT_PATIENCE, |_, _| ()) else {
+            ABANDONED.store(true, Ordering::Relaxed);
+            return;
+        };
         self.state = DEAD;
         self.limit = [0; NCLASS];
         let lists = core::mem::replace(&mut self.lists, [List::EMPTY; NCLASS]);
@@ -434,7 +501,11 @@ fn alloc_slow(cache: *mut Cache, c: usize) -> *mut u8 {
 /// Fallback allocation of class `c` without a thread cache.
 #[cold]
 fn alloc_uncached(c: usize) -> *mut u8 {
-    let p = STASH.with(|lists, _| lists[c].pop());
+    let p = if abandoned() {
+        ptr::null_mut()
+    } else {
+        STASH.with(|lists, _| lists[c].pop())
+    };
     if !p.is_null() {
         return p;
     }
@@ -445,6 +516,9 @@ fn alloc_uncached(c: usize) -> *mut u8 {
 /// Fallback free of class `c` without a thread cache.
 #[cold]
 fn dealloc_uncached(p: *mut u8, c: usize) {
+    if abandoned() {
+        return; // (leaked: the process is ending)
+    }
     STASH.with(|lists, _| {
         lists[c].push(p);
         STASH_HAS[c].store(true, Ordering::Relaxed);
@@ -651,6 +725,49 @@ mod tests {
                 a.dealloc(z, l);
             }
         }
+    }
+
+    /// A thread exiting while the stash lock is held for good (on Windows,
+    /// `ExitProcess` kills its holder before running the exiting thread's
+    /// thread-local destructors) leaves its cache instead of waiting forever.
+    #[test]
+    fn exit_teardown_gives_up_on_an_abandoned_stash_lock() {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let t = std::thread::spawn(move || {
+            let a = PoolAlloc;
+            let l = lay(64, 8);
+            // SAFETY: non-zero size; freed right away. (The cache goes live
+            // and gets its arena while the lock is free.)
+            unsafe {
+                let p = a.alloc(l);
+                assert!(!p.is_null());
+                a.dealloc(p, l);
+            }
+            ready_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            // (The thread exits here: its cache's teardown meets the lock.)
+        });
+        ready_rx.recv().unwrap();
+        while STASH
+            .lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::thread::yield_now();
+        }
+        go_tx.send(()).unwrap();
+        // (`is_finished` turns true before the thread-local destructors
+        // run, so this waits for the teardown's verdict itself.)
+        let start = std::time::Instant::now();
+        while !abandoned() && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let gave_up = abandoned();
+        ABANDONED.store(false, Ordering::Relaxed);
+        STASH.lock.store(false, Ordering::Release);
+        t.join().unwrap();
+        assert!(gave_up, "exit teardown waited on the held lock");
     }
 
     /// A spare arena tail shorter than the block a fresh thread needs must be
