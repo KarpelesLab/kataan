@@ -22,7 +22,7 @@ use crate::heap::Handle;
 use crate::nanbox::NanBox;
 use crate::nbexec::Ctx;
 
-use session::{Event, Kind, OutField, Session, Settings};
+use session::{Event, Kind, Options, OutField, Padding, Session, Settings};
 
 type R = Result<NanBox, NanBox>;
 type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> R;
@@ -129,6 +129,92 @@ fn settings_from(cx: &mut Ctx<'_>, base: Settings, o: NanBox) -> Result<Settings
     Ok(s)
 }
 
+/// `settings.customSettings` (`{ id: value }`) as pairs.
+fn custom_from(cx: &mut Ctx<'_>, o: NanBox) -> Result<Vec<(u16, u32)>, NanBox> {
+    let mut out = Vec::new();
+    if !cx.is_object(o) {
+        return Ok(out);
+    }
+    let c = cx.get(o, "customSettings")?;
+    if !cx.is_object(c) {
+        return Ok(out);
+    }
+    let keys = cx.own_keys(c);
+    for k in keys {
+        let v = cx.get(c, &k)?;
+        let id = k.parse::<u32>().unwrap_or(0);
+        let v = cx.to_number(v)?;
+        if id > 0 && id <= 0xffff && v >= 0.0 && v <= f64::from(u32::MAX) {
+            out.push((id as u16, v as u32));
+        }
+    }
+    Ok(out)
+}
+
+/// Pairs as a `{ id: value }` object.
+fn custom_obj(cx: &mut Ctx<'_>, pairs: &[(u16, u32)]) -> NanBox {
+    let o = cx.new_object();
+    for &(id, v) in pairs {
+        let n = cx.number(f64::from(v));
+        cx.set(o, &alloc::format!("{id}"), n);
+    }
+    o
+}
+
+/// The session options of `create`'s third argument.
+fn options_from(cx: &mut Ctx<'_>, o: NanBox) -> Result<Options, NanBox> {
+    let mut opts = Options::default();
+    if !cx.is_object(o) {
+        return Ok(opts);
+    }
+    let num = |cx: &mut Ctx<'_>, k: &str| -> Result<Option<f64>, NanBox> {
+        let v = cx.get(o, k)?;
+        if cx.type_of(v) != "number" {
+            return Ok(None);
+        }
+        let n = cx.to_number(v)?;
+        Ok(n.is_finite().then_some(n))
+    };
+    if let Some(n) = num(cx, "maxHeaderListPairs")? {
+        opts.max_header_list_pairs = n.max(0.0) as usize;
+    }
+    if let Some(n) = num(cx, "maxSendHeaderBlockLength")? {
+        opts.max_send_header_block = n.max(0.0) as usize;
+    }
+    if let Some(n) = num(cx, "peerMaxConcurrentStreams")? {
+        opts.peer_max_concurrent_streams = n.clamp(0.0, f64::from(u32::MAX)) as u32;
+    }
+    if let Some(n) = num(cx, "paddingStrategy")? {
+        opts.padding = match n as u32 {
+            1 => Padding::Aligned,
+            2 => Padding::Max,
+            _ => Padding::None,
+        };
+    }
+    if let Some(n) = num(cx, "maxSessionMemory")? {
+        // (In megabytes.)
+        opts.max_session_memory = (n.max(1.0) * 1_048_576.0) as usize;
+    }
+    if let Some(n) = num(cx, "maxSessionRejectedStreams")? {
+        opts.max_rejected_streams = n.clamp(0.0, f64::from(u32::MAX)) as u32;
+    }
+    let settings = cx.get(o, "settings")?;
+    opts.custom_settings = custom_from(cx, settings)?;
+    let rc = cx.get(o, "remoteCustomSettings")?;
+    if cx.is_array(rc) {
+        let mut ids = Vec::new();
+        for i in 0..cx.array_len(rc).unwrap_or(0) {
+            let v = cx.array_get(rc, i);
+            let n = cx.to_number(v)?;
+            if (0.0..=65535.0).contains(&n) {
+                ids.push(n as u16);
+            }
+        }
+        opts.remote_custom = Some(ids);
+    }
+    Ok(opts)
+}
+
 fn settings_obj(cx: &mut Ctx<'_>, s: Settings) -> NanBox {
     let o = cx.new_object();
     let num = |cx: &mut Ctx<'_>, k: &str, v: u32| {
@@ -148,13 +234,14 @@ fn settings_obj(cx: &mut Ctx<'_>, s: Settings) -> NanBox {
     o
 }
 
-/// `create(isServer, settings)` → a session object; its first bytes (the
-/// preface, our SETTINGS) are ready to `take`.
+/// `create(isServer, settings, options)` → a session object; its first
+/// bytes (the preface, our SETTINGS) are ready to `take`.
 fn create(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let server = cx.to_boolean(arg(a, 0));
     let settings = settings_from(cx, Settings::default(), arg(a, 1))?;
+    let opts = options_from(cx, arg(a, 2))?;
     let o = cx.new_object();
-    let s: Shared = Rc::new(RefCell::new(Session::new(server, settings)));
+    let s: Shared = Rc::new(RefCell::new(Session::new(server, settings, opts)));
     cx.set_native_state(o, s);
     Ok(o)
 }
@@ -173,7 +260,23 @@ fn kind_code(k: Kind) -> f64 {
         Kind::Response => 1.0,
         Kind::Informational => 2.0,
         Kind::Trailers => 3.0,
+        Kind::PushResponse => 4.0,
     }
+}
+
+fn header_list(cx: &mut Ctx<'_>, fields: &[hpack::Field]) -> (NanBox, NanBox) {
+    let mut flat = Vec::with_capacity(fields.len() * 2);
+    let mut sens = Vec::new();
+    for f in fields {
+        let n = from_latin1(cx, &f.name);
+        let v = from_latin1(cx, &f.value);
+        flat.push(n);
+        flat.push(v);
+        if f.never_index {
+            sens.push(n);
+        }
+    }
+    (cx.new_array(flat), cx.new_array(sens))
 }
 
 /// `take(session)` → `null`, or `[bytes | null, ...events]`, each event an
@@ -182,7 +285,10 @@ fn kind_code(k: Kind) -> f64 {
 /// `[2, id, Buffer, end]` data, `[3, id, code, remote]` close,
 /// `[4, id]` drain, `[5]` settings, `[6]` settings ack,
 /// `[7, Buffer, ack]` ping, `[8, code, lastId, Buffer]` goaway,
-/// `[9, code, message]` connection error.
+/// `[9, code, message]` connection error,
+/// `[10, parent, id, [name, value, ...], [sensitive names]]` push promise,
+/// `[11, id, origin, value]` altsvc, `[12, [origin, ...]]` origin,
+/// `[13, id, type, code]` a frame that could not be sent.
 fn take(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let s = session(cx, arg(a, 0))?;
     let (out, events) = {
@@ -206,19 +312,7 @@ fn take(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
                 end,
                 kind,
             } => {
-                let mut flat = Vec::with_capacity(fields.len() * 2);
-                let mut sens = Vec::new();
-                for f in &fields {
-                    let n = from_latin1(cx, &f.name);
-                    let v = from_latin1(cx, &f.value);
-                    flat.push(n);
-                    flat.push(v);
-                    if f.never_index {
-                        sens.push(n);
-                    }
-                }
-                let flat = cx.new_array(flat);
-                let sens = cx.new_array(sens);
+                let (flat, sens) = header_list(cx, &fields);
                 alloc::vec![
                     cx.number(1.0),
                     cx.number(f64::from(id)),
@@ -258,6 +352,32 @@ fn take(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
                 let m = cx.string(msg);
                 alloc::vec![cx.number(9.0), cx.number(f64::from(code)), m]
             }
+            Event::Push { parent, id, fields } => {
+                let (flat, sens) = header_list(cx, &fields);
+                alloc::vec![
+                    cx.number(10.0),
+                    cx.number(f64::from(parent)),
+                    cx.number(f64::from(id)),
+                    flat,
+                    sens,
+                ]
+            }
+            Event::AltSvc { id, origin, value } => {
+                let o = from_latin1(cx, &origin);
+                let v = from_latin1(cx, &value);
+                alloc::vec![cx.number(11.0), cx.number(f64::from(id)), o, v]
+            }
+            Event::Origin { origins } => {
+                let list: Vec<NanBox> = origins.iter().map(|o| from_latin1(cx, o)).collect();
+                let arr = cx.new_array(list);
+                alloc::vec![cx.number(12.0), arr]
+            }
+            Event::FrameError { id, ty, code } => alloc::vec![
+                cx.number(13.0),
+                cx.number(f64::from(id)),
+                cx.number(f64::from(ty)),
+                cx.number(f64::from(code)),
+            ],
         };
         let ev = cx.new_array(vals);
         items.push(ev);
@@ -276,6 +396,52 @@ fn request(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
         Ok(id) => cx.number(f64::from(id)),
         Err(why) => cx.string(why),
     })
+}
+
+/// `pushPromise(session, parent, flat, sensitive)` → the promised stream's
+/// id, or a string naming why none could be (`"disabled"`, `"closed"`,
+/// `"goaway"`, `"ids"`, `"dead"`).
+fn push_promise(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
+    let s = session(cx, arg(a, 0))?;
+    let parent = u32_arg(cx, arg(a, 1))?;
+    let fields = out_fields(cx, arg(a, 2), arg(a, 3))?;
+    let r = s.borrow_mut().push_promise(parent, fields);
+    Ok(match r {
+        Ok(id) => cx.number(f64::from(id)),
+        Err(why) => cx.string(why),
+    })
+}
+
+/// `altsvc(session, id, origin, value)`.
+fn altsvc(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
+    let s = session(cx, arg(a, 0))?;
+    let id = u32_arg(cx, arg(a, 1))?;
+    let origin = latin1(cx, arg(a, 2))?;
+    let value = latin1(cx, arg(a, 3))?;
+    s.borrow_mut().altsvc(id, &origin, &value);
+    Ok(cx.undefined())
+}
+
+/// `origin(session, [origin, ...])`.
+fn origin(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
+    let s = session(cx, arg(a, 0))?;
+    let list = arg(a, 1);
+    let mut origins = Vec::new();
+    for i in 0..cx.array_len(list).unwrap_or(0) {
+        let v = cx.array_get(list, i);
+        origins.push(latin1(cx, v)?);
+    }
+    s.borrow_mut().origin(&origins);
+    Ok(cx.undefined())
+}
+
+/// `consume(session, id, n)`: the stream's reader took `n` octets.
+fn consume(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
+    let s = session(cx, arg(a, 0))?;
+    let id = u32_arg(cx, arg(a, 1))?;
+    let n = u32_arg(cx, arg(a, 2))?;
+    s.borrow_mut().consume(id, n);
+    Ok(cx.undefined())
 }
 
 /// `headers(session, id, flat, sensitive, end)` → whether it was sent.
@@ -349,21 +515,38 @@ fn settings(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     // (Merged over the latest we sent, acknowledged or not.)
     let base = s.borrow().latest_local_settings();
     let new = settings_from(cx, base, arg(a, 1))?;
-    s.borrow_mut().send_settings(new, false);
+    let custom = custom_from(cx, arg(a, 1))?;
+    s.borrow_mut().send_settings(new, false, &custom);
     Ok(cx.undefined())
 }
 
 /// `localSettings(session)` / `remoteSettings(session)`.
 fn local_settings(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let s = session(cx, arg(a, 0))?;
-    let v = s.borrow().local_settings();
-    Ok(settings_obj(cx, v))
+    let (v, custom) = {
+        let s = s.borrow();
+        (s.local_settings(), s.local_custom().to_vec())
+    };
+    let o = settings_obj(cx, v);
+    if !custom.is_empty() {
+        let c = custom_obj(cx, &custom);
+        cx.set(o, "customSettings", c);
+    }
+    Ok(o)
 }
 
 fn remote_settings(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let s = session(cx, arg(a, 0))?;
-    let v = s.borrow().remote_settings();
-    Ok(settings_obj(cx, v))
+    let (v, custom) = {
+        let s = s.borrow();
+        (s.remote_settings(), s.remote_custom().to_vec())
+    };
+    let o = settings_obj(cx, v);
+    if !custom.is_empty() {
+        let c = custom_obj(cx, &custom);
+        cx.set(o, "customSettings", c);
+    }
+    Ok(o)
 }
 
 /// `state(session)` → Node's `session.state` numbers (plus
@@ -395,6 +578,8 @@ fn state(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     }
     let d = cx.boolean(s.is_dead());
     cx.set(o, "dead", d);
+    let m = cx.number(s.memory() as f64);
+    cx.set(o, "memory", m);
     let sv = cx.boolean(s.is_server());
     cx.set(o, "server", sv);
     Ok(o)
@@ -433,7 +618,11 @@ fn set_local_window_size(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
 /// Installs the primitives as the `http2` object of the module registry's
 /// host object `h`.
 pub(super) fn install(cx: &mut Ctx<'_>, h: Handle) {
-    let prims: [(&str, Prim); 16] = [
+    let prims: [(&str, Prim); 20] = [
+        ("pushPromise", push_promise),
+        ("altsvc", altsvc),
+        ("origin", origin),
+        ("consume", consume),
         ("create", create),
         ("receive", receive),
         ("take", take),
