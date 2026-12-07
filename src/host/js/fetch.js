@@ -39,6 +39,34 @@
   function fetchFailed(message) {
     return new TypeError('fetch failed', { cause: new Error(message) });
   }
+  // What an ERR_INVALID_ARG_TYPE message says it received.
+  function received(v) {
+    if (v === null || v === undefined) return String(v);
+    if (typeof v === 'function') return 'function ' + v.name;
+    if (typeof v === 'object') {
+      var c = v.constructor;
+      return c && c.name ? 'an instance of ' + c.name : 'an instance of Object';
+    }
+    var shown = typeof v === 'string' ? "'" + v + "'" : String(v);
+    return 'type ' + typeof v + ' (' + shown + ')';
+  }
+  function argTypeError(message) {
+    var e = new TypeError(message);
+    e.code = 'ERR_INVALID_ARG_TYPE';
+    return e;
+  }
+  // A chunk of a streamed request body as Node's fetch writes it to the
+  // socket: a string as UTF-8, any view's bytes as they are; an
+  // ArrayBuffer, or anything else, fails the request.
+  function uploadBytes(v) {
+    if (v instanceof Uint8Array) return v;
+    if (typeof v === 'string') return utf8Encode(v);
+    if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+    if (v instanceof ArrayBuffer) {
+      throw argTypeError('The "chunk" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received ' + received(v));
+    }
+    throw argTypeError('The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received ' + received(v));
+  }
 
   // ---------------------------------------------------------------------
   // Streams (src/host/js/streams.js; `streams` is its internals object)
@@ -602,21 +630,40 @@
     }
     return ac.signal;
   }
+  // The RequestInit enums, with their values in the order Node lists them.
   var ENUMS = {
-    redirect: ['follow', 'error', 'manual'],
+    referrerPolicy: ['', 'no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin',
+      'strict-origin', 'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url'],
     mode: ['navigate', 'same-origin', 'no-cors', 'cors'],
     credentials: ['omit', 'same-origin', 'include'],
     cache: ['default', 'no-store', 'reload', 'no-cache', 'force-cache', 'only-if-cached'],
+    redirect: ['follow', 'manual', 'error'],
+    // (Node 22's fetch has no 'full': a streamed body is still sent while
+    // the response is read, over HTTP/1.1.)
     duplex: ['half']
   };
+  // RequestInit's string members, in the order Node converts them — all
+  // before the constructor does anything else, so a bad `duplex` is
+  // reported even without a body, and before a bad method.
+  var INIT_STRINGS = ['method', 'referrer', 'referrerPolicy', 'mode', 'credentials', 'cache',
+    'redirect', 'integrity', 'duplex'];
+  function convertInit(init) {
+    for (var i = 0; i < INIT_STRINGS.length; i++) {
+      var k = INIT_STRINGS[i], v = init[k];
+      if (v === undefined) continue;
+      if (typeof v === 'symbol') {
+        throw new TypeError('Request constructor: init.' + k + ' is a symbol, which cannot be converted to a DOMString.');
+      }
+      var allowed = ENUMS[k];
+      if (allowed && allowed.indexOf(String(v)) < 0) {
+        throw new TypeError('Request constructor: ' + String(v) + ' is not an accepted type. Expected one of ' +
+          allowed.join(', ') + '.');
+      }
+    }
+  }
   function enumOpt(init, key, fallback) {
     var v = init[key];
-    if (v === undefined) return fallback;
-    v = String(v);
-    if (ENUMS[key].indexOf(v) < 0) {
-      throw new TypeError("Request: '" + v + "' is not a valid value for '" + key + "'");
-    }
-    return v;
+    return v === undefined ? fallback : String(v);
   }
   class Request {
     constructor(input, init) {
@@ -625,6 +672,7 @@
       }
       if (init === undefined || init === null) init = {};
       if (!isObject(init)) throw new TypeError('Request: init must be an object');
+      convertInit(init);
       var src = REQ.get(input);
       var r = {};
       if (src) {
@@ -649,7 +697,7 @@
       if (init.method !== undefined) r.method = normalizeMethod(init.method);
       r.redirect = enumOpt(init, 'redirect', r.redirect);
       r.mode = enumOpt(init, 'mode', r.mode);
-      if (r.mode === 'navigate') throw new TypeError("Request: mode 'navigate' is not allowed");
+      if (r.mode === 'navigate') throw new TypeError('Request constructor: invalid request mode navigate.');
       r.credentials = enumOpt(init, 'credentials', r.credentials);
       r.cache = enumOpt(init, 'cache', r.cache);
       if (init.integrity !== undefined) r.integrity = String(init.integrity);
@@ -943,20 +991,24 @@
       var onPull;
       if (upload) {
         var reader = upload;
+        // (The upload goes on while the response is read: a failure once
+        // the response is out ends its body, as undici's 'terminated'.)
+        var uploadFailed = function (e) {
+          if (mine !== hop || finished) return;
+          fail(new TypeError(response ? 'terminated' : 'fetch failed', { cause: e }));
+        };
         onPull = function () {
           if (mine !== hop || finished) return;
           reader.read().then(function (res) {
             if (mine !== hop || finished) return;
             if (res.done) { uploadChunk(id, null); return; }
-            if (!(res.value instanceof Uint8Array)) {
-              fail(new TypeError('fetch failed', { cause: new TypeError('Received non-Uint8Array chunk') }));
-              return;
-            }
-            uploadChunk(id, res.value);
+            var bytes;
+            try { bytes = uploadBytes(res.value); } catch (e) { return uploadFailed(e); }
+            uploadChunk(id, bytes);
           }, function (e) {
             if (mine !== hop) return;
             upload = null;
-            fail(new TypeError('fetch failed', { cause: e }));
+            uploadFailed(e);
           });
         };
       }

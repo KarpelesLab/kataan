@@ -74,6 +74,17 @@ struct Req {
 
 fn read_request(conn: &TcpStream) -> std::io::Result<Req> {
     let mut r = BufReader::new(conn.try_clone()?);
+    let (method, path, headers) = read_request_head(&mut r)?;
+    if path == "/duplex" {
+        duplex_echo(&mut r, conn)?;
+        return Err(std::io::ErrorKind::Other.into());
+    }
+    read_request_body(&mut r, method, path, headers)
+}
+
+type ReqHead = (String, String, Vec<(String, String)>);
+
+fn read_request_head(r: &mut BufReader<TcpStream>) -> std::io::Result<ReqHead> {
     let mut line = String::new();
     r.read_line(&mut line)?;
     let mut parts = line.split_whitespace();
@@ -91,6 +102,48 @@ fn read_request(conn: &TcpStream) -> std::io::Result<Req> {
             headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
         }
     }
+    Ok((method, path, headers))
+}
+
+/// `/duplex`: answers at once (a chunked response), then echoes each chunk
+/// of the chunked request body as it arrives (`echo:<chunk>`), and ends with
+/// `end` once the request body has.
+fn duplex_echo(r: &mut BufReader<TcpStream>, conn: &TcpStream) -> std::io::Result<()> {
+    let mut w = conn.try_clone()?;
+    w.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+    w.flush()?;
+    let mut send = |part: &[u8]| -> std::io::Result<()> {
+        w.write_all(format!("{:x}\r\n", part.len()).as_bytes())?;
+        w.write_all(part)?;
+        w.write_all(b"\r\n")?;
+        w.flush()
+    };
+    loop {
+        let mut size = String::new();
+        r.read_line(&mut size)?;
+        let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        let mut chunk = vec![0; n];
+        r.read_exact(&mut chunk)?;
+        let mut crlf = [0u8; 2];
+        r.read_exact(&mut crlf)?;
+        let mut echo = b"echo:".to_vec();
+        echo.extend_from_slice(&chunk);
+        send(&echo)?;
+    }
+    send(b"end")?;
+    w.write_all(b"0\r\n\r\n")?;
+    w.flush()
+}
+
+fn read_request_body(
+    r: &mut BufReader<TcpStream>,
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+) -> std::io::Result<Req> {
     let chunked = headers
         .iter()
         .any(|(k, v)| k == "transfer-encoding" && v.eq_ignore_ascii_case("chunked"));
@@ -781,9 +834,6 @@ fn streamed_upload_errors_abort_and_redirects() {
         });
         try { await fetch(BASE + '/echo', { method: 'POST', body: boom, duplex: 'half' }); }
         catch (e) { console.log(e.name, e.message, e.cause.message); }
-        const bad = new ReadableStream({ start(c) { c.enqueue('not bytes'); c.close(); } });
-        try { await fetch(BASE + '/echo', { method: 'POST', body: bad, duplex: 'half' }); }
-        catch (e) { console.log(e.name, e.cause.message); }
         const ac = new AbortController();
         let cancelled = null;
         const endless = new ReadableStream({
@@ -801,7 +851,142 @@ fn streamed_upload_errors_abort_and_redirects() {
         const e = await r.json();
         console.log(r.redirected, e.method, JSON.stringify(e.body));
         "#,
-        "TypeError fetch failed boom\nTypeError Received non-Uint8Array chunk\nabort AbortError AbortError\n\
+        "TypeError fetch failed boom\nabort AbortError AbortError\n\
          fetch failed cannot follow a redirect with a streamed request body\ntrue GET \"\"\n",
+    );
+}
+
+/// A streamed request body keeps going while the response is read (Node 22
+/// does this over HTTP/1.1 with `duplex: 'half'`, its only value): each
+/// chunk waits for the echo of the one before. An upload failing after the
+/// response head ends the response body (`terminated`); chunks of other
+/// types are written as Node's fetch writes them. (Recorded from Node 22.)
+#[test]
+fn full_duplex_upload_runs_while_the_response_is_read() {
+    check(
+        r#"
+        const te = new TextEncoder(), td = new TextDecoder();
+        // Each chunk after the first waits for the echo of the one before:
+        // only an upload that goes on while the response is read finishes.
+        let n = 0, echoed = 0, wake = null;
+        const body = new ReadableStream({
+          async pull(c) {
+            if (n === 3) { c.close(); return; }
+            while (echoed < n) await new Promise((r) => { wake = r; });
+            c.enqueue(te.encode('m' + n++));
+          },
+        }, { highWaterMark: 0 });
+        const ac = new AbortController();
+        const guard = setTimeout(() => ac.abort(), 20000);
+        const res = await fetch(BASE + '/duplex', { method: 'POST', body, duplex: 'half', signal: ac.signal });
+        console.log('response', res.status, 'before the upload ended:', n < 3);
+        let got = '';
+        for await (const chunk of res.body) {
+          got += td.decode(chunk);
+          echoed = got.split('echo:').length - 1;
+          if (wake) { const w = wake; wake = null; w(); }
+        }
+        clearTimeout(guard);
+        console.log(got);
+
+        // The upload failing once the response is out ends the response body.
+        let step = 0;
+        const failing = new ReadableStream({
+          async pull(c) {
+            if (step++ === 0) { c.enqueue(te.encode('a')); return; }
+            while (echoed < 1) await new Promise((r) => { wake = r; });
+            c.error(new Error('boom'));
+          },
+        }, { highWaterMark: 0 });
+        echoed = 0;
+        const r2 = await fetch(BASE + '/duplex', { method: 'POST', body: failing, duplex: 'half' });
+        console.log('response', r2.status);
+        try {
+          let text = '';
+          for await (const chunk of r2.body) {
+            text += td.decode(chunk);
+            echoed = text.split('echo:').length - 1;
+            if (wake) { const w = wake; wake = null; w(); }
+          }
+          console.log('body ended', text);
+        } catch (e) { console.log('body error', e.name, e.message, e.cause && e.cause.message); }
+
+        // Chunks of other types, as Node's fetch writes them.
+        for (const v of ['stré', new Uint16Array([0x6968]), new DataView(new Uint8Array([111, 107]).buffer), new ArrayBuffer(2), { a: 1 }, null, 7]) {
+          const s = new ReadableStream({ start(c) { c.enqueue(v); c.close(); } });
+          try {
+            const e = await (await fetch(BASE + '/echo', { method: 'POST', body: s, duplex: 'half' })).json();
+            console.log('sent', JSON.stringify(e.body));
+          } catch (e) { console.log(e.name, e.message, e.cause.name, e.cause.code, e.cause.message); }
+        }
+        "#,
+        "response 200 before the upload ended: true\n\
+         echo:m0echo:m1echo:m2end\n\
+         response 200\n\
+         body error TypeError terminated boom\n\
+         sent \"stré\"\n\
+         sent \"hi\"\n\
+         sent \"ok\"\n\
+         TypeError fetch failed TypeError ERR_INVALID_ARG_TYPE The \"chunk\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received an instance of ArrayBuffer\n\
+         TypeError fetch failed TypeError ERR_INVALID_ARG_TYPE The \"string\" argument must be of type string or an instance of Buffer or ArrayBuffer. Received an instance of Object\n\
+         TypeError fetch failed TypeError ERR_INVALID_ARG_TYPE The \"string\" argument must be of type string or an instance of Buffer or ArrayBuffer. Received null\n\
+         TypeError fetch failed TypeError ERR_INVALID_ARG_TYPE The \"string\" argument must be of type string or an instance of Buffer or ArrayBuffer. Received type number (7)\n",
+    );
+}
+
+/// `RequestInit` checks in Node's order and words: every enum (and a
+/// symbol in any string member) before anything else, `duplex: 'full'`
+/// refused like any unknown value. (Recorded from Node 22.)
+#[test]
+fn request_init_conversion_matches_node() {
+    check(
+        r#"
+        const rs = () => new ReadableStream();
+        const tries = [
+          { method: 'POST', body: rs(), duplex: 'full' },
+          { method: 'POST', body: rs() },
+          { method: 'POST', body: rs(), duplex: undefined },
+          { method: 'POST', body: rs(), duplex: null },
+          { duplex: 'full' },
+          { duplex: '' },
+          { duplex: Symbol('s') },
+          { duplex: 'x', redirect: 'y' },
+          { duplex: 'x', mode: 'y' },
+          { cache: 'x', duplex: 'y' },
+          { credentials: 'x' },
+          { referrerPolicy: 'x', mode: 'y' },
+          { duplex: 'x', method: 'TRACE' },
+          { duplex: 'x', body: 'z' },
+          { redirect: Symbol('r') },
+          { mode: 'navigate' },
+          { method: 'POST', body: rs(), duplex: { toString() { return 'half'; } } },
+          { duplex: 'half' },
+        ];
+        for (const init of tries) {
+          try { const r = new Request('http://a/', init); console.log('ok', r.duplex); }
+          catch (e) { console.log(e.name, e.message); }
+        }
+        try { await fetch('http://127.0.0.1:1/', { method: 'POST', body: rs(), duplex: 'full' }); }
+        catch (e) { console.log('fetch', e.name, e.message); }
+        "#,
+        "TypeError Request constructor: full is not an accepted type. Expected one of half.\n\
+         TypeError RequestInit: duplex option is required when sending a body.\n\
+         TypeError RequestInit: duplex option is required when sending a body.\n\
+         TypeError Request constructor: null is not an accepted type. Expected one of half.\n\
+         TypeError Request constructor: full is not an accepted type. Expected one of half.\n\
+         TypeError Request constructor:  is not an accepted type. Expected one of half.\n\
+         TypeError Request constructor: init.duplex is a symbol, which cannot be converted to a DOMString.\n\
+         TypeError Request constructor: y is not an accepted type. Expected one of follow, manual, error.\n\
+         TypeError Request constructor: y is not an accepted type. Expected one of navigate, same-origin, no-cors, cors.\n\
+         TypeError Request constructor: x is not an accepted type. Expected one of default, no-store, reload, no-cache, force-cache, only-if-cached.\n\
+         TypeError Request constructor: x is not an accepted type. Expected one of omit, same-origin, include.\n\
+         TypeError Request constructor: x is not an accepted type. Expected one of , no-referrer, no-referrer-when-downgrade, same-origin, origin, strict-origin, origin-when-cross-origin, strict-origin-when-cross-origin, unsafe-url.\n\
+         TypeError Request constructor: x is not an accepted type. Expected one of half.\n\
+         TypeError Request constructor: x is not an accepted type. Expected one of half.\n\
+         TypeError Request constructor: init.redirect is a symbol, which cannot be converted to a DOMString.\n\
+         TypeError Request constructor: invalid request mode navigate.\n\
+         ok half\n\
+         ok half\n\
+         fetch TypeError Request constructor: full is not an accepted type. Expected one of half.\n",
     );
 }

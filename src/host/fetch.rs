@@ -23,7 +23,13 @@
 //! JS as the socket accepts them — never buffered whole. `rsurl` takes only
 //! buffered bodies, so this case runs a small HTTP/1.1 client of its own
 //! (TCP, TLS through `rsurl::tls`, `Content-Encoding` decoded with `compcol`).
-//! Per the Fetch spec such a request can only follow a `303` redirect.
+//! Per the Fetch spec such a request can only follow a `303` redirect. The
+//! upload runs on a thread of its own while the exchange's thread reads the
+//! response, so the response head and body come through while the body is
+//! still being sent — full duplex, as Node 22's fetch does over HTTP/1.1
+//! (under `duplex: 'half'`, the only value it accepts). One writer thread per
+//! connection does every socket write (TLS records included), so neither
+//! side ever blocks on the network while holding a lock.
 //!
 //! The redirect policy (`follow` / `error` / `manual`, the 20-hop limit,
 //! method rewriting, dropping body and credential headers) lives in the
@@ -33,7 +39,7 @@
 //!
 //! Not provided: cookies, caching modes, CORS (there is no origin), proxies
 //! and HTTP/2 for streamed uploads (they always go over a direct HTTP/1.1
-//! connection), and full-duplex (`duplex: 'full'`) exchanges.
+//! connection).
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -80,6 +86,8 @@ struct FlowState {
     upload: VecDeque<Upload>,
     /// The streamed-upload socket, so `abort` can shut it down.
     sock: Option<TcpStream>,
+    /// The response is over: a streamed upload still running stops.
+    upload_stop: bool,
 }
 
 type Flow = Arc<(Mutex<FlowState>, Condvar)>;
@@ -226,6 +234,10 @@ struct Exchange {
     body: Option<Vec<u8>>,
     /// The body is a stream JS feeds through `onPull` / `uploadChunk`.
     streamed: bool,
+    /// A streamed body's own pending operation: the upload runs alongside
+    /// the response (full duplex) and keeps the loop alive while it waits
+    /// for JS, whatever the response side does.
+    upload_handle: Option<IoHandle>,
 }
 
 /// `start(method, url, headers, body, onHead, onChunk, onDone, onPull?)` →
@@ -271,6 +283,7 @@ fn start(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
             handle: None,
             upload: VecDeque::new(),
             sock: None,
+            upload_stop: false,
         }),
         Condvar::new(),
     ));
@@ -293,6 +306,7 @@ fn start(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         headers,
         body,
         streamed,
+        upload_handle: streamed.then(pending::begin),
     };
     let link = Link {
         handle: Some(pending::begin()),
@@ -457,22 +471,6 @@ impl Link {
         }
     }
 
-    /// Asks JS for the next upload chunk and waits for it.
-    fn next_upload(&mut self) -> Result<Upload, Stopped> {
-        self.post(self.cbs.pull());
-        let flow = self.flow.clone();
-        let mut st = lock(&flow);
-        loop {
-            if st.cancelled {
-                return Err(Stopped);
-            }
-            if let Some(u) = st.upload.pop_front() {
-                return Ok(u);
-            }
-            st = flow.1.wait(st).unwrap_or_else(|p| p.into_inner());
-        }
-    }
-
     fn head(&self, status: u16, reason: String, headers: Vec<(String, String)>) {
         self.post(self.cbs.head(status, reason, headers));
     }
@@ -502,7 +500,8 @@ const ABORTED: &str = "This operation was aborted";
 fn run_exchange(ex: Exchange, token: rsurl::CancelToken, link: Link) {
     if ex.streamed {
         let link = RefCell::new(link);
-        let r = streamed_exchange(&ex, &link);
+        let mut ex = ex;
+        let r = streamed_exchange(&mut ex, &link);
         let link = link.into_inner();
         let r = if link.cancelled() {
             Err(ABORTED.to_string())
@@ -565,17 +564,269 @@ fn run_exchange(ex: Exchange, token: rsurl::CancelToken, link: Link) {
     }
 }
 
-/// A byte stream the streamed-upload client can drive (TCP or TLS over TCP).
-trait Conn: Read + Write {}
-impl<T: Read + Write> Conn for T {}
-
 fn io_text(e: &std::io::Error) -> String {
     e.to_string()
 }
 
+/// How far a streamed upload may run ahead of the socket before it waits.
+const UPLOAD_AHEAD: usize = 64 * 1024;
+
+/// Bytes bound for a streamed exchange's socket, written by one thread of
+/// their own. Nothing else ever blocks on a socket write, so the upload
+/// (which waits for JS) and the response reader never stall each other: a
+/// server that reads the request only as fast as its response is read (an
+/// echo applying backpressure) cannot wedge the exchange.
+struct OutQueue {
+    st: Mutex<OutState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct OutState {
+    bufs: VecDeque<Vec<u8>>,
+    /// Bytes in `bufs` plus the write in progress.
+    queued: usize,
+    /// No more writes: the exchange is over, or the socket failed.
+    closed: bool,
+}
+
+impl OutQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(OutQueue {
+            st: Mutex::new(OutState::default()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, OutState> {
+        self.st.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn push(&self, b: Vec<u8>) -> std::io::Result<()> {
+        let mut st = self.lock();
+        if st.closed {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        st.queued += b.len();
+        st.bufs.push_back(b);
+        self.cv.notify_all();
+        Ok(())
+    }
+
+    /// Waits until at most `limit` bytes are queued; `false` once closed.
+    fn wait_below(&self, limit: usize) -> bool {
+        let mut st = self.lock();
+        while !st.closed && st.queued > limit {
+            st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+        }
+        !st.closed
+    }
+
+    fn close(&self) {
+        let mut st = self.lock();
+        st.closed = true;
+        st.bufs.clear();
+        self.cv.notify_all();
+    }
+
+    /// The writer thread: drains the queue into `sock` until closed.
+    fn run(&self, mut sock: TcpStream) {
+        loop {
+            let b = {
+                let mut st = self.lock();
+                loop {
+                    if st.closed {
+                        return;
+                    }
+                    if let Some(b) = st.bufs.pop_front() {
+                        break b;
+                    }
+                    st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+                }
+            };
+            let ok = sock.write_all(&b).is_ok();
+            let mut st = self.lock();
+            st.queued = st.queued.saturating_sub(b.len());
+            if !ok {
+                st.closed = true;
+                st.bufs.clear();
+            }
+            self.cv.notify_all();
+            if !ok {
+                return;
+            }
+        }
+    }
+}
+
+/// The TCP transport under a streamed exchange's TLS: reads come off the
+/// socket, writes go to the [`OutQueue`] (they never block), so the TLS
+/// engine's lock is only ever held for in-memory work.
+struct QueuedSock {
+    tcp: TcpStream,
+    out: Arc<OutQueue>,
+}
+
+impl Read for QueuedSock {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for QueuedSock {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.out.push(buf.to_vec())?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl rsurl::net::NetStream for QueuedSock {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.tcp.set_read_timeout(dur)
+    }
+    fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.tcp.set_write_timeout(dur)
+    }
+    fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.tcp.peer_addr()
+    }
+    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.tcp.local_addr()
+    }
+    fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+        self.tcp.shutdown(how)
+    }
+    fn try_clone_box(&self) -> std::io::Result<Box<dyn rsurl::net::NetStream>> {
+        Ok(Box::new(QueuedSock {
+            tcp: self.tcp.try_clone()?,
+            out: self.out.clone(),
+        }))
+    }
+}
+
+/// The reading half of a streamed exchange's TLS connection.
+struct TlsReader(Arc<rsurl::tls::TlsConn>);
+
+impl Read for TlsReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+/// How a streamed exchange's request bytes reach its [`OutQueue`].
+enum Sender {
+    Plain(Arc<OutQueue>),
+    /// Encrypted first (the engine's [`QueuedSock`] queues the records).
+    Tls(Arc<rsurl::tls::TlsConn>, Arc<OutQueue>),
+}
+
+impl Sender {
+    fn send(&self, b: Vec<u8>) -> std::io::Result<()> {
+        match self {
+            Sender::Plain(q) => q.push(b),
+            Sender::Tls(c, _) => c.write(&b),
+        }
+    }
+
+    fn queue(&self) -> &OutQueue {
+        match self {
+            Sender::Plain(q) | Sender::Tls(_, q) => q,
+        }
+    }
+}
+
+/// The upload thread of a streamed exchange: asks JS for each body chunk
+/// (through a pending operation of its own) and queues it, framed as an
+/// HTTP/1.1 chunk, until the body ends — while the response is read on the
+/// exchange's thread (full duplex, as undici does over HTTP/1.1). Stops
+/// early when the exchange is aborted or its response is over; a failed
+/// write just ends the upload (the response side reports what happened to
+/// the connection).
+fn upload_body(sender: &Sender, flow: &Flow, handle: &IoHandle, cbs: Callbacks) {
+    loop {
+        handle.post(cbs.pull());
+        let next = {
+            let mut st = lock(flow);
+            loop {
+                if st.cancelled || st.upload_stop {
+                    return;
+                }
+                if let Some(u) = st.upload.pop_front() {
+                    break u;
+                }
+                st = flow.1.wait(st).unwrap_or_else(|p| p.into_inner());
+            }
+        };
+        match next {
+            Upload::Data(b) => {
+                if b.is_empty() {
+                    continue;
+                }
+                let mut framed = alloc::format!("{:x}\r\n", b.len()).into_bytes();
+                framed.extend_from_slice(&b);
+                framed.extend_from_slice(b"\r\n");
+                if sender.send(framed).is_err() || !sender.queue().wait_below(UPLOAD_AHEAD) {
+                    return;
+                }
+            }
+            Upload::End => {
+                let _ = sender.send(b"0\r\n\r\n".to_vec());
+                return;
+            }
+        }
+    }
+}
+
+/// A streamed exchange's threads, stopped and joined when it ends (however
+/// it ends): the upload is told to stop, the queue closed and the socket
+/// shut down (which also wakes a writer blocked on it).
+struct Duplex {
+    flow: Flow,
+    out: Arc<OutQueue>,
+    tcp: TcpStream,
+    writer: Option<std::thread::JoinHandle<()>>,
+    upload: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Duplex {
+    fn drop(&mut self) {
+        {
+            let mut st = lock(&self.flow);
+            st.upload_stop = true;
+            self.flow.1.notify_all();
+        }
+        self.out.close();
+        let _ = self.tcp.shutdown(std::net::Shutdown::Both);
+        // (Joined before the exchange reports its outcome: no pull request
+        // of the upload's may come after the final completion.)
+        if let Some(t) = self.upload.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.writer.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn spawn_named(
+    name: &str,
+    f: impl FnOnce() + Send + 'static,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(f)
+        .map_err(|e| io_text(&e))
+}
+
 /// The streamed-upload exchange: a direct HTTP/1.1 connection whose request
-/// body is sent chunked as JS supplies it.
-fn streamed_exchange(ex: &Exchange, link: &RefCell<Link>) -> Result<(), String> {
+/// body is sent chunked as JS supplies it, from a thread of its own, while
+/// this one reads the response — so the response (head and body) comes
+/// through while the upload is still running.
+fn streamed_exchange(ex: &mut Exchange, link: &RefCell<Link>) -> Result<(), String> {
     let url = rsurl::Url::parse(&ex.url).map_err(|e| error_text(&e))?;
     let tls = match url.scheme.as_str() {
         "http" => false,
@@ -601,18 +852,39 @@ fn streamed_exchange(ex: &Exchange, link: &RefCell<Link>) -> Result<(), String> 
     tcp.set_read_timeout(Some(READ_TIMEOUT))
         .map_err(|e| io_text(&e))?;
     let _ = tcp.set_nodelay(true);
+    let flow = link.borrow().flow.clone();
     {
-        let l = link.borrow();
-        let mut st = lock(&l.flow);
+        let mut st = lock(&flow);
         if st.cancelled {
             return Err(ABORTED.to_string());
         }
         st.sock = tcp.try_clone().ok();
     }
-    let mut conn: Box<dyn Conn> = if tls {
-        Box::new(rsurl::tls::connect_over(tcp, &host).map_err(|e| error_text(&e))?)
+    let clone = |t: &TcpStream| t.try_clone().map_err(|e| io_text(&e));
+    let out = OutQueue::new();
+    let mut duplex = Duplex {
+        flow: flow.clone(),
+        out: out.clone(),
+        tcp: clone(&tcp)?,
+        writer: None,
+        upload: None,
+    };
+    let sock = clone(&tcp)?;
+    let q = out.clone();
+    duplex.writer = Some(spawn_named("kataan-fetch-out", move || q.run(sock))?);
+    let (reader, sender): (Box<dyn Read>, Sender) = if tls {
+        let transport: Box<dyn rsurl::net::NetStream> = Box::new(QueuedSock {
+            tcp: clone(&tcp)?,
+            out: out.clone(),
+        });
+        let stream = rsurl::tls::connect_over(transport, &host).map_err(|e| error_text(&e))?;
+        let conn = Arc::new(stream.into_concurrent(Box::new(tcp)));
+        (
+            Box::new(TlsReader(conn.clone())),
+            Sender::Tls(conn, out.clone()),
+        )
     } else {
-        Box::new(tcp)
+        (Box::new(tcp), Sender::Plain(out.clone()))
     };
 
     // Request head.
@@ -639,36 +911,20 @@ fn streamed_exchange(ex: &Exchange, link: &RefCell<Link>) -> Result<(), String> 
         }
     }
     head.push_str("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
-    conn.write_all(head.as_bytes()).map_err(|e| io_text(&e))?;
-    conn.flush().map_err(|e| io_text(&e))?;
+    sender.send(head.into_bytes()).map_err(|e| io_text(&e))?;
 
-    // Body: one HTTP chunk per stream chunk, as JS produces them.
-    loop {
-        let next = link
-            .borrow_mut()
-            .next_upload()
-            .map_err(|Stopped| ABORTED.to_string())?;
-        match next {
-            Upload::Data(b) => {
-                if b.is_empty() {
-                    continue;
-                }
-                let mut framed = alloc::format!("{:x}\r\n", b.len()).into_bytes();
-                framed.extend_from_slice(&b);
-                framed.extend_from_slice(b"\r\n");
-                conn.write_all(&framed).map_err(|e| io_text(&e))?;
-                conn.flush().map_err(|e| io_text(&e))?;
-            }
-            Upload::End => {
-                conn.write_all(b"0\r\n\r\n").map_err(|e| io_text(&e))?;
-                conn.flush().map_err(|e| io_text(&e))?;
-                break;
-            }
-        }
+    // Body: one HTTP chunk per stream chunk, as JS produces them, from the
+    // upload thread.
+    if let Some(handle) = ex.upload_handle.take() {
+        let cbs = link.borrow().cbs;
+        let f = flow.clone();
+        duplex.upload = Some(spawn_named("kataan-fetch-up", move || {
+            upload_body(&sender, &f, &handle, cbs);
+        })?);
     }
 
     // Response head (skipping interim 1xx responses).
-    let mut r = BufReader::with_capacity(16 * 1024, conn);
+    let mut r = BufReader::with_capacity(16 * 1024, reader);
     let (status, reason, headers) = loop {
         let (status, reason, headers) = read_head(&mut r)?;
         if (100..200).contains(&status) && status != 101 {
