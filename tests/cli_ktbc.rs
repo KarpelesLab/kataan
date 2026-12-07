@@ -294,7 +294,10 @@ fn cached_scripts_name_their_path_in_stack_traces() {
             "{name}: {}",
             r.stdout
         );
-        assert!(!r.stdout.contains("<anonymous>"), "{}", r.stdout);
+        // (Its top level is `Object.<anonymous>`, as Node names it; no
+        // location is unnamed.)
+        assert!(r.stdout.contains("at Object.<anonymous> ("), "{}", r.stdout);
+        assert!(!r.stdout.contains("(<anonymous>"), "{}", r.stdout);
     }
 }
 

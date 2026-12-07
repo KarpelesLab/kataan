@@ -1,0 +1,17 @@
+Error: plain
+    at f (<dir>/plain.js:15:23)
+    at Object.<anonymous> (<dir>/plain.js:16:19)
+Error: top
+    at Object.<anonymous> (<dir>/plain.js:17:19)
+TypeError: Cannot read properties of null (reading 'x')
+    at Object.<anonymous> (<dir>/plain.js:18:12)
+Error: arrow
+    at <dir>/plain.js:19:26
+    at Object.<anonymous> (<dir>/plain.js:19:45)
+Error: anon
+    at <dir>/plain.js:20:41
+    at Object.<anonymous> (<dir>/plain.js:20:62)
+Error: eval
+    at eval (eval at <anonymous> (<dir>/plain.js:21:7), <anonymous>:1:7)
+    at Object.<anonymous> (<dir>/plain.js:21:7)
+f,,15,true | ,Object,26,false

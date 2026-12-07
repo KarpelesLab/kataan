@@ -103,6 +103,10 @@ pub enum OriginKind {
     CommonJs = 4,
     /// Code of the host runtime itself (its JavaScript preludes).
     Internal = 5,
+    /// A classic script run as Node runs a CommonJS file's code (`kataan
+    /// run file.js` without the module wrapper): its top level's frame is
+    /// Node's wrapper's, `Object.<anonymous>`.
+    NodeScript = 6,
 }
 
 impl OriginKind {
@@ -116,6 +120,7 @@ impl OriginKind {
             3 => Self::Function,
             4 => Self::CommonJs,
             5 => Self::Internal,
+            6 => Self::NodeScript,
             _ => return None,
         })
     }

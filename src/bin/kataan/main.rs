@@ -300,7 +300,8 @@ fn run_script_prepared(
         let mut argv = vec!["kataan", key.as_str()];
         argv.extend_from_slice(rest);
         kataan::host::node::set_argv(&mut interp, &argv);
-        interp.set_script_name(&key);
+        // (Node runs a script file's code as a CommonJS module's.)
+        interp.set_script_origin(&key, kataan::nbvm::srcpos::OriginKind::NodeScript);
         interp.set_script_import_base(Some(key));
     }
     let script = match prepare(&mut interp) {

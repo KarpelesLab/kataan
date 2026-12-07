@@ -41,6 +41,9 @@ pub struct FnDebug {
     /// The register holding the activation's `this` (a suspended async
     /// function's receiver, read from its frame cell).
     pub this_reg: u32,
+    /// The top level of a [`OriginKind::NodeScript`] script: its frame is
+    /// `Object.<anonymous>`, as Node's CommonJS wrapper's.
+    pub node_main: bool,
 }
 
 impl FnDebug {
@@ -51,6 +54,7 @@ impl FnDebug {
             positions: p.positions.clone(),
             origin: p.origin.clone(),
             this_reg: u32::try_from(p.n_params + p.n_captures).unwrap_or(u32::MAX),
+            node_main: false,
         }
     }
 }
@@ -895,7 +899,13 @@ pub fn frames_of(
                 }
             }
         }
-        if !info.is_toplevel && !info.is_construct {
+        // (Node runs a script's code as a CommonJS module's, called with
+        // `module.exports` as its receiver.)
+        if debug.is_some_and(|d| d.node_main) && info.is_toplevel && !info.is_async {
+            info.is_toplevel = false;
+            info.function_name = None;
+            info.type_name = Some(String::from("Object"));
+        } else if !info.is_toplevel && !info.is_construct {
             // (No constructor naming it: its `@@toStringTag`, as V8 names a
             // module namespace receiver `Module`.)
             info.type_name = type_name(realm, this).map(|t| {

@@ -6378,6 +6378,8 @@ impl Interp {
             .map_err(|e| self.compile_error(&e, "the bytecode compiler refused this program"))?;
         let mut tail = tail.into_tail();
         let origin = self.script_origin.take();
+        let node_main =
+            origin.as_deref().map(|o| o.kind) == Some(crate::nbvm::srcpos::OriginKind::NodeScript);
         if origin.is_some() {
             for p in &mut tail {
                 p.origin.clone_from(&origin);
@@ -6387,8 +6389,18 @@ impl Interp {
         // Installed for good, not just for this run: closures the script leaves
         // behind (in globals, timers, promise reactions) stay callable after it.
         self.install_vm_table(table.clone());
+        self.mark_node_main(node_main, main as usize);
         self.prepare_script_for_vm(program)?;
         crate::nbvm::run_program_hosted(self, &table, main as usize, &[]).map_err(vm_to_exec)
+    }
+
+    /// Notes function `main` as the top level of a
+    /// [`NodeScript`](crate::nbvm::srcpos::OriginKind::NodeScript) script
+    /// when `on` (its frame is then `Object.<anonymous>`).
+    fn mark_node_main(&mut self, on: bool, main: usize) {
+        if on && let Some(d) = self.realm.vm_fn_pos.get_mut(main) {
+            d.node_main = true;
+        }
     }
 
     /// Names the script the next [`run`](Self::run) compiles (a path): the
@@ -6437,6 +6449,8 @@ impl Interp {
         script.relocate(old.len() as u32, None);
         let main = script.base + script.main;
         let mut protos = script.protos;
+        let node_main = self.script_origin.as_deref().map(|o| o.kind)
+            == Some(crate::nbvm::srcpos::OriginKind::NodeScript);
         // As `run`: the named script's location goes on its functions — those
         // the artifact carries no origin for (a code-cache entry is keyed by
         // content, so it names whichever path runs it now).
@@ -6449,6 +6463,7 @@ impl Interp {
         }
         let table = old.extended(protos);
         self.install_vm_table(table.clone());
+        self.mark_node_main(node_main, main as usize);
         self.prepare_script_decls(&script.decls)?;
         crate::nbvm::run_program_hosted(self, &table, main as usize, &[]).map_err(vm_to_exec)
     }

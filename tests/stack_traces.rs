@@ -66,6 +66,13 @@ fn script_frames_match_node() {
     check("basic.cjs");
 }
 
+/// A plain script (one `kataan run` runs as a classic script) names its
+/// top level as Node does a CommonJS file's: `at Object.<anonymous>`.
+#[test]
+fn plain_script_frames_match_node() {
+    check("plain.js");
+}
+
 #[test]
 fn module_frames_match_node() {
     check("esm.mjs");
