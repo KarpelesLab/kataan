@@ -10,7 +10,7 @@
 //! ([`super::cjs`]) exposes as `node:` builtins to both `require` and
 //! `import`.
 //!
-//! The networking modules (`net`, `tls`, `http`, `https`, `dns`) and
+//! The networking modules (`net`, `tls`, `http`, `https`, `http2`, `dns`) and
 //! `readline` are **lazy** ([`LAZY`]): the registry holds a getter for each
 //! that evaluates the module (and, for the networking ones, registers the
 //! native primitives of `super::net`) on first use, so they cost a
@@ -44,7 +44,7 @@ pub type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
 
 /// The lazy modules (see the module docs). A test checks each export list
 /// against what the module returns.
-pub const LAZY: [LazyLib; 9] = [
+pub const LAZY: [LazyLib; 10] = [
     (
         "crypto",
         include_str!("js/crypto.js"),
@@ -196,6 +196,24 @@ pub const LAZY: [LazyLib; 9] = [
             "get",
             "globalAgent",
             "request",
+        ],
+        true,
+    ),
+    (
+        "http2",
+        include_str!("js/http2.js"),
+        &[
+            "Http2ServerRequest",
+            "Http2ServerResponse",
+            "connect",
+            "constants",
+            "createSecureServer",
+            "createServer",
+            "getDefaultSettings",
+            "getPackedSettings",
+            "getUnpackedSettings",
+            "performServerHandshake",
+            "sensitiveHeaders",
         ],
         true,
     ),
@@ -368,6 +386,14 @@ fn load_lazy(
         && let Some(h) = host.as_handle()
     {
         super::crypto::install(cx, crate::heap::Handle::from_raw(h));
+    }
+    // `node:http2`'s native half (`super::http2`), on its first load.
+    #[cfg(feature = "net")]
+    if name == "http2"
+        && !cx.has_own(host, "http2")
+        && let Some(h) = host.as_handle()
+    {
+        super::http2::install(cx, crate::heap::Handle::from_raw(h));
     }
     #[cfg(not(feature = "net"))]
     if net {

@@ -20,6 +20,8 @@ mod dns;
 pub mod fetch;
 #[cfg(feature = "module")]
 pub mod fs;
+#[cfg(feature = "net")]
+mod http2;
 pub mod inspect;
 mod inspect_fast;
 pub mod lazy;
