@@ -336,9 +336,14 @@ impl Default for Cursor {
     }
 }
 
-/// Whether some byte of `w` is zero.
-const fn has_zero_byte(w: u64) -> bool {
-    w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080 != 0
+/// The high bit of each byte of `w` (all of whose bytes are below 0x80)
+/// that equals `b`, and no other bit.
+const fn bytes_equal(w: u64, b: u8) -> u64 {
+    const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let x = w ^ (0x0101_0101_0101_0101 * b as u64);
+    // A byte of `x` below 0x80 is nonzero iff adding 0x7f carries into its
+    // high bit (no carry crosses bytes).
+    !((x + LOW7) | x) & 0x8080_8080_8080_8080
 }
 
 impl Cursor {
@@ -349,19 +354,26 @@ impl Cursor {
     fn advance(&mut self, bytes: &[u8], to: usize) {
         let (mut i, mut line, mut col) = (self.at, self.line, self.col);
         while i < to {
-            // Eight plain ASCII characters at a time (no line terminator).
+            // Eight ASCII characters at a time, `\n`s included (a `\r` is
+            // left to the byte path, which looks past the word for its `\n`).
             if let Some(chunk) = bytes.get(i..i + 8)
                 && i + 8 <= to
             {
                 let mut word = [0u8; 8];
                 word.copy_from_slice(chunk);
                 let w = u64::from_le_bytes(word);
-                if w & 0x8080_8080_8080_8080 == 0
-                    && !has_zero_byte(w ^ 0x0a0a_0a0a_0a0a_0a0a)
-                    && !has_zero_byte(w ^ 0x0d0d_0d0d_0d0d_0d0d)
-                {
+                if w & 0x8080_8080_8080_8080 == 0 && bytes_equal(w, b'\r') == 0 {
+                    let lf = bytes_equal(w, b'\n');
+                    if lf == 0 {
+                        col += 8;
+                    } else {
+                        // The last `\n` is byte `k` (little-endian): the
+                        // column restarts after it.
+                        line += lf.count_ones();
+                        let k = (63 - lf.leading_zeros()) / 8;
+                        col = 7 - k;
+                    }
                     i += 8;
-                    col += 8;
                     continue;
                 }
             }
@@ -514,18 +526,22 @@ mod tests {
             }
             (line, col)
         }
-        let src = "let a = 1;\r\nconst bb = 'caf\u{e9}';\rx\u{2028}y\u{2029}z \u{1f600} long ascii run here!\n\
+        let src = "a\nb\nc\n\nd\n12345678\n\n\nlet a = 1;\r\nconst bb = 'caf\u{e9}';\rx\u{2028}y\u{2029}z \u{1f600} long ascii run here!\n\
                    \u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac} q\r\n\r\n end";
         let boundaries: Vec<usize> = src
             .char_indices()
             .map(|(i, _)| i)
             .chain([src.len()])
             .collect();
-        for start in [0usize, 3, 11] {
-            let mut cur = Cursor::default();
-            for &b in boundaries.iter().filter(|&&b| b >= start) {
-                cur.advance(src.as_bytes(), b);
-                assert_eq!((cur.line, cur.col), walk(src, b), "offset {b}");
+        // Every n-th character boundary, from each of the first few (long
+        // strides take the eight-byte path).
+        for stride in 1..=20 {
+            for first in 0..stride {
+                let mut cur = Cursor::default();
+                for &b in boundaries.iter().skip(first).step_by(stride) {
+                    cur.advance(src.as_bytes(), b);
+                    assert_eq!((cur.line, cur.col), walk(src, b), "offset {b}");
+                }
             }
         }
     }
