@@ -75,3 +75,22 @@ hot(spreadSuper);
 function tail(i) { 'use strict'; return callee(...[i, 1, 2]); }
 function spreadTail(i) { const r = tail(i); return r instanceof Error ? r : null; }
 hot(spreadTail);
+
+// The error made below a callee a spread call entered (natively, when
+// compiled): the callee is a frame between, a method naming its receiver.
+function leaf(i) {
+  let s = 0;
+  for (let k = 0; k < 2; k++) s += k;
+  return i === N - 1 ? new Error('leaf ' + s) : null;
+}
+function mid(a, b) { let s = 0; for (let k = 0; k < 2; k++) s += k; return leaf(a + s - 1 + b); }
+const host = { m(a, b) { let s = 0; for (let k = 0; k < 2; k++) s += k; return leaf(a + s - 1 + b); } };
+function viaSpread(i) { const args = [i, 0]; return mid(...args); }
+hot(viaSpread);
+function viaSpreadMethod(i) { return host.m(...[i, 0]); }
+hot(viaSpreadMethod);
+function viaSpreadTail(i) { const x = [0]; return mid(i, ...x); }
+hot(viaSpreadTail);
+function rest(...args) { let s = 0; for (let k = 0; k < 2; k++) s += k; return mid(...args); }
+function viaRest(i) { return rest(i, 0); }
+hot(viaRest);

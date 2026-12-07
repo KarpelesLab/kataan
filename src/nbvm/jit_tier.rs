@@ -2777,6 +2777,9 @@ pub(crate) fn call_receiver(caller: u32, callee: u32, window: u64) -> Option<(Na
         j.call_pcs_to(callee).into_iter().find_map(|pc| {
             let recv = match j.ops().get(pc)? {
                 Op::CallMethod { recv, .. } | Op::CallWithMethod { recv, .. } => *recv,
+                Op::CallSpread { this, .. }
+                | Op::CallSpreadPlain { this, .. }
+                | Op::CallSpreadMid { this, .. } => *this,
                 Op::Construct { .. } | Op::SuperCallArgs { .. } | Op::SuperCall { .. } => {
                     return Some((NanBox::undefined(), true));
                 }

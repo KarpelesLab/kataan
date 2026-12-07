@@ -54,3 +54,28 @@ Error: callee
     at spreadTail (<dir>/spread.cjs:76:36)
     at hot (<dir>/spread.cjs:19:17)
     at Object.<anonymous> (<dir>/spread.cjs:77:1)
+Error: leaf 1
+    at leaf (<dir>/spread.cjs:84:24)
+    at mid (<dir>/spread.cjs:86:76)
+    at viaSpread (<dir>/spread.cjs:88:53)
+    at hot (<dir>/spread.cjs:19:17)
+    at Object.<anonymous> (<dir>/spread.cjs:89:1)
+Error: leaf 1
+    at leaf (<dir>/spread.cjs:84:24)
+    at Object.m (<dir>/spread.cjs:87:80)
+    at viaSpreadMethod (<dir>/spread.cjs:90:43)
+    at hot (<dir>/spread.cjs:19:17)
+    at Object.<anonymous> (<dir>/spread.cjs:91:1)
+Error: leaf 1
+    at leaf (<dir>/spread.cjs:84:24)
+    at mid (<dir>/spread.cjs:86:76)
+    at viaSpreadTail (<dir>/spread.cjs:92:51)
+    at hot (<dir>/spread.cjs:19:17)
+    at Object.<anonymous> (<dir>/spread.cjs:93:1)
+Error: leaf 1
+    at leaf (<dir>/spread.cjs:84:24)
+    at mid (<dir>/spread.cjs:86:76)
+    at rest (<dir>/spread.cjs:94:80)
+    at viaRest (<dir>/spread.cjs:95:30)
+    at hot (<dir>/spread.cjs:19:17)
+    at Object.<anonymous> (<dir>/spread.cjs:96:1)
