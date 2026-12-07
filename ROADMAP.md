@@ -2743,11 +2743,16 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     Rust (`src/host/http2/`) — HPACK (RFC 7541: static and dynamic tables,
     size updates, Huffman both ways; Appendix C as unit tests) and an
     I/O-free RFC 9113 connection (HEADERS + CONTINUATION, padding both
-    ways, PRIORITY parsed and ignored, the stream state machine, connection
+    ways, PRIORITY length-checked and ignored as Node 22's nghttp2 does
+    (RFC 9113 deprecates the RFC 7540 scheme; a stream depending on itself
+    fails the session), the stream state machine, connection
     and stream flow control both ways, SETTINGS with acknowledgements and
     custom parameters, PING, GOAWAY, RST_STREAM, PUSH_PROMISE both ways,
     ALTSVC and ORIGIN frames, the peer's `maxConcurrentStreams` queuing
-    requests, the §8 header checks on what it receives) — under Node's API
+    requests and pushed responses (promises go out, the HEADERS wait), DATA
+    framed on a scheduled write so END_STREAM rides the last DATA frame
+    where nghttp2 puts it, the §8 header checks on what it receives) —
+    under Node's API
     in `js/http2.js` over node:net / node:tls sockets: `createServer` (h2c,
     prior knowledge), `createSecureServer` (ALPN `h2`; `allowHTTP1` hands
     HTTP/1.1 clients to node:http; `unknownProtocol` /
@@ -2760,7 +2765,10 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     `origin()` and the client's `'altsvc'` / `'origin'` events and
     `originSet`; `connect` (`http:` / `https:`, TLS options such as `ca` /
     `rejectUnauthorized` passed through), `request` with `'response'` /
-    `'headers'` / `'trailers'`, `ping`, `settings`, `goaway`, `close` /
+    `'headers'` / `'trailers'`, `priority()` and the `weight` / `parent` /
+    `exclusive` / `silent` options (validated with Node's errors, then
+    ignored: Node 22 sends no PRIORITY, keeps no dependency tree, emits no
+    `'priority'` event and reports weight 16), `ping`, `settings`, `goaway`, `close` /
     `destroy` (a last GOAWAY and no RST_STREAMs, as Node, so both sides
     closing at once end their streams as Node's do), `state`,
     `localSettings` / `remoteSettings` (with `customSettings` /
@@ -2772,20 +2780,28 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     or unread stream stalls its sender at the window); the limits
     `maxHeaderListSize` / `maxHeaderListPairs` (ENHANCE_YOUR_CALM),
     `maxSendHeaderBlockLength` (`'frameError'`, nghttp2's size estimate),
-    `maxSessionMemory` (new peer streams refused with ENHANCE_YOUR_CALM,
-    `maxSessionRejectedStreams`), `peerMaxConcurrentStreams`,
-    `paddingStrategy`; `constants`, `getDefaultSettings`,
+    `maxSessionMemory` (megabytes of 10^6 octets; new peer streams and
+    promises refused with ENHANCE_YOUR_CALM past it or past our
+    `maxConcurrentStreams` counting streams both ways, as Node's
+    CanAddStream; `maxSessionRejectedStreams` plus Node's two failing the
+    session), `peerMaxConcurrentStreams`,
+    `paddingStrategy` (`selectPadding` accepted and never called, as in
+    Node 22, whose CALLBACK strategy is ALIGNED); `constants`, `getDefaultSettings`,
     `getPackedSettings` / `getUnpackedSettings`, `sensitiveHeaders` (sent
     never-indexed), Node's `ERR_HTTP2_*` errors. Checked against Node 22
     both ways (kataan client ↔ node server, node client ↔ kataan server,
-    h2c and TLS, push and a paused download). Gaps: priorities are
-    ignored; `maxSessionMemory` counts streams (a fixed 600 octets each),
-    queued output and the HPACK tables, not Node's exact allocations (so
-    the stream at which refusals start differs a little); a server pushes
-    past the client's `maxConcurrentStreams` (the client refuses the
-    excess with REFUSED_STREAM); a body's
-    END_STREAM may go in an empty DATA frame of its own where nghttp2
-    folds it into the last one; `selectPadding` is not supported.
+    h2c and TLS, push and a paused download). Gaps: `maxSessionMemory`
+    counts the session and its streams at costs calibrated on Node 22 (a
+    1 MB and a 2 MB session refuse the same stream Node's do), queued
+    output and the HPACK tables, not nghttp2's actual allocations, so other
+    limits or loads drift from Node's by a few percent; writes buffered
+    behind an unfinished one are framed one per write where Node's
+    `_writev` hands them over (and frames them) together, as the shared
+    `Writable` has no `_writev` batching; the input is parsed whole before
+    its events reach the script, so a `stream.state` read from a handler
+    may already reflect frames later in the same read, where Node's
+    callbacks run mid-parse; a session failed by nghttp2 itself (a
+    malformed frame) also emits `'error'` where Node's only closes.
   - **Tests**: `tests/host_net.rs` over `testdata/node/net/` — every fixture
     serves itself on `127.0.0.1:0` and prints only port- and
     timing-independent lines; `.expected` recorded from Node 22 (round
@@ -2804,7 +2820,8 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     readline over streams and a stdin
     pipe, dns lookups and queries, Unix-domain sockets, ESM imports);
     `tests/host_http2.rs` over its `http2*.js` fixtures (h2c and TLS;
-    flow control and padding observed by a raw-socket peer, push,
+    flow control, padding and END_STREAM placement observed by a raw-socket
+    peer, push and push past the client's limit both ways, priorities,
     ALTSVC / ORIGIN, the socket proxies, limits, shutdown ordering).
   - **Gaps**: no Windows named pipes (`ERR_NOT_SUPPORTED`); std offers no `SO_KEEPALIVE` / backlog / `IPV6_V6ONLY` / `SO_REUSEPORT`
     control, so `setKeepAlive` is accepted but not applied, `backlog` is
