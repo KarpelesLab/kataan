@@ -2068,7 +2068,7 @@ over `purecrypto`.
   `webcrypto` / `subtle` (the global object), FIPS / engine stubs. Errors
   carry Node's codes and, where Node passes OpenSSL's through, its
   `error:…:library::reason` text with `library` / `reason`.
-  `tests/host_node_crypto.rs` runs ten fixtures (`testdata/node/crypto/`) —
+  `tests/host_node_crypto.rs` runs eleven fixtures (`testdata/node/crypto/`) —
   FIPS 180-4 / 202, RFC 1321 / 2202 / 4231 / 6070 / 7914 / 5869 / 5903 /
   7748 / 8032 / 8439, SP 800-38A and GCM-spec vectors, plus Node's
   deterministic outputs over fixed keys (`keys.json`); Node's randomized
@@ -2080,6 +2080,35 @@ over `purecrypto`.
   implicit rejection returns a different pseudo-random message than
   OpenSSL's for a bad ciphertext; `keyObject.toCryptoKey`; `Sign` / `Verify`
   buffer the message (one-shot signing under the hood).
+  **Small-input speed** (2026-12-07): a `Hash` / `Hmac` keeps its digest
+  state as native state of the object itself (no handle object, no symbol
+  property); `update()` hashes a UTF-8 string or a view in place (no copy,
+  input encodings applied natively, Node's odd-hex error), `digest(enc)` and
+  `hash()` return the encoded string or a `Buffer` straight from the host
+  (no Buffer + `toString` round trip); `new.target` instead of
+  `instanceof` in the constructors; `randomUUID` / `randomBytes` /
+  `randomFill` ≤ 256 bytes draw from a per-thread 4 KiB batch of OS
+  randomness (wiped as served) instead of a system call each. The VM's
+  prototype-chain cache for property adds now records chains up to 16
+  objects (was 8): an instance of a stream class (`Hash` → `LazyTransform`
+  → `Transform` → `Duplex` → `Readable` → `Stream` → `EventEmitter`) is 9
+  deep, and every `this.x = …` on one took the uncached chain walk.
+  Fidelity fixes on the way: an unknown `update()` encoding is UTF-8 and an
+  unknown / non-string `digest()` encoding gives a `Buffer` (as in Node),
+  `hash()` rejects an unknown output encoding with `ERR_INVALID_ARG_VALUE`
+  (`testdata/node/crypto/hash_args.js`). µs per call, 100k iterations
+  (before → after; Node 22.13 in brackets):
+  `createHash('sha256').update(64 B).digest('hex')` 5.32 → 1.42 [0.49],
+  the same over 200 B 5.30 → 1.47 [0.51],
+  `createHash('md5')…digest('base64')` 4.71 → 1.43 [0.49],
+  `createHash('sha1')…digest()` 4.38 → 1.63 [0.77],
+  `createHmac('sha256', key)…digest('hex')` 6.67 → 1.70 [1.05],
+  `hash('sha1', 64 B)` 1.61 → 0.64 [0.22],
+  `hash('sha256', 200 B)` 1.83 → 0.75 [0.28],
+  `randomUUID()` 3.02 → 0.39 [0.12], `randomBytes(16)` 1.86 → 0.65 [0.88].
+  What is left is mostly general VM cost (a host call, a 9-deep property
+  add) and purecrypto's portable SHA-256 compression (~15k instructions
+  per block).
 - **Tests:** `tests/host_fetch.rs` (local `127.0.0.1:0` server: methods,
   bodies, redirects, streaming while timers run, abort before/mid-head/
   mid-body/timeout, schemes, download backpressure measured at the server,

@@ -227,16 +227,50 @@ fn wrap<T: core::any::Any>(cx: &mut Ctx<'_>, state: T) -> NanBox {
     o
 }
 
-/// Fills `target`'s viewed bytes `[offset, offset + size)` from the OS CSPRNG.
-fn random_fill(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
+/// Requests up to this many bytes are served from a per-thread batch of OS
+/// CSPRNG output (one `getrandom` per 4 KiB instead of one per call, as
+/// Node's OpenSSL DRBG avoids a system call per `randomBytes(16)`); larger
+/// ones read the OS directly. Served bytes are wiped from the batch.
+const POOL_MAX_REQUEST: usize = 256;
+const POOL_SIZE: usize = 4096;
+
+std::thread_local! {
+    /// Pre-drawn CSPRNG bytes and the read position.
+    static RANDOM_POOL: core::cell::RefCell<(Vec<u8>, usize)> =
+        const { core::cell::RefCell::new((Vec::new(), 0)) };
+}
+
+/// Fills `dst` with CSPRNG bytes.
+fn fill_random(dst: &mut [u8]) {
     use purecrypto::rng::{OsRng, RngCore};
+    if dst.len() > POOL_MAX_REQUEST {
+        OsRng.fill_bytes(dst);
+        return;
+    }
+    RANDOM_POOL.with(|p| {
+        let mut p = p.borrow_mut();
+        let (pool, pos) = &mut *p;
+        if *pos + dst.len() > pool.len() {
+            pool.resize(POOL_SIZE, 0);
+            OsRng.fill_bytes(pool);
+            *pos = 0;
+        }
+        let src = &mut pool[*pos..*pos + dst.len()];
+        dst.copy_from_slice(src);
+        src.fill(0);
+        *pos += dst.len();
+    });
+}
+
+/// Fills `target`'s viewed bytes `[offset, offset + size)` from the CSPRNG.
+fn random_fill(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let off = usize_arg(cx, arg(a, 1))?;
     let size = usize_arg(cx, arg(a, 2))?;
     let ok = cx.with_bytes_mut(arg(a, 0), |b| {
         if let Some(end) = off.checked_add(size)
             && let Some(dst) = b.get_mut(off..end)
         {
-            OsRng.fill_bytes(dst);
+            fill_random(dst);
             true
         } else {
             false
@@ -250,6 +284,47 @@ fn random_fill(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
         )
         .throw(cx)),
     }
+}
+
+/// `randomBytes(size)` → a fresh `Buffer` of `size` CSPRNG bytes (`size`
+/// validated in JS).
+fn random_bytes(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
+    let n = usize_arg(cx, arg(a, 0))?;
+    let mut v = Vec::new();
+    if v.try_reserve_exact(n).is_err() {
+        return Err(cx.range_error("Array buffer allocation failed"));
+    }
+    v.resize(n, 0);
+    fill_random(&mut v);
+    crate::host::buffer::make_buffer(cx, v)
+}
+
+/// `randomUUID(cached)` → an RFC 4122 version-4 UUID string. With `cached`
+/// its 16 random bytes come from the per-thread batch (Node's entropy
+/// cache); `disableEntropyCache` reads the OS directly.
+fn random_uuid(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
+    let mut b = [0u8; 16];
+    if cx.to_boolean(arg(a, 0)) {
+        fill_random(&mut b);
+    } else {
+        use purecrypto::rng::{OsRng, RngCore};
+        OsRng.fill_bytes(&mut b);
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = [0u8; 36];
+    let mut j = 0;
+    for (i, byte) in b.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            s[j] = b'-';
+            j += 1;
+        }
+        s[j] = HEX[usize::from(byte >> 4)];
+        s[j + 1] = HEX[usize::from(byte & 15)];
+        j += 2;
+    }
+    Ok(cx.string_from_ascii(&s))
 }
 
 /// `timingSafeEqual(a, b)` over equal-length buffers (lengths checked in JS).
@@ -268,6 +343,8 @@ fn timing_safe_equal(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
 pub(super) fn install(cx: &mut Ctx<'_>, h: Handle) {
     let mut prims: Vec<(&str, Prim)> = alloc::vec![
         ("randomFill", random_fill as Prim),
+        ("randomBytes", random_bytes),
+        ("randomUUID", random_uuid),
         ("timingSafeEqual", timing_safe_equal),
     ];
     prims.extend_from_slice(hash::PRIMS);

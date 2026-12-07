@@ -71,6 +71,14 @@ fn hashes_and_hmac() {
     check("hash.js");
 }
 
+/// `Hash` / `Hmac` / `hash()` argument handling: input and output
+/// encodings (unknown names, odd hex, lone surrogates), finalization,
+/// `copy()`, XOF lengths, and `randomUUID` / `randomBytes` checks.
+#[test]
+fn hash_arguments() {
+    check("hash_args.js");
+}
+
 /// PBKDF2, scrypt and HKDF vectors, the async forms and parameter errors.
 #[test]
 fn key_derivation() {

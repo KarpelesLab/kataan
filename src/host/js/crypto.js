@@ -162,48 +162,34 @@ inherit(LazyTransform, stream.Transform);
 });
 
 // -------------------------------------------------------------------- Hash
+// The running state is native state of the object itself, which also
+// tracks finalization, encodes `update()` input and `digest()` output and
+// raises Node's errors — so a short `createHash(a).update(s).digest(enc)`
+// costs three host calls and no extra objects.
 function Hash(algorithm, options) {
-  if (!(this instanceof Hash)) return new Hash(algorithm, options);
-  var copyFrom = algorithm instanceof Hash ? algorithm : null;
-  if (!copyFrom) validateString(algorithm, "algorithm");
-  var xofLen = options && typeof options === "object" ? options.outputLength : undefined;
-  if (xofLen !== undefined) validateUint32(xofLen, "options.outputLength");
-  var st;
-  if (copyFrom) {
-    var src = copyFrom[kState];
-    if (src.done) throw codeError(Error, "Digest already called", "ERR_CRYPTO_HASH_FINALIZED");
-    st = C.hashCopy(src.h);
-    st.len = src.h.len;
-    st.xof = src.h.xof;
+  if (new.target === undefined) return new Hash(algorithm, options);
+  var xofLen = options !== null && typeof options === "object" ? options.outputLength : undefined;
+  if (typeof algorithm === "string") {
+    if (xofLen !== undefined) validateUint32(xofLen, "options.outputLength");
+    if (C.hashNew(algorithm, xofLen, this) === null) throw new Error("Digest method not supported");
+  } else if (algorithm instanceof Hash) {
+    if (xofLen !== undefined) validateUint32(xofLen, "options.outputLength");
+    C.hashCopy(algorithm, xofLen, this);
   } else {
-    st = C.hashNew(algorithm);
-    if (st === null) throw new Error("Digest method not supported");
+    validateString(algorithm, "algorithm");
   }
-  if (xofLen !== undefined && !st.xof && xofLen !== st.len) {
-    var e = new Error("error:030000B2:digital envelope routines::not XOF or invalid length");
-    e.library = "digital envelope routines";
-    e.reason = "not XOF or invalid length";
-    e.code = "ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH";
-    throw e;
-  }
-  this[kState] = { h: st, len: xofLen === undefined ? st.len : xofLen, done: false };
-  LazyTransform.call(this, options);
+  this._options = options;
 }
 inherit(Hash, LazyTransform);
 Hash.prototype.copy = function copy(options) {
   return new Hash(this, options);
 };
 Hash.prototype.update = function update(data, encoding) {
-  var s = this[kState];
-  if (s.done) throw codeError(Error, "Digest already called", "ERR_CRYPTO_HASH_FINALIZED");
-  C.hashUpdate(s.h, dataArg(data, encoding));
+  C.hashUpdate(this, data, encoding);
   return this;
 };
 Hash.prototype.digest = function digest(outputEncoding) {
-  var s = this[kState];
-  if (s.done) throw codeError(Error, "Digest already called", "ERR_CRYPTO_HASH_FINALIZED");
-  s.done = true;
-  return encodeOut(C.hashDigest(s.h, s.len), outputEncoding);
+  return C.hashDigest(this, outputEncoding);
 };
 Hash.prototype._transform = function (chunk, encoding, callback) {
   this.update(chunk, encoding === "buffer" ? undefined : encoding);
@@ -216,26 +202,21 @@ Hash.prototype._flush = function (callback) {
 
 // -------------------------------------------------------------------- Hmac
 function Hmac(hmac, key, options) {
-  if (!(this instanceof Hmac)) return new Hmac(hmac, key, options);
+  if (new.target === undefined) return new Hmac(hmac, key, options);
   validateString(hmac, "hmac");
   var enc = options && options.encoding;
-  var k = secretBytes(key, "key", enc);
-  var st = C.hmacNew(hmac, k);
-  if (st === null) throw codeError(TypeError, "Invalid digest: " + hmac, "ERR_CRYPTO_INVALID_DIGEST");
-  this[kState] = { h: st, done: false };
-  LazyTransform.call(this, options);
+  // (A string key in the default encoding goes to the host as is: UTF-8.)
+  var k = typeof key === "string" && (enc === undefined || enc === null) ? key : secretBytes(key, "key", enc);
+  if (C.hmacNew(hmac, k, this) === null) throw codeError(TypeError, "Invalid digest: " + hmac, "ERR_CRYPTO_INVALID_DIGEST");
+  this._options = options;
 }
 inherit(Hmac, LazyTransform);
 Hmac.prototype.update = function update(data, encoding) {
-  var s = this[kState];
-  if (s.done) throw codeError(Error, "Digest already called", "ERR_CRYPTO_HASH_FINALIZED");
-  C.hmacUpdate(s.h, dataArg(data, encoding));
+  C.hmacUpdate(this, data, encoding);
   return this;
 };
 Hmac.prototype.digest = function digest(outputEncoding) {
-  var s = this[kState];
-  s.done = true;
-  return encodeOut(C.hmacDigest(s.h), outputEncoding);
+  return C.hmacDigest(this, outputEncoding);
 };
 Hmac.prototype._transform = Hash.prototype._transform;
 Hmac.prototype._flush = Hash.prototype._flush;
@@ -249,10 +230,16 @@ function hash(algorithm, input, outputEncoding) {
     throw argType("input", "of type string or an instance of Buffer, TypedArray, or DataView", input);
   }
   if (outputEncoding === undefined) outputEncoding = "hex";
-  else validateString(outputEncoding, "outputEncoding");
-  if (C.hashInfo(algorithm) === null) throw new Error("Digest method " + algorithm + " is not supported");
-  var out = C.hashOnce(algorithm, input);
-  return encodeOut(out, outputEncoding);
+  else if (outputEncoding !== "hex") {
+    validateString(outputEncoding, "outputEncoding");
+    if (outputEncoding === "") outputEncoding = "utf8";
+    else if (!Buf.isEncoding(outputEncoding) && outputEncoding.toLowerCase() !== "buffer") {
+      throw argValue("outputEncoding", outputEncoding);
+    }
+  }
+  var out = C.hashOnce(algorithm, input, outputEncoding);
+  if (out === null) throw new Error("Digest method " + algorithm + " is not supported");
+  return out;
 }
 
 var hashList;
@@ -269,8 +256,7 @@ function randomBytes(size, callback) {
   if (!(size >= 0 && size <= MAX_RANDOM)) throw outOfRange("size", ">= 0 && <= " + MAX_RANDOM, size);
   size = Math.floor(size);
   if (callback !== undefined) validateFunction(callback, "callback");
-  var buf = Buf.alloc(size);
-  if (size > 0) C.randomFill(buf, 0, size);
+  var buf = C.randomBytes(size);
   if (callback === undefined) return buf;
   later(function () { callback(null, buf); });
 }
@@ -335,12 +321,7 @@ function randomInt(min, max, callback) {
 function randomUUID(options) {
   if (options !== undefined) validateObject(options, "options");
   if (options && options.disableEntropyCache !== undefined) validateBool(options.disableEntropyCache, "options.disableEntropyCache");
-  var b = Buf.alloc(16);
-  C.randomFill(b, 0, 16);
-  b[6] = (b[6] & 0x0f) | 0x40;
-  b[8] = (b[8] & 0x3f) | 0x80;
-  var x = b.toString("hex");
-  return x.slice(0, 8) + "-" + x.slice(8, 12) + "-" + x.slice(12, 16) + "-" + x.slice(16, 20) + "-" + x.slice(20);
+  return C.randomUUID(!(options && options.disableEntropyCache));
 }
 function getRandomValues(array) {
   return g.crypto.getRandomValues(array);

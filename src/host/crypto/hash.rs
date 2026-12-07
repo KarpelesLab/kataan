@@ -12,6 +12,7 @@ use purecrypto::hash::{ExtendableOutput, HashAlgorithm, Hasher, Shake128, Shake2
 use purecrypto::zeroize::Zeroize;
 
 use super::{NodeError, R, arg, bytes, bytes_out, job, string, usize_arg, wrap};
+use crate::host::buffer::{Enc, arg_type, decode_to_js, encode_str, has_surrogate, make_buffer};
 use crate::nanbox::NanBox;
 use crate::nbexec::Ctx;
 
@@ -232,75 +233,236 @@ fn alg_arg(cx: &mut Ctx<'_>, v: NanBox) -> Result<Option<Alg>, NanBox> {
     Ok(resolve(&s))
 }
 
-fn unknown_digest(cx: &mut Ctx<'_>) -> NanBox {
-    NodeError::plain("Digest method not supported").throw(cx)
+/// A `Hash` object's native state: the running digest (`None` once
+/// `digest()` ran) and the output length (bytes).
+struct HashObj {
+    st: Option<HashState>,
+    len: usize,
 }
 
-/// `hashNew(name)` → a hash object, or `null` for an unknown digest.
+/// An `Hmac` object's native state (`None` once `digest()` ran).
+struct HmacObj {
+    st: Option<DynHmac>,
+}
+
+fn finalized(cx: &mut Ctx<'_>) -> NanBox {
+    NodeError::err("ERR_CRYPTO_HASH_FINALIZED", "Digest already called").throw(cx)
+}
+
+/// The `outputLength` option: `undefined`, or a number the JS side checked.
+fn xof_len(cx: &mut Ctx<'_>, v: NanBox) -> Result<Option<usize>, NanBox> {
+    if v.is_undefined() {
+        Ok(None)
+    } else {
+        usize_arg(cx, v).map(Some)
+    }
+}
+
+/// The output length of a new hash of `alg` (`outputLength` `want`):
+/// Node's error for a non-XOF digest asked for another length.
+fn out_len(cx: &mut Ctx<'_>, alg: Alg, want: Option<usize>) -> Result<usize, NanBox> {
+    match want {
+        None => Ok(alg.default_len()),
+        Some(n) if matches!(alg, Alg::Fixed(_)) && n != alg.default_len() => Err(NodeError::ossl(
+            "ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH",
+            "030000B2",
+            "digital envelope routines",
+            "not XOF or invalid length",
+        )
+        .throw(cx)),
+        Some(n) => Ok(n),
+    }
+}
+
+/// Attaches `state` to `target` (the JS `Hash` / `Hmac` itself, so no
+/// separate handle object or property is needed) and returns it; a fresh
+/// object when `target` is not an object.
+fn attach<T: core::any::Any>(cx: &mut Ctx<'_>, target: NanBox, state: T) -> NanBox {
+    if cx.is_object(target) {
+        cx.set_native_state(target, state);
+        target
+    } else {
+        wrap(cx, state)
+    }
+}
+
+/// `hashNew(name, outputLength?, target?)` → `target` (or a fresh object)
+/// carrying the hash state, or `null` for an unknown digest.
 fn hash_new(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
-    match alg_arg(cx, arg(a, 0))? {
-        Some(alg) => {
-            let o = wrap(cx, RefCell::new(Some(HashState::new(alg))));
-            let len = cx.number(alg.default_len() as f64);
-            let xof = cx.boolean(!matches!(alg, Alg::Fixed(_)));
-            cx.set(o, "len", len);
-            cx.set(o, "xof", xof);
-            Ok(o)
-        }
-        None => Ok(cx.null()),
-    }
+    let Some(alg) = alg_arg(cx, arg(a, 0))? else {
+        return Ok(cx.null());
+    };
+    let want = xof_len(cx, arg(a, 1))?;
+    let len = out_len(cx, alg, want)?;
+    let st = HashState::new(alg);
+    Ok(attach(
+        cx,
+        arg(a, 2),
+        RefCell::new(HashObj { st: Some(st), len }),
+    ))
 }
 
-/// `hashUpdate(h, data)`.
-fn hash_update(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
-    let data = bytes(cx, arg(a, 1))?;
-    if let Some(s) = cx.native_state::<RefCell<Option<HashState>>>(arg(a, 0))
-        && let Some(h) = s.borrow_mut().as_mut()
-    {
-        h.update(&data);
+/// `hashCopy(h, outputLength?, target?)` → `target` (or a fresh object) in
+/// `h`'s state.
+fn hash_copy(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
+    let st = cx
+        .native_state::<RefCell<HashObj>>(arg(a, 0))
+        .and_then(|s| s.borrow().st.clone());
+    let Some(st) = st else {
+        return Err(finalized(cx));
+    };
+    let alg = match &st {
+        HashState::Fixed(h) => Alg::Fixed(h.algorithm()),
+        HashState::Shake128(_) => Alg::Shake128,
+        HashState::Shake256(_) => Alg::Shake256,
+    };
+    let want = xof_len(cx, arg(a, 1))?;
+    let len = out_len(cx, alg, want)?;
+    Ok(attach(
+        cx,
+        arg(a, 2),
+        RefCell::new(HashObj { st: Some(st), len }),
+    ))
+}
+
+/// An `update(data, encoding)` input encoding: Node falls back to UTF-8 for
+/// a name it does not know.
+fn input_enc(cx: &mut Ctx<'_>, v: NanBox) -> Result<Enc, NanBox> {
+    if v.is_undefined() || v.is_null() || cx.type_of(v) != "string" {
+        return Ok(Enc::Utf8);
     }
+    let s = cx.to_string(v)?;
+    Ok(Enc::parse(&s).unwrap_or(Enc::Utf8))
+}
+
+/// Feeds the bytes of `data` — a string in the encoding `enc_v`, or an
+/// `ArrayBufferView` — to `feed`, without copying a UTF-8 string or a view.
+/// `Err` is the thrown `ERR_INVALID_ARG_TYPE` / `ERR_INVALID_ARG_VALUE`.
+fn with_data(
+    cx: &mut Ctx<'_>,
+    data: NanBox,
+    enc_v: NanBox,
+    feed: &mut dyn FnMut(&Ctx<'_>, &[u8]),
+) -> Result<(), NanBox> {
+    if cx.type_of(data) == "string" {
+        let enc = input_enc(cx, enc_v)?;
+        if enc == Enc::Hex && cx.string_utf16_len(data).unwrap_or(0) % 2 == 1 {
+            let len = cx.string_utf16_len(data).unwrap_or(0);
+            let shown = cx.to_string(enc_v)?;
+            return Err(NodeError::type_err(
+                "ERR_INVALID_ARG_VALUE",
+                alloc::format!(
+                    "The argument 'encoding' is invalid for data of length {len}. Received '{shown}'"
+                ),
+            )
+            .throw(cx));
+        }
+        let owned = cx
+            .with_string_wtf8(data, |b| {
+                if enc == Enc::Utf8 && !has_surrogate(b) {
+                    None
+                } else {
+                    Some(encode_str(b, enc))
+                }
+            })
+            .flatten();
+        match owned {
+            Some(b) => feed(cx, &b),
+            None => {
+                let cx_ref: &Ctx<'_> = cx;
+                cx_ref.with_string_wtf8(data, |b| feed(cx_ref, b));
+            }
+        }
+        return Ok(());
+    }
+    if cx.typed_array_info(data).is_some()
+        || matches!(
+            cx.buffer_kind(data),
+            Some(crate::nbexec::BufferKind::DataView)
+        )
+    {
+        let cx_ref: &Ctx<'_> = cx;
+        cx_ref.with_bytes(data, |b| feed(cx_ref, b));
+        return Ok(());
+    }
+    Err(arg_type(
+        cx,
+        "data",
+        "of type string or an instance of Buffer, TypedArray, or DataView",
+        data,
+    ))
+}
+
+/// A digest's output: a string in the encoding `enc` names, else a
+/// `Buffer` (`undefined`, `"buffer"` and unknown names alike).
+fn output(cx: &mut Ctx<'_>, bytes: Vec<u8>, enc: NanBox) -> R {
+    if cx.to_boolean(enc) {
+        let s = if cx.type_of(enc) == "string" {
+            cx.with_string_wtf8(enc, |b| core::str::from_utf8(b).ok().and_then(Enc::parse))
+                .flatten()
+        } else {
+            let s = cx.to_string(enc)?;
+            Enc::parse(&s)
+        };
+        if let Some(e) = s {
+            return Ok(decode_to_js(cx, &bytes, e));
+        }
+    }
+    make_buffer(cx, bytes)
+}
+
+/// `hashUpdate(h, data, encoding)`.
+fn hash_update(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
+    let h = arg(a, 0);
+    let live = cx
+        .native_state::<RefCell<HashObj>>(h)
+        .is_some_and(|s| s.borrow().st.is_some());
+    if !live {
+        return Err(finalized(cx));
+    }
+    with_data(cx, arg(a, 1), arg(a, 2), &mut |cx, b| {
+        if let Some(s) = cx.native_state::<RefCell<HashObj>>(h)
+            && let Some(st) = s.borrow_mut().st.as_mut()
+        {
+            st.update(b);
+        }
+    })?;
     Ok(cx.undefined())
 }
 
-/// `hashDigest(h, len)` → the digest bytes (the state is consumed).
+/// `hashDigest(h, encoding)` → the digest, encoded (the state is consumed).
 fn hash_digest(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
-    let len = usize_arg(cx, arg(a, 1))?;
-    let st = cx
-        .native_state::<RefCell<Option<HashState>>>(arg(a, 0))
-        .and_then(|s| s.borrow_mut().take());
-    match st {
-        Some(h) => Ok(cx.new_uint8_array(h.finish(len))),
-        None => Err(NodeError::err("ERR_CRYPTO_HASH_FINALIZED", "Digest already called").throw(cx)),
+    let taken = cx
+        .native_state::<RefCell<HashObj>>(arg(a, 0))
+        .and_then(|s| {
+            let mut s = s.borrow_mut();
+            let len = s.len;
+            s.st.take().map(|st| (st, len))
+        });
+    match taken {
+        Some((st, len)) => output(cx, st.finish(len), arg(a, 1)),
+        None => Err(finalized(cx)),
     }
 }
 
-/// `hashCopy(h)` → a new hash object in the same state.
-fn hash_copy(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
-    let st = cx
-        .native_state::<RefCell<Option<HashState>>>(arg(a, 0))
-        .and_then(|s| s.borrow().clone());
-    match st {
-        Some(h) => Ok(wrap(cx, RefCell::new(Some(h)))),
-        None => Err(NodeError::err("ERR_CRYPTO_HASH_FINALIZED", "Digest already called").throw(cx)),
-    }
-}
-
-/// `hashOnce(name, data, len)` → digest bytes (`crypto.hash`); throws for
-/// an unknown digest.
+/// `hashOnce(name, data, encoding)` → the encoded digest (`crypto.hash`),
+/// or `null` for an unknown digest.
 fn hash_once(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let Some(alg) = alg_arg(cx, arg(a, 0))? else {
-        return Err(unknown_digest(cx));
+        return Ok(cx.null());
     };
-    let data = bytes(cx, arg(a, 1))?;
-    let len = if cx.type_of(arg(a, 2)) == "number" {
-        usize_arg(cx, arg(a, 2))?
-    } else {
-        alg.default_len()
-    };
-    Ok(cx.new_uint8_array(digest(alg, &data, len)))
+    let mut st = Some(HashState::new(alg));
+    with_data(cx, arg(a, 1), NanBox::undefined(), &mut |_, b| {
+        if let Some(s) = st.as_mut() {
+            s.update(b);
+        }
+    })?;
+    let out = st.map(|s| s.finish(alg.default_len())).unwrap_or_default();
+    output(cx, out, arg(a, 2))
 }
 
-/// `hmacNew(name, key)` → an HMAC object, or `null` for an unknown digest.
+/// `hmacNew(name, key, target?)` → `target` (or a fresh object) carrying
+/// the HMAC state, or `null` for an unknown digest. A string key is UTF-8.
 fn hmac_new(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let alg = match alg_arg(cx, arg(a, 0))? {
         Some(Alg::Fixed(h)) => h,
@@ -318,27 +480,40 @@ fn hmac_new(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let mut key = bytes(cx, arg(a, 1))?;
     let st = DynHmac::new(alg, &key);
     key.zeroize();
-    Ok(wrap(cx, RefCell::new(Some(st))))
+    Ok(attach(
+        cx,
+        arg(a, 2),
+        RefCell::new(HmacObj { st: Some(st) }),
+    ))
 }
 
+/// `hmacUpdate(h, data, encoding)`.
 fn hmac_update(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
-    let data = bytes(cx, arg(a, 1))?;
-    if let Some(s) = cx.native_state::<RefCell<Option<DynHmac>>>(arg(a, 0))
-        && let Some(h) = s.borrow_mut().as_mut()
-    {
-        h.update(&data);
+    let h = arg(a, 0);
+    let live = cx
+        .native_state::<RefCell<HmacObj>>(h)
+        .is_some_and(|s| s.borrow().st.is_some());
+    if !live {
+        return Err(finalized(cx));
     }
+    with_data(cx, arg(a, 1), arg(a, 2), &mut |cx, b| {
+        if let Some(s) = cx.native_state::<RefCell<HmacObj>>(h)
+            && let Some(st) = s.borrow_mut().st.as_mut()
+        {
+            st.update(b);
+        }
+    })?;
     Ok(cx.undefined())
 }
 
-/// `hmacDigest(h)` → the MAC; an empty buffer once finalized (Node's
-/// behavior for a second `digest()`).
+/// `hmacDigest(h, encoding)` → the MAC, encoded; empty once finalized
+/// (Node's behavior for a second `digest()`).
 fn hmac_digest(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let st = cx
-        .native_state::<RefCell<Option<DynHmac>>>(arg(a, 0))
-        .and_then(|s| s.borrow_mut().take());
+        .native_state::<RefCell<HmacObj>>(arg(a, 0))
+        .and_then(|s| s.borrow_mut().st.take());
     let out = st.map(DynHmac::finish).unwrap_or_default();
-    Ok(cx.new_uint8_array(out))
+    output(cx, out, arg(a, 1))
 }
 
 /// `hashes()` → the `getHashes()` list.

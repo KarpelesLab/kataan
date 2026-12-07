@@ -79,7 +79,7 @@ impl Enc {
 }
 
 /// Whether the WTF-8 bytes hold a surrogate code point (`ED A0..BF ..`).
-fn has_surrogate(b: &[u8]) -> bool {
+pub(crate) fn has_surrogate(b: &[u8]) -> bool {
     let mut i = 0;
     while let Some(p) = b[i..].iter().position(|&c| c == 0xED) {
         let at = i + p;
@@ -498,7 +498,7 @@ fn received(cx: &mut Ctx<'_>, v: NanBox) -> String {
 }
 
 /// `ERR_INVALID_ARG_TYPE`: `The "<name>" argument must be <expected>.`
-fn arg_type(cx: &mut Ctx<'_>, name: &str, expected: &str, v: NanBox) -> NanBox {
+pub(crate) fn arg_type(cx: &mut Ctx<'_>, name: &str, expected: &str, v: NanBox) -> NanBox {
     let r = received(cx, v);
     let msg = format!("The \"{name}\" argument must be {expected}. {r}");
     coded(cx, Kind::Type, "ERR_INVALID_ARG_TYPE", &msg)
