@@ -323,7 +323,7 @@ getter("pending", function () { return this._id === null || this.connecting; });
 getter("timeout", function () { return this._timeoutMs || undefined; });
 getter("bytesWritten", function () {
   var n = this._bytesOut, q = this._writableState.queue;
-  for (var i = 0; i < q.length; i++) n += q[i].len;
+  for (var i = 0; i < q.length; i++) n += typeof q[i].chunk === "string" ? globalThis.Buffer.byteLength(q[i].chunk, q[i].encoding) : q[i].chunk.length;
   return n;
 });
 getter("readyState", function () {

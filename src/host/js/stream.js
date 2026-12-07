@@ -482,16 +482,38 @@ Readable.from = function (iterable, opts) {
 };
 
 // ---------------------------------------------------------------- Writable
-function WritableState(opts, isDuplex) {
+// One write is in flight at a time. Writes made meanwhile, or while the
+// stream is corked, wait in `queue` as `{ chunk, encoding, callback }`; when
+// the write in flight completes (before its own callback runs) they go out
+// together through `_writev` if the stream has one — the array carrying
+// `allBuffers` — or else one by one through `_write`. 'drain' is emitted
+// before the callbacks of the write that emptied the buffer. Callbacks of
+// writes completed synchronously run on the next tick, consecutive ones
+// sharing a callback function in a single tick. That is Node's observable
+// order (fixture `core/stream_writev.js`).
+function nop() {}
+
+function WritableState(opts, stream, isDuplex) {
   opts = opts || {};
   this.objectMode = !!(opts.objectMode || (isDuplex && opts.writableObjectMode));
   var hwm = opts.writableHighWaterMark !== undefined && isDuplex ? opts.writableHighWaterMark : opts.highWaterMark;
   this.highWaterMark = hwm !== undefined ? hwm : this.objectMode ? 16 : 16384;
   this.decodeStrings = opts.decodeStrings !== false;
   this.defaultEncoding = opts.defaultEncoding || "utf8";
+  // Buffered writes, and whether all of them are Buffers / have no callback.
   this.queue = [];
+  this.allBuffers = true;
+  this.allNoop = true;
   this.length = 0;
+  // The write in flight: its callback and length.
   this.writing = false;
+  this.writecb = null;
+  this.writelen = 0;
+  // Whether `_write` / `_writev` / `_final` is still on the stack.
+  this.sync = true;
+  this.bufferProcessing = false;
+  // The pending next-tick batch of callbacks of synchronous writes.
+  this.afterWriteTick = null;
   this.corked = 0;
   this.ending = false;
   this.ended = false;
@@ -505,14 +527,16 @@ function WritableState(opts, isDuplex) {
   this.autoDestroy = opts.autoDestroy !== false;
   this.emitClose = opts.emitClose !== false;
   this.pendingcb = 0;
-  // `end(cb)` callbacks, run just before `finish` is emitted.
+  // `end(cb)` callbacks: run with `null` just before 'finish', or with the
+  // error when the stream fails first.
   this.onFinished = [];
+  this.onwrite = function (err) { onwrite(stream, err); };
 }
 
 function Writable(opts) {
   var isDuplex = this instanceof Duplex;
   if (!isDuplex && !(this instanceof Writable)) return new Writable(opts);
-  this._writableState = new WritableState(opts, isDuplex);
+  this._writableState = new WritableState(opts, this, isDuplex);
   if (opts) {
     if (typeof opts.write === "function") this._write = opts.write;
     if (typeof opts.writev === "function") this._writev = opts.writev;
@@ -531,18 +555,39 @@ W._write = function (chunk, enc, cb) {
   if (typeof this._writev === "function") this._writev([{ chunk: chunk, encoding: enc }], cb);
   else throw codeError(Error, "The _write() method is not implemented", "ERR_METHOD_NOT_IMPLEMENTED");
 };
+W._writev = null;
 
+function destroyedError(what) {
+  return codeError(Error, "Cannot call " + what + " after a stream was destroyed", "ERR_STREAM_DESTROYED");
+}
 function writeError(stream, err, cb) {
   tick(function () {
     if (typeof cb === "function") cb(err);
   });
   stream.destroy(err);
 }
+// Fails the stream with `err` (destroying it unless `autoDestroy` is off).
+function errorOrDestroy(stream, err, sync) {
+  var rs = stream._readableState, ws = stream._writableState;
+  if ((ws && ws.destroyed) || (rs && rs.destroyed)) return;
+  if ((ws && ws.autoDestroy) || (rs && rs.autoDestroy)) { stream.destroy(err); return; }
+  if (!err) return;
+  if (ws && !ws.errored) ws.errored = err;
+  if (rs && !rs.errored) rs.errored = err;
+  if (sync) tick(emitError, stream, err);
+  else emitError(stream, err);
+}
 
 W.write = function (chunk, encoding, cb) {
   var state = this._writableState;
   if (typeof encoding === "function") { cb = encoding; encoding = null; }
-  if (!encoding) encoding = state.defaultEncoding;
+  if (!state.objectMode) {
+    if (!encoding) encoding = state.defaultEncoding;
+    else if (encoding !== "buffer" && !Buf.isEncoding(encoding)) {
+      throw codeError(TypeError, "Unknown encoding: " + encoding, "ERR_UNKNOWN_ENCODING");
+    }
+  }
+  if (typeof cb !== "function") cb = nop;
   if (chunk === null) {
     var nerr = codeError(TypeError, "May not write null values to stream", "ERR_STREAM_NULL_VALUES");
     writeError(this, nerr, cb);
@@ -565,96 +610,214 @@ W.write = function (chunk, encoding, cb) {
     return false;
   }
   if (state.destroyed) {
-    writeError(this, codeError(Error, "Cannot call write after a stream was destroyed", "ERR_STREAM_DESTROYED"), cb);
+    writeError(this, destroyedError("write"), cb);
     return false;
   }
-  var len = chunkLen(state, chunk);
+  var len = state.objectMode ? 1 : chunk.length;
   state.length += len;
+  state.pendingcb++;
+  if (state.writing || state.corked || state.errored) {
+    state.queue.push({ chunk: chunk, encoding: encoding, callback: cb });
+    if (state.allBuffers && encoding !== "buffer") state.allBuffers = false;
+    if (state.allNoop && cb !== nop) state.allNoop = false;
+  } else {
+    doWrite(this, state, false, len, chunk, encoding, cb);
+  }
+  // (Measured after the write: one completed synchronously is not counted.)
   var ret = state.length < state.highWaterMark;
   if (!ret) state.needDrain = true;
-  state.pendingcb++;
-  var entry = { chunk: chunk, encoding: encoding, cb: cb, len: len };
-  if (state.writing || state.corked) state.queue.push(entry);
-  else doWrite(this, state, entry);
-  return ret;
+  return ret && !state.errored && !state.destroyed;
 };
 
-function doWrite(stream, state, entry) {
+function doWrite(stream, state, writev, len, chunk, encoding, cb) {
+  state.writelen = len;
+  state.writecb = cb;
   state.writing = true;
-  var sync = true;
-  var called = false;
-  var onwrite = function (err) {
-    if (called) {
-      stream.destroy(codeError(Error, "Callback called multiple times", "ERR_MULTIPLE_CALLBACK"));
-      return;
-    }
-    called = true;
-    state.writing = false;
-    state.length -= entry.len;
-    state.pendingcb--;
-    if (err) {
-      if (typeof entry.cb === "function") tick(entry.cb, err);
-      stream.destroy(err);
-      return;
-    }
-    if (sync) tick(afterWrite, stream, entry);
-    else afterWrite(stream, entry);
-  };
+  state.sync = true;
   try {
-    stream._write(entry.chunk, entry.encoding, onwrite);
+    if (state.destroyed) state.onwrite(destroyedError("write"));
+    else if (writev) stream._writev(chunk, state.onwrite);
+    else stream._write(chunk, encoding, state.onwrite);
   } catch (e) {
-    onwrite(e);
+    if (state.writecb === cb) state.onwrite(e);
+    else throw e;
   }
-  sync = false;
+  state.sync = false;
 }
 
-function afterWrite(stream, entry) {
+function onwrite(stream, err) {
   var state = stream._writableState;
-  if (typeof entry.cb === "function") entry.cb(null);
-  if (state.destroyed) return;
-  if (!state.writing && !state.corked && state.queue.length) {
-    doWrite(stream, state, state.queue.shift());
+  var cb = state.writecb;
+  if (typeof cb !== "function") {
+    errorOrDestroy(stream, codeError(Error, "Callback called multiple times", "ERR_MULTIPLE_CALLBACK"));
     return;
   }
-  if (state.needDrain && state.length === 0 && !state.ending) {
+  var sync = state.sync;
+  state.writing = false;
+  state.writecb = null;
+  state.length -= state.writelen;
+  state.writelen = 0;
+  if (err) {
+    if (!state.errored) state.errored = err;
+    var rs = stream._readableState;
+    if (rs && !rs.errored) rs.errored = err;
+    if (sync) g.process.nextTick(onwriteError, stream, state, err, cb);
+    else onwriteError(stream, state, err, cb);
+    return;
+  }
+  if (state.queue.length) clearBuffer(stream, state);
+  if (sync) {
+    var batch = state.afterWriteTick;
+    if (batch !== null && batch.cb === cb) batch.count++;
+    else {
+      state.afterWriteTick = { count: 1, cb: cb };
+      tick(afterWriteTick, stream, state.afterWriteTick);
+    }
+  } else {
+    afterWrite(stream, state, 1, cb);
+  }
+}
+
+function onwriteError(stream, state, err, cb) {
+  state.pendingcb--;
+  cb(err);
+  errorBuffer(state);
+  errorOrDestroy(stream, err);
+}
+
+function afterWriteTick(stream, batch) {
+  var state = stream._writableState;
+  if (state.afterWriteTick === batch) state.afterWriteTick = null;
+  afterWrite(stream, state, batch.count, batch.cb);
+}
+
+function afterWrite(stream, state, count, cb) {
+  if (state.needDrain && state.length === 0 && !state.ending && !state.destroyed) {
     state.needDrain = false;
     stream.emit("drain");
   }
-  finishMaybe(stream, state);
+  while (count-- > 0) {
+    state.pendingcb--;
+    cb(null);
+  }
+  if (state.destroyed) errorBuffer(state);
+  finishMaybe(stream, state, false);
 }
 
-function finishMaybe(stream, state) {
-  if (!state.ending || state.writing || state.queue.length || state.finished || state.destroyed || state.errored) return;
-  if (!state.prefinished) {
-    state.prefinished = true;
-    if (typeof stream._final === "function" && !state.finalCalled) {
-      state.finalCalled = true;
-      state.pendingcb++;
-      var done = false;
-      try {
-        stream._final(function (err) {
-          if (done) return;
-          done = true;
-          state.pendingcb--;
-          if (err) { stream.destroy(err); return; }
-          stream.emit("prefinish");
-          tick(finish, stream);
-        });
-      } catch (e) {
-        stream.destroy(e);
-      }
-      return;
+function resetBuffer(state) {
+  state.queue = [];
+  state.allBuffers = true;
+  state.allNoop = true;
+}
+
+// Fails the buffered writes and `end()` callbacks of a destroyed or
+// errored stream (once nothing is in flight).
+function errorBuffer(state) {
+  if (state.writing) return;
+  var q = state.queue;
+  var fins = state.onFinished.splice(0);
+  resetBuffer(state);
+  for (var i = 0; i < q.length; i++) {
+    state.length -= state.objectMode ? 1 : q[i].chunk.length;
+    q[i].callback(state.errored || destroyedError("write"));
+  }
+  for (var j = 0; j < fins.length; j++) fins[j](state.errored || destroyedError("end"));
+}
+
+// Hands the buffered writes over: all at once to `_writev`, else one by
+// one to `_write` for as long as each completes synchronously.
+function clearBuffer(stream, state) {
+  if (state.corked || state.destroyed || state.bufferProcessing) return;
+  var q = state.queue;
+  if (!q.length) return;
+  state.bufferProcessing = true;
+  if (q.length > 1 && stream._writev) {
+    state.pendingcb -= q.length - 1;
+    var cb = state.allNoop ? nop : function (err) {
+      for (var n = 0; n < q.length; n++) q[n].callback(err);
+    };
+    q.allBuffers = state.allBuffers;
+    resetBuffer(state);
+    doWrite(stream, state, true, state.length, q, "", cb);
+  } else {
+    var i = 0;
+    do {
+      var e = q[i++];
+      doWrite(stream, state, false, state.objectMode ? 1 : e.chunk.length, e.chunk, e.encoding, e.callback);
+    } while (i < q.length && !state.writing);
+    // (Writes queued meanwhile were appended to the same array.)
+    if (state.queue === q) {
+      if (i === q.length) resetBuffer(state);
+      else q.splice(0, i);
     }
+  }
+  state.bufferProcessing = false;
+}
+
+function needFinish(state) {
+  return state.ending && !state.destroyed && state.length === 0 && !state.errored &&
+    state.queue.length === 0 && !state.finished && !state.writing && !state.errorEmitted;
+}
+
+function finishMaybe(stream, state, sync) {
+  if (!needFinish(state)) return;
+  prefinish(stream, state);
+  if (state.pendingcb !== 0) return;
+  if (sync) {
+    state.pendingcb++;
+    tick(function () {
+      if (needFinish(state)) finish(stream, state);
+      else state.pendingcb--;
+    });
+  } else if (needFinish(state)) {
+    state.pendingcb++;
+    finish(stream, state);
+  }
+}
+
+function prefinish(stream, state) {
+  if (state.prefinished || state.finalCalled) return;
+  if (typeof stream._final === "function" && !state.destroyed) {
+    state.finalCalled = true;
+    callFinal(stream, state);
+  } else {
+    state.prefinished = true;
     stream.emit("prefinish");
   }
-  // (A pending `_final` finishes the stream from its callback: a later
-  // write callback must not make it finish before then.)
-  if (state.pendingcb > 0) return;
-  tick(finish, stream);
 }
 
-function finish(stream) {
-  var state = stream._writableState;
+function callFinal(stream, state) {
+  var called = false;
+  var onFinal = function (err) {
+    if (called) {
+      errorOrDestroy(stream, err || codeError(Error, "Callback called multiple times", "ERR_MULTIPLE_CALLBACK"));
+      return;
+    }
+    called = true;
+    state.pendingcb--;
+    if (err) {
+      var fins = state.onFinished.splice(0);
+      for (var i = 0; i < fins.length; i++) fins[i](err);
+      errorOrDestroy(stream, err, state.sync);
+    } else if (needFinish(state)) {
+      state.prefinished = true;
+      stream.emit("prefinish");
+      state.pendingcb++;
+      tick(finish, stream, state);
+    }
+  };
+  state.sync = true;
+  state.pendingcb++;
+  try {
+    stream._final(onFinal);
+  } catch (e) {
+    onFinal(e);
+  }
+  state.sync = false;
+}
+
+function finish(stream, state) {
+  state.pendingcb--;
   if (state.finished || state.destroyed || state.errored) return;
   state.finished = true;
   var cbs = state.onFinished.splice(0);
@@ -671,26 +834,21 @@ W.end = function (chunk, encoding, cb) {
   if (typeof chunk === "function") { cb = chunk; chunk = null; encoding = null; }
   else if (typeof encoding === "function") { cb = encoding; encoding = null; }
   if (chunk !== null && chunk !== undefined) this.write(chunk, encoding);
+  // (end() uncorks fully.)
   if (state.corked) { state.corked = 1; this.uncork(); }
-  if (typeof cb === "function") {
-    if (state.finished) tick(cb);
-    else if (state.ending) state.onFinished.push(function () { cb(); });
-    else {
-      var self = this;
-      var onFinish = function () { self.removeListener("error", onErr); cb(); };
-      var onErr = function (e) {
-        var at = state.onFinished.indexOf(onFinish);
-        if (at !== -1) state.onFinished.splice(at, 1);
-        cb(e);
-      };
-      state.onFinished.push(onFinish);
-      this.once("error", onErr);
-    }
-  }
-  if (!state.ending) {
+  var err = null;
+  if (!state.errored && !state.ending) {
     state.ending = true;
+    finishMaybe(this, state, true);
     state.ended = true;
-    finishMaybe(this, state);
+  } else if (state.finished) {
+    err = codeError(Error, "Cannot call end after a stream was finished", "ERR_STREAM_ALREADY_FINISHED");
+  } else if (state.destroyed) {
+    err = destroyedError("end");
+  }
+  if (typeof cb === "function") {
+    if (err || state.finished) tick(cb, err);
+    else state.onFinished.push(cb);
   }
   return this;
 };
@@ -699,11 +857,13 @@ W.uncork = function () {
   var state = this._writableState;
   if (state.corked) {
     state.corked--;
-    if (!state.corked && !state.writing && state.queue.length) doWrite(this, state, state.queue.shift());
+    if (!state.writing) clearBuffer(this, state);
   }
 };
 W.setDefaultEncoding = function (enc) {
-  this._writableState.defaultEncoding = String(enc).toLowerCase();
+  if (typeof enc === "string") enc = enc.toLowerCase();
+  if (!Buf.isEncoding(enc)) throw codeError(TypeError, "Unknown encoding: " + enc, "ERR_UNKNOWN_ENCODING");
+  this._writableState.defaultEncoding = enc;
   return this;
 };
 defineGetters(W, {
@@ -717,6 +877,7 @@ defineGetters(W, {
   writableObjectMode: function () { return this._writableState.objectMode; },
   writableHighWaterMark: function () { return this._writableState.highWaterMark; },
   writableCorked: function () { return this._writableState.corked; },
+  writableBuffer: function () { return this._writableState.queue.slice(); },
   writableNeedDrain: function () { return this._writableState.needDrain; },
   destroyed: function () {
     var s = this._writableState || this._readableState;
@@ -773,8 +934,16 @@ function emitError(stream, err) {
 }
 function emitClose(stream) { stream.emit("close"); }
 var defaultDestroy = function (err, cb) { cb(err); };
-R.destroy = destroyImpl;
-W.destroy = destroyImpl;
+// (A writable side's buffered writes and `end()` callbacks fail on the next
+// tick — once no write is in flight — with the stream's error, or
+// ERR_STREAM_DESTROYED.)
+function destroyStream(err, cb) {
+  var ws = this._writableState;
+  if (ws && !ws.destroyed && (ws.queue.length || ws.onFinished.length)) tick(errorBuffer, ws);
+  return destroyImpl.call(this, err, cb);
+}
+R.destroy = destroyStream;
+W.destroy = destroyStream;
 R._destroy = defaultDestroy;
 W._destroy = defaultDestroy;
 R._undestroy = W._undestroy = function () {};
@@ -800,7 +969,7 @@ function Duplex(opts) {
   if (opts && opts.writable === false) { this._writableState.ending = true; this._writableState.finished = true; }
 }
 inherit(Duplex, Readable);
-["write", "end", "cork", "uncork", "setDefaultEncoding", "_write"].forEach(function (k) {
+["write", "end", "cork", "uncork", "setDefaultEncoding", "_write", "_writev"].forEach(function (k) {
   Duplex.prototype[k] = W[k];
 });
 Object.getOwnPropertyNames(W).forEach(function (k) {

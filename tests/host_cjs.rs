@@ -265,6 +265,18 @@ fn node_stream_timing() {
     );
 }
 
+/// `Writable` batching: queued and corked writes handed to `_writev`
+/// together (with `allBuffers`), `cork()` / `uncork()`, and the order of
+/// write callbacks, 'drain', 'prefinish', 'finish', 'error' and 'close'
+/// around them — recorded from Node 22.13.
+#[test]
+fn node_stream_writev() {
+    assert_eq!(
+        run("core/stream_writev.js"),
+        expected("core/stream_writev.js")
+    );
+}
+
 /// `process` is an EventEmitter; `stdout.write` (no newline), `exit()` runs
 /// the `exit` event and ends the process with the code.
 #[test]

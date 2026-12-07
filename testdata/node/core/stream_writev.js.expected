@@ -1,0 +1,322 @@
+--- queued behind an async write
+  _write <a>/buffer
+  write a -> true len=1 corked=0
+  write b -> true len=2 corked=0
+  write c -> true len=3 corked=0
+  after end
+  _writev [<b>/buffer,<c>/buffer] allBuffers=true
+  cb a
+  cb b
+  cb c
+  ev prefinish len=0
+  cb end
+  ev finish len=0
+  ev close len=0
+--- queued behind a sync write
+  _write <a>/buffer
+  write a -> true len=0 corked=0
+  _write <b>/buffer
+  write b -> true len=0 corked=0
+  _write <c>/buffer
+  write c -> true len=0 corked=0
+  ev prefinish len=0
+  cb a
+  cb b
+  cb c
+  cb end
+  ev finish len=0
+  ev close len=0
+--- one queued chunk goes to _write
+  _write <a>/buffer
+  write a -> true len=1 corked=0
+  write b -> true len=2 corked=0
+  _write <b>/buffer
+  cb a
+  cb b
+--- cork, writes, uncork
+  write a -> true len=1 corked=1
+  write b -> true len=2 corked=1
+  write c -> true len=3 corked=1
+  uncork
+  _writev [<a>/buffer,<b>/buffer,<c>/buffer] allBuffers=true
+  after uncork
+  cb a
+  cb b
+  cb c
+--- cork, uncork on the next tick
+  write a -> true len=1 corked=1
+  write b -> true len=2 corked=1
+  uncork
+  _writev [<a>/buffer,<b>/buffer] allBuffers=true
+  cb a
+  cb b
+--- nested cork
+  write a -> true len=1 corked=2
+  write b -> true len=2 corked=2
+  corked 1
+  _writev [<a>/buffer,<b>/buffer] allBuffers=true
+  corked 0
+  cb a
+  cb b
+--- uncork without cork
+  corked 0
+  _write <a>/buffer
+  write a -> true len=1 corked=0
+  cb a
+--- end() while corked
+  write a -> true len=1 corked=2
+  write b -> true len=2 corked=2
+  _writev [<a>/buffer,<b>/buffer,<c>/buffer] allBuffers=true
+  corked 0
+  cb a
+  cb b
+  _final
+  ev prefinish len=0
+  cb end
+  ev finish len=0
+  ev close len=0
+--- corked without _writev
+  write a -> true len=1 corked=1
+  write b -> true len=2 corked=1
+  write c -> true len=3 corked=1
+  _write <a>/buffer
+  _write <b>/buffer
+  cb a
+  _write <c>/buffer
+  cb b
+  cb c
+  ev prefinish len=0
+  ev finish len=0
+  ev close len=0
+--- corked without _writev, sync
+  write a -> true len=1 corked=1
+  write b -> true len=2 corked=1
+  write c -> true len=3 corked=1
+  _write <a>/buffer
+  _write <b>/buffer
+  _write <c>/buffer
+  ev prefinish len=0
+  cb a
+  cb b
+  cb c
+  ev finish len=0
+  ev close len=0
+--- strings kept: allBuffers false
+  write a -> true len=1 corked=1
+  write b -> true len=2 corked=1
+  write c -> true len=3 corked=1
+  _writev ["a"/utf8,<b>/buffer,"c"/latin1] allBuffers=false
+  cb a
+  cb b
+  cb c
+--- all buffers: allBuffers true
+  write a -> true len=1 corked=1
+  write b -> true len=2 corked=1
+  _writev [<a>/buffer,<b>/buffer] allBuffers=true
+  cb a
+  cb b
+--- decoded strings: allBuffers true
+  write a -> true len=1 corked=1
+  write b -> true len=3 corked=1
+  _writev [<a>/buffer,<bc>/buffer] allBuffers=true
+  cb a
+  cb b
+--- entry keys
+  write a -> true len=1 corked=1
+  write b -> true len=2 corked=1
+  _writev [<a>/buffer,<b>/buffer] allBuffers=true keys=chunk|encoding|callback
+  _writev [<a>/buffer,<b>/buffer] allBuffers=true keys=chunk|encoding|callback
+  cb a
+  cb b
+--- objectMode
+  write o1 -> true len=1 corked=1
+  write o2 -> true len=2 corked=1
+  write o3 -> true len=3 corked=1
+  _writev [{"x":1}/null,"s"/null,3/null] allBuffers=false
+  cb o1
+  cb o2
+  cb o3
+--- _writev only (no _write)
+  _writev [<a>/buffer] allBuffers=undefined
+  write a -> true len=1 corked=0
+  write b -> true len=2 corked=0
+  write c -> true len=3 corked=0
+  _writev [<b>/buffer,<c>/buffer] allBuffers=true
+  cb a
+  cb b
+  cb c
+  cb end
+  ev finish
+--- drain after a batch
+  _write <aa>/buffer
+  write a -> true len=2 corked=0
+  write b -> false len=4 corked=0
+  write c -> false len=6 corked=0
+  _writev [<bb>/buffer,<cc>/buffer] allBuffers=true
+  cb a
+  ev drain len=0
+  cb b
+  cb c
+--- drain, sync writes
+  _write <aa>/buffer
+  write a -> true len=0 corked=0
+  _write <bb>/buffer
+  write b -> true len=0 corked=0
+  cb a
+  cb b
+--- write callbacks without a function
+  _write <a>/buffer
+  _writev [<b>/buffer,<c>/buffer,<d>/buffer] allBuffers=true
+  cb c
+  ev prefinish len=0
+  cb end
+  ev finish len=0
+  ev close len=0
+--- same callback twice
+  _write <a>/buffer
+  _write <b>/buffer
+  _write <c>/buffer
+  cb same
+  cb same
+  cb same
+--- writev error
+  _write <a>/buffer
+  write a -> true len=1 corked=0
+  write b -> true len=2 corked=0
+  write c -> true len=3 corked=0
+  _writev [<b>/buffer,<c>/buffer] allBuffers=true
+  cb a
+  cb b bad writev
+  cb c bad writev
+  cb end bad writev
+  ev error bad writev
+  ev close len=0
+--- write error with queued writes
+  _write <a>/buffer
+  write a -> true len=1 corked=0
+  write b -> true len=2 corked=0
+  write c -> true len=3 corked=0
+  cb a bad a
+  cb b bad a
+  cb c bad a
+  ev error bad a
+  ev close len=0
+--- sync write error with queued writes
+  write a -> true len=1 corked=1
+  write b -> true len=2 corked=1
+  _writev [<a>/buffer,<b>/buffer] allBuffers=true
+  cb a
+  cb b
+--- destroy with queued writes
+  _write <a>/buffer
+  write a -> true len=1 corked=0
+  write b -> true len=2 corked=0
+  write c -> true len=3 corked=0
+  destroyed
+  ev close len=3
+  cb a
+  cb b ERR_STREAM_DESTROYED
+  cb c ERR_STREAM_DESTROYED
+--- destroy while corked
+  write a -> true len=1 corked=1
+  write b -> true len=2 corked=1
+  cb a boom
+  cb b boom
+  ev error boom
+  ev close len=0
+--- writableBuffer
+  buffer <a>/buffer,<b>/buffer
+  _writev [<a>/buffer,<b>/buffer] allBuffers=true
+--- Duplex batches too
+  write a -> true len=1 corked=1
+  write b -> true len=2 corked=1
+  _writev [<a>/buffer,<b>/buffer] allBuffers=true
+  cb a
+  cb b
+  ev prefinish len=0
+  cb end
+  ev finish len=0
+--- writes from a write callback
+  _write <a>/buffer
+  write b -> true len=2 corked=0
+  write c -> true len=3 corked=0
+  _writev [<b>/buffer,<c>/buffer] allBuffers=true
+  cb a
+  write x -> true len=3 corked=0
+  write y -> true len=4 corked=0
+  _writev [<x>/buffer,<y>/buffer] allBuffers=true
+  cb b
+  cb c
+  cb x
+  cb y
+--- writes while a batch is in flight
+  _write <a>/buffer
+  write a -> true len=1 corked=0
+  write b -> true len=2 corked=0
+  write c -> true len=3 corked=0
+  _writev [<b>/buffer,<c>/buffer] allBuffers=true
+  cb a
+  write d -> true len=3 corked=0
+  write e -> true len=4 corked=0
+  _writev [<d>/buffer,<e>/buffer] allBuffers=true
+  cb b
+  cb c
+  write f -> true len=3 corked=0
+  _write <f>/buffer
+  cb d
+  cb e
+  cb f
+--- end() with a queue and _final
+  _write <a>/buffer
+  write a -> true len=1 corked=0
+  write b -> true len=2 corked=0
+  _writev [<b>/buffer,<c>/buffer] allBuffers=true
+  cb a
+  cb b
+  _final
+  ev prefinish len=0
+  cb end
+  ev finish len=0
+  ev close len=0
+--- write() result at the high-water mark
+  _write <aa>/buffer
+  _write <aaa>/buffer
+  _write <a>/buffer
+  sync true: true false true true
+  _write <aa>/buffer
+  sync false: false true false false
+  _writev [<aaa>/buffer,<a>/buffer] allBuffers=true
+  ev drain len=0
+  corked: false true
+  _write <aa>/buffer
+  ev drain len=0
+--- _final runs inside end()
+  _final
+  ev prefinish len=0
+  after end
+  ev prefinish len=0
+  after end, no _final
+  cb end
+  ev finish len=0
+  ev finish len=0
+  ev close len=0
+  ev close len=0
+--- end() again
+  ev prefinish len=0
+  cb end1
+  cb end2
+  ev finish len=0
+  ev close len=0
+  cb end3 ERR_STREAM_ALREADY_FINISHED
+  ev close len=0
+--- encodings
+  _write "s"/undefined
+  _write "s"/bogus
+  _write "s"/null
+  _write "s"/utf8
+  ERR_UNKNOWN_ENCODING Unknown encoding: bogus
+  ERR_UNKNOWN_ENCODING Unknown encoding: nope
+  _write "s"/latin1
+--- prototype
+  Writable.prototype._writev null
+  own _writev true
