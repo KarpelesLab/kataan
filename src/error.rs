@@ -721,6 +721,27 @@ fn v8_respanned(
             start,
             start + 3.min(slice.len()),
         ),
+        "a BigInt literal may not have a leading zero" => {
+            // (Without its `n`.)
+            own(
+                "Invalid or unexpected token",
+                start,
+                end.saturating_sub(1).max(start),
+            )
+        }
+        m if m.starts_with("unexpected character ") => {
+            // (A character past ASCII: V8's span is empty.)
+            let b = if *src.get(start)? < 0x80 {
+                start + 1
+            } else {
+                start
+            };
+            own("Invalid or unexpected token", start, b)
+        }
+        m if m.starts_with("expected a decorator, found ") => {
+            let at = src[..start].iter().rposition(|c| *c == b'@')?;
+            own("Invalid or unexpected token", at, at + 1)
+        }
         "misplaced numeric separator `_`" => {
             let u = start + src[start..].iter().position(|c| *c == b'_')?;
             let prev = src[start..u].last().copied();
@@ -1089,6 +1110,8 @@ fn unexpected(tok: &str) -> String {
         }
         Some('"' | '\'') => String::from("Unexpected string"),
         Some('`') => String::from("Unexpected template string"),
+        // (No token of the language: decorators are not V8's.)
+        Some('@') => String::from("Invalid or unexpected token"),
         Some(c) if (c.is_alphabetic() || c == '_' || c == '$') && !KEYWORDS.contains(&tok) => {
             alloc::format!("Unexpected identifier '{tok}'")
         }
@@ -1232,7 +1255,10 @@ fn v8_syntax_message(message: &str, slice: &str, before: &str) -> String {
         | "expected a Unicode escape in identifier"
         | "expected an identifier after `#`"
         | "identifier directly after numeric literal"
-        | "a BigInt literal may not have a leading zero" => "Invalid or unexpected token",
+        | "a BigInt literal may not have a leading zero"
+        | "escape sequence is not a valid identifier start"
+        | "escape sequence is not a valid identifier part" => "Invalid or unexpected token",
+        m if m.starts_with("unexpected character ") => "Invalid or unexpected token",
         m if m.starts_with("invalid regular expression: ") => return regexp_message(m, slice),
         "`with` is not allowed in strict mode" => {
             "Strict mode code may not include a with statement"

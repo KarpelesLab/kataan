@@ -1051,6 +1051,7 @@ impl<'src> Lexer<'src> {
         // BigInt suffix is only valid for an integer with no fraction/exponent.
         if self.peek() == Some(b'n') {
             self.advance();
+            self.reject_identifier_after_number(start)?;
             return Ok(TokenKind::BigInt);
         }
 
@@ -1153,6 +1154,7 @@ impl<'src> Lexer<'src> {
         }
         if self.peek() == Some(b'n') {
             self.advance();
+            self.reject_identifier_after_number(start)?;
             return Ok(TokenKind::BigInt);
         }
         self.reject_identifier_after_number(start)?;
@@ -1202,11 +1204,12 @@ impl<'src> Lexer<'src> {
         self.read_decimal_digits()
     }
 
-    /// Per spec, an identifier may not immediately follow a numeric literal
-    /// (`3in` is an error, not `3 in`).
+    /// Per spec, an identifier or a decimal digit may not immediately follow
+    /// a numeric literal (`3in` is an error, not `3 in`; `0b12`, `1n2`).
     fn reject_identifier_after_number(&mut self, start: usize) -> Result<()> {
         if let Some(c) = self.peek()
             && (is_identifier_start_byte(c)
+                || c.is_ascii_digit()
                 || (c >= 0x80 && self.peek_char().is_some_and(is_identifier_start_char)))
         {
             return Err(Error::syntax(
