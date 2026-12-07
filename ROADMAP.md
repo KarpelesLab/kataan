@@ -2675,33 +2675,50 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   - **`http2`** (lazy, like the other networking modules): the protocol in
     Rust (`src/host/http2/`) — HPACK (RFC 7541: static and dynamic tables,
     size updates, Huffman both ways; Appendix C as unit tests) and an
-    I/O-free RFC 9113 connection (HEADERS + CONTINUATION, padding, PRIORITY
-    parsed and ignored, the stream state machine, connection and stream
-    flow control both ways, SETTINGS with acknowledgements, PING, GOAWAY,
-    RST_STREAM, the peer's `maxConcurrentStreams` queuing requests, the §8
-    header checks on what it receives) — under Node's API in
-    `js/http2.js` over node:net / node:tls sockets: `createServer` (h2c,
+    I/O-free RFC 9113 connection (HEADERS + CONTINUATION, padding both
+    ways, PRIORITY parsed and ignored, the stream state machine, connection
+    and stream flow control both ways, SETTINGS with acknowledgements and
+    custom parameters, PING, GOAWAY, RST_STREAM, PUSH_PROMISE both ways,
+    ALTSVC and ORIGIN frames, the peer's `maxConcurrentStreams` queuing
+    requests, the §8 header checks on what it receives) — under Node's API
+    in `js/http2.js` over node:net / node:tls sockets: `createServer` (h2c,
     prior knowledge), `createSecureServer` (ALPN `h2`; `allowHTTP1` hands
-    HTTP/1.1 clients to node:http; `unknownProtocol`), `'session'` /
-    `'stream'` / `'request'` with `Http2ServerRequest` /
-    `Http2ServerResponse`, `respond` / `write` / `end` /
-    `additionalHeaders` / `waitForTrailers` + `sendTrailers`,
-    `respondWithFile` / `respondWithFD`, `close(code)`; `connect`
-    (`http:` / `https:`, TLS options such as `ca` / `rejectUnauthorized`
-    passed through), `request` with `'response'` / `'headers'` /
-    `'trailers'`, `ping`, `settings`, `goaway`, `close` / `destroy`,
-    `state`, `localSettings` / `remoteSettings`; `constants`,
-    `getDefaultSettings`, `getPackedSettings` / `getUnpackedSettings`,
-    `sensitiveHeaders` (sent never-indexed), Node's `ERR_HTTP2_*` errors.
-    Checked against Node 22 both ways (kataan client ↔ node server, node
-    client ↔ kataan server, h2c and TLS). Gaps: no server push
-    (`pushStream` throws `ERR_HTTP2_PUSH_DISABLED`; a received
-    PUSH_PROMISE is refused), no ALTSVC / ORIGIN frames, priorities are
-    ignored and no padding is sent, custom settings are ignored,
-    `session.socket` is the socket itself (not Node's guarding proxy),
-    received DATA is acknowledged as it arrives rather than as the stream
-    is read, and `maxSessionMemory` / header-list limits are only a
-    sanity bound.
+    HTTP/1.1 clients to node:http; `unknownProtocol` /
+    `unknownProtocolTimeout`; `origins`), `'session'` / `'stream'` /
+    `'request'` with `Http2ServerRequest` / `Http2ServerResponse`,
+    `respond` / `write` / `end` / `additionalHeaders` / `waitForTrailers` +
+    `sendTrailers`, `respondWithFile` / `respondWithFD`, `close(code)`,
+    server push (`pushStream`, `pushAllowed`, `createPushResponse`; the
+    client's `'stream'` / `'push'` events, `enablePush`), `altsvc()` /
+    `origin()` and the client's `'altsvc'` / `'origin'` events and
+    `originSet`; `connect` (`http:` / `https:`, TLS options such as `ca` /
+    `rejectUnauthorized` passed through), `request` with `'response'` /
+    `'headers'` / `'trailers'`, `ping`, `settings`, `goaway`, `close` /
+    `destroy` (a last GOAWAY and no RST_STREAMs, as Node, so both sides
+    closing at once end their streams as Node's do), `state`,
+    `localSettings` / `remoteSettings` (with `customSettings` /
+    `remoteCustomSettings`), `session.socket` and the compatibility
+    `req.socket` as Node's guarding proxies
+    (`ERR_HTTP2_NO_SOCKET_MANIPULATION`, `ERR_HTTP2_SOCKET_UNBOUND`);
+    receive-side flow control as Node does it (the connection window given
+    back on arrival, a stream's as its reader takes the data, so a paused
+    or unread stream stalls its sender at the window); the limits
+    `maxHeaderListSize` / `maxHeaderListPairs` (ENHANCE_YOUR_CALM),
+    `maxSendHeaderBlockLength` (`'frameError'`, nghttp2's size estimate),
+    `maxSessionMemory` (new peer streams refused with ENHANCE_YOUR_CALM,
+    `maxSessionRejectedStreams`), `peerMaxConcurrentStreams`,
+    `paddingStrategy`; `constants`, `getDefaultSettings`,
+    `getPackedSettings` / `getUnpackedSettings`, `sensitiveHeaders` (sent
+    never-indexed), Node's `ERR_HTTP2_*` errors. Checked against Node 22
+    both ways (kataan client ↔ node server, node client ↔ kataan server,
+    h2c and TLS, push and a paused download). Gaps: priorities are
+    ignored; `maxSessionMemory` counts streams (a fixed 600 octets each),
+    queued output and the HPACK tables, not Node's exact allocations (so
+    the stream at which refusals start differs a little); a server pushes
+    past the client's `maxConcurrentStreams` (the client refuses the
+    excess with REFUSED_STREAM); a body's
+    END_STREAM may go in an empty DATA frame of its own where nghttp2
+    folds it into the last one; `selectPadding` is not supported.
   - **Tests**: `tests/host_net.rs` over `testdata/node/net/` — every fixture
     serves itself on `127.0.0.1:0` and prints only port- and
     timing-independent lines; `.expected` recorded from Node 22 (round
@@ -2719,7 +2736,9 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     hybrid, recorded from Node 24), https through the agent,
     readline over streams and a stdin
     pipe, dns lookups and queries, Unix-domain sockets, ESM imports);
-    `tests/host_http2.rs` over its `http2*.js` fixtures (h2c and TLS).
+    `tests/host_http2.rs` over its `http2*.js` fixtures (h2c and TLS;
+    flow control and padding observed by a raw-socket peer, push,
+    ALTSVC / ORIGIN, the socket proxies, limits, shutdown ordering).
   - **Gaps**: no Windows named pipes (`ERR_NOT_SUPPORTED`); std offers no `SO_KEEPALIVE` / backlog / `IPV6_V6ONLY` / `SO_REUSEPORT`
     control, so `setKeepAlive` is accepted but not applied, `backlog` is
     the OS default (128), and a server without a host binds `::` (dual
