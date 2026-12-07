@@ -1,0 +1,18 @@
+--- secure server
+client h2 true h2 true
+200 text/plain v2.0 GET /a stream
+200 text/plain v2.0 GET /b?x=1 stream
+200 text/plain v2.0 POST /post stream
+http/1.1 200 text/plain v1.1 GET /h1
+untrusted UNABLE_TO_VERIFY_LEAF_SIGNATURE
+lax 200 v2.0 GET /lax stream
+sessions h2 true, h2 true
+--- no allowHTTP1
+unknownProtocol false
+http/1.1 client: ""
+--- respondWithFile
+200 application/x-pem-file true true
+200 16 "CERTIFICATE-----"
+404 ENOENT
+500 ERR_HTTP2_SEND_FILE
+done

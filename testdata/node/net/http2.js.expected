@@ -1,0 +1,78 @@
+--- helpers
+Http2ServerRequest,Http2ServerResponse,connect,constants,createSecureServer,createServer,getDefaultSettings,getPackedSettings,getUnpackedSettings,performServerHandshake,sensitiveHeaders
+{"headerTableSize":4096,"enablePush":true,"initialWindowSize":65535,"maxFrameSize":16384,"maxConcurrentStreams":4294967295,"maxHeaderSize":65535,"maxHeaderListSize":65535,"enableConnectProtocol":false}
+null
+240 8 content-type VERSION-CONTROL 418 -522
+000100000064000200000000000500004e20000600000005
+{"headerTableSize":100,"enablePush":false,"maxFrameSize":20000,"maxHeaderSize":5,"maxHeaderListSize":5}
+0
+ERR_HTTP2_INVALID_SETTING_VALUE: Invalid value for setting "maxFrameSize": 1
+ERR_HTTP2_INVALID_SETTING_VALUE: Invalid value for setting "enablePush": 1
+ERR_HTTP2_INVALID_PACKED_SETTINGS_LENGTH: Packed settings length must be a multiple of six
+Symbol(sensitiveHeaders) symbol
+--- core stream API
+client 1 h2c false false false
+request pending number true true
+server got {":method":"GET",":scheme":"http",":path":"/hello","x-dup":"1, 2","cookie":"a=1; b=2"} 5 16 1 false false true
+after respond true 200 string
+ERR_HTTP2_HEADERS_SENT: Response has already been initiated.
+response {":status":200,"content-type":"text/plain","set-cookie":["a=1","b=2"],"x-multi":"1, 2"} 4
+date present string
+body hello world
+closed true true 0
+echo status 201 got 307200 bytes, sum 43008
+ERR_HTTP2_INVALID_PSEUDOHEADER: ":status" is an invalid pseudoheader or is used incorrectly
+trailers {"x-checksum":"abc","x-count":"3"} 5
+trailer body abc
+big 2097152 true
+HEAD writableEnded true true
+head 200 10 5 false 0
+204 ended true
+nocontent 204 0
+ERR_HTTP2_INVALID_CONNECTION_HEADERS: HTTP/1 Connection specific headers are forbidden: "connection"
+ERR_HTTP2_STATUS_INVALID: Invalid status code: 99
+ERR_HTTP2_INVALID_PSEUDOHEADER: ":method" is an invalid pseudoheader or is used incorrectly
+ERR_HTTP2_HEADER_SINGLE_VALUE: Header field "content-type" must only have a single value
+ERR_HTTP2_INVALID_INFO_STATUS: Invalid informational status code: 200
+informational 103 </x>; rel=preload
+bad 404 0
+client reset 8 true
+refused ERR_HTTP2_STREAM_ERROR Stream closed with error code NGHTTP2_REFUSED_STREAM 7
+ERR_HTTP2_INVALID_PSEUDOHEADER: ":foo" is an invalid pseudoheader or is used incorrectly
+ERR_HTTP2_INVALID_CONNECTION_HEADERS: HTTP/1 Connection specific headers are forbidden: "connection"
+ERR_HTTP2_CONNECT_AUTHORITY: :authority header is required for CONNECT requests
+many 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19
+ping null number 12345678
+ERR_HTTP2_PING_LENGTH: HTTP2 ping payload must be 8 bytes
+pendingSettingsAck true
+settings ack null 100000 100000
+remote 4294967295 true
+state keys effectiveLocalWindowSize,effectiveRecvDataLength,nextStreamID,localWindowSize,lastProcStreamID,remoteWindowSize,outboundQueueSize,deflateDynamicTableSize,inflateDynamicTableSize
+ERR_HTTP2_INVALID_SETTING_VALUE: Invalid value for setting "maxFrameSize": 10
+client after close true true
+ERR_HTTP2_INVALID_SESSION: The session has been destroyed
+refused server side ERR_HTTP2_STREAM_ERROR
+server stream aborted
+server stream close 8
+session 0 h2c false
+--- goaway
+goaway 0 1 bye last
+client closing after goaway true
+client closed true true
+goaway error ERR_HTTP2_SESSION_ERROR Session closed with error code 11 true
+--- compatibility API
+simple 200 hi
+req PUT /data?q=1 2.0 true http b
+rawHeaders x-a
+getHeader application/json true content-type,x-list
+ERR_HTTP2_PSEUDOHEADER_NOT_ALLOWED: Cannot set HTTP/2 pseudo-headers
+ERR_HTTP2_STATUS_INVALID: Invalid status code: 99
+headersSent true
+ERR_HTTP2_HEADERS_SENT: Response has already been initiated.
+compat 202 application/json 1 undefined
+compat body {"got":"payload"}
+compat trailers t
+res end callback
+res finish
+res close
+done

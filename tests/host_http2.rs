@@ -1,0 +1,63 @@
+//! `node:http2` (ROADMAP §4.5) driven through `kataan run` over the
+//! `testdata/node/net/http2*.js` fixtures: h2c with prior knowledge and h2
+//! over TLS (ALPN), the core stream API both ways, flow control, trailers,
+//! resets, PING / SETTINGS / GOAWAY, the compatibility API, `allowHTTP1`
+//! and `respondWithFile`. Every fixture serves itself on `127.0.0.1:0` and
+//! prints only what does not depend on ports or timing; the `.expected`
+//! outputs were recorded from Node 22 (`node <fixture> > <fixture>.expected`).
+#![cfg(all(feature = "cli", feature = "net"))]
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+fn fixture(name: &str) -> PathBuf {
+    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    p.push("testdata");
+    p.push("node");
+    p.push("net");
+    p.push(name);
+    p
+}
+
+fn expected(name: &str) -> String {
+    std::fs::read_to_string(fixture(&format!("{name}.expected")))
+        .expect("expected output")
+        .replace("\r\n", "\n")
+}
+
+/// Runs `kataan run <fixture>` and returns its stdout, asserting success.
+fn run(name: &str) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_kataan"))
+        .args(["run", fixture(name).to_str().expect("utf-8 path")])
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run kataan");
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "{name} failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+    stdout
+}
+
+/// h2c: the helpers (constants, default / packed settings), the core
+/// stream API (respond, bodies past the flow-control windows both ways,
+/// backpressure, trailers, HEAD / 204, informational headers, header
+/// validation errors, resets either way and their codes, 20 concurrent
+/// streams), PING, SETTINGS, GOAWAY with and without an error, and the
+/// compatibility request / response.
+#[test]
+fn http2_cleartext() {
+    assert_eq!(run("http2.js"), expected("http2.js"));
+}
+
+/// h2 over TLS with a test CA: a secure server (ALPN `h2`), `allowHTTP1`
+/// serving an https client on the same port, verification failures and
+/// `rejectUnauthorized: false`, `unknownProtocol`, `respondWithFile`.
+#[test]
+fn http2_over_tls() {
+    assert_eq!(run("http2-tls.js"), expected("http2-tls.js"));
+}
