@@ -143,6 +143,13 @@ fn compile_eval_body(
             return Err(CompileError::Unsupported("dynamic function source"));
         };
         c.next_closure_is_generator = f.is_generator;
+        // CreateDynamicFunction's function closes over the global
+        // environment itself, nothing in between: its free names are
+        // global references (`LoadGlobal` / `StoreGlobal` / …, slot-cached
+        // and compiled inline), as a script's function's are, rather than
+        // lookups through the captured environment chain.
+        c.scopes[0].remove(ENV_NAME);
+        c.scopes[0].remove(VARENV_NAME);
         let closure = c.make_closure(&f.params, &f.body, f.is_async, "anonymous", false)?;
         c.ops.push(Op::Return { src: closure });
         return Ok(finish_eval_proto(c, names.len()));
