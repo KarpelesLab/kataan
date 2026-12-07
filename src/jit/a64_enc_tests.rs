@@ -140,6 +140,20 @@ fn cases() -> Vec<Case> {
         case!("fmov x1, d2", |a| a.fmov_to_x(1, 2), [0x9e660041]),
         case!("scvtf d1, x2", |a| a.scvtf(1, 2), [0x9e620041]),
         case!("fcvtzs x1, d2", |a| a.fcvtzs(1, 2), [0x9e780041]),
+        case!("ldrsb x1, [x2, #3]", |a| a.ldrsb_x(1, 2, 3), [0x39800c41]),
+        case!("ldursb x1, [x2, #-3]", |a| a.ldrsb_x(1, 2, -3), [0x389fd041]),
+        case!("ldrsh x4, [x5, #6]", |a| a.ldrsh_x(4, 5, 6), [0x79800ca4]),
+        case!("ldursh x4, [x5, #-2]", |a| a.ldrsh_x(4, 5, -2), [0x789fe0a4]),
+        case!("ldrsw x6, [x7, #8]", |a| a.ldrsw(6, 7, 8), [0xb98008e6]),
+        case!("ldursw x6, [x7, #-4]", |a| a.ldrsw(6, 7, -4), [0xb89fc0e6]),
+        case!("strh w8, [x9, #10]", |a| a.strh(8, 9, 10), [0x79001528]),
+        case!("sturh w8, [x9, #-2]", |a| a.strh(8, 9, -2), [0x781fe128]),
+        case!("ldr s1, [x2, #12]", |a| a.ldr_s(1, 2, 12), [0xbd400c41]),
+        case!("ldur s1, [x2, #-4]", |a| a.ldr_s(1, 2, -4), [0xbc5fc041]),
+        case!("str s3, [x4, #16]", |a| a.str_s(3, 4, 16), [0xbd001083]),
+        case!("stur s3, [x4, #-8]", |a| a.str_s(3, 4, -8), [0xbc1f8083]),
+        case!("fcvt d1, s2", |a| a.fcvt_d_s(1, 2), [0x1e22c041]),
+        case!("fcvt s3, d4", |a| a.fcvt_s_d(3, 4), [0x1e624083]),
         // A64ENC-END
     ]
 }

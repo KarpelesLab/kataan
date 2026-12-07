@@ -619,6 +619,36 @@ impl A64Assembler {
         self.ldst(0x3900_0000, 0x3800_0000, 1, t, base, disp);
     }
 
+    /// `ldrsb xt, [xn, #disp]` (sign-extending byte load).
+    pub(crate) fn ldrsb_x(&mut self, t: Reg, base: Reg, disp: i64) {
+        self.ldst(0x3980_0000, 0x3880_0000, 1, t, base, disp);
+    }
+
+    /// `ldrsh xt, [xn, #disp]` (sign-extending halfword load).
+    pub(crate) fn ldrsh_x(&mut self, t: Reg, base: Reg, disp: i64) {
+        self.ldst(0x7980_0000, 0x7880_0000, 2, t, base, disp);
+    }
+
+    /// `ldrsw xt, [xn, #disp]` (sign-extending word load).
+    pub(crate) fn ldrsw(&mut self, t: Reg, base: Reg, disp: i64) {
+        self.ldst(0xB980_0000, 0xB880_0000, 4, t, base, disp);
+    }
+
+    /// `strh wt, [xn, #disp]`.
+    pub(crate) fn strh(&mut self, t: Reg, base: Reg, disp: i64) {
+        self.ldst(0x7900_0000, 0x7800_0000, 2, t, base, disp);
+    }
+
+    /// `ldr st, [xn, #disp]`.
+    pub(crate) fn ldr_s(&mut self, t: FReg, base: Reg, disp: i64) {
+        self.ldst(0xBD40_0000, 0xBC40_0000, 4, t, base, disp);
+    }
+
+    /// `str st, [xn, #disp]`.
+    pub(crate) fn str_s(&mut self, t: FReg, base: Reg, disp: i64) {
+        self.ldst(0xBD00_0000, 0xBC00_0000, 4, t, base, disp);
+    }
+
     /// `ldr dt, [xn, #disp]`.
     pub(crate) fn ldr_d(&mut self, t: FReg, base: Reg, disp: i64) {
         self.ldst(0xFD40_0000, 0xFC40_0000, 8, t, base, disp);
@@ -837,6 +867,16 @@ impl A64Assembler {
     /// `scvtf dd, xn` (signed integer to double).
     pub(crate) fn scvtf(&mut self, d: FReg, n: Reg) {
         self.emit(0x9E62_0000 | rn(n) | rd(d));
+    }
+
+    /// `fcvt dd, sn` (single to double).
+    pub(crate) fn fcvt_d_s(&mut self, d: FReg, n: FReg) {
+        self.emit(0x1E22_C000 | rn(n) | rd(d));
+    }
+
+    /// `fcvt sd, dn` (double to single, in the current rounding mode).
+    pub(crate) fn fcvt_s_d(&mut self, d: FReg, n: FReg) {
+        self.emit(0x1E62_4000 | rn(n) | rd(d));
     }
 
     /// `fcvtzs xd, dn` (double to signed integer, toward zero, saturating).

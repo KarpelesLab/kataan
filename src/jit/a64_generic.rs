@@ -180,6 +180,9 @@ pub(crate) struct Layout {
     pub off_vmfn_caps_inline: i32,
     pub off_vmfn_caps_ptr: i32,
     pub off_vmfn_caps_len: i32,
+    /// The typed-array element layout (`typed::TypedLayout`), when element
+    /// sites read and write typed-array views inline (`None`: the helpers).
+    pub typed: Option<super::typed::TypedLayout>,
 }
 
 /// The per-site state a body's code points into: one `PropertyCache` per
@@ -680,6 +683,179 @@ pub(crate) fn compile(
         a.sub_imm(15, 15, 8 * FAR_FROM);
         a.bind(have);
     };
+    // With `x14` the arena slot of the receiver the walk found and `x1`
+    // the bits of an integral Number index below the length of
+    // a typed-array view there, over a store the inline path serves
+    // (`Owned`, or a Shared Data Block read through its `jit` mirror, see
+    // `typed::TypedLayout::shared_adjust`): `x10` = the view's kind, `x1` =
+    // the index, `x12` = the length, `x4` = its byte offset, `x3` = the
+    // address of its first element and `x5` = its store's byte length;
+    // else to `miss`. Clobbers `x2`, `x11`, `x13`, `x15`, `d0`, `d1`.
+    let typed_elem = |a: &mut A64Assembler, t: &super::typed::TypedLayout, miss: Label| {
+        let ok = a.new_label();
+        a.ldrb(10, 14, i64::from(l.off_cell_tag));
+        a.cmp_imm(10, i64::from(t.typed_disc));
+        a.b_cond(Cond::Ne, miss);
+        // The buffer handle (a field of a rooted cell): its slot in `x15`.
+        a.ldr_w(11, 14, i64::from(t.off_buf_index));
+        a.ldr(15, CTX, i64::from(l.realm));
+        a.ldr(13, 15, i64::from(l.heap_len));
+        a.ldr(12, 15, i64::from(l.heap_ptr));
+        a.cmp(11, 13);
+        a.b_cond(Cond::Hs, miss);
+        a.mov_imm(13, l.stride as u64);
+        a.mul(11, 11, 13);
+        a.add(15, 11, 12);
+        a.ldrb(10, 15, i64::from(l.off_cell_tag));
+        a.cmp_imm(10, i64::from(t.bytes_disc));
+        a.b_cond(Cond::Ne, miss);
+        a.ldrb(10, 15, i64::from(t.off_store_tag));
+        a.cmp_imm(10, i64::from(t.owned_tag));
+        match t.shared_adjust {
+            None => a.b_cond(Cond::Ne, miss),
+            Some(adjust) => {
+                // A Shared Data Block: `x15` = its `Arc` pointer adjusted so
+                // the owned store's displacements read its `jit` mirror.
+                // Its elements are then plain aligned accesses: the relaxed
+                // ones an unordered access is (`cell::shared`).
+                let fixed = a.new_label();
+                let arc = a.new_label();
+                a.b_cond(Cond::Eq, ok);
+                a.cmp_imm(10, i64::from(t.shared_fixed_tag));
+                a.b_cond(Cond::Eq, fixed);
+                a.cmp_imm(10, i64::from(t.shared_tag));
+                a.b_cond(Cond::Ne, miss);
+                a.ldr(15, 15, i64::from(t.off_shared_arc));
+                a.b(arc);
+                a.bind(fixed);
+                a.ldr(15, 15, i64::from(t.off_shared_fixed_arc));
+                a.bind(arc);
+                a.mov_imm(2, i64::from(adjust) as u64);
+                a.add(15, 15, 2);
+            }
+        }
+        a.bind(ok);
+        // The index: an integral Number below the length.
+        a.and(2, 1, QNAN_R);
+        a.cmp(2, QNAN_R);
+        a.b_cond(Cond::Eq, miss);
+        a.fmov_from_x(0, 1);
+        a.fcvtzs(1, 0);
+        a.scvtf(1, 1);
+        a.fcmp(0, 1);
+        a.b_cond(Cond::Ne, miss);
+        a.ldr(12, 14, i64::from(t.off_length));
+        a.cmp(1, 12);
+        a.b_cond(Cond::Hs, miss); // (also a negative index)
+        a.ldrb(10, 14, i64::from(t.off_kind));
+        a.ldr(4, 14, i64::from(t.off_byte_offset));
+        a.ldr(3, 15, i64::from(t.off_data_ptr));
+        a.add(3, 3, 4);
+        a.ldr(5, 15, i64::from(t.off_data_len));
+    };
+    // After `typed_elem`: to `other` unless the view's kind is `kind`, then
+    // to `miss` unless its whole extent lies in its store's bytes; then
+    // `x7` = the element's address. Clobbers `x6`.
+    let typed_kind = |a: &mut A64Assembler, kind: u8, other: Label, miss: Label| {
+        let s = super::typed::size_log2(kind);
+        a.cmp_imm(10, i64::from(kind));
+        a.b_cond(Cond::Ne, other);
+        a.lsl_imm(6, 12, s);
+        a.add(6, 6, 4);
+        a.cmp(6, 5);
+        a.b_cond(Cond::Hi, miss);
+        a.add_shifted(7, 3, 1, Shift::Lsl, s);
+    };
+    // After `typed_elem`: `x0` = the element as a Number's bits, then to
+    // `got`; else to `miss`. Clobbers `x6..x8`, `d0`.
+    let typed_get = |a: &mut A64Assembler, got: Label, miss: Label| {
+        use super::typed::{
+            FLOAT32, FLOAT64, INT8, INT16, INT32, READ_ORDER, UINT8, UINT8_CLAMPED, UINT16,
+        };
+        for kind in READ_ORDER {
+            let next = a.new_label();
+            typed_kind(a, kind, next, miss);
+            if kind == FLOAT32 || kind == FLOAT64 {
+                if kind == FLOAT32 {
+                    a.ldr_s(0, 7, 0);
+                    a.fcvt_d_s(0, 0);
+                } else {
+                    a.ldr_d(0, 7, 0);
+                }
+                // A NaN is the canonical one.
+                let num = a.new_label();
+                a.fcmp(0, 0);
+                a.b_cond(Cond::Vc, num);
+                a.mov_imm(0, NanBox::number(f64::NAN).to_bits());
+                a.b(got);
+                a.bind(num);
+            } else {
+                match kind {
+                    INT8 => a.ldrsb_x(8, 7, 0),
+                    UINT8 | UINT8_CLAMPED => a.ldrb(8, 7, 0),
+                    INT16 => a.ldrsh_x(8, 7, 0),
+                    UINT16 => a.ldrh(8, 7, 0),
+                    INT32 => a.ldrsw(8, 7, 0),
+                    _ => a.ldr_w(8, 7, 0),
+                }
+                a.scvtf(0, 8);
+            }
+            a.fmov_to_x(0, 0);
+            a.b(got);
+            a.bind(next);
+        }
+        a.b(miss);
+    };
+    // After `typed_elem`, with `x8` a Number's bits: stores it as the
+    // element (Float32 rounded as `as f32` does; an integer kind its
+    // truncation's low bits, for a Number below 2^63 in magnitude), then
+    // to `done`; else (nothing written: Uint8Clamped, a larger Number) to
+    // `miss`. Clobbers `x2`, `x6`, `x7`, `d2`, `d3`.
+    let typed_set = |a: &mut A64Assembler, done: Label, miss: Label| {
+        use super::typed::{
+            FLOAT32, FLOAT64, INT8, INT16, INT32, UINT8, UINT16, UINT32, size_log2,
+        };
+        a.fmov_from_x(2, 8);
+        for kind in [FLOAT64, INT32, UINT8, FLOAT32, UINT16, INT16, INT8, UINT32] {
+            let next = a.new_label();
+            typed_kind(a, kind, next, miss);
+            match kind {
+                FLOAT64 => a.str_d(2, 7, 0),
+                FLOAT32 => {
+                    a.fcvt_s_d(3, 2);
+                    a.str_s(3, 7, 0);
+                }
+                _ => {
+                    // `fcvtzs` makes a NaN 0 (`ToInt32`'s answer too) and
+                    // saturates anything past `i64`'s range to its ends,
+                    // which the helper takes instead.
+                    a.fcvtzs(6, 2);
+                    a.mov_imm(2, i64::MAX as u64);
+                    a.cmp(6, 2);
+                    a.b_cond(Cond::Eq, miss);
+                    a.mov_imm(2, i64::MIN as u64);
+                    a.cmp(6, 2);
+                    a.b_cond(Cond::Eq, miss);
+                    match size_log2(kind) {
+                        0 => a.strb(6, 7, 0),
+                        1 => a.strh(6, 7, 0),
+                        _ => a.str_w(6, 7, 0),
+                    }
+                }
+            }
+            a.b(done);
+            a.bind(next);
+        }
+        a.b(miss);
+    };
+    // The body's two typed-array element routines (emitted after it, see
+    // the end), which its element sites call (`bl`; the frame record holds
+    // the caller's `lr`): with `x14` the receiver's slot and `x1` the key's
+    // bits (and for a write `x8` a Number's bits), the read leaves the
+    // element in `x0`, the write stores it; `x2` = 0, else (nothing done)
+    // `x2` = 1, for the helper.
+    let typed_get_sub = a.new_label();
+    let typed_set_sub = a.new_label();
     for (pc, op) in ops.iter().enumerate() {
         a.bind(labels[pc]);
         let cache = if cache_op(op) {
@@ -1065,9 +1241,10 @@ pub(crate) fn compile(
                 // anything else is the helper.
                 let miss = a.new_label();
                 let done = a.new_label();
+                let not_arr = a.new_label();
                 a.ldr(9, REGS, slot(obj));
                 walk(&mut a, miss);
-                array(&mut a, miss);
+                array(&mut a, if l.typed.is_some() { not_arr } else { miss });
                 a.ldr(10, REGS, slot(key));
                 a.and(11, 10, QNAN_R);
                 a.cmp(11, QNAN_R);
@@ -1085,6 +1262,16 @@ pub(crate) fn compile(
                 a.b_cond(Cond::Eq, miss);
                 a.str(0, REGS, slot(dst));
                 a.b(done);
+                a.bind(not_arr);
+                if l.typed.is_some() {
+                    // A typed-array view's element (`x0` = its Number), by
+                    // the body's shared typed-read routine.
+                    a.ldr(1, REGS, slot(key));
+                    a.bl(typed_get_sub);
+                    a.cbnz(2, miss);
+                    a.str(0, REGS, slot(dst));
+                    a.b(done);
+                }
                 a.bind(miss);
                 a.mov(0, CTX);
                 a.ldr(1, REGS, slot(obj));
@@ -1107,9 +1294,10 @@ pub(crate) fn compile(
                 let done = a.new_label();
                 let no_barrier = a.new_label();
                 let old = crate::gc::OLD_AGE;
+                let not_arr = a.new_label();
                 a.ldr(9, REGS, slot(obj));
                 walk(&mut a, miss);
-                array(&mut a, miss);
+                array(&mut a, if l.typed.is_some() { not_arr } else { miss });
                 // The barrier (x0..x3 scratch; x12/x13/x14 kept).
                 a.ldr(8, REGS, slot(src));
                 a.mov_imm(0, NanBox::handle(0).to_bits());
@@ -1157,6 +1345,18 @@ pub(crate) fn compile(
                 a.b_cond(Cond::Eq, miss);
                 a.str_idx(8, 13, 11);
                 a.b(done);
+                a.bind(not_arr);
+                if l.typed.is_some() {
+                    // A typed-array view's element, from a Number (any other
+                    // value's `ToNumber` is the helper's).
+                    a.ldr(8, REGS, slot(src));
+                    a.and(2, 8, QNAN_R);
+                    a.cmp(2, QNAN_R);
+                    a.b_cond(Cond::Eq, miss);
+                    a.ldr(1, REGS, slot(key));
+                    a.bl(typed_set_sub);
+                    a.cbz(2, done);
+                }
                 a.bind(miss);
                 a.mov(0, CTX);
                 a.ldr(1, REGS, slot(obj));
@@ -1502,6 +1702,25 @@ pub(crate) fn compile(
         a.b(labels[0]);
         at
     });
+    if let Some(t) = &l.typed {
+        for (entry, write) in [(typed_get_sub, false), (typed_set_sub, true)] {
+            let miss = a.new_label();
+            let ok = a.new_label();
+            a.bind(entry);
+            typed_elem(&mut a, t, miss);
+            if write {
+                typed_set(&mut a, ok, miss);
+            } else {
+                typed_get(&mut a, ok, miss);
+            }
+            a.bind(ok);
+            a.mov_imm(2, 0);
+            a.ret();
+            a.bind(miss);
+            a.mov_imm(2, 1);
+            a.ret();
+        }
+    }
     Some((a.finish()?, native_at))
 }
 
@@ -1981,6 +2200,7 @@ impl super::JitProto {
             off_vmfn_caps_inline: jl.props.off_vmfn_caps_inline,
             off_vmfn_caps_ptr: jl.props.off_vmfn_caps_ptr,
             off_vmfn_caps_len: jl.props.off_vmfn_caps_len,
+            typed: Some(*super::typed::typed_layout()),
         };
         let sites = alloc::boxed::Box::new(Sites::for_ops(&bytecode));
         let native = native_shape(proto);
@@ -2107,6 +2327,7 @@ mod tests {
         off_vmfn_caps_inline: 16,
         off_vmfn_caps_ptr: 40,
         off_vmfn_caps_len: 48,
+        typed: None,
     };
 
     #[test]
@@ -2136,6 +2357,44 @@ mod tests {
             }
         }
         assert!(compiled >= 4, "most bodies are eligible ({compiled})");
+    }
+
+    /// Element reads and writes encode with their inline typed-array paths
+    /// (owned and shared stores).
+    #[test]
+    fn typed_element_sites_encode() {
+        let funcs = protos(
+            "function f(a, b) { for (let i = 0; i < a.length; i++) b[i] = a[i] * 2; return b; }
+             f([1], [2]);",
+        );
+        let l = Layout {
+            typed: Some(*crate::jit::typed::typed_layout()),
+            ..L
+        };
+        let p = funcs.iter().find(|p| p.name == "f").expect("f");
+        assert!(eligible(&p.ops, false, false));
+        let sites = Sites::for_ops(&p.ops);
+        let with = compile(
+            &p.ops,
+            p.n_regs,
+            (false, false),
+            &osr_entries(&p.ops),
+            (&H, &l, &sites),
+            None,
+        );
+        let without = compile(
+            &p.ops,
+            p.n_regs,
+            (false, false),
+            &osr_entries(&p.ops),
+            (&H, &L, &sites),
+            None,
+        );
+        let (with, without) = (with.expect("encodes").0, without.expect("encodes").0);
+        assert!(
+            with.len() > without.len() + 4 * 100,
+            "the typed paths are inline"
+        );
     }
 
     #[test]
