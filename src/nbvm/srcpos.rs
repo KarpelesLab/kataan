@@ -4,8 +4,8 @@
 //! of ops came from: a list of `(pc, byte offset)` marks, pc ascending, where a
 //! mark covers every op from its pc up to the next mark's. Once the whole
 //! program is compiled, `resolve` turns the offsets of all its functions
-//! into 1-based `(line, column)` pairs in one sweep over the source text
-//! (columns count UTF-16 code units, as V8's do) and encodes each function's
+//! into 1-based `(line, column)` pairs through an index of the source's lines
+//! built in one pass (columns count UTF-16 code units, as V8's do) and encodes each function's
 //! marks compactly ([`Positions::Table`]: per mark, the pc delta, the line
 //! delta and the column as LEB128 varints, about three bytes a mark).
 //!
@@ -318,24 +318,6 @@ fn decode_bytes(bytes: &[u8]) -> Option<Vec<(u32, u32, u32)>> {
     Some(out)
 }
 
-/// A position in a sweep over source text: the byte offset reached and the
-/// 1-based line and 0-based UTF-16 column there.
-struct Cursor {
-    at: usize,
-    line: u32,
-    col: u32,
-}
-
-impl Default for Cursor {
-    fn default() -> Self {
-        Self {
-            at: 0,
-            line: 1,
-            col: 0,
-        }
-    }
-}
-
 /// The high bit of each byte of `w` (all of whose bytes are below 0x80)
 /// that equals `b`, and no other bit.
 const fn bytes_equal(w: u64, b: u8) -> u64 {
@@ -346,125 +328,157 @@ const fn bytes_equal(w: u64, b: u8) -> u64 {
     !((x + LOW7) | x) & 0x8080_8080_8080_8080
 }
 
-impl Cursor {
-    /// Moves to byte offset `to` (at most `bytes.len()`, not before the
-    /// current offset) of the UTF-8 text `bytes`. Lines split at every
-    /// ECMAScript line terminator (`\r\n` counting once); a column counts
-    /// UTF-16 code units. An offset inside a character lands past it.
-    fn advance(&mut self, bytes: &[u8], to: usize) {
-        let (mut i, mut line, mut col) = (self.at, self.line, self.col);
-        while i < to {
-            // Eight ASCII characters at a time, `\n`s included (a `\r` is
-            // left to the byte path, which looks past the word for its `\n`).
-            if let Some(chunk) = bytes.get(i..i + 8)
-                && i + 8 <= to
-            {
+/// One line of a [`LineIndex`].
+#[derive(Clone, Copy, Debug)]
+struct Line {
+    /// The byte offset of its first character.
+    start: u32,
+    /// The byte offset of its terminator (the text's length for the last).
+    end: u32,
+    /// Whether it is all ASCII (a column is then a byte count).
+    ascii: bool,
+}
+
+/// The lines of a source text, split at every ECMAScript line terminator
+/// (`\r\n` counting once): built in one pass, eight ASCII bytes a step.
+struct LineIndex<'a> {
+    bytes: &'a [u8],
+    lines: Vec<Line>,
+}
+
+impl<'a> LineIndex<'a> {
+    fn new(source: &'a str) -> Self {
+        let bytes = source.as_bytes();
+        let n = bytes.len();
+        let mut lines = Vec::with_capacity(n / 32 + 1);
+        let mut cur = Line {
+            start: 0,
+            end: 0,
+            ascii: true,
+        };
+        // Ends the current line at `end`; the next starts at `next`.
+        let mut split = |cur: &mut Line, end: usize, next: usize| {
+            cur.end = end as u32;
+            lines.push(*cur);
+            *cur = Line {
+                start: next as u32,
+                end: 0,
+                ascii: true,
+            };
+        };
+        let mut i = 0;
+        while i < n {
+            // Eight ASCII bytes at a time, `\n`s included (a `\r` is left to
+            // the byte path, which looks past the word for its `\n`).
+            if let Some(chunk) = bytes.get(i..i + 8) {
                 let mut word = [0u8; 8];
                 word.copy_from_slice(chunk);
                 let w = u64::from_le_bytes(word);
                 if w & 0x8080_8080_8080_8080 == 0 && bytes_equal(w, b'\r') == 0 {
-                    let lf = bytes_equal(w, b'\n');
-                    if lf == 0 {
-                        col += 8;
-                    } else {
-                        // The last `\n` is byte `k` (little-endian): the
-                        // column restarts after it.
-                        line += lf.count_ones();
-                        let k = (63 - lf.leading_zeros()) / 8;
-                        col = 7 - k;
+                    let mut lf = bytes_equal(w, b'\n');
+                    while lf != 0 {
+                        let at = i + (lf.trailing_zeros() / 8) as usize;
+                        split(&mut cur, at, at + 1);
+                        lf &= lf - 1;
                     }
                     i += 8;
                     continue;
                 }
             }
             match bytes[i] {
-                b'\n' => {
-                    line += 1;
-                    col = 0;
+                b'\n' => split(&mut cur, i, i + 1),
+                b'\r' if bytes.get(i + 1) == Some(&b'\n') => {
+                    split(&mut cur, i, i + 2);
+                    i += 2;
+                    continue;
                 }
-                // `\r\n` is one terminator, counted at its `\n`.
-                b'\r' => {
-                    if bytes.get(i + 1) != Some(&b'\n') {
-                        line += 1;
-                        col = 0;
-                    }
-                }
+                b'\r' => split(&mut cur, i, i + 1),
                 // U+2028, U+2029 (E2 80 A8 / A9).
                 0xe2 if bytes.get(i + 1) == Some(&0x80)
                     && matches!(bytes.get(i + 2), Some(0xa8 | 0xa9)) =>
                 {
-                    line += 1;
-                    col = 0;
+                    split(&mut cur, i, i + 3);
                     i += 3;
                     continue;
                 }
-                // A continuation byte: its character was counted at its lead.
-                0x80..=0xbf => {}
-                // A four-byte character: a surrogate pair.
-                0xf0..=0xff => col += 2,
-                _ => col += 1,
+                b if b >= 0x80 => cur.ascii = false,
+                _ => {}
             }
             i += 1;
         }
-        *self = Self { at: i, line, col };
+        cur.end = n as u32;
+        lines.push(cur);
+        Self { bytes, lines }
+    }
+
+    /// The 1-based line and 0-based UTF-16 column of byte offset `off` (an
+    /// offset inside a character lands past it; one past the text, at its
+    /// end). `hint` is the index of the line found last, which the next
+    /// offset is usually on or near.
+    fn locate(&self, off: u32, hint: &mut usize) -> (u32, u32) {
+        let lines = &self.lines;
+        let on = |k: usize| lines[k].start <= off && lines.get(k + 1).is_none_or(|l| l.start > off);
+        let k = if on(*hint) {
+            *hint
+        } else if *hint + 1 < lines.len() && on(*hint + 1) {
+            *hint + 1
+        } else {
+            lines.partition_point(|l| l.start <= off).max(1) - 1
+        };
+        *hint = k;
+        let l = lines[k];
+        let line = k as u32 + 1;
+        // Inside a three-byte terminator (U+2028, U+2029): past it.
+        if off > l.end && lines.get(k + 1).is_some_and(|nx| nx.start - l.end == 3) {
+            return (line + 1, 0);
+        }
+        let to = off.min(l.end);
+        if l.ascii {
+            return (line, to - l.start);
+        }
+        let col = self.bytes[l.start as usize..to as usize]
+            .iter()
+            .map(|&b| match b {
+                // A continuation byte: its character was counted at its lead.
+                0x80..=0xbf => 0,
+                // A four-byte character: a surrogate pair.
+                0xf0..=0xff => 2,
+                _ => 1,
+            })
+            .sum();
+        (line, col)
     }
 }
 
 /// Resolves the byte-offset marks of `protos` (one program's functions,
-/// compiled from `source`) into encoded `(line, column)` tables, in one
-/// sweep over the source: lines are 1-based and split at every ECMAScript
-/// line terminator (`\r\n` counting once), columns are 1-based UTF-16 code
-/// unit counts.
+/// compiled from `source`) into encoded `(line, column)` tables: lines are
+/// 1-based and split at every ECMAScript line terminator (`\r\n` counting
+/// once), columns are 1-based UTF-16 code unit counts.
 pub(crate) fn resolve(protos: &mut [super::FnProto], source: &str) {
-    for p in protos.iter_mut() {
-        if let Positions::Offsets(marks) = &mut p.positions {
-            for m in marks.iter_mut() {
-                if m.1 & SEEK_PAREN != 0 {
-                    m.1 = seek_paren(source.as_bytes(), m.1);
-                } else if m.1 & SEEK_OP != 0 {
-                    m.1 = seek_op(source.as_bytes(), m.1);
-                }
-            }
-        }
-    }
-    let mut offsets: Vec<u32> = protos
-        .iter()
-        .filter_map(|p| match &p.positions {
-            Positions::Offsets(m) => Some(m.iter().map(|&(_, o)| o)),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    if offsets.is_empty() {
-        for p in protos.iter_mut() {
-            if matches!(p.positions, Positions::Offsets(_)) {
-                p.positions = Positions::None;
-            }
-        }
-        return;
-    }
-    offsets.sort_unstable();
-    offsets.dedup();
-    // The (line, column) of each distinct offset, in `offsets` order.
-    let mut at: Vec<(u32, u32)> = Vec::with_capacity(offsets.len());
-    let mut cur = Cursor::default();
-    let bytes = source.as_bytes();
-    for &off in &offsets {
-        cur.advance(bytes, (off as usize).min(bytes.len()));
-        at.push((cur.line, cur.col + 1));
-    }
+    let mut index: Option<LineIndex<'_>> = None;
+    let mut hint = 0;
+    let mut resolved: Vec<(u32, u32, u32)> = Vec::new();
     for p in protos.iter_mut() {
         let Positions::Offsets(marks) = &p.positions else {
             continue;
         };
-        let resolved: Vec<(u32, u32, u32)> = marks
-            .iter()
-            .filter_map(|&(pc, off)| {
-                let i = offsets.binary_search(&off).ok()?;
-                let (l, c) = at[i];
-                Some((pc, l, c))
-            })
-            .collect();
+        if marks.is_empty() {
+            p.positions = Positions::None;
+            continue;
+        }
+        let index = index.get_or_insert_with(|| LineIndex::new(source));
+        resolved.clear();
+        for &(pc, off) in marks {
+            let off = if off & SEEK_PAREN != 0 {
+                seek_paren(source.as_bytes(), off)
+            } else if off & SEEK_OP != 0 {
+                seek_op(source.as_bytes(), off)
+            } else {
+                off
+            };
+            let (line, col) = index.locate(off, &mut hint);
+            resolved.push((pc, line, col + 1));
+        }
         p.positions = Positions::encode(&resolved);
     }
 }
@@ -503,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_matches_char_walk() {
+    fn line_index_matches_char_walk() {
         // The reference: walk characters one at a time.
         fn walk(src: &str, off: usize) -> (u32, u32) {
             let (mut line, mut col) = (1u32, 0u32);
@@ -533,17 +547,49 @@ mod tests {
             .map(|(i, _)| i)
             .chain([src.len()])
             .collect();
-        // Every n-th character boundary, from each of the first few (long
-        // strides take the eight-byte path).
+        // Every n-th character boundary, from each of the first few, in
+        // order and backwards (the hint helps, or is wrong).
+        let index = LineIndex::new(src);
         for stride in 1..=20 {
             for first in 0..stride {
-                let mut cur = Cursor::default();
+                let mut hint = 0;
                 for &b in boundaries.iter().skip(first).step_by(stride) {
-                    cur.advance(src.as_bytes(), b);
-                    assert_eq!((cur.line, cur.col), walk(src, b), "offset {b}");
+                    let at = index.locate(b as u32, &mut hint);
+                    assert_eq!(at, walk(src, b), "offset {b}");
+                }
+                for &b in boundaries.iter().skip(first).step_by(stride).rev() {
+                    let at = index.locate(b as u32, &mut hint);
+                    assert_eq!(at, walk(src, b), "offset {b}");
                 }
             }
         }
+        // Inside a character: past it.
+        let mut hint = 0;
+        for b in 0..=src.len() + 2 {
+            let next = boundaries
+                .iter()
+                .copied()
+                .find(|&x| x >= b)
+                .unwrap_or(src.len());
+            assert_eq!(
+                index.locate(b as u32, &mut hint),
+                walk(src, next),
+                "offset {b}"
+            );
+        }
+        // Eight-byte steps over short lines, and a text without terminators.
+        let lines = "a\nbb\nc\n\n\n12345678\nxyz";
+        let index = LineIndex::new(lines);
+        let mut hint = 0;
+        for b in 0..=lines.len() {
+            assert_eq!(
+                index.locate(b as u32, &mut hint),
+                walk(lines, b),
+                "offset {b}"
+            );
+        }
+        assert_eq!(LineIndex::new("").locate(0, &mut 0), (1, 0));
+        assert_eq!(LineIndex::new("abc").locate(9, &mut 0), (1, 3));
     }
 
     #[test]
