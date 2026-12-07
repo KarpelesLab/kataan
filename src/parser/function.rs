@@ -79,7 +79,7 @@ impl<'src> Parser<'src> {
         // `function*(yield){}` / `function* g(x = yield){}` are Syntax Errors).
         let params = self.in_function_context(is_generator, is_async, Self::parse_params)?;
         self.expect(TokenKind::RParen)?;
-        let body = self.in_function_context(is_generator, is_async, Self::parse_block_body)?;
+        let body = self.in_function_context(is_generator, is_async, Self::parse_function_body)?;
         Ok(Function {
             id,
             params,
@@ -266,7 +266,7 @@ impl<'src> Parser<'src> {
         let body_async = is_async;
         let body = self.in_function_context(false, body_async, |p| {
             if p.at(TokenKind::LBrace) {
-                Ok(ArrowBody::Block(p.parse_block_body()?))
+                Ok(ArrowBody::Block(p.parse_function_body()?))
             } else {
                 Ok(ArrowBody::concise(p.parse_assignment()?))
             }

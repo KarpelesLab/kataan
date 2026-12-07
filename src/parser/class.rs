@@ -69,6 +69,24 @@ impl<'src> Parser<'src> {
         };
 
         self.expect(TokenKind::LBrace)?;
+        // (A class body is strict code.)
+        let strict = core::mem::replace(&mut self.strict_hint, true);
+        let body = self.parse_class_members();
+        self.strict_hint = strict;
+        let body = body?;
+        let end = self.expect(TokenKind::RBrace)?.span;
+
+        Ok(Class {
+            id,
+            super_class,
+            body,
+            decorators: Vec::new(),
+            span: start.to(end),
+        })
+    }
+
+    /// A class body's members, up to its `}`.
+    fn parse_class_members(&mut self) -> Result<Vec<ClassMember>> {
         let mut body = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
             if self.eat(TokenKind::Semicolon) {
@@ -79,15 +97,7 @@ impl<'src> Parser<'src> {
             // getter/setter pair.
             body.extend(self.parse_class_member()?);
         }
-        let end = self.expect(TokenKind::RBrace)?.span;
-
-        Ok(Class {
-            id,
-            super_class,
-            body,
-            decorators: Vec::new(),
-            span: start.to(end),
-        })
+        Ok(body)
     }
 
     fn parse_class_member(&mut self) -> Result<Vec<ClassMember>> {
@@ -113,7 +123,7 @@ impl<'src> Parser<'src> {
                         return Err(self.err("a static block may not be decorated"));
                     }
                     self.bump(); // `static`
-                    let body = self.in_function_context(false, true, Self::parse_block_body)?;
+                    let body = self.in_function_context(false, true, Self::parse_function_body)?;
                     return Ok(alloc::vec![ClassMember::StaticBlock {
                         body,
                         span: start.to(self.prev_span()),
@@ -433,7 +443,7 @@ impl<'src> Parser<'src> {
         // `await`).
         let params = self.in_function_context(is_generator, is_async, Self::parse_params)?;
         self.expect(TokenKind::RParen)?;
-        let body = self.in_function_context(is_generator, is_async, Self::parse_block_body)?;
+        let body = self.in_function_context(is_generator, is_async, Self::parse_function_body)?;
         Ok(Function {
             id: None,
             params,

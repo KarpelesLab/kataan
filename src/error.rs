@@ -1112,6 +1112,8 @@ fn unexpected(tok: &str) -> String {
         Some('`') => String::from("Unexpected template string"),
         // (No token of the language: decorators are not V8's.)
         Some('@') => String::from("Invalid or unexpected token"),
+        // (V8's `await` is always a token of its own.)
+        Some(_) if tok == "await" => String::from("Unexpected reserved word"),
         Some(c) if (c.is_alphabetic() || c == '_' || c == '$') && !KEYWORDS.contains(&tok) => {
             alloc::format!("Unexpected identifier '{tok}'")
         }

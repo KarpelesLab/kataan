@@ -391,3 +391,42 @@ var a = 1 €
 1n in x
 0x1n2
 0b1n1
+function g(){ a await }
+a await
+a await;
+var x = a await
+function* g(){ a yield }
+a yield
+class A { static static static(){} }
+"use strict"; a static
+"use strict"; a let
+"use strict"; a yield
+"use strict"; a implements
+a static
+async function f(){ async await => 1 }
+async function f(){ a await }
+class A { foo bar }
+class A { static a b }
+class A { x = 1 static }
+class A { m(){ a static } }
+function f(){"use strict"; a public}
+"use strict"; function f(){ a static }
+function f(){ "use strict"; a static }
+function f(){ "use strict"; } a static
+{ "use strict"; a static }
+"use\x20strict"; a static
+"a"; "use strict"; a let
+"use strict" + 1; a static
+class A { m(){} } a static
+() => { "use strict"; a static }
+async () => { a await }
+async function f(){ function g(){ a await } }
+"\u{110000}"
+"\x"
+"\u12"
+"use strict"; "\010"
+`\u{}`
+"use strict"; "\08"
+"use strict"; "\8"
+`\08`
+"\u{FFFFFFF}"

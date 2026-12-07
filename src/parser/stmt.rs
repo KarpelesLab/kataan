@@ -175,12 +175,28 @@ impl<'src> Parser<'src> {
         if terminator == TokenKind::RBrace {
             self.module_top_level = false;
         }
+        if terminator == TokenKind::Eof && self.prologue_is_strict(self.pos) {
+            self.strict_hint = true;
+        }
         let mut body = Vec::new();
         while !self.at(terminator) && !self.at(TokenKind::Eof) {
             body.push(self.parse_statement_item()?);
         }
         self.module_top_level = saved;
         Ok(body)
+    }
+
+    /// A function's body (see [`Self::parse_block_body`]), noting a
+    /// `"use strict"` directive for error messages
+    /// ([`Parser::strict_hint`]).
+    pub(super) fn parse_function_body(&mut self) -> Result<Vec<Stmt>> {
+        let saved = self.strict_hint;
+        if self.at(TokenKind::LBrace) {
+            self.strict_hint |= self.prologue_is_strict(self.pos + 1);
+        }
+        let body = self.parse_block_body();
+        self.strict_hint = saved;
+        body
     }
 
     /// Parses a `StatementListItem` — a statement *or* a declaration. Used at

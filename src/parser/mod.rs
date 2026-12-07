@@ -179,6 +179,11 @@ pub struct Parser<'src> {
     /// reserved — it may never be an IdentifierReference or binding name, even
     /// in a `[~Await]` sub-context such as a class field Initializer.
     module_goal: bool,
+    /// Whether the cursor is in code known to be strict: a class body, or a
+    /// function body or script whose directive prologue says `"use strict"`
+    /// (nested functions inherit it; module code is strict too). Only
+    /// error messages read it — strictness itself is the validator's.
+    strict_hint: bool,
 }
 
 /// RAII guard that decrements [`Parser::depth`] when dropped, keeping the count
@@ -239,6 +244,7 @@ impl<'src> Parser<'src> {
             stack_low: usize::MAX,
             module_top_level: false,
             module_goal: module,
+            strict_hint: false,
         })
     }
 
@@ -334,7 +340,66 @@ impl<'src> Parser<'src> {
     }
 
     fn err(&self, message: impl Into<alloc::string::String>) -> Error {
-        Error::syntax(message, self.cur_span())
+        Error::syntax(self.reserved_word_reason(message.into()), self.cur_span())
+    }
+
+    /// The reason for an unexpected current token (`message`, "…, found …")
+    /// that is a reserved word only in strict code, there. Else `message`.
+    /// (Not where a binding name or an arrow was expected: those reasons are
+    /// read as they are.)
+    fn reserved_word_reason(&self, message: alloc::string::String) -> alloc::string::String {
+        if !message.contains(", found ")
+            || message.starts_with("expected a binding name")
+            || message.starts_with("expected Arrow")
+        {
+            return message;
+        }
+        let tok = self.peek_tok();
+        if tok.had_escape {
+            return message;
+        }
+        match tok.text(self.source) {
+            b"implements" | b"interface" | b"let" | b"package" | b"private" | b"protected"
+            | b"public" | b"static" | b"yield"
+                if self.strict_hint || self.module_goal =>
+            {
+                "a strict-mode reserved word may not be used as an identifier".into()
+            }
+            _ => message,
+        }
+    }
+
+    /// Whether the directive prologue starting at token `i` holds a
+    /// `"use strict"` directive (unescaped: its raw text is exactly that).
+    fn prologue_is_strict(&self, mut i: usize) -> bool {
+        while let Some(tok) = self.tokens.get(i)
+            && tok.kind == TokenKind::String
+        {
+            // (A directive is a whole statement: what follows ends it.)
+            let next = self.tokens.get(i + 1).copied();
+            let ends = next.is_none_or(|n| {
+                n.newline_before
+                    || matches!(
+                        n.kind,
+                        TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Eof
+                    )
+            });
+            if !ends {
+                return false;
+            }
+            if matches!(tok.text(self.source), b"\"use strict\"" | b"'use strict'") {
+                return true;
+            }
+            i += 1;
+            if self
+                .tokens
+                .get(i)
+                .is_some_and(|t| t.kind == TokenKind::Semicolon)
+            {
+                i += 1;
+            }
+        }
+        false
     }
 
     /// The cooked name of an identifier (or private-name) token: its raw source

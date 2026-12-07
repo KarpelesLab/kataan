@@ -391,3 +391,42 @@ var a = 1 €	Invalid or unexpected token	f:1:-1+0
 1n in x	(ok)
 0x1n2	Invalid or unexpected token	f:1:0+4
 0b1n1	Invalid or unexpected token	f:1:0+4
+function g(){ a await }	Unexpected reserved word	f:1:16+5
+a await	Unexpected reserved word	f:1:2+5
+a await;	Unexpected reserved word	f:1:2+5
+var x = a await	Unexpected reserved word	f:1:10+5
+function* g(){ a yield }	Unexpected identifier 'yield'	f:1:17+5
+a yield	Unexpected identifier 'yield'	f:1:2+5
+class A { static static static(){} }	Unexpected strict mode reserved word	f:1:24+6
+"use strict"; a static	Unexpected strict mode reserved word	f:1:16+6
+"use strict"; a let	Unexpected strict mode reserved word	f:1:16+3
+"use strict"; a yield	Unexpected strict mode reserved word	f:1:16+5
+"use strict"; a implements	Unexpected strict mode reserved word	f:1:16+10
+a static	Unexpected identifier 'static'	f:1:2+6
+async function f(){ async await => 1 }	Unexpected reserved word	f:1:26+5
+async function f(){ a await }	Unexpected reserved word	f:1:22+5
+class A { foo bar }	Unexpected identifier 'bar'	f:1:14+3
+class A { static a b }	Unexpected identifier 'b'	f:1:19+1
+class A { x = 1 static }	Unexpected strict mode reserved word	f:1:16+6
+class A { m(){ a static } }	Unexpected strict mode reserved word	f:1:17+6
+function f(){"use strict"; a public}	Unexpected strict mode reserved word	f:1:29+6
+"use strict"; function f(){ a static }	Unexpected strict mode reserved word	f:1:30+6
+function f(){ "use strict"; a static }	Unexpected strict mode reserved word	f:1:30+6
+function f(){ "use strict"; } a static	Unexpected identifier 'static'	f:1:32+6
+{ "use strict"; a static }	Unexpected identifier 'static'	f:1:18+6
+"use\x20strict"; a static	Unexpected identifier 'static'	f:1:19+6
+"a"; "use strict"; a let	Unexpected strict mode reserved word	f:1:21+3
+"use strict" + 1; a static	Unexpected identifier 'static'	f:1:20+6
+class A { m(){} } a static	Unexpected identifier 'static'	f:1:20+6
+() => { "use strict"; a static }	Unexpected strict mode reserved word	f:1:24+6
+async () => { a await }	Unexpected reserved word	f:1:16+5
+async function f(){ function g(){ a await } }	Unexpected reserved word	f:1:36+5
+"\u{110000}"	Undefined Unicode code-point	f:1:1+9
+"\x"	Invalid hexadecimal escape sequence	f:1:-1+0
+"\u12"	Invalid Unicode escape sequence	f:1:-1+0
+"use strict"; "\010"	Octal escape sequences are not allowed in strict mode.	f:1:16+2
+`\u{}`	Invalid Unicode escape sequence	f:1:4+1
+"use strict"; "\08"	Octal escape sequences are not allowed in strict mode.	f:1:-1+0
+"use strict"; "\8"	\8 and \9 are not allowed in strict mode.	f:1:15+1
+`\08`	Octal escape sequences are not allowed in template strings.	f:1:-1+0
+"\u{FFFFFFF}"	Undefined Unicode code-point	f:1:1+9
