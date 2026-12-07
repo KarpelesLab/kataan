@@ -1280,7 +1280,7 @@ moving GC. "Complete" means *any* live heap snapshots, reloads zero-copy, and
   relocations 52,279 → 50,785, `.data.rel.ro` 805 → 786 KB. Now:
   `--version` 427 / 1.14M / 1.35 ms; `run empty.js` 765 / 4.92M / 2.56 ms
   (−4% faults, −8% instructions, −8% wall); the hello worlds 3,900 /
-  154M (their cost is the `node:` preludes' compile, untouched). Left: the
+  154M (their cost was the `node:` preludes' compile: see below). Left: the
   dependency crates' pointer tables (or a non-PIE CLI), the boot's
   per-property shape node + key string allocations, and lazily installed
   builtins (`tests/global_graph.rs` pins the graph a lazy install must
@@ -1292,6 +1292,39 @@ moving GC. "Complete" means *any* live heap snapshots, reloads zero-copy, and
   field must extend). The host's own startup — the part that is large — is
   covered differently: with a code cache the `node:` preludes load as cached
   bytecode (an empty `.cjs` / `.mjs` entry 149M → 30M, above).
+  **Hello world — the `node:` preludes on use (2026-12-08).** A CommonJS or
+  ES-module entry compiled ten bundled `node:` modules (188 KB of JS) before
+  its first line: `nodelib::install` was 138M of a hello world's 154M
+  instructions. Only `events` and `process` (what makes `process` an
+  EventEmitter) run at install now; `fs`, `assert`, `child_process`, `test`,
+  `worker_threads`, `wasi`, `stream` and `string_decoder` (and their
+  subpaths) are registry getters like the networking modules, with static
+  export lists checked against the modules (`tests/host_net.rs`). Two run
+  at install when their load has an effect the process needs:
+  `worker_threads` on a worker's thread (`parentPort`, the worker's
+  `process.exit` / `env`) and `child_process` in a child with an IPC channel
+  (`process.send`). `util.isDeepStrictEqual` (which `node:assert` used to
+  define at its load) is a forwarder that loads it; `process.stdout` /
+  `stdin` read `lib.stream` when first made. Measured (release, x86-64,
+  callgrind; wall and CPU medians of 50 interleaved runs on a loaded
+  machine): `kataan run hello.cjs` 154.3M → 35.1M instructions, 23.1 →
+  9.3 ms, 3,910 → 1,548 minor faults; `hello.mjs` 153.8M → 34.6M, 22.8 →
+  8.8 ms; node 22 on the same files 14.1 / 16.5 ms; `run empty.js`
+  unchanged (4.92M). What a hello world spends now: `events` + `process`
+  ~20M, the CommonJS loader prelude ~9M, `Interp::new` 2.9M. Their compile
+  is the engine's own (`nbvm`): `srcpos::resolve` walks each source by
+  `char_indices` (2.0M, an ASCII fast path would halve it), the
+  `refs_*_w` capture analysis inserts into a `BTreeMap` per reference
+  (1.8M + 0.7M dropping them), and regex literals compile at load (0.5M).
+  Not taken: shipping prelude bytecode precompiled into the binary — the
+  code cache keys entries by engine build because bytecode meaning can
+  change without a format bump, so an embedded image could not be checked
+  for staleness short of a build-time compile, which `build.rs` cannot run
+  (the compiler is this crate). The realm boot (`Interp::new` 2.9M, ~8% of
+  a hello world now): its per-property shape node + key string is ~0.8M
+  (`Realm::set_property` → `Object::add_new` → `Shape::add`); a bulk-built
+  layout would save a part of that, inside `object.rs` / `shape.rs` — left
+  for when the rest is smaller.
 
 Exit: an arbitrary initialized heap snapshots, reloads zero-copy (or via one-time
 conversion) and executes; the code-cache passes the load → run → evict → reload +
@@ -3362,7 +3395,10 @@ As of 72c34b40 (2026-12-06, best of 3 on a loaded machine) fib is 0.6x (10 vs 17
 
 Startup is 3–6 ms against node's ~14 ms. (2026-12-07: `kataan run empty.js`
 5.71M → 5.07M instructions, `Interp::new` 3.56M → 2.94M — the global object
-built as the dictionary it becomes; see §2.3, realm boot.)
+built as the dictionary it becomes; see §2.3, realm boot.) (2026-12-08: a
+CommonJS / ES-module hello world 154M → 35M instructions, ~23 → ~9 ms
+against node's 14–16 ms — only `events` and `process` of the `node:`
+modules run at startup; see §2.3.)
 
 
 - **Top-level loops compiled (2026-12-08).** A hot loop at the top level
