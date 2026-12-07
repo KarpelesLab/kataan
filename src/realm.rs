@@ -125,6 +125,13 @@ type TypedLengthStamp = (u64, u64, u32, u32, u32);
 /// subclasses').
 const TYPED_LEN_PROTOS_MAX: usize = 16;
 
+/// How many objects (the receiver included) a property site's prototype-chain
+/// cache records at most ([`Realm::chain_cache_fill`]). Node's stream classes
+/// alone are seven levels deep (`Hash` → `LazyTransform` → `Transform` →
+/// `Duplex` → `Readable` → `Stream` → `EventEmitter`), so a property added to
+/// such an instance needs a chain of nine.
+const CHAIN_FILL_DEPTH: usize = 16;
+
 /// The longest array whose `shift()` scans its elements for a hole to skip
 /// the prototype-chain proof (`Realm::array_shift_fast`).
 const SHIFT_SCAN_MAX: usize = 16;
@@ -8471,9 +8478,10 @@ impl Realm {
 
     /// Arms the site's prototype-chain cache for `key` from the object at
     /// `handle`: walks the chain while every object is an ordinary shaped,
-    /// non-host-exotic object (at most eight deep) and records the shapes up to
-    /// the first one that has `key` as an accessor or a data property. Leaves
-    /// the cache unarmed when the walk meets anything else or finds nothing.
+    /// non-host-exotic object (at most [`CHAIN_FILL_DEPTH`] deep) and records
+    /// the shapes up to the first one that has `key` as an accessor or a data
+    /// property. Leaves the cache unarmed when the walk meets anything else or
+    /// finds nothing.
     pub fn chain_cache_fill(
         &self,
         handle: Handle,
@@ -8488,7 +8496,7 @@ impl Realm {
         let old = cache.chain.take();
         let mut shapes = Vec::new();
         let mut cur = handle;
-        for _ in 0..8 {
+        for _ in 0..CHAIN_FILL_DEPTH {
             let Some(Cell::Object(o)) = self.heap.get(cur) else {
                 return;
             };
