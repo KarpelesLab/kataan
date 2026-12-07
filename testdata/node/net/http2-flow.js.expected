@@ -1,0 +1,17 @@
+--- upload to a stream nobody reads
+client: sent before the stream window closed 65535
+client: stream window updates while unread none
+server: buffered 65535 localWindowSize 0
+server: upload complete 300000
+client: response on the upload, everything sent true connection window given back true
+--- download nobody reads
+client: response 200
+client: buffered 65535 localWindowSize 0
+server: sent before the stream window closed 65535
+server: stream window updates while unread none
+client: got 300000
+server: sent in all 300000
+--- paused download between http2 endpoints
+while paused: server finished false stream closed false client has it all false
+after resume: got 1048576
+done

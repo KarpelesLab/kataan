@@ -1,0 +1,25 @@
+--- received header lists
+791:ok 792:ERR_HTTP2_STREAM_ERROR(11) 500:ok
+350:ok 360:ERR_HTTP2_STREAM_ERROR(11)
+10:ok 11:ERR_HTTP2_STREAM_ERROR(11)
+4:ok 5:ERR_HTTP2_STREAM_ERROR(11)
+128:ok 129:ERR_HTTP2_STREAM_ERROR(11)
+3:ok
+--- sent header blocks
+58:ok 59:frameError(1,6,3) ERR_HTTP2_STREAM_ERROR(7) after:ok
+50:ok 150:
+server frameError 1 6 3
+--- maxSessionMemory
+accepted some true but not all true first refused is the first not accepted true
+refused: ERR_HTTP2_STREAM_ERROR Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM true
+--- peerMaxConcurrentStreams
+before connect undefined
+after the server's SETTINGS 2
+a server without the setting 4294967295
+--- paddingStrategy
+strategy 0: HEADERS flags 4 padded false aligned false; DATA padded false length 5 pad -1 body hello
+strategy 1: HEADERS flags 12 padded true aligned true; DATA padded true length 7 pad 1 body hello
+strategy 2: HEADERS flags 12 padded true aligned false pad 255; DATA padded true length 261 pad 255 body hello
+ERR_OUT_OF_RANGE: The value of "unknownProtocolTimeout" is out of range. It must be >= 0 && <= 4294967295. Received -1
+ERR_INVALID_ARG_TYPE: The "unknownProtocolTimeout" argument must be of type number. Received type string ('x')
+done

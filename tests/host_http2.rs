@@ -2,7 +2,9 @@
 //! `testdata/node/net/http2*.js` fixtures: h2c with prior knowledge and h2
 //! over TLS (ALPN), the core stream API both ways, flow control, trailers,
 //! resets, PING / SETTINGS / GOAWAY, the compatibility API, `allowHTTP1`
-//! and `respondWithFile`. Every fixture serves itself on `127.0.0.1:0` and
+//! and `respondWithFile`, receive-side flow control, server push, ALTSVC /
+//! ORIGIN, the socket proxies, custom settings, the limits and shutdown
+//! ordering. Every fixture serves itself on `127.0.0.1:0` and
 //! prints only what does not depend on ports or timing; the `.expected`
 //! outputs were recorded from Node 22 (`node <fixture> > <fixture>.expected`).
 #![cfg(all(feature = "cli", feature = "net"))]
@@ -60,4 +62,40 @@ fn http2_cleartext() {
 #[test]
 fn http2_over_tls() {
     assert_eq!(run("http2-tls.js"), expected("http2-tls.js"));
+}
+
+/// Receive-side flow control: a stream nobody reads stalls its sender at
+/// the initial window (seen from a raw-socket peer, both directions), and a
+/// paused download between http2 endpoints resumes cleanly.
+#[test]
+fn http2_flow_control() {
+    assert_eq!(run("http2-flow.js"), expected("http2-flow.js"));
+}
+
+/// Server push: `pushStream`, `pushAllowed`, the client's `stream` / `push`
+/// events, nested pushes, `enablePush: false`, a reset pushed stream and
+/// `createPushResponse`.
+#[test]
+fn http2_push() {
+    assert_eq!(run("http2-push.js"), expected("http2-push.js"));
+}
+
+/// ALTSVC and ORIGIN frames, the guarding `session.socket` proxies, and
+/// custom SETTINGS parameters.
+#[test]
+fn http2_extensions() {
+    assert_eq!(run("http2-ext.js"), expected("http2-ext.js"));
+}
+
+/// Header list and header block limits, `maxSessionMemory`,
+/// `peerMaxConcurrentStreams`, `paddingStrategy`.
+#[test]
+fn http2_limits() {
+    assert_eq!(run("http2-limits.js"), expected("http2-limits.js"));
+}
+
+/// Both sides closing or destroying their sessions at once.
+#[test]
+fn http2_shutdown() {
+    assert_eq!(run("http2-shutdown.js"), expected("http2-shutdown.js"));
 }

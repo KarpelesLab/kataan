@@ -1,0 +1,19 @@
+client close, server close
+  client: goaway 0 1 | stream close 0 | close
+  server: goaway 0 0 | stream close 0 | close
+client destroy, server destroy
+  client: stream close 0 | close
+  server: stream close 0 | close
+client close, server destroy
+  client: goaway 0 1 | stream close 8 | close
+  server: stream close 0 | close
+client destroy, server close
+  client: stream close 0 | close
+  server: goaway 0 0 | stream close 8 | close
+client destroy(error), server destroy
+  client: stream error undefined | stream close 2 | error undefined | close
+  server: stream close 0 | close
+client destroy(code), server close
+  client: stream close 0 | close
+  server: goaway 0 0 | stream close 8 | close
+done

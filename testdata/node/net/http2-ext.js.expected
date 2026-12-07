@@ -1,0 +1,80 @@
+--- altsvc
+client has altsvc() undefined originSet undefined
+no error
+no error
+no error
+ERR_INVALID_URL: Invalid URL
+ERR_OUT_OF_RANGE: The value of "originOrStream" is out of range. It must be > 0 && < 4294967296. Received 0
+ERR_OUT_OF_RANGE: The value of "originOrStream" is out of range. It must be > 0 && < 4294967296. Received 1.5
+ERR_INVALID_ARG_TYPE: The "originOrStream" argument must be one of type string or number or an instance of URL or Object. Received an instance of Object
+ERR_HTTP2_ALTSVC_INVALID_ORIGIN: HTTP/2 ALTSVC frames require a valid origin
+ERR_INVALID_ARG_TYPE: The "alt" argument must be of type string. Received type number (1)
+ERR_INVALID_CHAR: Invalid character in alt
+ERR_HTTP2_ALTSVC_LENGTH: HTTP/2 ALTSVC frames are limited to 16382 bytes
+no error
+altsvc event h2=":8000" | https://example.org:8111 | 0
+altsvc event h2=":8000" | https://example.com | 0
+altsvc event h2=":8000" | https://x.org | 0
+altsvc event h2=":9000"; ma=60 |  | 1
+--- origin
+originSet while connecting undefined
+originSet on connect ["https://localhost:PORT"]
+no error
+ERR_INVALID_URL: Invalid URL
+ERR_INVALID_ARG_TYPE: The "origin" argument must be of type string. Received type number (1)
+no error
+ERR_HTTP2_ORIGIN_LENGTH: HTTP/2 ORIGIN frames are limited to 16382 bytes
+origin event ["https://a.example","https://b.example:8443"] -> ["https://localhost:PORT","https://a.example","https://b.example:PORT"]
+origin event ["https://c.example","https://d.example:444","https://e.example"] -> ["https://localhost:PORT","https://a.example","https://b.example:PORT","https://c.example","https://d.example:444","https://e.example"]
+originSet after close undefined
+--- session.socket
+while connecting true undefined true
+destroy ERR_HTTP2_NO_SOCKET_MANIPULATION: HTTP/2 sockets should not be directly manipulated (e.g. read and written)
+emit ERR_HTTP2_NO_SOCKET_MANIPULATION: HTTP/2 sockets should not be directly manipulated (e.g. read and written)
+end ERR_HTTP2_NO_SOCKET_MANIPULATION: HTTP/2 sockets should not be directly manipulated (e.g. read and written)
+pause ERR_HTTP2_NO_SOCKET_MANIPULATION: HTTP/2 sockets should not be directly manipulated (e.g. read and written)
+read ERR_HTTP2_NO_SOCKET_MANIPULATION: HTTP/2 sockets should not be directly manipulated (e.g. read and written)
+resume ERR_HTTP2_NO_SOCKET_MANIPULATION: HTTP/2 sockets should not be directly manipulated (e.g. read and written)
+write ERR_HTTP2_NO_SOCKET_MANIPULATION: HTTP/2 sockets should not be directly manipulated (e.g. read and written)
+setEncoding ERR_HTTP2_NO_SOCKET_MANIPULATION: HTTP/2 sockets should not be directly manipulated (e.g. read and written)
+setKeepAlive ERR_HTTP2_NO_SOCKET_MANIPULATION: HTTP/2 sockets should not be directly manipulated (e.g. read and written)
+setNoDelay ERR_HTTP2_NO_SOCKET_MANIPULATION: HTTP/2 sockets should not be directly manipulated (e.g. read and written)
+setTimeout no error
+ref no error
+unref no error
+on no error
+address no error
+set write ERR_HTTP2_NO_SOCKET_MANIPULATION: HTTP/2 sockets should not be directly manipulated (e.g. read and written)
+set foo no error 1
+setTimeout returns the session no error
+in false true
+after connect number 127.0.0.1 other
+server proxy true true number
+compat socket true false true true number true false
+ compat write ERR_HTTP2_NO_SOCKET_MANIPULATION: HTTP/2 sockets should not be directly manipulated (e.g. read and written)
+ compat read ERR_HTTP2_NO_SOCKET_MANIPULATION: HTTP/2 sockets should not be directly manipulated (e.g. read and written)
+ compat pause ERR_HTTP2_NO_SOCKET_MANIPULATION: HTTP/2 sockets should not be directly manipulated (e.g. read and written)
+ compat resume ERR_HTTP2_NO_SOCKET_MANIPULATION: HTTP/2 sockets should not be directly manipulated (e.g. read and written)
+ compat end no error
+ compat destroy no error
+ compat emit no error
+ compat on no error
+ compat once no error
+ compat setTimeout no error
+after close ERR_HTTP2_SOCKET_UNBOUND: The socket has been disconnected from the Http2Session undefined ERR_HTTP2_SOCKET_UNBOUND: The socket has been disconnected from the Http2Session
+--- custom settings
+006400000007
+00020000000003e80000000107d000000002
+{"customSettings":{"9":1,"100":7},"headerTableSize":255}
+ERR_INVALID_ARG_TYPE: The "customSettings" argument must be an instance of Number. Received type number (5)
+ERR_HTTP2_INVALID_SETTING_VALUE: Invalid value for setting "customSettings:id": 70000
+ERR_HTTP2_INVALID_SETTING_VALUE: Invalid value for setting "customSettings:value": -1
+ERR_HTTP2_TOO_MANY_CUSTOM_SETTINGS: Number of custom settings exceeds MAX_ADDITIONAL_SETTINGS
+ERR_INVALID_ARG_TYPE: The "options.remoteCustomSettings" property must be an instance of Array. Received type number (5)
+ERR_HTTP2_TOO_MANY_CUSTOM_SETTINGS: Number of custom settings exceeds MAX_ADDITIONAL_SETTINGS
+ERR_INVALID_ARG_TYPE: The "options.remoteCustomSettings" property must be an instance of Array. Received type string ('x')
+client sees {"100":7,"200":9}
+server sees {"300":5,"301":9}
+client local {"300":5,"301":9,"302":1}
+client local after settings() {"300":5,"301":9,"302":1,"1234":5}
+done

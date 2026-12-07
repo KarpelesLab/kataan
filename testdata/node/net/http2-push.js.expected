@@ -1,0 +1,25 @@
+--- push
+pushAllowed true
+ERR_INVALID_ARG_TYPE: The "callback" argument must be of type function. Received undefined
+ERR_INVALID_ARG_TYPE: The "callback" argument must be of type function. Received undefined
+push callback null 2 {":authority":"127.0.0.1:PORT",":method":"GET",":path":"/style.css",":scheme":"http","x-push":"1"} 0 true
+pushed stream ServerHttp2Stream false true {":authority":"127.0.0.1:PORT",":method":"GET",":path":"/style.css",":scheme":"http","x-push":"1"}
+ERR_HTTP2_NESTED_PUSH: A push stream cannot initiate another push stream.
+head push null 4 true true
+main body <html>
+client stream | 2 | {":authority":"127.0.0.1:PORT",":method":"GET",":path":"/style.css",":scheme":"http","x-push":"1"} | 4 | ClientHttp2Stream | push event 200 text/css 4 | body "body { color: red }" | close 0
+client stream | 4 | {":authority":"127.0.0.1:PORT",":method":"HEAD",":path":"/script.js",":scheme":"http"} | 4 | ClientHttp2Stream | push event 200 undefined 5 | body "" | close 0
+after close: pushAllowed false ERR_HTTP2_PUSH_DISABLED: HTTP/2 client has disabled push streams
+server pushed stream close 0
+--- enablePush: false
+pushAllowed false false
+ERR_HTTP2_PUSH_DISABLED: HTTP/2 client has disabled push streams
+--- the client resets a pushed stream
+main main
+client push closed 8
+server push closed 8
+--- createPushResponse
+createPushResponse null Http2ServerResponse 2
+index index
+pushed /pushed.txt 200 yes pushed via compat
+done
