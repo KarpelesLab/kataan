@@ -1368,6 +1368,18 @@ fn remap(op: &mut Op, reg: &dyn Fn(Reg) -> Reg, target: &dyn Fn(usize) -> usize)
             *cond = reg(*cond);
             *t = target(*t);
         }
+        // An environment op (a free name of a `Function`-made body, a
+        // CommonJS module's say): it reads and writes only the registers
+        // it names (its interpreter arm runs it). A direct `eval` names
+        // its caller's frame: never spliced.
+        Op::Env {
+            kind, dst, regs, ..
+        } if *kind != crate::nbvm::EK_EVAL => {
+            *dst = reg(*dst);
+            for r in regs.iter_mut() {
+                *r = reg(*r);
+            }
+        }
         // A tail call guard: an inlined body is no activation of its own
         // (its frame is the caller's, which the guard must not end), and
         // its depth is bounded, so the guarded call is just the call: the
