@@ -52,3 +52,18 @@
 51: 1
 52: THROW RangeError ERR_OUT_OF_RANGE The value of "size" is out of range. It must be >= 0 && <= 2147483647. Received -1
 53: THROW TypeError ERR_INVALID_ARG_TYPE The "size" argument must be of type number. Received type string ('1')
+54: "update 2 digest 1"
+55: "update 2 digest 1"
+56: "[[\"_options\"],[\"_options\"]]"
+57: true
+58: true
+59: "[{\"x\":1},true]"
+60: "{\"b\":2}"
+61: "{\"e\":1}"
+62: THROW TypeError undefined Cannot read properties of undefined (reading 'Symbol(kFinalized)')
+63: THROW TypeError undefined Cannot read properties of undefined (reading 'Symbol(kFinalized)')
+64: THROW TypeError undefined Cannot read properties of undefined (reading 'Symbol(kState)')
+65: THROW TypeError undefined Cannot read properties of undefined (reading 'Symbol(kFinalized)')
+66: THROW TypeError undefined Cannot read properties of undefined (reading 'Symbol(kFinalized)')
+67: true
+68: "20 20 9dd4e461268c8034f5c8564e155c67a6"

@@ -98,8 +98,15 @@ crate::strtab::str_table! {
 /// with its RSA-signature and `SHA2-` / `SHA-` aliases).
 pub(super) fn resolve(name: &str) -> Option<Alg> {
     use HashAlgorithm as H;
-    let n = name.to_ascii_lowercase();
-    let n = n.strip_prefix("rsa-").unwrap_or(&n);
+    // (Names are usually lowercase already: no copy then.)
+    let lower;
+    let n = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower = name.to_ascii_lowercase();
+        lower.as_str()
+    } else {
+        name
+    };
+    let n = n.strip_prefix("rsa-").unwrap_or(n);
     let n = n
         .strip_suffix("withrsaencryption")
         .or_else(|| n.strip_suffix("withrsa"))
@@ -229,10 +236,25 @@ pub(super) fn digest(alg: Alg, data: &[u8], len: usize) -> Vec<u8> {
     h.finish(len)
 }
 
-/// A JS-supplied hash name, resolved (`None` for an unknown name).
+/// A JS-supplied hash name, resolved (`None` for an unknown name). A
+/// string is read in place; anything else is converted first.
 fn alg_arg(cx: &mut Ctx<'_>, v: NanBox) -> Result<Option<Alg>, NanBox> {
+    let direct = cx
+        .with_string_wtf8(v, |b| core::str::from_utf8(b).ok().map(resolve))
+        .flatten();
+    if let Some(alg) = direct {
+        return Ok(alg);
+    }
     let s = string(cx, v)?;
     Ok(resolve(&s))
+}
+
+/// Gives a new `Hash` / `Hmac` its own `_options` (Node's LazyTransform
+/// keeps the options there), written directly as an own data property.
+fn set_options(cx: &mut Ctx<'_>, target: NanBox, options: NanBox) {
+    if cx.is_object(target) {
+        cx.set(target, "_options", options);
+    }
 }
 
 /// A `Hash` object's native state: the running digest (`None` once
@@ -249,6 +271,18 @@ struct HmacObj {
 
 fn finalized(cx: &mut Ctx<'_>) -> NanBox {
     NodeError::err("ERR_CRYPTO_HASH_FINALIZED", "Digest already called").throw(cx)
+}
+
+/// A `Hash` / `Hmac` method called on something that is not one: the
+/// TypeError Node's methods raise reading their internal state off it.
+fn foreign_this(cx: &mut Ctx<'_>, this: NanBox) -> NanBox {
+    let slot = if this.is_undefined() || this.is_null() {
+        "kState"
+    } else {
+        "kFinalized"
+    };
+    let msg = alloc::format!("Cannot read properties of undefined (reading 'Symbol({slot})')");
+    cx.type_error(&msg)
 }
 
 /// The `outputLength` option: `undefined`, or a number the JS side checked.
@@ -288,8 +322,9 @@ fn attach<T: core::any::Any>(cx: &mut Ctx<'_>, target: NanBox, state: T) -> NanB
     }
 }
 
-/// `hashNew(name, outputLength?, target?)` → `target` (or a fresh object)
-/// carrying the hash state, or `null` for an unknown digest.
+/// `hashNew(name, outputLength?, target?, options?)` → `target` (or a
+/// fresh object) carrying the hash state, with `options` as its own
+/// `_options`; `null` for an unknown digest.
 fn hash_new(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let Some(alg) = alg_arg(cx, arg(a, 0))? else {
         return Ok(cx.null());
@@ -297,15 +332,13 @@ fn hash_new(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let want = xof_len(cx, arg(a, 1))?;
     let len = out_len(cx, alg, want)?;
     let st = HashState::new(alg);
-    Ok(attach(
-        cx,
-        arg(a, 2),
-        RefCell::new(HashObj { st: Some(st), len }),
-    ))
+    let o = attach(cx, arg(a, 2), RefCell::new(HashObj { st: Some(st), len }));
+    set_options(cx, arg(a, 2), arg(a, 3));
+    Ok(o)
 }
 
-/// `hashCopy(h, outputLength?, target?)` → `target` (or a fresh object) in
-/// `h`'s state.
+/// `hashCopy(h, outputLength?, target?, options?)` → `target` (or a fresh
+/// object) in `h`'s state, with `options` as its own `_options`.
 fn hash_copy(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let st = cx
         .native_state::<RefCell<HashObj>>(arg(a, 0))
@@ -320,11 +353,9 @@ fn hash_copy(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     };
     let want = xof_len(cx, arg(a, 1))?;
     let len = out_len(cx, alg, want)?;
-    Ok(attach(
-        cx,
-        arg(a, 2),
-        RefCell::new(HashObj { st: Some(st), len }),
-    ))
+    let o = attach(cx, arg(a, 2), RefCell::new(HashObj { st: Some(st), len }));
+    set_options(cx, arg(a, 2), arg(a, 3));
+    Ok(o)
 }
 
 /// An `update(data, encoding)` input encoding: Node falls back to UTF-8 for
@@ -359,21 +390,21 @@ fn with_data(
             )
             .throw(cx));
         }
-        let owned = cx
+        // (Plain UTF-8 is fed in place, in the same pass; anything else is
+        // encoded first.)
+        let cx_ref: &Ctx<'_> = cx;
+        let owned = cx_ref
             .with_string_wtf8(data, |b| {
                 if enc == Enc::Utf8 && !has_surrogate(b) {
+                    feed(cx_ref, b);
                     None
                 } else {
                     Some(encode_str(b, enc))
                 }
             })
             .flatten();
-        match owned {
-            Some(b) => feed(cx, &b),
-            None => {
-                let cx_ref: &Ctx<'_> = cx;
-                cx_ref.with_string_wtf8(data, |b| feed(cx_ref, b));
-            }
+        if let Some(b) = owned {
+            feed(cx, &b);
         }
         return Ok(());
     }
@@ -413,36 +444,38 @@ fn output(cx: &mut Ctx<'_>, bytes: Vec<u8>, enc: NanBox) -> R {
     make_buffer(cx, bytes)
 }
 
-/// `hashUpdate(h, data, encoding)`.
-fn hash_update(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
-    let h = arg(a, 0);
-    let live = cx
-        .native_state::<RefCell<HashObj>>(h)
-        .is_some_and(|s| s.borrow().st.is_some());
+/// `Hash.prototype.update(data, encoding)` → `this`.
+fn hash_update(cx: &mut Ctx<'_>, h: NanBox, a: &[NanBox]) -> R {
+    let live = match cx.native_state::<RefCell<HashObj>>(h) {
+        Some(s) => s.borrow().st.is_some(),
+        None => return Err(foreign_this(cx, h)),
+    };
     if !live {
         return Err(finalized(cx));
     }
-    with_data(cx, arg(a, 1), arg(a, 2), &mut |cx, b| {
+    with_data(cx, arg(a, 0), arg(a, 1), &mut |cx, b| {
         if let Some(s) = cx.native_state::<RefCell<HashObj>>(h)
             && let Some(st) = s.borrow_mut().st.as_mut()
         {
             st.update(b);
         }
     })?;
-    Ok(cx.undefined())
+    Ok(h)
 }
 
-/// `hashDigest(h, encoding)` → the digest, encoded (the state is consumed).
-fn hash_digest(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
-    let taken = cx
-        .native_state::<RefCell<HashObj>>(arg(a, 0))
-        .and_then(|s| {
-            let mut s = s.borrow_mut();
-            let len = s.len;
-            s.st.take().map(|st| (st, len))
-        });
+/// `Hash.prototype.digest(encoding)` → the digest, encoded (the state is
+/// consumed).
+fn hash_digest(cx: &mut Ctx<'_>, h: NanBox, a: &[NanBox]) -> R {
+    let Some(state) = cx.native_state::<RefCell<HashObj>>(h) else {
+        return Err(foreign_this(cx, h));
+    };
+    let taken = {
+        let mut s = state.borrow_mut();
+        let len = s.len;
+        s.st.take().map(|st| (st, len))
+    };
     match taken {
-        Some((st, len)) => output(cx, st.finish(len), arg(a, 1)),
+        Some((st, len)) => output(cx, st.finish(len), arg(a, 0)),
         None => Err(finalized(cx)),
     }
 }
@@ -463,8 +496,9 @@ fn hash_once(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     output(cx, out, arg(a, 2))
 }
 
-/// `hmacNew(name, key, target?)` → `target` (or a fresh object) carrying
-/// the HMAC state, or `null` for an unknown digest. A string key is UTF-8.
+/// `hmacNew(name, key, target?, options?)` → `target` (or a fresh object)
+/// carrying the HMAC state, with `options` as its own `_options`; `null` for
+/// an unknown digest. A string key is UTF-8.
 fn hmac_new(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let alg = match alg_arg(cx, arg(a, 0))? {
         Some(Alg::Fixed(h)) => h,
@@ -482,40 +516,39 @@ fn hmac_new(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let mut key = bytes(cx, arg(a, 1))?;
     let st = DynHmac::new(alg, &key);
     key.zeroize();
-    Ok(attach(
-        cx,
-        arg(a, 2),
-        RefCell::new(HmacObj { st: Some(st) }),
-    ))
+    let o = attach(cx, arg(a, 2), RefCell::new(HmacObj { st: Some(st) }));
+    set_options(cx, arg(a, 2), arg(a, 3));
+    Ok(o)
 }
 
-/// `hmacUpdate(h, data, encoding)`.
-fn hmac_update(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
-    let h = arg(a, 0);
-    let live = cx
-        .native_state::<RefCell<HmacObj>>(h)
-        .is_some_and(|s| s.borrow().st.is_some());
+/// `Hmac.prototype.update(data, encoding)` → `this`.
+fn hmac_update(cx: &mut Ctx<'_>, h: NanBox, a: &[NanBox]) -> R {
+    let live = match cx.native_state::<RefCell<HmacObj>>(h) {
+        Some(s) => s.borrow().st.is_some(),
+        None => return Err(foreign_this(cx, h)),
+    };
     if !live {
         return Err(finalized(cx));
     }
-    with_data(cx, arg(a, 1), arg(a, 2), &mut |cx, b| {
+    with_data(cx, arg(a, 0), arg(a, 1), &mut |cx, b| {
         if let Some(s) = cx.native_state::<RefCell<HmacObj>>(h)
             && let Some(st) = s.borrow_mut().st.as_mut()
         {
             st.update(b);
         }
     })?;
-    Ok(cx.undefined())
+    Ok(h)
 }
 
-/// `hmacDigest(h, encoding)` → the MAC, encoded; empty once finalized
-/// (Node's behavior for a second `digest()`).
-fn hmac_digest(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
-    let st = cx
-        .native_state::<RefCell<HmacObj>>(arg(a, 0))
-        .and_then(|s| s.borrow_mut().st.take());
+/// `Hmac.prototype.digest(encoding)` → the MAC, encoded; empty once
+/// finalized (Node's behavior for a second `digest()`).
+fn hmac_digest(cx: &mut Ctx<'_>, h: NanBox, a: &[NanBox]) -> R {
+    let Some(state) = cx.native_state::<RefCell<HmacObj>>(h) else {
+        return Err(foreign_this(cx, h));
+    };
+    let st = state.borrow_mut().st.take();
     let out = st.map(DynHmac::finish).unwrap_or_default();
-    output(cx, out, arg(a, 1))
+    output(cx, out, arg(a, 0))
 }
 
 /// `hashes()` → the `getHashes()` list.
@@ -671,15 +704,19 @@ fn scrypt(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     })
 }
 
+/// `Hash` / `Hmac` prototype methods: `(key, name, length, method)`.
+pub(super) const METHODS: &[(&str, &str, u32, super::Method)] = &[
+    ("hashUpdate", "update", 2, hash_update),
+    ("hashDigest", "digest", 1, hash_digest),
+    ("hmacUpdate", "update", 2, hmac_update),
+    ("hmacDigest", "digest", 1, hmac_digest),
+];
+
 pub(super) const PRIMS: &[(&str, super::Prim)] = &[
     ("hashNew", hash_new),
-    ("hashUpdate", hash_update),
-    ("hashDigest", hash_digest),
     ("hashCopy", hash_copy),
     ("hashOnce", hash_once),
     ("hmacNew", hmac_new),
-    ("hmacUpdate", hmac_update),
-    ("hmacDigest", hmac_digest),
     ("hashes", hashes),
     ("hashInfo", hash_info),
     ("pbkdf2", pbkdf2),

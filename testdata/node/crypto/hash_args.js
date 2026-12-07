@@ -62,5 +62,21 @@ const cases = [
   () => c.randomBytes(1.7).length,
   () => c.randomBytes(-1),
   () => c.randomBytes('1'),
+  // The methods' and instances' shape.
+  () => [c.Hash.prototype.update.name, c.Hash.prototype.update.length, c.Hash.prototype.digest.name, c.Hash.prototype.digest.length].join(' '),
+  () => [c.Hmac.prototype.update.name, c.Hmac.prototype.update.length, c.Hmac.prototype.digest.name, c.Hmac.prototype.digest.length].join(' '),
+  () => JSON.stringify([Object.keys(c.createHash('sha256')), Object.keys(c.createHmac('sha256', 'k'))]),
+  () => { const h = c.createHash('sha256'); return h.update('a') === h && h.update(Buffer.from('b')) === h; },
+  () => { const h = c.createHmac('md5', 'k'); return h.update('a') === h; },
+  () => JSON.stringify([c.createHash('sha256', { x: 1 })._options, c.createHash('sha256')._options === undefined]),
+  () => JSON.stringify(c.createHash('sha256', { a: 1 }).copy({ b: 2 })._options),
+  () => JSON.stringify(c.createHmac('sha256', 'k', { e: 1 })._options),
+  () => c.Hash.prototype.update.call({}, 'x'),
+  () => c.Hash.prototype.digest.call({}),
+  () => c.Hash.prototype.update.call(undefined, 'x'),
+  () => c.Hmac.prototype.update.call({}, 'x'),
+  () => c.Hmac.prototype.digest.call({}),
+  () => c.createHash('SHA256').update('x').digest('hex') === c.createHash('sha256').update('x').digest('hex'),
+  () => c.hash('RSA-SHA1', 'x', 'buffer').length + ' ' + c.hash('sha1', 'x', 'BUFFER').length + ' ' + c.hash('md5', 'x', 'Hex'),
 ];
 cases.forEach((f, i) => console.log(i + ': ' + t(f)));

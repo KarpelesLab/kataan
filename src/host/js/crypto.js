@@ -164,33 +164,29 @@ inherit(LazyTransform, stream.Transform);
 // -------------------------------------------------------------------- Hash
 // The running state is native state of the object itself, which also
 // tracks finalization, encodes `update()` input and `digest()` output and
-// raises Node's errors — so a short `createHash(a).update(s).digest(enc)`
-// costs three host calls and no extra objects.
+// raises Node's errors. `update` / `digest` are native methods themselves
+// (no JS frame around the host call), and `hashNew` also sets `_options` —
+// so a short `createHash(a).update(s).digest(enc)` runs one JS constructor
+// and three host calls, and makes no extra objects.
 function Hash(algorithm, options) {
   if (new.target === undefined) return new Hash(algorithm, options);
   var xofLen = options !== null && typeof options === "object" ? options.outputLength : undefined;
   if (typeof algorithm === "string") {
     if (xofLen !== undefined) validateUint32(xofLen, "options.outputLength");
-    if (C.hashNew(algorithm, xofLen, this) === null) throw new Error("Digest method not supported");
+    if (C.hashNew(algorithm, xofLen, this, options) === null) throw new Error("Digest method not supported");
   } else if (algorithm instanceof Hash) {
     if (xofLen !== undefined) validateUint32(xofLen, "options.outputLength");
-    C.hashCopy(algorithm, xofLen, this);
+    C.hashCopy(algorithm, xofLen, this, options);
   } else {
     validateString(algorithm, "algorithm");
   }
-  this._options = options;
 }
 inherit(Hash, LazyTransform);
 Hash.prototype.copy = function copy(options) {
   return new Hash(this, options);
 };
-Hash.prototype.update = function update(data, encoding) {
-  C.hashUpdate(this, data, encoding);
-  return this;
-};
-Hash.prototype.digest = function digest(outputEncoding) {
-  return C.hashDigest(this, outputEncoding);
-};
+Hash.prototype.update = C.hashUpdate;
+Hash.prototype.digest = C.hashDigest;
 Hash.prototype._transform = function (chunk, encoding, callback) {
   this.update(chunk, encoding === "buffer" ? undefined : encoding);
   callback();
@@ -207,17 +203,11 @@ function Hmac(hmac, key, options) {
   var enc = options && options.encoding;
   // (A string key in the default encoding goes to the host as is: UTF-8.)
   var k = typeof key === "string" && (enc === undefined || enc === null) ? key : secretBytes(key, "key", enc);
-  if (C.hmacNew(hmac, k, this) === null) throw codeError(TypeError, "Invalid digest: " + hmac, "ERR_CRYPTO_INVALID_DIGEST");
-  this._options = options;
+  if (C.hmacNew(hmac, k, this, options) === null) throw codeError(TypeError, "Invalid digest: " + hmac, "ERR_CRYPTO_INVALID_DIGEST");
 }
 inherit(Hmac, LazyTransform);
-Hmac.prototype.update = function update(data, encoding) {
-  C.hmacUpdate(this, data, encoding);
-  return this;
-};
-Hmac.prototype.digest = function digest(outputEncoding) {
-  return C.hmacDigest(this, outputEncoding);
-};
+Hmac.prototype.update = C.hmacUpdate;
+Hmac.prototype.digest = C.hmacDigest;
 Hmac.prototype._transform = Hash.prototype._transform;
 Hmac.prototype._flush = Hash.prototype._flush;
 
@@ -225,12 +215,12 @@ function createHash(algorithm, options) { return new Hash(algorithm, options); }
 function createHmac(hmac, key, options) { return new Hmac(hmac, key, options); }
 
 function hash(algorithm, input, outputEncoding) {
-  validateString(algorithm, "algorithm");
+  if (typeof algorithm !== "string") validateString(algorithm, "algorithm");
   if (typeof input !== "string" && !isView(input)) {
     throw argType("input", "of type string or an instance of Buffer, TypedArray, or DataView", input);
   }
   if (outputEncoding === undefined) outputEncoding = "hex";
-  else if (outputEncoding !== "hex") {
+  else if (outputEncoding !== "hex" && outputEncoding !== "buffer") {
     validateString(outputEncoding, "outputEncoding");
     if (outputEncoding === "") outputEncoding = "utf8";
     else if (!Buf.isEncoding(outputEncoding) && outputEncoding.toLowerCase() !== "buffer") {

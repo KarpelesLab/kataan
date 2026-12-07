@@ -41,6 +41,11 @@ type R = Result<NanBox, NanBox>;
 /// A native primitive: `(cx, args) -> result`.
 type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> R;
 
+/// A native method, installed as a prototype method by the JS side:
+/// `(cx, this, args) -> result`. A `(key, name, length, method)` entry is
+/// registered under `key` as a function named `name`.
+type Method = fn(&mut Ctx<'_>, NanBox, &[NanBox]) -> R;
+
 /// The JS constructor a [`NodeError`] is built with.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -359,6 +364,12 @@ pub(super) fn install(cx: &mut Ctx<'_>, h: Handle) {
     for (name, f) in prims {
         let v = cx.register_fn(name, 0, move |cx, _t, args| f(cx, args));
         cx.set(obj, name, v);
+    }
+    // (Called as methods straight from script: no JS wrapper frame between
+    // `hash.update(s)` and the native code.)
+    for &(key, name, length, f) in hash::METHODS {
+        let v = cx.register_fn(name, length, f);
+        cx.set(obj, key, v);
     }
     cx.set(NanBox::handle(h.to_raw()), "crypto", obj);
 }
