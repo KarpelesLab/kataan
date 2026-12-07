@@ -5,16 +5,15 @@
 //! stdio / `exit` side of `process`.
 //!
 //! Each module is an original JavaScript implementation (`src/host/js/*.js`)
-//! run once at startup over the leaf host primitives of [`super::fs`]. They
-//! register themselves in a registry object that the CommonJS loader
-//! ([`super::cjs`]) exposes as `node:` builtins to both `require` and
-//! `import`.
+//! over the leaf host primitives of [`super::fs`]. They register themselves
+//! in a registry object that the CommonJS loader ([`super::cjs`]) exposes as
+//! `node:` builtins to both `require` and `import`.
 //!
-//! The networking modules (`net`, `tls`, `http`, `https`, `http2`, `dns`) and
-//! `readline` are **lazy** ([`LAZY`]): the registry holds a getter for each
-//! that evaluates the module (and, for the networking ones, registers the
-//! native primitives of `super::net`) on first use, so they cost a
-//! program that never touches them nothing.
+//! Only `events` and `process` ([`LIBS`]) run at startup. Every other module is **lazy** ([`LAZY`]): the registry holds a
+//! getter for each that evaluates the module (and, for the networking ones,
+//! registers the native primitives of `super::net`) on first use, so they
+//! cost a program that never touches them nothing — compiling them was most
+//! of a CommonJS hello world's startup.
 //!
 //! **No sandbox**: `fs` and `child_process` are unrestricted, as in Node
 //! without `--permission` (the CLI has no permission model yet).
@@ -22,20 +21,58 @@
 use crate::nanbox::NanBox;
 use crate::nbexec::Interp;
 
-/// The module sources, in dependency order (each may use the ones before).
-const LIBS: [(&str, &str); 10] = [
+/// The module sources evaluated at install, in dependency order (each may use
+/// the ones before): `process`'s Node half (an EventEmitter).
+const LIBS: [(&str, &str); 2] = [
     ("events", include_str!("js/events.js")),
-    ("string_decoder", include_str!("js/string_decoder.js")),
-    ("stream", include_str!("js/stream.js")),
     ("process", include_str!("js/process.js")),
-    ("fs", include_str!("js/fs.js")),
-    ("assert", include_str!("js/assert.js")),
-    ("child_process", include_str!("js/child_process.js")),
-    ("test", include_str!("js/test.js")),
-    ("worker_threads", include_str!("js/worker_threads.js")),
-    // A no-op without the `wasi` feature (no native primitives).
-    ("wasi", include_str!("js/wasi.js")),
 ];
+
+/// The modules that, like [`LIBS`], register themselves on the registry
+/// (`lib.<name> = …`, and the subpaths listed) instead of returning their
+/// exports, but load on first use like the [`LAZY`] ones (they are listed
+/// there too). Their load has no effect beyond the registry and
+/// `util.isDeepStrictEqual` (see [`DEEP_EQUAL_FORWARDER`]), except for two
+/// that run at install when theirs is due: `worker_threads` on a worker's
+/// thread (it wires `parentPort` and the worker's `process.exit` / `env`) and
+/// `child_process` in a child started with an IPC channel (`process.send`).
+const REGISTERING: [(&str, &str, &[&str]); 8] = [
+    ("string_decoder", STRING_DECODER_JS, &[]),
+    ("stream", STREAM_JS, &["stream/promises"]),
+    ("fs", FS_JS, &["fs/promises"]),
+    ("assert", ASSERT_JS, &["assert/strict"]),
+    ("child_process", CHILD_PROCESS_JS, &[]),
+    ("test", TEST_JS, &[]),
+    ("worker_threads", WORKER_THREADS_JS, &[]),
+    // A no-op without the `wasi` feature (no native primitives).
+    ("wasi", WASI_JS, &[]),
+];
+
+const STRING_DECODER_JS: &str = include_str!("js/string_decoder.js");
+const STREAM_JS: &str = include_str!("js/stream.js");
+const FS_JS: &str = include_str!("js/fs.js");
+const ASSERT_JS: &str = include_str!("js/assert.js");
+const CHILD_PROCESS_JS: &str = include_str!("js/child_process.js");
+const TEST_JS: &str = include_str!("js/test.js");
+const WORKER_THREADS_JS: &str = include_str!("js/worker_threads.js");
+const WASI_JS: &str = include_str!("js/wasi.js");
+
+/// Whether the [`LAZY`] module `name` exists in this build (`node:wasi`
+/// needs the `wasi` feature).
+#[must_use]
+pub fn lazy_built(name: &str) -> bool {
+    name != "wasi" || cfg!(feature = "wasi")
+}
+
+/// Whether the [`REGISTERING`] module `name` must run at install: its load
+/// has an effect this process needs before anything asks for it.
+fn due_at_install(name: &str) -> bool {
+    match name {
+        "worker_threads" => super::worker::on_worker_thread(),
+        "child_process" => std::env::var_os(super::IPC_ENV).is_some(),
+        _ => false,
+    }
+}
 
 /// A module evaluated on first use: its name, its source (a function of
 /// `(lib, host)` returning its exports), the export names an ES module
@@ -44,7 +81,224 @@ pub type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
 
 /// The lazy modules (see the module docs). A test checks each export list
 /// against what the module returns.
-pub const LAZY: [LazyLib; 10] = [
+pub const LAZY: [LazyLib; 21] = [
+    (
+        "string_decoder",
+        STRING_DECODER_JS,
+        &["StringDecoder"],
+        false,
+    ),
+    (
+        "stream",
+        STREAM_JS,
+        &[
+            "Duplex",
+            "PassThrough",
+            "Readable",
+            "Stream",
+            "Transform",
+            "Writable",
+            "addAbortSignal",
+            "finished",
+            "getDefaultHighWaterMark",
+            "isErrored",
+            "isReadable",
+            "pipeline",
+            "promises",
+        ],
+        false,
+    ),
+    (
+        "stream/promises",
+        "(function (lib) { return lib.stream, lib[\"stream/promises\"]; })",
+        &["finished", "pipeline"],
+        false,
+    ),
+    (
+        "fs",
+        FS_JS,
+        &[
+            "BigIntStats",
+            "Dir",
+            "Dirent",
+            "F_OK",
+            "R_OK",
+            "ReadStream",
+            "Stats",
+            "W_OK",
+            "WriteStream",
+            "X_OK",
+            "access",
+            "accessSync",
+            "appendFile",
+            "appendFileSync",
+            "chmod",
+            "chmodSync",
+            "close",
+            "closeSync",
+            "constants",
+            "copyFile",
+            "copyFileSync",
+            "cp",
+            "cpSync",
+            "createReadStream",
+            "createWriteStream",
+            "exists",
+            "existsSync",
+            "fdatasync",
+            "fdatasyncSync",
+            "fstat",
+            "fstatSync",
+            "fsync",
+            "fsyncSync",
+            "ftruncate",
+            "ftruncateSync",
+            "link",
+            "linkSync",
+            "lstat",
+            "lstatSync",
+            "mkdir",
+            "mkdirSync",
+            "mkdtemp",
+            "mkdtempSync",
+            "open",
+            "openSync",
+            "opendir",
+            "opendirSync",
+            "promises",
+            "read",
+            "readFile",
+            "readFileSync",
+            "readSync",
+            "readdir",
+            "readdirSync",
+            "readlink",
+            "readlinkSync",
+            "realpath",
+            "realpathSync",
+            "rename",
+            "renameSync",
+            "rm",
+            "rmSync",
+            "rmdir",
+            "rmdirSync",
+            "stat",
+            "statSync",
+            "symlink",
+            "symlinkSync",
+            "truncate",
+            "truncateSync",
+            "unlink",
+            "unlinkSync",
+            "unwatchFile",
+            "utimes",
+            "utimesSync",
+            "watch",
+            "watchFile",
+            "write",
+            "writeFile",
+            "writeFileSync",
+            "writeSync",
+        ],
+        false,
+    ),
+    (
+        "fs/promises",
+        "(function (lib) { return lib.fs, lib[\"fs/promises\"]; })",
+        &[
+            "access",
+            "appendFile",
+            "chmod",
+            "constants",
+            "copyFile",
+            "cp",
+            "link",
+            "lstat",
+            "mkdir",
+            "mkdtemp",
+            "open",
+            "opendir",
+            "readFile",
+            "readdir",
+            "readlink",
+            "realpath",
+            "rename",
+            "rm",
+            "rmdir",
+            "stat",
+            "symlink",
+            "truncate",
+            "unlink",
+            "utimes",
+            "writeFile",
+        ],
+        false,
+    ),
+    ("assert", ASSERT_JS, ASSERT_EXPORTS, false),
+    (
+        "assert/strict",
+        "(function (lib) { return lib.assert, lib[\"assert/strict\"]; })",
+        ASSERT_EXPORTS,
+        false,
+    ),
+    (
+        "child_process",
+        CHILD_PROCESS_JS,
+        &[
+            "ChildProcess",
+            "exec",
+            "execFile",
+            "execFileSync",
+            "execSync",
+            "fork",
+            "spawn",
+            "spawnSync",
+        ],
+        false,
+    ),
+    (
+        "test",
+        TEST_JS,
+        &[
+            "after",
+            "afterEach",
+            "before",
+            "beforeEach",
+            "describe",
+            "it",
+            "mock",
+            "only",
+            "run",
+            "skip",
+            "suite",
+            "test",
+            "todo",
+        ],
+        false,
+    ),
+    (
+        "worker_threads",
+        WORKER_THREADS_JS,
+        &[
+            "BroadcastChannel",
+            "MessageChannel",
+            "MessagePort",
+            "SHARE_ENV",
+            "Worker",
+            "getEnvironmentData",
+            "isMainThread",
+            "isMarkedAsUntransferable",
+            "markAsUntransferable",
+            "parentPort",
+            "receiveMessageOnPort",
+            "resourceLimits",
+            "setEnvironmentData",
+            "threadId",
+            "workerData",
+        ],
+        false,
+    ),
+    ("wasi", WASI_JS, &["WASI"], false),
     (
         "crypto",
         include_str!("js/crypto.js"),
@@ -348,11 +602,39 @@ pub const LAZY: [LazyLib; 10] = [
     ),
 ];
 
+/// The export names of `node:assert` and `node:assert/strict`.
+const ASSERT_EXPORTS: &[&str] = &[
+    "AssertionError",
+    "deepEqual",
+    "deepStrictEqual",
+    "doesNotMatch",
+    "doesNotReject",
+    "doesNotThrow",
+    "equal",
+    "fail",
+    "ifError",
+    "match",
+    "notDeepEqual",
+    "notDeepStrictEqual",
+    "notEqual",
+    "notStrictEqual",
+    "ok",
+    "rejects",
+    "strict",
+    "strictEqual",
+    "throws",
+];
+
 /// Defines the getters of the [`LAZY`] modules on the registry `lib`.
-fn define_lazy(interp: &mut Interp, lib: crate::heap::Handle, host: NanBox) {
+/// (`registered`: the registering modules that already ran.)
+fn define_lazy(interp: &mut Interp, lib: crate::heap::Handle, host: NanBox, registered: &[&str]) {
     let lib_slot = interp.persist(NanBox::handle(lib.to_raw()));
     let host_slot = interp.persist(host);
     for (i, &(name, ..)) in LAZY.iter().enumerate() {
+        // (Not in this build, or a registering module that already ran.)
+        if !lazy_built(name) || registered.contains(&name) {
+            continue;
+        }
         let get = interp.register_fn(name, 0, move |cx, _this, _args| {
             load_lazy(cx, i, lib_slot, host_slot)
         });
@@ -409,11 +691,35 @@ fn load_lazy(
         Err(crate::nbexec::ExecError::Throw(v)) => return Err(v),
         Err(_) => return Err(cx.error(&alloc::format!("node:{name} failed to load"))),
     };
-    let exports = cx.call(factory, NanBox::undefined(), &[lib, host])?;
+    let exports = match REGISTERING.iter().find(|r| r.0 == name) {
+        // It assigns its registry entries: their getters go first.
+        Some(&(_, _, subpaths)) => {
+            cx.delete(lib, name);
+            for sub in subpaths {
+                cx.delete(lib, sub);
+            }
+            cx.call(factory, NanBox::undefined(), &[lib, host])?;
+            cx.get(lib, name)?
+        }
+        None => cx.call(factory, NanBox::undefined(), &[lib, host])?,
+    };
     cx.delete(lib, name);
     cx.set(lib, name, exports);
     Ok(exports)
 }
+
+/// Defines `util.isDeepStrictEqual` as `node:assert` would at its load: a
+/// function that loads `node:assert` and calls its comparison.
+const DEEP_EQUAL_FORWARDER: &str = r#"(function (lib, h) {
+"use strict";
+var util = globalThis.util;
+if (util && typeof util.isDeepStrictEqual !== "function") {
+  util.isDeepStrictEqual = function isDeepStrictEqual(a, b) {
+    void lib.assert;
+    return h.isDeepStrictEqual(a, b);
+  };
+}
+})(globalThis.__kataan_lib, globalThis.__kataan_lib_host);"#;
 
 /// Runs the module sources on `interp` and returns the registry object
 /// (`{ events, stream, fs, … }`, keyed by builtin name).
@@ -434,7 +740,12 @@ pub fn install(interp: &mut Interp) -> NanBox {
     interp
         .realm_mut()
         .set_property(g, "__kataan_lib_host", host);
-    for (name, src) in LIBS {
+    let due: alloc::vec::Vec<(&str, &str)> = REGISTERING
+        .iter()
+        .filter(|r| due_at_install(r.0))
+        .map(|r| (r.0, r.1))
+        .collect();
+    for &(name, src) in LIBS.iter().chain(&due) {
         let script =
             alloc::format!("({src})(globalThis.__kataan_lib, globalThis.__kataan_lib_host);");
         if let Err(e) = super::cjs::run_source(interp, &script) {
@@ -445,10 +756,17 @@ pub fn install(interp: &mut Interp) -> NanBox {
             );
         }
     }
+    // `util.isDeepStrictEqual` comes with `node:assert`: a forwarder that
+    // loads it.
+    if let Err(e) = super::cjs::run_source(interp, DEEP_EQUAL_FORWARDER) {
+        let t = interp.exec_error_to_thrown(e, crate::nbexec::ErrorPhase::Runtime);
+        panic!("the util.isDeepStrictEqual forwarder failed: {}", t.message);
+    }
     interp.realm_mut().delete_property(g, "__kataan_lib");
     interp.realm_mut().delete_property(g, "__kataan_lib_host");
     if let Some(l) = lib.as_handle() {
-        define_lazy(interp, crate::heap::Handle::from_raw(l), host);
+        let registered: alloc::vec::Vec<&str> = due.iter().map(|d| d.0).collect();
+        define_lazy(interp, crate::heap::Handle::from_raw(l), host, &registered);
     }
     lib
 }

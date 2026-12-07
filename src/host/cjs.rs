@@ -323,6 +323,9 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
     interp.realm_mut().set_property(h, "lib", lib);
     let lazy = interp.realm_mut().new_object();
     for (name, _, exports, _) in super::nodelib::LAZY {
+        if !super::nodelib::lazy_built(name) {
+            continue;
+        }
         let arr = interp.with_ctx(|cx| {
             let names: Vec<NanBox> = exports.iter().map(|n| cx.string(n)).collect();
             cx.new_array(names)

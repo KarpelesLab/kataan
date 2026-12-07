@@ -104,6 +104,11 @@ std::thread_local! {
     static CHILDREN: RefCell<HashMap<u64, ParentSide>> = RefCell::new(HashMap::new());
 }
 
+/// Whether this thread runs a worker (set before its runtime installs).
+pub(super) fn on_worker_thread() -> bool {
+    SELF.with(|s| s.borrow().is_some())
+}
+
 /// `threadId`s: 0 is the main thread.
 static NEXT_THREAD: AtomicU64 = AtomicU64::new(1);
 

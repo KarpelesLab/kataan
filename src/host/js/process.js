@@ -6,7 +6,7 @@
 var g = globalThis;
 var proc = g.process;
 var EE = lib.events;
-var stream = lib.stream;
+// (`lib.stream` is read when a stdio stream is first made: it loads on use.)
 if (!proc) return;
 
 // Make `process` an EventEmitter without replacing the object.
@@ -17,7 +17,7 @@ if (!(proc instanceof EE)) {
 }
 
 function stdioStream(fd, write) {
-  var s = new stream.Writable({
+  var s = new lib.stream.Writable({
     decodeStrings: false,
     write: function (chunk, enc, cb) {
       write(chunk);
@@ -60,7 +60,7 @@ Object.defineProperty(proc, "stdin", {
   get: function () {
     if (stdin) return stdin;
     var reading = false;
-    stdin = new stream.Readable({
+    stdin = new lib.stream.Readable({
       // Chunks as they arrive, read on the I/O pool.
       read: function () {
         if (reading) return;

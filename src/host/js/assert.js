@@ -583,6 +583,9 @@ strict.notDeepEqual = assert.notDeepStrictEqual;
 strict.strict = strict;
 assert.strict = strict;
 
+// (`util.isDeepStrictEqual` is a forwarder `nodelib` defines before this
+// module loads, on its first use; it calls this one.)
+h.isDeepStrictEqual = isDeepStrictEqual;
 if (util && typeof util.isDeepStrictEqual !== "function") util.isDeepStrictEqual = isDeepStrictEqual;
 lib.assert = assert;
 lib["assert/strict"] = strict;

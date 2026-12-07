@@ -198,9 +198,15 @@ fn lazy_export_lists_match_the_modules() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let script = dir.join("exports.js");
     let mut src = String::new();
-    for (name, ..) in kataan::host::nodelib::LAZY {
+    let lazy = || {
+        kataan::host::nodelib::LAZY
+            .iter()
+            .filter(|l| kataan::host::nodelib::lazy_built(l.0))
+    };
+    for (name, ..) in lazy() {
+        // (`node:test` is reachable only with its scheme.)
         src.push_str(&format!(
-            "console.log({name:?} + ': ' + Object.keys(require({name:?})).sort().join(','));\n"
+            "console.log({name:?} + ': ' + Object.keys(require(\"node:{name}\")).sort().join(','));\n"
         ));
     }
     std::fs::write(&script, src).expect("write script");
@@ -216,7 +222,7 @@ fn lazy_export_lists_match_the_modules() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
     let mut want = String::new();
-    for (name, _, exports, _) in kataan::host::nodelib::LAZY {
+    for (name, _, exports, _) in lazy() {
         let mut e: Vec<&str> = exports.to_vec();
         e.sort_unstable();
         want.push_str(&format!("{name}: {}\n", e.join(",")));
