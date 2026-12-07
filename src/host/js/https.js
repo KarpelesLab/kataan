@@ -12,18 +12,34 @@ function inherit(Child, Parent) {
 }
 
 // ------------------------------------------------------------ Agent
-var TLS_KEYS = ["ca", "rejectUnauthorized", "servername", "ALPNProtocols"];
+var TLS_KEYS = ["ca", "cert", "key", "pfx", "passphrase", "rejectUnauthorized", "servername", "ALPNProtocols"];
 function Agent(options) {
   if (!(this instanceof Agent)) return new Agent(options);
   http.Agent.call(this, options);
   this.defaultPort = 443;
   this.protocol = "https:";
+  this.maxCachedSessions = this.options.maxCachedSessions !== undefined ? this.options.maxCachedSessions : 100;
+  this._sessionCache = { map: new Map() };
 }
 inherit(Agent, http.Agent);
+// A new connection resumes the last TLS session of its kind (`maxCachedSessions`
+// of them are kept; a failed connection forgets its own).
 Agent.prototype.createConnection = function createConnection(options, cb) {
   var o = Object.assign({}, options);
   if (!o.servername && o.servername !== "") o.servername = o.host;
-  return tls.connect(o, cb);
+  var self = this, name = this.getName(o);
+  if (!o.session && this.maxCachedSessions > 0) o.session = this._sessionCache.map.get(name);
+  var s = tls.connect(o, cb);
+  s.on("session", function (session) { self._cacheSession(name, session); });
+  s.once("close", function (hadError) { if (hadError) self._sessionCache.map.delete(name); });
+  return s;
+};
+Agent.prototype._cacheSession = function (name, session) {
+  if (this.maxCachedSessions <= 0) return;
+  var m = this._sessionCache.map;
+  m.delete(name);
+  if (m.size >= this.maxCachedSessions) m.delete(m.keys().next().value);
+  m.set(name, session);
 };
 Agent.prototype.getName = function getName(options) {
   var name = http.Agent.prototype.getName.call(this, options);

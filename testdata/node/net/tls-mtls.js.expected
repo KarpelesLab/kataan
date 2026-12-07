@@ -1,0 +1,45 @@
+rootCertificates true true true true true
+trusted server: secureConnection authorized=true authorizationError=null peer=Kataan Test Client / Kataan Test Client CA
+trusted client: secureConnect authorized=true
+trusted client: reply hello Kataan Test Client
+trusted client: closed
+trusted-context server: secureConnection authorized=true authorizationError=null peer=Kataan Test Client / Kataan Test Client CA
+trusted-context client: secureConnect authorized=true
+trusted-context client: reply hello Kataan Test Client
+trusted-context client: closed
+no-cert-allowed server: secureConnection authorized=false authorizationError=UNABLE_TO_GET_ISSUER_CERT peer={}
+no-cert-allowed client: secureConnect authorized=true
+no-cert-allowed client: reply hello anonymous
+no-cert-allowed client: closed
+no-cert-refused server: tlsClientError ERR_SSL_PEER_DID_NOT_RETURN_A_CERTIFICATE
+no-cert-refused client: secureConnect authorized=true
+no-cert-refused client: error ERR_SSL_TLSV13_ALERT_CERTIFICATE_REQUIRED
+no-cert-refused client: closed
+rogue-refused server: tlsClientError 
+rogue-refused client: secureConnect authorized=true
+rogue-refused client: closed
+not-requested server: secureConnection authorized=false authorizationError=null peer={}
+not-requested client: secureConnect authorized=true
+not-requested client: reply hello anonymous
+not-requested client: closed
+pfx server: secureConnection authorized=false authorizationError=null peer={}
+pfx client: secureConnect authorized=true
+pfx client: reply hello anonymous
+pfx client: closed
+pfx-list server: secureConnection authorized=false authorizationError=null peer={}
+pfx-list client: secureConnect authorized=true
+pfx-list client: reply hello anonymous
+pfx-list client: closed
+wrong passphrase throws undefined true
+no passphrase throws undefined true
+client key mismatch throws ERR_OSSL_X509_KEY_VALUES_MISMATCH true
+https mTLS 200 {"authorized":true,"cn":"Kataan Test Client"}
+first visit
+  secureConnect reused=false authorized=true peer=localhost protocol=TLSv1.3
+  session true true
+second visit
+  secureConnect reused=true authorized=true peer={} protocol=TLSv1.3
+unknown session
+  secureConnect reused=false authorized=true peer=localhost protocol=TLSv1.3
+server isSessionReused [false,true,false] ticket keys 48
+done

@@ -64,8 +64,9 @@ host = ["std"]
 fetch = ["host", "dep:rsurl", "dep:compcol"]
 # `node:net` / `node:http` / `node:https` / `node:tls` / `node:dns` (TCP over
 # std sockets on threads completing into the event loop; TLS over the
-# pure-Rust `purecrypto` stack, client and server, with its embedded CA roots).
-net = ["host", "module", "dep:purecrypto", "purecrypto/tls", "purecrypto/embedded-roots"]
+# pure-Rust `purecrypto` stack, client and server, with its embedded CA roots,
+# and PKCS#12 identities).
+net = ["host", "module", "dep:purecrypto", "purecrypto/tls", "purecrypto/embedded-roots", "purecrypto/pkcs12", "dep:cacrt"]
 # `CompressionStream` / `DecompressionStream` (gzip / deflate / deflate-raw /
 # brotli)
 # over the pure-Rust `compcol` codecs (already in the tree through `rsurl`).
@@ -96,6 +97,9 @@ cli = ["std", "regex", "module", "host"]
 # dependencies are sibling pure-Rust crates, each behind an opt-in feature.
 [dependencies]
 purecrypto = { version = "0.10.6", optional = true, default-features = false, features = ["rng", "hash", "cipher", "linux-getrandom", "alloc", "kdf", "ec", "rsa", "der", "x509", "dh"] }
+# The CA bundle behind purecrypto's embedded roots (in the tree already through
+# `purecrypto/embedded-roots`), read directly for `tls.rootCertificates`.
+cacrt = { version = "0.1.4", optional = true, default-features = false }
 # Pure-Rust HTTP/1.1 + HTTP/2 client (TLS over purecrypto) behind `fetch`. The
 # default features add SSH / BitTorrent / IDN stacks `fetch` does not use.
 rsurl = { version = "0.1.22", optional = true, default-features = false, features = ["purecrypto-tls"] }

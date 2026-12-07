@@ -1,0 +1,13 @@
+starttls server: secure TLSv1.3 encrypted=true
+starttls server: got 100006 bytes: hello xxxx
+starttls client: plain reply "OK\n"
+starttls client: secureConnect authorized=true protocol=TLSv1.3 encrypted=true remotePort=true TLSSocket=true
+starttls client: end
+starttls client: close reply=echo:hello xxxx
+wrong name: error ERR_TLS_CERT_ALTNAME_INVALID
+connecting socket: secureConnect true 127.0.0.1 number
+connecting socket: end "bye"
+duplex: secureConnect true TLSv1.3
+duplex: end "bye"
+tls server ["secureConnection","secureConnection"]
+done

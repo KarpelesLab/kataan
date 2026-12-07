@@ -102,6 +102,23 @@ fn tls_and_https() {
     assert_eq!(run("tls.js"), expected("tls.js"));
 }
 
+/// Client certificates (`requestCert` / `rejectUnauthorized` / `ca` on the
+/// server, `key` + `cert` or a secure context on the client, over https
+/// too), PKCS#12 identities and their errors, session resumption
+/// (`'session'`, `session`, `isSessionReused`), `tls.rootCertificates`.
+#[test]
+fn tls_client_certificates_pfx_and_sessions() {
+    assert_eq!(run("tls-mtls.js"), expected("tls-mtls.js"));
+}
+
+/// TLS over an existing stream: STARTTLS upgrading both ends of a plain
+/// socket, `tls.connect({ socket })` over a socket still connecting and
+/// over a Duplex that is not a socket.
+#[test]
+fn tls_over_existing_streams() {
+    assert_eq!(run("tls-upgrade.js"), expected("tls-upgrade.js"));
+}
+
 /// readline over in-memory streams: line splitting, `question`, async
 /// iteration, the promise API, the cursor escapes.
 #[test]

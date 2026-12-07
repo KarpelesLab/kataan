@@ -2,3 +2,5 @@
 # every platform (Windows checkouts would otherwise turn them into CRLF).
 testdata/** text=auto eol=lf
 tests/** text=auto eol=lf
+# (Binary fixtures stay byte-exact.)
+testdata/**/*.pfx binary

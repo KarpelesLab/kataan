@@ -155,7 +155,7 @@ impl Write for NetStream {
 // ------------------------------------------------------------- errors
 
 /// A socket error, Node-shaped on the loop thread ([`error_value`]).
-struct NetError {
+pub(super) struct NetError {
     code: String,
     /// libuv's (negative) error number; 0 for none (TLS errors).
     errno: i32,
@@ -292,7 +292,7 @@ fn classify(e: &io::Error) -> (&'static str, i32, String) {
 /// The JavaScript error for `e`, with Node's message shape per syscall
 /// (`connect ECONNREFUSED 127.0.0.1:1`, `listen EADDRINUSE: address
 /// already in use :::80`, `getaddrinfo ENOTFOUND host`, `read ECONNRESET`).
-fn error_value(cx: &mut Ctx<'_>, e: &NetError) -> NanBox {
+pub(super) fn error_value(cx: &mut Ctx<'_>, e: &NetError) -> NanBox {
     let target = match (&e.address, e.port) {
         (Some(a), Some(p)) => alloc::format!(" {a}:{p}"),
         (Some(a), None) => alloc::format!(" {a}"),
@@ -333,7 +333,7 @@ fn error_value(cx: &mut Ctx<'_>, e: &NetError) -> NanBox {
 }
 
 /// A TLS engine error as Node / OpenSSL name it.
-fn tls_error(e: &purecrypto::tls::Error) -> NetError {
+pub(super) fn tls_error(e: &purecrypto::tls::Error) -> NetError {
     use purecrypto::tls::Error as E;
     let (code, desc) = match e {
         E::UnknownIssuer => (
@@ -343,11 +343,51 @@ fn tls_error(e: &purecrypto::tls::Error) -> NetError {
         E::CertificateExpired => ("CERT_HAS_EXPIRED", "certificate has expired"),
         E::CertificateRevoked => ("CERT_REVOKED", "certificate revoked"),
         E::BadCertificate => ("CERT_REJECTED", "certificate rejected"),
+        E::CertificateRequired => (
+            "ERR_SSL_PEER_DID_NOT_RETURN_A_CERTIFICATE",
+            "peer did not return a certificate",
+        ),
         E::AlertReceived(a) => {
-            return NetError::plain(
-                "ERR_SSL_TLSV1_ALERT",
-                &alloc::format!("TLS alert received from the peer: {a:?}"),
-            );
+            use purecrypto::tls::AlertDescription as A;
+            // OpenSSL's names for the alerts a peer sends most.
+            let (code, desc) = match a {
+                A::CertificateRequired => (
+                    "ERR_SSL_TLSV13_ALERT_CERTIFICATE_REQUIRED",
+                    "tlsv13 alert certificate required",
+                ),
+                A::BadCertificate => (
+                    "ERR_SSL_SSLV3_ALERT_BAD_CERTIFICATE",
+                    "sslv3 alert bad certificate",
+                ),
+                A::CertificateExpired => (
+                    "ERR_SSL_SSLV3_ALERT_CERTIFICATE_EXPIRED",
+                    "sslv3 alert certificate expired",
+                ),
+                A::CertificateUnknown => (
+                    "ERR_SSL_SSLV3_ALERT_CERTIFICATE_UNKNOWN",
+                    "sslv3 alert certificate unknown",
+                ),
+                A::HandshakeFailure => (
+                    "ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE",
+                    "sslv3 alert handshake failure",
+                ),
+                A::ProtocolVersion => (
+                    "ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION",
+                    "tlsv1 alert protocol version",
+                ),
+                A::NoApplicationProtocol => (
+                    "ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL",
+                    "tlsv1 alert no application protocol",
+                ),
+                A::Unknown(48) => ("ERR_SSL_TLSV1_ALERT_UNKNOWN_CA", "tlsv1 alert unknown ca"),
+                other => {
+                    return NetError::plain(
+                        "ERR_SSL_TLSV1_ALERT",
+                        &alloc::format!("TLS alert received from the peer: {other:?}"),
+                    );
+                }
+            };
+            return NetError::plain(code, desc);
         }
         other => {
             return NetError::plain(
@@ -361,7 +401,7 @@ fn tls_error(e: &purecrypto::tls::Error) -> NetError {
 
 /// A client's certificate verification failure, refined by the chain the
 /// server sent and the name it was checked against (OpenSSL's codes).
-fn cert_error(e: &purecrypto::tls::Error, chain: &[Vec<u8>], host: &str) -> NetError {
+pub(super) fn cert_error(e: &purecrypto::tls::Error, chain: &[Vec<u8>], host: &str) -> NetError {
     use purecrypto::tls::Error as E;
     use purecrypto::x509::Certificate;
     let self_issued = |der: &Vec<u8>| {
@@ -468,7 +508,7 @@ fn name_matches(c: &purecrypto::x509::Certificate, host: &str) -> bool {
 }
 
 /// What `getPeerCertificate()` shows of a certificate.
-struct CertInfo {
+pub(super) struct CertInfo {
     subject: Vec<(&'static str, String)>,
     issuer: Vec<(&'static str, String)>,
     alt: String,
@@ -523,7 +563,7 @@ fn cert_info(der: &[u8]) -> Option<CertInfo> {
 type Ends = (SocketAddr, SocketAddr);
 
 /// What a negotiated TLS session reports.
-struct SecureInfo {
+pub(super) struct SecureInfo {
     protocol: &'static str,
     alpn: Option<String>,
     cipher: Option<&'static str>,
@@ -531,6 +571,8 @@ struct SecureInfo {
     peer_cert: Option<(Vec<u8>, Option<CertInfo>)>,
     /// The server name the client asked for (server side).
     servername: Option<String>,
+    /// The handshake resumed an earlier session.
+    resumed: bool,
 }
 
 /// What a connection's threads report.
@@ -539,6 +581,8 @@ enum Ev {
     /// A Unix-domain socket connected (it has no addresses).
     ConnectPipe,
     Secure(Box<SecureInfo>),
+    /// A client got a resumable session (its `getSession()` token).
+    Session(Vec<u8>),
     Data(Vec<u8>),
     End,
     Drain,
@@ -649,7 +693,7 @@ std::thread_local! {
     static NEXT: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
-fn next_id() -> u64 {
+pub(super) fn next_id() -> u64 {
     NEXT.with(|n| {
         n.set(n.get() + 1);
         n.get()
@@ -663,10 +707,10 @@ struct Tls {
     eng: Mutex<Eng>,
 }
 
-struct Eng {
-    conn: purecrypto::tls::Connection,
+pub(super) struct Eng {
+    pub(super) conn: purecrypto::tls::Connection,
     /// Wire bytes the engine did not take yet.
-    pending: Vec<u8>,
+    pub(super) pending: Vec<u8>,
 }
 
 impl Tls {
@@ -681,7 +725,7 @@ type TlsResult<T> = Result<T, purecrypto::tls::Error>;
 
 impl Eng {
     /// Everything the engine wants to send.
-    fn take_out(&mut self) -> TlsResult<Vec<u8>> {
+    pub(super) fn take_out(&mut self) -> TlsResult<Vec<u8>> {
         let mut out = Vec::new();
         loop {
             let rec = self.conn.pop()?;
@@ -693,7 +737,7 @@ impl Eng {
     }
 
     /// Feeds `wire` to the engine (it may take a prefix per call).
-    fn feed(&mut self, wire: &[u8]) -> TlsResult<()> {
+    pub(super) fn feed(&mut self, wire: &[u8]) -> TlsResult<()> {
         self.pending.extend_from_slice(wire);
         let mut taken = 0;
         while taken < self.pending.len() {
@@ -708,7 +752,7 @@ impl Eng {
     }
 
     /// All the application data decrypted so far.
-    fn take_plain(&mut self) -> TlsResult<Vec<u8>> {
+    pub(super) fn take_plain(&mut self) -> TlsResult<Vec<u8>> {
         let mut out = Vec::new();
         loop {
             let app = self.conn.recv()?;
@@ -728,23 +772,27 @@ enum Mode {
 }
 
 /// A TLS client's options.
-struct ClientTls {
-    servername: String,
-    verify: bool,
+pub(super) struct ClientTls {
+    pub(super) servername: String,
+    pub(super) verify: bool,
     /// Trust anchors (DER) replacing the embedded roots.
     ca: Option<Vec<Vec<u8>>>,
     alpn: Vec<Vec<u8>>,
+    /// A client certificate chain and its key (mTLS).
+    identity: Option<(Vec<Vec<u8>>, purecrypto::tls::SigningKey)>,
+    /// A session to resume (`session` option).
+    session: Option<purecrypto::tls::ResumptionSession>,
 }
 
 /// purecrypto's embedded CA roots, parsed once per process.
-fn embedded_roots() -> purecrypto::tls::RootCertStore {
+pub(super) fn embedded_roots() -> purecrypto::tls::RootCertStore {
     static ROOTS: std::sync::OnceLock<purecrypto::tls::RootCertStore> = std::sync::OnceLock::new();
     ROOTS
         .get_or_init(purecrypto::tls::RootCertStore::with_embedded_roots)
         .clone()
 }
 
-fn client_config(t: &ClientTls) -> Result<purecrypto::tls::Config, NetError> {
+pub(super) fn client_config(t: &ClientTls) -> Result<purecrypto::tls::Config, NetError> {
     use purecrypto::tls::{Config, RootCertStore};
     let roots = if !t.verify {
         RootCertStore::new()
@@ -774,11 +822,17 @@ fn client_config(t: &ClientTls) -> Result<purecrypto::tls::Config, NetError> {
     if !t.alpn.is_empty() {
         b = b.alpn(t.alpn.clone());
     }
+    if let Some((chain, key)) = &t.identity {
+        b = b.identity(chain.clone(), key.clone());
+    }
+    if let Some(s) = &t.session {
+        b = b.resumption_session(s.clone());
+    }
     Ok(b.build())
 }
 
 /// The DER bodies of the PEM blocks labelled `label` in `pem`.
-fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
+pub(super) fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
     let begin = alloc::format!("-----BEGIN {label}-----");
     let end = alloc::format!("-----END {label}-----");
     let mut out = Vec::new();
@@ -796,7 +850,7 @@ fn pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
 }
 
 /// A PEM private key (PKCS#8, SEC1 or PKCS#1) as a handshake signing key.
-fn signing_key(pem: &str) -> Option<purecrypto::tls::SigningKey> {
+pub(super) fn signing_key(pem: &str) -> Option<purecrypto::tls::SigningKey> {
     use purecrypto::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
     use purecrypto::rsa::BoxedRsaPrivateKey;
     use purecrypto::tls::SigningKey;
@@ -818,14 +872,27 @@ fn signing_key(pem: &str) -> Option<purecrypto::tls::SigningKey> {
     None
 }
 
+/// Whether a server's handshake failed on the client's certificate chain.
+pub(super) fn refused_client_cert(e: &purecrypto::tls::Error) -> bool {
+    use purecrypto::tls::Error as E;
+    matches!(
+        e,
+        E::UnknownIssuer | E::CertificateExpired | E::CertificateRevoked | E::BadCertificate
+    )
+}
+
 /// Runs a TLS handshake to completion over `s`.
 /// `host`: the name a client checks the server's certificate against.
 fn handshake(eng: &mut Eng, s: &mut NetStream, host: Option<&str>) -> Result<(), NetError> {
     use purecrypto::tls::HandshakeStatus;
     let mut buf = alloc::vec![0u8; 16 * 1024];
     let fail = |eng: &mut Eng, s: &mut NetStream, e: &purecrypto::tls::Error| {
-        // Tell the peer why (the engine queued an alert), best effort.
-        if let Ok(out) = eng.take_out() {
+        // Tell the peer why (the engine queued an alert), best effort — except
+        // a client certificate a server refuses: Node verifies those after
+        // the handshake and just closes the connection.
+        if let Ok(out) = eng.take_out()
+            && !(host.is_none() && refused_client_cert(e))
+        {
             let _ = s.write_all(&out);
         }
         match host {
@@ -868,7 +935,7 @@ fn handshake(eng: &mut Eng, s: &mut NetStream, host: Option<&str>) -> Result<(),
     }
 }
 
-fn secure_info(conn: &purecrypto::tls::Connection) -> SecureInfo {
+pub(super) fn secure_info(conn: &purecrypto::tls::Connection) -> SecureInfo {
     let protocol = match conn.negotiated_version() {
         Some(purecrypto::tls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
         Some(_) => "TLSv1.2",
@@ -885,6 +952,7 @@ fn secure_info(conn: &purecrypto::tls::Connection) -> SecureInfo {
             .first()
             .map(|d| (d.clone(), cert_info(d))),
         servername: conn.peer_server_name().map(ToString::to_string),
+        resumed: conn.resumed(),
     }
 }
 
@@ -1072,6 +1140,12 @@ fn reader(
     loop {
         if let Some(t) = tls {
             let plain = t.lock().take_plain();
+            // (A client's tickets arrive after the handshake, read with the
+            // records around them.)
+            let session = t.lock().conn.take_session();
+            if let Some(s) = session {
+                ev.send(Box::new(Ev::Session(super::tls::store_session(s))));
+            }
             match plain {
                 Ok(p) if !p.is_empty() => {
                     if !deliver(p, &mut paced) {
@@ -1234,15 +1308,15 @@ fn write_queue(
 
 // ------------------------------------------------------------- JS glue
 
-fn arg(args: &[NanBox], i: usize) -> NanBox {
+pub(super) fn arg(args: &[NanBox], i: usize) -> NanBox {
     args.get(i).copied().unwrap_or(NanBox::undefined())
 }
 
-fn id_arg(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<u64, NanBox> {
+pub(super) fn id_arg(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<u64, NanBox> {
     Ok(cx.to_number(arg(args, 0))? as u64)
 }
 
-fn opt(cx: &mut Ctx<'_>, o: NanBox, k: &str) -> NanBox {
+pub(super) fn opt(cx: &mut Ctx<'_>, o: NanBox, k: &str) -> NanBox {
     if cx.is_object(o) {
         cx.get(o, k).unwrap_or(NanBox::undefined())
     } else {
@@ -1292,6 +1366,36 @@ fn cert_value(cx: &mut Ctx<'_>, d: &CertInfo) -> NanBox {
     o
 }
 
+/// `{ protocol, alpn, cipher, servername, resumed, cert, certInfo }` of a
+/// negotiated session.
+pub(super) fn secure_value(cx: &mut Ctx<'_>, info: SecureInfo) -> Result<NanBox, NanBox> {
+    let o = cx.new_object();
+    let p = cx.string(info.protocol);
+    cx.set(o, "protocol", p);
+    if let Some(a) = &info.alpn {
+        let v = cx.string(a);
+        cx.set(o, "alpn", v);
+    }
+    if let Some(c) = info.cipher {
+        let v = cx.string(c);
+        cx.set(o, "cipher", v);
+    }
+    if let Some(s) = &info.servername {
+        let v = cx.string(s);
+        cx.set(o, "servername", v);
+    }
+    cx.set(o, "resumed", NanBox::boolean(info.resumed));
+    if let Some((der, details)) = info.peer_cert {
+        let v = make_buffer(cx, der)?;
+        cx.set(o, "cert", v);
+        if let Some(d) = details {
+            let v = cert_value(cx, &d);
+            cx.set(o, "certInfo", v);
+        }
+    }
+    Ok(o)
+}
+
 /// Opens the event source of a connection whose events go to `cb` (on the
 /// loop thread) as `(kind, …)`: `("connect", local, remote)`, `("secure",
 /// info)`, `("data", buffer)`, `("end")`, `("drain")`, `("finish")`,
@@ -1319,30 +1423,13 @@ fn open_conn(cx: &mut Ctx<'_>, cb: NanBox) -> (u64, Conn) {
                     }
                     Ev::Secure(info) => {
                         let k = cx.string("secure");
-                        let o = cx.new_object();
-                        let p = cx.string(info.protocol);
-                        cx.set(o, "protocol", p);
-                        if let Some(a) = &info.alpn {
-                            let v = cx.string(a);
-                            cx.set(o, "alpn", v);
-                        }
-                        if let Some(c) = info.cipher {
-                            let v = cx.string(c);
-                            cx.set(o, "cipher", v);
-                        }
-                        if let Some(s) = &info.servername {
-                            let v = cx.string(s);
-                            cx.set(o, "servername", v);
-                        }
-                        if let Some((der, details)) = info.peer_cert {
-                            let v = make_buffer(cx, der)?;
-                            cx.set(o, "cert", v);
-                            if let Some(d) = details {
-                                let v = cert_value(cx, &d);
-                                cx.set(o, "certInfo", v);
-                            }
-                        }
+                        let o = secure_value(cx, *info)?;
                         alloc::vec![k, o]
+                    }
+                    Ev::Session(token) => {
+                        let k = cx.string("session");
+                        let v = make_buffer(cx, token)?;
+                        alloc::vec![k, v]
                     }
                     Ev::Data(bytes) => {
                         let k = cx.string("data");
@@ -1392,9 +1479,35 @@ fn open_conn(cx: &mut Ctx<'_>, cb: NanBox) -> (u64, Conn) {
     )
 }
 
+/// The DER certificates of the PEM strings in array `v` (`None` when `v` is
+/// `undefined` / `null`).
+pub(super) fn ca_list(cx: &mut Ctx<'_>, v: NanBox) -> Result<Option<Vec<Vec<u8>>>, NanBox> {
+    if v.is_undefined() || v.is_null() {
+        return Ok(None);
+    }
+    let mut ders = Vec::new();
+    for i in 0..cx.array_len(v).unwrap_or(0) {
+        let pem = cx.array_get(v, i);
+        let pem = cx.to_string(pem)?;
+        ders.extend(pem_blocks(&pem, "CERTIFICATE"));
+    }
+    Ok(Some(ders))
+}
+
+/// The strings of array `v` as bytes (ALPN protocol names).
+pub(super) fn string_list(cx: &mut Ctx<'_>, v: NanBox) -> Result<Vec<Vec<u8>>, NanBox> {
+    let mut out = Vec::new();
+    for i in 0..cx.array_len(v).unwrap_or(0) {
+        let p = cx.array_get(v, i);
+        out.push(cx.to_string(p)?.into_bytes());
+    }
+    Ok(out)
+}
+
 /// The TLS client options in `o` (`{ servername, rejectUnauthorized, ca,
-/// alpn }`), or `None` without TLS.
-fn client_tls(cx: &mut Ctx<'_>, o: NanBox) -> Result<Option<Box<ClientTls>>, NanBox> {
+/// alpn, key, cert, pfx, passphrase, session }`), or `None` without TLS.
+/// Throws on a client identity that does not load.
+pub(super) fn client_tls(cx: &mut Ctx<'_>, o: NanBox) -> Result<Option<Box<ClientTls>>, NanBox> {
     if !cx.is_object(o) {
         return Ok(None);
     }
@@ -1403,28 +1516,32 @@ fn client_tls(cx: &mut Ctx<'_>, o: NanBox) -> Result<Option<Box<ClientTls>>, Nan
     let verify = opt(cx, o, "rejectUnauthorized");
     let verify = verify.is_undefined() || cx.to_boolean(verify);
     let ca_v = opt(cx, o, "ca");
-    let ca = if ca_v.is_undefined() || ca_v.is_null() {
+    let mut ca = ca_list(cx, ca_v)?;
+    let alpn_v = opt(cx, o, "alpn");
+    let alpn = string_list(cx, alpn_v)?;
+    let ident = super::tls::identity(cx, o, false)?;
+    let mut extra_ca = Vec::new();
+    let identity = ident.map(|i| {
+        extra_ca = i.extra;
+        (i.chain, i.key)
+    });
+    if !extra_ca.is_empty() {
+        // (A PKCS#12 file's CA certificates are trusted too, as in Node.)
+        ca.get_or_insert_with(Vec::new).extend(extra_ca);
+    }
+    let session = opt(cx, o, "session");
+    let session = if session.is_undefined() || session.is_null() {
         None
     } else {
-        let mut ders = Vec::new();
-        for i in 0..cx.array_len(ca_v).unwrap_or(0) {
-            let pem = cx.array_get(ca_v, i);
-            let pem = cx.to_string(pem)?;
-            ders.extend(pem_blocks(&pem, "CERTIFICATE"));
-        }
-        Some(ders)
+        super::tls::find_session(&super::node::read_bytes(cx, session))
     };
-    let alpn_v = opt(cx, o, "alpn");
-    let mut alpn = Vec::new();
-    for i in 0..cx.array_len(alpn_v).unwrap_or(0) {
-        let p = cx.array_get(alpn_v, i);
-        alpn.push(cx.to_string(p)?.into_bytes());
-    }
     Ok(Some(Box::new(ClientTls {
         servername,
         verify,
         ca,
         alpn,
+        identity,
+        session,
     })))
 }
 
@@ -1466,7 +1583,7 @@ fn net_start(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         Mode::Plain
     } else {
         let cid = cx.to_number(ctx)? as u64;
-        match CONTEXTS.with(|m| m.borrow().get(&cid).cloned()) {
+        match context(cid) {
             Some(cfg) => Mode::Server(cfg),
             None => Mode::Plain,
         }
@@ -1905,69 +2022,6 @@ fn net_server_close(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox>
     Ok(NanBox::undefined())
 }
 
-/// `tlsContext({ key, cert, alpn })` — a server's secure context (its id);
-/// throws on a key or certificate that does not parse.
-fn tls_context(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
-    let o = arg(args, 0);
-    let fail = |cx: &mut Ctx<'_>, msg: &str, code: &str| {
-        let e = cx.error(msg);
-        let c = cx.string(code);
-        cx.set(e, "code", c);
-        e
-    };
-    let key = opt(cx, o, "key");
-    let cert = opt(cx, o, "cert");
-    if key.is_undefined() || cert.is_undefined() {
-        return Err(fail(
-            cx,
-            "A TLS server needs both a key and a certificate",
-            "ERR_TLS_MISSING_IDENTITY",
-        ));
-    }
-    let key = cx.to_string(key)?;
-    let cert = cx.to_string(cert)?;
-    let Some(sk) = signing_key(&key) else {
-        return Err(fail(
-            cx,
-            "error:1E08010C:DECODER routines::unsupported",
-            "ERR_OSSL_UNSUPPORTED",
-        ));
-    };
-    let chain = pem_blocks(&cert, "CERTIFICATE");
-    if chain.is_empty() {
-        return Err(fail(
-            cx,
-            "error:0480006C:PEM routines::no start line",
-            "ERR_OSSL_PEM_NO_START_LINE",
-        ));
-    }
-    let mut b = purecrypto::tls::Config::builder()
-        .tls_only()
-        .rng(Arc::new(purecrypto::rng::OsRng));
-    b = match b.try_identity(chain, sk) {
-        Ok(b) => b,
-        Err(_) => {
-            return Err(fail(
-                cx,
-                "error:05800074:x509 certificate routines::key values mismatch",
-                "ERR_OSSL_X509_KEY_VALUES_MISMATCH",
-            ));
-        }
-    };
-    let alpn_v = opt(cx, o, "alpn");
-    let mut alpn = Vec::new();
-    for i in 0..cx.array_len(alpn_v).unwrap_or(0) {
-        let p = cx.array_get(alpn_v, i);
-        alpn.push(cx.to_string(p)?.into_bytes());
-    }
-    if !alpn.is_empty() {
-        b = b.alpn(alpn);
-    }
-    let id = next_id();
-    CONTEXTS.with(|m| m.borrow_mut().insert(id, Arc::new(b.build())));
-    Ok(NanBox::number(id as f64))
-}
-
 /// `dnsLookup(host, family, onDone)` — resolves `host` on the I/O pool;
 /// `onDone(err, [[address, family], …])` (family 0: any).
 fn dns_lookup(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
@@ -2027,7 +2081,7 @@ fn dns_lookup(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 /// one of the networking modules).
 pub(super) fn install(cx: &mut Ctx<'_>, h: Handle) {
     type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> Result<NanBox, NanBox>;
-    let prims: [(&str, u32, Prim); 17] = [
+    let prims: [(&str, u32, Prim); 16] = [
         ("netConnect", 4, net_connect),
         ("netStart", 3, net_start),
         ("netDiscard", 1, net_discard),
@@ -2038,7 +2092,6 @@ pub(super) fn install(cx: &mut Ctx<'_>, h: Handle) {
         ("netNoDelay", 2, net_no_delay),
         ("netListen", 3, net_listen),
         ("netServerClose", 1, net_server_close),
-        ("tlsContext", 1, tls_context),
         ("dnsLookup", 3, dns_lookup),
         ("dnsQuery", 6, super::dns::dns_query),
         ("dnsSystemServers", 0, super::dns::dns_system_servers),
@@ -2064,4 +2117,17 @@ pub(super) fn install(cx: &mut Ctx<'_>, h: Handle) {
             cx.set(h, name, v);
         }
     }
+    super::tls::install(cx, h);
+}
+
+/// Registers a server's TLS configuration; returns its id.
+pub(super) fn add_context(cfg: purecrypto::tls::Config) -> u64 {
+    let id = next_id();
+    CONTEXTS.with(|m| m.borrow_mut().insert(id, Arc::new(cfg)));
+    id
+}
+
+/// The server TLS configuration `id` names.
+pub(super) fn context(id: u64) -> Option<Arc<purecrypto::tls::Config>> {
+    CONTEXTS.with(|m| m.borrow().get(&id).cloned())
 }

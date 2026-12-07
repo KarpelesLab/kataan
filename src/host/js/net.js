@@ -134,6 +134,9 @@ Socket.prototype._onNative = function (kind, a, b) {
     case "secure":
       if (this._onSecure) this._onSecure(a);
       break;
+    case "session":
+      if (this._onSession) this._onSession(a);
+      break;
     case "data":
       this.bytesRead += a.length;
       this._active();
