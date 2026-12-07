@@ -1021,6 +1021,60 @@ impl Interp {
         self.read_member(h, key)
     }
 
+    /// V8's message for the cycle `h` closes on the serialization `stack`:
+    /// where it starts, each property leading on, and the one closing it
+    /// (keys found by value, nothing runs).
+    fn json_cycle_message(&self, stack: &[Handle], h: Handle) -> String {
+        let ctor = |o: Handle| {
+            if self.realm.is_array(o) {
+                String::from("Array")
+            } else {
+                self.realm
+                    .message_ctor_name(o)
+                    .unwrap_or_else(|| String::from("Object"))
+            }
+        };
+        // The key of `holder` whose value is `v`: `property 'k'` / `index i`.
+        let link = |holder: Handle, v: Handle| -> String {
+            let target = NanBox::handle(v.to_raw());
+            if let Some(els) = self.realm.array_elements(holder)
+                && let Some(i) = els.iter().position(|e| *e == target)
+            {
+                return alloc::format!("index {i}");
+            }
+            let key = self
+                .realm
+                .own_property_names(holder)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|k| self.realm.plain_own_data(holder, k) == Some(target));
+            match key {
+                Some(k) => alloc::format!("property '{}'", crate::realm::key_display(&k)),
+                None => String::from("property '?'"),
+            }
+        };
+        let Some(start) = stack.iter().position(|&s| s == h) else {
+            return String::from("Converting circular structure to JSON");
+        };
+        let mut m = alloc::format!(
+            "Converting circular structure to JSON\n    --> starting at object with constructor '{}'",
+            ctor(h)
+        );
+        for w in stack[start..].windows(2) {
+            m.push_str(&alloc::format!(
+                "\n    |     {} -> object with constructor '{}'",
+                link(w[0], w[1]),
+                ctor(w[1])
+            ));
+        }
+        let last = *stack.last().unwrap_or(&h);
+        m.push_str(&alloc::format!(
+            "\n    --- {} closes the circle",
+            link(last, h)
+        ));
+        m
+    }
+
     /// The cycle check shared by objects and arrays: pushes `h` on the stack,
     /// or throws if it is already being serialized. The nesting is bounded by
     /// `max_json_depth` (a RangeError past it, as for any runaway recursion):
@@ -1037,7 +1091,8 @@ impl Interp {
             cx.stack[..JSON_STACK_SCAN].contains(&h) || cx.deep.contains(&h.to_raw())
         };
         if seen {
-            let m = self.new_str("Converting circular structure to JSON");
+            let m = self.json_cycle_message(&cx.stack, h);
+            let m = self.new_str(&m);
             return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
         }
         if cx.stack.len() >= self.realm.limits.max_json_depth || crate::stack::exhausted() {

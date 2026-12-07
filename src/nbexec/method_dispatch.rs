@@ -648,7 +648,8 @@ impl Interp {
                         Some(a) if !matches!(a.unpack(), Unpacked::Undefined) => {
                             let r = self.coerce_to_integer_or_infinity(*a)?;
                             if !(2.0..=36.0).contains(&r) {
-                                let m = self.new_str("toString() radix must be between 2 and 36");
+                                let m = self
+                                    .new_str("toString() radix argument must be between 2 and 36");
                                 return Err(ExecError::Throw(
                                     self.make_error(N_RANGE_ERROR, Some(m)),
                                 ));
@@ -924,9 +925,19 @@ impl Interp {
             // We gate on the flag so a *user* method named call/apply/bind/toString
             // inherited on a non-callable object (`new M().call()`,
             // `({}).toString()`) still resolves through the normal property lookup.
-            return Err(self.type_error(&alloc::format!(
-                "Function.prototype.{method} called on non-callable receiver"
-            )));
+            let m = match method {
+                "bind" => String::from("Bind must be called on a function"),
+                "apply" => {
+                    let this = recv;
+                    alloc::format!(
+                        "Function.prototype.apply was called on {}, which is {} and not a function",
+                        self.realm.message_object_text(this),
+                        self.realm.message_type_article(this)
+                    )
+                }
+                _ => alloc::format!("Function.prototype.{method} called on non-callable receiver"),
+            };
+            return Err(self.type_error(&m));
         }
 
         // --- generator iterator protocol (`next`/`return`) ---
@@ -1127,7 +1138,7 @@ impl Interp {
                 arg(0).as_handle().filter(|_| self.is_object_value(arg(0))),
                 arg(1).as_handle().filter(|_| self.is_object_value(arg(1))),
             ) else {
-                let m = self.new_str("Cannot create proxy with a non-object target or handler");
+                let m = self.new_str("Cannot create proxy with a non-object as target or handler");
                 return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
             };
             let proxy = self
@@ -1200,7 +1211,8 @@ impl Interp {
                         // then a RangeError unless it is in [2, 36].
                         let r = self.coerce_to_integer_or_infinity(arg(0))?;
                         if !(2.0..=36.0).contains(&r) {
-                            let m = self.new_str("toString() radix must be between 2 and 36");
+                            let m =
+                                self.new_str("toString() radix argument must be between 2 and 36");
                             return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
                         }
                         r as u32
@@ -1300,7 +1312,11 @@ impl Interp {
                         || n != trunc_toward_zero(n)
                         || !(0.0..=0x10_FFFF as f64).contains(&n)
                     {
-                        let m = self.new_str("Invalid code point");
+                        let m = alloc::format!(
+                            "Invalid code point {}",
+                            self.realm.message_key_text(num).unwrap_or_default()
+                        );
+                        let m = self.new_str(&m);
                         return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
                     }
                     let cp = n as u32;
@@ -2025,7 +2041,7 @@ impl Interp {
             // GroupBy: IsCallable(callbackfn) is checked *before* iterating the
             // items (so `Map.groupBy([], null)` throws even for an empty list).
             let cb = arg(1);
-            self.require_callable(cb, "Map.groupBy callback")?;
+            self.require_callable(cb)?;
             let pairs = self.group_by_pairs(arg(0), cb, false)?;
             let map = self.new_collection_object(false);
             for (key, item) in &pairs {
@@ -2320,7 +2336,15 @@ impl Interp {
                 let n = nf as usize;
                 let total = n.checked_mul(rope.len());
                 let max_string_len = self.realm.limits.max_string_len;
-                if nf < 0.0 || nf.is_infinite() || total.is_none_or(|t| t > max_string_len) {
+                if nf < 0.0 || nf.is_infinite() {
+                    let m = alloc::format!(
+                        "Invalid count value: {}",
+                        crate::realm::js_number_string(nf)
+                    );
+                    let m = self.new_str(&m);
+                    return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
+                }
+                if total.is_none_or(|t| t > max_string_len) {
                     return Err(self.string_length_error());
                 }
                 super::str_rope::repeat_rope(&rope, n)
@@ -2820,9 +2844,9 @@ impl Interp {
                         // Validate the form first (a bad form is a RangeError even
                         // for the empty string), then normalize per run.
                         if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
-                            let m = self.new_str(&alloc::format!(
-                                "The normalization form should be one of NFC, NFD, NFKC, NFKD. Got {form}."
-                            ));
+                            let m = self.new_str(
+                                "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
+                            );
                             return Err(ExecError::Throw(
                                 self.make_error(N_ERROR_BASE + 2, Some(m)),
                             ));
@@ -3002,7 +3026,7 @@ impl Interp {
                 // Read `length` first (its getter/coercion side effects happen),
                 // then check the callback. The scan reuses that one read.
                 let len = self.array_like_length(handle)?;
-                self.require_callable(arg(0), &alloc::format!("{method} callback"))?;
+                self.require_callable(arg(0))?;
                 return Ok(Some(self.array_iter_sparse(
                     method,
                     handle,
@@ -3103,7 +3127,7 @@ impl Interp {
                 && !matches!(arg(0).unpack(), Unpacked::Undefined)
                 && !self.is_callable_value(arg(0))
             {
-                return Err(self.type_error("comparefn must be a function"));
+                return Err(self.comparefn_error(arg(0)));
             }
             // ToLength(Get(O, "length")): the length is coerced through a JS
             // `valueOf`/`toString` (so an object length with a custom coercion is
@@ -3136,7 +3160,7 @@ impl Interp {
                     | "reduceRight"
                     | "flatMap"
             ) {
-                self.require_callable(arg(0), &alloc::format!("{method} callback"))?;
+                self.require_callable(arg(0))?;
             }
             // A length beyond the engine's array cap (e.g. `{length: Infinity}`,
             // whose ToLength is 2^53-1) cannot be materialized/allocated — throw a
@@ -3801,7 +3825,7 @@ impl Interp {
                 | "findLastIndex" | "reduce" | "reduceRight" => {
                     // `length` is read before IsCallable(callback) is checked.
                     let len = self.array_like_length(handle)?;
-                    self.require_callable(arg(0), &alloc::format!("{method} callback"))?;
+                    self.require_callable(arg(0))?;
                     return Ok(Some(self.array_iter_sparse(
                         method,
                         handle,
@@ -3920,7 +3944,7 @@ impl Interp {
                     | "reduceRight"
                     | "flatMap"
             ) {
-                self.require_callable(arg(0), &alloc::format!("{method} callback"))?;
+                self.require_callable(arg(0))?;
             }
             // Per spec the length-mutating methods finish with
             // Set(O, "length", …, Throw=true), which throws a TypeError when the
@@ -4655,7 +4679,7 @@ impl Interp {
                     // kValue is read live from the (possibly resized) buffer — not
                     // from a cached snapshot.
                     if let Some(len) = self.realm.typed_len(handle) {
-                        self.require_callable(f, "map callback")?;
+                        self.require_callable(f)?;
                         let dest = self.typed_species_create(handle, len)?;
                         self.root_hold(NanBox::handle(dest.to_raw()));
                         // A species result over an immutable buffer fails before any
@@ -4723,7 +4747,7 @@ impl Interp {
                     // resize/detach is observed), kept values collected, then the
                     // result is allocated via TypedArraySpeciesCreate(O, «kept»).
                     if self.realm.typed_kind(handle).is_some() {
-                        self.require_callable(f, "filter callback")?;
+                        self.require_callable(f)?;
                         let len = elems.len();
                         let mut out = Vec::new();
                         for i in 0..len {
@@ -5771,7 +5795,7 @@ impl Interp {
                         if !matches!(arg(0).unpack(), Unpacked::Undefined)
                             && !self.is_callable_value(arg(0))
                         {
-                            return Err(self.type_error("comparefn must be a function"));
+                            return Err(self.comparefn_error(arg(0)));
                         }
                         // Collect present elements: `HasProperty` then `[[Get]]`.
                         let mut items = Vec::new();
@@ -5928,7 +5952,7 @@ impl Interp {
                 // with the computed value either way.
                 "getOrInsertComputed" if self.realm.collection_is_set(handle) == Some(false) => {
                     self.guard_get_or_insert_key(handle, arg(0))?;
-                    self.require_callable(arg(1), "getOrInsertComputed callback")?;
+                    self.require_callable(arg(1))?;
                     let key = Self::canonicalize_collection_key(arg(0));
                     if let Some(v) = self.realm.collection_get(handle, key) {
                         return Ok(Some(v));
@@ -5946,7 +5970,7 @@ impl Interp {
                     let this_arg = arg(1);
                     // IsCallable(callbackfn) is checked before any iteration, so
                     // `new Map().forEach({})` on an empty collection still throws.
-                    self.require_callable(f, "Map.prototype.forEach callback")?;
+                    self.require_callable(f)?;
                     let coll = NanBox::handle(handle.to_raw());
                     let is_set = self.realm.collection_is_set(handle) == Some(true);
                     // LIVE iteration (mirrors the keys/values/entries iterator): a
@@ -6422,7 +6446,7 @@ impl Interp {
             };
             (depth, None, NanBox::undefined())
         } else {
-            self.require_callable(arg(0), "flatMap callback")?;
+            self.require_callable(arg(0))?;
             (1, Some(arg(0)), arg(1))
         };
         let a_v = self.array_species_create_in(handle, 0, true)?;
@@ -6466,7 +6490,7 @@ impl Interp {
         let f = args.first().copied().unwrap_or_else(NanBox::undefined);
         let this_arg = args.get(1).copied().unwrap_or_else(NanBox::undefined);
         let len = self.array_like_length(handle)?;
-        self.require_callable(f, &alloc::format!("{method} callback"))?;
+        self.require_callable(f)?;
         let is_map = method == "map";
         let a_v = self.array_species_create_in(handle, if is_map { len } else { 0 }, true)?;
         self.root_hold(a_v);
@@ -6764,7 +6788,7 @@ impl Interp {
             && !matches!(arg(0).unpack(), Unpacked::Undefined)
             && !self.is_callable_value(arg(0))
         {
-            return Err(self.type_error("comparefn must be a function"));
+            return Err(self.comparefn_error(arg(0)));
         }
         let len = self.array_like_length(handle)?;
         match method {
@@ -6948,7 +6972,7 @@ impl Interp {
                 // `comparefn` must be undefined or callable (checked first).
                 let cmp = arg(0);
                 if !matches!(cmp.unpack(), Unpacked::Undefined) && !self.is_callable_value(cmp) {
-                    return Err(self.type_error("comparefn must be a function"));
+                    return Err(self.comparefn_error(cmp));
                 }
                 // SortIndexedProperties: gather the *present* elements (holes and
                 // absent indices excluded), sort them, then write the sorted run
@@ -7269,7 +7293,7 @@ impl Interp {
             }
             _ => {}
         }
-        self.require_callable(f, &alloc::format!("{method} callback"))?;
+        self.require_callable(f)?;
         match method {
             "forEach" => {
                 let mut i = 0;
@@ -7543,9 +7567,9 @@ impl Interp {
             trunc_toward_zero(size)
         };
         let has = self.read_member(obj, "has")?;
-        self.require_callable(has, "set-like 'has'")?;
+        self.require_callable(has)?;
         let keys = self.read_member(obj, "keys")?;
-        self.require_callable(keys, "set-like 'keys'")?;
+        self.require_callable(keys)?;
         Ok((obj, int_size, has, keys))
     }
 

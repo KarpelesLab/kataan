@@ -219,16 +219,29 @@ impl Interp {
             | N_ATOMICS_COMPARE_EXCHANGE
             | N_ATOMICS_LOAD
             | N_ATOMICS_STORE => {
+                let not_int = |i: &mut Self| {
+                    let what = match arg(0).as_handle().map(Handle::from_raw) {
+                        Some(h) if i.realm.typed_kind(h).is_some() => alloc::format!(
+                            "[object {}]",
+                            i.realm
+                                .typed_kind(h)
+                                .and_then(|k| TYPED_ARRAY_KINDS.get(usize::from(k)))
+                                .map_or("TypedArray", |e| e.0)
+                        ),
+                        _ => i.realm.message_object_text(arg(0)),
+                    };
+                    i.type_error(&alloc::format!("{what} is not an integer typed array."))
+                };
                 let Some(ta) = arg(0).as_handle().map(Handle::from_raw) else {
-                    return Err(self.type_error("Atomics operand must be an integer TypedArray"));
+                    return Err(not_int(self));
                 };
                 let Some(kind) = self.realm.typed_kind(ta) else {
-                    return Err(self.type_error("Atomics operand must be an integer TypedArray"));
+                    return Err(not_int(self));
                 };
                 // Allowed: Int8/Uint8/Int16/Uint16/Int32/Uint32/BigInt64/BigUint64
                 // (not Uint8Clamped=2, Float32=7, Float64=8, Float16=11).
                 if matches!(kind, 2 | 7 | 8 | 11) {
-                    return Err(self.type_error("Atomics operand must be an integer TypedArray"));
+                    return Err(not_int(self));
                 }
                 // `ValidateIntegerTypedArray` also runs `ValidateTypedArray`: an
                 // already-detached (or out-of-bounds) view is a TypeError *before*
@@ -772,7 +785,11 @@ impl Interp {
                         // NumberToBigInt: only an exact integer converts; a
                         // fractional or non-finite value is a `RangeError`.
                         if !num.is_finite() || num != trunc_toward_zero(num) {
-                            let m = self.new_str("The number is not a safe integer");
+                            let m = alloc::format!(
+                                "The number {} cannot be converted to a BigInt because it is not an integer",
+                                crate::realm::js_number_string(num)
+                            );
+                            let m = self.new_str(&m);
                             return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
                         }
                         if num.abs() < 1.7e38 {
@@ -1187,7 +1204,7 @@ impl Interp {
                 // ToObject(O): `null`/`undefined` throws (a primitive coerces to a
                 // wrapper with no own enumerable keys, so it is left as-is here).
                 if matches!(arg(0).unpack(), Unpacked::Null | Unpacked::Undefined) {
-                    return Err(self.type_error("Object.keys called on null or undefined"));
+                    return Err(self.type_error("Cannot convert undefined or null to object"));
                 }
                 // A proxy with an `ownKeys` trap drives `Object.keys` itself.
                 if let Some(raw) = arg(0).as_handle()
@@ -1393,7 +1410,11 @@ impl Interp {
                 // step 1) — any other value (incl. `undefined` and primitives) is a
                 // TypeError.
                 if !matches!(arg(0).unpack(), Unpacked::Null) && !self.is_object_value(arg(0)) {
-                    return Err(self.type_error("Object prototype may only be an Object or null"));
+                    let m = alloc::format!(
+                        "Object prototype may only be an Object or null: {}",
+                        self.realm.message_object_text(arg(0))
+                    );
+                    return Err(self.type_error(&m));
                 }
                 let proto = arg(0).as_handle().map(Handle::from_raw);
                 let obj = self.realm.new_object_with_proto(proto);
@@ -1422,7 +1443,11 @@ impl Interp {
                 }
                 // The proto must be an Object or `null` (else a TypeError).
                 if !matches!(arg(1).unpack(), Unpacked::Null) && !self.is_object_value(arg(1)) {
-                    return Err(self.type_error("Object prototype may only be an Object or null"));
+                    let m = alloc::format!(
+                        "Object prototype may only be an Object or null: {}",
+                        self.realm.message_object_text(arg(1))
+                    );
+                    return Err(self.type_error(&m));
                 }
                 // Only an actual Object's prototype is set; a primitive `O` (a
                 // String/Symbol/BigInt heap value passes RequireObjectCoercible but
@@ -1431,9 +1456,27 @@ impl Interp {
                     let proto = arg(1).as_handle().map(Handle::from_raw);
                     // A failed [[SetPrototypeOf]] (a non-extensible object) throws.
                     if !self.set_proto_of(Handle::from_raw(raw), proto)? {
-                        return Err(self.type_error(
-                            "Object.setPrototypeOf: cannot set prototype of a non-extensible object",
-                        ));
+                        // (A prototype chain that would loop, or a
+                        // non-extensible object.)
+                        let mut cur = proto;
+                        let mut cyclic = false;
+                        for _ in 0..100_000 {
+                            let Some(p) = cur else { break };
+                            if p.to_raw() == raw {
+                                cyclic = true;
+                                break;
+                            }
+                            cur = self.realm.object_proto(p);
+                        }
+                        let m = if cyclic {
+                            alloc::string::String::from("Cyclic __proto__ value")
+                        } else {
+                            alloc::format!(
+                                "{} is not extensible",
+                                self.realm.message_object_text(arg(0))
+                            )
+                        };
+                        return Err(self.type_error(&m));
                     }
                 }
                 arg(0)
@@ -1511,11 +1554,11 @@ impl Interp {
             N_OBJECT_GROUP_BY => {
                 // RequireObjectCoercible(items): a `null`/`undefined` is a TypeError.
                 if matches!(arg(0).unpack(), Unpacked::Null | Unpacked::Undefined) {
-                    return Err(self.type_error("Object.groupBy called on null or undefined"));
+                    return Err(self.type_error("Cannot convert undefined or null to object"));
                 }
                 // IsCallable(callbackfn) is checked *before* iterating.
                 let cb = arg(1);
-                self.require_callable(cb, "Object.groupBy callback")?;
+                self.require_callable(cb)?;
                 let pairs = self.group_by_pairs(arg(0), cb, true)?;
                 // The result is a null-prototype object; group keys are property keys
                 // (ToPropertyKey — a Symbol key stays a Symbol).
@@ -1922,7 +1965,11 @@ impl Interp {
                 let obj = self.reflect_object_target(arg(0), "setPrototypeOf")?;
                 // The proto must be an Object or `null`, else a TypeError.
                 if !matches!(arg(1).unpack(), Unpacked::Null) && !self.is_object_value(arg(1)) {
-                    return Err(self.type_error("Object prototype may only be an Object or null"));
+                    let m = alloc::format!(
+                        "Object prototype may only be an Object or null: {}",
+                        self.realm.message_object_text(arg(1))
+                    );
+                    return Err(self.type_error(&m));
                 }
                 let proto = arg(1).as_handle().map(Handle::from_raw);
                 // Returns the boolean [[SetPrototypeOf]] result (false on a
@@ -1946,7 +1993,12 @@ impl Interp {
                     .as_handle()
                     .is_some_and(|r| self.is_callable(Handle::from_raw(r)))
                 {
-                    return Err(self.type_error("Reflect.apply target is not a function"));
+                    let m = alloc::format!(
+                        "Function.prototype.apply was called on {}, which is {} and not a function",
+                        self.realm.message_object_text(arg(0)),
+                        self.realm.message_type_article(arg(0))
+                    );
+                    return Err(self.type_error(&m));
                 }
                 let list = self.create_list_from_array_like(arg(2))?;
                 // (A tail call: nothing is held after it, so a VM target may
@@ -1957,7 +2009,11 @@ impl Interp {
             N_REFLECT_CONSTRUCT => {
                 // `target` must be a constructor.
                 if !self.is_constructor_value(arg(0)) {
-                    return Err(self.type_error("Reflect.construct target is not a constructor"));
+                    let m = alloc::format!(
+                        "{} is not a constructor",
+                        self.realm.message_object_text(arg(0))
+                    );
+                    return Err(self.type_error(&m));
                 }
                 // `newTarget` defaults to `target` only when the argument is *absent*
                 // — a **present** `undefined` (`Reflect.construct(f, [], undefined)`)
@@ -2068,9 +2124,7 @@ impl Interp {
             }
             N_OBJECT_GET_OWN_NAMES => {
                 if matches!(arg(0).unpack(), Unpacked::Null | Unpacked::Undefined) {
-                    return Err(
-                        self.type_error("Object.getOwnPropertyNames called on null or undefined")
-                    );
+                    return Err(self.type_error("Cannot convert undefined or null to object"));
                 }
                 #[cfg(all(feature = "module", feature = "std"))]
                 if let Some(raw) = arg(0).as_handle() {
@@ -2111,9 +2165,7 @@ impl Interp {
             // properties (recovered from their `\0sym:{id}` internal names).
             N_OBJECT_GET_OWN_SYMBOLS => {
                 if matches!(arg(0).unpack(), Unpacked::Null | Unpacked::Undefined) {
-                    return Err(
-                        self.type_error("Object.getOwnPropertySymbols called on null or undefined")
-                    );
+                    return Err(self.type_error("Cannot convert undefined or null to object"));
                 }
                 #[cfg(all(feature = "module", feature = "std"))]
                 if let Some(raw) = arg(0).as_handle() {
@@ -2168,7 +2220,7 @@ impl Interp {
             }
             N_OBJECT_VALUES => {
                 if matches!(arg(0).unpack(), Unpacked::Null | Unpacked::Undefined) {
-                    return Err(self.type_error("Object.values called on null or undefined"));
+                    return Err(self.type_error("Cannot convert undefined or null to object"));
                 }
                 // A plain data object: its values straight from the slots.
                 if let Some(h) = arg(0).as_handle().map(Handle::from_raw)
@@ -2253,7 +2305,7 @@ impl Interp {
                 // ToObject(target): `null`/`undefined` throws; a primitive is boxed
                 // to its wrapper object (the return value is that object).
                 if matches!(arg(0).unpack(), Unpacked::Null | Unpacked::Undefined) {
-                    return Err(self.type_error("Object.assign target is null or undefined"));
+                    return Err(self.type_error("Cannot convert undefined or null to object"));
                 }
                 let target = self.coerce_to_object(arg(0));
                 if let Some(t) = target.as_handle().map(Handle::from_raw) {
@@ -2322,7 +2374,7 @@ impl Interp {
             }
             N_OBJECT_ENTRIES => {
                 if matches!(arg(0).unpack(), Unpacked::Null | Unpacked::Undefined) {
-                    return Err(self.type_error("Object.entries called on null or undefined"));
+                    return Err(self.type_error("Cannot convert undefined or null to object"));
                 }
                 // A proxy: per-key `[[GetOwnProperty]]` (descriptor trap) interleaved
                 // with the enumerable key's `[[Get]]` (get trap), in spec order.
@@ -2403,7 +2455,7 @@ impl Interp {
                 let map_fn = arg(1);
                 let has_map = !matches!(map_fn.unpack(), Unpacked::Undefined);
                 if has_map {
-                    self.require_callable(map_fn, "Array.from mapFn")?;
+                    self.require_callable(map_fn)?;
                 }
                 let this_arg = arg(2);
                 // Step 3: items is ToObject'd — `null`/`undefined` is a TypeError.
@@ -2446,7 +2498,10 @@ impl Interp {
                                 .as_handle()
                                 .is_some_and(|r| self.is_callable(Handle::from_raw(r)))
                         {
-                            return Err(self.type_error("items[Symbol.iterator] is not a function"));
+                            return Err(self.type_error(
+                                "%Array%.from requires that the property of the first argument, \
+                                 items[Symbol.iterator], when exists, be a function",
+                            ));
                         }
                         using_iterator = found;
                         let has_iter = using_iterator.is_some();
@@ -3198,7 +3253,7 @@ impl Interp {
                 // RequireObjectCoercible + GetIterator: `null`/`undefined`/a
                 // non-iterable throws a TypeError (propagated, not swallowed).
                 if matches!(arg(0).unpack(), Unpacked::Null | Unpacked::Undefined) {
-                    return Err(self.type_error("Object.fromEntries called on null or undefined"));
+                    return Err(self.type_error("Cannot convert undefined or null to object"));
                 }
                 let obj = self.realm.new_object();
                 // AddEntriesFromIterable: iterate lazily; each entry must be an
@@ -3217,7 +3272,11 @@ impl Interp {
                 while let Some(entry) = sc.step(it, next)? {
                     if !sc.is_object_value(entry) {
                         let _ = sc.iterator_close(it);
-                        return Err(sc.type_error("Object.fromEntries entry is not an object"));
+                        let m = alloc::format!(
+                            "Iterator value {} is not an entry object",
+                            sc.realm.message_object_text(entry)
+                        );
+                        return Err(sc.type_error(&m));
                     }
                     let eh = entry.as_handle().map(Handle::from_raw).unwrap();
                     let k = match sc.read_member(eh, "0") {

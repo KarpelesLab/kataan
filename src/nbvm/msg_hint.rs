@@ -356,10 +356,13 @@ pub fn fix_message(realm: &mut Realm, err: Handle, site: u64) {
     };
     let named = |h: &MsgHint, what: &str| {
         msg == what
-            || (!h.key.is_empty() && msg.strip_suffix(what).is_some_and(|k| k == alloc::format!("{} ", h.key)))
+            || (!h.key.is_empty()
+                && msg
+                    .strip_suffix(what)
+                    .is_some_and(|k| k == alloc::format!("{} ", h.key)))
     };
-    let fixed = if let Some(h) = innermost(&hints, pc, &[HintKind::Call])
-        .filter(|h| named(h, "is not a function"))
+    let fixed = if let Some(h) =
+        innermost(&hints, pc, &[HintKind::Call]).filter(|h| named(h, "is not a function"))
     {
         Some(alloc::format!("{} is not a function", h.text))
     } else if let Some(h) = innermost(&hints, pc, &[HintKind::Construct])
@@ -367,7 +370,11 @@ pub fn fix_message(realm: &mut Realm, err: Handle, site: u64) {
     {
         Some(alloc::format!("{} is not a constructor", h.text))
     } else if msg.ends_with(NOT_ITERABLE_TAIL) {
-        let kinds = [HintKind::Iterate, HintKind::IterateCall, HintKind::SpreadArg];
+        let kinds = [
+            HintKind::Iterate,
+            HintKind::IterateCall,
+            HintKind::SpreadArg,
+        ];
         innermost(&hints, pc, &kinds).map(|h| {
             if h.kind == HintKind::SpreadArg {
                 match msg.strip_suffix(NOT_ITERABLE_TAIL) {
@@ -396,7 +403,11 @@ pub fn fix_message(realm: &mut Realm, err: Handle, site: u64) {
         && let Some(h) = innermost(&hints, pc, &[HintKind::Destructure])
     {
         let text: &str = if h.text.is_empty() {
-            if what == "null" { "object null" } else { "undefined" }
+            if what == "null" {
+                "object null"
+            } else {
+                "undefined"
+            }
         } else {
             &h.text
         };

@@ -69,12 +69,12 @@ mod iter_helper;
 #[cfg(all(feature = "jit", jit_native))]
 mod jit_tier;
 mod math_fast;
+pub mod msg_hint;
 pub(crate) mod native_call;
 pub(crate) mod num_switch;
 pub mod objlit;
 mod private_ops;
 mod proxy_ops;
-pub mod msg_hint;
 pub mod source_map;
 pub mod srcpos;
 pub mod stack_trace;
@@ -3371,25 +3371,28 @@ fn private_parts(
 }
 
 /// The brand check of a private access: `TypeError` unless `h` has `key`.
-fn private_brand(ctx: &mut Ctx, h: Handle, key: &str) -> Result<(), VmError> {
+fn private_brand(ctx: &mut Ctx, h: Handle, key: &str, write: bool) -> Result<(), VmError> {
     if ctx.realm.has_own(h, key) {
         return Ok(());
     }
     let name = key.split('@').next().unwrap_or("").trim_start_matches('\0');
-    let e = vm_error(
-        ctx,
-        "TypeError",
-        &alloc::format!(
-            "Cannot access private member {name} from an object whose class did not declare it"
-        ),
-    );
+    let m = if write {
+        alloc::format!(
+            "Cannot write private member {name} to an object whose class did not declare it"
+        )
+    } else {
+        alloc::format!(
+            "Cannot read private member {name} from an object whose class did not declare it"
+        )
+    };
+    let e = vm_error(ctx, "TypeError", &m);
     Err(VmError::Thrown(e))
 }
 
 /// `o.#k` (PrivateGet).
 fn private_get(ctx: &mut Ctx, funcs: &[FnProto], o: NanBox, k: NanBox) -> Result<NanBox, VmError> {
     let (h, key, kind) = private_parts(ctx, o, k)?;
-    private_brand(ctx, h, key.as_str())?;
+    private_brand(ctx, h, key.as_str(), false)?;
     if kind == PRIV_ACCESSOR {
         let g = ctx
             .realm
@@ -3420,7 +3423,7 @@ fn private_set(
     v: NanBox,
 ) -> Result<(), VmError> {
     let (h, key, kind) = private_parts(ctx, o, k)?;
-    private_brand(ctx, h, key.as_str())?;
+    private_brand(ctx, h, key.as_str(), true)?;
     match kind {
         PRIV_METHOD => {
             let e = vm_error(ctx, "TypeError", "Private method is not writable");
@@ -5265,11 +5268,11 @@ fn make_class(ctx: &mut Ctx, f: NanBox, sup: Option<NanBox>) -> Result<NanBox, V
             ctx.realm.set_object_proto(proto, None);
         } else {
             if !vm_is_constructor(ctx, s) {
-                let e = vm_error(
-                    ctx,
-                    "TypeError",
-                    "Class extends value is not a constructor or null",
+                let m = alloc::format!(
+                    "Class extends value {} is not a constructor or null",
+                    ctx.realm.message_object_text(s)
                 );
+                let e = vm_error(ctx, "TypeError", &m);
                 return Err(VmError::Thrown(e));
             }
             let pp = if s
@@ -5296,11 +5299,11 @@ fn make_class(ctx: &mut Ctx, f: NanBox, sup: Option<NanBox>) -> Result<NanBox, V
                         .set_object_proto(proto, pp.as_handle().map(Handle::from_raw));
                 }
                 _ => {
-                    let e = vm_error(
-                        ctx,
-                        "TypeError",
-                        "Class extends value does not have valid prototype property",
+                    let m = alloc::format!(
+                        "Class extends value does not have valid prototype property {}",
+                        ctx.realm.message_object_text(pp)
                     );
+                    let e = vm_error(ctx, "TypeError", &m);
                     return Err(VmError::Thrown(e));
                 }
             }
@@ -5464,7 +5467,7 @@ fn vm_construct(
             let e = vm_error(
                 ctx,
                 "ReferenceError",
-                "Must call super constructor in derived class before returning",
+                "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
             );
             return Err(VmError::Thrown(e));
         }
@@ -9902,11 +9905,8 @@ fn coerce_bigint_typed_write(
                     match crate::bignum::BigInt::from_str_radix(body, radix) {
                         Some(b) => b,
                         None => {
-                            return Err(make_error(
-                                realm,
-                                "SyntaxError",
-                                "Cannot convert string to a BigInt",
-                            ));
+                            let m = alloc::format!("Cannot convert {s} to a BigInt");
+                            return Err(make_error(realm, "SyntaxError", &m));
                         }
                     }
                 }
@@ -15674,11 +15674,8 @@ fn vm_array_from(ctx: &mut Ctx, funcs: &[FnProto], args: &[NanBox]) -> Result<Na
             .map(Handle::from_raw)
             .is_some_and(|h| ctx.realm.is_vm_function(h) || ctx.realm.is_callable_cell(h))
     {
-        return Err(VmError::Thrown(vm_error(
-            ctx,
-            "TypeError",
-            "Array.from mapFn is not a function",
-        )));
+        let m = alloc::format!("{} is not a function", ctx.realm.message_value_desc(map_fn));
+        return Err(VmError::Thrown(vm_error(ctx, "TypeError", &m)));
     }
     // items is ToObject'd — null/undefined is a TypeError.
     if matches!(items_box.unpack(), Unpacked::Undefined | Unpacked::Null) {
@@ -15784,7 +15781,7 @@ fn vm_object_kv(
         let e = vm_error(
             ctx,
             "TypeError",
-            "Object.keys/values/entries called on null or undefined",
+            "Cannot convert undefined or null to object",
         );
         return Err(VmError::Thrown(e));
     }
@@ -21679,7 +21676,11 @@ impl Compiler {
                 .map(|(n, _)| n.clone())
         });
         if let Some(name) = name {
-            let name = if name == THIS_NAME { String::from("this") } else { name };
+            let name = if name == THIS_NAME {
+                String::from("this")
+            } else {
+                name
+            };
             self.note_hint(msg_hint::HintKind::Tdz, start, name.into(), "".into());
         }
     }
@@ -21719,7 +21720,12 @@ impl Compiler {
         if self.pattern_depth == 1 && !defaulted {
             let start = self.ops.len();
             self.ops.push(Op::RequireObjectCoercible { src, key: None });
-            self.note_hint(msg_hint::HintKind::Destructure, start, text.unwrap_or_default(), key);
+            self.note_hint(
+                msg_hint::HintKind::Destructure,
+                start,
+                text.unwrap_or_default(),
+                key,
+            );
         } else {
             self.ops.push(Op::RequireObjectCoercible {
                 src,
@@ -24354,7 +24360,9 @@ impl Compiler {
     /// since `start` (a call's result names its callee).
     fn note_iter_hint(&mut self, start: usize, e: &Expr) {
         let (kind, text) = match e {
-            Expr::Call { callee, .. } => (msg_hint::HintKind::IterateCall, msg_hint::expr_text(callee)),
+            Expr::Call { callee, .. } => {
+                (msg_hint::HintKind::IterateCall, msg_hint::expr_text(callee))
+            }
             _ => (msg_hint::HintKind::Iterate, msg_hint::expr_text(e)),
         };
         if let Some(text) = text {

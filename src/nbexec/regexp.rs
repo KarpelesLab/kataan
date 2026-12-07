@@ -1279,9 +1279,7 @@ impl Interp {
     /// A catchable `SyntaxError` for an invalid `/pattern/flags`.
     #[cfg(feature = "regex")]
     fn regexp_syntax_error(&mut self, pat: &str, flags: &str) -> NanBox {
-        let m = self.new_str(&alloc::format!(
-            "Invalid regular expression: /{pat}/{flags}"
-        ));
+        let m = self.new_str(&regexp_syntax_message(pat, flags));
         self.make_error(N_SYNTAX_ERROR, Some(m))
     }
 
@@ -2727,4 +2725,72 @@ pub(crate) fn regexp_method_name(name: &[u8]) -> Option<&'static str> {
         b"split" => "split",
         _ => return None,
     })
+}
+
+/// The message of the `SyntaxError` for the invalid `/pattern/flags`, as
+/// V8 words it: `Invalid flags supplied to RegExp constructor 'zz'`, or
+/// `Invalid regular expression: /(/: Unterminated group` (the reason when
+/// the engine's names one V8 has).
+#[cfg(feature = "regex")]
+pub(crate) fn regexp_syntax_message(pat: &str, flags: &str) -> String {
+    let Err(e) = crate::regex::Regex::new(pat, flags) else {
+        return alloc::format!("Invalid regular expression: /{pat}/{flags}");
+    };
+    let why = alloc::string::ToString::to_string(&e);
+    let why = why
+        .strip_prefix("invalid regular expression: ")
+        .unwrap_or(&why);
+    if why.starts_with("duplicate flag")
+        || why.starts_with("unknown flag")
+        || why.contains("`u` and `v`")
+    {
+        return alloc::format!("Invalid flags supplied to RegExp constructor '{flags}'");
+    }
+    let reason = [
+        ("unterminated group", "Unterminated group"),
+        ("unterminated look", "Unterminated group"),
+        ("unterminated inline modifier group", "Unterminated group"),
+        ("unexpected `)`", "Unmatched ')'"),
+        ("nothing to repeat", "Nothing to repeat"),
+        (
+            "range out of order (low",
+            "Range out of order in character class",
+        ),
+        (
+            "class set range out of order",
+            "Range out of order in character class",
+        ),
+        (
+            "quantifier range out of order",
+            "numbers out of order in {} quantifier",
+        ),
+        (
+            "unterminated character class",
+            "Unterminated character class",
+        ),
+        ("trailing backslash", "\\ at end of pattern"),
+        ("lone `{`", "Lone quantifier brackets"),
+        ("invalid group extension", "Invalid group"),
+        ("invalid identity escape", "Invalid escape"),
+        ("invalid decimal escape", "Invalid decimal escape"),
+        ("invalid class set escape", "Invalid escape"),
+        ("`\\u{", "Invalid Unicode escape"),
+        ("property escape", "Invalid property name"),
+        (
+            "duplicate capture group name",
+            "Duplicate capture group name",
+        ),
+        ("capture group name", "Invalid capture group name"),
+        (
+            "named backreference to undefined group",
+            "Invalid named capture referenced",
+        ),
+    ]
+    .iter()
+    .find(|(k, _)| why.contains(k))
+    .map(|(_, r)| *r);
+    match reason {
+        Some(r) => alloc::format!("Invalid regular expression: /{pat}/{flags}: {r}"),
+        None => alloc::format!("Invalid regular expression: /{pat}/{flags}"),
+    }
 }

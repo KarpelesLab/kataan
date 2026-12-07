@@ -398,7 +398,10 @@ impl Interp {
     ) -> Result<Handle, ExecError> {
         let result = result?;
         let Some(rh) = self.as_object_handle(result) else {
-            return Err({ let m = self.realm.iter_result_message(result); self.type_error(&m) });
+            return Err({
+                let m = self.realm.iter_result_message(result);
+                self.type_error(&m)
+            });
         };
         let done = self.read_member(rh, "done")?;
         let done = self.realm.truthy(done);
@@ -515,7 +518,10 @@ impl Interp {
         // An absent `value` is not passed (step 9.a calls `return` bare).
         let result = self.call_with_this(method, iter_val, value.as_slice())?;
         if self.as_object_handle(result).is_none() {
-            return Err({ let m = self.realm.iter_result_message(result); self.type_error(&m) });
+            return Err({
+                let m = self.realm.iter_result_message(result);
+                self.type_error(&m)
+            });
         }
         self.async_from_sync_continuation_with(iter, Ok(result), is_throw)
     }

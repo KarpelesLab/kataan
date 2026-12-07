@@ -243,6 +243,7 @@ impl Interp {
             parse: m.parse,
         };
         let value = self.json_parse_run(&mut p);
+        let value = self.json_v8_syntax(value, src);
         // Back into the memo, the stacks emptied (an error leaves values
         // on them).
         p.vals.clear();
@@ -255,6 +256,34 @@ impl Interp {
         m.buf = p.buf;
         self.json_parse_memo = Some(m);
         value
+    }
+
+    /// `r`, a parse of `src`, with its `SyntaxError` worded as V8's
+    /// (`super::json_msg`).
+    #[cold]
+    pub(crate) fn json_v8_syntax<T>(
+        &mut self,
+        r: Result<T, ExecError>,
+        src: &[u8],
+    ) -> Result<T, ExecError> {
+        let Err(ExecError::Throw(e)) = &r else {
+            return r;
+        };
+        let Some(h) = e.as_handle().map(Handle::from_raw) else {
+            return r;
+        };
+        let ours = self
+            .realm
+            .plain_own_data(h, "message")
+            .and_then(|m| m.as_handle())
+            .and_then(|m| self.realm.string_value(Handle::from_raw(m)))
+            .is_some_and(|m| m.contains("JSON") || m.starts_with("Expected"));
+        if ours && let Some(m) = super::json_msg::syntax_message(src) {
+            let m = self.realm.new_string(&m);
+            self.realm
+                .set_property(h, "message", NanBox::handle(m.to_raw()));
+        }
+        r
     }
 
     /// The whole text at `p`: one JSON value plus optional whitespace.
@@ -441,6 +470,7 @@ impl Interp {
                 Err(self.json_error("Unexpected token in JSON"))
             }
         });
+        let r = self.json_v8_syntax(r, src);
         p.vals.clear();
         p.buf.clear();
         m.caches = p.caches;

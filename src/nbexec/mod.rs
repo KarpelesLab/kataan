@@ -3209,6 +3209,7 @@ pub(crate) use iterator::{realm_builtin_entry_step, realm_builtin_iter_step};
 mod dataview_fast;
 mod error_stack;
 mod json;
+mod json_msg;
 mod json_parse;
 mod method_dispatch;
 #[cfg(all(feature = "jit", jit_native))]
@@ -10520,7 +10521,12 @@ impl crate::nbvm::VmHost for Interp {
             })
             .map_err(exec_to_host)?;
         if strict && !result {
-            let m = self.new_str("Cannot delete property of a non-configurable object");
+            let m = alloc::format!(
+                "Cannot delete property '{}' of {}",
+                self.realm.message_key_text(key).unwrap_or_default(),
+                self.realm.message_object_text(obj)
+            );
+            let m = self.new_str(&m);
             return Err(crate::nbvm::HostError::Thrown(
                 self.make_error(N_TYPE_ERROR, Some(m)),
             ));

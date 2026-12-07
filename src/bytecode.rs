@@ -1374,7 +1374,11 @@ pub fn serialize_in(protos: &[FnProto], order: ByteOrder) -> Vec<u8> {
         out.buf[at..at + 4].copy_from_slice(&order.u32_bytes(body_len));
         w_bytes(p.positions.bytes(), &mut out);
         // (`ORIGIN_HINTS` set: the message hints follow the origin.)
-        let hinted = if p.msg_hints.is_empty() { 0 } else { ORIGIN_HINTS };
+        let hinted = if p.msg_hints.is_empty() {
+            0
+        } else {
+            ORIGIN_HINTS
+        };
         match &p.origin {
             None => w_u8(hinted, &mut out),
             Some(o) if prev_origin.is_some_and(|q| alloc::rc::Rc::ptr_eq(q, o) || **q == **o) => {

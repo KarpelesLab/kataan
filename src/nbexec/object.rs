@@ -54,10 +54,11 @@ impl Interp {
     }
 
     /// Throws a `TypeError` if `handle` is a revoked proxy (used to guard every
-    /// proxy operation).
-    pub(crate) fn guard_revoked(&mut self, handle: Handle) -> Result<(), ExecError> {
+    /// proxy operation; `trap` names the operation, as V8's message does).
+    pub(crate) fn guard_revoked(&mut self, handle: Handle, trap: &str) -> Result<(), ExecError> {
         if self.realm.proxy_revoked(handle) {
-            let m = self.new_str("Cannot perform operation on a revoked proxy");
+            let m = alloc::format!("Cannot perform '{trap}' on a proxy that has been revoked");
+            let m = self.new_str(&m);
             return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
         }
         Ok(())
@@ -95,7 +96,7 @@ impl Interp {
                 return Ok(false);
             };
             let h = Handle::from_raw(raw);
-            self.guard_revoked(h)?;
+            self.guard_revoked(h, "IsArray")?;
             if let Some((target, _)) = self.realm.proxy_at(h) {
                 cur = NanBox::handle(target.to_raw());
                 continue;
@@ -295,7 +296,7 @@ impl Interp {
         #[cfg(all(feature = "module", feature = "std"))]
         self.namespace_binding_tdz(obj, key)?;
         if let Some((target, handler)) = self.realm.proxy_at(obj) {
-            self.guard_revoked(obj)?;
+            self.guard_revoked(obj, "getOwnPropertyDescriptor")?;
             if let Some(trap) = self.proxy_trap(handler, "getOwnPropertyDescriptor")? {
                 let key_v = self.key_to_value(key);
                 let handler_box = NanBox::handle(handler.to_raw());
@@ -427,7 +428,7 @@ impl Interp {
     /// `isExtensible` trap (or forwarding to the target).
     pub(crate) fn is_extensible_of(&mut self, obj: Handle) -> Result<NanBox, ExecError> {
         if let Some((target, handler)) = self.realm.proxy_at(obj) {
-            self.guard_revoked(obj)?;
+            self.guard_revoked(obj, "isExtensible")?;
             if let Some(trap) = self.proxy_trap(handler, "isExtensible")? {
                 let handler_box = NanBox::handle(handler.to_raw());
                 let r = self.call_audited(trap, handler_box, &[NanBox::handle(target.to_raw())])?;
@@ -456,7 +457,7 @@ impl Interp {
     /// `getPrototypeOf` trap (else forwarding to the target / reading the link).
     pub(crate) fn get_proto_of(&mut self, obj: Handle) -> Result<NanBox, ExecError> {
         if let Some((target, handler)) = self.realm.proxy_at(obj) {
-            self.guard_revoked(obj)?;
+            self.guard_revoked(obj, "getPrototypeOf")?;
             if let Some(trap) = self.proxy_trap(handler, "getPrototypeOf")? {
                 let handler_box = NanBox::handle(handler.to_raw());
                 let r = self.call_audited(trap, handler_box, &[NanBox::handle(target.to_raw())])?;
@@ -503,7 +504,7 @@ impl Interp {
         proto: Option<Handle>,
     ) -> Result<bool, ExecError> {
         if let Some((target, handler)) = self.realm.proxy_at(obj) {
-            self.guard_revoked(obj)?;
+            self.guard_revoked(obj, "setPrototypeOf")?;
             if let Some(trap) = self.proxy_trap(handler, "setPrototypeOf")? {
                 let proto_box = proto.map_or(NanBox::null(), |p| NanBox::handle(p.to_raw()));
                 let handler_box = NanBox::handle(handler.to_raw());
@@ -918,7 +919,7 @@ impl Interp {
         // A proxy routes `Object.defineProperty` through its `defineProperty` trap
         // (called `trap(target, key, descriptor)`), or forwards to the target.
         if let Some((target, handler)) = self.realm.proxy_at(obj) {
-            self.guard_revoked(obj)?;
+            self.guard_revoked(obj, "defineProperty")?;
             if let Some(trap) = self.proxy_trap(handler, "defineProperty")? {
                 // 10.5.6 step 7: the trap receives `FromPropertyDescriptor(Desc)` —
                 // a *fresh* object holding only the fields ToPropertyDescriptor kept,
@@ -1259,7 +1260,11 @@ impl Interp {
             if reflect {
                 return Ok(false);
             }
-            let m = self.new_str("Cannot define property: object is not extensible");
+            let m = alloc::format!(
+                "Cannot define property {}, object is not extensible",
+                crate::realm::key_display(key)
+            );
+            let m = self.new_str(&m);
             return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
         }
         // The *shape* of the incoming descriptor (ToPropertyDescriptor semantics):
@@ -1745,7 +1750,7 @@ impl Interp {
                 return Ok(prim);
             }
         }
-        Err(self.type_error("Symbol.prototype method called on a non-symbol value"))
+        Err(self.type_error("Symbol.prototype.toString requires that 'this' be a Symbol"))
     }
 
     /// `CanonicalizeKeyedCollectionKey(key)` (ECMA-262): `-0𝔽` becomes `+0𝔽`;
@@ -1774,8 +1779,18 @@ impl Interp {
         if !self.realm.collection_is_weak(coll) || self.can_be_held_weakly(key) {
             return Ok(());
         }
-        let m = self.new_str("Invalid value used as weak collection key");
+        let m = self.new_str(Self::weak_key_message(self.realm.collection_is_set(coll)));
         Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))))
+    }
+
+    /// V8's message for a value a weak collection cannot hold (`is_set`: the
+    /// collection is a `WeakSet`).
+    fn weak_key_message(is_set: Option<bool>) -> &'static str {
+        if is_set == Some(true) {
+            "Invalid value used in weak set"
+        } else {
+            "Invalid value used as weak map key"
+        }
     }
 
     pub(crate) fn guard_weak_key(&mut self, coll: Handle, key: NanBox) -> Result<(), ExecError> {
@@ -1787,7 +1802,7 @@ impl Interp {
         if self.can_be_held_weakly(key) {
             return Ok(());
         }
-        let m = self.new_str("Invalid value used as weak collection key");
+        let m = self.new_str(Self::weak_key_message(self.realm.collection_is_set(coll)));
         Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))))
     }
 
@@ -2191,7 +2206,7 @@ impl Interp {
         #[cfg(all(feature = "module", feature = "std"))]
         self.trigger_deferred_namespace(obj, key)?;
         if let Some((target, handler)) = self.realm.proxy_at(obj) {
-            self.guard_revoked(obj)?;
+            self.guard_revoked(obj, "deleteProperty")?;
             if let Some(trap) = self.proxy_trap(handler, "deleteProperty")? {
                 let kb = self.key_to_value(key);
                 let handler_box = NanBox::handle(handler.to_raw());
@@ -2346,7 +2361,7 @@ impl Interp {
     /// invariant: the target must then report non-extensible (else a TypeError).
     pub(crate) fn prevent_extensions_of(&mut self, obj: Handle) -> Result<bool, ExecError> {
         if let Some((target, handler)) = self.realm.proxy_at(obj) {
-            self.guard_revoked(obj)?;
+            self.guard_revoked(obj, "preventExtensions")?;
             if let Some(trap) = self.proxy_trap(handler, "preventExtensions")? {
                 let handler_box = NanBox::handle(handler.to_raw());
                 let r = self.call_audited(trap, handler_box, &[NanBox::handle(target.to_raw())])?;
@@ -2438,7 +2453,7 @@ impl Interp {
         let Some((target, handler)) = self.realm.proxy_at(proxy) else {
             return Ok(None);
         };
-        self.guard_revoked(proxy)?;
+        self.guard_revoked(proxy, "ownKeys")?;
         let Some(trap) = self.proxy_trap(handler, "ownKeys")? else {
             return Ok(None);
         };
@@ -2701,7 +2716,7 @@ impl Interp {
         for _ in 0..100_000 {
             let Some(c) = cur else { return Ok(false) };
             if let Some((target, handler)) = self.realm.proxy_at(c) {
-                self.guard_revoked(c)?;
+                self.guard_revoked(c, "has")?;
                 if let Some(trap) = self.proxy_trap(handler, "has")? {
                     let kb = self.key_to_value(key);
                     let handler_box = NanBox::handle(handler.to_raw());
@@ -2998,7 +3013,7 @@ impl Interp {
         // trap it forwards to the target's [[OwnPropertyKeys]] (the proxy cell
         // itself has no physical keys).
         if let Some((target, _)) = self.realm.proxy_at(handle) {
-            self.guard_revoked(handle)?;
+            self.guard_revoked(handle, "ownKeys")?;
             if let Some(keys) = self.proxy_own_keys_raw(handle)? {
                 return Ok(keys);
             }
@@ -3182,11 +3197,15 @@ impl Interp {
                 !self.realm.has_own(target, key_name) && !self.realm.is_extensible(target);
             let m = if add_to_non_extensible {
                 self.new_str(&alloc::format!(
-                    "Cannot add property '{key_name}', object is not extensible"
+                    "Cannot add property {}, object is not extensible",
+                    crate::realm::key_display(key_name)
                 ))
             } else {
+                let what = self
+                    .realm
+                    .message_object_text(NanBox::handle(target.to_raw()));
                 self.new_str(&alloc::format!(
-                    "Cannot assign to read only property '{}'",
+                    "Cannot assign to read only property '{}' of object '{what}'",
                     crate::realm::key_display(key_name)
                 ))
             };
@@ -3278,11 +3297,15 @@ impl Interp {
                     !self.realm.has_own(handle, key) && !self.realm.is_extensible(handle);
                 let m = if add_to_non_extensible {
                     self.new_str(&alloc::format!(
-                        "Cannot add property '{key}', object is not extensible"
+                        "Cannot add property {}, object is not extensible",
+                        crate::realm::key_display(key)
                     ))
                 } else {
+                    let what = self
+                        .realm
+                        .message_object_text(NanBox::handle(handle.to_raw()));
                     self.new_str(&alloc::format!(
-                        "Cannot assign to read only property '{}'",
+                        "Cannot assign to read only property '{}' of object '{what}'",
                         crate::realm::key_display(key)
                     ))
                 };

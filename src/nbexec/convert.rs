@@ -109,7 +109,8 @@ impl Interp {
                     return match crate::bignum::BigInt::from_str_radix(body, radix) {
                         Some(b) => Ok(b),
                         None => {
-                            let m = self.new_str("Cannot convert string to a BigInt");
+                            let m = alloc::format!("Cannot convert {s} to a BigInt");
+                            let m = self.new_str(&m);
                             Err(ExecError::Throw(self.make_error(N_SYNTAX_ERROR, Some(m))))
                         }
                     };
@@ -182,9 +183,20 @@ impl Interp {
     /// `ToIndex(value)`: ToIntegerOrInfinity, then a `RangeError` unless the
     /// result is an integer in `[0, 2^53 − 1]`. Returns the index as `u64`.
     pub(crate) fn coerce_to_index(&mut self, value: NanBox) -> Result<u64, ExecError> {
+        self.coerce_to_index_or(value, |_| String::from("Invalid index"))
+    }
+
+    /// [`coerce_to_index`](Self::coerce_to_index) whose `RangeError` says
+    /// `msg(integer)` (V8 names what the index was for: `Invalid typed
+    /// array length: -1`).
+    pub(crate) fn coerce_to_index_or(
+        &mut self,
+        value: NanBox,
+        msg: impl FnOnce(f64) -> String,
+    ) -> Result<u64, ExecError> {
         let n = self.coerce_to_integer_or_infinity(value)?;
         if !(0.0..=9_007_199_254_740_991.0).contains(&n) {
-            let m = self.new_str("Invalid index");
+            let m = self.new_str(&msg(n));
             return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
         }
         Ok(n as u64)

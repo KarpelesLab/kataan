@@ -6701,7 +6701,7 @@ pub(crate) fn jit_construct_result(
         super::vm_error(
             ctx,
             "ReferenceError",
-            "Must call super constructor in derived class before returning",
+            "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
         )
     } else {
         super::vm_error(

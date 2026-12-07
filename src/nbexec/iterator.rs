@@ -270,7 +270,10 @@ impl Interp {
     /// object; its `done` is read, and the result returned while not done.
     fn iter_result_done(&mut self, res: NanBox) -> Result<Option<Handle>, ExecError> {
         if !self.is_object_value(res) {
-            return Err({ let m = self.realm.iter_result_message(res); self.type_error(&m) });
+            return Err({
+                let m = self.realm.iter_result_message(res);
+                self.type_error(&m)
+            });
         }
         let rh = Handle::from_raw(res.as_handle().unwrap());
         // `done`/`value` of an ordinary result object are plain own data slots
@@ -1302,7 +1305,9 @@ impl Interp {
             let it = self.call_with_this(fv, value, &[])?;
             return match it.as_handle().map(Handle::from_raw) {
                 Some(ih) => Ok(ih),
-                None => Err(self.type_error("Result of the Symbol.iterator method is not an object")),
+                None => {
+                    Err(self.type_error("Result of the Symbol.iterator method is not an object"))
+                }
             };
         };
         let iter_fn = self.find_iterator_fn(vh)?;
@@ -1314,7 +1319,9 @@ impl Interp {
             let it = self.call_with_this(fv, value, &[])?;
             return match it.as_handle().map(Handle::from_raw) {
                 Some(ih) => Ok(ih),
-                None => Err(self.type_error("Result of the Symbol.iterator method is not an object")),
+                None => {
+                    Err(self.type_error("Result of the Symbol.iterator method is not an object"))
+                }
             };
         }
         // (An Array or a string with no `@@iterator` anywhere on its chain is
@@ -1897,7 +1904,10 @@ impl Interp {
     fn iter_step_done(&mut self, it: Handle, next: NanBox) -> Result<bool, ExecError> {
         let res = self.call_with_this(next, NanBox::handle(it.to_raw()), &[])?;
         if !self.is_object_value(res) {
-            return Err({ let m = self.realm.iter_result_message(res); self.type_error(&m) });
+            return Err({
+                let m = self.realm.iter_result_message(res);
+                self.type_error(&m)
+            });
         }
         let rh = Handle::from_raw(res.as_handle().unwrap());
         let done = self.read_member(rh, "done")?;
@@ -2159,7 +2169,7 @@ impl Interp {
     ) -> Result<(), ExecError> {
         let has_map = !matches!(map_fn.unpack(), Unpacked::Undefined);
         if has_map {
-            self.require_callable(map_fn, "Array.fromAsync mapFn")?;
+            self.require_callable(map_fn)?;
         }
         if matches!(items_box.unpack(), Unpacked::Undefined | Unpacked::Null) {
             return Err(self.type_error(
@@ -2415,7 +2425,10 @@ impl Interp {
     /// value (already awaited by the async-from-sync wrapper for a sync one).
     fn fa_after_next(&mut self, s: Handle, res: NanBox) -> Result<(), ExecError> {
         if !self.is_object_value(res) {
-            return Err({ let m = self.realm.iter_result_message(res); self.type_error(&m) });
+            return Err({
+                let m = self.realm.iter_result_message(res);
+                self.type_error(&m)
+            });
         }
         let rh = Handle::from_raw(res.as_handle().expect("checked object"));
         let done = self.read_member(rh, "done")?;
@@ -2838,7 +2851,10 @@ impl Interp {
                 let next_fn = self.read_member(ih, "next")?;
                 let res = self.call_with_this(next_fn, iterator, &[])?;
                 if !self.is_object_value(res) {
-                    return Err({ let m = self.realm.iter_result_message(res); self.type_error(&m) });
+                    return Err({
+                        let m = self.realm.iter_result_message(res);
+                        self.type_error(&m)
+                    });
                 }
                 let rh = Handle::from_raw(res.as_handle().unwrap());
                 let done = self.read_member(rh, "done")?;

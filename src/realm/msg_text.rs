@@ -71,6 +71,79 @@ impl Realm {
         )
     }
 
+    /// `v` as V8 shows a value in a message without running code: a
+    /// primitive as [`message_key_text`](Self::message_key_text) does, an
+    /// array as `[object Array]`, a function as `function`, any other object
+    /// as `#<C>` for the constructor `C` its prototype chain names (`#<Object>`,
+    /// `#<Foo>`), `[object Object]` when none does.
+    #[must_use]
+    pub fn message_object_text(&self, v: NanBox) -> String {
+        let Some(h) = v.as_handle().map(Handle::from_raw) else {
+            return self.message_key_text(v).unwrap_or_default();
+        };
+        if self.symbol_at(h).is_some() || self.string_value(h).is_some() || self.is_bigint(h) {
+            return self.message_key_text(v).unwrap_or_default();
+        }
+        if self.is_array(h) {
+            return String::from("[object Array]");
+        }
+        if self.type_of_value(v) == "function" {
+            // (A function's source text, as `Function.prototype.toString`
+            // without running code: a built-in's `[native code]` form.)
+            if let Some((id, _)) = self.vm_function(h)
+                && let Some(Some(src)) = self.vm_fn_source.get(id as usize)
+            {
+                return String::from(&**src);
+            }
+            if self.native_at(h).is_some() {
+                let name = self
+                    .get_property(h, "name")
+                    .and_then(|n| n.as_handle())
+                    .and_then(|n| self.string_value(Handle::from_raw(n)))
+                    .unwrap_or_default();
+                return alloc::format!("function {name}() {{ [native code] }}");
+            }
+            return String::from("function");
+        }
+        match self.message_ctor_name(h) {
+            Some(n) => alloc::format!("#<{n}>"),
+            None => String::from("[object Object]"),
+        }
+    }
+
+    /// The name of the constructor the first `constructor` data property
+    /// on `h`'s prototype chain holds (`None`: none, or unnamed).
+    #[must_use]
+    pub fn message_ctor_name(&self, h: Handle) -> Option<String> {
+        let mut cur = self.object_proto(h);
+        for _ in 0..64 {
+            let p = cur?;
+            if let Some(c) = self.plain_own_data(p, "constructor") {
+                return c
+                    .as_handle()
+                    .and_then(|c| self.get_property(Handle::from_raw(c), "name"))
+                    .and_then(|n| n.as_handle())
+                    .and_then(|n| self.string_value(Handle::from_raw(n)))
+                    .filter(|n| !n.is_empty());
+            }
+            cur = self.object_proto(p);
+        }
+        None
+    }
+
+    /// `v`'s type with its article as V8's `Function.prototype.apply`
+    /// message gives it (`an object`, `a number`, `null`).
+    #[must_use]
+    pub fn message_type_article(&self, v: NanBox) -> String {
+        if v.is_null() {
+            return String::from("null");
+        }
+        match self.type_of_value(v) {
+            "object" | "function" => String::from("an object"),
+            t => alloc::format!("a {t}"),
+        }
+    }
+
     /// `Iterator result <v> is not an object`, for the non-object `v` an
     /// iterator's `next` (or `return`, `throw`) returned.
     #[must_use]

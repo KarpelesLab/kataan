@@ -148,8 +148,7 @@ impl Interp {
                 // (No frames to record, but the unwinding still names the
                 // expression at fault in the message: `msg_hint`.)
                 if !exact {
-                    self.realm.vm_stack_patch =
-                        Some((err.to_raw(), self.realm.vm_frames.len(), 0));
+                    self.realm.vm_stack_patch = Some((err.to_raw(), self.realm.vm_frames.len(), 0));
                 }
                 NanBox::boolean(true)
             }

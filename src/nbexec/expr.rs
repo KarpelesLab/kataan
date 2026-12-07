@@ -507,7 +507,7 @@ impl Interp {
         self.trigger_deferred_namespace(h, &name)?;
         // Proxy `deleteProperty` trap, or forward.
         if let Some((target, handler)) = self.realm.proxy_at(h) {
-            self.guard_revoked(h)?;
+            self.guard_revoked(h, "deleteProperty")?;
             if let Some(trap) = self.proxy_trap(handler, "deleteProperty")? {
                 let kb = self.key_to_value(&name);
                 let handler_box = NanBox::handle(handler.to_raw());
@@ -687,7 +687,7 @@ impl Interp {
             // `[[Set]]` (trap, or trapless forward to an inherited setter, else the
             // own-property creation on the receiver).
             if let Some((target, p_handler)) = self.realm.proxy_at(c) {
-                self.guard_revoked(c)?;
+                self.guard_revoked(c, "set")?;
                 if let Some(trap) = self.proxy_trap(p_handler, "set")? {
                     let key_box = self.key_to_value(key);
                     let handler_box = NanBox::handle(p_handler.to_raw());
@@ -745,8 +745,9 @@ impl Interp {
                     // the throwing form raises a TypeError, sloppy drops the write.
                     // (The dot-key path already did this; the computed-key path
                     // silently dropped it.)
+                    let what = self.realm.message_object_text(recv_value);
                     let m = self.new_str(&alloc::format!(
-                        "Cannot assign to read only property '{}' (accessor has no setter)",
+                        "Cannot set property {} of {what} which has only a getter",
                         crate::realm::key_display(key)
                     ));
                     return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
@@ -967,7 +968,7 @@ impl Interp {
             let ok = self.apply_descriptor(recv_h, key, desc, true)?;
             return Ok(ok);
         };
-        self.guard_revoked(handle)?;
+        self.guard_revoked(handle, "set")?;
         if let Some(trap) = self.proxy_trap(handler, "set")? {
             let key_box = self.key_to_value(key);
             let handler_box = NanBox::handle(handler.to_raw());
@@ -1163,8 +1164,11 @@ impl Interp {
             } else if self.strict {
                 // A getter-only accessor cannot be written: the throwing form of
                 // `[[Set]]` raises a TypeError; sloppy assignment drops the write.
+                let what = self
+                    .realm
+                    .message_object_text(NanBox::handle(handle.to_raw()));
                 let m = self.new_str(&alloc::format!(
-                    "Cannot assign to read only property '{}' (accessor has no setter)",
+                    "Cannot set property {} of {what} which has only a getter",
                     crate::realm::key_display(&name)
                 ));
                 return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
@@ -1370,8 +1374,11 @@ impl Interp {
                     let this = NanBox::handle(handle.to_raw());
                     self.call_audited(setter, this, &[new])?;
                 } else if self.strict {
+                    let what = self
+                        .realm
+                        .message_object_text(NanBox::handle(handle.to_raw()));
                     let m = self.new_str(&alloc::format!(
-                        "Cannot assign to read only property '{}' (accessor has no setter)",
+                        "Cannot set property {} of {what} which has only a getter",
                         crate::realm::key_display(&key)
                     ));
                     return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
@@ -1402,7 +1409,9 @@ impl Interp {
             // -length array (e.g. the closing `Set` of `pop`/`push` on an empty
             // frozen array) throws in strict mode; a sloppy assignment drops silently.
             if self.strict {
-                let m = self.new_str("Cannot assign to read only property 'length'");
+                let m = self.new_str(
+                    "Cannot assign to read only property 'length' of object '[object Array]'",
+                );
                 return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
             }
             return Ok(()); // sloppy: silently dropped
@@ -1488,7 +1497,7 @@ impl Interp {
         // target that keeps the Receiver (recursing so a proxy target runs its own
         // trap / chain).
         if let Some((target, handler)) = self.realm.proxy_at(obj) {
-            self.guard_revoked(obj)?;
+            self.guard_revoked(obj, "get")?;
             if let Some(trap) = self.proxy_trap(handler, "get")? {
                 let key = self.key_to_value(name);
                 let handler_box = NanBox::handle(handler.to_raw());
@@ -2634,7 +2643,10 @@ impl Interp {
                     val(self, r)
                 }
                 BinaryOp::Ushr => {
-                    return Err(throw(self, "BigInts have no unsigned right shift"));
+                    return Err(throw(
+                        self,
+                        "BigInts have no unsigned right shift, use >> instead",
+                    ));
                 }
                 BinaryOp::Lt => NanBox::boolean(x.cmp(&y) == Ordering::Less),
                 BinaryOp::Gt => NanBox::boolean(x.cmp(&y) == Ordering::Greater),
@@ -2744,7 +2756,7 @@ impl Interp {
             return Ok(Some(NanBox::boolean(r)));
         }
         // Mixed arithmetic is a TypeError.
-        let m = self.new_str("Cannot mix BigInt and other types");
+        let m = self.new_str("Cannot mix BigInt and other types, use explicit conversions");
         Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))))
     }
 
@@ -3021,7 +3033,14 @@ impl Interp {
             BinaryOp::In => {
                 // The right operand must be an object (a primitive is a TypeError).
                 if !self.is_object_value(b) {
-                    let m = self.new_str("Cannot use 'in' operator to search in a non-object");
+                    let m = alloc::format!(
+                        "Cannot use 'in' operator to search for '{}' in {}",
+                        self.realm
+                            .message_key_text(a)
+                            .unwrap_or_else(|| alloc::string::String::from("[object Object]")),
+                        self.realm.message_key_text(b).unwrap_or_default()
+                    );
+                    let m = self.new_str(&m);
                     return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
                 }
                 // `ToPropertyKey(a)`: an object left operand goes through

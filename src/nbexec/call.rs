@@ -48,15 +48,62 @@ impl Interp {
             .is_some_and(|h| self.is_callable(h))
     }
 
-    /// Throws a `TypeError("<what> is not a function")` unless `v` is callable;
+    /// Throws a `TypeError` unless `v` is callable (`number 1 is not a
+    /// function`, V8's description of the value: `Realm::message_value_desc`);
     /// the upfront IsCallable guard the iteration built-ins (`forEach`/`map`/
     /// `reduce`/`find`/…) apply to their callback before any element processing.
-    pub(crate) fn require_callable(&mut self, v: NanBox, what: &str) -> Result<(), ExecError> {
+    pub(crate) fn require_callable(&mut self, v: NanBox) -> Result<(), ExecError> {
         if self.is_callable_value(v) {
             Ok(())
         } else {
-            Err(self.type_error(&alloc::format!("{what} is not a function")))
+            let m = alloc::format!("{} is not a function", self.realm.message_value_desc(v));
+            Err(self.type_error(&m))
         }
+    }
+
+    /// A built-in's call outcome `r`: a constructor that only constructs
+    /// (the generic `is not a function` of its dispatch) fails as V8's
+    /// does, `Constructor Map requires 'new'` (`Promise constructor cannot
+    /// be invoked without 'new'`).
+    fn native_call_outcome(
+        &mut self,
+        f: Handle,
+        r: Result<NanBox, ExecError>,
+    ) -> Result<NanBox, ExecError> {
+        let Err(ExecError::Throw(e)) = &r else {
+            return r;
+        };
+        let generic = e
+            .as_handle()
+            .and_then(|h| self.realm.plain_own_data(Handle::from_raw(h), "message"))
+            .and_then(|m| m.as_handle())
+            .and_then(|m| self.realm.string_value(Handle::from_raw(m)))
+            .is_some_and(|m| m == "is not a function");
+        if !generic || !self.is_constructor_value(NanBox::handle(f.to_raw())) {
+            return r;
+        }
+        let name = self
+            .read_member(f, "name")
+            .ok()
+            .and_then(|n| n.as_handle())
+            .and_then(|n| self.realm.string_value(Handle::from_raw(n)))
+            .unwrap_or_default();
+        let m = if name == "Promise" {
+            String::from("Promise constructor cannot be invoked without 'new'")
+        } else {
+            alloc::format!("Constructor {name} requires 'new'")
+        };
+        Err(self.type_error(&m))
+    }
+
+    /// The `TypeError` of a `sort` comparator `cmp` that is neither a function
+    /// nor `undefined`.
+    pub(crate) fn comparefn_error(&mut self, cmp: NanBox) -> ExecError {
+        let m = alloc::format!(
+            "The comparison function must be either a function or undefined: {}",
+            self.realm.message_object_text(cmp)
+        );
+        self.type_error(&m)
     }
 
     /// The abstract operation `IsConstructor(value)` — whether `value` has a
@@ -450,7 +497,7 @@ impl Interp {
             let saved = core::mem::replace(&mut self.this_val, this_val);
             let r = self.call_native_entry(id, args);
             self.this_val = saved;
-            return r;
+            return self.native_call_outcome(handle, r);
         }
         // A bytecode-VM function value (a callback a hosted VM run handed to a
         // built-in) runs on the VM. (Single-realm calls took it already, in
@@ -518,7 +565,7 @@ impl Interp {
         }
         // A callable proxy: route through its `apply` trap, or call the target.
         if let Some((target, handler)) = self.realm.proxy_at(handle) {
-            self.guard_revoked(handle)?;
+            self.guard_revoked(handle, "apply")?;
             // A proxy has a `[[Call]]` only when its target is callable
             // (ProxyCreate step 7.a): an `apply` trap on any other proxy is
             // never reached.
@@ -542,7 +589,7 @@ impl Interp {
             let saved = core::mem::replace(&mut self.this_val, this_val);
             let r = self.call_native_entry(id, args);
             self.this_val = saved;
-            return r;
+            return self.native_call_outcome(handle, r);
         }
         // A dynamically-registered host function (`register_fn`, ROADMAP §4.0):
         // invoke its Rust closure through the host boundary.
@@ -778,9 +825,7 @@ impl Interp {
                     .map(Handle::from_raw)
                     .is_some_and(|h| self.realm.date_at(h).is_some());
                 if !is_date {
-                    return Err(self.type_error(&alloc::format!(
-                        "Date.prototype.{name} is not a Date object"
-                    )));
+                    return Err(self.type_error("this is not a Date object."));
                 }
                 self.date_method_resolved = true;
                 let r = self.call_method(this_val, &name, args);
@@ -1188,8 +1233,9 @@ impl Interp {
                         && !self.realm.collection_is_weak(h)
                 });
                 if !ok {
+                    let what = self.realm.message_object_text(this_val);
                     return Err(self.type_error(&alloc::format!(
-                        "Set.prototype.{name} requires that 'this' be a Set"
+                        "Method Set.prototype.{name} called on incompatible receiver {what}"
                     )));
                 }
                 return Ok(self
@@ -1205,8 +1251,9 @@ impl Interp {
                         && !self.realm.collection_is_weak(h)
                 });
                 if !ok {
+                    let what = self.realm.message_object_text(this_val);
                     return Err(self.type_error(&alloc::format!(
-                        "Map.prototype.{name} requires that 'this' be a Map"
+                        "Method Map.prototype.{name} called on incompatible receiver {what}"
                     )));
                 }
                 return Ok(self
@@ -1222,8 +1269,9 @@ impl Interp {
                         && self.realm.collection_is_weak(h)
                 });
                 if !ok {
+                    let what = self.realm.message_object_text(this_val);
                     return Err(self.type_error(&alloc::format!(
-                        "WeakMap.prototype.{name} requires that 'this' be a WeakMap"
+                        "Method WeakMap.prototype.{name} called on incompatible receiver {what}"
                     )));
                 }
                 return Ok(self
@@ -1239,8 +1287,9 @@ impl Interp {
                         && self.realm.collection_is_weak(h)
                 });
                 if !ok {
+                    let what = self.realm.message_object_text(this_val);
                     return Err(self.type_error(&alloc::format!(
-                        "WeakSet.prototype.{name} requires that 'this' be a WeakSet"
+                        "Method WeakSet.prototype.{name} called on incompatible receiver {what}"
                     )));
                 }
                 return Ok(self
@@ -1267,9 +1316,8 @@ impl Interp {
                 // Every `Array.prototype` method begins with `ToObject(this value)`,
                 // which throws a TypeError for `null`/`undefined`.
                 if matches!(this_val.unpack(), Unpacked::Null | Unpacked::Undefined) {
-                    return Err(self.type_error(&alloc::format!(
-                        "Array.prototype.{name} called on null or undefined"
-                    )));
+                    let _ = name;
+                    return Err(self.type_error("Cannot convert undefined or null to object"));
                 }
                 // ToObject(this): a primitive `this` (a boolean/number/string/
                 // symbol/bigint, e.g. `Array.prototype.reduce.call("abc", …)`) is
@@ -2212,7 +2260,7 @@ impl Interp {
         // `new someProxy(...)`: route through the `construct` trap, or construct
         // the target.
         if let Some((target, handler)) = self.realm.proxy_at(handle) {
-            self.guard_revoked(handle)?;
+            self.guard_revoked(handle, "construct")?;
             // A proxy has a `[[Construct]]` only when its target is a
             // constructor (ProxyCreate step 7.b).
             if !self.is_constructor_value(NanBox::handle(target.to_raw())) {
@@ -2421,7 +2469,8 @@ impl Interp {
                 target.as_handle().filter(|_| self.is_object_value(target)),
                 h.as_handle().filter(|_| self.is_object_value(h)),
             ) else {
-                let msg = self.new_str("Cannot create proxy with a non-object target or handler");
+                let msg =
+                    self.new_str("Cannot create proxy with a non-object as target or handler");
                 return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(msg))));
             };
             let p = self
@@ -2493,7 +2542,11 @@ impl Interp {
             // is observably created beyond the allocation).
             let executor = args.first().copied().unwrap_or(NanBox::undefined());
             if !self.is_callable_value(executor) {
-                return Err(self.type_error("Promise executor is not a function"));
+                let m = alloc::format!(
+                    "Promise resolver {} is not a function",
+                    self.realm.message_object_text(executor)
+                );
+                return Err(self.type_error(&m));
             }
             let promise = self.fresh_promise();
             // `Reflect.construct(Promise, …, newTarget)` (or `class P extends
@@ -2711,9 +2764,7 @@ impl Interp {
             if self.realm.regex_program_for(&pat, &flags).is_none() {
                 let pat_s = crate::regex::pattern_from_wtf8(&pat, &flags);
                 {
-                    let m = self.new_str(&alloc::format!(
-                        "Invalid regular expression: /{pat_s}/{flags}"
-                    ));
+                    let m = self.new_str(&super::regexp::regexp_syntax_message(&pat_s, &flags));
                     return Err(ExecError::Throw(self.make_error(N_SYNTAX_ERROR, Some(m))));
                 }
             }
@@ -2808,9 +2859,7 @@ impl Interp {
         if id == N_WEAKREF {
             let target = args.first().copied().unwrap_or(NanBox::undefined());
             if !self.can_be_held_weakly(target) {
-                return Err(
-                    self.type_error("WeakRef: target must be an object or a non-registered symbol")
-                );
+                return Err(self.type_error("WeakRef: invalid target"));
             }
             let obj = self.realm.new_object();
             self.realm.set_hidden_property(obj, WEAKREF_TARGET, target);
@@ -2860,7 +2909,9 @@ impl Interp {
             // `OrdinaryCreateFromConstructor`, so it must not pre-empt the
             // `newTarget.prototype` getter below.
             let byte_len = match args.first() {
-                Some(v) => self.coerce_to_index(*v)?,
+                Some(v) => self.coerce_to_index_or(*v, |_| {
+                    alloc::string::String::from("Invalid array buffer length")
+                })?,
                 None => 0,
             };
             // Step 3: GetArrayBufferMaxByteLengthOption(options) — reads (and
@@ -3068,7 +3119,12 @@ impl Interp {
             // ToIndex(byteOffset) (a Symbol / abrupt valueOf throws; negative /
             // over-2^53 is a RangeError) — runs before the detached check.
             let byte_off =
-                self.coerce_to_index(args.get(1).copied().unwrap_or(NanBox::undefined()))? as usize;
+                self.coerce_to_index_or(args.get(1).copied().unwrap_or(NanBox::undefined()), |n| {
+                    alloc::format!(
+                        "Start offset {} is outside the bounds of the buffer",
+                        crate::realm::js_number_string(n)
+                    )
+                })? as usize;
             // IsDetachedBuffer → TypeError (after the offset coercion).
             self.guard_detached_buffer(bh)?;
             let buf_len = self
@@ -3076,7 +3132,9 @@ impl Interp {
                 .and_then(|h| self.realm.bytes_len(h))
                 .unwrap_or(0);
             if byte_off > buf_len {
-                let m = self.new_str("Start offset is outside the bounds of the buffer");
+                let m =
+                    alloc::format!("Start offset {byte_off} is outside the bounds of the buffer");
+                let m = self.new_str(&m);
                 return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
             }
             self.realm.set_hidden_property(obj, DATA_VIEW_BUF, buf);
@@ -3121,7 +3179,9 @@ impl Interp {
                 .and_then(|h| self.realm.bytes_len(h))
                 .unwrap_or(0);
             if byte_off > buf_len_now {
-                let m = self.new_str("Start offset is outside the bounds of the buffer");
+                let m =
+                    alloc::format!("Start offset {byte_off} is outside the bounds of the buffer");
+                let m = self.new_str(&m);
                 return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
             }
             if let Some(view_len) = view_len
@@ -3203,7 +3263,10 @@ impl Interp {
                 let bytes_h = self.array_buffer_bytes(bh).unwrap();
                 let total = self.realm.bytes_len(bytes_h).unwrap_or(0);
                 if byte_off > total {
-                    let m = self.new_str("Start offset is outside the bounds of the buffer");
+                    let m = alloc::format!(
+                        "Start offset {byte_off} is outside the bounds of the buffer"
+                    );
+                    let m = self.new_str(&m);
                     return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
                 }
                 let avail = total - byte_off;
@@ -3374,7 +3437,12 @@ impl Interp {
                     // `new TA(length)`: ToIndex(length) — a Symbol / abrupt valueOf
                     // throws a TypeError (not a downstream RangeError); the result is
                     // then validated against the allocation cap.
-                    let n = self.coerce_to_index(v)? as f64;
+                    let n = self.coerce_to_index_or(v, |n| {
+                        alloc::format!(
+                            "Invalid typed array length: {}",
+                            crate::realm::js_number_string(n)
+                        )
+                    })? as f64;
                     self.validate_alloc_len(n, "Invalid typed array length")?
                 }
                 (None, None) => 0,
@@ -3560,7 +3628,13 @@ impl Interp {
             // `new Symbol()` / `new BigInt()` and other non-constructor natives throw a
             // catchable TypeError rather than aborting the engine.
             _ => {
-                let m = self.new_str("is not a constructor");
+                let name = callee
+                    .as_handle()
+                    .and_then(|f| self.read_member(Handle::from_raw(f), "name").ok())
+                    .and_then(|n| n.as_handle())
+                    .and_then(|n| self.realm.string_value(Handle::from_raw(n)))
+                    .unwrap_or_default();
+                let m = self.new_str(&alloc::format!("{name} is not a constructor"));
                 return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
             }
         };
@@ -3711,7 +3785,7 @@ impl Interp {
         // `sort(comparefn)`: a non-undefined comparefn that is not callable is a
         // TypeError (per spec, observed before any element comparison).
         if !matches!(cmp.unpack(), Unpacked::Undefined) && !self.is_callable_value(cmp) {
-            return Err(self.type_error("comparefn must be a function"));
+            return Err(self.comparefn_error(cmp));
         }
         let has_cmp = self.is_callable_value(cmp);
         // `undefined` elements always sort to the end and are never passed to the
