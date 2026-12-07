@@ -1,0 +1,104 @@
+limits 3 600
+client server: data "before"
+client server: secure #1 TLSv1.2
+client server: data "after"
+client server: end
+client client: secureConnect TLSv1.2 {"type":"ECDH","name":"X25519","size":253}
+client client: secure #1 TLSv1.2
+client client: data "BEFORE"
+client client: renegotiate true
+client client: secure #2 TLSv1.2
+client client: renegotiate callback null TLSv1.2 authorized true peer localhost
+client client: data "AFTER"
+client client: end
+client-wrapped server: secure #1 TLSv1.2
+client-wrapped server: data "before"
+client-wrapped server: secure #2 TLSv1.2
+client-wrapped server: data "after"
+client-wrapped server: end
+client-wrapped client: secureConnect TLSv1.2 {"type":"ECDH","name":"X25519","size":253}
+client-wrapped client: secure #1 TLSv1.2
+client-wrapped client: data "BEFORE"
+client-wrapped client: renegotiate true
+client-wrapped client: secure #2 TLSv1.2
+client-wrapped client: renegotiate callback null TLSv1.2 authorized true peer localhost
+client-wrapped client: data "AFTER"
+client-wrapped client: end
+server server: data "hello"
+server server: renegotiate true
+server server: secure #1 TLSv1.2
+server server: renegotiate callback null
+server server: end
+server client: secureConnect TLSv1.2 {"type":"ECDH","name":"X25519","size":253}
+server client: secure #1 TLSv1.2
+server client: secure #2 TLSv1.2
+server client: data "renegotiated"
+server client: end
+server-wrapped server: secure #1 TLSv1.2
+server-wrapped server: data "hello"
+server-wrapped server: renegotiate true
+server-wrapped server: secure #2 TLSv1.2
+server-wrapped server: renegotiate callback null
+server-wrapped server: end
+server-wrapped client: secureConnect TLSv1.2 {"type":"ECDH","name":"X25519","size":253}
+server-wrapped client: secure #1 TLSv1.2
+server-wrapped client: secure #2 TLSv1.2
+server-wrapped client: data "renegotiated"
+server-wrapped client: end
+limit server: secure #1 TLSv1.2
+limit server: secure #2 TLSv1.2
+limit server: error ERR_TLS_SESSION_ATTACK TLS session renegotiation attack detected
+limit client: secureConnect TLSv1.2 {"type":"ECDH","name":"X25519","size":253}
+limit client: secure #1 TLSv1.2
+limit client: secure #2 TLSv1.2
+limit client: renegotiation 1 null
+limit client: secure #3 TLSv1.2
+limit client: renegotiation 2 null
+limit-wrapped server: secure #1 TLSv1.2
+limit-wrapped server: secure #2 TLSv1.2
+limit-wrapped server: secure #3 TLSv1.2
+limit-wrapped server: secure #4 TLSv1.2
+limit-wrapped server: secure #5 TLSv1.2
+limit-wrapped server: secure #6 TLSv1.2
+limit-wrapped client: secureConnect TLSv1.2 {"type":"ECDH","name":"X25519","size":253}
+limit-wrapped client: secure #1 TLSv1.2
+limit-wrapped client: secure #2 TLSv1.2
+limit-wrapped client: renegotiation 1 null
+limit-wrapped client: secure #3 TLSv1.2
+limit-wrapped client: renegotiation 2 null
+limit-wrapped client: secure #4 TLSv1.2
+limit-wrapped client: renegotiation 3 null
+limit-wrapped client: secure #5 TLSv1.2
+limit-wrapped client: renegotiation 4 null
+limit-wrapped client: secure #6 TLSv1.2
+limit-wrapped client: renegotiation 5 null
+window server: secure #1 TLSv1.2
+window server: secure #2 TLSv1.2
+window server: secure #3 TLSv1.2
+window client: secureConnect TLSv1.2 {"type":"ECDH","name":"X25519","size":253}
+window client: secure #1 TLSv1.2
+window client: secure #2 TLSv1.2
+window client: renegotiation 1 null
+window client: secure #3 TLSv1.2
+window client: renegotiation 2 null
+window client: secure #4 TLSv1.2
+window client: renegotiation 3 null
+disabled server: secure #1 TLSv1.2
+disabled server: data "now disable"
+disabled server: error ERR_TLS_RENEGOTIATION_DISABLED TLS session renegotiation disabled for this socket
+disabled client: secureConnect TLSv1.2 {"type":"ECDH","name":"X25519","size":253}
+disabled client: renegotiate true
+disabled client: secure #1 TLSv1.2
+disabled client: secure #2 TLSv1.2
+disabled client: first renegotiation null
+disabled client: data "ok"
+disabled client: renegotiate again true
+args client: secureConnect TLSv1.2 {"type":"ECDH","name":"X25519","size":253}
+args client: throws ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received undefined
+args client: throws ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received type number (1)
+args client: throws ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type number (1)
+args client: throws ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received null
+args client: throws ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received null
+args client: destroyed renegotiate undefined
+args client: secure #1 null
+done

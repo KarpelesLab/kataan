@@ -1,0 +1,24 @@
+DEFAULT_ECDH_CURVE auto
+default server ephemeral null
+default client TLSv1.3 {"type":"ECDH","name":"X25519","size":253}
+auto server ephemeral null
+auto client TLSv1.3 {"type":"ECDH","name":"X25519","size":253}
+client P-256 first server ephemeral null
+client P-256 first client TLSv1.3 {"type":"ECDH","name":"prime256v1","size":256}
+client prime256v1 server ephemeral null
+client prime256v1 client TLSv1.3 {"type":"ECDH","name":"prime256v1","size":256}
+server P-384 server ephemeral null
+server P-384 client TLSv1.3 {"type":"ECDH","name":"secp384r1","size":384}
+both P-521 server ephemeral null
+both P-521 client TLSv1.3 {"type":"ECDH","name":"secp521r1","size":521}
+client ffdhe2048 server ephemeral null
+client ffdhe2048 client TLSv1.3 {"type":"DH","size":2048}
+server ffdhe3072 server ephemeral null
+server ffdhe3072 client TLSv1.3 {"type":"DH","size":3072}
+no common group server tlsClientError
+no common group client error
+tls1.2 default server ephemeral null
+tls1.2 default client TLSv1.2 {"type":"ECDH","name":"X25519","size":253}
+tls1.2 client P-256 server ephemeral null
+tls1.2 client P-256 client TLSv1.2 {"type":"ECDH","name":"prime256v1","size":256}
+done

@@ -237,21 +237,44 @@ fn group_by_name(name: &str) -> Option<purecrypto::tls::NamedGroup> {
     })
 }
 
+/// The key-exchange groups offered and accepted without `ecdhCurve` (or
+/// with `"auto"`): OpenSSL 3's default list as Node 22 sends it
+/// (`x25519:secp256r1:x448:secp521r1:secp384r1:ffdhe2048:…:ffdhe8192`),
+/// less `x448`, which purecrypto does not implement. No post-quantum
+/// hybrid: Node 22 has none, so `X25519MLKEM768` is used only when an
+/// `ecdhCurve` names it.
+const DEFAULT_GROUPS: [purecrypto::tls::NamedGroup; 9] = {
+    use purecrypto::tls::NamedGroup as G;
+    [
+        G::X25519,
+        G::Secp256r1,
+        G::Secp521r1,
+        G::Secp384r1,
+        G::Ffdhe2048,
+        G::Ffdhe3072,
+        G::Ffdhe4096,
+        G::Ffdhe6144,
+        G::Ffdhe8192,
+    ]
+};
+
 /// `getEphemeralKeyInfo()` of group `g`: `{ type, name, size }` for an
-/// (EC)DH group, `{}` for a hybrid KEM (OpenSSL has no key to describe).
+/// (EC)DH group (`{ type: 'DH', size }` for a finite-field one), and for a
+/// hybrid KEM `{ type: 'TLSGroup', name }` — what Node 24 (OpenSSL 3.5)
+/// reports for one, OpenSSL having no single key to size.
 pub(super) fn group_value(cx: &mut Ctx<'_>, g: purecrypto::tls::NamedGroup) -> NanBox {
     use purecrypto::tls::NamedGroup as G;
     let (typ, name, size) = match g {
-        G::X25519 => ("ECDH", Some("X25519"), 253),
-        G::Secp256r1 => ("ECDH", Some("prime256v1"), 256),
-        G::Secp384r1 => ("ECDH", Some("secp384r1"), 384),
-        G::Secp521r1 => ("ECDH", Some("secp521r1"), 521),
-        G::Ffdhe2048 => ("DH", None, 2048),
-        G::Ffdhe3072 => ("DH", None, 3072),
-        G::Ffdhe4096 => ("DH", None, 4096),
-        G::Ffdhe6144 => ("DH", None, 6144),
-        G::Ffdhe8192 => ("DH", None, 8192),
-        _ => return cx.new_object(),
+        G::X25519 => ("ECDH", Some("X25519"), Some(253)),
+        G::Secp256r1 => ("ECDH", Some("prime256v1"), Some(256)),
+        G::Secp384r1 => ("ECDH", Some("secp384r1"), Some(384)),
+        G::Secp521r1 => ("ECDH", Some("secp521r1"), Some(521)),
+        G::Ffdhe2048 => ("DH", None, Some(2048)),
+        G::Ffdhe3072 => ("DH", None, Some(3072)),
+        G::Ffdhe4096 => ("DH", None, Some(4096)),
+        G::Ffdhe6144 => ("DH", None, Some(6144)),
+        G::Ffdhe8192 => ("DH", None, Some(8192)),
+        other => ("TLSGroup", Some(other.name()), None),
     };
     let o = cx.new_object();
     let t = cx.string(typ);
@@ -260,7 +283,9 @@ pub(super) fn group_value(cx: &mut Ctx<'_>, g: purecrypto::tls::NamedGroup) -> N
         let n = cx.string(n);
         cx.set(o, "name", n);
     }
-    cx.set(o, "size", NanBox::number(f64::from(size)));
+    if let Some(size) = size {
+        cx.set(o, "size", NanBox::number(f64::from(size)));
+    }
     o
 }
 
@@ -289,9 +314,21 @@ impl Tuning {
         if let Some(v) = self.max {
             b = b.max_version(v);
         }
-        if let Some(g) = &self.groups {
-            b = b.key_exchange_groups(g);
-        }
+        // As OpenSSL: the groups in order, a key share for the first only
+        // (a server wanting another asks for it with a HelloRetryRequest).
+        // TLS 1.2 ignores both: purecrypto's 1.2 engines use their own
+        // curve list (x25519, P-256, P-384, P-521).
+        let groups = self.groups.as_deref().unwrap_or(&DEFAULT_GROUPS);
+        b = b
+            .key_exchange_groups(groups)
+            .key_shares(&groups[..1.min(groups.len())]);
+        // TLS 1.2 renegotiation (RFC 5746, with the Extended Master Secret
+        // purecrypto insists on), both ways, as in Node. Node's own limit on
+        // client-initiated ones (`tls.CLIENT_RENEG_LIMIT` per
+        // `CLIENT_RENEG_WINDOW`) is applied by the JavaScript side, which
+        // hears of every handshake a client starts.
+        b = b
+            .renegotiation(purecrypto::tls::RenegotiationPolicy::enabled().with_client_limit(None));
         // (Node's default list, in its order, so a suite is picked as
         // OpenSSL would — servers follow the client unless told otherwise.)
         let all: Vec<u16> = SUITES.iter().map(|s| s.0).collect();
@@ -555,8 +592,6 @@ struct Wrap {
     secured: bool,
     /// The handshake or a record failed; nothing more goes through.
     failed: bool,
-    /// This side's leaf certificate, if it presents one.
-    own: Option<Vec<u8>>,
 }
 
 std::thread_local! {
@@ -569,15 +604,12 @@ fn new_wrap(
     own: Option<Vec<u8>>,
 ) -> NanBox {
     let id = next_id();
+    let server = host.is_none();
     let w = Wrap {
-        eng: Eng {
-            conn,
-            pending: Vec::new(),
-        },
+        eng: Eng::new(conn, own, server),
         host,
         secured: false,
         failed: false,
-        own,
     };
     WRAPS.with(|m| m.borrow_mut().insert(id, w));
     NanBox::number(id as f64)
@@ -622,6 +654,8 @@ struct Pumped {
     out: Vec<u8>,
     data: Vec<u8>,
     secure: Option<super::net::SecureInfo>,
+    /// A server took a client's hello for a renegotiation.
+    handshake_start: bool,
     session: Option<Vec<u8>>,
     end: bool,
     error: Option<NetError>,
@@ -662,13 +696,18 @@ impl Wrap {
             match self.eng.conn.handshake()? {
                 HandshakeStatus::Complete => {
                     self.secured = true;
-                    p.secure = Some(secure_info(&self.eng.conn, self.own.clone()));
+                    p.secure = Some(secure_info(&self.eng.conn, self.eng.own.clone()));
                 }
                 HandshakeStatus::WantWrite => {}
                 HandshakeStatus::WantRead => break,
             }
         }
         if self.secured {
+            let r = self.eng.reneg();
+            p.handshake_start |= r.started;
+            if r.secure.is_some() {
+                p.secure = r.secure;
+            }
             match self.eng.take_plain() {
                 Ok(d) => p.data = d,
                 Err(e) if !self.eng.conn.received_close_notify() => return Err(e),
@@ -689,9 +728,10 @@ fn wrap_op<T>(id: u64, f: impl FnOnce(&mut Wrap) -> T) -> Option<T> {
 }
 
 /// `tlsWrapPump(id, bytes?)` — feeds the peer's bytes; returns `{ out,
-/// data, secure, session, end, error }` (each only when there is one):
-/// bytes to write to the stream, decrypted application data, the session
-/// details once the handshake is done, a new session token, the peer's
+/// data, secure, handshakeStart, session, end, error }` (each only when
+/// there is one): bytes to write to the stream, decrypted application data,
+/// the session details once a handshake (or a renegotiation) is done, a
+/// renegotiation a client started, a new session token, the peer's
 /// `close_notify`, a failure.
 fn tls_wrap_pump(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let id = id_arg(cx, args)?;
@@ -716,6 +756,9 @@ fn tls_wrap_pump(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     if let Some(info) = p.secure {
         let v = secure_value(cx, info)?;
         cx.set(o, "secure", v);
+    }
+    if p.handshake_start {
+        cx.set(o, "handshakeStart", NanBox::boolean(true));
     }
     if let Some(t) = p.session {
         let v = make_buffer(cx, t)?;
@@ -814,6 +857,58 @@ fn tls_export(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     }
 }
 
+/// `tlsRenegotiate(socketId, wrapId)` — starts a TLS 1.2 renegotiation on a
+/// TLS socket (`socketId`) or a wrapped stream (`wrapId`, when not `null`):
+/// a client sends a new hello, a server a `HelloRequest`. Returns the
+/// records to write to a wrapped stream (`undefined` for a socket, whose
+/// writer sends them); throws OpenSSL's `no renegotiation` when the session
+/// cannot renegotiate (not established, TLS 1.3, closing). Asking again
+/// while one is under way changes nothing.
+fn tls_renegotiate(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let start = |e: &mut Eng| -> Result<(), purecrypto::tls::Error> {
+        if !e.conn.is_renegotiating() {
+            e.conn.renegotiate()?;
+        }
+        Ok(())
+    };
+    let w = arg(args, 1);
+    let r = if w.is_undefined() || w.is_null() {
+        let id = cx.to_number(arg(args, 0))? as u64;
+        // (The socket's writer sends the records.)
+        let r = super::net::with_sock_tls(id, start);
+        if matches!(r, Some(Ok(()))) {
+            super::net::flush_sock(id);
+        }
+        r.map(|r| r.map(|()| None))
+    } else {
+        let id = cx.to_number(w)? as u64;
+        wrap_op(id, |w| {
+            if w.secured && !w.failed {
+                Some(start(&mut w.eng).and_then(|()| w.eng.take_out().map(Some)))
+            } else {
+                None
+            }
+        })
+        .flatten()
+    };
+    match r {
+        Some(Ok(None)) => Ok(NanBox::undefined()),
+        Some(Ok(Some(out))) => make_buffer(cx, out),
+        _ => {
+            let e = js_error(
+                cx,
+                "error:0A000153:SSL routines::no renegotiation",
+                "ERR_SSL_NO_RENEGOTIATION",
+            );
+            let l = cx.string("SSL routines");
+            cx.set(e, "library", l);
+            let r = cx.string("no renegotiation");
+            cx.set(e, "reason", r);
+            Err(e)
+        }
+    }
+}
+
 /// `tlsWrapFree(id)` — drops the engine.
 fn tls_wrap_free(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let id = id_arg(cx, args)?;
@@ -824,8 +919,9 @@ fn tls_wrap_free(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 /// Adds the TLS primitives to the host object `h`.
 pub(super) fn install(cx: &mut Ctx<'_>, h: NanBox) {
     type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> Result<NanBox, NanBox>;
-    let prims: [(&str, u32, Prim); 10] = [
+    let prims: [(&str, u32, Prim); 11] = [
         ("tlsExport", 5, tls_export),
+        ("tlsRenegotiate", 2, tls_renegotiate),
         ("tlsCheckTuning", 1, |cx, args| {
             tuning(cx, arg(args, 0)).map(|_| NanBox::undefined())
         }),

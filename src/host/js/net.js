@@ -137,6 +137,9 @@ Socket.prototype._onNative = function (kind, a, b) {
     case "session":
       if (this._onSession) this._onSession(a);
       break;
+    case "handshakestart":
+      if (this._onHandshakeStart) this._onHandshakeStart();
+      break;
     case "data":
       this.bytesRead += a.length;
       this._active();

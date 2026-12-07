@@ -188,7 +188,19 @@ function TLSSocket(socket, options) {
 inherit(TLSSocket, net.Socket);
 
 TLSSocket.prototype._onSecure = function (info) {
+  if (this._secured) {
+    // A renegotiation completed: the session's details may have changed
+    // (a client certificate asked for on demand).
+    this._info = info;
+    if (this._isServer && this._requestCert && info.cert && !this.authorized) {
+      this.authorized = true;
+      this.authorizationError = null;
+    }
+    this.emit("secure");
+    return;
+  }
   this._info = info;
+  this._lastHandshake = Date.now();
   this._secured = true;
   this.alpnProtocol = info.alpn || false;
   if (this._isServer) {
@@ -212,8 +224,39 @@ TLSSocket.prototype._onSecure = function (info) {
     this.authorized = verify;
     if (!verify) this.authorizationError = "UNABLE_TO_VERIFY_LEAF_SIGNATURE";
     this.servername = this._tlsOptions && this._tlsOptions.sni ? this._tlsOptions.sni : false;
-    this.emit("secureConnect");
+    // (Node's `secureConnect` comes from a `secure` listener tls.connect
+    // adds first: a listener added from it waits for the next `secure`.)
+    var self = this;
+    this.prependOnceListener("secure", function () { self.emit("secureConnect"); });
+    this.emit("secure");
   }
+};
+// A server took a client's hello for a renegotiation: Node's limits
+// (`tls.CLIENT_RENEG_LIMIT` handshakes within `CLIENT_RENEG_WINDOW`
+// seconds of each other) and `disableRenegotiation()` make the socket
+// emit an error; the handshake itself goes on unless the socket is
+// destroyed.
+TLSSocket.prototype._onHandshakeStart = function () {
+  if (!this._isServer) return;
+  var now = Date.now(), last = this._lastHandshake || now;
+  this._lastHandshake = now;
+  if (now - last >= exports.CLIENT_RENEG_WINDOW * 1000) this._handshakes = 1;
+  else this._handshakes = (this._handshakes || 0) + 1;
+  if (this._handshakes > exports.CLIENT_RENEG_LIMIT) {
+    this._emitTLSError(codeError(Error, "TLS session renegotiation attack detected", "ERR_TLS_SESSION_ATTACK"));
+    return;
+  }
+  if (this._renegDisabled) {
+    this._emitTLSError(codeError(Error, "TLS session renegotiation disabled for this socket", "ERR_TLS_RENEGOTIATION_DISABLED"));
+  }
+};
+// (As in Node, only a socket a tls.Server handed out reports these as
+// `error`s.)
+TLSSocket.prototype._emitTLSError = function (err) {
+  if (this._controlReleased && !this.destroyed) this.emit("error", err);
+};
+TLSSocket.prototype.disableRenegotiation = function disableRenegotiation() {
+  this._renegDisabled = true;
 };
 TLSSocket.prototype._onSession = function (token) {
   this._session = token;
@@ -349,9 +392,9 @@ TLSSocket.prototype.getX509Certificate = function getX509Certificate() {
 TLSSocket.prototype.getPeerX509Certificate = function getPeerX509Certificate() {
   return this._info ? x509Of(this._info.cert) : undefined;
 };
-TLSSocket.prototype.getProtocol = function getProtocol() { return this._info ? this._info.protocol : null; };
+TLSSocket.prototype.getProtocol = function getProtocol() { return this._info && !this.destroyed ? this._info.protocol : null; };
 TLSSocket.prototype.getCipher = function getCipher() {
-  if (!this._info) return null;
+  if (!this._info || this.destroyed) return null;
   var std = this._info.cipher || "unknown";
   return { name: this._info.cipherName || std, standardName: std, version: this._info.protocol };
 };
@@ -365,7 +408,7 @@ TLSSocket.prototype.setSession = function setSession(session) {
 };
 // The key exchange's ephemeral key (a client's view; servers get null).
 TLSSocket.prototype.getEphemeralKeyInfo = function getEphemeralKeyInfo() {
-  if (!this._info || this._isServer) return null;
+  if (!this._info || this._isServer || this.destroyed) return null;
   return Object.assign({}, this._info.group || {});
 };
 TLSSocket.prototype.getFinished = function getFinished() { return undefined; };
@@ -384,21 +427,36 @@ function typeName(v) {
 function argType(name, what, v) {
   return codeError(TypeError, "The \"" + name + "\" argument must be " + what + ". Received " + (v === undefined ? "undefined" : typeName(v)), "ERR_INVALID_ARG_TYPE");
 }
+// TLS 1.2 renegotiation: a client sends a new hello, a server asks the
+// client for one; `cb` runs on the next 'secure' (the handshake done).
+// (purecrypto fixes a connection's certificate checks when it starts, so
+// `options.requestCert` / `rejectUnauthorized` change nothing here; a
+// server's `requestCert` asks for a certificate on every handshake.)
 TLSSocket.prototype.renegotiate = function renegotiate(options, cb) {
   if (options === null || typeof options !== "object") throw argType("options", "of type object", options);
   if (cb !== undefined && typeof cb !== "function") throw argType("callback", "of type function", cb);
   if (this.destroyed) return;
-  var err;
+  var err = null;
   if (this._info && this._info.protocol === "TLSv1.3") {
     // (TLS 1.3 has no renegotiation; OpenSSL refuses it so.)
     err = codeError(Error, "error:0A00010A:SSL routines::wrong ssl version", "ERR_SSL_WRONG_SSL_VERSION");
     err.library = "SSL routines";
     err.reason = "wrong ssl version";
   } else {
-    err = codeError(Error, "TLS session renegotiation is not supported", "ERR_TLS_RENEGOTIATION_DISABLED");
+    var w = this._wrap;
+    try {
+      var out = h.tlsRenegotiate(this._id, w ? w.id : null);
+      if (out && out.length) this._parent.write(out);
+    } catch (e) {
+      err = e;
+    }
   }
-  if (cb) tick(cb, err);
-  return false;
+  if (err) {
+    if (cb) tick(cb, err);
+    return false;
+  }
+  if (cb) this.once("secure", function () { cb(null); });
+  return true;
 };
 TLSSocket.prototype.exportKeyingMaterial = function exportKeyingMaterial(length, label, context) {
   if (typeof length !== "number") throw argType("length", "of type number", length);
@@ -467,6 +525,10 @@ TLSSocket.prototype._wrapIn = function (chunk) {
     w.queued = [];
     for (var i = 0; i < q.length; i++) this._wrapWrite(q[i][0], q[i][1]);
     if (w.ending) { var f = w.ending; w.ending = null; this._wrapFinal(f); }
+  }
+  if (r.handshakeStart) {
+    this._onHandshakeStart();
+    if (this.destroyed) return;
   }
   if (r.data) {
     this.bytesRead += r.data.length;
@@ -594,7 +656,7 @@ Server.prototype._adopt = function (aid, local, remote) {
   s._peername = remote;
   s._server = this;
   s._caList = this._ctx.ca;
-  s.once("secure", function () { self.emit("secureConnection", s); });
+  s.once("secure", function () { s._controlReleased = true; self.emit("secureConnection", s); });
   s._id = h.netStart(aid, this._ctx.id, s._onNative.bind(s));
   return s;
 };

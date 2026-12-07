@@ -1,0 +1,6 @@
+both client TLSv1.3 {"type":"TLSGroup","name":"X25519MLKEM768"}
+both with fallback client TLSv1.3 {"type":"TLSGroup","name":"X25519MLKEM768"}
+client offers both client TLSv1.3 {"type":"ECDH","name":"X25519","size":253}
+server only server tlsClientError
+server only client error
+done

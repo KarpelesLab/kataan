@@ -133,12 +133,33 @@ fn tls_over_existing_streams() {
 /// `getEphemeralKeyInfo`, `exportKeyingMaterial` agreeing on both ends
 /// (sockets and wrapped streams), `renegotiate` under TLS 1.3, a server's
 /// `getSession`, `minVersion` / `maxVersion` / `ecdhCurve` / `ciphers`, and
-/// encrypted PEM keys with `passphrase`. (Certificates are
-/// `node:crypto` `X509Certificate`s, hence the feature.)
-#[cfg(feature = "crypto")]
+/// encrypted PEM keys with `passphrase`.
 #[test]
 fn tls_session_and_certificate_details() {
     assert_eq!(run("tls-details.js"), expected("tls-details.js"));
+}
+
+/// TLS 1.2 renegotiation: client- and server-initiated `renegotiate()` over
+/// sockets and wrapped streams (`'secure'` on both ends, the callback, data
+/// across it), `tls.CLIENT_RENEG_LIMIT` / `CLIENT_RENEG_WINDOW` and
+/// `ERR_TLS_SESSION_ATTACK`, `disableRenegotiation()`, argument checks.
+#[test]
+fn tls_renegotiation() {
+    assert_eq!(run("tls-reneg.js"), expected("tls-reneg.js"));
+}
+
+/// Key exchange: Node 22's default groups (x25519 first, no post-quantum
+/// hybrid), `ecdhCurve` on either end, `getEphemeralKeyInfo()`.
+#[test]
+fn tls_key_exchange_groups() {
+    assert_eq!(run("tls-kex.js"), expected("tls-kex.js"));
+}
+
+/// `X25519MLKEM768` when `ecdhCurve` names it (recorded from Node 24, which
+/// has it): `getEphemeralKeyInfo()` is `{ type: 'TLSGroup', name }`.
+#[test]
+fn tls_post_quantum_key_exchange() {
+    assert_eq!(run("tls-kex-pq.js"), expected("tls-kex-pq.js"));
 }
 
 /// readline over in-memory streams: line splitting, `question`, async

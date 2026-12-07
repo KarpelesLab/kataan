@@ -539,6 +539,8 @@ enum Ev {
     /// A Unix-domain socket connected (it has no addresses).
     ConnectPipe,
     Secure(Box<SecureInfo>),
+    /// A server took a client's hello for a renegotiation.
+    HandshakeStart,
     /// A client got a resumable session (its `getSession()` token).
     Session(Vec<u8>),
     Data(Vec<u8>),
@@ -672,6 +674,24 @@ pub(super) struct Eng {
     pub(super) conn: purecrypto::tls::Connection,
     /// Wire bytes the engine did not take yet.
     pub(super) pending: Vec<u8>,
+    /// This side's own leaf certificate, if it presents one.
+    pub(super) own: Option<Vec<u8>>,
+    /// The engine is a server's.
+    server: bool,
+    /// Renegotiations completed as last reported.
+    renegotiated: u32,
+    /// A renegotiation handshake was in flight as last seen.
+    renegotiating: bool,
+}
+
+/// What TLS 1.2 renegotiation did since the engine was last asked.
+#[derive(Default)]
+pub(super) struct Reneg {
+    /// A server took a client's hello for a new handshake (Node's
+    /// `onhandshakestart`, which its renegotiation limits count).
+    pub(super) started: bool,
+    /// The session details once one completed (another `'secure'`).
+    pub(super) secure: Option<SecureInfo>,
 }
 
 impl Tls {
@@ -685,6 +705,37 @@ impl Tls {
 type TlsResult<T> = Result<T, purecrypto::tls::Error>;
 
 impl Eng {
+    pub(super) fn new(
+        conn: purecrypto::tls::Connection,
+        own: Option<Vec<u8>>,
+        server: bool,
+    ) -> Self {
+        Eng {
+            conn,
+            pending: Vec::new(),
+            own,
+            server,
+            renegotiated: 0,
+            renegotiating: false,
+        }
+    }
+
+    /// What renegotiation did since the last call. (A server's handshake
+    /// starts when it takes the client's hello and lasts at least another
+    /// round trip, so sampling after each read sees every one.)
+    pub(super) fn reneg(&mut self) -> Reneg {
+        let mut r = Reneg::default();
+        let now = self.conn.is_renegotiating();
+        r.started = self.server && now && !self.renegotiating;
+        self.renegotiating = now;
+        let count = self.conn.renegotiation_count();
+        if count != self.renegotiated {
+            self.renegotiated = count;
+            r.secure = Some(secure_info(&self.conn, self.own.clone()));
+        }
+        r
+    }
+
     /// Everything the engine wants to send.
     pub(super) fn take_out(&mut self) -> TlsResult<Vec<u8>> {
         let mut out = Vec::new();
@@ -1050,10 +1101,8 @@ fn run_conn(mut stream: NetStream, mode: Mode, c: Conn) {
     let tls = match tls {
         None => None,
         Some((conn, host, own)) => {
-            let mut eng = Eng {
-                conn,
-                pending: Vec::new(),
-            };
+            let server = host.is_none();
+            let mut eng = Eng::new(conn, own, server);
             if let Err(e) = handshake(&mut eng, &mut stream, host.as_deref()) {
                 if !c.shared.dead() {
                     report(&c.ev, e);
@@ -1061,6 +1110,7 @@ fn run_conn(mut stream: NetStream, mode: Mode, c: Conn) {
                 let _ = stream.shutdown(Shutdown::Both);
                 return;
             }
+            let own = eng.own.clone();
             c.ev.send(Box::new(Ev::Secure(Box::new(secure_info(&eng.conn, own)))));
             let t = Arc::new(Tls {
                 eng: Mutex::new(eng),
@@ -1176,11 +1226,21 @@ fn reader(
                 }
             }
             Some(t) => {
-                if let Err(e) = t.lock().feed(&buf[..n]) {
+                let mut e = t.lock();
+                if let Err(err) = e.feed(&buf[..n]) {
+                    drop(e);
                     if !shared.dead() {
-                        ev.send(Box::new(Ev::Error(Box::new(tls_error(&e)))));
+                        ev.send(Box::new(Ev::Error(Box::new(tls_error(&err)))));
                     }
                     return;
+                }
+                let r = e.reneg();
+                drop(e);
+                if r.started {
+                    ev.send(Box::new(Ev::HandshakeStart));
+                }
+                if let Some(info) = r.secure {
+                    ev.send(Box::new(Ev::Secure(Box::new(info))));
                 }
                 if let Some(n) = nudge {
                     let _ = n.send(WMsg::Flush);
@@ -1399,6 +1459,7 @@ fn open_conn(cx: &mut Ctx<'_>, cb: NanBox) -> (u64, Conn) {
                         let o = secure_value(cx, *info)?;
                         alloc::vec![k, o]
                     }
+                    Ev::HandshakeStart => alloc::vec![cx.string("handshakestart")],
                     Ev::Session(token) => {
                         let k = cx.string("session");
                         let v = make_buffer(cx, token)?;
@@ -2104,6 +2165,17 @@ pub(super) fn with_sock_tls<T>(id: u64, f: impl FnOnce(&mut Eng) -> T) -> Option
     })?;
     let mut e = t.lock();
     Some(f(&mut e))
+}
+
+/// Has the writer of socket `id` send what its TLS engine queued (records
+/// an engine call made outside a read or a write, such as a
+/// renegotiation's hello).
+pub(super) fn flush_sock(id: u64) {
+    SOCKS.with(|m| {
+        if let Some(tx) = m.borrow().get(&id).and_then(|s| s.tx.as_ref()) {
+            let _ = tx.send(WMsg::Flush);
+        }
+    });
 }
 
 /// Registers a server's TLS configuration; returns its id.
