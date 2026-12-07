@@ -193,7 +193,12 @@ function addBuiltin(name, obj) {
 }
 ["path", "os", "util", "querystring", "process"].forEach(function (n) { addBuiltin(n, g[n]); });
 // (`Blob` is read on use: the CLI installs it on first use, `crate::host::lazy`.)
-if (g.Buffer) addBuiltin("buffer", { Buffer: g.Buffer, atob: g.atob, btoa: g.btoa, get Blob() { return g.Blob; } });
+if (g.Buffer) {
+  var bufMod = { Buffer: g.Buffer, atob: g.atob, btoa: g.btoa, get Blob() { return g.Blob; }, get File() { return g.File; } };
+  var bx = h.bufferMod || {};
+  keys(bx).forEach(function (k) { bufMod[k] = bx[k]; });
+  addBuiltin("buffer", bufMod);
+}
 if (g.URL) addBuiltin("url", { URL: g.URL, URLSearchParams: g.URLSearchParams, fileURLToPath: fileURLToPath, pathToFileURL: pathToFileURL });
 var lib = h.lib || {};
 keys(lib).forEach(function (n) { addBuiltin(n, lib[n]); });
@@ -414,6 +419,9 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
         ("cwd", cwd),
     ] {
         interp.realm_mut().set_property(h, name, f);
+    }
+    if let Some(m) = super::buffer::module_extras(interp) {
+        interp.realm_mut().set_property(h, "bufferMod", m);
     }
     let g = interp.global_object().expect("global object");
     interp

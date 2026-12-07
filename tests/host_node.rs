@@ -182,11 +182,11 @@ fn buffer_concat_and_slice() {
         run("Buffer.from('hello world').slice(6).toString()"),
         "world"
     );
-    // `subarray` returns a plain Uint8Array view (engine synthesizes it over the
-    // Buffer override); its bytes are correct — wrap it back to read as text.
+    // `subarray` is a Buffer view too.
+    assert_eq!(run("Buffer.from('abcdef').subarray(-3).toString()"), "def");
     assert_eq!(
-        run("Buffer.from(Buffer.from('abcdef').subarray(-3)).toString()"),
-        "def"
+        run("Buffer.from('abcdef').subarray(1) instanceof Buffer"),
+        "true"
     );
     assert_eq!(run("Buffer.from('abcdef').subarray(-3).length"), "3");
 }

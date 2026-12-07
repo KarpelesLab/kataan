@@ -6,6 +6,7 @@
 //! independently testable; `install_all` wires them together for the CLI.
 use crate::nbexec::Interp;
 
+pub(crate) mod buffer;
 #[cfg(feature = "module")]
 mod child;
 #[cfg(feature = "module")]

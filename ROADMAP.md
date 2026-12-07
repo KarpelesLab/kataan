@@ -2125,7 +2125,7 @@ A useful, documented subset, `node:`-prefixed: `fs` (sync + promises),
 `crypto`, `zlib`, `child_process`, `worker_threads` (shared with §3.8 agents),
 `assert`, `timers`. Gaps documented per module.
 
-**Status (2026-12-06).** Pure subset (Rust, `src/host/node.rs`): `Buffer`,
+**Status (2026-12-06).** Pure subset (Rust, `src/host/node.rs`, `src/host/buffer.rs`): `Buffer`,
 `path`, `os`, `util`, `querystring`, `process` basics. I/O modules
 (`src/host/nodelib.rs`: original JavaScript in `src/host/js/*.js` over the
 synchronous leaf primitives of `src/host/fs.rs`), reachable through
@@ -2134,6 +2134,31 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
 `testdata/node/core/` whose `.expected` outputs were recorded from Node 22
 (the tests do not need `node`).
 
+- **`Buffer` / `node:buffer`** (2026-12-07; `src/host/buffer.rs`): a
+  `Buffer` is a real `Uint8Array` with `Buffer.prototype` as its
+  `[[Prototype]]` (made natively — no per-instance own methods any more).
+  Every Node 22 encoding (`utf8`, `utf16le`/`ucs2`, `latin1`/`binary`,
+  `ascii`, `base64`, `base64url`, `hex`, any letter case), read from the
+  engine's WTF-8 strings so `utf16le` / `latin1` see real UTF-16 units and
+  `utf8` turns a lone surrogate into U+FFFD; Node's forgiving base64 and
+  stop-at-the-first-bad-pair hex; `toString(enc, start, end)`,
+  `byteLength`, `write` (whole characters only), `fill`, `compare` (static
+  and ranged), `equals`, `indexOf` / `lastIndexOf` / `includes` (with
+  Node's offset rules), `copy` (overlap-safe), `slice` / `subarray` (both
+  `Buffer`s), `swap16/32/64`, every numeric accessor (`[U]Int8/16/32`,
+  `[U]IntLE/BE` 1–6 bytes, `Float`/`Double`, `BigInt64` / `BigUInt64`,
+  the `Uint` aliases), the `<enc>Slice` / `<enc>Write` methods,
+  `Buffer.of` / `copyBytesFrom` / `poolSize`, and `transcode`, `isUtf8`,
+  `isAscii`, `kMaxLength`, `kStringMaxLength`, `constants`, `SlowBuffer`
+  from `node:buffer`; Node's argument checks and error codes / messages
+  (`ERR_OUT_OF_RANGE`, `ERR_BUFFER_OUT_OF_BOUNDS`, `ERR_UNKNOWN_ENCODING`,
+  `ERR_INVALID_BUFFER_SIZE`, ICU's `U_*` for `transcode`). Fixture
+  `core/buffer.js` (≈ 280 cases, recorded with Node 22.13). 1 MB timings
+  (ms per call, before → after; Node 22 in brackets): `toString('hex')`
+  17.5 → 1.5 [0.8], `toString('base64')` 1.8 → 0.7 [0.3],
+  `from(b64, 'base64')` 2.1 → 0.8 [0.2], `toString('utf16le')` (was
+  unsupported) 1.4 [0.4], `byteLength` (utf8) 0.8 → 0.2 [0.3].
+  `allocUnsafe` still zero-fills.
 - **`events`**: `EventEmitter` (`on`/`addListener`, `once`, `prepend*`,
   `off`/`removeListener`, `removeAllListeners`, `emit`, `listeners`,
   `rawListeners`, `listenerCount`, `eventNames`, `set`/`getMaxListeners` with

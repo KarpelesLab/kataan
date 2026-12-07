@@ -1,0 +1,281 @@
+# strings
+0: 616263 (buf)
+1: false
+2: 616263 (buf)
+3: 610062006300 (buf)
+4: THROW TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: nope
+5: 616263 (buf)
+6: 3
+7: 5
+8: 5
+9: 3
+10: 1
+11: 3
+12: THROW TypeError ERR_INVALID_ARG_TYPE: The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received type number (5)
+13: 7
+14: ab (buf)
+15:  (buf)
+16: 12 (buf)
+17:  (buf)
+18: 68656c6c6f (buf)
+19: 68656c6c6f (buf)
+20: 68 (buf)
+21: 68656c6c6f3eff (buf)
+22: 68656c6c6f3eff (buf)
+23:  (buf)
+24: 69 (buf)
+25: 69b7 (buf)
+26: e9ac3d00 (buf)
+27: e9ac3d00 (buf)
+28: e900ac203dd800de00d8 (buf)
+29: "~\u0000A"
+30: 2
+31: 55296
+32: "hel"
+33: "el"
+34: ""
+35: "el"
+36: "hello"
+37: THROW TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: nope
+38: THROW TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: null
+39: "ello"
+40: "656c6c6f"
+41: "��A�"
+42: "5 68e282ac6c"
+43: "1 0000680000"
+44: "1 0068000000"
+45: "3 00abcdef00"
+46: "1 ab00000000"
+47: "0 0000000000"
+48: "2 6100000000"
+49: THROW RangeError ERR_OUT_OF_RANGE: The value of "offset" is out of range. It must be >= 0 && <= 5. Received 6
+50: THROW RangeError ERR_OUT_OF_RANGE: The value of "offset" is out of range. It must be >= 0 && <= 5. Received -1
+51: THROW RangeError ERR_OUT_OF_RANGE: The value of "offset" is out of range. It must be an integer. Received 1.5
+52: THROW TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: 1
+53: THROW RangeError ERR_OUT_OF_RANGE: The value of "length" is out of range. It must be >= 0 && <= 5. Received 9
+54: THROW TypeError ERR_INVALID_ARG_TYPE: argument must be a string
+55: THROW TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: nope
+56: "0 0000000000"
+57: "5 68656c6c6f"
+58: "abababababab"
+59: "616263616263"
+60: "e9e9e9e9e9e9"
+61: "e900e900e900"
+62: "00ababababab"
+63: "00ababab0000"
+64: THROW TypeError ERR_INVALID_ARG_VALUE: The argument 'value' is invalid. Received 'zz'
+65: "000000000000"
+66: "010101010101"
+67: "ffffffffffff"
+68: "010101010101"
+69: "010101010101"
+70: "010203040102"
+71: THROW RangeError ERR_OUT_OF_RANGE: The value of "offset" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+72: THROW RangeError ERR_OUT_OF_RANGE: The value of "end" is out of range. It must be >= 0 && <= 6. Received 7
+73: "000000000000"
+74: THROW TypeError ERR_INVALID_ARG_TYPE: The "offset" argument must be of type number. Received type string ('1')
+75: THROW TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: nope
+76: "000000000000"
+77: "000000000000"
+78: "abca"
+79: THROW TypeError ERR_INVALID_ARG_VALUE: The argument 'value' is invalid. Received 'zz'
+80: "00000000"
+81: THROW RangeError ERR_OUT_OF_RANGE: The value of "size" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+82: THROW TypeError ERR_INVALID_ARG_TYPE: The "size" argument must be of type number. Received type string ('5')
+83: 1
+84: THROW RangeError ERR_OUT_OF_RANGE: The value of "size" is out of range. It must be >= 0 && <= 9007199254740991. Received NaN
+# bytes
+0: 1
+1: 127
+2: THROW RangeError ERR_OUT_OF_RANGE: The value of "offset" is out of range. It must be >= 0 and <= 11. Received 12
+3: THROW RangeError ERR_OUT_OF_RANGE: The value of "offset" is out of range. It must be >= 0 and <= 11. Received -1
+4: THROW RangeError ERR_OUT_OF_RANGE: The value of "offset" is out of range. It must be an integer. Received 1.5
+5: THROW TypeError ERR_INVALID_ARG_TYPE: The "offset" argument must be of type number. Received type string ('1')
+6: THROW TypeError ERR_INVALID_ARG_TYPE: The "offset" argument must be of type number. Received null
+7: THROW RangeError ERR_OUT_OF_RANGE: The value of "offset" is out of range. It must be an integer. Received NaN
+8: -1
+9: -32513
+10: -128
+11: THROW RangeError ERR_OUT_OF_RANGE: The value of "offset" is out of range. It must be >= 0 and <= 10. Received 11
+12: 67305985
+13: -8388481
+14: 4286578815
+15: THROW RangeError ERR_OUT_OF_RANGE: The value of "offset" is out of range. It must be >= 0 and <= 8. Received 9
+16: 1.539989614439558e-36
+17: 8.20788039913184e-304
+18: THROW RangeError ERR_OUT_OF_RANGE: The value of "offset" is out of range. It must be >= 0 and <= 4. Received 5
+19: 578437695752307201n
+20: 361984555277615231n
+21: 361984555277615231n
+22: 9151456275656541701n
+23: THROW RangeError ERR_OUT_OF_RANGE: The value of "offset" is out of range. It must be >= 0 and <= 4. Received 5
+24: 6618611909121
+25: 7735227711615
+26: 139640140924935
+27: -32768
+28: -8388481
+29: THROW RangeError ERR_OUT_OF_RANGE: The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received 7
+30: THROW TypeError ERR_INVALID_ARG_TYPE: The "byteLength" argument must be of type number. Received undefined
+31: THROW RangeError ERR_OUT_OF_RANGE: The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received 0
+32: THROW RangeError ERR_OUT_OF_RANGE: The value of "offset" is out of range. It must be >= 0 and <= 7. Received 8
+33: THROW RangeError ERR_BUFFER_OUT_OF_BOUNDS: Attempt to access memory outside buffer bounds
+34: THROW RangeError ERR_BUFFER_OUT_OF_BOUNDS: Attempt to access memory outside buffer bounds
+35: THROW RangeError ERR_BUFFER_OUT_OF_BOUNDS: Attempt to access memory outside buffer bounds
+36: "2 00ff0000"
+37: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= 0 and <= 255. Received 256
+38: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= 0 and <= 255. Received -1
+39: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= -128 and <= 127. Received 128
+40: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= -128 and <= 127. Received -129
+41: "1 01000000"
+42: "1 07000000"
+43: "1 00000000"
+44: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= 0 and <= 65535. Received 65536
+45: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= -32768 and <= 32767. Received -32769
+46: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= 0 and <= 4294967295. Received 4294967296
+47: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= -2147483648 and <= 2147483647. Received 2147483648
+48: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= 0 and <= 4294967295. Received -1
+49: "8 00000000fffffffe"
+50: "4 efbeadde00000000"
+51: THROW RangeError ERR_OUT_OF_RANGE: The value of "offset" is out of range. It must be >= 0 and <= 0. Received 1
+52: THROW RangeError ERR_OUT_OF_RANGE: The value of "offset" is out of range. It must be >= 0 and <= 2. Received 3
+53: "4 3fc0000000000000"
+54: "8 9a9999999999b9bf"
+55: "4 0000c07f00000000"
+56: "8 feffffffffffffff"
+57: "8 ffffffffffffffff"
+58: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= 0n and < 2n ** 64n. Received 18_446_744_073_709_551_616n
+59: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= -(2n ** 63n) and < 2n ** 63n. Received 9_223_372_036_854_775_808n
+60: THROW TypeError undefined: Cannot mix BigInt and other types, use explicit conversions
+61: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= 0n and < 2n ** 64n. Received -1n
+62: "4 0056341200000000"
+63: "4 00edcbaa00000000"
+64: "6 ffffffffffff0000"
+65: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= 0 and <= 16777215. Received 16777216
+66: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= -8388608 and <= 8388607. Received 8388608
+67: THROW RangeError ERR_OUT_OF_RANGE: The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received 7
+68: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= 0 and < 2 ** 48. Received 281_474_976_710_656
+69: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= -(2 ** 47) and < 2 ** 47. Received 140_737_488_355_328
+70: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= 0 and < 2 ** 40. Received 1_099_511_627_776
+71: THROW RangeError ERR_OUT_OF_RANGE: The value of "value" is out of range. It must be >= 0 and <= 4294967295. Received 1_099_511_627_776
+72: THROW RangeError ERR_OUT_OF_RANGE: The value of "offset" is out of range. It must be >= 0 and <= 2. Received 3
+73: -1
+74: 1
+75: 0
+76: THROW TypeError ERR_INVALID_ARG_TYPE: The "buf1" argument must be an instance of Buffer or Uint8Array. Received type string ('a')
+77: THROW TypeError ERR_INVALID_ARG_TYPE: The "buf2" argument must be an instance of Buffer or Uint8Array. Received an instance of Array
+78: 0
+79: 0
+80: THROW RangeError ERR_OUT_OF_RANGE: The value of "targetEnd" is out of range. It must be >= 0 && <= 3. Received 9
+81: THROW RangeError ERR_OUT_OF_RANGE: The value of "targetStart" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+82: 1
+83: THROW TypeError ERR_INVALID_ARG_TYPE: The "target" argument must be an instance of Buffer or Uint8Array. Received type string ('abc')
+84: THROW TypeError ERR_INVALID_ARG_TYPE: The "targetStart" argument must be of type number. Received type string ('1')
+85: THROW TypeError ERR_INVALID_ARG_TYPE: The "otherBuffer" argument must be an instance of Buffer or Uint8Array. Received type string ('abc')
+86: true
+87: 2
+88: 5
+89: 5
+90: 2
+91: 2
+92: 2
+93: 1
+94: 4
+95: 0
+96: 6
+97: THROW TypeError ERR_INVALID_ARG_TYPE: The "value" argument must be one of type number or string or an instance of Buffer or Uint8Array. Received an instance of Object
+98: THROW TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: x
+99: 4
+100: 1
+101: 1
+102: -1
+103: 6
+104: 2
+105: true
+106: false
+107: 2
+108: 1
+109: THROW TypeError ERR_UNKNOWN_ENCODING: Unknown encoding: 2
+110: 1
+111: 02010403 (buf)
+112: 0403020108070605 (buf)
+113: 0807060504030201 (buf)
+114: THROW RangeError ERR_INVALID_BUFFER_SIZE: Buffer size must be a multiple of 16-bits
+115: THROW RangeError ERR_INVALID_BUFFER_SIZE: Buffer size must be a multiple of 32-bits
+116: THROW RangeError ERR_INVALID_BUFFER_SIZE: Buffer size must be a multiple of 64-bits
+117: 6800ac20e9003dd800de (buf)
+118: 683fe93f (buf)
+119: 683f3f3f (buf)
+120: 68c3a9 (buf)
+121: 68e282ac (buf)
+122: THROW Error U_INVALID_CHAR_FOUND: Unable to transcode Buffer [U_INVALID_CHAR_FOUND]
+123: THROW Error U_ILLEGAL_ARGUMENT_ERROR: Unable to transcode Buffer [U_ILLEGAL_ARGUMENT_ERROR]
+124: THROW TypeError ERR_INVALID_ARG_TYPE: The "source" argument must be an instance of Buffer or Uint8Array. Received type string ('a')
+125: 6162 (buf)
+126: efbfbd (buf)
+127: ff3f (buf)
+128: THROW Error U_INVALID_CHAR_FOUND: Unable to transcode Buffer [U_INVALID_CHAR_FOUND]
+129: true
+130: false
+131: false
+132: true
+133: THROW TypeError ERR_INVALID_ARG_TYPE: The "input" argument must be an instance of ArrayBuffer, Buffer, or TypedArray. Received type string ('a')
+134: true
+135: false
+136: true
+137: THROW TypeError ERR_INVALID_ARG_TYPE: The "input" argument must be an instance of ArrayBuffer, Buffer, or TypedArray. Received an instance of DataView
+138: 9007199254740991
+139: 536870888
+140: "{\"MAX_LENGTH\":9007199254740991,\"MAX_STRING_LENGTH\":536870888}"
+141: 50
+142: 8192
+143: 01022c (buf)
+144: 0302 (buf)
+145: 0302 (buf)
+146: THROW TypeError ERR_INVALID_ARG_TYPE: The "view" argument must be an instance of TypedArray. Received an instance of Array
+147: 0103 (buf)
+148: 2
+149: THROW RangeError ERR_BUFFER_OUT_OF_BOUNDS: "offset" is outside of buffer bounds
+150: THROW RangeError ERR_BUFFER_OUT_OF_BOUNDS: "length" is outside of buffer bounds
+151: THROW TypeError ERR_INVALID_ARG_TYPE: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received type number (5)
+152: 0102 (buf)
+153: 0102 (buf)
+154: 6162 (buf)
+155: THROW TypeError ERR_INVALID_ARG_TYPE: The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received null
+156: 6162 (buf)
+157: THROW TypeError ERR_INVALID_ARG_TYPE: The "list[1]" argument must be an instance of Buffer or Uint8Array. Received type string ('b')
+158: THROW TypeError ERR_INVALID_ARG_TYPE: The "list" argument must be an instance of Array. Received type string ('a')
+159: 0
+160: 6162630000 (buf)
+161: true
+162: true
+163: true
+164: true
+165: false
+166: "104,101,108,108,111"
+167: "{\"type\":\"Buffer\",\"data\":[104,105]}"
+168: 6c6c (buf)
+169: 656c (buf)
+170: true
+171: "el"
+172: "hello"
+173: false
+174: "el"
+175: "68656c6c6f"
+176: "3 0068c3a9"
+177: "3 ababcf"
+178: "2"
+179: THROW RangeError ERR_OUT_OF_RANGE: The value of "targetStart" is out of range. It must be >= 0. Received -1
+180: THROW RangeError ERR_OUT_OF_RANGE: The value of "sourceStart" is out of range. It must be >= 0 && <= 3. Received -1
+181: THROW RangeError ERR_OUT_OF_RANGE: The value of "sourceStart" is out of range. It must be >= 0 && <= 3. Received 5
+182: THROW TypeError ERR_INVALID_ARG_TYPE: The "target" argument must be an instance of Buffer or Uint8Array. Received type string ('x')
+183: "\u0000"
+184: "aGk"
+185: "-_8"
+186: "+/8="
+# module
+0: "SlowBuffer,constants,isAscii,isUtf8,kMaxLength,transcode"
+1: "6800e900ac203dd800de00d87800"
+2: 133336
+3: true
+4: "hello world"
+5: "ȁ"

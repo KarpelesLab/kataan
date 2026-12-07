@@ -268,6 +268,116 @@ impl Ctx<'_> {
     pub fn copy_bytes(&self, v: NanBox) -> Option<Vec<u8>> {
         self.with_bytes(v, <[u8]>::to_vec)
     }
+
+    // ---- crate-internal helpers for the host's `Buffer` / `node:crypto` ----
+
+    /// `(ArrayBuffer, byteOffset, byteLength)` of a typed array or `DataView`.
+    pub(crate) fn view_parts(&self, v: NanBox) -> Option<(NanBox, usize, usize)> {
+        let w = self.interp.byte_window(v)?;
+        if matches!(
+            w.kind,
+            BufferKind::ArrayBuffer | BufferKind::SharedArrayBuffer
+        ) {
+            return None;
+        }
+        Some((NanBox::handle(w.buffer.to_raw()), w.off, w.len))
+    }
+
+    /// The element kind of a typed array (an index into the realm's
+    /// typed-array kinds: 0 `Int8Array`, 1 `Uint8Array`, 2
+    /// `Uint8ClampedArray`, ...), and its element count.
+    pub(crate) fn typed_array_info(&self, v: NanBox) -> Option<(u8, usize)> {
+        let h = Handle::from_raw(v.as_handle()?);
+        let kind = self.interp.realm.typed_kind(h)?;
+        Some((kind, self.interp.realm.typed_len(h).unwrap_or(0)))
+    }
+
+    /// A fresh `Uint8Array` viewing `[off, off + len)` of the `ArrayBuffer`
+    /// `buffer`, with `[[Prototype]]` `proto`.
+    pub(crate) fn uint8_view_with_proto(
+        &mut self,
+        buffer: NanBox,
+        off: usize,
+        len: usize,
+        proto: NanBox,
+    ) -> Option<NanBox> {
+        let b = Handle::from_raw(buffer.as_handle()?);
+        let view = self.interp.typed_array_over(b, 1, off, len)?;
+        if let Some(p) = proto.as_handle() {
+            self.interp
+                .realm
+                .set_native_proto(view, Handle::from_raw(p));
+        }
+        Some(NanBox::handle(view.to_raw()))
+    }
+
+    /// A fresh `Uint8Array` over `bytes` (moved in) with `[[Prototype]]`
+    /// `proto` — a `Buffer` when `proto` is `Buffer.prototype`.
+    pub(crate) fn new_uint8_array_with_proto(&mut self, bytes: Vec<u8>, proto: NanBox) -> NanBox {
+        let view = self.interp.uint8_array_from_vec(bytes);
+        if let Some(p) = proto.as_handle() {
+            self.interp
+                .realm
+                .set_native_proto(view, Handle::from_raw(p));
+        }
+        NanBox::handle(view.to_raw())
+    }
+
+    /// An internal (hidden) property of `obj`, read without running code.
+    pub(crate) fn hidden_get(&self, obj: NanBox, key: &str) -> Option<NanBox> {
+        let h = Handle::from_raw(obj.as_handle()?);
+        self.interp.realm.get_property(h, key)
+    }
+
+    /// Runs `f` over the WTF-8 bytes of the string `v` (lone surrogates kept
+    /// as their 3-byte WTF-8 form), or `None` if `v` is not a string. A flat
+    /// string is lent without a copy.
+    pub(crate) fn with_string_wtf8<R>(&self, v: NanBox, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let h = Handle::from_raw(v.as_handle()?);
+        if !self.interp.realm.is_string_handle(h) {
+            return None;
+        }
+        let rope = self.interp.realm.string_rope(h)?;
+        if let Some(b) = rope.as_leaf_bytes() {
+            return Some(f(b));
+        }
+        Some(f(&rope.materialize_bytes()))
+    }
+
+    /// The UTF-16 length of the string `v` (`None` when not a string).
+    pub(crate) fn string_utf16_len(&self, v: NanBox) -> Option<usize> {
+        let h = Handle::from_raw(v.as_handle()?);
+        if !self.interp.realm.is_string_handle(h) {
+            return None;
+        }
+        self.interp.realm.string_utf16_len(h)
+    }
+
+    /// A string from WTF-8 `bytes` (lone surrogates preserved).
+    pub(crate) fn string_from_wtf8(&mut self, bytes: Vec<u8>) -> NanBox {
+        NanBox::handle(self.interp.realm.new_string_wtf8(bytes).to_raw())
+    }
+
+    /// A string from ASCII `bytes` (its UTF-16 length known up front).
+    pub(crate) fn string_from_ascii(&mut self, bytes: &[u8]) -> NanBox {
+        debug_assert!(bytes.is_ascii());
+        let rope = crate::rope::Rope::from_ascii_bytes(bytes);
+        NanBox::handle(self.interp.realm.new_string_from_rope(rope).to_raw())
+    }
+
+    /// A `BigInt` of value `n`.
+    pub(crate) fn new_bigint_i128(&mut self, n: i128) -> NanBox {
+        let b = crate::bignum::BigInt::from_i128(n);
+        NanBox::handle(self.interp.realm.new_bigint(b).to_raw())
+    }
+
+    /// The value of the `BigInt` `v`: `None` when `v` is not a `BigInt`,
+    /// `Some(None)` when it does not fit an `i128`.
+    pub(crate) fn bigint_i128(&self, v: NanBox) -> Option<Option<i128>> {
+        let h = Handle::from_raw(v.as_handle()?);
+        let b = self.interp.realm.bigint_at(h)?;
+        Some(b.to_i128())
+    }
 }
 
 #[cfg(test)]

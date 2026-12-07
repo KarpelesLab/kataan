@@ -195,6 +195,21 @@ fn node_fs() {
     assert_eq!(run("core/fs.js"), expected("core/fs.js"));
 }
 
+/// `Buffer` / `node:buffer` against Node 22's recorded output: every
+/// encoding (lone surrogates, odd / invalid hex, forgiving base64),
+/// `toString` ranges, `byteLength`, `write`, `fill`, `compare`, `indexOf`,
+/// `copy`, `swap*`, the numeric accessors, `transcode`, `isUtf8` /
+/// `isAscii`, and the error codes and messages.
+#[test]
+fn node_buffer() {
+    let got = run("core/buffer.js");
+    let want = expected("core/buffer.js");
+    for (i, (g, w)) in got.lines().zip(want.lines()).enumerate() {
+        assert_eq!(g, w, "core/buffer.js line {}", i + 1);
+    }
+    assert_eq!(got.lines().count(), want.lines().count());
+}
+
 /// `node:events`: EventEmitter ordering, `once` / `prepend*`, `error`
 /// semantics, `newListener` / `removeListener`, subclassing (class and
 /// `util.inherits`), `events.once` / `events.on`, the max-listeners warning.
