@@ -9,7 +9,7 @@
 //! in a registry object that the CommonJS loader ([`super::cjs`]) exposes as
 //! `node:` builtins to both `require` and `import`.
 //!
-//! Only `events` and `process` ([`LIBS`]) run at startup. Every other module is **lazy** ([`LAZY`]): the registry holds a
+//! Only `events` and `process` (`LIBS`) run at startup. Every other module is **lazy** (`LAZY`): the registry holds a
 //! getter for each that evaluates the module (and, for the networking ones,
 //! registers the native primitives of `super::net`) on first use, so they
 //! cost a program that never touches them nothing — compiling them was most

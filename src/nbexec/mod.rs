@@ -7788,7 +7788,7 @@ impl Interp {
     }
 
     /// The native error class V8 names the error `v` by past its prototype
-    /// (see [`ERROR_CLASS`]): `None` for no error.
+    /// (see `ERROR_CLASS`): `None` for no error.
     #[must_use]
     pub fn error_class_name(&self, v: NanBox) -> Option<&'static str> {
         let h = v.as_handle().map(Handle::from_raw)?;
