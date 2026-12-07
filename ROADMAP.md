@@ -1842,13 +1842,35 @@ suspended generator, a pending reaction and the scoped function's locals
 intact; the same under an async function resumed by the outermost run's loop
 (directly, and through a constructor, a getter and a promise executor), the
 awaiting frame surviving into its next `await`; the original reproducer for
-all three; also under `KATAAN_GC_THRESHOLD=256 KATAAN_GC_VERIFY=panic`. Left:
-the host runtime's own nested runs (`host::cjs::run_source`,
-`host::support::run_prelude`) still use plain `run` — their installers hold
-bare handles across it (`subtle::install` keeps the `random` host function in
-a local across `run_prelude`), so each must root what it holds before
-switching to `run_rooted`; and a bundled module's factory runs through a raw
-closure's `cx.call`, which never collects. (A user CommonJS module `require`d
+all three; also under `KATAAN_GC_THRESHOLD=256 KATAAN_GC_VERIFY=panic`. **The
+host runtime's own nested runs collect too (2026-12-08):**
+`host::cjs::run_source` and `host::support::run_prelude` go through
+`Interp::with_rooted_run` (`run_rooted`'s gate around one run, the code-cache
+path included: `run_compiled_with`), each caller passing what it holds as
+`keep` (`subtle::install` its `random` function, the streams / fetch /
+messaging installers their primitives, `nodelib::install` its registry and
+host objects) or rooting it with `Ctx::holding` (the deferred-group triggers
+of `host::lazy`: a setter's value, `process`'s proxy-trap arguments — the
+target the proxy's invariant check reads after the trap, though the trap has
+taken the proxy off `process`'s chain — and the rejection hook's arguments);
+the Abort prelude runs rooted as well. A lazy `node:` module's getter is a
+rooted host call (`Ctx::register_rooted_fn`): its module script runs rooted
+and its factory is called through `Ctx::call_rooted` (the factory held across
+the call's safepoint), `lib` / `host` read back from their persistent slots
+after each, so the factory body collects. `inspect`'s prelude, loaded on
+first use from wherever a value is printed (callers holding their arguments),
+stays unrooted (`run_prelude_unrooted`). Whether a given install collects is
+the gate's call: a member access or call reaching the trigger qualifies
+(`globalThis.crypto`, `require('node:x')`, `process.on`), a bare global read
+(`crypto`: a non-relay crossing) does not; and a run collects only at its
+loops' back-edges. Tests (`host::gc_tests`, also under the stress settings):
+each of the 21 lazy `node:` modules, loaded from a function under a pinned
+threshold of 64, collects while loading (0 before) with the caller's locals
+and the registry intact; each deferred group installed from a function (via
+getter, setter and proxy traps) keeps what its callers hold, those with a
+looping prelude collecting inside; a 400k-object script run through
+`run_source` / `run_prelude` from a function peaks under 200k objects (over
+400k unrooted). (A user CommonJS module `require`d
 from a function is no nested run — its wrapper is an ordinary VM call — and
 already collected: a module allocating 4M objects required from an async
 function peaks at ~19 MB RSS, as when run directly.) **Byte-level
