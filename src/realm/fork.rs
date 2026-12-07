@@ -66,6 +66,7 @@ impl Realm {
             sealed_arrays: self.sealed_arrays.clone(),
             non_extensible_arrays: self.non_extensible_arrays.clone(),
             length_tracking_views: self.length_tracking_views.clone(),
+            shared_tracking: self.shared_tracking,
             host_exotic: self.host_exotic.clone(),
             watched_cells: self.watched_cells.clone(),
             nonwritable_array_lengths: self.nonwritable_array_lengths.clone(),

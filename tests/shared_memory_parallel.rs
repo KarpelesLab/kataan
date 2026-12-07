@@ -424,7 +424,8 @@ const tail = new Int32Array(gsab, 8);
 function get(a, i) { return a[i]; }
 function put(a, i, v) { a[i] = v; }
 function len(a) { return a.length; }
-for (let i = 0; i < 2000; i++) { get(track, i & 7); put(track, i & 3, 0); len(track); }
+function total(a) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] + 1; return s; }
+for (let i = 0; i < 2000; i++) { get(track, i & 7); put(track, i & 3, 0); len(track); total(track); }
 new Worker(`
 const { workerData } = require('worker_threads');
 const { gsab, ctl } = workerData;
@@ -437,7 +438,8 @@ Atomics.wait(ctl, 0, 0);
 put(track, 11, 7);
 console.log([gsab.byteLength, track.length, len(track), track[10], get(track, 10), get(track, 11),
   fixed.length, tail.length, tail[2], [...track].length, track.byteLength,
-  track.subarray(9).length, Array.from(track.keys()).length, Object.keys(track).length].join());
+  track.subarray(9).length, Array.from(track.keys()).length, Object.keys(track).length,
+  total(track)].join());
 "#;
-    in_every_jit_mode(src, "48,12,12,42,42,7,4,10,0,12,48,3,12,12");
+    in_every_jit_mode(src, "48,12,12,42,42,7,4,10,0,12,48,3,12,12,61");
 }

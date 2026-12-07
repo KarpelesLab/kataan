@@ -438,8 +438,9 @@ impl X64Assembler {
     /// loaded): to `miss` unless the cell is a typed-array view over an
     /// `Owned` byte store, whose slot is then in `r9`, or over a shared one
     /// ([`TypedLayout::shared_adjust`]), when `r9` reads as one: its data
-    /// pointer and length at the same displacements. Clobbers `rax`, `r8`
-    /// (audit mode) and `r11`.
+    /// pointer and length at the same displacements; then `r11` is 1 for a
+    /// shared store, else 0 (with no `shared_adjust`, `r11` is garbage).
+    /// Clobbers `rax`, `r8` (audit mode).
     pub(crate) fn t_view(&mut self, l: &JitLayout, t: &TypedLayout, miss: Label) {
         self.g_cmp_byte_imm(r::RCX, l.off_cell_tag, t.typed_disc);
         self.g_jcc(cc::NE, miss);
@@ -471,8 +472,10 @@ impl X64Assembler {
                 let owned = self.new_label();
                 let fixed = self.new_label();
                 let arc = self.new_label();
+                self.raw(&[0x45, 0x31, 0xdb]); // xor r11d, r11d
                 self.g_cmp_byte_imm(r::R9, t.off_store_tag, t.owned_tag);
                 self.g_jcc(cc::E, owned);
+                self.raw(&[0x41, 0xbb, 1, 0, 0, 0]); // mov r11d, 1
                 self.g_cmp_byte_imm(r::R9, t.off_store_tag, t.shared_fixed_tag);
                 self.g_jcc(cc::E, fixed);
                 self.g_cmp_byte_imm(r::R9, t.off_store_tag, t.shared_tag);
@@ -865,6 +868,15 @@ impl X64Assembler {
         self.p_is_handle(r::RCX, none);
         self.p_slot_rooted(l, r::RCX, none);
         self.t_view(l, t, none);
+        // (The kind slot first holds whether this view's `.length` must
+        // stay out of line: bit 8, see `t_shared_len_stale`.)
+        self.g_store_imm32(r::RBP, v.kind, 0);
+        if t.shared_adjust.is_some() {
+            let fresh = self.new_label();
+            self.t_shared_len_stale(realm, fresh);
+            self.g_store_imm32(r::RBP, v.kind, 0x100);
+            self.bind(fresh);
+        }
         for (last, s) in [(UINT8_CLAMPED, 0), (UINT16, 1), (FLOAT32, 2), (FLOAT64, 3)] {
             let next = self.new_label();
             self.g_cmp_byte_imm(r::RCX, t.off_kind, last);
@@ -896,6 +908,7 @@ impl X64Assembler {
         self.t_len_intact(realm, r::R8, intact);
         self.raw(&[0x0d, 0x00, 0x01, 0x00, 0x00]); // or eax, 0x100
         self.bind(intact);
+        self.g_or_mem(r::RAX, r::RBP, v.kind);
         self.g_store(r::RBP, v.kind, r::RAX);
         self.jmp(done);
         self.bind(none);
@@ -942,6 +955,23 @@ impl X64Assembler {
         self.g_jcc(cc::E, intact);
     }
 
+    /// Right after [`t_view`](Self::t_view) (`r11` = 1 for a shared store):
+    /// on to `fresh` unless the view is over a shared store and the realm
+    /// has a length-tracking view over a growable shared buffer, whose
+    /// length in its cell may be behind the buffer's (another agent grew
+    /// it): then the view's `.length` is the helper's, which reads the
+    /// buffer's. `realm` is the realm pointer's `ctx` (`r15`)
+    /// displacement. Clobbers `r11`.
+    fn t_shared_len_stale(&mut self, realm: i32, fresh: Label) {
+        let flag =
+            i32::try_from(crate::realm::Realm::jit_shared_tracking_offset()).unwrap_or(i32::MAX);
+        self.raw(&[0x4d, 0x85, 0xdb]); // test r11, r11
+        self.g_jcc(cc::E, fresh);
+        self.g_load(r::R11, r::R15, realm);
+        self.g_cmp_byte_imm(r::R11, flag, 0);
+        self.g_jcc(cc::E, fresh);
+    }
+
     /// A hoisted view's `length` (see [`t_len`](Self::t_len)) when the
     /// register at frame displacement `recv` holds it (as
     /// [`t_hoisted`](Self::t_hoisted)): `rax`, else to `miss` — also when
@@ -973,6 +1003,12 @@ impl X64Assembler {
     /// [`t_view`](Self::t_view), `rax` = the length (an integer) and on to
     /// `got`, else to `miss`. Clobbers `r11`.
     pub(crate) fn t_len(&mut self, t: &TypedLayout, realm: i32, miss: Label, got: Label) {
+        if t.shared_adjust.is_some() {
+            let fresh = self.new_label();
+            self.t_shared_len_stale(realm, fresh);
+            self.jmp(miss);
+            self.bind(fresh);
+        }
         let intact = self.new_label();
         self.t_len_intact(realm, r::RAX, intact);
         self.jmp(miss);

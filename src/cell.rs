@@ -143,15 +143,6 @@ impl VmFrame {
     }
 }
 
-/// A bit of a `Cell::TypedArray`'s `kind` byte: the view is
-/// length-tracking over a growable Shared Data Block, whose length another
-/// agent may raise at any time, so its `length` field is only the length it
-/// last saw (`Realm::typed_view` reads the block's current one, the spec's
-/// `ArrayBufferByteLength` of a shared buffer). With it set, the byte is no
-/// element kind compiled code serves: such a view's accesses take the
-/// helpers. [`Cell::as_typed_array`] reports the kind without it.
-pub const KIND_TRACKS_SHARED: u8 = 0x80;
-
 /// The free/release hook for an externally-owned byte region, run once when the
 /// backing [`ByteStore::External`] is dropped (swept). `ptr`/`len` are exactly
 /// the values passed to [`ByteStore::external`].
@@ -1934,9 +1925,6 @@ impl Cell {
     /// The typed-array view `(buffer, byte_offset, length, kind)`, if this is one.
     /// `buffer` is the backing *bytes* cell (for element access); use
     /// [`Cell::typed_array_object`] for the `[[ViewedArrayBuffer]]` object.
-    /// For a view that [tracks a shared length](Cell::typed_tracks_shared),
-    /// `length` is the one it last saw: `Realm::typed_view` has the current
-    /// one.
     #[must_use]
     pub fn as_typed_array(&self) -> Option<(Handle, usize, usize, u8)> {
         match self {
@@ -1946,16 +1934,9 @@ impl Cell {
                 length,
                 kind,
                 ..
-            } => Some((*buffer, *byte_offset, *length, *kind & !KIND_TRACKS_SHARED)),
+            } => Some((*buffer, *byte_offset, *length, *kind)),
             _ => None,
         }
-    }
-
-    /// Whether this is a length-tracking view over a growable Shared Data
-    /// Block ([`KIND_TRACKS_SHARED`]).
-    #[must_use]
-    pub fn typed_tracks_shared(&self) -> bool {
-        matches!(self, Cell::TypedArray { kind, .. } if *kind & KIND_TRACKS_SHARED != 0)
     }
 
     /// The `[[ViewedArrayBuffer]]` object handle of this view, if it is one.

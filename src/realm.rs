@@ -381,6 +381,9 @@ pub struct Realm {
     /// and instead becomes *out of bounds* when the buffer can no longer hold it.
     /// Non-GC-root: a stale entry for a dead handle is harmless.
     length_tracking_views: alloc::collections::BTreeSet<u64>,
+    /// Whether one of [`length_tracking_views`](Realm::length_tracking_views)
+    /// is over a growable Shared Data Block (see [`Realm::typed_view`]).
+    shared_tracking: bool,
     /// Objects whose properties only the host models (module namespace exotic
     /// objects): a hosted VM run sends every property access on them to the
     /// host. Never pruned — such an object lives as long as its module record.
@@ -1505,6 +1508,7 @@ impl Realm {
             aux_props: handle_map::HandleKeyedMap::new_logged(),
             fn_source: alloc::collections::BTreeMap::new(),
             length_tracking_views: alloc::collections::BTreeSet::new(),
+            shared_tracking: false,
             host_exotic: alloc::collections::BTreeSet::new(),
             watched_cells: handle_map::HandleKeyedMap::new(),
             frozen_arrays: alloc::collections::BTreeSet::new(),
@@ -1966,6 +1970,16 @@ impl Realm {
         core::mem::offset_of!(Realm, jit_typed_len_stamp)
     }
 
+    /// `Realm`-relative offset of the flag saying a length-tracking view
+    /// over a growable shared buffer exists (`shared_tracking`, a `bool`):
+    /// compiled code then reads no `.length` of a view over a shared store
+    /// from its cell, which may be behind the buffer's.
+    #[cfg(all(feature = "jit", jit_native))]
+    #[must_use]
+    pub(crate) fn jit_shared_tracking_offset() -> usize {
+        core::mem::offset_of!(Realm, shared_tracking)
+    }
+
     /// The hook for a change to a non-object cell's `[[Prototype]]` or
     /// auxiliary object: bumps the prototype epoch when a method-site cache
     /// watches the cell (see [`Self::watched_cells`]).
@@ -2362,21 +2376,13 @@ impl Realm {
     pub fn mark_length_tracking(&mut self, handle: Handle) {
         self.length_tracking_views.insert(handle.to_raw());
         // Over a growable Shared Data Block, other agents grow the buffer
-        // too: the view's length is read from the block on every use
-        // ([`Realm::typed_view`]), not kept in the cell.
-        let buffer = self
-            .heap
-            .get(handle)
-            .and_then(Cell::as_typed_array)
-            .map(|v| v.0);
-        if buffer.is_some_and(|b| {
-            matches!(
-                self.heap.get(b),
-                Some(Cell::Bytes(crate::cell::ByteStore::Shared(_)))
-            )
-        }) && let Some(Cell::TypedArray { kind, .. }) = self.heap.get_mut(handle)
-        {
-            *kind |= crate::cell::KIND_TRACKS_SHARED;
+        // too: the view's length is read from the block wherever it is used
+        // ([`Realm::typed_view`]); the one in the cell is only the length it
+        // last saw, which bounds compiled code's inline element accesses
+        // (any index past it takes the helper, which brings the cell up to
+        // date) but can no longer be its `.length`.
+        if !self.shared_tracking && self.typed_over_shared(handle) {
+            self.shared_tracking = true;
         }
         self.gc_side_log.push(handle.to_raw());
     }
@@ -3999,17 +4005,27 @@ impl Realm {
         ))
     }
 
+    /// Whether the view at `handle` is over a Shared Data Block.
+    fn typed_over_shared(&self, handle: Handle) -> bool {
+        self.heap
+            .get(handle)
+            .and_then(Cell::as_typed_array)
+            .and_then(|v| self.heap.get(v.0))
+            .is_some_and(|c| matches!(c, Cell::Bytes(crate::cell::ByteStore::Shared(_))))
+    }
+
     /// The typed-array view at `handle` as `(buffer, byte_offset, length,
     /// kind)`, if it is one ([`Cell::as_typed_array`]), with the current
-    /// length of a view that tracks a growable shared buffer's
-    /// ([`crate::cell::KIND_TRACKS_SHARED`]): another agent may have grown
-    /// it since this one last looked, and a shared buffer's byte length is
-    /// read afresh (`ArrayBufferByteLength`).
+    /// length of a length-tracking view over a growable shared buffer:
+    /// another agent may have grown it since this one last looked, and a
+    /// shared buffer's byte length is read afresh (`ArrayBufferByteLength`).
     #[must_use]
     pub(crate) fn typed_view(&self, handle: Handle) -> Option<(Handle, usize, usize, u8)> {
-        let cell = self.heap.get(handle)?;
-        let (buffer, off, len, kind) = cell.as_typed_array()?;
-        if !cell.typed_tracks_shared() {
+        let (buffer, off, len, kind) = self.heap.get(handle)?.as_typed_array()?;
+        if !self.shared_tracking
+            || !self.length_tracking_views.contains(&handle.to_raw())
+            || !self.typed_over_shared(handle)
+        {
             return Some((buffer, off, len, kind));
         }
         let cur = self.bytes_len(buffer).unwrap_or(0);
@@ -4019,6 +4035,19 @@ impl Realm {
             cur.saturating_sub(off) / typed_elem_size(kind),
             kind,
         ))
+    }
+
+    /// Brings the `length` a length-tracking view over a growable shared
+    /// buffer keeps in its cell up to the buffer's current length (see
+    /// [`Realm::mark_length_tracking`]): what compiled code's inline
+    /// element accesses are bounded by. A no-op for any other view.
+    fn sync_typed_len(&mut self, handle: Handle) {
+        if !self.shared_tracking {
+            return;
+        }
+        if let Some((_, _, len, _)) = self.typed_view(handle) {
+            self.set_typed_length(handle, len);
+        }
     }
 
     /// The element count of the typed-array view at `handle`, if it is one.
@@ -4084,6 +4113,7 @@ impl Realm {
         if let Some(v) = self.typed_get_fast(handle, i) {
             return Some(v);
         }
+        self.sync_typed_len(handle);
         let (buffer, byte_offset, length, kind) = self.typed_view(handle)?;
         // A fixed-length view whose resizable buffer shrank below its extent is
         // out of bounds: every integer-indexed read is `undefined` (IsValidInteger
@@ -4117,6 +4147,7 @@ impl Realm {
         {
             return true;
         }
+        self.sync_typed_len(handle);
         let Some((buffer, byte_offset, length, kind)) = self.typed_view(handle) else {
             return false;
         };
