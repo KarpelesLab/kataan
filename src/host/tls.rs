@@ -172,42 +172,27 @@ fn plain_key(cx: &mut Ctx<'_>, pem: String, o: NanBox) -> Result<String, NanBox>
     } else {
         Some(cx.to_string(pass)?)
     };
-    #[cfg(feature = "crypto")]
-    {
-        match super::crypto::decrypt_private_pem(&pem, pass.as_deref().map(str::as_bytes)) {
-            Ok(None) => Ok(pem),
-            Ok(Some((label, mut der))) => {
-                let body = super::web::b64_encode(&der);
-                der.fill(0);
-                Ok(alloc::format!(
-                    "-----BEGIN {label}-----\n{body}\n-----END {label}-----\n"
-                ))
-            }
-            Err(()) => {
-                let e = js_error(
-                    cx,
-                    "error:1C800064:Provider routines::bad decrypt",
-                    "ERR_OSSL_BAD_DECRYPT",
-                );
-                let l = cx.string("Provider routines");
-                cx.set(e, "library", l);
-                let r = cx.string("bad decrypt");
-                cx.set(e, "reason", r);
-                Err(e)
-            }
+    match super::crypto::decrypt_private_pem(&pem, pass.as_deref().map(str::as_bytes)) {
+        Ok(None) => Ok(pem),
+        Ok(Some((label, mut der))) => {
+            let body = super::web::b64_encode(&der);
+            der.fill(0);
+            Ok(alloc::format!(
+                "-----BEGIN {label}-----\n{body}\n-----END {label}-----\n"
+            ))
         }
-    }
-    #[cfg(not(feature = "crypto"))]
-    {
-        let _ = pass;
-        if pem.contains("ENCRYPTED") {
-            return Err(js_error(
+        Err(()) => {
+            let e = js_error(
                 cx,
-                "encrypted private keys need the crypto feature",
-                "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
-            ));
+                "error:1C800064:Provider routines::bad decrypt",
+                "ERR_OSSL_BAD_DECRYPT",
+            );
+            let l = cx.string("Provider routines");
+            cx.set(e, "library", l);
+            let r = cx.string("bad decrypt");
+            cx.set(e, "reason", r);
+            Err(e)
         }
-        Ok(pem)
     }
 }
 

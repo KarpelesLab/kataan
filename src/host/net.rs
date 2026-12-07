@@ -507,56 +507,6 @@ fn name_matches(c: &purecrypto::x509::Certificate, host: &str) -> bool {
     })
 }
 
-/// What `getPeerCertificate()` shows of a certificate.
-pub(super) struct CertInfo {
-    subject: Vec<(&'static str, String)>,
-    issuer: Vec<(&'static str, String)>,
-    alt: String,
-    valid_from: Option<u64>,
-    valid_to: Option<u64>,
-    fingerprint256: String,
-}
-
-fn cert_info(der: &[u8]) -> Option<CertInfo> {
-    use purecrypto::hash::{Digest, Sha256};
-    let c = purecrypto::x509::Certificate::from_der(der.to_vec()).ok()?;
-    let dn = |d: purecrypto::x509::DistinguishedName| {
-        let mut v = Vec::new();
-        for (k, f) in [
-            ("C", d.country),
-            ("O", d.organization),
-            ("OU", d.organizational_unit),
-            ("CN", d.common_name),
-            ("emailAddress", d.email_address),
-        ] {
-            if let Some(f) = f {
-                v.push((k, f));
-            }
-        }
-        v
-    };
-    let validity = c.validity().ok();
-    let digest = Sha256::digest(der);
-    let fingerprint256 = digest
-        .as_ref()
-        .iter()
-        .map(|b| alloc::format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(":");
-    Some(CertInfo {
-        subject: c.subject().map(dn).unwrap_or_default(),
-        issuer: c.issuer().map(dn).unwrap_or_default(),
-        alt: alt_names(&c),
-        valid_from: validity
-            .as_ref()
-            .and_then(|v| v.not_before.to_unix_checked()),
-        valid_to: validity
-            .as_ref()
-            .and_then(|v| v.not_after.to_unix_checked()),
-        fingerprint256,
-    })
-}
-
 // ------------------------------------------------------------- events
 
 /// Addresses of a connected socket: (local, remote).
@@ -567,8 +517,8 @@ pub(super) struct SecureInfo {
     protocol: &'static str,
     alpn: Option<String>,
     cipher: Option<&'static str>,
-    /// The peer's leaf certificate (DER) and what it says.
-    peer_cert: Option<(Vec<u8>, Option<CertInfo>)>,
+    /// The peer's leaf certificate (DER).
+    peer_cert: Option<Vec<u8>>,
     /// The server name the client asked for (server side).
     servername: Option<String>,
     /// The handshake resumed an earlier session.
@@ -971,10 +921,7 @@ pub(super) fn secure_info(
             .alpn_selected()
             .map(|a| String::from_utf8_lossy(a).into_owned()),
         cipher: conn.negotiated_cipher_suite_name(),
-        peer_cert: conn
-            .peer_certificates()
-            .first()
-            .map(|d| (d.clone(), cert_info(d))),
+        peer_cert: conn.peer_certificates().first().cloned(),
         servername: conn.peer_server_name().map(ToString::to_string),
         resumed: conn.resumed(),
         cipher_id: conn.negotiated_cipher_suite(),
@@ -1375,35 +1322,8 @@ fn addr_value(cx: &mut Ctx<'_>, a: &SocketAddr) -> NanBox {
     o
 }
 
-/// `{ subject, issuer, subjectaltname, valid_from, valid_to,
-/// fingerprint256 }` (the dates as Unix seconds).
-fn cert_value(cx: &mut Ctx<'_>, d: &CertInfo) -> NanBox {
-    let o = cx.new_object();
-    for (k, dn) in [("subject", &d.subject), ("issuer", &d.issuer)] {
-        let n = cx.new_object();
-        for (a, v) in dn {
-            let v = cx.string(v);
-            cx.set(n, a, v);
-        }
-        cx.set(o, k, n);
-    }
-    if !d.alt.is_empty() {
-        let v = cx.string(&d.alt);
-        cx.set(o, "subjectaltname", v);
-    }
-    if let Some(t) = d.valid_from {
-        cx.set(o, "valid_from", NanBox::number(t as f64));
-    }
-    if let Some(t) = d.valid_to {
-        cx.set(o, "valid_to", NanBox::number(t as f64));
-    }
-    let f = cx.string(&d.fingerprint256);
-    cx.set(o, "fingerprint256", f);
-    o
-}
-
-/// `{ protocol, alpn, cipher, servername, resumed, cert, certInfo }` of a
-/// negotiated session.
+/// `{ protocol, alpn, cipher, servername, resumed, cert, chain, ownCert,
+/// group }` of a negotiated session.
 pub(super) fn secure_value(cx: &mut Ctx<'_>, info: SecureInfo) -> Result<NanBox, NanBox> {
     let o = cx.new_object();
     let p = cx.string(info.protocol);
@@ -1442,13 +1362,9 @@ pub(super) fn secure_value(cx: &mut Ctx<'_>, info: SecureInfo) -> Result<NanBox,
         let v = make_buffer(cx, der)?;
         cx.set(o, "ownCert", v);
     }
-    if let Some((der, details)) = info.peer_cert {
+    if let Some(der) = info.peer_cert {
         let v = make_buffer(cx, der)?;
         cx.set(o, "cert", v);
-        if let Some(d) = details {
-            let v = cert_value(cx, &d);
-            cx.set(o, "certInfo", v);
-        }
     }
     Ok(o)
 }

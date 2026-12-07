@@ -65,8 +65,10 @@ fetch = ["host", "dep:rsurl", "dep:compcol"]
 # `node:net` / `node:http` / `node:https` / `node:tls` / `node:dns` (TCP over
 # std sockets on threads completing into the event loop; TLS over the
 # pure-Rust `purecrypto` stack, client and server, with its embedded CA roots,
-# and PKCS#12 identities).
-net = ["host", "module", "dep:purecrypto", "purecrypto/tls", "purecrypto/embedded-roots", "purecrypto/pkcs12", "dep:cacrt"]
+# and PKCS#12 identities). It implies `crypto`: `getPeerCertificate()` is
+# built over node:crypto's `X509Certificate`, and encrypted PEM keys are
+# decrypted by its key code (no extra dependency: purecrypto is already in).
+net = ["host", "module", "crypto", "dep:purecrypto", "purecrypto/tls", "purecrypto/embedded-roots", "purecrypto/pkcs12", "dep:cacrt"]
 # `CompressionStream` / `DecompressionStream` (gzip / deflate / deflate-raw /
 # brotli)
 # over the pure-Rust `compcol` codecs (already in the tree through `rsurl`).

@@ -227,16 +227,8 @@ TLSSocket.prototype._onPreSecureError = function (err) {
   this.destroy();
   return true;
 };
-var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 var serverSessions = 0;
-// OpenSSL's date form: `Nov  4 12:00:00 2026 GMT`.
-function certDate(secs) {
-  var d = new Date(secs * 1000);
-  var day = String(d.getUTCDate());
-  var p = function (n) { return n < 10 ? "0" + n : String(n); };
-  return MONTHS[d.getUTCMonth()] + " " + (day.length < 2 ? " " + day : day) + " " + p(d.getUTCHours()) + ":" + p(d.getUTCMinutes()) + ":" + p(d.getUTCSeconds()) + " " + d.getUTCFullYear() + " GMT";
-}
-// node:crypto's X509Certificate (false without the crypto feature).
+// node:crypto's X509Certificate (the `net` feature implies `crypto`).
 var X509 = null;
 function x509Class() {
   if (X509 === null) {
@@ -303,17 +295,6 @@ function certObject(x) {
   o.raw = Buf.from(x.raw);
   return o;
 }
-// Without node:crypto: what the native side parsed of the peer's leaf.
-function basicCertObject(info) {
-  var c = info.certInfo || {};
-  var out = { subject: c.subject || {}, issuer: c.issuer || {} };
-  if (c.subjectaltname !== undefined) out.subjectaltname = c.subjectaltname;
-  if (c.valid_from !== undefined) out.valid_from = certDate(c.valid_from);
-  if (c.valid_to !== undefined) out.valid_to = certDate(c.valid_to);
-  if (c.fingerprint256 !== undefined) out.fingerprint256 = c.fingerprint256;
-  out.raw = info.cert;
-  return out;
-}
 var rootX509 = null;
 // The certificates that may issue the peer's chain: the rest of the chain
 // it sent, then this side's trust list (`ca`, else the embedded roots).
@@ -334,11 +315,12 @@ TLSSocket.prototype._issuerPool = function () {
   }
   return pool;
 };
+// (As in Node, the session's details are gone with the socket.)
 TLSSocket.prototype.getPeerCertificate = function getPeerCertificate(detailed) {
-  if (!this._info) return null;
+  if (!this._info || this.destroyed) return null;
   if (!this._info.cert) return {};
   var x = x509Of(this._info.cert);
-  if (!x) return basicCertObject(this._info);
+  if (!x) return {};
   var out = certObject(x);
   if (!detailed) return out;
   // The issuers, up to a self-signed root (its own issuer, as in Node).
