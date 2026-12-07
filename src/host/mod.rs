@@ -20,6 +20,7 @@ pub mod fetch;
 #[cfg(feature = "module")]
 pub mod fs;
 pub mod inspect;
+mod inspect_fast;
 pub mod lazy;
 pub mod messaging;
 #[cfg(feature = "net")]

@@ -10,8 +10,10 @@
 // `nat` holds the few native probes JS cannot express: `kind(v)` (the
 // internal slot an object carries: "Map", "Error", "Number", ...),
 // `proxy(v)` (undefined, null when revoked, else [target, handler]),
-// `promise(v)` ([0 pending | 1 fulfilled | 2 rejected, result]) and
-// `boxed(v)` (a wrapper's primitive).
+// `promise(v)` ([0 pending | 1 fulfilled | 2 rejected, result]),
+// `boxed(v)` (a wrapper's primitive) and `fast(ctx, value, recurseTimes,
+// customSymbol)` (plain objects and arrays formatted natively, or
+// undefined).
 (function (nat) {
   'use strict';
 
@@ -458,6 +460,12 @@
       return formatPrimitive(ctx.stylize, value, ctx);
     }
     if (value === null) return ctx.stylize('null', 'null');
+    // Plain objects and arrays of primitives (and of such objects) are
+    // formatted natively (src/host/inspect_fast.rs), to the same text.
+    if (ctx.fast && ctx.circular === undefined) {
+      var quick = nat.fast(ctx, value, recurseTimes, customSymbol);
+      if (quick !== undefined) return quick;
+    }
     var context = value;
     var kind = nat.kind(value);
     var proxy = kind === 'Proxy' ? nat.proxy(value) : undefined;
@@ -1366,7 +1374,6 @@
 
   function makeContext(opts, legacy) {
     var ctx = {
-      budget: {},
       indentationLvl: 0,
       seen: [],
       currentDepth: 0,
@@ -1384,11 +1391,11 @@
       getters: defaultOptions.getters,
       numericSeparator: defaultOptions.numericSeparator,
     };
+    // The legacy `inspect(value, showHidden, depth, colors)` arguments
+    // after the first two.
     if (legacy !== undefined) {
-      if (legacy.length > 2) {
-        if (legacy[2] !== undefined) ctx.depth = legacy[2];
-        if (legacy.length > 3 && legacy[3] !== undefined) ctx.colors = legacy[3];
-      }
+      if (legacy[0] !== undefined) ctx.depth = legacy[0];
+      if (legacy.length > 1 && legacy[1] !== undefined) ctx.colors = legacy[1];
     }
     if (typeof opts === 'boolean') {
       ctx.showHidden = opts;
@@ -1403,11 +1410,17 @@
     if (ctx.colors) ctx.stylize = stylizeWithColor;
     if (ctx.maxArrayLength === null) ctx.maxArrayLength = Infinity;
     if (ctx.maxStringLength === null) ctx.maxStringLength = Infinity;
+    // The options `nat.fast` reproduces (no colors or custom stylize, no
+    // hidden keys, sorting, numeric separators or `compact: true`).
+    ctx.fast = ctx.stylize === stylizeNoColor && !ctx.showHidden && !ctx.sorted &&
+      !ctx.numericSeparator && ctx.compact !== true;
     return ctx;
   }
 
-  function inspect(value, opts) {
-    var ctx = makeContext(opts, arguments.length > 2 ? arguments : undefined);
+  // (A rest parameter rather than `arguments`: no arguments object per
+  // call, and `inspect.length` stays 2.)
+  function inspect(value, opts, ...legacy) {
+    var ctx = makeContext(opts, legacy.length > 0 ? legacy : undefined);
     return formatValue(ctx, value, 0);
   }
   defineProp(inspect, 'custom', { value: customSymbol, enumerable: false, writable: false, configurable: false });

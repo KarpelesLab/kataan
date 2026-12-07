@@ -75,6 +75,7 @@ const FIXTURES: &[&str] = &[
     "errors.js",
     "format.js",
     "misc.js",
+    "native.js",
     "objects.js",
     "primitives.js",
     "strings.js",
@@ -116,6 +117,12 @@ fn format() {
 #[test]
 fn misc() {
     check("misc.js");
+}
+/// Plain objects / arrays / primitives (formatted natively) under many
+/// options, and the values around them left to the JS formatter.
+#[test]
+fn native() {
+    check("native.js");
 }
 #[test]
 fn objects() {

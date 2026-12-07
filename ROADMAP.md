@@ -1879,15 +1879,26 @@ live Map / Set iterator's remaining items — and back `util.types.*` too.
 box-drawn tables for arrays, objects, Maps and Sets, `properties` filter),
 `console.group` (every line indented), `console.assert` and colors on a
 terminal (`NO_COLOR` / `NODE_DISABLE_COLORS` / `FORCE_COLOR` / `TERM=dumb`)
-follow Node. **Verified** by `tests/host_inspect.rs`: 13 fixtures in
-`testdata/node/inspect/` (~550 cases, ~1530 output lines) recorded from Node 22 and
+follow Node. **Verified** by `tests/host_inspect.rs`: 14 fixtures in
+`testdata/node/inspect/` (~1000 cases, ~3900 output lines) recorded from Node 22 and
 matched byte for byte. **Left**: `showProxy` prints `Proxy [ target,
 handler ]` but not the hidden internals Node lists for `showHidden` on
 prototypes (`protoProps`); WeakMap / WeakSet entries are never listed (Node
 shows them with `showHidden`); `getStringWidth` approximates East Asian
-widths with ranges (no ICU table); `Headers` print lower-cased and sorted (undici keeps the first spelling and insertion order); objects print about 3x slower than in
-Node (about 9 µs for a three-key object), since the formatter is JS on the
-interpreter.
+widths with ranges (no ICU table); `Headers` print lower-cased and sorted (undici keeps the first spelling and insertion order); the JS formatter still handles
+everything but plain objects / arrays / primitives (a Map, Date or class
+instance costs 3-4 µs, several times Node's).
+**Performance (2026-12-07):** plain objects (intrinsic `Object.prototype`,
+own properties exactly their layout's enumerable data keys), arrays with
+no hole or named property, and primitives are formatted natively
+(`src/host/inspect_fast.rs`, `nat.fast`, called from `formatValue` with
+the same layout rules, giving up before any output for anything else), and
+`inspect` no longer builds an `arguments` object. `util.inspect({ a: 1, b:
+'x', c: [1, 2] })`: 8.0 µs → 1.2 µs (Node 22: 1.1 µs); `console.log` of it
+to a pipe: 8.4 µs → 1.5 µs (Node: 1.8 µs); a 200-record array at depth 4:
+3.2 ms → 0.1 ms (Node: 0.38 ms). `testdata/node/inspect/native.js` (400
+generated values under 19 option sets, plus the cases the native path must
+leave alone) is matched byte for byte against Node.
 
 **Structured clone and message passing — landed (2026-12-06).**
 `src/nbexec/structured_clone.rs` is HTML `StructuredSerializeWithTransfer`
@@ -1908,7 +1919,18 @@ tag (`Blob`; `File` clones to a `Blob`, as in Node; `MessagePort`, only by
 transfer). `DataCloneError` is a `DOMException` (code 25) with V8's
 messages (`#<WeakMap> could not be cloned.`, a function's source, ...).
 `Serialized::to_bytes` gives a byte form for values that stay in-process
-free (no shared memory, no transferred ports). `EventTarget` / `Event` /
+free (no shared memory, no transferred ports). **Performance
+(2026-12-07):** an ordinary object whose own properties are exactly its
+layout's enumerable data keys is serialized from its slots through a
+per-layout plan (keys, slots and one key list shared by every object of
+the layout), a dense array from its element store (the general steps take
+over for a key once a getter reshaped the value); deserialization adds a
+shared key list through per-key transition caches and appends array
+elements in one go; ids live in a handle-keyed hash table. `structuredClone`
+of 50k small records (~6 MB as JSON, ~400k values): 1044 ms → ~64 ms (Node
+22: ~74 ms). A key listed as enumerable is now read when the object still
+has it even if a getter made it non-enumerable meanwhile
+(`HasOwnProperty`, as the spec and V8 do). `EventTarget` / `Event` /
 `MessageEvent`, `MessageChannel` / `MessagePort` / `BroadcastChannel`
 (`src/host/messaging.rs` + `js/messaging.js`, a deferred group of the CLI):
 a process-wide registry of entangled ports and their queues; each thread's

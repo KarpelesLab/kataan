@@ -9,7 +9,9 @@
 //! never needs it pays nothing; its exports are kept in a hidden slot of the
 //! global object. A handful of native probes give it what JS cannot see
 //! (an object's internal-slot kind, a proxy's target, a promise's state, a
-//! wrapper's primitive, a live Map / Set iterator's remaining items).
+//! wrapper's primitive, a live Map / Set iterator's remaining items), and
+//! `nat.fast` (`inspect_fast.rs`) formats plain objects, arrays and
+//! primitives natively.
 //!
 //! `format_log` has a native fast path for the common `console.log` of
 //! strings, numbers, booleans, `undefined` and `null`, which never loads
@@ -112,6 +114,11 @@ fn probes(interp: &mut Interp) -> NanBox {
     interp
         .realm_mut()
         .set_property(nat, "iteratorPreview", preview);
+    let mut state = super::inspect_fast::FastState::default();
+    let fast = interp.register_fn("fast", 4, move |cx, _this, args| {
+        Ok(super::inspect_fast::fast(cx, &mut state, args))
+    });
+    interp.realm_mut().set_property(nat, "fast", fast);
     NanBox::handle(nat.to_raw())
 }
 
