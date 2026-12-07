@@ -78,6 +78,7 @@ const FIXTURES: &[&str] = &[
     "misc.js",
     "native.js",
     "native_kinds.js",
+    "native_more.js",
     "objects.js",
     "primitives.js",
     "strings.js",
@@ -138,6 +139,14 @@ fn native() {
 #[test]
 fn native_kinds() {
     check("native_kinds.js");
+}
+/// Functions, classes, promises, proxies and the options `colors`,
+/// `sorted`, `showHidden`, `compact`, `breakLength`, `getters`,
+/// `numericSeparator`, `maxStringLength` and `showProxy`, which the native
+/// path formats too.
+#[test]
+fn native_more() {
+    check("native_more.js");
 }
 #[test]
 fn objects() {

@@ -59,6 +59,7 @@
   var GeneratorFunctionProto = getProto(function* () {});
   var AsyncFunctionProto = getProto(async function () {});
   var AsyncGeneratorFunctionProto = getProto(async function* () {});
+  var fnProtos = [GeneratorFunctionProto, AsyncFunctionProto, AsyncGeneratorFunctionProto];
 
   function hasOwn(o, k) { return hasOwnFn.call(o, k); }
   function isEnumerable(o, k) { return isEnumFn.call(o, k); }
@@ -146,6 +147,50 @@
     return str;
   }
   function stylizeNoColor(str) { return str; }
+
+  // The styles `nat.fast` colors with, in its palette's order.
+  var paletteStyles = ['special', 'number', 'bigint', 'boolean', 'undefined', 'null',
+    'string', 'symbol', 'date', 'regexp', 'module', 'name'];
+  var sgrCode = /^\d{1,4}(?:;\d{0,4})*$/;
+  // The escapes stylizeWithColor prints, per style (`undefined` twice for
+  // an uncolored one); undefined when a code is not one removeColors
+  // strips whole, which nat.fast's own stripping could not match. Kept
+  // (with a new `paletteId` for nat.fast's own cache) until a style or its
+  // codes change.
+  var palette, paletteId = 0, paletteKey = [];
+  function makePalette() {
+    var key = [];
+    var same = paletteKey.length !== 0;
+    for (var i = 0; i < paletteStyles.length; i++) {
+      var style = styles[paletteStyles[i]];
+      var c = style === undefined ? undefined : colors[style];
+      var open = c !== null && typeof c === 'object' ? c[0] : c;
+      var close = c !== null && typeof c === 'object' ? c[1] : undefined;
+      key.push(style, open, close);
+      if (same && (paletteKey[3 * i] !== style || paletteKey[3 * i + 1] !== open ||
+          paletteKey[3 * i + 2] !== close)) same = false;
+    }
+    if (same) return palette;
+    var out = [];
+    for (var j = 0; j < paletteStyles.length; j++) {
+      var st = key[3 * j];
+      var o = key[3 * j + 1], cl = key[3 * j + 2];
+      var cc = st === undefined ? undefined : colors[st];
+      if (cc === undefined) {
+        out.push(undefined, undefined);
+        continue;
+      }
+      if (cc === null || typeof cc !== 'object') return undefined;
+      if (typeof o === 'number' || typeof o === 'string') o = '' + o; else return undefined;
+      if (typeof cl === 'number' || typeof cl === 'string') cl = '' + cl; else return undefined;
+      if (!sgrCode.test(o) || !sgrCode.test(cl)) return undefined;
+      out.push('\u001b[' + o + 'm', '\u001b[' + cl + 'm');
+    }
+    paletteKey = key;
+    palette = out;
+    paletteId++;
+    return out;
+  }
 
   // ANSI escape sequences (CSI and OSC forms).
   var ansiRe = new RegExp('[\\u001B\\u009B][[\\]()#;?]*' +
@@ -463,7 +508,7 @@
     // Plain objects and arrays of primitives (and of such objects) are
     // formatted natively (src/host/inspect_fast.rs), to the same text.
     if (ctx.fast && ctx.circular === undefined) {
-      var quick = nat.fast(ctx, value, recurseTimes, customSymbol);
+      var quick = nat.fast(ctx, value, recurseTimes, customSymbol, fnProtos);
       if (quick !== undefined) return quick;
     }
     var context = value;
@@ -724,13 +769,13 @@
     if (noIterator) {
       keys = getKeys(value, ctx.showHidden);
       braces = ['{', '}'];
-      if (constructor === 'Object') {
+      if (typeof value === 'function') {
+        base = getFunctionBase(value, constructor, tag);
+        if (keys.length === 0) return ctx.stylize(base, 'special');
+      } else if (constructor === 'Object') {
         if (kind === 'Arguments') braces[0] = '[Arguments] {';
         else if (tag !== '') braces[0] = getPrefix(constructor, tag, 'Object') + '{';
         if (keys.length === 0) return braces[0] + '}';
-      } else if (typeof value === 'function') {
-        base = getFunctionBase(value, constructor, tag);
-        if (keys.length === 0) return ctx.stylize(base, 'special');
       } else if (kind === 'RegExp') {
         base = reToString.call(value);
         var rprefix = getPrefix(constructor, tag, 'RegExp');
@@ -859,7 +904,7 @@
       var body = src.slice(5, -1);
       var brace = body.indexOf('{');
       if (brace !== -1 && (body.slice(0, brace).indexOf('(') === -1 ||
-          /^\s*(?:extends\s+[^{]+)?\s*$/.test(body.slice(0, brace).replace(/\/\/.*|\/\*[^]*?\*\//g, '')))) {
+          /^(\s+[^(]*?)\s*{/.test(body.replace(/(\/\/.*?\n)|(\/\*(.|\n)*?\*\/)/g, '')))) {
         return getClassBase(value, constructor, tag);
       }
     }
@@ -948,18 +993,23 @@
       var head = stack.slice(0, framesAt);
       var lines = stackFrames(ctx, err, stack.slice(framesAt + 1));
       if (ctx.colors) {
+        // Node's own frames dimmed, each package name after a
+        // `node_modules` in the `module` style.
         for (var i = 0; i < lines.length; i++) {
           var line = lines[i];
-          if (/\(node:|^\s+at node:/.test(line)) {
+          var core = coreModuleRe.exec(line);
+          if (core !== null && isBuiltinModule(core[1])) {
             head += '\n' + ctx.stylize(line, 'undefined');
           } else {
-            var nm = /node_modules[\\/]((?:@[^\\/]+[\\/])?[^\\/]+)/.exec(line);
-            if (nm) {
-              head += '\n' + line.slice(0, nm.index + 13) + '\u001b[4m' + nm[1] + '\u001b[24m' +
-                line.slice(nm.index + 13 + nm[1].length);
-            } else {
-              head += '\n' + line;
+            var marked = '';
+            var pos = 0;
+            var nm;
+            nodeModulesRe.lastIndex = 0;
+            while ((nm = nodeModulesRe.exec(line)) !== null) {
+              marked += line.slice(pos, nm.index + 14) + ctx.stylize(nm[1], 'module');
+              pos = nm.index + nm[0].length;
             }
+            head += '\n' + (pos === 0 ? line : marked + line.slice(pos));
           }
         }
       } else {
@@ -971,6 +1021,25 @@
       stack = stack.split('\n').join('\n' + repeat(' ', ctx.indentationLvl));
     }
     return stack;
+  }
+
+  var coreModuleRe = /^ {4}at (?:[^/\\(]+ \(|)node:(.+):\d+:\d+\)?$/;
+  var nodeModulesRe = /[/\\]node_modules[/\\](.+?)(?=[/\\])/g;
+  // Node 22's public builtin module ids (and any internal one).
+  var nodeBuiltins = { __proto__: null };
+  ('_http_agent _http_client _http_common _http_incoming _http_outgoing _http_server ' +
+    '_stream_duplex _stream_passthrough _stream_readable _stream_transform _stream_wrap ' +
+    '_stream_writable _tls_common _tls_wrap assert assert/strict async_hooks buffer ' +
+    'child_process cluster console constants crypto dgram diagnostics_channel dns ' +
+    'dns/promises domain events fs fs/promises http http2 https inspector inspector/promises ' +
+    'module net os path path/posix path/win32 perf_hooks process punycode querystring ' +
+    'readline readline/promises repl stream stream/consumers stream/promises stream/web ' +
+    'string_decoder sys timers timers/promises tls trace_events tty url util util/types v8 ' +
+    'vm wasi worker_threads zlib test test/reporters sqlite sea').split(' ').forEach(function (n) {
+    nodeBuiltins[n] = true;
+  });
+  function isBuiltinModule(id) {
+    return id.slice(0, 9) === 'internal/' || nodeBuiltins[id] === true;
   }
 
   function improveStack(stack, constructor, name, tag) {
@@ -1410,10 +1479,14 @@
     if (ctx.colors) ctx.stylize = stylizeWithColor;
     if (ctx.maxArrayLength === null) ctx.maxArrayLength = Infinity;
     if (ctx.maxStringLength === null) ctx.maxStringLength = Infinity;
-    // The options `nat.fast` reproduces (no colors or custom stylize, no
-    // hidden keys, sorting, numeric separators or `compact: true`).
-    ctx.fast = ctx.stylize === stylizeNoColor && !ctx.showHidden && !ctx.sorted &&
-      !ctx.numericSeparator && ctx.compact !== true;
+    // `nat.fast` reproduces every option but a custom `stylize` (colors
+    // through the palette resolved here) and a `sorted` comparator, which
+    // it declines on its own.
+    var pal;
+    if (ctx.stylize === stylizeWithColor) pal = makePalette();
+    ctx.palette = pal;
+    ctx.paletteId = paletteId;
+    ctx.fast = ctx.stylize === stylizeNoColor || pal !== undefined;
     return ctx;
   }
 

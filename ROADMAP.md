@@ -1991,16 +1991,21 @@ live Map / Set iterator's remaining items — and back `util.types.*` too.
 box-drawn tables for arrays, objects, Maps and Sets, `properties` filter),
 `console.group` (every line indented), `console.assert` and colors on a
 terminal (`NO_COLOR` / `NODE_DISABLE_COLORS` / `FORCE_COLOR` / `TERM=dumb`)
-follow Node. **Verified** by `tests/host_inspect.rs`: 15 fixtures in
+follow Node. **Verified** by `tests/host_inspect.rs`: 17 fixtures in
 `testdata/node/inspect/` (~1000 cases, ~3900 output lines) recorded from Node 22 and
 matched byte for byte. **Left**: `showProxy` prints `Proxy [ target,
 handler ]` but not the hidden internals Node lists for `showHidden` on
 prototypes (`protoProps`); WeakMap / WeakSet entries are never listed (Node
 shows them with `showHidden`); `getStringWidth` approximates East Asian
-widths with ranges (no ICU table); `Headers` print lower-cased and sorted (undici keeps the first spelling and insertion order); errors, functions, proxies,
-WeakMaps, iterators, promises and anything under `colors` / `sorted` /
-`showHidden` / `compact: true` / `getters` still go through the JS
-formatter (an `Error` costs 4.2 µs, Node 1.1 µs).
+widths with ranges (no ICU table); `Headers` print lower-cased and sorted (undici keeps the first spelling and insertion order); WeakMaps,
+iterators, RegExps, `ArrayBuffer` / `DataView`, a custom `stylize` or
+`sorted` comparator, an object whose getter the `getters` option calls,
+and under `showHidden` functions, errors, typed arrays and class
+instances (Node adds `protoProps`) still go through the JS formatter
+(calling back into the native one for their children). With
+`showHidden`, Node 22 lists a non-strict function's `[arguments]` /
+`[caller]` and an async function's `[Symbol(Symbol.toStringTag)]`, which
+the JS formatter does not.
 **Performance (2026-12-07):** plain objects (intrinsic `Object.prototype`,
 own properties exactly their layout's enumerable data keys), arrays with
 no hole or named property, and primitives are formatted natively
@@ -2037,6 +2042,39 @@ showHidden, colors, maxArrayLength, maxStringLength, getters,
 customInspect — plus hand-picked layouts and the values the native path
 must leave alone) matches Node byte for byte, as did 40 000 more
 generated cases (10 seeds) compared against Node 22.13 directly.
+**Part 3 (2026-12-08):** the native path also takes functions
+(`[Function: f]`, `[AsyncGeneratorFunction: g]`, bound ones, `[class A
+extends B]` with Node's class-source test, `[Function: f] Object` over
+another prototype, own enumerable properties), promises (`Promise {
+<pending> }`, `<rejected>`), proxies (the innermost target, `Proxy [
+target, handler ]` under `showProxy`, `<Revoked Proxy>`), symbols as
+values, and every option but a custom `stylize` / `sorted` comparator:
+`colors` (the palette `js/inspect.js` resolves from `inspect.styles` /
+`inspect.colors`, rebuilt only when they change; widths measured without
+the escapes; a raw name holding an escape character is left to the JS
+formatter), `sorted: true`, `compact: true` (Node's one-line-or-broken
+layout, the 3-space property indent and the break after a long value's
+key), `numericSeparator` (Node's `addNumericSeparator` quirks included),
+`showHidden` (plain and null-prototype objects, arrays with `[length]`,
+Maps, Sets, promises, dates, wrappers), `getters` (`'get'` / `'set'`
+modes; a getter it calls leaves that object to the JS formatter), and
+`breakLength` / `maxStringLength`. Error frames under `colors` follow
+Node 22 (its own frames — `node:` ids of builtin modules — dimmed, each
+package after `node_modules` in the `module` style), in both formatters;
+the JS formatter's class test and function-before-`Object` order now
+match Node's too. `util.inspect` per call (µs, before → after [Node
+22]): 200 records of mixed values (class instances, functions, a
+promise, a proxy, a Map, bigints, dates) at depth 4 5020 → 612 [671],
+with `colors` 7966 → 921 [1210], `sorted` 6495 → 638 [736], `compact:
+true` 6232 → 607 [603], `numericSeparator` 6804 → 631 [671], `showProxy`
+5062 → 628 [732]; one such record 45 → 7.2 [5.5], colored 70 → 11.9
+[8.3]; a function 3.6 → 1.7 [0.22], a class 4.4 → 1.8 [0.26], a promise
+4.5 → 1.6 [0.45], a proxy 4.1 → 1.2 [0.37], `{ a, b, c }` with
+`showHidden` 10.4 → 2.9 [1.4]. (A single small value still pays ~1.5 µs
+of option and prototype reads per call.) `testdata/node/inspect/
+native_more.js` (600 generated values under 27 option sets plus
+hand-picked layouts) matches Node byte for byte, as did 40 000 more
+generated cases (20 seeds) but one, a `showHidden` async function (above).
 
 **Structured clone and message passing — landed (2026-12-06).**
 `src/nbexec/structured_clone.rs` is HTML `StructuredSerializeWithTransfer`

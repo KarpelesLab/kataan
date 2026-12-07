@@ -21,7 +21,17 @@
 //!   and a `Number` / `String` / `Boolean` / `BigInt` wrapper, each with no
 //!   own property;
 //! - cycles inside the value (`<ref *1>` / `[Circular *1]`) when the whole
-//!   value is formatted here.
+//!   value is formatted here;
+//! - a function (`[Function: f]`, `[AsyncGeneratorFunction: g]`, `[class A
+//!   extends B]`, a bound one, with its own enumerable properties), a
+//!   promise (`Promise { <pending> }`, `Promise { <rejected> 1 }`) and a
+//!   proxy (its innermost target, or `Proxy [ target, handler ]` with
+//!   `showProxy`; `<Revoked Proxy>`);
+//! - under the options `colors` (the palette `js/inspect.js` resolves from
+//!   `inspect.styles` / `inspect.colors`), `sorted: true`, `compact: true`,
+//!   `numericSeparator`, `showHidden` (ordinary objects, arrays, Maps and
+//!   Sets) and `getters` (an accessor whose getter is not called prints as
+//!   usual; one that would be called is the JS formatter's).
 //!
 //! The prototype chain of each object is walked for what the JS formatter
 //! would read from it — the constructor name (`getConstructorName`, its
@@ -87,6 +97,13 @@ pub(crate) struct FastState {
     failed: Vec<u64>,
     /// The intrinsics and keys [`make_env`] checks, found once.
     intrinsics: Option<Intrinsics>,
+    /// `Function.prototype` and the generator, async and async generator
+    /// function prototypes (`js/inspect.js` passes the last three), as
+    /// persistent slots.
+    fn_protos: Option<[u32; 4]>,
+    /// The last palette read, with the `paletteId` `js/inspect.js` gave it
+    /// (a new id for every palette it builds).
+    palette: Option<(f64, Palette)>,
 }
 
 /// `Object.prototype`, `Array.prototype`, `Object`, `Array` and
@@ -108,15 +125,64 @@ struct Opts {
     break_length: f64,
     max_array: f64,
     max_string: f64,
-    /// `None` when `compact` is not a number (`false`).
+    /// `None` when `compact` is not a number (`false`, or `true`: see
+    /// `compact_true`).
     compact: Option<f64>,
-    /// Whether the `getters` option is on (getters are then called).
-    getters: bool,
+    /// `compact: true` (one line per object as long as it fits, no
+    /// grouping, long strings never split).
+    compact_true: bool,
+    /// Which getters the `getters` option calls.
+    getters: Getters,
+    /// `sorted: true` (a comparator function is the JS formatter's).
+    sorted: bool,
+    numeric_sep: bool,
+    show_hidden: bool,
+    show_proxy: bool,
+    /// The `[open, close]` escapes of each [`Style`] (`colors`), `None`
+    /// for an uncolored style; `None` without colors.
+    palette: Option<Palette>,
 }
+
+/// The `[open, close]` escapes of each [`Style`] (`None`: uncolored).
+type Palette = Rc<[Option<(String, String)>]>;
+
+/// The getters the `getters` option calls: none, all, those without a
+/// setter (`'get'`) or those with one (`'set'`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Getters {
+    Off,
+    All,
+    Get,
+    Set,
+}
+
+/// The `styleType`s `stylize` is called with, in the order of the palette
+/// `js/inspect.js` passes (`paletteStyles`).
+#[derive(Clone, Copy)]
+enum Style {
+    Special,
+    Number,
+    Bigint,
+    Boolean,
+    Undefined,
+    Null,
+    Str,
+    Symbol,
+    Date,
+    Module = 10,
+    Name,
+}
+
+/// How many styles the palette lists.
+const STYLES: usize = 12;
 
 /// The intrinsic prototypes, whether objects over them qualify for the
 /// plan path, and the keys the chain walks look for.
 struct Env {
+    /// `Function.prototype`, when known.
+    fn_proto: Option<Handle>,
+    /// The generator, async and async generator function prototypes.
+    gen_protos: [Option<Handle>; 3],
     obj_proto: Handle,
     arr_proto: Handle,
     err_proto: Option<Handle>,
@@ -129,9 +195,11 @@ struct Env {
     custom: Option<Rc<str>>,
 }
 
-/// The native `nat.fast(ctx, value, recurseTimes, customSymbol)`: the text
-/// `formatValue(ctx, value, recurseTimes)` gives, or `undefined` when the
-/// value is not one this path takes (then nothing was changed).
+/// The native `nat.fast(ctx, value, recurseTimes, customSymbol, fnProtos)`:
+/// the text `formatValue(ctx, value, recurseTimes)` gives, or `undefined`
+/// when the value is not one this path takes (then nothing was changed).
+/// `fnProtos`: the generator, async and async generator function
+/// prototypes.
 pub(crate) fn fast(cx: &mut Ctx<'_>, st: &mut FastState, args: &[NanBox]) -> NanBox {
     let arg = |i: usize| args.get(i).copied().unwrap_or_else(NanBox::undefined);
     let (ctx, value, recurse, custom) = (arg(0), arg(1), arg(2), arg(3));
@@ -147,15 +215,34 @@ pub(crate) fn fast(cx: &mut Ctx<'_>, st: &mut FastState, args: &[NanBox]) -> Nan
     let interp = cx.interp_mut();
     let ctx_h = Handle::from_raw(ctx_raw);
     let value_h = Handle::from_raw(value_raw);
-    if interp.realm().type_of_value(value) != "object" {
+    if !matches!(interp.realm().type_of_value(value), "object" | "function") {
         return NanBox::undefined();
     }
-    let Some((opts, indent, seen, custom_on)) = read_ctx(interp, ctx_h) else {
+    let Some((opts, indent, seen, custom_on, depth0)) = read_ctx(interp, ctx_h, &mut st.palette)
+    else {
         return NanBox::undefined();
     };
-    let Some(env) = make_env(interp, &mut st.intrinsics, custom_on.then_some(custom)) else {
+    if st.fn_protos.is_none()
+        && let Some(list) = arg(4).as_handle()
+        && let Some(found) = fn_protos(interp, Handle::from_raw(list))
+    {
+        st.fn_protos = Some(found.map(|v| interp.persist(v)));
+    }
+    let Some(mut env) = make_env(interp, &mut st.intrinsics, custom_on.then_some(custom)) else {
         return NanBox::undefined();
     };
+    if let Some(slots) = st.fn_protos {
+        let found = slots.map(|i| {
+            interp
+                .persistent(i)
+                .and_then(NanBox::as_handle)
+                .map(Handle::from_raw)
+        });
+        if let [Some(f), g, a, ag] = found {
+            env.fn_proto = Some(f);
+            env.gen_protos = [g, a, ag];
+        }
+    }
     if st.failed_ctx != ctx_raw {
         st.failed_ctx = ctx_raw;
         st.failed.clear();
@@ -171,6 +258,7 @@ pub(crate) fn fast(cx: &mut Ctx<'_>, st: &mut FastState, args: &[NanBox]) -> Nan
         js_seen,
         circular: Vec::new(),
         current_depth: None,
+        depth0,
         protos_indexless: None,
     };
     let Some(out) = f.object(value_h, recurse, indent) else {
@@ -184,10 +272,53 @@ pub(crate) fn fast(cx: &mut Ctx<'_>, st: &mut FastState, args: &[NanBox]) -> Nan
     cx.string(&out)
 }
 
-/// The options, `indentationLvl`, the `seen` handles and whether custom
-/// inspectors are on, from `ctx`; `None` when one is not of a kind the
-/// fast path reproduces.
-fn read_ctx(interp: &Interp, ctx: Handle) -> Option<(Opts, usize, Vec<u64>, bool)> {
+/// `Function.prototype` and the three function prototypes in the array
+/// `list`.
+fn fn_protos(interp: &mut Interp, list: Handle) -> Option<[NanBox; 4]> {
+    let f = NanBox::handle(interp.intrinsic_proto("Function")?.to_raw());
+    let realm = interp.realm();
+    let e = realm.array_elements(list)?;
+    let [g, a, ag] = [e.first()?, e.get(1)?, e.get(2)?].map(|v| *v);
+    if [g, a, ag].iter().any(|v| v.as_handle().is_none()) {
+        return None;
+    }
+    Some([f, g, a, ag])
+}
+
+/// The palette array `p` (`[open, close]` per style, `undefined` for an
+/// uncolored one).
+fn read_palette(interp: &Interp, p: NanBox) -> Option<Palette> {
+    let realm = interp.realm();
+    let list = realm.array_elements(Handle::from_raw(p.as_handle()?))?;
+    if list.len() != 2 * STYLES {
+        return None;
+    }
+    let text = |v: NanBox| {
+        (realm.type_of_value(v) == "string")
+            .then(|| realm.string_value(Handle::from_raw(v.as_handle()?)))
+            .flatten()
+    };
+    Some(
+        list.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| match (text(pair[0]), text(pair[1])) {
+                (Some(o), Some(c)) => Some((o, c)),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+/// The options, `indentationLvl`, the `seen` handles, whether custom
+/// inspectors are on and `currentDepth`, from `ctx`; `None` when one is
+/// not of a kind the fast path reproduces.
+#[allow(clippy::type_complexity)]
+fn read_ctx(
+    interp: &Interp,
+    ctx: Handle,
+    cache: &mut Option<(f64, Palette)>,
+) -> Option<(Opts, usize, Vec<u64>, bool, f64)> {
     let realm = interp.realm();
     let num = |k: &str| realm.get_property(ctx, k).and_then(NanBox::as_number);
     let depth = match realm.get_property(ctx, "depth")?.unpack() {
@@ -200,9 +331,9 @@ fn read_ctx(interp: &Interp, ctx: Handle) -> Option<(Opts, usize, Vec<u64>, bool
     let max_string = num("maxStringLength").filter(|&n| whole(n) && n >= 0.0)?;
     let break_length = num("breakLength")?;
     let compact = realm.get_property(ctx, "compact")?;
-    let compact = match compact.unpack() {
-        Unpacked::Number(n) => Some(n),
-        Unpacked::Bool(false) => None,
+    let (compact, compact_true) = match compact.unpack() {
+        Unpacked::Number(n) => (Some(n), false),
+        Unpacked::Bool(b) => (None, b),
         _ => return None,
     };
     let indent = num("indentationLvl").filter(|&n| n >= 0.0 && n.fract() == 0.0 && n < 1e9)?;
@@ -214,7 +345,40 @@ fn read_ctx(interp: &Interp, ctx: Handle) -> Option<(Opts, usize, Vec<u64>, bool
         .collect();
     let truthy = |k: &str| realm.get_property(ctx, k).is_some_and(|v| realm.truthy(v));
     let custom = truthy("customInspect");
-    let getters = truthy("getters");
+    let getters = match realm.get_property(ctx, "getters") {
+        Some(g) if g == NanBox::boolean(true) => Getters::All,
+        Some(g) if realm.type_of_value(g) == "string" => {
+            match realm
+                .string_value(Handle::from_raw(g.as_handle()?))?
+                .as_str()
+            {
+                "get" => Getters::Get,
+                "set" => Getters::Set,
+                _ => Getters::Off,
+            }
+        }
+        _ => Getters::Off,
+    };
+    let sorted = match realm.get_property(ctx, "sorted") {
+        Some(v) if v == NanBox::boolean(true) => true,
+        Some(v) if realm.truthy(v) => return None,
+        _ => false,
+    };
+    let palette = match realm.get_property(ctx, "palette") {
+        Some(p) if !p.is_undefined() => {
+            let id = num("paletteId")?;
+            match cache {
+                Some((cached, pal)) if *cached == id => Some(Rc::clone(pal)),
+                _ => {
+                    let pal = read_palette(interp, p)?;
+                    *cache = Some((id, Rc::clone(&pal)));
+                    Some(pal)
+                }
+            }
+        }
+        _ => None,
+    };
+    let depth0 = num("currentDepth").unwrap_or(0.0);
     Some((
         Opts {
             depth,
@@ -222,11 +386,18 @@ fn read_ctx(interp: &Interp, ctx: Handle) -> Option<(Opts, usize, Vec<u64>, bool
             max_array,
             max_string,
             compact,
+            compact_true,
             getters,
+            sorted,
+            numeric_sep: truthy("numericSeparator"),
+            show_hidden: truthy("showHidden"),
+            show_proxy: truthy("showProxy"),
+            palette,
         },
         indent as usize,
         seen,
         custom,
+        depth0,
     ))
 }
 
@@ -294,6 +465,8 @@ fn make_env(
         && ctor_is(arr_proto, arr_ctor)
         && realm.has_own(arr_proto, iter);
     Some(Env {
+        fn_proto: None,
+        gen_protos: [None; 3],
         obj_proto,
         arr_proto,
         err_proto,
@@ -321,6 +494,8 @@ struct Fmt<'a> {
     circular: Vec<(u64, usize)>,
     /// `ctx.currentDepth` as `formatRaw` leaves it (`None`: untouched).
     current_depth: Option<f64>,
+    /// `ctx.currentDepth` on entry.
+    depth0: f64,
     /// Whether neither `Array.prototype` nor `Object.prototype` has an
     /// index property (so reading a hole gives `undefined`), once known.
     protos_indexless: Option<bool>,
@@ -350,7 +525,18 @@ impl Class {
     /// The text of an object past `depth`: `[Foo]`, or the null-prototype
     /// prefix bare.
     fn cut(&self) -> String {
-        let mut p = self.prefix("Object", "");
+        self.cut_as("Object")
+    }
+
+    /// [`cut`](Self::cut) of an object whose engine class (`internalName`,
+    /// naming a null-prototype one) is `internal`.
+    fn cut_as(&self, internal: &str) -> String {
+        let fallback = if self.tag == internal {
+            "Object"
+        } else {
+            internal
+        };
+        let mut p = self.prefix(fallback, "");
         p.pop();
         if self.ctor.is_some() {
             format!("[{p}]")
@@ -400,10 +586,16 @@ enum Kind {
     Array(usize),
     Coll(Class, bool),
     Typed(Class, &'static str, u8, usize),
-    /// A wrapper: the text around its primitive.
-    Boxed(String, NanBox, String),
-    /// Formatted whole (a `Date`, a `Buffer`).
-    Text(String),
+    /// A wrapper: the text around its primitive, and its style.
+    Boxed(String, NanBox, String, Style),
+    /// Formatted whole (a `Date`, a `Buffer`), and its style.
+    Text(String, Option<Style>),
+    /// A function: its class, `getFunctionBase`'s text and its own
+    /// properties.
+    Function(Class, String, Props),
+    /// A promise: its class, its state (`None` pending, else whether
+    /// fulfilled and the value) and its own properties.
+    Promise(Class, Option<(bool, NanBox)>, Props),
     /// An error: its class, `formatError`'s text and the properties shown
     /// after it.
     Error(Class, String, Vec<(String, Prop)>),
@@ -413,43 +605,156 @@ impl Fmt<'_> {
     /// `formatValue(ctx, v, recurse)` with `ctx.indentationLvl` at `indent`;
     /// `None` when `v` is not one the fast path takes.
     fn value(&mut self, v: NanBox, recurse: f64, indent: usize) -> Option<String> {
-        if let Some(s) = self.primitive(v, indent) {
+        if let Some(s) = self.primitive(v, indent, true) {
             return Some(s);
         }
         let raw = v.as_handle()?;
-        if self.interp.realm().type_of_value(v) == "object" {
+        if matches!(self.interp.realm().type_of_value(v), "object" | "function") {
             return self.object(Handle::from_raw(raw), recurse, indent);
         }
         None
     }
 
-    /// `formatPrimitive` of a primitive other than a symbol.
-    fn primitive(&self, v: NanBox, indent: usize) -> Option<String> {
+    /// `stylize(s, style)`: `s` in the palette's escapes for `style`.
+    fn sty(&self, s: String, style: Style) -> String {
+        match self
+            .opts
+            .palette
+            .as_ref()
+            .and_then(|p| p.get(style as usize))
+        {
+            Some(Some((open, close))) => {
+                let mut out = String::with_capacity(open.len() + s.len() + close.len());
+                out.push_str(open);
+                out.push_str(&s);
+                out.push_str(close);
+                out
+            }
+            _ => s,
+        }
+    }
+
+    /// [`sty`](Self::sty) of a literal.
+    fn sty_str(&self, s: &str, style: Style) -> String {
+        self.sty(String::from(s), style)
+    }
+
+    /// Whether `colors` is on.
+    fn colored(&self) -> bool {
+        self.opts.palette.is_some()
+    }
+
+    /// Text printed as it is (a class or function name, a tag, a symbol's
+    /// description, a stack): `None` when it holds an escape character
+    /// under `colors`, where the JS formatter's `removeColors` would strip
+    /// more than the escapes printed here.
+    fn raw_ok(&self, s: &str) -> Option<()> {
+        (!self.colored() || !s.contains(['\u{1b}', '\u{9b}'])).then_some(())
+    }
+
+    /// The UTF-16 length `isBelowBreakLength` counts: colors removed under
+    /// `colors`.
+    fn plain_len(&self, s: &str) -> usize {
+        if self.colored() {
+            len16(&strip_colors(s))
+        } else {
+            len16(s)
+        }
+    }
+
+    /// `getStringWidth(s, ctx.colors)`.
+    fn width_of(&self, s: &str) -> usize {
+        if self.colored() {
+            width(&strip_colors(s))
+        } else {
+            width(s)
+        }
+    }
+
+    /// `formatNumber(stylize, n, numericSeparator)`, unstyled.
+    fn number(&self, n: f64) -> String {
+        if !self.opts.numeric_sep {
+            return number_text(n);
+        }
+        let int = n.trunc();
+        let int_str = js_number(int);
+        if int == n {
+            if !n.is_finite() || int_str.contains('e') {
+                return int_str;
+            }
+            return group_digits(&int_str);
+        }
+        if n.is_nan() {
+            return int_str;
+        }
+        let full = js_number(n);
+        let frac = full.get(int_str.len() + 1..).unwrap_or("");
+        format!("{}.{}", group_digits(&int_str), group_fraction(frac))
+    }
+
+    /// `formatBigInt`'s text, unstyled.
+    fn bigint(&self, mut s: String) -> String {
+        if self.opts.numeric_sep {
+            s = group_digits(&s);
+        }
+        s.push('n');
+        s
+    }
+
+    /// `formatPrimitive` of a primitive (`colored`: with `ctx.stylize`, else
+    /// `stylizeNoColor`, as a wrapper's base prints it).
+    fn primitive(&self, v: NanBox, indent: usize, colored: bool) -> Option<String> {
+        let st = |s: String, style: Style| if colored { self.sty(s, style) } else { s };
         match v.unpack() {
-            Unpacked::Number(n) => return Some(number_text(n)),
-            Unpacked::Bool(b) => return Some(String::from(if b { "true" } else { "false" })),
-            Unpacked::Undefined => return Some(String::from("undefined")),
-            Unpacked::Null => return Some(String::from("null")),
+            Unpacked::Number(n) => return Some(st(self.number(n), Style::Number)),
+            Unpacked::Bool(b) => {
+                return Some(st(
+                    String::from(if b { "true" } else { "false" }),
+                    Style::Boolean,
+                ));
+            }
+            Unpacked::Undefined => return Some(st(String::from("undefined"), Style::Undefined)),
+            Unpacked::Null => return Some(st(String::from("null"), Style::Null)),
             _ => {}
         }
         let h = Handle::from_raw(v.as_handle()?);
         match self.interp.realm().type_of_value(v) {
             "string" => {
                 let bytes = self.interp.realm().string_bytes(h)?;
-                self.string(&wtf8_units(&bytes), indent)
+                self.string(&wtf8_units(&bytes), indent, colored)
             }
             "bigint" => {
                 let n = self.interp.realm().bigint_at(h)?;
-                let mut s = n.to_str_radix(10);
-                s.push('n');
-                Some(s)
+                Some(st(self.bigint(n.to_str_radix(10)), Style::Bigint))
+            }
+            "symbol" => {
+                let text =
+                    String::from_utf8(self.interp.realm().symbol_descriptive_wtf8(h)?).ok()?;
+                self.raw_ok(&text)?;
+                Some(st(text, Style::Symbol))
             }
             _ => None,
         }
     }
 
-    /// `formatValue` of the object at `h` (see [`kind`](Self::kind)).
-    fn object(&mut self, h: Handle, recurse: f64, indent: usize) -> Option<String> {
+    /// `formatValue` of the object at `h` (see [`kind`](Self::kind)); a
+    /// proxy is its innermost target, or `Proxy [ target, handler ]` with
+    /// `showProxy`.
+    fn object(&mut self, mut h: Handle, recurse: f64, indent: usize) -> Option<String> {
+        let mut hops = 0;
+        while let Some((target, _)) = self.interp.realm().proxy_at(h) {
+            if self.interp.realm().proxy_revoked(h) {
+                return Some(self.sty_str("<Revoked Proxy>", Style::Special));
+            }
+            if self.opts.show_proxy {
+                return self.proxy(h, recurse, indent);
+            }
+            hops += 1;
+            if hops > CHAIN_MAX {
+                return None;
+            }
+            h = target;
+        }
         let raw = h.to_raw();
         if self.stack.contains(&raw) {
             if self.js_seen != 0 {
@@ -463,7 +768,7 @@ impl Fmt<'_> {
                     n
                 }
             };
-            return Some(format!("[Circular *{n}]"));
+            return Some(self.sty(format!("[Circular *{n}]"), Style::Special));
         }
         if self.failed.contains(&raw) || crate::stack::exhausted() {
             return None;
@@ -478,6 +783,20 @@ impl Fmt<'_> {
         r
     }
 
+    /// `formatProxy`: `Proxy [ target, handler ]`.
+    fn proxy(&mut self, h: Handle, recurse: f64, indent: usize) -> Option<String> {
+        let (target, handler) = self.interp.realm().proxy_at(h)?;
+        if self.opts.depth.is_some_and(|d| recurse > d) {
+            return Some(self.sty_str("Proxy [Array]", Style::Special));
+        }
+        let rt = recurse + 1.0;
+        let output = alloc::vec![
+            self.value(NanBox::handle(target.to_raw()), rt, indent + 2)?,
+            self.value(NanBox::handle(handler.to_raw()), rt, indent + 2)?,
+        ];
+        Some(self.reduce(output, "", "Proxy [", "]", Some(true), rt, indent))
+    }
+
     /// What `h` is, when the fast path takes it.
     fn kind(&mut self, h: Handle) -> Option<Kind> {
         let realm = self.interp.realm();
@@ -490,8 +809,11 @@ impl Fmt<'_> {
             return Some(Kind::Array(realm.array_length(h)?));
         }
         // (An object whose layout has a key plan holds no internal slot, so
-        // it has no builtin kind.)
+        // it has no builtin kind. Hidden keys and colored names are listed
+        // the long way.)
         if realm.is_object_cell(h)
+            && !self.opts.show_hidden
+            && !self.colored()
             && let Some(shape) = realm.plain_keyed_shape(h)
         {
             let shape = Rc::clone(shape);
@@ -500,14 +822,21 @@ impl Fmt<'_> {
             }
         }
         let realm = self.interp.realm();
-        if realm.proxy_at(h).is_some() || realm.is_host_exotic(h) {
+        let v = NanBox::handle(h.to_raw());
+        if realm.proxy_at(h).is_some() {
             return None;
         }
-        let v = NanBox::handle(h.to_raw());
+        if realm.type_of_value(v) == "function" {
+            return self.function(h);
+        }
+        if realm.is_host_exotic(h) {
+            return None;
+        }
         match self.interp.inspect_kind(v) {
             None => self.ordinary(h, None),
             Some("Map") => self.collection(h, false),
             Some("Set") => self.collection(h, true),
+            Some("Promise") => self.promise(h),
             Some("Date") => self.date(h),
             Some(k @ ("Number" | "String" | "Boolean" | "BigInt")) => self.boxed(h, k),
             Some(k) if k.len() > 5 && k.ends_with("Array") && k != "Array" => self.typed(h, k),
@@ -542,6 +871,21 @@ impl Fmt<'_> {
             }
             Some(chain.class)
         };
+        // (`showHidden` adds a class's prototype properties, `protoProps`:
+        // the JS formatter's.)
+        if self.opts.show_hidden {
+            let plain = match &class {
+                None => true,
+                Some(c) => match c.ctor.as_deref() {
+                    None => proto.is_none(),
+                    Some("Object") => proto == Some(self.env.obj_proto),
+                    Some(_) => false,
+                },
+            };
+            if !plain {
+                return None;
+            }
+        }
         let props = match plan {
             Some((shape, (slots, names))) => Props::Plan(shape, slots, names),
             None => self.props(h)?,
@@ -555,7 +899,8 @@ impl Fmt<'_> {
     /// a trace `Error.prepareStackTrace` would render).
     fn error(&mut self, h: Handle, chain: Chain) -> Option<Kind> {
         let realm = self.interp.realm();
-        if !realm.is_object_cell(h) || realm.proxy_at(h).is_some() {
+        // (`showHidden` keeps the duplicate keys: the JS formatter's.)
+        if self.opts.show_hidden || !realm.is_object_cell(h) || realm.proxy_at(h).is_some() {
             return None;
         }
         // `getKeys`: own enumerable keys, strings then symbols.
@@ -568,18 +913,11 @@ impl Fmt<'_> {
                 return None;
             } else {
                 let p = self.prop(h, &k)?;
-                keys.push((key_name(&k), k, p));
+                keys.push((self.key_text(&k, false), k, p));
             }
         }
         for k in syms {
-            let id = k[crate::shape::SYMBOL_KEY_PREFIX.len()..]
-                .parse::<u64>()
-                .ok()?;
-            let sym = realm.symbol_for_id(id)?;
-            let text = String::from_utf8(realm.symbol_descriptive_wtf8(sym)?).ok()?;
-            let mut name = String::from("[");
-            escape_key(&mut name, &text);
-            name.push_str("]: ");
+            let name = self.sym_key_text(&k)?;
             let p = self.prop(h, &k)?;
             keys.push((name, k, p));
         }
@@ -600,6 +938,7 @@ impl Fmt<'_> {
             _ => None,
         };
         let mut stack = self.stack_string(h)?;
+        self.raw_ok(&stack)?;
         // (`removeDuplicateErrorKeys`: the name, message or stack own keys
         // whose text the stack includes.)
         let mut kept = Vec::with_capacity(keys.len());
@@ -678,7 +1017,7 @@ impl Fmt<'_> {
                 stack.truncate(at);
                 for f in frames {
                     stack.push('\n');
-                    stack.push_str(&f);
+                    stack.push_str(&self.frame_line(f));
                 }
             }
         }
@@ -750,7 +1089,29 @@ impl Fmt<'_> {
             return Some((n, String::from(k), p));
         }
         let v = self.interp.data_without_code(h, k)?;
-        Some((key_name(k), String::from(k), Prop::Value(v)))
+        Some((self.key_text(k, false), String::from(k), Prop::Value(v)))
+    }
+
+    /// A frame line of an error's stack as `formatError` prints it under
+    /// `colors`: Node's own frames dimmed, a `node_modules` package name
+    /// underlined.
+    fn frame_line(&self, f: String) -> String {
+        if !self.colored() {
+            return f;
+        }
+        if core_frame(&f).is_some_and(is_builtin_module) {
+            return self.sty(f, Style::Undefined);
+        }
+        // `markNodeModules`: each package name after a `node_modules`.
+        let mut out = String::with_capacity(f.len() + 16);
+        let mut pos = 0;
+        for (at, end) in node_modules(&f) {
+            out.push_str(&f[pos..at]);
+            out.push_str(&self.sty_str(&f[at..end], Style::Module));
+            pos = end;
+        }
+        out.push_str(&f[pos..]);
+        out
     }
 
     /// `stackFrames`: the frames an error's cause shares with it (four or
@@ -776,6 +1137,7 @@ impl Fmt<'_> {
         if let Some((len, offset)) = identical_range(frames, &theirs) {
             let skipped = len - 2;
             let msg = format!("    ... {skipped} lines matching cause stack trace ...");
+            let msg = self.sty(msg, Style::Undefined);
             frames.splice(offset + 1..offset + 1 + skipped, [msg]);
         }
         Some(())
@@ -909,6 +1271,8 @@ impl Fmt<'_> {
             None if first == Some(None) => None,
             None => return None,
         };
+        self.raw_ok(ctor.as_deref().unwrap_or(""))?;
+        self.raw_ok(tag.as_deref().unwrap_or(""))?;
         Some(Chain {
             class: Class {
                 ctor,
@@ -998,14 +1362,38 @@ impl Fmt<'_> {
     }
 
     /// Whether `h` has no own enumerable property (string or symbol keyed;
-    /// a string wrapper's indices aside).
+    /// a string wrapper's indices aside) — none at all under `showHidden`.
     fn no_own_keys(&self, h: Handle) -> bool {
         let realm = self.interp.realm();
-        if realm.is_object_cell(h) {
-            realm.object_keys_with_symbols(h).is_empty()
-        } else {
-            realm.aux_named_keys(h).is_empty() && realm.aux_enumerable_symbol_keys(h).is_empty()
+        let sym = crate::shape::SYMBOL_KEY_PREFIX;
+        match (realm.is_object_cell(h), self.opts.show_hidden) {
+            (true, false) => realm.object_keys_with_symbols(h).is_empty(),
+            (true, true) => {
+                realm.own_property_names(h).is_some_and(|k| k.is_empty())
+                    && !realm.object_all_keys(h).iter().any(|k| k.starts_with(sym))
+            }
+            (false, false) => {
+                realm.aux_named_keys(h).is_empty() && realm.aux_enumerable_symbol_keys(h).is_empty()
+            }
+            (false, true) => realm
+                .aux_all_keys(h)
+                .iter()
+                .all(|k| crate::realm::is_internal_key(k) && !k.starts_with(sym)),
         }
+    }
+
+    /// Under `showHidden`, whether `h` is a direct instance of the builtin
+    /// `name` (its prototype holds the constructor): Node lists the
+    /// prototype's own properties too (`protoProps`) for anything else.
+    fn direct_builtin(&self, h: Handle, class: &Class, name: &str) -> bool {
+        if !self.opts.show_hidden {
+            return true;
+        }
+        let realm = self.interp.realm();
+        class.ctor.as_deref() == Some(name)
+            && realm
+                .object_proto(h)
+                .is_some_and(|p| realm.has_own(p, "constructor"))
     }
 
     /// A `Map` (`set`: a `Set`) with no own property.
@@ -1017,13 +1405,18 @@ impl Fmt<'_> {
         if !chain.iter && chain.class.ctor.is_some() {
             return None;
         }
+        if !self.direct_builtin(h, &chain.class, if set { "Set" } else { "Map" }) {
+            return None;
+        }
         Some(Kind::Coll(chain.class, set))
     }
 
     /// A typed array (of kind name `k`) with no own property: `<Buffer ..>`
     /// for a `Buffer` (custom inspectors on), `Uint8Array(n) [ .. ]` else.
     fn typed(&mut self, h: Handle, k: &'static str) -> Option<Kind> {
-        if !self.no_own_keys(h) {
+        // (`showHidden` lists a typed array's `buffer` and the like: the JS
+        // formatter's.)
+        if self.opts.show_hidden || !self.no_own_keys(h) {
             return None;
         }
         let chain = self.chain(h, Some(k))?;
@@ -1036,6 +1429,7 @@ impl Fmt<'_> {
                 }
                 _ => String::from("Buffer"),
             };
+            self.raw_ok(&name)?;
             let v = NanBox::handle(h.to_raw());
             let bytes = self.interp.inspect_view_bytes(v, BUFFER_SHOWN)?;
             let mut s = format!("<{name} ");
@@ -1053,7 +1447,7 @@ impl Fmt<'_> {
                 ));
             }
             s.push('>');
-            return Some(Kind::Text(s));
+            return Some(Kind::Text(s, None));
         }
         if !chain.iter && chain.class.ctor.is_some() {
             return None;
@@ -1097,6 +1491,9 @@ impl Fmt<'_> {
             return None;
         }
         let chain = self.chain(h, None)?;
+        if !self.direct_builtin(h, &chain.class, "Date") {
+            return None;
+        }
         let t = self.interp.realm().date_at(h)?;
         let base = if t.is_nan() {
             String::from("Invalid Date")
@@ -1104,21 +1501,25 @@ impl Fmt<'_> {
             crate::realm::date_to_iso(t)
         };
         let prefix = chain.class.prefix("Date", "");
-        Some(Kind::Text(if prefix == "Date " {
-            base
-        } else {
-            prefix + &base
-        }))
+        Some(Kind::Text(
+            if prefix == "Date " {
+                base
+            } else {
+                prefix + &base
+            },
+            Some(Style::Date),
+        ))
     }
 
     /// A `Number` / `String` / `Boolean` / `BigInt` wrapper (kind `k`) with
     /// no own property: `[Number: 3]`.
     fn boxed(&mut self, h: Handle, k: &str) -> Option<Kind> {
-        if !self.no_own_keys(h) {
+        // (A `String` wrapper's hidden `length`: the JS formatter's.)
+        if (self.opts.show_hidden && k == "String") || !self.no_own_keys(h) {
             return None;
         }
         let chain = self.chain(h, None)?;
-        if chain.error {
+        if chain.error || !self.direct_builtin(h, &chain.class, k) {
             return None;
         }
         let prim = self.interp.inspect_boxed(NanBox::handle(h.to_raw()))?;
@@ -1134,47 +1535,265 @@ impl Fmt<'_> {
         if !tag.is_empty() && chain.class.ctor.as_deref() != Some(tag.as_str()) {
             tail.push_str(&format!(" [{tag}]"));
         }
-        Some(Kind::Boxed(s, prim, tail))
+        let style = match k {
+            "Number" => Style::Number,
+            "String" => Style::Str,
+            "Boolean" => Style::Boolean,
+            _ => Style::Bigint,
+        };
+        Some(Kind::Boxed(s, prim, tail, style))
     }
 
-    /// The own enumerable properties of the ordinary object `h`: string
-    /// keys first, then symbols, accessors printed as the JS formatter
-    /// prints them with no `getters` option.
-    fn props(&self, h: Handle) -> Option<Props> {
+    /// A function: `getFunctionBase`'s text (`[Function: f]`, `[class A
+    /// extends B]`) and its own enumerable properties.
+    fn function(&mut self, h: Handle) -> Option<Kind> {
+        // (`showHidden` lists `length`, `name` and `prototype`: the JS
+        // formatter's.)
+        if self.opts.show_hidden || self.env.fn_proto.is_none() {
+            return None;
+        }
+        let chain = self.chain(h, None)?;
+        let proto = self.interp.realm().object_proto(h);
+        if self.env.custom.is_some() && proto.is_some() && !self.web_safe(chain.first_ctor)? {
+            return None;
+        }
+        let class = chain.class;
+        let base = self.fn_base(h, &class, proto)?;
+        self.raw_ok(&base)?;
+        let props = self.own_props(h)?;
+        Some(Kind::Function(class, base, props))
+    }
+
+    /// `getFunctionBase`: `[AsyncFunction: f]`, `[Function (anonymous)]`,
+    /// or a class's base.
+    fn fn_base(&self, h: Handle, class: &Class, proto: Option<Handle>) -> Option<String> {
         let realm = self.interp.realm();
-        let keys = realm.object_keys_with_symbols(h);
-        let mut out = Vec::with_capacity(keys.len());
-        let mut syms = Vec::new();
-        for k in &keys {
-            if k.starts_with(crate::shape::SYMBOL_KEY_PREFIX) {
-                syms.push(k);
-            } else if k.starts_with('\0') {
-                return None;
-            } else {
-                out.push((key_name(k), self.prop(h, k)?));
+        if realm.fn_source(h).is_some_and(is_class_source) {
+            return self.class_base(h, class, proto);
+        }
+        let [g, a, ag] = self.env.gen_protos;
+        let ty = match proto {
+            Some(p) if Some(p) == g => "GeneratorFunction",
+            Some(p) if Some(p) == a => "AsyncFunction",
+            Some(p) if Some(p) == ag => "AsyncGeneratorFunction",
+            _ => "Function",
+        };
+        // (A name that is no string: the JS formatter's.)
+        let name = self.fn_name(NanBox::handle(h.to_raw()))??;
+        let mut base = format!("[{ty}");
+        if class.ctor.is_none() {
+            base.push_str(" (null prototype)");
+        }
+        if name.is_empty() {
+            base.push_str(" (anonymous)");
+        } else {
+            base.push_str(": ");
+            base.push_str(&name);
+        }
+        base.push(']');
+        if let Some(c) = &class.ctor
+            && c != ty
+        {
+            base.push(' ');
+            base.push_str(c);
+        }
+        if !class.tag.is_empty() && class.ctor.as_deref() != Some(class.tag.as_str()) {
+            base.push_str(&format!(" [{}]", class.tag));
+        }
+        Some(base)
+    }
+
+    /// `getClassBase`: `[class A extends B]`.
+    fn class_base(&self, h: Handle, class: &Class, proto: Option<Handle>) -> Option<String> {
+        let realm = self.interp.realm();
+        // `(hasOwn(value, 'name') && value.name) || '(anonymous)'`.
+        let name = if realm.has_own(h, "name") {
+            self.truthy_name(h)?
+        } else {
+            String::new()
+        };
+        let name = if name.is_empty() {
+            String::from("(anonymous)")
+        } else {
+            name
+        };
+        let mut base = format!("class {name}");
+        if let Some(c) = &class.ctor
+            && c != "Function"
+        {
+            base.push_str(&format!(" [{c}]"));
+        }
+        if !class.tag.is_empty() && class.ctor.as_deref() != Some(class.tag.as_str()) {
+            base.push_str(&format!(" [{}]", class.tag));
+        }
+        match (&class.ctor, proto) {
+            (None, _) => base.push_str(" extends [null prototype]"),
+            (Some(_), Some(p)) => {
+                if self
+                    .interp
+                    .realm()
+                    .type_of_value(NanBox::handle(p.to_raw()))
+                    != "function"
+                {
+                    return None;
+                }
+                let sup = self.truthy_name(p)?;
+                if !sup.is_empty() {
+                    base.push_str(" extends ");
+                    base.push_str(&sup);
+                }
+            }
+            (Some(_), None) => return None,
+        }
+        Some(format!("[{base}]"))
+    }
+
+    /// The function `f`'s own `name` when it is a string, empty for a falsy
+    /// other value; `None` when it is an accessor, missing, or a truthy
+    /// non-string (whose conversion is the JS formatter's).
+    fn truthy_name(&self, f: Handle) -> Option<String> {
+        match self.fn_name(NanBox::handle(f.to_raw()))? {
+            Some(n) => Some(n),
+            None => {
+                let realm = self.interp.realm();
+                let v = realm.get_property(f, "name")?;
+                (!realm.truthy(v)).then(String::new)
             }
         }
-        for k in syms {
-            let id = k[crate::shape::SYMBOL_KEY_PREFIX.len()..]
-                .parse::<u64>()
-                .ok()?;
-            let sym = realm.symbol_for_id(id)?;
-            // (A lone surrogate is no UTF-8: the JS formatter's.)
-            let text = String::from_utf8(realm.symbol_descriptive_wtf8(sym)?).ok()?;
-            let mut name = String::from("[");
-            escape_key(&mut name, &text);
-            name.push_str("]: ");
-            out.push((name, self.prop(h, k)?));
+    }
+
+    /// A promise: its state and own properties.
+    fn promise(&mut self, h: Handle) -> Option<Kind> {
+        let chain = self.chain(h, None)?;
+        // (An error or an `Object`-named one prints otherwise: the JS
+        // formatter's.)
+        if chain.error
+            || chain.class.ctor.as_deref() == Some("Object")
+            || !self.direct_builtin(h, &chain.class, "Promise")
+        {
+            return None;
+        }
+        let state = self.interp.promise_result(NanBox::handle(h.to_raw()));
+        let props = self.own_props(h)?;
+        Some(Kind::Promise(chain.class, state, props))
+    }
+
+    /// The own enumerable properties of `h`, an object cell or another kind
+    /// that keeps its properties aside (a function, a promise).
+    fn own_props(&self, h: Handle) -> Option<Props> {
+        let realm = self.interp.realm();
+        if realm.is_object_cell(h) {
+            return self.props(h);
+        }
+        if self.opts.show_hidden && !self.no_own_keys(h) {
+            return None;
+        }
+        let mut out = Vec::new();
+        for k in realm.aux_named_keys(h) {
+            if k.starts_with('\0') {
+                return None;
+            }
+            out.push((self.key_text(&k, false), self.prop(h, &k)?));
+        }
+        for k in realm.aux_enumerable_symbol_keys(h) {
+            out.push((self.sym_key_text(&k)?, self.prop(h, &k)?));
         }
         Some(Props::List(out))
     }
 
-    /// The own property `k` of `h` as `formatProperty` shows it.
+    /// The own enumerable properties of the ordinary object `h` (all of
+    /// them under `showHidden`): string keys first, then symbols, accessors
+    /// printed as the JS formatter prints them when it calls no getter.
+    fn props(&self, h: Handle) -> Option<Props> {
+        let realm = self.interp.realm();
+        let sym = crate::shape::SYMBOL_KEY_PREFIX;
+        let enumerable = realm.object_keys_with_symbols(h);
+        let all;
+        let keys = if self.opts.show_hidden {
+            let mut k = realm.own_property_names(h)?;
+            k.extend(
+                realm
+                    .object_all_keys(h)
+                    .into_iter()
+                    .filter(|k| k.starts_with(sym)),
+            );
+            all = k;
+            &all
+        } else {
+            &enumerable
+        };
+        let mut out = Vec::with_capacity(keys.len());
+        let mut syms = Vec::new();
+        for k in keys {
+            if k.starts_with(sym) {
+                syms.push(k);
+            } else if k.starts_with('\0') {
+                return None;
+            } else {
+                let hidden = self.opts.show_hidden && !enumerable.contains(k);
+                out.push((self.key_text(k, hidden), self.prop(h, k)?));
+            }
+        }
+        for k in syms {
+            out.push((self.sym_key_text(k)?, self.prop(h, k)?));
+        }
+        Some(Props::List(out))
+    }
+
+    /// A string key as `formatProperty` prints it, with its `: ` (`hidden`:
+    /// a non-enumerable one, `[key]`).
+    fn key_text(&self, k: &str, hidden: bool) -> String {
+        if k == "__proto__" || !(hidden || self.colored()) {
+            return key_name(k);
+        }
+        let mut s = if hidden {
+            let mut s = String::from("[");
+            escape_key(&mut s, k);
+            s.push(']');
+            s
+        } else if is_ident(k) {
+            self.sty_str(k, Style::Name)
+        } else {
+            self.sty(
+                str_escape(&k.encode_utf16().collect::<Vec<u16>>()),
+                Style::Str,
+            )
+        };
+        s.push_str(": ");
+        s
+    }
+
+    /// The symbol key `k` (a `\0sym:` storage key) as `formatProperty`
+    /// prints it: `[Symbol(desc)]: `.
+    fn sym_key_text(&self, k: &str) -> Option<String> {
+        let realm = self.interp.realm();
+        let id = k[crate::shape::SYMBOL_KEY_PREFIX.len()..]
+            .parse::<u64>()
+            .ok()?;
+        let sym = realm.symbol_for_id(id)?;
+        // (A lone surrogate is no UTF-8: the JS formatter's.)
+        let text = String::from_utf8(realm.symbol_descriptive_wtf8(sym)?).ok()?;
+        let mut esc = String::new();
+        escape_key(&mut esc, &text);
+        let mut name = String::from("[");
+        name.push_str(&self.sty(esc, Style::Symbol));
+        name.push_str("]: ");
+        Some(name)
+    }
+
+    /// The own property `k` of `h` as `formatProperty` shows it; `None` for
+    /// an accessor whose getter the `getters` option calls.
     fn prop(&self, h: Handle, k: &str) -> Option<Prop> {
         let realm = self.interp.realm();
         if let Some((g, s)) = realm.accessor(h, k) {
             let (g, s) = (!g.is_undefined(), !s.is_undefined());
-            if g && self.opts.getters {
+            let called = match self.opts.getters {
+                Getters::Off => false,
+                Getters::All => true,
+                Getters::Get => !s,
+                Getters::Set => s,
+            };
+            if g && called {
                 return None;
             }
             return Some(Prop::Text(match (g, s) {
@@ -1252,30 +1871,121 @@ impl Fmt<'_> {
         b
     }
 
-    /// The `<ref *n> ` base of `h`, when a cycle points at it.
-    fn base(&self, h: Handle) -> String {
-        match self.circular.iter().find(|(r, _)| *r == h.to_raw()) {
-            Some((_, n)) => format!("<ref *{n}>"),
-            None => String::new(),
+    /// `base` and the opening brace with `<ref *n>` added (before the base,
+    /// or before the brace under `compact: true`), when a cycle points at
+    /// `h`.
+    fn with_ref(&self, h: Handle, base: String, open: String) -> (String, String) {
+        let Some(&(_, n)) = self.circular.iter().find(|(r, _)| *r == h.to_raw()) else {
+            return (base, open);
+        };
+        let r = self.sty(format!("<ref *{n}>"), Style::Special);
+        if self.opts.compact_true {
+            (base, r + " " + &open)
+        } else if base.is_empty() {
+            (r, open)
+        } else {
+            (r + " " + &base, open)
         }
+    }
+
+    /// The end of `formatRaw`: the `<ref *n>`, `sorted` (`sortable`: an
+    /// object's entries, which are all sorted), `reduceToSingleString`.
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &self,
+        h: Handle,
+        mut output: Vec<String>,
+        base: String,
+        open: String,
+        close: &str,
+        pad: Option<bool>,
+        rt: f64,
+        indent: usize,
+        sortable: bool,
+    ) -> String {
+        let (base, open) = self.with_ref(h, base, open);
+        if sortable && self.opts.sorted {
+            output.sort_by(|a, b| cmp_utf16(a, b));
+        }
+        self.reduce(output, &base, &open, close, pad, rt, indent)
+    }
+
+    /// `formatProperty` of a property printed as `name` (its `name: `
+    /// text); `object`: of an object's (not an array's) property, which
+    /// `compact: true` indents by 3 and may break after the name.
+    fn entry(
+        &mut self,
+        name: &str,
+        p: Prop,
+        rt: f64,
+        indent: usize,
+        object: bool,
+    ) -> Option<String> {
+        match p {
+            Prop::Value(v) => {
+                let diff = if object && self.opts.compact_true {
+                    3
+                } else {
+                    2
+                };
+                let s = self.value(v, rt, indent + diff)?;
+                let mut e = String::with_capacity(name.len() + s.len());
+                e.push_str(name);
+                if diff == 3
+                    && !v.is_undefined()
+                    && self.opts.break_length < self.width_of(&s) as f64
+                {
+                    e.pop();
+                    e.push('\n');
+                    push_spaces(&mut e, indent + 3);
+                }
+                e.push_str(&s);
+                Some(e)
+            }
+            Prop::Text(t) => {
+                let style = if t == "undefined" {
+                    Style::Undefined
+                } else {
+                    Style::Special
+                };
+                Some(String::from(name) + &self.sty_str(t, style))
+            }
+        }
+    }
+
+    /// The entries of the property list `list`.
+    fn entries(
+        &mut self,
+        list: Vec<(String, Prop)>,
+        rt: f64,
+        indent: usize,
+        out: &mut Vec<String>,
+    ) -> Option<()> {
+        for (name, p) in list {
+            out.push(self.entry(&name, p, rt, indent, true)?);
+        }
+        Some(())
     }
 
     fn object_of(&mut self, h: Handle, kind: Kind, recurse: f64, indent: usize) -> Option<String> {
         let depth_cut = self.opts.depth.is_some_and(|d| recurse > d);
         match kind {
-            Kind::Text(s) => Some(s),
-            // (`getBoxedBase` passes `ctx`: a long string splits at its level.)
-            Kind::Boxed(head, prim, tail) => Some(head + &self.primitive(prim, indent)? + &tail),
+            Kind::Text(s, style) => Some(match style {
+                Some(st) => self.sty(s, st),
+                None => s,
+            }),
+            // (`getBoxedBase` passes `ctx`: a long string splits at its
+            // level; the primitive is not styled, the whole base is.)
+            Kind::Boxed(head, prim, tail, style) => {
+                let s = head + &self.primitive(prim, indent, false)? + &tail;
+                Some(self.sty(s, style))
+            }
             Kind::Object(class, props) => {
                 let class =
                     class.filter(|c| c.ctor.as_deref() != Some("Object") || !c.tag.is_empty());
                 let open = match &class {
                     None => String::from("{"),
                     Some(c) => c.prefix("Object", "") + "{",
-                };
-                let cut = |class: &Option<Class>| match class {
-                    None => String::from("[Object]"),
-                    Some(c) => c.cut(),
                 };
                 let empty = match &props {
                     Props::Plan(_, slots, _) => slots.is_empty(),
@@ -1285,7 +1995,11 @@ impl Fmt<'_> {
                     return Some(open + "}");
                 }
                 if depth_cut {
-                    return Some(cut(&class));
+                    let cut = match &class {
+                        None => String::from("[Object]"),
+                        Some(c) => c.cut(),
+                    };
+                    return Some(self.sty(cut, Style::Special));
                 }
                 let rt = recurse + 1.0;
                 let mut output;
@@ -1303,29 +2017,18 @@ impl Fmt<'_> {
                         self.stack.push(h.to_raw());
                         output = Vec::with_capacity(vals.len());
                         for (v, name) in vals.into_iter().zip(names.iter()) {
-                            let s = self.value(v, rt, indent + 2)?;
-                            let mut e = String::with_capacity(name.len() + s.len());
-                            e.push_str(name);
-                            e.push_str(&s);
-                            output.push(e);
+                            output.push(self.entry(name, Prop::Value(v), rt, indent, true)?);
                         }
                     }
                     Props::List(list) => {
                         self.current_depth = Some(rt);
                         self.stack.push(h.to_raw());
                         output = Vec::with_capacity(list.len());
-                        for (mut e, p) in list {
-                            match p {
-                                Prop::Value(v) => e.push_str(&self.value(v, rt, indent + 2)?),
-                                Prop::Text(t) => e.push_str(t),
-                            }
-                            output.push(e);
-                        }
+                        self.entries(list, rt, indent, &mut output)?;
                     }
                 }
                 self.stack.pop();
-                let base = self.base(h);
-                Some(self.reduce(output, &base, &open, "}", None, rt, indent))
+                Some(self.finish(h, output, String::new(), open, "}", None, rt, indent, true))
             }
             Kind::Error(class, mut text, list) => {
                 if indent != 0 {
@@ -1340,26 +2043,77 @@ impl Fmt<'_> {
                     // (A null-prototype error is named by its engine class
                     // there: the JS formatter's.)
                     class.ctor.as_ref()?;
-                    return Some(class.cut());
+                    return Some(self.sty(class.cut(), Style::Special));
                 }
                 let rt = recurse + 1.0;
                 self.current_depth = Some(rt);
                 self.stack.push(h.to_raw());
                 let mut output = Vec::with_capacity(list.len());
-                for (mut e, p) in list {
-                    match p {
-                        Prop::Value(v) => e.push_str(&self.value(v, rt, indent + 2)?),
-                        Prop::Text(t) => e.push_str(t),
-                    }
-                    output.push(e);
-                }
+                self.entries(list, rt, indent, &mut output)?;
                 self.stack.pop();
-                let mut base = self.base(h);
-                if !base.is_empty() {
-                    base.push(' ');
+                Some(self.finish(
+                    h,
+                    output,
+                    text,
+                    String::from("{"),
+                    "}",
+                    None,
+                    rt,
+                    indent,
+                    true,
+                ))
+            }
+            Kind::Function(class, base, props) => {
+                let Props::List(list) = props else {
+                    return None;
+                };
+                if list.is_empty() {
+                    return Some(self.sty(base, Style::Special));
                 }
-                base.push_str(&text);
-                Some(self.reduce(output, &base, "{", "}", None, rt, indent))
+                if depth_cut {
+                    return Some(self.sty(class.cut_as("Function"), Style::Special));
+                }
+                let rt = recurse + 1.0;
+                self.current_depth = Some(rt);
+                self.stack.push(h.to_raw());
+                let mut output = Vec::with_capacity(list.len());
+                self.entries(list, rt, indent, &mut output)?;
+                self.stack.pop();
+                Some(self.finish(
+                    h,
+                    output,
+                    base,
+                    String::from("{"),
+                    "}",
+                    None,
+                    rt,
+                    indent,
+                    true,
+                ))
+            }
+            Kind::Promise(class, state, props) => {
+                let Props::List(list) = props else {
+                    return None;
+                };
+                if depth_cut {
+                    return Some(self.sty(class.cut_as("Promise"), Style::Special));
+                }
+                let open = class.prefix("Promise", "") + "{";
+                let rt = recurse + 1.0;
+                self.current_depth = Some(rt);
+                self.stack.push(h.to_raw());
+                let mut output = Vec::with_capacity(list.len() + 1);
+                output.push(match state {
+                    None => self.sty_str("<pending>", Style::Special),
+                    Some((true, v)) => self.value(v, rt, indent + 2)?,
+                    Some((false, v)) => {
+                        let s = self.value(v, rt, indent + 2)?;
+                        self.sty_str("<rejected>", Style::Special) + " " + &s
+                    }
+                });
+                self.entries(list, rt, indent, &mut output)?;
+                self.stack.pop();
+                Some(self.finish(h, output, String::new(), open, "}", None, rt, indent, true))
             }
             Kind::Coll(class, set) => {
                 let size = self.interp.realm().collection_size(h)?;
@@ -1368,7 +2122,7 @@ impl Fmt<'_> {
                     return Some(prefix + "{}");
                 }
                 if depth_cut {
-                    return Some(class.cut());
+                    return Some(self.sty(class.cut(), Style::Special));
                 }
                 let entries = self.interp.realm().collection_entries(h)?;
                 let max = self.opts.max_array.max(0.0).min(size as f64) as usize;
@@ -1388,8 +2142,17 @@ impl Fmt<'_> {
                 if size > max {
                     output.push(more_items(size - max));
                 }
-                let base = self.base(h);
-                Some(self.reduce(output, &base, &(prefix + "{"), "}", None, rt, indent))
+                Some(self.finish(
+                    h,
+                    output,
+                    String::new(),
+                    prefix + "{",
+                    "}",
+                    None,
+                    rt,
+                    indent,
+                    true,
+                ))
             }
             Kind::Typed(class, name, kind, len) => {
                 let prefix = class.prefix(name, &format!("({len})"));
@@ -1397,7 +2160,7 @@ impl Fmt<'_> {
                     return Some(prefix + "[]");
                 }
                 if depth_cut {
-                    return Some(class.cut());
+                    return Some(self.sty(class.cut(), Style::Special));
                 }
                 let rt = recurse + 1.0;
                 self.current_depth = Some(rt);
@@ -1409,9 +2172,24 @@ impl Fmt<'_> {
                 let mut output: Vec<String> = bytes
                     .chunks_exact(el)
                     .map(|e| match kind {
-                        9 => format!("{}n", i64::from_le_bytes(e.try_into().unwrap_or([0; 8]))),
-                        10 => format!("{}n", u64::from_le_bytes(e.try_into().unwrap_or([0; 8]))),
-                        _ => number_text(crate::nbexec::decode_typed_element(kind, e)),
+                        9 => self.sty(
+                            self.bigint(format!(
+                                "{}",
+                                i64::from_le_bytes(e.try_into().unwrap_or([0; 8]))
+                            )),
+                            Style::Bigint,
+                        ),
+                        10 => self.sty(
+                            self.bigint(format!(
+                                "{}",
+                                u64::from_le_bytes(e.try_into().unwrap_or([0; 8]))
+                            )),
+                            Style::Bigint,
+                        ),
+                        _ => self.sty(
+                            self.number(crate::nbexec::decode_typed_element(kind, e)),
+                            Style::Number,
+                        ),
                     })
                     .collect();
                 if output.len() != max {
@@ -1420,29 +2198,46 @@ impl Fmt<'_> {
                 if len > max {
                     output.push(more_items(len - max));
                 }
-                Some(self.reduce(output, "", &(prefix + "["), "]", Some(true), rt, indent))
+                Some(self.finish(
+                    h,
+                    output,
+                    String::new(),
+                    prefix + "[",
+                    "]",
+                    Some(true),
+                    rt,
+                    indent,
+                    false,
+                ))
             }
             Kind::Array(len) => {
-                if len == 0 {
+                let hidden = self.opts.show_hidden;
+                if len == 0 && !hidden {
                     return Some(String::from("[]"));
                 }
                 if depth_cut {
-                    return Some(String::from("[Array]"));
+                    return Some(self.sty_str("[Array]", Style::Special));
                 }
                 let max = self.opts.max_array.max(0.0).min(len as f64) as usize;
-                let (items, pad) = self.array_items(h, len, max)?;
+                let (items, pad) = self.array_items(h, len, max, usize::from(hidden))?;
                 let rt = recurse + 1.0;
                 self.current_depth = Some(rt);
                 self.stack.push(h.to_raw());
-                let mut output = Vec::with_capacity(items.len());
+                let mut output = Vec::with_capacity(items.len() + 1);
                 for item in items {
                     output.push(match item {
                         Item::Elem(v) => self.value(v, rt, indent + 2)?,
-                        Item::Holes(n) => {
-                            format!("<{n} empty item{}>", if n > 1 { "s" } else { "" })
-                        }
+                        Item::Holes(n) => self.sty(
+                            format!("<{n} empty item{}>", if n > 1 { "s" } else { "" }),
+                            Style::Undefined,
+                        ),
                         Item::More(n) => more_items(n),
                     });
+                }
+                if hidden {
+                    // (`[length]`, the one hidden key of a plain array.)
+                    let n = self.sty(self.number(len as f64), Style::Number);
+                    output.push(String::from("[length]: ") + &n);
                 }
                 self.stack.pop();
                 let pad = match pad {
@@ -1450,8 +2245,17 @@ impl Fmt<'_> {
                     None if self.protos_indexless() => false,
                     None => return None,
                 };
-                let base = self.base(h);
-                Some(self.reduce(output, &base, "[", "]", Some(pad), rt, indent))
+                Some(self.finish(
+                    h,
+                    output,
+                    String::new(),
+                    String::from("["),
+                    "]",
+                    Some(pad),
+                    rt,
+                    indent,
+                    false,
+                ))
             }
         }
     }
@@ -1459,10 +2263,18 @@ impl Fmt<'_> {
     /// The entries `formatArray` (or `formatSparse`, with holes) lists for
     /// the first `max` items of the plain array `h` of length `len`, and
     /// whether `groupArrayElements` pads them at the start (every value
-    /// `value[i]` it looks at a number or bigint): `None` for the latter when
-    /// it looks at a hole (its answer then depends on the prototypes).
+    /// `value[i]` it looks at — one per entry, `extra` key entries
+    /// included — a number or bigint): `None` for the latter when it looks
+    /// at a hole or past the end (its answer then depends on the
+    /// prototypes).
     #[allow(clippy::type_complexity)]
-    fn array_items(&self, h: Handle, len: usize, max: usize) -> Option<(Vec<Item>, Option<bool>)> {
+    fn array_items(
+        &self,
+        h: Handle,
+        len: usize,
+        max: usize,
+        extra: usize,
+    ) -> Option<(Vec<Item>, Option<bool>)> {
         let realm = self.interp.realm();
         let e = realm.array_elements(h)?;
         let present = |i: usize| i < e.len() && !e[i].is_hole();
@@ -1503,8 +2315,9 @@ impl Fmt<'_> {
         }
         let numeric = |v: NanBox| v.as_number().is_some() || realm.type_of_value(v) == "bigint";
         let mut pad = Some(true);
-        if items.len() > 6 {
-            for v in (0..items.len()).map(|i| e.get(i).filter(|x| !x.is_hole())) {
+        let entries = items.len() + extra;
+        if entries > 6 {
+            for v in (0..entries).map(|i| e.get(i).filter(|x| !x.is_hole())) {
                 let Some(&v) = v else {
                     pad = None;
                     break;
@@ -1518,8 +2331,10 @@ impl Fmt<'_> {
         Some((items, pad))
     }
 
-    /// `formatPrimitive` of a string (as UTF-16 code units).
-    fn string(&self, units: &[u16], indent: usize) -> Option<String> {
+    /// `formatPrimitive` of a string (as UTF-16 code units; `colored`: with
+    /// `ctx.stylize`).
+    fn string(&self, units: &[u16], indent: usize, colored: bool) -> Option<String> {
+        let st = |s: String| if colored { self.sty(s, Style::Str) } else { s };
         let mut value = units;
         let mut trailer = String::new();
         if (value.len() as f64) > self.opts.max_string {
@@ -1532,7 +2347,10 @@ impl Fmt<'_> {
             );
         }
         let len = value.len() as f64;
-        if value.len() > 16 && len > self.opts.break_length - indent as f64 - 4.0 {
+        if !self.opts.compact_true
+            && value.len() > 16
+            && len > self.opts.break_length - indent as f64 - 4.0
+        {
             let mut out = String::new();
             let sep = {
                 let mut s = String::from(" +\n");
@@ -1554,7 +2372,7 @@ impl Fmt<'_> {
                     out.push_str(&sep);
                 }
                 first = false;
-                out.push_str(&str_escape(&value[start..end]));
+                out.push_str(&st(str_escape(&value[start..end])));
                 if end == value.len() {
                     break;
                 }
@@ -1563,7 +2381,7 @@ impl Fmt<'_> {
             out.push_str(&trailer);
             return Some(out);
         }
-        let mut out = str_escape(value);
+        let mut out = st(str_escape(value));
         out.push_str(&trailer);
         Some(out)
     }
@@ -1581,6 +2399,43 @@ impl Fmt<'_> {
         rt: f64,
         indent: usize,
     ) -> String {
+        if self.opts.compact_true {
+            // (One line when the entries fit, else one entry a line, the
+            // first after the brace.)
+            if self.below_break_length(&output, 0) && !base.contains('\n') {
+                let mut s = String::from(open);
+                if !base.is_empty() {
+                    s.push(' ');
+                    s.push_str(base);
+                }
+                s.push(' ');
+                s.push_str(&output.join(", "));
+                s.push(' ');
+                s.push_str(close);
+                return s;
+            }
+            let mut ind = String::new();
+            push_spaces(&mut ind, indent);
+            let mut s = String::from(open);
+            if base.is_empty() && len16(open) == 1 {
+                s.push(' ');
+            } else {
+                if !base.is_empty() {
+                    s.push(' ');
+                    s.push_str(base);
+                }
+                s.push('\n');
+                s.push_str(&ind);
+                s.push_str("  ");
+            }
+            let mut sep = String::from(",\n");
+            sep.push_str(&ind);
+            sep.push_str("  ");
+            s.push_str(&output.join(&sep));
+            s.push(' ');
+            s.push_str(close);
+            return s;
+        }
         if let Some(compact) = self.opts.compact
             && compact >= 1.0
         {
@@ -1590,7 +2445,8 @@ impl Fmt<'_> {
             {
                 output = self.group(output, indent, pad, compact);
             }
-            if self.current_depth.unwrap_or(0.0) - rt < compact && entries == output.len() {
+            let depth = self.current_depth.unwrap_or(self.depth0);
+            if depth - rt < compact && entries == output.len() {
                 let start = output.len() + indent + len16(open) + len16(base) + 10;
                 if self.below_break_length(&output, start) && !base.contains('\n') {
                     let joined = output.join(", ");
@@ -1637,7 +2493,7 @@ impl Fmt<'_> {
             return false;
         }
         for o in output {
-            total += len16(o) as f64;
+            total += self.plain_len(o) as f64;
             if total > bl {
                 return false;
             }
@@ -1660,7 +2516,7 @@ impl Fmt<'_> {
             out_len -= 1;
         }
         const SEP: usize = 2;
-        let data_len: Vec<usize> = output[..out_len].iter().map(|o| width(o)).collect();
+        let data_len: Vec<usize> = output[..out_len].iter().map(|o| self.width_of(o)).collect();
         for &l in &data_len {
             total += (l + SEP) as f64;
             max_len = max_len.max(l);
@@ -1852,13 +2708,286 @@ fn number_text(n: f64) -> String {
     String::from_utf8_lossy(&buf[..len]).into_owned()
 }
 
+/// Whether `k` prints bare as a key (`/^[a-zA-Z_][a-zA-Z_0-9]*$/`).
+fn is_ident(k: &str) -> bool {
+    let b = k.as_bytes();
+    b.first()
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
+/// `String(n)` of a number (`-0` as `0`).
+fn js_number(n: f64) -> String {
+    let mut buf = [0u8; crate::realm::ryu::NUMBER_TEXT_MAX];
+    let len = crate::realm::ryu::write_js_number(n, &mut buf);
+    String::from_utf8_lossy(&buf[..len]).into_owned()
+}
+
+/// `addNumericSeparator`: `_` between groups of three digits from the
+/// right (a leading `-` aside).
+fn group_digits(s: &str) -> String {
+    let start = usize::from(s.starts_with('-'));
+    let mut i = s.len();
+    let mut groups = Vec::new();
+    while i >= start + 4 {
+        groups.push(&s[i - 3..i]);
+        i -= 3;
+    }
+    if groups.is_empty() {
+        return String::from(s);
+    }
+    let mut out = String::from(&s[..i]);
+    for g in groups.iter().rev() {
+        out.push('_');
+        out.push_str(g);
+    }
+    out
+}
+
+/// `addNumericSeparatorEnd`: `_` after each group of three from the left
+/// but the last group.
+fn group_fraction(s: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i + 3 < s.len() {
+        out.push_str(&s[i..i + 3]);
+        out.push('_');
+        i += 3;
+    }
+    if i == 0 {
+        String::from(s)
+    } else {
+        out + &s[i..]
+    }
+}
+
+/// `s` without the `ESC [ digits ; ... m` escapes the palette prints.
+fn strip_colors(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('\u{1b}') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let b = tail.as_bytes();
+        let n = b.get(2..).map_or(0, |t| {
+            t.iter()
+                .take_while(|c| c.is_ascii_digit() || **c == b';')
+                .count()
+        });
+        if b.get(1) == Some(&b'[') && b.get(2 + n) == Some(&b'm') {
+            rest = &tail[3 + n..];
+        } else {
+            out.push('\u{1b}');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The order `Array.prototype.sort` puts strings in: by UTF-16 code
+/// units.
+fn cmp_utf16(a: &str, b: &str) -> core::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a.cmp(b);
+    }
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+/// Whether a function's source text is a class's, as `getFunctionBase`
+/// decides: `class ... }`, with a `{` before any `(` — or, past comments,
+/// `/^(\s+[^(]*?)\s*{/`.
+fn is_class_source(src: &str) -> bool {
+    let Some(slice) = src.strip_prefix("class").and_then(|r| r.strip_suffix('}')) else {
+        return false;
+    };
+    let Some(brace) = slice.find('{') else {
+        return false;
+    };
+    if !slice[..brace].contains('(') {
+        return true;
+    }
+    let s = strip_comments(slice);
+    let starts_space = s.chars().next().is_some_and(is_js_space);
+    match (s.find('{'), s.find('(')) {
+        (Some(b), p) => starts_space && p.is_none_or(|p| b < p),
+        (None, _) => false,
+    }
+}
+
+/// JavaScript's `\s`.
+fn is_js_space(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
+
+/// `s` with `/(\/\/.*?\n)|(\/\*(.|\n)*?\*\/)/g` removed: line comments up
+/// to their newline, block comments.
+fn strip_comments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        if rest.starts_with("//") {
+            // (`.` stops at any line terminator; the match needs `\n`.)
+            let end = rest.find(['\n', '\r', '\u{2028}', '\u{2029}']);
+            if let Some(e) = end
+                && rest[e..].starts_with('\n')
+            {
+                i += e + 1;
+                continue;
+            }
+        } else if rest.starts_with("/*")
+            && let Some(e) = rest[2..].find("*/")
+        {
+            // (`(.|\n)` stops at `\r` and the separators too.)
+            let body = &rest[2..2 + e];
+            if !body.contains(['\r', '\u{2028}', '\u{2029}']) {
+                i += e + 4;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// The spans (byte offsets) of the package names
+/// `/[/\\]node_modules[/\\](.+?)(?=[/\\])/g` matches in `line`.
+fn node_modules(line: &str) -> Vec<(usize, usize)> {
+    let b = line.as_bytes();
+    let sep = |c: u8| c == b'/' || c == b'\\';
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(p) = line.get(from..).and_then(|t| t.find("node_modules")) {
+        let j = from + p;
+        let lead = j > 0 && sep(b[j - 1]);
+        if lead && b.get(j + 12).is_some_and(|&c| sep(c)) {
+            let g = j + 13;
+            // (At least one character, then up to the next separator.)
+            let first = line[g..].chars().next().map_or(0, char::len_utf8);
+            if first > 0
+                && let Some(e) = b[g + first..].iter().position(|&c| sep(c))
+            {
+                let end = g + first + e;
+                out.push((g, end));
+                from = end;
+                continue;
+            }
+        }
+        from = j + 1;
+    }
+    out
+}
+
+/// The module id `/^ {4}at (?:[^/\\(]+ \(|)node:(.+):\d+:\d+\)?$/` finds
+/// in a frame line.
+fn core_frame(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("    at ")?;
+    let tail = match rest.strip_prefix("node:") {
+        Some(t) => t,
+        None => {
+            let q = rest.find('(')?;
+            let name = rest[..q].strip_suffix(' ')?;
+            if name.is_empty() || name.contains(['/', '\\']) {
+                return None;
+            }
+            rest[q + 1..].strip_prefix("node:")?
+        }
+    };
+    let t = tail.strip_suffix(')').unwrap_or(tail);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    let (head, col) = t.rsplit_once(':')?;
+    let (id, line_no) = head.rsplit_once(':')?;
+    (digits(col) && digits(line_no) && !id.is_empty()).then_some(id)
+}
+
+/// Whether Node 22 has a builtin module of this id (`BuiltinModule.exists`):
+/// a public one, or an internal one.
+fn is_builtin_module(id: &str) -> bool {
+    id.starts_with("internal/") || NODE_BUILTINS.contains(&id)
+}
+
+/// Node 22's public builtin module ids.
+const NODE_BUILTINS: &[&str] = &[
+    "_http_agent",
+    "_http_client",
+    "_http_common",
+    "_http_incoming",
+    "_http_outgoing",
+    "_http_server",
+    "_stream_duplex",
+    "_stream_passthrough",
+    "_stream_readable",
+    "_stream_transform",
+    "_stream_wrap",
+    "_stream_writable",
+    "_tls_common",
+    "_tls_wrap",
+    "assert",
+    "assert/strict",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "dns/promises",
+    "domain",
+    "events",
+    "fs",
+    "fs/promises",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "inspector/promises",
+    "module",
+    "net",
+    "os",
+    "path",
+    "path/posix",
+    "path/win32",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "readline/promises",
+    "repl",
+    "stream",
+    "stream/consumers",
+    "stream/promises",
+    "stream/web",
+    "string_decoder",
+    "sys",
+    "timers",
+    "timers/promises",
+    "tls",
+    "trace_events",
+    "tty",
+    "url",
+    "util",
+    "util/types",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+    "zlib",
+    "test",
+    "test/reporters",
+    "sqlite",
+    "sea",
+];
+
 /// A property key as `formatProperty` prints it, with its `: `.
 fn key_name(k: &str) -> String {
-    let b = k.as_bytes();
-    let ident = b
-        .first()
-        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_');
+    let ident = is_ident(k);
     let mut s = if k == "__proto__" {
         String::from("['__proto__']")
     } else if ident {
