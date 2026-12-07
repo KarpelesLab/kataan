@@ -113,6 +113,38 @@ looped.cause = looped;
 const cl = structuredClone(looped);
 console.log('cause cycle', cl.cause === cl);
 
+// Records read straight from their layout, and what user code reached
+// while they are read does to them.
+const recs = [];
+for (let i = 0; i < 5; i++) recs.push({ id: i, name: 'r' + i, tags: ['t', i], inner: { v: i * 1.5 } });
+const crecs = structuredClone(recs);
+console.log('records', JSON.stringify(crecs), crecs[0] !== recs[0], crecs[1].tags !== recs[1].tags);
+console.log('key order', Object.keys(structuredClone({ b: 1, 2: 'two', a: 2, 1: 'one', ['__proto__']: 7 })).join(','),
+  Object.getPrototypeOf(structuredClone({ ['__proto__']: { x: 1 } })) === Object.prototype);
+const victim = { first: { get g() { delete victim.gone; victim.later = 'new'; victim.changed = 'after'; return 1; } }, gone: 'x', changed: 'before' };
+console.log('reshaped by a getter', JSON.stringify(structuredClone(victim)));
+const hidden2 = { a: { get g() { Object.defineProperty(hidden2, 'b', { enumerable: false }); return 2; } }, b: 'b', c: 'c' };
+console.log('made non-enumerable', JSON.stringify(structuredClone(hidden2)));
+const garr = [{ get g() { garr.pop(); garr.push('p'); return 3; } }, 'one', 'two'];
+const cgarr = structuredClone(garr);
+console.log('array changed by a getter', cgarr.length, JSON.stringify(cgarr));
+const harr = [{ get g() { delete harr[1]; return 4; } }, 'one', 'two'];
+const charr = structuredClone(harr);
+console.log('array hole made by a getter', charr.length, 1 in charr, charr[2]);
+class Priv { #p = 1; constructor() { this.q = 2; } }
+console.log('private fields', JSON.stringify(structuredClone(new Priv())));
+const dict = {};
+for (let i = 0; i < 300; i++) dict['k' + i] = i;
+delete dict.k5;
+const cdict = structuredClone(dict);
+console.log('dictionary', Object.keys(cdict).length, cdict.k299, 'k5' in cdict);
+const sameShape = structuredClone([{ x: 1, y: 'a' }, { x: 2, y: 'b' }, { y: 'c', x: 3 }, { x: 4 }]);
+console.log('shapes', sameShape.map((o) => Object.keys(o).join('') + Object.values(o).join('')).join(' '));
+const big = new Array(3);
+big[0] = 'a'; big[2] = 'c';
+const bigc = structuredClone([big, [1, 2, 3], []]);
+console.log('arrays', bigc[0].length, 1 in bigc[0], bigc[0][2], bigc[1].join(), bigc[2].length);
+
 // Blob and File (a File's clone is a Blob, as in Node).
 (async () => {
   const blob = structuredClone(new Blob(['hello ', 'blob'], { type: 'Text/Plain' }));

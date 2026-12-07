@@ -80,7 +80,7 @@ pub use str_switch::{SwitchMemo, switch_key_order};
 pub(crate) use str_switch::{SwitchMemoLayout, jit_switch_memo_layout};
 #[cfg(all(feature = "jit", jit_native))]
 pub(crate) use typed_fast::typed_elems_seen;
-mod handle_map;
+pub(crate) mod handle_map;
 pub(crate) mod host_roots;
 
 use crate::atom::{Atom, AtomTable};

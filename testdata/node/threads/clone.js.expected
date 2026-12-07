@@ -31,6 +31,16 @@ error ReferenceError f true undefined 0
 subclass RangeError RangeError undefined
 renamed TypeError
 cause cycle true
+records [{"id":0,"name":"r0","tags":["t",0],"inner":{"v":0}},{"id":1,"name":"r1","tags":["t",1],"inner":{"v":1.5}},{"id":2,"name":"r2","tags":["t",2],"inner":{"v":3}},{"id":3,"name":"r3","tags":["t",3],"inner":{"v":4.5}},{"id":4,"name":"r4","tags":["t",4],"inner":{"v":6}}] true true
+key order 1,2,b,a,__proto__ true
+reshaped by a getter {"first":{"g":1},"changed":"after"}
+made non-enumerable {"a":{"g":2},"b":"b","c":"c"}
+array changed by a getter 3 [{"g":3},"one","p"]
+array hole made by a getter 3 false two
+private fields {"q":2}
+dictionary 299 299 false
+shapes xy1a xy2b yxc3 x4
+arrays 3 false c 1,2,3 0
 blob true 10 text/plain hello blob
 file true false 1 x/y
 function DataCloneError function named() {} could not be cloned. 25 true

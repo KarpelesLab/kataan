@@ -40,6 +40,7 @@
 use super::*;
 use crate::realm::is_internal_key;
 use alloc::boxed::Box;
+use alloc::string::ToString;
 
 /// The hidden key holding a host platform object's clone tag.
 const CLONE_TAG: &str = "\u{0}cloneTag";
@@ -127,16 +128,25 @@ enum Obj {
         stack: Option<Vec<u8>>,
         cause: Option<Node>,
     },
+    /// An array of length `len`: `elems` are the values of indices
+    /// `0..elems.len()` (all present), `props` its other own enumerable
+    /// properties in order.
     Array {
         len: usize,
+        elems: Vec<Node>,
         props: Vec<(String, Node)>,
     },
-    Object(Vec<(String, Node)>),
+    /// An ordinary object: its keys (shared by every object serialized from
+    /// one layout) and their values.
+    Object(Keys, Vec<Node>),
     Host {
         tag: String,
         payload: Serialized,
     },
 }
+
+/// An object's property keys, in order (shared by the objects of a layout).
+type Keys = alloc::sync::Arc<[String]>;
 
 /// The host's clone hooks (persistent slots of this interpreter): the
 /// `DataCloneError` factory, and a tagged platform object's serialize /
@@ -164,15 +174,33 @@ enum TransferKind {
 /// Per-call state of one serialization.
 struct SerState {
     /// Source handle to its id (cycles and shared references).
-    memory: alloc::collections::BTreeMap<u64, u32>,
+    memory: crate::realm::handle_map::HandleKeyedMap<u32>,
     next_id: u32,
+    /// The plans of the plain object layouts met so far (see
+    /// [`PlainPlan`]), most recent last.
+    plans: Vec<PlainPlan>,
 }
+
+/// How an ordinary object whose own properties are exactly its layout's
+/// enumerable data keys (`Realm::plain_keyed_shape`) is read: its keys in
+/// property order, each with its slot. Every object of the layout shares
+/// the plan (and the serialized key list).
+#[derive(Clone)]
+struct PlainPlan {
+    shape: alloc::rc::Rc<crate::shape::Shape>,
+    keys: Keys,
+    slots: alloc::rc::Rc<[u32]>,
+}
+
+/// The layouts a serialization remembers plans for.
+const PLAN_CAP: usize = 16;
 
 impl SerState {
     fn new(first_id: u32) -> Self {
         SerState {
-            memory: alloc::collections::BTreeMap::new(),
+            memory: crate::realm::handle_map::HandleKeyedMap::new(),
             next_id: first_id,
+            plans: Vec::new(),
         }
     }
 
@@ -267,9 +295,10 @@ impl Node {
             Obj::Map(es) => es.iter().any(|(k, v)| k.has_shared() || v.has_shared()),
             Obj::Set(vs) => vs.iter().any(Node::has_shared),
             Obj::Error { cause, .. } => cause.as_ref().is_some_and(Node::has_shared),
-            Obj::Array { props, .. } | Obj::Object(props) => {
-                props.iter().any(|(_, v)| v.has_shared())
+            Obj::Array { elems, props, .. } => {
+                elems.iter().any(Node::has_shared) || props.iter().any(|(_, v)| v.has_shared())
             }
+            Obj::Object(_, vals) => vals.iter().any(Node::has_shared),
             Obj::Host { payload, .. } => payload.has_shared(),
             _ => false,
         }
@@ -380,14 +409,27 @@ impl Obj {
                     None => out.push(0),
                 }
             }
-            Obj::Array { len, props } => {
+            Obj::Array { len, elems, props } => {
                 out.push(8);
                 put_len(out, *len);
-                put_props(out, props)?;
+                // (The elements as index-keyed properties.)
+                put_len(out, elems.len() + props.len());
+                for (i, v) in elems.iter().enumerate() {
+                    put_bytes(out, i.to_string().as_bytes());
+                    v.write(out)?;
+                }
+                for (k, v) in props {
+                    put_bytes(out, k.as_bytes());
+                    v.write(out)?;
+                }
             }
-            Obj::Object(props) => {
+            Obj::Object(keys, vals) => {
                 out.push(9);
-                put_props(out, props)?;
+                put_len(out, keys.len());
+                for (k, v) in keys.iter().zip(vals) {
+                    put_bytes(out, k.as_bytes());
+                    v.write(out)?;
+                }
             }
             Obj::Host { tag, payload } => {
                 out.push(10);
@@ -424,15 +466,6 @@ fn put_opt_num(out: &mut Vec<u8>, n: Option<f64>) {
         }
         None => out.push(0),
     }
-}
-
-fn put_props(out: &mut Vec<u8>, props: &[(String, Node)]) -> Option<()> {
-    put_len(out, props.len());
-    for (k, v) in props {
-        put_bytes(out, k.as_bytes());
-        v.write(out)?;
-    }
-    Some(())
 }
 
 /// A bounds-checked reader of [`Serialized::to_bytes`] output.
@@ -613,9 +646,13 @@ impl Reader<'_> {
             }
             8 => Obj::Array {
                 len: self.len()?,
+                elems: Vec::new(),
                 props: self.props()?,
             },
-            9 => Obj::Object(self.props()?),
+            9 => {
+                let (keys, vals): (Vec<String>, Vec<Node>) = self.props()?.into_iter().unzip();
+                Obj::Object(keys.into(), vals)
+            }
             10 => {
                 let tag = self.string()?;
                 self.depth += 1;
@@ -738,7 +775,10 @@ impl Interp {
 
     /// `StructuredDeserializeWithTransfer`: rebuilds `s` in this heap.
     pub(crate) fn structured_deserialize(&mut self, s: Serialized) -> Result<NanBox, ExecError> {
-        let mut memory: Vec<NanBox> = Vec::with_capacity(s.transfers.len());
+        let mut memory = DeState {
+            memory: Vec::with_capacity(s.transfers.len()),
+            caches: Vec::new(),
+        };
         for m in s.transfers {
             let v = match m {
                 Moved::Buffer { bytes, max } => {
@@ -754,7 +794,7 @@ impl Interp {
                 }
                 Moved::Host { tag, payload } => self.host_deserialize(&tag, payload)?,
             };
-            memory.push(v);
+            memory.memory.push(v);
         }
         self.de_node(s.root, &mut memory)
     }
@@ -926,6 +966,17 @@ impl Interp {
             let m = self.new_str("Maximum call stack size exceeded");
             return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
         }
+        // The common records first: an ordinary object holding only plain
+        // enumerable data properties, and a dense array with no other
+        // property. Both are read straight from their stores.
+        if let Some(plan) = self.sc_plain_plan(h, st) {
+            let id = st.id_for(raw);
+            return self.ser_plain_object(h, id, &plan, st);
+        }
+        if self.sc_dense_array(h).is_some() {
+            let id = st.id_for(raw);
+            return self.ser_dense_array(h, id, st);
+        }
         if self.realm.proxy_at(h).is_some() || self.is_callable(h) {
             return Err(self.not_cloneable(v));
         }
@@ -989,7 +1040,14 @@ impl Interp {
             let len = self.realm.array_length(h).unwrap_or(0);
             let id = st.id_for(raw);
             let props = self.ser_properties(h, st)?;
-            return Ok(Node::Obj(id, Box::new(Obj::Array { len, props })));
+            return Ok(Node::Obj(
+                id,
+                Box::new(Obj::Array {
+                    len,
+                    elems: Vec::new(),
+                    props,
+                }),
+            ));
         }
         if let Some(tag) = self.clone_tag(h) {
             let id = st.id_for(raw);
@@ -1019,19 +1077,172 @@ impl Interp {
             return Err(self.not_cloneable(v));
         }
         let id = st.id_for(raw);
-        let props = self.ser_properties(h, st)?;
-        Ok(Node::Obj(id, Box::new(Obj::Object(props))))
+        let (keys, vals): (Vec<String>, Vec<Node>) =
+            self.ser_properties(h, st)?.into_iter().unzip();
+        Ok(Node::Obj(id, Box::new(Obj::Object(keys.into(), vals))))
+    }
+
+    /// The plan of `h` when it is an ordinary object (no internal slot, no
+    /// host hook, not `%Function.prototype%` nor a mapped `arguments`)
+    /// whose own properties are exactly its layout's enumerable data keys —
+    /// a value the general steps would serialize as an ordinary object,
+    /// reading each property with no user code. `None` for anything else.
+    fn sc_plain_plan(&mut self, h: Handle, st: &mut SerState) -> Option<PlainPlan> {
+        let shape = self.realm.plain_keyed_shape(h)?;
+        if let Some(p) = st
+            .plans
+            .iter()
+            .rev()
+            .find(|p| alloc::rc::Rc::ptr_eq(&p.shape, shape))
+        {
+            let p = p.clone();
+            if self.realm.is_function_proto_intrinsic(h) || self.is_mapped_arguments(h) {
+                return None;
+            }
+            return Some(p);
+        }
+        let shape = alloc::rc::Rc::clone(shape);
+        // An internal key (a wrapper's primitive, a brand, a buffer's
+        // bytes, an error's data, a private name, a symbol key, ...) leaves
+        // the object to the general steps.
+        if shape.keys().iter().any(|k| is_internal_key(k))
+            || self.realm.is_function_proto_intrinsic(h)
+            || self.is_mapped_arguments(h)
+        {
+            return None;
+        }
+        let names = self.realm.object_keys(h)?;
+        if names.iter().any(|k| k.starts_with('\0')) {
+            return None;
+        }
+        let slots: alloc::rc::Rc<[u32]> = names
+            .iter()
+            .map(|k| shape.lookup(k))
+            .collect::<Option<_>>()?;
+        let plan = PlainPlan {
+            shape,
+            keys: names.into(),
+            slots,
+        };
+        if st.plans.len() >= PLAN_CAP {
+            st.plans.remove(0);
+        }
+        st.plans.push(plan.clone());
+        Some(plan)
+    }
+
+    /// An ordinary object of `plan`'s layout (see
+    /// [`sc_plain_plan`](Self::sc_plain_plan)): each value read from its
+    /// slot while the object keeps the layout; once user code (a getter met
+    /// deeper) has reshaped it, each remaining key takes the general steps
+    /// (skipped once gone).
+    fn ser_plain_object(
+        &mut self,
+        h: Handle,
+        id: u32,
+        plan: &PlainPlan,
+        st: &mut SerState,
+    ) -> Result<Node, ExecError> {
+        let n = plan.keys.len();
+        let mut vals = Vec::with_capacity(n);
+        // The keys kept, once one was skipped.
+        let mut kept: Option<Vec<String>> = None;
+        for i in 0..n {
+            let mut buf = [NanBox::undefined()];
+            let v = if self
+                .realm
+                .json_slots_under(h, &plan.shape, &plan.slots[i..=i], &mut buf)
+            {
+                Some(buf[0])
+            } else {
+                self.sc_own_get(h, &plan.keys[i])?
+            };
+            match v {
+                Some(v) => {
+                    vals.push(self.ser_value(v, st)?);
+                    if let Some(k) = &mut kept {
+                        k.push(plan.keys[i].clone());
+                    }
+                }
+                None => {
+                    if kept.is_none() {
+                        kept = Some(plan.keys[..i].to_vec());
+                    }
+                }
+            }
+        }
+        let keys = match kept {
+            Some(k) => k.into(),
+            None => alloc::sync::Arc::clone(&plan.keys),
+        };
+        Ok(Node::Obj(id, Box::new(Obj::Object(keys, vals))))
+    }
+
+    /// `Some(())` when `h` is an array with no named or exotic own property
+    /// and no hole below its length (so its own enumerable string keys are
+    /// exactly `0..length`).
+    fn sc_dense_array(&self, h: Handle) -> Option<()> {
+        self.realm.json_plain_array(h)?;
+        let elems = self.realm.array_elements(h)?;
+        (self.realm.array_length(h)? == elems.len() && !elems.iter().any(|v| v.is_hole()))
+            .then_some(())
+    }
+
+    /// A dense array (see [`sc_dense_array`](Self::sc_dense_array)): its
+    /// indices `0..length` (the keys, listed before any value is read), each
+    /// read from the element store while the array stays plain (one gone
+    /// by then is skipped), else by the general steps.
+    fn ser_dense_array(
+        &mut self,
+        h: Handle,
+        id: u32,
+        st: &mut SerState,
+    ) -> Result<Node, ExecError> {
+        let len = self.realm.array_length(h).unwrap_or(0);
+        let mut elems = Vec::with_capacity(len);
+        let mut props = Vec::new();
+        for i in 0..len {
+            let v = if self.realm.json_plain_array(h).is_some() {
+                self.realm
+                    .array_elements(h)
+                    .and_then(|e| e.get(i).copied())
+                    .filter(|v| !v.is_hole())
+            } else {
+                self.sc_own_get(h, &i.to_string())?
+            };
+            let Some(v) = v else {
+                continue;
+            };
+            let node = self.ser_value(v, st)?;
+            if props.is_empty() && elems.len() == i {
+                elems.push(node);
+            } else {
+                props.push((i.to_string(), node));
+            }
+        }
+        Ok(Node::Obj(id, Box::new(Obj::Array { len, elems, props })))
+    }
+
+    /// `[[Get]]` of `src`'s own property `key` when `src` still has it
+    /// (`HasOwnProperty`: a key listed as enumerable is read even when user
+    /// code made it non-enumerable since, as the spec and V8 do); `None`
+    /// otherwise.
+    fn sc_own_get(&mut self, src: Handle, key: &str) -> Result<Option<NanBox>, ExecError> {
+        if self.descriptor_of(src, key)?.is_undefined() {
+            return Ok(None);
+        }
+        self.read_member(src, key).map(Some)
     }
 
     /// `src`'s own enumerable string-keyed properties, each value serialized.
-    /// The keys are collected first; a key whose property is gone (or no
-    /// longer enumerable) when it is reached is skipped.
+    /// The keys are collected first; a key whose property is gone when it is
+    /// reached is skipped.
     fn ser_properties(
         &mut self,
         src: Handle,
         st: &mut SerState,
     ) -> Result<Vec<(String, Node)>, ExecError> {
-        let keys: Vec<String> = self
+        let names: Vec<String> = self
             .own_property_keys_values(src)?
             .into_iter()
             .filter(|k| {
@@ -1040,20 +1251,25 @@ impl Interp {
             })
             .map(|k| self.member_key(k))
             .collect();
+        // `EnumerableOwnProperties(value, key)`: enumerability is decided
+        // here, before any value is read.
+        let mut keys = Vec::with_capacity(names.len());
+        for key in names {
+            let desc = self.descriptor_of(src, &key)?;
+            let enumerable = desc
+                .as_handle()
+                .map(Handle::from_raw)
+                .and_then(|d| self.realm.get_property(d, "enumerable"))
+                .is_some_and(|e| self.realm.truthy(e));
+            if enumerable {
+                keys.push(key);
+            }
+        }
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
-            let desc = self.descriptor_of(src, &key)?;
-            let Some(dh) = desc.as_handle().map(Handle::from_raw) else {
+            let Some(v) = self.sc_own_get(src, &key)? else {
                 continue;
             };
-            let enumerable = self
-                .realm
-                .get_property(dh, "enumerable")
-                .is_some_and(|e| self.realm.truthy(e));
-            if !enumerable {
-                continue;
-            }
-            let v = self.read_member(src, &key)?;
             let cv = self.ser_value(v, st)?;
             out.push((key, cv));
         }
@@ -1211,7 +1427,7 @@ impl Interp {
         self.construct(ctor, args)
     }
 
-    fn de_node(&mut self, n: Node, memory: &mut Vec<NanBox>) -> Result<NanBox, ExecError> {
+    fn de_node(&mut self, n: Node, memory: &mut DeState) -> Result<NanBox, ExecError> {
         Ok(match n {
             Node::Undefined => NanBox::undefined(),
             Node::Null => NanBox::null(),
@@ -1220,6 +1436,7 @@ impl Interp {
             Node::BigInt(b) => NanBox::handle(self.realm.new_bigint(b).to_raw()),
             Node::Str(s) => self.new_str_bytes(s),
             Node::Ref(id) => memory
+                .memory
                 .get(id as usize)
                 .copied()
                 .unwrap_or(NanBox::undefined()),
@@ -1233,15 +1450,16 @@ impl Interp {
         })
     }
 
-    fn remember(memory: &mut Vec<NanBox>, id: u32, v: NanBox) {
+    fn remember(memory: &mut DeState, id: u32, v: NanBox) {
         let i = id as usize;
+        let memory = &mut memory.memory;
         if memory.len() <= i {
             memory.resize(i + 1, NanBox::undefined());
         }
         memory[i] = v;
     }
 
-    fn de_obj(&mut self, id: u32, o: Obj, memory: &mut Vec<NanBox>) -> Result<NanBox, ExecError> {
+    fn de_obj(&mut self, id: u32, o: Obj, memory: &mut DeState) -> Result<NanBox, ExecError> {
         let v = match o {
             Obj::Wrapper(p) => {
                 let p = self.de_node(p, memory)?;
@@ -1342,21 +1560,46 @@ impl Interp {
                 }
                 return Ok(e);
             }
-            Obj::Array { len, props } => {
-                let arr = self.realm.new_array(Vec::new());
-                if len > 0 {
-                    self.realm.set_array_length(arr, len);
-                }
+            Obj::Array { len, elems, props } => {
+                let arr = self.realm.new_array(Vec::with_capacity(elems.len()));
                 let c = NanBox::handle(arr.to_raw());
                 Self::remember(memory, id, c);
+                if !elems.is_empty() {
+                    let mut vals = Vec::with_capacity(elems.len());
+                    for n in elems {
+                        vals.push(self.de_node(n, memory)?);
+                    }
+                    if self.realm.array_push_plain(arr, &vals).is_none() {
+                        for (i, v) in vals.into_iter().enumerate() {
+                            self.create_data_property_or_throw(arr, i, v)?;
+                        }
+                    }
+                }
+                if len > self.realm.array_length(arr).unwrap_or(0) {
+                    self.realm.set_array_length(arr, len);
+                }
                 self.de_properties(arr, true, props, memory)?;
                 return Ok(c);
             }
-            Obj::Object(props) => {
+            Obj::Object(keys, vals) => {
                 let obj = self.realm.new_object();
                 let c = NanBox::handle(obj.to_raw());
                 Self::remember(memory, id, c);
-                self.de_properties(obj, false, props, memory)?;
+                // A key list shared by several objects (one source layout)
+                // adds its keys through one transition cache per key, as an
+                // object literal does.
+                let shared = alloc::sync::Arc::strong_count(&keys) > 1;
+                for (i, n) in vals.into_iter().enumerate() {
+                    let v = self.de_node(n, memory)?;
+                    let key = &keys[i];
+                    let done = shared && {
+                        let cache = memory.cache(&keys, i);
+                        self.realm.init_data_property_cached(obj, key, v, cache)
+                    };
+                    if !done {
+                        self.realm.set_property(obj, key, v);
+                    }
+                }
                 return Ok(c);
             }
             Obj::Host { tag, payload } => self.host_deserialize(&tag, payload)?,
@@ -1370,7 +1613,7 @@ impl Interp {
         dst: Handle,
         dst_is_array: bool,
         props: Vec<(String, Node)>,
-        memory: &mut Vec<NanBox>,
+        memory: &mut DeState,
     ) -> Result<(), ExecError> {
         for (key, n) in props {
             let cv = self.de_node(n, memory)?;
@@ -1385,6 +1628,38 @@ impl Interp {
             }
         }
         Ok(())
+    }
+}
+
+/// Per-call state of one deserialization.
+struct DeState {
+    /// Id to the object made for it.
+    memory: Vec<NanBox>,
+    /// Per shared key list (see [`Obj::Object`]), one property-add cache
+    /// per key.
+    caches: Vec<(Keys, Vec<crate::ic::PropertyCache>)>,
+}
+
+impl DeState {
+    /// The add cache of key `i` of `keys`.
+    fn cache(&mut self, keys: &Keys, i: usize) -> &mut crate::ic::PropertyCache {
+        let at = match self
+            .caches
+            .iter()
+            .position(|(k, _)| alloc::sync::Arc::ptr_eq(k, keys))
+        {
+            Some(at) => at,
+            None => {
+                if self.caches.len() >= PLAN_CAP {
+                    self.caches.remove(0);
+                }
+                let mut cs = Vec::with_capacity(keys.len());
+                cs.resize_with(keys.len(), Default::default);
+                self.caches.push((alloc::sync::Arc::clone(keys), cs));
+                self.caches.len() - 1
+            }
+        };
+        &mut self.caches[at].1[i]
     }
 }
 
