@@ -25,7 +25,7 @@ use crate::nbexec::Interp;
 /// `setDisturbed`, `isErrored` and `byteStream(pull, cancel, hwm)`.
 pub fn install(interp: &mut Interp) -> NanBox {
     let codec = codec_prims(interp);
-    let factory = run_prelude(interp, "streams", include_str!("js/streams.js"));
+    let factory = run_prelude(interp, "streams", include_str!("js/streams.js"), &[codec]);
     let out = interp.with_ctx(|cx| {
         let u = cx.undefined();
         cx.call(factory, u, &[codec])

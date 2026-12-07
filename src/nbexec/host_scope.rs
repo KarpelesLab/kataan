@@ -746,7 +746,7 @@ impl<'s> HostScope<'s> {
     }
 }
 
-// (Used by the C ABI, and by tests.)
+// (Used by the C ABI, the host runtime (`crate::host::nodelib`) and tests.)
 #[cfg_attr(not(feature = "ffi"), allow(dead_code))]
 impl Ctx<'_> {
     /// [`Ctx::call`] made the way a scoped host function's
@@ -823,7 +823,8 @@ impl Interp {
     /// A scoped host call's `Call(f, this, args)`: the safepoint, then the
     /// callback call an active scope arms (see the module docs). Whatever
     /// the caller holds across it must be rooted (a handle-stack or a
-    /// persistent slot); `f`, `this` and `args` themselves need not be.
+    /// persistent slot) — `f`, `this` and `args` included: the safepoint
+    /// may collect before the call roots them.
     pub(crate) fn scope_call(
         &mut self,
         f: NanBox,

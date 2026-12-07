@@ -87,7 +87,7 @@ pub fn install(interp: &mut Interp) {
         let bytes = random_bytes(n as usize);
         Ok(cx.new_uint8_array(bytes))
     });
-    let factory = run_prelude(interp, "crypto", PRELUDE);
+    let factory = run_prelude(interp, "crypto", PRELUDE, &[random]);
     let crypto = interp.with_ctx(|cx| {
         let u = cx.undefined();
         cx.call(factory, u, &[random])
@@ -107,7 +107,7 @@ fn install_subtle(interp: &mut Interp, crypto: NanBox) {
     });
     let prims = prims::build(interp, prims::St { dom });
     let prims = interp.with_ctx(|cx| cx.persist(prims));
-    let factory = run_prelude(interp, "subtle", SUBTLE_PRELUDE);
+    let factory = run_prelude(interp, "subtle", SUBTLE_PRELUDE, &[]);
     let r = interp.with_ctx(|cx| {
         let p = cx.persistent(prims);
         let c = cx.persistent(crypto);

@@ -938,8 +938,10 @@ mod imp {
             Parser::parse_program(ABORT_PRELUDE).expect("kataan abort prelude must parse"),
         );
         let leaked = Box::leak(boxed);
+        // (Installed on first use from a deferred trigger, `crate::host::lazy`,
+        // whose call roots what it holds: the run may collect.)
         interp
-            .run(leaked)
+            .run_rooted(leaked, &[])
             .expect("kataan abort prelude must evaluate");
     }
 

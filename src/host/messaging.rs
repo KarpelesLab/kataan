@@ -684,7 +684,12 @@ pub fn install_clone_hooks(interp: &mut Interp) {
 /// `EventTarget` / `Event` / `MessageEvent` (where absent).
 pub fn install(interp: &mut Interp) {
     let prims = primitives(interp);
-    let factory = super::support::run_prelude(interp, "messaging", include_str!("js/messaging.js"));
+    let factory = super::support::run_prelude(
+        interp,
+        "messaging",
+        include_str!("js/messaging.js"),
+        &[prims],
+    );
     let out = interp.with_ctx(|cx| {
         let u = cx.undefined();
         cx.call(factory, u, &[prims])

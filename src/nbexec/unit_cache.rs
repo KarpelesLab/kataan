@@ -27,8 +27,13 @@ impl Interp {
     /// would, through the code cache when one is set: the cached compile on a
     /// hit, else a fresh one, filed for the next run. `None` without a cache,
     /// or for source the cache cannot serve (it does not parse or compile:
-    /// the caller's ordinary path reports that).
-    pub(crate) fn run_script_cached(&mut self, source: &str) -> Option<Result<NanBox, ExecError>> {
+    /// the caller's ordinary path reports that). The run collects when
+    /// `collect` (see `Interp::with_rooted_run`).
+    pub(crate) fn run_script_cached(
+        &mut self,
+        source: &str,
+        collect: bool,
+    ) -> Option<Result<NanBox, ExecError>> {
         let cache = self.modules.code_cache.clone()?;
         let unit = match cache.get(UnitKind::Script, source) {
             Some(unit) => unit,
@@ -39,7 +44,7 @@ impl Interp {
                 unit
             }
         };
-        Some(self.run_compiled(unit))
+        Some(self.run_compiled_with(unit, collect))
     }
 
     /// `Function(...params, body)` built through `cache` (see the module

@@ -1055,10 +1055,26 @@ impl<'c> Ctx<'c> {
     /// The interpreter behind this context, for host code that installs more
     /// host surface while a call is in flight (the CLI's deferred globals,
     /// `crate::host::lazy`). Nothing collects while a raw host call is on the
-    /// stack, so the values the caller holds stay valid.
+    /// stack — but for a script it runs through `Interp::run_rooted` (or
+    /// `with_rooted_run`), across which it holds only what it roots
+    /// ([`holding`](Self::holding), the run's `keep`, persistent handles).
     #[cfg(feature = "host")]
     pub(crate) fn interp_mut(&mut self) -> &mut Interp {
         self.interp
+    }
+
+    /// Runs `f` with `keep` on the root stack (`HostRoots::vals`, a root of
+    /// every collection): for a raw host call that holds bare values across
+    /// something that may start a collecting run deeper down
+    /// (`Interp::run_rooted`). The collector does not move objects there, so
+    /// the caller's copies stay valid.
+    #[cfg(feature = "host")]
+    pub(crate) fn holding<R>(&mut self, keep: &[NanBox], f: impl FnOnce(&mut Self) -> R) -> R {
+        let mark = self.interp.realm.host_roots.vals.len();
+        self.interp.realm.host_roots.vals.extend_from_slice(keep);
+        let r = f(self);
+        self.interp.realm.host_roots.vals.truncate(mark);
+        r
     }
 
     /// `Function(...params, body)` — a sloppy global-scope function built
@@ -6517,10 +6533,24 @@ impl Interp {
         program: &Program,
         keep: &[NanBox],
     ) -> Result<NanBox, ExecError> {
+        self.with_rooted_run(keep, |interp, collect| interp.run_script(program, collect))
+    }
+
+    /// [`run_rooted`](Self::run_rooted)'s gate and rooting around `run`,
+    /// which starts exactly one script run (`run_script` /
+    /// `run_compiled_with`), passing it whether that run may collect: when
+    /// it may, `keep` (and this call's `this` / `new.target`) are rooted
+    /// for it and an active scope covers its compile and start. Under the
+    /// same contract as `run_rooted`.
+    pub(crate) fn with_rooted_run<R>(
+        &mut self,
+        keep: &[NanBox],
+        run: impl FnOnce(&mut Self, bool) -> R,
+    ) -> R {
         let (serial, at) = self.run_gc;
         let hr = &self.realm.host_roots;
         if at == 0 || serial != self.call_serial || hr.host_calls == 0 || !hr.current(at) {
-            return self.run(program);
+            return run(self, false);
         }
         let (this, nt) = (self.this_val, self.new_target);
         let hr = &mut self.realm.host_roots;
@@ -6532,7 +6562,7 @@ impl Interp {
         // (Its segment holds an active scope while the script compiles and
         // starts: what the run's entry finds below it is rooted.)
         hr.scope = at;
-        let r = self.run_script(program, true);
+        let r = run(self, true);
         let hr = &mut self.realm.host_roots;
         hr.vals.truncate(mark);
         hr.scope = prev_scope;
@@ -6543,7 +6573,11 @@ impl Interp {
 
     /// [`run`](Self::run), its run collecting when `collect` (see
     /// [`run_rooted`](Self::run_rooted)).
-    fn run_script(&mut self, program: &Program, collect: bool) -> Result<NanBox, ExecError> {
+    pub(crate) fn run_script(
+        &mut self,
+        program: &Program,
+        collect: bool,
+    ) -> Result<NanBox, ExecError> {
         // A unit with a top-level `import`/`export` is a Module; this entry runs
         // Scripts (modules go through the module loader).
         if program.source_type == crate::ast::SourceType::Module {
@@ -6621,6 +6655,16 @@ impl Interp {
         &mut self,
         script: crate::artifact::script::CompiledScript,
     ) -> Result<NanBox, ExecError> {
+        self.run_compiled_with(script, false)
+    }
+
+    /// [`run_compiled`](Self::run_compiled), its run collecting when
+    /// `collect` (see [`with_rooted_run`](Self::with_rooted_run)).
+    pub(crate) fn run_compiled_with(
+        &mut self,
+        script: crate::artifact::script::CompiledScript,
+        collect: bool,
+    ) -> Result<NanBox, ExecError> {
         if script.kind != crate::artifact::script::UnitKind::Script {
             return Err(self.type_error("compiled unit: not a script"));
         }
@@ -6645,6 +6689,8 @@ impl Interp {
         self.install_vm_table(table.clone());
         self.mark_node_main(node_main, main as usize);
         self.prepare_script_decls(&script.decls)?;
+        // (Taken by the entry first thing: no other run sees it.)
+        self.realm.host_roots.run_collect = collect;
         crate::nbvm::run_program_hosted(self, &table, main as usize, &[]).map_err(vm_to_exec)
     }
 

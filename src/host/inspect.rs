@@ -20,7 +20,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use super::support::run_prelude;
+use super::support::run_prelude_unrooted;
 use crate::heap::Handle;
 use crate::nanbox::NanBox;
 use crate::nbexec::{Ctx, Interp};
@@ -41,7 +41,9 @@ pub(crate) fn api(cx: &mut Ctx<'_>) -> Result<NanBox, NanBox> {
         return Ok(v);
     }
     let nat = probes(cx.interp_mut());
-    let factory = run_prelude(
+    // (Loaded on first use from wherever a value is inspected — `console.log`
+    // and `util.inspect`, whose callers hold their arguments: never collects.)
+    let factory = run_prelude_unrooted(
         cx.interp_mut(),
         "util/inspect",
         include_str!("js/inspect.js"),

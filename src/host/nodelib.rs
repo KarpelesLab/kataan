@@ -635,8 +635,12 @@ fn define_lazy(interp: &mut Interp, lib: crate::heap::Handle, host: NanBox, regi
         if !lazy_built(name) || registered.contains(&name) {
             continue;
         }
-        let get = interp.register_fn(name, 0, move |cx, _this, _args| {
-            load_lazy(cx, i, lib_slot, host_slot)
+        // (A rooted host call: it holds nothing but persistent slots across
+        // the module's run and its factory's call, which may then collect.)
+        let get = interp.with_ctx(|cx| {
+            cx.register_rooted_fn(name, 0, false, move |cx, _this, _args| {
+                load_lazy(cx, i, lib_slot, host_slot)
+            })
         });
         interp
             .realm_mut()
@@ -645,6 +649,12 @@ fn define_lazy(interp: &mut Interp, lib: crate::heap::Handle, host: NanBox, regi
 }
 
 /// Evaluates lazy module `i` and replaces its getter with its exports.
+///
+/// Runs as a rooted host call (`Ctx::register_rooted_fn`): the module's
+/// script run and its factory's call collect garbage when the getter's call
+/// qualifies (it was reached from a VM frame with nothing unrooted between),
+/// so across each this frame holds no heap value but persistent slots —
+/// `lib` and `host` are read back from theirs after each.
 fn load_lazy(
     cx: &mut crate::nbexec::Ctx<'_>,
     i: usize,
@@ -652,7 +662,8 @@ fn load_lazy(
     host_slot: u32,
 ) -> Result<NanBox, NanBox> {
     let (name, src, _, net) = LAZY[i];
-    let lib = cx.persistent(lib_slot);
+    // (What the native halves install on.)
+    #[cfg_attr(not(any(feature = "net", feature = "crypto")), allow(unused_variables))]
     let host = cx.persistent(host_slot);
     #[cfg(feature = "net")]
     if net
@@ -686,23 +697,34 @@ fn load_lazy(
         cx.set(e, "code", c);
         return Err(e);
     }
-    let factory = match super::cjs::run_source(cx.interp_mut(), src) {
+    let factory = match super::cjs::run_source(cx.interp_mut(), src, &[]) {
         Ok(f) => f,
         Err(crate::nbexec::ExecError::Throw(v)) => return Err(v),
         Err(_) => return Err(cx.error(&alloc::format!("node:{name} failed to load"))),
     };
+    // (`factory` is held across the call's safepoint, which may collect
+    // before the call roots it.)
+    let call = |cx: &mut crate::nbexec::Ctx<'_>| {
+        let (lib, host) = (cx.persistent(lib_slot), cx.persistent(host_slot));
+        cx.holding(&[factory], |cx| {
+            cx.call_rooted(factory, NanBox::undefined(), &[lib, host])
+        })
+    };
     let exports = match REGISTERING.iter().find(|r| r.0 == name) {
         // It assigns its registry entries: their getters go first.
         Some(&(_, _, subpaths)) => {
+            let lib = cx.persistent(lib_slot);
             cx.delete(lib, name);
             for sub in subpaths {
                 cx.delete(lib, sub);
             }
-            cx.call(factory, NanBox::undefined(), &[lib, host])?;
+            call(cx)?;
+            let lib = cx.persistent(lib_slot);
             cx.get(lib, name)?
         }
-        None => cx.call(factory, NanBox::undefined(), &[lib, host])?,
+        None => call(cx)?,
     };
+    let lib = cx.persistent(lib_slot);
     cx.delete(lib, name);
     cx.set(lib, name, exports);
     Ok(exports)
@@ -748,7 +770,8 @@ pub fn install(interp: &mut Interp) -> NanBox {
     for &(name, src) in LIBS.iter().chain(&due) {
         let script =
             alloc::format!("({src})(globalThis.__kataan_lib, globalThis.__kataan_lib_host);");
-        if let Err(e) = super::cjs::run_source(interp, &script) {
+        // (`lib` and `host` are reachable from the global object meanwhile.)
+        if let Err(e) = super::cjs::run_source(interp, &script, &[lib, host]) {
             let t = interp.exec_error_to_thrown(e, crate::nbexec::ErrorPhase::Runtime);
             panic!(
                 "the bundled node:{name} module failed: {}: {}",
@@ -758,7 +781,7 @@ pub fn install(interp: &mut Interp) -> NanBox {
     }
     // `util.isDeepStrictEqual` comes with `node:assert`: a forwarder that
     // loads it.
-    if let Err(e) = super::cjs::run_source(interp, DEEP_EQUAL_FORWARDER) {
+    if let Err(e) = super::cjs::run_source(interp, DEEP_EQUAL_FORWARDER, &[lib, host]) {
         let t = interp.exec_error_to_thrown(e, crate::nbexec::ErrorPhase::Runtime);
         panic!("the util.isDeepStrictEqual forwarder failed: {}", t.message);
     }

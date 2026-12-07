@@ -18,9 +18,28 @@ use crate::parser::Parser;
 /// completion value. The AST is leaked to `'static` (the interpreter keeps
 /// references into the functions it defines) — a one-time install cost.
 ///
+/// Installed from inside a host call (a deferred group's trigger,
+/// `super::lazy`), the run collects garbage when the call qualifies
+/// (`Interp::run_rooted`): the callers' Rust frames, all the way out to the
+/// host function, then hold no heap value across it but those in `keep` or
+/// rooted otherwise (persistent handles, `Ctx::holding`). Elsewhere it is
+/// the plain run. [`run_prelude_unrooted`] never collects.
+///
 /// # Panics
 /// If the prelude fails to parse or throws: preludes are engine-owned code.
-pub(crate) fn run_prelude(interp: &mut Interp, what: &str, src: &str) -> NanBox {
+pub(crate) fn run_prelude(interp: &mut Interp, what: &str, src: &str, keep: &[NanBox]) -> NanBox {
+    prelude_run(interp, what, src, Some(keep))
+}
+
+/// [`run_prelude`] for a caller that cannot vouch for the frames below it
+/// (a prelude loaded on first use from wherever that is): the run never
+/// collects.
+pub(crate) fn run_prelude_unrooted(interp: &mut Interp, what: &str, src: &str) -> NanBox {
+    prelude_run(interp, what, src, None)
+}
+
+/// [`run_prelude`], rooted with `keep` when given.
+fn prelude_run(interp: &mut Interp, what: &str, src: &str, keep: Option<&[NanBox]>) -> NanBox {
     let program = match Parser::parse_program(src) {
         Ok(p) => p,
         Err(e) => panic!("kataan {what} prelude must parse: {e}"),
@@ -32,7 +51,10 @@ pub(crate) fn run_prelude(interp: &mut Interp, what: &str, src: &str) -> NanBox 
         &alloc::format!("node:internal/{what}"),
         crate::nbvm::srcpos::OriginKind::Internal,
     );
-    let r = interp.run(leaked);
+    let r = match keep {
+        Some(keep) => interp.run_rooted(leaked, keep),
+        None => interp.run(leaked),
+    };
     interp.script_origin = pending;
     match r {
         Ok(v) => v,
@@ -154,7 +176,7 @@ pub(crate) const DOM_BRAND_SLOT: &str = "\u{0}domExceptionBrand";
 
 /// Defines the `DOMException` global (unconditionally).
 pub(crate) fn install_dom_exception(interp: &mut Interp) {
-    let brand = run_prelude(interp, "support", PRELUDE);
+    let brand = run_prelude(interp, "support", PRELUDE, &[]);
     if brand.as_handle().is_some()
         && let Some(g) = interp.global_object()
     {

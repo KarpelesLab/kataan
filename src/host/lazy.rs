@@ -180,7 +180,8 @@ pub fn install(interp: &mut Interp, defer_process: bool) -> Deferred {
         let me: Rc<Cell<Option<u32>>> = Rc::default();
         let me2 = me.clone();
         let hook = interp.register_fn("onRejections", 1, move |cx, _this, args| {
-            load_group(cx, &st, Group::Process)?;
+            // (`args` are forwarded afterwards.)
+            cx.holding(args, |cx| load_group(cx, &st, Group::Process))?;
             // The Node half's own handler, now in place (unless this build
             // has none: then the stand-in is still there).
             let me = me2.get().map(|slot| cx.persistent(slot));
@@ -230,9 +231,9 @@ fn define_triggers(interp: &mut Interp, holder: Handle, deferred: &Deferred, gro
         });
         let st = deferred.clone();
         let set = interp.register_fn(name, 1, move |cx, _this, args| {
-            load_group(cx, &st, group)?;
-            let g = cx.global();
             let v = args.first().copied().unwrap_or(NanBox::undefined());
+            cx.holding(&[v], |cx| load_group(cx, &st, group))?;
+            let g = cx.global();
             cx.set_property(g, name, v)?;
             Ok(NanBox::undefined())
         });
@@ -275,7 +276,11 @@ fn defer_node_process(interp: &mut Interp, deferred: &Deferred) {
                     let base = cx.persistent(base_slot).as_handle().map(Handle::from_raw);
                     cx.interp_mut().realm_mut().set_object_proto(ph, base);
                 }
-                load_group(cx, &st, Group::Process)?;
+                // (`args` are forwarded afterwards — the target among them,
+                // which the proxy's invariant checks read once the trap
+                // returns, though the proxy is off `process`'s chain now.)
+                cx.holding(args, |cx| load_group(cx, &st, Group::Process))?;
+                let proc = cx.persistent(proc_slot);
                 // Reflect.<trap>(process, key, ...rest), with the receiver
                 // (`get` / `set`) left as it came.
                 let mut call: Vec<NanBox> = args.iter().copied().take(arity).collect();
@@ -298,6 +303,10 @@ fn defer_node_process(interp: &mut Interp, deferred: &Deferred) {
 
 /// Installs `group` now, if it is not yet: removes its triggers, then runs
 /// its installer.
+///
+/// The installer's preludes may collect garbage (`super::support::run_prelude`):
+/// a caller holds nothing across this but persistent handles and what it
+/// roots (`Ctx::holding`).
 ///
 /// # Errors
 /// A throw while installing (a bug in a bundled module).

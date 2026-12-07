@@ -216,7 +216,9 @@ pub fn install_with_streams(interp: &mut Interp, streams: NanBox) {
         }),
     ];
     let clone = super::messaging::primitives(interp);
-    let factory = run_prelude(interp, "fetch", include_str!("js/fetch.js"));
+    let mut keep = prims.to_vec();
+    keep.push(clone);
+    let factory = run_prelude(interp, "fetch", include_str!("js/fetch.js"), &keep);
     let out = interp.with_ctx(|cx| {
         let u = cx.undefined();
         let streams = {

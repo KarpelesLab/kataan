@@ -430,7 +430,7 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
     interp
         .realm_mut()
         .set_property(g, "__kataan_cjs_host", NanBox::handle(h.to_raw()));
-    run_source(interp, PRELUDE).expect("the CommonJS loader prelude runs");
+    run_source(interp, PRELUDE, &[]).expect("the CommonJS loader prelude runs");
     let host = NodeModuleHost { resolver };
     interp.set_module_host(Rc::new(host.clone()));
     host
@@ -489,19 +489,33 @@ fn compile_wrapper(cx: &mut Ctx<'_>, src: &str, file: &str) -> Result<NanBox, Na
 /// closures it creates outlive this call) — through the interpreter's code
 /// cache when it has one (`Interp::set_code_cache`), so the bundled `node:`
 /// modules are not compiled again on every run.
-pub(super) fn run_source(interp: &mut Interp, source: &str) -> Result<NanBox, ExecError> {
+///
+/// From inside a host call the run collects garbage when the call qualifies
+/// (`Interp::run_rooted`): the caller's Rust frames then hold no heap value
+/// across it but those in `keep` (or rooted otherwise: persistent handles,
+/// `Ctx::holding`). Elsewhere it is the plain run.
+pub(super) fn run_source(
+    interp: &mut Interp,
+    source: &str,
+    keep: &[NanBox],
+) -> Result<NanBox, ExecError> {
     // (A script name set for the run to come is kept for it.)
     let pending = interp.script_origin.take();
     interp.set_script_origin("node:internal", crate::nbvm::srcpos::OriginKind::Internal);
-    let r = match interp.run_script_cached(source) {
-        Some(r) => r,
-        None => match crate::parser::Parser::parse_program(source) {
-            Ok(program) => interp.run(alloc::boxed::Box::leak(alloc::boxed::Box::new(program))),
-            Err(_) => Err(ExecError::Unsupported(
-                "a host-generated script failed to parse",
-            )),
-        },
-    };
+    let r = interp.with_rooted_run(keep, |interp, collect| {
+        match interp.run_script_cached(source, collect) {
+            Some(r) => r,
+            None => match crate::parser::Parser::parse_program(source) {
+                Ok(program) => {
+                    let program = alloc::boxed::Box::leak(alloc::boxed::Box::new(program));
+                    interp.run_script(program, collect)
+                }
+                Err(_) => Err(ExecError::Unsupported(
+                    "a host-generated script failed to parse",
+                )),
+            },
+        }
+    });
     interp.script_origin = pending;
     r
 }
@@ -540,7 +554,7 @@ pub fn run_main(interp: &mut Interp, path: &str) -> Result<NanBox, ExecError> {
          (function () {{ var p = globalThis.process, t = p && p[Symbol.for(\"kataan.runTicks\")]; if (t) t(); }})();",
         js_string(path)
     );
-    run_source(interp, &src)
+    run_source(interp, &src, &[])
 }
 
 /// Runs `source` as a worker's `eval: true` main module (CommonJS, named
@@ -554,7 +568,7 @@ pub fn run_eval_main(interp: &mut Interp, source: &str) -> Result<NanBox, ExecEr
          (function () {{ var p = globalThis.process, t = p && p[Symbol.for(\"kataan.runTicks\")]; if (t) t(); }})();",
         js_string(source)
     );
-    run_source(interp, &src)
+    run_source(interp, &src, &[])
 }
 
 /// The Node-style [`ModuleHost`] (see the module docs). Cloning shares the
@@ -749,6 +763,7 @@ pub fn before_exit(interp: &mut Interp) -> Result<(), ExecError> {
     run_source(
         interp,
         "(function () { var p = globalThis.process; if (p && typeof p.emit === \"function\" && p.listenerCount && p.listenerCount(\"beforeExit\")) p.emit(\"beforeExit\", p.exitCode === undefined ? 0 : Number(p.exitCode) | 0); })()",
+        &[],
     )
     .map(|_| ())
 }
@@ -762,6 +777,7 @@ pub fn finish(interp: &mut Interp) -> Result<i32, ExecError> {
     let v = run_source(
         interp,
         "(function () { var p = globalThis.process, f = p && p[Symbol.for(\"kataan.exit\")]; return f ? f() : 0; })()",
+        &[],
     )?;
     Ok(v.as_number().map_or(0, |n| n as i32))
 }
