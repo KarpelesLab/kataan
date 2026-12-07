@@ -283,6 +283,50 @@ apply.call -> TypeError: Function.prototype.apply.call is not a function
 call.apply -> TypeError: fcall.apply is not a function
 Reflect.apply call -> TypeError: Reflect.apply is not a function
 bind.call -> TypeError: Bind must be called on a function
+call no this -> TypeError: fcall is not a function
+call.call undefined -> TypeError: fcall.call is not a function
+call.call null -> TypeError: fcall.call is not a function
+apply no this -> TypeError: fapply is not a function
+bound call undefined -> TypeError: fcall.bind(...) is not a function
+bound call 5 -> TypeError: fcall.bind(...) is not a function
+bound apply null -> TypeError: fapply.bind(...) is not a function
+bound bound call -> TypeError: g is not a function
+member bound call -> TypeError: m.f is not a function
+map call -> TypeError: undefined is not a function
+forEach call -> TypeError: undefined is not a function
+map call null -> TypeError: object null is not a function
+map call number -> TypeError: number 7 is not a function
+map call string -> TypeError: string "abc" is not a function
+map call boolean -> TypeError: boolean true is not a function
+map call bigint -> TypeError: bigint is not a function
+map call object -> TypeError: object is not a function
+map apply -> TypeError: Function.prototype.apply was called on undefined, which is a undefined and not a function
+map apply null -> TypeError: Function.prototype.apply was called on null, which is null and not a function
+map apply number -> TypeError: Function.prototype.apply was called on 7, which is a number and not a function
+map apply string -> TypeError: Function.prototype.apply was called on abc, which is a string and not a function
+map apply symbol -> TypeError: Function.prototype.apply was called on Symbol(q), which is a symbol and not a function
+map apply bigint -> TypeError: Function.prototype.apply was called on 1, which is a bigint and not a function
+map apply object -> TypeError: Function.prototype.apply was called on #<Object>, which is an object and not a function
+map apply class -> TypeError: Function.prototype.apply was called on #<Foo>, which is an object and not a function
+map apply array -> TypeError: Function.prototype.apply was called on [object Array], which is an object and not a function
+map apply error -> TypeError: Function.prototype.apply was called on Error: e, which is an object and not a function
+map apply wrapper -> TypeError: Function.prototype.apply was called on [object Number], which is an object and not a function
+map apply regexp -> TypeError: Function.prototype.apply was called on [object RegExp], which is an object and not a function
+map apply null proto -> TypeError: Function.prototype.apply was called on [object Object], which is an object and not a function
+map bind -> TypeError: Bind must be called on a function
+bind no this -> TypeError: Bind must be called on a function
+await param async function f() { (await) => 1 } -> SyntaxError: Unexpected token ')'
+await param async function f() { (a, await) => 1 } -> SyntaxError: Unexpected token ')'
+await param async function f() { (await = 1) => 1 } -> SyntaxError: Unexpected token '='
+await param async function f() { async (await) => 1 } -> SyntaxError: Unexpected token ')'
+await param async (await) => 1 -> SyntaxError: 'await' is not a valid identifier name in an async function
+await param async (a, await) => 1 -> SyntaxError: 'await' is not a valid identifier name in an async function
+await param async await => 1 -> SyntaxError: 'await' is not a valid identifier name in an async function
+await param async ([await]) => 1 -> SyntaxError: 'await' is not a valid identifier name in an async function
+await param async function f() { (x = await 1) => 1 } -> SyntaxError: Illegal await-expression in formal parameters of async function
+await param async function f(await) {} -> SyntaxError: Unexpected reserved word
+await param async function f() { var await; } -> SyntaxError: Unexpected reserved word
+await param function* g() { (yield) => 1 } -> SyntaxError: Invalid destructuring assignment target
 BigInt negative exponent -> RangeError: undefined must be positive
 BigInt asIntN -> RangeError: Invalid value: not (convertible to) a safe integer
 eval syntax -> SyntaxError: Unexpected end of input

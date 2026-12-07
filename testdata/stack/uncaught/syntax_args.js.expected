@@ -1,0 +1,6 @@
+<dir>/uncaught/syntax_args.js:3
+console.log(f(1, "a" "b"));
+                 ^^^
+
+SyntaxError: missing ) after argument list
+

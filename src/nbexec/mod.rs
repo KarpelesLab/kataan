@@ -3243,6 +3243,8 @@ pub(crate) mod promise;
 #[cfg(feature = "std")]
 pub mod realm_boot;
 mod regexp;
+#[cfg(feature = "regex")]
+pub(crate) use regexp::regexp_syntax_message;
 mod resource;
 pub mod script_decls;
 mod snapshot_host;

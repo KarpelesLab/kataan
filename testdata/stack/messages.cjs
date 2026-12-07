@@ -243,6 +243,53 @@ t('apply.call', () => Function.prototype.apply.call(1));
 t('call.apply', () => fcall.apply(2));
 t('Reflect.apply call', () => Reflect.apply(fcall, 3, []));
 t('bind.call', () => Function.prototype.bind.call(1));
+// ... reached with no function at all (`undefined`, `null`, a primitive
+// never boxed): the call that reached them, else — from a built-in — the
+// receiver (`apply` in its own words).
+const fapply = Function.prototype.apply, fbind = Function.prototype.bind;
+t('call no this', () => { fcall(); });
+t('call.call undefined', () => { fcall.call(undefined); });
+t('call.call null', () => { fcall.call(null); });
+t('apply no this', () => { fapply(); });
+t('bound call undefined', () => { fcall.bind()(); });
+t('bound call 5', () => { fcall.bind(5)(); });
+t('bound apply null', () => { fapply.bind(null)(); });
+t('bound bound call', () => { const g = fcall.bind(undefined).bind(null); g(); });
+t('member bound call', () => { const m = { f: fcall.bind(undefined) }; m.f(); });
+t('map call', () => [1].map(Function.prototype.call));
+t('forEach call', () => [1].forEach(fcall));
+t('map call null', () => [1].map(fcall, null));
+t('map call number', () => [1].map(fcall, 7));
+t('map call string', () => [1].map(fcall, 'abc'));
+t('map call boolean', () => [1].map(fcall, true));
+t('map call bigint', () => [1].map(fcall, 1n));
+t('map call object', () => [1].map(fcall, {}));
+t('map apply', () => [1].map(Function.prototype.apply));
+t('map apply null', () => [1].map(fapply, null));
+t('map apply number', () => [1].map(fapply, 7));
+t('map apply string', () => [1].map(fapply, 'abc'));
+t('map apply symbol', () => [1].map(fapply, Symbol('q')));
+t('map apply bigint', () => [1].map(fapply, 1n));
+t('map apply object', () => [1].map(fapply, {}));
+t('map apply class', () => [1].map(fapply, new (class Foo {})()));
+t('map apply array', () => [1].map(fapply, [1, 2]));
+t('map apply error', () => [1].map(fapply, new Error('e')));
+t('map apply wrapper', () => [1].map(fapply, new Number(1)));
+t('map apply regexp', () => [1].map(fapply, /x/));
+t('map apply null proto', () => [1].map(fapply, Object.create(null)));
+t('map bind', () => [1].map(fbind));
+t('bind no this', () => { fbind(); });
+// `await` as an arrow's parameter: in an async function it reads as an
+// `await` expression (V8 stops at the token after it), in an async
+// arrow's own parameters it is no identifier, an `await` expression in
+// parameters is illegal.
+for (const src of [
+  'async function f() { (await) => 1 }', 'async function f() { (a, await) => 1 }',
+  'async function f() { (await = 1) => 1 }', 'async function f() { async (await) => 1 }',
+  'async (await) => 1', 'async (a, await) => 1', 'async await => 1', 'async ([await]) => 1',
+  'async function f() { (x = await 1) => 1 }', 'async function f(await) {}',
+  'async function f() { var await; }', 'function* g() { (yield) => 1 }',
+]) t('await param ' + src, () => { Function(src); });
 // BigInt: a negative exponent (V8 22's wording), a width out of range.
 t('BigInt negative exponent', () => 2n ** -1n);
 t('BigInt asIntN', () => BigInt.asIntN(-1, 1n));

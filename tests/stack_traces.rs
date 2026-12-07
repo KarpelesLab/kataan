@@ -156,6 +156,47 @@ fn error_messages_match_node() {
     check("messages.cjs");
 }
 
+/// Errors with no prototype — made at the stack-depth limit or not — are
+/// shown as Node shows them: cut at `util.inspect`'s depth limit, by the
+/// native class that made them (`[URIError: null prototype]`).
+#[test]
+fn null_prototype_errors_match_node() {
+    check("null_proto.cjs");
+}
+
+/// Syntax errors are worded and placed as V8 words and places them
+/// (`syntax/cases.txt.expected`, recorded by `syntax/record.cjs` from Node
+/// 22): each case's message, its report's `file:line` head, the caret's
+/// column (-1: none) and the number of carets, as `kataan run` prints them.
+#[test]
+fn syntax_errors_match_node() {
+    let cases = std::fs::read_to_string(fixture("syntax/cases.txt")).expect("cases");
+    let want = expected("syntax/cases.txt");
+    let mut got = String::new();
+    for line in cases.lines().filter(|l| !l.is_empty()) {
+        let src = line.replace("\\n", "\n");
+        match kataan::parser::Parser::parse_program(&src) {
+            Ok(_) => got.push_str(&format!("{line}\t(ok)\n")),
+            Err(e) => {
+                let context = e.source_context("f", src.as_bytes(), 0);
+                let lines: Vec<&str> = context.split('\n').collect();
+                let caret = lines.get(2).copied().unwrap_or("");
+                let col = caret.find('^').map_or(-1, |c| c as i64);
+                let len = caret.matches('^').count();
+                got.push_str(&format!(
+                    "{line}\t{}\t{}:{col}+{len}\n",
+                    e.js_message(src.as_bytes()),
+                    lines[0]
+                ));
+            }
+        }
+    }
+    for (g, w) in got.lines().zip(want.lines()) {
+        assert_eq!(g, w);
+    }
+    assert_eq!(got.lines().count(), want.lines().count());
+}
+
 /// Errors carry their own `stack` accessor as V8's do (first own key,
 /// rendered on the first read, any value assignable, kept by `delete`,
 /// `JSON.stringify`, spread, `structuredClone`, `Object.freeze`).
@@ -231,6 +272,8 @@ fn uncaught_reports_match_node() {
         "uncaught/syntax.cjs",
         "uncaught/syntax.mjs",
         "uncaught/syntax_req.cjs",
+        // (V8's reason and place: a call's arguments left open.)
+        "uncaught/syntax_args.js",
         // (Source-mapped: the original line, after one more blank line.)
         "sourcemap/uncaught.cjs",
         // (From the map's `sourcesContent`: the original file is not there.)

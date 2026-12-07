@@ -4,7 +4,7 @@
 use super::Parser;
 use crate::ast::{Arrow, ArrowBody, Expr, Function, Ident, Param, Stmt};
 use crate::common::Span;
-use crate::error::Result;
+use crate::error::{ASYNC_ARROW_AWAIT_PARAM, AWAIT_BINDING, Error, Result};
 use crate::lexer::{Keyword as Kw, TokenKind};
 use alloc::format;
 use alloc::vec::Vec;
@@ -239,7 +239,17 @@ impl<'src> Parser<'src> {
             }
         })();
         self.in_async = saved_async;
-        let params = params_result?;
+        // (`await` naming a parameter of an async arrow outside any async
+        // function: said apart from one inside an async function, where
+        // the same text reads as an `await` expression.)
+        let params = params_result.map_err(|e| match e {
+            Error::Syntax { message, span }
+                if is_async && !saved_async && &*message == AWAIT_BINDING =>
+            {
+                Error::syntax(ASYNC_ARROW_AWAIT_PARAM, span)
+            }
+            e => e,
+        })?;
 
         // `ArrowFunction : ArrowParameters [no LineTerminator here] =>` — a line
         // terminator between the parameters and `=>` is a Syntax Error (ASI would

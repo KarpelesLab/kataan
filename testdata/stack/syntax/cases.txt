@@ -1,0 +1,210 @@
+async function f(){ (await)=>1 }
+async function f(){ (x=await 1)=>1 }
+async function f(){ async (await)=>1 }
+async (await)=>1
+async function f(){ (a, await)=>1 }
+async function f(await){}
+async function f(){ var await; }
+async function f(){ let await = 1; }
+function* g(){ (yield)=>1 }
+function* g(x = yield){}
+function* g(){ var yield; }
+"use strict"; var yield;
+"use strict"; var let;
+"use strict"; var static;
+"use strict"; var implements;
+"use strict"; function f(eval){}
+"use strict"; arguments = 1;
+"use strict"; eval++;
+var a = ;
+let x = 1; let x = 2;
+var x; let x;
+const a = 1, b;
+for (let x of [], []) {}
+for (let x in {}) let y;
+if (1) let x = 1;
+while (1) function f(){}
+label: function* g(){}
+return 1;
+yield 1
+await 1
+new.target
+super.x
+class A { constructor(){} constructor(){} }
+class A extends B { constructor(){ super; } }
+class A { get x(a){} }
+class A { set x(){} }
+class A { set x(a, b){} }
+({ get x(a){} })
+({ set x(){} })
+class A { static prototype(){} }
+class A { #constructor(){} }
+class A { get constructor(){} }
+class A { async constructor(){} }
+class A { *constructor(){} }
+function f(a = 1){ "use strict" }
+function f({a}){ "use strict" }
+(a, a) => 1
+"use strict"; function f(a, a){}
+function f(...a, b){}
+function f(...a = 1){}
+x => { "use strict"; delete x; }
+let [...a,] = 1;
+a => a => (b
+`${a`
+/a/gg
+/(/
+/[/
+0b2
+0o8
+0x
+1_
+1__0
+08_1
+1e
+.e1
+1n.5
+#
+a ? b :
+a ?? b || c
+a || b ?? c
+-1 ** 2
+typeof a ** 2
+delete a ** 2
+async () => await
+for (;;) { continue foo; }
+foo: { break bar; }
+switch (1) { default: default: }
+try {} catch (e) { let e; }
+try {} catch ([e, e]) {}
+with (a) {}
+function f(){ "use strict"; with (a) {} }
+import.meta
+import()
+new import("x")
+({a b})
+[1 2]
+f(1 2)
+f(,)
+f(...)
+a.b.
+a?.
+a?.b = 1
+a?.b++
+for (a?.b of c) {}
+(a?.b) = 1
+a + = 1
+a =+ = 1
+=> 1
+() => {} ()
+() => {}.x
+async x
+async function
+function f(
+class
+class A extends {}
+class A { x y }
+class A { #x; m(){ delete this.#x } }
+let let
+let [a] = [], [b];
+var [a];
+const {a};
+for (const x;;) {}
+for (let x = 1 of []) {}
+for (var x = 1 of []) {}
+for (x of y z) {}
+for await (x of y) {}
+if (a) else b
+do while (1)
+"use strict"; 010
+"use strict"; 08
+"use strict"; implements = 1
+'use strict'; ({ eval } = {})
+({ a: 1 }) => 1
+([a]) = 1
+(a, b) = 1
+a => {} + 1
+function f(){ new.t }
+abc = 1
+await: 1
+var x = 1
+class A {}
+{ a: 1, b: 2 }
+x = {a: 1, a: 2, __proto__: 1, __proto__: 2}
+tag`\u{}`
+"unterminated
+'unterminated
+/* unterminated
+a\
+}
+)
+]
+(
+[
+{
+1 +
+!
+function* g(){ (a, yield)=>1 }
+function* g(yield){}
+async function f(){ (await, b)=>1 }
+async function f(){ (await = 1)=>1 }
+async function f(){ ([await])=>1 }
+async function f(){ ({a: await})=>1 }
+async ([await])=>1
+async (a, await)=>1
+async (await = 1)=>1
+async await => 1
+if (1) function* g(){}
+if (1) async function f(){}
+while (1) async function f(){}
+label: function f(){}
+"use strict"; label: function f(){}
+"use strict"; if (1) function f(){}
+do function f(){} while (0)
+for (;;) function f(){}
+label: async function f(){}
+for (;;) class A {}
+if (1) const x = 1;
+if (1) let [a] = [];
+if (1) ; else let x = 1;
+do let x = 1; while (0)
+while (0) let
+f(a b)
+f(a, b c)
+f(a, b;
+new F(1 2)
+a.b(c d)
+if (a b) {}
+(a b)
+foo(1, 2
+console.log("a" "b")
+function f(a b) {}
+f(a = 1 2)
+function f(a, ...b = 1){}
+class A { m(...a, b){} }
+({ m(...a, b){} })
+"use strict"; 09
+"use strict"; 0123
+for (const x = 1, y;;) {}
+x = /a/u.test; /\p{Foo}/u
+/a/x
+/a/gimsuyy
+/(?<a>)(?<a>)/
+/[b-a]/
+/a{2,1}/
+/\u{110000}/u
+/+/
+/(?<x/
+/\k<x>/u
+1_e2
+1._5
+0_1
+0x_1
+0b
+0o
+1e+
+.5e
+3in []
+3.toString()
+2.e
+5..toString(

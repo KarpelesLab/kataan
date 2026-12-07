@@ -12,6 +12,15 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use core::fmt;
 
+/// The parser's reason for `await` where a binding name is expected in an
+/// async context (`async function f(await) {}`).
+pub(crate) const AWAIT_BINDING: &str = "expected a binding name, found Keyword(Await)";
+
+/// The parser's reason for `await` naming a parameter of an async arrow
+/// function written outside any async function (`async (await) => 1`).
+pub(crate) const ASYNC_ARROW_AWAIT_PARAM: &str =
+    "`await` may not name a parameter of an async arrow function";
+
 /// A specialized [`Result`](core::result::Result) for engine operations.
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -87,7 +96,8 @@ impl Error {
                 .map(|s| String::from_utf8_lossy(s).into_owned())
                 .unwrap_or_default()
         };
-        if let Some((m, ..)) = v8_reframed(message, source, span.start as usize) {
+        if let Some((m, ..)) = v8_reframed(message, source, span.start as usize, span.end as usize)
+        {
             return m;
         }
         let slice = at(span.start, span.end);
@@ -104,7 +114,7 @@ impl Error {
             return None;
         };
         Some(
-            v8_reframed(message, source, span.start as usize)
+            v8_reframed(message, source, span.start as usize, span.end as usize)
                 .map_or((span.start as usize, span.end as usize), |(_, a, b)| (a, b)),
         )
     }
@@ -225,23 +235,54 @@ fn rest_param_before(src: &[u8], at: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// The rest element of a pattern ending right before byte `at` of `src`
+/// (`...x`), as its span.
+fn rest_element_before(src: &[u8], at: usize) -> Option<(usize, usize)> {
+    let (_, end) = rest_param_before(src, at)?;
+    let dots = src[..end].windows(3).rposition(|w| w == b"...")?;
+    Some((dots, end))
+}
+
 /// V8's message and span for a syntax error the parser reports elsewhere
-/// or otherwise (at byte `start` of `src`, worded `message`): `await`
-/// used outside an async function, a misplaced or initialized rest
-/// parameter, an arrow parameter that is no binding, `for await` outside
-/// an async function, a duplicate parameter.
-fn v8_reframed(message: &str, src: &[u8], start: usize) -> Option<(String, usize, usize)> {
+/// or otherwise (at bytes `start..end` of `src`, worded `message`): `await`
+/// used outside an async function or as a parameter, a misplaced or
+/// initialized rest parameter, an arrow parameter that is no binding, `for
+/// await` outside an async function, a duplicate parameter, a call's
+/// arguments left open, and the reasons V8 points at part of the parser's
+/// span for ([`v8_respanned`]).
+fn v8_reframed(
+    message: &str,
+    src: &[u8],
+    start: usize,
+    end: usize,
+) -> Option<(String, usize, usize)> {
     let start = start.min(src.len());
+    let end = end.clamp(start, src.len());
     let own = |m: &str, a: usize, b: usize| Some((String::from(m), a, b));
+    if let Some(r) = v8_respanned(message, src, start, end) {
+        return Some(r);
+    }
     if message.starts_with("expected a semicolon or newline, found ")
         && let Some((a, b)) = word_before(src, start)
-        && &src[a..b] == b"await"
     {
-        return own(
-            "await is only valid in async functions and the top level bodies of modules",
-            a,
-            b,
-        );
+        match &src[a..b] {
+            b"await" => {
+                return own(
+                    "await is only valid in async functions and the top level bodies of modules",
+                    a,
+                    b,
+                );
+            }
+            // (`if (1) let x = 1;`: `let` read as an identifier there.)
+            b"let" if after_statement_head(src, a) => {
+                return own(
+                    "Lexical declaration cannot appear in a single-statement context",
+                    a,
+                    b,
+                );
+            }
+            _ => {}
+        }
     }
     if message == "unterminated template literal" {
         return own("Unexpected end of input", src.len(), src.len());
@@ -251,44 +292,565 @@ fn v8_reframed(message: &str, src: &[u8], start: usize) -> Option<(String, usize
         return own("Unexpected reserved word", at, at + 5);
     }
     if message == "duplicate parameter name not allowed here" {
-        let end = start
-            + src[start..]
-                .iter()
-                .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_' || **c == b'$')
-                .count();
+        let end = start + ident_len(&src[start..]);
         return own(
             "Duplicate parameter name not allowed in this context",
             start,
             end.max(start + 1),
         );
     }
+    if message == crate::error::ASYNC_ARROW_AWAIT_PARAM
+        || (message == "expected Arrow, found Keyword(Await)"
+            && word_before(src, start).is_some_and(|(a, b)| &src[a..b] == b"async"))
+    {
+        return own(
+            "'await' is not a valid identifier name in an async function",
+            start,
+            end,
+        );
+    }
+    if message == AWAIT_BINDING {
+        if !in_arrow_params(src, start) {
+            return own("Unexpected reserved word", start, end);
+        }
+        // (Inside an async function `(await) => 1` reads as an `await`
+        // expression: V8 stops at the token after it.)
+        let at = next_non_ws(src, end)?;
+        return match src[at] {
+            c @ (b')' | b',' | b'=' | b']' | b'}') => Some((
+                alloc::format!("Unexpected token '{}'", char::from(c)),
+                at,
+                at + 1,
+            )),
+            _ => None,
+        };
+    }
+    if message == "expected a binding name, found Keyword(Yield)" && in_arrow_params(src, start) {
+        return own("Invalid destructuring assignment target", start, end);
+    }
+    // (A function's, a method's or an arrow's parameters: V8 points at an
+    // arrow's rest target, at the token after a function's.)
+    if let Some((a, b)) = rest_param_before(src, start) {
+        let (a, b) = if in_arrow_params(src, start) {
+            (a, b)
+        } else {
+            (start, end)
+        };
+        match message {
+            "expected RParen, found Comma" => {
+                return own("Rest parameter must be last formal parameter", a, b);
+            }
+            "expected RParen, found Eq" => {
+                return own("Rest parameter may not have a default initializer", a, b);
+            }
+            _ => {}
+        }
+    }
+    if message == "expected RBracket, found Comma"
+        && let Some((a, b)) = rest_element_before(src, start)
+    {
+        return own("Rest element must be last element", a, b);
+    }
+    if message.starts_with("expected RParen, found ") && in_call_args(src, start) {
+        // (V8 points at the token before the one it did not expect.)
+        let (a, b) = prev_token(src, start)?;
+        return own("missing ) after argument list", a, b);
+    }
     if !in_arrow_params(src, start) {
         return None;
     }
     match message {
-        "expected RParen, found Comma" => {
-            let (a, b) = rest_param_before(src, start)?;
-            own("Rest parameter must be last formal parameter", a, b)
-        }
-        "expected RParen, found Eq" => {
-            let (a, b) = rest_param_before(src, start)?;
-            own("Rest parameter may not have a default initializer", a, b)
-        }
         "expected a binding name, found Number" => {
             own("Invalid destructuring assignment target", start, start + 1)
         }
         "expected RParen, found Dot" => {
             // (The member expression: `a.b`.)
             let (a, _) = word_before(src, start)?;
-            let end = start
-                + 1
-                + src[start + 1..]
-                    .iter()
-                    .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_' || **c == b'$')
-                    .count();
+            let end = start + 1 + ident_len(&src[start + 1..]);
             own("Invalid destructuring assignment target", a, end)
         }
         _ => None,
+    }
+}
+
+/// V8's message for a parser reason whose span V8 draws narrower or wider
+/// than the parser's (`start..end` of `src`): the keyword of a misplaced
+/// statement, the name of a misdeclared member, the parameter list of an
+/// accessor, the identifier of a strict `delete`.
+fn v8_respanned(
+    message: &str,
+    src: &[u8],
+    start: usize,
+    end: usize,
+) -> Option<(String, usize, usize)> {
+    let own = |m: &str, a: usize, b: usize| Some((String::from(m), a, b));
+    let slice = &src[start..end];
+    // (The first occurrence of `word` in the span, as its span.)
+    let find = |word: &[u8]| {
+        slice
+            .windows(word.len())
+            .position(|w| w == word)
+            .map(|i| (start + i, start + i + word.len()))
+    };
+    // (The span's last identifier — or private name.)
+    let last_word = || {
+        let e = start
+            + slice
+                .iter()
+                .rposition(|c| is_ident_byte(*c) || *c == b'#')?
+            + 1;
+        let a = e - src[start..e]
+            .iter()
+            .rev()
+            .take_while(|c| is_ident_byte(**c) || **c == b'#')
+            .count();
+        Some((a, e))
+    };
+    match message {
+        // (V8 points at a regular expression literal's opening `/`.)
+        m if m.starts_with("unterminated regular expression literal")
+            || (m.starts_with("invalid regular expression: ")
+                && (m.contains(" flag ") || m.contains("`u` and `v`"))) =>
+        {
+            let text = String::from_utf8_lossy(slice);
+            Some((v8_syntax_message(m, &text, ""), start, (start + 1).min(end)))
+        }
+        "a class declaration requires a name" | "a function declaration requires a name"
+            if next_non_ws(src, start).is_none() =>
+        {
+            own("Unexpected end of input", src.len(), src.len())
+        }
+        "`return` is only valid inside a function" => own(
+            "Illegal return statement",
+            start,
+            start + 6.min(slice.len()),
+        ),
+        "`new.target` is only valid inside a function" => {
+            let (a, b) = find(b"target")?;
+            own("new.target expression is not allowed here", a, b)
+        }
+        "`super` must be followed by `.`, `[`, or `(`" => {
+            let (a, b) = word_before(src, start)?;
+            own("'super' keyword unexpected here", a, b)
+        }
+        "a class may have only one constructor" => {
+            let (a, b) = find(b"constructor")?;
+            own("A class may only have one constructor", a, b)
+        }
+        "`#constructor` is not a valid private name" => {
+            let (a, b) = find(b"#constructor")?;
+            own("Class constructor may not be a private method", a, b)
+        }
+        "class `constructor` may not be an accessor, generator, or async method" => {
+            let (a, b) = find(b"constructor")?;
+            let head = &src[start..a];
+            let m = if head.starts_with(b"get") || head.starts_with(b"set") {
+                "Class constructor may not be an accessor"
+            } else if head.starts_with(b"async") {
+                "Class constructor may not be an async method"
+            } else {
+                "Class constructor may not be a generator"
+            };
+            own(m, a, b)
+        }
+        "a static class member may not be named `prototype`" => {
+            let (a, b) = find(b"prototype")?;
+            own(
+                "Classes may not have a static property named 'prototype'",
+                a,
+                b,
+            )
+        }
+        "a getter may not declare any parameters"
+        | "a setter must declare exactly one (non-rest) parameter" => {
+            // (The parameter list.)
+            let open = start + slice.iter().position(|c| *c == b'(')?;
+            let close = matching_close(src, open)?;
+            let m = if message.starts_with("a getter") {
+                "Getter must not have any formal parameters."
+            } else {
+                "Setter must have exactly one formal parameter."
+            };
+            own(m, open, close + 1)
+        }
+        "`delete` of an unqualified identifier is not allowed in strict mode" => {
+            let (a, b) = last_word()?;
+            own("Delete of an unqualified identifier in strict mode.", a, b)
+        }
+        "`delete` of a private member is not allowed" => {
+            let (a, b) = last_word()?;
+            own("Private fields can not be deleted", a, b)
+        }
+        "`with` is not allowed in strict mode" => own(
+            "Strict mode code may not include a with statement",
+            start,
+            start + 4.min(slice.len()),
+        ),
+        "`import.meta` is only allowed in a module" => {
+            let (a, b) = find(b"meta")?;
+            own("Cannot use 'import.meta' outside a module", a, b)
+        }
+        "an object literal may not have more than one `__proto__` property" => {
+            let (a, b) = find(b"__proto__")?;
+            own(
+                "Duplicate __proto__ fields are not allowed in object literals",
+                a,
+                b,
+            )
+        }
+        "`const` declaration must be initialized" if slice.starts_with(b"const") => {
+            // (A `for` head's declaration: its binding.)
+            let a = start
+                + 5
+                + slice[5..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_whitespace())
+                    .count();
+            own("Missing initializer in const declaration", a, end)
+        }
+        "a parenthesized object or array literal is not a valid assignment target" => {
+            let a = start.saturating_sub(usize::from(start > 0 && src[start - 1] == b'('));
+            let b = end + usize::from(src.get(end) == Some(&b')'));
+            own("Invalid left-hand side in assignment", a, b)
+        }
+        "expected Semicolon, found Keyword(Of)" => {
+            // (`for (let x = 1 of …)`: the declaration with its initializer.)
+            let open = src[..start].iter().rposition(|c| *c == b'(')?;
+            let decl = open
+                + 1
+                + src[open + 1..start]
+                    .iter()
+                    .take_while(|c| c.is_ascii_whitespace())
+                    .count();
+            let kw = ident_len(&src[decl..start]);
+            if !matches!(&src[decl..decl + kw], b"let" | b"var" | b"const") {
+                return None;
+            }
+            let a = decl
+                + kw
+                + src[decl + kw..start]
+                    .iter()
+                    .take_while(|c| c.is_ascii_whitespace())
+                    .count();
+            let b = start
+                - src[a..start]
+                    .iter()
+                    .rev()
+                    .take_while(|c| c.is_ascii_whitespace())
+                    .count();
+            own(
+                "for-of loop variable declaration may not have an initializer.",
+                a,
+                b,
+            )
+        }
+        "a function declaration may not appear in single-statement position" => {
+            if slice.starts_with(b"async") {
+                return own(
+                    "Async functions can only be declared at the top level or inside a block.",
+                    start,
+                    start + 5,
+                );
+            }
+            let (a, b) = find(b"function")?;
+            if src.get(b) == Some(&b'*') {
+                return own(
+                    "Generators can only be declared at the top level or inside a block.",
+                    b,
+                    b + 1,
+                );
+            }
+            // (Sloppy code allows one as an `if`'s body or a label's: there,
+            // the error is strict mode's.)
+            let strict =
+                !in_loop_body(src, start) || src[..start].windows(10).any(|w| w == b"use strict");
+            own(
+                if strict {
+                    "In strict mode code, functions can only be declared at top level or inside a block."
+                } else {
+                    "In non-strict mode code, functions can only be declared at top level, inside a block, or as the body of an if statement."
+                },
+                a,
+                b,
+            )
+        }
+        "a class declaration may not appear in single-statement position" => own(
+            "Unexpected token 'class'",
+            start,
+            start + 5.min(slice.len()),
+        ),
+        "lexical declarations may not appear in single-statement position" => {
+            let n = ident_len(slice);
+            if &slice[..n] == b"let" {
+                own(
+                    "Lexical declaration cannot appear in a single-statement context",
+                    start,
+                    start + n,
+                )
+            } else {
+                Some((
+                    alloc::format!(
+                        "Unexpected token '{}'",
+                        String::from_utf8_lossy(&slice[..n])
+                    ),
+                    start,
+                    start + n,
+                ))
+            }
+        }
+        "`let [` may not begin a statement in single-statement position" => own(
+            "Lexical declaration cannot appear in a single-statement context",
+            start,
+            start + 3.min(slice.len()),
+        ),
+        "misplaced numeric separator `_`" => {
+            let u = start + src[start..].iter().position(|c| *c == b'_')?;
+            let prev = src[start..u].last().copied();
+            let next = src.get(u + 1).copied();
+            if next == Some(b'_') {
+                own(
+                    "Only one underscore is allowed as numeric separator",
+                    u + 1,
+                    u + 2,
+                )
+            } else if matches!(prev, Some(b'x' | b'X' | b'o' | b'O' | b'b' | b'B')) {
+                own("Invalid or unexpected token", start, u)
+            } else if &src[start..u] == b"0" {
+                own(
+                    "Numeric separator can not be used after leading 0.",
+                    u,
+                    u + 1,
+                )
+            } else if !next.is_some_and(|c| c.is_ascii_hexdigit()) || next == Some(b'e') {
+                // (At what follows the separator; nothing at the end.)
+                let a = (u + 1).min(src.len());
+                own(
+                    "Numeric separators are not allowed at the end of numeric literals",
+                    a,
+                    (a + 1).min(src.len()),
+                )
+            } else {
+                own("Invalid or unexpected token", u, u + 1)
+            }
+        }
+        "unary operator before `**` must be parenthesized" => {
+            // (Through the `**`.)
+            let op = end + src[end..].windows(2).position(|w| w == b"**")? + 2;
+            own(
+                "Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence",
+                start,
+                op,
+            )
+        }
+        "dynamic import requires a specifier argument" if start > 0 && src[start - 1] == b'(' => {
+            own("import() requires a specifier", start - 1, start)
+        }
+        "invalid assignment target"
+            if start > 0 && src[start - 1] == b'(' && src.get(end) == Some(&b')') =>
+        {
+            // (A parenthesized target: the parentheses too.)
+            own("Invalid left-hand side in assignment", start - 1, end + 1)
+        }
+        "`await` is not allowed in an async function's parameter list" => {
+            let (a, b) = find(b"await")?;
+            own(
+                "Illegal await-expression in formal parameters of async function",
+                a,
+                b,
+            )
+        }
+        "missing digits in numeric literal" | "missing exponent in numeric literal" => {
+            // (The whole literal so far.)
+            let a = start
+                - src[..start]
+                    .iter()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric() || **c == b'.')
+                    .count();
+            own("Invalid or unexpected token", a, end)
+        }
+        _ => None,
+    }
+}
+
+/// The length of the identifier (ASCII) `s` begins with.
+fn ident_len(s: &[u8]) -> usize {
+    s.iter().take_while(|c| is_ident_byte(**c)).count()
+}
+
+/// Whether `c` may be part of an (ASCII) identifier.
+fn is_ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
+}
+
+/// The first byte at or after `at` of `src` that is no whitespace.
+fn next_non_ws(src: &[u8], at: usize) -> Option<usize> {
+    let at = at.min(src.len());
+    src[at..]
+        .iter()
+        .position(|c| !c.is_ascii_whitespace())
+        .map(|i| at + i)
+}
+
+/// The byte of `src` closing the bracket opened at byte `open`.
+fn matching_close(src: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in src.iter().enumerate().skip(open) {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The token ending right before byte `at` of `src` (whitespace between):
+/// a string literal, an identifier or number, else one punctuator.
+fn prev_token(src: &[u8], at: usize) -> Option<(usize, usize)> {
+    let at = at.min(src.len());
+    let end = at
+        - src[..at]
+            .iter()
+            .rev()
+            .take_while(|c| c.is_ascii_whitespace())
+            .count();
+    let last = *src[..end].last()?;
+    if matches!(last, b'"' | b'\'' | b'`') {
+        let open = src[..end - 1].iter().rposition(|c| *c == last)?;
+        return Some((open, end));
+    }
+    if let Some(w) = word_before(src, end) {
+        return Some(w);
+    }
+    Some((end - 1, end))
+}
+
+/// The innermost `(` of `src` open before byte `at`.
+fn open_paren_before(src: &[u8], at: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for i in (0..at.min(src.len())).rev() {
+        match src[i] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' if depth == 0 => return Some(i),
+            b'[' | b'{' if depth == 0 => return None,
+            b'(' | b'[' | b'{' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether byte `at` of `src` sits in the arguments of a call (`f(1 2)`):
+/// the innermost open `(` follows a callee — an identifier other than a
+/// keyword heading a statement, a `)` or a `]` — and is no function's
+/// parameter list.
+fn in_call_args(src: &[u8], at: usize) -> bool {
+    let Some(open) = open_paren_before(src, at) else {
+        return false;
+    };
+    if in_arrow_params(src, at) {
+        return false;
+    }
+    let Some(&before) = src[..open].iter().rev().find(|c| !c.is_ascii_whitespace()) else {
+        return false;
+    };
+    if matches!(before, b')' | b']') {
+        return true;
+    }
+    let Some((a, b)) = word_before(src, open) else {
+        return false;
+    };
+    if matches!(
+        &src[a..b],
+        b"if"
+            | b"while"
+            | b"for"
+            | b"switch"
+            | b"catch"
+            | b"with"
+            | b"function"
+            | b"return"
+            | b"typeof"
+            | b"void"
+            | b"delete"
+            | b"await"
+            | b"yield"
+            | b"in"
+            | b"of"
+            | b"case"
+            | b"else"
+            | b"do"
+    ) {
+        return false;
+    }
+    // (`function f(`, `get x(`, `*m(`: parameters.)
+    let prior = word_before(src, a).map(|(x, y)| &src[x..y]);
+    let prior_c = src[..a].iter().rev().find(|c| !c.is_ascii_whitespace());
+    !matches!(
+        prior,
+        Some(b"function" | b"get" | b"set" | b"async" | b"static")
+    ) && prior_c != Some(&b'*')
+}
+
+/// Whether byte `at` of `src` (a statement's start) sits right after the
+/// head of a statement whose body is one statement: an `if (…)`, a loop's
+/// `(…)`, `else`, `do`.
+fn after_statement_head(src: &[u8], at: usize) -> bool {
+    let Some(i) = src[..at.min(src.len())]
+        .iter()
+        .rposition(|c| !c.is_ascii_whitespace())
+    else {
+        return false;
+    };
+    if src[i] == b')' {
+        return true;
+    }
+    matches!(
+        word_before(src, i + 1).map(|(a, b)| &src[a..b]),
+        Some(b"else" | b"do")
+    )
+}
+
+/// Whether the statement at byte `at` of `src` is a loop's body (`while
+/// (…)`, `for (…)`, `do`), not an `if`'s or a label's.
+fn in_loop_body(src: &[u8], at: usize) -> bool {
+    let Some(i) = src[..at.min(src.len())]
+        .iter()
+        .rposition(|c| !c.is_ascii_whitespace())
+    else {
+        return false;
+    };
+    match src[i] {
+        b')' => {
+            // (The `(` matching it, and the keyword before.)
+            let mut depth = 0usize;
+            for j in (0..=i).rev() {
+                match src[j] {
+                    b')' => depth += 1,
+                    b'(' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return matches!(
+                                word_before(src, j).map(|(a, b)| &src[a..b]),
+                                Some(b"while" | b"for")
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        _ => matches!(
+            word_before(src, i + 1).map(|(a, b)| &src[a..b]),
+            Some(b"do")
+        ),
     }
 }
 
@@ -392,6 +954,26 @@ fn unexpected(tok: &str) -> String {
     }
 }
 
+/// V8's message for the regular expression literal `literal` the parser
+/// rejected with `reason`: `Invalid regular expression flags`, or the
+/// pattern and the reason as the `RegExp` constructor words them.
+fn regexp_message(reason: &str, literal: &str) -> String {
+    if reason.contains(" flag ") || reason.contains("`u` and `v`") {
+        return String::from("Invalid regular expression flags");
+    }
+    let Some((pat, flags)) = literal.strip_prefix('/').and_then(|l| l.rsplit_once('/')) else {
+        return String::from(reason);
+    };
+    #[cfg(feature = "regex")]
+    {
+        crate::nbexec::regexp_syntax_message(pat, flags)
+    }
+    #[cfg(not(feature = "regex"))]
+    {
+        alloc::format!("Invalid regular expression: /{pat}/{flags}")
+    }
+}
+
 /// V8's wording of the parser's syntax error `message`, reported at the
 /// source text `slice` (preceded by `before`).
 fn v8_syntax_message(message: &str, slice: &str, before: &str) -> String {
@@ -419,8 +1001,91 @@ fn v8_syntax_message(message: &str, slice: &str, before: &str) -> String {
                 "Invalid left-hand side expression in postfix operation"
             });
         }
-        "identifier directly after numeric literal"
+        "a lexical declaration conflicts with a `var` of the same name"
+        | "a `catch` body may not lexically redeclare the catch parameter"
+        | "a `catch` binding list may not contain a duplicate name" => {
+            let n = ident_len(slice.as_bytes());
+            return alloc::format!("Identifier '{}' has already been declared", &slice[..n]);
+        }
+        "undefined continue label" | "undefined break label" => {
+            return alloc::format!("Undefined label '{slice}'");
+        }
+        "`const` declaration must be initialized" if slice.starts_with(['{', '[']) => {
+            "Missing initializer in destructuring declaration"
+        }
+        "legacy octal / non-octal-decimal literals are not allowed in strict mode"
+            if slice.contains(['8', '9']) =>
+        {
+            "Decimals with leading zeros are not allowed in strict mode."
+        }
+        "legacy octal / non-octal escape sequences are not allowed in strict mode" => {
+            if slice.contains("\\8") || slice.contains("\\9") {
+                "\\8 and \\9 are not allowed in strict mode."
+            } else {
+                "Octal escape sequences are not allowed in strict mode."
+            }
+        }
+        "octal escape sequences are not allowed in template literals" => {
+            "Octal escape sequences are not allowed in template strings."
+        }
+        "a strict-mode reserved word may not be bound in strict mode"
+        | "a strict-mode reserved word may not be used as an identifier" => {
+            "Unexpected strict mode reserved word"
+        }
+        "`eval` and `arguments` may not be assigned in strict mode" => {
+            "Unexpected eval or arguments in strict mode"
+        }
+        "`super` is only valid inside a method or a derived class constructor" => {
+            "'super' keyword unexpected here"
+        }
+        "a `\"use strict\"` directive is not allowed in a function with a non-simple parameter list" => {
+            "Illegal 'use strict' directive in function with non-simple parameter list"
+        }
+        "`await` is not allowed in an async function's parameter list" => {
+            "Illegal await-expression in formal parameters of async function"
+        }
+        "`yield` is not allowed in a generator's parameter list" => {
+            "Yield expression not allowed in formal parameter"
+        }
+        "`??` cannot be mixed with `||`/`&&` without parentheses"
+        | "expected `target` after `new.`" => {
+            return unexpected(slice);
+        }
+        "unary operator before `**` must be parenthesized" => {
+            "Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence"
+        }
+        "multiple `default` clauses in switch" => {
+            "More than one default clause in switch statement"
+        }
+        "dynamic import requires a specifier argument" => "import() requires a specifier",
+        "a dynamic import call is not a valid `new` callee" => "Cannot use new with import",
+        "invalid left-hand side in for-in/of (not an assignment target)" => {
+            "Invalid left-hand side in for-loop"
+        }
+        "invalid hexadecimal escape sequence" => "Invalid hexadecimal escape sequence",
+        "invalid Unicode escape sequence"
+        | "invalid Unicode code-point escape"
+        | "invalid Unicode escape sequence in template literal" => {
+            "Invalid Unicode escape sequence"
+        }
+        "invalid escape sequence" => {
+            // (A code point escape past U+10FFFF, else a bad hex digit.)
+            let digits = slice
+                .split_once("\\u{")
+                .and_then(|(_, r)| r.split_once('}'))
+                .map(|(d, _)| d);
+            if digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_hexdigit())) {
+                "Undefined Unicode code-point"
+            } else {
+                "Invalid Unicode escape sequence"
+            }
+        }
+        "unterminated block comment"
+        | "expected a Unicode escape in identifier"
+        | "expected an identifier after `#`"
+        | "identifier directly after numeric literal"
         | "a BigInt literal may not have a leading zero" => "Invalid or unexpected token",
+        m if m.starts_with("invalid regular expression: ") => return regexp_message(m, slice),
         "`with` is not allowed in strict mode" => {
             "Strict mode code may not include a with statement"
         }
@@ -520,9 +1185,61 @@ mod tests {
                 "",
                 "Invalid left-hand side expression in postfix operation",
             ),
+            ("undefined break label", "bar", "", "Undefined label 'bar'"),
+            (
+                "a lexical declaration conflicts with a `var` of the same name",
+                "x",
+                "",
+                "Identifier 'x' has already been declared",
+            ),
+            (
+                "invalid regular expression: duplicate flag `g`",
+                "/a/gg",
+                "",
+                "Invalid regular expression flags",
+            ),
+            (
+                "invalid escape sequence",
+                "\"\\u{110000}\"",
+                "",
+                "Undefined Unicode code-point",
+            ),
             ("something else", "", "", "something else"),
         ] {
             assert_eq!(v8_syntax_message(msg, slice, before), want, "{msg}");
+        }
+    }
+
+    /// Reasons V8 gives at another place than the parser's.
+    #[test]
+    fn reframed_as_v8() {
+        for (src, want, at) in [
+            ("f(1 2)", "missing ) after argument list", (2, 3)),
+            (
+                "async function f() { (await) => 1 }",
+                "Unexpected token ')'",
+                (27, 28),
+            ),
+            (
+                "async (await) => 1",
+                "'await' is not a valid identifier name in an async function",
+                (7, 12),
+            ),
+            (
+                "function f(...a, b) {}",
+                "Rest parameter must be last formal parameter",
+                (15, 16),
+            ),
+            (
+                "if (1) let x = 1;",
+                "Lexical declaration cannot appear in a single-statement context",
+                (7, 10),
+            ),
+            ("return 1;", "Illegal return statement", (0, 6)),
+        ] {
+            let e = crate::parser::Parser::parse_program(src).expect_err(src);
+            assert_eq!(e.js_message(src.as_bytes()), want, "{src}");
+            assert_eq!(e.v8_span(src.as_bytes()), Some(at), "{src}");
         }
     }
 }

@@ -2747,6 +2747,7 @@ pub(crate) fn regexp_syntax_message(pat: &str, flags: &str) -> String {
         return alloc::format!("Invalid flags supplied to RegExp constructor '{flags}'");
     }
     let reason = [
+        ("unterminated group name", "Invalid capture group name"),
         ("unterminated group", "Unterminated group"),
         ("unterminated look", "Unterminated group"),
         ("unterminated inline modifier group", "Unterminated group"),
@@ -2775,6 +2776,7 @@ pub(crate) fn regexp_syntax_message(pat: &str, flags: &str) -> String {
         ("invalid decimal escape", "Invalid decimal escape"),
         ("invalid class set escape", "Invalid escape"),
         ("`\\u{", "Invalid Unicode escape"),
+        ("not a valid code point", "Invalid Unicode escape"),
         ("property escape", "Invalid property name"),
         (
             "duplicate capture group name",

@@ -1,0 +1,210 @@
+async function f(){ (await)=>1 }	Unexpected token ')'	f:1:26+1
+async function f(){ (x=await 1)=>1 }	Illegal await-expression in formal parameters of async function	f:1:23+5
+async function f(){ async (await)=>1 }	Unexpected token ')'	f:1:32+1
+async (await)=>1	'await' is not a valid identifier name in an async function	f:1:7+5
+async function f(){ (a, await)=>1 }	Unexpected token ')'	f:1:29+1
+async function f(await){}	Unexpected reserved word	f:1:17+5
+async function f(){ var await; }	Unexpected reserved word	f:1:24+5
+async function f(){ let await = 1; }	Unexpected reserved word	f:1:24+5
+function* g(){ (yield)=>1 }	Invalid destructuring assignment target	f:1:16+5
+function* g(x = yield){}	Yield expression not allowed in formal parameter	f:1:16+5
+function* g(){ var yield; }	Unexpected identifier 'yield'	f:1:19+5
+"use strict"; var yield;	Unexpected strict mode reserved word	f:1:18+5
+"use strict"; var let;	Unexpected strict mode reserved word	f:1:18+3
+"use strict"; var static;	Unexpected strict mode reserved word	f:1:18+6
+"use strict"; var implements;	Unexpected strict mode reserved word	f:1:18+10
+"use strict"; function f(eval){}	Unexpected eval or arguments in strict mode	f:1:25+4
+"use strict"; arguments = 1;	Unexpected eval or arguments in strict mode	f:1:14+9
+"use strict"; eval++;	Unexpected eval or arguments in strict mode	f:1:14+4
+var a = ;	Unexpected token ';'	f:1:8+1
+let x = 1; let x = 2;	Identifier 'x' has already been declared	f:1:15+1
+var x; let x;	Identifier 'x' has already been declared	f:1:11+1
+const a = 1, b;	Missing initializer in const declaration	f:1:13+1
+for (let x of [], []) {}	Unexpected token ','	f:1:16+1
+for (let x in {}) let y;	Lexical declaration cannot appear in a single-statement context	f:1:18+3
+if (1) let x = 1;	Lexical declaration cannot appear in a single-statement context	f:1:7+3
+while (1) function f(){}	In non-strict mode code, functions can only be declared at top level, inside a block, or as the body of an if statement.	f:1:10+8
+label: function* g(){}	Generators can only be declared at the top level or inside a block.	f:1:15+1
+return 1;	Illegal return statement	f:1:0+6
+yield 1	Unexpected number	f:1:6+1
+await 1	await is only valid in async functions and the top level bodies of modules	f:1:0+5
+new.target	new.target expression is not allowed here	f:1:4+6
+super.x	'super' keyword unexpected here	f:1:0+5
+class A { constructor(){} constructor(){} }	A class may only have one constructor	f:1:26+11
+class A extends B { constructor(){ super; } }	'super' keyword unexpected here	f:1:35+5
+class A { get x(a){} }	Getter must not have any formal parameters.	f:1:15+3
+class A { set x(){} }	Setter must have exactly one formal parameter.	f:1:15+2
+class A { set x(a, b){} }	Setter must have exactly one formal parameter.	f:1:15+6
+({ get x(a){} })	Getter must not have any formal parameters.	f:1:8+3
+({ set x(){} })	Setter must have exactly one formal parameter.	f:1:8+2
+class A { static prototype(){} }	Classes may not have a static property named 'prototype'	f:1:17+9
+class A { #constructor(){} }	Class constructor may not be a private method	f:1:10+12
+class A { get constructor(){} }	Class constructor may not be an accessor	f:1:14+11
+class A { async constructor(){} }	Class constructor may not be an async method	f:1:16+11
+class A { *constructor(){} }	Class constructor may not be a generator	f:1:11+11
+function f(a = 1){ "use strict" }	Illegal 'use strict' directive in function with non-simple parameter list	f:1:19+12
+function f({a}){ "use strict" }	Illegal 'use strict' directive in function with non-simple parameter list	f:1:17+12
+(a, a) => 1	Duplicate parameter name not allowed in this context	f:1:4+1
+"use strict"; function f(a, a){}	Duplicate parameter name not allowed in this context	f:1:28+1
+function f(...a, b){}	Rest parameter must be last formal parameter	f:1:15+1
+function f(...a = 1){}	Rest parameter may not have a default initializer	f:1:16+1
+x => { "use strict"; delete x; }	Delete of an unqualified identifier in strict mode.	f:1:28+1
+let [...a,] = 1;	Rest element must be last element	f:1:5+4
+a => a => (b	Unexpected end of input	f:1:-1+0
+`${a`	Unexpected end of input	f:1:-1+0
+/a/gg	Invalid regular expression flags	f:1:0+1
+/(/	Invalid regular expression: /(/: Unterminated group	f:1:0+3
+/[/	Invalid regular expression: missing /	f:1:0+1
+0b2	Invalid or unexpected token	f:1:0+2
+0o8	Invalid or unexpected token	f:1:0+2
+0x	Invalid or unexpected token	f:1:0+2
+1_	Numeric separators are not allowed at the end of numeric literals	f:1:-1+0
+1__0	Only one underscore is allowed as numeric separator	f:1:2+1
+08_1	Invalid or unexpected token	f:1:2+1
+1e	Invalid or unexpected token	f:1:0+2
+.e1	Unexpected token '.'	f:1:0+1
+1n.5	Unexpected number	f:1:2+2
+#	Invalid or unexpected token	f:1:0+1
+a ? b :	Unexpected end of input	f:1:-1+0
+a ?? b || c	Unexpected token '||'	f:1:7+2
+a || b ?? c	Unexpected token '??'	f:1:7+2
+-1 ** 2	Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence	f:1:0+5
+typeof a ** 2	Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence	f:1:0+11
+delete a ** 2	Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence	f:1:0+11
+async () => await	Unexpected end of input	f:1:-1+0
+for (;;) { continue foo; }	Undefined label 'foo'	f:1:20+3
+foo: { break bar; }	Undefined label 'bar'	f:1:13+3
+switch (1) { default: default: }	More than one default clause in switch statement	f:1:22+7
+try {} catch (e) { let e; }	Identifier 'e' has already been declared	f:1:23+1
+try {} catch ([e, e]) {}	Identifier 'e' has already been declared	f:1:18+1
+with (a) {}	(ok)
+function f(){ "use strict"; with (a) {} }	Strict mode code may not include a with statement	f:1:28+4
+import.meta	Cannot use 'import.meta' outside a module	f:1:7+4
+import()	import() requires a specifier	f:1:6+1
+new import("x")	Cannot use new with import	f:1:4+6
+({a b})	Unexpected identifier 'b'	f:1:4+1
+[1 2]	Unexpected number	f:1:3+1
+f(1 2)	missing ) after argument list	f:1:2+1
+f(,)	Unexpected token ','	f:1:2+1
+f(...)	Unexpected token ')'	f:1:5+1
+a.b.	Unexpected end of input	f:1:-1+0
+a?.	Unexpected end of input	f:1:-1+0
+a?.b = 1	Invalid left-hand side in assignment	f:1:0+4
+a?.b++	Invalid left-hand side expression in postfix operation	f:1:0+4
+for (a?.b of c) {}	Invalid left-hand side in for-loop	f:1:5+4
+(a?.b) = 1	Invalid left-hand side in assignment	f:1:0+6
+a + = 1	Unexpected token '='	f:1:4+1
+a =+ = 1	Unexpected token '='	f:1:5+1
+=> 1	Unexpected token '=>'	f:1:0+2
+() => {} ()	Unexpected token '('	f:1:9+1
+() => {}.x	Unexpected token '.'	f:1:8+1
+async x	Unexpected identifier 'x'	f:1:6+1
+async function	Unexpected end of input	f:1:-1+0
+function f(	Unexpected end of input	f:1:-1+0
+class	Unexpected end of input	f:1:-1+0
+class A extends {}	Unexpected end of input	f:1:-1+0
+class A { x y }	Unexpected identifier 'y'	f:1:12+1
+class A { #x; m(){ delete this.#x } }	Private fields can not be deleted	f:1:31+2
+let let	let is disallowed as a lexically bound name	f:1:4+3
+let [a] = [], [b];	Missing initializer in destructuring declaration	f:1:14+3
+var [a];	Missing initializer in destructuring declaration	f:1:4+3
+const {a};	Missing initializer in destructuring declaration	f:1:6+3
+for (const x;;) {}	Missing initializer in const declaration	f:1:11+1
+for (let x = 1 of []) {}	for-of loop variable declaration may not have an initializer.	f:1:9+5
+for (var x = 1 of []) {}	for-of loop variable declaration may not have an initializer.	f:1:9+5
+for (x of y z) {}	Unexpected identifier 'z'	f:1:12+1
+for await (x of y) {}	Unexpected reserved word	f:1:4+5
+if (a) else b	Unexpected token 'else'	f:1:7+4
+do while (1)	Unexpected end of input	f:1:-1+0
+"use strict"; 010	Octal literals are not allowed in strict mode.	f:1:14+3
+"use strict"; 08	Decimals with leading zeros are not allowed in strict mode.	f:1:14+2
+"use strict"; implements = 1	Unexpected strict mode reserved word	f:1:14+10
+'use strict'; ({ eval } = {})	Unexpected eval or arguments in strict mode	f:1:17+4
+({ a: 1 }) => 1	Invalid destructuring assignment target	f:1:6+1
+([a]) = 1	Invalid left-hand side in assignment	f:1:0+5
+(a, b) = 1	Invalid left-hand side in assignment	f:1:0+6
+a => {} + 1	Unexpected token '+'	f:1:8+1
+function f(){ new.t }	Unexpected identifier 't'	f:1:18+1
+abc = 1	(ok)
+await: 1	(ok)
+var x = 1	(ok)
+class A {}	(ok)
+{ a: 1, b: 2 }	Unexpected token ':'	f:1:9+1
+x = {a: 1, a: 2, __proto__: 1, __proto__: 2}	Duplicate __proto__ fields are not allowed in object literals	f:1:31+9
+tag`\u{}`	(ok)
+"unterminated	Invalid or unexpected token	f:1:0+13
+'unterminated	Invalid or unexpected token	f:1:0+13
+/* unterminated	Invalid or unexpected token	f:1:0+15
+a\	Invalid or unexpected token	f:1:0+2
+}	Unexpected token '}'	f:1:0+1
+)	Unexpected token ')'	f:1:0+1
+]	Unexpected token ']'	f:1:0+1
+(	Unexpected end of input	f:1:-1+0
+[	Unexpected end of input	f:1:-1+0
+{	Unexpected end of input	f:1:-1+0
+1 +	Unexpected end of input	f:1:-1+0
+!	Unexpected end of input	f:1:-1+0
+function* g(){ (a, yield)=>1 }	Invalid destructuring assignment target	f:1:19+5
+function* g(yield){}	Unexpected identifier 'yield'	f:1:12+5
+async function f(){ (await, b)=>1 }	Unexpected token ','	f:1:26+1
+async function f(){ (await = 1)=>1 }	Unexpected token '='	f:1:27+1
+async function f(){ ([await])=>1 }	Unexpected token ']'	f:1:27+1
+async function f(){ ({a: await})=>1 }	Unexpected token '}'	f:1:30+1
+async ([await])=>1	'await' is not a valid identifier name in an async function	f:1:8+5
+async (a, await)=>1	'await' is not a valid identifier name in an async function	f:1:10+5
+async (await = 1)=>1	'await' is not a valid identifier name in an async function	f:1:7+5
+async await => 1	'await' is not a valid identifier name in an async function	f:1:6+5
+if (1) function* g(){}	Generators can only be declared at the top level or inside a block.	f:1:15+1
+if (1) async function f(){}	Async functions can only be declared at the top level or inside a block.	f:1:7+5
+while (1) async function f(){}	Async functions can only be declared at the top level or inside a block.	f:1:10+5
+label: function f(){}	(ok)
+"use strict"; label: function f(){}	In strict mode code, functions can only be declared at top level or inside a block.	f:1:21+8
+"use strict"; if (1) function f(){}	In strict mode code, functions can only be declared at top level or inside a block.	f:1:21+8
+do function f(){} while (0)	In non-strict mode code, functions can only be declared at top level, inside a block, or as the body of an if statement.	f:1:3+8
+for (;;) function f(){}	In non-strict mode code, functions can only be declared at top level, inside a block, or as the body of an if statement.	f:1:9+8
+label: async function f(){}	Async functions can only be declared at the top level or inside a block.	f:1:7+5
+for (;;) class A {}	Unexpected token 'class'	f:1:9+5
+if (1) const x = 1;	Unexpected token 'const'	f:1:7+5
+if (1) let [a] = [];	Lexical declaration cannot appear in a single-statement context	f:1:7+3
+if (1) ; else let x = 1;	Lexical declaration cannot appear in a single-statement context	f:1:14+3
+do let x = 1; while (0)	Lexical declaration cannot appear in a single-statement context	f:1:3+3
+while (0) let	(ok)
+f(a b)	missing ) after argument list	f:1:2+1
+f(a, b c)	missing ) after argument list	f:1:5+1
+f(a, b;	missing ) after argument list	f:1:5+1
+new F(1 2)	missing ) after argument list	f:1:6+1
+a.b(c d)	missing ) after argument list	f:1:4+1
+if (a b) {}	Unexpected identifier 'b'	f:1:6+1
+(a b)	Unexpected identifier 'b'	f:1:3+1
+foo(1, 2	missing ) after argument list	f:1:7+1
+console.log("a" "b")	missing ) after argument list	f:1:12+3
+function f(a b) {}	Unexpected identifier 'b'	f:1:13+1
+f(a = 1 2)	missing ) after argument list	f:1:6+1
+function f(a, ...b = 1){}	Rest parameter may not have a default initializer	f:1:19+1
+class A { m(...a, b){} }	Rest parameter must be last formal parameter	f:1:16+1
+({ m(...a, b){} })	Rest parameter must be last formal parameter	f:1:9+1
+"use strict"; 09	Decimals with leading zeros are not allowed in strict mode.	f:1:14+2
+"use strict"; 0123	Octal literals are not allowed in strict mode.	f:1:14+4
+for (const x = 1, y;;) {}	Missing initializer in const declaration	f:1:18+1
+x = /a/u.test; /\p{Foo}/u	Invalid regular expression: /\p{Foo}/u: Invalid property name	f:1:15+10
+/a/x	Invalid regular expression flags	f:1:0+1
+/a/gimsuyy	Invalid regular expression flags	f:1:0+1
+/(?<a>)(?<a>)/	Invalid regular expression: /(?<a>)(?<a>)/: Duplicate capture group name	f:1:0+14
+/[b-a]/	Invalid regular expression: /[b-a]/: Range out of order in character class	f:1:0+7
+/a{2,1}/	Invalid regular expression: /a{2,1}/: numbers out of order in {} quantifier	f:1:0+8
+/\u{110000}/u	Invalid regular expression: /\u{110000}/u: Invalid Unicode escape	f:1:0+13
+/+/	Invalid regular expression: /+/: Nothing to repeat	f:1:0+3
+/(?<x/	Invalid regular expression: /(?<x/: Invalid capture group name	f:1:0+6
+/\k<x>/u	Invalid regular expression: /\k<x>/u: Invalid named capture referenced	f:1:0+8
+1_e2	Numeric separators are not allowed at the end of numeric literals	f:1:2+1
+1._5	Invalid or unexpected token	f:1:0+2
+0_1	Numeric separator can not be used after leading 0.	f:1:1+1
+0x_1	Invalid or unexpected token	f:1:0+2
+0b	Invalid or unexpected token	f:1:0+2
+0o	Invalid or unexpected token	f:1:0+2
+1e+	Invalid or unexpected token	f:1:0+3
+.5e	Invalid or unexpected token	f:1:0+3
+3in []	Invalid or unexpected token	f:1:0+1
+3.toString()	Invalid or unexpected token	f:1:0+2
+2.e	Invalid or unexpected token	f:1:0+3
+5..toString(	Unexpected end of input	f:1:-1+0
