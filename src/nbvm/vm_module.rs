@@ -170,13 +170,9 @@ pub fn compile_module_into(
     // The module's statements and its top-level functions (both live to the
     // end of this function) are the free-variable memo's root.
     let _free_memo = super::free_memo::session(&body, |body| {
-        let mut direct = alloc::collections::BTreeSet::new();
-        let mut nested = alloc::collections::BTreeSet::new();
-        for s in body {
-            super::refs_stmt(s, &mut direct, &mut nested);
-        }
+        super::fn_refs(&[], body);
         for t in &fns {
-            super::free_of_function(&t.func.params, &t.func.body);
+            super::fn_refs(&t.func.params, &t.func.body);
         }
     });
     let compiled = (|| {

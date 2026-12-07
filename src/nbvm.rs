@@ -52,6 +52,8 @@ pub use body::Body;
 mod fn_table;
 pub use fn_table::{FnTable, ProtoVec};
 mod free_memo;
+mod name_set;
+use name_set::{NameSet, NameSink};
 mod fresh_lit;
 mod global_mirror;
 mod global_obj;
@@ -16793,8 +16795,8 @@ pub fn execute_script_typed_with_import_base(
 /// dynamic code, so it refuses any program touching these. The scan reuses the free-variable collector, so it sees references at any nesting
 /// (including inside nested functions and arrows).
 fn uses_dynamic_code(program: &Program) -> bool {
-    let mut direct = BTreeSet::new();
-    let mut nested = BTreeSet::new();
+    let mut direct = NameSet::new();
+    let mut nested = NameSet::new();
     for s in &program.body {
         refs_stmt(s, &mut direct, &mut nested);
     }
@@ -17600,28 +17602,48 @@ fn args_may_assign(arguments: &[crate::ast::Argument]) -> bool {
     })
 }
 
-/// The free variables of a function: names it references that are bound neither
-/// by its parameters nor its local declarations (so they come from an enclosing
-/// scope — i.e. its captures).
-///
-/// Computed once per function of a compile session's root (see `free_memo`).
-/// (An arrow's concise body is a statement list too, `ArrowBody::stmts`.)
-fn free_of_function(params: &[crate::ast::Param], body: &[Stmt]) -> BTreeSet<String> {
-    let key = free_memo::key(params, body);
-    if let Some(free) = free_memo::lookup(&key) {
-        return free;
-    }
-    let free = free_of_function_scan(params, body);
-    free_memo::record(key, &free);
-    free
+/// What one scan of a function's parameters and body finds: the names it
+/// references directly, the free variables of the functions nested in it,
+/// and its own free variables (the names of both it does not bind, so they
+/// come from an enclosing scope — its captures).
+#[derive(Debug, Default)]
+pub(crate) struct FnRefs {
+    /// Names referenced by the function's own code (markers included).
+    pub(crate) direct: NameSet,
+    /// The free variables of the functions nested in it.
+    pub(crate) nested: NameSet,
+    /// Its free variables.
+    pub(crate) free: NameSet,
 }
 
-/// [`free_of_function`] computed (the nested functions' sets come from the
-/// session memo when it has them).
-fn free_of_function_scan(params: &[crate::ast::Param], body: &[Stmt]) -> BTreeSet<String> {
+/// The [`FnRefs`] of the function with `params` and `body`: computed once
+/// per function of a compile session's root (see `free_memo`).
+/// (An arrow's concise body is a statement list too, `ArrowBody::stmts`.)
+fn fn_refs(params: &[crate::ast::Param], body: &[Stmt]) -> alloc::rc::Rc<FnRefs> {
+    let key = free_memo::key(params, body);
+    if let Some(refs) = free_memo::lookup(&key) {
+        return refs;
+    }
+    let refs = alloc::rc::Rc::new(fn_refs_scan(params, body));
+    free_memo::record(key, &refs);
+    refs
+}
+
+/// The free variables of a function (see [`FnRefs::free`]), sorted.
+fn free_of_function(params: &[crate::ast::Param], body: &[Stmt]) -> BTreeSet<String> {
+    fn_refs(params, body)
+        .free
+        .iter()
+        .map(String::from)
+        .collect()
+}
+
+/// [`fn_refs`] computed (the nested functions' sets come from the session
+/// memo when it has them).
+fn fn_refs_scan(params: &[crate::ast::Param], body: &[Stmt]) -> FnRefs {
     let bound = bound_names(params, body);
-    let mut direct = BTreeSet::new();
-    let mut nested = BTreeSet::new();
+    let mut direct = NameSet::new();
+    let mut nested = NameSet::new();
     // Parameter defaults (and the defaults inside destructuring parameters) can
     // reference enclosing names too: `(a = x) => a`.
     for p in params {
@@ -17633,23 +17655,27 @@ fn free_of_function_scan(params: &[crate::ast::Param], body: &[Stmt]) -> BTreeSe
     for s in body {
         refs_stmt(s, &mut direct, &mut nested);
     }
-    direct
-        .into_iter()
-        .chain(nested)
-        .filter(|n| !bound.contains(n))
-        .collect()
+    let mut free = NameSet::new();
+    free.extend(
+        direct
+            .iter()
+            .chain(nested.iter())
+            .filter(|n| !bound.contains(n)),
+    );
+    FnRefs {
+        direct,
+        nested,
+        free,
+    }
 }
 
 /// Opens a free-variable memo session over the statement list `body`, the
 /// root of a compilation (see `free_memo`): one scan records the free
-/// variables of every function in it.
+/// variables of every function in it, and of the root itself (as a function
+/// without parameters).
 fn free_memo_session(body: &[Stmt]) -> free_memo::Session<'_> {
     free_memo::session(body, |b| {
-        let mut direct = BTreeSet::new();
-        let mut nested = BTreeSet::new();
-        for s in b {
-            refs_stmt(s, &mut direct, &mut nested);
-        }
+        fn_refs(&[], b);
     })
 }
 
@@ -17666,26 +17692,20 @@ const DYN_EVAL_CLASS: &str = "\0dyn:evalclass";
 /// `eval` or a `with` statement anywhere in it, nested functions included (an
 /// enclosing function's bindings must be visible to the eval code too).
 fn uses_dynamic_scope(params: &[crate::ast::Param], body: &[Stmt]) -> bool {
-    let mut direct = BTreeSet::new();
-    let mut nested = BTreeSet::new();
-    for p in params {
-        refs_pattern(&p.target, &mut direct, &mut nested);
-        if let Some(d) = &p.default {
-            refs_expr(d, &mut direct, &mut nested);
-        }
-    }
-    for s in body {
-        refs_stmt(s, &mut direct, &mut nested);
-    }
+    refs_dynamic(&fn_refs(params, body))
+}
+
+/// Whether a scan found a direct `eval` or a `with` statement.
+fn refs_dynamic(refs: &FnRefs) -> bool {
     [DYN_EVAL, DYN_WITH]
         .iter()
-        .any(|m| direct.contains(*m) || nested.contains(*m))
+        .any(|m| refs.direct.contains(m) || refs.nested.contains(m))
 }
 
 /// The names a function declares (parameters + local declarations), *not*
 /// descending into nested functions.
-fn bound_names(params: &[crate::ast::Param], body: &[Stmt]) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+fn bound_names(params: &[crate::ast::Param], body: &[Stmt]) -> NameSet {
+    let mut out = NameSet::new();
     for p in params {
         pattern_names(&p.target, &mut out);
     }
@@ -17746,28 +17766,20 @@ fn stmt_can_exit_abruptly(s: &Stmt) -> bool {
 }
 
 fn captured_names(params: &[crate::ast::Param], body: &[Stmt]) -> BTreeSet<String> {
-    let bound = bound_names(params, body);
-    let mut direct = BTreeSet::new();
-    let mut nested = BTreeSet::new();
-    // A closure in a parameter default captures too: `(a, g = () => a) => …`.
-    for p in params {
-        refs_pattern(&p.target, &mut direct, &mut nested);
-        if let Some(d) = &p.default {
-            refs_expr(d, &mut direct, &mut nested);
-        }
-    }
-    for s in body {
-        refs_stmt(s, &mut direct, &mut nested);
-    }
-    bound.intersection(&nested).cloned().collect()
+    // (A closure in a parameter default captures too: `(a, g = () => a) => …`.)
+    let refs = fn_refs(params, body);
+    bound_names(params, body)
+        .into_iter()
+        .filter(|n| refs.nested.contains(n))
+        .collect()
 }
 
 /// Collects every name a binding pattern binds (`x`, `[a, ...b]`, `{k: c = 1}`).
-fn pattern_names(t: &BindingTarget, out: &mut BTreeSet<String>) {
+fn pattern_names(t: &BindingTarget, out: &mut impl NameSink) {
     use crate::ast::ArrayPatternElement;
     match t {
         BindingTarget::Ident(Ident { name, .. }) => {
-            out.insert(String::from(&**name));
+            out.add_name(&**name);
         }
         BindingTarget::Array(pat) => {
             for el in &pat.elements {
@@ -17791,7 +17803,7 @@ fn pattern_names(t: &BindingTarget, out: &mut BTreeSet<String>) {
 
 /// Collects the names declared by `s` (let/const/var/function/catch/for-head),
 /// not descending into nested functions or expressions.
-fn declared_in_stmt(s: &Stmt, out: &mut BTreeSet<String>) {
+fn declared_in_stmt(s: &Stmt, out: &mut impl NameSink) {
     let decl_target = pattern_names;
     match s {
         Stmt::Var(d) => {
@@ -17801,12 +17813,12 @@ fn declared_in_stmt(s: &Stmt, out: &mut BTreeSet<String>) {
         }
         Stmt::Function(f) => {
             if let Some(id) = &f.id {
-                out.insert(String::from(&*id.name));
+                out.add_name(&*id.name);
             }
         }
         Stmt::Class(c) => {
             if let Some(id) = &c.id {
-                out.insert(String::from(&*id.name));
+                out.add_name(&*id.name);
             }
         }
         Stmt::Block { body, .. } => {
@@ -17883,17 +17895,17 @@ fn declared_in_stmt(s: &Stmt, out: &mut BTreeSet<String>) {
 /// assignment, update or `for-in`/`for-of` target may write, anywhere in the
 /// scanned code, nested functions included (so a name only a nested
 /// function's own binding shadows counts too: conservative).
-type Writes = Option<BTreeSet<String>>;
+type Writes = Option<NameSet>;
 
-fn refs_stmt(s: &Stmt, direct: &mut BTreeSet<String>, nested: &mut BTreeSet<String>) {
+fn refs_stmt(s: &Stmt, direct: &mut NameSet, nested: &mut NameSet) {
     refs_stmt_w(s, direct, nested, &mut None);
 }
 
-fn refs_pattern(t: &BindingTarget, direct: &mut BTreeSet<String>, nested: &mut BTreeSet<String>) {
+fn refs_pattern(t: &BindingTarget, direct: &mut NameSet, nested: &mut NameSet) {
     refs_pattern_w(t, direct, nested, &mut None);
 }
 
-fn refs_expr(e: &Expr, direct: &mut BTreeSet<String>, nested: &mut BTreeSet<String>) {
+fn refs_expr(e: &Expr, direct: &mut NameSet, nested: &mut NameSet) {
     refs_expr_w(e, direct, nested, &mut None);
 }
 
@@ -17903,8 +17915,8 @@ fn nested_writes(params: &[crate::ast::Param], body: &[Stmt], w: &mut Writes) {
     if w.is_none() {
         return;
     }
-    let mut direct = BTreeSet::new();
-    let mut nested = BTreeSet::new();
+    let mut direct = NameSet::new();
+    let mut nested = NameSet::new();
     for p in params {
         refs_pattern_w(&p.target, &mut direct, &mut nested, w);
         if let Some(d) = &p.default {
@@ -17921,10 +17933,10 @@ fn nested_writes(params: &[crate::ast::Param], body: &[Stmt], w: &mut Writes) {
 /// any other form records every name it references.
 fn note_target_writes(t: &Expr, w: &mut Writes) {
     let Some(out) = w else { return };
-    fn collect(t: &Expr, out: &mut BTreeSet<String>) {
+    fn collect(t: &Expr, out: &mut NameSet) {
         match t {
             Expr::Ident(id) => {
-                out.insert(String::from(&*id.name));
+                out.add_name(&*id.name);
             }
             Expr::Array { elements, .. } => {
                 for el in elements {
@@ -17950,8 +17962,8 @@ fn note_target_writes(t: &Expr, w: &mut Writes) {
             // references, and any assignment inside them as such).
             Expr::Member { .. } => {}
             other => {
-                let mut direct = BTreeSet::new();
-                let mut nested = BTreeSet::new();
+                let mut direct = NameSet::new();
+                let mut nested = NameSet::new();
                 refs_expr(other, &mut direct, &mut nested);
                 out.extend(direct);
                 out.extend(nested);
@@ -17964,24 +17976,16 @@ fn note_target_writes(t: &Expr, w: &mut Writes) {
 /// The names code of a function with `params` and `body` may write through
 /// an assignment, update or `for-in`/`for-of` target, nested functions
 /// included (see [`Writes`]). Declarations are not writes here.
-fn written_names(params: &[crate::ast::Param], body: &[Stmt]) -> BTreeSet<String> {
-    let mut w: Writes = Some(BTreeSet::new());
+fn written_names(params: &[crate::ast::Param], body: &[Stmt]) -> NameSet {
+    let mut w: Writes = Some(NameSet::new());
     nested_writes(params, body, &mut w);
     w.unwrap_or_default()
 }
 
-fn refs_stmt_w(
-    s: &Stmt,
-    direct: &mut BTreeSet<String>,
-    nested: &mut BTreeSet<String>,
-    w: &mut Writes,
-) {
+fn refs_stmt_w(s: &Stmt, direct: &mut NameSet, nested: &mut NameSet, w: &mut Writes) {
     // Exhaustive on purpose (no `_` arm): a statement kind the scan skipped would
     // silently drop the captures of every closure inside it.
-    let block = |b: &[Stmt],
-                 direct: &mut BTreeSet<String>,
-                 nested: &mut BTreeSet<String>,
-                 w: &mut Writes| {
+    let block = |b: &[Stmt], direct: &mut NameSet, nested: &mut NameSet, w: &mut Writes| {
         b.iter().for_each(|s| refs_stmt_w(s, direct, nested, w));
     };
     match s {
@@ -18080,12 +18084,12 @@ fn refs_stmt_w(
         }
         Stmt::Labeled { body, .. } => refs_stmt_w(body, direct, nested, w),
         Stmt::With { object, body, .. } => {
-            direct.insert(String::from(DYN_WITH));
+            direct.add_name(DYN_WITH);
             refs_expr_w(object, direct, nested, w);
             refs_stmt_w(body, direct, nested, w);
         }
         Stmt::Function(f) => {
-            nested.extend(free_of_nonarrow(&f.params, &f.body));
+            nested_free_nonarrow(&f.params, &f.body, nested);
             nested_writes(&f.params, &f.body, w);
         }
         Stmt::Class(c) => refs_class_w(c, direct, nested, w),
@@ -18106,8 +18110,8 @@ fn refs_stmt_w(
 /// defaults inside destructuring targets.
 fn refs_var_decl_w(
     d: &crate::ast::VarDecl,
-    direct: &mut BTreeSet<String>,
-    nested: &mut BTreeSet<String>,
+    direct: &mut NameSet,
+    nested: &mut NameSet,
     w: &mut Writes,
 ) {
     for dr in &d.declarations {
@@ -18120,12 +18124,7 @@ fn refs_var_decl_w(
 
 /// The references inside a binding pattern: its `= default` expressions and
 /// computed keys (the bound names themselves are declarations, not references).
-fn refs_pattern_w(
-    t: &BindingTarget,
-    direct: &mut BTreeSet<String>,
-    nested: &mut BTreeSet<String>,
-    w: &mut Writes,
-) {
+fn refs_pattern_w(t: &BindingTarget, direct: &mut NameSet, nested: &mut NameSet, w: &mut Writes) {
     match t {
         BindingTarget::Ident(_) => {}
         BindingTarget::Array(pat) => {
@@ -18166,19 +18165,14 @@ fn refs_pattern_w(
 /// [`refs_expr`] for a class: the heritage and computed keys are evaluated in
 /// the enclosing scope; method bodies, field initializers and static blocks are
 /// nested functions.
-fn refs_class_w(
-    c: &crate::ast::Class,
-    direct: &mut BTreeSet<String>,
-    nested: &mut BTreeSet<String>,
-    w: &mut Writes,
-) {
-    let mut d = BTreeSet::new();
-    let mut n = BTreeSet::new();
+fn refs_class_w(c: &crate::ast::Class, direct: &mut NameSet, nested: &mut NameSet, w: &mut Writes) {
+    let mut d = NameSet::new();
+    let mut n = NameSet::new();
     refs_class_inner_w(c, &mut d, &mut n, w);
     // A direct eval anywhere in a class body sees its private names and home
     // object (see `DYN_EVAL_CLASS`).
     if d.contains(DYN_EVAL) || n.contains(DYN_EVAL) {
-        n.insert(String::from(DYN_EVAL_CLASS));
+        n.add_name(DYN_EVAL_CLASS);
     }
     direct.extend(d);
     nested.extend(n);
@@ -18186,8 +18180,8 @@ fn refs_class_w(
 
 fn refs_class_inner_w(
     c: &crate::ast::Class,
-    direct: &mut BTreeSet<String>,
-    nested: &mut BTreeSet<String>,
+    direct: &mut NameSet,
+    nested: &mut NameSet,
     w: &mut Writes,
 ) {
     use crate::ast::ClassMember;
@@ -18208,7 +18202,7 @@ fn refs_class_inner_w(
                 if let PropertyKey::Computed(e) = &m.key {
                     refs_expr_w(e, direct, nested, w);
                 }
-                nested.extend(free_of_nonarrow(&m.value.params, &m.value.body));
+                nested_free_nonarrow(&m.value.params, &m.value.body, nested);
                 nested_writes(&m.value.params, &m.value.body, w);
             }
             ClassMember::Field(f) => {
@@ -18220,8 +18214,8 @@ fn refs_class_inner_w(
                 }
                 if let Some(v) = &f.value {
                     // A field initializer's `this` is the instance.
-                    let mut inner = BTreeSet::new();
-                    let mut inner_nested = BTreeSet::new();
+                    let mut inner = NameSet::new();
+                    let mut inner_nested = NameSet::new();
                     refs_expr_w(v, &mut inner, &mut inner_nested, w);
                     inner.extend(inner_nested);
                     inner.remove(THIS_NAME);
@@ -18230,7 +18224,7 @@ fn refs_class_inner_w(
                 }
             }
             ClassMember::StaticBlock { body, .. } => {
-                nested.extend(free_of_nonarrow(&[], body));
+                nested_free_nonarrow(&[], body, nested);
                 nested_writes(&[], body, w);
             }
         }
@@ -18240,24 +18234,17 @@ fn refs_class_inner_w(
 /// Walks `e` collecting direct identifier references; for a nested function
 /// expression, collects *its* free variables into `nested` (without descending
 /// for direct refs).
-fn refs_expr_w(
-    mut e: &Expr,
-    direct: &mut BTreeSet<String>,
-    nested: &mut BTreeSet<String>,
-    w: &mut Writes,
-) {
+fn refs_expr_w(mut e: &Expr, direct: &mut NameSet, nested: &mut NameSet, w: &mut Writes) {
     // Exhaustive on purpose (no `_` arm): an expression kind the scan skipped
     // would silently drop the captures of every closure that references a name
     // only through it (`() => new C(x)`, `` () => `${x}` ``, `() => a?.b`).
-    let args = |a: &[crate::ast::Argument],
-                direct: &mut BTreeSet<String>,
-                nested: &mut BTreeSet<String>,
-                w: &mut Writes| {
-        for a in a {
-            let (crate::ast::Argument::Item(e) | crate::ast::Argument::Spread(e)) = a;
-            refs_expr_w(e, direct, nested, w);
-        }
-    };
+    let args =
+        |a: &[crate::ast::Argument], direct: &mut NameSet, nested: &mut NameSet, w: &mut Writes| {
+            for a in a {
+                let (crate::ast::Argument::Item(e) | crate::ast::Argument::Spread(e)) = a;
+                refs_expr_w(e, direct, nested, w);
+            }
+        };
     // The last child of each node is visited by looping rather than recursing,
     // so a long left-nested chain (`a + b + …`, `o.f().g()…`, `!!!…x`) costs
     // no native stack here: the parser bounds chain length by the stack that
@@ -18265,14 +18252,14 @@ fn refs_expr_w(
     loop {
         match e {
             Expr::Ident(id) => {
-                direct.insert(String::from(&*id.name));
+                direct.add_name(&*id.name);
             }
             Expr::Function(f) => {
-                nested.extend(free_of_nonarrow(&f.params, &f.body));
+                nested_free_nonarrow(&f.params, &f.body, nested);
                 nested_writes(&f.params, &f.body, w);
             }
             Expr::Arrow(a) => {
-                nested.extend(free_of_function(&a.params, a.body.stmts()));
+                nested.extend_from(&fn_refs(&a.params, a.body.stmts()).free);
                 nested_writes(&a.params, a.body.stmts(), w);
             }
             Expr::Class(c) => refs_class_w(c, direct, nested, w),
@@ -18330,7 +18317,7 @@ fn refs_expr_w(
                 // does (the `Expr::Super` arm below).
                 if matches!(&**object, Expr::Super(_)) {
                     for n in [THIS_NAME, HOME_NAME, CTOR_NAME] {
-                        direct.insert(String::from(n));
+                        direct.add_name(n);
                     }
                     break;
                 }
@@ -18353,7 +18340,7 @@ fn refs_expr_w(
                 } = e
                     && matches!(&**callee, Expr::Ident(id) if &*id.name == "eval")
                 {
-                    direct.insert(String::from(DYN_EVAL));
+                    direct.add_name(DYN_EVAL);
                 }
                 args(arguments, direct, nested, w);
                 e = callee;
@@ -18394,7 +18381,7 @@ fn refs_expr_w(
                             if let PropertyKey::Computed(e) = key {
                                 refs_expr_w(e, direct, nested, w);
                             }
-                            nested.extend(free_of_nonarrow(&value.params, &value.body));
+                            nested_free_nonarrow(&value.params, &value.body, nested);
                             nested_writes(&value.params, &value.body, w);
                         }
                     }
@@ -18411,17 +18398,17 @@ fn refs_expr_w(
             }
             // `new.target` is lexical for an arrow, like `this`.
             Expr::NewTarget(_) => {
-                direct.insert(String::from(NT_NAME));
+                direct.add_name(NT_NAME);
             }
             // `this` (and `super`, whose receiver is `this`) is a lexical reference
             // for an arrow: the hidden binding [`THIS_NAME`] of the nearest
             // non-arrow function.
             Expr::This(_) => {
-                direct.insert(String::from(THIS_NAME));
+                direct.add_name(THIS_NAME);
             }
             Expr::Super(_) => {
                 for n in [THIS_NAME, HOME_NAME, CTOR_NAME, NT_NAME, FINIT_NAME] {
-                    direct.insert(String::from(n));
+                    direct.add_name(n);
                 }
             }
         }
@@ -18597,6 +18584,13 @@ fn free_of_nonarrow(params: &[crate::ast::Param], body: &[Stmt]) -> BTreeSet<Str
     free.remove(THIS_NAME);
     free.remove(NT_NAME);
     free
+}
+
+/// Adds to `nested` the free variables of a function with its *own* `this`
+/// (see [`free_of_nonarrow`]).
+fn nested_free_nonarrow(params: &[crate::ast::Param], body: &[Stmt], nested: &mut NameSet) {
+    let refs = fn_refs(params, body);
+    nested.extend(refs.free.iter().filter(|&n| n != THIS_NAME && n != NT_NAME));
 }
 
 /// A generator function is not something the VM compiles (it cannot suspend
@@ -19629,12 +19623,12 @@ impl Compiler {
         // them strictly left to right (`param_tdz`).
         let mut param_tdz = false;
         for (i, p) in params.iter().enumerate() {
-            let mut later = BTreeSet::new();
+            let mut later = NameSet::new();
             for q in &params[i..] {
                 pattern_names(&q.target, &mut later);
             }
-            let mut direct = BTreeSet::new();
-            let mut nested = BTreeSet::new();
+            let mut direct = NameSet::new();
+            let mut nested = NameSet::new();
             refs_pattern(&p.target, &mut direct, &mut nested);
             if let Some(d) = &p.default {
                 refs_expr(d, &mut direct, &mut nested);
@@ -19653,20 +19647,22 @@ impl Compiler {
         let param_exprs = params
             .iter()
             .any(|p| p.default.is_some() || !matches!(p.target, BindingTarget::Ident(_)));
+        // One scan of the parameters and body (the session memo's, when it
+        // has this function) answers the questions below.
+        let refs = fn_refs(params, body);
+        // The field initializers' references (code of this function too).
+        let field_refs = {
+            let mut fr = FnRefs::default();
+            for e in field_defs.iter().filter_map(|fd| fd.init) {
+                refs_expr(e, &mut fr.direct, &mut fr.nested);
+            }
+            fr
+        };
         let mut cell_names = captured_names(params, body);
         // Dynamic scoping (a direct eval / `with` in this function or a nested
         // one): bindings live in host environments; `this` and `new.target`
         // stay hidden cells a nested dynamic arrow (or eval code) may need.
-        let dyn_fn = hosted
-            && (uses_dynamic_scope(params, body)
-                || field_defs.iter().filter_map(|fd| fd.init).any(|e| {
-                    let mut direct = BTreeSet::new();
-                    let mut nested = BTreeSet::new();
-                    refs_expr(e, &mut direct, &mut nested);
-                    [DYN_EVAL, DYN_WITH]
-                        .iter()
-                        .any(|m| direct.contains(*m) || nested.contains(*m))
-                }));
+        let dyn_fn = hosted && (refs_dynamic(&refs) || refs_dynamic(&field_refs));
         if dyn_fn && !is_arrow {
             cell_names.insert(String::from(THIS_NAME));
             if !is_main {
@@ -19678,18 +19674,32 @@ impl Compiler {
         // names (no reference, declaration, closure or dynamic scope reaches
         // it) can be left unmapped: only its own reads and writes could tell.
         if real_mapping {
-            let mut direct = BTreeSet::new();
-            let mut nested = BTreeSet::new();
-            for s in body {
-                refs_stmt(s, &mut direct, &mut nested);
-                declared_in_stmt(s, &mut direct);
-            }
+            // (A simple parameter list references nothing itself, so the
+            // memoized scan of parameters and body is the body's.)
+            let simple = params
+                .iter()
+                .all(|p| p.default.is_none() && matches!(p.target, BindingTarget::Ident(_)));
+            let body_refs = if simple {
+                None
+            } else {
+                let mut br = FnRefs::default();
+                for s in body {
+                    refs_stmt(s, &mut br.direct, &mut br.nested);
+                }
+                Some(br)
+            };
+            let body_refs = body_refs.as_ref().unwrap_or(&refs);
+            let declared = bound_names(&[], body);
             let mut names = BTreeSet::new();
             for p in params {
                 pattern_names(&p.target, &mut names);
             }
             for n in names {
-                if dyn_fn || direct.contains(&n) || nested.contains(&n) {
+                if dyn_fn
+                    || body_refs.direct.contains(&n)
+                    || body_refs.nested.contains(&n)
+                    || declared.contains(&n)
+                {
                     cell_names.insert(n);
                 }
             }
@@ -19697,48 +19707,28 @@ impl Compiler {
         let mut uses_new_target = false;
         // A non-arrow function whose nested arrows use `this` boxes it.
         if !is_arrow {
-            let mut direct = BTreeSet::new();
-            let mut nested = BTreeSet::new();
-            for s in body {
-                refs_stmt(s, &mut direct, &mut nested);
-            }
-            for p in params {
-                refs_pattern(&p.target, &mut direct, &mut nested);
-                if let Some(d) = &p.default {
-                    refs_expr(d, &mut direct, &mut nested);
-                }
-            }
             // A field initializer (the body of the instance-fields closure)
             // is code of this function too: an arrow in it sees this `this`.
-            for e in field_defs.iter().filter_map(|fd| fd.init) {
-                refs_expr(e, &mut direct, &mut nested);
-            }
-            if nested.contains(THIS_NAME) {
+            let nested_has = |n: &str| refs.nested.contains(n) || field_refs.nested.contains(n);
+            if nested_has(THIS_NAME) {
                 cell_names.insert(String::from(THIS_NAME));
             }
-            if nested.contains(NT_NAME) {
+            if nested_has(NT_NAME) {
                 cell_names.insert(String::from(NT_NAME));
             }
             uses_new_target = !is_main
-                && (class_ctor.is_some() || direct.contains(NT_NAME) || nested.contains(NT_NAME));
+                && (class_ctor.is_some()
+                    || refs.direct.contains(NT_NAME)
+                    || field_refs.direct.contains(NT_NAME)
+                    || nested_has(NT_NAME));
         }
         // Whether this function needs its own `arguments` object: it is not an
         // arrow (which sees its parent's) or a script body, no parameter takes the
         // name, and the body — or a nested arrow — can refer to it.
-        let (args_direct, args_nested) = {
-            let mut direct = BTreeSet::new();
-            let mut nested = BTreeSet::new();
-            for p in params {
-                refs_pattern(&p.target, &mut direct, &mut nested);
-                if let Some(d) = &p.default {
-                    refs_expr(d, &mut direct, &mut nested);
-                }
-            }
-            for s in body {
-                refs_stmt(s, &mut direct, &mut nested);
-            }
-            (direct.contains("arguments"), nested.contains("arguments"))
-        };
+        let (args_direct, args_nested) = (
+            refs.direct.contains("arguments"),
+            refs.nested.contains("arguments"),
+        );
         let uses_arguments = !is_arrow
             && !is_main
             && (args_direct || args_nested)
@@ -21442,8 +21432,8 @@ impl Compiler {
             return None;
         }
         // No write of the counter in the body (nested functions included).
-        let mut w: Writes = Some(BTreeSet::new());
-        let (mut direct, mut nested) = (BTreeSet::new(), BTreeSet::new());
+        let mut w: Writes = Some(NameSet::new());
+        let (mut direct, mut nested) = (NameSet::new(), NameSet::new());
         refs_stmt_w(body, &mut direct, &mut nested, &mut w);
         if w.is_none_or(|w| w.contains(name)) || nested.contains(name) {
             return None;
@@ -28788,8 +28778,8 @@ impl Compiler {
                             }
                         }
                         if let Some(e) = &fd.value {
-                            let mut d = BTreeSet::new();
-                            let mut n = BTreeSet::new();
+                            let mut d = NameSet::new();
+                            let mut n = NameSet::new();
                             refs_expr(e, &mut d, &mut n);
                             field_free.extend(d);
                             field_free.extend(n);
@@ -28986,9 +28976,11 @@ impl Compiler {
                         free.insert(extras.clone());
                     }
                     if let Some(e) = init {
-                        let mut d = BTreeSet::new();
-                        refs_expr(e, &mut d, &mut free);
+                        let mut d = NameSet::new();
+                        let mut n = NameSet::new();
+                        refs_expr(e, &mut d, &mut n);
                         free.extend(d);
+                        free.extend(n);
                     }
                     free.remove(THIS_NAME);
                     free.remove(NT_NAME);
@@ -29414,9 +29406,9 @@ impl Compiler {
         if names.is_empty() {
             return None;
         }
-        let (mut direct, mut nested) = (BTreeSet::new(), BTreeSet::new());
+        let (mut direct, mut nested) = (NameSet::new(), NameSet::new());
         refs_stmt(stmt, &mut direct, &mut nested);
-        let dynamic = |s: &BTreeSet<String>| {
+        let dynamic = |s: &NameSet| {
             [DYN_EVAL, DYN_WITH, DYN_EVAL_CLASS]
                 .iter()
                 .any(|k| s.contains(*k))
@@ -30670,8 +30662,8 @@ impl Compiler {
         };
         // (A direct `eval` in the head keeps running in the enclosing scope —
         // see `top_level_direct_eval_ok`.)
-        let mut direct = BTreeSet::new();
-        let mut nested = BTreeSet::new();
+        let mut direct = NameSet::new();
+        let mut nested = NameSet::new();
         refs_expr(right, &mut direct, &mut nested);
         if !self.hosted || **kind == crate::ast::VarDeclKind::Var || direct.contains("eval") {
             return self.expr(right);

@@ -9,7 +9,7 @@
 //!
 //! A *session* brackets the compilation of one borrowed root AST (a script,
 //! a module, eval code, a `Function` body). It starts by scanning the whole
-//! root once, bottom-up, recording the result of [`super::free_of_function`]
+//! root once, bottom-up, recording the result of [`super::fn_refs`]
 //! for every function node it reaches, keyed by the node's addresses (its
 //! parameter list and body). After that the session
 //! only reads: a function the scan did not record — one built later, such as a
@@ -24,8 +24,11 @@
 //! The memo is per thread; a `no_std` build has no thread-local storage and
 //! goes without it (each scan computes, as before).
 
-use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::string::String;
+#[cfg(feature = "std")]
+use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
+
+use super::FnRefs;
 
 /// A function node's identity: the addresses and lengths of its parameter
 /// list and body. (Two nodes with an empty parameter list *and* an empty body
@@ -44,20 +47,20 @@ pub(super) fn key(params: &[crate::ast::Param], body: &[crate::ast::Stmt]) -> Ke
 
 #[cfg(feature = "std")]
 mod imp {
-    use super::{BTreeMap, BTreeSet, Key, String};
+    use super::{BTreeMap, FnRefs, Key, Rc};
     use core::cell::RefCell;
 
     struct Session {
         /// Recording (the opening scan), or only reading.
         filling: bool,
-        map: BTreeMap<Key, BTreeSet<String>>,
+        map: BTreeMap<Key, Rc<FnRefs>>,
     }
 
     std::thread_local! {
         static SESSIONS: RefCell<alloc::vec::Vec<Session>> = const { RefCell::new(alloc::vec::Vec::new()) };
     }
 
-    pub(in crate::nbvm) fn lookup(k: &Key) -> Option<BTreeSet<String>> {
+    pub(in crate::nbvm) fn lookup(k: &Key) -> Option<Rc<FnRefs>> {
         SESSIONS.with(|s| {
             s.borrow()
                 .iter()
@@ -66,12 +69,12 @@ mod imp {
         })
     }
 
-    pub(in crate::nbvm) fn record(k: Key, v: &BTreeSet<String>) {
+    pub(in crate::nbvm) fn record(k: Key, v: &Rc<FnRefs>) {
         SESSIONS.with(|s| {
             if let Some(top) = s.borrow_mut().last_mut()
                 && top.filling
             {
-                top.map.insert(k, v.clone());
+                top.map.insert(k, Rc::clone(v));
             }
         });
     }
@@ -102,11 +105,11 @@ mod imp {
 
 #[cfg(not(feature = "std"))]
 mod imp {
-    use super::{BTreeSet, Key, String};
-    pub(in crate::nbvm) fn lookup(_: &Key) -> Option<BTreeSet<String>> {
+    use super::{FnRefs, Key, Rc};
+    pub(in crate::nbvm) fn lookup(_: &Key) -> Option<Rc<FnRefs>> {
         None
     }
-    pub(in crate::nbvm) fn record(_: Key, _: &BTreeSet<String>) {}
+    pub(in crate::nbvm) fn record(_: Key, _: &Rc<FnRefs>) {}
     pub(in crate::nbvm) fn open() {}
     pub(in crate::nbvm) fn filled() {}
     pub(in crate::nbvm) fn close() {}
