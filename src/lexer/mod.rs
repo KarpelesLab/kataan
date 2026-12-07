@@ -1252,10 +1252,8 @@ impl<'src> Lexer<'src> {
             self.cur_had_escape = true;
             return Ok(TokenKind::Identifier);
         }
-        // An escape-free identifier is by definition all `IdentifierPart` code
-        // points, none of which is a surrogate — so this is always valid UTF-8.
-        let text = crate::wtf8::as_str(&self.bytes[start..self.pos]).unwrap_or("");
-        Ok(match Keyword::from_str(text) {
+        // (Keywords are ASCII: matched on the bytes, no UTF-8 check.)
+        Ok(match Keyword::from_bytes(&self.bytes[start..self.pos]) {
             Some(kw) => TokenKind::Keyword(kw),
             None => TokenKind::Identifier,
         })

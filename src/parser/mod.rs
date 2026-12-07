@@ -113,6 +113,9 @@ pub struct Parser<'src> {
     /// raw bytes lets a literal's value (notably a regex literal's `source`)
     /// round-trip them instead of being folded to U+FFFD at the boundary.
     source: &'src [u8],
+    /// The program text as `str` when it is UTF-8 (no lone surrogate): an
+    /// identifier's text is sliced from it without checking it again.
+    source_str: Option<&'src str>,
     tokens: Vec<Token>,
     /// For each `(` token, the index of its matching `)` (`u32::MAX` if
     /// none), built the first time an arrow-head lookahead scans far (see
@@ -202,16 +205,26 @@ impl<'src> Parser<'src> {
     /// Like [`Parser::new`] but for the given goal — a `module` parser lexes
     /// without the script-only Annex B HTML-like comments.
     pub fn with_goal(source: &'src str, module: bool) -> Result<Self> {
-        Self::with_goal_bytes(source.as_bytes(), module)
+        Self::with_goal_parts(source.as_bytes(), Some(source), module)
     }
 
     /// Like [`Parser::with_goal`] but over **WTF-8** program-text bytes — the
     /// lossless entry point for source that came from a JS string (`eval`, the
     /// `Function` constructor), which may contain lone surrogates.
     pub fn with_goal_bytes(source: &'src [u8], module: bool) -> Result<Self> {
+        Self::with_goal_parts(source, core::str::from_utf8(source).ok(), module)
+    }
+
+    /// The parser over `source`, which is `source_str` when that is given.
+    fn with_goal_parts(
+        source: &'src [u8],
+        source_str: Option<&'src str>,
+        module: bool,
+    ) -> Result<Self> {
         let tokens = Lexer::with_goal_bytes(source, module).tokenize()?;
         Ok(Self {
             source,
+            source_str,
             tokens,
             paren_close: core::cell::OnceCell::new(),
             pos: 0,
@@ -330,11 +343,23 @@ impl<'src> Parser<'src> {
     /// allocates. Use this everywhere an identifier *name* is read so that, e.g.
     /// `a` and `a` denote the same binding/property.
     fn ident_name(&self, tok: Token) -> alloc::borrow::Cow<'src, str> {
-        let text = tok.ascii_text(self.source);
+        let text = self.token_str(tok);
         if tok.had_escape {
             alloc::borrow::Cow::Owned(cook::identifier_name(text))
         } else {
             alloc::borrow::Cow::Borrowed(text)
+        }
+    }
+
+    /// The source text of `tok`, a token that cannot contain a surrogate
+    /// (see [`Token::ascii_text`]).
+    #[inline]
+    fn token_str(&self, tok: Token) -> &'src str {
+        match self.source_str {
+            Some(s) => s
+                .get(tok.span.start as usize..tok.span.end as usize)
+                .unwrap_or(""),
+            None => tok.ascii_text(self.source),
         }
     }
 
@@ -370,7 +395,7 @@ impl<'src> Parser<'src> {
     /// The cooked name of a `PrivateName` token (`#x`): the text after the `#`,
     /// with any `\u` escapes decoded.
     fn private_name(&self, tok: Token) -> Box<str> {
-        let text = &tok.ascii_text(self.source)[1..]; // drop leading `#`
+        let text = &self.token_str(tok)[1..]; // drop leading `#`
         if tok.had_escape {
             cook::identifier_name(text).into()
         } else {

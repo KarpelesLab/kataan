@@ -394,7 +394,7 @@ impl<'src> Parser<'src> {
     /// and not itself `using`; a bare `using` (e.g. `using;`, `using = 1`,
     /// `using\n x`) remains an ordinary identifier expression.
     fn at_using_decl(&self) -> bool {
-        self.peek_tok().ascii_text(self.source) == "using"
+        self.peek_tok().text(self.source) == b"using"
             && !self.nth_newline(1)
             && self.nth_is_binding_ident(1)
     }
@@ -407,7 +407,7 @@ impl<'src> Parser<'src> {
             && self
                 .tokens
                 .get(self.pos + 1)
-                .is_some_and(|t| t.ascii_text(self.source) == "using")
+                .is_some_and(|t| t.text(self.source) == b"using")
             && !self.nth_newline(2)
             && self.nth_is_binding_ident(2)
     }
@@ -461,7 +461,7 @@ impl<'src> Parser<'src> {
     fn nth_is_named(&self, n: usize, name: &str) -> bool {
         self.tokens
             .get(self.pos + n)
-            .is_some_and(|t| t.ascii_text(self.source) == name)
+            .is_some_and(|t| t.text(self.source) == name.as_bytes())
     }
 
     /// Whether the token `n` ahead is a `BindingIdentifier` that may follow
@@ -491,7 +491,7 @@ impl<'src> Parser<'src> {
             TokenKind::Identifier => self
                 .tokens
                 .get(self.pos + n)
-                .is_some_and(|t| t.ascii_text(self.source) != "using"),
+                .is_some_and(|t| t.text(self.source) != b"using"),
             TokenKind::Keyword(kw) => self.keyword_is_binding_ident(kw),
             _ => false,
         }
@@ -922,7 +922,7 @@ impl<'src> Parser<'src> {
         // (`async (of) => …`) used as a classic-`for` initializer; the following
         // `=>` disambiguates it, so it is not the forbidden `for-of` LHS.
         if !is_await
-            && self.peek_tok().ascii_text(self.source) == "async"
+            && self.peek_tok().text(self.source) == b"async"
             && self.nth_is_named(1, "of")
             && self.nth_kind(2) != TokenKind::Arrow
         {
