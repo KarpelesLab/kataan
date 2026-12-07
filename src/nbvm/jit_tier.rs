@@ -2943,14 +2943,10 @@ pub(crate) fn site_regs(site: u64, regs: u64) -> u64 {
         return w;
     }
     let body = if site & 3 == 3 {
-        usize::try_from(site & !3).ok().and_then(|cache| {
-            BODIES.with(|b| {
-                b.borrow()
-                    .values()
-                    .filter_map(|e| e.2.upgrade())
-                    .find(|j| j.cache_site_pc(cache).is_some())
-            })
-        })
+        usize::try_from(site & !3)
+            .ok()
+            .and_then(cache_body)
+            .map(|b| b.1)
     } else if site & 1 == 1 {
         usize::try_from(site & !1)
             .ok()
@@ -2967,19 +2963,48 @@ pub(crate) fn site_regs(site: u64, regs: u64) -> u64 {
 /// in (as [`resolve_op_site`]'s): the registered body owning that cache,
 /// at the site's op. `None` for a cache of no registered body.
 pub(crate) fn resolve_cache_site(cache: usize) -> Option<alloc::vec::Vec<(u32, usize)>> {
-    let bodies: alloc::vec::Vec<(u32, Rc<crate::jit::JitProto>)> = BODIES.with(|b| {
+    let (func, j, pc) = cache_body(cache)?;
+    let mut chain = j.inline_chain(pc);
+    if let Some(last) = chain.last_mut() {
+        last.0 = func;
+    }
+    Some(chain)
+}
+
+std::thread_local! {
+    /// [`cache_body`]'s last answer: the cache address, the body's key in
+    /// [`BODIES`] and the site's pc.
+    static LAST_CACHE: core::cell::Cell<(usize, usize, usize)> =
+        const { core::cell::Cell::new((0, 0, 0)) };
+}
+
+/// The registered body owning the property site whose inline cache is at
+/// `cache`: its function, the body and the site's pc (the last answer
+/// remembered: a capture asks about one site several times, and a throwing
+/// loop about the same one each time).
+fn cache_body(cache: usize) -> Option<(u32, Rc<crate::jit::JitProto>, usize)> {
+    let (c, lo, pc) = LAST_CACHE.with(core::cell::Cell::get);
+    if c == cache
+        && let Some((func, j)) = BODIES.with(|b| {
+            b.borrow()
+                .get(&lo)
+                .and_then(|e| Some((e.1, e.2.upgrade()?)))
+        })
+        && j.cache_site_pc(cache) == Some(pc)
+    {
+        return Some((func, j, pc));
+    }
+    let bodies: alloc::vec::Vec<(usize, u32, Rc<crate::jit::JitProto>)> = BODIES.with(|b| {
         b.borrow()
-            .values()
-            .filter_map(|e| Some((e.1, e.2.upgrade()?)))
+            .iter()
+            .filter_map(|(&lo, e)| Some((lo, e.1, e.2.upgrade()?)))
             .collect()
     });
-    bodies.into_iter().find_map(|(func, j)| {
-        let mut chain = j.inline_chain(j.cache_site_pc(cache)?);
-        if let Some(last) = chain.last_mut() {
-            last.0 = func;
-        }
-        Some(chain)
-    })
+    let (lo, func, j, pc) = bodies
+        .into_iter()
+        .find_map(|(lo, func, j)| Some((lo, func, j.clone(), j.cache_site_pc(cache)?)))?;
+    LAST_CACHE.with(|l| l.set((cache, lo, pc)));
+    Some((func, j, pc))
 }
 
 /// An inlined activation as a stack trace shows it ([`site_frames`]).
@@ -3020,16 +3045,7 @@ pub(crate) fn site_frames(
     regs: u64,
 ) -> Option<alloc::vec::Vec<(u32, usize, [NanBox; 4])>> {
     let (own, j, pc) = if site & 3 == 3 {
-        let cache = usize::try_from(site & !3).ok()?;
-        let bodies: alloc::vec::Vec<(u32, Rc<crate::jit::JitProto>)> = BODIES.with(|b| {
-            b.borrow()
-                .values()
-                .filter_map(|e| Some((e.1, e.2.upgrade()?)))
-                .collect()
-        });
-        bodies
-            .into_iter()
-            .find_map(|(func, j)| Some((func, j.clone(), j.cache_site_pc(cache)?)))?
+        cache_body(usize::try_from(site & !3).ok()?)?
     } else {
         let addr = usize::try_from(site & !1).ok()?;
         let (lo, _, func, j) = registered_body(addr)?;

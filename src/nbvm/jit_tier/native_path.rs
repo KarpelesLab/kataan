@@ -34,7 +34,8 @@ struct Entry {
     records: usize,
     window: u64,
     top: u64,
-    body: *const crate::jit::JitProto,
+    /// The body's bytecode address (its key in [`BODIES`]).
+    body: usize,
 }
 
 std::thread_local! {
@@ -61,7 +62,7 @@ pub(super) fn note_entry(
             records,
             window,
             top,
-            body: core::ptr::from_ref(body),
+            body: body.bytecode_span().map_or(0, |s| s.0),
         });
         e.len() - 1
     })
@@ -232,36 +233,48 @@ pub(crate) fn native_path(
         return None;
     }
     let me = core::ptr::from_ref(realm) as usize;
-    // (The innermost one of the record's function: an activation a host
-    // call entered with no record of its own counts as its caller's.)
-    let bodies = bodies_of(outer);
-    let ours = |x: &Entry| bodies.iter().any(|j| core::ptr::eq(Rc::as_ptr(j), x.body));
-    let entry = ENTRIES.with(|e| {
-        e.borrow()
-            .iter()
-            .rev()
-            .find(|x| x.realm == me && x.records == record + 1 && ours(x))
-            .copied()
-    });
-    let entry = entry?;
     let target = if regs & 2 != 0 {
         Target::Below(regs & !7)
     } else {
         Target::Window(regs)
     };
-    let own = Path {
+    let own = |entry: &Entry| Path {
         window: entry.window,
         steps: Vec::new(),
     };
+    // The innermost activation entered as the record's: the op's own when
+    // it runs there (the common case, told without a lookup).
+    let first = ENTRIES.with(|e| {
+        e.borrow()
+            .iter()
+            .rev()
+            .find(|x| x.realm == me && x.records == record + 1)
+            .copied()
+    })?;
     match target {
-        Target::Window(w) if w == entry.window => return (outer == inner).then_some(own),
-        Target::Window(w) if w < entry.top => return None,
-        Target::Below(t) if t <= entry.top => return (outer == inner).then_some(own),
+        Target::Window(w) if w == first.window => return (outer == inner).then(|| own(&first)),
+        Target::Below(t) if t <= first.top && outer == inner => return Some(own(&first)),
         _ => {}
     }
-    let body = bodies
-        .into_iter()
-        .find(|j| core::ptr::eq(Rc::as_ptr(j), entry.body))?;
+    // (Else the innermost one of the record's function: an activation a
+    // host call entered with no record of its own counts as its caller's.)
+    let func_of_body = |lo: usize| BODIES.with(|b| b.borrow().get(&lo).map(|e| e.1));
+    let entry = ENTRIES.with(|e| {
+        e.borrow()
+            .iter()
+            .rev()
+            .find(|x| {
+                x.realm == me && x.records == record + 1 && func_of_body(x.body) == Some(outer)
+            })
+            .copied()
+    })?;
+    match target {
+        Target::Window(w) if w == entry.window => return (outer == inner).then(|| own(&entry)),
+        Target::Window(w) if w < entry.top => return None,
+        Target::Below(t) if t <= entry.top => return (outer == inner).then(|| own(&entry)),
+        _ => {}
+    }
+    let body = BODIES.with(|b| b.borrow().get(&entry.body).and_then(|e| e.2.upgrade()))?;
     let hdrs = headers();
     let mut steps = Vec::new();
     let mut budget = 4096u32;
@@ -276,7 +289,7 @@ pub(crate) fn native_path(
         Some(window) => Some(Path { window, steps }),
         // (Below the top: no native activation of the op's function fits,
         // so the op is the record's own.)
-        None if matches!(target, Target::Below(_)) && outer == inner => Some(own),
+        None if matches!(target, Target::Below(_)) && outer == inner => Some(own(&entry)),
         None => None,
     }
 }
