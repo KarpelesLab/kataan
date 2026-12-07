@@ -16802,7 +16802,7 @@ fn uses_dynamic_code(program: &Program) -> bool {
     }
     ["eval", "Function"]
         .iter()
-        .any(|name| direct.contains(*name) || nested.contains(*name))
+        .any(|name| direct.contains(name) || nested.contains(name))
 }
 
 /// The function a declaration statement declares, looking through labels: a
@@ -17783,7 +17783,7 @@ fn pattern_names(t: &BindingTarget, out: &mut impl NameSink) {
     use crate::ast::ArrayPatternElement;
     match t {
         BindingTarget::Ident(Ident { name, .. }) => {
-            out.add_name(&**name);
+            out.add_name(name);
         }
         BindingTarget::Array(pat) => {
             for el in &pat.elements {
@@ -17817,12 +17817,12 @@ fn declared_in_stmt(s: &Stmt, out: &mut impl NameSink) {
         }
         Stmt::Function(f) => {
             if let Some(id) = &f.id {
-                out.add_name(&*id.name);
+                out.add_name(&id.name);
             }
         }
         Stmt::Class(c) => {
             if let Some(id) = &c.id {
-                out.add_name(&*id.name);
+                out.add_name(&id.name);
             }
         }
         Stmt::Block { body, .. } => {
@@ -17940,7 +17940,7 @@ fn note_target_writes(t: &Expr, w: &mut Writes) {
     fn collect(t: &Expr, out: &mut NameSet) {
         match t {
             Expr::Ident(id) => {
-                out.add_name(&*id.name);
+                out.add_name(&id.name);
             }
             Expr::Array { elements, .. } => {
                 for el in elements {
@@ -18256,7 +18256,7 @@ fn refs_expr_w(mut e: &Expr, direct: &mut NameSet, nested: &mut NameSet, w: &mut
     loop {
         match e {
             Expr::Ident(id) => {
-                direct.add_name(&*id.name);
+                direct.add_name(&id.name);
             }
             Expr::Function(f) => {
                 nested_free_nonarrow(&f.params, &f.body, nested);
@@ -29419,7 +29419,7 @@ impl Compiler {
         let dynamic = |s: &NameSet| {
             [DYN_EVAL, DYN_WITH, DYN_EVAL_CLASS]
                 .iter()
-                .any(|k| s.contains(*k))
+                .any(|k| s.contains(k))
         };
         if dynamic(&direct) || dynamic(&nested) {
             return None;
