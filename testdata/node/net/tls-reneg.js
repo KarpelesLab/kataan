@@ -3,7 +3,9 @@
 // it), over a TLS socket and over a wrapped stream; the server's limits
 // (tls.CLIENT_RENEG_LIMIT / CLIENT_RENEG_WINDOW, ERR_TLS_SESSION_ATTACK on
 // the server socket), disableRenegotiation() (ERR_TLS_RENEGOTIATION_DISABLED)
-// and argument checks. Each case logs both ends and prints once both are
+// and argument checks; renegotiate()'s requestCert / rejectUnauthorized (a
+// server judging the certificate the renegotiation leaves it with by them, a
+// client keeping its own checks). Each case logs both ends and prints once both are
 // closed, so the output does not depend on which side's events come first.
 const tls = require('tls');
 const net = require('net');
@@ -15,6 +17,9 @@ const read = (f) => fs.readFileSync(path.join(dir, f));
 const key = read('key.pem');
 const cert = read('cert.pem');
 const ca = read('ca-cert.pem');
+const clientCa = read('client-ca-cert.pem');
+const clientKey = read('client-key.pem');
+const clientCert = read('client-cert.pem');
 
 function listen(server) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -23,7 +28,7 @@ function listen(server) {
 // One connection to a TLS 1.2 server; `onServer(s, log, finish)` and
 // `onClient(c, log, finish)` drive each end, `finish()` ends that side's
 // part. Prints the server's log, then the client's.
-function run(label, serverOpts, onServer, onClient, wrap) {
+function run(label, serverOpts, onServer, onClient, wrap, clientOpts) {
   return new Promise((resolve) => {
     const serverLog = [];
     const clientLog = [];
@@ -54,7 +59,7 @@ function run(label, serverOpts, onServer, onClient, wrap) {
       server.on('tlsClientError', (e) => { serverLog.push('tlsClientError ' + e.code); done(); });
     }
     listen(server).then((port) => {
-      const connectOpts = { servername: 'localhost', ca };
+      const connectOpts = { servername: 'localhost', ca, ...clientOpts };
       let c;
       const start = () => {
         let secure = 0;
@@ -222,5 +227,54 @@ function clientRenegotiates(c, log) {
     c.destroy();
     log.push('destroyed renegotiate ' + c.renegotiate({}, () => log.push('callback after destroy')));
   });
+  // renegotiate()'s certificate options. A server's: it judges the client
+  // certificate the renegotiation leaves it with by them (and Node 22's
+  // server-initiated renegotiation resumes the session, so it asks for no
+  // new certificate: one asked for on demand is not there).
+  const who = (s) => {
+    const p = s.getPeerCertificate();
+    return 'authorized ' + s.authorized + ' ' + s.authorizationError + ' peer ' +
+      (p && p.subject ? p.subject.CN : p && Object.keys(p).length === 0 ? 'none' : String(p));
+  };
+  const serverRenegotiates = (options) => (s, log) => {
+    log.push('before ' + who(s));
+    s.setEncoding('utf8');
+    s.on('data', (d) => {
+      log.push('data ' + JSON.stringify(d));
+      const r = s.renegotiate(options, (err) => {
+        log.push('renegotiate callback ' + err + ' ' + who(s) + ' destroyed ' + s.destroyed);
+        if (!s.destroyed) s.end('done');
+      });
+      log.push('renegotiate ' + JSON.stringify(options) + ' ' + r);
+    });
+  };
+  const clientWrites = (c, log) => {
+    let connects = 0;
+    c.on('secureConnect', () => log.push('secureConnect #' + ++connects));
+    c.setEncoding('utf8');
+    c.on('data', (d) => log.push('data ' + JSON.stringify(d)));
+    c.on('end', () => log.push('end'));
+    c.write('hello');
+  };
+  const withCert = { key: clientKey, cert: clientCert };
+  await run('on-demand', { ca: clientCa }, serverRenegotiates({ requestCert: true, rejectUnauthorized: false }),
+    clientWrites, false, withCert);
+  await run('required', { ca: clientCa }, serverRenegotiates({ requestCert: true }), clientWrites);
+  await run('stop-asking', { ca: clientCa, requestCert: true }, serverRenegotiates({ requestCert: false }),
+    clientWrites, false, withCert);
+  await run('reject-later', { ca: clientCa, requestCert: true, rejectUnauthorized: false },
+    serverRenegotiates({ rejectUnauthorized: true }), clientWrites);
+  await run('keep', { ca: clientCa, requestCert: true }, serverRenegotiates({}), clientWrites, false, withCert);
+  // A client's: its checks stay those it connected with.
+  await run('client-options', {}, (s, log) => {
+    s.resume();
+    s.on('end', () => s.end());
+  }, (c, log) => {
+    log.push('before ' + c.authorized + ' ' + c.authorizationError);
+    c.renegotiate({ rejectUnauthorized: true, requestCert: true }, (err) => {
+      log.push('renegotiate callback ' + err + ' ' + c.authorized + ' ' + c.authorizationError);
+      c.end();
+    });
+  }, false, { ca: undefined, rejectUnauthorized: false });
   console.log('done');
 })();

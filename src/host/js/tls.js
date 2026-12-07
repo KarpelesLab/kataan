@@ -190,11 +190,17 @@ inherit(TLSSocket, net.Socket);
 TLSSocket.prototype._onSecure = function (info) {
   if (this._secured) {
     // A renegotiation completed: the session's details may have changed
-    // (a client certificate asked for on demand).
+    // (a client certificate asked for on demand). A server judges the
+    // client's certificate as after the first handshake, under the
+    // `requestCert` / `rejectUnauthorized` its renegotiate() set (as Node:
+    // `authorized` is never taken back, `authorizationError` never cleared).
     this._info = info;
-    if (this._isServer && this._requestCert && info.cert && !this.authorized) {
-      this.authorized = true;
-      this.authorizationError = null;
+    if (this._isServer && this._requestCert) {
+      if (info.cert) this.authorized = true;
+      else {
+        this.authorizationError = "UNABLE_TO_GET_ISSUER_CERT";
+        if (this._rejectUnauthorized) this.destroy();
+      }
     }
     this.emit("secure");
     return;
@@ -225,9 +231,10 @@ TLSSocket.prototype._onSecure = function (info) {
     if (!verify) this.authorizationError = "UNABLE_TO_VERIFY_LEAF_SIGNATURE";
     this.servername = this._tlsOptions && this._tlsOptions.sni ? this._tlsOptions.sni : false;
     // (Node's `secureConnect` comes from a `secure` listener tls.connect
-    // adds first: a listener added from it waits for the next `secure`.)
+    // adds first: a listener added from it waits for the next `secure`.
+    // It stays, so every renegotiation emits `secureConnect` again.)
     var self = this;
-    this.prependOnceListener("secure", function () { self.emit("secureConnect"); });
+    this.prependListener("secure", function () { self.emit("secureConnect"); });
     this.emit("secure");
   }
 };
@@ -429,13 +436,20 @@ function argType(name, what, v) {
 }
 // TLS 1.2 renegotiation: a client sends a new hello, a server asks the
 // client for one; `cb` runs on the next 'secure' (the handshake done).
-// (purecrypto fixes a connection's certificate checks when it starts, so
-// `options.requestCert` / `rejectUnauthorized` change nothing here; a
-// server's `requestCert` asks for a certificate on every handshake.)
+// `options.requestCert` / `rejectUnauthorized` replace the socket's own, as
+// in Node: a server judges the certificate the renegotiation leaves it with
+// by them (`authorizationError`, destroyed when it must reject); a client's
+// checks are those it connected with either way. (What the handshake asks
+// for is fixed when the connection starts — purecrypto has no way to change
+// it — so a server whose renegotiation asks for a certificate gets none,
+// which is also what Node 22 gets when the client resumes its session, its
+// default; see ROADMAP §4.5.)
 TLSSocket.prototype.renegotiate = function renegotiate(options, cb) {
   if (options === null || typeof options !== "object") throw argType("options", "of type object", options);
   if (cb !== undefined && typeof cb !== "function") throw argType("callback", "of type function", cb);
   if (this.destroyed) return;
+  if (options.requestCert !== undefined) this._requestCert = !!options.requestCert;
+  if (options.rejectUnauthorized !== undefined) this._rejectUnauthorized = !!options.rejectUnauthorized;
   var err = null;
   if (this._info && this._info.protocol === "TLSv1.3") {
     // (TLS 1.3 has no renegotiation; OpenSSL refuses it so.)

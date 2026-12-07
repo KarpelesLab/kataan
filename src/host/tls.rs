@@ -326,9 +326,15 @@ impl Tuning {
         // purecrypto insists on), both ways, as in Node. Node's own limit on
         // client-initiated ones (`tls.CLIENT_RENEG_LIMIT` per
         // `CLIENT_RENEG_WINDOW`) is applied by the JavaScript side, which
-        // hears of every handshake a client starts.
-        b = b
-            .renegotiation(purecrypto::tls::RenegotiationPolicy::enabled().with_client_limit(None));
+        // hears of every handshake a client starts. As OpenSSL, a peer may
+        // present another certificate on a renegotiation (its chain is
+        // verified in full all the same; the Extended Master Secret is what
+        // stops a renegotiation being spliced onto another connection).
+        b = b.renegotiation(
+            purecrypto::tls::RenegotiationPolicy::enabled()
+                .with_client_limit(None)
+                .with_peer_certificate_change(true),
+        );
         // (Node's default list, in its order, so a suite is picked as
         // OpenSSL would — servers follow the client unless told otherwise.)
         let all: Vec<u16> = SUITES.iter().map(|s| s.0).collect();

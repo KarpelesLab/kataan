@@ -101,4 +101,63 @@ args client: throws ERR_INVALID_ARG_TYPE The "options" argument must be of type 
 args client: throws ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received null
 args client: destroyed renegotiate undefined
 args client: secure #1 null
+on-demand server: before authorized false null peer none
+on-demand server: data "hello"
+on-demand server: renegotiate {"requestCert":true,"rejectUnauthorized":false} true
+on-demand server: secure #1 TLSv1.2
+on-demand server: renegotiate callback null authorized false UNABLE_TO_GET_ISSUER_CERT peer none destroyed false
+on-demand client: secureConnect TLSv1.2 {"type":"ECDH","name":"X25519","size":253}
+on-demand client: secure #1 TLSv1.2
+on-demand client: secureConnect #1
+on-demand client: secure #2 TLSv1.2
+on-demand client: data "done"
+on-demand client: end
+required server: before authorized false null peer none
+required server: data "hello"
+required server: renegotiate {"requestCert":true} true
+required server: secure #1 null
+required server: renegotiate callback null authorized false UNABLE_TO_GET_ISSUER_CERT peer null destroyed true
+required client: secureConnect TLSv1.2 {"type":"ECDH","name":"X25519","size":253}
+required client: secure #1 TLSv1.2
+required client: secureConnect #1
+required client: secure #2 TLSv1.2
+required client: end
+stop-asking server: before authorized true null peer Kataan Test Client
+stop-asking server: data "hello"
+stop-asking server: renegotiate {"requestCert":false} true
+stop-asking server: secure #1 TLSv1.2
+stop-asking server: renegotiate callback null authorized true null peer Kataan Test Client destroyed false
+stop-asking client: secureConnect TLSv1.2 {"type":"ECDH","name":"X25519","size":253}
+stop-asking client: secure #1 TLSv1.2
+stop-asking client: secureConnect #1
+stop-asking client: secure #2 TLSv1.2
+stop-asking client: data "done"
+stop-asking client: end
+reject-later server: before authorized false UNABLE_TO_GET_ISSUER_CERT peer none
+reject-later server: data "hello"
+reject-later server: renegotiate {"rejectUnauthorized":true} true
+reject-later server: secure #1 null
+reject-later server: renegotiate callback null authorized false UNABLE_TO_GET_ISSUER_CERT peer null destroyed true
+reject-later client: secureConnect TLSv1.2 {"type":"ECDH","name":"X25519","size":253}
+reject-later client: secure #1 TLSv1.2
+reject-later client: secureConnect #1
+reject-later client: secure #2 TLSv1.2
+reject-later client: end
+keep server: before authorized true null peer Kataan Test Client
+keep server: data "hello"
+keep server: renegotiate {} true
+keep server: secure #1 TLSv1.2
+keep server: renegotiate callback null authorized true null peer Kataan Test Client destroyed false
+keep client: secureConnect TLSv1.2 {"type":"ECDH","name":"X25519","size":253}
+keep client: secure #1 TLSv1.2
+keep client: secureConnect #1
+keep client: secure #2 TLSv1.2
+keep client: data "done"
+keep client: end
+client-options server: secure #1 TLSv1.2
+client-options client: secureConnect TLSv1.2 {"type":"ECDH","name":"X25519","size":253}
+client-options client: before false UNABLE_TO_VERIFY_LEAF_SIGNATURE
+client-options client: secure #1 TLSv1.2
+client-options client: secure #2 TLSv1.2
+client-options client: renegotiate callback null false UNABLE_TO_VERIFY_LEAF_SIGNATURE
 done
