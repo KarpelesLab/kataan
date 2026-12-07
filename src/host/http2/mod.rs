@@ -192,8 +192,10 @@ fn options_from(cx: &mut Ctx<'_>, o: NanBox) -> Result<Options, NanBox> {
         };
     }
     if let Some(n) = num(cx, "maxSessionMemory")? {
-        // (In megabytes.)
-        opts.max_session_memory = (n.max(1.0) * 1_048_576.0) as usize;
+        // (In megabytes of 10^6 octets, a whole number of them: Node keeps
+        // the option in a 32-bit integer.)
+        let mb = n.clamp(1.0, f64::from(u32::MAX)).floor() as usize;
+        opts.max_session_memory = mb.saturating_mul(1_000_000);
     }
     if let Some(n) = num(cx, "maxSessionRejectedStreams")? {
         opts.max_rejected_streams = n.clamp(0.0, f64::from(u32::MAX)) as u32;
@@ -463,8 +465,9 @@ fn trailers(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     Ok(cx.boolean(ok))
 }
 
-/// `data(session, id, bytes, end)` → `true` (all framed), `false` (a
-/// drain event follows), `null` (the stream is gone or ended).
+/// `data(session, id, bytes, end)` → `false` (queued for the next `send`;
+/// a drain event follows once it is all framed), `true` (nothing to queue),
+/// `null` (the stream is gone or ended).
 fn data(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let s = session(cx, arg(a, 0))?;
     let id = u32_arg(cx, arg(a, 1))?;
@@ -475,6 +478,21 @@ fn data(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
         Some(b) => cx.boolean(b),
         None => cx.null(),
     })
+}
+
+/// `send(session)`: frames the queued data, END_STREAMs and trailers (the
+/// embedder's scheduled write).
+fn send(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
+    let s = session(cx, arg(a, 0))?;
+    s.borrow_mut().send();
+    Ok(cx.undefined())
+}
+
+/// `sendPending(session)` → whether a [`send`] has something to frame.
+fn send_pending(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
+    let s = session(cx, arg(a, 0))?;
+    let p = s.borrow().send_pending();
+    Ok(cx.boolean(p))
 }
 
 /// `rst(session, id, code)`.
@@ -560,7 +578,7 @@ fn state(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
         ("effectiveRecvDataLength", f64::from(s.conn_recv_unacked())),
         ("nextStreamID", f64::from(s.next_stream_id())),
         ("localWindowSize", s.conn_recv_window() as f64),
-        ("lastProcStreamID", f64::from(s.last_peer_id())),
+        ("lastProcStreamID", f64::from(s.last_proc_id())),
         ("remoteWindowSize", s.conn_send_window() as f64),
         ("outboundQueueSize", s.queued() as f64),
         ("deflateDynamicTableSize", s.deflate_table_size() as f64),
@@ -618,7 +636,9 @@ fn set_local_window_size(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
 /// Installs the primitives as the `http2` object of the module registry's
 /// host object `h`.
 pub(super) fn install(cx: &mut Ctx<'_>, h: Handle) {
-    let prims: [(&str, Prim); 20] = [
+    let prims: [(&str, Prim); 22] = [
+        ("send", send),
+        ("sendPending", send_pending),
         ("pushPromise", push_promise),
         ("altsvc", altsvc),
         ("origin", origin),

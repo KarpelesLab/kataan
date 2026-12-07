@@ -170,6 +170,28 @@ function describe(v) {
 function argType(name, expected, v) {
   return nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "' + name + '" argument must be ' + expected + ". Received " + describe(v));
 }
+// A property's type error ("The "options.x" property must be ...").
+function propType(name, expected, v) {
+  return nodeError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "' + name + '" property must be ' + expected + ". Received " + describe(v));
+}
+// Priority options, checked as Node checks them (and defaulted). RFC 9113
+// deprecates the RFC 7540 priority scheme, and Node 22's nghttp2 neither
+// sends nor tracks priorities: the options are accepted, then ignored.
+function validatePriority(o) {
+  if (o.weight === undefined) o.weight = 16;
+  else if (typeof o.weight !== "number") throw propType("options.weight", "of type number", o.weight);
+  if (o.parent === undefined) o.parent = 0;
+  else if (typeof o.parent !== "number") throw propType("options.parent", "of type number", o.parent);
+  else if (!(o.parent >= 0)) {
+    var p = String(o.parent);
+    if (Number.isInteger(o.parent) && Math.abs(o.parent) > 4294967296) p = p.replace(/(\d)(?=(\d{3})+$)/g, "$1_");
+    throw nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "options.parent" is out of range. It must be >= 0. Received ' + p);
+  }
+  if (o.exclusive === undefined) o.exclusive = false;
+  else if (typeof o.exclusive !== "boolean") throw propType("options.exclusive", "of type boolean", o.exclusive);
+  if (o.silent === undefined) o.silent = false;
+  else if (typeof o.silent !== "boolean") throw propType("options.silent", "of type boolean", o.silent);
+}
 function assertObject(v, name) {
   if (v !== undefined && (v === null || typeof v !== "object" || Array.isArray(v))) {
     throw argType(name, "of type object", v);
@@ -420,6 +442,8 @@ function Http2Session(type, options, socket) {
   this._timer = null;
   this._timeoutMs = 0;
   this._pumping = false;
+  this._sendScheduled = false;
+  this._outBufs = [];
   this._ready = false;
   this._proxySocket = null;
   this._originSet = undefined;
@@ -431,7 +455,11 @@ function Http2Session(type, options, socket) {
   };
   this._onSocketClose = function () {
     var err = self.connecting ? E.SOCKET_CLOSED() : null;
-    self._streams.forEach(function (s) { s.close(CANCEL); });
+    // (A stream the session already saw close keeps that close.)
+    self._streams.forEach(function (s) {
+      if (s._closeCode !== undefined) s._onClose(s._closeCode);
+      else s.close(CANCEL);
+    });
     self._pendingStreams.forEach(function (s) { s.close(CANCEL); });
     self.close();
     self._maybeDestroy(err);
@@ -482,23 +510,44 @@ Http2Session.prototype._receive = function (chunk) {
   if (typeof chunk === "string") chunk = Buf.from(chunk);
   this._updateTimer();
   H.receive(this._h, chunk);
-  this._pump();
+  this._pump(true);
 };
-// Writes what the native session produced and dispatches its events.
-Http2Session.prototype._pump = function () {
+// Dispatches the native session's events and collects what it produced.
+// As Node (its scheduled write), the output goes to the socket on an
+// immediate, in one write, after the queued data is framed there: so the
+// END_STREAM of a stream ending this turn rides its last DATA frame. What
+// answers input (`now`) goes at once, as Node sends after reading.
+Http2Session.prototype._pump = function (now) {
   if (this._pumping || !this._h) return;
   this._pumping = true;
   try {
     var r;
     while (this._h && (r = H.take(this._h)) !== null) {
-      var s = this._socket;
-      if (r[0] && s && !s.destroyed && !s.writableEnded) s.write(r[0]);
+      if (r[0]) this._outBufs.push(r[0]);
       for (var i = 1; i < r.length; i++) this._onEvent(r[i]);
     }
   } finally {
     this._pumping = false;
   }
+  if (now) this._flushOut();
+  if (this._h && !this._sendScheduled && (this._outBufs.length > 0 || H.sendPending(this._h))) {
+    this._sendScheduled = true;
+    later(sessionSend, this);
+  }
 };
+Http2Session.prototype._flushOut = function () {
+  var bufs = this._outBufs;
+  if (bufs.length === 0) return;
+  this._outBufs = [];
+  var s = this._socket;
+  if (s && !s.destroyed && !s.writableEnded) s.write(bufs.length === 1 ? bufs[0] : Buf.concat(bufs));
+};
+function sessionSend(session) {
+  session._sendScheduled = false;
+  if (!session._h || session._destroyed) return;
+  H.send(session._h);
+  session._pump(true);
+}
 Http2Session.prototype._onEvent = function (ev) {
   if (this._destroyed) return;
   switch (ev[0]) {
@@ -522,7 +571,10 @@ Http2Session.prototype._onEvent = function (ev) {
     }
     case 3: {
       var cs = this._streams.get(ev[1]);
-      if (cs) later(deliverClose, cs, ev[2]);
+      if (cs) {
+        cs._closeCode = ev[2];
+        later(deliverClose, cs, ev[2]);
+      }
       break;
     }
     case 4: {
@@ -833,7 +885,11 @@ Http2Session.prototype.destroy = function destroy(error, code) {
   if (this._pendingStreams.size > 0 || this._streams.size > 0) {
     var cancel = E.STREAM_CANCEL(error);
     this._pendingStreams.forEach(function (s) { s.destroy(cancel); });
-    this._streams.forEach(function (s) { s.destroy(error); });
+    // (A stream the peer already reset ends with its own code.)
+    this._streams.forEach(function (s) {
+      if (s._closeCode !== undefined && s._closeCode !== NO_ERROR) s._onClose(s._closeCode);
+      else s.destroy(error);
+    });
   }
   // Pending ping and settings callbacks are cancelled.
   var pings = this._pings.splice(0);
@@ -846,8 +902,9 @@ Http2Session.prototype.destroy = function destroy(error, code) {
     this._goawaySent = true;
     H.goaway(this._h, this._destroyCode, -1, Buf.alloc(0));
     var r = H.take(this._h);
-    if (r && r[0] && !socket.writableEnded) socket.write(r[0]);
+    if (r && r[0]) this._outBufs.push(r[0]);
   }
+  this._flushOut();
   this._h = null;
   this._socket = undefined;
   this._proxySocket = undefined;
@@ -979,6 +1036,7 @@ ClientHttp2Session.prototype.request = function request(headers, options) {
     if (hs[":scheme"] !== undefined) throw E.CONNECT_SCHEME();
     if (hs[":path"] !== undefined) throw E.CONNECT_PATH();
   }
+  validatePriority(options);
   if (options.endStream === undefined) options.endStream = NO_PAYLOAD.has(hs[":method"]);
   else if (typeof options.endStream !== "boolean") throw argType("options.endStream", "of type boolean", options.endStream);
   var list = mapToHeaders(hs);
@@ -1200,11 +1258,26 @@ Http2Stream.prototype._write = function (chunk, encoding, cb) {
   if (!this._st.headersSent) this._proceed();
   if (typeof chunk === "string") chunk = Buf.from(chunk, encoding);
   var session = this._session;
+  tick(endAfterWrite, this);
   var r = H.data(session._h, this._id, chunk, false);
+  // (The callback runs once the chunk is framed, as Node's runs once it is
+  // written.)
   if (r === false) this._drainCbs.push(function () { cb(); });
   session._pump();
   if (r !== false) cb();
 };
+// As Node: when the writable side is ending with nothing more buffered, the
+// stream ends right after this write, so its last DATA frame carries
+// END_STREAM (not when trailers are to follow).
+function endAfterWrite(s) {
+  var ws = s._writableState;
+  var session = s._session;
+  if (s.destroyed || !ws.ending || ws.queue.length || s._st.hasTrailers || s._st.endSent) return;
+  if (!session || !session._h || session._destroyed) return;
+  s._st.endSent = true;
+  H.data(session._h, s._id, Buf.alloc(0), true);
+  session._pump();
+}
 Http2Stream.prototype._final = function (cb) {
   var self = this;
   if (this._id === undefined) {
@@ -1250,6 +1323,8 @@ Http2Stream.prototype._proceed = function () {};
 Http2Stream.prototype.priority = function priority(options) {
   if (this.destroyed) throw E.INVALID_STREAM();
   assertObject(options, "options");
+  validatePriority(Object.assign({}, options));
+  this._updateTimer();
 };
 Http2Stream.prototype.sendTrailers = function sendTrailers(headers) {
   if (this.destroyed || this._st.closed) throw E.INVALID_STREAM();
@@ -1329,8 +1404,9 @@ getters(Http2Stream.prototype, {
       state: s.state,
       weight: 16,
       sumDependencyWeight: 0,
-      localClose: s.state === 5 || s.state === 7 ? 1 : 0,
-      remoteClose: s.state === 6 || s.state === 7 ? 1 : 0,
+      // (A reserved stream is closed for the side that never sends on it.)
+      localClose: s.state === 4 || s.state === 5 || s.state === 7 ? 1 : 0,
+      remoteClose: s.state === 3 || s.state === 6 || s.state === 7 ? 1 : 0,
       localWindowSize: s.localWindowSize
     };
   }

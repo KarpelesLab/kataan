@@ -63,8 +63,13 @@ const MAX_HEADER_BLOCK: usize = 1 << 20;
 /// What a decoded header list may grow to before it is a compression
 /// error (the [`Options`] limits refuse a stream well before that).
 const MAX_DECODED_LIST: usize = 1 << 22;
-/// What one stream counts against [`Options::max_session_memory`].
-const STREAM_COST: usize = 600;
+/// What one stream counts against [`Options::max_session_memory`]: about
+/// what nghttp2's stream and Node's stream wrapper take (calibrated so that
+/// a 1 MB and a 2 MB session refuse the same stream Node 22 does).
+const STREAM_COST: usize = 548;
+/// What a session counts against [`Options::max_session_memory`] before
+/// any stream: nghttp2's session, its frame buffers and the read buffer.
+const SESSION_COST: usize = 59_000;
 /// The most custom SETTINGS parameters kept from the peer.
 const MAX_CUSTOM_SETTINGS: usize = 10;
 
@@ -90,9 +95,9 @@ pub(crate) struct Options {
     /// The peer's concurrency limit assumed until its SETTINGS arrive.
     pub(crate) peer_max_concurrent_streams: u32,
     pub(crate) padding: Padding,
-    /// While the session holds more than this (streams, queued output, the
-    /// HPACK tables), new streams from the peer are refused with
-    /// ENHANCE_YOUR_CALM.
+    /// While the session holds more than this (itself, its streams, queued
+    /// output, the HPACK tables; see [`Session::memory`]), new streams from
+    /// the peer are refused with ENHANCE_YOUR_CALM.
     pub(crate) max_session_memory: usize,
     /// Refused streams beyond this many are a connection error.
     pub(crate) max_rejected_streams: u32,
@@ -109,7 +114,8 @@ impl Default for Options {
             max_send_header_block: 65536,
             peer_max_concurrent_streams: 100,
             padding: Padding::None,
-            max_session_memory: 10 << 20,
+            // (Node's default: 10 MB, in units of 10^6 octets.)
+            max_session_memory: 10_000_000,
             max_rejected_streams: 100,
             custom_settings: Vec::new(),
             remote_custom: None,
@@ -337,7 +343,11 @@ pub(crate) struct Session {
     streams: BTreeMap<u32, Stream>,
     next_id: u32,
     last_peer_id: u32,
-    /// Local streams waiting for a concurrency slot, in id order.
+    /// The last stream the peer opened that we processed (GOAWAY's last
+    /// stream id; streams refused before opening do not count).
+    last_proc_id: u32,
+    /// Local streams waiting for a concurrency slot (requests, and pushed
+    /// streams whose response waits), in order.
     waiting: VecDeque<u32>,
     /// A header block being continued: stream, accumulated bytes,
     /// END_STREAM, and the promised stream of a PUSH_PROMISE.
@@ -356,6 +366,8 @@ pub(crate) struct Session {
     remote_custom: Vec<(u16, u32)>,
     /// Peer streams refused for lack of memory.
     rejected: u32,
+    /// Data, an END_STREAM or trailers wait for [`Session::send`].
+    send_pending: bool,
 }
 
 impl Session {
@@ -386,6 +398,7 @@ impl Session {
             streams: BTreeMap::new(),
             next_id: if server { 2 } else { 1 },
             last_peer_id: 0,
+            last_proc_id: 0,
             waiting: VecDeque::new(),
             continuation: None,
             goaway_sent: None,
@@ -397,6 +410,7 @@ impl Session {
             local_custom: Vec::new(),
             remote_custom: Vec::new(),
             rejected: 0,
+            send_pending: false,
         };
         if !server {
             s.out.extend_from_slice(PREFACE);
@@ -418,7 +432,8 @@ impl Session {
 
     /// What the session holds against [`Options::max_session_memory`].
     pub(crate) fn memory(&self) -> usize {
-        self.streams.len() * STREAM_COST
+        SESSION_COST
+            + self.streams.len() * STREAM_COST
             + self.queued()
             + self.out.len()
             + self.encoder.table_size()
@@ -503,8 +518,22 @@ impl Session {
         self.goaway_received
     }
 
-    pub(crate) fn last_peer_id(&self) -> u32 {
-        self.last_peer_id
+    pub(crate) fn last_proc_id(&self) -> u32 {
+        self.last_proc_id
+    }
+
+    /// Whether queued data (or an END_STREAM, or trailers) waits for
+    /// [`Session::send`].
+    pub(crate) fn send_pending(&self) -> bool {
+        self.send_pending
+    }
+
+    /// Frames the queued data (as the windows allow), END_STREAMs and
+    /// trailers. The embedder calls this once its turn is over, as Node
+    /// sends from a scheduled write, so that an END_STREAM which follows the
+    /// last data goes out in the same DATA frame.
+    pub(crate) fn send(&mut self) {
+        self.flush();
     }
 
     pub(crate) fn next_stream_id(&self) -> u32 {
@@ -666,7 +695,7 @@ impl Session {
         }
         self.dead = true;
         self.inbuf.clear();
-        let last = self.last_peer_id;
+        let last = self.last_proc_id;
         self.goaway_frame(code, last, &[]);
         self.events.push(Event::Error { code, msg });
     }
@@ -707,11 +736,12 @@ impl Session {
         }
     }
 
-    /// Local streams counted against the peer's concurrency limit.
+    /// Local streams counted against the peer's concurrency limit (a
+    /// pushed stream counts once its response goes out).
     fn active_local(&self) -> usize {
         self.streams
             .values()
-            .filter(|s| s.local && s.state != State::Waiting)
+            .filter(|s| s.local && !matches!(s.state, State::Waiting | State::Reserved))
             .count()
     }
 
@@ -767,13 +797,19 @@ impl Session {
                 continue;
             };
             let (fields, end) = s.waiting.take().unwrap_or_default();
-            s.state = State::Open;
+            s.state = if s.state == State::Reserved {
+                // A pushed stream's response: the peer never sends on it.
+                State::HalfClosedRemote
+            } else {
+                State::Open
+            };
+            s.sent_headers = true;
+            self.send_pending = true;
             self.header_block(id, &fields, end);
             if end {
                 self.local_ended(id);
             }
         }
-        self.flush();
     }
 
     /// Sends a header block on stream `id`: the response (or, after data,
@@ -788,7 +824,10 @@ impl Session {
         let Some(s) = self.streams.get_mut(&id) else {
             return false;
         };
-        if matches!(s.state, State::HalfClosedLocal | State::Waiting) || s.end_pending {
+        if matches!(s.state, State::HalfClosedLocal | State::Waiting)
+            || s.end_pending
+            || s.waiting.is_some()
+        {
             return false;
         }
         if self.too_large(&fields) {
@@ -801,22 +840,24 @@ impl Session {
             return false;
         };
         if s.state == State::Reserved {
-            // A pushed stream's response: the peer never sends on it.
-            s.state = State::HalfClosedRemote;
+            // A pushed stream's response opens it, once the peer's
+            // concurrency limit allows (as nghttp2, it waits until then).
+            s.waiting = Some((fields, end_stream));
+            self.waiting.push_back(id);
+            self.open_waiting();
+            return true;
         }
         if s.out_len > 0 {
             // (Data is still queued: these end the stream after it.)
             s.trailers = Some(fields);
             s.end_pending = true;
-            self.flush();
+            self.send_pending = true;
             return true;
         }
         s.sent_headers = true;
         self.header_block(id, &fields, end_stream);
         if end_stream {
             self.local_ended(id);
-        } else {
-            self.flush();
         }
         true
     }
@@ -839,7 +880,7 @@ impl Session {
         };
         s.trailers = Some(fields);
         s.end_pending = true;
-        self.flush();
+        self.send_pending = true;
         true
     }
 
@@ -925,9 +966,11 @@ impl Session {
         }
     }
 
-    /// Queues `data` on stream `id` (ending it if `end`); whether all of
-    /// it went out at once (else a [`Event::Drain`] follows when it has).
-    /// `None` if the stream is gone or ended.
+    /// Queues `data` on stream `id` (ending it if `end`) for the next
+    /// [`Session::send`]: `Some(false)` when there is data, framed by a
+    /// later send (a [`Event::Drain`] follows once all of it has been),
+    /// `Some(true)` when there was none. `None` if the stream is gone or
+    /// ended.
     pub(crate) fn send_data(&mut self, id: u32, data: Vec<u8>, end: bool) -> Option<bool> {
         let s = self.streams.get_mut(&id)?;
         if matches!(s.state, State::HalfClosedLocal) || s.end_pending {
@@ -940,13 +983,12 @@ impl Session {
         if end {
             s.end_pending = true;
         }
-        self.flush();
-        match self.streams.get_mut(&id) {
-            Some(s) if s.out_len > 0 => {
-                s.want_drain = true;
-                Some(false)
-            }
-            _ => Some(true),
+        self.send_pending = true;
+        if s.out_len > 0 {
+            s.want_drain = true;
+            Some(false)
+        } else {
+            Some(true)
         }
     }
 
@@ -983,7 +1025,7 @@ impl Session {
         if self.dead {
             return;
         }
-        let last = last.unwrap_or(self.last_peer_id);
+        let last = last.unwrap_or(self.last_proc_id);
         self.goaway_sent = Some(last);
         self.goaway_frame(code, last, data);
     }
@@ -1004,6 +1046,7 @@ impl Session {
     /// Frames queued data while the windows allow, round-robin over the
     /// streams, then pending trailers / END_STREAMs.
     fn flush(&mut self) {
+        self.send_pending = false;
         let max = self.remote.max_frame_size as usize;
         let padding = self.opts.padding;
         let ids: Vec<u32> = {
@@ -1172,6 +1215,8 @@ impl Session {
             self.inbuf.clear();
         } else {
             self.inbuf.drain(..pos);
+            // (What the input made sendable goes out with its answers.)
+            self.flush();
         }
     }
 
@@ -1192,11 +1237,12 @@ impl Session {
         match ty {
             DATA => self.on_data(flags, id, p),
             HEADERS => self.on_headers(flags, id, p),
+            // RFC 9113 deprecates the RFC 7540 priority scheme and, as
+            // nghttp2 does since it did, PRIORITY frames are checked for
+            // their length and otherwise ignored (on stream 0 too).
             PRIORITY => {
-                if id == 0 {
-                    self.conn_error(PROTOCOL_ERROR, "PRIORITY on stream 0");
-                } else if p.len() != 5 {
-                    self.reset(id, FRAME_SIZE_ERROR);
+                if p.len() != 5 {
+                    self.conn_error(FRAME_SIZE_ERROR, "bad PRIORITY length");
                 }
             }
             RST_STREAM => self.on_rst(id, p),
@@ -1336,6 +1382,16 @@ impl Session {
         if flags & PRIORITY_FLAG != 0 {
             if frag.len() < 5 {
                 self.conn_error(FRAME_SIZE_ERROR, "HEADERS too short for its priority");
+                return;
+            }
+            // (The priority itself is ignored, but a stream may not depend
+            // on itself: nghttp2 fails the session, which Node destroys.)
+            let dep = u32::from_be_bytes([frag[0], frag[1], frag[2], frag[3]]) & MAX_STREAM_ID;
+            if dep == id {
+                if self.is_idle(id) {
+                    self.last_peer_id = self.last_peer_id.max(id);
+                }
+                self.conn_error(INTERNAL_ERROR, "Protocol error");
                 return;
             }
             frag = &frag[5..];
@@ -1484,14 +1540,22 @@ impl Session {
             return;
         }
         self.last_peer_id = id;
+        let open = self.streams.values().filter(|s| !s.local).count();
+        if open >= self.local.max_concurrent_streams as usize {
+            // Past the limit the peer acknowledged: nghttp2 fails the
+            // session, which Node destroys.
+            self.conn_error(INTERNAL_ERROR, "Protocol error");
+            return;
+        }
         if self.goaway_sent.is_some_and(|last| id > last) {
             return;
         }
-        let open = self.streams.values().filter(|s| !s.local).count();
         if open >= self.latest_local().max_concurrent_streams as usize {
+            // (Past one not yet acknowledged: refused.)
             self.rst_frame(id, REFUSED_STREAM);
             return;
         }
+        self.last_proc_id = id;
         if !self.admit_stream(id) {
             return;
         }
@@ -1517,14 +1581,20 @@ impl Session {
         }
     }
 
-    /// Whether the session has the memory for the peer's new stream `id`;
-    /// if not it is refused (and too many refusals end the connection).
+    /// Whether the session can take the peer's new stream `id`, as Node
+    /// judges it: fewer streams (both ways) than our acknowledged
+    /// `maxConcurrentStreams`, and the memory for one more. If not it is
+    /// refused with ENHANCE_YOUR_CALM (and too many refusals end the
+    /// connection).
     fn admit_stream(&mut self, id: u32) -> bool {
-        if self.memory() + STREAM_COST <= self.opts.max_session_memory {
+        if self.streams.len() < self.local.max_concurrent_streams as usize
+            && self.memory() + STREAM_COST <= self.opts.max_session_memory
+        {
             return true;
         }
+        // (Node refuses two more than its limit before failing the session.)
         self.rejected += 1;
-        if self.rejected > self.opts.max_rejected_streams {
+        if self.rejected > self.opts.max_rejected_streams.saturating_add(2) {
             self.conn_error(INTERNAL_ERROR, "The user callback function failed");
         } else {
             self.rst_frame(id, ENHANCE_YOUR_CALM);
@@ -1539,6 +1609,7 @@ impl Session {
             return;
         }
         self.last_peer_id = pid;
+        self.last_proc_id = pid;
         let carries = self
             .streams
             .get(&parent)
@@ -1546,11 +1617,6 @@ impl Session {
         if !carries {
             // (Its stream is gone, most likely reset: the push is refused.)
             self.rst_frame(pid, CANCEL);
-            return;
-        }
-        let open = self.streams.values().filter(|s| !s.local).count();
-        if open >= self.latest_local().max_concurrent_streams as usize {
-            self.rst_frame(pid, REFUSED_STREAM);
             return;
         }
         if !self.admit_stream(pid) {
@@ -1776,7 +1842,6 @@ impl Session {
             self.conn_send_window += n;
             if self.conn_send_window > MAX_WINDOW {
                 self.conn_error(FLOW_CONTROL_ERROR, "the connection window overflowed");
-                return;
             }
         } else {
             let Some(s) = self.streams.get_mut(&id) else {
@@ -1792,10 +1857,8 @@ impl Session {
             s.send_window += n;
             if s.send_window > MAX_WINDOW {
                 self.reset(id, FLOW_CONTROL_ERROR);
-                return;
             }
         }
-        self.flush();
     }
 }
 
@@ -1948,6 +2011,8 @@ mod tests {
     /// Moves everything each side wrote to the other until both are quiet.
     fn pump(c: &mut Session, s: &mut Session) {
         loop {
+            c.send();
+            s.send();
             let a = c.take_output();
             let b = s.take_output();
             if a.is_empty() && b.is_empty() {
@@ -1992,15 +2057,20 @@ mod tests {
         };
         assert_eq!(names(fields)[0], (&b":method"[..], &b"GET"[..]));
         assert!(s.send_headers(1, vec![field(":status", "200")], false));
-        assert_eq!(s.send_data(1, b"hello".to_vec(), true), Some(true));
+        assert_eq!(s.send_data(1, b"hello".to_vec(), true), Some(false));
+        // (The data waits for the embedder's send.)
+        assert!(s.send_pending());
         pump(&mut c, &mut s);
         assert_eq!(
             s.take_events(),
-            vec![Event::Close {
-                id: 1,
-                code: 0,
-                remote: false
-            }]
+            vec![
+                Event::Drain { id: 1 },
+                Event::Close {
+                    id: 1,
+                    code: 0,
+                    remote: false
+                }
+            ]
         );
         let ev = c.take_events();
         assert!(matches!(
@@ -2304,7 +2374,7 @@ mod tests {
         let pid = s.push_promise(id, req).expect("pushes");
         assert_eq!(pid, 2);
         assert!(s.send_headers(pid, vec![field(":status", "200")], false));
-        assert_eq!(s.send_data(pid, b"p".to_vec(), true), Some(true));
+        assert_eq!(s.send_data(pid, b"p".to_vec(), true), Some(false));
         s.send_headers(id, vec![field(":status", "204")], true);
         pump(&mut c, &mut s);
         let ev = c.take_events();
@@ -2343,6 +2413,141 @@ mod tests {
         assert_eq!(s.push_promise(id, get()), Err("disabled"));
     }
 
+    /// Promises past the client's limit go out at once; their responses
+    /// wait (the streams stay reserved) until a pushed stream closes.
+    #[test]
+    fn push_responses_wait_for_the_peer_limit() {
+        let two = Settings {
+            max_concurrent_streams: 2,
+            ..Settings::default()
+        };
+        // (A client allowing more than its own limit says, to see the
+        // server hold back.)
+        let (mut c, mut s) = pair_with(two, Options::default(), Options::default());
+        c.local.max_concurrent_streams = u32::MAX;
+        let id = c.request(get(), true).expect("opens");
+        pump(&mut c, &mut s);
+        s.take_events();
+        let pids: Vec<u32> = (0..4)
+            .map(|_| s.push_promise(id, get()).expect("promises"))
+            .collect();
+        for &p in &pids {
+            assert!(s.send_headers(p, vec![field(":status", "200")], false));
+            s.send_data(p, b"x".to_vec(), false);
+        }
+        pump(&mut c, &mut s);
+        let states: Vec<u32> = pids.iter().map(|p| s.stream_info(*p).unwrap().0).collect();
+        assert_eq!(states, [6, 6, 3, 3]);
+        let responses = |ev: &[Event]| {
+            ev.iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        Event::Headers {
+                            kind: Kind::PushResponse,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        assert_eq!(responses(&c.take_events()), 2);
+        // The first pushed stream ends: the third's response goes out.
+        s.send_data(pids[0], Vec::new(), true);
+        pump(&mut c, &mut s);
+        assert_eq!(s.stream_info(pids[2]).unwrap().0, 6);
+        assert_eq!(s.stream_info(pids[3]).unwrap().0, 3);
+        assert_eq!(responses(&c.take_events()), 1);
+        // Reset by the client: the fourth's.
+        c.rst(pids[1], CANCEL);
+        pump(&mut c, &mut s);
+        assert_eq!(s.stream_info(pids[3]).unwrap().0, 6);
+        assert_eq!(responses(&c.take_events()), 1);
+    }
+
+    /// A client refuses a promise taking its streams (both ways) past its
+    /// limit with ENHANCE_YOUR_CALM.
+    #[test]
+    fn promises_past_the_client_limit_are_refused() {
+        let two = Settings {
+            max_concurrent_streams: 2,
+            ..Settings::default()
+        };
+        let (mut c, mut s) = pair_with(two, Options::default(), Options::default());
+        let id = c.request(get(), false).expect("opens");
+        pump(&mut c, &mut s);
+        s.take_events();
+        let a = s.push_promise(id, get()).expect("promises");
+        let b = s.push_promise(id, get()).expect("promises");
+        pump(&mut c, &mut s);
+        let ev = c.take_events();
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, Event::Push { id, .. } if *id == a))
+        );
+        assert!(
+            !ev.iter()
+                .any(|e| matches!(e, Event::Push { id, .. } if *id == b))
+        );
+        assert!(s.take_events().iter().any(|e| matches!(
+            e,
+            Event::Close { id, code: ENHANCE_YOUR_CALM, remote: true } if *id == b
+        )));
+    }
+
+    /// PRIORITY frames are length-checked and otherwise ignored; a stream
+    /// depending on itself fails the session.
+    #[test]
+    fn priorities_are_ignored() {
+        let (mut c, mut s) = pair();
+        let mut out = Vec::new();
+        let mut frame = |ty: u8, flags: u8, id: u32, p: &[u8]| {
+            out.extend_from_slice(&(p.len() as u32).to_be_bytes()[1..]);
+            out.extend_from_slice(&[ty, flags]);
+            out.extend_from_slice(&id.to_be_bytes());
+            out.extend_from_slice(p);
+        };
+        frame(PRIORITY, 0, 0, &[0, 0, 0, 1, 15]);
+        frame(PRIORITY, 0, 3, &[0x80, 0, 0, 1, 99]);
+        frame(PRIORITY, 0, 5, &[0, 0, 0, 5, 7]);
+        s.receive(&out);
+        assert!(!s.is_dead());
+        let id = c.request(get(), true).expect("opens");
+        assert_eq!(id, 1);
+        pump(&mut c, &mut s);
+        assert!(!s.is_dead());
+        s.receive(&[0, 0, 4, PRIORITY, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(
+            s.take_events().last(),
+            Some(&Event::Error {
+                code: FRAME_SIZE_ERROR,
+                msg: "bad PRIORITY length"
+            })
+        );
+        // HEADERS depending on their own stream.
+        let (_, mut s) = pair();
+        let mut p = vec![0, 0, 0, 1, 15];
+        p.extend_from_slice(&[0x82, 0x86, 0x84, 0x01, 0x01, 0x78]);
+        let mut f = (p.len() as u32).to_be_bytes()[1..].to_vec();
+        f.extend_from_slice(&[
+            HEADERS,
+            END_STREAM | END_HEADERS | PRIORITY_FLAG,
+            0,
+            0,
+            0,
+            1,
+        ]);
+        f.extend_from_slice(&p);
+        s.receive(&f);
+        assert_eq!(
+            s.take_events().last(),
+            Some(&Event::Error {
+                code: INTERNAL_ERROR,
+                msg: "Protocol error"
+            })
+        );
+    }
+
     #[test]
     fn altsvc_and_origin_reach_the_client() {
         let (mut c, mut s) = pair();
@@ -2374,6 +2579,7 @@ mod tests {
         let (mut c, mut s) = pair_with(Settings::default(), opts, Options::default());
         let id = c.request(get(), false).expect("opens");
         c.send_data(id, b"hello".to_vec(), true);
+        c.send();
         let out = c.take_output();
         // Every frame (header included) is a multiple of 8 octets.
         let mut pos = 0;
