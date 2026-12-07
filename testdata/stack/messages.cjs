@@ -295,6 +295,11 @@ t('BigInt negative exponent', () => 2n ** -1n);
 t('BigInt asIntN', () => BigInt.asIntN(-1, 1n));
 t('eval syntax', () => { eval('1 +'); });
 t('eval ReferenceError', () => { eval('zzz'); });
+// `import` / `export` in a script: eval code, a function body.
+for (const src of ['export { a };', 'import x from "y";', 'var a = 1; export default a;']) {
+  t('eval ' + src, () => { eval(src); });
+  t('Function ' + src, () => { Function(src); });
+}
 for (const [label, f] of cases) {
   try {
     f();

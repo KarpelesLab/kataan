@@ -106,11 +106,17 @@ impl<'src> Parser<'src> {
         // declarations are only legal at a Module's top level, so their presence
         // here is an early SyntaxError (`eval('export default 1')` throws), not a
         // module.
-        if body
+        if let Some(s) = body
             .iter()
-            .any(|s| matches!(s, Stmt::Import(_) | Stmt::Export(_)))
+            .find(|s| matches!(s, Stmt::Import(_) | Stmt::Export(_)))
         {
-            return Err(p.err("`import`/`export` may only appear at the top level of a module"));
+            // (At its keyword.)
+            let at = s.span().start;
+            let kw = Span::new(at, at + 6);
+            return Err(p.err_at(
+                kw,
+                "`import`/`export` may only appear at the top level of a module",
+            ));
         }
         let program = Program {
             body,

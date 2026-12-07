@@ -331,3 +331,9 @@ BigInt negative exponent -> RangeError: undefined must be positive
 BigInt asIntN -> RangeError: Invalid value: not (convertible to) a safe integer
 eval syntax -> SyntaxError: Unexpected end of input
 eval ReferenceError -> ReferenceError: zzz is not defined
+eval export { a }; -> SyntaxError: Unexpected token 'export'
+Function export { a }; -> SyntaxError: Unexpected token 'export'
+eval import x from "y"; -> SyntaxError: Cannot use import statement outside a module
+Function import x from "y"; -> SyntaxError: Cannot use import statement outside a module
+eval var a = 1; export default a; -> SyntaxError: Unexpected token 'export'
+Function var a = 1; export default a; -> SyntaxError: Unexpected token 'export'

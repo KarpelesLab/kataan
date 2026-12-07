@@ -1242,6 +1242,17 @@ fn v8_syntax_message(message: &str, slice: &str, before: &str) -> String {
         }
         REST_NOT_LAST => "Rest element must be last element",
         "no line terminator is allowed before `=>`" => "Unexpected token '=>'",
+        "`import`/`export` may only appear at the top level of a module" => {
+            if slice.starts_with("import") {
+                "Cannot use import statement outside a module"
+            } else {
+                "Unexpected token 'export'"
+            }
+        }
+        "export of an undeclared identifier" => {
+            let n = ident_len(slice.as_bytes());
+            return alloc::format!("Export '{}' is not defined in module", &slice[..n]);
+        }
         "invalid target for compound assignment" => "Invalid left-hand side in assignment",
         "a shorthand property with an initializer (`{ a = … }`) is only valid as a destructuring assignment target" => {
             "Invalid shorthand property initializer"
@@ -1337,6 +1348,18 @@ mod tests {
     fn worded_as_v8() {
         for (msg, slice, before, want) in [
             ("unexpected token RBrace", "}", "", "Unexpected token '}'"),
+            (
+                "export of an undeclared identifier",
+                "b",
+                "",
+                "Export 'b' is not defined in module",
+            ),
+            (
+                "`import`/`export` may only appear at the top level of a module",
+                "import",
+                "",
+                "Cannot use import statement outside a module",
+            ),
             (
                 "expected RBrace, found Eof",
                 "",
