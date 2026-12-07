@@ -784,29 +784,47 @@ mod imp {
         Ok(roots)
     }
 
-    /// The `process.nextTick` wiring, in JS over the host primitives
-    /// installed below.
-    const PRELUDE: &str = r#"
-(function () {
-  var g = globalThis;
-
-  // process.nextTick — additive: extend an existing `process`, never clobber it.
-  var proc = g.process;
-  if (!proc || typeof proc !== 'object') { proc = {}; g.process = proc; }
-  proc.nextTick = g.__kataan_next_tick;
-  // Runs the queued nextTicks now (the CommonJS loader calls it once the main
-  // module returns, so they run before that script's microtasks, as in Node).
-  Object.defineProperty(proc, Symbol.for('kataan.runTicks'), {
-    value: g.__kataan_run_ticks, configurable: true
-  });
-  // Where `process` (the node: runtime) installs its uncaught-exception and
-  // rejection handlers.
-  Object.defineProperty(proc, Symbol.for('kataan.loopHooks'), {
-    value: g.__kataan_loop_hooks, configurable: true
-  });
-  try { delete g.__kataan_next_tick; delete g.__kataan_run_ticks; delete g.__kataan_loop_hooks; } catch (e) {}
-})();
-"#;
+    /// The `process.nextTick` wiring: what the script
+    ///
+    /// ```js
+    /// var proc = globalThis.process;
+    /// if (!proc || typeof proc !== 'object') { proc = {}; globalThis.process = proc; }
+    /// proc.nextTick = nextTick;
+    /// Object.defineProperty(proc, Symbol.for('kataan.runTicks'), { value: runTicks, configurable: true });
+    /// Object.defineProperty(proc, Symbol.for('kataan.loopHooks'), { value: loopHooks, configurable: true });
+    /// ```
+    ///
+    /// does, done natively: parsing, compiling and running that script was
+    /// ~7% of an empty program's instructions. `process` is extended, never
+    /// clobbered; `runTicks` runs the queued nextTicks now (the CommonJS
+    /// loader calls it once the main module returns, so they run before that
+    /// script's microtasks, as in Node); `loopHooks` is where `process` (the
+    /// node: runtime) installs its uncaught-exception and rejection handlers.
+    fn wire_process(interp: &mut Interp, next_tick: NanBox, run_ticks: NanBox, loop_hooks: NanBox) {
+        let Some(g) = interp.global_object() else {
+            return;
+        };
+        let g = NanBox::handle(g.to_raw());
+        let proc = interp.with_ctx(|cx| {
+            let proc = cx.get(g, "process").unwrap_or_else(|_| NanBox::undefined());
+            let proc = if proc.is_null() || cx.type_of(proc) != "object" {
+                let fresh = cx.new_object();
+                let _ = cx.set_property(g, "process", fresh);
+                fresh
+            } else {
+                proc
+            };
+            let _ = cx.set_property(proc, "nextTick", next_tick);
+            proc
+        });
+        let Some(h) = proc.as_handle().map(crate::heap::Handle::from_raw) else {
+            return;
+        };
+        let run_key = interp.symbol_for("kataan.runTicks");
+        interp.define_symbol_constant(h, run_key, run_ticks);
+        let hooks_key = interp.symbol_for("kataan.loopHooks");
+        interp.define_symbol_constant(h, hooks_key, loop_hooks);
+    }
 
     /// The `AbortController` / `AbortSignal` classes.
     const ABORT_PRELUDE: &str = r#"
@@ -927,17 +945,20 @@ mod imp {
         interp.register_global_fn("queueMicrotask", 1, |cx, _this, args| {
             queue_microtask(cx, args)
         });
-        interp.register_global_fn("__kataan_next_tick", 1, |cx, _this, args| {
+        // The `process` primitives are not globals: `wire_process` hands
+        // them to `process` (their `name`s are what the script-visible
+        // functions have always reported).
+        let next_tick_fn = interp.register_fn("__kataan_next_tick", 1, |cx, _this, args| {
             next_tick(cx, args)
         });
-        interp.register_global_fn("__kataan_run_ticks", 0, |cx, _this, _args| {
+        let run_ticks_fn = interp.register_fn("__kataan_run_ticks", 0, |cx, _this, _args| {
             run_ticks(cx)?;
             Ok(NanBox::undefined())
         });
-        // `__kataan_loop_hooks(onUncaught, onRejections)`: `process` installs
-        // its uncaught-exception and rejection handlers (through
-        // `process[Symbol.for("kataan.loopHooks")]`; the global is removed).
-        interp.register_global_fn("__kataan_loop_hooks", 2, |cx, _this, args| {
+        // `loopHooks(onUncaught, onRejections)`: `process` installs its
+        // uncaught-exception and rejection handlers (through
+        // `process[Symbol.for("kataan.loopHooks")]`).
+        let loop_hooks_fn = interp.register_fn("__kataan_loop_hooks", 2, |cx, _this, args| {
             let uncaught = args.first().copied().filter(|v| cx.is_callable(*v));
             let rejections = args.get(1).copied().filter(|v| cx.is_callable(*v));
             let u = uncaught.map(|v| cx.persist(v));
@@ -954,17 +975,7 @@ mod imp {
             }
             Ok(NanBox::undefined())
         });
-
-        // Wire process.nextTick in JS. The
-        // parsed program is leaked to `'static` (the interpreter stores `&'a`
-        // references into the class/function AST it defines) — a one-time cost,
-        // like the engine's own `eval`/`Function` program cache.
-        let boxed =
-            Box::new(Parser::parse_program(PRELUDE).expect("kataan timers prelude must parse"));
-        let leaked = Box::leak(boxed);
-        interp
-            .run(leaked)
-            .expect("kataan timers prelude must evaluate");
+        wire_process(interp, next_tick_fn, run_ticks_fn, loop_hooks_fn);
     }
 
     /// A delay as Node clamps it: at least 1ms, and one that is not a number

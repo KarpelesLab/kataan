@@ -3572,6 +3572,32 @@ impl Interp {
     /// `Promise.prototype`, the `Reflect`/`JSON`/`Math` namespaces, etc. (so
     /// `Object.prototype.toString.call(new Set())` is `"[object Set]"` and
     /// `Ctor.prototype[Symbol.toStringTag]` is introspectable).
+    /// `Symbol.for(key)` for a host installer: the registered symbol for the
+    /// ASCII `key`, registering it on first use (what the script-visible
+    /// `Symbol.for` does, minus the `ToString` of its argument).
+    #[cfg(feature = "std")]
+    pub(crate) fn symbol_for(&mut self, key: &str) -> NanBox {
+        let key = crate::realm::user_key_wtf8_owned(key.as_bytes().to_vec());
+        if let Some(s) = self.symbol_registry.get(&key) {
+            return *s;
+        }
+        let sym = NanBox::handle(self.realm.new_symbol(&key).to_raw());
+        self.symbol_registry_keys.insert(sym.to_bits(), key.clone());
+        self.symbol_registry.insert(key, sym);
+        sym
+    }
+
+    /// `Object.defineProperty(obj, sym, { value, configurable: true })` for a
+    /// fresh symbol-keyed property of an ordinary object `obj` a host
+    /// installer owns: non-writable, non-enumerable, configurable.
+    #[cfg(feature = "std")]
+    pub(crate) fn define_symbol_constant(&mut self, obj: Handle, sym: NanBox, value: NanBox) {
+        let key = self.member_key(sym);
+        self.realm.set_property(obj, &key, value);
+        self.realm.mark_hidden(obj, &key);
+        self.realm.set_readonly_property(obj, &key);
+    }
+
     fn install_to_string_tag(&mut self, obj: Handle, tag: &str) {
         let sym = self.well_known_symbol("toStringTag");
         let key = self.member_key(sym);
@@ -5766,7 +5792,13 @@ impl Interp {
         let intrinsic: Vec<(String, NanBox)> = bindings
             .iter()
             .filter(|(_, value, _)| self.is_object_value(*value))
-            .map(|(name, value, _)| (alloc::format!("{INTRINSIC_GLOBAL_PREFIX}{name}"), *value))
+            .map(|(name, value, _)| {
+                // (Not `format!`: some 150 of these per realm boot.)
+                let mut key = String::with_capacity(INTRINSIC_GLOBAL_PREFIX.len() + name.len());
+                key.push_str(INTRINSIC_GLOBAL_PREFIX);
+                key.push_str(name);
+                (key, *value)
+            })
             .collect();
         let mut entries: Vec<(&str, NanBox)> = Vec::with_capacity(bindings.len() + intrinsic.len());
         let mut copies = intrinsic.iter();
