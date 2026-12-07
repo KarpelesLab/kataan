@@ -2465,7 +2465,25 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     `setTicketKeys`), clients get `'session'`, `getSession()`, `session`,
     `isSessionReused()`, and the https agent keeps the last session per
     pool key (`maxCachedSessions`). `tls.rootCertificates` is the embedded
-    `cacrt` bundle as PEM.
+    `cacrt` bundle as PEM. **Session details** (2026-12-07):
+    `getPeerCertificate(detailed)` is Node's object field for field
+    (`bits` / `pubkey` / `modulus` / `exponent` / `asn1Curve` /
+    `nistCurve`, `fingerprint` / `256` / `512`, `ext_key_usage`,
+    `infoAccess`, `serialNumber`, `ca`, null-prototype names) built over
+    `node:crypto`'s `X509Certificate`, with the `issuerCertificate` chain
+    from the peer's certificates and this side's trust list up to a
+    self-signed root that points at itself; `getCertificate`,
+    `getX509Certificate` / `getPeerX509Certificate`; `getCipher` with
+    OpenSSL's `name` and the IANA `standardName`; `getEphemeralKeyInfo`;
+    `exportKeyingMaterial` (purecrypto's RFC 5705 / 8446 exporter, on
+    socket and wrapped-stream engines alike; matches Node's bytes both
+    ways); `renegotiate` failing under TLS 1.3 with OpenSSL's `wrong ssl
+    version`; `minVersion` / `maxVersion`, `ecdhCurve`, `ciphers` (with
+    Node's default suite order, servers following the client unless
+    `honorCipherOrder`); encrypted PEM `key`s (PKCS#8 PBES2 and
+    `Proc-Type: 4,ENCRYPTED`, per-key or top-level `passphrase`, decrypted
+    by `node:crypto`'s key code, `bad decrypt` as in Node); a server's
+    `getSession()`.
   - **Unix-domain sockets** (2026-12-07, Unix only): `server.listen(path)` /
     `listen({ path })`, `net.connect(path)` / `connect({ path })`, over
     std's `UnixListener` / `UnixStream` — a `NetStream` enum lets them share
@@ -2528,7 +2546,9 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     `maxRequestsPerSocket` drops, TLS 1.3 with a test CA and its failure
     codes, client certificates (a second test CA, `certs/gen-client-certs.sh`),
     PKCS#12, session resumption, STARTTLS and TLS over a Duplex or a socket
-    path, https through the agent, readline over streams and a stdin
+    path, certificate / cipher / keying-material details and encrypted keys
+    (an RSA test CA, `certs/gen-rsa-certs.sh`), https through the agent,
+    readline over streams and a stdin
     pipe, dns lookups and queries, Unix-domain sockets, ESM imports).
   - **Gaps**: no Windows named pipes (`ERR_NOT_SUPPORTED`); std offers no `SO_KEEPALIVE` / backlog / `IPV6_V6ONLY` / `SO_REUSEPORT`
     control, so `setKeepAlive` is accepted but not applied, `backlog` is
@@ -2536,22 +2556,35 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     stack where the OS defaults to it) or, on Windows, `0.0.0.0`; sockets
     get `TCP_NODELAY` by default; no `autoSelectFamily` racing (addresses
     are tried in order); no HTTP/2. TLS: purecrypto's server always
-    verifies a client certificate it receives (no equivalent of OpenSSL's
-    accept-anything verify callback), so `requestCert: true,
+    verifies a client certificate it receives, so `requestCert: true,
     rejectUnauthorized: false` admits clients without a certificate
     (`authorizationError` `UNABLE_TO_GET_ISSUER_CERT`) but refuses an
     untrusted one in the handshake (`tlsClientError`) where Node lets it
-    in with `authorized === false`; purecrypto's resumable sessions have
-    no serialized form, so a `getSession()` / `'session'` buffer is a token
-    valid in this process only (another process's falls back to a full
-    handshake), `getSession()` is `undefined` until a ticket arrives and on
-    servers, a server sends one TLS 1.3 ticket (OpenSSL two), and
-    `getTLSTicket()` is `undefined`; no encrypted PEM keys (`passphrase`
-    applies to `pfx` only) and no RC2-encrypted (legacy) PKCS#12 files;
-    `getPeerCertificate()` lacks `bits` / `pubkey` / `serialNumber` /
-    `ext_key_usage` / `fingerprint` / `fingerprint512`; no renegotiation
-    or `exportKeyingMaterial` (purecrypto has both, not wired), and
-    `authorized` is `false` whenever
+    in with `authorized === false` — purecrypto's `ClientAuth` is only
+    `roots` + `required`, and its `CertificateVerifier` runs after the
+    built-in chain validation succeeded and can only reject; it lacks an
+    optional-verification mode (a client-auth policy that records the
+    chain-validation failure instead of aborting, and exposes it — e.g. as
+    `Connection::peer_verification_error()` — for `authorizationError`).
+    purecrypto's resumable sessions have no serialized form, so a
+    `getSession()` / `'session'` buffer is a token valid in this process
+    only (another process's falls back to a full handshake), a server's
+    `getSession()` is a token that resumes nothing, a server sends one TLS
+    1.3 ticket (OpenSSL two; purecrypto has no ticket-count setting), and
+    `getTLSTicket()` is `undefined`. purecrypto exposes neither the
+    Finished messages nor the peer's `signature_algorithms`, so
+    `getFinished()` / `getPeerFinished()` are `undefined` and
+    `getSharedSigalgs()` is `[]`. TLS 1.2 renegotiation (purecrypto has
+    it) is not wired: `renegotiate()` returns `false` with
+    `ERR_TLS_RENEGOTIATION_DISABLED`. `ecdhCurve` binds TLS 1.3 only
+    (purecrypto's TLS 1.2 engines pick from a fixed curve list); two
+    Kataan ends agree on `X25519MLKEM768` by default (Node 22 has no
+    post-quantum group), whose `getEphemeralKeyInfo()` is `{}`. `ciphers`
+    knows purecrypto's nine AEAD suites; a list of OpenSSL keywords
+    (`HIGH`, …) means the default set. Without the `crypto` feature
+    `getPeerCertificate()` keeps a basic subset and encrypted keys are
+    refused. No RC2-encrypted (legacy) PKCS#12 files, and `authorized` is
+    `false` whenever
     verification is off (the chain is then not checked at all); purecrypto
     has no TLS half-close, so `end()` on a TLS socket whose peer is still
     sending closes TCP's write side without a `close_notify` (sent once
