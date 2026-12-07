@@ -3383,8 +3383,10 @@ the aarch64 generic body) with a per-call cost, not made here.
   stack overflow's `[RangeError: …]`, a subclass's instance `[Error: …]`):
   [[SetPrototypeOf]] notes the class when an error leaves its intrinsic
   prototype (`ERROR_CLASS`), so making an error costs nothing more
-  (`null_proto.cjs`). Gap: `DOMException` (a class over `Error` here, a
-  plain class in Node) reads `[Error: null prototype]` there.
+  (`null_proto.cjs`). A `DOMException` (a class over `Error` here, a
+  plain class in Node) prints as an object named by its class there
+  (`[DOMException: null prototype] {}`), through the prelude's brand
+  check (`DOM_BRAND_SLOT`).
 - *Syntax errors in files*: `kataan run` of a plain script, a CommonJS
   module (entry or `require`d — its `SyntaxError`'s stack is decorated
   with the context, as Node's), TypeScript or an ES module (by its URL)
@@ -3414,14 +3416,39 @@ the aarch64 generic body) with a per-call cost, not made here.
   after argument list`, strict-mode words, class constructors,
   accessors, single-statement declarations, numeric separators, escapes,
   regexp literals and more (`Error::js_message`; the parser's reasons are
-  kept). Left (21): escapes' and regexp bodies' carets, a rest element
-  in an assignment pattern (`[a, ...b,] = 1`), `export` in a script
-  (kataan infers a module), `static` / `await` read as reserved words
-  where only the parser knows the context, `({ a, b }) => …` after `=`
-  (`Malformed arrow function parameter list`); also `fcall()` in a
-  strict tail position names no call (`undefined is not a function`).
-  Not a message: `({...a,} = 1)` parses (V8: `Rest element must be last
-  element`).
+  kept). *Re-surveyed (2026-12-08)*: 238 of the 239 match, and the
+  fixture (`syntax/cases.txt`, 451 cases) adds rest elements and
+  destructuring targets in every position (`Rest element must be last
+  element` at an object rest's last token, an array rest from its `...`;
+  `Invalid destructuring assignment target` at the first element that is
+  no reference), escapes placed as V8 places them (`escape_fault`: a bad
+  `\x` / `\uXXXX` from its backslash, `\u{…}` at its first wrong
+  character or through the digit past U+10FFFF, legacy octal from its
+  second character; a span past its line draws no carets, an empty one
+  the indent alone, as Node draws them), invalid tokens (a digit or
+  identifier after a numeric or BigInt literal, a stray `@`, a character
+  no token starts with), strict-mode reserved words in a class body, a
+  module or under a `"use strict"` prologue (the parser keeps a
+  `strict_hint` for its messages), `await` as V8's own token (`Unexpected
+  reserved word`), `Malformed arrow function parameter list`, and
+  `import` / `export` in eval code. Left: `export { a }` compiled as a
+  *script* — `vm.Script` in Node; kataan's `parse_program` infers a
+  module, as Node's syntax detection does for a `.js` file (where both
+  say `Export 'a' is not defined in module`; a `.cjs` file reads
+  `Unexpected token 'export'` in both). Kataan prints that detected
+  module's report under its path where Node shows its `file://` URL, and
+  Node's warning for ESM syntax in a `.cjs` file is not printed. A
+  decorator (`@dec class A {}`) parses (V8 has none). Class-set
+  operations in `v`-mode regexps keep the engine's reasons (`/[a&&&b]/v`).
+  The parser's bug — `({...a,} = 1)` parsed, as did `({...{a}} = 1)` — is
+  fixed: object and array literals record their first spread a comma
+  follows (`rest_not_last`), an early error once reinterpreted as a
+  pattern. A call in tail position names its callee (`() => fcall()`:
+  `fcall is not a function`, a built-in it reaches included): the tail
+  call path noted no callee hint, and a one-op body (`(h) => h()`) noted
+  no site. `util.inspect` shows a `DOMException` with no prototype as
+  Node does (`[DOMException: null prototype] {}`: no native error to V8,
+  named by its class; a subclass's instance an `Object`).
 
 Still open: a permission model, JSX.
 
