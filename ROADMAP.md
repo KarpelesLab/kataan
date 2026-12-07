@@ -2753,13 +2753,43 @@ line-for-line against Node 22, interpreted / default / eager).
 Cost: `new Error()` / throw–catch loops +2.6% instructions; `bench/run.sh`
 unchanged. Fixtures: `async`, `builtins`, `eval`, `columns`, `compiled`,
 `uncaught/`, `sourcemap/` under `testdata/stack/`.
-Gaps: an inlined method frame has no name or receiver (`at file:l:c` for
-V8's `at P.b`); a plain script's top level is `at file:l:c`, not Node's
-CommonJS `Object.<anonymous>`; a compiled body without a pc map (an
-optimized one) can misplace a spread's frame; destructuring steps are at
-the initializer, not each element; index source maps (`sections`) and
-`sourcesContent` are not read; error *messages* still differ from V8's
-in places (`o.nope is not a function`, `Cannot mix BigInt …`).
+**Stack traces, more V8 gaps closed (2026-12-07).**
+- *Inlined frames*: a compiled activation's helpers note its register
+  window with the op site (`Realm::vm_site_regs`, per record
+  `FrameRec::regs`); a capture reads each inlined activation's receiver
+  and callee from the call op its `InlineGuard` inlined (bounds-checked
+  against the live register stack), keeping a callee only when it is a
+  closure of the inlined function; a method's name is the receiver's
+  data property holding such a closure, looked up when the trace is
+  formatted (none: no receiver shown): `at P.b`, `at Q.b` for a
+  subclass's instance, `at Object.m`, `at new V`, `at get g`
+  (`inlined.cjs`).
+- *Plain scripts*: the CLI's classic-script fast path names its origin
+  `OriginKind::NodeScript`, whose top level shows as Node's CommonJS
+  wrapper, `at Object.<anonymous> (file:l:c)` (`plain.js`).
+- *Source maps*: an index map's `sections` flatten into one map; an
+  uncaught error's original line comes from `sourcesContent` when the map
+  carries it (`sourcemap/index.cjs`, `sourcemap/content.cjs`; Node 22's
+  `--enable-source-maps` reads no index map, so `index.cjs.expected`
+  follows its `module.SourceMap#findEntry`).
+- *Fix*: the compiled-body registry kept freed bodies' entries; one that
+  started inside a live body's later-allocated bytecode hid that body's
+  later ops, whose frames lost their position (seen on Windows CI:
+  `esm.mjs`'s top-level method calls under `KATAAN_JIT=eager`). A
+  registration drops the entries it overlaps and a lookup passes dead ones.
+Cost (instructions, cachegrind): interpreted `new Error()` / throw–catch
+loops and call-heavy code +0.2–0.6% (one more word per frame record);
+with the erroring callee inlined into a hot compiled caller, `new Error()`
++5% and throw–catch +3.6% (the register reads at capture). Fixtures:
+`plain.js`, `inlined.cjs`, `sourcemap/index.cjs`, `sourcemap/content.cjs`.
+Gaps: a method compiled code entered by a native call (not inlined, no
+record of its own) shows no receiver or name (`at file:l:c` for V8's
+`at P.far`: its `this` is only in its window when its body reads it); a
+compiled body without a pc map (an optimized one) can misplace a
+spread's frame; destructuring steps are at the initializer, not each
+element; an index map's `url` sections are not fetched; error *messages*
+still differ from V8's in places (`o.nope is not a function`, `Cannot mix
+BigInt …`).
 
 Still open: a permission model, JSX.
 
