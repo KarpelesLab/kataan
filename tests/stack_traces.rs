@@ -139,6 +139,14 @@ fn natively_called_methods_match_node() {
     check("native.cjs");
 }
 
+/// A natively entered method its compiled caller reaches from several
+/// sites, or from callers whose windows differ in size, still names its
+/// receiver, and the caller the site it was called from.
+#[test]
+fn methods_entered_from_several_sites_match_node() {
+    check("sites.cjs");
+}
+
 /// Spreads in hot code: a spread call's callee (a method, a constructor,
 /// `super(...)`, a tail call), an iterator a spread steps, a value that is
 /// not iterable, compiled or not.
