@@ -1,23 +1,41 @@
 //! The native fast path of `util.inspect` (`js/inspect.js`'s `nat.fast`):
-//! formats a tree of plain objects, plain arrays and primitives straight
-//! from the heap, with the layout rules of `formatValue` / `formatRaw` /
-//! `reduceToSingleString` / `groupArrayElements` (Node 22's output, checked
-//! against the same recorded fixtures).
+//! formats a tree of objects, arrays, collections, typed arrays and
+//! primitives straight from the heap, with the layout rules of
+//! `formatValue` / `formatRaw` / `reduceToSingleString` /
+//! `groupArrayElements` (Node 22's output, checked against the same
+//! recorded fixtures).
 //!
 //! It takes only what it can format with no user code and no observable
-//! step: an ordinary object whose own properties are exactly its layout's
-//! enumerable data keys and whose prototype is the intrinsic
-//! `Object.prototype`, or an array with no hole (below what is shown), no
-//! named property and the intrinsic `Array.prototype`, while those
-//! prototypes keep their `constructor` and carry no `Symbol.toStringTag`
-//! or custom inspector (and `Array.prototype` its `Symbol.iterator`);
-//! their values are primitives or such objects again. For anything else
-//! (a Map, a class instance, a symbol, a cycle, ...) it gives up before
-//! producing anything, and the JS formatter takes the value (calling back
-//! here for each child). The values a failed attempt passed through are
-//! remembered for the rest of that `inspect` call, so a large tree with
-//! one exotic leaf is not tried again level by level.
+//! step:
+//!
+//! - an ordinary object (a plain one, a class instance `Foo { a: 1 }`, a
+//!   null-prototype one `[Object: null prototype] {}`, one with a
+//!   `Symbol.toStringTag` data property on its prototype chain), whose own
+//!   enumerable properties are data properties or accessors (`[Getter]`,
+//!   `[Setter]`, `[Getter/Setter]` — but not with the `getters` option,
+//!   which calls them), symbol keys included;
+//! - an array with no named property and the intrinsic `Array.prototype`,
+//!   holes included (`<1 empty item>`);
+//! - a `Map` / `Set` (`Map(1) { 'a' => 1 }`), a typed array
+//!   (`Uint8Array(2) [ 1, 2 ]`) or a `Buffer` (`<Buffer 01 02>`), a `Date`
+//!   and a `Number` / `String` / `Boolean` / `BigInt` wrapper, each with no
+//!   own property;
+//! - cycles inside the value (`<ref *1>` / `[Circular *1]`) when the whole
+//!   value is formatted here.
+//!
+//! The prototype chain of each object is walked for what the JS formatter
+//! would read from it — the constructor name (`getConstructorName`, its
+//! `instanceof` check included), the `Symbol.toStringTag`, the custom
+//! inspector, `Symbol.iterator`, `Error.prototype` — and anything that
+//! could run code (a proxy, an accessor on the way, a custom
+//! `Symbol.hasInstance`) makes it give up. For anything else (an error, a
+//! function, a proxy, a WeakMap, ...) it gives up before producing
+//! anything, and the JS formatter takes the value (calling back here for
+//! each child). The values a failed attempt passed through are remembered
+//! for the rest of that `inspect` call, so a large tree with one exotic leaf
+//! is not tried again level by level.
 
+use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -30,11 +48,30 @@ use crate::shape::Shape;
 /// The layouts whose key plans are remembered.
 const PLAN_CAP: usize = 32;
 
+/// The longest prototype chain walked.
+const CHAIN_MAX: usize = 64;
+
+/// The classes `js/inspect.js` gives Node's own inspectors
+/// (`webInspectors`): their instances are left to it.
+const WEB_CLASSES: [&str; 8] = [
+    "URL",
+    "URLSearchParams",
+    "AbortSignal",
+    "AbortController",
+    "Blob",
+    "File",
+    "TextEncoder",
+    "Headers",
+];
+
+/// How many bytes `<Buffer ..>` shows.
+const BUFFER_SHOWN: usize = 50;
+
 /// A layout's key slots and printed `name: ` prefixes.
 type Keys = (Rc<[u32]>, Rc<[String]>);
 
 /// How the objects of one layout print: each key's slot and its printed
-/// `name: ` prefix; `None` when the layout is not one the fast path takes.
+/// `name: ` prefix; `None` when the layout is not one the plan path takes.
 struct KeyPlan {
     shape: Rc<Shape>,
     keys: Option<Keys>,
@@ -52,15 +89,16 @@ pub(crate) struct FastState {
     intrinsics: Option<Intrinsics>,
 }
 
-/// `Object.prototype`, `Array.prototype`, `Object` and `Array` (as
-/// persistent slots, which a moving collection updates), the storage keys
-/// of `Symbol.toStringTag` and `Symbol.iterator`, and the custom inspector
-/// symbol with its key.
+/// `Object.prototype`, `Array.prototype`, `Object`, `Array` and
+/// `Error.prototype` (as persistent slots, which a moving collection
+/// updates), the storage keys of `Symbol.toStringTag`, `Symbol.iterator`
+/// and `Symbol.hasInstance`, and the custom inspector symbol with its key.
 struct Intrinsics {
-    slots: [u32; 4],
-    tag: String,
-    iter: String,
-    custom: Option<(NanBox, String)>,
+    slots: [u32; 5],
+    tag: Rc<str>,
+    iter: Rc<str>,
+    has_instance: Rc<str>,
+    custom: Option<(NanBox, Rc<str>)>,
 }
 
 /// The `ctx` options the layout depends on.
@@ -72,14 +110,23 @@ struct Opts {
     max_string: f64,
     /// `None` when `compact` is not a number (`false`).
     compact: Option<f64>,
+    /// Whether the `getters` option is on (getters are then called).
+    getters: bool,
 }
 
-/// The intrinsic prototypes and whether objects over them qualify.
+/// The intrinsic prototypes, whether objects over them qualify for the
+/// plan path, and the keys the chain walks look for.
 struct Env {
     obj_proto: Handle,
     arr_proto: Handle,
+    err_proto: Option<Handle>,
     obj_ok: bool,
     arr_ok: bool,
+    tag: Rc<str>,
+    iter: Rc<str>,
+    has_instance: Rc<str>,
+    /// The custom inspector's key, when custom inspectors are on.
+    custom: Option<Rc<str>>,
 }
 
 /// The native `nat.fast(ctx, value, recurseTimes, customSymbol)`: the text
@@ -100,8 +147,7 @@ pub(crate) fn fast(cx: &mut Ctx<'_>, st: &mut FastState, args: &[NanBox]) -> Nan
     let interp = cx.interp_mut();
     let ctx_h = Handle::from_raw(ctx_raw);
     let value_h = Handle::from_raw(value_raw);
-    if !interp.realm().is_object_cell(value_h) && interp.realm().json_plain_array(value_h).is_none()
-    {
+    if interp.realm().type_of_value(value) != "object" {
         return NanBox::undefined();
     }
     let Some((opts, indent, seen, custom_on)) = read_ctx(interp, ctx_h) else {
@@ -114,6 +160,7 @@ pub(crate) fn fast(cx: &mut Ctx<'_>, st: &mut FastState, args: &[NanBox]) -> Nan
         st.failed_ctx = ctx_raw;
         st.failed.clear();
     }
+    let js_seen = seen.len();
     let mut f = Fmt {
         interp,
         env,
@@ -121,7 +168,10 @@ pub(crate) fn fast(cx: &mut Ctx<'_>, st: &mut FastState, args: &[NanBox]) -> Nan
         plans: &mut st.plans,
         failed: &mut st.failed,
         stack: seen,
+        js_seen,
+        circular: Vec::new(),
         current_depth: None,
+        protos_indexless: None,
     };
     let Some(out) = f.object(value_h, recurse, indent) else {
         return NanBox::undefined();
@@ -162,9 +212,9 @@ fn read_ctx(interp: &Interp, ctx: Handle) -> Option<(Opts, usize, Vec<u64>, bool
         .iter()
         .filter_map(|v| v.as_handle())
         .collect();
-    let custom = realm
-        .get_property(ctx, "customInspect")
-        .is_some_and(|v| realm.truthy(v));
+    let truthy = |k: &str| realm.get_property(ctx, k).is_some_and(|v| realm.truthy(v));
+    let custom = truthy("customInspect");
+    let getters = truthy("getters");
     Some((
         Opts {
             depth,
@@ -172,6 +222,7 @@ fn read_ctx(interp: &Interp, ctx: Handle) -> Option<(Opts, usize, Vec<u64>, bool
             max_array,
             max_string,
             compact,
+            getters,
         },
         indent as usize,
         seen,
@@ -180,7 +231,7 @@ fn read_ctx(interp: &Interp, ctx: Handle) -> Option<(Opts, usize, Vec<u64>, bool
 }
 
 /// The intrinsic prototypes, and whether plain objects / arrays over them
-/// print as the fast path prints them. `custom`: the custom-inspector
+/// print as the plan path prints them. `custom`: the custom-inspector
 /// symbol, when custom inspectors are on.
 fn make_env(
     interp: &mut Interp,
@@ -190,16 +241,21 @@ fn make_env(
     if cache.is_none() {
         let tag = interp.well_known_symbol("toStringTag");
         let iter = interp.well_known_symbol("iterator");
+        let has_instance = interp.well_known_symbol("hasInstance");
         let found = [
             NanBox::handle(interp.intrinsic_proto("Object")?.to_raw()),
             NanBox::handle(interp.intrinsic_proto("Array")?.to_raw()),
             interp.intrinsic_global("Object")?,
             interp.intrinsic_global("Array")?,
+            interp
+                .intrinsic_proto("Error")
+                .map_or_else(NanBox::undefined, |h| NanBox::handle(h.to_raw())),
         ];
         *cache = Some(Intrinsics {
             slots: found.map(|v| interp.persist(v)),
-            tag: interp.member_key(tag),
-            iter: interp.member_key(iter),
+            tag: interp.member_key(tag).into(),
+            iter: interp.member_key(iter).into(),
+            has_instance: interp.member_key(has_instance).into(),
             custom: None,
         });
     }
@@ -207,21 +263,24 @@ fn make_env(
     let custom = match custom {
         Some(c) if c.as_handle().is_some() => {
             if intr.custom.as_ref().is_none_or(|(s, _)| *s != c) {
-                intr.custom = Some((c, interp.member_key(c)));
+                intr.custom = Some((c, interp.member_key(c).into()));
             }
-            intr.custom.as_ref().map(|(_, k)| k.as_str())
+            intr.custom.as_ref().map(|(_, k)| Rc::clone(k))
         }
         Some(_) => return None,
         None => None,
     };
-    let [obj_proto, arr_proto, obj_ctor, arr_ctor] = intr
+    let [obj_proto, arr_proto, obj_ctor, arr_ctor, err_proto] = intr
         .slots
         .map(|i| interp.persistent(i).unwrap_or_else(NanBox::undefined));
     let obj_proto = Handle::from_raw(obj_proto.as_handle()?);
     let arr_proto = Handle::from_raw(arr_proto.as_handle()?);
+    let err_proto = err_proto.as_handle().map(Handle::from_raw);
     let (tag, iter) = (&intr.tag, &intr.iter);
     let realm = interp.realm();
-    let lacks = |p: Handle| !realm.has_own(p, tag) && custom.is_none_or(|c| !realm.has_own(p, c));
+    let lacks = |p: Handle| {
+        !realm.has_own(p, tag) && custom.as_deref().is_none_or(|c| !realm.has_own(p, c))
+    };
     // (A data property: `Array.prototype` keeps its named ones aside.)
     let ctor_is = |p: Handle, c: NanBox| {
         realm.accessor(p, "constructor").is_none()
@@ -237,8 +296,13 @@ fn make_env(
     Some(Env {
         obj_proto,
         arr_proto,
+        err_proto,
         obj_ok,
         arr_ok,
+        tag: Rc::clone(&intr.tag),
+        iter: Rc::clone(&intr.iter),
+        has_instance: Rc::clone(&intr.has_instance),
+        custom,
     })
 }
 
@@ -250,20 +314,114 @@ struct Fmt<'a> {
     failed: &'a mut Vec<u64>,
     /// The objects being formatted (the JS formatter's `seen` first).
     stack: Vec<u64>,
+    /// How many of `stack`'s entries are the JS formatter's: a cycle is
+    /// formatted here only when there are none (the whole value is ours).
+    js_seen: usize,
+    /// The objects a `[Circular *n]` points at, with their `n`.
+    circular: Vec<(u64, usize)>,
     /// `ctx.currentDepth` as `formatRaw` leaves it (`None`: untouched).
     current_depth: Option<f64>,
+    /// Whether neither `Array.prototype` nor `Object.prototype` has an
+    /// index property (so reading a hole gives `undefined`), once known.
+    protos_indexless: Option<bool>,
+}
+
+/// What the JS formatter's `getConstructorName` (`None`: a null-prototype
+/// chain) and `Symbol.toStringTag` read give for an object.
+struct Class {
+    ctor: Option<String>,
+    tag: String,
+}
+
+impl Class {
+    /// `getPrefix(constructor, tag, fallback, size)`.
+    fn prefix(&self, fallback: &str, size: &str) -> String {
+        let tag = self.tag.as_str();
+        match &self.ctor {
+            None if !tag.is_empty() && fallback != tag => {
+                format!("[{fallback}{size}: null prototype] [{tag}] ")
+            }
+            None => format!("[{fallback}{size}: null prototype] "),
+            Some(c) if !tag.is_empty() && c != tag => format!("{c}{size} [{tag}] "),
+            Some(c) => format!("{c}{size} "),
+        }
+    }
+
+    /// The text of an object past `depth`: `[Foo]`, or the null-prototype
+    /// prefix bare.
+    fn cut(&self) -> String {
+        let mut p = self.prefix("Object", "");
+        p.pop();
+        if self.ctor.is_some() {
+            format!("[{p}]")
+        } else {
+            p
+        }
+    }
+}
+
+/// What the walk of an object's prototype chain found.
+struct Chain {
+    class: Class,
+    /// `Symbol.iterator in value`.
+    iter: bool,
+    /// Whether `Error.prototype` is on the chain (`value instanceof Error`).
+    error: bool,
+    /// The first `constructor` data property's value on the chain (what
+    /// `value.constructor` reads), if it is reached with no accessor.
+    first_ctor: Option<NanBox>,
+}
+
+/// An own property: its value, or the text of an accessor.
+enum Prop {
+    Value(NanBox),
+    Text(&'static str),
+}
+
+/// An object's own enumerable properties.
+enum Props {
+    /// Slots of a key plan, read from an object of layout `shape`.
+    Plan(Rc<Shape>, Rc<[u32]>, Rc<[String]>),
+    /// Printed `name: ` prefixes and properties.
+    List(Vec<(String, Prop)>),
+}
+
+/// An entry of an array's output.
+enum Item {
+    Elem(NanBox),
+    Holes(usize),
+    More(usize),
 }
 
 /// What a value is, for the fast path.
 enum Kind {
-    Object(Rc<[u32]>, Rc<[String]>),
+    /// An ordinary object (its class `None` for a plain `Object` one).
+    Object(Option<Class>, Props),
     Array(usize),
+    Coll(Class, bool),
+    Typed(Class, &'static str, u8, usize),
+    /// A wrapper: the text around its primitive.
+    Boxed(String, NanBox, String),
+    /// Formatted whole (a `Date`, a `Buffer`).
+    Text(String),
 }
 
 impl Fmt<'_> {
     /// `formatValue(ctx, v, recurse)` with `ctx.indentationLvl` at `indent`;
     /// `None` when `v` is not one the fast path takes.
     fn value(&mut self, v: NanBox, recurse: f64, indent: usize) -> Option<String> {
+        if let Some(s) = self.primitive(v, indent) {
+            return Some(s);
+        }
+        let raw = v.as_handle()?;
+        if self.interp.realm().type_of_value(v) == "object" {
+            return self.object(Handle::from_raw(raw), recurse, indent);
+        }
+        None
+    }
+
+    /// `formatPrimitive` of a primitive other than a symbol.
+    fn primitive(&self, v: NanBox, indent: usize) -> Option<String> {
         match v.unpack() {
             Unpacked::Number(n) => return Some(number_text(n)),
             Unpacked::Bool(b) => return Some(String::from(if b { "true" } else { "false" })),
@@ -271,8 +429,7 @@ impl Fmt<'_> {
             Unpacked::Null => return Some(String::from("null")),
             _ => {}
         }
-        let raw = v.as_handle()?;
-        let h = Handle::from_raw(raw);
+        let h = Handle::from_raw(v.as_handle()?);
         match self.interp.realm().type_of_value(v) {
             "string" => {
                 let bytes = self.interp.realm().string_bytes(h)?;
@@ -284,44 +441,508 @@ impl Fmt<'_> {
                 s.push('n');
                 Some(s)
             }
-            "object" => self.object(h, recurse, indent),
             _ => None,
         }
+    }
+
+    /// `formatValue` of the object at `h` (see [`kind`](Self::kind)).
+    fn object(&mut self, h: Handle, recurse: f64, indent: usize) -> Option<String> {
+        let raw = h.to_raw();
+        if self.stack.contains(&raw) {
+            if self.js_seen != 0 {
+                return None;
+            }
+            let n = match self.circular.iter().find(|(r, _)| *r == raw) {
+                Some(&(_, n)) => n,
+                None => {
+                    let n = self.circular.len() + 1;
+                    self.circular.push((raw, n));
+                    n
+                }
+            };
+            return Some(format!("[Circular *{n}]"));
+        }
+        if self.failed.contains(&raw) || crate::stack::exhausted() {
+            return None;
+        }
+        let r = match self.kind(h) {
+            Some(kind) => self.object_of(h, kind, recurse, indent),
+            None => None,
+        };
+        if r.is_none() {
+            self.failed.push(raw);
+        }
+        r
     }
 
     /// What `h` is, when the fast path takes it.
     fn kind(&mut self, h: Handle) -> Option<Kind> {
         let realm = self.interp.realm();
+        // (Neither a plain array nor a keyed object is a proxy or
+        // host-exotic.)
         if let Some(proto) = realm.json_plain_array(h) {
             if !self.env.arr_ok || proto != Some(self.env.arr_proto) {
                 return None;
             }
             return Some(Kind::Array(realm.array_length(h)?));
         }
-        let shape = realm.plain_keyed_shape(h)?;
-        if !self.env.obj_ok
-            || realm.object_proto(h) != Some(self.env.obj_proto)
+        // (An object whose layout has a key plan holds no internal slot, so
+        // it has no builtin kind.)
+        if realm.is_object_cell(h)
+            && let Some(shape) = realm.plain_keyed_shape(h)
+        {
+            let shape = Rc::clone(shape);
+            if let Some(keys) = self.plan(h, &shape) {
+                return self.ordinary(h, Some((shape, keys)));
+            }
+        }
+        let realm = self.interp.realm();
+        if realm.proxy_at(h).is_some() || realm.is_host_exotic(h) {
+            return None;
+        }
+        let v = NanBox::handle(h.to_raw());
+        match self.interp.inspect_kind(v) {
+            None => self.ordinary(h, None),
+            Some("Map") => self.collection(h, false),
+            Some("Set") => self.collection(h, true),
+            Some("Date") => self.date(h),
+            Some(k @ ("Number" | "String" | "Boolean" | "BigInt")) => self.boxed(h, k),
+            Some(k) if k.len() > 5 && k.ends_with("Array") && k != "Array" => self.typed(h, k),
+            _ => None,
+        }
+    }
+
+    /// An ordinary object (no builtin kind); `plan`: its layout and key
+    /// plan, when it has one.
+    fn ordinary(&mut self, h: Handle, plan: Option<(Rc<Shape>, Keys)>) -> Option<Kind> {
+        let realm = self.interp.realm();
+        if !realm.is_object_cell(h)
             || realm.is_function_proto_intrinsic(h)
+            || self.interp.is_mapped_arguments(h)
         {
             return None;
         }
+        let proto = realm.object_proto(h);
+        let class = if self.env.obj_ok && proto == Some(self.env.obj_proto) && plan.is_some() {
+            None
+        } else {
+            let chain = self.chain(h, None)?;
+            if chain.error {
+                return None;
+            }
+            if self.env.custom.is_some() && proto.is_some() && !self.web_safe(chain.first_ctor)? {
+                return None;
+            }
+            Some(chain.class)
+        };
+        let props = match plan {
+            Some((shape, (slots, names))) => Props::Plan(shape, slots, names),
+            None => self.props(h)?,
+        };
+        Some(Kind::Object(class, props))
+    }
+
+    /// Whether `webInspector` finds no inspector for an object whose
+    /// `proto.constructor` is `ctor`; `None` when that read could run code.
+    fn web_safe(&self, ctor: Option<NanBox>) -> Option<bool> {
+        let Some(c) = ctor else {
+            return Some(true);
+        };
+        if self.interp.realm().type_of_value(c) != "function" {
+            return Some(true);
+        }
+        match self.fn_name(c)? {
+            Some(name) => Some(!WEB_CLASSES.contains(&name.as_str())),
+            None => Some(true),
+        }
+    }
+
+    /// The own `name` of the function `c` when it is a string data
+    /// property; `Some(None)` when it is another value; `None` when it is an
+    /// accessor or missing (a read would run code or walk further).
+    fn fn_name(&self, c: NanBox) -> Option<Option<String>> {
+        self.interp
+            .inspect_fn_name(Handle::from_raw(c.as_handle()?))
+    }
+
+    /// Walks the prototype chain of `h` for its constructor name, tag,
+    /// iterator, custom inspector and `Error.prototype` (see [`Chain`]);
+    /// `None` when a step could run code or the JS formatter must take it.
+    /// `typed`: the typed-array kind name the intrinsic tag getter gives.
+    fn chain(&mut self, h: Handle, typed: Option<&str>) -> Option<Chain> {
+        let mut ctor: Option<Option<String>> = None;
+        let mut tag: Option<String> = None;
+        let mut iter = false;
+        let mut error = false;
+        let mut first_ctor: Option<Option<NanBox>> = None;
+        let mut first: Option<Option<Handle>> = None;
+        let mut link = Some(h);
+        let mut n = 0;
+        while let Some(o) = link {
+            n += 1;
+            if n > CHAIN_MAX {
+                return None;
+            }
+            let realm = self.interp.realm();
+            if realm.proxy_at(o).is_some() || realm.is_host_exotic(o) {
+                return None;
+            }
+            if Some(o) == self.env.err_proto {
+                error = true;
+            }
+            if let Some(c) = &self.env.custom
+                && realm.has_own(o, c)
+            {
+                return None;
+            }
+            if tag.is_none() && realm.has_own(o, &self.env.tag) {
+                if o == h {
+                    return None;
+                }
+                if let Some((g, _)) = realm.accessor(o, &self.env.tag) {
+                    match typed {
+                        Some(k) if self.interp.is_typed_array_tag_getter(g) => {
+                            tag = Some(String::from(k));
+                        }
+                        _ => return None,
+                    }
+                } else {
+                    let t = realm.get_property(o, &self.env.tag)?;
+                    tag = Some(if realm.type_of_value(t) == "string" {
+                        realm.string_value(Handle::from_raw(t.as_handle()?))?
+                    } else {
+                        String::new()
+                    });
+                }
+            }
+            if !iter && realm.has_own(o, &self.env.iter) {
+                iter = true;
+            }
+            if realm.has_own(o, "constructor") {
+                let data = if realm.accessor(o, "constructor").is_some() {
+                    None
+                } else {
+                    realm.get_property(o, "constructor")
+                };
+                if first_ctor.is_none() && o != h {
+                    first_ctor = Some(data);
+                }
+                if ctor.is_none()
+                    && let Some(c) = data
+                    && let Some(name) = self.ctor_name(c, h)?
+                {
+                    ctor = Some(Some(name));
+                }
+            }
+            let next = self.interp.realm().object_proto(o);
+            if first.is_none() {
+                first = Some(next);
+            }
+            link = next;
+        }
+        let ctor = match ctor {
+            Some(c) => c,
+            // (`getConstructorName`'s `<Complex prototype>` forms are the
+            // JS formatter's.)
+            None if first == Some(None) => None,
+            None => return None,
+        };
+        Some(Chain {
+            class: Class {
+                ctor,
+                tag: tag.unwrap_or_default(),
+            },
+            iter,
+            error,
+            // (An accessor `constructor` first: `None`, giving up.)
+            first_ctor: match first_ctor {
+                Some(Some(c)) => Some(c),
+                Some(None) => return None,
+                None => None,
+            },
+        })
+    }
+
+    /// The name `getConstructorName` takes from the `constructor` data
+    /// property `c` of a link of `h`'s chain: `Some(None)` when it skips
+    /// it, `None` when the check could run code.
+    fn ctor_name(&mut self, c: NanBox, h: Handle) -> Option<Option<String>> {
+        if self.interp.realm().type_of_value(c) != "function" {
+            return Some(None);
+        }
+        let Some(name) = self.fn_name(c)? else {
+            // (`String(name)` of a non-string name: the JS formatter's.)
+            return None;
+        };
+        if name.is_empty() {
+            return Some(None);
+        }
+        Some(
+            self.instance_of(h, Handle::from_raw(c.as_handle()?))?
+                .then_some(name),
+        )
+    }
+
+    /// `h instanceof c` with the intrinsic `Symbol.hasInstance`; `None`
+    /// when the check could run code.
+    fn instance_of(&mut self, h: Handle, c: Handle) -> Option<bool> {
+        {
+            let realm = self.interp.realm();
+            if realm.has_own(c, crate::nbexec::BOUND_TARGET) {
+                return None;
+            }
+            let mut link = Some(c);
+            let mut n = 0;
+            while let Some(l) = link {
+                n += 1;
+                if n > CHAIN_MAX || realm.proxy_at(l).is_some() {
+                    return None;
+                }
+                if realm.is_function_proto_intrinsic(l) {
+                    break;
+                }
+                if realm.has_own(l, &self.env.has_instance) {
+                    return None;
+                }
+                link = realm.object_proto(l);
+            }
+        }
+        if self.interp.realm().fn_owes_proto(c) {
+            self.interp.realm_mut().materialize_fn_proto(c);
+        }
+        let realm = self.interp.realm();
+        if realm.accessor(c, "prototype").is_some() {
+            return None;
+        }
+        let Some(p) = realm
+            .get_property(c, "prototype")
+            .and_then(NanBox::as_handle)
+        else {
+            return Some(false);
+        };
+        let mut link = realm.object_proto(h);
+        let mut n = 0;
+        while let Some(l) = link {
+            n += 1;
+            if n > CHAIN_MAX || realm.proxy_at(l).is_some() {
+                return None;
+            }
+            if l.to_raw() == p {
+                return Some(true);
+            }
+            link = realm.object_proto(l);
+        }
+        Some(false)
+    }
+
+    /// Whether `h` has no own enumerable property (string or symbol keyed;
+    /// a string wrapper's indices aside).
+    fn no_own_keys(&self, h: Handle) -> bool {
+        let realm = self.interp.realm();
+        if realm.is_object_cell(h) {
+            realm.object_keys_with_symbols(h).is_empty()
+        } else {
+            realm.aux_named_keys(h).is_empty() && realm.aux_enumerable_symbol_keys(h).is_empty()
+        }
+    }
+
+    /// A `Map` (`set`: a `Set`) with no own property.
+    fn collection(&mut self, h: Handle, set: bool) -> Option<Kind> {
+        if self.interp.realm().collection_is_weak(h) || !self.no_own_keys(h) {
+            return None;
+        }
+        let chain = self.chain(h, None)?;
+        if !chain.iter && chain.class.ctor.is_some() {
+            return None;
+        }
+        Some(Kind::Coll(chain.class, set))
+    }
+
+    /// A typed array (of kind name `k`) with no own property: `<Buffer ..>`
+    /// for a `Buffer` (custom inspectors on), `Uint8Array(n) [ .. ]` else.
+    fn typed(&mut self, h: Handle, k: &'static str) -> Option<Kind> {
+        if !self.no_own_keys(h) {
+            return None;
+        }
+        let chain = self.chain(h, Some(k))?;
+        let realm = self.interp.realm();
+        let len = realm.typed_len(h).unwrap_or(0);
+        if self.env.custom.is_some() && k == "Uint8Array" && self.is_buffer(h)? {
+            let name = match chain.first_ctor {
+                Some(c) if realm.type_of_value(c) == "function" => {
+                    self.fn_name(c)?.unwrap_or_else(|| String::from("Buffer"))
+                }
+                _ => String::from("Buffer"),
+            };
+            let v = NanBox::handle(h.to_raw());
+            let bytes = self.interp.inspect_view_bytes(v, BUFFER_SHOWN)?;
+            let mut s = format!("<{name} ");
+            for (i, b) in bytes.iter().enumerate() {
+                if i != 0 {
+                    s.push(' ');
+                }
+                s.push_str(&format!("{b:02x}"));
+            }
+            if len > BUFFER_SHOWN {
+                let more = len - BUFFER_SHOWN;
+                s.push_str(&format!(
+                    " ... {more} more byte{}",
+                    if more > 1 { "s" } else { "" }
+                ));
+            }
+            s.push('>');
+            return Some(Kind::Text(s));
+        }
+        if !chain.iter && chain.class.ctor.is_some() {
+            return None;
+        }
+        let kind = self.interp.realm().typed_kind(h)?;
+        Some(Kind::Typed(chain.class, k, kind, len))
+    }
+
+    /// `isBuffer`: whether `globalThis.Buffer.prototype` is on `h`'s chain;
+    /// `None` when reading it could run code.
+    fn is_buffer(&self, h: Handle) -> Option<bool> {
+        let realm = self.interp.realm();
+        let g = self.interp.global_object()?;
+        if realm.accessor(g, "Buffer").is_some() {
+            return None;
+        }
+        let Some(b) = realm.get_property(g, "Buffer") else {
+            return Some(false);
+        };
+        if realm.type_of_value(b) != "function" {
+            return Some(false);
+        }
+        let bh = Handle::from_raw(b.as_handle()?);
+        if realm.accessor(bh, "prototype").is_some() {
+            return None;
+        }
+        let p = realm.get_property(bh, "prototype")?;
+        let mut link = realm.object_proto(h);
+        while let Some(l) = link {
+            if NanBox::handle(l.to_raw()) == p {
+                return Some(true);
+            }
+            link = realm.object_proto(l);
+        }
+        Some(false)
+    }
+
+    /// A `Date` with no own property: its ISO text.
+    fn date(&mut self, h: Handle) -> Option<Kind> {
+        if !self.no_own_keys(h) {
+            return None;
+        }
+        let chain = self.chain(h, None)?;
+        let t = self.interp.realm().date_at(h)?;
+        let base = if t.is_nan() {
+            String::from("Invalid Date")
+        } else {
+            crate::realm::date_to_iso(t)
+        };
+        let prefix = chain.class.prefix("Date", "");
+        Some(Kind::Text(if prefix == "Date " {
+            base
+        } else {
+            prefix + &base
+        }))
+    }
+
+    /// A `Number` / `String` / `Boolean` / `BigInt` wrapper (kind `k`) with
+    /// no own property: `[Number: 3]`.
+    fn boxed(&mut self, h: Handle, k: &str) -> Option<Kind> {
+        if !self.no_own_keys(h) {
+            return None;
+        }
+        let chain = self.chain(h, None)?;
+        if chain.error {
+            return None;
+        }
+        let prim = self.interp.inspect_boxed(NanBox::handle(h.to_raw()))?;
+        let mut s = format!("[{k}");
+        match &chain.class.ctor {
+            Some(c) if c == k => {}
+            Some(c) => s.push_str(&format!(" ({c})")),
+            None => s.push_str(" (null prototype)"),
+        }
+        s.push_str(": ");
+        let mut tail = String::from("]");
+        let tag = &chain.class.tag;
+        if !tag.is_empty() && chain.class.ctor.as_deref() != Some(tag.as_str()) {
+            tail.push_str(&format!(" [{tag}]"));
+        }
+        Some(Kind::Boxed(s, prim, tail))
+    }
+
+    /// The own enumerable properties of the ordinary object `h`: string
+    /// keys first, then symbols, accessors printed as the JS formatter
+    /// prints them with no `getters` option.
+    fn props(&self, h: Handle) -> Option<Props> {
+        let realm = self.interp.realm();
+        let keys = realm.object_keys_with_symbols(h);
+        let mut out = Vec::with_capacity(keys.len());
+        let mut syms = Vec::new();
+        for k in &keys {
+            if k.starts_with(crate::shape::SYMBOL_KEY_PREFIX) {
+                syms.push(k);
+            } else if k.starts_with('\0') {
+                return None;
+            } else {
+                out.push((key_name(k), self.prop(h, k)?));
+            }
+        }
+        for k in syms {
+            let id = k[crate::shape::SYMBOL_KEY_PREFIX.len()..]
+                .parse::<u64>()
+                .ok()?;
+            let sym = realm.symbol_for_id(id)?;
+            // (A lone surrogate is no UTF-8: the JS formatter's.)
+            let text = String::from_utf8(realm.symbol_descriptive_wtf8(sym)?).ok()?;
+            let mut name = String::from("[");
+            escape_key(&mut name, &text);
+            name.push_str("]: ");
+            out.push((name, self.prop(h, k)?));
+        }
+        Some(Props::List(out))
+    }
+
+    /// The own property `k` of `h` as `formatProperty` shows it.
+    fn prop(&self, h: Handle, k: &str) -> Option<Prop> {
+        let realm = self.interp.realm();
+        if let Some((g, s)) = realm.accessor(h, k) {
+            let (g, s) = (!g.is_undefined(), !s.is_undefined());
+            if g && self.opts.getters {
+                return None;
+            }
+            return Some(Prop::Text(match (g, s) {
+                (true, true) => "[Getter/Setter]",
+                (true, false) => "[Getter]",
+                (false, true) => "[Setter]",
+                (false, false) => "undefined",
+            }));
+        }
+        Some(Prop::Value(realm.get_property(h, k)?))
+    }
+
+    /// The key plan of a plain-layout object (see [`plan_keys`](Self::plan_keys)).
+    fn plan(&mut self, h: Handle, shape: &Rc<Shape>) -> Option<Keys> {
         let at = match self.plans.iter().position(|p| Rc::ptr_eq(&p.shape, shape)) {
             Some(at) => at,
             None => {
-                let shape = Rc::clone(shape);
-                let keys = self.plan_keys(h, &shape);
+                let keys = self.plan_keys(h, shape);
                 if self.plans.len() >= PLAN_CAP {
                     self.plans.remove(0);
                 }
-                self.plans.push(KeyPlan { shape, keys });
+                self.plans.push(KeyPlan {
+                    shape: Rc::clone(shape),
+                    keys,
+                });
                 self.plans.len() - 1
             }
         };
         let (slots, names) = self.plans[at].keys.as_ref()?;
-        if self.interp.is_mapped_arguments(h) {
-            return None;
-        }
-        Some(Kind::Object(Rc::clone(slots), Rc::clone(names)))
+        Some((Rc::clone(slots), Rc::clone(names)))
     }
 
     /// The slots and printed names of `h`'s keys (of layout `shape`), or
@@ -350,52 +971,160 @@ impl Fmt<'_> {
         Some((slots, printed))
     }
 
-    /// `formatValue` of the object at `h` (see [`kind`](Self::kind)).
-    fn object(&mut self, h: Handle, recurse: f64, indent: usize) -> Option<String> {
-        let raw = h.to_raw();
-        if self.stack.contains(&raw) || self.failed.contains(&raw) || crate::stack::exhausted() {
-            return None;
+    /// Whether neither `Array.prototype` nor `Object.prototype` holds an
+    /// index property.
+    fn protos_indexless(&mut self) -> bool {
+        if let Some(b) = self.protos_indexless {
+            return b;
         }
-        let kind = self.kind(h)?;
-        let r = self.object_of(h, kind, recurse, indent);
-        if r.is_none() {
-            self.failed.push(raw);
+        let realm = self.interp.realm();
+        let b = realm.array_length(self.env.arr_proto) == Some(0)
+            && realm
+                .aux_all_keys(self.env.arr_proto)
+                .iter()
+                .all(|k| !is_index(k))
+            && realm
+                .own_property_names(self.env.obj_proto)
+                .is_some_and(|ks| ks.iter().all(|k| !is_index(k)));
+        self.protos_indexless = Some(b);
+        b
+    }
+
+    /// The `<ref *n> ` base of `h`, when a cycle points at it.
+    fn base(&self, h: Handle) -> String {
+        match self.circular.iter().find(|(r, _)| *r == h.to_raw()) {
+            Some((_, n)) => format!("<ref *{n}>"),
+            None => String::new(),
         }
-        r
     }
 
     fn object_of(&mut self, h: Handle, kind: Kind, recurse: f64, indent: usize) -> Option<String> {
         let depth_cut = self.opts.depth.is_some_and(|d| recurse > d);
         match kind {
-            Kind::Object(slots, names) => {
-                if slots.is_empty() {
-                    return Some(String::from("{}"));
+            Kind::Text(s) => Some(s),
+            // (`getBoxedBase` passes `ctx`: a long string splits at its level.)
+            Kind::Boxed(head, prim, tail) => Some(head + &self.primitive(prim, indent)? + &tail),
+            Kind::Object(class, props) => {
+                let class =
+                    class.filter(|c| c.ctor.as_deref() != Some("Object") || !c.tag.is_empty());
+                let open = match &class {
+                    None => String::from("{"),
+                    Some(c) => c.prefix("Object", "") + "{",
+                };
+                let cut = |class: &Option<Class>| match class {
+                    None => String::from("[Object]"),
+                    Some(c) => c.cut(),
+                };
+                let empty = match &props {
+                    Props::Plan(_, slots, _) => slots.is_empty(),
+                    Props::List(list) => list.is_empty(),
+                };
+                if empty {
+                    return Some(open + "}");
                 }
                 if depth_cut {
-                    return Some(String::from("[Object]"));
+                    return Some(cut(&class));
                 }
-                let shape = Rc::clone(self.interp.realm().plain_keyed_shape(h)?);
-                let mut vals = alloc::vec![NanBox::undefined(); slots.len()];
-                if !self
-                    .interp
-                    .realm()
-                    .json_slots_under(h, &shape, &slots, &mut vals)
-                {
-                    return None;
+                let rt = recurse + 1.0;
+                let mut output;
+                match props {
+                    Props::Plan(shape, slots, names) => {
+                        let mut vals = alloc::vec![NanBox::undefined(); slots.len()];
+                        if !self
+                            .interp
+                            .realm()
+                            .json_slots_under(h, &shape, &slots, &mut vals)
+                        {
+                            return None;
+                        }
+                        self.current_depth = Some(rt);
+                        self.stack.push(h.to_raw());
+                        output = Vec::with_capacity(vals.len());
+                        for (v, name) in vals.into_iter().zip(names.iter()) {
+                            let s = self.value(v, rt, indent + 2)?;
+                            let mut e = String::with_capacity(name.len() + s.len());
+                            e.push_str(name);
+                            e.push_str(&s);
+                            output.push(e);
+                        }
+                    }
+                    Props::List(list) => {
+                        self.current_depth = Some(rt);
+                        self.stack.push(h.to_raw());
+                        output = Vec::with_capacity(list.len());
+                        for (mut e, p) in list {
+                            match p {
+                                Prop::Value(v) => e.push_str(&self.value(v, rt, indent + 2)?),
+                                Prop::Text(t) => e.push_str(t),
+                            }
+                            output.push(e);
+                        }
+                    }
                 }
+                self.stack.pop();
+                let base = self.base(h);
+                Some(self.reduce(output, &base, &open, "}", None, rt, indent))
+            }
+            Kind::Coll(class, set) => {
+                let size = self.interp.realm().collection_size(h)?;
+                let prefix = class.prefix(if set { "Set" } else { "Map" }, &format!("({size})"));
+                if size == 0 {
+                    return Some(prefix + "{}");
+                }
+                if depth_cut {
+                    return Some(class.cut());
+                }
+                let entries = self.interp.realm().collection_entries(h)?;
+                let max = self.opts.max_array.max(0.0).min(size as f64) as usize;
                 let rt = recurse + 1.0;
                 self.current_depth = Some(rt);
                 self.stack.push(h.to_raw());
-                let mut output = Vec::with_capacity(vals.len());
-                for (v, name) in vals.into_iter().zip(names.iter()) {
-                    let s = self.value(v, rt, indent + 2)?;
-                    let mut e = String::with_capacity(name.len() + s.len());
-                    e.push_str(name);
-                    e.push_str(&s);
-                    output.push(e);
+                let mut output = Vec::with_capacity(max + 1);
+                for &(k, v) in entries.iter().take(max) {
+                    let mut s = self.value(k, rt, indent + 2)?;
+                    if !set {
+                        s.push_str(" => ");
+                        s.push_str(&self.value(v, rt, indent + 2)?);
+                    }
+                    output.push(s);
                 }
                 self.stack.pop();
-                Some(self.reduce(output, "{", "}", None, rt, indent))
+                if size > max {
+                    output.push(more_items(size - max));
+                }
+                let base = self.base(h);
+                Some(self.reduce(output, &base, &(prefix + "{"), "}", None, rt, indent))
+            }
+            Kind::Typed(class, name, kind, len) => {
+                let prefix = class.prefix(name, &format!("({len})"));
+                if len == 0 {
+                    return Some(prefix + "[]");
+                }
+                if depth_cut {
+                    return Some(class.cut());
+                }
+                let rt = recurse + 1.0;
+                self.current_depth = Some(rt);
+                let max = self.opts.max_array.max(0.0).min(len as f64) as usize;
+                let el = crate::realm::typed_elem_size(kind);
+                let bytes = self
+                    .interp
+                    .inspect_view_bytes(NanBox::handle(h.to_raw()), max * el)?;
+                let mut output: Vec<String> = bytes
+                    .chunks_exact(el)
+                    .map(|e| match kind {
+                        9 => format!("{}n", i64::from_le_bytes(e.try_into().unwrap_or([0; 8]))),
+                        10 => format!("{}n", u64::from_le_bytes(e.try_into().unwrap_or([0; 8]))),
+                        _ => number_text(crate::nbexec::decode_typed_element(kind, e)),
+                    })
+                    .collect();
+                if output.len() != max {
+                    return None;
+                }
+                if len > max {
+                    output.push(more_items(len - max));
+                }
+                Some(self.reduce(output, "", &(prefix + "["), "]", Some(true), rt, indent))
             }
             Kind::Array(len) => {
                 if len == 0 {
@@ -405,34 +1134,92 @@ impl Fmt<'_> {
                     return Some(String::from("[Array]"));
                 }
                 let max = self.opts.max_array.max(0.0).min(len as f64) as usize;
-                // The shown elements, and the one after them that
-                // `groupArrayElements` looks at, are all present.
-                let elems: Vec<NanBox> = {
-                    let e = self.interp.realm().array_elements(h)?;
-                    let look = (max + 1).min(len);
-                    if e.len() < look || e[..look].iter().any(|v| v.is_hole()) {
-                        return None;
-                    }
-                    e[..look].to_vec()
-                };
+                let (items, pad) = self.array_items(h, len, max)?;
                 let rt = recurse + 1.0;
                 self.current_depth = Some(rt);
                 self.stack.push(h.to_raw());
-                let mut output = Vec::with_capacity(max + 1);
-                for &v in &elems[..max] {
-                    output.push(self.value(v, rt, indent + 2)?);
+                let mut output = Vec::with_capacity(items.len());
+                for item in items {
+                    output.push(match item {
+                        Item::Elem(v) => self.value(v, rt, indent + 2)?,
+                        Item::Holes(n) => {
+                            format!("<{n} empty item{}>", if n > 1 { "s" } else { "" })
+                        }
+                        Item::More(n) => more_items(n),
+                    });
                 }
                 self.stack.pop();
-                if len > max {
-                    let n = len - max;
-                    output.push(alloc::format!(
-                        "... {n} more item{}",
-                        if n > 1 { "s" } else { "" }
-                    ));
-                }
-                Some(self.reduce(output, "[", "]", Some(&elems), rt, indent))
+                let pad = match pad {
+                    Some(p) => p,
+                    None if self.protos_indexless() => false,
+                    None => return None,
+                };
+                let base = self.base(h);
+                Some(self.reduce(output, &base, "[", "]", Some(pad), rt, indent))
             }
         }
+    }
+
+    /// The entries `formatArray` (or `formatSparse`, with holes) lists for
+    /// the first `max` items of the plain array `h` of length `len`, and
+    /// whether `groupArrayElements` pads them at the start (every value
+    /// `value[i]` it looks at a number or bigint): `None` for the latter when
+    /// it looks at a hole (its answer then depends on the prototypes).
+    #[allow(clippy::type_complexity)]
+    fn array_items(&self, h: Handle, len: usize, max: usize) -> Option<(Vec<Item>, Option<bool>)> {
+        let realm = self.interp.realm();
+        let e = realm.array_elements(h)?;
+        let present = |i: usize| i < e.len() && !e[i].is_hole();
+        let mut items = Vec::with_capacity(max + 1);
+        let mut i = 0;
+        while i < max && present(i) {
+            items.push(Item::Elem(e[i]));
+            i += 1;
+        }
+        if i < max {
+            let mut index = i;
+            let mut k = i;
+            while items.len() < max {
+                let Some(num) = (k..e.len()).find(|&j| present(j)) else {
+                    break;
+                };
+                if num != index {
+                    items.push(Item::Holes(num - index));
+                    index = num;
+                    if items.len() == max {
+                        break;
+                    }
+                }
+                items.push(Item::Elem(e[num]));
+                index += 1;
+                k = num + 1;
+            }
+            let remaining = len - index;
+            if items.len() != max {
+                if remaining > 0 {
+                    items.push(Item::Holes(remaining));
+                }
+            } else if remaining > 0 {
+                items.push(Item::More(remaining));
+            }
+        } else if len > max {
+            items.push(Item::More(len - max));
+        }
+        let numeric = |v: NanBox| v.as_number().is_some() || realm.type_of_value(v) == "bigint";
+        let mut pad = Some(true);
+        if items.len() > 6 {
+            for v in (0..items.len()).map(|i| e.get(i).filter(|x| !x.is_hole())) {
+                let Some(&v) = v else {
+                    pad = None;
+                    break;
+                };
+                if !numeric(v) {
+                    pad = Some(false);
+                    break;
+                }
+            }
+        }
+        Some((items, pad))
     }
 
     /// `formatPrimitive` of a string (as UTF-16 code units).
@@ -443,7 +1230,7 @@ impl Fmt<'_> {
             let keep = self.opts.max_string as usize;
             let more = value.len() - keep;
             value = &value[..keep];
-            trailer = alloc::format!(
+            trailer = format!(
                 "... {more} more character{}",
                 if more > 1 { "s" } else { "" }
             );
@@ -485,14 +1272,16 @@ impl Fmt<'_> {
         Some(out)
     }
 
-    /// `reduceToSingleString` (no base: the fast path's objects have none);
-    /// `elems` are an array's elements (its entries may be grouped).
+    /// `reduceToSingleString`; `pad`, for an array's entries (which may
+    /// be grouped): whether grouped numbers are padded at the start.
+    #[allow(clippy::too_many_arguments)]
     fn reduce(
         &self,
         mut output: Vec<String>,
+        base: &str,
         open: &str,
         close: &str,
-        elems: Option<&[NanBox]>,
+        pad: Option<bool>,
         rt: f64,
         indent: usize,
     ) -> String {
@@ -500,17 +1289,21 @@ impl Fmt<'_> {
             && compact >= 1.0
         {
             let entries = output.len();
-            if let Some(elems) = elems
+            if let Some(pad) = pad
                 && entries > 6
             {
-                output = self.group(output, indent, elems, compact);
+                output = self.group(output, indent, pad, compact);
             }
             if self.current_depth.unwrap_or(0.0) - rt < compact && entries == output.len() {
-                let start = output.len() + indent + open.len() + 10;
-                if self.below_break_length(&output, start) {
+                let start = output.len() + indent + len16(open) + len16(base) + 10;
+                if self.below_break_length(&output, start) && !base.contains('\n') {
                     let joined = output.join(", ");
                     if !joined.contains('\n') {
-                        let mut s = String::with_capacity(joined.len() + 4);
+                        let mut s = String::with_capacity(joined.len() + base.len() + 8);
+                        if !base.is_empty() {
+                            s.push_str(base);
+                            s.push(' ');
+                        }
                         s.push_str(open);
                         s.push(' ');
                         s.push_str(&joined);
@@ -524,6 +1317,10 @@ impl Fmt<'_> {
         let mut ind = String::from("\n");
         push_spaces(&mut ind, indent);
         let mut s = String::new();
+        if !base.is_empty() {
+            s.push_str(base);
+            s.push(' ');
+        }
         s.push_str(open);
         s.push_str(&ind);
         s.push_str("  ");
@@ -536,7 +1333,7 @@ impl Fmt<'_> {
         s
     }
 
-    /// `isBelowBreakLength` with no base.
+    /// `isBelowBreakLength` (the base checked by the caller).
     fn below_break_length(&self, output: &[String], start: usize) -> bool {
         let bl = self.opts.break_length;
         let mut total = (output.len() + start) as f64;
@@ -557,7 +1354,7 @@ impl Fmt<'_> {
         &self,
         output: Vec<String>,
         indent: usize,
-        elems: &[NanBox],
+        pad_start: bool,
         compact: f64,
     ) -> Vec<String> {
         let mut total = 0.0f64;
@@ -600,11 +1397,6 @@ impl Fmt<'_> {
                 line + SEP
             })
             .collect();
-        let pad_start = (0..output.len()).all(|v| {
-            elems.get(v).is_some_and(|&e| {
-                e.as_number().is_some() || self.interp.realm().type_of_value(e) == "bigint"
-            })
-        });
         let mut tmp = Vec::new();
         let mut row = 0;
         while row < out_len {
@@ -633,6 +1425,17 @@ impl Fmt<'_> {
         }
         tmp
     }
+}
+
+/// `... n more item(s)`.
+fn more_items(n: usize) -> String {
+    format!("... {n} more item{}", if n > 1 { "s" } else { "" })
+}
+
+/// Whether `k` is an array index key.
+fn is_index(k: &str) -> bool {
+    k.parse::<u32>()
+        .is_ok_and(|n| n != u32::MAX && format!("{n}") == k)
 }
 
 /// Appends `s` padded with spaces to `n` UTF-16 units, at the start
@@ -687,6 +1490,18 @@ fn key_name(k: &str) -> String {
     };
     s.push_str(": ");
     s
+}
+
+/// `escapeKey`: control characters, `'`, `\` and C1 controls escaped.
+fn escape_key(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        let c = u32::from(ch);
+        if c < 32 || c == 39 || c == 92 || (127..160).contains(&c) {
+            push_meta(out, c as u16);
+        } else {
+            out.push(ch);
+        }
+    }
 }
 
 /// WTF-8 bytes as UTF-16 code units (lone surrogates kept).
@@ -760,7 +1575,7 @@ fn str_escape(units: &[u16]) -> String {
                 out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
                 i += 1;
             } else {
-                out.push_str(&alloc::format!("\\u{c:x}"));
+                out.push_str(&format!("\\u{c:x}"));
             }
         } else {
             out.push(char::from_u32(u32::from(c)).unwrap_or('\u{FFFD}'));
@@ -781,7 +1596,7 @@ fn push_meta(out: &mut String, c: u16) {
         13 => out.push_str("\\r"),
         39 => out.push_str("\\'"),
         92 => out.push_str("\\\\"),
-        _ => out.push_str(&alloc::format!("\\x{c:02X}")),
+        _ => out.push_str(&format!("\\x{c:02X}")),
     }
 }
 

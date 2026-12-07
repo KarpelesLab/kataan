@@ -8,8 +8,8 @@
 use alloc::vec::Vec;
 
 use super::{
-    ARGS_MARKER, DATA_VIEW_BUF, ERROR_DATA, GEN_COLL, GEN_CSTATE, GEN_DONE, Interp, PRIM_WRAP,
-    SHARED_ARRAY_BUFFER_BRAND, TYPED_ARRAY_KINDS,
+    ARGS_MARKER, DATA_VIEW_BUF, ERROR_DATA, GEN_COLL, GEN_CSTATE, GEN_DONE, Interp,
+    N_TYPED_ARRAY_TO_STRING_TAG, PRIM_WRAP, SHARED_ARRAY_BUFFER_BRAND, TYPED_ARRAY_KINDS,
 };
 use crate::heap::Handle;
 use crate::nanbox::NanBox;
@@ -155,5 +155,51 @@ impl Interp {
             }
         }
         Some((out, kind == 2))
+    }
+
+    /// Whether `g` is the intrinsic `get %TypedArray%.prototype[Symbol.toStringTag]`
+    /// (which reads the receiver's kind and runs no user code).
+    #[must_use]
+    pub(crate) fn is_typed_array_tag_getter(&self, g: NanBox) -> bool {
+        g.as_handle().is_some_and(|r| {
+            self.realm.native_at(Handle::from_raw(r)) == Some(N_TYPED_ARRAY_TO_STRING_TAG)
+        })
+    }
+
+    /// The first `max` bytes a `BufferSource` `v` exposes (a copy).
+    #[must_use]
+    pub(crate) fn inspect_view_bytes(&self, v: NanBox, max: usize) -> Option<Vec<u8>> {
+        let w = self.byte_window(v)?;
+        let n = w.len.min(max);
+        let bytes = self.realm.bytes_at(w.store)?;
+        if let Some(plain) = bytes.plain() {
+            return Some(plain.get(w.off..w.off + n).unwrap_or(&[]).to_vec());
+        }
+        bytes.to_vec(w.off, n)
+    }
+
+    /// The own `name` of the function `f` read without running code: its
+    /// text when it is a string data property (a host function's declared
+    /// name included), `Some(None)` for another value, `None` when it is an
+    /// accessor or not found this way.
+    #[must_use]
+    pub(crate) fn inspect_fn_name(&self, f: Handle) -> Option<Option<alloc::string::String>> {
+        let realm = &self.realm;
+        if realm.accessor(f, "name").is_some() {
+            return None;
+        }
+        if realm.has_own(f, "name") {
+            let n = realm.get_property(f, "name")?;
+            if realm.type_of_value(n) != "string" {
+                return Some(None);
+            }
+            return Some(Some(realm.string_value(Handle::from_raw(n.as_handle()?))?));
+        }
+        if self.fn_meta_synthesizable(f, "name")
+            && let Some(id) = realm.host_fn_at(f)
+        {
+            return Some(Some(alloc::string::String::from(self.host_fn_meta(id)?.0)));
+        }
+        None
     }
 }

@@ -76,6 +76,7 @@ const FIXTURES: &[&str] = &[
     "format.js",
     "misc.js",
     "native.js",
+    "native_kinds.js",
     "objects.js",
     "primitives.js",
     "strings.js",
@@ -123,6 +124,13 @@ fn misc() {
 #[test]
 fn native() {
     check("native.js");
+}
+/// Maps, Sets, class instances, typed arrays, Buffers, Dates, wrappers,
+/// symbol keys, accessors, holes and cycles (formatted natively) under many
+/// options, and the values around them left to the JS formatter.
+#[test]
+fn native_kinds() {
+    check("native_kinds.js");
 }
 #[test]
 fn objects() {

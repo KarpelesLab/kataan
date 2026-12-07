@@ -1,0 +1,3250 @@
+0 -
+Float32Array(2) [ -75.5, -131.5 ]
+1 -
+-81888n
+2 {"compact":1}
+<ref *1> {
+  a: {
+    [Symbol(with space)]: [Getter/Setter],
+    [Symbol(q\'uote)]: [Getter/Setter]
+  },
+  self: [Circular *1]
+}
+3 {"compact":1}
+<Buffer >
+4 {"colors":true}
+[33m-43008n[39m
+5 {"colors":true}
+{}
+6 {"colors":true}
+[33m444[39m
+7 -
+MySet(14) [Set] {
+  <Buffer 00 40 00 00 40>,
+  {},
+  'a',
+  [],
+  MyMap(2) [Map] {
+    'key0' => [ [MySet [Set]], [MySet [Set]] ],
+    'key1' => <Buffer 00 00 00 40 00 00 00 00 40 00 00 00 00 00 38 00 38 00 40 00 38 00 00 00 40 00 00 40 00 38 00 38 00 40 80 00 00 40 00 00 00 40 80 00 00 00 00 00 00 00 ... 14 more bytes>
+  },
+  MySet(0) [Set] {},
+  <Buffer 00>,
+  <ref *1> {
+    a: MySet(4) [Set] {
+      MySet(0) [Set] {},
+      <Buffer 00 00 40 00 00 40 00 40 00 39 80 80 00 40 80 80 80 80 00 00 00 00 00 00 00 00 00 00 00 00 00 38 00 40 00 00 40 80 00 00 00 00 00 00 00 00 00 00>,
+      [Empty],
+      [Object]
+    },
+    self: [Circular *1]
+  },
+  {},
+  -31104n,
+  {},
+  {
+    '10': {},
+    __proto__1: -14560n,
+    a2: MySet(24) [Set] {
+      {},
+      [MySet [Set]],
+      [MyMap [Map]],
+      MyMap(0) [Map] {},
+      <Buffer 00 00 40 00 40>,
+      'ünïcödé',
+      MySet(0) [Set] {},
+      [Object],
+      <Buffer 00 38>,
+      [Legacy],
+      {},
+      4,
+      {},
+      [Empty],
+      [Point3],
+      -58528n,
+      -51200n,
+      [Array],
+      [Legacy],
+      -292,
+      [MyMap [Map]],
+      [Legacy],
+      [Object],
+      {}
+    }
+  },
+  <Buffer 40 00 00 00 00 00 00>,
+  {
+    '11': <Buffer 00 40 00 00 00>,
+    '12': <ref *2> {
+      a: 1653-02-10T06:13:20.000Z,
+      self: [Circular *2],
+      m: [Map]
+    },
+    a0: <ref *3> { a: -212, self: [Circular *3], m: [Map] }
+  }
+}
+8 -
+MySet(0) [Set] {}
+9 {"compact":1}
+{}
+10 {"colors":true}
+[36m<ref *1>[39m {
+  a: {
+    [[32mSymbol(s)[39m]: [36m[Getter/Setter][39m,
+    [[32mSymbol(with space)[39m]: { [32m'10'[39m: [33m-93280n[39m }
+  },
+  self: [36m[Circular *1][39m,
+  m: Map(1) { [33m1[39m => [36m[Circular *1][39m }
+}
+11 -
+{
+  '10': {},
+  key1: {
+    [Symbol(with space)]: [Getter/Setter],
+    [Symbol(q\'uote)]: [Getter/Setter]
+  },
+  key2: <Buffer 40 00 00 00 00>,
+  'with space3': 'line1\nline2'
+}
+12 {"compact":1}
+'line1\nline2'
+13 {"colors":true}
+[]
+14 {"colors":true}
+{ a: [33m-94624n[39m }
+15 -
+{}
+16 {"colors":true}
+{
+  [[32mSymbol(q\'uote)[39m]: [36m[Getter][39m,
+  [[32mSymbol(reg)[39m]: [36m[Getter/Setter][39m,
+  [[32mSymbol(with space)[39m]: { [[32mSymbol(s)[39m]: [36m[Getter/Setter][39m },
+  [[32mSymbol(s)[39m]: [36m[Getter/Setter][39m
+}
+17 {"colors":true}
+[33m-18816n[39m
+18 {"colors":true}
+[35mInvalid Date[39m
+19 {"compact":1}
+-30752n
+20 {"colors":true}
+[35m1970-01-01T00:00:00.000Z[39m
+21 -
+MyMap [Map] {
+  x: {},
+  y: [
+    [],
+    1970-01-01T00:00:00.000Z,
+    { [Symbol(q\'uote)]: MyMap(0) [Map] {}, [Symbol(s)]: [Getter] },
+    { key0: {}, __proto__1: [Object], a2: MyMap(0) [Map] {} }
+  ]
+}
+22 {"compact":1}
+-4320n
+23 {"colors":true}
+MySet(2) [Set] { [35m1653-02-10T06:13:20.000Z[39m, [35m1970-01-01T00:00:00.000Z[39m }
+24 -
+DataTag [DT] {}
+25 {"compact":1}
+1970-01-01T00:00:00.000Z
+26 {"compact":1}
+{}
+27 {"colors":true}
+[ [35m1970-01-01T00:00:00.000Z[39m, <Buffer 40 80 00 00 40> ]
+28 -
+300
+29 -
+-45408n
+30 {"compact":1}
+[
+  <ref *1> { a: Invalid Date, self: [Circular *1] },
+  1970-01-01T00:00:00.000Z,
+  MyMap(6) [Map] {
+    'with space0' => -292,
+    '__proto__1' => -404,
+    'a2' => <Buffer c0 00 40 00 40 00 00 00>,
+    'key3' => 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    '14' => <Buffer 40 00 00 40>,
+    'a5' => {
+      [Symbol(q\'uote)]: [Getter],
+      [Symbol(with space)]: Tagged [T] {}
+    }
+  },
+  MyMap(3) [Map] {
+    'with space0' => 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+    '11' => MySet(4) [Set] { {}, [], 'tab\there', -4640n },
+    '12' => -188
+  }
+]
+31 -
+"it's"
+32 -
+<Buffer 00 00 40 80 00 00 00>
+33 {"compact":1}
+MySet(0) [Set] {}
+34 {"compact":1}
+1653-02-10T06:13:20.000Z
+35 {"compact":1}
+<Buffer 40 00 40 00 00 00 00 00 38 00 00 00 00 00 00>
+36 {"compact":1}
+MyMap(2) [Map] {
+  '__proto__0' => [
+    <ref *1> { a: [Object], self: [Circular *1] },
+    <Buffer >
+  ],
+  'with space1' => -92
+}
+37 {"compact":1}
+Legacy {
+  a: [
+    Point3 { x: 324, y: {}, z: {} },
+    MySet(18) [Set] {
+      -6944n,
+      -52160n,
+      Invalid Date,
+      [Object],
+      -12,
+      {},
+      228,
+      [MySet [Set]],
+      -89696n,
+      [Object],
+      364,
+      [MySet [Set]],
+      1653-02-10T06:13:20.000Z,
+      [Object: null prototype] {},
+      'hello world',
+      [MyMap [Map]],
+      Invalid Date,
+      [MyMap [Map]]
+    },
+    'ünïcödé',
+    'line1\nline2'
+  ],
+  'with space': [
+    { '1': [MyMap [Map]] },
+    {},
+    DataTag [DT] {},
+    { [Symbol(with space)]: [Getter] }
+  ]
+}
+38 -
+{}
+39 -
+DataTag [DT] {}
+40 {"compact":1}
+MySet(2) [Set] {
+  { [Symbol(s)]: [Getter/Setter] },
+  MySet(0) [Set] {}
+}
+41 {"colors":true}
+[33m-83680n[39m
+42 -
+{}
+43 {"compact":1}
+MyMap(2) [Map] {
+  'a0' => [
+    {
+      [Symbol(q\'uote)]: [Getter/Setter],
+      [Symbol(with space)]: [Getter/Setter]
+    },
+    <Buffer 40 00 00 00 00>,
+    {},
+    {}
+  ],
+  'with space1' => 1970-01-01T00:00:00.000Z
+}
+44 {"compact":1}
+Invalid Date
+45 {"compact":1}
+<Buffer >
+46 -
+{}
+47 {"colors":true}
+<Buffer 80 00 00 00 00 00>
+48 {"colors":true}
+[ { [[32mSymbol(with space)[39m]: [36m[Getter][39m }, [35m1653-02-10T06:13:20.000Z[39m ]
+49 -
+<ref *1> {
+  a: {
+    __proto__0: MySet(6) [Set] {
+      20,
+      {},
+      'line1\nline2',
+      [Object],
+      'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      [MySet [Set]]
+    },
+    'with space1': -92,
+    key2: 60
+  },
+  self: [Circular *1]
+}
+50 -
+<Buffer >
+51 {"compact":1}
+[
+  'hello world',
+  {
+    'with space0': 1653-02-10T06:13:20.000Z,
+    'with space1': MyMap(3) [Map] {
+      [Object] => [Array],
+      'a1' => "it's",
+      [MyMap [Map]] => <Buffer >
+    },
+    key2: -31456n
+  }
+]
+52 {"compact":1}
+{ [Symbol(q\'uote)]: [Getter/Setter] }
+53 {"compact":1}
+-140
+54 -
+428
+55 {"colors":true}
+{ [32m'10'[39m: [32m'ünïcödé'[39m, [32m'12'[39m: [33m-51712n[39m, __proto__1: [32m'hello world'[39m }
+56 -
+MyMap(2) [Map] {
+  MySet(4) [Set] {
+    MySet(2) [Set] { {}, <Buffer > },
+    MySet(0) [Set] {},
+    Invalid Date,
+    <ref *1> { a: 396, self: [Circular *1], m: [Map] }
+  } => -80288n,
+  '11' => MySet(2) [Set] {
+    MySet(0) [Set] {},
+    { [Symbol(with space)]: [Getter], [Symbol(s)]: [Getter] }
+  }
+}
+57 -
+-236
+58 {"colors":true}
+{}
+59 -
+<Buffer 00 40 00 00 40 00>
+60 -
+{}
+61 {"colors":true}
+<Buffer 00 00 00 40 00 00 40>
+62 -
+MySet(14) [Set] {
+  <Buffer 00 00 00 00 40 00 00 00 00 40 00 00 00 00 00 00 00 40 80 00 40 00 00 00 00 00 00 00 00 00 00 00>,
+  <ref *2> {
+    a: <ref *1> { a: {}, self: [Circular *1] },
+    self: [Circular *2],
+    m: Map(1) { 1 => [Circular *2] }
+  },
+  MyMap(0) [Map] {},
+  { [Symbol(q\'uote)]: Tagged [T] {} },
+  -19168n,
+  { [Symbol(s)]: [Getter] },
+  {},
+  {
+    key0: { [Symbol(s)]: [Getter], [Symbol(q\'uote)]: [Getter/Setter] },
+    a1: <Buffer 80 00>
+  },
+  {
+    [Symbol(q\'uote)]: [Getter/Setter],
+    [Symbol(s)]: {
+      '11': [Array],
+      __proto__0: [MyMap [Map]],
+      a2: -32928n,
+      key3: -180
+    },
+    [Symbol(with space)]: [Getter/Setter]
+  },
+  Legacy { a: <ref *3> { a: '日本語', self: [Circular *3] } },
+  -148,
+  {},
+  Legacy {
+    a: MyMap(3) [Map] {
+      {} => 204,
+      <Buffer 80 00 00 40 00 00 00 00 00 40 00 40 00 00 40 00 00 00 40 00 00 00 00 00 00 38 20 00 00 00 00 40> => <Buffer 40 00>,
+      '' => MySet(0) [Set] {}
+    }
+  },
+  MySet(4) [Set] {
+    MyMap(18) [Map] {
+      [Object] => MySet(0) [Set] {},
+      '11' => {},
+      'with space2' => [Object],
+      [Tagged [T]] => <Buffer 80 00 40 00 00 00 00>,
+      [Array] => -187,
+      [Array] => [Object],
+      'a6' => [Object],
+      {} => [Object],
+      'key8' => <Buffer 40 00>,
+      'with space9' => 'ünïcödé',
+      '__proto__10' => -468,
+      'a11' => [MySet [Set]],
+      'with space12' => [MySet [Set]],
+      -476 => Invalid Date,
+      [Object] => 204,
+      '115' => -67904n,
+      '__proto__16' => <Buffer 00>,
+      '__proto__17' => <Buffer 80 00 40 80 80 00>
+    },
+    -37984n,
+    12,
+    Point3 {
+      x: <Buffer 00 00 00 00 00 00 00 00 40 00 40 00 40 00 00 00 00 00 00 40 00 00 00 00 40 00 00 40 00 00 40>,
+      y: <Buffer 40>,
+      z: -164
+    }
+  }
+}
+63 -
+'ünïcödé'
+64 {"compact":1}
+'line1\nline2'
+65 {"compact":1}
+MyMap(4) [Map] {
+  'with space0' => Empty { a: 1653-02-10T06:13:20.000Z },
+  'a1' => { key0: 1653-02-10T06:13:20.000Z },
+  '__proto__2' => MyMap(1) [Map] { 'with space0' => -77216n },
+  -276 => 'tab\there'
+}
+66 {"colors":true}
+MySet(0) [Set] {}
+67 -
+[
+  '',
+  1970-01-01T00:00:00.000Z,
+  [
+    MyMap(2) [Map] { 'with space0' => {}, <Buffer > => [MySet [Set]] },
+    Invalid Date,
+    -34720n,
+    Invalid Date
+  ],
+  { '1': <Buffer > }
+]
+68 {"colors":true}
+[33m348[39m
+69 {"compact":1}
+-14080n
+70 {"colors":true}
+{ [32m'10'[39m: [35m1970-01-01T00:00:00.000Z[39m }
+71 {"colors":true}
+<Buffer >
+72 -
+MyMap(0) [Map] {}
+73 {"compact":1}
+{ [Symbol(with space)]: [Getter], [Symbol(s)]: [Getter/Setter] }
+74 -
+MyMap(4) [Map] {
+  '__proto__0' => {},
+  { [Symbol(s)]: [Getter/Setter], [Symbol(q\'uote)]: [Getter/Setter] } => {
+    key0: {
+      __proto__0: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      key1: [Object],
+      __proto__2: [Point3]
+    },
+    key1: 1970-01-01T00:00:00.000Z,
+    a2: { '10': [], a1: 124, __proto__2: [MyMap [Map]] },
+    key3: MyMap(2) [Map] { '10' => -97568n, <Buffer 00 00 00 00> => [Array] }
+  },
+  {} => MyMap(0) [Map] {},
+  '13' => MyMap(1) [Map] { 'a0' => -428 }
+}
+75 {"compact":1}
+<ref *1> { a: MySet(0) [Set] {}, self: [Circular *1] }
+76 {"compact":1}
+<ref *1> {
+  a: MySet(4) [Set] {
+    MySet(0) [Set] {},
+    <Buffer 00 00 00 00 00 00 00 40 78 00 00 00 00 00 00 00 00 00 00 00 00 40 00 00 00 00 00 00 00 00 40 00 40 00 00 00 00 00 00 00 00 00 40 80 00 40 00 00>,
+    428,
+    'hello world'
+  },
+  self: [Circular *1]
+}
+77 {"colors":true}
+Point {
+  x: { __proto__0: MySet(0) [Set] {}, key1: { key0: [33m-4544n[39m } },
+  y: [
+    {
+      [32m'13'[39m: [],
+      [32m'with space0'[39m: [36m[Point][39m,
+      a1: {},
+      [32m'with space2'[39m: Tagged [T] {}
+    },
+    <Buffer 00 00 00>
+  ]
+}
+78 {"compact":1}
+Invalid Date
+79 {"compact":1}
+<Buffer 00 00 40 80 b8 00 40 00 00 38 00 00 00 00 00 00 38 00 00 38 00 00 00 00 00 00 00 00 38 00 40 00>
+80 {"colors":true}
+[36m<ref *1>[39m { a: [33m-1440n[39m, self: [36m[Circular *1][39m }
+81 -
+{}
+82 {"colors":true}
+<Buffer 00 40 00 00 00>
+83 {"compact":1}
+Point3 {
+  x: 1653-02-10T06:13:20.000Z,
+  y: -49760n,
+  z: <Buffer 00 00 00 38 00 00>
+}
+84 {"compact":1}
+212
+85 -
+-500
+86 -
+{
+  'with space0': <ref *1> { a: {}, self: [Circular *1] },
+  a1: { a0: {} }
+}
+87 {"colors":true}
+[36m<ref *2>[39m {
+  a: [36m<ref *1>[39m {
+    a: {
+      [32m'10'[39m: [33m-26624n[39m,
+      a1: [36m[Object][39m,
+      __proto__2: <Buffer 00 00 00 00 00 00 00>
+    },
+    self: [36m[Circular *1][39m,
+    m: Map(1) { [33m1[39m => [36m[Circular *1][39m }
+  },
+  self: [36m[Circular *2][39m,
+  m: Map(1) { [33m1[39m => [36m[Circular *2][39m }
+}
+88 -
+{}
+89 {"colors":true}
+{
+  [[32mSymbol(s)[39m]: [36m[Getter/Setter][39m,
+  [[32mSymbol(q\'uote)[39m]: [32m'hello world'[39m,
+  [[32mSymbol(with space)[39m]: [36m[Getter][39m
+}
+90 {"colors":true}
+{ [32m'10'[39m: MyMap(0) [Map] {}, [32m'12'[39m: [], a1: [33m172[39m }
+91 -
+{ [Symbol(with space)]: [Getter], [Symbol(q\'uote)]: [Getter] }
+92 {"colors":true}
+Point3 {
+  x: {
+    [[32mSymbol(s)[39m]: [32m'ünïcödé'[39m,
+    [[32mSymbol(with space)[39m]: [36m[Getter/Setter][39m,
+    [[32mSymbol(q\'uote)[39m]: [36m[Getter][39m
+  },
+  y: {
+    key: [36m[Getter/Setter][39m,
+    [[32mSymbol(s)[39m]: [36m[Getter][39m,
+    [[32mSymbol(q\'uote)[39m]: [36m[Getter][39m
+  },
+  z: [32m'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'[39m
+}
+93 {"compact":1}
+{
+  '11': {},
+  'with space0': [],
+  a2: Point {
+    x: { [Symbol(with space)]: [Getter] },
+    y: -52160n
+  },
+  __proto__3: -276
+}
+94 {"colors":true}
+[33m-17632n[39m
+95 {"compact":1}
+[
+  <Buffer 00 00 00 40 80>,
+  [
+    [
+      1653-02-10T06:13:20.000Z,
+      <Buffer 00 00 00 00 00 40 00 00 00 00 00 00 00 00 00 00 00 40 00 40 00 00 00 00 00 00 00 40 80 c0 00 00 40 00 00 40 78 00 00 00 00 00 40 80 80 00 00 40 00 00 ... 14 more bytes>
+    ],
+    {
+      '10': [Object],
+      'with space1': <Buffer 40 00 40 80 c0>,
+      a2: [Object]
+    },
+    {},
+    <ref *1> { a: -38624n, self: [Circular *1] }
+  ]
+]
+96 {"compact":1}
+DataTag [DT] {}
+97 {"compact":1}
+-78016n
+98 {"colors":true}
+[33m388[39m
+99 {"colors":true}
+[35m1970-01-01T00:00:00.000Z[39m
+100 {"colors":true}
+{}
+101 {"colors":true}
+MyMap(4) [Map] {
+  [33m-88696n[39m => [ { __proto__0: [36m[Object][39m, a1: {} }, {} ],
+  MyMap(3) [Map] {
+    MyMap(2) [Map] { [33m-37312n[39m => <Buffer 00 40 00>, [36m[Object][39m => [] } => MySet(2) [Set] { [35mInvalid Date[39m, [35mInvalid Date[39m },
+    [32m'a1'[39m => { __proto__0: {} },
+    [32m'__proto__2'[39m => [ [35mInvalid Date[39m, [32m"it's"[39m, [36m[Empty][39m, [33m-54368n[39m ]
+  } => {},
+  [35m1653-02-10T06:13:20.000Z[39m => {
+    [[32mSymbol(with space)[39m]: [36m[Getter/Setter][39m,
+    [[32mSymbol(q\'uote)[39m]: [36m[Getter/Setter][39m
+  },
+  [32m'__proto__3'[39m => [36m<ref *1>[39m { a: [32m'ünïcödé'[39m, self: [36m[Circular *1][39m }
+}
+102 {"colors":true}
+[35m1653-02-10T06:13:20.000Z[39m
+103 {"colors":true}
+[]
+104 -
+{}
+105 {"colors":true}
+[33m-67264n[39m
+106 -
+<ref *1> { a: MyMap(1) [Map] { 'a0' => "it's" }, self: [Circular *1] }
+107 -
+<ref *2> {
+  a: MySet(4) [Set] {
+    <ref *1> { a: 'ünïcödé', self: [Circular *1], m: [Map] },
+    {
+      '12': 'a',
+      key0: 1970-01-01T00:00:00.000Z,
+      a1: [MyMap [Map]],
+      __proto__3: "it's"
+    },
+    -35200n,
+    MyMap(1) [Map] { 'a0' => 220 }
+  },
+  self: [Circular *2]
+}
+108 -
+{
+  '11': {
+    [Symbol(q\'uote)]: [Getter/Setter],
+    [Symbol(with space)]: MySet(4) [Set] { [], [Array], [MySet [Set]], [] }
+  },
+  __proto__0: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+}
+109 -
+{}
+110 {"colors":true}
+{
+  [32m'11'[39m: {},
+  [32m'with space0'[39m: MySet(2) [Set] { {}, {} },
+  __proto__2: { [[32mSymbol(with space)[39m]: [36m[Getter/Setter][39m },
+  __proto__3: {}
+}
+111 {"colors":true}
+MyMap(3) [Map] {
+  [35m1653-02-10T06:13:20.000Z[39m => {},
+  [ [32m'hello world'[39m, { [32m'11'[39m: [33m4[39m, key0: [32m''[39m } ] => MyMap(4) [Map] {
+    { a: [35m1970-01-01T00:00:00.000Z[39m } => [33m-172[39m,
+    [32m'11'[39m => <Buffer 00 00 00 00 00 00 00 00 00 00 00 00 40 80 b8 80 00 40 00 00 00 00 00 38 00 40 00 40 00 00 00 40 00 00 40 00 00 00 00 38 00 00 00 00 00 00 00 40 00 00 ... 14 more bytes>,
+    [32m'with space2'[39m => MySet(2) [Set] { [36m[Object][39m, [36m[MySet [Set]][39m },
+    [32m'a3'[39m => MyMap(0) [Map] {}
+  },
+  MySet(4) [Set] {
+    MyMap(3) [Map] {
+      [32m'__proto__0'[39m => [],
+      [32m'with space1'[39m => {},
+      [32m'__proto__2'[39m => [36m[MyMap [Map]][39m
+    },
+    MySet(28) [Set] {
+      [33m-236[39m,
+      [36m[Object][39m,
+      [36m[Object][39m,
+      [33m-82944n[39m,
+      <Buffer 80 80 c0 00 00 00 00 00 00 00 00 40 80 80 00 40 00 00 00 00 00 00 40 00 00 00 00 00 00 00 00 00 00 40 00 00 00 40 00 00 00 40 00 00 00 00 00 00>,
+      [35m1653-02-10T06:13:20.000Z[39m,
+      [36m[MyMap [Map]][39m,
+      [35m1970-01-01T00:00:00.000Z[39m,
+      [36m[Legacy][39m,
+      [33m-47936n[39m,
+      [32m'a'[39m,
+      [36m[Object][39m,
+      [36m[Object][39m,
+      {},
+      [36m[Object][39m,
+      [36m[Object][39m,
+      [36m[MyMap [Map]][39m,
+      [36m[MyMap [Map]][39m,
+      [],
+      [36m[Object][39m,
+      [33m-71040n[39m,
+      {},
+      [35m1653-02-10T06:13:20.000Z[39m,
+      {},
+      [35m1970-01-01T00:00:00.000Z[39m,
+      [35m1653-02-10T06:13:20.000Z[39m,
+      [36m[Object][39m,
+      [36m[MyMap [Map]][39m
+    },
+    Array { x: [33m-32064n[39m, y: [33m-3008n[39m, z: Tagged [T] {} },
+    [32m'hello world'[39m
+  } => MySet(24) [Set] {
+    [33m-92000n[39m,
+    [33m-164[39m,
+    [33m492[39m,
+    [35m1970-01-01T00:00:00.000Z[39m,
+    <Buffer 80 00>,
+    {
+      [32m'with space0'[39m: [35mInvalid Date[39m,
+      [32m'with space1'[39m: [33m-72192n[39m,
+      [32m'with space2'[39m: [36m[Point][39m,
+      [32m'with space3'[39m: [33m-492[39m
+    },
+    [33m-77024n[39m,
+    [36m<ref *1>[39m { a: [36m[Object][39m, self: [36m[Circular *1][39m },
+    <Buffer 00 00 00 40 78 00>,
+    MyMap(22) [Map] {
+      [32m'key0'[39m => [36m[Point][39m,
+      [36m[Object][39m => [33m-9120n[39m,
+      [32m'12'[39m => [36m[Object][39m,
+      [32m'__proto__3'[39m => [33m-33472n[39m,
+      [32m'__proto__4'[39m => [36m[Object][39m,
+      [32m'__proto__5'[39m => [36m[MyMap [Map]][39m,
+      [32m'16'[39m => [36m[Object][39m,
+      [32m'say "hi"'[39m => [35m1653-02-10T06:13:20.000Z[39m,
+      [32m'__proto__8'[39m => {},
+      [32m'__proto__9'[39m => [36m[MySet [Set]][39m,
+      [32m'__proto__10'[39m => {},
+      [35m1970-01-01T00:00:00.000Z[39m => [36m[Object][39m,
+      [32m'__proto__12'[39m => [32m'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'[39m,
+      [32m'113'[39m => <Buffer 00 40 80 c0>,
+      [36m[MyMap [Map]][39m => {},
+      [35m1970-01-01T00:00:00.000Z[39m => <Buffer 40 00>,
+      [32m'116'[39m => [32m'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'[39m,
+      [32m'a17'[39m => [36m[Object][39m,
+      [32m'__proto__18'[39m => <Buffer 00 00 00 00 00 00 00 00 00 00 40 00 00 40 80 00 40 00 00 00 00 00 40 00 40 00 40 00 40 80 00 00 00 00 00 40 80 c0 00 40 00 00 40 00 40 00 00 00 40 00 ... 14 more bytes>,
+      [36m[MyMap [Map]][39m => [33m364[39m,
+      [33m-180[39m => <Buffer 00 00 40 00 40 00 40 00 38 20 e0 00 00 00 00 40 00 00 40 80 c0 f8 80 80 80 00 00 00 00 00 40 00 00 00 00 40 00 40 00 00 00 00 40 00 00 00 00 00>,
+      [32m'with space21'[39m => [36m[MyMap [Map]][39m
+    },
+    {
+      [[32mSymbol(q\'uote)[39m]: [36m[Getter/Setter][39m,
+      [[32mSymbol(with space)[39m]: [36m[Getter][39m,
+      [[32mSymbol(s)[39m]: [36m[Getter/Setter][39m
+    },
+    [33m68[39m,
+    [32m'ünïcödé'[39m,
+    {},
+    [36m<ref *2>[39m { a: [36m[Object][39m, self: [36m[Circular *2][39m },
+    [32m'line1\nline2'[39m,
+    Map(18) {
+      [32m'key0'[39m => [36m[DataTag [DT]][39m,
+      [32m'11'[39m => [33m252[39m,
+      [32m'with space2'[39m => [36m[Object][39m,
+      [36m[Legacy][39m => [36m[Object][39m,
+      [32m'key4'[39m => <Buffer 00 00 40 80 00 00>,
+      [32m'__proto__5'[39m => [36m[Array][39m,
+      [36m[Object][39m => <Buffer 00 40 00>,
+      [] => [36m[Object][39m,
+      [32m'key8'[39m => {},
+      [32m'a9'[39m => [36m[MyMap [Map]][39m,
+      [32m'110'[39m => [36m[Object][39m,
+      <Buffer 38 00 00 40 00 40 00 00 39 80 00 40 00 00 00 00 40 00 40 00 40 00 40 80 c0 00 38 20 00 40 00 00 40 80 00 00 00 00 00 40 00 00 00 00 40 00 00> => MySet(0) [Set] {},
+      [36m[Object][39m => [35m1653-02-10T06:13:20.000Z[39m,
+      [32m'a13'[39m => {},
+      [32m'114'[39m => {},
+      [36m[MyMap [Map]][39m => [36m[Object][39m,
+      [36m[Object][39m => [36m[MySet [Set]][39m,
+      [32m'a17'[39m => DataTag [DT] {}
+    },
+    MyMap(0) [Map] {},
+    { [[32mSymbol(q\'uote)[39m]: [36m[Getter][39m },
+    { __proto__0: [33m-73632n[39m, [32m'with space1'[39m: [33m108[39m },
+    [ {}, {}, [33m260[39m, [36m[Object][39m ],
+    MySet(4) [Set] { Empty {}, [36m[MyMap [Map]][39m, [35mInvalid Date[39m, [33m-60768n[39m },
+    {},
+    [33m-36320n[39m
+  }
+}
+112 {"colors":true}
+[ {}, {} ]
+113 {"compact":1}
+'ünïcödé'
+114 -
+MyMap(2) [Map] { '10' => [], 'key1' => {} }
+115 {"compact":1}
+''
+116 {"compact":1}
+<Buffer 00 00 00 00 00 00 00 00 40 80 00 00 00 40 00 40 00 00 00 00 00 00 00 00 40 80 80 80 00 40 00 00>
+117 {"colors":true}
+{}
+118 -
+[]
+119 -
+{}
+120 {"compact":1}
+{ [Symbol(with space)]: Empty {} }
+121 {"compact":1}
+372
+122 -
+MySet(4) [Set] {
+  <Buffer 00 00 40 78 00>,
+  -31232n,
+  MySet(2) [Set] { -44, {} },
+  1653-02-10T06:13:20.000Z
+}
+123 {"compact":1}
+{}
+124 {"colors":true}
+[35m1653-02-10T06:13:20.000Z[39m
+125 {"colors":true}
+[35mInvalid Date[39m
+126 {"colors":true}
+[35m1970-01-01T00:00:00.000Z[39m
+127 {"compact":1}
+-86528n
+128 {"compact":1}
+MySet(2) [Set] {
+  MySet(8) [Set] {
+    396,
+    {},
+    <ref *1> { a: {}, self: [Circular *1], m: [Map] },
+    { '10': {}, __proto__1: -74016n, key2: [Point3], key3: -108 },
+    -92864n,
+    <ref *2> { a: [Object], self: [Circular *2], m: [Map] },
+    MyMap(8) [Map] {
+      '__proto__0' => [MySet [Set]],
+      'with space1' => {},
+      [Object] => [Object],
+      1970-01-01T00:00:00.000Z => 1653-02-10T06:13:20.000Z,
+      '__proto__4' => <Buffer 00 00 40 00 40 80 00 00 00 00 00 40 80 c0 00 00 40 00 00 00 00 00 00 00 00 00 40 80 80 80 00 00>,
+      '__proto__5' => <Buffer 00 00 00 00 00>,
+      'key6' => [Object],
+      'a7' => -84
+    },
+    { __proto__0: 'say "hi"' }
+  },
+  { 'with space': -220 }
+}
+129 {"compact":1}
+Invalid Date
+130 -
+260
+131 {"compact":1}
+[]
+132 {"compact":1}
+364
+133 -
+DataTag [DT] { key: {} }
+134 -
+DataTag [DT] {}
+135 -
+-6880n
+136 -
+{
+  key0: MySet(0) [Set] {},
+  'with space1': -33344n,
+  key2: 'line1\nline2'
+}
+137 {"colors":true}
+<Buffer 00 40 00>
+138 -
+MySet(2) [Set] { 'line1\nline2', { [Symbol(s)]: [Getter/Setter] } }
+139 -
+{
+  '10': <ref *1> {
+    a: <Buffer 00 40 00 00 40 00 40 00 00 00 00 00 00 00 00 00 00 00 00 00 38 00 00 00 00 40 00 40 00 00 00 00>,
+    self: [Circular *1],
+    m: Map(1) { 1 => [Circular *1] }
+  },
+  '11': <ref *3> {
+    a: <ref *2> { a: [Object], self: [Circular *2], m: [Map] },
+    self: [Circular *3]
+  },
+  a2: Point {
+    x: 'ünïcödé',
+    y: {
+      [Symbol(q\'uote)]: [Getter/Setter],
+      [Symbol(s)]: [Getter/Setter]
+    }
+  }
+}
+140 {"compact":1}
+{ [Symbol(s)]: -38272n }
+141 {"compact":1}
+<ref *1> {
+  a: {
+    'with space0': { [Symbol(s)]: [Getter/Setter] }
+  },
+  self: [Circular *1],
+  m: Map(1) { 1 => [Circular *1] }
+}
+142 {"colors":true}
+[33m-220[39m
+143 {"colors":true}
+MySet(0) [Set] {}
+144 -
+1970-01-01T00:00:00.000Z
+145 -
+Empty {}
+146 {"compact":1}
+<Buffer 00 00 00>
+147 {"colors":true}
+<Buffer >
+148 {"colors":true}
+[33m52[39m
+149 {"colors":true}
+MyMap(8) [Map] {
+  [32m'10'[39m => [],
+  [32m'11'[39m => Legacy { a: [33m-8384n[39m },
+  <Buffer 00 00 40 00 40 00 00 40 00 40 00 00 00 40 80 00 00 40 00 00 00 38 00 00 00 40 00 00 00 00 00 00 00 00 00 00 00 39 00 00 00 38 00 40 00 00 00 40 00 00 ... 14 more bytes> => { [[32mSymbol(s)[39m]: [36m[Getter][39m, [[32mSymbol(q\'uote)[39m]: [36m[Getter][39m },
+  [32m'key3'[39m => {},
+  Point3 {
+    x: MyMap(2) [Map] { [36m[Object][39m => [36m[Object][39m, [32m'11'[39m => <Buffer 40 80 00> },
+    y: { [[32mSymbol()[39m]: {} },
+    z: { [32m'10'[39m: [35m1653-02-10T06:13:20.000Z[39m, __proto__1: [36m[Array][39m }
+  } => MySet(22) [Set] {
+    [33m-65912n[39m,
+    [33m-45696n[39m,
+    [33m76[39m,
+    {},
+    [35m1653-02-10T06:13:20.000Z[39m,
+    <Buffer 00>,
+    [33m-68032n[39m,
+    MySet(2) [Set] { {}, [33m-98368n[39m },
+    MyMap(4) [Map] {
+      [36m[Object][39m => [36m[Object][39m,
+      [32m'key1'[39m => [36m[Array][39m,
+      [35m1653-02-10T06:13:20.000Z[39m => [36m[Object][39m,
+      [36m[MyMap [Map]][39m => [35m1970-01-01T00:00:00.000Z[39m
+    },
+    [35m1970-01-01T00:00:00.000Z[39m,
+    [32m''[39m,
+    MyMap(2) [Map] { [32m'10'[39m => Tagged [T] {}, {} => {} },
+    [35mInvalid Date[39m,
+    {},
+    {},
+    {
+      [[32mSymbol(with space)[39m]: [36m[Getter][39m,
+      [[32mSymbol(s)[39m]: [36m[Getter][39m,
+      [[32mSymbol(q\'uote)[39m]: [36m[Getter][39m
+    },
+    {},
+    { key0: [33m-132[39m, key1: [36m[MySet [Set]][39m },
+    [33m292[39m,
+    [36m<ref *1>[39m { a: [36m[Object][39m, self: [36m[Circular *1][39m, m: [36m[Map][39m },
+    {},
+    [32m"it's"[39m
+  },
+  [32m'a5'[39m => <Buffer 00 40 00 00>,
+  [32m'key6'[39m => [36m<ref *2>[39m { a: [33m-94784n[39m, self: [36m[Circular *2][39m },
+  [32m'with space7'[39m => [32m'line1\nline2'[39m
+}
+150 {"colors":true}
+[35m1653-02-10T06:13:20.000Z[39m
+151 -
+MySet(16) [Set] {
+  MySet(2) [Set] { -18656n, <Buffer 40 00 00 00 00> },
+  <ref *1> { a: -36, self: [Circular *1] },
+  -6752n,
+  DataTag [DT] {},
+  MySet(0) [Set] {},
+  196,
+  [ Invalid Date, 1970-01-01T00:00:00.000Z ],
+  true,
+  [
+    [ -43424n, [Array], [MySet [Set]], -108 ],
+    <ref *2> {
+      a: <Buffer 00 40 00 40 80 00 40 80>,
+      self: [Circular *2]
+    },
+    <ref *3> { a: -24704n, self: [Circular *3] },
+    { [Symbol(s)]: [Getter] }
+  ],
+  [],
+  <Buffer 40 00 00 00 00 00 00 40 00 00 00 40 80 80 80 80 80 c0 00 00 00 00 00 40 00 00 00 00 40 80 80 c0>,
+  {},
+  <ref *4> {
+    a: MySet(14) [Set] {
+      [MyMap [Map]],
+      [Legacy],
+      [Object],
+      Tagged [T] {},
+      {},
+      [Object],
+      <Buffer >,
+      412,
+      [Object],
+      [],
+      [Object],
+      -28736n,
+      {},
+      <Buffer 00 40 00 40 00 00 00>
+    },
+    self: [Circular *4]
+  },
+  MySet(2) [Set] {
+    MySet(10) [Set] {
+      [Object],
+      [Array],
+      [Object],
+      {},
+      {},
+      {},
+      {},
+      [Object],
+      {},
+      <Buffer 00 00 00 00>
+    },
+    {}
+  },
+  Point3 {
+    x: <Buffer 00 00 38>,
+    y: <ref *5> { a: -59712n, self: [Circular *5] },
+    z: 12
+  },
+  <ref *6> {
+    a: {},
+    self: [Circular *6],
+    m: Map(1) { 1 => [Circular *6] }
+  }
+}
+152 {"compact":1}
+Legacy { a: {} }
+153 {"colors":true}
+[33m348[39m
+154 {"colors":true}
+Point {
+  x: MyMap(2) [Map] { [32m'tab\there'[39m => [33m-13408n[39m, [33m-20000n[39m => <Buffer > },
+  y: Legacy { a: [33m-36[39m }
+}
+155 {"compact":1}
+MyMap(2) [Map] {
+  <Buffer 80 80 80 00 00 00 00 40 80 c0 00 40 00 00 00 40 00 00 00 00 00 00 00 00 00 40 00 00 40 00 00 40 00 00 40 00 00 40 00 00 00 00 00 00 40 78 00 00 40 00 ... 14 more bytes> => <ref *1> {
+    a: MySet(27) [Set] {
+      -96864n,
+      -220,
+      [MyMap [Map]],
+      -43320n,
+      292,
+      {},
+      'say "hi"',
+      {},
+      1970-01-01T00:00:00.000Z,
+      '',
+      [],
+      "it's",
+      [Legacy],
+      MyMap(0) [Map] {},
+      [MySet [Set]],
+      [Object],
+      [Legacy],
+      {},
+      {},
+      [Array],
+      {},
+      [Array],
+      [Object],
+      [Object],
+      {},
+      [MySet [Set]],
+      [MyMap [Map]]
+    },
+    self: [Circular *1],
+    m: Map(1) { 1 => [Circular *1] }
+  },
+  '__proto__1' => []
+}
+156 -
+{
+  [Symbol(s)]: [Getter],
+  [Symbol(with space)]: {},
+  [Symbol(q\'uote)]: [Getter/Setter]
+}
+157 {"colors":true}
+MySet(6) [Set] {
+  [35m1970-01-01T00:00:00.000Z[39m,
+  MySet(2) [Set] { [32m'日本語'[39m, [ [36m[Object][39m, [36m[Object][39m ] },
+  [32m'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'[39m,
+  [33m44[39m,
+  [36m<ref *1>[39m { a: {}, self: [36m[Circular *1][39m },
+  <Buffer 40 00 00 00 40 80 00 00 38 00 00 40 00 00 00 00>
+}
+158 {"compact":1}
+{}
+159 {"compact":1}
+[
+  'line1\nline2',
+  <ref *2> {
+    a: <ref *1> { a: -156, self: [Circular *1] },
+    self: [Circular *2]
+  },
+  -42112n,
+  { __proto__0: -69824n, key1: 'hello world', __proto__2: 356 }
+]
+160 -
+<Buffer 00 40 00 00 00 00>
+161 {"colors":true}
+MySet(20) [Set] {
+  {},
+  <Buffer 00 00 00 00 38 00 00>,
+  {},
+  {},
+  [],
+  [
+    {
+      __proto__0: [36m[MyMap [Map]][39m,
+      [32m'with space1'[39m: {},
+      __proto__2: [32m'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'[39m
+    },
+    [35m1653-02-10T06:13:20.000Z[39m
+  ],
+  { [[32mSymbol(with space)[39m]: [36m[Getter][39m },
+  Legacy { a: [33m-436[39m },
+  Date {
+    a: Point3 {
+      x: {},
+      y: [32m'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'[39m,
+      z: [33m148[39m
+    }
+  },
+  {},
+  {},
+  [35m1970-01-01T00:00:00.000Z[39m,
+  MySet(2) [Set] { {}, <Buffer > },
+  [33m-26688n[39m,
+  [33m-84[39m,
+  { [32m'with space0'[39m: [35m1970-01-01T00:00:00.000Z[39m },
+  <Buffer 00 00 00 00 00 00 00 00 00 00 40 00 00 00 00 00>,
+  Tagged [T] {},
+  {},
+  {}
+}
+162 -
+-97664n
+163 {"colors":true}
+[32m'ünïcödé'[39m
+164 {"colors":true}
+Point {}
+165 -
+'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+166 {"colors":true}
+{
+  a0: [33m-89664n[39m,
+  key1: [36m<ref *1>[39m {
+    a: {
+      [[32mSymbol(q\'uote)[39m]: [36m[Getter/Setter][39m,
+      [[32mSymbol(s)[39m]: MyMap(0) [Map] {},
+      [[32mSymbol(with space)[39m]: [36m[Getter/Setter][39m
+    },
+    self: [36m[Circular *1][39m
+  },
+  __proto__2: MyMap(0) [Map] {}
+}
+167 -
+Point3 {
+  x: -48384n,
+  y: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+  z: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+}
+168 -
+<ref *1> { a: MyMap(0) [Map] {}, self: [Circular *1] }
+169 -
+MySet(18) [Set] {
+  <Buffer 00 00 00 40 00 00 00>,
+  {},
+  MySet(2) [Set] { {}, {} },
+  <Buffer >,
+  1653-02-10T06:13:20.000Z,
+  Tagged [T] {},
+  { '10': -92, __proto__1: { 'with space0': [MyMap [Map]] }, key2: {} },
+  DataTag [DT] {},
+  1970-01-01T00:00:00.000Z,
+  Point {
+    x: {
+      __proto__0: MyMap(0) [Map] {},
+      __proto__1: <Buffer 00 00 00 40 80 00 00 40 00 00 40 00 00 00 00 40 00 00 00 40 00 00 00 00 00 00 00 00 00 00 40 00 00 00 00 00 00 40 00 40 00 00 40 80 c0 00 00 00>
+    },
+    y: <ref *1> { a: -29440n, self: [Circular *1], m: [Map] }
+  },
+  1970-01-01T00:00:00.000Z,
+  {},
+  Empty {},
+  1970-01-01T00:00:00.000Z,
+  'a',
+  {},
+  [ {}, <ref *2> { a: [MySet [Set]], self: [Circular *2] } ],
+  {}
+}
+170 -
+{}
+171 -
+MyMap(2) [Map] {
+  '__proto__0' => [ Legacy { a: {} }, 196, {}, { key: -82272n } ],
+  'with space1' => DataTag [DT] { a: <Buffer > }
+}
+172 {"compact":1}
+MyMap(3) [Map] {
+  '10' => Legacy { a: 'tab\there' },
+  'with space1' => <Buffer 00 00 00 00 00 00 40 00 00 00 00 00 00 40 00 00 00 00 00 00 00 00 40 00 40 00 00 00 00 00 00 00 00 00 40 80 80 00 00 00 00 00 40 00 40 00 00 00 00 00 ... 14 more bytes>,
+  {} => {
+    [Symbol(with space)]: Point3 { x: [MyMap [Map]], y: [Array], z: [MyMap [Map]] }
+  }
+}
+173 {"colors":true}
+MySet(2) [Set] { Legacy { a: [35m1970-01-01T00:00:00.000Z[39m }, Empty {} }
+174 {"compact":1}
+MyMap(3) [Map] {
+  <ref *1> { a: 1653-02-10T06:13:20.000Z, self: [Circular *1] } => -236,
+  { [Symbol(with space)]: [Getter], [Symbol(s)]: [Getter/Setter] } => [ <Buffer >, -452 ],
+  'a2' => <ref *2> { a: {}, self: [Circular *2] }
+}
+175 {"colors":true}
+MyMap(2) [Map] {
+  Point {
+    x: [35m1970-01-01T00:00:00.000Z[39m,
+    y: MySet(4) [Set] {
+      <Buffer 00 40 80 00 00 00 00 00>,
+      [],
+      <Buffer 00 00 00 00 00 00>,
+      [36m[Object][39m
+    }
+  } => [33m-28992n[39m,
+  {} => [33m-52896n[39m
+}
+176 {"colors":true}
+{}
+177 {"colors":true}
+MySet(6) [Set] {
+  [35mInvalid Date[39m,
+  [33m-85920n[39m,
+  MyMap(16) [Map] {
+    [32m'a0'[39m => [32m'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'[39m,
+    [32m'__proto__1'[39m => {},
+    [32m'12'[39m => [32m'say "hi"'[39m,
+    [32m'with space3'[39m => [],
+    MySet(0) [Set] {} => [33m-93792n[39m,
+    [32m'a5'[39m => MyMap(4) [Map] {
+      [32m'key0'[39m => [36m[Legacy][39m,
+      [33m-85344n[39m => [36m[MySet [Set]][39m,
+      {} => MyMap(0) [Map] {},
+      {} => <Buffer 40 00 00 00 00 00 00 00 00 00 40 78 00 40 00 40 00 00 00 00 40 78 00 00 00 00 00 38 00 00 00 00>
+    },
+    [32m'a6'[39m => {},
+    [32m'with space7'[39m => [ [36m[Object][39m, [36m[MyMap [Map]][39m, <Buffer 00 00 00>, {} ],
+    [32m'__proto__8'[39m => [33m-15320n[39m,
+    [32m'a9'[39m => <Buffer 00 40 00 00 40 80 00 00 40 00 00 00 00 00 00 00>,
+    { a: [35m1970-01-01T00:00:00.000Z[39m } => [ [36m[MySet [Set]][39m, [33m-284[39m ],
+    MySet(0) [Set] {} => MyMap(0) [Map] {},
+    [32m'a12'[39m => {},
+    [32m'113'[39m => [36m<ref *1>[39m { a: [33m-356[39m, self: [36m[Circular *1][39m, m: [36m[Map][39m },
+    [32m'a14'[39m => Point { x: {}, y: {}, [32m'with space'[39m: [32m'line1\nline2'[39m },
+    [32m'with space15'[39m => [35m1653-02-10T06:13:20.000Z[39m
+  },
+  {},
+  [35mInvalid Date[39m,
+  Point { x: Legacy { a: [36m[MyMap [Map]][39m }, y: [33m-87264n[39m }
+}
+178 -
+DataTag [DT] { a: {} }
+179 {"compact":1}
+<ref *1> {
+  a: <Buffer >,
+  self: [Circular *1],
+  m: Map(1) { 1 => [Circular *1] }
+}
+180 {"compact":1}
+1653-02-10T06:13:20.000Z
+181 {"compact":1}
+492
+182 {"colors":true}
+Point { x: <Buffer 00 00 40 80>, y: {} }
+183 -
+{
+  [Symbol(with space)]: [Getter/Setter],
+  [Symbol(q\'uote)]: [Getter/Setter]
+}
+184 {"compact":1}
+MyMap(3) [Map] {
+  {} => Point3 {
+    x: 132,
+    y: [ [Object], [MySet [Set]], {}, -51552n ],
+    z: MySet(4) [Set] { DataTag [DT] {}, [Object], '', [Object] }
+  },
+  'with space1' => 1970-01-01T00:00:00.000Z,
+  '__proto__2' => <Buffer 00 00 00>
+}
+185 {"compact":1}
+Point3 {
+  x: {
+    __proto__0: -22080n,
+    'with space1': -43040n,
+    'with space2': DataTag [DT] {}
+  },
+  y: '日本語',
+  z: {}
+}
+186 {"compact":1}
+MySet(2) [Set] {
+  <ref *1> {
+    a: -276,
+    self: [Circular *1],
+    m: Map(1) { 1 => [Circular *1] }
+  },
+  '日本語'
+}
+187 {"colors":true}
+MyMap(4) [Map] {
+  Legacy { a: {}, [32m'with space'[39m: MySet(2) [Set] { [32m'ünïcödé'[39m, [33m-84[39m } } => { [32m'10'[39m: [33m396[39m, [32m'12'[39m: <Buffer 00 00 40 78>, key1: {} },
+  [32m'a1'[39m => {},
+  [32m'12'[39m => [36m<ref *1>[39m { a: [33m-85920n[39m, self: [36m[Circular *1][39m },
+  [32m'__proto__3'[39m => Point3 {
+    x: [
+      <Buffer 00 00 00 40 00 00 00 00 00 00 00 00 40 00 00 00>,
+      [35m1970-01-01T00:00:00.000Z[39m,
+      <Buffer 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+      [36m[MySet [Set]][39m
+    ],
+    y: {},
+    z: MySet(6) [Set] {
+      MyMap(0) [Map] {},
+      [32m'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'[39m,
+      [36m[MyMap [Map]][39m,
+      {},
+      [36m[Object][39m,
+      [36m[Object][39m
+    }
+  }
+}
+188 -
+Invalid Date
+189 {"colors":true}
+{
+  [[32mSymbol(q\'uote)[39m]: [36m[Getter][39m,
+  [[32mSymbol(s)[39m]: [32m'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'[39m,
+  [[32mSymbol(with space)[39m]: [36m[Setter][39m
+}
+190 {"colors":true}
+{ a0: [35mInvalid Date[39m, __proto__1: [33m-4320n[39m }
+191 {"compact":1}
+{
+  key: DataTag [DT] {
+    '1': { 'with space0': [], key1: 'ünïcödé', __proto__2: Invalid Date }
+  }
+}
+192 {"colors":true}
+MyMap(0) [Map] {}
+193 {"compact":1}
+'tab\there'
+194 -
+[
+  MyMap(1) [Map] {
+    {} => <Buffer 40 80 c0 00 40 00 40 00 00 40 80 00 00 00 00 40 00 00 00 00 00 00 00 00 00 00 40 00 00 00 38 00 00 40 00 00 00 00 00 00 00 00 00 00 40 00 40 00>
+  },
+  DataTag [DT] {},
+  'line1\nline2',
+  -188
+]
+195 {"colors":true}
+{}
+196 -
+{ [Symbol(q\'uote)]: [Getter], [Symbol(with space)]: [Getter/Setter] }
+197 {"colors":true}
+[
+  MyMap(26) [Map] {
+    <Buffer 00 00 00 00 38 00 00 00 00 00 00 40 00 00 40 00 00 00 40 00 00 00 40 00 00 38 00 40 00 00 00 00 38 00 40 00 40 00 00 00 40 80 00 00 00 00 00 00> => [36m<ref *1>[39m { a: [33m44[39m, self: [36m[Circular *1][39m, m: [36m[Map][39m },
+    [32m'a1'[39m => [32m'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'[39m,
+    [32m'__proto__2'[39m => [36m<ref *2>[39m { a: [36m[DataTag [DT]][39m, self: [36m[Circular *2][39m },
+    MySet(6) [Set] {
+      {},
+      [35m1970-01-01T00:00:00.000Z[39m,
+      [36m[MyMap [Map]][39m,
+      <Buffer 00>,
+      {},
+      [36m[Point3][39m
+    } => MySet(28) [Set] {
+      [32m'ünïcödé'[39m,
+      <Buffer 38 00 00 00 40 00 00 00 00 00 00 00 40 80 00 00 00 00 00 00 38 00 00 00 00 00 00 40 00 00 00 40 00 40 00 00 00 00 40 00 40 00 40 00 00 00 00 00 00 40 ... 14 more bytes>,
+      [36m[Object][39m,
+      [36m[Object][39m,
+      [36m[Object][39m,
+      {},
+      [36m[Object][39m,
+      [36m[Point][39m,
+      [36m[Object][39m,
+      [36m[MyMap [Map]][39m,
+      [33m-57472n[39m,
+      [33m-7328n[39m,
+      [35m1653-02-10T06:13:20.000Z[39m,
+      MySet(0) [Set] {},
+      [33m-180[39m,
+      [36m[Object][39m,
+      [36m[Object][39m,
+      {},
+      [33m-86720n[39m,
+      [36m[Array][39m,
+      [36m[Object][39m,
+      <Buffer >,
+      <Buffer 00 38 00 00>,
+      <Buffer 00 00 40 00 00 38 00 00 38 00 00 00 38 00 00 00 00 00 00 40 80 c0 00 40 00 00 00 40 80 00 40 00 00 00 00 40 80 80 00 40 00 00 40 00 00 40 00>,
+      [33m-51840n[39m,
+      {},
+      [32m'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'[39m,
+      [33m-95424n[39m
+    },
+    [36m<ref *3>[39m { a: {}, self: [36m[Circular *3][39m } => [32m'a'[39m,
+    [32m'say "hi"'[39m => [36m<ref *4>[39m { a: [36m[Object][39m, self: [36m[Circular *4][39m, m: [36m[Map][39m },
+    [32m'16'[39m => MySet(0) [Set] {},
+    { [32m'10'[39m: [33m-412[39m, [32m'12'[39m: [33m-4320n[39m, a1: [36m[Object][39m } => [35m1970-01-01T00:00:00.000Z[39m,
+    [32m'a8'[39m => Legacy { a: {}, [32m'with space'[39m: [33m-66112n[39m },
+    [32m'with space9'[39m => {},
+    [32m'key10'[39m => MyMap(0) [Map] {},
+    [36m<ref *5>[39m { a: [33m-96736n[39m, self: [36m[Circular *5][39m } => [32m'line1\nline2'[39m,
+    MySet(18) [Set] {
+      [35mInvalid Date[39m,
+      [33m84[39m,
+      [36m[MySet [Set]][39m,
+      {},
+      <Buffer 00 00 00 40 78>,
+      [36m[Array][39m,
+      [32m"it's"[39m,
+      [33m412[39m,
+      MyMap(0) [Map] {},
+      [36m[MyMap [Map]][39m,
+      [33m-12[39m,
+      [36m[Object][39m,
+      {},
+      [33m-92384n[39m,
+      {},
+      [35m1653-02-10T06:13:20.000Z[39m,
+      MyMap(0) [Map] {},
+      [36m[Object][39m
+    } => [32m'line1\nline2'[39m,
+    [32m'a13'[39m => [33m-73440n[39m,
+    [32m'__proto__14'[39m => MySet(2) [Set] { {}, [33m428[39m },
+    [ [33m-388[39m, [36m[Point][39m, DataTag [DT] {}, {} ] => {},
+    [32m'key16'[39m => [ [33m292[39m, MyMap(0) [Map] {}, [36m[Point3][39m, [36m[Object][39m ],
+    [32m'a17'[39m => {},
+    [32m'__proto__18'[39m => [33m68[39m,
+    {} => [32m'ünïcödé'[39m,
+    [32m'a20'[39m => DataTag [DT] {},
+    [32m'with space21'[39m => [
+      {},
+      <Buffer 00 00 00 40 00 40 00 40 80 b8 00 00 00 00 00 00 00 00 00 00 00 00 00 40 00 00 00 00 40 00 00 40 80 80 c0 00 00 00 38 00 00 00 40 80 80 c0 00 00 00 00 ... 14 more bytes>
+    ],
+    MySet(2) [Set] { [33m-64384n[39m, [33m-45376n[39m } => [33m-93600n[39m,
+    [32m'with space23'[39m => MySet(14) [Set] {
+      <Buffer 00 40 00 00 38 00>,
+      MySet(0) [Set] {},
+      Tagged [T] {},
+      [36m[Object][39m,
+      [36m[MyMap [Map]][39m,
+      [36m[Object][39m,
+      [32m'ünïcödé'[39m,
+      {},
+      [36m[Object][39m,
+      [35m1653-02-10T06:13:20.000Z[39m,
+      <Buffer >,
+      {},
+      [35mInvalid Date[39m,
+      <Buffer 00 00 00 40>
+    },
+    [32m'__proto__24'[39m => MyMap(1) [Map] { [32m'key0'[39m => [36m[Object][39m },
+    [32m'__proto__25'[39m => Legacy { a: [36m[Array][39m }
+  },
+  [36m<ref *6>[39m {
+    a: MyMap(3) [Map] {
+      <Buffer 00 00 00 00> => {},
+      [32m'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'[39m => [36m[Array][39m,
+      [32m'with space2'[39m => [36m[Array][39m
+    },
+    self: [36m[Circular *6][39m
+  }
+]
+198 -
+1970-01-01T00:00:00.000Z
+199 {"colors":true}
+[32m'hello world'[39m
+200 {"compact":1}
+-484
+201 {"colors":true}
+{
+  [[32mSymbol(s)[39m]: [36m[Getter/Setter][39m,
+  [[32mSymbol(with space)[39m]: [36m[Getter/Setter][39m,
+  [[32mSymbol(q\'uote)[39m]: [36m[Getter/Setter][39m
+}
+202 {"colors":true}
+{
+  [32m'13'[39m: [33m-61664n[39m,
+  __proto__0: [36m<ref *1>[39m {
+    a: <Buffer 40 00 00 00 00 00>,
+    self: [36m[Circular *1][39m
+  },
+  [32m'with space1'[39m: Point3 {
+    x: [36m<ref *2>[39m { a: [36m[MyMap [Map]][39m, self: [36m[Circular *2][39m },
+    y: [36m<ref *3>[39m {
+      a: [35m1653-02-10T06:13:20.000Z[39m,
+      self: [36m[Circular *3][39m,
+      m: [36m[Map][39m
+    },
+    z: {}
+  },
+  a2: { key0: MyMap(0) [Map] {} }
+}
+203 {"colors":true}
+{}
+204 {"compact":1}
+-460
+205 {"compact":1}
+<Buffer 00 40 80 00 00 00 00 00 00 00 00 00 40 80 80 80 00 00 40 00 00 00 00 00 00 00 00 40 00 00 00 00 00 00 00 00 00 40 00 00 00 00 40 00 00 00 40 78>
+206 {"compact":1}
+<ref *1> { a: -28096n, self: [Circular *1] }
+207 {"colors":true}
+[36m<ref *1>[39m {
+  a: <Buffer 00 00 00 00>,
+  self: [36m[Circular *1][39m,
+  m: Map(1) { [33m1[39m => [36m[Circular *1][39m }
+}
+208 {"compact":1}
+<Buffer >
+209 -
+MyMap(14) [Map] {
+  'key0' => -88928n,
+  DataTag [DT] {} => Point3 {
+    x: 1970-01-01T00:00:00.000Z,
+    y: -25056n,
+    z: <ref *1> { a: [Object], self: [Circular *1] }
+  },
+  'key2' => {},
+  'key3' => {
+    '11': Tagged [T] { '1': 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' },
+    '12': {},
+    a0: -20192n,
+    key3: <ref *2> {
+      a: <Buffer 00 00 00 00 40 00 40 00>,
+      self: [Circular *2],
+      m: [Map]
+    }
+  },
+  '14' => 'say "hi"',
+  'with space5' => {
+    [Symbol(q\'uote)]: [Getter/Setter],
+    [Symbol(with space)]: <ref *3> { a: -98528n, self: [Circular *3] },
+    [Symbol(s)]: [Getter]
+  },
+  'key6' => -22272n,
+  'key7' => {},
+  'a8' => MySet(0) [Set] {},
+  '19' => 1653-02-10T06:13:20.000Z,
+  '__proto__10' => Legacy {
+    a: {
+      [Symbol(q\'uote)]: [Getter/Setter],
+      [Symbol(with space)]: [Getter/Setter],
+      [Symbol(s)]: [Getter]
+    }
+  },
+  'a11' => 'hello world',
+  'with space12' => {},
+  "it's" => MySet(4) [Set] {
+    {},
+    [ 1653-02-10T06:13:20.000Z, [Object] ],
+    MySet(4) [Set] { [Array], [MySet [Set]], 212, [Object] },
+    1970-01-01T00:00:00.000Z
+  }
+}
+210 {"compact":1}
+{
+  __proto__0: <ref *1> {
+    a: <Buffer 00 00 00 00 00 40 80 c0 00 00 00 40 00 40 80 00 40 00 00 00 00 00 40 80 c0 00 00 00 00 00 00 00 00 00 00 00 00 40 00 40 00 40 80 80 00 00 00 00 00 40 ... 14 more bytes>,
+    self: [Circular *1],
+    m: Map(1) { 1 => [Circular *1] }
+  },
+  __proto__1: MySet(4) [Set] {
+    Point { x: [Object], y: Empty {} },
+    -96256n,
+    -52960n,
+    <Buffer >
+  },
+  a2: {}
+}
+211 {"compact":1}
+{
+  '10': {},
+  '11': [],
+  '12': Point3 { x: {}, y: -76896n, z: <Buffer 00 00> }
+}
+212 {"compact":1}
+MySet(23) [Set] {
+  MySet(2) [Set] {
+    {
+      '11': {},
+      'with space0': {},
+      key2: [Object],
+      __proto__3: [Array]
+    },
+    <Buffer 80 00 00 00 00 40 00>
+  },
+  MyMap(4) [Map] {
+    '10' => {},
+    [ [Object], 1970-01-01T00:00:00.000Z ] => -30880n,
+    '12' => <Buffer 00 00 00 00>,
+    'key3' => MySet(10) [Set] {
+      -66144n,
+      {},
+      [Object],
+      <Buffer 00 00 00>,
+      {},
+      1970-01-01T00:00:00.000Z,
+      [MyMap [Map]],
+      [Object],
+      [Array],
+      [Object]
+    }
+  },
+  MyMap(0) [Map] {},
+  -84320n,
+  { key0: MyMap(0) [Map] {} },
+  [
+    Point { x: [Point3], y: -76800n },
+    {
+      [Symbol(q\'uote)]: [Getter/Setter],
+      [Symbol(s)]: [Getter/Setter]
+    },
+    Empty {},
+    <ref *1> { a: [MyMap [Map]], self: [Circular *1], m: [Map] }
+  ],
+  Tagged [T] {},
+  'line1\nline2',
+  848,
+  [],
+  MyMap(0) [Map] {},
+  -316,
+  -17664n,
+  404,
+  "it's",
+  MyMap(2) [Map] {
+    'with space0' => [ <Buffer 00>, [Array] ],
+    <Buffer 00 00 00 40 80 c0 00 00> => -25824n
+  },
+  {},
+  Tagged [T] {},
+  { [Symbol(q\'uote)]: [Getter/Setter], [Symbol(s)]: [Getter] },
+  Point3 {
+    x: MyMap(2) [Map] { -37984n => [Point], -79328n => [Object] },
+    y: 'a',
+    z: MyMap(2) [Map] {
+      '__proto__0' => 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+      'with space1' => [Object]
+    },
+    a: [ <Buffer 00 00 00 40 00 40 00 40>, {}, {}, -92320n ]
+  },
+  <ref *2> {
+    a: -300,
+    self: [Circular *2],
+    m: Map(1) { 1 => [Circular *2] }
+  },
+  MyMap(4) [Map] {
+    'key0' => MySet(0) [Set] {},
+    '__proto__1' => { [Symbol(with space)]: [Getter] },
+    <ref *3> { a: [DataTag [DT]], self: [Circular *3], m: [Map] } => {
+      [Symbol(with space)]: [Getter],
+      [Symbol(q\'uote)]: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    },
+    Invalid Date => {}
+  },
+  492
+}
+213 {"compact":1}
+1653-02-10T06:13:20.000Z
+214 {"compact":1}
+[
+  'hello world',
+  <Buffer 40 00 00>,
+  <Buffer 40 80>,
+  [
+    MyMap(2) [Map] {
+      1653-02-10T06:13:20.000Z => [MyMap [Map]],
+      '11' => -21120n
+    },
+    1970-01-01T00:00:00.000Z
+  ]
+]
+215 -
+-27776n
+216 {"compact":1}
+1653-02-10T06:13:20.000Z
+217 {"compact":1}
+84
+218 -
+204
+219 {"colors":true}
+{}
+220 -
+{
+  'with space': {
+    key0: <ref *1> { a: 'say "hi"', self: [Circular *1] },
+    a1: -89792n
+  }
+}
+221 {"colors":true}
+[33m-73952n[39m
+222 {"compact":1}
+1970-01-01T00:00:00.000Z
+223 -
+<Buffer 00 40 00 00 00 00 00 00 40 00 00 38 00 00 00 38 00 00 00 00 38 10 00 00 00 00 00 40 00 40 00 00>
+224 {"colors":true}
+[33m36[39m
+225 {"colors":true}
+[33m-276[39m
+226 {"compact":1}
+Tagged [T] { key: -70336n }
+227 {"compact":1}
+DataTag [DT] {}
+228 {"compact":1}
+-27648n
+229 -
+28
+230 -
+[
+  [
+    'tab\there',
+    <ref *1> [ <Buffer 00 00 00 00 00 00 00>, [Circular *1] ]
+  ],
+  <ref *2> {
+    a: -63744n,
+    self: [Circular *2],
+    m: Map(1) { 1 => [Circular *2] }
+  }
+]
+231 -
+{ a0: {} }
+232 {"colors":true}
+{
+  key0: {
+    __proto__0: <Buffer >,
+    key1: { [[32mSymbol(with space)[39m]: [33m-69472n[39m, [[32mSymbol(s)[39m]: [36m[Getter/Setter][39m },
+    a2: MyMap(2) [Map] { [32m'with space0'[39m => [33m156[39m, [32m'key1'[39m => [36m[Array][39m },
+    __proto__3: [33m-4992n[39m
+  }
+}
+233 {"colors":true}
+[33m396[39m
+234 {"colors":true}
+MySet(4) [Set] {
+  [36m<ref *1>[39m {
+    a: [35m1970-01-01T00:00:00.000Z[39m,
+    self: [36m[Circular *1][39m,
+    m: Map(1) { [33m1[39m => [36m[Circular *1][39m }
+  },
+  [
+    MySet(4) [Set] { {}, [36m[Point3][39m, {}, {} },
+    { [[32mSymbol(s)[39m]: [36m[Getter/Setter][39m },
+    MyMap(6) [Map] {
+      [32m'10'[39m => MySet(0) [Set] {},
+      [36m[Object][39m => <Buffer 00 00 40 00 40 00 00>,
+      [32m'12'[39m => [33m-196[39m,
+      [] => [36m[Object][39m,
+      [32m'__proto__4'[39m => [35m1970-01-01T00:00:00.000Z[39m,
+      [32m'a5'[39m => [36m[Object][39m
+    },
+    {}
+  ],
+  MySet(4) [Set] {
+    {},
+    MyMap(2) [Map] {
+      [33m-45152n[39m => MySet(0) [Set] {},
+      [35m1653-02-10T06:13:20.000Z[39m => [33m372[39m
+    },
+    MySet(4) [Set] {
+      <Buffer 00 00 40 78 00>,
+      [33m-31232n[39m,
+      [36m[MySet [Set]][39m,
+      [35m1653-02-10T06:13:20.000Z[39m
+    },
+    {}
+  },
+  [35m1653-02-10T06:13:20.000Z[39m
+}
+235 {"colors":true}
+[35mInvalid Date[39m
+236 {"colors":true}
+[35m1970-01-01T00:00:00.000Z[39m
+237 {"compact":1}
+-86528n
+238 {"compact":1}
+MySet(2) [Set] {
+  MySet(8) [Set] {
+    396,
+    {},
+    <ref *1> { a: {}, self: [Circular *1], m: [Map] },
+    { '10': {}, __proto__1: -74016n, key2: [Point3], key3: -108 },
+    -92864n,
+    <ref *2> { a: [Object], self: [Circular *2], m: [Map] },
+    MyMap(8) [Map] {
+      '__proto__0' => [MySet [Set]],
+      'with space1' => {},
+      [Object] => [Object],
+      1970-01-01T00:00:00.000Z => 1653-02-10T06:13:20.000Z,
+      '__proto__4' => <Buffer 00 00 40 00 40 80 00 00 00 00 00 40 80 c0 00 00 40 00 00 00 00 00 00 00 00 00 40 80 80 80 00 00>,
+      '__proto__5' => <Buffer 00 00 00 00 00>,
+      'key6' => [Object],
+      'a7' => -84
+    },
+    { __proto__0: 'say "hi"' }
+  },
+  { 'with space': -220 }
+}
+239 {"compact":1}
+Invalid Date
+240 -
+260
+241 {"compact":1}
+[]
+242 {"compact":1}
+364
+243 -
+DataTag [DT] { key: {} }
+244 -
+DataTag [DT] {}
+245 -
+-6880n
+246 -
+{
+  key0: MySet(0) [Set] {},
+  'with space1': -33344n,
+  key2: 'line1\nline2'
+}
+247 {"colors":true}
+<Buffer 00 40 00>
+248 -
+MySet(2) [Set] { 'line1\nline2', { [Symbol(s)]: [Getter/Setter] } }
+249 -
+{
+  '10': <ref *1> {
+    a: <Buffer 00 40 00 00 40 00 40 00 00 00 00 00 00 00 00 00 00 00 00 00 38 00 00 00 00 40 00 40 00 00 00 00>,
+    self: [Circular *1],
+    m: Map(1) { 1 => [Circular *1] }
+  },
+  '11': <ref *3> {
+    a: <ref *2> { a: [Object], self: [Circular *2], m: [Map] },
+    self: [Circular *3]
+  },
+  a2: Point {
+    x: 'ünïcödé',
+    y: {
+      [Symbol(q\'uote)]: [Getter/Setter],
+      [Symbol(s)]: [Getter/Setter]
+    }
+  }
+}
+250 {"compact":1}
+{ [Symbol(s)]: -38272n }
+251 {"compact":1}
+<ref *1> {
+  a: {
+    'with space0': { [Symbol(s)]: [Getter/Setter] }
+  },
+  self: [Circular *1],
+  m: Map(1) { 1 => [Circular *1] }
+}
+252 {"colors":true}
+[33m-220[39m
+253 {"colors":true}
+MySet(0) [Set] {}
+254 -
+1970-01-01T00:00:00.000Z
+255 -
+Empty {}
+256 {"compact":1}
+<Buffer 00 00 00>
+257 {"colors":true}
+<Buffer >
+258 {"colors":true}
+[33m52[39m
+259 {"colors":true}
+MyMap(8) [Map] {
+  [32m'10'[39m => [],
+  [32m'11'[39m => Legacy { a: [33m-8384n[39m },
+  <Buffer 00 00 40 00 40 00 00 40 00 40 00 00 00 40 80 00 00 40 00 00 00 38 00 00 00 40 00 00 00 00 00 00 00 00 00 00 00 39 00 00 00 38 00 40 00 00 00 40 00 00 ... 14 more bytes> => { [[32mSymbol(s)[39m]: [36m[Getter][39m, [[32mSymbol(q\'uote)[39m]: [36m[Getter][39m },
+  [32m'key3'[39m => {},
+  Point3 {
+    x: MyMap(2) [Map] { [36m[Object][39m => [36m[Object][39m, [32m'11'[39m => <Buffer 40 80 00> },
+    y: { [[32mSymbol()[39m]: {} },
+    z: { [32m'10'[39m: [35m1653-02-10T06:13:20.000Z[39m, __proto__1: [36m[Array][39m }
+  } => MySet(22) [Set] {
+    [33m-65912n[39m,
+    [33m-45696n[39m,
+    [33m76[39m,
+    {},
+    [35m1653-02-10T06:13:20.000Z[39m,
+    <Buffer 00>,
+    [33m-68032n[39m,
+    MySet(2) [Set] { {}, [33m-98368n[39m },
+    MyMap(4) [Map] {
+      [36m[Object][39m => [36m[Object][39m,
+      [32m'key1'[39m => [36m[Array][39m,
+      [35m1653-02-10T06:13:20.000Z[39m => [36m[Object][39m,
+      [36m[MyMap [Map]][39m => [35m1970-01-01T00:00:00.000Z[39m
+    },
+    [35m1970-01-01T00:00:00.000Z[39m,
+    [32m''[39m,
+    MyMap(2) [Map] { [32m'10'[39m => Tagged [T] {}, {} => {} },
+    [35mInvalid Date[39m,
+    {},
+    {},
+    {
+      [[32mSymbol(with space)[39m]: [36m[Getter][39m,
+      [[32mSymbol(s)[39m]: [36m[Getter][39m,
+      [[32mSymbol(q\'uote)[39m]: [36m[Getter][39m
+    },
+    {},
+    { key0: [33m-132[39m, key1: [36m[MySet [Set]][39m },
+    [33m292[39m,
+    [36m<ref *1>[39m { a: [36m[Object][39m, self: [36m[Circular *1][39m, m: [36m[Map][39m },
+    {},
+    [32m"it's"[39m
+  },
+  [32m'a5'[39m => <Buffer 00 40 00 00>,
+  [32m'key6'[39m => [36m<ref *2>[39m { a: [33m-94784n[39m, self: [36m[Circular *2][39m },
+  [32m'with space7'[39m => [32m'line1\nline2'[39m
+}
+260 {"colors":true}
+[35m1653-02-10T06:13:20.000Z[39m
+261 -
+MySet(16) [Set] {
+  MySet(2) [Set] { -18656n, <Buffer 40 00 00 00 00> },
+  <ref *1> { a: -36, self: [Circular *1] },
+  -6752n,
+  DataTag [DT] {},
+  MySet(0) [Set] {},
+  196,
+  [ Invalid Date, 1970-01-01T00:00:00.000Z ],
+  true,
+  [
+    [ -43424n, [Array], [MySet [Set]], -108 ],
+    <ref *2> {
+      a: <Buffer 00 40 00 40 80 00 40 80>,
+      self: [Circular *2]
+    },
+    <ref *3> { a: -24704n, self: [Circular *3] },
+    { [Symbol(s)]: [Getter] }
+  ],
+  [],
+  <Buffer 40 00 00 00 00 00 00 40 00 00 00 40 80 80 80 80 80 c0 00 00 00 00 00 40 00 00 00 00 40 80 80 c0>,
+  {},
+  <ref *4> {
+    a: MySet(14) [Set] {
+      [MyMap [Map]],
+      [Legacy],
+      [Object],
+      Tagged [T] {},
+      {},
+      [Object],
+      <Buffer >,
+      412,
+      [Object],
+      [],
+      [Object],
+      -28736n,
+      {},
+      <Buffer 00 40 00 40 00 00 00>
+    },
+    self: [Circular *4]
+  },
+  MySet(2) [Set] {
+    MySet(10) [Set] {
+      [Object],
+      [Array],
+      [Object],
+      {},
+      {},
+      {},
+      {},
+      [Object],
+      {},
+      <Buffer 00 00 00 00>
+    },
+    {}
+  },
+  Point3 {
+    x: <Buffer 00 00 38>,
+    y: <ref *5> { a: -59712n, self: [Circular *5] },
+    z: 12
+  },
+  <ref *6> {
+    a: {},
+    self: [Circular *6],
+    m: Map(1) { 1 => [Circular *6] }
+  }
+}
+262 {"compact":1}
+Legacy { a: {} }
+263 {"colors":true}
+[33m348[39m
+264 {"colors":true}
+Point {
+  x: MyMap(2) [Map] { [32m'tab\there'[39m => [33m-13408n[39m, [33m-20000n[39m => <Buffer > },
+  y: Legacy { a: [33m-36[39m }
+}
+265 {"compact":1}
+MyMap(2) [Map] {
+  <Buffer 80 80 80 00 00 00 00 40 80 c0 00 40 00 00 00 40 00 00 00 00 00 00 00 00 00 40 00 00 40 00 00 40 00 00 40 00 00 40 00 00 00 00 00 00 40 78 00 00 40 00 ... 14 more bytes> => <ref *1> {
+    a: MySet(27) [Set] {
+      -96864n,
+      -220,
+      [MyMap [Map]],
+      -43320n,
+      292,
+      {},
+      'say "hi"',
+      {},
+      1970-01-01T00:00:00.000Z,
+      '',
+      [],
+      "it's",
+      [Legacy],
+      MyMap(0) [Map] {},
+      [MySet [Set]],
+      [Object],
+      [Legacy],
+      {},
+      {},
+      [Array],
+      {},
+      [Array],
+      [Object],
+      [Object],
+      {},
+      [MySet [Set]],
+      [MyMap [Map]]
+    },
+    self: [Circular *1],
+    m: Map(1) { 1 => [Circular *1] }
+  },
+  '__proto__1' => []
+}
+266 -
+{
+  [Symbol(s)]: [Getter],
+  [Symbol(with space)]: {},
+  [Symbol(q\'uote)]: [Getter/Setter]
+}
+267 {"colors":true}
+MySet(6) [Set] {
+  [35m1970-01-01T00:00:00.000Z[39m,
+  MySet(2) [Set] { [32m'日本語'[39m, [ [36m[Object][39m, [36m[Object][39m ] },
+  [32m'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'[39m,
+  [33m44[39m,
+  [36m<ref *1>[39m { a: {}, self: [36m[Circular *1][39m },
+  <Buffer 40 00 00 00 40 80 00 00 38 00 00 40 00 00 00 00>
+}
+268 {"compact":1}
+{}
+269 {"compact":1}
+[
+  'line1\nline2',
+  <ref *2> {
+    a: <ref *1> { a: -156, self: [Circular *1] },
+    self: [Circular *2]
+  },
+  -42112n,
+  { __proto__0: -69824n, key1: 'hello world', __proto__2: 356 }
+]
+270 -
+<Buffer 00 40 00 00 00 00>
+271 {"colors":true}
+MySet(20) [Set] {
+  {},
+  <Buffer 00 00 00 00 38 00 00>,
+  {},
+  {},
+  [],
+  [
+    {
+      __proto__0: [36m[MyMap [Map]][39m,
+      [32m'with space1'[39m: {},
+      __proto__2: [32m'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'[39m
+    },
+    [35m1653-02-10T06:13:20.000Z[39m
+  ],
+  { [[32mSymbol(with space)[39m]: [36m[Getter][39m },
+  Legacy { a: [33m-436[39m },
+  Date {
+    a: Point3 {
+      x: {},
+      y: [32m'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'[39m,
+      z: [33m148[39m
+    }
+  },
+  {},
+  {},
+  [35m1970-01-01T00:00:00.000Z[39m,
+  MySet(2) [Set] { {}, <Buffer > },
+  [33m-26688n[39m,
+  [33m-84[39m,
+  { [32m'with space0'[39m: [35m1970-01-01T00:00:00.000Z[39m },
+  <Buffer 00 00 00 00 00 00 00 00 00 00 40 00 00 00 00 00>,
+  Tagged [T] {},
+  {},
+  {}
+}
+272 -
+-97664n
+273 {"colors":true}
+[32m'ünïcödé'[39m
+274 {"colors":true}
+Point {}
+275 -
+'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+276 {"colors":true}
+{
+  a0: [33m-89664n[39m,
+  key1: [36m<ref *1>[39m {
+    a: {
+      [[32mSymbol(q\'uote)[39m]: [36m[Getter/Setter][39m,
+      [[32mSymbol(s)[39m]: MyMap(0) [Map] {},
+      [[32mSymbol(with space)[39m]: [36m[Getter/Setter][39m
+    },
+    self: [36m[Circular *1][39m
+  },
+  __proto__2: MyMap(0) [Map] {}
+}
+277 -
+Point3 {
+  x: -48384n,
+  y: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+  z: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+}
+278 -
+<ref *1> { a: MyMap(0) [Map] {}, self: [Circular *1] }
+279 -
+MySet(18) [Set] {
+  <Buffer 00 00 00 40 00 00 00>,
+  {},
+  MySet(2) [Set] { {}, {} },
+  <Buffer >,
+  1653-02-10T06:13:20.000Z,
+  Tagged [T] {},
+  { '10': -92, __proto__1: { 'with space0': [MyMap [Map]] }, key2: {} },
+  DataTag [DT] {},
+  1970-01-01T00:00:00.000Z,
+  Point {
+    x: {
+      __proto__0: MyMap(0) [Map] {},
+      __proto__1: <Buffer 00 00 00 40 80 00 00 40 00 00 40 00 00 00 00 40 00 00 00 40 00 00 00 00 00 00 00 00 00 00 40 00 00 00 00 00 00 40 00 40 00 00 40 80 c0 00 00 00>
+    },
+    y: <ref *1> { a: -29440n, self: [Circular *1], m: [Map] }
+  },
+  1970-01-01T00:00:00.000Z,
+  {},
+  Empty {},
+  1970-01-01T00:00:00.000Z,
+  'a',
+  {},
+  [ {}, <ref *2> { a: [MySet [Set]], self: [Circular *2] } ],
+  {}
+}
+280 -
+{}
+281 -
+MyMap(2) [Map] {
+  '__proto__0' => [ Legacy { a: {} }, 196, {}, { key: -82272n } ],
+  'with space1' => DataTag [DT] { a: <Buffer > }
+}
+282 {"compact":1}
+MyMap(3) [Map] {
+  '10' => Legacy { a: 'tab\there' },
+  'with space1' => <Buffer 00 00 00 00 00 00 40 00 00 00 00 00 00 40 00 00 00 00 00 00 00 00 40 00 40 00 00 00 00 00 00 00 00 00 40 80 80 00 00 00 00 00 40 00 40 00 00 00 00 00 ... 14 more bytes>,
+  {} => {
+    [Symbol(with space)]: Point3 { x: [MyMap [Map]], y: [Array], z: [MyMap [Map]] }
+  }
+}
+283 {"colors":true}
+MySet(2) [Set] { Legacy { a: [35m1970-01-01T00:00:00.000Z[39m }, Empty {} }
+284 {"compact":1}
+MyMap(3) [Map] {
+  <ref *1> { a: 1653-02-10T06:13:20.000Z, self: [Circular *1] } => -236,
+  { [Symbol(with space)]: [Getter], [Symbol(s)]: [Getter/Setter] } => [ <Buffer >, -452 ],
+  'a2' => <ref *2> { a: {}, self: [Circular *2] }
+}
+285 {"colors":true}
+MyMap(2) [Map] {
+  Point {
+    x: [35m1970-01-01T00:00:00.000Z[39m,
+    y: MySet(4) [Set] {
+      <Buffer 00 40 80 00 00 00 00 00>,
+      [],
+      <Buffer 00 00 00 00 00 00>,
+      [36m[Object][39m
+    }
+  } => [33m-28992n[39m,
+  {} => [33m-52896n[39m
+}
+286 {"colors":true}
+{}
+287 {"colors":true}
+MySet(6) [Set] {
+  [35mInvalid Date[39m,
+  [33m-85920n[39m,
+  MyMap(16) [Map] {
+    [32m'a0'[39m => [32m'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'[39m,
+    [32m'__proto__1'[39m => {},
+    [32m'12'[39m => [32m'say "hi"'[39m,
+    [32m'with space3'[39m => [],
+    MySet(0) [Set] {} => [33m-93792n[39m,
+    [32m'a5'[39m => MyMap(4) [Map] {
+      [32m'key0'[39m => [36m[Legacy][39m,
+      [33m-85344n[39m => [36m[MySet [Set]][39m,
+      {} => MyMap(0) [Map] {},
+      {} => <Buffer 40 00 00 00 00 00 00 00 00 00 40 78 00 40 00 40 00 00 00 00 40 78 00 00 00 00 00 38 00 00 00 00>
+    },
+    [32m'a6'[39m => {},
+    [32m'with space7'[39m => [ [36m[Object][39m, [36m[MyMap [Map]][39m, <Buffer 00 00 00>, {} ],
+    [32m'__proto__8'[39m => [33m-15320n[39m,
+    [32m'a9'[39m => <Buffer 00 40 00 00 40 80 00 00 40 00 00 00 00 00 00 00>,
+    { a: [35m1970-01-01T00:00:00.000Z[39m } => [ [36m[MySet [Set]][39m, [33m-284[39m ],
+    MySet(0) [Set] {} => MyMap(0) [Map] {},
+    [32m'a12'[39m => {},
+    [32m'113'[39m => [36m<ref *1>[39m { a: [33m-356[39m, self: [36m[Circular *1][39m, m: [36m[Map][39m },
+    [32m'a14'[39m => Point { x: {}, y: {}, [32m'with space'[39m: [32m'line1\nline2'[39m },
+    [32m'with space15'[39m => [35m1653-02-10T06:13:20.000Z[39m
+  },
+  {},
+  [35mInvalid Date[39m,
+  Point { x: Legacy { a: [36m[MyMap [Map]][39m }, y: [33m-87264n[39m }
+}
+288 -
+DataTag [DT] { a: {} }
+289 {"compact":1}
+<ref *1> {
+  a: <Buffer >,
+  self: [Circular *1],
+  m: Map(1) { 1 => [Circular *1] }
+}
+290 {"compact":1}
+1653-02-10T06:13:20.000Z
+291 {"compact":1}
+492
+292 {"colors":true}
+Point { x: <Buffer 00 00 40 80>, y: {} }
+293 -
+{
+  [Symbol(with space)]: [Getter/Setter],
+  [Symbol(q\'uote)]: [Getter/Setter]
+}
+294 {"compact":1}
+MyMap(3) [Map] {
+  {} => Point3 {
+    x: 132,
+    y: [ [Object], [MySet [Set]], {}, -51552n ],
+    z: MySet(4) [Set] { DataTag [DT] {}, [Object], '', [Object] }
+  },
+  'with space1' => 1970-01-01T00:00:00.000Z,
+  '__proto__2' => <Buffer 00 00 00>
+}
+295 {"compact":1}
+Point3 {
+  x: {
+    __proto__0: -22080n,
+    'with space1': -43040n,
+    'with space2': DataTag [DT] {}
+  },
+  y: '日本語',
+  z: {}
+}
+296 {"compact":1}
+MySet(2) [Set] {
+  <ref *1> {
+    a: -276,
+    self: [Circular *1],
+    m: Map(1) { 1 => [Circular *1] }
+  },
+  '日本語'
+}
+297 {"colors":true}
+MyMap(4) [Map] {
+  Legacy { a: {}, [32m'with space'[39m: MySet(2) [Set] { [32m'ünïcödé'[39m, [33m-84[39m } } => { [32m'10'[39m: [33m396[39m, [32m'12'[39m: <Buffer 00 00 40 78>, key1: {} },
+  [32m'a1'[39m => {},
+  [32m'12'[39m => [36m<ref *1>[39m { a: [33m-85920n[39m, self: [36m[Circular *1][39m },
+  [32m'__proto__3'[39m => Point3 {
+    x: [
+      <Buffer 00 00 00 40 00 00 00 00 00 00 00 00 40 00 00 00>,
+      [35m1970-01-01T00:00:00.000Z[39m,
+      <Buffer 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+      [36m[MySet [Set]][39m
+    ],
+    y: {},
+    z: MySet(6) [Set] {
+      MyMap(0) [Map] {},
+      [32m'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'[39m,
+      [36m[MyMap [Map]][39m,
+      {},
+      [36m[Object][39m,
+      [36m[Object][39m
+    }
+  }
+}
+298 -
+Invalid Date
+299 {"colors":true}
+{
+  [[32mSymbol(q\'uote)[39m]: [36m[Getter][39m,
+  [[32mSymbol(s)[39m]: [32m'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'[39m,
+  [[32mSymbol(with space)[39m]: [36m[Setter][39m
+}
+300 {"colors":true}
+{ a0: [35mInvalid Date[39m, __proto__1: [33m-4320n[39m }
+301 {"compact":1}
+{
+  key: DataTag [DT] {
+    '1': { 'with space0': [], key1: 'ünïcödé', __proto__2: Invalid Date }
+  }
+}
+302 {"colors":true}
+MyMap(0) [Map] {}
+303 {"compact":1}
+'tab\there'
+304 -
+[
+  MyMap(1) [Map] {
+    {} => <Buffer 40 80 c0 00 40 00 40 00 00 40 80 00 00 00 00 40 00 00 00 00 00 00 00 00 00 00 40 00 00 00 38 00 00 40 00 00 00 00 00 00 00 00 00 00 40 00 40 00>
+  },
+  DataTag [DT] {},
+  'line1\nline2',
+  -188
+]
+305 {"colors":true}
+{}
+306 -
+{ [Symbol(q\'uote)]: [Getter], [Symbol(with space)]: [Getter/Setter] }
+307 {"colors":true}
+[
+  MyMap(26) [Map] {
+    <Buffer 00 00 00 00 38 00 00 00 00 00 00 40 00 00 40 00 00 00 40 00 00 00 40 00 00 38 00 40 00 00 00 00 38 00 40 00 40 00 00 00 40 80 00 00 00 00 00 00> => [36m<ref *1>[39m { a: [33m44[39m, self: [36m[Circular *1][39m, m: [36m[Map][39m },
+    [32m'a1'[39m => [32m'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'[39m,
+    [32m'__proto__2'[39m => [36m<ref *2>[39m { a: [36m[DataTag [DT]][39m, self: [36m[Circular *2][39m },
+    MySet(6) [Set] {
+      {},
+      [35m1970-01-01T00:00:00.000Z[39m,
+      [36m[MyMap [Map]][39m,
+      <Buffer 00>,
+      {},
+      [36m[Point3][39m
+    } => MySet(28) [Set] {
+      [32m'ünïcödé'[39m,
+      <Buffer 38 00 00 00 40 00 00 00 00 00 00 00 40 80 00 00 00 00 00 00 38 00 00 00 00 00 00 40 00 00 00 40 00 40 00 00 00 00 40 00 40 00 40 00 00 00 00 00 00 40 ... 14 more bytes>,
+      [36m[Object][39m,
+      [36m[Object][39m,
+      [36m[Object][39m,
+      {},
+      [36m[Object][39m,
+      [36m[Point][39m,
+      [36m[Object][39m,
+      [36m[MyMap [Map]][39m,
+      [33m-57472n[39m,
+      [33m-7328n[39m,
+      [35m1653-02-10T06:13:20.000Z[39m,
+      MySet(0) [Set] {},
+      [33m-180[39m,
+      [36m[Object][39m,
+      [36m[Object][39m,
+      {},
+      [33m-86720n[39m,
+      [36m[Array][39m,
+      [36m[Object][39m,
+      <Buffer >,
+      <Buffer 00 38 00 00>,
+      <Buffer 00 00 40 00 00 38 00 00 38 00 00 00 38 00 00 00 00 00 00 40 80 c0 00 40 00 00 00 40 80 00 40 00 00 00 00 40 80 80 00 40 00 00 40 00 00 40 00>,
+      [33m-51840n[39m,
+      {},
+      [32m'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'[39m,
+      [33m-95424n[39m
+    },
+    [36m<ref *3>[39m { a: {}, self: [36m[Circular *3][39m } => [32m'a'[39m,
+    [32m'say "hi"'[39m => [36m<ref *4>[39m { a: [36m[Object][39m, self: [36m[Circular *4][39m, m: [36m[Map][39m },
+    [32m'16'[39m => MySet(0) [Set] {},
+    { [32m'10'[39m: [33m-412[39m, [32m'12'[39m: [33m-4320n[39m, a1: [36m[Object][39m } => [35m1970-01-01T00:00:00.000Z[39m,
+    [32m'a8'[39m => Legacy { a: {}, [32m'with space'[39m: [33m-66112n[39m },
+    [32m'with space9'[39m => {},
+    [32m'key10'[39m => MyMap(0) [Map] {},
+    [36m<ref *5>[39m { a: [33m-96736n[39m, self: [36m[Circular *5][39m } => [32m'line1\nline2'[39m,
+    MySet(18) [Set] {
+      [35mInvalid Date[39m,
+      [33m84[39m,
+      [36m[MySet [Set]][39m,
+      {},
+      <Buffer 00 00 00 40 78>,
+      [36m[Array][39m,
+      [32m"it's"[39m,
+      [33m412[39m,
+      MyMap(0) [Map] {},
+      [36m[MyMap [Map]][39m,
+      [33m-12[39m,
+      [36m[Object][39m,
+      {},
+      [33m-92384n[39m,
+      {},
+      [35m1653-02-10T06:13:20.000Z[39m,
+      MyMap(0) [Map] {},
+      [36m[Object][39m
+    } => [32m'line1\nline2'[39m,
+    [32m'a13'[39m => [33m-73440n[39m,
+    [32m'__proto__14'[39m => MySet(2) [Set] { {}, [33m428[39m },
+    [ [33m-388[39m, [36m[Point][39m, DataTag [DT] {}, {} ] => {},
+    [32m'key16'[39m => [ [33m292[39m, MyMap(0) [Map] {}, [36m[Point3][39m, [36m[Object][39m ],
+    [32m'a17'[39m => {},
+    [32m'__proto__18'[39m => [33m68[39m,
+    {} => [32m'ünïcödé'[39m,
+    [32m'a20'[39m => DataTag [DT] {},
+    [32m'with space21'[39m => [
+      {},
+      <Buffer 00 00 00 40 00 40 00 40 80 b8 00 00 00 00 00 00 00 00 00 00 00 00 00 40 00 00 00 00 40 00 00 40 80 80 c0 00 00 00 38 00 00 00 40 80 80 c0 00 00 00 00 ... 14 more bytes>
+    ],
+    MySet(2) [Set] { [33m-64384n[39m, [33m-45376n[39m } => [33m-93600n[39m,
+    [32m'with space23'[39m => MySet(14) [Set] {
+      <Buffer 00 40 00 00 38 00>,
+      MySet(0) [Set] {},
+      Tagged [T] {},
+      [36m[Object][39m,
+      [36m[MyMap [Map]][39m,
+      [36m[Object][39m,
+      [32m'ünïcödé'[39m,
+      {},
+      [36m[Object][39m,
+      [35m1653-02-10T06:13:20.000Z[39m,
+      <Buffer >,
+      {},
+      [35mInvalid Date[39m,
+      <Buffer 00 00 00 40>
+    },
+    [32m'__proto__24'[39m => MyMap(1) [Map] { [32m'key0'[39m => [36m[Object][39m },
+    [32m'__proto__25'[39m => Legacy { a: [36m[Array][39m }
+  },
+  [36m<ref *6>[39m {
+    a: MyMap(3) [Map] {
+      <Buffer 00 00 00 00> => {},
+      [32m'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'[39m => [36m[Array][39m,
+      [32m'with space2'[39m => [36m[Array][39m
+    },
+    self: [36m[Circular *6][39m
+  }
+]
+308 -
+1970-01-01T00:00:00.000Z
+309 {"colors":true}
+[32m'hello world'[39m
+310 {"compact":1}
+-484
+311 {"colors":true}
+{
+  [[32mSymbol(s)[39m]: [36m[Getter/Setter][39m,
+  [[32mSymbol(with space)[39m]: [36m[Getter/Setter][39m,
+  [[32mSymbol(q\'uote)[39m]: [36m[Getter/Setter][39m
+}
+312 {"colors":true}
+{
+  [32m'13'[39m: [33m-61664n[39m,
+  __proto__0: [36m<ref *1>[39m {
+    a: <Buffer 40 00 00 00 00 00>,
+    self: [36m[Circular *1][39m
+  },
+  [32m'with space1'[39m: Point3 {
+    x: [36m<ref *2>[39m { a: [36m[MyMap [Map]][39m, self: [36m[Circular *2][39m },
+    y: [36m<ref *3>[39m {
+      a: [35m1653-02-10T06:13:20.000Z[39m,
+      self: [36m[Circular *3][39m,
+      m: [36m[Map][39m
+    },
+    z: {}
+  },
+  a2: { key0: MyMap(0) [Map] {} }
+}
+313 {"colors":true}
+{}
+314 {"compact":1}
+-460
+315 {"compact":1}
+<Buffer 00 40 80 00 00 00 00 00 00 00 00 00 40 80 80 80 00 00 40 00 00 00 00 00 00 00 00 40 00 00 00 00 00 00 00 00 00 40 00 00 00 00 40 00 00 00 40 78>
+316 {"compact":1}
+<ref *1> { a: -28096n, self: [Circular *1] }
+317 {"colors":true}
+[36m<ref *1>[39m {
+  a: <Buffer 00 00 00 00>,
+  self: [36m[Circular *1][39m,
+  m: Map(1) { [33m1[39m => [36m[Circular *1][39m }
+}
+318 {"compact":1}
+<Buffer >
+319 -
+MyMap(14) [Map] {
+  'key0' => -88928n,
+  DataTag [DT] {} => Point3 {
+    x: 1970-01-01T00:00:00.000Z,
+    y: -25056n,
+    z: <ref *1> { a: [Object], self: [Circular *1] }
+  },
+  'key2' => {},
+  'key3' => {
+    '11': Tagged [T] { '1': 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' },
+    '12': {},
+    a0: -20192n,
+    key3: <ref *2> {
+      a: <Buffer 00 00 00 00 40 00 40 00>,
+      self: [Circular *2],
+      m: [Map]
+    }
+  },
+  '14' => 'say "hi"',
+  'with space5' => {
+    [Symbol(q\'uote)]: [Getter/Setter],
+    [Symbol(with space)]: <ref *3> { a: -98528n, self: [Circular *3] },
+    [Symbol(s)]: [Getter]
+  },
+  'key6' => -22272n,
+  'key7' => {},
+  'a8' => MySet(0) [Set] {},
+  '19' => 1653-02-10T06:13:20.000Z,
+  '__proto__10' => Legacy {
+    a: {
+      [Symbol(q\'uote)]: [Getter/Setter],
+      [Symbol(with space)]: [Getter/Setter],
+      [Symbol(s)]: [Getter]
+    }
+  },
+  'a11' => 'hello world',
+  'with space12' => {},
+  "it's" => MySet(4) [Set] {
+    {},
+    [ 1653-02-10T06:13:20.000Z, [Object] ],
+    MySet(4) [Set] { [Array], [MySet [Set]], 212, [Object] },
+    1970-01-01T00:00:00.000Z
+  }
+}
+320 {"compact":1}
+{
+  __proto__0: <ref *1> {
+    a: <Buffer 00 00 00 00 00 40 80 c0 00 00 00 40 00 40 80 00 40 00 00 00 00 00 40 80 c0 00 00 00 00 00 00 00 00 00 00 00 00 40 00 40 00 40 80 80 00 00 00 00 00 40 ... 14 more bytes>,
+    self: [Circular *1],
+    m: Map(1) { 1 => [Circular *1] }
+  },
+  __proto__1: MySet(4) [Set] {
+    Point { x: [Object], y: Empty {} },
+    -96256n,
+    -52960n,
+    <Buffer >
+  },
+  a2: {}
+}
+321 {"compact":1}
+{
+  '10': {},
+  '11': [],
+  '12': Point3 { x: {}, y: -76896n, z: <Buffer 00 00> }
+}
+322 {"compact":1}
+MySet(23) [Set] {
+  MySet(2) [Set] {
+    {
+      '11': {},
+      'with space0': {},
+      key2: [Object],
+      __proto__3: [Array]
+    },
+    <Buffer 80 00 00 00 00 40 00>
+  },
+  MyMap(4) [Map] {
+    '10' => {},
+    [ [Object], 1970-01-01T00:00:00.000Z ] => -30880n,
+    '12' => <Buffer 00 00 00 00>,
+    'key3' => MySet(10) [Set] {
+      -66144n,
+      {},
+      [Object],
+      <Buffer 00 00 00>,
+      {},
+      1970-01-01T00:00:00.000Z,
+      [MyMap [Map]],
+      [Object],
+      [Array],
+      [Object]
+    }
+  },
+  MyMap(0) [Map] {},
+  -84320n,
+  { key0: MyMap(0) [Map] {} },
+  [
+    Point { x: [Point3], y: -76800n },
+    {
+      [Symbol(q\'uote)]: [Getter/Setter],
+      [Symbol(s)]: [Getter/Setter]
+    },
+    Empty {},
+    <ref *1> { a: [MyMap [Map]], self: [Circular *1], m: [Map] }
+  ],
+  Tagged [T] {},
+  'line1\nline2',
+  848,
+  [],
+  MyMap(0) [Map] {},
+  -316,
+  -17664n,
+  404,
+  "it's",
+  MyMap(2) [Map] {
+    'with space0' => [ <Buffer 00>, [Array] ],
+    <Buffer 00 00 00 40 80 c0 00 00> => -25824n
+  },
+  {},
+  Tagged [T] {},
+  { [Symbol(q\'uote)]: [Getter/Setter], [Symbol(s)]: [Getter] },
+  Point3 {
+    x: MyMap(2) [Map] { -37984n => [Point], -79328n => [Object] },
+    y: 'a',
+    z: MyMap(2) [Map] {
+      '__proto__0' => 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+      'with space1' => [Object]
+    },
+    a: [ <Buffer 00 00 00 40 00 40 00 40>, {}, {}, -92320n ]
+  },
+  <ref *2> {
+    a: -300,
+    self: [Circular *2],
+    m: Map(1) { 1 => [Circular *2] }
+  },
+  MyMap(4) [Map] {
+    'key0' => MySet(0) [Set] {},
+    '__proto__1' => { [Symbol(with space)]: [Getter] },
+    <ref *3> { a: [DataTag [DT]], self: [Circular *3], m: [Map] } => {
+      [Symbol(with space)]: [Getter],
+      [Symbol(q\'uote)]: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    },
+    Invalid Date => {}
+  },
+  492
+}
+323 {"compact":1}
+1653-02-10T06:13:20.000Z
+324 {"compact":1}
+[
+  'hello world',
+  <Buffer 40 00 00>,
+  <Buffer 40 80>,
+  [
+    MyMap(2) [Map] {
+      1653-02-10T06:13:20.000Z => [MyMap [Map]],
+      '11' => -21120n
+    },
+    1970-01-01T00:00:00.000Z
+  ]
+]
+325 -
+-27776n
+326 {"compact":1}
+1653-02-10T06:13:20.000Z
+327 {"compact":1}
+84
+328 -
+204
+329 {"colors":true}
+{}
+330 -
+{
+  'with space': {
+    key0: <ref *1> { a: 'say "hi"', self: [Circular *1] },
+    a1: -89792n
+  }
+}
+331 {"colors":true}
+[33m-73952n[39m
+332 {"compact":1}
+1970-01-01T00:00:00.000Z
+333 -
+<Buffer 00 40 00 00 00 00 00 00 40 00 00 38 00 00 00 38 00 00 00 00 38 10 00 00 00 00 00 40 00 40 00 00>
+334 {"colors":true}
+[33m36[39m
+335 {"colors":true}
+[33m-276[39m
+336 {"compact":1}
+Tagged [T] { key: -70336n }
+337 {"compact":1}
+DataTag [DT] {}
+338 {"compact":1}
+-27648n
+339 -
+28
+340 -
+[
+  [
+    'tab\there',
+    <ref *1> [ <Buffer 00 00 00 00 00 00 00>, [Circular *1] ]
+  ],
+  <ref *2> {
+    a: -63744n,
+    self: [Circular *2],
+    m: Map(1) { 1 => [Circular *2] }
+  }
+]
+341 -
+{ a0: {} }
+342 {"colors":true}
+{
+  key0: {
+    __proto__0: <Buffer >,
+    key1: { [[32mSymbol(with space)[39m]: [33m-69472n[39m, [[32mSymbol(s)[39m]: [36m[Getter/Setter][39m },
+    a2: MyMap(2) [Map] { [32m'with space0'[39m => [33m156[39m, [32m'key1'[39m => [36m[Array][39m },
+    __proto__3: [33m-4992n[39m
+  }
+}
+343 {"colors":true}
+[33m396[39m
+344 {"colors":true}
+MySet(4) [Set] {
+  [36m<ref *1>[39m {
+    a: [35m1970-01-01T00:00:00.000Z[39m,
+    self: [36m[Circular *1][39m,
+    m: Map(1) { [33m1[39m => [36m[Circular *1][39m }
+  },
+  [
+    MySet(4) [Set] { {}, [36m[Point3][39m, {}, {} },
+    { [[32mSymbol(s)[39m]: [36m[Getter/Setter][39m },
+    MyMap(6) [Map] {
+      [32m'10'[39m => MySet(0) [Set] {},
+      [36m[Object][39m => <Buffer 00 00 40 00 40 00 00>,
+      [32m'12'[39m => [33m-196[39m,
+      [] => [36m[Object][39m,
+      [32m'__proto__4'[39m => [35m1970-01-01T00:00:00.000Z[39m,
+      [32m'a5'[39m => [36m[Object][39m
+    },
+    {}
+  ],
+  MySet(4) [Set] {
+    {},
+    MyMap(2) [Map] {
+      [33m-45152n[39m => MySet(0) [Set] {},
+      [35m1653-02-10T06:13:20.000Z[39m => [33m372[39m
+    },
+    MySet(4) [Set] {
+      <Buffer 00 00 40 78 00>,
+      [33m-31232n[39m,
+      [36m[MySet [Set]][39m,
+      [35m1653-02-10T06:13:20.000Z[39m
+    },
+    {}
+  },
+  [35m1653-02-10T06:13:20.000Z[39m
+}
+345 {"colors":true}
+[35mInvalid Date[39m
+346 {"colors":true}
+[35m1970-01-01T00:00:00.000Z[39m
+347 {"compact":1}
+-86528n
+348 {"compact":1}
+MySet(2) [Set] {
+  MySet(8) [Set] {
+    396,
+    {},
+    <ref *1> { a: {}, self: [Circular *1], m: [Map] },
+    { '10': {}, __proto__1: -74016n, key2: [Point3], key3: -108 },
+    -92864n,
+    <ref *2> { a: [Object], self: [Circular *2], m: [Map] },
+    MyMap(8) [Map] {
+      '__proto__0' => [MySet [Set]],
+      'with space1' => {},
+      [Object] => [Object],
+      1970-01-01T00:00:00.000Z => 1653-02-10T06:13:20.000Z,
+      '__proto__4' => <Buffer 00 00 40 00 40 80 00 00 00 00 00 40 80 c0 00 00 40 00 00 00 00 00 00 00 00 00 40 80 80 80 00 00>,
+      '__proto__5' => <Buffer 00 00 00 00 00>,
+      'key6' => [Object],
+      'a7' => -84
+    },
+    { __proto__0: 'say "hi"' }
+  },
+  { 'with space': -220 }
+}
+349 {"compact":1}
+Invalid Date
+350 -
+260
+351 {"compact":1}
+[]
+352 {"compact":1}
+364
+353 -
+DataTag [DT] { key: {} }
+354 -
+DataTag [DT] {}
+355 -
+-6880n
+356 -
+{
+  key0: MySet(0) [Set] {},
+  'with space1': -33344n,
+  key2: 'line1\nline2'
+}
+357 {"colors":true}
+<Buffer 00 40 00>
+358 -
+MySet(2) [Set] { 'line1\nline2', { [Symbol(s)]: [Getter/Setter] } }
+359 -
+{
+  '10': <ref *1> {
+    a: <Buffer 00 40 00 00 40 00 40 00 00 00 00 00 00 00 00 00 00 00 00 00 38 00 00 00 00 40 00 40 00 00 00 00>,
+    self: [Circular *1],
+    m: Map(1) { 1 => [Circular *1] }
+  },
+  '11': <ref *3> {
+    a: <ref *2> { a: [Object], self: [Circular *2], m: [Map] },
+    self: [Circular *3]
+  },
+  a2: Point {
+    x: 'ünïcödé',
+    y: {
+      [Symbol(q\'uote)]: [Getter/Setter],
+      [Symbol(s)]: [Getter/Setter]
+    }
+  }
+}
+360 {"compact":1}
+{ [Symbol(s)]: -38272n }
+361 {"compact":1}
+<ref *1> {
+  a: {
+    'with space0': { [Symbol(s)]: [Getter/Setter] }
+  },
+  self: [Circular *1],
+  m: Map(1) { 1 => [Circular *1] }
+}
+362 {"colors":true}
+[33m-220[39m
+363 {"colors":true}
+MySet(0) [Set] {}
+364 -
+1970-01-01T00:00:00.000Z
+365 -
+Empty {}
+366 {"compact":1}
+<Buffer 00 00 00>
+367 {"colors":true}
+<Buffer >
+368 {"colors":true}
+[33m52[39m
+369 {"colors":true}
+MyMap(8) [Map] {
+  [32m'10'[39m => [],
+  [32m'11'[39m => Legacy { a: [33m-8384n[39m },
+  <Buffer 00 00 40 00 40 00 00 40 00 40 00 00 00 40 80 00 00 40 00 00 00 38 00 00 00 40 00 00 00 00 00 00 00 00 00 00 00 39 00 00 00 38 00 40 00 00 00 40 00 00 ... 14 more bytes> => { [[32mSymbol(s)[39m]: [36m[Getter][39m, [[32mSymbol(q\'uote)[39m]: [36m[Getter][39m },
+  [32m'key3'[39m => {},
+  Point3 {
+    x: MyMap(2) [Map] { [36m[Object][39m => [36m[Object][39m, [32m'11'[39m => <Buffer 40 80 00> },
+    y: { [[32mSymbol()[39m]: {} },
+    z: { [32m'10'[39m: [35m1653-02-10T06:13:20.000Z[39m, __proto__1: [36m[Array][39m }
+  } => MySet(22) [Set] {
+    [33m-65912n[39m,
+    [33m-45696n[39m,
+    [33m76[39m,
+    {},
+    [35m1653-02-10T06:13:20.000Z[39m,
+    <Buffer 00>,
+    [33m-68032n[39m,
+    MySet(2) [Set] { {}, [33m-98368n[39m },
+    MyMap(4) [Map] {
+      [36m[Object][39m => [36m[Object][39m,
+      [32m'key1'[39m => [36m[Array][39m,
+      [35m1653-02-10T06:13:20.000Z[39m => [36m[Object][39m,
+      [36m[MyMap [Map]][39m => [35m1970-01-01T00:00:00.000Z[39m
+    },
+    [35m1970-01-01T00:00:00.000Z[39m,
+    [32m''[39m,
+    MyMap(2) [Map] { [32m'10'[39m => Tagged [T] {}, {} => {} },
+    [35mInvalid Date[39m,
+    {},
+    {},
+    {
+      [[32mSymbol(with space)[39m]: [36m[Getter][39m,
+      [[32mSymbol(s)[39m]: [36m[Getter][39m,
+      [[32mSymbol(q\'uote)[39m]: [36m[Getter][39m
+    },
+    {},
+    { key0: [33m-132[39m, key1: [36m[MySet [Set]][39m },
+    [33m292[39m,
+    [36m<ref *1>[39m { a: [36m[Object][39m, self: [36m[Circular *1][39m, m: [36m[Map][39m },
+    {},
+    [32m"it's"[39m
+  },
+  [32m'a5'[39m => <Buffer 00 40 00 00>,
+  [32m'key6'[39m => [36m<ref *2>[39m { a: [33m-94784n[39m, self: [36m[Circular *2][39m },
+  [32m'with space7'[39m => [32m'line1\nline2'[39m
+}
+370 {"colors":true}
+[35m1653-02-10T06:13:20.000Z[39m
+371 -
+MySet(16) [Set] {
+  MySet(2) [Set] { -18656n, <Buffer 40 00 00 00 00> },
+  <ref *1> { a: -36, self: [Circular *1] },
+  -6752n,
+  DataTag [DT] {},
+  MySet(0) [Set] {},
+  196,
+  [ Invalid Date, 1970-01-01T00:00:00.000Z ],
+  true,
+  [
+    [ -43424n, [Array], [MySet [Set]], -108 ],
+    <ref *2> {
+      a: <Buffer 00 40 00 40 80 00 40 80>,
+      self: [Circular *2]
+    },
+    <ref *3> { a: -24704n, self: [Circular *3] },
+    { [Symbol(s)]: [Getter] }
+  ],
+  [],
+  <Buffer 40 00 00 00 00 00 00 40 00 00 00 40 80 80 80 80 80 c0 00 00 00 00 00 40 00 00 00 00 40 80 80 c0>,
+  {},
+  <ref *4> {
+    a: MySet(14) [Set] {
+      [MyMap [Map]],
+      [Legacy],
+      [Object],
+      Tagged [T] {},
+      {},
+      [Object],
+      <Buffer >,
+      412,
+      [Object],
+      [],
+      [Object],
+      -28736n,
+      {},
+      <Buffer 00 40 00 40 00 00 00>
+    },
+    self: [Circular *4]
+  },
+  MySet(2) [Set] {
+    MySet(10) [Set] {
+      [Object],
+      [Array],
+      [Object],
+      {},
+      {},
+      {},
+      {},
+      [Object],
+      {},
+      <Buffer 00 00 00 00>
+    },
+    {}
+  },
+  Point3 {
+    x: <Buffer 00 00 38>,
+    y: <ref *5> { a: -59712n, self: [Circular *5] },
+    z: 12
+  },
+  <ref *6> {
+    a: {},
+    self: [Circular *6],
+    m: Map(1) { 1 => [Circular *6] }
+  }
+}
+372 {"compact":1}
+Legacy { a: {} }
+373 {"colors":true}
+[33m348[39m
+374 {"colors":true}
+Point {
+  x: MyMap(2) [Map] { [32m'tab\there'[39m => [33m-13408n[39m, [33m-20000n[39m => <Buffer > },
+  y: Legacy { a: [33m-36[39m }
+}
+375 {"compact":1}
+MyMap(2) [Map] {
+  <Buffer 80 80 80 00 00 00 00 40 80 c0 00 40 00 00 00 40 00 00 00 00 00 00 00 00 00 40 00 00 40 00 00 40 00 00 40 00 00 40 00 00 00 00 00 00 40 78 00 00 40 00 ... 14 more bytes> => <ref *1> {
+    a: MySet(27) [Set] {
+      -96864n,
+      -220,
+      [MyMap [Map]],
+      -43320n,
+      292,
+      {},
+      'say "hi"',
+      {},
+      1970-01-01T00:00:00.000Z,
+      '',
+      [],
+      "it's",
+      [Legacy],
+      MyMap(0) [Map] {},
+      [MySet [Set]],
+      [Object],
+      [Legacy],
+      {},
+      {},
+      [Array],
+      {},
+      [Array],
+      [Object],
+      [Object],
+      {},
+      [MySet [Set]],
+      [MyMap [Map]]
+    },
+    self: [Circular *1],
+    m: Map(1) { 1 => [Circular *1] }
+  },
+  '__proto__1' => []
+}
+376 -
+{
+  [Symbol(s)]: [Getter],
+  [Symbol(with space)]: {},
+  [Symbol(q\'uote)]: [Getter/Setter]
+}
+377 {"colors":true}
+MySet(6) [Set] {
+  [35m1970-01-01T00:00:00.000Z[39m,
+  MySet(2) [Set] { [32m'日本語'[39m, [ [36m[Object][39m, [36m[Object][39m ] },
+  [32m'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'[39m,
+  [33m44[39m,
+  [36m<ref *1>[39m { a: {}, self: [36m[Circular *1][39m },
+  <Buffer 40 00 00 00 40 80 00 00 38 00 00 40 00 00 00 00>
+}
+378 {"compact":1}
+{}
+379 {"compact":1}
+[
+  'line1\nline2',
+  <ref *2> {
+    a: <ref *1> { a: -156, self: [Circular *1] },
+    self: [Circular *2]
+  },
+  -42112n,
+  { __proto__0: -69824n, key1: 'hello world', __proto__2: 356 }
+]
+380 -
+<Buffer 00 40 00 00 00 00>
+381 {"colors":true}
+MySet(20) [Set] {
+  {},
+  <Buffer 00 00 00 00 38 00 00>,
+  {},
+  {},
+  [],
+  [
+    {
+      __proto__0: [36m[MyMap [Map]][39m,
+      [32m'with space1'[39m: {},
+      __proto__2: [32m'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'[39m
+    },
+    [35m1653-02-10T06:13:20.000Z[39m
+  ],
+  { [[32mSymbol(with space)[39m]: [36m[Getter][39m },
+  Legacy { a: [33m-436[39m },
+  Date {
+    a: Point3 {
+      x: {},
+      y: [32m'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'[39m,
+      z: [33m148[39m
+    }
+  },
+  {},
+  {},
+  [35m1970-01-01T00:00:00.000Z[39m,
+  MySet(2) [Set] { {}, <Buffer > },
+  [33m-26688n[39m,
+  [33m-84[39m,
+  { [32m'with space0'[39m: [35m1970-01-01T00:00:00.000Z[39m },
+  <Buffer 00 00 00 00 00 00 00 00 00 00 40 00 00 00 00 00>,
+  Tagged [T] {},
+  {},
+  {}
+}
+382 -
+-97664n
+383 {"colors":true}
+[32m'ünïcödé'[39m
+384 {"colors":true}
+Point {}
+385 -
+'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+386 {"colors":true}
+{
+  a0: [33m-89664n[39m,
+  key1: [36m<ref *1>[39m {
+    a: {
+      [[32mSymbol(q\'uote)[39m]: [36m[Getter/Setter][39m,
+      [[32mSymbol(s)[39m]: MyMap(0) [Map] {},
+      [[32mSymbol(with space)[39m]: [36m[Getter/Setter][39m
+    },
+    self: [36m[Circular *1][39m
+  },
+  __proto__2: MyMap(0) [Map] {}
+}
+387 -
+Point3 {
+  x: -48384n,
+  y: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+  z: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+}
+388 -
+<ref *1> { a: MyMap(0) [Map] {}, self: [Circular *1] }
+389 -
+MySet(18) [Set] {
+  <Buffer 00 00 00 40 00 00 00>,
+  {},
+  MySet(2) [Set] { {}, {} },
+  <Buffer >,
+  1653-02-10T06:13:20.000Z,
+  Tagged [T] {},
+  { '10': -92, __proto__1: { 'with space0': [MyMap [Map]] }, key2: {} },
+  DataTag [DT] {},
+  1970-01-01T00:00:00.000Z,
+  Point {
+    x: {
+      __proto__0: MyMap(0) [Map] {},
+      __proto__1: <Buffer 00 00 00 40 80 00 00 40 00 00 40 00 00 00 00 40 00 00 00 40 00 00 00 00 00 00 00 00 00 00 40 00 00 00 00 00 00 40 00 40 00 00 40 80 c0 00 00 00>
+    },
+    y: <ref *1> { a: -29440n, self: [Circular *1], m: [Map] }
+  },
+  1970-01-01T00:00:00.000Z,
+  {},
+  Empty {},
+  1970-01-01T00:00:00.000Z,
+  'a',
+  {},
+  [ {}, <ref *2> { a: [MySet [Set]], self: [Circular *2] } ],
+  {}
+}
+390 -
+{}
+391 -
+MyMap(2) [Map] {
+  '__proto__0' => [ Legacy { a: {} }, 196, {}, { key: -82272n } ],
+  'with space1' => DataTag [DT] { a: <Buffer > }
+}
+392 {"compact":1}
+MyMap(3) [Map] {
+  '10' => Legacy { a: 'tab\there' },
+  'with space1' => <Buffer 00 00 00 00 00 00 40 00 00 00 00 00 00 40 00 00 00 00 00 00 00 00 40 00 40 00 00 00 00 00 00 00 00 00 40 80 80 00 00 00 00 00 40 00 40 00 00 00 00 00 ... 14 more bytes>,
+  {} => {
+    [Symbol(with space)]: Point3 { x: [MyMap [Map]], y: [Array], z: [MyMap [Map]] }
+  }
+}
+393 {"colors":true}
+MySet(2) [Set] { Legacy { a: [35m1970-01-01T00:00:00.000Z[39m }, Empty {} }
+394 {"compact":1}
+MyMap(3) [Map] {
+  <ref *1> { a: 1653-02-10T06:13:20.000Z, self: [Circular *1] } => -236,
+  { [Symbol(with space)]: [Getter], [Symbol(s)]: [Getter/Setter] } => [ <Buffer >, -452 ],
+  'a2' => <ref *2> { a: {}, self: [Circular *2] }
+}
+395 {"colors":true}
+MyMap(2) [Map] {
+  Point {
+    x: [35m1970-01-01T00:00:00.000Z[39m,
+    y: MySet(4) [Set] {
+      <Buffer 00 40 80 00 00 00 00 00>,
+      [],
+      <Buffer 00 00 00 00 00 00>,
+      [36m[Object][39m
+    }
+  } => [33m-28992n[39m,
+  {} => [33m-52896n[39m
+}
+396 {"colors":true}
+{}
+397 {"colors":true}
+MySet(6) [Set] {
+  [35mInvalid Date[39m,
+  [33m-85920n[39m,
+  MyMap(16) [Map] {
+    [32m'a0'[39m => [32m'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'[39m,
+    [32m'__proto__1'[39m => {},
+    [32m'12'[39m => [32m'say "hi"'[39m,
+    [32m'with space3'[39m => [],
+    MySet(0) [Set] {} => [33m-93792n[39m,
+    [32m'a5'[39m => MyMap(4) [Map] {
+      [32m'key0'[39m => [36m[Legacy][39m,
+      [33m-85344n[39m => [36m[MySet [Set]][39m,
+      {} => MyMap(0) [Map] {},
+      {} => <Buffer 40 00 00 00 00 00 00 00 00 00 40 78 00 40 00 40 00 00 00 00 40 78 00 00 00 00 00 38 00 00 00 00>
+    },
+    [32m'a6'[39m => {},
+    [32m'with space7'[39m => [ [36m[Object][39m, [36m[MyMap [Map]][39m, <Buffer 00 00 00>, {} ],
+    [32m'__proto__8'[39m => [33m-15320n[39m,
+    [32m'a9'[39m => <Buffer 00 40 00 00 40 80 00 00 40 00 00 00 00 00 00 00>,
+    { a: [35m1970-01-01T00:00:00.000Z[39m } => [ [36m[MySet [Set]][39m, [33m-284[39m ],
+    MySet(0) [Set] {} => MyMap(0) [Map] {},
+    [32m'a12'[39m => {},
+    [32m'113'[39m => [36m<ref *1>[39m { a: [33m-356[39m, self: [36m[Circular *1][39m, m: [36m[Map][39m },
+    [32m'a14'[39m => Point { x: {}, y: {}, [32m'with space'[39m: [32m'line1\nline2'[39m },
+    [32m'with space15'[39m => [35m1653-02-10T06:13:20.000Z[39m
+  },
+  {},
+  [35mInvalid Date[39m,
+  Point { x: Legacy { a: [36m[MyMap [Map]][39m }, y: [33m-87264n[39m }
+}
+398 -
+DataTag [DT] { a: {} }
+399 {"compact":1}
+<ref *1> {
+  a: <Buffer >,
+  self: [Circular *1],
+  m: Map(1) { 1 => [Circular *1] }
+}
+[ P { a: 1 }, P { a: 1 } ] { p: [P] }
+Map(1) { P { a: 1 } => Set(1) { [ 1, 2 ] } } Set(0) {} Map(0) {}
+[Object: null prototype] {} [Object: null prototype] { a: [ 1 ] }
+<Buffer 68 65 6c 6c 6f 20 77 6f 72 6c 64 2c 20 74 68 69 73 20 69 73 20 6d 6f 72 65 20 74 68 61 6e 20 66 69 66 74 79 20 62 79 74 65 73 20 6c 6f 6e 67 2c 20 72 ... 11 more bytes>
+{ b: <Buffer 68 69> } [ <Buffer > ]
+Float64Array(3) [ 1.5, -0, NaN ] BigInt64Array(2) [ 1n, -2n ] Uint8Array(200) [
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0,
+  ... 100 more items
+]
+[
+  1970-01-01T00:00:00.000Z,
+  Invalid Date,
+  MyDate 1970-01-01T00:00:00.000Z
+] 1970-01-01T00:00:00.000Z { x: 1 }
+[ [Number: -0], [String: 'ab'], [Boolean: false], [BigInt: 3n] ]
+[String: 'a long string that keeps going and going well past the line width of eighty']
+{ a: [Getter], b: [Setter], c: [Getter/Setter] }
+{ a: [Getter] { deep: 1 } } { a: [Getter: <Inspection threw (no)>] }
+{ b: 2, [Symbol(a)]: 1, [Symbol(new\nline)]: 3, [Symbol()]: 4 }
+[ 1, <1 empty item>, 3 ] [ <3 empty items> ] [ <5 empty items> ] [ 1, <1 empty item>, 3, <2 empty items>, 6, 7, 8, <1 empty item>, 10 ]
+[
+  undefined, 1,         2,         undefined,
+  4,         5,         undefined, undefined,
+  8,         undefined, 10,        11,
+  undefined, 13,        undefined, undefined,
+  16,        17,        undefined, 19,
+  20,        undefined, 22,        23,
+  undefined, 25,        26,        undefined,
+  undefined, 29
+]
+[ 1, 2, <1 empty item>, 4, 5, 6, 7, 8 ] [ 1, 2, <1 empty item>, 4, ... 4 more items ] [ 1, 2, ... 6 more items ]
+[ 1, 2, <1 empty item>, 4, 5, 6, 7, 8 ]
+[ 1, 2, <1 empty item>, 4, 5, 6, 7, 8 ]
+<ref *1> {
+  name: 'root',
+  kids: [ { parent: [Circular *1], kids: [Array] } ],
+  other: <ref *2> { o: 1, me: [Circular *2] }
+} [
+  {
+    name: 'root',
+    kids: [ [Object] ],
+    other: <ref *1> { o: 1, me: [Circular *1] }
+  }
+] Map(1) {
+  'c' => {
+    name: 'root',
+    kids: [ [Object] ],
+    other: <ref *1> { o: 1, me: [Circular *1] }
+  }
+}
+<ref *1> [ 1, [Circular *1], { a: [Circular *1] } ] { x: [ {}, <ref *1> { o: 1, me: [Circular *1] } ] }
+[ Renamed {}, {}, {}, {} ]
+[Error]
+[ URL2 {}, URLSearchParams {} ]
+Plain { v: 1 } Plain { v: 1 }
+Object <Object <[Object: null prototype] {}>> {} Object <[Object: null prototype] {}> {}
+Object [Own] { a: 1 } Object [Own] {}
+[ <Buffer 61 62, extra: 1>, Map(1) { 1 => 2, extra: 1 } ] Buffer(2) [Uint8Array] [ 97, 98 ]
+{ customMap: CUSTOM MAP, n: [Number: 1] }
+Map(1) { 1 => { a: [Object] } } Set(1) { [Array] }
+[Uint8Array] [ [Map] ]
