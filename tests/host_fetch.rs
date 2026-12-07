@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -988,5 +988,121 @@ fn request_init_conversion_matches_node() {
          ok half\n\
          ok half\n\
          fetch TypeError Request constructor: full is not an accepted type. Expected one of half.\n",
+    );
+}
+
+/// The ALPN protocols a TLS ClientHello offers (`None` without the
+/// extension), parsed from the handshake bytes read off `conn`.
+fn client_hello_alpn(conn: &mut TcpStream) -> std::io::Result<Option<Vec<String>>> {
+    let bad = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    // The handshake message, gathered across records.
+    let mut hs = Vec::new();
+    loop {
+        let mut head = [0u8; 5];
+        conn.read_exact(&mut head)?;
+        if head[0] != 22 {
+            return Err(bad());
+        }
+        let mut rec = vec![0u8; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+        conn.read_exact(&mut rec)?;
+        hs.extend_from_slice(&rec);
+        if hs.len() >= 4 {
+            let len = (usize::from(hs[1]) << 16) | (usize::from(hs[2]) << 8) | usize::from(hs[3]);
+            if hs.len() >= 4 + len {
+                break;
+            }
+        }
+    }
+    if hs[0] != 1 {
+        return Err(bad());
+    }
+    fn take_at<'a>(hs: &'a [u8], at: &mut usize, n: usize) -> std::io::Result<&'a [u8]> {
+        let s = hs
+            .get(*at..*at + n)
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        *at += n;
+        Ok(s)
+    }
+    let mut at = 4 + 2 + 32;
+    let hs = &hs[..];
+    let mut take = |n: usize| take_at(hs, &mut at, n);
+    let sid = usize::from(take(1)?[0]);
+    take(sid)?;
+    let suites = take(2)?;
+    let suites = usize::from(u16::from_be_bytes([suites[0], suites[1]]));
+    take(suites)?;
+    let comp = usize::from(take(1)?[0]);
+    take(comp)?;
+    let exts = take(2)?;
+    let mut left = usize::from(u16::from_be_bytes([exts[0], exts[1]]));
+    while left >= 4 {
+        let h = take(4)?;
+        let ty = u16::from_be_bytes([h[0], h[1]]);
+        let len = usize::from(u16::from_be_bytes([h[2], h[3]]));
+        let body = take(len)?;
+        left = left.saturating_sub(4 + len);
+        if ty == 16 {
+            let mut protos = Vec::new();
+            let mut i = 2;
+            while i < body.len() {
+                let n = usize::from(body[i]);
+                let p = body.get(i + 1..i + 1 + n).ok_or_else(bad)?;
+                protos.push(String::from_utf8_lossy(p).into_owned());
+                i += 1 + n;
+            }
+            return Ok(Some(protos));
+        }
+    }
+    Ok(None)
+}
+
+/// Node 22's fetch speaks HTTP/1.1 only: undici offers ALPN `http/1.1`
+/// alone (recorded from Node 22.13 with a TLS server's `ALPNCallback`), so
+/// a server that would pick h2 never gets the chance. A raw listener reads
+/// each ClientHello, notes its ALPN offer and hangs up (the fetch fails).
+/// The streamed-upload path offers `http/1.1` as undici does; rsurl's
+/// HTTP/1.1 mode, which carries the other requests, sends no ALPN at all.
+#[test]
+fn https_fetch_never_offers_h2() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let offers = Arc::new(Mutex::new(Vec::new()));
+    let seen = offers.clone();
+    thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            let alpn = client_hello_alpn(&mut conn).ok();
+            seen.lock().unwrap().push(alpn);
+        }
+    });
+    let out = run(&format!(
+        r#"
+        const url = 'https://127.0.0.1:{port}/';
+        const tries = [
+          ['buffered GET', {{}}],
+          ['buffered POST', {{ method: 'POST', body: 'x' }}],
+          ['streamed POST', {{ method: 'POST', duplex: 'half', body: new ReadableStream({{
+            start(c) {{ c.enqueue(new Uint8Array([1])); c.close(); }} }}) }}],
+        ];
+        for (const [name, init] of tries) {{
+          try {{ await fetch(url, init); console.log(name, 'resolved'); }}
+          catch (e) {{ console.log(name, e.name, e.message); }}
+        }}
+        "#
+    ));
+    assert_eq!(
+        out,
+        "buffered GET TypeError fetch failed\n\
+         buffered POST TypeError fetch failed\n\
+         streamed POST TypeError fetch failed\n"
+    );
+    let offers = offers.lock().unwrap().clone();
+    assert_eq!(
+        offers,
+        vec![
+            Some(None),
+            Some(None),
+            Some(Some(vec!["http/1.1".to_string()]))
+        ],
+        "ALPN offered per connection"
     );
 }

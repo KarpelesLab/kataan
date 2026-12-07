@@ -37,8 +37,14 @@
 //! `file:` and other schemes are rejected as Node does (`TypeError: fetch
 //! failed` with a `cause`).
 //!
-//! Not provided: cookies, caching modes, CORS (there is no origin), proxies
-//! and HTTP/2 for streamed uploads (they always go over a direct HTTP/1.1
+//! **HTTP/1.1 only**, as Node 22: undici's fetch offers ALPN `http/1.1`
+//! alone (its `allowH2` is off and Node exposes no way to set it), so a
+//! server that only speaks h2 fails the fetch there too. The streamed path
+//! offers `http/1.1`; rsurl's HTTP/1.1 mode, used for the rest, offers no
+//! ALPN at all (it has no setting for that list).
+//!
+//! Not provided: cookies, caching modes, CORS (there is no origin), and
+//! proxies for streamed uploads (they always go over a direct HTTP/1.1
 //! connection).
 
 use alloc::boxed::Box;
@@ -55,6 +61,10 @@ use super::pending::{self, IoHandle};
 use super::support::run_prelude;
 use crate::nanbox::NanBox;
 use crate::nbexec::{Ctx, ExecError, Interp};
+
+/// The one ALPN protocol fetch offers: Node 22's fetch speaks HTTP/1.1 only
+/// (undici's `allowH2` is off, and Node has no option to turn it on).
+const ALPN_HTTP11: &[u8] = b"http/1.1";
 
 /// How many body bytes a transfer may post ahead of its consumer before it
 /// stops reading the socket.
@@ -517,6 +527,11 @@ fn run_exchange(ex: Exchange, token: rsurl::CancelToken, link: Link) {
             .follow_redirects(false)
             .decompress(true)
             .read_timeout(Some(READ_TIMEOUT))
+            // HTTP/1.1 only: Node 22's fetch (undici without `allowH2`) never
+            // negotiates h2. rsurl's HTTP/1.1 mode sends no ALPN extension
+            // where undici offers `http/1.1`; the streamed path below offers
+            // exactly that.
+            .http11_only()
             .cancel_token(token);
         for (k, v) in &ex.headers {
             req = req.header(k, v);
@@ -877,7 +892,9 @@ fn streamed_exchange(ex: &mut Exchange, link: &RefCell<Link>) -> Result<(), Stri
             tcp: clone(&tcp)?,
             out: out.clone(),
         });
-        let stream = rsurl::tls::connect_over(transport, &host).map_err(|e| error_text(&e))?;
+        // (ALPN `http/1.1`, as undici offers.)
+        let stream = rsurl::tls::connect_over_with_alpn(transport, &host, &[ALPN_HTTP11])
+            .map_err(|e| error_text(&e))?;
         let conn = Arc::new(stream.into_concurrent(Box::new(tcp)));
         (
             Box::new(TlsReader(conn.clone())),
