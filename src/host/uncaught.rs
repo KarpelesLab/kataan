@@ -8,12 +8,22 @@ use alloc::string::String;
 
 /// `file:line`, that source line and a caret under `col` (then a blank
 /// line), for the throw at `(file, line, col)`: empty when the file cannot
-/// be read (a `file://` URL names its path, and is shown as is).
+/// be read (a `file://` URL names its path, and is shown as is). `text`:
+/// the file's text when a source map carries it (`sourcesContent`), read
+/// instead of the file.
 #[must_use]
-pub fn source_context(file: &str, line: u32, col: u32) -> String {
-    let path = crate::nbvm::source_map::file_path(file);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return String::new();
+pub fn source_context(file: &str, line: u32, col: u32, text: Option<&str>) -> String {
+    let read;
+    let text = match text {
+        Some(t) => t,
+        None => {
+            let path = crate::nbvm::source_map::file_path(file);
+            let Ok(t) = std::fs::read_to_string(&path) else {
+                return String::new();
+            };
+            read = t;
+            read.as_str()
+        }
     };
     let Some(src) = text
         .split('\n')
@@ -31,28 +41,49 @@ pub fn source_context(file: &str, line: u32, col: u32) -> String {
     alloc::format!("{file}:{line}\n{src}\n{pad}^\n\n")
 }
 
-/// What [`report`] prints of an uncaught value: its stack and where it was
-/// thrown ([`Interp::uncaught_parts`]).
-pub type Parts = (Option<String>, Option<(String, u32, u32)>, bool);
+/// What [`report`] prints of an uncaught value: its stack, where it was
+/// thrown and whether that went through a source map
+/// ([`Interp::uncaught_parts`]), and the text of that source when its map
+/// carries it.
+pub type Parts = (
+    Option<String>,
+    Option<(String, u32, u32)>,
+    bool,
+    Option<String>,
+);
 
 /// The parts of the report of the uncaught `thrown`, read before anything
 /// else runs (which could catch a throw and forget where this one was).
 #[must_use]
 pub fn parts(interp: &mut Interp, thrown: NanBox) -> Parts {
-    interp.uncaught_parts(thrown)
+    let (stack, at, mapped) = interp.uncaught_parts(thrown);
+    let text = at
+        .as_ref()
+        .filter(|_| mapped)
+        .and_then(|(f, ..)| interp.source_map_content(f));
+    (stack, at, mapped, text)
+}
+
+/// The `file:line`, line and caret part of the report of [`Parts`] (with
+/// one more blank line after a source-mapped one, as Node's).
+#[must_use]
+pub fn context((_, at, mapped, text): &Parts) -> String {
+    let mut out = at.as_ref().map_or_else(String::new, |(f, l, c)| {
+        source_context(f, *l, *c, text.as_deref())
+    });
+    if *mapped && !out.is_empty() {
+        out.push('\n');
+    }
+    out
 }
 
 /// The whole report of an uncaught value from its [`parts`] (`fallback`:
 /// its text when it is no error with a stack, `Name: message`), version
 /// line included.
 #[must_use]
-pub fn report((stack, at, mapped): Parts, fallback: &str) -> String {
-    let mut text = at.map_or_else(String::new, |(f, l, c)| source_context(&f, l, c));
-    // (Node's source-mapped context ends with one more blank line.)
-    if mapped && !text.is_empty() {
-        text.push('\n');
-    }
-    text.push_str(stack.as_deref().unwrap_or(fallback));
+pub fn report(parts: Parts, fallback: &str) -> String {
+    let mut text = context(&parts);
+    text.push_str(parts.0.as_deref().unwrap_or(fallback));
     text.push('\n');
     text.push_str(&alloc::format!("\nKataan v{}\n", crate::VERSION));
     text

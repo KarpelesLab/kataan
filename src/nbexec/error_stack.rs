@@ -597,6 +597,18 @@ impl SourceMaps {
         Some((src, l + 1, c + 1))
     }
 
+    /// The text a map read so far carries (`sourcesContent`) for the
+    /// original source `file` (as [`Self::map`] names it).
+    fn content(&self, file: &str) -> Option<String> {
+        use crate::nbvm::source_map as sm;
+        self.maps.values().flatten().find_map(|m| {
+            m.1.sources()
+                .find(|s| sm::file_path(&sm::resolve(&m.0, s)) == file)
+                .and_then(|s| m.1.content_of(s))
+                .map(String::from)
+        })
+    }
+
     /// Maps each script frame of `frames` to its original position.
     fn map_frames(&mut self, frames: &mut [FrameInfo]) {
         for f in frames {
@@ -615,6 +627,15 @@ impl SourceMaps {
 }
 
 impl Interp {
+    /// The text of the original source `file` (a position
+    /// [`Self::uncaught_parts`] mapped names it) that its source map
+    /// carries (`sourcesContent`): what Node shows that file's line from,
+    /// rather than reading it.
+    #[must_use]
+    pub fn source_map_content(&self, file: &str) -> Option<String> {
+        self.source_maps.as_deref()?.content(file)
+    }
+
     /// Turns on `--enable-source-maps`: stack traces (and an uncaught
     /// error's source line) show the original positions of code whose
     /// script names a source map (`//# sourceMappingURL=`, a file beside it

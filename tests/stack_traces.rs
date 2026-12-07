@@ -126,6 +126,10 @@ fn source_mapped_frames_match_node() {
         "sourcemap/gen.cjs",
         "sourcemap/inline.cjs",
         "sourcemap/mod.mjs",
+        // An index map (`sections`; Node 22's `--enable-source-maps` reads
+        // none, so `index.cjs.expected` holds what its `module.SourceMap`'s
+        // `findEntry` gives for each frame).
+        "sourcemap/index.cjs",
     ] {
         let want = expected(rel);
         for jit in ["0", "1", "eager"] {
@@ -162,6 +166,8 @@ fn uncaught_reports_match_node() {
         "uncaught/module.mjs",
         // (Source-mapped: the original line, after one more blank line.)
         "sourcemap/uncaught.cjs",
+        // (From the map's `sourcesContent`: the original file is not there.)
+        "sourcemap/content.cjs",
     ] {
         let want = expected(rel);
         for jit in ["0", "1", "eager"] {

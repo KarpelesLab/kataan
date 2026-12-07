@@ -4,8 +4,9 @@
 //! each frame's generated position maps to the original file, line and
 //! column of the nearest mapping at or before it.
 //!
-//! Only what a stack trace needs is read: `sources`, `sourceRoot` and
-//! `mappings` (Base64 VLQ). Pure, safe `alloc`-only Rust; reading the files
+//! Only what a stack trace needs is read: `sources`, `sourceRoot`,
+//! `mappings` (Base64 VLQ), `sourcesContent` (an uncaught error's original
+//! line) and an index map's `sections`. Pure, safe `alloc`-only Rust; reading the files
 //! is the host's.
 
 use alloc::string::String;
@@ -21,23 +22,34 @@ type Entry = (u32, u32, u32, u32, u32);
 #[derive(Clone, Debug, Default)]
 pub struct SourceMap {
     sources: Vec<String>,
+    /// Each source's `sourcesContent` text (empty: none).
+    contents: Vec<String>,
     /// Its mappings ([`Entry`]).
     entries: Vec<Entry>,
 }
 
 impl SourceMap {
     /// The map in the JSON text `json` (`None` when it is not a revision 3
-    /// map this reads: an index map's `sections` are not).
+    /// map this reads). An index map's `sections` are flattened into one
+    /// map (a section's `url` form, which names a map to fetch, is not
+    /// read).
     #[must_use]
     pub fn parse(json: &str) -> Option<Self> {
         let mut r = Reader {
             s: json.as_bytes(),
             i: 0,
         };
+        r.ws();
+        Self::read(&mut r, 0)
+    }
+
+    /// The map object at `r` (`depth`: how many index maps enclose it).
+    fn read(r: &mut Reader<'_>, depth: u32) -> Option<Self> {
         let mut sources = Vec::new();
+        let mut contents = Vec::new();
         let mut root = String::new();
         let mut mappings = None;
-        r.ws();
+        let mut sections: Option<Self> = None;
         r.eat(b'{')?;
         loop {
             r.ws();
@@ -49,44 +61,121 @@ impl SourceMap {
             r.eat(b':')?;
             r.ws();
             match key.as_str() {
-                "sources" => {
-                    r.eat(b'[')?;
-                    loop {
-                        r.ws();
-                        if r.eat(b']').is_some() {
-                            break;
-                        }
-                        // (A `null` source keeps its index.)
-                        sources.push(if r.peek() == Some(b'n') {
-                            r.skip_value()?;
-                            String::new()
-                        } else {
-                            r.string()?
-                        });
-                        r.ws();
-                        let _ = r.eat(b',');
-                    }
-                }
+                "sources" => sources = r.strings()?,
+                "sourcesContent" => contents = r.strings()?,
                 "sourceRoot" if r.peek() == Some(b'"') => root = r.string()?,
                 "mappings" => mappings = Some(r.string()?),
-                "sections" => return None,
+                // (Index maps nest only as deep as anyone writes them.)
+                "sections" if depth < 4 => sections = Some(Self::read_sections(r, depth)?),
                 _ => r.skip_value()?,
             }
             r.ws();
             let _ = r.eat(b',');
+        }
+        if let Some(m) = sections {
+            return Some(m);
         }
         if !root.is_empty() {
             if !root.ends_with('/') {
                 root.push('/');
             }
             for s in &mut sources {
-                if !is_absolute(s) {
+                if !s.is_empty() && !is_absolute(s) {
                     s.insert_str(0, &root);
                 }
             }
         }
         let entries = decode_mappings(&mappings?)?;
-        Some(Self { sources, entries })
+        contents.resize(sources.len(), String::new());
+        Some(Self {
+            sources,
+            contents,
+            entries,
+        })
+    }
+
+    /// An index map's `sections` array at `r`, flattened: each section's
+    /// mappings moved by its `offset` (its column only on its first line)
+    /// and its source indices past the earlier sections'.
+    fn read_sections(r: &mut Reader<'_>, depth: u32) -> Option<Self> {
+        let mut out = Self::default();
+        r.eat(b'[')?;
+        loop {
+            r.ws();
+            if r.eat(b']').is_some() {
+                break;
+            }
+            r.eat(b'{')?;
+            let (mut line, mut col) = (0u32, 0u32);
+            let mut map = None;
+            loop {
+                r.ws();
+                if r.eat(b'}').is_some() {
+                    break;
+                }
+                let key = r.string()?;
+                r.ws();
+                r.eat(b':')?;
+                r.ws();
+                match key.as_str() {
+                    "offset" => {
+                        r.eat(b'{')?;
+                        loop {
+                            r.ws();
+                            if r.eat(b'}').is_some() {
+                                break;
+                            }
+                            let k = r.string()?;
+                            r.ws();
+                            r.eat(b':')?;
+                            r.ws();
+                            let v = r.uint()?;
+                            match k.as_str() {
+                                "line" => line = v,
+                                "column" => col = v,
+                                _ => {}
+                            }
+                            r.ws();
+                            let _ = r.eat(b',');
+                        }
+                    }
+                    "map" => map = Some(Self::read(r, depth + 1)?),
+                    _ => r.skip_value()?,
+                }
+                r.ws();
+                let _ = r.eat(b',');
+            }
+            if let Some(m) = map {
+                let base = u32::try_from(out.sources.len()).ok()?;
+                out.entries
+                    .extend(m.entries.iter().map(|&(l, c, s, ol, oc)| {
+                        let c = if l == 0 { c.saturating_add(col) } else { c };
+                        (l.saturating_add(line), c, s.saturating_add(base), ol, oc)
+                    }));
+                out.sources.extend(m.sources);
+                out.contents.extend(m.contents);
+            }
+            r.ws();
+            let _ = r.eat(b',');
+        }
+        out.entries.sort_by_key(|&(l, c, ..)| (l, c));
+        Some(out)
+    }
+
+    /// Its sources' names (joined with `sourceRoot`).
+    pub fn sources(&self) -> impl Iterator<Item = &str> {
+        self.sources.iter().map(String::as_str)
+    }
+
+    /// The `sourcesContent` text of the source named `name` (as
+    /// [`Self::lookup`] gives it), when the map carries it.
+    #[must_use]
+    pub fn content_of(&self, name: &str) -> Option<&str> {
+        let i = self.sources.iter().position(|s| s == name)?;
+        self.contents
+            .get(i)
+            .map(String::as_str)
+            .filter(|c| !c.is_empty())
     }
 
     /// The original `(source, line, column)` (0-based) of generated
@@ -357,6 +446,39 @@ impl Reader<'_> {
         }
     }
 
+    /// An array of strings (a `null` element is an empty one, keeping its
+    /// index).
+    fn strings(&mut self) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        self.eat(b'[')?;
+        loop {
+            self.ws();
+            if self.eat(b']').is_some() {
+                return Some(out);
+            }
+            out.push(if self.peek() == Some(b'"') {
+                self.string()?
+            } else {
+                self.skip_value()?;
+                String::new()
+            });
+            self.ws();
+            let _ = self.eat(b',');
+        }
+    }
+
+    /// A non-negative integer.
+    fn uint(&mut self) -> Option<u32> {
+        let start = self.i;
+        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            self.i += 1;
+        }
+        core::str::from_utf8(&self.s[start..self.i])
+            .ok()?
+            .parse()
+            .ok()
+    }
+
     fn skip_value(&mut self) -> Option<()> {
         self.ws();
         match self.peek()? {
@@ -410,6 +532,25 @@ mod tests {
         assert_eq!(m.lookup(1, 12), Some(("src/a.ts", 2, 9)));
         assert_eq!(m.lookup(5, 0), Some(("src/a.ts", 2, 9)));
         assert_eq!(m.lookup(0, 3), Some(("src/a.ts", 1, 0)));
+    }
+
+    #[test]
+    fn reads_index_maps_and_contents() {
+        // Section 1 at (0,0): gen (0,0)->a.ts (0,0). Section 2 at (2,4):
+        // gen (0,0)->b.ts (1,0), (1,2)->b.ts (2,1).
+        let m = SourceMap::parse(
+            r#"{"version":3,"sections":[
+              {"offset":{"line":0,"column":0},"map":{"version":3,"sources":["a.ts"],"sourcesContent":["let a;\n"],"mappings":"AAAA"}},
+              {"offset":{"line":2,"column":4},"map":{"version":3,"sourceRoot":"r","sources":["b.ts",null],"mappings":"AACA;EACC"}}
+            ]}"#,
+        )
+        .expect("index map");
+        assert_eq!(m.lookup(0, 5), Some(("a.ts", 0, 0)));
+        assert_eq!(m.lookup(2, 3), Some(("a.ts", 0, 0)));
+        assert_eq!(m.lookup(2, 4), Some(("r/b.ts", 1, 0)));
+        assert_eq!(m.lookup(3, 2), Some(("r/b.ts", 2, 1)));
+        assert_eq!(m.content_of("a.ts"), Some("let a;\n"));
+        assert_eq!(m.content_of("r/b.ts"), None);
     }
 
     #[test]

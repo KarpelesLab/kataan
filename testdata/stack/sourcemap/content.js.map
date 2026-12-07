@@ -1,0 +1,1 @@
+{"version": 3, "file": "content.cjs", "sources": ["src/virtual.ts"], "sourcesContent": ["function boom(o) {\n    return o.missing.x;\n}\n\nboom({});\n"], "names": [], "mappings": "AAAA,SAAS;EACL,OAAO,EAAE,QAAQ;AACrB;AAEA"}
