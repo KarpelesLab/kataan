@@ -2558,7 +2558,29 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     `honorCipherOrder`); encrypted PEM `key`s (PKCS#8 PBES2 and
     `Proc-Type: 4,ENCRYPTED`, per-key or top-level `passphrase`, decrypted
     by `node:crypto`'s key code, `bad decrypt` as in Node); a server's
-    `getSession()`.
+    `getSession()`. **TLS 1.2 renegotiation** (2026-12-07, purecrypto's
+    RFC 5746 engine, which also insists on the Extended Master Secret):
+    `renegotiate()` on a client (a new hello) or a server (a
+    `HelloRequest`), over sockets and wrapped streams, its callback on the
+    next `'secure'` (now emitted on both ends after every handshake, a
+    client's after `secureConnect`), data held back across it; a server
+    socket counts the handshakes its client starts against Node's
+    `tls.CLIENT_RENEG_LIMIT` within `CLIENT_RENEG_WINDOW` (read when they
+    happen) and emits `ERR_TLS_SESSION_ATTACK` past it, and
+    `ERR_TLS_RENEGOTIATION_DISABLED` after `disableRenegotiation()` (on
+    sockets a `tls.Server` handed out, as in Node; the handshake goes on
+    unless the socket is destroyed). Interoperates with Node 22 both ways.
+    **Key exchange** (2026-12-07): without `ecdhCurve` (or with `auto`)
+    both ends use OpenSSL 3's default list as Node 22 sends it —
+    `x25519:secp256r1:secp521r1:secp384r1:ffdhe2048…8192`, less `x448`
+    (not in purecrypto) — with a key share for the first group only (a
+    server preferring another asks for it with a HelloRetryRequest), so
+    two Kataan ends agree on X25519 as Node does. `X25519MLKEM768` (and
+    the other hybrids) are used only when `ecdhCurve` names them, and
+    `getEphemeralKeyInfo()` reports them as Node 24 / OpenSSL 3.5 does:
+    `{ type: 'TLSGroup', name: 'X25519MLKEM768' }` (no `size`). The `net`
+    feature implies `crypto` (no new dependency), so `getPeerCertificate()`
+    is always the full object and encrypted keys always load.
   - **Unix-domain sockets** (2026-12-07, Unix only): `server.listen(path)` /
     `listen({ path })`, `net.connect(path)` / `connect({ path })`, over
     std's `UnixListener` / `UnixStream` — a `NetStream` enum lets them share
@@ -2652,7 +2674,9 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     codes, client certificates (a second test CA, `certs/gen-client-certs.sh`),
     PKCS#12, session resumption, STARTTLS and TLS over a Duplex or a socket
     path, certificate / cipher / keying-material details and encrypted keys
-    (an RSA test CA, `certs/gen-rsa-certs.sh`), https through the agent,
+    (an RSA test CA, `certs/gen-rsa-certs.sh`), TLS 1.2 renegotiation and
+    its limits, key-exchange groups (`tls-kex-pq.js`, the post-quantum
+    hybrid, recorded from Node 24), https through the agent,
     readline over streams and a stdin
     pipe, dns lookups and queries, Unix-domain sockets, ESM imports);
     `tests/host_http2.rs` over its `http2*.js` fixtures (h2c and TLS).
@@ -2681,16 +2705,22 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     `getTLSTicket()` is `undefined`. purecrypto exposes neither the
     Finished messages nor the peer's `signature_algorithms`, so
     `getFinished()` / `getPeerFinished()` are `undefined` and
-    `getSharedSigalgs()` is `[]`. TLS 1.2 renegotiation (purecrypto has
-    it) is not wired: `renegotiate()` returns `false` with
-    `ERR_TLS_RENEGOTIATION_DISABLED`. `ecdhCurve` binds TLS 1.3 only
-    (purecrypto's TLS 1.2 engines pick from a fixed curve list); two
-    Kataan ends agree on `X25519MLKEM768` by default (Node 22 has no
-    post-quantum group), whose `getEphemeralKeyInfo()` is `{}`. `ciphers`
-    knows purecrypto's nine AEAD suites; a list of OpenSSL keywords
-    (`HIGH`, …) means the default set. Without the `crypto` feature
-    `getPeerCertificate()` keeps a basic subset and encrypted keys are
-    refused. No RC2-encrypted (legacy) PKCS#12 files, and `authorized` is
+    `getSharedSigalgs()` is `[]`. Renegotiation: purecrypto fixes a
+    connection's certificate checks when it starts, so `renegotiate({
+    requestCert, rejectUnauthorized })` cannot change them (a server's
+    `requestCert` asks on every handshake), and it refuses a peer whose
+    leaf certificate changes across a renegotiation (OpenSSL allows it).
+    `ecdhCurve` on a TLS 1.2 *server* has no effect, nor on a client capped
+    at TLS 1.2 (purecrypto 0.10.8: `Config::key_exchange_groups` is inert
+    on TLS 1.2 — the 1.2 server picks from its fixed `GROUPS_12` order,
+    x25519, P-256, P-384, P-521, and a 1.2-only client offers that list;
+    a client that also offers TLS 1.3 sends the configured list and is
+    held to it). What is missing is a TLS 1.2 group setting: the 1.2
+    engines honouring `key_exchange_groups` (server preference order and
+    the 1.2-only client's `supported_groups`). `x448` is not implemented
+    by purecrypto (dropped from the default list, refused in `ecdhCurve`).
+    `ciphers` knows purecrypto's nine AEAD suites; a list of OpenSSL
+    keywords (`HIGH`, …) means the default set. No RC2-encrypted (legacy) PKCS#12 files, and `authorized` is
     `false` whenever
     verification is off (the chain is then not checked at all); purecrypto
     has no TLS half-close, so `end()` on a TLS socket whose peer is still
