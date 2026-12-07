@@ -49,6 +49,8 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Test (all features)
+        # (A hung test fails the job in an hour, not the 6 h job limit.)
+        timeout-minutes: 60
         run: cargo test --all-features
 
   core_builds:
