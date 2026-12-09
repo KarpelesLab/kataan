@@ -37,6 +37,7 @@ mod net;
 pub mod node;
 #[cfg(feature = "module")]
 pub mod nodelib;
+pub mod osconst;
 pub(crate) mod pending;
 #[cfg(feature = "module")]
 mod repl;

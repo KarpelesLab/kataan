@@ -646,8 +646,33 @@ fn install_os(interp: &mut Interp) {
         "\n"
     };
     set_str(interp, os, "EOL", eol);
-    set_num(interp, os, "constants", 0.0); // placeholder; real constants deferred.
+    install_os_constants(interp, os);
     declare(interp, "os", os);
+}
+
+/// `os.constants`: this platform's tables (`super::osconst`).
+fn install_os_constants(interp: &mut Interp, os: Handle) {
+    use super::osconst;
+    let table = |interp: &mut Interp, rows: &[(&str, i32)]| {
+        let o = new_ns(interp);
+        for &(k, v) in rows {
+            set_num(interp, o, k, f64::from(v));
+        }
+        NanBox::handle(o.to_raw())
+    };
+    let c = new_ns(interp);
+    set_num(interp, c, "UV_UDP_REUSEADDR", 4.0);
+    let dlopen = table(interp, osconst::DLOPEN);
+    interp.realm_mut().set_property(c, "dlopen", dlopen);
+    let errno = table(interp, &osconst::errno());
+    interp.realm_mut().set_property(c, "errno", errno);
+    let signals = table(interp, &osconst::signals());
+    interp.realm_mut().set_property(c, "signals", signals);
+    let priority = table(interp, osconst::PRIORITY);
+    interp.realm_mut().set_property(c, "priority", priority);
+    interp
+        .realm_mut()
+        .set_property(os, "constants", NanBox::handle(c.to_raw()));
 }
 
 fn cpu_count() -> usize {
