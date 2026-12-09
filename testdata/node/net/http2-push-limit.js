@@ -85,6 +85,8 @@ async function serverPushes(end) {
   });
   const port = await listen(server);
   const sock = net.connect(port, "127.0.0.1");
+  // (A reset after the server closes is not what is checked.)
+  sock.on("error", () => {});
   const seen = [];
   const closed = new Promise((resolve) => server.once("session", (s) => s.on("close", resolve)));
   await new Promise((resolve) => {

@@ -181,6 +181,8 @@ async function padding() {
     });
     const port = await listen(server);
     const sock = net.connect(port, "127.0.0.1");
+    // (A reset after the server closes is not what is checked.)
+    sock.on("error", () => {});
     const seen = [];
     await new Promise((resolve) => {
       let buf = Buffer.alloc(0);

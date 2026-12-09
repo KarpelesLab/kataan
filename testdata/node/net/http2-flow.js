@@ -64,6 +64,8 @@ async function rawUpload() {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const sock = net.connect(server.address().port, "127.0.0.1");
+  // (A reset after the server closes is not what is checked.)
+  sock.on("error", () => {});
   let sendWindow = 65535, connWindow = 65535, sent = 0, stalled = false;
   const streamUpdates = [];
   let connUpdates = 0;
