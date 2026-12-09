@@ -2853,7 +2853,32 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
 
   code may run briefly after a worker's `process.exit()` until the next
   interrupt check;
-  `zlib` is not started (networking: see below).
+  networking and `zlib`: see below.
+- **`zlib`** (2026-12-10, feature `compression`, in the default set; lazy;
+  `src/host/zlib.rs` + `js/zlib.js` over the pure-Rust `compcol` codecs):
+  the nine `Gzip` / `Gunzip` / `Deflate` / `Inflate` / `DeflateRaw` /
+  `InflateRaw` / `Unzip` / `BrotliCompress` / `BrotliDecompress` Transform
+  classes and `create*` factories, the callback / `*Sync` convenience
+  functions (`util.promisify`-able, `info`, `maxOutputLength`), `crc32`,
+  `constants` / `codes` / the legacy top-level names, Node's option
+  validation (`level`, `windowBits`, `memLevel`, `strategy`, `chunkSize`,
+  `dictionary`, `flush` / `finishFlush`, brotli `params`), `flush(kind)`
+  (`Z_PARTIAL` / `SYNC` / `FULL_FLUSH`, `Z_BLOCK`), `params()`, `reset()`,
+  `close()`, `bytesWritten`, and zlib's error messages / codes / errnos
+  (`incorrect header check`, `unexpected end of file`, `incorrect data
+  check`, `Missing` / `Bad dictionary`, …; concatenated gzip members and
+  zero padding as Node handles them). Output bytes differ from real zlib's
+  but each side reads the other's: `tests/host_node_zlib.rs` decompresses
+  Node-recorded vectors (`testdata/node/zlib/`) and, when `node` is
+  installed, has Node decompress kataan's output. gzip of 10 MB: ~250 ms at
+  level 6 (Node 22 ~235 ms), ~46 ms at level 1 (Node ~78 ms); gunzip ~15 ms
+  (Node ~24 ms). Gaps: work runs on the loop thread (the async forms
+  deliver on a later turn, not from a pool); brotli honours only `quality`
+  (`mode`, `lgwin`, `lgblock`, size hint and the rest are validated and
+  ignored), qualities 9-11 compress as 8 (compcol's optimal parser is
+  pathologically slow on long runs; 8 gives about the same ratio), and its
+  flush emits nothing until the end; brotli decode errors carry a
+  best-guess `ERR__ERROR_FORMAT_*` code.
 - **Bytes** (2026-12-06): Buffers and file / child-process data cross the host
   boundary through the byte API (§4.0) with one copy or none: a 50 MB
   `readFileSync` takes ~16 ms (Node 22 ~17 ms; 1.1–1.9 s before),

@@ -1,0 +1,76 @@
+gzip {} empty: 0 true crc 0 | ours true | unzip true true
+gzip {} one: 1 true crc 2363233923 | ours true | unzip true true
+gzip {} hello: 11 true crc 222957957 | ours true | unzip true true
+gzip {} utf8: 920 true crc 2306664534 | ours true | unzip true true
+gzip {} zeros: 100000 true crc 3557922173 | ours true | unzip true true
+gzip {} text: 70000 true crc 1087796548 | ours true | unzip true true
+gzip {} random: 20000 true crc 3190796629 | ours true | unzip true true
+gzip {} mixed: 120000 true crc 3368429010 | ours true | unzip true true
+gzip {"level":1} empty: 0 true crc 0 | ours true | unzip true true
+gzip {"level":1} one: 1 true crc 2363233923 | ours true | unzip true true
+gzip {"level":1} hello: 11 true crc 222957957 | ours true | unzip true true
+gzip {"level":1} utf8: 920 true crc 2306664534 | ours true | unzip true true
+gzip {"level":1} zeros: 100000 true crc 3557922173 | ours true | unzip true true
+gzip {"level":1} text: 70000 true crc 1087796548 | ours true | unzip true true
+gzip {"level":9} empty: 0 true crc 0 | ours true | unzip true true
+gzip {"level":9} one: 1 true crc 2363233923 | ours true | unzip true true
+gzip {"level":9} hello: 11 true crc 222957957 | ours true | unzip true true
+gzip {"level":9} utf8: 920 true crc 2306664534 | ours true | unzip true true
+gzip {"level":9} zeros: 100000 true crc 3557922173 | ours true | unzip true true
+gzip {"level":9} text: 70000 true crc 1087796548 | ours true | unzip true true
+gzip {"level":0} hello: 11 true crc 222957957 | ours true | unzip true true
+gzip {"level":0} text: 70000 true crc 1087796548 | ours true | unzip true true
+gzip {"strategy":2} text: 70000 true crc 1087796548 | ours true | unzip true true
+gzip {"strategy":3} text: 70000 true crc 1087796548 | ours true | unzip true true
+gzip {"strategy":3} zeros: 100000 true crc 3557922173 | ours true | unzip true true
+gzip {"strategy":4} text: 70000 true crc 1087796548 | ours true | unzip true true
+gzip {"strategy":1} text: 70000 true crc 1087796548 | ours true | unzip true true
+deflate {} empty: 0 true crc 0 | ours true | unzip true true
+deflate {} one: 1 true crc 2363233923 | ours true | unzip true true
+deflate {} hello: 11 true crc 222957957 | ours true | unzip true true
+deflate {} utf8: 920 true crc 2306664534 | ours true | unzip true true
+deflate {} zeros: 100000 true crc 3557922173 | ours true | unzip true true
+deflate {} text: 70000 true crc 1087796548 | ours true | unzip true true
+deflate {} mixed: 120000 true crc 3368429010 | ours true | unzip true true
+deflate {"windowBits":9} text: 70000 true crc 1087796548 | ours true | unzip true true
+deflate {"memLevel":1,"level":9} text: 70000 true crc 1087796548 | ours true | unzip true true
+deflate {"dictionary":"DICT"} hello: 11 true crc 222957957 | ours true
+deflate {"dictionary":"DICT"} text: 70000 true crc 1087796548 | ours true
+deflateRaw {} empty: 0 true crc 0 | ours true
+deflateRaw {} one: 1 true crc 2363233923 | ours true
+deflateRaw {} hello: 11 true crc 222957957 | ours true
+deflateRaw {} utf8: 920 true crc 2306664534 | ours true
+deflateRaw {} zeros: 100000 true crc 3557922173 | ours true
+deflateRaw {} text: 70000 true crc 1087796548 | ours true
+deflateRaw {"windowBits":9} text: 70000 true crc 1087796548 | ours true
+deflateRaw {"dictionary":"DICT"} text: 70000 true crc 1087796548 | ours true
+brotliCompress {} empty: 0 true crc 0 | ours true
+brotliCompress {} one: 1 true crc 2363233923 | ours true
+brotliCompress {} hello: 11 true crc 222957957 | ours true
+brotliCompress {} utf8: 920 true crc 2306664534 | ours true
+brotliCompress {} zeros: 100000 true crc 3557922173 | ours true
+brotliCompress {} text: 70000 true crc 1087796548 | ours true
+brotliCompress {} mixed: 120000 true crc 3368429010 | ours true
+brotliCompress {"params":{"1":1}} text: 70000 true crc 1087796548 | ours true
+brotliCompress {"params":{"1":1}} random: 20000 true crc 3190796629 | ours true
+brotliCompress {"params":{"1":5,"2":16}} text: 70000 true crc 1087796548 | ours true
+brotliCompress {"params":{"0":1}} utf8: 920 true crc 2306664534 | ours true
+two members: true
+padded: true
+our two members: abcd
+flushed deflate: true,true,true true
+flushed gzip: true,true,true true
+flushed raw: true,true,true true
+our deflate flushes: true,true,true,true
+our gzip flushes: true,true,true,true
+our raw flushes: true,true,true,true
+gunzip callback: null true
+brotli callback: null null true
+promisify: true
+stream gzip: true bytesWritten 120000
+stream deflate: true bytesWritten 120000
+stream raw: true bytesWritten 120000
+stream brotli: true bytesWritten 120000
+stream unzip: true bytesWritten 120000
+brotli stream of node data: true bytesWritten true
+pipeline: undefined true

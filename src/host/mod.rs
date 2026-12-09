@@ -56,6 +56,8 @@ pub mod web;
 pub mod winpath;
 #[cfg(feature = "module")]
 mod worker;
+#[cfg(all(feature = "module", feature = "compression"))]
+mod zlib;
 
 /// The environment variable through which `child_process.fork` hands a
 /// child its IPC channel's address (the child's `process.send` /

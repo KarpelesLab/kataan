@@ -81,7 +81,7 @@ pub type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
 
 /// The lazy modules (see the module docs). A test checks each export list
 /// against what the module returns.
-pub const LAZY: [LazyLib; 27] = [
+pub const LAZY: [LazyLib; 28] = [
     (
         "string_decoder",
         STRING_DECODER_JS,
@@ -656,6 +656,7 @@ pub const LAZY: [LazyLib; 27] = [
         INSPECTOR_EXPORTS,
         false,
     ),
+    ("zlib", include_str!("js/zlib.js"), ZLIB_EXPORTS, false),
 ];
 
 const INSPECTOR_JS: &str = include_str!("js/inspector.js");
@@ -669,6 +670,49 @@ const INSPECTOR_EXPORTS: &[&str] = &[
     "open",
     "url",
     "waitForDebugger",
+];
+
+/// The export names of `node:zlib`.
+const ZLIB_EXPORTS: &[&str] = &[
+    "BrotliCompress",
+    "BrotliDecompress",
+    "Deflate",
+    "DeflateRaw",
+    "Gunzip",
+    "Gzip",
+    "Inflate",
+    "InflateRaw",
+    "Unzip",
+    "brotliCompress",
+    "brotliCompressSync",
+    "brotliDecompress",
+    "brotliDecompressSync",
+    "codes",
+    "constants",
+    "crc32",
+    "createBrotliCompress",
+    "createBrotliDecompress",
+    "createDeflate",
+    "createDeflateRaw",
+    "createGunzip",
+    "createGzip",
+    "createInflate",
+    "createInflateRaw",
+    "createUnzip",
+    "deflate",
+    "deflateRaw",
+    "deflateRawSync",
+    "deflateSync",
+    "gunzip",
+    "gunzipSync",
+    "gzip",
+    "gzipSync",
+    "inflate",
+    "inflateRaw",
+    "inflateRawSync",
+    "inflateSync",
+    "unzip",
+    "unzipSync",
 ];
 
 /// The export names of `node:assert` and `node:assert/strict`.
@@ -770,6 +814,14 @@ fn load_lazy(
         && let Some(h) = host.as_handle()
     {
         super::repl::install(cx, crate::heap::Handle::from_raw(h));
+    }
+    // `node:zlib`'s native half (`super::zlib`), on its first load.
+    #[cfg(feature = "compression")]
+    if name == "zlib"
+        && !cx.has_own(host, "zlib")
+        && let Some(h) = host.as_handle()
+    {
+        super::zlib::install(cx, crate::heap::Handle::from_raw(h));
     }
     // `node:http2`'s native half (`super::http2`), on its first load.
     #[cfg(feature = "net")]
