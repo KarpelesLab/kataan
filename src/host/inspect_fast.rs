@@ -27,11 +27,21 @@
 //!   promise (`Promise { <pending> }`, `Promise { <rejected> 1 }`) and a
 //!   proxy (its innermost target, or `Proxy [ target, handler ]` with
 //!   `showProxy`; `<Revoked Proxy>`);
+//! - an error (its stack as `formatError` edits it, and the properties
+//!   shown after it);
+//! - a `WeakMap` / `WeakSet` (`<items unknown>`, its live entries under
+//!   `showHidden`), a live `Map` / `Set` iterator (`[Map Entries] { [ 1, 2 ]
+//!   }`), a `RegExp` whose `source` / `flags` getters are the intrinsic
+//!   ones, an `ArrayBuffer` / `SharedArrayBuffer` (`[Uint8Contents]`) and a
+//!   `DataView` whose accessors are;
 //! - under the options `colors` (the palette `js/inspect.js` resolves from
 //!   `inspect.styles` / `inspect.colors`), `sorted: true`, `compact: true`,
-//!   `numericSeparator`, `showHidden` (ordinary objects, arrays, Maps and
-//!   Sets) and `getters` (an accessor whose getter is not called prints as
-//!   usual; one that would be called is the JS formatter's).
+//!   `numericSeparator`, `showHidden` (every own key, a sloppy function's
+//!   own `arguments` / `caller` as V8 has them, a typed array's
+//!   `[BYTES_PER_ELEMENT]` .. `[buffer]`, and the prototype properties
+//!   `getConstructorName` adds — `protoProps`) and `getters` (an accessor
+//!   whose getter is not called prints as usual; one that would be called
+//!   is the JS formatter's).
 //!
 //! The prototype chain of each object is walked for what the JS formatter
 //! would read from it — the constructor name (`getConstructorName`, its
@@ -76,6 +86,68 @@ const WEB_CLASSES: [&str; 8] = [
 
 /// How many bytes `<Buffer ..>` shows.
 const BUFFER_SHOWN: usize = 50;
+
+/// The constructor names `showHidden`'s listing of prototype properties
+/// stops at: Node 22's `builtInObjects` (the globals V8 had when Node
+/// started), as `js/inspect.js` lists them.
+const PROTO_STOPS: [&str; 46] = [
+    "AggregateError",
+    "Array",
+    "ArrayBuffer",
+    "Atomics",
+    "BigInt",
+    "BigInt64Array",
+    "BigUint64Array",
+    "Boolean",
+    "DataView",
+    "Date",
+    "Error",
+    "EvalError",
+    "FinalizationRegistry",
+    "Float32Array",
+    "Float64Array",
+    "Function",
+    "Infinity",
+    "Int16Array",
+    "Int32Array",
+    "Int8Array",
+    "Intl",
+    "JSON",
+    "Map",
+    "Math",
+    "NaN",
+    "Number",
+    "Object",
+    "Promise",
+    "Proxy",
+    "RangeError",
+    "ReferenceError",
+    "Reflect",
+    "RegExp",
+    "Set",
+    "String",
+    "Symbol",
+    "SyntaxError",
+    "TypeError",
+    "URIError",
+    "Uint16Array",
+    "Uint32Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "WeakMap",
+    "WeakRef",
+    "WeakSet",
+];
+
+/// A typed array's keys `showHidden` lists after its elements, all but the
+/// first read through `%TypedArray%.prototype` getters.
+const TYPED_HIDDEN: [&str; 5] = [
+    "BYTES_PER_ELEMENT",
+    "length",
+    "byteLength",
+    "byteOffset",
+    "buffer",
+];
 
 /// A layout's key slots and printed `name: ` prefixes.
 type Keys = (Rc<[u32]>, Rc<[String]>);
@@ -169,7 +241,8 @@ enum Style {
     Str,
     Symbol,
     Date,
-    Module = 10,
+    Regexp,
+    Module,
     Name,
 }
 
@@ -556,6 +629,10 @@ struct Chain {
     /// The first `constructor` data property's value on the chain (what
     /// `value.constructor` reads), if it is reached with no accessor.
     first_ctor: Option<NanBox>,
+    /// Whether that first `constructor` is instead an accessor whose
+    /// getter is an engine native (`Iterator.prototype.constructor`'s),
+    /// which runs no script code and gives no web class.
+    first_ctor_native: bool,
 }
 
 /// An own property: its value, or the text of an accessor.
@@ -585,7 +662,22 @@ enum Kind {
     Object(Option<Class>, Props),
     Array(usize),
     Coll(Class, bool),
-    Typed(Class, &'static str, u8, usize),
+    /// A typed array: its class, kind name and number, length, and the
+    /// `showHidden` entries after its elements.
+    Typed(Class, &'static str, u8, usize, Vec<String>),
+    /// A `WeakMap` (`false`) or `WeakSet` (`true`).
+    Weak(Class, bool),
+    /// A live Map / Set iterator: its class, the items it has yet to yield
+    /// and whether they are pairs.
+    Iter(Class, Vec<NanBox>, bool),
+    /// A RegExp: its text (`/a/g`, prefixed) and own properties.
+    Regexp(String, Props),
+    /// An `ArrayBuffer` / `SharedArrayBuffer` (kind name): its
+    /// `[Uint8Contents]` entry, `byteLength` and own properties.
+    Buffer(Class, &'static str, String, f64, Props),
+    /// A `DataView`: its `byteLength`, `byteOffset` and `buffer`, and own
+    /// properties.
+    View(Class, [NanBox; 3], Props),
     /// A wrapper: the text around its primitive, and its style.
     Boxed(String, NanBox, String, Style),
     /// Formatted whole (a `Date`, a `Buffer`), and its style.
@@ -840,6 +932,12 @@ impl Fmt<'_> {
             Some("Date") => self.date(h),
             Some(k @ ("Number" | "String" | "Boolean" | "BigInt")) => self.boxed(h, k),
             Some(k) if k.len() > 5 && k.ends_with("Array") && k != "Array" => self.typed(h, k),
+            Some("WeakMap") => self.weak(h, false),
+            Some("WeakSet") => self.weak(h, true),
+            Some("Map Iterator" | "Set Iterator") => self.iterator(h),
+            Some("RegExp") => self.regexp(h),
+            Some(k @ ("ArrayBuffer" | "SharedArrayBuffer")) => self.array_buffer(h, k),
+            Some("DataView") => self.data_view(h),
             Some("Error") if self.interp.realm().is_object_cell(h) => {
                 // (One without a prototype may be a `DOMException`, which
                 // prints as an object then: `js/inspect.js` tells.)
@@ -882,21 +980,6 @@ impl Fmt<'_> {
             }
             Some(chain.class)
         };
-        // (`showHidden` adds a class's prototype properties, `protoProps`:
-        // the JS formatter's.)
-        if self.opts.show_hidden {
-            let plain = match &class {
-                None => true,
-                Some(c) => match c.ctor.as_deref() {
-                    None => proto.is_none(),
-                    Some("Object") => proto == Some(self.env.obj_proto),
-                    Some(_) => false,
-                },
-            };
-            if !plain {
-                return None;
-            }
-        }
         let props = match plan {
             Some((shape, (slots, names))) => Props::Plan(shape, slots, names),
             None => self.props(h)?,
@@ -910,27 +993,34 @@ impl Fmt<'_> {
     /// a trace `Error.prepareStackTrace` would render).
     fn error(&mut self, h: Handle, chain: Chain) -> Option<Kind> {
         let realm = self.interp.realm();
-        // (`showHidden` keeps the duplicate keys: the JS formatter's.)
-        if self.opts.show_hidden || !realm.is_object_cell(h) || realm.proxy_at(h).is_some() {
+        if !realm.is_object_cell(h) || realm.proxy_at(h).is_some() {
             return None;
         }
-        // `getKeys`: own enumerable keys, strings then symbols.
+        // `getKeys`: own enumerable keys (every one under `showHidden`),
+        // strings then symbols.
         let mut keys: Vec<(String, String, Prop)> = Vec::new();
-        let mut syms = Vec::new();
-        for k in realm.object_keys_with_symbols(h) {
-            if k.starts_with(crate::shape::SYMBOL_KEY_PREFIX) {
-                syms.push(k);
-            } else if k.starts_with('\0') {
-                return None;
-            } else {
-                let p = self.prop(h, &k)?;
-                keys.push((self.key_text(&k, false), k, p));
+        if self.opts.show_hidden {
+            for k in self.all_keys(h)? {
+                let (p, enumerable) = self.own_prop(h, &k)?;
+                keys.push((self.any_key_text(&k, enumerable)?, k, p));
             }
-        }
-        for k in syms {
-            let name = self.sym_key_text(&k)?;
-            let p = self.prop(h, &k)?;
-            keys.push((name, k, p));
+        } else {
+            let mut syms = Vec::new();
+            for k in realm.object_keys_with_symbols(h) {
+                if k.starts_with(crate::shape::SYMBOL_KEY_PREFIX) {
+                    syms.push(k);
+                } else if k.starts_with('\0') {
+                    return None;
+                } else {
+                    let p = self.prop(h, &k)?;
+                    keys.push((self.key_text(&k, false), k, p));
+                }
+            }
+            for k in syms {
+                let name = self.sym_key_text(&k)?;
+                let p = self.prop(h, &k)?;
+                keys.push((name, k, p));
+            }
         }
         let interp = &*self.interp;
         let name = match interp.data_without_code(h, "name")?.unpack() {
@@ -951,10 +1041,10 @@ impl Fmt<'_> {
         let mut stack = self.stack_string(h)?;
         self.raw_ok(&stack)?;
         // (`removeDuplicateErrorKeys`: the name, message or stack own keys
-        // whose text the stack includes.)
+        // whose text the stack includes; all are kept under `showHidden`.)
         let mut kept = Vec::with_capacity(keys.len());
         for (n, k, p) in keys {
-            if matches!(k.as_str(), "name" | "message" | "stack") {
+            if !self.opts.show_hidden && matches!(k.as_str(), "name" | "message" | "stack") {
                 // (`err[key]` would run an accessor.)
                 let Prop::Value(v) = p else {
                     return None;
@@ -1210,6 +1300,7 @@ impl Fmt<'_> {
         let mut iter = false;
         let mut error = false;
         let mut first_ctor: Option<Option<NanBox>> = None;
+        let mut first_ctor_holder: Option<Handle> = None;
         let mut first: Option<Option<Handle>> = None;
         let mut link = Some(h);
         let mut n = 0;
@@ -1261,6 +1352,7 @@ impl Fmt<'_> {
                 };
                 if first_ctor.is_none() && o != h {
                     first_ctor = Some(data);
+                    first_ctor_holder = Some(o);
                 }
                 if ctor.is_none()
                     && let Some(c) = data
@@ -1284,6 +1376,18 @@ impl Fmt<'_> {
         };
         self.raw_ok(ctor.as_deref().unwrap_or(""))?;
         self.raw_ok(tag.as_deref().unwrap_or(""))?;
+        // (An accessor `constructor` first: giving up, but for a native
+        // getter's.)
+        let (first_ctor, first_ctor_native) = match first_ctor {
+            Some(Some(c)) => (Some(c), false),
+            Some(None) => {
+                if !first_ctor_holder.is_some_and(|o| self.native_ctor_getter(o)) {
+                    return None;
+                }
+                (None, true)
+            }
+            None => (None, false),
+        };
         Some(Chain {
             class: Class {
                 ctor,
@@ -1291,13 +1395,20 @@ impl Fmt<'_> {
             },
             iter,
             error,
-            // (An accessor `constructor` first: `None`, giving up.)
-            first_ctor: match first_ctor {
-                Some(Some(c)) => Some(c),
-                Some(None) => return None,
-                None => None,
-            },
+            first_ctor,
+            first_ctor_native,
         })
+    }
+
+    /// Whether `o`'s own `constructor` is an accessor whose getter is an
+    /// engine native.
+    fn native_ctor_getter(&self, o: Handle) -> bool {
+        let realm = self.interp.realm();
+        realm
+            .accessor(o, "constructor")
+            .and_then(|(g, _)| g.as_handle())
+            .map(Handle::from_raw)
+            .is_some_and(|g| realm.native_at(g).is_some() || realm.bound_native_at(g).is_some())
     }
 
     /// The name `getConstructorName` takes from the `constructor` data
@@ -1416,24 +1527,22 @@ impl Fmt<'_> {
         if !chain.iter && chain.class.ctor.is_some() {
             return None;
         }
-        if !self.direct_builtin(h, &chain.class, if set { "Set" } else { "Map" }) {
-            return None;
-        }
         Some(Kind::Coll(chain.class, set))
     }
 
     /// A typed array (of kind name `k`) with no own property: `<Buffer ..>`
     /// for a `Buffer` (custom inspectors on), `Uint8Array(n) [ .. ]` else.
     fn typed(&mut self, h: Handle, k: &'static str) -> Option<Kind> {
-        // (`showHidden` lists a typed array's `buffer` and the like: the JS
-        // formatter's.)
-        if self.opts.show_hidden || !self.no_own_keys(h) {
+        if !self.no_own_keys(h) {
             return None;
         }
         let chain = self.chain(h, Some(k))?;
         let realm = self.interp.realm();
         let len = realm.typed_len(h).unwrap_or(0);
         if self.env.custom.is_some() && k == "Uint8Array" && self.is_buffer(h)? {
+            if chain.first_ctor_native {
+                return None;
+            }
             let name = match chain.first_ctor {
                 Some(c) if realm.type_of_value(c) == "function" => {
                     self.fn_name(c)?.unwrap_or_else(|| String::from("Buffer"))
@@ -1464,7 +1573,183 @@ impl Fmt<'_> {
             return None;
         }
         let kind = self.interp.realm().typed_kind(h)?;
-        Some(Kind::Typed(chain.class, k, kind, len))
+        let hidden = if self.opts.show_hidden {
+            self.typed_hidden(h)?
+        } else {
+            Vec::new()
+        };
+        Some(Kind::Typed(chain.class, k, kind, len, hidden))
+    }
+
+    /// The entries `formatTypedArray` adds under `showHidden`
+    /// (`[BYTES_PER_ELEMENT]: 1`, .., `[buffer]: ArrayBuffer { byteLength: 2
+    /// }`), when their reads run no code.
+    fn typed_hidden(&mut self, h: Handle) -> Option<Vec<String>> {
+        let mut out = Vec::with_capacity(TYPED_HIDDEN.len());
+        for key in TYPED_HIDDEN {
+            let v = if key == "BYTES_PER_ELEMENT" {
+                self.interp.data_without_code(h, key)?
+            } else {
+                if !self.interp.realm().typed_accessor_intact(h, key) {
+                    return None;
+                }
+                self.interp.read_member(h, key).ok()?
+            };
+            let text = if key == "buffer" {
+                self.buffer_short(Handle::from_raw(v.as_handle()?))?
+            } else {
+                self.primitive(v, 0, true)?
+            };
+            out.push(format!("[{key}]: {text}"));
+        }
+        Some(out)
+    }
+
+    /// An `ArrayBuffer` as a typed array's `[buffer]` shows it:
+    /// `ArrayBuffer { byteLength: 2 }` (one with own properties or a
+    /// subclass's is the JS formatter's).
+    fn buffer_short(&mut self, b: Handle) -> Option<String> {
+        let k = self
+            .interp
+            .inspect_kind(NanBox::handle(b.to_raw()))
+            .filter(|k| matches!(*k, "ArrayBuffer" | "SharedArrayBuffer"))?;
+        if self.stack.contains(&b.to_raw()) || !self.no_own_keys(b) {
+            return None;
+        }
+        let chain = self.chain(b, None)?;
+        if !self.direct_builtin(b, &chain.class, k)
+            || !self.interp.inspect_getter_intact(b, k, "byteLength")
+        {
+            return None;
+        }
+        let n = self.interp.read_member(b, "byteLength").ok()?.as_number()?;
+        let num = self.sty(number_text(n), Style::Number);
+        Some(chain.class.prefix(k, "") + "{ byteLength: " + &num + " }")
+    }
+
+    /// A `WeakMap` / `WeakSet` (`set`) with no own property.
+    fn weak(&mut self, h: Handle, set: bool) -> Option<Kind> {
+        if !self.no_own_keys(h) {
+            return None;
+        }
+        let chain = self.chain(h, None)?;
+        if chain.error {
+            return None;
+        }
+        Some(Kind::Weak(chain.class, set))
+    }
+
+    /// A live Map / Set iterator with no own property: the items it has yet
+    /// to yield.
+    fn iterator(&mut self, h: Handle) -> Option<Kind> {
+        if !self.no_own_keys(h) {
+            return None;
+        }
+        let chain = self.chain(h, None)?;
+        if chain.error || (!chain.iter && chain.class.ctor.is_some()) {
+            return None;
+        }
+        self.raw_ok(&chain.class.tag)?;
+        let (items, pairs) = self
+            .interp
+            .inspect_iterator_preview(NanBox::handle(h.to_raw()))?;
+        Some(Kind::Iter(chain.class, items, pairs))
+    }
+
+    /// A RegExp: `/source/flags` (read through the intrinsic getters) and its
+    /// own properties.
+    fn regexp(&mut self, h: Handle) -> Option<Kind> {
+        let chain = self.chain(h, None)?;
+        // (A null-prototype one prints `new RegExp(value)`: the JS
+        // formatter's.)
+        chain.class.ctor.as_ref()?;
+        let interp = &*self.interp;
+        if !interp.inspect_getter_intact(h, "RegExp", "source")
+            || !interp.inspect_getter_intact(h, "RegExp", "flags")
+        {
+            return None;
+        }
+        let source = self.interp.read_member(h, "source").ok()?;
+        let flags = self.interp.read_member(h, "flags").ok()?;
+        let realm = self.interp.realm();
+        if realm.type_of_value(source) != "string" || realm.type_of_value(flags) != "string" {
+            return None;
+        }
+        let mut base = format!("/{}/{}", self.plain_text(source)?, self.plain_text(flags)?);
+        let prefix = chain.class.prefix("RegExp", "");
+        if prefix != "RegExp " {
+            base = prefix + &base;
+        }
+        self.raw_ok(&base)?;
+        let props = if self.opts.show_hidden {
+            self.hidden_props(h)?
+        } else {
+            self.own_props(h)?
+        };
+        Some(Kind::Regexp(base, props))
+    }
+
+    /// An `ArrayBuffer` / `SharedArrayBuffer` (`k`): its bytes (as many as
+    /// `maxArrayLength` shows), `byteLength` and own properties.
+    fn array_buffer(&mut self, h: Handle, k: &'static str) -> Option<Kind> {
+        let realm = self.interp.realm();
+        if !realm.is_object_cell(h)
+            || realm.has_own(h, "byteLength")
+            || realm
+                .get_property(h, crate::nbexec::ARRAY_BUFFER_DETACHED)
+                .is_some_and(|d| realm.truthy(d))
+            || self.opts.max_array < 0.0
+        {
+            return None;
+        }
+        let chain = self.chain(h, None)?;
+        if chain.error || !self.interp.inspect_getter_intact(h, k, "byteLength") {
+            return None;
+        }
+        let len = self.interp.read_member(h, "byteLength").ok()?.as_number()?;
+        let shown = self.opts.max_array.min(len) as usize;
+        let bytes = self
+            .interp
+            .inspect_view_bytes(NanBox::handle(h.to_raw()), shown)?;
+        let mut hex = String::with_capacity(bytes.len() * 3);
+        for (i, b) in bytes.iter().enumerate() {
+            if i != 0 {
+                hex.push(' ');
+            }
+            hex.push_str(&format!("{b:02x}"));
+        }
+        let more = len - self.opts.max_array;
+        if more > 0.0 {
+            hex.push_str(&format!(
+                " ... {} more byte{}",
+                number_text(more),
+                if more > 1.0 { "s" } else { "" }
+            ));
+        }
+        let contents = self.sty_str("[Uint8Contents]", Style::Special) + ": <" + &hex + ">";
+        let props = self.own_props(h)?;
+        Some(Kind::Buffer(chain.class, k, contents, len, props))
+    }
+
+    /// A `DataView` whose `byteLength` / `byteOffset` / `buffer` reads reach
+    /// the intrinsic getters, and its own properties.
+    fn data_view(&mut self, h: Handle) -> Option<Kind> {
+        let mut vals = [NanBox::undefined(); 3];
+        for (i, key) in ["byteLength", "byteOffset", "buffer"]
+            .into_iter()
+            .enumerate()
+        {
+            if !self.interp.inspect_getter_intact(h, "DataView", key) {
+                return None;
+            }
+            vals[i] = self.interp.read_member(h, key).ok()?;
+        }
+        let chain = self.chain(h, None)?;
+        if chain.error {
+            return None;
+        }
+        let props = self.own_props(h)?;
+        Some(Kind::View(chain.class, vals, props))
     }
 
     /// `isBuffer`: whether `globalThis.Buffer.prototype` is on `h`'s chain;
@@ -1558,11 +1843,7 @@ impl Fmt<'_> {
     /// A function: `getFunctionBase`'s text (`[Function: f]`, `[class A
     /// extends B]`) and its own enumerable properties.
     fn function(&mut self, h: Handle) -> Option<Kind> {
-        // (`showHidden` lists `length`, `name` and `prototype`: the JS
-        // formatter's.)
-        if self.opts.show_hidden || self.env.fn_proto.is_none() {
-            return None;
-        }
+        self.env.fn_proto?;
         let chain = self.chain(h, None)?;
         let proto = self.interp.realm().object_proto(h);
         if self.env.custom.is_some() && proto.is_some() && !self.web_safe(chain.first_ctor)? {
@@ -1571,7 +1852,11 @@ impl Fmt<'_> {
         let class = chain.class;
         let base = self.fn_base(h, &class, proto)?;
         self.raw_ok(&base)?;
-        let props = self.own_props(h)?;
+        let props = if self.opts.show_hidden {
+            self.hidden_props(h)?
+        } else {
+            self.own_props(h)?
+        };
         Some(Kind::Function(class, base, props))
     }
 
@@ -1678,10 +1963,7 @@ impl Fmt<'_> {
         let chain = self.chain(h, None)?;
         // (An error or an `Object`-named one prints otherwise: the JS
         // formatter's.)
-        if chain.error
-            || chain.class.ctor.as_deref() == Some("Object")
-            || !self.direct_builtin(h, &chain.class, "Promise")
-        {
+        if chain.error || chain.class.ctor.as_deref() == Some("Object") {
             return None;
         }
         let state = self.interp.promise_result(NanBox::handle(h.to_raw()));
@@ -1749,6 +2031,226 @@ impl Fmt<'_> {
             out.push((self.sym_key_text(k)?, self.prop(h, k)?));
         }
         Some(Props::List(out))
+    }
+
+    /// Every own key of `h` as `Reflect.ownKeys` lists them (strings, with a
+    /// sloppy function's `arguments` / `caller` where V8 has them, then
+    /// symbols as storage keys); `None` when one is internal or `h` is a
+    /// proxy or host-exotic.
+    fn all_keys(&self, h: Handle) -> Option<Vec<String>> {
+        let realm = self.interp.realm();
+        if realm.proxy_at(h).is_some() || realm.is_host_exotic(h) {
+            return None;
+        }
+        let mut keys = realm.own_property_names(h)?;
+        if keys.iter().any(|k| k.starts_with('\0')) {
+            return None;
+        }
+        if self.legacy_extra(h) {
+            let at = keys
+                .iter()
+                .position(|k| k == "prototype")
+                .or_else(|| keys.iter().position(|k| k == "name").map(|i| i + 1))
+                .or_else(|| keys.iter().position(|k| k == "length").map(|i| i + 1))
+                .unwrap_or(0);
+            keys.splice(at..at, [String::from("arguments"), String::from("caller")]);
+        }
+        let sym = crate::shape::SYMBOL_KEY_PREFIX;
+        let all = if realm.is_object_cell(h) {
+            realm.object_all_keys(h)
+        } else {
+            realm.aux_all_keys(h)
+        };
+        keys.extend(all.into_iter().filter(|k| k.starts_with(sym)));
+        Some(keys)
+    }
+
+    /// Whether `h` is a sloppy-mode function V8 gives own `arguments` and
+    /// `caller` (both null) that it does not hold itself.
+    fn legacy_extra(&self, h: Handle) -> bool {
+        let realm = self.interp.realm();
+        realm.type_of_value(NanBox::handle(h.to_raw())) == "function"
+            && !realm.has_own(h, "arguments")
+            && !realm.has_own(h, "caller")
+            && self.interp.inspect_sloppy_fn(h)
+    }
+
+    /// The own property `k` of `h` (one [`all_keys`](Self::all_keys)
+    /// lists) as `formatProperty` shows it, and whether it is enumerable;
+    /// `None` when reading it could run code or the `getters` option calls
+    /// its getter.
+    fn own_prop(&mut self, h: Handle, k: &str) -> Option<(Prop, bool)> {
+        let realm = self.interp.realm();
+        if matches!(k, "arguments" | "caller") && !realm.has_own(h, k) && self.legacy_extra(h) {
+            return Some((Prop::Value(NanBox::null()), false));
+        }
+        let enumerable = realm.property_is_enumerable(h, k);
+        if realm.accessor(h, k).is_some() {
+            return Some((self.prop(h, k)?, enumerable));
+        }
+        if realm.has_own(h, k)
+            && let Some(v) = realm.get_property(h, k)
+        {
+            return Some((Prop::Value(v), enumerable));
+        }
+        // A RegExp's `lastIndex`, kept aside.
+        if k == "lastIndex" && realm.regexp_flags(h).is_some() {
+            let v = self.interp.read_member(h, k).ok()?;
+            return Some((Prop::Value(v), enumerable));
+        }
+        // A function's computed `length` / `name` (a bound one's reads its
+        // target's: the JS formatter's), or its `prototype` made on first
+        // read.
+        if realm.has_own(h, crate::nbexec::BOUND_TARGET)
+            || realm.type_of_value(NanBox::handle(h.to_raw())) != "function"
+        {
+            return None;
+        }
+        if k == "prototype" && realm.fn_owes_proto(h) {
+            self.interp.realm_mut().materialize_fn_proto(h);
+            let realm = self.interp.realm();
+            let v = realm.get_property(h, k)?;
+            return Some((Prop::Value(v), realm.property_is_enumerable(h, k)));
+        }
+        if !matches!(k, "length" | "name") {
+            return None;
+        }
+        let v = self.interp.read_member(h, k).ok()?;
+        Some((Prop::Value(v), enumerable))
+    }
+
+    /// The `name: ` text of the own key `k` (a storage key; not
+    /// `enumerable`: `[k]`).
+    fn any_key_text(&self, k: &str, enumerable: bool) -> Option<String> {
+        if k.starts_with(crate::shape::SYMBOL_KEY_PREFIX) {
+            self.sym_key_text(k)
+        } else {
+            Some(self.key_text(k, !enumerable))
+        }
+    }
+
+    /// Every own property of `h` (`showHidden`), non-enumerable ones as
+    /// `[key]`.
+    fn hidden_props(&mut self, h: Handle) -> Option<Props> {
+        let keys = self.all_keys(h)?;
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            let (p, enumerable) = self.own_prop(h, &k)?;
+            out.push((self.any_key_text(&k, enumerable)?, p));
+        }
+        Some(Props::List(out))
+    }
+
+    /// `getConstructorName`'s `protoProps` (under `showHidden`, within
+    /// `depth`): where the constructor is found past the first prototype of
+    /// `h`, or names no builtin ([`PROTO_STOPS`]), the properties of the
+    /// prototypes on the way ([`add_proto_props`](Self::add_proto_props)),
+    /// formatted at `recurse` and `indent`.
+    fn proto_props(&mut self, h: Handle, recurse: f64, indent: usize) -> Option<Vec<String>> {
+        let mut link = Some(h);
+        let mut first: Option<Option<Handle>> = None;
+        for _ in 0..CHAIN_MAX {
+            let Some(o) = link else {
+                return Some(Vec::new());
+            };
+            let realm = self.interp.realm();
+            if realm.proxy_at(o).is_some() || realm.is_host_exotic(o) {
+                return None;
+            }
+            if realm.has_own(o, "constructor")
+                && realm.accessor(o, "constructor").is_none()
+                && let Some(c) = realm.get_property(o, "constructor")
+                && realm.type_of_value(c) == "function"
+            {
+                // (A name that is no string: the JS formatter's.)
+                let name = self.fn_name(c)??;
+                if !name.is_empty() && self.instance_of(h, Handle::from_raw(c.as_handle()?))? {
+                    if first == Some(Some(o)) && PROTO_STOPS.contains(&name.as_str()) {
+                        return Some(Vec::new());
+                    }
+                    let from = first.flatten().unwrap_or(h);
+                    return self.add_proto_props(h, from, recurse, indent);
+                }
+            }
+            let next = self.interp.realm().object_proto(o);
+            if first.is_none() {
+                first = Some(next);
+            }
+            link = next;
+        }
+        None
+    }
+
+    /// `addPrototypeProperties`: the non-function properties of up to three
+    /// prototypes of `main` from `obj` (stopping at a builtin's), but
+    /// `constructor` and the keys `main` or a nearer one has, each faint
+    /// under `colors`.
+    fn add_proto_props(
+        &mut self,
+        main: Handle,
+        mut obj: Handle,
+        recurse: f64,
+        indent: usize,
+    ) -> Option<Vec<String>> {
+        // (A collection or typed array, with no own key here.)
+        let main_keys = match self.all_keys(main) {
+            Some(k) => k,
+            None if self.no_own_keys(main) => Vec::new(),
+            None => return None,
+        };
+        let mut out = Vec::new();
+        let mut above: Vec<String> = Vec::new();
+        let mut keys: Vec<String> = Vec::new();
+        for depth in 0..3 {
+            if depth != 0 || main == obj {
+                let realm = self.interp.realm();
+                let Some(p) = realm.object_proto(obj) else {
+                    return Some(out);
+                };
+                obj = p;
+                if realm.proxy_at(obj).is_some() || realm.is_host_exotic(obj) {
+                    return None;
+                }
+                if realm.has_own(obj, "constructor")
+                    && realm.accessor(obj, "constructor").is_none()
+                    && let Some(c) = realm.get_property(obj, "constructor")
+                    && realm.type_of_value(c) == "function"
+                    // (`descriptor.value.name`: an accessor's is code.)
+                    && let Some(n) = self.fn_name(c)?
+                    && PROTO_STOPS.contains(&n.as_str())
+                {
+                    return Some(out);
+                }
+            }
+            if depth == 0 {
+                above.clear();
+            } else {
+                above.append(&mut keys);
+            }
+            keys = self.all_keys(obj)?;
+            self.stack.push(main.to_raw());
+            for k in &keys {
+                if k == "constructor" || main_keys.contains(k) || (depth != 0 && above.contains(k))
+                {
+                    continue;
+                }
+                let (p, enumerable) = self.own_prop(obj, k)?;
+                if let Prop::Value(v) = p
+                    && self.interp.realm().type_of_value(v) == "function"
+                {
+                    continue;
+                }
+                let name = self.any_key_text(k, enumerable)?;
+                let s = self.entry(&name, p, recurse, indent, true)?;
+                out.push(if self.colored() {
+                    format!("\u{1b}[2m{s}\u{1b}[22m")
+                } else {
+                    s
+                });
+            }
+            self.stack.pop();
+        }
+        Some(out)
     }
 
     /// A string key as `formatProperty` prints it, with its `: ` (`hidden`:
@@ -1980,6 +2482,16 @@ impl Fmt<'_> {
 
     fn object_of(&mut self, h: Handle, kind: Kind, recurse: f64, indent: usize) -> Option<String> {
         let depth_cut = self.opts.depth.is_some_and(|d| recurse > d);
+        // (`getConstructorName` formats them first, `formatRaw` lists them
+        // last.)
+        let protos = if self.opts.show_hidden
+            && !depth_cut
+            && !matches!(kind, Kind::Text(..) | Kind::Boxed(..))
+        {
+            self.proto_props(h, recurse, indent)?
+        } else {
+            Vec::new()
+        };
         match kind {
             Kind::Text(s, style) => Some(match style {
                 Some(st) => self.sty(s, st),
@@ -2002,7 +2514,7 @@ impl Fmt<'_> {
                     Props::Plan(_, slots, _) => slots.is_empty(),
                     Props::List(list) => list.is_empty(),
                 };
-                if empty {
+                if empty && protos.is_empty() {
                     return Some(open + "}");
                 }
                 if depth_cut {
@@ -2039,6 +2551,7 @@ impl Fmt<'_> {
                     }
                 }
                 self.stack.pop();
+                output.extend(protos);
                 Some(self.finish(h, output, String::new(), open, "}", None, rt, indent, true))
             }
             Kind::Error(class, mut text, list) => {
@@ -2047,7 +2560,7 @@ impl Fmt<'_> {
                     push_spaces(&mut sep, indent);
                     text = text.replace('\n', &sep);
                 }
-                if list.is_empty() {
+                if list.is_empty() && protos.is_empty() {
                     return Some(text);
                 }
                 if depth_cut {
@@ -2062,6 +2575,7 @@ impl Fmt<'_> {
                 let mut output = Vec::with_capacity(list.len());
                 self.entries(list, rt, indent, &mut output)?;
                 self.stack.pop();
+                output.extend(protos);
                 Some(self.finish(
                     h,
                     output,
@@ -2078,7 +2592,7 @@ impl Fmt<'_> {
                 let Props::List(list) = props else {
                     return None;
                 };
-                if list.is_empty() {
+                if list.is_empty() && protos.is_empty() {
                     return Some(self.sty(base, Style::Special));
                 }
                 if depth_cut {
@@ -2090,6 +2604,7 @@ impl Fmt<'_> {
                 let mut output = Vec::with_capacity(list.len());
                 self.entries(list, rt, indent, &mut output)?;
                 self.stack.pop();
+                output.extend(protos);
                 Some(self.finish(
                     h,
                     output,
@@ -2124,12 +2639,13 @@ impl Fmt<'_> {
                 });
                 self.entries(list, rt, indent, &mut output)?;
                 self.stack.pop();
+                output.extend(protos);
                 Some(self.finish(h, output, String::new(), open, "}", None, rt, indent, true))
             }
             Kind::Coll(class, set) => {
                 let size = self.interp.realm().collection_size(h)?;
                 let prefix = class.prefix(if set { "Set" } else { "Map" }, &format!("({size})"));
-                if size == 0 {
+                if size == 0 && protos.is_empty() {
                     return Some(prefix + "{}");
                 }
                 if depth_cut {
@@ -2153,6 +2669,7 @@ impl Fmt<'_> {
                 if size > max {
                     output.push(more_items(size - max));
                 }
+                output.extend(protos);
                 Some(self.finish(
                     h,
                     output,
@@ -2165,9 +2682,9 @@ impl Fmt<'_> {
                     true,
                 ))
             }
-            Kind::Typed(class, name, kind, len) => {
+            Kind::Typed(class, name, kind, len, hidden) => {
                 let prefix = class.prefix(name, &format!("({len})"));
-                if len == 0 {
+                if len == 0 && !self.opts.show_hidden {
                     return Some(prefix + "[]");
                 }
                 if depth_cut {
@@ -2209,6 +2726,8 @@ impl Fmt<'_> {
                 if len > max {
                     output.push(more_items(len - max));
                 }
+                output.extend(hidden);
+                output.extend(protos);
                 Some(self.finish(
                     h,
                     output,
@@ -2220,6 +2739,146 @@ impl Fmt<'_> {
                     indent,
                     false,
                 ))
+            }
+            Kind::Weak(class, set) => {
+                let open = class.prefix(if set { "WeakSet" } else { "WeakMap" }, "") + "{";
+                if depth_cut {
+                    return Some(self.sty(class.cut(), Style::Special));
+                }
+                let rt = recurse + 1.0;
+                self.current_depth = Some(rt);
+                self.stack.push(h.to_raw());
+                let mut output = Vec::new();
+                if self.opts.show_hidden {
+                    let entries = self.interp.realm().collection_entries(h)?;
+                    let n = entries.len();
+                    let max = self.opts.max_array.max(0.0).min(n as f64) as usize;
+                    for &(k, v) in entries.iter().take(max) {
+                        let mut s = self.value(k, rt, indent + 2)?;
+                        if !set {
+                            s.push_str(" => ");
+                            s.push_str(&self.value(v, rt, indent + 2)?);
+                        }
+                        output.push(s);
+                    }
+                    // (Sorted, for an order V8's hash table does not give.)
+                    if !self.opts.sorted {
+                        output.sort_by(|a, b| cmp_utf16(a, b));
+                    }
+                    if n > max {
+                        output.push(more_items(n - max));
+                    }
+                } else {
+                    output.push(self.sty_str("<items unknown>", Style::Special));
+                }
+                self.stack.pop();
+                output.extend(protos);
+                Some(self.finish(h, output, String::new(), open, "}", None, rt, indent, true))
+            }
+            Kind::Iter(class, items, pairs) => {
+                if depth_cut {
+                    return Some(self.sty(class.cut(), Style::Special));
+                }
+                let mut open = format!("[{}] {{", class.tag);
+                if pairs && let Some(stem) = open.strip_suffix(" Iterator] {") {
+                    open = format!("{stem} Entries] {{");
+                }
+                let rt = recurse + 1.0;
+                self.current_depth = Some(rt);
+                self.stack.push(h.to_raw());
+                let n = if pairs { items.len() / 2 } else { items.len() };
+                let max = self.opts.max_array.max(0.0).min(n as f64) as usize;
+                let mut output = Vec::with_capacity(max + 1);
+                for i in 0..max {
+                    if pairs {
+                        let pair = alloc::vec![
+                            self.value(items[2 * i], rt, indent + 2)?,
+                            self.value(items[2 * i + 1], rt, indent + 2)?,
+                        ];
+                        output.push(self.reduce(pair, "", "[", "]", Some(false), rt, indent + 2));
+                    } else {
+                        output.push(self.value(items[i], rt, indent + 2)?);
+                    }
+                }
+                self.stack.pop();
+                if n > max {
+                    output.push(more_items(n - max));
+                }
+                output.extend(protos);
+                Some(self.finish(h, output, String::new(), open, "}", None, rt, indent, true))
+            }
+            Kind::Regexp(base, props) => {
+                let Props::List(list) = props else {
+                    return None;
+                };
+                if (list.is_empty() && protos.is_empty()) || depth_cut {
+                    return Some(self.sty(base, Style::Regexp));
+                }
+                let rt = recurse + 1.0;
+                self.current_depth = Some(rt);
+                self.stack.push(h.to_raw());
+                let mut output = Vec::with_capacity(list.len());
+                self.entries(list, rt, indent, &mut output)?;
+                self.stack.pop();
+                output.extend(protos);
+                Some(self.finish(
+                    h,
+                    output,
+                    base,
+                    String::from("{"),
+                    "}",
+                    None,
+                    rt,
+                    indent,
+                    true,
+                ))
+            }
+            Kind::Buffer(class, k, contents, len, props) => {
+                let Props::List(list) = props else {
+                    return None;
+                };
+                if depth_cut {
+                    return Some(self.sty(class.cut(), Style::Special));
+                }
+                let open = class.prefix(k, "") + "{";
+                let rt = recurse + 1.0;
+                self.current_depth = Some(rt);
+                self.stack.push(h.to_raw());
+                let mut output = Vec::with_capacity(list.len() + 2);
+                output.push(contents);
+                let name = self.key_text("byteLength", false);
+                output.push(self.entry(
+                    &name,
+                    Prop::Value(NanBox::number(len)),
+                    rt,
+                    indent,
+                    true,
+                )?);
+                self.entries(list, rt, indent, &mut output)?;
+                self.stack.pop();
+                output.extend(protos);
+                Some(self.finish(h, output, String::new(), open, "}", None, rt, indent, true))
+            }
+            Kind::View(class, vals, props) => {
+                let Props::List(list) = props else {
+                    return None;
+                };
+                if depth_cut {
+                    return Some(self.sty(class.cut(), Style::Special));
+                }
+                let open = class.prefix("DataView", "") + "{";
+                let rt = recurse + 1.0;
+                self.current_depth = Some(rt);
+                self.stack.push(h.to_raw());
+                let mut output = Vec::with_capacity(list.len() + 3);
+                for (key, v) in ["byteLength", "byteOffset", "buffer"].into_iter().zip(vals) {
+                    let name = self.key_text(key, false);
+                    output.push(self.entry(&name, Prop::Value(v), rt, indent, true)?);
+                }
+                self.entries(list, rt, indent, &mut output)?;
+                self.stack.pop();
+                output.extend(protos);
+                Some(self.finish(h, output, String::new(), open, "}", None, rt, indent, true))
             }
             Kind::Array(len) => {
                 let hidden = self.opts.show_hidden;
@@ -2251,6 +2910,7 @@ impl Fmt<'_> {
                     output.push(String::from("[length]: ") + &n);
                 }
                 self.stack.pop();
+                output.extend(protos);
                 let pad = match pad {
                     Some(p) => p,
                     None if self.protos_indexless() => false,

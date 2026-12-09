@@ -576,7 +576,7 @@
     if (value === null) return ctx.stylize('null', 'null');
     // Plain objects and arrays of primitives (and of such objects) are
     // formatted natively (src/host/inspect_fast.rs), to the same text.
-    if (ctx.fast && ctx.circular === undefined) {
+    if (ctx.fast && ctx.circular === undefined && typedArray === undefined) {
       var quick = nat.fast(ctx, value, recurseTimes, customSymbol, fnProtos);
       if (quick !== undefined) return quick;
     }
@@ -849,7 +849,7 @@
         else if (tag !== '') braces[0] = getPrefix(constructor, tag, 'Object') + '{';
         if (keys.length === 0 && protoProps === undefined) return braces[0] + '}';
       } else if (kind === 'RegExp') {
-        base = reToString.call(value);
+        base = reToString.call(constructor !== null ? value : new RegExp(value));
         var rprefix = getPrefix(constructor, tag, 'RegExp');
         if (rprefix !== 'RegExp ') base = rprefix + base;
         if (keys.length === 0 || (recurseTimes > ctx.depth && ctx.depth !== null)) {
@@ -868,7 +868,7 @@
         var aprefix = getPrefix(constructor, tag, kind);
         if (typedArray === undefined) {
           formatter = formatArrayBuffer;
-        } else if (keys.length === 0) {
+        } else if (keys.length === 0 && protoProps === undefined) {
           return aprefix + '{ byteLength: ' + formatNumber(ctx.stylize, bufferByteLength(value, kind), false) + ' }';
         }
         braces[0] = aprefix + '{';

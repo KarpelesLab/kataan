@@ -8,7 +8,8 @@
 use alloc::vec::Vec;
 
 use super::{
-    ARGS_MARKER, DATA_VIEW_BUF, ERROR_DATA, GEN_COLL, GEN_CSTATE, GEN_DONE, Interp,
+    ARGS_MARKER, BOUND_TARGET, DATA_VIEW_BUF, ERROR_DATA, GEN_COLL, GEN_CSTATE, GEN_DONE, Interp,
+    N_AB_ACCESSOR, N_DATA_VIEW_ACCESSOR, N_REGEXP_ACCESSOR, N_SAB_ACCESSOR, N_TYPED_ARRAY_ACCESSOR,
     N_TYPED_ARRAY_TO_STRING_TAG, PRIM_WRAP, SHARED_ARRAY_BUFFER_BRAND, TYPED_ARRAY_KINDS,
 };
 use crate::heap::Handle;
@@ -155,6 +156,55 @@ impl Interp {
             }
         }
         Some((out, kind == 2))
+    }
+
+    /// Whether the function `f` is one V8 gives own `arguments` and
+    /// `caller`: an ordinary sloppy-mode one (a `new Function` body
+    /// included), not bound.
+    #[must_use]
+    pub(crate) fn inspect_sloppy_fn(&self, f: Handle) -> bool {
+        if self.realm.get_property(f, BOUND_TARGET).is_some() {
+            return false;
+        }
+        self.realm.vm_function(f).is_some_and(|(vm_id, _)| {
+            self.vm_table
+                .as_ref()
+                .and_then(|t| t.get(vm_id as usize))
+                .is_some_and(|p| p.legacy)
+        })
+    }
+
+    /// Whether `[[Get]]` of `key` on `h` reaches the intrinsic getter
+    /// `class` (`"TypedArray"`, `"ArrayBuffer"`, `"SharedArrayBuffer"`,
+    /// `"DataView"` or `"RegExp"`) has for it, so the read runs no script
+    /// code; for a RegExp's `flags`, every flag getter that one reads too.
+    #[must_use]
+    pub(crate) fn inspect_getter_intact(&self, h: Handle, class: &str, key: &str) -> bool {
+        let id = match class {
+            "TypedArray" => N_TYPED_ARRAY_ACCESSOR,
+            "ArrayBuffer" => N_AB_ACCESSOR,
+            "SharedArrayBuffer" => N_SAB_ACCESSOR,
+            "DataView" => N_DATA_VIEW_ACCESSOR,
+            "RegExp" => N_REGEXP_ACCESSOR,
+            _ => return false,
+        };
+        if !self.realm.builtin_accessor_intact(h, key, id) {
+            return false;
+        }
+        class != "RegExp"
+            || key != "flags"
+            || [
+                "hasIndices",
+                "global",
+                "ignoreCase",
+                "multiline",
+                "dotAll",
+                "unicode",
+                "unicodeSets",
+                "sticky",
+            ]
+            .iter()
+            .all(|k| self.realm.builtin_accessor_intact(h, k, id))
     }
 
     /// Whether `g` is the intrinsic `get %TypedArray%.prototype[Symbol.toStringTag]`

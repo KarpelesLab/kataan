@@ -3230,3 +3230,2013 @@ Map(1) {
     byteLength: [33m8[39m
   }
 }
+gen 0 {"showHidden":true,"colors":true}
+[Set Iterator] {
+  [
+    E { x: [33m1[39m, y: [36m[Object][39m, extra: [33m0[39m, [2mdeep: [32m'e'[39m[22m, [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m },
+    [33m0[39m,
+    [length]: [33m2[39m
+  ],
+  E { x: [33m1[39m, y: { z: [33m2[39m }, extra: [1mnull[22m, [2mdeep: [32m'e'[39m[22m, [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m },
+  [33m3[39m,
+  [2m[[32mSymbol(Symbol.toStringTag)[39m]: [32m'Set Iterator'[39m[22m
+}
+gen 1 {"showHidden":true,"breakLength":40}
+-1.5
+gen 2 {"showHidden":true,"getters":true}
+A {
+  x: 1,
+  extra: E {
+    x: 1,
+    y: { z: 2 },
+    extra: E {
+      x: 1,
+      y: [Object],
+      extra: undefined,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  [g]: [Getter: 1],
+  data: [ 1, 2, [length]: 2 ]
+}
+gen 3 {"showHidden":true,"sorted":true}
+[
+  E {
+    [Symbol(cs)]: 'sym',
+    deep: 'e',
+    extra: [ null, '', [length]: 2 ],
+    x: 1,
+    y: { z: 2 }
+  },
+  [
+    E { [Symbol(cs)]: 'sym', deep: 'e', extra: '', x: 1, y: [Object] },
+    [ -1.5, 'str', [length]: 2 ],
+    [length]: 2
+  ],
+  [length]: 2
+]
+gen 4 {"colors":true}
+[32mSymbol(q)[39m
+gen 5 {"showHidden":true,"compact":true}
+"it's"
+gen 6 {"showHidden":true,"colors":true}
+[32m'str'[39m
+gen 7 {"showHidden":true,"compact":false}
+undefined
+gen 8 {"showHidden":true,"colors":true}
+E { x: [33m1[39m, y: { z: [33m2[39m }, extra: [32m"it's"[39m, [2mdeep: [32m'e'[39m[22m, [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m }
+gen 9 {"showHidden":true,"getters":true}
+E { x: 1, y: { z: 2 }, extra: 0, deep: 'e', [Symbol(cs)]: 'sym' }
+gen 10 -
+[ [ [ null, true ], null ], Symbol(q) ]
+gen 11 {"compact":false}
+E {
+  x: 1,
+  y: {
+    z: 2
+  },
+  extra: E {
+    x: 1,
+    y: {
+      z: 2
+    },
+    extra: [
+      '',
+      null
+    ]
+  }
+}
+gen 12 {"showHidden":true,"colors":true}
+[33m10n[39m
+gen 13 {"showHidden":true}
+E { x: 1, y: { z: 2 }, extra: null, deep: 'e', [Symbol(cs)]: 'sym' }
+gen 14 {"showHidden":true,"getters":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: E {
+    x: 1,
+    y: { z: 2 },
+    extra: [ null, Symbol(q), [length]: 2 ],
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 15 {"showHidden":true,"sorted":true}
+0
+gen 16 {"showHidden":true,"breakLength":40}
+12345678
+gen 17 -
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: [ 'str', E { x: 1, y: [Object], extra: Symbol(q) } ]
+}
+gen 18 {"compact":false}
+[
+  -1.5,
+  10n
+]
+gen 19 {"sorted":true,"colors":true}
+E { extra: [ [33m-1.5[39m, [32m''[39m ], x: [33m1[39m, y: { z: [33m2[39m } }
+gen 21 {"showHidden":true,"getters":true}
+10n
+gen 22 {"sorted":true,"colors":true}
+[
+  [
+    E { extra: [32m''[39m, x: [33m1[39m, y: [36m[Object][39m },
+    E { extra: [90mundefined[39m, x: [33m1[39m, y: [36m[Object][39m }
+  ],
+  E { extra: E { extra: [33m-1.5[39m, x: [33m1[39m, y: [36m[Object][39m }, x: [33m1[39m, y: { z: [33m2[39m } }
+]
+gen 23 {"compact":false}
+E {
+  x: 1,
+  y: {
+    z: 2
+  },
+  extra: E {
+    x: 1,
+    y: {
+      z: 2
+    },
+    extra: E {
+      x: 1,
+      y: [Object],
+      extra: undefined
+    }
+  }
+}
+gen 24 {"sorted":true,"colors":true}
+E { extra: [90mundefined[39m, x: [33m1[39m, y: { z: [33m2[39m } }
+gen 25 {"showHidden":true,"breakLength":40}
+'str'
+gen 26 {"sorted":true,"colors":true}
+[32mSymbol(q)[39m
+gen 27 {"showHidden":true,"getters":true}
+[
+  [ 0, null, [length]: 2 ],
+  E {
+    x: 1,
+    y: { z: 2 },
+    extra: [ undefined, 12345678, [length]: 2 ],
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  [length]: 2
+]
+gen 28 {"showHidden":true,"breakLength":40}
+[
+  [
+    [
+      10n,
+      "it's",
+      [length]: 2
+    ],
+    12345678,
+    [length]: 2
+  ],
+  E {
+    x: 1,
+    y: { z: 2 },
+    extra: undefined,
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  [length]: 2
+]
+gen 29 {"showHidden":true,"breakLength":40}
+[
+  undefined,
+  'str',
+  [length]: 2
+]
+gen 30 {"depth":0}
+[ true, [Array] ]
+gen 31 {"showHidden":true,"sorted":true}
+E {
+  [Symbol(cs)]: 'sym',
+  deep: 'e',
+  extra: 12345678,
+  x: 1,
+  y: { z: 2 }
+}
+gen 32 {"showHidden":true,"sorted":true}
+-1.5
+gen 33 {"sorted":true,"colors":true}
+E { extra: [33m12345678[39m, x: [33m1[39m, y: { z: [33m2[39m } }
+gen 34 {"showHidden":true,"getters":true}
+null
+gen 35 {"showHidden":true,"sorted":true}
+E {
+  [Symbol(cs)]: 'sym',
+  deep: 'e',
+  extra: E {
+    [Symbol(cs)]: 'sym',
+    deep: 'e',
+    extra: E {
+      [Symbol(cs)]: 'sym',
+      deep: 'e',
+      extra: 12345678,
+      x: 1,
+      y: [Object]
+    },
+    x: 1,
+    y: { z: 2 }
+  },
+  x: 1,
+  y: { z: 2 }
+}
+gen 36 {"showHidden":true,"getters":true}
+E { x: 1, y: { z: 2 }, extra: 10n, deep: 'e', [Symbol(cs)]: 'sym' }
+gen 37 {"showHidden":true,"colors":true}
+[32m''[39m
+gen 38 {"showHidden":true,"depth":0}
+[ 'str', [Array], [length]: 2 ]
+gen 39 -
+true
+gen 41 {"colors":true}
+E { x: [33m1[39m, y: { z: [33m2[39m }, extra: [33m-1.5[39m }
+gen 42 {"colors":true}
+[33m10n[39m
+gen 43 {"showHidden":true,"compact":false}
+"it's"
+gen 44 {"showHidden":true,"depth":0}
+[ "it's", [Array], [length]: 2 ]
+gen 45 {"sorted":true,"colors":true}
+[33m-1.5[39m
+gen 46 {"showHidden":true,"compact":false}
+E {
+  x: 1,
+  y: {
+    z: 2
+  },
+  extra: undefined,
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 47 {"showHidden":true,"breakLength":40}
+-1.5
+gen 48 {"sorted":true,"colors":true}
+[32mSymbol(q)[39m
+gen 49 {"showHidden":true,"compact":false}
+E {
+  x: 1,
+  y: {
+    z: 2
+  },
+  extra: [
+    E {
+      x: 1,
+      y: [Object],
+      extra: 10n,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    [
+      Symbol(q),
+      "it's",
+      [length]: 2
+    ],
+    [length]: 2
+  ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 50 -
+E { x: 1, y: { z: 2 }, extra: [ [ 0, true ], [ 12345678, "it's" ] ] }
+gen 51 {"showHidden":true,"breakLength":40}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: [
+    E {
+      x: 1,
+      y: [Object],
+      extra: "it's",
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    E {
+      x: 1,
+      y: [Object],
+      extra: true,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    [length]: 2
+  ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 52 {"depth":0}
+12345678
+gen 53 {"showHidden":true,"compact":false}
+''
+gen 54 {"showHidden":true,"colors":true}
+E {
+  x: [33m1[39m,
+  y: { z: [33m2[39m },
+  extra: [ [32m'str'[39m, [ [33m10n[39m, [33m0[39m, [length]: [33m2[39m ], [length]: [33m2[39m ],
+  [2mdeep: [32m'e'[39m[22m,
+  [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m
+}
+gen 56 {"showHidden":true,"getters":true}
+[ -1.5, undefined, [length]: 2 ]
+gen 57 {"showHidden":true,"sorted":true}
+E {
+  [Symbol(cs)]: 'sym',
+  deep: 'e',
+  extra: E { [Symbol(cs)]: 'sym', deep: 'e', extra: true, x: 1, y: { z: 2 } },
+  x: 1,
+  y: { z: 2 }
+}
+gen 58 {"sorted":true,"colors":true}
+[33mtrue[39m
+gen 60 {"depth":0}
+undefined
+gen 61 {"showHidden":true,"compact":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra:
+   E {
+     x: 1,
+     y: { z: 2 },
+     extra: E { x: 1, y: [Object], extra: "it's", deep: 'e', [Symbol(cs)]: 'sym' },
+     deep: 'e',
+     [Symbol(cs)]: 'sym' },
+  deep: 'e',
+  [Symbol(cs)]: 'sym' }
+gen 65 {"showHidden":true,"compact":false}
+true
+gen 66 {"depth":0}
+E { x: 1, y: [Object], extra: [E] }
+gen 68 {"colors":true}
+[ [32m'str'[39m, [33m12345678[39m ]
+gen 69 {"colors":true}
+[ [ [33m12345678[39m, [ [32mSymbol(q)[39m, [33m0[39m ] ], [32m"it's"[39m ]
+gen 70 {"showHidden":true,"compact":true}
+[ 12345678, -1.5, [length]: 2 ]
+gen 71 {"showHidden":true,"compact":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra:
+   E {
+     x: 1,
+     y: { z: 2 },
+     extra: E { x: 1, y: [Object], extra: Symbol(q), deep: 'e', [Symbol(cs)]: 'sym' },
+     deep: 'e',
+     [Symbol(cs)]: 'sym' },
+  deep: 'e',
+  [Symbol(cs)]: 'sym' }
+gen 72 {"showHidden":true,"depth":0}
+12345678
+gen 73 -
+[ "it's", E { x: 1, y: { z: 2 }, extra: null } ]
+gen 74 {"showHidden":true,"breakLength":40}
+[
+  undefined,
+  "it's",
+  [length]: 2
+]
+gen 77 {"showHidden":true,"getters":true}
+{
+  k: Symbol(q),
+  z: [
+    E {
+      x: 1,
+      y: [Object],
+      extra: 12345678,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    [ Symbol(q), null, [length]: 2 ],
+    [length]: 2
+  ]
+}
+gen 78 {"showHidden":true,"depth":0}
+''
+gen 79 {"showHidden":true,"breakLength":40}
+[ 10n, '', [length]: 2 ]
+gen 80 {"sorted":true,"colors":true}
+[32mSymbol(q)[39m
+gen 81 {"compact":false}
+[
+  [
+    [
+      Symbol(q),
+      10n
+    ],
+    E {
+      x: 1,
+      y: [Object],
+      extra: null
+    }
+  ],
+  undefined
+]
+gen 82 {"showHidden":true,"colors":true}
+[33m12345678[39m
+gen 83 {"showHidden":true,"compact":false}
+''
+gen 85 {"depth":0}
+10n
+gen 87 {"showHidden":true,"sorted":true}
+[
+  E {
+    [Symbol(cs)]: 'sym',
+    deep: 'e',
+    extra: [ true, null, [length]: 2 ],
+    x: 1,
+    y: { z: 2 }
+  },
+  E { [Symbol(cs)]: 'sym', deep: 'e', extra: true, x: 1, y: { z: 2 } },
+  [length]: 2
+]
+gen 88 {"showHidden":true,"depth":0}
+[ [Array], 0, [length]: 2 ]
+gen 89 {"showHidden":true,"depth":0}
+E { x: 1, y: [Object], extra: [Array], deep: 'e', [Symbol(cs)]: 'sym' }
+gen 90 {"depth":0}
+[ 10n, [Array] ]
+gen 91 {"depth":0}
+"it's"
+gen 92 {"showHidden":true}
+10n
+gen 93 {"depth":0}
+E { x: 1, y: [Object], extra: [Array] }
+gen 94 {"depth":0}
+E { x: 1, y: [Object], extra: '' }
+gen 95 {"showHidden":true,"sorted":true}
+E { [Symbol(cs)]: 'sym', deep: 'e', extra: 10n, x: 1, y: { z: 2 } }
+gen 96 {"sorted":true,"colors":true}
+[
+  [33m10n[39m,
+  E { extra: E { extra: [33mtrue[39m, x: [33m1[39m, y: [36m[Object][39m }, x: [33m1[39m, y: { z: [33m2[39m } }
+]
+gen 98 {"sorted":true,"colors":true}
+E { extra: [32m'str'[39m, x: [33m1[39m, y: { z: [33m2[39m } }
+gen 100 {"showHidden":true,"breakLength":40}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: E {
+    x: 1,
+    y: { z: 2 },
+    extra: null,
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 102 {"showHidden":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: [
+    [ true, 12345678, [length]: 2 ],
+    [ '', Symbol(q), [length]: 2 ],
+    [length]: 2
+  ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 103 {"showHidden":true,"breakLength":40}
+"it's"
+gen 104 {"showHidden":true,"compact":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra:
+   [ E { x: 1, y: [Object], extra: 0, deep: 'e', [Symbol(cs)]: 'sym' },
+     null,
+     [length]: 2 ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym' }
+gen 105 {"colors":true}
+E { x: [33m1[39m, y: { z: [33m2[39m }, extra: [33mtrue[39m }
+gen 106 {"showHidden":true,"compact":false}
+[
+  [
+    undefined,
+    '',
+    [length]: 2
+  ],
+  [
+    E {
+      x: 1,
+      y: [Object],
+      extra: undefined,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    E {
+      x: 1,
+      y: [Object],
+      extra: true,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    [length]: 2
+  ],
+  [length]: 2
+]
+gen 108 {"showHidden":true,"compact":false}
+[
+  12345678,
+  [
+    [
+      undefined,
+      true,
+      [length]: 2
+    ],
+    12345678,
+    [length]: 2
+  ],
+  [length]: 2
+]
+gen 109 {"showHidden":true,"sorted":true}
+[
+  0,
+  E {
+    [Symbol(cs)]: 'sym',
+    deep: 'e',
+    extra: E {
+      [Symbol(cs)]: 'sym',
+      deep: 'e',
+      extra: 12345678,
+      x: 1,
+      y: [Object]
+    },
+    x: 1,
+    y: { z: 2 }
+  },
+  [length]: 2
+]
+gen 113 {"showHidden":true,"getters":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: E {
+    x: 1,
+    y: { z: 2 },
+    extra: [ -1.5, 0, [length]: 2 ],
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 114 {"colors":true}
+[ [33m-1.5[39m, [ [33m12345678[39m, [ [33m0[39m, [90mundefined[39m ] ] ]
+gen 115 {"sorted":true,"colors":true}
+E { extra: E { extra: [33m0[39m, x: [33m1[39m, y: { z: [33m2[39m } }, x: [33m1[39m, y: { z: [33m2[39m } }
+gen 116 {"showHidden":true,"breakLength":40}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: true,
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 117 -
+Symbol(q)
+gen 118 {"showHidden":true,"breakLength":40}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: [
+    E {
+      x: 1,
+      y: [Object],
+      extra: 0,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    Symbol(q),
+    [length]: 2
+  ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 119 {"showHidden":true,"breakLength":40}
+10n
+gen 120 {"sorted":true,"colors":true}
+E { extra: [32m''[39m, x: [33m1[39m, y: { z: [33m2[39m } }
+gen 121 {"showHidden":true,"breakLength":40}
+[
+  E {
+    x: 1,
+    y: { z: 2 },
+    extra: '',
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  [
+    12345678,
+    "it's",
+    [length]: 2
+  ],
+  [length]: 2
+]
+gen 122 {"showHidden":true,"breakLength":40}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: Symbol(q),
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 124 {"sorted":true,"colors":true}
+E {
+  extra: [
+    E { extra: [90mundefined[39m, x: [33m1[39m, y: [36m[Object][39m },
+    E { extra: [32m"it's"[39m, x: [33m1[39m, y: [36m[Object][39m }
+  ],
+  x: [33m1[39m,
+  y: { z: [33m2[39m }
+}
+gen 126 {"showHidden":true,"colors":true}
+[
+  [
+    [ [32mSymbol(q)[39m, [1mnull[22m, [length]: [33m2[39m ],
+    [ [33mtrue[39m, [33m0[39m, [length]: [33m2[39m ],
+    [length]: [33m2[39m
+  ],
+  E {
+    x: [33m1[39m,
+    y: { z: [33m2[39m },
+    extra: E { x: [33m1[39m, y: [36m[Object][39m, extra: [33m0[39m, [2mdeep: [32m'e'[39m[22m, [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m },
+    [2mdeep: [32m'e'[39m[22m,
+    [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m
+  },
+  [length]: [33m2[39m
+]
+gen 127 -
+E { x: 1, y: { z: 2 }, extra: true }
+gen 128 {"showHidden":true,"compact":false}
+[
+  E {
+    x: 1,
+    y: {
+      z: 2
+    },
+    extra: "it's",
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  [
+    -1.5,
+    E {
+      x: 1,
+      y: [Object],
+      extra: "it's",
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    [length]: 2
+  ],
+  [length]: 2
+]
+gen 129 {"compact":false}
+[
+  undefined,
+  E {
+    x: 1,
+    y: {
+      z: 2
+    },
+    extra: E {
+      x: 1,
+      y: [Object],
+      extra: 10n
+    }
+  }
+]
+gen 130 {"showHidden":true,"getters":true}
+[
+  [
+    E {
+      x: 1,
+      y: [Object],
+      extra: undefined,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    [ 10n, 10n, [length]: 2 ],
+    [length]: 2
+  ],
+  E {
+    x: 1,
+    y: { z: 2 },
+    extra: [ 10n, 'str', [length]: 2 ],
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  [length]: 2
+]
+gen 131 -
+[ E { x: 1, y: { z: 2 }, extra: 10n }, undefined ]
+gen 133 {"showHidden":true,"depth":0}
+10n
+gen 134 {"sorted":true,"colors":true}
+E {
+  extra: E { extra: [ [33m12345678[39m, [32m'str'[39m ], x: [33m1[39m, y: { z: [33m2[39m } },
+  x: [33m1[39m,
+  y: { z: [33m2[39m }
+}
+gen 135 {"showHidden":true,"breakLength":40}
+[
+  E {
+    x: 1,
+    y: { z: 2 },
+    extra: [
+      null,
+      'str',
+      [length]: 2
+    ],
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  E {
+    x: 1,
+    y: { z: 2 },
+    extra: E {
+      x: 1,
+      y: [Object],
+      extra: "it's",
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  [length]: 2
+]
+gen 136 {"showHidden":true,"sorted":true}
+[
+  [
+    0,
+    E {
+      [Symbol(cs)]: 'sym',
+      deep: 'e',
+      extra: 12345678,
+      x: 1,
+      y: [Object]
+    },
+    [length]: 2
+  ],
+  E {
+    [Symbol(cs)]: 'sym',
+    deep: 'e',
+    extra: E {
+      [Symbol(cs)]: 'sym',
+      deep: 'e',
+      extra: 'str',
+      x: 1,
+      y: [Object]
+    },
+    x: 1,
+    y: { z: 2 }
+  },
+  [length]: 2
+]
+gen 137 {"colors":true}
+E { x: [33m1[39m, y: { z: [33m2[39m }, extra: [ [32m"it's"[39m, [33m10n[39m ] }
+gen 139 {"depth":0}
+[ [E], "it's" ]
+gen 141 {"showHidden":true,"colors":true}
+[32mSymbol(q)[39m
+gen 142 {"showHidden":true,"getters":true}
+[
+  -1.5,
+  E {
+    x: 1,
+    y: { z: 2 },
+    extra: E {
+      x: 1,
+      y: [Object],
+      extra: true,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  [length]: 2
+]
+gen 143 {"sorted":true,"colors":true}
+[ [33mtrue[39m, E { extra: [33mtrue[39m, x: [33m1[39m, y: { z: [33m2[39m } } ]
+gen 146 {"showHidden":true,"compact":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: [ 'str', [ "it's", 0, [length]: 2 ], [length]: 2 ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym' }
+gen 147 {"showHidden":true,"compact":false}
+null
+gen 148 {"showHidden":true,"compact":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra:
+   E {
+     x: 1,
+     y: { z: 2 },
+     extra: [ null, 'str', [length]: 2 ],
+     deep: 'e',
+     [Symbol(cs)]: 'sym' },
+  deep: 'e',
+  [Symbol(cs)]: 'sym' }
+gen 149 {"showHidden":true,"compact":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: [ [ undefined, true, [length]: 2 ], [ -1.5, '', [length]: 2 ], [length]: 2 ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym' }
+gen 150 -
+E { x: 1, y: { z: 2 }, extra: '' }
+gen 151 {"sorted":true,"colors":true}
+[ [33m10n[39m, [1mnull[22m ]
+gen 152 {"sorted":true,"colors":true}
+[90mundefined[39m
+gen 153 {"showHidden":true}
+[
+  E {
+    x: 1,
+    y: { z: 2 },
+    extra: E {
+      x: 1,
+      y: [Object],
+      extra: -1.5,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  '',
+  [length]: 2
+]
+gen 154 {"sorted":true,"colors":true}
+[ [33m0[39m, [ [90mundefined[39m, [ [32m''[39m, [32m"it's"[39m ] ] ]
+gen 156 {"showHidden":true,"getters":true}
+[
+  [
+    [ 'str', 12345678, [length]: 2 ],
+    [ 12345678, -1.5, [length]: 2 ],
+    [length]: 2
+  ],
+  [ null, [ 10n, 'str', [length]: 2 ], [length]: 2 ],
+  [length]: 2
+]
+gen 157 {"showHidden":true,"compact":false}
+E {
+  x: 1,
+  y: {
+    z: 2
+  },
+  extra: [
+    E {
+      x: 1,
+      y: [Object],
+      extra: 'str',
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    E {
+      x: 1,
+      y: [Object],
+      extra: 0,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    [length]: 2
+  ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 158 {"colors":true}
+E {
+  x: [33m1[39m,
+  y: { z: [33m2[39m },
+  extra: [ [90mundefined[39m, E { x: [33m1[39m, y: [36m[Object][39m, extra: [33m10n[39m } ]
+}
+gen 159 {"colors":true}
+[
+  [ E { x: [33m1[39m, y: [36m[Object][39m, extra: [33m0[39m }, [32mSymbol(q)[39m ],
+  E { x: [33m1[39m, y: { z: [33m2[39m }, extra: [ [32m'str'[39m, [1mnull[22m ] }
+]
+gen 160 {"colors":true}
+E { x: [33m1[39m, y: { z: [33m2[39m }, extra: [ [1mnull[22m, [ [33m-1.5[39m, [32m'str'[39m ] ] }
+gen 161 {"compact":false}
+12345678
+gen 162 {"showHidden":true,"colors":true}
+[32m''[39m
+gen 163 {"sorted":true,"colors":true}
+E { extra: [32m''[39m, x: [33m1[39m, y: { z: [33m2[39m } }
+gen 164 {"showHidden":true,"breakLength":40}
+[
+  12345678,
+  undefined,
+  [length]: 2
+]
+gen 165 {"compact":false}
+Symbol(q)
+gen 166 {"showHidden":true,"colors":true}
+[33m0[39m
+gen 167 {"compact":false}
+E {
+  x: 1,
+  y: {
+    z: 2
+  },
+  extra: null
+}
+gen 168 {"showHidden":true}
+'str'
+gen 169 {"colors":true}
+[
+  E { x: [33m1[39m, y: { z: [33m2[39m }, extra: [ [33mtrue[39m, [33m0[39m ] },
+  E { x: [33m1[39m, y: { z: [33m2[39m }, extra: [32m'str'[39m }
+]
+gen 170 {"showHidden":true,"compact":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: [ [ Symbol(q), undefined, [length]: 2 ], '', [length]: 2 ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym' }
+gen 171 {"colors":true}
+[ [32m''[39m, [ [ [33m12345678[39m, [33m-1.5[39m ], [32mSymbol(q)[39m ] ]
+gen 172 {"showHidden":true,"sorted":true}
+E {
+  [Symbol(cs)]: 'sym',
+  deep: 'e',
+  extra: E {
+    [Symbol(cs)]: 'sym',
+    deep: 'e',
+    extra: [ 12345678, -1.5, [length]: 2 ],
+    x: 1,
+    y: { z: 2 }
+  },
+  x: 1,
+  y: { z: 2 }
+}
+gen 173 {"showHidden":true,"depth":0}
+E { x: 1, y: [Object], extra: [E], deep: 'e', [Symbol(cs)]: 'sym' }
+gen 174 {"showHidden":true,"sorted":true}
+"it's"
+gen 176 {"sorted":true,"colors":true}
+[33m12345678[39m
+gen 178 {"showHidden":true,"colors":true}
+[32mSymbol(q)[39m
+gen 180 -
+E { x: 1, y: { z: 2 }, extra: [ [ 10n, 0 ], 12345678 ] }
+gen 181 {"showHidden":true,"sorted":true}
+E {
+  [Symbol(cs)]: 'sym',
+  deep: 'e',
+  extra: E {
+    [Symbol(cs)]: 'sym',
+    deep: 'e',
+    extra: [ true, -1.5, [length]: 2 ],
+    x: 1,
+    y: { z: 2 }
+  },
+  x: 1,
+  y: { z: 2 }
+}
+gen 182 {"depth":0}
+E { x: 1, y: [Object], extra: [Array] }
+gen 183 {"sorted":true,"colors":true}
+[
+  E { extra: [1mnull[22m, x: [33m1[39m, y: { z: [33m2[39m } },
+  [ [33mtrue[39m, E { extra: [33m0[39m, x: [33m1[39m, y: [36m[Object][39m } ]
+]
+gen 185 {"showHidden":true,"sorted":true}
+E { [Symbol(cs)]: 'sym', deep: 'e', extra: 'str', x: 1, y: { z: 2 } }
+gen 186 {"showHidden":true,"breakLength":40}
+[
+  E {
+    x: 1,
+    y: { z: 2 },
+    extra: [
+      10n,
+      undefined,
+      [length]: 2
+    ],
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  [
+    E {
+      x: 1,
+      y: [Object],
+      extra: 'str',
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    [
+      Symbol(q),
+      -1.5,
+      [length]: 2
+    ],
+    [length]: 2
+  ],
+  [length]: 2
+]
+gen 187 {"colors":true}
+[ [32m''[39m, [ [32m"it's"[39m, [1mnull[22m ] ]
+gen 188 {"showHidden":true,"compact":false}
+true
+gen 190 {"showHidden":true,"sorted":true}
+0
+gen 191 {"showHidden":true,"compact":false}
+E {
+  x: 1,
+  y: {
+    z: 2
+  },
+  extra: [
+    true,
+    E {
+      x: 1,
+      y: [Object],
+      extra: Symbol(q),
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    [length]: 2
+  ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 193 {"showHidden":true,"depth":0}
+E { x: 1, y: [Object], extra: [E], deep: 'e', [Symbol(cs)]: 'sym' }
+gen 195 {"showHidden":true,"breakLength":40}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: [
+    0,
+    E {
+      x: 1,
+      y: [Object],
+      extra: "it's",
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    [length]: 2
+  ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 196 {"showHidden":true,"compact":true}
+E { x: 1, y: { z: 2 }, extra: '', deep: 'e', [Symbol(cs)]: 'sym' }
+gen 197 {"showHidden":true,"breakLength":40}
+10n
+gen 198 {"showHidden":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: E {
+    x: 1,
+    y: { z: 2 },
+    extra: E {
+      x: 1,
+      y: [Object],
+      extra: true,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 199 {"colors":true}
+E {
+  x: [33m1[39m,
+  y: { z: [33m2[39m },
+  extra: [ [ [32m'str'[39m, [33m-1.5[39m ], [ [32mSymbol(q)[39m, [1mnull[22m ] ]
+}
+gen 200 {"sorted":true,"colors":true}
+[32mSymbol(q)[39m
+gen 201 {"showHidden":true,"colors":true}
+E {
+  x: [33m1[39m,
+  y: { z: [33m2[39m },
+  extra: [ [ [33m-1.5[39m, [32m"it's"[39m, [length]: [33m2[39m ], [33m10n[39m, [length]: [33m2[39m ],
+  [2mdeep: [32m'e'[39m[22m,
+  [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m
+}
+gen 202 {"compact":false}
+-1.5
+gen 203 {"showHidden":true,"breakLength":40}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: E {
+    x: 1,
+    y: { z: 2 },
+    extra: [ -1.5, -1.5, [length]: 2 ],
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 204 -
+[ -1.5, "it's" ]
+gen 205 {"showHidden":true,"depth":0}
+12345678
+gen 206 {"showHidden":true,"getters":true}
+12345678
+gen 207 -
+"it's"
+gen 208 {"showHidden":true,"compact":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra:
+   [ E { x: 1, y: [Object], extra: -1.5, deep: 'e', [Symbol(cs)]: 'sym' },
+     [ 10n, 'str', [length]: 2 ],
+     [length]: 2 ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym' }
+gen 209 {"showHidden":true,"compact":true}
+Symbol(q)
+gen 210 {"showHidden":true,"getters":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: [
+    '',
+    E {
+      x: 1,
+      y: [Object],
+      extra: 12345678,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    [length]: 2
+  ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 211 {"showHidden":true,"breakLength":40}
+[ null, -1.5, [length]: 2 ]
+gen 213 {"showHidden":true,"getters":true}
+[
+  E {
+    x: 1,
+    y: { z: 2 },
+    extra: [ 'str', '', [length]: 2 ],
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  [ [ undefined, undefined, [length]: 2 ], null, [length]: 2 ],
+  [length]: 2
+]
+gen 214 {"showHidden":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: [ -1.5, "it's", [length]: 2 ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 215 {"depth":0}
+E { x: 1, y: [Object], extra: [Array] }
+gen 216 {"sorted":true,"colors":true}
+E {
+  extra: E { extra: [ [32m"it's"[39m, [1mnull[22m ], x: [33m1[39m, y: { z: [33m2[39m } },
+  x: [33m1[39m,
+  y: { z: [33m2[39m }
+}
+gen 217 {"showHidden":true,"compact":false}
+E {
+  x: 1,
+  y: {
+    z: 2
+  },
+  extra: [
+    Symbol(q),
+    "it's",
+    [length]: 2
+  ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 218 {"showHidden":true,"breakLength":40}
+undefined
+gen 219 {"colors":true}
+E {
+  x: [33m1[39m,
+  y: { z: [33m2[39m },
+  extra: { k: [ [33m0[39m, [33m10n[39m ], z: E { x: [33m1[39m, y: [36m[Object][39m, extra: [33m10n[39m } }
+}
+gen 220 {"compact":false}
+[
+  E {
+    x: 1,
+    y: {
+      z: 2
+    },
+    extra: [
+      true,
+      true
+    ]
+  },
+  E {
+    x: 1,
+    y: {
+      z: 2
+    },
+    extra: [
+      "it's",
+      undefined
+    ]
+  }
+]
+gen 221 {"depth":0}
+true
+gen 222 {"showHidden":true,"getters":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: [ null, Symbol(q), [length]: 2 ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 223 {"colors":true}
+[ [33m10n[39m, [ [32mSymbol(q)[39m, [32mSymbol(q)[39m ] ]
+gen 225 {"showHidden":true,"colors":true}
+[
+  E {
+    x: [33m1[39m,
+    y: { z: [33m2[39m },
+    extra: E {
+      x: [33m1[39m,
+      y: [36m[Object][39m,
+      extra: [32mSymbol(q)[39m,
+      [2mdeep: [32m'e'[39m[22m,
+      [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m
+    },
+    [2mdeep: [32m'e'[39m[22m,
+    [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m
+  },
+  [
+    [ [90mundefined[39m, [32m'str'[39m, [length]: [33m2[39m ],
+    E {
+      x: [33m1[39m,
+      y: [36m[Object][39m,
+      extra: [33mtrue[39m,
+      [2mdeep: [32m'e'[39m[22m,
+      [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m
+    },
+    [length]: [33m2[39m
+  ],
+  [length]: [33m2[39m
+]
+gen 227 {"showHidden":true,"breakLength":40}
+undefined
+gen 228 {"showHidden":true,"sorted":true}
+[
+  undefined,
+  [
+    [ -1.5, true, [length]: 2 ],
+    [ 12345678, undefined, [length]: 2 ],
+    [length]: 2
+  ],
+  [length]: 2
+]
+gen 229 {"colors":true}
+[32mSymbol(q)[39m
+gen 230 {"showHidden":true,"depth":0}
+10n
+gen 231 {"showHidden":true,"compact":false}
+E {
+  x: 1,
+  y: {
+    z: 2
+  },
+  extra: 0,
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 232 {"colors":true}
+[32m'str'[39m
+gen 233 {"compact":false}
+E {
+  x: 1,
+  y: {
+    z: 2
+  },
+  extra: 0
+}
+gen 234 {"depth":0}
+[ '', 10n ]
+gen 235 {"showHidden":true,"depth":0}
+E { x: 1, y: [Object], extra: [E], deep: 'e', [Symbol(cs)]: 'sym' }
+gen 236 {"colors":true}
+[ [33m12345678[39m, [33mtrue[39m ]
+gen 237 -
+E { x: 1, y: { z: 2 }, extra: [ 0, 'str' ] }
+gen 239 {"showHidden":true,"depth":0}
+Symbol(q)
+gen 240 {"showHidden":true}
+[
+  E {
+    x: 1,
+    y: { z: 2 },
+    extra: E { x: 1, y: [Object], extra: '', deep: 'e', [Symbol(cs)]: 'sym' },
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  [
+    [ undefined, null, [length]: 2 ],
+    [ null, 0, [length]: 2 ],
+    [length]: 2
+  ],
+  [length]: 2
+]
+gen 241 {"showHidden":true,"compact":true}
+-1.5
+gen 242 {"showHidden":true,"compact":false}
+E {
+  x: 1,
+  y: {
+    z: 2
+  },
+  extra: null,
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 243 {"showHidden":true,"breakLength":40}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: E {
+    x: 1,
+    y: { z: 2 },
+    extra: 12345678,
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 244 {"sorted":true,"colors":true}
+E {
+  extra: [ E { extra: [33mtrue[39m, x: [33m1[39m, y: [36m[Object][39m }, [ [32m'str'[39m, [33m-1.5[39m ] ],
+  x: [33m1[39m,
+  y: { z: [33m2[39m }
+}
+gen 246 {"showHidden":true}
+[ -1.5, Symbol(q), [length]: 2 ]
+gen 247 {"showHidden":true,"colors":true}
+[90mundefined[39m
+gen 248 {"showHidden":true,"colors":true}
+[
+  [ [ [32mSymbol(q)[39m, [32m''[39m, [length]: [33m2[39m ], [1mnull[22m, [length]: [33m2[39m ],
+  E {
+    x: [33m1[39m,
+    y: { z: [33m2[39m },
+    extra: E {
+      x: [33m1[39m,
+      y: [36m[Object][39m,
+      extra: [33mtrue[39m,
+      [2mdeep: [32m'e'[39m[22m,
+      [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m
+    },
+    [2mdeep: [32m'e'[39m[22m,
+    [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m
+  },
+  [length]: [33m2[39m
+]
+gen 249 {"showHidden":true}
+[
+  '',
+  [
+    E {
+      x: 1,
+      y: [Object],
+      extra: 12345678,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    E {
+      x: 1,
+      y: [Object],
+      extra: undefined,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    [length]: 2
+  ],
+  [length]: 2
+]
+gen 250 {"showHidden":true,"compact":true}
+''
+gen 251 {"showHidden":true,"getters":true}
+[
+  [
+    E {
+      x: 1,
+      y: [Object],
+      extra: true,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    10n,
+    [length]: 2
+  ],
+  E { x: 1, y: { z: 2 }, extra: 10n, deep: 'e', [Symbol(cs)]: 'sym' },
+  [length]: 2
+]
+gen 252 {"showHidden":true}
+[
+  [ [ -1.5, "it's", [length]: 2 ], 12345678, [length]: 2 ],
+  [
+    Symbol(q),
+    E {
+      x: 1,
+      y: [Object],
+      extra: 12345678,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    [length]: 2
+  ],
+  [length]: 2
+]
+gen 253 {"sorted":true,"colors":true}
+[33m-1.5[39m
+gen 254 {"showHidden":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: undefined,
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 255 {"showHidden":true,"compact":true}
+'str'
+gen 256 {"depth":0}
+E { x: 1, y: [Object], extra: [Array] }
+gen 257 {"showHidden":true,"depth":0}
+Symbol(q)
+gen 258 {"showHidden":true,"depth":0}
+[ [E], [E], [length]: 2 ]
+gen 259 {"colors":true}
+E {
+  x: [33m1[39m,
+  y: { z: [33m2[39m },
+  extra: E { x: [33m1[39m, y: { z: [33m2[39m }, extra: [ [33m10n[39m, [33m10n[39m ] }
+}
+gen 260 {"compact":false}
+null
+gen 261 {"sorted":true,"colors":true}
+E {
+  extra: E {
+    extra: E { extra: [90mundefined[39m, x: [33m1[39m, y: [36m[Object][39m },
+    x: [33m1[39m,
+    y: { z: [33m2[39m }
+  },
+  x: [33m1[39m,
+  y: { z: [33m2[39m }
+}
+gen 264 {"showHidden":true,"compact":false}
+[
+  [
+    [
+      true,
+      null,
+      [length]: 2
+    ],
+    [
+      12345678,
+      -1.5,
+      [length]: 2
+    ],
+    [length]: 2
+  ],
+  [
+    E {
+      x: 1,
+      y: [Object],
+      extra: true,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    E {
+      x: 1,
+      y: [Object],
+      extra: '',
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    [length]: 2
+  ],
+  [length]: 2
+]
+gen 266 {"showHidden":true,"compact":true}
+0
+gen 267 -
+0
+gen 268 {"showHidden":true,"colors":true}
+E {
+  x: [33m1[39m,
+  y: { z: [33m2[39m },
+  extra: E {
+    x: [33m1[39m,
+    y: { z: [33m2[39m },
+    extra: [ [33m0[39m, [90mundefined[39m, [length]: [33m2[39m ],
+    [2mdeep: [32m'e'[39m[22m,
+    [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m
+  },
+  [2mdeep: [32m'e'[39m[22m,
+  [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m
+}
+gen 269 {"colors":true}
+[32m"it's"[39m
+gen 271 {"showHidden":true,"colors":true}
+E {
+  x: [33m1[39m,
+  y: { z: [33m2[39m },
+  extra: [
+    [ [33m10n[39m, [1mnull[22m, [length]: [33m2[39m ],
+    E {
+      x: [33m1[39m,
+      y: [36m[Object][39m,
+      extra: [32m"it's"[39m,
+      [2mdeep: [32m'e'[39m[22m,
+      [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m
+    },
+    [length]: [33m2[39m
+  ],
+  [2mdeep: [32m'e'[39m[22m,
+  [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m
+}
+gen 272 {"depth":0}
+E { x: 1, y: [Object], extra: [E] }
+gen 273 {"showHidden":true}
+[
+  E {
+    x: 1,
+    y: { z: 2 },
+    extra: [ "it's", '', [length]: 2 ],
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  '',
+  [length]: 2
+]
+gen 274 {"showHidden":true,"compact":false}
+E {
+  x: 1,
+  y: {
+    z: 2
+  },
+  extra: E {
+    x: 1,
+    y: {
+      z: 2
+    },
+    extra: -1.5,
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 275 {"showHidden":true,"sorted":true}
+[
+  null,
+  E { [Symbol(cs)]: 'sym', deep: 'e', extra: -1.5, x: 1, y: { z: 2 } },
+  [length]: 2
+]
+gen 276 {"showHidden":true,"breakLength":40}
+[
+  -1.5,
+  E {
+    x: 1,
+    y: { z: 2 },
+    extra: undefined,
+    deep: 'e',
+    [Symbol(cs)]: 'sym'
+  },
+  [length]: 2
+]
+gen 277 {"showHidden":true,"sorted":true}
+E {
+  [Symbol(cs)]: 'sym',
+  deep: 'e',
+  extra: E { [Symbol(cs)]: 'sym', deep: 'e', extra: 10n, x: 1, y: { z: 2 } },
+  x: 1,
+  y: { z: 2 }
+}
+gen 278 {"depth":0}
+E { x: 1, y: [Object], extra: [Array] }
+gen 279 {"showHidden":true,"compact":true}
+[ 0, 'str', [length]: 2 ]
+gen 280 {"showHidden":true}
+E {
+  x: 1,
+  y: { z: 2 },
+  extra: [ true, [ 'str', "it's", [length]: 2 ], [length]: 2 ],
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+gen 281 -
+-1.5
+gen 282 -
+"it's"
+gen 283 {"sorted":true,"colors":true}
+[
+  E { extra: [32m'str'[39m, x: [33m1[39m, y: { z: [33m2[39m } },
+  E { extra: [ [32mSymbol(q)[39m, [1mnull[22m ], x: [33m1[39m, y: { z: [33m2[39m } }
+]
+gen 284 {"showHidden":true,"breakLength":40}
+Symbol(q)
+gen 285 -
+[
+  [
+    E { x: 1, y: [Object], extra: 0 },
+    E { x: 1, y: [Object], extra: Symbol(q) }
+  ],
+  Symbol(q)
+]
+gen 287 {"depth":0}
+undefined
+gen 288 {"showHidden":true,"sorted":true}
+E { [Symbol(cs)]: 'sym', deep: 'e', extra: 0, x: 1, y: { z: 2 } }
+gen 289 {"showHidden":true,"getters":true}
+10n
+gen 290 {"compact":false}
+[
+  E {
+    x: 1,
+    y: {
+      z: 2
+    },
+    extra: [
+      '',
+      12345678
+    ]
+  },
+  ''
+]
+gen 291 {"showHidden":true,"sorted":true}
+12345678
+gen 292 {"showHidden":true,"compact":true}
+[ [ [ '', '', [length]: 2 ], [ -1.5, null, [length]: 2 ], [length]: 2 ],
+  [ [ null, undefined, [length]: 2 ], undefined, [length]: 2 ],
+  [length]: 2 ]
+gen 293 {"showHidden":true,"compact":true}
+[ E {
+    x: 1,
+    y: { z: 2 },
+    extra: E { x: 1, y: [Object], extra: undefined, deep: 'e', [Symbol(cs)]: 'sym' },
+    deep: 'e',
+    [Symbol(cs)]: 'sym' },
+  undefined,
+  [length]: 2 ]
+gen 294 {"colors":true}
+[32m''[39m
+gen 295 {"showHidden":true}
+E { x: 1, y: { z: 2 }, extra: 0, deep: 'e', [Symbol(cs)]: 'sym' }
+gen 296 {"colors":true}
+E {
+  x: [33m1[39m,
+  y: { z: [33m2[39m },
+  extra: E {
+    x: [33m1[39m,
+    y: { z: [33m2[39m },
+    extra: E { x: [33m1[39m, y: [36m[Object][39m, extra: [32mSymbol(q)[39m }
+  }
+}
+gen 297 {"showHidden":true,"breakLength":40}
+[
+  [
+    [ 0, null, [length]: 2 ],
+    E {
+      x: 1,
+      y: [Object],
+      extra: null,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    [length]: 2
+  ],
+  [
+    E {
+      x: 1,
+      y: [Object],
+      extra: true,
+      deep: 'e',
+      [Symbol(cs)]: 'sym'
+    },
+    [ '', 10n, [length]: 2 ],
+    [length]: 2
+  ],
+  [length]: 2
+]
+gen 298 {"depth":0}
+[ -1.5, 0 ]
+gen 299 {"showHidden":true,"sorted":true}
+[
+  E {
+    [Symbol(cs)]: 'sym',
+    deep: 'e',
+    extra: [ 'str', 10n, [length]: 2 ],
+    x: 1,
+    y: { z: 2 }
+  },
+  [
+    [ 0, Symbol(q), [length]: 2 ],
+    E { [Symbol(cs)]: 'sym', deep: 'e', extra: 0, x: 1, y: [Object] },
+    [length]: 2
+  ],
+  [length]: 2
+]
+<ref *1> [Function: f] {
+  [length]: 0,
+  [name]: 'f',
+  [prototype]: { [constructor]: [Circular *1] },
+  a: { b: 2 },
+  z: 1
+}
+[36m<ref *1>[39m { [Function: f]
+  [length]: [33m0[39m,
+  [name]: [32m'f'[39m,
+  [prototype]: { [constructor]: [36m[Circular *1][39m },
+  z: [33m1[39m,
+  a: { b: [33m2[39m } }
+<ref *1> [class S] {
+  [length]: 0,
+  [name]: 'S',
+  [prototype]: { [constructor]: [Circular *1] },
+  n: 5,
+  o: { p: 1 }
+}
+<ref *1> [class T extends S] {
+  [length]: 0,
+  [name]: 'T',
+  [prototype]: S { [constructor]: [Circular *1] },
+  n: 5,
+  o: { p: 1 }
+}
+T {}
+Error: top
+    at a (/x.js:1:1) {
+  [stack]: [Getter/Setter],
+  [message]: 'top',
+  [cause]: TypeError: inner
+      at b (/y.js:2:2) {
+    [stack]: [Getter/Setter],
+    [message]: 'inner'
+  }
+}
+AggregateError: many
+    at c (/z.js:3:3) {
+  [stack]: [Getter/Setter],
+  [message]: 'many',
+  [errors]: [
+    Error: one
+        at d (/w.js:4:4) {
+      [stack]: [Getter/Setter],
+      [message]: 'one'
+    },
+    [length]: 1
+  ]
+}
+U8(2) [Uint8Array] [
+  0,
+  0,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 2,
+  [byteLength]: 2,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 2 }
+]
+<Buffer 68 69>
+{ own: 1, a: [Getter], b: [Setter] }
+{ own: 1, a: [Getter: 1], b: [Setter] }
+[ [Map Entries] { [ 1, [Object] ] } ]
+[Set Iterator] {
+  0,
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15,
+  16,
+  17,
+  18,
+  19,
+  20,
+  21,
+  22,
+  23,
+  24,
+  25,
+  26,
+  27,
+  28,
+  29,
+  30,
+  31,
+  32,
+  33,
+  34,
+  35,
+  36,
+  37,
+  38,
+  39,
+  40,
+  41,
+  42,
+  43,
+  44,
+  45,
+  46,
+  47,
+  48,
+  49,
+  50,
+  51,
+  52,
+  53,
+  54,
+  55,
+  56,
+  57,
+  58,
+  59,
+  60,
+  61,
+  62,
+  63,
+  64,
+  65,
+  66,
+  67,
+  68,
+  69,
+  70,
+  71,
+  72,
+  73,
+  74,
+  75,
+  76,
+  77,
+  78,
+  79,
+  80,
+  81,
+  82,
+  83,
+  84,
+  85,
+  86,
+  87,
+  88,
+  89,
+  90,
+  91,
+  92,
+  93,
+  94,
+  95,
+  96,
+  97,
+  98,
+  99,
+  ... 20 more items
+}
+[Map Entries] {
+  [
+    0,
+    'v0'
+  ],
+  [
+    1,
+    'v1'
+  ],
+  [
+    2,
+    'v2'
+  ],
+  [
+    3,
+    'v3'
+  ],
+  [
+    4,
+    'v4'
+  ],
+  [
+    5,
+    'v5'
+  ],
+  [
+    6,
+    'v6'
+  ],
+  [
+    7,
+    'v7'
+  ]
+}
+[Map Entries] { [ 3, 4 ] }
+[Set Iterator] {  }
+ArrayBuffer {
+  [Uint8Contents]: <00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ... 100 more bytes>,
+  byteLength: 200
+}
+ArrayBuffer { [Uint8Contents]: <>, byteLength: 0 }
+DataView {
+  byteLength: 0,
+  byteOffset: 0,
+  buffer: ArrayBuffer { [Uint8Contents]: <>, byteLength: 0 }
+}
+ArrayBuffer { [Uint8Contents]: < ... 3 more bytes>, byteLength: 3 }
+ArrayBuffer { [Uint8Contents]: <00 ... 2 more bytes>, byteLength: 3 }
+[ [ArrayBuffer], [Uint8Array], [length]: 2 ]
+ArrayBuffer { [Uint8Contents]: <00 00>, byteLength: 2, tag: 1 }
+WeakSet { [ 3, [length]: 1 ], { a: 1 }, { b: 2 } }
+WeakSet { [ [33m3[39m, [length]: [33m1[39m ], { a: [33m1[39m }, { b: [33m2[39m } }
+[31m/x\/y\n[z]/gimsuy[39m
+/(?:)/ { [lastIndex]: 0 }
+/q/ { [Symbol(s)]: 1 }
+/q/ { [lastIndex]: 0, [Symbol(s)]: 1 }
+R2 /a/g
+R2 /a/g { [lastIndex]: 0 }
+[RegExp: null prototype] /n/
+[
+  <ref *1> [Function: strict] {
+    [length]: 0,
+    [name]: 'strict',
+    [prototype]: { [constructor]: [Circular *1] }
+  },
+  [AsyncFunction (anonymous)] {
+    [length]: 0,
+    [name]: '',
+    [Symbol(Symbol.toStringTag)]: 'AsyncFunction'
+  },
+  [GeneratorFunction (anonymous)] {
+    [length]: 0,
+    [name]: '',
+    [prototype]: Object [Generator] { [Symbol(Symbol.toStringTag)]: 'Generator' },
+    [Symbol(Symbol.toStringTag)]: 'GeneratorFunction'
+  },
+  <ref *2> [class (anonymous)] {
+    [length]: 0,
+    [name]: '',
+    [prototype]: { [constructor]: [Circular *2] }
+  },
+  [Function: max] { [length]: 2, [name]: 'max' },
+  [Function: bound f] { [length]: 0, [name]: 'bound f' },
+  [length]: 6
+]
+{ f: [Function] }
+<ref *1> [Function: anonymous] {
+  [length]: 1,
+  [name]: 'anonymous',
+  [arguments]: null,
+  [caller]: null,
+  [prototype]: { [constructor]: [Circular *1] }
+}
+<ref *1> [Function (anonymous)] {
+  [length]: 0,
+  [prototype]: { [constructor]: [Circular *1] }
+}
+[Object: null prototype] { [x]: 1 }
+Q(0) [Map] { [q]: [Getter] }
+P [Promise] { <pending> }

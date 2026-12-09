@@ -99,3 +99,109 @@ console.log(util.inspect(values, { showHidden: true, depth: 3, breakLength: 120 
 console.log(util.inspect([values.a, values.b, [values.ab, values.dv]], { showHidden: true, colors: true, compact: 1 }));
 console.log(util.inspect({ wm, ws }, { showHidden: true, sorted: true }));
 console.log(util.inspect(new Map([[re, ab]]), { colors: true }));
+
+// Generated trees of these kinds under random option sets. The seed may be
+// given as the first argument (for differential runs against Node); the
+// recorded output is that of the default seed.
+let seed = +(process.argv[2] || 4242);
+const N = +(process.argv[3] || 300);
+function rnd(n) { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; }
+const leaves = [0, -1.5, 12345678, 'str', "it's", '', null, undefined, true, 10n, Symbol('q')];
+const kinds = Object.values(values);
+function gen(d) {
+  const r = rnd(d > 2 ? 4 : 12);
+  if (r < 3) return leaves[rnd(leaves.length)];
+  if (r === 3) return kinds[rnd(kinds.length)];
+  if (r === 4) return [gen(d + 1), gen(d + 1)];
+  if (r === 5) return { k: gen(d + 1), [rnd(2) ? 'x y' : 'z']: gen(d + 1) };
+  if (r === 6) return new Map([[gen(d + 1), gen(d + 1)]]).entries();
+  if (r === 7) return new Set([gen(d + 1), gen(d + 1), 3]).values();
+  if (r === 8) {
+    const o = new (rnd(2) ? A : E)();
+    o.extra = gen(d + 1);
+    return o;
+  }
+  if (r === 9) {
+    const w = new WeakMap();
+    w.set(rnd(2) ? {} : k1, gen(d + 1));
+    return w;
+  }
+  if (r === 10) {
+    const b = new ArrayBuffer(rnd(130));
+    return rnd(2) ? b : new DataView(b);
+  }
+  const rx = new RegExp('a' + 'b'.repeat(rnd(3)), ['', 'g', 'imsy', 'dgu'][rnd(4)]);
+  if (rnd(3) === 0) rx.tag = gen(d + 1);
+  return rx;
+}
+for (let i = 0; i < N; i++) {
+  const v = gen(0);
+  const o = opts[rnd(opts.length)];
+  // (Which of a weak collection's entries come first is V8's hash order.)
+  if (o && o.maxArrayLength) continue;
+  console.log('gen', i, JSON.stringify(o) || '-');
+  console.log(util.inspect(v, o));
+}
+
+// Hand-picked: sorted / colored / compact functions, static class fields,
+// errors with a cause or errors, typed array subclasses, Buffers, `getters`
+// modes over inherited accessors, started and finished iterators, buffers
+// at `maxArrayLength`, a null-prototype RegExp, a `new Function`, a function
+// whose `name` was deleted.
+{
+  const I = (v, o) => console.log(util.inspect(v, o));
+  function f() {}
+  f.z = 1; f.a = { b: 2 };
+  I(f, { showHidden: true, sorted: true });
+  I(f, { showHidden: true, colors: true, compact: true });
+  class S { static n = 5; static o = { p: 1 }; }
+  class T extends S {}
+  I(S, { showHidden: true }); I(T, { showHidden: true });
+  I(new T(), { showHidden: true });
+  const e = new Error('top', { cause: new TypeError('inner') });
+  e.stack = 'Error: top\n    at a (/x.js:1:1)';
+  e.cause.stack = 'TypeError: inner\n    at b (/y.js:2:2)';
+  I(e, { showHidden: true });
+  const ag = new AggregateError([new Error('one')], 'many');
+  ag.stack = 'AggregateError: many\n    at c (/z.js:3:3)';
+  ag.errors[0].stack = 'Error: one\n    at d (/w.js:4:4)';
+  I(ag, { showHidden: true });
+  class U8 extends Uint8Array {}
+  I(new U8(2), { showHidden: true });
+  I(Buffer.from('hi'), { showHidden: true });
+  const g = { get a() { return 1; }, set b(v) {} };
+  const og = Object.create(g); og.own = 1;
+  I(og, { showHidden: true, getters: 'set' });
+  I(og, { showHidden: true, getters: 'get' });
+  I([new Map([[1, { a: [1, 2, { b: 3 }] }]]).entries()], { depth: 1 });
+  I(new Set(Array.from({ length: 120 }, (_, i) => i)).values());
+  I(new Map(Array.from({ length: 8 }, (_, i) => [i, 'v' + i])).entries(), { compact: false });
+  const it = new Map([[1, 2], [3, 4]]).entries(); it.next();
+  I(it);
+  const done = new Set([1]).values(); done.next(); done.next();
+  I(done);
+  I(new ArrayBuffer(200));
+  I(new ArrayBuffer(0)); I(new DataView(new ArrayBuffer(0)));
+  I(new ArrayBuffer(3), { maxArrayLength: 0 });
+  I(new ArrayBuffer(3), { maxArrayLength: 1, numericSeparator: true });
+  I([new ArrayBuffer(3), new Uint8Array(2)], { showHidden: true, depth: 0 });
+  I(Object.assign(new ArrayBuffer(2), { tag: 1 }));
+  const ws = new WeakSet(); const objs = [{ a: 1 }, { b: 2 }, [3]]; objs.forEach((o) => ws.add(o));
+  I(ws, { showHidden: true }); I(ws, { showHidden: true, colors: true });
+  I(/x\/y\n[z]/gimsuy, { colors: true });
+  I(new RegExp(''), { showHidden: true });
+  const rr = /q/; Object.defineProperty(rr, Symbol('s'), { value: 1, enumerable: true });
+  I(rr); I(rr, { showHidden: true });
+  class R2 extends RegExp {}
+  I(new R2('a', 'g')); I(new R2('a', 'g'), { showHidden: true });
+  I(Object.setPrototypeOf(/n/, null));
+  const strict = function () { 'use strict'; };
+  I([strict, async () => {}, function* () {}, class {}, Math.max, f.bind(null)], { showHidden: true });
+  I({ f }, { showHidden: true, depth: 0 });
+  I(new Function('a', 'return a'), { showHidden: true });
+  const deleted = function del() {}; delete deleted.name;
+  I(deleted, { showHidden: true });
+  I(Object.create(null, { x: { value: 1 } }), { showHidden: true });
+  I(new (class Q extends Map { get q() { return 1; } })(), { showHidden: true });
+  I(new (class P extends Promise {})(() => {}), { showHidden: true });
+}

@@ -151,7 +151,7 @@ fn probes(interp: &mut Interp) -> NanBox {
         let v = args.first().copied().unwrap_or_else(NanBox::undefined);
         let interp = cx.interp_mut();
         let yes = v.as_handle().map(Handle::from_raw).is_some_and(|h| {
-            interp.realm().type_of_value(v) == "function" && interp.is_legacy_fn(h)
+            interp.realm().type_of_value(v) == "function" && interp.inspect_sloppy_fn(h)
         });
         Ok(NanBox::boolean(yes))
     });
