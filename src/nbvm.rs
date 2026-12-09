@@ -1424,9 +1424,15 @@ pub trait VmHost {
     /// # Errors
     /// A throw from `console.log` (a throwing `toString`, say), or a host fault.
     fn console_log(&mut self, args: &[NanBox]) -> Result<(), HostError>;
-    /// The global `this` value (the global object) a script's top level runs
-    /// with. Needs no realm.
+    /// The global object (a script's top-level `this`, but for a realm
+    /// whose global `this` is something else, see
+    /// [`global_this_value`](Self::global_this_value)). Needs no realm.
     fn global_this(&self) -> NanBox;
+    /// The global `this` value a script's top level runs with: the global
+    /// object, or a `node:vm` context's proxy in front of it.
+    fn global_this_value(&self) -> NanBox {
+        self.global_this()
+    }
     /// `GetValue` of the global-environment reference `name`, with the host's
     /// full resolution (lexical declarations, the global object and its
     /// accessors, the temporal dead zone).
@@ -6739,11 +6745,11 @@ pub fn run_program_hosted(
         if nested && rooted {
             enable_host_gc(&mut ctx);
         }
-        // A script body runs with `this` = the global object.
+        // A script body runs with `this` = the global `this` value.
         let this = ctx
             .host
             .as_deref()
-            .map_or(NanBox::undefined(), VmHost::global_this);
+            .map_or(NanBox::undefined(), VmHost::global_this_value);
         call_with(&mut ctx, funcs, id, args, &[], this).and_then(|v| {
             vm_run_end_safepoint(&mut ctx, v);
             // A nested run leaves the host's jobs to the loop that runs them:

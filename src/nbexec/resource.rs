@@ -458,6 +458,9 @@ impl Interp {
             intrinsics: new_intrinsics,
             regexp_proto: new_regexp_proto,
             intl_protos: new_intl_protos,
+            contextified: false,
+            strings_allowed: true,
+            this_value: None,
         });
         // `GetFunctionRealm` tagging: every callable reachable from this realm's
         // global (its `Object`/`Function`/`Array`/… constructors AND their

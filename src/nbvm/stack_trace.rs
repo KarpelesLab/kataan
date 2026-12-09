@@ -1185,9 +1185,20 @@ pub fn frames_of(
     for c in vals.as_chunks::<SLOTS>().0 {
         let flags = num(c[2]) as u32;
         let this = c[3];
-        let is_toplevel = match this.as_handle() {
+        // (Any realm's global object, and a `node:vm` context's global
+        // proxy, in front of the global object its realm was built with.)
+        let is_global = |h: Handle| {
+            realm
+                .jit_object(h)
+                .is_some_and(|o| o.jit_flags() & crate::object::JIT_FLAG_GLOBAL != 0)
+        };
+        let is_toplevel = match this.as_handle().map(Handle::from_raw) {
             None => true,
-            Some(h) => Some(Handle::from_raw(h)) == global,
+            Some(h) => {
+                Some(h) == global
+                    || is_global(h)
+                    || realm.proxy_at(h).is_some_and(|(t, _)| is_global(t))
+            }
         };
         let mut info = FrameInfo {
             is_construct: flags & FrameRec::CONSTRUCT != 0,

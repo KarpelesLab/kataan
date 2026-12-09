@@ -3290,6 +3290,7 @@ mod temporal_zoneddatetime;
 mod typed_array;
 #[cfg(all(feature = "module", feature = "std"))]
 mod unit_cache;
+mod vm_context;
 mod vm_env;
 mod wasm;
 
@@ -3315,6 +3316,16 @@ struct CreatedRealm {
     /// consulted by `GetPrototypeFromConstructor` when a cross-realm `newTarget`
     /// belonging to this realm has a non-object `.prototype`.
     intl_protos: alloc::collections::BTreeMap<u16, Handle>,
+    /// A `node:vm` context: the realm's global object is a host-supplied
+    /// ("contextified") object, whose global `var`/function properties stay
+    /// configurable as Node's do (see `vm_context`).
+    contextified: bool,
+    /// `false` when the realm refuses code generation from strings (`eval`,
+    /// `Function(…)`): `vm.createContext`'s `codeGeneration: { strings: false }`.
+    strings_allowed: bool,
+    /// The realm's global `this` value when it is not its global object: a
+    /// `node:vm` context's proxy in front of the contextified object.
+    this_value: Option<NanBox>,
 }
 
 impl Interp {
@@ -7030,6 +7041,7 @@ impl Interp {
     ///   own child scope for its lexical + var declarations, but still reads the
     ///   surrounding scope.
     fn eval_string(&mut self, source: &[u8], direct: bool) -> Result<NanBox, ExecError> {
+        self.ensure_can_compile_strings()?;
         // A direct eval inherits the caller's `super` context: `super.prop` is
         // legal in the eval code when the calling code has a home object (a
         // method / accessor / constructor / class field initializer / static
@@ -7173,7 +7185,7 @@ impl Interp {
             // `this`/`new.target` are inherited from the caller (unchanged).
         } else {
             self.current = self.global_scope.child();
-            self.this_val = self.global_this;
+            self.this_val = self.global_this_value();
             self.new_target = NanBox::undefined();
         }
         if !eval_strict {
@@ -7258,6 +7270,7 @@ impl Interp {
             // `Function()` with no arguments → an empty-body anonymous function.
             None => (alloc::vec::Vec::new(), alloc::vec::Vec::new()),
         };
+        self.ensure_can_compile_strings()?;
         let mut source = alloc::format!("({keyword} anonymous(").into_bytes();
         source.extend_from_slice(&params);
         source.extend_from_slice(b"\n) {\n");
@@ -7624,7 +7637,9 @@ impl Interp {
             // false). Bindings created by global *eval* code are deletable
             // (configurable), so only lock script-scope ones — a
             // `$262.evalScript` body is a Script, so it locks too.
-            if !eval_code || self.script_eval_globals {
+            // (A `node:vm` context's sandbox keeps them configurable, as
+            // Node's contextified global does.)
+            if (!eval_code || self.script_eval_globals) && !self.vm_running_contextified() {
                 self.realm.set_non_configurable_property(g, name);
             }
         }
@@ -7666,7 +7681,8 @@ impl Interp {
             // existing property is non-configurable (but declarable —
             // validated by CanDeclareGlobalFunction above), update only
             // the value and preserve its attributes.
-            let deletable = eval_code && !self.script_eval_globals;
+            let deletable =
+                (eval_code && !self.script_eval_globals) || self.vm_running_contextified();
             let has_own = self.realm.has_own(g, name) || self.realm.accessor(g, name).is_some();
             if skip && has_own {
                 return;
@@ -10388,6 +10404,10 @@ impl crate::nbvm::VmHost for Interp {
         self.global_this
     }
 
+    fn global_this_value(&self) -> NanBox {
+        Interp::global_this_value(self)
+    }
+
     fn read_global(&mut self, name: &str) -> Result<NanBox, crate::nbvm::HostError> {
         #[cfg(all(feature = "module", feature = "std"))]
         if let Some((m, n)) = crate::nbvm::split_module_name(name) {
@@ -11517,7 +11537,10 @@ impl crate::nbvm::VmHost for Interp {
             .as_handle()
             .and_then(|h| self.get_function_realm(Handle::from_raw(h)))
             .filter(|i| *i < self.created_realms.len())
-            .map_or(self.global_this, |i| self.created_realms[i].global_this)
+            .map_or(self.global_this, |i| {
+                let r = &self.created_realms[i];
+                r.this_value.unwrap_or(r.global_this)
+            })
     }
 
     fn realm_index(&self) -> Option<usize> {
@@ -11871,7 +11894,7 @@ impl Interp {
         strict: bool,
     ) -> Result<(), ExecError> {
         if matches!(self.this_val.unpack(), Unpacked::Undefined) {
-            self.this_val = self.global_this;
+            self.this_val = self.global_this_value();
         }
         let saved_strict = core::mem::replace(&mut self.strict, strict);
         let r = (|| {

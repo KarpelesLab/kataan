@@ -665,7 +665,7 @@ impl Interp {
             vs.declare(name, value);
         }
         if at_global && let Some(g) = self.global_this.as_handle().map(Handle::from_raw) {
-            let deletable = eval_code;
+            let deletable = eval_code || self.vm_running_contextified();
             let has_own = self.realm.has_own(g, name) || self.realm.accessor(g, name).is_some();
             let redefine_attrs = !has_own || !self.realm.property_is_non_configurable(g, name);
             if redefine_attrs {
