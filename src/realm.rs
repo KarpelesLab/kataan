@@ -2472,6 +2472,17 @@ impl Realm {
         }
     }
 
+    /// Whether the object at `handle` is flagged a realm's global object
+    /// ([`JIT_FLAG_GLOBAL`](crate::object::JIT_FLAG_GLOBAL)), a `node:vm`
+    /// context's contextified one included.
+    #[must_use]
+    pub fn is_flagged_global(&self, handle: Handle) -> bool {
+        self.heap
+            .get(handle)
+            .and_then(Cell::as_object)
+            .is_some_and(|o| o.jit_flags() & crate::object::JIT_FLAG_GLOBAL != 0)
+    }
+
     /// Flags the object at `handle` watched by a prototype-chain cache
     /// ([`JIT_FLAG_WATCHED`](crate::object::JIT_FLAG_WATCHED)); a no-op for
     /// any other cell.

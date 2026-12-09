@@ -25,7 +25,6 @@
 //! properties; here `globalThis.Array` is the sandbox's own `Array`, if any.)
 
 use super::*;
-use crate::realm::is_internal_key;
 
 /// The hidden property of a contextified object naming its realm.
 #[cfg(feature = "host")]
@@ -130,7 +129,10 @@ impl Interp {
         // A sandbox property shadows the like-named built-in binding: the
         // binding mirrors it (an accessor is reached through the object).
         for key in self.realm.object_all_keys(sandbox) {
-            if is_internal_key(&key) || !scope.has_local(&key) || scope.has_lexical(&key) {
+            if crate::realm::is_internal_key(&key)
+                || !scope.has_local(&key)
+                || scope.has_lexical(&key)
+            {
                 continue;
             }
             if self.realm.accessor(sandbox, &key).is_some() {
