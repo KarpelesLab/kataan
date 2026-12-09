@@ -450,7 +450,10 @@ function Http2Session(type, options, socket) {
   var self = this;
   this._onSocketData = function (chunk) { self._receive(chunk); };
   this._onSocketError = function (err) {
-    if (err && err.code === "ECONNRESET" && self._goawayCode !== null) { self.destroy(); return; }
+    // A reset after the peer's GOAWAY is the peer closing (macOS reports a
+    // close with unread data as ECONNRESET, Linux as an end): the socket's
+    // 'close', which follows, ends the open streams as at an end (CANCEL).
+    if (err && err.code === "ECONNRESET" && self._goawayCode !== null) return;
     self.destroy(err);
   };
   this._onSocketClose = function () {
