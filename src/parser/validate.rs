@@ -2070,7 +2070,7 @@ fn collect_top_level_decls<'a>(
                     let mut names = Vec::new();
                     collect_bound_names(&d.target, &mut names);
                     for (n, span) in names {
-                        lexical.push((n.into(), span, false));
+                        lexical.push((n, span, false));
                     }
                 }
             }
@@ -2134,7 +2134,7 @@ fn collect_module_top_lexical<'a>(stmt: &'a Stmt, out: &mut Vec<(&'a str, Span)>
                 let mut names = Vec::new();
                 collect_bound_names(&d.target, &mut names);
                 for (n, span) in names {
-                    out.push((n.into(), span));
+                    out.push((n, span));
                 }
             }
         }
@@ -2231,7 +2231,7 @@ fn push_var_names<'a>(decl: &'a VarDecl, vars: &mut Vec<&'a str>) {
         let mut names = Vec::new();
         collect_bound_names(&d.target, &mut names);
         for (n, _) in names {
-            vars.push(n.into());
+            vars.push(n);
         }
     }
 }
@@ -2274,7 +2274,7 @@ fn collect_vars_only<'a>(stmt: &'a Stmt, vars: &mut Vec<&'a str>) {
                 let mut names = Vec::new();
                 collect_bound_names(target, &mut names);
                 for (n, _) in names {
-                    vars.push(n.into());
+                    vars.push(n);
                 }
             }
             collect_vars_only(body, vars);
