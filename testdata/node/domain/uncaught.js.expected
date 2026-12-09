@@ -1,0 +1,10 @@
+before
+top caught sync true undefined 0
+uncaughtException no listener uncaughtException undefined true null
+uncaughtException no domain uncaughtException undefined true null
+unhandledRejection rejected undefined null
+microtask in p true
+uncaughtException microtask uncaughtException undefined true null
+p caught undefined
+string thrown a string
+done null 0

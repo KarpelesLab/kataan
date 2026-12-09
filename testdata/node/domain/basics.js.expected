@@ -1,0 +1,50 @@
+pd before null true
+has capture true
+ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET `process.setupUncaughtExceptionCapture()` was called while a capture callback was already active
+ERR_INVALID_ARG_TYPE The "fn" argument must be of type function or null. Received type number (5)
+ERR_DOMAIN_CALLBACK_NOT_AVAILABLE A callback was registered through process.setUncaughtExceptionCaptureCallback(), which is mutually exclusive with using the `domain` module
+has capture false
+Domain,_stack,active,create,createDomain true
+active null 0
+ERR_DOMAIN_CANNOT_SET_UNCAUGHT_EXCEPTION_CAPTURE The `domain` module is in use, which is mutually exclusive with calling process.setUncaughtExceptionCaptureCallback()
+has capture false
+_events,_eventsCount,_maxListeners,members 0 true true
+true undefined function
+in run true 2 3 true true 1
+run ret 5 undefined undefined
+twice 2
+exit drops the last 1 true
+and the first 0 undefined
+exit when out ok
+nested 2 true true
+outer exit leaves inner too 0 undefined
+made in run true _events,_eventsCount,_maxListeners false 0
+outside null
+added true 1 true
+moved true 0 1
+removed null 0
+in x true 1
+after x 0 undefined
+d caught Error: emitted domainEmitter,domainThrown true false false 0
+emit error ret false
+d caught Error: made domainEmitter,domainThrown true false false 0
+emit error ret false
+d caught Error: E1 domainEmitter,domainThrown true false false 0
+ret false 1 true
+d caught Error: E2 domainEmitter,domainThrown true false false 1
+ret false 2 true
+d caught [object Object] message,domainEmitter,domainThrown true false false 0
+message,domainEmitter,domainThrown
+own listener own 0
+threw E3 domainEmitter,domainThrown true
+bound K 1 2 true
+bind ret 7 true undefined
+intercepted 1 2 true
+ic ret 8
+intercepted 1 2 true
+ic ret 8
+d caught Error: icerr domainBound,domainThrown true false false 0
+ic err undefined
+d caught Error: icerr2 domainBound,domainThrown true false false 0
+true false true
+end 0 undefined

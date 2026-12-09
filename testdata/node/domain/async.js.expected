@@ -1,0 +1,24 @@
+main done undefined 0
+timeout A B true 1
+caught from setTimeout domainThrown true true undefined undefined 0
+nextTick T true
+caught from nextTick domainThrown true true undefined undefined 0
+immediate true
+caught from setImmediate domainThrown true true undefined undefined 0
+interval 1 true
+interval 2 true
+caught from setInterval domainThrown true true undefined undefined 0
+timers.setTimeout true
+caught from node:timers domainThrown true true undefined undefined 0
+emitter outside d
+caught from an emitter domainEmitter,domainThrown true false null null 0
+then 1 true
+catch r true
+finally true
+microtask true
+caught after promises domainThrown true true undefined undefined 0
+bound runs in d true
+caught from a bound callback domainThrown true true other other 1
+nested stack 1 false true
+inner caught from inner undefined 0
+done 0
