@@ -19,7 +19,6 @@
 //! shape with a value vector, and inline caches over shapes, build on top.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
 use core::cell::{Cell, OnceCell, RefCell};
@@ -199,12 +198,93 @@ enum Transitions {
     One(Rc<str>, Weak<Shape>),
     /// A few children: scanned linearly.
     List(Vec<(Rc<str>, Weak<Shape>)>),
-    /// Many children: looked up by key. `sweep_at` is the size at which dead
-    /// entries are next swept.
+    /// Many children: looked up by key hash. `sweep_at` is the size at which
+    /// dead entries are next swept.
     Map {
-        map: BTreeMap<Rc<str>, Weak<Shape>>,
+        map: Box<TransitionMap>,
         sweep_at: usize,
     },
+}
+
+/// The cached children of a [`Transitions::Map`]: the entries (key, child,
+/// [`key_hash`] of the key) in insertion order, and an open-addressed table
+/// of `entry index + 1` (0 = empty) by key hash — so finding a child of a
+/// shape with very many (the root, the shape most objects grow their first
+/// key from) is one hash and a compare or two rather than an ordered
+/// search comparing key strings.
+#[derive(Default)]
+struct TransitionMap {
+    entries: Vec<(Rc<str>, Weak<Shape>, u32)>,
+    table: Box<[u32]>,
+}
+
+impl TransitionMap {
+    /// The index in `entries` of `key` (hash `h`), if present.
+    #[inline]
+    fn find(&self, key: &str, h: u32) -> Option<usize> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let mask = self.table.len() - 1;
+        let mut i = h as usize & mask;
+        loop {
+            let e = self.table[i];
+            if e == 0 {
+                return None;
+            }
+            let (k, _, eh) = &self.entries[e as usize - 1];
+            if *eh == h && k.as_ref() == key {
+                return Some(e as usize - 1);
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    /// The live child cached for `key`.
+    fn get(&self, key: &str) -> Option<Rc<Shape>> {
+        let i = self.find(key, key_hash(key))?;
+        self.entries[i].1.upgrade()
+    }
+
+    /// Caches `child` for `key`, replacing an entry for the same key.
+    fn insert(&mut self, key: &Rc<str>, child: Weak<Shape>) {
+        let h = key_hash(key);
+        if let Some(i) = self.find(key, h) {
+            self.entries[i].1 = child;
+            return;
+        }
+        self.entries.push((Rc::clone(key), child, h));
+        if self.entries.len() * 2 > self.table.len() {
+            self.rebuild();
+        } else {
+            self.place(self.entries.len() - 1);
+        }
+    }
+
+    /// Drops the entries whose child is gone.
+    fn sweep(&mut self) {
+        self.entries.retain(|(_, c, _)| c.strong_count() > 0);
+        self.rebuild();
+    }
+
+    /// Rebuilds the table for the current entries (at most half full).
+    fn rebuild(&mut self) {
+        let cap = (self.entries.len() * 2).next_power_of_two().max(32);
+        self.table = alloc::vec![0u32; cap].into_boxed_slice();
+        for i in 0..self.entries.len() {
+            self.place(i);
+        }
+    }
+
+    /// Records entry `i` in the table (which has room for it).
+    fn place(&mut self, i: usize) {
+        let mask = self.table.len() - 1;
+        let mut j = self.entries[i].2 as usize & mask;
+        while self.table[j] != 0 {
+            j = (j + 1) & mask;
+        }
+        self.table[j] = u32::try_from(i + 1).unwrap_or(u32::MAX);
+    }
 }
 
 impl Transitions {
@@ -223,7 +303,7 @@ impl Transitions {
                 .iter()
                 .find(|(k, _)| k.as_ref() == key)
                 .and_then(|(_, child)| child.upgrade()),
-            Transitions::Map { map, .. } => map.get(key).and_then(Weak::upgrade),
+            Transitions::Map { map, .. } => map.get(key),
         }
     }
 
@@ -237,7 +317,11 @@ impl Transitions {
                 }
             }
             Transitions::List(list) => list.iter().filter_map(|(_, c)| c.upgrade()).for_each(f),
-            Transitions::Map { map, .. } => map.values().filter_map(Weak::upgrade).for_each(f),
+            Transitions::Map { map, .. } => map
+                .entries
+                .iter()
+                .filter_map(|(_, c, _)| c.upgrade())
+                .for_each(f),
         }
     }
 
@@ -269,16 +353,19 @@ impl Transitions {
                     list.push((Rc::clone(key), weak));
                     return;
                 }
-                let mut map: BTreeMap<Rc<str>, Weak<Shape>> = list.drain(..).collect();
-                map.insert(Rc::clone(key), weak);
-                let sweep_at = 2 * map.len();
+                let mut map = Box::<TransitionMap>::default();
+                for (k, c) in list.drain(..) {
+                    map.insert(&k, c);
+                }
+                map.insert(key, weak);
+                let sweep_at = 2 * map.entries.len();
                 *self = Transitions::Map { map, sweep_at };
             }
             Transitions::Map { map, sweep_at } => {
-                map.insert(Rc::clone(key), weak);
-                if map.len() >= *sweep_at {
-                    map.retain(|_, c| c.strong_count() > 0);
-                    *sweep_at = (2 * map.len()).max(2 * TRANSITION_LIST_MAX);
+                map.insert(key, weak);
+                if map.entries.len() >= *sweep_at {
+                    map.sweep();
+                    *sweep_at = (2 * map.entries.len()).max(2 * TRANSITION_LIST_MAX);
                 }
             }
         }
