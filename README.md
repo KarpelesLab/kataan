@@ -135,8 +135,8 @@ and a runner with the host event loop:
 ```console
 $ cargo run -- lex     -e 'x => x * 2'        # token stream
 $ cargo run -- parse   -e 'x => x * 2'        # AST dump
-$ cargo run -- eval    -e '[1,2,3].map(x => x * 2)'
-2,4,6
+$ cargo run -- eval    -e 'console.log([1,2,3].map(x => x * 2))'
+[ 2, 4, 6 ]
 $ cargo run -- repl                           # interactive session
 $ cargo run -- hostrun -e 'setTimeout(() => console.log("later"), 10); console.log("now")'
 now
