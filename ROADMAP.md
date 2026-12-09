@@ -1398,6 +1398,32 @@ moving GC. "Complete" means *any* live heap snapshots, reloads zero-copy, and
   (`Realm::set_property` → `Object::add_new` → `Shape::add`); a bulk-built
   layout would save a part of that, inside `object.rs` / `shape.rs` — left
   for when the rest is smaller.
+  **Hello world — the lexer and parser (2026-12-10).** Measured inclusive,
+  the front end was 24.1M of the hello world's 70.4M instructions (lexing
+  9.1M for ~29k tokens, parsing 12.1M, the early-error pass 3.0M), not the
+  ~10M of its self costs. Now: ASCII identifiers by byte-class table
+  (keywords looked up only for 2–10 lowercase letters), whitespace runs,
+  comments, string and template bodies scanned to the next interesting byte,
+  a single dispatch per token for the lexer's regex/`await` bookkeeping, and
+  the legacy `f.caller` hook asked only about tokens that can turn it on;
+  `Expr` shrunk from 96 to 48 bytes (functions, arrows, classes and template
+  literals boxed), so each descent level moves half as much; a lone operand
+  before a closing token skips the nine-level precedence ladder; escape-free
+  strings are copied rather than decoded and re-encoded; the early-error pass
+  borrows names instead of copying them and checks small scopes pairwise;
+  the arrow lookahead's paren table lists only parentheses. Measured
+  (release, x86-64, callgrind; wall medians of 50 interleaved runs on a
+  loaded machine): `kataan run hello.cjs` 70.4M → 63.5M instructions (front
+  end 24.1M → 17.4M: lexing 9.1M → 6.0M, parsing 12.1M → 9.2M, validation
+  3.0M → 2.3M), 16.8 → 15.2 ms; `examples/parse_bench.rs` on
+  `src/host/js/streams.js` (126 KB) 21.6M → 14.8M instructions and 2.24 →
+  1.69 ms per parse (lexing alone 8.7M → 5.2M), all 22 bundled modules
+  (778 KB) 17.6 → 10–14 ms. Left: per-token overhead is now spread thin
+  (~200 instructions a token, the token vector and `Result<Token>` traffic
+  included); an identifier still allocates its `Box<str>` name (a
+  small-string or interned name would touch every AST consumer); a member or
+  call chain still walks the whole ladder; the early-error pass is a second
+  walk of the tree.
 
 Exit: an arbitrary initialized heap snapshots, reloads zero-copy (or via one-time
 conversion) and executes; the code-cache passes the load → run → evict → reload +
