@@ -149,6 +149,10 @@ pub struct Lexer<'src> {
     /// The head flags recorded at the `(` of the most recently closed paren —
     /// the flags of a function head whose body `{` is about to be seen.
     last_paren_flags: (bool, bool),
+    /// Whether [`crate::legacy_reach::reachable`] is known to be on (it is
+    /// sticky, so once seen on the per-token hook is skipped without asking
+    /// the thread-local again).
+    legacy_on: bool,
 }
 
 /// One entry of [`Lexer::fn_ctx_stack`]: the `await`/`yield` context of a
@@ -209,6 +213,7 @@ impl<'src> Lexer<'src> {
             pend_gen: false,
             bracket_flags: Vec::new(),
             last_paren_flags: (false, false),
+            legacy_on: crate::legacy_reach::reachable(),
         }
     }
 
@@ -223,7 +228,9 @@ impl<'src> Lexer<'src> {
     /// [`TokenKind::Eof`] token. Returns the first lexical [`Error`]
     /// encountered, if any.
     pub fn tokenize(mut self) -> Result<Vec<Token>> {
-        let mut out = Vec::new();
+        // (About one token per six bytes of typical source: one growth at
+        // most instead of a dozen.)
+        let mut out = Vec::with_capacity(self.bytes.len() / 6 + 8);
         loop {
             let tok = self.next_token()?;
             let is_eof = tok.kind == TokenKind::Eof;
@@ -363,6 +370,7 @@ impl<'src> Lexer<'src> {
             // whose code point is an identifier-start char (e.g. `a` for
             // `a`); `read_identifier_or_keyword` validates that.
             b'\\' if self.peek_at(1) == Some(b'u') => self.read_identifier_or_keyword()?,
+            _ if is_identifier_start_byte(c) => self.read_ascii_identifier()?,
             _ => {
                 if is_identifier_start_byte(c)
                     || (c >= 0x80 && self.peek_char().is_some_and(is_identifier_start_char))
@@ -396,8 +404,13 @@ impl<'src> Lexer<'src> {
                 return Ok(newline);
             };
             match c {
-                // ASCII whitespace.
-                b' ' | b'\t' | 0x0b | 0x0c => self.advance(),
+                // ASCII whitespace (a run of blanks at once: indentation).
+                b' ' | b'\t' | 0x0b | 0x0c => {
+                    self.pos += 1;
+                    while let Some(b' ' | b'\t') = self.peek() {
+                        self.pos += 1;
+                    }
+                }
                 // Line terminators (LF, CR). CRLF counts once.
                 b'\n' => {
                     newline = true;
@@ -469,20 +482,18 @@ impl<'src> Lexer<'src> {
     /// Consumes everything up to (not including) the next line terminator — the
     /// shared body of `//` and the Annex B `<!--` / `-->` HTML-like comments.
     fn skip_rest_of_line(&mut self) {
-        while let Some(c) = self.peek() {
-            if c == b'\n' || c == b'\r' {
+        let bytes = self.bytes;
+        let mut i = self.pos;
+        // Only LF, CR and U+2028 / U+2029 (`E2 80 A8` / `E2 80 A9`) end the
+        // line; any other byte, ASCII or inside a multi-byte character, is
+        // skipped as it is.
+        while let Some(&c) = bytes.get(i) {
+            if c == b'\n' || c == b'\r' || (c == 0xE2 && is_ls_or_ps(bytes, i)) {
                 break;
             }
-            if c >= 0x80 {
-                let ch = self.peek_char().expect("non-empty");
-                if is_unicode_line_terminator(ch) {
-                    break;
-                }
-                self.advance_char(ch);
-            } else {
-                self.advance();
-            }
+            i += 1;
         }
+        self.pos = i;
     }
 
     /// Skips a `/* … */` comment. Returns whether it contained a line
@@ -493,25 +504,23 @@ impl<'src> Lexer<'src> {
         self.advance();
         self.advance();
         let mut newline = false;
-        while let Some(c) = self.peek() {
-            if c == b'*' && self.peek_at(1) == Some(b'/') {
-                self.advance();
-                self.advance();
-                return Ok(newline);
-            }
-            if c == b'\n' || c == b'\r' {
-                newline = true;
-                self.advance();
-            } else if c >= 0x80 {
-                let ch = self.peek_char().expect("non-empty");
-                if is_unicode_line_terminator(ch) {
-                    newline = true;
+        let bytes = self.bytes;
+        let mut i = self.pos;
+        // (Bytewise: the bytes of a multi-byte character are never ASCII, so
+        // only `*/` and the line terminators need a look.)
+        while let Some(&c) = bytes.get(i) {
+            match c {
+                b'*' if bytes.get(i + 1) == Some(&b'/') => {
+                    self.pos = i + 2;
+                    return Ok(newline);
                 }
-                self.advance_char(ch);
-            } else {
-                self.advance();
+                b'\n' | b'\r' => newline = true,
+                0xE2 if is_ls_or_ps(bytes, i) => newline = true,
+                _ => {}
             }
+            i += 1;
         }
+        self.pos = i;
         Err(Error::syntax(
             "unterminated block comment",
             Span::new(start as u32, self.pos as u32),
@@ -730,6 +739,17 @@ impl<'src> Lexer<'src> {
         let start = self.pos;
         self.advance(); // opening quote
         loop {
+            // The plain run up to the next quote, escape or line break, at
+            // once (the bytes of a multi-byte character are never ASCII).
+            let bytes = self.bytes;
+            let mut i = self.pos;
+            while let Some(&b) = bytes.get(i) {
+                if b == quote || b == b'\\' || b == b'\n' || b == b'\r' {
+                    break;
+                }
+                i += 1;
+            }
+            self.pos = i;
             let Some(c) = self.peek() else {
                 return Err(Error::syntax(
                     "unterminated string literal",
@@ -861,6 +881,15 @@ impl<'src> Lexer<'src> {
     /// reached a `${`.
     fn scan_template_body(&mut self, start: usize) -> Result<TokenKind> {
         loop {
+            let bytes = self.bytes;
+            let mut i = self.pos;
+            while let Some(&b) = bytes.get(i) {
+                if b == b'`' || b == b'$' || b == b'\\' {
+                    break;
+                }
+                i += 1;
+            }
+            self.pos = i;
             let Some(c) = self.peek() else {
                 return Err(Error::syntax(
                     "unterminated template literal",
@@ -1229,6 +1258,33 @@ impl<'src> Lexer<'src> {
 
     // --- identifiers & keywords -----------------------------------------
 
+    /// An identifier or keyword whose first byte is an ASCII identifier
+    /// start: the run of ASCII identifier parts is taken by table, and only a
+    /// name that goes on with an escape or a non-ASCII character is handed to
+    /// the general [`Self::read_identifier_or_keyword`].
+    #[inline]
+    fn read_ascii_identifier(&mut self) -> Result<TokenKind> {
+        let start = self.pos;
+        let end = ascii_ident_end(self.bytes, start + 1);
+        if self
+            .bytes
+            .get(end)
+            .is_some_and(|&b| b == b'\\' || b >= 0x80)
+        {
+            return self.read_identifier_or_keyword();
+        }
+        self.pos = end;
+        // (Every keyword is 2 to 10 lowercase ASCII letters.)
+        let text = &self.bytes[start..end];
+        if (2..=10).contains(&text.len())
+            && text[0].is_ascii_lowercase()
+            && let Some(kw) = Keyword::from_bytes(text)
+        {
+            return Ok(TokenKind::Keyword(kw));
+        }
+        Ok(TokenKind::Identifier)
+    }
+
     fn read_identifier_or_keyword(&mut self) -> Result<TokenKind> {
         let start = self.pos;
         // The leading char: either a `\u` escape or a literal identifier-start.
@@ -1268,6 +1324,7 @@ impl<'src> Lexer<'src> {
     fn read_identifier_tail(&mut self, name_start: usize) -> Result<bool> {
         let mut had_escape = false;
         loop {
+            self.pos = ascii_ident_end(self.bytes, self.pos);
             match self.peek() {
                 Some(b'\\') => {
                     let cp = self.read_ident_unicode_escape(name_start)?;
@@ -1684,117 +1741,84 @@ impl<'src> Lexer<'src> {
 
     /// Finalizes a token spanning `[start, self.pos)`, updating the
     /// previous-significant-token state for the regex heuristic.
+    #[inline(always)]
     fn make(&mut self, kind: TokenKind, start: usize, newline_before: bool) -> Token {
-        // A `function` keyword opens a context whose body-brace classification
-        // depends on whether the keyword begins a `FunctionDeclaration`
-        // (statement position → body is a block, so a `/` after the closing `}`
-        // is a regex) or a `FunctionExpression` (a value → a following `/` is
-        // division). `function_at_statement_start` distinguishes them from the
-        // previous token (computed before `prev_significant` is overwritten).
-        if kind == TokenKind::Keyword(Keyword::Function) {
-            let is_decl = self.function_at_statement_start();
-            self.func_stmt_stack.push(is_decl);
-        }
-        // Likewise a `class` keyword: its body `{` opens a block for a
-        // `ClassDeclaration` (so `class C {} /re/` lexes the `/` as a regex) and a
-        // value for a `ClassExpression`. Recorded with the nesting depths so the
-        // body brace can be told from one inside the `extends` expression.
-        if kind == TokenKind::Keyword(Keyword::Class) {
-            let is_decl = self.function_at_statement_start();
-            self.class_stack
-                .push((is_decl, self.brace_stack.len(), self.paren_depth));
-        }
-        if kind != TokenKind::Eof {
-            // `for` (optionally followed by `await`) arms the next `(` as a
-            // for-head. A `for` in member position (`a.for(…)`) is a property
-            // name, not the statement keyword.
-            let after_dot = matches!(
-                self.prev_significant,
-                Some(TokenKind::Dot | TokenKind::QuestionDot)
-            );
-            self.pending_for = match kind {
-                TokenKind::Keyword(Keyword::For) => !after_dot,
-                TokenKind::Keyword(Keyword::Await) => self.pending_for,
-                _ => false,
-            };
-            // `if`/`for`/`while`/`with` arm the next `(` as a statement head, so
-            // its `)` is followed by a statement rather than by an operator. In
-            // member position (`a.while(…)`) these are property names, not
-            // keywords, and the `)` closes an ordinary call.
-            // `switch` and `catch` are listed too: their `)` is likewise
-            // followed by a *block* rather than by a function body, so the
-            // enclosing `await`/`yield` context must carry into it (see
-            // `open_fn_body_brace`). A `/` can never follow either `)`, so the
-            // regex heuristic is unaffected.
-            self.pending_stmt_head = match kind {
-                TokenKind::Keyword(
-                    Keyword::If
-                    | Keyword::For
-                    | Keyword::While
-                    | Keyword::With
-                    | Keyword::Switch
-                    | Keyword::Catch,
-                ) => !after_dot,
-                TokenKind::Keyword(Keyword::Await) => self.pending_stmt_head,
-                _ => false,
-            };
-            // Running `async`/`*` markers for a function head being scanned;
-            // captured at the head's `(` and applied at its body `{`.
-            match kind {
-                TokenKind::Keyword(Keyword::Async) if !after_dot => {
-                    self.pend_async = true;
-                    self.pend_gen = false;
-                }
-                TokenKind::Keyword(Keyword::Function) => {
-                    self.pend_async =
-                        self.prev_significant == Some(TokenKind::Keyword(Keyword::Async));
-                    self.pend_gen = false;
-                }
-                TokenKind::Star if self.star_is_generator_marker() => self.pend_gen = true,
-                TokenKind::Arrow => {
-                    // An arrow's concise body has no braces, so record a
-                    // tentative context here; a `{` next turns it into the
-                    // body's own context (see `open_fn_body_brace`).
-                    let is_async = if self.prev_significant == Some(TokenKind::RParen) {
-                        self.last_paren_flags.0
-                    } else {
-                        self.pend_async
-                    };
-                    self.fn_ctx_stack.push(FnCtx {
-                        braces: self.brace_stack.len(),
-                        expr_arrow_parens: Some(self.paren_depth),
-                        is_async,
-                        is_gen: false,
-                    });
-                    self.pend_async = false;
-                    self.pend_gen = false;
-                }
-                // A method name (identifier, private name, literal, keyword
-                // used as a name) or a computed key's brackets may sit between
-                // the marker and the parameter list; they leave the flags be.
-                TokenKind::Identifier
-                | TokenKind::PrivateName
-                | TokenKind::String
-                | TokenKind::Number
-                | TokenKind::BigInt
-                | TokenKind::LBracket
-                | TokenKind::RBracket
-                | TokenKind::Keyword(_) => {}
-                _ => {
+        match kind {
+            // A name or literal: it ends a `for` / statement-head keyword run,
+            // and may sit between an `async` / `*` marker and the parameter
+            // list (a method name, a computed key's brackets), so it leaves
+            // the head flags be.
+            TokenKind::Identifier
+            | TokenKind::PrivateName
+            | TokenKind::String
+            | TokenKind::Number
+            | TokenKind::BigInt
+            | TokenKind::LBracket
+            | TokenKind::RBracket => {
+                self.pending_for = false;
+                self.pending_stmt_head = false;
+            }
+            TokenKind::Keyword(kw) => self.note_keyword(kw),
+            TokenKind::Eof => {}
+            TokenKind::Star => {
+                self.pending_for = false;
+                self.pending_stmt_head = false;
+                if self.star_is_generator_marker() {
+                    self.pend_gen = true;
+                } else {
                     self.pend_async = false;
                     self.pend_gen = false;
                 }
             }
+            TokenKind::Arrow => {
+                self.pending_for = false;
+                self.pending_stmt_head = false;
+                // An arrow's concise body has no braces, so record a
+                // tentative context here; a `{` next turns it into the
+                // body's own context (see `open_fn_body_brace`).
+                let is_async = if self.prev_significant == Some(TokenKind::RParen) {
+                    self.last_paren_flags.0
+                } else {
+                    self.pend_async
+                };
+                self.fn_ctx_stack.push(FnCtx {
+                    braces: self.brace_stack.len(),
+                    expr_arrow_parens: Some(self.paren_depth),
+                    is_async,
+                    is_gen: false,
+                });
+                self.pend_async = false;
+                self.pend_gen = false;
+            }
+            _ => {
+                self.pending_for = false;
+                self.pending_stmt_head = false;
+                self.pend_async = false;
+                self.pend_gen = false;
+            }
+        }
+        if kind != TokenKind::Eof {
             // (Whether the program can name a legacy `f.caller` /
-            // `f.arguments`: see `crate::legacy_reach`.)
-            if !crate::legacy_reach::reachable() {
-                crate::legacy_reach::note_token(
-                    kind,
-                    self.bytes.get(start..self.pos).unwrap_or(&[]),
-                    self.cur_had_escape,
-                    self.prev_significant,
-                    matches!(self.brace_stack.last(), Some(BraceKind::ExprObject)),
-                );
+            // `f.arguments`: see `crate::legacy_reach`. Only names, `with`,
+            // strings and template parts can turn it on — of names, only
+            // `caller`, `eval`, `evalScript`, `Function` and `arguments`, or
+            // one spelled with escapes; it stays on once it is.)
+            if !self.legacy_on
+                && match kind {
+                    TokenKind::Identifier => {
+                        self.cur_had_escape
+                            || matches!(self.bytes.get(start), Some(b'c' | b'e' | b'F' | b'a'))
+                    }
+                    TokenKind::Keyword(Keyword::With)
+                    | TokenKind::String
+                    | TokenKind::NoSubstitutionTemplate
+                    | TokenKind::TemplateHead
+                    | TokenKind::TemplateMiddle
+                    | TokenKind::TemplateTail => true,
+                    _ => false,
+                }
+            {
+                self.note_legacy(kind, start);
             }
             self.prev_significant = Some(kind);
         }
@@ -1806,9 +1830,120 @@ impl<'src> Lexer<'src> {
             had_escape,
         }
     }
+
+    /// [`crate::legacy_reach::note_token`] for the token being made.
+    #[inline(never)]
+    fn note_legacy(&mut self, kind: TokenKind, start: usize) {
+        crate::legacy_reach::note_token(
+            kind,
+            self.bytes.get(start..self.pos).unwrap_or(&[]),
+            self.cur_had_escape,
+            self.prev_significant,
+            matches!(self.brace_stack.last(), Some(BraceKind::ExprObject)),
+        );
+        self.legacy_on = crate::legacy_reach::reachable();
+    }
+
+    /// The part of [`Self::make`] for a keyword token `kw` (run before
+    /// `prev_significant` is overwritten).
+    fn note_keyword(&mut self, kw: Keyword) {
+        // A keyword in member position (`a.for(…)`) is a property name, not
+        // the statement keyword.
+        let after_dot = matches!(
+            self.prev_significant,
+            Some(TokenKind::Dot | TokenKind::QuestionDot)
+        );
+        match kw {
+            // A `function` keyword opens a context whose body-brace
+            // classification depends on whether the keyword begins a
+            // `FunctionDeclaration` (statement position → body is a block, so
+            // a `/` after the closing `}` is a regex) or a
+            // `FunctionExpression` (a value → a following `/` is division).
+            // `function_at_statement_start` distinguishes them from the
+            // previous token.
+            Keyword::Function => {
+                let is_decl = self.function_at_statement_start();
+                self.func_stmt_stack.push(is_decl);
+                // Running `async`/`*` markers for a function head being
+                // scanned; captured at the head's `(` and applied at its body
+                // `{`.
+                self.pend_async = self.prev_significant == Some(TokenKind::Keyword(Keyword::Async));
+                self.pend_gen = false;
+            }
+            // Likewise a `class` keyword: its body `{` opens a block for a
+            // `ClassDeclaration` (so `class C {} /re/` lexes the `/` as a
+            // regex) and a value for a `ClassExpression`. Recorded with the
+            // nesting depths so the body brace can be told from one inside the
+            // `extends` expression.
+            Keyword::Class => {
+                let is_decl = self.function_at_statement_start();
+                self.class_stack
+                    .push((is_decl, self.brace_stack.len(), self.paren_depth));
+            }
+            Keyword::Async if !after_dot => {
+                self.pend_async = true;
+                self.pend_gen = false;
+            }
+            _ => {}
+        }
+        // `for` (optionally followed by `await`) arms the next `(` as a
+        // for-head.
+        self.pending_for = match kw {
+            Keyword::For => !after_dot,
+            Keyword::Await => self.pending_for,
+            _ => false,
+        };
+        // `if`/`for`/`while`/`with` arm the next `(` as a statement head, so
+        // its `)` is followed by a statement rather than by an operator.
+        // `switch` and `catch` are listed too: their `)` is likewise followed
+        // by a *block* rather than by a function body, so the enclosing
+        // `await`/`yield` context must carry into it (see
+        // `open_fn_body_brace`). A `/` can never follow either `)`, so the
+        // regex heuristic is unaffected.
+        self.pending_stmt_head = match kw {
+            Keyword::If
+            | Keyword::For
+            | Keyword::While
+            | Keyword::With
+            | Keyword::Switch
+            | Keyword::Catch => !after_dot,
+            Keyword::Await => self.pending_stmt_head,
+            _ => false,
+        };
+    }
 }
 
 // --- identifier classification ------------------------------------------
+
+/// Byte classes for the ASCII fast paths: [`IDENT_PART`] marks the ASCII
+/// identifier-part bytes (`$`, `_`, digits, letters).
+const IDENT_PART: u8 = 1;
+
+/// The class bits of each byte value (0 for every byte >= 0x80).
+static BYTE_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 128 {
+        let c = i as u8;
+        if c == b'$' || c == b'_' || c.is_ascii_alphanumeric() {
+            t[i] |= IDENT_PART;
+        }
+        i += 1;
+    }
+    t
+};
+
+/// The end of the run of ASCII identifier-part bytes in `bytes` from `i`.
+#[inline]
+fn ascii_ident_end(bytes: &[u8], mut i: usize) -> usize {
+    while let Some(&b) = bytes.get(i) {
+        if BYTE_CLASS[b as usize] & IDENT_PART == 0 {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
 
 /// ASCII identifier-start bytes (`$`, `_`, `A–Z`, `a–z`). Non-ASCII is handled
 /// separately via [`is_identifier_part_char`].
@@ -1852,6 +1987,13 @@ fn is_identifier_part_char(ch: char) -> bool {
 #[inline]
 fn is_unicode_whitespace(ch: char) -> bool {
     matches!(ch, '\t' | '\u{B}' | '\u{C}' | '\u{FEFF}') || crate::unicode::is_space_separator(ch)
+}
+
+/// Whether the bytes at `i` (whose first is `0xE2`) are U+2028 LINE
+/// SEPARATOR or U+2029 PARAGRAPH SEPARATOR.
+#[inline]
+fn is_ls_or_ps(bytes: &[u8], i: usize) -> bool {
+    matches!(bytes.get(i + 1..i + 3), Some([0x80, 0xA8 | 0xA9]))
 }
 
 /// Whether a char is an ECMAScript `LineTerminator`: LF, CR, LS, PS.
