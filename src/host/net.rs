@@ -554,8 +554,9 @@ enum Ev {
 /// The writer thread's queue.
 enum WMsg {
     Data(Vec<u8>),
-    /// Write whatever records the TLS engine has queued.
-    Flush,
+    /// Write whatever records the TLS engine has queued; `true` when
+    /// counted in `Shared::flushes` (a destroy waits for it).
+    Flush(bool),
     /// Shut the write side down once everything before it is written.
     Shutdown,
     /// The socket was destroyed: close it once what is queued before this
@@ -570,6 +571,9 @@ struct Shared {
     ctl: Mutex<(Option<NetStream>, bool)>,
     /// Bytes queued for the writer and not yet written.
     out: AtomicUsize,
+    /// Counted TLS flushes (a handshake's last flight) queued for the
+    /// writer and not yet written.
+    flushes: AtomicUsize,
     /// Whether the loop side waits for a `Drain`.
     want_drain: AtomicBool,
     /// The reader has seen the end of the peer's data.
@@ -587,6 +591,7 @@ impl Shared {
         Arc::new(Self {
             ctl: Mutex::new((None, false)),
             out: AtomicUsize::new(0),
+            flushes: AtomicUsize::new(0),
             want_drain: AtomicBool::new(false),
             read_done: AtomicBool::new(false),
             writing: AtomicBool::new(false),
@@ -1236,14 +1241,27 @@ fn reader(
                 }
                 let r = e.reneg();
                 drop(e);
+                // A peer's hello reports before the reply is flushed: as
+                // in Node (whose handshake-start callback runs inside the
+                // TLS library, before it writes), a `destroy()` there may
+                // keep the reply from going out. A handshake's end reports
+                // after its last flight is queued for the writer, and
+                // counted: a `destroy()` from a 'secure' handler still
+                // sends it (`net_destroy` waits for counted flushes).
                 if r.started {
                     ev.send(Box::new(Ev::HandshakeStart));
                 }
+                if let Some(n) = nudge {
+                    let counted = r.secure.is_some();
+                    if counted {
+                        shared.flushes.fetch_add(1, Ordering::AcqRel);
+                    }
+                    if n.send(WMsg::Flush(counted)).is_err() && counted {
+                        shared.flushes.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
                 if let Some(info) = r.secure {
                     ev.send(Box::new(Ev::Secure(Box::new(info))));
-                }
-                if let Some(n) = nudge {
-                    let _ = n.send(WMsg::Flush);
                 }
             }
         }
@@ -1323,7 +1341,13 @@ fn write_queue(
                 }
                 r
             }
-            WMsg::Flush => wire(s, tls, None, false),
+            WMsg::Flush(counted) => {
+                let r = wire(s, tls, None, false);
+                if counted {
+                    shared.flushes.fetch_sub(1, Ordering::AcqRel);
+                }
+                r
+            }
             WMsg::Shutdown => {
                 // A TLS `close_notify` ends the whole session for the
                 // engine (no half-close), so it goes out only once the peer
@@ -1739,7 +1763,9 @@ fn net_destroy(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
             // The writer still has bytes to write: queued ones, or (once
             // `end()` queued the shutdown) the last ones before it.
             let busy = !sh.writer_done.load(Ordering::Acquire)
-                && (sh.out.load(Ordering::Acquire) > 0 || s.tx.is_none());
+                && (sh.out.load(Ordering::Acquire) > 0
+                    || sh.flushes.load(Ordering::Acquire) > 0
+                    || s.tx.is_none());
             if !busy {
                 let _ = st.shutdown(Shutdown::Both);
             } else {
@@ -2173,7 +2199,7 @@ pub(super) fn with_sock_tls<T>(id: u64, f: impl FnOnce(&mut Eng) -> T) -> Option
 pub(super) fn flush_sock(id: u64) {
     SOCKS.with(|m| {
         if let Some(tx) = m.borrow().get(&id).and_then(|s| s.tx.as_ref()) {
-            let _ = tx.send(WMsg::Flush);
+            let _ = tx.send(WMsg::Flush(false));
         }
     });
 }
