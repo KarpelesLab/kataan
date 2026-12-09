@@ -392,3 +392,94 @@ fn plain_script_uncaught_and_unhandled() {
     assert_eq!(stdout, "caught boom\nstill\n");
     assert!(ok);
 }
+
+/// A syntax error's report names the file as Node does: a `file:` URL when
+/// the file runs as an ES module (Node retries an undeclared `.js` file as
+/// one when its CommonJS compile fails on module syntax, even if it fails
+/// again as a module), the plain path otherwise — and module syntax in a
+/// file declared CommonJS comes with Node's warning first. Exit code 1.
+#[test]
+fn syntax_error_reports_match_node() {
+    let dir = fixture_dir(
+        "synerr",
+        &[
+            ("esm.js", "import fs from \"fs\";\nlet x = ;\n"),
+            ("meta.js", "const u = import.meta.url;\nlet x = ;\n"),
+            ("late.js", "let x = ;\nimport fs from \"fs\";\n"),
+            ("tla.js", "await 1;\nlet x = ;\n"),
+            (
+                "esm.cjs",
+                "import fs from \"fs\";\nconsole.log(typeof fs);\n",
+            ),
+            ("plain.cjs", "let x = ;\n"),
+        ],
+    );
+    const WARNING: &str = ") Warning: To load an ES module, set \"type\": \"module\" in the package.json or use the .mjs extension.";
+    // (file, a `file:` URL, line, the report after the header line, warned)
+    let cases = [
+        (
+            "esm.js",
+            true,
+            2,
+            "let x = ;\n        ^\n\nSyntaxError: Unexpected token ';'\n",
+            false,
+        ),
+        (
+            "meta.js",
+            true,
+            2,
+            "let x = ;\n        ^\n\nSyntaxError: Unexpected token ';'\n",
+            false,
+        ),
+        (
+            "late.js",
+            false,
+            1,
+            "let x = ;\n        ^\n\nSyntaxError: Unexpected token ';'\n",
+            false,
+        ),
+        (
+            "tla.js",
+            false,
+            1,
+            "await 1;\n^^^^^\n\nSyntaxError: await is only valid in async functions and the top level bodies of modules\n",
+            false,
+        ),
+        (
+            "esm.cjs",
+            false,
+            1,
+            "import fs from \"fs\";\n^^^^^^\n\nSyntaxError: Cannot use import statement outside a module\n",
+            true,
+        ),
+        (
+            "plain.cjs",
+            false,
+            1,
+            "let x = ;\n        ^\n\nSyntaxError: Unexpected token ';'\n",
+            false,
+        ),
+    ];
+    for (file, url, line, body, warned) in cases {
+        let (stdout, stderr, ok) = run_file("run", &dir.join(file));
+        assert_eq!(stdout, "", "{file}");
+        assert!(!ok, "{file}");
+        let mut lines = stderr.split_inclusive('\n');
+        if warned {
+            let w = lines.next().unwrap_or_default();
+            assert!(
+                w.starts_with("(kataan:") && w.contains(WARNING),
+                "{file}: {stderr}"
+            );
+        }
+        let head = lines.next().unwrap_or_default();
+        assert_eq!(head.starts_with("file:///"), url, "{file}: {stderr}");
+        assert!(
+            head.ends_with(&format!("{file}:{line}\n")),
+            "{file}: {stderr}"
+        );
+        let rest: String = lines.collect();
+        assert!(rest.starts_with(body), "{file}: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

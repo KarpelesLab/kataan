@@ -437,7 +437,7 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
 }
 
 /// The CommonJS wrapper's parameters.
-const WRAPPER_PARAMS: [&str; 5] = ["exports", "require", "module", "__filename", "__dirname"];
+const WRAPPER_PARAMS: [&str; 5] = super::resolve::CJS_WRAPPER_PARAMS;
 
 /// Compiles a CommonJS module body into its wrapper function. A syntax error
 /// is a `SyntaxError` worded as V8's whose stack starts, as Node's does,
@@ -474,6 +474,17 @@ fn compile_wrapper(cx: &mut Ctx<'_>, src: &str, file: &str) -> Result<NanBox, Na
                 e.source_context(file, src.as_bytes(), prefix),
             )
         };
+        // Module syntax in a file declared CommonJS: Node's warning first
+        // (written at once, as the error ends the run).
+        if super::resolve::is_module_syntax_message(&msg, true) && declared_commonjs(file) {
+            crate::host::stdio::write_stderr(
+                alloc::format!(
+                    "(kataan:{}) Warning: To load an ES module, set \"type\": \"module\" in the package.json or use the .mjs extension.\n",
+                    std::process::id()
+                )
+                .as_bytes(),
+            );
+        }
         let g = cx.global();
         let ctor = cx.get(g, "SyntaxError")?;
         let m = cx.string(&msg);
@@ -483,6 +494,14 @@ fn compile_wrapper(cx: &mut Ctx<'_>, src: &str, file: &str) -> Result<NanBox, Na
         return Err(err);
     }
     Err(thrown)
+}
+
+/// Whether the file `file` is CommonJS by declaration: a `.cjs`/`.cts` file,
+/// or one whose package says `"type": "commonjs"`.
+fn declared_commonjs(file: &str) -> bool {
+    file.ends_with(".cjs")
+        || file.ends_with(".cts")
+        || Resolver::new().declared_type(Path::new(file)).as_deref() == Some("commonjs")
 }
 
 /// Parses and runs `source` as a script on `interp` (its AST is leaked: the

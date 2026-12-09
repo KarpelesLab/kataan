@@ -337,7 +337,8 @@ impl Format {
 
 /// Whether `source` reads as ES-module code: a top-level `import`/`export`
 /// declaration, or it fails to parse as a script but parses as a module
-/// (top-level `await`, `import.meta`). This is the syntax detection Node applies
+/// (top-level `await`, `import.meta`), or its CommonJS compile fails first on
+/// module syntax. This is the syntax detection Node applies
 /// to a file with no explicit format.
 #[must_use]
 pub fn looks_like_esm(source: &str) -> bool {
@@ -349,8 +350,67 @@ pub fn looks_like_esm(source: &str) -> bool {
     }
     match crate::parser::Parser::parse_program(source) {
         Ok(program) => program.source_type == crate::ast::SourceType::Module,
-        Err(_) => crate::parser::Parser::parse_module(source).is_ok(),
+        // (Or, as Node's retry, its CommonJS compile fails first on module
+        // syntax — an `import` statement, `export`, `import.meta` — though
+        // it has a syntax error as a module too: the module's is reported.)
+        Err(_) => {
+            crate::parser::Parser::parse_module(source).is_ok() || fails_on_module_syntax(source)
+        }
     }
+}
+
+/// The parameters of the function a CommonJS module body is compiled as.
+pub(crate) const CJS_WRAPPER_PARAMS: [&str; 5] =
+    ["exports", "require", "module", "__filename", "__dirname"];
+
+/// Whether `msg`, a CommonJS module's syntax error worded as V8's, is about
+/// module syntax: an `import` statement, `export`, `import.meta` — and with
+/// `with_await`, a top-level `await` too.
+pub(crate) fn is_module_syntax_message(msg: &str, with_await: bool) -> bool {
+    matches!(
+        msg,
+        "Cannot use import statement outside a module"
+            | "Unexpected token 'export'"
+            | "Cannot use 'import.meta' outside a module"
+    ) || (with_await
+        && msg == "await is only valid in async functions and the top level bodies of modules")
+}
+
+/// Whether `src`, compiled as a CommonJS module body, fails first on module
+/// syntax (an `import` statement, `export`, `import.meta`): Node then
+/// retries an undeclared `.js` file as an ES module.
+#[must_use]
+pub fn fails_on_module_syntax(src: &str) -> bool {
+    let mut text = String::with_capacity(src.len() + 80);
+    text.push_str("(function (");
+    text.push_str(&CJS_WRAPPER_PARAMS.join(", "));
+    text.push_str(") {");
+    text.push_str(src);
+    text.push_str("\n})");
+    let Err(e) = crate::parser::Parser::parse_program(&text) else {
+        return false;
+    };
+    if is_module_syntax_message(&e.js_message(text.as_bytes()), false) {
+        return true;
+    }
+    // (The parser reports a script's `import.meta` once the whole text
+    // parsed; V8 reports it where it is, so one ahead of the error counts.)
+    let Some(at) = e.span().map(|s| s.start as usize) else {
+        return false;
+    };
+    use crate::lexer::{Keyword, Lexer, TokenKind};
+    let Ok(tokens) = Lexer::new(&text).tokenize() else {
+        return false;
+    };
+    tokens
+        .windows(3)
+        .take_while(|w| (w[0].span.start as usize) < at)
+        .any(|w| {
+            w[0].kind == TokenKind::Keyword(Keyword::Import)
+                && w[1].kind == TokenKind::Dot
+                && w[2].kind == TokenKind::Identifier
+                && w[2].text(text.as_bytes()) == b"meta"
+        })
 }
 
 /// Whether `kw` occurs in `source` where it could be that keyword token: not
