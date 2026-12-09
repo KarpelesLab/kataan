@@ -189,12 +189,54 @@ function fatal(err, code) {
   }
   h.exit(code);
 }
+// `process.setUncaughtExceptionCaptureCallback(fn)`: `fn` takes every
+// uncaught exception instead of the 'uncaughtException' event. `node:domain`
+// installs `proc[kDomainCapture]` instead (it returns whether the active
+// domain took the error), which makes the public setter throw.
+var captureFn = null;
+var kDomainCapture = Symbol.for("kataan.domainCapture");
+proc.domain = null;
+proc.setUncaughtExceptionCaptureCallback = function setUncaughtExceptionCaptureCallback(fn) {
+  if (typeof proc[kDomainCapture] === "function") {
+    var de = new Error("The `domain` module is in use, which is mutually exclusive with calling process.setUncaughtExceptionCaptureCallback()");
+    de.code = "ERR_DOMAIN_CANNOT_SET_UNCAUGHT_EXCEPTION_CAPTURE";
+    throw de;
+  }
+  if (fn === null) { captureFn = null; return; }
+  if (typeof fn !== "function") {
+    var te = new TypeError('The "fn" argument must be of type function or null. Received ' +
+      (fn === undefined ? "undefined" : typeof fn === "number" ? "type number (" + fn + ")" : typeof fn === "string" ? "type string ('" + fn + "')" : "type " + typeof fn));
+    te.code = "ERR_INVALID_ARG_TYPE";
+    throw te;
+  }
+  if (captureFn !== null) {
+    var ae = new Error("`process.setupUncaughtExceptionCapture()` was called while a capture callback was already active");
+    ae.code = "ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET";
+    throw ae;
+  }
+  captureFn = fn;
+};
+proc.hasUncaughtExceptionCaptureCallback = function hasUncaughtExceptionCaptureCallback() {
+  if (captureFn !== null) return true;
+  var dc = proc[kDomainCapture];
+  return typeof dc === "function" && proc.domain !== null && proc.domain !== undefined;
+};
 function onUncaught(err, fromPromise) {
   var origin = fromPromise ? "unhandledRejection" : "uncaughtException";
   try {
     proc.emit("uncaughtExceptionMonitor", err, origin);
   } catch (e) {
     fatal(e, 7);
+  }
+  if (captureFn !== null) {
+    try { captureFn(err); } catch (e3) { fatal(e3, 7); }
+    return;
+  }
+  var dcap = proc[kDomainCapture];
+  if (typeof dcap === "function" && !fromPromise) {
+    var took = false;
+    try { took = dcap(err); } catch (e4) { fatal(e4, 7); }
+    if (took) return;
   }
   if (proc.listenerCount("uncaughtException") > 0) {
     try {
