@@ -81,7 +81,7 @@ pub type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
 
 /// The lazy modules (see the module docs). A test checks each export list
 /// against what the module returns.
-pub const LAZY: [LazyLib; 22] = [
+pub const LAZY: [LazyLib; 23] = [
     (
         "string_decoder",
         STRING_DECODER_JS,
@@ -605,6 +605,12 @@ pub const LAZY: [LazyLib; 22] = [
         include_str!("js/dgram.js"),
         &["Socket", "_createSocketHandle", "createSocket"],
         true,
+    ),
+    (
+        "domain",
+        include_str!("js/domain.js"),
+        &["Domain", "_stack", "active", "create", "createDomain"],
+        false,
     ),
 ];
 
