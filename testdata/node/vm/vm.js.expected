@@ -1,0 +1,116 @@
+keys Script,createContext,createScript,runInContext,runInNewContext,runInThisContext,isContext,compileFunction,measureMemory,constants
+modules ,,
+constants Symbol(vm_dynamic_import_main_context_default) Symbol(vm_context_no_contextify) USE_MAIN_CONTEXT_DEFAULT_LOADER,DONT_CONTEXTIFY true 
+Script.prototype constructor,runInThisContext,runInContext,runInNewContext
+createScript true
+measureMemory true
+createContext returns true
+this false
+globalThis object
+keys after Array,f,x,y,q
+lexical ,11,false
+shadowed built-in shadow
+typeof numberundefined
+live read 10
+closure 12
+outside write 100,110
+closure write 2
+var descriptor {"value":100,"writable":true,"enumerable":true,"configurable":true}
+function descriptor {"writable":true,"enumerable":true,"configurable":true}
+delete outside true,
+separate built-ins true
+instanceof false
+isArray true
+sandbox values 3
+json {"p":[1,{"q":2}]}
+foreign proto false
+foreign error false,TypeError,TypeError,Cannot read properties of null (reading 'x')
+isContext true,false,true
+createContext twice true
+no host globals undefinedundefinedundefinedundefined
+this keys m,n
+getter got
+setter 42
+strict undeclared threw ReferenceError undefined undeclared is not defined
+strict declarations {"v":1,"w":2}
+frozen sandbox 1
+assignments land {"k":3,"j":2}
+globalThis write 1
+symbol keys 1
+global proxy function,function,true,true,true,true
+global keys p1,p2|true
+defineProperty 9,{"value":9,"writable":false,"enumerable":true,"configurable":false}
+in true,true,false,true
+delete via globalThis false
+global this value false,1,true
+Function this functionfunctionfunction
+DONT_CONTEXTIFY 1,function,true,true
+runInThisContext global gfunction
+runInThisContext var 5
+no local scope undefined
+filename string 1
+script reuse 2
+script runInNewContext 42
+cached data true,false,false,true
+script keys cachedDataRejected,cachedData,cachedDataProduced,sourceMapURL
+plain script keys sourceMapURL,
+sourceMapURL foo.js.map
+export threw SyntaxError undefined Unexpected token 'export'
+import threw SyntaxError undefined Cannot use import statement outside a module
+top-level return threw SyntaxError undefined Illegal return statement
+top-level await threw SyntaxError undefined await is only valid in async functions and the top level bodies of modules
+eval 3
+eval var 3
+Function 4
+strings off: eval threw EvalError undefined Code generation from strings disallowed for this context
+strings off: Function threw EvalError undefined Code generation from strings disallowed for this context
+strings off: EvalError true
+strings off: plain code 2
+timeout threw Error ERR_SCRIPT_EXECUTION_TIMEOUT Script execution timed out after 50ms
+timeout this context threw Error ERR_SCRIPT_EXECUTION_TIMEOUT Script execution timed out after 50ms
+timeout in a call threw Error ERR_SCRIPT_EXECUTION_TIMEOUT Script execution timed out after 30ms
+after a timeout 2
+compileFunction 3
+compileFunction shape |0|2
+contextExtensions 42
+contextExtensions this 3
+parsingContext true
+parsingContext global ctxg
+compileFunction strict undefined
+compileFunction cache true,true
+compileFunction syntax cf.js:1|return a+|         ||SyntaxError: Unexpected end of input
+runtime error bar.js:3|null.x|     ^||TypeError: Cannot read properties of null (reading 'x')|    at bar.js:3:6
+line offset lo.js:7|throw new Error("lo")|^||Error: lo|    at lo.js:7:7
+column offset co.js:1|null.c|     ^||TypeError: Cannot read properties of null (reading 'c')|    at co.js:1:10
+syntax error syn.js:5|  let b = ;|          ^||SyntaxError: Unexpected token ';'
+end of input eof.js:1|foo(|    ||SyntaxError: Unexpected end of input
+export ex.js:1|export {a}|^^^^^^||SyntaxError: Unexpected token 'export'
+import im.js:1|import x from "y"|^^^^^^||SyntaxError: Cannot use import statement outside a module
+no displayErrors compile evalmachine.<anonymous>:1|foo(|    ||SyntaxError: Unexpected end of input
+nested frames nest.js:1|function inner() { throw new TypeError("deep") }|                   ^||TypeError: deep|    at inner (nest.js:1:26)|    at outer (nest.js:2:20)|    at nest.js:3:1
+default filename evalmachine.<anonymous>:1|undefinedFn()|^||ReferenceError: undefinedFn is not defined|    at evalmachine.<anonymous>:1:1
+no displayErrors TypeError: Cannot read properties of null (reading 'q')|    at nd.js:1:6
+thrown primitive string str
+stack in script     at q.js:1:1
+runInContext plain object threw TypeError ERR_INVALID_ARG_TYPE The "contextifiedObject" argument must be an vm.Context. Received an instance of Object
+runInContext number threw TypeError ERR_INVALID_ARG_TYPE The "object" argument must be of type object. Received type number (5)
+Script.runInContext plain threw TypeError ERR_INVALID_ARG_TYPE The "contextifiedObject" argument must be an vm.Context. Received an instance of Object
+isContext number threw TypeError ERR_INVALID_ARG_TYPE The "object" argument must be of type object. Received type number (5)
+createContext number threw TypeError ERR_INVALID_ARG_TYPE The "object" argument must be of type object. Received type number (5)
+microtaskMode threw TypeError ERR_INVALID_ARG_VALUE The property 'options.microtaskMode' must be one of: 'afterEvaluate', undefined. Received 'bad'
+codeGeneration.strings threw TypeError ERR_INVALID_ARG_TYPE The "options.codeGeneration.strings" property must be of type boolean. Received type number (1)
+code coerced 5
+filename type threw TypeError ERR_INVALID_ARG_TYPE The "options.filename" property must be of type string. Received type number (5)
+lineOffset type threw TypeError ERR_INVALID_ARG_TYPE The "options.lineOffset" property must be of type number. Received type string ('x')
+cachedData type threw TypeError ERR_INVALID_ARG_TYPE The "options.cachedData" property must be an instance of Buffer, TypedArray, or DataView. Received type string ('x')
+timeout range threw RangeError ERR_OUT_OF_RANGE The value of "options.timeout" is out of range. It must be >= 1 && <= 4294967295. Received -1
+timeout integer threw RangeError ERR_OUT_OF_RANGE The value of "options.timeout" is out of range. It must be an integer. Received 1.5
+compileFunction code threw TypeError ERR_INVALID_ARG_TYPE The "code" argument must be of type string. Received type number (5)
+compileFunction params threw TypeError ERR_INVALID_ARG_TYPE The "params[1]" argument must be of type string. Received type number (5)
+compileFunction params type threw TypeError ERR_INVALID_ARG_TYPE The "params" argument must be an instance of Array. Received type string ('a')
+contextExtensions type threw TypeError ERR_INVALID_ARG_TYPE The "options.contextExtensions[0]" property must be of type object. Received type number (5)
+measureMemory mode threw TypeError ERR_INVALID_ARG_VALUE The property 'options.mode' must be one of: 'summary', 'detailed'. Received 'x'
+Script options string threw TypeError ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received type string ('x.js')
+caught rej
+async 5
+order after-this,after-ctx,ae-micro,after-ae,tick,this-micro,ctx-micro,outer-micro

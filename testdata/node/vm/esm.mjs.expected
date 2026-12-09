@@ -1,0 +1,4 @@
+function true true
+Script,compileFunction,constants,createContext,createScript,default,isContext,measureMemory,runInContext,runInNewContext,runInThisContext
+42
+2
