@@ -1,0 +1,65 @@
+Socket,_createSocketHandle,createSocket
+bad type TypeError ERR_SOCKET_BAD_TYPE Bad socket type specified. Valid types are: udp4, udp6
+no type TypeError ERR_SOCKET_BAD_TYPE Bad socket type specified. Valid types are: udp4, udp6
+bad lookup TypeError ERR_INVALID_ARG_TYPE The "lookup" argument must be of type function. Received type number (5)
+type udp4 true true
+address unbound Error EBADF getsockname EBADF
+setTTL unbound Error EBADF setTTL EBADF
+setBroadcast unbound Error EBADF setBroadcast EBADF
+remoteAddress Error ERR_SOCKET_DGRAM_NOT_CONNECTED Not connected
+disconnect Error ERR_SOCKET_DGRAM_NOT_CONNECTED Not connected
+send port 0 RangeError ERR_SOCKET_BAD_PORT Port should be > 0 and < 65536. Received type number (0).
+send port 70000 RangeError ERR_SOCKET_BAD_PORT Port should be > 0 and < 65536. Received type number (70000).
+send no port RangeError ERR_SOCKET_BAD_PORT Port should be > 0 and < 65536. Received function .
+send bad buffer TypeError ERR_INVALID_ARG_TYPE The "buffer" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (5)
+send bad list TypeError ERR_INVALID_ARG_TYPE The "buffer list arguments" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received an instance of Array
+send bad address TypeError ERR_INVALID_ARG_TYPE The "address" argument must be of type string. Received type number (5)
+send offset RangeError ERR_BUFFER_OUT_OF_BOUNDS "offset" is outside of buffer bounds
+send length RangeError ERR_BUFFER_OUT_OF_BOUNDS "length" is outside of buffer bounds
+connect port 0 RangeError ERR_SOCKET_BAD_PORT Port should be > 0 and < 65536. Received type number (0).
+membership TypeError ERR_MISSING_ARGS The "multicastAddress" argument must be specified
+ttl type TypeError ERR_INVALID_ARG_TYPE The "ttl" argument must be of type number. Received type string ('x')
+iface type TypeError ERR_INVALID_ARG_TYPE The "interfaceAddress" argument must be of type string. Received type number (5)
+recv buffer SystemError ERR_SOCKET_BUFFER_SIZE Could not get or set buffer size: uv_recv_buffer_size returned EBADF (bad file descriptor)
+queue ok [ 0, 0 ]
+ref ok true
+close twice Error ERR_SOCKET_DGRAM_NOT_RUNNING Not running
+send closed Error ERR_SOCKET_DGRAM_NOT_RUNNING Not running
+bind closed Error ERR_SOCKET_DGRAM_NOT_RUNNING Not running
+closed
+bind returned, listening event, bind callback
+server address 127.0.0.1 IPv4 number
+bind twice Error ERR_SOCKET_ALREADY_BOUND Socket is already bound
+client implicit bind 0.0.0.0
+rinfo 127.0.0.1 IPv4 5 number
+got ["","AB","default address","list!","localhost","plain","slice","slice"]
+sent default:null:15 empty:null:0 list:null:5 localhost:null:9 plain:null:5 slice:null:5 strslice:null:5 typed:null:2
+too big EMSGSIZE send send EMSGSIZE 127.0.0.1:PORT 127.0.0.1 true
+busy EADDRINUSE bind bind EADDRINUSE 127.0.0.1:PORT 127.0.0.1 true number
+lookup ENOTFOUND getaddrinfo nonexistent.invalid
+setTTL ok 64
+setTTL 300 Error EINVAL setTTL EINVAL
+setBroadcast ok undefined
+setMulticastTTL ok 2
+setMulticastTTL 1000 Error EINVAL setMulticastTTL EINVAL
+setMulticastLoopback ok false
+setMulticastLoopback 1 ok 1
+addMembership unicast Error EINVAL addMembership EINVAL
+setMulticastInterface ok undefined
+connect while connecting Error ERR_SOCKET_DGRAM_IS_CONNECTED Already connected
+listening, connect callback
+remote 127.0.0.1 IPv4 true local 127.0.0.1
+connect twice Error ERR_SOCKET_DGRAM_IS_CONNECTED Already connected
+send with port ok undefined
+send with undefined Error ERR_SOCKET_DGRAM_IS_CONNECTED Already connected
+conn sent null 3
+server from conn x
+conn got reply x
+remote after disconnect Error ERR_SOCKET_DGRAM_NOT_CONNECTED Not connected
+unconnected send null 5
+connect lookup ENOTFOUND
+connect failed remote Error ERR_SOCKET_DGRAM_NOT_CONNECTED Not connected
+close order sync, client, conn, server
+rebound same port true
+aborted socket closed
+unref'd: the program ends

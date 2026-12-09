@@ -1,0 +1,6 @@
+function true
+server ::1 IPv6
+sent null 7
+got over v6 ::1 IPv6 7
+connected ::1 ::1
+done

@@ -156,20 +156,20 @@ impl Write for NetStream {
 
 /// A socket error, Node-shaped on the loop thread ([`error_value`]).
 pub(super) struct NetError {
-    code: String,
+    pub(super) code: String,
     /// libuv's (negative) error number; 0 for none (TLS errors).
-    errno: i32,
-    desc: String,
+    pub(super) errno: i32,
+    pub(super) desc: String,
     /// `connect`, `listen`, `read`, `write`, `getaddrinfo`, or empty (a TLS
     /// error: the message is `desc`).
-    syscall: &'static str,
-    address: Option<String>,
-    port: Option<u16>,
+    pub(super) syscall: &'static str,
+    pub(super) address: Option<String>,
+    pub(super) port: Option<u16>,
     hostname: Option<String>,
 }
 
 impl NetError {
-    fn io(e: &io::Error, syscall: &'static str) -> Self {
+    pub(super) fn io(e: &io::Error, syscall: &'static str) -> Self {
         let (code, errno, desc) = classify(e);
         Self {
             code: code.to_string(),
@@ -182,7 +182,7 @@ impl NetError {
         }
     }
 
-    fn at(mut self, addr: &SocketAddr) -> Self {
+    pub(super) fn at(mut self, addr: &SocketAddr) -> Self {
         self.address = Some(addr.ip().to_string());
         self.port = Some(addr.port());
         self
@@ -195,7 +195,7 @@ impl NetError {
         self
     }
 
-    fn plain(code: &str, desc: &str) -> Self {
+    pub(super) fn plain(code: &str, desc: &str) -> Self {
         Self {
             code: code.to_string(),
             errno: 0,
@@ -209,7 +209,7 @@ impl NetError {
 }
 
 /// libuv's error number for `code` on this platform (negative).
-fn uv_errno(code: &str) -> i32 {
+pub(super) fn uv_errno(code: &str) -> i32 {
     #[cfg(windows)]
     let n = match code {
         "ECONNREFUSED" => -4078,

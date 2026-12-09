@@ -1,0 +1,6 @@
+add ok undefined
+drop ok undefined
+drop again EADDRNOTAVAIL dropMembership EADDRNOTAVAIL
+add unicast EINVAL addMembership EINVAL
+ssm type ERR_INVALID_ARG_TYPE The "sourceAddress" argument must be of type string. Received type number (5)
+closed

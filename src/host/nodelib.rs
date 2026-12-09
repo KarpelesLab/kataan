@@ -81,7 +81,7 @@ pub type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
 
 /// The lazy modules (see the module docs). A test checks each export list
 /// against what the module returns.
-pub const LAZY: [LazyLib; 21] = [
+pub const LAZY: [LazyLib; 22] = [
     (
         "string_decoder",
         STRING_DECODER_JS,
@@ -600,6 +600,12 @@ pub const LAZY: [LazyLib; 21] = [
         &["Interface", "Readline", "createInterface"],
         false,
     ),
+    (
+        "dgram",
+        include_str!("js/dgram.js"),
+        &["Socket", "_createSocketHandle", "createSocket"],
+        true,
+    ),
 ];
 
 /// The export names of `node:assert` and `node:assert/strict`.
@@ -679,6 +685,14 @@ fn load_lazy(
         && let Some(h) = host.as_handle()
     {
         super::crypto::install(cx, crate::heap::Handle::from_raw(h));
+    }
+    // `node:dgram`'s native half (`super::dgram`), on its first load.
+    #[cfg(feature = "net")]
+    if name == "dgram"
+        && !cx.has_own(host, "udpBind")
+        && let Some(h) = host.as_handle()
+    {
+        super::dgram::install(cx, crate::heap::Handle::from_raw(h));
     }
     // `node:http2`'s native half (`super::http2`), on its first load.
     #[cfg(feature = "net")]
