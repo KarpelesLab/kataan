@@ -50,6 +50,8 @@ pub mod timers;
 #[cfg(feature = "net")]
 mod tls;
 pub mod uncaught;
+#[cfg(feature = "module")]
+mod vm;
 #[cfg(all(feature = "module", feature = "wasi"))]
 mod wasi;
 pub mod web;

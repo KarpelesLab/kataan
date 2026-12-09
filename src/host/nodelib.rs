@@ -81,7 +81,7 @@ pub type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
 
 /// The lazy modules (see the module docs). A test checks each export list
 /// against what the module returns.
-pub const LAZY: [LazyLib; 28] = [
+pub const LAZY: [LazyLib; 29] = [
     (
         "string_decoder",
         STRING_DECODER_JS,
@@ -657,6 +657,23 @@ pub const LAZY: [LazyLib; 28] = [
         false,
     ),
     ("zlib", include_str!("js/zlib.js"), ZLIB_EXPORTS, false),
+    (
+        "vm",
+        include_str!("js/vm.js"),
+        &[
+            "Script",
+            "compileFunction",
+            "constants",
+            "createContext",
+            "createScript",
+            "isContext",
+            "measureMemory",
+            "runInContext",
+            "runInNewContext",
+            "runInThisContext",
+        ],
+        false,
+    ),
 ];
 
 const INSPECTOR_JS: &str = include_str!("js/inspector.js");
@@ -830,6 +847,13 @@ fn load_lazy(
         && let Some(h) = host.as_handle()
     {
         super::http2::install(cx, crate::heap::Handle::from_raw(h));
+    }
+    // `node:vm`'s native half (`super::vm`), on its first load.
+    if name == "vm"
+        && !cx.has_own(host, "vm")
+        && let Some(h) = host.as_handle()
+    {
+        super::vm::install(cx, crate::heap::Handle::from_raw(h));
     }
     #[cfg(not(feature = "net"))]
     if net {
