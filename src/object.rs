@@ -913,10 +913,23 @@ impl ExtraPool {
     }
 
     /// Keeps a dying object's `extra` part when it can be reset to a fresh
-    /// one in place (and there is room); drops it otherwise. Out of line,
-    /// so the sweep's common case (no `extra` part) stays small.
-    #[inline(never)]
+    /// one in place (and there is room); drops it otherwise. (Inline into
+    /// `release_rest`, itself off the sweep's common path: the usual part,
+    /// with no rare part, is a reset and a push.)
+    #[inline(always)]
     fn give(&mut self, mut x: Box<ObjectExtra>) {
+        if x.rare.is_none() && self.boxes.len() < Self::CAP {
+            self.note_swept(core::mem::size_of::<ObjectExtra>() / 8);
+            x.class_tag = NO_CLASS_TAG;
+            self.boxes.push(x);
+        } else {
+            self.give_slow(x);
+        }
+    }
+
+    /// [`give`](Self::give) of a part with a rare part, or with the pool full.
+    #[inline(never)]
+    fn give_slow(&mut self, mut x: Box<ObjectExtra>) {
         // (The part itself and what its rare part holds.)
         let mut words = core::mem::size_of::<ObjectExtra>() / 8;
         if let Some(r) = x.rare.take() {
