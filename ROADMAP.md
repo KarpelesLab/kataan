@@ -479,9 +479,9 @@ These make Kataan more than a fast interpreter. They are *engine* capabilities
 > double versions and in the generic tier (≥ 5 close keys on an int
 > register, ≥ 8 when the subject needs an exactness conversion first).
 > The table is data laid out as `lea rax, [rip + case]` entries so the
-> assembler's `rel32` fixups relocate it. x86-64 only (aarch64 keeps the
-> compare chain). (2) A **swap loop's iteration check** moves to its fast
-> version's entry checks when nothing there writes heap state
+> assembler's `rel32` fixups relocate it (aarch64 too since, below).
+> (2) A **swap loop's iteration check** moves to its fast version's
+> entry checks when nothing there writes heap state
 > (`KATAAN_JIT_ITERHOIST=0` off): `fibPair` 56 → 42 instructions per
 > iteration, `rot3` 47 → 37 (the swap itself already allocated nothing:
 > `Compiler::plain_swap_stmt`). (3) **Run-proved method guards**
@@ -493,6 +493,39 @@ These make Kataan more than a fast interpreter. They are *engine* capabilities
 > callgrind's `--dump-instr=yes` it gives per-instruction profiles of
 > compiled code; `perf` is not installed here).
 >
+> **Since (2026-12-10, later):** (1) **Nested run-proved guards**: an
+> inner level's inlined guard (`dot`'s own `this.getX()` inside
+> `acc.add(a.dot(b) + …)`) is run-proved like an outermost one — it is
+> lazily pending as well, and a leave or call inside its body already
+> sets every enclosing level's marker and save slot and copies each
+> level's callee from its proof (`lazy_pend_store`). (2) An inlined
+> call's **primitives test** (`PlainPrims`) no longer pins its operands
+> to memory (the loop counter it tests is promoted, an int register), and
+> in a fast version, on Numbers, it emits nothing. (3) **Receivers tested
+> on entry**: a `RequireObjectCoercible` on a register no op of the loop
+> writes outside its fast versions' arms is made once, in the fast
+> version's entry checks (`roc_entry_regs`, `KATAAN_JIT_ROCENTRY=0` off).
+> The method loop went 237 → 125 instructions per iteration (cachegrind,
+> 2M iterations: 478.7M → 255.8M), `run(3000000)` ×10 205 → 123 ms
+> (node 33 ms). (4) **Swap loops in int registers**: a
+> destructuring swap's iterator-protocol arm, run only by the plain copy,
+> no longer pins the swap's temporaries, so `[a, b] = [b, (a + b) % m]`
+> keeps `a`, `b` and its temporaries in int registers and its `%` takes
+> the integer version's integer path (`imod` / `imod_const`, which bail
+> on a zero divisor, `-2^31` and a `-0` remainder of a negative
+> dividend); a register only the arms name is no int register, and the
+> hoisted iteration check stores its boolean only if something reads it.
+> `fibPair` 42 → 31 instructions per iteration, `rot3` 22 fewer (800k
+> iterations: 45.96M → 38.87M, 42.96M → 25.54M); `swap.js`'s scalar part
+> 280 → 122 ms (node 169 ms). (5) **aarch64 jump tables**: the same
+> `switch_tree::dispatch` drives the aarch64 baseline body — the
+> subject's bits, when exactly an integer Number (`fcvtzs` / `scvtf`
+> round trip, `-0` as `0`), index a table of `b` instructions after a
+> `br` (the encoder gained `adr`). Under qemu-aarch64 (best of 3, table
+> vs `KATAAN_JIT_SWITCHTABLE=0`): a 33-case interpreter loop 40 vs 80 ms,
+> a 12-case dense function 287 vs 328 ms, a 10-case interpreter 180 vs
+> 213 ms.
+>
 > **Remaining:** direct `eval` / `Env` bodies keep a function interpreted
 > (`TailCallThis` is only emitted in such bodies, after an `Env` callee
 > lookup, so it gates nothing on its own); call-heavy code is ~1.6x node
@@ -500,9 +533,19 @@ These make Kataan more than a fast interpreter. They are *engine* capabilities
 > above: ~41 instructions per activation, of which a global read of
 > `fib` is 9, the native call sequence ~35 per native call, and every
 > constant operand is still stored to the register file for the slow
-> paths' interpreter fallback). Inlined method guards nested in an
-> inlined body are not run-proved (`outermost` only), which leaves
-> method-heavy OO loops ~7x node (205 vs 29 ms). In the self-inlined `fib`, an inline
+> paths' interpreter fallback; not changed this round — profiled
+> (callgrind, `fib(25)`), the cost is spread thin: the two reads of
+> `fib` per activation, 9 each; the first inlined guard of each
+> activation, whose frame proof the prologue empties, so it runs its
+> limit check and memo identification out of line, ~20; the constant
+> stores; the epilogue). Method-heavy
+> OO loops are still ~4x node: of the method loop's ~125 instructions
+> per iteration, the `acc.add` method read (a memo compare with the int
+> GPRs saved around it, ~13), the property reads' stores of their
+> results to the register file nothing reads (4 × 1), the inlined
+> guards' argument stores and promoted-register reloads, and the
+> double↔int conversions around `(this.s + v) | 0` are the largest
+> parts left. In the self-inlined `fib`, an inline
 > guard after a call re-identifies its callee and re-checks room (its
 > receiver-cache memo and `ok` slot are emptied by every call), each
 > call still costs its callee identification, the stack-room check and
@@ -3689,7 +3732,8 @@ constructor / class field / leave-arm / throw-tail work, node alongside): derive
 check and a double `%` remain), `switch` dispatch 2.2x → 1.6x (speculative integer versions despite a
 `throw new Error` default; the dispatch is still a compare chain, the string pick a hashed memo probe),
 `for…in` 0.6x, accessor-heavy loops 0.4x. (2026-12-10, best of 5: swap 1.9x → 1.8x with the iteration check
-hoisted (the double `%` and the swap's temporaries through the register file remain), `switch` 1.7x → 1.6x with
+hoisted (since, the swap's values and temporaries are int registers and its `%` an integer one: `fibPair` 42 → 31
+instructions per iteration, `rot3` 22 fewer), `switch` 1.7x → 1.6x with
 jump tables (its dense dispatch is well predicted either way; the gain is in instructions: a 32-case switch
 −7%, the loop of a 12-case one −7%).)
 
