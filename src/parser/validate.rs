@@ -676,14 +676,14 @@ impl Validator {
     /// It is a Syntax Error if any element of `bound` (the BoundNames of a
     /// lexical for-head declaration) also occurs in the VarDeclaredNames of the
     /// loop body.
-    fn check_no_var_redeclare(&self, bound: &[(String, Span)], body: &Stmt) -> Result<()> {
+    fn check_no_var_redeclare(&self, bound: &[(&str, Span)], body: &Stmt) -> Result<()> {
         if bound.is_empty() {
             return Ok(());
         }
         let mut vars = Vec::new();
         collect_vars_only(body, &mut vars);
         for (name, span) in bound {
-            if vars.iter().any(|v| v.as_ref() == name.as_str()) {
+            if vars.contains(name) {
                 return Err(self.err(
                     *span,
                     "a lexical for-head binding may not be redeclared by a `var` \
@@ -696,7 +696,7 @@ impl Validator {
 
     /// It is a Syntax Error if the BoundNames of a for-head ForDeclaration
     /// contain any duplicate entries (e.g. `for (let [x, x] of …)`).
-    fn check_no_dup_bound_names(&self, bound: &[(String, Span)]) -> Result<()> {
+    fn check_no_dup_bound_names(&self, bound: &[(&str, Span)]) -> Result<()> {
         for (i, (name, _)) in bound.iter().enumerate() {
             if bound[..i].iter().any(|(n, _)| n == name) {
                 return Err(self.err(
@@ -1016,7 +1016,7 @@ impl Validator {
         if simple && !strict && !unique_required {
             return Ok(());
         }
-        let mut names: Vec<(String, Span)> = Vec::new();
+        let mut names: Vec<(&str, Span)> = Vec::new();
         for p in params {
             let mut bound = Vec::new();
             collect_bound_names(&p.target, &mut bound);
@@ -1746,7 +1746,7 @@ impl Validator {
         // let/const/class — are early errors. Collect every top-level lexical
         // *binding* name (including module-top-level functions, and the names
         // bound by an `export <decl>`) and reject duplicates.
-        let mut top_lex: Vec<(Box<str>, Span)> = Vec::new();
+        let mut top_lex: Vec<(&str, Span)> = Vec::new();
         for stmt in body {
             collect_module_top_lexical(stmt, &mut top_lex);
         }
@@ -1756,11 +1756,11 @@ impl Validator {
         // A module top-level LexicallyDeclaredName (let/const/class, and — unlike
         // a script — a top-level function declaration) may not also be a
         // VarDeclaredName (`var f; function f() {}` is a module early error).
-        let mut var_only: Vec<Box<str>> = Vec::new();
+        let mut var_only: Vec<&str> = Vec::new();
         for stmt in body {
             collect_vars_only(stmt, &mut var_only);
         }
-        let var_only: BTreeSet<&str> = var_only.iter().map(|v| &**v).collect();
+        let var_only: BTreeSet<&str> = var_only.into_iter().collect();
         for (name, span) in &top_lex {
             if var_only.contains(&**name) {
                 return Err(self.err(
@@ -1773,9 +1773,9 @@ impl Validator {
         // The set of names bound at the module top level (VarDeclaredNames +
         // LexicallyDeclaredNames + imported bindings) against which a local
         // `export { x }` is checked.
-        let mut declared: Vec<Box<str>> = Vec::new();
-        let mut lexical: Vec<(Box<str>, Span, bool)> = Vec::new();
-        let mut vars: Vec<Box<str>> = Vec::new();
+        let mut declared: Vec<&str> = Vec::new();
+        let mut lexical: Vec<(&str, Span, bool)> = Vec::new();
+        let mut vars: Vec<&str> = Vec::new();
         for stmt in body {
             collect_top_level_decls(stmt, &mut lexical, &mut vars, true);
             if let Stmt::Import(decl) = stmt {
@@ -1783,15 +1783,15 @@ impl Validator {
                     let (name, span) = match s {
                         crate::ast::ImportSpecifier::Default(id)
                         | crate::ast::ImportSpecifier::Namespace(id)
-                        | crate::ast::ImportSpecifier::Source(id) => (id.name.clone(), id.span),
+                        | crate::ast::ImportSpecifier::Source(id) => (&*id.name, id.span),
                         crate::ast::ImportSpecifier::Named { local, .. } => {
-                            (local.name.clone(), local.span)
+                            (&*local.name, local.span)
                         }
                     };
                     // Module code is always strict, so an imported binding may not
                     // be named `eval` or `arguments` (a strict BindingIdentifier
                     // early error).
-                    if &*name == "eval" || &*name == "arguments" {
+                    if name == "eval" || name == "arguments" {
                         return Err(self.err(
                             span,
                             "an imported binding may not be named `eval` or `arguments` in strict (module) code",
@@ -1803,7 +1803,7 @@ impl Validator {
             // `export default <expr/anonymous decl>` introduces the synthetic
             // binding `*default*`, which backs a local `default` export.
             if let Stmt::Export(ExportDecl::Default { .. }) = stmt {
-                declared.push("*default*".into());
+                declared.push("*default*");
             }
         }
         declared.extend(vars);
@@ -1820,8 +1820,8 @@ impl Validator {
                     exported.push((String::from("default"), *span));
                 }
                 ExportDecl::Decl { declaration, span } => {
-                    let mut names: Vec<(Box<str>, Span, bool)> = Vec::new();
-                    let mut vsink: Vec<Box<str>> = Vec::new();
+                    let mut names: Vec<(&str, Span, bool)> = Vec::new();
+                    let mut vsink: Vec<&str> = Vec::new();
                     collect_top_level_decls(declaration, &mut names, &mut vsink, true);
                     for n in names.into_iter().map(|(n, _, _)| n).chain(vsink) {
                         exported.push((n.to_string(), *span));
@@ -1868,7 +1868,7 @@ impl Validator {
             return Err(self.err(span, "duplicate export name in module"));
         }
         // Every local export binding must be declared somewhere in the module.
-        let declared: BTreeSet<&str> = declared.iter().map(|d| &**d).collect();
+        let declared: BTreeSet<&str> = declared.into_iter().collect();
         for (name, span) in &bindings {
             if !declared.contains(name.as_str()) {
                 return Err(self.err(*span, "export of an undeclared identifier"));
@@ -1886,8 +1886,8 @@ impl Validator {
         // Collect the body's top-level lexical names (let/const/class, plus
         // top-level function declarations, which are not var-hoisted out of a
         // function-parameter scope for this check).
-        let mut lexical: Vec<(Box<str>, Span, bool)> = Vec::new();
-        let mut vars: Vec<Box<str>> = Vec::new();
+        let mut lexical: Vec<(&str, Span, bool)> = Vec::new();
+        let mut vars: Vec<&str> = Vec::new();
         for stmt in body {
             collect_top_level_decls(stmt, &mut lexical, &mut vars, true);
         }
@@ -1904,7 +1904,7 @@ impl Validator {
             if *is_function {
                 continue;
             }
-            if param_names.iter().any(|(n, _)| n.as_str() == name.as_ref()) {
+            if param_names.iter().any(|(n, _)| *n == *name) {
                 return Err(self.err(
                     *span,
                     "a lexical declaration conflicts with a parameter of the same name",
@@ -1930,13 +1930,13 @@ impl Validator {
         // Any lexically-declared name in the catch body (let/const/class or a
         // block-level function declaration) conflicts with a catch binding of the
         // same name.
-        let mut lexical: Vec<(Box<str>, Span, bool)> = Vec::new();
+        let mut lexical: Vec<(&str, Span, bool)> = Vec::new();
         let mut sink = Vec::new();
         for stmt in body {
             collect_top_level_decls(stmt, &mut lexical, &mut sink, false);
         }
         for (name, span, _) in &lexical {
-            if bound.iter().any(|(n, _)| n.as_str() == name.as_ref()) {
+            if bound.iter().any(|(n, _)| *n == *name) {
                 return Err(self.err(
                     *span,
                     "a `catch` body may not lexically redeclare the catch parameter",
@@ -1952,7 +1952,7 @@ impl Validator {
                 collect_vars_only(stmt, &mut vars);
             }
             for (name, span) in &bound {
-                if vars.iter().any(|v| v.as_ref() == name.as_str()) {
+                if vars.contains(name) {
                     return Err(self.err(
                         *span,
                         "a destructuring `catch` binding may not be redeclared by a `var`",
@@ -1964,7 +1964,7 @@ impl Validator {
     }
 
     /// The `CatchParameter` BoundNames must not contain duplicates.
-    fn check_no_dup_catch_names(&self, bound: &[(String, Span)]) -> Result<()> {
+    fn check_no_dup_catch_names(&self, bound: &[(&str, Span)]) -> Result<()> {
         for (i, (name, _)) in bound.iter().enumerate() {
             if bound[..i].iter().any(|(n, _)| n == name) {
                 return Err(self.err(
@@ -1990,8 +1990,8 @@ impl Validator {
         top_level: bool,
         strict: bool,
     ) -> Result<()> {
-        let mut lexical: Vec<(Box<str>, Span, bool)> = Vec::new();
-        let mut vars: Vec<Box<str>> = Vec::new();
+        let mut lexical: Vec<(&str, Span, bool)> = Vec::new();
+        let mut vars: Vec<&str> = Vec::new();
 
         for stmt in body {
             collect_top_level_decls(stmt, &mut lexical, &mut vars, top_level);
@@ -2030,10 +2030,10 @@ impl Validator {
 /// the redeclaration check. `var` names are collected through nested
 /// non-function blocks (hoisting); lexical names are only the immediate
 /// declarations of this scope.
-fn collect_top_level_decls(
-    stmt: &Stmt,
-    lexical: &mut Vec<(Box<str>, Span, bool)>,
-    vars: &mut Vec<Box<str>>,
+fn collect_top_level_decls<'a>(
+    stmt: &'a Stmt,
+    lexical: &mut Vec<(&'a str, Span, bool)>,
+    vars: &mut Vec<&'a str>,
     top_level: bool,
 ) {
     match stmt {
@@ -2061,15 +2061,15 @@ fn collect_top_level_decls(
                 // duplicate involving one of them remains an early error.
                 let annexb_fn = !f.is_generator && !f.is_async;
                 if top_level {
-                    vars.push(id.name.clone());
+                    vars.push(&*id.name);
                 } else {
-                    lexical.push((id.name.clone(), id.span, annexb_fn));
+                    lexical.push((&*id.name, id.span, annexb_fn));
                 }
             }
         }
         Stmt::Class(c) => {
             if let Some(id) = &c.id {
-                lexical.push((id.name.clone(), id.span, false));
+                lexical.push((&*id.name, id.span, false));
             }
         }
         Stmt::Labeled { body, .. } => collect_top_level_decls(body, lexical, vars, top_level),
@@ -2092,16 +2092,16 @@ fn collect_top_level_decls(
 /// top-level `FunctionDeclaration` is a LexicallyDeclaredName, so it is included
 /// here (with `let`/`const`/`class`); plain `var`s are not (they may be
 /// redeclared). Descends through an `export <decl>` to its inner declaration.
-fn collect_module_top_lexical(stmt: &Stmt, out: &mut Vec<(Box<str>, Span)>) {
+fn collect_module_top_lexical<'a>(stmt: &'a Stmt, out: &mut Vec<(&'a str, Span)>) {
     match stmt {
         Stmt::Function(f) => {
             if let Some(id) = &f.id {
-                out.push((id.name.clone(), id.span));
+                out.push((&*id.name, id.span));
             }
         }
         Stmt::Class(c) => {
             if let Some(id) = &c.id {
-                out.push((id.name.clone(), id.span));
+                out.push((&*id.name, id.span));
             }
         }
         Stmt::Var(decl) if decl.kind != VarDeclKind::Var => {
@@ -2125,7 +2125,7 @@ fn collect_module_top_lexical(stmt: &Stmt, out: &mut Vec<(Box<str>, Span)>) {
                     | crate::ast::ImportSpecifier::Source(id)
                     | crate::ast::ImportSpecifier::Named { local: id, .. } => id,
                 };
-                out.push((id.name.clone(), id.span));
+                out.push((&*id.name, id.span));
             }
         }
         Stmt::Export(decl) => {
@@ -2201,7 +2201,7 @@ fn labels_a_function(stmt: &Stmt) -> bool {
 }
 
 /// Pushes the names bound by a `var` declaration.
-fn push_var_names(decl: &VarDecl, vars: &mut Vec<Box<str>>) {
+fn push_var_names<'a>(decl: &'a VarDecl, vars: &mut Vec<&'a str>) {
     for d in &decl.declarations {
         let mut names = Vec::new();
         collect_bound_names(&d.target, &mut names);
@@ -2213,7 +2213,7 @@ fn push_var_names(decl: &VarDecl, vars: &mut Vec<Box<str>>) {
 
 /// Collects only `var`-declared names hoisted through non-function nested
 /// statements (a function creates a new var scope and stops the recursion).
-fn collect_vars_only(stmt: &Stmt, vars: &mut Vec<Box<str>>) {
+fn collect_vars_only<'a>(stmt: &'a Stmt, vars: &mut Vec<&'a str>) {
     match stmt {
         Stmt::Var(decl) if decl.kind == VarDeclKind::Var => push_var_names(decl, vars),
         Stmt::Block { body, .. } => {
@@ -2512,9 +2512,9 @@ fn is_strict_reserved_word(name: &str) -> bool {
     )
 }
 
-fn collect_bound_names(target: &BindingTarget, out: &mut Vec<(String, Span)>) {
+fn collect_bound_names<'a>(target: &'a BindingTarget, out: &mut Vec<(&'a str, Span)>) {
     match target {
-        BindingTarget::Ident(id) => out.push((id.name.to_string(), id.span)),
+        BindingTarget::Ident(id) => out.push((&id.name, id.span)),
         BindingTarget::Array(p) => {
             for el in &p.elements {
                 match el {
