@@ -98,6 +98,15 @@ fn async_hooks_create_hook() {
     check_tiers("hooks.js");
 }
 
+/// Async resources: ids 0 in promise jobs with no hook, the Timeout /
+/// Immediate objects as their callbacks' resources, and the provider types
+/// and resource classes of nextTicks, fs requests, DNS lookups, TCP sockets
+/// and servers.
+#[test]
+fn async_hooks_resources() {
+    check_tiers("resources.js");
+}
+
 /// diagnostics_channel: channels, stores and tracing channels.
 #[test]
 fn diagnostics_channel() {

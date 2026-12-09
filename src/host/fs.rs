@@ -1953,7 +1953,7 @@ fn p_watch(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         return Err(sys_error(cx, &e, "watch", Some(&p), None));
     };
     let lst = cx.persist(listener);
-    let sender = super::timers::open_source_in(cx, move |cx, ev| match ev {
+    let sender = super::timers::open_source_as(cx, "FSEVENTWRAP", move |cx, ev| match ev {
         super::timers::SourceEvent::Data(b) => {
             let Ok(events) = b.downcast::<Vec<(&'static str, String)>>() else {
                 return Ok(());
@@ -2017,7 +2017,7 @@ fn p_watch_file(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let mut prev = stat_of(&p);
     // What the JS listener gets: the current and previous stat arrays.
     type Change = (Option<StatRaw>, Option<StatRaw>);
-    let sender = super::timers::open_source_in(cx, move |cx, ev| match ev {
+    let sender = super::timers::open_source_as(cx, "STATWATCHER", move |cx, ev| match ev {
         super::timers::SourceEvent::Data(b) => {
             let Ok(change) = b.downcast::<Change>() else {
                 return Ok(());
@@ -2065,7 +2065,7 @@ fn p_watch_file(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 pub fn primitives(interp: &mut Interp) -> NanBox {
     type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> Result<NanBox, NanBox>;
     let h = interp.realm_mut().new_object();
-    let plain: [(&str, u32, Prim); 16] = [
+    let plain: [(&str, u32, Prim); 17] = [
         ("stdout", 1, p_stdout),
         ("stderr", 1, p_stderr),
         ("stdin", 0, p_stdin),
@@ -2119,6 +2119,12 @@ pub fn primitives(interp: &mut Interp) -> NanBox {
                 super::timers::set_timer_ref(id as u64, cx.to_boolean(arg(args, 1)))
             });
             Ok(NanBox::boolean(ok))
+        }),
+        // The `Timeout` / `Immediate` object of the next timer / immediate
+        // (its `node:async_hooks` resource).
+        ("nextTimerResource", 1, |cx, args| {
+            super::timers::set_next_timer_resource(cx, arg(args, 0));
+            Ok(NanBox::undefined())
         }),
         ("timerRefresh", 1, |cx, args| {
             let r = num_arg(cx, args, 0).is_some_and(|id| super::timers::refresh_timer(id as u64));

@@ -1,0 +1,22 @@
+sync: A
+outside: none
+after await: A
+after awaiting a timer: A
+fs.stat callback: A
+fs.readFile callback: A
+fs.promises reaction: A
+immediate: A
+after B.run: none
+B error: rejected inside B domainThrown undefined e.domain is it false active in listener none
+reaction in: C
+C error: thrown in a reaction in C domainThrown undefined e.domain is it false active in listener none
+D error: async function in D throws after await domainThrown undefined e.domain is it false active in listener none
+E error: thrown in an fs callback in E domainThrown true e.domain is it true active in listener none
+timer domain: F member: true
+added timer runs in a domain: false
+listening callback: H
+server connection: H
+client data: hi H
+client close: H
+server closed: H
+done: none 0

@@ -1353,11 +1353,15 @@ impl Interp {
     /// was added to an already rejected promise; otherwise it was rejected
     /// with none).
     fn track_rejection(&mut self, promise: Handle, handled: bool) {
+        if self.rejection_tracker.is_none() {
+            return;
+        }
         let idx = self.realm.persist(NanBox::handle(promise.to_raw()));
+        // (A rejection's async context, for the host: Node's domains.)
+        let ctx = self.async_context;
+        let ctx = (!handled && !ctx.is_undefined()).then(|| self.realm.persist(ctx));
         if let Some(t) = self.rejection_tracker.as_mut() {
-            t.push((idx, handled));
-        } else {
-            self.realm.release_persistent(idx);
+            t.push((idx, handled, ctx));
         }
     }
 

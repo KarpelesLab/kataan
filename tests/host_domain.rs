@@ -62,6 +62,16 @@ fn domain_async_routing() {
     assert_eq!(run("async.js"), expected("async.js"));
 }
 
+/// A domain followed through async_hooks and the async context:
+/// `process.domain` across `await`, timers, fs callbacks, fs.promises and
+/// socket events; unhandled rejections, throws in reactions and after an
+/// `await` reaching the domain's 'error'; a throw in an fs callback;
+/// `domain.add(timer)` only marking the timer, as in Node 22.
+#[test]
+fn domain_propagation() {
+    assert_eq!(run("propagation.js"), expected("propagation.js"));
+}
+
 /// What a domain leaves to 'uncaughtException', and a synchronous throw in
 /// `run()` at the top level.
 #[test]

@@ -1,0 +1,19 @@
+main ids 1 0
+promise job ids 0 0 resource Object
+await continuation id 0
+timeout: resource is the Timeout true Timeout id > 1 true
+promise job in a timeout: id 0
+immediate: resource is the Immediate true Immediate trigger is the timeout true
+nextTick resource Object
+fs callback resource FSReqCallback stable true
+init saw the Timeout object true true
+promise job with a hook: id > 0 true
+socket data resource TCP
+init Timeout Timeout
+init Immediate Immediate
+init TickObject Object
+init FSREQCALLBACK FSReqCallback
+init GETADDRINFOREQWRAP GetAddrInfoReqWrap
+init TCPWRAP TCP
+init TCPSERVERWRAP TCP
+hooked callbacks ran true

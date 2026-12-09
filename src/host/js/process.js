@@ -291,9 +291,15 @@ function warnRejection(reason) {
   w2.name = "UnhandledPromiseRejectionWarning";
   proc.emitWarning(w2);
 }
-function unhandled(promise, reason) {
+// `node:domain` installs `proc[kDomainRejection](reason, asyncContext)`: a
+// rejection left unhandled in a domain goes to the domain's 'error' (it
+// returns whether the domain took it), as Node does.
+var kDomainRejection = Symbol.for("kataan.domainRejection");
+function unhandled(promise, reason, context) {
   if (mode === undefined) mode = rejectionMode();
   reported.add(promise);
+  var dr = proc[kDomainRejection];
+  if (typeof dr === "function" && dr(reason, context)) return;
   if (mode === "strict") {
     onUncaught(rejectionError(reason), true);
     if (!proc.emit("unhandledRejection", reason, promise)) warnRejection(reason);
@@ -324,7 +330,7 @@ function onRejections(events) {
       proc.emit("rejectionHandled", p);
     }
   }
-  for (var k = 0; k < pending.length; k++) if (pending[k]) unhandled(pending[k][0], pending[k][1]);
+  for (var k = 0; k < pending.length; k++) if (pending[k]) unhandled(pending[k][0], pending[k][1], pending[k][3]);
 }
 var loopHooks = proc[Symbol.for("kataan.loopHooks")];
 if (typeof loopHooks === "function") {
@@ -388,12 +394,30 @@ if (typeof g.setTimeout === "function" && typeof h.timerRef === "function") {
     setTimeout: g.setTimeout, setInterval: g.setInterval, setImmediate: g.setImmediate,
     clearTimeout: g.clearTimeout, clearInterval: g.clearInterval, clearImmediate: g.clearImmediate
   };
-  var Timeout = function Timeout(id, cb, ms, repeat) {
+  // (Made before the host schedules the timer, which takes it as the
+  // timer's async_hooks resource: `h.nextTimerResource`; the id comes after.)
+  var Timeout = function Timeout(cb, ms, repeat) {
     this._idleTimeout = ms;
     this._onTimeout = cb;
     this._repeat = repeat ? ms : null;
     this._destroyed = false;
-    Object.defineProperty(this, "_id", { value: id });
+  };
+  var withId = function (t, id) {
+    Object.defineProperty(t, "_id", { value: id });
+    return t;
+  };
+  var hasResources = typeof h.nextTimerResource === "function";
+  var schedule = function (rawFn, t, args) {
+    if (hasResources) h.nextTimerResource(t);
+    var id;
+    try {
+      id = rawFn.apply(undefined, args);
+    } catch (e) {
+      // (Scheduled, the host took it; refused, it is dropped.)
+      if (hasResources) h.nextTimerResource(undefined);
+      throw e;
+    }
+    return withId(t, id);
   };
   // `hasRef()` is the object's own flag (it outlives the timer, as in Node).
   Timeout.prototype.ref = function ref() { this._unrefed = false; h.timerRef(this._id, true); return this; };
@@ -403,9 +427,8 @@ if (typeof g.setTimeout === "function" && typeof h.timerRef === "function") {
   Timeout.prototype.close = function close() { raw.clearTimeout(this._id); this._destroyed = true; return this; };
   Timeout.prototype[Symbol.toPrimitive] = function () { return this._id; };
   if (Symbol.dispose) Timeout.prototype[Symbol.dispose] = function () { this.close(); };
-  var Immediate = function Immediate(id, cb) {
+  var Immediate = function Immediate(cb) {
     this._onImmediate = cb;
-    Object.defineProperty(this, "_id", { value: id });
   };
   Immediate.prototype.ref = Timeout.prototype.ref;
   Immediate.prototype.unref = Timeout.prototype.unref;
@@ -417,17 +440,15 @@ if (typeof g.setTimeout === "function" && typeof h.timerRef === "function") {
     return t;
   };
   g.setTimeout = function setTimeout(cb, ms) {
-    var id = raw.setTimeout.apply(undefined, arguments);
     var d = Number(ms);
-    return new Timeout(id, cb, d >= 1 && d <= 2147483647 ? d : 1, false);
+    return schedule(raw.setTimeout, new Timeout(cb, d >= 1 && d <= 2147483647 ? d : 1, false), arguments);
   };
   g.setInterval = function setInterval(cb, ms) {
-    var id = raw.setInterval.apply(undefined, arguments);
     var d = Number(ms);
-    return new Timeout(id, cb, d >= 1 && d <= 2147483647 ? d : 1, true);
+    return schedule(raw.setInterval, new Timeout(cb, d >= 1 && d <= 2147483647 ? d : 1, true), arguments);
   };
   g.setImmediate = function setImmediate(cb) {
-    return new Immediate(raw.setImmediate.apply(undefined, arguments), cb);
+    return schedule(raw.setImmediate, new Immediate(cb), arguments);
   };
   g.clearTimeout = function clearTimeout(t) { raw.clearTimeout(idOf(t)); if (t instanceof Timeout) t._destroyed = true; };
   g.clearInterval = function clearInterval(t) { raw.clearInterval(idOf(t)); if (t instanceof Timeout) t._destroyed = true; };

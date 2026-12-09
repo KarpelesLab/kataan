@@ -112,10 +112,9 @@ impl BrotliEnc {
     fn with<R>(&self, f: impl FnOnce(&mut brotli::Encoder) -> R) -> R {
         BROTLI_ENCODERS.with(|t| {
             let mut t = t.borrow_mut();
-            let e = t
-                .1
-                .get_mut(&self.0)
-                .expect("a brotli encoder used off the thread that made it");
+            let e =
+                t.1.get_mut(&self.0)
+                    .expect("a brotli encoder used off the thread that made it");
             f(e)
         })
     }
@@ -217,11 +216,11 @@ impl Config {
             GZIP => Codec::Enc(Enc::Gzip(Box::new(gzip::Encoder::with_deflate_config(
                 self.deflate(),
             )))),
-            BROTLI_ENCODE => Codec::Enc(Enc::Brotli(BrotliEnc::new(
-                brotli::Encoder::with_config(brotli::EncoderConfig {
+            BROTLI_ENCODE => Codec::Enc(Enc::Brotli(BrotliEnc::new(brotli::Encoder::with_config(
+                brotli::EncoderConfig {
                     quality: self.quality.min(MAX_BROTLI_QUALITY),
-                }),
-            ))),
+                },
+            )))),
             INFLATE => Codec::Dec(Dec::Zlib(zlib::Decoder::new())),
             GUNZIP => Codec::Dec(Dec::Gzip(gzip_decoder())),
             INFLATERAW => {
@@ -712,6 +711,9 @@ fn small(cx: &mut Ctx<'_>, v: NanBox) -> Result<u8, NanBox> {
     })
 }
 
+/// A change to an engine put off until it comes back from the pool.
+type Deferred = Box<dyn FnOnce(&mut Engine)>;
+
 /// An engine object's native state. While an asynchronous write runs, the
 /// engine is out on the I/O pool (`engine` is `None`, `busy` is set); a
 /// `close` meanwhile marks the slot `closed`, and the engine is dropped when
@@ -723,7 +725,7 @@ struct Slot {
     closed: Cell<bool>,
     /// What `params` asked for while the engine was out, applied when it
     /// comes back.
-    deferred: RefCell<Vec<Box<dyn FnOnce(&mut Engine)>>>,
+    deferred: RefCell<Vec<Deferred>>,
     /// A `reset` while the engine was out: the stream restarts when it comes
     /// back, and that write's output is dropped with the old stream.
     reset: Cell<bool>,
@@ -850,34 +852,30 @@ fn write_async(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
         };
         (engine, r)
     };
-    super::timers::spawn_blocking_in(
-        cx,
-        work,
-        move |cx, (engine, r)| {
-            let h = cx.persistent(h_slot);
-            cx.release_persistent(h_slot);
-            let f = cx.persistent(cb_slot);
-            cx.release_persistent(cb_slot);
-            let mut r = r;
-            if let Some(slot) = cx.native_state::<Slot>(h) {
-                slot.busy.set(false);
-                let deferred = core::mem::take(&mut *slot.deferred.borrow_mut());
-                if !slot.closed.get() {
-                    let mut engine = engine;
-                    if slot.reset.replace(false) {
-                        engine.reset();
-                        r = Ok(Vec::new());
-                    }
-                    for f in deferred {
-                        f(&mut engine);
-                    }
-                    *slot.engine.borrow_mut() = Some(engine);
+    super::timers::spawn_blocking_as(cx, "ZLIB", work, move |cx, (engine, r)| {
+        let h = cx.persistent(h_slot);
+        cx.release_persistent(h_slot);
+        let f = cx.persistent(cb_slot);
+        cx.release_persistent(cb_slot);
+        let mut r = r;
+        if let Some(slot) = cx.native_state::<Slot>(h) {
+            slot.busy.set(false);
+            let deferred = core::mem::take(&mut *slot.deferred.borrow_mut());
+            if !slot.closed.get() {
+                let mut engine = engine;
+                if slot.reset.replace(false) {
+                    engine.reset();
+                    r = Ok(Vec::new());
                 }
+                for f in deferred {
+                    f(&mut engine);
+                }
+                *slot.engine.borrow_mut() = Some(engine);
             }
-            let v = write_result(cx, r);
-            cx.call(f, NanBox::undefined(), &[v]).map(|_| ())
-        },
-    );
+        }
+        let v = write_result(cx, r);
+        cx.call(f, NanBox::undefined(), &[v]).map(|_| ())
+    });
     Ok(NanBox::undefined())
 }
 

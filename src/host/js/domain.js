@@ -6,10 +6,19 @@
 //   non-enumerable `domain`); `emit` runs inside the emitter's domain, and an
 //   'error' nobody listens for goes to the domain instead (`domainEmitter`,
 //   `domainThrown: false`);
-// - `setTimeout` / `setInterval` / `setImmediate` (the globals and
-//   `node:timers`), `process.nextTick`, `queueMicrotask` and promise
-//   reactions (`then` / `catch` / `finally`) capture the active domain and
-//   run their callback inside it;
+// - as in Node, through node:async_hooks: an async hook pairs every host
+//   resource made while a domain is active (timers, immediates, nextTicks,
+//   native I/O requests and sockets) with it, and its callback runs inside
+//   the domain (`before` enters, `after` leaves; a throw leaves it entered
+//   for the capture below);
+// - the active domain also rides the engine's async context (an
+//   AsyncLocalStorage), so an `await` continuation or a promise reaction
+//   sees it as `process.domain`, and a promise rejected with no handler
+//   while a domain is active goes to the domain's 'error' listeners (as
+//   `emit('error', reason)`, without `domainThrown`) instead of
+//   'unhandledRejection' (`process.js`: `Symbol.for("kataan.domainRejection")`);
+// - `queueMicrotask` and promise reactions (`then` / `catch` / `finally`)
+//   run their callback inside the domain active when they were queued;
 // - a throw nothing catches while a domain is active goes to that domain's
 //   'error' listeners (`domainThrown: true`) through the process's capture
 //   hook (`process.js`: `Symbol.for("kataan.domainCapture")`), after which
@@ -17,10 +26,9 @@
 //   without 'error' listeners leaves the error to 'uncaughtException' / the
 //   fatal path.
 //
-// Not matched: Node propagates domains through async_hooks, so a resource
-// this module does not wrap (a native I/O callback that never goes through
-// an EventEmitter made inside the domain, an `await` continuation) runs
-// outside it here; `domain.add(timer)` only records the timer as a member.
+// As in Node 22, `domain.add(timer)` sets the timer's `domain` but does not
+// run its callback in the domain. Not matched: inside an `await`
+// continuation `domain._stack` is empty (Node enters the domain there too).
 // `Domain.prototype.dispose` is gone in Node 22, and so it is here.
 (function (lib, h) {
 "use strict";
@@ -40,10 +48,34 @@ if (proc && typeof proc.hasUncaughtExceptionCaptureCallback === "function" &&
 var stack = [];
 var exportsObj;
 
+// The active domain is the stack's top, as in Node, and rides the engine's
+// async context too (`als`), for the code that runs later in a context made
+// while it was active: an `await` continuation or a promise reaction (which
+// Node enters the domain for through promise hooks). `ownFrame` is the
+// async context this module last set: while it is still current, the stack
+// says it all (`none`: what `process.domain` is with an empty stack —
+// `undefined` once left, `null` after an error); once the engine or the
+// host has switched to another context, that context's domain is active.
+var ah = lib.async_hooks;
+var als = new ah.AsyncLocalStorage();
+var acGet = h.asyncContext;
+var ownFrame, none = null;
+function current() {
+  if (stack.length) return stack[stack.length - 1];
+  if (acGet() !== ownFrame) {
+    var d = als.getStore();
+    if (d instanceof Domain) return d;
+  }
+  return none;
+}
+// Tells the async context about a change of the stack.
 function setActive() {
-  var top = stack.length ? stack[stack.length - 1] : undefined;
-  exportsObj.active = top;
-  if (proc) proc.domain = top;
+  if (stack.length) als.enterWith(stack[stack.length - 1]);
+  else {
+    none = undefined;
+    als.enterWith(null);
+  }
+  ownFrame = acGet();
 }
 function setDomain(obj, d) {
   if (Object.prototype.hasOwnProperty.call(obj, "domain")) obj.domain = d;
@@ -60,8 +92,7 @@ Domain.prototype.members = undefined;
 
 Domain.prototype.enter = function enter() {
   stack.push(this);
-  exportsObj.active = this;
-  if (proc) proc.domain = this;
+  setActive();
 };
 // Leaves this domain and every domain entered after it.
 Domain.prototype.exit = function exit() {
@@ -125,8 +156,9 @@ Domain.prototype.intercept = function intercept(cb) {
 // stack is empty after them, as each callback starts with none.
 function clearStack() {
   stack.length = 0;
-  exportsObj.active = null;
-  if (proc) proc.domain = null;
+  als.enterWith(null);
+  ownFrame = acGet();
+  none = null;
 }
 Domain.prototype._errorHandler = function _errorHandler(er) {
   if (EE.prototype.listenerCount.call(this, "error") === 0) {
@@ -168,16 +200,17 @@ EE.prototype.emit = function emit(type) {
     }
     // The domain's handler runs below it on the stack (with no domain when
     // it was not entered), then the stack comes back.
-    var saved = stack.slice();
+    var saved = stack.slice(), savedNone = none;
     var at = stack.lastIndexOf(d);
     if (at >= 0) stack.splice(at);
     else stack.length = 0;
     setActive();
-    if (stack.length === 0) { exportsObj.active = null; if (proc) proc.domain = null; }
+    if (stack.length === 0) none = null;
     d.emit("error", er);
     stack.length = 0;
     Array.prototype.push.apply(stack, saved);
     setActive();
+    none = savedNone;
     return false;
   }
   d.enter();
@@ -186,9 +219,36 @@ EE.prototype.emit = function emit(type) {
   return r;
 };
 
-// The schedulers: the callback runs inside the domain active when it was
-// scheduled. (The wrappers keep the originals' name, length and extra
-// properties, such as `util.promisify.custom`.)
+// The host's resources (timers, immediates, nextTicks, I/O requests and
+// sockets) made while a domain is active run their callbacks in it. (The
+// engine's promises are not paired: their reactions are wrapped below, and
+// the async context carries the domain across `await`.)
+var pairing = new Map();
+ah.createHook({
+  init: function (id, type, trigger, resource) {
+    if (type === "PROMISE") return;
+    var d = current();
+    if (!d) return;
+    pairing.set(id, d);
+    if (resource !== null && typeof resource === "object") {
+      try {
+        defProp(resource, "domain", { value: d, writable: true, configurable: true, enumerable: false });
+      } catch (e) { /* frozen */ }
+    }
+  },
+  before: function (id) {
+    var d = pairing.get(id);
+    if (d !== undefined) d.enter();
+  },
+  after: function (id) {
+    var d = pairing.get(id);
+    if (d !== undefined) d.exit();
+  },
+  destroy: function (id) { pairing.delete(id); }
+}).enable();
+
+// (The wrappers keep the originals' name, length and extra properties, such
+// as `util.promisify.custom`.)
 function keepShape(wrapper, orig) {
   var keys = Reflect.ownKeys(orig);
   for (var i = 0; i < keys.length; i++) {
@@ -202,82 +262,56 @@ function keepShape(wrapper, orig) {
   defProp(wrapper, "length", { value: orig.length, configurable: true });
   return wrapper;
 }
-function wrapScheduler(orig) {
-  if (typeof orig !== "function" || orig.__kataanDomain) return orig;
-  var w = keepShape(function () {
-    var d = proc && proc.domain;
-    if (d && typeof arguments[0] === "function") arguments[0] = inDomain(d, arguments[0]);
-    return apply(orig, this, arguments);
-  }, orig);
-  defProp(w, "__kataanDomain", { value: true });
-  return w;
-}
-var schedulers = ["setTimeout", "setInterval", "setImmediate"];
-var wrapped = new Map();
-schedulers.forEach(function (n) {
-  if (typeof g[n] === "function") {
-    var w = wrapScheduler(g[n]);
-    wrapped.set(g[n], w);
-    g[n] = w;
-  }
-});
-try {
-  var cjs = g[Symbol.for("kataan.cjs")];
-  var timers = cjs && cjs.builtin("timers");
-  if (timers) {
-    schedulers.forEach(function (n) {
-      var f = timers[n];
-      if (typeof f === "function") timers[n] = wrapped.get(f) || wrapScheduler(f);
-    });
-  }
-} catch (e) { /* no node:timers */ }
-if (proc && typeof proc.nextTick === "function") proc.nextTick = wrapScheduler(proc.nextTick);
-// A microtask or a promise reaction runs in its domain, but a throw there
-// is not the domain's (a microtask's is an uncaught exception, a reaction's
-// a rejection): the domain is left either way.
+// A microtask runs in its domain, but a throw there is not the domain's
+// (it is an uncaught exception): the domain is left either way.
 function inDomainFinally(d, fn) {
   return function () {
     d.enter();
     try { return apply(fn, this, arguments); } finally { d.exit(); }
   };
 }
-// (The microtask may be queued through a promise reaction, which must
-// not enter the domain around the job that reports the throw.)
-var queueing = false;
 if (typeof g.queueMicrotask === "function") {
   var baseQueue = g.queueMicrotask;
   g.queueMicrotask = keepShape(function queueMicrotask(cb) {
-    var d = proc && proc.domain;
-    queueing = true;
-    try {
-      return apply(baseQueue, this, [d && typeof cb === "function" ? inDomainFinally(d, cb) : cb]);
-    } finally { queueing = false; }
+    var d = current();
+    return apply(baseQueue, this, [d && typeof cb === "function" ? inDomainFinally(d, cb) : cb]);
   }, baseQueue);
 }
-var baseThen = Promise.prototype.then;
-defProp(Promise.prototype, "then", {
-  value: keepShape(function then(onFulfilled, onRejected) {
-    var d = !queueing && proc && proc.domain;
-    if (d) {
-      if (typeof onFulfilled === "function") onFulfilled = inDomainFinally(d, onFulfilled);
-      if (typeof onRejected === "function") onRejected = inDomainFinally(d, onRejected);
-    }
-    return apply(baseThen, this, [onFulfilled, onRejected]);
-  }, baseThen),
-  writable: true, configurable: true, enumerable: false
-});
 
 if (proc) {
   defProp(proc, Symbol.for("kataan.domainCapture"), {
     value: function (er) {
-      var d = proc.domain;
+      var d = current();
       if (!d || typeof d._errorHandler !== "function") {
         // (No domain is active: as after a handled one, none is set.)
-        if (stack.length === 0) { exportsObj.active = null; proc.domain = null; }
+        if (stack.length === 0) clearStack();
         return false;
       }
       return d._errorHandler(er);
     },
+    configurable: true
+  });
+  // A rejection nothing handled, made while a domain was active (`context`:
+  // the async context then): the domain's 'error' listeners take it.
+  defProp(proc, Symbol.for("kataan.domainRejection"), {
+    value: function (reason, context) {
+      var d = context instanceof Map ? context.get(als) : undefined;
+      if (!(d instanceof Domain) || EE.prototype.listenerCount.call(d, "error") === 0) return false;
+      d.emit("error", reason);
+      return true;
+    },
+    configurable: true
+  });
+  // `process.domain`: the active domain (an accessor, as in Node).
+  defProp(proc, "domain", {
+    get: current,
+    set: function (d) {
+      stack.length = 0;
+      if (d) stack.push(d);
+      setActive();
+      if (!d) none = d;
+    },
+    enumerable: true,
     configurable: true
   });
 }
@@ -285,10 +319,15 @@ if (proc) {
 exportsObj = {
   Domain: Domain,
   _stack: stack,
-  active: null,
   create: function create() { return new Domain(); },
   createDomain: function createDomain() { return new Domain(); }
 };
+defProp(exportsObj, "active", {
+  get: current,
+  set: function (d) { proc.domain = d; },
+  enumerable: true,
+  configurable: true
+});
 exportsObj.createDomain = exportsObj.create;
 return exportsObj;
 })

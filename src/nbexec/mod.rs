@@ -387,8 +387,10 @@ pub struct Interp {
     in_promise_hook: bool,
     /// HostPromiseRejectionTracker events, when the host asked for them
     /// ([`Interp::track_promise_rejections`]): a persistent handle on the
-    /// promise and whether the event is a late `handle` (else a `reject`).
-    rejection_tracker: Option<Vec<(u32, bool)>>,
+    /// promise, whether the event is a late `handle` (else a `reject`), and
+    /// for a `reject` the async context then current (a persistent handle;
+    /// `None` when there was none).
+    rejection_tracker: Option<Vec<(u32, bool, Option<u32>)>>,
     /// Whether the running job is one of a plain microtask drain's (not of a
     /// wait for one promise to settle): a VM resumption job may then run the
     /// resumption jobs queued right behind it in its own context (see
@@ -6291,8 +6293,11 @@ impl Interp {
                 self.rejection_tracker = Some(Vec::new());
             }
         } else if let Some(events) = self.rejection_tracker.take() {
-            for (idx, _) in events {
+            for (idx, _, ctx) in events {
                 self.realm.release_persistent(idx);
+                if let Some(c) = ctx {
+                    self.realm.release_persistent(c);
+                }
             }
         }
     }
@@ -6303,6 +6308,24 @@ impl Interp {
     /// handler added to an already rejected promise, `false` for a rejection
     /// with no handler.
     pub fn take_promise_rejections(&mut self) -> Vec<(u32, bool)> {
+        let events = self.take_promise_rejections_in_context();
+        events
+            .into_iter()
+            .map(|(idx, handled, ctx)| {
+                if let Some(c) = ctx {
+                    self.realm.release_persistent(c);
+                }
+                (idx, handled)
+            })
+            .collect()
+    }
+
+    /// [`take_promise_rejections`](Self::take_promise_rejections) with, for
+    /// each rejection with no handler, the async context
+    /// ([`async_context`](Self::async_context)) current when the promise was
+    /// rejected, as a persistent handle the caller releases (`None` when
+    /// there was none) — where Node's `domain` takes its rejections from.
+    pub fn take_promise_rejections_in_context(&mut self) -> Vec<(u32, bool, Option<u32>)> {
         match self.rejection_tracker.as_mut() {
             Some(t) => core::mem::take(t),
             None => Vec::new(),

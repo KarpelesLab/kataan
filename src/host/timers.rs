@@ -63,10 +63,10 @@ pub(crate) use imp::install_async;
 pub(crate) use imp::{Completion, IoSender, io_begin, rejection_hook, set_rejection_hook};
 #[cfg(feature = "std")]
 pub use imp::{
-    LoopSender, SourceEvent, close_source, handle_uncaught, is_alive, open_source, open_source_in,
-    refresh_timer, restore_with_timers, run_ticks, set_source_ref, set_timer_ref, set_virtual_time,
-    snapshot_with_timers, spawn_blocking, spawn_blocking_in, spawn_pool, timer_has_ref,
-    update_loop_time,
+    LoopSender, SourceEvent, close_source, handle_uncaught, is_alive, open_source, open_source_as,
+    open_source_in, refresh_timer, restore_with_timers, run_ticks, set_next_timer_resource,
+    set_source_ref, set_timer_ref, set_virtual_time, snapshot_with_timers, spawn_blocking,
+    spawn_blocking_as, spawn_blocking_in, spawn_pool, timer_has_ref, update_loop_time,
 };
 
 /// Ends the process with `code`, as `std::process::exit` does, first
@@ -204,11 +204,14 @@ mod imp {
     /// `None` when there was none, so a program without an
     /// `AsyncLocalStorage` pins nothing), and the async ids `node:async_hooks`
     /// reports: the callback's own and the one current at scheduling.
+    /// `res`: the resource object `node:async_hooks` reports for it, when
+    /// the JS side made one (a `Timeout` / `Immediate`; pinned).
     #[derive(Clone, Copy)]
     struct Origin {
         ctx: Option<u32>,
         id: f64,
         trigger: f64,
+        res: Option<u32>,
     }
 
     /// What kind of resource an [`Origin`] is, as `node:async_hooks` names it.
@@ -217,7 +220,9 @@ mod imp {
         Timeout,
         Immediate,
         Tick,
-        Source,
+        /// An event source or pool job, with its provider type (`TCPWRAP`,
+        /// `FSREQCALLBACK`, `GETADDRINFOREQWRAP`, …).
+        Source(&'static str),
     }
 
     impl Kind {
@@ -226,10 +231,13 @@ mod imp {
                 Kind::Timeout => "Timeout",
                 Kind::Immediate => "Immediate",
                 Kind::Tick => "TickObject",
-                Kind::Source => "FSREQCALLBACK",
+                Kind::Source(t) => t,
             }
         }
     }
+
+    /// The provider type of a source opened with no other.
+    const DEFAULT_SOURCE: &str = "FSREQCALLBACK";
 
     /// What a source's handler receives on the loop thread.
     pub enum SourceEvent {
@@ -251,6 +259,8 @@ mod imp {
         /// Where it was opened from ([`open_source_in`]), restored while its
         /// handler runs.
         origin: Option<Origin>,
+        /// Its provider type ([`open_source_as`]).
+        kind: &'static str,
     }
 
     /// One message on the loop's channel.
@@ -330,6 +340,15 @@ mod imp {
         /// the main program is 1, scheduled from 0).
         exec_id: f64,
         trigger_id: f64,
+        /// The provider type of the callback running now ("" for none: the
+        /// main program, a promise job) and its resource object, if it has
+        /// one (`executionAsyncResource()`; a pinned handle the callback's
+        /// origin owns).
+        exec_kind: &'static str,
+        exec_res: Option<u32>,
+        /// The resource object the next timer / immediate gets
+        /// ([`set_next_timer_resource`]; pinned).
+        next_res: Option<u32>,
         /// The last async id handed out.
         last_async_id: f64,
         /// `node:async_hooks`' dispatcher (a persistent handle) while a hook
@@ -373,6 +392,9 @@ mod imp {
                 rejection_hook: None,
                 exec_id: 1.0,
                 trigger_id: 0.0,
+                exec_kind: "",
+                exec_res: None,
+                next_res: None,
                 last_async_id: 1.0,
                 async_hook: None,
                 idle_ms: 0.0,
@@ -558,6 +580,7 @@ mod imp {
                     refed: true,
                     closed: closed.clone(),
                     origin: None,
+                    kind: DEFAULT_SOURCE,
                 },
             );
             s.refed_sources += 1;
@@ -578,14 +601,27 @@ mod imp {
     where
         F: FnMut(&mut Ctx<'_>, SourceEvent) -> Result<(), NanBox> + 'static,
     {
+        open_source_as(cx, DEFAULT_SOURCE, handler)
+    }
+
+    /// [`open_source_in`] for a resource of the `node:async_hooks` provider
+    /// type `kind` (`TCPWRAP`, `GETADDRINFOREQWRAP`, …), whose `init` hook
+    /// runs now.
+    pub fn open_source_as<F>(cx: &mut Ctx<'_>, kind: &'static str, handler: F) -> LoopSender
+    where
+        F: FnMut(&mut Ctx<'_>, SourceEvent) -> Result<(), NanBox> + 'static,
+    {
         let origin = capture(cx);
         let sender = open_source(handler);
         let id = sender.id();
         with_store(|s| {
             if let Some(src) = s.sources.get_mut(&id) {
                 src.origin = Some(origin);
+                src.kind = kind;
             }
         });
+        // (A throwing `init` hook does not undo the operation.)
+        let _ = announce(cx, origin, Kind::Source(kind));
         sender
     }
 
@@ -603,8 +639,24 @@ mod imp {
                 ctx,
                 id: s.last_async_id,
                 trigger: s.exec_id,
+                res: None,
             }
         })
+    }
+
+    /// `nextTimerResource(obj)`: the `Timeout` / `Immediate` object the next
+    /// `setTimeout` / `setInterval` / `setImmediate` reports as its
+    /// resource (its hooks' and `executionAsyncResource()`'s).
+    pub fn set_next_timer_resource(cx: &mut Ctx<'_>, obj: NanBox) {
+        let idx = cx.is_object(obj).then(|| cx.persist(obj));
+        if let Some(old) = with_store(|s| core::mem::replace(&mut s.next_res, idx)) {
+            cx.release_persistent(old);
+        }
+    }
+
+    /// The resource object set for the timer / immediate scheduled now.
+    fn take_next_res() -> Option<u32> {
+        with_store(|s| s.next_res.take())
     }
 
     /// Tells `node:async_hooks`' dispatcher, if one is enabled, about
@@ -616,7 +668,8 @@ mod imp {
         let f = cx.persistent(f);
         let e = cx.string(event);
         let t = cx.string(kind.name());
-        let args = [e, NanBox::number(o.id), t, NanBox::number(o.trigger)];
+        let res = o.res.map_or(NanBox::undefined(), |i| cx.persistent(i));
+        let args = [e, NanBox::number(o.id), t, NanBox::number(o.trigger), res];
         cx.call(f, NanBox::undefined(), &args).map(|_| ())
     }
 
@@ -634,6 +687,8 @@ mod imp {
         ctx: Option<u32>,
         id: f64,
         trigger: f64,
+        kind: &'static str,
+        res: Option<u32>,
         hooked: bool,
     }
 
@@ -648,16 +703,26 @@ mod imp {
         // (Pinned: the callback may collect, and nothing else holds it.)
         let outer_ctx = (!outer_ctx.is_undefined()).then(|| interp.persist(outer_ctx));
         interp.set_async_context(ctx);
-        let (id, trigger, hooked) = with_store(|s| {
-            let outer = (s.exec_id, s.trigger_id, s.async_hook.is_some());
+        let (id, trigger, outer_kind, res, hooked) = with_store(|s| {
+            let outer = (
+                s.exec_id,
+                s.trigger_id,
+                s.exec_kind,
+                s.exec_res,
+                s.async_hook.is_some(),
+            );
             s.exec_id = o.id;
             s.trigger_id = o.trigger;
+            s.exec_kind = kind.name();
+            s.exec_res = o.res;
             outer
         });
         let outer = Outer {
             ctx: outer_ctx,
             id,
             trigger,
+            kind: outer_kind,
+            res,
             hooked,
         };
         if hooked && let Err(e) = interp.with_ctx(|cx| emit_hook(cx, "before", o, kind)) {
@@ -691,6 +756,8 @@ mod imp {
         with_store(|s| {
             s.exec_id = outer.id;
             s.trigger_id = outer.trigger;
+            s.exec_kind = outer.kind;
+            s.exec_res = outer.res;
         });
         let ctx = match outer.ctx {
             Some(i) => {
@@ -709,7 +776,11 @@ mod imp {
         if let Some(i) = o.ctx {
             cx.release_persistent(i);
         }
-        announce_end(cx, o, kind)
+        let r = announce_end(cx, o, kind);
+        if let Some(i) = o.res {
+            cx.release_persistent(i);
+        }
+        r
     }
 
     fn announce_end(cx: &mut Ctx<'_>, o: Origin, kind: Kind) -> Result<(), NanBox> {
@@ -728,10 +799,14 @@ mod imp {
             cx.set_async_context(a.first().copied().unwrap_or(NanBox::undefined()));
             Ok(NanBox::undefined())
         });
-        // `asyncIds()`: `[executionAsyncId, triggerAsyncId]`.
+        // `asyncIds()`: `[executionAsyncId, triggerAsyncId, type, resource]`,
+        // the last two those of the callback running now ("" / undefined
+        // when it is none, or has no resource object).
         let ids = cx.register_fn("asyncIds", 0, |cx, _t, _a| {
-            let (e, t) = with_store(|s| (s.exec_id, s.trigger_id));
-            Ok(cx.new_array(alloc::vec![NanBox::number(e), NanBox::number(t)]))
+            let (e, t, k, r) = with_store(|s| (s.exec_id, s.trigger_id, s.exec_kind, s.exec_res));
+            let k = cx.string(k);
+            let r = r.map_or(NanBox::undefined(), |i| cx.persistent(i));
+            Ok(cx.new_array(alloc::vec![NanBox::number(e), NanBox::number(t), k, r]))
         });
         let set_ids = cx.register_fn("setAsyncIds", 2, |_cx, _t, a| {
             let e = a.first().and_then(|v| v.as_number()).unwrap_or(0.0);
@@ -839,10 +914,21 @@ mod imp {
         W: FnOnce() -> T + Send + 'static,
         D: FnOnce(&mut Ctx<'_>, T) -> Result<(), NanBox> + 'static,
     {
-        spawn_blocking_with(Some(cx), work, done);
+        spawn_blocking_with(Some((cx, DEFAULT_SOURCE)), work, done);
     }
 
-    fn spawn_blocking_with<T, W, D>(cx: Option<&mut Ctx<'_>>, work: W, done: D)
+    /// [`spawn_blocking_in`] for a request of the `node:async_hooks`
+    /// provider type `kind` (`ZLIB`, `GETADDRINFOREQWRAP`, …).
+    pub fn spawn_blocking_as<T, W, D>(cx: &mut Ctx<'_>, kind: &'static str, work: W, done: D)
+    where
+        T: Send + 'static,
+        W: FnOnce() -> T + Send + 'static,
+        D: FnOnce(&mut Ctx<'_>, T) -> Result<(), NanBox> + 'static,
+    {
+        spawn_blocking_with(Some((cx, kind)), work, done);
+    }
+
+    fn spawn_blocking_with<T, W, D>(cx: Option<(&mut Ctx<'_>, &'static str)>, work: W, done: D)
     where
         T: Send + 'static,
         W: FnOnce() -> T + Send + 'static,
@@ -857,7 +943,7 @@ mod imp {
             SourceEvent::Closed => Ok(()),
         };
         let sender = match cx {
-            Some(cx) => open_source_in(cx, handler),
+            Some((cx, kind)) => open_source_as(cx, kind, handler),
             None => open_source(handler),
         };
         spawn_pool(move || {
@@ -1117,6 +1203,7 @@ mod imp {
                         ctx: None,
                         id: 0.0,
                         trigger: 0.0,
+                        res: None,
                     },
                 });
             });
@@ -1295,6 +1382,13 @@ mod imp {
         });
         let run_ticks_fn = interp.register_fn("__kataan_run_ticks", 0, |cx, _this, _args| {
             run_ticks(cx)?;
+            // (The end of the CommonJS main module: its promise jobs, which
+            // run next, and the loop outside callbacks have async ids 0, as
+            // in Node.)
+            with_store(|s| {
+                s.exec_id = 0.0;
+                s.trigger_id = 0.0;
+            });
             Ok(NanBox::undefined())
         });
         // `loopHooks(onUncaught, onRejections)`: `process` installs its
@@ -1352,7 +1446,8 @@ mod imp {
         let period = if is_interval { Some(delay) } else { None };
         let extra: Vec<u32> = args.iter().skip(2).map(|v| cx.persist(*v)).collect();
         let cb_idx = cx.persist(cb);
-        let origin = capture(cx);
+        let mut origin = capture(cx);
+        origin.res = take_next_res();
         let id = with_store(|s| {
             s.next_id += 1;
             let id = s.next_id;
@@ -1384,7 +1479,8 @@ mod imp {
         }
         let extra: Vec<u32> = args.iter().skip(1).map(|v| cx.persist(*v)).collect();
         let cb_idx = cx.persist(cb);
-        let origin = capture(cx);
+        let mut origin = capture(cx);
+        origin.res = take_next_res();
         let id = with_store(|s| {
             s.next_id += 1;
             let id = s.next_id;
@@ -1620,7 +1716,7 @@ mod imp {
         let handler = with_store(|s| {
             let src = s.sources.get_mut(&id)?;
             let h = src.handler.take();
-            let origin = src.origin;
+            let origin = src.origin.map(|o| (o, src.kind));
             if closing {
                 let src = s.sources.remove(&id)?;
                 if src.refed {
@@ -1634,13 +1730,14 @@ mod imp {
         };
         let r = match origin {
             None => interp.with_ctx(|cx| handler(cx, ev)),
-            Some(o) => {
-                let outer = enter(interp, o, Kind::Source)?;
+            Some((o, kind)) => {
+                let kind = Kind::Source(kind);
+                let outer = enter(interp, o, kind)?;
                 let r = interp.with_ctx(|cx| handler(cx, ev));
-                leave(interp, o, Kind::Source, outer, r.is_ok())?;
+                leave(interp, o, kind, outer, r.is_ok())?;
                 if closing {
                     interp
-                        .with_ctx(|cx| retire(cx, o, Kind::Source))
+                        .with_ctx(|cx| retire(cx, o, kind))
                         .map_err(ExecError::Throw)?;
                 }
                 r
@@ -1717,15 +1814,22 @@ mod imp {
     }
 
     /// Passes the rejection-tracker events to `process`'s handler (as
-    /// `[promise, reason, handled]` triples), releasing their handles.
-    fn report_rejections(interp: &mut Interp, events: Vec<(u32, bool)>) -> Result<(), ExecError> {
+    /// `[promise, reason, handled, asyncContext]`, the last the async
+    /// context of a rejection, where `node:domain` finds its domain),
+    /// releasing their handles.
+    fn report_rejections(
+        interp: &mut Interp,
+        events: Vec<(u32, bool, Option<u32>)>,
+    ) -> Result<(), ExecError> {
         let hook = with_store(|s| s.rejection_hook);
-        let list: Vec<(NanBox, bool)> = events
+        let list: Vec<(NanBox, bool, NanBox)> = events
             .iter()
-            .map(|&(idx, handled)| {
+            .map(|&(idx, handled, ctx)| {
                 (
                     interp.persistent(idx).unwrap_or_else(NanBox::undefined),
                     handled,
+                    ctx.and_then(|c| interp.persistent(c))
+                        .unwrap_or_else(NanBox::undefined),
                 )
             })
             .collect();
@@ -1733,12 +1837,12 @@ mod imp {
             Some(hook) => {
                 let f = interp.persistent(hook).unwrap_or_else(NanBox::undefined);
                 let mut items = Vec::with_capacity(list.len());
-                for (p, handled) in &list {
+                for (p, handled, ctx) in &list {
                     let reason = interp
                         .promise_result(*p)
                         .map_or(NanBox::undefined(), |(_, v)| v);
                     let triple = interp.with_ctx(|cx| {
-                        cx.new_array(alloc::vec![*p, reason, NanBox::boolean(*handled)])
+                        cx.new_array(alloc::vec![*p, reason, NanBox::boolean(*handled), *ctx])
                     });
                     items.push(triple);
                 }
@@ -1749,8 +1853,11 @@ mod imp {
             }
             None => Ok(()),
         };
-        for (idx, _) in events {
+        for (idx, _, ctx) in events {
             interp.release_persistent(idx);
+            if let Some(c) = ctx {
+                interp.release_persistent(c);
+            }
         }
         r
     }
@@ -1849,13 +1956,27 @@ mod imp {
             while let Some(tick) = with_store(|s| s.ticks.pop_front()) {
                 fire(interp, tick.cb, &tick.args, true, tick.origin, Kind::Tick)?;
             }
-            // Then the promise-job (microtask) queue.
-            interp.drain_microtasks()?;
+            // Then the promise-job (microtask) queue, outside any callback
+            // (a promise job's async ids are 0 unless a hook gives it its
+            // own, as in Node).
+            let outer = with_store(|s| {
+                let o = (s.exec_id, s.trigger_id, s.exec_kind, s.exec_res);
+                s.exec_id = 0.0;
+                s.trigger_id = 0.0;
+                s.exec_kind = "";
+                s.exec_res = None;
+                o
+            });
+            let drained = interp.drain_microtasks();
+            with_store(|s| {
+                (s.exec_id, s.trigger_id, s.exec_kind, s.exec_res) = outer;
+            });
+            drained?;
             // If a microtask enqueued a nextTick, loop; otherwise process the
             // promise rejections this checkpoint left unhandled (or handled
             // late), whose listeners may queue more work.
             if with_store(|s| s.ticks.is_empty()) {
-                let events = interp.take_promise_rejections();
+                let events = interp.take_promise_rejections_in_context();
                 if events.is_empty() {
                     break;
                 }

@@ -11,7 +11,11 @@
 //
 // The async ids come from the host loop: the main program is 1, each timer,
 // immediate, nextTick, I/O source and AsyncResource gets a fresh one, and
-// promise jobs get theirs while a hook is enabled. Hooks see the timers,
+// promise jobs get theirs while a hook is enabled (0 otherwise, as in Node).
+// Each resource has Node's provider type (Timeout, Immediate, TickObject,
+// FSREQCALLBACK, TCPWRAP, TCPSERVERWRAP, GETADDRINFOREQWRAP, ZLIB, …) and a
+// resource object: the Timeout / Immediate a timer function returned, else
+// an object of the class Node's handle has (FSReqCallback, TCP, …). Hooks see the timers,
 // immediates, nextTicks, I/O sources and AsyncResources of the host, and the
 // promises made by `new Promise` / `then` / `catch` / `finally` (not the
 // internal promises of `await` and async functions); a promise's `destroy`
@@ -81,17 +85,39 @@ var scopeResource = null; // the AsyncResource whose scope is running
 var lastId = 0, lastResource = null; // executionAsyncResource()'s cache
 var resources = new Map(); // async id -> resource object, while a hook needs it
 
+// The class of the resource object of each provider type (named as Node's
+// handle and request classes are).
+var RESOURCE_CLASSES = {
+  FSREQCALLBACK: "FSReqCallback", GETADDRINFOREQWRAP: "GetAddrInfoReqWrap",
+  QUERYWRAP: "QueryReqWrap", TCPWRAP: "TCP", TCPSERVERWRAP: "TCP", PIPEWRAP: "Pipe",
+  PIPESERVERWRAP: "Pipe", PROCESSWRAP: "Process", FSEVENTWRAP: "FSEvent",
+  STATWATCHER: "StatWatcher", ZLIB: "Zlib", Timeout: "Timeout", Immediate: "Immediate"
+};
+var resourceClasses = Object.create(null);
+function newResource(type) {
+  var name = RESOURCE_CLASSES[type];
+  if (name === undefined) return {};
+  var C = resourceClasses[type];
+  if (C === undefined) {
+    C = ({ [name]: function () {} })[name];
+    resourceClasses[type] = C;
+  }
+  return new C();
+}
+
 function executionAsyncId() { return h.asyncIds()[0]; }
 function triggerAsyncId() { return h.asyncIds()[1]; }
 function executionAsyncResource() {
   if (scopeResource !== null) return scopeResource;
-  var id = h.asyncIds()[0];
-  if (id === 1) return topLevelResource;
+  var ids = h.asyncIds();
+  var id = ids[0];
+  if (id === 1 || id === 0) return topLevelResource;
+  if (ids[3] !== undefined) return ids[3];
   var r = resources.get(id);
   if (r !== undefined) return r;
   if (id !== lastId || lastResource === null) {
     lastId = id;
-    lastResource = {};
+    lastResource = newResource(ids[2]);
   }
   return lastResource;
 }
@@ -142,13 +168,13 @@ function promiseId(p, parent) {
 }
 
 // The dispatcher the host and the engine report to: `(event, asyncId, type,
-// triggerAsyncId)` from the host loop, `(event, promise, parent)` from the
-// engine.
-function dispatch(event, a, b, c) {
+// triggerAsyncId, resource)` from the host loop (`resource`: the Timeout /
+// Immediate object, if any), `(event, promise, parent)` from the engine.
+function dispatch(event, a, b, c, d) {
   if (inHook) return;
   if (typeof a === "number") {
     if (event === "init") {
-      var res = { type: b };
+      var res = d !== undefined ? d : newResource(b);
       resources.set(a, res);
       emit("init", a, b, c, res);
     } else if (event === "destroy") {
