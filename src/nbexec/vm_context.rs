@@ -20,9 +20,14 @@
 //!   global object), and a sandbox property named like a built-in shadows
 //!   it from the start.
 //!
-//! The context's top-level `this` and its `globalThis` are the sandbox.
-//! (Node's are a proxy in front of it that also exposes the built-ins as
-//! properties; here `globalThis.Array` is the sandbox's own `Array`, if any.)
+//! The context's global `this` value (a script's top-level `this`, a sloppy
+//! function's `this`) and its `globalThis` are a proxy the host puts in
+//! front of the sandbox ([`Interp::vm_set_global_proxy`]), which also
+//! exposes the built-ins as properties (`globalThis.Array`), as Node's
+//! global proxy does.
+//!
+//! A context is never freed (nor is any created realm), and while one
+//! exists the collector declines to run (see `gc_world_is_simple`).
 
 use super::*;
 
