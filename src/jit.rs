@@ -16981,7 +16981,7 @@ impl JitFunction {
                             // (Made on entry to it instead, when nothing
                             // in it can change the answer: then it holds.)
                             if num.iter_check_hoisted(op_idx) {
-                                if num.iter_flag_read(op_idx, *dst) {
+                                if num.test_flag_read(op_idx, *dst) {
                                     a.movabs_rax(NanBox::boolean(true).to_bits() as i64);
                                     a.store_rax(disp(*dst));
                                 }
@@ -20702,7 +20702,11 @@ impl JitFunction {
                             heaps.push((heap, r));
                         }
                     }
-                    if fused.is_none_or(|f| f.2) {
+                    // (In a fast version, its diamond's test left out: the
+                    // boolean only if something else reads it.)
+                    if fused.is_none_or(|f| f.2)
+                        && (bail.is_none() || num.test_flag_read(op_idx, dst))
+                    {
                         a.movabs_rax(tag_true as i64);
                         a.store_rax(disp(dst));
                     }

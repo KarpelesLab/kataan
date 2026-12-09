@@ -3997,7 +3997,14 @@ impl NumGen {
         // `hidden_index`, and whose every other path leaves.)
         let forin_leaves =
             self.sa(pc) & super::SA_FORIN != 0 && self.in_spec(pc) && self.copy_label(pc).is_some();
-        if !matches!(ops[pc], GenericOp::InlineGuard { .. }) && !forin_leaves {
+        // (Nor does a primitives test on Numbers only in the fast version,
+        // which tests nothing: below.)
+        let plain_nums = matches!(ops[pc], GenericOp::PlainPrims { .. })
+            && !self.copy
+            && self.copy_label(pc).is_some()
+            && matches!(self.bc(pc), Some(Op::PlainPrims { regs, .. })
+                if regs.iter().all(|&r| self.is_number_at(pc, r)));
+        if !matches!(ops[pc], GenericOp::InlineGuard { .. }) && !forin_leaves && !plain_nums {
             self.ishadow_uses(a, pc)?;
         }
         // A property read the fast version replaces by a copy of a register
@@ -4045,7 +4052,19 @@ impl NumGen {
             (&ops[pc], self.bc(pc))
             && self.iter_check_hoisted(pc)
         {
-            if self.iter_flag_read(pc, dst) {
+            if self.test_flag_read(pc, dst) {
+                a.movabs_rax(NanBox::boolean(true).to_bits() as i64);
+                a.store_rax(disp(dst));
+            }
+            return Some(true);
+        }
+        // A primitives test on Numbers only, in the fast version: its
+        // boolean, if anything but its own diamond's test reads it; no
+        // operand into the register file.
+        if let GenericOp::PlainPrims { dst, .. } = ops[pc]
+            && plain_nums
+        {
+            if self.test_flag_read(pc, dst) {
                 a.movabs_rax(NanBox::boolean(true).to_bits() as i64);
                 a.store_rax(disp(dst));
             }

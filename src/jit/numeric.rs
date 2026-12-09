@@ -4472,12 +4472,12 @@ impl NumGen {
                 .is_some_and(|ri| self.regions[ri].iter_hoist && self.in_spec(pc))
     }
 
-    /// For a hoisted destructuring iteration check `pc`
-    /// ([`iter_check_hoisted`](Self::iter_check_hoisted)): whether its
-    /// boolean, `dst`, is read anywhere but by its own diamond's test right
-    /// after it (which the fast version leaves out). Unread, the check
-    /// emits nothing at all.
-    pub(super) fn iter_flag_read(&self, pc: usize, dst: u16) -> bool {
+    /// For a guard diamond's test op `pc` of a fast version (a hoisted
+    /// destructuring iteration check, [`iter_check_hoisted`](Self::iter_check_hoisted),
+    /// or a primitives test on Numbers): whether its boolean, `dst`, is
+    /// read anywhere but by its own diamond's test right after it (which
+    /// the fast version leaves out). Unread, the op emits nothing at all.
+    pub(super) fn test_flag_read(&self, pc: usize, dst: u16) -> bool {
         (0..self.env.bytecode_len).any(|q| {
             q != pc
                 && q != pc + 1
