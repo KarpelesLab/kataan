@@ -2021,8 +2021,55 @@ trap's third argument. Tests: `nbexec::gc_reentry_tests`, now 51 scenarios
 callee, through a proxy on the global object's chain; `for-in` over a
 proxy's descriptor and prototype traps, and over traps that delete keys
 and swap the chain), and `a_rooted_straight_line_run_collects_at_its_end`.
-Modules still do not collect (a module graph is a root source
-`gc_world_is_simple` declines). (A user CommonJS module `require`d
+**Created realms collect, and are freed (2026-12-10):** once any second
+realm existed (`ShadowRealm`, `$262.createRealm`, a `node:vm` context),
+`gc_world_is_simple` declined for good and no realm was ever freed, so a
+program that called `vm.createContext` once never collected again and a
+loop making contexts leaked without bound. Each created realm's out-of-heap
+state (global scope, global object, global `this` / a context's proxy,
+intrinsic slots, `%RegExp.prototype%`, `Intl` prototypes, owner object) is
+now traced (`nbexec::gc`, "Realms"): a minor collection roots every realm;
+a full one roots the realms in use (pinned, running, or named by a Rust
+frame that will return to it) and finds the others live in the ephemeron
+fixpoint through their keys — the owner object, the global object (a
+context's sandbox), the global `this`, any function of the realm
+(`fn_realm`) or environment over its global scope (`env_realm`). A dead
+realm's slot is emptied and reused. What Rust frames swapping realms save
+moved off the stack: `enter_realm`'s guards live on the interpreter
+(`realm_guards`), and the hand-made swaps (`vm_run_script`, `evalScript`,
+`ShadowRealm` evaluation / `importValue`, realm creation, agent broadcasts)
+hold theirs (`HeldEnv`), so a collection inside them — a `vm.runInContext`
+script is a rooted run — sees them. Two strong roots that pinned every
+realm became weak: the `[[Prototype]]` override table (`native_protos`, now
+expanded as an ephemeron by full collections) and the per-realm
+`%Array.prototype.values%` list; and `node:vm` no longer keeps contexts and
+Scripts in `WeakMap`s (the engine's `WeakMap` holds its keys strongly:
+still open, see below) — a context's `microtaskMode` lives in its realm, a
+Script's state in a private field. A loop making 2,000 contexts peaked at
+1.17 GB RSS and now at 55 MB; 10,000 ran out of memory at ~5 GB and now
+peak at 76 MB; a loop allocating garbage after one `createContext` peaked
+at 3.5 GB and now at 0.3 GB (as without a context). **Modules collect outside
+`Evaluate()`:** the module graph (every record's environment, import
+aliases, namespaces, `import.meta`, evaluation error, synthetic value,
+module source, top-level capability; the VM module environments) is
+traced, and only an `Evaluate()` in progress, or a frame with a module's
+import aliases swapped in, still declines — so an ESM program's event loop
+(and a script after a dynamic `import()`) collects; a module body itself,
+on `Evaluate()`'s stack, does not yet (its graph walk holds module state in
+Rust frames: unaudited). Tests: `nbexec::gc_tests`
+(`collection_goes_on_while_a_shadow_realm_lives`,
+`unreachable_shadow_realms_are_freed`, the module ones) and
+`host::gc_tests` (`collection_goes_on_after_vm_create_context`,
+`a_loop_making_vm_contexts_stays_bounded`), also under
+`KATAAN_GC_VERIFY=panic KATAAN_GC_THRESHOLD=256` and `KATAAN_JIT=0|eager`.
+**Still open:** `WeakMap` / `WeakSet` trace their keys strongly (a user
+`WeakMap` keyed by a sandbox or a `ShadowRealm` keeps its realm alive);
+the module-body case above; dead realms wait for a *full* collection
+(minor ones root every realm), and a JIT-compiled top-level loop whose
+allocations happen in natives reaches a collecting safepoint rarely, so
+up to ~1,000 dead `ShadowRealm`s were seen waiting at once (~180 under
+`KATAAN_JIT=0`); a multi-realm run also keeps the single-realm fast paths
+off (`multi_realm`), several times slower on allocation-heavy code. (A user CommonJS module `require`d
 from a function is no nested run — its wrapper is an ordinary VM call — and
 already collected: a module allocating 4M objects required from an async
 function peaks at ~19 MB RSS, as when run directly.) **Byte-level
