@@ -1959,10 +1959,10 @@ the call's safepoint), `lib` / `host` read back from their persistent slots
 after each, so the factory body collects. `inspect`'s prelude, loaded on
 first use from wherever a value is printed (callers holding their arguments),
 stays unrooted (`run_prelude_unrooted`). Whether a given install collects is
-the gate's call: a member access or call reaching the trigger qualifies
-(`globalThis.crypto`, `require('node:x')`, `process.on`), a bare global read
-(`crypto`: a non-relay crossing) does not; and a run collects only at its
-loops' back-edges. Tests (`host::gc_tests`, also under the stress settings):
+the gate's call: a member access, a call or a bare global read reaching
+the trigger qualifies (`globalThis.crypto`, `crypto`, `require('node:x')`,
+`process.on`); and a run collects at its loops' back-edges and at its
+end. Tests (`host::gc_tests`, also under the stress settings):
 each of the 21 lazy `node:` modules, loaded from a function under a pinned
 threshold of 64, collects while loading (0 before) with the caller's locals
 and the registry intact; each deferred group installed from a function (via
@@ -2000,10 +2000,31 @@ destructuring, `for-in` / `for-of`, template literals, operators,
 `instanceof`, `Reflect` / `Object` / `Array` / `JSON` / `RegExp` built-ins,
 `call` / `apply` / `bind`: 46 scenarios each, every result checked, no
 swept object used, under `KATAAN_JIT=0|eager` and `KATAAN_GC_MINOR=0`.
-Still uncollected: a bare global read's lazy trigger (`read_global` crosses
-without a link: it would need the VM's global-read paths, the JIT's
-included, to lend their frame), straight-line preludes (no safepoint but a
-loop back-edge), and `for-in` over a proxy. (A user CommonJS module `require`d
+**The rest of the audit's gaps (2026-12-10):** a bare global read's lazy
+trigger collects: `LoadGlobal`'s host resolution (`vm_load_global`, the
+interpreter's and the generic JIT tier's dispatch alike) lends the frame's
+registers, and `read_global`, run at the global scope, is an audited
+operation (it holds nothing but the global object across the accessor or
+the global object's proxy trap it runs). A run's body ending is a safepoint
+(`vm_run_end_safepoint`: its completion value and its own pending promise
+jobs rooted, the rest as at a back-edge), so a straight-line prelude, run
+rooted, collects once it returns — every deferred group install now
+collects, the `AbortController` and `process` ones included. `for-in`
+through proxy traps is audited: the walk roots each object of the chain
+(a trap may unlink it) and each key a trap returned (a later trap may
+empty the list), the strings it makes itself pinned; the per-key liveness
+check (`for_in_key_live`, a bound native the loop's `in` reaches) is an
+audited entry holding the same. A handler that is itself a proxy revoking
+the outer proxy during the trap lookup was already handled as the spec
+says for every trap (the target read before `GetMethod`; matches V8): the
+scenario that suggested otherwise read the revoked receiver, its `get`
+trap's third argument. Tests: `nbexec::gc_reentry_tests`, now 51 scenarios
+(bare global reads of a lazy trigger, of an accessor in a loop and as a
+callee, through a proxy on the global object's chain; `for-in` over a
+proxy's descriptor and prototype traps, and over traps that delete keys
+and swap the chain), and `a_rooted_straight_line_run_collects_at_its_end`.
+Modules still do not collect (a module graph is a root source
+`gc_world_is_simple` declines). (A user CommonJS module `require`d
 from a function is no nested run — its wrapper is an ordinary VM call — and
 already collected: a module allocating 4M objects required from an async
 function peaks at ~19 MB RSS, as when run directly.) **Byte-level
