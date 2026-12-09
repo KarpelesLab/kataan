@@ -175,7 +175,27 @@ fn install_encoding(interp: &mut Interp) {
     });
     if let Some(proto) = prototype_of(interp, dec_ctor) {
         add_method(interp, proto, "decode", 1, |cx, this, args| {
-            let bytes = read_bytes(cx, arg(args, 0));
+            let input = read_bytes(cx, arg(args, 0));
+            let opts = arg(args, 1);
+            let stream = !is_nullish(opts)
+                && cx
+                    .get(opts, "stream")
+                    .map(|v| cx.to_boolean(v))
+                    .unwrap_or(false);
+            // `{ stream: true }`: the bytes of an incomplete trailing
+            // character wait (as a hidden byte string) for the next call,
+            // and the BOM is looked for only at the stream's start.
+            let h = this.as_handle().map(Handle::from_raw);
+            let hidden = |cx: &mut Ctx, key: &str| {
+                h.and_then(|h| cx.interp_mut().realm().get_property(h, key))
+                    .filter(|v| !v.is_undefined())
+            };
+            let mut bytes: Vec<u8> = match hidden(cx, DEC_PENDING) {
+                Some(p) => cx.to_string(p)?.chars().map(|c| c as u8).collect(),
+                None => Vec::new(),
+            };
+            bytes.extend_from_slice(&input);
+            let started = hidden(cx, DEC_STARTED).is_some();
             let encoding = cx
                 .get(this, "encoding")
                 .ok()
@@ -189,7 +209,24 @@ fn install_encoding(interp: &mut Interp) {
                 .get(this, "ignoreBOM")
                 .map(|v| cx.to_boolean(v))
                 .unwrap_or(false);
-            match decode_bytes(&bytes, &encoding, fatal, ignore_bom) {
+            let keep = if stream {
+                incomplete_tail(&bytes, &encoding)
+            } else {
+                0
+            };
+            let tail = bytes.split_off(bytes.len() - keep);
+            if let Some(h) = h {
+                let (pending, now_started) = if stream {
+                    let s: String = tail.iter().map(|&b| char::from(b)).collect();
+                    (cx.string(&s), NanBox::boolean(started || !bytes.is_empty()))
+                } else {
+                    (NanBox::undefined(), NanBox::undefined())
+                };
+                let realm = cx.interp_mut().realm_mut();
+                realm.set_hidden_property(h, DEC_PENDING, pending);
+                realm.set_hidden_property(h, DEC_STARTED, now_started);
+            }
+            match decode_bytes(&bytes, &encoding, fatal, ignore_bom || started) {
                 Ok(s) => Ok(cx.string(&s)),
                 Err(msg) => {
                     let e = cx.type_error(&msg);
@@ -200,6 +237,49 @@ fn install_encoding(interp: &mut Interp) {
             }
         });
     }
+}
+
+/// A streaming `TextDecoder`'s held-back bytes, and whether its stream has
+/// started (past where a BOM could be).
+const DEC_PENDING: &str = "\0decPending";
+const DEC_STARTED: &str = "\0decStarted";
+
+/// How many trailing bytes of `bytes` are an incomplete character in
+/// `encoding` (to hold back while streaming).
+fn incomplete_tail(bytes: &[u8], encoding: &str) -> usize {
+    if encoding == "utf-16le" || encoding == "utf-16be" {
+        let odd = bytes.len() % 2;
+        let whole = bytes.len() - odd;
+        // (A lead surrogate waits for its trail.)
+        if whole >= 2 {
+            let (a, b) = (bytes[whole - 2], bytes[whole - 1]);
+            let unit = if encoding == "utf-16be" {
+                u16::from_be_bytes([a, b])
+            } else {
+                u16::from_le_bytes([a, b])
+            };
+            if (0xD800..0xDC00).contains(&unit) {
+                return odd + 2;
+            }
+        }
+        return odd;
+    }
+    // UTF-8: back over up to three continuation bytes to a lead byte.
+    let n = bytes.len();
+    for back in 1..=n.min(4) {
+        let b = bytes[n - back];
+        if b & 0xC0 == 0x80 {
+            continue;
+        }
+        let need = match b {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return 0,
+        };
+        return if back < need { back } else { 0 };
+    }
+    0
 }
 
 fn normalize_encoding_label(label: &str) -> Option<&'static str> {
