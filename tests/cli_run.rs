@@ -29,12 +29,27 @@ fn uncaught_throw_keeps_earlier_output() {
     assert!(!ok);
 }
 
-/// A program that completes prints its output and its completion value.
+/// A program that completes prints its output but, as Node, never its
+/// completion value — a promise's included (not `[object Promise]`).
 #[test]
-fn completed_program_prints_output_and_completion() {
+fn completed_program_prints_output_not_completion() {
     let (stdout, _, ok) = run_e(r#"console.log("x"); 1 + 2"#);
-    assert_eq!(stdout, "x\n3\n");
+    assert_eq!(stdout, "x\n");
     assert!(ok);
+    let (stdout, _, ok) = run_e(r#"Promise.resolve(1).then((v) => console.log("then", v))"#);
+    assert_eq!(stdout, "then 1\n");
+    assert!(ok);
+    let dir = fixture_dir(
+        "completion",
+        &[(
+            "p.js",
+            "console.log('a');\nnew Promise((r) => setTimeout(r, 1));\n",
+        )],
+    );
+    let (stdout, stderr, ok) = run_file("run", &dir.join("p.js"));
+    assert_eq!(stdout, "a\n", "stderr: {stderr}");
+    assert!(ok);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `kataan run` does not expose the Test262 host hooks: they are harness
@@ -337,7 +352,7 @@ fn plain_script_gets_the_full_host() {
            process.exitCode = 2;"#,
     );
     assert_eq!(
-        stdout, "function function function function\na9993e36\nlater\nexit 2\n2\n",
+        stdout, "function function function function\na9993e36\nlater\nexit 2\n",
         "stderr: {stderr}"
     );
     assert!(!ok, "exit code 2 is a failure");

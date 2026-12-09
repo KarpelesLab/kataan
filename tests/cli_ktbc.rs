@@ -121,7 +121,9 @@ fn bare_artifacts_keep_their_subset() {
     let source = kataan(&["run", s(&plain)], &[]);
     assert_eq!(bare.stdout, "30\n60\n");
     assert_eq!(hosted.stdout, source.stdout);
-    assert_eq!(source.stdout, "30\n60\n");
+    // (A bare artifact prints its completion value; `kataan run` of a
+    // script, as Node, does not.)
+    assert_eq!(source.stdout, "30\n");
 }
 
 /// A hosted artifact is a full `kataan run` script: the host runtime and

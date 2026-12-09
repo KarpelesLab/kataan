@@ -252,8 +252,9 @@ fn run_parse(source: &str, origin: &str) -> ExitCode {
     }
 }
 
-/// Runs `source` as a plain script — global-scope semantics and a printed
-/// completion value, as before modules existed — with the full host runtime
+/// Runs `source` as a plain script — global-scope semantics, as before
+/// modules existed; like Node, its completion value is not printed — with the
+/// full host runtime
 /// (`kataan::host::lazy`: the costly groups install on first use) and
 /// streaming stdio, then drives the event loop to quiescence. Backs `run`,
 /// `eval`, `nbrun` and `hostrun` for a file that is not a module, and their
@@ -343,13 +344,13 @@ fn run_script_prepared(
         ktbc::Prepared::Program(program) => interp.run(program),
         ktbc::Prepared::Compiled(compiled) => interp.run_compiled(compiled),
     };
+    // (Node never prints a script's completion value.)
     let outcome = match ran {
-        Ok(v) => Ok(interp.display(v)),
+        Ok(_) => Ok(()),
         Err(e) => kataan::host::timers::handle_uncaught(&mut interp, e, false)
-            .map(|()| String::new())
             .map_err(|e| rt(&mut interp, e)),
     };
-    let outcome = outcome.and_then(|completion| {
+    let outcome = outcome.and_then(|()| {
         // The loop, then `beforeExit` (whose listeners may schedule more
         // work), until both leave nothing behind. A script that never
         // touched `process`'s Node half has no listeners to run.
@@ -368,17 +369,12 @@ fn run_script_prepared(
         } else {
             0
         };
-        Ok((completion, code))
+        Ok(code)
     });
     // What the engine's own `console` captured (outside the host console).
     stdio::write_stdout(interp.output().as_bytes());
     let code = match outcome {
-        Ok((completion, code)) => {
-            if !completion.is_empty() && completion != "undefined" {
-                stdio::write_stdout(format!("{completion}\n").as_bytes());
-            }
-            code
-        }
+        Ok(code) => code,
         Err(report) => {
             stdio::write_stderr(report.as_bytes());
             1
@@ -469,7 +465,7 @@ enum Entry {
 /// - CommonJS when it sits in a `"type": "commonjs"` package or uses
 ///   `require` / `module` / `exports` / `__filename` / `__dirname`;
 /// - otherwise a plain script, as before modules existed: it keeps its
-///   global-scope semantics and its printed completion value.
+///   global-scope semantics.
 fn entry_kind(path: &str, source: &str) -> Entry {
     if path.ends_with(".cjs") || path.ends_with(".cts") {
         return Entry::CommonJs;
