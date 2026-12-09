@@ -2815,6 +2815,14 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   `exit` listeners, flushes output), `exitCode`, `beforeExit`,
   the `exit` event on a natural finish, `emitWarning`, `hrtime`
   (+ `.bigint`), `uptime`, real `pid`, `execPath` (the running binary).
+  *No signal events*: `process.on('SIGINT' | 'SIGTERM' | 'SIGWINCH' | …)`
+  registers a listener that never fires (the default dispositions stay), so
+  `process.stdout` as a `tty.WriteStream` emits `'resize'` only when
+  `_refreshSize()` is called. Catching a signal needs `sigaction` with a
+  Rust handler (an `extern "C"` callback the kernel runs asynchronously),
+  a kind of foreign interface beyond the scoped `ioctl` / `tcgetattr`
+  calls the project allows, and std has no signal API; a size-polling
+  timer would show up as a Timeout to `async_hooks` and wake the loop.
   **Uncaught errors**: the engine now implements HostPromiseRejectionTracker
   (`[[PromiseIsHandled]]`, opt-in via `Interp::track_promise_rejections`),
   and the event loop hands every throw nothing caught — from the main module

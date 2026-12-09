@@ -3,8 +3,9 @@
 // terminal). Only the standard streams can be terminals here; the window
 // size and raw mode are native (src/host/coreprims.rs). The streams are
 // `stream.Readable` / `stream.Writable`s rather than `net.Socket`s, and no
-// `resize` event fires on its own (no SIGWINCH): `_refreshSize()` re-reads
-// the size and emits it when it changed.
+// `resize` event fires on its own: the host catches no signals (SIGWINCH
+// included; see ROADMAP's `process` notes), so `_refreshSize()` re-reads the
+// size and emits it when it changed.
 (function (lib, h) {
 "use strict";
 var g = globalThis;
