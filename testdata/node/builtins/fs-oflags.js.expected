@@ -1,0 +1,18 @@
+O_NOCTTY 256 true true
+O_DIRECTORY 65536 true true
+O_NOATIME 262144 true true
+O_NOFOLLOW 131072 true true
+O_SYNC 1052672 true true
+O_DSYNC 4096 true true
+O_DIRECT 16384 true true
+O_NONBLOCK 2048 true true
+dir O_DIRECTORY ok
+file O_DIRECTORY ENOTDIR
+link O_NOFOLLOW ELOOP
+file O_NOFOLLOW ok
+sync append hello world
+callback O_NOFOLLOW ELOOP open
+promise O_DIRECTORY number
+promise file O_DIRECTORY ENOTDIR
+read stream O_NOFOLLOW ELOOP
+read stream streamed

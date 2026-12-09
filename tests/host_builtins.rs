@@ -126,3 +126,12 @@ fn builtins_from_esm() {
 fn os_constants_on_linux() {
     assert_eq!(run("os-constants.js"), expected("os-constants.js"));
 }
+
+/// `fs.constants`' extra `O_*` flags (`O_DIRECTORY`, `O_NOFOLLOW`,
+/// `O_SYNC`, …) with Linux x86-64's numbers, honored by `open` / `openSync`
+/// / `fs.promises.open` / the streams.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn fs_extra_open_flags() {
+    assert_eq!(run("fs-oflags.js"), expected("fs-oflags.js"));
+}

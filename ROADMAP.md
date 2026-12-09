@@ -2732,7 +2732,11 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   (`COPYFILE_EXCL`), `cp` (recursive), `realpath`, `access`, `exists`,
   `readlink`/`symlink`/`link`, `chmod`, `truncate`, `utimes`, `mkdtemp`;
   file descriptors (`open`/`close`/`read`/`write`/`fsync`/`ftruncate`, flags
-  as strings or `O_*` numbers), `FileHandle` (`fs.promises.open`),
+  as strings or `O_*` numbers — all of Node's per platform: `O_DIRECTORY`,
+  `O_NOFOLLOW`, `O_SYNC`, `O_DSYNC`, `O_NONBLOCK`, `O_NOCTTY`, and on Linux
+  `O_NOATIME` / `O_DIRECT`, on macOS `O_SYMLINK`, go to `open(2)` as raw
+  flags; Windows has only the basic seven, numbered as its C runtime does,
+  as in Node), `FileHandle` (`fs.promises.open`),
   `createReadStream` / `createWriteStream` (async open / read / write),
   `opendir` / `fs.Dir` (+ async iteration), `{ bigint: true }` stats
   (`BigIntStats` with `*Ns`), `fs.watch` (`rename` / `change`, `recursive`,

@@ -416,6 +416,122 @@ pub const CONSTANTS_EXPORTS: &[&str] = &[
     "O_EXCL",
     "O_TRUNC",
     "O_APPEND",
+    #[cfg(any(
+        target_vendor = "apple",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        )
+    ))]
+    "O_NOCTTY",
+    #[cfg(any(
+        target_vendor = "apple",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        )
+    ))]
+    "O_DIRECTORY",
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    "O_NOATIME",
+    #[cfg(any(
+        target_vendor = "apple",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        )
+    ))]
+    "O_NOFOLLOW",
+    #[cfg(any(
+        target_vendor = "apple",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        )
+    ))]
+    "O_SYNC",
+    #[cfg(any(
+        target_vendor = "apple",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        )
+    ))]
+    "O_DSYNC",
+    #[cfg(target_vendor = "apple")]
+    "O_SYMLINK",
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    "O_DIRECT",
+    #[cfg(any(
+        target_vendor = "apple",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        )
+    ))]
+    "O_NONBLOCK",
     // crypto (src/host/js/crypto.js)
     #[cfg(feature = "crypto")]
     "OPENSSL_VERSION_NUMBER",

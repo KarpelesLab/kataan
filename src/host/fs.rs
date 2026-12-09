@@ -184,6 +184,11 @@ fn data_arg(cx: &mut Ctx<'_>, v: NanBox) -> Result<Vec<u8>, NanBox> {
 }
 
 /// The `O_*` open flags, as this platform numbers them.
+///
+/// The access-mode, create, exclusive, truncate and append bits map onto
+/// [`OpenOptions`]; the rest (`EXTRA`) go through to `open(2)` as raw flags
+/// on Unix. Windows numbers the basic flags as its C runtime does and has
+/// none of the extra ones, as in Node.
 #[cfg(target_vendor = "apple")]
 mod oflags {
     pub(super) const WRONLY: u32 = 1;
@@ -192,8 +197,27 @@ mod oflags {
     pub(super) const CREAT: u32 = 0x200;
     pub(super) const TRUNC: u32 = 0x400;
     pub(super) const EXCL: u32 = 0x800;
+    pub(super) const EXTRA: &[(&str, u32)] = &[
+        ("O_NOCTTY", 0x20000),
+        ("O_DIRECTORY", 0x100000),
+        ("O_NOFOLLOW", 0x100),
+        ("O_SYNC", 0x80),
+        ("O_DSYNC", 0x400000),
+        ("O_SYMLINK", 0x200000),
+        ("O_NONBLOCK", 0x4),
+    ];
 }
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(windows)]
+mod oflags {
+    pub(super) const WRONLY: u32 = 1;
+    pub(super) const RDWR: u32 = 2;
+    pub(super) const APPEND: u32 = 0x8;
+    pub(super) const CREAT: u32 = 0x100;
+    pub(super) const TRUNC: u32 = 0x200;
+    pub(super) const EXCL: u32 = 0x400;
+    pub(super) const EXTRA: &[(&str, u32)] = &[];
+}
+#[cfg(not(any(target_vendor = "apple", windows)))]
 mod oflags {
     pub(super) const WRONLY: u32 = 1;
     pub(super) const RDWR: u32 = 2;
@@ -201,9 +225,63 @@ mod oflags {
     pub(super) const EXCL: u32 = 0o200;
     pub(super) const TRUNC: u32 = 0o1000;
     pub(super) const APPEND: u32 = 0o2000;
+    /// Linux's generic numbering (x86, RISC-V, LoongArch, ...).
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    pub(super) const EXTRA: &[(&str, u32)] = &[
+        ("O_NOCTTY", 0o400),
+        ("O_DIRECTORY", 0o200000),
+        ("O_NOATIME", 0o1000000),
+        ("O_NOFOLLOW", 0o400000),
+        ("O_SYNC", 0o4010000),
+        ("O_DSYNC", 0o10000),
+        ("O_DIRECT", 0o40000),
+        ("O_NONBLOCK", 0o4000),
+    ];
+    /// Linux on Arm swaps the directory, no-follow and direct bits.
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    pub(super) const EXTRA: &[(&str, u32)] = &[
+        ("O_NOCTTY", 0o400),
+        ("O_DIRECTORY", 0o40000),
+        ("O_NOATIME", 0o1000000),
+        ("O_NOFOLLOW", 0o100000),
+        ("O_SYNC", 0o4010000),
+        ("O_DSYNC", 0o10000),
+        ("O_DIRECT", 0o200000),
+        ("O_NONBLOCK", 0o4000),
+    ];
+    /// Other Unix systems, and Linux on architectures numbered differently:
+    /// only the basic flags.
+    #[cfg(not(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    )))]
+    pub(super) const EXTRA: &[(&str, u32)] = &[];
 }
 
-/// The `fs.constants` open flags (exported to JS as numbers).
+/// The basic `fs.constants` open flags (exported to JS as numbers); the
+/// platform's extra ones are in [`open_flags`].
 pub const OPEN_FLAGS: [(&str, u32); 7] = [
     ("O_RDONLY", 0),
     ("O_WRONLY", oflags::WRONLY),
@@ -213,6 +291,11 @@ pub const OPEN_FLAGS: [(&str, u32); 7] = [
     ("O_TRUNC", oflags::TRUNC),
     ("O_APPEND", oflags::APPEND),
 ];
+
+/// Every `fs.constants` open flag on this platform, basic ones first.
+pub fn open_flags() -> impl Iterator<Item = (&'static str, u32)> {
+    OPEN_FLAGS.into_iter().chain(oflags::EXTRA.iter().copied())
+}
 
 /// `OpenOptions` for a Node flag (`"r"`, `"wx+"`, …, or an `O_*` number).
 fn open_options(cx: &mut Ctx<'_>, flag: NanBox, mode: Option<u32>) -> Result<OpenOptions, NanBox> {
@@ -229,6 +312,15 @@ fn open_options(cx: &mut Ctx<'_>, flag: NanBox, mode: Option<u32>) -> Result<Ope
                 o.create_new(true);
             } else {
                 o.create(true);
+            }
+        }
+        // The platform's other known bits go to open(2) untouched.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let extra = oflags::EXTRA.iter().fold(0, |a, &(_, b)| a | b);
+            if f & extra != 0 {
+                o.custom_flags((f & extra) as i32);
             }
         }
     } else {
@@ -2154,7 +2246,7 @@ pub fn primitives(interp: &mut Interp) -> NanBox {
     install_jobs(interp, h);
     super::child::install(interp, h);
     let consts = interp.realm_mut().new_object();
-    for (k, v) in OPEN_FLAGS {
+    for (k, v) in open_flags() {
         interp
             .realm_mut()
             .set_property(consts, k, NanBox::number(f64::from(v)));
