@@ -88,6 +88,8 @@ fn run_main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
     match args.as_slice() {
+        // `kataan` alone on a terminal starts the REPL, as `node` does.
+        [] if std::io::IsTerminal::is_terminal(&std::io::stdin()) => run_repl(),
         [] | ["-h" | "--help" | "help"] => {
             print_usage();
             ExitCode::SUCCESS
@@ -453,6 +455,8 @@ enum Entry {
     CommonJs,
     /// A plain script (no module features used).
     Script,
+    /// No file: the interactive REPL ([`REPL_ENTRY`]).
+    Repl,
 }
 
 /// How the file at `path` runs (ROADMAP §4.2):
@@ -505,10 +509,15 @@ fn uses_commonjs(source: &str) -> bool {
 /// Runs the file at `path` as a Node-style entry — an ES module graph or a
 /// CommonJS main module — with the full host runtime installed (`process`,
 /// `Buffer`, web globals, timers, `require` and the `node:` builtins), then
-/// drives the event loop to quiescence.
+/// drives the event loop to quiescence. ([`Entry::Repl`]: no file, the
+/// interactive REPL.)
 fn run_node(path: &str, kind: Entry, rest: &[&str]) -> ExitCode {
     use kataan::host::stdio;
-    let key = script_key(path);
+    let key = if kind == Entry::Repl {
+        String::new()
+    } else {
+        script_key(path)
+    };
     // Output streams as the program runs (as in Node), not at exit.
     stdio::enable_streaming();
     let mut interp = kataan::nbexec::Interp::new_with_limits(cli_limits());
@@ -524,7 +533,10 @@ fn run_node(path: &str, kind: Entry, rest: &[&str]) -> ExitCode {
     let exe = std::env::current_exe()
         .map(|p| kataan::host::winpath::strip_verbatim(&p.to_string_lossy()))
         .unwrap_or_else(|_| String::from("kataan"));
-    let mut argv = vec![exe.as_str(), key.as_str()];
+    let mut argv = vec![exe.as_str()];
+    if kind != Entry::Repl {
+        argv.push(key.as_str());
+    }
     argv.extend_from_slice(rest);
     kataan::host::node::set_argv(&mut interp, &argv);
     // A throw from the main module goes to `process`'s uncaught-exception
@@ -539,6 +551,20 @@ fn run_node(path: &str, kind: Entry, rest: &[&str]) -> ExitCode {
             Ok(()) => Ok(()),
             Err(Ok(v)) => uncaught(&mut interp, kataan::nbexec::ExecError::Throw(v), true),
             Err(Err(t)) => Err(t),
+        }
+    } else if kind == Entry::Repl {
+        let program = match Parser::parse_program(REPL_ENTRY) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("kataan: the REPL entry failed to parse: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        // (Leaked: what it defines outlives this frame.)
+        let program: &'static kataan::ast::Program = Box::leak(Box::new(program));
+        match interp.run(program) {
+            Ok(_) => Ok(()),
+            Err(e) => uncaught(&mut interp, e, false),
         }
     } else {
         interp.set_script_import_base(Some(key.clone()));
@@ -616,64 +642,15 @@ fn thrown_text(t: &kataan::nbexec::Thrown) -> String {
     }
 }
 
-/// Runs a read-eval-print loop on one persistent interpreter: each line runs on
-/// the hosted bytecode VM (`Interp::run`), sharing the global environment and
-/// the function table with every earlier line. Each line's AST is leaked to
-/// `&'static` so values the persistent interpreter keeps in its globals can
-/// reference it.
+/// What the interactive REPL runs (as `node` with no script does): a
+/// greeting, then `node:repl` on stdin / stdout in the global scope.
+const REPL_ENTRY: &str = r#"process.stdout.write("Welcome to Kataan v" + process.versions.kataan + ".\nType \".help\" for more information.\n");
+globalThis[Symbol.for("kataan.cjs")].createRequire(process.cwd() + "/[repl]")("repl").start({ useGlobal: true });"#;
+
+/// `kataan repl`, and `kataan` alone on a terminal: the `node:repl` REPL
+/// with the host runtime (a [`run_node`] with no entry file).
 fn run_repl() -> ExitCode {
-    use std::io::{self, BufRead, Write};
-
-    let mut interp: kataan::nbexec::Interp = kataan::nbexec::Interp::new();
-    println!(
-        "kataan {} REPL — type JavaScript, Ctrl-D to exit",
-        kataan::VERSION
-    );
-
-    let stdin = io::stdin();
-    let mut shown = 0usize; // bytes of `console` output already printed
-    loop {
-        print!("> ");
-        let _ = io::stdout().flush();
-        let mut line = String::new();
-        match stdin.lock().read_line(&mut line) {
-            Ok(0) => break, // EOF
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("kataan: read error: {e}");
-                break;
-            }
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        let program = match Parser::parse_program(&line) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("{e}");
-                continue;
-            }
-        };
-        // Leak the AST so its `&'static` borrow outlives values kept in globals.
-        let program: &'static kataan::ast::Program = Box::leak(Box::new(program));
-        match interp.run(program) {
-            Ok(value) => {
-                // Flush any new `console` output, then the completion value.
-                let out = interp.output();
-                if out.len() > shown {
-                    print!("{}", &out[shown..]);
-                    shown = out.len();
-                }
-                let disp = interp.display(value);
-                if !disp.is_empty() && disp != "undefined" {
-                    println!("{disp}");
-                }
-            }
-            Err(e) => eprintln!("Uncaught {e:?}"),
-        }
-    }
-    println!();
-    ExitCode::SUCCESS
+    run_node("", Entry::Repl, &[])
 }
 
 fn print_usage() {

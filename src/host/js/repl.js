@@ -9,6 +9,9 @@
 //     (`server.context === globalThis`, whatever `useGlobal` says), so
 //     `.clear` resets the REPL's state and emits 'reset' but cannot drop
 //     the bindings earlier inputs made;
+//   - lines that arrive while an input is still being evaluated (one
+//     awaiting at its top level) wait for it, where Node evaluates them
+//     meanwhile and prints their results first;
 //   - no line editing, history file, tab completion or preview of our own:
 //     a TTY input is read in the terminal's line mode;
 //   - errors that escape later (thrown by a timer an input set, or a
@@ -199,7 +202,7 @@ function REPLServer(prompt, stream, evalFn, useGlobal, ignoreUndefined, replMode
   this.resetContext(true);
   this.on("line", function (cmd) {
     if (self._busy) { self._queue.push(cmd); return; }
-    self._onLine(String(cmd));
+    self._replLine(String(cmd));
   });
   // Errors that escape later (a timer an input set, a rejection nothing
   // handled) are printed, and the REPL goes on, while it is open.
@@ -336,7 +339,7 @@ REPLServer.prototype._memory = function (cmd) {
   if (cmd) this.lines.push(cmd);
 };
 
-REPLServer.prototype._onLine = function (cmd) {
+REPLServer.prototype._replLine = function (cmd) {
   var self = this;
   if (this.editorMode) {
     if (cmd === "\u0004") { this._finishEditor(); return; }
@@ -397,7 +400,7 @@ REPLServer.prototype._resume = function () {
   this._busy = false;
   if (this.closed) return;
   this.displayPrompt();
-  while (!this._busy && this._queue.length && !this.closed) this._onLine(String(this._queue.shift()));
+  while (!this._busy && this._queue.length && !this.closed) this._replLine(String(this._queue.shift()));
 };
 
 // Prints an error an input threw (`Uncaught …`), as `_error`.

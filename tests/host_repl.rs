@@ -79,6 +79,40 @@ fn repl_and_inspector_from_esm() {
     assert_eq!(run("repl/esm.mjs"), expected("repl/esm.mjs"));
 }
 
+/// `kataan repl` runs `node:repl` on stdin / stdout in the global scope
+/// (as `kataan` alone does on a terminal).
+#[test]
+fn cli_repl_over_stdin() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kataan"))
+        .arg("repl")
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kataan");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"1 + 1\nlet q = [1, 2]\nq.map((x) => x * 2)\nawait Promise.resolve('ok')\nvar v = 3; globalThis.v\n.exit\n")
+        .expect("write stdin");
+    let out = child.wait_with_output().expect("wait for kataan");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let want = format!(
+        "Welcome to Kataan v{}.\nType \".help\" for more information.\n> 2\n> undefined\n> [ 2, 4 ]\n> 'ok'\n> 3\n> ",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(stdout, want);
+}
+
 /// `node:inspector` with no protocol: what fails, and how.
 #[test]
 fn inspector_without_a_protocol() {
