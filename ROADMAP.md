@@ -502,7 +502,7 @@ These make Kataan more than a fast interpreter. They are *engine* capabilities
 > constant operand is still stored to the register file for the slow
 > paths' interpreter fallback). Inlined method guards nested in an
 > inlined body are not run-proved (`outermost` only), which leaves
-> method-heavy OO loops ~5x node. In the self-inlined `fib`, an inline
+> method-heavy OO loops ~7x node (205 vs 29 ms). In the self-inlined `fib`, an inline
 > guard after a call re-identifies its callee and re-checks room (its
 > receiver-cache memo and `ok` slot are emptied by every call), each
 > call still costs its callee identification, the stack-room check and
