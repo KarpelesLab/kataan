@@ -299,7 +299,7 @@ mod term {
         let ok = unsafe { GetConsoleScreenBufferInfo(h, &raw mut info) } != 0;
         let cols = i32::from(info.window.right) - i32::from(info.window.left) + 1;
         let rows = i32::from(info.window.bottom) - i32::from(info.window.top) + 1;
-        (ok && cols > 0 && rows > 0).then(|| (cols as u16, rows as u16))
+        (ok && cols > 0 && rows > 0).then_some((cols as u16, rows as u16))
     }
 
     static SAVED: Mutex<[Option<u32>; 3]> = Mutex::new([None; 3]);
