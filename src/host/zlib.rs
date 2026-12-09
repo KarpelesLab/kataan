@@ -26,6 +26,7 @@
 //! (itself capped at [`MAX_BROTLI_QUALITY`]), and a brotli flush (the
 //! encoder emits its data at the end).
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -74,11 +75,12 @@ const fn data(msg: &'static str) -> ZErr {
 const UNEXPECTED_END: ZErr = ZErr("unexpected end of file", "Z_BUF_ERROR", -5);
 const TOO_LARGE: ZErr = ZErr("", "ERR_BUFFER_TOO_LARGE", 0);
 
+// (Boxed: the encoders are kilobytes each, and differ in size.)
 enum Enc {
-    Raw(deflate::Encoder),
-    Zlib(zlib::Encoder),
-    Gzip(gzip::Encoder),
-    Brotli(brotli::Encoder),
+    Raw(Box<deflate::Encoder>),
+    Zlib(Box<zlib::Encoder>),
+    Gzip(Box<gzip::Encoder>),
+    Brotli(Box<brotli::Encoder>),
 }
 
 enum Dec {
@@ -149,28 +151,28 @@ impl Config {
         match self.mode {
             DEFLATE => {
                 let e = zlib::Encoder::with_deflate_config(self.deflate());
-                Codec::Enc(Enc::Zlib(if dict.is_empty() {
+                Codec::Enc(Enc::Zlib(Box::new(if dict.is_empty() {
                     e
                 } else {
                     e.with_dictionary(dict)
-                }))
+                })))
             }
             DEFLATERAW => {
                 let e = deflate::Encoder::with_config(self.deflate());
-                Codec::Enc(Enc::Raw(if dict.is_empty() {
+                Codec::Enc(Enc::Raw(Box::new(if dict.is_empty() {
                     e
                 } else {
                     e.with_dictionary(dict)
-                }))
+                })))
             }
-            GZIP => Codec::Enc(Enc::Gzip(gzip::Encoder::with_deflate_config(
+            GZIP => Codec::Enc(Enc::Gzip(Box::new(gzip::Encoder::with_deflate_config(
                 self.deflate(),
-            ))),
-            BROTLI_ENCODE => Codec::Enc(Enc::Brotli(brotli::Encoder::with_config(
+            )))),
+            BROTLI_ENCODE => Codec::Enc(Enc::Brotli(Box::new(brotli::Encoder::with_config(
                 brotli::EncoderConfig {
                     quality: self.quality.min(MAX_BROTLI_QUALITY),
                 },
-            ))),
+            )))),
             INFLATE => Codec::Dec(Dec::Zlib(zlib::Decoder::new())),
             GUNZIP => Codec::Dec(Dec::Gzip(gzip_decoder())),
             INFLATERAW => {
@@ -625,8 +627,8 @@ const CRC_TABLES: [[u32; 256]; 8] = {
 fn crc32(crc: u32, data: &[u8]) -> u32 {
     let t = &CRC_TABLES;
     let mut c = !crc;
-    let mut chunks = data.chunks_exact(8);
-    for b in &mut chunks {
+    let (chunks, rest) = data.as_chunks::<8>();
+    for b in chunks {
         let lo = c ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         c = t[7][(lo & 0xff) as usize]
             ^ t[6][((lo >> 8) & 0xff) as usize]
@@ -637,7 +639,7 @@ fn crc32(crc: u32, data: &[u8]) -> u32 {
             ^ t[1][b[6] as usize]
             ^ t[0][b[7] as usize];
     }
-    for &b in chunks.remainder() {
+    for &b in rest {
         c = (c >> 8) ^ t[0][((c ^ u32::from(b)) & 0xff) as usize];
     }
     !c
