@@ -14,6 +14,33 @@ var tick = function (f, a, b, c) { g.process.nextTick(f, a, b, c); };
 var CRLF = "\r\n";
 var MAX_HEADER_SIZE = 16384;
 
+// The diagnostics channels Node's http publishes to. (Nothing can listen
+// before node:diagnostics_channel has loaded: until then the registry still
+// holds its lazy getter, and nothing is looked up.)
+var channels = null;
+function channel(name) {
+  if (channels === null) {
+    var d = Object.getOwnPropertyDescriptor(lib, "diagnostics_channel");
+    if (!d || !("value" in d)) return null;
+    var dc = d.value;
+    channels = {};
+    ["http.client.request.created", "http.client.request.start", "http.client.request.error",
+      "http.client.response.finish", "http.server.request.start", "http.server.response.created",
+      "http.server.response.finish"].forEach(function (n) { channels[n] = dc.channel(n); });
+  }
+  var ch = channels[name];
+  return ch.hasSubscribers ? ch : null;
+}
+function publish(name, msg) {
+  var ch = channel(name);
+  if (ch !== null) ch.publish(msg());
+}
+// A client request's 'error', announced on `http.client.request.error`.
+function emitRequestError(req, err) {
+  publish("http.client.request.error", function () { return { request: req, error: err }; });
+  req.emit("error", err);
+}
+
 function codeError(Ctor, msg, code) {
   var e = new Ctor(msg);
   e.code = code;
@@ -664,6 +691,9 @@ OutgoingMessage.prototype.end = function end(chunk, encoding, cb) {
   if (this.chunkedEncoding && this._hasBody) this._send("0" + CRLF + this._trailer + CRLF, "latin1", onFinish);
   else this._send("", "latin1", onFinish);
   if (this._onEnd) this._onEnd();
+  // (A request starts once it is ended on its socket: one still waiting for
+  // its socket starts when it gets it.)
+  if (this instanceof ClientRequest && this._attached) publishStart(this);
   return this;
 };
 OutgoingMessage.prototype.flushHeaders = function flushHeaders() {
@@ -913,6 +943,7 @@ function serveConnection(server, socket) {
     req.upgrade = !!info.upgrade;
     var res = new server.ServerResponse(req);
     res._server = server;
+    publish("http.server.response.created", function () { return { request: req, response: res }; });
     // (`maxRequestsPerSocket` counts HTTP/1.1 requests: the last one allowed
     // closes the connection, any more pipelined are dropped with a 503.)
     var limit = typeof server.maxRequestsPerSocket === "number" && server.maxRequestsPerSocket > 0 && info.major === 1 && info.minor === 1;
@@ -924,13 +955,21 @@ function serveConnection(server, socket) {
     if (server._closing) res.shouldKeepAlive = false;
     conn.queue.push(res);
     if (conn.queue.length === 1) res.assignSocket(socket);
-    res.on("finish", function () { responseDone(res, req); });
+    res.on("finish", function () {
+      publish("http.server.response.finish", function () {
+        return { request: req, response: res, socket: socket, server: server };
+      });
+      responseDone(res, req);
+    });
     if (limit && conn.counted > server.maxRequestsPerSocket) {
       server.emit("dropRequest", req, socket);
       res.writeHead(503);
       res.end();
       return;
     }
+    publish("http.server.request.start", function () {
+      return { request: req, response: res, socket: socket, server: server };
+    });
     var expect = req.headers.expect;
     if (expect !== undefined && info.major === 1 && info.minor >= 1) {
       if (/^100-continue$/i.test(expect)) {
@@ -1305,6 +1344,8 @@ function ClientRequest(input, options, cb) {
     var s = options.createConnection(options);
     if (s) this.onSocket(s);
   }
+  var created = this;
+  publish("http.client.request.created", function () { return { request: created }; });
 }
 inherit(ClientRequest, OutgoingMessage);
 ClientRequest.prototype._implicitHeader = function () {
@@ -1323,10 +1364,11 @@ ClientRequest.prototype.destroy = function destroy(err) {
   if (this.res) this.res._dump();
   this._destroyErr = err;
   if (this.socket) this.socket.destroy(err);
-  else if (!this._closed) {
+  else if (!this._closed && !this._attaching) {
+    // (A socket on its way reports it when it arrives: `_attach`.)
     var self = this;
     tick(function () {
-      if (err) self.emit("error", err);
+      if (err) emitRequestError(self, err);
       self._emitClose();
     });
   }
@@ -1347,7 +1389,8 @@ ClientRequest.prototype.setSocketKeepAlive = function setSocketKeepAlive(on, del
 };
 ClientRequest.prototype.onSocket = function onSocket(socket) {
   var self = this;
-  tick(function () { self._attach(socket); });
+  this._attaching = true;
+  tick(function () { self._attaching = false; self._attach(socket); });
 };
 ClientRequest.prototype._attach = function (socket) {
   var req = this;
@@ -1355,7 +1398,7 @@ ClientRequest.prototype._attach = function (socket) {
     // (Aborted before it had a socket: the socket goes back to the agent.)
     if (this.agent && this._agentName) this.agent._release(socket, this._agentName, !socket.connecting && !socket.destroyed && this.reusedSocket);
     else socket.destroy();
-    if (this._destroyErr) this.emit("error", this._destroyErr);
+    if (this._destroyErr) emitRequestError(this, this._destroyErr);
     this._emitClose();
     return;
   }
@@ -1368,7 +1411,7 @@ ClientRequest.prototype._attach = function (socket) {
   var fail = function (err) {
     if (errored) return;
     errored = true;
-    req.emit("error", err);
+    emitRequestError(req, err);
   };
   parser.onHead = function (info) {
     var code = info.statusCode;
@@ -1403,6 +1446,7 @@ ClientRequest.prototype._attach = function (socket) {
     }
     res._keepAlive = info.keepAlive && req.shouldKeepAlive && !req._last;
     // Body bytes may follow in this same chunk: listeners attach first.
+    publish("http.client.response.finish", function () { return { request: req, response: res }; });
     if (!req.emit("response", res)) res._dump();
     if (req.method === "HEAD") return "skip";
   };
@@ -1485,7 +1529,13 @@ ClientRequest.prototype._attach = function (socket) {
   if (this.reusedSocket && this.agent) this.agent.reuseSocket(socket, this);
   this.emit("socket", socket);
   this._flushPending();
+  if (this.finished) publishStart(this);
 };
+function publishStart(req) {
+  if (req._started) return;
+  req._started = true;
+  publish("http.client.request.start", function () { return { request: req }; });
+}
 
 function request(url, options, cb) { return new ClientRequest(url, options, cb); }
 function get(url, options, cb) {

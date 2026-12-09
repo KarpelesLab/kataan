@@ -1,0 +1,52 @@
+[listen asyncStart] server,options true {"port":0,"host":"127.0.0.1"}
+after listen()
+[listen asyncEnd] server true
+listening
+[net.client.socket] socket=Socket
+[http.client.request.created] request=ClientRequest POST /posted
+after request()
+client: socket, same as published: true
+[net.server.socket] socket=Socket
+client: write
+client: end
+[http.client.request.start] request=ClientRequest POST /posted
+client: after end
+client: request finish
+[http.server.response.created] request=IncomingMessage POST /posted response=ServerResponse
+[http.server.request.start] request=IncomingMessage POST /posted response=ServerResponse socket=Socket server=Server(the server)
+server: request POST /posted
+server: request end
+[http.server.response.finish] request=IncomingMessage POST /posted response=ServerResponse socket=Socket server=Server(the server)
+server: response finish
+[http.client.response.finish] request=ClientRequest POST /posted response=IncomingMessage 200
+client: response 200
+client: response end
+client: close
+[net.client.socket] socket=Socket
+[http.client.request.created] request=ClientRequest GET /got
+client: after get()
+[http.client.request.start] request=ClientRequest GET /got
+[net.server.socket] socket=Socket
+[http.server.response.created] request=IncomingMessage GET /got response=ServerResponse
+[http.server.request.start] request=IncomingMessage GET /got response=ServerResponse socket=Socket server=Server(the server)
+server: request GET /got
+server: request end
+[http.server.response.finish] request=IncomingMessage GET /got response=ServerResponse socket=Socket server=Server(the server)
+server: response finish
+[http.client.response.finish] request=ClientRequest GET /got response=IncomingMessage 200
+client: response 200
+client: close
+[listen asyncStart] server,options false {"port":"number","host":"127.0.0.1","exclusive":true}
+after s2.listen()
+[listen error] server,error EADDRINUSE
+s2 error EADDRINUSE
+[listen asyncStart] server,options false {"port":0}
+[listen asyncEnd] server false
+after s3.listen()
+s3 listening
+[net.client.socket] socket=Socket
+[http.client.request.created] request=ClientRequest GET /destroyed
+[http.client.request.error] request=ClientRequest GET /destroyed error=Error: boom
+client: error boom
+client: close
+closed; the connections were the sockets published: true true

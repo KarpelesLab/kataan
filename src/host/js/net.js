@@ -11,6 +11,30 @@ var stream = lib.stream;
 var Duplex = stream.Duplex;
 var tick = function (f, a, b, c) { g.process.nextTick(f, a, b, c); };
 
+// The diagnostics channels Node's net publishes to: `net.client.socket`,
+// `net.server.socket` and the `net.server.listen` tracing channel. (Nothing
+// can listen before node:diagnostics_channel has loaded: until then the
+// registry still holds its lazy getter, and nothing is looked up.)
+var channels = null;
+function channel(name) {
+  if (channels === null) {
+    var d = Object.getOwnPropertyDescriptor(lib, "diagnostics_channel");
+    if (!d || !("value" in d)) return null;
+    var dc = d.value;
+    channels = {};
+    ["net.client.socket", "net.server.socket", "tracing:net.server.listen:asyncStart",
+      "tracing:net.server.listen:asyncEnd", "tracing:net.server.listen:error"].forEach(function (n) {
+      channels[n] = dc.channel(n);
+    });
+  }
+  var ch = channels[name];
+  return ch.hasSubscribers ? ch : null;
+}
+function publish(name, msg) {
+  var ch = channel(name);
+  if (ch !== null) ch.publish(msg());
+}
+
 function codeError(Ctor, msg, code) {
   var e = new Ctor(msg);
   e.code = code;
@@ -358,6 +382,7 @@ function connect() {
   var args = normalizeArgs(arguments);
   var opts = args[0];
   var s = new Socket(opts);
+  publish("net.client.socket", function () { return { socket: s }; });
   return s.connect(opts, args[1]);
 }
 
@@ -398,23 +423,41 @@ Server.prototype.listen = function listen() {
   if (this.listening) {
     throw codeError(Error, "Listen method has been called more than once without closing.", "ERR_SERVER_ALREADY_LISTEN");
   }
+  var self = this;
+  publish("tracing:net.server.listen:asyncStart", function () { return { server: self, options: opts }; });
   if (opts.path !== undefined && opts.path !== null) return this._listenPath(String(opts.path), cb);
   var port = validatePort(opts.port, "options.port");
   if (cb) this.once("listening", cb);
   var cw = !opts.exclusive && clusterWorker();
   if (cw) return this._listenShared(cw, opts.host ? String(opts.host) : null, port);
   var res = h.netListen(opts.host ? String(opts.host) : "", port, this._onNative.bind(this));
-  var self = this;
+  // (As in Node, a listen on a host name binds once the name is looked up,
+  // so it reports later; one on no host binds and reports at once.)
+  var later = !!opts.host;
   if (res.error) {
-    tick(function () { self.emit("error", res.error); });
+    var failed = function () {
+      publish("tracing:net.server.listen:error", function () { return { server: self, error: res.error }; });
+    };
+    if (!later) failed();
+    tick(function () {
+      if (later) failed();
+      self.emit("error", res.error);
+    });
     return this;
   }
+  var bound = function () {
+    publish("tracing:net.server.listen:asyncEnd", function () { return { server: self }; });
+  };
+  if (!later) bound();
   this._id = res.id;
   this._native = true;
   this._address = { address: res.address, family: res.family, port: res.port };
   this.listening = true;
   if (this._unrefed) h.refSource(this._id, false);
-  tick(function () { if (self.listening) self.emit("listening"); });
+  tick(function () {
+    if (later) bound();
+    if (self.listening) self.emit("listening");
+  });
   return this;
 };
 
@@ -506,6 +549,7 @@ Server.prototype._onNative = function (kind, aid, local, remote) {
   });
   if (this.pauseOnConnect) s.pause();
   this.emit("connection", s);
+  publish("net.server.socket", function () { return { socket: s }; });
 };
 
 Server.prototype._maybeClosed = function () {

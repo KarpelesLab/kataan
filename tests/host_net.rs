@@ -93,6 +93,15 @@ fn http_server_and_client() {
     assert_eq!(run("http.js"), expected("http.js"));
 }
 
+/// The diagnostics channels node:http and node:net publish to (client
+/// request created / start / error, response finish; server request start,
+/// response created / finish; `net.client.socket` / `net.server.socket`;
+/// the `net.server.listen` tracing channel), in Node's order and shape.
+#[test]
+fn http_and_net_diagnostics_channels() {
+    assert_eq!(run("http-channels.js"), expected("http-channels.js"));
+}
+
 /// HTTP server limits: `headersTimeout` / `requestTimeout` (408, or
 /// `clientError`), their defaults and validation, idle keep-alive
 /// connections left alone, `maxRequestsPerSocket` with `'dropRequest'`.
