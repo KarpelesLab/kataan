@@ -469,10 +469,40 @@ These make Kataan more than a fast interpreter. They are *engine* capabilities
 > self-inlined body halves the native calls and drops the memory
 > read-modify-write chain through the counts.
 >
+> **Since (2026-12-10):** (1) **`switch` jump tables**
+> (`src/jit/switch_tree.rs`, `KATAAN_JIT_SWITCHTABLE=0` off): a
+> dispatch on a Number — the compiler's compare chain, its decision tree
+> past 20 keys, the case pick after an `Op::SwitchStr` — is evaluated at
+> compile time for every integer in its keys' range (its ops have no
+> effect; a `<` is only reached past the `PlainPrims` test) and becomes
+> one indirect jump through a table, in promoted loops' fast, integer and
+> double versions and in the generic tier (≥ 5 close keys on an int
+> register, ≥ 8 when the subject needs an exactness conversion first).
+> The table is data laid out as `lea rax, [rip + case]` entries so the
+> assembler's `rel32` fixups relocate it. x86-64 only (aarch64 keeps the
+> compare chain). (2) A **swap loop's iteration check** moves to its fast
+> version's entry checks when nothing there writes heap state
+> (`KATAAN_JIT_ITERHOIST=0` off): `fibPair` 56 → 42 instructions per
+> iteration, `rot3` 47 → 37 (the swap itself already allocated nothing:
+> `Compiler::plain_swap_stmt`). (3) **Run-proved method guards**
+> (`plan_run_proofs`) no longer refuse a loop with a method lookup or a
+> `PlainPrims` type test in it: `acc.add(a.dot(b) + a.scale(i & 7))`
+> 267 → 217 instructions per iteration (~17% faster; nested inlined
+> guards are still checked every iteration). `KATAAN_JIT_DUMP=<dir>`
+> writes each compiled body's machine code for `objdump` (with
+> callgrind's `--dump-instr=yes` it gives per-instruction profiles of
+> compiled code; `perf` is not installed here).
+>
 > **Remaining:** direct `eval` / `Env` bodies keep a function interpreted
 > (`TailCallThis` is only emitted in such bodies, after an `Env` callee
-> lookup, so it gates nothing on its own); call-heavy code is ~1.3x node
-> (`fib(35)` 81 ms vs 62 ms). In the self-inlined `fib`, an inline
+> lookup, so it gates nothing on its own); call-heavy code is ~1.6x node
+> on an idle machine (`fib(35)` 75–83 ms vs 47–48 ms, unchanged by the
+> above: ~41 instructions per activation, of which a global read of
+> `fib` is 9, the native call sequence ~35 per native call, and every
+> constant operand is still stored to the register file for the slow
+> paths' interpreter fallback). Inlined method guards nested in an
+> inlined body are not run-proved (`outermost` only), which leaves
+> method-heavy OO loops ~5x node. In the self-inlined `fib`, an inline
 > guard after a call re-identifies its callee and re-checks room (its
 > receiver-cache memo and `ok` slot are emptied by every call), each
 > call still costs its callee identification, the stack-room check and
@@ -3658,7 +3688,10 @@ constructor / class field / leave-arm / throw-tail work, node alongside): derive
 2.6x → 2.0x (the swap loops promoted, their iterator-protocol fallback a leave arm; the per-iteration iteration
 check and a double `%` remain), `switch` dispatch 2.2x → 1.6x (speculative integer versions despite a
 `throw new Error` default; the dispatch is still a compare chain, the string pick a hashed memo probe),
-`for…in` 0.6x, accessor-heavy loops 0.4x.
+`for…in` 0.6x, accessor-heavy loops 0.4x. (2026-12-10, best of 5: swap 1.9x → 1.8x with the iteration check
+hoisted (the double `%` and the swap's temporaries through the register file remain), `switch` 1.7x → 1.6x with
+jump tables (its dense dispatch is well predicted either way; the gain is in instructions: a 32-case switch
+−7%, the loop of a 12-case one −7%).)
 
 The main contributors, by landing order:
 - number fast paths;

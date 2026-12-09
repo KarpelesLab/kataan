@@ -2168,10 +2168,6 @@ impl NumGen {
         ok
     }
 
-    /// Emits op `pc` of the integer version: `Some(true)` when done here, `None`
-    /// on a planning mismatch, `Some(false)` to run the double emitter (with the
-    /// op's int operands shadowed first).
-    #[allow(clippy::too_many_lines)]
     /// The `switch` dispatch whose first op is `pc` (`switch_tree::Dispatch`)
     /// as one jump table, in the version being emitted (its fast or integer
     /// one; a plain copy's ops are where leaves land, so it keeps them):
@@ -2259,6 +2255,10 @@ impl NumGen {
         Some(true)
     }
 
+    /// Emits op `pc` of the integer version: `Some(true)` when done here, `None`
+    /// on a planning mismatch, `Some(false)` to run the double emitter (with the
+    /// op's int operands shadowed first).
+    #[allow(clippy::too_many_lines)]
     pub(super) fn emit_int_op(
         &mut self,
         a: &mut X64Assembler,
