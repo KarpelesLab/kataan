@@ -428,6 +428,15 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// The program text as the `str` a [`crate::ast::Program`] keeps (a lone
+    /// surrogate becomes U+FFFD, also three bytes, so spans stay aligned).
+    fn retained_source(&self) -> Box<str> {
+        match self.source_str {
+            Some(s) => s.into(),
+            None => crate::wtf8::to_string_lossy(self.source).into(),
+        }
+    }
+
     /// Like [`Self::ident_name`], but for positions that require a
     /// non-reserved identifier (a `BindingIdentifier`, `IdentifierReference`,
     /// or `LabelIdentifier`). A reserved word written *with* a Unicode escape
@@ -578,6 +587,28 @@ impl<'src> Parser<'src> {
 
     /// The body of [`Self::parse_assignment`], run inside the recursion guard.
     fn parse_assignment_inner(&mut self) -> Result<Expr> {
+        // A lone name or literal that a closing token follows (an argument,
+        // an element, a `return` value, a right-hand side) is its own
+        // AssignmentExpression: no operator, tail or arrow can follow it, so
+        // the precedence ladder down to the primary has nothing to do.
+        if matches!(
+            self.peek(),
+            TokenKind::Identifier
+                | TokenKind::Number
+                | TokenKind::String
+                | TokenKind::Keyword(Kw::This | Kw::Null | Kw::True | Kw::False)
+        ) && matches!(
+            self.nth_kind(1),
+            TokenKind::Comma
+                | TokenKind::RParen
+                | TokenKind::Semicolon
+                | TokenKind::RBracket
+                | TokenKind::RBrace
+                | TokenKind::Colon
+                | TokenKind::Eof
+        ) {
+            return self.parse_primary();
+        }
         if self.in_generator && self.at(TokenKind::Keyword(Kw::Yield)) {
             return self.parse_yield();
         }

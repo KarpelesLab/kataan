@@ -38,14 +38,19 @@ impl<'src> Parser<'src> {
     /// script. (Strict-mode and top-level-only semantics are validated in a
     /// later phase.)
     pub fn parse_program(source: &'src str) -> Result<Program> {
-        Self::parse_program_bytes(source.as_bytes())
+        Self::parse_program_from(Parser::with_goal(source, false)?)
     }
 
     /// Like [`Parser::parse_program`] but over **WTF-8** program-text bytes — the
     /// lossless entry point for source that came from a JS string (`eval`, the
     /// `Function` constructor), which may contain lone surrogates.
     pub fn parse_program_bytes(source: &'src [u8]) -> Result<Program> {
-        let mut p = Parser::with_goal_bytes(source, false)?;
+        Self::parse_program_from(Parser::with_goal_bytes(source, false)?)
+    }
+
+    /// [`Parser::parse_program_bytes`] with the parser `p` over the source.
+    fn parse_program_from(mut p: Parser<'src>) -> Result<Program> {
+        let source = p.source;
         // The program top level is a `ModuleItem` position (a top-level
         // `import`/`export` makes the unit a module); nested `import`/`export`
         // remain illegal. A pure script has no such tokens, so the flag is inert.
@@ -67,7 +72,7 @@ impl<'src> Parser<'src> {
             // The retained copy is for `Function.prototype.toString` reslicing, a
             // `&str`-typed sink, so a lone surrogate renders as U+FFFD. Both are
             // three bytes, so every recorded byte-offset span stays aligned.
-            source: crate::wtf8::to_string_lossy(source).into(),
+            source: p.retained_source(),
         };
         // Static-semantics early errors (private names, lexical redeclaration,
         // strict-mode rules, …) are enforced as a post-parse pass so they surface
@@ -124,7 +129,7 @@ impl<'src> Parser<'src> {
             span: Span::new(0, source.len() as u32),
             // Lossy for the same reason (and with the same span alignment) as in
             // `parse_program_bytes`.
-            source: crate::wtf8::to_string_lossy(source).into(),
+            source: p.retained_source(),
         };
         super::validate::validate_program_with(
             &program,

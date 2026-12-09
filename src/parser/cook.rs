@@ -255,6 +255,11 @@ pub(super) fn string_property_key(raw: &[u8], span: Span) -> Result<String> {
 /// unchanged. Every character of escape *syntax* is ASCII, so the scan works on
 /// code points and only ever needs `char` for the ASCII selectors.
 pub(super) fn decode_escapes(body: &[u8], span: Span) -> Result<Vec<u8>> {
+    // No escape: the value is the text itself (decoding and re-encoding
+    // well-formed UTF-8 gives back the same bytes).
+    if !body.contains(&b'\\') && (body.is_ascii() || core::str::from_utf8(body).is_ok()) {
+        return Ok(body.to_vec());
+    }
     let mut out = Vec::with_capacity(body.len());
     let mut chars = wtf8::code_points(body).peekable();
 
