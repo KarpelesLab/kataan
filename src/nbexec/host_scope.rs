@@ -45,6 +45,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 
+/// The longest argument list a host call passes without allocating (its
+/// locals, and their values, are gathered on the stack).
+const SHORT_ARGS: usize = 8;
+
 /// The invariant lifetime brand of a scope and its locals.
 type Brand<'s> = PhantomData<fn(&'s ()) -> &'s ()>;
 
@@ -227,6 +231,20 @@ impl<'s> HostScope<'s> {
 
     fn values(&self, ls: &[Local<'_>]) -> Vec<NanBox> {
         ls.iter().map(|&l| self.value(l)).collect()
+    }
+
+    /// Runs `f` over the current values of `ls` — gathered on the stack for
+    /// a short list (a host call's arguments), so no vector is allocated.
+    fn with_values<R>(&mut self, ls: &[Local<'_>], f: impl FnOnce(&mut Self, &[NanBox]) -> R) -> R {
+        if ls.len() <= SHORT_ARGS {
+            let mut buf = [NanBox::undefined(); SHORT_ARGS];
+            for (v, &l) in buf.iter_mut().zip(ls) {
+                *v = self.value(l);
+            }
+            return f(self, &buf[..ls.len()]);
+        }
+        let vals = self.values(ls);
+        f(self, &vals)
     }
 
     fn result(&mut self, r: Result<NanBox, NanBox>) -> Result<Local<'s>, Local<'s>> {
@@ -802,8 +820,8 @@ impl Ctx<'_> {
             g
         }
         let scoped = scoped(move |s, this, args| {
-            let (this, args) = (s.value(this), s.values(args));
-            let r = f(&mut s.cx(), this, &args);
+            let this = s.value(this);
+            let r = s.with_values(args, |s, args| f(&mut s.cx(), this, args));
             s.result(r)
         });
         if constructor {
@@ -1003,8 +1021,19 @@ impl Interp {
         hr.audit = 0;
         let mut s = HostScope::open(self);
         let this = s.local(this);
-        let args: Vec<Local<'_>> = args.iter().map(|&a| s.local(a)).collect();
-        let r = match f(&mut s, this, &args) {
+        // (The arguments' locals on the stack for a short list.)
+        let mut short = [Local::imm(NanBox::undefined()); SHORT_ARGS];
+        let long: Vec<Local<'_>>;
+        let locals: &[Local<'_>] = if args.len() <= SHORT_ARGS {
+            for (l, &a) in short.iter_mut().zip(args) {
+                *l = s.local(a);
+            }
+            &short[..args.len()]
+        } else {
+            long = args.iter().map(|&a| s.local(a)).collect();
+            &long
+        };
+        let r = match f(&mut s, this, locals) {
             Ok(l) => Ok(s.value(l)),
             Err(l) => Err(s.value(l)),
         };

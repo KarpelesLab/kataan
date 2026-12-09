@@ -301,6 +301,18 @@ impl Interp {
         // One realm only (none was ever created): every function's realm is
         // the running one, so there is nothing to enter.
         if self.created_realms.is_empty() {
+            // A host function (`register_fn`): no frame of its own in stack
+            // traces, nothing to enter — straight to its closure (what
+            // `call_with_this_dispatch` would reach for it).
+            if let Some(id) = callee
+                .as_handle()
+                .and_then(|raw| self.realm.host_fn_at(Handle::from_raw(raw)))
+            {
+                if crate::stack::exhausted() {
+                    return Err(self.stack_exhausted());
+                }
+                return self.call_host_fn(id, this_val, args);
+            }
             // A VM closure — a built-in's callback — is the VM's to run: taken
             // here, ahead of the general dispatch below (whose frame alone
             // costs more than a compiled callee's body).
@@ -481,6 +493,12 @@ impl Interp {
             return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
         };
         let handle = Handle::from_raw(raw);
+        // A dynamically-registered host function (`register_fn`, ROADMAP §4.0):
+        // invoke its Rust closure through the host boundary. (Its cell is of
+        // none of the kinds tested below, so it is taken first.)
+        if let Some(id) = self.realm.host_fn_at(handle) {
+            return self.call_host_fn(id, this_val, args);
+        }
         // `Promise.resolve(x)` on `%Promise%`.
         if let Some(r) = self.promise_resolve_call_fast(callee, this_val, args) {
             return r;
@@ -590,11 +608,6 @@ impl Interp {
             let r = self.call_native_entry(id, args);
             self.this_val = saved;
             return self.native_call_outcome(handle, r);
-        }
-        // A dynamically-registered host function (`register_fn`, ROADMAP §4.0):
-        // invoke its Rust closure through the host boundary.
-        if let Some(id) = self.realm.host_fn_at(handle) {
-            return self.call_host_fn(id, this_val, args);
         }
         // A bound native (promise resolve/reject) carries its target.
         if let Some((id, target)) = self.realm.bound_native_at(handle) {
