@@ -1,0 +1,65 @@
+> [let x = 1; var y = 2; z = 3; class K {}]
+3
+> [x + y + z]
+6
+> [fromMain]
+'main global property'
+> [globalThis === this && global === globalThis]
+true
+> [[typeof process, typeof Buffer, typeof setTimeout, typeof require, typeof module, typeof fs]]
+[ 'object', 'function', 'function', 'function', 'object', 'object' ]
+> [Object.getPrototypeOf([]) === Array.prototype]
+true
+> [[] instanceof Array]
+true
+> [console.log("console in the context", 1 + 1)]
+console in the context 2
+undefined
+> [await Promise.resolve(40) + x]
+41
+> [const later = await new Promise((r) => setTimeout(r, 1, "awaited"))]
+undefined
+> [later]
+'awaited'
+> [noSuchName]
+Uncaught ReferenceError: noSuchName is not defined
+> [throw new TypeError("thrown in the context")]
+Uncaught TypeError: thrown in the context
+> [globalThis.leak = 5]
+5
+> [_]
+5
+> [.clear]
+Clearing context...
+{reset: ctx is the new context: true}
+> [[typeof x, typeof y, typeof z, typeof K, typeof later, typeof leak]]
+[
+  'undefined',
+  'undefined',
+  'undefined',
+  'undefined',
+  'undefined',
+  'undefined'
+]
+> [let x = "declared again"; x]
+'declared again'
+> [fromMain]
+'main global property'
+> 
+-- exit
+context is the main global: false
+isContext: true
+leaked into the main global: nothing
+in the context after .clear: true undefined undefined
+> [var shared = 7]
+undefined
+> [fromMain]
+'main global property'
+> [.clear]
+> [shared]
+7
+> 
+-- exit
+useGlobal context is the main global: true
+shared in the main global: 7
+two contexts differ: true

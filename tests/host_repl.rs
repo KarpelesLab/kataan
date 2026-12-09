@@ -73,6 +73,15 @@ fn repl_api() {
     assert_eq!(run("repl/api.js"), expected("repl/api.js"));
 }
 
+/// A REPL's own vm context (no `useGlobal`): bindings kept out of the main
+/// global, the main global's properties and a `console` on the REPL's
+/// output inside, top-level await and errors there, `.clear` replacing it;
+/// `useGlobal: true` in the main global.
+#[test]
+fn repl_vm_context() {
+    assert_eq!(run("repl/context.js"), expected("repl/context.js"));
+}
+
 /// The modules' named exports from an ES module.
 #[test]
 fn repl_and_inspector_from_esm() {

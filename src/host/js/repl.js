@@ -245,7 +245,8 @@ REPLServer.prototype.createContext = function createContext() {
     var d = Object.getOwnPropertyDescriptor(g, name);
     if (d) Object.defineProperty(ctx, name, d);
   }
-  ctx.global = ctx;
+  // (The context's own `globalThis`, as `global` reads in Node's.)
+  ctx.global = vm().runInContext("globalThis", ctx);
   var Console = cjs.builtin("console").Console;
   Object.defineProperty(ctx, "console", { configurable: true, writable: true, value: new Console(this.output) });
   // (Its own `require` / `module`, made below.)
