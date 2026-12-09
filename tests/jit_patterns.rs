@@ -753,6 +753,92 @@ fn run_proved_method_guards() {
     same_everywhere(source, "1740000|7273534|3000|vo|2498|2497\n");
 }
 
+/// Run-proved guards of calls nested in an inlined body (`dot`'s
+/// `this.getX()` and `o.getY()` inside `acc.add(a.dot(b) + …)`): a nested
+/// receiver that alternates classes, or objects one of which gets its own
+/// method part way (not proved: its register varies), a throw from a nested inlined method
+/// part way through a run (its frames as node reports them), nested
+/// methods replaced between runs (on the prototype, on the prototype's
+/// prototype, deleted) and by a getter part way through one.
+#[test]
+fn run_proved_nested_guards() {
+    let source = r#"
+        const log = [];
+        class Vec { constructor(x, y) { this.x = x; this.y = y; this.w = null; }
+          getX() { return this.x; } getY() { return this.y; } getW() { return this.w.v; }
+          dot(o) { return this.getX() * o.getX() + this.getY() * o.getY(); }
+          dota(o) { return this.getX() * o.getX() + this.getY() * o.getY(); }
+          dotb(o) { return this.getX() * o.getX() + this.getY() * o.getY(); }
+          dotw(o) { return this.getX() * o.getW() + this.getY() * o.getY(); }
+          scale(k) { return k * this.getX(); } }
+        class Vec2 extends Vec { getX() { return -this.x; } }
+        class Acc { constructor() { this.s = 0; } add(v) { this.s = (this.s + v) | 0; return this; } get() { return this.s; } }
+        // A nested receiver alternating between classes.
+        function alt(n) {
+          const a = new Vec(1, 2), bs = [new Vec(3, 4), new Vec2(5, 6)], acc = new Acc();
+          for (let i = 0; i < n; i++) { acc.add(a.dota(bs[i & 1]) + a.scale(i & 7)); }
+          return acc.get();
+        }
+        // A nested receiver alternating between objects of one class, one of
+        // which gets its own method part way.
+        const bs2 = [new Vec(3, 4), new Vec(5, 6)];
+        function alt2(n) {
+          const a = new Vec(1, 2), acc = new Acc();
+          for (let i = 0; i < n; i++) { acc.add(a.dotb(bs2[i & 1]) + a.scale(i & 7)); }
+          return acc.get();
+        }
+        // A throw from a nested inlined method part way through a run.
+        function thr(n, ws) {
+          const a = new Vec(1, 2), b = new Vec(3, 4), acc = new Acc();
+          try {
+            for (let i = 0; i < n; i++) { b.w = ws[i]; acc.add(a.dotw(b) + a.scale(i & 7)); }
+          } catch (e) {
+            const names = String(e.stack).split('\n').slice(1, 4).map(l => (/at (\S+)/.exec(l) || [])[1]);
+            return e.constructor.name + ':' + names.join(',') + ':' + acc.get();
+          }
+          return acc.get();
+        }
+        // Nested methods changed between runs, and by a getter part way through one.
+        function run(n, acc) {
+          const a = new Vec(1, 2), b = new Vec(3, 4);
+          for (let i = 0; i < n; i++) { acc.add(a.dot(b) + a.scale(i & 7)); }
+          return acc.get();
+        }
+        const ws = []; for (let i = 0; i < 1000; i++) ws.push({ v: i & 3 });
+        const ws2 = ws.slice(); ws2[993] = undefined;
+        const origY = Vec.prototype.getY, origX = Vec.prototype.getX;
+        let total = 0;
+        for (let r = 0; r < 60; r++) {
+          total = (total + alt(1000) + alt2(1000) + thr(1000, ws) + run(1000, new Acc())) | 0;
+          if (r === 20) bs2[1].getX = function () { return 1000; };
+          if (r === 30) Vec.prototype.getY = function () { return 3 * this.y; };
+          if (r === 40) Object.setPrototypeOf(Vec.prototype, { getY() { return 11; } });
+          if (r === 41) delete Vec.prototype.getY;
+          if (r === 50) { Vec.prototype.getY = origY; Object.setPrototypeOf(Vec.prototype, Object.prototype); }
+        }
+        log.push(total, thr(1000, ws2));
+        const addImpl = Acc.prototype.add;
+        let calls = 0;
+        Object.defineProperty(Acc.prototype, 'add', {
+          configurable: true,
+          get() {
+            calls++;
+            if (calls === 500) Object.defineProperty(Vec.prototype, 'getY', { configurable: true, get() { return () => 5; } });
+            if (calls === 900) Object.defineProperty(Vec.prototype, 'getY', { configurable: true, writable: true, value: origY });
+            if (calls === 1300) Vec.prototype.getX = function () { return 9; };
+            if (calls === 1700) Vec.prototype.getX = origX;
+            return addImpl;
+          },
+        });
+        log.push(run(2000, new Acc()), calls);
+        console.log(log.join('|'));
+    "#;
+    same_everywhere(
+        source,
+        "30052500|TypeError:Vec.getW,Vec.dotw,thr:12904|78200|2000\n",
+    );
+}
+
 #[test]
 fn polymorphic_inherited_method_memos() {
     let source = r#"

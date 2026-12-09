@@ -13757,10 +13757,14 @@ impl JitFunction {
                     // after its code is a hit; its activation's pending
                     // marker is left unset and it loads no captures.) The
                     // guard's own code, which runs once per run, goes out
-                    // of line.
-                    let run_proof = num.guard_run_proof(op_idx).filter(|_| {
-                        cold_miss.is_some() && lazy.is_some() && outermost && n_caps == 0
-                    });
+                    // of line. An inner level's guard too: lazily pending
+                    // as well, it stores neither the marker nor the save
+                    // slot, and a leave or call inside its body sets both
+                    // and copies its callee from the proof, enclosing
+                    // levels first (`X64Assembler::lazy_pend_store`).
+                    let run_proof = num
+                        .guard_run_proof(op_idx)
+                        .filter(|_| cold_miss.is_some() && lazy.is_some() && n_caps == 0);
                     let run_proven = a.new_label();
                     let run_cold = match run_proof {
                         Some(slot) => {
