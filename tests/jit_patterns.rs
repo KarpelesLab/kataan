@@ -706,6 +706,54 @@ fn call_heavy_global_reads_and_unread_this() {
 /// subclass's own and by an accessor, an instance's own `area`, a receiver
 /// whose prototype changed, and a throw from one way mid-loop.
 #[test]
+fn run_proved_method_guards() {
+    // Inlined method guards proved once per run of a loop's fast version
+    // whose method reads and type tests store nothing: a getter that swaps a
+    // guarded method mid-run, and a type test that fails part way.
+    let source = r#"
+        const log = [];
+        class Vec { constructor(x, y) { this.x = x; this.y = y; }
+          getX() { return this.x; } getY() { return this.y; }
+          dot(o) { return this.getX() * o.getX() + this.getY() * o.getY(); }
+          scale(k) { return k * this.getX(); } }
+        class Acc { constructor() { this.s = 0; } add(v) { this.s = (this.s + v) | 0; return this; } get() { return this.s; } }
+        function run(n, acc) {
+          const a = new Vec(1, 2), b = new Vec(3, 4);
+          for (let i = 0; i < n; i++) { acc.add(a.dot(b) + a.scale(i & 7)); }
+          return acc.get();
+        }
+        let total = 0;
+        for (let r = 0; r < 60; r++) total = (total + run(2000, new Acc())) | 0;
+        log.push(total);
+        // The method lookup becomes a getter that swaps a guarded method mid-run.
+        const addImpl = Acc.prototype.add;
+        let calls = 0;
+        const origGetX = Vec.prototype.getX;
+        Object.defineProperty(Acc.prototype, 'add', {
+          configurable: true,
+          get() {
+            calls++;
+            if (calls === 700) Vec.prototype.getX = function () { return 100; };
+            if (calls === 1400) Vec.prototype.getX = origGetX;
+            if (calls === 2100) Vec.prototype.dot = function () { return -1; };
+            return addImpl;
+          },
+        });
+        log.push(run(3000, new Acc()), calls);
+        // The loop counter not a plain primitive part way (`i & 7`'s type test).
+        const big = { valueOf() { log.push('vo'); return 3; } };
+        function run2(n, acc, k) {
+          const a = new Vec(1, 2), b = new Vec(3, 4);
+          for (let i = 0; i < n; i++) { acc.add(a.dot(b) + a.scale((i === 5 ? k : i) & 7)); }
+          return acc.get();
+        }
+        log.push(run2(1000, new Acc(), big), run2(1000, new Acc(), 2));
+        console.log(log.join('|'));
+    "#;
+    same_everywhere(source, "1740000|7273534|3000|vo|2498|2497\n");
+}
+
+#[test]
 fn polymorphic_inherited_method_memos() {
     let source = r#"
         const log = [];

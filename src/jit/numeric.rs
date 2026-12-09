@@ -10654,6 +10654,8 @@ fn stores_no_key(ops: &[GenericOp], bytecode: &[Op], pc: usize, key: &str) -> bo
         (_, Op::SetProp { key: k, .. } | Op::SetPropStrict { key: k, .. }) => k.as_str() != key,
         (_, Op::StoreGlobal { name, .. }) => name.as_str() != key,
         (GenericOp::GetProp { .. }, Op::GetProp { .. }) => true,
+        // (A method's lookup: loads, every miss a leave.)
+        (GenericOp::GetMethod { .. }, Op::GetProp { .. }) => true,
         (
             GenericOp::Const { .. }
             | GenericOp::Move { .. }
@@ -10674,7 +10676,9 @@ fn stores_no_key(ops: &[GenericOp], bytecode: &[Op], pc: usize, key: &str) -> bo
             | GenericOp::Jump { .. }
             | GenericOp::JumpIfFalse { .. }
             | GenericOp::InlineGuard { .. }
-            | GenericOp::InlineLeave,
+            | GenericOp::InlineLeave
+            // (A guard's type test: inline, its slow path a pure check.)
+            | GenericOp::PlainPrims { .. },
             _,
         ) => true,
         (GenericOp::CallMethod { .. }, bc) => super::inline_math(bc).is_some(),
