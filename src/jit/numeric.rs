@@ -821,6 +821,9 @@ struct Region {
     iproof: Vec<IProof>,
     /// The run-proved answers ([`plan_answer_proofs`]).
     aproof: Vec<AProof>,
+    /// The receivers whose `RequireObjectCoercible` checks its fast
+    /// versions make once, on entry ([`roc_entry_regs`]).
+    roc_entry: Vec<u16>,
     /// Whether no op of a fast version of it (outside the fallback arms)
     /// changes the shape of an object it did not just allocate
     /// ([`shape_quiet`]): what a compiled `for-in`'s run proofs need
@@ -2257,6 +2260,14 @@ impl NumGen {
                     std::eprintln!("[gproof] guard {}", g.guard);
                 }
             }
+        }
+        // The receivers the same versions check once, on entry.
+        for r in &mut regions {
+            r.roc_entry = if r.spec.is_some() && roc_entry_enabled() {
+                roc_entry_regs(bytecode, r, env.n_regs)
+            } else {
+                Vec::new()
+            };
         }
         // The run-proved property sites ([`plan_site_proofs`]) of the same
         // versions, each with its slot.
@@ -4416,6 +4427,18 @@ impl NumGen {
             a.cmp_frame_imm8(self.gslot_disp(k), 0);
             a.jcc(CC_E, copy);
         }
+        // The receivers checked once ([`roc_entry_regs`]): `undefined` or
+        // `null` runs the plain copy, whose check throws where it should.
+        // (`rax` too.)
+        for &src in &self.regions[ri].roc_entry {
+            a.load_rax(disp(src));
+            a.movabs_r11(NanBox::undefined().to_bits() as i64);
+            a.cmp_rax_r11();
+            a.jcc(CC_E, copy);
+            a.movabs_r11(NanBox::null().to_bits() as i64);
+            a.cmp_rax_r11();
+            a.jcc(CC_E, copy);
+        }
         // The field facts ([`Spec::fields`]): still Number-only slots.
         if let Some(sp) = &self.regions[ri].spec {
             for &(addr, mask) in &sp.fields {
@@ -5512,6 +5535,13 @@ impl NumGen {
                 }
                 if self.roc_folded(pc) {
                     // The `Math.f(x)` call after it checks instead.
+                    return Some(true);
+                }
+                // Checked on entry to the fast version, and unchanged since.
+                if !self.copy
+                    && self.copy_label(pc).is_some()
+                    && reg.is_some_and(|ri| self.regions[ri].roc_entry.contains(&src))
+                {
                     return Some(true);
                 }
                 // Only `undefined` / `null` throw (the interpreter's op).
@@ -9616,6 +9646,7 @@ fn plan_regions_sa(
             pproof,
             iproof,
             aproof,
+            roc_entry: Vec::new(),
             quiet,
             ghoist,
             num_reads: Vec::new(),
@@ -9852,6 +9883,49 @@ fn plan_carried_globals(
             continue;
         }
         out.push((name.clone(), *src, read));
+    }
+    out
+}
+
+/// Whether a speculative region's fast versions check invariant receivers
+/// once, on entry ([`roc_entry_regs`]): unless `KATAAN_JIT_ROCENTRY=0`.
+/// Read once per process.
+fn roc_entry_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_ROCENTRY").is_none_or(|v| v != "0"))
+}
+
+/// A speculative region's **entry-checked receivers**: the registers of
+/// its `RequireObjectCoercible` ops (a method call's or a property read's
+/// receiver test, one per call: `a.dot(b)` inlined tests `a` again for
+/// each `this.getX()` inside) outside its fast versions' fallback arms
+/// that no op of the region outside those arms writes ([`defs_exact`]).
+/// Such a register holds one value for a whole run of a fast version
+/// (whose arms leave for the plain copy), so the test passes everywhere
+/// once it passes on entry, where the register file is current (nothing
+/// promoted yet): the fast versions test it there, running the plain copy
+/// instead when it fails (whose own tests then throw in order), and emit
+/// nothing for the ops.
+fn roc_entry_regs(bytecode: &[Op], r: &Region, n_regs: usize) -> Vec<u16> {
+    let in_arm = |pc: usize| r.cold.iter().any(|&(_, f, e)| (f..e).contains(&pc));
+    let body = r.head..=r.end.min(bytecode.len().saturating_sub(1));
+    let mut out: Vec<u16> = Vec::new();
+    for pc in body.clone() {
+        if let Op::RequireObjectCoercible { src, .. } = bytecode[pc]
+            && !in_arm(pc)
+            && (src as usize) < n_regs
+            && !out.contains(&src)
+        {
+            out.push(src);
+        }
+    }
+    let (mut d, mut u) = (Vec::new(), Vec::new());
+    for pc in body {
+        if in_arm(pc) {
+            continue;
+        }
+        defs_exact(&bytecode[pc], &mut d, &mut u);
+        out.retain(|x| !d.contains(x));
     }
     out
 }

@@ -917,6 +917,63 @@ fn primitives_test_of_promoted_registers() {
     same_everywhere(source, "4052600 3006 vo,vo,vo\n");
 }
 
+/// Receiver tests (`RequireObjectCoercible`) a speculative loop's fast
+/// versions make once, on entry, for registers no op of the loop writes:
+/// an outer or inner receiver `undefined` or `null` from the start (the
+/// plain copy throws node's error), and a receiver the loop writes, still
+/// tested where it is used.
+#[test]
+fn receivers_tested_on_entry() {
+    let source = r#"
+        const log = [];
+        class Vec { constructor(x, y) { this.x = x; this.y = y; }
+          getX() { return this.x; } getY() { return this.y; }
+          dot(o) { return this.getX() * o.getX() + this.getY() * o.getY(); } }
+        class Acc { constructor() { this.s = 0; } add(v) { this.s = (this.s + v) | 0; return this; } }
+        // Receivers no op of the loop writes: checked once per run of its fast
+        // version. `undefined` or `null` from the start, or as the inner one.
+        function run(n, a, b, acc) {
+          for (let i = 0; i < n; i++) { acc.add(a.dot(b) + i); }
+          return acc.s;
+        }
+        // A receiver the loop writes: checked where it is used.
+        function swapper(n, vs) {
+          const acc = new Acc();
+          let a = vs[0];
+          for (let i = 0; i < n; i++) { acc.add(a.dot(vs[1])); a = vs[i & 3]; }
+          return acc.s;
+        }
+        function attempt(f) {
+          try { return f(); } catch (e) { return e.constructor.name + ': ' + e.message; }
+        }
+        const v1 = new Vec(1, 2), v2 = new Vec(3, 4);
+        let t = 0;
+        for (let r = 0; r < 300; r++) {
+          t = (t + run(500, v1, v2, new Acc())) | 0;
+          if (r === 100) log.push(attempt(() => run(500, undefined, v2, new Acc())));
+          if (r === 101) log.push(attempt(() => run(500, v1, null, new Acc())));
+          if (r === 102) log.push(attempt(() => run(500, v1, v2, null)));
+          if (r === 103) log.push(attempt(() => run(0, undefined, undefined, undefined)));
+          if (r === 200) log.push(attempt(() => swapper(500, [v1, v2, v1, v2])));
+          if (r === 201) log.push(attempt(() => swapper(500, [v1, v2, v1, undefined])));
+        }
+        log.push(t);
+        console.log(log.join('\n'));
+    "#;
+    same_everywhere(
+        source,
+        concat!(
+            "TypeError: Cannot read properties of undefined (reading 'dot')\n",
+            "TypeError: Cannot read properties of null (reading 'getX')\n",
+            "TypeError: Cannot read properties of null (reading 'add')\n",
+            "TypeError: Cannot read properties of undefined (reading 's')\n",
+            "8986\n",
+            "TypeError: Cannot read properties of undefined (reading 'dot')\n",
+            "39075000\n",
+        ),
+    );
+}
+
 #[test]
 fn polymorphic_inherited_method_memos() {
     let source = r#"
