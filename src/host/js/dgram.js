@@ -98,8 +98,9 @@ Socket.prototype._family = function () { return this._v6() ? 6 : 4; };
 Socket.prototype._resolve = function (address, cb) {
   var fam = this._family();
   if (isIP(address) === fam && !this._s.lookup) { tick(cb, null, address); return; }
-  var lookup = this._s.lookup || function (host, o, done) { lib.dns.lookup(host, o, done); };
-  lookup(address, { family: fam }, function (err, ip) {
+  var lookup = this._s.lookup || function (host, f, done) { lib.dns.lookup(host, f, done); };
+  // (A custom lookup gets the family as a number, as Node passes it.)
+  lookup(address, fam, function (err, ip) {
     if (err) cb(err);
     else cb(null, Array.isArray(ip) ? ip[0].address : ip);
   });

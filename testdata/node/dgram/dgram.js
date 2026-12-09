@@ -97,10 +97,26 @@ async function main() {
   const busyClosed = new Promise((r) => busy.on("close", r));
   busy.bind(port, "127.0.0.1");
   await busyClosed;
-  await new Promise((resolve) => client.send("x", port, "nonexistent.invalid", (e) => {
+  // (A lookup that fails the same way everywhere, with or without DNS.)
+  const lookups = [];
+  const failing = (host, opts, cb) => {
+    if (require("net").isIP(host)) return process.nextTick(cb, null, host, opts);
+    lookups.push(host + "/" + opts);
+    const e = new Error("getaddrinfo ENOTFOUND " + host);
+    e.code = "ENOTFOUND";
+    e.syscall = "getaddrinfo";
+    e.hostname = host;
+    process.nextTick(cb, e);
+  };
+  const looked = dgram.createSocket({ type: "udp4", lookup: failing });
+  looked.on("error", (e) => log("looked error", e.code));
+  looked.bind(0, "127.0.0.1");
+  await once(looked, "listening");
+  await new Promise((resolve) => looked.send("x", port, "nowhere.example", (e) => {
     log("lookup", e.code, e.syscall, e.hostname);
     resolve();
   }));
+  looked.close();
 
   // Options on a bound socket.
   tryLog("setTTL", () => client.setTTL(64));
@@ -143,12 +159,14 @@ async function main() {
 
   // An unbound socket's connect binds it; a connect lookup failure goes to
   // its callback.
-  const c2 = sock("udp4");
-  await new Promise((resolve) => c2.connect(port, "nonexistent.invalid", (e) => {
+  const c2 = dgram.createSocket({ type: "udp4", lookup: failing });
+  c2.on("error", (e) => log("c2 error", e.code));
+  await new Promise((resolve) => c2.connect(port, "nowhere.example", (e) => {
     log("connect lookup", e && e.code);
     resolve();
   }));
   tryLog("connect failed remote", () => c2.remoteAddress());
+  log("lookups", lookups.join(" "));
   c2.close();
 
   // close callbacks and order; the port is free again at once.
