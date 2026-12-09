@@ -1033,9 +1033,12 @@ mod tests {
         ] {
             assert!(looks_like_esm(esm), "{esm}");
         }
-        // Exporting an undeclared name is an early error in a module (and
-        // `export` is reserved in a script), so neither goal accepts it.
-        assert!(!looks_like_esm("x = 1; export\n{ x };"));
+        // Exporting an undeclared name is an early error in a module, but
+        // the CommonJS compile fails first on the `export`: Node retries it
+        // as a module (and reports the module's error).
+        assert!(looks_like_esm("x = 1; export\n{ x };"));
+        // An earlier other syntax error stops the retry.
+        assert!(!looks_like_esm("let x = ;\nimport fs from 'fs';"));
         // A keyword only in a comment or string still parses (as a script).
         assert!(!looks_like_esm("// import x\nvar s = 'export';"));
     }
