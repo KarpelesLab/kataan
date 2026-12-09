@@ -3062,6 +3062,30 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
     helpers (`cursorTo`, `moveCursor`, `clearLine`, `clearScreenDown`),
     `readline/promises`' `Readline` (queued actions, `commit` /
     `rollback`), a basic `emitKeypressEvents`.
+  - **`dgram`** (lazy; `src/host/dgram.rs` + `js/dgram.js`): UDP over
+    `std::net::UdpSocket` with one receiver thread per bound socket;
+    `bind` (implicit on `send` / `connect`), every `send` overload,
+    `connect` / `disconnect` / `remoteAddress`, broadcast / TTL /
+    multicast TTL and loopback / `add`/`dropMembership`, `ref` / `unref`,
+    `AbortSignal`, Node's error codes. `close()` frees the port before it
+    returns. std limits: `connect` is emulated (sends go to the peer,
+    other senders' datagrams are dropped; no ICMP errors),
+    `reuseAddr` / `ipv6Only` / `setMulticastInterface` / buffer sizes /
+    IPv6 hop limits are validated but not applied, no source-specific
+    multicast. Fixtures in `testdata/node/dgram/` (`tests/host_dgram.rs`).
+  - **`cluster`** (lazy; `js/cluster.js` + `src/host/cluster.rs`):
+    `fork` over `child_process.fork` + IPC (`NODE_*` messages go to
+    `'internalMessage'`), `Worker` on both sides, `settings` /
+    `setupPrimary`, the `fork` / `online` / `listening` / `message` /
+    `disconnect` / `exit` / `setup` events, `cluster.disconnect`. Shared
+    servers: a worker's TCP `listen` (any `net` / `http` / `https`
+    server, not `exclusive`) asks the primary, which binds each address
+    once and hands connections round-robin to the workers — by
+    **proxying** each to a private loopback listener of the worker (a
+    token-checked preamble carries the client's real addresses), since
+    std has neither descriptor passing nor `SO_REUSEPORT`. Works the same
+    on every OS; costs one extra hop through the primary. UDP and
+    Unix-socket servers bind in the worker. `tests/host_cluster.rs`.
   - **`http2`** (lazy, like the other networking modules): the protocol in
     Rust (`src/host/http2/`) — HPACK (RFC 7541: static and dynamic tables,
     size updates, Huffman both ways; Appendix C as unit tests) and an
