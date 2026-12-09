@@ -79,6 +79,10 @@ pub use imp::{
 #[cfg(feature = "std")]
 pub fn exit_process(code: i32) -> ! {
     imp::PROCESS_EXITING.store(true, core::sync::atomic::Ordering::SeqCst);
+    // (A terminal `tty.ReadStream#setRawMode` left raw is restored, as
+    // Node's exit does.)
+    #[cfg(feature = "module")]
+    super::coreprims::reset_terminal();
     std::process::exit(code)
 }
 

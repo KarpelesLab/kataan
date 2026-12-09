@@ -14,6 +14,8 @@ pub mod cjs;
 pub mod cjs_lexer;
 #[cfg(feature = "net")]
 mod cluster;
+#[cfg(feature = "module")]
+mod coreprims;
 #[cfg(all(feature = "crypto", feature = "module"))]
 mod crypto;
 #[cfg(feature = "net")]

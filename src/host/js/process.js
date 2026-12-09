@@ -17,7 +17,9 @@ if (!(proc instanceof EE)) {
 }
 
 function stdioStream(fd, write) {
-  var s = new lib.stream.Writable({
+  // As in Node, a terminal is a `tty.WriteStream` (with `isTTY`, `columns`,
+  // `getColorDepth`, ...); anything else a plain Writable without `isTTY`.
+  var s = h.isatty(fd) && lib.tty ? new lib.tty.WriteStream(fd) : new lib.stream.Writable({
     decodeStrings: false,
     write: function (chunk, enc, cb) {
       write(chunk);
@@ -25,8 +27,6 @@ function stdioStream(fd, write) {
     }
   });
   s.fd = fd;
-  // As in Node, `isTTY` is only present (true) on a terminal.
-  if (h.isatty(fd)) s.isTTY = true;
   s._isStdio = true;
   // Writes land synchronously (as on a file or pipe in Node).
   var asyncWrite = s.write;
@@ -59,6 +59,11 @@ Object.defineProperty(proc, "stdin", {
   configurable: true, enumerable: true,
   get: function () {
     if (stdin) return stdin;
+    // (A terminal is a `tty.ReadStream`, with `setRawMode`.)
+    if (h.isatty(0) && lib.tty) {
+      stdin = new lib.tty.ReadStream(0);
+      return stdin;
+    }
     var reading = false;
     stdin = new lib.stream.Readable({
       // Chunks as they arrive, read on the I/O pool.

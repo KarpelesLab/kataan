@@ -978,6 +978,7 @@ pub fn install(interp: &mut Interp) -> NanBox {
     let host = super::fs::primitives(interp);
     if let Some(h) = host.as_handle() {
         super::worker::install(interp, crate::heap::Handle::from_raw(h));
+        super::coreprims::install(interp, crate::heap::Handle::from_raw(h));
         #[cfg(feature = "wasi")]
         super::wasi::install(interp, crate::heap::Handle::from_raw(h));
     }
