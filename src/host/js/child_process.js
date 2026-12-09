@@ -210,6 +210,11 @@ function ipcMessage(emitter, text) {
   else {
     try { msg = JSON.parse(text); } catch (e) { return; }
   }
+  // (Node's own protocol messages — node:cluster's — are not the program's.)
+  if (msg !== null && typeof msg === "object" && typeof msg.cmd === "string" && msg.cmd.slice(0, 5) === "NODE_") {
+    emitter.emit("internalMessage", msg, undefined);
+    return;
+  }
   emitter.emit("message", msg, undefined);
 }
 
@@ -525,6 +530,10 @@ lib.child_process = {
     h.ipcClose(id);
     g.process.nextTick(gone);
   };
+  // A cluster worker sets node:cluster up before its program runs on.
+  if (proc.env && proc.env.NODE_UNIQUE_ID !== undefined) {
+    g.process.nextTick(function () { void lib.cluster; });
+  }
   proc.on("newListener", function (ev) { if (ev === "message") g.process.nextTick(sync); });
   proc.on("removeListener", function (ev) { if (ev === "message") sync(); });
 })();

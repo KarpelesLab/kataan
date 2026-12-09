@@ -81,7 +81,7 @@ pub type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
 
 /// The lazy modules (see the module docs). A test checks each export list
 /// against what the module returns.
-pub const LAZY: [LazyLib; 23] = [
+pub const LAZY: [LazyLib; 24] = [
     (
         "string_decoder",
         STRING_DECODER_JS,
@@ -612,6 +612,29 @@ pub const LAZY: [LazyLib; 23] = [
         &["Domain", "_stack", "active", "create", "createDomain"],
         false,
     ),
+    (
+        "cluster",
+        include_str!("js/cluster.js"),
+        &[
+            "SCHED_NONE",
+            "SCHED_RR",
+            "Worker",
+            "_events",
+            "_eventsCount",
+            "_maxListeners",
+            "disconnect",
+            "fork",
+            "isMaster",
+            "isPrimary",
+            "isWorker",
+            "schedulingPolicy",
+            "settings",
+            "setupMaster",
+            "setupPrimary",
+            "workers",
+        ],
+        true,
+    ),
 ];
 
 /// The export names of `node:assert` and `node:assert/strict`.
@@ -699,6 +722,14 @@ fn load_lazy(
         && let Some(h) = host.as_handle()
     {
         super::dgram::install(cx, crate::heap::Handle::from_raw(h));
+    }
+    // `node:cluster`'s connection hand-off (`super::cluster`).
+    #[cfg(feature = "net")]
+    if name == "cluster"
+        && !cx.has_own(host, "clusterForward")
+        && let Some(h) = host.as_handle()
+    {
+        super::cluster::install(cx, crate::heap::Handle::from_raw(h));
     }
     // `node:http2`'s native half (`super::http2`), on its first load.
     #[cfg(feature = "net")]

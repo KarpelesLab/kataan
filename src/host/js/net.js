@@ -121,8 +121,12 @@ Socket.prototype.emit = function emit(ev) {
 Socket.prototype._onNative = function (kind, a, b) {
   switch (kind) {
     case "connect":
-      this._sockname = a;
-      this._peername = b;
+      // (A connection a cluster primary handed on keeps the client's
+      // addresses, not those of the hand-off's leg.)
+      if (!this._fixedEnds) {
+        this._sockname = a;
+        this._peername = b;
+      }
       if (this._noDelay === false) h.netNoDelay(this._id, false);
       if (this.connecting) {
         this.connecting = false;
@@ -397,6 +401,8 @@ Server.prototype.listen = function listen() {
   if (opts.path !== undefined && opts.path !== null) return this._listenPath(String(opts.path), cb);
   var port = validatePort(opts.port, "options.port");
   if (cb) this.once("listening", cb);
+  var cw = !opts.exclusive && clusterWorker();
+  if (cw) return this._listenShared(cw, opts.host ? String(opts.host) : null, port);
   var res = h.netListen(opts.host ? String(opts.host) : "", port, this._onNative.bind(this));
   var self = this;
   if (res.error) {
@@ -409,6 +415,39 @@ Server.prototype.listen = function listen() {
   this.listening = true;
   if (this._unrefed) h.refSource(this._id, false);
   tick(function () { if (self.listening) self.emit("listening"); });
+  return this;
+};
+
+// node:cluster, when this process is one of its workers.
+var kClusterWorker = Symbol.for("kataan.clusterWorker");
+function clusterWorker() {
+  var p = g.process;
+  if (!lib[kClusterWorker] && !(p && p.env && p.env.NODE_UNIQUE_ID !== undefined)) return null;
+  var c = lib.cluster;
+  return c && c.isWorker ? c : null;
+}
+// A cluster worker's listen: the primary holds the port and hands this
+// server its share of the connections (src/host/js/cluster.js).
+Server.prototype._listenShared = function (cw, host, port) {
+  var self = this;
+  this._pendingShared = true;
+  var type = host && isIPv6(host) ? 6 : 4;
+  cw._getServer(this, { address: host, port: port, addressType: type }, function (err, info) {
+    self._pendingShared = false;
+    if (err) { self.emit("error", err); return; }
+    if (self._closing) {
+      h.netServerClose(info.id);
+      cw._release(info.key);
+      return;
+    }
+    self._id = info.id;
+    self._native = true;
+    self._cluster = { worker: cw, key: info.key };
+    self._address = info.address;
+    self.listening = true;
+    if (self._unrefed) h.refSource(self._id, false);
+    self.emit("listening");
+  });
   return this;
 };
 
@@ -453,6 +492,11 @@ Server.prototype._onNative = function (kind, aid, local, remote) {
   }
   var s = this._adopt(aid, local, remote);
   if (!s) return;
+  if (this._cluster) {
+    s._sockname = local;
+    s._peername = remote;
+    s._fixedEnds = true;
+  }
   var self = this;
   s.server = s._server = this;
   this._connections++;
@@ -480,6 +524,10 @@ Server.prototype.close = function close(cb) {
     }
   }
   if (this.listening && this._id !== null) h.netServerClose(this._id);
+  if (this._cluster) {
+    this._cluster.worker._release(this._cluster.key);
+    this._cluster = null;
+  }
   this.listening = false;
   this._closing = true;
   this._maybeClosed();

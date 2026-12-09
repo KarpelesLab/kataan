@@ -2215,3 +2215,46 @@ pub(super) fn add_context(cfg: purecrypto::tls::Config) -> u64 {
 pub(super) fn context(id: u64) -> Option<Arc<purecrypto::tls::Config>> {
     CONTEXTS.with(|m| m.borrow().get(&id).cloned())
 }
+
+// ------------------------------------------------------------- cluster
+
+/// Takes accepted TCP connection `aid` out of the adoption table (for
+/// `super::cluster` to hand on), with its local and remote addresses.
+pub(super) fn take_accepted_tcp(aid: u64) -> Option<(TcpStream, Option<Ends>)> {
+    let acc = ACCEPTED.with(|m| m.borrow_mut().remove(&aid))?;
+    match acc.stream {
+        NetStream::Tcp(s) => Some((s, acc.ends)),
+        other => {
+            let _ = other.shutdown(Shutdown::Both);
+            None
+        }
+    }
+}
+
+/// Puts a TCP connection that `super::cluster` accepted into the adoption
+/// table, as if a server had accepted it from `remote` on `local`;
+/// returns its id (for `netStart` / `netDiscard`).
+pub(super) fn stash_accepted_tcp(stream: TcpStream, local: SocketAddr, remote: SocketAddr) -> u64 {
+    let aid = next_id();
+    let acc = Accepted {
+        stream: NetStream::Tcp(stream),
+        ends: Some((local, remote)),
+    };
+    ACCEPTED.with(|m| m.borrow_mut().insert(aid, acc));
+    aid
+}
+
+/// Registers the accepting thread of a `super::cluster` listener as
+/// server `id`, so `netServerClose` stops it (setting `closed`, then
+/// connecting to `wake`).
+pub(super) fn register_tcp_server(id: u64, closed: Arc<AtomicBool>, wake: SocketAddr) {
+    SERVERS.with(|m| {
+        m.borrow_mut().insert(
+            id,
+            ServerCtl {
+                closed,
+                wake: Wake::Tcp(wake_addr(wake)),
+            },
+        );
+    });
+}

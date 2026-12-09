@@ -1,0 +1,21 @@
+primary true true false undefined
+keys SCHED_NONE,SCHED_RR,Worker,_events,_eventsCount,_maxListeners,disconnect,fork,isMaster,isPrimary,isWorker,schedulingPolicy,settings,setupMaster,setupPrimary,workers
+policy true 1 2
+settings before {}
+settings args,exec,execArgv,silent [ 'role' ] true false
+Worker function constructor,destroy,disconnect,isConnected,isDead,kill,send
+w1 1 none undefined _events,_eventsCount,_maxListeners,exitedAfterDisconnect,id,process,state true true
+w1 process number true false
+w1 echo {"echo":{"hello":"worker"}}
+w1 disconnect true
+setups 6 forks 1,2,3,4,5 online 1,2,3,4,5
+from 1 [{"isWorker":true,"isPrimary":false,"id":1,"state":"online","args":["role"],"uid":true,"keys":"Worker,_events,_eventsCount,_getServer,_maxListeners,_setupWorker,isMaster,isPrimary,isWorker,worker","workers":true,"connected":true,"dead":false,"same":true},{"echo":{"hello":"worker"}}]
+from 4 ["ready"]
+from 5 [{"listenError":{"code":"EADDRINUSE","syscall":"bind"}}]
+w1 exit 0 null true true false dead
+w2 exit 0 null true
+w3 exit 3 null false
+w4 exit false dead
+w5 listen error EADDRINUSE bind
+w5 exit 0 true
+workers left 0

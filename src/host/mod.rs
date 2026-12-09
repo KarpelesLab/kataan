@@ -12,6 +12,8 @@ mod child;
 #[cfg(feature = "module")]
 pub mod cjs;
 pub mod cjs_lexer;
+#[cfg(feature = "net")]
+mod cluster;
 #[cfg(all(feature = "crypto", feature = "module"))]
 mod crypto;
 #[cfg(feature = "net")]

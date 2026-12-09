@@ -1,0 +1,8 @@
+listening number 4 127.0.0.1 listening
+listening number 4 127.0.0.1 listening
+one shared port true
+first /0 127.0.0.1 true true
+served by 2 workers: 4,4
+concurrent 10 2
+exits: 0  true dead, 0  true dead
+disconnect callback ran: true workers left: 0
