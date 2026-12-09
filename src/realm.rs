@@ -13496,8 +13496,13 @@ mod tests {
 
         let stats = realm.collect(&[root]);
         assert_eq!(stats.marked, 2); // root + a
-        assert_eq!(stats.swept, 2); // the b<->c cycle
         assert!(realm.is_live(root) && realm.is_live(a));
+        // Under `KATAAN_GC_VERIFY` swept objects are kept alive (to catch a
+        // later use), so their reclamation is not observable.
+        if realm.gc_verify() {
+            return;
+        }
+        assert_eq!(stats.swept, 2); // the b<->c cycle
         assert!(!realm.is_live(b) && !realm.is_live(c));
         assert_eq!(realm.object_count(), 2);
     }
@@ -13508,6 +13513,11 @@ mod tests {
         let obj = realm.new_object();
         realm.set_property(obj, "x", NanBox::number(1.0));
         realm.collect(&[]); // frees obj (no roots)
+        // (Under `KATAAN_GC_VERIFY` a swept object is kept alive and a use of
+        // it counted: nothing to observe.)
+        if realm.gc_verify() {
+            return;
+        }
         assert!(!realm.is_live(obj));
         assert_eq!(realm.get_property(obj, "x"), None);
         assert!(!realm.set_property(obj, "x", NanBox::number(2.0)));
