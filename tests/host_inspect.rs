@@ -78,6 +78,7 @@ const FIXTURES: &[&str] = &[
     "misc.js",
     "native.js",
     "native_kinds.js",
+    "native_hidden.js",
     "native_more.js",
     "objects.js",
     "primitives.js",
@@ -147,6 +148,14 @@ fn native_kinds() {
 #[test]
 fn native_more() {
     check("native_more.js");
+}
+/// `showHidden` on functions (a sloppy one's `arguments` / `caller`, an
+/// async or generator function's prototype properties), class instances
+/// (their prototypes' properties), errors and typed arrays; WeakMaps and
+/// WeakSets, iterators, RegExps, ArrayBuffers and DataViews.
+#[test]
+fn native_hidden() {
+    check("native_hidden.js");
 }
 #[test]
 fn objects() {

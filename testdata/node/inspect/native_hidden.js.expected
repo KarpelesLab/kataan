@@ -1,0 +1,3232 @@
+f -
+[Function: f]
+f {"showHidden":true}
+<ref *1> [Function: f] {
+  [length]: 2,
+  [name]: 'f',
+  [prototype]: { [constructor]: [Circular *1] }
+}
+f {"showHidden":true,"colors":true}
+[36m<ref *1>[39m [Function: f] {
+  [length]: [33m2[39m,
+  [name]: [32m'f'[39m,
+  [prototype]: { [constructor]: [36m[Circular *1][39m }
+}
+f {"showHidden":true,"compact":true}
+<ref *1> { [Function: f] [length]: 2, [name]: 'f', [prototype]: { [constructor]: [Circular *1] } }
+f {"showHidden":true,"compact":false}
+<ref *1> [Function: f] {
+  [length]: 2,
+  [name]: 'f',
+  [prototype]: {
+    [constructor]: [Circular *1]
+  }
+}
+f {"showHidden":true,"depth":0}
+[Function: f] { [length]: 2, [name]: 'f', [prototype]: [Object] }
+f {"showHidden":true,"sorted":true}
+<ref *1> [Function: f] {
+  [length]: 2,
+  [name]: 'f',
+  [prototype]: { [constructor]: [Circular *1] }
+}
+f {"showHidden":true,"getters":true}
+<ref *1> [Function: f] {
+  [length]: 2,
+  [name]: 'f',
+  [prototype]: { [constructor]: [Circular *1] }
+}
+f {"showHidden":true,"maxArrayLength":1}
+<ref *1> [Function: f] {
+  [length]: 2,
+  [name]: 'f',
+  [prototype]: { [constructor]: [Circular *1] }
+}
+f {"colors":true}
+[36m[Function: f][39m
+f {"depth":0}
+[Function: f]
+f {"compact":false}
+[Function: f]
+f {"maxArrayLength":2}
+[Function: f]
+f {"showHidden":true,"breakLength":40}
+<ref *1> [Function: f] {
+  [length]: 2,
+  [name]: 'f',
+  [prototype]: {
+    [constructor]: [Circular *1]
+  }
+}
+f {"sorted":true,"colors":true}
+[36m[Function: f][39m
+af -
+[AsyncFunction: af]
+af {"showHidden":true}
+[AsyncFunction: af] {
+  [length]: 0,
+  [name]: 'af',
+  [Symbol(Symbol.toStringTag)]: 'AsyncFunction'
+}
+af {"showHidden":true,"colors":true}
+[AsyncFunction: af] {
+  [length]: [33m0[39m,
+  [name]: [32m'af'[39m,
+  [2m[[32mSymbol(Symbol.toStringTag)[39m]: [32m'AsyncFunction'[39m[22m
+}
+af {"showHidden":true,"compact":true}
+{ [AsyncFunction: af] [length]: 0, [name]: 'af', [Symbol(Symbol.toStringTag)]: 'AsyncFunction' }
+af {"showHidden":true,"compact":false}
+[AsyncFunction: af] {
+  [length]: 0,
+  [name]: 'af',
+  [Symbol(Symbol.toStringTag)]: 'AsyncFunction'
+}
+af {"showHidden":true,"depth":0}
+[AsyncFunction: af] {
+  [length]: 0,
+  [name]: 'af',
+  [Symbol(Symbol.toStringTag)]: 'AsyncFunction'
+}
+af {"showHidden":true,"sorted":true}
+[AsyncFunction: af] {
+  [Symbol(Symbol.toStringTag)]: 'AsyncFunction',
+  [length]: 0,
+  [name]: 'af'
+}
+af {"showHidden":true,"getters":true}
+[AsyncFunction: af] {
+  [length]: 0,
+  [name]: 'af',
+  [Symbol(Symbol.toStringTag)]: 'AsyncFunction'
+}
+af {"showHidden":true,"maxArrayLength":1}
+[AsyncFunction: af] {
+  [length]: 0,
+  [name]: 'af',
+  [Symbol(Symbol.toStringTag)]: 'AsyncFunction'
+}
+af {"colors":true}
+[36m[AsyncFunction: af][39m
+af {"depth":0}
+[AsyncFunction: af]
+af {"compact":false}
+[AsyncFunction: af]
+af {"maxArrayLength":2}
+[AsyncFunction: af]
+af {"showHidden":true,"breakLength":40}
+[AsyncFunction: af] {
+  [length]: 0,
+  [name]: 'af',
+  [Symbol(Symbol.toStringTag)]: 'AsyncFunction'
+}
+af {"sorted":true,"colors":true}
+[36m[AsyncFunction: af][39m
+gf -
+[GeneratorFunction: gf]
+gf {"showHidden":true}
+[GeneratorFunction: gf] {
+  [length]: 0,
+  [name]: 'gf',
+  [prototype]: Object [Generator] { [Symbol(Symbol.toStringTag)]: 'Generator' },
+  [Symbol(Symbol.toStringTag)]: 'GeneratorFunction'
+}
+gf {"showHidden":true,"colors":true}
+[GeneratorFunction: gf] {
+  [length]: [33m0[39m,
+  [name]: [32m'gf'[39m,
+  [prototype]: Object [Generator] { [2m[[32mSymbol(Symbol.toStringTag)[39m]: [32m'Generator'[39m[22m },
+  [2m[[32mSymbol(Symbol.toStringTag)[39m]: [32m'GeneratorFunction'[39m[22m
+}
+gf {"showHidden":true,"compact":true}
+{ [GeneratorFunction: gf]
+  [length]: 0,
+  [name]: 'gf',
+  [prototype]: Object [Generator] { [Symbol(Symbol.toStringTag)]: 'Generator' },
+  [Symbol(Symbol.toStringTag)]: 'GeneratorFunction' }
+gf {"showHidden":true,"compact":false}
+[GeneratorFunction: gf] {
+  [length]: 0,
+  [name]: 'gf',
+  [prototype]: Object [Generator] {
+    [Symbol(Symbol.toStringTag)]: 'Generator'
+  },
+  [Symbol(Symbol.toStringTag)]: 'GeneratorFunction'
+}
+gf {"showHidden":true,"depth":0}
+[GeneratorFunction: gf] {
+  [length]: 0,
+  [name]: 'gf',
+  [prototype]: Object [Generator] {},
+  [Symbol(Symbol.toStringTag)]: 'GeneratorFunction'
+}
+gf {"showHidden":true,"sorted":true}
+[GeneratorFunction: gf] {
+  [Symbol(Symbol.toStringTag)]: 'GeneratorFunction',
+  [length]: 0,
+  [name]: 'gf',
+  [prototype]: Object [Generator] { [Symbol(Symbol.toStringTag)]: 'Generator' }
+}
+gf {"showHidden":true,"getters":true}
+[GeneratorFunction: gf] {
+  [length]: 0,
+  [name]: 'gf',
+  [prototype]: Object [Generator] { [Symbol(Symbol.toStringTag)]: 'Generator' },
+  [Symbol(Symbol.toStringTag)]: 'GeneratorFunction'
+}
+gf {"showHidden":true,"maxArrayLength":1}
+[GeneratorFunction: gf] {
+  [length]: 0,
+  [name]: 'gf',
+  [prototype]: Object [Generator] { [Symbol(Symbol.toStringTag)]: 'Generator' },
+  [Symbol(Symbol.toStringTag)]: 'GeneratorFunction'
+}
+gf {"colors":true}
+[36m[GeneratorFunction: gf][39m
+gf {"depth":0}
+[GeneratorFunction: gf]
+gf {"compact":false}
+[GeneratorFunction: gf]
+gf {"maxArrayLength":2}
+[GeneratorFunction: gf]
+gf {"showHidden":true,"breakLength":40}
+[GeneratorFunction: gf] {
+  [length]: 0,
+  [name]: 'gf',
+  [prototype]: Object [Generator] {
+    [Symbol(Symbol.toStringTag)]: 'Generator'
+  },
+  [Symbol(Symbol.toStringTag)]: 'GeneratorFunction'
+}
+gf {"sorted":true,"colors":true}
+[36m[GeneratorFunction: gf][39m
+agf -
+[AsyncGeneratorFunction: agf]
+agf {"showHidden":true}
+[AsyncGeneratorFunction: agf] {
+  [length]: 0,
+  [name]: 'agf',
+  [prototype]: Object [AsyncGenerator] {
+    [Symbol(Symbol.toStringTag)]: 'AsyncGenerator'
+  },
+  [Symbol(Symbol.toStringTag)]: 'AsyncGeneratorFunction'
+}
+agf {"showHidden":true,"colors":true}
+[AsyncGeneratorFunction: agf] {
+  [length]: [33m0[39m,
+  [name]: [32m'agf'[39m,
+  [prototype]: Object [AsyncGenerator] {
+    [2m[[32mSymbol(Symbol.toStringTag)[39m]: [32m'AsyncGenerator'[39m[22m
+  },
+  [2m[[32mSymbol(Symbol.toStringTag)[39m]: [32m'AsyncGeneratorFunction'[39m[22m
+}
+agf {"showHidden":true,"compact":true}
+{ [AsyncGeneratorFunction: agf]
+  [length]: 0,
+  [name]: 'agf',
+  [prototype]: Object [AsyncGenerator] { [Symbol(Symbol.toStringTag)]: 'AsyncGenerator' },
+  [Symbol(Symbol.toStringTag)]: 'AsyncGeneratorFunction' }
+agf {"showHidden":true,"compact":false}
+[AsyncGeneratorFunction: agf] {
+  [length]: 0,
+  [name]: 'agf',
+  [prototype]: Object [AsyncGenerator] {
+    [Symbol(Symbol.toStringTag)]: 'AsyncGenerator'
+  },
+  [Symbol(Symbol.toStringTag)]: 'AsyncGeneratorFunction'
+}
+agf {"showHidden":true,"depth":0}
+[AsyncGeneratorFunction: agf] {
+  [length]: 0,
+  [name]: 'agf',
+  [prototype]: Object [AsyncGenerator] {},
+  [Symbol(Symbol.toStringTag)]: 'AsyncGeneratorFunction'
+}
+agf {"showHidden":true,"sorted":true}
+[AsyncGeneratorFunction: agf] {
+  [Symbol(Symbol.toStringTag)]: 'AsyncGeneratorFunction',
+  [length]: 0,
+  [name]: 'agf',
+  [prototype]: Object [AsyncGenerator] {
+    [Symbol(Symbol.toStringTag)]: 'AsyncGenerator'
+  }
+}
+agf {"showHidden":true,"getters":true}
+[AsyncGeneratorFunction: agf] {
+  [length]: 0,
+  [name]: 'agf',
+  [prototype]: Object [AsyncGenerator] {
+    [Symbol(Symbol.toStringTag)]: 'AsyncGenerator'
+  },
+  [Symbol(Symbol.toStringTag)]: 'AsyncGeneratorFunction'
+}
+agf {"showHidden":true,"maxArrayLength":1}
+[AsyncGeneratorFunction: agf] {
+  [length]: 0,
+  [name]: 'agf',
+  [prototype]: Object [AsyncGenerator] {
+    [Symbol(Symbol.toStringTag)]: 'AsyncGenerator'
+  },
+  [Symbol(Symbol.toStringTag)]: 'AsyncGeneratorFunction'
+}
+agf {"colors":true}
+[36m[AsyncGeneratorFunction: agf][39m
+agf {"depth":0}
+[AsyncGeneratorFunction: agf]
+agf {"compact":false}
+[AsyncGeneratorFunction: agf]
+agf {"maxArrayLength":2}
+[AsyncGeneratorFunction: agf]
+agf {"showHidden":true,"breakLength":40}
+[AsyncGeneratorFunction: agf] {
+  [length]: 0,
+  [name]: 'agf',
+  [prototype]: Object [AsyncGenerator] {
+    [Symbol(Symbol.toStringTag)]: 'AsyncGenerator'
+  },
+  [Symbol(Symbol.toStringTag)]: 'AsyncGeneratorFunction'
+}
+agf {"sorted":true,"colors":true}
+[36m[AsyncGeneratorFunction: agf][39m
+arrow -
+[Function: arrow]
+arrow {"showHidden":true}
+[Function: arrow] { [length]: 0, [name]: 'arrow' }
+arrow {"showHidden":true,"colors":true}
+[Function: arrow] { [length]: [33m0[39m, [name]: [32m'arrow'[39m }
+arrow {"showHidden":true,"compact":true}
+{ [Function: arrow] [length]: 0, [name]: 'arrow' }
+arrow {"showHidden":true,"compact":false}
+[Function: arrow] {
+  [length]: 0,
+  [name]: 'arrow'
+}
+arrow {"showHidden":true,"depth":0}
+[Function: arrow] { [length]: 0, [name]: 'arrow' }
+arrow {"showHidden":true,"sorted":true}
+[Function: arrow] { [length]: 0, [name]: 'arrow' }
+arrow {"showHidden":true,"getters":true}
+[Function: arrow] { [length]: 0, [name]: 'arrow' }
+arrow {"showHidden":true,"maxArrayLength":1}
+[Function: arrow] { [length]: 0, [name]: 'arrow' }
+arrow {"colors":true}
+[36m[Function: arrow][39m
+arrow {"depth":0}
+[Function: arrow]
+arrow {"compact":false}
+[Function: arrow]
+arrow {"maxArrayLength":2}
+[Function: arrow]
+arrow {"showHidden":true,"breakLength":40}
+[Function: arrow] {
+  [length]: 0,
+  [name]: 'arrow'
+}
+arrow {"sorted":true,"colors":true}
+[36m[Function: arrow][39m
+strictFn -
+[Function: s]
+strictFn {"showHidden":true}
+<ref *1> [Function: s] {
+  [length]: 1,
+  [name]: 's',
+  [prototype]: { [constructor]: [Circular *1] }
+}
+strictFn {"showHidden":true,"colors":true}
+[36m<ref *1>[39m [Function: s] {
+  [length]: [33m1[39m,
+  [name]: [32m's'[39m,
+  [prototype]: { [constructor]: [36m[Circular *1][39m }
+}
+strictFn {"showHidden":true,"compact":true}
+<ref *1> { [Function: s] [length]: 1, [name]: 's', [prototype]: { [constructor]: [Circular *1] } }
+strictFn {"showHidden":true,"compact":false}
+<ref *1> [Function: s] {
+  [length]: 1,
+  [name]: 's',
+  [prototype]: {
+    [constructor]: [Circular *1]
+  }
+}
+strictFn {"showHidden":true,"depth":0}
+[Function: s] { [length]: 1, [name]: 's', [prototype]: [Object] }
+strictFn {"showHidden":true,"sorted":true}
+<ref *1> [Function: s] {
+  [length]: 1,
+  [name]: 's',
+  [prototype]: { [constructor]: [Circular *1] }
+}
+strictFn {"showHidden":true,"getters":true}
+<ref *1> [Function: s] {
+  [length]: 1,
+  [name]: 's',
+  [prototype]: { [constructor]: [Circular *1] }
+}
+strictFn {"showHidden":true,"maxArrayLength":1}
+<ref *1> [Function: s] {
+  [length]: 1,
+  [name]: 's',
+  [prototype]: { [constructor]: [Circular *1] }
+}
+strictFn {"colors":true}
+[36m[Function: s][39m
+strictFn {"depth":0}
+[Function: s]
+strictFn {"compact":false}
+[Function: s]
+strictFn {"maxArrayLength":2}
+[Function: s]
+strictFn {"showHidden":true,"breakLength":40}
+<ref *1> [Function: s] {
+  [length]: 1,
+  [name]: 's',
+  [prototype]: {
+    [constructor]: [Circular *1]
+  }
+}
+strictFn {"sorted":true,"colors":true}
+[36m[Function: s][39m
+withProps -
+[Function: f] { a: 1 }
+withProps {"showHidden":true}
+<ref *1> [Function: f] {
+  [length]: 2,
+  [name]: 'f',
+  [prototype]: { [constructor]: [Circular *1] },
+  a: 1,
+  [hidden]: 'h'
+}
+withProps {"showHidden":true,"colors":true}
+[36m<ref *1>[39m [Function: f] {
+  [length]: [33m2[39m,
+  [name]: [32m'f'[39m,
+  [prototype]: { [constructor]: [36m[Circular *1][39m },
+  a: [33m1[39m,
+  [hidden]: [32m'h'[39m
+}
+withProps {"showHidden":true,"compact":true}
+<ref *1> { [Function: f]
+  [length]: 2,
+  [name]: 'f',
+  [prototype]: { [constructor]: [Circular *1] },
+  a: 1,
+  [hidden]: 'h' }
+withProps {"showHidden":true,"compact":false}
+<ref *1> [Function: f] {
+  [length]: 2,
+  [name]: 'f',
+  [prototype]: {
+    [constructor]: [Circular *1]
+  },
+  a: 1,
+  [hidden]: 'h'
+}
+withProps {"showHidden":true,"depth":0}
+[Function: f] {
+  [length]: 2,
+  [name]: 'f',
+  [prototype]: [Object],
+  a: 1,
+  [hidden]: 'h'
+}
+withProps {"showHidden":true,"sorted":true}
+<ref *1> [Function: f] {
+  [hidden]: 'h',
+  [length]: 2,
+  [name]: 'f',
+  [prototype]: { [constructor]: [Circular *1] },
+  a: 1
+}
+withProps {"showHidden":true,"getters":true}
+<ref *1> [Function: f] {
+  [length]: 2,
+  [name]: 'f',
+  [prototype]: { [constructor]: [Circular *1] },
+  a: 1,
+  [hidden]: 'h'
+}
+withProps {"showHidden":true,"maxArrayLength":1}
+<ref *1> [Function: f] {
+  [length]: 2,
+  [name]: 'f',
+  [prototype]: { [constructor]: [Circular *1] },
+  a: 1,
+  [hidden]: 'h'
+}
+withProps {"colors":true}
+[Function: f] { a: [33m1[39m }
+withProps {"depth":0}
+[Function: f] { a: 1 }
+withProps {"compact":false}
+[Function: f] {
+  a: 1
+}
+withProps {"maxArrayLength":2}
+[Function: f] { a: 1 }
+withProps {"showHidden":true,"breakLength":40}
+<ref *1> [Function: f] {
+  [length]: 2,
+  [name]: 'f',
+  [prototype]: {
+    [constructor]: [Circular *1]
+  },
+  a: 1,
+  [hidden]: 'h'
+}
+withProps {"sorted":true,"colors":true}
+[Function: f] { a: [33m1[39m }
+A -
+[class A]
+A {"showHidden":true}
+<ref *1> [class A] {
+  [length]: 0,
+  [name]: 'A',
+  [prototype]: {
+    [constructor]: [Circular *1],
+    [m]: [Function: m] { [length]: 0, [name]: 'm' },
+    [g]: [Getter],
+    data: [ 1, 2, [length]: 2 ]
+  },
+  [s]: [Function: s] { [length]: 0, [name]: 's' }
+}
+A {"showHidden":true,"colors":true}
+[36m<ref *1>[39m [class A] {
+  [length]: [33m0[39m,
+  [name]: [32m'A'[39m,
+  [prototype]: {
+    [constructor]: [36m[Circular *1][39m,
+    [m]: [Function: m] { [length]: [33m0[39m, [name]: [32m'm'[39m },
+    [g]: [36m[Getter][39m,
+    data: [ [33m1[39m, [33m2[39m, [length]: [33m2[39m ]
+  },
+  [s]: [Function: s] { [length]: [33m0[39m, [name]: [32m's'[39m }
+}
+A {"showHidden":true,"compact":true}
+<ref *1> { [class A]
+  [length]: 0,
+  [name]: 'A',
+  [prototype]:
+   { [constructor]: [Circular *1],
+     [m]: { [Function: m] [length]: 0, [name]: 'm' },
+     [g]: [Getter],
+     data: [ 1, 2, [length]: 2 ] },
+  [s]: { [Function: s] [length]: 0, [name]: 's' } }
+A {"showHidden":true,"compact":false}
+<ref *1> [class A] {
+  [length]: 0,
+  [name]: 'A',
+  [prototype]: {
+    [constructor]: [Circular *1],
+    [m]: [Function: m] {
+      [length]: 0,
+      [name]: 'm'
+    },
+    [g]: [Getter],
+    data: [
+      1,
+      2,
+      [length]: 2
+    ]
+  },
+  [s]: [Function: s] {
+    [length]: 0,
+    [name]: 's'
+  }
+}
+A {"showHidden":true,"depth":0}
+[class A] {
+  [length]: 0,
+  [name]: 'A',
+  [prototype]: [Object],
+  [s]: [Function]
+}
+A {"showHidden":true,"sorted":true}
+<ref *1> [class A] {
+  [length]: 0,
+  [name]: 'A',
+  [prototype]: {
+    [constructor]: [Circular *1],
+    [g]: [Getter],
+    [m]: [Function: m] { [length]: 0, [name]: 'm' },
+    data: [ 1, 2, [length]: 2 ]
+  },
+  [s]: [Function: s] { [length]: 0, [name]: 's' }
+}
+A {"showHidden":true,"getters":true}
+<ref *1> [class A] {
+  [length]: 0,
+  [name]: 'A',
+  [prototype]: {
+    [constructor]: [Circular *1],
+    [m]: [Function: m] { [length]: 0, [name]: 'm' },
+    [g]: [Getter: 1],
+    data: [ 1, 2, [length]: 2 ]
+  },
+  [s]: [Function: s] { [length]: 0, [name]: 's' }
+}
+A {"showHidden":true,"maxArrayLength":1}
+<ref *1> [class A] {
+  [length]: 0,
+  [name]: 'A',
+  [prototype]: {
+    [constructor]: [Circular *1],
+    [m]: [Function: m] { [length]: 0, [name]: 'm' },
+    [g]: [Getter],
+    data: [ 1, ... 1 more item, [length]: 2 ]
+  },
+  [s]: [Function: s] { [length]: 0, [name]: 's' }
+}
+A {"colors":true}
+[36m[class A][39m
+A {"depth":0}
+[class A]
+A {"compact":false}
+[class A]
+A {"maxArrayLength":2}
+[class A]
+A {"showHidden":true,"breakLength":40}
+<ref *1> [class A] {
+  [length]: 0,
+  [name]: 'A',
+  [prototype]: {
+    [constructor]: [Circular *1],
+    [m]: [Function: m] {
+      [length]: 0,
+      [name]: 'm'
+    },
+    [g]: [Getter],
+    data: [ 1, 2, [length]: 2 ]
+  },
+  [s]: [Function: s] {
+    [length]: 0,
+    [name]: 's'
+  }
+}
+A {"sorted":true,"colors":true}
+[36m[class A][39m
+B -
+[class B extends A]
+B {"showHidden":true}
+<ref *1> [class B extends A] {
+  [length]: 0,
+  [name]: 'B',
+  [prototype]: A {
+    [constructor]: [Circular *1],
+    [n]: [Function: n] { [length]: 0, [name]: 'n' },
+    [h]: [Getter/Setter],
+    [g]: [Getter],
+    data: [ 1, 2, [length]: 2 ]
+  }
+}
+B {"showHidden":true,"colors":true}
+[36m<ref *1>[39m [class B extends A] {
+  [length]: [33m0[39m,
+  [name]: [32m'B'[39m,
+  [prototype]: A {
+    [constructor]: [36m[Circular *1][39m,
+    [n]: [Function: n] { [length]: [33m0[39m, [name]: [32m'n'[39m },
+    [h]: [36m[Getter/Setter][39m,
+    [2m[g]: [36m[Getter][39m[22m,
+    [2mdata: [ [33m1[39m, [33m2[39m, [length]: [33m2[39m ][22m
+  }
+}
+B {"showHidden":true,"compact":true}
+<ref *1> { [class B extends A]
+  [length]: 0,
+  [name]: 'B',
+  [prototype]:
+   A {
+     [constructor]: [Circular *1],
+     [n]: { [Function: n] [length]: 0, [name]: 'n' },
+     [h]: [Getter/Setter],
+     [g]: [Getter],
+     data: [ 1, 2, [length]: 2 ] } }
+B {"showHidden":true,"compact":false}
+<ref *1> [class B extends A] {
+  [length]: 0,
+  [name]: 'B',
+  [prototype]: A {
+    [constructor]: [Circular *1],
+    [n]: [Function: n] {
+      [length]: 0,
+      [name]: 'n'
+    },
+    [h]: [Getter/Setter],
+    [g]: [Getter],
+    data: [
+      1,
+      2,
+      [length]: 2
+    ]
+  }
+}
+B {"showHidden":true,"depth":0}
+[class B extends A] { [length]: 0, [name]: 'B', [prototype]: [A] }
+B {"showHidden":true,"sorted":true}
+<ref *1> [class B extends A] {
+  [length]: 0,
+  [name]: 'B',
+  [prototype]: A {
+    [constructor]: [Circular *1],
+    [g]: [Getter],
+    [h]: [Getter/Setter],
+    [n]: [Function: n] { [length]: 0, [name]: 'n' },
+    data: [ 1, 2, [length]: 2 ]
+  }
+}
+B {"showHidden":true,"getters":true}
+<ref *1> [class B extends A] {
+  [length]: 0,
+  [name]: 'B',
+  [prototype]: A {
+    [constructor]: [Circular *1],
+    [n]: [Function: n] { [length]: 0, [name]: 'n' },
+    [h]: [Getter/Setter: 2],
+    [g]: [Getter: 1],
+    data: [ 1, 2, [length]: 2 ]
+  }
+}
+B {"showHidden":true,"maxArrayLength":1}
+<ref *1> [class B extends A] {
+  [length]: 0,
+  [name]: 'B',
+  [prototype]: A {
+    [constructor]: [Circular *1],
+    [n]: [Function: n] { [length]: 0, [name]: 'n' },
+    [h]: [Getter/Setter],
+    [g]: [Getter],
+    data: [ 1, ... 1 more item, [length]: 2 ]
+  }
+}
+B {"colors":true}
+[36m[class B extends A][39m
+B {"depth":0}
+[class B extends A]
+B {"compact":false}
+[class B extends A]
+B {"maxArrayLength":2}
+[class B extends A]
+B {"showHidden":true,"breakLength":40}
+<ref *1> [class B extends A] {
+  [length]: 0,
+  [name]: 'B',
+  [prototype]: A {
+    [constructor]: [Circular *1],
+    [n]: [Function: n] {
+      [length]: 0,
+      [name]: 'n'
+    },
+    [h]: [Getter/Setter],
+    [g]: [Getter],
+    data: [ 1, 2, [length]: 2 ]
+  }
+}
+B {"sorted":true,"colors":true}
+[36m[class B extends A][39m
+bound -
+[Function: bound f]
+bound {"showHidden":true}
+[Function: bound f] { [length]: 2, [name]: 'bound f' }
+bound {"showHidden":true,"colors":true}
+[Function: bound f] { [length]: [33m2[39m, [name]: [32m'bound f'[39m }
+bound {"showHidden":true,"compact":true}
+{ [Function: bound f] [length]: 2, [name]: 'bound f' }
+bound {"showHidden":true,"compact":false}
+[Function: bound f] {
+  [length]: 2,
+  [name]: 'bound f'
+}
+bound {"showHidden":true,"depth":0}
+[Function: bound f] { [length]: 2, [name]: 'bound f' }
+bound {"showHidden":true,"sorted":true}
+[Function: bound f] { [length]: 2, [name]: 'bound f' }
+bound {"showHidden":true,"getters":true}
+[Function: bound f] { [length]: 2, [name]: 'bound f' }
+bound {"showHidden":true,"maxArrayLength":1}
+[Function: bound f] { [length]: 2, [name]: 'bound f' }
+bound {"colors":true}
+[36m[Function: bound f][39m
+bound {"depth":0}
+[Function: bound f]
+bound {"compact":false}
+[Function: bound f]
+bound {"maxArrayLength":2}
+[Function: bound f]
+bound {"showHidden":true,"breakLength":40}
+[Function: bound f] {
+  [length]: 2,
+  [name]: 'bound f'
+}
+bound {"sorted":true,"colors":true}
+[36m[Function: bound f][39m
+max -
+[Function: max]
+max {"showHidden":true}
+[Function: max] { [length]: 2, [name]: 'max' }
+max {"showHidden":true,"colors":true}
+[Function: max] { [length]: [33m2[39m, [name]: [32m'max'[39m }
+max {"showHidden":true,"compact":true}
+{ [Function: max] [length]: 2, [name]: 'max' }
+max {"showHidden":true,"compact":false}
+[Function: max] {
+  [length]: 2,
+  [name]: 'max'
+}
+max {"showHidden":true,"depth":0}
+[Function: max] { [length]: 2, [name]: 'max' }
+max {"showHidden":true,"sorted":true}
+[Function: max] { [length]: 2, [name]: 'max' }
+max {"showHidden":true,"getters":true}
+[Function: max] { [length]: 2, [name]: 'max' }
+max {"showHidden":true,"maxArrayLength":1}
+[Function: max] { [length]: 2, [name]: 'max' }
+max {"colors":true}
+[36m[Function: max][39m
+max {"depth":0}
+[Function: max]
+max {"compact":false}
+[Function: max]
+max {"maxArrayLength":2}
+[Function: max]
+max {"showHidden":true,"breakLength":40}
+[Function: max] {
+  [length]: 2,
+  [name]: 'max'
+}
+max {"sorted":true,"colors":true}
+[36m[Function: max][39m
+a -
+A { x: 1 }
+a {"showHidden":true}
+A { x: 1, [g]: [Getter], data: [ 1, 2, [length]: 2 ] }
+a {"showHidden":true,"colors":true}
+A { x: [33m1[39m, [2m[g]: [36m[Getter][39m[22m, [2mdata: [ [33m1[39m, [33m2[39m, [length]: [33m2[39m ][22m }
+a {"showHidden":true,"compact":true}
+A { x: 1, [g]: [Getter], data: [ 1, 2, [length]: 2 ] }
+a {"showHidden":true,"compact":false}
+A {
+  x: 1,
+  [g]: [Getter],
+  data: [
+    1,
+    2,
+    [length]: 2
+  ]
+}
+a {"showHidden":true,"depth":0}
+A { x: 1, [g]: [Getter], data: [ 1, 2, [length]: 2 ] }
+a {"showHidden":true,"sorted":true}
+A { [g]: [Getter], data: [ 1, 2, [length]: 2 ], x: 1 }
+a {"showHidden":true,"getters":true}
+A { x: 1, [g]: [Getter: 1], data: [ 1, 2, [length]: 2 ] }
+a {"showHidden":true,"maxArrayLength":1}
+A { x: 1, [g]: [Getter], data: [ 1, ... 1 more item, [length]: 2 ] }
+a {"colors":true}
+A { x: [33m1[39m }
+a {"depth":0}
+A { x: 1 }
+a {"compact":false}
+A {
+  x: 1
+}
+a {"maxArrayLength":2}
+A { x: 1 }
+a {"showHidden":true,"breakLength":40}
+A {
+  x: 1,
+  [g]: [Getter],
+  data: [ 1, 2, [length]: 2 ]
+}
+a {"sorted":true,"colors":true}
+A { x: [33m1[39m }
+b -
+B { x: 1, y: { z: 2 } }
+b {"showHidden":true}
+B {
+  x: 1,
+  y: { z: 2 },
+  [h]: [Getter/Setter],
+  [g]: [Getter],
+  data: [ 1, 2, [length]: 2 ]
+}
+b {"showHidden":true,"colors":true}
+B {
+  x: [33m1[39m,
+  y: { z: [33m2[39m },
+  [2m[h]: [36m[Getter/Setter][39m[22m,
+  [2m[g]: [36m[Getter][39m[22m,
+  [2mdata: [ [33m1[39m, [33m2[39m, [length]: [33m2[39m ][22m
+}
+b {"showHidden":true,"compact":true}
+B { x: 1, y: { z: 2 }, [h]: [Getter/Setter], [g]: [Getter], data: [ 1, 2, [length]: 2 ] }
+b {"showHidden":true,"compact":false}
+B {
+  x: 1,
+  y: {
+    z: 2
+  },
+  [h]: [Getter/Setter],
+  [g]: [Getter],
+  data: [
+    1,
+    2,
+    [length]: 2
+  ]
+}
+b {"showHidden":true,"depth":0}
+B {
+  x: 1,
+  y: [Object],
+  [h]: [Getter/Setter],
+  [g]: [Getter],
+  data: [ 1, 2, [length]: 2 ]
+}
+b {"showHidden":true,"sorted":true}
+B {
+  [g]: [Getter],
+  [h]: [Getter/Setter],
+  data: [ 1, 2, [length]: 2 ],
+  x: 1,
+  y: { z: 2 }
+}
+b {"showHidden":true,"getters":true}
+B {
+  x: 1,
+  y: { z: 2 },
+  [h]: [Getter/Setter: 2],
+  [g]: [Getter: 1],
+  data: [ 1, 2, [length]: 2 ]
+}
+b {"showHidden":true,"maxArrayLength":1}
+B {
+  x: 1,
+  y: { z: 2 },
+  [h]: [Getter/Setter],
+  [g]: [Getter],
+  data: [ 1, ... 1 more item, [length]: 2 ]
+}
+b {"colors":true}
+B { x: [33m1[39m, y: { z: [33m2[39m } }
+b {"depth":0}
+B { x: 1, y: [Object] }
+b {"compact":false}
+B {
+  x: 1,
+  y: {
+    z: 2
+  }
+}
+b {"maxArrayLength":2}
+B { x: 1, y: { z: 2 } }
+b {"showHidden":true,"breakLength":40}
+B {
+  x: 1,
+  y: { z: 2 },
+  [h]: [Getter/Setter],
+  [g]: [Getter],
+  data: [ 1, 2, [length]: 2 ]
+}
+b {"sorted":true,"colors":true}
+B { x: [33m1[39m, y: { z: [33m2[39m } }
+c -
+C { x: 1, y: { z: 2 } }
+c {"showHidden":true}
+C {
+  x: 1,
+  y: { z: 2 },
+  [Symbol(cs)]: 'sym',
+  [h]: [Getter/Setter],
+  [g]: [Getter],
+  data: [ 1, 2, [length]: 2 ]
+}
+c {"showHidden":true,"colors":true}
+C {
+  x: [33m1[39m,
+  y: { z: [33m2[39m },
+  [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m,
+  [2m[h]: [36m[Getter/Setter][39m[22m,
+  [2m[g]: [36m[Getter][39m[22m,
+  [2mdata: [ [33m1[39m, [33m2[39m, [length]: [33m2[39m ][22m
+}
+c {"showHidden":true,"compact":true}
+C {
+  x: 1,
+  y: { z: 2 },
+  [Symbol(cs)]: 'sym',
+  [h]: [Getter/Setter],
+  [g]: [Getter],
+  data: [ 1, 2, [length]: 2 ] }
+c {"showHidden":true,"compact":false}
+C {
+  x: 1,
+  y: {
+    z: 2
+  },
+  [Symbol(cs)]: 'sym',
+  [h]: [Getter/Setter],
+  [g]: [Getter],
+  data: [
+    1,
+    2,
+    [length]: 2
+  ]
+}
+c {"showHidden":true,"depth":0}
+C {
+  x: 1,
+  y: [Object],
+  [Symbol(cs)]: 'sym',
+  [h]: [Getter/Setter],
+  [g]: [Getter],
+  data: [ 1, 2, [length]: 2 ]
+}
+c {"showHidden":true,"sorted":true}
+C {
+  [Symbol(cs)]: 'sym',
+  [g]: [Getter],
+  [h]: [Getter/Setter],
+  data: [ 1, 2, [length]: 2 ],
+  x: 1,
+  y: { z: 2 }
+}
+c {"showHidden":true,"getters":true}
+C {
+  x: 1,
+  y: { z: 2 },
+  [Symbol(cs)]: 'sym',
+  [h]: [Getter/Setter: 2],
+  [g]: [Getter: 1],
+  data: [ 1, 2, [length]: 2 ]
+}
+c {"showHidden":true,"maxArrayLength":1}
+C {
+  x: 1,
+  y: { z: 2 },
+  [Symbol(cs)]: 'sym',
+  [h]: [Getter/Setter],
+  [g]: [Getter],
+  data: [ 1, ... 1 more item, [length]: 2 ]
+}
+c {"colors":true}
+C { x: [33m1[39m, y: { z: [33m2[39m } }
+c {"depth":0}
+C { x: 1, y: [Object] }
+c {"compact":false}
+C {
+  x: 1,
+  y: {
+    z: 2
+  }
+}
+c {"maxArrayLength":2}
+C { x: 1, y: { z: 2 } }
+c {"showHidden":true,"breakLength":40}
+C {
+  x: 1,
+  y: { z: 2 },
+  [Symbol(cs)]: 'sym',
+  [h]: [Getter/Setter],
+  [g]: [Getter],
+  data: [ 1, 2, [length]: 2 ]
+}
+c {"sorted":true,"colors":true}
+C { x: [33m1[39m, y: { z: [33m2[39m } }
+e -
+E { x: 1, y: { z: 2 } }
+e {"showHidden":true}
+E { x: 1, y: { z: 2 }, deep: 'e', [Symbol(cs)]: 'sym' }
+e {"showHidden":true,"colors":true}
+E { x: [33m1[39m, y: { z: [33m2[39m }, [2mdeep: [32m'e'[39m[22m, [2m[[32mSymbol(cs)[39m]: [32m'sym'[39m[22m }
+e {"showHidden":true,"compact":true}
+E { x: 1, y: { z: 2 }, deep: 'e', [Symbol(cs)]: 'sym' }
+e {"showHidden":true,"compact":false}
+E {
+  x: 1,
+  y: {
+    z: 2
+  },
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+e {"showHidden":true,"depth":0}
+E { x: 1, y: [Object], deep: 'e', [Symbol(cs)]: 'sym' }
+e {"showHidden":true,"sorted":true}
+E { [Symbol(cs)]: 'sym', deep: 'e', x: 1, y: { z: 2 } }
+e {"showHidden":true,"getters":true}
+E { x: 1, y: { z: 2 }, deep: 'e', [Symbol(cs)]: 'sym' }
+e {"showHidden":true,"maxArrayLength":1}
+E { x: 1, y: { z: 2 }, deep: 'e', [Symbol(cs)]: 'sym' }
+e {"colors":true}
+E { x: [33m1[39m, y: { z: [33m2[39m } }
+e {"depth":0}
+E { x: 1, y: [Object] }
+e {"compact":false}
+E {
+  x: 1,
+  y: {
+    z: 2
+  }
+}
+e {"maxArrayLength":2}
+E { x: 1, y: { z: 2 } }
+e {"showHidden":true,"breakLength":40}
+E {
+  x: 1,
+  y: { z: 2 },
+  deep: 'e',
+  [Symbol(cs)]: 'sym'
+}
+e {"sorted":true,"colors":true}
+E { x: [33m1[39m, y: { z: [33m2[39m } }
+mymap -
+MyMap(1) [Map] { 1 => 2 }
+mymap {"showHidden":true}
+MyMap(1) [Map] { 1 => 2, extra: 1 }
+mymap {"showHidden":true,"colors":true}
+MyMap(1) [Map] { [33m1[39m => [33m2[39m, [2mextra: [33m1[39m[22m }
+mymap {"showHidden":true,"compact":true}
+MyMap(1) [Map] { 1 => 2, extra: 1 }
+mymap {"showHidden":true,"compact":false}
+MyMap(1) [Map] {
+  1 => 2,
+  extra: 1
+}
+mymap {"showHidden":true,"depth":0}
+MyMap(1) [Map] { 1 => 2, extra: 1 }
+mymap {"showHidden":true,"sorted":true}
+MyMap(1) [Map] { 1 => 2, extra: 1 }
+mymap {"showHidden":true,"getters":true}
+MyMap(1) [Map] { 1 => 2, extra: 1 }
+mymap {"showHidden":true,"maxArrayLength":1}
+MyMap(1) [Map] { 1 => 2, extra: 1 }
+mymap {"colors":true}
+MyMap(1) [Map] { [33m1[39m => [33m2[39m }
+mymap {"depth":0}
+MyMap(1) [Map] { 1 => 2 }
+mymap {"compact":false}
+MyMap(1) [Map] {
+  1 => 2
+}
+mymap {"maxArrayLength":2}
+MyMap(1) [Map] { 1 => 2 }
+mymap {"showHidden":true,"breakLength":40}
+MyMap(1) [Map] {
+  1 => 2,
+  extra: 1
+}
+mymap {"sorted":true,"colors":true}
+MyMap(1) [Map] { [33m1[39m => [33m2[39m }
+myarr -
+MyArr(2) [ 1, 2 ]
+myarr {"showHidden":true}
+MyArr(2) [ 1, 2, [length]: 2 ]
+myarr {"showHidden":true,"colors":true}
+MyArr(2) [ [33m1[39m, [33m2[39m, [length]: [33m2[39m ]
+myarr {"showHidden":true,"compact":true}
+MyArr(2) [ 1, 2, [length]: 2 ]
+myarr {"showHidden":true,"compact":false}
+MyArr(2) [
+  1,
+  2,
+  [length]: 2
+]
+myarr {"showHidden":true,"depth":0}
+MyArr(2) [ 1, 2, [length]: 2 ]
+myarr {"showHidden":true,"sorted":true}
+MyArr(2) [ 1, 2, [length]: 2 ]
+myarr {"showHidden":true,"getters":true}
+MyArr(2) [ 1, 2, [length]: 2 ]
+myarr {"showHidden":true,"maxArrayLength":1}
+MyArr(2) [ 1, ... 1 more item, [length]: 2 ]
+myarr {"colors":true}
+MyArr(2) [ [33m1[39m, [33m2[39m ]
+myarr {"depth":0}
+MyArr(2) [ 1, 2 ]
+myarr {"compact":false}
+MyArr(2) [
+  1,
+  2
+]
+myarr {"maxArrayLength":2}
+MyArr(2) [ 1, 2 ]
+myarr {"showHidden":true,"breakLength":40}
+MyArr(2) [ 1, 2, [length]: 2 ]
+myarr {"sorted":true,"colors":true}
+MyArr(2) [ [33m1[39m, [33m2[39m ]
+fromProto -
+{ own: 2 }
+fromProto {"showHidden":true}
+{ own: 2, inherited: 1, acc: [Getter] }
+fromProto {"showHidden":true,"colors":true}
+{ own: [33m2[39m, [2minherited: [33m1[39m[22m, [2macc: [36m[Getter][39m[22m }
+fromProto {"showHidden":true,"compact":true}
+{ own: 2, inherited: 1, acc: [Getter] }
+fromProto {"showHidden":true,"compact":false}
+{
+  own: 2,
+  inherited: 1,
+  acc: [Getter]
+}
+fromProto {"showHidden":true,"depth":0}
+{ own: 2, inherited: 1, acc: [Getter] }
+fromProto {"showHidden":true,"sorted":true}
+{ acc: [Getter], inherited: 1, own: 2 }
+fromProto {"showHidden":true,"getters":true}
+{ own: 2, inherited: 1, acc: [Getter: 'a'] }
+fromProto {"showHidden":true,"maxArrayLength":1}
+{ own: 2, inherited: 1, acc: [Getter] }
+fromProto {"colors":true}
+{ own: [33m2[39m }
+fromProto {"depth":0}
+{ own: 2 }
+fromProto {"compact":false}
+{
+  own: 2
+}
+fromProto {"maxArrayLength":2}
+{ own: 2 }
+fromProto {"showHidden":true,"breakLength":40}
+{
+  own: 2,
+  inherited: 1,
+  acc: [Getter]
+}
+fromProto {"sorted":true,"colors":true}
+{ own: [33m2[39m }
+nullObj -
+Object <[Object: null prototype]> {}
+nullObj {"showHidden":true}
+Object <[Object: null prototype]> {}
+nullObj {"showHidden":true,"colors":true}
+Object <[36m[Object: null prototype][39m> {}
+nullObj {"showHidden":true,"compact":true}
+Object <[Object: null prototype]> {}
+nullObj {"showHidden":true,"compact":false}
+Object <[Object: null prototype]> {}
+nullObj {"showHidden":true,"depth":0}
+Object <[Object: null prototype]> {}
+nullObj {"showHidden":true,"sorted":true}
+Object <[Object: null prototype]> {}
+nullObj {"showHidden":true,"getters":true}
+Object <[Object: null prototype]> {}
+nullObj {"showHidden":true,"maxArrayLength":1}
+Object <[Object: null prototype]> {}
+nullObj {"colors":true}
+Object <[36m[Object: null prototype][39m> {}
+nullObj {"depth":0}
+Object <[Object: null prototype]> {}
+nullObj {"compact":false}
+Object <[Object: null prototype]> {}
+nullObj {"maxArrayLength":2}
+Object <[Object: null prototype]> {}
+nullObj {"showHidden":true,"breakLength":40}
+Object <[Object: null prototype]> {}
+nullObj {"sorted":true,"colors":true}
+Object <[36m[Object: null prototype][39m> {}
+err -
+Error: boom
+    at x (/a.js:1:1)
+err {"showHidden":true}
+Error: boom
+    at x (/a.js:1:1) {
+  [stack]: [Getter/Setter],
+  [message]: 'boom'
+}
+err {"showHidden":true,"colors":true}
+Error: boom
+    at x (/a.js:1:1) {
+  [stack]: [36m[Getter/Setter][39m,
+  [message]: [32m'boom'[39m
+}
+err {"showHidden":true,"compact":true}
+{ Error: boom
+    at x (/a.js:1:1)
+  [stack]: [Getter/Setter],
+  [message]: 'boom' }
+err {"showHidden":true,"compact":false}
+Error: boom
+    at x (/a.js:1:1) {
+  [stack]: [Getter/Setter],
+  [message]: 'boom'
+}
+err {"showHidden":true,"depth":0}
+Error: boom
+    at x (/a.js:1:1) {
+  [stack]: [Getter/Setter],
+  [message]: 'boom'
+}
+err {"showHidden":true,"sorted":true}
+Error: boom
+    at x (/a.js:1:1) {
+  [message]: 'boom',
+  [stack]: [Getter/Setter]
+}
+err {"showHidden":true,"getters":true}
+Error: boom
+    at x (/a.js:1:1) {
+  [stack]: [Getter/Setter: 'Error: boom\n    at x (/a.js:1:1)'],
+  [message]: 'boom'
+}
+err {"showHidden":true,"maxArrayLength":1}
+Error: boom
+    at x (/a.js:1:1) {
+  [stack]: [Getter/Setter],
+  [message]: 'boom'
+}
+err {"colors":true}
+Error: boom
+    at x (/a.js:1:1)
+err {"depth":0}
+Error: boom
+    at x (/a.js:1:1)
+err {"compact":false}
+Error: boom
+    at x (/a.js:1:1)
+err {"maxArrayLength":2}
+Error: boom
+    at x (/a.js:1:1)
+err {"showHidden":true,"breakLength":40}
+Error: boom
+    at x (/a.js:1:1) {
+  [stack]: [Getter/Setter],
+  [message]: 'boom'
+}
+err {"sorted":true,"colors":true}
+Error: boom
+    at x (/a.js:1:1)
+terr -
+TypeError: bad
+    at y (/b.js:2:2) {
+  code: 'E_X'
+}
+terr {"showHidden":true}
+TypeError: bad
+    at y (/b.js:2:2) {
+  [stack]: [Getter/Setter],
+  [message]: 'bad',
+  code: 'E_X'
+}
+terr {"showHidden":true,"colors":true}
+TypeError: bad
+    at y (/b.js:2:2) {
+  [stack]: [36m[Getter/Setter][39m,
+  [message]: [32m'bad'[39m,
+  code: [32m'E_X'[39m
+}
+terr {"showHidden":true,"compact":true}
+{ TypeError: bad
+    at y (/b.js:2:2)
+  [stack]: [Getter/Setter],
+  [message]: 'bad',
+  code: 'E_X' }
+terr {"showHidden":true,"compact":false}
+TypeError: bad
+    at y (/b.js:2:2) {
+  [stack]: [Getter/Setter],
+  [message]: 'bad',
+  code: 'E_X'
+}
+terr {"showHidden":true,"depth":0}
+TypeError: bad
+    at y (/b.js:2:2) {
+  [stack]: [Getter/Setter],
+  [message]: 'bad',
+  code: 'E_X'
+}
+terr {"showHidden":true,"sorted":true}
+TypeError: bad
+    at y (/b.js:2:2) {
+  [message]: 'bad',
+  [stack]: [Getter/Setter],
+  code: 'E_X'
+}
+terr {"showHidden":true,"getters":true}
+TypeError: bad
+    at y (/b.js:2:2) {
+  [stack]: [Getter/Setter: 'TypeError: bad\n    at y (/b.js:2:2)'],
+  [message]: 'bad',
+  code: 'E_X'
+}
+terr {"showHidden":true,"maxArrayLength":1}
+TypeError: bad
+    at y (/b.js:2:2) {
+  [stack]: [Getter/Setter],
+  [message]: 'bad',
+  code: 'E_X'
+}
+terr {"colors":true}
+TypeError: bad
+    at y (/b.js:2:2) {
+  code: [32m'E_X'[39m
+}
+terr {"depth":0}
+TypeError: bad
+    at y (/b.js:2:2) {
+  code: 'E_X'
+}
+terr {"compact":false}
+TypeError: bad
+    at y (/b.js:2:2) {
+  code: 'E_X'
+}
+terr {"maxArrayLength":2}
+TypeError: bad
+    at y (/b.js:2:2) {
+  code: 'E_X'
+}
+terr {"showHidden":true,"breakLength":40}
+TypeError: bad
+    at y (/b.js:2:2) {
+  [stack]: [Getter/Setter],
+  [message]: 'bad',
+  code: 'E_X'
+}
+terr {"sorted":true,"colors":true}
+TypeError: bad
+    at y (/b.js:2:2) {
+  code: [32m'E_X'[39m
+}
+merr -
+MyErr [Error]: mine
+    at z (/c.js:3:3)
+merr {"showHidden":true}
+MyErr [Error]: mine
+    at z (/c.js:3:3) {
+  [stack]: [Getter/Setter],
+  [message]: 'mine'
+}
+merr {"showHidden":true,"colors":true}
+MyErr [Error]: mine
+    at z (/c.js:3:3) {
+  [stack]: [36m[Getter/Setter][39m,
+  [message]: [32m'mine'[39m
+}
+merr {"showHidden":true,"compact":true}
+{ MyErr [Error]: mine
+    at z (/c.js:3:3)
+  [stack]: [Getter/Setter],
+  [message]: 'mine' }
+merr {"showHidden":true,"compact":false}
+MyErr [Error]: mine
+    at z (/c.js:3:3) {
+  [stack]: [Getter/Setter],
+  [message]: 'mine'
+}
+merr {"showHidden":true,"depth":0}
+MyErr [Error]: mine
+    at z (/c.js:3:3) {
+  [stack]: [Getter/Setter],
+  [message]: 'mine'
+}
+merr {"showHidden":true,"sorted":true}
+MyErr [Error]: mine
+    at z (/c.js:3:3) {
+  [message]: 'mine',
+  [stack]: [Getter/Setter]
+}
+merr {"showHidden":true,"getters":true}
+MyErr [Error]: mine
+    at z (/c.js:3:3) {
+  [stack]: [Getter/Setter: 'Error: mine\n    at z (/c.js:3:3)'],
+  [message]: 'mine'
+}
+merr {"showHidden":true,"maxArrayLength":1}
+MyErr [Error]: mine
+    at z (/c.js:3:3) {
+  [stack]: [Getter/Setter],
+  [message]: 'mine'
+}
+merr {"colors":true}
+MyErr [Error]: mine
+    at z (/c.js:3:3)
+merr {"depth":0}
+MyErr [Error]: mine
+    at z (/c.js:3:3)
+merr {"compact":false}
+MyErr [Error]: mine
+    at z (/c.js:3:3)
+merr {"maxArrayLength":2}
+MyErr [Error]: mine
+    at z (/c.js:3:3)
+merr {"showHidden":true,"breakLength":40}
+MyErr [Error]: mine
+    at z (/c.js:3:3) {
+  [stack]: [Getter/Setter],
+  [message]: 'mine'
+}
+merr {"sorted":true,"colors":true}
+MyErr [Error]: mine
+    at z (/c.js:3:3)
+u8 -
+Uint8Array(3) [ 1, 2, 3 ]
+u8 {"showHidden":true}
+Uint8Array(3) [
+  1,
+  2,
+  3,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 3,
+  [byteLength]: 3,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 3 }
+]
+u8 {"showHidden":true,"colors":true}
+Uint8Array(3) [
+  [33m1[39m,
+  [33m2[39m,
+  [33m3[39m,
+  [BYTES_PER_ELEMENT]: [33m1[39m,
+  [length]: [33m3[39m,
+  [byteLength]: [33m3[39m,
+  [byteOffset]: [33m0[39m,
+  [buffer]: ArrayBuffer { byteLength: [33m3[39m }
+]
+u8 {"showHidden":true,"compact":true}
+Uint8Array(3) [
+  1,
+  2,
+  3,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 3,
+  [byteLength]: 3,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 3 } ]
+u8 {"showHidden":true,"compact":false}
+Uint8Array(3) [
+  1,
+  2,
+  3,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 3,
+  [byteLength]: 3,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 3 }
+]
+u8 {"showHidden":true,"depth":0}
+Uint8Array(3) [
+  1,
+  2,
+  3,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 3,
+  [byteLength]: 3,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 3 }
+]
+u8 {"showHidden":true,"sorted":true}
+Uint8Array(3) [
+  1,
+  2,
+  3,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 3,
+  [byteLength]: 3,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 3 }
+]
+u8 {"showHidden":true,"getters":true}
+Uint8Array(3) [
+  1,
+  2,
+  3,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 3,
+  [byteLength]: 3,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 3 }
+]
+u8 {"showHidden":true,"maxArrayLength":1}
+Uint8Array(3) [
+  1,
+  ... 2 more items,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 3,
+  [byteLength]: 3,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 3 }
+]
+u8 {"colors":true}
+Uint8Array(3) [ [33m1[39m, [33m2[39m, [33m3[39m ]
+u8 {"depth":0}
+Uint8Array(3) [ 1, 2, 3 ]
+u8 {"compact":false}
+Uint8Array(3) [
+  1,
+  2,
+  3
+]
+u8 {"maxArrayLength":2}
+Uint8Array(3) [ 1, 2, ... 1 more item ]
+u8 {"showHidden":true,"breakLength":40}
+Uint8Array(3) [
+  1,
+  2,
+  3,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 3,
+  [byteLength]: 3,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 3 }
+]
+u8 {"sorted":true,"colors":true}
+Uint8Array(3) [ [33m1[39m, [33m2[39m, [33m3[39m ]
+f64 -
+Float64Array(2) [ 1.5, -2 ]
+f64 {"showHidden":true}
+Float64Array(2) [
+  1.5,
+  -2,
+  [BYTES_PER_ELEMENT]: 8,
+  [length]: 2,
+  [byteLength]: 16,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 16 }
+]
+f64 {"showHidden":true,"colors":true}
+Float64Array(2) [
+  [33m1.5[39m,
+  [33m-2[39m,
+  [BYTES_PER_ELEMENT]: [33m8[39m,
+  [length]: [33m2[39m,
+  [byteLength]: [33m16[39m,
+  [byteOffset]: [33m0[39m,
+  [buffer]: ArrayBuffer { byteLength: [33m16[39m }
+]
+f64 {"showHidden":true,"compact":true}
+Float64Array(2) [
+  1.5,
+  -2,
+  [BYTES_PER_ELEMENT]: 8,
+  [length]: 2,
+  [byteLength]: 16,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 16 } ]
+f64 {"showHidden":true,"compact":false}
+Float64Array(2) [
+  1.5,
+  -2,
+  [BYTES_PER_ELEMENT]: 8,
+  [length]: 2,
+  [byteLength]: 16,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 16 }
+]
+f64 {"showHidden":true,"depth":0}
+Float64Array(2) [
+  1.5,
+  -2,
+  [BYTES_PER_ELEMENT]: 8,
+  [length]: 2,
+  [byteLength]: 16,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 16 }
+]
+f64 {"showHidden":true,"sorted":true}
+Float64Array(2) [
+  1.5,
+  -2,
+  [BYTES_PER_ELEMENT]: 8,
+  [length]: 2,
+  [byteLength]: 16,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 16 }
+]
+f64 {"showHidden":true,"getters":true}
+Float64Array(2) [
+  1.5,
+  -2,
+  [BYTES_PER_ELEMENT]: 8,
+  [length]: 2,
+  [byteLength]: 16,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 16 }
+]
+f64 {"showHidden":true,"maxArrayLength":1}
+Float64Array(2) [
+  1.5,
+  ... 1 more item,
+  [BYTES_PER_ELEMENT]: 8,
+  [length]: 2,
+  [byteLength]: 16,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 16 }
+]
+f64 {"colors":true}
+Float64Array(2) [ [33m1.5[39m, [33m-2[39m ]
+f64 {"depth":0}
+Float64Array(2) [ 1.5, -2 ]
+f64 {"compact":false}
+Float64Array(2) [
+  1.5,
+  -2
+]
+f64 {"maxArrayLength":2}
+Float64Array(2) [ 1.5, -2 ]
+f64 {"showHidden":true,"breakLength":40}
+Float64Array(2) [
+  1.5,
+  -2,
+  [BYTES_PER_ELEMENT]: 8,
+  [length]: 2,
+  [byteLength]: 16,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 16 }
+]
+f64 {"sorted":true,"colors":true}
+Float64Array(2) [ [33m1.5[39m, [33m-2[39m ]
+big -
+BigInt64Array(2) [ 1n, -2n ]
+big {"showHidden":true}
+BigInt64Array(2) [
+  1n,
+  -2n,
+  [BYTES_PER_ELEMENT]: 8,
+  [length]: 2,
+  [byteLength]: 16,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 16 }
+]
+big {"showHidden":true,"colors":true}
+BigInt64Array(2) [
+  [33m1n[39m,
+  [33m-2n[39m,
+  [BYTES_PER_ELEMENT]: [33m8[39m,
+  [length]: [33m2[39m,
+  [byteLength]: [33m16[39m,
+  [byteOffset]: [33m0[39m,
+  [buffer]: ArrayBuffer { byteLength: [33m16[39m }
+]
+big {"showHidden":true,"compact":true}
+BigInt64Array(2) [
+  1n,
+  -2n,
+  [BYTES_PER_ELEMENT]: 8,
+  [length]: 2,
+  [byteLength]: 16,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 16 } ]
+big {"showHidden":true,"compact":false}
+BigInt64Array(2) [
+  1n,
+  -2n,
+  [BYTES_PER_ELEMENT]: 8,
+  [length]: 2,
+  [byteLength]: 16,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 16 }
+]
+big {"showHidden":true,"depth":0}
+BigInt64Array(2) [
+  1n,
+  -2n,
+  [BYTES_PER_ELEMENT]: 8,
+  [length]: 2,
+  [byteLength]: 16,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 16 }
+]
+big {"showHidden":true,"sorted":true}
+BigInt64Array(2) [
+  1n,
+  -2n,
+  [BYTES_PER_ELEMENT]: 8,
+  [length]: 2,
+  [byteLength]: 16,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 16 }
+]
+big {"showHidden":true,"getters":true}
+BigInt64Array(2) [
+  1n,
+  -2n,
+  [BYTES_PER_ELEMENT]: 8,
+  [length]: 2,
+  [byteLength]: 16,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 16 }
+]
+big {"showHidden":true,"maxArrayLength":1}
+BigInt64Array(2) [
+  1n,
+  ... 1 more item,
+  [BYTES_PER_ELEMENT]: 8,
+  [length]: 2,
+  [byteLength]: 16,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 16 }
+]
+big {"colors":true}
+BigInt64Array(2) [ [33m1n[39m, [33m-2n[39m ]
+big {"depth":0}
+BigInt64Array(2) [ 1n, -2n ]
+big {"compact":false}
+BigInt64Array(2) [
+  1n,
+  -2n
+]
+big {"maxArrayLength":2}
+BigInt64Array(2) [ 1n, -2n ]
+big {"showHidden":true,"breakLength":40}
+BigInt64Array(2) [
+  1n,
+  -2n,
+  [BYTES_PER_ELEMENT]: 8,
+  [length]: 2,
+  [byteLength]: 16,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 16 }
+]
+big {"sorted":true,"colors":true}
+BigInt64Array(2) [ [33m1n[39m, [33m-2n[39m ]
+emptyU16 -
+Uint16Array(0) []
+emptyU16 {"showHidden":true}
+Uint16Array(0) [
+  [BYTES_PER_ELEMENT]: 2,
+  [length]: 0,
+  [byteLength]: 0,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 0 }
+]
+emptyU16 {"showHidden":true,"colors":true}
+Uint16Array(0) [
+  [BYTES_PER_ELEMENT]: [33m2[39m,
+  [length]: [33m0[39m,
+  [byteLength]: [33m0[39m,
+  [byteOffset]: [33m0[39m,
+  [buffer]: ArrayBuffer { byteLength: [33m0[39m }
+]
+emptyU16 {"showHidden":true,"compact":true}
+Uint16Array(0) [
+  [BYTES_PER_ELEMENT]: 2,
+  [length]: 0,
+  [byteLength]: 0,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 0 } ]
+emptyU16 {"showHidden":true,"compact":false}
+Uint16Array(0) [
+  [BYTES_PER_ELEMENT]: 2,
+  [length]: 0,
+  [byteLength]: 0,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 0 }
+]
+emptyU16 {"showHidden":true,"depth":0}
+Uint16Array(0) [
+  [BYTES_PER_ELEMENT]: 2,
+  [length]: 0,
+  [byteLength]: 0,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 0 }
+]
+emptyU16 {"showHidden":true,"sorted":true}
+Uint16Array(0) [
+  [BYTES_PER_ELEMENT]: 2,
+  [length]: 0,
+  [byteLength]: 0,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 0 }
+]
+emptyU16 {"showHidden":true,"getters":true}
+Uint16Array(0) [
+  [BYTES_PER_ELEMENT]: 2,
+  [length]: 0,
+  [byteLength]: 0,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 0 }
+]
+emptyU16 {"showHidden":true,"maxArrayLength":1}
+Uint16Array(0) [
+  [BYTES_PER_ELEMENT]: 2,
+  [length]: 0,
+  [byteLength]: 0,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 0 }
+]
+emptyU16 {"colors":true}
+Uint16Array(0) []
+emptyU16 {"depth":0}
+Uint16Array(0) []
+emptyU16 {"compact":false}
+Uint16Array(0) []
+emptyU16 {"maxArrayLength":2}
+Uint16Array(0) []
+emptyU16 {"showHidden":true,"breakLength":40}
+Uint16Array(0) [
+  [BYTES_PER_ELEMENT]: 2,
+  [length]: 0,
+  [byteLength]: 0,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { byteLength: 0 }
+]
+emptyU16 {"sorted":true,"colors":true}
+Uint16Array(0) []
+sub -
+Uint8Array(3) [ 3, 250, 255 ]
+sub {"showHidden":true}
+Uint8Array(3) [
+  3,
+  250,
+  255,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 3,
+  [byteLength]: 3,
+  [byteOffset]: 2,
+  [buffer]: ArrayBuffer { byteLength: 8 }
+]
+sub {"showHidden":true,"colors":true}
+Uint8Array(3) [
+  [33m3[39m,
+  [33m250[39m,
+  [33m255[39m,
+  [BYTES_PER_ELEMENT]: [33m1[39m,
+  [length]: [33m3[39m,
+  [byteLength]: [33m3[39m,
+  [byteOffset]: [33m2[39m,
+  [buffer]: ArrayBuffer { byteLength: [33m8[39m }
+]
+sub {"showHidden":true,"compact":true}
+Uint8Array(3) [
+  3,
+  250,
+  255,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 3,
+  [byteLength]: 3,
+  [byteOffset]: 2,
+  [buffer]: ArrayBuffer { byteLength: 8 } ]
+sub {"showHidden":true,"compact":false}
+Uint8Array(3) [
+  3,
+  250,
+  255,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 3,
+  [byteLength]: 3,
+  [byteOffset]: 2,
+  [buffer]: ArrayBuffer { byteLength: 8 }
+]
+sub {"showHidden":true,"depth":0}
+Uint8Array(3) [
+  3,
+  250,
+  255,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 3,
+  [byteLength]: 3,
+  [byteOffset]: 2,
+  [buffer]: ArrayBuffer { byteLength: 8 }
+]
+sub {"showHidden":true,"sorted":true}
+Uint8Array(3) [
+  3,
+  250,
+  255,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 3,
+  [byteLength]: 3,
+  [byteOffset]: 2,
+  [buffer]: ArrayBuffer { byteLength: 8 }
+]
+sub {"showHidden":true,"getters":true}
+Uint8Array(3) [
+  3,
+  250,
+  255,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 3,
+  [byteLength]: 3,
+  [byteOffset]: 2,
+  [buffer]: ArrayBuffer { byteLength: 8 }
+]
+sub {"showHidden":true,"maxArrayLength":1}
+Uint8Array(3) [
+  3,
+  ... 2 more items,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 3,
+  [byteLength]: 3,
+  [byteOffset]: 2,
+  [buffer]: ArrayBuffer { byteLength: 8 }
+]
+sub {"colors":true}
+Uint8Array(3) [ [33m3[39m, [33m250[39m, [33m255[39m ]
+sub {"depth":0}
+Uint8Array(3) [ 3, 250, 255 ]
+sub {"compact":false}
+Uint8Array(3) [
+  3,
+  250,
+  255
+]
+sub {"maxArrayLength":2}
+Uint8Array(3) [ 3, 250, ... 1 more item ]
+sub {"showHidden":true,"breakLength":40}
+Uint8Array(3) [
+  3,
+  250,
+  255,
+  [BYTES_PER_ELEMENT]: 1,
+  [length]: 3,
+  [byteLength]: 3,
+  [byteOffset]: 2,
+  [buffer]: ArrayBuffer { byteLength: 8 }
+]
+sub {"sorted":true,"colors":true}
+Uint8Array(3) [ [33m3[39m, [33m250[39m, [33m255[39m ]
+wm -
+WeakMap { <items unknown> }
+wm {"showHidden":true}
+WeakMap {
+  [ 2, [length]: 1 ] => { v: 2 },
+  { k: 1 } => 'one',
+  { k: 3 } => 3
+}
+wm {"showHidden":true,"colors":true}
+WeakMap {
+  [ [33m2[39m, [length]: [33m1[39m ] => { v: [33m2[39m },
+  { k: [33m1[39m } => [32m'one'[39m,
+  { k: [33m3[39m } => [33m3[39m
+}
+wm {"showHidden":true,"compact":true}
+WeakMap { [ 2, [length]: 1 ] => { v: 2 }, { k: 1 } => 'one', { k: 3 } => 3 }
+wm {"showHidden":true,"compact":false}
+WeakMap {
+  [
+    2,
+    [length]: 1
+  ] => {
+    v: 2
+  },
+  {
+    k: 1
+  } => 'one',
+  {
+    k: 3
+  } => 3
+}
+wm {"showHidden":true,"depth":0}
+WeakMap { [Array] => [Object], [Object] => 'one', [Object] => 3 }
+wm {"showHidden":true,"sorted":true}
+WeakMap {
+  [ 2, [length]: 1 ] => { v: 2 },
+  { k: 1 } => 'one',
+  { k: 3 } => 3
+}
+wm {"showHidden":true,"getters":true}
+WeakMap {
+  [ 2, [length]: 1 ] => { v: 2 },
+  { k: 1 } => 'one',
+  { k: 3 } => 3
+}
+wm {"colors":true}
+WeakMap { [36m<items unknown>[39m }
+wm {"depth":0}
+WeakMap { <items unknown> }
+wm {"compact":false}
+WeakMap {
+  <items unknown>
+}
+wm {"showHidden":true,"breakLength":40}
+WeakMap {
+  [ 2, [length]: 1 ] => { v: 2 },
+  { k: 1 } => 'one',
+  { k: 3 } => 3
+}
+wm {"sorted":true,"colors":true}
+WeakMap { [36m<items unknown>[39m }
+ws -
+WeakSet { <items unknown> }
+ws {"showHidden":true}
+WeakSet { [ 2, [length]: 1 ], { k: 1 } }
+ws {"showHidden":true,"colors":true}
+WeakSet { [ [33m2[39m, [length]: [33m1[39m ], { k: [33m1[39m } }
+ws {"showHidden":true,"compact":true}
+WeakSet { [ 2, [length]: 1 ], { k: 1 } }
+ws {"showHidden":true,"compact":false}
+WeakSet {
+  [
+    2,
+    [length]: 1
+  ],
+  {
+    k: 1
+  }
+}
+ws {"showHidden":true,"depth":0}
+WeakSet { [Array], [Object] }
+ws {"showHidden":true,"sorted":true}
+WeakSet { [ 2, [length]: 1 ], { k: 1 } }
+ws {"showHidden":true,"getters":true}
+WeakSet { [ 2, [length]: 1 ], { k: 1 } }
+ws {"colors":true}
+WeakSet { [36m<items unknown>[39m }
+ws {"depth":0}
+WeakSet { <items unknown> }
+ws {"compact":false}
+WeakSet {
+  <items unknown>
+}
+ws {"showHidden":true,"breakLength":40}
+WeakSet {
+  [ 2, [length]: 1 ],
+  { k: 1 }
+}
+ws {"sorted":true,"colors":true}
+WeakSet { [36m<items unknown>[39m }
+emptyWm -
+WeakMap { <items unknown> }
+emptyWm {"showHidden":true}
+WeakMap {  }
+emptyWm {"showHidden":true,"colors":true}
+WeakMap {  }
+emptyWm {"showHidden":true,"compact":true}
+WeakMap {  }
+emptyWm {"showHidden":true,"compact":false}
+WeakMap {
+  
+}
+emptyWm {"showHidden":true,"depth":0}
+WeakMap {  }
+emptyWm {"showHidden":true,"sorted":true}
+WeakMap {  }
+emptyWm {"showHidden":true,"getters":true}
+WeakMap {  }
+emptyWm {"showHidden":true,"maxArrayLength":1}
+WeakMap {  }
+emptyWm {"colors":true}
+WeakMap { [36m<items unknown>[39m }
+emptyWm {"depth":0}
+WeakMap { <items unknown> }
+emptyWm {"compact":false}
+WeakMap {
+  <items unknown>
+}
+emptyWm {"maxArrayLength":2}
+WeakMap { <items unknown> }
+emptyWm {"showHidden":true,"breakLength":40}
+WeakMap {  }
+emptyWm {"sorted":true,"colors":true}
+WeakMap { [36m<items unknown>[39m }
+emptyWs -
+WeakSet { <items unknown> }
+emptyWs {"showHidden":true}
+WeakSet {  }
+emptyWs {"showHidden":true,"colors":true}
+WeakSet {  }
+emptyWs {"showHidden":true,"compact":true}
+WeakSet {  }
+emptyWs {"showHidden":true,"compact":false}
+WeakSet {
+  
+}
+emptyWs {"showHidden":true,"depth":0}
+WeakSet {  }
+emptyWs {"showHidden":true,"sorted":true}
+WeakSet {  }
+emptyWs {"showHidden":true,"getters":true}
+WeakSet {  }
+emptyWs {"showHidden":true,"maxArrayLength":1}
+WeakSet {  }
+emptyWs {"colors":true}
+WeakSet { [36m<items unknown>[39m }
+emptyWs {"depth":0}
+WeakSet { <items unknown> }
+emptyWs {"compact":false}
+WeakSet {
+  <items unknown>
+}
+emptyWs {"maxArrayLength":2}
+WeakSet { <items unknown> }
+emptyWs {"showHidden":true,"breakLength":40}
+WeakSet {  }
+emptyWs {"sorted":true,"colors":true}
+WeakSet { [36m<items unknown>[39m }
+ab -
+ArrayBuffer {
+  [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+  byteLength: 8
+}
+ab {"showHidden":true}
+ArrayBuffer {
+  [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+  byteLength: 8
+}
+ab {"showHidden":true,"colors":true}
+ArrayBuffer {
+  [36m[Uint8Contents][39m: <01 02 03 fa ff 00 10 11>,
+  byteLength: [33m8[39m
+}
+ab {"showHidden":true,"compact":true}
+ArrayBuffer { [Uint8Contents]: <01 02 03 fa ff 00 10 11>, byteLength: 8 }
+ab {"showHidden":true,"compact":false}
+ArrayBuffer {
+  [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+  byteLength: 8
+}
+ab {"showHidden":true,"depth":0}
+ArrayBuffer {
+  [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+  byteLength: 8
+}
+ab {"showHidden":true,"sorted":true}
+ArrayBuffer {
+  [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+  byteLength: 8
+}
+ab {"showHidden":true,"getters":true}
+ArrayBuffer {
+  [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+  byteLength: 8
+}
+ab {"showHidden":true,"maxArrayLength":1}
+ArrayBuffer { [Uint8Contents]: <01 ... 7 more bytes>, byteLength: 8 }
+ab {"colors":true}
+ArrayBuffer {
+  [36m[Uint8Contents][39m: <01 02 03 fa ff 00 10 11>,
+  byteLength: [33m8[39m
+}
+ab {"depth":0}
+ArrayBuffer {
+  [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+  byteLength: 8
+}
+ab {"compact":false}
+ArrayBuffer {
+  [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+  byteLength: 8
+}
+ab {"maxArrayLength":2}
+ArrayBuffer {
+  [Uint8Contents]: <01 02 ... 6 more bytes>,
+  byteLength: 8
+}
+ab {"showHidden":true,"breakLength":40}
+ArrayBuffer {
+  [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+  byteLength: 8
+}
+ab {"sorted":true,"colors":true}
+ArrayBuffer {
+  [36m[Uint8Contents][39m: <01 02 03 fa ff 00 10 11>,
+  byteLength: [33m8[39m
+}
+bigAb -
+ArrayBuffer {
+  [Uint8Contents]: <00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+  byteLength: 60
+}
+bigAb {"showHidden":true}
+ArrayBuffer {
+  [Uint8Contents]: <00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+  byteLength: 60
+}
+bigAb {"showHidden":true,"colors":true}
+ArrayBuffer {
+  [36m[Uint8Contents][39m: <00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+  byteLength: [33m60[39m
+}
+bigAb {"showHidden":true,"compact":true}
+ArrayBuffer {
+  [Uint8Contents]: <00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+  byteLength: 60 }
+bigAb {"showHidden":true,"compact":false}
+ArrayBuffer {
+  [Uint8Contents]: <00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+  byteLength: 60
+}
+bigAb {"showHidden":true,"depth":0}
+ArrayBuffer {
+  [Uint8Contents]: <00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+  byteLength: 60
+}
+bigAb {"showHidden":true,"sorted":true}
+ArrayBuffer {
+  [Uint8Contents]: <00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+  byteLength: 60
+}
+bigAb {"showHidden":true,"getters":true}
+ArrayBuffer {
+  [Uint8Contents]: <00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+  byteLength: 60
+}
+bigAb {"showHidden":true,"maxArrayLength":1}
+ArrayBuffer { [Uint8Contents]: <00 ... 59 more bytes>, byteLength: 60 }
+bigAb {"colors":true}
+ArrayBuffer {
+  [36m[Uint8Contents][39m: <00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+  byteLength: [33m60[39m
+}
+bigAb {"depth":0}
+ArrayBuffer {
+  [Uint8Contents]: <00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+  byteLength: 60
+}
+bigAb {"compact":false}
+ArrayBuffer {
+  [Uint8Contents]: <00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+  byteLength: 60
+}
+bigAb {"maxArrayLength":2}
+ArrayBuffer {
+  [Uint8Contents]: <00 00 ... 58 more bytes>,
+  byteLength: 60
+}
+bigAb {"showHidden":true,"breakLength":40}
+ArrayBuffer {
+  [Uint8Contents]: <00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+  byteLength: 60
+}
+bigAb {"sorted":true,"colors":true}
+ArrayBuffer {
+  [36m[Uint8Contents][39m: <00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+  byteLength: [33m60[39m
+}
+sab -
+SharedArrayBuffer { [Uint8Contents]: <00 00 00>, byteLength: 3 }
+sab {"showHidden":true}
+SharedArrayBuffer {
+  [Uint8Contents]: <00 00 00>,
+  byteLength: 3,
+  [byteLength]: [Getter],
+  [maxByteLength]: [Getter],
+  [growable]: [Getter],
+  [Symbol(Symbol.toStringTag)]: 'SharedArrayBuffer'
+}
+sab {"showHidden":true,"colors":true}
+SharedArrayBuffer {
+  [36m[Uint8Contents][39m: <00 00 00>,
+  byteLength: [33m3[39m,
+  [2m[byteLength]: [36m[Getter][39m[22m,
+  [2m[maxByteLength]: [36m[Getter][39m[22m,
+  [2m[growable]: [36m[Getter][39m[22m,
+  [2m[[32mSymbol(Symbol.toStringTag)[39m]: [32m'SharedArrayBuffer'[39m[22m
+}
+sab {"showHidden":true,"compact":true}
+SharedArrayBuffer {
+  [Uint8Contents]: <00 00 00>,
+  byteLength: 3,
+  [byteLength]: [Getter],
+  [maxByteLength]: [Getter],
+  [growable]: [Getter],
+  [Symbol(Symbol.toStringTag)]: 'SharedArrayBuffer' }
+sab {"showHidden":true,"compact":false}
+SharedArrayBuffer {
+  [Uint8Contents]: <00 00 00>,
+  byteLength: 3,
+  [byteLength]: [Getter],
+  [maxByteLength]: [Getter],
+  [growable]: [Getter],
+  [Symbol(Symbol.toStringTag)]: 'SharedArrayBuffer'
+}
+sab {"showHidden":true,"depth":0}
+SharedArrayBuffer {
+  [Uint8Contents]: <00 00 00>,
+  byteLength: 3,
+  [byteLength]: [Getter],
+  [maxByteLength]: [Getter],
+  [growable]: [Getter],
+  [Symbol(Symbol.toStringTag)]: 'SharedArrayBuffer'
+}
+sab {"showHidden":true,"sorted":true}
+SharedArrayBuffer {
+  [Symbol(Symbol.toStringTag)]: 'SharedArrayBuffer',
+  [Uint8Contents]: <00 00 00>,
+  [byteLength]: [Getter],
+  [growable]: [Getter],
+  [maxByteLength]: [Getter],
+  byteLength: 3
+}
+sab {"showHidden":true,"getters":true}
+SharedArrayBuffer {
+  [Uint8Contents]: <00 00 00>,
+  byteLength: 3,
+  [byteLength]: [Getter: 3],
+  [maxByteLength]: [Getter: 3],
+  [growable]: [Getter: false],
+  [Symbol(Symbol.toStringTag)]: 'SharedArrayBuffer'
+}
+sab {"showHidden":true,"maxArrayLength":1}
+SharedArrayBuffer {
+  [Uint8Contents]: <00 ... 2 more bytes>,
+  byteLength: 3,
+  [byteLength]: [Getter],
+  [maxByteLength]: [Getter],
+  [growable]: [Getter],
+  [Symbol(Symbol.toStringTag)]: 'SharedArrayBuffer'
+}
+sab {"colors":true}
+SharedArrayBuffer { [36m[Uint8Contents][39m: <00 00 00>, byteLength: [33m3[39m }
+sab {"depth":0}
+SharedArrayBuffer { [Uint8Contents]: <00 00 00>, byteLength: 3 }
+sab {"compact":false}
+SharedArrayBuffer {
+  [Uint8Contents]: <00 00 00>,
+  byteLength: 3
+}
+sab {"maxArrayLength":2}
+SharedArrayBuffer {
+  [Uint8Contents]: <00 00 ... 1 more byte>,
+  byteLength: 3
+}
+sab {"showHidden":true,"breakLength":40}
+SharedArrayBuffer {
+  [Uint8Contents]: <00 00 00>,
+  byteLength: 3,
+  [byteLength]: [Getter],
+  [maxByteLength]: [Getter],
+  [growable]: [Getter],
+  [Symbol(Symbol.toStringTag)]: 'SharedArrayBuffer'
+}
+sab {"sorted":true,"colors":true}
+SharedArrayBuffer { [36m[Uint8Contents][39m: <00 00 00>, byteLength: [33m3[39m }
+dv -
+DataView {
+  byteLength: 4,
+  byteOffset: 2,
+  buffer: ArrayBuffer {
+    [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+    byteLength: 8
+  }
+}
+dv {"showHidden":true}
+DataView {
+  byteLength: 4,
+  byteOffset: 2,
+  buffer: ArrayBuffer {
+    [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+    byteLength: 8
+  }
+}
+dv {"showHidden":true,"colors":true}
+DataView {
+  byteLength: [33m4[39m,
+  byteOffset: [33m2[39m,
+  buffer: ArrayBuffer {
+    [36m[Uint8Contents][39m: <01 02 03 fa ff 00 10 11>,
+    byteLength: [33m8[39m
+  }
+}
+dv {"showHidden":true,"compact":true}
+DataView {
+  byteLength: 4,
+  byteOffset: 2,
+  buffer: ArrayBuffer { [Uint8Contents]: <01 02 03 fa ff 00 10 11>, byteLength: 8 } }
+dv {"showHidden":true,"compact":false}
+DataView {
+  byteLength: 4,
+  byteOffset: 2,
+  buffer: ArrayBuffer {
+    [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+    byteLength: 8
+  }
+}
+dv {"showHidden":true,"depth":0}
+DataView { byteLength: 4, byteOffset: 2, buffer: [ArrayBuffer] }
+dv {"showHidden":true,"sorted":true}
+DataView {
+  buffer: ArrayBuffer {
+    [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+    byteLength: 8
+  },
+  byteLength: 4,
+  byteOffset: 2
+}
+dv {"showHidden":true,"getters":true}
+DataView {
+  byteLength: 4,
+  byteOffset: 2,
+  buffer: ArrayBuffer {
+    [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+    byteLength: 8
+  }
+}
+dv {"showHidden":true,"maxArrayLength":1}
+DataView {
+  byteLength: 4,
+  byteOffset: 2,
+  buffer: ArrayBuffer { [Uint8Contents]: <01 ... 7 more bytes>, byteLength: 8 }
+}
+dv {"colors":true}
+DataView {
+  byteLength: [33m4[39m,
+  byteOffset: [33m2[39m,
+  buffer: ArrayBuffer {
+    [36m[Uint8Contents][39m: <01 02 03 fa ff 00 10 11>,
+    byteLength: [33m8[39m
+  }
+}
+dv {"depth":0}
+DataView { byteLength: 4, byteOffset: 2, buffer: [ArrayBuffer] }
+dv {"compact":false}
+DataView {
+  byteLength: 4,
+  byteOffset: 2,
+  buffer: ArrayBuffer {
+    [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+    byteLength: 8
+  }
+}
+dv {"maxArrayLength":2}
+DataView {
+  byteLength: 4,
+  byteOffset: 2,
+  buffer: ArrayBuffer {
+    [Uint8Contents]: <01 02 ... 6 more bytes>,
+    byteLength: 8
+  }
+}
+dv {"showHidden":true,"breakLength":40}
+DataView {
+  byteLength: 4,
+  byteOffset: 2,
+  buffer: ArrayBuffer {
+    [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+    byteLength: 8
+  }
+}
+dv {"sorted":true,"colors":true}
+DataView {
+  buffer: ArrayBuffer {
+    [36m[Uint8Contents][39m: <01 02 03 fa ff 00 10 11>,
+    byteLength: [33m8[39m
+  },
+  byteLength: [33m4[39m,
+  byteOffset: [33m2[39m
+}
+re -
+/a(b)+c/gi
+re {"showHidden":true}
+/a(b)+c/gi { [lastIndex]: 0 }
+re {"showHidden":true,"colors":true}
+/a(b)+c/gi { [lastIndex]: [33m0[39m }
+re {"showHidden":true,"compact":true}
+{ /a(b)+c/gi [lastIndex]: 0 }
+re {"showHidden":true,"compact":false}
+/a(b)+c/gi {
+  [lastIndex]: 0
+}
+re {"showHidden":true,"depth":0}
+/a(b)+c/gi { [lastIndex]: 0 }
+re {"showHidden":true,"sorted":true}
+/a(b)+c/gi { [lastIndex]: 0 }
+re {"showHidden":true,"getters":true}
+/a(b)+c/gi { [lastIndex]: 0 }
+re {"showHidden":true,"maxArrayLength":1}
+/a(b)+c/gi { [lastIndex]: 0 }
+re {"colors":true}
+[31m/a(b)+c/gi[39m
+re {"depth":0}
+/a(b)+c/gi
+re {"compact":false}
+/a(b)+c/gi
+re {"maxArrayLength":2}
+/a(b)+c/gi
+re {"showHidden":true,"breakLength":40}
+/a(b)+c/gi { [lastIndex]: 0 }
+re {"sorted":true,"colors":true}
+[31m/a(b)+c/gi[39m
+reProps -
+/x/y { extra: 'e' }
+reProps {"showHidden":true}
+/x/y { [lastIndex]: 3, extra: 'e' }
+reProps {"showHidden":true,"colors":true}
+/x/y { [lastIndex]: [33m3[39m, extra: [32m'e'[39m }
+reProps {"showHidden":true,"compact":true}
+{ /x/y [lastIndex]: 3, extra: 'e' }
+reProps {"showHidden":true,"compact":false}
+/x/y {
+  [lastIndex]: 3,
+  extra: 'e'
+}
+reProps {"showHidden":true,"depth":0}
+/x/y { [lastIndex]: 3, extra: 'e' }
+reProps {"showHidden":true,"sorted":true}
+/x/y { [lastIndex]: 3, extra: 'e' }
+reProps {"showHidden":true,"getters":true}
+/x/y { [lastIndex]: 3, extra: 'e' }
+reProps {"showHidden":true,"maxArrayLength":1}
+/x/y { [lastIndex]: 3, extra: 'e' }
+reProps {"colors":true}
+/x/y { extra: [32m'e'[39m }
+reProps {"depth":0}
+/x/y { extra: 'e' }
+reProps {"compact":false}
+/x/y {
+  extra: 'e'
+}
+reProps {"maxArrayLength":2}
+/x/y { extra: 'e' }
+reProps {"showHidden":true,"breakLength":40}
+/x/y {
+  [lastIndex]: 3,
+  extra: 'e'
+}
+reProps {"sorted":true,"colors":true}
+/x/y { extra: [32m'e'[39m }
+mapIt -
+[Map Entries] { [ 1, 'a' ], [ 2, 'b' ] }
+mapIt {"showHidden":true}
+[Map Entries] {
+  [ 1, 'a' ],
+  [ 2, 'b' ],
+  [Symbol(Symbol.toStringTag)]: 'Map Iterator'
+}
+mapIt {"showHidden":true,"colors":true}
+[Map Entries] {
+  [ [33m1[39m, [32m'a'[39m ],
+  [ [33m2[39m, [32m'b'[39m ],
+  [2m[[32mSymbol(Symbol.toStringTag)[39m]: [32m'Map Iterator'[39m[22m
+}
+mapIt {"showHidden":true,"compact":true}
+[Map Entries] { [ 1, 'a' ], [ 2, 'b' ], [Symbol(Symbol.toStringTag)]: 'Map Iterator' }
+mapIt {"showHidden":true,"compact":false}
+[Map Entries] {
+  [
+    1,
+    'a'
+  ],
+  [
+    2,
+    'b'
+  ],
+  [Symbol(Symbol.toStringTag)]: 'Map Iterator'
+}
+mapIt {"showHidden":true,"depth":0}
+[Map Entries] {
+  [ 1, 'a' ],
+  [ 2, 'b' ],
+  [Symbol(Symbol.toStringTag)]: 'Map Iterator'
+}
+mapIt {"showHidden":true,"sorted":true}
+[Map Entries] {
+  [ 1, 'a' ],
+  [ 2, 'b' ],
+  [Symbol(Symbol.toStringTag)]: 'Map Iterator'
+}
+mapIt {"showHidden":true,"getters":true}
+[Map Entries] {
+  [ 1, 'a' ],
+  [ 2, 'b' ],
+  [Symbol(Symbol.toStringTag)]: 'Map Iterator'
+}
+mapIt {"showHidden":true,"maxArrayLength":1}
+[Map Entries] {
+  [ 1, 'a' ],
+  ... 1 more item,
+  [Symbol(Symbol.toStringTag)]: 'Map Iterator'
+}
+mapIt {"colors":true}
+[Map Entries] { [ [33m1[39m, [32m'a'[39m ], [ [33m2[39m, [32m'b'[39m ] }
+mapIt {"depth":0}
+[Map Entries] { [ 1, 'a' ], [ 2, 'b' ] }
+mapIt {"compact":false}
+[Map Entries] {
+  [
+    1,
+    'a'
+  ],
+  [
+    2,
+    'b'
+  ]
+}
+mapIt {"maxArrayLength":2}
+[Map Entries] { [ 1, 'a' ], [ 2, 'b' ] }
+mapIt {"showHidden":true,"breakLength":40}
+[Map Entries] {
+  [ 1, 'a' ],
+  [ 2, 'b' ],
+  [Symbol(Symbol.toStringTag)]: 'Map Iterator'
+}
+mapIt {"sorted":true,"colors":true}
+[Map Entries] { [ [33m1[39m, [32m'a'[39m ], [ [33m2[39m, [32m'b'[39m ] }
+mapKeys -
+[Map Iterator] { 1 }
+mapKeys {"showHidden":true}
+[Map Iterator] { 1, [Symbol(Symbol.toStringTag)]: 'Map Iterator' }
+mapKeys {"showHidden":true,"colors":true}
+[Map Iterator] { [33m1[39m, [2m[[32mSymbol(Symbol.toStringTag)[39m]: [32m'Map Iterator'[39m[22m }
+mapKeys {"showHidden":true,"compact":true}
+[Map Iterator] { 1, [Symbol(Symbol.toStringTag)]: 'Map Iterator' }
+mapKeys {"showHidden":true,"compact":false}
+[Map Iterator] {
+  1,
+  [Symbol(Symbol.toStringTag)]: 'Map Iterator'
+}
+mapKeys {"showHidden":true,"depth":0}
+[Map Iterator] { 1, [Symbol(Symbol.toStringTag)]: 'Map Iterator' }
+mapKeys {"showHidden":true,"sorted":true}
+[Map Iterator] { 1, [Symbol(Symbol.toStringTag)]: 'Map Iterator' }
+mapKeys {"showHidden":true,"getters":true}
+[Map Iterator] { 1, [Symbol(Symbol.toStringTag)]: 'Map Iterator' }
+mapKeys {"showHidden":true,"maxArrayLength":1}
+[Map Iterator] { 1, [Symbol(Symbol.toStringTag)]: 'Map Iterator' }
+mapKeys {"colors":true}
+[Map Iterator] { [33m1[39m }
+mapKeys {"depth":0}
+[Map Iterator] { 1 }
+mapKeys {"compact":false}
+[Map Iterator] {
+  1
+}
+mapKeys {"maxArrayLength":2}
+[Map Iterator] { 1 }
+mapKeys {"showHidden":true,"breakLength":40}
+[Map Iterator] {
+  1,
+  [Symbol(Symbol.toStringTag)]: 'Map Iterator'
+}
+mapKeys {"sorted":true,"colors":true}
+[Map Iterator] { [33m1[39m }
+setIt -
+[Set Iterator] { 1, 2, 3 }
+setIt {"showHidden":true}
+[Set Iterator] {
+  1,
+  2,
+  3,
+  [Symbol(Symbol.toStringTag)]: 'Set Iterator'
+}
+setIt {"showHidden":true,"colors":true}
+[Set Iterator] {
+  [33m1[39m,
+  [33m2[39m,
+  [33m3[39m,
+  [2m[[32mSymbol(Symbol.toStringTag)[39m]: [32m'Set Iterator'[39m[22m
+}
+setIt {"showHidden":true,"compact":true}
+[Set Iterator] { 1, 2, 3, [Symbol(Symbol.toStringTag)]: 'Set Iterator' }
+setIt {"showHidden":true,"compact":false}
+[Set Iterator] {
+  1,
+  2,
+  3,
+  [Symbol(Symbol.toStringTag)]: 'Set Iterator'
+}
+setIt {"showHidden":true,"depth":0}
+[Set Iterator] {
+  1,
+  2,
+  3,
+  [Symbol(Symbol.toStringTag)]: 'Set Iterator'
+}
+setIt {"showHidden":true,"sorted":true}
+[Set Iterator] {
+  1,
+  2,
+  3,
+  [Symbol(Symbol.toStringTag)]: 'Set Iterator'
+}
+setIt {"showHidden":true,"getters":true}
+[Set Iterator] {
+  1,
+  2,
+  3,
+  [Symbol(Symbol.toStringTag)]: 'Set Iterator'
+}
+setIt {"showHidden":true,"maxArrayLength":1}
+[Set Iterator] {
+  1,
+  ... 2 more items,
+  [Symbol(Symbol.toStringTag)]: 'Set Iterator'
+}
+setIt {"colors":true}
+[Set Iterator] { [33m1[39m, [33m2[39m, [33m3[39m }
+setIt {"depth":0}
+[Set Iterator] { 1, 2, 3 }
+setIt {"compact":false}
+[Set Iterator] {
+  1,
+  2,
+  3
+}
+setIt {"maxArrayLength":2}
+[Set Iterator] { 1, 2, ... 1 more item }
+setIt {"showHidden":true,"breakLength":40}
+[Set Iterator] {
+  1,
+  2,
+  3,
+  [Symbol(Symbol.toStringTag)]: 'Set Iterator'
+}
+setIt {"sorted":true,"colors":true}
+[Set Iterator] { [33m1[39m, [33m2[39m, [33m3[39m }
+arrIt -
+Object [Array Iterator] {}
+arrIt {"showHidden":true}
+Object [Array Iterator] {
+  [Symbol(Symbol.toStringTag)]: 'Array Iterator'
+}
+arrIt {"showHidden":true,"colors":true}
+Object [Array Iterator] {
+  [2m[[32mSymbol(Symbol.toStringTag)[39m]: [32m'Array Iterator'[39m[22m
+}
+arrIt {"showHidden":true,"compact":true}
+Object [Array Iterator] { [Symbol(Symbol.toStringTag)]: 'Array Iterator' }
+arrIt {"showHidden":true,"compact":false}
+Object [Array Iterator] {
+  [Symbol(Symbol.toStringTag)]: 'Array Iterator'
+}
+arrIt {"showHidden":true,"depth":0}
+Object [Array Iterator] {
+  [Symbol(Symbol.toStringTag)]: 'Array Iterator'
+}
+arrIt {"showHidden":true,"sorted":true}
+Object [Array Iterator] {
+  [Symbol(Symbol.toStringTag)]: 'Array Iterator'
+}
+arrIt {"showHidden":true,"getters":true}
+Object [Array Iterator] {
+  [Symbol(Symbol.toStringTag)]: 'Array Iterator'
+}
+arrIt {"showHidden":true,"maxArrayLength":1}
+Object [Array Iterator] {
+  [Symbol(Symbol.toStringTag)]: 'Array Iterator'
+}
+arrIt {"colors":true}
+Object [Array Iterator] {}
+arrIt {"depth":0}
+Object [Array Iterator] {}
+arrIt {"compact":false}
+Object [Array Iterator] {}
+arrIt {"maxArrayLength":2}
+Object [Array Iterator] {}
+arrIt {"showHidden":true,"breakLength":40}
+Object [Array Iterator] {
+  [Symbol(Symbol.toStringTag)]: 'Array Iterator'
+}
+arrIt {"sorted":true,"colors":true}
+Object [Array Iterator] {}
+strIt -
+Object [String Iterator] {}
+strIt {"showHidden":true}
+Object [String Iterator] {
+  [Symbol(Symbol.toStringTag)]: 'String Iterator'
+}
+strIt {"showHidden":true,"colors":true}
+Object [String Iterator] {
+  [2m[[32mSymbol(Symbol.toStringTag)[39m]: [32m'String Iterator'[39m[22m
+}
+strIt {"showHidden":true,"compact":true}
+Object [String Iterator] { [Symbol(Symbol.toStringTag)]: 'String Iterator' }
+strIt {"showHidden":true,"compact":false}
+Object [String Iterator] {
+  [Symbol(Symbol.toStringTag)]: 'String Iterator'
+}
+strIt {"showHidden":true,"depth":0}
+Object [String Iterator] {
+  [Symbol(Symbol.toStringTag)]: 'String Iterator'
+}
+strIt {"showHidden":true,"sorted":true}
+Object [String Iterator] {
+  [Symbol(Symbol.toStringTag)]: 'String Iterator'
+}
+strIt {"showHidden":true,"getters":true}
+Object [String Iterator] {
+  [Symbol(Symbol.toStringTag)]: 'String Iterator'
+}
+strIt {"showHidden":true,"maxArrayLength":1}
+Object [String Iterator] {
+  [Symbol(Symbol.toStringTag)]: 'String Iterator'
+}
+strIt {"colors":true}
+Object [String Iterator] {}
+strIt {"depth":0}
+Object [String Iterator] {}
+strIt {"compact":false}
+Object [String Iterator] {}
+strIt {"maxArrayLength":2}
+Object [String Iterator] {}
+strIt {"showHidden":true,"breakLength":40}
+Object [String Iterator] {
+  [Symbol(Symbol.toStringTag)]: 'String Iterator'
+}
+strIt {"sorted":true,"colors":true}
+Object [String Iterator] {}
+emptyIt -
+[Set Iterator] {  }
+emptyIt {"showHidden":true}
+[Set Iterator] { [Symbol(Symbol.toStringTag)]: 'Set Iterator' }
+emptyIt {"showHidden":true,"colors":true}
+[Set Iterator] { [2m[[32mSymbol(Symbol.toStringTag)[39m]: [32m'Set Iterator'[39m[22m }
+emptyIt {"showHidden":true,"compact":true}
+[Set Iterator] { [Symbol(Symbol.toStringTag)]: 'Set Iterator' }
+emptyIt {"showHidden":true,"compact":false}
+[Set Iterator] {
+  [Symbol(Symbol.toStringTag)]: 'Set Iterator'
+}
+emptyIt {"showHidden":true,"depth":0}
+[Set Iterator] { [Symbol(Symbol.toStringTag)]: 'Set Iterator' }
+emptyIt {"showHidden":true,"sorted":true}
+[Set Iterator] { [Symbol(Symbol.toStringTag)]: 'Set Iterator' }
+emptyIt {"showHidden":true,"getters":true}
+[Set Iterator] { [Symbol(Symbol.toStringTag)]: 'Set Iterator' }
+emptyIt {"showHidden":true,"maxArrayLength":1}
+[Set Iterator] { [Symbol(Symbol.toStringTag)]: 'Set Iterator' }
+emptyIt {"colors":true}
+[Set Iterator] {  }
+emptyIt {"depth":0}
+[Set Iterator] {  }
+emptyIt {"compact":false}
+[Set Iterator] {
+  
+}
+emptyIt {"maxArrayLength":2}
+[Set Iterator] {  }
+emptyIt {"showHidden":true,"breakLength":40}
+[Set Iterator] {
+  [Symbol(Symbol.toStringTag)]: 'Set Iterator'
+}
+emptyIt {"sorted":true,"colors":true}
+[Set Iterator] {  }
+{
+  f: [Function: f] { [length]: 2, [name]: 'f', [prototype]: [Object] },
+  af: [AsyncFunction: af] {
+    [length]: 0,
+    [name]: 'af',
+    [Symbol(Symbol.toStringTag)]: 'AsyncFunction'
+  },
+  gf: [GeneratorFunction: gf] {
+    [length]: 0,
+    [name]: 'gf',
+    [prototype]: Object [Generator] {},
+    [Symbol(Symbol.toStringTag)]: 'GeneratorFunction'
+  },
+  agf: [AsyncGeneratorFunction: agf] {
+    [length]: 0,
+    [name]: 'agf',
+    [prototype]: Object [AsyncGenerator] {},
+    [Symbol(Symbol.toStringTag)]: 'AsyncGeneratorFunction'
+  },
+  arrow: [Function: arrow] { [length]: 0, [name]: 'arrow' },
+  strictFn: [Function: s] { [length]: 1, [name]: 's', [prototype]: [Object] },
+  withProps: [Function: f] {
+    [length]: 2,
+    [name]: 'f',
+    [prototype]: [Object],
+    a: 1,
+    [hidden]: 'h'
+  },
+  A: [class A] {
+    [length]: 0,
+    [name]: 'A',
+    [prototype]: [Object],
+    [s]: [Function]
+  },
+  B: [class B extends A] { [length]: 0, [name]: 'B', [prototype]: [A] },
+  bound: [Function: bound f] { [length]: 2, [name]: 'bound f' },
+  max: [Function: max] { [length]: 2, [name]: 'max' },
+  a: A { x: 1, [g]: [Getter], data: [ 1, 2, [length]: 2 ] },
+  b: B {
+    x: 1,
+    y: [Object],
+    [h]: [Getter/Setter],
+    [g]: [Getter],
+    data: [ 1, 2, [length]: 2 ]
+  },
+  c: C {
+    x: 1,
+    y: [Object],
+    [Symbol(cs)]: 'sym',
+    [h]: [Getter/Setter],
+    [g]: [Getter],
+    data: [ 1, 2, [length]: 2 ]
+  },
+  e: E { x: 1, y: [Object], deep: 'e', [Symbol(cs)]: 'sym' },
+  mymap: MyMap(1) [Map] { 1 => 2, extra: 1 },
+  myarr: MyArr(2) [ 1, 2, [length]: 2 ],
+  fromProto: { own: 2, inherited: 1, acc: [Getter] },
+  nullObj: Object <[Object: null prototype]> {},
+  err: Error: boom
+      at x (/a.js:1:1) {
+    [stack]: [Getter/Setter],
+    [message]: 'boom'
+  },
+  terr: TypeError: bad
+      at y (/b.js:2:2) {
+    [stack]: [Getter/Setter],
+    [message]: 'bad',
+    code: 'E_X'
+  },
+  merr: MyErr [Error]: mine
+      at z (/c.js:3:3) {
+    [stack]: [Getter/Setter],
+    [message]: 'mine'
+  },
+  u8: Uint8Array(3) [
+    1,
+    2,
+    3,
+    [BYTES_PER_ELEMENT]: 1,
+    [length]: 3,
+    [byteLength]: 3,
+    [byteOffset]: 0,
+    [buffer]: ArrayBuffer { byteLength: 3 }
+  ],
+  f64: Float64Array(2) [
+    1.5,
+    -2,
+    [BYTES_PER_ELEMENT]: 8,
+    [length]: 2,
+    [byteLength]: 16,
+    [byteOffset]: 0,
+    [buffer]: ArrayBuffer { byteLength: 16 }
+  ],
+  big: BigInt64Array(2) [
+    1n,
+    -2n,
+    [BYTES_PER_ELEMENT]: 8,
+    [length]: 2,
+    [byteLength]: 16,
+    [byteOffset]: 0,
+    [buffer]: ArrayBuffer { byteLength: 16 }
+  ],
+  emptyU16: Uint16Array(0) [
+    [BYTES_PER_ELEMENT]: 2,
+    [length]: 0,
+    [byteLength]: 0,
+    [byteOffset]: 0,
+    [buffer]: ArrayBuffer { byteLength: 0 }
+  ],
+  sub: Uint8Array(3) [
+    3,
+    250,
+    255,
+    [BYTES_PER_ELEMENT]: 1,
+    [length]: 3,
+    [byteLength]: 3,
+    [byteOffset]: 2,
+    [buffer]: ArrayBuffer { byteLength: 8 }
+  ],
+  wm: WeakMap { [Array] => [Object], [Object] => 'one', [Object] => 3 },
+  ws: WeakSet { [Array], [Object] },
+  emptyWm: WeakMap {  },
+  emptyWs: WeakSet {  },
+  ab: ArrayBuffer {
+    [Uint8Contents]: <01 02 03 fa ff 00 10 11>,
+    byteLength: 8
+  },
+  bigAb: ArrayBuffer {
+    [Uint8Contents]: <00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+    byteLength: 60
+  },
+  sab: SharedArrayBuffer {
+    [Uint8Contents]: <00 00 00>,
+    byteLength: 3,
+    [byteLength]: [Getter],
+    [maxByteLength]: [Getter],
+    [growable]: [Getter],
+    [Symbol(Symbol.toStringTag)]: 'SharedArrayBuffer'
+  },
+  dv: DataView { byteLength: 4, byteOffset: 2, buffer: [ArrayBuffer] },
+  re: /a(b)+c/gi { [lastIndex]: 0 },
+  reProps: /x/y { [lastIndex]: 3, extra: 'e' },
+  mapIt: [Map Entries] {
+    [ 1, 'a' ],
+    [ 2, 'b' ],
+    [Symbol(Symbol.toStringTag)]: 'Map Iterator'
+  },
+  mapKeys: [Map Iterator] { 1, [Symbol(Symbol.toStringTag)]: 'Map Iterator' },
+  setIt: [Set Iterator] {
+    1,
+    2,
+    3,
+    [Symbol(Symbol.toStringTag)]: 'Set Iterator'
+  },
+  arrIt: Object [Array Iterator] {
+    [Symbol(Symbol.toStringTag)]: 'Array Iterator'
+  },
+  strIt: Object [String Iterator] {
+    [Symbol(Symbol.toStringTag)]: 'String Iterator'
+  },
+  emptyIt: [Set Iterator] { [Symbol(Symbol.toStringTag)]: 'Set Iterator' }
+}
+{
+  f: <ref *1> [Function: f] { [length]: 2, [name]: 'f', [prototype]: { [constructor]: [Circular *1] } },
+  af: [AsyncFunction: af] { [length]: 0, [name]: 'af', [Symbol(Symbol.toStringTag)]: 'AsyncFunction' },
+  gf: [GeneratorFunction: gf] {
+    [length]: 0,
+    [name]: 'gf',
+    [prototype]: Object [Generator] { [Symbol(Symbol.toStringTag)]: 'Generator' },
+    [Symbol(Symbol.toStringTag)]: 'GeneratorFunction'
+  },
+  agf: [AsyncGeneratorFunction: agf] {
+    [length]: 0,
+    [name]: 'agf',
+    [prototype]: Object [AsyncGenerator] { [Symbol(Symbol.toStringTag)]: 'AsyncGenerator' },
+    [Symbol(Symbol.toStringTag)]: 'AsyncGeneratorFunction'
+  },
+  arrow: [Function: arrow] { [length]: 0, [name]: 'arrow' },
+  strictFn: <ref *2> [Function: s] { [length]: 1, [name]: 's', [prototype]: { [constructor]: [Circular *2] } },
+  withProps: <ref *3> [Function: f] {
+    [length]: 2,
+    [name]: 'f',
+    [prototype]: { [constructor]: [Circular *3] },
+    a: 1,
+    [hidden]: 'h'
+  },
+  A: <ref *4> [class A] {
+    [length]: 0,
+    [name]: 'A',
+    [prototype]: {
+      [constructor]: [Circular *4],
+      [m]: [Function: m] { [length]: 0, [name]: 'm' },
+      [g]: [Getter],
+      data: [ 1, 2, [length]: 2 ]
+    },
+    [s]: [Function: s] { [length]: 0, [name]: 's' }
+  },
+  B: <ref *5> [class B extends A] {
+    [length]: 0,
+    [name]: 'B',
+    [prototype]: A {
+      [constructor]: [Circular *5],
+      [n]: [Function: n] { [length]: 0, [name]: 'n' },
+      [h]: [Getter/Setter],
+      [g]: [Getter],
+      data: [ 1, 2, [length]: 2 ]
+    }
+  },
+  bound: [Function: bound f] { [length]: 2, [name]: 'bound f' },
+  max: [Function: max] { [length]: 2, [name]: 'max' },
+  a: A { x: 1, [g]: [Getter], data: [ 1, 2, [length]: 2 ] },
+  b: B { x: 1, y: { z: 2 }, [h]: [Getter/Setter], [g]: [Getter], data: [ 1, 2, [length]: 2 ] },
+  c: C {
+    x: 1,
+    y: { z: 2 },
+    [Symbol(cs)]: 'sym',
+    [h]: [Getter/Setter],
+    [g]: [Getter],
+    data: [ 1, 2, [length]: 2 ]
+  },
+  e: E { x: 1, y: { z: 2 }, deep: 'e', [Symbol(cs)]: 'sym' },
+  mymap: MyMap(1) [Map] { 1 => 2, extra: 1 },
+  myarr: MyArr(2) [ 1, 2, [length]: 2 ],
+  fromProto: { own: 2, inherited: 1, acc: [Getter] },
+  nullObj: Object <[Object: null prototype]> {},
+  err: Error: boom
+      at x (/a.js:1:1) {
+    [stack]: [Getter/Setter],
+    [message]: 'boom'
+  },
+  terr: TypeError: bad
+      at y (/b.js:2:2) {
+    [stack]: [Getter/Setter],
+    [message]: 'bad',
+    code: 'E_X'
+  },
+  merr: MyErr [Error]: mine
+      at z (/c.js:3:3) {
+    [stack]: [Getter/Setter],
+    [message]: 'mine'
+  },
+  u8: Uint8Array(3) [
+    1,
+    2,
+    3,
+    [BYTES_PER_ELEMENT]: 1,
+    [length]: 3,
+    [byteLength]: 3,
+    [byteOffset]: 0,
+    [buffer]: ArrayBuffer { byteLength: 3 }
+  ],
+  f64: Float64Array(2) [
+    1.5,
+    -2,
+    [BYTES_PER_ELEMENT]: 8,
+    [length]: 2,
+    [byteLength]: 16,
+    [byteOffset]: 0,
+    [buffer]: ArrayBuffer { byteLength: 16 }
+  ],
+  big: BigInt64Array(2) [
+    1n,
+    -2n,
+    [BYTES_PER_ELEMENT]: 8,
+    [length]: 2,
+    [byteLength]: 16,
+    [byteOffset]: 0,
+    [buffer]: ArrayBuffer { byteLength: 16 }
+  ],
+  emptyU16: Uint16Array(0) [
+    [BYTES_PER_ELEMENT]: 2,
+    [length]: 0,
+    [byteLength]: 0,
+    [byteOffset]: 0,
+    [buffer]: ArrayBuffer { byteLength: 0 }
+  ],
+  sub: Uint8Array(3) [
+    3,
+    250,
+    255,
+    [BYTES_PER_ELEMENT]: 1,
+    [length]: 3,
+    [byteLength]: 3,
+    [byteOffset]: 2,
+    [buffer]: ArrayBuffer { byteLength: 8 }
+  ],
+  wm: WeakMap { [ 2, [length]: 1 ] => { v: 2 }, { k: 1 } => 'one', { k: 3 } => 3 },
+  ws: WeakSet { [ 2, [length]: 1 ], { k: 1 } },
+  emptyWm: WeakMap {  },
+  emptyWs: WeakSet {  },
+  ab: ArrayBuffer { [Uint8Contents]: <01 02 03 fa ff 00 10 11>, byteLength: 8 },
+  bigAb: ArrayBuffer {
+    [Uint8Contents]: <00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+    byteLength: 60
+  },
+  sab: SharedArrayBuffer {
+    [Uint8Contents]: <00 00 00>,
+    byteLength: 3,
+    [byteLength]: [Getter],
+    [maxByteLength]: [Getter],
+    [growable]: [Getter],
+    [Symbol(Symbol.toStringTag)]: 'SharedArrayBuffer'
+  },
+  dv: DataView {
+    byteLength: 4,
+    byteOffset: 2,
+    buffer: ArrayBuffer { [Uint8Contents]: <01 02 03 fa ff 00 10 11>, byteLength: 8 }
+  },
+  re: /a(b)+c/gi { [lastIndex]: 0 },
+  reProps: /x/y { [lastIndex]: 3, extra: 'e' },
+  mapIt: [Map Entries] { [ 1, 'a' ], [ 2, 'b' ], [Symbol(Symbol.toStringTag)]: 'Map Iterator' },
+  mapKeys: [Map Iterator] { 1, [Symbol(Symbol.toStringTag)]: 'Map Iterator' },
+  setIt: [Set Iterator] { 1, 2, 3, [Symbol(Symbol.toStringTag)]: 'Set Iterator' },
+  arrIt: Object [Array Iterator] { [Symbol(Symbol.toStringTag)]: 'Array Iterator' },
+  strIt: Object [String Iterator] { [Symbol(Symbol.toStringTag)]: 'String Iterator' },
+  emptyIt: [Set Iterator] { [Symbol(Symbol.toStringTag)]: 'Set Iterator' }
+}
+[
+  A { x: [33m1[39m, [2m[g]: [36m[Getter][39m[22m, [2mdata: [ [33m1[39m, [33m2[39m, [length]: [33m2[39m ][22m },
+  B {
+    x: [33m1[39m,
+    y: { z: [33m2[39m },
+    [2m[h]: [36m[Getter/Setter][39m[22m,
+    [2m[g]: [36m[Getter][39m[22m,
+    [2mdata: [ [33m1[39m, [33m2[39m, [length]: [33m2[39m ][22m
+  },
+  [
+    ArrayBuffer {
+      [36m[Uint8Contents][39m: <01 02 03 fa ff 00 10 11>,
+      byteLength: [33m8[39m
+    },
+    DataView { byteLength: [33m4[39m, byteOffset: [33m2[39m, buffer: [36m[ArrayBuffer][39m },
+    [length]: [33m2[39m
+  ],
+  [length]: [33m3[39m
+]
+{
+  wm: WeakMap {
+    [ 2, [length]: 1 ] => { v: 2 },
+    { k: 1 } => 'one',
+    { k: 3 } => 3
+  },
+  ws: WeakSet { [ 2, [length]: 1 ], { k: 1 } }
+}
+Map(1) {
+  [31m/a(b)+c/gi[39m => ArrayBuffer {
+    [36m[Uint8Contents][39m: <01 02 03 fa ff 00 10 11>,
+    byteLength: [33m8[39m
+  }
+}

@@ -145,6 +145,38 @@ fn probes(interp: &mut Interp) -> NanBox {
     interp
         .realm_mut()
         .set_property(nat, "iteratorPreview", preview);
+    // (Whether a function is one V8 gives own `arguments` / `caller`: an
+    // ordinary, source-declared, sloppy-mode one.)
+    let legacy = interp.register_fn("legacyFn", 1, |cx, _this, args| {
+        let v = args.first().copied().unwrap_or_else(NanBox::undefined);
+        let interp = cx.interp_mut();
+        let yes = v.as_handle().map(Handle::from_raw).is_some_and(|h| {
+            interp.realm().type_of_value(v) == "function" && interp.is_legacy_fn(h)
+        });
+        Ok(NanBox::boolean(yes))
+    });
+    interp.realm_mut().set_property(nat, "legacyFn", legacy);
+    // (A WeakMap's live entries as `[k1, v1, k2, v2, ...]`, a WeakSet's as
+    // `[v1, v2, ...]`.)
+    let weak = interp.register_fn("weakEntries", 1, |cx, _this, args| {
+        let v = args.first().copied().unwrap_or_else(NanBox::undefined);
+        let realm = cx.interp_mut().realm();
+        let mut items = Vec::new();
+        if let Some(h) = v.as_handle().map(Handle::from_raw)
+            && realm.collection_is_weak(h)
+            && let (Some(set), Some(entries)) =
+                (realm.collection_is_set(h), realm.collection_entries(h))
+        {
+            for (k, val) in entries {
+                items.push(k);
+                if !set {
+                    items.push(val);
+                }
+            }
+        }
+        Ok(cx.new_array(items))
+    });
+    interp.realm_mut().set_property(nat, "weakEntries", weak);
     let mut state = super::inspect_fast::FastState::default();
     let fast = interp.register_fn("fast", 4, move |cx, _this, args| {
         Ok(super::inspect_fast::fast(cx, &mut state, args))

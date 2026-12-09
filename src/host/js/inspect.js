@@ -400,6 +400,20 @@
     'Date', 'Promise', 'RegExp', 'Error', 'Map', 'Set', 'WeakMap', 'WeakSet',
     'ArrayBuffer', 'DataView', 'BigInt'].forEach(function (n) { builtinNames[n] = true; });
 
+  // The constructor names `showHidden`'s listing of prototype properties
+  // stops at (Node's `builtInObjects`: the globals V8 had when Node
+  // started, as Node 22 names them — a fixed list, so classes a program
+  // defines are never among them).
+  var protoStops = { __proto__: null };
+  ['AggregateError', 'Array', 'ArrayBuffer', 'Atomics', 'BigInt', 'BigInt64Array',
+    'BigUint64Array', 'Boolean', 'DataView', 'Date', 'Error', 'EvalError',
+    'FinalizationRegistry', 'Float32Array', 'Float64Array', 'Function', 'Infinity',
+    'Int16Array', 'Int32Array', 'Int8Array', 'Intl', 'JSON', 'Map', 'Math', 'NaN',
+    'Number', 'Object', 'Promise', 'Proxy', 'RangeError', 'ReferenceError', 'Reflect',
+    'RegExp', 'Set', 'String', 'Symbol', 'SyntaxError', 'TypeError', 'URIError',
+    'Uint16Array', 'Uint32Array', 'Uint8Array', 'Uint8ClampedArray', 'WeakMap',
+    'WeakRef', 'WeakSet'].forEach(function (n) { protoStops[n] = true; });
+
   // (A `DOMException` is no native error to V8: once its prototype is
   // gone it prints as an object, named by its class — a subclass's
   // instance as an `Object`.)
@@ -414,7 +428,10 @@
     try { return v instanceof Error; } catch (e) { return false; }
   }
 
-  function getConstructorName(obj, ctx, recurseTimes) {
+  // `protoProps` (an array, under `showHidden`): where the constructor is
+  // found past the first prototype, or names no builtin, the properties of
+  // the prototypes on the way are added to it (`addPrototypeProperties`).
+  function getConstructorName(obj, ctx, recurseTimes, protoProps) {
     // Fast path: a plain object or array whose prototype is the intrinsic
     // one, with that prototype's `constructor` untouched.
     var p0 = getProto(obj);
@@ -429,6 +446,9 @@
       var desc = getOwnDesc(obj, 'constructor');
       if (desc !== undefined && typeof desc.value === 'function' && desc.value.name !== '' &&
           isInstance(start, desc.value)) {
+        if (protoProps !== undefined && (first !== obj || !protoStops[desc.value.name])) {
+          addPrototypeProperties(ctx, start, first || start, recurseTimes, protoProps);
+        }
         return String(desc.value.name);
       }
       obj = getProto(obj);
@@ -440,11 +460,44 @@
     var protoName = getConstructorName(first, ctx, recurseTimes + 1);
     if (protoName === null) {
       return res + ' <' + inspect(first, {
-        customInspect: false, depth: -1, colors: false, compact: ctx.compact,
+        customInspect: false, depth: -1, colors: ctx.colors, compact: ctx.compact,
         breakLength: ctx.breakLength,
       }) + '>';
     }
     return res + ' <' + protoName + '>';
+  }
+  // The non-function properties of up to three prototypes of `main` from
+  // `obj` (stopping at a builtin's), but `constructor` and the keys `main`
+  // or a nearer prototype has, formatted into `output` (faint under
+  // `colors`).
+  function addPrototypeProperties(ctx, main, obj, recurseTimes, output) {
+    var depth = 0;
+    var keys;
+    var keySet;
+    do {
+      if (depth !== 0 || main === obj) {
+        obj = getProto(obj);
+        if (obj === null) return;
+        var d = getOwnDesc(obj, 'constructor');
+        if (d !== undefined && typeof d.value === 'function' && protoStops[d.value.name]) return;
+      }
+      if (depth === 0) {
+        keySet = new Set();
+      } else {
+        for (var j = 0; j < keys.length; j++) keySet.add(keys[j]);
+      }
+      keys = getOwnNames(obj).concat(getOwnSymbols(obj));
+      ctx.seen.push(main);
+      for (var i = 0; i < keys.length; i++) {
+        var key = keys[i];
+        if (key === 'constructor' || hasOwn(main, key) || (depth !== 0 && keySet.has(key))) continue;
+        var desc = getOwnDesc(obj, key);
+        if (typeof desc.value === 'function') continue;
+        var value = formatProperty(ctx, obj, recurseTimes, key, OBJECT, desc, main);
+        output.push(ctx.colors ? '\u001b[2m' + value + '\u001b[22m' : value);
+      }
+      ctx.seen.pop();
+    } while (++depth !== 3);
   }
   function isInstance(o, C) {
     try { return o instanceof C; } catch (e) { return false; }
@@ -474,6 +527,14 @@
     var symbols = getOwnSymbols(value);
     if (showHidden) {
       keys = getOwnNames(value);
+      // (V8 gives a sloppy-mode function own `arguments` and `caller`, both
+      // null, after its `name`.)
+      if (typeof value === 'function' && nat.legacyFn(value) &&
+          !hasOwn(value, 'arguments') && !hasOwn(value, 'caller')) {
+        var at = keys.indexOf('prototype');
+        if (at === -1) at = keys.indexOf('name') + 1 || keys.indexOf('length') + 1;
+        keys.splice(at, 0, 'arguments', 'caller');
+      }
       for (var i = 0; i < symbols.length; i++) keys.push(symbols[i]);
     } else {
       try { keys = ObjectKeys(value); } catch (e) { keys = getOwnNames(value); }
@@ -718,7 +779,10 @@
 
   function formatRaw(ctx, value, recurseTimes, typedArray, kind) {
     var keys;
-    var constructor = getConstructorName(value, ctx, recurseTimes);
+    var protoProps;
+    if (ctx.showHidden && (recurseTimes <= ctx.depth || ctx.depth === null)) protoProps = [];
+    var constructor = getConstructorName(value, ctx, recurseTimes, protoProps);
+    if (protoProps !== undefined && protoProps.length === 0) protoProps = undefined;
     var tag;
     try { tag = value[SymToStringTag]; } catch (e) { tag = undefined; }
     if (typeof tag !== 'string' ||
@@ -779,11 +843,11 @@
       braces = ['{', '}'];
       if (typeof value === 'function') {
         base = getFunctionBase(value, constructor, tag);
-        if (keys.length === 0) return ctx.stylize(base, 'special');
+        if (keys.length === 0 && protoProps === undefined) return ctx.stylize(base, 'special');
       } else if (constructor === 'Object') {
         if (kind === 'Arguments') braces[0] = '[Arguments] {';
         else if (tag !== '') braces[0] = getPrefix(constructor, tag, 'Object') + '{';
-        if (keys.length === 0) return braces[0] + '}';
+        if (keys.length === 0 && protoProps === undefined) return braces[0] + '}';
       } else if (kind === 'RegExp') {
         base = reToString.call(value);
         var rprefix = getPrefix(constructor, tag, 'RegExp');
@@ -817,10 +881,10 @@
         formatter = formatPromise;
       } else if (kind === 'WeakSet') {
         braces[0] = getPrefix(constructor, tag, 'WeakSet') + '{';
-        formatter = formatWeakUnknown;
+        formatter = ctx.showHidden ? formatWeakSet : formatWeakUnknown;
       } else if (kind === 'WeakMap') {
         braces[0] = getPrefix(constructor, tag, 'WeakMap') + '{';
-        formatter = formatWeakUnknown;
+        formatter = ctx.showHidden ? formatWeakMap : formatWeakUnknown;
       } else if (constructor === null && isModuleNamespace(value)) {
         braces[0] = '[Module: null prototype] {';
         formatter = formatNamespace;
@@ -830,7 +894,7 @@
         if (keys.length === 0) return base;
       } else {
         var oname = kind === 'DOMException' ? kind : 'Object';
-        if (keys.length === 0) return getPrefix(constructor, tag, oname) + '{}';
+        if (keys.length === 0 && protoProps === undefined) return getPrefix(constructor, tag, oname) + '{}';
         braces[0] = getPrefix(constructor, tag, oname) + '{';
       }
     }
@@ -850,6 +914,9 @@
       output = formatter(ctx, value, recurseTimes);
       for (var i = 0; i < keys.length; i++) {
         output.push(formatProperty(ctx, value, recurseTimes, keys[i], extrasType));
+      }
+      if (protoProps !== undefined) {
+        for (var pp = 0; pp < protoProps.length; pp++) output.push(protoProps[pp]);
       }
     } catch (err) {
       if (isStackOverflow(err)) {
@@ -1238,6 +1305,34 @@
   }
 
   function formatWeakUnknown(ctx) { return [ctx.stylize('<items unknown>', 'special')]; }
+  // A WeakSet's / WeakMap's live entries (`showHidden`), sorted unless
+  // `sorted` sorts them.
+  function formatWeakSet(ctx, value, recurseTimes) {
+    var items = nat.weakEntries(value);
+    var max = mathMin(mathMax(ctx.maxArrayLength, 0), items.length);
+    var output = [];
+    ctx.indentationLvl += 2;
+    for (var i = 0; i < max; i++) output.push(formatValue(ctx, items[i], recurseTimes));
+    ctx.indentationLvl -= 2;
+    if (!ctx.sorted) output.sort();
+    if (items.length > max) output.push(moreItems(items.length - max));
+    return output;
+  }
+  function formatWeakMap(ctx, value, recurseTimes) {
+    var items = nat.weakEntries(value);
+    var n = items.length / 2;
+    var max = mathMin(mathMax(ctx.maxArrayLength, 0), n);
+    var output = [];
+    ctx.indentationLvl += 2;
+    for (var i = 0; i < max; i++) {
+      output.push(formatValue(ctx, items[i * 2], recurseTimes) + ' => ' +
+        formatValue(ctx, items[i * 2 + 1], recurseTimes));
+    }
+    ctx.indentationLvl -= 2;
+    if (!ctx.sorted) output.sort();
+    if (n > max) output.push(moreItems(n - max));
+    return output;
+  }
   // A Map / Set iterator's remaining items (`[Map Entries]` for pairs).
   function formatIterator(ctx, value, recurseTimes, braces) {
     var pv = nat.iteratorPreview(value);
@@ -1279,10 +1374,17 @@
     return output;
   }
 
-  function formatProperty(ctx, value, recurseTimes, key, type, desc) {
+  // (`original`: the object a prototype's property is listed for, whose
+  // getter it calls.)
+  function formatProperty(ctx, value, recurseTimes, key, type, desc, original) {
     var name, str;
     var extra = ' ';
-    desc = desc || getOwnDesc(value, key) || { value: value[key], enumerable: true };
+    desc = desc || getOwnDesc(value, key);
+    if (desc === undefined) {
+      // (A sloppy function's `arguments` / `caller`, which V8 has own.)
+      desc = typeof value === 'function' && (key === 'arguments' || key === 'caller')
+        ? { value: null, enumerable: false } : { value: value[key], enumerable: true };
+    }
     if (desc.value !== undefined) {
       var diff = (ctx.compact !== true || type !== OBJECT) ? 2 : 3;
       ctx.indentationLvl += diff;
@@ -1298,7 +1400,7 @@
       if (g && (g === true || (g === 'get' && desc.set === undefined) ||
                 (g === 'set' && desc.set !== undefined))) {
         try {
-          var got = desc.get.call(value);
+          var got = desc.get.call(original === undefined ? value : original);
           ctx.indentationLvl += 2;
           if (got === null) {
             str = s('[' + label + ':', 'special') + ' ' + s('null', 'null') + s(']', 'special');
