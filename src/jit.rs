@@ -3667,7 +3667,7 @@ fn spec_alloc_inline(
                 Op::NewObject { dst } | Op::NewBox { dst } => flag(ok(*dst)),
                 Op::NewObjectLit { dst, lit } => flag(
                     ok(*dst)
-                        && lit.srcs.len() <= crate::object::INLINE_SLOTS
+                        && lit.srcs.len() <= crate::nbvm::objlit::OBJ_LIT_MAX_KEYS
                         && lit.srcs.iter().all(|r| ok(*r)),
                 ),
                 Op::NewArrayFrom { dst, elems } => flag(
@@ -10693,7 +10693,7 @@ impl JitFunction {
             s.add.filter(|b| {
                 s.baked.is_none()
                     && !s.method_ptr.is_null()
-                    && b.slot < crate::object::INLINE_SLOTS as u32
+                    && b.slot < crate::object::FAR_FROM as u32
             })
         };
         // Per first add of a fresh chain whose guard's way may hold the
@@ -17684,7 +17684,7 @@ impl JitFunction {
                         // memo).
                         crate::nbvm::Op::NewObjectLit { dst, lit }
                             if ok(*dst)
-                                && lit.srcs.len() <= crate::object::INLINE_SLOTS
+                                && lit.srcs.len() <= crate::nbvm::objlit::OBJ_LIT_MAX_KEYS
                                 && lit.srcs.iter().all(|r| ok(*r)) =>
                         {
                             let slow = a.new_label();
@@ -18519,7 +18519,7 @@ impl JitFunction {
                         let g = rc.sites[f.guard]?;
                         let ok = s.baked.is_none()
                             && !s.method_ptr.is_null()
-                            && b.slot < crate::object::INLINE_SLOTS as u32
+                            && b.slot < crate::object::FAR_FROM as u32
                             && g.family == recv_cache::Family::Obj
                             && !shape_ways.contains(&g.way)
                             && match f.prev {
@@ -18656,7 +18656,7 @@ impl JitFunction {
                                 }
                                 items.push((si_q.add?, disp(qv), num.is_number_at(op_idx, qv)));
                             }
-                            a.p_add_fresh_run(&layout, &items, bail);
+                            a.p_add_fresh_run(&layout, helpers.call_layout.realm, &items, bail);
                             // (The `InitFields` between, proved here, do
                             // nothing there either.)
                             fresh_covered.extend(
@@ -18683,7 +18683,7 @@ impl JitFunction {
                                 }
                                 let one = a.new_label();
                                 let end = a.new_label();
-                                a.p_add_fresh_run(&layout, &items, one);
+                                a.p_add_fresh_run(&layout, helpers.call_layout.realm, &items, one);
                                 a.jmp(end);
                                 a.bind(one);
                                 pending_run = Some((op_idx, run[run.len() - 1], pass, end, 0));

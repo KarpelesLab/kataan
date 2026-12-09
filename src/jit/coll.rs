@@ -1358,7 +1358,7 @@ impl X64Assembler {
     }
 
     /// `dec reg` (64-bit).
-    fn g_dec(&mut self, reg: u8) {
+    pub(crate) fn g_dec(&mut self, reg: u8) {
         self.code.push(0x48 | ((reg >> 3) & 1));
         self.code.extend_from_slice(&[0xff, 0xc8 | (reg & 7)]);
     }

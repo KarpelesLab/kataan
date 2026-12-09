@@ -572,6 +572,10 @@ impl Realm {
             return None;
         }
         let mut obj = crate::object::Object::with_data(Rc::clone(shape), values)?;
+        if values.len() > crate::object::INLINE_SLOTS {
+            // (Compiled code's inline literal takes its part from the pool.)
+            self.heap.top_up_extra_pool();
+        }
         // As `new_object_with_proto` would: the `[[Prototype]]`, shaded for
         // an incremental cycle, then each stored value through the barrier
         // as `init_data_property_cached` would.

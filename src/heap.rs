@@ -835,6 +835,13 @@ impl<T> Heap<T> {
         self.extra_pool.take_swept_words()
     }
 
+    /// Refills an empty `extra`-part pool (see
+    /// [`ExtraPool::top_up`](crate::object::ExtraPool::top_up)).
+    #[inline]
+    pub(crate) fn top_up_extra_pool(&mut self) {
+        self.extra_pool.top_up();
+    }
+
     /// The raw base pointer and length of the backing slot array, for the
     /// generic-JIT inline property-get fast path. The pointer is `slots.as_ptr()`
     /// (arena base) and the length is `slots.len()` (the index bound, **not**

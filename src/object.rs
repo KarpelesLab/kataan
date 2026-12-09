@@ -125,7 +125,7 @@ pub(crate) const INLINE_SLOTS: usize = 4;
 pub(crate) const SPILL_NEAR: usize = 8;
 
 /// The first slot past the near spill (the rare part's `far` values).
-const FAR_FROM: usize = INLINE_SLOTS + SPILL_NEAR;
+pub(crate) const FAR_FROM: usize = INLINE_SLOTS + SPILL_NEAR;
 
 /// The most slots a shaped object holds (its count is a `u16`); an object
 /// that would grow past it becomes a dictionary, whatever the realm's
@@ -944,6 +944,28 @@ impl ExtraPool {
         let f = core::mem::offset_of!(ExtraPool, boxes);
         (f + vec_ptr_off, f + vec_len_off)
     }
+
+    /// Refills an empty pool with [`TOP_UP`](Self::TOP_UP) fresh parts, so
+    /// that compiled code's inline allocations of objects with spilled slots
+    /// (which take a part from the pool, and leave for the slow path when
+    /// it is empty) find one before the first collection has refilled it.
+    /// Called from those slow paths.
+    #[inline]
+    pub(crate) fn top_up(&mut self) {
+        if self.boxes.is_empty() {
+            self.top_up_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn top_up_slow(&mut self) {
+        self.boxes
+            .extend((0..Self::TOP_UP).map(|_| Box::<ObjectExtra>::default()));
+    }
+
+    /// How many parts [`top_up`](Self::top_up) adds.
+    pub const TOP_UP: usize = 256;
 
     /// Counts `words` of out-of-line storage a sweep freed (see
     /// [`ExtraPool::swept_words`]).

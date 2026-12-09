@@ -2291,6 +2291,20 @@ impl X64Assembler {
         self.p_inc32_mem(r::RCX, l.props.off_epoch);
     }
 
+    /// Takes the heap's pool's last `extra` part (the pool is non-empty, and
+    /// the realm in `r9`) for the object whose heap slot is `rcx`, which has
+    /// none: `dst` = the part, now in the object's `extra` field — a fresh
+    /// one, as `Object::extra_mut` would make. Clobbers `tmp`.
+    pub(crate) fn p_take_pooled_part(&mut self, l: &JitLayout, dst: u8, tmp: u8) {
+        let p = &l.props;
+        self.g_load(dst, r::R9, p.pool_len);
+        self.g_dec(dst);
+        self.g_store(r::R9, p.pool_len, dst);
+        self.g_load(tmp, r::R9, p.pool_ptr);
+        self.p_load_index8(dst, tmp, dst, 0);
+        self.g_store(r::RCX, p.off_extra, dst);
+    }
+
     /// To `miss` unless `site`'s add cache is armed (a cheap test before
     /// [`Self::p_add_prop_inline`]'s receiver walk). Clobbers `r11`.
     pub(crate) fn p_add_armed(&mut self, site: *const MethodSite, miss: Label) {
@@ -2499,7 +2513,10 @@ impl X64Assembler {
         miss: Label,
     ) {
         const INLINE: u32 = crate::object::INLINE_SLOTS as u32;
-        assert!(b.slot < INLINE, "a fresh add's slot is inline");
+        assert!(
+            b.slot < FAR_FROM as u32,
+            "a fresh add's slot is inline or near"
+        );
         let p = &l.props;
         let slot = i32::try_from(b.slot).expect("a small slot");
         if first {
@@ -2521,9 +2538,15 @@ impl X64Assembler {
             self.g_load(r::RAX, r::RBX, val_disp);
             self.p_field_rep_const(l, (r::RAX, r::R8), b.to, b.slot, miss);
         }
+        // A near-spill value's `extra` part (`r11`).
+        self.p_fresh_part(l, realm_off, core::iter::once(b.slot), miss);
         // Commit: the value, the count, the shape, the key epoch.
         self.g_load(r::R8, r::RBX, val_disp);
-        self.g_store(r::RCX, l.off_inline + 8 * slot, r::R8);
+        if b.slot < INLINE {
+            self.g_store(r::RCX, l.off_inline + 8 * slot, r::R8);
+        } else {
+            self.g_store(r::R11, l.extra_near + 8 * (slot - INLINE as i32), r::R8);
+        }
         // (Both counts at once: the 16-bit count and the epoch's low half
         // are adjacent, and the epoch's high half stays `0`.)
         let both = b.slot == k && k < 0xffff && p.off_epoch == l.off_slots_len + 2;
@@ -2654,10 +2677,12 @@ impl X64Assembler {
     /// `run` is, per add in order, `(add, value displacement, whether the
     /// value is proven a Number)`, the first being the chain's first add and
     /// each later one's `from` its predecessor's `to` (the caller's to
-    /// check), every slot inline. The object (`rcx`) goes straight from the
-    /// allocation's root shape to the run's last layout: when its shape is
-    /// the first add's `from` and every value keeps the last layout's record
-    /// of its Number-only slots. All of that is checked before anything is
+    /// check), every slot inline or in the near spill. The object (`rcx`) goes
+    /// straight from the allocation's root shape to the run's last layout:
+    /// when its shape is the first add's `from`, every value keeps the last
+    /// layout's record of its Number-only slots, and (when a value starts
+    /// the near spill) the object has its `extra` part or the heap's pool
+    /// one to give it. All of that is checked before anything is
     /// written, so the result is the one the run's adds make one by one
     /// (none of them can run code or throw once their checks hold);
     /// otherwise to `miss`, having changed nothing, with `rcx` kept.
@@ -2665,6 +2690,7 @@ impl X64Assembler {
     pub(crate) fn p_add_fresh_run(
         &mut self,
         l: &JitLayout,
+        realm_off: i32,
         run: &[(BakedAdd, i32, bool)],
         miss: Label,
     ) {
@@ -2673,8 +2699,8 @@ impl X64Assembler {
             return;
         };
         assert!(
-            run.iter().all(|&(b, _, _)| b.slot < INLINE),
-            "a fresh run's slots are inline"
+            run.iter().all(|&(b, _, _)| b.slot < FAR_FROM as u32),
+            "a fresh run's slots are inline or near"
         );
         let p = &l.props;
         self.g_movabs(r::R11, first.from);
@@ -2688,11 +2714,17 @@ impl X64Assembler {
                 self.p_field_rep_const(l, (r::RAX, r::R8), last.to, b.slot, miss);
             }
         }
+        // The `extra` part the near values go to (`r11`).
+        self.p_fresh_part(l, realm_off, run.iter().map(|&(b, _, _)| b.slot), miss);
         // Commit: the values, the count, the shape, the key epoch.
         for &(b, d, _) in run {
             let slot = i32::try_from(b.slot).expect("a small slot");
             self.g_load(r::R8, r::RBX, d);
-            self.g_store(r::RCX, l.off_inline + 8 * slot, r::R8);
+            if b.slot < INLINE {
+                self.g_store(r::RCX, l.off_inline + 8 * slot, r::R8);
+            } else {
+                self.g_store(r::R11, l.extra_near + 8 * (slot - INLINE as i32), r::R8);
+            }
         }
         let n = i8::try_from(run.len()).expect("a short run");
         self.p_add16_mem_imm8(r::RCX, l.off_slots_len, n);
@@ -2702,6 +2734,39 @@ impl X64Assembler {
         self.g_dec_mem(r::R8, p.rc_strong);
         self.g_store(r::RCX, l.off_shape, r::R9);
         self.p_add32_mem_imm8(r::RCX, p.off_epoch, n);
+    }
+
+    /// For the adds of a fresh chain (into the object whose heap slot is
+    /// `rcx`) of the slots `slots`, the last check before their commit: when
+    /// one of them is in the near spill, `r11` = the object's `extra` part —
+    /// its own (it has one when its slot count is past the inline room, so
+    /// when the first such slot is not among `slots`), else, when the first
+    /// spilled slot is among them and the object has none yet, the heap's
+    /// pool's last part, taken for the object (to `miss`, having changed
+    /// nothing, when the pool is empty). Clobbers `rax`, `r9` and `r11`.
+    fn p_fresh_part(
+        &mut self,
+        l: &JitLayout,
+        realm_off: i32,
+        mut slots: impl Iterator<Item = u32> + Clone,
+        miss: Label,
+    ) {
+        const INLINE: u32 = crate::object::INLINE_SLOTS as u32;
+        if !slots.clone().any(|s| s >= INLINE) {
+            return;
+        }
+        self.g_load(r::R11, r::RCX, l.props.off_extra);
+        if slots.any(|s| s == INLINE) {
+            let have = self.new_label();
+            self.g_test(r::R11);
+            self.g_jcc(cc::NE, have);
+            self.g_load(r::R9, r::R15, realm_off);
+            self.g_load(r::RAX, r::R9, l.props.pool_len);
+            self.g_test(r::RAX);
+            self.g_jcc(cc::E, miss);
+            self.p_take_pooled_part(l, r::R11, r::RAX);
+            self.bind(have);
+        }
     }
 
     /// `add word [base+disp32], imm8` (sign-extended; `base` neither `rsp`
@@ -3861,10 +3926,11 @@ impl X64Assembler {
         assert!(
             run.iter()
                 .enumerate()
-                .all(|(k, &(b, _, _))| b.slot == k as u32 && b.slot < INLINE),
-            "a pre-initialised run fills inline slots 0..n in order"
+                .all(|(k, &(b, _, _))| b.slot == k as u32 && b.slot < FAR_FROM as u32),
+            "a pre-initialised run fills slots 0..n in order, inline or near"
         );
         let n = u32::try_from(run.len()).expect("a short run");
+        let spill = n > INLINE;
         let p = &l.props;
         self.g_load(r::R9, r::R15, realm_off);
         self.g_cmp_byte_imm(r::R9, p.marking, 0);
@@ -3902,6 +3968,12 @@ impl X64Assembler {
         if !lean {
             self.g_load(r::R9, r::R15, realm_off);
         }
+        if spill {
+            // A pooled part for the spilled values.
+            self.g_load(r::RAX, r::R9, p.pool_len);
+            self.g_test(r::RAX);
+            self.g_jcc(cc::E, miss);
+        }
         self.p_pop_free_slot(l, miss);
         // `Cell::Object` in the run's last layout, field by field.
         self.p_store_obj_header(l, n);
@@ -3909,11 +3981,20 @@ impl X64Assembler {
         self.g_inc_mem(r::R11, p.rc_strong);
         self.g_store(r::RCX, l.off_shape, r::R11);
         self.g_store(r::RCX, p.off_proto, r::RSI);
-        self.g_store_imm32(r::RCX, p.off_extra, 0);
+        if spill {
+            // `r11` = the pool's last part (a fresh one), now the object's.
+            self.p_take_pooled_part(l, r::R11, r::RAX);
+        } else {
+            self.g_store_imm32(r::RCX, p.off_extra, 0);
+        }
         for &(b, d, _) in run {
             let slot = i32::try_from(b.slot).expect("a small slot");
             self.g_load(r::RAX, r::RBX, d);
-            self.g_store(r::RCX, l.off_inline + 8 * slot, r::RAX);
+            if b.slot < INLINE {
+                self.g_store(r::RCX, l.off_inline + 8 * slot, r::RAX);
+            } else {
+                self.g_store(r::R11, l.extra_near + 8 * (slot - INLINE as i32), r::RAX);
+            }
         }
         // (The inline entries past the values are never read or traced.)
         // The slot: its generation stays; age 0, occupied.
@@ -3928,15 +4009,19 @@ impl X64Assembler {
     /// Inline [`Realm::new_object_in_shape`](crate::realm::Realm) for an
     /// object literal (`Op::NewObjectLit`) of the register values at the
     /// frame displacements `vals` (at most
-    /// [`INLINE_SLOTS`](crate::object::INLINE_SLOTS) of them), through the
+    /// [`OBJ_LIT_MAX_KEYS`](crate::nbvm::objlit::OBJ_LIT_MAX_KEYS) of them:
+    /// the inline slots and the near spill), through the
     /// site's memo at `cache` (a `nbvm::objlit::LitShapeCache`): when the memo
     /// is armed for this realm's root shape, the dictionary threshold is above
-    /// the key count, the heap has a free slot and no incremental marking is
+    /// the key count, the heap has a free slot, a literal with more values
+    /// than the inline slots finds an `extra` part in the heap's pool, and no
+    /// incremental marking is
     /// running — exactly `Heap::alloc`'s free-list path over
     /// `Object::with_data(shape, values)` with the default
     /// `[[Prototype]]`: pop the free list, count the allocation, write the
     /// object (one strong count taken on the memo's shape, the values in
-    /// slots `0..n`, the key epoch `n`) and the slot's age and occupancy,
+    /// slots `0..n`, those past the inline room in the pooled part, the key
+    /// epoch `n`) and the slot's age and occupancy,
     /// keeping its generation. A fresh (young) object with no marking running
     /// needs nothing from the write barrier. Then `rax` = the object's handle
     /// bits; otherwise to `miss`, having changed nothing. Clobbers `rax`,
@@ -3949,9 +4034,10 @@ impl X64Assembler {
         (vals, proven): (&[i32], &[bool]),
         miss: Label,
     ) {
-        use crate::nbvm::objlit::LitShapeCache;
+        use crate::nbvm::objlit::{LitShapeCache, OBJ_LIT_MAX_KEYS};
         const INLINE: usize = crate::object::INLINE_SLOTS;
-        assert!(vals.len() <= INLINE, "an inline object literal");
+        assert!(vals.len() <= OBJ_LIT_MAX_KEYS, "an inline object literal");
+        let spill = vals.len() > INLINE;
         let n = vals.len() as u32;
         let p = &l.props;
         self.g_load(r::R9, r::R15, realm_off);
@@ -3972,6 +4058,12 @@ impl X64Assembler {
         self.g_load(r::RAX, r::R9, p.dict_threshold);
         self.g_cmp_imm(r::RAX, n as i32);
         self.g_jcc(cc::BE, miss);
+        if spill {
+            // A pooled part for the spilled values.
+            self.g_load(r::RAX, r::R9, p.pool_len);
+            self.g_test(r::RAX);
+            self.g_jcc(cc::E, miss);
+        }
         self.p_pop_free_slot(l, miss);
         // `Cell::Object(Object::with_data(shape, vals))` with the
         // default prototype, field by field.
@@ -3980,10 +4072,19 @@ impl X64Assembler {
         self.g_store(r::RCX, l.off_shape, r::RSI);
         self.g_load(r::R11, r::R9, p.default_proto);
         self.g_store(r::RCX, p.off_proto, r::R11);
-        self.g_store_imm32(r::RCX, p.off_extra, 0);
+        if spill {
+            // `r11` = the pool's last part (a fresh one), now the object's.
+            self.p_take_pooled_part(l, r::R11, r::RSI);
+        } else {
+            self.g_store_imm32(r::RCX, p.off_extra, 0);
+        }
         for (i, &d) in vals.iter().enumerate() {
             self.load_rax(d);
-            self.g_store(r::RCX, l.off_inline + 8 * i as i32, r::RAX);
+            if i < INLINE {
+                self.g_store(r::RCX, l.off_inline + 8 * i as i32, r::RAX);
+            } else {
+                self.g_store(r::R11, l.extra_near + 8 * (i - INLINE) as i32, r::RAX);
+            }
         }
         // (The inline entries past the values are never read or traced,
         // `Object`'s docs: left as they are.)

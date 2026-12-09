@@ -2586,6 +2586,11 @@ impl Realm {
         {
             return false;
         }
+        if o.len() as usize == crate::object::INLINE_SLOTS + 1 {
+            // (Compiled code's inline add of a first spilled slot takes its
+            // part from the pool.)
+            self.heap.top_up_extra_pool();
+        }
         self.write_barrier(handle, value);
         true
     }
