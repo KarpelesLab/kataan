@@ -38,6 +38,8 @@ pub mod node;
 #[cfg(feature = "module")]
 pub mod nodelib;
 pub(crate) mod pending;
+#[cfg(feature = "module")]
+mod repl;
 pub mod resolve;
 pub mod stdio;
 pub mod streams;

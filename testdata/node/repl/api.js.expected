@@ -1,0 +1,74 @@
+REPLServer,REPL_MODE_SLOPPY,REPL_MODE_STRICT,Recoverable,builtinModules,start,writer
+symbol symbol Symbol(repl-sloppy) Symbol(repl-strict)
+true false false
+true x
+{ a: [ 1, 2 ], s: 'x' } true
+true true
+> [hello]
+<<HELLO>>
+> [two \]
+... [lines]
+<<TWO \
+LINES>>
+> [fail now]
+Uncaught <<Error: custom failure>>
+> [.exit]
+
+-- exit
+[["hello\n","object",true],["two \\\n","object",true],["two \\\nlines\n","object",true],["fail now\n","object",true]]
+break,clear,exit,help,hi,load,save,sum
+ERR_INVALID_ARG_TYPE
+cmd> [.hi there]
+Hello, there!
+cmd> [.sum 1 2 3]
+6
+cmd> [.help]
+.break   Sometimes you get stuck, this gets you out
+.clear   Break, and also clear the local context
+.exit    Exit the REPL
+.help    Print this help message
+.hi      Say hello
+.load    Load JS from a file into the REPL session
+.save    Save all evaluated commands in this REPL session to a file
+.sum
+
+Press Ctrl+C to abort current expression, Ctrl+D to exit the REPL
+cmd> [.exit]
+
+-- exit
+reset event object
+> [undeclaredStrict = 1]
+Uncaught ReferenceError: undeclaredStrict is not defined
+> [(function () { return this })()]
+<ESC>[90mundefined<ESC>[39m
+> [[1, "s", null, undefined]]
+[ <ESC>[33m1<ESC>[39m, <ESC>[32m's'<ESC>[39m, <ESC>[1mnull<ESC>[22m, <ESC>[90mundefined<ESC>[39m ]
+> [.clear]
+Clearing context...
+> [.exit]
+
+-- exit
+> [const a1 = 1]
+undefined
+> [a1 + 1]
+2
+> [.save <dir>/session.js]
+Session saved to: <dir>/session.js
+> [.load <dir>/load.js]
+42
+> > [fromFile]
+40
+> [.load <dir>/nope.js]
+Failed to load: <dir>/nope.js
+> [.exit]
+
+-- exit
+"const a1 = 1\na1 + 1"
+> [typeof fs.readFileSync]
+'function'
+> [typeof path.join]
+'function'
+> [util.inspect([1])]
+'[ 1 ]'
+> 
+-- exit

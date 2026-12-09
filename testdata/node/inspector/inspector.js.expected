@@ -1,0 +1,16 @@
+Network,Session,close,console,open,url,waitForDebugger
+Network,Session,close,console,open,url,waitForDebugger
+undefined
+waitForDebugger threw ERR_INSPECTOR_NOT_ACTIVE Inspector is not active
+close returned undefined
+open threw ERR_INSPECTOR_NOT_AVAILABLE Inspector is not available
+true function
+post threw ERR_INSPECTOR_NOT_CONNECTED Session is not connected
+post bad method threw ERR_INVALID_ARG_TYPE The "method" argument must be of type string. Received type number (1)
+connectToMainThread threw ERR_INSPECTOR_NOT_WORKER Current thread is not a worker
+connect threw ERR_INSPECTOR_NOT_AVAILABLE Inspector is not available
+disconnect returned undefined
+assert,clear,context,count,countReset,debug,dir,dirxml,error,group,groupCollapsed,groupEnd,info,log,profile,profileEnd,table,time,timeEnd,timeLog,timeStamp,trace,warn
+loadingFailed,loadingFinished,requestWillBeSent,responseReceived
+true false
+promises post rejected ERR_INSPECTOR_NOT_CONNECTED Session is not connected

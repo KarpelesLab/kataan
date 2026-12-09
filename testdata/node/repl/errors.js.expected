@@ -1,0 +1,116 @@
+> [1]
+1
+> [let x = 5]
+undefined
+> [_]
+undefined
+> [2]
+2
+> [var z = 3]
+undefined
+> [_]
+undefined
+> [if (true) { 8 }]
+8
+> [_]
+8
+> [const e = new Error("e1"); e.code = "X"; throw e]
+Uncaught [Error: e1] { code: 'X' }
+> [function g() { throw new TypeError("deep") }]
+undefined
+> [g()]
+Uncaught TypeError: deep
+    at g (REPL10:1:22)
+> [throw "s"]
+Uncaught 's'
+> [throw {a: 1}]
+Uncaught { a: 1 }
+> [throw null]
+Uncaught null
+> [{ a: 1 }]
+{ a: 1 }
+> [{ let q = 1; q + 1 }]
+2
+> []
+> [.nope]
+Invalid REPL keyword
+> [.5]
+0.5
+> [_ = 10]
+Expression assignment to _ now disabled.
+10
+> [1]
+1
+> [_]
+10
+> [_error = 3]
+Expression assignment to _error now disabled.
+3
+> [foo bar]
+foo bar
+    ^^^
+
+Uncaught SyntaxError: Unexpected identifier 'bar'
+> [Symbol("s")]
+Symbol(s)
+> [[function f() {}, class K {}]]
+[ [Function: f], [class K] ]
+> [new Map([[1, 2]])]
+Map(1) { 1 => 2 }
+> [await 1; let w = await 2; w + 1]
+3
+> [w]
+2
+> [const { p, r: [s] } = await { p: 1, r: [2] }]
+undefined
+> [p + s]
+3
+> [async function af() { return 5 }]
+undefined
+> [await af()]
+5
+> [var av = await af(); av]
+5
+> [/* c]
+... [d */ 5]
+5
+> ["abc\]
+... [def"]
+'abcdef'
+> [foo(1,]
+... [2)]
+Uncaught ReferenceError: foo is not defined
+> [[1,]
+... []
+... [2]]
+[ 1, 2 ]
+> [xx.]
+... [length]
+Uncaught ReferenceError: xx is not defined
+> [if (1)]
+... [3]
+3
+> [let n = 1; n = n +]
+... [1]
+2
+> [n]
+2
+> [await new Promise(r => r(7)).then(v => {]
+... [return v * 2 })]
+14
+> [for (let i = 0; i < 2; i++) i]
+1
+> [1; 2; 3]
+3
+> [var vv; vv]
+undefined
+> [(function () { return this === globalThis })()]
+true
+> [await Promise.reject(new RangeError("nope"))]
+Uncaught RangeError: nope
+    at REPL56:1:54
+> [_error.name]
+undefined
+> [.exit]
+
+-- exit

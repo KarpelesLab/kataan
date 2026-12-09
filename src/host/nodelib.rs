@@ -81,7 +81,7 @@ pub type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
 
 /// The lazy modules (see the module docs). A test checks each export list
 /// against what the module returns.
-pub const LAZY: [LazyLib; 24] = [
+pub const LAZY: [LazyLib; 27] = [
     (
         "string_decoder",
         STRING_DECODER_JS,
@@ -635,6 +635,40 @@ pub const LAZY: [LazyLib; 24] = [
         ],
         true,
     ),
+    (
+        "repl",
+        include_str!("js/repl.js"),
+        &[
+            "REPLServer",
+            "REPL_MODE_SLOPPY",
+            "REPL_MODE_STRICT",
+            "Recoverable",
+            "builtinModules",
+            "start",
+            "writer",
+        ],
+        false,
+    ),
+    ("inspector", INSPECTOR_JS, INSPECTOR_EXPORTS, false),
+    (
+        "inspector/promises",
+        "(function (lib) { return lib.inspector.promises; })",
+        INSPECTOR_EXPORTS,
+        false,
+    ),
+];
+
+const INSPECTOR_JS: &str = include_str!("js/inspector.js");
+
+/// The export names of `node:inspector` and `node:inspector/promises`.
+const INSPECTOR_EXPORTS: &[&str] = &[
+    "Network",
+    "Session",
+    "close",
+    "console",
+    "open",
+    "url",
+    "waitForDebugger",
 ];
 
 /// The export names of `node:assert` and `node:assert/strict`.
@@ -698,7 +732,6 @@ fn load_lazy(
 ) -> Result<NanBox, NanBox> {
     let (name, src, _, net) = LAZY[i];
     // (What the native halves install on.)
-    #[cfg_attr(not(any(feature = "net", feature = "crypto")), allow(unused_variables))]
     let host = cx.persistent(host_slot);
     #[cfg(feature = "net")]
     if net
@@ -730,6 +763,13 @@ fn load_lazy(
         && let Some(h) = host.as_handle()
     {
         super::cluster::install(cx, crate::heap::Handle::from_raw(h));
+    }
+    // `node:repl`'s native half (`super::repl`), on its first load.
+    if name == "repl"
+        && !cx.has_own(host, "replRun")
+        && let Some(h) = host.as_handle()
+    {
+        super::repl::install(cx, crate::heap::Handle::from_raw(h));
     }
     // `node:http2`'s native half (`super::http2`), on its first load.
     #[cfg(feature = "net")]

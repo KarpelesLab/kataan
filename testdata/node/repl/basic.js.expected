@@ -1,0 +1,85 @@
+> [1 + 1]
+2
+> [let x = 5]
+undefined
+> [x * 2]
+10
+> [x = x + 1]
+6
+> [const o = {a: 1,]
+... [b: 2}]
+undefined
+> [o]
+{ a: 1, b: 2 }
+> [_]
+{ a: 1, b: 2 }
+> [_ === o]
+true
+> [class A { m() { return 7 } }]
+undefined
+> [new A().m()]
+7
+> [function f(n) {]
+... [  return n * 3]
+... [}]
+undefined
+> [f(4)]
+12
+> [var v = 9; v]
+9
+> [throw new Error("boom")]
+Uncaught Error: boom
+> [_error.message]
+'boom'
+> [throw 42]
+Uncaught 42
+> [_error]
+42
+> [await Promise.resolve(42)]
+42
+> [const t = await new Promise(r => setTimeout(() => r("later"), 5))]
+undefined
+> [t]
+'later'
+> [_]
+'later'
+> [undefined]
+undefined
+> [null]
+null
+> ["str"]
+'str'
+> [[1, "a", {b: [2]}]]
+[ 1, 'a', { b: [ 2 ] } ]
+> [typeof require]
+'function'
+> [require("path").basename("/a/b.txt")]
+'b.txt'
+> [`multi]
+... [line`]
+'multi\nline'
+> [.break]
+> [{]
+... [.break]
+> [1 +]
+... [2]
+3
+> [.help]
+.break   Sometimes you get stuck, this gets you out
+.clear   Break, and also clear the local context
+.exit    Exit the REPL
+.help    Print this help message
+.load    Load JS from a file into the REPL session
+.save    Save all evaluated commands in this REPL session to a file
+
+Press Ctrl+C to abort current expression, Ctrl+D to exit the REPL
+> [.exit]
+
+-- exit
+js$ [undefined]
+js$ [let y]
+js$ [3]
+3
+js$ [.exit]
+
+-- exit
