@@ -105,64 +105,44 @@ fn a_lazy_node_module_load_collects() {
 
 /// The deferred groups install from inside host calls — a global's trigger
 /// getter or setter, `process`'s proxy traps — and their preludes collect
-/// when that call is reached from a VM call or member access with nothing
-/// unrooted between (a bare global read, `crypto`, is a host crossing of
-/// another kind: it installs without collecting). What the calls below hold
-/// survives: the caller's locals, the trap's target and arguments (the
-/// proxy is off `process`'s chain by then), a setter's value. `touch`
-/// triggers the install; `check` uses what it installed afterwards;
-/// `collects` is whether collections ran inside the install (`None`: its
-/// preludes run no loop, so they reach no safepoint either way — the
-/// `AbortController` one, the `process` group's modules).
+/// when that call is reached from a VM call, a member access or a bare
+/// global read (`crypto`) with nothing unrooted between: at their loops'
+/// back-edges, and at each run's end (a straight-line prelude: the
+/// `AbortController` one, the `process` group's modules). What the calls
+/// below hold survives: the caller's locals, the trap's target and
+/// arguments (the proxy is off `process`'s chain by then), a setter's
+/// value. `touch` triggers the install; `check` uses what it installed
+/// afterwards.
 #[test]
 fn deferred_group_installs_collect_and_keep_what_their_callers_hold() {
-    for (i, (touch, check, want, collects)) in [
-        (
-            "globalThis.crypto",
-            "typeof r.getRandomValues",
-            "function",
-            Some(true),
-        ),
-        ("crypto", "typeof r.subtle.digest", "function", Some(false)),
-        (
-            "globalThis.Response",
-            "typeof new r('x').text",
-            "function",
-            Some(true),
-        ),
+    for (i, (touch, check, want)) in [
+        ("globalThis.crypto", "typeof r.getRandomValues", "function"),
+        ("crypto", "typeof r.subtle.digest", "function"),
+        ("globalThis.Response", "typeof new r('x').text", "function"),
         (
             "globalThis.ReadableStream",
             "typeof new r().getReader",
             "function",
-            Some(true),
         ),
         (
             "globalThis.DOMException",
             "new r('m', 'AbortError').name",
             "AbortError",
-            Some(true),
         ),
         (
             "globalThis.AbortController",
             "typeof new r().signal",
             "object",
-            None,
         ),
         (
             "globalThis.MessageChannel",
             "typeof new r().port1",
             "object",
-            None,
         ),
-        ("process.on", "typeof r", "function", None),
-        ("'exitCode' in process", "r", "true", None),
-        ("(process.exitCode = 0)", "process.exitCode", "0", None),
-        (
-            "(globalThis.fetch = 7)",
-            "globalThis.fetch",
-            "7",
-            Some(true),
-        ),
+        ("process.on", "typeof r", "function"),
+        ("'exitCode' in process", "r", "true"),
+        ("(process.exitCode = 0)", "process.exitCode", "0"),
+        ("(globalThis.fetch = 7)", "globalThis.fetch", "7"),
     ]
     .iter()
     .enumerate()
@@ -187,9 +167,10 @@ fn deferred_group_installs_collect_and_keep_what_their_callers_hold() {
         assert_eq!(head, format!("42,k,{want}"), "case {i}: {touch}");
         assert_eq!(interp.realm().gc_verify_hits(), 0, "case {i}: {touch}");
         let ran: u32 = ran.parse().expect("count");
-        if let Some(c) = collects {
-            assert_eq!(ran > 0, *c, "case {i}: {touch}: {ran} collections");
-        }
+        assert!(
+            ran > 0,
+            "case {i}: {touch}: no collection inside the install"
+        );
     }
 }
 

@@ -615,8 +615,11 @@ impl Interp {
                 return self.decorator_native(id, target, args);
             }
             if id == N_FOR_IN_LIVE {
+                // (Audited when relayed to: the `key in live` of a `for-in`
+                // loop, an audited VM operation.)
                 let key = args.get(1).copied().unwrap_or_else(NanBox::undefined);
-                return self.for_in_key_live(target, key);
+                let start = NanBox::handle(target.to_raw());
+                return self.audited_entry(start, &[key], |i| i.for_in_key_live(target, key));
             }
             // `Array.fromAsync`'s two continuations: the target is the loop state,
             // and the argument is the settled value of the `Await` it suspended at.

@@ -103,11 +103,12 @@ pub(crate) struct HostLink {
     /// Whether the host entry the crossing reached **vouched** for it
     /// ([`HostRoots::vouch`]): its first numbered host call is either the
     /// callee itself (a call, construct or iterator-step site) or made
-    /// inside an audited segment of its own (`Interp::audited_op`). Only a
-    /// vouched relay's first call is active: any other host operation a VM
-    /// frame crosses into (a `for-in` enumeration, a built-in dispatched
-    /// without a numbered call of its own) may hold unrooted values across
-    /// the getters, traps and coercions it runs, so those never collect.
+    /// inside an audited segment of its own (`Interp::audited_op`: a member
+    /// access, a bare global read, a `for-in` enumeration through proxy
+    /// traps...). Only a vouched relay's first call is active: any other
+    /// host operation a VM frame crosses into (a built-in dispatched without
+    /// a numbered call of its own) may hold unrooted values across the
+    /// getters, traps and coercions it runs, so those never collect.
     pub(crate) vouched: bool,
 }
 

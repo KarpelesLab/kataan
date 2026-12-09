@@ -2968,25 +2968,35 @@ impl Interp {
         out
     }
 
+    /// Whether `obj`'s prototype chain (itself included) holds a Proxy, read
+    /// without running code.
+    pub(crate) fn chain_has_proxy(&self, obj: Handle) -> bool {
+        let mut probe = Some(obj);
+        while let Some(c) = probe {
+            if self.realm.proxy_at(c).is_some() {
+                return true;
+            }
+            probe = self.realm.object_proto(c);
+        }
+        false
+    }
+
     /// `for-in` keys of `obj` when its prototype chain holds a Proxy: each proxy
     /// is asked through its traps (`ownKeys`, then `getOwnPropertyDescriptor` per
     /// String key, then `getPrototypeOf` to continue the walk, as in the
     /// informative EnumerateObjectProperties of 14.7.5.9), each ordinary object
     /// as in [`Self::iterate_keys`]. `None` when the chain has no proxy.
+    ///
+    /// Audit-safe (`crate::realm::host_roots`): inside an audited segment the
+    /// traps may collect. What the walk holds across them is rooted until the
+    /// segment closes — each object of the chain (a trap may unlink the next
+    /// one) and each key a trap returned (a later trap may empty the list it
+    /// came in) — or is a string the segment made itself (pinned).
     pub(crate) fn for_in_keys_through_proxies(
         &mut self,
         obj: Handle,
     ) -> Result<Option<Vec<NanBox>>, ExecError> {
-        let mut probe = Some(obj);
-        let mut has_proxy = false;
-        while let Some(c) = probe {
-            if self.realm.proxy_at(c).is_some() {
-                has_proxy = true;
-                break;
-            }
-            probe = self.realm.object_proto(c);
-        }
-        if !has_proxy {
+        if !self.chain_has_proxy(obj) {
             return Ok(None);
         }
         let mut seen = alloc::collections::BTreeSet::new();
@@ -2999,12 +3009,17 @@ impl Interp {
             if steps > 100_000 {
                 break;
             }
+            self.audit_hold(NanBox::handle(c.to_raw()));
             if self.realm.proxy_at(c).is_none() {
                 self.for_in_own_ordinary(c, &mut seen, &mut out);
                 cur = self.realm.object_proto(c);
                 continue;
             }
-            for k in self.own_property_keys_values(c)? {
+            let keys = self.own_property_keys_values(c)?;
+            for &k in &keys {
+                self.audit_hold(k);
+            }
+            for k in keys {
                 let Some(name) = k
                     .as_handle()
                     .map(Handle::from_raw)
@@ -3048,6 +3063,7 @@ impl Interp {
     /// chain ("a property that is deleted before it has been processed is
     /// ignored", 14.7.5.9), asked by `[[GetOwnProperty]]` and `[[GetPrototypeOf]]`,
     /// the operations enumeration is defined over, and never by a `has` trap.
+    /// Audit-safe as [`Self::for_in_keys_through_proxies`] is.
     pub(crate) fn for_in_key_live(
         &mut self,
         start: Handle,
@@ -3062,6 +3078,8 @@ impl Interp {
             if steps > 100_000 {
                 break;
             }
+            // (Held across the traps when audited: one may unlink it.)
+            self.audit_hold(NanBox::handle(c.to_raw()));
             if !matches!(self.descriptor_of(c, &name)?.unpack(), Unpacked::Undefined) {
                 return Ok(NanBox::boolean(true));
             }

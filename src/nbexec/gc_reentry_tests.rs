@@ -566,7 +566,9 @@ const CASES: &[Case] = &[
         src: "var __r;
               __impl = function (t, k) {
                 __r.revoke();
-                return function (t2, k2, v) { return t2.secret.v + (v === undefined ? '' : '+' + v.w); };
+                // (A `get` trap's third argument is the receiver: the proxy,
+                // revoked now, so reading it throws. The trap ignores it.)
+                return function (t2, k2, v) { return t2.secret.v + (v === undefined || k2 === 'secret' ? '' : '+' + v.w); };
               };
               function mk() {
                 __r = Proxy.revocable({ secret: { v: 's' + 1 } }, new Proxy({}, { get: HOSTFN }));
@@ -580,7 +582,7 @@ const CASES: &[Case] = &[
                         attempt(function () { return Object.keys(mk()).length; })].join();
               }
               f()",
-        want: "TypeError,true,set,TypeError",
+        want: "s1,true,set,TypeError",
     },
     Case {
         name: "a trap revoking its own proxy",
@@ -618,6 +620,86 @@ const CASES: &[Case] = &[
               f()",
         want: "1,1,Symbol(s1),2",
     },
+    Case {
+        name: "bare global read, a lazy global's trigger",
+        src: "__impl = function () {
+                Object.defineProperty(globalThis, 'lazyG', { value: { v: 'L' + 1 }, writable: true, configurable: true });
+                return globalThis.lazyG;
+              };
+              Object.defineProperty(globalThis, 'lazyG', { get: HOSTFN, configurable: true });
+              function f() { var keep = { k: ['a', 'b'] }; var x = lazyG; return keep.k[1] + x.v + lazyG.v; }
+              f()",
+        want: "bL1L1",
+    },
+    Case {
+        name: "bare global reads of an accessor, in a loop and as a callee",
+        src: "var __n = 0;
+              __impl = function () { __n++; return function (a) { return { r: a + __n }; }; };
+              Object.defineProperty(globalThis, 'gFn', { get: HOSTFN, configurable: true });
+              function f() {
+                var out = [];
+                for (var i = 0; i < 3; i++) out.push(gFn('x' + i).r);
+                var t = typeof gFn;
+                return out.join() + '|' + t + '|' + gFn.length;
+              }
+              var r = f(); delete globalThis.gFn; r",
+        want: "x01,x12,x23|function|1",
+    },
+    Case {
+        name: "bare global read, a proxy on the global object's chain",
+        src: "__impl = function (t, k, r) { return k === 'pz' ? { v: 'P' + 1 } : Reflect.get(t, k, r); };
+              var gp = Object.getPrototypeOf(globalThis);
+              Object.setPrototypeOf(globalThis, new Proxy(Object.create(gp), {
+                has: function (t, k) { return k === 'pz' || k in t; },
+                get: HOSTFN,
+              }));
+              function f() { var keep = [{ a: 1 }]; var v = pz.v; return v + keep[0].a + pz.v; }
+              var r = f(); Object.setPrototypeOf(globalThis, gp); r",
+        want: "P11P1",
+    },
+    Case {
+        name: "for-in over a proxy, its descriptor and prototype traps",
+        src: "__impl = function (t, k) {
+                return arguments.length === 2 ? Reflect.getOwnPropertyDescriptor(t, k) : Reflect.getPrototypeOf(t);
+              };
+              function f() {
+                var t = Object.create({ inh: { v: 9 } });
+                t.a = { v: 1 };
+                t['k' + 1] = { v: 2 };
+                Object.defineProperty(t, 'hid', { value: 3, enumerable: false });
+                var p = new Proxy(t, { getOwnPropertyDescriptor: HOSTFN, getPrototypeOf: HOSTFN });
+                var keys = [], vals = [];
+                for (var k in p) { keys.push(k); vals.push(t[k].v); }
+                var q = Object.create(p);
+                q['z' + 1] = 0;
+                for (var k2 in q) keys.push('q' + k2);
+                return keys.join() + '|' + vals.join();
+              }
+              f()",
+        want: "a,k1,inh,qz1,qa,qk1,qinh|1,2,9",
+    },
+    Case {
+        name: "for-in over a proxy whose trap deletes keys and swaps the chain",
+        src: "var __t, __s = 0;
+              __impl = function (t, k) {
+                if (arguments.length === 1) {
+                  var ks = Reflect.ownKeys(t);
+                  Object.setPrototypeOf(t, { ['x' + (++__s)]: 1 });
+                  return ks;
+                }
+                if (k === 'b') delete __t.c;
+                return Reflect.getOwnPropertyDescriptor(t, k);
+              };
+              function f() {
+                __t = { a: 1, b: 2, c: 3 };
+                var p = new Proxy(__t, { ownKeys: HOSTFN, getOwnPropertyDescriptor: HOSTFN });
+                var ks = [];
+                for (var k in p) ks.push(k + (k in __t));
+                return ks.join();
+              }
+              f()",
+        want: "atrue,btrue,x1true",
+    },
 ];
 
 /// Runs every [`CASES`] scenario with `host` (`H` or `R`) in a fresh
@@ -650,28 +732,31 @@ fn run_cases(
 
 /// Which scenarios must collect inside the host function, and which must
 /// not: a member access, a setter, a proxy trap, a coercion reached from a
-/// VM frame, a call site's callee are vouched-for positions (an audited VM
-/// operation, or the callee itself); a `for-in` enumeration is not (it
-/// holds its key list unrooted across the traps), nor a `RegExp` method
-/// dispatched without a numbered call of its own.
+/// VM frame, a bare global read, a `for-in` enumeration (rooting its key
+/// list and chain across the traps), a call site's callee are vouched-for
+/// positions (an audited VM operation, or the callee itself); a `RegExp`
+/// method dispatched without a numbered call of its own is not.
 fn check_activity(host: &str, active: &[(&'static str, u32)]) -> alloc::vec::Vec<String> {
     let must = [
         "getter on the prototype chain",
         "setter",
         "proxy get trap",
         "proxy has trap (in)",
-        "object spread, own enumerable getter",
-        "template literal, valueOf / toString / @@toPrimitive",
-        "a host function as an iterator's next",
-        "a host function as a method call",
-    ];
-    let never = [
         "proxy ownKeys trap (for-in)",
         "for-in, a proxy prototype's ownKeys trap",
         "for-in, a proxy prototype's getOwnPropertyDescriptor trap",
         "for-in, a proxy prototype's getPrototypeOf trap",
-        "RegExp protocol with a host exec",
+        "for-in over a proxy, its descriptor and prototype traps",
+        "for-in over a proxy whose trap deletes keys and swaps the chain",
+        "object spread, own enumerable getter",
+        "template literal, valueOf / toString / @@toPrimitive",
+        "a host function as an iterator's next",
+        "a host function as a method call",
+        "bare global read, a lazy global's trigger",
+        "bare global reads of an accessor, in a loop and as a callee",
+        "bare global read, a proxy on the global object's chain",
     ];
+    let never = ["RegExp protocol with a host exec"];
     let mut bad = alloc::vec::Vec::new();
     for &(name, n) in active {
         #[cfg(feature = "std")]

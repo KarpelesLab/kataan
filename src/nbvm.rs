@@ -5749,7 +5749,16 @@ fn link_function_proto(ctx: &mut Ctx, f: Handle) {
 /// the realm; anything else (an absent name, the TDZ, a global-object accessor)
 /// takes the host's full resolution. Without a host the run cannot resolve
 /// globals at all, so it faults to the interpreter.
-fn vm_load_global(ctx: &mut Ctx, name: &str, cache: &SlotCache) -> Result<NanBox, VmError> {
+///
+/// From a VM frame (`regs`, its register file) the host's resolution lends
+/// the frame's registers, so a global accessor it runs — a lazily installed
+/// global's trigger — may collect (see `crate::realm::host_roots`).
+fn vm_load_global(
+    ctx: &mut Ctx,
+    name: &str,
+    cache: &SlotCache,
+    regs: &[NanBox],
+) -> Result<NanBox, VmError> {
     // A module's own top-level binding, slot-cached in its scope.
     if name.starts_with('\u{1}') {
         if let Some(v) = module_own_get(ctx, name, cache) {
@@ -5781,7 +5790,7 @@ fn vm_load_global(ctx: &mut Ctx, name: &str, cache: &SlotCache) -> Result<NanBox
             }
         }
     }
-    match with_host(ctx, |h| h.read_global(name)) {
+    match with_host_regs(ctx, regs, |h| h.read_global(name)) {
         Some(r) => r.map_err(VmError::from),
         None => Err(VmError::Unsupported),
     }
@@ -10852,7 +10861,7 @@ fn run_frame_at_ic(
                 let t = ctx.realm.type_of_value(regs[*a as usize]);
                 regs[*dst as usize] = NanBox::handle(ctx.realm.type_name_string(t).to_raw());
             }
-            Op::LoadGlobal { dst, name, cache } => match vm_load_global(ctx, name, cache) {
+            Op::LoadGlobal { dst, name, cache } => match vm_load_global(ctx, name, cache, regs) {
                 Ok(v) => regs[*dst as usize] = v,
                 Err(e) => handle_throw!(e),
             },

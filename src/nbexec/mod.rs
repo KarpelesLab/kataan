@@ -10393,6 +10393,16 @@ impl crate::nbvm::VmHost for Interp {
         if let Some((m, n)) = crate::nbvm::split_module_name(name) {
             return self.vm_module_read(m, n).map_err(exec_to_host);
         }
+        // Running at the global scope itself (no other scope saved aside), an
+        // audited operation (see `host_roots`): the resolution holds nothing
+        // but the global object across the global accessor (or the global
+        // object's proxy trap) it may run — a lazily installed global's
+        // trigger, which then collects as through `globalThis.name`.
+        if self.current.ptr_eq(&self.global_scope) {
+            return self
+                .audited_op(&[], |i| i.read_ident_ref(name))
+                .map_err(exec_to_host);
+        }
         self.at_global_env(|this| this.read_ident_ref(name))
             .map_err(exec_to_host)
     }
@@ -11256,12 +11266,15 @@ impl crate::nbvm::VmHost for Interp {
             return Ok((NanBox::handle(self.realm.new_array(keys).to_raw()), obj));
         }
         // A Proxy anywhere on the chain is walked through its traps (including
-        // `getPrototypeOf`, so the keys it inherits are enumerated too).
-        let trap_keys = match obj.as_handle() {
-            Some(raw) => self
-                .for_in_keys_through_proxies(Handle::from_raw(raw))
+        // `getPrototypeOf`, so the keys it inherits are enumerated too): an
+        // audited operation (see `host_roots`), `obj` rooted, the walk holding
+        // the rest. (Its keys are used after the segment closes only by what
+        // runs no code: the liveness proxy's and the key array's allocation.)
+        let trap_keys = match obj.as_handle().map(Handle::from_raw) {
+            Some(h) if self.chain_has_proxy(h) => self
+                .audited_op(&[obj], |i| i.for_in_keys_through_proxies(h))
                 .map_err(exec_to_host)?,
-            None => None,
+            _ => None,
         };
         let (keys, live) = match trap_keys {
             // The per-key liveness check must not be a real `key in obj`, which

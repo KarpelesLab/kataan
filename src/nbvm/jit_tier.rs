@@ -3218,7 +3218,7 @@ pub(crate) fn jit_helper_exec_op(
     // interpreter arm, without setting up a one-op frame.
     let direct = match op {
         Op::LoadGlobal { dst, name, cache } => {
-            Some(vm_load_global(ctx, name, cache).map(|v| regs[*dst as usize] = v))
+            Some(vm_load_global(ctx, name, cache, regs).map(|v| regs[*dst as usize] = v))
         }
         // `StoreGlobal`'s plain-binding fast path (the interpreter arm's first
         // step; its strict unresolvable-reference check precedes it).
