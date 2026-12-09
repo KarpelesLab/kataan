@@ -26,7 +26,7 @@ impl<'src> Parser<'src> {
     /// has already been consumed and the cursor is at `function`.
     pub(super) fn parse_function_expr(&mut self, is_async: bool, start: Span) -> Result<Expr> {
         let function = self.parse_function(start, is_async, false)?;
-        Ok(Expr::Function(function))
+        Ok(Expr::Function(alloc::boxed::Box::new(function)))
     }
 
     /// Parses a function declaration whose name is *optional* (for
@@ -272,12 +272,12 @@ impl<'src> Parser<'src> {
             }
         })?;
         let span = start.to(self.prev_span());
-        Ok(Expr::Arrow(Arrow {
+        Ok(Expr::Arrow(alloc::boxed::Box::new(Arrow {
             params,
             body,
             is_async,
             span,
-        }))
+        })))
     }
 
     // --- shared ---------------------------------------------------------

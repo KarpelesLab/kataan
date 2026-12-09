@@ -57,11 +57,11 @@ pub enum Expr {
         span: Span,
     },
     /// A template literal, e.g. `` `a${x}b` ``.
-    Template(TemplateLiteral),
+    Template(Box<TemplateLiteral>),
     /// A tagged template, e.g. `` tag`a${x}b` ``.
     TaggedTemplate {
         tag: Box<Expr>,
-        quasi: TemplateLiteral,
+        quasi: Box<TemplateLiteral>,
         span: Span,
     },
 
@@ -187,11 +187,11 @@ pub enum Expr {
     Sequence { expressions: Vec<Expr>, span: Span },
 
     /// A function expression: `function f() { … }`.
-    Function(Function),
+    Function(Box<Function>),
     /// An arrow function: `x => x + 1`.
-    Arrow(Arrow),
+    Arrow(Box<Arrow>),
     /// A class expression: `class { … }`.
-    Class(Class),
+    Class(Box<Class>),
 
     /// A `yield` / `yield*` expression (only inside a generator).
     Yield {

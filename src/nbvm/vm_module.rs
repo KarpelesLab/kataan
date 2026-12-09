@@ -135,7 +135,9 @@ pub fn compile_module_into(
                     name: String::from("default"),
                 }),
                 Stmt::Class(c) if c.id.is_none() => {
-                    body.push(default_binding(crate::ast::Expr::Class(c.clone())));
+                    body.push(default_binding(crate::ast::Expr::Class(
+                        alloc::boxed::Box::new(c.clone()),
+                    )));
                 }
                 Stmt::Expr { expression, .. } => body.push(default_binding((**expression).clone())),
                 other => push(other.clone(), &mut body, &mut fns),

@@ -1168,7 +1168,7 @@ impl<'src> Parser<'src> {
                     let span = expr.span().to(quasi.span);
                     expr = Expr::TaggedTemplate {
                         tag: Box::new(expr),
-                        quasi,
+                        quasi: Box::new(quasi),
                         span,
                     };
                 }
@@ -1458,9 +1458,9 @@ impl<'src> Parser<'src> {
                     span: tok.span,
                 })
             }
-            TokenKind::NoSubstitutionTemplate | TokenKind::TemplateHead => {
-                Ok(Expr::Template(self.parse_template_literal(false)?))
-            }
+            TokenKind::NoSubstitutionTemplate | TokenKind::TemplateHead => Ok(Expr::Template(
+                Box::new(self.parse_template_literal(false)?),
+            )),
             TokenKind::Keyword(Kw::True) => {
                 self.bump();
                 Ok(Expr::Bool {
@@ -1868,7 +1868,7 @@ impl<'src> Parser<'src> {
             let func = self.parse_method_tail(true, is_gen)?;
             return Ok(ObjectMember::Property {
                 key,
-                value: Box::new(Expr::Function(func)),
+                value: Box::new(Expr::Function(Box::new(func))),
                 shorthand: false,
                 method: true,
                 span: start.to(self.prev_span()),
@@ -1882,7 +1882,7 @@ impl<'src> Parser<'src> {
             let func = self.parse_method_tail(false, true)?;
             return Ok(ObjectMember::Property {
                 key,
-                value: Box::new(Expr::Function(func)),
+                value: Box::new(Expr::Function(Box::new(func))),
                 shorthand: false,
                 method: true,
                 span: start.to(self.prev_span()),
@@ -1924,7 +1924,7 @@ impl<'src> Parser<'src> {
                 let span = start.to(self.prev_span());
                 return Ok(ObjectMember::Property {
                     key: PropertyKey::Computed(Box::new(key_expr)),
-                    value: Box::new(Expr::Function(func)),
+                    value: Box::new(Expr::Function(Box::new(func))),
                     shorthand: false,
                     method: true,
                     span,
@@ -1966,7 +1966,7 @@ impl<'src> Parser<'src> {
                 let span = start.to(self.prev_span());
                 return Ok(ObjectMember::Property {
                     key,
-                    value: Box::new(Expr::Function(func)),
+                    value: Box::new(Expr::Function(Box::new(func))),
                     shorthand: false,
                     method: true,
                     span,
@@ -2003,7 +2003,7 @@ impl<'src> Parser<'src> {
             let span = start.to(self.prev_span());
             return Ok(ObjectMember::Property {
                 key: PropertyKey::Ident(name),
-                value: Box::new(Expr::Function(func)),
+                value: Box::new(Expr::Function(Box::new(func))),
                 shorthand: false,
                 method: true,
                 span,

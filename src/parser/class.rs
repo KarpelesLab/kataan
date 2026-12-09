@@ -23,7 +23,7 @@ impl<'src> Parser<'src> {
     /// Parses a class *expression* (the cursor is at `class`).
     pub(super) fn parse_class_expr(&mut self) -> Result<Expr> {
         let class = self.parse_class(false)?;
-        Ok(Expr::Class(class))
+        Ok(Expr::Class(Box::new(class)))
     }
 
     /// Parses a class declaration whose name is *optional* (for

@@ -16994,7 +16994,7 @@ pub fn compile_program_tail(
             Stmt::Var(decl) => match decl.declarations.as_slice() {
                 [d] => match (&d.target, &d.init) {
                     (BindingTarget::Ident(id), Some(Expr::Class(class))) => {
-                        Some((String::from(&*id.name), class))
+                        Some((String::from(&*id.name), &**class))
                     }
                     _ => None,
                 },
