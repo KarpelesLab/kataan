@@ -761,6 +761,38 @@ fn install_util(interp: &mut Interp) {
             k == "DataView" || (k.len() > 5 && k.ends_with("Array") && k != "Array")
         })))
     });
+    set_fn(interp, types, "isAsyncFunction", 1, |cx, _t, args| {
+        Ok(NanBox::boolean(
+            cx.interp_mut().function_flavour(arg(args, 0)).0,
+        ))
+    });
+    set_fn(interp, types, "isGeneratorFunction", 1, |cx, _t, args| {
+        Ok(NanBox::boolean(
+            cx.interp_mut().function_flavour(arg(args, 0)).1,
+        ))
+    });
+    set_fn(interp, types, "isGeneratorObject", 1, |cx, _t, args| {
+        Ok(NanBox::boolean(
+            cx.interp_mut().is_generator_object(arg(args, 0)),
+        ))
+    });
+    set_fn(
+        interp,
+        types,
+        "isModuleNamespaceObject",
+        1,
+        |cx, _t, args| {
+            Ok(NanBox::boolean(
+                cx.interp_mut().is_module_namespace(arg(args, 0)),
+            ))
+        },
+    );
+    // No value is a V8 `External` here (no native addons).
+    set_fn(interp, types, "isExternal", 1, |_cx, _t, _args| {
+        Ok(NanBox::boolean(false))
+    });
+    // (`isKeyObject` / `isCryptoKey` are JS, over `node:crypto` and the
+    // `CryptoKey` global: `src/host/cjs.rs`'s prelude.)
     interp
         .realm_mut()
         .set_property(util, "types", NanBox::handle(types.to_raw()));

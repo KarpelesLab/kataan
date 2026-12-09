@@ -91,6 +91,43 @@ impl Interp {
         None
     }
 
+    /// Whether `v` is a (sync or async) generator object, by its internal
+    /// generator slot.
+    #[must_use]
+    pub(crate) fn is_generator_object(&self, v: NanBox) -> bool {
+        v.as_handle().map(Handle::from_raw).is_some_and(|h| {
+            self.realm.has_own(h, crate::nbvm::VM_GEN)
+                || self.realm.has_own(h, crate::nbvm::VM_AGEN)
+        })
+    }
+
+    /// Whether `v` is a module namespace object.
+    #[must_use]
+    pub(crate) fn is_module_namespace(&self, v: NanBox) -> bool {
+        v.as_handle()
+            .is_some_and(|h| self.module_namespaces.contains_key(&h))
+    }
+
+    /// Whether the function `v` is an async function / a generator function
+    /// (`(async, generator)`; an async generator function is both), by its
+    /// `[[Prototype]]` (the intrinsic its kind of definition links it to).
+    pub(crate) fn function_flavour(&mut self, v: NanBox) -> (bool, bool) {
+        let Some(h) = v.as_handle().map(Handle::from_raw) else {
+            return (false, false);
+        };
+        if self.realm.type_of(h) != Some("function") {
+            return (false, false);
+        }
+        let Some(p) = self.realm.object_proto(h) else {
+            return (false, false);
+        };
+        let is = |q: Option<Handle>| q == Some(p);
+        let ag = self.async_generator_function_prototype();
+        let a = self.async_function_prototype();
+        let g = self.generator_function_prototype();
+        (is(a) || is(ag), is(g) || is(ag))
+    }
+
     fn wrapper_kind(&self, p: NanBox) -> &'static str {
         if p.is_number() {
             return "Number";

@@ -192,6 +192,34 @@ function addBuiltin(name, obj) {
   hAdd(name, keys(obj));
 }
 ["path", "os", "util", "querystring", "process"].forEach(function (n) { addBuiltin(n, g[n]); });
+// The subpaths that are objects of an eager module.
+if (g.path) { addBuiltin("path/posix", g.path.posix); addBuiltin("path/win32", g.path.win32); }
+if (g.util) {
+  var ut = g.util.types;
+  if (ut && !ut.isKeyObject) {
+    // (By class: `node:crypto` loads only to answer for an object.)
+    ut.isKeyObject = function isKeyObject(v) {
+      if (v === null || typeof v !== "object") return false;
+      var c = lib.crypto;
+      return !!(c && typeof c.KeyObject === "function" && v instanceof c.KeyObject);
+    };
+    ut.isCryptoKey = function isCryptoKey(v) {
+      if (v === null || typeof v !== "object") return false;
+      var C = g.CryptoKey;
+      return typeof C === "function" && v instanceof C;
+    };
+  }
+  addBuiltin("util/types", ut);
+  // `sys`: `util`, with Node's runtime deprecation warning on its first load.
+  defProp(builtins, "sys", { configurable: true, enumerable: true, get: function () {
+    defProp(builtins, "sys", { value: g.util, writable: true, configurable: true, enumerable: true });
+    if (g.process && typeof g.process.emitWarning === "function") {
+      g.process.emitWarning("sys is deprecated. Use util instead.", "DeprecationWarning", "DEP0025");
+    }
+    return g.util;
+  } });
+  hAdd("sys", keys(g.util));
+}
 // (`Blob` is read on use: the CLI installs it on first use, `crate::host::lazy`.)
 if (g.Buffer) {
   var bufMod = { Buffer: g.Buffer, atob: g.atob, btoa: g.btoa, get Blob() { return g.Blob; }, get File() { return g.File; } };
@@ -259,10 +287,12 @@ if (g.setTimeout) {
 Module.Module = Module;
 Module.createRequire = createRequire;
 Module._cache = cache;
-Module.builtinModules = keys(builtins).concat(["module"]).sort();
+// (`node:test` is in neither: it exists only with its scheme, as in Node.)
+Module.builtinModules = keys(builtins).filter(function (n) { return n !== "test"; }).concat(["module"]).sort();
 Module.isBuiltin = function isBuiltin(id) {
   var n = String(id);
   if (n.slice(0, 5) === "node:") n = n.slice(5);
+  else if (n === "test") return false;
   return n === "module" || n in builtins;
 };
 addBuiltin("module", Module);
