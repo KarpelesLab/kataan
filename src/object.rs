@@ -4093,6 +4093,42 @@ mod tests {
     }
 
     #[test]
+    fn near_spill_needs_no_rare_part_and_far_values_live_in_it() {
+        let root = Shape::root();
+        let mut o = Object::new(Rc::clone(&root));
+        for i in 0..FAR_FROM {
+            o.set(&alloc::format!("k{i}"), n(i as f64));
+        }
+        // Up to the near spill: the lean part alone.
+        let x = o.extra.as_deref().expect("spilled values live in `extra`");
+        assert!(x.rare.is_none() && x.only_spill());
+        assert_eq!(o.spilled(), SPILL_NEAR);
+        // One more: the far spill, in the rare part, which still counts as
+        // holding only slot values.
+        o.set("far", n(99.0));
+        let x = o.extra.as_deref().expect("part");
+        assert_eq!(x.rare.as_deref().map(|r| r.far.len()), Some(1));
+        assert!(o.is_plain_shaped());
+        assert_eq!(o.get("far").map(NanBox::to_bits), Some(n(99.0).to_bits()));
+        assert_eq!(o.slots_iter().count(), FAR_FROM + 1);
+        // Dropping the far value again (deleting the last key) frees the
+        // emptied rare part.
+        o.delete(root, "far");
+        assert!(o.extra.as_deref().is_some_and(|x| x.rare.is_none()));
+        for i in 0..FAR_FROM {
+            let k = alloc::format!("k{i}");
+            assert_eq!(o.get(&k).map(NanBox::to_bits), Some(n(i as f64).to_bits()));
+        }
+        // A pooled part comes back fresh.
+        let mut pool = ExtraPool::default();
+        o.set_class_tag(7);
+        o.release(&mut pool);
+        assert_eq!(pool.len(), 1);
+        let back = pool.boxes.pop().expect("pooled");
+        assert!(back.rare.is_none() && back.class_tag == NO_CLASS_TAG);
+    }
+
+    #[test]
     fn values_spill_past_the_inline_room_and_survive_deletes() {
         let mut o = Object::new(Shape::root());
         let keys = ["a", "b", "c", "d", "e", "f", "g"];

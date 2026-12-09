@@ -553,11 +553,9 @@ These make Kataan more than a fast interpreter. They are *engine* capabilities
 > and fills receiver-cache keys it rarely needs. Objects with a fifth
 > property still spill: an `Object` is one fixed 64-byte heap cell (the
 > arena is a `Vec` of equal slots), so inline capacity cannot follow a
-> constructor's final shape without a variable-size cell or freeing a
-> header word (the prototype into the shape); measured, the spill (the
-> compiled transition's pool pop, the sweep's `ExtraPool::give`) is ~10%
-> of derived_class (`this.kind` replaced by a fourth-slot write: 366 →
-> 328 ms). And the **Cranelift-style shared backend** below.
+> constructor's final shape; since 2026-12 the spill is a lean 80-byte
+> part that compiled code's literal, constructor and fresh-add fast paths
+> fill from a pool (§5.1, "Object layout (2026-12)"). And the **Cranelift-style shared backend** below.
 
 Today the JIT compiles integer/float numeric functions and bails to the
 interpreter for everything else. "Complete" means hot functions JIT regardless of
@@ -3956,6 +3954,69 @@ modules run at startup; see §2.3.)
 - **Benchmarks:** SunSpider/Kraken-style microbenchmarks + realistic scripts;
   cold-start vs `node -e` / `bun`; code-cache load/evict/reload throughput;
   per-object memory vs V8/JSC heaps.
+
+#### Object layout (2026-12)
+
+**Constraint.** The heap is a `Vec` of equal 72-byte slots (a 64-byte `Cell`
+plus the slot header); handles are slot indices, and the moving collector
+relocates by slot. A variable-size object cell (V8-style in-object slack
+tracking) would need multi-slot cells or a second arena behind every
+`heap.get`, so per-allocation inline capacity is out of reach without
+rebuilding the heap. A bigger fixed cell (8 inline slots, 104-byte slots)
+would grow every cell (strings, arrays, closures) by 44% and small objects'
+memory by a third. So the object stays one 64-byte cell with four inline
+slots, and the work went into what the fifth property costs.
+
+**Measured before (e9e51e7f, 400K constructions + reads/writes,
+callgrind):** 4 fields 121M instructions, 5 fields 261M, 8 fields 351M, 12
+fields 470M; object literals of 4 / 5 / 8 / 12 keys 116M / 420M / 477M /
+557M. 1M eight-field literals: 330 MB RSS (four fields: 95 MB; node 172 MB).
+The spill allocated a ~240-byte `ObjectExtra` (the near spill plus every
+rare list, the dictionary, the index and the key-order log); the literal
+and constructor fast paths stopped at the inline slots.
+
+**Design.**
+- The out-of-line part is now **lean, 80 bytes**: the eight near-spill
+  values, the class tag and one pointer to a `Rare` part holding everything
+  else (far spill, dictionary, accessors, attribute marks, key-order log,
+  attribute index, hidden-prefix count), allocated on first write. The
+  spilled count is not stored (it is the slot count past the inline room).
+  Every value of an object of up to 12 data properties is one load from the
+  object; compiled code reads the far spill and the accessor/attribute words
+  one load further, and a part without a rare part passes the add and
+  `for…in` plainness checks on one test.
+- Compiled code's **inline object literal** (up to `OBJ_LIT_MAX_KEYS` = 12
+  keys), **pre-initialised constructor run** and **fresh-chain adds** reach
+  the near spill: each takes a part from the heap's `ExtraPool` (checked
+  before anything is written, so a miss changes nothing) and stores the
+  values past the inline room into it. The slow paths that build such an
+  object top an empty pool up with 256 parts. A dying object's plain part
+  returns to the pool inline in the sweep.
+- Both backends: x86-64 emits the new allocation paths; aarch64's generic
+  tier reads spilled slots through the new layout (it has no inline
+  allocation paths).
+
+**After:** 5 / 8 / 12 fields 148M / 167M / 185M instructions (−43% / −52% /
+−61%); literals of 5 / 8 / 12 keys 141M / 161M / 182M (−66% / −66% / −67%);
+4 fields unchanged. 1M eight-field literals 173 MB (node 172 MB); 2- and
+4-field objects unchanged at 95 MB (node 125 / 140 MB). Startup unchanged
+(4.7M instructions for `kataan run empty.js`). derived_class (`bench/js4`)
+−2.5% instructions: its remaining gap is compiled code, not layout.
+
+**Considered and deferred.**
+- *Interned (atom) shape keys.* Realm boot creates ~1,100 shape nodes at
+  ~325 instructions each (two allocations: node and key), about 13% of
+  `Interp::new`. Interning would save the key allocation (~40 instructions)
+  but add a table probe, about 1% of boot, while every shape API and caller
+  takes `&str`; not worth the churn on its own. The bigger lever is sharing
+  built-in transition chains across realms (a per-thread layout cache),
+  which pays only for multi-realm programs (`vm`, workers).
+- *Per-site right-sized spill.* With one part size, right-sizing would need
+  several part types behind one pointer; the 80-byte part already matches
+  node's per-object memory at 8 fields.
+- *Freeing a header word* (the prototype into the shape) for a fifth inline
+  slot: every prototype-reading JIT path changes and shapes split per
+  prototype, for one slot.
 
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
