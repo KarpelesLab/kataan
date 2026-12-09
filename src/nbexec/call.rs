@@ -2154,6 +2154,10 @@ impl Interp {
     /// argument coercions of `Date` / `Error` / `RegExp` (each holding
     /// nothing those calls' roots do not cover).
     fn construct_serial(&mut self, callee: NanBox, args: &[NanBox]) -> Result<NanBox, ExecError> {
+        // `new Uint8Array(n)` and its kin: nothing to dispatch, enter or frame.
+        if let Some(v) = self.typed_array_construct_fast(callee, args) {
+            return Ok(v);
+        }
         // A built-in constructor called while VM code runs: an activation in
         // stack traces (`at new Promise (<anonymous>)`).
         if !self.realm.vm_frames.is_empty() && self.builtin_has_frame(callee) {

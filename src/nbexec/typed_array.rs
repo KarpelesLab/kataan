@@ -16,12 +16,19 @@ impl Interp {
     /// `new ArrayBuffer(n)`; mutations via a view are visible through
     /// [`realm`](Self::realm)`.bytes_at(buffer_bytes)`.
     pub fn array_buffer_from_bytes(&mut self, bytes: &[u8]) -> Handle {
-        let obj = self.realm.new_object();
         let store = self.realm.new_bytes(bytes.to_vec());
+        self.array_buffer_object(store)
+    }
+
+    /// A fresh `ArrayBuffer` object over the byte store `store`: its hidden
+    /// `ARRAY_BUFFER_BYTES` slot, inheriting `%ArrayBuffer.prototype%` (or
+    /// `%Object.prototype%` before that is installed) — built in one step.
+    pub(crate) fn array_buffer_object(&mut self, store: Handle) -> Handle {
+        let proto = self
+            .array_buffer_proto()
+            .or_else(|| self.realm.default_object_proto());
         self.realm
-            .set_hidden_property(obj, ARRAY_BUFFER_BYTES, NanBox::handle(store.to_raw()));
-        self.link_array_buffer_proto(obj);
-        obj
+            .new_hidden_slot_object(ARRAY_BUFFER_BYTES, NanBox::handle(store.to_raw()), proto)
     }
 
     /// Builds a JS-visible `ArrayBuffer` object that wraps an **external**,
@@ -42,14 +49,10 @@ impl Interp {
         len: usize,
         free: Option<crate::cell::ExternFree>,
     ) -> Handle {
-        let obj = self.realm.new_object();
         // SAFETY: forwarded to the caller's contract documented above.
         #[allow(unsafe_code)]
         let store = unsafe { self.realm.wrap_external_bytes(ptr, len, free) };
-        self.realm
-            .set_hidden_property(obj, ARRAY_BUFFER_BYTES, NanBox::handle(store.to_raw()));
-        self.link_array_buffer_proto(obj);
-        obj
+        self.array_buffer_object(store)
     }
 
     /// The contiguous `Cell::Bytes` store handle backing the `ArrayBuffer` object
@@ -78,14 +81,29 @@ impl Interp {
         offset: usize,
         length: usize,
     ) -> Option<Handle> {
+        self.typed_array_over_with_proto(buffer, kind, offset, length, None)
+    }
+
+    /// [`typed_array_over`](Self::typed_array_over) with `[[Prototype]]`
+    /// `proto` (the kind's intrinsic prototype when `None`), linked once.
+    pub(crate) fn typed_array_over_with_proto(
+        &mut self,
+        buffer: Handle,
+        kind: u8,
+        offset: usize,
+        length: usize,
+        proto: Option<Handle>,
+    ) -> Option<Handle> {
         let bytes_h = self.array_buffer_bytes(buffer)?;
         let view = self
             .realm
             .new_typed_array(bytes_h, buffer, offset, length, kind);
-        if let Some(proto) = TYPED_ARRAY_KINDS
-            .get(kind as usize)
-            .and_then(|(name, _)| self.intrinsic_proto(name))
-        {
+        let proto = proto.or_else(|| {
+            TYPED_ARRAY_KINDS
+                .get(kind as usize)
+                .and_then(|(name, _)| self.intrinsic_proto(name))
+        });
+        if let Some(proto) = proto {
             self.realm.set_native_proto(view, proto);
         }
         Some(view)
@@ -812,15 +830,58 @@ impl Interp {
         Ok(n as usize)
     }
 
+    /// `new TA(length)` for a built-in typed-array constructor `callee` of
+    /// the running realm, called with `new.target` = itself and a Number
+    /// `length` that is already a valid index: the zeroed view over a fresh
+    /// buffer, built without the general constructor's dispatch (nothing in
+    /// it can run user code or throw). `None`, having done nothing, for any
+    /// other construction, which then takes the general path.
+    pub(crate) fn typed_array_construct_fast(
+        &mut self,
+        callee: NanBox,
+        args: &[NanBox],
+    ) -> Option<NanBox> {
+        if self.reflect_new_target.is_some() {
+            return None;
+        }
+        let n = args.first()?.as_number()?;
+        let h = Handle::from_raw(callee.as_handle()?);
+        let id = self.realm.native_at(h)?;
+        let kind = id.checked_sub(N_TYPED_ARRAY_BASE)?;
+        let &(_, elem_size) = TYPED_ARRAY_KINDS.get(usize::from(kind))?;
+        // ToIndex of an integral Number in range is itself; anything else
+        // (a fraction, a negative, NaN, past the cap) coerces or throws there.
+        if !(n >= 0.0 && n <= self.realm.limits.max_array_len as f64 && n as usize as f64 == n) {
+            return None;
+        }
+        let length = n as usize;
+        let byte_len = length.checked_mul(elem_size as usize)?;
+        // A constructor of another realm builds against that realm's
+        // intrinsics.
+        if self.get_function_realm(h) != self.cur_realm {
+            return None;
+        }
+        // `GetPrototypeFromConstructor(callee, …)`: its own `prototype` (a
+        // non-writable, non-configurable data property of a built-in
+        // constructor).
+        let proto = self
+            .realm
+            .get_property(h, "prototype")
+            .filter(|p| self.is_object_value(*p))?;
+        let proto = Handle::from_raw(proto.as_handle()?);
+        let bytes = self.realm.new_bytes(alloc::vec![0u8; byte_len]);
+        let buf = self.array_buffer_object(bytes);
+        let view = self
+            .realm
+            .new_typed_array_with_proto(bytes, buf, 0, length, kind as u8, proto);
+        Some(NanBox::handle(view.to_raw()))
+    }
+
     /// Builds an `ArrayBuffer` object of `len` zeroed bytes — a contiguous
     /// [`Cell::Bytes`] store under the hidden `ARRAY_BUFFER_BYTES` slot.
     pub(crate) fn make_array_buffer(&mut self, len: usize) -> Handle {
-        let obj = self.realm.new_object();
         let bytes = self.realm.new_bytes(alloc::vec![0u8; len]);
-        self.realm
-            .set_hidden_property(obj, ARRAY_BUFFER_BYTES, NanBox::handle(bytes.to_raw()));
-        self.link_array_buffer_proto(obj);
-        obj
+        self.array_buffer_object(bytes)
     }
 
     /// Builds a `SharedArrayBuffer`'s object over `len` zeroed bytes. Identical
@@ -999,8 +1060,11 @@ impl Interp {
     /// the chain). `None` only before `install_globals` has run.
     pub(crate) fn array_buffer_proto(&mut self) -> Option<Handle> {
         // The **running realm's** `%ArrayBuffer.prototype%` (`enter_realm` swaps
-        // `global_scope`), so a buffer built while a `$262.createRealm()` realm is
-        // running inherits that realm's prototype.
+        // the realm intrinsics and `global_scope`), so a buffer built while a
+        // `$262.createRealm()` realm is running inherits that realm's prototype.
+        if let Some(p) = self.realm.array_buffer_proto_intrinsic() {
+            return Some(p);
+        }
         self.global_scope
             .get("ArrayBuffer")
             .and_then(|v| v.as_handle())

@@ -4077,6 +4077,9 @@ impl Interp {
                 continue;
             };
             let proto = self.realm.new_object_with_proto(Some(obj_proto));
+            if name == "ArrayBuffer" {
+                self.realm.set_array_buffer_proto_intrinsic(proto);
+            }
             self.realm
                 .set_hidden_property(proto, "constructor", NanBox::handle(ctor.to_raw()));
             // Brand the prototype so its slot-requiring accessors throw a TypeError

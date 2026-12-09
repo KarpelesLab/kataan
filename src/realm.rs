@@ -261,6 +261,10 @@ pub struct Realm {
     /// the marker key they were grown for (see
     /// [`Realm::init_vm_fn_prototype`]), made on first use.
     vm_fn_proto_shapes: Option<(Rc<Shape>, Rc<Shape>, Rc<str>)>,
+    /// The one-key layout of an `ArrayBuffer` object (its hidden byte-store
+    /// slot, non-enumerable by layout alone), with the key it was grown for
+    /// (see [`Realm::new_hidden_slot_object`]), made on first use.
+    hidden_slot_shape: Option<(Rc<Shape>, Rc<str>)>,
     /// The VM closures that owe their `MakeConstructor` properties (see
     /// [`Realm::defer_vm_fn_prototype`]): every closure whose cell has
     /// `owes_proto` set is here (a closure materialized on its own since may
@@ -696,6 +700,9 @@ pub struct Realm {
     /// The shared abstract `%TypedArray%` intrinsic constructor (the value
     /// `Object.getPrototypeOf(Int8Array)` returns), installed at global setup.
     typed_array_intrinsic: Option<Handle>,
+    /// `%ArrayBuffer.prototype%`, the `[[Prototype]]` of every `ArrayBuffer`
+    /// the engine allocates, installed at global setup.
+    array_buffer_proto_intrinsic: Option<Handle>,
     /// The realm's `Function.prototype` intrinsic (the default `[[Prototype]]` of
     /// every ordinary/native callable). Installed at global setup; until then a
     /// callable's prototype resolves to `None`. A callable's `[[Prototype]]` can
@@ -1312,6 +1319,8 @@ pub struct RealmIntrinsics {
     pub boolean_proto: Option<Handle>,
     /// The shared abstract `%TypedArray%` intrinsic constructor.
     pub typed_array: Option<Handle>,
+    /// `%ArrayBuffer.prototype%`.
+    pub array_buffer_proto: Option<Handle>,
     /// The realm's single `%ThrowTypeError%` intrinsic.
     pub throw_type_error: Option<Handle>,
 }
@@ -1507,6 +1516,7 @@ impl Realm {
             root_shape: Shape::root(),
             builtin_fn_shape: None,
             vm_fn_proto_shapes: None,
+            hidden_slot_shape: None,
             owed_fn_protos: Vec::new(),
             owed_fn_protos_old: 0,
             owed_fn_props: None,
@@ -1604,6 +1614,7 @@ impl Realm {
             inst_memo: inst_memo::InstMemo::default(),
             native_class_tags: alloc::collections::BTreeMap::new(),
             typed_array_intrinsic: None,
+            array_buffer_proto_intrinsic: None,
             function_proto_intrinsic: None,
             jit_function_proto: u64::MAX,
             has_instance_key: None,
@@ -2010,6 +2021,17 @@ impl Realm {
         self.typed_array_intrinsic = Some(handle);
     }
 
+    /// Records the realm's `%ArrayBuffer.prototype%` intrinsic.
+    pub fn set_array_buffer_proto_intrinsic(&mut self, handle: Handle) {
+        self.array_buffer_proto_intrinsic = Some(handle);
+    }
+
+    /// The realm's `%ArrayBuffer.prototype%` intrinsic, if installed.
+    #[must_use]
+    pub fn array_buffer_proto_intrinsic(&self) -> Option<Handle> {
+        self.array_buffer_proto_intrinsic
+    }
+
     /// Records the realm's `%Function.prototype%` intrinsic — the default
     /// `[[Prototype]]` for every ordinary/native callable.
     pub fn set_function_proto_intrinsic(&mut self, handle: Handle) {
@@ -2119,6 +2141,7 @@ impl Realm {
             number_proto: self.number_proto_intrinsic,
             boolean_proto: self.boolean_proto_intrinsic,
             typed_array: self.typed_array_intrinsic,
+            array_buffer_proto: self.array_buffer_proto_intrinsic,
             throw_type_error: self.throw_type_error_intrinsic,
         }
     }
@@ -2149,6 +2172,7 @@ impl Realm {
         self.number_proto_intrinsic = s.number_proto;
         self.boolean_proto_intrinsic = s.boolean_proto;
         self.typed_array_intrinsic = s.typed_array;
+        self.array_buffer_proto_intrinsic = s.array_buffer_proto;
         self.throw_type_error_intrinsic = s.throw_type_error;
     }
 
@@ -3233,6 +3257,44 @@ impl Realm {
         h
     }
 
+    /// A fresh ordinary object whose one own property is the internal key
+    /// `key` (non-enumerable, as [`set_hidden_property`](Self::set_hidden_property)
+    /// leaves it) holding `value`, with `[[Prototype]]` `proto` — what
+    /// [`new_object`](Self::new_object), `set_hidden_property` and
+    /// [`set_object_proto`](Self::set_object_proto) make, built at once on a
+    /// layout that carries the attribute itself (so no attribute-mark part is
+    /// allocated). An `ArrayBuffer` object over its byte store is one.
+    pub fn new_hidden_slot_object(
+        &mut self,
+        key: &str,
+        value: NanBox,
+        proto: Option<Handle>,
+    ) -> Handle {
+        let shape = match &self.hidden_slot_shape {
+            Some((s, k)) if k.as_ref() == key => Rc::clone(s),
+            _ => {
+                let s = Shape::implied_ctor_layout(&self.root_shape, key);
+                self.hidden_slot_shape = Some((Rc::clone(&s), Rc::from(key)));
+                s
+            }
+        };
+        let Some(obj) = Object::with_implied_ctor_attrs(shape, [value], proto) else {
+            // (A one-key layout always holds one value.)
+            let h = self.new_object();
+            self.set_hidden_property(h, key, value);
+            self.set_object_proto(h, proto);
+            return h;
+        };
+        let h = self.heap.alloc(Cell::Object(obj));
+        // A fresh (young) container records no old→young edge: each barrier
+        // reduces to the incremental marker's shading.
+        if let (Some(p), Some(marker)) = (proto, self.incremental.as_mut()) {
+            marker.mark_grey(p);
+        }
+        self.shade_stored(value);
+        h
+    }
+
     /// Allocates a string value in the heap and returns its handle.
     pub fn new_string(&mut self, s: &str) -> Handle {
         self.heap.alloc(Cell::Str(Rope::from(s)))
@@ -3904,6 +3966,28 @@ impl Realm {
             kind,
             shared_tracking: false,
         })
+    }
+
+    /// [`new_typed_array`](Self::new_typed_array) with `[[Prototype]]`
+    /// `proto` — what [`set_native_proto`](Self::set_native_proto) of the
+    /// fresh view records, without finding the cell again for each step.
+    pub fn new_typed_array_with_proto(
+        &mut self,
+        buffer: Handle,
+        array_buffer: Handle,
+        byte_offset: usize,
+        length: usize,
+        kind: u8,
+        proto: Handle,
+    ) -> Handle {
+        let view = self.new_typed_array(buffer, array_buffer, byte_offset, length, kind);
+        if self.watched_cells.contains_key(&view.to_raw()) {
+            crate::object::bump_proto_epoch();
+        }
+        self.note_typed_proto(view, Some(proto));
+        self.native_protos.insert(view.to_raw(), proto);
+        self.gc_side_log.push(view.to_raw());
+        view
     }
 
     /// The `[[ViewedArrayBuffer]]` object handle of the typed-array view at
@@ -10084,6 +10168,7 @@ impl Realm {
             [
                 self.default_object_proto,
                 self.typed_array_intrinsic,
+                self.array_buffer_proto_intrinsic,
                 self.function_proto_intrinsic,
                 self.throw_type_error_intrinsic,
                 self.array_proto_intrinsic,

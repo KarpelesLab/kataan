@@ -29,7 +29,7 @@
 
 use super::{
     ARRAY_BUFFER_BYTES, ARRAY_BUFFER_IMMUTABLE, Ctx, DATA_VIEW_BUF, DATA_VIEW_LEN, DATA_VIEW_OFF,
-    Interp, SHARED_ARRAY_BUFFER_BRAND,
+    Interp, SHARED_ARRAY_BUFFER_BRAND, TYPED_ARRAY_KINDS,
 };
 use crate::heap::Handle;
 use crate::nanbox::NanBox;
@@ -153,20 +153,27 @@ impl Interp {
     /// A fresh `ArrayBuffer` object whose store *is* `bytes` (moved, not
     /// copied).
     pub(crate) fn array_buffer_from_vec(&mut self, bytes: Vec<u8>) -> Handle {
-        let obj = self.realm.new_object();
         let store = self.realm.new_bytes(bytes);
-        self.realm
-            .set_hidden_property(obj, ARRAY_BUFFER_BYTES, NanBox::handle(store.to_raw()));
-        self.link_array_buffer_proto(obj);
-        obj
+        self.array_buffer_object(store)
     }
 
     /// A fresh `Uint8Array` over a fresh `ArrayBuffer` whose store is `bytes`.
     pub(crate) fn uint8_array_from_vec(&mut self, bytes: Vec<u8>) -> Handle {
+        self.uint8_array_from_vec_with_proto(bytes, None)
+    }
+
+    /// [`uint8_array_from_vec`](Self::uint8_array_from_vec) with
+    /// `[[Prototype]]` `proto` (`%Uint8Array.prototype%` when `None`).
+    fn uint8_array_from_vec_with_proto(&mut self, bytes: Vec<u8>, proto: Option<Handle>) -> Handle {
         let len = bytes.len();
-        let buf = self.array_buffer_from_vec(bytes);
-        self.typed_array_over(buf, 1, 0, len)
-            .expect("a fresh ArrayBuffer has a byte store")
+        let store = self.realm.new_bytes(bytes);
+        let buf = self.array_buffer_object(store);
+        match proto.or_else(|| self.intrinsic_proto(TYPED_ARRAY_KINDS[1].0)) {
+            Some(proto) => self
+                .realm
+                .new_typed_array_with_proto(store, buf, 0, len, 1, proto),
+            None => self.realm.new_typed_array(store, buf, 0, len, 1),
+        }
     }
 }
 
@@ -302,24 +309,18 @@ impl Ctx<'_> {
         proto: NanBox,
     ) -> Option<NanBox> {
         let b = Handle::from_raw(buffer.as_handle()?);
-        let view = self.interp.typed_array_over(b, 1, off, len)?;
-        if let Some(p) = proto.as_handle() {
-            self.interp
-                .realm
-                .set_native_proto(view, Handle::from_raw(p));
-        }
+        let proto = proto.as_handle().map(Handle::from_raw);
+        let view = self
+            .interp
+            .typed_array_over_with_proto(b, 1, off, len, proto)?;
         Some(NanBox::handle(view.to_raw()))
     }
 
     /// A fresh `Uint8Array` over `bytes` (moved in) with `[[Prototype]]`
     /// `proto` — a `Buffer` when `proto` is `Buffer.prototype`.
     pub(crate) fn new_uint8_array_with_proto(&mut self, bytes: Vec<u8>, proto: NanBox) -> NanBox {
-        let view = self.interp.uint8_array_from_vec(bytes);
-        if let Some(p) = proto.as_handle() {
-            self.interp
-                .realm
-                .set_native_proto(view, Handle::from_raw(p));
-        }
+        let proto = proto.as_handle().map(Handle::from_raw);
+        let view = self.interp.uint8_array_from_vec_with_proto(bytes, proto);
         NanBox::handle(view.to_raw())
     }
 
