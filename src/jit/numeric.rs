@@ -1305,6 +1305,9 @@ type LazyArgs = (usize, usize, bool, Vec<(u8, u16)>);
 
 /// The per-compilation state of the numeric emitter.
 pub(super) struct NumGen {
+    /// The body's `switch` dispatches compiled to jump tables
+    /// (`switch_tree::Dispatch`), by their first op (ascending).
+    pub(super) dispatches: Vec<super::switch_tree::Dispatch>,
     types: Types,
     /// Per register: never a Number, a String or a BigInt
     /// ([`ident::identity_regs`]), so `===` with it compares words.
@@ -1733,6 +1736,25 @@ fn allocating_region_op(op: &GenericOp, bc: &Op, sa: u8) -> bool {
         }
         _ => false,
     }
+}
+
+/// The body's `switch` dispatches that become jump tables
+/// ([`super::switch_tree::dispatch`]), by their first op: one per
+/// dispatch (none is looked for inside one found).
+fn plan_dispatches(bytecode: &[Op]) -> Vec<super::switch_tree::Dispatch> {
+    let mut out: Vec<super::switch_tree::Dispatch> = Vec::new();
+    if !super::switch_tree::table_enabled() {
+        return out;
+    }
+    for pc in 0..bytecode.len() {
+        if out.last().is_some_and(|d| d.ops.binary_search(&pc).is_ok()) {
+            continue;
+        }
+        if let Some(d) = super::switch_tree::dispatch(bytecode, pc) {
+            out.push(d);
+        }
+    }
+    out
 }
 
 /// Whether region `r`'s leave arms ([`iter_arms`]) are all guard diamonds
@@ -2551,6 +2573,7 @@ impl NumGen {
             plain_lazy: Vec::new(),
             icur: Vec::new(),
             loop_body: Vec::new(),
+            dispatches: plan_dispatches(bytecode),
         };
         me.icur = (0..n).filter(|&pc| me.iter_hoisted(pc).is_some()).collect();
         me
@@ -4823,6 +4846,10 @@ impl NumGen {
         ops: &[GenericOp],
         reg: Option<usize>,
     ) -> Option<bool> {
+        // A `switch` dispatch: one jump table.
+        if self.emit_dispatch(a, labels, pc, ops)? {
+            return Some(true);
+        }
         let op = ops[pc];
         let bc = self.bc(pc)?;
         match op {

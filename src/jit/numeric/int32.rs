@@ -2172,6 +2172,93 @@ impl NumGen {
     /// on a planning mismatch, `Some(false)` to run the double emitter (with the
     /// op's int operands shadowed first).
     #[allow(clippy::too_many_lines)]
+    /// The `switch` dispatch whose first op is `pc` (`switch_tree::Dispatch`)
+    /// as one jump table, in the version being emitted (its fast or integer
+    /// one; a plain copy's ops are where leaves land, so it keeps them):
+    /// the subject's exact int32 (an int register's GPR, else from its
+    /// double location, any other value to the default) indexes the table
+    /// of the version's labels for the dispatch's exits (an exit leaving
+    /// the region through its stub), and the dispatch's other ops are not
+    /// emitted. `Some(false)` when there is none here.
+    pub(super) fn emit_dispatch(
+        &mut self,
+        a: &mut X64Assembler,
+        labels: &[Label],
+        pc: usize,
+        ops: &[GenericOp],
+    ) -> Option<bool> {
+        if self.copy {
+            return Some(false);
+        }
+        let Ok(k) = self.dispatches.binary_search_by_key(&pc, |d| d.ops[0]) else {
+            return Some(false);
+        };
+        let reg = if self.imode.is_some() {
+            self.imode
+        } else {
+            self.region_at(pc)
+        };
+        let Some(ri) = reg else {
+            return Some(false);
+        };
+        let (head, end) = (self.regions[ri].head, self.regions[ri].end);
+        let d = &self.dispatches[k];
+        if d.ops.iter().any(|&q| q <= head || q > end) {
+            return Some(false);
+        }
+        // (Nor does a compiled branch enter it past its first op.)
+        let entered = ops.iter().enumerate().any(|(q, op)| match *op {
+            GenericOp::Jump { target } | GenericOp::JumpIfFalse { target, .. } => {
+                target != pc
+                    && d.ops.binary_search(&target).is_ok()
+                    && d.ops.binary_search(&q).is_err()
+            }
+            _ => false,
+        });
+        if entered {
+            return Some(false);
+        }
+        let (x, min) = (d.x, d.min);
+        let exits: Vec<usize> = d.table.iter().copied().chain([d.default]).collect();
+        let skip: Vec<usize> = d.ops[1..].to_vec();
+        let int_x = self.imode.is_some() && self.is_int(x);
+        if (int_x && matches!(self.ik(x)?, IK::Imm(_))) || (!int_x && !d.worth_converting()) {
+            return Some(false);
+        }
+        // Each exit's label in this version, or its stub's (`jcc_to`'s).
+        let mut resumes = Vec::new();
+        let mut to = Vec::with_capacity(exits.len());
+        for t in exits {
+            to.push(match self.in_region_target(labels, reg, t) {
+                Some(l) => l,
+                None => {
+                    let stub = a.new_label();
+                    let resume = a.new_label();
+                    self.stub(stub, resume, reg, StubKind::Exit { target: t });
+                    resumes.push(resume);
+                    stub
+                }
+            });
+        }
+        let miss = to.pop()?;
+        if int_x {
+            let g = self.ival(a, x, RAX)?;
+            a.mov32_rr(RAX, g);
+        } else {
+            self.load_xmm0(a, reg, x);
+            a.exact_i32_of_xmm0(miss);
+        }
+        a.jump_table(min, &to, miss);
+        // (An exit's stub never resumes.)
+        for r in resumes {
+            a.bind(r);
+        }
+        for q in skip {
+            self.skip_op(q);
+        }
+        Some(true)
+    }
+
     pub(super) fn emit_int_op(
         &mut self,
         a: &mut X64Assembler,
@@ -2181,6 +2268,9 @@ impl NumGen {
         ops: &[GenericOp],
     ) -> Option<bool> {
         use crate::nbvm::{GA_MOD, GA_MUL, GA_SUB, VB_LOOSE_EQ, VB_LOOSE_NEQ};
+        if self.emit_dispatch(a, labels, pc, ops)? {
+            return Some(true);
+        }
         let reg = self.imode;
         let bc = self.bc(pc)?;
         let ii = |s: &Self, r: u16| s.is_int(r);

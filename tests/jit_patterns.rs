@@ -378,6 +378,108 @@ const WANT_SWITCH: &str =
     "6800|bad op 1|bad op NaN|bad op 1.5|bad op [object Object]|-391596|72500\n";
 
 #[test]
+fn switch_jump_tables() {
+    // Dense integer switches (a compare chain, a decision tree past 20
+    // keys, a case pick after a string lookup), in callees and in a hot
+    // loop, fed every kind of value: `-0`, fractions, NaN, infinities,
+    // strings, booleans, objects with `valueOf` (never called), BigInts,
+    // symbols, values just outside the table and far outside int32.
+    let source = r#"
+        function small(x) {
+          switch (x) {
+            case 0: return 'zero';
+            case 1: return 'one';
+            case 2: case 3: return 'two-three';
+            case 5: return 'five';
+            case 1: return 'dup-one';
+            case 6: return 'six';
+            case -2: return 'minus-two';
+            default: return 'def';
+          }
+        }
+        function mid(x) {
+          let r = 0;
+          switch (x) {
+            case 10: r += 1;
+            case 11: r += 2; break;
+            default: r += 100;
+            case 12: r += 4;
+            case 13: r += 8; break;
+            case 14: r += 16; break;
+            case 15: r += 32;
+          }
+          return r;
+        }
+        function big(x) {
+          switch (x) {
+            case 0: return 0; case 1: return 1; case 2: return 2; case 3: return 3; case 4: return 4;
+            case 5: return 5; case 6: return 6; case 7: return 7; case 8: return 8; case 9: return 9;
+            case 10: return 10; case 11: return 11; case 12: return 12; case 13: return 13; case 14: return 14;
+            case 15: return 15; case 16: return 16; case 17: return 17; case 18: return 18; case 19: return 19;
+            case 20: return 20; case 21: return 21; case 23: return 23; case 25: return 25; case -1: return -1;
+            default: return 'd';
+          }
+        }
+        function str(w) {
+          switch (w) {
+            case 'a': return 1; case 'b': return 2; case 'c': return 3; case 'd': return 4;
+            case 'e': return 5; case 'f': return 6; case 'a': return 7; default: return 0;
+          }
+        }
+        let log = 0;
+        const obj = { valueOf() { log++; return 3; } };
+        const vals = [0, -0, 1, 2, 3, 4, 5, 6, 7, -1, -2, -3, 1.5, 2.0000001, NaN, Infinity, -Infinity,
+          '1', '3', true, false, null, undefined, obj, 1n, Symbol.iterator, 10, 11, 12, 13, 14, 15, 16,
+          20, 21, 22, 23, 24, 25, 26, 2147483647, -2147483648, 4294967296, 4294967297, -4294967296];
+        const out = [];
+        for (let round = 0; round < 3000; round++) {
+          for (let i = 0; i < vals.length; i++) {
+            const v = vals[i];
+            const r = String(small(v)) + ':' + mid(v) + ':' + String(big(v));
+            if (round === 2999) out.push(r);
+          }
+          for (const w of ['a', 'b', 'c', 'd', 'e', 'f', 'g', '', 'aa']) {
+            const r = str(w);
+            if (round === 2999) out.push(w + '=' + r);
+          }
+        }
+        // A switch in a hot loop (promoted region) over mixed values.
+        let acc = 0;
+        for (let i = 0; i < 200000; i++) {
+          const v = vals[i % vals.length];
+          switch (v) {
+            case 0: acc += 1; break;
+            case 1: acc += 2; break;
+            case 2: acc += 3; break;
+            case 3: acc += 5; break;
+            case 4: acc += 7; break;
+            case 5: acc += 11; break;
+            case 6: acc += 13; break;
+            default: acc += 17;
+          }
+          const j = i & 15;
+          switch (j) {
+            case 0: acc ^= 1; break;
+            case 1: acc ^= 2; break;
+            case 3: acc ^= 4; break;
+            case 4: acc ^= 8; break;
+            case 5: acc ^= 16; break;
+            case 7: acc ^= 32; break;
+            case 8: acc = (acc + 3) | 0; break;
+            default: acc = (acc + j) | 0;
+          }
+        }
+        console.log(out.join(' '));
+        console.log(acc, log);
+    "#;
+    same_everywhere(source, WANT_TABLES);
+}
+const WANT_TABLES: &str = concat!(
+    "zero:112:0 zero:112:0 one:112:1 two-three:112:2 two-three:112:3 def:112:4 five:112:5 six:112:6 def:112:7 def:112:-1 minus-two:112:d def:112:d def:112:d def:112:d def:112:d def:112:d def:112:d def:112:d def:112:d def:112:d def:112:d def:112:d def:112:d def:112:d def:112:d def:112:d def:3:10 def:2:11 def:12:12 def:8:13 def:16:14 def:32:15 def:112:16 def:112:20 def:112:21 def:112:d def:112:23 def:112:d def:112:25 def:112:d def:112:d def:112:d def:112:d def:112:d def:112:d a=1 b=2 c=3 d=4 e=5 f=6 g=0 =0 aa=0\n",
+    "4178089 0\n"
+);
+
+#[test]
 fn switch_dispatch_leaves() {
     // A speculative interpreter loop whose default case constructs what it
     // throws (the `new` leaves the fast version), and string switches over

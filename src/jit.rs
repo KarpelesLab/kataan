@@ -13352,6 +13352,28 @@ impl JitFunction {
             // Likewise, with that reload out of line (it binds the slow
             // paths' resume itself, `cold_reloads`).
             let mut ool_past: Option<Label> = None;
+            // A `switch` dispatch outside promoted loops: one jump table
+            // (`switch_tree::Dispatch`) on its subject's exact int32. Its
+            // own ops are still emitted after it, unreached.
+            if !in_region
+                && let Ok(k) = num.dispatches.binary_search_by_key(&op_idx, |d| d.ops[0])
+                && let Some(d) = num.dispatches.get(k)
+                && d.worth_converting()
+                && ok(d.x)
+                && d.ops.iter().all(|&q| !num.in_any_region(q))
+                && let Some(miss) = num.branch_label(&labels, op_idx, d.default)
+                && let Some(to) = d
+                    .table
+                    .iter()
+                    .map(|&t| num.branch_label(&labels, op_idx, t))
+                    .collect::<Option<Vec<Label>>>()
+            {
+                a.load_rax(disp(d.x));
+                a.raw(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // movq xmm0, rax
+                a.exact_i32_of_xmm0(miss);
+                a.jump_table(d.min, &to, miss);
+                continue;
+            }
             match *op {
                 GenericOp::Const { dst, imm } => {
                     if !ok(dst) {
@@ -17727,7 +17749,7 @@ impl JitFunction {
                                     .map(|&(bits, j)| jump_label(j).map(|l| (bits, l)))
                                     .collect::<Option<Vec<_>>>()?;
                                 let miss = jump_label(ch.default)?;
-                                a.pick_tree(&keys, miss);
+                                a.pick_dispatch(&keys, miss);
                             }
                         }
                         // A template's substitution: a string as it is, a
@@ -22034,7 +22056,9 @@ impl JitFunction {
 
     #[cfg(jit_native)]
     fn from_code(code: &[u8]) -> Option<Self> {
-        exec::ExecBuffer::new(code).map(|buf| Self { buf })
+        let buf = exec::ExecBuffer::new(code)?;
+        dump_code(buf.ptr() as usize, code);
+        Some(Self { buf })
     }
 
     #[cfg(not(jit_native))]
@@ -22056,6 +22080,20 @@ pub enum BinOp {
 
 #[cfg(all(feature = "alloc", jit_native))]
 mod numeric;
+
+/// With `KATAAN_JIT_DUMP=<dir>`, writes each compiled body's machine code to
+/// `<dir>/<entry address in hex>.bin` (for a disassembler: `objdump -D -b
+/// binary -m i386:x86-64 --adjust-vma=0x<address>`). A debugging aid, read
+/// once per process; never consulted for a compile decision.
+#[cfg(jit_native)]
+fn dump_code(addr: usize, code: &[u8]) {
+    use std::sync::OnceLock;
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    if let Some(dir) = DIR.get_or_init(|| std::env::var_os("KATAAN_JIT_DUMP").map(Into::into)) {
+        // (A failed write only loses the dump.)
+        let _ = std::fs::write(dir.join(alloc::format!("{addr:x}.bin")), code);
+    }
+}
 
 #[cfg(jit_a64)]
 use exec_a64 as exec;
