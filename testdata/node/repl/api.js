@@ -30,7 +30,8 @@ function drive(options, lines, setup) {
       if (out.endsWith(prompt) || out.endsWith('... ')) setImmediate(next);
     });
     r.on('exit', () => {
-      if (hide) out = out.split(hide).join('<dir>');
+      // (The separator after the directory printed as on POSIX.)
+      if (hide) out = out.split(hide + path.sep).join('<dir>/').split(hide).join('<dir>');
       console.log(out.replace(/\x1b/g, '<ESC>')); console.log('-- exit'); resolve(r); });
   });
 }
