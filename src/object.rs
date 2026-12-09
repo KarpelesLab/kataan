@@ -2942,6 +2942,58 @@ impl Object {
             .collect()
     }
 
+    /// Adds every `(key, value)` of `entries` in order as a new
+    /// non-enumerable data property — what [`set`](Self::set) then
+    /// [`set_hidden`](Self::set_hidden) of each leaves — in one go: the keys
+    /// are proved absent and distinct by hash, and no per-key lookup is made.
+    /// `false`, having changed nothing, when that cannot be done here (a key
+    /// that may be present or repeated, a dictionary or non-extensible
+    /// object, attribute marks the hidden prefix cannot extend, or a count
+    /// that would reach `dict_threshold`); the caller then adds them one by
+    /// one.
+    pub fn push_hidden_data(&mut self, entries: &[(&str, NanBox)], dict_threshold: usize) -> bool {
+        if entries.is_empty() {
+            return true;
+        }
+        if self.is_dict() || !self.is_extensible() || self.is_frozen() {
+            return false;
+        }
+        let len = self.shape.len() as usize;
+        let n = entries.len();
+        // (`set` turns the object into a dictionary at the threshold.)
+        if len + n > dict_threshold || len + n >= MAX_SHAPED_LEN {
+            return false;
+        }
+        let hashes: Vec<u32> = entries
+            .iter()
+            .map(|(k, _)| crate::shape::key_hash(k))
+            .collect();
+        let mut sorted = hashes.clone();
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|w| w[0] == w[1]) || self.shape.any_hash_in(&sorted) {
+            return false;
+        }
+        // (What adding the first key would do.)
+        self.materialize_implied_attrs();
+        let x = self.ex();
+        if x.key_order.is_some()
+            || x.hidden_prefix as usize != len
+            || entries.iter().any(|(k, _)| {
+                (!x.readonly.is_empty() && x.has_mark(Mark::Readonly, k))
+                    || (!x.hidden.is_empty() && x.has_mark(Mark::Hidden, k))
+            })
+        {
+            return false;
+        }
+        for (&(key, value), &h) in entries.iter().zip(&hashes) {
+            self.shape = self.shape.add_hashed(key, h);
+            self.slot_push(value);
+            self.bump_key_epoch();
+        }
+        self.extra_mut().hidden_prefix = (len + n) as u32;
+        true
+    }
+
     /// Marks own property `key` non-enumerable (idempotent).
     pub fn set_hidden(&mut self, key: &str) {
         // The newest key, right past the hidden prefix (a property marked

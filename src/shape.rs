@@ -740,7 +740,13 @@ impl Shape {
     /// a key that *is* present would corrupt the layout, so callers must have
     /// looked it up on this very shape.
     pub fn add(self: &Rc<Self>, key: &str) -> Rc<Shape> {
+        self.add_hashed(key, key_hash(key))
+    }
+
+    /// [`add`](Self::add) of a `key` whose [`key_hash`] the caller has.
+    pub(crate) fn add_hashed(self: &Rc<Self>, key: &str, hash: u32) -> Rc<Shape> {
         debug_assert!(self.lookup(key).is_none(), "Shape::add of a present key");
+        debug_assert_eq!(hash, key_hash(key));
         // Reuse the cached transition if this `+key` was taken before and the
         // child is still in use. (The `let` ends the borrow before the
         // `borrow_mut` below.)
@@ -757,7 +763,7 @@ impl Shape {
             transitions: RefCell::new(Transitions::default()),
             index: OnceCell::new(),
             probes: Cell::new(0),
-            hash: key_hash(&key),
+            hash,
             brands: (self.brands & !IMPLIED_ATTRS_BITS) | key_bits(&key),
             // What may be anything in the parent's slots may be here too:
             // an object that adds a key keeps its other values.
@@ -768,6 +774,23 @@ impl Shape {
         }));
         self.transitions.borrow_mut().insert(&key, &child);
         child
+    }
+
+    /// Whether some key of this layout has a [`key_hash`] in `sorted` (an
+    /// ascending list): `false` proves none of the keys hashed there is
+    /// present (a `true` may be a mere hash collision).
+    pub(crate) fn any_hash_in(&self, sorted: &[u32]) -> bool {
+        let mut node = self;
+        while node.key.is_some() {
+            if sorted.binary_search(&node.hash).is_ok() {
+                return true;
+            }
+            match node.parent.as_deref() {
+                Some(p) => node = p,
+                None => break,
+            }
+        }
+        false
     }
 
     /// The `{length, name}` layout of a built-in function's own properties,

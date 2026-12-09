@@ -9883,6 +9883,38 @@ impl Realm {
         }
     }
 
+    /// [`set_property`](Self::set_property) then
+    /// [`mark_hidden`](Self::mark_hidden) of each `(key, value)` of `entries`,
+    /// in order — a built-in prototype's or constructor's methods — with the
+    /// keys added in one go when they are new (see
+    /// `Object::push_hidden_data`).
+    pub fn define_hidden_data_bulk(&mut self, handle: Handle, entries: &[(&str, NanBox)]) {
+        let threshold = self.limits.object_dictionary_threshold;
+        let target = if matches!(self.heap.get(handle), Some(Cell::Object(_))) {
+            Some(handle)
+        } else if self.aux_eligible(handle) {
+            Some(self.aux_object(handle))
+        } else {
+            None
+        };
+        if let Some(t) = target
+            && self
+                .heap
+                .get_mut(t)
+                .and_then(Cell::as_object_mut)
+                .is_some_and(|o| o.push_hidden_data(entries, threshold))
+        {
+            for &(_, v) in entries {
+                self.write_barrier(t, v);
+            }
+            return;
+        }
+        for &(k, v) in entries {
+            self.set_property(handle, k, v);
+            self.mark_hidden(handle, k);
+        }
+    }
+
     /// Sets own property `key` to `value` but marks it **non-enumerable** — used
     /// for class methods, which are callable but must stay out of `Object.keys`,
     /// spread, `for-in`, and JSON.

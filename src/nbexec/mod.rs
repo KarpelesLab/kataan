@@ -3810,8 +3810,10 @@ impl Interp {
         // `constructor` is the prototype's first own key (after an Array
         // prototype's `length`, or the function prototype's `length`/`name`),
         // as in every engine.
-        self.realm
-            .set_hidden_property(proto, "constructor", NanBox::handle(ns.to_raw()));
+        // (Its methods follow, all non-enumerable: made first, then added
+        // to the prototype in one go.)
+        let mut entries = Vec::with_capacity(methods.len() + 1);
+        entries.push(("constructor", NanBox::handle(ns.to_raw())));
         for &name in methods {
             let name_h = self.realm.new_string(name);
             let f = self.realm.new_bound_native(native_id, name_h);
@@ -3821,10 +3823,9 @@ impl Interp {
                 NanBox::handle(name_h.to_raw()),
                 builtin_method_arity(name),
             );
-            self.realm
-                .set_property(proto, name, NanBox::handle(f.to_raw()));
-            self.realm.mark_hidden(proto, name);
+            entries.push((name, NanBox::handle(f.to_raw())));
         }
+        self.realm.define_hidden_data_bulk(proto, &entries);
         self.realm
             .set_property(ns, "prototype", NanBox::handle(proto.to_raw()));
         // A built-in constructor's `prototype` is `{ writable: false,
@@ -3961,21 +3962,20 @@ impl Interp {
             .and_then(|p| p.as_handle())
             .map(Handle::from_raw)
             .and_then(|ap| self.realm.get_property(ap, "toString"));
+        let mut entries = Vec::with_capacity(TYPED_ARRAY_PROTO_METHODS.len());
         for &(name, arity) in TYPED_ARRAY_PROTO_METHODS {
             if name == "toString"
                 && let Some(shared) = array_to_string
             {
-                self.realm.set_property(ta_proto, name, shared);
-                self.realm.mark_hidden(ta_proto, name);
+                entries.push((name, shared));
                 continue;
             }
             let name_h = self.realm.new_string(name);
             let f = self.realm.new_bound_native(N_TYPED_ARRAY_PROTO_FN, name_h);
             self.install_fn_name_length_value(f, NanBox::handle(name_h.to_raw()), arity);
-            self.realm
-                .set_property(ta_proto, name, NanBox::handle(f.to_raw()));
-            self.realm.mark_hidden(ta_proto, name);
+            entries.push((name, NanBox::handle(f.to_raw())));
         }
+        self.realm.define_hidden_data_bulk(ta_proto, &entries);
         // `%TypedArray%.prototype[Symbol.iterator]` is the same function object as
         // `%TypedArray%.prototype.values` (per spec — SameValue), exposed under the
         // well-known iterator symbol.
@@ -4221,6 +4221,7 @@ impl Interp {
         else {
             return;
         };
+        let mut entries = Vec::with_capacity(methods.len());
         for &name in methods {
             let name_h = self.realm.new_string(name);
             let pair = self.realm.new_array(alloc::vec![
@@ -4229,10 +4230,9 @@ impl Interp {
             ]);
             let f = self.realm.new_bound_native(N_STATIC_METHOD, pair);
             self.install_fn_name_length(f, name, builtin_method_arity(name));
-            self.realm
-                .set_property(ns, name, NanBox::handle(f.to_raw()));
-            self.realm.mark_hidden(ns, name);
+            entries.push((name, NanBox::handle(f.to_raw())));
         }
+        self.realm.define_hidden_data_bulk(ns, &entries);
     }
 
     /// Installs the ES2025 `uint8array-base64` proposal's six methods. The four
@@ -4284,13 +4284,17 @@ impl Interp {
         // An object whose properties are native methods, bound to `global_name`.
         let install_namespace = |this: &mut Self, global_name: &str, methods: &[(&str, u16)]| {
             let obj = this.realm.new_object();
-            for (name, id) in methods {
-                let f = this.new_named_native(name, *id);
-                this.realm
-                    .set_property(obj, name, NanBox::handle(f.to_raw()));
-                // Built-in static/namespace methods are non-enumerable.
-                this.realm.mark_hidden(obj, name);
-            }
+            // Built-in static/namespace methods are non-enumerable.
+            let entries: Vec<(&str, NanBox)> = methods
+                .iter()
+                .map(|&(name, id)| {
+                    (
+                        name,
+                        NanBox::handle(this.new_named_native(name, id).to_raw()),
+                    )
+                })
+                .collect();
+            this.realm.define_hidden_data_bulk(obj, &entries);
             this.current
                 .declare(global_name, NanBox::handle(obj.to_raw()));
         };
@@ -4304,12 +4308,16 @@ impl Interp {
             |this: &mut Self, global_name: &str, ctor_id: u16, methods: &[(&str, u16)]| {
                 let obj = this.new_named_native(global_name, ctor_id);
                 this.reserve_ctor_prototype(obj);
-                for (name, id) in methods {
-                    let f = this.new_named_native(name, *id);
-                    this.realm
-                        .set_property(obj, name, NanBox::handle(f.to_raw()));
-                    this.realm.mark_hidden(obj, name);
-                }
+                let entries: Vec<(&str, NanBox)> = methods
+                    .iter()
+                    .map(|&(name, id)| {
+                        (
+                            name,
+                            NanBox::handle(this.new_named_native(name, id).to_raw()),
+                        )
+                    })
+                    .collect();
+                this.realm.define_hidden_data_bulk(obj, &entries);
                 this.current
                     .declare(global_name, NanBox::handle(obj.to_raw()));
             };

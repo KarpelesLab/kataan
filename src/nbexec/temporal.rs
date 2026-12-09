@@ -172,6 +172,7 @@ impl Interp {
                 .set_hidden_property(ctor, "prototype", NanBox::handle(proto.to_raw()));
             // Static methods (`from`/`compare`/…): own non-enumerable function
             // properties of the constructor.
+            let mut entries = Vec::new();
             for &(sname, slen) in statics_for(kind) {
                 // The bound target encodes the kind so the static is bound to its
                 // TYPE (spec: `from`/`compare` ignore `this`, so `from.call(x)` and
@@ -180,11 +181,11 @@ impl Interp {
                 let name_h = self.realm.new_string(&target);
                 let f = self.realm.new_bound_native(N_TEMPORAL_STATIC_FN, name_h);
                 self.install_fn_name_length(f, sname, slen);
-                self.realm
-                    .set_property(ctor, sname, NanBox::handle(f.to_raw()));
-                self.realm.mark_hidden(ctor, sname);
+                entries.push((sname, NanBox::handle(f.to_raw())));
             }
+            self.realm.define_hidden_data_bulk(ctor, &entries);
             // Prototype methods: each a BoundNative{proto_fn, name}.
+            entries.clear();
             for &m in methods {
                 let name_h = self.realm.new_string(m);
                 let f = self.realm.new_bound_native(N_TEMPORAL_PROTO_FN, name_h);
@@ -193,10 +194,9 @@ impl Interp {
                     NanBox::handle(name_h.to_raw()),
                     method_len(kind, m),
                 );
-                self.realm
-                    .set_property(proto, m, NanBox::handle(f.to_raw()));
-                self.realm.mark_hidden(proto, m);
+                entries.push((m, NanBox::handle(f.to_raw())));
             }
+            self.realm.define_hidden_data_bulk(proto, &entries);
             // Getter accessors: each a BoundNative{getter, name}.
             for &g in getters {
                 let getname = alloc::format!("get {g}");
@@ -230,14 +230,14 @@ impl Interp {
         if let Some(op) = self.object_prototype() {
             self.realm.set_object_proto(now_ns, Some(op));
         }
+        let mut entries = Vec::with_capacity(NOW_METHODS.len());
         for (nm, len) in NOW_METHODS {
             let name_h = self.realm.new_string(nm);
             let f = self.realm.new_bound_native(N_TEMPORAL_NOW_FN, name_h);
             self.install_fn_name_length_value(f, NanBox::handle(name_h.to_raw()), len);
-            self.realm
-                .set_property(now_ns, nm, NanBox::handle(f.to_raw()));
-            self.realm.mark_hidden(now_ns, nm);
+            entries.push((nm, NanBox::handle(f.to_raw())));
         }
+        self.realm.define_hidden_data_bulk(now_ns, &entries);
         self.install_to_string_tag(now_ns, "Temporal.Now");
         self.realm
             .set_property(temporal_ns, "Now", NanBox::handle(now_ns.to_raw()));
