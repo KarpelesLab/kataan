@@ -279,14 +279,18 @@ fn register_exhaustion_is_a_catchable_range_error() {
         var src = "f(".repeat(20000) + "1" + ")".repeat(20000);
         try { eval(src); "no error" } catch (e) { e.constructor.name }
     "#;
-    // A debug build's parser frames are large enough that its nesting limit
-    // (a SyntaxError) comes first; either way the error is catchable.
-    let want = if cfg!(debug_assertions) {
-        "SyntaxError"
+    // A debug build's parser frames may be large enough that its nesting
+    // limit (a SyntaxError) comes first; either way the error is catchable.
+    let got = on_stack(512 << 20, || run(src));
+    let ok: &[&str] = if cfg!(debug_assertions) {
+        &["RangeError", "SyntaxError"]
     } else {
-        "RangeError"
+        &["RangeError"]
     };
-    assert_eq!(on_stack(512 << 20, || run(src)).as_deref(), Ok(want));
+    assert!(
+        got.as_deref().is_ok_and(|g| ok.contains(&g)),
+        "{got:?}, want one of {ok:?}"
+    );
 }
 
 /// Runaway JS recursion through each way an activation is entered (direct,
