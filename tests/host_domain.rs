@@ -72,6 +72,14 @@ fn domain_propagation() {
     assert_eq!(run("propagation.js"), expected("propagation.js"));
 }
 
+/// `domain._stack` in `await` continuations, promise reactions, microtasks
+/// and timers: the domain their async context carries is on it, as Node's
+/// promise hooks enter it; nested and explicitly entered domains.
+#[test]
+fn domain_stack_in_continuations() {
+    assert_eq!(run("stack-await.js"), expected("stack-await.js"));
+}
+
 /// What a domain leaves to 'uncaughtException', and a synchronous throw in
 /// `run()` at the top level.
 #[test]

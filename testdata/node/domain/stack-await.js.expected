@@ -1,0 +1,14 @@
+sync d1 d1
+outside - undefined
+after await d1 d1
+outside then - undefined
+nested d2 d2
+d3 continuation d3 d3
+d3 error thrown after await -
+after timer await d1 d1
+explicit run in continuation d1,d2 d2
+after explicit run d1 d1
+then d1 d1
+microtask d1 d1
+timeout d1 d1
+d1 done

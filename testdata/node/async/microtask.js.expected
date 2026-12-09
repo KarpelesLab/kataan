@@ -1,0 +1,13 @@
+function queueMicrotask 1
+init m1 Microtask trigger top AsyncResource true
+top eid top
+TypeError ERR_INVALID_ARG_TYPE
+before m1
+cb1 eid m1 tid top AsyncResource
+init m2 Microtask trigger m1 AsyncResource true
+after m1
+before m2
+cb2 eid m2 tid m1 true
+after m2
+destroyed m1,m2
+disabled: no hooks other

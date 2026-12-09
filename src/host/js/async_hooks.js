@@ -20,6 +20,15 @@
 // promises made by `new Promise` / `then` / `catch` / `finally` (not the
 // internal promises of `await` and async functions); a promise's `destroy`
 // fires when it is collected (FinalizationRegistry).
+//
+// Once this module is loaded, `queueMicrotask` gives each callback an
+// AsyncResource of type `Microtask`, as Node does (only async_hooks can tell
+// the difference, so it is done from here): its `before` / `after` wrap the
+// callback (also when it throws) and its `destroy` follows right after
+// (Node's comes in a later batch). The promise the host queues it with is
+// hidden from the hooks. Not modelled: connect and shutdown requests
+// (`TCPCONNECTWRAP`, `SHUTDOWNWRAP`) are not resources of their own; their
+// callbacks run in the socket's.
 (function (lib, h) {
 "use strict";
 var g = globalThis;
@@ -172,6 +181,11 @@ function promiseId(p, parent) {
 // Immediate object, if any), `(event, promise, parent)` from the engine.
 function dispatch(event, a, b, c, d) {
   if (inHook) return;
+  if (queuing) {
+    if (event === "init" && typeof a !== "number") hiddenPromises.add(a);
+    return;
+  }
+  if (typeof a !== "number" && hiddenPromises.has(a)) return;
   if (typeof a === "number") {
     if (event === "init") {
       var res = d !== undefined ? d : newResource(b);
@@ -334,6 +348,56 @@ class AsyncResource {
     validateFunction(fn, "fn");
     if (!type) type = fn.name || "bound-anonymous-fn";
     return new AsyncResource(type).bind(fn, thisArg);
+  }
+}
+
+// ---- queueMicrotask --------------------------------------------------------
+
+var queuing = false; // the host's queueMicrotask is queueing (its promises hidden)
+var hiddenPromises = new WeakSet();
+var baseQueueMicrotask = g.queueMicrotask;
+if (typeof baseQueueMicrotask === "function") {
+  var queueMicrotask = function queueMicrotask(callback) {
+    if (typeof callback !== "function") return apply(baseQueueMicrotask, this, arguments);
+    var resource = new AsyncResource("Microtask", { triggerAsyncId: h.asyncIds()[0], requireManualDestroy: true });
+    var ids = resource._ids;
+    var task = function () {
+      var outerIds = h.asyncIds();
+      var outerScope = scopeResource;
+      h.setAsyncIds(ids[0], ids[1]);
+      scopeResource = resource;
+      var hooked = active.length > 0;
+      try {
+        if (hooked) emit("before", ids[0]);
+        callback();
+      } finally {
+        if (hooked) {
+          emit("after", ids[0]);
+          emit("destroy", ids[0]);
+        }
+        scopeResource = outerScope;
+        h.setAsyncIds(outerIds[0], outerIds[1]);
+      }
+    };
+    queuing = true;
+    try {
+      return apply(baseQueueMicrotask, this, [task]);
+    } finally {
+      queuing = false;
+    }
+  };
+  // (The original's name and length, and its other own properties.)
+  var qmKeys = Reflect.ownKeys(baseQueueMicrotask);
+  for (var qk = 0; qk < qmKeys.length; qk++) {
+    var qd = Object.getOwnPropertyDescriptor(baseQueueMicrotask, qmKeys[qk]);
+    if (qmKeys[qk] === "prototype" || !qd.configurable) continue;
+    try { defineProperty(queueMicrotask, qmKeys[qk], qd); } catch (e) { /* kept */ }
+  }
+  defineProperty(queueMicrotask, "name", { value: baseQueueMicrotask.name, configurable: true });
+  defineProperty(queueMicrotask, "length", { value: baseQueueMicrotask.length, configurable: true });
+  var qmDesc = Object.getOwnPropertyDescriptor(g, "queueMicrotask");
+  if (qmDesc && "value" in qmDesc) {
+    defineProperty(g, "queueMicrotask", { value: queueMicrotask, writable: qmDesc.writable, enumerable: qmDesc.enumerable, configurable: qmDesc.configurable });
   }
 }
 

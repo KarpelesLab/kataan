@@ -17,8 +17,10 @@
 //   while a domain is active goes to the domain's 'error' listeners (as
 //   `emit('error', reason)`, without `domainThrown`) instead of
 //   'unhandledRejection' (`process.js`: `Symbol.for("kataan.domainRejection")`);
-// - `queueMicrotask` and promise reactions (`then` / `catch` / `finally`)
-//   run their callback inside the domain active when they were queued;
+// - `queueMicrotask` (a `Microtask` resource, paired as above; a throw
+//   there leaves the domain and is an uncaught exception) and promise
+//   reactions (`then` / `catch` / `finally`) run their callback inside the
+//   domain active when they were queued;
 // - a throw nothing catches while a domain is active goes to that domain's
 //   'error' listeners (`domainThrown: true`) through the process's capture
 //   hook (`process.js`: `Symbol.for("kataan.domainCapture")`), after which
@@ -26,9 +28,14 @@
 //   without 'error' listeners leaves the error to 'uncaughtException' / the
 //   fatal path.
 //
+// - code that runs in such a context (an `await` continuation, a promise
+//   reaction) finds the domain on `domain._stack` too, as Node enters it
+//   there: the stack is brought up to date (`sync`) whenever it is read
+//   through this module (`_stack`, `active`, `process.domain`, `enter`,
+//   `exit`, the hooks).
+//
 // As in Node 22, `domain.add(timer)` sets the timer's `domain` but does not
-// run its callback in the domain. Not matched: inside an `await`
-// continuation `domain._stack` is empty (Node enters the domain there too).
+// run its callback in the domain.
 // `Domain.prototype.dispose` is gone in Node 22, and so it is here.
 (function (lib, h) {
 "use strict";
@@ -60,13 +67,30 @@ var ah = lib.async_hooks;
 var als = new ah.AsyncLocalStorage();
 var acGet = h.asyncContext;
 var ownFrame, none = null;
-function current() {
-  if (stack.length) return stack[stack.length - 1];
-  if (acGet() !== ownFrame) {
-    var d = als.getStore();
-    if (d instanceof Domain) return d;
+// The domain `sync` put on the empty stack for the context it found
+// current (`implicitFrame`), as Node's promise hook enters a reaction's
+// domain; once another context is current, that reaction is over and the
+// domain leaves the stack again.
+var implicit = null, implicitFrame;
+function sync() {
+  var f = acGet();
+  if (implicit !== null) {
+    if (f === implicitFrame) return;
+    if (stack[0] === implicit) stack.length = 0;
+    implicit = null;
   }
-  return none;
+  if (stack.length === 0 && f !== ownFrame) {
+    var d = als.getStore();
+    if (d instanceof Domain) {
+      stack.push(d);
+      implicit = d;
+      implicitFrame = f;
+    }
+  }
+}
+function current() {
+  sync();
+  return stack.length ? stack[stack.length - 1] : none;
 }
 // Tells the async context about a change of the stack.
 function setActive() {
@@ -76,6 +100,9 @@ function setActive() {
     als.enterWith(null);
   }
   ownFrame = acGet();
+  // (Still in the context `sync` entered a domain for, whose frame this
+  // just replaced.)
+  if (implicit !== null) implicitFrame = ownFrame;
 }
 function setDomain(obj, d) {
   if (Object.prototype.hasOwnProperty.call(obj, "domain")) obj.domain = d;
@@ -91,11 +118,13 @@ Object.setPrototypeOf(Domain, EE);
 Domain.prototype.members = undefined;
 
 Domain.prototype.enter = function enter() {
+  sync();
   stack.push(this);
   setActive();
 };
 // Leaves this domain and every domain entered after it.
 Domain.prototype.exit = function exit() {
+  sync();
   var i = stack.lastIndexOf(this);
   if (i < 0) return;
   stack.splice(i);
@@ -155,6 +184,7 @@ Domain.prototype.intercept = function intercept(cb) {
 // The listeners run with this domain (the top of the stack) left; the
 // stack is empty after them, as each callback starts with none.
 function clearStack() {
+  implicit = null;
   stack.length = 0;
   als.enterWith(null);
   ownFrame = acGet();
@@ -238,7 +268,16 @@ ah.createHook({
   },
   before: function (id) {
     var d = pairing.get(id);
-    if (d !== undefined) d.enter();
+    if (d === undefined) return;
+    // (The callback starts with only its own domain on the stack, not the
+    // one its async context would bring.)
+    sync();
+    if (implicit !== null) {
+      if (stack[0] === implicit) stack.length = 0;
+      implicit = null;
+    }
+    ownFrame = acGet();
+    d.enter();
   },
   after: function (id) {
     var d = pairing.get(id);
@@ -246,37 +285,6 @@ ah.createHook({
   },
   destroy: function (id) { pairing.delete(id); }
 }).enable();
-
-// (The wrappers keep the originals' name, length and extra properties, such
-// as `util.promisify.custom`.)
-function keepShape(wrapper, orig) {
-  var keys = Reflect.ownKeys(orig);
-  for (var i = 0; i < keys.length; i++) {
-    var k = keys[i];
-    if (k === "prototype" || k === "caller" || k === "arguments") continue;
-    var desc = Object.getOwnPropertyDescriptor(orig, k);
-    try { defProp(wrapper, k, desc); } catch (e) { /* not configurable */ }
-  }
-  // (A native function's name and length need not be own data properties.)
-  defProp(wrapper, "name", { value: orig.name, configurable: true });
-  defProp(wrapper, "length", { value: orig.length, configurable: true });
-  return wrapper;
-}
-// A microtask runs in its domain, but a throw there is not the domain's
-// (it is an uncaught exception): the domain is left either way.
-function inDomainFinally(d, fn) {
-  return function () {
-    d.enter();
-    try { return apply(fn, this, arguments); } finally { d.exit(); }
-  };
-}
-if (typeof g.queueMicrotask === "function") {
-  var baseQueue = g.queueMicrotask;
-  g.queueMicrotask = keepShape(function queueMicrotask(cb) {
-    var d = current();
-    return apply(baseQueue, this, [d && typeof cb === "function" ? inDomainFinally(d, cb) : cb]);
-  }, baseQueue);
-}
 
 if (proc) {
   defProp(proc, Symbol.for("kataan.domainCapture"), {
@@ -306,6 +314,7 @@ if (proc) {
   defProp(proc, "domain", {
     get: current,
     set: function (d) {
+      implicit = null;
       stack.length = 0;
       if (d) stack.push(d);
       setActive();
@@ -318,13 +327,26 @@ if (proc) {
 
 exportsObj = {
   Domain: Domain,
-  _stack: stack,
+  _stack: undefined,
   create: function create() { return new Domain(); },
   createDomain: function createDomain() { return new Domain(); }
 };
 defProp(exportsObj, "active", {
   get: current,
   set: function (d) { proc.domain = d; },
+  enumerable: true,
+  configurable: true
+});
+// (The stack, brought up to date for the context reading it. A program
+// that replaces `_stack` gets a plain property, as Node keeps its own.)
+defProp(exportsObj, "_stack", {
+  get: function () {
+    sync();
+    return stack;
+  },
+  set: function (v) {
+    defProp(exportsObj, "_stack", { value: v, writable: true, enumerable: true, configurable: true });
+  },
   enumerable: true,
   configurable: true
 });

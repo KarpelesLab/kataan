@@ -107,6 +107,14 @@ fn async_hooks_resources() {
     check_tiers("resources.js");
 }
 
+/// `queueMicrotask`'s `Microtask` resource: an AsyncResource triggered by
+/// the code that queued it, wrapping its callback in before / after, with
+/// no PROMISE resource of the host's showing.
+#[test]
+fn async_hooks_microtask_resource() {
+    check_tiers("microtask.js");
+}
+
 /// diagnostics_channel: channels, stores and tracing channels.
 #[test]
 fn diagnostics_channel() {
