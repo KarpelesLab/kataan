@@ -127,6 +127,19 @@ fn tls_over_existing_streams() {
     assert_eq!(run("tls-upgrade.js"), expected("tls-upgrade.js"));
 }
 
+/// A server TLSSocket wrapped around a plain socket by hand: `requestCert`
+/// asks for the client's certificate, but (no tls.Server behind it) nothing
+/// judges it after the handshake — `authorized` false, `authorizationError`
+/// null, not destroyed — and only an explicit `rejectUnauthorized: true`
+/// refuses a client without one.
+#[test]
+fn tls_wrapped_server_request_cert() {
+    assert_eq!(
+        run("tls-wrap-requestcert.js"),
+        expected("tls-wrap-requestcert.js")
+    );
+}
+
 /// Session and certificate details: `getPeerCertificate(true)` (RSA and EC
 /// fields, the issuer chain to a self-signed root), `getCertificate`,
 /// `getX509Certificate` / `getPeerX509Certificate`, `getCipher` /

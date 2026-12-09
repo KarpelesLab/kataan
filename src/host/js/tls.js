@@ -175,7 +175,13 @@ function TLSSocket(socket, options) {
   this.servername = false;
   this._isServer = !!options.isServer;
   this._requestCert = !!options.requestCert;
-  this._rejectUnauthorized = options.rejectUnauthorized !== false;
+  // (A server socket of its own — not a tls.Server's — refuses a client
+  // without a certificate only when told to, as Node's.)
+  this._rejectUnauthorized = options.isServer && socket ? !!options.rejectUnauthorized : options.rejectUnauthorized !== false;
+  // Whether a server judges the client's certificate after each handshake
+  // (`authorized`, `authorizationError`): only a tls.Server's sockets do,
+  // as in Node; one wrapped by hand never does.
+  this._judgesPeer = false;
   this._info = null;
   this._session = null;
   this._secured = false;
@@ -190,12 +196,12 @@ inherit(TLSSocket, net.Socket);
 TLSSocket.prototype._onSecure = function (info) {
   if (this._secured) {
     // A renegotiation completed: the session's details may have changed
-    // (a client certificate asked for on demand). A server judges the
+    // (a client certificate asked for on demand). A tls.Server's socket judges the
     // client's certificate as after the first handshake, under the
     // `requestCert` / `rejectUnauthorized` its renegotiate() set (as Node:
     // `authorized` is never taken back, `authorizationError` never cleared).
     this._info = info;
-    if (this._isServer && this._requestCert) {
+    if (this._judgesPeer && this._requestCert) {
       if (info.cert) this.authorized = true;
       else {
         this.authorizationError = "UNABLE_TO_GET_ISSUER_CERT";
@@ -214,7 +220,7 @@ TLSSocket.prototype._onSecure = function (info) {
     // (A server's session names nothing a client can resume: purecrypto
     // keeps none on that side.)
     this._session = Buf.from("kataan-tls-server-session:" + (++serverSessions));
-    if (this._requestCert) {
+    if (this._judgesPeer && this._requestCert) {
       // (A server that requires a certificate refused the handshake of a
       // client without a trusted one; the rest got here.)
       if (info.cert || (info.resumed && this._rejectUnauthorized)) this.authorized = true;
@@ -437,8 +443,9 @@ function argType(name, what, v) {
 // TLS 1.2 renegotiation: a client sends a new hello, a server asks the
 // client for one; `cb` runs on the next 'secure' (the handshake done).
 // `options.requestCert` / `rejectUnauthorized` replace the socket's own, as
-// in Node: a server judges the certificate the renegotiation leaves it with
-// by them (`authorizationError`, destroyed when it must reject); a client's
+// in Node: a tls.Server's socket (not one wrapped by hand) judges the
+// certificate the renegotiation leaves it with by
+// them (`authorizationError`, destroyed when it must reject); a client's
 // checks are those it connected with either way. (What the handshake asks
 // for is fixed when the connection starts — purecrypto has no way to change
 // it — so a server whose renegotiation asks for a certificate gets none,
@@ -491,7 +498,7 @@ TLSSocket.prototype._wrapSocket = function (socket, options) {
   this._parent = socket;
   this._wrap = { id: null, queued: [], ending: null, paused: false, readEnded: false, started: false };
   if (this._isServer) {
-    var ctx = serverContext(options);
+    var ctx = serverContext(Object.assign({}, options, { rejectUnauthorized: this._rejectUnauthorized }));
     if (!ctx) throw codeError(Error, "A TLS server socket needs a secureContext (or key and cert)", "ERR_TLS_MISSING_IDENTITY");
     this._caList = ctx.ca;
     this._wrap.id = h.tlsWrapServer(ctx.id);
@@ -669,6 +676,7 @@ Server.prototype._adopt = function (aid, local, remote) {
   s._sockname = local;
   s._peername = remote;
   s._server = this;
+  s._judgesPeer = true;
   s._caList = this._ctx.ca;
   s.once("secure", function () { s._controlReleased = true; self.emit("secureConnection", s); });
   s._id = h.netStart(aid, this._ctx.id, s._onNative.bind(s));

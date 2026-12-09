@@ -1,0 +1,24 @@
+no-request server: secure authorized=false authorizationError=null peer={}
+no-request server: got hi destroyed=false
+no-request client: secureConnect authorized=true
+no-request client: reply echo:hi
+no-request client: closed
+request-trusted server: secure authorized=false authorizationError=null peer=Kataan Test Client
+request-trusted server: got hi destroyed=false
+request-trusted client: secureConnect authorized=true
+request-trusted client: reply echo:hi
+request-trusted client: closed
+request-none server: secure authorized=false authorizationError=null peer={}
+request-none server: got hi destroyed=false
+request-none client: secureConnect authorized=true
+request-none client: reply echo:hi
+request-none client: closed
+request-reject-false server: secure authorized=false authorizationError=null peer={}
+request-reject-false server: got hi destroyed=false
+request-reject-false client: secureConnect authorized=true
+request-reject-false client: reply echo:hi
+request-reject-false client: closed
+request-reject-none server: error ERR_SSL_PEER_DID_NOT_RETURN_A_CERTIFICATE
+request-reject-none client: secureConnect authorized=true
+request-reject-none client: reply 
+request-reject-none client: closed
