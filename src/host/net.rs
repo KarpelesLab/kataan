@@ -1457,9 +1457,13 @@ pub(super) fn secure_value(cx: &mut Ctx<'_>, info: SecureInfo) -> Result<NanBox,
 /// loop thread) as `(kind, …)`: `("connect", local, remote)`, `("secure",
 /// info)`, `("data", buffer)`, `("end")`, `("drain")`, `("finish")`,
 /// `("error", err)` and, once its threads are gone, `("close")`.
-fn open_conn(cx: &mut Ctx<'_>, cb: NanBox) -> (u64, Conn) {
+///
+/// The events run in the async context current now (an `AsyncLocalStorage`
+/// store), except for an `accepted` connection's: as in Node, those run in
+/// none.
+fn open_conn(cx: &mut Ctx<'_>, cb: NanBox, accepted: bool) -> (u64, Conn) {
     let slot = cx.persist(cb);
-    let ev = super::timers::open_source_in(cx, move |cx, e| {
+    let handler = move |cx: &mut Ctx<'_>, e| {
         let f = cx.persistent(slot);
         let u = NanBox::undefined();
         let call: Vec<NanBox> = match e {
@@ -1510,7 +1514,12 @@ fn open_conn(cx: &mut Ctx<'_>, cb: NanBox) -> (u64, Conn) {
             }
         };
         cx.call(f, u, &call).map(|_| ())
-    });
+    };
+    let ev = if accepted {
+        super::timers::open_source(handler)
+    } else {
+        super::timers::open_source_in(cx, handler)
+    };
     let id = ev.id();
     let (tx, rx) = mpsc::channel();
     let (ctx, crx) = mpsc::channel();
@@ -1620,7 +1629,7 @@ fn net_connect(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     } else {
         TLS_STACK
     };
-    let (id, conn) = open_conn(cx, arg(args, 3));
+    let (id, conn) = open_conn(cx, arg(args, 3), false);
     let ev = conn.ev.clone();
     if spawn(stack, move || connect_thread(&host, port, mode, conn)).is_err() {
         ev.send(Box::new(Ev::Error(Box::new(NetError::plain(
@@ -1653,7 +1662,7 @@ fn net_start(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     } else {
         TLS_STACK
     };
-    let (id, conn) = open_conn(cx, arg(args, 2));
+    let (id, conn) = open_conn(cx, arg(args, 2), true);
     let ev = conn.ev.clone();
     let stream = acc.stream;
     if spawn(stack, move || run_conn(stream, mode, conn)).is_err() {
@@ -1951,7 +1960,7 @@ fn net_listen(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 #[cfg(unix)]
 fn net_connect_path(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let path = cx.to_string(arg(args, 0))?;
-    let (id, conn) = open_conn(cx, arg(args, 1));
+    let (id, conn) = open_conn(cx, arg(args, 1), false);
     let ev = conn.ev.clone();
     let started = spawn(
         PLAIN_STACK,

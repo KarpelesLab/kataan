@@ -1,0 +1,60 @@
+== sync run / nesting / return value
+outside undefined
+inside {"id":1} x y
+nested {"id":2}
+back {"id":1}
+result ret after undefined
+caught boom store undefined
+== two storages are independent
+both A B
+only A A undefined
+== await and then
+after await null "await"
+after await timer "await"
+in then "await"
+then result 6 "await"
+in thenable "await"
+after thenable "await"
+all 1:"await" 2:"await"
+for await 1 "await"
+for await 2 "await"
+catch after await rej "await"
+== then registered inside run, settled outside
+then sees "registered"
+== timers
+setImmediate "immediate"
+setTimeout "timeout" arg
+setInterval 1 "interval"
+unrelated timer undefined
+setInterval 2 "interval"
+== nextTick and queueMicrotask
+queueMicrotask "micro"
+nextTick "tick" targ
+== enterWith / exit / disable
+entered "entered"
+timer after enterWith "entered"
+exit undefined arg
+after exit "entered"
+disabled undefined
+run after disable "re-enabled"
+== EventEmitter does not propagate
+listener sees "emitter"
+listener sees undefined
+== AsyncResource
+runInAsyncScope "resource" this arg
+after scope "elsewhere"
+resource.bind keeps resource store "resource"
+AsyncResource.bind "static" object
+emitDestroy returns true
+bound listener "ar-listener"
+== snapshot and AsyncLocalStorage.bind
+snapshot "snap" arg
+bind "als-bind" arg
+caller still "caller"
+== fs callbacks
+writeFile cb null "fs"
+readFile cb null data "fs"
+fs.promises "fs"
+== async function chain
+chain 1:"c1" 2:"c2" 3:undefined
+end undefined

@@ -1,0 +1,35 @@
+start
+enable returns hook true
+init Timeout#2 trigger main object
+before Timeout#2
+init Immediate#3 trigger Timeout#2 object
+after Timeout#2
+before Immediate#3
+init TickObject#4 trigger Immediate#3 object
+after Immediate#3
+before TickObject#4
+init PROMISE#5 trigger TickObject#4 object
+promiseResolve PROMISE#5
+init PROMISE#6 trigger PROMISE#5 object
+init PROMISE#7 trigger PROMISE#6 object
+after TickObject#4
+before PROMISE#6
+promiseResolve PROMISE#6
+after PROMISE#6
+before PROMISE#7
+init MyResource#8 trigger PROMISE#7 object
+before MyResource#8
+after MyResource#8
+init Timeout#9 trigger PROMISE#7 object
+promiseResolve PROMISE#7
+after PROMISE#7
+before Timeout#9
+destroyed Immediate#3 MyResource#8 TickObject#4 Timeout#2
+in main exec main trigger root
+in timeout exec Timeout#2 trigger main
+in immediate exec Immediate#3 trigger Timeout#2
+in tick exec TickObject#4 trigger Immediate#3
+in then exec PROMISE#6 trigger PROMISE#5
+in then2 exec PROMISE#7 trigger PROMISE#6
+in resource exec MyResource#8 trigger PROMISE#7
+disable returns hook true

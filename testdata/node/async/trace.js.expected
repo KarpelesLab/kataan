@@ -1,0 +1,15 @@
+[ 'createTracing', 'getEnabledCategories' ] undefined
+false node.perf,v8 [] [ 'constructor', 'enable', 'disable', 'enabled', 'categories' ]
+undefined true node.perf,v8
+foo,node.perf,v8
+foo,v8 false
+undefined
+TypeError ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received undefined
+TypeError ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received null
+TypeError ERR_INVALID_ARG_TYPE The "options" argument must be of type object. Received type number (5)
+TypeError ERR_INVALID_ARG_TYPE The "options.categories" property must be an instance of Array. Received undefined
+TypeError ERR_INVALID_ARG_TYPE The "options.categories" property must be an instance of Array. Received type string ('x')
+TypeError ERR_TRACE_EVENTS_CATEGORY_REQUIRED At least one category is required
+TypeError ERR_INVALID_ARG_TYPE The "options.categories[0]" property must be of type string. Received type number (1)
+Tracing { enabled: false, categories: 'node.perf,v8' }
+Tracing

@@ -1,0 +1,10 @@
+client close "client"
+client connect "client"
+client data pong "client"
+client end "client"
+dns.lookup cb ok "dns"
+listening "listen"
+server closed
+server connection "listen"
+server data ping undefined
+server socket close undefined

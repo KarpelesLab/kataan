@@ -81,7 +81,7 @@ pub type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
 
 /// The lazy modules (see the module docs). A test checks each export list
 /// against what the module returns.
-pub const LAZY: [LazyLib; 29] = [
+pub const LAZY: [LazyLib; 33] = [
     (
         "string_decoder",
         STRING_DECODER_JS,
@@ -674,6 +674,57 @@ pub const LAZY: [LazyLib; 29] = [
         ],
         false,
     ),
+    (
+        "async_hooks",
+        include_str!("js/async_hooks.js"),
+        &[
+            "AsyncLocalStorage",
+            "AsyncResource",
+            "asyncWrapProviders",
+            "createHook",
+            "executionAsyncId",
+            "executionAsyncResource",
+            "triggerAsyncId",
+        ],
+        false,
+    ),
+    (
+        "diagnostics_channel",
+        include_str!("js/diagnostics_channel.js"),
+        &[
+            "Channel",
+            "channel",
+            "hasSubscribers",
+            "subscribe",
+            "tracingChannel",
+            "unsubscribe",
+        ],
+        false,
+    ),
+    (
+        "perf_hooks",
+        include_str!("js/perf_hooks.js"),
+        &[
+            "Performance",
+            "PerformanceEntry",
+            "PerformanceMark",
+            "PerformanceMeasure",
+            "PerformanceObserver",
+            "PerformanceObserverEntryList",
+            "PerformanceResourceTiming",
+            "constants",
+            "createHistogram",
+            "monitorEventLoopDelay",
+            "performance",
+        ],
+        false,
+    ),
+    (
+        "trace_events",
+        include_str!("js/trace_events.js"),
+        &["createTracing", "getEnabledCategories"],
+        false,
+    ),
 ];
 
 const INSPECTOR_JS: &str = include_str!("js/inspector.js");
@@ -854,6 +905,12 @@ fn load_lazy(
         && let Some(h) = host.as_handle()
     {
         super::vm::install(cx, crate::heap::Handle::from_raw(h));
+    }
+    // The async-context primitives (`super::timers`), for `node:async_hooks`
+    // and `node:perf_hooks`.
+    #[cfg(feature = "std")]
+    if matches!(name, "async_hooks" | "perf_hooks") && !cx.has_own(host, "asyncContext") {
+        super::timers::install_async(cx, host);
     }
     #[cfg(not(feature = "net"))]
     if net {

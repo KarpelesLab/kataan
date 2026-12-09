@@ -1,0 +1,64 @@
+true a false true Channel
+bindStore,constructor,hasSubscribers,publish,runStores,subscribe,unbindStore,unsubscribe
+length,name,prototype
+[ '_subscribers', '_stores', 'name' ] Channel { _subscribers: undefined, _stores: undefined, name: 'a' }
+true true false ActiveChannel
+got { x: 1 } a
+true false false
+undefined true
+got 2 b
+true false false
+true
+TypeError ERR_INVALID_ARG_TYPE The "channel" argument must be one of type string or symbol. Received type number (5)
+TypeError ERR_INVALID_ARG_TYPE The "subscription" argument must be of type function. Received type number (5)
+second p
+after publish
+true
+inside { wrapped: 'msg' } arg { t: 1 }
+undefined true false false
+[] tracing:tc:start false
+constructor,hasSubscribers,subscribe,traceCallback,tracePromise,traceSync,unsubscribe
+true
+5
+caught sync fail
+uncaught boom
+start {"id":1}
+end {"id":1,"result":5}
+start {"id":2}
+error sync fail
+end {"id":2,"error":{}}
+start {"id":3}
+end {"id":3}
+start {"id":4}
+end {"id":4}
+start {"id":5}
+end {"id":5}
+start {"id":6}
+end {"id":6}
+asyncStart {"id":5,"result":42}
+asyncEnd {"id":5,"result":42}
+error p fail
+asyncStart {"id":6,"error":{}}
+asyncEnd {"id":6,"error":{}}
+promise 42
+promise err p fail
+asyncStart {"id":3,"result":42}
+cb 42
+asyncEnd {"id":3,"result":42}
+error cb fail
+asyncStart {"id":4,"error":{}}
+cb err cb fail
+asyncEnd {"id":4,"error":{}}
+true false false
+x:start x:as
+TypeError ERR_INVALID_ARG_TYPE The "nameOrChannels" argument must be of type string or an instance of TracingChannel or Object. Received type number (5)
+nosub function
+true true
+traced sync part span:p
+end sees span:p p
+traced async part span:p
+after tracePromise undefined
+end sees span:c c
+outside undefined
+callback cb:c v
+unbind true true
