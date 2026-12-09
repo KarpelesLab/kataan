@@ -957,8 +957,32 @@ pub(crate) fn compile(
         a.add(IP1, IP1, IP0);
         a.str(REGS, IP1, 0);
     };
+    // The `switch` dispatches that become jump tables
+    // (`switch_tree::Dispatch`), by their first op.
+    let mut dispatches: Vec<super::switch_tree::Dispatch> = Vec::new();
+    if super::switch_tree::table_enabled() {
+        let mut pc = 0;
+        while pc < n {
+            match super::switch_tree::dispatch(ops, pc) {
+                Some(d) => {
+                    pc = d.ops.last().map_or(pc, |&e| e.max(pc)) + 1;
+                    dispatches.push(d);
+                }
+                None => pc += 1,
+            }
+        }
+    }
+    let mut next_dispatch = 0usize;
     for (pc, op) in ops.iter().enumerate() {
         a.bind(labels[pc]);
+        // A `switch` dispatch: one jump table on its subject's exact int32
+        // (any other value, the default's). Its own ops are still emitted
+        // after it, unreached (no other op enters them or reads what they
+        // write).
+        if let Some(d) = dispatches.get(next_dispatch).filter(|d| d.ops[0] == pc) {
+            next_dispatch += 1;
+            jump_table(&mut a, d, &labels);
+        }
         let cache = if cache_op(op) {
             next_cache += 1;
             sites.caches.get(next_cache - 1)?.get() as u64
@@ -1882,6 +1906,41 @@ pub(crate) fn compile(
 
 /// The ways of a call site the native call sequence tries (of
 /// `CallSite::WAYS`).
+/// A `switch` dispatch (`switch_tree::Dispatch`) as one indirect branch:
+/// its subject's Number, when it is exactly an integer (`-0` as `0`), indexes
+/// a table of `b` instructions placed right after the branch, one per value
+/// from `d.min` on; any other value (a fraction, NaN, a non-Number, whose
+/// bits are a NaN's, or an integer past the table) goes to the default.
+/// Clobbers `x9..x11`, `d0`, `d1`.
+fn jump_table(a: &mut A64Assembler, d: &super::switch_tree::Dispatch, labels: &[Label]) {
+    let miss = labels[d.default];
+    let exact = a.new_label();
+    let table = a.new_label();
+    a.ldr(9, REGS, slot(d.x));
+    a.fmov_from_x(0, 9);
+    a.fcvtzs(10, 0);
+    a.scvtf(1, 10);
+    a.fmov_to_x(11, 1);
+    a.cmp(9, 11);
+    a.b_cond(Cond::Eq, exact);
+    // (Not the same bits: only `-0`, whose integer is `0`, is still one.)
+    a.add(11, 9, 9);
+    a.cbnz(11, miss);
+    a.bind(exact);
+    a.mov_imm(11, i64::from(d.min) as u64);
+    a.sub(10, 10, 11);
+    a.mov_imm(11, d.table.len() as u64);
+    a.cmp(10, 11);
+    a.b_cond(Cond::Hs, miss);
+    a.adr(11, table);
+    a.add_shifted(11, 11, 10, Shift::Lsl, 2);
+    a.br(11);
+    a.bind(table);
+    for &t in &d.table {
+        a.b(labels[t]);
+    }
+}
+
 const CALL_WAYS: usize = 4;
 
 /// `CallValue` (`dst = callee(args…)`, `this` undefined) as a **native call

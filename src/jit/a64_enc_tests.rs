@@ -201,3 +201,35 @@ fn out_of_range_operands_refuse_the_code() {
     a.bind(l);
     assert!(a.finish().is_none(), "tbz out of reach");
 }
+
+#[test]
+fn adr_reaches_labels_both_ways() {
+    // `adr x11, 1f; nop; nop; 1: nop` and `1: nop; nop; adr x2, 1b`, as
+    // the GNU assembler encodes them.
+    let mut a = A64Assembler::new();
+    let l = a.new_label();
+    a.adr(11, l);
+    a.nop();
+    a.nop();
+    a.bind(l);
+    a.nop();
+    let code = a.finish().expect("in reach");
+    assert_eq!(code[..4], 0x1000_006b_u32.to_le_bytes());
+    let mut a = A64Assembler::new();
+    let l = a.new_label();
+    a.bind(l);
+    a.nop();
+    a.nop();
+    a.adr(2, l);
+    let code = a.finish().expect("in reach");
+    assert_eq!(code[8..12], 0x10ff_ffc2_u32.to_le_bytes());
+    // ±1 MiB only.
+    let mut a = A64Assembler::new();
+    let l = a.new_label();
+    a.adr(0, l);
+    for _ in 0..(1 << 18) {
+        a.nop();
+    }
+    a.bind(l);
+    assert!(a.finish().is_none(), "adr out of reach");
+}

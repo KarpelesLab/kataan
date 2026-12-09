@@ -156,6 +156,9 @@ enum Fix {
     Imm19,
     /// `tbz`/`tbnz`: 14-bit word offset at bit 5.
     Imm14,
+    /// `adr`: 21-bit byte offset, its low two bits at bit 29 and the rest
+    /// at bit 5.
+    Adr,
 }
 
 /// The AArch64 machine-code emitter (AAPCS64 calling convention for the
@@ -232,8 +235,20 @@ impl A64Assembler {
             if target == usize::MAX {
                 return None;
             }
+            if fix == Fix::Adr {
+                let delta = target as i64 - at as i64;
+                if !(-(1i64 << 20)..(1i64 << 20)).contains(&delta) {
+                    return None;
+                }
+                let d = delta as u32;
+                let mut w = u32::from_le_bytes(self.code[at..at + 4].try_into().ok()?);
+                w |= ((d & 3) << 29) | (((d >> 2) & 0x7_FFFF) << 5);
+                self.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                continue;
+            }
             let delta = (target as i64 - at as i64) >> 2;
             let (bits, shift) = match fix {
+                Fix::Adr => continue,
                 Fix::Imm26 => (26, 0),
                 Fix::Imm19 => (19, 5),
                 Fix::Imm14 => (14, 5),
@@ -750,6 +765,11 @@ impl A64Assembler {
     /// `tbnz xt, #bit, label`.
     pub(crate) fn tbnz(&mut self, t: Reg, bit: u8, label: Label) {
         self.branch_to(0x3700_0000 | tb_bit(bit) | rd(t), label, Fix::Imm14);
+    }
+
+    /// `adr xd, label` (the label's address, within ±1 MiB).
+    pub(crate) fn adr(&mut self, d: Reg, label: Label) {
+        self.branch_to(0x1000_0000 | rd(d), label, Fix::Adr);
     }
 
     /// `br xn`.
