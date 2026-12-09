@@ -16974,6 +16974,13 @@ impl JitFunction {
                             // leave arm's guard, `numeric::iter_arms`): a
                             // miss leaves for the plain copy, which tests
                             // again and runs the arm.
+                            // (Made on entry to it instead, when nothing
+                            // in it can change the answer: then it holds.)
+                            if num.iter_check_hoisted(op_idx) {
+                                a.movabs_rax(NanBox::boolean(true).to_bits() as i64);
+                                a.store_rax(disp(*dst));
+                                break 'interp;
+                            }
                             if let Some(bail) = num.spec_bail(&mut a, op_idx) {
                                 a.p_array_iter_fresh(helpers.call_layout.realm, bail);
                                 a.movabs_rax(NanBox::boolean(true).to_bits() as i64);

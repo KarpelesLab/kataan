@@ -150,6 +150,39 @@ fn destructuring_swap_leave_arms() {
 }
 
 #[test]
+fn destructuring_swap_hoisted_check() {
+    // Swap loops that write no heap state check the array iteration once
+    // per entry: the iteration replaced, its `next` wrapped and a `return`
+    // added between calls must each be seen by the next call's loop.
+    let source = r#"
+        const log = [];
+        function fibPair(n) { let a = 0, b = 1; for (let i = 0; i < n; i++) [a, b] = [b, (a + b) % 1000003]; return a; }
+        function rot3(n) { let x = 1, y = 2, z = 3; for (let i = 0; i < n; i++) [x, y, z] = [y, z, (x + i) & 1023]; return x * 1000000 + y * 1000 + z; }
+        function pairs(n) { let p = 1, q = 2; for (let i = 0; i < n; i++) { [p, q] = [q, p]; if (i % 7 === 3) [q, p] = [p + 1, q]; } return p * 10 + q; }
+        let s = 0;
+        const realIter = Array.prototype[Symbol.iterator];
+        const proto = Object.getPrototypeOf([][Symbol.iterator]());
+        const realNext = proto.next;
+        for (let r = 0; r < 400; r++) {
+          if (r === 150) Array.prototype[Symbol.iterator] = function* () { log.push('gen'); yield 7; yield 8; yield 9; };
+          if (r === 151) Array.prototype[Symbol.iterator] = realIter;
+          if (r === 250) proto.next = function () { log.push('next'); return realNext.call(this); };
+          if (r === 251) proto.next = realNext;
+          if (r === 300) proto.return = function () { log.push('return'); return {}; };
+          if (r === 301) delete proto.return;
+          s = (s + fibPair(r < 140 ? 300 : 3) + rot3(r < 140 ? 300 : 2) + pairs(r < 140 ? 100 : 2)) | 0;
+          if (r === 150 || r === 250 || r === 300) log.push(s);
+        }
+        log.push(s);
+        console.log(log.join('|'));
+    "#;
+    same_everywhere(
+        source,
+        "gen|gen|gen|gen|gen|gen|gen|-772411208|next|next|next|next|next|next|next|next|next|next|next|next|next|next|next|next|-472309508|return|return|return|return|return|return|return|-322258658|-25157975\n",
+    );
+}
+
+#[test]
 fn own_accessors_in_loops() {
     let source = r#"
         const log = [];

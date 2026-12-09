@@ -758,6 +758,9 @@ struct Region {
     /// of its speculative version's ([`Region::cold`]), else the loop is no
     /// region (`NumGen::new`).
     leave_arms: Vec<(usize, usize, usize)>,
+    /// Whether its fast version's destructurings' iteration checks run
+    /// once per entry instead of per statement ([`iter_check_hoistable`]).
+    iter_hoist: bool,
     /// Its integer version is a speculative region's ([`NumGen::emit_spec_int_op`]).
     spec_int: bool,
     /// An element loop's other integer version (`int32::elems`), for when
@@ -1821,6 +1824,36 @@ fn iter_arms(
     out
 }
 
+/// Whether region `r`'s destructuring iteration checks (the tests of its
+/// leave arms, [`iter_arms`]) may run once on each entry into its fast
+/// version (`NumGen::spec_globals_ready`) instead of at each statement
+/// (`KATAAN_JIT_ITERHOIST=0` turns it off, read once per process).
+///
+/// The check reads the realm's published array-iteration open: the
+/// prototype epoch and two property slots' values. In the fast version no
+/// Rust code runs from its entry to its back-edge (every slow path leaves
+/// for the plain copy), so the epoch stands, and when every op the fast
+/// version runs (all but its leave arms') writes no heap state
+/// ([`licm_quiet_op`]: arithmetic, compares, copies, branches, reads), no
+/// inline store can change a slot either. A back-edge's poll that calls
+/// out re-enters through the entry checks.
+fn iter_check_hoistable(r: &Region, bytecode: &[Op]) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("KATAAN_JIT_ITERHOIST").is_none_or(|v| v != "0")) {
+        return false;
+    }
+    if r.leave_arms.is_empty() {
+        return false;
+    }
+    let in_arm = |pc: usize| r.leave_arms.iter().any(|&(_, f, e)| (f..e).contains(&pc));
+    (r.head..=r.end).all(|pc| {
+        in_arm(pc)
+            || bytecode
+                .get(pc)
+                .is_some_and(|op| licm_quiet_op(op) || matches!(op, Op::FreshArrayIterPlain { .. }))
+    })
+}
+
 /// Region `head..=end`'s likely guard diamonds, as [`guard_diamonds`]'
 /// `(test, fallback, join)`, by their shape alone ([`guard_diamonds`]
 /// decides which are).
@@ -2114,6 +2147,9 @@ impl NumGen {
             }
         }
         regions.retain(leaves_ok);
+        for r in &mut regions {
+            r.iter_hoist = r.spec.is_some() && iter_check_hoistable(r, bytecode);
+        }
         // A speculative region's integer version needs its speculative
         // version, the fallback arms it was planned without as that
         // version's, every guard's test among them, and a bail counter.
@@ -4395,7 +4431,22 @@ impl NumGen {
         }
         self.math_entry_checks(a, ri, copy);
         self.iter_entry_checks(a, ri, copy);
+        // The destructurings' iteration check, once (`iter_check_hoistable`).
+        if self.regions[ri].iter_hoist {
+            a.p_array_iter_fresh(self.env.realm, copy);
+        }
         Some(())
+    }
+
+    /// Whether the destructuring iteration check at `pc` (an
+    /// `Op::FreshArrayIterPlain`), emitted now in a fast version, was made
+    /// on entry to it ([`iter_check_hoistable`]): it then holds.
+    pub(super) fn iter_check_hoisted(&self, pc: usize) -> bool {
+        !self.copy
+            && (self.imode.is_none() || self.spec_int_mode())
+            && self
+                .region_at(pc)
+                .is_some_and(|ri| self.regions[ri].iter_hoist && self.in_spec(pc))
     }
 
     /// Whether speculative region `ri` counts its fast version's leaves
@@ -9507,6 +9558,7 @@ fn plan_regions_sa(
         };
         out.push(Region {
             leave_arms: iter_arms(ops, bytecode, head, end),
+            iter_hoist: false,
             live: live_rows,
             live_words: if branchy && generic { words } else { 0 },
             spec_int,
