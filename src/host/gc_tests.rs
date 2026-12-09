@@ -61,10 +61,11 @@ fn cli_interp(defer_process: bool) -> Interp {
 
 /// Every lazily loaded `node:` module (its script run and its factory's
 /// call) loads from a function, `require`'s path, with a threshold pinned
-/// far below what a load allocates; the caller's values, the loaded
+/// below what a load allocates and the trigger already due as the load
+/// starts (the caller's garbage); the caller's values, the loaded
 /// modules and the registry survive. The loads collect: between the two
-/// `gcCycles()` probes nothing but the load runs a loop (the only VM
-/// safepoints), so the collections counted there ran inside it — through
+/// `gcCycles()` probes nothing but the load reaches a VM safepoint (a loop
+/// back-edge, a run's end), so the collections counted there ran inside it — through
 /// its rooted run, the factory's rooted call and the modules it loads in
 /// turn. (Before, a load never collected: 0 for each.)
 #[test]
@@ -79,6 +80,9 @@ fn a_lazy_node_module_load_collects() {
             "var cjs = globalThis[Symbol.for('kataan.cjs')];
              function load(n) {
                var keep = { v: 42, deep: [{ s: n }] };
+               // (Garbage made with no safepoint: the trigger is due when
+               // the load starts, however little the load allocates.)
+               JSON.parse('[' + '{},'.repeat(99) + '{}]');
                var c0 = gcCycles();
                var m = cjs.builtin(n);
                var c1 = gcCycles();
@@ -153,6 +157,8 @@ fn deferred_group_installs_collect_and_keep_what_their_callers_hold() {
             &format!(
                 "function f() {{
                    var keep = {{ v: 42, deep: [{{ s: 'k' }}] }};
+                   // (Garbage made with no safepoint: the trigger is due.)
+                   JSON.parse('[' + '{{}},'.repeat(99) + '{{}}]');
                    var c0 = gcCycles();
                    var r = {touch};
                    var c1 = gcCycles();
