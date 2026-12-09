@@ -1429,6 +1429,71 @@ fn a_rooted_run_from_a_top_level_host_call_does_not_collect() {
     );
 }
 
+/// A straight-line script (no loop, so no back-edge safepoint: a lazily
+/// installed global's prelude, a bundled module's body) run rooted from a
+/// function collects once its body has returned, before its jobs run: its
+/// completion value, its own pending promise jobs and everything below the
+/// run survive. A plain nested run still does not collect.
+#[cfg(feature = "host")]
+#[test]
+fn a_rooted_straight_line_run_collects_at_its_end() {
+    use crate::nanbox::NanBox;
+    let mut body = String::from("var __nl = typeof __nl === 'number' ? __nl + 1 : 1;\n");
+    for i in 0..400 {
+        body.push_str(&format!("({{ s: 'x' + {i}, t: [{i}] }});\n"));
+    }
+    body.push_str(
+        "Promise.resolve({ q: 'job' + __nl }).then(function (x) { __jobs.push(x.q); });\n\
+         ({ done: 'end' + __nl })",
+    );
+    for run in NESTED_RUNS {
+        let mut interp = nested_run_interp();
+        let probe = interp.register_fn("gcCount", 0, |cx, _this, _args| {
+            Ok(NanBox::number(f64::from(
+                cx.interp_mut().realm().gc_cycle_count(),
+            )))
+        });
+        interp.with_ctx(|cx| {
+            let g = cx.global();
+            cx.set_property(g, "gcCount", probe)
+                .expect("define gcCount");
+        });
+        run_on(
+            &mut interp,
+            &format!(
+                "var BODY = {body:?};
+                 var __jobs = [], ran = 0;
+                 function load(tag) {{
+                   var keep = {{ v: 42, deep: [{{ s: tag }}] }};
+                   var before = gcCount();
+                   var r = {run}(BODY);
+                   ran += gcCount() - before;
+                   return [typeof r === 'string' ? r : r.done, keep.v, keep.deep[0].s].join();
+                 }}
+                 var out = load('a') + ';' + load('b');
+                 0"
+            ),
+        );
+        interp.realm_mut().pin_gc_threshold(64);
+        let out = run_on(&mut interp, "out = load('c') + ';' + load('d'); 0");
+        assert_eq!(out, "0", "{run}");
+        let got = run_on(&mut interp, "out + '|' + __jobs.join()");
+        let want_out = if run == "nestedScoped" {
+            "[object Object]/held,42,c;[object Object]/held,42,d"
+        } else {
+            "end3,42,c;end4,42,d"
+        };
+        assert_eq!(got, format!("{want_out}|job1,job2,job3,job4"), "{run}");
+        assert_eq!(interp.realm().gc_verify_hits(), 0, "{run}");
+        let ran = run_on(&mut interp, "ran");
+        if run == "nested" {
+            assert_eq!(ran, "0", "{run}: a plain nested run collected");
+        } else {
+            assert_ne!(ran, "0", "{run}: no collection at the run's end");
+        }
+    }
+}
+
 /// Nor does a nested run drain the job queue: a promise job queued before
 /// it runs after the code that made the call, not in the middle of it.
 #[cfg(feature = "host")]

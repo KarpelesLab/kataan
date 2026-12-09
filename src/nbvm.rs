@@ -6736,6 +6736,7 @@ pub fn run_program_hosted(
             .as_deref()
             .map_or(NanBox::undefined(), VmHost::global_this);
         call_with(&mut ctx, funcs, id, args, &[], this).and_then(|v| {
+            vm_run_end_safepoint(&mut ctx, v);
             // A nested run leaves the host's jobs to the loop that runs them:
             // a promise job must not run in the middle of the code below it.
             if nested {
@@ -10365,6 +10366,41 @@ fn vm_safepoint(ctx: &mut Ctx, funcs: &[FnProto], program: &[Op], regs: &[NanBox
     if !vm_safepoint_due(ctx) {
         return;
     }
+    // Not the bytecode constants: no compiler or rewrite pass makes a
+    // `LoadConst` of a heap handle (the constants are `undefined`, `null`,
+    // booleans, numbers, holes and TDZ marks; strings, BigInts, regexps and
+    // templates have their own ops; the bytecode codec decodes primitives
+    // only). Walking every op of the program for them, as this once did,
+    // made every collection cost as much as the program's size. (Debug
+    // builds check each function once, as the realm registers it:
+    // `Realm::register_vm_fn_meta`.)
+    let _ = (funcs, program);
+    vm_collect(ctx, regs);
+}
+
+/// The safepoint at the end of a run's body (`run_program_hosted`), before
+/// its jobs run: the body has returned (no activation of this context is
+/// live, `call_depth == 0`), so its live values are `keep` (the completion
+/// value), its pending microtasks and what is below the run — the same root
+/// set as [`vm_safepoint`]'s with no frame of its own. A straight-line
+/// script — a lazily installed global's prelude, a bundled module — has no
+/// loop back-edge to collect at; a run that may collect at all
+/// (`gc_enabled`: the outermost, or a nested one its host call vouched for)
+/// collects here.
+fn vm_run_end_safepoint(ctx: &mut Ctx, keep: NanBox) {
+    if ctx.gc_enabled
+        && ctx.call_depth == 0
+        && ctx.frames_published == 0
+        && ctx.gc_lock == 0
+        && ctx.realm.gc_pressure() >= ctx.realm.gc_next_threshold()
+    {
+        vm_collect(ctx, &[keep]);
+    }
+}
+
+/// [`vm_safepoint`]'s collection, once due: `regs` and everything else the
+/// context and the contexts below it hold are its roots.
+fn vm_collect(ctx: &mut Ctx, regs: &[NanBox]) {
     let mut roots: Vec<Handle> = Vec::new();
     fn push(roots: &mut Vec<Handle>, v: NanBox) {
         if let Some(raw) = v.as_handle() {
@@ -10399,15 +10435,6 @@ fn vm_safepoint(ctx: &mut Ctx, funcs: &[FnProto], program: &[Op], regs: &[NanBox
         push(&mut roots, t.value);
         roots.push(t.result);
     }
-    // Not the bytecode constants: no compiler or rewrite pass makes a
-    // `LoadConst` of a heap handle (the constants are `undefined`, `null`,
-    // booleans, numbers, holes and TDZ marks; strings, BigInts, regexps and
-    // templates have their own ops; the bytecode codec decodes primitives
-    // only). Walking every op of the program for them, as this once did,
-    // made every collection cost as much as the program's size. (Debug
-    // builds check each function once, as the realm registers it:
-    // `Realm::register_vm_fn_meta`.)
-    let _ = (funcs, program);
     // A hosted run collects through the host, which adds the roots only it can
     // see (its global environment, class tables, …) and prunes its weak tables.
     if ctx.host.is_some() {
