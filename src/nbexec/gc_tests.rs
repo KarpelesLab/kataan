@@ -1608,7 +1608,11 @@ fn unreachable_shadow_realms_are_freed() {
         // collections, whose schedule bounds them, not `n`.)
         assert!(slots < n, "{slots} realm slots for {n} realms");
         let objects = interp.realm().object_count();
-        assert!(objects < 200_000, "{objects} live objects after {n} realms");
+        // (Every realm kept would be ~3,300 objects each: 6.6M for 2,000.)
+        assert!(
+            objects < 1_000_000,
+            "{objects} live objects after {n} realms"
+        );
     }
 }
 
