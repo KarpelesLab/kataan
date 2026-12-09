@@ -839,6 +839,46 @@ fn run_proved_nested_guards() {
     );
 }
 
+/// An inlined call's primitives test (`Op::PlainPrims`, before `a.scale(i
+/// & 7)`) on a register a promoted loop keeps in an SSE or int register:
+/// the loop counter starting as an object with `valueOf` or a string, in
+/// a loop with a speculative version and in one that calls, and a register
+/// holding values of every kind.
+#[test]
+fn primitives_test_of_promoted_registers() {
+    let source = r#"
+        const log = [];
+        class V { constructor(x) { this.x = x; } scale(k) { return k * this.x; } }
+        // The guarded argument's register is the loop counter, promoted.
+        function f(n, k0) {
+          const a = new V(2); let s = 0;
+          for (let i = k0; i < n; i++) { s = (s + a.scale(i & 7)) | 0; }
+          return s;
+        }
+        // The same in a loop that calls (no speculative version).
+        function g(n, k0, out) {
+          const a = new V(3); let s = 0;
+          for (let i = k0; i < n; i++) { s = (s + a.scale(i & 7)) | 0; out.push(s & 1); }
+          return s;
+        }
+        // A promoted register holding values of several kinds.
+        function h(n, vals) {
+          const a = new V(5); let s = 0;
+          for (let i = 0; i < n; i++) { const x = i % 5 === 0 ? vals[i % vals.length] : i; s = (s + a.scale(x & 7)) | 0; }
+          return s;
+        }
+        const obj = { valueOf() { log.push('vo'); return 6; } };
+        const vals = ['3', obj, 2.5, true, null, 9n === 9n ? 4 : 0, -0, '12'];
+        let t = 0;
+        for (let r = 0; r < 300; r++) {
+          const out = [];
+          t = (t + f(500, r === 200 ? obj : r === 201 ? '5' : 0) + g(300, r === 250 ? obj : 1, out) + out.length + h(400, vals)) | 0;
+        }
+        console.log(t, log.length, log.slice(0, 3).join(','));
+    "#;
+    same_everywhere(source, "4052600 3006 vo,vo,vo\n");
+}
+
 #[test]
 fn polymorphic_inherited_method_memos() {
     let source = r#"

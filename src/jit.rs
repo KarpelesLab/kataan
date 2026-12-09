@@ -20679,6 +20679,10 @@ impl JitFunction {
                         if num.is_number_at(op_idx, r) {
                             continue;
                         }
+                        // (A register a promoted loop keeps in an SSE
+                        // register, `numeric::plan_regions`: into the
+                        // register file first.)
+                        num.operand_xmm(&mut a, op_idx, r, false);
                         // (A register named twice, `f(x & -x)`: tested once.)
                         if plain_test_enabled() {
                             if seen.contains(&r) {

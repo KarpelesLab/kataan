@@ -9141,8 +9141,15 @@ fn plan_regions_sa(
                         Some(Op::InlineGuard { args, callee, .. }) => (args, Some(*callee)),
                         _ => (&[], None),
                     };
+                    // A primitives test reads none of a Number's bits: a
+                    // register known a Number is no test at all, any other
+                    // is stored first (`jit::GenericOp::PlainPrims`'s
+                    // emitter, through `NumGen::operand_xmm`).
+                    let plain = matches!(bytecode[pc], Op::PlainPrims { .. });
                     pinned.extend(u.iter().copied().filter(|&r| {
-                        !free.contains(&Some(r)) && (Some(r) == callee || !guard_args.contains(&r))
+                        !plain
+                            && !free.contains(&Some(r))
+                            && (Some(r) == callee || !guard_args.contains(&r))
                     }));
                 }
             }
