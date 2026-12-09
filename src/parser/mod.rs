@@ -117,11 +117,11 @@ pub struct Parser<'src> {
     /// identifier's text is sliced from it without checking it again.
     source_str: Option<&'src str>,
     tokens: Vec<Token>,
-    /// For each `(` token, the index of its matching `)` (`u32::MAX` if
-    /// none), built the first time an arrow-head lookahead scans far (see
+    /// For each `(` token, in order, its index and the index of its matching
+    /// `)` (`u32::MAX` if none), built the first time an arrow-head lookahead scans far (see
     /// `paren_arrow_at`): rescanning every nested parenthesis to its end was
     /// quadratic in the nesting depth.
-    paren_close: core::cell::OnceCell<Vec<u32>>,
+    paren_close: core::cell::OnceCell<Vec<(u32, u32)>>,
     /// Index of the current token in `tokens`. Never advances past the final
     /// [`TokenKind::Eof`].
     pos: usize,
@@ -303,6 +303,7 @@ impl<'src> Parser<'src> {
     }
 
     /// Consumes and returns the current token, never advancing past `Eof`.
+    #[inline]
     fn bump(&mut self) -> Token {
         let tok = self.tokens[self.pos];
         if tok.kind != TokenKind::Eof {
@@ -322,12 +323,20 @@ impl<'src> Parser<'src> {
     }
 
     /// Consumes a token of the expected `kind` or reports a syntax error.
+    #[inline]
     fn expect(&mut self, kind: TokenKind) -> Result<Token> {
         if self.at(kind) {
             Ok(self.bump())
         } else {
-            Err(self.err(format!("expected {kind:?}, found {:?}", self.peek())))
+            Err(self.expected(kind))
         }
+    }
+
+    /// The error of [`Self::expect`]ing `kind` at a token of another kind.
+    #[cold]
+    #[inline(never)]
+    fn expected(&self, kind: TokenKind) -> Error {
+        self.err(format!("expected {kind:?}, found {:?}", self.peek()))
     }
 
     /// Asserts the input is fully consumed.

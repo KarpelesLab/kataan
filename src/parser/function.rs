@@ -177,25 +177,30 @@ impl<'src> Parser<'src> {
             }
             i += 1;
         }
-        let close = self.paren_close.get_or_init(|| {
-            let mut close = alloc::vec![u32::MAX; self.tokens.len()];
+        // (Only the parentheses are listed: `(open, close)` token indices in
+        // order of `open`, `u32::MAX` for an unmatched one.)
+        let pairs = self.paren_close.get_or_init(|| {
+            let mut pairs: Vec<(u32, u32)> = Vec::new();
             let mut open: Vec<usize> = Vec::new();
             for (j, t) in self.tokens.iter().enumerate() {
                 match t.kind {
-                    TokenKind::LParen => open.push(j),
+                    TokenKind::LParen => {
+                        open.push(pairs.len());
+                        pairs.push((j as u32, u32::MAX));
+                    }
                     TokenKind::RParen => {
-                        if let Some(o) = open.pop() {
-                            close[o] = j as u32;
+                        if let Some(k) = open.pop() {
+                            pairs[k].1 = j as u32;
                         }
                     }
                     _ => {}
                 }
             }
-            close
+            pairs
         });
-        match close.get(start) {
-            Some(&c) if c != u32::MAX => {
-                self.tokens.get(c as usize + 1).map(|t| t.kind) == Some(TokenKind::Arrow)
+        match pairs.binary_search_by_key(&(start as u32), |&(o, _)| o) {
+            Ok(k) if pairs[k].1 != u32::MAX => {
+                self.tokens.get(pairs[k].1 as usize + 1).map(|t| t.kind) == Some(TokenKind::Arrow)
             }
             _ => false,
         }

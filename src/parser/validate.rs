@@ -1996,6 +1996,31 @@ impl Validator {
         for stmt in body {
             collect_top_level_decls(stmt, &mut lexical, &mut vars, top_level);
         }
+        if lexical.is_empty() {
+            return Ok(());
+        }
+        // A small scope (most of them) is checked pairwise, without building
+        // the sets below.
+        if lexical.len() <= 16 && vars.len() <= 32 {
+            for (i, (name, span, is_fn)) in lexical.iter().enumerate() {
+                // (Against the first declaration of the name: a later
+                // duplicate of it would already have failed, unless tolerated.)
+                if let Some((_, _, first_fn)) = lexical[..i].iter().find(|(n, _, _)| n == name)
+                    && !(*first_fn && *is_fn && !strict)
+                {
+                    return Err(self.err(*span, "duplicate lexical declaration in this scope"));
+                }
+            }
+            for (name, span, _) in &lexical {
+                if vars.contains(name) {
+                    return Err(self.err(
+                        *span,
+                        "a lexical declaration conflicts with a `var` of the same name",
+                    ));
+                }
+            }
+            return Ok(());
+        }
         // Each name, and whether every declaration of it so far is a function
         // (a set, not a pairwise scan: a scope with thousands of declarations —
         // a bundle's top level — made this quadratic).
@@ -2013,7 +2038,7 @@ impl Validator {
                 }
             }
         }
-        let vars: BTreeSet<&str> = vars.iter().map(|v| &**v).collect();
+        let vars: BTreeSet<&str> = vars.into_iter().collect();
         for (name, span, _) in &lexical {
             if vars.contains(&**name) {
                 return Err(self.err(
