@@ -557,7 +557,10 @@ impl X64Assembler {
         self.g_load(r::R9, r::RCX, l.props.off_extra);
         self.g_test(r::R9);
         self.g_jcc(cc::E, no_acc);
-        self.g_load(r::R9, r::R9, l.props.extra_acc_len);
+        self.g_load(r::R9, r::R9, l.props.extra_rare);
+        self.g_test(r::R9);
+        self.g_jcc(cc::E, no_acc);
+        self.g_load(r::R9, r::R9, l.props.rare_acc_len);
         self.g_test(r::R9);
         self.g_jcc(cc::NE, miss);
         self.bind(no_acc);
@@ -583,7 +586,10 @@ impl X64Assembler {
         self.g_load(r::R9, r::RCX, l.props.off_extra);
         self.g_test(r::R9);
         self.g_jcc(cc::E, no_acc);
-        self.g_load(r::R9, r::R9, l.props.extra_acc_len);
+        self.g_load(r::R9, r::R9, l.props.extra_rare);
+        self.g_test(r::R9);
+        self.g_jcc(cc::E, no_acc);
+        self.g_load(r::R9, r::R9, l.props.rare_acc_len);
         self.g_test(r::R9);
         self.g_jcc(cc::NE, acc);
         self.bind(no_acc);

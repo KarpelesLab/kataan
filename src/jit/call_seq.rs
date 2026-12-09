@@ -2307,7 +2307,10 @@ pub(crate) fn emit_no_accessors(a: &mut X64Assembler, slow: Label) {
     a.g_load(r::R9, r::RCX, jl.props.off_extra);
     a.g_test(r::R9);
     a.g_jcc(cc::E, no_acc);
-    a.g_load(r::R9, r::R9, jl.props.extra_acc_len);
+    a.g_load(r::R9, r::R9, jl.props.extra_rare);
+    a.g_test(r::R9);
+    a.g_jcc(cc::E, no_acc);
+    a.g_load(r::R9, r::R9, jl.props.rare_acc_len);
     a.g_test(r::R9);
     a.g_jcc(cc::NE, slow);
     a.bind(no_acc);
@@ -3992,7 +3995,10 @@ fn emit_own_acc(
     a.g_load(r::R9, r::RCX, jl.props.off_extra);
     a.g_test(r::R9);
     a.g_jcc(cc::E, none);
-    a.g_load(r::R9, r::R9, jl.props.extra_acc_len);
+    a.g_load(r::R9, r::R9, jl.props.extra_rare);
+    a.g_test(r::R9);
+    a.g_jcc(cc::E, none);
+    a.g_load(r::R9, r::R9, jl.props.rare_acc_len);
     a.g_test(r::R9);
     a.g_jcc(cc::E, none);
     a.g_movabs(r::R11, site as u64);

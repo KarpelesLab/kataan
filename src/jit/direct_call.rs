@@ -322,7 +322,10 @@ fn emit_body(a: &mut X64Assembler, e: &DirectEmit<'_>, general: Label) {
                 a.g_load(r::R9, r::RCX, l.props.off_extra);
                 a.g_test(r::R9);
                 a.g_jcc(cc::E, no_acc);
-                a.g_load(r::R9, r::R9, l.props.extra_acc_len);
+                a.g_load(r::R9, r::R9, l.props.extra_rare);
+                a.g_test(r::R9);
+                a.g_jcc(cc::E, no_acc);
+                a.g_load(r::R9, r::R9, l.props.rare_acc_len);
                 a.g_test(r::R9);
                 a.g_jcc(cc::NE, helper);
                 a.bind(no_acc);

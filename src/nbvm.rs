@@ -34613,7 +34613,8 @@ mod generic_jit_tests {
                         let at = extra.add(layout.extra_near as usize) as *const u64;
                         return Some(*at.add(sslot - inline));
                     }
-                    let far = *(extra.add(layout.extra_far_ptr as usize) as *const *const u64);
+                    let rare = *(extra.add(layout.extra_rare as usize) as *const *const u8);
+                    let far = *(rare.add(layout.rare_far_ptr as usize) as *const *const u64);
                     Some(*far.add(sslot - inline - near))
                 }
             };

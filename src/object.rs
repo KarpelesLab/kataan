@@ -106,6 +106,9 @@ unsafe impl Sync for EmptyStatic<ObjectExtra> {}
 // SAFETY: as above.
 #[allow(unsafe_code)]
 unsafe impl Sync for EmptyStatic<DictData> {}
+// SAFETY: as above (`EmptyStatic<Rare>` exists too, equally empty).
+#[allow(unsafe_code)]
+unsafe impl Sync for EmptyStatic<Rare> {}
 
 /// How many property values an object stores inline, in its own cell, before
 /// spilling to a separate allocation. Most objects are small (a point, a
@@ -120,6 +123,9 @@ pub(crate) const INLINE_SLOTS: usize = 4;
 /// `INLINE_SLOTS + SPILL_NEAR` properties needs no allocation beyond its
 /// `extra` part.
 pub(crate) const SPILL_NEAR: usize = 8;
+
+/// The first slot past the near spill (the rare part's `far` values).
+const FAR_FROM: usize = INLINE_SLOTS + SPILL_NEAR;
 
 /// The most slots a shaped object holds (its count is a `u16`); an object
 /// that would grow past it becomes a dictionary, whatever the realm's
@@ -300,8 +306,8 @@ pub(crate) fn proto_epoch_addr() -> usize {
 ///
 /// 64 bytes: a header word (mode, flags, slot count, key epoch), the shape,
 /// the prototype, the out-of-line part and four inline values. Slot
-/// `i < INLINE_SLOTS` is `inline[i]`; the rest live in the out-of-line part's
-/// `spill` (its near part, then a far `Vec`). `len` counts the slots
+/// `i < INLINE_SLOTS` is `inline[i]`; the rest live in the out-of-line part
+/// (its `near` array, then its rare part's `far` `Vec`). `len` counts the slots
 /// (always the shape's length in shaped mode, `0` in dictionary mode);
 /// inline entries at or past it are unused (never read or traced).
 #[repr(C)] // compiled code reads the fields at probed offsets; `mode` must be first (the niche)
@@ -330,10 +336,10 @@ pub struct Object {
     /// [`NO_PROTO`] for none. A property miss walks this chain. Stored raw (one
     /// word) so compiled code can compare it with a cached handle.
     proto: u64,
-    /// The rarely-used parts of an object (spilled slots, the dictionary,
-    /// accessors, attribute marks, the unified key order, the class tag),
-    /// boxed so an ordinary data object — the overwhelmingly common case —
-    /// stays small. `None` means all empty.
+    /// The out-of-line part (spilled slots, the class tag, and behind it the
+    /// dictionary, accessors, attribute marks and the unified key order),
+    /// boxed so an ordinary small data object — the overwhelmingly common
+    /// case — stays one cell. `None` means all empty.
     extra: Option<Box<ObjectExtra>>,
     /// The first [`INLINE_SLOTS`] slot values.
     inline: [NanBox; INLINE_SLOTS],
@@ -343,108 +349,70 @@ pub struct Object {
 // cache line.
 const _: () = assert!(core::mem::size_of::<Object>() == 64);
 
-/// An object's slot values past the inline room (shaped mode), in slot
-/// order: spilled value `i` (slot `INLINE_SLOTS + i`) is `near[i]` for
-/// `i < SPILL_NEAR`, else `far[i - SPILL_NEAR]`. `near` entries at or past
-/// `n` are unused (never read or traced).
-#[derive(Clone)]
-struct Spill {
-    /// The first [`SPILL_NEAR`] spilled values, in the `extra` allocation
-    /// itself (compiled code reads them at a fixed offset from it).
-    near: [NanBox; SPILL_NEAR],
-    /// The spilled values past `near`.
-    far: Vec<NanBox>,
-    /// How many values are spilled.
-    n: u32,
-}
-
-impl Spill {
-    /// No spilled values.
-    const EMPTY: Self = Self {
-        near: [NanBox::undefined(); SPILL_NEAR],
-        far: Vec::new(),
-        n: 0,
-    };
-
-    /// Whether no value is spilled.
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.n == 0
-    }
-
-    /// The spilled values in use in `near`.
-    #[inline]
-    fn near_live(&self) -> &[NanBox] {
-        &self.near[..(self.n as usize).min(SPILL_NEAR)]
-    }
-
-    /// Spilled value `i`, if in range.
-    #[inline]
-    fn get(&self, i: usize) -> Option<&NanBox> {
-        if i >= self.n as usize {
-            None
-        } else if i < SPILL_NEAR {
-            Some(&self.near[i])
-        } else {
-            self.far.get(i - SPILL_NEAR)
-        }
-    }
-
-    /// Spilled value `i`, mutably, if in range.
-    #[inline]
-    fn get_mut(&mut self, i: usize) -> Option<&mut NanBox> {
-        if i >= self.n as usize {
-            None
-        } else if i < SPILL_NEAR {
-            Some(&mut self.near[i])
-        } else {
-            self.far.get_mut(i - SPILL_NEAR)
-        }
-    }
-
-    /// Appends `v` as the next spilled value.
-    #[inline]
-    fn push(&mut self, v: NanBox) {
-        let i = self.n as usize;
-        if i < SPILL_NEAR {
-            self.near[i] = v;
-        } else {
-            self.far.push(v);
-        }
-        self.n += 1;
-    }
-
-    /// Drops every spilled value (keeping `far`'s buffer).
-    fn clear(&mut self) {
-        self.n = 0;
-        self.far.clear();
-    }
-
-    /// The spilled values, in order.
-    #[inline]
-    fn iter(&self) -> impl Iterator<Item = &NanBox> {
-        self.near_live().iter().chain(self.far.iter())
-    }
-
-    /// The spilled values, mutably, in order.
-    fn iter_mut(&mut self) -> impl Iterator<Item = &mut NanBox> {
-        let n = (self.n as usize).min(SPILL_NEAR);
-        self.near[..n].iter_mut().chain(self.far.iter_mut())
-    }
-}
-
-impl Default for Spill {
-    fn default() -> Self {
-        Self::EMPTY
-    }
-}
-
-/// The out-of-line part of an [`Object`]: everything an ordinary data object
-/// leaves empty. Allocated on first use (see `Object::extra_mut`).
-#[derive(Clone)]
+/// The out-of-line part of an [`Object`]: the spilled slot values past the
+/// inline room that fit its near array, the class tag, and a pointer to
+/// everything rarer ([`Rare`]). Allocated on first use (see
+/// `Object::extra_mut`), and recycled through the [`ExtraPool`].
+///
+/// 80 bytes, so an object of up to `INLINE_SLOTS + SPILL_NEAR` data
+/// properties is its cell plus this one small part, and every one of those
+/// values is one load from the object (compiled code reads `near` at a fixed
+/// offset from the `extra` pointer). How many of `near` are in use is not
+/// stored: it is the object's slot count past the inline room (a shaped
+/// object's `len`; `0` in dictionary mode). Entries past it are stale (never
+/// read or traced).
+///
+/// Reads of the rare fields go through `Deref` to [`Rare`] (the shared empty
+/// one when there is none), and writes through `DerefMut`, which allocates
+/// the rare part on first write: the fields of an ordinary data object's
+/// part stay one cache line and a half, with `rare` null.
+#[repr(C)] // compiled code reads `near` at offset 0 and the other fields at probed offsets
 struct ObjectExtra {
-    /// Slot values past the inline room (shaped mode).
-    spill: Spill,
+    /// Slot values `INLINE_SLOTS..INLINE_SLOTS + SPILL_NEAR` (shaped mode).
+    near: [NanBox; SPILL_NEAR],
+    /// The class this object was instantiated from (for `instanceof`), if any
+    /// ([`NO_CLASS_TAG`] for none: a plain word compiled code can test).
+    class_tag: u32,
+    /// Everything else; `None` (a null word compiled code tests) while it
+    /// would all be empty.
+    rare: Option<Box<Rare>>,
+}
+
+const _: () = assert!(core::mem::size_of::<ObjectExtra>() == 80);
+
+impl core::ops::Deref for ObjectExtra {
+    type Target = Rare;
+    #[inline]
+    fn deref(&self) -> &Rare {
+        self.rare.as_deref().unwrap_or(&EMPTY_RARE.0)
+    }
+}
+
+impl core::ops::DerefMut for ObjectExtra {
+    /// The rare part, allocated on first use.
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Rare {
+        self.rare.get_or_insert_with(Default::default)
+    }
+}
+
+impl Clone for ObjectExtra {
+    fn clone(&self) -> Self {
+        Self {
+            near: self.near,
+            class_tag: self.class_tag,
+            rare: self.rare.clone(),
+        }
+    }
+}
+
+/// The rarely-used parts of an [`ObjectExtra`]: everything an object with
+/// only data properties (and at most `INLINE_SLOTS + SPILL_NEAR` of them)
+/// leaves empty.
+#[derive(Clone, Default)]
+struct Rare {
+    /// Slot values past the near spill (slot `FAR_FROM + i` at `far[i]`).
+    far: Vec<NanBox>,
     /// The properties of a dictionary-mode object.
     dict: Option<Box<DictData>>,
     /// Own keys that are **non-writable** (`defineProperty` with
@@ -459,9 +427,6 @@ struct ObjectExtra {
     /// Own keys that are **non-configurable** (`defineProperty` with
     /// `configurable: false`): they cannot be deleted.
     non_configurable: Vec<alloc::boxed::Box<str>>,
-    /// The class this object was instantiated from (for `instanceof`), if any
-    /// ([`NO_CLASS_TAG`] for none: a plain word compiled code can test).
-    class_tag: u32,
     /// How many of the first slots (shaped mode) hold **non-enumerable**
     /// keys not listed in `hidden`: a built-in prototype or namespace marks
     /// each method hidden right after adding it, which only moves this count
@@ -583,19 +548,33 @@ impl AttrIndex {
 }
 
 impl ObjectExtra {
-    /// Whether nothing is recorded (the object could drop its box).
-    fn is_empty(&self) -> bool {
-        self.spill.is_empty() && self.only_spill()
+    /// A fresh part: nothing recorded, no spilled value.
+    const EMPTY: Self = Self {
+        near: [NanBox::undefined(); SPILL_NEAR],
+        class_tag: NO_CLASS_TAG,
+        rare: None,
+    };
+
+    /// Whether nothing is recorded but up to `spilled` slot values (the
+    /// object could drop its box when that is `0`).
+    fn is_empty(&self, spilled: usize) -> bool {
+        spilled == 0 && self.only_spill()
     }
 
     /// Whether nothing but spilled slot values is recorded.
     fn only_spill(&self) -> bool {
+        self.class_tag == NO_CLASS_TAG && self.rare.as_deref().is_none_or(Rare::only_far)
+    }
+}
+
+impl Rare {
+    /// Whether nothing but far spilled slot values is recorded.
+    fn only_far(&self) -> bool {
         self.dict.is_none()
             && self.readonly.is_empty()
             && self.accessors.is_empty()
             && self.hidden.is_empty()
             && self.non_configurable.is_empty()
-            && self.class_tag == NO_CLASS_TAG
             && self.hidden_prefix == 0
             && self.key_order.is_none()
             && self.index.is_none()
@@ -836,14 +815,16 @@ impl ObjectExtra {
 }
 
 /// The all-empty [`ObjectExtra`] that reads see when an object has none.
-static EMPTY_EXTRA: EmptyStatic<ObjectExtra> = EmptyStatic(ObjectExtra {
-    spill: Spill::EMPTY,
+static EMPTY_EXTRA: EmptyStatic<ObjectExtra> = EmptyStatic(ObjectExtra::EMPTY);
+
+/// The all-empty [`Rare`] that reads see when a part has none.
+static EMPTY_RARE: EmptyStatic<Rare> = EmptyStatic(Rare {
+    far: Vec::new(),
     dict: None,
     readonly: Vec::new(),
     accessors: Vec::new(),
     hidden: Vec::new(),
     non_configurable: Vec::new(),
-    class_tag: NO_CLASS_TAG,
     hidden_prefix: 0,
     key_order: None,
     acc_at: [0; ACC_AT_MAX],
@@ -852,19 +833,7 @@ static EMPTY_EXTRA: EmptyStatic<ObjectExtra> = EmptyStatic(ObjectExtra {
 
 impl Default for ObjectExtra {
     fn default() -> Self {
-        Self {
-            spill: Spill::EMPTY,
-            dict: None,
-            readonly: Vec::new(),
-            accessors: Vec::new(),
-            hidden: Vec::new(),
-            non_configurable: Vec::new(),
-            class_tag: NO_CLASS_TAG,
-            hidden_prefix: 0,
-            key_order: None,
-            acc_at: [0; ACC_AT_MAX],
-            index: None,
-        }
+        Self::EMPTY
     }
 }
 
@@ -891,27 +860,18 @@ fn drop_extra(extra: Box<ObjectExtra>) {
     drop(extra);
 }
 
-impl ObjectExtra {
-    /// Whether this part, once its spill count and class tag are reset,
-    /// is exactly a fresh one owning no memory but itself: no dictionary,
-    /// no attribute-mark, accessor or key-order storage, no far spill.
-    fn recyclable(&self) -> bool {
-        self.dict.is_none()
-            && self.key_order.is_none()
-            && self.index.is_none()
-            && self.spill.far.capacity() == 0
-            && self.readonly.capacity() == 0
-            && self.accessors.capacity() == 0
-            && self.hidden.capacity() == 0
-            && self.non_configurable.capacity() == 0
-    }
+/// Drops a part's rare part — off the sweep's common path.
+#[cold]
+#[inline(never)]
+fn drop_rare(rare: Box<Rare>) {
+    drop(rare);
 }
 
 /// Emptied `extra` parts of swept objects, kept for reuse so that an object
 /// growing past its inline slots does not pay an allocation (nor its death a
 /// free). Every part here reads as `ObjectExtra::default()` does: nothing
-/// recorded, no spilled value (the near spill's stale words are past the
-/// count, so never read or traced), owning no memory but itself. Compiled
+/// recorded, no spilled value (the near spill's stale words are past any
+/// object's count, so never read or traced), no rare part. Compiled
 /// code's inline property add pops one for an object's first spilled slot
 /// (see `ExtraPool::jit_offsets`); the collector's sweep refills it.
 #[derive(Default)]
@@ -957,16 +917,17 @@ impl ExtraPool {
     /// so the sweep's common case (no `extra` part) stays small.
     #[inline(never)]
     fn give(&mut self, mut x: Box<ObjectExtra>) {
-        // (The part itself, its far spill and a dictionary's entries.)
-        self.note_swept(
-            core::mem::size_of::<ObjectExtra>() / 8
-                + x.spill.far.capacity()
-                + x.dict.as_ref().map_or(0, |d| d.map.len() * 4),
-        );
-        if self.boxes.len() < Self::CAP && x.recyclable() {
-            x.spill.n = 0;
+        // (The part itself and what its rare part holds.)
+        let mut words = core::mem::size_of::<ObjectExtra>() / 8;
+        if let Some(r) = x.rare.take() {
+            words += core::mem::size_of::<Rare>() / 8
+                + r.far.capacity()
+                + r.dict.as_ref().map_or(0, |d| d.map.len() * 4);
+            drop_rare(r);
+        }
+        self.note_swept(words);
+        if self.boxes.len() < Self::CAP {
             x.class_tag = NO_CLASS_TAG;
-            x.hidden_prefix = 0;
             self.boxes.push(x);
         } else {
             drop_extra(x);
@@ -1265,13 +1226,12 @@ impl Object {
             return None;
         }
         let mut x = Box::<ObjectExtra>::default();
-        for (d, &v) in x.spill.near.iter_mut().zip(rest) {
+        for (d, &v) in x.near.iter_mut().zip(rest) {
             *d = v;
         }
         if let Some(far) = rest.get(SPILL_NEAR..) {
-            x.spill.far = far.to_vec();
+            x.far = far.to_vec();
         }
-        x.spill.n = rest.len() as u32;
         Some(x)
     }
 
@@ -1372,10 +1332,22 @@ impl Object {
         self.extra_mut().dict.get_or_insert_with(Default::default)
     }
 
-    /// The spilled slot values (slot `INLINE_SLOTS + i` at `get(i)`).
+    /// How many slot values are spilled past the inline room.
     #[inline]
-    fn spill(&self) -> &Spill {
-        &self.ex().spill
+    fn spilled(&self) -> usize {
+        (self.len as usize).saturating_sub(INLINE_SLOTS)
+    }
+
+    /// The address of spilled slot `i` (`INLINE_SLOTS <= i < len`), which
+    /// the out-of-line part holds.
+    #[inline]
+    fn spill_ref(&self, i: usize) -> Option<&NanBox> {
+        let x = self.extra.as_deref()?;
+        if i < FAR_FROM {
+            x.near.get(i - INLINE_SLOTS)
+        } else {
+            x.rare.as_deref()?.far.get(i - FAR_FROM)
+        }
     }
 
     /// Slot `i`, if in range (shaped mode; a dictionary has no slots).
@@ -1388,7 +1360,7 @@ impl Object {
         if i < INLINE_SLOTS {
             Some(self.inline[i])
         } else {
-            self.spill().get(i - INLINE_SLOTS).copied()
+            self.spill_ref(i).copied()
         }
     }
 
@@ -1402,9 +1374,12 @@ impl Object {
         if i < INLINE_SLOTS {
             Some(&mut self.inline[i])
         } else {
-            self.extra
-                .as_deref_mut()
-                .and_then(|x| x.spill.get_mut(i - INLINE_SLOTS))
+            let x = self.extra.as_deref_mut()?;
+            if i < FAR_FROM {
+                x.near.get_mut(i - INLINE_SLOTS)
+            } else {
+                x.rare.as_deref_mut()?.far.get_mut(i - FAR_FROM)
+            }
         }
     }
 
@@ -1431,34 +1406,58 @@ impl Object {
     /// [`slot_push`](Self::slot_push) past the inline room.
     #[inline(never)]
     fn spill_push(&mut self, v: NanBox) {
-        self.extra_mut().spill.push(v);
+        let i = self.len as usize;
+        let x = self.extra_mut();
+        if i < FAR_FROM {
+            x.near[i - INLINE_SLOTS] = v;
+        } else {
+            x.far.push(v);
+        }
     }
 
     /// The slot values, in slot order.
     #[inline]
     fn slots_iter(&self) -> impl Iterator<Item = &NanBox> {
-        let spill = self.spill();
+        let spilled = self.spilled();
+        let x = self.ex();
+        let far: &[NanBox] = if spilled > SPILL_NEAR { &x.far } else { &[] };
         self.inline[..(self.len as usize).min(INLINE_SLOTS)]
             .iter()
-            .chain(spill.iter())
+            .chain(x.near[..spilled.min(SPILL_NEAR)].iter())
+            .chain(far.iter())
+    }
+
+    /// Drops the far spilled values (the slot count is being reset).
+    fn clear_far(&mut self) {
+        if let Some(r) = self.rare_mut() {
+            r.far.clear();
+        }
     }
 
     /// Replaces the slots with `values`, in order.
     fn set_slots(&mut self, values: Vec<NanBox>) {
         self.len = 0;
-        if let Some(x) = self.extra.as_deref_mut() {
-            x.spill.clear();
-        }
+        self.clear_far();
         for v in values {
             self.slot_push(v);
         }
     }
 
     /// Drops the out-of-line part once it records nothing, so the object
-    /// qualifies for compiled code's inline adds again.
+    /// qualifies for compiled code's inline adds again; drops an empty rare
+    /// part likewise.
     fn tidy_extra(&mut self) {
-        if self.extra.as_deref().is_some_and(ObjectExtra::is_empty) {
-            self.extra = None;
+        let spilled = self.spilled();
+        if let Some(x) = self.extra.as_deref_mut() {
+            if x.rare
+                .as_deref()
+                .is_some_and(|r| r.only_far() && r.far.is_empty())
+            {
+                x.rare = None;
+            }
+            if x.is_empty(spilled) {
+                self.extra = None;
+            }
         }
     }
 
@@ -1492,6 +1491,13 @@ impl Object {
         self.extra.as_deref().unwrap_or(&EMPTY_EXTRA.0)
     }
 
+    /// The out-of-line part's rare part, if there is one (never allocating
+    /// it, unlike a write through `ObjectExtra`'s `DerefMut`).
+    #[inline]
+    fn rare_mut(&mut self) -> Option<&mut Rare> {
+        self.extra.as_deref_mut()?.rare.as_deref_mut()
+    }
+
     /// The out-of-line part, allocated on first use.
     #[inline]
     fn extra_mut(&mut self) -> &mut ObjectExtra {
@@ -1504,7 +1510,7 @@ impl Object {
     /// or accessor — is materialized.
     fn track_key(&mut self, key: &str) {
         self.bump_key_epoch();
-        if let Some(x) = self.extra.as_deref_mut()
+        if let Some(x) = self.rare_mut()
             && x.key_order.is_some()
             && !x.order_has(key)
         {
@@ -1891,7 +1897,10 @@ impl Object {
             PlainRepr::Dict(dict) => {
                 let n = dict.map.len();
                 let extra = ObjectExtra {
-                    dict: Some(dict),
+                    rare: Some(Box::new(Rare {
+                        dict: Some(dict),
+                        ..Rare::default()
+                    })),
                     ..ObjectExtra::default()
                 };
                 self.extra = Some(Box::new(extra));
@@ -2120,8 +2129,8 @@ impl Object {
             // As `convert_to_dict` leaves a shaped object.
             self.len = 0;
             self.inline = [NanBox::undefined(); INLINE_SLOTS];
+            self.clear_far();
             let x = self.extra_mut();
-            x.spill = Spill::EMPTY;
             x.dict = Some(src);
             self.layout_changed();
             self.shape = Shape::root();
@@ -2211,7 +2220,7 @@ impl Object {
             && self.shape.lookup(name).is_none()
         {
             let at = self.shape.len();
-            let x = self.extra_mut();
+            let x = &mut **self.extra_mut();
             x.acc_at[x.accessors.len()] = at;
             x.add_acc(name, getter, setter);
             self.bump_key_epoch();
@@ -2220,7 +2229,7 @@ impl Object {
         // An implicit order's accessor redefined (`{ get a() {}, set a(v) {} }`):
         // its place stays.
         if self.ex().key_order.is_none()
-            && let Some(x) = self.extra.as_deref_mut()
+            && let Some(x) = self.rare_mut()
             && let Some(i) = x.acc_pos(name)
         {
             let a = &mut x.accessors[i];
@@ -2452,7 +2461,7 @@ impl Object {
         if i < INLINE_SLOTS {
             Some(core::ptr::from_ref(&self.inline[i]))
         } else {
-            self.spill().get(i - INLINE_SLOTS).map(core::ptr::from_ref)
+            self.spill_ref(i).map(core::ptr::from_ref)
         }
     }
 
@@ -2710,7 +2719,7 @@ impl Object {
         if !self.is_empty()
             || !self.is_extensible()
             || self.is_frozen()
-            || !(x.only_spill() && x.spill.is_empty())
+            || !x.is_empty(self.spilled())
         {
             return false;
         }
@@ -2777,8 +2786,8 @@ impl Object {
         }
         self.len = 0;
         self.inline = [NanBox::undefined(); INLINE_SLOTS];
+        self.clear_far();
         let x = self.extra_mut();
-        x.spill = Spill::EMPTY;
         x.dict = Some(Box::new(DictData { order, map }));
         // A fresh empty shape so `shape()` returns a pointer that resolves no
         // key (inline caches keyed on it always miss for this object).
@@ -3077,7 +3086,7 @@ impl Object {
         if self.prefix_hidden(key) {
             self.write_out_hidden_prefix();
         }
-        if let Some(x) = self.extra.as_deref_mut() {
+        if let Some(x) = self.rare_mut() {
             x.remove_mark(Mark::Hidden, key);
         }
     }
@@ -3106,7 +3115,7 @@ impl Object {
     /// attributes from scratch, so the prior `writable: false` is dropped first).
     pub fn clear_readonly(&mut self, key: &str) {
         self.materialize_implied_attrs();
-        if let Some(x) = self.extra.as_deref_mut() {
+        if let Some(x) = self.rare_mut() {
             x.remove_mark(Mark::Readonly, key);
         }
     }
@@ -3131,7 +3140,7 @@ impl Object {
     /// configurable property whose new descriptor keeps it configurable).
     pub fn clear_non_configurable(&mut self, key: &str) {
         self.materialize_implied_attrs();
-        if let Some(x) = self.extra.as_deref_mut() {
+        if let Some(x) = self.rare_mut() {
             x.remove_mark(Mark::NonConfigurable, key);
         }
     }
@@ -3344,7 +3353,7 @@ impl Object {
         self.bump_key_epoch();
         // (An accessor turned into data keeps its place: a logged one.)
         self.materialize_order();
-        if let Some(x) = self.extra.as_deref_mut() {
+        if let Some(x) = self.rare_mut() {
             x.remove_acc(key);
         }
     }
@@ -3399,13 +3408,13 @@ impl Object {
         self.materialize_order();
         self.write_out_hidden_prefix();
         self.bump_key_epoch();
-        let had_accessor = self.extra.as_deref_mut().is_some_and(|x| x.remove_acc(key));
+        let had_accessor = self.rare_mut().is_some_and(|x| x.remove_acc(key));
         // Clear the property's attribute flags so a later re-add of the same key
         // starts from defaults — otherwise a stale `readonly` flag makes `set` a
         // silent no-op, and a stale `hidden`/`non_configurable` flag wrongly
         // carries over to the new property (e.g. re-defining a deleted, formerly
         // non-writable `name`/`length`, or NamedEvaluation re-installing `name`).
-        if let Some(x) = self.extra.as_deref_mut() {
+        if let Some(x) = self.rare_mut() {
             x.remove_mark(Mark::Hidden, key);
             x.remove_mark(Mark::Readonly, key);
             x.remove_mark(Mark::NonConfigurable, key);
@@ -3413,7 +3422,7 @@ impl Object {
         // Drop from the unified insertion log so a later re-add of the same key
         // appends at the end (a deleted-then-recreated property is chronologically
         // new), rather than reclaiming its former slot.
-        if let Some(x) = self.extra.as_deref_mut() {
+        if let Some(x) = self.rare_mut() {
             x.order_remove(key);
         }
         if !self.is_dict() {
@@ -3465,8 +3474,12 @@ impl Object {
         };
         let n = (self.len as usize).min(INLINE_SLOTS);
         self.inline[..n].iter_mut().for_each(fwd);
+        let spilled = self.spilled();
         if let Some(x) = self.extra.as_deref_mut() {
-            x.spill.iter_mut().for_each(fwd);
+            x.near[..spilled.min(SPILL_NEAR)].iter_mut().for_each(fwd);
+        }
+        if let Some(x) = self.rare_mut() {
+            x.far.iter_mut().for_each(fwd);
             if let Some(d) = x.dict.as_deref_mut() {
                 for d in d.map.values_mut() {
                     fwd(&mut d.value);
@@ -3492,7 +3505,7 @@ impl Object {
             }
         };
         self.slots_iter().for_each(&mut trace_value);
-        if let Some(x) = self.extra.as_deref() {
+        if let Some(x) = self.extra.as_deref().and_then(|x| x.rare.as_deref()) {
             if let Some(d) = x.dict.as_deref() {
                 for d in d.map.values() {
                     trace_value(&d.value);
@@ -3542,10 +3555,13 @@ pub(crate) struct ObjectLayout {
     /// INLINE_SLOTS)`; an object with spilled slots always has its `extra`
     /// part).
     pub extra_near_off: usize,
-    /// Byte offset, within `ObjectExtra`, of the far spill `Vec`'s data
+    /// Byte offset, within `ObjectExtra`, of its rare part's pointer word
+    /// (null for none; an object with far spilled slots always has one).
+    pub extra_rare_off: usize,
+    /// Byte offset, within the rare part, of the far spill `Vec`'s data
     /// pointer (slot `i >= INLINE_SLOTS + SPILL_NEAR` at that pointer `+ 8 *
     /// (i - INLINE_SLOTS - SPILL_NEAR)`).
-    pub extra_far_ptr_off: usize,
+    pub rare_far_ptr_off: usize,
     /// Byte offset of the data pointer within a `Vec<NanBox>`.
     pub vec_ptr_off: usize,
     /// Byte offset of the length within a `Vec<NanBox>`.
@@ -3560,26 +3576,26 @@ pub(crate) struct ObjectLayout {
     pub epoch_off: usize,
     /// Byte offset of the `extra` box pointer (null for none).
     pub extra_off: usize,
-    /// Byte offset of the accessor list's length word within `ObjectExtra`.
-    pub extra_acc_len_off: usize,
-    /// Byte offset of the accessor list's data pointer within `ObjectExtra`.
-    pub extra_acc_ptr_off: usize,
+    /// Byte offset of the accessor list's length word within the rare part.
+    pub rare_acc_len_off: usize,
+    /// Byte offset of the accessor list's data pointer within the rare part.
+    pub rare_acc_ptr_off: usize,
     /// Byte offsets of the length words of the attribute-mark lists
-    /// (non-writable, non-enumerable, non-configurable keys) within
-    /// `ObjectExtra`.
-    pub extra_marks_len_off: [usize; 3],
-    /// Byte offset of the key-order log's word within `ObjectExtra` (null
+    /// (non-writable, non-enumerable, non-configurable keys) within the rare
+    /// part.
+    pub rare_marks_len_off: [usize; 3],
+    /// Byte offset of the key-order log's word within the rare part (null
     /// for none).
-    pub extra_key_order_off: usize,
-    /// Byte offsets, within `ObjectExtra`, of the words of the dictionary
-    /// and of the attribute index (null for none), and of the `u32`s of the
-    /// class tag (`u32::MAX` for none) and the hidden-prefix count: with the
-    /// lists above, what `ObjectExtra::only_spill` tests.
-    pub extra_other_words_off: [usize; 2],
+    pub rare_key_order_off: usize,
+    /// Byte offsets, within the rare part, of the words of the dictionary
+    /// and of the attribute index (null for none), and of the `u32`
+    /// hidden-prefix count: with the lists above, what `Rare::only_far`
+    /// tests.
+    pub rare_other_words_off: [usize; 2],
+    pub rare_hidden_prefix_off: usize,
+    /// Byte offset, within `ObjectExtra`, of the `u32` class tag
+    /// (`u32::MAX` for none).
     pub extra_class_tag_off: usize,
-    pub extra_hidden_prefix_off: usize,
-    /// Byte offset of the spilled-value count (`u32`) within `ObjectExtra`.
-    pub extra_spill_n_off: usize,
     /// The size of one accessor entry (`(name, getter, setter)`).
     pub acc_stride: usize,
     /// Byte offset of the getter within an accessor entry.
@@ -3666,17 +3682,25 @@ pub(crate) fn jit_object_layout() -> ObjectLayout {
     let extra_word = unsafe { *((obj_base + extra_off) as *const usize) };
     let extra_ref = obj.extra.as_deref().expect("spilled slots live in `extra`");
     assert_eq!(extra_word, core::ptr::addr_of!(*extra_ref) as usize);
-    let spill_off = core::mem::offset_of!(ObjectExtra, spill);
-    let extra_near_off = spill_off + core::mem::offset_of!(Spill, near);
+    let extra_near_off = core::mem::offset_of!(ObjectExtra, near);
     assert_eq!(
         extra_word + extra_near_off,
-        extra_ref.spill.near.as_ptr() as usize
+        extra_ref.near.as_ptr() as usize
     );
-    let extra_far_ptr_off = spill_off + core::mem::offset_of!(Spill, far) + vec_ptr_off;
-    // SAFETY: reading the far spill Vec's pointer word of the live `ObjectExtra`.
+    let extra_rare_off = core::mem::offset_of!(ObjectExtra, rare);
+    // SAFETY: reading the rare part's pointer word of the live `ObjectExtra`.
     #[allow(unsafe_code)]
-    let far_word = unsafe { *((extra_word + extra_far_ptr_off) as *const usize) };
-    assert_eq!(far_word, extra_ref.spill.far.as_ptr() as usize);
+    let rare_word = unsafe { *((extra_word + extra_rare_off) as *const usize) };
+    let rare_ref = extra_ref
+        .rare
+        .as_deref()
+        .expect("far spilled slots live in `rare`");
+    assert_eq!(rare_word, core::ptr::addr_of!(*rare_ref) as usize);
+    let rare_far_ptr_off = core::mem::offset_of!(Rare, far) + vec_ptr_off;
+    // SAFETY: reading the far spill Vec's pointer word of the live `Rare`.
+    #[allow(unsafe_code)]
+    let far_word = unsafe { *((rare_word + rare_far_ptr_off) as *const usize) };
+    assert_eq!(far_word, rare_ref.far.as_ptr() as usize);
     // Each spilled value where the offsets say it is.
     for i in INLINE_SLOTS..count {
         let j = i - INLINE_SLOTS;
@@ -3719,25 +3743,18 @@ pub(crate) fn jit_object_layout() -> ObjectLayout {
         acc_name_ptr_off != usize::MAX && acc_name_len_off != usize::MAX,
         "could not derive the accessor name's ptr/len offsets"
     );
-    let extra_acc_ptr_off = core::mem::offset_of!(ObjectExtra, accessors) + vec_ptr_off;
-    let extra_acc_len_off = core::mem::offset_of!(ObjectExtra, accessors) + vec_len_off;
-    let extra_marks_len_off = [
-        core::mem::offset_of!(ObjectExtra, readonly) + vec_len_off,
-        core::mem::offset_of!(ObjectExtra, hidden) + vec_len_off,
-        core::mem::offset_of!(ObjectExtra, non_configurable) + vec_len_off,
+    let rare_acc_ptr_off = core::mem::offset_of!(Rare, accessors) + vec_ptr_off;
+    let rare_acc_len_off = core::mem::offset_of!(Rare, accessors) + vec_len_off;
+    let rare_marks_len_off = [
+        core::mem::offset_of!(Rare, readonly) + vec_len_off,
+        core::mem::offset_of!(Rare, hidden) + vec_len_off,
+        core::mem::offset_of!(Rare, non_configurable) + vec_len_off,
     ];
-    let extra_key_order_off = core::mem::offset_of!(ObjectExtra, key_order);
-    let extra_spill_n_off = spill_off + core::mem::offset_of!(Spill, n);
-    // SAFETY: the count and the (unset) key-order word of the live `ObjectExtra`.
+    let rare_key_order_off = core::mem::offset_of!(Rare, key_order);
+    // SAFETY: the (unset) key-order word of the live `Rare`.
     #[allow(unsafe_code)]
-    let (n_word, order_word) = unsafe {
-        (
-            *((extra_word + extra_spill_n_off) as *const u32),
-            *((extra_word + extra_key_order_off) as *const usize),
-        )
-    };
-    assert_eq!(n_word as usize, count - INLINE_SLOTS);
-    assert!(extra_ref.key_order.is_none() && order_word == 0);
+    let order_word = unsafe { *((rare_word + rare_key_order_off) as *const usize) };
+    assert!(rare_ref.key_order.is_none() && order_word == 0);
     ObjectLayout {
         mode_off,
         shaped_disc,
@@ -3745,7 +3762,8 @@ pub(crate) fn jit_object_layout() -> ObjectLayout {
         len_off,
         inline_off,
         extra_near_off,
-        extra_far_ptr_off,
+        extra_rare_off,
+        rare_far_ptr_off,
         vec_ptr_off,
         vec_len_off,
         vec_cap_off,
@@ -3753,17 +3771,16 @@ pub(crate) fn jit_object_layout() -> ObjectLayout {
         proto_off: core::mem::offset_of!(Object, proto),
         epoch_off: core::mem::offset_of!(Object, key_epoch),
         extra_off,
-        extra_acc_len_off,
-        extra_acc_ptr_off,
-        extra_marks_len_off,
-        extra_key_order_off,
-        extra_other_words_off: [
-            core::mem::offset_of!(ObjectExtra, dict),
-            core::mem::offset_of!(ObjectExtra, index),
+        rare_acc_len_off,
+        rare_acc_ptr_off,
+        rare_marks_len_off,
+        rare_key_order_off,
+        rare_other_words_off: [
+            core::mem::offset_of!(Rare, dict),
+            core::mem::offset_of!(Rare, index),
         ],
+        rare_hidden_prefix_off: core::mem::offset_of!(Rare, hidden_prefix),
         extra_class_tag_off: core::mem::offset_of!(ObjectExtra, class_tag),
-        extra_hidden_prefix_off: core::mem::offset_of!(ObjectExtra, hidden_prefix),
-        extra_spill_n_off,
         acc_stride: core::mem::size_of::<(Box<str>, NanBox, NanBox)>(),
         acc_getter_off,
         acc_setter_off,

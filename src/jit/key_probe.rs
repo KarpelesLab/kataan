@@ -353,12 +353,13 @@ impl X64Assembler {
             .extend_from_slice(&[0x41, 0xba, 0xff, 0xff, 0xff, 0xff]); // mov r10d, -1
         self.bind(names);
         // r8 = the accessor count, r9 = the first entry (a receiver here has
-        // its `extra` part: the caller found accessors).
+        // its `extra` part and its rare part: the caller found accessors).
         self.g_load(r::R9, r::RCX, p.off_extra);
-        self.g_load(r::R8, r::R9, p.extra_acc_len);
+        self.g_load(r::R9, r::R9, p.extra_rare);
+        self.g_load(r::R8, r::R9, p.rare_acc_len);
         self.code.extend_from_slice(&[0x49, 0x83, 0xf8, ACC_SCAN]); // cmp r8, ACC_SCAN
         self.g_jcc(cc::A, miss);
-        self.g_load(r::R9, r::R9, p.extra_acc_ptr);
+        self.g_load(r::R9, r::R9, p.rare_acc_ptr);
         // edx = the key's length.
         self.code.extend_from_slice(&[0x41, 0x0f, 0xb6, 0x93]); // movzx edx, byte [r11 + len]
         self.code.extend_from_slice(&rl.small_len.to_le_bytes());

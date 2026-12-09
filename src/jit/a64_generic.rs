@@ -134,10 +134,12 @@ pub(crate) struct Layout {
     pub off_slots_len: i32,
     pub off_inline: i32,
     pub off_extra: i32,
-    /// `ObjectExtra`-relative offsets of the near spill and the far spill's
+    /// `ObjectExtra`-relative offsets of the near spill and of the rare
+    /// part's pointer, and the rare-part-relative offset of the far spill's
     /// data pointer.
     pub extra_near: i32,
-    pub extra_far_ptr: i32,
+    pub extra_rare: i32,
+    pub rare_far_ptr: i32,
     /// `PropertyCache`-relative offsets of the cached shape and slot.
     pub cache_shape_off: i32,
     pub cache_slot_off: i32,
@@ -685,7 +687,8 @@ pub(crate) fn compile(
         a.add_imm(15, 15, i64::from(l.extra_near) - 8 * INLINE);
         a.b(have);
         a.bind(far);
-        a.ldr(15, 15, i64::from(l.extra_far_ptr));
+        a.ldr(15, 15, i64::from(l.extra_rare));
+        a.ldr(15, 15, i64::from(l.rare_far_ptr));
         a.add_shifted(15, 15, 12, Shift::Lsl, 3);
         a.sub_imm(15, 15, 8 * FAR_FROM);
         a.bind(have);
@@ -2390,7 +2393,8 @@ impl super::JitProto {
             off_inline: jl.off_inline,
             off_extra: jl.props.off_extra,
             extra_near: jl.extra_near,
-            extra_far_ptr: jl.extra_far_ptr,
+            extra_rare: jl.extra_rare,
+            rare_far_ptr: jl.rare_far_ptr,
             cache_shape_off: jl.cache_shape_off,
             cache_slot_off: jl.cache_slot_off,
             cell_array_disc: jl.cell_array_disc,
@@ -2518,7 +2522,8 @@ mod tests {
         off_inline: 24,
         off_extra: 56,
         extra_near: 0,
-        extra_far_ptr: 64,
+        extra_rare: 64,
+        rare_far_ptr: 0,
         cache_shape_off: 0,
         cache_slot_off: 8,
         cell_array_disc: 3,

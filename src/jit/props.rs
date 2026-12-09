@@ -35,24 +35,26 @@ pub(crate) struct PropsLayout {
     pub off_epoch: i32,
     /// Slot-relative offset of the object's `extra` pointer (null for none).
     pub off_extra: i32,
-    /// `ObjectExtra`-relative offset of the accessor list's length word.
-    pub extra_acc_len: i32,
-    /// `ObjectExtra`-relative offset of the accessor list's data pointer.
-    pub extra_acc_ptr: i32,
-    /// `ObjectExtra`-relative offsets of the attribute-mark lists' length
+    /// `ObjectExtra`-relative offset of its rare part's pointer word (null
+    /// for none).
+    pub extra_rare: i32,
+    /// Rare-part-relative offset of the accessor list's length word.
+    pub rare_acc_len: i32,
+    /// Rare-part-relative offset of the accessor list's data pointer.
+    pub rare_acc_ptr: i32,
+    /// Rare-part-relative offsets of the attribute-mark lists' length
     /// words.
-    pub extra_marks_len: [i32; 3],
-    /// `ObjectExtra`-relative offset of the key-order log's word (null for
+    pub rare_marks_len: [i32; 3],
+    /// Rare-part-relative offset of the key-order log's word (null for
     /// none).
-    pub extra_key_order: i32,
-    /// `ObjectExtra`-relative offsets of the dictionary's and the attribute
-    /// index's words, the class tag and the hidden-prefix count (see
-    /// `ObjectLayout::extra_other_words_off`).
-    pub extra_other_words: [i32; 2],
+    pub rare_key_order: i32,
+    /// Rare-part-relative offsets of the dictionary's and the attribute
+    /// index's words and the hidden-prefix count (see
+    /// `ObjectLayout::rare_other_words_off`).
+    pub rare_other_words: [i32; 2],
+    pub rare_hidden_prefix: i32,
+    /// `ObjectExtra`-relative offset of the class tag (`u32`).
     pub extra_class_tag: i32,
-    pub extra_hidden_prefix: i32,
-    /// `ObjectExtra`-relative offset of the spilled-value count (`u32`).
-    pub extra_spill_n: i32,
     /// The size of one accessor entry.
     pub acc_stride: i32,
     /// Entry-relative offset of an accessor's getter.
@@ -208,14 +210,14 @@ impl PropsLayout {
             off_proto: i(obj_base + obj.proto_off),
             off_epoch: i(obj_base + obj.epoch_off),
             off_extra: i(obj_base + obj.extra_off),
-            extra_acc_len: i(obj.extra_acc_len_off),
-            extra_acc_ptr: i(obj.extra_acc_ptr_off),
-            extra_marks_len: obj.extra_marks_len_off.map(i),
-            extra_key_order: i(obj.extra_key_order_off),
-            extra_other_words: obj.extra_other_words_off.map(i),
+            extra_rare: i(obj.extra_rare_off),
+            rare_acc_len: i(obj.rare_acc_len_off),
+            rare_acc_ptr: i(obj.rare_acc_ptr_off),
+            rare_marks_len: obj.rare_marks_len_off.map(i),
+            rare_key_order: i(obj.rare_key_order_off),
+            rare_other_words: obj.rare_other_words_off.map(i),
+            rare_hidden_prefix: i(obj.rare_hidden_prefix_off),
             extra_class_tag: i(obj.extra_class_tag_off),
-            extra_hidden_prefix: i(obj.extra_hidden_prefix_off),
-            extra_spill_n: i(obj.extra_spill_n_off),
             acc_stride: i(obj.acc_stride),
             acc_getter: i(obj.acc_getter_off),
             acc_setter: i(obj.acc_setter_off),
@@ -1867,7 +1869,10 @@ impl X64Assembler {
         self.g_load(r::R9, r::RCX, l.props.off_extra);
         self.g_test(r::R9);
         self.g_jcc(cc::E, no_acc);
-        self.g_load(r::R9, r::R9, l.props.extra_acc_len);
+        self.g_load(r::R9, r::R9, l.props.extra_rare);
+        self.g_test(r::R9);
+        self.g_jcc(cc::E, no_acc);
+        self.g_load(r::R9, r::R9, l.props.rare_acc_len);
         self.g_test(r::R9);
         self.g_jcc(cc::NE, miss);
         self.bind(no_acc);
@@ -1935,10 +1940,13 @@ impl X64Assembler {
             self.g_load(r::R9, r::RCX, l.props.off_extra);
             self.g_test(r::R9);
             self.g_jcc(cc::E, next);
-            self.g_cmp_mem(r::RAX, r::R9, l.props.extra_acc_len);
+            self.g_load(r::R9, r::R9, l.props.extra_rare);
+            self.g_test(r::R9);
+            self.g_jcc(cc::E, next);
+            self.g_cmp_mem(r::RAX, r::R9, l.props.rare_acc_len);
             self.g_jcc(cc::AE, next);
             self.imul_rax_imm(l.props.acc_stride);
-            self.g_load(r::R9, r::R9, l.props.extra_acc_ptr);
+            self.g_load(r::R9, r::R9, l.props.rare_acc_ptr);
             self.p_add_rax_r9();
             self.g_load(r::RAX, r::RAX, acc_field);
             self.g_movabs(r::RSI, 0);
@@ -1990,7 +1998,8 @@ impl X64Assembler {
         self.p_lea_index8(dst, dst, r::RAX, l.extra_near - 8 * INLINE);
         self.jmp(done);
         self.bind(far);
-        self.g_load(dst, dst, l.extra_far_ptr);
+        self.g_load(dst, dst, l.extra_rare);
+        self.g_load(dst, dst, l.rare_far_ptr);
         self.p_lea_index8(dst, dst, r::RAX, -8 * FAR_FROM);
         self.bind(done);
     }
@@ -2195,11 +2204,25 @@ impl X64Assembler {
     /// accessor, attribute mark or key-order log (what
     /// `Object::is_plain_data_slot_or_absent` and the cached add check by
     /// key: none of it recorded at all). Clobbers `r8`.
+    ///
+    /// Those all live in the part's rare part, so a part without one (the
+    /// common case) passes on one test. Clobbers `r8` and `r9`.
     fn p_extra_plain(&mut self, l: &JitLayout, miss: Label) {
+        let ok = self.new_label();
+        self.p_rare_plain(l, miss, ok);
+        self.bind(ok);
+    }
+
+    /// [`Self::p_extra_plain`], on to `ok` when the part has no rare part,
+    /// else falling through with the rare part in `r9` (having checked it).
+    fn p_rare_plain(&mut self, l: &JitLayout, miss: Label, ok: Label) {
         let p = &l.props;
+        self.g_load(r::R9, r::R9, p.extra_rare);
+        self.g_test(r::R9);
+        self.g_jcc(cc::E, ok);
         // (Each word is a length or a pointer: zero exactly when empty.)
-        self.g_load(r::R8, r::R9, p.extra_acc_len);
-        for off in core::iter::once(p.extra_key_order).chain(p.extra_marks_len) {
+        self.g_load(r::R8, r::R9, p.rare_acc_len);
+        for off in core::iter::once(p.rare_key_order).chain(p.rare_marks_len) {
             self.g_or_mem(r::R8, r::R9, off);
         }
         self.g_test(r::R8);
@@ -2207,18 +2230,20 @@ impl X64Assembler {
     }
 
     /// For the `extra` part in `r9`: to `miss` unless it holds nothing but
-    /// spilled values (`ObjectExtra::only_spill`). Clobbers `r8`.
+    /// spilled values (`ObjectExtra::only_spill`). Clobbers `r8` and `r9`.
     pub(crate) fn p_extra_only_spill(&mut self, l: &JitLayout, miss: Label) {
         let p = &l.props;
-        self.p_extra_plain(l, miss);
-        self.g_load(r::R8, r::R9, p.extra_other_words[0]);
-        self.g_or_mem(r::R8, r::R9, p.extra_other_words[1]);
-        self.g_test(r::R8);
-        self.g_jcc(cc::NE, miss);
-        self.p_cmp32_imm8(r::R9, p.extra_hidden_prefix, 0);
-        self.g_jcc(cc::NE, miss);
+        let ok = self.new_label();
         self.p_cmp32_imm8(r::R9, p.extra_class_tag, -1);
         self.g_jcc(cc::NE, miss);
+        self.p_rare_plain(l, miss, ok);
+        self.g_load(r::R8, r::R9, p.rare_other_words[0]);
+        self.g_or_mem(r::R8, r::R9, p.rare_other_words[1]);
+        self.g_test(r::R8);
+        self.g_jcc(cc::NE, miss);
+        self.p_cmp32_imm8(r::R9, p.rare_hidden_prefix, 0);
+        self.g_jcc(cc::NE, miss);
+        self.bind(ok);
     }
 
     /// The commit of an inline property add to the object whose heap slot is
@@ -2253,7 +2278,6 @@ impl X64Assembler {
         self.p_load_index8(r::R9, r::R8, r::R9, 0);
         self.g_store(r::RCX, p.off_extra, r::R9);
         self.bind(have);
-        self.p_inc32_mem(r::R9, l.props.extra_spill_n);
         self.p_lea_index8(r::R9, r::R9, r::RAX, l.extra_near - 8 * INLINE);
         self.bind(put);
         self.g_load(r::R8, r::RBX, val_disp);
@@ -2428,7 +2452,6 @@ impl X64Assembler {
                 self.g_store(r::RCX, p.off_extra, r::R9);
                 self.bind(have);
             }
-            self.p_inc32_mem(r::R9, p.extra_spill_n);
             self.g_store(r::R9, l.extra_near + 8 * (slot - INLINE as i32), r::R8);
         }
         self.p_inc16_mem(r::RCX, l.off_slots_len);
@@ -2810,7 +2833,8 @@ impl X64Assembler {
         self.p_load_index8(r::RAX, r::R11, r::RAX, l.extra_near - 8 * INLINE);
         self.jmp(back);
         self.bind(far);
-        self.g_load(r::R11, r::R11, l.extra_far_ptr);
+        self.g_load(r::R11, r::R11, l.extra_rare);
+        self.g_load(r::R11, r::R11, l.rare_far_ptr);
         self.p_load_index8(r::RAX, r::R11, r::RAX, -8 * FAR_FROM);
         self.jmp(back);
     }
@@ -2828,7 +2852,8 @@ impl X64Assembler {
             }
             FixedSlot::Far(disp) => {
                 self.g_load(r::R11, r::RCX, l.props.off_extra);
-                self.g_load(r::R11, r::R11, l.extra_far_ptr);
+                self.g_load(r::R11, r::R11, l.extra_rare);
+                self.g_load(r::R11, r::R11, l.rare_far_ptr);
                 self.g_load(r::RAX, r::R11, disp);
             }
         }
@@ -2846,7 +2871,8 @@ impl X64Assembler {
             }
             FixedSlot::Far(disp) => {
                 self.g_load(r::R11, r::RCX, l.props.off_extra);
-                self.g_load(r::R11, r::R11, l.extra_far_ptr);
+                self.g_load(r::R11, r::R11, l.extra_rare);
+                self.g_load(r::R11, r::R11, l.rare_far_ptr);
                 self.g_store(r::R11, disp, r::RDX);
             }
         }
@@ -2946,7 +2972,8 @@ impl X64Assembler {
             }
             (FixedSlot::Far(disp), _) => {
                 self.g_load(r::R11, r::RCX, l.props.off_extra);
-                self.g_load(r::R11, r::R11, l.extra_far_ptr);
+                self.g_load(r::R11, r::R11, l.extra_rare);
+                self.g_load(r::R11, r::R11, l.rare_far_ptr);
                 self.p_movq_x_mem(x, r::R11, disp);
                 have
             }
@@ -3001,7 +3028,8 @@ impl X64Assembler {
             }
             (FixedSlot::Far(disp), _) => {
                 self.g_load(r::R11, r::RCX, l.props.off_extra);
-                self.g_load(r::R11, r::R11, l.extra_far_ptr);
+                self.g_load(r::R11, r::R11, l.extra_rare);
+                self.g_load(r::R11, r::R11, l.rare_far_ptr);
                 self.p_movq_mem_x(r::R11, disp, x);
                 have
             }
@@ -3094,7 +3122,8 @@ impl X64Assembler {
         self.p_store_index8(r::R11, r::RAX, l.extra_near - 8 * INLINE, r::RDX);
         self.jmp(back);
         self.bind(far);
-        self.g_load(r::R11, r::R11, l.extra_far_ptr);
+        self.g_load(r::R11, r::R11, l.extra_rare);
+        self.g_load(r::R11, r::R11, l.rare_far_ptr);
         self.p_store_index8(r::R11, r::RAX, -8 * FAR_FROM, r::RDX);
         self.jmp(back);
     }
@@ -4485,8 +4514,13 @@ mod tests {
             assert!((*field(o, l.off_extra).cast::<*const u8>()).is_null());
             let ex = *field(p, l.off_extra).cast::<*const u8>();
             assert!(!ex.is_null());
+            let rare = *ex
+                .add(usize::try_from(l.extra_rare).unwrap())
+                .cast::<*const u8>();
+            assert!(!rare.is_null());
             assert_eq!(
-                *ex.add(usize::try_from(l.extra_acc_len).unwrap())
+                *rare
+                    .add(usize::try_from(l.rare_acc_len).unwrap())
                     .cast::<usize>(),
                 1
             );
