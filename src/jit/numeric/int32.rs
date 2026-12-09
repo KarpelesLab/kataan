@@ -678,10 +678,19 @@ pub(super) fn plan(
                 }
         })
     };
+    // (A register only the fallback arms name, which no fast version runs:
+    // a destructuring's iterator-protocol values. As an int register it
+    // would only fail the entry checks, which treat it as loop-carried.)
+    let arms_only = |r: u16| {
+        spec && (r as usize) < n_regs
+            && (head..=end).all(|pc| {
+                arm_of(pc).is_some() || !crate::bytecode::op_mentions_reg(&bytecode[pc], r)
+            })
+    };
     let mut cset: Vec<u16> = info
         .iter()
         .map(|x| x.0)
-        .filter(|&r| !(carried(r) && starts_double(r)) && !demote.contains(&r))
+        .filter(|&r| !(carried(r) && starts_double(r)) && !demote.contains(&r) && !arms_only(r))
         .collect();
     cset.sort_unstable();
     cset.dedup();
@@ -4027,6 +4036,19 @@ impl NumGen {
             }
         }
         if self.emit_dbl(a, labels, throw_exit, pc, ops, reg)? {
+            return Some(true);
+        }
+        // A destructuring's iteration check made on entry
+        // (`iter_check_hoisted`): its boolean, if anything reads it; no
+        // int GPR to save around that.
+        if let (GenericOp::Interp { .. }, Some(&Op::FreshArrayIterPlain { dst })) =
+            (&ops[pc], self.bc(pc))
+            && self.iter_check_hoisted(pc)
+        {
+            if self.iter_flag_read(pc, dst) {
+                a.movabs_rax(NanBox::boolean(true).to_bits() as i64);
+                a.store_rax(disp(dst));
+            }
             return Some(true);
         }
         if !super::generic_region_op(&ops[pc], self.bc(pc)?, self.sa(pc)) {

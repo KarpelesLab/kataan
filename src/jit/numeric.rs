@@ -4449,6 +4449,21 @@ impl NumGen {
                 .is_some_and(|ri| self.regions[ri].iter_hoist && self.in_spec(pc))
     }
 
+    /// For a hoisted destructuring iteration check `pc`
+    /// ([`iter_check_hoisted`](Self::iter_check_hoisted)): whether its
+    /// boolean, `dst`, is read anywhere but by its own diamond's test right
+    /// after it (which the fast version leaves out). Unread, the check
+    /// emits nothing at all.
+    pub(super) fn iter_flag_read(&self, pc: usize, dst: u16) -> bool {
+        (0..self.env.bytecode_len).any(|q| {
+            q != pc
+                && q != pc + 1
+                && self
+                    .bc(q)
+                    .is_none_or(|op| crate::bytecode::op_mentions_reg(op, dst))
+        }) || !matches!(self.bc(pc + 1), Some(Op::JumpIfFalse { cond, .. }) if *cond == dst)
+    }
+
     /// Whether speculative region `ri` counts its fast version's leaves
     /// ([`SPEC_LEAVE_LIMIT`]).
     fn counts_leaves(&self, ri: usize) -> bool {
@@ -9055,11 +9070,20 @@ fn plan_regions_sa(
         }
         let mut generic = false;
         let mut pinned: Vec<u16> = Vec::new();
+        // (A leave arm's ops run only in the plain copy, ordinary generic
+        // code on the register file, which the leave there flushes the
+        // promoted registers to: they pin nothing. A swap's temporaries,
+        // which only its arm's array reads, stay promoted.)
+        let leave = iter_arms(ops, bytecode, head, end);
+        let in_leave = |pc: usize| leave.iter().any(|&(_, f, e)| (f..e).contains(&pc));
         {
             let (mut d, mut u) = (Vec::new(), Vec::new());
             for pc in head..=end {
                 if generic_region_op(&ops[pc], &bytecode[pc], sa_at(sa, pc)) {
                     generic = true;
+                    if in_leave(pc) {
+                        continue;
+                    }
                     def_use(&bytecode[pc], &mut d, &mut u);
                     // An element read's index may stay promoted: the
                     // emitter reads it from its SSE register

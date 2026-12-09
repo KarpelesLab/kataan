@@ -16981,8 +16981,10 @@ impl JitFunction {
                             // (Made on entry to it instead, when nothing
                             // in it can change the answer: then it holds.)
                             if num.iter_check_hoisted(op_idx) {
-                                a.movabs_rax(NanBox::boolean(true).to_bits() as i64);
-                                a.store_rax(disp(*dst));
+                                if num.iter_flag_read(op_idx, *dst) {
+                                    a.movabs_rax(NanBox::boolean(true).to_bits() as i64);
+                                    a.store_rax(disp(*dst));
+                                }
                                 break 'interp;
                             }
                             if let Some(bail) = num.spec_bail(&mut a, op_idx) {

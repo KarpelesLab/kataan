@@ -182,6 +182,44 @@ fn destructuring_swap_hoisted_check() {
     );
 }
 
+/// Destructuring swaps whose values and temporaries are int registers
+/// (the iterator-protocol arm, run only by the plain copy, no longer pins
+/// them to memory), with an integer `%`: negative dividends and `-0`
+/// remainders, zero, negative and non-constant divisors, sums past 2^31,
+/// and fractions part way, each switching versions mid-run.
+#[test]
+fn swap_int_registers_and_remainders() {
+    let source = r#"
+        const log = [];
+        // Swap loops whose values stay in int registers, `%` among them: a
+        // negative dividend (a `-0` remainder), a zero or negative divisor, a sum
+        // past 2^31, a fraction part way, and a divisor that is not a constant.
+        function fibPair(n, m) { let a = 0, b = 1; for (let i = 0; i < n; i++) [a, b] = [b, (a + b) % m]; return a; }
+        function negPair(n, m) { let a = -7, b = 3; for (let i = 0; i < n; i++) [a, b] = [b, (a - b) % m]; return [a, b]; }
+        function rot3(n, k) { let x = 1, y = 2, z = 3; for (let i = 0; i < n; i++) [x, y, z] = [y, z, (x + i * k) % 1009]; return x * 1000000 + y * 1000 + z; }
+        function grow(n) { let a = 1, b = 1; for (let i = 0; i < n; i++) [a, b] = [b, a + b]; return a; }
+        function mixed(n, f) { let p = 1, q = 2; for (let i = 0; i < n; i++) [p, q] = [q, (p + (i === 50 ? f : 0)) % 97]; return p + ':' + q; }
+        const out = [];
+        for (let r = 0; r < 200; r++) {
+          const row = [
+            fibPair(300, 1000003), fibPair(300, r === 120 ? 0 : 7), fibPair(300, -13),
+            negPair(300, 5).join(','), negPair(301, r === 150 ? -5 : 5).map(v => Object.is(v, -0) ? '-0' : v).join(','),
+            rot3(300, r === 160 ? 0.5 : 3), grow(r === 170 ? 80 : 40), mixed(100, r === 180 ? 0.25 : 1),
+          ];
+          if (r === 0 || r === 120 || r === 150 || r === 160 || r === 170 || r === 180 || r === 199) out.push(row.join(' '));
+        }
+        console.log(out.join('\n'));
+        // `-0` remainders reaching the result.
+        function negZero(n) { let a = -6, b = -3; for (let i = 0; i < n; i++) [a, b] = [b, a % 3]; return [a, b].map(v => Object.is(v, -0) ? '-0' : v).join(','); }
+        for (let r = 0; r < 100; r++) log.push(negZero(r & 3));
+        console.log(log.slice(-4).join(' '));
+    "#;
+    same_everywhere(
+        source,
+        "133235 4 5 -2,3 3,-0 155456757 165580141 2:2\n133235 NaN 5 -2,3 3,-0 155456757 165580141 2:2\n133235 4 5 -2,3 3,-0 155456757 165580141 2:2\n133235 4 5 -2,3 3,-0 363414465 165580141 2:2\n133235 4 5 -2,3 3,-0 155456757 37889062373143900 2:2\n133235 4 5 -2,3 3,-0 155456757 165580141 1.25:2\n133235 4 5 -2,3 3,-0 155456757 165580141 2:2\n-6,-3 -3,-0 -0,-0 -0,-0\n",
+    );
+}
+
 #[test]
 fn own_accessors_in_loops() {
     let source = r#"
