@@ -8796,6 +8796,26 @@ impl Realm {
                     }
                     cur = self.object_proto(cur)?;
                 }
+                // A host function's own named properties (a constructor's
+                // statics: `Buffer.from`) are those of its auxiliary object,
+                // and its `[[Prototype]]` is `object_proto`'s. Its `name` and
+                // `length`, which its registry entry may supply, are left to
+                // the general path.
+                Cell::HostFn(_) => {
+                    if !named || key == "name" {
+                        return None;
+                    }
+                    if let Some(aux) = self.aux_props.get(&cur.to_raw()) {
+                        let o = self.heap.get(*aux)?.as_object()?;
+                        if let Some((g, s)) = o.accessor(key) {
+                            return Some((ChainHit::Accessor(g, s, own), own));
+                        }
+                        if let Some(v) = o.get(key) {
+                            return Some((ChainHit::Data(v), own));
+                        }
+                    }
+                    cur = self.object_proto(cur)?;
+                }
                 _ => return None,
             }
         }
