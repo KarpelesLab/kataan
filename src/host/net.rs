@@ -2234,7 +2234,9 @@ pub(super) fn take_accepted_tcp(aid: u64) -> Option<(TcpStream, Option<Ends>)> {
     let acc = ACCEPTED.with(|m| m.borrow_mut().remove(&aid))?;
     match acc.stream {
         NetStream::Tcp(s) => Some((s, acc.ends)),
-        other => {
+        // (A Unix-domain connection: only Unix has the variant.)
+        #[cfg(unix)]
+        other @ NetStream::Unix(_) => {
             let _ = other.shutdown(Shutdown::Both);
             None
         }
