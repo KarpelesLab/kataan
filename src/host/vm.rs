@@ -279,10 +279,9 @@ fn throw_head(l: &Layout, file: &str, line: u32, shown: u32, col: u32) -> String
 }
 
 /// `run(id, context, filename, lineSub, timeout, displayErrors,
-/// afterEvaluate, timeoutSentinel)`: runs Script `id` in `context` (a
-/// contextified object) or, when it is `null`, in the main realm. A
-/// timeout throws `timeoutSentinel` (which `vm.js` turns into Node's
-/// error).
+/// afterEvaluate)`: runs Script `id` in `context` (a contextified object)
+/// or, when it is `null`, in the main realm. (It holds no heap value
+/// across the run, which may collect.)
 fn run(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let id = usize::try_from(int_arg(args, 0)).unwrap_or(usize::MAX);
     let Some((program, layout)) =
@@ -305,7 +304,6 @@ fn run(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         .filter(|n| *n > 0.0 && n.is_finite());
     let display_errors = cx.to_boolean(arg(args, 5));
     let after_evaluate = cx.to_boolean(arg(args, 6));
-    let sentinel = arg(args, 7);
     let dog = timeout.map(|ms| Watchdog::start(cx, ms.ceil() as u64));
     // (Under the watchdog, as its jobs are in Node's: they belong to the
     // evaluation.)
@@ -318,7 +316,13 @@ fn run(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let timed_out = dog.is_some_and(|d| d.stop(cx));
     match r {
         Ok(v) => Ok(v),
-        Err(ExecError::Interrupted) if timed_out => Err(sentinel),
+        Err(ExecError::Interrupted) if timed_out => {
+            let ms = timeout.unwrap_or(0.0);
+            let e = cx.error(&alloc::format!("Script execution timed out after {ms}ms"));
+            let code = cx.string("ERR_SCRIPT_EXECUTION_TIMEOUT");
+            cx.set(e, "code", code);
+            Err(e)
+        }
         Err(ExecError::Throw(v)) => {
             if display_errors {
                 let interp = cx.interp_mut();

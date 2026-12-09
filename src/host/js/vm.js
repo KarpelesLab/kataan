@@ -21,8 +21,6 @@ var ArrayBufferIsView = g.ArrayBuffer.isView;
 var isArray = g.Array.isArray;
 
 var DEFAULT_FILENAME = "evalmachine.<anonymous>";
-// What the native `run` throws on a timeout.
-var TIMEOUT = {};
 // A Script's compiled id and code; a context's options.
 var scripts = new WeakMapCtor();
 var contextOptions = new WeakMapCtor();
@@ -147,14 +145,7 @@ function runScript(script, context, o) {
     var co = contextOptions.get(context);
     after = co !== undefined && co.microtaskMode === "afterEvaluate";
   }
-  try {
-    return hRun(s.id, context, s.filename, s.lineSub, o.timeout, o.displayErrors, after, TIMEOUT);
-  } catch (e) {
-    if (e === TIMEOUT) {
-      throw codeError(Error, "Script execution timed out after " + o.timeout + "ms", "ERR_SCRIPT_EXECUTION_TIMEOUT");
-    }
-    throw e;
-  }
+  return hRun(s.id, context, s.filename, s.lineSub, o.timeout, o.displayErrors, after);
 }
 
 // ------------------------------------------------------------ Script
@@ -377,7 +368,7 @@ function compileFunction(code, params, options) {
   var file = filename || DEFAULT_FILENAME;
   var id = hCompile(code, file, lineOffset, columnOffset, true, head, tail);
   var fn = hRun(id, parsingContext === undefined ? null : parsingContext, file,
-    lineOffset < 0 ? -lineOffset : 0, undefined, true, false, TIMEOUT);
+    lineOffset < 0 ? -lineOffset : 0, undefined, true, false);
   if (extensions.length) fn = fn.apply(undefined, extensions);
   if (options.cachedData !== undefined) fn.cachedDataRejected = !cacheAccepted(options.cachedData, code);
   if (produceCachedData) {
