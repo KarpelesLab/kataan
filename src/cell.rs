@@ -58,6 +58,10 @@ pub struct Reaction {
     /// job hands the outcome to these (NewPromiseReactionJob's
     /// `promiseCapability`) instead of settling `result`.
     pub cap: Option<(NanBox, NanBox)>,
+    /// The host's async context when the reaction was registered (see
+    /// [`Interp::async_context`](crate::nbexec::Interp::async_context)),
+    /// restored while its job runs: `undefined` when none was set.
+    pub ctx: NanBox,
 }
 
 /// A `Promise`'s internal state, held inline in its heap cell (the resolving
@@ -2415,6 +2419,9 @@ impl Trace for Cell {
                         }
                     }
                     visit(r.result);
+                    if let Some(raw) = r.ctx.as_handle() {
+                        visit(Handle::from_raw(raw));
+                    }
                     if let Some((a, b)) = r.cap {
                         for h in [a, b] {
                             if let Some(raw) = h.as_handle() {
@@ -2488,6 +2495,7 @@ impl crate::gc::Relocate for Cell {
                     fwd(&mut r.on_fulfilled);
                     fwd(&mut r.on_rejected);
                     r.result = forward(r.result);
+                    fwd(&mut r.ctx);
                     if let Some((a, b)) = &mut r.cap {
                         fwd(a);
                         fwd(b);

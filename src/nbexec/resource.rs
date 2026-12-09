@@ -1268,6 +1268,7 @@ impl Interp {
             resume: false,
             thenable: None,
             cap: None,
+            ctx: self.async_context,
         });
     }
 

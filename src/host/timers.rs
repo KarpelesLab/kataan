@@ -58,12 +58,15 @@
 use crate::nbexec::{ExecError, Interp};
 
 #[cfg(feature = "std")]
+pub(crate) use imp::install_async;
+#[cfg(feature = "std")]
 pub(crate) use imp::{Completion, IoSender, io_begin, rejection_hook, set_rejection_hook};
 #[cfg(feature = "std")]
 pub use imp::{
-    LoopSender, SourceEvent, close_source, handle_uncaught, is_alive, open_source, refresh_timer,
-    restore_with_timers, run_ticks, set_source_ref, set_timer_ref, set_virtual_time,
-    snapshot_with_timers, spawn_blocking, spawn_pool, timer_has_ref, update_loop_time,
+    LoopSender, SourceEvent, close_source, handle_uncaught, is_alive, open_source, open_source_in,
+    refresh_timer, restore_with_timers, run_ticks, set_source_ref, set_timer_ref, set_virtual_time,
+    snapshot_with_timers, spawn_blocking, spawn_blocking_in, spawn_pool, timer_has_ref,
+    update_loop_time,
 };
 
 /// Ends the process with `code`, as `std::process::exit` does, first
@@ -174,6 +177,7 @@ mod imp {
         period: Option<f64>,
         /// Whether it keeps the loop alive (`unref()` clears it).
         refed: bool,
+        origin: Origin,
     }
 
     /// A queued `setImmediate` callback.
@@ -181,12 +185,46 @@ mod imp {
         cb: u32,
         args: Vec<u32>,
         refed: bool,
+        origin: Origin,
     }
 
     /// A queued `process.nextTick` callback (persistent-handle indices).
     struct Tick {
         cb: u32,
         args: Vec<u32>,
+        origin: Origin,
+    }
+
+    /// Where a callback was scheduled from, restored while it runs: the
+    /// engine's async context then current (`Interp::async_context`, pinned;
+    /// `None` when there was none, so a program without an
+    /// `AsyncLocalStorage` pins nothing), and the async ids `node:async_hooks`
+    /// reports: the callback's own and the one current at scheduling.
+    #[derive(Clone, Copy)]
+    struct Origin {
+        ctx: Option<u32>,
+        id: f64,
+        trigger: f64,
+    }
+
+    /// What kind of resource an [`Origin`] is, as `node:async_hooks` names it.
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Timeout,
+        Immediate,
+        Tick,
+        Source,
+    }
+
+    impl Kind {
+        fn name(self) -> &'static str {
+            match self {
+                Kind::Timeout => "Timeout",
+                Kind::Immediate => "Immediate",
+                Kind::Tick => "TickObject",
+                Kind::Source => "FSREQCALLBACK",
+            }
+        }
     }
 
     /// What a source's handler receives on the loop thread.
@@ -206,6 +244,9 @@ mod imp {
         handler: Option<Handler>,
         refed: bool,
         closed: Arc<AtomicBool>,
+        /// Where it was opened from ([`open_source_in`]), restored while its
+        /// handler runs.
+        origin: Option<Origin>,
     }
 
     /// One message on the loop's channel.
@@ -280,6 +321,25 @@ mod imp {
         /// `[promise, reason, handled]` after each nextTick / microtask
         /// checkpoint that saw rejection-tracker events.
         rejection_hook: Option<u32>,
+        /// The async id of the callback running now and the one current
+        /// when it was scheduled (`executionAsyncId()` / `triggerAsyncId()`:
+        /// the main program is 1, scheduled from 0).
+        exec_id: f64,
+        trigger_id: f64,
+        /// The last async id handed out.
+        last_async_id: f64,
+        /// `node:async_hooks`' dispatcher (a persistent handle) while a hook
+        /// is enabled: called as `(event, asyncId, type, triggerAsyncId)`
+        /// for the timers, immediates, nextTicks and sources here.
+        async_hook: Option<u32>,
+        /// The time the loop spent waiting for events (ms), for
+        /// `performance.eventLoopUtilization()`.
+        idle_ms: f64,
+        /// When the loop started turning (after the main program).
+        loop_start: Option<Instant>,
+        /// Pinned async contexts of sources closed from outside a callback
+        /// ([`close_source`]), released at the next checkpoint.
+        orphans: Vec<u32>,
         tx: Sender<Wake>,
         rx: Receiver<Wake>,
     }
@@ -307,6 +367,13 @@ mod imp {
                 pending_io: 0,
                 uncaught_hook: None,
                 rejection_hook: None,
+                exec_id: 1.0,
+                trigger_id: 0.0,
+                last_async_id: 1.0,
+                async_hook: None,
+                idle_ms: 0.0,
+                loop_start: None,
+                orphans: Vec::new(),
                 tx,
                 rx,
             }
@@ -486,6 +553,7 @@ mod imp {
                     handler: Some(Box::new(handler)),
                     refed: true,
                     closed: closed.clone(),
+                    origin: None,
                 },
             );
             s.refed_sources += 1;
@@ -497,6 +565,219 @@ mod imp {
                 }),
             }
         })
+    }
+
+    /// [`open_source`] from a host call: the handler runs in the async
+    /// context current now (see `Interp::async_context`), as Node runs an
+    /// I/O callback in the context its operation started in.
+    pub fn open_source_in<F>(cx: &mut Ctx<'_>, handler: F) -> LoopSender
+    where
+        F: FnMut(&mut Ctx<'_>, SourceEvent) -> Result<(), NanBox> + 'static,
+    {
+        let origin = capture(cx);
+        let sender = open_source(handler);
+        let id = sender.id();
+        with_store(|s| {
+            if let Some(src) = s.sources.get_mut(&id) {
+                src.origin = Some(origin);
+            }
+        });
+        sender
+    }
+
+    /// The [`Origin`] of a callback scheduled now (a fresh async id).
+    fn capture(cx: &mut Ctx<'_>) -> Origin {
+        let v = cx.async_context();
+        let ctx = if v.is_undefined() {
+            None
+        } else {
+            Some(cx.persist(v))
+        };
+        with_store(|s| {
+            s.last_async_id += 1.0;
+            Origin {
+                ctx,
+                id: s.last_async_id,
+                trigger: s.exec_id,
+            }
+        })
+    }
+
+    /// Tells `node:async_hooks`' dispatcher, if one is enabled, about
+    /// `event` of the resource `o` of kind `kind`.
+    fn emit_hook(cx: &mut Ctx<'_>, event: &str, o: Origin, kind: Kind) -> Result<(), NanBox> {
+        let Some(f) = with_store(|s| s.async_hook) else {
+            return Ok(());
+        };
+        let f = cx.persistent(f);
+        let e = cx.string(event);
+        let t = cx.string(kind.name());
+        let args = [e, NanBox::number(o.id), t, NanBox::number(o.trigger)];
+        cx.call(f, NanBox::undefined(), &args).map(|_| ())
+    }
+
+    /// The `init` hook of a resource scheduled now.
+    fn announce(cx: &mut Ctx<'_>, o: Origin, kind: Kind) -> Result<(), NanBox> {
+        if with_store(|s| s.async_hook.is_some()) {
+            emit_hook(cx, "init", o, kind)?;
+        }
+        Ok(())
+    }
+
+    /// What [`enter`] replaced, for [`leave`]: the async context (pinned
+    /// when there was one) and ids around a callback.
+    struct Outer {
+        ctx: Option<u32>,
+        id: f64,
+        trigger: f64,
+        hooked: bool,
+    }
+
+    /// Makes the async context and ids of `o` current for its callback (and
+    /// runs the `before` hook).
+    fn enter(interp: &mut Interp, o: Origin, kind: Kind) -> Result<Outer, ExecError> {
+        let ctx = o
+            .ctx
+            .and_then(|i| interp.persistent(i))
+            .unwrap_or(NanBox::undefined());
+        let outer_ctx = interp.async_context();
+        // (Pinned: the callback may collect, and nothing else holds it.)
+        let outer_ctx = (!outer_ctx.is_undefined()).then(|| interp.persist(outer_ctx));
+        interp.set_async_context(ctx);
+        let (id, trigger, hooked) = with_store(|s| {
+            let outer = (s.exec_id, s.trigger_id, s.async_hook.is_some());
+            s.exec_id = o.id;
+            s.trigger_id = o.trigger;
+            outer
+        });
+        let outer = Outer {
+            ctx: outer_ctx,
+            id,
+            trigger,
+            hooked,
+        };
+        if hooked && let Err(e) = interp.with_ctx(|cx| emit_hook(cx, "before", o, kind)) {
+            leave_quietly(interp, outer);
+            return Err(ExecError::Throw(e));
+        }
+        Ok(outer)
+    }
+
+    /// Ends what [`enter`] began: the `after` hook (when the callback
+    /// returned), then the async context and ids around it.
+    fn leave(
+        interp: &mut Interp,
+        o: Origin,
+        kind: Kind,
+        outer: Outer,
+        ok: bool,
+    ) -> Result<(), ExecError> {
+        let r = if outer.hooked && ok {
+            interp
+                .with_ctx(|cx| emit_hook(cx, "after", o, kind))
+                .map_err(ExecError::Throw)
+        } else {
+            Ok(())
+        };
+        leave_quietly(interp, outer);
+        r
+    }
+
+    fn leave_quietly(interp: &mut Interp, outer: Outer) {
+        with_store(|s| {
+            s.exec_id = outer.id;
+            s.trigger_id = outer.trigger;
+        });
+        let ctx = match outer.ctx {
+            Some(i) => {
+                let v = interp.persistent(i).unwrap_or(NanBox::undefined());
+                interp.release_persistent(i);
+                v
+            }
+            None => NanBox::undefined(),
+        };
+        interp.set_async_context(ctx);
+    }
+
+    /// The end of the resource `o`: its context unpinned, and its `destroy`
+    /// hook.
+    fn retire(cx: &mut Ctx<'_>, o: Origin, kind: Kind) -> Result<(), NanBox> {
+        if let Some(i) = o.ctx {
+            cx.release_persistent(i);
+        }
+        announce_end(cx, o, kind)
+    }
+
+    fn announce_end(cx: &mut Ctx<'_>, o: Origin, kind: Kind) -> Result<(), NanBox> {
+        if with_store(|s| s.async_hook.is_some()) {
+            emit_hook(cx, "destroy", o, kind)?;
+        }
+        Ok(())
+    }
+
+    /// The async-context primitives of `node:async_hooks` (and
+    /// `performance.eventLoopUtilization`'s idle time), installed on the
+    /// `host` object its module gets.
+    pub(crate) fn install_async(cx: &mut Ctx<'_>, host: NanBox) {
+        let get = cx.register_fn("asyncContext", 0, |cx, _t, _a| Ok(cx.async_context()));
+        let set = cx.register_fn("setAsyncContext", 1, |cx, _t, a| {
+            cx.set_async_context(a.first().copied().unwrap_or(NanBox::undefined()));
+            Ok(NanBox::undefined())
+        });
+        // `asyncIds()`: `[executionAsyncId, triggerAsyncId]`.
+        let ids = cx.register_fn("asyncIds", 0, |cx, _t, _a| {
+            let (e, t) = with_store(|s| (s.exec_id, s.trigger_id));
+            Ok(cx.new_array(alloc::vec![NanBox::number(e), NanBox::number(t)]))
+        });
+        let set_ids = cx.register_fn("setAsyncIds", 2, |_cx, _t, a| {
+            let e = a.first().and_then(|v| v.as_number()).unwrap_or(0.0);
+            let t = a.get(1).and_then(|v| v.as_number()).unwrap_or(0.0);
+            with_store(|s| {
+                s.exec_id = e;
+                s.trigger_id = t;
+            });
+            Ok(NanBox::undefined())
+        });
+        let new_id = cx.register_fn("newAsyncId", 0, |_cx, _t, _a| {
+            Ok(NanBox::number(with_store(|s| {
+                s.last_async_id += 1.0;
+                s.last_async_id
+            })))
+        });
+        // `setAsyncHook(dispatcher | undefined)`: the timers, immediates,
+        // nextTicks and sources here, and the engine's promise jobs, report
+        // to it.
+        let set_hook = cx.register_fn("setAsyncHook", 1, |cx, _t, a| {
+            let f = a.first().copied().filter(|v| cx.is_callable(*v));
+            let idx = f.map(|v| cx.persist(v));
+            if let Some(old) = with_store(|s| core::mem::replace(&mut s.async_hook, idx)) {
+                cx.release_persistent(old);
+            }
+            cx.set_promise_hook(f);
+            Ok(NanBox::undefined())
+        });
+        // `loopTiming()`: `[idleMs, msSinceLoopStart]`, the second -1 while
+        // the loop has not started (the main program is running).
+        let timing = cx.register_fn("loopTiming", 0, |cx, _t, _a| {
+            let (idle, since) = with_store(|s| {
+                let since = s
+                    .loop_start
+                    .map_or(-1.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+                (s.idle_ms, since)
+            });
+            Ok(cx.new_array(alloc::vec![NanBox::number(idle), NanBox::number(since)]))
+        });
+        for (k, v) in [
+            ("asyncContext", get),
+            ("setAsyncContext", set),
+            ("asyncIds", ids),
+            ("setAsyncIds", set_ids),
+            ("newAsyncId", new_id),
+            ("setAsyncHook", set_hook),
+            ("loopTiming", timing),
+        ] {
+            cx.set(host, k, v);
+        }
     }
 
     /// Sets whether source `id` keeps the loop alive (`ref()` / `unref()`).
@@ -525,6 +806,11 @@ mod imp {
             if src.refed {
                 s.refed_sources -= 1;
             }
+            // (Its pinned context is released at the next checkpoint, where
+            // the interpreter is at hand.)
+            if let Some(i) = src.origin.and_then(|o| o.ctx) {
+                s.orphans.push(i);
+            }
             Some(src)
         });
         drop(gone);
@@ -538,14 +824,38 @@ mod imp {
         W: FnOnce() -> T + Send + 'static,
         D: FnOnce(&mut Ctx<'_>, T) -> Result<(), NanBox> + 'static,
     {
+        spawn_blocking_with(None, work, done);
+    }
+
+    /// [`spawn_blocking`] from a host call: `done` runs in the async context
+    /// current now (see [`open_source_in`]).
+    pub fn spawn_blocking_in<T, W, D>(cx: &mut Ctx<'_>, work: W, done: D)
+    where
+        T: Send + 'static,
+        W: FnOnce() -> T + Send + 'static,
+        D: FnOnce(&mut Ctx<'_>, T) -> Result<(), NanBox> + 'static,
+    {
+        spawn_blocking_with(Some(cx), work, done);
+    }
+
+    fn spawn_blocking_with<T, W, D>(cx: Option<&mut Ctx<'_>>, work: W, done: D)
+    where
+        T: Send + 'static,
+        W: FnOnce() -> T + Send + 'static,
+        D: FnOnce(&mut Ctx<'_>, T) -> Result<(), NanBox> + 'static,
+    {
         let mut done = Some(done);
-        let sender = open_source(move |cx, ev| match ev {
+        let handler = move |cx: &mut Ctx<'_>, ev| match ev {
             SourceEvent::Data(b) => match (b.downcast::<T>(), done.take()) {
                 (Ok(v), Some(d)) => d(cx, *v),
                 _ => Ok(()),
             },
             SourceEvent::Closed => Ok(()),
-        });
+        };
+        let sender = match cx {
+            Some(cx) => open_source_in(cx, handler),
+            None => open_source(handler),
+        };
         spawn_pool(move || {
             let v = work();
             sender.send(Box::new(v));
@@ -798,6 +1108,12 @@ mod imp {
                     delay: t.delay,
                     period: t.period,
                     refed: t.refed,
+                    // (A restored timer runs outside any async context.)
+                    origin: Origin {
+                        ctx: None,
+                        id: 0.0,
+                        trigger: 0.0,
+                    },
                 });
             });
         }
@@ -1032,6 +1348,7 @@ mod imp {
         let period = if is_interval { Some(delay) } else { None };
         let extra: Vec<u32> = args.iter().skip(2).map(|v| cx.persist(*v)).collect();
         let cb_idx = cx.persist(cb);
+        let origin = capture(cx);
         let id = with_store(|s| {
             s.next_id += 1;
             let id = s.next_id;
@@ -1047,9 +1364,11 @@ mod imp {
                 delay,
                 period,
                 refed: true,
+                origin,
             });
             id
         });
+        announce(cx, origin, Kind::Timeout)?;
         Ok(cx.number(id as f64))
     }
 
@@ -1061,6 +1380,7 @@ mod imp {
         }
         let extra: Vec<u32> = args.iter().skip(1).map(|v| cx.persist(*v)).collect();
         let cb_idx = cx.persist(cb);
+        let origin = capture(cx);
         let id = with_store(|s| {
             s.next_id += 1;
             let id = s.next_id;
@@ -1070,12 +1390,14 @@ mod imp {
                     cb: cb_idx,
                     args: extra,
                     refed: true,
+                    origin,
                 },
             );
             s.refed_immediates += 1;
             s.immediate_order.push_back(id);
             id
         });
+        announce(cx, origin, Kind::Immediate)?;
         Ok(cx.number(id as f64))
     }
 
@@ -1092,14 +1414,18 @@ mod imp {
         let id = id as u64;
         let removed = with_store(|s| {
             s.remove(id)
-                .map(|t| (t.cb, t.args))
-                .or_else(|| s.remove_immediate(id).map(|i| (i.cb, i.args)))
+                .map(|t| (t.cb, t.args, t.origin, Kind::Timeout))
+                .or_else(|| {
+                    s.remove_immediate(id)
+                        .map(|i| (i.cb, i.args, i.origin, Kind::Immediate))
+                })
         });
-        if let Some((cb, args)) = removed {
+        if let Some((cb, args, origin, kind)) = removed {
             cx.release_persistent(cb);
             for a in args {
                 cx.release_persistent(a);
             }
+            retire(cx, origin, kind)?;
         }
         Ok(cx.undefined())
     }
@@ -1127,12 +1453,15 @@ mod imp {
         }
         let extra: Vec<u32> = args.iter().skip(1).map(|v| cx.persist(*v)).collect();
         let cb_idx = cx.persist(cb);
+        let origin = capture(cx);
         with_store(|s| {
             s.ticks.push_back(Tick {
                 cb: cb_idx,
                 args: extra,
+                origin,
             });
         });
+        announce(cx, origin, Kind::Tick)?;
         Ok(cx.undefined())
     }
 
@@ -1145,32 +1474,65 @@ mod imp {
         while let Some(tick) = with_store(|s| s.ticks.pop_front()) {
             let callee = cx.persistent(tick.cb);
             let call_args: Vec<NanBox> = tick.args.iter().map(|i| cx.persistent(*i)).collect();
+            let outer = enter(cx.interp_mut(), tick.origin, Kind::Tick);
+            let outer = match outer {
+                Ok(o) => o,
+                Err(e) => return Err(cx.interp_mut().exec_error_value(e)),
+            };
             let outcome = cx.call(callee, NanBox::undefined(), &call_args);
+            let left = leave(
+                cx.interp_mut(),
+                tick.origin,
+                Kind::Tick,
+                outer,
+                outcome.is_ok(),
+            );
             cx.release_persistent(tick.cb);
             for i in &tick.args {
                 cx.release_persistent(*i);
             }
+            let retired = retire(cx, tick.origin, Kind::Tick);
             outcome?;
+            if let Err(e) = left {
+                return Err(cx.interp_mut().exec_error_value(e));
+            }
+            retired?;
         }
         Ok(())
     }
 
-    /// Calls the pinned `cb` with the pinned `args`, releasing them afterwards
-    /// when `release` (a one-shot).
-    fn fire(interp: &mut Interp, cb: u32, args: &[u32], release: bool) -> Result<(), ExecError> {
+    /// Calls the pinned `cb` with the pinned `args` in the async context and
+    /// with the async ids of `origin`, releasing them afterwards (and
+    /// retiring the resource) when `release` (a one-shot).
+    fn fire(
+        interp: &mut Interp,
+        cb: u32,
+        args: &[u32],
+        release: bool,
+        origin: Origin,
+        kind: Kind,
+    ) -> Result<(), ExecError> {
         let callee = interp.persistent(cb).unwrap_or_else(NanBox::undefined);
         let call_args: Vec<NanBox> = args
             .iter()
             .map(|i| interp.persistent(*i).unwrap_or_else(NanBox::undefined))
             .collect();
+        let outer = enter(interp, origin, kind)?;
         let outcome = interp.call_with_this(callee, NanBox::undefined(), &call_args);
+        let left = leave(interp, origin, kind, outer, outcome.is_ok());
+        let mut retired = Ok(());
         if release {
             interp.release_persistent(cb);
             for i in args {
                 interp.release_persistent(*i);
             }
+            retired = interp
+                .with_ctx(|cx| retire(cx, origin, kind))
+                .map_err(ExecError::Throw);
         }
-        outcome.map(|_| ())
+        outcome?;
+        left?;
+        retired
     }
 
     /// Runs every timer due by the cached loop time (each followed by the
@@ -1193,17 +1555,18 @@ mod imp {
                         // From when it ran (not when it was due), as Node does.
                         entry.due = now.max(due) + period;
                         entry.seq = s.next_seq();
-                        let out = (entry.cb, entry.args.clone(), false);
+                        let out = (entry.cb, entry.args.clone(), false, entry.origin);
                         s.insert(entry);
                         Some(out)
                     }
-                    None => Some((entry.cb, entry.args, true)),
+                    None => Some((entry.cb, entry.args, true, entry.origin)),
                 }
             });
-            let Some((cb, args, one_shot)) = next else {
+            let Some((cb, args, one_shot, origin)) = next else {
                 break;
             };
-            let r = fire(interp, cb, &args, one_shot).and_then(|()| drain_jobs(interp));
+            let r = fire(interp, cb, &args, one_shot, origin, Kind::Timeout)
+                .and_then(|()| drain_jobs(interp));
             recover(interp, r)?;
             fired += 1;
             if fired >= SAFETY_CAP {
@@ -1225,7 +1588,8 @@ mod imp {
             let Some(next) = next else { break };
             // `None`: it was cleared.
             let Some(imm) = next else { continue };
-            let r = fire(interp, imm.cb, &imm.args, true).and_then(|()| drain_jobs(interp));
+            let r = fire(interp, imm.cb, &imm.args, true, imm.origin, Kind::Immediate)
+                .and_then(|()| drain_jobs(interp));
             recover(interp, r)?;
             fired += 1;
         }
@@ -1252,18 +1616,32 @@ mod imp {
         let handler = with_store(|s| {
             let src = s.sources.get_mut(&id)?;
             let h = src.handler.take();
+            let origin = src.origin;
             if closing {
                 let src = s.sources.remove(&id)?;
                 if src.refed {
                     s.refed_sources -= 1;
                 }
             }
-            h
+            h.map(|h| (h, origin))
         });
-        let Some(mut handler) = handler else {
+        let Some((mut handler, origin)) = handler else {
             return Ok(());
         };
-        let r = interp.with_ctx(|cx| handler(cx, ev));
+        let r = match origin {
+            None => interp.with_ctx(|cx| handler(cx, ev)),
+            Some(o) => {
+                let outer = enter(interp, o, Kind::Source)?;
+                let r = interp.with_ctx(|cx| handler(cx, ev));
+                leave(interp, o, Kind::Source, outer, r.is_ok())?;
+                if closing {
+                    interp
+                        .with_ctx(|cx| retire(cx, o, Kind::Source))
+                        .map_err(ExecError::Throw)?;
+                }
+                r
+            }
+        };
         if !closing {
             // Put it back unless the handler closed its own source.
             with_store(|s| {
@@ -1375,6 +1753,11 @@ mod imp {
 
     pub(super) fn run_event_loop(interp: &mut Interp) -> Result<(), ExecError> {
         let mut budget = 0u64;
+        with_store(|s| {
+            if s.loop_start.is_none() {
+                s.loop_start = Some(Instant::now());
+            }
+        });
         let r = drain_jobs(interp);
         recover(interp, r)?;
         loop {
@@ -1409,6 +1792,7 @@ mod imp {
             let Some(wait) = wait else { break };
             // (A `$262.agent` releases the scheduler's baton while it blocks
             // here.)
+            let idle_from = wait.is_none_or(|ms| ms > 0.0).then(Instant::now);
             let first = interp.agent_blocking(|| {
                 with_store(|s| match wait {
                     Some(ms) if ms <= 0.0 => s.rx.try_recv().ok(),
@@ -1421,7 +1805,12 @@ mod imp {
                     None => s.rx.recv().ok(),
                 })
             });
-            with_store(TimerStore::update_now);
+            with_store(|s| {
+                if let Some(t) = idle_from {
+                    s.idle_ms += t.elapsed().as_secs_f64() * 1000.0;
+                }
+                s.update_now();
+            });
             if let Some(w) = first {
                 dispatch(interp, w)?;
                 for _ in 1..POLL_BATCH {
@@ -1448,10 +1837,13 @@ mod imp {
     /// microtask may enqueue nextTicks, so this runs to a joint fixpoint with
     /// nextTick always taking precedence.
     fn drain_jobs(interp: &mut Interp) -> Result<(), ExecError> {
+        for i in with_store(|s| core::mem::take(&mut s.orphans)) {
+            interp.release_persistent(i);
+        }
         loop {
             // All currently-queued nextTicks (draining ones they enqueue too).
             while let Some(tick) = with_store(|s| s.ticks.pop_front()) {
-                fire(interp, tick.cb, &tick.args, true)?;
+                fire(interp, tick.cb, &tick.args, true, tick.origin, Kind::Tick)?;
             }
             // Then the promise-job (microtask) queue.
             interp.drain_microtasks()?;

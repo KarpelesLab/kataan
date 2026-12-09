@@ -1459,7 +1459,7 @@ pub(super) fn secure_value(cx: &mut Ctx<'_>, info: SecureInfo) -> Result<NanBox,
 /// `("error", err)` and, once its threads are gone, `("close")`.
 fn open_conn(cx: &mut Ctx<'_>, cb: NanBox) -> (u64, Conn) {
     let slot = cx.persist(cb);
-    let ev = super::timers::open_source(move |cx, e| {
+    let ev = super::timers::open_source_in(cx, move |cx, e| {
         let f = cx.persistent(slot);
         let u = NanBox::undefined();
         let call: Vec<NanBox> = match e {
@@ -1868,7 +1868,7 @@ fn net_listen(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     };
     let (listener, local) = listener;
     let slot = cx.persist(arg(args, 2));
-    let ev = super::timers::open_source(move |cx, e| {
+    let ev = super::timers::open_source_in(cx, move |cx, e| {
         let f = cx.persistent(slot);
         let call = match e {
             SourceEvent::Data(b) => {
@@ -1988,7 +1988,7 @@ fn net_listen_path(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> 
         }
     };
     let slot = cx.persist(arg(args, 1));
-    let ev = super::timers::open_source(move |cx, e| {
+    let ev = super::timers::open_source_in(cx, move |cx, e| {
         let f = cx.persistent(slot);
         let call = match e {
             SourceEvent::Data(b) => {
@@ -2090,7 +2090,8 @@ fn dns_lookup(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let host = cx.to_string(arg(args, 0))?;
     let fam = cx.to_number(arg(args, 1)).unwrap_or(0.0) as u8;
     let slot = cx.persist(arg(args, 2));
-    super::timers::spawn_blocking(
+    super::timers::spawn_blocking_in(
+        cx,
         move || {
             resolve(&host, 0).map(|v| {
                 let mut out: Vec<IpAddr> = Vec::new();

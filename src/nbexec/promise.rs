@@ -451,6 +451,9 @@ impl Interp {
             s.value = value;
             core::mem::take(&mut s.reactions)
         };
+        if self.promise_hook.is_some() {
+            self.emit_promise_hook("resolve", handle, NanBox::undefined());
+        }
         // HostPromiseRejectionTracker(promise, "reject").
         if !fulfilled
             && self.rejection_tracker.is_some()
@@ -476,6 +479,7 @@ impl Interp {
                 resume: r.resume,
                 thenable: None,
                 cap: r.cap,
+                ctx: r.ctx,
             });
         }
     }
@@ -546,6 +550,7 @@ impl Interp {
             resume: false,
             thenable: Some((NanBox::handle(on_f.to_raw()), NanBox::handle(on_r.to_raw()))),
             cap: None,
+            ctx: self.async_context,
         });
     }
 
@@ -751,6 +756,9 @@ impl Interp {
         cap: Option<(NanBox, NanBox)>,
     ) -> Handle {
         let result = self.fresh_promise();
+        if self.promise_hook.is_some() {
+            self.emit_promise_hook("init", result, NanBox::handle(handle.to_raw()));
+        }
         self.add_reaction(handle, on_f, on_r, finally, cap, result, false);
         result
     }
@@ -787,6 +795,7 @@ impl Interp {
         resume: bool,
     ) {
         use crate::cell::PromiseStatus::{Fulfilled, Pending};
+        let ctx = self.async_context;
         let s = self.realm.promise_state_mut(handle).expect("a promise");
         let first_handler = !core::mem::replace(&mut s.is_handled, true);
         let settled = match s.status {
@@ -801,6 +810,7 @@ impl Interp {
                 finally,
                 resume,
                 cap,
+                ctx,
             }),
             Some((fulfilled, value)) => {
                 // HostPromiseRejectionTracker(promise, "handle").
@@ -817,6 +827,7 @@ impl Interp {
                     resume,
                     thenable: None,
                     cap,
+                    ctx,
                 });
             }
         }
@@ -1077,6 +1088,57 @@ impl Interp {
         let Some(job) = self.microtasks.pop_front() else {
             return Ok(());
         };
+        // The job runs in the async context its reaction captured; the one
+        // around it comes back after (also when a batch of resumptions the
+        // job ran switched it, `VmHost::pop_job`).
+        let outer = core::mem::replace(&mut self.async_context, job.ctx);
+        // (Rooted meanwhile: the job may collect, and nothing else holds it.)
+        let pinned = outer.as_handle().is_some();
+        if pinned {
+            self.async_saved.push(outer);
+        }
+        let hooked = self.promise_hook.is_some()
+            && !job.resume
+            && job.cap.is_none()
+            && job.thenable.is_none()
+            && self.realm.is_promise(job.result);
+        let result = job.result;
+        if hooked {
+            self.emit_promise_hook("before", result, NanBox::undefined());
+        }
+        let r = self.run_dequeued(job, gc);
+        if hooked {
+            self.emit_promise_hook("after", result, NanBox::undefined());
+        }
+        if pinned {
+            self.async_saved.pop();
+        }
+        self.async_context = outer;
+        r
+    }
+
+    /// Calls the host's promise hook (see [`Ctx::set_promise_hook`]) with
+    /// `event` for the promise `p`, unless it is running already. A throw
+    /// from it is dropped.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn emit_promise_hook(&mut self, event: &str, p: Handle, parent: NanBox) {
+        if self.in_promise_hook {
+            return;
+        }
+        let Some(f) = self.promise_hook.and_then(|i| self.realm.persistent(i)) else {
+            return;
+        };
+        self.in_promise_hook = true;
+        let e = self.new_str(event);
+        let _ = self.call(f, &[e, NanBox::handle(p.to_raw()), parent]);
+        self.in_promise_hook = false;
+    }
+
+    /// [`Self::run_one_microtask`]'s run of the dequeued `job` (`gc`: the
+    /// collecting loop's).
+    #[inline]
+    fn run_dequeued(&mut self, job: Job, gc: bool) -> Result<(), ExecError> {
         // Await's reaction (which has no result capability): the resume of
         // the suspended frame, without the call machinery. A throw out of it
         // ends the job, as the ordinary path's settling of the reaction's

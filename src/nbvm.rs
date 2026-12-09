@@ -10123,6 +10123,7 @@ fn promise_then(ctx: &mut Ctx, p: Handle, on_f: NanBox, on_r: NanBox) -> Handle 
             finally: false,
             resume: false,
             cap: None,
+            ctx: NanBox::undefined(),
         }),
         PromiseStatus::Fulfilled => ctx.microtasks.push_back(Microtask {
             handler: on_f,

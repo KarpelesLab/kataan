@@ -1512,6 +1512,8 @@ pub fn restore_full(
                             Some((a, b)) => Some((rs.val(a)?, rs.val(b)?)),
                             None => None,
                         },
+                        // (The host's async context is not captured.)
+                        ctx: NanBox::undefined(),
                     };
                     if r.resume
                         && !matches!(

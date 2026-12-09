@@ -2596,6 +2596,9 @@ impl Interp {
                     self.realm.set_native_proto(promise, proto);
                 }
             }
+            if self.promise_hook.is_some() {
+                self.emit_promise_hook("init", promise, NanBox::undefined());
+            }
             let resolve = self.realm.new_bound_native(N_RESOLVE, promise);
             let reject = self.realm.new_bound_native(N_REJECT, promise);
             self.install_fn_name_length(resolve, "", 1);

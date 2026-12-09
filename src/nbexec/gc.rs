@@ -388,7 +388,12 @@ impl Interp {
             push(out, *v);
         }
 
-        // --- job queues (empty at a real safepoint; rooted anyway) ---
+        // --- the current async context, and the job queues (empty at a
+        // real safepoint; rooted anyway) ---
+        push(out, self.async_context);
+        for v in &self.async_saved {
+            push(out, *v);
+        }
         for j in &self.microtasks {
             gc_root_job(j, out);
         }
@@ -406,6 +411,9 @@ fn gc_root_job(j: &Job, out: &mut Vec<Handle>) {
         }
     }
     out.push(j.result);
+    if let Some(raw) = j.ctx.as_handle() {
+        out.push(Handle::from_raw(raw));
+    }
     for (a, b) in j.thenable.into_iter().chain(j.cap) {
         for v in [a, b] {
             if let Some(raw) = v.as_handle() {

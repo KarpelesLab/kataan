@@ -372,6 +372,19 @@ pub struct Interp {
     eval_param_names: Option<Vec<String>>,
     /// The promise-reaction microtask queue, drained after the script.
     microtasks: alloc::collections::VecDeque<Job>,
+    /// The host's **async context** ([`Interp::async_context`]): an opaque
+    /// value (`undefined` when none) captured by every promise reaction and
+    /// restored while its job runs.
+    async_context: NanBox,
+    /// Saved async contexts of the jobs running now (each the context
+    /// around a job, kept rooted while the job runs; only ones that are
+    /// objects).
+    async_saved: Vec<NanBox>,
+    /// The host's promise hook ([`Ctx::set_promise_hook`]), a persistent
+    /// handle: told about promise creation, reaction jobs and settlement.
+    promise_hook: Option<u32>,
+    /// Whether the promise hook is running (its own promises are not reported).
+    in_promise_hook: bool,
     /// HostPromiseRejectionTracker events, when the host asked for them
     /// ([`Interp::track_promise_rejections`]): a persistent handle on the
     /// promise and whether the event is a late `handle` (else a `reject`).
@@ -1190,6 +1203,33 @@ impl<'c> Ctx<'c> {
         self.interp.track_promise_rejections(on);
     }
 
+    /// [`Interp::async_context`] from inside a host call.
+    #[must_use]
+    pub fn async_context(&self) -> NanBox {
+        self.interp.async_context
+    }
+
+    /// [`Interp::set_async_context`] from inside a host call.
+    pub fn set_async_context(&mut self, ctx: NanBox) {
+        self.interp.async_context = ctx;
+    }
+
+    /// Installs (`Some`) or removes the host's **promise hook**, a function
+    /// the engine calls as `hook(event, promise, parent)` with `event` one of
+    /// `"init"` (a promise made by `new Promise` or by `then` / `catch` /
+    /// `finally`, `parent` the promise it was chained from, else
+    /// `undefined`), `"before"` / `"after"` (around a `then` reaction's job,
+    /// `promise` being the one it settles) and `"resolve"` (a promise
+    /// settled). Not reported: the internal promises of `await` and of
+    /// async functions. A throw from the hook is ignored; the hook's own
+    /// promise operations are not reported to it.
+    pub fn set_promise_hook(&mut self, hook: Option<NanBox>) {
+        let idx = hook.map(|f| self.interp.realm.persist(f));
+        if let Some(old) = core::mem::replace(&mut self.interp.promise_hook, idx) {
+            self.interp.realm.release_persistent(old);
+        }
+    }
+
     /// Creates a **deferred** promise for async host work: returns the promise to
     /// hand back to JS, plus a `token` the host settles later from a timer/IO
     /// completion via [`Interp::resolve_deferred`] / [`Interp::reject_deferred`].
@@ -1301,6 +1341,8 @@ struct Job {
     /// A foreign capability's `(resolve, reject)` that receives the outcome
     /// in place of `result` (see [`crate::cell::Reaction::cap`]).
     cap: Option<(NanBox, NanBox)>,
+    /// The async context the job runs in (see [`Interp::async_context`]).
+    ctx: NanBox,
 }
 
 /// A pending `setTimeout` / `setInterval` callback.
@@ -3443,6 +3485,10 @@ impl Interp {
             in_field_initializer: false,
             eval_param_names: None,
             microtasks: alloc::collections::VecDeque::new(),
+            async_context: NanBox::undefined(),
+            async_saved: Vec::new(),
+            promise_hook: None,
+            in_promise_hook: false,
             rejection_tracker: None,
             async_batch: false,
             async_batch_gc: false,
@@ -6210,6 +6256,27 @@ impl Interp {
     /// Releases a persistent handle so its value is no longer a GC root.
     pub fn release_persistent(&mut self, idx: u32) {
         self.realm.release_persistent(idx);
+    }
+
+    /// The host's **async context**: an opaque value the engine carries
+    /// across promise jobs, for a host's `AsyncLocalStorage`. Every promise
+    /// reaction (`then`, `await`, a thenable's adoption, `queueMicrotask`)
+    /// captures the value current when it is registered, and its job runs
+    /// with that value current, the one around it coming back after. The
+    /// engine never looks inside it; `undefined` (the default) is "none".
+    /// Rooted while current or captured.
+    ///
+    /// A host scheduling callbacks of its own (timers, I/O) captures and
+    /// restores it the same way.
+    #[must_use]
+    pub fn async_context(&self) -> NanBox {
+        self.async_context
+    }
+
+    /// Makes `ctx` the current async context (see
+    /// [`async_context`](Self::async_context)).
+    pub fn set_async_context(&mut self, ctx: NanBox) {
+        self.async_context = ctx;
     }
 
     /// Turns the engine's HostPromiseRejectionTracker on or off. While on, a
@@ -11094,7 +11161,11 @@ impl crate::nbvm::VmHost for Interp {
     }
 
     fn pop_job(&mut self) {
-        self.microtasks.pop_front();
+        // (The job runs now, in its context: the drain restores the outer
+        // one after the job that ran this batch.)
+        if let Some(job) = self.microtasks.pop_front() {
+            self.async_context = job.ctx;
+        }
     }
 
     fn batch_queue_empty(&self, table: &crate::nbvm::FnTable) -> bool {
@@ -11130,6 +11201,7 @@ impl crate::nbvm::VmHost for Interp {
                 resume,
                 thenable: None,
                 cap: None,
+                ctx: self.async_context,
             });
             return Ok(());
         }

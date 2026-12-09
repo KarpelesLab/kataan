@@ -1629,7 +1629,7 @@ fn install_jobs(interp: &mut Interp, h: crate::heap::Handle) {
             };
             let job = prep(cx, rest)?;
             let cb = cx.persist(cb);
-            super::timers::spawn_blocking(job, move |cx, out| {
+            super::timers::spawn_blocking_in(cx, job, move |cx, out| {
                 let r = out_to_js(cx, out);
                 let f = cx.persistent(cb);
                 cx.release_persistent(cb);
@@ -1953,7 +1953,7 @@ fn p_watch(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         return Err(sys_error(cx, &e, "watch", Some(&p), None));
     };
     let lst = cx.persist(listener);
-    let sender = super::timers::open_source(move |cx, ev| match ev {
+    let sender = super::timers::open_source_in(cx, move |cx, ev| match ev {
         super::timers::SourceEvent::Data(b) => {
             let Ok(events) = b.downcast::<Vec<(&'static str, String)>>() else {
                 return Ok(());
@@ -2017,7 +2017,7 @@ fn p_watch_file(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let mut prev = stat_of(&p);
     // What the JS listener gets: the current and previous stat arrays.
     type Change = (Option<StatRaw>, Option<StatRaw>);
-    let sender = super::timers::open_source(move |cx, ev| match ev {
+    let sender = super::timers::open_source_in(cx, move |cx, ev| match ev {
         super::timers::SourceEvent::Data(b) => {
             let Ok(change) = b.downcast::<Change>() else {
                 return Ok(());
