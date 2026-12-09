@@ -29,7 +29,8 @@
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 use compcol::{
     Decoder as _, Encoder as _, Error, Flush, Progress, Status, brotli, deflate, gzip, zlib,
@@ -80,7 +81,55 @@ enum Enc {
     Raw(Box<deflate::Encoder>),
     Zlib(Box<zlib::Encoder>),
     Gzip(Box<gzip::Encoder>),
-    Brotli(Box<brotli::Encoder>),
+    Brotli(BrotliEnc),
+}
+
+/// A brotli encoder, held on the thread that made it (the loop thread): its
+/// `compcol` type keeps `Rc` caches, so it is not `Send`, while every other
+/// codec is, and an [`Engine`] goes to the I/O pool for an asynchronous
+/// write. The engine holds only the encoder's key in this thread's table;
+/// `write_async` runs a brotli-encoding engine's work on the loop thread.
+struct BrotliEnc(u64);
+
+std::thread_local! {
+    static BROTLI_ENCODERS: RefCell<(u64, HashMap<u64, Box<brotli::Encoder>>)> =
+        RefCell::new((0, HashMap::new()));
+}
+
+impl BrotliEnc {
+    fn new(enc: brotli::Encoder) -> Self {
+        BROTLI_ENCODERS.with(|t| {
+            let mut t = t.borrow_mut();
+            t.0 += 1;
+            let id = t.0;
+            t.1.insert(id, Box::new(enc));
+            Self(id)
+        })
+    }
+
+    /// Runs `f` on the encoder. (Only ever called on the thread that made
+    /// it: `write_async` keeps brotli-encoding engines on the loop thread.)
+    fn with<R>(&self, f: impl FnOnce(&mut brotli::Encoder) -> R) -> R {
+        BROTLI_ENCODERS.with(|t| {
+            let mut t = t.borrow_mut();
+            let e = t
+                .1
+                .get_mut(&self.0)
+                .expect("a brotli encoder used off the thread that made it");
+            f(e)
+        })
+    }
+}
+
+impl Drop for BrotliEnc {
+    fn drop(&mut self) {
+        // (At thread exit the table may already be gone.)
+        let _ = BROTLI_ENCODERS.try_with(|t| {
+            if let Ok(mut t) = t.try_borrow_mut() {
+                t.1.remove(&self.0);
+            }
+        });
+    }
 }
 
 enum Dec {
@@ -168,11 +217,11 @@ impl Config {
             GZIP => Codec::Enc(Enc::Gzip(Box::new(gzip::Encoder::with_deflate_config(
                 self.deflate(),
             )))),
-            BROTLI_ENCODE => Codec::Enc(Enc::Brotli(Box::new(brotli::Encoder::with_config(
-                brotli::EncoderConfig {
+            BROTLI_ENCODE => Codec::Enc(Enc::Brotli(BrotliEnc::new(
+                brotli::Encoder::with_config(brotli::EncoderConfig {
                     quality: self.quality.min(MAX_BROTLI_QUALITY),
-                },
-            )))),
+                }),
+            ))),
             INFLATE => Codec::Dec(Dec::Zlib(zlib::Decoder::new())),
             GUNZIP => Codec::Dec(Dec::Gzip(gzip_decoder())),
             INFLATERAW => {
@@ -276,7 +325,7 @@ macro_rules! with_enc {
             Enc::Raw($e) => $body,
             Enc::Zlib($e) => $body,
             Enc::Gzip($e) => $body,
-            Enc::Brotli($e) => $body,
+            Enc::Brotli(b) => b.with(|$e| $body),
         }
     };
 }
@@ -569,7 +618,7 @@ fn encode(enc: &mut Enc, mut input: &[u8], flush: u8, out: &mut Out) -> Result<(
                     Z_FULL_FLUSH => e.flush(buf, Flush::Full),
                     _ => e.flush(buf, Flush::Sync),
                 }),
-                Enc::Brotli(e) => out.step(|buf| e.flush(buf, Flush::Sync)),
+                Enc::Brotli(b) => b.with(|e| out.step(|buf| e.flush(buf, Flush::Sync))),
             }?
             .map_err(enc_err)?;
             if st != Status::OutputFull || (p.written == 0 && p.consumed == 0) {
@@ -663,7 +712,22 @@ fn small(cx: &mut Ctx<'_>, v: NanBox) -> Result<u8, NanBox> {
     })
 }
 
-type Slot = RefCell<Option<Engine>>;
+/// An engine object's native state. While an asynchronous write runs, the
+/// engine is out on the I/O pool (`engine` is `None`, `busy` is set); a
+/// `close` meanwhile marks the slot `closed`, and the engine is dropped when
+/// it comes back instead of going back in.
+#[derive(Default)]
+struct Slot {
+    engine: RefCell<Option<Engine>>,
+    busy: Cell<bool>,
+    closed: Cell<bool>,
+    /// What `params` asked for while the engine was out, applied when it
+    /// comes back.
+    deferred: RefCell<Vec<Box<dyn FnOnce(&mut Engine)>>>,
+    /// A `reset` while the engine was out: the stream restarts when it comes
+    /// back, and that write's output is dropped with the old stream.
+    reset: Cell<bool>,
+}
 
 fn closed(cx: &mut Ctx<'_>) -> NanBox {
     cx.error("zlib binding closed")
@@ -692,7 +756,13 @@ fn create(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
         return Err(cx.type_error("bad zlib mode"));
     }
     let o = cx.new_object();
-    cx.set_native_state::<Slot>(o, RefCell::new(Some(Engine::new(cfg))));
+    cx.set_native_state::<Slot>(
+        o,
+        Slot {
+            engine: RefCell::new(Some(Engine::new(cfg))),
+            ..Slot::default()
+        },
+    );
     Ok(o)
 }
 
@@ -710,7 +780,7 @@ fn write(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let Some(slot) = cx.native_state::<Slot>(h) else {
         return Err(closed(cx));
     };
-    let mut guard = slot.borrow_mut();
+    let mut guard = slot.engine.borrow_mut();
     let Some(engine) = guard.as_mut() else {
         drop(guard);
         return Err(closed(cx));
@@ -719,18 +789,107 @@ fn write(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     drop(guard);
     match r {
         None => Err(cx.type_error("zlib: the chunk must be a Buffer")),
-        Some(Ok(out)) => Ok(cx.new_uint8_array(out)),
-        Some(Err(ZErr(msg, code, errno))) => {
+        Some(r) => Ok(write_result(cx, r)),
+    }
+}
+
+/// What `write` returns for `r`: the output, or `[message, code, errno]`.
+fn write_result(cx: &mut Ctx<'_>, r: Result<Vec<u8>, ZErr>) -> NanBox {
+    match r {
+        Ok(out) => cx.new_uint8_array(out),
+        Err(ZErr(msg, code, errno)) => {
             let parts = alloc::vec![cx.string(msg), cx.string(code), cx.number(f64::from(errno))];
-            Ok(cx.new_array(parts))
+            cx.new_array(parts)
         }
     }
 }
 
-/// Runs `f` on the engine `h`.
-fn with_engine(cx: &mut Ctx<'_>, h: NanBox, f: impl FnOnce(&mut Engine)) -> R {
+/// `writeAsync(engine, bytes, flush, limit, cb)`: `write` on the host's I/O
+/// pool, as Node runs its zlib work on the libuv thread pool, so a large
+/// chunk does not hold up the event loop; `cb` gets what `write` returns,
+/// on the loop thread, in the async context current now. The engine is
+/// out of its object meanwhile: another write or a reset fails, a close
+/// drops the engine once it comes back.
+#[cfg(feature = "std")]
+fn write_async(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
+    let flush = small(cx, arg(a, 2))?;
+    let limit = cx.to_number(arg(a, 3))?;
+    let limit = if limit.is_finite() && limit >= 0.0 {
+        limit as usize
+    } else {
+        usize::MAX
+    };
+    let (h, chunk, cb) = (arg(a, 0), arg(a, 1), arg(a, 4));
+    if !cx.is_callable(cb) {
+        return Err(cx.type_error("zlib: the callback must be a function"));
+    }
+    let Some(bytes) = cx.copy_bytes(chunk) else {
+        return Err(cx.type_error("zlib: the chunk must be a Buffer"));
+    };
+    let taken = cx.native_state::<Slot>(h).and_then(|slot| {
+        let e = slot.engine.borrow_mut().take();
+        if e.is_some() {
+            slot.busy.set(true);
+        }
+        e
+    });
+    let Some(mut engine) = taken else {
+        return Err(closed(cx));
+    };
+    let h_slot = cx.persist(h);
+    let cb_slot = cx.persist(cb);
+    // (A brotli encoder cannot work off this thread: its work runs here,
+    // and the engine and its result go through the pool all the same, so
+    // its callback comes in the same order.)
+    let here = matches!(engine.codec, Codec::Enc(Enc::Brotli(_)));
+    let done_here = here.then(|| engine.write(&bytes, flush, limit));
+    let work = move || {
+        let r = match done_here {
+            Some(r) => r,
+            None => engine.write(&bytes, flush, limit),
+        };
+        (engine, r)
+    };
+    super::timers::spawn_blocking_in(
+        cx,
+        work,
+        move |cx, (engine, r)| {
+            let h = cx.persistent(h_slot);
+            cx.release_persistent(h_slot);
+            let f = cx.persistent(cb_slot);
+            cx.release_persistent(cb_slot);
+            let mut r = r;
+            if let Some(slot) = cx.native_state::<Slot>(h) {
+                slot.busy.set(false);
+                let deferred = core::mem::take(&mut *slot.deferred.borrow_mut());
+                if !slot.closed.get() {
+                    let mut engine = engine;
+                    if slot.reset.replace(false) {
+                        engine.reset();
+                        r = Ok(Vec::new());
+                    }
+                    for f in deferred {
+                        f(&mut engine);
+                    }
+                    *slot.engine.borrow_mut() = Some(engine);
+                }
+            }
+            let v = write_result(cx, r);
+            cx.call(f, NanBox::undefined(), &[v]).map(|_| ())
+        },
+    );
+    Ok(NanBox::undefined())
+}
+
+/// Runs `f` on the engine `h` (once it is back, while an asynchronous write
+/// has it).
+fn with_engine(cx: &mut Ctx<'_>, h: NanBox, f: impl FnOnce(&mut Engine) + 'static) -> R {
     let ok = match cx.native_state::<Slot>(h) {
-        Some(slot) => match slot.borrow_mut().as_mut() {
+        Some(slot) if slot.busy.get() && !slot.closed.get() => {
+            slot.deferred.borrow_mut().push(Box::new(f));
+            true
+        }
+        Some(slot) => match slot.engine.borrow_mut().as_mut() {
             Some(e) => {
                 f(e);
                 true
@@ -754,16 +913,24 @@ fn params(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
         small(cx, arg(a, 1))?
     };
     let strat = small(cx, arg(a, 2))?;
-    with_engine(cx, arg(a, 0), |e| e.params(level, strat))
+    with_engine(cx, arg(a, 0), move |e| e.params(level, strat))
 }
 
 fn reset(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
+    if let Some(slot) = cx.native_state::<Slot>(arg(a, 0))
+        && slot.busy.get()
+        && !slot.closed.get()
+    {
+        slot.reset.set(true);
+        return Ok(NanBox::undefined());
+    }
     with_engine(cx, arg(a, 0), Engine::reset)
 }
 
 fn close(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     if let Some(slot) = cx.native_state::<Slot>(arg(a, 0)) {
-        slot.borrow_mut().take();
+        slot.closed.set(true);
+        slot.engine.borrow_mut().take();
     }
     Ok(NanBox::undefined())
 }
@@ -802,6 +969,11 @@ pub(super) fn install(cx: &mut Ctx<'_>, h: Handle) {
     for (name, f) in prims {
         let v = cx.register_fn(name, 0, move |cx, _t, args| f(cx, args));
         cx.set(obj, name, v);
+    }
+    #[cfg(feature = "std")]
+    {
+        let v = cx.register_fn("writeAsync", 5, |cx, _t, args| write_async(cx, args));
+        cx.set(obj, "writeAsync", v);
     }
     cx.set(NanBox::handle(h.to_raw()), "zlib", obj);
 }

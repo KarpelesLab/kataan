@@ -4,11 +4,13 @@
 // bindings persist between inputs; an input that needs top-level `await`
 // is rewritten by `h.replAwait` to run in an async function.
 //
+// Unless `useGlobal` is set (as the `kataan` CLI's REPL sets it, like
+// Node's), inputs run in a `node:vm` context of their own: a fresh realm
+// whose global gets the main global's non-built-in properties (`process`,
+// `Buffer`, the timers, …), a `console` writing to the REPL's output,
+// `require` / `module` and the builtin modules; `.clear` replaces it.
+//
 // Differences from Node:
-//   - there is no `vm` context: code always runs in the global scope
-//     (`server.context === globalThis`, whatever `useGlobal` says), so
-//     `.clear` resets the REPL's state and emits 'reset' but cannot drop
-//     the bindings earlier inputs made;
 //   - lines that arrive while an input is still being evaluated (one
 //     awaiting at its top level) wait for it, where Node evaluates them
 //     meanwhile and prints their results first;
@@ -82,9 +84,11 @@ function isRecoverable(e, code) {
   return false;
 }
 
-// Runs `code` as a global Script; `cb(err, value)`.
+// Runs `code` as a global Script (in `context` when it is a vm context);
+// `cb(err, value)`.
 function defaultEval(code, context, file, cb) {
   var self = this;
+  var where = context !== g && context !== null && typeof context === "object" ? context : null;
   var src = code, wrapped = false;
   // `{ a: 1 }` is an object literal, not a block, when it parses as one.
   if (/^\s*\{/.test(src) && /\}\s*$/.test(src) && !/;\s*$/.test(src)) {
@@ -96,7 +100,7 @@ function defaultEval(code, context, file, cb) {
   var result;
   for (;;) {
     try {
-      result = h.replRun(prefix + src, file);
+      result = h.replRun(prefix + src, file, where);
     } catch (e) {
       if (e instanceof SyntaxError && typeof e.replStart === "number") {
         if (wrapped) { wrapped = false; src = code; continue; }
@@ -108,7 +112,7 @@ function defaultEval(code, context, file, cb) {
           } else if (rewritten !== null) {
             var p;
             try {
-              p = h.replRun(rewritten, file);
+              p = h.replRun(rewritten, file, where);
             } catch (e2) { cb(thrown(e2)); return; }
             Promise.resolve(p).then(function (r) { cb(null, r ? r.value : undefined); }, function (e3) { cb(thrown(e3)); });
             return;
@@ -223,7 +227,33 @@ function REPLServer(prompt, stream, evalFn, useGlobal, ignoreUndefined, replMode
 Object.setPrototypeOf(REPLServer.prototype, Interface.prototype);
 Object.setPrototypeOf(REPLServer, Interface);
 
-REPLServer.prototype.createContext = function createContext() { return g; };
+// The names a fresh vm context's global already has (its own built-ins),
+// which a REPL context does not take from the main global.
+var contextBuiltins = null;
+function vm() { return cjs.builtin("vm"); }
+
+REPLServer.prototype.createContext = function createContext() {
+  if (this.useGlobal) return g;
+  var ctx = vm().createContext();
+  if (contextBuiltins === null) {
+    contextBuiltins = new Set(vm().runInContext("Object.getOwnPropertyNames(globalThis)", ctx));
+  }
+  var names = Object.getOwnPropertyNames(g);
+  for (var i = 0; i < names.length; i++) {
+    var name = names[i];
+    if (contextBuiltins.has(name)) continue;
+    var d = Object.getOwnPropertyDescriptor(g, name);
+    if (d) Object.defineProperty(ctx, name, d);
+  }
+  ctx.global = ctx;
+  var Console = cjs.builtin("console").Console;
+  Object.defineProperty(ctx, "console", { configurable: true, writable: true, value: new Console(this.output) });
+  // (Its own `require` / `module`, made below.)
+  delete ctx.require;
+  delete ctx.module;
+  delete ctx.exports;
+  return ctx;
+};
 
 // Points the REPL at a fresh state: `_` / `_error`, `require`, the builtin
 // modules as globals. (`quiet`: the constructor's own call, no 'reset'.)

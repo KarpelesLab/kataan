@@ -1,0 +1,11 @@
+gzip: null true store: gzip-store
+gunzip: null true store: gzip-store
+concurrent: 0=100000 1=200000 2=300000 3=400000 4=500000 5=600000 6=700000 7=800000
+maxOutputLength: ERR_BUFFER_TOO_LARGE Cannot create a Buffer larger than 100 bytes
+bad input: Z_DATA_ERROR -3 incorrect header check
+destroyed mid-write: close, data events 0
+reset mid-write: "after reset"
+brotliCompress: null true
+brotliDecompress: null true
+brotli stream: true
+stream events: data 16384, data 16384, data 7232, end callback, finish, end, close

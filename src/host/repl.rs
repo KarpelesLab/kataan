@@ -19,9 +19,11 @@ fn str_arg(cx: &mut Ctx<'_>, args: &[NanBox], i: usize) -> Result<String, NanBox
     cx.to_string(args.get(i).copied().unwrap_or(NanBox::undefined()))
 }
 
-/// `replRun(source, name)` — parses `source` as a Script and runs it in the
-/// global scope (its stack frames show `name`); returns its completion
-/// value. A parse failure throws a `SyntaxError` carrying `replStart` /
+/// `replRun(source, name, context)` — parses `source` as a Script and runs
+/// it in the global scope (its stack frames show `name`): the main realm's,
+/// or the `node:vm` context `context`'s when it is one (a REPL that does not
+/// use the global); returns its completion value. A parse failure throws a
+/// (main-realm) `SyntaxError` carrying `replStart` /
 /// `replEnd` (the failure's byte span in `source`) and `replAtEnd`
 /// (whether it is at the end of the input: more input may complete it).
 fn repl_run(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
@@ -34,6 +36,23 @@ fn repl_run(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     // (Leaked: functions the input defines keep pointing into it.)
     let program: &'static crate::ast::Program =
         alloc::boxed::Box::leak(alloc::boxed::Box::new(program));
+    let context = args
+        .get(2)
+        .copied()
+        .filter(|v| cx.is_object(*v))
+        .and_then(|v| v.as_handle());
+    if let Some(h) = context {
+        let interp = cx.interp_mut();
+        let Some(realm) = interp.vm_context_realm(Handle::from_raw(h)) else {
+            return Err(cx.type_error("repl: not a vm context"));
+        };
+        // (It holds no heap value across the run, which may collect.)
+        return match interp.vm_run_script(program, &name, 0, Some(realm)) {
+            Ok(v) => Ok(v),
+            Err(ExecError::Throw(v)) => Err(v),
+            Err(e) => Err(cx.interp_mut().exec_error_value(e)),
+        };
+    }
     let interp = cx.interp_mut();
     let pending = interp.script_origin.take();
     interp.set_script_name(&name);
@@ -226,7 +245,7 @@ fn repl_await(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 /// Adds the REPL primitives to the registry's host object `h`.
 pub(super) fn install(cx: &mut Ctx<'_>, h: Handle) {
     let h = NanBox::handle(h.to_raw());
-    let run = cx.register_rooted_fn("replRun", 2, false, |cx, _t, args| repl_run(cx, args));
+    let run = cx.register_rooted_fn("replRun", 3, false, |cx, _t, args| repl_run(cx, args));
     cx.set(h, "replRun", run);
     let aw = cx.register_fn("replAwait", 1, |cx, _t, args| repl_await(cx, args));
     cx.set(h, "replAwait", aw);

@@ -212,6 +212,7 @@ function ZlibBase(opts, mode, handle, defaults) {
   this._defaultFullFlushFlag = defaults[2];
   this._info = opts && opts.info;
   this._maxOutputLength = maxOutputLength;
+  this.on("prefinish", flushOnPrefinish);
 }
 inherit(ZlibBase, Transform);
 
@@ -241,9 +242,19 @@ ZlibBase.prototype._flush = function (cb) {
   this._processChunk(Buf.alloc(0), this._finishFlushFlag, cb);
 };
 
-ZlibBase.prototype._final = function (cb) {
-  Transform.prototype._final.call(this, cb);
-};
+// The writable side finishes at once; the finishing flush runs after, on
+// 'prefinish' (so 'finish' comes before the last output and 'end', as in
+// Node, now that the flush completes asynchronously).
+ZlibBase.prototype._final = function (cb) { cb(); };
+function flushOnPrefinish() {
+  var self = this;
+  if (this.destroyed) return;
+  this._flush(function (err, data) {
+    if (err) { self.destroy(err); return; }
+    if (data !== undefined && data !== null) self.push(data);
+    self.push(null);
+  });
+}
 
 var flushBuffers = {};
 function flushBuffer(kind) {
@@ -293,28 +304,32 @@ function nativeFlush(self, flag) {
   return self._brotli ? BROTLI_FLUSH[flag] || 0 : flag;
 }
 
-// Runs one chunk through the engine; with `cb` (the stream path) pushes the
-// output in `chunkSize` pieces, without it returns the whole output.
+// Runs one chunk through the engine; with `cb` (the stream path) on the I/O
+// pool (as Node runs it on its thread pool), then pushes the output in
+// `chunkSize` pieces; without it at once, returning the whole output.
 ZlibBase.prototype._processChunk = function (chunk, flushFlag, cb) {
   if (typeof cb === "function") {
     if (!this._handle) { process.nextTick(cb); return; }
-    var r = Z.write(this._handle, chunk, nativeFlush(this, flushFlag), Infinity);
-    if (Array.isArray(r)) {
-      var err = zlibError(r);
-      this[kError] = err;
-      Z.close(this._handle);
-      this._handle = null;
-      cb(err);
-      return;
-    }
-    this.bytesWritten += chunk.byteLength;
-    var out = asBuffer(r), n = out.length, size = this._chunkSize;
-    if (n <= size) {
-      if (n > 0) this.push(out);
-    } else {
-      for (var i = 0; i < n; i += size) this.push(out.subarray(i, Math.min(n, i + size)));
-    }
-    cb();
+    var self = this;
+    Z.writeAsync(this._handle, chunk, nativeFlush(this, flushFlag), Infinity, function (r) {
+      // (Destroyed meanwhile: the output is dropped.)
+      if (self.destroyed || !self._handle) { cb(); return; }
+      if (Array.isArray(r)) {
+        var err = zlibError(r);
+        self[kError] = err;
+        closeEngine(self);
+        cb(err);
+        return;
+      }
+      self.bytesWritten += chunk.byteLength;
+      var out = asBuffer(r), n = out.length, size = self._chunkSize;
+      if (n <= size) {
+        if (n > 0) self.push(out);
+      } else {
+        for (var i = 0; i < n; i += size) self.push(out.subarray(i, Math.min(n, i + size)));
+      }
+      cb();
+    });
     return;
   }
   return processChunkSync(this, chunk, flushFlag);
@@ -477,13 +492,16 @@ function zlibBuffer(engine, buffer, callback) {
   else if (ArrayBuffer.isView(buffer)) input = buffer;
   else if (isAnyArrayBuffer(buffer)) input = Buf.from(buffer);
   else throw argType("chunk", "of type string or an instance of Buffer, TypedArray, or DataView", buffer);
-  setImmediate(function () {
+  // (On the I/O pool, as Node runs it on its thread pool.)
+  var max = engine._maxOutputLength;
+  Z.writeAsync(engine._handle, input, nativeFlush(engine, engine._finishFlushFlag), max, function (r) {
     var out, err = null;
-    try {
-      out = engine._processChunk(input, engine._finishFlushFlag);
-    } catch (e) {
-      err = e;
+    if (Array.isArray(r)) err = r[1] === "ERR_BUFFER_TOO_LARGE" ? tooLarge(max) : zlibError(r);
+    else {
+      engine.bytesWritten += input.byteLength;
+      out = asBuffer(r);
     }
+    closeEngine(engine);
     engine.destroy();
     if (err) callback(err);
     else if (engine._info) callback(null, { buffer: out, engine: engine });

@@ -59,6 +59,15 @@ fn check(rel: &str) {
     }
 }
 
+/// The asynchronous forms, which run on the I/O pool: large round trips,
+/// concurrent calls, the async context in their callbacks, errors, a stream
+/// destroyed or reset with a write in flight, brotli, a stream's event
+/// order ('finish' before the last output and 'end').
+#[test]
+fn async_forms_on_the_pool() {
+    check("async.js");
+}
+
 /// Exports, constants, codes, legacy names, classes, stream internals,
 /// `crc32`, `flush` / `params` / `reset` / `close`, `bytesWritten`, `info`.
 #[test]
