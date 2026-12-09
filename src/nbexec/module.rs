@@ -548,12 +548,6 @@ pub struct ModuleRegistry {
 type VmEnv = (Scope, Rc<BTreeMap<String, (Scope, String)>>);
 
 impl ModuleRegistry {
-    /// Whether no module has been loaded into this registry — the GC safepoint's
-    /// "no module graph is live" check (see `nbexec::gc`).
-    pub(crate) fn is_empty(&self) -> bool {
-        self.records.is_empty()
-    }
-
     pub(crate) fn new() -> Self {
         Self {
             records: BTreeMap::new(),
@@ -580,6 +574,51 @@ impl ModuleRegistry {
         match (table, &self.vm_table) {
             (Some(t), Some(m)) if m.len() > t.len() => Some(m.clone()),
             (t, _) => t,
+        }
+    }
+
+    /// Whether a module graph walk (`Evaluate()`) is running: its Rust frames
+    /// hold module state no collection may run under (see `nbexec::gc`).
+    pub(crate) fn evaluating(&self) -> bool {
+        self.evaluating_depth > 0
+    }
+
+    /// Every handle the loaded modules keep alive, for a collection outside
+    /// any `Evaluate()` (see `nbexec::gc`): each module environment's
+    /// bindings (walked whole, minor collections included: a module scope's
+    /// write log is not relied on), the environments its import aliases
+    /// read, its namespace objects, `import.meta`, a captured evaluation
+    /// error, a synthetic module's value, a module source and the
+    /// top-level capability. Records are never removed, so a module, once
+    /// loaded, keeps all of it for good.
+    pub(crate) fn gc_roots(&self, out: &mut Vec<crate::heap::Handle>) {
+        let push = |out: &mut Vec<crate::heap::Handle>, v: Option<NanBox>| {
+            if let Some(raw) = v.and_then(|v| v.as_handle()) {
+                out.push(crate::heap::Handle::from_raw(raw));
+            }
+        };
+        for r in self.records.values() {
+            r.scope.for_each_handle(&mut |h| out.push(h));
+            for (s, _) in r.import_aliases.values() {
+                s.for_each_handle(&mut |h| out.push(h));
+            }
+            for v in [
+                r.namespace,
+                r.deferred_namespace,
+                r.meta,
+                r.eval_error,
+                r.module_source,
+                r.default_value,
+            ] {
+                push(out, v);
+            }
+            out.extend(r.top_level_capability);
+        }
+        for (scope, aliases) in self.vm_envs.iter().flatten() {
+            scope.for_each_handle(&mut |h| out.push(h));
+            for (s, _) in aliases.values() {
+                s.for_each_handle(&mut |h| out.push(h));
+            }
         }
     }
 }
@@ -639,8 +678,17 @@ impl Interp {
         let promise = self.evaluate_module(entry_key);
         // Drain microtasks/timers so the graph's top-level `await`s (and any
         // trailing reactions) run — the entry's evaluation promise only settles
-        // once the whole graph has completed.
-        let _ = self.run_event_loop();
+        // once the whole graph has completed. As the outermost entry (no VM
+        // activation or host call below), the loop collects between jobs
+        // (the module graph is rooted once `Evaluate()` returned), holding
+        // the graph's promise.
+        let outermost = self.realm.vm_total_depth == 0 && self.realm.host_roots.host_calls == 0;
+        let keep: Vec<NanBox> = promise.iter().map(|p| NanBox::handle(p.to_raw())).collect();
+        let _ = if outermost {
+            self.run_event_loop_collecting(&keep)
+        } else {
+            self.run_event_loop()
+        };
         let promise = promise?;
         // A rejected top-level capability is the graph's evaluation error.
         if let Some(st) = self.realm.promise_state(promise)

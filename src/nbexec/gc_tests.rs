@@ -1612,3 +1612,66 @@ fn unreachable_shadow_realms_are_freed() {
     }
 }
 
+// --- module graphs ---
+
+/// An in-memory module host: specifiers are keys.
+#[cfg(all(feature = "module", feature = "std"))]
+struct MemModules(alloc::collections::BTreeMap<String, String>);
+
+#[cfg(all(feature = "module", feature = "std"))]
+impl crate::nbexec::module::ModuleHost for MemModules {
+    fn resolve(&self, specifier: &str, _referrer: Option<&str>) -> Result<String, String> {
+        Ok(String::from(specifier))
+    }
+    fn load(&self, key: &str) -> Result<String, String> {
+        self.0
+            .get(key)
+            .cloned()
+            .ok_or_else(|| format!("no module {key}"))
+    }
+}
+
+/// A module graph no longer stops collection for good: once `Evaluate()`
+/// returned, the event loop collects — here inside an async function of the
+/// module churning between `await`s (400k objects) — and the module state
+/// survives: its bindings and an imported module's (live bindings
+/// included), a namespace object, `import.meta`, objects the module keeps.
+/// (The module bodies themselves, run by `Evaluate()`, do not collect yet.)
+#[cfg(all(feature = "module", feature = "std"))]
+#[test]
+fn a_module_graph_collects_once_evaluated() {
+    let lib = "export let count = 0;
+               export const box = { tag: 'lib', list: [1, 2] };
+               export function bump() { count++; return { n: count }; }";
+    let main = "import { box, bump, count } from 'lib.mjs';
+                import * as ns from 'lib.mjs';
+                const meta = import.meta;
+                const kept = { deep: [bump()] };
+                async function churn() {
+                  for (let r = 0; r < 40; r++) {
+                    await null;
+                    for (let i = 0; i < 10000; i++) { let t = { i: i }; }
+                  }
+                  return [box.tag, box.list.join('-'), kept.deep[0].n, bump().n, count,
+                          ns.count, ns.box === box, typeof meta].join();
+                }
+                churn().then(function (v) { globalThis.result = v; });";
+    let host = MemModules(
+        [("lib.mjs", lib), ("main.mjs", main)]
+            .into_iter()
+            .map(|(k, v)| (String::from(k), String::from(v)))
+            .collect(),
+    );
+    let mut interp = Interp::new();
+    interp.run_module("main.mjs", &host).expect("module");
+    let peak = interp.realm().heap_high_water();
+    assert_eq!(
+        run_on(&mut interp, "globalThis.result"),
+        "lib,1-2,1,2,2,2,true,object"
+    );
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+    assert!(
+        verifying() || peak < 200_000,
+        "{peak} objects at once: the module's event loop did not collect"
+    );
+}
