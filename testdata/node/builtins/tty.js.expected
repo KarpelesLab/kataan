@@ -1,0 +1,15 @@
+ReadStream,WriteStream,isatty true
+false false false false false false false
+undefined undefined false undefined
+setRawMode
+isTTY,getColorDepth,hasColors,_refreshSize,cursorTo,moveCursor,clearLine,clearScreenDown,getWindowSize
+2 1 true
+RangeError ERR_INVALID_FD "fd" must be a positive integer: -1
+RangeError ERR_INVALID_FD "fd" must be a positive integer: 1.5
+4,4,4,1,1,8,24,24,1,1,1
+false true true false true
+RangeError ERR_OUT_OF_RANGE The value of "count" is out of range. It must be >= 2 && <= 9007199254740991. Received 1
+RangeError ERR_OUT_OF_RANGE The value of "count" is out of range. It must be an integer. Received 1.5
+TypeError ERR_INVALID_ARG_TYPE The "count" argument must be of type number. Received type string ('16')
+"\u001b[4G\u001b[5;4H\u001b[2D\u001b[5B\u001b[2C\u001b[1A\u001b[1K\u001b[0K\u001b[2K\u001b[0J"
+[80,24]

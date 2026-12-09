@@ -1535,7 +1535,8 @@ fn install_console(interp: &mut Interp) {
     // The printing methods (log/info/warn/error/debug) share Node's
     // `formatWithOptions` (src/host/inspect.rs) and emit via the persisted
     // native logger.
-    for name in ["log", "info", "warn", "error", "debug"] {
+    // (`dirxml` logs its arguments, as Node's does.)
+    for name in ["log", "info", "warn", "error", "debug", "dirxml"] {
         let st = state.clone();
         let to_err = matches!(name, "warn" | "error");
         add_method(interp, console, name, 0, move |cx, _this, args| {
@@ -1544,6 +1545,15 @@ fn install_console(interp: &mut Interp) {
             Ok(NanBox::undefined())
         });
     }
+
+    // clear() — on a terminal stdout, the cursor home and the screen below
+    // erased (Node's `cursorTo(0, 0)` + `clearScreenDown`); else nothing.
+    add_method(interp, console, "clear", 0, |_cx, _this, _args| {
+        if super::stdio::is_streaming() && super::stdio::stdout_is_tty() {
+            super::stdio::write_stdout(b"\x1b[1;1H\x1b[0J");
+        }
+        Ok(NanBox::undefined())
+    });
 
     // dir(obj, options) — `inspect` without custom inspectors.
     let st = state.clone();

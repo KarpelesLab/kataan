@@ -81,7 +81,7 @@ pub type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
 
 /// The lazy modules (see the module docs). A test checks each export list
 /// against what the module returns.
-pub const LAZY: [LazyLib; 33] = [
+pub const LAZY: [LazyLib; 40] = [
     (
         "string_decoder",
         STRING_DECODER_JS,
@@ -725,6 +725,124 @@ pub const LAZY: [LazyLib; 33] = [
         &["createTracing", "getEnabledCategories"],
         false,
     ),
+    (
+        "console",
+        include_str!("js/console.js"),
+        CONSOLE_EXPORTS,
+        false,
+    ),
+    (
+        "constants",
+        include_str!("js/constants.js"),
+        super::osconst::CONSTANTS_EXPORTS,
+        false,
+    ),
+    (
+        "punycode",
+        include_str!("js/punycode.js"),
+        &[
+            "decode",
+            "encode",
+            "toASCII",
+            "toUnicode",
+            "ucs2",
+            "version",
+        ],
+        false,
+    ),
+    (
+        "stream/consumers",
+        include_str!("js/stream_consumers.js"),
+        &["arrayBuffer", "blob", "buffer", "json", "text"],
+        false,
+    ),
+    ("stream/web", STREAM_WEB_JS, STREAM_WEB_EXPORTS, false),
+    (
+        "tty",
+        include_str!("js/tty.js"),
+        &["ReadStream", "WriteStream", "isatty"],
+        false,
+    ),
+    ("v8", include_str!("js/v8.js"), V8_EXPORTS, false),
+];
+
+/// The export names of `node:console` (the global `console`'s keys).
+const CONSOLE_EXPORTS: &[&str] = &[
+    "Console",
+    "assert",
+    "clear",
+    "count",
+    "countReset",
+    "debug",
+    "dir",
+    "dirxml",
+    "error",
+    "group",
+    "groupCollapsed",
+    "groupEnd",
+    "info",
+    "log",
+    "table",
+    "time",
+    "timeEnd",
+    "timeLog",
+    "trace",
+    "warn",
+];
+
+/// `node:stream/web`: the web stream globals (src/host/streams.rs).
+const STREAM_WEB_EXPORTS: &[&str] = &[
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "ReadableStreamBYOBReader",
+    "ReadableStreamBYOBRequest",
+    "ReadableByteStreamController",
+    "ReadableStreamDefaultController",
+    "TransformStream",
+    "TransformStreamDefaultController",
+    "WritableStream",
+    "WritableStreamDefaultWriter",
+    "WritableStreamDefaultController",
+    "ByteLengthQueuingStrategy",
+    "CountQueuingStrategy",
+    "TextEncoderStream",
+    "TextDecoderStream",
+    "CompressionStream",
+    "DecompressionStream",
+];
+const STREAM_WEB_JS: &str = r#"(function () {
+var g = globalThis, o = {};
+["ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest",
+ "ReadableByteStreamController", "ReadableStreamDefaultController", "TransformStream",
+ "TransformStreamDefaultController", "WritableStream", "WritableStreamDefaultWriter",
+ "WritableStreamDefaultController", "ByteLengthQueuingStrategy", "CountQueuingStrategy",
+ "TextEncoderStream", "TextDecoderStream", "CompressionStream", "DecompressionStream"
+].forEach(function (n) { o[n] = g[n]; });
+return o;
+})"#;
+
+/// The export names of `node:v8`.
+const V8_EXPORTS: &[&str] = &[
+    "DefaultDeserializer",
+    "DefaultSerializer",
+    "Deserializer",
+    "GCProfiler",
+    "Serializer",
+    "cachedDataVersionTag",
+    "deserialize",
+    "getHeapCodeStatistics",
+    "getHeapSnapshot",
+    "getHeapSpaceStatistics",
+    "getHeapStatistics",
+    "promiseHooks",
+    "queryObjects",
+    "serialize",
+    "setFlagsFromString",
+    "setHeapSnapshotNearHeapLimit",
+    "startupSnapshot",
+    "stopCoverage",
+    "takeCoverage",
+    "writeHeapSnapshot",
 ];
 
 const INSPECTOR_JS: &str = include_str!("js/inspector.js");

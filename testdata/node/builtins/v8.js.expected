@@ -1,0 +1,150 @@
+undef ff0f5f
+nul ff0f30
+t ff0f54
+f ff0f46
+i ff0f4954
+neg ff0f4901
+smimax ff0f49feffffff0f
+smimin ff0f49ffffffff0f
+big ff0f4e000000000000e041
+dbl ff0f4e000000000000f83f
+nan ff0f4e000000000000f87f
+negz ff0f4e0000000000000080
+inf ff0f4e000000000000f0ff
+str ff0f22026869
+latin1 ff0f220268e9
+u16 ff0f63022d4e
+astral ff0f63043dd800de
+empty ff0f2200
+long ff0f22c8017878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878
+bigint ff0f5a107b00000000000000
+nbig ff0f5a2100000000000000004000000000000000
+zero ff0f5a00
+bigs ff0f41035a005a1101000000000000005a2000000000000000000100000000000000240003
+arr ff0f41024902220161240002
+sparse ff0f61034900490249044906400203
+holes ff0f6102400002
+emptyarr ff0f4100240000
+arrprops ff0f410149022201784904240101
+obj ff0f6f22016149022201622201787b02
+nested ff0f6f22016141016f220162307b012400017b01
+emptyobj ff0f6f7b00
+nullproto ff0f6f22016b49027b01
+intkey ff0f6f490049024902490422016149067b03
+bigidx ff0f6f4e0000c0ffffffef4149027b01
+getter ff0f6f220161490a7b01
+symkey ff0f6f22016149027b01
+pad ff0f41022201610063022d4e240002
+pad2 ff0f6f220261620063022d4e7b01
+cyc ff0f6f220473656c665e007b01
+ref ff0f41026f22017349027b015e01240002
+date ff0f440000000000000000
+date2 ff0f4400b08756febc7842
+re ff0f52220461622b633f
+re2 ff0f522201788001
+map ff0f3b4902490422016b6f22017649027b013a04
+set ff0f2722016149022c02
+ab ff0f42020102
+u8 ff0f5c0103010203
+buf ff0f5c0a026869
+f64 ff0f5c0810000000000000f03f00000000000000c0
+i16 ff0f5c0304ffff0200
+dv ff0f5c09020000
+u8sub ff0f5c0103000000
+b64 ff0f5c0b100100000000000000ffffffffffffffff
+clamped ff0f5c020100
+numobj ff0f6e0000000000000840
+strobj ff0f73220173
+boolobj ff0f79
+falseobj ff0f78
+bigobj ff0f7a100500000000000000
+errNoStack ff0f72526d2201722e
+errCause ff0f726d22016d7322015363410149022400012e
+errNamed ff0f72546d22016e2e
+obj { a: 1, b: 'x' }
+nested { a: [ { b: null } ] }
+sparse [ 1, <1 empty item>, 3 ]
+cyc <ref *1> { self: [Circular *1] }
+ref [ {}, {} ]
+map Map(1) { 1 => 2 }
+set Set(1) { 'a' }
+re /ab/gi
+date 1970-01-01T00:00:00.000Z
+u16 '中'
+pad [ 'a', '中' ]
+bigint -1180591620717411303424n
+u8 Uint8Array 3 010203
+buf Buffer 2 6869
+f64 Float64Array 8 000000000000f03f
+dv DataView 2 0000
+ab ArrayBuffer { [Uint8Contents]: <01 02>, byteLength: 2 }
+boxed [ [Number: 3], [String: 's'], [Boolean: true], [BigInt: 5n] ]
+err [TypeError: boom] { [cause]: 1 }
+errPlain [Error: m]
+views [
+  Float32Array(1) [ 1 ],
+  DataView {
+    byteLength: 1,
+    byteOffset: 0,
+    buffer: ArrayBuffer { [Uint8Contents]: <00>, byteLength: 1 }
+  }
+]
+v13 Uint8Array 1 01
+sparseProps 3 0,2,p q
+cyc self true
+ref same true
+err true boom "TypeError: boom" 1 false false
+u8 view Uint8Array true 5
+buf true hi
+{
+  a: [ 1, 2.5, 'three', null, undefined, true ],
+  m: Map(1) { { k: 1 } => Set(1) { 1n } }
+}
+true true 中éx 5
+Float32Array(2) [ 0.5, 2 ] BigUint64Array(1) [ 5n ]
+Error function f() {} could not be cloned.
+Error () => 1 could not be cloned.
+Error Symbol(x) could not be cloned.
+Error #<WeakMap> could not be cloned.
+Error #<WeakSet> could not be cloned.
+Error #<Promise> could not be cloned.
+Error #<Object> could not be cloned.
+Error [object Array] could not be cloned.
+Error [object Map Iterator] could not be cloned.
+Error [object Set Iterator] could not be cloned.
+Error #<Object> could not be cloned.
+Error Symbol(s) could not be cloned.
+ff10 Error Unable to deserialize cloned data due to invalid or unsupported version.
+ff0f Error Unable to deserialize cloned data.
+ff0f99 Error Unable to deserialize cloned data.
+0f Error Unable to deserialize cloned data due to invalid or unsupported version.
+ff0f6f2201617b05 Error Unable to deserialize cloned data.
+TypeError ERR_INVALID_ARG_TYPE buffer must be a TypedArray or a DataView
+ff0f6f22016142010756420001007b01ac028280808010000000000000f83f0908 33 
+0 true 15
+{ a: Uint8Array(1) [ 7 ] } 300 [ 1, 2 ] 1.5 <Buffer 09 08>
+TypeError ERR_INVALID_ARG_TYPE source must be a TypedArray or a DataView
+TypeError ERR_INVALID_ARG_TYPE buffer must be a TypedArray or a DataView
+Error () => {} could not be cloned.
+ff0f6f2202616274072201765e0156420102007b02
+true true 1 2
+ff0f41015c63040401000200240001
+tag 99
+[ Uint16Array(2) [ 1, 2 ] ]
+DefaultDeserializer,DefaultSerializer,Deserializer,GCProfiler,Serializer,cachedDataVersionTag,deserialize,getHeapCodeStatistics,getHeapSnapshot,getHeapSpaceStatistics,getHeapStatistics,promiseHooks,queryObjects,serialize,setFlagsFromString,setHeapSnapshotNearHeapLimit,startupSnapshot,stopCoverage,takeCoverage,writeHeapSnapshot
+total_heap_size,total_heap_size_executable,total_physical_size,total_available_size,used_heap_size,heap_size_limit,malloced_memory,peak_malloced_memory,does_zap_garbage,number_of_native_contexts,number_of_detached_contexts,total_global_handles_size,used_global_handles_size,external_memory
+true true true
+read_only_space,new_space,old_space,code_space,shared_space,trusted_space,new_large_object_space,large_object_space,code_large_object_space,shared_large_object_space,trusted_large_object_space space_name,space_size,space_used_size,space_available_size,physical_space_size
+code_and_metadata_size,bytecode_and_metadata_size,external_script_source_size,cpu_profiler_metadata_size
+number true true
+undefined undefined
+TypeError ERR_INVALID_ARG_TYPE The "flags" argument must be of type string. Received type number (1)
+RangeError ERR_OUT_OF_RANGE The value of "limit" is out of range. It must be >= 1 && <= 4294967295. Received 0
+addDeserializeCallback,addSerializeCallback,setDeserializeMainFunction,isBuildingSnapshot 0
+Error ERR_NOT_BUILDING_SNAPSHOT Operation cannot be invoked when not building startup snapshot
+createHook,onInit,onBefore,onAfter,onSettled function function
+TypeError ERR_INVALID_ARG_TYPE The "settledHook" argument must be of type function. Received type number (1)
+undefined undefined function function
+undefined
+version,startTime,statistics,endTime 1 true
+snapshot meta,node_count,edge_count,trace_function_count true true

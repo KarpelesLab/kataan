@@ -1,0 +1,15 @@
+arrayBuffer,blob,buffer,json,text true
+text node {"a":1,"e":"€"}
+json node {"a":1,"e":"€"}
+arrayBuffer true 17
+buffer web true hello
+text web xy
+json web [1,2,3]
+text gen abcdé
+buffer gen 61626364c3a9
+blob true 6 abcdé
+text array ab
+text passthrough late end
+empty "" 0
+error boom
+json error SyntaxError

@@ -230,6 +230,12 @@ if (g.Buffer) {
 if (g.URL) addBuiltin("url", { URL: g.URL, URLSearchParams: g.URLSearchParams, fileURLToPath: fileURLToPath, pathToFileURL: pathToFileURL });
 var lib = h.lib || {};
 keys(lib).forEach(function (n) { addBuiltin(n, lib[n]); });
+// `console.Console` loads `node:console` (which defines it) on first use.
+if (g.console && !("Console" in g.console) && "console" in lib) {
+  defProp(g.console, "Console", { configurable: true, enumerable: true,
+    get: function () { return lib.console.Console; },
+    set: function (v) { defProp(g.console, "Console", { value: v, writable: true, configurable: true, enumerable: true }); } });
+}
 // The lazy modules (`nodelib::LAZY`) load on first use: their registry
 // getter runs only when `require` / `import` reads them.
 var lazy = h.lazy || {};

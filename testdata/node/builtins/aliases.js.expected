@@ -1,0 +1,44 @@
+console true true true
+constants true true true
+path/posix true true true
+path/win32 true true true
+punycode true true true
+stream/consumers true true true
+stream/web true true true
+sys true true true
+tty true true true
+util/types true true true
+v8 true true true
+test false false false true
+sorted true
+require test: MODULE_NOT_FOUND
+util/types true true
+path/posix true true
+path/win32 true true
+sys true true
+console true true
+a\b a/b
+isAnyArrayBuffer,isArgumentsObject,isArrayBuffer,isArrayBufferView,isAsyncFunction,isBigInt64Array,isBigIntObject,isBigUint64Array,isBooleanObject,isBoxedPrimitive,isCryptoKey,isDataView,isDate,isExternal,isFloat32Array,isFloat64Array,isGeneratorFunction,isGeneratorObject,isInt16Array,isInt32Array,isInt8Array,isKeyObject,isMap,isMapIterator,isModuleNamespaceObject,isNativeError,isNumberObject,isPromise,isProxy,isRegExp,isSet,isSetIterator,isSharedArrayBuffer,isStringObject,isSymbolObject,isTypedArray,isUint16Array,isUint32Array,isUint8Array,isUint8ClampedArray,isWeakMap,isWeakSet
+isAsyncFunction true true true false false false
+isGeneratorFunction true true false false false
+isGeneratorObject true true false false
+isExternal false false
+isKeyObject false false false false
+isModuleNamespaceObject false false
+Console,assert,clear,count,countReset,debug,dir,dirxml,error,group,groupCollapsed,groupEnd,info,log,table,time,timeEnd,timeLog,trace,warn
+log,warn,dir,time,timeEnd,timeLog,trace,assert,clear,count,countReset,group,groupEnd,table,debug,info,dirxml,error,groupCollapsed
+true true false Console 1
+"a b 1\n{ x: [ 1, 2 ] }\nG\n  in group\n    deeper 2\ndefault: 1\ndefault: 2\nk: 1\ndefault: 1\n┌─────────┬────┬─────┐\n│ (index) │ a  │ b   │\n├─────────┼────┼─────┤\n│ 0       │ 1  │ 'x' │\n│ 1       │ 22 │     │\n└─────────┴────┴─────┘\n┌─────────┬───┬───┐\n│ (index) │ 0 │ 1 │\n├─────────┼───┼───┤\n│ 0       │ 1 │ 2 │\n│ 1       │ 3 │   │\n└─────────┴───┴───┘\nnot tabular\n{ a: [Object] }\ndetached\n"
+"to stderr\nw\nAssertion failed: failed 7\nAssertion failed\n"
+true function
+TypeError ERR_CONSOLE_WRITABLE_STREAM Console expects a writable stream instance for stdout
+TypeError ERR_CONSOLE_WRITABLE_STREAM Console expects a writable stream instance for stderr
+RangeError ERR_OUT_OF_RANGE The value of "groupIndentation" is out of range. It must be >= 0 && <= 1000. Received -1
+"x\n    y\n    z\n"
+ByteLengthQueuingStrategy,CompressionStream,CountQueuingStrategy,DecompressionStream,ReadableByteStreamController,ReadableStream,ReadableStreamBYOBReader,ReadableStreamBYOBRequest,ReadableStreamDefaultController,ReadableStreamDefaultReader,TextDecoderStream,TextEncoderStream,TransformStream,TransformStreamDefaultController,WritableStream,WritableStreamDefaultController,WritableStreamDefaultWriter
+true
+[Object: null prototype] {} true
+{"value":0,"writable":false,"enumerable":true,"configurable":false}
+true
+2 15 9 2 13 0 16384 -14
+UV_UDP_REUSEADDR,dlopen,errno,signals,priority 4 {"PRIORITY_LOW":19,"PRIORITY_BELOW_NORMAL":10,"PRIORITY_NORMAL":0,"PRIORITY_ABOVE_NORMAL":-7,"PRIORITY_HIGH":-14,"PRIORITY_HIGHEST":-20}

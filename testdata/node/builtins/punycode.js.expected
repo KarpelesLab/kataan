@@ -1,0 +1,41 @@
+version,ucs2,decode,encode,toASCII,toUnicode 2.1.0 true
+"egbpdaj6bu4bxfgehfvwxn" true
+"ihqwcrb4cv8a8dqg056pqjye" true
+"Proprostnemluvesky-uyb24dma41a" true
+"4dbcagdahymbxekheh6e0a7fei0b" true
+"i1baa7eci9glrd9b2ae1bj0hfcgg6iyaf8o0a1dig0cd" true
+"n8jok5ay5dzabd5bym9f0cm5685rrjetr6pdxa" true
+"989aomsvi5e83db1d2a355cv1e0vak1dwrv93d5xbh15a0dt30a5jpsd879ccm6fea98c" true
+"b1abfaaepdrnnbgefbadotcwatmq2g4l" true
+"PorqunopuedensimplementehablarenEspaol-fmd56a" true
+"TisaohkhngthchnitingVit-kjcr8268qyxafd2f1b9g" true
+"3B-ww4c5e180e575a65lsy2b" true
+"-with-SUPER-MONKEYS-pc58ag80a8qai00g7n9n" true
+"Hello-Another-Way--fc4qua05auwb3674vfr0b" true
+"2-u9tlzr9756bt3uc0v" true
+"MajiKoi5-783gue6qz075azm5e" true
+"de-jg4avhby1noc0d" true
+"d9juau41awczczp" true
+"-> $1.00 <--" true
+"maana-pta" true
+"tda" true
+"abc-" true
+"" true
+" emoji-2v74e" true
+"a-b-c--8ya" true
+mañana.com -> xn--maana-pta.com -> mañana.com
+bücher.example -> xn--bcher-kva.example -> bücher.example
+user@ñandú.com -> user@xn--and-6ma2c.com -> user@ñandú.com
+xn--maana-pta.com -> xn--maana-pta.com -> mañana.com
+例え.テスト -> xn--r8jz45g.xn--zckzah -> 例え.テスト
+a。b．c｡d -> a.b.c.d -> a.b.c.d
+already.ascii -> already.ascii -> already.ascii
+MAÑANA.com -> xn--MAANA-7na.com -> maÑana.com
+Ab.CD -> Ab.CD -> Ab.CD
+XN--MAANA-PTA.com ABC -> $1.00 <-
+[ 97, 128512, 98, 55296 ] 4
+"ü-" RangeError Illegal input >= 0x80 (not a basic code point)
+"a-9999999999" RangeError Overflow: input needs wider integers to process
+"99999999999" RangeError Overflow: input needs wider integers to process
+"abc-!" RangeError Invalid input
+"ab-z9" RangeError Invalid input
