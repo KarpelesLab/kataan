@@ -1059,6 +1059,14 @@ impl Interp {
         hr.relay = saved.relay;
         hr.audit = saved.audit;
         hr.armed = 0;
+        // The realms the closure entered (innermost first), and what the
+        // frames it unwound held (see `gc::HeldEnv`).
+        self.vm_realm_guards.truncate(saved.vm_realm_guards);
+        while self.realm_guards.len() > saved.realm_guards {
+            let depth = self.realm_guards.len() - 1;
+            self.leave_realm(super::call::RealmGuard::Swapped(depth));
+        }
+        self.held_envs.truncate(saved.held_envs);
     }
 
     /// The root-scope state a scoped host call restores if it panics.
@@ -1070,6 +1078,9 @@ impl Interp {
             scope: hr.scope,
             relay: hr.relay,
             audit: hr.audit,
+            realm_guards: self.realm_guards.len(),
+            vm_realm_guards: self.vm_realm_guards.len(),
+            held_envs: self.held_envs.len(),
         }
     }
 }
@@ -1082,4 +1093,7 @@ pub(crate) struct ScopedSaved {
     scope: u32,
     relay: Option<(u32, u32)>,
     audit: u32,
+    realm_guards: usize,
+    vm_realm_guards: usize,
+    held_envs: usize,
 }

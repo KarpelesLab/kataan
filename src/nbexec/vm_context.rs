@@ -26,8 +26,9 @@
 //! exposes the built-ins as properties (`globalThis.Array`), as Node's
 //! global proxy does.
 //!
-//! A context is never freed (nor is any created realm), and while one
-//! exists the collector declines to run (see `gc_world_is_simple`).
+//! Collection goes on while contexts exist, and a context's realm is freed
+//! once nothing reaches it: not its sandbox, nor its global proxy, nor any
+//! function or environment of it (see "Realms" in `gc`).
 
 use super::*;
 
@@ -89,12 +90,13 @@ impl Interp {
     }
 
     /// A new context that keeps its realm's own ordinary global object, and
-    /// that object (`vm.constants.DONT_CONTEXTIFY`). `strings` as for
-    /// [`vm_contextify`](Self::vm_contextify).
-    pub(crate) fn vm_new_context(&mut self, strings: bool) -> Handle {
+    /// that object (`vm.constants.DONT_CONTEXTIFY`). `strings` and
+    /// `own_jobs` as for [`vm_contextify`](Self::vm_contextify).
+    pub(crate) fn vm_new_context(&mut self, strings: bool, own_jobs: bool) -> Handle {
         let idx = self.vm_context_realm_new();
         let r = &mut self.created_realms[idx];
         r.strings_allowed = strings;
+        r.own_jobs = own_jobs;
         let g = r.global_this.as_handle().map(Handle::from_raw);
         let g = g.unwrap_or_else(|| self.realm.new_object());
         self.vm_set_internal(g, VM_CONTEXT_REALM, NanBox::number(idx as f64));
@@ -105,8 +107,14 @@ impl Interp {
     /// `sandbox` (see the module docs) and returns the global object the
     /// realm was built with, which holds its built-ins as properties.
     /// `strings`: whether its code may generate code from strings (`eval`,
-    /// `Function(…)`).
-    pub(crate) fn vm_contextify(&mut self, sandbox: Handle, strings: bool) -> NanBox {
+    /// `Function(…)`); `own_jobs`: whether the promise jobs a script run in
+    /// it queues run right after it (`microtaskMode: 'afterEvaluate'`).
+    pub(crate) fn vm_contextify(
+        &mut self,
+        sandbox: Handle,
+        strings: bool,
+        own_jobs: bool,
+    ) -> NanBox {
         let idx = self.vm_context_realm_new();
         let fresh = self.created_realms[idx].global_this;
         let scope = self.created_realms[idx].global_scope.clone();
@@ -150,6 +158,7 @@ impl Interp {
         r.global_this = sb;
         r.contextified = true;
         r.strings_allowed = strings;
+        r.own_jobs = own_jobs;
         self.vm_set_internal(sandbox, VM_CONTEXT_REALM, NanBox::number(idx as f64));
         crate::env::bump_global_binding_epoch();
         fresh
@@ -164,6 +173,12 @@ impl Interp {
             r.this_value = Some(proxy);
             r.global_scope.set("globalThis", proxy);
         }
+    }
+
+    /// Whether context `idx` runs a script's promise jobs right after it
+    /// (`microtaskMode: 'afterEvaluate'`).
+    pub(crate) fn vm_context_own_jobs(&self, idx: usize) -> bool {
+        self.created_realms.get(idx).is_some_and(|r| r.own_jobs)
     }
 
     /// The realm of the contextified object `obj`, if it is one.
@@ -306,7 +321,16 @@ impl Interp {
             kind: crate::nbvm::srcpos::OriginKind::Script,
             eval_origin: None,
         }));
+        // (The run may collect: what this frame restores afterwards is held.
+        // The caller's realm and globals are `enter_realm`'s, held by it.)
+        let held = self.hold_env(super::gc::HeldEnv {
+            realm: self.cur_realm,
+            scopes: alloc::vec![saved_current.clone(), saved_var_scope.clone()],
+            vals: alloc::vec![saved_this, saved_new_target],
+            handles: Vec::new(),
+        });
         let r = self.with_rooted_run(&[], |i, collect| i.run_script(program, collect));
+        self.release_env(held);
         self.script_origin = pending;
         self.current = saved_current;
         self.var_scope = saved_var_scope;
@@ -332,10 +356,22 @@ impl Interp {
         context: Option<usize>,
     ) -> Result<NanBox, ExecError> {
         let before = core::mem::take(&mut self.microtasks);
+        // (Set aside, the jobs queued before are held: the run and its jobs
+        // may collect.)
+        let mut handles = Vec::new();
+        for j in &before {
+            super::gc::gc_root_job(j, &mut handles);
+        }
+        let held = self.hold_env(super::gc::HeldEnv {
+            realm: self.cur_realm,
+            handles,
+            ..Default::default()
+        });
         let mut r = self.vm_run_script(program, name, line_offset, context);
         if r.is_ok() {
             r = self.drain_microtasks().and(r);
         }
+        self.release_env(held);
         let left = core::mem::replace(&mut self.microtasks, before);
         self.microtasks.extend(left);
         r

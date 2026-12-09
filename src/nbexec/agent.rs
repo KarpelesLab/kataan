@@ -305,6 +305,8 @@ impl Interp {
     #[cfg(not(feature = "std"))]
     fn agent_start_cooperative(&mut self, source: &str) -> Result<NanBox, ExecError> {
         let idx = self.create_realm_env();
+        // (Its broadcasts name it by index: never freed.)
+        self.created_realms[idx].pinned = true;
         let full = alloc::format!("{WORKER_AGENT_PRELUDE}{source}");
         let saved = self.agent.current_agent_realm;
         self.agent.current_agent_realm = Some(idx);
@@ -352,9 +354,20 @@ impl Interp {
                 self.global_this = self.created_realms[idx].global_this;
                 let child_intl = core::mem::take(&mut self.created_realms[idx].intl_protos);
                 let saved_intl = self.realm.replace_intl_protos(child_intl);
+                let held = self.hold_env(super::gc::HeldEnv {
+                    realm: self.cur_realm,
+                    vals: alloc::vec![saved_gt, cb, sab],
+                    handles: saved_intl
+                        .values()
+                        .copied()
+                        .chain(super::gc::intrinsic_handles(&saved_intrinsics))
+                        .collect(),
+                    ..Default::default()
+                });
                 // A worker callback is an independent agent: its faults are only
                 // ever observed by the main agent through (missing) reports.
                 let _ = self.call(cb, &[sab]);
+                self.release_env(held);
                 self.created_realms[idx].intl_protos = self.realm.replace_intl_protos(saved_intl);
                 self.realm.restore_intrinsics(saved_intrinsics);
                 self.global_this = saved_gt;

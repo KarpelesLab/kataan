@@ -122,16 +122,19 @@ fn compile(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     }
 }
 
-/// `contextify(object, strings)`: makes `object` a context's global object
-/// and returns the global object its realm was built with (the built-ins'
-/// holder), or `undefined` for an object that already is one. For `null`,
-/// a new context keeping its own ordinary global object, which it returns
-/// (`vm.constants.DONT_CONTEXTIFY`).
+/// `contextify(object, strings, afterEvaluate)`: makes `object` a context's
+/// global object and returns the global object its realm was built with
+/// (the built-ins' holder), or `undefined` for an object that already is
+/// one. For `null`, a new context keeping its own ordinary global object,
+/// which it returns (`vm.constants.DONT_CONTEXTIFY`). `afterEvaluate`: the
+/// context's `microtaskMode` is `'afterEvaluate'` (kept by its realm, so
+/// that no table outside it keeps the context alive).
 fn contextify(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let obj = arg(args, 0);
     let strings = cx.to_boolean(arg(args, 1));
+    let own_jobs = cx.to_boolean(arg(args, 2));
     if obj.is_null() {
-        let g = cx.interp_mut().vm_new_context(strings);
+        let g = cx.interp_mut().vm_new_context(strings, own_jobs);
         return Ok(NanBox::handle(g.to_raw()));
     }
     let Some(h) = obj
@@ -144,7 +147,7 @@ fn contextify(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     if cx.interp_mut().vm_context_realm(h).is_some() {
         return Ok(NanBox::undefined());
     }
-    Ok(cx.interp_mut().vm_contextify(h, strings))
+    Ok(cx.interp_mut().vm_contextify(h, strings, own_jobs))
 }
 
 /// `setGlobalProxy(context, proxy)`: the context's global `this` value and
@@ -280,7 +283,8 @@ fn throw_head(l: &Layout, file: &str, line: u32, shown: u32, col: u32) -> String
 
 /// `run(id, context, filename, lineSub, timeout, displayErrors,
 /// afterEvaluate)`: runs Script `id` in `context` (a contextified object)
-/// or, when it is `null`, in the main realm. (It holds no heap value
+/// or, when it is `null`, in the main realm, its promise jobs right after
+/// it when `afterEvaluate` or the context was made so. (It holds no heap value
 /// across the run, which may collect.)
 fn run(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let id = usize::try_from(int_arg(args, 0)).unwrap_or(usize::MAX);
@@ -303,7 +307,8 @@ fn run(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         .as_number()
         .filter(|n| *n > 0.0 && n.is_finite());
     let display_errors = cx.to_boolean(arg(args, 5));
-    let after_evaluate = cx.to_boolean(arg(args, 6));
+    let after_evaluate = cx.to_boolean(arg(args, 6))
+        || realm.is_some_and(|r| cx.interp_mut().vm_context_own_jobs(r));
     let dog = timeout.map(|ms| Watchdog::start(cx, ms.ceil() as u64));
     // (Under the watchdog, as its jobs are in Node's: they belong to the
     // evaluation.)

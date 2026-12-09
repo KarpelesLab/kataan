@@ -16,14 +16,14 @@ var ReflectSet = g.Reflect.set, ReflectDeleteProperty = g.Reflect.deleteProperty
 var ReflectOwnKeys = g.Reflect.ownKeys, ReflectDefineProperty = g.Reflect.defineProperty;
 var ReflectGetOwnPropertyDescriptor = g.Reflect.getOwnPropertyDescriptor;
 var Buf = g.Buffer;
-var WeakMapCtor = g.WeakMap;
 var ArrayBufferIsView = g.ArrayBuffer.isView;
 var isArray = g.Array.isArray;
 
 var DEFAULT_FILENAME = "evalmachine.<anonymous>";
-// A Script's compiled id and code; a context's options.
-var scripts = new WeakMapCtor();
-var contextOptions = new WeakMapCtor();
+// A Script's compiled id and code live in a private field of its own (see
+// `ContextifyScript`), and a context's options in its realm: no table keeps
+// a Script or a context alive.
+var scriptState, setScriptState;
 
 var constants = Object.freeze(Object.create(null, {
   USE_MAIN_CONTEXT_DEFAULT_LOADER: { value: Symbol("vm_dynamic_import_main_context_default"), enumerable: true },
@@ -136,24 +136,30 @@ function runOptions(options) {
 }
 
 function runScript(script, context, o) {
-  var s = scripts.get(script);
+  var s = scriptState(script);
   if (s === undefined) {
     throw codeError(TypeError, "Illegal invocation", "ERR_INVALID_THIS");
   }
-  var after = false;
-  if (context !== null) {
-    var co = contextOptions.get(context);
-    after = co !== undefined && co.microtaskMode === "afterEvaluate";
-  }
-  return hRun(s.id, context, s.filename, s.lineSub, o.timeout, o.displayErrors, after);
+  // (A context made with `microtaskMode: "afterEvaluate"` runs its jobs
+  // after each evaluation: its realm says so.)
+  return hRun(s.id, context, s.filename, s.lineSub, o.timeout, o.displayErrors, false);
 }
 
 // ------------------------------------------------------------ Script
 // (Node's `Script` extends its native `ContextifyScript`, which has
 // `createCachedData`.)
 class ContextifyScript {
+  #state;
+  static {
+    scriptState = function (o) {
+      return o !== null && typeof o === "object" && #state in o ? o.#state : undefined;
+    };
+    setScriptState = function (o, s) {
+      o.#state = s;
+    };
+  }
   createCachedData() {
-    var s = scripts.get(this);
+    var s = scriptState(this);
     if (s === undefined) throw codeError(TypeError, "Illegal invocation", "ERR_INVALID_THIS");
     return cacheFor(s.code);
   }
@@ -179,7 +185,7 @@ class Script extends ContextifyScript {
     validateBoolean(produceCachedData, "options.produceCachedData");
     validateBoolean(displayErrors, "options.displayErrors");
     var id = hCompile(code, filename, lineOffset, columnOffset, displayErrors);
-    scripts.set(this, {
+    setScriptState(this, {
       id: id, code: code, filename: filename,
       lineSub: lineOffset < 0 ? -lineOffset : 0
     });
@@ -236,15 +242,12 @@ function createContext(contextObject, options) {
   }
   validateOneOf(microtaskMode, "options.microtaskMode", ["afterEvaluate", undefined], "'afterEvaluate', undefined");
   if (contextObject === constants.DONT_CONTEXTIFY) {
-    var global = hContextify(null, strings);
-    contextOptions.set(global, { microtaskMode: microtaskMode });
-    return global;
+    return hContextify(null, strings, microtaskMode === "afterEvaluate");
   }
   validateObject(contextObject, "object");
   if (hIsContext(contextObject)) return contextObject;
-  var builtins = hContextify(contextObject, strings);
+  var builtins = hContextify(contextObject, strings, microtaskMode === "afterEvaluate");
   hSetGlobalProxy(contextObject, globalProxy(contextObject, builtins));
-  contextOptions.set(contextObject, { microtaskMode: microtaskMode });
   return contextObject;
 }
 

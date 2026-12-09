@@ -15,7 +15,18 @@ use crate::nbvm::{
 impl Interp {
     /// A VM-held environment value for `scope`.
     pub(crate) fn env_value(&mut self, scope: Scope) -> NanBox {
-        NanBox::handle(self.realm.new_env(scope).to_raw())
+        // An environment of a created realm keeps that realm alive (see
+        // `gc`: code reaching it resolves the realm from its scope chain).
+        let realm = if self.created_realms.is_empty() {
+            None
+        } else {
+            self.realm_of_scope(&scope)
+        };
+        let h = self.realm.new_env(scope);
+        if let Some(idx) = realm {
+            self.env_realm.insert(h.to_raw(), idx);
+        }
+        NanBox::handle(h.to_raw())
     }
 
     /// The scope an environment value holds.

@@ -207,6 +207,10 @@ impl Interp {
             global_scope,
             created_realms,
             fn_realm,
+            env_realm,
+            free_realms: _,
+            realm_guards,
+            held_envs,
             cur_realm,
             main_global_this,
             main_global_scope,
@@ -290,6 +294,9 @@ impl Interp {
             || !microtasks.is_empty()
             || !arg_maps.is_empty()
             || !vm_realm_guards.is_empty()
+            || !realm_guards.is_empty()
+            || !held_envs.is_empty()
+            || !env_realm.is_empty()
             || !modules_clear
         {
             return None;

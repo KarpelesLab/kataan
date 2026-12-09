@@ -232,3 +232,104 @@ fn a_heavy_nested_host_run_stays_bounded() {
         }
     }
 }
+
+/// The `node:vm` module, from the CLI runtime's registry.
+const VM: &str = "var vm = globalThis[Symbol.for('kataan.cjs')].builtin('vm');";
+
+/// A program that made a `node:vm` context goes on collecting (it never did
+/// again once one existed), and what crosses the context boundary survives
+/// the collections: an object passed in (the sandbox and what it holds),
+/// objects the context's code made and returned or stored, a function of
+/// the context called later from outside, the context's global proxy
+/// (`this` / `globalThis` inside), its own intrinsics and its global
+/// bindings.
+#[test]
+fn collection_goes_on_after_vm_create_context() {
+    let mut interp = cli_interp(false);
+    let out = run_on(
+        &mut interp,
+        &format!(
+            "{VM}
+             var box = {{ input: {{ n: 21 }}, out: [] }};
+             var ctx = vm.createContext(box);
+             vm.runInContext('function double() {{ var r = {{ v: input.n * 2, a: [input] }}; out.push(r); return r; }}' +
+                             'var arr = [1, 2, 3]; var self = this; let hidden = {{ s: \"lex\" }};', ctx);
+             var proxy = vm.runInContext('this', ctx);
+             var double = ctx.double;
+             var first = double();
+             var c0 = gcCycles();
+             {churn}
+             var second = vm.runInContext('double()', ctx);
+             {churn}
+             var c1 = gcCycles();
+             [first.v, second.v, box.out.length, box.out[0] === first, first.a[0] === box.input,
+              ctx.arr.join('-'), Object.getPrototypeOf(ctx.arr) === Array.prototype,
+              vm.runInContext('self === globalThis && globalThis === this && typeof Array', ctx),
+              proxy === vm.runInContext('globalThis', ctx), proxy.input.n, 'out' in proxy,
+              typeof proxy.Array, vm.runInContext('hidden.s', ctx),
+              vm.runInContext('Object.getPrototypeOf(arr) === Array.prototype', ctx),
+              c1 > c0].join()",
+            churn = churn()
+        ),
+    );
+    assert_eq!(
+        out,
+        "42,42,2,true,true,1-2-3,false,function,true,21,true,function,lex,true,true"
+    );
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+    if !verifying() {
+        let live = interp.realm().object_count();
+        assert!(live < 250_000, "{live} live objects after 800k of garbage");
+    }
+}
+
+/// A loop making `node:vm` contexts (a test runner's, a template engine's)
+/// stays bounded: a context nothing references any more — not its sandbox,
+/// its proxy, nor any function or object of its realm's — has its realm
+/// freed, where every one (its whole set of built-ins) used to stay for
+/// good. The contexts kept stay usable.
+#[test]
+fn a_loop_making_vm_contexts_stays_bounded() {
+    let n = if cfg!(debug_assertions) || verifying() {
+        300
+    } else {
+        10_000
+    };
+    let mut interp = cli_interp(false);
+    let out = run_on(
+        &mut interp,
+        &format!(
+            "{VM}
+             var kept = [], fns = [];
+             function make(i) {{
+               var c = vm.createContext({{ i: i, log: [] }});
+               var r = vm.runInContext('var x = {{ v: i, w: [i] }}; log.push(x); function get() {{ return x.v; }} x', c);
+               if (r.v !== i || c.log[0] !== r) throw new Error('bad context ' + i);
+               if (i % 1000 === 0) kept.push(c);
+               if (i % 1000 === 500) fns.push(c.get);
+             }}
+             for (var i = 0; i < {n}; i++) make(i);
+             [kept.map(function (c) {{ return vm.runInContext('x.w[0] + log.length', c); }}).join('+'),
+              fns.map(function (f) {{ return f(); }}).join('+')].join('|')"
+        ),
+    );
+    let kept: alloc::vec::Vec<String> =
+        (0..n).step_by(1000).map(|i| format!("{}", i + 1)).collect();
+    let fns: alloc::vec::Vec<String> = (500..n).step_by(1000).map(|i| format!("{i}")).collect();
+    assert_eq!(out, format!("{}|{}", kept.join("+"), fns.join("+")));
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+    let (live, slots) = interp.realm_counts();
+    let held = kept.len() + fns.len();
+    assert!(live >= held, "{live} realms alive, {held} held");
+    if !verifying() && n >= 10_000 {
+        assert!(live < held + 200, "{live} of {n} realms alive, {held} held");
+        // (Slots are reused: as many as were alive at once between two full
+        // collections, whose schedule bounds them, not `n`.)
+        assert!(slots < n / 2, "{slots} realm slots for {n} contexts");
+        let objects = interp.realm().object_count();
+        assert!(
+            objects < 1_000_000,
+            "{objects} live objects after {n} contexts"
+        );
+    }
+}

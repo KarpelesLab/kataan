@@ -10194,9 +10194,14 @@ impl Realm {
     /// spurious root only costs retention, whereas a missing one frees a live
     /// object. Callers append their own roots and pass the union to
     /// [`collect`](Self::collect).
+    ///
+    /// The `[[Prototype]]` overrides (`native_protos`) are not among them: a
+    /// full collection ([`collect_with`](Self::collect_with)) expands them
+    /// as the weak-key table they are, a value live while its key is. (As
+    /// strong roots they kept every created realm's `Function.prototype`,
+    /// and with it the realm, alive for good.)
     pub fn gc_roots(&self, out: &mut Vec<Handle>) {
         self.gc_roots_but_native_protos(out);
-        out.extend(self.native_protos.values().copied());
         out.extend(self.vm_fn_meta.iter().map(|(n, _)| *n));
     }
 
@@ -10253,7 +10258,9 @@ impl Realm {
             .into_iter()
             .flatten(),
         );
-        out.extend(self.vm_array_iter.values_fns.iter().copied());
+        // (The main realm's: a created realm's lives while its realm does,
+        // and is dropped with it, see `prune_values_fns`.)
+        out.extend(self.vm_array_iter.values_fns.first().copied());
         self.for_in_cache_roots(out);
         out.extend(
             self.key_strings
@@ -10691,6 +10698,14 @@ impl Realm {
     /// keys (`\0sym:{id}`), which are *not* otherwise reachable through the graph.
     /// Never pushes keys, so a dead key stays collectable.
     #[allow(clippy::too_many_arguments)] // one ref per side-table, to fit split borrows
+    /// Drops the created realms' `%Array.prototype.values%` the collection
+    /// left dead (their realm with them); the first, the main realm's, stays.
+    fn prune_values_fns(ai: &mut VmArrayIterIntrinsics, live: &dyn gc::LiveSet) {
+        let mut first = true;
+        ai.values_fns
+            .retain(|h| core::mem::take(&mut first) || live.contains(h));
+    }
+
     fn ephemeron_expand(
         marked: &dyn gc::LiveSet,
         aux_props: &handle_map::HandleKeyedMap<Handle>,
@@ -10932,6 +10947,7 @@ impl Realm {
             gc_symbol_log,
             owed_fn_protos,
             owed_fn_protos_old,
+            vm_array_iter,
             ..
         } = self;
         // Phase 1 — mark from the real roots, expanding the weak-key side-tables
@@ -10942,10 +10958,17 @@ impl Realm {
             |cell, out| Self::symbol_key_edges(symbols_by_id, cell, out),
             |_, marked, extra| {
                 Self::ephemeron_expand(marked, aux_props, fn_protos, fn_ctor, extra);
+                // (Not rooted by `gc_roots`: see there.)
+                for (key, proto) in &*native_protos {
+                    if marked.contains(&Handle::from_raw(*key)) {
+                        extra.push(*proto);
+                    }
+                }
                 extern_expand(marked, extra);
             },
         );
         extern_prune(&marked);
+        Self::prune_values_fns(vm_array_iter, &marked);
         // The owing closures list is weak; every survivor ends old.
         owed_fn_protos.retain(|h| marked.contains(&Handle::from_raw(*h)));
         *owed_fn_protos_old = owed_fn_protos.len();
@@ -11026,6 +11049,7 @@ impl Realm {
             gc_side_walk_all,
             owed_fn_protos,
             owed_fn_protos_old,
+            vm_array_iter,
             ..
         } = self;
         use gc::LiveSet as _;
@@ -11083,6 +11107,7 @@ impl Realm {
         {
             let live = gc::MinorLive(heap);
             extern_prune(&live);
+            Self::prune_values_fns(vm_array_iter, &live);
             // The owing closures list is weak (most entries are short-lived
             // closures, dead by now). The entries before `owed_fn_protos_old`
             // name old objects, which a minor collection does not free; every

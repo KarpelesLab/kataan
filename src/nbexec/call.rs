@@ -1,22 +1,28 @@
 use super::*;
 
-/// The saved running-realm state produced by [`Interp::enter_realm`] and consumed
-/// by [`Interp::leave_realm`]. `Unchanged` is the fast path (a same-realm call): it
-/// carries nothing and restores nothing.
+/// The token [`Interp::enter_realm`] returns and [`Interp::leave_realm`]
+/// consumes. `Unchanged` is the fast path (a same-realm call): it carries
+/// nothing and restores nothing. `Swapped(depth)` names the entry of
+/// `Interp::realm_guards` holding the running realm's saved state: kept on
+/// the interpreter rather than in the caller's Rust frame, so a collection
+/// that runs while the realm is entered roots it (`gc::Interp::gc_roots`).
 pub(crate) enum RealmGuard {
     Unchanged,
-    Swapped {
-        realm: Option<usize>,
-        global_this: NanBox,
-        global_scope: Scope,
-        /// The caller's lexical environment: a function of another realm never
-        /// sees it, so its global references resolve in its own realm.
-        current: Scope,
-        /// The caller realm's realm-wide intrinsic slots (`%Object.prototype%`,
-        /// `%Symbol.prototype%`, `%ThrowTypeError%`, …), which live in one set of
-        /// `Realm` fields rather than per-realm ones.
-        intrinsics: RealmIntrinsics,
-    },
+    Swapped(usize),
+}
+
+/// The running-realm state [`Interp::enter_realm`] saves (see [`RealmGuard`]).
+pub(crate) struct SavedRealm {
+    pub(crate) realm: Option<usize>,
+    pub(crate) global_this: NanBox,
+    pub(crate) global_scope: Scope,
+    /// The caller's lexical environment: a function of another realm never
+    /// sees it, so its global references resolve in its own realm.
+    pub(crate) current: Scope,
+    /// The caller realm's realm-wide intrinsic slots (`%Object.prototype%`,
+    /// `%Symbol.prototype%`, `%ThrowTypeError%`, …), which live in one set of
+    /// `Realm` fields rather than per-realm ones.
+    pub(crate) intrinsics: RealmIntrinsics,
 }
 
 impl Interp {
@@ -379,13 +385,15 @@ impl Interp {
                 self.main_intrinsics,
             ),
         };
-        let guard = RealmGuard::Swapped {
+        let depth = self.realm_guards.len();
+        self.realm_guards.push(SavedRealm {
             realm: self.cur_realm,
             global_this: self.global_this,
             global_scope: self.global_scope.clone(),
             current: self.current.clone(),
             intrinsics: self.realm.intrinsics_snapshot(),
-        };
+        });
+        let guard = RealmGuard::Swapped(depth);
         self.cur_realm = realm;
         self.global_this = gt;
         self.current = gs.clone();
@@ -405,13 +413,16 @@ impl Interp {
 
     /// Restores the running realm + globals saved by [`enter_realm`](Self::enter_realm).
     pub(crate) fn leave_realm(&mut self, guard: RealmGuard) {
-        if let RealmGuard::Swapped {
-            realm,
-            global_this,
-            global_scope,
-            current,
-            intrinsics,
-        } = guard
+        if let RealmGuard::Swapped(depth) = guard
+            && let Some(SavedRealm {
+                realm,
+                global_this,
+                global_scope,
+                current,
+                intrinsics,
+            }) = (depth < self.realm_guards.len())
+                .then(|| self.realm_guards.drain(depth..).next())
+                .flatten()
         {
             self.cur_realm = realm;
             self.global_this = global_this;

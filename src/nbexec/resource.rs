@@ -418,7 +418,24 @@ impl Interp {
         // `%Intl.X.prototype%` objects onto the child's constructors rather than
         // short-circuiting on the parent realm's cached entries.
         let saved_intl_protos = self.realm.take_intl_protos();
+        // (Held for a collection `install_globals` might make.)
+        let held = self.hold_env(super::gc::HeldEnv {
+            realm: self.cur_realm,
+            scopes: alloc::vec![
+                saved_current.clone(),
+                saved_global_scope.clone(),
+                saved_var_scope.clone(),
+            ],
+            vals: alloc::vec![saved_global_this, saved_this, saved_new_target],
+            handles: saved_intl_protos
+                .values()
+                .copied()
+                .chain(saved_regexp_proto)
+                .chain(super::gc::intrinsic_handles(&saved_intrinsics))
+                .collect(),
+        });
         self.install_globals();
+        self.release_env(held);
         if self.own_stack {
             self.drop_proto_stack();
         }
@@ -449,19 +466,26 @@ impl Interp {
         self.regexp_proto = saved_regexp_proto;
         self.realm.restore_intrinsics(saved_intrinsics);
 
-        let idx = self.created_realms.len();
         // From now on bytecode-VM host calls check whose realm they run in.
         self.realm.multi_realm = true;
-        self.created_realms.push(CreatedRealm {
-            global_scope: new_global_scope,
-            global_this: new_global_this,
-            intrinsics: new_intrinsics,
-            regexp_proto: new_regexp_proto,
-            intl_protos: new_intl_protos,
-            contextified: false,
-            strings_allowed: true,
-            this_value: None,
-        });
+        let fresh = CreatedRealm::new(
+            new_global_scope,
+            new_global_this,
+            new_intrinsics,
+            new_regexp_proto,
+            new_intl_protos,
+        );
+        // (A slot a collection freed is reused: nothing names it any more.)
+        let idx = match self.free_realms.pop() {
+            Some(i) if i < self.created_realms.len() => {
+                self.created_realms[i] = fresh;
+                i
+            }
+            _ => {
+                self.created_realms.push(fresh);
+                self.created_realms.len() - 1
+            }
+        };
         // `GetFunctionRealm` tagging: every callable reachable from this realm's
         // global (its `Object`/`Function`/`Array`/… constructors AND their
         // prototype methods / accessor getters+setters / static methods, each a
@@ -527,6 +551,7 @@ impl Interp {
         let idx = self.create_realm_env();
         let new_global_this = self.created_realms[idx].global_this;
         let realm_obj = self.realm.new_object();
+        self.created_realms[idx].owner = Some(realm_obj);
         self.realm
             .set_hidden_property(realm_obj, CREATED_REALM_IDX, NanBox::number(idx as f64));
         self.realm
@@ -750,10 +775,25 @@ impl Interp {
         // prototypes (and any lazily-built ones are written back below).
         let child_intl = core::mem::take(&mut self.created_realms[idx].intl_protos);
         let saved_intl = self.realm.replace_intl_protos(child_intl);
+        let held = self.hold_env(super::gc::HeldEnv {
+            realm: saved_realm,
+            scopes: alloc::vec![
+                saved_current.clone(),
+                saved_global_scope.clone(),
+                saved_var_scope.clone(),
+            ],
+            vals: alloc::vec![saved_global_this, saved_this, saved_new_target],
+            handles: saved_intl
+                .values()
+                .copied()
+                .chain(super::gc::intrinsic_handles(&saved_intrinsics))
+                .collect(),
+        });
         self.eval_depth += 1;
         let strict = self.strict;
         let result = self.vm_eval_program(program, strict, None, true);
         self.eval_depth -= 1;
+        self.release_env(held);
 
         self.created_realms[idx].intl_protos = self.realm.replace_intl_protos(saved_intl);
         self.current = saved_current;
@@ -1325,6 +1365,7 @@ impl Interp {
         // on this instance share that realm's persistent global scope, so their
         // declarations persist — but stay fully isolated from the host realm.
         let idx = self.create_realm_env();
+        self.created_realms[idx].owner = Some(obj);
         self.realm
             .set_hidden_property(obj, SHADOWREALM_SCOPE_IDX, NanBox::number(idx as f64));
         Ok(NanBox::handle(obj.to_raw()))
@@ -1585,10 +1626,25 @@ impl Interp {
         // prototypes (and any lazily-built ones are written back below).
         let child_intl = core::mem::take(&mut self.created_realms[realm_idx].intl_protos);
         let saved_intl = self.realm.replace_intl_protos(child_intl);
+        let held = self.hold_env(super::gc::HeldEnv {
+            realm: saved_realm,
+            scopes: alloc::vec![
+                saved_current.clone(),
+                saved_global_scope.clone(),
+                saved_var_scope.clone(),
+            ],
+            vals: alloc::vec![saved_global_this, saved_this, saved_new_target],
+            handles: saved_intl
+                .values()
+                .copied()
+                .chain(super::gc::intrinsic_handles(&saved_intrinsics))
+                .collect(),
+        });
         self.eval_depth += 1;
         let strict = self.strict;
         let result = self.vm_eval_program(program, strict, None, false);
         self.eval_depth -= 1;
+        self.release_env(held);
 
         self.created_realms[realm_idx].intl_protos = self.realm.replace_intl_protos(saved_intl);
         self.current = saved_current;

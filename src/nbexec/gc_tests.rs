@@ -1537,3 +1537,78 @@ fn a_script_run_from_a_host_call_at_the_top_is_nested() {
     interp.run_event_loop().expect("jobs");
     assert_eq!(run_on(&mut interp, "log.join()"), "nested,job");
 }
+
+// --- created realms (`ShadowRealm`; `node:vm` contexts in `host::gc_tests`) ---
+
+/// A program that keeps a `ShadowRealm` alive still collects (it never did
+/// once a second realm existed), and everything that crosses the boundary
+/// survives the collections around it: the realm's own global state, the
+/// wrapped functions the caller keeps and calls later, the objects the
+/// realm's code builds and keeps, the realm's intrinsics.
+#[test]
+fn collection_goes_on_while_a_shadow_realm_lives() {
+    let (v, live) = run_with_live(&format!(
+        "var sr = new ShadowRealm();
+         sr.evaluate('var store = []; globalThis.tag = \"in\";');
+         var push = sr.evaluate('(function (x) {{ store.push({{ x: x, a: [x] }}); return store.length; }})');
+         var get = sr.evaluate('(function (i) {{ return store[i].x + store[i].a[0]; }})');
+         var proto = sr.evaluate('(function () {{ return Object.getPrototypeOf([]) === Array.prototype; }})');
+         push(1);
+         {CHURN}
+         push(2);
+         {CHURN}
+         [push(3), get(0), get(1), sr.evaluate('tag + store.length'),
+          typeof globalThis.tag, proto(), sr.evaluate('[1, 2].map(function (x) {{ return x * 2; }}).join(\"-\")')].join()"
+    ));
+    assert_eq!(v, "3,2,4,in3,undefined,true,2-4");
+    assert!(
+        verifying() || live < 100_000,
+        "garbage retained beside a ShadowRealm: {live} live objects"
+    );
+}
+
+/// Realms nothing reaches are freed: a loop making `ShadowRealm`s (each
+/// with state of its own) keeps only the realms still referenced — through
+/// the instance or a wrapped function — and the heap stays bounded, where
+/// every realm (its whole set of built-ins) used to stay for good.
+#[test]
+fn unreachable_shadow_realms_are_freed() {
+    let n = if cfg!(debug_assertions) { 300 } else { 2_000 };
+    let program = Parser::parse_program(&format!(
+        "var kept = [], realms = [];
+         function make(i) {{
+           var sr = new ShadowRealm();
+           var f = sr.evaluate('var n = ' + i + '; var o = {{ v: n }}; (function () {{ return o.v; }})');
+           if (i % 100 === 0) kept.push(f);
+           if (i % 250 === 0) realms.push(sr);
+         }}
+         for (var i = 0; i < {n}; i++) make(i);
+         {CHURN}
+         [kept.map(function (f) {{ return f(); }}).join('+'),
+          realms.map(function (r) {{ return r.evaluate('n'); }}).join('+')].join('|')"
+    ))
+    .expect("parse");
+    let mut interp = Interp::new();
+    let value = interp.run(&program).expect("exec");
+    let text = interp.realm().to_display_string(value);
+    let kept: alloc::vec::Vec<String> = (0..n).step_by(100).map(|i| format!("{i}")).collect();
+    let realms: alloc::vec::Vec<String> = (0..n).step_by(250).map(|i| format!("{i}")).collect();
+    assert_eq!(text, format!("{}|{}", kept.join("+"), realms.join("+")));
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+    let (live, slots) = interp.realm_counts();
+    // (The kept ones, plus those made since the last full collection.)
+    let held = (0..n).filter(|i| i % 100 == 0 || i % 250 == 0).count();
+    assert!(live >= held, "{live} realms alive, {held} held");
+    if !verifying() {
+        assert!(
+            live < held + 64,
+            "{live} of {n} realms alive ({slots} slots), {held} held"
+        );
+        // (Slots are reused: as many as were alive at once between two full
+        // collections, whose schedule bounds them, not `n`.)
+        assert!(slots < n, "{slots} realm slots for {n} realms");
+        let objects = interp.realm().object_count();
+        assert!(objects < 200_000, "{objects} live objects after {n} realms");
+    }
+}
+

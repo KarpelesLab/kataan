@@ -19,10 +19,46 @@
 //!
 //! [`gc_world_is_simple`](Interp::gc_world_is_simple) refuses to collect at
 //! all while the program has state this pass does not trace — pending
-//! jobs/timers, extra realms, modules, a WASM call in flight, or `$262.agent`
-//! workers. Those are conservative bail-outs, not claims that collection
-//! would be wrong: each one is a root source that would have to be
-//! enumerated first.
+//! jobs/timers outside the event loop, modules, a WASM call in flight, or
+//! `$262.agent` workers. Those are conservative bail-outs, not claims that
+//! collection would be wrong: each one is a root source that would have to
+//! be enumerated first.
+//!
+//! # Realms
+//!
+//! Created realms (`$262.createRealm`, `ShadowRealm`, `node:vm` contexts:
+//! `Interp::created_realms`) share the one heap. Each one's state outside
+//! the heap — its global scope's bindings, global object, global `this`
+//! value (a context's proxy), intrinsic slots, `%RegExp.prototype%`, `Intl`
+//! prototypes and owner object — is what [`created_realm_roots`] lists.
+//!
+//! - **What keeps a realm alive.** A realm is *in use* while it is pinned
+//!   (an agent worker's, or one a module graph was loaded into), running
+//!   (`cur_realm`), or named by a Rust frame that will return to it: an
+//!   [`Interp::enter_realm`] guard (whose saved state — the caller's
+//!   scopes, global object and intrinsics — lives on the interpreter,
+//!   `Interp::realm_guards`, not in the frame) or a [`HeldEnv`] a frame
+//!   that swaps environments by hand holds (`vm_run_script`,
+//!   `eval_source_in_realm`, a `ShadowRealm`'s evaluation, realm creation).
+//!   In use, its roots are roots. Otherwise it lives while one of its
+//!   **keys** is reachable, found in the ephemeron fixpoint of a full
+//!   collection ([`expand_live_realms`]): its owner object (the
+//!   `$262.createRealm()` realm object, the `ShadowRealm` instance), its
+//!   global object (a context's contextified sandbox), its global `this`
+//!   value, any function of it (`fn_realm`: everything its `install_globals`
+//!   made, and every closure its code creates) or any environment value
+//!   over its global scope (`env_realm`). Everything that names a realm by
+//!   index derives it from one of those (or is in use), so a realm none of
+//!   them reaches can never be entered again.
+//! - **Minor collections** root every realm (the young objects its global
+//!   bindings' write log lists, the rest), so the generational invariant
+//!   holds as for the main realm's global scope; only a full collection
+//!   decides that a realm is dead.
+//! - **Freeing.** After a full collection, a dead realm's slot is emptied
+//!   (its scope dropped, its values forgotten — the objects themselves were
+//!   just swept, as nothing reached them) and kept for reuse by the next
+//!   realm made; the trailing empty slots are dropped, so a program back to
+//!   one realm is a single-realm program again.
 //!
 //! # Host functions
 //!
@@ -89,10 +125,27 @@
 //! - **Top-level `Interp::with_ctx` values** are bare handles valid until the
 //!   next collecting run (`Interp::run`): an embedder persists what it keeps.
 
-use super::{Interp, Job, Timer};
+use super::{CreatedRealm, Interp, Job, Timer};
+use crate::env::Scope;
 use crate::heap::Handle;
 use crate::nanbox::NanBox;
+use crate::realm::RealmIntrinsics;
 use alloc::vec::Vec;
+
+/// What a Rust frame that swaps the running environment by hand saved (its
+/// caller's scopes, `this`, realm…), held on the interpreter
+/// ([`Interp::hold_env`]) for as long as the swap lasts, so that a
+/// collection made meanwhile — a run the swap starts may collect — roots
+/// it, and keeps the realm it names. [`Interp::enter_realm`] keeps its own
+/// saved state the same way (`Interp::realm_guards`).
+#[derive(Default)]
+pub(crate) struct HeldEnv {
+    /// The realm the frame will restore as the running one.
+    pub(crate) realm: Option<usize>,
+    pub(crate) scopes: Vec<Scope>,
+    pub(crate) vals: Vec<NanBox>,
+    pub(crate) handles: Vec<Handle>,
+}
 
 impl Interp {
     /// Runs a collection now (if allocation pressure warrants one and the
@@ -135,14 +188,25 @@ impl Interp {
         }
         let mut roots: Vec<Handle> = extra.to_vec();
         self.gc_roots(&mut roots, minor);
-        // `arg_maps` and `fn_realm` are keyed by an object handle and are **weak**:
-        // an entry lives only while its arguments object / callable does. Moved out
-        // for the cycle so the realm can run them through the ephemeron fixpoint
-        // while it holds `&mut self.realm`.
+        // Created realms (see "Realms" in the module docs): a minor collection
+        // roots them all; a full one roots those in use now and lets the
+        // others' keys decide, in the ephemeron fixpoint below.
+        let live = core::cell::RefCell::new(self.realms_in_use());
+        for (r, &on) in self.created_realms.iter().zip(live.borrow().iter()) {
+            if !r.freed && (minor || on) {
+                created_realm_roots(r, minor, &mut roots);
+            }
+        }
+        // `arg_maps`, `fn_realm` and `env_realm` are keyed by an object handle
+        // and are **weak**: an entry lives only while its key does. Moved out
+        // for the cycle so the realm can run them through the ephemeron
+        // fixpoint while it holds `&mut self.realm`.
         // (`RefCell` because the expand hook reads the table and the prune hook
         // rewrites it, and both are handed to the collector at once.)
         let arg_maps = core::cell::RefCell::new(core::mem::take(&mut self.arg_maps));
         let fn_realm = core::cell::RefCell::new(core::mem::take(&mut self.fn_realm));
+        let env_realm = core::cell::RefCell::new(core::mem::take(&mut self.env_realm));
+        let realms = &self.created_realms;
         // The WebAssembly store is traced with its JS wrappers (and freed
         // where they are dead): see `wasm::WasmGc`.
         let wasm = core::cell::RefCell::new(super::wasm::WasmGc::new(&mut self.wasm));
@@ -157,6 +221,16 @@ impl Interp {
                         map.scope.for_each_handle(&mut |h| extra.push(h));
                     }
                 }
+                if !minor {
+                    expand_live_realms(
+                        realms,
+                        &mut live.borrow_mut(),
+                        &fn_realm.borrow(),
+                        &env_realm.borrow(),
+                        marked,
+                        extra,
+                    );
+                }
             },
             &mut |marked| {
                 wasm.borrow_mut().prune(marked);
@@ -166,13 +240,23 @@ impl Interp {
                 fn_realm
                     .borrow_mut()
                     .retain(|key, _| marked.contains(&Handle::from_raw(*key)));
+                env_realm
+                    .borrow_mut()
+                    .retain(|key, _| marked.contains(&Handle::from_raw(*key)));
             },
         );
         self.arg_maps = arg_maps.into_inner();
         self.fn_realm = fn_realm.into_inner();
+        self.env_realm = env_realm.into_inner();
         if ran.is_some() {
             for s in self.rooted_scopes().into_iter().flatten() {
                 s.gc_log_reset();
+            }
+            for r in &self.created_realms {
+                r.global_scope.gc_log_reset();
+            }
+            if !minor {
+                self.free_dead_realms(&live.into_inner());
             }
             // The store's own linear memories (those JS never saw), now that
             // the collection freed the unreachable ones.
@@ -180,6 +264,77 @@ impl Interp {
             self.realm.set_external_offheap(offheap);
         }
         true
+    }
+
+    /// Which created realms are in use now, by index: pinned ones, the
+    /// running one, and every one a Rust frame will return to (a realm
+    /// guard's, a held environment's, the running `$262.agent` worker's).
+    /// Their roots are roots of every collection; the other realms live
+    /// only while something reaches them (see "Realms" in the module docs).
+    fn realms_in_use(&self) -> Vec<bool> {
+        let mut on: Vec<bool> = self.created_realms.iter().map(|r| r.pinned).collect();
+        let used = self
+            .realm_guards
+            .iter()
+            .map(|g| g.realm)
+            .chain(self.held_envs.iter().map(|h| h.realm))
+            .chain([self.cur_realm, self.agent.current_agent_realm]);
+        for i in used.flatten() {
+            if let Some(b) = on.get_mut(i) {
+                *b = true;
+            }
+        }
+        on
+    }
+
+    /// After a full collection: frees every created realm the marking left
+    /// dead (`live[i]` false). Nothing reachable names it any more — its
+    /// keys (owner object, global object, global `this`, every function and
+    /// environment of it) are swept, and their `fn_realm` / `env_realm`
+    /// entries pruned — so its slot is emptied and kept for reuse; the
+    /// slots at the end are dropped.
+    fn free_dead_realms(&mut self, live: &[bool]) {
+        let mut freed_any = false;
+        for (i, r) in self.created_realms.iter_mut().enumerate() {
+            if r.freed || live.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+            *r = CreatedRealm::freed();
+            self.free_realms.push(i);
+            freed_any = true;
+        }
+        if !freed_any {
+            return;
+        }
+        while self.created_realms.last().is_some_and(|r| r.freed) {
+            self.created_realms.pop();
+        }
+        let n = self.created_realms.len();
+        self.free_realms.retain(|&i| i < n);
+        // (Compiled code keeps global binding addresses per epoch: none of a
+        // freed realm's may stay valid.)
+        crate::env::bump_global_binding_epoch();
+    }
+
+    /// How many created realms are alive (not freed), and how many slots
+    /// `created_realms` has (a test probe).
+    #[cfg(test)]
+    pub(crate) fn realm_counts(&self) -> (usize, usize) {
+        let live = self.created_realms.iter().filter(|r| !r.freed).count();
+        (live, self.created_realms.len())
+    }
+
+    /// Holds `env` until [`release_env`](Self::release_env) with the mark
+    /// returned (see [`HeldEnv`]).
+    pub(crate) fn hold_env(&mut self, env: HeldEnv) -> usize {
+        self.held_envs.push(env);
+        self.held_envs.len() - 1
+    }
+
+    /// Releases what [`hold_env`](Self::hold_env) held at `mark` (and
+    /// anything held after it).
+    pub(crate) fn release_env(&mut self, mark: usize) {
+        self.held_envs.truncate(mark);
     }
 
     /// The scope chains [`gc_roots`](Self::gc_roots) roots.
@@ -198,7 +353,13 @@ impl Interp {
     /// write path missed the barrier, and the minor collection would free a
     /// live object).
     fn verify_scope_logs(&self) {
-        for s in self.rooted_scopes().into_iter().flatten() {
+        let realm_scopes = self.created_realms.iter().map(|r| &r.global_scope);
+        for s in self
+            .rooted_scopes()
+            .into_iter()
+            .flatten()
+            .chain(realm_scopes)
+        {
             if let Some((name, h)) = s.gc_log_violation(&|h| self.realm.is_young(h)) {
                 self.realm.report_gc_violation(format_args!(
                     "global binding `{name}` holds young {h:?} outside its write log"
@@ -213,11 +374,9 @@ impl Interp {
     /// (or not at all) rather than incorrectly.
     fn gc_world_is_simple(&self, jobs_rooted: bool) -> bool {
         // Pending jobs and timers hold handler/value pairs (rooted, but only
-        // the event loop knows no job is half run); extra realms hold a
-        // whole second set of globals and intrinsics.
-        if (!jobs_rooted && (!self.microtasks.is_empty() || !self.macrotasks.is_empty()))
-            || !self.created_realms.is_empty()
-        {
+        // the event loop knows no job is half run). (Created realms are no
+        // reason to decline: see "Realms" in the module docs.)
+        if !jobs_rooted && (!self.microtasks.is_empty() || !self.macrotasks.is_empty()) {
             return false;
         }
         // (Registered host functions are *not* a reason to decline: see
@@ -348,25 +507,28 @@ impl Interp {
         );
         // The main realm's intrinsic slots. While a cross-realm call is running,
         // `Realm`'s own slots hold the *callee* realm's, so this snapshot is the
-        // only field naming the main realm's — trace it rather than rely on them
-        // also being reachable from `main_global_scope`. (Today `gc_world_is_simple`
-        // refuses to collect at all once a second realm exists, so this is
-        // belt-and-braces for when it stops doing so.)
-        let m = &self.main_intrinsics;
-        out.extend(
-            [
-                m.default_object_proto,
-                m.array_proto,
-                m.promise_proto,
-                m.function_proto,
-                m.symbol_proto,
-                m.bigint_proto,
-                m.typed_array,
-                m.throw_type_error,
-            ]
-            .into_iter()
-            .flatten(),
-        );
+        // only field naming the main realm's.
+        out.extend(intrinsic_handles(&self.main_intrinsics));
+        // What Rust frames swapping the running realm or environment saved
+        // (`enter_realm`'s guards, `hold_env`): the caller's scopes, global
+        // object, `this` and intrinsics, restored when the frame returns.
+        // (Every realm a guard names is in use: rooted by the caller.)
+        for g in &self.realm_guards {
+            push(out, g.global_this);
+            for s in [&g.global_scope, &g.current] {
+                s.for_each_handle(&mut |h| out.push(h));
+            }
+            out.extend(intrinsic_handles(&g.intrinsics));
+        }
+        for h in &self.held_envs {
+            for s in &h.scopes {
+                s.for_each_handle(&mut |x| out.push(x));
+            }
+            for v in &h.vals {
+                push(out, *v);
+            }
+            out.extend(h.handles.iter().copied());
+        }
         out.extend(self.builtin_iter_protos.values().copied());
         // `%AbstractModuleSource%` + its prototype: memoized on the interpreter,
         // so they must stay live even after the program drops every reference the
@@ -404,7 +566,7 @@ impl Interp {
 }
 
 /// Roots one pending promise-reaction job.
-fn gc_root_job(j: &Job, out: &mut Vec<Handle>) {
+pub(crate) fn gc_root_job(j: &Job, out: &mut Vec<Handle>) {
     for v in [j.handler, j.value] {
         if let Some(raw) = v.as_handle() {
             out.push(Handle::from_raw(raw));
@@ -428,6 +590,102 @@ fn gc_root_timer(t: &Timer, out: &mut Vec<Handle>) {
     for v in core::iter::once(t.callback).chain(t.args.iter().copied()) {
         if let Some(raw) = v.as_handle() {
             out.push(Handle::from_raw(raw));
+        }
+    }
+}
+
+/// The handles a realm's intrinsic slots hold.
+pub(crate) fn intrinsic_handles(m: &RealmIntrinsics) -> impl Iterator<Item = Handle> {
+    [
+        m.default_object_proto,
+        m.array_proto,
+        m.promise_proto,
+        m.function_proto,
+        m.symbol_proto,
+        m.string_proto,
+        m.bigint_proto,
+        m.number_proto,
+        m.boolean_proto,
+        m.typed_array,
+        m.array_buffer_proto,
+        m.throw_type_error,
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// Everything created realm `r` keeps alive while it lives: its global
+/// scope's bindings (for a `minor` collection, those its write log lists),
+/// its global object and global `this` value, its intrinsics, its owner.
+fn created_realm_roots(r: &CreatedRealm, minor: bool, out: &mut Vec<Handle>) {
+    if minor {
+        r.global_scope.for_each_handle_minor(&mut |h| out.push(h));
+    } else {
+        r.global_scope.for_each_handle(&mut |h| out.push(h));
+    }
+    for v in core::iter::once(r.global_this).chain(r.this_value) {
+        if let Some(raw) = v.as_handle() {
+            out.push(Handle::from_raw(raw));
+        }
+    }
+    out.extend(intrinsic_handles(&r.intrinsics));
+    out.extend(r.regexp_proto);
+    out.extend(r.intl_protos.values().copied());
+    out.extend(r.owner);
+}
+
+/// A full collection's ephemeron step for the created realms not known to be
+/// alive yet: one becomes alive — its roots pushed to `extra` — once one of
+/// its keys is marked: its owner object, its global object, its global
+/// `this` value, or any function (`fn_realm`) or environment (`env_realm`)
+/// of it. A realm whose keys all stay unmarked is dead.
+fn expand_live_realms(
+    realms: &[CreatedRealm],
+    live: &mut [bool],
+    fn_realm: &alloc::collections::BTreeMap<u64, usize>,
+    env_realm: &alloc::collections::BTreeMap<u64, usize>,
+    marked: &dyn crate::gc::LiveSet,
+    extra: &mut Vec<Handle>,
+) {
+    let pending = |live: &[bool]| {
+        realms
+            .iter()
+            .zip(live.iter())
+            .any(|(r, &on)| !on && !r.freed)
+    };
+    if !pending(live) {
+        return;
+    }
+    let is_marked = |v: NanBox| {
+        v.as_handle()
+            .is_some_and(|raw| marked.contains(&Handle::from_raw(raw)))
+    };
+    let wake = |i: usize, live: &mut [bool], extra: &mut Vec<Handle>| {
+        if let (Some(on), Some(r)) = (live.get_mut(i), realms.get(i))
+            && !*on
+            && !r.freed
+        {
+            *on = true;
+            created_realm_roots(r, false, extra);
+        }
+    };
+    for (i, r) in realms.iter().enumerate() {
+        if live[i] || r.freed {
+            continue;
+        }
+        let keyed = is_marked(r.global_this)
+            || r.this_value.is_some_and(is_marked)
+            || r.owner.is_some_and(|h| marked.contains(&h));
+        if keyed {
+            wake(i, live, extra);
+        }
+    }
+    if !pending(live) {
+        return;
+    }
+    for (&key, &i) in fn_realm.iter().chain(env_realm.iter()) {
+        if !live.get(i).copied().unwrap_or(true) && marked.contains(&Handle::from_raw(key)) {
+            wake(i, live, extra);
         }
     }
 }

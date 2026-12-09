@@ -480,6 +480,21 @@ pub struct Interp {
     /// cross-realm `GetPrototypeFromConstructor` fallback (a `newTarget` whose
     /// `.prototype` is not an Object), so it never perturbs same-realm construction.
     fn_realm: alloc::collections::BTreeMap<u64, usize>,
+    /// The environment values (`Cell::Env`) made over a scope chain rooted at
+    /// a created realm's global scope, by raw handle, and that realm's index.
+    /// Weak, as `fn_realm` is: each one keeps its realm alive while it lives
+    /// (code reaching that environment resolves the realm from it, see
+    /// [`Interp::realm_of_scope`]), and is dropped with it.
+    env_realm: alloc::collections::BTreeMap<u64, usize>,
+    /// The `created_realms` slots a collection freed (see `gc`), reused by
+    /// the next realms made.
+    free_realms: Vec<usize>,
+    /// The running-realm states [`Interp::enter_realm`] saved, innermost last
+    /// (see [`call::RealmGuard`]): roots of every collection.
+    realm_guards: Vec<call::SavedRealm>,
+    /// What Rust frames that swap the running environment by hand saved
+    /// (see [`gc::HeldEnv`]), innermost last: roots of every collection.
+    held_envs: Vec<gc::HeldEnv>,
     /// The `created_realms` index of the realm whose function is *currently
     /// executing* — `None` for the main realm. Pushed on entry to every native
     /// method dispatch and every user-closure invocation (derived from the
@@ -3370,6 +3385,59 @@ struct CreatedRealm {
     /// The realm's global `this` value when it is not its global object: a
     /// `node:vm` context's proxy in front of the contextified object.
     this_value: Option<NanBox>,
+    /// A `node:vm` context made with `microtaskMode: 'afterEvaluate'`: the
+    /// promise jobs a script run in it queues run right after it.
+    own_jobs: bool,
+    /// The object that names this realm to JS by its index: the
+    /// `$262.createRealm()` realm object or the `ShadowRealm` instance. While
+    /// it lives, the realm does (see `gc`).
+    owner: Option<Handle>,
+    /// Never freed: a `$262.agent` worker's realm, or one a module graph was
+    /// loaded into (whose records name it by index).
+    pinned: bool,
+    /// Freed by a collection (nothing could reach it any more): its slot
+    /// holds no values and waits in `Interp::free_realms` for reuse.
+    freed: bool,
+}
+
+impl CreatedRealm {
+    /// A realm built by `install_globals` into `global_scope`.
+    fn new(
+        global_scope: Scope,
+        global_this: NanBox,
+        intrinsics: RealmIntrinsics,
+        regexp_proto: Option<Handle>,
+        intl_protos: alloc::collections::BTreeMap<u16, Handle>,
+    ) -> Self {
+        CreatedRealm {
+            global_scope,
+            global_this,
+            intrinsics,
+            regexp_proto,
+            intl_protos,
+            contextified: false,
+            strings_allowed: true,
+            this_value: None,
+            own_jobs: false,
+            owner: None,
+            pinned: false,
+            freed: false,
+        }
+    }
+
+    /// The empty slot of a freed realm.
+    fn freed() -> Self {
+        CreatedRealm {
+            freed: true,
+            ..Self::new(
+                Scope::root(),
+                NanBox::undefined(),
+                RealmIntrinsics::default(),
+                None,
+                alloc::collections::BTreeMap::new(),
+            )
+        }
+    }
 }
 
 impl Interp {
@@ -3511,6 +3579,10 @@ impl Interp {
             global_scope: Scope::root(),
             created_realms: Vec::new(),
             fn_realm: alloc::collections::BTreeMap::new(),
+            env_realm: alloc::collections::BTreeMap::new(),
+            free_realms: Vec::new(),
+            realm_guards: Vec::new(),
+            held_envs: Vec::new(),
             cur_realm: None,
             main_global_this: NanBox::undefined(),
             main_global_scope: Scope::root(),

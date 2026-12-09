@@ -2624,6 +2624,22 @@ impl Interp {
         self.cur_realm = Some(realm_idx);
         self.realm.restore_intrinsics(intrinsics);
         let saved_intl = self.realm.replace_intl_protos(child_intl);
+        // A module graph's records name the realm by index: never freed.
+        self.created_realms[realm_idx].pinned = true;
+        let held = self.hold_env(super::gc::HeldEnv {
+            realm: saved_realm,
+            scopes: alloc::vec![
+                saved_current.clone(),
+                saved_global_scope.clone(),
+                saved_var_scope.clone(),
+            ],
+            vals: alloc::vec![saved_global_this, saved_this, saved_new_target],
+            handles: saved_intl
+                .values()
+                .copied()
+                .chain(super::gc::intrinsic_handles(&saved_intrinsics))
+                .collect(),
+        });
 
         let outcome = (|this: &mut Self| -> Result<NanBox, ExecError> {
             // Load is the parse/resolution phase (a SyntaxError in the fixture
@@ -2658,6 +2674,7 @@ impl Interp {
                 .unwrap_or_else(NanBox::undefined))
         })(self);
 
+        self.release_env(held);
         self.created_realms[realm_idx].intl_protos = self.realm.replace_intl_protos(saved_intl);
         self.current = saved_current;
         self.global_scope = saved_global_scope;
