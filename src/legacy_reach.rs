@@ -85,10 +85,12 @@ pub fn note() {
 
 /// Whether `s` contains `caller` or `arguments`.
 fn mentions(s: &[u8]) -> bool {
-    fn has(s: &[u8], w: &[u8]) -> bool {
-        s.len() >= w.len() && s.windows(w.len()).any(|x| x == w)
-    }
-    has(s, b"caller") || has(s, b"arguments")
+    // (One pass, comparing only where a `c` or an `a` starts.)
+    s.iter().enumerate().any(|(i, &b)| match b {
+        b'c' => s[i..].starts_with(b"caller"),
+        b'a' => s[i..].starts_with(b"arguments"),
+        _ => false,
+    })
 }
 
 /// The lexer's hook, for each token it makes (see the module docs):
