@@ -88,6 +88,45 @@ where
     }
 }
 
+/// A getter-only, enumerable accessor `name` on `proto` (a WebIDL
+/// attribute).
+fn add_getter<G>(interp: &mut Interp, proto: NanBox, name: &str, get: G)
+where
+    G: FnMut(&mut Ctx<'_>, NanBox, &[NanBox]) -> Result<NanBox, NanBox> + 'static,
+{
+    let g = interp.register_fn(&format!("get {name}"), 0, get);
+    if let Some(h) = proto.as_handle().map(Handle::from_raw) {
+        interp
+            .realm_mut()
+            .define_fresh_accessor(h, name, (g, NanBox::undefined()), true);
+    }
+}
+
+/// Gives the global constructor `name` (`ctor`) a WebIDL interface's shape:
+/// a non-enumerable global, a non-writable `prototype` and the prototype's
+/// `@@toStringTag`.
+fn webidl_class(interp: &mut Interp, name: &str, ctor: NanBox) {
+    if let Some(g) = interp.global_object() {
+        interp.realm_mut().mark_hidden(g, name);
+    }
+    if let Some(c) = ctor.as_handle().map(Handle::from_raw) {
+        interp.realm_mut().mark_hidden(c, "prototype");
+        interp.realm_mut().set_readonly_property(c, "prototype");
+    }
+    if let Some(p) = prototype_of(interp, ctor).and_then(|p| p.as_handle()) {
+        let p = Handle::from_raw(p);
+        let tag = interp.well_known_symbol("toStringTag");
+        let v = interp.with_ctx(|cx| cx.string(name));
+        interp.define_symbol_constant(p, tag, v);
+    }
+}
+
+/// A hidden slot of `this`, if set.
+fn hidden_slot(cx: &mut Ctx, this: NanBox, key: &str) -> Option<NanBox> {
+    let h = this.as_handle().map(Handle::from_raw)?;
+    cx.interp_mut().realm().get_property(h, key)
+}
+
 /// Build a JS value carrying an `InvalidCharacterError`-style name.
 fn named_error(cx: &mut Ctx, name: &str, message: &str) -> NanBox {
     let e = cx.error(message);
@@ -103,12 +142,22 @@ fn named_error(cx: &mut Ctx, name: &str, message: &str) -> NanBox {
 fn install_encoding(interp: &mut Interp) {
     // --- TextEncoder ---
     let enc_ctor = interp.register_global_constructor("TextEncoder", 0, |cx, this, _args| {
-        let e = cx.string("utf-8");
-        cx.set(this, "encoding", e);
+        if let Some(h) = this.as_handle().map(Handle::from_raw) {
+            cx.interp_mut()
+                .realm_mut()
+                .set_hidden_property(h, ENC_BRAND, NanBox::boolean(true));
+        }
         Ok(this)
     });
+    webidl_class(interp, "TextEncoder", enc_ctor);
     if let Some(proto) = prototype_of(interp, enc_ctor) {
-        add_method(interp, proto, "encode", 1, |cx, _this, args| {
+        add_getter(interp, proto, "encoding", |cx, this, _args| {
+            if hidden_slot(cx, this, ENC_BRAND).is_none() {
+                return Err(invalid_this(cx, "TextEncoder"));
+            }
+            Ok(cx.string("utf-8"))
+        });
+        add_method(interp, proto, "encode", 0, |cx, _this, args| {
             let s = if is_nullish(arg(args, 0)) {
                 String::new()
             } else {
@@ -168,13 +217,58 @@ fn install_encoding(interp: &mut Interp) {
         let fatal = read_bool(cx, "fatal");
         let ignore_bom = read_bool(cx, "ignoreBOM");
         let enc_v = cx.string(encoding);
-        cx.set(this, "encoding", enc_v);
-        cx.set(this, "fatal", NanBox::boolean(fatal));
-        cx.set(this, "ignoreBOM", NanBox::boolean(ignore_bom));
+        if let Some(h) = this.as_handle().map(Handle::from_raw) {
+            let realm = cx.interp_mut().realm_mut();
+            realm.set_hidden_property(h, DEC_ENCODING, enc_v);
+            realm.set_hidden_property(h, DEC_FATAL, NanBox::boolean(fatal));
+            realm.set_hidden_property(h, DEC_IGNORE_BOM, NanBox::boolean(ignore_bom));
+        }
         Ok(this)
     });
+    webidl_class(interp, "TextDecoder", dec_ctor);
     if let Some(proto) = prototype_of(interp, dec_ctor) {
-        add_method(interp, proto, "decode", 1, |cx, this, args| {
+        for key in [DEC_ENCODING, DEC_FATAL, DEC_IGNORE_BOM] {
+            let name = match key {
+                DEC_ENCODING => "encoding",
+                DEC_FATAL => "fatal",
+                _ => "ignoreBOM",
+            };
+            add_getter(interp, proto, name, move |cx, this, _args| {
+                hidden_slot(cx, this, key).ok_or_else(|| invalid_this(cx, "TextDecoder"))
+            });
+        }
+        // `util.inspect` shows the attributes (they are not own properties):
+        // as an object holding them, a `TextDecoder` (by its prototype chain)
+        // that is shown plainly (its own inspect hook masked).
+        let proto_slot = interp.persist(proto);
+        let custom_key = {
+            let sym = interp.symbol_for("nodejs.util.inspect.custom");
+            interp.member_key(sym)
+        };
+        let key2 = custom_key.clone();
+        let show = interp.register_fn("[nodejs.util.inspect.custom]", 2, move |cx, this, _a| {
+            let proto = cx.persistent(proto_slot).as_handle().map(Handle::from_raw);
+            let realm = cx.interp_mut().realm_mut();
+            let shape = realm.new_object_with_proto(proto);
+            realm.set_hidden_property(shape, &key2, NanBox::undefined());
+            let out = realm.new_object_with_proto(Some(shape));
+            for (key, name) in [
+                (DEC_ENCODING, "encoding"),
+                (DEC_FATAL, "fatal"),
+                (DEC_IGNORE_BOM, "ignoreBOM"),
+            ] {
+                let v = hidden_slot(cx, this, key).ok_or_else(|| invalid_this(cx, "TextDecoder"))?;
+                cx.interp_mut().realm_mut().set_property(out, name, v);
+            }
+            Ok(NanBox::handle(out.to_raw()))
+        });
+        if let Some(p) = proto.as_handle().map(Handle::from_raw) {
+            interp.realm_mut().set_hidden_property(p, &custom_key, show);
+        }
+        add_method(interp, proto, "decode", 0, |cx, this, args| {
+            if hidden_slot(cx, this, DEC_ENCODING).is_none() {
+                return Err(invalid_this(cx, "TextDecoder"));
+            }
             let input = read_bytes(cx, arg(args, 0));
             let opts = arg(args, 1);
             let stream = !is_nullish(opts)
@@ -196,19 +290,12 @@ fn install_encoding(interp: &mut Interp) {
             };
             bytes.extend_from_slice(&input);
             let started = hidden(cx, DEC_STARTED).is_some();
-            let encoding = cx
-                .get(this, "encoding")
-                .ok()
+            let encoding = hidden_slot(cx, this, DEC_ENCODING)
                 .and_then(|v| cx.to_string(v).ok())
                 .unwrap_or_else(|| String::from("utf-8"));
-            let fatal = cx
-                .get(this, "fatal")
-                .map(|v| cx.to_boolean(v))
-                .unwrap_or(false);
-            let ignore_bom = cx
-                .get(this, "ignoreBOM")
-                .map(|v| cx.to_boolean(v))
-                .unwrap_or(false);
+            let fatal = hidden_slot(cx, this, DEC_FATAL).is_some_and(|v| cx.to_boolean(v));
+            let ignore_bom =
+                hidden_slot(cx, this, DEC_IGNORE_BOM).is_some_and(|v| cx.to_boolean(v));
             let keep = if stream {
                 incomplete_tail(&bytes, &encoding)
             } else {
@@ -243,6 +330,20 @@ fn install_encoding(interp: &mut Interp) {
 /// started (past where a BOM could be).
 const DEC_PENDING: &str = "\0decPending";
 const DEC_STARTED: &str = "\0decStarted";
+/// A `TextDecoder`'s `encoding` / `fatal` / `ignoreBOM`, and a
+/// `TextEncoder`'s brand.
+const DEC_ENCODING: &str = "\0decEncoding";
+const DEC_FATAL: &str = "\0decFatal";
+const DEC_IGNORE_BOM: &str = "\0decIgnoreBOM";
+const ENC_BRAND: &str = "\0textEncoder";
+
+/// Node's `ERR_INVALID_THIS` for a `class` method called on another object.
+fn invalid_this(cx: &mut Ctx, class: &str) -> NanBox {
+    let e = cx.type_error(&format!("Value of \"this\" must be of type {class}"));
+    let c = cx.string("ERR_INVALID_THIS");
+    cx.set(e, "code", c);
+    e
+}
 
 /// How many trailing bytes of `bytes` are an incomplete character in
 /// `encoding` (to hold back while streaming).
@@ -483,6 +584,11 @@ fn install_base64(interp: &mut Interp) {
             )),
         }
     });
+    // (Enumerable globals, as Node's.)
+    if let Some(g) = interp.global_object() {
+        interp.realm_mut().clear_hidden_property(g, "atob");
+        interp.realm_mut().clear_hidden_property(g, "btoa");
+    }
 }
 
 // ===========================================================================

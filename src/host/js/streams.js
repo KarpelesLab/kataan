@@ -274,7 +274,9 @@
     if (lengths && lengths.constructor !== undefined) {
       defineProperty(cls, 'length', { value: lengths.constructor, configurable: true });
     }
-    defineProperty(proto, Symbol.toStringTag, { value: name, configurable: true });
+    defineProperty(cls, 'prototype', { writable: false });
+    // (Node's TextEncoderStream / TextDecoderStream have no @@toStringTag.)
+    if (name !== null) defineProperty(proto, Symbol.toStringTag, { value: name, configurable: true });
   }
   function illegal() { throw new $TypeError('Illegal constructor'); }
   function define(name, value) {
@@ -2610,7 +2612,7 @@
     get readable() { return genericOf(this, 'TextEncoderStream').transform.readable.obj; }
     get writable() { return genericOf(this, 'TextEncoderStream').transform.writable.obj; }
   }
-  webidl(TextEncoderStream, 'TextEncoderStream', { constructor: 0 });
+  webidl(TextEncoderStream, null, { constructor: 0 });
 
   // BufferSource (shared allowed) → a Uint8Array over the same bytes.
   function bufferSourceBytes(v, allowShared) {
@@ -2711,7 +2713,7 @@
     get readable() { return genericOf(this, 'TextDecoderStream').transform.readable.obj; }
     get writable() { return genericOf(this, 'TextDecoderStream').transform.writable.obj; }
   }
-  webidl(TextDecoderStream, 'TextDecoderStream', { constructor: 0 });
+  webidl(TextDecoderStream, null, { constructor: 0 });
 
   // =========================================================================
   // Compression streams (WHATWG Compression)
