@@ -2461,24 +2461,38 @@ impl Realm {
         // keeps its own, put back when it runs again (its stamp, the
         // prototype epoch, says whether it still holds).
         if realm != self.running_realm {
-            let out = self.running_realm as usize;
-            if out != Self::REALM_BUILDING as usize {
-                if out >= self.array_iter_jits.len() {
-                    self.array_iter_jits
-                        .resize(out + 1, builtins_fast::ArrayIterJit::default());
-                }
-                self.array_iter_jits[out] = self.array_iter_jit;
-            }
-            self.array_iter_jit = self
-                .array_iter_jits
-                .get(realm as usize)
-                .copied()
-                .unwrap_or_default();
+            self.swap_array_iter_jit(realm);
         }
         self.running_realm = realm;
         self.in_created_realm = realm != 0;
         self.jit_calls_off = realm == Self::REALM_BUILDING;
         self.refresh_realm_tags();
+    }
+
+    /// [`set_running_realm`](Self::set_running_realm)'s keeping of the
+    /// realm left's [`array_iter_jit`](Self::array_iter_jit) and putting
+    /// back the one `realm` left (an empty one is kept by no entry: a
+    /// switch between realms that publish none copies nothing).
+    #[inline]
+    fn swap_array_iter_jit(&mut self, realm: u32) {
+        const EMPTY: u64 = u64::MAX;
+        let out = self.running_realm as usize;
+        if out != Self::REALM_BUILDING as usize
+            && (self.array_iter_jit.stamp != EMPTY || out < self.array_iter_jits.len())
+        {
+            if out >= self.array_iter_jits.len() {
+                self.array_iter_jits
+                    .resize(out + 1, builtins_fast::ArrayIterJit::default());
+            }
+            self.array_iter_jits[out] = self.array_iter_jit;
+        }
+        match self.array_iter_jits.get(realm as usize) {
+            Some(j) => self.array_iter_jit = *j,
+            None if self.array_iter_jit.stamp != EMPTY => {
+                self.array_iter_jit = builtins_fast::ArrayIterJit::default();
+            }
+            None => {}
+        }
     }
 
     /// Notes that the function at `raw` (a handle's raw bits) belongs to a
@@ -2506,6 +2520,11 @@ impl Realm {
         realm: usize,
         recs: Option<(Handle, Handle, Handle, Handle)>,
     ) {
+        // (A realm made or freed: no array-iteration open it published
+        // before is its own any more.)
+        if let Some(j) = self.array_iter_jits.get_mut(realm) {
+            *j = builtins_fast::ArrayIterJit::default();
+        }
         if Self::realm_tag(realm).is_none() {
             return;
         }
@@ -3555,7 +3574,7 @@ impl Realm {
     /// array (never any side-table state) the elements are exactly its
     /// indices below `length`, each a plain data property unless a hole.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub(crate) fn plain_root_array_elems(&self, handle: Handle) -> Option<(Handle, &[NanBox])> {
         match self.heap.get(handle) {
             Some(Cell::Array(a)) if !a.has_side_state() => Some((self.plain_array_default(a)?, a)),

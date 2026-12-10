@@ -522,6 +522,7 @@ impl Interp {
 
     /// The *currently-running* realm's intrinsic `%RegExp%`, as
     /// [`current_regexp_proto`](Self::current_regexp_proto) its prototype.
+    #[cfg_attr(not(feature = "regex"), allow(dead_code))]
     pub(crate) fn current_regexp_ctor(&self) -> Option<Handle> {
         match self.cur_realm {
             Some(idx) => self.created_realms.get(idx).and_then(|r| r.regexp_ctor),
