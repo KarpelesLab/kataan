@@ -3142,8 +3142,9 @@ pub(crate) fn emit_call(a: &mut X64Assembler, e: &CallEmit<'_>) -> Option<()> {
         let plain = a.new_label();
         let hook = a.new_label();
         // (Plainly lazy ones are pending from here, and may stay so past
-        // the call: `PlainLazy::seq`.)
-        a.plain_lazy_store();
+        // the call: `PlainLazy::seq`. `r10` is free here: the limit checks
+        // load it before anything reads it, and the slow path reads none.)
+        a.plain_lazy_store_with(Some(r::R10));
         a.plain_lazy_seq();
         a.g_mem(true, &[0x83], 7, RBP, c.pend); // cmp qword [rbp+pend], -1
         a.code.push(0xff);
@@ -5715,13 +5716,23 @@ impl X64Assembler {
     /// `0` when that one is materialized. Nothing when the innermost one
     /// is materialized already (all are).
     pub(crate) fn plain_lazy_store(&mut self) {
+        self.plain_lazy_store_with(None);
+    }
+
+    /// [`plain_lazy_store`](Self::plain_lazy_store), clobbering `scratch`
+    /// (when given, a free register) instead of saving and restoring `rax`
+    /// around its use.
+    pub(crate) fn plain_lazy_store_with(&mut self, scratch: Option<u8>) {
         let levels = self.plain_lazy.clone();
         let n = levels.len();
         if n == 0 {
             return;
         }
+        let tmp = scratch.unwrap_or(r::RAX);
         let done = self.new_label();
-        self.code.push(0x50); // push rax
+        if scratch.is_none() {
+            self.code.push(0x50); // push rax
+        }
         // cmp qword [rbp + hdr], -1 (`RECV_CACHE_EMPTY`)
         let hdr_empty = |a: &mut Self, d: i32| {
             a.g_mem(true, &[0x83], 7, RBP, d);
@@ -5741,17 +5752,19 @@ impl X64Assembler {
                     if k == j {
                         self.g_store_imm32(RBP, save, 0);
                     } else {
-                        self.g_lea_label(r::RAX, levels[k - 1].stub);
-                        self.g_store(RBP, save, r::RAX);
+                        self.g_lea_label(tmp, levels[k - 1].stub);
+                        self.g_store(RBP, save, tmp);
                     }
                 }
             }
-            self.g_lea_label(r::RAX, levels[n - 1].stub);
-            self.g_store(RBP, levels[n - 1].pend, r::RAX);
+            self.g_lea_label(tmp, levels[n - 1].stub);
+            self.g_store(RBP, levels[n - 1].pend, tmp);
             self.jmp(done);
         }
         self.bind(done);
-        self.code.push(0x58); // pop rax
+        if scratch.is_none() {
+            self.code.push(0x58); // pop rax
+        }
         self.last_store = None;
     }
 
