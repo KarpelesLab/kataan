@@ -333,7 +333,7 @@ impl KeepBodies {
 
 /// A way into another realm's compiled function (a **cross-realm way**):
 /// what the call sequence's entry, the cross-realm trampoline
-/// ([`xrealm_trampoline`]), enters the callee's realm with before it calls
+/// (`xrealm_trampoline`), enters the callee's realm with before it calls
 /// the callee's own native-call entry. The way's `code` is the trampoline,
 /// its `hl_code` this record's address (its `hl_frame` is
 /// [`CallTarget::NO_HL`]: never headerless), its `frame_bytes` the callee's.
