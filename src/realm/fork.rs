@@ -176,6 +176,7 @@ impl Realm {
             multi_realm: self.multi_realm.clone(),
             in_created_realm: self.in_created_realm.clone(),
             running_realm: self.running_realm.clone(),
+            realms_made: self.realms_made.clone(),
             created_fns: self.created_fns.clone(),
             coll_hint: self.coll_hint.clone(),
             str_special: self.str_special.clone(),

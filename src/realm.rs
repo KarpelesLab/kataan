@@ -892,6 +892,9 @@ pub struct Realm {
     /// A VM function's home realm (`FnProto::tier`'s) is the one its code was
     /// installed in.
     pub running_realm: u32,
+    /// How many realms the host has made (wrapping): compiled loops poll
+    /// more often while it moves (`jit_tier::refresh_poll_interval`).
+    pub realms_made: u32,
     /// Bit `i` set: the heap slot `i` holds (or held) a function of a created
     /// realm (`Interp::fn_realm`'s keys). A clear bit proves the function at
     /// that slot is the main realm's, so the main realm's fast paths may
@@ -1521,6 +1524,7 @@ impl Realm {
             multi_realm: false,
             in_created_realm: false,
             running_realm: 0,
+            realms_made: 0,
             created_fns: Vec::new(),
             coll_hint: (u64::MAX, 0, 0),
             str_special: false,

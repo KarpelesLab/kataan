@@ -504,6 +504,7 @@ impl Interp {
         // towards bringing one about.
         self.realm
             .adjust_external_memory(super::gc::REALM_EXTERNAL_BYTES as isize);
+        self.realm.realms_made = self.realm.realms_made.wrapping_add(1);
         // (Its intrinsics name it: entering it makes it the running realm.)
         self.created_realms[idx].intrinsics.realm =
             u32::try_from(idx + 1).unwrap_or(crate::realm::Realm::REALM_BUILDING);

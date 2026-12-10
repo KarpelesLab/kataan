@@ -77,20 +77,27 @@ pub(super) fn osr_threshold() -> u32 {
 /// interpreter does).
 const POLL_INTERVAL: u64 = 1024;
 
-/// [`POLL_INTERVAL`] once several realms exist: a dead realm is freed only
-/// by a collection, and a loop making realms in built-ins (`new
+/// [`POLL_INTERVAL`] while realms are being made: a dead realm is freed
+/// only by a collection, and a loop making realms in built-ins (`new
 /// ShadowRealm()`, `vm.createContext`) reaches no other safepoint, so its
-/// polls come often enough that few realms wait (the poll's inline test is
-/// a few loads when nothing is due).
+/// polls come often enough that few realms wait.
 const REALM_POLL_INTERVAL: u64 = 32;
 
 /// Points [`TierRuntime::poll_interval`] at the interval for the realm's
-/// state (see [`REALM_POLL_INTERVAL`]).
+/// state: [`REALM_POLL_INTERVAL`] when a realm was made since the last
+/// look (`Realm::realms_made`), else [`POLL_INTERVAL`].
 #[inline]
 fn refresh_poll_interval(ctx: &mut Ctx) {
-    if ctx.realm.multi_realm && ctx.jit_rt.poll_interval > REALM_POLL_INTERVAL {
-        ctx.jit_rt.poll_interval = REALM_POLL_INTERVAL;
+    if !ctx.realm.multi_realm || exit_stress() {
+        return;
     }
+    let made = ctx.realm.realms_made;
+    ctx.jit_rt.poll_interval = if made == ctx.jit_rt.realms_seen {
+        POLL_INTERVAL
+    } else {
+        REALM_POLL_INTERVAL
+    };
+    ctx.jit_rt.realms_seen = made;
 }
 
 /// The generic tier's per-context runtime state.
@@ -155,6 +162,8 @@ pub(super) struct TierRuntime {
     left: Option<(usize, alloc::vec::Vec<(usize, Reg)>)>,
     /// What a back-edge poll returns to its loop: polls until the next one.
     poll_interval: u64,
+    /// `Realm::realms_made` as [`refresh_poll_interval`] last saw it.
+    realms_seen: u32,
     /// Set by a compiled integer version's overflow bail (or entry
     /// failure) that asked for a register's demotion: the next back-edge
     /// poll calls [`jit_helper_backedge`], which has the polling body
@@ -231,6 +240,7 @@ impl Default for TierRuntime {
             resume: None,
             left: None,
             poll_interval: if exit_stress() { 1 } else { POLL_INTERVAL },
+            realms_seen: 0,
             demote: false,
             leave_soon: false,
             leave_tries: 0,
