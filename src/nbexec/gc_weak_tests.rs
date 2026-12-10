@@ -696,6 +696,69 @@ fn a_deferred_namespace_first_access_collects() {
     );
 }
 
+/// A method call through a deferred namespace (`ns.probe()`) is an access
+/// that reads an export, so it evaluates the module first, as a read does
+/// (it called the hoisted function the namespace was made with, the module
+/// never run: its bindings uninitialized); and the body collects.
+#[cfg(all(feature = "module", feature = "std"))]
+#[test]
+fn a_deferred_namespace_method_call_evaluates_and_collects() {
+    let n = churn_n();
+    let main = "import defer * as ns from 'lib.mjs';
+                const held = { h: 'held' };
+                globalThis.result = [held.h, ns.probe(), ns.box.tag].join();";
+    let (v, peak) = run_modules(&[("main.mjs", main), ("lib.mjs", &churning_lib(n))]);
+    assert_eq!(v, format!("held,lib:{0},lib", n - 1));
+    assert!(
+        verifying() || peak < CHURN_BOUND,
+        "{peak} objects at once: the deferred module's body did not collect"
+    );
+}
+
+/// Every form of call through a deferred namespace evaluates the module
+/// first (a plain, optional, tagged, `.call` and `new` call, each on a
+/// namespace of its own), once; and a method call through an ordinary
+/// namespace reads the export's live binding.
+#[cfg(all(feature = "module", feature = "std"))]
+#[test]
+fn calls_through_deferred_namespaces_evaluate_their_modules() {
+    let lib = "globalThis.evaluated = (globalThis.evaluated || 0) + 1;
+               let state = 'ready';
+               export function get() { return state; }
+               export class K { constructor() { this.v = state; } }";
+    let main = "import defer * as a from 'a.mjs';
+                import defer * as b from 'b.mjs';
+                import defer * as c from 'c.mjs';
+                import defer * as d from 'd.mjs';
+                import defer * as e from 'e.mjs';
+                import * as live from 'live.mjs';
+                const out = [globalThis.evaluated || 0];
+                const t = (f) => { try { out.push(f()); } catch (x) { out.push(x.name); } };
+                t(() => a.get());
+                t(() => b.get?.());
+                t(() => c.get`x`);
+                t(() => d.get.call(null));
+                t(() => new e.K().v);
+                t(() => a.get());
+                out.push(globalThis.evaluated);
+                t(() => live.f());
+                live.swap();
+                for (let i = 0; i < 3; i++) t(() => live.f());
+                globalThis.result = out.join();";
+    let live = "export function f() { return 'one'; }
+                export function swap() { f = function () { return 'two'; }; }";
+    let (v, _) = run_modules(&[
+        ("main.mjs", main),
+        ("a.mjs", lib),
+        ("b.mjs", lib),
+        ("c.mjs", lib),
+        ("d.mjs", lib),
+        ("e.mjs", lib),
+        ("live.mjs", live),
+    ]);
+    assert_eq!(v, "0,ready,ready,ready,ready,ready,ready,5,one,two,two,two");
+}
+
 /// With a second realm alive, module bodies — a dynamically imported
 /// graph's, and an entry graph's — still collect.
 #[cfg(all(feature = "module", feature = "std"))]

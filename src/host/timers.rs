@@ -63,10 +63,11 @@ pub(crate) use imp::install_async;
 pub(crate) use imp::{Completion, IoSender, io_begin, rejection_hook, set_rejection_hook};
 #[cfg(feature = "std")]
 pub use imp::{
-    LoopSender, SourceEvent, close_source, handle_uncaught, is_alive, open_source, open_source_as,
-    open_source_in, refresh_timer, restore_with_timers, run_ticks, set_next_timer_resource,
-    set_source_ref, set_timer_ref, set_virtual_time, snapshot_with_timers, spawn_blocking,
-    spawn_blocking_as, spawn_blocking_in, spawn_pool, timer_has_ref, update_loop_time,
+    HandlerResult, JobCall, LoopSender, SourceEvent, close_source, handle_uncaught, is_alive,
+    open_source, open_source_as, open_source_in, open_source_job, open_source_job_as,
+    refresh_timer, restore_with_timers, run_ticks, set_next_timer_resource, set_source_ref,
+    set_timer_ref, set_virtual_time, snapshot_with_timers, spawn_blocking, spawn_blocking_as,
+    spawn_blocking_in, spawn_pool, timer_has_ref, update_loop_time,
 };
 
 /// Ends the process with `code`, as `std::process::exit` does, first
@@ -248,7 +249,36 @@ mod imp {
         Closed,
     }
 
-    type Handler = Box<dyn FnMut(&mut Ctx<'_>, SourceEvent) -> Result<(), NanBox>>;
+    /// The JS call a source's handler hands back to the loop
+    /// ([`open_source_job_as`], [`spawn_blocking_in`]): `f(…args)` with
+    /// `this` undefined, made by the loop **after** the handler has
+    /// returned, as a job of the collecting loop (`Interp::call_job`), so
+    /// the callback may collect garbage as it runs.
+    ///
+    /// This is what lets an I/O callback collect without auditing what its
+    /// handler holds: by the time of the call the handler's frame is gone,
+    /// and the callee and arguments are rooted for the call's duration;
+    /// what a handler keeps across events (its captured state) is
+    /// persistent handles already, as any collection between two events
+    /// demands.
+    pub struct JobCall {
+        f: NanBox,
+        args: Vec<NanBox>,
+    }
+
+    impl JobCall {
+        /// The call `f(…args)` (`this` undefined).
+        #[must_use]
+        pub fn new(f: NanBox, args: Vec<NanBox>) -> Self {
+            JobCall { f, args }
+        }
+    }
+
+    /// What a source's handler returns: the callback to call as a job, if
+    /// any.
+    pub type HandlerResult = Result<Option<JobCall>, NanBox>;
+
+    type Handler = Box<dyn FnMut(&mut Ctx<'_>, SourceEvent) -> HandlerResult>;
 
     struct Source {
         /// `None` while the handler is running (it is taken out of the table so
@@ -565,9 +595,19 @@ mod imp {
     /// the loop thread for each payload sent through the returned
     /// [`LoopSender`], then once with [`SourceEvent::Closed`]. A ref'd source
     /// (the default) keeps `run_event_loop` running until it closes.
-    pub fn open_source<F>(handler: F) -> LoopSender
+    pub fn open_source<F>(mut handler: F) -> LoopSender
     where
         F: FnMut(&mut Ctx<'_>, SourceEvent) -> Result<(), NanBox> + 'static,
+    {
+        open_source_job(move |cx, ev| handler(cx, ev).map(|()| None))
+    }
+
+    /// [`open_source`] whose handler hands its JS callback back to the loop
+    /// as a [`JobCall`] rather than calling it, so the callback runs as a
+    /// collecting job.
+    pub fn open_source_job<F>(handler: F) -> LoopSender
+    where
+        F: FnMut(&mut Ctx<'_>, SourceEvent) -> HandlerResult + 'static,
     {
         let closed = Arc::new(AtomicBool::new(false));
         with_store(|s| {
@@ -607,12 +647,21 @@ mod imp {
     /// [`open_source_in`] for a resource of the `node:async_hooks` provider
     /// type `kind` (`TCPWRAP`, `GETADDRINFOREQWRAP`, …), whose `init` hook
     /// runs now.
-    pub fn open_source_as<F>(cx: &mut Ctx<'_>, kind: &'static str, handler: F) -> LoopSender
+    pub fn open_source_as<F>(cx: &mut Ctx<'_>, kind: &'static str, mut handler: F) -> LoopSender
     where
         F: FnMut(&mut Ctx<'_>, SourceEvent) -> Result<(), NanBox> + 'static,
     {
+        open_source_job_as(cx, kind, move |cx, ev| handler(cx, ev).map(|()| None))
+    }
+
+    /// [`open_source_as`] whose handler hands its JS callback back to the
+    /// loop as a [`JobCall`] (see [`open_source_job`]).
+    pub fn open_source_job_as<F>(cx: &mut Ctx<'_>, kind: &'static str, handler: F) -> LoopSender
+    where
+        F: FnMut(&mut Ctx<'_>, SourceEvent) -> HandlerResult + 'static,
+    {
         let origin = capture(cx);
-        let sender = open_source(handler);
+        let sender = open_source_job(handler);
         let id = sender.id();
         with_store(|s| {
             if let Some(src) = s.sources.get_mut(&id) {
@@ -896,12 +945,13 @@ mod imp {
     }
 
     /// Runs `work` on the I/O thread pool, then `done` with its result on the
-    /// loop thread (as a ref'd source, so the loop waits for it).
+    /// loop thread (as a ref'd source, so the loop waits for it), then the
+    /// [`JobCall`] `done` hands back, if any, as a collecting job.
     pub fn spawn_blocking<T, W, D>(work: W, done: D)
     where
         T: Send + 'static,
         W: FnOnce() -> T + Send + 'static,
-        D: FnOnce(&mut Ctx<'_>, T) -> Result<(), NanBox> + 'static,
+        D: FnOnce(&mut Ctx<'_>, T) -> HandlerResult + 'static,
     {
         spawn_blocking_with(None, work, done);
     }
@@ -912,7 +962,7 @@ mod imp {
     where
         T: Send + 'static,
         W: FnOnce() -> T + Send + 'static,
-        D: FnOnce(&mut Ctx<'_>, T) -> Result<(), NanBox> + 'static,
+        D: FnOnce(&mut Ctx<'_>, T) -> HandlerResult + 'static,
     {
         spawn_blocking_with(Some((cx, DEFAULT_SOURCE)), work, done);
     }
@@ -923,7 +973,7 @@ mod imp {
     where
         T: Send + 'static,
         W: FnOnce() -> T + Send + 'static,
-        D: FnOnce(&mut Ctx<'_>, T) -> Result<(), NanBox> + 'static,
+        D: FnOnce(&mut Ctx<'_>, T) -> HandlerResult + 'static,
     {
         spawn_blocking_with(Some((cx, kind)), work, done);
     }
@@ -932,19 +982,19 @@ mod imp {
     where
         T: Send + 'static,
         W: FnOnce() -> T + Send + 'static,
-        D: FnOnce(&mut Ctx<'_>, T) -> Result<(), NanBox> + 'static,
+        D: FnOnce(&mut Ctx<'_>, T) -> HandlerResult + 'static,
     {
         let mut done = Some(done);
         let handler = move |cx: &mut Ctx<'_>, ev| match ev {
             SourceEvent::Data(b) => match (b.downcast::<T>(), done.take()) {
                 (Ok(v), Some(d)) => d(cx, *v),
-                _ => Ok(()),
+                _ => Ok(None),
             },
-            SourceEvent::Closed => Ok(()),
+            SourceEvent::Closed => Ok(None),
         };
         let sender = match cx {
-            Some((cx, kind)) => open_source_as(cx, kind, handler),
-            None => open_source(handler),
+            Some((cx, kind)) => open_source_job_as(cx, kind, handler),
+            None => open_source_job(handler),
         };
         spawn_pool(move || {
             let v = work();
@@ -1731,11 +1781,11 @@ mod imp {
             return Ok(());
         };
         let r = match origin {
-            None => interp.with_ctx(|cx| handler(cx, ev)),
+            None => run_handler(interp, &mut handler, ev),
             Some((o, kind)) => {
                 let kind = Kind::Source(kind);
                 let outer = enter(interp, o, kind)?;
-                let r = interp.with_ctx(|cx| handler(cx, ev));
+                let r = run_handler(interp, &mut handler, ev);
                 leave(interp, o, kind, outer, r.is_ok())?;
                 if closing {
                     interp
@@ -1753,10 +1803,26 @@ mod imp {
                 }
             });
         }
-        let r = r
-            .map_err(ExecError::Throw)
-            .and_then(|()| drain_jobs(interp));
+        let r = r.and_then(|()| drain_jobs(interp));
         recover(interp, r)
+    }
+
+    /// Runs a source's handler, then the [`JobCall`] it handed back as a job
+    /// of the loop's: from the top level it may collect, with nothing of the
+    /// handler's on the stack any more (`call_job` roots the callee and the
+    /// arguments; what the handler keeps is persistent).
+    fn run_handler(
+        interp: &mut Interp,
+        handler: &mut Handler,
+        ev: SourceEvent,
+    ) -> Result<(), ExecError> {
+        match interp.with_ctx(|cx| handler(cx, ev)) {
+            Ok(Some(c)) => interp
+                .call_job(c.f, NanBox::undefined(), &c.args)
+                .map(|_| ()),
+            Ok(None) => Ok(()),
+            Err(e) => Err(ExecError::Throw(e)),
+        }
     }
 
     /// Hands an uncaught throw in `r` to `process`'s uncaught-exception

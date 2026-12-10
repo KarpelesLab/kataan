@@ -2287,11 +2287,39 @@ an embedder driving `call_job` / `run_jobs`) and `host::gc_tests`
 (`a_dynamic_import_after_vm_create_context_collects`,
 `host_loop_callbacks_collect_and_run_cleanups`), also under
 `KATAAN_GC_VERIFY=panic KATAAN_GC_THRESHOLD=256` and `KATAAN_JIT=0|eager`.
-**Still open:** an I/O completion (`host::timers` `Wake::Io`, a socket's or
-a file's callback) is a Rust closure that calls into JS holding its own
-state, unaudited, so it does not collect (a `fs.readFile` callback churning
-6M objects still peaks at 460 MB); the garbage is collected by the next
-timer or promise job. **Stale registers keep dead weak targets alive while
+**I/O callbacks collect (2026-12-10):** an event source's handler (a
+socket's, a file's, a lookup's, a child's, a zlib write's) was a Rust
+closure calling its JS callback itself, a nested non-collecting call (a
+callback churning 6M objects peaked at 460 MB). The dispatch layer now
+makes that call: a handler opened with `timers::open_source_job_as` (and
+every `spawn_blocking*` completion) returns the callback and its
+arguments as a `JobCall`, and the loop calls it with `Interp::call_job`
+after the handler has returned — so nothing of the handler's frame is
+live across the call, and the callee and arguments are rooted (the
+collection `call_job` makes first now keeps them too: an embedder's
+fresh argument used to be unrooted there). The audit of what crosses the
+call is the type's, not each site's: what a handler keeps between events
+was already persistent handles. Converted: `fs`'s asynchronous jobs and
+`watchFile`, `net` connections, servers and `dns.lookup`, `dns`'s
+queries, `child_process` events and its IPC pipe, `zlib`'s asynchronous
+writes. Measured (peak RSS, a callback churning 6M objects): `fs.readFile`
+460 → 30 MB, zlib 460 → 29 MB, `dns.lookup` 461 → 30 MB, a child's
+`'exit'` 459 → 28 MB, a socket's `'data'` 460 → 29 MB (`fs.promises`
+was already bounded, 29 MB: its continuation is a promise job). Tests:
+`host::gc_tests` (`an_fs_read_file_callback_collects` and its siblings).
+Still a nested call: `fs.watch` (several listener calls per event), a
+TLS `'handshakestart'` (work follows the call), and the sources outside
+these modules (`worker_threads`, `MessagePort`, signals, `dgram`,
+`cluster`) and the `Wake::Io` completions of `fetch` / `crypto` (which
+take `&mut Interp` and settle promises, whose jobs do collect).
+**A method call through a deferred namespace evaluates the module:**
+`import defer * as ns …; ns.get()` called the hoisted function the
+namespace was built with, the module never run (its bindings in their
+TDZ): the VM's method lookup (`vm_method_of`) read a host-exotic
+object's slot directly. A module namespace's method is now its `[[Get]]`
+then the call (the deferred evaluation collecting, as a read's does),
+which also makes `ns.f()` see a reassigned `export let f` / function.
+**Stale registers keep dead weak targets alive while
 a frame is suspended:** `async function f() { fr.register({}, 'x'); await
 …; }` never sees its cleanup before `f` returns (Node does, after a
 `gc()`): the object sits in the argument temporary of the `register` call,

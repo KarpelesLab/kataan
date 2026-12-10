@@ -874,7 +874,7 @@ fn write_async(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
             }
         }
         let v = write_result(cx, r);
-        cx.call(f, NanBox::undefined(), &[v]).map(|_| ())
+        Ok(Some(super::timers::JobCall::new(f, alloc::vec![v])))
     });
     Ok(NanBox::undefined())
 }

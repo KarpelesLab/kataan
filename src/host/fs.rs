@@ -1837,12 +1837,14 @@ fn install_jobs(interp: &mut Interp, h: crate::heap::Handle) {
                 let r = out_to_js(cx, out);
                 let f = cx.persistent(cb);
                 cx.release_persistent(cb);
-                let u = NanBox::undefined();
-                match r {
-                    Ok(v) => cx.call(f, u, &[NanBox::null(), v]),
-                    Err(e) => cx.call(f, u, &[e]),
-                }
-                .map(|_| ())
+                // (Called by the loop, as a job that may collect.)
+                Ok(Some(super::timers::JobCall::new(
+                    f,
+                    match r {
+                        Ok(v) => alloc::vec![NanBox::null(), v],
+                        Err(e) => alloc::vec![e],
+                    },
+                )))
             });
             Ok(NanBox::undefined())
         });
@@ -2211,20 +2213,20 @@ fn p_watch_file(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let mut prev = stat_of(&p);
     // What the JS listener gets: the current and previous stat arrays.
     type Change = (Option<StatRaw>, Option<StatRaw>);
-    let sender = super::timers::open_source_as(cx, "STATWATCHER", move |cx, ev| match ev {
+    let sender = super::timers::open_source_job_as(cx, "STATWATCHER", move |cx, ev| match ev {
         super::timers::SourceEvent::Data(b) => {
             let Ok(change) = b.downcast::<Change>() else {
-                return Ok(());
+                return Ok(None);
             };
             let (cur, old) = *change;
             let cur = cur.map_or(NanBox::null(), |s| s.to_js(cx, bigint));
             let old = old.map_or(NanBox::null(), |s| s.to_js(cx, bigint));
             let f = cx.persistent(lst);
-            cx.call(f, NanBox::undefined(), &[cur, old]).map(|_| ())
+            Ok(Some(super::timers::JobCall::new(f, alloc::vec![cur, old])))
         }
         super::timers::SourceEvent::Closed => {
             cx.release_persistent(lst);
-            Ok(())
+            Ok(None)
         }
     });
     let id = sender.id();

@@ -52,7 +52,7 @@ use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use super::timers::{LoopSender, SourceEvent};
+use super::timers::{JobCall, LoopSender, SourceEvent};
 
 /// The largest chunk one socket read delivers.
 const READ_CHUNK: usize = 64 * 1024;
@@ -1484,7 +1484,7 @@ fn open_conn(cx: &mut Ctx<'_>, cb: NanBox, accepted: bool) -> (u64, Conn) {
         let call: Vec<NanBox> = match e {
             SourceEvent::Data(b) => {
                 let Ok(e) = b.downcast::<Ev>() else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 match *e {
                     Ev::Connect(ends) => {
@@ -1509,7 +1509,7 @@ fn open_conn(cx: &mut Ctx<'_>, cb: NanBox, accepted: bool) -> (u64, Conn) {
                         if held {
                             flush_sock(conn_id.load(Ordering::Acquire));
                         }
-                        return Ok(());
+                        return Ok(None);
                     }
                     Ev::Session(token) => {
                         let k = cx.string("session");
@@ -1536,12 +1536,13 @@ fn open_conn(cx: &mut Ctx<'_>, cb: NanBox, accepted: bool) -> (u64, Conn) {
                 alloc::vec![cx.string("close")]
             }
         };
-        cx.call(f, u, &call).map(|_| ())
+        // (Called by the loop, as a job that may collect.)
+        Ok(Some(JobCall::new(f, call)))
     };
     let ev = if accepted {
-        super::timers::open_source(handler)
+        super::timers::open_source_job(handler)
     } else {
-        super::timers::open_source_as(cx, "TCPWRAP", handler)
+        super::timers::open_source_job_as(cx, "TCPWRAP", handler)
     };
     let id = ev.id();
     conn_id.store(id, Ordering::Release);
@@ -1901,12 +1902,12 @@ fn net_listen(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     };
     let (listener, local) = listener;
     let slot = cx.persist(arg(args, 2));
-    let ev = super::timers::open_source_as(cx, "TCPSERVERWRAP", move |cx, e| {
+    let ev = super::timers::open_source_job_as(cx, "TCPSERVERWRAP", move |cx, e| {
         let f = cx.persistent(slot);
         let call = match e {
             SourceEvent::Data(b) => {
                 let Ok(acc) = b.downcast::<Accepted>() else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let aid = next_id();
                 let k = cx.string("connection");
@@ -1922,7 +1923,7 @@ fn net_listen(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
                 alloc::vec![cx.string("close")]
             }
         };
-        cx.call(f, NanBox::undefined(), &call).map(|_| ())
+        Ok(Some(JobCall::new(f, call)))
     });
     let id = ev.id();
     let closed = Arc::new(AtomicBool::new(false));
@@ -2021,12 +2022,12 @@ fn net_listen_path(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> 
         }
     };
     let slot = cx.persist(arg(args, 1));
-    let ev = super::timers::open_source_as(cx, "PIPESERVERWRAP", move |cx, e| {
+    let ev = super::timers::open_source_job_as(cx, "PIPESERVERWRAP", move |cx, e| {
         let f = cx.persistent(slot);
         let call = match e {
             SourceEvent::Data(b) => {
                 let Ok(acc) = b.downcast::<Accepted>() else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let aid = next_id();
                 let k = cx.string("connection");
@@ -2043,7 +2044,7 @@ fn net_listen_path(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> 
                 alloc::vec![cx.string("close")]
             }
         };
-        cx.call(f, NanBox::undefined(), &call).map(|_| ())
+        Ok(Some(JobCall::new(f, call)))
     });
     let id = ev.id();
     let closed = Arc::new(AtomicBool::new(false));
@@ -2168,7 +2169,7 @@ fn dns_lookup(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
                 }
                 Err(e) => alloc::vec![error_value(cx, &e)],
             };
-            cx.call(f, NanBox::undefined(), &args).map(|_| ())
+            Ok(Some(JobCall::new(f, args)))
         },
     );
     Ok(NanBox::undefined())
