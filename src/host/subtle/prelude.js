@@ -107,6 +107,23 @@
   });
   Object.defineProperty(CryptoKey.prototype, Symbol.toStringTag,
     { value: 'CryptoKey', configurable: true });
+  var inspectCustom = Symbol.for('nodejs.util.inspect.custom');
+  Object.defineProperty(CryptoKey.prototype, inspectCustom, {
+    value: {
+      [inspectCustom](depth, options) {
+        if (depth < 0) return this;
+        var inspect = arguments[2];
+        var s = slotOf(this);
+        var o = { type: s.type, extractable: s.extractable, algorithm: s.algorithm, usages: s.usages };
+        if (typeof inspect !== 'function') return o;
+        var opts = Object.assign({}, options);
+        if (opts.depth !== null && opts.depth !== undefined) opts.depth = depth - 1;
+        return 'CryptoKey ' + inspect(o, opts);
+      }
+    }[inspectCustom],
+    writable: true, configurable: true
+  });
+  Object.defineProperty(CryptoKey, 'prototype', { writable: false });
   function makeKey(type, extractable, algorithm, usages) {
     var k = Object.create(CryptoKey.prototype);
     SLOTS.set(k, { type: type, extractable: !!extractable, algorithm: algorithm, usages: usages });
@@ -630,13 +647,8 @@
   var subtle = Object.create(SubtleCrypto.prototype);
   function method(name, length, fn) {
     var f = {
-      [name]: function () {
-        var args = arguments;
-        try {
-          return Promise.resolve(fn.apply(undefined, args));
-        } catch (e) {
-          return Promise.reject(e);
-        }
+      [name]: async function () {
+        return fn.apply(undefined, arguments);
       }
     }[name];
     Object.defineProperty(f, 'length', { value: length, configurable: true });
@@ -657,6 +669,7 @@
   method('unwrapKey', 7, unwrapKey);
   Object.defineProperty(SubtleCrypto.prototype, Symbol.toStringTag,
     { value: 'SubtleCrypto', configurable: true });
+  Object.defineProperty(SubtleCrypto, 'prototype', { writable: false });
 
   Object.defineProperty(Object.getPrototypeOf(crypto), 'subtle', {
     get: function () { return subtle; }, enumerable: true, configurable: true

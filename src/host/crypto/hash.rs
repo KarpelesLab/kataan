@@ -444,17 +444,25 @@ fn output(cx: &mut Ctx<'_>, bytes: Vec<u8>, enc: NanBox) -> R {
     make_buffer(cx, bytes)
 }
 
-/// `Hash.prototype.update(data, encoding)` → `this`.
+/// `Hash.prototype.update(data, encoding)` → `this`; also
+/// `Hmac.prototype.update` (one function, as in Node).
 fn hash_update(cx: &mut Ctx<'_>, h: NanBox, a: &[NanBox]) -> R {
-    let live = match cx.native_state::<RefCell<HashObj>>(h) {
-        Some(s) => s.borrow().st.is_some(),
-        None => return Err(foreign_this(cx, h)),
+    let live = if let Some(s) = cx.native_state::<RefCell<HashObj>>(h) {
+        s.borrow().st.is_some()
+    } else if let Some(s) = cx.native_state::<RefCell<HmacObj>>(h) {
+        s.borrow().st.is_some()
+    } else {
+        return Err(foreign_this(cx, h));
     };
     if !live {
         return Err(finalized(cx));
     }
     with_data(cx, arg(a, 0), arg(a, 1), &mut |cx, b| {
-        if let Some(s) = cx.native_state::<RefCell<HashObj>>(h)
+        if let Some(s) = cx.native_state::<RefCell<HashObj>>(h) {
+            if let Some(st) = s.borrow_mut().st.as_mut() {
+                st.update(b);
+            }
+        } else if let Some(s) = cx.native_state::<RefCell<HmacObj>>(h)
             && let Some(st) = s.borrow_mut().st.as_mut()
         {
             st.update(b);
@@ -519,25 +527,6 @@ fn hmac_new(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
     let o = attach(cx, arg(a, 2), RefCell::new(HmacObj { st: Some(st) }));
     set_options(cx, arg(a, 2), arg(a, 3));
     Ok(o)
-}
-
-/// `Hmac.prototype.update(data, encoding)` → `this`.
-fn hmac_update(cx: &mut Ctx<'_>, h: NanBox, a: &[NanBox]) -> R {
-    let live = match cx.native_state::<RefCell<HmacObj>>(h) {
-        Some(s) => s.borrow().st.is_some(),
-        None => return Err(foreign_this(cx, h)),
-    };
-    if !live {
-        return Err(finalized(cx));
-    }
-    with_data(cx, arg(a, 0), arg(a, 1), &mut |cx, b| {
-        if let Some(s) = cx.native_state::<RefCell<HmacObj>>(h)
-            && let Some(st) = s.borrow_mut().st.as_mut()
-        {
-            st.update(b);
-        }
-    })?;
-    Ok(h)
 }
 
 /// `Hmac.prototype.digest(encoding)` → the MAC, encoded; empty once
@@ -708,7 +697,6 @@ fn scrypt(cx: &mut Ctx<'_>, a: &[NanBox]) -> R {
 pub(super) const METHODS: &[(&str, &str, u32, super::Method)] = &[
     ("hashUpdate", "update", 2, hash_update),
     ("hashDigest", "digest", 1, hash_digest),
-    ("hmacUpdate", "update", 2, hmac_update),
     ("hmacDigest", "digest", 1, hmac_digest),
 ];
 
