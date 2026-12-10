@@ -51,6 +51,16 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_POLY").is_none_or(|v| v != "0"))
 }
 
+/// Whether a read's ways without a compiled-in layout load their slot at
+/// its fixed offset, as a compiled-in layout's read does
+/// (`X64Assembler::p_poly_get`), rather than handing its index to the
+/// cache hit's bounds-checked read (`KATAAN_JIT_POLYDIRECT=0`).
+#[must_use]
+pub(crate) fn direct_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_POLYDIRECT").is_none_or(|v| v != "0"))
+}
+
 /// Whether a polymorphic call site's inlined ways are tried most called
 /// first, as the interpreter counted them (`KATAAN_JIT_POLYORDER=0`: in the
 /// order first seen). The first way's guard is the cheapest to hit.

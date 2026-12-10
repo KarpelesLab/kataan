@@ -18229,15 +18229,21 @@ impl JitFunction {
                         }
                     } else {
                         // A polymorphic site's layouts (`poly`): a hit has
-                        // its slot index in `eax`, as a cache hit.
-                        // (The prefix way first: it covers most layouts.
-                        // Its hit has the value, but for a promoted result.)
+                        // its value in `rax` (`pre_hit`: each layout's slot
+                        // read at its fixed offset, no bounds to check), a
+                        // cache hit its slot index in `eax`.
+                        // (The prefix way first: it covers most layouts.)
                         let slot_in = a.new_label();
-                        let direct = s.prefix.filter(|_| num.result_xmm(op_idx, dst).is_none());
-                        a.p_prefix_get(&layout, direct, pre_hit, false);
-                        a.p_poly_slot(&layout, &s.poly, slot_in);
-                        if direct.is_none() {
-                            a.p_prefix_get(&layout, s.prefix, slot_in, true);
+                        if poly::direct_enabled() {
+                            a.p_prefix_get(&layout, s.prefix, pre_hit, false);
+                            a.p_poly_get(&layout, &s.poly, pre_hit);
+                        } else {
+                            let direct = s.prefix.filter(|_| num.result_xmm(op_idx, dst).is_none());
+                            a.p_prefix_get(&layout, direct, pre_hit, false);
+                            a.p_poly_slot(&layout, &s.poly, slot_in);
+                            if direct.is_none() {
+                                a.p_prefix_get(&layout, s.prefix, slot_in, true);
+                            }
                         }
                         a.movabs_r11(s.cache_ptr as i64); // r11 = &PropertyCache
                         a.cmp_rax_at_r11(layout.cache_shape_off);
@@ -18258,6 +18264,7 @@ impl JitFunction {
                         let past = a.new_label();
                         a.p_obj_slot_load_inline(&layout, helper, spill);
                         a.bind(back);
+                        a.bind(pre_hit);
                         numeric::NumGen::set_xmm_from_rax(&mut a, x);
                         cold_reloads.push((spill, back, done, past, op_idx));
                         ool_past = Some(past);
