@@ -718,13 +718,17 @@
 
   function formatBuffer(ctx, buf, bare) {
     var length = taLength.call(buf);
-    var shown = mathMin(50, length);
+    // (buffer.INSPECT_MAX_BYTES, 50 unless set; a fractional one shows its
+    // whole bytes and counts the rest as Node does.)
+    var max = nat.bufferMax();
+    var shown = mathTrunc(mathMin(max, length));
     var str = '';
     for (var i = 0; i < shown; i++) {
       var b = buf[i];
       str += (i === 0 ? '' : ' ') + (b < 16 ? '0' : '') + b.toString(16);
     }
-    if (length > 50) str += ' ... ' + (length - 50) + ' more byte' + (length - 50 > 1 ? 's' : '');
+    var remaining = length - max;
+    if (remaining > 0) str += ' ... ' + remaining + ' more byte' + (remaining > 1 ? 's' : '');
     // (The host's Buffer copies a few prototype methods onto each instance,
     // src/host/node.rs `OWN_OVERRIDES`; those are not the user's keys.)
     var proto = globalThis.Buffer.prototype;

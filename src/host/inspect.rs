@@ -195,6 +195,14 @@ fn probes(interp: &mut Interp) -> NanBox {
     interp
         .realm_mut()
         .set_property(nat, "bufferInspect", buffer_inspect);
+    let buffer_max = interp.register_fn("bufferMax", 0, |cx, _this, _args| {
+        Ok(NanBox::number(super::buffer::inspect_max_bytes(
+            cx.interp_mut(),
+        )))
+    });
+    interp
+        .realm_mut()
+        .set_property(nat, "bufferMax", buffer_max);
     NanBox::handle(nat.to_raw())
 }
 

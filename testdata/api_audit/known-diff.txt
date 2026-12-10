@@ -43,13 +43,11 @@
 - assert.ok data we function len=0 = assert
 - assert/strict.ok data we function len=0 = assert
 + assert/strict.ok data we function len=0 = assert.ok
-# src/host/buffer.rs / src/host/cjs.rs: lazy Blob / File, a data INSPECT_MAX_BYTES.
+# src/host/buffer.rs / src/host/cjs.rs: lazy Blob / File accessors.
 + buffer.Blob accessor get e -> function len=0 = Blob
 - buffer.Blob data we function len=0 = Blob
 + buffer.File accessor get e -> function len=2 = File
 - buffer.File data we function len=2 = File
-- buffer.INSPECT_MAX_BYTES accessor get set e -> number
-+ buffer.INSPECT_MAX_BYTES data we number
 # Node defines these per instance when an IPC channel exists.
 + child_process.ChildProcess.prototype.disconnect data we function len=0
 + child_process.ChildProcess.prototype.send data we function len=4

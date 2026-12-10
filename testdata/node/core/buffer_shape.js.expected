@@ -35,3 +35,11 @@ function inspect 2 true true true true
 { nested: [Object] }
 custom! [ custom! ]
 <Buffer 48 45 6c 4c 6f>
+function function true true 50
+<Buffer 61 62 ... 2 more bytes> <Buffer 61 62 ... 1 more byte> <Buffer 61 62 ... 2 more bytes> [ <Buffer 61 62> ]
+<Buffer  ... 2 more bytes>
+<Buffer 61 62 ... 1.5 more bytes>
+ERR_OUT_OF_RANGE The value of "INSPECT_MAX_BYTES" is out of range. It must be >= 0. Received -1
+ERR_INVALID_ARG_TYPE The "INSPECT_MAX_BYTES" argument must be of type number. Received type string ('3')
+ERR_OUT_OF_RANGE The value of "INSPECT_MAX_BYTES" is out of range. It must be >= 0. Received NaN
+<Buffer 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ... 1 more byte>

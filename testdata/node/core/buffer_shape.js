@@ -59,3 +59,19 @@ proto[custom] = function () { return 'custom!'; };
 console.log(util.inspect(b), [b]);
 proto[custom] = saved;
 console.log(util.inspect(b));
+
+// buffer.INSPECT_MAX_BYTES is an accessor; both inspectors follow it.
+const bufmod = require('buffer');
+const maxd = Object.getOwnPropertyDescriptor(bufmod, 'INSPECT_MAX_BYTES');
+console.log(typeof maxd.get, typeof maxd.set, maxd.enumerable, maxd.configurable, bufmod.INSPECT_MAX_BYTES);
+bufmod.INSPECT_MAX_BYTES = 2;
+console.log(Buffer.from('abcd'), util.inspect(Buffer.from('abc')), Buffer.from('abcd').inspect(), [Buffer.from('ab')]);
+bufmod.INSPECT_MAX_BYTES = 0;
+console.log(Buffer.from('ab'));
+bufmod.INSPECT_MAX_BYTES = 2.5;
+console.log(Buffer.from('abcd'));
+for (const v of [-1, '3', NaN]) {
+  try { bufmod.INSPECT_MAX_BYTES = v; } catch (e) { console.log(e.code, e.message); }
+}
+bufmod.INSPECT_MAX_BYTES = 50;
+console.log(Buffer.alloc(51));

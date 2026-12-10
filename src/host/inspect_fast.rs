@@ -1548,7 +1548,10 @@ impl Fmt<'_> {
         let realm = self.interp.realm();
         let len = realm.typed_len(h).unwrap_or(0);
         if self.env.custom.is_some() && k == "Uint8Array" && self.is_buffer(h)? {
-            if chain.first_ctor_native {
+            // (A script's `buffer.INSPECT_MAX_BYTES` is the JS path's.)
+            if chain.first_ctor_native
+                || super::buffer::inspect_max_bytes(self.interp) != BUFFER_SHOWN as f64
+            {
                 return None;
             }
             let name = match chain.first_ctor {

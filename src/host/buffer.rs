@@ -40,6 +40,8 @@ pub(crate) const MODULE_KEY: &str = "\u{0}bufferModule";
 /// The global object's internal slot holding the built-in
 /// `Buffer.prototype.inspect`.
 const INSPECT_KEY: &str = "\u{0}BufferInspect";
+/// The global object's internal slot holding `buffer.INSPECT_MAX_BYTES`.
+const MAX_KEY: &str = "\u{0}BufferInspectMax";
 /// `Buffer.prototype`'s brand for `Buffer.isBuffer`.
 const BRAND: &str = "\u{0}isBuffer";
 
@@ -2123,6 +2125,48 @@ fn install_inspect(interp: &mut Interp, proto: crate::heap::Handle) {
     }
 }
 
+/// `buffer.INSPECT_MAX_BYTES`, an accessor (as Node's) over [`MAX_KEY`]:
+/// how many bytes an inspected buffer shows.
+fn install_inspect_max(interp: &mut Interp, m: crate::heap::Handle) {
+    if let Some(g) = interp.global_object() {
+        interp
+            .realm_mut()
+            .set_hidden_property(g, MAX_KEY, NanBox::number(50.0));
+    }
+    let get = interp.register_fn("get", 0, |cx, _this, _args| {
+        let g = cx.global();
+        Ok(cx.hidden_get(g, MAX_KEY).unwrap_or(NanBox::number(50.0)))
+    });
+    let set = interp.register_fn("set", 1, |cx, _this, args| {
+        let v = arg(args, 0);
+        let Some(n) = v.as_number() else {
+            return Err(arg_type(cx, "INSPECT_MAX_BYTES", "of type number", v));
+        };
+        if !(n >= 0.0) {
+            return Err(out_of_range(cx, "INSPECT_MAX_BYTES", ">= 0", v));
+        }
+        let g = cx.global();
+        if let Some(gh) = g.as_handle().map(crate::heap::Handle::from_raw) {
+            cx.interp_mut()
+                .realm_mut()
+                .set_hidden_property(gh, MAX_KEY, NanBox::number(n));
+        }
+        Ok(NanBox::undefined())
+    });
+    interp
+        .realm_mut()
+        .define_fresh_accessor(m, "INSPECT_MAX_BYTES", (get, set), true);
+}
+
+/// `buffer.INSPECT_MAX_BYTES` (50 unless a script set it).
+pub(crate) fn inspect_max_bytes(interp: &Interp) -> f64 {
+    interp
+        .global_object()
+        .and_then(|g| interp.realm().get_property(g, MAX_KEY))
+        .and_then(NanBox::as_number)
+        .unwrap_or(50.0)
+}
+
 /// The built-in `Buffer.prototype.inspect` (`None` before `Buffer` is
 /// installed).
 pub(crate) fn builtin_inspect(interp: &Interp) -> Option<NanBox> {
@@ -2821,10 +2865,10 @@ fn install_module(interp: &mut Interp) {
             realm.set_object_proto(crate::heap::Handle::from_raw(sp), u8proto);
         }
     }
+    install_inspect_max(interp, m);
     let realm = interp.realm_mut();
     realm.set_property(m, "kMaxLength", NanBox::number(K_MAX_LENGTH));
     realm.set_property(m, "kStringMaxLength", NanBox::number(K_STRING_MAX_LENGTH));
-    realm.set_property(m, "INSPECT_MAX_BYTES", NanBox::number(50.0));
     let constants = realm.new_object();
     realm.set_property(constants, "MAX_LENGTH", NanBox::number(K_MAX_LENGTH));
     realm.set_property(
