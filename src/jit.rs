@@ -18962,8 +18962,8 @@ impl JitFunction {
                             if let Some(run) = run {
                                 // (The constants between its adds, where
                                 // their ops would leave them.)
-                                for q in op_idx..run[run.len() - 1] {
-                                    if let GenericOp::Const { dst, imm } = ops[q] {
+                                for op in &ops[op_idx..run[run.len() - 1]] {
+                                    if let GenericOp::Const { dst, imm } = *op {
                                         a.movabs_rax(imm as i64);
                                         a.store_rax(disp(dst));
                                     }
