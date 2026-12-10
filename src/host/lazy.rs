@@ -77,6 +77,9 @@ pub const DEFERRED_GLOBALS: [&[&str]; 7] = [
         "MessageChannel",
         "MessageEvent",
         "MessagePort",
+        "Navigator",
+        "WebSocket",
+        "navigator",
     ],
     &[
         "Performance",

@@ -608,10 +608,18 @@ fn messaging_internals(cx: &mut Ctx<'_>, _args: &[NanBox]) -> Result<NanBox, Nan
     Ok(v.unwrap_or_else(NanBox::undefined))
 }
 
+/// `hardwareConcurrency()` — `navigator.hardwareConcurrency`: the
+/// parallelism available to this process (as `os.availableParallelism()`).
+fn hardware_concurrency(_cx: &mut Ctx<'_>, _args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let n = std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get);
+    Ok(NanBox::number(n as f64))
+}
+
 /// The primitives, by name (for the preludes' host objects).
 type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> Result<NanBox, NanBox>;
-const PRIMS: [(&str, u32, Prim); 17] = [
+const PRIMS: [(&str, u32, Prim); 18] = [
     ("messaging", 0, messaging_internals),
+    ("hardwareConcurrency", 0, hardware_concurrency),
     ("portPair", 0, port_pair),
     ("portPost", 3, port_post),
     ("portStart", 1, port_start),

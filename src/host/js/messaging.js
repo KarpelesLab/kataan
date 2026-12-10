@@ -564,6 +564,90 @@
     return makePort(id);
   });
 
+  // ------------------------------------------------------------ WebSocket
+  // The interface only: this build has no WebSocket client, so constructing
+  // one throws ERR_METHOD_NOT_IMPLEMENTED (after the argument checks).
+  function noSocket() { throw new TypeError('Illegal invocation'); }
+  class WebSocket extends EventTarget {
+    constructor(url, protocols) {
+      if (arguments.length === 0) {
+        throw new TypeError('WebSocket constructor: 1 argument required, but 0 found.');
+      }
+      var e = new Error('The WebSocket client is not implemented');
+      e.code = 'ERR_METHOD_NOT_IMPLEMENTED';
+      throw e;
+    }
+    close(code, reason) { noSocket(); }
+    send(data) { noSocket(); }
+    get readyState() { return noSocket(); }
+    get bufferedAmount() { return noSocket(); }
+    get url() { return noSocket(); }
+    get extensions() { return noSocket(); }
+    get protocol() { return noSocket(); }
+    get onopen() { return noSocket(); }
+    set onopen(v) { noSocket(); }
+    get onerror() { return noSocket(); }
+    set onerror(v) { noSocket(); }
+    get onclose() { return noSocket(); }
+    set onclose(v) { noSocket(); }
+    get onmessage() { return noSocket(); }
+    set onmessage(v) { noSocket(); }
+    get binaryType() { return noSocket(); }
+    set binaryType(v) { noSocket(); }
+  }
+  setLength(WebSocket, 1);
+  setLength(WebSocket.prototype.close, 0);
+  idl(WebSocket.prototype);
+  ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(function (k, i) {
+    Object.defineProperty(WebSocket, k, { value: i, enumerable: true });
+    Object.defineProperty(WebSocket.prototype, k, { value: i, enumerable: true });
+  });
+  tag(WebSocket, 'WebSocket');
+
+  // ------------------------------------------------------------ Navigator
+  var NAV_TOKEN = {};
+  var navLanguage, navLanguages;
+  class Navigator {
+    constructor(token) {
+      if (token !== NAV_TOKEN) {
+        var e = new TypeError('Illegal constructor');
+        e.code = 'ERR_ILLEGAL_CONSTRUCTOR';
+        throw e;
+      }
+    }
+    get hardwareConcurrency() { return h.hardwareConcurrency(); }
+    get language() {
+      if (navLanguage === undefined) {
+        var loc;
+        try { loc = new Intl.DateTimeFormat().resolvedOptions().locale; } catch (e) { /* no Intl */ }
+        navLanguage = typeof loc === 'string' && loc ? loc : 'en-US';
+      }
+      return navLanguage;
+    }
+    get languages() {
+      if (!navLanguages) navLanguages = Object.freeze([this.language]);
+      return navLanguages;
+    }
+    get platform() {
+      var p = g.process, arch = p && p.arch;
+      switch (p && p.platform) {
+        case 'darwin': return 'MacIntel';
+        case 'win32': return 'Win32';
+        case 'linux':
+          return 'Linux ' + (arch === 'x64' ? 'x86_64' : arch === 'arm64' ? 'aarch64' : arch === 'ia32' ? 'i686' : arch);
+        default: return p ? String(p.platform) : '';
+      }
+    }
+    get userAgent() {
+      var v = g.process && g.process.version;
+      return 'Node.js/' + (typeof v === 'string' ? v.slice(1, v.indexOf('.')) : '22');
+    }
+  }
+  setLength(Navigator, 0);
+  idl(Navigator.prototype);
+  Object.defineProperty(Navigator, 'prototype', { writable: false });
+  var navigator = new Navigator(NAV_TOKEN);
+
   // `worker_threads.markAsUncloneable`: an object no clone may copy.
   var UNCLONEABLE = 'kataan.Uncloneable';
   h.cloneRegister(UNCLONEABLE, function () {
@@ -577,6 +661,12 @@
   define('MessagePort', MessagePort);
   define('MessageChannel', MessageChannel);
   define('BroadcastChannel', BroadcastChannel);
+  define('WebSocket', WebSocket);
+  define('Navigator', Navigator);
+  if (!hasOwn.call(g, 'navigator')) {
+    var navGetter = Object.getOwnPropertyDescriptor({ get navigator() { return navigator; } }, 'navigator').get;
+    Object.defineProperty(g, 'navigator', { get: navGetter, enumerable: true, configurable: true });
+  }
 
   // For worker_threads (src/host/js/worker_threads.js): src/host/messaging.rs
   // keeps it where scripts cannot see it.
