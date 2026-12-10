@@ -37,6 +37,9 @@ const PROTO_KEY: &str = "\u{0}BufferProto";
 /// The global object's internal slot holding the `node:buffer` extras
 /// (`transcode`, `isUtf8`, ...), read by the module loader.
 pub(crate) const MODULE_KEY: &str = "\u{0}bufferModule";
+/// The global object's internal slot holding the built-in
+/// `Buffer.prototype.inspect`.
+const INSPECT_KEY: &str = "\u{0}BufferInspect";
 /// `Buffer.prototype`'s brand for `Buffer.isBuffer`.
 const BRAND: &str = "\u{0}isBuffer";
 
@@ -2075,6 +2078,7 @@ fn install_node_shape(
             interp
                 .realm_mut()
                 .set_object_proto(bctor, Some(Handle::from_raw(u8ctor)));
+            install_species(interp, bctor, bproto, Handle::from_raw(u8ctor));
         }
         interp.realm_mut().mark_hidden(g, "Buffer");
     }
@@ -2095,6 +2099,81 @@ fn install_node_shape(
     let realm = interp.realm_mut();
     realm.define_accessor(bproto, "parent", parent, NanBox::undefined());
     realm.define_accessor(bproto, "offset", offset, NanBox::undefined());
+}
+
+/// `Buffer.prototype.inspect(recurseTimes, options)`, also under
+/// `util.inspect.custom`: what `util.inspect` prints for the buffer. The
+/// inspectors recognize this very function (by [`INSPECT_KEY`]) and keep
+/// formatting buffers themselves, the native one included.
+fn install_inspect(interp: &mut Interp, proto: crate::heap::Handle) {
+    let inspect = interp.register_fn("inspect", 2, |cx, this, args| {
+        super::inspect::inspect_buffer(cx, this, arg(args, 1))
+    });
+    interp.realm_mut().set_property(proto, "inspect", inspect);
+    #[cfg(feature = "std")]
+    {
+        let sym = interp.symbol_for("nodejs.util.inspect.custom");
+        let key = interp.member_key(sym);
+        interp.realm_mut().set_property(proto, &key, inspect);
+    }
+    if let Some(g) = interp.global_object() {
+        interp
+            .realm_mut()
+            .set_hidden_property(g, INSPECT_KEY, inspect);
+    }
+}
+
+/// The built-in `Buffer.prototype.inspect` (`None` before `Buffer` is
+/// installed).
+pub(crate) fn builtin_inspect(interp: &Interp) -> Option<NanBox> {
+    let g = interp.global_object()?;
+    interp.realm().get_property(g, INSPECT_KEY)
+}
+
+/// Node's `FastBuffer`, `Buffer[Symbol.species]`: a `Uint8Array` subclass
+/// whose `prototype` is `Buffer.prototype`, so what a typed-array method
+/// makes from a buffer (`map`, `filter`, ...) is a `Buffer`.
+fn install_species(
+    interp: &mut Interp,
+    bctor: crate::heap::Handle,
+    bproto: crate::heap::Handle,
+    u8ctor: crate::heap::Handle,
+) {
+    use crate::heap::Handle;
+    let u8slot = interp.persist(NanBox::handle(u8ctor.to_raw()));
+    let fast = interp.register_constructor("FastBuffer", 3, move |cx, this, args| {
+        // (Under `new`, `this` is the fresh object the call made.)
+        if !cx.is_object(this) || is_uint8_array(cx, this) {
+            return Err(
+                cx.type_error("Class constructor FastBuffer cannot be invoked without 'new'")
+            );
+        }
+        let u8 = cx.persistent(u8slot);
+        let made = cx.construct(u8, args)?;
+        let p = buffer_proto(cx);
+        if let (Some(m), Some(p)) = (made.as_handle(), p.as_handle()) {
+            cx.interp_mut()
+                .realm_mut()
+                .set_object_proto(Handle::from_raw(m), Some(Handle::from_raw(p)));
+        }
+        Ok(made)
+    });
+    let Some(fh) = fast.as_handle().map(Handle::from_raw) else {
+        return;
+    };
+    let fslot = interp.persist(fast);
+    let realm = interp.realm_mut();
+    realm.set_object_proto(fh, Some(u8ctor));
+    realm.set_property(fh, "prototype", NanBox::handle(bproto.to_raw()));
+    realm.mark_hidden(fh, "prototype");
+    realm.set_readonly_property(fh, "prototype");
+    realm.set_non_configurable_property(fh, "prototype");
+    let get = interp.register_fn("get", 0, move |cx, _this, _args| Ok(cx.persistent(fslot)));
+    let sym = interp.well_known_symbol("species");
+    let key = interp.member_key(sym);
+    let realm = interp.realm_mut();
+    realm.define_accessor(bctor, &key, get, NanBox::undefined());
+    realm.mark_hidden(bctor, &key);
 }
 
 /// `(Buffer.prototype, Uint8Array.prototype)`.
@@ -2446,37 +2525,36 @@ fn install_proto(interp: &mut Interp, proto: crate::heap::Handle) {
                 slice_to_js(cx, this, s, e, enc)
             },
         );
-        set_fn(
-            interp,
-            proto,
-            &format!("{prefix}Write"),
-            write_len,
-            move |cx, this, args| {
-                let len = this_len(cx, this)?;
-                let o = arg(args, 1);
-                let o = if o.is_undefined() {
-                    0.0
-                } else {
-                    cx.to_number(o)?
-                };
-                if !(0.0..=len as f64).contains(&o) {
-                    return Err(coded(
-                        cx,
-                        Kind::Range,
-                        "ERR_BUFFER_OUT_OF_BOUNDS",
-                        "\"offset\" is outside of buffer bounds",
-                    ));
-                }
-                let l = arg(args, 2);
-                let max = if l.is_undefined() {
-                    len
-                } else {
-                    cx.to_number(l)?.max(0.0) as usize
-                };
-                write_str(cx, this, arg(args, 0), o as usize, max, enc)
-            },
-        );
+        // (Node's `utf8Write` / `latin1Write` / `asciiWrite` are anonymous.)
+        let key = format!("{prefix}Write");
+        let fn_name = if write_len == 1 { "" } else { key.as_str() };
+        let write = interp.register_fn(fn_name, write_len, move |cx, this, args| {
+            let len = this_len(cx, this)?;
+            let o = arg(args, 1);
+            let o = if o.is_undefined() {
+                0.0
+            } else {
+                cx.to_number(o)?
+            };
+            if !(0.0..=len as f64).contains(&o) {
+                return Err(coded(
+                    cx,
+                    Kind::Range,
+                    "ERR_BUFFER_OUT_OF_BOUNDS",
+                    "\"offset\" is outside of buffer bounds",
+                ));
+            }
+            let l = arg(args, 2);
+            let max = if l.is_undefined() {
+                len
+            } else {
+                cx.to_number(l)?.max(0.0) as usize
+            };
+            write_str(cx, this, arg(args, 0), o as usize, max, enc)
+        });
+        interp.realm_mut().set_property(proto, &key, write);
     }
+    install_inspect(interp, proto);
     install_numeric(interp, proto);
 }
 
@@ -2719,11 +2797,30 @@ fn install_module(interp: &mut Interp) {
         let b = validation_input(cx, arg(args, 0))?;
         Ok(NanBox::boolean(b.is_ascii()))
     });
-    set_fn(interp, m, "SlowBuffer", 1, |cx, _t, args| {
+    // (Deprecated, as Node's: a function inheriting `Uint8Array`, whose
+    // own `prototype` its buffers do not inherit.)
+    let slow = interp.register_constructor("SlowBuffer", 1, |cx, _t, args| {
         let n = size_arg(cx, arg(args, 0))?;
         let v = zeroed(cx, n)?;
         make_buffer(cx, v)
     });
+    if let Some(sh) = slow.as_handle().map(crate::heap::Handle::from_raw) {
+        let u8 = interp.intrinsic_global("Uint8Array");
+        let u8proto = interp.intrinsic_proto("Uint8Array");
+        let realm = interp.realm_mut();
+        realm.set_property(m, "SlowBuffer", slow);
+        realm.mark_hidden(sh, "prototype");
+        realm.set_non_configurable_property(sh, "prototype");
+        if let Some(u8) = u8.and_then(|v| v.as_handle()) {
+            realm.set_object_proto(sh, Some(crate::heap::Handle::from_raw(u8)));
+        }
+        if let Some(sp) = realm
+            .get_property(sh, "prototype")
+            .and_then(|v| v.as_handle())
+        {
+            realm.set_object_proto(crate::heap::Handle::from_raw(sp), u8proto);
+        }
+    }
     let realm = interp.realm_mut();
     realm.set_property(m, "kMaxLength", NanBox::number(K_MAX_LENGTH));
     realm.set_property(m, "kStringMaxLength", NanBox::number(K_STRING_MAX_LENGTH));

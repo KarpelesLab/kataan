@@ -599,7 +599,8 @@
     if (ctx.customInspect) {
       var custom;
       try { custom = value[customSymbol]; } catch (e) { custom = undefined; }
-      if (custom === undefined) {
+      // (The built-in Buffer.prototype.inspect prints what formatBuffer does.)
+      if (custom === undefined || (kind === 'Uint8Array' && custom === nat.bufferInspect())) {
         if (kind === 'Uint8Array' && isBuffer(value)) return formatBuffer(ctx, value);
         if (kind === undefined) custom = webInspector(value);
       }
@@ -715,7 +716,7 @@
     return false;
   }
 
-  function formatBuffer(ctx, buf) {
+  function formatBuffer(ctx, buf, bare) {
     var length = taLength.call(buf);
     var shown = mathMin(50, length);
     var str = '';
@@ -730,7 +731,7 @@
     var keys = nonIndexKeys(buf, ctx.showHidden).filter(function (k) {
       return !((k === 'toString' || k === 'slice' || k === 'fill') && buf[k] === proto[k]);
     });
-    if (keys.length !== 0) {
+    if (keys.length !== 0 && !bare) {
       var obj = { __proto__: null };
       for (var k = 0; k < keys.length; k++) obj[keys[k]] = buf[keys[k]];
       var o = userOptions(ctx);
@@ -1847,6 +1848,11 @@
     format: format,
     formatWithOptions: formatWithOptions,
     formatWithOptionsInternal: formatWithOptionsInternal,
+    inspectBuffer: function (buf, options) {
+      // (Called without options, as `buf.inspect()`, it shows the bytes only.)
+      var bare = options === null || typeof options !== 'object';
+      return formatBuffer(makeContext(bare ? undefined : options), buf, bare);
+    },
     stripVTControlCharacters: stripVTControlCharacters,
     table: table,
     getStringWidth: getStringWidth,

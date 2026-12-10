@@ -1,0 +1,37 @@
+asciiSlice "asciiSlice" 0
+asciiWrite "" 1
+latin1Slice "latin1Slice" 0
+latin1Write "" 1
+utf8Slice "utf8Slice" 0
+utf8Write "" 1
+ucs2Slice "ucs2Slice" 0
+ucs2Write "ucs2Write" 0
+hexSlice "hexSlice" 0
+hexWrite "hexWrite" 0
+base64Slice "base64Slice" 0
+base64Write "base64Write" 0
+base64urlSlice "base64urlSlice" 0
+base64urlWrite "base64urlWrite" 0
+2 1 1 HElLo 456c
+function undefined false true get 0
+FastBuffer 3 false true true
+false false false
+<Buffer 00 00 00> true true true
+<Buffer 02 03>
+TypeError
+<Buffer 49 46 6d 4d 70> true Buffer
+true true
+SlowBuffer 1 true
+true true
+true false false
+<Buffer 00 00 00 00> <Buffer 00 00> true false Buffer
+ERR_OUT_OF_RANGE
+function inspect 2 true true true true
+<Buffer 48 45 6c 4c 6f> <Buffer > <Buffer 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 ... 10 more bytes>
+<Buffer 48 45 6c 4c 6f> [ <Buffer 48 45 6c 4c 6f>, { b: <Buffer 48 45 6c 4c 6f> } ] <Buffer 01>
+<Buffer 61 62, extra: 1> <Buffer 61 62>
+<Buffer 48 45 6c 4c 6f> 1
+<Sub 78 79>
+{ nested: [Object] }
+custom! [ custom! ]
+<Buffer 48 45 6c 4c 6f>

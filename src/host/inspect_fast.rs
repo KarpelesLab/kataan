@@ -266,6 +266,9 @@ struct Env {
     has_instance: Rc<str>,
     /// The custom inspector's key, when custom inspectors are on.
     custom: Option<Rc<str>>,
+    /// The built-in `Buffer.prototype.inspect`: as a typed array's custom
+    /// inspector, it prints the `<Buffer ..>` this path does.
+    buf_inspect: Option<NanBox>,
 }
 
 /// The native `nat.fast(ctx, value, recurseTimes, customSymbol, fnProtos)`:
@@ -549,6 +552,7 @@ fn make_env(
         iter: Rc::clone(&intr.iter),
         has_instance: Rc::clone(&intr.has_instance),
         custom,
+        buf_inspect: super::buffer::builtin_inspect(interp),
     })
 }
 
@@ -1318,6 +1322,10 @@ impl Fmt<'_> {
             }
             if let Some(c) = &self.env.custom
                 && realm.has_own(o, c)
+                && !(typed == Some("Uint8Array")
+                    && self.env.buf_inspect.is_some()
+                    && realm.accessor(o, c).is_none()
+                    && realm.get_property(o, c) == self.env.buf_inspect)
             {
                 return None;
             }

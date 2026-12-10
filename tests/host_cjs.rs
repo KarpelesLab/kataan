@@ -394,6 +394,17 @@ fn node_stream_default_high_water_mark() {
     assert_eq!(run("core/stream_hwm.js"), expected("core/stream_hwm.js"));
 }
 
+/// Buffer's Node-specific shape: the anonymous `*Write` methods, `FastBuffer`
+/// as `Buffer[Symbol.species]`, `SlowBuffer`, and `Buffer.prototype.inspect`
+/// (which `util.inspect` still formats natively) — recorded from Node 22.13.
+#[test]
+fn node_buffer_shape() {
+    assert_eq!(
+        run("core/buffer_shape.js"),
+        expected("core/buffer_shape.js")
+    );
+}
+
 /// `worker_threads`: a `Worker` runs a file (CommonJS, ES module, or a
 /// `file:` URL) on its own thread; `workerData` and messages arrive as
 /// structured clones (shared / cyclic references, `-0`, BigInt, `Map`,

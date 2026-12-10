@@ -187,6 +187,14 @@ fn probes(interp: &mut Interp) -> NanBox {
         Ok(super::inspect_fast::fast(cx, &mut state, args))
     });
     interp.realm_mut().set_property(nat, "fast", fast);
+    // (The built-in `Buffer.prototype.inspect`, which leaves a buffer to the
+    // formatter's own `<Buffer ..>`.)
+    let buffer_inspect = interp.register_fn("bufferInspect", 0, |cx, _this, _args| {
+        Ok(super::buffer::builtin_inspect(cx.interp_mut()).unwrap_or_else(NanBox::undefined))
+    });
+    interp
+        .realm_mut()
+        .set_property(nat, "bufferInspect", buffer_inspect);
     NanBox::handle(nat.to_raw())
 }
 
@@ -380,6 +388,21 @@ pub fn inspect(cx: &mut Ctx<'_>, v: NanBox) -> Result<String, NanBox> {
     let f = cx.get(api, "inspect")?;
     let r = cx.call(f, NanBox::undefined(), &[v])?;
     cx.to_string(r)
+}
+
+/// `Buffer.prototype.inspect`: `buf` as `util.inspect(buf, options)` prints
+/// a buffer (`<Buffer 68 69>`).
+///
+/// # Errors
+/// A `TypeError` when `buf` is not a typed array; what a getter throws.
+pub(crate) fn inspect_buffer(
+    cx: &mut Ctx<'_>,
+    buf: NanBox,
+    options: NanBox,
+) -> Result<NanBox, NanBox> {
+    let api = cx.holding(&[buf, options], api)?;
+    let f = cx.get(api, "inspectBuffer")?;
+    cx.call(f, NanBox::undefined(), &[buf, options])
 }
 
 /// `str` with every line after the first indented by `indent` (console
