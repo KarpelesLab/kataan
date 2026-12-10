@@ -370,7 +370,7 @@ fn steps_frames(
                     entered: Option<&NativeStepOf>| {
             let last = frames.len().saturating_sub(1);
             for (k, &(func, p, [this, callee, flags, name])) in frames.iter().enumerate() {
-                if vals.len() >= limit * SLOTS {
+                if vals.len() >= limit.saturating_mul(SLOTS) {
                     return;
                 }
                 let mut v = frame_vals(func, u32::try_from(p).ok(), 0, this, callee);
@@ -636,7 +636,7 @@ fn async_chain(realm: &Realm, holder: NanBox, vals: &mut Vec<NanBox>, limit: usi
     // (A promise resolved with another adds no frame: the walk is bounded
     // by steps as well as by frames.)
     for _ in 0..limit.saturating_mul(2).min(1 << 16) {
-        if vals.len() >= limit * SLOTS {
+        if vals.len() >= limit.saturating_mul(SLOTS) {
             return;
         }
         let Some(state) = promise
@@ -722,7 +722,7 @@ pub fn capture(
             }
             continue;
         }
-        if vals.len() >= limit * SLOTS {
+        if vals.len() >= limit.saturating_mul(SLOTS) {
             break;
         }
         if f.flags & FrameRec::NATIVE != 0 {
@@ -765,7 +765,7 @@ pub fn capture(
             && !steps.is_empty()
         {
             pc = steps_frames(realm, f.func, chain, &steps, &mut vals, limit);
-            if vals.len() >= limit * SLOTS {
+            if vals.len() >= limit.saturating_mul(SLOTS) {
                 break;
             }
         } else if let Some(chain) = chain {
@@ -829,7 +829,7 @@ pub fn capture(
             };
             let last = extra.len().saturating_sub(1);
             for (k, &(func, p, [this, callee, flags, name])) in extra.iter().enumerate() {
-                if vals.len() >= limit * SLOTS {
+                if vals.len() >= limit.saturating_mul(SLOTS) {
                     break;
                 }
                 let mut v = frame_vals(func, u32::try_from(p).ok(), 0, this, callee);
@@ -847,7 +847,7 @@ pub fn capture(
                 u32::try_from(own_pc).ok()
             } else {
                 for (k, m) in mids.iter().enumerate() {
-                    if vals.len() >= limit * SLOTS {
+                    if vals.len() >= limit.saturating_mul(SLOTS) {
                         break;
                     }
                     let how = receiver(&mut sites, k + 1, m.func, m.hdr);
@@ -873,7 +873,7 @@ pub fn capture(
                     let own_pc = chain.last().filter(|e| e.0 == f.func).map(|e| e.1);
                     if own_pc.is_some() {
                         for &(func, p, [this, callee, flags, name]) in &chain[..chain.len() - 1] {
-                            if vals.len() >= limit * SLOTS {
+                            if vals.len() >= limit.saturating_mul(SLOTS) {
                                 break;
                             }
                             let mut v = frame_vals(func, u32::try_from(p).ok(), 0, this, callee);
@@ -887,7 +887,7 @@ pub fn capture(
                     None
                 }
             };
-            if vals.len() >= limit * SLOTS {
+            if vals.len() >= limit.saturating_mul(SLOTS) {
                 break;
             }
         }

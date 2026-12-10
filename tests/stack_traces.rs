@@ -73,6 +73,16 @@ fn plain_script_frames_match_node() {
     check("plain.js");
 }
 
+/// A caught syntax error of a required module: its stack starts with
+/// where it is in that module (the decorated head), then the frames of the
+/// code that required it, Node's and kataan's loader frames aside (with
+/// `Error.stackTraceLimit = Infinity`, which once overflowed the frame
+/// count).
+#[test]
+fn caught_syntax_error_frames_match_node() {
+    check("syntax_caught.cjs");
+}
+
 #[test]
 fn module_frames_match_node() {
     check("esm.mjs");

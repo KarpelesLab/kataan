@@ -1,0 +1,15 @@
+SyntaxError true
+<dir>/uncaught/syntax_dep.cjs:4
+
+
+
+SyntaxError: Unexpected end of input
+    at load (<dir>/syntax_caught.cjs:18:10)
+    at outer (<dir>/syntax_caught.cjs:21:10)
+    at Object.<anonymous> (<dir>/syntax_caught.cjs:24:3)
+<dir>/uncaught/syntax_dep.cjs:4
+
+
+
+SyntaxError: Unexpected end of input
+    at Object.<anonymous> (<dir>/syntax_caught.cjs:31:3)

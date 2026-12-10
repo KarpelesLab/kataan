@@ -3674,7 +3674,24 @@ the aarch64 generic body) with a per-call cost, not made here.
   with the context, as Node's), TypeScript or an ES module (by its URL)
   prints `file:line`, the line, carets under the token (one per UTF-16
   unit, none at end of input), a blank line, `SyntaxError: <V8 message>`;
-  exit 1 (`uncaught/syntax*`).
+  exit 1 (`uncaught/syntax*`). *Frames under it (checked against Node
+  22.13, 2026-12-10)*: Node lists its loader's frames there — `at wrapSafe
+  (node:internal/modules/cjs/loader:1512:18)`, `Module._compile`, …,
+  `run_main_module` for a CommonJS entry, the same plus `Module.require` /
+  `require` and then the requiring code's frames for a required module, and
+  `compileSourceTextModule (node:internal/modules/esm/utils:…)`, …,
+  `ModuleJob._link` for an ES module. Matched: the requiring code's frames
+  (`at load (…/a.cjs:16:10)`, `at Object.<anonymous> (…)`), uncaught or in
+  a caught error's `stack` (`syntax_caught.cjs`). Left out on purpose: the
+  `node:internal/…` frames themselves. They name Node's implementation
+  functions at its own line numbers, which change between Node releases and
+  correspond to nothing here; kataan prints its own loader's frames
+  (`at loadKey (node:internal:89:16)`) where the error crosses the
+  JavaScript side of the CommonJS loader, and none for a plain-script or ES
+  module entry, which is compiled before any JavaScript runs. (Node's nine
+  loader frames also count against `Error.stackTraceLimit`, so with the
+  default of 10 a required module's report shows only the nearest
+  requiring frame where kataan shows more.)
 - *Messages*: a private method's / accessor's brand check names its class
   (`Receiver must be an instance of class P`, `Receiver must be class Q`,
   `anonymous`), writes and missing accessor halves name the member,
