@@ -1232,12 +1232,13 @@ function pipeline() {
   return streams[streams.length - 1];
 }
 
+var pipelineImpl = pipeline;
 var promises = {
   pipeline: function pipeline() {
     var args = Array.prototype.slice.call(arguments);
     return new Promise(function (resolve, reject) {
       args.push(function (err, v) { if (err) reject(err); else resolve(v); });
-      pipeline.apply(null, args);
+      pipelineImpl.apply(null, args);
     });
   },
   finished: function finished(stream, opts) {
