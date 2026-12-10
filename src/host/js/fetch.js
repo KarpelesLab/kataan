@@ -1034,7 +1034,7 @@
     if (dcState !== null) return dcState;
     dcState = false;
     try {
-      var cjs = g[Symbol.for('kataan.cjs')];
+      var cjs = typeof __kataan_cjs === 'object' ? __kataan_cjs : undefined;
       var dc = cjs && cjs.builtin('diagnostics_channel');
       if (dc && typeof dc.channel === 'function') {
         dcState = {

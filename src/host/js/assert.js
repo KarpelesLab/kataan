@@ -5,7 +5,7 @@
 (function (lib, h) {
 "use strict";
 var g = globalThis;
-var util = g.util;
+var util = h.nativeUtil;
 var objToString = Object.prototype.toString;
 var hasOwn = Object.prototype.hasOwnProperty;
 var propIsEnum = Object.prototype.propertyIsEnumerable;

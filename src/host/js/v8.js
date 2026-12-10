@@ -10,7 +10,7 @@
 (function (lib, h) {
 "use strict";
 var g = globalThis;
-var types = g.util.types;
+var types = h.nativeUtil.types;
 var Buffer = g.Buffer;
 
 function codeError(Ctor, msg, code) {
@@ -677,7 +677,7 @@ class DefaultSerializer extends Serializer {
     if (abView.constructor === Buffer) i = 10;
     else i = VIEW_TYPES.indexOf(types.isDataView(abView) ? "DataView" : Object.prototype.toString.call(abView).slice(8, -1));
     if (i < 0) {
-      throw new this._getDataCloneError("Unserializable host object: " + g.util.inspect(abView));
+      throw new this._getDataCloneError("Unserializable host object: " + h.nativeUtil.inspect(abView));
     }
     this.writeUint32(i);
     this.writeUint32(abView.byteLength);

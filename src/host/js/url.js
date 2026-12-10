@@ -22,7 +22,7 @@ function received(v) {
   return " Received type " + typeof v + " (" + (typeof v === "string" ? "'" + v + "'" : String(v)) + ")";
 }
 var qs;
-function querystring() { return qs || (qs = g[Symbol.for("kataan.cjs")].builtin("querystring")); }
+function querystring() { return qs || (qs = __kataan_cjs.builtin("querystring")); }
 
 // ------------------------------------------------------------- legacy Url
 function Url() {

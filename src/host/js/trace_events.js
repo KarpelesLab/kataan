@@ -54,7 +54,7 @@ Object.defineProperty(Tracing.prototype, inspectKey, {
   configurable: true,
   writable: true,
   value: function (depth, options, inspect) {
-    if (typeof inspect !== "function") inspect = globalThis.util && globalThis.util.inspect;
+    if (typeof inspect !== "function") inspect = h.nativeUtil && h.nativeUtil.inspect;
     var view = new View();
     view.enabled = this.enabled;
     view.categories = this.categories;

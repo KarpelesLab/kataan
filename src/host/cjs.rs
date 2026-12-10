@@ -42,8 +42,10 @@ use alloc::vec::Vec;
 use std::path::{Path, PathBuf};
 
 /// The CommonJS loader, in JavaScript. It receives the host primitives as `h`
-/// and installs its public surface as the non-enumerable global property
-/// `Symbol.for("kataan.cjs")` (what the ESM facades call).
+/// and publishes its surface (what the ESM facades call) as the global
+/// lexical binding `__kataan_cjs`: reachable by name from any script or
+/// module, but not a property of the global object, so reflection over
+/// `globalThis` does not see it.
 pub const PRELUDE: &str = r#"(function (h) {
 "use strict";
 var g = globalThis;
@@ -53,6 +55,7 @@ var TypeErr = g.TypeError, Err = g.Error;
 var hResolve = h.resolve, hFormat = h.format, hRead = h.read, hAdd = h.addBuiltin, hCwd = h.cwd, hCompile = h.compile;
 var cache = create(null);
 var builtins = create(null);
+var gPath = g.path, gUtil = g.util;
 var mainModule;
 
 function codeError(msg, code, Ctor) {
@@ -281,7 +284,7 @@ function pathOfUrl(u) {
 }
 function fileURLToPath(u) { return pathOfUrl(u); }
 function pathToFileURL(p, options) {
-  var abs = g.path && g.path.resolve ? g.path.resolve(String(p)) : String(p);
+  var abs = gPath && gPath.resolve ? gPath.resolve(String(p)) : String(p);
   var href = hPathToUrl(abs);
   return typeof g.URL === "function" ? new g.URL(href) : href;
 }
@@ -303,9 +306,9 @@ function addBuiltin(name, obj) {
 }
 ["path", "os", "util", "querystring", "process"].forEach(function (n) { addBuiltin(n, g[n]); });
 // The subpaths that are objects of an eager module.
-if (g.path) { addBuiltin("path/posix", g.path.posix); addBuiltin("path/win32", g.path.win32); }
-if (g.util) {
-  var ut = g.util.types;
+if (gPath) { addBuiltin("path/posix", gPath.posix); addBuiltin("path/win32", gPath.win32); }
+if (gUtil) {
+  var ut = gUtil.types;
   if (ut && !ut.isKeyObject) {
     // (By class: `node:crypto` loads only to answer for an object.)
     // (Read-only and enumerable, as Node's.)
@@ -331,7 +334,7 @@ if (g.util) {
     }
     return u;
   } });
-  hAdd("sys", (h.lazy && h.lazy.util) || keys(g.util));
+  hAdd("sys", (h.lazy && h.lazy.util) || keys(gUtil));
 }
 // (`Blob` is read on use: the CLI installs it on first use, `crate::host::lazy`.)
 if (g.Buffer) {
@@ -535,7 +538,7 @@ Module.isBuiltin = function isBuiltin(id) {
 };
 addBuiltin("module", Module);
 
-defProp(g, Symbol.for("kataan.cjs"), { value: {
+h.api = {
   load: function (key) { return loadKey(key, null, false); },
   runMain: function (key) { loadKey(key, null, true); },
   // A worker's `eval: true` source, as a CommonJS main module named
@@ -588,8 +591,15 @@ defProp(g, Symbol.for("kataan.cjs"), { value: {
   },
   builtin: builtin,
   createRequire: createRequire
-} });
+};
+
+// The globals only the eager install defines (`path`, `os`, `util`,
+// `querystring`, and the plain-script `require` shim of src/host/node.rs)
+// are not Node's: under the loader they are modules, not globals. (The
+// internal modules reach them through their host object.)
+["path", "os", "util", "querystring", "require"].forEach(function (n) { delete g[n]; });
 })(globalThis.__kataan_cjs_host);
+const __kataan_cjs = globalThis.__kataan_cjs_host.api;
 delete globalThis.__kataan_cjs_host;
 "#;
 
@@ -891,7 +901,7 @@ pub fn run_main(interp: &mut Interp, path: &str) -> Result<NanBox, ExecError> {
     // The main module's nextTicks run before its promise reactions (which the
     // script run drains on return), as Node runs them after a CommonJS main.
     let src = alloc::format!(
-        "globalThis[Symbol.for(\"kataan.cjs\")].runMain({});\n\
+        "__kataan_cjs.runMain({});\n\
          (function () {{ var p = globalThis.process, t = p && p[Symbol.for(\"kataan.runTicks\")]; if (t) t(); }})();",
         js_string(path)
     );
@@ -905,7 +915,7 @@ pub fn run_main(interp: &mut Interp, path: &str) -> Result<NanBox, ExecError> {
 /// The module's uncaught throw.
 pub fn run_eval_main(interp: &mut Interp, source: &str) -> Result<NanBox, ExecError> {
     let src = alloc::format!(
-        "globalThis[Symbol.for(\"kataan.cjs\")].runEval({});\n\
+        "__kataan_cjs.runEval({});\n\
          (function () {{ var p = globalThis.process, t = p && p[Symbol.for(\"kataan.runTicks\")]; if (t) t(); }})();",
         js_string(source)
     );
@@ -921,7 +931,7 @@ pub fn run_eval_main(interp: &mut Interp, source: &str) -> Result<NanBox, ExecEr
 /// # Errors
 /// A throw from the loader (none is expected).
 pub fn define_eval_globals(interp: &mut Interp, commonjs: bool) -> Result<NanBox, ExecError> {
-    let src = alloc::format!("globalThis[Symbol.for(\"kataan.cjs\")].evalGlobals({commonjs});");
+    let src = alloc::format!("__kataan_cjs.evalGlobals({commonjs});");
     run_source(interp, &src, &[])
 }
 
@@ -946,7 +956,7 @@ impl NodeModuleHost {
             .builtin_exports(name)
             .ok_or_else(|| alloc::format!("No such built-in module: node:{name}"))?;
         let head = alloc::format!(
-            "const __kataan_m = globalThis[Symbol.for(\"kataan.cjs\")].builtin({});\n",
+            "const __kataan_m = __kataan_cjs.builtin({});\n",
             js_string(name)
         );
         Ok(facade(head, &names))
@@ -958,7 +968,7 @@ impl NodeModuleHost {
         let mut seen = Vec::new();
         self.cjs_names(path, source, 0, &mut seen, &mut names);
         let head = alloc::format!(
-            "const __kataan_m = globalThis[Symbol.for(\"kataan.cjs\")].load({});\n",
+            "const __kataan_m = __kataan_cjs.load({});\n",
             js_string(&path.to_string_lossy())
         );
         facade(head, &names)

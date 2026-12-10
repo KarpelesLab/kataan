@@ -280,13 +280,6 @@
 - global data we object global = globalThis
 + globalThis data w- object Object = globalThis
 - globalThis data w- object global = globalThis
-+ globalThis[Symbol.for(kataan.cjs)] data -- object Object
-+ globalThis[Symbol.for(kataan.cjs)].builtin data we function len=1
-+ globalThis[Symbol.for(kataan.cjs)].createRequire data we function len=1
-+ globalThis[Symbol.for(kataan.cjs)].evalGlobals data we function len=1
-+ globalThis[Symbol.for(kataan.cjs)].load data we function len=1
-+ globalThis[Symbol.for(kataan.cjs)].runEval data we function len=1
-+ globalThis[Symbol.for(kataan.cjs)].runMain data we function len=1
 - globalThis[Symbol.toStringTag] data -- string
 + http.OutgoingMessage.prototype.writable accessor get -
 - http.WebSocket accessor get e -> function len=1 = WebSocket
@@ -298,8 +291,6 @@
 + http.validateHeaderValue data we function len=2
 - http.validateHeaderValue.withoutStackTrace data we function len=2 name=""
 + http2.Http2ServerResponse.prototype.setHeaders data w- function len=1
-- module.createRequire data we function len=1
-+ module.createRequire data we function len=1 = globalThis[Symbol.for(kataan.cjs)].createRequire
 - module.prototype.require.main data we object Object = process.mainModule
 - module.stripTypeScriptTypes data we function len=1
 + module.stripTypeScriptTypes data we function len=2
@@ -386,9 +377,6 @@
 - node:test/reporters.tap accessor get e -> function len=1 name="tapReporter"
 - node:test/reporters.tap.prototype [[Prototype]] ? = AsyncGenerator.prototype
 - node:test/reporters.tap.prototype data w- object AsyncGenerator
-- os [module] object Object
-+ os [module] object Object = os
-+ os data we object Object
 - os.homedir.withoutStackTrace data we function len=0
 - os.hostname.withoutStackTrace data we function len=0
 - os.uptime.withoutStackTrace data we function len=0
@@ -419,9 +407,6 @@
 + process[Symbol.for(kataan.exit)] data -- function len=0 name="value"
 + process[Symbol.for(kataan.loopHooks)] data -- function len=2 name="__kataan_loop_hooks"
 + process[Symbol.for(kataan.runTicks)] data -- function len=0 name="__kataan_run_ticks"
-- querystring [module] object Object
-+ querystring [module] object Object = querystring
-+ querystring data we object Object
 + querystring.decode data we function len=3 name="parse"
 - querystring.decode data we function len=4 name="parse"
 + querystring.encode data we function len=3 name="stringify"
@@ -454,7 +439,6 @@
 - repl.Recoverable.prototype data w- object Object
 - repl.builtinModules accessor get set e -> object Array
 + repl.builtinModules data we object Array
-+ require data we function len=1
 + setImmediate data we function len=1
 - setImmediate data we function len=4
 + setInterval data w- function len=2
@@ -575,9 +559,6 @@
 + tty.WriteStream [[Prototype]] class Writable
 - tty.WriteStream.prototype [[Prototype]] Socket.prototype = net.Socket.prototype
 + tty.WriteStream.prototype [[Prototype]] Writable.prototype = stream.Writable.prototype
-- util [module] object Object
-+ util [module] object Object = util
-+ util data we object Object
 - v8.Deserializer.prototype data -- object Object
 + v8.Deserializer.prototype data w- object Object
 - v8.Deserializer.prototype.readValue data we function len=0

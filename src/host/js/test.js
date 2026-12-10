@@ -20,7 +20,7 @@ var g = globalThis;
 var proc = g.process;
 var env = (proc && proc.env) || {};
 var childMode = env.KATAAN_TEST_CHILD === "1";
-var util = g.util;
+var util = h.nativeUtil;
 // `--test-only`: tests and suites without `only` are skipped (see `onlyGate`).
 var testOnly = env.KATAAN_TEST_ONLY === "1";
 var tap = env.KATAAN_TEST_REPORTER === "tap";

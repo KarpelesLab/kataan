@@ -257,7 +257,7 @@ proc.on("warning", function onWarning(w) {
 // engine's rejection tracker's events (after each nextTick / microtask
 // checkpoint) to `onRejections` (src/host/timers.rs).
 function inspect(v) {
-  var u = g.util;
+  var u = h.nativeUtil;
   if (u && typeof u.inspect === "function") {
     try { return u.inspect(v); } catch (e) { /* fall through */ }
   }
@@ -609,15 +609,15 @@ if (typeof g.setTimeout === "function" && typeof h.timerRef === "function") {
 }
 
 // `util.promisify` honours `fn[util.promisify.custom]`.
-if (g.util && typeof g.util.promisify === "function" && !g.util.promisify.custom) {
-  var basePromisify = g.util.promisify;
+if (h.nativeUtil && typeof h.nativeUtil.promisify === "function" && !h.nativeUtil.promisify.custom) {
+  var basePromisify = h.nativeUtil.promisify;
   var promisifyCustom = Symbol.for("nodejs.util.promisify.custom");
   var promisify = function promisify(original) {
     if (typeof original === "function" && typeof original[promisifyCustom] === "function") return original[promisifyCustom];
     return basePromisify(original);
   };
   promisify.custom = promisifyCustom;
-  g.util.promisify = promisify;
+  h.nativeUtil.promisify = promisify;
 }
 
 // ------------------------------------------------- the rest of Node 22's API
@@ -735,7 +735,7 @@ proc.memoryUsage = function memoryUsage() {
 };
 proc.memoryUsage.rss = function rss() { return rssBytes(); };
 proc.availableMemory = function availableMemory() {
-  var os = g.os;
+  var os = h.nativeOs;
   return os && typeof os.freemem === "function" ? os.freemem() : 0;
 };
 proc.constrainedMemory = function constrainedMemory() { return 0; };
@@ -745,7 +745,7 @@ proc.getActiveResourcesInfo = function getActiveResourcesInfo() { return []; };
 // The builtin module `id` (`node:` optional), or undefined.
 proc.getBuiltinModule = function getBuiltinModule(id) {
   if (typeof id !== "string") throw invalidArgType("id", "of type string", id);
-  var cjs = g[Symbol.for("kataan.cjs")];
+  var cjs = typeof __kataan_cjs === "object" ? __kataan_cjs : undefined;
   var name = id.slice(0, 5) === "node:" ? id.slice(5) : id;
   if (!cjs || (name === "test" && id.slice(0, 5) !== "node:")) return undefined;
   try { return cjs.builtin(name); } catch (e) { return undefined; }

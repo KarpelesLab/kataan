@@ -77,7 +77,7 @@ fn a_lazy_node_module_load_collects() {
         let mut interp = cli_interp(false);
         run_on(
             &mut interp,
-            "var cjs = globalThis[Symbol.for('kataan.cjs')];
+            "var cjs = __kataan_cjs;
              function load(n) {
                var keep = { v: 42, deep: [{ s: n }] };
                // (Garbage made with no safepoint: the trigger is due when
@@ -234,7 +234,7 @@ fn a_heavy_nested_host_run_stays_bounded() {
 }
 
 /// The `node:vm` module, from the CLI runtime's registry.
-const VM: &str = "var vm = globalThis[Symbol.for('kataan.cjs')].builtin('vm');";
+const VM: &str = "var vm = __kataan_cjs.builtin('vm');";
 
 /// A program that made a `node:vm` context goes on collecting (it never did
 /// again once one existed), and what crosses the context boundary survives

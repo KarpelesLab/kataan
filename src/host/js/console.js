@@ -3,7 +3,7 @@
 (function (lib, h) {
 "use strict";
 var g = globalThis;
-var util = g.util;
+var util = h.nativeUtil;
 var defProp = Object.defineProperty;
 
 function codeError(Ctor, msg, code) {

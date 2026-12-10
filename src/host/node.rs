@@ -854,16 +854,16 @@ fn install_promisify(interp: &mut Interp, util: Handle) {
     interp
         .realm_mut()
         .set_hidden_property(util, "\u{0}promisifyCb", cb);
+    // (Held here too: the CLI drops the `util` global.)
+    let cb_idx = interp.persist(cb);
 
     // The generic invoker: `(fn, ...args)` → Promise.
-    let invoker = interp.register_fn("nodeUtilPromisifyInvoker", 1, |cx, _t, args| {
+    let invoker = interp.register_fn("nodeUtilPromisifyInvoker", 1, move |cx, _t, args| {
         let fn_v = arg(args, 0);
         let real = &args[1..];
         let (promise, token) = cx.deferred()?;
         // Bind the token into the shared callback.
-        let g = cx.global();
-        let util = cx.get(g, "util")?;
-        let cb = cx.get(util, "\u{0}promisifyCb")?;
+        let cb = cx.persistent(cb_idx);
         let bind = cx.get(cb, "bind")?;
         let u = cx.undefined();
         let bound = cx.call(bind, cb, &[u, NanBox::number(f64::from(token))])?;

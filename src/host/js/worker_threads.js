@@ -36,10 +36,10 @@ function toPath(filename) {
     throw codeError(TypeError, 'The "filename" argument must be of type string or an instance of URL. Received ' + (filename === null ? "null" : typeof filename), "ERR_INVALID_ARG_TYPE");
   }
   if (filename.slice(0, 5) === "file:") {
-    var cjs = g[Symbol.for("kataan.cjs")];
+    var cjs = __kataan_cjs;
     return cjs.builtin("url").fileURLToPath(filename);
   }
-  var path = g.path;
+  var path = h.nativePath;
   if (!path.isAbsolute(filename) && !/^\.\.?[\\/]/.test(filename)) {
     throw codeError(TypeError, "The worker script or module filename must be an absolute path or a relative path starting with './' or '../'. Received \"" + filename + "\"", "ERR_WORKER_PATH");
   }

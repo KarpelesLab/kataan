@@ -1245,7 +1245,11 @@ pub fn install(interp: &mut Interp) -> NanBox {
     // completes.
     // (And `node:os`'s, which `js/os.js` completes.)
     if let Some(h) = host.as_handle().map(crate::heap::Handle::from_raw) {
-        for (global, key) in [("util", "nativeUtil"), ("os", "nativeOs")] {
+        for (global, key) in [
+            ("util", "nativeUtil"),
+            ("os", "nativeOs"),
+            ("path", "nativePath"),
+        ] {
             if let Some(v) = interp.realm().get_property(g, global) {
                 interp.realm_mut().set_hidden_property(h, key, v);
             }

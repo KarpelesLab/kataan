@@ -37,7 +37,7 @@ function received(v) {
   if (typeof v === "function") return "function " + (v.name || "<anonymous>");
   if (typeof v === "object") {
     var c = v.constructor;
-    return c && c.name ? "an instance of " + c.name : g.util ? g.util.inspect(v, { depth: -1 }) : "an object";
+    return c && c.name ? "an instance of " + c.name : h.nativeUtil ? h.nativeUtil.inspect(v, { depth: -1 }) : "an object";
   }
   var s = typeof v === "string" ? "'" + (v.length > 25 ? v.slice(0, 25) + "..." : v) + "'" :
     typeof v === "symbol" ? v.toString() : typeof v === "bigint" ? v + "n" : String(v);

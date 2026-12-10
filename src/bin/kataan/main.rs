@@ -988,7 +988,7 @@ fn thrown_text(t: &kataan::nbexec::Thrown) -> String {
 /// What the interactive REPL runs (as `node` with no script does): a
 /// greeting, then `node:repl` on stdin / stdout in the global scope.
 const REPL_ENTRY: &str = r#"process.stdout.write("Welcome to Kataan v" + process.versions.kataan + ".\nType \".help\" for more information.\n");
-globalThis[Symbol.for("kataan.cjs")].createRequire(process.cwd() + "/[repl]")("repl").start({ useGlobal: true });"#;
+__kataan_cjs.createRequire(process.cwd() + "/[repl]")("repl").start({ useGlobal: true });"#;
 
 /// `kataan repl`, and `kataan` alone on a terminal: the `node:repl` REPL
 /// with the host runtime (a [`run_node`] with no entry file).

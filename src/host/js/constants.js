@@ -3,7 +3,7 @@
 // read-only properties, as Node builds it.
 (function (lib) {
 "use strict";
-var os = globalThis[Symbol.for("kataan.cjs")].builtin("os").constants;
+var os = __kataan_cjs.builtin("os").constants;
 var out = {};
 function merge(src) {
   if (!src) return;

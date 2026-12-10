@@ -43,10 +43,25 @@ function warn(msg, type, code) {
   if (p && typeof p.emitWarning === "function") p.emitWarning(msg, type, code);
 }
 
-// The natively loaded functions become plain data properties.
-["format", "formatWithOptions", "stripVTControlCharacters"].forEach(function (k) {
-  var v = util[k];
-  if (typeof v === "function") data(k, v);
+// The natively loaded functions are data properties, as Node's: each a
+// forwarder that loads the formatter on its first call (which then puts the
+// real function in its place). Loading it now, from inside this module's
+// load, is what the native accessor defers.
+function forwarder(k, make) {
+  var d = Object.getOwnPropertyDescriptor(util, k);
+  if (!d || typeof d.get !== "function") return;
+  var real;
+  var load = function () { return real || (real = Reflect.apply(d.get, util, [])); };
+  data(k, make(load));
+}
+forwarder("format", function (load) {
+  return function format(...args) { return Reflect.apply(load(), this, args); };
+});
+forwarder("formatWithOptions", function (load) {
+  return function formatWithOptions(inspectOptions, ...args) { return Reflect.apply(load(), this, [inspectOptions].concat(args)); };
+});
+forwarder("stripVTControlCharacters", function (load) {
+  return function stripVTControlCharacters(str) { return Reflect.apply(load(), this, [str]); };
 });
 
 // ------------------------------------------------------------- deprecate
@@ -235,7 +250,7 @@ var errorMap;
 function getSystemErrorMap() {
   if (errorMap) return errorMap;
   errorMap = new Map();
-  var os = g.os;
+  var os = h.nativeOs;
   var errno = os && os.constants && os.constants.errno ? os.constants.errno : {};
   Object.keys(errno).forEach(function (name) {
     errorMap.set(-errno[name], [name, MESSAGES[name] || "unknown error"]);

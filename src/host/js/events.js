@@ -191,7 +191,7 @@ proto.emit = function emit(type) {
       var er = args[0];
       if (er instanceof Error) throw er;
       var shown;
-      try { shown = g.util && g.util.inspect ? g.util.inspect(er) : String(er); } catch (e) { shown = String(er); }
+      try { shown = h.nativeUtil && h.nativeUtil.inspect ? h.nativeUtil.inspect(er) : String(er); } catch (e) { shown = String(er); }
       var err = codeError(Error, "Unhandled error. (" + shown + ")", "ERR_UNHANDLED_ERROR");
       err.context = er;
       throw err;

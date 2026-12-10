@@ -238,7 +238,7 @@ const PERF_LOADER: &str = r#"
   if (p && typeof p.getBuiltinModule === 'function') {
     try { if (p.getBuiltinModule('perf_hooks')) return; } catch (e) { /* the loader's turn */ }
   }
-  var cjs = g[Symbol.for('kataan.cjs')];
+  var cjs = typeof __kataan_cjs === 'object' ? __kataan_cjs : undefined;
   if (cjs && typeof cjs.builtin === 'function') cjs.builtin('perf_hooks');
 })();
 "#;

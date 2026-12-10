@@ -24,7 +24,7 @@
 (function (lib, h) {
 "use strict";
 var g = globalThis;
-var cjs = g[Symbol.for("kataan.cjs")];
+var cjs = __kataan_cjs;
 var Interface = lib.readline.Interface;
 function util() { return cjs.builtin("util"); }
 
