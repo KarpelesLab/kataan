@@ -5762,6 +5762,18 @@ impl Interp {
                 self.realm.set_object_proto(ns, Some(obj_proto));
             }
         }
+        // `console` is V8's namespace: `[object console]`, whose
+        // `[[Prototype]]` is an empty object inheriting `%Object.prototype%`.
+        if let Some(c) = self
+            .current
+            .get("console")
+            .and_then(|v| v.as_handle())
+            .map(Handle::from_raw)
+        {
+            self.install_to_string_tag(c, "console");
+            let base = self.realm.new_object_with_proto(Some(obj_proto));
+            self.realm.set_object_proto(c, Some(base));
+        }
         // The `WebAssembly` namespace's interface objects: prototypes, accessors,
         // methods and statics (see `wasm.rs`).
         self.wasm_install_js_api(obj_proto);

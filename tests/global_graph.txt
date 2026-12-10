@@ -543,12 +543,13 @@ globalThis.clearInterval function proto=function globalThis.Array.__proto__
 globalThis.clearTimeout function proto=function globalThis.Array.__proto__
   length --c 1
   name --c "clearTimeout"
-globalThis.console object proto=null
+globalThis.console object proto=object globalThis.console.__proto__
   log w-c function globalThis.console.log
   info w-c function globalThis.console.info
   debug w-c function globalThis.console.debug
   error w-c function globalThis.console.error
   warn w-c function globalThis.console.warn
+  [Symbol.toStringTag] --c "console"
 globalThis.decodeURI function proto=function globalThis.Array.__proto__
   length --c 1
   name --c "decodeURI"
@@ -1739,6 +1740,7 @@ globalThis.WebAssembly.promising function proto=function globalThis.Array.__prot
   length --c 1
   name --c "promising"
 globalThis.WebAssembly.JSTag object proto=object globalThis.WebAssembly.Tag.prototype
+globalThis.console.__proto__ object proto=object globalThis.__proto__
 globalThis.console.log function proto=function globalThis.Array.__proto__
   length --c 1
   name --c "log"
