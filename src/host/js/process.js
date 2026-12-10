@@ -133,7 +133,7 @@ proc.exit = function exit(code) {
   }
   h.exit(proc.exitCode === undefined ? 0 : Number(proc.exitCode) | 0);
 };
-proc.reallyExit = function reallyExit(code) { h.exit(code === undefined ? 0 : Number(code) | 0); };
+proc.reallyExit = function reallyExit(code = undefined) { h.exit(code === undefined ? 0 : Number(code) | 0); };
 proc.abort = function abort() { h.exit(134); };
 
 // ----------------------------------------------------- signals and kill
@@ -779,7 +779,7 @@ function parseEnvText(content) {
   }
   return out;
 }
-proc.loadEnvFile = function loadEnvFile(path) {
+proc.loadEnvFile = function loadEnvFile(path = undefined) {
   var file = path === undefined ? ".env" : path;
   if (typeof file !== "string" && !(file instanceof Uint8Array) && !(file && typeof file.href === "string")) {
     throw invalidArgType("path", "of type string or an instance of Buffer or URL", file);

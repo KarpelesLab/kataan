@@ -122,8 +122,6 @@
 + assert/strict.ok data we function len=0 = assert.ok
 - async_hooks.AsyncLocalStorage accessor get e -> function len=0
 + async_hooks.AsyncLocalStorage data we function len=0
-- async_hooks.AsyncResource data we function len=1
-+ async_hooks.AsyncResource data we function len=2
 + buffer.Blob accessor get e -> function len=0 = Blob
 - buffer.Blob data we function len=0 = Blob
 + buffer.File accessor get e -> function len=2 = File
@@ -183,8 +181,6 @@
 - http.validateHeaderValue.withoutStackTrace data we function len=2 name=""
 + http2.Http2ServerResponse.prototype.setHeaders data w- function len=1
 - module.prototype.require.main data we object Object = process.mainModule
-- module.stripTypeScriptTypes data we function len=1
-+ module.stripTypeScriptTypes data we function len=2
 - net.Server.prototype[Symbol.asyncDispose] [[Prototype]] AsyncFunction.prototype
 - net.Socket.prototype._writev data we function len=2 name=""
 + net.Socket.prototype.emit data we function len=1
@@ -201,13 +197,9 @@
 - process.assert [[Prototype]] class assert
 + process.chdir data we function len=1
 - process.chdir data we function len=1 name=""
-- process.loadEnvFile data we function len=0
-+ process.loadEnvFile data we function len=1
 - process.mainModule [[Prototype]] ? = module.prototype
 + process.mainModule [[Prototype]] Module.prototype = module.prototype
 - process.moduleLoadList data -e object Array
-- process.reallyExit data we function len=0
-+ process.reallyExit data we function len=1
 + process.setUncaughtExceptionCaptureCallback data we function len=1
 - process.setUncaughtExceptionCaptureCallback data we function len=1 name=""
 + readline.Interface.prototype.[[Prototype]][Symbol.dispose] data w- function len=0 name=""
@@ -314,39 +306,9 @@
 + tty.WriteStream [[Prototype]] class Writable
 - tty.WriteStream.prototype [[Prototype]] Socket.prototype = net.Socket.prototype
 + tty.WriteStream.prototype [[Prototype]] Writable.prototype = stream.Writable.prototype
-- v8.Deserializer.prototype data -- object Object
-+ v8.Deserializer.prototype data w- object Object
-- v8.Deserializer.prototype.readValue data we function len=0
-+ v8.Deserializer.prototype.readValue data we function len=0 name="readValue_"
-- v8.Deserializer.prototype.transferArrayBuffer data we function len=0
-+ v8.Deserializer.prototype.transferArrayBuffer data we function len=2
-- v8.Serializer.prototype data -- object Object
-+ v8.Serializer.prototype data w- object Object
-- v8.Serializer.prototype.transferArrayBuffer data we function len=0
-+ v8.Serializer.prototype.transferArrayBuffer data we function len=2
-- v8.Serializer.prototype.writeDouble data we function len=0
-+ v8.Serializer.prototype.writeDouble data we function len=1
-- v8.Serializer.prototype.writeRawBytes data we function len=0
-+ v8.Serializer.prototype.writeRawBytes data we function len=1
-- v8.Serializer.prototype.writeUint32 data we function len=0
-+ v8.Serializer.prototype.writeUint32 data we function len=1
-- v8.Serializer.prototype.writeUint64 data we function len=0
-+ v8.Serializer.prototype.writeUint64 data we function len=2
-- v8.Serializer.prototype.writeValue data we function len=0
-+ v8.Serializer.prototype.writeValue data we function len=1 name="writeValue_"
-- v8.promiseHooks.createHook data we function len=0
-+ v8.promiseHooks.createHook data we function len=1
-- vm.Script data we function len=1
-+ vm.Script data we function len=2
 + vm.Script.prototype.[[Prototype]].createCachedData data w- function len=0
 - vm.Script.prototype.[[Prototype]].createCachedData data we function len=0
 - vm.Script.prototype.[[Prototype]].runInContext data we function len=0
-- vm.compileFunction data we function len=2
-+ vm.compileFunction data we function len=3
-- vm.createContext data we function len=0
-+ vm.createContext data we function len=2
-- vm.measureMemory data we function len=0
-+ vm.measureMemory data we function len=1
 - wasi.WASI data we function len=0
 + wasi.WASI data we function len=1
 - wasi.WASI.prototype data -- object Object

@@ -268,7 +268,7 @@ function createHook(fns) {
 // ---- AsyncResource ---------------------------------------------------------
 
 class AsyncResource {
-  constructor(type, opts) {
+  constructor(type, opts = {}) {
     if (typeof type !== "string") throw argType("type", "string", type);
     var trigger = opts;
     var manual = false;

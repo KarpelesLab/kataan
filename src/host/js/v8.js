@@ -899,6 +899,22 @@ class GCProfiler {
   }
 }
 
+// Node's Serializer / Deserializer methods are V8 builtins: no declared
+// parameters, named after their property.
+[[Serializer.prototype, ["writeValue", "transferArrayBuffer", "writeUint32", "writeUint64", "writeDouble", "writeRawBytes"]],
+ [Deserializer.prototype, ["readValue", "transferArrayBuffer"]]].forEach(function (e) {
+  e[1].forEach(function (k) {
+    var f = e[0][k];
+    if (typeof f !== "function") return;
+    Object.defineProperty(f, "length", { value: 0 });
+    Object.defineProperty(f, "name", { value: k });
+  });
+});
+[Serializer, Deserializer].forEach(function (C) {
+  Object.defineProperty(C, "prototype", { writable: false });
+});
+if (typeof promiseHooks.createHook === "function") Object.defineProperty(promiseHooks.createHook, "length", { value: 0 });
+
 return {
   cachedDataVersionTag: cachedDataVersionTag,
   getHeapSnapshot: getHeapSnapshot,

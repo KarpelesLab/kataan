@@ -166,7 +166,7 @@ class ContextifyScript {
 }
 
 class Script extends ContextifyScript {
-  constructor(code, options) {
+  constructor(code, options = {}) {
     super();
     code = "" + code;
     if (typeof options === "string") options = { filename: options };
@@ -223,7 +223,7 @@ function isContext(object) {
   return hIsContext(object);
 }
 
-function createContext(contextObject, options) {
+function createContext(contextObject = {}, options = {}) {
   if (contextObject === undefined) contextObject = {};
   if (options === undefined) options = {};
   else validateObject(options, "options");
@@ -335,7 +335,7 @@ function runInNewContext(code, contextObject, options) {
 }
 
 // ------------------------------------------------------------ compileFunction
-function compileFunction(code, params, options) {
+function compileFunction(code, params, options = {}) {
   validateString(code, "code");
   if (params === undefined) params = [];
   else if (!isArray(params)) throw argType("params", "an instance of Array", params, false);
@@ -383,7 +383,7 @@ function compileFunction(code, params, options) {
 
 // ------------------------------------------------------------ measureMemory
 var warnedMeasure = false;
-function measureMemory(options) {
+function measureMemory(options = {}) {
   if (options === undefined) options = {};
   else validateObject(options, "options");
   var mode = options.mode === undefined ? "summary" : options.mode;

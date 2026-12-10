@@ -546,7 +546,7 @@ Module.register = function register(specifier) {
 };
 // TypeScript's type syntax erased (`mode: "strip"`; `"transform"`, which
 // also rewrites enums and namespaces, is not supported).
-Module.stripTypeScriptTypes = function stripTypeScriptTypes(code, options) {
+Module.stripTypeScriptTypes = function stripTypeScriptTypes(code, options = {}) {
   if (typeof code !== "string") {
     throw codeError('The "code" argument must be of type string.', "ERR_INVALID_ARG_TYPE", TypeErr);
   }
