@@ -1204,7 +1204,7 @@ pub(crate) fn jit_helper_suspend(
         // The suspended frame keeps no dead register (`suspend_live`).
         Op::YieldResume { dst, src, dead, .. } | Op::Await { dst, src, dead } => {
             ctx.jit_rt.suspended = Suspension::new(pc + 1, regs[*src as usize], *dst);
-            dead.clear(regs);
+            dead.clear_known(regs);
             NanBox::jit_exit_bits()
         }
         Op::GeneratorStart => {
@@ -1228,7 +1228,7 @@ pub(crate) fn jit_helper_suspend(
             match super::yield_delegate_op(ctx, funcs, regs, *dst, *iter, *next, *mode) {
                 Ok(Some(res)) => {
                     ctx.jit_rt.suspended = Suspension::new(pc, res, *dst);
-                    dead.clear(regs);
+                    dead.clear_known(regs);
                     NanBox::jit_exit_bits()
                 }
                 Ok(None) => 0,

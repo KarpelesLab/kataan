@@ -2383,18 +2383,25 @@ forward pass keeps the set to what may hold a heap reference written since
 entry or the last suspension (a constant, a boolean or a `typeof` name
 holds none; straight-line code clears a temporary once, a loop the
 temporaries of one iteration). The `this` register is kept (an async stack
-trace reads it). The interpreter's arm, `jit_helper_suspend` (both
-backends) and the x86-64 body's in-line suspension (up to 64 stores, else
-the helper) clear them after taking the yielded or awaited value; an
-artifact's ops get them recomputed on load (the format is unchanged).
-Bodies past 2^25 `ops × registers` bits clear nothing;
-`KATAAN_SUSPEND_CLEAR=0` turns it off. Cost (min of 9 runs, loaded
-machine): compiled tiers within 1-2 ms of before on 1M awaits (18 → 20 ms,
-a loop with temporaries 26 → 27 ms), 3M generator `next()` (84 → 86 ms),
-3M `for-of` yields (126 → 128), 300k async-generator yields (67 → 68), and
-the `bench/js` set unchanged; the interpreter (`KATAAN_JIT=0`) runs the
-same generator loops 3-7% slower, about as much with the clearing turned
-off (the dispatch loop's layout, not the stores). Checked by
+trace reads it). The sets are worked out the first time a body suspends,
+for all its suspension ops at once, each keeping its own in a cell (the
+compiler only records the register count and inputs: compiling 3000
+large async functions costs what it did, where working them out eagerly
+added ~25%); a compiled body asks for them before it copies the bytecode
+(`suspend_live::ensure`). The interpreter's arm, `jit_helper_suspend`
+(both backends) and the x86-64 body's in-line suspension (up to 64
+stores, else the helper) clear them after taking the yielded or awaited
+value; artifacts are unchanged (an op loaded from one is annotated
+again). Bodies past 2^25 `ops × registers` bits clear nothing;
+`KATAAN_SUSPEND_CLEAR=0` turns it off. Cost (min of 7-9 runs, loaded
+machine): compiled tiers within 1-2 ms of before on 1M awaits (19 → 20
+ms, a loop with temporaries 26 → 27 ms), 3M generator `next()` (84 →
+86 ms), 3M `for-of` yields (128 → 130), 300k async-generator yields
+(67 → 67), and the `bench/js` set unchanged; in the interpreter
+(`KATAAN_JIT=0`) a suspension runs ~80 more instructions (callgrind:
++3% on a loop of plain yields), while its wall-clock times on the same
+generator loops moved 5-20% with the clearing turned off as well (the
+dispatch loop's code layout, not the work). Checked by
 `tests/suspend_registers.rs` (fixtures recorded from Node: collection
 while suspended, and expressions spanning `await` / `yield` — operands,
 call arguments, destructuring, templates, class bodies, `try` /

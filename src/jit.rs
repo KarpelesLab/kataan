@@ -5225,6 +5225,9 @@ impl JitProto {
         demote: &[(usize, u16)],
         sink: bool,
     ) -> Option<Self> {
+        // What each suspension clears, worked out before the bytecode is
+        // copied (`nbvm::suspend_live`): the copies carry it.
+        crate::nbvm::suspend_live::ensure(&proto.ops);
         // AArch64: the baseline body (`a64_generic`), when it is on; the
         // x86-64 emitter below never runs there.
         if cfg!(target_arch = "aarch64") {

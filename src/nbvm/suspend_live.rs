@@ -16,11 +16,11 @@
 //! taking what the op yields or awaits.
 //!
 //! **Soundness** is a backward register liveness over the body (computed
-//! here, [`annotate`]), which may only over-approximate what is live:
+//! here, `annotate`), which may only over-approximate what is live:
 //!
 //! - an op's *uses* are every register it names (through
 //!   [`crate::bytecode::op_for_each_reg`], the verifier's own enumeration),
-//!   but for the destination of the ops listed in [`sure_def`] — ops whose
+//!   but for the destination of the ops listed in `sure_def` — ops whose
 //!   every normal completion writes it last;
 //! - the control flow is the body's: `Jump` and `JumpIfFalse` targets, the
 //!   fall-through of every other op but a `Return` or a throw, and a
@@ -36,13 +36,20 @@
 //! The `this` register (`n_params + n_captures`) is never cleared: an async
 //! stack trace reads it from a suspended frame (`stack_trace`).
 //!
+//! **When.** A body's sets are worked out the first time one of its
+//! suspensions runs (a body that never suspends costs nothing past
+//! compiling: the compiler only records its register count and inputs in
+//! each suspension op, `annotate`), for all its suspension ops at once,
+//! each keeping its own in a cell; a compiled body asks for them before it
+//! copies the bytecode ([`ensure`]), so its copies carry them.
+//!
 //! **Cost.** A register is cleared only where it may hold a heap reference
 //! written since the frame was entered or last suspended (a forward pass: a
 //! constant, a boolean or a `typeof` name holds none, a `Move` copies the
 //! fact, a suspension's clears remove what they cleared), so straight-line
 //! code clears each temporary once, and a loop's suspension the temporaries
 //! of one iteration. The sets are stored as ranges. A body too large for the
-//! analysis ([`MAX_BITS`]) clears nothing; `KATAAN_SUSPEND_CLEAR=0` turns the
+//! analysis (`MAX_BITS`) clears nothing; `KATAAN_SUSPEND_CLEAR=0` turns the
 //! clearing off.
 
 use super::{Op, Reg};
@@ -51,67 +58,102 @@ use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// The registers a suspension clears, as half-open ranges `[start, end)`
-/// (empty: none — the default, which every op starts with, and an artifact's
-/// op until it is annotated again).
+/// A clear set's ranges, if any.
+type Ranges = Option<Rc<[(Reg, Reg)]>>;
+
+/// The registers a suspension clears, as half-open ranges `[start, end)`,
+/// worked out on first use (see the module docs). The default clears
+/// nothing: an op of a body `annotate` did not see (or one too large).
 #[derive(Clone, Debug, Default)]
-pub struct DeadRegs(Option<Rc<[(Reg, Reg)]>>);
+pub struct DeadRegs {
+    /// The body's register count (`0`: nothing is ever cleared).
+    n_regs: u32,
+    /// Its call's inputs: parameters, captures and `this`.
+    n_inputs: u32,
+    /// The ranges, once worked out (`None`: none).
+    set: core::cell::OnceCell<Ranges>,
+}
 
 impl DeadRegs {
-    /// The ranges.
+    /// The ranges, if worked out ([`ensure`]); else none.
     #[must_use]
     pub fn ranges(&self) -> &[(Reg, Reg)] {
-        self.0.as_deref().unwrap_or(&[])
+        self.set.get().and_then(Option::as_deref).unwrap_or(&[])
     }
 
-    /// How many registers it clears.
-    #[must_use]
-    pub fn count(&self) -> usize {
-        self.ranges()
-            .iter()
-            .map(|&(a, b)| usize::from(b.saturating_sub(a)))
-            .sum()
-    }
-
-    /// Whether it clears nothing.
+    /// Whether it clears nothing (or is not worked out).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_none()
+        self.ranges().is_empty()
     }
 
     /// Sets every register it names to `undefined` ([`fill_value`]; any
-    /// outside `regs` skipped).
-    #[inline]
-    pub fn clear(&self, regs: &mut [NanBox]) {
-        if let Some(rs) = &self.0 {
+    /// outside `regs` skipped), working the sets of `body` — the function's
+    /// own bytecode, holding this op — out first if they are not yet.
+    #[inline(never)]
+    pub fn clear(&self, regs: &mut [NanBox], body: &[Op]) {
+        if self.n_regs == 0 {
+            return;
+        }
+        let rs = match self.set.get() {
+            Some(rs) => rs,
+            None => self.work_out(body),
+        };
+        if let Some(rs) = rs {
             clear_ranges(rs, regs);
         }
     }
 
+    /// [`Self::clear`] when the sets are worked out (a compiled body's
+    /// copy, see [`ensure`]); nothing otherwise.
+    #[inline]
+    pub fn clear_known(&self, regs: &mut [NanBox]) {
+        if let Some(Some(rs)) = self.set.get() {
+            clear_ranges(rs, regs);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn work_out(&self, body: &[Op]) -> &Ranges {
+        fill(body, self.n_regs as usize, self.n_inputs as usize);
+        // (A body not holding this op: none.)
+        self.set.get_or_init(|| None)
+    }
+
     /// The ranges of the set registers of `bits` (one bit per register).
-    fn from_bits(bits: &[u64], n_regs: usize) -> Self {
+    fn from_bits(bits: &[u64], n_regs: usize) -> Ranges {
         let mut out: Vec<(Reg, Reg)> = Vec::new();
+        // The first set bit at or after `r`, and the first clear one (both
+        // `n_regs` past the end), a word at a time.
+        let next = |r: usize, want: bool| {
+            let mut w = r / 64;
+            let mut word = if want { bits[w] } else { !bits[w] } & (!0u64 << (r % 64));
+            loop {
+                if word != 0 {
+                    return (w * 64 + word.trailing_zeros() as usize).min(n_regs);
+                }
+                w += 1;
+                if w >= bits.len() || w * 64 >= n_regs {
+                    return n_regs;
+                }
+                word = if want { bits[w] } else { !bits[w] };
+            }
+        };
         let mut r = 0usize;
         while r < n_regs {
-            if bits[r / 64] & (1u64 << (r % 64)) == 0 {
-                r += 1;
-                continue;
+            let start = next(r, true);
+            if start >= n_regs {
+                break;
             }
-            let start = r;
-            while r < n_regs && bits[r / 64] & (1u64 << (r % 64)) != 0 {
-                r += 1;
-            }
+            r = next(start, false);
             // (`n_regs` fits a `Reg` plus one: the end may be `Reg::MAX + 1`
             // only for a register `Reg::MAX`, which no body names.)
             if let (Ok(a), Ok(b)) = (Reg::try_from(start), Reg::try_from(r)) {
                 out.push((a, b));
             }
         }
-        if out.is_empty() {
-            DeadRegs(None)
-        } else {
-            DeadRegs(Some(out.into()))
-        }
+        (!out.is_empty()).then(|| out.into())
     }
 }
 
@@ -169,6 +211,17 @@ fn resume_pc(op: &Op, pc: usize) -> Option<usize> {
         Op::Await { .. } | Op::Yield { .. } | Op::YieldResume { .. } => Some(pc + 1),
         // A `yield*` step runs again on resumption.
         Op::YieldDelegate { .. } => Some(pc),
+        _ => None,
+    }
+}
+
+/// The op's [`DeadRegs`], if it suspends.
+fn dead_of(op: &Op) -> Option<&DeadRegs> {
+    match op {
+        Op::Await { dead, .. }
+        | Op::Yield { dead, .. }
+        | Op::YieldResume { dead, .. }
+        | Op::YieldDelegate { dead, .. } => Some(dead),
         _ => None,
     }
 }
@@ -278,23 +331,70 @@ fn access(op: &Op, defs: &mut Vec<Reg>, uses: &mut Vec<Reg>) {
     }
 }
 
-/// One op's step of the forward pass: which registers may hold a heap
+/// Every op's [`access`], in two flat lists.
+struct Accesses {
+    /// Per op, its definite writes then its reads (registers of the body
+    /// only: one past its file names nothing to track).
+    regs: Vec<Reg>,
+    /// Per op: where its writes start, where its reads start and end.
+    at: Vec<(u32, u32, u32)>,
+    /// Per op: its step of the forward pass ([`fwd_kind`]).
+    kind: Vec<Fwd>,
+}
+
+impl Accesses {
+    fn of(ops: &[Op], n_regs: usize) -> Self {
+        let mut regs = Vec::with_capacity(ops.len() * 3);
+        let mut at = Vec::with_capacity(ops.len());
+        let mut kind = Vec::with_capacity(ops.len());
+        let (mut d, mut u) = (Vec::new(), Vec::new());
+        for op in ops {
+            access(op, &mut d, &mut u);
+            kind.push(fwd_kind(op, &d, &u));
+            let a = regs.len() as u32;
+            regs.extend(d.iter().filter(|&&r| (r as usize) < n_regs));
+            let b = regs.len() as u32;
+            regs.extend(u.iter().filter(|&&r| (r as usize) < n_regs));
+            at.push((a, b, regs.len() as u32));
+        }
+        Accesses { regs, at, kind }
+    }
+
+    /// Op `pc`'s definite writes and reads.
+    #[inline]
+    fn get(&self, pc: usize) -> (&[Reg], &[Reg]) {
+        let (a, b, c) = self.at[pc];
+        (
+            &self.regs[a as usize..b as usize],
+            &self.regs[b as usize..c as usize],
+        )
+    }
+}
+
+/// An op's step of the forward pass: which registers may hold a heap
 /// reference after it. A register holding only a primitive (a constant, a
 /// boolean, a `typeof` name) keeps nothing alive, so it need not be
 /// cleared. An op not modelled here may write any register it names.
-fn forward(op: &Op, (defs, uses): &(Vec<Reg>, Vec<Reg>), cur: &mut [u64], n_regs: usize) {
-    let get = |cur: &[u64], r: Reg| {
-        (r as usize) < n_regs && cur[r as usize / 64] & (1u64 << (r % 64)) != 0
-    };
+#[derive(Clone, Copy)]
+enum Fwd {
+    /// May write any register it names.
+    Any,
+    /// Writes its definite writes (with whatever).
+    Defs,
+    /// Writes a primitive to its one definite write.
+    Prim,
+    /// A `Move`: its write holds what its read did.
+    Move,
+    /// Writes nothing.
+    Reads,
+}
+
+/// `op`'s [`Fwd`], given its [`access`].
+fn fwd_kind(op: &Op, defs: &[Reg], uses: &[Reg]) -> Fwd {
+    let only_def = |d: &Reg| defs == [*d] && !uses.contains(d);
     match op {
-        Op::Move { dst, src } => {
-            if get(cur, *src) {
-                set(cur, *dst, n_regs);
-            } else {
-                unset(cur, *dst, n_regs);
-            }
-        }
-        Op::LoadConst { dst, value } if value.as_handle().is_none() => unset(cur, *dst, n_regs),
+        Op::Move { dst, src } if dst != src && only_def(dst) => Fwd::Move,
+        Op::LoadConst { dst, value } if value.as_handle().is_none() && only_def(dst) => Fwd::Prim,
         Op::Lt { dst, .. }
         | Op::StrictEq { dst, .. }
         | Op::Not { dst, .. }
@@ -302,11 +402,10 @@ fn forward(op: &Op, (defs, uses): &(Vec<Reg>, Vec<Reg>), cur: &mut [u64], n_regs
         | Op::Relational { dst, .. }
         | Op::TypeOf { dst, .. }
         | Op::TypeofGlobal { dst, .. }
-            if defs.contains(dst) && !uses.contains(dst) =>
+            if only_def(dst) =>
         {
-            unset(cur, *dst, n_regs);
+            Fwd::Prim
         }
-        // Reads only.
         Op::Jump { .. }
         | Op::JumpIfFalse { .. }
         | Op::Return { .. }
@@ -321,15 +420,49 @@ fn forward(op: &Op, (defs, uses): &(Vec<Reg>, Vec<Reg>), cur: &mut [u64], n_regs
         | Op::SetKey { .. }
         | Op::SetKeyStrict { .. }
         | Op::SetElem { .. }
-        | Op::StoreGlobal { .. } => {}
-        _ if sure_def(op).is_some_and(|d| defs.contains(&d) && !uses.contains(&d)) => {
+        | Op::StoreGlobal { .. } => Fwd::Reads,
+        _ if sure_def(op).is_some_and(|d| only_def(&d)) => Fwd::Defs,
+        _ => Fwd::Any,
+    }
+}
+
+/// One op's step of the forward pass on `cur`, every register it may set
+/// also set in `any`. `defs` / `uses` hold registers of the body only.
+#[inline]
+fn forward(kind: Fwd, (defs, uses): (&[Reg], &[Reg]), cur: &mut [u64], any: &mut [u64]) {
+    let bit = |r: Reg| (r as usize / 64, 1u64 << (r % 64));
+    let mut put = |cur: &mut [u64], r: Reg| {
+        let (w, b) = bit(r);
+        cur[w] |= b;
+        any[w] |= b;
+    };
+    match kind {
+        Fwd::Reads => {}
+        Fwd::Prim => {
             for &d in defs {
-                set(cur, d, n_regs);
+                let (w, b) = bit(d);
+                cur[w] &= !b;
             }
         }
-        _ => {
+        Fwd::Move => {
+            if let (Some(&d), Some(&s)) = (defs.first(), uses.first()) {
+                let (sw, sb) = bit(s);
+                if cur[sw] & sb != 0 {
+                    put(cur, d);
+                } else {
+                    let (w, b) = bit(d);
+                    cur[w] &= !b;
+                }
+            }
+        }
+        Fwd::Defs => {
+            for &d in defs {
+                put(cur, d);
+            }
+        }
+        Fwd::Any => {
             for &r in defs.iter().chain(uses) {
-                set(cur, r, n_regs);
+                put(cur, r);
             }
         }
     }
@@ -348,7 +481,7 @@ fn successors(op: &Op, pc: usize, out: &mut Vec<usize>) {
         | Op::Throw { .. }
         | Op::ThrowTypeError { .. }
         | Op::ThrowReferenceError { .. } => {}
-        // (A `yield*` step also runs again: its own block, see `annotate`.)
+        // (A `yield*` step also runs again: its own block, see `analyze`.)
         Op::YieldDelegate { .. } => {
             out.push(pc + 1);
             out.push(pc);
@@ -374,25 +507,52 @@ pub(crate) fn annotate(
     if !enabled() {
         return;
     }
-    let n = ops.len();
-    let sites: Vec<(usize, usize)> = ops
+    let (Ok(nr), Ok(ni)) = (u32::try_from(n_regs), u32::try_from(n_inputs)) else {
+        return;
+    };
+    for op in ops {
+        if let Some(d) = dead_slot(op) {
+            *d = DeadRegs {
+                n_regs: nr,
+                n_inputs: ni,
+                set: core::cell::OnceCell::new(),
+            };
+        }
+    }
+}
+
+/// Works the [`DeadRegs`] of `body`'s suspension ops out, if they are not
+/// yet: what a compiled body does before it copies the bytecode.
+pub fn ensure(body: &[Op]) {
+    if let Some(d) = body
+        .iter()
+        .filter_map(dead_of)
+        .find(|d| d.n_regs != 0 && d.set.get().is_none())
+    {
+        fill(body, d.n_regs as usize, d.n_inputs as usize);
+    }
+}
+
+/// Works out and stores the [`DeadRegs`] of every suspension op of `body`
+/// (none when it is too large for the analysis).
+fn fill(body: &[Op], n_regs: usize, n_inputs: usize) {
+    let n = body.len();
+    let sites: Vec<(usize, usize)> = body
         .iter()
         .enumerate()
         .filter_map(|(pc, op)| resume_pc(op, pc).map(|r| (pc, r)))
         .collect();
-    if sites.is_empty() {
-        return;
-    }
     let words = n_regs.div_ceil(64);
-    if n.saturating_mul(words).saturating_mul(64) > MAX_BITS {
-        return;
-    }
-    let Some(dead) = analyze(ops, n_regs, n_inputs, &sites) else {
-        return;
+    let dead = if n.saturating_mul(words).saturating_mul(64) > MAX_BITS {
+        None
+    } else {
+        analyze(body, n_regs, n_inputs, &sites)
     };
-    for ((pc, _), d) in sites.iter().zip(dead) {
-        if let Some(slot) = dead_slot(&mut ops[*pc]) {
-            *slot = d;
+    for (i, &(pc, _)) in sites.iter().enumerate() {
+        if let Some(d) = dead_of(&body[pc]) {
+            let _ = d
+                .set
+                .set(dead.as_ref().and_then(|v| v.get(i).cloned().flatten()));
         }
     }
 }
@@ -430,7 +590,7 @@ fn analyze(
     n_regs: usize,
     n_inputs: usize,
     sites: &[(usize, usize)],
-) -> Option<Vec<DeadRegs>> {
+) -> Option<Vec<Ranges>> {
     let n = ops.len();
     let words = n_regs.div_ceil(64);
     // --- blocks ---------------------------------------------------------
@@ -449,8 +609,13 @@ fn analyze(
                 }
             }
         }
+        // (A suspension ends its block: its resumption's live-in is the
+        // next block's; a `yield*` step is its own block.)
         if matches!(op, Op::YieldDelegate { .. }) {
             leader[pc] = true;
+        }
+        if resume_pc(op, pc).is_some() {
+            leader[pc + 1] = true;
         }
         if let Op::PushHandler { target, .. } = op
             && *target <= n
@@ -484,12 +649,7 @@ fn analyze(
         );
     }
     // --- per-op access, per-block gen / kill -----------------------------
-    let mut acc: Vec<(Vec<Reg>, Vec<Reg>)> = Vec::with_capacity(n);
-    for op in ops {
-        let (mut d, mut u) = (Vec::new(), Vec::new());
-        access(op, &mut d, &mut u);
-        acc.push((d, u));
-    }
+    let acc = Accesses::of(ops, n_regs);
     let mut gen_b = vec![0u64; nb * words];
     let mut kill_b = vec![0u64; nb * words];
     for b in 0..nb {
@@ -498,7 +658,7 @@ fn analyze(
             &mut kill_b[b * words..(b + 1) * words],
         );
         for pc in (starts[b]..end_of(b)).rev() {
-            let (d, u) = &acc[pc];
+            let (d, u) = acc.get(pc);
             for &r in d {
                 unset(g, r, n_regs);
                 set(k, r, n_regs);
@@ -557,9 +717,14 @@ fn analyze(
             return;
         }
         let b = block_of[pc];
+        // (A resumption starts its block: its live-in is the block's.)
+        if starts[b] == pc {
+            out.extend_from_slice(&live_in[b * words..(b + 1) * words]);
+            return;
+        }
         out.extend_from_slice(&live_out[b * words..(b + 1) * words]);
         for q in (pc..end_of(b)).rev() {
-            let (d, u) = &acc[q];
+            let (d, u) = acc.get(q);
             for &r in d {
                 unset(out, r, n_regs);
             }
@@ -586,44 +751,52 @@ fn analyze(
         }
         site_dead.push(dead);
     }
-    let site_at: alloc::collections::BTreeMap<usize, usize> = sites
-        .iter()
-        .enumerate()
-        .map(|(i, &(pc, _))| (pc, i))
-        .collect();
+    let mut site_at = vec![usize::MAX; n];
+    for (i, &(pc, _)) in sites.iter().enumerate() {
+        site_at[pc] = i;
+    }
     // --- forward: the registers that may hold a heap reference ----
     // At entry the call's inputs; at a catch entry whatever may hold one
     // anywhere (a throw comes from some op of the body).
+    // (A worklist: a block runs again only once its entry grew.)
     let mut may_in = vec![0u64; nb * words];
-    let mut seen = vec![false; nb];
+    let mut dirty = vec![false; nb];
     for r in 0..n_inputs.min(n_regs) {
         may_in[r / 64] |= 1u64 << (r % 64);
     }
-    seen[0] = true;
+    dirty[0] = true;
     let mut anywhere = vec![0u64; words];
     let mut clears: Vec<Vec<u64>> = vec![vec![0u64; words]; sites.len()];
     let mut cur = vec![0u64; words];
+    let mut first = true;
+    // (A block reached with nothing to carry still runs once.)
+    let mut visited = vec![false; nb];
+    visited[0] = true;
     loop {
         let mut changed = false;
         for &t in &catches {
             if t < n {
                 let b = block_of[t];
-                if !seen[b] {
-                    seen[b] = true;
+                if or_into(&mut may_in[b * words..(b + 1) * words], &anywhere) || first {
+                    dirty[b] = true;
                     changed = true;
                 }
-                changed |= or_into(&mut may_in[b * words..(b + 1) * words], &anywhere);
             }
         }
+        first = false;
         for b in 0..nb {
-            if !seen[b] {
+            if !core::mem::take(&mut dirty[b]) {
                 continue;
             }
+            changed = true;
             cur.copy_from_slice(&may_in[b * words..(b + 1) * words]);
+            // (Every state of the block is within its entry's and what its
+            // ops set: `forward` sets those in `anywhere` too.)
+            or_into(&mut anywhere, &cur);
+            #[allow(clippy::needless_range_loop)] // (the op and its access, same index)
             for pc in starts[b]..end_of(b) {
-                forward(&ops[pc], &acc[pc], &mut cur, n_regs);
-                if let Some(&i) = site_at.get(&pc) {
-                    or_into(&mut anywhere, &cur);
+                forward(acc.kind[pc], acc.get(pc), &mut cur, &mut anywhere);
+                if let Some(i) = site_at.get(pc).copied().filter(|&i| i != usize::MAX) {
                     // What it clears: what may hold a heap reference and is dead.
                     for w in 0..words {
                         clears[i][w] |= cur[w] & site_dead[i][w];
@@ -633,23 +806,24 @@ fn analyze(
                     match &ops[pc] {
                         Op::Await { dst, .. } | Op::Yield { dst, .. } => {
                             set(&mut cur, *dst, n_regs);
+                            set(&mut anywhere, *dst, n_regs);
                         }
                         Op::YieldResume { dst, mode, .. } | Op::YieldDelegate { dst, mode, .. } => {
-                            set(&mut cur, *dst, n_regs);
-                            set(&mut cur, *mode, n_regs);
+                            for r in [*dst, *mode] {
+                                set(&mut cur, r, n_regs);
+                                set(&mut anywhere, r, n_regs);
+                            }
                         }
                         _ => {}
                     }
                 }
-                or_into(&mut anywhere, &cur);
             }
             for &s in &bsucc[b] {
-                if s != usize::MAX {
-                    if !seen[s] {
-                        seen[s] = true;
-                        changed = true;
-                    }
-                    changed |= or_into(&mut may_in[s * words..(s + 1) * words], &cur);
+                if s != usize::MAX
+                    && (or_into(&mut may_in[s * words..(s + 1) * words], &cur) || !visited[s])
+                {
+                    visited[s] = true;
+                    dirty[s] = true;
                 }
             }
         }
@@ -699,6 +873,7 @@ mod tests {
             Op::Return { src: 6 },
         ];
         annotate(&mut ops, 7, 1, true, false);
+        ensure(&ops);
         let Op::Await { dead, .. } = &ops[4] else {
             unreachable!()
         };
@@ -723,6 +898,7 @@ mod tests {
             Op::Return { src: 1 },
         ];
         annotate(&mut ops, 4, 1, true, false);
+        ensure(&ops);
         let Op::Await { dead, .. } = &ops[2] else {
             unreachable!()
         };
@@ -752,6 +928,7 @@ mod tests {
             Op::Return { src: 1 },
         ];
         annotate(&mut ops, 4, 1, true, false);
+        ensure(&ops);
         let Op::Await { dead, .. } = &ops[2] else {
             unreachable!()
         };

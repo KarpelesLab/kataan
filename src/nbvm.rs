@@ -11426,7 +11426,7 @@ fn run_frame_at_ic(
                 dead,
             } => match yield_delegate_op(ctx, funcs, regs, *dst, *iter, *next, *mode) {
                 Ok(Some(res)) => {
-                    dead.clear(regs);
+                    dead.clear(regs, program);
                     return Ok(FrameExit::Yield {
                         value: res,
                         pc: pc - 1,
@@ -11439,7 +11439,7 @@ fn run_frame_at_ic(
             },
             Op::YieldResume { dst, src, dead, .. } => {
                 let value = regs[*src as usize];
-                dead.clear(regs);
+                dead.clear(regs, program);
                 return Ok(FrameExit::Yield {
                     value,
                     pc,
@@ -11881,7 +11881,7 @@ fn run_frame_at_ic(
             }
             Op::Yield { dst, src, dead } | Op::Await { dst, src, dead } => {
                 let value = regs[*src as usize];
-                dead.clear(regs);
+                dead.clear(regs, program);
                 return Ok(FrameExit::Yield {
                     value,
                     pc,
