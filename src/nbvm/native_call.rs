@@ -939,9 +939,7 @@ pub(super) fn try_call(
 ) -> Option<Result<NanBox, VmError>> {
     // (In a created realm, its own built-ins of the ops
     // `FastOp::realm_neutral` names: see `run_op`.)
-    if ctx.host.is_none() {
-        return None;
-    }
+    ctx.host.as_ref()?;
     // A generator's `next` / `throw` / `return`: proved by the generator's
     // own memo (`gen_fast::site_call`), whose receivers are ever new objects.
     if let Some(site) = cache.native.as_deref()
@@ -1652,9 +1650,7 @@ pub(super) fn try_get_general(
     cache: &mut PropertyCache,
 ) -> Option<NanBox> {
     // (The method read only: a created realm's own built-in too.)
-    if ctx.host.is_none() {
-        return None;
-    }
+    ctx.host.as_ref()?;
     let (h, prim) = match recv.as_handle() {
         Some(r) => (Handle::from_raw(r), false),
         None if recv.as_number().is_some() => (ctx.realm.primitive_proto(recv)?, true),
