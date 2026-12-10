@@ -388,14 +388,16 @@ Object.defineProperty(IncomingMessage.prototype, "headers", {
   set: function (v) { this._headers = v; }, configurable: true
 });
 Object.defineProperty(IncomingMessage.prototype, "headersDistinct", {
-  get: function () { return distinctFrom(this.rawHeaders); }, configurable: true
+  get: function () { return this._headersDistinct || distinctFrom(this.rawHeaders); },
+  set: function (v) { this._headersDistinct = v; }, configurable: true
 });
 Object.defineProperty(IncomingMessage.prototype, "trailers", {
   get: function () { if (!this._trailers) this._trailers = headersFrom(this.rawTrailers); return this._trailers; },
   set: function (v) { this._trailers = v; }, configurable: true
 });
 Object.defineProperty(IncomingMessage.prototype, "trailersDistinct", {
-  get: function () { return distinctFrom(this.rawTrailers); }, configurable: true
+  get: function () { return this._trailersDistinct || distinctFrom(this.rawTrailers); },
+  set: function (v) { this._trailersDistinct = v; }, configurable: true
 });
 IncomingMessage.prototype._setInfo = function (info) {
   this.httpVersionMajor = info.major;
@@ -413,7 +415,7 @@ IncomingMessage.prototype._addBody = function (chunk) {
     this.socket.pause();
   }
 };
-IncomingMessage.prototype._read = function () {
+IncomingMessage.prototype._read = function _read(n) {
   if (this._paused && this.socket) {
     this._paused = false;
     this.socket.resume();
@@ -430,7 +432,7 @@ IncomingMessage.prototype.setTimeout = function setTimeout(ms, cb) {
   if (this.socket) this.socket.setTimeout(ms, cb);
   return this;
 };
-IncomingMessage.prototype._destroy = function (err, cb) {
+IncomingMessage.prototype._destroy = function _destroy(err, cb) {
   if (!this.readableEnded || !this.complete) this.aborted = true;
   if (this.socket && !this.complete && !this.socket.destroyed) this.socket.destroy(err);
   // (An aborted message errors only when someone listens for it.)
@@ -438,7 +440,7 @@ IncomingMessage.prototype._destroy = function (err, cb) {
 };
 
 // ------------------------------------------------------------ OutgoingMessage
-function OutgoingMessage() {
+function OutgoingMessage(options) {
   stream.call(this);
   this._out = Object.create(null);
   this._header = null;
@@ -451,7 +453,7 @@ function OutgoingMessage() {
   this.sendDate = false;
   this.shouldKeepAlive = true;
   this.finished = false;
-  this.writableFinished = false;
+  this._writableFinished = false;
   this.socket = null;
   this._pending = [];
   this._pendingBytes = 0;
@@ -464,7 +466,21 @@ inherit(OutgoingMessage, stream);
 Object.defineProperty(OutgoingMessage.prototype, "connection", {
   get: function () { return this.socket; }, set: function (v) { this.socket = v; }, configurable: true
 });
-Object.defineProperty(OutgoingMessage.prototype, "headersSent", { get: function () { return !!this._header; }, configurable: true });
+Object.defineProperty(OutgoingMessage.prototype, "socket", {
+  get: function () { return this._socket; }, set: function (v) { this._socket = v; }, configurable: true
+});
+Object.defineProperty(OutgoingMessage.prototype, "headersSent", { get: function () { return !!this._header; }, configurable: true, enumerable: true });
+Object.defineProperty(OutgoingMessage.prototype, "writableFinished", { get: function () { return !!this._writableFinished; }, configurable: true });
+Object.defineProperty(OutgoingMessage.prototype, "closed", { get: function () { return !!this._closed; }, configurable: true });
+Object.defineProperty(OutgoingMessage.prototype, "errored", { get: function () { return this._errored || null; }, configurable: true });
+// An OutgoingMessage is written to, never read: piping one is an error.
+OutgoingMessage.prototype.pipe = function pipe() {
+  this.emit("error", codeError(Error, "Cannot pipe, not readable", "ERR_STREAM_CANNOT_PIPE"));
+};
+OutgoingMessage.prototype._flush = function _flush() {
+  if (this.socket && this.socket.writable) this._flushPending();
+};
+OutgoingMessage.prototype[Symbol.for("nodejs.rejection")] = function (err, event) { this.destroy(err); };
 Object.defineProperty(OutgoingMessage.prototype, "writableEnded", { get: function () { return this.finished; }, configurable: true });
 Object.defineProperty(OutgoingMessage.prototype, "writable", { get: function () { return !this.finished && !this.destroyed; }, configurable: true });
 Object.defineProperty(OutgoingMessage.prototype, "writableLength", { get: function () { return this._pendingBytes + (this.socket ? this.socket.writableLength : 0); }, configurable: true });
@@ -684,8 +700,8 @@ OutgoingMessage.prototype.end = function end(chunk, encoding, cb) {
   this.finished = true;
   var self = this;
   var onFinish = function () {
-    if (self.writableFinished) return;
-    self.writableFinished = true;
+    if (self._writableFinished) return;
+    self._writableFinished = true;
     self.emit("finish");
   };
   if (this.chunkedEncoding && this._hasBody) this._send("0" + CRLF + this._trailer + CRLF, "latin1", onFinish);
@@ -703,6 +719,7 @@ OutgoingMessage.prototype.flushHeaders = function flushHeaders() {
 OutgoingMessage.prototype.cork = function () { if (this.socket) this.socket.cork(); };
 OutgoingMessage.prototype.uncork = function () { if (this.socket) this.socket.uncork(); };
 OutgoingMessage.prototype.destroy = function destroy(err) {
+  if (err && !this._errored) this._errored = err;
   if (this.destroyed) return this;
   this.destroyed = true;
   if (this.socket) this.socket.destroy(err);
@@ -742,6 +759,8 @@ function ServerResponse(req, options) {
   }
 }
 inherit(ServerResponse, OutgoingMessage);
+ServerResponse.prototype.statusCode = 200;
+ServerResponse.prototype.statusMessage = undefined;
 ServerResponse.prototype.writeHead = function writeHead(statusCode, reason, headers) {
   if (this._header) throw codeError(Error, "Cannot write headers after they are sent to the client", "ERR_HTTP_HEADERS_SENT");
   if (typeof reason !== "string") { headers = reason; reason = undefined; }
@@ -786,7 +805,7 @@ ServerResponse.prototype.writeEarlyHints = function writeEarlyHints(hints, cb) {
   }
   this._writeRaw(text + CRLF, "latin1", cb);
 };
-ServerResponse.prototype.assignSocket = function (socket) {
+ServerResponse.prototype.assignSocket = function assignSocket(socket) {
   this.socket = socket;
   this._attached = true;
   var self = this;
@@ -795,7 +814,8 @@ ServerResponse.prototype.assignSocket = function (socket) {
   this.emit("socket", socket);
   this._flushPending();
 };
-ServerResponse.prototype.detachSocket = function (socket) {
+ServerResponse.prototype.writeHeader = ServerResponse.prototype.writeHead;
+ServerResponse.prototype.detachSocket = function detachSocket(socket) {
   if (this._drainHook) socket.removeListener("drain", this._drainHook);
   this._attached = false;
 };
@@ -862,25 +882,56 @@ function checkConnections(server) {
     }
   });
 }
+// (Shared by http.Server and https.Server, as Node's are.)
+var serverShared = {};
+serverShared.closeAllConnections = function () {
+  this._httpConns.forEach(function (c) { c.socket.destroy(); });
+};
+serverShared.closeIdleConnections = function () {
+  this._httpConns.forEach(function (c) { if (c.queue.length === 0 && !c.reading) c.socket.destroy(); });
+};
+serverShared.setTimeout = function setTimeout(ms, cb) {
+  this.timeout = ms;
+  if (typeof cb === "function") this.on("timeout", cb);
+  return this;
+};
 function httpServerMethods(proto, base) {
-  proto.close = function close(cb) {
+  proto.close = function () {
     this._closing = true;
     if (this._connCheck) { g.clearInterval(this._connCheck); this._connCheck = null; }
     this.closeIdleConnections();
-    return base.close.call(this, cb);
+    return base.close.apply(this, arguments);
   };
-  proto.closeAllConnections = function closeAllConnections() {
-    this._httpConns.forEach(function (c) { c.socket.destroy(); });
-  };
-  proto.closeIdleConnections = function closeIdleConnections() {
-    this._httpConns.forEach(function (c) { if (c.queue.length === 0 && !c.reading) c.socket.destroy(); });
-  };
-  proto.setTimeout = function setTimeout(ms, cb) {
-    this.timeout = ms;
-    if (typeof cb === "function") this.on("timeout", cb);
-    return this;
-  };
+  proto.closeAllConnections = serverShared.closeAllConnections;
+  proto.closeIdleConnections = serverShared.closeIdleConnections;
+  proto.setTimeout = serverShared.setTimeout;
+  if (Symbol.asyncDispose) {
+    proto[Symbol.asyncDispose] = async function () {
+      var self = this;
+      return new Promise(function (resolve) {
+        if (!self.listening) { resolve(); return; }
+        self.close(function () { resolve(); });
+        self.closeAllConnections();
+      });
+    };
+  }
 }
+// A rejected `request` handler (with captureRejections) answers 500, or
+// ends the response it had begun.
+Server.prototype[Symbol.for("nodejs.rejection")] = function (err, event, ...args) {
+  if (event === "request") {
+    var res = args[1];
+    if (res && !res.headersSent && !res.writableEnded) {
+      res.getHeaderNames().forEach(function (k) { res.removeHeader(k); });
+      res.statusCode = 500;
+      res.end(STATUS_CODES[500]);
+    } else if (res) {
+      res.destroy();
+    }
+  } else {
+    net.Server.prototype[Symbol.for("nodejs.rejection")].call(this, err, event, args[0]);
+  }
+};
 httpServerMethods(Server.prototype, net.Server.prototype);
 
 function serveConnection(server, socket) {
@@ -1080,7 +1131,7 @@ function createServer(options, listener) { return new Server(options, listener);
 function Agent(options) {
   if (!(this instanceof Agent)) return new Agent(options);
   EE.call(this);
-  this.options = Object.assign({ path: null }, options);
+  this.options = Object.assign(Object.create(null), { path: null }, options);
   if (this.options.noDelay === undefined) this.options.noDelay = true;
   this.defaultPort = 80;
   this.protocol = "http:";
@@ -1097,10 +1148,22 @@ function Agent(options) {
 }
 inherit(Agent, EE);
 Agent.defaultMaxSockets = Infinity;
-Agent.prototype.createConnection = function createConnection(options, cb) {
-  return net.createConnection(options, cb);
+Agent.prototype.createConnection = net.createConnection;
+// A new connection for `req`, handed to `cb(err, socket)` and counted as
+// the agent's.
+Agent.prototype.createSocket = function createSocket(req, options, cb) {
+  var o = Object.assign({}, options, this.options);
+  if (o.socketPath) o.path = o.socketPath;
+  var s;
+  try { s = this.createConnection(o); } catch (e) { cb(e); return; }
+  if (s) this._track(this.getName(options), s);
+  cb(null, s);
 };
-Agent.prototype.getName = function getName(options) {
+// Forgets `s` (it no longer counts, and its slot goes to a queued request).
+Agent.prototype.removeSocket = function removeSocket(s, options) {
+  s.emit("agentRemove");
+};
+Agent.prototype.getName = function getName(options = {}) {
   options = options || {};
   var name = (options.host || "localhost") + ":";
   if (options.port) name += options.port;
@@ -1151,7 +1214,9 @@ Agent.prototype._newSocket = function (req, options, name) {
   req.onSocket(s);
   void self;
 };
-Agent.prototype.addRequest = function addRequest(req, options) {
+Agent.prototype.addRequest = function addRequest(req, options, port, localAddress) {
+  // (The legacy form: `(req, host, port, localAddress)`.)
+  if (typeof options === "string") options = { host: options, port: port, localAddress: localAddress };
   options = Object.assign({}, options);
   var name = this.getName(options);
   req._agentOptions = options;
@@ -1348,6 +1413,13 @@ function ClientRequest(input, options, cb) {
   publish("http.client.request.created", function () { return { request: created }; });
 }
 inherit(ClientRequest, OutgoingMessage);
+ClientRequest.prototype.setTimeout = function setTimeout(msecs, callback) {
+  return OutgoingMessage.prototype.setTimeout.call(this, msecs, callback);
+};
+ClientRequest.prototype.clearTimeout = function clearTimeout(cb) {
+  if (typeof cb === "function") this.removeListener("timeout", cb);
+  if (this.socket) this.socket.setTimeout(0);
+};
 ClientRequest.prototype._implicitHeader = function () {
   this._storeHeader(this.method + " " + this.path + " HTTP/1.1" + CRLF, null);
 };
@@ -1387,7 +1459,8 @@ ClientRequest.prototype.setSocketKeepAlive = function setSocketKeepAlive(on, del
   var apply = function (s) { s.setKeepAlive(on, delay); };
   if (this.socket) apply(this.socket); else this.once("socket", apply);
 };
-ClientRequest.prototype.onSocket = function onSocket(socket) {
+ClientRequest.prototype.onSocket = function onSocket(socket, err) {
+  if (err) { this.destroy(err); return; }
   var self = this;
   this._attaching = true;
   tick(function () { self._attaching = false; self._attach(socket); });
@@ -1555,13 +1628,45 @@ var api = {
   ServerResponse: ServerResponse,
   createServer: createServer,
   get: get,
-  globalAgent: globalAgent,
-  maxHeaderSize: MAX_HEADER_SIZE,
+  get globalAgent() { return globalAgent; },
+  set globalAgent(v) { globalAgent = v; },
+  get maxHeaderSize() { return MAX_HEADER_SIZE; },
   request: request,
-  setMaxIdleHTTPParsers: function () {},
+  // (There is no parser pool to size: the value is only checked.)
+  setMaxIdleHTTPParsers: function setMaxIdleHTTPParsers(max) {
+    if (typeof max !== "number") {
+      throw codeError(TypeError, 'The "max" argument must be of type number. Received ' + (max === undefined ? "undefined" : "type " + typeof max), "ERR_INVALID_ARG_TYPE");
+    }
+    if (!Number.isInteger(max) || max < 1) {
+      throw codeError(RangeError, 'The value of "max" is out of range. It must be ' + (Number.isInteger(max) ? ">= 1 && <= 9007199254740991" : "an integer") + ". Received " + String(max), "ERR_OUT_OF_RANGE");
+    }
+  },
   validateHeaderName: function (name) { validateHeaderName(name); },
-  validateHeaderValue: validateHeaderValue
+  validateHeaderValue: validateHeaderValue,
+  get MessageEvent() { return g.MessageEvent; },
+  get CloseEvent() { return closeEventClass(); }
 };
+// The WebSocket close event (Node's http exports it with its WebSocket).
+var CloseEventClass = null;
+function closeEventClass() {
+  if (CloseEventClass) return CloseEventClass;
+  var kInit = Symbol("kataan.closeEvent");
+  CloseEventClass = class CloseEvent extends g.Event {
+    constructor(type, eventInitDict = undefined) {
+      super(type, eventInitDict);
+      var d = eventInitDict || {};
+      this[kInit] = { wasClean: !!d.wasClean, code: d.code === undefined ? 0 : d.code >>> 0 & 0xffff, reason: d.reason === undefined ? "" : String(d.reason) };
+    }
+    get wasClean() { return this[kInit].wasClean; }
+    get code() { return this[kInit].code; }
+    get reason() { return this[kInit].reason; }
+  };
+  ["wasClean", "code", "reason"].forEach(function (k) {
+    Object.defineProperty(CloseEventClass.prototype, k, { enumerable: true });
+  });
+  Object.defineProperty(CloseEventClass.prototype, Symbol.toStringTag, { value: "CloseEvent", configurable: true });
+  return CloseEventClass;
+}
 // (For node:https: the server set-up and its methods.)
 Object.defineProperty(api, "_kataan", { value: { httpInit: httpInit, httpServerMethods: httpServerMethods } });
 return api;

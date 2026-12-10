@@ -48,13 +48,13 @@ function Worker(options) {
   }
 }
 inherit(Worker, EE);
-Worker.prototype.send = function send() {
+Worker.prototype.send = function () {
   return this.process.send.apply(this.process, arguments);
 };
-Worker.prototype.isDead = function isDead() {
+Worker.prototype.isDead = function () {
   return this.process.exitCode != null || this.process.signalCode != null;
 };
-Worker.prototype.isConnected = function isConnected() {
+Worker.prototype.isConnected = function () {
   return this.process.connected;
 };
 
@@ -79,7 +79,7 @@ function setupPrimary() {
   cluster.settings = {};
   cluster.workers = {};
 
-  cluster.setupPrimary = cluster.setupMaster = function setupPrimary(options) {
+  cluster.setupPrimary = cluster.setupMaster = function (options) {
     var settings = Object.assign({
       args: proc.argv.slice(2),
       exec: proc.argv[1],
@@ -166,7 +166,7 @@ function setupPrimary() {
     }
   }
 
-  cluster.fork = function fork(env) {
+  cluster.fork = function (env) {
     cluster.setupPrimary();
     var settings = cluster.settings;
     var id = ++ids;
@@ -205,13 +205,14 @@ function setupPrimary() {
     return worker;
   };
 
-  Worker.prototype.disconnect = function disconnect() {
+  Worker.prototype.disconnect = function () {
     this.exitedAfterDisconnect = true;
     if (this.isConnected()) this.send(internal({ act: "disconnect" }));
     releaseAll(this);
     return this;
   };
-  Worker.prototype.destroy = Worker.prototype.kill = function kill(signal) {
+  Worker.prototype.kill = function () { return this.destroy.apply(this, arguments); };
+  Worker.prototype.destroy = function (signal) {
     var child = this.process;
     signal = signal || "SIGTERM";
     // (The channel goes first, but not as a disconnect() would: the exit
@@ -224,7 +225,7 @@ function setupPrimary() {
     child.kill(signal);
   };
 
-  cluster.disconnect = function disconnect(cb) {
+  cluster.disconnect = function (cb) {
     var ws = Object.keys(cluster.workers).map(function (k) { return cluster.workers[k]; });
     var pending = 0;
     ws.forEach(function (w) {

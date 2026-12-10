@@ -89,6 +89,18 @@ NUMBERS.split(" ").forEach(function (p) { var i = p.indexOf("="); constants[p.sl
 HEADER_NAMES.split(" ").forEach(function (n) { constants["HTTP2_HEADER_" + n.replace(/^:/, "").toUpperCase().replace(/-/g, "_")] = n; });
 METHOD_NAMES.split(" ").forEach(function (m) { constants["HTTP2_METHOD_" + m.replace(/-/g, "_")] = m; });
 STATUS_NAMES.split(" ").forEach(function (p) { var i = p.indexOf("="); constants["HTTP_STATUS_" + p.slice(0, i)] = Number(p.slice(i + 1)); });
+// Node's constants are read-only; a few nghttp2 internals are also there,
+// read-only and hidden from enumeration.
+Object.keys(constants).forEach(function (k) {
+  Object.defineProperty(constants, k, { writable: false, configurable: false });
+});
+("NGHTTP2_ERR_DEFERRED=-508 NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE=-509 NGHTTP2_ERR_INVALID_ARGUMENT=-501 " +
+  "NGHTTP2_ERR_STREAM_CLOSED=-510 NGHTTP2_ERR_NOMEM=-901 NGHTTP2_HCAT_REQUEST=0 NGHTTP2_HCAT_RESPONSE=1 " +
+  "NGHTTP2_HCAT_PUSH_RESPONSE=2 NGHTTP2_HCAT_HEADERS=3 NGHTTP2_NV_FLAG_NONE=0 NGHTTP2_NV_FLAG_NO_INDEX=1 " +
+  "STREAM_OPTION_EMPTY_PAYLOAD=1 STREAM_OPTION_GET_TRAILERS=2").split(" ").forEach(function (p) {
+  var i = p.indexOf("=");
+  Object.defineProperty(constants, p.slice(0, i), { value: Number(p.slice(i + 1)) });
+});
 
 var NO_ERROR = 0, PROTOCOL_ERROR = 1, INTERNAL_ERROR = 2, REFUSED_STREAM = 7, CANCEL = 8;
 var ERROR_NAMES = ["NGHTTP2_NO_ERROR", "NGHTTP2_PROTOCOL_ERROR", "NGHTTP2_INTERNAL_ERROR",
@@ -388,7 +400,7 @@ function validateUint32(v, name) {
     throw nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "' + name + '" is out of range. It must be >= 0 && <= 4294967295. Received ' + String(v));
   }
 }
-function getUnpackedSettings(buf, options) {
+function getUnpackedSettings(buf, options = undefined) {
   if (!ArrayBuffer.isView(buf) || buf.length === undefined) {
     throw argType("buf", "an instance of Buffer or TypedArray", buf);
   }
@@ -1691,7 +1703,7 @@ function Http2ServerRequest(stream, headers, options, rawHeaders) {
   this.on("resume", function () { stream.resume(); });
 }
 inherit(Http2ServerRequest, Readable);
-Http2ServerRequest.prototype._read = function () {
+Http2ServerRequest.prototype._read = function _read(nread) {
   var st = this._state;
   if (!st.closed) {
     if (!st.didRead) st.didRead = true;
@@ -1888,8 +1900,8 @@ Http2ServerResponse.prototype._beginSend = function () {
   if (!s.destroyed && !s.headersSent) s.respond(hs, { sendDate: st.sendDate, waitForTrailers: true });
   delete hs[":status"];
 };
-Http2ServerResponse.prototype.cork = function () { this._stream.cork(); };
-Http2ServerResponse.prototype.uncork = function () { this._stream.uncork(); };
+Http2ServerResponse.prototype.cork = function cork() { this._stream.cork(); };
+Http2ServerResponse.prototype.uncork = function uncork() { this._stream.uncork(); };
 Http2ServerResponse.prototype.write = function write(chunk, encoding, cb) {
   var st = this._state;
   if (typeof encoding === "function") { cb = encoding; encoding = "utf8"; }
@@ -2155,8 +2167,30 @@ function connect(authority, options, listener) {
   if (typeof listener === "function") session.once("connect", listener);
   return session;
 }
+// util.promisify(http2.connect) settles on the session's connect or error.
+Object.defineProperty(connect, Symbol.for("nodejs.util.promisify.custom"), {
+  value: function value(authority, options) {
+    return new Promise(function (resolve, reject) {
+      var session = connect(authority, options, function () {
+        session.removeListener("error", reject);
+        resolve(session);
+      });
+      session.once("error", reject);
+    });
+  }
+});
 
-function performServerHandshake(socket, options) {
+// The compatibility request / response are classes in Node: their
+// prototypes are fixed and their methods do not enumerate.
+[Http2ServerRequest, Http2ServerResponse].forEach(function (C) {
+  Object.defineProperty(C, "prototype", { writable: false });
+  Object.getOwnPropertyNames(C.prototype).forEach(function (k) {
+    var d = Object.getOwnPropertyDescriptor(C.prototype, k);
+    if (d.enumerable) Object.defineProperty(C.prototype, k, { enumerable: false });
+  });
+});
+
+function performServerHandshake(socket, options = undefined) {
   options = initializeOptions(options || {});
   return new ServerHttp2Session(options, socket, undefined);
 }

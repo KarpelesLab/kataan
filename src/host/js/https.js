@@ -24,7 +24,11 @@ function Agent(options) {
 inherit(Agent, http.Agent);
 // A new connection resumes the last TLS session of its kind (`maxCachedSessions`
 // of them are kept; a failed connection forgets its own).
-Agent.prototype.createConnection = function createConnection(options, cb) {
+Agent.prototype.createConnection = function createConnection(port, host, options) {
+  // (`(options[, cb])`, as the agent calls it, or `(port, host, options[, cb])`.)
+  var cb;
+  if (port !== null && typeof port === "object") { options = port; cb = host; }
+  else { options = Object.assign({}, options, { port: port, host: host }); cb = arguments[3]; }
   var o = Object.assign({}, options);
   if (!o.servername && o.servername !== "") o.servername = o.host;
   var self = this, name = this.getName(o);
@@ -41,7 +45,7 @@ Agent.prototype._cacheSession = function (name, session) {
   if (m.size >= this.maxCachedSessions) m.delete(m.keys().next().value);
   m.set(name, session);
 };
-Agent.prototype.getName = function getName(options) {
+Agent.prototype.getName = function getName(options = {}) {
   var name = http.Agent.prototype.getName.call(this, options);
   for (var i = 0; i < TLS_KEYS.length; i++) {
     var v = options && options[TLS_KEYS[i]];
@@ -65,7 +69,8 @@ internal.httpServerMethods(Server.prototype, tls.Server.prototype);
 
 function createServer(options, listener) { return new Server(options, listener); }
 
-function request(url, options, cb) {
+function request(...args) {
+  var url = args[0], options = args[1], cb = args[2];
   // (`request(options, cb)`, `request(url, cb)`, `request(url, options, cb)`.)
   if (typeof url === "string" || (typeof URL === "function" && url instanceof URL)) {
     if (typeof options === "function") { cb = options; options = {}; }

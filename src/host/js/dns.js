@@ -209,8 +209,9 @@ function anyValue(r) {
   return null;
 }
 
-function Resolver(options) {
-  if (!(this instanceof Resolver)) return new Resolver(options);
+// What a resolver keeps: its servers, timeout / tries and pending queries
+// (a record shared by the callback and promise default resolvers).
+function resolverState(options) {
   options = options || {};
   var t = options.timeout === undefined ? -1 : options.timeout;
   if (typeof t !== "number" || t % 1 !== 0 || t < -1) {
@@ -218,42 +219,54 @@ function Resolver(options) {
     e.code = "ERR_OUT_OF_RANGE";
     throw e;
   }
-  this._timeout = t === -1 ? 2000 : t;
-  this._tries = options.tries === undefined ? 4 : options.tries;
-  this._servers = null;
-  this._pending = [];
+  return { timeout: t === -1 ? 2000 : t, tries: options.tries === undefined ? 4 : options.tries, servers: null, pending: [] };
 }
-Resolver.prototype.getServers = function getServers() {
-  return (this._servers || defaultServers()).map(formatServer);
-};
-Resolver.prototype.setServers = function setServers(servers) {
-  if (!Array.isArray(servers)) throw typeErr("servers", "an instance of Array", servers);
-  this._servers = servers.map(parseServer);
-};
-Resolver.prototype.setLocalAddress = function setLocalAddress() {};
-Resolver.prototype.cancel = function cancel() {
-  var list = this._pending;
-  this._pending = [];
-  for (var i = 0; i < list.length; i++) {
-    var q = list[i];
-    q.cancelled = true;
-    if (q.id !== undefined) h.refSource(q.id, false);
-    tick(q.callback, dnsException("ECANCELLED", q.syscall, q.name));
+var kState = Symbol("kataan.dnsResolver");
+// The servers / cancel half both Resolver classes share, as Node's do.
+class ResolverBase {
+  constructor(options = undefined) {
+    this[kState] = resolverState(options);
   }
-};
+  cancel() {
+    var st = this[kState];
+    var list = st.pending;
+    st.pending = [];
+    for (var i = 0; i < list.length; i++) {
+      var q = list[i];
+      q.cancelled = true;
+      if (q.id !== undefined) h.refSource(q.id, false);
+      tick(q.callback, dnsException("ECANCELLED", q.syscall, q.name));
+    }
+  }
+  getServers() {
+    return (this[kState].servers || defaultServers()).map(formatServer);
+  }
+  setServers(servers) {
+    if (!Array.isArray(servers)) throw typeErr("servers", "an instance of Array", servers);
+    this[kState].servers = servers.map(parseServer);
+  }
+  // (Queries go out from the system's choice of address.)
+  setLocalAddress(ipv4, ipv6) {}
+}
+class Resolver extends ResolverBase {
+  constructor(options = undefined) {
+    super(options);
+  }
+}
+
 // Runs one query; `callback(err, records)` with Node's error on failure.
-Resolver.prototype._query = function (name, type, syscall, callback) {
-  var self = this;
+function runQuery(resolver, name, type, syscall, callback) {
+  var st = resolver[kState];
   var q = { cancelled: false, callback: callback, syscall: syscall, name: name };
-  this._pending.push(q);
-  q.id = h.dnsQuery(name, type, this._servers || defaultServers(), this._timeout, this._tries, function (code, records) {
-    var at = self._pending.indexOf(q);
-    if (at !== -1) self._pending.splice(at, 1);
+  st.pending.push(q);
+  q.id = h.dnsQuery(name, type, st.servers || defaultServers(), st.timeout, st.tries, function (code, records) {
+    var at = st.pending.indexOf(q);
+    if (at !== -1) st.pending.splice(at, 1);
     if (q.cancelled) return;
     if (code) callback(dnsException(code, syscall, name));
     else callback(null, records);
   });
-};
+}
 
 function checkName(name) {
   if (typeof name !== "string") throw typeErr("name", "of type string", name);
@@ -264,13 +277,15 @@ function checkCallback(cb) {
 
 // The `resolveX(name[, options], callback)` method for record type `type`.
 function resolver(type) {
-  return function (name, options, callback) {
+  var f = function (name, callback) {
+    var options;
+    if (arguments.length > 2) { options = callback; callback = arguments[2]; }
     if (typeof options === "function") { callback = options; options = undefined; }
     checkName(name);
     checkCallback(callback);
     var ttl = !!(options && options.ttl);
     var syscall = SYSCALLS[type];
-    this._query(name, type, syscall, function (err, records) {
+    runQuery(this, name, type, syscall, function (err, records) {
       if (err) { callback(err); return; }
       var out = shape(type, records, ttl);
       if (type !== "SOA" ? out.length === 0 : !out || Array.isArray(out)) {
@@ -281,8 +296,14 @@ function resolver(type) {
     });
     return {};
   };
+  Object.defineProperty(f, "name", { value: QUERY_NAME[type] });
+  return f;
 }
 
+var QUERY_NAME = {
+  A: "queryA", AAAA: "queryAaaa", ANY: "queryAny", CAA: "queryCaa", CNAME: "queryCname", MX: "queryMx",
+  NAPTR: "queryNaptr", NS: "queryNs", PTR: "queryPtr", SOA: "querySoa", SRV: "querySrv", TXT: "queryTxt"
+};
 var TYPES = ["A", "AAAA", "ANY", "CAA", "CNAME", "MX", "NAPTR", "NS", "PTR", "SOA", "SRV", "TXT"];
 var METHOD = {
   A: "resolve4", AAAA: "resolve6", ANY: "resolveAny", CAA: "resolveCaa", CNAME: "resolveCname",
@@ -297,11 +318,11 @@ Resolver.prototype.resolve = function resolve(name, rrtype, callback) {
   if (TYPES.indexOf(rrtype) < 0) throw invalidArg("rrtype", rrtype);
   return this[METHOD[rrtype]](name, callback);
 };
-Resolver.prototype.reverse = function reverse(ip, callback) {
+Resolver.prototype.reverse = function getHostByAddr(ip, callback) {
   checkCallback(callback);
   var qname = typeof ip === "string" ? h.dnsReverseName(ip) : null;
   if (qname === null) throw dnsException("EINVAL", "getHostByAddr", String(ip));
-  this._query(qname, "PTR", "getHostByAddr", function (err, records) {
+  runQuery(this, qname, "PTR", "getHostByAddr", function (err, records) {
     if (err) { err.hostname = ip; err.message = "getHostByAddr " + err.code + " " + ip; callback(err); return; }
     callback(null, shape("PTR", records, false));
   });
@@ -310,10 +331,8 @@ Resolver.prototype.reverse = function reverse(ip, callback) {
 
 // The module-level functions share one default resolver.
 var defaultResolver = new Resolver();
-function bindDefault(name) {
-  var f = function () { return Resolver.prototype[name].apply(defaultResolver, arguments); };
-  Object.defineProperty(f, "name", { value: name });
-  return f;
+function defaultResolverSetServers(servers) {
+  defaultResolver.setServers(servers);
 }
 
 // --------------------------------------------------------- lookupService
@@ -363,39 +382,35 @@ function lookupService(address, port, callback) {
 }
 
 // The promise API: the same queries, settled instead of called back.
-function PromiseResolver(options) {
-  if (!(this instanceof PromiseResolver)) return new PromiseResolver(options);
-  this._resolver = new Resolver(options);
+var PromiseResolver = class Resolver extends ResolverBase {
+  constructor(options = undefined) {
+    super(options);
+  }
+};
+function settled(self, method, args) {
+  return new Promise(function (resolve, reject) {
+    args.push(function (err, v) { if (err) reject(err); else resolve(v); });
+    try { method.apply(self, args); } catch (e) { reject(e); }
+  });
 }
-["getServers", "setServers", "setLocalAddress", "cancel"].forEach(function (n) {
-  PromiseResolver.prototype[n] = function () { return this._resolver[n].apply(this._resolver, arguments); };
-});
-TYPES.map(function (t) { return METHOD[t]; }).concat(["resolve", "reverse"]).forEach(function (n) {
-  PromiseResolver.prototype[n] = function () {
-    var r = this._resolver, args = Array.prototype.slice.call(arguments);
-    return new Promise(function (resolve, reject) {
-      args.push(function (err, v) { if (err) reject(err); else resolve(v); });
-      try { r[n].apply(r, args); } catch (e) { reject(e); }
-    });
+TYPES.forEach(function (t) {
+  var f = function (name, options) {
+    return settled(this, Resolver.prototype[METHOD[t]], Array.prototype.slice.call(arguments));
   };
+  Object.defineProperty(f, "name", { value: QUERY_NAME[t] });
+  PromiseResolver.prototype[METHOD[t]] = f;
 });
+PromiseResolver.prototype.reverse = function getHostByAddr(ip, options) {
+  return settled(this, Resolver.prototype.reverse, [ip]);
+};
 // (`resolve(name)` defaults to A; the callback form's argument shuffle
 // needs the explicit type here.)
-PromiseResolver.prototype.resolve = function (name, rrtype) {
-  var r = this._resolver;
-  return new Promise(function (resolve, reject) {
-    try {
-      r.resolve(name, rrtype === undefined ? "A" : rrtype, function (err, v) { if (err) reject(err); else resolve(v); });
-    } catch (e) { reject(e); }
-  });
+PromiseResolver.prototype.resolve = function resolve(name, rrtype) {
+  return settled(this, Resolver.prototype.resolve, [name, rrtype === undefined ? "A" : rrtype]);
 };
+// (The promise default resolver is the callback one's twin: same servers.)
 var defaultPromiseResolver = new PromiseResolver();
-defaultPromiseResolver._resolver = defaultResolver;
-function bindPromise(name) {
-  var f = function () { return PromiseResolver.prototype[name].apply(defaultPromiseResolver, arguments); };
-  Object.defineProperty(f, "name", { value: name });
-  return f;
-}
+defaultPromiseResolver[kState] = defaultResolver[kState];
 
 var promises = {
   lookup: function lookup(hostname, options) {
@@ -424,8 +439,9 @@ promises.lookupService = function lookupService(address, port) {
     } catch (e) { reject(e); }
   });
 };
-var QUERY_FNS = TYPES.map(function (t) { return METHOD[t]; }).concat(["resolve", "reverse", "getServers", "setServers"]);
-QUERY_FNS.forEach(function (n) { promises[n] = bindPromise(n); });
+var QUERY_FNS = TYPES.map(function (t) { return METHOD[t]; }).concat(["resolve", "reverse", "getServers"]);
+QUERY_FNS.forEach(function (n) { promises[n] = PromiseResolver.prototype[n].bind(defaultPromiseResolver); });
+promises.setServers = function defaultResolverSetServers(servers) { defaultResolver.setServers(servers); };
 Object.keys(CODES).forEach(function (k) { promises[k] = CODES[k]; });
 
 var api = {
@@ -435,11 +451,12 @@ var api = {
   getDefaultResultOrder: getDefaultResultOrder,
   lookup: lookup,
   lookupService: lookupService,
-  promises: promises,
+  get promises() { return promises; },
   setDefaultResultOrder: setDefaultResultOrder,
   Resolver: Resolver
 };
-QUERY_FNS.forEach(function (n) { api[n] = bindDefault(n); });
+QUERY_FNS.forEach(function (n) { api[n] = Resolver.prototype[n].bind(defaultResolver); });
+api.setServers = defaultResolverSetServers;
 Object.keys(CODES).forEach(function (k) { api[k] = CODES[k]; });
 return api;
 })

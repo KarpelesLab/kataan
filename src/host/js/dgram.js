@@ -116,7 +116,8 @@ Socket.prototype._onNative = function (kind, a, b, c, d) {
   }
 };
 
-Socket.prototype.bind = function bind(port, address, cb) {
+Socket.prototype.bind = function (port, address /* , cb */) {
+  var cb = arguments[2];
   this._check();
   var s = this._s;
   if (s.bindState !== UNBOUND) throw codeError(Error, "Socket is already bound", "ERR_SOCKET_ALREADY_BOUND");
@@ -171,7 +172,7 @@ Socket.prototype._whenBound = function (f) {
   if (s.bindState === UNBOUND) this.bind({ port: 0 });
 };
 
-Socket.prototype.connect = function connect(port, address, cb) {
+Socket.prototype.connect = function (port, address, cb) {
   port = validatePort(port);
   if (typeof address === "function") { cb = address; address = undefined; }
   else if (address !== undefined && address !== null && typeof address !== "string") throw argType("address", "of type string", address);
@@ -203,7 +204,7 @@ Socket.prototype.connect = function connect(port, address, cb) {
   });
 };
 
-Socket.prototype.disconnect = function disconnect() {
+Socket.prototype.disconnect = function () {
   this._check();
   var s = this._s;
   if (s.connectState !== CONNECTED) throw codeError(Error, "Not connected", "ERR_SOCKET_DGRAM_NOT_CONNECTED");
@@ -212,7 +213,7 @@ Socket.prototype.disconnect = function disconnect() {
   s.peer = null;
 };
 
-Socket.prototype.remoteAddress = function remoteAddress() {
+Socket.prototype.remoteAddress = function () {
   this._check();
   var s = this._s;
   if (s.connectState !== CONNECTED) throw codeError(Error, "Not connected", "ERR_SOCKET_DGRAM_NOT_CONNECTED");
@@ -236,7 +237,7 @@ function sliceBuffer(buf, offset, length) {
 }
 
 // send(msg[, offset, length][, port][, address][, callback])
-Socket.prototype.send = function send(buffer, offset, length, port, address, callback) {
+Socket.prototype.send = function (buffer, offset, length, port, address, callback) {
   var s = this._s;
   var list;
   if (s.connectState === CONNECTED) {
@@ -295,7 +296,7 @@ Socket.prototype.send = function send(buffer, offset, length, port, address, cal
     });
   });
 };
-Socket.prototype.sendto = function sendto(buffer, offset, length, port, address, callback) {
+Socket.prototype.sendto = function (buffer, offset, length, port, address, callback) {
   if (typeof offset !== "number") throw argType("offset", "of type number", offset);
   if (typeof length !== "number") throw argType("length", "of type number", length);
   if (typeof port !== "number") throw argType("port", "of type number", port);
@@ -303,7 +304,7 @@ Socket.prototype.sendto = function sendto(buffer, offset, length, port, address,
   this.send(buffer, offset, length, port, address, callback);
 };
 
-Socket.prototype.close = function close(cb) {
+Socket.prototype.close = function (cb) {
   this._check();
   var s = this._s;
   if (typeof cb === "function") this.once("close", cb);
@@ -330,7 +331,7 @@ if (Symbol.asyncDispose) {
 // The `syscall EBADF` error of an operation on a socket not bound yet.
 function badf(syscall) { return h.udpError("EBADF", syscall); }
 
-Socket.prototype.address = function address() {
+Socket.prototype.address = function () {
   this._check();
   var s = this._s;
   var a = s.id === null ? null : h.udpAddress(s.id);
@@ -345,23 +346,23 @@ Socket.prototype._option = function (name, a, b) {
   var err = h.udpOption(s.id, name, a, b);
   if (err) throw err;
 };
-Socket.prototype.setBroadcast = function setBroadcast(flag) { this._option("setBroadcast", !!flag); };
-Socket.prototype.setTTL = function setTTL(ttl) {
+Socket.prototype.setBroadcast = function (flag) { this._option("setBroadcast", !!flag); };
+Socket.prototype.setTTL = function (ttl) {
   if (typeof ttl !== "number") throw argType("ttl", "of type number", ttl);
   this._option("setTTL", ttl);
   return ttl;
 };
-Socket.prototype.setMulticastTTL = function setMulticastTTL(ttl) {
+Socket.prototype.setMulticastTTL = function (ttl) {
   if (typeof ttl !== "number") throw argType("ttl", "of type number", ttl);
   this._option("setMulticastTTL", ttl);
   return ttl;
 };
-Socket.prototype.setMulticastLoopback = function setMulticastLoopback(flag) {
+Socket.prototype.setMulticastLoopback = function (flag) {
   this._option("setMulticastLoopback", !!flag);
   return flag;
 };
 // (std has no IP_MULTICAST_IF setter: validated, not applied.)
-Socket.prototype.setMulticastInterface = function setMulticastInterface(iface) {
+Socket.prototype.setMulticastInterface = function (iface) {
   this._check();
   if (typeof iface !== "string") throw argType("interfaceAddress", "of type string", iface);
   if (this._s.id === null) throw badf("setMulticastInterface");
@@ -373,8 +374,8 @@ function membership(self, name, group, iface) {
   if (iface !== undefined && iface !== null && typeof iface !== "string") throw argType("interfaceAddress", "of type string", iface);
   self._option(name, group, iface);
 }
-Socket.prototype.addMembership = function addMembership(group, iface) { membership(this, "addMembership", group, iface); };
-Socket.prototype.dropMembership = function dropMembership(group, iface) { membership(this, "dropMembership", group, iface); };
+Socket.prototype.addMembership = function (group, iface) { membership(this, "addMembership", group, iface); };
+Socket.prototype.dropMembership = function (group, iface) { membership(this, "dropMembership", group, iface); };
 // (Source-specific multicast has no std API.)
 function sourceSpecific(self, name, source, group, iface) {
   self._check();
@@ -384,10 +385,10 @@ function sourceSpecific(self, name, source, group, iface) {
   if (self._s.id === null) throw badf(name);
   throw h.udpError("ENOTSUP", name);
 }
-Socket.prototype.addSourceSpecificMembership = function addSourceSpecificMembership(source, group, iface) {
+Socket.prototype.addSourceSpecificMembership = function (source, group, iface) {
   sourceSpecific(this, "addSourceSpecificMembership", source, group, iface);
 };
-Socket.prototype.dropSourceSpecificMembership = function dropSourceSpecificMembership(source, group, iface) {
+Socket.prototype.dropSourceSpecificMembership = function (source, group, iface) {
   sourceSpecific(this, "dropSourceSpecificMembership", source, group, iface);
 };
 
@@ -410,21 +411,21 @@ function bufferSize(self, which, size) {
   }
   s[key] = size;
 }
-Socket.prototype.getRecvBufferSize = function getRecvBufferSize() { return bufferSize(this, "recv"); };
-Socket.prototype.getSendBufferSize = function getSendBufferSize() { return bufferSize(this, "send"); };
-Socket.prototype.setRecvBufferSize = function setRecvBufferSize(size) { bufferSize(this, "recv", size); };
-Socket.prototype.setSendBufferSize = function setSendBufferSize(size) { bufferSize(this, "send", size); };
+Socket.prototype.getRecvBufferSize = function () { return bufferSize(this, "recv"); };
+Socket.prototype.getSendBufferSize = function () { return bufferSize(this, "send"); };
+Socket.prototype.setRecvBufferSize = function (size) { bufferSize(this, "recv", size); };
+Socket.prototype.setSendBufferSize = function (size) { bufferSize(this, "send", size); };
 // (Sends complete at once: nothing ever waits in a queue.)
-Socket.prototype.getSendQueueSize = function getSendQueueSize() { return 0; };
-Socket.prototype.getSendQueueCount = function getSendQueueCount() { return 0; };
+Socket.prototype.getSendQueueSize = function () { return 0; };
+Socket.prototype.getSendQueueCount = function () { return 0; };
 
-Socket.prototype.ref = function ref() {
+Socket.prototype.ref = function () {
   var s = this._s;
   s.unrefed = false;
   if (s.id !== null) h.refSource(s.id, true);
   return this;
 };
-Socket.prototype.unref = function unref() {
+Socket.prototype.unref = function () {
   var s = this._s;
   s.unrefed = true;
   if (s.id !== null) h.refSource(s.id, false);
