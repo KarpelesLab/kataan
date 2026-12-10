@@ -42,12 +42,17 @@ pub(crate) fn api(cx: &mut Ctx<'_>) -> Result<NanBox, NanBox> {
     }
     let nat = probes(cx.interp_mut());
     // (Loaded on first use from wherever a value is inspected — `console.log`
-    // and `util.inspect`, whose callers hold their arguments: never collects.)
-    let factory = run_prelude_unrooted(
-        cx.interp_mut(),
-        "util/inspect",
-        include_str!("js/inspect.js"),
-    );
+    // and `util.inspect`, whose callers hold their arguments: never collects
+    // as a nested run. Called from no host call at all — Rust inspecting a
+    // value outside any run — it is the outermost run, which does collect:
+    // `nat` is rooted for it.)
+    let factory = cx.holding(&[nat], |cx| {
+        run_prelude_unrooted(
+            cx.interp_mut(),
+            "util/inspect",
+            include_str!("js/inspect.js"),
+        )
+    });
     let api = cx.call(factory, NanBox::undefined(), &[nat])?;
     cx.interp_mut()
         .realm_mut()

@@ -6717,7 +6717,9 @@ impl Interp {
     /// collecting event loop's job), so every VM frame, register file,
     /// pending job and suspended async or generator frame below it is
     /// rooted, as for an armed nested entry. Elsewhere it is the plain
-    /// [`run`](Self::run).
+    /// [`run`](Self::run) — which, run from no host call at all (an
+    /// installer called straight from Rust), is the outermost run and
+    /// collects: `keep` is rooted for it too.
     ///
     /// The caller's contract: across the call, its own Rust frame holds no
     /// heap value but those in `keep` (its `this` and arguments included,
@@ -6748,7 +6750,16 @@ impl Interp {
         let (serial, at) = self.run_gc;
         let hr = &self.realm.host_roots;
         if at == 0 || serial != self.call_serial || hr.host_calls == 0 || !hr.current(at) {
-            return run(self, false);
+            // Not a collecting *nested* run. It may still be the outermost
+            // run (no host call or VM activation below it: an installer run
+            // straight from Rust, as a worker thread's `install_all` is),
+            // which collects as any outermost run does: `keep` is rooted for
+            // it all the same.
+            let mark = self.realm.host_roots.vals.len();
+            self.realm.host_roots.vals.extend_from_slice(keep);
+            let r = run(self, false);
+            self.realm.host_roots.vals.truncate(mark);
+            return r;
         }
         let (this, nt) = (self.this_val, self.new_target);
         let hr = &mut self.realm.host_roots;

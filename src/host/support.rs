@@ -23,7 +23,10 @@ use crate::parser::Parser;
 /// (`Interp::run_rooted`): the callers' Rust frames, all the way out to the
 /// host function, then hold no heap value across it but those in `keep` or
 /// rooted otherwise (persistent handles, `Ctx::holding`). Elsewhere it is
-/// the plain run. [`run_prelude_unrooted`] never collects.
+/// the plain run, with `keep` still rooted: run from no host call at all (an
+/// installer called straight from Rust, as a worker thread's
+/// `super::install_all`), that is the outermost run, which collects.
+/// [`run_prelude_unrooted`] never collects as a nested run.
 ///
 /// # Panics
 /// If the prelude fails to parse or throws: preludes are engine-owned code.
@@ -32,8 +35,10 @@ pub(crate) fn run_prelude(interp: &mut Interp, what: &str, src: &str, keep: &[Na
 }
 
 /// [`run_prelude`] for a caller that cannot vouch for the frames below it
-/// (a prelude loaded on first use from wherever that is): the run never
-/// collects.
+/// (a prelude loaded on first use from wherever that is): nested in a host
+/// call or a VM activation, the run never collects. With neither below it,
+/// it is the outermost run and collects as such: a caller that may be
+/// called there roots what it holds (`Ctx::holding`).
 pub(crate) fn run_prelude_unrooted(interp: &mut Interp, what: &str, src: &str) -> NanBox {
     prelude_run(interp, what, src, None)
 }
