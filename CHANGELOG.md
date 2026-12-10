@@ -7,6 +7,725 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.12](https://github.com/KarpelesLab/kataan/compare/v0.0.11...v0.0.12) - 2026-12-10
+
+### Added
+
+- *(jit)* the aarch64 call sequence enters cross-realm ways through its own trampoline
+- *(jit)* compiled code calls another realm's compiled function through a trampoline
+- *(timers)* Node's Timeout / Immediate objects from the first timer call
+- *(realm)* a closure carries its realm in its cell; compiled code makes a context's closures inline
+- *(buffer)* buffer.INSPECT_MAX_BYTES is Node's validated accessor
+- *(perf)* the global performance.mark / measure make PerformanceMark entries
+- *(buffer)* FastBuffer species, SlowBuffer's shape, Buffer.prototype.inspect
+- *(stream)* Node 22's 64 KiB default highWaterMark
+- *(host)* Node's util.inspect.custom methods on the web classes
+- *(stream)* ReadableState / WritableState carry Node's state accessors
+- *(host)* AbortSignal extends EventTarget, with Node's members and statics
+- *(nbvm)* a generator's start and a compiled body's inlined sub-window clear their dead registers
+- *(nbvm)* a suspended generator or async frame clears its dead registers
+- *(host)* assert, node:test, path, querystring as Node 22; node:sea and node:test/reporters
+- *(url,os)* Node's legacy url API, and the rest of node:os
+- *(web)* Navigator / navigator, and the WebSocket interface (construction not implemented)
+- *(stream,events,readline)* Node 22's stream, events and readline surface
+- *(util)* the rest of node:util (parseArgs, styleText, MIMEType, callbackify, debuglog, ...)
+- *(perf_hooks)* the performance timeline classes as globals, in Node's shape
+- *(fs)* Node 22's fs surface: Stats base and lazy dates, Dir and Dirent classes, glob, chown, readv/writev and friends
+- *(gc)* finalization cleanups reach every loop; the host loop collects; registries survive snapshots
+- *(gc)* module bodies evaluated from inside a host operation collect
+- *(tty)* 'resize' on Windows console streams
+- *(signals)* BSD sigaction layouts, Node's startup reset, no lost stdout on signal death
+- *(cli)* -e runs as node -e (require, module, builtin globals), -p / --print, --input-type
+- *(gc)* module bodies collect while Evaluate() runs
+- *(gc)* WeakMap / WeakSet are ephemeron tables; WeakRef and FinalizationRegistry are weak
+- *(child_process)* child.kill sends real signals; exit reports every signal name
+- *(process)* OS signal events (process.on('SIGINT')), process.kill, tty 'resize' on SIGWINCH
+- *(fetch)* publish undici:* diagnostics channels
+- *(async_hooks,domain)* Microtask resources; domain._stack in await continuations
+- *(fs)* the platform's extra O_* open flags (O_DIRECTORY, O_NOFOLLOW, O_SYNC, ...)
+- *(gc)* module graphs collect outside Evaluate()
+- *(host)* domains follow async_hooks; Node's async resource types
+- *(host)* repl.start evaluates in a vm context of its own
+- *(host)* zlib's asynchronous forms run on the I/O pool
+- *(host)* http and net publish Node 22's diagnostics channels
+- *(host)* node:v8, tty, punycode, console, constants, stream/web and stream/consumers
+- *(host)* native terminal primitives; stdio on a terminal is tty streams
+- *(host)* os.constants, and fs.constants' remaining platform-neutral keys
+- *(host)* util/types, path/posix, path/win32 and sys builtins; util.types completed
+- *(node)* node:async_hooks, node:diagnostics_channel, node:perf_hooks, node:trace_events
+- *(host)* an async context the engine carries across promise jobs and the loop across callbacks
+- *(vm)* node:vm module (Script, contexts, compileFunction, timeout)
+- *(vm)* engine hooks for node:vm contexts and Scripts
+- *(zlib)* node:zlib over the compcol codecs
+- *(cli)* kataan alone on a terminal, and kataan repl, run the node:repl REPL
+- *(host)* node:repl over readline, and node:inspector(/promises) without a protocol
+- *(cluster)* node:cluster over child_process.fork, shared servers proxied by the primary
+- *(domain)* node:domain over EventEmitter, scheduler and capture hooks
+- *(process)* setUncaughtExceptionCaptureCallback / hasUncaughtExceptionCaptureCallback and process.domain
+- *(dgram)* node:dgram UDP sockets over std::net::UdpSocket
+- *(jit)* aarch64 `switch` dispatches compile to jump tables
+- *(jit)* dense switch dispatches compile to jump tables
+- *(host)* the host's nested runs collect — preludes, node: modules, their factories
+- *(http2)* streams provide _writev — queued writes go out as one DATA run
+- *(stream)* Writable batches queued and corked writes into _writev
+- *(gc)* a script run from inside a host call collects when the call vouches for its frame
+- *(http2)* close the §4.5 wire gaps against Node 22
+- *(tls)* renegotiate()'s requestCert / rejectUnauthorized take effect as in Node
+- *(fetch)* a streamed upload runs while the response is read; RequestInit checks as Node's
+- *(errors)* V8's messages for private brand checks, forwarded calls, arrow parameters, await
+- *(cli)* a file's syntax error is reported as Node reports it
+- *(errors)* V8's own stack accessor in a Node host; util.inspect formats errors natively
+- *(http2)* server push, altsvc / origin, socket proxies, flow control as Node
+- *(http2)* push, ALTSVC / ORIGIN, padding, limits and consumed-data windows natively
+- *(tls)* TLS 1.2 renegotiation with Node's limits; Node 22's key-exchange groups
+- *(tls)* the net feature implies crypto; getPeerCertificate() is always Node's full object
+- *(sourcemap)* an index map's sections may name their maps by url
+- *(stack)* a method a compiled spread call entered names its receiver
+- *(stack)* super(…) at super; a natively entered constructor is new C
+- *(stack)* natively entered methods name their receiver; destructuring steps at their elements
+- *(errors)* built-in error messages worded as V8's
+- *(errors)* engine errors name the expression at fault, as V8's
+- *(jit/a64)* inline typed-array element reads and writes, owned and shared
+- *(jit)* inline relaxed loads and stores of shared typed-array elements (x86-64)
+- *(buffer)* Node's allocation pool, Buffer.from of objects in Node's order, faster utf16le decoding
+- *(http2)* node:http2 as a lazy module over net/tls sockets
+- *(http2)* an I/O-free HTTP/2 connection (RFC 9113)
+- *(http2)* HPACK encoder and decoder (RFC 7541)
+- *(wasm)* type reflection names every reference type; promising is a plain built-in
+- *(tls)* certificate details, keying material, tuning, encrypted keys
+- *(crypto)* decrypt_private_pem for node:tls encrypted keys
+- *(stack)* an inlined call's frame names its function and receiver
+- *(stack)* a plain script's top level is Object.<anonymous>, as Node's
+- *(stack)* source maps' index sections and sourcesContent are read
+- *(buffer)* Node 22's Buffer — every encoding, numeric accessors, node:buffer extras
+- *(tls)* tls.connect({ path }) over a Unix-domain socket; ROADMAP §4.5 networking gaps updated
+- *(http)* enforce headersTimeout / requestTimeout, maxRequestsPerSocket drops with 'dropRequest'
+- *(tls)* client certificates, TLS over existing streams, PFX, session resumption, rootCertificates
+- *(wasm)* WebAssembly.Function and function type reflection
+- *(stack)* middle frames of native compiled call chains, from the call headers
+- *(stack)* accessors entered from compiled code keep their callers' frames
+- *(stack)* V8's columns for operators, assignments, templates, iteration, heritage
+- *(stack)* --enable-source-maps — frames at their original positions
+- *(stack)* uncaught errors print as Node's — the throw's line and caret, the stack
+- *(stack)* eval origins (at eval (eval at f (file:l:c), <anonymous>:l:c))
+- *(stack)* built-in frames (at Array.map (<anonymous>), at new Promise, at JSON.parse, at g.next)
+- *(stack)* async frames — the chain of async functions awaiting a resumed one
+- *(crypto)* node:crypto over purecrypto — hashes, HMAC, KDFs, ciphers, keys, signatures, X.509
+- *(inspect)* Node's inspectors for URL, URLSearchParams, AbortController / AbortSignal, Blob / File, Headers, TextEncoder; ROADMAP §4.3 / §4.5
+- *(dns)* resolve*, reverse, Resolver, lookupService and dns.promises over an own stub resolver
+- *(net)* Unix-domain sockets for node:net and node:http
+- *(host)* util.inspect / console formatting matching Node 22; Node stream sync delivery
+- *(cache)* code cache for ES modules, CommonJS bodies and node: preludes; relocatable KTSC v2
+- *(nbvm)* relocatable compiled units and content-derived template site ids
+- *(bytecode)* EXT_NAMED keeps error-message names through a round trip
+- *(wasm)* memory64 (i64 memories and tables), gated by the proposal's spec tests
+- *(wasm)* JS Promise Integration (WebAssembly.promising, Suspending, SuspendError)
+- *(wasm)* Memory.prototype.toFixedLengthBuffer / toResizableBuffer
+- *(wasm)* GC objects are exotic at the JS boundary (writes, delete, preventExtensions throw)
+- *(host)* node:tls and node:https over purecrypto TLS (client verification, server key/cert, OpenSSL-named cert errors)
+- *(host)* node:http (original HTTP/1.1 parser/serializer, keep-alive agent), node:dns lookup, node:readline
+- *(host)* node:net over std sockets on threads completing into the loop; lazy-loaded networking modules
+- *(wasm)* JS String Builtins and compile options
+- *(wasm)* typed function references and the GC proposal
+- *(shared-memory)* race-safe Shared Data Blocks; worker_threads sharing memory run in parallel
+- *(test)* test.only / describe.only with --test-only, and a TAP reporter
+- *(host/timers)* capture and re-arm pending timers across a snapshot (opt-in)
+- *(snapshot)* an optional timers section (KSNP flag 1) and Interp timer APIs
+- *(cli)* hosted .ktbc artifacts, lazy loading, and a content-addressed code cache
+- *(artifact)* hosted script artifacts (KTSC) with their global declaration lists
+- *(stack)* captureStackTrace installs a lazy own accessor (as V8); SuppressedError captures a stack
+- *(stack)* frames of compiled code — inlined callees and natively-entered activations
+- *(stack)* Node-compared stack-trace fixtures, uncaught errors print their stack, more frame sources
+- *(stack)* tail-called callers kept in traces; compiled code notes the pc of the ops it hands back
+- *(stack)* script origins (CLI scripts, CommonJS, modules, eval, Function), method and receiver names, eval and resumed frames
+- *(stack)* capture VM activations into errors, V8-format Error.prototype.stack
+- *(nbvm)* per-function source position tables (pc -> line/col), KTBC v6
+- *(realm)* boot interpreters from a per-thread realm template
+- *(artifact)* lazy function bodies, shared zero-copy artifact bytes, mapped store tier
+- *(snapshot)* capture global bindings (KSNP v6) and remap private-name brands on restore
+- *(host)* shared WebAssembly.Memory through postMessage; deterministic thread fixtures; ROADMAP §4.3/§4.5
+- *(host)* full structured clone, MessageChannel / BroadcastChannel, workers over ports, shared memory across workers, fork 'advanced' serialization
+- *(decorators)* apply class and element decorators (TC39 proposal + metadata)
+- *(wasm)* a shared WebAssembly.Memory crosses agents
+- *(host)* node:wasi over kataan::wasi, and CLI/node:wasi tests
+- *(wasi)* wasi_snapshot_preview1 over std and `kataan wasm FILE.wasm`
+- *(host)* streams codecs, crypto worker results and fetch uploads on the byte API; deferred host follows master
+- *(ffi)* binary data in the C ABI
+- *(cli)* every kataan run entry gets the full host and streaming stdio
+- *(embed)* byte-level Ctx/HostScope API for ArrayBuffer and views
+- *(ffi)* C callbacks collect inside kt_call; new of a scoped host constructor collects too
+- *(wasm)* multi-memory
+- *(wasm)* threads proposal — shared memories, atomics, wait/notify across agents
+- *(gc)* external-memory accounting schedules collections
+- *(host)* child_process.fork with an IPC channel; child stdout backpressure
+- *(host)* uncaughtException / unhandledRejection with Node's defaults
+- *(host)* node:worker_threads — Worker on its own thread and interpreter, structured-clone messages
+- *(host)* fs.cp and recursive readdir as pool jobs; streaming fs.opendir
+- *(artifact)* content-addressed store for bytecode and snapshots
+- *(bytecode)* KTBC v5 envelope + untrusted-load verifier; mutation fuzz
+- *(snapshot)* KSNP v5 — suspended frames, pending reactions, intrinsic paths, exact cells
+- *(streams)* WHATWG Streams in their own prelude (byte streams, BYOB, pipeTo, Writable/Transform, encoding and compression streams)
+- *(fetch)* download backpressure and streamed (chunked) request bodies
+- *(subtle)* Ed25519 and X25519 (Secure Curves)
+- *(subtle)* run RSA keygen/private ops, PBKDF2 and large digests off the loop thread
+- *(host)* handle scopes for Rust host code; collection inside long host calls
+- *(math)* Math.floor/ceil/round/trunc and bitwise operators in no_std builds
+- *(host)* loop on master's pending I/O, virtual time opt-in, Transform backpressure; fixtures
+- *(host)* off-thread fs and child_process, fs.watch/opendir/bigint stats; Windows paths
+- *(host)* real-time event loop with phases and I/O sources; streaming stdio
+- *(wasm)* exception handling (try_table/throw/throw_ref + legacy try/catch/delegate/rethrow)
+- *(wasm)* JS API interface objects, frozen exports, per-Module cache
+- *(wasm)* collect unreachable store entities; lend memories lazily
+- *(cli)* kataan run/strip for TypeScript, kataan test and node:test
+- *(ts)* TypeScript type stripping on load
+- *(host)* WebCrypto crypto.subtle over purecrypto
+- *(host)* fetch, Headers, Request, Response over rsurl, completing into the event loop
+- *(host)* crypto global (getRandomValues, randomUUID), DOMException, host byte bridge
+- *(host)* node:fs, events, stream, assert, child_process, string_decoder, timers/promises
+- *(host)* import.meta.filename/dirname/resolve, per-module dynamic import() referrer in CommonJS, file:line:col syntax errors
+- *(math)* in-house platform-independent libm (common::fmath)
+- *(gc)* collect with host functions registered
+- *(wasm_spec)* SIMD in the WAT encoder and .wast runner; gate the SIMD spec suite (54415/54415)
+- *(wasm_rt)* v128 values and SIMD decode/validate/execute; vendor the wg-2.0 SIMD spec tests
+- *(wasm)* WebAssembly.compileStreaming / instantiateStreaming over Response-shaped sources
+- *(wasm)* one shared store per interpreter — live Global/Table objects, imported tables, externref bridge, re-entrant imports
+- *(wasm)* tail calls + extended constant expressions, with their proposal tests
+- *(wasm)* live Memory.buffer, detach on grow, imported memories, one store per instance
+- *(wasm)* spec-conformant engine; official spec suite gated (28018/28018)
+- *(host)* CommonJS loader, Node ESM host and kataan run routing
+- *(host)* Node-style resolver and CommonJS named-export lexer
+- *(module)* embedder-settable host for dynamic import(), attribute-aware load
+- *(ffi)* context-based C ABI mirror of the embedding API (kt_ctx/kt_value)
+- *(bytecode)* EXT opcode prefix (tag 255 + u16 sub-op) for unlimited new ops
+- *(jit)* the JIT runs on aarch64: Int/Float tiers, and an opt-in baseline generic tier
+- *(jit)* AArch64 encoder, A64 Int/Float tier code and executable memory
+- *(jit)* enable the x86-64 JIT on macOS (compile-checked)
+- *(jit)* the x86-64 JIT runs on Windows
+
+### Fixed
+
+- *(child_process)* a forked child closes its channel to the parent gracefully at exit
+- *(child_process)* a forked child's 'exit' waits for its IPC channel's end
+- *(realm)* the main realm's closures stay inline across realm switches
+- *(jit)* the realm-making poll interval ends once realms stop being made
+- *(buffer)* clippy's neg_cmp_op_on_partial_ord in the INSPECT_MAX_BYTES setter
+- *(timers)* AbortSignal.timeout's timer is unref'd, as in Node
+- *(host)* cheap API-shape fixes, and comments on what the audit keeps
+- *(host)* WHATWG streams brand-check AbortSignal by its aborted getter
+- *(realm)* console is [object console] over an empty Object.prototype child
+- *(heap)* GC verification's records end with the compaction that drops their slots
+- *(host)* a run_rooted run from no host call roots its keep list
+- *(realm)* the VM reads a function's realm from the realm it holds
+- *(realm)* replacing an array's elements keeps its realm's prototype record
+- *(host)* http.WebSocket, domain.create / createDomain as one function
+- *(host)* vm, v8, async_hooks, module and process lengths as Node's
+- *(host)* global, timers and console shapes as Node's; process hooks off process
+- *(cli)* cap glibc's malloc arenas, so thread-heavy I/O stays under the address-space cap
+- *(host)* no Kataan internals or non-Node globals visible on globalThis
+- *(module)* a method call through a deferred namespace evaluates the module
+- *(host)* I/O callbacks run as collecting jobs of the loop
+- *(console)* Node's aliases and lengths on Console.prototype; audit ignores Node-internal function names
+- *(stream,nodelib)* promises.pipeline reaches the callback pipeline; ESM export lists for fs, stream
+- *(http,net,tls)* shared server method names, SocketAddress and setOptions lengths; re-record the API audit
+- *(dns)* Node 22 shape: ResolverBase under both Resolvers, bound module functions
+- *(host)* process, Buffer and module shapes as Node 22's
+- *(web)* TextEncoder / TextDecoder attributes on the prototype; streams' WebIDL prototypes
+- *(http,https,tls,child_process,http2)* Node 22 API surface
+- *(fetch)* WebIDL shape for Blob / File / FormData / Headers / Request / Response
+- *(crypto)* Node 22's shapes for node:crypto
+- *(webcrypto)* Crypto's methods on its prototype, async SubtleCrypto methods, read-only prototypes, CryptoKey inspection
+- *(messaging)* Node's shape for Event / EventTarget / MessagePort; CustomEvent; hidden internals
+- *(net,http2,dgram,tls,cluster)* Node 22 shapes: names, read-only http2 constants, SocketAddress/BlockList classes
+- *(net)* a server's reply to a renegotiation hello waits for its 'handshakestart' handlers
+- *(net)* a TLS socket's engine is reachable before its first 'secure' runs
+- *(jit)* a global's definition keeps a body's store keys open; a run's constants by iterator
+- *(signals)* the buffered-output guard compiles without a needless return off Unix (Windows clippy)
+- *(signals)* watch signals through newListener / removeListener, as Node
+- *(jit)* a call site keeps alive the compiled bodies its ways enter
+- *(process)* watch signal listeners through process's own add/remove methods
+- *(gc)* collect while created realms exist, and free unreachable ones
+- *(host)* the Windows console size uses then_some (clippy's lazy-evaluation lint)
+- *(host)* TextDecoder holds an incomplete character across { stream: true } calls
+- *(http2)* a reset after the peer's GOAWAY ends open streams as an end does (macOS)
+- *(net)* the cluster hand-off's Unix arm only where the variant exists (Windows build)
+- *(vm)* the timeout error is made after the run, holding no value across it
+- *(vm)* build the no_std core (global-object flag test outside the JIT)
+- *(net)* a handshake's last flight goes out before a destroy() its 'secure' handler makes
+- *(inspect)* showHidden lists prototype properties, a sloppy function's arguments/caller and weak entries
+- *(tls)* a hand-wrapped server TLSSocket judges no client certificate
+- *(cli)* kataan run no longer prints a script's completion value
+- *(cli)* a .js file failing on module syntax reports as a module; .cjs warns as Node
+- *(gc)* only a vouched crossing's first host call collects
+- *(errors)* a call in tail position names its callee
+- *(inspect)* a DOMException with no prototype prints as Node's
+- *(errors)* import / export outside a module worded as V8's
+- *(errors)* an arrow after no parameter list reads as V8's
+- *(errors)* reserved words in context worded as V8's
+- *(errors)* invalid tokens worded and placed as V8's
+- *(errors)* regexp literals' backreference and class-set reasons as V8's
+- *(errors)* escapes' syntax errors placed as V8 places them
+- *(parser)* a rest element followed by a comma is no pattern
+- *(fetch)* HTTP/1.1 only, as Node 22's fetch — never negotiate h2
+- *(errors)* syntax errors worded and placed as V8's
+- *(errors)* a null-prototype error cut at inspect's depth limit names its native class
+- *(errors)* Function.prototype.call/apply/bind name a non-callable receiver as V8 does
+- *(exit)* an event source closing at process exit does not wake the loop (Windows exit hang)
+- *(stack)* compiled activations natively entered are read off the register stack
+- *(gc)* a script the host runs from inside a call is not the outermost run
+- *(snapshot)* a restored growable SharedArrayBuffer reserves its maximum
+- *(shared-memory)* a length-tracking view sees another agent's growth of its SAB
+- *(stack)* a freed body's registry entry no longer hides a live body's later ops
+- *(tls,http)* TLSSocket keeps its socket options and a wrapped socket's pending; roomier HTTP timeout fixture
+- *(stack)* a source-mapped file:///C:/… source shows as a Windows path
+- *(pool_alloc)* a thread's exit teardown gives up on an abandoned stash lock (Windows exit hang)
+- *(net)* Windows keeps destroy()'s immediate shutdown (the deferred close hung CI)
+- *(net)* destroy() lets the writer flush what is queued
+- *(stream)* a Writable finishes only once its _final callback ran
+- *(dns)* the resolv.conf parser is Unix-read, unit-tested everywhere (Windows dead-code lint)
+- *(jit/a64)* stack traces of aarch64-compiled code find their call and property sites
+- *(wasm)* an old SharedArrayBuffer of a grown shared memory keeps its length
+- *(shared)* explicit CAS loops instead of the deprecated AtomicU64::fetch_update
+- *(wasm)* JS API conformance from WPT; relaxed SIMD
+- lints a newer toolchain and Windows report
+- *(artifact)* a compiled script names the running path in its stack frames
+- *(bytecode)* TDZ / hole / empty-completion constants keep their identity; lazy load at an offset
+- *(stack)* rebase onto lazy bodies / realm boot — KTBC v6 debug section after each body, fork semantics, fuzz coverage
+- *(realm_boot)* a fork starts without the template's host clone hooks
+- *(host)* clippy and rustdoc for the messaging module
+- *(decorators)* class decorators keep the enclosing strictness; tests + roadmap
+- *(wasi)* doc links, a no-wasi CLI warning, the resolver unit test
+- *(host)* portable fs-tree fixture and a Windows-sized fs job result
+- *(child)* read a forked child's messages even when it exits before the accept poll
+- no_std build of the byte API; clippy type alias
+- *(gc)* external-memory recount enumerates the heap with peek
+- *(host)* a forked child writes IPC messages at once (none lost at exit); loop hooks off the global object
+- *(instanceof)* Function.prototype[@@hasInstance] no longer looks @@hasInstance up again
+- *(ts)* namespace/function merging, multi-line arrow return types, infer constraints, for-in heads
+- *(jit)* aarch64 call sequence keeps the callee's window size out of x16
+- *(wasm)* hold off externref sweeps while a JS API call marshals fresh tokens
+- *(jit)* aarch64 native-call entry refused for rest / arguments bodies
+- *(proxy)* VM trap calls only on behalf of a VM frame
+- *(gc)* every collection scrubs and roots the JIT register stack
+- *(bigint)* an exponent of 2^64 or more is no longer taken as 0
+- *(date)* a setter on an invalid date returns NaN without writing the date
+- *(convert)* a hosted operator's ToPrimitive runs on every kind of object
+- *(vm)* a non-index Number key on a non-extensible array adds no property
+- *(jit)* a handed-back op's inline cache is not reused by another op at its address
+- *(ffi)* build and lint on targets whose c_char is unsigned (aarch64 Linux)
+
+### Other
+
+- *(compiler)* fresh-literal pass liveness per block, one per function, no size cap
+- *(shared-memory)* measure worker splits interleaved and re-measure a speedup under its bound
+- *(roadmap)* sloppy this inside a context on aarch64, measured; aarch64's in-context calls were already direct
+- *(jit)* a handed-back BindThis binds a created realm's global this directly
+- *(jit)* the aarch64 baseline skips a BindThis whose register nothing reads
+- *(roadmap)* calls across realms, compiled, measured
+- *(jit)* XRealmWay's doc names the trampoline without a private link
+- *(timers)* Timeout / Immediate fixtures recorded from Node 22.13
+- *(roadmap)* a closure's realm in its cell, and the for-of poll, measured
+- *(timers)* an unref'd AbortSignal.timeout test that cannot race the loop start
+- *(roadmap)* a created realm's own fast-path records, measured against the main realm
+- *(realm)* the main realm's promise link stays inline
+- *(realm)* a realm switch copies no empty array-iteration open; the main realm's spread test inline
+- *(realm)* RegExp host entries and closure tagging in a created realm; the global epoch switch in one bounds check
+- *(realm)* a created realm's own records for closures, RegExps, promises, generators and array iteration
+- *(realm)* a realm's intrinsics are told by a stamp, not compared slot by slot
+- *(roadmap)* realms copied from a template, measured against node
+- *(realm)* a created realm is a copy of a pristine template realm
+- *(gc)* a worker starts and exchanges messages under collection
+- *(roadmap)* suspension clearing's second pass, its interpreter cost, why calls keep dead arguments
+- *(roadmap)* the remaining event sources collect too
+- *(host)* fs.watch, TLS handshakestart, ports, workers, signals, dgram and cluster callbacks collect
+- *(host)* fs.watch and signal batches reach JS in one collecting call
+- *(host)* dgram, cluster, worker and MessagePort events run as collecting jobs
+- *(net)* a TLS 'handshakestart' runs as the loop's collecting job
+- *(perf-scaling)* measure sizes interleaved and re-measure a ratio over its bound
+- *(nbvm)* a body's suspension sets are worked out when it first suspends
+- *(nbvm)* a suspension clears only dead registers that may hold a heap reference
+- *(nbvm)* no doc link to the private vm_fn_realm_index
+- *(roadmap)* a created realm's default-prototype records, calls across realms
+- *(realm)* a compiled call of another realm's function enters it around a direct call
+- *(realm)* a created realm's own default-prototype records
+- *(gc)* the I/O callback tests reach the loader through __kataan_cjs (the symbol global is gone)
+- Merge master into the API-audit branch
+- *(cli)* no require in ES modules, no Kataan-only globals; process's default warning listener
+- *(roadmap)* I/O callbacks collect; deferred namespace method calls
+- Merge branch 'worktree-agent-afe5ab645a10aa137' into worktree-agent-a0aa7457db4bb9ea1
+- Merge branch 'worktree-agent-a8407d650eae6b6a2' into worktree-agent-a0aa7457db4bb9ea1
+- *(api_audit)* re-record the known differences after the web-platform fixes
+- Merge branch 'worktree-agent-ac954a92360ffc386' into worktree-agent-a0aa7457db4bb9ea1
+- Merge branch 'worktree-agent-ac79247216ff41e89' into worktree-agent-a0aa7457db4bb9ea1
+- *(api_audit)* re-record the known differences after the crypto shapes
+- *(api_audit)* walk every builtin module and Node global, diff against a Node 22 snapshot
+- *(roadmap)* code inside a realm, calls across realms, making realms
+- *(realm)* no_std's unused epoch address, as its users
+- *(realm)* clippy's question mark; no_std's unused epoch address
+- *(realm)* find a new realm's functions by the heap's allocation mark
+- *(realm)* code inside a context takes the fast paths of its realm
+- *(realm)* validations survive a call into another realm and back
+- *(realm)* tag a new realm's functions as its build makes them
+- *(roadmap)* §5.1 derived classes and calls, what was cut and what is left
+- *(jit)* a field initializer's truthiness test is decided by its guard's proof
+- *(jit)* a call in a plainly lazy window skips the test of the marker it set
+- *(jit)* an inlined plain call's guard alone does not pin the arena
+- *(jit)* class construction's ops store no method key for guard proofs
+- *(jit)* a fresh add run goes through the constants between its adds
+- *(jit)* a class field's define joins the fresh add chain
+- *(roadmap)* module bodies, finalization cleanups, snapshots, stale registers, stress run
+- *(gc)* GC verification records swept objects per slot
+- *(roadmap)* realm-aware fast paths, dead realms, context creation measured
+- *(jit)* poll often only while realms are being made
+- *(realm)* keep the main realm's lean RegExp, Promise and generator paths with a context alive
+- *(realm)* realm-aware single-realm fast paths; dead realms collect sooner
+- *(roadmap)* weak collections are weak, module bodies collect
+- *(jit)* no intra-doc link to the private KeepBodies from a public field
+- *(roadmap)* call sites keep their callees' bodies; adds past twelve properties; derived construction
+- *(jit)* repeated TDZ checks of one register dropped; a VM function tests truthy inline
+- *(jit)* an inlined body's call sequence marks its pending activations without saving rax
+- *(jit)* a polymorphic read's ways load their slot at its fixed offset
+- *(jit)* adds past the near spill stay compiled, their rare part pooled
+- *(signals)* SIGUSR2's number per platform; Unix-only helpers gated (macOS, Windows)
+- *(roadmap)* process signals, process.kill, tty resize on SIGWINCH
+- *(signals)* real signals against kataan child processes
+- *(stack)* a caught syntax error's frames; Error.stackTraceLimit = Infinity no longer overflows
+- *(tty)* why no 'resize' fires on its own (no signal handling)
+- *(gc)* bound the ShadowRealm loop's live objects loosely enough for every JIT mode
+- *(roadmap)* created realms and module graphs collect
+- *(repl)* the .save/.load fixture prints the session directory's separator as on POSIX (Windows)
+- *(roadmap)* object layout (2026-12) design note; test the lean part's invariants
+- *(object)* a dying object's plain extra part goes back to the pool inline
+- *(jit)* inline literals, pre-initialised constructors and fresh adds reach the near spill
+- *(object)* a lean 80-byte out-of-line part, the rare fields boxed behind it
+- *(vm)* the context module docs name the global proxy and the GC caveat
+- *(vm)* differential node:vm fixtures recorded from Node 22
+- *(zlib)* box the encoders, crc32 over as_chunks (clippy)
+- *(roadmap)* §4.5 dgram and cluster
+- *(dgram)* lookups fail through a custom lookup (no DNS needed); it gets the family as a number
+- *(domain)* differential fixtures recorded from Node 22
+- *(gc)* lazy-load collection tests make the trigger due before the load
+- *(roadmap)* §4.0 the GC audit's remaining gaps closed
+- *(gc)* bare global reads and for-in through proxy traps vouch for their crossing
+- *(gc)* a run's body ending is a safepoint, so straight-line preludes collect
+- *(gc)* the realm's reclamation tests observe nothing under KATAAN_GC_VERIFY
+- *(realm)* a host function's own properties are found by the ordinary chain walk
+- *(realm)* builtin prototypes and namespaces get their methods in one go
+- *(host)* a host function call skips the dispatch it never matches
+- *(typed-array)* build small typed arrays and their buffers directly
+- *(shape)* a shape with many cached children finds one by key hash
+- *(deep-nesting)* a debug build may reach register exhaustion before the parser's nesting limit
+- *(roadmap)* §2.3 the hello world's lexer and parser, measured and trimmed
+- *(parser)* drop the conversions the borrowed name lists no longer need
+- *(parser)* small scopes check redeclarations pairwise; a lighter paren table; expect inline
+- *(lexer)* the legacy f.caller hook finds its words in one pass over a string
+- *(parser)* skip the precedence ladder for a lone operand, copy escape-free strings
+- *(parser)* the early-error pass borrows bound names instead of copying them
+- *(ast)* box the large Expr payloads (functions, arrows, classes, templates)
+- *(lexer)* table-driven ASCII identifiers, bulk-scanned trivia, strings and templates
+- *(roadmap)* §2.1/§5.1 nested run proofs, entry-tested receivers, int swaps, aarch64 jump tables
+- *(jit)* a fast version's primitives test on Numbers emits nothing
+- *(jit)* fast versions test invariant receivers once, on entry
+- *(jit)* swap loops keep their values and temporaries in int registers
+- *(jit)* a primitives test no longer pins its registers to memory
+- *(jit)* run-proved guards nested in an inlined body
+- *(inspect)* showHidden, errors, weak collections, iterators, RegExps and buffers on the native path
+- *(resolve)* module-syntax detection retries as Node does
+- *(readme)* the eval example logs its value
+- *(http2)* the fixtures' raw client sockets ignore a reset after the server closes (macOS)
+- *(roadmap)* the method-heavy loop's gap to node, measured
+- *(roadmap)* §2.1/§5.1 switch jump tables, hoisted swap check, run-proved guards
+- *(jit)* method lookups and type tests no longer block run-proved guards
+- *(jit)* a quiet swap loop checks the array iteration once per entry
+- *(roadmap)* host calls the engine makes on its own behalf collect only when vouched
+- *(gc)* host getters, setters, traps and coercions collecting from every engine path
+- *(roadmap)* the host runtime's own nested runs collect
+- *(host)* lazy node: loads and deferred installs collect, nested host runs stay bounded
+- *(roadmap)* syntax-error survey re-run, rest-element fix, tail-call names, DOMException at the cut
+- *(nbvm)* let auto-deref reach NameSet's str parameters
+- *(nbvm)* keep a function's bound names with its scan; skip TDZ checks of plain parameters
+- *(parser)* read identifier text without re-checking its UTF-8
+- *(fn_table)* leave room to double the new length when a table is copied
+- *(nbvm)* hashed name sets and one memoized scan per function for captures
+- *(srcpos)* resolve marks through a line index instead of a sorted sweep
+- *(srcpos)* count line feeds inside the eight-byte step
+- *(regex)* check a regex literal at parse time without building its matcher
+- *(srcpos)* sweep source bytes eight ASCII characters at a time
+- *(roadmap)* fetch is HTTP/1.1 only as Node's, Writable _writev batching, Hash speed
+- *(crypto)* Hash / Hmac update and digest are native methods
+- *(roadmap)* nested script runs collect when vouched for; the natively-entered receiver gap re-checked
+- *(stack)* methods natively entered from several sites, recorded from Node 22
+- *(inspect)* functions, promises, proxies and every option on the native path
+- *(buffer)* utf16le encode / decode in bulk, without zeroed buffers
+- name private items without doc links (docs build)
+- *(errors)* the depth-limit fixture keeps the first error both steps of which succeed
+- *(roadmap)* error messages — the receivers, syntax errors and null-prototype classes closed
+- *(http2)* the session's module docs name the scheduled send and held-back pushes
+- *(roadmap)* §4.5 http2 — priorities, END_STREAM folding, push limits, session memory
+- *(http2)* wire, priority and push-limit fixtures recorded from Node 22.13
+- *(roadmap)* hello-world startup with the node: modules on use, measured
+- *(nodelib)* only events and process run at startup; every other node: module loads on use
+- *(roadmap)* fetch full duplex, RequestInit checks, renegotiate() certificate options
+- *(strtab)* name the crate-internal table macros without doc links (docs build)
+- *(roadmap)* compiled-code stack traces closed, with their capture cost
+- *(stack)* a capture tells an activation's own op without a lookup; cache sites memoized
+- *(shared)* the worker-split sum does 20x the work now that worker top levels compile
+- *(roadmap)* top-level loops compiled, shared .length inline; numbers, open stack-trace gaps
+- *(vm)* a Function-made function's free names are global references
+- *(jit)* a callee's environment ops are spliced when it is inlined
+- *(jit/a64)* typed .length inline, global var writes mirrored inline
+- *(jit)* a length-tracking view's .length over a growable SAB computed inline
+- *(module)* a module's own top-level bindings slot-cached and compiled inline
+- *(jit)* the generic tier hands environment ops back instead of refusing the body
+- *(gc)* which hosted runs collect: not one the host runs from inside a call
+- *(roadmap)* §4.6 errors' own stack, native inspect of errors, syntax-error reports, V8 messages
+- *(errors)* private names keep their short keys; the class a brand check names is kept per realm
+- *(roadmap)* §4.5 node:http2 push, extensions, limits, flow control
+- *(http2)* flow control, push, extensions, limits and shutdown fixtures from Node 22
+- *(roadmap)* startup page-fault breakdown, relocation owners, before/after
+- *(startup)* pack the largest static string tables relocation-free
+- *(startup)* wire process.nextTick natively instead of running a JS prelude
+- *(roadmap)* §4.5 TLS renegotiation, key-exchange defaults, the TLS 1.2 group gap in purecrypto
+- *(roadmap)* §4.6 natively entered methods, destructuring columns, url sections, V8 error messages
+- *(stack)* one lookup per call site a capture reads; compiled throws not captured twice
+- *(wasm)* module introspection corpus test allows the type-reflection type field
+- *(roadmap)* word the top-level loop gap as measured
+- *(roadmap)* shared typed-array elements are inline; growable SAB gaps closed
+- *(shared-memory)* length-tracking shared views keep inline element access
+- *(inspect)* Maps, Sets, class instances, typed arrays, Buffers, Dates, wrappers, accessors, holes and cycles formatted natively
+- *(roadmap)* §4.5 node:http2
+- *(http2)* h2c and TLS fixtures recorded from Node 22
+- *(roadmap)* §4.5 TLS session details landed; precise purecrypto gaps
+- *(tls)* session and certificate details fixture recorded from Node 22
+- *(realm)* the pinned global graph lists WebAssembly.Function
+- *(roadmap)* §4.6 stack traces: inlined frames, plain scripts, index maps, registry fix
+- *(crypto)* native Hash/Hmac state, encoded digests, pooled small randomness
+- *(ic)* a property add's prototype-chain cache records up to 16 objects
+- *(inspect_fast)* name the key-plan type (clippy type_complexity)
+- *(inspect)* plain objects, arrays and primitives are formatted natively
+- *(structured_clone)* plain objects and dense arrays are read from their stores
+- *(roadmap)* §3.1 no longer lists import attributes as unimplemented
+- the test step times out after 60 minutes
+- *(loop)* order.cjs starts its interval from the 20 ms timeout
+- *(stack)* the code cache's CommonJS unit origin names no eval origin
+- *(roadmap)* §4.6 stack traces — async, built-in, eval-origin frames, V8 columns, source maps
+- *(stack)* clippy, rustdoc and no_std cleanups
+- *(stack)* no built-in frame for String / Number of a primitive
+- *(stack)* rustfmt
+- *(roadmap)* startup wall time and page faults
+- *(roadmap)* startup measurements, JSON modules stay uncached, the export case
+- *(realm)* the global object's attribute index from its own sorted keys
+- *(realm)* build the global object as the dictionary it becomes
+- *(realm)* pin the global object graph of a fresh and a template-booted realm
+- *(parser)* export after a line break, and the resolve case it explains
+- *(crypto)* lint fixes; ROADMAP §4.4/§4.5 node:crypto status
+- *(crypto)* signatures, keygen, key agreement, X.509, randomness and ESM fixtures
+- *(crypto)* node:crypto fixtures for hashes, KDFs, ciphers and keys
+- *(roadmap)* Headers inspection note
+- clippy / rustdoc / no_std gates for inspect, dns and unix sockets
+- *(host)* util.format / console expectations follow Node 22 (lone format strings, <ref *1>)
+- *(resolve)* a syntax-detection case the parser reads as a script
+- *(roadmap)* §2.3 / §4.6 module and CommonJS code cache, relocatable units, startup-image measurements
+- *(resolve)* syntax detection skips CommonJS spellings without a parse
+- *(roadmap)* §2.2 memory64, JSPI, resizable memory buffers, exotic GC objects, shared-memory old buffers
+- *(roadmap)* §4.4/§4.5 networking core (net, http, https/tls, dns, readline); networking modules refuse to load without the net feature
+- *(host)* tls/https, readline (streams and a stdin pipe), dns and ESM fixtures; TLS half-close sends no close_notify; readline matches Node 22 on abort / break
+- *(host)* node:net / node:http fixtures recorded from Node 22; one idle timer per HTTP connection; 100-continue sends the head at once
+- *(wasm)* unit tests pass a BufferSource (a plain array is a TypeError per the JS API)
+- *(roadmap)* §2.2 WPT wasm/jsapi gate, relaxed SIMD, function references, GC, JS String Builtins
+- *(wasm)* GC objects at the JS boundary and in the store collector
+- *(wasm)* reference types as (ref null? heaptype)
+- *(wasm)* Module.prototype now inherits AbstractModuleSource.prototype
+- *(test262)* wasm fixtures pass a BufferSource, not a plain array
+- *(wasm)* vendor WPT wasm/jsapi and gate it with a known-failures ledger
+- *(roadmap)* turn-taking baseline for the parallel sum
+- *(roadmap)* §3.8/§4.5 parallel shared memory, measurements and gaps
+- *(shared-memory)* parallel scaling, racing writes vs atomics, cross-thread wait/notify, JIT hot loops
+- *(roadmap)* call-sequence levers landed, fifth-property spill measured
+- *(jit)* headerless calls from inlined bodies, self-inlining, lazy hidden count, shared limit proofs
+- *(roadmap)* hosted .ktbc artifacts, the CLI code cache, decorators outside the bare tier
+- *(roadmap)* §4.6 test runner --test-only and the TAP reporter
+- *(bytecode)* the flagless-artifact test writes the v6 debug section
+- *(roadmap)* stack traces status (§4.6, §4.2)
+- *(stack)* intra-doc link
+- *(stack)* clippy
+- *(roadmap)* call-heavy generic tier measurements and what is left
+- *(jit)* epoch-checked global reads, no unread this store, more guard memos per way
+- *(snapshot)* module-doc links name their full paths
+- *(roadmap)* §2.3 remaps, lazy bodies + zero-copy store, realm boot template, measurements
+- *(roadmap)* §2.2 WASI preview1 — kataan wasm, node:wasi, the official suite at 71/72
+- *(wasi)* capability confinement — .., absolute paths, subdirectory descriptors and symlink escapes
+- *(wasi)* vendor the official WASI testsuite's preview1 tests and gate them
+- *(roadmap)* byte API, one host for every run entry, measurements
+- *(cli)* defer DOMException and AbortSignal too; triggers on a proto object
+- *(host)* move bytes through the native byte API, drop the base64 bridge
+- portable host fixtures — Windows path separators/URLs, no tick-count timing bound
+- *(test262)* the runner's retry and FLAKY/REGRESSION lines in the module docs
+- *(test262)* name regressions in the panic, list the slowest tests, retry unledgered failures once alone
+- *(host_scope)* the C ABI's rooted Ctx helpers are dead code only without ffi
+- *(roadmap)* §2.2 threads, multi-memory, external memory pressure
+- *(host)* fs-tree prints errno by sign; child.rs imports AtomicU64 only where used (Unix)
+- *(roadmap)* record the snapshot-startup measurement
+- portable fixtures — LF on every checkout, errno compared by sign
+- *(roadmap)* §5.1 pattern ratios after forwarding constructors, leave arms and throw tails; §2.1 aarch64 derived construct
+- *(jit)* a swap loop's iterator-protocol fallback is a leave arm of its fast version
+- *(jit)* throw_tail iterates its ops
+- *(jit)* switch dispatch loops keep speculative and integer versions
+- *(jit)* aarch64 construct sequence enters derived and forwarded bodies; a define is a region op
+- *(class)* inline default derived constructors and add static-key fields inline
+- *(fetch)* bodies come from the streams module
+- *(roadmap)* §4.3 streams and §4.4 fetch streaming / WebCrypto updates
+- *(streams)* vendor WPT streams/compression/encoding-streams and gate them
+- *(timers)* open_source names the private run_event_loop without a link
+- *(host)* event-loop ordering fixtures (CJS and ESM) recorded from Node 22; Timeout.hasRef is the object's flag
+- *(roadmap)* §2.2 store lifetime, JS API interface objects, exception handling
+- *(roadmap)* §4.6 TypeScript type stripping and the built-in test runner
+- *(roadmap)* §5.1 — fresh pattern ratios from bench/js4
+- *(for-in)* an inherited key's read and liveness check answer from the key-list cache
+- *(jit)* switch dispatch — inlinable switches, two array ways, throw and string-switch region ops
+- *(class)* a super() of a class without instance elements calls no field initializer
+- *(jit)* an inlined accessor's guard takes a receiver's own getter or setter
+- *(dstr)* a swap statement's member targets take the plain-array fast path
+- js4 code-pattern programs (switch, derived class, dstr swap, accessors, for-in)
+- *(roadmap)* §4.4 fetch and WebCrypto landed
+- *(host)* crypto.subtle known-answer and Node-interop tests
+- *(host)* fetch against a local HTTP server; lint fixes
+- *(fmath)* module docs name the private error-free transforms without links
+- *(jit)* the aarch64 native-call entry makes rest arrays and arguments objects
+- *(roadmap)* §4.2 import.meta / referrer / positions, §4.5 core I/O modules
+- *(host)* node core-module fixtures with Node 22 recorded outputs; import.meta and nested import()
+- *(compiler)* fresh-literal pass linear in a block's literal count
+- *(ffi)* build the dropped Counters inside a function in the GC smoke check
+- *(wasm)* in-repo corpus follows the JS API — TypeError for a missing import module/object, funcref tables take exported functions
+- *(wasm)* deterministic mutation fuzzing of decoder/validator/interpreter; v128 boundary test; ROADMAP §2.2
+- *(wasm_rt)* re-entrant store — host calls suspend the interpreter and get the whole store
+- *(wasm)* hand-built corpus modules put the code section before data
+- *(roadmap)* §2.2 — official spec suite gated and passing (28427/28427), live Memory.buffer, tail-call + extended-const
+- *(wasm)* vendor the official WebAssembly spec suite (wg-2.0 core .wast)
+- *(roadmap)* §2.1 remaining reflects native calls, aarch64 and async bodies
+- *(jit)* async `yield*` and `await using` bodies compile
+- *(roadmap)* §4.2 CommonJS / Node resolution / interop status
+- *(ffi)* unit tests, C embedding example, CI header-sync check, roadmap status
+- *(roadmap)* 2026-12-06 status, macOS CI regression, refreshed bench column
+- *(dstr)* a declaration array pattern needs no handler; its steps inline
+- *(class)* a super accessor site remembers the accessor it called
+- *(dstr)* rest elements unpack inline; object rest by a remembered plan; one memo check per plain spread
+- *(class)* polymorphic setters and getters inline; super.x = v makes no snapshot
+- *(vm)* a yield* step passes an inner generator's yielded value up unwrapped
+- *(jit)* a compiled call of a built-in method skips the one-op frame
+- *(vm)* IteratorStep over a user-written next() runs in the VM
+- *(builtins)* new Set/Map(iterable) adds through the intrinsic adder directly
+- *(builtins)* Promise.resolve of a then-less plain object without the host
+- *(builtins)* Array.prototype.slice scans only its own range for holes
+- *(vm)* next() through a yield* chain resumes the innermost generator
+- *(vm)* GetIterator over a user [Symbol.iterator]() runs in the VM
+- *(builtins)* a plain RegExp's method lookup starts at %RegExp.prototype%
+- *(regexp)* lean lastIndex reads/writes, match-array named reads, exec site proof by the mirror
+- *(iter)* strings iterate by code point in VM registers; Array.from(s, fn) loops in the VM
+- *(jit)* a pristine RegExp's `exec` read without a lookup
+- *(regex)* each Split's simple-loop shape read from the guard table
+- *(regexp)* the one-step RegExpBuiltinExec builds the d flag's indices too
+- *(iterator)* a string's @@iterator through a validated lookup memo
+- *(regexp)* replace with a function over a pattern with named groups takes the one-step plan
+- *(builtins)* lean isWellFormed/toWellFormed/normalize and per-character string calls
+- *(nbvm)* re.lastIndex reads and canonical writes straight from the RegExp cell
+- *(realm)* ToNumber of a flat digit string without copying it
+- *(regexp)* matchAll steps run RegExpBuiltinExec directly over a pristine matcher
+- *(regex)* split guards, reused VM buffers, lookbehind-literal start filter
+- *(jit)* charCodeAt/codePointAt/at on a non-ASCII string take the direct string call
+- *(regexp)* a match's groups object built straight into its remembered layout
+- *(builtins)* new Set(generator) resumes the generator in the VM
+- *(promise)* Promise.race over a plain array takes Promise.all's lean element path
+- *(realm)* a memo of Symbol-keyed own data slots per layout
+- *(iter)* iterator helpers step in the VM; their consumers loop there
+- *(vm)* x instanceof F with a user @@hasInstance runs in the VM
+- *(vm)* o[symbol] over an ordinary chain without the key allocation
+- *(builtins)* WeakMap/WeakSet calls take the collection site's lean form
+- *(proxy)* a proxy's call and deleteProperty trap run in the VM
+- *(reflect)* Reflect.get / set / apply as lean method-call ops
+- *(proxy)* a proxy's get / set / has run in the VM
+- *(proxy)* a proxy Receiver's write skips descriptor objects when no trap can see it
+- *(builtins)* f.bind(t, ...) of a VM function without the host
+- *(jit)* the inline private access memo keeps four layouts, made only for compiled sites
+- *(vm)* o[sym] / o[sym] = v build the Symbol's storage key on the stack
+- *(jit)* o.#x = v stores inline through the site's memo
+- *(jit)* o.#x reads inline through the site's memo; private name checks skip the text
+- *(call)* f(...xs, a, b) over a plain array makes the call directly (Op::CallSpreadMid)
+- *(dstr)* an array pattern over a plain array reads its values at once (Op::ArrayUnpack)
+- *(class)* private and super method calls are ordinary method calls; super.x without the host
+- *(dataview)* whole-word byte order and i64 truncation in the call-path accessor
+- *(strings)* the short-join memo's hit in add_fast's line
+- *(jit)* two-BigInt operands take the BigInt path at the helper's entry
+- *(jit)* String.fromCharCode(c) of an interned unit in line
+- *(strings)* probe the short-join memo before reading either operand
+- *(bigint)* truthiness, ++/-- and type probes of a BigInt without copying it
+- *(strings)* hand out a recent join of the same two short string cells again
+- *(bigint)* DataView BigInt accessors, BigInt() and BigInt.asUintN/asIntN without the host
+- *(bigint)* machine arithmetic for operands of at most two limbs
+- *(builtins)* one copy of the Map/Set lean form per collection strength
+- *(builtins)* Object.fromEntries over plain arrays without the host's iteration
+- *(vm)* x instanceof BuiltinCtor takes the instanceof memo too
+- *(vm)* two BigInts take the host's lean operator before any ToPrimitive test
+- *(object)* delete of the last-added key pops the layout; other deletes make a dictionary
+- *(iter)* an iterator helper's running flag is cleared in place, not deleted
+- *(gen)* yield* over a generator resumes it directly; iterator results read without the host
+- *(intl)* a collator's settings and sort keys are kept across compares
+- *(ic)* polymorphic prototype-chain and private-element caches; a cached setter is called directly
+- *(builtins)* TypedArray reverse/indexOf/lastIndexOf/includes/fill/set and Date.UTC at the call site
+- *(builtins)* Date getters, setters, construction and arithmetic without the host
+- *(vm)* ToPrimitive of an ordinary object operand runs its methods in the VM
+- *(builtins)* WeakMap/WeakSet methods and WeakRef.prototype.deref served at the call site
+- bench/js3, 14 clean-room programs for areas no benchmark covered
+- *(jit)* string switch pick tree compares with constant words, reuses its split's flags
+- *(jit)* leaner generic array step: one-byte done test, cursor stores from xmm0 (KATAAN_JIT_ITERBYTE)
+- *(jit)* thread a jump past the test of a proven boolean (KATAAN_JIT_BOOLTHREAD)
+- *(jit)* shortest displacement forms in the hand-written x86 encoders
+- *(jit)* aarch64 native call sequences between compiled functions
+- *(jit)* aarch64 property and element writes in place
+- *(jit)* the aarch64 generic tier inlines its hot ops and is on by default
+- *(jit)* compiled `super(...array)` constructs through the native sequence
+- *(jit)* an `arguments` object only read for length and indices is not made
+- *(jit)* a rest-parameter function is a native call and construct target
+- *(jit)* a function making an `arguments` object is a native call target
+- *(array)* flatMap runs in the VM's array loop instead of the host
+- *(regexp)* str.search(re) of a pristine RegExp calls its @@search directly
+- *(builtins)* Array.from(array) and new Set(array) of plain arrays skip the host
+- *(realm)* a Symbol's property key is built without format!
+- *(class)* super() calls the class's field initializer directly
+- *(class)* a base class's constructor runs its field initializer itself
+- *(class)* class-field defines go through a per-site transition memo
+- *(jit)* leaner assembler bookkeeping in the generic compile (KATAAN_JIT_CTIME names recompile reasons)
+- cargo fmt (module order in src/jit.rs)
+- *(jit)* cliffs' new JIT-only code uses jit_native
+- *(jit)* carried fields in loops with branches of their own (KATAAN_JIT_FCARRYBR)
+- *(jit)* a speculative loop's integer version holds named property reads as int32s (KATAAN_JIT_INTPROP)
+- *(jit)* a receiver register written only by moves takes its source's class (KATAAN_JIT_RCLASSMOVE)
+- *(sort)* the merge sort skips the merge of two halves already in order
+- *(array)* DirectCallee::call stays inlined into the lean loops
+- *(collections)* Map/Set forEach with a VM callback walks in the VM
+- *(builtins)* arr.toString() and n.toPrecision(p) served at the call site; toPrecision/toExponential format 3 guard digits, not 30
+- *(call)* a call of a bound VM function calls its target in the VM
+- *(iter)* Map/Set keys/values/entries and for-of/spread over a Map or Set open in the VM
+- *(intl)* localeCompare without locales/options reuses the default collator's settings
+- *(array)* find/findIndex/findLast/findLastIndex/reduce/reduceRight take the lean direct-callee loop
+- *(iter)* array keys()/values()/entries() iterators step and open without the host
+- *(builtins)* concat, fill, at, lastIndexOf, reverse and string at/codePointAt/concat/repeat/lastIndexOf/split('') served at the call site
+- *(jit)* code landed alongside jit_native uses it too
+- *(jit)* code landed alongside the jit_x64 alias uses it too
+- *(jit)* one `jit_x64` cfg alias names the JIT's target condition
+- *(legacy_reach)* don't link the private note_token from public docs
+- *(jit)* sloppy calls go headerless while no code can read f.caller / f.arguments
+- *(jit)* `new Array()` / `new Array(x)` takes the lean construct path (KATAAN_JIT_NEWCOLL)
+- *(vm)* `arr.length = n` with a valid Number length skips the host
+- *(jit)* a.push(x, y, ...) and a.push/pop/shift method reads run in place
+- *(jit)* compiled Map set / Set add insert into an indexed collection in line
+- *(rope)* a short all-ASCII string knows its UTF-16 length from birth
+- *(jit)* an inline Map set after a get of the same key updates the entry the get found
+- *(regexp)* a replace that cannot match answers in the VM, without the host
+- *(jit)* `a === b` of two short Strings compares their rope nodes inline
+- *(call)* a compiled call of a rest-parameter closure enters its native-call entry
+- *(array)* map/forEach/filter/some/every with a compiled callback run a lean loop
+- *(string)* s.substr() takes the direct string call; s[i] of a flat ASCII string skips the general element read
+
 ## [0.0.11](https://github.com/KarpelesLab/kataan/compare/v0.0.10...v0.0.11) - 2026-11-27
 
 ### Added
