@@ -596,6 +596,13 @@ impl Interp {
             out.extend(h.handles.iter().copied());
         }
         out.extend(self.builtin_iter_protos.values().copied());
+        // The pristine realm new realms are copied from: once its cells are
+        // old (it never changes), a minor collection presumes them alive.
+        if let Some(t) = &self.realm_template
+            && (!minor || !t.all_old(&self.realm))
+        {
+            t.roots(out);
+        }
         // `%AbstractModuleSource%` + its prototype: memoized on the interpreter,
         // so they must stay live even after the program drops every reference the
         // host hook handed out.
@@ -640,6 +647,52 @@ impl Interp {
         for t in self.macrotasks.iter() {
             gc_root_timer(t, out);
         }
+    }
+}
+
+impl Interp {
+    /// The references into the realm template's copied cells from outside
+    /// it (test-only; see `realm_template`): from every root the
+    /// interpreter has besides the template, every created realm's roots,
+    /// and every other live cell. A pristine template has none (only its
+    /// shared strings and symbols are reached from outside).
+    #[cfg(test)]
+    pub(crate) fn realm_template_leaks(&mut self) -> Vec<alloc::string::String> {
+        let Some(t) = self.realm_template.take() else {
+            return Vec::new();
+        };
+        let copied = |h: Handle| t.copies(h);
+        let mut leaks = Vec::new();
+        let mut roots = Vec::new();
+        self.gc_roots(&mut roots, false);
+        for r in &self.created_realms {
+            if !r.freed {
+                created_realm_roots(r, false, &mut roots);
+            }
+        }
+        for h in roots {
+            if copied(h) {
+                leaks.push(alloc::format!("root -> {h:?}"));
+            }
+        }
+        self.realm.for_each_edge(|from, to| {
+            if copied(to) && !copied(from) && !t.holds(from) {
+                leaks.push(alloc::format!("{from:?} -> {to:?}"));
+            }
+        });
+        self.realm.for_each_side_edge(|from, to| {
+            if copied(to) && !copied(from) {
+                leaks.push(alloc::format!("side {from:?} -> {to:?}"));
+            }
+        });
+        self.realm_template = Some(t);
+        leaks
+    }
+
+    /// Whether this interpreter holds a realm template.
+    #[cfg(test)]
+    pub(crate) fn has_realm_template(&self) -> bool {
+        self.realm_template.is_some()
     }
 }
 
@@ -709,6 +762,7 @@ fn created_realm_roots(r: &CreatedRealm, minor: bool, out: &mut Vec<Handle>) {
     out.extend(intrinsic_handles(&r.intrinsics));
     out.extend(r.regexp_proto);
     out.extend(r.intl_protos.values().copied());
+    out.extend(r.temporal_protos.iter().copied().flatten());
     out.extend(r.owner);
 }
 

@@ -470,6 +470,12 @@ pub struct Interp {
     /// `ShadowRealm` instance returned to JS stores an index into this vector under a
     /// hidden slot.
     created_realms: Vec<CreatedRealm>,
+    /// The pristine realm new realms are copied from (see
+    /// `realm_template`), made by the first `create_realm_env`; its cells
+    /// are roots while it is kept.
+    realm_template: Option<alloc::boxed::Box<realm_template::RealmTemplate>>,
+    /// The template was refused (see `realm_template`): realms are built.
+    realm_template_refused: bool,
     /// `GetFunctionRealm` side table: maps a callable's raw handle to the index of
     /// the `$262.createRealm()` realm (`created_realms`) it belongs to. A function
     /// *absent* from this map belongs to the main realm. Populated for every
@@ -3305,6 +3311,8 @@ mod gc_tests;
 mod gc_weak_tests;
 mod generator;
 mod host_bytes;
+#[cfg(test)]
+mod realm_template_tests;
 pub use host_bytes::BufferKind;
 mod host_roots;
 mod host_scope;
@@ -3338,6 +3346,7 @@ mod object;
 pub(crate) mod promise;
 #[cfg(feature = "std")]
 pub mod realm_boot;
+pub mod realm_template;
 mod regexp;
 #[cfg(feature = "regex")]
 pub(crate) use regexp::regexp_syntax_message;
@@ -3409,6 +3418,9 @@ struct CreatedRealm {
     /// Freed by a collection (nothing could reach it any more): its slot
     /// holds no values and waits in `Interp::free_realms` for reuse.
     freed: bool,
+    /// The realm's `Temporal` prototypes, by `TemporalKind` (the main
+    /// realm's are `Interp::temporal_protos`).
+    temporal_protos: Vec<Option<Handle>>,
 }
 
 impl CreatedRealm {
@@ -3433,6 +3445,7 @@ impl CreatedRealm {
             owner: None,
             pinned: false,
             freed: false,
+            temporal_protos: Vec::new(),
         }
     }
 
@@ -3589,6 +3602,8 @@ impl Interp {
             output: String::new(),
             global_scope: Scope::root(),
             created_realms: Vec::new(),
+            realm_template: None,
+            realm_template_refused: false,
             fn_realm: alloc::collections::BTreeMap::new(),
             env_realm: alloc::collections::BTreeMap::new(),
             free_realms: Vec::new(),

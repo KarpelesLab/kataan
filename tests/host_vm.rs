@@ -78,3 +78,14 @@ fn vm_realms_fast_paths() {
 fn vm_realm_default_protos() {
     assert_eq!(run("realm_defaults.js"), expected("realm_defaults.js"));
 }
+
+/// Contexts are copies of one pristine realm (`nbexec::realm_template`):
+/// two contexts' built-ins are distinct objects with the same layout, a
+/// change to one context's built-ins (`Array.prototype`, `Object.prototype`,
+/// `Math`, a frozen `Array.prototype`) reaches neither another context nor
+/// one made later, `instanceof` across contexts answers as in Node, and
+/// contexts made after heavy collection work.
+#[test]
+fn vm_contexts_copied_from_a_template() {
+    assert_eq!(run("realm_template.js"), expected("realm_template.js"));
+}

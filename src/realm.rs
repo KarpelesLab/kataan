@@ -34,9 +34,11 @@ pub(crate) mod date_fields;
 mod fn_chain;
 mod forin_cache;
 mod fork;
+mod template;
 pub use fn_chain::FnChain;
 #[cfg(all(feature = "jit", jit_native))]
 pub(crate) use forin_cache::{ForInSite, KeyTable, NO_SLOT};
+pub(crate) use template::CellTemplate;
 mod gen_state;
 mod key_memo;
 mod method_names;

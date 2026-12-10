@@ -15,6 +15,7 @@
 use kataan::nanbox::NanBox;
 use kataan::nbexec::Interp;
 use kataan::nbexec::realm_boot::{BootPolicy, set_thread_boot_policy};
+use kataan::nbexec::realm_template::set_thread_copying;
 use kataan::parser::Parser;
 
 const WALK: &str = r#"
@@ -84,6 +85,41 @@ fn walk(policy: BootPolicy) -> String {
     s
 }
 
+/// The walk run inside the `n`th `ShadowRealm` made: copies of the
+/// interpreter's realm template when `copying` (see
+/// `nbexec::realm_template`), each built by `install_globals` otherwise.
+fn walk_in_shadow_realm(n: usize, copying: bool) -> String {
+    set_thread_boot_policy(Some(BootPolicy::Fresh));
+    set_thread_copying(Some(copying));
+    let src = format!(
+        "var rs = []; for (var i = 0; i < {n}; i++) rs.push(new ShadowRealm()); \
+         rs[{n} - 1].evaluate({})",
+        js_string(WALK)
+    );
+    let program = Box::leak(Box::new(Parser::parse_program(&src).expect("parse")));
+    let mut interp = Interp::new();
+    let v: NanBox = interp.run(program).expect("run");
+    let s = interp.display(v);
+    set_thread_boot_policy(None);
+    set_thread_copying(None);
+    s
+}
+
+/// `s` as a JavaScript string literal.
+fn js_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn golden_path() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/global_graph.txt")
 }
@@ -127,4 +163,36 @@ fn a_template_booted_realm_has_the_pinned_global_graph() {
         return;
     }
     check(&walk(BootPolicy::Template));
+}
+
+/// A created realm copied from the realm template (see
+/// `nbexec::realm_template`) — the first one, and a later one — has the
+/// global graph of one built by `install_globals`.
+#[test]
+fn a_copied_realm_has_the_global_graph_of_a_built_one() {
+    let built = walk_in_shadow_realm(1, false);
+    assert!(built.lines().count() > 3000, "{built}");
+    for n in [1, 3] {
+        let copied = walk_in_shadow_realm(n, true);
+        if copied != built {
+            let first = copied
+                .lines()
+                .zip(built.lines())
+                .position(|(a, b)| a != b)
+                .unwrap_or(0);
+            let around = |s: &str| {
+                s.lines()
+                    .skip(first.saturating_sub(2))
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            panic!(
+                "copy {n} differs from a built realm at line {}:\n--- built\n{}\n--- copied\n{}",
+                first + 1,
+                around(&built),
+                around(&copied),
+            );
+        }
+    }
 }

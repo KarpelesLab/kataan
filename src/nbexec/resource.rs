@@ -12,6 +12,7 @@
 //! Only the classes are provided, so `new DisposableStack()` and its methods work
 //! as first-class values.
 
+use super::realm_template::BuiltRealm;
 use super::*;
 
 /// Hidden internal-slot brand marking a `DisposableStack` instance (and gating
@@ -377,13 +378,101 @@ impl Interp {
     /// so `GetPrototypeFromConstructor` picks the *newTarget's* realm's intrinsic)
     /// is intentionally left for a follow-up.
     /// Builds a fresh, genuinely distinct realm environment (its own
-    /// `install_globals` populating a brand-new root scope, so its intrinsics are
-    /// separate heap cells from every other realm's), records it in
-    /// `created_realms`, and returns its index. The active realm's environment
-    /// (scope, `globalThis`, intrinsic prototype pointers) is saved and restored,
-    /// so the caller keeps running in its original realm. Shared by
-    /// `$262.createRealm` and `$262.agent.start` (each worker gets its own realm).
+    /// intrinsics, separate heap cells from every other realm's), records it
+    /// in `created_realms`, and returns its index. The realm is a copy of
+    /// this interpreter's pristine template realm (`realm_template`), made
+    /// on first use; it is built by `install_globals` when the template is
+    /// off or refused. The active realm's environment (scope, `globalThis`,
+    /// intrinsic prototype pointers) is left as it was, so the caller keeps
+    /// running in its original realm. Shared by `$262.createRealm`,
+    /// `ShadowRealm`, `node:vm` contexts and `$262.agent.start` (each worker
+    /// gets its own realm).
     pub(crate) fn create_realm_env(&mut self) -> usize {
+        // From now on bytecode-VM host calls check whose realm they run in.
+        self.realm.multi_realm = true;
+        let built = match self.realm_from_template() {
+            Some(b) => b,
+            None => self.build_realm(),
+        };
+        let BuiltRealm {
+            global_scope: new_global_scope,
+            global_this: new_global_this,
+            intrinsics: new_intrinsics,
+            regexp_proto: new_regexp_proto,
+            intl_protos: new_intl_protos,
+            temporal_protos: new_temporal_protos,
+            fns: built_fns,
+            fns_known: built_known,
+            mark: _,
+        } = built;
+        let mut fresh = CreatedRealm::new(
+            new_global_scope,
+            new_global_this,
+            new_intrinsics,
+            new_regexp_proto,
+            new_intl_protos,
+        );
+        fresh.temporal_protos = new_temporal_protos;
+        // (A slot a collection freed is reused: nothing names it any more.)
+        let idx = match self.free_realms.pop() {
+            Some(i) if i < self.created_realms.len() => {
+                self.created_realms[i] = fresh;
+                i
+            }
+            _ => {
+                self.created_realms.push(fresh);
+                self.created_realms.len() - 1
+            }
+        };
+        // A realm is freed only by a full collection: its weight counts
+        // towards bringing one about.
+        self.realm
+            .adjust_external_memory(super::gc::REALM_EXTERNAL_BYTES as isize);
+        self.realm.realms_made = self.realm.realms_made.wrapping_add(1);
+        // (Its intrinsics name it: entering it makes it the running realm.)
+        self.created_realms[idx].intrinsics.realm =
+            u32::try_from(idx + 1).unwrap_or(crate::realm::Realm::REALM_BUILDING);
+        // Its default-prototype records (`Realm::realm_defaults`): a
+        // closure, array or collection it makes needs no explicit link; one
+        // that lives keeps it alive through its global object.
+        if let (Some(fp), Some(ap), Some(g)) = (
+            new_intrinsics.function_proto,
+            new_intrinsics.array_proto,
+            new_global_this.as_handle().map(Handle::from_raw),
+        ) {
+            self.realm.set_realm_defaults(idx + 1, Some((fp, ap, g)));
+        }
+        // `GetFunctionRealm` tagging: every function the build made (its
+        // `Object`/`Function`/`Array`/… constructors AND their prototype
+        // methods / accessor getters+setters / static methods, each a distinct
+        // heap cell from every other realm's) belongs to realm `idx`, and so
+        // does its `%Function.prototype%` (itself callable). Recording them
+        // lets `GetPrototypeFromConstructor` pick *this* realm's intrinsic
+        // default for a cross-realm `newTarget`, lets a cross-realm intrinsic
+        // method throw *this* realm's `%TypeError%` (see `make_error`), and
+        // lets `ArraySpeciesCreate` recognize `realmC.[[%Array%]]`.
+        if !built_known {
+            // (A collection swept during the build: its allocations are no
+            // longer told apart. Never seen — the build runs no code — but
+            // then the functions its global reaches are found by a walk.)
+            self.tag_realm_fns_by_walk(new_global_this, idx);
+        }
+        for raw in built_fns
+            .into_iter()
+            .chain(new_intrinsics.function_proto.map(Handle::to_raw))
+        {
+            if self.is_callable(Handle::from_raw(raw)) {
+                self.note_fn_realm_once(raw, idx);
+            }
+        }
+        idx
+    }
+
+    /// Builds a realm's global environment and intrinsics with
+    /// `install_globals` into a brand-new root scope (so its intrinsics are
+    /// distinct heap cells from every other realm's), saving and restoring
+    /// the active realm's environment around it.
+    pub(super) fn build_realm(&mut self) -> BuiltRealm {
         // Save the active realm's environment.
         let saved_current = self.current.clone();
         let saved_global_scope = self.global_scope.clone();
@@ -450,9 +539,14 @@ impl Interp {
             .set_running_realm(crate::realm::Realm::REALM_BUILDING);
         // (What the build allocates is told by the heap's allocation mark.)
         let mark = self.realm.alloc_mark();
+        // (`install_globals` records the realm's `Temporal` prototypes on
+        // the interpreter: the active realm's are kept aside.)
+        let saved_temporal_protos = core::mem::take(&mut self.temporal_protos);
         self.install_globals();
-        let mut built_fns = Vec::new();
-        let built_known = self.realm.functions_since(mark, &mut built_fns);
+        let mut fns = Vec::new();
+        let fns_known = self.realm.functions_since(mark, &mut fns);
+        let new_temporal_protos =
+            core::mem::replace(&mut self.temporal_protos, saved_temporal_protos);
         self.release_env(held);
         if self.own_stack {
             self.drop_proto_stack();
@@ -486,66 +580,17 @@ impl Interp {
         self.promise_intrinsics = saved_promise_intrinsics;
         self.realm.restore_intrinsics(saved_intrinsics);
 
-        let fresh = CreatedRealm::new(
-            new_global_scope,
-            new_global_this,
-            new_intrinsics,
-            new_regexp_proto,
-            new_intl_protos,
-        );
-        // (A slot a collection freed is reused: nothing names it any more.)
-        let idx = match self.free_realms.pop() {
-            Some(i) if i < self.created_realms.len() => {
-                self.created_realms[i] = fresh;
-                i
-            }
-            _ => {
-                self.created_realms.push(fresh);
-                self.created_realms.len() - 1
-            }
-        };
-        // A realm is freed only by a full collection: its weight counts
-        // towards bringing one about.
-        self.realm
-            .adjust_external_memory(super::gc::REALM_EXTERNAL_BYTES as isize);
-        self.realm.realms_made = self.realm.realms_made.wrapping_add(1);
-        // (Its intrinsics name it: entering it makes it the running realm.)
-        self.created_realms[idx].intrinsics.realm =
-            u32::try_from(idx + 1).unwrap_or(crate::realm::Realm::REALM_BUILDING);
-        // Its default-prototype records (`Realm::realm_defaults`): a
-        // closure, array or collection it makes needs no explicit link; one
-        // that lives keeps it alive through its global object.
-        if let (Some(fp), Some(ap), Some(g)) = (
-            new_intrinsics.function_proto,
-            new_intrinsics.array_proto,
-            new_global_this.as_handle().map(Handle::from_raw),
-        ) {
-            self.realm.set_realm_defaults(idx + 1, Some((fp, ap, g)));
+        BuiltRealm {
+            global_scope: new_global_scope,
+            global_this: new_global_this,
+            intrinsics: new_intrinsics,
+            regexp_proto: new_regexp_proto,
+            intl_protos: new_intl_protos,
+            temporal_protos: new_temporal_protos,
+            fns,
+            fns_known,
+            mark,
         }
-        // `GetFunctionRealm` tagging: every function the build made (its
-        // `Object`/`Function`/`Array`/… constructors AND their prototype
-        // methods / accessor getters+setters / static methods, each a distinct
-        // heap cell from every other realm's) belongs to realm `idx`, and so
-        // does its `%Function.prototype%` (itself callable). Recording them
-        // lets `GetPrototypeFromConstructor` pick *this* realm's intrinsic
-        // default for a cross-realm `newTarget`, lets a cross-realm intrinsic
-        // method throw *this* realm's `%TypeError%` (see `make_error`), and
-        // lets `ArraySpeciesCreate` recognize `realmC.[[%Array%]]`.
-        if !built_known {
-            // (A collection swept during the build: its allocations are no
-            // longer told apart. Never seen — the build runs no code — but
-            // then the functions its global reaches are found by a walk.)
-            self.tag_realm_fns_by_walk(new_global_this, idx);
-        }
-        for raw in built_fns
-            .into_iter()
-            .chain(new_intrinsics.function_proto.map(Handle::to_raw))
-        {
-            if self.is_callable(Handle::from_raw(raw)) {
-                self.note_fn_realm_once(raw, idx);
-            }
-        }
-        idx
     }
 
     /// Tags the callables reachable from the realm `idx`'s global object

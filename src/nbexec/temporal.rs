@@ -260,7 +260,12 @@ impl Interp {
     /// The intrinsic `Temporal.<Type>.prototype`, if installed.
     #[allow(dead_code)] // used by per-type construct logic as it lands
     pub(crate) fn temporal_proto(&self, kind: TemporalKind) -> Option<Handle> {
-        self.temporal_protos.get(kind as usize).copied().flatten()
+        // (A created realm's own, while it runs.)
+        let protos = match self.cur_realm.and_then(|i| self.created_realms.get(i)) {
+            Some(r) => &r.temporal_protos,
+            None => &self.temporal_protos,
+        };
+        protos.get(kind as usize).copied().flatten()
     }
 
     /// The object branch of `ToTemporalCalendarSlotValue`: if `v` is a

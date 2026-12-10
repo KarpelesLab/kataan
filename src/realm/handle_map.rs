@@ -259,7 +259,6 @@ impl<V: Copy> HandleKeyedMap<V> {
     }
 
     /// The entries, in table order.
-    #[cfg(test)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&u64, &V)> {
         self.index.iter().flatten().map(|(k, v)| (k, v))
     }

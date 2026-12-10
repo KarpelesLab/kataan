@@ -1,0 +1,31 @@
+distinct built-ins 26 of 26
+Object.prototype true true
+Array.prototype true true
+Function.prototype true true
+Array.prototype.push true true
+Map.prototype.get true true
+Promise.prototype.then true true
+String.prototype.slice true true
+Object.prototype.toString true true
+Math.max true true
+JSON.stringify true true
+Intl.NumberFormat.prototype true true
+same layout true
+names push1
+ctor link true
+in a 42 patched a patched undefined
+in b undefined 1 undefined 2 function
+in c undefined 1 undefined 2 function
+main undefined 1 undefined 2 function
+frozen in b true true
+frozen in d false false
+array false true true false
+object false true
+error false false true true
+function false true
+map false true 2
+sandbox value in b false true
+string tags [object Array] [object Error] [object Map]
+after collection 50 of 50
+late context 1-2-3 function undefined
+copy runs 8 | 1+2 | 2 | function | b | {"a":[1]} | 1,234.5 | 1,2,3 | AsyncFunction | async

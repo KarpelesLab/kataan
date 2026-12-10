@@ -206,6 +206,9 @@ impl Interp {
             output: _,
             global_scope,
             created_realms,
+            // (Refused below while a realm was made: no template then.)
+            realm_template: _,
+            realm_template_refused: _,
             fn_realm,
             env_realm,
             free_realms: _,
