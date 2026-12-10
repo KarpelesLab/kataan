@@ -62,6 +62,14 @@ const ma = [];
 for (let i = 0; i < 1000; i++) ma.push(i);
 console.log('main pushes:', ca.pushed, ca.length, ma.pushed, ma.length);
 
+// Main's in-place mutators on a context's array keep its prototype.
+const sa = own('[1, 2, 3, 4, 5]');
+Array.prototype.splice.call(sa, 0, 2);
+Array.prototype.unshift.call(sa, 0);
+const sb = sa.splice(0, 1);
+console.log('spliced:', sa.length, Object.getPrototypeOf(sa) === own('Array.prototype'),
+  sb.constructor === own('Array'), sa.constructor === own('Array'));
+
 // A context's objects outlive it, while many more contexts come and go.
 const keep = [];
 for (let k = 0; k < 300; k++) {

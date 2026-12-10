@@ -937,6 +937,12 @@ impl ArrayElems {
         self.proto_set = ARRAY_PROTO_SET;
     }
 
+    /// Gives the array back the `[[Prototype]]` record `tag` it had (see
+    /// [`proto_tag`](Self::proto_tag)), after its elements were replaced.
+    pub fn restore_proto_tag(&mut self, tag: u8) {
+        self.proto_set = tag;
+    }
+
     /// Records that the array's `[[Prototype]]` is the default of the
     /// created realm tagged `tag` (`Realm::realm_tag`).
     pub fn set_realm_tag(&mut self, tag: u8) {

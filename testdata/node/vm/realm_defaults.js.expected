@@ -1,5 +1,6 @@
 in the context: true true true true true true 1000 1000 7 5 286 2000 1000
 seen from main: false true false true false true true false true false true true
 main pushes: 1000 1002 undefined 1000
+spliced: 3 true true true
 kept: 300
 many: 300

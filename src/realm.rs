@@ -2468,6 +2468,7 @@ impl Realm {
     /// record there. `None` when a new array needs an explicit link.
     #[must_use]
     #[inline]
+    #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
     pub(crate) fn running_array_default(&self) -> Option<Handle> {
         if !self.in_created_realm {
             return self.root_array_proto;
@@ -2523,6 +2524,7 @@ impl Realm {
     /// (`is_set` false) or `Set` made by its default constructor, once
     /// recorded.
     #[must_use]
+    #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
     pub(crate) fn running_coll_default(&self, is_set: bool) -> Option<Handle> {
         self.coll_default_of_tag(self.jit_coll_tag, is_set)
             .map(|(_, p)| p)
@@ -8797,15 +8799,14 @@ impl Realm {
             Some(a) => {
                 // The sticky flags describe the array, not its elements: an
                 // explicitly set `[[Prototype]]` (a subclass instance) must
-                // stay visible to the fast paths that trust them.
-                let (side, proto_set) = (a.has_side_state(), a.has_proto_set());
+                // stay visible to the fast paths that trust them, and a
+                // created realm's array keeps its realm's record.
+                let (side, tag) = (a.has_side_state(), a.proto_tag());
                 *a = elems.into();
                 if side {
                     a.mark_side_state();
                 }
-                if proto_set {
-                    a.mark_proto_set();
-                }
+                a.restore_proto_tag(tag);
                 true
             }
             None => false,
