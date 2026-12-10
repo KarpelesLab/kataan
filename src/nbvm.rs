@@ -1811,7 +1811,7 @@ pub trait VmHost {
     /// The `$262.createRealm()` realm the function `f` was tagged with (see
     /// [`VmHost::tag_fn_realm`]) when that realm is numbered past the
     /// realm's per-slot table (`Realm::created_fns`, which records the
-    /// others and which the VM reads itself: [`vm_fn_realm_index`]). Must
+    /// others and which the VM reads itself, `vm_fn_realm_index`). Must
     /// not touch the realm.
     fn fn_realm_index(&self, f: NanBox) -> Option<usize>;
     /// Makes the fresh VM closure `f` an object of realm `idx`: tagged, and
