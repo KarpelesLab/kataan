@@ -103,7 +103,7 @@ fn plain_prologue(ops: &[Op]) -> Option<usize> {
                 Op::BindThis { .. } | Op::LoadConst { .. } | Op::Move { .. }
             )
         })
-        .filter(|&i| matches!(ops[i], Op::GeneratorStart))
+        .filter(|&i| matches!(ops[i], Op::GeneratorStart { .. }))
 }
 
 /// `f(...args)` from compiled code (`Op::CallValue`, `this` undefined) when
@@ -212,6 +212,11 @@ pub(super) fn create(
             // (Nothing else is in a plain prologue: see `start`.)
             _ => {}
         }
+    }
+    // The start keeps no dead register, as its op's arm leaves it
+    // (`suspend_live`).
+    if let Some(Op::GeneratorStart { dead }) = proto.ops.get(start) {
+        dead.clear(&mut w, &proto.ops);
     }
     Some(super::make_generator(
         ctx,

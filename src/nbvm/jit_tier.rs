@@ -1207,8 +1207,9 @@ pub(crate) fn jit_helper_suspend(
             dead.clear_known(regs);
             NanBox::jit_exit_bits()
         }
-        Op::GeneratorStart => {
+        Op::GeneratorStart { dead } => {
             ctx.jit_rt.suspended = Suspension::new(pc + 1, NanBox::undefined(), 0);
+            dead.clear_known(regs);
             NanBox::jit_exit_bits()
         }
         Op::YieldDelegate {

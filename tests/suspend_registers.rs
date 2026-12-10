@@ -7,8 +7,8 @@
 //!
 //! Every fixture runs in each execution tier (`KATAAN_JIT=0`, `eager` and
 //! the default), plain and under the collector's stress settings
-//! (`KATAAN_GC_VERIFY=panic KATAAN_GC_THRESHOLD=256`); the expression
-//! fixtures also with `KATAAN_SUSPEND_POISON=1`, which clears to a
+//! (`KATAAN_GC_VERIFY=panic KATAAN_GC_THRESHOLD=256`); the expression and
+//! inlining fixtures also with `KATAAN_SUSPEND_POISON=1`, which clears to a
 //! sentinel no correct code reads (a wrongly cleared register then shows).
 #![cfg(feature = "cli")]
 
@@ -96,4 +96,18 @@ fn values_live_across_await_survive() {
 #[test]
 fn values_live_across_yield_survive() {
     check("yield_exprs.js", true);
+}
+
+/// Hot generator, async and async generator bodies whose small callees the
+/// compiled tier inlines (a sub-window of registers above the body's own,
+/// kept with a compiled generator's register file between resumptions):
+/// what only an inlined callee's register held is collected while the frame
+/// is suspended, and values computed by inlined calls survive every
+/// resumption. A generator's start clears the dead temporaries of its
+/// prologue (a default parameter's, a destructured parameter's) and keeps
+/// what its body reads (parameters, `arguments`, `this`, captures), also on
+/// the generator creation fast path.
+#[test]
+fn inlined_calls_and_generator_start() {
+    check("inlined.js", true);
 }

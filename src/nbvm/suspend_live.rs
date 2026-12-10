@@ -1,7 +1,7 @@
 //! The registers a suspended generator or async frame no longer needs.
 //!
-//! A frame suspended at an `await`, a `yield` or a `yield*` step keeps its
-//! whole register file until it resumes — the dead temporaries among it
+//! A frame suspended at an `await`, a `yield`, a `yield*` step or a
+//! generator's start keeps its whole register file until it resumes — the dead temporaries among it
 //! too: a finished call's arguments, a spent destructuring source, the
 //! previous loop iteration's values. Those kept garbage alive for as long as
 //! the frame stayed suspended (`fr.register({}, k); await …` never saw its
@@ -12,8 +12,10 @@
 //! reads before writing, and that may hold a heap reference at the
 //! suspension. Every tier clears them to `undefined` as the frame
 //! suspends — the interpreter's arm, the compiled code's suspension helper
-//! (both backends) and the x86-64 body's in-line suspension — after
-//! taking what the op yields or awaits.
+//! (both backends), the x86-64 body's in-line suspension and the
+//! generator creation fast path (`gen_fast::create`, a start) — after
+//! taking what the op yields or awaits. A compiled body's copy of the
+//! bytecode also clears the sub-window its inlined calls run in ([`widen`]).
 //!
 //! **Soundness** is a backward register liveness over the body (computed
 //! here, `annotate`), which may only over-approximate what is live:
@@ -25,7 +27,8 @@
 //! - the control flow is the body's: `Jump` and `JumpIfFalse` targets, the
 //!   fall-through of every other op but a `Return` or a throw, and a
 //!   suspension's resumption (`pc + 1`, or the `yield*` step itself, which
-//!   runs again); every handler's catch entry is live *everywhere* (its
+//!   runs again; a generator's first `next()` continues after its start, a
+//!   `return()` or `throw()` there runs none of the body); every handler's catch entry is live *everywhere* (its
 //!   live-in is added to every op's, never killed: an op may throw before
 //!   its write), so no handler stack shape needs knowing;
 //! - a resumption lands the sent or awaited value in the op's destination
@@ -48,29 +51,102 @@
 //! constant, a boolean or a `typeof` name holds none, a `Move` copies the
 //! fact, a suspension's clears remove what they cleared), so straight-line
 //! code clears each temporary once, and a loop's suspension the temporaries
-//! of one iteration. The sets are stored as ranges. A body too large for the
+//! of one iteration. A set is stored as the list of its registers in short
+//! runs (a store each) and its long runs (a fill each), with the value it
+//! clears to ([`Clears`]): a range's fill costs ~30 instructions to set up
+//! where most sets are a few scattered registers. A body too large for the
 //! analysis (`MAX_BITS`) clears nothing; `KATAAN_SUSPEND_CLEAR=0` turns the
 //! clearing off.
 
 use super::{Op, Reg};
 use crate::nanbox::NanBox;
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// A clear set's ranges, if any.
-type Ranges = Option<Rc<[(Reg, Reg)]>>;
+/// A clear set, if any.
+type Ranges = Option<Rc<Clears>>;
 
-/// The registers a suspension clears, as half-open ranges `[start, end)`,
-/// worked out on first use (see the module docs). The default clears
-/// nothing: an op of a body `annotate` did not see (or one too large).
+/// The shortest run of registers a suspension clears as a range (a shorter
+/// one is cleared register by register: a range's fill costs ~30
+/// instructions to set up, a single store ~7).
+const LONG_RUN: usize = 16;
+
+/// A suspension's clear set, as [`DeadRegs::clear`] runs it.
+#[derive(Debug)]
+pub struct Clears {
+    /// What it clears to ([`fill_value`], read when the set was made).
+    fill: NanBox,
+    /// The registers of its runs shorter than [`LONG_RUN`], one by one.
+    short: Box<[Reg]>,
+    /// Its runs of at least [`LONG_RUN`] registers, `[start, end)`.
+    long: Box<[(Reg, Reg)]>,
+    /// All of it as half-open ranges (the compiled tiers' in-line stores).
+    ranges: Box<[(Reg, Reg)]>,
+}
+
+impl Clears {
+    /// The set of `ranges` (none when empty).
+    fn of(ranges: Vec<(Reg, Reg)>) -> Ranges {
+        if ranges.is_empty() {
+            return None;
+        }
+        let mut short = Vec::new();
+        let mut long = Vec::new();
+        for &(a, b) in &ranges {
+            if usize::from(b.saturating_sub(a)) >= LONG_RUN {
+                long.push((a, b));
+            } else {
+                short.extend(a..b);
+            }
+        }
+        Some(Rc::new(Clears {
+            fill: fill_value(),
+            short: short.into(),
+            long: long.into(),
+            ranges: ranges.into(),
+        }))
+    }
+
+    /// Sets every register it names to its fill (any outside `regs`
+    /// skipped). Out of line: the interpreter's dispatch loop only calls it.
+    #[inline(never)]
+    fn clear(&self, regs: &mut [NanBox]) {
+        let v = self.fill;
+        for &r in &self.short {
+            if let Some(slot) = regs.get_mut(r as usize) {
+                *slot = v;
+            }
+        }
+        if !self.long.is_empty() {
+            self.clear_long(regs);
+        }
+    }
+
+    /// [`Self::clear`]'s long runs (rare: a large straight-line body's).
+    #[cold]
+    #[inline(never)]
+    fn clear_long(&self, regs: &mut [NanBox]) {
+        for &(a, b) in &self.long {
+            let end = (b as usize).min(regs.len());
+            if let Some(s) = regs.get_mut(a as usize..end) {
+                s.fill(self.fill);
+            }
+        }
+    }
+}
+
+/// The registers a suspension clears, worked out on first use (see the
+/// module docs). The default clears nothing: an op of a body `annotate` did
+/// not see (or one too large).
 #[derive(Clone, Debug, Default)]
 pub struct DeadRegs {
     /// The body's register count (`0`: nothing is ever cleared).
     n_regs: u32,
     /// Its call's inputs: parameters, captures and `this`.
     n_inputs: u32,
-    /// The ranges, once worked out (`None`: none).
+    /// The set, once worked out (`None`: none).
     set: core::cell::OnceCell<Ranges>,
 }
 
@@ -78,7 +154,10 @@ impl DeadRegs {
     /// The ranges, if worked out ([`ensure`]); else none.
     #[must_use]
     pub fn ranges(&self) -> &[(Reg, Reg)] {
-        self.set.get().and_then(Option::as_deref).unwrap_or(&[])
+        self.set
+            .get()
+            .and_then(Option::as_deref)
+            .map_or(&[], |c| &c.ranges)
     }
 
     /// Whether it clears nothing (or is not worked out).
@@ -90,17 +169,33 @@ impl DeadRegs {
     /// Sets every register it names to `undefined` ([`fill_value`]; any
     /// outside `regs` skipped), working the sets of `body` — the function's
     /// own bytecode, holding this op — out first if they are not yet.
-    #[inline(never)]
+    #[inline(always)]
     pub fn clear(&self, regs: &mut [NanBox], body: &[Op]) {
-        if self.n_regs == 0 {
+        match self.set.get() {
+            Some(Some(c)) => c.clear(regs),
+            Some(None) => {}
+            None => self.clear_first(regs, body),
+        }
+    }
+
+    /// [`Self::clear`] of a set not worked out yet (or of an op that clears
+    /// nothing).
+    #[cold]
+    #[inline(never)]
+    fn clear_first(&self, regs: &mut [NanBox], body: &[Op]) {
+        // (Only from the op's own body: a one-op frame of a compiled body's
+        // op handed back is no body to analyze — and a compiled body's
+        // copies are worked out before they are made, `ensure`.)
+        let me = core::ptr::from_ref(self).cast::<u8>();
+        let range = body.as_ptr_range();
+        if self.n_regs == 0
+            || body.len() < 2
+            || !(range.start.cast::<u8>() <= me && me < range.end.cast::<u8>())
+        {
             return;
         }
-        let rs = match self.set.get() {
-            Some(rs) => rs,
-            None => self.work_out(body),
-        };
-        if let Some(rs) = rs {
-            clear_ranges(rs, regs);
+        if let Some(c) = self.work_out(body) {
+            c.clear(regs);
         }
     }
 
@@ -108,8 +203,8 @@ impl DeadRegs {
     /// copy, see [`ensure`]); nothing otherwise.
     #[inline]
     pub fn clear_known(&self, regs: &mut [NanBox]) {
-        if let Some(Some(rs)) = self.set.get() {
-            clear_ranges(rs, regs);
+        if let Some(Some(c)) = self.set.get() {
+            c.clear(regs);
         }
     }
 
@@ -121,8 +216,13 @@ impl DeadRegs {
         self.set.get_or_init(|| None)
     }
 
-    /// The ranges of the set registers of `bits` (one bit per register).
+    /// The set of the set registers of `bits` (one bit per register).
     fn from_bits(bits: &[u64], n_regs: usize) -> Ranges {
+        Clears::of(Self::bit_ranges(bits, n_regs))
+    }
+
+    /// The half-open ranges of the set registers of `bits`.
+    fn bit_ranges(bits: &[u64], n_regs: usize) -> Vec<(Reg, Reg)> {
         let mut out: Vec<(Reg, Reg)> = Vec::new();
         // The first set bit at or after `r`, and the first clear one (both
         // `n_regs` past the end), a word at a time.
@@ -153,7 +253,7 @@ impl DeadRegs {
                 out.push((a, b));
             }
         }
-        (!out.is_empty()).then(|| out.into())
+        out
     }
 }
 
@@ -167,19 +267,6 @@ fn enabled() -> bool {
     }
     #[cfg(not(feature = "std"))]
     true
-}
-
-/// [`DeadRegs::clear`]'s work, kept out of line (out of the interpreter's
-/// dispatch loop).
-#[inline(never)]
-fn clear_ranges(rs: &[(Reg, Reg)], regs: &mut [NanBox]) {
-    let v = fill_value();
-    for &(a, b) in rs {
-        let end = (b as usize).min(regs.len());
-        if let Some(s) = regs.get_mut(a as usize..end) {
-            s.fill(v);
-        }
-    }
 }
 
 /// What a suspension clears a dead register to: `undefined`, or — with
@@ -208,7 +295,10 @@ const MAX_BITS: usize = 1 << 25;
 /// Whether `op` suspends the frame, and where its resumption continues.
 fn resume_pc(op: &Op, pc: usize) -> Option<usize> {
     match op {
-        Op::Await { .. } | Op::Yield { .. } | Op::YieldResume { .. } => Some(pc + 1),
+        Op::Await { .. }
+        | Op::Yield { .. }
+        | Op::YieldResume { .. }
+        | Op::GeneratorStart { .. } => Some(pc + 1),
         // A `yield*` step runs again on resumption.
         Op::YieldDelegate { .. } => Some(pc),
         _ => None,
@@ -221,7 +311,8 @@ fn dead_of(op: &Op) -> Option<&DeadRegs> {
         Op::Await { dead, .. }
         | Op::Yield { dead, .. }
         | Op::YieldResume { dead, .. }
-        | Op::YieldDelegate { dead, .. } => Some(dead),
+        | Op::YieldDelegate { dead, .. }
+        | Op::GeneratorStart { dead } => Some(dead),
         _ => None,
     }
 }
@@ -232,7 +323,8 @@ fn dead_slot(op: &mut Op) -> Option<&mut DeadRegs> {
         Op::Await { dead, .. }
         | Op::Yield { dead, .. }
         | Op::YieldResume { dead, .. }
-        | Op::YieldDelegate { dead, .. } => Some(dead),
+        | Op::YieldDelegate { dead, .. }
+        | Op::GeneratorStart { dead } => Some(dead),
         _ => None,
     }
 }
@@ -530,6 +622,73 @@ pub fn ensure(body: &[Op]) {
         .find(|d| d.n_regs != 0 && d.set.get().is_none())
     {
         fill(body, d.n_regs as usize, d.n_inputs as usize);
+    }
+}
+
+/// Widens the [`DeadRegs`] of the suspension ops of a compiled body's copy
+/// of a generator's or async function's bytecode — `ops`, over `n_regs`
+/// registers: the function's own `base` (whose sets [`ensure`] worked out
+/// before the copy) and above them the sub-window the compiled tier's
+/// inlined calls run in (`crate::jit::inline`) — to the sub-window's
+/// registers that may hold a heap reference.
+///
+/// The whole sub-window is dead at every suspension: no callee that
+/// suspends is inlined (an async or generator body never is), so every
+/// suspension op of the copy is the function's own, outside any inlined
+/// activation; and an inlined activation reads none of its registers before
+/// writing it (its window starts as a call's does, its scratch registers
+/// are written before they are read, within the site), so no value from
+/// before a suspension is read after it. Of those, only a register some op
+/// of the copy may write a heap reference to needs clearing (a register
+/// only ever written a primitive keeps nothing alive): `fwd_kind`, taken
+/// flow-insensitively (a body's suspension may follow any of its ops, and a
+/// compiled generator's register file — kept at the body's size between
+/// resumptions, `nbvm::gen_fast` — may have come from any earlier run).
+///
+/// Ops not annotated (`KATAAN_SUSPEND_CLEAR=0`) are left as they are.
+pub fn widen(ops: &mut [Op], base: usize, n_regs: usize) {
+    if n_regs <= base || n_regs > usize::from(Reg::MAX) {
+        return;
+    }
+    let Ok(nr) = u32::try_from(n_regs) else {
+        return;
+    };
+    let mut bits = vec![0u64; n_regs.div_ceil(64)];
+    let (mut d, mut u) = (Vec::new(), Vec::new());
+    for op in ops.iter() {
+        access(op, &mut d, &mut u);
+        let written: &[Reg] = match fwd_kind(op, &d, &u) {
+            Fwd::Reads | Fwd::Prim => &[],
+            Fwd::Move | Fwd::Defs => &d,
+            Fwd::Any => {
+                d.extend_from_slice(&u);
+                &d
+            }
+        };
+        for &r in written {
+            if (r as usize) >= base {
+                set(&mut bits, r, n_regs);
+            }
+        }
+    }
+    let window = DeadRegs::bit_ranges(&bits, n_regs);
+    if window.is_empty() {
+        return;
+    }
+    for op in ops.iter_mut() {
+        let Some(dead) = dead_slot(op) else {
+            continue;
+        };
+        if dead.n_regs == 0 {
+            continue;
+        }
+        let mut rs: Vec<(Reg, Reg)> = dead.ranges().to_vec();
+        rs.extend_from_slice(&window);
+        *dead = DeadRegs {
+            n_regs: nr,
+            n_inputs: dead.n_inputs,
+            set: core::cell::OnceCell::from(Clears::of(rs)),
+        };
     }
 }
 
@@ -904,6 +1063,118 @@ mod tests {
         };
         // (The catch register is written by the throw: dead here.)
         assert_eq!(dead.ranges(), &[(3, 4)]);
+    }
+
+    /// A generator's start clears a dead parameter and a prologue
+    /// temporary; a parameter read after it and `this` stay.
+    #[test]
+    fn generator_start_clears_dead_inputs() {
+        // r0, r1 parameters, r2 `this`, r3 a prologue temporary.
+        let mut ops = alloc::vec![
+            Op::NewObject { dst: 3 },
+            Op::Move { dst: 4, src: 3 },
+            Op::GeneratorStart {
+                dead: DeadRegs::default()
+            },
+            Op::Yield {
+                dst: 5,
+                src: 1,
+                dead: DeadRegs::default()
+            },
+            Op::Return { src: 5 },
+        ];
+        annotate(&mut ops, 6, 3, false, true);
+        ensure(&ops);
+        let Op::GeneratorStart { dead } = &ops[2] else {
+            unreachable!()
+        };
+        // (`r0` is never read; `r4` holds what `r3` does.)
+        assert_eq!(dead.ranges(), &[(0, 1), (3, 5)]);
+        let Op::Yield { dead, .. } = &ops[3] else {
+            unreachable!()
+        };
+        // (The parameter it yields is dead after it.)
+        assert_eq!(dead.ranges(), &[(1, 2)]);
+    }
+
+    /// A set's short runs are cleared register by register, its long runs
+    /// filled; registers past the file are skipped.
+    #[test]
+    fn clears_short_and_long_runs() {
+        let set =
+            Clears::of(alloc::vec![(1, 3), (5, 5 + LONG_RUN as Reg), (40, 41)]).expect("a set");
+        assert_eq!(&*set.short, &[1, 2, 40]);
+        assert_eq!(&*set.long, &[(5, 5 + LONG_RUN as Reg)]);
+        let mut regs = alloc::vec![NanBox::number(7.0); 30];
+        set.clear(&mut regs);
+        let fill = fill_value();
+        for (r, v) in regs.iter().enumerate() {
+            let cleared = (1..3).contains(&r) || (5..5 + LONG_RUN).contains(&r);
+            assert_eq!(v.to_bits() == fill.to_bits(), cleared, "register {r}");
+        }
+        assert!(Clears::of(Vec::new()).is_none());
+    }
+
+    /// A compiled copy's sub-window (registers from `base` up): the ones an
+    /// op may write a heap reference to join every suspension's set; one
+    /// only ever written a primitive does not.
+    #[test]
+    fn widen_adds_the_inlined_sub_window() {
+        // Own registers r0..r3 (r0 `this`); the sub-window r3..r6.
+        let mut ops = alloc::vec![
+            Op::NewObject { dst: 1 },
+            Op::LoadConst {
+                dst: 3,
+                value: NanBox::number(1.0)
+            },
+            Op::NewArray { dst: 4, len: 0 },
+            Op::Move { dst: 5, src: 4 },
+            Op::Await {
+                dst: 2,
+                src: 1,
+                dead: DeadRegs::default()
+            },
+            Op::Return { src: 2 },
+        ];
+        annotate(&mut ops, 3, 1, true, false);
+        ensure(&ops);
+        let Op::Await { dead, .. } = &ops[4] else {
+            unreachable!()
+        };
+        assert_eq!(dead.ranges(), &[(1, 2)]);
+        widen(&mut ops, 3, 6);
+        let Op::Await { dead, .. } = &ops[4] else {
+            unreachable!()
+        };
+        assert_eq!(dead.ranges(), &[(1, 2), (4, 6)]);
+    }
+
+    /// A set is worked out only from the body holding its op: a one-op
+    /// frame of a copied op clears nothing.
+    #[test]
+    fn a_foreign_body_works_nothing_out() {
+        let mut ops = alloc::vec![
+            Op::NewObject { dst: 1 },
+            Op::Await {
+                dst: 2,
+                src: 1,
+                dead: DeadRegs::default()
+            },
+            Op::Return { src: 1 },
+        ];
+        annotate(&mut ops, 3, 1, true, false);
+        let one = [ops[1].clone()];
+        let mut regs = alloc::vec![NanBox::number(7.0); 3];
+        let Op::Await { dead, .. } = &one[0] else {
+            unreachable!()
+        };
+        dead.clear(&mut regs, &one);
+        dead.clear(&mut regs, &ops);
+        assert!(
+            regs.iter()
+                .all(|v| v.to_bits() == NanBox::number(7.0).to_bits())
+        );
+        assert!(dead.set.get().is_none());
     }
 
     /// A loop: a value carried around the back-edge stays live; the

@@ -359,7 +359,7 @@ pub(crate) fn refusal(ops: &[Op], is_async: bool, is_generator: bool) -> Option<
             op if suspends(op, is_async, is_generator) => continue,
             Op::Yield { .. }
             | Op::Await { .. }
-            | Op::GeneratorStart
+            | Op::GeneratorStart { .. }
             | Op::YieldDelegate { .. }
             | Op::YieldResume { .. } => "suspension",
             Op::TailCall { .. }
@@ -393,7 +393,7 @@ pub(crate) fn refusal(ops: &[Op], is_async: bool, is_generator: bool) -> Option<
 /// `await`; an async generator's start, `yield` and `await`.
 fn suspends(op: &Op, is_async: bool, is_generator: bool) -> bool {
     match op {
-        Op::GeneratorStart | Op::YieldResume { .. } => is_generator,
+        Op::GeneratorStart { .. } | Op::YieldResume { .. } => is_generator,
         Op::YieldDelegate { .. } => is_generator && !is_async,
         Op::Await { .. } => is_async,
         _ => false,
@@ -2626,7 +2626,9 @@ mod tests {
 
     #[test]
     fn frame_bound_ops_are_refused() {
-        let start = [Op::GeneratorStart];
+        let start = [Op::GeneratorStart {
+            dead: crate::nbvm::DeadRegs::default(),
+        }];
         assert_eq!(refusal(&start, false, false), Some("suspension"));
         assert_eq!(refusal(&start, false, true), None);
         assert_eq!(resume_pcs(&start, false, true), Vec::<usize>::new());

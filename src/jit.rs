@@ -2775,7 +2775,7 @@ fn generic_refuses(op: &crate::nbvm::Op) -> Option<&'static str> {
     match op {
         Op::Yield { .. }
         | Op::Await { .. }
-        | Op::GeneratorStart
+        | Op::GeneratorStart { .. }
         | Op::YieldDelegate { .. }
         | Op::YieldResume { .. } => Some("suspension"),
         // (`TailCall` / `TailCallValue` compile: an ordinary call while the
@@ -2805,7 +2805,7 @@ fn sync_generator_suspension(op: &crate::nbvm::Op) -> bool {
     use crate::nbvm::Op;
     matches!(
         op,
-        Op::YieldResume { .. } | Op::GeneratorStart | Op::YieldDelegate { .. }
+        Op::YieldResume { .. } | Op::GeneratorStart { .. } | Op::YieldDelegate { .. }
     )
 }
 
@@ -2823,7 +2823,7 @@ fn generic_accepts(proto: &crate::nbvm::FnProto, op: &crate::nbvm::Op) -> bool {
             && proto.is_generator
             && matches!(
                 op,
-                Op::GeneratorStart | Op::YieldResume { .. } | Op::Await { .. }
+                Op::GeneratorStart { .. } | Op::YieldResume { .. } | Op::Await { .. }
             ))
 }
 
@@ -2843,7 +2843,9 @@ pub fn generator_resume_pcs(proto: &crate::nbvm::FnProto) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(pc, op)| match op {
-            Op::YieldResume { .. } | Op::GeneratorStart if proto.is_generator => Some(pc + 1),
+            Op::YieldResume { .. } | Op::GeneratorStart { .. } if proto.is_generator => {
+                Some(pc + 1)
+            }
             Op::YieldDelegate { .. } if proto.is_generator && !proto.is_async => Some(pc),
             Op::Await { .. } if proto.is_async => Some(pc + 1),
             _ => None,
@@ -5261,6 +5263,8 @@ impl JitProto {
             }
             None => proto,
         };
+        // (The registers below the inlined calls' sub-window.)
+        let own_regs = proto.n_regs;
         let expanded = inline::expand(proto, warm, pick);
         let spliced;
         // The inlined derived class constructors' keys (`InlineEmit::derived`).
@@ -5469,7 +5473,13 @@ impl JitProto {
             .collect();
         legacy_hl::register(&calls);
         let call_sites: Vec<*const CallSite> = calls.iter().map(|c| c.get().cast_const()).collect();
-        let bytecode: alloc::boxed::Box<[crate::nbvm::Op]> = proto.ops.to_vec().into_boxed_slice();
+        let mut bytecode: alloc::boxed::Box<[crate::nbvm::Op]> =
+            proto.ops.to_vec().into_boxed_slice();
+        // A suspension also clears the inlined calls' sub-window
+        // (`nbvm::suspend_live::widen`): dead at every suspension.
+        if (proto.is_async || proto.is_generator) && proto.n_regs > own_regs {
+            crate::nbvm::suspend_live::widen(&mut bytecode, own_regs, proto.n_regs);
+        }
         global_mirror::plan(&bytecode);
         // One persistent inline cache per property-access site.
         let mut caches: alloc::boxed::Box<[core::cell::UnsafeCell<crate::ic::PropertyCache>]> = (0
@@ -12494,7 +12504,7 @@ impl JitFunction {
                     {
                         Some(Some((*dst, *mode)))
                     }
-                    crate::nbvm::Op::GeneratorStart => Some(None),
+                    crate::nbvm::Op::GeneratorStart { .. } => Some(None),
                     _ => None,
                 };
                 if let Some(land) = land
@@ -15997,7 +16007,7 @@ impl JitFunction {
                         // A `yield*` step that finished falls through.
                         // An async function's `await` suspends the same way.
                         op @ (crate::nbvm::Op::YieldResume { .. }
-                        | crate::nbvm::Op::GeneratorStart
+                        | crate::nbvm::Op::GeneratorStart { .. }
                         | crate::nbvm::Op::YieldDelegate { .. }
                         | crate::nbvm::Op::Await { .. }) => {
                             let own = match pc_orig.get(pc as usize) {
@@ -16013,7 +16023,9 @@ impl JitFunction {
                                 | crate::nbvm::Op::Await { dst, src, dead } => {
                                     Some((Some(*src), *dst, dead.ranges()))
                                 }
-                                crate::nbvm::Op::GeneratorStart => Some((None, 0, &[][..])),
+                                crate::nbvm::Op::GeneratorStart { dead } => {
+                                    Some((None, 0, dead.ranges()))
+                                }
                                 _ => None,
                             };
                             if let Some((src, sdst, dead)) = plain

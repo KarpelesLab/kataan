@@ -591,8 +591,9 @@ pub enum Op {
     /// the awaited value settles, clearing `dead` (see [`suspend_live`]).
     Await { dst: Reg, src: Reg, dead: DeadRegs },
     /// The end of a generator's prologue (parameters, hoisting): its call
-    /// returns the suspended generator object here.
-    GeneratorStart,
+    /// returns the suspended generator object here. `dead`: the registers
+    /// that suspension clears ([`DeadRegs`]).
+    GeneratorStart { dead: DeadRegs },
     /// Makes the closure `f` a generator function: `[[Prototype]]` =
     /// %GeneratorFunction.prototype%, and an own `prototype` object inheriting
     /// %GeneratorPrototype%.
@@ -11418,6 +11419,8 @@ fn run_frame_at_ic(
                     handle_throw!(VmError::Thrown(e));
                 }
             }
+            // A suspension keeps no dead register (`suspend_live`): its
+            // set is cleared after the op took what it yields or awaits.
             Op::YieldDelegate {
                 dst,
                 iter,
@@ -11889,7 +11892,8 @@ fn run_frame_at_ic(
                     dst: *dst,
                 });
             }
-            Op::GeneratorStart => {
+            Op::GeneratorStart { dead } => {
+                dead.clear(regs, program);
                 return Ok(FrameExit::Yield {
                     value: NanBox::undefined(),
                     pc,
@@ -20466,7 +20470,9 @@ impl Compiler {
         }
         // A generator's call ends here: the body runs on the first `next()`.
         if is_generator {
-            c.ops.push(Op::GeneratorStart);
+            c.ops.push(Op::GeneratorStart {
+                dead: DeadRegs::default(),
+            });
         }
         let mut last: Option<Reg> = None;
         if is_main
@@ -20934,7 +20940,9 @@ impl Compiler {
             }
         }
         if is_generator {
-            c.ops.push(Op::GeneratorStart);
+            c.ops.push(Op::GeneratorStart {
+                dead: DeadRegs::default(),
+            });
         }
         if is_main {
             let cv = c.constant(NanBox::undefined())?;

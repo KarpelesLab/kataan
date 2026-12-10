@@ -430,7 +430,7 @@ fn verify_body(
     for (pc, op) in ops.iter().enumerate() {
         verify_op(op, n_regs, num_funcs, ops.len())?;
         let ok = match op {
-            Op::GeneratorStart
+            Op::GeneratorStart { .. }
             | Op::Yield { .. }
             | Op::YieldResume { .. }
             | Op::YieldDelegate { .. } => is_generator,
@@ -905,7 +905,7 @@ fn verify_op_with(
             reg(*dst)?;
             reg(*src)
         }
-        Op::GeneratorStart => Ok(()),
+        Op::GeneratorStart { .. } => Ok(()),
         Op::AsyncIterOpen {
             iter,
             next,
@@ -2383,7 +2383,7 @@ fn write_op(op: &Op, out: &mut Out) {
             w_reg(*dst, out);
             w_reg(*src, out);
         }
-        Op::GeneratorStart => w_u8(105, out),
+        Op::GeneratorStart { .. } => w_u8(105, out),
         Op::AsyncIterOpen {
             iter,
             next,
@@ -3398,7 +3398,9 @@ fn read_op(r: &mut Reader) -> Result<Op, DecodeError> {
             src: r.reg()?,
             dead: DeadRegs::default(),
         },
-        105 => Op::GeneratorStart,
+        105 => Op::GeneratorStart {
+            dead: DeadRegs::default(),
+        },
         109 => Op::AsyncIterOpen {
             iter: r.reg()?,
             next: r.reg()?,

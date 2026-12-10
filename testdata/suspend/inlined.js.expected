@@ -1,0 +1,11 @@
+gen value: 4504500
+gen inlined temp collected while suspended: true
+gen done: true
+acc: 9017984002 4507494,4498500,3000,4501500
+async loop: 9009008000
+async inlined temp collected: true
+async generator: 1336334000
+start default temp collected: true
+start pattern temp collected: true
+start values: 1 7 kept,2,3,true 15 20
+many starts: 4553280
