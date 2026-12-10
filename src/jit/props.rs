@@ -142,6 +142,12 @@ pub(crate) struct PropsLayout {
     pub pool_ptr: i32,
     /// See `pool_ptr`.
     pub pool_len: i32,
+    /// `Realm`-relative offsets of the heap's rare-part pool's data pointer
+    /// and length (`crate::object::ExtraPool::jit_rare_offsets`; a far
+    /// add's rare part, [`FarAdd`]).
+    pub rare_pool_ptr: i32,
+    /// See `rare_pool_ptr`.
+    pub rare_pool_len: i32,
     /// `Realm`-relative offset of `jit_array_proto_default` (`bool`): inline
     /// array allocation requires it set (`p_alloc_array`).
     pub array_proto_default: i32,
@@ -180,6 +186,8 @@ impl PropsLayout {
             heap_allocs: i(alloc.allocs_since_gc),
             pool_ptr: i(alloc.pool_ptr),
             pool_len: i(alloc.pool_len),
+            rare_pool_ptr: i(alloc.rare_pool_ptr),
+            rare_pool_len: i(alloc.rare_pool_len),
             array_proto_default: i(crate::realm::Realm::jit_array_proto_default_offset()),
             root_shape: i(root_shape),
             shape_parent,
@@ -326,6 +334,34 @@ const FLAGS_NO_ADD: u8 = crate::object::OBJ_FLAG_SEALED | crate::object::OBJ_FLA
 /// are inline, or in its `extra` part's near spill).
 const FAR_FROM: i32 = (crate::object::INLINE_SLOTS + crate::object::SPILL_NEAR) as i32;
 
+/// Which far value an add past the near spill writes
+/// ([`X64Assembler::p_far_room`], [`X64Assembler::p_far_take`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FarIdx {
+    /// The one the object's slot count (in `rax`) names: `len - FAR_FROM`.
+    Len,
+    /// This one, known at compile time.
+    Imm(i32),
+}
+
+/// Whether compiled code's adds reach past the near spill, into the far
+/// spill of the object's rare part, which the first far value takes from
+/// the heap's rare-part pool (`KATAAN_JIT_FARADD=0` turns it off, read
+/// once per process): without it, an object of more than
+/// `INLINE_SLOTS + SPILL_NEAR` properties gets each further one from the
+/// helper.
+pub(crate) fn far_adds_enabled() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_FARADD").is_none_or(|v| v != "0"))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        true
+    }
+}
+
 /// An add site's transition compiled into its code
 /// ([`X64Assembler::p_add_baked`]): an object whose shape word is `from`
 /// gains the site's key as slot `slot` (inline or in the near spill) and
@@ -356,7 +392,7 @@ impl BakedAdd {
         let from = to.parent()?;
         let ok = from.len() == slot
             && to.len() == slot + 1
-            && slot < FAR_FROM as u32
+            && (slot < FAR_FROM as u32 || far_adds_enabled())
             && !to.is_wrapper()
             && !from.is_wrapper();
         ok.then(|| Self {
@@ -2182,8 +2218,21 @@ impl X64Assembler {
         let p = &l.props;
         self.p_extra_plain(l, miss);
         self.p_cmp32_imm(r::RAX, FAR_FROM);
-        self.g_jcc(cc::AE, miss);
-        self.jmp(room);
+        if far_adds_enabled() {
+            // A far slot (out of line): room in the far `Vec`, or a pooled
+            // rare part for its first value.
+            let far = self.new_label();
+            self.g_jcc(cc::AE, far);
+            self.jmp(room);
+            let cold = self.cold_begin();
+            self.bind(far);
+            self.p_far_room(l, realm_off, FarIdx::Len, miss);
+            self.jmp(room);
+            self.cold_end(cold);
+        } else {
+            self.g_jcc(cc::AE, miss);
+            self.jmp(room);
+        }
         self.bind(inline);
         self.p_cmp32_imm(r::RAX, INLINE);
         self.g_jcc(cc::B, room);
@@ -2278,7 +2327,22 @@ impl X64Assembler {
         self.p_load_index8(r::R9, r::R8, r::R9, 0);
         self.g_store(r::RCX, p.off_extra, r::R9);
         self.bind(have);
-        self.p_lea_index8(r::R9, r::R9, r::RAX, l.extra_near - 8 * INLINE);
+        if far_adds_enabled() {
+            // A far slot (`p_add_room` saw room for it): out of line.
+            let far = self.new_label();
+            self.p_cmp32_imm(r::RAX, FAR_FROM);
+            self.g_jcc(cc::AE, far);
+            self.p_lea_index8(r::R9, r::R9, r::RAX, l.extra_near - 8 * INLINE);
+            self.jmp(put);
+            let cold = self.cold_begin();
+            self.bind(far);
+            self.p_far_take(l, realm_off, FarIdx::Len);
+            self.p_lea_index8(r::R9, r::R9, r::RAX, -8 * FAR_FROM);
+            self.jmp(put);
+            self.cold_end(cold);
+        } else {
+            self.p_lea_index8(r::R9, r::R9, r::RAX, l.extra_near - 8 * INLINE);
+        }
         self.bind(put);
         self.g_load(r::R8, r::RBX, val_disp);
         self.g_store(r::R9, 0, r::R8);
@@ -2289,6 +2353,140 @@ impl X64Assembler {
         self.g_dec_mem(r::R8, l.props.rc_strong);
         self.g_store(r::RCX, l.off_shape, r::R9);
         self.p_inc32_mem(r::RCX, l.props.off_epoch);
+    }
+
+    /// For an add of far value `j` (slot `FAR_FROM + j`) to the object
+    /// whose heap slot is `rcx` (which has its `extra` part, every earlier
+    /// spilled slot being in use, and passed [`Self::p_extra_plain`]): to
+    /// `miss` unless the value can go straight into the far spill — the
+    /// part has a rare part whose far `Vec` holds exactly `j` values and
+    /// has room for one more, or (`j == 0`) none yet and the heap's
+    /// rare-part pool has one to give it (see [`Self::p_far_take`]). Keeps
+    /// `rax`; clobbers `r8`, `r9`.
+    pub(crate) fn p_far_room(&mut self, l: &JitLayout, realm_off: i32, j: FarIdx, miss: Label) {
+        self.p_far_room_n(l, realm_off, (j, 1), (false, false), miss);
+    }
+
+    /// [`Self::p_far_room`] for `n` far values from index `j` on (`n > 1`
+    /// only with an immediate `j`): the far `Vec` holds exactly `j` values
+    /// and has room for `n` more, or (`j == 0`) the object has no rare part
+    /// and the pool's last one has room for `n` (every pooled part has room
+    /// for one). `plain`: a rare part found must also record no accessor,
+    /// attribute mark or key-order log (as [`Self::p_extra_plain`] checks).
+    /// `maybe_bare`: the object may have no `extra` part yet (`j == 0`
+    /// only), which counts as no rare part. Keeps `rax`; clobbers `r8`,
+    /// `r9`.
+    pub(crate) fn p_far_room_n(
+        &mut self,
+        l: &JitLayout,
+        realm_off: i32,
+        (j, n): (FarIdx, i32),
+        (plain, maybe_bare): (bool, bool),
+        miss: Label,
+    ) {
+        debug_assert!(
+            n == 1 || matches!(j, FarIdx::Imm(_)),
+            "a run's index is known"
+        );
+        let none = self.new_label();
+        let ok = self.new_label();
+        self.g_load(r::R9, r::RCX, l.props.off_extra);
+        if maybe_bare {
+            debug_assert!(
+                matches!(j, FarIdx::Imm(0)),
+                "a bare object's first far value"
+            );
+            self.g_test(r::R9);
+            self.g_jcc(cc::E, none);
+        }
+        self.g_load(r::R9, r::R9, l.extra_rare);
+        self.g_test(r::R9);
+        self.g_jcc(cc::E, none);
+        if plain {
+            let p = &l.props;
+            self.g_load(r::R8, r::R9, p.rare_acc_len);
+            for off in core::iter::once(p.rare_key_order).chain(p.rare_marks_len) {
+                self.g_or_mem(r::R8, r::R9, off);
+            }
+            self.g_test(r::R8);
+            self.g_jcc(cc::NE, miss);
+        }
+        match j {
+            FarIdx::Len => self.g_lea(r::R8, r::RAX, -FAR_FROM),
+            FarIdx::Imm(j) => self.g_movabs(r::R8, u64::from(j.cast_unsigned())),
+        }
+        self.g_cmp_mem(r::R8, r::R9, l.rare_far_len);
+        self.g_jcc(cc::NE, miss);
+        if n > 1 {
+            self.g_lea(r::R8, r::R8, n - 1);
+        }
+        self.g_cmp_mem(r::R8, r::R9, l.rare_far_cap);
+        self.g_jcc(cc::AE, miss);
+        self.jmp(ok);
+        self.bind(none);
+        match j {
+            FarIdx::Len => {
+                self.p_cmp32_imm(r::RAX, FAR_FROM);
+                self.g_jcc(cc::NE, miss);
+            }
+            FarIdx::Imm(0) => {}
+            FarIdx::Imm(_) => self.jmp(miss),
+        }
+        self.g_load(r::R8, r::R15, realm_off);
+        self.g_load(r::R9, r::R8, l.props.rare_pool_len);
+        self.g_test(r::R9);
+        self.g_jcc(cc::E, miss);
+        if n > 1 {
+            // The pool's last part (the one `p_far_take` pops) has room.
+            self.g_load(r::R8, r::R8, l.props.rare_pool_ptr);
+            self.p_load_index8(r::R9, r::R8, r::R9, -8);
+            self.p_cmp_mem_imm32(r::R9, l.rare_far_cap, n);
+            self.g_jcc(cc::B, miss);
+        }
+        self.bind(ok);
+    }
+
+    /// `cmp qword [base+disp32], imm32` (sign-extended).
+    pub(crate) fn p_cmp_mem_imm32(&mut self, base: u8, disp: i32, imm: i32) {
+        self.g_mem(true, &[0x81], 7, base, disp);
+        self.code.extend_from_slice(&imm.to_le_bytes());
+    }
+
+    /// The far half of an add's commit, past [`Self::p_far_room`] (nothing
+    /// having run since): `r9` = the far `Vec`'s data pointer, its length
+    /// now `j + 1` (the caller stores the value at index `j`), the
+    /// object's (`rcx`) part first given the rare-part pool's last part
+    /// when it has none. Keeps `rax`; clobbers `r8`.
+    pub(crate) fn p_far_take(&mut self, l: &JitLayout, realm_off: i32, j: FarIdx) {
+        self.p_far_take_n(l, realm_off, (j, 1));
+    }
+
+    /// [`Self::p_far_take`] for `n` values from index `j` on, past
+    /// [`Self::p_far_room_n`] (the object now has its `extra` part): the
+    /// far `Vec`'s length becomes `j + n`. Keeps `rax`; clobbers `r8`.
+    pub(crate) fn p_far_take_n(&mut self, l: &JitLayout, realm_off: i32, (j, n): (FarIdx, i32)) {
+        let p = &l.props;
+        let have = self.new_label();
+        self.g_load(r::R9, r::RCX, p.off_extra);
+        self.g_load(r::R9, r::R9, l.extra_rare);
+        self.g_test(r::R9);
+        self.g_jcc(cc::NE, have);
+        // Pop the pool's last rare part (an empty one with far room) into
+        // the object's part.
+        self.g_load(r::R8, r::R15, realm_off);
+        self.g_load(r::R9, r::R8, p.rare_pool_len);
+        self.code.extend_from_slice(&[0x49, 0xff, 0xc9]); // dec r9
+        self.g_store(r::R8, p.rare_pool_len, r::R9);
+        self.g_load(r::R8, r::R8, p.rare_pool_ptr);
+        self.p_load_index8(r::R9, r::R8, r::R9, 0);
+        self.g_load(r::R8, r::RCX, p.off_extra);
+        self.g_store(r::R8, l.extra_rare, r::R9);
+        self.bind(have);
+        match j {
+            FarIdx::Len => self.g_inc_mem(r::R9, l.rare_far_len),
+            FarIdx::Imm(j) => self.g_store_imm32(r::R9, l.rare_far_len, j + n),
+        }
+        self.g_load(r::R9, r::R9, l.rare_far_ptr);
     }
 
     /// Takes the heap's pool's last `extra` part (the pool is non-empty, and
@@ -2399,9 +2597,10 @@ impl X64Assembler {
         barrier_miss: Label,
     ) {
         const INLINE: u32 = crate::object::INLINE_SLOTS as u32;
+        let far = b.slot >= FAR_FROM as u32;
         debug_assert!(
-            b.slot < FAR_FROM as u32,
-            "a baked add's slot is inline or near"
+            !far || far_adds_enabled(),
+            "a baked add's slot is inline or near, or far adds are on"
         );
         let p = &l.props;
         let slot = i32::try_from(b.slot).expect("a small slot");
@@ -2434,6 +2633,16 @@ impl X64Assembler {
         } else {
             self.bind(plain);
         }
+        if far {
+            // (The rare part, when there is one, passed `p_extra_plain`.)
+            self.p_far_room_n(
+                l,
+                realm_off,
+                (FarIdx::Imm(slot - FAR_FROM), 1),
+                (false, false),
+                miss,
+            );
+        }
         // Below the dictionary threshold.
         self.g_load(r::R8, r::R15, realm_off);
         self.g_load(r::R8, r::R8, p.dict_threshold);
@@ -2447,10 +2656,15 @@ impl X64Assembler {
         }
         self.p_barrier_check(l, realm_off, barrier_miss);
         // Commit: the value, the count, the shape, the key epoch.
-        self.g_load(r::R8, r::RBX, val_disp);
-        if b.slot < INLINE {
+        if far {
+            self.p_far_take_n(l, realm_off, (FarIdx::Imm(slot - FAR_FROM), 1));
+            self.g_load(r::R8, r::RBX, val_disp);
+            self.g_store(r::R9, 8 * (slot - FAR_FROM), r::R8);
+        } else if b.slot < INLINE {
+            self.g_load(r::R8, r::RBX, val_disp);
             self.g_store(r::RCX, l.off_inline + 8 * slot, r::R8);
         } else {
+            self.g_load(r::R8, r::RBX, val_disp);
             self.g_load(r::R9, r::RCX, p.off_extra);
             if b.slot == INLINE {
                 let have = self.new_label();
@@ -2513,9 +2727,10 @@ impl X64Assembler {
         miss: Label,
     ) {
         const INLINE: u32 = crate::object::INLINE_SLOTS as u32;
+        let far = b.slot >= FAR_FROM as u32;
         assert!(
-            b.slot < FAR_FROM as u32,
-            "a fresh add's slot is inline or near"
+            !far || far_adds_enabled(),
+            "a fresh add's slot is inline or near, or far adds are on"
         );
         let p = &l.props;
         let slot = i32::try_from(b.slot).expect("a small slot");
@@ -2538,14 +2753,24 @@ impl X64Assembler {
             self.g_load(r::RAX, r::RBX, val_disp);
             self.p_field_rep_const(l, (r::RAX, r::R8), b.to, b.slot, miss);
         }
-        // A near-spill value's `extra` part (`r11`).
-        self.p_fresh_part(l, realm_off, core::iter::once(b.slot), miss);
-        // Commit: the value, the count, the shape, the key epoch.
-        self.g_load(r::R8, r::RBX, val_disp);
-        if b.slot < INLINE {
-            self.g_store(r::RCX, l.off_inline + 8 * slot, r::R8);
+        // A near-spill value's `extra` part (`r11`); a far value's room
+        // (the object, fresh, has only what this chain's fast paths gave
+        // it: a rare part from the pool, if any).
+        if far {
+            let j = FarIdx::Imm(slot - FAR_FROM);
+            self.p_far_room_n(l, realm_off, (j, 1), (false, false), miss);
+            self.p_far_take_n(l, realm_off, (j, 1));
+            self.g_load(r::R8, r::RBX, val_disp);
+            self.g_store(r::R9, 8 * (slot - FAR_FROM), r::R8);
         } else {
-            self.g_store(r::R11, l.extra_near + 8 * (slot - INLINE as i32), r::R8);
+            self.p_fresh_part(l, realm_off, core::iter::once(b.slot), miss);
+            // Commit: the value, the count, the shape, the key epoch.
+            self.g_load(r::R8, r::RBX, val_disp);
+            if b.slot < INLINE {
+                self.g_store(r::RCX, l.off_inline + 8 * slot, r::R8);
+            } else {
+                self.g_store(r::R11, l.extra_near + 8 * (slot - INLINE as i32), r::R8);
+            }
         }
         // (Both counts at once: the 16-bit count and the epoch's low half
         // are adjacent, and the epoch's high half stays `0`.)
@@ -2698,9 +2923,10 @@ impl X64Assembler {
         let (Some(&(first, _, _)), Some(&(last, _, _))) = (run.first(), run.last()) else {
             return;
         };
+        let far = Self::run_far(run.iter().map(|&(b, _, _)| b.slot));
         assert!(
-            run.iter().all(|&(b, _, _)| b.slot < FAR_FROM as u32),
-            "a fresh run's slots are inline or near"
+            far.is_none() || far_adds_enabled(),
+            "a fresh run's slots are inline or near, or far adds are on"
         );
         let p = &l.props;
         self.g_movabs(r::R11, first.from);
@@ -2714,16 +2940,27 @@ impl X64Assembler {
                 self.p_field_rep_const(l, (r::RAX, r::R8), last.to, b.slot, miss);
             }
         }
+        // Room for the far values (before anything is written).
+        if let Some((j, n)) = far {
+            let bare = first.slot <= INLINE;
+            self.p_far_room_n(l, realm_off, (FarIdx::Imm(j), n), (false, bare), miss);
+        }
         // The `extra` part the near values go to (`r11`).
         self.p_fresh_part(l, realm_off, run.iter().map(|&(b, _, _)| b.slot), miss);
+        // The far `Vec` the far values go to (`r9`).
+        if let Some((j, n)) = far {
+            self.p_far_take_n(l, realm_off, (FarIdx::Imm(j), n));
+        }
         // Commit: the values, the count, the shape, the key epoch.
         for &(b, d, _) in run {
             let slot = i32::try_from(b.slot).expect("a small slot");
             self.g_load(r::R8, r::RBX, d);
             if b.slot < INLINE {
                 self.g_store(r::RCX, l.off_inline + 8 * slot, r::R8);
-            } else {
+            } else if slot < FAR_FROM {
                 self.g_store(r::R11, l.extra_near + 8 * (slot - INLINE as i32), r::R8);
+            } else {
+                self.g_store(r::R9, 8 * (slot - FAR_FROM), r::R8);
             }
         }
         let n = i8::try_from(run.len()).expect("a short run");
@@ -2734,6 +2971,17 @@ impl X64Assembler {
         self.g_dec_mem(r::R8, p.rc_strong);
         self.g_store(r::RCX, l.off_shape, r::R9);
         self.p_add32_mem_imm8(r::RCX, p.off_epoch, n);
+    }
+
+    /// The far values among the contiguous ascending slots `slots`: the
+    /// first one's far index and how many there are, or `None` for none.
+    pub(crate) fn run_far(slots: impl Iterator<Item = u32>) -> Option<(i32, i32)> {
+        let mut out: Option<(i32, i32)> = None;
+        for s in slots.filter(|&s| s >= FAR_FROM.cast_unsigned()) {
+            let j = i32::try_from(s).expect("a small slot") - FAR_FROM;
+            out = Some(out.map_or((j, 1), |(j0, n)| (j0, n + 1)));
+        }
+        out
     }
 
     /// For the adds of a fresh chain (into the object whose heap slot is
@@ -3926,11 +4174,14 @@ impl X64Assembler {
         assert!(
             run.iter()
                 .enumerate()
-                .all(|(k, &(b, _, _))| b.slot == k as u32 && b.slot < FAR_FROM as u32),
-            "a pre-initialised run fills slots 0..n in order, inline or near"
+                .all(|(k, &(b, _, _))| b.slot == k as u32
+                    && (b.slot < FAR_FROM as u32 || far_adds_enabled())),
+            "a pre-initialised run fills slots 0..n in order, inline or near (or far)"
         );
         let n = u32::try_from(run.len()).expect("a short run");
         let spill = n > INLINE;
+        // (Far values: a pooled rare part, with room for them all.)
+        let far = Self::run_far(run.iter().map(|&(b, _, _)| b.slot));
         let p = &l.props;
         self.g_load(r::R9, r::R15, realm_off);
         self.g_cmp_byte_imm(r::R9, p.marking, 0);
@@ -3974,6 +4225,18 @@ impl X64Assembler {
             self.g_test(r::RAX);
             self.g_jcc(cc::E, miss);
         }
+        if let Some((_, nfar)) = far {
+            // A pooled rare part with room for the far values (its last).
+            self.g_load(r::RAX, r::R9, p.rare_pool_len);
+            self.g_test(r::RAX);
+            self.g_jcc(cc::E, miss);
+            if nfar > 1 {
+                self.g_load(r::R11, r::R9, p.rare_pool_ptr);
+                self.p_load_index8(r::R11, r::R11, r::RAX, -8);
+                self.p_cmp_mem_imm32(r::R11, l.rare_far_cap, nfar);
+                self.g_jcc(cc::B, miss);
+            }
+        }
         self.p_pop_free_slot(l, miss);
         // `Cell::Object` in the run's last layout, field by field.
         self.p_store_obj_header(l, n);
@@ -3987,13 +4250,27 @@ impl X64Assembler {
         } else {
             self.g_store_imm32(r::RCX, p.off_extra, 0);
         }
+        if let Some((_, nfar)) = far {
+            // `r9` = the far `Vec` of the rare pool's last part, now the
+            // object's part's, holding `nfar` values (stored just below).
+            self.g_load(r::RAX, r::R9, p.rare_pool_len);
+            self.g_dec(r::RAX);
+            self.g_store(r::R9, p.rare_pool_len, r::RAX);
+            self.g_load(r::R9, r::R9, p.rare_pool_ptr);
+            self.p_load_index8(r::R9, r::R9, r::RAX, 0);
+            self.g_store(r::R11, l.extra_rare, r::R9);
+            self.g_store_imm32(r::R9, l.rare_far_len, nfar);
+            self.g_load(r::R9, r::R9, l.rare_far_ptr);
+        }
         for &(b, d, _) in run {
             let slot = i32::try_from(b.slot).expect("a small slot");
             self.g_load(r::RAX, r::RBX, d);
             if b.slot < INLINE {
                 self.g_store(r::RCX, l.off_inline + 8 * slot, r::RAX);
-            } else {
+            } else if slot < FAR_FROM {
                 self.g_store(r::R11, l.extra_near + 8 * (slot - INLINE as i32), r::RAX);
+            } else {
+                self.g_store(r::R9, 8 * (slot - FAR_FROM), r::RAX);
             }
         }
         // (The inline entries past the values are never read or traced.)
@@ -4571,16 +4848,23 @@ mod tests {
         let arr = realm.new_array(alloc::vec![NanBox::number(1.0)]);
         let farr = realm.new_array(alloc::vec![NanBox::number(1.0)]);
         realm.freeze_object(farr);
-        // Objects past their inline slots, swept: their `extra` parts pooled.
+        // Objects past their inline slots, swept: their `extra` parts pooled
+        // (and, past the near spill, their rare parts).
         for _ in 0..3 {
             let big = realm.new_object();
             for k in ["a", "b", "c", "d", "e", "f"] {
                 realm.set_property(big, k, NanBox::number(1.0));
             }
+            let far = realm.new_object();
+            for i in 0..crate::object::FAR_FROM + 3 {
+                realm.set_property(far, &alloc::format!("k{i}"), NanBox::number(1.0));
+            }
         }
         realm.collect(&[p, o, w, f, arr, farr]);
         let pool = realm.jit_extra_pool_raw();
         assert!(pool.1 >= 3, "swept parts are pooled");
+        let rares = realm.jit_rare_pool_raw();
+        assert!(rares.1 >= 3, "swept far-only rare parts are pooled");
         let (base, len) = realm.jit_arena_slots();
         let rp = core::ptr::addr_of!(realm).cast::<u8>();
         // SAFETY: reads at probed offsets inside the live realm, its heap's slot
@@ -4591,6 +4875,13 @@ mod tests {
             assert_eq!(*at(l.heap_len).cast::<usize>(), len);
             assert_eq!(*at(l.pool_ptr).cast::<usize>(), pool.0);
             assert_eq!(*at(l.pool_len).cast::<usize>(), pool.1);
+            assert_eq!(*at(l.rare_pool_ptr).cast::<usize>(), rares.0);
+            assert_eq!(*at(l.rare_pool_len).cast::<usize>(), rares.1);
+            // A pooled rare part: no far value, room for one at least.
+            let rare = *(rares.0 as *const *const u8);
+            let word = |off: i32| *rare.add(usize::try_from(off).unwrap()).cast::<usize>();
+            assert_eq!(word(jl.rare_far_len), 0);
+            assert!(word(jl.rare_far_cap) >= 1);
             let slot = |h: Handle| {
                 let i = usize::try_from(h.to_raw() & 0xffff_ffff).unwrap();
                 base.add(i * usize::try_from(jl.slot_stride).unwrap())

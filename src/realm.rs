@@ -2686,6 +2686,8 @@ impl Realm {
                 allocs_since_gc: heap + h.allocs_since_gc,
                 pool_ptr: heap + h.pool_ptr,
                 pool_len: heap + h.pool_len,
+                rare_pool_ptr: heap + h.rare_pool_ptr,
+                rare_pool_len: heap + h.rare_pool_len,
             },
             core::mem::offset_of!(Realm, root_shape),
             core::mem::offset_of!(Realm, jit_default_proto),
@@ -8943,6 +8945,13 @@ impl Realm {
     #[cfg(all(test, feature = "jit", jit_native))]
     pub(crate) fn jit_extra_pool_raw(&self) -> (usize, usize) {
         self.heap.extra_pool_raw()
+    }
+
+    /// The heap's rare-part pool's data pointer and length, for the layout
+    /// test.
+    #[cfg(all(test, feature = "jit", jit_native))]
+    pub(crate) fn jit_rare_pool_raw(&self) -> (usize, usize) {
+        self.heap.rare_pool_raw()
     }
 
     #[cfg(all(feature = "jit", jit_native))]

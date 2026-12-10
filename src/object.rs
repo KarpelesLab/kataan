@@ -880,6 +880,16 @@ pub struct ExtraPool {
     // `extra` field (an `Option<Box<ObjectExtra>>`).
     #[allow(clippy::vec_box)]
     boxes: Vec<Box<ObjectExtra>>,
+    /// Emptied rare parts of swept objects that held nothing but far
+    /// spilled values, each keeping its far `Vec`'s capacity (at least
+    /// one value): compiled code's inline adds past the near spill pop
+    /// one for an object's first far slot (see
+    /// [`ExtraPool::jit_rare_offsets`]), so an object of more than
+    /// `INLINE_SLOTS + SPILL_NEAR` properties pays no allocation for its
+    /// far values once the sweeps have refilled this. Every part here
+    /// reads as `Rare::default()` does but for that capacity.
+    #[allow(clippy::vec_box)]
+    rares: Vec<Box<Rare>>,
     /// The words of out-of-line storage (array elements, string bytes / 8)
     /// the sweeps freed since [`take_swept_words`](Self::take_swept_words)
     /// last read it: how much memory a nursery's garbage held, which bounds
@@ -892,6 +902,7 @@ impl core::fmt::Debug for ExtraPool {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ExtraPool")
             .field("len", &self.boxes.len())
+            .field("rares", &self.rares.len())
             .finish()
     }
 }
@@ -932,11 +943,23 @@ impl ExtraPool {
     fn give_slow(&mut self, mut x: Box<ObjectExtra>) {
         // (The part itself and what its rare part holds.)
         let mut words = core::mem::size_of::<ObjectExtra>() / 8;
-        if let Some(r) = x.rare.take() {
+        if let Some(mut r) = x.rare.take() {
             words += core::mem::size_of::<Rare>() / 8
                 + r.far.capacity()
                 + r.dict.as_ref().map_or(0, |d| d.map.len() * 4);
-            drop_rare(r);
+            // A part holding only far values (the common rare part) is
+            // kept, emptied, with its far capacity.
+            let cap = r.far.capacity();
+            if r.only_far()
+                && (1..=Self::RARE_FAR_MAX).contains(&cap)
+                && self.rares.len() < Self::RARE_CAP
+            {
+                r.far.clear();
+                r.acc_at = [0; ACC_AT_MAX];
+                self.rares.push(r);
+            } else {
+                drop_rare(r);
+            }
         }
         self.note_swept(words);
         if self.boxes.len() < Self::CAP {
@@ -956,6 +979,28 @@ impl ExtraPool {
     pub(crate) fn jit_offsets(vec_ptr_off: usize, vec_len_off: usize) -> (usize, usize) {
         let f = core::mem::offset_of!(ExtraPool, boxes);
         (f + vec_ptr_off, f + vec_len_off)
+    }
+
+    /// Byte offsets, within an `ExtraPool`, of its rare-part `Vec`'s data
+    /// pointer and length (see [`ExtraPool::jit_offsets`]), for compiled
+    /// code's inline pop of a rare part for an object's first far value.
+    #[cfg(all(feature = "jit", jit_native))]
+    #[must_use]
+    pub(crate) fn jit_rare_offsets(vec_ptr_off: usize, vec_len_off: usize) -> (usize, usize) {
+        let f = core::mem::offset_of!(ExtraPool, rares);
+        (f + vec_ptr_off, f + vec_len_off)
+    }
+
+    /// The most rare parts kept.
+    pub const RARE_CAP: usize = 16_384;
+
+    /// The largest far capacity (in values) of a rare part kept.
+    pub const RARE_FAR_MAX: usize = 256;
+
+    /// The number of rare parts kept.
+    #[must_use]
+    pub fn rare_len(&self) -> usize {
+        self.rares.len()
     }
 
     /// Refills an empty pool with [`TOP_UP`](Self::TOP_UP) fresh parts, so
@@ -997,6 +1042,13 @@ impl ExtraPool {
     #[cfg(all(test, feature = "jit", jit_native))]
     pub(crate) fn raw_parts(&self) -> (usize, usize) {
         (self.boxes.as_ptr() as usize, self.boxes.len())
+    }
+
+    /// The rare-part pool's `Vec` data pointer and length, for the layout
+    /// test.
+    #[cfg(all(test, feature = "jit", jit_native))]
+    pub(crate) fn rare_raw_parts(&self) -> (usize, usize) {
+        (self.rares.as_ptr() as usize, self.rares.len())
     }
 }
 
@@ -3597,6 +3649,10 @@ pub(crate) struct ObjectLayout {
     /// pointer (slot `i >= INLINE_SLOTS + SPILL_NEAR` at that pointer `+ 8 *
     /// (i - INLINE_SLOTS - SPILL_NEAR)`).
     pub rare_far_ptr_off: usize,
+    /// Byte offsets, within the rare part, of the far spill `Vec`'s length
+    /// and capacity.
+    pub rare_far_len_off: usize,
+    pub rare_far_cap_off: usize,
     /// Byte offset of the data pointer within a `Vec<NanBox>`.
     pub vec_ptr_off: usize,
     /// Byte offset of the length within a `Vec<NanBox>`.
@@ -3736,6 +3792,20 @@ pub(crate) fn jit_object_layout() -> ObjectLayout {
     #[allow(unsafe_code)]
     let far_word = unsafe { *((rare_word + rare_far_ptr_off) as *const usize) };
     assert_eq!(far_word, rare_ref.far.as_ptr() as usize);
+    // SAFETY: reading the far spill Vec's length and capacity words of the
+    // live `Rare`.
+    #[allow(unsafe_code)]
+    let (far_len, far_cap) = unsafe {
+        let far = rare_word + core::mem::offset_of!(Rare, far);
+        (
+            *((far + vec_len_off) as *const usize),
+            *((far + vec_cap_off) as *const usize),
+        )
+    };
+    assert_eq!(
+        (far_len, far_cap),
+        (rare_ref.far.len(), rare_ref.far.capacity())
+    );
     // Each spilled value where the offsets say it is.
     for i in INLINE_SLOTS..count {
         let j = i - INLINE_SLOTS;
@@ -3799,6 +3869,8 @@ pub(crate) fn jit_object_layout() -> ObjectLayout {
         extra_near_off,
         extra_rare_off,
         rare_far_ptr_off,
+        rare_far_len_off: core::mem::offset_of!(Rare, far) + vec_len_off,
+        rare_far_cap_off: core::mem::offset_of!(Rare, far) + vec_cap_off,
         vec_ptr_off,
         vec_len_off,
         vec_cap_off,

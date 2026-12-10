@@ -384,6 +384,10 @@ pub(crate) struct HeapAllocOffsets {
     pub pool_ptr: usize,
     /// The `extra`-part pool's length.
     pub pool_len: usize,
+    /// The rare-part pool's (`ExtraPool::jit_rare_offsets`) data pointer.
+    pub rare_pool_ptr: usize,
+    /// The rare-part pool's length.
+    pub rare_pool_len: usize,
 }
 
 /// The [`HeapAllocOffsets`], probed (a `Vec`'s word order is unspecified).
@@ -415,6 +419,7 @@ pub(crate) fn jit_heap_alloc_offsets() -> HeapAllocOffsets {
     let field = core::mem::offset_of!(Heap<Cell>, free);
     let pool = core::mem::offset_of!(Heap<Cell>, extra_pool);
     let (pool_ptr, pool_len) = crate::object::ExtraPool::jit_offsets(ptr_off, len_off);
+    let (rare_ptr, rare_len) = crate::object::ExtraPool::jit_rare_offsets(ptr_off, len_off);
     HeapAllocOffsets {
         free_ptr: field + ptr_off,
         // The allocation cursor, not the `Vec`'s length (see `Heap::free_top`).
@@ -422,6 +427,8 @@ pub(crate) fn jit_heap_alloc_offsets() -> HeapAllocOffsets {
         allocs_since_gc: core::mem::offset_of!(Heap<Cell>, allocs_since_gc),
         pool_ptr: pool + pool_ptr,
         pool_len: pool + pool_len,
+        rare_pool_ptr: pool + rare_ptr,
+        rare_pool_len: pool + rare_len,
     }
 }
 
@@ -852,6 +859,12 @@ impl<T> Heap<T> {
     #[cfg(all(test, feature = "jit", jit_native))]
     pub(crate) fn extra_pool_raw(&self) -> (usize, usize) {
         self.extra_pool.raw_parts()
+    }
+
+    /// The rare-part pool's raw parts (for the JIT layout test).
+    #[cfg(all(test, feature = "jit", jit_native))]
+    pub(crate) fn rare_pool_raw(&self) -> (usize, usize) {
+        self.extra_pool.rare_raw_parts()
     }
 
     #[cfg(all(feature = "jit", jit_native))]

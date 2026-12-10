@@ -743,12 +743,16 @@ fn loops(p: &FnProto) -> bool {
 /// is otherwise what [`callee_ok`] accepts.
 #[must_use]
 pub fn construct_ok(proto: &FnProto) -> bool {
-    construct_ok_sized(proto, false)
+    construct_ok_sized(proto, false, true)
 }
 
-/// [`construct_ok`] as [`callee_ok_sized`] is [`callee_ok`].
-fn construct_ok_sized(proto: &FnProto, spliced: bool) -> bool {
-    let (max_ops, max_regs) = limits(spliced, false);
+/// [`construct_ok`] as [`callee_ok_sized`] is [`callee_ok`]: a `new` in a
+/// loop of its caller takes the loop sites' larger limits too, which a
+/// constructor of a couple of dozen fields needs (its adds to the fresh
+/// object then take their fresh-chain fast paths, `recv_cache::fresh_adds`,
+/// instead of a called body's general adds).
+fn construct_ok_sized(proto: &FnProto, spliced: bool, in_loop: bool) -> bool {
+    let (max_ops, max_regs) = limits(spliced, in_loop);
     if proto.is_async
         || proto.is_generator
         || proto.rest_from.is_some()
@@ -1638,7 +1642,7 @@ pub fn expand<'a>(
             }
             let spliced = matches!(c.proto, alloc::borrow::Cow::Owned(_));
             let ok = if construct_site(op) {
-                construct_ok_sized(&c.proto, spliced)
+                construct_ok_sized(&c.proto, spliced, in_loop)
             } else {
                 callee_ok_sized(&c.proto, spliced, in_loop)
             };

@@ -4629,6 +4629,10 @@ pub(crate) struct JitLayout {
     /// (slot `i >= INLINE_SLOTS + SPILL_NEAR` at that pointer `+ 8 * (i -
     /// INLINE_SLOTS - SPILL_NEAR)`).
     pub rare_far_ptr: i32,
+    /// Rare-part-relative offsets of the far spill `Vec`'s length and
+    /// capacity (compiled code's far adds, `props::FarAdd`).
+    pub rare_far_len: i32,
+    pub rare_far_cap: i32,
     /// `PropertyCache`-relative offset of the cached shape word (8 bytes).
     pub cache_shape_off: i32,
     /// `PropertyCache`-relative offset of the cached `slot: u32`.
@@ -4707,6 +4711,8 @@ pub(crate) fn compute_jit_layout() -> &'static JitLayout {
             extra_near: to_i32(obj.extra_near_off),
             extra_rare: to_i32(obj.extra_rare_off),
             rare_far_ptr: to_i32(obj.rare_far_ptr_off),
+            rare_far_len: to_i32(obj.rare_far_len_off),
+            rare_far_cap: to_i32(obj.rare_far_cap_off),
             cache_shape_off: to_i32(cache.shape_off),
             cache_slot_off: to_i32(cache.slot_off),
             cache_hits_off: to_i32(cache.hits_off),
@@ -7574,6 +7580,11 @@ fn chained_guard_ok(ops: &[crate::nbvm::Op], pc: usize) -> bool {
 /// for any other op. Every inlined body is its guard, then its ops, then its
 /// one leave (`inline::expand`), so guards and leaves nest as brackets.
 #[cfg(all(feature = "alloc", jit_native))]
+/// The most adds a fresh chain (`recv_cache::fresh_adds`) makes on its
+/// fast path, its first add checking the world outside the object for all
+/// of them: enough for a constructor's two dozen fields.
+const FRESH_CHAIN_MAX: usize = 32;
+
 fn inline_levels(ops: &[GenericOp]) -> Vec<u8> {
     let mut depth = 0u8;
     ops.iter()
@@ -10693,7 +10704,7 @@ impl JitFunction {
             s.add.filter(|b| {
                 s.baked.is_none()
                     && !s.method_ptr.is_null()
-                    && b.slot < crate::object::FAR_FROM as u32
+                    && (b.slot < crate::object::FAR_FROM as u32 || props::far_adds_enabled())
             })
         };
         // Per first add of a fresh chain whose guard's way may hold the
@@ -10712,7 +10723,7 @@ impl JitFunction {
                 let mut prev = add_of(h)?;
                 let mut chain = alloc::vec![h];
                 for (q, fq) in fresh_add.iter().enumerate().skip(h + 1) {
-                    if chain.len() >= 16 {
+                    if chain.len() >= FRESH_CHAIN_MAX {
                         break;
                     }
                     let Some(fq) = fq.filter(|fq| fq.guard == f.guard) else {
@@ -18519,7 +18530,8 @@ impl JitFunction {
                         let g = rc.sites[f.guard]?;
                         let ok = s.baked.is_none()
                             && !s.method_ptr.is_null()
-                            && b.slot < crate::object::FAR_FROM as u32
+                            && (b.slot < crate::object::FAR_FROM as u32
+                                || props::far_adds_enabled())
                             && g.family == recv_cache::Family::Obj
                             && !shape_ways.contains(&g.way)
                             && match f.prev {
