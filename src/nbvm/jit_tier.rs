@@ -85,9 +85,12 @@ const REALM_POLL_INTERVAL: u64 = 32;
 
 /// Points [`TierRuntime::poll_interval`] at the interval for the realm's
 /// state: [`REALM_POLL_INTERVAL`] when a realm was made since the last
-/// look (`Realm::realms_made`), else [`POLL_INTERVAL`].
+/// back-edge poll (`Realm::realms_made`), else [`POLL_INTERVAL`]. `poll`:
+/// this is a back-edge poll, which then counts as the last look (an entry
+/// into compiled code — a call the polling loop makes — does not, so a
+/// loop making realms through calls keeps the short interval).
 #[inline]
-fn refresh_poll_interval(ctx: &mut Ctx) {
+fn refresh_poll_interval(ctx: &mut Ctx, poll: bool) {
     if !ctx.realm.multi_realm || exit_stress() {
         return;
     }
@@ -97,7 +100,9 @@ fn refresh_poll_interval(ctx: &mut Ctx) {
     } else {
         REALM_POLL_INTERVAL
     };
-    ctx.jit_rt.realms_seen = made;
+    if poll {
+        ctx.jit_rt.realms_seen = made;
+    }
 }
 
 /// The generic tier's per-context runtime state.
@@ -162,7 +167,8 @@ pub(super) struct TierRuntime {
     left: Option<(usize, alloc::vec::Vec<(usize, Reg)>)>,
     /// What a back-edge poll returns to its loop: polls until the next one.
     poll_interval: u64,
-    /// `Realm::realms_made` as [`refresh_poll_interval`] last saw it.
+    /// `Realm::realms_made` as the last back-edge poll saw it
+    /// ([`refresh_poll_interval`]).
     realms_seen: u32,
     /// Set by a compiled integer version's overflow bail (or entry
     /// failure) that asked for a register's demotion: the next back-edge
@@ -608,7 +614,7 @@ fn run_compiled_at(
     exitable: bool,
     keep: bool,
 ) -> Option<Result<FrameExit, VmError>> {
-    refresh_poll_interval(ctx);
+    refresh_poll_interval(ctx, false);
     let saved = ctx.jit_funcs.replace(funcs as *const [FnProto]);
     let outer_base = ctx.jit_rt.base;
     let base = ctx.jit_rt.handlers.len();
@@ -7473,7 +7479,7 @@ pub(crate) fn jit_helper_backedge(
             .as_ref()
             .is_some_and(crate::interrupt::Interrupt::is_tripped)
     {
-        refresh_poll_interval(ctx);
+        refresh_poll_interval(ctx, true);
         return ctx.jit_rt.poll_interval;
     }
     #[allow(unsafe_code)]
@@ -7524,6 +7530,10 @@ pub(crate) fn jit_helper_backedge(
     if req != 0 {
         site_request(ctx, funcs, req);
     }
+    // (As the usual poll: the realm-making interval lasts only while realms
+    // are made. The activation that may leave polls here every time, and
+    // kept [`REALM_POLL_INTERVAL`] for good once a realm had been made.)
+    refresh_poll_interval(ctx, true);
     ctx.jit_rt.poll_interval
 }
 }
