@@ -257,7 +257,8 @@ fn install_encoding(interp: &mut Interp) {
                 (DEC_FATAL, "fatal"),
                 (DEC_IGNORE_BOM, "ignoreBOM"),
             ] {
-                let v = hidden_slot(cx, this, key).ok_or_else(|| invalid_this(cx, "TextDecoder"))?;
+                let v =
+                    hidden_slot(cx, this, key).ok_or_else(|| invalid_this(cx, "TextDecoder"))?;
                 cx.interp_mut().realm_mut().set_property(out, name, v);
             }
             Ok(NanBox::handle(out.to_raw()))

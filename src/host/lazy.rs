@@ -143,6 +143,7 @@ pub struct Deferred {
     /// The core modules' registry (a persistent slot), once the deferred
     /// `process` group installed them: what [`Group::Perf`] loads
     /// `node:perf_hooks` from.
+    #[cfg_attr(not(feature = "module"), allow(dead_code))]
     lib: Rc<Cell<Option<u32>>>,
 }
 
