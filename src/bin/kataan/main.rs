@@ -66,6 +66,23 @@ fn limit_address_space() {
             setrlimit(RLIMIT_AS, &RLimit { cur: cap, max: cap });
         }
     }
+    // glibc gives each new thread its own malloc arena (64 MiB of address
+    // space each, up to eight per core): a program with a hundred threads
+    // of blocking I/O would reach the cap above through reservations alone.
+    // A few shared arenas serve the C library's own small allocations (the
+    // engine allocates through its own pool).
+    #[cfg(target_env = "gnu")]
+    {
+        const M_ARENA_MAX: i32 = -8;
+        unsafe extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        // SAFETY: `mallopt` takes two integers and only adjusts the
+        // allocator's tuning; it runs before any thread is started.
+        unsafe {
+            mallopt(M_ARENA_MAX, 4);
+        }
+    }
 }
 
 fn main() -> ExitCode {
