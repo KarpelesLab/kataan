@@ -56,10 +56,16 @@ pub(crate) struct PinArena {
 /// activation and three a `call`; a body that only does arithmetic and
 /// calls, such as a recursive `fib`, would pay them for nothing. Either
 /// choice is sound: the unpinned sequences load the arena at each walk.)
+/// An inlined plain call's guard (its call op a `CallValue`) decodes a heap
+/// handle only out of line, when its memos miss: it alone does not pin
+/// (`KATAAN_JIT_PINCALL=0`: it does).
 pub(crate) fn worth_pinning(ops: &[super::GenericOp]) -> bool {
     use super::GenericOp as G;
-    ops.iter().any(|o| {
-        matches!(
+    ops.iter().any(|o| match *o {
+        G::InlineGuard { call, .. } => {
+            !pin_call_skip_enabled() || !matches!(ops.get(call as usize), Some(G::CallValue { .. }))
+        }
+        _ => matches!(
             o,
             G::GetProp { .. }
                 | G::GetMethod { .. }
@@ -75,9 +81,16 @@ pub(crate) fn worth_pinning(ops: &[super::GenericOp]) -> bool {
                 | G::CallMethod { .. }
                 | G::CallWithMethod { .. }
                 | G::CallKey { .. }
-                | G::InlineGuard { .. }
-        )
+        ),
     })
+}
+
+/// Whether an inlined plain call's guard leaves a body unpinned
+/// ([`worth_pinning`]): unless `KATAAN_JIT_PINCALL=0`. Read once per
+/// process.
+fn pin_call_skip_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_PINCALL").is_none_or(|v| v != "0"))
 }
 
 impl X64Assembler {
