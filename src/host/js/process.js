@@ -44,7 +44,8 @@ function stdioStream(fd, write) {
   };
   s.destroySoon = s.destroy;
   s._destroy = function (err, cb) { cb(err); };
-  // A terminal's size follows SIGWINCH (`'resize'`), as in Node.
+  // A terminal's size follows SIGWINCH (`'resize'`), as in Node. (Windows
+  // has none: src/host/js/tty.js polls the console there.)
   if (s.isTTY && typeof s._refreshSize === "function" && proc.platform !== "win32" &&
       typeof h.signalMain === "function" && h.signalMain()) {
     try { proc.on("SIGWINCH", function () { s._refreshSize(); }); } catch (e) { /* no signals here */ }

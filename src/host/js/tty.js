@@ -5,8 +5,8 @@
 // `stream.Readable` / `stream.Writable`s rather than `net.Socket`s. On Unix,
 // `process.stdout` / `process.stderr` listen for SIGWINCH (see
 // src/host/js/process.js) and call `_refreshSize()`, which re-reads the size
-// and emits `'resize'` when it changed. Windows has no SIGWINCH and the
-// console's resizes are not watched, so no `'resize'` fires there.
+// and emits `'resize'` when it changed. Windows has no SIGWINCH: there a
+// console stream with `'resize'` listeners polls its size (`pollResize`).
 (function (lib, h) {
 "use strict";
 var g = globalThis;
@@ -109,6 +109,25 @@ function WriteStream(fd) {
     this.columns = size[0];
     this.rows = size[1];
   }
+  if (g.process && g.process.platform === "win32") pollResize(this);
+}
+
+// Windows has no SIGWINCH: while a console stream has `'resize'`
+// listeners, an unref'd timer re-reads the console's window size four times
+// a second (`_refreshSize` emits `'resize'` when it changed). Nothing runs
+// without listeners, and the timer never keeps the process alive.
+function pollResize(s) {
+  var timer = null;
+  s.on("newListener", function (ev) {
+    if (ev !== "resize" || timer !== null) return;
+    timer = g.setInterval(function () { s._refreshSize(); }, 250);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  });
+  s.on("removeListener", function (ev) {
+    if (ev !== "resize" || timer === null || s.listenerCount("resize") !== 0) return;
+    g.clearInterval(timer);
+    timer = null;
+  });
 }
 Object.setPrototypeOf(WriteStream.prototype, stream.Writable.prototype);
 Object.setPrototypeOf(WriteStream, stream.Writable);
