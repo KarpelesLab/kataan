@@ -1395,6 +1395,10 @@ pub(super) struct NumGen {
     /// Per pc: the receiver-cache way of a region truthiness test on an
     /// object ([`Self::truthy_cacheable`]), as `recv_cache::plan` placed it.
     truthy_ways: Vec<Option<TruthyWay>>,
+    /// Per `JumpIfFalse` testing an inlined call's callee right before its
+    /// guard: the guard's proof slot, whose value (when it is the
+    /// condition's) is a function, truthy.
+    truthy_fns: Vec<Option<i32>>,
     /// Where a back-edge poll that asks the body to leave for the
     /// interpreter jumps (with the promoted registers flushed).
     pub(super) leave_exit: Option<Label>,
@@ -2594,6 +2598,7 @@ impl NumGen {
             copy: false,
             copy_labels: vec![None; n],
             truthy_ways: Vec::new(),
+            truthy_fns: Vec::new(),
             leave_exit: None,
             nest_entries: Vec::new(),
             inner_entries: Vec::new(),
@@ -3672,6 +3677,10 @@ impl NumGen {
     }
 
     /// The receiver-cache ways of the region truthiness tests (per pc).
+    pub(super) fn set_truthy_fns(&mut self, fns: Vec<Option<i32>>) {
+        self.truthy_fns = fns;
+    }
+
     pub(super) fn set_truthy_ways(&mut self, ways: Vec<Option<TruthyWay>>) {
         self.truthy_ways = ways;
     }
@@ -7417,6 +7426,10 @@ impl NumGen {
                 let stub = a.new_label();
                 let resume = a.new_label();
                 self.load_gpr(a, reg, RAX, cond);
+                if let Some(bits) = self.truthy_fns.get(pc).copied().flatten() {
+                    a.g_cmp_mem(RAX, super::call_seq::r::RBP, bits);
+                    a.jcc(CC_E, resume);
+                }
                 if let Some(w) = self.truthy_ways.get(pc).copied().flatten() {
                     // An object first (the usual condition here): through
                     // its way, filling it (anything else goes on below).

@@ -7677,6 +7677,14 @@ fn tdz_repeats(ops: &[GenericOp], bytecode: &[crate::nbvm::Op], osr: &[usize]) -
     out
 }
 
+/// Whether a truthiness test of an inlined call's callee right before its
+/// guard first compares it with the value the guard proved
+/// (`KATAAN_JIT_FNTEST=0` turns it off). Read once per process.
+fn fn_test_proof_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_FNTEST").is_none_or(|v| v != "0"))
+}
+
 /// Whether a fresh chain's straight run of adds may hold a constant
 /// between two of them (`this.x = x; this.y = 1;`): the run's first add
 /// stores it first (`KATAAN_JIT_RUNCONST=0` turns it off). Read once per
@@ -11499,6 +11507,24 @@ impl JitFunction {
                 proved_base - 8 * (n_proved as i32 + k) - 8,
             )
         };
+        // The truthiness test of an inlined call's callee right before its
+        // guard (a class's field initializer): first against the value the
+        // guard proved since the last call (`InlineEmit::proved`'s bits
+        // slot), its key's function, truthy.
+        let fn_proofs: Vec<Option<i32>> = (0..ops.len())
+            .map(|pc| match (&ops[pc], bytecode.get(pc + 1)) {
+                (
+                    &GenericOp::JumpIfFalse { cond, target },
+                    Some(crate::nbvm::Op::InlineGuard { callee, .. }),
+                ) if fn_test_proof_enabled() && target > pc && *callee == cond => proved_slot
+                    .get(pc + 1)
+                    .copied()
+                    .flatten()
+                    .map(|k| inl_proved(k).0),
+                _ => None,
+            })
+            .collect();
+        num.set_truthy_fns(fn_proofs.clone());
         // Whether op `i` is in a loop (a back-edge spans it): the guards
         // below keep a proof only there — elsewhere a guard runs again only
         // after a call, which empties it, so it would only cost.
@@ -20695,6 +20721,15 @@ impl JitFunction {
                     }
                     let to = num.branch_label(&labels, op_idx, target)?;
                     let stay = a.new_label();
+                    // The test of an inlined call's callee before its guard
+                    // (a class's field initializer): the value the guard
+                    // proved since the last call is its key's function,
+                    // truthy.
+                    if let Some(bits) = fn_proofs[op_idx] {
+                        a.load_rax(disp(cond));
+                        a.g_cmp_mem(call_seq::r::RAX, call_seq::r::RBP, bits);
+                        a.je(stay);
+                    }
                     if target > op_idx && truthy_br_enabled() {
                         truthy_branch!(op_idx, cond, stay, to);
                     } else {
