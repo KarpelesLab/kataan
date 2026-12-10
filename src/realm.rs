@@ -910,6 +910,9 @@ pub struct Realm {
     /// other, the epoch counts a change (see
     /// [`restore_intrinsics`](Self::restore_intrinsics)).
     epoch_intrinsics: Vec<Option<RealmIntrinsics>>,
+    /// The [`RealmIntrinsics::stamp`] of the intrinsic slots as they stand
+    /// (`0`: none minted yet).
+    intrinsics_stamp: u32,
     /// Per heap slot: the realm (`running_realm`'s numbering) of the
     /// function there, when a created realm's: `0` for the main realm's (or
     /// no function), [`Realm::FN_REALM_FAR`] for a created realm numbered
@@ -1403,7 +1406,7 @@ pub(crate) struct RealmDefaults {
     keep: Option<Handle>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default)]
 pub struct RealmIntrinsics {
     /// `%Object.prototype%` — the default `[[Prototype]]` of a plain object.
     pub default_object_proto: Option<Handle>,
@@ -1431,6 +1434,48 @@ pub struct RealmIntrinsics {
     pub throw_type_error: Option<Handle>,
     /// Which realm these are ([`Realm::running_realm`]'s numbering).
     pub realm: u32,
+    /// What names these very slots (`0`: nothing known): a snapshot of the
+    /// realm's slots carries the stamp the realm minted when they last
+    /// changed (every intrinsic-slot setter mints one, from a process-wide
+    /// counter), so two snapshots of one stamp hold the same slots, and
+    /// [`Realm::restore_intrinsics`] tells the intrinsics a realm last ran
+    /// with by the stamp instead of comparing every slot. Not part of
+    /// equality.
+    pub stamp: u32,
+}
+
+impl PartialEq for RealmIntrinsics {
+    fn eq(&self, o: &Self) -> bool {
+        self.default_object_proto == o.default_object_proto
+            && self.array_proto == o.array_proto
+            && self.promise_proto == o.promise_proto
+            && self.function_proto == o.function_proto
+            && self.symbol_proto == o.symbol_proto
+            && self.string_proto == o.string_proto
+            && self.bigint_proto == o.bigint_proto
+            && self.number_proto == o.number_proto
+            && self.boolean_proto == o.boolean_proto
+            && self.typed_array == o.typed_array
+            && self.array_buffer_proto == o.array_buffer_proto
+            && self.throw_type_error == o.throw_type_error
+            && self.realm == o.realm
+    }
+}
+
+impl Eq for RealmIntrinsics {}
+
+/// The source of [`RealmIntrinsics::stamp`]s (process-wide, so a stamp
+/// names one set of slots whichever realm or interpreter minted it).
+static INTRINSICS_STAMPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+/// A fresh [`RealmIntrinsics::stamp`] (never `0`).
+pub(crate) fn mint_intrinsics_stamp() -> u32 {
+    loop {
+        let s = INTRINSICS_STAMPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if s != 0 {
+            return s;
+        }
+    }
 }
 
 impl Default for Realm {
@@ -1606,6 +1651,7 @@ impl Realm {
             realms_made: 0,
             epoch_owner: crate::object::new_epoch_owner(),
             epoch_intrinsics: Vec::new(),
+            intrinsics_stamp: 0,
             created_fns: Vec::new(),
             created_fns_young: Vec::new(),
             realm_defaults: Vec::new(),
@@ -2152,14 +2198,14 @@ impl Realm {
     /// Records the shared abstract `%TypedArray%` intrinsic constructor handle.
     pub fn set_typed_array_intrinsic(&mut self, handle: Handle) {
         // (An intrinsic slot changes: see `note_epoch_intrinsics`.)
-        crate::object::bump_proto_epoch();
+        self.intrinsic_slot_changed();
         self.typed_array_intrinsic = Some(handle);
     }
 
     /// Records the realm's `%ArrayBuffer.prototype%` intrinsic.
     pub fn set_array_buffer_proto_intrinsic(&mut self, handle: Handle) {
         // (An intrinsic slot changes: see `note_epoch_intrinsics`.)
-        crate::object::bump_proto_epoch();
+        self.intrinsic_slot_changed();
         self.array_buffer_proto_intrinsic = Some(handle);
     }
 
@@ -2173,7 +2219,7 @@ impl Realm {
     /// `[[Prototype]]` for every ordinary/native callable.
     pub fn set_function_proto_intrinsic(&mut self, handle: Handle) {
         // A default `[[Prototype]]` changes: retire every validated chain.
-        crate::object::bump_proto_epoch();
+        self.intrinsic_slot_changed();
         self.function_proto_intrinsic = Some(handle);
         self.jit_function_proto = NanBox::handle(handle.to_raw()).to_bits();
         self.jit_vmfn_plain = false;
@@ -2183,7 +2229,7 @@ impl Realm {
     /// Records the realm's single `%ThrowTypeError%` intrinsic.
     pub fn set_throw_type_error_intrinsic(&mut self, handle: Handle) {
         // (An intrinsic slot changes: see `note_epoch_intrinsics`.)
-        crate::object::bump_proto_epoch();
+        self.intrinsic_slot_changed();
         self.throw_type_error_intrinsic = Some(handle);
     }
 
@@ -2197,7 +2243,7 @@ impl Realm {
     /// `[[Prototype]]` for every dense `Cell::Array`.
     pub fn set_array_proto_intrinsic(&mut self, handle: Handle) {
         // A default `[[Prototype]]` may change: retire every validated chain.
-        crate::object::bump_proto_epoch();
+        self.intrinsic_slot_changed();
         self.array_proto_intrinsic = Some(handle);
         self.add_jit_flags(handle, crate::object::JIT_FLAG_NO_INLINE_SET);
         // The first realm installed on this heap fixes the *derived* default for
@@ -2253,7 +2299,7 @@ impl Realm {
     /// Records the realm's `%Promise.prototype%` intrinsic.
     pub fn set_promise_proto_intrinsic(&mut self, handle: Handle) {
         // (An intrinsic slot changes: see `note_epoch_intrinsics`.)
-        crate::object::bump_proto_epoch();
+        self.intrinsic_slot_changed();
         self.promise_proto_intrinsic = Some(handle);
     }
 
@@ -2285,6 +2331,7 @@ impl Realm {
             array_buffer_proto: self.array_buffer_proto_intrinsic,
             throw_type_error: self.throw_type_error_intrinsic,
             realm: self.running_realm,
+            stamp: self.intrinsics_stamp,
         }
     }
 
@@ -2324,6 +2371,7 @@ impl Realm {
         self.typed_array_intrinsic = s.typed_array;
         self.array_buffer_proto_intrinsic = s.array_buffer_proto;
         self.throw_type_error_intrinsic = s.throw_type_error;
+        self.intrinsics_stamp = s.stamp;
         self.set_running_realm(s.realm);
     }
 
@@ -2342,11 +2390,22 @@ impl Realm {
             self.epoch_intrinsics.resize(i + 1, None);
         }
         let rec = &mut self.epoch_intrinsics[i];
-        if rec.as_ref() == Some(s) {
+        // (By the stamp when both carry the same: the same slots.)
+        if let Some(r) = rec
+            && ((s.stamp != 0 && r.stamp == s.stamp) || *r == *s)
+        {
+            r.stamp = s.stamp;
             return false;
         }
         *rec = Some(*s);
         true
+    }
+
+    /// An intrinsic slot changes: every validated chain retired, and the
+    /// slots named by a fresh [`RealmIntrinsics::stamp`].
+    fn intrinsic_slot_changed(&mut self) {
+        crate::object::bump_proto_epoch();
+        self.intrinsics_stamp = mint_intrinsics_stamp();
     }
 
     /// [`Realm::running_realm`] while a realm is being built (its
@@ -2659,21 +2718,21 @@ impl Realm {
     /// Records the realm's `%Symbol.prototype%` intrinsic — the `[[Prototype]]`
     /// for every `Cell::Symbol` primitive.
     pub fn set_symbol_proto_intrinsic(&mut self, handle: Handle) {
-        crate::object::bump_proto_epoch();
+        self.intrinsic_slot_changed();
         self.symbol_proto_intrinsic = Some(handle);
     }
 
     /// Records the realm's `%String.prototype%` intrinsic — the `[[Prototype]]`
     /// for every `Cell::Str` primitive.
     pub fn set_string_proto_intrinsic(&mut self, handle: Handle) {
-        crate::object::bump_proto_epoch();
+        self.intrinsic_slot_changed();
         self.string_proto_intrinsic = Some(handle);
     }
 
     /// Records the realm's `%BigInt.prototype%` intrinsic — the `[[Prototype]]`
     /// for every `Cell::BigInt` primitive.
     pub fn set_bigint_proto_intrinsic(&mut self, handle: Handle) {
-        crate::object::bump_proto_epoch();
+        self.intrinsic_slot_changed();
         self.bigint_proto_intrinsic = Some(handle);
     }
 
@@ -2685,7 +2744,7 @@ impl Realm {
         boolean: Option<Handle>,
     ) {
         // (An intrinsic slot changes: see `note_epoch_intrinsics`.)
-        crate::object::bump_proto_epoch();
+        self.intrinsic_slot_changed();
         self.number_proto_intrinsic = number;
         self.boolean_proto_intrinsic = boolean;
     }
@@ -3298,7 +3357,7 @@ impl Realm {
     /// plain objects (so they inherit `toString`, `hasOwnProperty`, …).
     pub fn set_default_object_proto(&mut self, proto: Handle) {
         // (An intrinsic slot changes: see `note_epoch_intrinsics`.)
-        crate::object::bump_proto_epoch();
+        self.intrinsic_slot_changed();
         self.default_object_proto = Some(proto);
         self.jit_default_proto = proto.to_raw();
     }

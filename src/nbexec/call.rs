@@ -397,20 +397,19 @@ impl Interp {
             ),
         };
         let depth = self.realm_guards.len();
+        let left = self.cur_realm;
+        let out = (self.global_scope.id(), self.global_this.to_bits());
+        // (The caller's scopes moved into the guard, not cloned.)
+        let current = core::mem::replace(&mut self.current, gs.clone());
         self.realm_guards.push(SavedRealm {
-            realm: self.cur_realm,
-            global_this: self.global_this,
-            global_scope: self.global_scope.clone(),
-            current: self.current.clone(),
+            realm: left,
+            global_this: core::mem::replace(&mut self.global_this, gt),
+            global_scope: core::mem::replace(&mut self.global_scope, gs),
+            current,
             intrinsics: self.realm.intrinsics_snapshot(),
         });
         let guard = RealmGuard::Swapped(depth);
-        let left = self.cur_realm;
-        let out = (self.global_scope.id(), self.global_this.to_bits());
         self.cur_realm = realm;
-        self.global_this = gt;
-        self.current = gs.clone();
-        self.global_scope = gs;
         // (Compiled code keeps global read addresses per scope epoch.)
         self.switch_global_epoch(left, out);
         // The realm-wide intrinsic slots are a *single* set of `Realm` fields, so

@@ -241,6 +241,8 @@ impl Interp {
             array_buffer_proto: fwd_opt(i.array_buffer_proto),
             throw_type_error: fwd_opt(i.throw_type_error),
             realm: i.realm,
+            // (Other slots than the template's: a stamp of their own.)
+            stamp: crate::realm::mint_intrinsics_stamp(),
         };
         if let Some(v) = t.values_fn {
             let v = fwd(v);

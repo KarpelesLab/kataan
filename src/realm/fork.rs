@@ -180,6 +180,7 @@ impl Realm {
             realms_made: self.realms_made.clone(),
             epoch_owner: crate::object::new_epoch_owner(),
             epoch_intrinsics: alloc::vec::Vec::new(),
+            intrinsics_stamp: self.intrinsics_stamp,
             created_fns: self.created_fns.clone(),
             created_fns_young: self.created_fns_young.clone(),
             realm_defaults: self.realm_defaults.clone(),
