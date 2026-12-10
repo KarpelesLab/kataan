@@ -323,6 +323,8 @@ fn run_modules(mods: &[(&str, &str)]) -> (String, usize) {
             .collect(),
     );
     let mut interp = Interp::new();
+    // (The same modules for a dynamic `import()`.)
+    interp.set_module_host(alloc::rc::Rc::new(MemModules(host.0.clone())));
     interp.run_module(mods[0].0, &host).expect("module");
     let peak = interp.realm().heap_high_water();
     let check = Parser::parse_program("globalThis.result").expect("parse");
@@ -405,5 +407,201 @@ fn a_top_level_await_graph_collects() {
     assert!(
         verifying() || peak < 200_000,
         "{peak} objects at once: a module body did not collect"
+    );
+}
+
+// --- module bodies evaluated from inside a host operation ---
+
+/// A module churning `n` objects at its top level, exporting what it kept.
+#[cfg(all(feature = "module", feature = "std"))]
+fn churning_lib(n: usize) -> String {
+    format!(
+        "const sink = [];
+         export const box = {{ tag: 'lib', list: [1, 2] }};
+         export let last;
+         export function probe() {{ return [box.tag, last.list[0]].join(':'); }}
+         for (let i = 0; i < {n}; i++) {{ last = {{ i: i, list: [i] }}; sink[i & 1023] = last; }}"
+    )
+}
+
+/// How many objects the churning tests make (fewer under the
+/// verification, which keeps every swept one).
+#[cfg(all(feature = "module", feature = "std"))]
+fn churn_n() -> usize {
+    if verifying() { 20_000 } else { 400_000 }
+}
+
+/// The bound on the heap's high-water mark that says a churning body
+/// collected (keeping its garbage would be ~800k objects).
+#[cfg(all(feature = "module", feature = "std"))]
+const CHURN_BOUND: usize = 200_000;
+
+/// Runs the script `src` on a fresh interpreter whose module host serves
+/// `mods` (after `prelude`, a script run first when given), then returns
+/// `globalThis.result` with the heap's high-water mark.
+#[cfg(all(feature = "module", feature = "std"))]
+fn run_script_with_modules(
+    prelude: Option<&str>,
+    src: &str,
+    mods: &[(&str, &str)],
+) -> (String, usize) {
+    let host = MemModules(
+        mods.iter()
+            .map(|(k, v)| (String::from(*k), String::from(*v)))
+            .collect(),
+    );
+    let mut interp = Interp::new();
+    interp.set_module_host(alloc::rc::Rc::new(host));
+    let leak = |src: &str| -> &'static crate::ast::Program {
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Parser::parse_program(src).expect("parse"),
+        ))
+    };
+    if let Some(p) = prelude {
+        interp.run(leak(p)).expect("prelude");
+    }
+    interp.run(leak(src)).expect("exec");
+    let peak = interp.realm().heap_high_water();
+    let v = interp.run(leak("globalThis.result")).expect("exec");
+    assert_eq!(
+        interp.realm().gc_verify_hits(),
+        0,
+        "a swept object was used"
+    );
+    (interp.realm().to_display_string(v), peak)
+}
+
+/// A dynamic `import()` from a script evaluates the graph in place, from
+/// inside the call: its module bodies collect, the caller's values and the
+/// graph's state intact.
+#[cfg(all(feature = "module", feature = "std"))]
+#[test]
+fn a_dynamically_imported_module_body_collects() {
+    let n = churn_n();
+    let (v, peak) = run_script_with_modules(
+        None,
+        "var kept = { k: [1, 2, 3] };
+         function go(spec) {
+           var local = { l: 'local' };
+           var p = import(spec);
+           return p.then(function (ns) { return [local.l, ns.probe()].join(); });
+         }
+         go('lib.mjs').then(function (s) { globalThis.result = [s, kept.k.join('')].join(); });",
+        &[("lib.mjs", &churning_lib(n))],
+    );
+    assert_eq!(v, format!("local,lib:{},123", n - 1));
+    assert!(
+        verifying() || peak < CHURN_BOUND,
+        "{peak} objects at once: the imported module's body did not collect"
+    );
+}
+
+/// A dynamic `import()` from a module body waits for the enclosing
+/// `Evaluate()` (a job the collecting loop runs): its graph collects too.
+#[cfg(all(feature = "module", feature = "std"))]
+#[test]
+fn a_module_importing_dynamically_collects() {
+    let n = churn_n();
+    let main = "const held = { h: 'held' };
+                const ns = await import('lib.mjs');
+                globalThis.result = [held.h, ns.probe()].join();";
+    let (v, peak) = run_modules(&[("main.mjs", main), ("lib.mjs", &churning_lib(n))]);
+    assert_eq!(v, format!("held,lib:{}", n - 1));
+    assert!(
+        verifying() || peak < CHURN_BOUND,
+        "{peak} objects at once: the imported module's body did not collect"
+    );
+}
+
+/// `ShadowRealm.prototype.importValue` evaluates the graph inside the
+/// realm: its bodies collect, and run in that realm.
+#[cfg(all(feature = "module", feature = "std"))]
+#[test]
+fn a_shadow_realm_import_value_body_collects() {
+    let n = churn_n();
+    let lib = format!(
+        "{}
+         export function sameRealm() {{ return Object.getPrototypeOf([]) === Array.prototype; }}
+         export const atTop = Object.getPrototypeOf({{}}) === Object.prototype;
+         export function top() {{ return atTop; }}",
+        churning_lib(n)
+    );
+    let (v, peak) = run_script_with_modules(
+        None,
+        "var sr = new ShadowRealm(), kept = { k: 'kept' };
+         Promise.all([sr.importValue('lib.mjs', 'probe'), sr.importValue('lib.mjs', 'sameRealm'),
+                      sr.importValue('lib.mjs', 'top')])
+           .then(function (fs) { globalThis.result = [kept.k, fs[0](), fs[1](), fs[2]()].join(); });",
+        &[("lib.mjs", &lib)],
+    );
+    assert_eq!(v, format!("kept,lib:{},true,true", n - 1));
+    assert!(
+        verifying() || peak < CHURN_BOUND,
+        "{peak} objects at once: the module body did not collect"
+    );
+}
+
+/// A deferred namespace's first access evaluates its module synchronously,
+/// inside the member access: the body collects.
+#[cfg(all(feature = "module", feature = "std"))]
+#[test]
+fn a_deferred_namespace_first_access_collects() {
+    let n = churn_n();
+    let main = "import defer * as ns from 'lib.mjs';
+                const held = { h: 'held' };
+                const tag = ns.box.tag;
+                globalThis.result = [held.h, tag, ns.probe()].join();";
+    let (v, peak) = run_modules(&[("main.mjs", main), ("lib.mjs", &churning_lib(n))]);
+    assert_eq!(v, format!("held,lib,lib:{}", n - 1));
+    assert!(
+        verifying() || peak < CHURN_BOUND,
+        "{peak} objects at once: the deferred module's body did not collect"
+    );
+}
+
+/// With a second realm alive, module bodies — a dynamically imported
+/// graph's, and an entry graph's — still collect.
+#[cfg(all(feature = "module", feature = "std"))]
+#[test]
+fn module_bodies_collect_with_a_second_realm_alive() {
+    let n = churn_n();
+    let (v, peak) = run_script_with_modules(
+        Some("globalThis.sr = new ShadowRealm(); globalThis.srv = sr.evaluate('1 + 1');"),
+        "import('lib.mjs').then(function (ns) { globalThis.result = [srv, ns.probe()].join(); });",
+        &[("lib.mjs", &churning_lib(n))],
+    );
+    assert_eq!(v, format!("2,lib:{}", n - 1));
+    assert!(
+        verifying() || peak < CHURN_BOUND,
+        "{peak} objects at once: the module body did not collect"
+    );
+    let host = MemModules(
+        [
+            (
+                "main.mjs",
+                "import { probe } from 'lib.mjs'; globalThis.result = probe();",
+            ),
+            ("lib.mjs", churning_lib(n).as_str()),
+        ]
+        .iter()
+        .map(|(k, v)| (String::from(*k), String::from(*v)))
+        .collect(),
+    );
+    let mut interp = Interp::new();
+    let pre = Parser::parse_program("globalThis.sr = new ShadowRealm(); sr.evaluate('1');")
+        .expect("parse");
+    interp
+        .run(alloc::boxed::Box::leak(alloc::boxed::Box::new(pre)))
+        .expect("prelude");
+    interp.run_module("main.mjs", &host).expect("module");
+    let peak = interp.realm().heap_high_water();
+    assert_eq!(
+        interp.realm().gc_verify_hits(),
+        0,
+        "a swept object was used"
+    );
+    assert!(
+        verifying() || peak < CHURN_BOUND,
+        "{peak} objects at once: the entry graph's bodies did not collect"
     );
 }

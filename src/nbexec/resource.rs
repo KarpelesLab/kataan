@@ -1471,8 +1471,16 @@ impl Interp {
         // captured now, before the realm swap, so a Test262 sibling fixture is
         // found next to the test file.
         let referrer = self.current_module_key();
-        let outcome =
-            self.shadow_realm_import(realm_idx, specifier, referrer.as_deref(), export_name);
+        // (`promise` is what this frame holds across the evaluation, which
+        // may collect.)
+        let keep = [NanBox::handle(promise.to_raw())];
+        let outcome = self.shadow_realm_import(
+            realm_idx,
+            specifier,
+            referrer.as_deref(),
+            export_name,
+            &keep,
+        );
         match outcome {
             Ok(value) => {
                 // GetWrappedValue(callerRealm, value).

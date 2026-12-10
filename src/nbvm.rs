@@ -12434,7 +12434,9 @@ fn run_frame_at_ic(
             } => {
                 let s = regs[*spec as usize];
                 let o = opts.map(|r| regs[r as usize]);
-                match with_host(ctx, |h| h.dynamic_import(*module, s, o, *phase)) {
+                // (Lending the registers: a graph the import evaluates in
+                // place may collect, see `Interp::with_entered_module_body_gc`.)
+                match with_host_regs(ctx, regs, |h| h.dynamic_import(*module, s, o, *phase)) {
                     Some(Ok(v)) => regs[*dst as usize] = v,
                     Some(Err(e)) => handle_throw!(VmError::from(e)),
                     None => return Err(VmError::Unsupported),

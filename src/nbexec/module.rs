@@ -2147,7 +2147,19 @@ impl Interp {
                 "Cannot access a deferred module namespace while the module is being evaluated",
             ));
         }
-        self.evaluate_module_now(&dep)?;
+        // Inside an audited segment (a VM member access, `in`, a built-in's
+        // own...: `crate::realm::host_roots`), the evaluation is user code
+        // run on the segment's behalf, as a getter or a proxy trap would be:
+        // its module bodies collect, the namespace rooted for the segment.
+        if self.audited() {
+            self.audit_hold(NanBox::handle(handle.to_raw()));
+            let outer = self.modules.body_gc.replace(self.call_serial);
+            let r = self.evaluate_module_now(&dep);
+            self.modules.body_gc = outer;
+            r?;
+        } else {
+            self.evaluate_module_now(&dep)?;
+        }
         self.deferred_namespaces.remove(&handle.to_raw());
         // The deferred namespace's data properties were snapshotted at creation
         // time — before the module ran, so each held `undefined`. Now that the
@@ -2344,7 +2356,11 @@ impl Interp {
         let outcome: Result<(), ExecError> = (|this: &mut Self| {
             this.load_module(dep, &*host, type_attr)?;
             this.link_module(dep)?;
-            let evaluated = this.evaluate_module(dep)?;
+            // (Its bodies collect when this host call may: see
+            // `with_entered_module_body_gc`. Only `promise` is held.)
+            let keep = [NanBox::handle(promise.to_raw())];
+            let evaluated =
+                this.with_entered_module_body_gc(&keep, |this| this.evaluate_module(dep))?;
             this.settle_namespace_when(evaluated, dep, promise, false);
             Ok(())
         })(self);
@@ -2377,8 +2393,10 @@ impl Interp {
             let mut gathered = Vec::new();
             this.gather_async_transitive_deps(dep, &mut seen, &mut gathered);
             let mut pending: Vec<crate::heap::Handle> = Vec::new();
+            let keep = [NanBox::handle(promise.to_raw())];
             for m in &gathered {
-                let p = this.evaluate_module(m)?;
+                // (The capabilities gathered are their records', rooted.)
+                let p = this.with_entered_module_body_gc(&keep, |this| this.evaluate_module(m))?;
                 if this
                     .realm
                     .promise_state(p)
@@ -2647,6 +2665,7 @@ impl Interp {
         specifier: &str,
         referrer: Option<&str>,
         export_name: &str,
+        keep: &[NanBox],
     ) -> Result<NanBox, ExecError> {
         let host = self.module_host();
         let dep = host
@@ -2708,7 +2727,9 @@ impl Interp {
             // integration has no event loop of its own to drive it.)
             this.load_module(&dep, &*host, None)?;
             this.link_module(&dep)?;
-            this.evaluate_module_now(&dep)?;
+            // (Its bodies collect when the `importValue` call may: what this
+            // frame and the swap hold is rooted, `keep` and `held`.)
+            this.with_entered_module_body_gc(keep, |this| this.evaluate_module_now(&dep))?;
             let ns = this.namespace_object(&dep)?;
             let ns_h = ns
                 .as_handle()
@@ -3013,10 +3034,22 @@ impl Interp {
     /// with `this` undefined: collecting when module evaluation's own scope
     /// is the live one (see `ModuleRegistry::body_gc`).
     fn vm_call_proto(&mut self, id: u32) -> Result<NanBox, ExecError> {
-        let f = NanBox::handle(self.realm.new_vm_function(id, Vec::new()).to_raw());
-        if self.modules.body_gc == Some(self.call_serial) && self.realm.host_roots.live() {
+        let h = self.realm.new_vm_function(id, Vec::new());
+        let f = NanBox::handle(h.to_raw());
+        // A graph loaded into a created realm (`ShadowRealm.prototype.importValue`)
+        // runs its bodies in that realm, the running one: its intrinsics, and
+        // the closures the bodies make are its own.
+        if let Some(idx) = self.cur_realm {
+            self.note_fn_realm(h.to_raw(), idx);
+        }
+        if self.modules.body_gc == Some(self.call_serial)
+            && self.realm.host_roots.live()
+            && self.vm_table.is_some()
+        {
             self.root_hold(f);
-            return self.call_cb(f, NanBox::undefined(), &[]);
+            // (`call_with_this`'s call of it: its realm is the running one,
+            // nothing to enter; numbered, collection on.)
+            return self.call_vm_cb(f, NanBox::undefined(), &[]);
         }
         self.call_with_this(f, NanBox::undefined(), &[])
     }
@@ -3032,6 +3065,47 @@ impl Interp {
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let mut sc = self.root_scope_loop(vals);
+        let serial = sc.call_serial;
+        let outer = sc.modules.body_gc.replace(serial);
+        let r = f(&mut sc);
+        sc.modules.body_gc = outer;
+        r
+    }
+
+    /// Runs `f`, an `Evaluate()` a host operation reached from JS code makes
+    /// (a dynamic `import()` evaluating its graph in place,
+    /// `ShadowRealm.prototype.importValue`, a deferred namespace's first
+    /// access), its module bodies collecting when this host call is in an
+    /// active root-scope position (`crate::realm::host_roots`): the first
+    /// host call since a vouched crossing from a fully published VM frame, or
+    /// one the collecting event loop's job relayed to — numbered now when the
+    /// operation was dispatched without a number of its own and nothing was
+    /// numbered since. Then everything below it is rooted, and `vals` (what
+    /// the caller holds across `f`) and this call's `this` / `new.target` are
+    /// rooted in a scope of its own. Elsewhere the plain `f`.
+    ///
+    /// The caller's contract: across `f`, its frame and its callers' within
+    /// this host call hold no heap value but `vals`, module keys and what
+    /// the module graph roots itself.
+    pub(crate) fn with_entered_module_body_gc<R>(
+        &mut self,
+        vals: &[NanBox],
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let hr = &self.realm.host_roots;
+        if hr.activation(self.call_serial) != 0 {
+            return self.module_body_gc_scope(vals, f);
+        }
+        if hr.activation(hr.serial.wrapping_add(1)) != 0 {
+            return self.as_host_call(|i| i.module_body_gc_scope(vals, f));
+        }
+        f(self)
+    }
+
+    /// [`with_entered_module_body_gc`](Self::with_entered_module_body_gc)'s
+    /// scope, once this call is known active.
+    fn module_body_gc_scope<R>(&mut self, vals: &[NanBox], f: impl FnOnce(&mut Self) -> R) -> R {
+        let mut sc = self.root_scope(vals);
         let serial = sc.call_serial;
         let outer = sc.modules.body_gc.replace(serial);
         let r = f(&mut sc);

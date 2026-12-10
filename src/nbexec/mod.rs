@@ -12000,6 +12000,17 @@ impl crate::nbvm::VmHost for Interp {
         opts: Option<NanBox>,
         phase: u8,
     ) -> Result<NanBox, crate::nbvm::HostError> {
+        // From a frame that lent its registers (`Op::DynImport`): numbered as
+        // a built-in's call, vouched for (its first numbered call), so the
+        // graph it evaluates in place may collect
+        // (`Interp::with_entered_module_body_gc`). What runs before that —
+        // the specifier's coercion, the options' getters — collects nothing.
+        if self.realm.host_roots.crossing_linked() {
+            self.realm.host_roots.vouch();
+            return self
+                .as_host_call(|i| i.vm_dynamic_import(module, spec, opts, phase))
+                .map_err(exec_to_host);
+        }
         self.vm_dynamic_import(module, spec, opts, phase)
             .map_err(exec_to_host)
     }

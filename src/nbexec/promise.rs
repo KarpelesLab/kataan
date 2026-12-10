@@ -1236,15 +1236,16 @@ impl Interp {
         // `Array.fromAsync` step...) may open an active scope (see
         // `crate::realm::host_roots`).
         // (Only for a handler that can use it: a VM function, which may then
-        // collect, or an `Array.fromAsync` continuation, which steps the
-        // iterator under a scope of its own.)
+        // collect, an `Array.fromAsync` continuation, which steps the
+        // iterator under a scope of its own, or a deferred dynamic import,
+        // whose graph's bodies collect under one.)
         if gc
             && let Some(h) = job.handler.as_handle().map(Handle::from_raw)
             && (self.realm.is_vm_function(h)
                 || self
                     .realm
                     .bound_native_at(h)
-                    .is_some_and(|(id, _)| matches!(id, N_FROM_ASYNC_STEP | N_FROM_ASYNC_THROW)))
+                    .is_some_and(|(id, _)| scoped_job_native(id)))
         {
             let u = NanBox::undefined();
             let (t0, t1) = job.thenable.unwrap_or((u, u));
@@ -2465,6 +2466,17 @@ impl Interp {
         }
         p
     }
+}
+
+/// Whether a job whose handler is the bound native `id` runs under a scope
+/// of the collecting loop's (see `Interp::run_dequeued`): an `Array.fromAsync`
+/// continuation, or a deferred dynamic import's load / link / evaluate.
+fn scoped_job_native(id: u16) -> bool {
+    #[cfg(all(feature = "module", feature = "std"))]
+    if id == N_DYNAMIC_IMPORT_JOB {
+        return true;
+    }
+    matches!(id, N_FROM_ASYNC_STEP | N_FROM_ASYNC_THROW)
 }
 
 /// The `Promise` combinator a reaction's handlers belong to, for a stack
