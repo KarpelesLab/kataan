@@ -244,10 +244,10 @@ fn worker_start(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         }
     }
     let cb = cx.persist(on_event);
-    let to_parent = super::timers::open_source(move |cx, ev| match ev {
+    let to_parent = super::timers::open_source_job(move |cx, ev| match ev {
         super::timers::SourceEvent::Data(b) => {
             let Ok(ev) = b.downcast::<ToParent>() else {
-                return Ok(());
+                return Ok(None);
             };
             let f = cx.persistent(cb);
             let call_args = match *ev {
@@ -260,11 +260,12 @@ fn worker_start(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
                     alloc::vec![cx.string("exit"), NanBox::number(f64::from(code))]
                 }
             };
-            cx.call(f, NanBox::undefined(), &call_args).map(|_| ())
+            // (Called by the loop, as a job that may collect.)
+            Ok(Some(super::timers::JobCall::new(f, call_args)))
         }
         super::timers::SourceEvent::Closed => {
             cx.release_persistent(cb);
-            Ok(())
+            Ok(None)
         }
     });
     let id = to_parent.id();

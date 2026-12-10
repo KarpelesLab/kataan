@@ -131,12 +131,12 @@ fn cluster_worker_listen(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, Na
     };
     let secret = token();
     let slot = cx.persist(arg(args, 0));
-    let ev = super::timers::open_source(move |cx, e| {
+    let ev = super::timers::open_source_job(move |cx, e| {
         let f = cx.persistent(slot);
         let call = match e {
             SourceEvent::Data(b) => {
                 let Ok(inc) = b.downcast::<Incoming>() else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let Incoming {
                     stream,
@@ -154,7 +154,8 @@ fn cluster_worker_listen(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, Na
                 alloc::vec![cx.string("close")]
             }
         };
-        cx.call(f, NanBox::undefined(), &call).map(|_| ())
+        // (Called by the loop, as a job that may collect.)
+        Ok(Some(super::timers::JobCall::new(f, call)))
     });
     let id = ev.id();
     let closed = Arc::new(AtomicBool::new(false));

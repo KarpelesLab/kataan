@@ -204,12 +204,12 @@ fn udp_bind(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let _ = sock.set_read_timeout(Some(POLL));
     let sock = Arc::new(sock);
     let slot = cx.persist(arg(args, 3));
-    let ev = super::timers::open_source(move |cx, e| {
+    let ev = super::timers::open_source_job(move |cx, e| {
         let f = cx.persistent(slot);
         let call: Vec<NanBox> = match e {
             SourceEvent::Data(b) => {
                 let Ok(e) = b.downcast::<Ev>() else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 match *e {
                     Ev::Message(bytes, from) => {
@@ -231,7 +231,8 @@ fn udp_bind(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
                 alloc::vec![cx.string("close")]
             }
         };
-        cx.call(f, NanBox::undefined(), &call).map(|_| ())
+        // (Called by the loop, as a job that may collect.)
+        Ok(Some(super::timers::JobCall::new(f, call)))
     });
     let id = ev.id();
     let closed = Arc::new(AtomicBool::new(false));

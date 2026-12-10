@@ -36,7 +36,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use super::timers::{LoopSender, SourceEvent};
+use super::timers::{HandlerResult, JobCall, LoopSender, SourceEvent};
 
 /// An entry of a port's queue.
 enum Item {
@@ -123,7 +123,7 @@ fn hub() -> Owner {
     }) {
         return o;
     }
-    let sender = super::timers::open_source(on_hub_event);
+    let sender = super::timers::open_source_job(on_hub_event);
     super::timers::set_source_ref(sender.id(), false);
     let id = NEXT_HUB.fetch_add(1, Ordering::Relaxed);
     let o = Owner {
@@ -201,21 +201,23 @@ pub(super) fn close_thread_ports() {
     HUB.with(|h| h.borrow_mut().take());
 }
 
-/// Calls the JS dispatcher.
-fn dispatch(cx: &mut Ctx<'_>, kind: &str, id: u64, v: NanBox) -> Result<(), NanBox> {
+/// The call of the JS dispatcher, made by the loop as a job that may
+/// collect.
+fn dispatch(cx: &mut Ctx<'_>, kind: &str, id: u64, v: NanBox) -> HandlerResult {
     let Some(f) = ON_EVENT.with(|o| *o.borrow()) else {
-        return Ok(());
+        return Ok(None);
     };
     let f = cx.persistent(f);
     let k = cx.string(kind);
-    let u = cx.undefined();
-    cx.call(f, u, &[k, NanBox::number(id as f64), v])
-        .map(|_| ())
+    Ok(Some(JobCall::new(
+        f,
+        alloc::vec![k, NanBox::number(id as f64), v],
+    )))
 }
 
 /// Delivers a received message: `message` with the value, or
 /// `messageerror` when it cannot be deserialized here.
-fn deliver(cx: &mut Ctx<'_>, kind: &str, id: u64, s: Serialized) -> Result<(), NanBox> {
+fn deliver(cx: &mut Ctx<'_>, kind: &str, id: u64, s: Serialized) -> HandlerResult {
     share_memory(cx, &s);
     match cx.deserialize(s) {
         Ok(v) => dispatch(cx, kind, id, v),
@@ -223,12 +225,12 @@ fn deliver(cx: &mut Ctx<'_>, kind: &str, id: u64, s: Serialized) -> Result<(), N
     }
 }
 
-fn on_hub_event(cx: &mut Ctx<'_>, ev: SourceEvent) -> Result<(), NanBox> {
+fn on_hub_event(cx: &mut Ctx<'_>, ev: SourceEvent) -> HandlerResult {
     let SourceEvent::Data(b) = ev else {
-        return Ok(());
+        return Ok(None);
     };
     let Ok(ev) = b.downcast::<HubEvent>() else {
-        return Ok(());
+        return Ok(None);
     };
     match *ev {
         HubEvent::Port(id) => {
@@ -236,10 +238,10 @@ fn on_hub_event(cx: &mut Ctx<'_>, ev: SourceEvent) -> Result<(), NanBox> {
             let item = {
                 let mut reg = registry();
                 let Some(p) = reg.ports.get_mut(&id) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 if p.owner.as_ref().map(|o| o.hub) != Some(me) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 match p.queue.front() {
                     Some(Item::Close) => {
@@ -253,7 +255,7 @@ fn on_hub_event(cx: &mut Ctx<'_>, ev: SourceEvent) -> Result<(), NanBox> {
             match item {
                 Some(Item::Msg(s)) => deliver(cx, "message", id, s),
                 Some(Item::Close) => dispatch(cx, "close", id, NanBox::undefined()),
-                None => Ok(()),
+                None => Ok(None),
             }
         }
         HubEvent::Broadcast(id, s) => {
@@ -265,7 +267,7 @@ fn on_hub_event(cx: &mut Ctx<'_>, ev: SourceEvent) -> Result<(), NanBox> {
             if open {
                 deliver(cx, "message", id, s)
             } else {
-                Ok(())
+                Ok(None)
             }
         }
     }
