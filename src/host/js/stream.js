@@ -31,42 +31,51 @@ inherit(Stream, EE);
 Stream.prototype.pipe = function (dest, opts) { return pipeImpl(this, dest, opts); };
 
 // ---------------------------------------------------------------- Readable
+// A state is built as a literal over its prototype, so its fields are own
+// data properties (the hot paths read and write them directly) even though
+// the prototype carries Node's accessors for them (`stateAccessors`).
 function ReadableState(opts, stream, isDuplex) {
   opts = opts || {};
-  this.constructed = true;
-  this.objectMode = !!(opts.objectMode || (isDuplex && opts.readableObjectMode));
+  var objectMode = !!(opts.objectMode || (isDuplex && opts.readableObjectMode));
   var hwm = opts.readableHighWaterMark !== undefined && isDuplex ? opts.readableHighWaterMark : opts.highWaterMark;
-  this.highWaterMark = hwm !== undefined ? hwm : getDefaultHighWaterMark(this.objectMode);
-  this.buffer = [];
-  this.length = 0;
-  this.flowing = null;
-  this.ended = false;
-  this.endEmitted = false;
-  this.reading = false;
-  this.destroyed = false;
-  this.closed = false;
-  this.errored = null;
-  this.encoding = null;
-  this.decoder = null;
-  this.flowScheduled = false;
-  this.readableListening = false;
-  this.autoDestroy = opts.autoDestroy !== false;
-  this.emitClose = opts.emitClose !== false;
-  this.pipes = [];
-  this.dataEmitted = false;
-  // Set while `_read` runs (and until the first read): a chunk pushed then
-  // is buffered and delivered by the flow. Outside it, a chunk pushed into
-  // an empty, flowing stream with `data` listeners is emitted at once,
-  // inside `push()` — as Node delivers writes through a Transform.
-  this.sync = true;
-  if (opts.encoding) this.setEncoding(opts.encoding);
+  var state = {
+    __proto__: ReadableState.prototype,
+    constructed: true,
+    objectMode: objectMode,
+    highWaterMark: hwm !== undefined ? hwm : getDefaultHighWaterMark(objectMode),
+    buffer: [],
+    length: 0,
+    flowing: null,
+    ended: false,
+    endEmitted: false,
+    reading: false,
+    destroyed: false,
+    closed: false,
+    errored: null,
+    errorEmitted: false,
+    encoding: null,
+    decoder: null,
+    flowScheduled: false,
+    readableListening: false,
+    autoDestroy: opts.autoDestroy !== false,
+    emitClose: opts.emitClose !== false,
+    pipes: [],
+    dataEmitted: false,
+    // Set while `_read` runs (and until the first read): a chunk pushed
+    // then is buffered and delivered by the flow. Outside it, a chunk pushed
+    // into an empty, flowing stream with `data` listeners is emitted at
+    // once, inside `push()` — as Node delivers writes through a Transform.
+    sync: true,
+  };
+  if (opts.encoding) setStateEncoding(state, opts.encoding);
+  return state;
 }
-ReadableState.prototype.setEncoding = function (enc) {
+function setStateEncoding(state, enc) {
   var e = String(enc).toLowerCase();
   if (e === "utf-8") e = "utf8";
-  this.encoding = e;
-  this.decoder = new lib.string_decoder.StringDecoder(e);
-};
+  state.encoding = e;
+  state.decoder = new lib.string_decoder.StringDecoder(e);
+}
 
 function Readable(opts) {
   if (!(this instanceof Readable)) return new Readable(opts);
@@ -294,7 +303,7 @@ R.pause = function () {
 R.isPaused = function () { return this._readableState.flowing === false; };
 R.setEncoding = function (enc) {
   var state = this._readableState;
-  state.setEncoding(enc);
+  setStateEncoding(state, enc);
   var buffered = state.buffer;
   state.buffer = [];
   state.length = 0;
@@ -526,43 +535,50 @@ function nop() {}
 
 function WritableState(opts, stream, isDuplex) {
   opts = opts || {};
-  this.objectMode = !!(opts.objectMode || (isDuplex && opts.writableObjectMode));
+  var objectMode = !!(opts.objectMode || (isDuplex && opts.writableObjectMode));
   var hwm = opts.writableHighWaterMark !== undefined && isDuplex ? opts.writableHighWaterMark : opts.highWaterMark;
-  this.highWaterMark = hwm !== undefined ? hwm : getDefaultHighWaterMark(this.objectMode);
-  this.decodeStrings = opts.decodeStrings !== false;
-  this.constructed = true;
-  this.defaultEncoding = opts.defaultEncoding || "utf8";
-  // Buffered writes, and whether all of them are Buffers / have no callback.
-  this.queue = [];
-  this.allBuffers = true;
-  this.allNoop = true;
-  this.length = 0;
-  // The write in flight: its callback and length.
-  this.writing = false;
-  this.writecb = null;
-  this.writelen = 0;
-  // Whether `_write` / `_writev` / `_final` is still on the stack.
-  this.sync = true;
-  this.bufferProcessing = false;
-  // The pending next-tick batch of callbacks of synchronous writes.
-  this.afterWriteTick = null;
-  this.corked = 0;
-  this.ending = false;
-  this.ended = false;
-  this.finished = false;
-  this.finalCalled = false;
-  this.prefinished = false;
-  this.needDrain = false;
-  this.destroyed = false;
-  this.closed = false;
-  this.errored = null;
-  this.autoDestroy = opts.autoDestroy !== false;
-  this.emitClose = opts.emitClose !== false;
-  this.pendingcb = 0;
-  // `end(cb)` callbacks: run with `null` just before 'finish', or with the
-  // error when the stream fails first.
-  this.onFinished = [];
-  this.onwrite = function (err) { onwrite(stream, err); };
+  // (A literal over the prototype, as `ReadableState`'s.)
+  return {
+    __proto__: WritableState.prototype,
+    objectMode: objectMode,
+    highWaterMark: hwm !== undefined ? hwm : getDefaultHighWaterMark(objectMode),
+    decodeStrings: opts.decodeStrings !== false,
+    constructed: true,
+    defaultEncoding: opts.defaultEncoding || "utf8",
+    // Buffered writes, and whether all of them are Buffers / have no
+    // callback.
+    queue: [],
+    allBuffers: true,
+    allNoop: true,
+    length: 0,
+    // The write in flight: its callback and length.
+    writing: false,
+    writecb: null,
+    writelen: 0,
+    // Whether `_write` / `_writev` / `_final` is still on the stack.
+    sync: true,
+    bufferProcessing: false,
+    // The pending next-tick batch of callbacks of synchronous writes.
+    afterWriteTick: null,
+    corked: 0,
+    ending: false,
+    ended: false,
+    finished: false,
+    finalCalled: false,
+    prefinished: false,
+    needDrain: false,
+    destroyed: false,
+    closed: false,
+    errored: null,
+    errorEmitted: false,
+    autoDestroy: opts.autoDestroy !== false,
+    emitClose: opts.emitClose !== false,
+    pendingcb: 0,
+    // `end(cb)` callbacks: run with `null` just before 'finish', or with
+    // the error when the stream fails first.
+    onFinished: [],
+    onwrite: function (err) { onwrite(stream, err); },
+  };
 }
 
 function Writable(opts) {
@@ -1666,6 +1682,49 @@ Readable.wrap = [function (src, options) {
 Readable.ReadableState = ReadableState;
 Writable.WritableState = WritableState;
 WritableState.prototype.getBuffer = function getBuffer() { return this.queue.slice(); };
+// Node's state fields are accessors on these prototypes. An instance's own
+// data fields shadow them; the getters answer for the fields this
+// implementation does not track (from what it does), and a setter makes
+// the field the instance's own.
+function stateAccessors(proto, names, computed) {
+  names.forEach(function (name) {
+    var get = computed[name];
+    var d = { configurable: true, enumerable: false, get: get || function () { return undefined; } };
+    if (!(get && get.readOnly)) {
+      d.set = function (v) {
+        Object.defineProperty(this, name, { value: v, writable: true, enumerable: true, configurable: true });
+      };
+    }
+    Object.defineProperty(proto, name, d);
+  });
+}
+function readOnly(f) { f.readOnly = true; return f; }
+function no() { return false; }
+stateAccessors(ReadableState.prototype, ["autoDestroy", "closeEmitted", "closed", "constructed",
+  "dataEmitted", "decoder", "defaultEncoding", "destroyed", "emitClose", "emittedReadable", "encoding",
+  "endEmitted", "ended", "errorEmitted", "errored", "flowing", "multiAwaitDrain", "needReadable",
+  "objectMode", "paused", "pipesCount", "readableListening", "reading", "readingMore",
+  "resumeScheduled", "sync"], {
+  closeEmitted: no,
+  defaultEncoding: function () { return "utf8"; },
+  emittedReadable: no,
+  multiAwaitDrain: no,
+  needReadable: no,
+  paused: function () { return this.flowing === false; },
+  pipesCount: readOnly(function () { return this.pipes ? this.pipes.length : 0; }),
+  readingMore: no,
+  resumeScheduled: no,
+});
+stateAccessors(WritableState.prototype, ["afterWriteTickInfo", "allBuffers", "allNoop",
+  "autoDestroy", "bufferProcessing", "buffered", "bufferedRequestCount", "closeEmitted", "closed",
+  "constructed", "decodeStrings", "defaultEncoding", "destroyed", "emitClose", "ended", "ending",
+  "errorEmitted", "errored", "finalCalled", "finished", "needDrain", "objectMode", "prefinished",
+  "sync", "writable", "writecb", "writing"], {
+  afterWriteTickInfo: function () { return this.afterWriteTick === undefined ? null : this.afterWriteTick; },
+  buffered: function () { return this.queue ? this.queue.slice() : []; },
+  bufferedRequestCount: readOnly(function () { return this.queue ? this.queue.length : 0; }),
+  closeEmitted: no,
+});
 
 Stream.Stream = Stream;
 Stream.Readable = Readable;
