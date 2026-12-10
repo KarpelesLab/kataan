@@ -402,7 +402,7 @@ TLSSocket.prototype.getCertificate = function () {
 TLSSocket.prototype.getX509Certificate = function () {
   return this._info ? x509Of(this._info.ownCert) : undefined;
 };
-TLSSocket.prototype.getPeerX509Certificate = function () {
+TLSSocket.prototype.getPeerX509Certificate = function (detailed) {
   return this._info ? x509Of(this._info.cert) : undefined;
 };
 TLSSocket.prototype.getProtocol = function socketMethodProxy() { return this._info && !this.destroyed ? this._info.protocol : null; };
@@ -427,9 +427,13 @@ TLSSocket.prototype.getEphemeralKeyInfo = function socketMethodProxy() {
 TLSSocket.prototype.getFinished = function socketMethodProxy() { return undefined; };
 TLSSocket.prototype.getPeerFinished = function socketMethodProxy() { return undefined; };
 TLSSocket.prototype.getSharedSigalgs = function socketMethodProxy() { return []; };
-TLSSocket.prototype.setServername = function () {};
-TLSSocket.prototype.setMaxSendFragment = function setMaxSendFragment() { return false; };
+TLSSocket.prototype.setServername = function (name) {};
+TLSSocket.prototype.setMaxSendFragment = function setMaxSendFragment(size) { return false; };
 TLSSocket.prototype.enableTrace = function socketMethodProxy() {};
+// (Swapping a live server socket's identity is not supported.)
+TLSSocket.prototype.setKeyCert = function (context) {
+  throw codeError(Error, "The setKeyCert() method is not implemented", "ERR_METHOD_NOT_IMPLEMENTED");
+};
 function typeName(v) {
   if (v === null) return "null";
   if (typeof v === "function") return "function " + v.name;
@@ -686,7 +690,7 @@ Server.prototype.setSecureContext = function (options) {
   this._tlsOpts = Object.assign({}, this._tlsOpts, options);
   this._ctx = serverContext(this._tlsOpts, this._ctx ? this._ctx.ticketKeys : undefined);
 };
-Server.prototype.addContext = function () {};
+Server.prototype.addContext = function (servername, context) {};
 Server.prototype.getTicketKeys = function getTicketKeys() { return this._ctx ? Buf.from(this._ctx.ticketKeys) : Buf.alloc(48); };
 Server.prototype.setTicketKeys = function setTicketKeys(keys) {
   if (!Buf.isBuffer(keys) || keys.length !== 48) throw codeError(TypeError, "Session ticket keys must be a 48-byte buffer", "ERR_INVALID_ARG_VALUE");
@@ -695,8 +699,97 @@ Server.prototype.setTicketKeys = function setTicketKeys(keys) {
 
 function createServer(options, listener) { return new Server(options, listener); }
 
-// Hostname checks happen in the handshake; this one accepts what it gets.
-function checkServerIdentity() { return undefined; }
+// A rejected `secureConnection` handler (with captureRejections) ends its
+// socket.
+Server.prototype[Symbol.for("nodejs.rejection")] = function (err, event, sock) {
+  if (event === "secureConnection") sock.destroy(err);
+  else net.Server.prototype[Symbol.for("nodejs.rejection")].call(this, err, event, sock);
+};
+// (Deprecated in Node: the options apply as a new secure context.)
+Server.prototype.setOptions = function (options) { this.setSecureContext(options); };
+
+// Whether `host` (lower-case, no trailing dot) matches the DNS name
+// `pattern`, which may have a `*` in its first label (never in a label of
+// its own above a public two-label name).
+function hostMatches(host, pattern) {
+  pattern = String(pattern).toLowerCase().replace(/\.$/, "");
+  if (pattern === host) return true;
+  var star = pattern.indexOf("*");
+  if (star < 0) return false;
+  var hl = host.split("."), pl = pattern.split(".");
+  if (hl.length !== pl.length || pl.length < 3) return false;
+  if (pl[0].indexOf("*") !== pl[0].lastIndexOf("*") || pattern.indexOf("*", pl[0].length) >= 0) return false;
+  if (pl[0].indexOf("xn--") === 0) return false;
+  for (var i = 1; i < pl.length; i++) if (pl[i] !== hl[i]) return false;
+  var s = pl[0].indexOf("*"), prefix = pl[0].slice(0, s), suffix = pl[0].slice(s + 1);
+  var label = hl[0];
+  return label.length >= prefix.length + suffix.length && label.length > 0 &&
+    label.slice(0, prefix.length) === prefix && label.slice(label.length - suffix.length) === suffix;
+}
+// The check a client makes of a server certificate's names (`cert` is
+// what getPeerCertificate() gives): undefined when `hostname` is one of
+// them, else the error to fail with.
+function checkServerIdentity(hostname, cert) {
+  var subject = cert && cert.subject;
+  var alt = cert && cert.subjectaltname;
+  var dns = [], ips = [];
+  hostname = String(hostname);
+  if (alt) {
+    String(alt).split(/, (?=[A-Za-z ]+:)/).forEach(function (entry) {
+      if (entry.indexOf("DNS:") === 0) dns.push(entry.slice(4));
+      else if (entry.indexOf("IP Address:") === 0) ips.push(entry.slice(11));
+    });
+  }
+  var reason;
+  if (net.isIP(hostname)) {
+    var want = hostname.toLowerCase();
+    if (!ips.some(function (ip) { return ip.toLowerCase() === want; })) {
+      reason = "IP: " + hostname + " is not in the cert's list: " + ips.join(", ");
+    }
+  } else {
+    var host = hostname.toLowerCase().replace(/\.$/, "");
+    if (dns.length > 0) {
+      if (!dns.some(function (d) { return hostMatches(host, d); })) {
+        reason = "Host: " + hostname + ". is not in the cert's altnames: " + alt;
+      }
+    } else if (subject && subject.CN !== undefined) {
+      var cns = Array.isArray(subject.CN) ? subject.CN : [subject.CN];
+      if (!cns.some(function (cn) { return hostMatches(host, cn); })) {
+        reason = "Host: " + hostname + ". is not cert's CN: " + cns.join(", ");
+      }
+    } else {
+      reason = "Cert does not contain a DNS name";
+    }
+  }
+  if (reason === undefined) return undefined;
+  var err = codeError(Error, "Hostname/IP does not match certificate's altnames: " + reason, "ERR_TLS_CERT_ALTNAME_INVALID");
+  err.reason = reason;
+  err.host = hostname;
+  err.cert = cert;
+  return err;
+}
+
+// Sets `out.ALPNProtocols` to `protocols` (a list of names, or the wire
+// format already) in the wire format.
+function convertALPNProtocols(protocols, out) {
+  if (Array.isArray(protocols)) {
+    var parts = protocols.map(function (p) {
+      var b = Buf.from(String(p));
+      if (b.length > 255) {
+        throw codeError(RangeError, 'The byte length of the protocol at index ' + protocols.indexOf(p) + ' exceeds the maximum length. It must be <= 255. Received ' + b.length, "ERR_OUT_OF_RANGE");
+      }
+      return Buf.concat([Buf.from([b.length]), b]);
+    });
+    out.ALPNProtocols = Buf.concat(parts);
+  } else if (ArrayBuffer.isView(protocols)) {
+    out.ALPNProtocols = Buf.from(protocols.buffer.slice(protocols.byteOffset, protocols.byteOffset + protocols.byteLength));
+  }
+}
+
+// (A secure pair over a raw stream: long deprecated, and not provided.)
+function createSecurePair() {
+  throw codeError(Error, "The createSecurePair() method is not implemented", "ERR_METHOD_NOT_IMPLEMENTED");
+}
 
 var CIPHERS = ["tls_aes_256_gcm_sha384", "tls_chacha20_poly1305_sha256", "tls_aes_128_gcm_sha256",
   "ecdhe-rsa-aes128-gcm-sha256", "ecdhe-ecdsa-aes128-gcm-sha256", "ecdhe-rsa-aes256-gcm-sha384",
@@ -717,8 +810,11 @@ var exports = {
   connect: connect,
   createSecureContext: createSecureContext,
   createServer: createServer,
-  getCiphers: function () { return CIPHERS.slice(); }
+  convertALPNProtocols: convertALPNProtocols,
+  createSecurePair: createSecurePair,
+  getCiphers: null
 };
+exports.getCiphers = function () { return CIPHERS.slice(); };
 // The embedded CA bundle (purecrypto's roots), as PEM, made on first use.
 Object.defineProperty(exports, "rootCertificates", {
   enumerable: true,

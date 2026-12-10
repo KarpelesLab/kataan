@@ -208,7 +208,7 @@ Socket.prototype._grant = function () {
     h.netFlow(this._id, true);
   }
 };
-Socket.prototype._read = function () { this._grant(); };
+Socket.prototype._read = function (n) { this._grant(); };
 Socket.prototype._write = function (chunk, enc, cb) {
   if (this._id === null) {
     cb(codeError(Error, "This socket is closed", "ERR_SOCKET_CLOSED"));

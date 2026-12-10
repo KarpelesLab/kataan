@@ -250,18 +250,17 @@ function invalidArg(name, expected, v) {
   return e;
 }
 
-function spawn(file, args, opts) {
-  if (!Array.isArray(args)) { opts = args; args = []; }
-  opts = Object.assign({}, opts);
-  if (typeof file !== "string" || file.length === 0) throw invalidArg("file", "of type string", file);
-  args = (args || []).map(String);
-  var cmdFile = file, cmdArgs = args;
-  if (opts.shell) {
-    var sh = shellArgs([file].concat(args).join(" "), opts);
-    cmdFile = sh.file; cmdArgs = sh.args;
-  }
-  var modes = stdioModes(opts.stdio);
-  var cp = new ChildProcess();
+// Starts the process `options` describe (`file`, `args` with its argv[0],
+// `cwd`, `envPairs` as `NAME=value` strings, `stdio`): 0, or the error's
+// number (the error itself is emitted).
+ChildProcess.prototype.spawn = function (options) {
+  if (options === null || typeof options !== "object") throw invalidArg("options", "of type object", options);
+  if (typeof options.file !== "string") throw invalidArg("options.file", "of type string", options.file);
+  var cp = this;
+  var cmdFile = options.file;
+  var all = Array.isArray(options.args) ? options.args.map(String) : [cmdFile];
+  var cmdArgs = all.slice(1);
+  var modes = stdioModes(options.stdio);
   cp.spawnfile = cmdFile;
   cp.spawnargs = [cmdFile].concat(cmdArgs);
   var outs = [null, null, null];
@@ -305,11 +304,14 @@ function spawn(file, args, opts) {
     g.setImmediate(function () { cp.emit("close", cp.exitCode, cp.signalCode); });
   };
   var res = h.spawnAsync(cmdFile, cmdArgs, {
-    cwd: opts.cwd === undefined || opts.cwd === null ? undefined : String(opts.cwd),
-    env: envPairs(opts.env),
+    cwd: options.cwd === undefined || options.cwd === null ? undefined : String(options.cwd),
+    env: options.envPairs ? options.envPairs.map(function (kv) {
+      var i = String(kv).indexOf("=");
+      return i < 0 ? [String(kv), ""] : [String(kv).slice(0, i), String(kv).slice(i + 1)];
+    }) : envPairs(options.env),
     stdio: modes,
-    ipc: !!opts._ipc,
-    ipcSerialization: opts._ipcSerialization
+    ipc: !!options._ipc,
+    ipcSerialization: options._ipcSerialization
   }, function (kind, a, b) {
     if (kind === "data") {
       var s = outs[a];
@@ -342,25 +344,44 @@ function spawn(file, args, opts) {
   });
   if (res.error) {
     var err = res.error;
-    err.spawnargs = args;
+    err.spawnargs = cmdArgs;
     cp._id = null;
     g.process.nextTick(function () {
       cp.emit("error", err);
       outs.forEach(function (s) { if (s) s.push(null); });
       cp.emit("close", err.errno, null);
     });
-    return cp;
+    return typeof err.errno === "number" && err.errno !== 0 ? err.errno : -1;
   }
   cp.pid = res.pid;
   cp._id = res.id;
-  if (opts._ipc) {
-    cp._ipcAdvanced = opts._ipcSerialization === "advanced";
+  if (options._ipc) {
+    cp._ipcAdvanced = options._ipcSerialization === "advanced";
     cp._ipc = true;
     cp._hadIpc = true;
     cp.connected = true;
     cp.channel = { ref: function () {}, unref: function () {} };
   }
   g.process.nextTick(function () { cp.emit("spawn"); });
+  return 0;
+};
+
+function spawn(file, args, opts) {
+  if (!Array.isArray(args)) { opts = args; args = []; }
+  opts = Object.assign({}, opts);
+  if (typeof file !== "string" || file.length === 0) throw invalidArg("file", "of type string", file);
+  args = (args || []).map(String);
+  var cmdFile = file, cmdArgs = args;
+  if (opts.shell) {
+    var sh = shellArgs([file].concat(args).join(" "), opts);
+    cmdFile = sh.file; cmdArgs = sh.args;
+  }
+  var cp = new ChildProcess();
+  var failed = cp.spawn({
+    file: cmdFile, args: [cmdFile].concat(cmdArgs), cwd: opts.cwd, env: opts.env, stdio: opts.stdio,
+    _ipc: opts._ipc, _ipcSerialization: opts._ipcSerialization
+  });
+  if (failed !== 0) return cp;
   if (opts.timeout > 0) {
     cp._timer = g.setTimeout(function () { cp.kill(opts.killSignal || "SIGTERM"); }, opts.timeout);
   }
@@ -440,7 +461,7 @@ function execFile(file, args, opts, cb) {
 }
 // fork: a kataan child running `modulePath`, with an IPC channel
 // (src/host/child.rs: a local socket named in KATAAN_IPC).
-function fork(modulePath, args, opts) {
+function fork(modulePath, args = [], opts) {
   if (typeof modulePath !== "string" && !(modulePath instanceof URL)) throw invalidArg("modulePath", "of type string or an instance of URL", modulePath);
   if (modulePath instanceof URL) modulePath = lib.url && lib.url.fileURLToPath ? lib.url.fileURLToPath(modulePath) : decodeURIComponent(modulePath.pathname);
   if (!Array.isArray(args)) {

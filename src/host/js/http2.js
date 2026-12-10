@@ -400,7 +400,7 @@ function validateUint32(v, name) {
     throw nodeError(RangeError, "ERR_OUT_OF_RANGE", 'The value of "' + name + '" is out of range. It must be >= 0 && <= 4294967295. Received ' + String(v));
   }
 }
-function getUnpackedSettings(buf, options) {
+function getUnpackedSettings(buf, options = undefined) {
   if (!ArrayBuffer.isView(buf) || buf.length === undefined) {
     throw argType("buf", "an instance of Buffer or TypedArray", buf);
   }
@@ -1703,7 +1703,7 @@ function Http2ServerRequest(stream, headers, options, rawHeaders) {
   this.on("resume", function () { stream.resume(); });
 }
 inherit(Http2ServerRequest, Readable);
-Http2ServerRequest.prototype._read = function () {
+Http2ServerRequest.prototype._read = function _read(nread) {
   var st = this._state;
   if (!st.closed) {
     if (!st.didRead) st.didRead = true;
@@ -1900,8 +1900,8 @@ Http2ServerResponse.prototype._beginSend = function () {
   if (!s.destroyed && !s.headersSent) s.respond(hs, { sendDate: st.sendDate, waitForTrailers: true });
   delete hs[":status"];
 };
-Http2ServerResponse.prototype.cork = function () { this._stream.cork(); };
-Http2ServerResponse.prototype.uncork = function () { this._stream.uncork(); };
+Http2ServerResponse.prototype.cork = function cork() { this._stream.cork(); };
+Http2ServerResponse.prototype.uncork = function uncork() { this._stream.uncork(); };
 Http2ServerResponse.prototype.write = function write(chunk, encoding, cb) {
   var st = this._state;
   if (typeof encoding === "function") { cb = encoding; encoding = "utf8"; }
@@ -2167,8 +2167,30 @@ function connect(authority, options, listener) {
   if (typeof listener === "function") session.once("connect", listener);
   return session;
 }
+// util.promisify(http2.connect) settles on the session's connect or error.
+Object.defineProperty(connect, Symbol.for("nodejs.util.promisify.custom"), {
+  value: function value(authority, options) {
+    return new Promise(function (resolve, reject) {
+      var session = connect(authority, options, function () {
+        session.removeListener("error", reject);
+        resolve(session);
+      });
+      session.once("error", reject);
+    });
+  }
+});
 
-function performServerHandshake(socket, options) {
+// The compatibility request / response are classes in Node: their
+// prototypes are fixed and their methods do not enumerate.
+[Http2ServerRequest, Http2ServerResponse].forEach(function (C) {
+  Object.defineProperty(C, "prototype", { writable: false });
+  Object.getOwnPropertyNames(C.prototype).forEach(function (k) {
+    var d = Object.getOwnPropertyDescriptor(C.prototype, k);
+    if (d.enumerable) Object.defineProperty(C.prototype, k, { enumerable: false });
+  });
+});
+
+function performServerHandshake(socket, options = undefined) {
   options = initializeOptions(options || {});
   return new ServerHttp2Session(options, socket, undefined);
 }

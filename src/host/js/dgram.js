@@ -116,7 +116,8 @@ Socket.prototype._onNative = function (kind, a, b, c, d) {
   }
 };
 
-Socket.prototype.bind = function (port, address, cb) {
+Socket.prototype.bind = function (port, address /* , cb */) {
+  var cb = arguments[2];
   this._check();
   var s = this._s;
   if (s.bindState !== UNBOUND) throw codeError(Error, "Socket is already bound", "ERR_SOCKET_ALREADY_BOUND");

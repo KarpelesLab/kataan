@@ -211,7 +211,8 @@ function setupPrimary() {
     releaseAll(this);
     return this;
   };
-  Worker.prototype.destroy = Worker.prototype.kill = function (signal) {
+  Worker.prototype.kill = function () { return this.destroy.apply(this, arguments); };
+  Worker.prototype.destroy = function (signal) {
     var child = this.process;
     signal = signal || "SIGTERM";
     // (The channel goes first, but not as a disconnect() would: the exit
