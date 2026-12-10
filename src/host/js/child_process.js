@@ -296,7 +296,7 @@ ChildProcess.prototype.spawn = function (options) {
   }
   cp.stdio = [cp.stdin, cp.stdout, cp.stderr];
   var open = (outs[1] ? 1 : 0) + (outs[2] ? 1 : 0);
-  var exited = false, closed = false;
+  var exited = false, closed = false, heldExit = false;
   var maybeClose = function () {
     if (!exited || open > 0 || cp._ipc || closed) return;
     closed = true;
@@ -331,6 +331,8 @@ ChildProcess.prototype.spawn = function (options) {
       ipcMessage(cp, a);
     } else if (kind === "disconnect") {
       cp._ipcGone();
+      // (An exit held for the channel: its messages came first.)
+      if (heldExit) { heldExit = false; cp.emit("exit", cp.exitCode, cp.signalCode); }
       maybeClose();
     } else if (kind === "exit") {
       exited = true;
@@ -338,7 +340,12 @@ ChildProcess.prototype.spawn = function (options) {
       cp.signalCode = b;
       if (cp._id !== null) h.childEnd(cp._id);
       if (cp._timer) g.clearTimeout(cp._timer);
-      cp.emit("exit", a, b);
+      // The process's end and its IPC channel are read on different
+      // threads: while the channel is open, 'exit' waits for its end (which
+      // the child's exit brings), so every message the child sent before
+      // exiting is dispatched first, as in Node.
+      if (cp._ipc) heldExit = true;
+      else cp.emit("exit", a, b);
       maybeClose();
     }
   });
