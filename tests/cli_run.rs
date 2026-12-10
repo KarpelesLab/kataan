@@ -498,3 +498,70 @@ fn syntax_error_reports_match_node() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `-e` / `-p` source runs as `node -e` / `node -p` runs it: CommonJS code
+/// as a script with `require` (resolved from the working directory),
+/// `module`, `exports`, `__filename` = `[eval]`, `__dirname` = `.` and the
+/// builtin modules as globals; `-p` prints the completion value at exit;
+/// `--input-type=module` (or module syntax) runs it as the module `[eval1]`.
+/// Each `testdata/node/inline/NAME.args` holds one argument per line; the
+/// `.expected` outputs were recorded from Node 22.13 in that directory (a
+/// leading `run`, kataan's command word, dropped).
+#[test]
+fn eval_and_print_match_node() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/node/inline");
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read testdata/node/inline")
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            let stem = p.file_stem()?.to_string_lossy().into_owned();
+            (p.extension()? == "args").then_some(stem)
+        })
+        .collect();
+    names.sort();
+    assert!(names.len() >= 10, "{names:?}");
+    for name in names {
+        let args = std::fs::read_to_string(dir.join(format!("{name}.args"))).expect("args");
+        let args: Vec<&str> = args.lines().collect();
+        let want = std::fs::read_to_string(dir.join(format!("{name}.expected"))).expect("expected");
+        let out = Command::new(env!("CARGO_BIN_EXE_kataan"))
+            .args(&args)
+            .current_dir(&dir)
+            .output()
+            .expect("spawn kataan");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stdout, want, "{name}: stderr: {stderr}");
+        assert!(out.status.success(), "{name}: stderr: {stderr}");
+    }
+}
+
+/// An uncaught throw from `-e` code is reported against `[eval]`, with the
+/// line and a caret, as Node reports it; `-p` refuses module input.
+#[test]
+fn eval_errors_match_node() {
+    for src in [
+        r#"throw new Error("x")"#,
+        r#"require; throw new Error("x")"#,
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_kataan"))
+            .args(["-e", src])
+            .output()
+            .expect("spawn kataan");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let caret = if src.starts_with("require") { 9 } else { 0 };
+        let head = format!(
+            "[eval]:1\n{src}\n{}^\n\nError: x\n    at [eval]:1:",
+            " ".repeat(caret)
+        );
+        assert!(stderr.starts_with(&head), "{src}: {stderr}");
+        assert_eq!(out.status.code(), Some(1));
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_kataan"))
+        .args(["--input-type=module", "-p", "1"])
+        .output()
+        .expect("spawn kataan");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("ERR_EVAL_ESM_CANNOT_PRINT"), "{stderr}");
+    assert_eq!(out.status.code(), Some(1));
+}

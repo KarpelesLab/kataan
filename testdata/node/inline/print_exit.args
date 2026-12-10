@@ -1,0 +1,2 @@
+-p
+process.exitCode = 0; console.log('before'); 'done'

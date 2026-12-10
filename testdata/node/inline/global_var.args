@@ -1,0 +1,2 @@
+-e
+var x = 1; console.log(globalThis.x, typeof module)

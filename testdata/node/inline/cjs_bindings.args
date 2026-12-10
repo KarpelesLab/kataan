@@ -1,0 +1,4 @@
+-e
+console.log(typeof require, __filename, __dirname, module.id, path.basename(module.filename), typeof exports, module.exports === exports, this === globalThis, require.main, require('./helper.js').answer, typeof require('child_process').spawn, typeof require('node:fs').readFileSync, Object.keys(globalThis).slice(-5), process.argv.slice(1))
+a
+b

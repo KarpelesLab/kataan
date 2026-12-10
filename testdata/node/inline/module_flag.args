@@ -1,0 +1,4 @@
+--input-type=module
+-e
+import h from './helper.js'; console.log(h.answer, typeof __filename, typeof exports, import.meta.url.endsWith('/[eval1]'), path.basename(import.meta.filename), typeof fs.readFileSync, process.argv.slice(1))
+m

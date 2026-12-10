@@ -317,6 +317,43 @@ defProp(g, Symbol.for("kataan.cjs"), { value: {
     apply(fn, m.exports, [m.exports, makeRequire(m), m, m.filename, "."]);
     m.loaded = true;
   },
+  // `kataan -e`'s globals. With `commonjs` (Node runs CommonJS `-e` code as
+  // a script in the global scope with these defined), the CommonJS
+  // bindings: a module `[eval]` whose `require` resolves from the working
+  // directory; not the main module.
+  evalGlobals: function (commonjs) {
+    if (commonjs) {
+      var m = new Module(hCwd() + SEP + "[eval]", null);
+      m.id = "[eval]";
+      var vals = { __filename: "[eval]", module: m, exports: m.exports, __dirname: ".", require: makeRequire(m) };
+      keys(vals).forEach(function (k) { delete g[k]; g[k] = vals[k]; });
+    }
+    // The builtin modules as globals (`fs`, `child_process`, ...; `crypto`
+    // is `node:crypto` there), each loaded on first use.
+    var skip = { console: 1, module: 1, process: 1, sea: 1, sqlite: 1, test: 1 };
+    keys(builtins).forEach(function (name) {
+      if (skip[name] || name.indexOf("/") >= 0 || name.charAt(0) === "_") return;
+      var loaded = false, value;
+      var accessor = { configurable: true, enumerable: false,
+        get: function () {
+          if (!loaded) {
+            // (Loading may read the global it shadows: `node:crypto` reads
+            // the Web Crypto `crypto`.)
+            delete g[name];
+            // (`node:crypto` finds the Web Crypto object there.)
+            var web = g.Symbol.for("kataan.webcrypto");
+            if (name === "crypto" && !(web in g)) defProp(g, web, { value: g.crypto });
+            try { value = builtin(name); loaded = true; }
+            finally { defProp(g, name, accessor); }
+          }
+          return value;
+        },
+        set: function (v) {
+          defProp(g, name, { value: v, writable: true, configurable: true, enumerable: true });
+        } };
+      try { defProp(g, name, accessor); } catch (e) { /* a non-configurable global stays */ }
+    });
+  },
   builtin: builtin,
   createRequire: createRequire
 } });
@@ -623,6 +660,19 @@ pub fn run_eval_main(interp: &mut Interp, source: &str) -> Result<NanBox, ExecEr
          (function () {{ var p = globalThis.process, t = p && p[Symbol.for(\"kataan.runTicks\")]; if (t) t(); }})();",
         js_string(source)
     );
+    run_source(interp, &src, &[])
+}
+
+/// Defines `kataan -e`'s globals, as Node does for `node -e`, on an
+/// interpreter where [`install`] ran: the builtin modules (`fs`, `http`,
+/// ..., each loaded on first use) and, with `commonjs`, the CommonJS
+/// bindings — `require` (resolving from the working directory), `module`
+/// (id `[eval]`), `exports`, `__filename` (`[eval]`) and `__dirname` (`.`).
+///
+/// # Errors
+/// A throw from the loader (none is expected).
+pub fn define_eval_globals(interp: &mut Interp, commonjs: bool) -> Result<NanBox, ExecError> {
+    let src = alloc::format!("globalThis[Symbol.for(\"kataan.cjs\")].evalGlobals({commonjs});");
     run_source(interp, &src, &[])
 }
 

@@ -1,0 +1,2 @@
+-e
+console.log(typeof fs.readFileSync, typeof child_process.spawn, typeof crypto.createHash, crypto === require('crypto'), typeof crypto.subtle.digest, crypto.getRandomValues(new Uint8Array(3)).length, Object.keys(globalThis).includes('fs')); fs = 1; console.log(fs, Object.keys(globalThis).includes('fs'))

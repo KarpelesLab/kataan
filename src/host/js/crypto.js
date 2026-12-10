@@ -314,7 +314,7 @@ function randomUUID(options) {
   return C.randomUUID(!(options && options.disableEntropyCache));
 }
 function getRandomValues(array) {
-  return g.crypto.getRandomValues(array);
+  return webcrypto().getRandomValues(array);
 }
 
 // -------------------------------------------------------------------- KDFs
@@ -1627,8 +1627,17 @@ var exports = {
   getRandomValues: getRandomValues
 };
 // `webcrypto` / `subtle` are the global WebCrypto object, read on use (it
-// installs on first touch, src/host/lazy.rs).
-defProp(exports, "webcrypto", { get: function () { return g.crypto; }, configurable: false, enumerable: true });
-defProp(exports, "subtle", { get: function () { return g.crypto.subtle; }, configurable: false, enumerable: true });
+// installs on first touch, src/host/lazy.rs). Where the global `crypto` is
+// this module (`kataan -e`, as `node -e`), the Web Crypto object it shadows
+// is kept under `Symbol.for("kataan.webcrypto")`.
+var WEBCRYPTO = Symbol.for("kataan.webcrypto");
+function webcrypto() {
+  var c = g[WEBCRYPTO];
+  if (c) return c;
+  c = g.crypto;
+  return c === exports ? g[WEBCRYPTO] : c;
+}
+defProp(exports, "webcrypto", { get: webcrypto, configurable: false, enumerable: true });
+defProp(exports, "subtle", { get: function () { return webcrypto().subtle; }, configurable: false, enumerable: true });
 return exports;
 })

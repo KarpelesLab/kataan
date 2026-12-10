@@ -6,6 +6,15 @@ use crate::nanbox::NanBox;
 use crate::nbexec::Interp;
 use alloc::string::String;
 
+/// The text of the script `[eval]` (the CLI's `-e` / `-p` source), which no
+/// file holds.
+static EVAL_SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Records the text of `[eval]` for [`source_context`] (once per process).
+pub fn set_eval_source(text: &str) {
+    let _ = EVAL_SOURCE.set(String::from(text));
+}
+
 /// `file:line`, that source line and a caret under `col` (then a blank
 /// line), for the throw at `(file, line, col)`: empty when the file cannot
 /// be read (a `file://` URL names its path, and is shown as is). `text`:
@@ -16,6 +25,9 @@ pub fn source_context(file: &str, line: u32, col: u32, text: Option<&str>) -> St
     let read;
     let text = match text {
         Some(t) => t,
+        None if file == "[eval]" && EVAL_SOURCE.get().is_some() => {
+            EVAL_SOURCE.get().map_or("", String::as_str)
+        }
         None => {
             let path = crate::nbvm::source_map::file_path(file);
             let Ok(t) = std::fs::read_to_string(&path) else {

@@ -9,6 +9,7 @@
 //! kataan lex   [-e] SOURCE|FILE   # print the tokens
 //! kataan parse [-e] SOURCE|FILE   # dump the AST
 //! kataan run   [-e] SOURCE|FILE   # evaluate (alias: eval)
+//! kataan -e SOURCE / -p SOURCE    # as `node -e` / `node -p` (--input-type=module)
 //! kataan run   --cache-dir DIR FILE  # through a bytecode cache
 //! kataan compile FILE -o OUT.ktbc   # a hosted script artifact (--bare)
 //! kataan repl                     # interactive REPL
@@ -24,6 +25,7 @@ mod ts;
 mod wasm_cmd;
 
 use kataan::lexer::{Lexer, TokenKind};
+use kataan::nbexec::module::ModuleHost;
 use kataan::parser::Parser;
 use std::process::ExitCode;
 
@@ -87,6 +89,11 @@ fn run_main() -> ExitCode {
     take_source_maps_flag(&mut args);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
+    // `-e` / `-p` source (`kataan -e CODE`, `kataan run -p CODE`, ...).
+    if let Some(eval) = parse_eval(&args) {
+        return run_eval(&eval);
+    }
+
     match args.as_slice() {
         // `kataan` alone on a terminal starts the REPL, as `node` does.
         [] if std::io::IsTerminal::is_terminal(&std::io::stdin()) => run_repl(),
@@ -114,7 +121,6 @@ fn run_main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        ["eval" | "run", "-e", source] => run_script(source, "<argv>"),
         // A WASI command module (`wasm_cmd.rs`).
         ["wasm", rest @ ..] => wasm_cmd::run(rest),
         ["run", rest @ ..] if wasm_cmd::is_wasm_invocation(rest) => wasm_cmd::run(rest),
@@ -124,7 +130,6 @@ fn run_main() -> ExitCode {
         // Compile JS to a `.ktbc` bytecode artifact (Phase D′; `ktbc.rs`).
         ["compile", rest @ ..] => ktbc::compile_cmd(rest),
         // `nbrun` is a legacy alias of `run` (there is one engine).
-        ["nbrun", "-e", source] => run_script(source, "<argv>"),
         ["nbrun", path] => match std::fs::read_to_string(path) {
             Ok(source) => match entry_kind(path, &source) {
                 Entry::Script => run_script(&source, path),
@@ -137,7 +142,6 @@ fn run_main() -> ExitCode {
         },
         // `hostrun` is a legacy alias of `run` (every entry runs with the
         // host runtime and its event loop).
-        ["hostrun", "-e", source] => run_script(source, "<argv>"),
         ["hostrun", path] => match std::fs::read_to_string(path) {
             Ok(source) => match entry_kind(path, &source) {
                 Entry::Script => run_script(&source, path),
@@ -165,6 +169,202 @@ fn run_main() -> ExitCode {
     }
 }
 
+/// How `--input-type` says to run `-e` / `-p` source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputType {
+    /// Not given: an ES module when the source has module syntax (Node's
+    /// detection), else CommonJS.
+    Detect,
+    /// `--input-type=commonjs`.
+    CommonJs,
+    /// `--input-type=module`.
+    Module,
+}
+
+/// A `-e` / `-p` invocation (see [`parse_eval`]).
+struct EvalArgs<'a> {
+    /// The source to run.
+    source: &'a str,
+    /// `-p` / `--print`: print the completion value.
+    print: bool,
+    input: InputType,
+    /// What follows the options: `process.argv[1..]`.
+    rest: &'a [&'a str],
+}
+
+/// The `-e` / `-p` options of `args`, as `node` takes them — `-e CODE`,
+/// `--eval CODE`, `-p CODE`, `--print CODE`, `-pe CODE`, `-p -e CODE`,
+/// `--input-type=module|commonjs` — after an optional `run` / `eval` (or the
+/// legacy `nbrun` / `hostrun`) command word. `None` when `args` is no such
+/// invocation. What follows the options is the script's arguments.
+fn parse_eval<'a>(args: &'a [&'a str]) -> Option<EvalArgs<'a>> {
+    let mut i = usize::from(matches!(
+        args.first(),
+        Some(&("run" | "eval" | "nbrun" | "hostrun"))
+    ));
+    let mut source = None;
+    let mut print = false;
+    let mut input = InputType::Detect;
+    let mut saw_eval = false;
+    while let Some(&a) = args.get(i) {
+        i += 1;
+        match a {
+            "-e" | "--eval" => {
+                saw_eval = true;
+                source = Some(*args.get(i)?);
+                i += 1;
+            }
+            "-p" | "--print" => {
+                saw_eval = true;
+                print = true;
+                // (`-p` takes the source too, unless an option follows.)
+                if let Some(&next) = args.get(i)
+                    && !next.starts_with('-')
+                {
+                    source = Some(next);
+                    i += 1;
+                }
+            }
+            "-pe" | "-ep" => {
+                saw_eval = true;
+                print = true;
+                source = Some(*args.get(i)?);
+                i += 1;
+            }
+            "--" => break,
+            "--input-type" => {
+                input = input_type(args.get(i)?)?;
+                i += 1;
+            }
+            _ => {
+                if let Some(v) = a.strip_prefix("--input-type=") {
+                    input = input_type(v)?;
+                } else if let Some(v) = a.strip_prefix("--eval=") {
+                    saw_eval = true;
+                    source = Some(v);
+                } else if let Some(v) = a.strip_prefix("--print=") {
+                    saw_eval = true;
+                    print = true;
+                    source = Some(v);
+                } else {
+                    i -= 1;
+                    break;
+                }
+            }
+        }
+    }
+    if !saw_eval {
+        return None;
+    }
+    Some(EvalArgs {
+        source: source?,
+        print,
+        input,
+        rest: &args[i..],
+    })
+}
+
+fn input_type(v: &str) -> Option<InputType> {
+    match v {
+        "commonjs" => Some(InputType::CommonJs),
+        "module" => Some(InputType::Module),
+        _ => None,
+    }
+}
+
+/// `kataan -e CODE` / `kataan -p CODE`, as `node -e` / `node -p`:
+///
+/// - CommonJS input runs as a script in the global scope with `require`
+///   (resolving from the working directory), `module`, `exports`,
+///   `__filename` (`[eval]`) and `__dirname` (`.`) defined as globals; with
+///   `-p`, its completion value is printed as `console.log` prints it.
+/// - ES module input (`--input-type=module`, or module syntax) runs as the
+///   module `[eval1]` in the working directory; `-p` is refused there, as in
+///   Node.
+///
+/// Source that names none of the CommonJS bindings runs without installing
+/// the CommonJS loader (it would only cost startup).
+fn run_eval(eval: &EvalArgs<'_>) -> ExitCode {
+    let module = match eval.input {
+        InputType::Module => true,
+        InputType::CommonJs => false,
+        InputType::Detect => kataan::host::resolve::looks_like_esm(eval.source),
+    };
+    if module {
+        if eval.print {
+            kataan::host::stdio::write_stderr(
+                b"Error [ERR_EVAL_ESM_CANNOT_PRINT]: --print cannot be used with ESM input\n",
+            );
+            return ExitCode::FAILURE;
+        }
+        return run_node_with("", Entry::Module, eval.rest, Some(eval.source));
+    }
+    let source = eval.source;
+    kataan::host::uncaught::set_eval_source(source);
+    let cjs = mentions(source, &CJS_NAMES) || mentions(source, &EVAL_BUILTINS);
+    run_script_prepared("<argv>", eval.rest, Some((cjs, eval.print)), |_| {
+        match Parser::parse_program(source) {
+            // (Leaked, as `run_script`'s.)
+            Ok(p) => Ok(ktbc::Prepared::Program(Box::leak(Box::new(p)))),
+            Err(e) => Err(report_syntax_error("<argv>", source, &e)),
+        }
+    })
+}
+
+/// The working directory's `name` entry (`[eval1]`), the key of a `-e`
+/// module.
+fn cwd_entry(name: &str) -> String {
+    let dir = std::env::current_dir()
+        .map(|p| kataan::host::winpath::strip_verbatim(&p.to_string_lossy()))
+        .unwrap_or_else(|_| String::from("."));
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    if dir.ends_with(sep) {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}{sep}{name}")
+    }
+}
+
+/// The Node module host, serving `-e` module source as the module `key`.
+struct EvalHost<'a> {
+    inner: &'a kataan::host::cjs::NodeModuleHost,
+    key: &'a str,
+    source: &'a str,
+}
+
+impl ModuleHost for EvalHost<'_> {
+    fn resolve(&self, specifier: &str, referrer: Option<&str>) -> Result<String, String> {
+        if specifier == self.key && referrer.is_none() {
+            return Ok(self.key.to_string());
+        }
+        self.inner.resolve(specifier, referrer)
+    }
+    fn load(&self, key: &str) -> Result<String, String> {
+        if key == self.key {
+            return Ok(self.source.to_string());
+        }
+        self.inner.load(key)
+    }
+    fn load_typed(&self, key: &str, type_attr: Option<&str>) -> Result<String, String> {
+        if key == self.key {
+            return Ok(self.source.to_string());
+        }
+        self.inner.load_typed(key, type_attr)
+    }
+    fn load_bytes(&self, key: &str) -> Result<Vec<u8>, String> {
+        if key == self.key {
+            return Ok(self.source.as_bytes().to_vec());
+        }
+        self.inner.load_bytes(key)
+    }
+    fn import_meta_paths(&self, key: &str) -> Option<(String, String)> {
+        self.inner.import_meta_paths(key)
+    }
+    fn resolve_url(&self, specifier: &str, referrer: &str) -> Result<String, String> {
+        self.inner.resolve_url(specifier, referrer)
+    }
+}
+
 /// Whether a bare first argument names a script file to run.
 fn is_script_path(arg: &str) -> bool {
     const EXTS: [&str; 8] = [
@@ -180,7 +380,7 @@ fn run_file(path: &str, rest: &[&str]) -> ExitCode {
         Ok(bytes) if bytes.starts_with(b"KTBC") => ktbc::run_bare(bytes, path),
         // A hosted script artifact (`kataan compile`'s default output).
         Ok(bytes) if kataan::artifact::script::is_script_artifact(&bytes) => {
-            run_script_prepared(path, rest, |_| ktbc::load_artifact(bytes, path))
+            run_script_prepared(path, rest, None, |_| ktbc::load_artifact(bytes, path))
         }
         // An ES module (a `.mjs` file, a `.js` file in a `"type":
         // "module"` package, or module syntax, as Node detects it) runs as
@@ -259,20 +459,20 @@ fn run_parse(source: &str, origin: &str) -> ExitCode {
 /// full host runtime
 /// (`kataan::host::lazy`: the costly groups install on first use) and
 /// streaming stdio, then drives the event loop to quiescence. Backs `run`,
-/// `eval`, `nbrun` and `hostrun` for a file that is not a module, and their
-/// `-e` forms. An uncaught throw does not un-print what ran before it.
+/// `eval`, `nbrun` and `hostrun` for a file that is not a module (`-e` source
+/// goes through [`run_eval`]). An uncaught throw does not un-print what ran before it.
 fn run_script(source: &str, origin: &str) -> ExitCode {
     // With a code cache (`--cache-dir` / `KATAAN_CACHE_DIR`), a script file
     // runs from cached bytecode when its text was compiled before.
     if origin != "<argv>"
         && let Some(cache) = ktbc::open_cache()
     {
-        return run_script_prepared(origin, &[], |interp| {
+        return run_script_prepared(origin, &[], None, |interp| {
             interp.set_code_cache(Some(cache.clone()));
             ktbc::cached_script(&cache, source, origin)
         });
     }
-    run_script_prepared(origin, &[], |_| match Parser::parse_program(source) {
+    run_script_prepared(origin, &[], None, |_| match Parser::parse_program(source) {
         // Leaked: closures the script leaves behind (timers, promise
         // reactions) reference its AST until the process exits.
         Ok(p) => Ok(ktbc::Prepared::Program(Box::leak(Box::new(p)))),
@@ -312,18 +512,39 @@ pub(crate) fn report_syntax_error(
 /// [`run_script`] of the script `prepare` yields — parsed, or compiled ahead
 /// (a hosted `.ktbc` artifact, a code-cache entry) — once the runtime is set
 /// up for `origin` with `rest` as `process.argv[2..]`.
+///
+/// `eval` is `Some((cjs, print))` for `-e` / `-p` source (`origin` is then
+/// `<argv>` and `rest` is `process.argv[1..]`): `cjs` defines the CommonJS
+/// bindings as globals ([`run_eval`]), `print` prints the completion value.
 fn run_script_prepared(
     origin: &str,
     rest: &[&str],
+    eval: Option<(bool, bool)>,
     prepare: impl FnOnce(&mut kataan::nbexec::Interp) -> Result<ktbc::Prepared, ExitCode>,
 ) -> ExitCode {
     use kataan::host::stdio;
     stdio::enable_streaming();
     let mut interp = kataan::nbexec::Interp::new_with_limits(cli_limits());
     with_source_maps(&mut interp);
-    let deferred = kataan::host::lazy::install(&mut interp, true);
-    if origin == "<argv>" {
-        kataan::host::node::set_argv(&mut interp, &["kataan"]);
+    let (cjs, print) = eval.unwrap_or((false, false));
+    // (The CommonJS loader needs `process`'s Node half at once.)
+    let deferred = kataan::host::lazy::install(&mut interp, !cjs);
+    if eval.is_some() {
+        let exe = current_exe();
+        let mut argv = vec![exe.as_str()];
+        argv.extend_from_slice(rest);
+        kataan::host::node::set_argv(&mut interp, &argv);
+        if cjs {
+            let _ = kataan::host::cjs::install(&mut interp);
+            if let Err(e) = kataan::host::cjs::define_eval_globals(&mut interp, true) {
+                let report = uncaught_report(&mut interp, e);
+                stdio::write_stderr(report.as_bytes());
+                return ExitCode::FAILURE;
+            }
+        }
+        // (Its dynamic `import()`s resolve from the working directory.)
+        interp.set_script_import_base(Some(cwd_entry("[eval]")));
+        interp.set_script_origin("[eval]", kataan::nbvm::srcpos::OriginKind::Script);
     } else {
         let key = script_key(origin);
         let mut argv = vec!["kataan", key.as_str()];
@@ -346,9 +567,13 @@ fn run_script_prepared(
         ktbc::Prepared::Program(program) => interp.run(program),
         ktbc::Prepared::Compiled(compiled) => interp.run_compiled(compiled),
     };
-    // (Node never prints a script's completion value.)
+    // (Node never prints a script's completion value, but for `-p`'s.)
+    let ran = match ran {
+        Ok(v) if print => print_value(&mut interp, v),
+        r => r.map(|_| ()),
+    };
     let outcome = match ran {
-        Ok(_) => Ok(()),
+        Ok(()) => Ok(()),
         Err(e) => kataan::host::timers::handle_uncaught(&mut interp, e, false)
             .map_err(|e| rt(&mut interp, e)),
     };
@@ -385,6 +610,45 @@ fn run_script_prepared(
     // The process ends here: let the exit reclaim the heap at once.
     stdio::flush();
     kataan::host::timers::exit_process(code);
+}
+
+/// `-p`'s output: `console.log(v)` from an `exit` listener on `process`
+/// (as Node prints it: after the event loop, and after the `exit`
+/// listeners the script added).
+fn print_value(
+    interp: &mut kataan::nbexec::Interp,
+    v: kataan::nanbox::NanBox,
+) -> Result<(), kataan::nbexec::ExecError> {
+    use kataan::nanbox::NanBox;
+    // (Both kept for the life of the process.)
+    let value = interp.persist(v);
+    let print = interp.register_fn("print", 0, move |cx, _this, _args| {
+        let g = cx.global();
+        let console = cx.get(g, "console")?;
+        let log = cx.get(console, "log")?;
+        let v = cx.persistent(value);
+        cx.call(log, console, &[v])?;
+        Ok(NanBox::undefined())
+    });
+    let print = interp.persist(print);
+    interp
+        .with_ctx(|cx| {
+            let g = cx.global();
+            let process = cx.get(g, "process")?;
+            let on = cx.get(process, "on")?;
+            let exit = cx.string("exit");
+            let f = cx.persistent(print);
+            cx.call(on, process, &[exit, f]).map(|_| ())
+        })
+        .map_err(kataan::nbexec::ExecError::Throw)
+}
+
+/// This executable's path (`process.argv[0]`), without Windows' verbatim
+/// prefix.
+fn current_exe() -> String {
+    std::env::current_exe()
+        .map(|p| kataan::host::winpath::strip_verbatim(&p.to_string_lossy()))
+        .unwrap_or_else(|_| String::from("kataan"))
 }
 
 /// `--enable-source-maps` (Node's flag), given before the command or right
@@ -489,10 +753,60 @@ fn entry_kind(path: &str, source: &str) -> Entry {
     Entry::Script
 }
 
+/// The CommonJS module-scope bindings.
+const CJS_NAMES: [&str; 5] = ["require", "module", "exports", "__filename", "__dirname"];
+
+/// The builtin modules `node -e` code sees as globals (see
+/// `kataan::host::cjs::define_eval_globals`).
+const EVAL_BUILTINS: [&str; 38] = [
+    "assert",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "domain",
+    "events",
+    "fs",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "net",
+    "os",
+    "path",
+    "perf_hooks",
+    "punycode",
+    "querystring",
+    "readline",
+    "repl",
+    "stream",
+    "string_decoder",
+    "sys",
+    "timers",
+    "tls",
+    "trace_events",
+    "tty",
+    "url",
+    "util",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+];
+
 /// Whether `source` refers to one of the CommonJS module-scope bindings.
 fn uses_commonjs(source: &str) -> bool {
-    const NAMES: [&str; 5] = ["require", "module", "exports", "__filename", "__dirname"];
-    if !NAMES.iter().any(|n| source.contains(n)) {
+    mentions(source, &CJS_NAMES)
+}
+
+/// Whether one of `names` is an identifier in `source`.
+fn mentions(source: &str, names: &[&str]) -> bool {
+    if !names.iter().any(|n| source.contains(n)) {
         return false;
     }
     let Ok(tokens) = Lexer::new(source).tokenize() else {
@@ -500,7 +814,7 @@ fn uses_commonjs(source: &str) -> bool {
     };
     tokens.iter().any(|t| {
         t.kind == TokenKind::Identifier
-            && NAMES
+            && names
                 .iter()
                 .any(|n| t.text(source.as_bytes()) == n.as_bytes())
     })
@@ -512,8 +826,17 @@ fn uses_commonjs(source: &str) -> bool {
 /// drives the event loop to quiescence. ([`Entry::Repl`]: no file, the
 /// interactive REPL.)
 fn run_node(path: &str, kind: Entry, rest: &[&str]) -> ExitCode {
+    run_node_with(path, kind, rest, None)
+}
+
+/// [`run_node`]; with `eval_source`, an [`Entry::Module`] entry is that
+/// `-e` source, run as the module `[eval1]` of the working directory (and
+/// `rest` is `process.argv[1..]`).
+fn run_node_with(path: &str, kind: Entry, rest: &[&str], eval_source: Option<&str>) -> ExitCode {
     use kataan::host::stdio;
-    let key = if kind == Entry::Repl {
+    let key = if eval_source.is_some() {
+        cwd_entry("[eval1]")
+    } else if kind == Entry::Repl {
         String::new()
     } else {
         script_key(path)
@@ -530,11 +853,16 @@ fn run_node(path: &str, kind: Entry, rest: &[&str]) -> ExitCode {
     }
     let _ = kataan::host::lazy::install(&mut interp, false);
     let host = kataan::host::cjs::install(&mut interp);
-    let exe = std::env::current_exe()
-        .map(|p| kataan::host::winpath::strip_verbatim(&p.to_string_lossy()))
-        .unwrap_or_else(|_| String::from("kataan"));
+    // (`-e` module source sees the builtin modules as globals too.)
+    if eval_source.is_some()
+        && let Err(e) = kataan::host::cjs::define_eval_globals(&mut interp, false)
+    {
+        stdio::write_stderr(uncaught_report(&mut interp, e).as_bytes());
+        return ExitCode::FAILURE;
+    }
+    let exe = current_exe();
     let mut argv = vec![exe.as_str()];
-    if kind != Entry::Repl {
+    if kind != Entry::Repl && eval_source.is_none() {
         argv.push(key.as_str());
     }
     argv.extend_from_slice(rest);
@@ -547,7 +875,18 @@ fn run_node(path: &str, kind: Entry, rest: &[&str]) -> ExitCode {
     };
     kataan::host::timers::update_loop_time();
     let outcome = if kind == Entry::Module {
-        match kataan::nbvm::evaluate_module_on_value(&mut interp, &key, &host) {
+        let evaluated = match eval_source {
+            Some(source) => {
+                let eval_host = EvalHost {
+                    inner: &host,
+                    key: &key,
+                    source,
+                };
+                kataan::nbvm::evaluate_module_on_value(&mut interp, &key, &eval_host)
+            }
+            None => kataan::nbvm::evaluate_module_on_value(&mut interp, &key, &host),
+        };
+        match evaluated {
             Ok(()) => Ok(()),
             Err(Ok(v)) => uncaught(&mut interp, kataan::nbexec::ExecError::Throw(v), true),
             Err(Err(t)) => Err(t),
@@ -663,7 +1002,9 @@ fn print_usage() {
          kataan parse <FILE>       parse a program and dump its AST\n    \
          kataan parse -e <SOURCE>  parse a source string and dump its AST\n    \
          kataan run <FILE>         run a script, an ES / CommonJS / TypeScript module, or a .ktbc file\n    \
-         kataan run -e <SOURCE>    run a source string\n    \
+         kataan run -e <SOURCE>    run a source string (CommonJS, as `node -e`; also `kataan -e`)\n    \
+         kataan -p <SOURCE>        run a source string and print its value (as `node -p`)\n    \
+         kataan --input-type=module -e <SOURCE>  run a source string as an ES module\n    \
          kataan eval <FILE>        alias for `run`\n    \
          kataan eval -e <SOURCE>   alias for `run -e`\n    \
          kataan repl               start an interactive REPL\n    \

@@ -1,0 +1,2 @@
+-p
+setTimeout(() => console.log('timeout')); process.nextTick(() => console.log('tick')); process.on('exit', () => console.log('exit')); 7

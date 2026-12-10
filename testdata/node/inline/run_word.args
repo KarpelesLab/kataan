@@ -1,0 +1,3 @@
+run
+-e
+console.log(require('fs') === fs, require('./helper.js').answer)
