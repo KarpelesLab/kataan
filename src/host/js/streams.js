@@ -2754,8 +2754,111 @@
     };
     defineProperty(cls, 'name', { value: name, configurable: true });
     webidl(cls, name, { constructor: 1 });
+    inspector(cls, name, GENERIC_SLOTS, function (st) {
+      return { readable: st.transform.readable.obj, writable: st.transform.writable.obj };
+    });
     return cls;
   }
+
+  // =========================================================================
+  // util.inspect
+  // =========================================================================
+  // Node's inspectors for these classes print `Name { ...fields }` one level
+  // deeper, and (as Node's do) `undefined` below depth 0. `inspect` is the
+  // function `util.inspect` passes its custom inspectors.
+  var INSPECT = Symbol.for('nodejs.util.inspect.custom');
+  var assign = Object.assign;
+  function inspectAs(name, fields, depth, options, inspect) {
+    if (depth < 0) return undefined;
+    if (typeof inspect !== 'function') return name;
+    var opts = assign({}, options);
+    opts.depth = options == null || options.depth == null ? null : options.depth - 1;
+    return name + ' ' + inspect(fields, opts);
+  }
+  function inspector(cls, name, map, fields) {
+    var method = ({
+      [INSPECT](depth, options) {
+        var rec = getSlot(map, this);
+        if (!rec) return this;
+        return inspectAs(name, fields(rec), depth, options, arguments[2]);
+      }
+    })[INSPECT];
+    defineProperty(cls.prototype, INSPECT, { value: method, writable: true, configurable: true });
+  }
+  // (An object printed as `name { ...fields }`.)
+  function shownAs(name, fields) {
+    var o = {};
+    defineProperty(o, INSPECT, {
+      value: function (depth, options) { return inspectAs(name, fields, depth, options, arguments[2]); }
+    });
+    return o;
+  }
+  function objOf(rec) { return rec ? rec.obj : undefined; }
+  function promiseOf(d) { return d ? d.promise : undefined; }
+  inspector(ReadableStream, 'ReadableStream', RS_SLOTS, function (s) {
+    return { locked: isReadableStreamLocked(s), state: s.state, supportsBYOB: !!(s.controller && s.controller.byte) };
+  });
+  inspector(ReadableStreamDefaultReader, 'ReadableStreamDefaultReader', RDR_SLOTS, function (r) {
+    return { stream: objOf(r.stream), readRequests: r.readRequests ? r.readRequests.size() : 0, close: promiseOf(r.closed) };
+  });
+  inspector(ReadableStreamBYOBReader, 'ReadableStreamBYOBReader', BYOBR_SLOTS, function (r) {
+    return {
+      stream: objOf(r.stream), requestIntoRequests: r.readIntoRequests ? r.readIntoRequests.size() : 0,
+      close: promiseOf(r.closed)
+    };
+  });
+  inspector(ReadableStreamDefaultController, 'ReadableStreamDefaultController', RSDC_SLOTS, function () { return {}; });
+  inspector(ReadableByteStreamController, 'ReadableByteStreamController', RBSC_SLOTS, function () { return {}; });
+  inspector(ReadableStreamBYOBRequest, 'ReadableStreamBYOBRequest', BYOBREQ_SLOTS, function (req) {
+    return { view: req.view, controller: objOf(req.controller) };
+  });
+  inspector(WritableStream, 'WritableStream', WS_SLOTS, function (s) {
+    return { locked: isWritableStreamLocked(s), state: s.state };
+  });
+  inspector(WritableStreamDefaultWriter, 'WritableStreamDefaultWriter', WSW_SLOTS, function (w) {
+    return {
+      stream: objOf(w.stream), close: promiseOf(w.closed), ready: promiseOf(w.ready),
+      desiredSize: w.stream ? writableStreamDefaultWriterGetDesiredSize(w) : undefined
+    };
+  });
+  inspector(WritableStreamDefaultController, 'WritableStreamDefaultController', WSDC_SLOTS, function (c) {
+    return { stream: objOf(c.stream) };
+  });
+  inspector(TransformStream, 'TransformStream', TS_SLOTS, function (t) {
+    return { readable: objOf(t.readable), writable: objOf(t.writable), backpressure: t.backpressure };
+  });
+  // (Node's shows its stream without the readable and writable sides.)
+  inspector(TransformStreamDefaultController, 'TransformStreamDefaultController', TSDC_SLOTS, function (c) {
+    var t = c.stream;
+    return {
+      stream: shownAs('TransformStream', { readable: undefined, writable: undefined, backpressure: t ? t.backpressure : undefined })
+    };
+  });
+  inspector(ByteLengthQueuingStrategy, 'ByteLengthQueuingStrategy', STRATEGY_SLOTS, function (s) {
+    return { highWaterMark: s.hwm };
+  });
+  inspector(CountQueuingStrategy, 'CountQueuingStrategy', STRATEGY_SLOTS, function (s) {
+    return { highWaterMark: s.hwm };
+  });
+  inspector(TextEncoderStream, 'TextEncoderStream', GENERIC_SLOTS, function (st) {
+    return { encoding: 'utf-8', readable: st.transform.readable.obj, writable: st.transform.writable.obj };
+  });
+  inspector(TextDecoderStream, 'TextDecoderStream', GENERIC_SLOTS, function (st) {
+    return {
+      encoding: st.encoding, fatal: st.fatal, ignoreBOM: st.ignoreBOM,
+      readable: st.transform.readable.obj, writable: st.transform.writable.obj
+    };
+  });
+  // Node's stream-state probes (`stream.isDisturbed` / `isErrored` /
+  // `isReadable` read them).
+  [['nodejs.stream.disturbed', function (s) { return s.disturbed; }],
+   ['nodejs.stream.errored', function (s) { return s.state === 'errored'; }],
+   ['nodejs.stream.readable', function (s) { return s.state === 'readable'; }]].forEach(function (e) {
+    defineProperty(ReadableStream.prototype, Symbol.for(e[0]), {
+      configurable: true, enumerable: false,
+      get: function () { return e[1](streamOf(this)); }
+    });
+  });
 
   // =========================================================================
   // Globals and internals

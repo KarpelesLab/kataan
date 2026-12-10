@@ -36,6 +36,7 @@ pub fn install(interp: &mut Interp) {
     install_url(interp);
     install_performance(interp);
     install_console(interp);
+    super::support::run_prelude(interp, "web_inspect", WEB_INSPECT_PRELUDE, &[]);
     // As Node's: the URL classes are non-enumerable globals with read-only,
     // non-enumerable prototypes.
     if let Some(g) = interp.global_object() {
@@ -55,6 +56,66 @@ pub fn install(interp: &mut Interp) {
         }
     }
 }
+
+/// Node's `util.inspect` hooks on `URL`, `URLSearchParams` and
+/// `TextEncoder` (`inspect` is the function `util.inspect` passes its
+/// custom inspectors).
+const WEB_INSPECT_PRELUDE: &str = r#"
+(function () {
+  'use strict';
+  var g = globalThis;
+  var INSPECT = Symbol.for('nodejs.util.inspect.custom');
+  function setInspector(ctor, method) {
+    if (typeof ctor !== 'function') return;
+    Object.defineProperty(ctor.prototype, INSPECT, { value: method, writable: true, configurable: true });
+  }
+  function nameOf(self) {
+    var proto = Object.getPrototypeOf(self);
+    return proto && typeof proto.constructor === 'function' ? proto.constructor.name : 'Object';
+  }
+  setInspector(g.URL, ({
+    [INSPECT](depth, options) {
+      var inspect = arguments[2];
+      if (typeof depth === 'number' && depth < 0) return this;
+      var u = this;
+      var fields = {
+        href: u.href, origin: u.origin, protocol: u.protocol, username: u.username,
+        password: u.password, host: u.host, hostname: u.hostname, port: u.port,
+        pathname: u.pathname, search: u.search, searchParams: u.searchParams, hash: u.hash
+      };
+      if (typeof inspect !== 'function') return nameOf(this);
+      return nameOf(this) + ' ' + inspect(fields, Object.assign({}, options));
+    }
+  })[INSPECT]);
+  var sgr = /\u001b\[[0-9;]*m/g;
+  setInspector(g.URLSearchParams, ({
+    [INSPECT](depth, options) {
+      var inspect = arguments[2];
+      if (typeof depth === 'number' && depth < 0) return options.stylize('[Object]', 'special');
+      var name = this.constructor.name;
+      if (typeof inspect !== 'function') return name;
+      var inner = Object.assign({}, options);
+      if (depth !== null) inner.depth = depth - 1;
+      var out = [];
+      this.forEach(function (v, k) { out.push(inspect(k, inner) + ' => ' + inspect(v, inner)); });
+      var length = -2;
+      for (var i = 0; i < out.length; i++) length += out[i].replace(sgr, '').length + 2;
+      if (length > options.breakLength) return name + ' {\n  ' + out.join(',\n  ') + ' }';
+      if (out.length) return name + ' { ' + out.join(', ') + ' }';
+      return name + ' {}';
+    }
+  })[INSPECT]);
+  setInspector(g.TextEncoder, ({
+    [INSPECT](depth, options) {
+      var inspect = arguments[2];
+      // (Below depth 0, what Node's raw formatting prints for its encoders.)
+      if (typeof depth === 'number' && depth < 0) return options.stylize('[' + nameOf(this) + ']', 'special');
+      var fields = { encoding: this.encoding };
+      return typeof inspect === 'function' ? inspect(fields, options) : nameOf(this);
+    }
+  })[INSPECT]);
+})();
+"#;
 
 // ---------------------------------------------------------------------------
 // small shared helpers

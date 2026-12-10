@@ -444,6 +444,10 @@
     hasRef() { var s = portState(this); return s.active; }
   };
   setLength(portMethods.postMessage, 0);
+  // (Node's are anonymous, `close` declaring one parameter.)
+  setLength(portMethods.close, 1);
+  Object.defineProperty(portMethods.close, 'name', { value: '', configurable: true });
+  Object.defineProperty(portMethods.hasRef, 'name', { value: '', configurable: true });
   Object.keys(portMethods).forEach(function (k) {
     Object.defineProperty(MessagePort.prototype, k,
       { value: portMethods[k], writable: true, enumerable: true, configurable: true });
@@ -521,6 +525,57 @@
   handlerAttribute(BroadcastChannel.prototype, 'message');
   handlerAttribute(BroadcastChannel.prototype, 'messageerror');
   idl(BroadcastChannel.prototype, ['name', 'postMessage', 'close']);
+
+  // ------------------------------------------------------- util.inspect
+  // Node's inspectors: `Name { ...fields }` one level deeper, the bare
+  // name below depth 0. (`inspect` is the function `util.inspect` passes.)
+  var INSPECT = Symbol.for('nodejs.util.inspect.custom');
+  function inspectAs(name, fields, depth, options, inspect) {
+    if (depth < 0) return name;
+    if (typeof inspect !== 'function') return name;
+    var opts = Object.assign({}, options);
+    if (options != null && Number.isInteger(options.depth)) opts.depth = options.depth - 1;
+    return name + ' ' + inspect(fields, opts);
+  }
+  function setInspector(proto, method) {
+    Object.defineProperty(proto, INSPECT, { value: method, writable: true, configurable: true });
+  }
+  setInspector(Event.prototype, ({
+    [INSPECT](depth, options) {
+      var s = ev(this);
+      var fields = { type: s.type, defaultPrevented: s.defaultPrevented, cancelable: s.cancelable, timeStamp: s.timeStamp };
+      return inspectAs(this.constructor.name, fields, depth, options, arguments[2]);
+    }
+  })[INSPECT]);
+  setInspector(EventTarget.prototype, ({
+    [INSPECT](depth, options) {
+      if (!(this instanceof EventTarget)) {
+        var e = new TypeError('Value of "this" must be of type EventTarget');
+        e.code = 'ERR_INVALID_THIS';
+        throw e;
+      }
+      return inspectAs(this.constructor.name, {}, depth, options, arguments[2]);
+    }
+  })[INSPECT]);
+  setInspector(BroadcastChannel.prototype, ({
+    [INSPECT](depth, options) {
+      var s = bcState(this);
+      return inspectAs('BroadcastChannel', { name: s.name, active: !s.closed }, depth, options, arguments[2]);
+    }
+  })[INSPECT]);
+  // (A port prints as a copy carrying whether it is open and ref'd.)
+  Object.defineProperty(MessagePort.prototype, INSPECT, {
+    configurable: true,
+    value: ({
+      inspect() {
+        var s = PORT.get(this);
+        if (!s) return this;
+        var open = !s.closed && !s.detached;
+        return Object.assign({ __proto__: MessagePort.prototype },
+          open ? { active: true, refed: s.active } : { active: false }, this);
+      }
+    }).inspect
+  });
 
   // ------------------------------------------------------------- delivery
   h.hubInit(function (kind, id, value) {

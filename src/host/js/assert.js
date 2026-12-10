@@ -156,17 +156,40 @@ class AssertionError extends Error {
   else if (message instanceof Error) throw message;
   super(String(message));
   var self = this;
-  Object.defineProperty(self, "name", { value: "AssertionError", writable: true, configurable: true, enumerable: false });
   self.generatedMessage = generated;
+  // (The stack is captured under a name carrying the code, as Node's.)
+  Object.defineProperty(self, "name", { value: "AssertionError [ERR_ASSERTION]", writable: true, configurable: true, enumerable: false });
   self.code = "ERR_ASSERTION";
   self.actual = options.actual;
   self.expected = options.expected;
   self.operator = options.operator;
   if (typeof Error.captureStackTrace === "function") Error.captureStackTrace(self, options.stackStartFn || options.stackStartFunction);
+  void self.stack;
+  self.name = "AssertionError";
   }
   toString() {
     return this.name + " [" + this.code + "]: " + this.message;
   }
+  // As Node's: shown with `actual` / `expected` at depth 0, long strings cut.
+  [Symbol.for("nodejs.util.inspect.custom")](recurseTimes, ctx) {
+    var show = typeof arguments[2] === "function" ? arguments[2] : util.inspect;
+    var actual = this.actual, expected = this.expected;
+    if (typeof actual === "string") this.actual = ellipsis(actual);
+    if (typeof expected === "string") this.expected = ellipsis(expected);
+    try {
+      return show(this, Object.assign({}, ctx, { customInspect: false, depth: 0 }));
+    } finally {
+      this.actual = actual;
+      this.expected = expected;
+    }
+  }
+}
+// (Node keeps the first ten lines, or past 512 characters what follows.)
+function ellipsis(s) {
+  var lines = s.split("\n", 11);
+  if (lines.length > 10) return lines.slice(0, 10).join("\n") + "\n...";
+  if (s.length > 512) return s.slice(512) + "...";
+  return s;
 }
 
 

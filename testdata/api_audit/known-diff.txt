@@ -1,5 +1,3 @@
-- Blob.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- BroadcastChannel.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 + Buffer.prototype.asciiWrite data we function len=1
 - Buffer.prototype.asciiWrite data we function len=1 name=""
 - Buffer.prototype.inspect data we function len=2
@@ -11,50 +9,10 @@
 - Buffer[Symbol.species] [[Prototype]] class Uint8Array
 - Buffer[Symbol.species] accessor get - -> function len=3 name="FastBuffer"
 - Buffer[Symbol.species].prototype data -- object Object = Buffer.prototype
-- ByteLengthQueuingStrategy.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- CompressionStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- CountQueuingStrategy.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 + DOMException [[Prototype]] class Error
-- DecompressionStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- Event.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - EventTarget.prototype[Symbol.for(nodejs.internal.kHybridDispatch)] data w- function len=3
-- EventTarget.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- File.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- FormData.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- Headers.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-+ MessagePort.prototype.close data we function len=0
-- MessagePort.prototype.close data we function len=1 name=""
-+ MessagePort.prototype.hasRef data we function len=0
-- MessagePort.prototype.hasRef data we function len=0 name=""
-- MessagePort.prototype[Symbol.for(nodejs.util.inspect.custom)] data -- function len=0 name="inspect"
-- Performance.prototype.nodeTiming.[[Prototype]][Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- Performance.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- PerformanceEntry.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- PerformanceObserver.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- PerformanceObserverEntryList.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- ReadableByteStreamController.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- ReadableStream.prototype[Symbol.for(nodejs.stream.disturbed)] accessor get -
-- ReadableStream.prototype[Symbol.for(nodejs.stream.errored)] accessor get -
-- ReadableStream.prototype[Symbol.for(nodejs.stream.readable)] accessor get -
-- ReadableStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - ReadableStreamBYOBReader.prototype.read [[Prototype]] AsyncFunction.prototype
-- ReadableStreamBYOBReader.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- ReadableStreamBYOBRequest.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- ReadableStreamDefaultController.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- ReadableStreamDefaultReader.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - Request.prototype.attribute data -e undefined
-- Request.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- Response.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- TextDecoderStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- TextEncoder.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- TextEncoderStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- TransformStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- TransformStreamDefaultController.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- URL.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- URLSearchParams.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- WritableStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- WritableStreamDefaultController.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- WritableStreamDefaultWriter.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - [builtin] _http_common
 - [builtin] _stream_wrap
 - _http_common [module] object Object
@@ -89,7 +47,6 @@
 + _tls_common.SecureContext data we function len=1 = tls.SecureContext
 - _tls_common.SecureContext data we function len=4 = tls.SecureContext
 - _tls_common.translatePeerCertificate data we function len=1
-- assert.AssertionError.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 + assert.ok data we function len=0
 - assert.ok data we function len=0 = assert
 - assert/strict.ok data we function len=0 = assert

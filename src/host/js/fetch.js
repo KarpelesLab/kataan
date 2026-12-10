@@ -156,7 +156,8 @@
   // ---------------------------------------------------------------------
   var BLOB = new WeakMap();
   var Blob = g.Blob;
-  if (typeof Blob !== 'function') {
+  var ownBlob = typeof Blob !== 'function';
+  if (ownBlob) {
     var normalizeType = function (t) {
       t = String(t);
       for (var i = 0; i < t.length; i++) {
@@ -249,7 +250,8 @@
   // ---------------------------------------------------------------------
   var FORM = new WeakMap();
   var FormData = g.FormData;
-  if (typeof FormData !== 'function') {
+  var ownFormData = typeof FormData !== 'function';
+  if (ownFormData) {
     var entryValue = function (value, filename, argc) {
       if (isBlob(value)) {
         var name = filename !== undefined ? String(filename)
@@ -1280,6 +1282,100 @@
     return promise;
   }
   Object.defineProperty(fetch, 'length', { value: 1 });
+
+  // ---------------------------------------------------------------------
+  // util.inspect: Node's inspectors for these classes. (`inspect` is the
+  // function `util.inspect` passes its custom inspectors.)
+  // ---------------------------------------------------------------------
+  var INSPECT = Symbol.for('nodejs.util.inspect.custom');
+  function setInspector(cls, method) {
+    if (Object.prototype.hasOwnProperty.call(cls.prototype, INSPECT)) return;
+    Object.defineProperty(cls.prototype, INSPECT, { value: method, writable: true, configurable: true });
+  }
+  // `Name { ...fields }` one level deeper; below depth 0, `[Name]` (what
+  // Node's raw formatting prints for its instances there).
+  function blobLike(self, name, fields, depth, options, inspect) {
+    if (depth < 0 || typeof inspect !== 'function') {
+      var shown = '[' + name + ']';
+      return options && typeof options.stylize === 'function' ? options.stylize(shown, 'special') : shown;
+    }
+    var opts = Object.assign({}, options);
+    opts.depth = options.depth == null ? null : options.depth - 1;
+    return name + ' ' + inspect(fields, opts);
+  }
+  if (ownBlob) {
+    setInspector(Blob, ({
+      [INSPECT](depth, options) {
+        return blobLike(this, 'Blob', { size: this.size, type: this.type }, depth, options, arguments[2]);
+      }
+    })[INSPECT]);
+    setInspector(FileCtor, ({
+      [INSPECT](depth, options) {
+        var fields = { size: this.size, type: this.type, name: this.name, lastModified: this.lastModified };
+        return blobLike(this, 'File', fields, depth, options, arguments[2]);
+      }
+    })[INSPECT]);
+  }
+  // (Formatted as Node's are: the entries as a plain object, options taken
+  // as given — `depth` defaulting to the call's.)
+  function inspectWith(options, depth, value, inspect) {
+    if (options.depth == null) options.depth = depth;
+    return inspect(value, options);
+  }
+  if (ownFormData) {
+    setInspector(FormData, ({
+      [INSPECT](depth, options) {
+        var inspect = arguments[2];
+        var byName = Object.create(null);
+        FORM.get(this).forEach(function (e) {
+          var k = e[0], v = e[1];
+          if (!(k in byName)) byName[k] = v;
+          else if (Array.isArray(byName[k])) byName[k].push(v);
+          else byName[k] = [byName[k], v];
+        });
+        if (typeof inspect !== 'function') return 'FormData';
+        var out = inspectWith(options, depth, byName, inspect);
+        // (Without the null prototype's `[Object: null prototype] `.)
+        return 'FormData ' + out.slice(out.indexOf(']') + 2);
+      }
+    })[INSPECT]);
+  }
+  setInspector(Headers, ({
+    [INSPECT](depth, options) {
+      var inspect = arguments[2];
+      var entries = {};
+      this.forEach(function (v, k) { entries[k] = v; });
+      if (typeof inspect !== 'function') return 'Headers';
+      return 'Headers ' + inspectWith(options, depth, entries, inspect);
+    }
+  })[INSPECT]);
+  setInspector(Request, ({
+    [INSPECT](depth, options) {
+      var inspect = arguments[2];
+      if (options.depth === null) options.depth = 2;
+      var fields = {
+        method: this.method, url: this.url, headers: this.headers, destination: this.destination,
+        referrer: this.referrer, referrerPolicy: this.referrerPolicy, mode: this.mode,
+        credentials: this.credentials, cache: this.cache, redirect: this.redirect,
+        integrity: this.integrity, keepalive: this.keepalive, isReloadNavigation: this.isReloadNavigation,
+        isHistoryNavigation: this.isHistoryNavigation, signal: this.signal
+      };
+      if (typeof inspect !== 'function') return 'Request';
+      return 'Request ' + inspect(fields, options);
+    }
+  })[INSPECT]);
+  setInspector(Response, ({
+    [INSPECT](depth, options) {
+      var inspect = arguments[2];
+      if (options.depth === null) options.depth = 2;
+      var fields = {
+        status: this.status, statusText: this.statusText, headers: this.headers, body: this.body,
+        bodyUsed: this.bodyUsed, ok: this.ok, redirected: this.redirected, type: this.type, url: this.url
+      };
+      if (typeof inspect !== 'function') return 'Response';
+      return 'Response ' + inspect(fields, options);
+    }
+  })[INSPECT]);
 
   define('Headers', Headers);
   define('Request', Request);

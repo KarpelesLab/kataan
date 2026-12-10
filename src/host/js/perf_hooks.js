@@ -486,6 +486,43 @@ class PerformanceObserver {
 }
 webidl(PerformanceObserver, "PerformanceObserver", { observe: 0 });
 
+// ---- util.inspect --------------------------------------------------------------
+
+// Node's inspectors: `Name { ...fields }` one level deeper. Below depth 0,
+// `[Name]` for the classes whose Node instances carry own (symbol) state,
+// the instance's plain form for the others. (`inspect` is the function
+// `util.inspect` passes its custom inspectors.)
+var INSPECT = Symbol.for("nodejs.util.inspect.custom");
+function setInspector(proto, bracketed, nameOf, fields) {
+  var method = ({
+    [INSPECT](depth, options) {
+      var inspect = arguments[2];
+      var name = nameOf(this);
+      if (depth < 0 || typeof inspect !== "function") {
+        if (!bracketed) return this;
+        return options && typeof options.stylize === "function" ? options.stylize("[" + name + "]", "special") : name;
+      }
+      var opts = Object.assign({}, options);
+      opts.depth = options.depth == null ? null : options.depth - 1;
+      return name + " " + inspect(fields(this), opts);
+    }
+  })[INSPECT];
+  defineProperty(proto, INSPECT, { value: method, writable: true, configurable: true });
+}
+function ctorName(self) { return self.constructor.name; }
+setInspector(PerfProto, true, function () { return "Performance"; }, function (p) {
+  return { nodeTiming: p.nodeTiming, timeOrigin: p.timeOrigin };
+});
+setInspector(PerformanceEntry.prototype, true, ctorName, function (e) { return e.toJSON(); });
+setInspector(PerformanceNodeTiming.prototype, false, function () { return "PerformanceNodeTiming"; },
+  function (t) { return t.toJSON(); });
+setInspector(PerformanceObserver.prototype, false, function () { return "PerformanceObserver"; }, function (o) {
+  return { connected: observers.indexOf(o) >= 0, pending: o._records.length > 0,
+    entryTypes: Array.from(o._types), buffer: o._records };
+});
+setInspector(PerformanceObserverEntryList.prototype, false, function () { return "PerformanceObserverEntryList"; },
+  function (l) { return l._records; });
+
 // ---- histograms ----------------------------------------------------------------
 
 var INT64_MAX = 9223372036854775807;

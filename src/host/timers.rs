@@ -1445,6 +1445,10 @@ mod imp {
       if (this.#aborted) throw this.#reason;
     }
     [CUSTOM](depth, options) {
+      // (Below depth 0, what Node's raw formatting prints for its signals.)
+      if (depth < 0 && options != null && typeof options.stylize === 'function') {
+        return options.stylize('[' + this.constructor.name + ']', 'special');
+      }
       return inspectAs(this, { aborted: this.aborted }, depth, options, arguments[2]);
     }
     static abort(reason = undefined) {
