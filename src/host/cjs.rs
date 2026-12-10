@@ -280,7 +280,7 @@ function pathOfUrl(u) {
   return hUrlToPath(s);
 }
 function fileURLToPath(u) { return pathOfUrl(u); }
-function pathToFileURL(p) {
+function pathToFileURL(p, options) {
   var abs = g.path && g.path.resolve ? g.path.resolve(String(p)) : String(p);
   var href = hPathToUrl(abs);
   return typeof g.URL === "function" ? new g.URL(href) : href;
@@ -340,7 +340,6 @@ if (g.Buffer) {
   keys(bx).forEach(function (k) { bufMod[k] = bx[k]; });
   addBuiltin("buffer", bufMod);
 }
-if (g.URL) addBuiltin("url", { URL: g.URL, URLSearchParams: g.URLSearchParams, fileURLToPath: fileURLToPath, pathToFileURL: pathToFileURL });
 var lib = h.lib || {};
 keys(lib).forEach(function (n) { addBuiltin(n, lib[n]); });
 // `console.Console` loads `node:console` (which defines it) on first use.
@@ -360,6 +359,16 @@ keys(lazy).forEach(function (n) {
   } });
   hAdd(n, lazy[n]);
 });
+// `node:url` (lazy) with this platform's file: URL conversions.
+if ("url" in lazy) {
+  defProp(builtins, "url", { configurable: true, enumerable: true, get: function () {
+    var u = lib.url;
+    u.fileURLToPath = fileURLToPath;
+    u.pathToFileURL = pathToFileURL;
+    defProp(builtins, "url", { value: u, writable: true, configurable: true, enumerable: true });
+    return u;
+  } });
+}
 if (g.setTimeout) {
   var t = {};
   ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate"].forEach(function (n) { if (g[n]) t[n] = g[n]; });

@@ -81,7 +81,7 @@ pub type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
 
 /// The lazy modules (see the module docs). A test checks each export list
 /// against what the module returns.
-pub const LAZY: [LazyLib; 41] = [
+pub const LAZY: [LazyLib; 43] = [
     (
         "string_decoder",
         STRING_DECODER_JS,
@@ -770,6 +770,53 @@ pub const LAZY: [LazyLib; 41] = [
     ("v8", include_str!("js/v8.js"), V8_EXPORTS, false),
     // (Completes the eager native `util`: src/host/node.rs.)
     ("util", include_str!("js/util.js"), UTIL_EXPORTS, false),
+    // (Completes the eager native `os`: src/host/node.rs.)
+    ("os", include_str!("js/os.js"), OS_EXPORTS, false),
+    // (The loader adds `fileURLToPath` / `pathToFileURL`: src/host/cjs.rs.)
+    ("url", include_str!("js/url.js"), URL_EXPORTS, false),
+];
+
+/// The export names of `node:os`.
+const OS_EXPORTS: &[&str] = &[
+    "EOL",
+    "arch",
+    "availableParallelism",
+    "constants",
+    "cpus",
+    "devNull",
+    "endianness",
+    "freemem",
+    "getPriority",
+    "homedir",
+    "hostname",
+    "loadavg",
+    "machine",
+    "networkInterfaces",
+    "platform",
+    "release",
+    "setPriority",
+    "tmpdir",
+    "totalmem",
+    "type",
+    "uptime",
+    "userInfo",
+    "version",
+];
+
+/// The export names of `node:url`.
+const URL_EXPORTS: &[&str] = &[
+    "URL",
+    "URLSearchParams",
+    "Url",
+    "domainToASCII",
+    "domainToUnicode",
+    "fileURLToPath",
+    "format",
+    "parse",
+    "pathToFileURL",
+    "resolve",
+    "resolveObject",
+    "urlToHttpOptions",
 ];
 
 /// The export names of `node:util`.
@@ -1158,11 +1205,13 @@ pub fn install(interp: &mut Interp) -> NanBox {
     let g = interp.global_object().expect("global object");
     // The native half of `node:util` (src/host/node.rs), which `js/util.js`
     // completes.
-    if let (Some(h), Some(u)) = (
-        host.as_handle().map(crate::heap::Handle::from_raw),
-        interp.realm().get_property(g, "util"),
-    ) {
-        interp.realm_mut().set_hidden_property(h, "nativeUtil", u);
+    // (And `node:os`'s, which `js/os.js` completes.)
+    if let Some(h) = host.as_handle().map(crate::heap::Handle::from_raw) {
+        for (global, key) in [("util", "nativeUtil"), ("os", "nativeOs")] {
+            if let Some(v) = interp.realm().get_property(g, global) {
+                interp.realm_mut().set_hidden_property(h, key, v);
+            }
+        }
     }
     interp.realm_mut().set_property(g, "__kataan_lib", lib);
     interp
