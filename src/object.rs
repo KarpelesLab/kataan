@@ -386,7 +386,7 @@ impl SwitchEpoch {
 
     /// The address of the current value (an `AtomicU64` has `u64`'s layout).
     #[must_use]
-    #[cfg_attr(not(jit_native), allow(dead_code))]
+    #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
     pub(crate) fn addr(&self) -> usize {
         self.0.as_ptr() as usize
     }
