@@ -2243,8 +2243,9 @@ collection's ephemeron step reads which realms have a function marked
 (`gc::LiveSet::created_fns`). A context's built-ins now report its own
 `%Function.prototype%` from any realm (they reported the running realm's).
 (The array-iteration and spread memos, the RegExp, Promise and generator
-records followed: "A created realm's own fast-path records" below; still
-main-realm only: compiled code's inline closure allocation.) Test:
+records followed: "A created realm's own fast-path records" below, and
+compiled code's inline closure allocation: "A closure's realm in its
+cell".) Test:
 `host_vm::vm_realm_default_protos`. **Calls across realms (2026-12-10):** a
 compiled call of another realm's compiled function no longer takes the
 general call (`call_with`): `call_compiled_with` finds its body in the
@@ -4809,7 +4810,7 @@ that `fn_realm_no` and the collections' liveness step read); *`for-of`*
 — the body's own loop is as fast; the difference is the dead-realm poll
 compiled loops make every 32 back-edges once a realm exists
 (`REALM_POLL_INTERVAL`: `jit_helper_backedge` and `wants_recompile`, ~18 M
-of it). *Calls across realms:* a realm's intrinsics snapshot now carries a
+of it). (Both since closed: "A closure's realm in its cell" below.) *Calls across realms:* a realm's intrinsics snapshot now carries a
 stamp (`RealmIntrinsics::stamp`, minted by every intrinsic-slot setter
 from a process-wide counter), so `restore_intrinsics` tells the record a
 realm last ran with by the stamp instead of comparing 12 slots (~120
@@ -4833,6 +4834,45 @@ after it at generation `0` took a recorded handle's bits. The records
 now end with the compaction (`Heap::compact_to`); regression test
 `heap::tests::gc_verify_records_end_with_the_compaction_that_drops_their_slots`,
 in the `--lib gc` filter.)
+
+**A closure's realm in its cell (2026-12-11)** (§4.0): `Cell::VmFunction`
+has a realm byte (a spare byte beside `owes_proto`; the cell does not
+grow). A created realm with default-prototype records notes its closures
+there instead of in the per-slot table (`Realm::note_created_fn`; a realm
+past the tags keeps the table), so `fn_realm_no` — and with it
+GetFunctionRealm, `is_running_realm_fn`, `object_proto` — reads the cell
+when the table has no entry (only once a realm has records: a run without
+one never looks), a marked closure reaches its realm's `keep` as an array
+or a promise does (`Realm::realm_keep_edge`), and nothing is pushed for
+the minor collections to prune. Compiled code's inline closure allocation
+(x86-64; the aarch64 backend leaves `MakeClosure` to its helper) writes
+`Realm::jit_vmfn_realm` there, and runs in such a realm too: the
+interpreter's `link_vm_fn_proto` sets `jit_vmfn_plain` in that very realm
+when its closure's `[[Prototype]]` is the realm's default record and it may
+owe its `prototype` (`may_owe_in_created_realm`); any realm switch or
+change of the realm's records clears it. (Still not inlined: the main
+realm's closures while other realms exist, whose realm the interpreter
+asks the host for.) *`for-of`:* the activation that may leave at a loop
+header polls through `jit_helper_backedge`'s slow path every time, which
+returned the interval its entry chose and never looked again: once any
+realm had been made, such a loop polled every 32 back-edges for good (each
+poll a `wants_recompile`). Every poll now refreshes the interval, and only
+a poll (not an entry into compiled code, e.g. a call the loop makes)
+counts as the last look. Callgrind instructions, as the table above:
+
+| workload | context, before | context, after | main realm, before | main realm, after |
+|---|---:|---:|---:|---:|
+| closures: two made and called per iteration (300k) | 601.4 M | 307.9 M | 240.4 M | 241.5 M |
+| `for-of` over a 100-element array (20k) | 132.8 M | 110.3 M | 55.2 M | 55.2 M |
+| `kataan run empty.js` | | | 6.01 M | 6.01 M |
+
+Net of the context's ~55 M setup, its closures and `for-of` loop now run
+at the main realm's cost (closures +4%, `for-of` level). The main realm's
+closures pay the byte store (+0.5%); bench/js is unchanged (within
+±0.02% but `closures.js` +0.14%). A loop making 3,000 `ShadowRealm`s
+peaks at 61 MB RSS as before, 3,000 contexts at 66–70 MB (69–70 before;
+the peak moves by a few MB between builds of the same code, on this
+machine).
 
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
