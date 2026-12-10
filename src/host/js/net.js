@@ -628,7 +628,7 @@ function createServer(options, listener) { return new Server(options, listener);
 // ------------------------------------------------------------ SocketAddress / BlockList
 var kAddr = Symbol("kataan.socketAddress");
 class SocketAddress {
-  constructor(options) {
+  constructor(options = undefined) {
     options = options || {};
     var family = String(options.family || "ipv4").toLowerCase();
     this[kAddr] = {

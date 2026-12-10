@@ -883,18 +883,17 @@ function checkConnections(server) {
   });
 }
 // (Shared by http.Server and https.Server, as Node's are.)
-var serverShared = {
-  closeAllConnections: function () {
-    this._httpConns.forEach(function (c) { c.socket.destroy(); });
-  },
-  closeIdleConnections: function () {
-    this._httpConns.forEach(function (c) { if (c.queue.length === 0 && !c.reading) c.socket.destroy(); });
-  },
-  setTimeout: function setTimeout(ms, cb) {
-    this.timeout = ms;
-    if (typeof cb === "function") this.on("timeout", cb);
-    return this;
-  }
+var serverShared = {};
+serverShared.closeAllConnections = function () {
+  this._httpConns.forEach(function (c) { c.socket.destroy(); });
+};
+serverShared.closeIdleConnections = function () {
+  this._httpConns.forEach(function (c) { if (c.queue.length === 0 && !c.reading) c.socket.destroy(); });
+};
+serverShared.setTimeout = function setTimeout(ms, cb) {
+  this.timeout = ms;
+  if (typeof cb === "function") this.on("timeout", cb);
+  return this;
 };
 function httpServerMethods(proto, base) {
   proto.close = function () {

@@ -706,7 +706,7 @@ Server.prototype[Symbol.for("nodejs.rejection")] = function (err, event, sock) {
   else net.Server.prototype[Symbol.for("nodejs.rejection")].call(this, err, event, sock);
 };
 // (Deprecated in Node: the options apply as a new secure context.)
-Server.prototype.setOptions = function (options) { this.setSecureContext(options); };
+Server.prototype.setOptions = function () { this.setSecureContext(arguments[0]); };
 
 // Whether `host` (lower-case, no trailing dot) matches the DNS name
 // `pattern`, which may have a `*` in its first label (never in a label of
