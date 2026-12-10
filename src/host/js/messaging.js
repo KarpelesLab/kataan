@@ -656,6 +656,16 @@
 
   define('Event', Event);
   define('EventTarget', EventTarget);
+  // An `AbortSignal` installed before this (src/host/timers.rs) extends a
+  // stand-in named `EventTarget`: it moves onto the real one.
+  var AS = g.AbortSignal;
+  if (typeof AS === 'function' && g.EventTarget === EventTarget) {
+    var base = Object.getPrototypeOf(AS);
+    if (base !== EventTarget && typeof base === 'function' && base.name === 'EventTarget') {
+      Object.setPrototypeOf(AS, EventTarget);
+      Object.setPrototypeOf(AS.prototype, EventTarget.prototype);
+    }
+  }
   define('MessageEvent', MessageEvent);
   define('CustomEvent', CustomEvent);
   define('MessagePort', MessagePort);

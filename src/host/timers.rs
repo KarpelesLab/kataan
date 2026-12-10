@@ -1319,10 +1319,18 @@ mod imp {
         interp.define_symbol_constant(h, hooks_key, loop_hooks);
     }
 
-    /// The `AbortController` / `AbortSignal` classes.
+    /// The `AbortController` / `AbortSignal` classes. `AbortSignal` extends
+    /// the global `EventTarget` (`js/messaging.js`; reading it installs it
+    /// when it is deferred, `super::lazy`). Where it is not defined yet (the
+    /// embedder's `install_all` installs the timers first), a minimal
+    /// stand-in named `EventTarget` takes its place, and `js/messaging.js`
+    /// moves `AbortSignal` onto the real one when it installs.
     const ABORT_PRELUDE: &str = r#"
 (function () {
+  'use strict';
   var g = globalThis;
+  var defineProperty = Object.defineProperty;
+  var CUSTOM = Symbol.for('nodejs.util.inspect.custom');
 
   function makeError(msg, name) {
     if (typeof g.DOMException === 'function') return new g.DOMException(msg, name);
@@ -1330,62 +1338,211 @@ mod imp {
     e.name = name;
     return e;
   }
+  function codeError(Ctor, msg, code) {
+    var e = new Ctor(msg);
+    e.code = code;
+    return e;
+  }
 
-  class AbortSignal {
-    constructor() {
-      this.aborted = false;
-      this.reason = undefined;
-      this.onabort = null;
-      this._listeners = [];
-    }
-    addEventListener(type, cb) {
-      if (type === 'abort' && typeof cb === 'function') this._listeners.push(cb);
-    }
-    removeEventListener(type, cb) {
-      if (type === 'abort') {
-        var i = this._listeners.indexOf(cb);
-        if (i >= 0) this._listeners.splice(i, 1);
+  // (The stand-in base until the real EventTarget installs.)
+  var StandIn = typeof g.EventTarget === 'function' ? null : (function () {
+    var LISTENERS = new WeakMap();
+    class EventTarget {
+      addEventListener(type, cb) {
+        if (typeof cb !== 'function' && (cb === null || typeof cb !== 'object')) return;
+        var m = LISTENERS.get(this);
+        if (!m) { m = new Map(); LISTENERS.set(this, m); }
+        var l = m.get(String(type));
+        if (!l) { l = []; m.set(String(type), l); }
+        if (l.indexOf(cb) < 0) l.push(cb);
+      }
+      removeEventListener(type, cb) {
+        var m = LISTENERS.get(this);
+        var l = m && m.get(String(type));
+        var i = l ? l.indexOf(cb) : -1;
+        if (i >= 0) l.splice(i, 1);
+      }
+      dispatchEvent(ev) {
+        var m = LISTENERS.get(this);
+        var l = m && m.get(ev.type);
+        if (!l) return true;
+        l = l.slice();
+        for (var i = 0; i < l.length; i++) {
+          try {
+            if (typeof l[i] === 'function') l[i].call(this, ev);
+            else if (typeof l[i].handleEvent === 'function') l[i].handleEvent(ev);
+          } catch (e) { /* (no reporting before the real EventTarget) */ }
+        }
+        return true;
       }
     }
-    dispatchEvent(ev) { return true; }
-    throwIfAborted() { if (this.aborted) throw this.reason; }
-    _signalAbort(reason) {
-      if (this.aborted) return;
-      this.aborted = true;
-      this.reason = (reason !== undefined)
-        ? reason
-        : makeError('This operation was aborted', 'AbortError');
-      var ev = { type: 'abort', target: this, currentTarget: this };
-      if (typeof this.onabort === 'function') { try { this.onabort(ev); } catch (e) {} }
-      var ls = this._listeners.slice();
-      for (var i = 0; i < ls.length; i++) { try { ls[i].call(this, ev); } catch (e) {} }
+    return EventTarget;
+  })();
+  var Base = StandIn || g.EventTarget;
+
+  function newEvent(target) {
+    if (typeof g.Event === 'function' && !(StandIn && target instanceof StandIn)) return new g.Event('abort');
+    return { type: 'abort', target: target, currentTarget: target };
+  }
+
+  // Node's web-class inspection: `Name { ...fields }`, one level deeper.
+  // (`inspect` is the one `util.inspect` passes its custom inspectors.)
+  function inspectAs(self, fields, depth, options, inspect) {
+    if (typeof depth === 'number' && depth < 0) return self;
+    if (typeof inspect !== 'function') return self;
+    var opts = Object.assign({}, options);
+    opts.depth = options == null || options.depth == null ? null : options.depth - 1;
+    return self.constructor.name + ' ' + inspect(fields, opts);
+  }
+
+  // How a bad argument is shown in a Node error message.
+  function describe(v) {
+    if (v == null) return String(v);
+    if (typeof v === 'function') return 'function ' + v.name;
+    if (typeof v === 'object') {
+      var c = v.constructor;
+      return c && c.name ? 'an instance of ' + c.name : 'an instance of Object';
     }
-    static abort(reason) {
-      var s = new AbortSignal();
-      s._signalAbort((reason !== undefined)
-        ? reason
-        : makeError('This operation was aborted', 'AbortError'));
+    var shown = typeof v === 'string' ? "'" + (v.length > 25 ? v.slice(0, 25) + '...' : v) + "'" : String(v);
+    return 'type ' + typeof v + ' (' + shown + ')';
+  }
+
+  var KEY = {};
+  function checkThis(s) {
+    if (!isSignal(s)) {
+      throw codeError(TypeError, 'Value of "this" must be of type AbortSignal', 'ERR_INVALID_THIS');
+    }
+  }
+  // (Set in the class body.)
+  var abortSignal; // (s, reason): aborts `s`
+  var isSignal; // (x): whether `x` is an AbortSignal
+
+  class AbortSignal extends Base {
+    #aborted = false;
+    #reason = undefined;
+    #handler = null;
+    #listener = null;
+    constructor() {
+      if (arguments[0] !== KEY) throw codeError(TypeError, 'Illegal constructor', 'ERR_ILLEGAL_CONSTRUCTOR');
+      super();
+    }
+    get aborted() { checkThis(this); return this.#aborted; }
+    get reason() { checkThis(this); return this.#reason; }
+    get onabort() { checkThis(this); return this.#handler; }
+    set onabort(fn) {
+      checkThis(this);
+      if (this.#listener !== null) this.removeEventListener('abort', this.#listener);
+      this.#handler = null;
+      this.#listener = null;
+      if (typeof fn === 'function' || (fn !== null && typeof fn === 'object')) {
+        this.#handler = fn;
+        this.#listener = function (ev) { if (typeof fn === 'function') return fn.call(this, ev); };
+        this.addEventListener('abort', this.#listener);
+      }
+    }
+    throwIfAborted() {
+      checkThis(this);
+      if (this.#aborted) throw this.#reason;
+    }
+    [CUSTOM](depth, options) {
+      return inspectAs(this, { aborted: this.aborted }, depth, options, arguments[2]);
+    }
+    static abort(reason = undefined) {
+      var s = new AbortSignal(KEY);
+      s.#aborted = true;
+      s.#reason = reason !== undefined ? reason : makeError('This operation was aborted', 'AbortError');
       return s;
     }
-    static timeout(ms) {
-      var s = new AbortSignal();
+    static timeout(delay) {
+      if (typeof delay !== 'number' || !(delay >= 0 && delay <= 4294967295) || delay !== Math.floor(delay)) {
+        if (typeof delay !== 'number') {
+          throw codeError(TypeError, 'The "delay" argument must be of type number. Received ' +
+            describe(delay), 'ERR_INVALID_ARG_TYPE');
+        }
+        throw codeError(RangeError, 'The value of "delay" is out of range. It must be ' +
+          (delay !== Math.floor(delay) ? 'an integer' : '>= 0 && <= 4294967295') +
+          '. Received ' + String(delay), 'ERR_OUT_OF_RANGE');
+      }
+      var s = new AbortSignal(KEY);
       g.setTimeout(function () {
-        s._signalAbort(makeError('The operation was aborted due to timeout', 'TimeoutError'));
-      }, ms);
+        s.#abort(makeError('The operation was aborted due to timeout', 'TimeoutError'));
+      }, delay);
       return s;
+    }
+    static any(signals) {
+      if (signals == null || typeof signals[Symbol.iterator] !== 'function') {
+        throw codeError(TypeError, 'The "signals" argument must be an instance of Array.' +
+          ' Received ' + (signals === null ? 'null' : typeof signals), 'ERR_INVALID_ARG_TYPE');
+      }
+      var list = Array.from(signals);
+      for (var i = 0; i < list.length; i++) {
+        var x = list[i];
+        if (!isSignal(x)) {
+          throw codeError(TypeError, 'The "signals[' + i + ']" argument must be an instance of AbortSignal.',
+            'ERR_INVALID_ARG_TYPE');
+        }
+      }
+      var s = new AbortSignal(KEY);
+      for (var j = 0; j < list.length; j++) {
+        if (list[j].#aborted) {
+          s.#aborted = true;
+          s.#reason = list[j].#reason;
+          return s;
+        }
+      }
+      var follow = function () {
+        for (var k = 0; k < list.length; k++) {
+          if (list[k].#aborted) { s.#abort(list[k].#reason); return; }
+        }
+      };
+      for (var k = 0; k < list.length; k++) list[k].addEventListener('abort', follow, { once: true });
+      return s;
+    }
+    #abort(reason) {
+      if (this.#aborted) return;
+      this.#aborted = true;
+      this.#reason = reason !== undefined ? reason : makeError('This operation was aborted', 'AbortError');
+      this.dispatchEvent(newEvent(this));
+    }
+    static {
+      abortSignal = function (s, reason) { s.#abort(reason); };
+      isSignal = function (x) { return x !== null && typeof x === 'object' && #aborted in x; };
     }
   }
 
   class AbortController {
-    constructor() { this.signal = new AbortSignal(); }
-    abort(reason) { this.signal._signalAbort(reason); }
+    #signal = new AbortSignal(KEY);
+    get signal() {
+      if (!(this !== null && typeof this === 'object' && #signal in this)) {
+        throw codeError(TypeError, 'Value of "this" must be of type AbortController', 'ERR_INVALID_THIS');
+      }
+      return this.#signal;
+    }
+    abort(reason = undefined) {
+      abortSignal(this.#signal, reason);
+    }
+    [CUSTOM](depth, options) {
+      return inspectAs(this, { signal: this.signal }, depth, options, arguments[2]);
+    }
   }
+
+  function enumerable(proto, names) {
+    for (var i = 0; i < names.length; i++) defineProperty(proto, names[i], { enumerable: true });
+  }
+  enumerable(AbortSignal.prototype, ['aborted', 'onabort']);
+  enumerable(AbortController.prototype, ['signal', 'abort']);
+  defineProperty(AbortSignal.prototype, Symbol.toStringTag, { value: 'AbortSignal', configurable: true });
+  defineProperty(AbortController.prototype, Symbol.toStringTag, { value: 'AbortController', configurable: true });
 
   // (A global the script defined before a deferred install keeps its own
   // value: src/host/lazy.rs.)
   var own = Object.prototype.hasOwnProperty;
-  if (!own.call(g, 'AbortSignal')) g.AbortSignal = AbortSignal;
-  if (!own.call(g, 'AbortController')) g.AbortController = AbortController;
+  if (!own.call(g, 'AbortSignal')) {
+    defineProperty(g, 'AbortSignal', { value: AbortSignal, writable: true, configurable: true });
+  }
+  if (!own.call(g, 'AbortController')) {
+    defineProperty(g, 'AbortController', { value: AbortController, writable: true, configurable: true });
+  }
 })();
 "#;
 
