@@ -18,7 +18,6 @@
 //! This is pure, safe `alloc`-only Rust (a `Vec` of slots plus a free list); the
 //! tracing/compaction policy layers on top later.
 
-use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 /// The base of the high generation range reserved for compaction-produced
@@ -539,12 +538,50 @@ pub(crate) struct AllocMark {
 struct PoisonState {
     /// Handles the collector wanted to free (but did not, so a use-after-free is
     /// observable as a *hit* rather than as corruption).
-    freed: BTreeSet<Handle>,
+    freed: FreedSet,
     /// How many times a recorded handle was resolved after being "freed"
     /// (counted from the `&self` read path, hence the [`core::cell::Cell`]).
     hits: core::cell::Cell<usize>,
     /// Abort on the first hit rather than only counting it.
     panic_on_hit: bool,
+}
+
+/// The handles GC-verification mode recorded as freed: per slot index, the
+/// generation (plus one; `0`: none) of the occupant the collector wanted
+/// freed, and a bit per slot so the invariant walk passes over a run of 64
+/// recorded slots at once. Every heap access looks a handle up here while
+/// the mode is on, and every minor collection's invariant walk visits each
+/// slot, so the test is one indexed load (a set ordered by handle made long
+/// verification runs quadratic in the objects ever swept, times a search).
+/// A recorded slot keeps its object for the rest of the run: the mode never
+/// frees nor reuses it.
+#[derive(Default)]
+struct FreedSet {
+    gens: Vec<u32>,
+    bits: Vec<u64>,
+}
+
+impl FreedSet {
+    fn insert(&mut self, h: Handle) {
+        let i = h.index as usize;
+        if self.gens.len() <= i {
+            self.gens.resize(i + 1, 0);
+            self.bits.resize(i / 64 + 1, 0);
+        }
+        self.gens[i] = u32::from(h.generation) + 1;
+        self.bits[i / 64] |= 1 << (i % 64);
+    }
+
+    fn contains(&self, h: &Handle) -> bool {
+        self.gens
+            .get(h.index as usize)
+            .is_some_and(|&g| g == u32::from(h.generation) + 1)
+    }
+
+    /// Whether the 64 slots from `i` (a multiple of 64) are all recorded.
+    fn block_recorded(&self, i: usize) -> bool {
+        self.bits.get(i / 64) == Some(&u64::MAX)
+    }
 }
 
 impl<T> Default for Heap<T> {
@@ -781,7 +818,7 @@ impl<T> Heap<T> {
     /// `panic_on_hit` aborts on the first such use instead.
     pub fn enable_gc_verify(&mut self, panic_on_hit: bool) {
         self.poison = Some(alloc::boxed::Box::new(PoisonState {
-            freed: BTreeSet::new(),
+            freed: FreedSet::default(),
             hits: core::cell::Cell::new(0),
             panic_on_hit,
         }));
@@ -1529,7 +1566,18 @@ impl<T> Heap<T> {
             *t = true;
         }
         let mut out = Vec::new();
-        for (i, slot) in self.slots.iter().enumerate() {
+        let recorded = self.poison.as_deref().map(|p| &p.freed);
+        let mut i = 0;
+        while i < self.slots.len() {
+            // (A run of collected slots, only kept for the verification:
+            // passed over as each of them would be, below.)
+            if i % 64 == 0 && recorded.is_some_and(|f| f.block_recorded(i)) {
+                i += 64;
+                continue;
+            }
+            let (idx, slot) = (i, &self.slots[i]);
+            i += 1;
+            let i = idx;
             let Some(value) = &slot.value else {
                 continue;
             };
@@ -1917,6 +1965,7 @@ fn settle_young<T: crate::gc::Trace>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::collections::BTreeSet;
 
     #[test]
     fn alloc_get_and_len() {
