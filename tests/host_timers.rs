@@ -178,10 +178,10 @@ fn abort_signal_timeout_aborts_via_event_loop() {
 }
 
 /// Alone, `AbortSignal.timeout`'s timer does not keep the loop alive (Node
-/// exits without aborting the signal).
+/// exits without aborting the signal, and does not wait for it).
 #[test]
 fn abort_signal_timeout_is_unrefd() {
-    let out = run("var s = AbortSignal.timeout(5);\
+    let out = run("var s = AbortSignal.timeout(100000);\
          s.addEventListener('abort', function () { console.log('timedout'); });\
          console.log('start:' + s.aborted);");
     assert_eq!(out, ["start:false"]);
