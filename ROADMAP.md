@@ -4890,9 +4890,11 @@ recompilation (`retarget_calls`) work as for a same-realm native call. A
 way is made (`fill_xrealm_way`) only for a callee of the realm it names
 (not one being built, nor one numbered past the per-slot table), and the
 trampoline checks again: otherwise it makes the general call
-(`jit_xrealm_fallback`, not reached in practice). On aarch64, whose call
-sequences still leave every call inside a created realm to the helper,
-only calls from the main realm into a context take it. Entering a realm
+(`jit_xrealm_fallback`, not reached in practice). The aarch64 call
+sequence guards on the same `jit_calls_off` byte as x86-64's, so code
+inside a context there calls its own realm's compiled functions directly
+and other realms' through the trampoline too (see "Sloppy `this` inside a
+context, aarch64" below). Entering a realm
 no longer needs every owed closure made first: a main-realm closure first
 materialized while another realm runs gets the main realm's
 `%Object.prototype%` (`Realm::main_object_proto`). The switch itself
@@ -4925,6 +4927,35 @@ way, ~140; the global and prototype epochs, ~70 each; the host's guard,
 ~100 in and ~80 out; the realm's tags, ~80), the trampoline's two helpers
 (~180) and the call itself. New fixture `testdata/node/vm/realm_calls.js`
 (`host_vm::vm_realm_calls`, from Node 22).
+
+**Sloppy `this` inside a context, aarch64 (2026-12-11)** (§4.0): the
+aarch64 baseline (`a64_generic`) skips a `BindThis` whose register no
+other op names, as the x86-64 lowering does; it had been the interpreter's
+op on every bare call, and inside a created realm, whose global `this`
+`jit_helper_exec_op`'s direct form declined, a one-op interpreter frame.
+That direct form now binds a created realm's global `this` value (a
+context's proxy included) as the interpreter's arm does, for both
+backends. With that, a context's bare calls cost what the main realm's do
+on aarch64 (its call sequences already entered same-realm and cross-realm
+compiled callees from inside a context: the realm guard is
+`jit_calls_off`, not `multi_realm`). Under qemu, guest instructions per
+iteration (`-d in_asm,exec,nochain`, two loop counts differenced) and wall
+time for 1M iterations:
+
+| workload (aarch64, qemu) | before | after |
+|---|---:|---:|
+| main realm: `s = add(s, 1)` | 328 (132 ms) | 230 (~85 ms) |
+| the same inside a context | 539 (236 ms) | 230 (~83 ms) |
+| inside a context, `add` reads `this` | 607 (273 ms) | 413 (174 ms) |
+| inside a context, calling the main realm's and another context's `add` | 1,454 (~975 ms) | 1,250 (~850 ms) |
+| mixed (method, closure made and called, `new` + getter, element read): main / context | 5,426 / 5,899 | 5,328 / 5,590 |
+
+The mixed loop's remaining gap inside a context is its minor collections
+(the context's young cells), not its calls. The aarch64 baseline still has
+none of x86-64's inline closure, array-method or collection paths, realm
+aware or not (a `CallMethod` there is `jit_helper_call_method`, which
+enters the callee through `call_compiled_with`): those are backend gaps,
+not realm ones.
 
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
