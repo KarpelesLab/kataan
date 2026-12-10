@@ -405,12 +405,14 @@ impl Interp {
             intrinsics: self.realm.intrinsics_snapshot(),
         });
         let guard = RealmGuard::Swapped(depth);
+        let left = self.cur_realm;
+        let out = (self.global_scope.id(), self.global_this.to_bits());
         self.cur_realm = realm;
         self.global_this = gt;
         self.current = gs.clone();
         self.global_scope = gs;
         // (Compiled code keeps global read addresses per scope epoch.)
-        crate::env::bump_global_binding_epoch();
+        self.switch_global_epoch(left, out);
         // The realm-wide intrinsic slots are a *single* set of `Realm` fields, so
         // entering a realm must swap them: they are what a primitive's
         // `[[Prototype]]` (`%Symbol.prototype%`, `%BigInt.prototype%`), an ordinary
@@ -420,6 +422,30 @@ impl Interp {
         // cross-realm `eval` reach the *main* realm's `%Symbol.prototype%`.
         self.realm.restore_intrinsics(intr);
         guard
+    }
+
+    /// Moves the global binding epoch from the realm `left` (whose global
+    /// scope and `this` were just swapped out) to the running one
+    /// ([`Interp::cur_realm`], its global scope and `this` just swapped in):
+    /// to that realm's own value when it last ran with the very same global
+    /// scope and `this` and nothing changed since, so the global reads
+    /// compiled code validated in it stay validated; a change otherwise.
+    fn switch_global_epoch(&mut self, left: Option<usize>, out: (usize, u64)) {
+        let key = |r: Option<usize>| r.map_or(0, |i| i + 1);
+        let mut note = |r: Option<usize>, k: (usize, u64)| -> bool {
+            let i = key(r);
+            if i >= self.glob_epoch_keys.len() {
+                self.glob_epoch_keys.resize(i + 1, (0, 0));
+            }
+            core::mem::replace(&mut self.glob_epoch_keys[i], k) != k
+        };
+        note(left, out);
+        let into = (self.global_scope.id(), self.global_this.to_bits());
+        if note(self.cur_realm, into) {
+            crate::env::bump_global_binding_epoch();
+        }
+        let realm = u32::try_from(key(self.cur_realm)).unwrap_or(u32::MAX);
+        crate::env::global_binding_epoch_switch(realm, self.realm.epoch_owner);
     }
 
     /// Restores the running realm + globals saved by [`enter_realm`](Self::enter_realm).
@@ -435,11 +461,13 @@ impl Interp {
                 .then(|| self.realm_guards.drain(depth..).next())
                 .flatten()
         {
+            let left = self.cur_realm;
+            let out = (self.global_scope.id(), self.global_this.to_bits());
             self.cur_realm = realm;
             self.global_this = global_this;
             self.global_scope = global_scope;
             // (Compiled code keeps global read addresses per scope epoch.)
-            crate::env::bump_global_binding_epoch();
+            self.switch_global_epoch(left, out);
             self.current = current;
             self.realm.restore_intrinsics(intrinsics);
         }
@@ -2000,10 +2028,15 @@ impl Interp {
         }
         // A function cell (never a bound function object or a proxy) is its
         // own realm's: one no created realm owns is the main realm's.
-        if !self.realm.is_created_fn(f)
-            && (self.realm.is_callable_cell(f) || self.realm.is_vm_function(f))
-        {
-            return None;
+        if self.realm.is_callable_cell(f) || self.realm.is_vm_function(f) {
+            if !self.realm.is_created_fn(f) {
+                return None;
+            }
+            // (No bound function object nor proxy: its own entry.)
+            return match self.realm.fn_realm_no(f) {
+                crate::realm::Realm::FN_REALM_FAR => self.fn_realm.get(&f.to_raw()).copied(),
+                n => Some(usize::from(n) - 1),
+            };
         }
         if let Some(target) = self.realm.get_property(f, BOUND_TARGET)
             && let Some(th) = target.as_handle().map(Handle::from_raw)

@@ -261,7 +261,7 @@ impl Interp {
         if self.fn_realm.len() < fns_before {
             // (Dead functions' slots may be reused by the main realm's.)
             self.realm
-                .rebuild_created_fns(self.fn_realm.keys().copied());
+                .rebuild_created_fns(self.fn_realm.iter().map(|(k, v)| (*k, *v)));
         }
         self.env_realm = env_realm.into_inner();
         if ran.is_some() {
@@ -353,14 +353,14 @@ impl Interp {
     /// main realm's fast paths (`Realm::is_created_fn`).
     pub(crate) fn note_fn_realm(&mut self, raw: u64, idx: usize) {
         self.fn_realm.insert(raw, idx);
-        self.realm.note_created_fn(raw);
+        self.realm.note_created_fn(raw, idx);
     }
 
     /// [`note_fn_realm`](Self::note_fn_realm) unless `raw` already has a
     /// realm.
     pub(crate) fn note_fn_realm_once(&mut self, raw: u64, idx: usize) {
-        self.fn_realm.entry(raw).or_insert(idx);
-        self.realm.note_created_fn(raw);
+        let idx = *self.fn_realm.entry(raw).or_insert(idx);
+        self.realm.note_created_fn(raw, idx);
     }
 
     /// How many created realms are alive (not freed), and how many slots

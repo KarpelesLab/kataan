@@ -895,13 +895,22 @@ pub struct Realm {
     /// How many realms the host has made (wrapping): compiled loops poll
     /// more often while it moves (`jit_tier::refresh_poll_interval`).
     pub realms_made: u32,
-    /// Bit `i` set: the heap slot `i` holds (or held) a function of a created
-    /// realm (`Interp::fn_realm`'s keys). A clear bit proves the function at
-    /// that slot is the main realm's, so the main realm's fast paths may
-    /// call it; a set one sends the call to the general path, which finds
-    /// its realm. (A slot freed and reused keeps its bit until the host
-    /// rebuilds the map: only ever a needless general path.)
-    created_fns: Vec<u64>,
+    /// This interpreter's token for the realm-switching epochs
+    /// (`crate::object::SwitchEpoch::switch_to`).
+    pub(crate) epoch_owner: u64,
+    /// Per realm (`running_realm`'s numbering): the intrinsics it last ran
+    /// with, as the prototype epoch's realm part knows it — entered with any
+    /// other, the epoch counts a change (see
+    /// [`restore_intrinsics`](Self::restore_intrinsics)).
+    epoch_intrinsics: Vec<[u64; 13]>,
+    /// Per heap slot: the realm (`running_realm`'s numbering) of the
+    /// function there, when a created realm's (`Interp::fn_realm`, of which
+    /// this is a copy by slot): `0` for the main realm's (or no function),
+    /// [`Realm::FN_REALM_FAR`] for a created realm numbered past what fits.
+    /// A collection that frees a created realm's function rebuilds it before
+    /// the slot can be reused, so an entry always describes the function at
+    /// its slot now. One load answers "is it the running realm's own".
+    created_fns: Vec<u8>,
     /// While a created realm is built (`Interp::create_realm_env`): the raw
     /// handles of every function cell allocated, so the realm's functions are
     /// tagged with it once it has an index (`GetFunctionRealm`) without a
@@ -1362,6 +1371,29 @@ pub struct RealmIntrinsics {
     pub realm: u32,
 }
 
+impl RealmIntrinsics {
+    /// The slots as words (a handle's raw bits, `u64::MAX` for none), for
+    /// a quick comparison.
+    fn words(&self) -> [u64; 13] {
+        let w = |h: Option<Handle>| h.map_or(u64::MAX, Handle::to_raw);
+        [
+            w(self.default_object_proto),
+            w(self.array_proto),
+            w(self.promise_proto),
+            w(self.function_proto),
+            w(self.symbol_proto),
+            w(self.string_proto),
+            w(self.bigint_proto),
+            w(self.number_proto),
+            w(self.boolean_proto),
+            w(self.typed_array),
+            w(self.array_buffer_proto),
+            w(self.throw_type_error),
+            u64::from(self.realm),
+        ]
+    }
+}
+
 impl Default for Realm {
     fn default() -> Self {
         Self::new()
@@ -1532,6 +1564,8 @@ impl Realm {
             in_created_realm: false,
             running_realm: 0,
             realms_made: 0,
+            epoch_owner: crate::object::new_epoch_owner(),
+            epoch_intrinsics: Vec::new(),
             created_fns: Vec::new(),
             building_fns: None,
             building_buf: Vec::new(),
@@ -2062,11 +2096,15 @@ impl Realm {
 
     /// Records the shared abstract `%TypedArray%` intrinsic constructor handle.
     pub fn set_typed_array_intrinsic(&mut self, handle: Handle) {
+        // (An intrinsic slot changes: see `note_epoch_intrinsics`.)
+        crate::object::bump_proto_epoch();
         self.typed_array_intrinsic = Some(handle);
     }
 
     /// Records the realm's `%ArrayBuffer.prototype%` intrinsic.
     pub fn set_array_buffer_proto_intrinsic(&mut self, handle: Handle) {
+        // (An intrinsic slot changes: see `note_epoch_intrinsics`.)
+        crate::object::bump_proto_epoch();
         self.array_buffer_proto_intrinsic = Some(handle);
     }
 
@@ -2089,6 +2127,8 @@ impl Realm {
 
     /// Records the realm's single `%ThrowTypeError%` intrinsic.
     pub fn set_throw_type_error_intrinsic(&mut self, handle: Handle) {
+        // (An intrinsic slot changes: see `note_epoch_intrinsics`.)
+        crate::object::bump_proto_epoch();
         self.throw_type_error_intrinsic = Some(handle);
     }
 
@@ -2157,6 +2197,8 @@ impl Realm {
 
     /// Records the realm's `%Promise.prototype%` intrinsic.
     pub fn set_promise_proto_intrinsic(&mut self, handle: Handle) {
+        // (An intrinsic slot changes: see `note_epoch_intrinsics`.)
+        crate::object::bump_proto_epoch();
         self.promise_proto_intrinsic = Some(handle);
     }
 
@@ -2194,8 +2236,13 @@ impl Realm {
     /// Restores the realm-wide intrinsic prototype pointers captured by
     /// [`intrinsics_snapshot`](Realm::intrinsics_snapshot).
     pub fn restore_intrinsics(&mut self, s: RealmIntrinsics) {
-        // The default `[[Prototype]]`s may change: retire every validated chain.
-        crate::object::bump_proto_epoch();
+        // The default `[[Prototype]]`s may change: a chain validated in the
+        // realm left stays validated for it, not for the one entered.
+        let new_intrinsics = self.note_epoch_intrinsics(&s);
+        if new_intrinsics {
+            crate::object::bump_proto_epoch();
+        }
+        crate::object::proto_epoch_switch(s.realm, self.epoch_owner);
         self.default_object_proto = s.default_object_proto;
         self.jit_default_proto = s
             .default_object_proto
@@ -2208,8 +2255,11 @@ impl Realm {
             .function_proto
             .map_or(u64::MAX, |h| NanBox::handle(h.to_raw()).to_bits());
         self.jit_vmfn_plain = false;
-        for h in [s.array_proto, s.function_proto].into_iter().flatten() {
-            self.add_jit_flags(h, crate::object::JIT_FLAG_NO_INLINE_SET);
+        // (Flags are never cleared: intrinsics entered before have theirs.)
+        if new_intrinsics {
+            for h in [s.array_proto, s.function_proto].into_iter().flatten() {
+                self.add_jit_flags(h, crate::object::JIT_FLAG_NO_INLINE_SET);
+            }
         }
         self.symbol_proto_intrinsic = s.symbol_proto;
         self.string_proto_intrinsic = s.string_proto;
@@ -2220,6 +2270,29 @@ impl Realm {
         self.array_buffer_proto_intrinsic = s.array_buffer_proto;
         self.throw_type_error_intrinsic = s.throw_type_error;
         self.set_running_realm(s.realm);
+    }
+
+    /// Records `s` as the intrinsics its realm runs with (see
+    /// [`Realm::epoch_intrinsics`]): whether that differs from the record,
+    /// so that a stamp of the prototype epoch's realm part may describe other
+    /// intrinsics. (A realm being built, numbered past the records, always
+    /// differs. Every setter of an intrinsic slot counts a change, so the
+    /// intrinsics a realm runs with never change unseen.)
+    fn note_epoch_intrinsics(&mut self, s: &RealmIntrinsics) -> bool {
+        let i = s.realm as usize;
+        if s.realm == Self::REALM_BUILDING {
+            return true;
+        }
+        if i >= self.epoch_intrinsics.len() {
+            self.epoch_intrinsics.resize(i + 1, [u64::MAX; 13]);
+        }
+        let words = s.words();
+        let rec = &mut self.epoch_intrinsics[i];
+        if *rec == words {
+            return false;
+        }
+        *rec = words;
+        true
     }
 
     /// [`Realm::running_realm`] while a realm is being built (its
@@ -2234,23 +2307,39 @@ impl Realm {
 
     /// Notes that the function at `raw` (a handle's raw bits) belongs to a
     /// created realm (see [`Realm::created_fns`]).
-    pub fn note_created_fn(&mut self, raw: u64) {
+    pub fn note_created_fn(&mut self, raw: u64, idx: usize) {
         let i = (raw & 0xffff_ffff) as usize;
-        let w = i / 64;
-        if w >= self.created_fns.len() {
-            self.created_fns.resize(w + 1, 0);
+        if i >= self.created_fns.len() {
+            self.created_fns.resize(i + 1, 0);
         }
-        self.created_fns[w] |= 1 << (i % 64);
+        self.created_fns[i] = u8::try_from(idx + 1)
+            .ok()
+            .filter(|&n| n < Self::FN_REALM_FAR)
+            .unwrap_or(Self::FN_REALM_FAR);
     }
+
+    /// [`Realm::created_fns`]'s mark of a function of a created realm whose
+    /// number does not fit (looked up in `Interp::fn_realm`).
+    pub const FN_REALM_FAR: u8 = u8::MAX;
 
     /// Rebuilds [`Realm::created_fns`] from the functions of created realms
     /// that still live (`raws`, handles' raw bits), dropping the bits of
     /// slots freed since.
-    pub fn rebuild_created_fns(&mut self, raws: impl Iterator<Item = u64>) {
+    pub fn rebuild_created_fns(&mut self, fns: impl Iterator<Item = (u64, usize)>) {
         self.created_fns.clear();
-        for raw in raws {
-            self.note_created_fn(raw);
+        for (raw, idx) in fns {
+            self.note_created_fn(raw, idx);
         }
+    }
+
+    /// The realm of the function `h` by [`Realm::created_fns`]
+    /// (`running_realm`'s numbering: `0` the main realm's), or
+    /// [`Realm::FN_REALM_FAR`] for a created realm's numbered past it.
+    #[inline]
+    #[must_use]
+    pub fn fn_realm_no(&self, h: Handle) -> u8 {
+        let i = (h.to_raw() & 0xffff_ffff) as usize;
+        self.created_fns.get(i).copied().unwrap_or(0)
     }
 
     /// Whether `h` may be a function of a created realm (see
@@ -2258,10 +2347,7 @@ impl Realm {
     #[inline]
     #[must_use]
     pub fn is_created_fn(&self, h: Handle) -> bool {
-        let i = (h.to_raw() & 0xffff_ffff) as usize;
-        self.created_fns
-            .get(i / 64)
-            .is_some_and(|w| w & (1 << (i % 64)) != 0)
+        self.fn_realm_no(h) != 0
     }
 
     /// Whether a main-realm fast path may treat the callable `f` as the
@@ -2301,6 +2387,8 @@ impl Realm {
         number: Option<Handle>,
         boolean: Option<Handle>,
     ) {
+        // (An intrinsic slot changes: see `note_epoch_intrinsics`.)
+        crate::object::bump_proto_epoch();
         self.number_proto_intrinsic = number;
         self.boolean_proto_intrinsic = boolean;
     }
@@ -2901,6 +2989,8 @@ impl Realm {
     /// Records the realm's `Object.prototype`, applied to subsequently-created
     /// plain objects (so they inherit `toString`, `hasOwnProperty`, …).
     pub fn set_default_object_proto(&mut self, proto: Handle) {
+        // (An intrinsic slot changes: see `note_epoch_intrinsics`.)
+        crate::object::bump_proto_epoch();
         self.default_object_proto = Some(proto);
         self.jit_default_proto = proto.to_raw();
     }

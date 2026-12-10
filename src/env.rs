@@ -96,21 +96,31 @@ static NEXT_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::
 /// it holds an unchanged value (`jit_helper_global_ref`'s facts are about
 /// exactly these things). Process-wide, so a change on any thread merely
 /// retires every cached address. Never reaches `u64::MAX` (the compiled
-/// tier's "nothing validated" mark).
-static GLOBAL_BINDING_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+/// tier's "nothing validated" mark). The running realm is part of the value
+/// (see [`crate::object::SwitchEpoch`]): a call into another realm and back
+/// keeps the addresses validated in the caller's realm.
+static GLOBAL_BINDING_EPOCH: crate::object::SwitchEpoch = crate::object::SwitchEpoch::new();
 
 /// The current global binding epoch (see [`bump_global_binding_epoch`]).
 #[inline]
 #[must_use]
 pub(crate) fn global_binding_epoch() -> u64 {
-    GLOBAL_BINDING_EPOCH.load(core::sync::atomic::Ordering::Relaxed)
+    GLOBAL_BINDING_EPOCH.get()
 }
 
 /// Retires every global binding address the compiled tier validated (see
 /// [`global_binding_epoch_addr`]).
 #[inline]
 pub(crate) fn bump_global_binding_epoch() {
-    GLOBAL_BINDING_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    GLOBAL_BINDING_EPOCH.bump();
+}
+
+/// Moves the global binding epoch to the realm `realm`
+/// (`Realm::running_realm`'s numbering), the interpreter `owner` switching
+/// to it with that realm's own global scope (see
+/// [`crate::object::SwitchEpoch::switch_to`]).
+pub(crate) fn global_binding_epoch_switch(realm: u32, owner: u64) {
+    GLOBAL_BINDING_EPOCH.switch_to(realm, owner);
 }
 
 /// The address of the global binding epoch counter, which compiled code reads
@@ -118,7 +128,7 @@ pub(crate) fn bump_global_binding_epoch() {
 #[must_use]
 #[cfg_attr(not(jit_native), allow(dead_code))]
 pub(crate) fn global_binding_epoch_addr() -> usize {
-    GLOBAL_BINDING_EPOCH.as_ptr() as usize
+    GLOBAL_BINDING_EPOCH.addr()
 }
 
 /// A per-instruction inline cache over a frame's bindings: the frame
@@ -877,6 +887,13 @@ impl Scope {
     #[must_use]
     pub fn ptr_eq(&self, other: &Scope) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// The scope record's identity, as an address ([`Scope::ptr_eq`]'s
+    /// notion of sameness while the record lives).
+    #[must_use]
+    pub(crate) fn id(&self) -> usize {
+        Rc::as_ptr(&self.0) as *const () as usize
     }
 
     /// The topmost (parentless) scope of this chain — a function's captured

@@ -5752,7 +5752,7 @@ fn tag_new_fn_realm(ctx: &mut Ctx, f: Handle) {
         h.tag_fn_realm(NanBox::handle(f.to_raw()), idx);
         // (The host's own realm slot is a stand-in while the VM holds the
         // realm: the main realm's fast paths read this one.)
-        ctx.realm.note_created_fn(f.to_raw());
+        ctx.realm.note_created_fn(f.to_raw(), idx);
     } else if let Some(running) = ctx.realm.vm_callee_stack.last().copied()
         && running
             .as_handle()

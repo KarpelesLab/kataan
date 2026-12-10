@@ -259,6 +259,7 @@ impl Interp {
             vm_table,
             vm_ext_table,
             vm_realm_guards,
+            glob_epoch_keys: _,
             vm_eval_cache: _,
             hoist_skip_fns: _,
             vm_eval_home: _,

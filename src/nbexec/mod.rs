@@ -692,6 +692,10 @@ pub struct Interp {
     /// The running realms bytecode-VM activations of cross-realm functions
     /// entered (see `VmHost::enter_fn_realm`), innermost last.
     vm_realm_guards: Vec<call::RealmGuard>,
+    /// Per realm (`Realm::running_realm`'s numbering): the global scope (its
+    /// identity) and global `this` it last ran with, as the global binding
+    /// epoch's realm part knows them (see [`Interp::switch_global_epoch`]).
+    glob_epoch_keys: Vec<(usize, u64)>,
     /// Compiled eval code by (program address, flags): an eval of the same
     /// source in the same kind of context reuses it.
     vm_eval_cache:
@@ -3627,6 +3631,7 @@ impl Interp {
             vm_table: None,
             vm_ext_table: None,
             vm_realm_guards: Vec::new(),
+            glob_epoch_keys: Vec::new(),
             vm_eval_cache: alloc::collections::BTreeMap::new(),
             hoist_skip_fns: false,
             vm_eval_home: None,

@@ -276,28 +276,152 @@ pub(crate) const OBJ_FLAG_NON_EXTENSIBLE: u8 = 0x80;
 /// validated its whole recorded chain while the epoch was `E` — every object
 /// on it being watched — may skip re-walking the chain for as long as the
 /// epoch is still `E`. Process-wide, so a change on any thread merely
-/// retires every stamp. Starts at 1; `0` is the "never validated" stamp.
-static PROTO_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+/// retires every stamp. Never `0`, the "never validated" stamp.
+///
+/// The running realm is part of the value (see [`SwitchEpoch`]): a chain
+/// validated in one realm is never taken as validated in another, yet the
+/// validation survives a call into another realm and back
+/// (`Realm::restore_intrinsics`).
+static PROTO_EPOCH: SwitchEpoch = SwitchEpoch::new();
 
 /// The current [`PROTO_EPOCH`] value.
 #[inline]
 #[must_use]
 pub(crate) fn proto_epoch() -> u64 {
-    PROTO_EPOCH.load(core::sync::atomic::Ordering::Relaxed)
+    PROTO_EPOCH.get()
 }
 
 /// Retires every prototype-chain stamp (see [`PROTO_EPOCH`]).
 #[inline]
 pub(crate) fn bump_proto_epoch() {
-    PROTO_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    PROTO_EPOCH.bump();
 }
 
-/// The address of [`PROTO_EPOCH`], which compiled code reads with a plain
-/// load (an `AtomicU64` has `u64`'s layout).
+/// Moves [`PROTO_EPOCH`] to the realm `realm` (`Realm::running_realm`'s
+/// numbering), the interpreter `owner` switching to it (see
+/// [`SwitchEpoch::switch_to`]).
+pub(crate) fn proto_epoch_switch(realm: u32, owner: u64) {
+    PROTO_EPOCH.switch_to(realm, owner);
+}
+
+/// The address of [`PROTO_EPOCH`]'s value, which compiled code reads with a
+/// plain load (an `AtomicU64` has `u64`'s layout).
 #[must_use]
 #[cfg_attr(not(jit_native), allow(dead_code))]
 pub(crate) fn proto_epoch_addr() -> usize {
-    PROTO_EPOCH.as_ptr() as usize
+    PROTO_EPOCH.addr()
+}
+
+/// An epoch validations are stamped with (and compared to for equality
+/// only), whose value names both how many changes happened (its high bits:
+/// [`bump`](Self::bump) counts one) and which realm runs (its low
+/// [`SwitchEpoch::SLOT_BITS`]: the realm's number plus one).
+///
+/// A realm switch ([`switch_to`](Self::switch_to)) replaces the realm part
+/// only, so the value comes back when the realm runs again with no change
+/// in between: a stamp of that value was made in that very realm, of a state
+/// no change has touched since. Only one interpreter of the process may
+/// switch so (the *owner*, claimed by its first switch; a second claimant
+/// disables it for good): another interpreter switching realms too could
+/// have stamped the value in a realm of its own. Any other switch, or a realm
+/// whose number does not fit, counts as a change. An interpreter that never
+/// switches realms stamps only states of its one realm, which only a change
+/// retires (its stamps of another realm part merely miss).
+pub(crate) struct SwitchEpoch(core::sync::atomic::AtomicU64);
+
+/// The interpreter allowed to switch [`SwitchEpoch`]s between realms: `0`
+/// none yet, [`EPOCH_OWNER_NONE`] none ever again, else its token.
+static EPOCH_OWNER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// [`EPOCH_OWNER`] once a second interpreter switched realms.
+const EPOCH_OWNER_NONE: u64 = u64::MAX;
+
+/// The source of interpreter tokens for [`SwitchEpoch::switch_to`].
+static EPOCH_TOKENS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// A fresh token naming an interpreter to [`SwitchEpoch::switch_to`] (never
+/// `0` or [`EPOCH_OWNER_NONE`]).
+#[must_use]
+pub(crate) fn new_epoch_owner() -> u64 {
+    EPOCH_TOKENS.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the interpreter `owner` may switch epochs between realms
+/// (claiming the right when nobody has it yet).
+fn epoch_owner_ok(owner: u64) -> bool {
+    use core::sync::atomic::Ordering::{Relaxed, SeqCst};
+    if EPOCH_OWNER.load(Relaxed) == owner {
+        return true;
+    }
+    match EPOCH_OWNER.compare_exchange(0, owner, SeqCst, SeqCst) {
+        Ok(_) => true,
+        Err(cur) if cur == owner => true,
+        Err(EPOCH_OWNER_NONE) => false,
+        Err(_) => {
+            EPOCH_OWNER.store(EPOCH_OWNER_NONE, SeqCst);
+            false
+        }
+    }
+}
+
+impl SwitchEpoch {
+    /// How many low bits of the value name the running realm.
+    pub(crate) const SLOT_BITS: u32 = 20;
+
+    /// The realm part's mask.
+    const SLOT_MASK: u64 = (1 << Self::SLOT_BITS) - 1;
+
+    /// No change yet, the main realm running (realm part 1; the value is
+    /// never `0`, every user's "never validated" stamp).
+    pub(crate) const fn new() -> Self {
+        Self(core::sync::atomic::AtomicU64::new(1))
+    }
+
+    /// The current value.
+    #[inline]
+    #[must_use]
+    pub(crate) fn get(&self) -> u64 {
+        self.0.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The address of the current value (an `AtomicU64` has `u64`'s layout).
+    #[must_use]
+    pub(crate) fn addr(&self) -> usize {
+        self.0.as_ptr() as usize
+    }
+
+    /// Retires every stamp: a change (the realm part kept).
+    #[inline]
+    pub(crate) fn bump(&self) {
+        self.0
+            .fetch_add(1 << Self::SLOT_BITS, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Moves to the realm `realm` (`Realm::running_realm`'s numbering) of
+    /// the interpreter `owner` (its [`new_epoch_owner`] token): its realm
+    /// part when that interpreter is the owner and the number fits, else a
+    /// change.
+    pub(crate) fn switch_to(&self, realm: u32, owner: u64) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let slot = u64::from(realm) + 1;
+        if slot >= Self::SLOT_MASK || !epoch_owner_ok(owner) {
+            self.bump();
+            return;
+        }
+        let mut cur = self.0.load(Relaxed);
+        loop {
+            let new = (cur & !Self::SLOT_MASK) | slot;
+            if new == cur {
+                return;
+            }
+            // (A change another thread makes meanwhile is never undone: the
+            // exchange fails and is retried over it.)
+            match self.0.compare_exchange_weak(cur, new, Relaxed, Relaxed) {
+                Ok(_) => return,
+                Err(now) => cur = now,
+            }
+        }
+    }
 }
 
 /// A property-bearing object: a hidden-class shape plus its value slots (or a
