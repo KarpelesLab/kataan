@@ -477,6 +477,44 @@ fn fresh_runs_through_constants() {
 }
 
 #[test]
+fn method_proofs_across_class_construction() {
+    // A polymorphic method's memo way proofs in a loop of derived
+    // constructions (whose super(...) and field initializers store no method
+    // key in line): a constructor that replaces the method, inlined or
+    // reached through a call, makes the next call see the new one.
+    let source = r#"
+        const log = [];
+        let swap = -1;
+        class Shape { constructor(id) { this.id = id; if (id === swap) Rect.prototype.area = function () { return -1; }; } area() { return 0; } }
+        class Rect extends Shape { constructor(id, w) { super(id); this.w = w; } area() { return this.w * 2; } }
+        class Sq extends Rect { constructor(id, s) { super(id, s); this.k = 1; } }
+        class Circ extends Shape { r = 1; constructor(id) { super(id); } area() { return 3 * this.r; } }
+        function run(n, at) {
+          swap = at;
+          let s = 0;
+          for (let i = 0; i < n; i++) {
+            const k = i % 3;
+            const o = k === 0 ? new Rect(i, i & 7) : k === 1 ? new Sq(i, 2) : new Circ(i);
+            s = (s + o.area() + o.area()) | 0;
+          }
+          return s;
+        }
+        log.push(run(3000, -1), run(3000, 1500));
+        // The method replaced by a constructor reached through a call (not inlined).
+        class Other extends Shape { constructor(id) { super(id); Circ.prototype.area = function () { return 7; }; } }
+        let t = 0;
+        for (let i = 0; i < 3000; i++) {
+          const o = i % 2 ? new Circ(i) : new Rect(i, 1);
+          t = (t + o.area()) | 0;
+          if (i === 2000) Reflect.construct(Other, [i]);
+        }
+        log.push(t);
+        console.log(log.join('|'));
+    "#;
+    same_everywhere(source, "28000|14984|5000\n");
+}
+
+#[test]
 fn switch_dispatch() {
     let source = r#"
         const log = [];
