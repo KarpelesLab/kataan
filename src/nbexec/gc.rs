@@ -46,9 +46,12 @@
 //!   collection ([`expand_live_realms`]): its owner object (the
 //!   `$262.createRealm()` realm object, the `ShadowRealm` instance), its
 //!   global object (a context's contextified sandbox), its global `this`
-//!   value, any function of it (`fn_realm`: everything its `install_globals`
-//!   made, and every closure its code creates) or any environment value
-//!   over its global scope (`env_realm`). Everything that names a realm by
+//!   value, any function of it (the per-slot realm table,
+//!   `Realm::created_fns`, or `fn_realm` for a realm numbered past it:
+//!   everything its `install_globals` made, and every closure its code
+//!   creates), any array or collection carrying its tag (whose marking
+//!   marks its global object, `Realm::realm_defaults`) or any environment
+//!   value over its global scope (`env_realm`). Everything that names a realm by
 //!   index derives it from one of those (or is in use), so a realm none of
 //!   them reaches can never be entered again.
 //! - **Minor collections** root every realm (the young objects its global
@@ -306,9 +309,10 @@ impl Interp {
     /// After a full collection: frees every created realm the marking left
     /// dead (`live[i]` false). Nothing reachable names it any more — its
     /// keys (owner object, global object, global `this`, every function and
-    /// environment of it) are swept, and their `fn_realm` / `env_realm`
-    /// entries pruned — so its slot is emptied and kept for reuse; the
-    /// slots at the end are dropped.
+    /// environment of it) are swept, and their per-slot / `fn_realm` /
+    /// `env_realm` entries pruned — so its slot is emptied (its
+    /// default-prototype records forgotten) and kept for reuse; the slots
+    /// at the end are dropped.
     fn free_dead_realms(&mut self, live: &[bool]) {
         let mut freed_any = false;
         for (i, r) in self.created_realms.iter_mut().enumerate() {
@@ -711,8 +715,9 @@ fn created_realm_roots(r: &CreatedRealm, minor: bool, out: &mut Vec<Handle>) {
 /// A full collection's ephemeron step for the created realms not known to be
 /// alive yet: one becomes alive — its roots pushed to `extra` — once one of
 /// its keys is marked: its owner object, its global object, its global
-/// `this` value, or any function (`fn_realm`) or environment (`env_realm`)
-/// of it. A realm whose keys all stay unmarked is dead.
+/// `this` value, or any function (the per-slot table `marked` hands over,
+/// [`crate::gc::LiveSet::created_fns`], or `fn_realm`) or environment
+/// (`env_realm`) of it. A realm whose keys all stay unmarked is dead.
 fn expand_live_realms(
     realms: &[CreatedRealm],
     live: &mut [bool],

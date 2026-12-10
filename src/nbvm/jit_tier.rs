@@ -3991,6 +3991,57 @@ fn call_compiled(
     call_compiled_with(ctx, funcs, Some(regs), callee_val, this, &argv)
 }
 
+/// [`call_compiled_with`] of a callee whose home realm `home` is not the
+/// running one: the callee's realm entered (`VmHost::enter_fn_realm`, as the
+/// general call enters it), the compiled call made there, the caller's realm
+/// back. `None` — nothing done — when the realm cannot be entered so (a
+/// realm being built, a callee whose realm is not its home's) or the call
+/// declines. `KATAAN_JIT_XREALM=0` leaves every such call to the general one.
+#[inline(never)]
+fn call_compiled_across(
+    ctx: &mut Ctx,
+    funcs: &[FnProto],
+    publish: Option<&[NanBox]>,
+    callee_val: NanBox,
+    this: NanBox,
+    args: &[NanBox],
+    home: u32,
+) -> Option<Result<NanBox, VmError>> {
+    if !ctx.realm.multi_realm
+        || ctx.realm.jit_calls_off
+        || home == crate::realm::Realm::REALM_BUILDING
+        || !xrealm_calls_enabled()
+    {
+        return None;
+    }
+    if !super::with_host(ctx, |h| h.enter_fn_realm(callee_val)).unwrap_or(false) {
+        return None;
+    }
+    let r = if ctx.realm.running_realm == home {
+        call_compiled_with(ctx, funcs, publish, callee_val, this, args)
+    } else {
+        None
+    };
+    super::with_host(ctx, |h| h.leave_fn_realm());
+    r
+}
+
+/// Whether a compiled call of another realm's compiled function enters its
+/// realm around a direct call ([`call_compiled_across`]) rather than taking
+/// the general call (`KATAAN_JIT_XREALM=0` turns it off, read once per
+/// process).
+fn xrealm_calls_enabled() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("KATAAN_JIT_XREALM").map_or(true, |v| v != "0"))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        true
+    }
+}
+
 /// [`call_compiled`] with the arguments `args`, and the caller's registers
 /// `publish` published for the GC — or, for a call from a Rust frame that
 /// holds values the collector cannot see (`None`), not, which declines
@@ -4012,11 +4063,41 @@ pub(super) fn call_compiled_with(
     let handle = Handle::from_raw(callee_val.as_handle()?);
     let (fid, _) = ctx.realm.vm_function(handle)?;
     let id = fid as usize;
-    let proto = funcs.get(id)?;
-    // (A callee of another realm is entered by the general call, which
-    // switches realms.)
-    if proto.tier.home() != ctx.realm.running_realm || ctx.call_depth == 0 {
+    if ctx.call_depth == 0 {
         return None;
+    }
+    let Some(proto) = funcs.get(id) else {
+        // A function code defined after this table was taken (another
+        // realm's, typically) lives in the host's newer table, as
+        // `call_with` finds it.
+        if !ctx.realm.multi_realm || !xrealm_calls_enabled() {
+            return None;
+        }
+        let newer = super::with_host(ctx, |h| h.vm_table_now())
+            .flatten()
+            .filter(|t| id < t.len())?;
+        // (Only another realm's: one of the running realm's the general
+        // call takes, as before.)
+        if newer[id].tier.home() == ctx.realm.running_realm {
+            return None;
+        }
+        return call_compiled_with(ctx, &newer, publish, callee_val, this, args);
+    };
+    // A callee of another realm: its realm entered around the call (what
+    // the general call does too), unless a realm is being built.
+    if proto.tier.home() != ctx.realm.running_realm {
+        // (Only for a compiled body: entering a realm to decline would
+        // cost the switch twice.)
+        direct_jit(ctx, proto, id)?;
+        return call_compiled_across(
+            ctx,
+            funcs,
+            publish,
+            callee_val,
+            this,
+            args,
+            proto.tier.home(),
+        );
     }
     let rest = proto.rest_from;
     let jit = direct_jit(ctx, proto, id)?;

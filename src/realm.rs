@@ -907,7 +907,7 @@ pub struct Realm {
     /// with, as the prototype epoch's realm part knows it — entered with any
     /// other, the epoch counts a change (see
     /// [`restore_intrinsics`](Self::restore_intrinsics)).
-    epoch_intrinsics: Vec<[u64; 13]>,
+    epoch_intrinsics: Vec<Option<RealmIntrinsics>>,
     /// Per heap slot: the realm (`running_realm`'s numbering) of the
     /// function there, when a created realm's: `0` for the main realm's (or
     /// no function), [`Realm::FN_REALM_FAR`] for a created realm numbered
@@ -1401,7 +1401,7 @@ pub(crate) struct RealmDefaults {
     keep: Option<Handle>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct RealmIntrinsics {
     /// `%Object.prototype%` — the default `[[Prototype]]` of a plain object.
     pub default_object_proto: Option<Handle>,
@@ -1429,29 +1429,6 @@ pub struct RealmIntrinsics {
     pub throw_type_error: Option<Handle>,
     /// Which realm these are ([`Realm::running_realm`]'s numbering).
     pub realm: u32,
-}
-
-impl RealmIntrinsics {
-    /// The slots as words (a handle's raw bits, `u64::MAX` for none), for
-    /// a quick comparison.
-    fn words(&self) -> [u64; 13] {
-        let w = |h: Option<Handle>| h.map_or(u64::MAX, Handle::to_raw);
-        [
-            w(self.default_object_proto),
-            w(self.array_proto),
-            w(self.promise_proto),
-            w(self.function_proto),
-            w(self.symbol_proto),
-            w(self.string_proto),
-            w(self.bigint_proto),
-            w(self.number_proto),
-            w(self.boolean_proto),
-            w(self.typed_array),
-            w(self.array_buffer_proto),
-            w(self.throw_type_error),
-            u64::from(self.realm),
-        ]
-    }
 }
 
 impl Default for Realm {
@@ -2324,7 +2301,7 @@ impl Realm {
             .default_object_proto
             .map_or(crate::object::NO_PROTO, Handle::to_raw);
         self.array_proto_intrinsic = s.array_proto;
-        self.refresh_array_proto_default();
+        // (`jit_array_proto_default` follows in `set_running_realm` below.)
         self.promise_proto_intrinsic = s.promise_proto;
         self.function_proto_intrinsic = s.function_proto;
         self.jit_function_proto = s
@@ -2360,14 +2337,13 @@ impl Realm {
             return true;
         }
         if i >= self.epoch_intrinsics.len() {
-            self.epoch_intrinsics.resize(i + 1, [u64::MAX; 13]);
+            self.epoch_intrinsics.resize(i + 1, None);
         }
-        let words = s.words();
         let rec = &mut self.epoch_intrinsics[i];
-        if *rec == words {
+        if rec.as_ref() == Some(s) {
             return false;
         }
-        *rec = words;
+        *rec = Some(*s);
         true
     }
 
@@ -2556,6 +2532,7 @@ impl Realm {
     /// realm's [`RealmDefaults::keep`] (see [`Realm::realm_defaults`]).
     /// (A collection adds its default record too, which the realm's
     /// global object need not reach any more.)
+    #[inline(never)]
     fn realm_keep_edge(defaults: &[RealmDefaults], cell: &Cell, out: &mut Vec<Handle>) {
         let (tag, coll) = match cell {
             Cell::Array(a) => (a.proto_tag(), None),
@@ -2579,14 +2556,14 @@ impl Realm {
     /// The extra marking edges of `cell` its own trace does not report:
     /// the symbols it uses as keys, and the realm a created realm's tag on
     /// it names ([`Self::realm_keep_edge`]).
-    #[inline]
+    #[inline(always)]
     fn scan_edges(
         symbols_by_id: &alloc::collections::BTreeMap<u64, Handle>,
         defaults: &[RealmDefaults],
         cell: &Cell,
         out: &mut Vec<Handle>,
     ) {
-        if !defaults.is_empty() {
+        if !defaults.is_empty() && matches!(cell, Cell::Array(_) | Cell::Collection { .. }) {
             Self::realm_keep_edge(defaults, cell, out);
         }
         Self::symbol_key_edges(symbols_by_id, cell, out);
@@ -2605,7 +2582,9 @@ impl Realm {
 
     /// After a collection swept: clears the [`Realm::created_fns`] entries
     /// of the slots it freed — for a minor one only those noted since the
-    /// last collection can be (`created_fns_young`), for a full one any.
+    /// last collection can be (`created_fns_young`), for a full one any (a
+    /// full collection that clears them against its marks first calls it as
+    /// a minor one, which then finds nothing more).
     fn prune_created_fns(&mut self, full: bool) {
         let heap = &self.heap;
         let fns = &mut self.created_fns;
@@ -11577,6 +11556,13 @@ impl Realm {
             },
         );
         extern_prune(&marked);
+        // The per-slot realm table's entries of the functions about to be
+        // swept (a linear pass beside the marks).
+        for (i, b) in created_fns.iter_mut().enumerate() {
+            if *b != 0 && !gc::LiveSet::contains_index(&marked, i) {
+                *b = 0;
+            }
+        }
         let dead = weak.prune_find(heap, &wscan, &marked, true);
         weak_coll::WeakState::prune_apply(heap, dead);
         Self::prune_values_fns(vm_array_iter, &marked);
@@ -11612,7 +11598,7 @@ impl Realm {
         );
         // Phase 3 — sweep the unmarked objects and promote the survivors.
         let stats = gc::sweep_full(heap, &marked);
-        self.prune_created_fns(true);
+        self.prune_created_fns(false);
         self.collect_finalizations();
         stats
     }

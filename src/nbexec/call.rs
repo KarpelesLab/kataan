@@ -458,7 +458,10 @@ impl Interp {
                 current,
                 intrinsics,
             }) = (depth < self.realm_guards.len())
-                .then(|| self.realm_guards.drain(depth..).next())
+                .then(|| {
+                    self.realm_guards.truncate(depth + 1);
+                    self.realm_guards.pop()
+                })
                 .flatten()
         {
             let left = self.cur_realm;
