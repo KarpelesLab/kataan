@@ -1201,8 +1201,10 @@ pub(crate) fn jit_helper_suspend(
     match op {
         // (An async function's `await` suspends as a `yield` does: its
         // resumption binds the awaited value to `dst`, or throws there.)
-        Op::YieldResume { dst, src, .. } | Op::Await { dst, src } => {
+        // The suspended frame keeps no dead register (`suspend_live`).
+        Op::YieldResume { dst, src, dead, .. } | Op::Await { dst, src, dead } => {
             ctx.jit_rt.suspended = Suspension::new(pc + 1, regs[*src as usize], *dst);
+            dead.clear(regs);
             NanBox::jit_exit_bits()
         }
         Op::GeneratorStart => {
@@ -1214,6 +1216,7 @@ pub(crate) fn jit_helper_suspend(
             iter,
             next,
             mode,
+            dead,
         } => {
             // SAFETY: `jit_funcs` outlives this call.
             #[allow(unsafe_code)]
@@ -1225,6 +1228,7 @@ pub(crate) fn jit_helper_suspend(
             match super::yield_delegate_op(ctx, funcs, regs, *dst, *iter, *next, *mode) {
                 Ok(Some(res)) => {
                     ctx.jit_rt.suspended = Suspension::new(pc, res, *dst);
+                    dead.clear(regs);
                     NanBox::jit_exit_bits()
                 }
                 Ok(None) => 0,

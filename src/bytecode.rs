@@ -27,7 +27,7 @@
 
 use crate::artifact::ByteOrder;
 use crate::nanbox::{NanBox, Unpacked};
-use crate::nbvm::{FnProto, Op, Reg};
+use crate::nbvm::{DeadRegs, FnProto, Op, Reg};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -901,7 +901,7 @@ fn verify_op_with(
             reg(*src)
         }
         Op::NewPrivateName { dst, .. } => reg(*dst),
-        Op::Yield { dst, src } | Op::Await { dst, src } => {
+        Op::Yield { dst, src, .. } | Op::Await { dst, src, .. } => {
             reg(*dst)?;
             reg(*src)
         }
@@ -940,7 +940,7 @@ fn verify_op_with(
             reg(*sync)
         }
         Op::CheckObject { src } => reg(*src),
-        Op::YieldResume { dst, mode, src } => {
+        Op::YieldResume { dst, mode, src, .. } => {
             reg(*dst)?;
             reg(*mode)?;
             reg(*src)
@@ -1032,6 +1032,7 @@ fn verify_op_with(
             iter,
             next,
             mode,
+            ..
         } => {
             reg(*dst)?;
             reg(*iter)?;
@@ -1611,6 +1612,7 @@ pub fn deserialize_lazy_at(
             n_ops: hd.n_ops,
             order: h.order,
             n_regs: hd.n_regs,
+            n_inputs: hd.n_params.saturating_add(hd.n_captures).saturating_add(1),
             num_funcs: n,
             func: func as u32,
             is_generator: hd.kind & PROTO_GENERATOR != 0,
@@ -1668,6 +1670,14 @@ pub(crate) fn fault_in_body(src: &crate::nbvm::body::LazyBody) -> Vec<Op> {
             &ops,
         )
         .map_err(|_| ())?;
+        let mut ops = ops;
+        crate::nbvm::suspend_live::annotate(
+            &mut ops,
+            src.n_regs,
+            src.n_inputs,
+            src.is_async,
+            src.is_generator,
+        );
         Ok(ops)
     })();
     decoded.unwrap_or_else(|()| {
@@ -1737,10 +1747,19 @@ pub fn deserialize(bytes: &[u8]) -> Result<Vec<FnProto>, DecodeError> {
     for _ in 0..n {
         let hd = ProtoHeader::read(&mut r, indexed)?;
         let start = r.pos;
-        let ops = read_ops(&mut r, hd.n_ops)?;
+        let mut ops = read_ops(&mut r, hd.n_ops)?;
         if hd.body_len.is_some_and(|len| r.pos - start != len) {
             return Err(DecodeError::Corrupt);
         }
+        // (What a suspension clears is not in the artifact: it is the
+        // body's, worked out again.)
+        crate::nbvm::suspend_live::annotate(
+            &mut ops,
+            hd.n_regs,
+            hd.n_params.saturating_add(hd.n_captures).saturating_add(1),
+            hd.is_async,
+            hd.kind & PROTO_GENERATOR != 0,
+        );
         let (positions, origin, msg_hints) = read_debug(&mut r, &mut prev_origin)?;
         let mut p = hd.into_proto(ops.into());
         p.positions = positions;
@@ -2359,7 +2378,7 @@ fn write_op(op: &Op, out: &mut Out) {
             }
             w_bool(*strict, out);
         }
-        Op::Yield { dst, src } => {
+        Op::Yield { dst, src, .. } => {
             w_u8(104, out);
             w_reg(*dst, out);
             w_reg(*src, out);
@@ -2402,7 +2421,7 @@ fn write_op(op: &Op, out: &mut Out) {
             w_u8(112, out);
             w_reg(*src, out);
         }
-        Op::YieldResume { dst, mode, src } => {
+        Op::YieldResume { dst, mode, src, .. } => {
             w_u8(113, out);
             for r in [dst, mode, src] {
                 w_reg(*r, out);
@@ -2570,13 +2589,14 @@ fn write_op(op: &Op, out: &mut Out) {
             iter,
             next,
             mode,
+            ..
         } => {
             w_u8(108, out);
             for r in [dst, iter, next, mode] {
                 w_reg(*r, out);
             }
         }
-        Op::Await { dst, src } => {
+        Op::Await { dst, src, .. } => {
             w_u8(107, out);
             w_reg(*dst, out);
             w_reg(*src, out);
@@ -3376,6 +3396,7 @@ fn read_op(r: &mut Reader) -> Result<Op, DecodeError> {
         104 => Op::Yield {
             dst: r.reg()?,
             src: r.reg()?,
+            dead: DeadRegs::default(),
         },
         105 => Op::GeneratorStart,
         109 => Op::AsyncIterOpen {
@@ -3401,6 +3422,7 @@ fn read_op(r: &mut Reader) -> Result<Op, DecodeError> {
             dst: r.reg()?,
             mode: r.reg()?,
             src: r.reg()?,
+            dead: DeadRegs::default(),
         },
         114 => Op::AsyncDelegateCall {
             dst: r.reg()?,
@@ -3531,10 +3553,12 @@ fn read_op(r: &mut Reader) -> Result<Op, DecodeError> {
             iter: r.reg()?,
             next: r.reg()?,
             mode: r.reg()?,
+            dead: DeadRegs::default(),
         },
         107 => Op::Await {
             dst: r.reg()?,
             src: r.reg()?,
+            dead: DeadRegs::default(),
         },
         106 => Op::InitGenerator { f: r.reg()? },
         98 => Op::NewPrivateName {

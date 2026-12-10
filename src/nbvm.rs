@@ -82,6 +82,8 @@ pub mod srcpos;
 pub mod stack_trace;
 mod str_replace;
 mod super_fast;
+pub mod suspend_live;
+pub use suspend_live::DeadRegs;
 mod to_prim;
 mod typeof_fast;
 pub use str_replace::{PlanText, ReplacePlan, ReplaceStep};
@@ -440,8 +442,9 @@ pub enum Op {
         dst: Reg,
         args: Vec<Reg>,
     },
-    /// `dst = yield src` in a generator: suspends the frame.
-    Yield { dst: Reg, src: Reg },
+    /// `dst = yield src` in a generator: suspends the frame (clearing `dead`,
+    /// see [`suspend_live`]).
+    Yield { dst: Reg, src: Reg, dead: DeadRegs },
     /// `for await` GetIterator(src, async): `sync` records whether `iter` is a
     /// sync iterator stepped through AsyncFromSyncIterator.
     AsyncIterOpen {
@@ -473,16 +476,24 @@ pub enum Op {
     /// iterator's method with `dst`; a not-done result is yielded as is and
     /// this op re-runs on resumption, a done one leaves its value in `dst` and
     /// falls through (or, for a `return`, returns it from the generator).
+    /// A suspension clears `dead` (see [`suspend_live`]).
     YieldDelegate {
         dst: Reg,
         iter: Reg,
         next: Reg,
         mode: Reg,
+        dead: DeadRegs,
     },
     /// `yield src` whose resumption is captured rather than applied: the sent
     /// value lands in `dst` and the kind (0 next, 1 throw, 2 return) in `mode`
-    /// (an async generator's `yield*` loop dispatches on it).
-    YieldResume { dst: Reg, mode: Reg, src: Reg },
+    /// (an async generator's `yield*` loop dispatches on it). The suspension
+    /// clears `dead` (see [`suspend_live`]).
+    YieldResume {
+        dst: Reg,
+        mode: Reg,
+        src: Reg,
+        dead: DeadRegs,
+    },
     /// One inner call of an async generator's `yield*`: per `mode` (0 next,
     /// 1 throw, 2 return) calls the inner async iterator's method with `val`
     /// into `dst` (`act` 0: to be awaited); a missing `return` sets `act` 1,
@@ -577,8 +588,8 @@ pub enum Op {
         flags: u8,
     },
     /// `dst = await src` in a hosted async function: suspends the frame until
-    /// the awaited value settles.
-    Await { dst: Reg, src: Reg },
+    /// the awaited value settles, clearing `dead` (see [`suspend_live`]).
+    Await { dst: Reg, src: Reg, dead: DeadRegs },
     /// The end of a generator's prologue (parameters, hoisting): its call
     /// returns the suspended generator object here.
     GeneratorStart,
@@ -11412,8 +11423,10 @@ fn run_frame_at_ic(
                 iter,
                 next,
                 mode,
+                dead,
             } => match yield_delegate_op(ctx, funcs, regs, *dst, *iter, *next, *mode) {
                 Ok(Some(res)) => {
+                    dead.clear(regs);
                     return Ok(FrameExit::Yield {
                         value: res,
                         pc: pc - 1,
@@ -11424,9 +11437,11 @@ fn run_frame_at_ic(
                 Ok(None) => {}
                 Err(e) => handle_throw!(e),
             },
-            Op::YieldResume { dst, src, .. } => {
+            Op::YieldResume { dst, src, dead, .. } => {
+                let value = regs[*src as usize];
+                dead.clear(regs);
                 return Ok(FrameExit::Yield {
-                    value: regs[*src as usize],
+                    value,
                     pc,
                     handlers: core::mem::take(&mut handlers),
                     dst: *dst,
@@ -11864,9 +11879,11 @@ fn run_frame_at_ic(
                 ctx.realm.set_object_proto(snap, proto);
                 regs[*dst as usize] = NanBox::handle(snap.to_raw());
             }
-            Op::Yield { dst, src } | Op::Await { dst, src } => {
+            Op::Yield { dst, src, dead } | Op::Await { dst, src, dead } => {
+                let value = regs[*src as usize];
+                dead.clear(regs);
                 return Ok(FrameExit::Yield {
-                    value: regs[*src as usize],
+                    value,
                     pc,
                     handlers: core::mem::take(&mut handlers),
                     dst: *dst,
@@ -20541,6 +20558,13 @@ impl Compiler {
             let op = op.clone();
             c.ops.push(op);
         }
+        suspend_live::annotate(
+            &mut c.ops,
+            c.next_reg.max(c.reg_high) as usize,
+            params.len() + captures.len() + 1,
+            is_async,
+            is_generator,
+        );
         Ok(FnProto {
             n_regs: c.next_reg.max(c.reg_high) as usize,
             n_params: params.len(),
@@ -20939,6 +20963,13 @@ impl Compiler {
             .take_while(|p| !p.rest && p.default.is_none())
             .count();
         c.apply_elisions()?;
+        suspend_live::annotate(
+            &mut c.ops,
+            c.next_reg.max(c.reg_high) as usize,
+            params.len() + captures.len() + 1,
+            is_async,
+            is_generator,
+        );
         Ok(FnProto {
             n_regs: c.next_reg.max(c.reg_high) as usize,
             n_params: params.len(),
@@ -23244,7 +23275,11 @@ impl Compiler {
             } if self.in_generator && self.in_async => {
                 let v = self.expr(e)?;
                 let t = self.alloc();
-                self.ops.push(Op::Await { dst: t, src: v });
+                self.ops.push(Op::Await {
+                    dst: t,
+                    src: v,
+                    dead: DeadRegs::default(),
+                });
                 self.emit_exit(Exit::Return { derived: false }, Some(t))?;
                 Ok(None)
             }
@@ -26329,7 +26364,11 @@ impl Compiler {
             Expr::Await { argument, .. } if self.in_async => {
                 let src = self.expr(argument)?;
                 let dst = self.alloc();
-                self.ops.push(Op::Await { dst, src });
+                self.ops.push(Op::Await {
+                    dst,
+                    src,
+                    dead: DeadRegs::default(),
+                });
                 Ok(dst)
             }
             Expr::Yield {
@@ -26363,6 +26402,7 @@ impl Compiler {
                         iter,
                         next,
                         mode,
+                        dead: DeadRegs::default(),
                     });
                     // A forwarded `return` finished (mode 3): the generator
                     // returns the value, leaving its regions properly.
@@ -26385,7 +26425,11 @@ impl Compiler {
                 // An async generator's `yield v` yields `await v`.
                 if self.in_async {
                     let t = self.alloc();
-                    self.ops.push(Op::Await { dst: t, src });
+                    self.ops.push(Op::Await {
+                        dst: t,
+                        src,
+                        dead: DeadRegs::default(),
+                    });
                     src = t;
                 }
                 self.emit_resumable_yield(src)
@@ -29971,7 +30015,11 @@ impl Compiler {
             reg: err,
         });
         let t = self.alloc();
-        self.ops.push(Op::Await { dst: t, src: dst });
+        self.ops.push(Op::Await {
+            dst: t,
+            src: dst,
+            dead: DeadRegs::default(),
+        });
         self.ops.push(Op::PopHandler);
         self.ops.push(Op::Jump { target: top });
         self.patch_to(h, self.ops.len());
@@ -30012,6 +30060,7 @@ impl Compiler {
             dst: recv,
             mode,
             src,
+            dead: DeadRegs::default(),
         });
         let one = self.constant(NanBox::number(1.0))?;
         let two = self.constant(NanBox::number(2.0))?;
@@ -30030,7 +30079,11 @@ impl Compiler {
                 reg: recv,
             });
             let t = self.alloc();
-            self.ops.push(Op::Await { dst: t, src: recv });
+            self.ops.push(Op::Await {
+                dst: t,
+                src: recv,
+                dead: DeadRegs::default(),
+            });
             self.ops.push(Op::Move { dst: recv, src: t });
             self.ops.push(Op::PopHandler);
             let ok = self.emit_jump();
@@ -30666,7 +30719,11 @@ impl Compiler {
         });
         self.mark_pos(saved);
         let res = self.alloc();
-        self.ops.push(Op::Await { dst: res, src: p });
+        self.ops.push(Op::Await {
+            dst: res,
+            src: p,
+            dead: DeadRegs::default(),
+        });
         self.ops.push(Op::CheckObject { src: res });
         let done = self.alloc();
         self.ops.push(Op::GetProp {
@@ -30750,7 +30807,11 @@ impl Compiler {
         });
         let j1 = self.emit_jump_if_false(is1);
         let t = self.alloc();
-        self.ops.push(Op::Await { dst: t, src: recv });
+        self.ops.push(Op::Await {
+            dst: t,
+            src: recv,
+            dead: DeadRegs::default(),
+        });
         self.emit_exit(Exit::Return { derived: false }, Some(t))?;
         self.patch(j1);
         // act 2: a `throw` it has no method for — close it, then a TypeError.
@@ -30767,7 +30828,11 @@ impl Compiler {
         });
         self.patch(j2);
         let aw = self.alloc();
-        self.ops.push(Op::Await { dst: aw, src: res });
+        self.ops.push(Op::Await {
+            dst: aw,
+            src: res,
+            dead: DeadRegs::default(),
+        });
         self.ops.push(Op::CheckObject { src: aw });
         let done = self.alloc();
         self.ops.push(Op::GetProp {
@@ -30806,6 +30871,7 @@ impl Compiler {
             dst: recv,
             mode,
             src: v,
+            dead: DeadRegs::default(),
         });
         // AsyncGeneratorUnwrapYieldResumption: a `return(v)` awaits v first; a
         // rejection resumes as a throw.
@@ -30825,6 +30891,7 @@ impl Compiler {
         self.ops.push(Op::Await {
             dst: unwrapped,
             src: recv,
+            dead: DeadRegs::default(),
         });
         self.ops.push(Op::Move {
             dst: recv,
@@ -30996,7 +31063,11 @@ impl Compiler {
         });
         let skip = self.emit_jump_if_false(do_await);
         let aw = self.alloc();
-        self.ops.push(Op::Await { dst: aw, src: dst });
+        self.ops.push(Op::Await {
+            dst: aw,
+            src: dst,
+            dead: DeadRegs::default(),
+        });
         if !quiet {
             self.ops.push(Op::CheckObject { src: aw });
         }

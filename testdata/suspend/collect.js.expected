@@ -1,0 +1,8 @@
+register then await: true
+gen first: 1
+gen temp collected while suspended: true
+gen kept alive: true
+gen second: 50000
+loop: 150000,true,true
+finally: false,50000
+async generator: 50000,true

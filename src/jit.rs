@@ -2860,6 +2860,12 @@ pub fn generator_resume_pcs(proto: &crate::nbvm::FnProto) -> Vec<usize> {
 #[cfg(all(feature = "alloc", jit_native))]
 const MAX_GENERIC_OPS: usize = 8192;
 
+/// The most dead registers (`nbvm::suspend_live`) an x86-64 body's in-line
+/// suspension clears with stores of its own; a suspension clearing more
+/// calls the suspension helper, which clears them.
+#[cfg(all(feature = "alloc", jit_native))]
+const INLINE_SUSPEND_CLEARS: usize = 24;
+
 /// Lowers a `nbvm::FnProto` to the generic-tier IR, one [`GenericOp`] per
 /// bytecode op. Ops with a dedicated lowering (constants, moves, `+`/`-`/`*`/`/`/
 /// `%`, the comparisons, `!`, branches, static property get/set, computed element
@@ -16000,14 +16006,22 @@ impl JitFunction {
                             // (`jit_tier::Suspension`, what the helper writes
                             // for it) and leaves.
                             let plain = match op {
-                                crate::nbvm::Op::YieldResume { dst, src, .. }
-                                | crate::nbvm::Op::Await { dst, src } => Some((Some(*src), *dst)),
-                                crate::nbvm::Op::GeneratorStart => Some((None, 0)),
+                                crate::nbvm::Op::YieldResume { dst, src, dead, .. }
+                                | crate::nbvm::Op::Await { dst, src, dead } => {
+                                    Some((Some(*src), *dst, dead.ranges()))
+                                }
+                                crate::nbvm::Op::GeneratorStart => Some((None, 0, &[][..])),
                                 _ => None,
                             };
-                            if let Some((src, sdst)) = plain
+                            if let Some((src, sdst, dead)) = plain
                                 && call_seq::inline_suspend_enabled()
                                 && src.is_none_or(ok)
+                                && dead.iter().all(|&(_, e)| (e as usize) <= n_regs)
+                                && dead
+                                    .iter()
+                                    .map(|&(b, e)| usize::from(e.saturating_sub(b)))
+                                    .sum::<usize>()
+                                    <= INLINE_SUSPEND_CLEARS
                                 && let Ok(resume) = i32::try_from(own + 1)
                             {
                                 use call_seq::r as R;
@@ -16021,6 +16035,19 @@ impl JitFunction {
                                     None => a.movabs_rax(NanBox::undefined().to_bits() as i64),
                                 }
                                 a.g_store(R::R15, at + 8, R::RAX);
+                                // The frame keeps no dead register
+                                // (`nbvm::suspend_live`), as the helper's
+                                // suspension clears them.
+                                if !dead.is_empty() {
+                                    a.movabs_rax(
+                                        crate::nbvm::suspend_live::fill_value().to_bits() as i64
+                                    );
+                                    for &(b, e) in dead {
+                                        for r in b..e {
+                                            a.store_rax(disp(r));
+                                        }
+                                    }
+                                }
                                 a.g_store_imm32(R::R15, at + 16, i32::from(sdst));
                                 a.g_store_imm32(R::R15, at, resume);
                                 a.jmp(leave_exit);

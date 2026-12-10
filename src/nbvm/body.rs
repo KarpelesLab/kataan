@@ -34,6 +34,9 @@ pub struct LazyBody {
     pub(crate) order: crate::artifact::ByteOrder,
     /// Its function's register-file size (for the verifier).
     pub(crate) n_regs: usize,
+    /// Its function's parameters, captures and `this` (for
+    /// [`super::suspend_live::annotate`]).
+    pub(crate) n_inputs: usize,
     /// Functions in the artifact (for the verifier).
     pub(crate) num_funcs: usize,
     /// Its function's index (for errors).
