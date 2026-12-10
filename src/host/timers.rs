@@ -264,13 +264,29 @@ mod imp {
     pub struct JobCall {
         f: NanBox,
         args: Vec<NanBox>,
+        /// Work the loop does once the call has returned normally (none
+        /// after a throw): Rust-side only, it holds no JS value.
+        after: Option<Box<dyn FnOnce()>>,
     }
 
     impl JobCall {
         /// The call `f(…args)` (`this` undefined).
         #[must_use]
         pub fn new(f: NanBox, args: Vec<NanBox>) -> Self {
-            JobCall { f, args }
+            JobCall {
+                f,
+                args,
+                after: None,
+            }
+        }
+
+        /// This call, then `after` once it has returned normally (before
+        /// the microtask checkpoint that follows the event): a TLS reply
+        /// held until the `'handshakestart'` handlers ran.
+        #[must_use]
+        pub fn then(mut self, after: impl FnOnce() + 'static) -> Self {
+            self.after = Some(Box::new(after));
+            self
         }
     }
 
@@ -1817,9 +1833,13 @@ mod imp {
         ev: SourceEvent,
     ) -> Result<(), ExecError> {
         match interp.with_ctx(|cx| handler(cx, ev)) {
-            Ok(Some(c)) => interp
-                .call_job(c.f, NanBox::undefined(), &c.args)
-                .map(|_| ()),
+            Ok(Some(c)) => {
+                interp.call_job(c.f, NanBox::undefined(), &c.args)?;
+                if let Some(after) = c.after {
+                    after();
+                }
+                Ok(())
+            }
             Ok(None) => Ok(()),
             Err(e) => Err(ExecError::Throw(e)),
         }

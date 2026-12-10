@@ -1480,7 +1480,6 @@ fn open_conn(cx: &mut Ctx<'_>, cb: NanBox, accepted: bool) -> (u64, Conn) {
     let handler = move |cx: &mut Ctx<'_>, e| {
         let conn_id = &handler_id;
         let f = cx.persistent(slot);
-        let u = NanBox::undefined();
         let call: Vec<NanBox> = match e {
             SourceEvent::Data(b) => {
                 let Ok(e) = b.downcast::<Ev>() else {
@@ -1504,12 +1503,14 @@ fn open_conn(cx: &mut Ctx<'_>, cb: NanBox, accepted: bool) -> (u64, Conn) {
                     }
                     Ev::HandshakeStart(held) => {
                         let k = cx.string("handshakestart");
-                        cx.call(f, u, &[k])?;
-                        // (The held reply, if the handlers left the socket.)
-                        if held {
-                            flush_sock(conn_id.load(Ordering::Acquire));
+                        let call = JobCall::new(f, alloc::vec![k]);
+                        if !held {
+                            return Ok(Some(call));
                         }
-                        return Ok(None);
+                        // (The held reply, once the handlers ran, if they
+                        // left the socket: `flush_sock` finds none gone.)
+                        let id = conn_id.load(Ordering::Acquire);
+                        return Ok(Some(call.then(move || flush_sock(id))));
                     }
                     Ev::Session(token) => {
                         let k = cx.string("session");
