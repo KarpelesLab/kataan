@@ -5,7 +5,9 @@
 //! source (`node -e`).
 #![cfg(feature = "cli")]
 
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 
 /// Runs `kataan run -e <source>` and returns (stdout, stderr, exit code).
 fn run_e(source: &str) -> (String, String, Option<i32>) {
@@ -20,6 +22,7 @@ fn run_e(source: &str) -> (String, String, Option<i32>) {
     )
 }
 
+#[cfg(unix)]
 /// Writes `source` to a fresh temp file `<tag>.js` and runs `kataan run` on
 /// it; returns (stdout, stderr, exit code).
 fn run_file(tag: &str, source: &str) -> (String, String, Option<i32>) {
@@ -272,10 +275,15 @@ const t = setTimeout(() => console.log('timeout'), 30000);
 process.kill(process.pid, 'SIGUSR2');
 console.log('sync', seen.length);"#,
         );
-        assert_eq!(
-            out, "sync 0\nf:SIGUSR212 g:SIGUSR212 f:SIGUSR212 g:SIGUSR212\ncount 0\nhup\n",
-            "stderr: {err}"
-        );
+        // (SIGUSR2's number is the platform's: 31 on Apple systems.)
+        let n = if cfg!(target_vendor = "apple") {
+            31
+        } else {
+            12
+        };
+        let want =
+            format!("sync 0\nf:SIGUSR2{n} g:SIGUSR2{n} f:SIGUSR2{n} g:SIGUSR2{n}\ncount 0\nhup\n");
+        assert_eq!(out, want, "stderr: {err}");
         assert_eq!(code, Some(0));
     }
 
