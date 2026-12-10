@@ -2134,8 +2134,9 @@ fn snapshot(path: &Path, recursive: bool) -> Option<HashMap<String, (u64, u64, u
 }
 
 /// `watch(path, recursive, intervalMs, listener)` — polls `path` and calls
-/// `listener(eventType, filename)` with `"rename"` for an entry that
-/// appeared or went away and `"change"` for one whose contents changed;
+/// `listener([eventType, filename, …])` once per poll that saw changes,
+/// with `"rename"` for an entry that appeared or went away and `"change"`
+/// for one whose contents changed;
 /// returns the watcher's source id (for `watchClose` / `watchRef`).
 fn p_watch(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let p = str_arg(cx, args, 0)?;
@@ -2149,22 +2150,25 @@ fn p_watch(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         return Err(sys_error(cx, &e, "watch", Some(&p), None));
     };
     let lst = cx.persist(listener);
-    let sender = super::timers::open_source_as(cx, "FSEVENTWRAP", move |cx, ev| match ev {
+    let sender = super::timers::open_source_job_as(cx, "FSEVENTWRAP", move |cx, ev| match ev {
         super::timers::SourceEvent::Data(b) => {
             let Ok(events) = b.downcast::<Vec<(&'static str, String)>>() else {
-                return Ok(());
+                return Ok(None);
             };
+            // One call with the whole poll, `[type, name, type, name, …]`
+            // (the JS side emits each): the loop's job, which may collect.
+            let mut flat = Vec::with_capacity(events.len() * 2);
             for (kind, name) in *events {
-                let f = cx.persistent(lst);
-                let k = cx.string(kind);
-                let n = cx.string(&name);
-                cx.call(f, NanBox::undefined(), &[k, n])?;
+                flat.push(cx.string(kind));
+                flat.push(cx.string(&name));
             }
-            Ok(())
+            let list = cx.new_array(flat);
+            let f = cx.persistent(lst);
+            Ok(Some(super::timers::JobCall::new(f, alloc::vec![list])))
         }
         super::timers::SourceEvent::Closed => {
             cx.release_persistent(lst);
-            Ok(())
+            Ok(None)
         }
     });
     let id = sender.id();

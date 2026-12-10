@@ -186,7 +186,10 @@ if (typeof h.signalStart === "function" && h.signalMain()) {
   proc.on("newListener", function startListeningIfSignal(type) {
     if (!isSignal(type) || listening[type]) return;
     if (!watching) {
-      h.signalWatch(onSignal);
+      // (A batch of deliveries, in order, per call.)
+      h.signalWatch(function (signums) {
+        for (var i = 0; i < signums.length; i++) onSignal(signums[i]);
+      });
       watching = true;
     }
     var err = h.signalStart(signalNums[type]);

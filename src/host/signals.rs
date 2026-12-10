@@ -782,26 +782,33 @@ fn sig_arg(cx: &mut Ctx<'_>, args: &[NanBox], i: usize) -> Result<Option<i32>, N
     Ok((n.fract() == 0.0 && n.abs() <= f64::from(i32::MAX)).then_some(n as i32))
 }
 
-/// `signalWatch(onSignal)` — routes signals to `onSignal(signum)`, called
-/// on this (the main) thread's loop once per delivery.
+/// `signalWatch(onSignals)` — routes signals to `onSignals(signums)`,
+/// called on this (the main) thread's loop with each batch's deliveries in
+/// order (a signal delivered twice is in it twice).
 fn signal_watch(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let cb = cx.persist(arg(args, 0));
-    let sender = super::timers::open_source_as(cx, "SIGNALWRAP", move |cx, ev| match ev {
+    let sender = super::timers::open_source_job_as(cx, "SIGNALWRAP", move |cx, ev| match ev {
         super::timers::SourceEvent::Data(b) => {
             let Ok(batch) = b.downcast::<Vec<(i32, u32)>>() else {
-                return Ok(());
+                return Ok(None);
             };
-            let f = cx.persistent(cb);
+            let mut list = Vec::new();
             for &(sig, n) in batch.iter() {
                 for _ in 0..n {
-                    cx.call(f, NanBox::undefined(), &[NanBox::number(f64::from(sig))])?;
+                    list.push(NanBox::number(f64::from(sig)));
                 }
             }
-            Ok(())
+            if list.is_empty() {
+                return Ok(None);
+            }
+            let list = cx.new_array(list);
+            let f = cx.persistent(cb);
+            // (Called by the loop, as a job that may collect.)
+            Ok(Some(super::timers::JobCall::new(f, alloc::vec![list])))
         }
         super::timers::SourceEvent::Closed => {
             cx.release_persistent(cb);
-            Ok(())
+            Ok(None)
         }
     });
     // (Listening for a signal does not keep the process alive.)

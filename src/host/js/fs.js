@@ -759,8 +759,12 @@ fs.watch = function watch(filename, opts, listener) {
   var p = toPath(filename, "filename");
   var w = new FSWatcher();
   if (typeof listener === "function") w.on("change", listener);
-  w._id = h.watch(p, !!o.recursive, 50, function (type, name) {
-    w.emit("change", type, o.encoding === "buffer" ? Buf.from(name) : name);
+  // (One call per poll: `[type, name, type, name, …]`.)
+  w._id = h.watch(p, !!o.recursive, 50, function (events) {
+    for (var i = 0; i < events.length; i += 2) {
+      var name = events[i + 1];
+      w.emit("change", events[i], o.encoding === "buffer" ? Buf.from(name) : name);
+    }
   });
   if (o.persistent === false) h.refSource(w._id, false);
   if (o.signal) {
