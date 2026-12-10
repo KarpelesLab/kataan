@@ -7,3 +7,4 @@ poly 7670784
 stack 10
 trace TypeError: neg -1 | at Object.fail | at mainCaller
 deep true ctx main 6
+this 100000 20000 20000 true

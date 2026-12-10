@@ -3667,14 +3667,19 @@ pub(crate) fn jit_helper_exec_op(
                 Ok(())
             })
         }
-        // A sloppy function's `this`: the interpreter arm's fast path (one
-        // realm: `undefined`/`null` binds the global `this`; an object is
-        // its own ToObject).
+        // A sloppy function's `this`: the interpreter arm's fast path
+        // (`undefined`/`null` binds the running realm's global `this` — the
+        // main global `this`, or a created realm's, a context's proxy
+        // included; an object is its own ToObject).
         Op::BindThis { this } => {
             let t = regs[*this as usize];
             match ctx.host.as_deref() {
-                Some(h) if (t.is_undefined() || t.is_null()) && !ctx.realm.in_created_realm => {
-                    regs[*this as usize] = h.global_this();
+                Some(h) if t.is_undefined() || t.is_null() => {
+                    regs[*this as usize] = if ctx.realm.in_created_realm {
+                        h.global_this_value()
+                    } else {
+                        h.global_this()
+                    };
                     Some(Ok(()))
                 }
                 Some(_) if super::is_object_value(&ctx.realm, t) => Some(Ok(())),

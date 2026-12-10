@@ -117,4 +117,22 @@ function pong(f, n) { return bounce(pong, n); }
 let deepOk = false;
 try { pong(pong, 0); } catch (e) { deepOk = e instanceof RangeError || e instanceof CRE; }
 log('deep', deepOk, lib.where(), tag, lib.sum([1, 2, 3]));
+
+// 9. A sloppy function's `this` inside a context, compiled and called hot:
+// the context's global `this` when it is read (bare calls, `undefined` and
+// `null` receivers), the receiver itself for an object, a wrapper for a
+// primitive; one that never reads it runs the same.
+const th = vm.runInContext(`(function () {
+  function who(x) { return this === globalThis ? x : this && typeof this === 'object' ? x * 2 : -1; }
+  function blind(a, b) { return a + b; }
+  const o = { who };
+  let s = 0, n = 0, w = 0;
+  for (let i = 0; i < 20000; i++) {
+    s += who(1) + who.call(undefined, 1) + who.call(null, 1) + o.who(1);
+    n = blind(n, 1);
+    if (typeof who.call(i, 1) === 'number' && Object(i) instanceof Number) w++;
+  }
+  return [s, n, w, Object.getPrototypeOf(who.call(7, 1) && (function () { return this; }).call(7)) === Number.prototype];
+})()`, ctx);
+log('this', th.join(' '));
 console.log(out.join('\n'));
