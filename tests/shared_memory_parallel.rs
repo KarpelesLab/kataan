@@ -102,32 +102,50 @@ fn parse_sum_run(out: &str) -> (u64, u64) {
 /// The benchmark: the same total work split over 1, 2 and 4 workers. Each
 /// split must give the exact sum; with at least four cores, four workers
 /// must beat one by a wide margin (taking turns, they could not).
+///
+/// The splits are measured interleaved (1, 2, 4, 1, 2, 4, …), best of three
+/// each, so a load swing during the measurement hits them alike. A speedup
+/// under the bound is measured again, up to three attempts in all, the best
+/// one counting: workers that take turns (a speedup near 1) fail every
+/// attempt, a load spike on a busy machine does not recur three times.
 #[test]
 fn disjoint_slice_sum_scales_with_workers() {
     const LEN: usize = 1 << 20;
     // (A worker script's top-level loop runs compiled, ~1 ns an element:
     // enough repetitions that the split, not the start-up, is measured.)
     const REPS: usize = 120;
+    const SPLITS: [usize; 3] = [1, 2, 4];
+    const BOUND: f64 = 1.8;
     let expected: u64 = (0..LEN as u64).map(|i| i & 1023).sum::<u64>() * REPS as u64;
-    let mut times = Vec::new();
-    for workers in [1usize, 2, 4] {
-        // Best of three, to keep a noisy machine from deciding.
-        let best = (0..3)
-            .map(|_| {
-                let (ms, sum) = parse_sum_run(&run(&sum_script(workers, LEN, REPS), &[]));
-                assert_eq!(sum, expected, "{workers} workers");
-                ms
+    let scripts = SPLITS.map(|workers| sum_script(workers, LEN, REPS));
+    let measure = || {
+        (0..3).fold([u64::MAX; 3], |best, _| {
+            core::array::from_fn(|k| {
+                let (ms, sum) = parse_sum_run(&run(&scripts[k], &[]));
+                assert_eq!(sum, expected, "{} workers", SPLITS[k]);
+                best[k].min(ms.max(1))
             })
-            .min()
-            .unwrap_or(0);
-        eprintln!("disjoint-slice sum, {workers} worker(s): {best} ms");
-        times.push(best.max(1));
-    }
+        })
+    };
+    let speedup = |t: [u64; 3]| t[0] as f64 / t[2] as f64;
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut times = measure();
+    for _ in 1..3 {
+        if cores < 4 || speedup(times) > BOUND {
+            break;
+        }
+        let again = measure();
+        if speedup(again) > speedup(times) {
+            times = again;
+        }
+    }
+    for (workers, ms) in SPLITS.iter().zip(times) {
+        eprintln!("disjoint-slice sum, {workers} worker(s): {ms} ms");
+    }
     if cores >= 4 {
-        let speedup = times[0] as f64 / times[2] as f64;
+        let speedup = speedup(times);
         assert!(
-            speedup > 1.8,
+            speedup > BOUND,
             "4 workers only {speedup:.2}x faster than 1 ({times:?} ms)"
         );
     }
