@@ -11756,10 +11756,10 @@ impl crate::nbvm::VmHost for Interp {
     }
 
     fn fn_realm_index(&self, f: NanBox) -> Option<usize> {
-        if self.created_realms.is_empty() {
-            return None;
-        }
-        f.as_handle().and_then(|raw| self.fn_realm_of(raw))
+        // (Only the realms past the per-slot table: the VM holds the realm,
+        // whose table it reads itself.)
+        f.as_handle()
+            .and_then(|raw| self.fn_realm.get(&raw).copied())
     }
 
     fn adopt_fn_realm(&mut self, f: NanBox, idx: usize) {

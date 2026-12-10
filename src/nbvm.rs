@@ -1809,7 +1809,10 @@ pub trait VmHost {
     /// Must not touch the realm.
     fn tag_fn_realm(&mut self, f: NanBox, idx: usize);
     /// The `$262.createRealm()` realm the function `f` was tagged with (see
-    /// [`VmHost::tag_fn_realm`]). Must not touch the realm.
+    /// [`VmHost::tag_fn_realm`]) when that realm is numbered past the
+    /// realm's per-slot table (`Realm::created_fns`, which records the
+    /// others and which the VM reads itself: [`vm_fn_realm_index`]). Must
+    /// not touch the realm.
     fn fn_realm_index(&self, f: NanBox) -> Option<usize>;
     /// Makes the fresh VM closure `f` an object of realm `idx`: tagged, and
     /// its `[[Prototype]]` that realm's `%Function.prototype%` (when it was
@@ -5759,7 +5762,7 @@ fn tag_new_fn_realm(ctx: &mut Ctx, f: Handle) {
         && running
             .as_handle()
             .is_some_and(|r| ctx.realm.is_created_fn(Handle::from_raw(r)))
-        && let Some(idx) = ctx.host.as_deref().and_then(|h| h.fn_realm_index(running))
+        && let Some(idx) = vm_fn_realm_index(ctx, running)
     {
         // A closure a `$262.createRealm()` realm's function creates belongs to
         // that realm (an activation the running realm did not follow, e.g. a
@@ -13752,7 +13755,20 @@ fn tail_call_changes_realm(ctx: &Ctx, callee: NanBox) -> bool {
         && ctx
             .host
             .as_deref()
-            .is_some_and(|h| h.fn_realm_index(callee) != h.realm_index())
+            .is_some_and(|h| vm_fn_realm_index(ctx, callee) != h.realm_index())
+}
+
+/// The created realm (`created_realms` index) the function `f` belongs to,
+/// as the VM knows it while it holds the realm: the realm's per-slot table
+/// (`Realm::created_fns`), or for a realm numbered past it the host's
+/// record ([`VmHost::fn_realm_index`]). `None` for the main realm's.
+fn vm_fn_realm_index(ctx: &Ctx, f: NanBox) -> Option<usize> {
+    let h = Handle::from_raw(f.as_handle()?);
+    match ctx.realm.fn_realm_no(h) {
+        0 => None,
+        crate::realm::Realm::FN_REALM_FAR => ctx.host.as_deref()?.fn_realm_index(f),
+        n => Some(usize::from(n) - 1),
+    }
 }
 
 /// Whether the realm's call depth is half its limit or more: where a tail
