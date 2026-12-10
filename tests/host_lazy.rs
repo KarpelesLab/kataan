@@ -126,6 +126,44 @@ fn groups_install_on_first_use() {
     assert!(d.is_loaded(Group::Process));
 }
 
+/// Timers hand out Node's `Timeout` / `Immediate` objects from the first
+/// call, without installing `process`'s Node half (and the same objects
+/// after it).
+#[test]
+fn timer_objects_without_the_process_group() {
+    let mut i = Interp::new();
+    let d = lazy::install(&mut i, true);
+    eval(
+        &mut i,
+        "function shape(t) { return [typeof t, t.constructor.name, Object.keys(t).join(),\
+           Object.getOwnPropertyNames(Object.getPrototypeOf(t)).join()].join(' | '); }",
+    );
+    let before = eval(
+        &mut i,
+        "var t = setTimeout(function () {}, 1000).unref(); var im = setImmediate(function () {});\
+         [shape(t), shape(im), typeof +t, t.hasRef(), clearTimeout(+t), t._destroyed].join('\\n')",
+    );
+    assert_eq!(
+        before,
+        "object | Timeout | _idleTimeout,_idlePrev,_idleNext,_idleStart,_onTimeout,_timerArgs,\
+         _repeat,_destroyed | constructor,refresh,unref,ref,hasRef,close\n\
+         object | Immediate | _idleNext,_idlePrev,_onImmediate,_argv,_destroyed | \
+         constructor,ref,unref,hasRef\n\
+         number\nfalse\n\ntrue"
+    );
+    assert!(!d.is_loaded(Group::Process));
+    eval(&mut i, "clearImmediate(im); process.on");
+    assert!(d.is_loaded(Group::Process));
+    let after = eval(
+        &mut i,
+        "var t2 = setTimeout(function () {}, 1000), im2 = setImmediate(function () {});\
+         clearTimeout(t2); clearImmediate(im2);\
+         [shape(t2) === shape(t), shape(im2) === shape(im),\
+          Object.getPrototypeOf(t2) === Object.getPrototypeOf(t)].join()",
+    );
+    assert_eq!(after, "true,true,true");
+}
+
 #[test]
 fn process_assignment_and_in_install_the_node_half() {
     let mut i = Interp::new();

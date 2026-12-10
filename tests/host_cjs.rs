@@ -386,6 +386,27 @@ fn abort_signal_timeout_unrefd() {
     );
 }
 
+/// Timer handles are Node's `Timeout` / `Immediate` objects from the first
+/// call, the same before and after the script touches `process`: their
+/// shape, `util.inspect`, primitive, `clearTimeout` by object / number /
+/// string, `this` in callbacks, `refresh()` of a fired timeout, the errors,
+/// and `timers/promises` / `util.promisify` over them — recorded from Node
+/// 22.13.
+#[test]
+fn timeout_objects_from_the_first_call() {
+    assert_eq!(
+        run("loop/timeout-objects.js"),
+        expected("loop/timeout-objects.js")
+    );
+}
+
+/// A script whose first statement is `setTimeout(...).unref()` (before
+/// anything touched `process`) runs, and exits without waiting for it.
+#[test]
+fn unref_as_the_first_statement() {
+    assert_eq!(run("loop/unref-first.js"), expected("loop/unref-first.js"));
+}
+
 /// The default stream `highWaterMark` (64 KiB for bytes, 16 objects), as
 /// streams, fs / net / child / http / zlib streams take it, and
 /// `setDefaultHighWaterMark`'s validation — recorded from Node 22.13.

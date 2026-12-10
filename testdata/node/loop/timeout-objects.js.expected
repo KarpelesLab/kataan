@@ -1,0 +1,71 @@
+before object | Timeout | _idleTimeout,_idlePrev,_idleNext,_idleStart,_onTimeout,_timerArgs,_repeat,_destroyed | Symbol(refed),Symbol(kHasPrimitive),Symbol(asyncId),Symbol(triggerId),Symbol(kAsyncContextFrame) | constructor,refresh,unref,ref,hasRef,close | 3
+before object | Immediate | _idleNext,_idlePrev,_onImmediate,_argv,_destroyed | Symbol(refed),Symbol(asyncId),Symbol(triggerId),Symbol(kAsyncContextFrame) | constructor,ref,unref,hasRef | 1
+interval 10 10 null 10
+primitive number true true
+refs true true false true true
+immediate refs true true false true
+lengths 5 5 4 1
+cleared true -1 null null true null
+same true true true true true string
+closed true null
+Timeout {
+  _idleTimeout: 25,
+  _idlePrev: [TimersList],
+  _idleNext: [TimersList],
+  _idleStart: N,
+  _onTimeout: [Function: named],
+  _timerArgs: [Array],
+  _repeat: null,
+  _destroyed: false,
+  [Symbol(refed)]: true,
+  [Symbol(kHasPrimitive)]: false,
+  [Symbol(asyncId)]: N,
+  [Symbol(triggerId)]: 1,
+  [Symbol(kAsyncContextFrame)]: undefined
+}
+Immediate {
+  _idleNext: null,
+  _idlePrev: null,
+  _onImmediate: [Function (anonymous)],
+  _argv: [ 'b' ],
+  _destroyed: false,
+  [Symbol(refed)]: true,
+  [Symbol(asyncId)]: N,
+  [Symbol(triggerId)]: 1,
+  [Symbol(kAsyncContextFrame)]: undefined
+}
+Timeout {
+  _idleTimeout: -1,
+  _idlePrev: null,
+  _idleNext: null,
+  _idleStart: N,
+  _onTimeout: null,
+  _timerArgs: [Array],
+  _repeat: null,
+  _destroyed: true,
+  [Symbol(refed)]: true,
+  [Symbol(kHasPrimitive)]: false,
+  [Symbol(asyncId)]: N,
+  [Symbol(triggerId)]: 1,
+  [Symbol(kAsyncContextFrame)]: undefined
+}
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received undefined
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received null
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type number (5)
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type string ('str')
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received an instance of Object
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received undefined
+untaken ran
+tp waited
+timeout this true x y false [ 'x', 'y' ]
+after fire true function 10 null null
+refreshed false true
+ran again 2 true true
+immediate this true z
+immediate after true null
+promisified
+promisified immediate
+aborted AbortError
+tick 1
+tick 2
+done
