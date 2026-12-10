@@ -2807,7 +2807,8 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   `spawn` runs alongside the program (`src/host/child.rs`: reader / writer
   / waiter threads feeding a loop source) — `stdout`/`stderr` as streams as
   data arrives, writable `stdin`, `spawn` / `exit` / `close` / `error`
-  events, `kill(signal)` (via the `kill` utility, `taskkill` on Windows),
+  events, `kill(signal)` (`kill(2)`; `taskkill` on Windows; a killed
+  child's `'exit'` / `'close'` report the signal's name),
   `ref`/`unref`, `timeout`, `signal`; `exec` / `execFile` on top of it
   (`encoding`, `maxBuffer`, `timeout` / `killSignal`, Node's error shape,
   `util.promisify` → `{ stdout, stderr }`). **Backpressure**: a pipe's
@@ -2832,14 +2833,23 @@ Node path. Verified by `tests/host_cjs.rs` against fixtures in
   `exit` listeners, flushes output), `exitCode`, `beforeExit`,
   the `exit` event on a natural finish, `emitWarning`, `hrtime`
   (+ `.bigint`), `uptime`, real `pid`, `execPath` (the running binary).
-  *No signal events*: `process.on('SIGINT' | 'SIGTERM' | 'SIGWINCH' | …)`
-  registers a listener that never fires (the default dispositions stay), so
-  `process.stdout` as a `tty.WriteStream` emits `'resize'` only when
-  `_refreshSize()` is called. Catching a signal needs `sigaction` with a
-  Rust handler (an `extern "C"` callback the kernel runs asynchronously),
-  a kind of foreign interface beyond the scoped `ioctl` / `tcgetattr`
-  calls the project allows, and std has no signal API; a size-polling
-  timer would show up as a Timeout to `async_hooks` and wake the loop.
+  **Signals** (`src/host/signals.rs`): `process.on('SIGINT' | 'SIGTERM' |
+  'SIGHUP' | 'SIGUSR2' | …)` installs the OS handler while listeners exist
+  and restores the previous disposition when the last goes (so, as in
+  Node, an unhandled SIGINT kills the process by that signal); listeners
+  get `(name, signum)`; the handle is unref'd; SIGKILL / SIGSTOP throw
+  `uv_signal_start EINVAL`; only the main thread's `process` gets
+  signals. Unix (Linux, Apple): `sigaction` with an async-signal-safe
+  handler (an atomic counter + one byte to a self-pipe) and a reader
+  thread feeding the loop. Windows: `SetConsoleCtrlHandler` (Ctrl+C →
+  SIGINT, Ctrl+Break → SIGBREAK, console close → SIGHUP). `process.kill`
+  (`kill(2)`; on Windows SIGINT / SIGTERM / SIGKILL / SIGQUIT terminate,
+  0 probes, others `ENOSYS`). TTY `process.stdout` / `stderr` refresh
+  `columns` / `rows` and emit `'resize'` on SIGWINCH. Not done: Windows
+  console resizes (no `'resize'` there), other Unixes' `sigaction`
+  layouts (listeners accepted, never fire), Node's startup reset of
+  inherited ignored dispositions, and flushing buffered stdout when an
+  unhandled signal kills the process.
   **Uncaught errors**: the engine now implements HostPromiseRejectionTracker
   (`[[PromiseIsHandled]]`, opt-in via `Interp::track_promise_rejections`),
   and the event loop hands every throw nothing caught — from the main module
