@@ -181,8 +181,6 @@ impl Realm {
             epoch_owner: crate::object::new_epoch_owner(),
             epoch_intrinsics: alloc::vec::Vec::new(),
             created_fns: self.created_fns.clone(),
-            building_fns: self.building_fns.clone(),
-            building_buf: alloc::vec::Vec::new(),
             coll_hint: self.coll_hint.clone(),
             str_special: self.str_special.clone(),
             regexp_special: self.regexp_special.clone(),

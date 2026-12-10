@@ -448,12 +448,11 @@ impl Interp {
         self.realm.multi_realm = true;
         self.realm
             .set_running_realm(crate::realm::Realm::REALM_BUILDING);
-        // (The list's storage is kept for the next realm.)
-        let buf = core::mem::take(&mut self.realm.building_buf);
-        let outer_building = self.realm.building_fns.replace(buf);
+        // (What the build allocates is told by the heap's allocation mark.)
+        let mark = self.realm.alloc_mark();
         self.install_globals();
-        let mut built_fns =
-            core::mem::replace(&mut self.realm.building_fns, outer_building).unwrap_or_default();
+        let mut built_fns = Vec::new();
+        let built_known = self.realm.functions_since(mark, &mut built_fns);
         self.release_env(held);
         if self.own_stack {
             self.drop_proto_stack();
@@ -521,20 +520,69 @@ impl Interp {
         // lets `GetPrototypeFromConstructor` pick *this* realm's intrinsic
         // default for a cross-realm `newTarget`, lets a cross-realm intrinsic
         // method throw *this* realm's `%TypeError%` (see `make_error`), and
-        // lets `ArraySpeciesCreate` recognize `realmC.[[%Array%]]`. (A
-        // function a collection during the build freed is skipped.)
-        for &raw in built_fns
-            .iter()
-            .chain(new_intrinsics.function_proto.map(Handle::to_raw).iter())
+        // lets `ArraySpeciesCreate` recognize `realmC.[[%Array%]]`.
+        if !built_known {
+            // (A collection swept during the build: its allocations are no
+            // longer told apart. Never seen — the build runs no code — but
+            // then the functions its global reaches are found by a walk.)
+            self.tag_realm_fns_by_walk(new_global_this, idx);
+        }
+        for raw in built_fns
+            .into_iter()
+            .chain(new_intrinsics.function_proto.map(Handle::to_raw))
         {
-            let h = Handle::from_raw(raw);
-            if self.realm.is_live(h) && self.is_callable(h) {
+            if self.is_callable(Handle::from_raw(raw)) {
                 self.note_fn_realm_once(raw, idx);
             }
         }
-        built_fns.clear();
-        self.realm.building_buf = built_fns;
         idx
+    }
+
+    /// Tags the callables reachable from the realm `idx`'s global object
+    /// `global` (to depth 3, through own data properties and accessor
+    /// halves) with that realm: [`create_realm_env`](Self::create_realm_env)'s
+    /// fallback when the heap cannot tell what the build allocated.
+    #[cold]
+    fn tag_realm_fns_by_walk(&mut self, global: NanBox, idx: usize) {
+        let Some(gt) = global.as_handle().map(Handle::from_raw) else {
+            return;
+        };
+        let mut visited = alloc::collections::BTreeSet::new();
+        let mut queue = alloc::vec::Vec::new();
+        queue.push((gt, 0u32));
+        visited.insert(gt.to_raw());
+        while let Some((obj, depth)) = queue.pop() {
+            if depth > 3 {
+                continue;
+            }
+            // (A native cell keeps its own properties in an auxiliary object.)
+            let mut keys = self.realm.object_all_keys(obj);
+            keys.extend(self.realm.aux_all_keys(obj));
+            for key in keys {
+                if let Some((g, s)) = self.realm.accessor(obj, &key) {
+                    for f in [g, s] {
+                        if let Some(h) = f.as_handle().map(Handle::from_raw)
+                            && self.is_callable(h)
+                        {
+                            self.note_fn_realm_once(h.to_raw(), idx);
+                        }
+                    }
+                    continue;
+                }
+                let Some(v) = self.realm.get_property(obj, &key) else {
+                    continue;
+                };
+                let Some(h) = v.as_handle().map(Handle::from_raw) else {
+                    continue;
+                };
+                if self.is_callable(h) {
+                    self.note_fn_realm_once(h.to_raw(), idx);
+                }
+                if self.is_object_value(v) && visited.insert(h.to_raw()) {
+                    queue.push((h, depth + 1));
+                }
+            }
+        }
     }
 
     pub(crate) fn create_realm(&mut self) -> Result<NanBox, ExecError> {

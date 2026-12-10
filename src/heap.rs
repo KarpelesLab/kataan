@@ -670,6 +670,40 @@ impl<T> Heap<T> {
         }
     }
 
+    /// The allocation state now, for
+    /// [`for_each_live_since`](Heap::for_each_live_since).
+    pub(crate) fn alloc_mark_now(&self) -> AllocMark {
+        self.alloc_mark()
+    }
+
+    /// Calls `f` with every live value allocated since `m` (the slots
+    /// [`pin_since`](Heap::pin_since) would pin) and its handle; `false`,
+    /// having called nothing, when a sweep ran since `m` (whose free list no
+    /// longer tells them apart).
+    pub(crate) fn for_each_live_since(&self, m: AllocMark, mut f: impl FnMut(Handle, &T)) -> bool {
+        if m.sweeps != self.pins.sweeps {
+            return false;
+        }
+        let free_end = (m.top + (self.pins.inserted - m.inserted)).min(self.free.len());
+        let indices = self.free[self.free_top.min(free_end)..free_end]
+            .iter()
+            .map(|&i| i as usize)
+            .chain(m.len..self.slots.len());
+        for index in indices {
+            let slot = &self.slots[index];
+            if let Some(v) = slot.value.as_ref() {
+                f(
+                    Handle {
+                        index: index as u32,
+                        generation: slot.generation,
+                    },
+                    v,
+                );
+            }
+        }
+        true
+    }
+
     /// Pins every live handle allocated since `m` (or since the last sweep,
     /// when one ran after `m`).
     fn pin_since(&mut self, m: AllocMark) {
