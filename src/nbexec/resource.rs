@@ -399,6 +399,13 @@ impl Interp {
         // afterwards would inherit from the child realm's prototype — so a
         // `RegExp.prototype[@@match]` installed in the parent stopped being seen.
         let saved_regexp_proto = self.regexp_proto;
+        // Nor is `regexp_ctor`, which the lean RegExp paths compare against the
+        // main realm's `%RegExp%` (left as the child's, they never applied
+        // again).
+        let saved_regexp_ctor = self.regexp_ctor;
+        // And the captured `Promise` intrinsics (`promise_fast`), which the
+        // child's `install_globals` captures afresh.
+        let saved_promise_intrinsics = self.promise_intrinsics.take();
 
         // Install a fresh global environment into a brand-new root scope. Because
         // `install_globals` allocates a fresh cell for every intrinsic, the new
@@ -431,6 +438,7 @@ impl Interp {
                 .values()
                 .copied()
                 .chain(saved_regexp_proto)
+                .chain(saved_regexp_ctor)
                 .chain(super::gc::intrinsic_handles(&saved_intrinsics))
                 .collect(),
         });
@@ -470,6 +478,8 @@ impl Interp {
         self.new_target = saved_new_target;
         self.strict = saved_strict;
         self.regexp_proto = saved_regexp_proto;
+        self.regexp_ctor = saved_regexp_ctor;
+        self.promise_intrinsics = saved_promise_intrinsics;
         self.realm.restore_intrinsics(saved_intrinsics);
 
         let fresh = CreatedRealm::new(

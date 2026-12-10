@@ -3532,15 +3532,22 @@ const GEN_PROTO_KEY: &str = "\0genproto";
 
 /// The hidden slot of a suspended VM frame's holder (a generator object, an
 /// async function's controller) naming the function it is an activation of,
-/// recorded once a second realm exists: resuming the frame re-enters that
+/// recorded once a second realm exists when it is a created realm's (none
+/// names a main-realm function): resuming the frame re-enters that
 /// function's realm (see [`enter_frame_realm`]).
 const FRAME_CALLEE: &str = "\0framefn";
 
 /// Records `callee` as the function whose suspended frame `holder` keeps
 /// (only while several realms exist — the single-realm case never switches).
 fn note_frame_callee(ctx: &mut Ctx, holder: Handle, callee: Option<NanBox>) {
+    // (Only a created realm's function: a holder that names none resumes in
+    // the main realm, and stays a plain generator object for the fast paths.)
     if ctx.realm.multi_realm
-        && let Some(c) = callee.filter(|c| c.as_handle().is_some())
+        && let Some(c) = callee.filter(|c| {
+            c.as_handle().is_some_and(|h| {
+                ctx.realm.in_created_realm || ctx.realm.is_created_fn(Handle::from_raw(h))
+            })
+        })
     {
         ctx.realm.set_hidden_property(holder, FRAME_CALLEE, c);
     }
@@ -3558,7 +3565,12 @@ fn enter_frame_realm(host: &mut dyn VmHost, holder: NanBox) -> bool {
         let h = Handle::from_raw(h);
         match realm.vm_frame(h) {
             Some(f) => Some(f.callee).filter(|c| c.as_handle().is_some()),
-            None => realm.get_property(h, FRAME_CALLEE),
+            // (None recorded: a main-realm function's frame.)
+            None => Some(
+                realm
+                    .get_property(h, FRAME_CALLEE)
+                    .unwrap_or(NanBox::undefined()),
+            ),
         }
     });
     // (Running in the main realm, a function no created realm owns is the

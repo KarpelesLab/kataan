@@ -1998,6 +1998,13 @@ impl Interp {
         if self.fn_realm.is_empty() {
             return None;
         }
+        // A function cell (never a bound function object or a proxy) is its
+        // own realm's: one no created realm owns is the main realm's.
+        if !self.realm.is_created_fn(f)
+            && (self.realm.is_callable_cell(f) || self.realm.is_vm_function(f))
+        {
+            return None;
+        }
         if let Some(target) = self.realm.get_property(f, BOUND_TARGET)
             && let Some(th) = target.as_handle().map(Handle::from_raw)
         {
