@@ -110,7 +110,7 @@ fn try_run_unframed(
     let replace_ok = ctx.realm.is_vm_function(rh)
         || (ctx.realm.is_string_handle(rh) && ctx.realm.typeof_is_string(rh));
     let recv_h = Handle::from_raw(recv.as_handle()?);
-    if ctx.realm.multi_realm
+    if ctx.realm.in_created_realm
         || !ctx.realm.is_string_handle(recv_h)
         || !ctx.realm.typeof_is_string(recv_h)
         || ctx

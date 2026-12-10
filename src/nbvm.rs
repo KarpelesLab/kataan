@@ -3561,6 +3561,16 @@ fn enter_frame_realm(host: &mut dyn VmHost, holder: NanBox) -> bool {
             None => realm.get_property(h, FRAME_CALLEE),
         }
     });
+    // (Running in the main realm, a function no created realm owns is the
+    // main realm's: nothing to enter, and no lookup.)
+    let realm = host.realm_slot();
+    if !realm.in_created_realm
+        && callee
+            .and_then(|c| c.as_handle())
+            .is_none_or(|c| !realm.is_created_fn(Handle::from_raw(c)))
+    {
+        return false;
+    }
     callee.is_some_and(|c| host.enter_fn_realm(c))
 }
 
@@ -3999,7 +4009,7 @@ fn settle_unwatched(ctx: &mut Ctx, p: NanBox, v: NanBox) -> bool {
 /// host while one realm exists (as the host's `new_promise` makes it).
 #[inline]
 fn vm_new_promise(ctx: &mut Ctx) -> Option<NanBox> {
-    if !ctx.realm.multi_realm
+    if !ctx.realm.in_created_realm
         && crate::nbexec::promise::await_settle_on()
         && let Some(proto) = ctx.realm.promise_proto_intrinsic()
     {
@@ -4089,7 +4099,7 @@ fn next_batch_resume(
     ctx: &mut Ctx,
     table: &FnTable,
 ) -> Option<(Handle, Option<Handle>, bool, NanBox)> {
-    if ctx.realm.multi_realm || !ctx.microtasks.is_empty() {
+    if ctx.realm.in_created_realm || !ctx.microtasks.is_empty() {
         return None;
     }
     // (The collecting event loop collects between jobs: a batch ends once a
@@ -4114,12 +4124,15 @@ fn next_batch_resume(
             (target, fulfilled)
         }
     };
+    // (A frame of the running realm's function: one of another realm
+    // resumes in its own, by the general path.)
+    let home = |id: usize| table.get(id).map(|p| p.tier.home());
     let agen = match ctx.realm.vm_frame(target) {
-        Some(f) if (f.func as usize) < table.len() => None,
+        Some(f) if home(f.func as usize) == Some(ctx.realm.running_realm) => None,
         Some(_) => return None,
         None => {
             let st = agen_state(ctx, NanBox::handle(target.to_raw())).ok()?;
-            if st.id >= table.len() {
+            if home(st.id) != Some(ctx.realm.running_realm) {
                 return None;
             }
             Some(st.state)
@@ -4394,7 +4407,7 @@ fn resume_async_general(
 /// the only job, which the loop would run next: its value (`Some`), for the
 /// caller to resume with in place. `None` otherwise: the ordinary await.
 fn await_settled_now(ctx: &mut Ctx, table: &FnTable, v: NanBox) -> Option<NanBox> {
-    if ctx.realm.multi_realm || !ctx.microtasks.is_empty() {
+    if ctx.realm.in_created_realm || !ctx.microtasks.is_empty() {
         return None;
     }
     let host = ctx.host.as_deref()?;
@@ -4838,18 +4851,23 @@ fn agen_direct_next(
     it: NanBox,
     nx: NanBox,
 ) -> Option<Result<NanBox, VmError>> {
+    let nh = Handle::from_raw(nx.as_handle()?);
     if ctx.host.is_none()
-        || ctx.realm.multi_realm
-        || ctx.realm.native_at(Handle::from_raw(nx.as_handle()?))
-            != Some(crate::nbexec::N_ASYNC_GEN_NEXT)
+        || !ctx.realm.realm_fast_for(nh)
+        || ctx.realm.native_at(nh) != Some(crate::nbexec::N_ASYNC_GEN_NEXT)
         || ctx.call_depth >= ctx.realm.limits.max_call_depth
         || ctx.realm.vm_total_depth >= ctx.realm.limits.max_call_depth
         || crate::stack::exhausted()
     {
         return None;
     }
+    // (A generator of the running realm's function: one of another realm
+    // runs in its own, by the general path.)
     let st = agen_state(ctx, it).ok()?;
-    if st.id >= funcs.len() {
+    if funcs
+        .get(st.id)
+        .is_none_or(|p| p.tier.home() != ctx.realm.running_realm)
+    {
         return None;
     }
     // The calling frame is published, as a sync generator's direct resume
@@ -5720,7 +5738,13 @@ fn tag_new_fn_realm(ctx: &mut Ctx, f: Handle) {
         && let Some(h) = ctx.host.as_deref_mut()
     {
         h.tag_fn_realm(NanBox::handle(f.to_raw()), idx);
+        // (The host's own realm slot is a stand-in while the VM holds the
+        // realm: the main realm's fast paths read this one.)
+        ctx.realm.note_created_fn(f.to_raw());
     } else if let Some(running) = ctx.realm.vm_callee_stack.last().copied()
+        && running
+            .as_handle()
+            .is_some_and(|r| ctx.realm.is_created_fn(Handle::from_raw(r)))
         && let Some(idx) = ctx.host.as_deref().and_then(|h| h.fn_realm_index(running))
     {
         // A closure a `$262.createRealm()` realm's function creates belongs to
@@ -6476,12 +6500,15 @@ impl TierState {
 /// A function's persistent tier state (its activation count, optimized body,
 /// inline caches and native code), private to the VM. Cloning a [`FnProto`] gives the copy a fresh, cold slot: a copy may be
 /// edited before it runs, so it must not inherit the original's optimized body.
+/// (It keeps the function's home realm: see [`TierSlot::home`].)
 #[derive(Default)]
-pub struct TierSlot(core::cell::RefCell<TierState>);
+pub struct TierSlot(core::cell::RefCell<TierState>, core::cell::Cell<u32>);
 
 impl Clone for TierSlot {
     fn clone(&self) -> Self {
-        Self::default()
+        let t = Self::default();
+        t.1.set(self.1.get());
+        t
     }
 }
 
@@ -6492,6 +6519,21 @@ impl core::fmt::Debug for TierSlot {
 }
 
 impl TierSlot {
+    /// The function's home realm (`Realm::running_realm`'s numbering): the
+    /// realm its code was installed in, which every closure of it belongs
+    /// to and every activation of it runs in. Compiled code calls or inlines
+    /// a function only from code of the same home realm (a call between two
+    /// realms switches realms, which only the general path does).
+    #[must_use]
+    pub fn home(&self) -> u32 {
+        self.1.get()
+    }
+
+    /// Sets [`home`](Self::home).
+    pub fn set_home(&self, realm: u32) {
+        self.1.set(realm);
+    }
+
     /// Whether the function tiered up (has an optimized body).
     #[cfg_attr(not(jit_native), allow(dead_code))]
     fn has_body(&self) -> bool {
@@ -6866,7 +6908,14 @@ fn call_with(
     // realm exists): what the host does on this function's behalf — the
     // errors it raises, a revoked proxy's `TypeError`, its global lookups —
     // belongs to the function's realm.
+    // (Running in the main realm, a callee no created realm owns is the
+    // main realm's: no switch, and no lookup.)
     let entered_realm = ctx.realm.multi_realm
+        && ctx.pending_callee.is_some_and(|c| {
+            ctx.realm.in_created_realm
+                || c.as_handle()
+                    .is_some_and(|h| ctx.realm.is_created_fn(Handle::from_raw(h)))
+        })
         && ctx
             .pending_callee
             .filter(|c| c.as_handle().is_some())
@@ -12026,15 +12075,15 @@ fn run_frame_at_ic(
             }
             Op::BindThis { this } => {
                 let t = regs[*this as usize];
-                // Fast path, no host round trip. With a single realm, the
-                // callee's realm is the only one, so `OrdinaryCallBindThis` binds
-                // an `undefined`/`null` this to the host's global `this` (which
-                // `global_this_of` returns whenever `created_realms` is empty, and
-                // `multi_realm` is set before the first one is created). An
-                // object this is already its own `ToObject`.
+                // Fast path, no host round trip. Running in the main realm, the
+                // callee is the main realm's (activations follow realms), so
+                // `OrdinaryCallBindThis` binds an `undefined`/`null` this to
+                // the main global `this` (which `global_this_of` returns for an
+                // untagged callee). An object this is already its own
+                // `ToObject`.
                 if let Some(h) = ctx.host.as_deref() {
                     if t.is_undefined() || t.is_null() {
-                        if !ctx.realm.multi_realm {
+                        if !ctx.realm.in_created_realm {
                             regs[*this as usize] = h.global_this();
                             continue;
                         }
@@ -13648,6 +13697,10 @@ fn run_frame_at_ic(
 /// test while only one realm exists.
 fn tail_call_changes_realm(ctx: &Ctx, callee: NanBox) -> bool {
     ctx.realm.multi_realm
+        && (ctx.realm.in_created_realm
+            || callee
+                .as_handle()
+                .is_some_and(|h| ctx.realm.is_created_fn(Handle::from_raw(h))))
         && ctx
             .host
             .as_deref()
@@ -14777,7 +14830,7 @@ fn bound_vm_target(
 ) -> Option<(NanBox, NanBox, ArgBuf)> {
     use crate::nbexec::{BOUND_ARGS, BOUND_TARGET, BOUND_THIS};
     let h = Handle::from_raw(f.as_handle()?);
-    if realm.multi_realm {
+    if !realm.realm_fast_for(h) {
         return None;
     }
     // By slot in the learned layout, else by name (learning the layout).

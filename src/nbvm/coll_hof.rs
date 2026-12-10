@@ -53,7 +53,7 @@ fn for_each_unframed(
     args: &[NanBox],
 ) -> Option<Result<NanBox, VmError>> {
     let cb = args.first().copied()?;
-    if ctx.realm.multi_realm
+    if ctx.realm.in_created_realm
         || ctx.realm.collection_is_set(h) != Some(set)
         || ctx.realm.collection_is_weak(h)
         || !cb

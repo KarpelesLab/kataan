@@ -62,7 +62,7 @@ fn candidate(ctx: &Ctx, v: NanBox) -> bool {
         let h = Handle::from_raw(h);
         ctx.realm.to_prim_receiver(h)
             && ctx.host.is_some()
-            && !ctx.realm.multi_realm
+            && !ctx.realm.in_created_realm
             && !ctx.realm.is_host_exotic(h)
     })
 }

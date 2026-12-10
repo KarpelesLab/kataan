@@ -7583,7 +7583,7 @@ impl Interp {
                 .map(Handle::from_raw)
                 .and_then(|ch| self.get_function_realm(ch))
             {
-                self.fn_realm.insert(h.to_raw(), idx);
+                self.note_fn_realm(h.to_raw(), idx);
             }
         }
         Ok(f)
@@ -10681,7 +10681,7 @@ impl crate::nbvm::VmHost for Interp {
     ) -> Result<NanBox, crate::nbvm::HostError> {
         // With one realm there is none to enter, and the general call would
         // reach this same dispatch through its by-id chain.
-        if self.created_realms.is_empty()
+        if self.in_main_realm(Some(method))
             && let Some(name) = method
                 .as_handle()
                 .and_then(|m| self.realm.bound_native_at(Handle::from_raw(m)))
@@ -10710,7 +10710,7 @@ impl crate::nbvm::VmHost for Interp {
         all: bool,
     ) -> Option<Result<crate::nbvm::ReplaceStep, crate::nbvm::HostError>> {
         #[cfg(feature = "regex")]
-        if self.created_realms.is_empty() {
+        if self.in_main_realm(None) {
             return Some(
                 self.string_replace_planned(recv, search, replace, all)
                     .map_err(exec_to_host),
@@ -10728,7 +10728,7 @@ impl crate::nbvm::VmHost for Interp {
         func: bool,
     ) -> Option<Result<crate::nbvm::ReplaceStep, crate::nbvm::HostError>> {
         #[cfg(feature = "regex")]
-        if self.created_realms.is_empty() {
+        if self.in_main_realm(None) {
             let h = Handle::from_raw(search.as_handle()?);
             if !self.regexp_pristine(h, regexp::NEED_EXEC | regexp::NEED_REPLACE) {
                 return None;
@@ -11740,6 +11740,8 @@ impl crate::nbvm::VmHost for Interp {
     }
 
     fn tag_fn_realm(&mut self, f: NanBox, idx: usize) {
+        // (Called while the VM holds the realm: the caller notes the
+        // function in the realm's `created_fns`.)
         if let Some(raw) = f.as_handle() {
             self.fn_realm.insert(raw, idx);
         }
@@ -11757,7 +11759,7 @@ impl crate::nbvm::VmHost for Interp {
         let Some(h) = f.as_handle().map(Handle::from_raw) else {
             return;
         };
-        self.fn_realm.insert(h.to_raw(), idx);
+        self.note_fn_realm(h.to_raw(), idx);
         let cur = self.realm_function_prototype(self.cur_realm);
         if self.realm.object_proto(h) == cur
             && let Some(p) = self.realm_function_prototype(Some(idx))
@@ -11912,7 +11914,9 @@ impl crate::nbvm::VmHost for Interp {
         } else {
             callee
                 .as_handle()
-                .and_then(|h| self.get_function_realm(Handle::from_raw(h)))
+                .map(Handle::from_raw)
+                .filter(|&h| !self.realm.is_vm_function(h) || self.realm.is_created_fn(h))
+                .and_then(|h| self.get_function_realm(h))
         };
         let guard = self.enter_realm(realm);
         let g = self.global_scope.clone();

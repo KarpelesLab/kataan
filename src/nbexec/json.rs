@@ -115,7 +115,7 @@ impl Interp {
             }
             let args = [kb, value];
             let holder = NanBox::handle(holder.to_raw());
-            if cx.reviver_vm && self.created_realms.is_empty() {
+            if cx.reviver_vm && self.in_main_realm(Some(reviver)) {
                 return self.call_vm_cb(reviver, holder, &args);
             }
             return self.call_cb(reviver, holder, &args);
@@ -145,7 +145,7 @@ impl Interp {
         }
         let args = [kb, value, NanBox::handle(context.to_raw())];
         let holder = NanBox::handle(holder.to_raw());
-        if cx.reviver_vm && self.created_realms.is_empty() {
+        if cx.reviver_vm && self.in_main_realm(Some(reviver)) {
             return self.call_vm_cb(reviver, holder, &args);
         }
         self.call_cb(reviver, holder, &args)

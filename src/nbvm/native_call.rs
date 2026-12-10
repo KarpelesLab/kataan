@@ -394,11 +394,16 @@ pub(super) fn is_set_add(realm: &Realm, v: NanBox) -> bool {
     matches!(classify(realm, v), FastOp::SetAdd)
 }
 
-/// The function cell `v` as one of the built-ins served here.
+/// The function cell `v` as one of the built-ins served here. (A created
+/// realm's built-in is none: what it makes and throws is its realm's, which
+/// only the general path, entering that realm, gives.)
 fn classify(realm: &Realm, v: NanBox) -> FastOp {
     let Some(f) = v.as_handle().map(Handle::from_raw) else {
         return FastOp::None;
     };
+    if realm.is_created_fn(f) {
+        return FastOp::None;
+    }
     match realm.native_at(f) {
         Some(N_OBJ_PROTO_HASOWN) => return FastOp::ObjHasOwn,
         Some(N_ARRAY_IS_ARRAY) => return FastOp::ArrayIsArray,
@@ -860,7 +865,7 @@ pub(super) fn try_call(
     cache: &mut PropertyCache,
     from_jit: bool,
 ) -> Option<Result<NanBox, VmError>> {
-    if ctx.host.is_none() || ctx.realm.multi_realm {
+    if ctx.host.is_none() || ctx.realm.in_created_realm {
         return None;
     }
     // A generator's `next` / `throw` / `return`: proved by the generator's
@@ -1226,7 +1231,7 @@ pub(super) fn str_call(
     let lent = code & STR_CALL_LENT != 0;
     let op = str_call_op(code & !STR_CALL_LENT)?;
     let h = Handle::from_raw(recv.as_handle()?);
-    if ctx.host.is_none() || ctx.realm.multi_realm || args.len() > 2 {
+    if ctx.host.is_none() || ctx.realm.in_created_realm || args.len() > 2 {
         return None;
     }
     if matches!(op, FastOp::StrCharCodeAt | FastOp::StrCodePointAt)
@@ -1446,7 +1451,7 @@ pub(super) fn try_coll_inline(
         other => (other.coll_op()?, false),
     };
     let h = Handle::from_raw(recv.as_handle()?);
-    if ctx.host.is_none() || ctx.realm.multi_realm {
+    if ctx.host.is_none() || ctx.realm.in_created_realm {
         return None;
     }
     let arg = |i: usize| {
@@ -1487,7 +1492,7 @@ pub(super) fn try_call_got(
     args: &[Reg],
     cache: &mut PropertyCache,
 ) -> Option<Result<NanBox, VmError>> {
-    if ctx.host.is_none() || ctx.realm.multi_realm || method.as_handle().is_none() {
+    if ctx.host.is_none() || ctx.realm.in_created_realm || method.as_handle().is_none() {
         return None;
     }
     let (h, prim) = match recv.as_handle() {
@@ -1553,7 +1558,7 @@ pub(super) fn try_get_coll(ctx: &Ctx, recv: NanBox, cache: &PropertyCache) -> Op
     let site = cache.native.as_deref()?;
     site.op.coll_op()?;
     let h = Handle::from_raw(recv.as_handle()?);
-    if ctx.host.is_none() || ctx.realm.multi_realm {
+    if ctx.host.is_none() || ctx.realm.in_created_realm {
         return None;
     }
     ctx.realm
@@ -1568,7 +1573,7 @@ pub(super) fn try_get_general(
     key: &str,
     cache: &mut PropertyCache,
 ) -> Option<NanBox> {
-    if ctx.host.is_none() || ctx.realm.multi_realm {
+    if ctx.host.is_none() || ctx.realm.in_created_realm {
         return None;
     }
     let (h, prim) = match recv.as_handle() {
@@ -1688,7 +1693,7 @@ fn promise_resolve_lean_on() -> bool {
 /// nothing callable, so the promise is fulfilled with `x`.
 fn promise_resolve_fast(ctx: &mut Ctx, h: Handle, x: NanBox) -> Option<NanBox> {
     if !promise_resolve_lean_on()
-        || ctx.realm.multi_realm
+        || !ctx.realm.realm_fast_for(h)
         || ctx.realm.native_at(h) != Some(crate::nbexec::N_PROMISE)
     {
         return None;
@@ -1829,7 +1834,7 @@ fn split_by_regexp(
     limit: NanBox,
 ) -> Option<Result<NanBox, VmError>> {
     let r = sep.as_handle()?;
-    if ctx.realm.multi_realm
+    if ctx.realm.in_created_realm
         || ctx.realm.regexp_flags(Handle::from_raw(r)).is_none()
         || !ctx.realm.is_string_handle(h)
         || !ctx.realm.typeof_is_string(h)
@@ -2000,7 +2005,7 @@ fn run_op(
     // A string matched against a RegExp the host can match in one step.
     if matches!(op, FastOp::StrMatch) {
         let rx = arg(0);
-        if !ctx.realm.multi_realm
+        if !ctx.realm.in_created_realm
             && ctx.realm.is_string_handle(h)
             && ctx.realm.typeof_is_string(h)
             && rx
@@ -2023,7 +2028,7 @@ fn run_op(
     // second call.
     if matches!(op, FastOp::StrSearch) {
         let rx = arg(0);
-        if !ctx.realm.multi_realm
+        if !ctx.realm.in_created_realm
             && ctx.realm.is_string_handle(h)
             && ctx.realm.typeof_is_string(h)
             && rx
@@ -2431,7 +2436,7 @@ fn run_op(
             // runs nothing, and each value's CreateDataPropertyOrThrow on the
             // fresh array is an append — so the result is a copy of the
             // elements. Anything else is the host's.
-            if realm.multi_realm
+            if !realm.realm_fast_for(h)
                 || !arg(1).is_undefined()
                 || realm.native_at(h) != Some(crate::nbexec::N_BASE_ARRAY)
             {
@@ -3396,7 +3401,7 @@ pub(super) fn try_call_value(realm: &mut Realm, f: NanBox, args: &[NanBox]) -> O
         N_BIGINT, N_BOOLEAN, N_IS_FINITE, N_IS_NAN, N_NUMBER, N_PARSE_FLOAT, N_PARSE_INT, N_STRING,
     };
     let id = realm.native_at(Handle::from_raw(f.as_handle()?))?;
-    if realm.multi_realm {
+    if realm.in_created_realm {
         return None;
     }
     let a0 = args.first().copied().unwrap_or(NanBox::undefined());
@@ -3578,7 +3583,7 @@ fn fn_bind(
     bound: alloc::vec::Vec<NanBox>,
 ) -> Option<NanBox> {
     use crate::nbexec::{BOUND_ARGS, BOUND_TARGET, BOUND_THIS};
-    if realm.multi_realm || !realm.is_vm_function(t) || realm.proxy_at(t).is_some() {
+    if realm.in_created_realm || !realm.is_vm_function(t) || realm.proxy_at(t).is_some() {
         return None;
     }
     // `HasOwnProperty(Target, "length")` and `Get(Target, "length")`, and

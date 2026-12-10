@@ -60,7 +60,7 @@ impl Realm {
     #[inline]
     fn inst_memo_hit(&self, f: Handle, way: usize) -> Option<NanBox> {
         let w = &self.inst_memo.ways[way];
-        if w.f != f.to_raw() || self.multi_realm || !self.is_plain_fn_cell(f) {
+        if w.f != f.to_raw() || self.in_created_realm || !self.is_plain_fn_cell(f) {
             return None;
         }
         let aux = *self.aux_props.get(&f.to_raw())?;

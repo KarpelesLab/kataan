@@ -112,7 +112,7 @@ impl Interp {
         // body that realm's `%GeneratorPrototype%` / globals (CreateDynamicFunction
         // step 19 `realmF`). Untagged (main realm) leaves the fast path untouched.
         if let Some(idx) = self.cur_realm {
-            self.fn_realm.insert(gf.to_raw(), idx);
+            self.note_fn_realm(gf.to_raw(), idx);
         }
         self.install_fn_name_length(gf, "GeneratorFunction", 1);
         self.realm
@@ -182,7 +182,7 @@ impl Interp {
         // `GetFunctionRealm` tagging (see `%GeneratorFunction%`): a lazily-built
         // `%AsyncFunction%` belongs to the realm it was built in.
         if let Some(idx) = self.cur_realm {
-            self.fn_realm.insert(af.to_raw(), idx);
+            self.note_fn_realm(af.to_raw(), idx);
         }
         self.install_fn_name_length(af, "AsyncFunction", 1);
         self.realm
@@ -338,7 +338,7 @@ impl Interp {
         // `GetFunctionRealm` tagging (see `%GeneratorFunction%`): a lazily-built
         // `%AsyncGeneratorFunction%` belongs to the realm it was built in.
         if let Some(idx) = self.cur_realm {
-            self.fn_realm.insert(agf.to_raw(), idx);
+            self.note_fn_realm(agf.to_raw(), idx);
         }
         self.install_fn_name_length(agf, "AsyncGeneratorFunction", 1);
         self.realm

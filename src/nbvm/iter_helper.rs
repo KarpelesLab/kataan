@@ -62,8 +62,10 @@ struct Level {
 }
 
 fn is_native(realm: &Realm, v: NanBox, id: u16) -> bool {
-    v.as_handle()
-        .is_some_and(|h| realm.native_at(Handle::from_raw(h)) == Some(id))
+    v.as_handle().map(Handle::from_raw).is_some_and(|h| {
+        // (A created realm's built-in makes its realm's objects: the host's.)
+        !realm.is_created_fn(h) && realm.native_at(h) == Some(id)
+    })
 }
 
 /// Whether `f` is a VM function this module calls itself (not a class
@@ -263,7 +265,7 @@ fn helper_of_at(
     next: NanBox,
     depth: u32,
 ) -> Option<(Handle, Level)> {
-    if !enabled() || ctx.host.is_none() || ctx.realm.multi_realm || depth > 16 {
+    if !enabled() || ctx.host.is_none() || ctx.realm.in_created_realm || depth > 16 {
         return None;
     }
     if !is_native(&ctx.realm, next, N_ITER_HELPER_NEXT) {
@@ -525,7 +527,7 @@ pub(super) fn consume(
     op: Consume,
     args: &[NanBox],
 ) -> Option<Result<NanBox, VmError>> {
-    if !enabled() || ctx.host.is_none() || ctx.realm.multi_realm {
+    if !enabled() || ctx.host.is_none() || ctx.realm.in_created_realm {
         return None;
     }
     let th = Handle::from_raw(this.as_handle()?);

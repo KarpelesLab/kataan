@@ -77,6 +77,22 @@ pub(super) fn osr_threshold() -> u32 {
 /// interpreter does).
 const POLL_INTERVAL: u64 = 1024;
 
+/// [`POLL_INTERVAL`] once several realms exist: a dead realm is freed only
+/// by a collection, and a loop making realms in built-ins (`new
+/// ShadowRealm()`, `vm.createContext`) reaches no other safepoint, so its
+/// polls come often enough that few realms wait (the poll's inline test is
+/// a few loads when nothing is due).
+const REALM_POLL_INTERVAL: u64 = 32;
+
+/// Points [`TierRuntime::poll_interval`] at the interval for the realm's
+/// state (see [`REALM_POLL_INTERVAL`]).
+#[inline]
+fn refresh_poll_interval(ctx: &mut Ctx) {
+    if ctx.realm.multi_realm && ctx.jit_rt.poll_interval > REALM_POLL_INTERVAL {
+        ctx.jit_rt.poll_interval = REALM_POLL_INTERVAL;
+    }
+}
+
 /// The generic tier's per-context runtime state.
 pub(super) struct TierRuntime {
     /// The exception-handler stacks of the running compiled activations: one
@@ -582,6 +598,7 @@ fn run_compiled_at(
     exitable: bool,
     keep: bool,
 ) -> Option<Result<FrameExit, VmError>> {
+    refresh_poll_interval(ctx);
     let saved = ctx.jit_funcs.replace(funcs as *const [FnProto]);
     let outer_base = ctx.jit_rt.base;
     let base = ctx.jit_rt.handlers.len();
@@ -2072,7 +2089,7 @@ pub(crate) fn jit_helper_instance_of(
 /// the stamp, while the value at the address is read live. Nothing in a
 /// multi-realm run (which `instance_of_fast`'s memo does not serve either).
 fn instance_of_memo_fill(realm: &mut crate::realm::Realm, f: NanBox, memo: u64) {
-    if realm.multi_realm {
+    if realm.in_created_realm {
         return;
     }
     let Some(fh) = f.as_handle().map(Handle::from_raw) else {
@@ -3629,7 +3646,7 @@ pub(crate) fn jit_helper_exec_op(
         Op::BindThis { this } => {
             let t = regs[*this as usize];
             match ctx.host.as_deref() {
-                Some(h) if (t.is_undefined() || t.is_null()) && !ctx.realm.multi_realm => {
+                Some(h) if (t.is_undefined() || t.is_null()) && !ctx.realm.in_created_realm => {
                     regs[*this as usize] = h.global_this();
                     Some(Ok(()))
                 }
@@ -3986,7 +4003,9 @@ pub(super) fn call_compiled_with(
     let (fid, _) = ctx.realm.vm_function(handle)?;
     let id = fid as usize;
     let proto = funcs.get(id)?;
-    if ctx.realm.multi_realm || ctx.call_depth == 0 {
+    // (A callee of another realm is entered by the general call, which
+    // switches realms.)
+    if proto.tier.home() != ctx.realm.running_realm || ctx.call_depth == 0 {
         return None;
     }
     let rest = proto.rest_from;
@@ -4178,7 +4197,7 @@ pub(super) fn call_hosted(
     let handle = Handle::from_raw(callee.as_handle()?);
     let (fid, caps) = ctx.realm.vm_function(handle)?;
     let proto = funcs.get(fid as usize)?;
-    if ctx.realm.multi_realm || caps.len() < proto.n_captures {
+    if proto.tier.home() != ctx.realm.running_realm || caps.len() < proto.n_captures {
         return None;
     }
     let caps = caps.as_ptr();
@@ -4356,7 +4375,10 @@ impl DirectCallee {
     /// The direct call of the VM closure `callee` (function `id`), when its
     /// compiled body has a native-call entry right now.
     pub(super) fn new(ctx: &mut Ctx, proto: &FnProto, id: usize) -> Option<Self> {
-        if ctx.realm.multi_realm || ctx.call_depth == 0 || unboxed_target(proto).is_some() {
+        if proto.tier.home() != ctx.realm.running_realm
+            || ctx.call_depth == 0
+            || unboxed_target(proto).is_some()
+        {
             return None;
         }
         let jit = direct_jit(ctx, proto, id)?;
@@ -4459,7 +4481,7 @@ impl CompiledCallback {
         let (fid, _) = ctx.realm.vm_function(handle)?;
         let id = fid as usize;
         let proto = funcs.get(id)?;
-        if ctx.realm.multi_realm || ctx.call_depth == 0 {
+        if proto.tier.home() != ctx.realm.running_realm || ctx.call_depth == 0 {
             return None;
         }
         let jit = direct_jit(ctx, proto, id)?;
@@ -4998,7 +5020,7 @@ pub(crate) fn jit_helper_hof_call(
     // SAFETY: see the function contract.
     #[allow(unsafe_code)]
     let ctx = unsafe { &mut *(ctx_raw as *mut Ctx) };
-    if ctx.host.is_none() || ctx.realm.multi_realm {
+    if ctx.host.is_none() || ctx.realm.in_created_realm {
         return 1;
     }
     // SAFETY: the activation's register file, live and unaliased here.
@@ -5352,7 +5374,7 @@ fn gen_call(
     #[allow(unsafe_code)]
     let cache = unsafe { &*cache.cast::<crate::ic::PropertyCache>() };
     let r = match super::native_call::gen_resume_site(cache) {
-        Some((0, method)) if ctx.host.is_some() && !ctx.realm.multi_realm => {
+        Some((0, method)) if ctx.host.is_some() && !ctx.realm.in_created_realm => {
             // SAFETY: `jit_funcs` outlives this call (borrowed down the call tree).
             #[allow(unsafe_code)]
             let funcs = unsafe {
@@ -6009,7 +6031,9 @@ fn fill_call_site_or_gen(ctx: &mut Ctx, callee: NanBox, site: &mut CallSite) -> 
     if proto.is_generator {
         return true;
     }
-    if n_caps < proto.n_captures {
+    // (A callee of another realm is entered by the general path, which
+    // switches realms.)
+    if n_caps < proto.n_captures || proto.tier.home() != ctx.realm.running_realm {
         return false;
     }
     let Some(jit) = direct_jit(ctx, proto, id) else {
@@ -6340,6 +6364,7 @@ fn fill_construct_site(ctx: &mut Ctx, ctor: NanBox, site: &mut CallSite) {
     };
     if let Some(proto) = funcs.get(fid as usize)
         && n_caps >= proto.n_captures
+        && proto.tier.home() == ctx.realm.running_realm
         && let Some(jit) = construct_target(proto)
         && let Some(target) = jit.call_target(u64::from(fid) | ((n_caps as u64) << 32), site)
         && jit.n_regs() >= proto.n_regs
@@ -7017,7 +7042,9 @@ pub(super) fn call_layout() -> crate::jit::CallLayout {
         hl: i(offset_of!(crate::realm::Realm, vm_mark)),
         max_depth: i(offset_of!(crate::realm::Realm, limits)
             + offset_of!(crate::limits::Limits, max_call_depth)),
-        multi_realm: i(offset_of!(crate::realm::Realm, multi_realm)),
+        // (The guard of the main realm's fast paths: the running realm is a
+        // created one.)
+        multi_realm: i(offset_of!(crate::realm::Realm, in_created_realm)),
         str_special: i(offset_of!(crate::realm::Realm, str_special)),
         callee_len: i(offset_of!(crate::realm::Realm, vm_mark)),
         hosted: i(offset_of!(Ctx<'static>, jit_rt) + offset_of!(TierRuntime, hosted)),
@@ -7340,6 +7367,7 @@ pub(crate) fn jit_helper_backedge(
             .as_ref()
             .is_some_and(crate::interrupt::Interrupt::is_tripped)
     {
+        refresh_poll_interval(ctx);
         return ctx.jit_rt.poll_interval;
     }
     #[allow(unsafe_code)]
@@ -7825,6 +7853,14 @@ fn inline_candidate_key(
     }
     let proto = funcs.get(fid)?;
     if !crate::jit::inline::callee_ok(proto) && !crate::jit::inline::construct_ok(proto) {
+        return None;
+    }
+    // (Only a function of the caller's own realm runs spliced into its body:
+    // a call into another realm switches realms.)
+    if funcs
+        .get(caller)
+        .is_none_or(|c| c.tier.home() != proto.tier.home())
+    {
         return None;
     }
     let (mut warm, demote, kinds) = match proto.tier.jit() {

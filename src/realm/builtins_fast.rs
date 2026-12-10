@@ -415,7 +415,7 @@ impl Realm {
         let Some((proto, epoch, keys, swaps)) = &self.regexp_proof_mirror else {
             return false;
         };
-        !self.multi_realm
+        !self.in_created_realm
             && *swaps == self.cell_swap_count()
             && self.plain_regexp_default_proto(handle) == Some(*proto)
             && self.own_data_epoch_hold(*proto, *epoch, keys, need)

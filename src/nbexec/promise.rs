@@ -131,7 +131,7 @@ impl Interp {
     /// The captured [`PromiseIntrinsics`], while only the main realm exists
     /// (each realm has a `Promise` of its own).
     fn promise_fast(&self) -> Option<&PromiseIntrinsics> {
-        if !self.created_realms.is_empty() || self.realm.multi_realm {
+        if !self.in_main_realm(None) {
             return None;
         }
         self.promise_intrinsics.as_ref()
@@ -579,7 +579,7 @@ impl Interp {
             };
             // (With a single realm, its `Promise` constructor is the only
             // function cell of that native.)
-            if !self.realm.multi_realm
+            if self.in_main_realm(Some(ctor))
                 && ctor
                     .as_handle()
                     .and_then(|c| self.realm.native_at(Handle::from_raw(c)))
@@ -1624,7 +1624,7 @@ impl Interp {
         state: Handle,
         value: NanBox,
     ) -> Option<Result<NanBox, ExecError>> {
-        if self.realm.multi_realm || !self.created_realms.is_empty() {
+        if !self.in_main_realm(None) {
             return None;
         }
         Some(match id {

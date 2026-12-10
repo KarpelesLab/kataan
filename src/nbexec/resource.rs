@@ -434,6 +434,12 @@ impl Interp {
                 .chain(super::gc::intrinsic_handles(&saved_intrinsics))
                 .collect(),
         });
+        // From now on bytecode-VM host calls check whose realm they run in;
+        // and while the realm is built its own code runs on the general
+        // paths (it is no realm the main realm's fast paths know).
+        self.realm.multi_realm = true;
+        self.realm
+            .set_running_realm(crate::realm::Realm::REALM_BUILDING);
         self.install_globals();
         self.release_env(held);
         if self.own_stack {
@@ -466,8 +472,6 @@ impl Interp {
         self.regexp_proto = saved_regexp_proto;
         self.realm.restore_intrinsics(saved_intrinsics);
 
-        // From now on bytecode-VM host calls check whose realm they run in.
-        self.realm.multi_realm = true;
         let fresh = CreatedRealm::new(
             new_global_scope,
             new_global_this,
@@ -486,6 +490,13 @@ impl Interp {
                 self.created_realms.len() - 1
             }
         };
+        // A realm is freed only by a full collection: its weight counts
+        // towards bringing one about.
+        self.realm
+            .adjust_external_memory(super::gc::REALM_EXTERNAL_BYTES as isize);
+        // (Its intrinsics name it: entering it makes it the running realm.)
+        self.created_realms[idx].intrinsics.realm =
+            u32::try_from(idx + 1).unwrap_or(crate::realm::Realm::REALM_BUILDING);
         // `GetFunctionRealm` tagging: every callable reachable from this realm's
         // global (its `Object`/`Function`/`Array`/… constructors AND their
         // prototype methods / accessor getters+setters / static methods, each a
@@ -521,7 +532,7 @@ impl Interp {
                             if let Some(h) = f.as_handle().map(Handle::from_raw)
                                 && self.is_callable(h)
                             {
-                                self.fn_realm.entry(h.to_raw()).or_insert(idx);
+                                self.note_fn_realm_once(h.to_raw(), idx);
                             }
                         }
                         continue;
@@ -533,7 +544,7 @@ impl Interp {
                         continue;
                     };
                     if self.is_callable(h) {
-                        self.fn_realm.entry(h.to_raw()).or_insert(idx);
+                        self.note_fn_realm_once(h.to_raw(), idx);
                     }
                     // Recurse into object values (a constructor's `.prototype`, a
                     // namespace object such as `Math`/`JSON`/`Reflect`, …) once, so
@@ -1707,7 +1718,7 @@ impl Interp {
         // call enters it (see `call_with_this`) and a non-wrappable argument/return
         // throws *that realm's* `%TypeError%`. `None` (main) leaves the fast path.
         if let Some(idx) = into_realm {
-            self.fn_realm.insert(f.to_raw(), idx);
+            self.note_fn_realm(f.to_raw(), idx);
         }
         // CopyNameAndLength: `HasOwnProperty(target, "length")` first (a proxy's
         // `getOwnPropertyDescriptor` trap / a revoked proxy throws here), then

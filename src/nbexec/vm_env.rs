@@ -517,16 +517,24 @@ impl Interp {
         strict: bool,
         realm: Option<usize>,
     ) -> Result<NanBox, ExecError> {
-        let (table, proto) = self.vm_eval_proto(program, strict, crate::nbvm::EVAL_DYN_FN, &[])?;
         // The function closes over its realm's global environment.
         let (g, this) = match realm.and_then(|i| self.created_realms.get(i)) {
             Some(r) => (r.global_scope.clone(), r.global_this),
             None => (self.global_scope.clone(), self.global_this),
         };
+        // Built in its realm: the closure (and what it creates) belongs there,
+        // and so does its code (installed there: its home realm).
+        let guard = self.enter_realm(realm);
+        let (table, proto) =
+            match self.vm_eval_proto(program, strict, crate::nbvm::EVAL_DYN_FN, &[]) {
+                Ok(tp) => tp,
+                Err(e) => {
+                    self.leave_realm(guard);
+                    return Err(e);
+                }
+            };
         let env = self.env_value(g);
         let caps = [env, env, this];
-        // Built in its realm: the closure (and what it creates) belongs there.
-        let guard = self.enter_realm(realm);
         let r = crate::nbvm::run_eval_code(self, &table, &proto, &caps, false).map_err(vm_to_exec);
         self.leave_realm(guard);
         r
@@ -550,6 +558,12 @@ impl Interp {
             u16::from(flags) | (u16::from(strict) << 8),
             privates.join("\n"),
         );
+        // The functions it defines belong to the running realm (their
+        // compiled code's memos and callees are that realm's): cached per
+        // realm.
+        if let Some(r) = self.cur_realm {
+            key.2.push_str(&alloc::format!("\u{0}realm {r}"));
+        }
         // Code compiled under an import referrer is stamped with it, so it is
         // cached per referrer.
         #[cfg(all(feature = "module", feature = "std"))]

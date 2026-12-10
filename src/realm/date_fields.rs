@@ -255,11 +255,11 @@ impl super::Realm {
     ) -> Option<crate::nanbox::NanBox> {
         use crate::heap::Handle;
         use crate::nanbox::NanBox;
-        if self.multi_realm || args.is_empty() {
+        if args.is_empty() {
             return None;
         }
         let c = Handle::from_raw(ctor.as_handle()?);
-        if self.native_at(c) != Some(crate::nbexec::N_DATE) {
+        if !self.realm_fast_for(c) || self.native_at(c) != Some(crate::nbexec::N_DATE) {
             return None;
         }
         let ms = if let [a] = args {

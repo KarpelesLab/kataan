@@ -2899,7 +2899,7 @@ impl Interp {
         // validated lookup memo (a data property found there is what the
         // ordinary [[Get]] finds; anything else takes it below).
         if receiver.as_handle() == Some(h.to_raw())
-            && !self.realm.multi_realm
+            && !self.realm.in_created_realm
             && self.realm.is_string_handle(h)
             && self.realm.typeof_is_string(h)
             && let Some(start) = self.realm.string_proto_intrinsic

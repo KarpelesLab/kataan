@@ -305,8 +305,17 @@ impl Interp {
         args: &[NanBox],
     ) -> Result<NanBox, ExecError> {
         // One realm only (none was ever created): every function's realm is
-        // the running one, so there is nothing to enter.
-        if self.created_realms.is_empty() {
+        // the running one, so there is nothing to enter. Nor is there for a
+        // host function or VM closure no created realm owns, called from the
+        // main realm.
+        let one_realm = self.created_realms.is_empty();
+        if one_realm
+            || (self.cur_realm.is_none()
+                && callee.as_handle().map(Handle::from_raw).is_some_and(|h| {
+                    !self.realm.is_created_fn(h)
+                        && (self.realm.is_vm_function(h) || self.realm.host_fn_at(h).is_some())
+                }))
+        {
             // A host function (`register_fn`): no frame of its own in stack
             // traces, nothing to enter — straight to its closure (what
             // `call_with_this_dispatch` would reach for it).
@@ -334,7 +343,9 @@ impl Interp {
                 return crate::nbvm::call_vm_function(self, &table, callee, this_val, args)
                     .map_err(super::vm_to_exec);
             }
-            return self.call_with_this_inner(callee, this_val, args);
+            if one_realm {
+                return self.call_with_this_inner(callee, this_val, args);
+            }
         }
         let callee_h = callee.as_handle().map(Handle::from_raw);
         // A Proxy's `[[Call]]` pushes no execution context of its own — the `apply`

@@ -261,11 +261,13 @@ pub(super) fn try_call(
     ctx.realm.array_elements(h)?;
     let op = hof_for(key.as_bytes())?;
     // The method must be the built-in `Array.prototype[key]` itself.
-    let m = chain_data(&ctx.realm, h, key).ok()??;
-    let (id, target) = ctx
-        .realm
-        .bound_native_at(Handle::from_raw(m.as_handle()?))?;
-    if id != N_ARRAY_PROTO_FN || ctx.realm.string_value(target).as_deref() != Some(key) {
+    let m = Handle::from_raw(chain_data(&ctx.realm, h, key).ok()??.as_handle()?);
+    let (id, target) = ctx.realm.bound_native_at(m)?;
+    // (A created realm's built-in makes its realm's arrays: the host's.)
+    if id != N_ARRAY_PROTO_FN
+        || !ctx.realm.realm_fast_for(m)
+        || ctx.realm.string_value(target).as_deref() != Some(key)
+    {
         return None;
     }
     run(ctx, funcs, regs, recv, op, args)
@@ -324,7 +326,7 @@ fn run_unframed(
     let h = Handle::from_raw(recv.as_handle()?);
     let len = ctx.realm.array_elements(h)?.len();
     let cb = args.first().copied()?;
-    if ctx.realm.multi_realm
+    if ctx.realm.in_created_realm
         || !cb
             .as_handle()
             .is_some_and(|c| ctx.realm.is_vm_function(Handle::from_raw(c)))
@@ -431,7 +433,7 @@ fn from_string_unframed(
     map_fn: NanBox,
     this_arg: NanBox,
 ) -> Option<Result<NanBox, VmError>> {
-    if ctx.realm.multi_realm || ctx.realm.native_at(ctor) != Some(N_BASE_ARRAY) {
+    if !ctx.realm.realm_fast_for(ctor) || ctx.realm.native_at(ctor) != Some(N_BASE_ARRAY) {
         return None;
     }
     let mapping = !map_fn.is_undefined();

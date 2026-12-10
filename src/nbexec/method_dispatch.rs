@@ -2183,7 +2183,7 @@ impl Interp {
             match method {
                 // (With one realm, the receiver is `%Promise%` itself: the
                 // shared PromiseResolve, whose `constructor` read is cached.)
-                "resolve" if !self.realm.multi_realm && self.created_realms.is_empty() => {
+                "resolve" if self.in_main_realm(Some(NanBox::handle(handle.to_raw()))) => {
                     let p = self.promise_resolve_checked(arg(0))?;
                     return Ok(Some(NanBox::handle(p.to_raw())));
                 }
@@ -6284,7 +6284,7 @@ impl Interp {
         // provably reach `%Array%` and its built-in getter through data
         // properties (with a single realm, so step 6 cannot apply) gets the
         // default: those reads have no side effect to keep.
-        if !self.realm.multi_realm
+        if !self.realm.in_created_realm
             && self.realm.is_plain_array_cell(original)
             && crate::nbvm::array_default_species(&mut self.realm, original)
         {

@@ -148,6 +148,15 @@ pub(crate) struct HeldEnv {
     pub(crate) handles: Vec<Handle>,
 }
 
+/// What a created realm weighs for the collector's external-memory
+/// trigger (`Realm::adjust_external_memory`): roughly the memory its
+/// built-ins and global environment take. Only a full collection frees a
+/// realm (a minor one roots them all), so making realms has to bring one
+/// about: once the realms made since the last full collection weigh as much
+/// as the live ones (at least `GC_EXTERNAL_MIN`, 32 MB: some 64 realms),
+/// the next safepoint runs a full collection.
+pub(crate) const REALM_EXTERNAL_BYTES: usize = 512 << 10;
+
 impl Interp {
     /// Runs a collection now (if allocation pressure warrants one and the
     /// interpreter's world is simple), rooting everything the interpreter keeps
@@ -205,6 +214,7 @@ impl Interp {
         // (`RefCell` because the expand hook reads the table and the prune hook
         // rewrites it, and both are handed to the collector at once.)
         let arg_maps = core::cell::RefCell::new(core::mem::take(&mut self.arg_maps));
+        let fns_before = self.fn_realm.len();
         let fn_realm = core::cell::RefCell::new(core::mem::take(&mut self.fn_realm));
         let env_realm = core::cell::RefCell::new(core::mem::take(&mut self.env_realm));
         let realms = &self.created_realms;
@@ -248,6 +258,11 @@ impl Interp {
         );
         self.arg_maps = arg_maps.into_inner();
         self.fn_realm = fn_realm.into_inner();
+        if self.fn_realm.len() < fns_before {
+            // (Dead functions' slots may be reused by the main realm's.)
+            self.realm
+                .rebuild_created_fns(self.fn_realm.keys().copied());
+        }
         self.env_realm = env_realm.into_inner();
         if ran.is_some() {
             for s in self.rooted_scopes().into_iter().flatten() {
@@ -260,8 +275,13 @@ impl Interp {
                 self.free_dead_realms(&live.into_inner());
             }
             // The store's own linear memories (those JS never saw), now that
-            // the collection freed the unreachable ones.
-            let offheap = self.wasm.store_memory_bytes();
+            // the collection freed the unreachable ones; and the created
+            // realms still alive (see `REALM_EXTERNAL_BYTES`).
+            let realms = self.created_realms.iter().filter(|r| !r.freed).count();
+            let offheap = self
+                .wasm
+                .store_memory_bytes()
+                .saturating_add(realms.saturating_mul(REALM_EXTERNAL_BYTES));
             self.realm.set_external_offheap(offheap);
         }
         true
@@ -315,6 +335,32 @@ impl Interp {
         // (Compiled code keeps global binding addresses per epoch: none of a
         // freed realm's may stay valid.)
         crate::env::bump_global_binding_epoch();
+    }
+
+    /// Whether the main realm is the running one (no created realm's code
+    /// runs): the single-realm fast paths' condition, with `callee` (when
+    /// given) a function no created realm owns.
+    pub(crate) fn in_main_realm(&self, callee: Option<NanBox>) -> bool {
+        self.cur_realm.is_none()
+            && !self.realm.in_created_realm
+            && callee
+                .and_then(|c| c.as_handle())
+                .is_none_or(|h| !self.realm.is_created_fn(Handle::from_raw(h)))
+    }
+
+    /// Records that the function at `raw` (a handle's raw bits) belongs to
+    /// created realm `idx` (`GetFunctionRealm`), for the host and for the
+    /// main realm's fast paths (`Realm::is_created_fn`).
+    pub(crate) fn note_fn_realm(&mut self, raw: u64, idx: usize) {
+        self.fn_realm.insert(raw, idx);
+        self.realm.note_created_fn(raw);
+    }
+
+    /// [`note_fn_realm`](Self::note_fn_realm) unless `raw` already has a
+    /// realm.
+    pub(crate) fn note_fn_realm_once(&mut self, raw: u64, idx: usize) {
+        self.fn_realm.entry(raw).or_insert(idx);
+        self.realm.note_created_fn(raw);
     }
 
     /// How many created realms are alive (not freed), and how many slots

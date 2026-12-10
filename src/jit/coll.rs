@@ -297,7 +297,7 @@ impl MethodSite {
             tries,
             ..CollProof::EMPTY
         };
-        if tries > COLL_TRIES || realm.multi_realm {
+        if tries > COLL_TRIES || realm.in_created_realm {
             return false;
         }
         let key = self.key();

@@ -127,7 +127,7 @@ pub(super) fn create(
     callee: NanBox,
     args: &[super::Reg],
 ) -> Option<Result<NanBox, VmError>> {
-    if !create_on() || ctx.host.is_none() || ctx.realm.multi_realm {
+    if !create_on() || ctx.host.is_none() || ctx.realm.in_created_realm {
         return None;
     }
     let ch = Handle::from_raw(callee.as_handle()?);
@@ -135,6 +135,7 @@ pub(super) fn create(
     let id = fid as usize;
     let proto = funcs.get(id)?;
     if !proto.is_generator
+        || proto.tier.home() != ctx.realm.running_realm
         || proto.is_async
         || proto.class_ctor
         || proto.rest_from.is_some()
@@ -882,7 +883,7 @@ pub(super) fn jit_next(
         return site_call(ctx, funcs, regs, recv, "next", 0, method, v, rooted);
     }
     let gh = Handle::from_raw(recv.as_handle()?);
-    let fh = site_frame(ctx, gh, "next", 0, method)?;
+    let fh = site_frame(ctx, gh, "next", 0, method).filter(|&fh| home_ok(ctx, funcs, fh))?;
     match lean_next(ctx, funcs, fh, v) {
         Lean::Yield(value) => Some(Ok(yield_result(ctx, value, reuse))),
         Lean::Other(r) => Some(r.map(|o| result_object(ctx, o))),
@@ -1222,12 +1223,12 @@ pub(super) fn jit_for_of_step(
     let nx = Handle::from_raw(regs[next as usize].as_handle()?);
     if regs[done as usize].as_boolean() == Some(true)
         || ctx.host.is_none()
-        || ctx.realm.multi_realm
+        || !ctx.realm.realm_fast_for(nx)
         || ctx.realm.native_at(nx) != Some(crate::nbexec::N_GEN_NEXT)
     {
         return None;
     }
-    let fh = state_of(ctx, gh)?;
+    let fh = state_of(ctx, gh).filter(|&fh| home_ok(ctx, funcs, fh))?;
     // (A compiled caller's window is a GC root: the lean resumption.)
     if super::jit_tier::window_rooted(ctx) && lean_on() {
         let out = match lean_next(ctx, funcs, fh, NanBox::undefined()) {
@@ -1444,12 +1445,22 @@ pub(super) fn unpublish(ctx: &mut Ctx, mark: usize) {
 /// resume it: a hosted, single-realm run, and `g` a sync VM generator of a
 /// function in `funcs`.
 fn direct_target(ctx: &mut Ctx, funcs: &[FnProto], g: NanBox) -> Option<Handle> {
-    if ctx.host.is_none() || ctx.realm.multi_realm {
+    if ctx.host.is_none() || ctx.realm.in_created_realm {
         return None;
     }
     let fh = state_of(ctx, Handle::from_raw(g.as_handle()?))?;
-    let id = ctx.realm.vm_frame(fh)?.func as usize;
-    (id < funcs.len()).then_some(fh)
+    home_ok(ctx, funcs, fh).then_some(fh)
+}
+
+/// Whether the VM frame cell `fh` is an activation of a function of
+/// `funcs` whose home realm is the running one (a frame of another realm
+/// resumes in its own, by the general path).
+fn home_ok(ctx: &Ctx, funcs: &[FnProto], fh: Handle) -> bool {
+    ctx.realm.vm_frame(fh).is_some_and(|f| {
+        funcs
+            .get(f.func as usize)
+            .is_some_and(|p| p.tier.home() == ctx.realm.running_realm)
+    })
 }
 
 /// Whether `g` is a VM generator this module resumes directly (see
@@ -1658,12 +1669,14 @@ pub(super) fn site_call(
     v: NanBox,
     rooted: bool,
 ) -> Option<Result<NanBox, VmError>> {
-    if MODE_KEYS.get(usize::from(mode)) != Some(&key) || ctx.host.is_none() || ctx.realm.multi_realm
+    if MODE_KEYS.get(usize::from(mode)) != Some(&key)
+        || ctx.host.is_none()
+        || ctx.realm.in_created_realm
     {
         return None;
     }
     let gh = Handle::from_raw(recv.as_handle()?);
-    let fh = site_frame(ctx, gh, key, mode, method)?;
+    let fh = site_frame(ctx, gh, key, mode, method).filter(|&fh| home_ok(ctx, funcs, fh))?;
     site_resume(ctx, funcs, regs, recv, fh, mode, v, rooted)
 }
 

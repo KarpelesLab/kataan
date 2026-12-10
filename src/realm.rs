@@ -878,6 +878,27 @@ pub struct Realm {
     /// realm other than the host's current one, so only then does a host call
     /// from VM code check whose realm it runs in.
     pub multi_realm: bool,
+    /// Whether the running realm is a created one (not the main realm), or
+    /// one being built: follows every swap of the intrinsic slots
+    /// ([`restore_intrinsics`](Self::restore_intrinsics)). The single-realm
+    /// fast paths — the ones that lean on state only the main realm keeps
+    /// (the default `[[Prototype]]`s an unlinked cell reports, recorded
+    /// symbol keys, compiled code's memos of built-ins) — run while it is
+    /// clear; inside another realm the general paths do. Compiled code tests
+    /// this byte (`CallLayout::multi_realm`).
+    pub in_created_realm: bool,
+    /// The running realm: `0` for the main one, `i + 1` for the host's
+    /// created realm `i`, [`Realm::REALM_BUILDING`] while one is built.
+    /// A VM function's home realm (`FnProto::tier`'s) is the one its code was
+    /// installed in.
+    pub running_realm: u32,
+    /// Bit `i` set: the heap slot `i` holds (or held) a function of a created
+    /// realm (`Interp::fn_realm`'s keys). A clear bit proves the function at
+    /// that slot is the main realm's, so the main realm's fast paths may
+    /// call it; a set one sends the call to the general path, which finds
+    /// its realm. (A slot freed and reused keeps its bit until the host
+    /// rebuilds the map: only ever a needless general path.)
+    created_fns: Vec<u64>,
     /// The last `Map`/`Set` lookup's hit (`coll_fast`): the collection's
     /// handle bits, the key's bits as passed, and the entry's position, so
     /// the update that follows it (`m.set(k, (m.get(k) || 0) + 1)`) finds
@@ -1327,6 +1348,8 @@ pub struct RealmIntrinsics {
     pub array_buffer_proto: Option<Handle>,
     /// The realm's single `%ThrowTypeError%` intrinsic.
     pub throw_type_error: Option<Handle>,
+    /// Which realm these are ([`Realm::running_realm`]'s numbering).
+    pub realm: u32,
 }
 
 impl Default for Realm {
@@ -1496,6 +1519,9 @@ impl Realm {
             interrupt: None,
             agents_active: false,
             multi_realm: false,
+            in_created_realm: false,
+            running_realm: 0,
+            created_fns: Vec::new(),
             coll_hint: (u64::MAX, 0, 0),
             str_special: false,
             regexp_special: false,
@@ -1691,7 +1717,7 @@ impl Realm {
         let Some(proto) = self.function_proto_intrinsic else {
             return;
         };
-        if !self.multi_realm {
+        if !self.in_created_realm {
             match self.vm_fn_default_proto {
                 None => {
                     crate::object::bump_proto_epoch();
@@ -1716,7 +1742,7 @@ impl Realm {
     /// the default every unlinked promise reports, so making a promise inserts
     /// no side-table entry.
     pub fn link_promise_proto(&mut self, h: Handle, proto: Handle) {
-        if !self.multi_realm && matches!(self.heap.get(h), Some(Cell::Promise(_))) {
+        if !self.in_created_realm && matches!(self.heap.get(h), Some(Cell::Promise(_))) {
             match self.promise_default_proto {
                 None => {
                     crate::object::bump_proto_epoch();
@@ -1736,7 +1762,7 @@ impl Realm {
     /// for it (as [`link_vm_fn_proto`](Self::link_vm_fn_proto) does for
     /// closures); any other link is recorded explicitly.
     pub fn link_regexp_proto(&mut self, h: Handle, proto: Handle) {
-        if !self.multi_realm && matches!(self.heap.get(h), Some(Cell::RegExp { .. })) {
+        if !self.in_created_realm && matches!(self.heap.get(h), Some(Cell::RegExp { .. })) {
             match self.regexp_default_proto {
                 None => {
                     crate::object::bump_proto_epoch();
@@ -1759,7 +1785,7 @@ impl Realm {
     /// is non-writable and non-configurable, so it is that very object for
     /// the constructor's life.)
     pub fn link_collection_proto(&mut self, h: Handle, ctor: Handle, proto: Handle) {
-        if !self.multi_realm
+        if !self.in_created_realm
             && let Some(Cell::Collection {
                 is_set,
                 is_weak: false,
@@ -1791,7 +1817,7 @@ impl Realm {
     /// [`new_default_collection`](Realm::new_default_collection)).
     #[must_use]
     pub fn is_default_set_ctor(&self, ctor: NanBox) -> bool {
-        !self.multi_realm
+        !self.in_created_realm
             && ctor
                 .as_handle()
                 .is_some_and(|c| self.coll_default[1].is_some_and(|(dc, _)| dc.to_raw() == c))
@@ -1806,7 +1832,7 @@ impl Realm {
     /// change, and an absent iterable adds nothing), without the host's
     /// round trip. `None` for anything else.
     pub fn new_default_collection(&mut self, ctor: NanBox, args: &[NanBox]) -> Option<NanBox> {
-        if self.multi_realm
+        if self.in_created_realm
             || args
                 .first()
                 .is_some_and(|a| !a.is_undefined() && !a.is_null())
@@ -1836,11 +1862,11 @@ impl Realm {
     /// `Array.prototype`, which is non-writable and non-configurable, so the
     /// fresh array's default prototype is always the right one.
     pub fn new_default_array(&mut self, ctor: NanBox, args: &[NanBox]) -> Option<NanBox> {
-        if self.multi_realm || args.len() > 1 {
+        if args.len() > 1 {
             return None;
         }
         let c = Handle::from_raw(ctor.as_handle()?);
-        if self.native_at(c) != Some(crate::nbexec::N_BASE_ARRAY) {
+        if !self.realm_fast_for(c) || self.native_at(c) != Some(crate::nbexec::N_BASE_ARRAY) {
             return None;
         }
         let h = match args.first().and_then(|a| a.as_number()) {
@@ -2148,6 +2174,7 @@ impl Realm {
             typed_array: self.typed_array_intrinsic,
             array_buffer_proto: self.array_buffer_proto_intrinsic,
             throw_type_error: self.throw_type_error_intrinsic,
+            realm: self.running_realm,
         }
     }
 
@@ -2179,6 +2206,58 @@ impl Realm {
         self.typed_array_intrinsic = s.typed_array;
         self.array_buffer_proto_intrinsic = s.array_buffer_proto;
         self.throw_type_error_intrinsic = s.throw_type_error;
+        self.set_running_realm(s.realm);
+    }
+
+    /// [`Realm::running_realm`] while a realm is being built (its
+    /// `install_globals`): a created realm's, but no realm's index.
+    pub const REALM_BUILDING: u32 = u32::MAX;
+
+    /// Makes `realm` ([`Realm::running_realm`]'s numbering) the running one.
+    pub fn set_running_realm(&mut self, realm: u32) {
+        self.running_realm = realm;
+        self.in_created_realm = realm != 0;
+    }
+
+    /// Notes that the function at `raw` (a handle's raw bits) belongs to a
+    /// created realm (see [`Realm::created_fns`]).
+    pub fn note_created_fn(&mut self, raw: u64) {
+        let i = (raw & 0xffff_ffff) as usize;
+        let w = i / 64;
+        if w >= self.created_fns.len() {
+            self.created_fns.resize(w + 1, 0);
+        }
+        self.created_fns[w] |= 1 << (i % 64);
+    }
+
+    /// Rebuilds [`Realm::created_fns`] from the functions of created realms
+    /// that still live (`raws`, handles' raw bits), dropping the bits of
+    /// slots freed since.
+    pub fn rebuild_created_fns(&mut self, raws: impl Iterator<Item = u64>) {
+        self.created_fns.clear();
+        for raw in raws {
+            self.note_created_fn(raw);
+        }
+    }
+
+    /// Whether `h` may be a function of a created realm (see
+    /// [`Realm::created_fns`]): `false` proves it is not.
+    #[inline]
+    #[must_use]
+    pub fn is_created_fn(&self, h: Handle) -> bool {
+        let i = (h.to_raw() & 0xffff_ffff) as usize;
+        self.created_fns
+            .get(i / 64)
+            .is_some_and(|w| w & (1 << (i % 64)) != 0)
+    }
+
+    /// Whether a main-realm fast path may treat the callable `f` as the
+    /// running realm's own: the running realm is the main one and `f` is
+    /// not a created realm's function. (With one realm, always.)
+    #[inline]
+    #[must_use]
+    pub fn realm_fast_for(&self, f: Handle) -> bool {
+        !self.in_created_realm && !self.is_created_fn(f)
     }
 
     /// Records the realm's `%Symbol.prototype%` intrinsic — the `[[Prototype]]`
@@ -2272,7 +2351,7 @@ impl Realm {
     pub(crate) fn to_primitive_key(&self) -> Option<&str> {
         self.to_primitive_key
             .as_deref()
-            .filter(|_| !self.multi_realm)
+            .filter(|_| !self.in_created_realm)
     }
 
     /// Whether `f` is a VM function or a built-in function cell
@@ -2294,7 +2373,7 @@ impl Realm {
     #[must_use]
     pub(crate) fn user_has_instance(&self, f: Handle) -> Option<NanBox> {
         let k = self.has_instance_key.as_deref()?;
-        if self.multi_realm || !self.is_vm_function(f) {
+        if self.in_created_realm || !self.is_vm_function(f) {
             return None;
         }
         // A VM function's Symbol-keyed own property lives in its auxiliary
@@ -2325,7 +2404,7 @@ impl Realm {
     /// runs only (another realm's intrinsics name another symbol's key).
     #[must_use]
     pub(crate) fn inherits_default_has_instance(&self, f: Handle) -> bool {
-        !self.multi_realm
+        !self.in_created_realm
             && self.is_plain_fn_cell(f)
             && self
                 .object_proto(f)
@@ -3012,7 +3091,7 @@ impl Realm {
     /// value); every writer, and every read of the `prototype` value (the
     /// VM's `Get` paths, construction, `instanceof`), materializes first.
     pub(crate) fn defer_vm_fn_prototype(&mut self, f: Handle) -> bool {
-        if self.multi_realm
+        if self.in_created_realm
             || self.default_object_proto.is_none()
             || self.aux_props.contains_key(&f.to_raw())
         {
@@ -3026,7 +3105,7 @@ impl Realm {
     /// just made in the main realm of a single-realm run).
     pub(crate) fn defer_fresh_vm_fn_prototype(&mut self, f: Handle) -> bool {
         debug_assert!(!self.aux_props.contains_key(&f.to_raw()));
-        if self.multi_realm || self.default_object_proto.is_none() {
+        if self.in_created_realm || self.default_object_proto.is_none() {
             return false;
         }
         if self.owed_fn_props.is_none() {
@@ -6184,7 +6263,7 @@ impl Realm {
         flags: &str,
         lend: bool,
     ) -> Option<Handle> {
-        if !(self.regexp_literal_plain && !self.multi_realm && regexp_lit_on()) {
+        if !(self.regexp_literal_plain && !self.in_created_realm && regexp_lit_on()) {
             return None;
         }
         if lend && let Some(h) = self.regexp_lend_take(source, flags) {
@@ -6258,7 +6337,8 @@ impl Realm {
     /// Records that the host linked a regex literal to `proto` (see
     /// [`regexp_literal_plain`](Realm::regexp_literal_plain)).
     pub(crate) fn note_regexp_literal(&mut self, proto: Handle) {
-        self.regexp_literal_plain = !self.multi_realm && self.regexp_default_proto == Some(proto);
+        self.regexp_literal_plain =
+            !self.in_created_realm && self.regexp_default_proto == Some(proto);
     }
 
     /// Recompiles the `RegExp` at `handle` in place (`RegExp.prototype.compile`):
@@ -6579,6 +6659,8 @@ impl Realm {
     pub fn register_vm_fn_meta(&mut self, protos: &[crate::nbvm::FnProto]) {
         let have = self.vm_fn_meta.len();
         for p in protos.iter().skip(have) {
+            // (Installed in the running realm, the realm it runs in.)
+            p.tier.set_home(self.running_realm);
             // (The collector roots no bytecode constant: `nbvm::vm_safepoint`.)
             debug_assert!(
                 p.ops.iter().all(

@@ -874,7 +874,7 @@ impl MethodSite {
     ) {
         self.math.recv = super::CallSite::EMPTY;
         self.math.stamp = 0;
-        if realm.multi_realm || !realm.is_ordinary_get_cell(recv) {
+        if realm.in_created_realm || !realm.is_ordinary_get_cell(recv) {
             return;
         }
         let key = self.key();
@@ -997,7 +997,7 @@ impl MethodSite {
         setter: bool,
     ) -> Option<crate::nanbox::NanBox> {
         let key = self.key();
-        if realm.multi_realm || key.starts_with('\0') || realm.is_host_exotic(recv) {
+        if realm.in_created_realm || key.starts_with('\0') || realm.is_host_exotic(recv) {
             return None;
         }
         let o = realm.jit_chain_object(recv)?;
@@ -1050,7 +1050,7 @@ impl MethodSite {
         // A receiver recorded before is only restamped.)
         if !realm.aux_named_key(recv, key)
             || (self.native_own.fills >= NATIVE_OWN_FILLS && self.native_own.recv != bits)
-            || realm.multi_realm
+            || realm.in_created_realm
             || key.starts_with('\0')
             || key == "__proto__"
             || realm.is_host_exotic(recv)
@@ -1105,7 +1105,7 @@ impl MethodSite {
         }
         if self.native_own.recv != bits
             || self.native_own.stamp != crate::object::proto_epoch()
-            || realm.multi_realm
+            || realm.in_created_realm
         {
             return;
         }

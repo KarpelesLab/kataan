@@ -211,7 +211,7 @@ impl Interp {
         f: NanBox,
         args: &[NanBox],
     ) -> Result<NanBox, ExecError> {
-        if self.realm.host_roots.audit == 0 || !self.audited() || !self.created_realms.is_empty() {
+        if self.realm.host_roots.audit == 0 || !self.audited() || !self.in_main_realm(Some(f)) {
             return self.construct(f, args);
         }
         if self.vm_table.is_none()
@@ -297,7 +297,7 @@ impl RootScope<'_> {
     pub(crate) fn step(&mut self, it: Handle, next: NanBox) -> Result<Option<NanBox>, ExecError> {
         let i = &mut *self.interp;
         if let Some(nh) = next.as_handle().map(Handle::from_raw)
-            && i.created_realms.is_empty()
+            && i.in_main_realm(Some(next))
         {
             // A VM generator with the intrinsic `next`: resumed directly (what
             // the `%GeneratorPrototype%.next` dispatch would reach), with
@@ -363,7 +363,7 @@ impl RootScope<'_> {
         let i = &mut *self.interp;
         let itv = NanBox::handle(it.to_raw());
         if i.realm.host_roots.live()
-            && i.created_realms.is_empty()
+            && i.in_main_realm(Some(next))
             && let Some(nh) = next.as_handle().map(Handle::from_raw)
             && let Some(id) = i.realm.native_at(nh)
             && (id == N_GEN_NEXT || id == N_ASYNC_GEN_NEXT)
@@ -449,10 +449,10 @@ impl Interp {
     /// built-in calling the same `f` many times from the same scope (whose
     /// state does not change between the calls, but for realms being made)
     /// asks once, then calls [`call_vm_cb`](Self::call_vm_cb) while
-    /// `created_realms` stays empty.
+    /// the main realm runs.
     pub(crate) fn cb_is_vm(&self, f: NanBox) -> bool {
         self.realm.host_roots.live()
-            && self.created_realms.is_empty()
+            && self.in_main_realm(Some(f))
             && self.vm_table.is_some()
             && f.as_handle()
                 .is_some_and(|h| self.realm.is_vm_function(Handle::from_raw(h)))
@@ -494,7 +494,7 @@ impl Interp {
         args: &[NanBox],
     ) -> Result<NanBox, ExecError> {
         let hr = &self.realm.host_roots;
-        if !hr.live() || !self.created_realms.is_empty() {
+        if !hr.live() || !self.in_main_realm(Some(f)) {
             return self.call_with_this(f, this, args);
         }
         if self.vm_table.is_some()
@@ -563,7 +563,7 @@ impl Interp {
     /// [`construct`](Self::construct).
     pub(crate) fn construct_cb(&mut self, f: NanBox, args: &[NanBox]) -> Result<NanBox, ExecError> {
         if !self.realm.host_roots.live()
-            || !self.created_realms.is_empty()
+            || !self.in_main_realm(Some(f))
             || self.vm_table.is_none()
             || !f
                 .as_handle()

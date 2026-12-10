@@ -107,7 +107,7 @@ pub(super) fn open_string(realm: &mut Realm, v: NanBox) -> bool {
     let Some(h) = v.as_handle().map(Handle::from_raw) else {
         return false;
     };
-    if realm.multi_realm || !realm.typeof_is_string(h) || !string_open_ok(realm) {
+    if realm.in_created_realm || !realm.typeof_is_string(h) || !string_open_ok(realm) {
         return false;
     }
     realm.flatten_string(h);

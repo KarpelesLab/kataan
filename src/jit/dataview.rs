@@ -107,7 +107,7 @@ impl MethodSite {
         let Some((bytes, base, end)) = facts else {
             return false;
         };
-        if realm.multi_realm || !realm.is_ordinary_get_cell(recv) {
+        if realm.in_created_realm || !realm.is_ordinary_get_cell(recv) {
             return false;
         }
         let key = self.key();

@@ -101,7 +101,7 @@ impl Interp {
     /// [`NEED_REPLACE`], [`NEED_MATCH`]) are rechecked on a proven prototype:
     /// the caller's operation reads no other.
     pub(crate) fn regexp_pristine(&mut self, h: Handle, need: u32) -> bool {
-        if !self.created_realms.is_empty() {
+        if !self.in_main_realm(None) {
             return false;
         }
         let Some(proto) = self.current_regexp_proto() else {
@@ -178,7 +178,7 @@ impl Interp {
         // The VM's copy, for its own recheck of the fast path's stamp
         // (`Realm::regexp_pristine_mirrored`): only for the one realm of a
         // single-realm run, which that recheck alone serves.
-        if pristine_fast_on() && self.created_realms.is_empty() {
+        if pristine_fast_on() && self.in_main_realm(None) {
             self.realm.regexp_proof_mirror = Some((proto, stamp.2, keys, stamp.3));
         }
         self.regexp_proto_proof = Some(RegexpProtoProof {

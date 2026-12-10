@@ -240,7 +240,12 @@ pub(super) fn get(
     ks: &str,
     kv: Option<NanBox>,
 ) -> Option<Result<NanBox, VmError>> {
-    if regs.is_none() || ctx.host.is_none() || ctx.realm.multi_realm || !key_ok(ks) || !enabled() {
+    if regs.is_none()
+        || ctx.host.is_none()
+        || ctx.realm.in_created_realm
+        || !key_ok(ks)
+        || !enabled()
+    {
         return None;
     }
     let mut obj = Handle::from_raw(recv.as_handle()?);
@@ -301,7 +306,12 @@ pub(super) fn set(
     value: NanBox,
     strict: bool,
 ) -> Option<Result<(), VmError>> {
-    if regs.is_none() || ctx.host.is_none() || ctx.realm.multi_realm || !key_ok(ks) || !enabled() {
+    if regs.is_none()
+        || ctx.host.is_none()
+        || ctx.realm.in_created_realm
+        || !key_ok(ks)
+        || !enabled()
+    {
         return None;
     }
     let recv_h = Handle::from_raw(recv.as_handle()?);
@@ -376,7 +386,7 @@ pub(super) fn has(
     obj: NanBox,
     key: NanBox,
 ) -> Option<Result<bool, VmError>> {
-    if regs.is_none() || ctx.host.is_none() || ctx.realm.multi_realm || !enabled() {
+    if regs.is_none() || ctx.host.is_none() || ctx.realm.in_created_realm || !enabled() {
         return None;
     }
     let mut cur = Handle::from_raw(obj.as_handle()?);
@@ -426,7 +436,7 @@ pub(super) fn delete(
     key: NanBox,
     strict: bool,
 ) -> Option<Result<bool, VmError>> {
-    if regs.is_none() || ctx.host.is_none() || ctx.realm.multi_realm || !enabled() {
+    if regs.is_none() || ctx.host.is_none() || ctx.realm.in_created_realm || !enabled() {
         return None;
     }
     let h = Handle::from_raw(obj.as_handle()?);
@@ -479,7 +489,7 @@ pub(super) fn apply(
     this: NanBox,
     args: &[NanBox],
 ) -> Option<Result<NanBox, VmError>> {
-    if regs.is_none() || ctx.host.is_none() || ctx.realm.multi_realm || !enabled() {
+    if regs.is_none() || ctx.host.is_none() || ctx.realm.in_created_realm || !enabled() {
         return None;
     }
     let h = Handle::from_raw(f.as_handle()?);
