@@ -344,6 +344,9 @@ pub struct XRealmWay {
     pub entry: u64,
     /// The callee's realm (`Realm::running_realm`'s numbering).
     pub realm: u32,
+    /// The bytes the call sequence laid out for the callee's window and
+    /// its inlined calls (the way's `frame_bytes`).
+    pub frame: u64,
     /// The function table the callee runs with (its realm's, newer than
     /// the caller's), or `None` for the caller's own.
     pub table: Option<crate::nbvm::FnTable>,
@@ -392,14 +395,50 @@ impl XRealmWays {
 /// 3. calls `leave(ctx)` (the callee's result kept), which leaves the
 ///    realm, and returns the result.
 ///
-/// When `enter` answers `0` it calls `fallback(ctx, saved)` instead
-/// (`saved`: the kept `r11`, `r9`, `r8`, `rcx`, `rdx`, `rsi`, in that
-/// order), which makes the call the general way, and returns its result.
-/// The call sequence treats the trampoline as the callee: everything it
-/// spills and reloads around a native call it does around this one.
-#[cfg(all(jit_x64, feature = "std"))]
+/// When `enter` answers `0` it calls `fallback(ctx, rec, saved)` instead
+/// (`saved`: the entry's `this`, captures, arguments, argument count and
+/// window, in that order), which makes the call the general way, and
+/// returns its result. The call sequence treats the trampoline as the
+/// callee: everything it spills and reloads around a native call it does
+/// around this one.
+///
+/// The aarch64 trampoline (`a64_generic::xrealm_trampoline_code`) does the
+/// same with the record in `x14`, which that backend's call sequence loads
+/// from the way.
+#[cfg(all(jit_native, feature = "std"))]
 pub(crate) fn xrealm_trampoline(enter: u64, leave: u64, fallback: u64, stack_off: i32) -> u64 {
     *XREALM_TRAMPOLINE.get_or_init(|| {
+        #[cfg(jit_a64)]
+        let c = {
+            let _ = stack_off;
+            match super::a64_generic::xrealm_trampoline_code(enter, leave, fallback) {
+                Some(c) => c,
+                None => return 0,
+            }
+        };
+        #[cfg(jit_x64)]
+        let c = xrealm_trampoline_x64(enter, leave, fallback, stack_off);
+        match super::JitFunction::from_code(&c) {
+            Some(f) => {
+                let addr = f.buf.ptr() as u64;
+                // (Made once for the process, never freed.)
+                core::mem::forget(f);
+                addr
+            }
+            None => 0,
+        }
+    })
+}
+
+/// The x86-64 [`xrealm_trampoline`]'s machine code.
+#[cfg(all(jit_x64, feature = "std"))]
+fn xrealm_trampoline_x64(
+    enter: u64,
+    leave: u64,
+    fallback: u64,
+    stack_off: i32,
+) -> alloc::vec::Vec<u8> {
+    {
         let mut c: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         let movabs_rax = |c: &mut alloc::vec::Vec<u8>, imm: u64| {
             c.extend_from_slice(&[0x48, 0xb8]);
@@ -436,32 +475,28 @@ pub(crate) fn xrealm_trampoline(enter: u64, leave: u64, fallback: u64, stack_off
         let fail = c.len();
         let rel = i32::try_from(fail - jz_end).unwrap_or(0);
         c[jz_end - 4..jz_end].copy_from_slice(&rel.to_le_bytes());
-        // fail: mov rdi, r15; mov rsi, rsp; call fallback; mov rsp, rbp;
-        // pop rbp; ret
-        c.extend_from_slice(&[0x4c, 0x89, 0xff, 0x48, 0x89, 0xe6]);
+        // fail: mov rdi, r15; mov rsi, [rsp] (the way); mov rsi, [rsi +
+        // SITE_HL_CODE] (its record); lea rdx, [rsp + 8] (the kept `r9`,
+        // `r8`, `rcx`, `rdx`, `rsi`); call fallback; mov rsp, rbp; pop rbp;
+        // ret
+        c.extend_from_slice(&[0x4c, 0x89, 0xff, 0x48, 0x8b, 0x34, 0x24, 0x48, 0x8b, 0x76]);
+        c.push(SITE_HL_CODE as u8);
+        c.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x08]);
         movabs_rax(&mut c, fallback);
         c.extend_from_slice(&[0xff, 0xd0, 0x48, 0x89, 0xec, 0x5d, 0xc3]);
-        match super::JitFunction::from_code(&c) {
-            Some(f) => {
-                let addr = f.buf.ptr() as u64;
-                // (Made once for the process, never freed.)
-                core::mem::forget(f);
-                addr
-            }
-            None => 0,
-        }
-    })
+        c
+    }
 }
 
 /// The cross-realm trampoline's address once made ([`xrealm_trampoline`]),
 /// else `0`.
-#[cfg(all(jit_x64, feature = "std"))]
+#[cfg(all(jit_native, feature = "std"))]
 pub(crate) fn xrealm_trampoline_addr() -> u64 {
     XREALM_TRAMPOLINE.get().copied().unwrap_or(0)
 }
 
 /// Where [`xrealm_trampoline`] keeps its address.
-#[cfg(all(jit_x64, feature = "std"))]
+#[cfg(all(jit_native, feature = "std"))]
 static XREALM_TRAMPOLINE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
 /// [`CallSite::fresh_misses`] at which a site turns [`CallSite::fresh`].

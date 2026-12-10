@@ -129,7 +129,7 @@ pub use call_seq::{
     IdentMemo, JitStack, MethodHelper, PollLayout, SuperTwiceHelper, XRealmWay, header_argc,
     inline_hframe_enabled, own_acc_enabled, watch_memo_enabled,
 };
-#[cfg(all(jit_x64, feature = "std"))]
+#[cfg(all(jit_native, feature = "std"))]
 pub(crate) use call_seq::{xrealm_trampoline, xrealm_trampoline_addr};
 #[cfg(all(feature = "alloc", jit_native))]
 pub use deopt::DeoptInfo;
@@ -6595,6 +6595,7 @@ impl JitProto {
                     let rec = call_seq::XRealmWay {
                         entry,
                         realm: r.realm,
+                        frame: new.native_frame_bytes(),
                         table: r.table.clone(),
                         body: alloc::rc::Rc::clone(new),
                     };

@@ -282,10 +282,15 @@ impl Sites {
             // suspended in a call (single-threaded: nothing writes it now).
             #[allow(unsafe_code)]
             let c = unsafe { &*c.get() };
+            // (A cross-realm way names its callee's entry through its
+            // record: its `code` is the trampoline.)
             c.targets
                 .iter()
                 .filter(|t| t.key != super::CallSite::EMPTY)
-                .copied()
+                .map(|t| match c.xway_of(t) {
+                    Some(r) => super::CallTarget::plain(t.key, r.entry, t.frame_bytes),
+                    None => *t,
+                })
                 .collect::<Vec<_>>()
         };
         let calls = ops.iter().enumerate().filter(|(_, op)| {
@@ -2009,6 +2014,55 @@ fn emit_construct(
     )
 }
 
+/// The aarch64 cross-realm trampoline's machine code (see
+/// `call_seq::xrealm_trampoline`): called by [`emit_native_call`] as a way's
+/// native-call entry — `x0` the context, `x1` … `x5` the window, argument
+/// count, arguments, captures and `this`, `x14` the way's record — it calls
+/// `enter(ctx, rec, callee)` (the callee value from the header right below
+/// the arguments), then the entry that answers with the arguments as they
+/// were, then `leave(ctx)`, and returns the callee's result; when `enter`
+/// answers `0`, `fallback(ctx, rec, saved)` (`saved`: `this`, the captures,
+/// the arguments, their count, the window) instead.
+#[cfg_attr(not(jit_a64), allow(dead_code))]
+pub(crate) fn xrealm_trampoline_code(enter: u64, leave: u64, fallback: u64) -> Option<Vec<u8>> {
+    let mut a = A64Assembler::new();
+    let fail = a.new_label();
+    a.stp_pre(FP, LR, SP, -16);
+    a.mov_sp(FP, SP);
+    a.sub_imm(SP, SP, 48);
+    // The kept words, in `fallback`'s order.
+    for (i, r) in [5u8, 4, 3, 2, 1, 14].into_iter().enumerate() {
+        a.str(r, SP, 8 * i as i64);
+    }
+    a.mov(0, CTX);
+    a.mov(1, 14);
+    a.ldr(2, 3, -32); // the header's callee word
+    a.call_abs(enter);
+    a.cbz(0, fail);
+    a.mov(15, 0);
+    for (i, r) in [5u8, 4, 3, 2, 1].into_iter().enumerate() {
+        a.ldr(r, SP, 8 * i as i64);
+    }
+    a.add_imm(SP, SP, 48);
+    a.mov(0, CTX);
+    a.blr(15);
+    a.push(0);
+    a.mov(0, CTX);
+    a.call_abs(leave);
+    a.pop(0);
+    a.ldp_post(FP, LR, SP, 16);
+    a.ret();
+    a.bind(fail);
+    a.mov(0, CTX);
+    a.ldr(1, SP, 40);
+    a.mov_sp(2, SP);
+    a.call_abs(fallback);
+    a.mov_sp(SP, FP);
+    a.ldp_post(FP, LR, SP, 16);
+    a.ret();
+    a.finish()
+}
+
 /// The native call sequence of [`emit_call_value`] and [`emit_construct`]
 /// (`construct`: the latter's `(construct_info, construct_result)`).
 #[allow(clippy::too_many_arguments)]
@@ -2029,6 +2083,7 @@ fn emit_native_call(
     let t_key = off(core::mem::offset_of!(CallTarget, key))?;
     let t_code = off(core::mem::offset_of!(CallTarget, code))?;
     let t_frame = off(core::mem::offset_of!(CallTarget, frame_bytes))?;
+    let t_hl = off(core::mem::offset_of!(CallTarget, hl_code))?;
     let argc = args.len() as i64;
     let hdr_bytes = 8 * (FRAME_HEADER as i64 + argc);
     let slow = a.new_label();
@@ -2107,6 +2162,9 @@ fn emit_native_call(
         a.b_cond(Cond::Ne, next);
         a.ldr(15, 13, t0 + w * tsz + t_code);
         a.ldr(17, 13, t0 + w * tsz + t_frame);
+        // (A cross-realm way's record, for its trampoline: `x14` is free
+        // from here to the call.)
+        a.ldr(14, 13, t0 + w * tsz + t_hl);
         a.b(hit);
         a.bind(next);
     }
