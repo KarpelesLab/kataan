@@ -2278,6 +2278,21 @@ fn emit_limit_checks_deep(a: &mut X64Assembler, l: &CallLayout, extra: i32, fail
 /// whole slot), `1` once proved.
 pub(crate) const LIMITS_BYTE: i32 = ACT_OK + 3;
 
+/// Whether a call sequence in a plainly lazy window skips its test of the
+/// pending marker where it has just set it ([`PlainLazy`];
+/// `KATAAN_JIT_MARKSKIP=0` tests it anyway, read once per process).
+fn plain_mark_skip_enabled() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("KATAAN_JIT_MARKSKIP").map_or(true, |v| v != "0"))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        true
+    }
+}
+
 /// The most inlined activations a call sequence may count in the depth with
 /// its callee's ([`InlineCtx`] has at most three levels, pending or
 /// materialized).
@@ -3200,11 +3215,17 @@ pub(crate) fn emit_call(a: &mut X64Assembler, e: &CallEmit<'_>) -> Option<()> {
         // (Plainly lazy ones are pending from here, and may stay so past
         // the call: `PlainLazy::seq`. `r10` is free here: the limit checks
         // load it before anything reads it, and the slow path reads none.)
-        a.plain_lazy_store_with(Some(r::R10));
+        // (Where the store set the innermost marker, `c.pend`, the test
+        // of it is skipped: it holds the stub's address.)
+        let marked = a.new_label();
+        let skip =
+            plain_mark_skip_enabled() && a.plain_lazy.last().is_some_and(|p| p.pend == c.pend);
+        a.plain_lazy_store_marked(Some(r::R10), skip.then_some(marked));
         a.plain_lazy_seq();
         a.g_mem(true, &[0x83], 7, RBP, c.pend); // cmp qword [rbp+pend], -1
         a.code.push(0xff);
         a.g_jcc(cc::E, plain);
+        a.bind(marked);
         for &save in &c.saves {
             // (An inner activation pending over a materialized outer one:
             // its stub pushes it, and any other still pending.)
@@ -5779,6 +5800,14 @@ impl X64Assembler {
     /// (when given, a free register) instead of saving and restoring `rax`
     /// around its use.
     pub(crate) fn plain_lazy_store_with(&mut self, scratch: Option<u8>) {
+        self.plain_lazy_store_marked(scratch, None);
+    }
+
+    /// [`plain_lazy_store_with`](Self::plain_lazy_store_with), going on at
+    /// `marked` (when given, with a `scratch` register) instead of after
+    /// the store when it set the innermost activation's marker.
+    pub(crate) fn plain_lazy_store_marked(&mut self, scratch: Option<u8>, marked: Option<Label>) {
+        let marked = marked.filter(|_| scratch.is_some());
         let levels = self.plain_lazy.clone();
         let n = levels.len();
         if n == 0 {
@@ -5815,7 +5844,7 @@ impl X64Assembler {
             }
             self.g_lea_label(tmp, levels[n - 1].stub);
             self.g_store(RBP, levels[n - 1].pend, tmp);
-            self.jmp(done);
+            self.jmp(marked.unwrap_or(done));
         }
         self.bind(done);
         if scratch.is_none() {
