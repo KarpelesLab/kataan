@@ -526,6 +526,41 @@ These make Kataan more than a fast interpreter. They are *engine* capabilities
 > a 12-case dense function 287 vs 328 ms, a 10-case interpreter 180 vs
 > 213 ms.
 >
+> **Since (2026-12-10, round 3):** (1) **Compiled bodies outlive their
+> callers' call sites** (a crash fix): a call site caches its callee's raw
+> native entry, but a lazily loaded module extends the function table
+> into a copy with its own tier slots, and the old table — with the
+> bodies only it and a pooled context's compiled-callee memo owned — was
+> dropped while sites of bodies compiled in the new table still entered
+> them (`node:cluster`'s fixture crashed under `KATAAN_JIT=eager`, and by
+> default with a `process.on('newListener')` listener). Each `CallSite`
+> now holds the bodies its ways enter (`call_seq::KeepBodies`; not its own
+> body, so a self-recursive function does not keep itself alive).
+> (2) **Adds past the near spill stay compiled** (see §5.1, "Object layout
+> (2026-12)"). (3) **Derived construction**: a polymorphic read's ways
+> load their slot at its fixed offset (`KATAAN_JIT_POLYDIRECT=0` off); a
+> `CheckTdz` an earlier one of the same register covers is dropped
+> (`this` after `super(…)`, `KATAAN_JIT_TDZREPEAT=0`); a truthiness test
+> that finds a VM function (a field initializer) decides it from the cell
+> it decoded; a `new` in a loop inlines its constructor within the loop
+> sites' limits. derived_class (`bench/js4`, 400K iterations) 264.5M →
+> 252.9M instructions, `derived.js` (three levels, a field) 211.2M →
+> 203.4M. (4) An inlined body's call sequence marks its pending
+> activations through `r10` instead of saving `rax` around it: `fib(25)`
+> 26.38M → 26.14M instructions. Profiled and left: per `fib` activation
+> (~160 instructions over its self-inlined level) the two call sequences
+> are ~48 each — the first of each activation makes the full limit checks
+> out of line (the entry resets the shared proof; inheriting the caller's
+> would need slack for the callee's depth and frame), the inline guard's
+> frame proof is emptied at entry and after every call, the global reads
+> (9 each) and the constant operands are still stored for the slow paths.
+> In derived construction the remaining cost is spread: each fresh add
+> moves one count from its old shape to its new (two read-modify-writes
+> per add), a base constructor called by `super(…)` is never allocated
+> pre-initialised (its run's values are computed between the adds), the
+> class field's `InitProp` takes the general add (~48 instructions), and
+> the polymorphic `s.area()` guard ~35 per call.
+>
 > **Remaining:** direct `eval` / `Env` bodies keep a function interpreted
 > (`TailCallThis` is only emitted in such bodies, after an `Env` callee
 > lookup, so it gates nothing on its own); call-heavy code is ~1.6x node
@@ -4105,6 +4140,26 @@ and constructor fast paths stopped at the inline slots.
 4-field objects unchanged at 95 MB (node 125 / 140 MB). Startup unchanged
 (4.7M instructions for `kataan run empty.js`). derived_class (`bench/js4`)
 −2.5% instructions: its remaining gap is compiled code, not layout.
+
+**Past twelve properties (2026-12-10).** An object of more than
+`INLINE_SLOTS + SPILL_NEAR` properties had each further one added by the
+helper, which also allocated its rare part and far `Vec` (~1,000
+instructions per add), and a literal's members past the twelfth
+likewise. The heap's `ExtraPool` now also keeps emptied rare parts that
+held only far values, with their far capacity (refilled by the sweeps,
+at most 16,384, capacities up to 256 values), and compiled code's general
+add (add cache, literal `InitProp`), compiled-in add, fresh-chain adds
+and runs, and the pre-initialised constructor allocation write far slots
+inline: room in the far `Vec`, or the pool's last rare part for the
+first far value (`KATAAN_JIT_FARADD=0` off). A fresh chain covers up to
+32 adds (was 16), and a `new` in a loop inlines its constructor within
+the loop sites' limits, so a constructor of two dozen fields gets the
+fresh adds. 400K constructions + reads, instructions: 16 fields 1411M →
+442M, 24 fields 3496M → 666M; literals of 16 / 24 keys 965M → 450M,
+2250M → 798M; 12 fields unchanged (202M). Still behind node there: each
+add is its own fresh-chain step (~20 instructions with its shape count
+moves) when the values are computed between the adds, and a far read is
+three dependent loads.
 
 **Considered and deferred.**
 - *Interned (atom) shape keys.* Realm boot creates ~1,100 shape nodes at
