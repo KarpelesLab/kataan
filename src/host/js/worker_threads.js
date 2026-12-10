@@ -10,12 +10,12 @@ var g = globalThis;
 var EE = lib.events;
 if (typeof h.workerInfo !== "function") return;
 var info = h.workerInfo();
-var MSG = Symbol.for("kataan.messaging");
 
 // The messaging internals (installing the deferred MessagePort group).
+var M_CACHE;
 function messaging() {
-  if (!g[MSG]) void g.MessagePort;
-  return g[MSG];
+  if (!M_CACHE) M_CACHE = h.messaging();
+  return M_CACHE;
 }
 
 function codeError(Ctor, msg, code) {
@@ -75,9 +75,9 @@ function fullLimits(given) {
 
 var envData = new Map();
 
-function Worker(filename, options) {
-  if (!(this instanceof Worker)) throw new TypeError("Class constructor Worker cannot be invoked without 'new'");
-  EE.call(this);
+class Worker extends EE {
+constructor(filename, options = undefined) {
+  super();
   options = options || {};
   var isEval = !!options.eval;
   var spec;
@@ -109,8 +109,8 @@ function Worker(filename, options) {
       else if (kind === "error") self.emit("error", a);
       else if (kind === "exit") {
         self._exited = true;
-        self.threadId = -1;
-        self.resourceLimits = {};
+        self._threadId = -1;
+        self._limits = {};
         h.workerGone(self._id);
         port.close();
         var ws = self._waiters;
@@ -120,16 +120,14 @@ function Worker(filename, options) {
       }
     }, ids[1], given);
   this._id = started.id;
-  this.threadId = started.threadId;
-  this.resourceLimits = fullLimits(given);
+  this._threadId = started.threadId;
+  this._limits = fullLimits(given);
 }
-Object.setPrototypeOf(Worker.prototype, EE.prototype);
-Object.setPrototypeOf(Worker, EE);
-Worker.prototype.postMessage = function postMessage(value, transferList) {
-  if (arguments.length === 0) throw codeError(TypeError, 'The "value" argument must be specified', "ERR_MISSING_ARGS");
-  this._port.postMessage(value, transferList);
-};
-Worker.prototype.terminate = function terminate(cb) {
+postMessage(...args) {
+  if (args.length === 0) throw codeError(TypeError, 'The "value" argument must be specified', "ERR_MISSING_ARGS");
+  this._port.postMessage(args[0], args[1]);
+}
+terminate(cb) {
   var self = this;
   var p = new Promise(function (resolve) {
     if (self._exited) { resolve(undefined); return; }
@@ -138,16 +136,26 @@ Worker.prototype.terminate = function terminate(cb) {
   });
   if (typeof cb === "function") p.then(function (code) { cb(null, code); });
   return p;
-};
-Worker.prototype.ref = function ref() { if (!this._exited) h.refSource(this._id, true); };
-Worker.prototype.unref = function unref() { if (!this._exited) h.refSource(this._id, false); };
+}
+ref() { if (!this._exited) h.refSource(this._id, true); }
+unref() { if (!this._exited) h.refSource(this._id, false); }
+get threadId() { return this._threadId; }
+get resourceLimits() { return this._limits; }
+// (The worker's stdio is not piped to its parent: no streams.)
+get stdin() { return null; }
+get stdout() { return null; }
+get stderr() { return null; }
+getHeapSnapshot(options) {
+  return Promise.reject(codeError(Error, "The getHeapSnapshot() method is not implemented", "ERR_METHOD_NOT_IMPLEMENTED"));
+}
+}
 
 // ------------------------------------------------------------- the worker
 var parentPort = null;
 var workerData = null;
 var resourceLimits = {};
 if (!info.isMain) {
-  var M = g[MSG] || messaging();
+  var M = messaging();
   h.portAdopt(info.port);
   parentPort = M.makePort(info.port);
   var bundle = info.data;
@@ -200,13 +208,24 @@ var exportsObj = {
   receiveMessageOnPort: receiveMessageOnPort,
   markAsUntransferable: function markAsUntransferable(obj) { h.markUntransferable(obj); },
   isMarkedAsUntransferable: function isMarkedAsUntransferable(obj) { return h.isUntransferable(obj); },
+  markAsUncloneable: function markAsUncloneable(obj) {
+    if ((typeof obj === "object" && obj !== null) || typeof obj === "function") {
+      messaging().markUncloneable(obj);
+    }
+  },
+  moveMessagePortToContext: function moveMessagePortToContext() {
+    throw codeError(Error, "The moveMessagePortToContext() method is not implemented", "ERR_METHOD_NOT_IMPLEMENTED");
+  },
+  postMessageToThread: async function postMessageToThread(threadId, value, transferList, timeout) {
+    throw codeError(Error, "The postMessageToThread() method is not implemented", "ERR_METHOD_NOT_IMPLEMENTED");
+  },
   setEnvironmentData: function (k, v) { if (v === undefined) envData.delete(k); else envData.set(k, v); },
   getEnvironmentData: function (k) { return envData.get(k); }
 };
+// (Loading this module installs the deferred messaging group.)
+messaging();
 ["MessageChannel", "MessagePort", "BroadcastChannel"].forEach(function (n) {
-  Object.defineProperty(exportsObj, n, {
-    get: function () { return g[n]; }, enumerable: true, configurable: true
-  });
+  exportsObj[n] = g[n];
 });
 lib.worker_threads = exportsObj;
 })

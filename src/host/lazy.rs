@@ -71,6 +71,7 @@ pub const DEFERRED_GLOBALS: [&[&str]; 6] = [
     &["AbortSignal", "AbortController"],
     &[
         "BroadcastChannel",
+        "CustomEvent",
         "Event",
         "EventTarget",
         "MessageChannel",
