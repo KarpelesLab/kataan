@@ -109,3 +109,15 @@ fn vm_contexts_copied_from_a_template() {
 fn vm_realm_closures() {
     assert_eq!(run("realm_closures.js"), expected("realm_closures.js"));
 }
+
+/// Compiled code's calls between realms: a hot loop's calls into a
+/// context's functions (and the context's back into the main realm's) run
+/// in the callee's realm — its globals, intrinsics and errors — and return
+/// to the caller's, through throws, recursion to the depth limit and
+/// polymorphic sites; the main realm's closures made between them stay
+/// the main realm's, also when the context is first to read their
+/// `prototype`; stack traces show both realms' frames.
+#[test]
+fn vm_realm_calls() {
+    assert_eq!(run("realm_calls.js"), expected("realm_calls.js"));
+}

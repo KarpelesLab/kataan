@@ -125,6 +125,7 @@ impl Realm {
             chain_lookups: fresh.chain_lookups,
             sparse_array_lengths: self.sparse_array_lengths.clone(),
             default_object_proto: self.default_object_proto.clone(),
+            main_object_proto: self.main_object_proto.clone(),
             native_protos: self.native_protos.clone(),
             callable_null_protos: self.callable_null_protos.clone(),
             vm_fn_default_proto: self.vm_fn_default_proto.clone(),

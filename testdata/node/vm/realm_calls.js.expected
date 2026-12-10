@@ -1,0 +1,9 @@
+calls 90000
+realm ctx main 20000 20000 20000
+throws 199 199 20 20000
+closures 399980000 20000 400 400
+back 400000000 399980000 true
+poly 7670784
+stack 10
+trace TypeError: neg -1 | at Object.fail | at mainCaller
+deep true ctx main 6

@@ -644,6 +644,12 @@ pub struct Realm {
     /// [`new_object`](Realm::new_object) once the global environment is set up. A
     /// `None`-proto object (`Object.create(null)`) opts out explicitly.
     default_object_proto: Option<Handle>,
+    /// The main realm's `default_object_proto` as it last ran with it, kept
+    /// when another realm is entered: the `[[Prototype]]` of the `prototype`
+    /// object a main-realm closure that owes it gets when it is made while
+    /// another realm runs ([`materialize_owing`](Realm::materialize_owing)),
+    /// so entering a realm need not make every owed one first.
+    main_object_proto: Option<Handle>,
     /// Explicit `[[Prototype]]` links for callable cells that have no inline
     /// object part (natives, bound natives) — e.g. each typed-array constructor's
     /// prototype is the shared `%TypedArray%` intrinsic. Keyed by handle; same
@@ -1799,6 +1805,7 @@ impl Realm {
             chain_lookups: core::cell::RefCell::new(alloc::vec::Vec::new()),
             sparse_array_lengths: alloc::collections::BTreeMap::new(),
             default_object_proto: None,
+            main_object_proto: None,
             native_protos: handle_map::HandleKeyedMap::new(),
             callable_null_protos: alloc::collections::BTreeSet::new(),
             vm_fn_default_proto: None,
@@ -2416,6 +2423,9 @@ impl Realm {
             crate::object::bump_proto_epoch();
         }
         crate::object::proto_epoch_switch(s.realm, self.epoch_owner);
+        if self.running_realm == 0 {
+            self.main_object_proto = self.default_object_proto;
+        }
         self.default_object_proto = s.default_object_proto;
         self.jit_default_proto = s
             .default_object_proto
@@ -2697,6 +2707,13 @@ impl Realm {
         let realm = self.running_realm as usize;
         if !self.in_created_realm {
             self.set_jit_vmfn_realm(0);
+            // The main realm's closures need no record while its
+            // `%Function.prototype%` is the recorded default — what the
+            // interpreter's `link_vm_fn_proto` would find on its next
+            // closure, known now: compiled code makes the main realm's
+            // closures inline again right after a call into another realm.
+            self.jit_vmfn_plain = self.function_proto_intrinsic.is_some()
+                && self.vm_fn_default_proto == self.function_proto_intrinsic;
             self.jit_array_tag = crate::cell::ARRAY_PROTO_MAIN;
             self.jit_coll_tag = crate::cell::COLL_PROTO_MAIN;
             self.jit_tagless = false;
@@ -3954,6 +3971,9 @@ impl Realm {
         // A created realm's closure gets its own realm's `%Object.prototype%`
         // (`may_owe_in_created_realm`), whichever realm runs now.
         let own = match self.fn_realm_no(h) {
+            // (A main-realm closure made owing while another realm runs:
+            // the main realm's own `%Object.prototype%`.)
+            0 if self.running_realm != 0 => self.main_object_proto,
             0 => None,
             n if u32::from(n) == self.running_realm => None,
             n => self
