@@ -1781,6 +1781,15 @@ pub(crate) fn compile(
                 exec_op(&mut a, pc);
                 a.bind(done);
             }
+            // `OrdinaryCallBindThis` with no reader (as the x86-64 tier's
+            // lowering): the bound `this` (the running realm's global
+            // `this`, or a `ToObject` wrapper) is unobservable when no other
+            // op names the register, so nothing is computed.
+            Op::BindThis { this }
+                if !ops
+                    .iter()
+                    .enumerate()
+                    .any(|(i, o)| i != pc && crate::bytecode::op_mentions_reg(o, this)) => {}
             Op::BindThis { this } => {
                 // An ordinary object is its own `this`: nothing to do. Anything
                 // else is the interpreter's op.
