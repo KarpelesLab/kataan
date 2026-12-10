@@ -102,6 +102,16 @@ fn http_and_net_diagnostics_channels() {
     assert_eq!(run("http-channels.js"), expected("http-channels.js"));
 }
 
+/// fetch's `undici:*` diagnostics channels: request create (with
+/// `addHeader` reaching the server) / sendHeaders / bodySent / headers /
+/// trailers / error, with the fields APM tools read, a redirect hop as a
+/// request of its own.
+#[cfg(feature = "fetch")]
+#[test]
+fn fetch_undici_diagnostics_channels() {
+    assert_eq!(run("fetch-channels.js"), expected("fetch-channels.js"));
+}
+
 /// HTTP server limits: `headersTimeout` / `requestTimeout` (408, or
 /// `clientError`), their defaults and validation, idle keep-alive
 /// connections left alone, `maxRequestsPerSocket` with `'dropRequest'`.

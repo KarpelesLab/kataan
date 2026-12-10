@@ -2608,6 +2608,23 @@ over `purecrypto`.
   for the offered list), where undici sends `http/1.1` — invisible to a
   server unless it insists on ALPN (an h2-only server then fails after the
   handshake instead of in it, a `fetch failed` either way).
+- **`undici:*` diagnostics channels** (2026-12-10): fetch publishes
+  `undici:request:create` (`request.origin` / `method` / `path` /
+  `headers` as a flat name / value array, `completed`, `aborted`,
+  `idempotent`, and `addHeader(name, value)`, which still reaches the
+  server), `undici:client:sendHeaders` (the request head as text),
+  `undici:request:bodySent`, `undici:request:headers` (`response.statusCode`
+  / `statusText` / `headers` as name / value Buffers),
+  `undici:request:trailers` and `undici:request:error` (the underlying
+  error, not the `fetch failed` TypeError), one request per redirect hop,
+  as undici does (`net/fetch-channels.js`, recorded from Node). Plain
+  objects, not undici's classes. Differences: `sendHeaders` / `bodySent`
+  come once the response head is in (the native client reports no earlier
+  step), so a request failing before a response — a reset connection —
+  publishes neither where undici publishes both; `socket` is a stand-in
+  without addresses; the connection-level `undici:client:beforeConnect` /
+  `connected` / `connectError` are not published. Response header names
+  are lower-cased (undici keeps the server's spelling).
 - **Left:** streamed uploads always use a direct HTTP/1.1 connection (no
   proxy); rsurl
   itself buffers a

@@ -1,0 +1,24 @@
+--- POST
+undici:request:create POST http://127.0.0.1:PORT/path?q=1 x-a=b completed=false aborted=false addHeader=function idempotent=false
+undici:client:sendHeaders POST http://127.0.0.1:PORT/path?q=1 x-a=b completed=false aborted=false head="POST /path?q=1 HTTP/1.1" hasXa=true socket=object
+undici:request:bodySent POST http://127.0.0.1:PORT/path?q=1 x-a=b completed=false aborted=false
+undici:request:headers POST http://127.0.0.1:PORT/path?q=1 x-a=b completed=false aborted=false status=200 OK x-test=yes buffers=true
+undici:request:trailers POST http://127.0.0.1:PORT/path?q=1 x-a=b completed=true aborted=false trailers=0
+200 POST /path?q=1 injected=undefined
+--- redirect
+undici:request:create GET http://127.0.0.1:PORT/redir x-a=b completed=false aborted=false addHeader=function idempotent=true
+undici:client:sendHeaders GET http://127.0.0.1:PORT/redir x-a=b completed=false aborted=false head="GET /redir HTTP/1.1" hasXa=true socket=object
+undici:request:bodySent GET http://127.0.0.1:PORT/redir x-a=b completed=false aborted=false
+undici:request:headers GET http://127.0.0.1:PORT/redir x-a=b completed=false aborted=false status=302 Found x-test=undefined buffers=true
+undici:request:trailers GET http://127.0.0.1:PORT/redir x-a=b completed=true aborted=false trailers=0
+undici:request:create GET http://127.0.0.1:PORT/inject x-a=b completed=false aborted=false addHeader=function idempotent=true
+undici:client:sendHeaders GET http://127.0.0.1:PORT/inject x-a=b completed=false aborted=false head="GET /inject HTTP/1.1" hasXa=true socket=object
+undici:request:bodySent GET http://127.0.0.1:PORT/inject x-a=b completed=false aborted=false
+undici:request:headers GET http://127.0.0.1:PORT/inject x-a=b completed=false aborted=false status=200 OK x-test=yes buffers=true
+undici:request:trailers GET http://127.0.0.1:PORT/inject x-a=b completed=true aborted=false trailers=0
+200 true GET /inject injected=yes
+--- refused
+undici:request:create GET http://127.0.0.1:PORT/x x-a=undefined completed=false aborted=false addHeader=function idempotent=true
+undici:request:error GET http://127.0.0.1:PORT/x x-a=undefined completed=false aborted=false error=true
+TypeError fetch failed
+distinct requests 4

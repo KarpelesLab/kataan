@@ -939,6 +939,84 @@
     return { stream: made.stream, controller: made };
   }
 
+  // ---- `undici:*` diagnostics channels -----------------------------------
+  //
+  // Node's fetch is undici, which publishes each request's life on
+  // diagnostics channels; APM tools subscribe to them. This fetch is native,
+  // so it publishes the main ones itself, with objects carrying the fields
+  // undici documents (not undici's own classes): `undici:request:create`
+  // ({ request }, where `request.addHeader(name, value)` still adds to what
+  // is sent), `undici:client:sendHeaders` ({ request, headers, socket }: the
+  // request head as text, and a stand-in socket without addresses) and
+  // `undici:request:bodySent` (both once the response head is in: the
+  // native client reports no earlier step, so a request failing before a
+  // response publishes neither), `undici:request:headers` ({ request,
+  // response: { statusCode, statusText, headers } }, the headers as
+  // alternating name / value Buffers), `undici:request:trailers` ({ request,
+  // trailers: [] }) and `undici:request:error` ({ request, error }). Each
+  // redirect hop is a request of its own, as in undici. Not published: the
+  // connection-level `undici:client:beforeConnect` / `connected` /
+  // `connectError` (the native client's connections are not visible here).
+  // `node:diagnostics_channel` is loaded on the first network fetch.
+  var dcState = null;
+  function undiciChannels() {
+    if (dcState !== null) return dcState;
+    dcState = false;
+    try {
+      var cjs = g[Symbol.for('kataan.cjs')];
+      var dc = cjs && cjs.builtin('diagnostics_channel');
+      if (dc && typeof dc.channel === 'function') {
+        dcState = {
+          create: dc.channel('undici:request:create'),
+          sendHeaders: dc.channel('undici:client:sendHeaders'),
+          bodySent: dc.channel('undici:request:bodySent'),
+          headers: dc.channel('undici:request:headers'),
+          trailers: dc.channel('undici:request:trailers'),
+          error: dc.channel('undici:request:error')
+        };
+      }
+    } catch (e) {
+      dcState = false;
+    }
+    return dcState;
+  }
+  // (The headers src/host/fetch.rs sends unless the request has them.)
+  var SENT_DEFAULTS = [['accept', '*/*'], ['accept-language', '*'], ['user-agent', 'kataan'],
+    ['accept-encoding', 'gzip, deflate, br']];
+  var IDEMPOTENT = ['GET', 'HEAD', 'OPTIONS', 'TRACE', 'PUT', 'DELETE'];
+  // What `undici:*` subscribers get as `request`.
+  function DiagnosticsRequest(method, url, list, body) {
+    var flat = [];
+    var seen = {};
+    for (var i = 0; i < list.length; i++) {
+      flat.push(list[i][0], list[i][1]);
+      seen[list[i][0]] = true;
+    }
+    for (var j = 0; j < SENT_DEFAULTS.length; j++) {
+      if (!seen[SENT_DEFAULTS[j][0]]) flat.push(SENT_DEFAULTS[j][0], SENT_DEFAULTS[j][1]);
+    }
+    this.method = method;
+    this.origin = url.origin;
+    this.path = url.pathname + url.search;
+    this.headers = flat;
+    this.body = body;
+    this.completed = false;
+    this.aborted = false;
+    this.upgrade = null;
+    this.idempotent = IDEMPOTENT.indexOf(method) >= 0;
+    this.host = url.host;
+    Object.defineProperty(this, 'added', { value: [], writable: true });
+  }
+  DiagnosticsRequest.prototype.addHeader = function addHeader(key, value) {
+    var k = String(key), v = String(value);
+    this.headers.push(k, v);
+    if (this.added) this.added.push([k.toLowerCase(), v]);
+    return this;
+  };
+  function headBytes(s) {
+    return typeof g.Buffer === 'function' ? g.Buffer.from(s, 'latin1') : s;
+  }
+
   function transfer(request, r, body, upload) {
     var signal = r.signal;
     if (signal.aborted) {
@@ -957,6 +1035,21 @@
     var pullWaiter = null;
     var resolveP, rejectP;
     var promise = new Promise(function (res, rej) { resolveP = res; rejectP = rej; });
+    var channels = undiciChannels();
+    var hopRequest = null; // the current hop's DiagnosticsRequest, until it ends
+    function publishEnd(kind, err) {
+      var dr = hopRequest;
+      if (dr === null) return;
+      hopRequest = null;
+      if (kind === 'trailers') {
+        dr.completed = true;
+        if (channels.trailers.hasSubscribers) channels.trailers.publish({ request: dr, trailers: [] });
+      } else if (channels.error.hasSubscribers) {
+        if (err === signal.reason) dr.aborted = true;
+        var shown = err instanceof TypeError && err.message === 'fetch failed' && err.cause !== undefined ? err.cause : err;
+        channels.error.publish({ request: dr, error: shown });
+      }
+    }
 
     function wake() {
       if (pullWaiter) { var w = pullWaiter; pullWaiter = null; w(); }
@@ -974,6 +1067,7 @@
     }
     function fail(err) {
       if (finished) return;
+      if (channels) publishEnd('error', err);
       finish();
       abortTransfer(currentId);
       dropUpload(err);
@@ -1012,10 +1106,40 @@
           });
         };
       }
-      id = currentId = start(method, stripFragment(current), headers, body,
+      var sent = headers;
+      var dr = null;
+      if (channels) {
+        hopRequest = null;
+        var target = new g.URL(stripFragment(current));
+        dr = new DiagnosticsRequest(method, target, headers, body);
+        if (channels.create.hasSubscribers) channels.create.publish({ request: dr });
+        // (Headers a subscriber added go out with this hop only.)
+        if (dr.added.length) sent = headers.concat(dr.added);
+        dr.added = null;
+        hopRequest = dr;
+      }
+      id = currentId = start(method, stripFragment(current), sent, body,
         function onHead(status, statusText, list) {
           if (mine !== hop || finished || headSeen) return;
           headSeen = true;
+          if (dr !== null && hopRequest === dr) {
+            // (The native client tells only of the response: the request
+            // head and body were sent by then.)
+            if (channels.sendHeaders.hasSubscribers) {
+              var text = dr.method + ' ' + dr.path + ' HTTP/1.1\r\nhost: ' + dr.host + '\r\nconnection: keep-alive\r\n';
+              for (var k = 0; k < dr.headers.length; k += 2) text += dr.headers[k] + ': ' + dr.headers[k + 1] + '\r\n';
+              channels.sendHeaders.publish({ request: dr, headers: text, socket: { remoteAddress: undefined, remotePort: undefined } });
+            }
+            if (channels.bodySent.hasSubscribers) channels.bodySent.publish({ request: dr });
+            if (channels.headers.hasSubscribers) {
+              var raw = [];
+              for (var h = 0; h < list.length; h++) raw.push(headBytes(list[h][0]), headBytes(list[h][1]));
+              channels.headers.publish({
+                request: dr,
+                response: { statusCode: status, headers: raw, statusText: statusText }
+              });
+            }
+          }
           var loc = null;
           for (var i = 0; i < list.length; i++) if (list[i][0] === 'location') { loc = list[i][1]; break; }
           if (REDIRECT.indexOf(status) >= 0 && loc !== null && r.redirect !== 'manual') {
@@ -1042,6 +1166,7 @@
               headers = headers.filter(function (e) { return CREDENTIAL_HEADERS.indexOf(e[0]) < 0; });
             }
             abortTransfer(currentId);
+            if (channels) publishEnd('trailers');
             current = next.href;
             issue();
             return;
@@ -1072,6 +1197,7 @@
         function onDone(err) {
           if (mine !== hop || finished) return;
           if (err !== undefined) return fail(fetchFailed(err));
+          if (channels) publishEnd('trailers');
           finish();
           if (!response) rejectP(fetchFailed('no response'));
           else if (controller) { try { controller.close(); } catch (e) { void e; } }
