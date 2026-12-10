@@ -1741,6 +1741,15 @@ impl<T> Heap<T> {
         self.slots = new_slots;
         self.live = self.slots.len();
         self.counted = self.allocs_since_gc;
+        // GC-verification mode's records name slots of the table just
+        // replaced: the objects it kept for them are gone (unmarked, so not
+        // copied), and the slots past the compacted ones are pushed afresh at
+        // generation `0`, the bits of many a recorded handle. Kept, they would
+        // count a new object's use as a use of a collected one; every live
+        // reference was forwarded, so no recorded handle is held any more.
+        if let Some(p) = &mut self.poison {
+            p.freed = FreedSet::default();
+        }
         // Ages are kept, so a young survivor stays young: every slot is a
         // candidate for the next minor collection's sweep (which skips the old
         // ones), and every old one is remembered, which also settles the
@@ -2082,6 +2091,32 @@ mod tests {
             assert_eq!(h.get(a), Some(&if reversed { 10 } else { 20 }));
             assert_eq!(h.get(b), Some(&if reversed { 20 } else { 10 }));
         }
+    }
+
+    #[test]
+    fn gc_verify_records_end_with_the_compaction_that_drops_their_slots() {
+        // Verification mode records a swept object's handle (and keeps the
+        // object); compaction drops it and rebuilds the slot table, and a
+        // later allocation pushes a slot at a recorded index and generation.
+        // Its use is no use of a collected handle.
+        struct V;
+        impl crate::gc::Trace for V {
+            fn trace(&self, _: &mut dyn FnMut(Handle)) {}
+        }
+        let mut h: Heap<V> = Heap::new();
+        h.enable_gc_verify(true);
+        let kept = h.alloc(V);
+        let dead = h.alloc(V);
+        let mut marks = crate::gc::MarkSet::default();
+        marks.insert(kept);
+        crate::gc::sweep_full(&mut h, &marks);
+        assert!(h.get(kept).is_some());
+        let map = h.compact_to(&marks);
+        assert_eq!(map.len(), 1);
+        let fresh = h.alloc(V);
+        assert_eq!(fresh, dead, "the pushed slot takes the swept handle's bits");
+        assert!(h.get(fresh).is_some());
+        assert_eq!(h.gc_verify_hits(), 0);
     }
 
     #[test]
