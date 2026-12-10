@@ -2362,25 +2362,51 @@ TDZ): the VM's method lookup (`vm_method_of`) read a host-exotic
 object's slot directly. A module namespace's method is now its `[[Get]]`
 then the call (the deferred evaluation collecting, as a read's does),
 which also makes `ns.f()` see a reassigned `export let f` / function.
-**Stale registers keep dead weak targets alive while
-a frame is suspended:** `async function f() { fr.register({}, 'x'); await
-…; }` never sees its cleanup before `f` returns (Node does, after a
-`gc()`): the object sits in the argument temporary of the `register` call,
-and a suspended frame saves its whole register file; a frame's published
-copy (`frame_shadow`) and the legacy `f.arguments` record (`vm_args_buf`)
-are other holders, live for a call. Clearing argument registers at call
-return is unsound — a call's arguments are any registers (`Vec<Reg>`), the
-caller's live locals among them — and clearing dead registers at a
-safepoint or a suspension needs register liveness at the resume point for
-exactly the code `nbvm::fresh_lit`'s analysis refuses (generators, async
-functions, handlers, `arguments`, direct `eval`), and the same in the
-compiled tier's frames. The cheap sound shape is the compiler's: an
-`Await` / `Yield` op carrying the register watermark at that point (the
-registers above it are free by the allocator's stack discipline), the
-suspension saving only those below — no cost on the call path, one field
-on the two ops and the JIT's suspension. Not done: it changes the bytecode
-format and the compiled tier. A cleanup a program depends on is registered
-from a helper function (its frame has returned by the next job).
+**A suspended frame keeps no dead register (2026-12-10):**
+`async function f() { fr.register({}, 'x'); await …; }` sees its cleanup
+before `f` returns (it never did: the object sat in the argument temporary
+of the `register` call, and a suspended frame saved its whole register
+file), a generator suspended after `use(makeBig())` no longer holds the
+array, and a long-lived async loop holds one iteration's live values only.
+The ROADMAP's earlier sketch — an `Await` / `Yield` carrying the
+allocator's register watermark — does not work: the compiler hands out a
+fresh register per temporary and almost never releases one, so every dead
+temporary sits below any watermark. Instead each suspension op (`Await`,
+`Yield`, `YieldResume`, `YieldDelegate`) carries `nbvm::DeadRegs`, ranges
+computed once per body by `nbvm::suspend_live`: a backward liveness
+(uses: every register an op names, through the verifier's own
+enumeration, but the destination of the ops that surely write it; the
+live-in of every handler's catch entry live at every op and never killed,
+so no handler stack shape is needed; a resumption writing the landed value
+and a captured kind) gives what no resumption reads before writing, and a
+forward pass keeps the set to what may hold a heap reference written since
+entry or the last suspension (a constant, a boolean or a `typeof` name
+holds none; straight-line code clears a temporary once, a loop the
+temporaries of one iteration). The `this` register is kept (an async stack
+trace reads it). The interpreter's arm, `jit_helper_suspend` (both
+backends) and the x86-64 body's in-line suspension (up to 64 stores, else
+the helper) clear them after taking the yielded or awaited value; an
+artifact's ops get them recomputed on load (the format is unchanged).
+Bodies past 2^25 `ops × registers` bits clear nothing;
+`KATAAN_SUSPEND_CLEAR=0` turns it off. Cost (min of 9 runs, loaded
+machine): compiled tiers within 1-2 ms of before on 1M awaits (18 → 20 ms,
+a loop with temporaries 26 → 27 ms), 3M generator `next()` (84 → 86 ms),
+3M `for-of` yields (126 → 128), 300k async-generator yields (67 → 68), and
+the `bench/js` set unchanged; the interpreter (`KATAAN_JIT=0`) runs the
+same generator loops 3-7% slower, about as much with the clearing turned
+off (the dispatch loop's layout, not the stores). Checked by
+`tests/suspend_registers.rs` (fixtures recorded from Node: collection
+while suspended, and expressions spanning `await` / `yield` — operands,
+call arguments, destructuring, templates, class bodies, `try` /
+`finally`, `for await`, async generators, `return()` / `throw()` — in
+every tier, plain and under `KATAAN_GC_VERIFY=panic
+KATAAN_GC_THRESHOLD=256`), and by test262 in the default and eager tiers
+with `KATAAN_SUSPEND_POISON=1`, which clears to the TDZ sentinel so a
+wrongly cleared register shows (53374 pass, as without). **Still open:**
+an inlined callee's sub-window above the body's registers (the compiled
+tier's own) is not cleared at a suspension; a frame's published copy
+(`frame_shadow`) and the legacy `f.arguments` record (`vm_args_buf`) hold
+dead arguments for the length of a call; `GeneratorStart` clears nothing.
 **The GC stress run is fast again:** `cargo test --release --lib gc` under
 `KATAAN_GC_VERIFY=panic KATAAN_GC_THRESHOLD=256` took 868 s with
 `KATAAN_JIT=0` (the interpreter polls every back-edge, so a churn collects

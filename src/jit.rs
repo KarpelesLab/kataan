@@ -2864,7 +2864,7 @@ const MAX_GENERIC_OPS: usize = 8192;
 /// suspension clears with stores of its own; a suspension clearing more
 /// calls the suspension helper, which clears them.
 #[cfg(all(feature = "alloc", jit_native))]
-const INLINE_SUSPEND_CLEARS: usize = 24;
+const INLINE_SUSPEND_CLEARS: usize = 64;
 
 /// Lowers a `nbvm::FnProto` to the generic-tier IR, one [`GenericOp`] per
 /// bytecode op. Ops with a dedicated lowering (constants, moves, `+`/`-`/`*`/`/`/

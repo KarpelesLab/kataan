@@ -9,11 +9,11 @@
 //! dead temporary last pointed at).
 //!
 //! So each suspension op carries [`DeadRegs`]: the registers no resumption
-//! reads before writing, and that may hold a value at the suspension. Every
-//! tier clears them to `undefined` as the frame suspends — the interpreter's
-//! arm, the compiled code's suspension helper (both backends) and the
-//! x86-64 body's in-line suspension — after taking what the op yields or
-//! awaits.
+//! reads before writing, and that may hold a heap reference at the
+//! suspension. Every tier clears them to `undefined` as the frame
+//! suspends — the interpreter's arm, the compiled code's suspension helper
+//! (both backends) and the x86-64 body's in-line suspension — after
+//! taking what the op yields or awaits.
 //!
 //! **Soundness** is a backward register liveness over the body (computed
 //! here, [`annotate`]), which may only over-approximate what is live:
@@ -36,12 +36,14 @@
 //! The `this` register (`n_params + n_captures`) is never cleared: an async
 //! stack trace reads it from a suspended frame (`stack_trace`).
 //!
-//! **Cost.** A register is cleared only where it may hold a value written
-//! since the frame was entered or last suspended (a forward "maybe written"
-//! pass, a suspension's clears removing what they cleared), so straight-line
+//! **Cost.** A register is cleared only where it may hold a heap reference
+//! written since the frame was entered or last suspended (a forward pass: a
+//! constant, a boolean or a `typeof` name holds none, a `Move` copies the
+//! fact, a suspension's clears remove what they cleared), so straight-line
 //! code clears each temporary once, and a loop's suspension the temporaries
 //! of one iteration. The sets are stored as ranges. A body too large for the
-//! analysis ([`MAX_BITS`]) clears nothing.
+//! analysis ([`MAX_BITS`]) clears nothing; `KATAAN_SUSPEND_CLEAR=0` turns the
+//! clearing off.
 
 use super::{Op, Reg};
 use crate::nanbox::NanBox;
@@ -82,13 +84,7 @@ impl DeadRegs {
     #[inline]
     pub fn clear(&self, regs: &mut [NanBox]) {
         if let Some(rs) = &self.0 {
-            let v = fill_value();
-            for &(a, b) in rs.iter() {
-                let end = (b as usize).min(regs.len());
-                if let Some(s) = regs.get_mut(a as usize..end) {
-                    s.fill(v);
-                }
-            }
+            clear_ranges(rs, regs);
         }
     }
 
@@ -115,6 +111,31 @@ impl DeadRegs {
             DeadRegs(None)
         } else {
             DeadRegs(Some(out.into()))
+        }
+    }
+}
+
+/// Whether bodies get their [`DeadRegs`]: unless `KATAAN_SUSPEND_CLEAR=0`
+/// (a suspension then keeps its whole register file, as before). Read once.
+fn enabled() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("KATAAN_SUSPEND_CLEAR").is_none_or(|v| v != "0"))
+    }
+    #[cfg(not(feature = "std"))]
+    true
+}
+
+/// [`DeadRegs::clear`]'s work, kept out of line (out of the interpreter's
+/// dispatch loop).
+#[inline(never)]
+fn clear_ranges(rs: &[(Reg, Reg)], regs: &mut [NanBox]) {
+    let v = fill_value();
+    for &(a, b) in rs {
+        let end = (b as usize).min(regs.len());
+        if let Some(s) = regs.get_mut(a as usize..end) {
+            s.fill(v);
         }
     }
 }
@@ -257,6 +278,63 @@ fn access(op: &Op, defs: &mut Vec<Reg>, uses: &mut Vec<Reg>) {
     }
 }
 
+/// One op's step of the forward pass: which registers may hold a heap
+/// reference after it. A register holding only a primitive (a constant, a
+/// boolean, a `typeof` name) keeps nothing alive, so it need not be
+/// cleared. An op not modelled here may write any register it names.
+fn forward(op: &Op, (defs, uses): &(Vec<Reg>, Vec<Reg>), cur: &mut [u64], n_regs: usize) {
+    let get = |cur: &[u64], r: Reg| {
+        (r as usize) < n_regs && cur[r as usize / 64] & (1u64 << (r % 64)) != 0
+    };
+    match op {
+        Op::Move { dst, src } => {
+            if get(cur, *src) {
+                set(cur, *dst, n_regs);
+            } else {
+                unset(cur, *dst, n_regs);
+            }
+        }
+        Op::LoadConst { dst, value } if value.as_handle().is_none() => unset(cur, *dst, n_regs),
+        Op::Lt { dst, .. }
+        | Op::StrictEq { dst, .. }
+        | Op::Not { dst, .. }
+        | Op::Compare { dst, .. }
+        | Op::Relational { dst, .. }
+        | Op::TypeOf { dst, .. }
+        | Op::TypeofGlobal { dst, .. }
+            if defs.contains(dst) && !uses.contains(dst) =>
+        {
+            unset(cur, *dst, n_regs);
+        }
+        // Reads only.
+        Op::Jump { .. }
+        | Op::JumpIfFalse { .. }
+        | Op::Return { .. }
+        | Op::Throw { .. }
+        | Op::PopHandler
+        | Op::CheckTdz { .. }
+        | Op::CheckObject { .. }
+        | Op::RequireObjectCoercible { .. }
+        | Op::CellSet { .. }
+        | Op::SetProp { .. }
+        | Op::SetPropStrict { .. }
+        | Op::SetKey { .. }
+        | Op::SetKeyStrict { .. }
+        | Op::SetElem { .. }
+        | Op::StoreGlobal { .. } => {}
+        _ if sure_def(op).is_some_and(|d| defs.contains(&d) && !uses.contains(&d)) => {
+            for &d in defs {
+                set(cur, d, n_regs);
+            }
+        }
+        _ => {
+            for &r in defs.iter().chain(uses) {
+                set(cur, r, n_regs);
+            }
+        }
+    }
+}
+
 /// The ops that end their block, and where control goes after `pc`.
 fn successors(op: &Op, pc: usize, out: &mut Vec<usize>) {
     out.clear();
@@ -291,6 +369,9 @@ pub(crate) fn annotate(
     is_generator: bool,
 ) {
     if !(is_async || is_generator) || n_regs == 0 || n_regs > usize::from(Reg::MAX) {
+        return;
+    }
+    if !enabled() {
         return;
     }
     let n = ops.len();
@@ -495,7 +576,7 @@ fn analyze(
     for &(_, r) in sites {
         live_at(r, &mut buf);
         let mut dead: Vec<u64> = buf.iter().map(|w| !w).collect();
-        if n_regs % 64 != 0
+        if !n_regs.is_multiple_of(64)
             && let Some(last) = dead.last_mut()
         {
             *last &= (1u64 << (n_regs % 64)) - 1;
@@ -510,7 +591,7 @@ fn analyze(
         .enumerate()
         .map(|(i, &(pc, _))| (pc, i))
         .collect();
-    // --- forward: the registers that may hold a value ---------------------
+    // --- forward: the registers that may hold a heap reference ----
     // At entry the call's inputs; at a catch entry whatever may hold one
     // anywhere (a throw comes from some op of the body).
     let mut may_in = vec![0u64; nb * words];
@@ -540,14 +621,10 @@ fn analyze(
             }
             cur.copy_from_slice(&may_in[b * words..(b + 1) * words]);
             for pc in starts[b]..end_of(b) {
-                // (An op may write any register it names.)
-                let (d, u) = &acc[pc];
-                for &r in d.iter().chain(u) {
-                    set(&mut cur, r, n_regs);
-                }
+                forward(&ops[pc], &acc[pc], &mut cur, n_regs);
                 if let Some(&i) = site_at.get(&pc) {
                     or_into(&mut anywhere, &cur);
-                    // What it clears: what may hold a value and is dead.
+                    // What it clears: what may hold a heap reference and is dead.
                     for w in 0..words {
                         clears[i][w] |= cur[w] & site_dead[i][w];
                         cur[w] &= !site_dead[i][w];
@@ -625,7 +702,8 @@ mod tests {
         let Op::Await { dead, .. } = &ops[4] else {
             unreachable!()
         };
-        assert_eq!(dead.ranges(), &[(2, 5)]);
+        // (`r3` holds a number: nothing to free.)
+        assert_eq!(dead.ranges(), &[(2, 3), (4, 5)]);
     }
 
     /// A register a catch block reads stays, wherever the suspension is.
