@@ -565,3 +565,56 @@ fn eval_errors_match_node() {
     assert!(stderr.contains("ERR_EVAL_ESM_CANNOT_PRINT"), "{stderr}");
     assert_eq!(out.status.code(), Some(1));
 }
+
+/// As in Node, ES module code (a file or `-e` module source) has no
+/// `require`, CommonJS code has its own, and no Kataan-only global
+/// (`path`, `util`, a `Symbol.for` loader key) is visible.
+#[test]
+fn require_only_in_commonjs_and_no_extra_globals() {
+    let (stdout, stderr, ok) =
+        run_e(r#"import fs from "node:fs"; console.log(typeof require, typeof fs.readFileSync)"#);
+    assert_eq!(stdout, "undefined function\n", "stderr: {stderr}");
+    assert!(ok);
+    let (stdout, _, ok) = run_e("console.log(typeof require, typeof require('node:path').join)");
+    assert_eq!(stdout, "function function\n");
+    assert!(ok);
+    let dir = fixture_dir(
+        "esm-globals",
+        &[
+            (
+                "m.mjs",
+                "console.log(typeof require, ['path', 'os', 'util', 'querystring'].map((n) => typeof globalThis[n]).join(), Object.getOwnPropertySymbols(globalThis).length);\n",
+            ),
+            (
+                "c.cjs",
+                "console.log(typeof require, typeof module, typeof globalThis.require);\n",
+            ),
+        ],
+    );
+    let (stdout, stderr, ok) = run_file("run", &dir.join("m.mjs"));
+    assert_eq!(
+        stdout, "undefined undefined,undefined,undefined,undefined 1\n",
+        "stderr: {stderr}"
+    );
+    assert!(ok);
+    let (stdout, stderr, ok) = run_file("run", &dir.join("c.cjs"));
+    assert_eq!(stdout, "function object undefined\n", "stderr: {stderr}");
+    assert!(ok);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `process` has Node's default 'warning' listener (so its event names
+/// match Node's), and a warning still prints once.
+#[test]
+fn process_default_warning_listener() {
+    let (stdout, stderr, ok) = run_e(
+        "console.log(process.eventNames().join(), process.listenerCount('warning')); process.emitWarning('careful');",
+    );
+    assert_eq!(stdout, "newListener,removeListener,warning 1\n");
+    assert_eq!(
+        stderr.matches("Warning: careful").count(),
+        1,
+        "stderr: {stderr}"
+    );
+    assert!(ok);
+}
