@@ -100,20 +100,20 @@ var proto = {
     var o = Object.assign({ customInspect: false }, this._inspectOptions, options);
     write(this, false, util.inspect(obj, o));
   },
-  time: function time(label) {
-    label = label === undefined ? "default" : String(label);
+  time: function time(label = "default") {
+    label = String(label);
     if (this._times.has(label)) { warn("Label '" + label + "' already exists for console.time()"); return; }
     this._times.set(label, g.performance.now());
   },
-  timeEnd: function timeEnd(label) {
-    label = label === undefined ? "default" : String(label);
+  timeEnd: function timeEnd(label = "default") {
+    label = String(label);
     var t = this._times.get(label);
     if (t === undefined) { warn("No such label '" + label + "' for console.timeEnd()"); return; }
     this._times.delete(label);
     write(this, false, label + ": " + formatTime(g.performance.now() - t));
   },
-  timeLog: function timeLog(label) {
-    label = label === undefined ? "default" : String(label);
+  timeLog: function timeLog(label = "default") {
+    label = String(label);
     var t = this._times.get(label);
     if (t === undefined) { warn("No such label '" + label + "' for console.timeLog()"); return; }
     var rest = Array.prototype.slice.call(arguments, 1);
@@ -144,14 +144,14 @@ var proto = {
       s.write("\x1b[1;1H\x1b[0J");
     }
   },
-  count: function count(label) {
-    label = label === undefined ? "default" : String(label);
+  count: function count(label = "default") {
+    label = String(label);
     var n = (this._counts.get(label) || 0) + 1;
     this._counts.set(label, n);
     write(this, false, label + ": " + n);
   },
-  countReset: function countReset(label) {
-    label = label === undefined ? "default" : String(label);
+  countReset: function countReset(label = "default") {
+    label = String(label);
     if (!this._counts.has(label)) { warn("Count for '" + label + "' does not exist"); return; }
     this._counts.delete(label);
   },
@@ -168,11 +168,10 @@ var proto = {
     write(this, false, t);
   }
 };
-proto.debug = function debug() { this.log.apply(this, arguments); };
-proto.info = function info() { this.log.apply(this, arguments); };
-proto.dirxml = function dirxml() { this.log.apply(this, arguments); };
-proto.error = function error() { this.warn.apply(this, arguments); };
-proto.groupCollapsed = function groupCollapsed() { this.group.apply(this, arguments); };
+// (The same functions, as in Node.)
+proto.debug = proto.info = proto.dirxml = proto.log;
+proto.error = proto.warn;
+proto.groupCollapsed = proto.group;
 
 var METHODS = ["log", "warn", "dir", "time", "timeEnd", "timeLog", "trace", "assert", "clear",
   "count", "countReset", "group", "groupEnd", "table", "debug", "info", "dirxml", "error", "groupCollapsed"];

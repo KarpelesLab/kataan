@@ -113,6 +113,19 @@ function symbolLabel(sym) {
   return null;
 }
 
+// Function names that are Node implementation details rather than API: a
+// function so named compares equal to one named after its property.
+const INTERNAL_NAMES = new Set([
+  'wrappedFn', 'checkError', 'wrappedCwd', 'wrappedUmask', 'hrtimeBigInt',
+  'getFreeMem', 'getTotalMem', 'getOSType', 'getOSRelease', 'getOSVersion',
+  'getMachine', 'getAvailableParallelism', 'getHomeDirectory', 'getHostname',
+  'getUptime', 'qsEscape', 'qsUnescape', 'urlParse', 'urlFormat', 'urlResolve',
+  'urlResolveObject', 'executeUserEntryPoint', 'readDoubleBackwards',
+  'readDoubleForwards', 'readFloatBackwards', 'readFloatForwards',
+  'writeDoubleBackwards', 'writeDoubleForwards', 'writeFloatBackwards',
+  'writeFloatForwards', 'bound _format',
+]);
+
 const MAX_DEPTH = 6;
 
 // ---------------------------------------------------------------------------
@@ -159,13 +172,17 @@ function isClassLike(fn) {
   return Object.getPrototypeOf(p) !== objectProto;
 }
 
-function describeValue(v) {
+// `key`: the property the value is reached by. A function named after it
+// (or by one of Node's internal names) prints no name.
+function describeValue(v, key) {
   const t = typeOf(v);
   if (t === 'function') {
     let len = '?';
     let name = '?';
     try { len = String(v.length); } catch (_) { /* hostile */ }
     try { name = String(v.name); } catch (_) { /* hostile */ }
+    const own = typeof key === 'symbol' ? '[' + key.description + ']' : key;
+    if (key !== undefined && (name === own || INTERNAL_NAMES.has(name))) return 'function len=' + len;
     return 'function len=' + len + ' name=' + JSON.stringify(name);
   }
   if (t === 'object') return 'object ' + tagOf(v);
@@ -262,14 +279,14 @@ function walk(o, path, depth, isProto) {
       flags = (d.writable ? 'w' : '-') + flags;
       value = d.value;
       have = true;
-      line = sub + ' data ' + flags + ' ' + describeValue(value);
+      line = sub + ' data ' + flags + ' ' + describeValue(value, k);
     } else if (isGlobal && d.get && d.set) {
       // Node defines many globals as lazy get/set pairs; a writable data
       // property is the same thing to a program, so they compare as one.
       try {
         value = Reflect.apply(d.get, o, []);
         have = true;
-        line = sub + ' data w' + flags + ' ' + describeValue(value);
+        line = sub + ' data w' + flags + ' ' + describeValue(value, k);
       } catch (_) {
         line = sub + ' accessor get set ' + flags + ' -> throws';
       }
@@ -279,7 +296,7 @@ function walk(o, path, depth, isProto) {
         try {
           value = Reflect.apply(d.get, o, []);
           have = true;
-          line += ' -> ' + describeValue(value);
+          line += ' -> ' + describeValue(value, k);
         } catch (_) {
           line += ' -> throws';
         }
