@@ -5631,7 +5631,7 @@ fn weakref_and_finalization_registry() {
         "function,function"
     );
     // `register`/`unregister` now maintain a real `[[Cells]]` list with spec
-    // brand/argument validation (the cleanup callback still never fires — no GC).
+    // brand/argument validation (no collection runs in this short test, so no cleanup fires).
     assert_eq!(
         run(
             "let reg=new FinalizationRegistry(()=>{}); let t={}; reg.register({}, 'h', t); \

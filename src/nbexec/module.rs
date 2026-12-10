@@ -518,6 +518,15 @@ pub struct ModuleRegistry {
     /// with another `Evaluate` in the same agent, so a dynamic `import()` reached
     /// from a module body must defer its own link/evaluate to a job.
     evaluating_depth: u32,
+    /// While module evaluation runs under a root scope of its own (the
+    /// outermost `Evaluate()`, or an async module's continuation the
+    /// collecting event loop runs): the host call number it runs under. A
+    /// module body called while that call is still the running one and the
+    /// scope live (no crossing or numbered call made since) may collect —
+    /// `Evaluate()`'s frames hold nothing but module keys, and everything
+    /// else the graph holds is rooted ([`ModuleRegistry::gc_roots`]: the
+    /// records' environments, namespaces, capabilities, errors).
+    body_gc: Option<u32>,
     /// VM module index → module key.
     vm_keys: Vec<String>,
     /// VM module index → the module's environment and import aliases, set at
@@ -553,6 +562,7 @@ impl ModuleRegistry {
             records: BTreeMap::new(),
             async_order_counter: 0,
             evaluating_depth: 0,
+            body_gc: None,
             vm_keys: Vec::new(),
             vm_envs: Vec::new(),
             vm_table: None,
@@ -577,14 +587,9 @@ impl ModuleRegistry {
         }
     }
 
-    /// Whether a module graph walk (`Evaluate()`) is running: its Rust frames
-    /// hold module state no collection may run under (see `nbexec::gc`).
-    pub(crate) fn evaluating(&self) -> bool {
-        self.evaluating_depth > 0
-    }
-
-    /// Every handle the loaded modules keep alive, for a collection outside
-    /// any `Evaluate()` (see `nbexec::gc`): each module environment's
+    /// Every handle the loaded modules keep alive, for a collection (during
+    /// an `Evaluate()` too, whose frames hold module keys only): each module
+    /// environment's
     /// bindings (walked whole, minor collections included: a module scope's
     /// write log is not relied on), the environments its import aliases
     /// read, its namespace objects, `import.meta`, a captured evaluation
@@ -675,14 +680,20 @@ impl Interp {
         if self.script_import_base.is_none() {
             self.script_import_base = Some(entry_key.to_string());
         }
-        let promise = self.evaluate_module(entry_key);
-        // Drain microtasks/timers so the graph's top-level `await`s (and any
-        // trailing reactions) run — the entry's evaluation promise only settles
-        // once the whole graph has completed. As the outermost entry (no VM
-        // activation or host call below), the loop collects between jobs
-        // (the module graph is rooted once `Evaluate()` returned), holding
+        // As the outermost entry (no VM activation or host call below), the
+        // module bodies collect, under a scope of the evaluation's own (as the
+        // collecting event loop's job runs under one: nothing below holds a
+        // value), and so does the loop that follows, between jobs, holding
         // the graph's promise.
         let outermost = self.realm.vm_total_depth == 0 && self.realm.host_roots.host_calls == 0;
+        let promise = if outermost {
+            self.with_module_body_gc(&[], |this| this.evaluate_module(entry_key))
+        } else {
+            self.evaluate_module(entry_key)
+        };
+        // Drain microtasks/timers so the graph's top-level `await`s (and any
+        // trailing reactions) run — the entry's evaluation promise only settles
+        // once the whole graph has completed.
         let keep: Vec<NanBox> = promise.iter().map(|p| NanBox::handle(p.to_raw())).collect();
         let _ = if outermost {
             self.run_event_loop_collecting(&keep)
@@ -2999,10 +3010,33 @@ impl Interp {
     }
 
     /// Calls the VM function-table entry `id` (a module body or init function)
-    /// with `this` undefined.
+    /// with `this` undefined: collecting when module evaluation's own scope
+    /// is the live one (see `ModuleRegistry::body_gc`).
     fn vm_call_proto(&mut self, id: u32) -> Result<NanBox, ExecError> {
-        let f = self.realm.new_vm_function(id, Vec::new());
-        self.call_with_this(NanBox::handle(f.to_raw()), NanBox::undefined(), &[])
+        let f = NanBox::handle(self.realm.new_vm_function(id, Vec::new()).to_raw());
+        if self.modules.body_gc == Some(self.call_serial) && self.realm.host_roots.live() {
+            self.root_hold(f);
+            return self.call_cb(f, NanBox::undefined(), &[]);
+        }
+        self.call_with_this(f, NanBox::undefined(), &[])
+    }
+
+    /// Runs `f` (module evaluation: `Evaluate()`, an async module's
+    /// continuation) under a root scope of the collecting event loop's level
+    /// over `vals`, its module bodies collecting (see
+    /// `ModuleRegistry::body_gc`). Only for a caller below which nothing holds
+    /// a value: the outermost entry, or the collecting loop's own job.
+    pub(crate) fn with_module_body_gc<R>(
+        &mut self,
+        vals: &[NanBox],
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let mut sc = self.root_scope_loop(vals);
+        let serial = sc.call_serial;
+        let outer = sc.modules.body_gc.replace(serial);
+        let r = f(&mut sc);
+        sc.modules.body_gc = outer;
+        r
     }
 
     /// `ExecuteAsyncModule` for a VM module: its body is an async function, so

@@ -1208,6 +1208,28 @@ impl Interp {
                 Err(other) => return Err(other),
             }
         }
+        // An async module's continuation the collecting loop runs: the
+        // module bodies it runs (its ancestors now unblocked) collect.
+        #[cfg(all(feature = "module", feature = "std"))]
+        if gc
+            && job.thenable.is_none()
+            && job.cap.is_none()
+            && !job.finally
+            && let Some(h) = job.handler.as_handle().map(Handle::from_raw)
+            && let Some((id, state)) = self.realm.bound_native_at(h)
+            && matches!(id, super::N_MODULE_FULFILLED | super::N_MODULE_REJECTED)
+            && let Some(key) = self.realm.string_value(state)
+        {
+            let vals = [job.handler, job.value, NanBox::handle(job.result.to_raw())];
+            self.with_module_body_gc(&vals, |this| {
+                if id == super::N_MODULE_FULFILLED {
+                    this.async_module_execution_fulfilled(&key);
+                } else {
+                    this.async_module_execution_rejected(&key, job.value);
+                }
+            });
+            return self.job_settle(&job, NanBox::undefined(), true);
+        }
         // The collecting loop's own job runs under a scope of the loop's,
         // over everything the job uses after its handler returns: a VM
         // handler may collect inside, a built-in continuation (an

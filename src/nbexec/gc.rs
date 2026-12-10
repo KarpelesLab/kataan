@@ -19,10 +19,9 @@
 //!
 //! [`gc_world_is_simple`](Interp::gc_world_is_simple) refuses to collect at
 //! all while the program has state this pass does not trace — pending
-//! jobs/timers outside the event loop, a module graph being evaluated
-//! (`Evaluate()`'s frames hold module state; a loaded graph is otherwise
-//! rooted whole, `ModuleRegistry::gc_roots`), a WASM call in flight, or
-//! `$262.agent` workers. Those are conservative bail-outs, not claims that
+//! jobs/timers outside the event loop, a module's import aliases swapped in
+//! (a loaded graph is rooted whole, `ModuleRegistry::gc_roots`, while it is
+//! being evaluated too), a WASM call in flight, or `$262.agent` workers. Those are conservative bail-outs, not claims that
 //! collection would be wrong: each one is a root source that would have to
 //! be enumerated first.
 //!
@@ -399,13 +398,13 @@ impl Interp {
         if self.agent.pool.is_some() || !self.agent.pool_waiters.is_empty() {
             return false;
         }
-        // Module graphs are rooted whole (`ModuleRegistry::gc_roots`), but
-        // not while one is being evaluated — `Evaluate()`'s frames hold
-        // module state — nor while a frame has a module's import aliases
-        // swapped in.
+        // Module graphs are rooted whole (`ModuleRegistry::gc_roots`), while
+        // one is being evaluated too (`Evaluate()`'s frames hold module keys
+        // only; whether a module body may collect is the root-scope
+        // protocol's call: `ModuleRegistry::body_gc`), but not while a frame
+        // has a module's import aliases swapped in.
         #[cfg(all(feature = "module", feature = "std"))]
-        if self.modules.evaluating()
-            || !self.module_imports.is_empty()
+        if !self.module_imports.is_empty()
             || self.import_meta.is_some()
             || self.active_module_key.is_some()
         {
@@ -541,7 +540,7 @@ impl Interp {
         }
         out.extend(self.temporal_protos.iter().copied().flatten());
         self.wasm.gc_roots(out);
-        // The module graph (no `Evaluate()` runs: see `gc_world_is_simple`).
+        // The module graph (see `gc_world_is_simple`).
         #[cfg(all(feature = "module", feature = "std"))]
         {
             self.modules.gc_roots(out);

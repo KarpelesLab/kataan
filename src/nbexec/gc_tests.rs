@@ -1640,7 +1640,7 @@ impl crate::nbexec::module::ModuleHost for MemModules {
 /// module churning between `await`s (400k objects) — and the module state
 /// survives: its bindings and an imported module's (live bindings
 /// included), a namespace object, `import.meta`, objects the module keeps.
-/// (The module bodies themselves, run by `Evaluate()`, do not collect yet.)
+/// (The module bodies collect too: `gc_weak_tests`.)
 #[cfg(all(feature = "module", feature = "std"))]
 #[test]
 fn a_module_graph_collects_once_evaluated() {

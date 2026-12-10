@@ -3219,7 +3219,8 @@ const N_ERROR_IS_ERROR: u16 = 660;
 /// (error-free) partials list rounded once at the end. `.length` is 1.
 const N_MATH_SUM_PRECISE: u16 = 661;
 /// `WeakRef.prototype.deref()` — brand-checks `this` (a `[[WeakRefTarget]]`
-/// slot) and returns the held target (never collected here). `.length` is 0.
+/// slot, a weak box) and returns the target while it lives, else undefined.
+/// `.length` is 0.
 pub(crate) const N_WEAKREF_DEREF: u16 = 662;
 /// `FinalizationRegistry.prototype.register(target, heldValue [, token])` —
 /// brand-checks `this` (a `[[Cells]]` slot), validates CanBeHeldWeakly(target)

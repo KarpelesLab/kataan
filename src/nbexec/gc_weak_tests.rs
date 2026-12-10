@@ -293,3 +293,117 @@ fn cleanups_run_as_jobs_of_their_own() {
     ));
     assert_eq!(v, "first,second");
 }
+
+// --- module bodies ---
+
+/// An in-memory module host: specifiers are keys.
+#[cfg(all(feature = "module", feature = "std"))]
+struct MemModules(alloc::collections::BTreeMap<String, String>);
+
+#[cfg(all(feature = "module", feature = "std"))]
+impl crate::nbexec::module::ModuleHost for MemModules {
+    fn resolve(&self, specifier: &str, _referrer: Option<&str>) -> Result<String, String> {
+        Ok(String::from(specifier))
+    }
+    fn load(&self, key: &str) -> Result<String, String> {
+        self.0
+            .get(key)
+            .cloned()
+            .ok_or_else(|| format!("no module {key}"))
+    }
+}
+
+/// Runs the module graph `mods` (the first is the entry) and returns
+/// `globalThis.result` with the heap's high-water mark.
+#[cfg(all(feature = "module", feature = "std"))]
+fn run_modules(mods: &[(&str, &str)]) -> (String, usize) {
+    let host = MemModules(
+        mods.iter()
+            .map(|(k, v)| (String::from(*k), String::from(*v)))
+            .collect(),
+    );
+    let mut interp = Interp::new();
+    interp.run_module(mods[0].0, &host).expect("module");
+    let peak = interp.realm().heap_high_water();
+    let check = Parser::parse_program("globalThis.result").expect("parse");
+    let check: &'static crate::ast::Program =
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(check));
+    let v = interp.run(check).expect("exec");
+    assert_eq!(
+        interp.realm().gc_verify_hits(),
+        0,
+        "a swept object was used"
+    );
+    (interp.realm().to_display_string(v), peak)
+}
+
+/// A module's top level allocating 400k objects in a loop collects while
+/// `Evaluate()` runs it, with the module's state (its bindings, an imported
+/// module's live bindings and namespace, `import.meta`, a dependency's
+/// objects) intact.
+#[cfg(all(feature = "module", feature = "std"))]
+#[test]
+fn a_module_top_level_loop_collects() {
+    let n = if verifying() { 20_000 } else { 400_000 };
+    let lib = format!(
+        "const sink = [];
+         export let count = 0;
+         export const box = {{ tag: 'lib', list: [1, 2] }};
+         export function bump() {{ count++; return {{ n: count }}; }}
+         for (let i = 0; i < {n}; i++) sink[i & 1023] = {{ i: i }};"
+    );
+    let main = format!(
+        "import {{ box, bump, count }} from 'lib.mjs';
+         import * as ns from 'lib.mjs';
+         const meta = import.meta;
+         const kept = {{ deep: [bump()] }};
+         let last;
+         for (let i = 0; i < {n}; i++) {{ last = {{ i: i, list: [i] }}; }}
+         globalThis.result = [box.tag, box.list.join('-'), kept.deep[0].n, bump().n, count,
+                              ns.count, ns.box === box, typeof meta, last.list[0]].join();"
+    );
+    let (v, peak) = run_modules(&[("main.mjs", &main), ("lib.mjs", &lib)]);
+    assert_eq!(v, format!("lib,1-2,1,2,2,2,true,object,{}", n - 1));
+    assert!(
+        verifying() || peak < 200_000,
+        "{peak} objects at once: the module bodies did not collect"
+    );
+}
+
+/// A graph with top-level `await`: an async dependency churning before and
+/// after its `await`s, a synchronous module run once it settled (from the
+/// event loop's continuation) churning too, and the entry awaiting a
+/// promise — every body collects, and the graph's state survives.
+#[cfg(all(feature = "module", feature = "std"))]
+#[test]
+fn a_top_level_await_graph_collects() {
+    let n = if verifying() { 20_000 } else { 400_000 };
+    let tla = format!(
+        "const sink = [];
+         export const early = {{ v: 'early' }};
+         for (let i = 0; i < {n}; i++) sink[i & 1023] = {{ i: i }};
+         await null;
+         for (let i = 0; i < {n}; i++) sink[i & 1023] = {{ i: i }};
+         export const late = await Promise.resolve({{ v: 'late' }});"
+    );
+    let mid = format!(
+        "const sink = [];
+         import {{ early, late }} from 'tla.mjs';
+         export const both = [early.v, late.v];
+         for (let i = 0; i < {n}; i++) sink[i & 1023] = {{ i: i }};"
+    );
+    let main = format!(
+        "const sink = [];
+         import {{ both }} from 'mid.mjs';
+         import * as tla from 'tla.mjs';
+         const got = await new Promise(function (r) {{ setTimeout(function () {{ r({{ v: 'timer' }}); }}, 0); }});
+         for (let i = 0; i < {n}; i++) sink[i & 1023] = {{ i: i }};
+         globalThis.result = [both.join('+'), tla.late.v, got.v].join();"
+    );
+    let (v, peak) = run_modules(&[("main.mjs", &main), ("mid.mjs", &mid), ("tla.mjs", &tla)]);
+    assert_eq!(v, "early+late,late,timer");
+    assert!(
+        verifying() || peak < 200_000,
+        "{peak} objects at once: a module body did not collect"
+    );
+}
