@@ -31,11 +31,12 @@ inherit(Stream, EE);
 Stream.prototype.pipe = function (dest, opts) { return pipeImpl(this, dest, opts); };
 
 // ---------------------------------------------------------------- Readable
-function ReadableState(opts, isDuplex) {
+function ReadableState(opts, stream, isDuplex) {
   opts = opts || {};
+  this.constructed = true;
   this.objectMode = !!(opts.objectMode || (isDuplex && opts.readableObjectMode));
   var hwm = opts.readableHighWaterMark !== undefined && isDuplex ? opts.readableHighWaterMark : opts.highWaterMark;
-  this.highWaterMark = hwm !== undefined ? hwm : this.objectMode ? 16 : 16384;
+  this.highWaterMark = hwm !== undefined ? hwm : getDefaultHighWaterMark(this.objectMode);
   this.buffer = [];
   this.length = 0;
   this.flowing = null;
@@ -70,7 +71,7 @@ ReadableState.prototype.setEncoding = function (enc) {
 function Readable(opts) {
   if (!(this instanceof Readable)) return new Readable(opts);
   var isDuplex = this instanceof Duplex;
-  this._readableState = new ReadableState(opts, isDuplex);
+  this._readableState = new ReadableState(opts, this, isDuplex);
   if (opts) {
     if (typeof opts.read === "function") this._read = opts.read;
     if (typeof opts.destroy === "function") this._destroy = opts.destroy;
@@ -78,11 +79,12 @@ function Readable(opts) {
   }
   Stream.call(this, opts);
   if (opts && opts.signal) attachSignal(this, opts.signal);
+  if (!isDuplex && typeof this._construct === "function") startConstruct(this);
 }
 inherit(Readable, Stream);
 var R = Readable.prototype;
 
-R._read = function () {
+R._read = function (n) {
   throw codeError(Error, "The _read() method is not implemented", "ERR_METHOD_NOT_IMPLEMENTED");
 };
 
@@ -143,6 +145,7 @@ R.push = function (chunk, encoding) { return readableAddChunk(this, chunk, encod
 R.unshift = function (chunk, encoding) { return readableAddChunk(this, chunk, encoding, true); };
 
 function maybeRead(stream, state) {
+  if (state.constructed === false) return;
   if (state.reading || state.ended || state.destroyed || state.length >= state.highWaterMark) return;
   state.reading = true;
   var before = state.length;
@@ -351,68 +354,92 @@ function pipeImpl(src, dest, opts) {
   return dest;
 }
 
-R[Symbol.asyncIterator] = function () {
-  var stream = this;
-  var queue = [], waiting = null, finished = false, error = null;
+function createIterator(stream, destroyOnReturn) {
+  var queue = [], waiting = null, done = false, error = null;
   function wake() {
     if (!waiting) return;
     var w = waiting;
     waiting = null;
     if (queue.length) w.resolve({ value: queue.shift(), done: false });
-    else if (error) w.reject(error);
-    else if (finished) w.resolve({ value: undefined, done: true });
+    else if (error) { w.reject(error); error = null; done = true; }
+    else if (done) w.resolve({ value: undefined, done: true });
     else waiting = w;
   }
-  stream.on("data", function (c) {
+  var onData = function (c) {
     queue.push(c);
     stream.pause();
     wake();
-  });
-  stream.on("end", function () { finished = true; wake(); });
-  stream.on("error", function (e) { error = e; wake(); });
-  stream.on("close", function () { finished = true; wake(); });
-  return {
+  };
+  var onEnd = function () { done = true; wake(); };
+  var onError = function (e) { error = e; wake(); };
+  stream.on("data", onData);
+  stream.on("end", onEnd);
+  stream.on("error", onError);
+  stream.on("close", onEnd);
+  var detach = function () {
+    stream.removeListener("data", onData);
+    stream.removeListener("end", onEnd);
+    stream.removeListener("error", onError);
+    stream.removeListener("close", onEnd);
+  };
+  var it = {
     next: function () {
       if (queue.length) return Promise.resolve({ value: queue.shift(), done: false });
-      if (error) return Promise.reject(error);
-      if (finished) return Promise.resolve({ value: undefined, done: true });
+      if (error) { var e = error; error = null; done = true; detach(); return Promise.reject(e); }
+      if (done) { detach(); return Promise.resolve({ value: undefined, done: true }); }
       return new Promise(function (resolve, reject) {
         waiting = { resolve: resolve, reject: reject };
         stream.resume();
       });
     },
     return: function () {
-      finished = true;
-      stream.destroy();
+      done = true;
+      detach();
+      if (destroyOnReturn) stream.destroy();
+      else stream.pause();
       return Promise.resolve({ value: undefined, done: true });
-    },
-    [Symbol.asyncIterator]: function () { return this; }
-  };
-};
-R.toArray = function () {
-  var out = [], it = this[Symbol.asyncIterator]();
-  return new Promise(function (resolve, reject) {
-    function step() {
-      it.next().then(function (r) {
-        if (r.done) resolve(out); else { out.push(r.value); step(); }
-      }, reject);
     }
-    step();
-  });
+  };
+  Object.setPrototypeOf(it, Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}.prototype)));
+  return it;
+}
+R[Symbol.asyncIterator] = function () { return createIterator(this, true); };
+R.iterator = function (options) {
+  return createIterator(this, !options || options.destroyOnReturn !== false);
+};
+R.removeAllListeners = function (ev) {
+  var r = Stream.prototype.removeAllListeners.apply(this, arguments);
+  if ((ev === "readable" || ev === undefined) && this.listenerCount("readable") === 0) {
+    this._readableState.readableListening = false;
+  }
+  return r;
 };
 
-function defineGetters(proto, map) {
+function defineGetters(proto, map, setters) {
   Object.keys(map).forEach(function (k) {
-    Object.defineProperty(proto, k, { configurable: true, enumerable: false, get: map[k] });
+    var d = { configurable: true, enumerable: false, get: map[k] };
+    if (setters && setters[k]) d.set = setters[k];
+    Object.defineProperty(proto, k, d);
   });
+}
+// `destroyed` can be assigned (as Node's legacy streams do).
+function setDestroyed(v) {
+  if (this._readableState) this._readableState.destroyed = v;
+  if (this._writableState) this._writableState.destroyed = v;
 }
 defineGetters(R, {
   readable: function () {
     var s = this._readableState;
-    return !!s && !s.destroyed && !s.errored && !s.endEmitted;
+    return !!s && s.readable !== false && !s.destroyed && !s.errored && !s.endEmitted;
   },
   readableEnded: function () { return this._readableState.endEmitted; },
   readableFlowing: function () { return this._readableState.flowing; },
+  readableAborted: function () {
+    var s = this._readableState;
+    return !!(s.destroyed || s.errored) && !s.endEmitted;
+  },
+  readableBuffer: function () { return this._readableState.buffer; },
+  readableDidRead: function () { return this._readableState.dataEmitted; },
   readableLength: function () { return this._readableState.length; },
   readableObjectMode: function () { return this._readableState.objectMode; },
   readableHighWaterMark: function () { return this._readableState.highWaterMark; },
@@ -429,6 +456,10 @@ defineGetters(R, {
     var s = this._readableState || this._writableState;
     return s ? s.errored : null;
   }
+}, {
+  readable: function (v) { if (this._readableState) this._readableState.readable = !!v; },
+  readableFlowing: function (v) { if (this._readableState) this._readableState.flowing = v; },
+  destroyed: setDestroyed
 });
 
 // Readable.from(iterable | asyncIterable | string | Buffer[, opts]).
@@ -497,8 +528,9 @@ function WritableState(opts, stream, isDuplex) {
   opts = opts || {};
   this.objectMode = !!(opts.objectMode || (isDuplex && opts.writableObjectMode));
   var hwm = opts.writableHighWaterMark !== undefined && isDuplex ? opts.writableHighWaterMark : opts.highWaterMark;
-  this.highWaterMark = hwm !== undefined ? hwm : this.objectMode ? 16 : 16384;
+  this.highWaterMark = hwm !== undefined ? hwm : getDefaultHighWaterMark(this.objectMode);
   this.decodeStrings = opts.decodeStrings !== false;
+  this.constructed = true;
   this.defaultEncoding = opts.defaultEncoding || "utf8";
   // Buffered writes, and whether all of them are Buffers / have no callback.
   this.queue = [];
@@ -542,10 +574,12 @@ function Writable(opts) {
     if (typeof opts.writev === "function") this._writev = opts.writev;
     if (typeof opts.final === "function") this._final = opts.final;
     if (typeof opts.destroy === "function") this._destroy = opts.destroy;
+    if (typeof opts.construct === "function") this._construct = opts.construct;
   }
   if (!isDuplex) {
     Stream.call(this, opts);
     if (opts && opts.signal) attachSignal(this, opts.signal);
+    if (typeof this._construct === "function") startConstruct(this);
   }
 }
 inherit(Writable, Stream);
@@ -616,7 +650,7 @@ W.write = function (chunk, encoding, cb) {
   var len = state.objectMode ? 1 : chunk.length;
   state.length += len;
   state.pendingcb++;
-  if (state.writing || state.corked || state.errored) {
+  if (state.writing || state.corked || state.errored || state.constructed === false) {
     state.queue.push({ chunk: chunk, encoding: encoding, callback: cb });
     if (state.allBuffers && encoding !== "buffer") state.allBuffers = false;
     if (state.allNoop && cb !== nop) state.allNoop = false;
@@ -727,7 +761,7 @@ function errorBuffer(state) {
 // Hands the buffered writes over: all at once to `_writev`, else one by
 // one to `_write` for as long as each completes synchronously.
 function clearBuffer(stream, state) {
-  if (state.corked || state.destroyed || state.bufferProcessing) return;
+  if (state.corked || state.destroyed || state.bufferProcessing || state.constructed === false) return;
   var q = state.queue;
   if (!q.length) return;
   state.bufferProcessing = true;
@@ -755,7 +789,7 @@ function clearBuffer(stream, state) {
 }
 
 function needFinish(state) {
-  return state.ending && !state.destroyed && state.length === 0 && !state.errored &&
+  return state.ending && state.constructed !== false && !state.destroyed && state.length === 0 && !state.errored &&
     state.queue.length === 0 && !state.finished && !state.writing && !state.errorEmitted;
 }
 
@@ -860,7 +894,7 @@ W.uncork = function () {
     if (!state.writing) clearBuffer(this, state);
   }
 };
-W.setDefaultEncoding = function (enc) {
+W.setDefaultEncoding = function setDefaultEncoding(enc) {
   if (typeof enc === "string") enc = enc.toLowerCase();
   if (!Buf.isEncoding(enc)) throw codeError(TypeError, "Unknown encoding: " + enc, "ERR_UNKNOWN_ENCODING");
   this._writableState.defaultEncoding = enc;
@@ -869,7 +903,11 @@ W.setDefaultEncoding = function (enc) {
 defineGetters(W, {
   writable: function () {
     var s = this._writableState;
-    return !!s && !s.destroyed && !s.errored && !s.ending;
+    return !!s && s.writable !== false && !s.destroyed && !s.errored && !s.ending;
+  },
+  writableAborted: function () {
+    var s = this._writableState;
+    return !!(s.destroyed || s.errored) && !s.finished;
   },
   writableEnded: function () { return this._writableState.ending; },
   writableFinished: function () { return this._writableState.finished; },
@@ -891,6 +929,9 @@ defineGetters(W, {
     var s = this._writableState || this._readableState;
     return s ? s.errored : null;
   }
+}, {
+  writable: function (v) { if (this._writableState) this._writableState.writable = !!v; },
+  destroyed: setDestroyed
 });
 
 // ----------------------------------------------------------------- destroy
@@ -918,12 +959,59 @@ function destroyImpl(err, cb) {
     if (typeof cb === "function") cb(e);
     if ((rs || ws).emitClose) tick(emitClose, self);
   };
-  try {
-    this._destroy(err || null, after);
-  } catch (e) {
-    after(e);
-  }
+  var call = function () {
+    try {
+      self._destroy(err || null, after);
+    } catch (e) {
+      after(e);
+    }
+  };
+  // A stream still constructing is torn down once `_construct` is done.
+  if (s.constructed === false) s.afterConstruct = call;
+  else call();
   return this;
+}
+
+// `_construct(cb)` runs on the next tick; reads, writes, `_final` and
+// `_destroy` wait for its callback.
+function startConstruct(stream) {
+  var rs = stream._readableState, ws = stream._writableState;
+  if (rs) rs.constructed = false;
+  if (ws) ws.constructed = false;
+  tick(function () {
+    var called = false;
+    var done = function (err) {
+      if (called) {
+        errorOrDestroy(stream, err || codeError(Error, "Callback called multiple times", "ERR_MULTIPLE_CALLBACK"));
+        return;
+      }
+      called = true;
+      if (rs) rs.constructed = true;
+      if (ws) ws.constructed = true;
+      var s = rs || ws;
+      var pending = s.afterConstruct;
+      if (pending) {
+        s.afterConstruct = null;
+        if (err && typeof err === "object") {
+          if (rs && !rs.errored) rs.errored = err;
+          if (ws && !ws.errored) ws.errored = err;
+        }
+        pending();
+        return;
+      }
+      if (err) { errorOrDestroy(stream, err, true); return; }
+      if (rs) scheduleFlow(stream, rs);
+      if (ws) {
+        clearBuffer(stream, ws);
+        finishMaybe(stream, ws, true);
+      }
+    };
+    try {
+      stream._construct(done);
+    } catch (e) {
+      done(e);
+    }
+  });
 }
 function emitError(stream, err) {
   var rs = stream._readableState, ws = stream._writableState;
@@ -933,7 +1021,7 @@ function emitError(stream, err) {
   stream.emit("error", err);
 }
 function emitClose(stream) { stream.emit("close"); }
-var defaultDestroy = function (err, cb) { cb(err); };
+var defaultDestroy = [function (err, cb) { cb(err); }][0];
 // (A writable side's buffered writes and `end()` callbacks fail on the next
 // tick — once no write is in flight — with the stream's error, or
 // ERR_STREAM_DESTROYED.)
@@ -942,11 +1030,11 @@ function destroyStream(err, cb) {
   if (ws && !ws.destroyed && (ws.queue.length || ws.onFinished.length)) tick(errorBuffer, ws);
   return destroyImpl.call(this, err, cb);
 }
-R.destroy = destroyStream;
-W.destroy = destroyStream;
+R.destroy = function destroy(err, cb) { return destroyStream.call(this, err, cb); };
+W.destroy = [function (err, cb) { return destroyStream.call(this, err, cb); }][0];
 R._destroy = defaultDestroy;
-W._destroy = defaultDestroy;
-R._undestroy = W._undestroy = function () {};
+W._destroy = [function (err, cb) { cb(err); }][0];
+R._undestroy = W._undestroy = function undestroy() {};
 
 function attachSignal(stream, signal) {
   var onAbort = function () {
@@ -965,16 +1053,17 @@ function Duplex(opts) {
   Readable.call(this, opts);
   Writable.call(this, opts);
   this.allowHalfOpen = !opts || opts.allowHalfOpen !== false;
+  if (typeof this._construct === "function") startConstruct(this);
   if (opts && opts.readable === false) { this._readableState.ended = true; this._readableState.endEmitted = true; }
   if (opts && opts.writable === false) { this._writableState.ending = true; this._writableState.finished = true; }
 }
 inherit(Duplex, Readable);
-["write", "end", "cork", "uncork", "setDefaultEncoding", "_write", "_writev"].forEach(function (k) {
+["write", "end", "cork", "uncork", "setDefaultEncoding", "_write", "_writev", "destroy"].forEach(function (k) {
   Duplex.prototype[k] = W[k];
 });
 Object.getOwnPropertyNames(W).forEach(function (k) {
   var d = Object.getOwnPropertyDescriptor(W, k);
-  if (d.get && !Object.getOwnPropertyDescriptor(Duplex.prototype, k) && ["destroyed", "closed", "errored"].indexOf(k) < 0) {
+  if (d.get && !Object.getOwnPropertyDescriptor(Duplex.prototype, k) && ["closed", "errored", "writableAborted"].indexOf(k) < 0) {
     Object.defineProperty(Duplex.prototype, k, d);
   }
 });
@@ -998,7 +1087,7 @@ function Transform(opts) {
   }
 }
 inherit(Transform, Duplex);
-Transform.prototype._transform = function () {
+Transform.prototype._transform = function (chunk, encoding, callback) {
   throw codeError(Error, "The _transform() method is not implemented", "ERR_METHOD_NOT_IMPLEMENTED");
 };
 // Backpressure from the readable side: while the transformed output has
@@ -1020,7 +1109,7 @@ Transform.prototype._read = function () {
     cb();
   }
 };
-Transform.prototype._final = function (cb) {
+Transform.prototype._final = function final(cb) {
   var self = this;
   var done = function (err, data) {
     if (err) { cb(err); return; }
@@ -1040,7 +1129,8 @@ inherit(PassThrough, Transform);
 PassThrough.prototype._transform = function (chunk, enc, cb) { cb(null, chunk); };
 
 // ---------------------------------------------------------------- finished
-function finished(stream, opts, cb) {
+var finished = eos;
+function eos(stream, opts, cb) {
   if (typeof opts === "function") { cb = opts; opts = {}; }
   opts = opts || {};
   var called = false;
@@ -1142,17 +1232,18 @@ function pipeline() {
   return streams[streams.length - 1];
 }
 
+var pipelineImpl = pipeline;
 var promises = {
-  pipeline: function () {
+  pipeline: function pipeline() {
     var args = Array.prototype.slice.call(arguments);
     return new Promise(function (resolve, reject) {
       args.push(function (err, v) { if (err) reject(err); else resolve(v); });
-      pipeline.apply(null, args);
+      pipelineImpl.apply(null, args);
     });
   },
-  finished: function (stream, opts) {
+  finished: function finished(stream, opts) {
     return new Promise(function (resolve, reject) {
-      finished(stream, opts, function (err) { if (err) reject(err); else resolve(); });
+      eos(stream, opts, function (err) { if (err) reject(err); else resolve(); });
     });
   }
 };
@@ -1162,19 +1253,444 @@ function addAbortSignal(signal, stream) {
   return stream;
 }
 
+// ------------------------------------------------------------ operators
+// The Readable iterator helpers: each returns a new stream (or a promise)
+// over this one's chunks. `concurrency` runs that many calls of `fn` at a
+// time, results still in order; `signal` aborts.
+function abortError(reason) {
+  var e = new Error("The operation was aborted");
+  e.name = "AbortError";
+  e.code = "ABORT_ERR";
+  if (reason !== undefined) e.cause = reason;
+  return e;
+}
+function argType(name, expected, v) {
+  return codeError(TypeError, 'The "' + name + '" argument must be ' + expected + ". Received " +
+    (v === null ? "null" : typeof v === "function" ? "function " + (v.name || "<anonymous>") : "type " + typeof v), "ERR_INVALID_ARG_TYPE");
+}
+function opOptions(options) {
+  if (options === undefined || options === null) return {};
+  if (typeof options !== "object") throw argType("options", "of type object", options);
+  return options;
+}
+function checkFn(fn) {
+  if (typeof fn !== "function") throw argType("fn", "of type function", fn);
+}
+function checkAborted(o) {
+  if (o.signal && o.signal.aborted) throw abortError(o.signal.reason);
+}
+function mapGen(src, fn, o) {
+  var conc = o.concurrency === undefined ? 1 : Math.max(1, Math.floor(o.concurrency));
+  var signal = o.signal;
+  return async function* () {
+    var pending = [];
+    for await (var v of src) {
+      checkAborted(o);
+      var p = (async function (x) { return fn(x, { signal: signal }); })(v);
+      p.catch(nop);
+      pending.push(p);
+      if (pending.length >= conc) yield await pending.shift();
+    }
+    while (pending.length) yield await pending.shift();
+  };
+}
+function fromGen(gen, src) {
+  return Readable.from(gen(), { objectMode: true, highWaterMark: 1 });
+}
+var kSkip = Symbol("skip");
+var operators = {
+  map: function map(fn, options) {
+    checkFn(fn);
+    return fromGen(mapGen(this, fn, opOptions(options)));
+  },
+  filter: function filter(fn, options) {
+    checkFn(fn);
+    var g2 = mapGen(this, async function (v, o) { return (await fn(v, o)) ? v : kSkip; }, opOptions(options));
+    return fromGen(async function* () { for await (var v of g2()) if (v !== kSkip) yield v; });
+  },
+  forEach: async function forEach(fn, options) {
+    checkFn(fn);
+    var g2 = mapGen(this, async function (v, o) { await fn(v, o); return kSkip; }, opOptions(options));
+    for await (var x of g2()) void x;
+  },
+  toArray: async function toArray(options) {
+    var o = opOptions(options), out = [];
+    for await (var v of this) { checkAborted(o); out.push(v); }
+    checkAborted(o);
+    return out;
+  },
+  some: async function some(fn, options = undefined) {
+    checkFn(fn);
+    var g2 = mapGen(this, fn, opOptions(options));
+    for await (var r of g2()) if (r) return true;
+    return false;
+  },
+  every: async function every(fn, options = undefined) {
+    checkFn(fn);
+    var g2 = mapGen(this, async function (v, o) { return !(await fn(v, o)); }, opOptions(options));
+    for await (var r of g2()) if (r) return false;
+    return true;
+  },
+  find: async function find(fn, options) {
+    checkFn(fn);
+    var g2 = mapGen(this, async function (v, o) { return (await fn(v, o)) ? { v: v } : kSkip; }, opOptions(options));
+    for await (var r of g2()) if (r !== kSkip) return r.v;
+    return undefined;
+  },
+  flatMap: function flatMap(fn, options) {
+    checkFn(fn);
+    var g2 = mapGen(this, fn, opOptions(options));
+    return fromGen(async function* () { for await (var v of g2()) yield* v; });
+  },
+  drop: function drop(number, options = undefined) {
+    var n = toCount(number), o = opOptions(options), src = this;
+    return fromGen(async function* () {
+      for await (var v of src) {
+        checkAborted(o);
+        if (n > 0) n--; else yield v;
+      }
+    });
+  },
+  take: function take(number, options = undefined) {
+    var n = toCount(number), o = opOptions(options), src = this;
+    return fromGen(async function* () {
+      if (n <= 0) return;
+      for await (var v of src) {
+        checkAborted(o);
+        yield v;
+        if (--n <= 0) return;
+      }
+    });
+  },
+  reduce: async function reduce(reducer, initialValue, options) {
+    if (typeof reducer !== "function") throw argType("reducer", "of type function", reducer);
+    var o = opOptions(options), acc = initialValue, has = arguments.length >= 2;
+    for await (var v of this) {
+      checkAborted(o);
+      if (!has) { acc = v; has = true; } else acc = await reducer(acc, v, { signal: o.signal });
+    }
+    if (!has) throw codeError(TypeError, "Reduce of an empty stream requires an initial value", "ERR_INVALID_ARGS");
+    return acc;
+  },
+  compose: function compose(stream, options) {
+    var c = composeAll([this, stream]);
+    if (options && options.signal) attachSignal(c, options.signal);
+    return c;
+  }
+};
+function toCount(n) {
+  n = Number(n);
+  if (n !== n) n = 0;
+  if (n < 0) throw codeError(RangeError, 'The value of "number" is out of range. It must be >= 0. Received ' + n, "ERR_OUT_OF_RANGE");
+  return Math.floor(n);
+}
+// (Plain functions returning promises, as in Node, not async functions.)
+var AsyncFunction = Object.getPrototypeOf(async function () {});
+Object.keys(operators).forEach(function (k) {
+  var impl = operators[k], f = impl;
+  if (Object.getPrototypeOf(impl) === AsyncFunction) {
+    f = function () { return impl.apply(this, arguments); };
+    Object.defineProperty(f, "name", { value: impl.name, configurable: true });
+    Object.defineProperty(f, "length", { value: impl.length, configurable: true });
+  }
+  Object.defineProperty(R, k, { value: f, writable: true, enumerable: false, configurable: true });
+});
+
+// ------------------------------------------------- dispose and rejections
+function disposer(endedKey) {
+  return [function () {
+    var self = this, error = null;
+    if (!self.destroyed) {
+      error = self[endedKey] ? null : abortError();
+      self.destroy(error);
+    }
+    return new Promise(function (resolve, reject) {
+      eos(self, function (err) { if (err && err !== error) reject(err); else resolve(); });
+    });
+  }][0];
+}
+[[R, "readableEnded"], [W, "writableFinished"]].forEach(function (pair) {
+  var proto = pair[0], dispose = disposer(pair[1]);
+  proto[Symbol.for("nodejs.rejection")] = [function (err) { this.destroy(err); }][0];
+  proto[Symbol.for("nodejs.asyncDispose")] = dispose;
+  // (Kataan's `Symbol.asyncDispose` is the engine's own, for `await using`.)
+  if (Symbol.asyncDispose && Symbol.asyncDispose !== Symbol.for("nodejs.asyncDispose")) {
+    Object.defineProperty(proto, Symbol.asyncDispose, {
+      value: [function () { return dispose.call(this); }][0], writable: true, configurable: true
+    });
+  }
+});
+W.pipe = [function () {
+  errorOrDestroy(this, codeError(Error, "Cannot pipe, not readable", "ERR_STREAM_CANNOT_PIPE"));
+}][0];
+Stream.prototype.eventNames = function eventNames() {
+  var self = this;
+  return EE.prototype.eventNames.call(this).filter(function (n) { return self.listenerCount(n) > 0; });
+};
+
+// ------------------------------------------------------- web conversions
+function webOptions(options) {
+  if (options === undefined) return {};
+  if (options === null || typeof options !== "object") throw argType("options", "of type object", options);
+  return options;
+}
+Readable.fromWeb = [function (readableStream, options) {
+  if (!g.ReadableStream || !(readableStream instanceof g.ReadableStream)) {
+    throw argType("readableStream", "an instance of ReadableStream", readableStream);
+  }
+  var o = webOptions(options);
+  var reader = readableStream.getReader();
+  var closed = false;
+  reader.closed.then(function () { closed = true; }, nop);
+  var r = new Readable({
+    objectMode: !!o.objectMode, highWaterMark: o.highWaterMark, encoding: o.encoding, signal: o.signal,
+    read: function () {
+      reader.read().then(function (step) {
+        if (step.done) r.push(null); else r.push(step.value);
+      }, function (e) { r.destroy(e); });
+    },
+    destroy: function (err, cb) {
+      if (closed) { cb(err); return; }
+      reader.cancel(err || undefined).then(function () { cb(err); }, function (e) { cb(err || e); });
+    }
+  });
+  return r;
+}][0];
+Readable.toWeb = [function (streamReadable, options) {
+  var objectMode = !!streamReadable.readableObjectMode;
+  var o = webOptions(options);
+  var settled = false;
+  var settle = function (f) { if (!settled) { settled = true; try { f(); } catch (e) { void e; } } };
+  return new g.ReadableStream({
+    start: function (controller) {
+      streamReadable.pause();
+      streamReadable.on("data", function (chunk) {
+        if (settled) return;
+        controller.enqueue(objectMode || typeof chunk === "string" ? chunk :
+          new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+        if (controller.desiredSize <= 0) streamReadable.pause();
+      });
+      eos(streamReadable, function (err) {
+        settle(function () { if (err) controller.error(err); else controller.close(); });
+      });
+    },
+    pull: function () { streamReadable.resume(); },
+    cancel: function (reason) { settled = true; streamReadable.destroy(reason); }
+  }, o.strategy || { highWaterMark: objectMode ? 16 : 1 });
+}][0];
+Writable.fromWeb = [function (writableStream, options) {
+  if (!g.WritableStream || !(writableStream instanceof g.WritableStream)) {
+    throw argType("writableStream", "an instance of WritableStream", writableStream);
+  }
+  var o = webOptions(options);
+  var writer = writableStream.getWriter();
+  var closing = false;
+  return new Writable({
+    objectMode: !!o.objectMode, highWaterMark: o.highWaterMark, decodeStrings: o.decodeStrings, signal: o.signal,
+    write: function (chunk, encoding, cb) {
+      writer.ready.then(function () { return writer.write(chunk); }).then(function () { cb(); }, cb);
+    },
+    writev: function (chunks, cb) {
+      writer.ready.then(function () {
+        return Promise.all(chunks.map(function (c) { return writer.write(c.chunk); }));
+      }).then(function () { cb(); }, cb);
+    },
+    final: function (cb) {
+      closing = true;
+      writer.close().then(function () { cb(); }, cb);
+    },
+    destroy: function (err, cb) {
+      if (closing && !err) { cb(null); return; }
+      writer.abort(err || undefined).then(function () { cb(err); }, function () { cb(err); });
+    }
+  });
+}][0];
+Writable.toWeb = [function (streamWritable) {
+  return new g.WritableStream({
+    write: function (chunk) {
+      return new Promise(function (resolve, reject) {
+        streamWritable.write(chunk, function (err) { if (err) reject(err); else resolve(); });
+      });
+    },
+    close: function () {
+      return new Promise(function (resolve, reject) {
+        streamWritable.end();
+        eos(streamWritable, { readable: false }, function (err) { if (err) reject(err); else resolve(); });
+      });
+    },
+    abort: function (reason) { streamWritable.destroy(reason); }
+  });
+}][0];
+Duplex.fromWeb = [function (pair, options) {
+  if (!pair || typeof pair !== "object") throw argType("pair", "of type object", pair);
+  var o = webOptions(options);
+  var ro = Object.assign({}, o, { objectMode: !!(o.readableObjectMode || o.objectMode) });
+  var wo = Object.assign({}, o, { objectMode: !!(o.writableObjectMode || o.objectMode) });
+  return duplexOf(Readable.fromWeb(pair.readable, ro), Writable.fromWeb(pair.writable, wo));
+}][0];
+Duplex.toWeb = [function (duplex) {
+  return { readable: Readable.toWeb(duplex), writable: Writable.toWeb(duplex) };
+}][0];
+
+// A Duplex over a readable and / or writable side.
+function duplexOf(r, w) {
+  var d = new Duplex({
+    readableObjectMode: r ? !!r.readableObjectMode : false,
+    writableObjectMode: w ? !!w.writableObjectMode : false,
+    readable: !!r, writable: !!w,
+    write: function (chunk, encoding, cb) {
+      if (w.write(chunk, encoding)) cb();
+      else w.once("drain", function () { cb(); });
+    },
+    final: function (cb) {
+      w.end();
+      eos(w, { readable: false }, function (err) { cb(err); });
+    },
+    read: function () { if (r && typeof r.resume === "function") r.resume(); },
+    destroy: function (err, cb) {
+      if (r && typeof r.destroy === "function" && !r.destroyed) r.destroy(err);
+      if (w && w !== r && typeof w.destroy === "function" && !w.destroyed) w.destroy(err);
+      cb(err);
+    }
+  });
+  if (r) {
+    r.on("data", function (c) { if (!d.push(c) && typeof r.pause === "function") r.pause(); });
+    r.on("end", function () { d.push(null); });
+    r.on("error", function (e) { d.destroy(e); });
+  }
+  if (w && w !== r) w.on("error", function (e) { d.destroy(e); });
+  return d;
+}
+function isWebReadable(x) { return !!g.ReadableStream && x instanceof g.ReadableStream; }
+function isWebWritable(x) { return !!g.WritableStream && x instanceof g.WritableStream; }
+Duplex.from = [function (body) {
+  if (body instanceof Duplex) return body;
+  if (isWebReadable(body)) return duplexOf(Readable.fromWeb(body), null);
+  if (isWebWritable(body)) return duplexOf(null, Writable.fromWeb(body));
+  if (isStream(body)) {
+    return duplexOf(body._readableState ? body : null, body._writableState ? body : null);
+  }
+  if (g.Blob && body instanceof g.Blob) return duplexOf(Readable.fromWeb(body.stream()), null);
+  if (typeof body === "function") {
+    var input = new PassThrough({ objectMode: true });
+    var out = body(input);
+    if (out && typeof out.then === "function" && !isIterable(out)) {
+      var d = duplexOf(null, input);
+      out.then(function () { d.push(null); }, function (e) { d.destroy(e); });
+      return d;
+    }
+    if (isIterable(out)) return duplexOf(Readable.from(out), input);
+    throw codeError(TypeError, "The value of \"body\" is invalid: an async generator function must return an iterable", "ERR_INVALID_RETURN_VALUE");
+  }
+  if (body && typeof body.then === "function") {
+    return duplexOf(Readable.from((async function* () { var v = await body; if (v !== undefined && v !== null) yield v; })()), null);
+  }
+  if (isIterable(body) || typeof body === "string" || isBytes(body)) return duplexOf(Readable.from(body), null);
+  if (body && typeof body === "object" && ("readable" in body || "writable" in body)) {
+    var rs = body.readable, ws = body.writable;
+    if (isWebReadable(rs)) rs = Readable.fromWeb(rs);
+    if (isWebWritable(ws)) ws = Writable.fromWeb(ws);
+    return duplexOf(rs ? Duplex.from(rs) : null, ws ? Duplex.from(ws) : null);
+  }
+  throw codeError(TypeError, 'The "body" argument must be of type Stream, Blob, Iterable, AsyncIterable, Function, or { readable, writable } pair. Received ' + typeof body, "ERR_INVALID_ARG_TYPE");
+}][0];
+
+// compose(...streams): one Duplex writing into the first and reading from
+// the last, the steps joined by `pipeline` (functions are async generator
+// transforms).
+function composeAll(steps) {
+  if (steps.length === 0) throw codeError(TypeError, 'The "streams" argument must be specified', "ERR_MISSING_ARGS");
+  if (steps.length === 1) return Duplex.from(steps[0]);
+  var list = steps.slice();
+  var head = list[0];
+  var writable = false;
+  if (typeof head === "function") { head = new PassThrough({ objectMode: true }); list.unshift(head); writable = true; }
+  else if (isStream(head)) writable = !!head._writableState;
+  var d;
+  var tail = pipeline.apply(null, list.concat([function (err) { if (err && d) d.destroy(err); }]));
+  var readable = !!(tail && tail._readableState);
+  d = duplexOf(readable ? tail : null, writable ? head : null);
+  return d;
+}
+function compose() { return composeAll(Array.prototype.slice.call(arguments)); }
+
+// ---------------------------------------------------------------- statics
+function isDestroyed(stream) {
+  if (!stream) return null;
+  var s = stream._writableState || stream._readableState;
+  return !!(stream.destroyed || (s && s.destroyed));
+}
+function isDisturbed(stream) {
+  return !!(stream && (stream.readableDidRead || stream.readableAborted || stream.locked));
+}
+function isWritable(stream) {
+  if (!stream || !stream._writableState) return null;
+  return !!stream.writable;
+}
+function destroyer(stream, err) {
+  if (!stream || isDestroyed(stream)) return;
+  if (typeof stream.destroy === "function") stream.destroy(err);
+  else if (typeof stream.close === "function") stream.close();
+}
+function duplexPair(options) {
+  var kPending = Symbol("pending");
+  var sides = [new Duplex(options), new Duplex(options)];
+  sides.forEach(function (d, i) {
+    var peer = sides[1 - i];
+    d[kPending] = null;
+    d._write = function (chunk, encoding, cb) {
+      if (peer.push(chunk)) cb(); else d[kPending] = cb;
+    };
+    d._final = function (cb) { peer.push(null); cb(); };
+    d._read = function () {
+      var cb = peer[kPending];
+      if (cb) { peer[kPending] = null; cb(); }
+    };
+  });
+  return sides;
+}
+var defaultHwm = [16384, 16];
+function getDefaultHighWaterMark(objectMode) { return defaultHwm[objectMode ? 1 : 0]; }
+function setDefaultHighWaterMark(objectMode, value) {
+  if (typeof value !== "number" || !(value >= 0)) {
+    throw codeError(RangeError, 'The value of "value" is out of range. It must be >= 0. Received ' + String(value), "ERR_OUT_OF_RANGE");
+  }
+  defaultHwm[objectMode ? 1 : 0] = value;
+}
+Readable.wrap = [function (src, options) {
+  var om = src.readableObjectMode !== undefined ? src.readableObjectMode : src.objectMode !== undefined ? src.objectMode : true;
+  return new Readable(Object.assign({ objectMode: om }, options, {
+    destroy: function (err, cb) { destroyer(src, err); cb(err); }
+  })).wrap(src);
+}][0];
+Readable.ReadableState = ReadableState;
+Writable.WritableState = WritableState;
+WritableState.prototype.getBuffer = function getBuffer() { return this.queue.slice(); };
+
 Stream.Stream = Stream;
 Stream.Readable = Readable;
 Stream.Writable = Writable;
 Stream.Duplex = Duplex;
 Stream.Transform = Transform;
 Stream.PassThrough = PassThrough;
+Stream.duplexPair = duplexPair;
 Stream.pipeline = pipeline;
 Stream.finished = finished;
-Stream.promises = promises;
 Stream.addAbortSignal = addAbortSignal;
-Stream.isReadable = function (s) { return !!(s && s._readableState && s.readable); };
-Stream.isErrored = function (s) { return !!(s && (s._readableState || s._writableState || {}).errored); };
-Stream.getDefaultHighWaterMark = function (objectMode) { return objectMode ? 16 : 16384; };
+Stream.compose = compose;
+Stream.destroy = destroyer;
+Stream.isDestroyed = isDestroyed;
+Stream.isDisturbed = isDisturbed;
+Stream.isReadable = function isReadable(s) { return !!(s && s._readableState && s.readable); };
+Stream.isWritable = isWritable;
+Stream.isErrored = function isErrored(s) { return !!(s && (s._readableState || s._writableState || {}).errored); };
+Stream.getDefaultHighWaterMark = getDefaultHighWaterMark;
+Stream.setDefaultHighWaterMark = setDefaultHighWaterMark;
+finished.finished = promises.finished;
+var custom = Symbol.for("nodejs.util.promisify.custom");
+Object.defineProperty(finished, custom, { enumerable: true, configurable: true, get: function () { return promises.finished; } });
+Object.defineProperty(pipeline, custom, { enumerable: true, configurable: true, get: function () { return promises.pipeline; } });
+Object.defineProperty(Stream, "promises", { enumerable: true, configurable: true, get: function () { return promises; } });
 lib.stream = Stream;
 lib["stream/promises"] = promises;
 })

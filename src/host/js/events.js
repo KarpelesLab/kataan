@@ -25,14 +25,16 @@ function EventEmitter(opts) {
   if (!(this instanceof EventEmitter)) return new EventEmitter(opts);
   EventEmitter.init.call(this, opts);
 }
-EventEmitter.init = function (opts) {
+var captureRejections = false;
+EventEmitter.init = [function (opts) {
   if (this._events === undefined || this._events === Object.getPrototypeOf(this)._events) {
     this._events = create(null);
     this._eventsCount = 0;
   }
   if (this._maxListeners === undefined) this._maxListeners = undefined;
-  if (opts && opts.captureRejections) this[kCapture] = true;
-};
+  var capture = opts && opts.captureRejections !== undefined ? opts.captureRejections : captureRejections;
+  if (capture) this[kCapture] = true;
+}][0];
 var proto = EventEmitter.prototype;
 proto._events = undefined;
 proto._eventsCount = 0;
@@ -250,14 +252,102 @@ EventEmitter.EventEmitter = EventEmitter;
 EventEmitter.errorMonitor = errorMonitor;
 EventEmitter.captureRejectionSymbol = Symbol.for("nodejs.rejection");
 EventEmitter.listenerCount = function (emitter, type) { return listenerCount.call(emitter, type); };
-EventEmitter.getEventListeners = function (emitter, type) {
-  if (typeof emitter.listeners === "function") return emitter.listeners(type);
+EventEmitter.getEventListeners = function getEventListeners(emitterOrTarget, type) {
+  if (emitterOrTarget && typeof emitterOrTarget.listeners === "function") return emitterOrTarget.listeners(type);
   return [];
 };
-EventEmitter.setMaxListeners = function (n, ...targets) {
-  if (targets.length === 0) EventEmitter.defaultMaxListeners = n;
-  else targets.forEach(function (t) { t.setMaxListeners(n); });
+// (An EventTarget keeps its limit under `kMaxEventTargetListeners`.)
+var kMaxEventTargetListeners = Symbol("events.maxEventTargetListeners");
+var kMaxEventTargetListenersWarned = Symbol("events.maxEventTargetListenersWarned");
+EventEmitter.setMaxListeners = [function (n = defaultMax, ...eventTargets) {
+  if (typeof n !== "number" || n < 0 || n !== n) {
+    throw codeError(RangeError, 'The value of "n" is out of range. It must be a non-negative number. Received ' + String(n), "ERR_OUT_OF_RANGE");
+  }
+  if (eventTargets.length === 0) EventEmitter.defaultMaxListeners = n;
+  else eventTargets.forEach(function (t) {
+    if (t && typeof t.setMaxListeners === "function") t.setMaxListeners(n);
+    else if (t && typeof t.addEventListener === "function") { t[kMaxEventTargetListeners] = n; t[kMaxEventTargetListenersWarned] = false; }
+    else throw codeError(TypeError, 'The "eventTargets" argument must be an instance of EventEmitter or EventTarget.', "ERR_INVALID_ARG_TYPE");
+  });
+}][0];
+EventEmitter.getMaxListeners = function getMaxListeners(emitterOrTarget) {
+  if (emitterOrTarget && typeof emitterOrTarget.getMaxListeners === "function") return emitterOrTarget.getMaxListeners();
+  if (emitterOrTarget && typeof emitterOrTarget.addEventListener === "function") {
+    var m = emitterOrTarget[kMaxEventTargetListeners];
+    return m === undefined ? defaultMax : m;
+  }
+  throw codeError(TypeError, 'The "emitter" argument must be an instance of EventEmitter or EventTarget.', "ERR_INVALID_ARG_TYPE");
 };
+[["kMaxEventTargetListeners", kMaxEventTargetListeners], ["kMaxEventTargetListenersWarned", kMaxEventTargetListenersWarned]].forEach(function (kv) {
+  defProp(EventEmitter, kv[0], { value: kv[1], writable: false, enumerable: false, configurable: false });
+});
+defProp(EventEmitter, "captureRejections", {
+  enumerable: true,
+  get: function () { return captureRejections; },
+  set: function (v) {
+    if (typeof v !== "boolean") {
+      throw codeError(TypeError, 'The "EventEmitter.captureRejections" property must be of type boolean. Received type ' + typeof v, "ERR_INVALID_ARG_TYPE");
+    }
+    captureRejections = v;
+  }
+});
+// addAbortListener(signal, listener): `listener` on the signal's abort (at
+// once if it is aborted), undone by the returned disposable.
+EventEmitter.addAbortListener = function addAbortListener(signal, listener) {
+  if (!signal || typeof signal.addEventListener !== "function" || typeof signal.aborted !== "boolean") {
+    throw codeError(TypeError, 'The "signal" argument must be an instance of AbortSignal.', "ERR_INVALID_ARG_TYPE");
+  }
+  checkListener(listener);
+  var removed = false;
+  if (signal.aborted) g.queueMicrotask(function () { listener(); });
+  else signal.addEventListener("abort", listener, { once: true });
+  var dispose = function () {
+    if (removed) return;
+    removed = true;
+    signal.removeEventListener("abort", listener);
+  };
+  var d = {};
+  if (Symbol.dispose) d[Symbol.dispose] = dispose;
+  d[Symbol.for("nodejs.dispose")] = dispose;
+  return d;
+};
+// EventEmitterAsyncResource: an EventEmitter whose listeners run in the
+// async context of its construction (node:async_hooks loads on first use).
+var EEAR;
+var kResource = Symbol("kResource");
+function asyncResourceClass() {
+  var ah = lib.async_hooks;
+  if (!ah || typeof ah.AsyncResource !== "function") {
+    throw codeError(Error, "EventEmitterAsyncResource needs node:async_hooks", "ERR_METHOD_NOT_IMPLEMENTED");
+  }
+  return ah.AsyncResource;
+}
+defProp(EventEmitter, "EventEmitterAsyncResource", {
+  enumerable: true,
+  configurable: true,
+  get: function () {
+    if (EEAR) return EEAR;
+    EEAR = class EventEmitterAsyncResource extends EventEmitter {
+      constructor(options = undefined) {
+        var name = options && typeof options.name === "string" ? options.name : new.target.name;
+        super(options);
+        var AR = asyncResourceClass();
+        var res = new AR(name, options);
+        res.eventEmitter = this;
+        this[kResource] = res;
+      }
+      emit(event, ...args) {
+        var res = this[kResource];
+        return res.runInAsyncScope.apply(res, [proto.emit, this, event].concat(args));
+      }
+      emitDestroy() { this[kResource].emitDestroy(); }
+      get asyncId() { return this[kResource].asyncId(); }
+      get triggerAsyncId() { return this[kResource].triggerAsyncId(); }
+      get asyncResource() { return this[kResource]; }
+    };
+    return EEAR;
+  }
+});
 
 function abortError(signal) {
   var e = new Error("The operation was aborted");
@@ -268,9 +358,9 @@ function abortError(signal) {
 }
 
 // events.once(emitter, name[, { signal }]) — a promise of the args array.
-EventEmitter.once = function once(emitter, name, options) {
+EventEmitter.once = async function once(emitter, name, options = undefined) {
   var signal = options && options.signal;
-  return new Promise(function (resolve, reject) {
+  return await new Promise(function (resolve, reject) {
     if (signal && signal.aborted) { reject(abortError(signal)); return; }
     if (typeof emitter.addEventListener === "function" && typeof emitter.on !== "function") {
       emitter.addEventListener(name, function (ev) { resolve([ev]); }, { once: true });
@@ -301,7 +391,7 @@ EventEmitter.once = function once(emitter, name, options) {
 };
 
 // events.on(emitter, name) — an async iterator of each emission's args.
-EventEmitter.on = function on(emitter, name, options) {
+EventEmitter.on = function on(emitter, name, options = undefined) {
   var signal = options && options.signal;
   var queue = [], waiting = [], error = null, done = false;
   function settle(v) {

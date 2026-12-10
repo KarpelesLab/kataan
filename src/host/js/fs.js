@@ -44,6 +44,7 @@ function toPath(p, name) {
   }
   throw argType(name || "path", "of type string or an instance of Buffer or URL", p);
 }
+function options_(o, defaults) { return options(o, defaults); }
 function options(o, defaults) {
   if (o === undefined || o === null || typeof o === "function") return Object.assign({}, defaults);
   if (typeof o === "string") return Object.assign({}, defaults, { encoding: o });
@@ -84,50 +85,90 @@ function fdArg(fd) {
 var S_IFMT = 0o170000, S_IFREG = 0o100000, S_IFDIR = 0o040000, S_IFLNK = 0o120000,
   S_IFIFO = 0o010000, S_IFSOCK = 0o140000, S_IFCHR = 0o020000, S_IFBLK = 0o060000;
 
-function Stats(a) {
-  this.dev = a[0]; this.mode = a[1]; this.nlink = a[2]; this.uid = a[3]; this.gid = a[4];
-  this.rdev = a[5]; this.blksize = a[6]; this.ino = a[7]; this.size = a[8]; this.blocks = a[9];
-  this.atimeMs = a[10]; this.mtimeMs = a[11]; this.ctimeMs = a[12]; this.birthtimeMs = a[13];
-  this.atime = new Date(a[10]); this.mtime = new Date(a[11]);
-  this.ctime = new Date(a[12]); this.birthtime = new Date(a[13]);
+// The `is*()` predicates live on a shared base, as in Node; the Date fields
+// are computed on first use from the `*Ms` numbers (and can be assigned).
+function StatsBase() {}
+function kind(mode) { return Number(mode) & S_IFMT; }
+StatsBase.prototype.isFile = function () { return kind(this.mode) === S_IFREG; };
+StatsBase.prototype.isDirectory = function () { return kind(this.mode) === S_IFDIR; };
+StatsBase.prototype.isSymbolicLink = function () { return kind(this.mode) === S_IFLNK; };
+StatsBase.prototype.isFIFO = function () { return kind(this.mode) === S_IFIFO; };
+StatsBase.prototype.isSocket = function () { return kind(this.mode) === S_IFSOCK; };
+StatsBase.prototype.isCharacterDevice = function () { return kind(this.mode) === S_IFCHR; };
+StatsBase.prototype.isBlockDevice = function () { return kind(this.mode) === S_IFBLK; };
+function dateFields(proto) {
+  ["atime", "mtime", "ctime", "birthtime"].forEach(function (f) {
+    var ms = f + "Ms";
+    Object.defineProperty(proto, f, {
+      configurable: true,
+      enumerable: true,
+      get: function () {
+        var d = new Date(Number(this[ms]));
+        Object.defineProperty(this, f, { value: d, writable: true, configurable: true });
+        return d;
+      },
+      set: function (v) { Object.defineProperty(this, f, { value: v, writable: true, configurable: true }); }
+    });
+  });
 }
-function kind(mode) { return mode & S_IFMT; }
-Stats.prototype.isFile = function () { return kind(this.mode) === S_IFREG; };
-Stats.prototype.isDirectory = function () { return kind(this.mode) === S_IFDIR; };
-Stats.prototype.isSymbolicLink = function () { return kind(this.mode) === S_IFLNK; };
-Stats.prototype.isFIFO = function () { return kind(this.mode) === S_IFIFO; };
-Stats.prototype.isSocket = function () { return kind(this.mode) === S_IFSOCK; };
-Stats.prototype.isCharacterDevice = function () { return kind(this.mode) === S_IFCHR; };
-Stats.prototype.isBlockDevice = function () { return kind(this.mode) === S_IFBLK; };
-
-var DIRENT_TYPES = [0, S_IFREG, S_IFDIR, S_IFLNK, S_IFIFO, S_IFSOCK, S_IFCHR, S_IFBLK];
-var kMode = Symbol("type");
-function Dirent(name, type, parent) {
-  this.name = name;
-  this.parentPath = parent;
-  this.path = parent;
-  this[kMode] = DIRENT_TYPES[type] || 0;
+function fillStats(s, dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks) {
+  s.dev = dev; s.mode = mode; s.nlink = nlink; s.uid = uid; s.gid = gid;
+  s.rdev = rdev; s.blksize = blksize; s.ino = ino; s.size = size; s.blocks = blocks;
 }
-["isFile", "isDirectory", "isSymbolicLink", "isFIFO", "isSocket", "isCharacterDevice", "isBlockDevice"].forEach(function (m) {
-  Dirent.prototype[m] = function () { return Stats.prototype[m].call({ mode: this[kMode] }); };
-});
+function Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs) {
+  fillStats(this, dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks);
+  this.atimeMs = atimeMs; this.mtimeMs = mtimeMs; this.ctimeMs = ctimeMs; this.birthtimeMs = birthtimeMs;
+}
+Object.setPrototypeOf(Stats.prototype, StatsBase.prototype);
+dateFields(Stats.prototype);
 
 // BigIntStats (`{ bigint: true }`): the same fields as BigInts, the times
 // also in nanoseconds (`atimeNs`, …).
-function BigIntStats(a) {
-  var B = BigInt;
-  this.dev = B(a[0]); this.mode = B(a[1]); this.nlink = B(a[2]); this.uid = B(a[3]); this.gid = B(a[4]);
-  this.rdev = B(a[5]); this.blksize = B(a[6]); this.ino = B(a[7]); this.size = B(a[8]); this.blocks = B(a[9]);
-  this.atimeMs = B(a[10]) / 1000000n; this.mtimeMs = B(a[11]) / 1000000n;
-  this.ctimeMs = B(a[12]) / 1000000n; this.birthtimeMs = B(a[13]) / 1000000n;
-  this.atimeNs = B(a[10]); this.mtimeNs = B(a[11]); this.ctimeNs = B(a[12]); this.birthtimeNs = B(a[13]);
-  this.atime = new Date(Number(this.atimeMs)); this.mtime = new Date(Number(this.mtimeMs));
-  this.ctime = new Date(Number(this.ctimeMs)); this.birthtime = new Date(Number(this.birthtimeMs));
+function BigIntStats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, atimeNs, mtimeNs, ctimeNs, birthtimeNs) {
+  fillStats(this, dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks);
+  this.atimeMs = atimeNs / 1000000n; this.mtimeMs = mtimeNs / 1000000n;
+  this.ctimeMs = ctimeNs / 1000000n; this.birthtimeMs = birthtimeNs / 1000000n;
+  this.atimeNs = atimeNs; this.mtimeNs = mtimeNs; this.ctimeNs = ctimeNs; this.birthtimeNs = birthtimeNs;
 }
-["isFile", "isDirectory", "isSymbolicLink", "isFIFO", "isSocket", "isCharacterDevice", "isBlockDevice"].forEach(function (m) {
-  BigIntStats.prototype[m] = function () { return Stats.prototype[m].call({ mode: Number(this.mode) }); };
-});
-function makeStats(a, bigint) { return bigint ? new BigIntStats(a) : new Stats(a); }
+Object.setPrototypeOf(BigIntStats.prototype, StatsBase.prototype);
+dateFields(BigIntStats.prototype);
+function makeStats(a, bigint) {
+  if (bigint) {
+    var b = a.map(function (x) { return BigInt(x); });
+    return new BigIntStats(b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13]);
+  }
+  return new Stats(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+}
+// `fs.Stats` itself: constructing one directly is deprecated (DEP0180).
+var statsWarned = false;
+function deprecated() {
+  if (!statsWarned) {
+    statsWarned = true;
+    g.process.emitWarning("fs.Stats constructor is deprecated.", "DeprecationWarning", "DEP0180");
+  }
+  return Reflect.construct(Stats, arguments, new.target || Stats);
+}
+deprecated.prototype = Stats.prototype;
+Object.setPrototypeOf(deprecated, Stats);
+
+var DIRENT_TYPES = [0, S_IFREG, S_IFDIR, S_IFLNK, S_IFIFO, S_IFSOCK, S_IFCHR, S_IFBLK];
+var kMode = Symbol("type");
+function direntIs(d, t) { return d[kMode] === t; }
+class Dirent {
+  constructor(name, type, path) {
+    this.name = name;
+    this.parentPath = path;
+    this.path = path;
+    this[kMode] = DIRENT_TYPES[type] || 0;
+  }
+  isDirectory() { return direntIs(this, S_IFDIR); }
+  isFile() { return direntIs(this, S_IFREG); }
+  isBlockDevice() { return direntIs(this, S_IFBLK); }
+  isCharacterDevice() { return direntIs(this, S_IFCHR); }
+  isSymbolicLink() { return direntIs(this, S_IFLNK); }
+  isFIFO() { return direntIs(this, S_IFIFO); }
+  isSocket() { return direntIs(this, S_IFSOCK); }
+}
 
 // ---------------------------------------------------------------- operations
 //
@@ -153,7 +194,10 @@ fs.constants = {
   S_IWGRP: 16, S_IXGRP: 8, S_IRWXO: 7, S_IROTH: 4, S_IWOTH: 2, S_IXOTH: 1
 };
 Object.keys(h.oflags).forEach(function (k) { fs.constants[k] = h.oflags[k]; });
-fs.F_OK = 0; fs.R_OK = 4; fs.W_OK = 2; fs.X_OK = 1;
+// (Read-only, as in Node.)
+[["F_OK", 0], ["R_OK", 4], ["W_OK", 2], ["X_OK", 1]].forEach(function (kv) {
+  Object.defineProperty(fs, kv[0], { value: kv[1], writable: false, enumerable: true, configurable: false });
+});
 
 function SYNC(name, args, post) {
   var r = h[name].apply(h, args);
@@ -409,36 +453,113 @@ ops.write = function (run, fd, data, a, b, c) {
   return run("write", [fd, view.subarray(offset, offset + length), typeof c === "number" ? c : null]);
 };
 
-// The three forms of each operation.
+function idArg(v, name) {
+  if (typeof v !== "number" || v !== Math.floor(v)) throw argType(name, "of type number", v);
+  return v;
+}
+ops.chown = function (run, path, uid, gid) {
+  return run("chown", [toPath(path), idArg(uid, "uid"), idArg(gid, "gid"), true]);
+};
+ops.lchown = function (run, path, uid, gid) {
+  return run("chown", [toPath(path), idArg(uid, "uid"), idArg(gid, "gid"), false]);
+};
+ops.fchown = function (run, fd, uid, gid) {
+  return run("fchown", [fdArg(fd), idArg(uid, "uid"), idArg(gid, "gid")]);
+};
+ops.fchmod = function (run, fd, mode) { return run("fchmod", [fdArg(fd), modeArg(mode, 0o644)]); };
+ops.futimes = function (run, fd, atime, mtime) { return run("futimes", [fdArg(fd), toSecs(atime), toSecs(mtime)]); };
+// lutimes: a symbolic link's own times cannot be set through the standard
+// library, so a link reports ENOSYS; anything else is `utimes`.
+ops.lutimes = function (run, path, atime, mtime) {
+  var p = toPath(path);
+  return run.local(function () {
+    var a = h.stat(p, false, false, false);
+    if ((a[1] & S_IFMT) === S_IFLNK) {
+      var e = codeError(Error, "ENOSYS: function not implemented, lutime '" + p + "'", "ENOSYS");
+      e.errno = -38; e.syscall = "lutime"; e.path = p;
+      throw e;
+    }
+    h.utimes(p, toSecs(atime), toSecs(mtime));
+  });
+};
+ops.statfs = function (run, path) {
+  toPath(path);
+  return run.local(function () {
+    throw codeError(Error, "The statfs() method is not implemented", "ERR_METHOD_NOT_IMPLEMENTED");
+  });
+};
+// readv / writev: one read (write) spanning all the buffers.
+function viewsArg(buffers) {
+  if (!Array.isArray(buffers) || !buffers.every(function (b) { return ArrayBuffer.isView(b); })) {
+    throw argType("buffers", "an instance of ArrayBufferView[]", buffers);
+  }
+  return buffers.map(function (b) { return new Uint8Array(b.buffer, b.byteOffset, b.byteLength); });
+}
+ops.readv = function (run, fd, buffers, position) {
+  fdArg(fd);
+  var views = viewsArg(buffers);
+  var total = views.reduce(function (n, v) { return n + v.byteLength; }, 0);
+  return run("read", [fd, total, typeof position === "number" ? position : null], function (chunk) {
+    var at = 0;
+    for (var i = 0; i < views.length && at < chunk.length; i++) {
+      var part = chunk.subarray(at, at + views[i].byteLength);
+      views[i].set(part);
+      at += part.length;
+    }
+    return chunk.length;
+  });
+};
+ops.writev = function (run, fd, buffers, position) {
+  fdArg(fd);
+  var data = Buf.concat(viewsArg(buffers));
+  return run("write", [fd, data, typeof position === "number" ? position : null]);
+};
+
+// The three forms of each operation, with Node's `length` for the callback,
+// Sync and promise forms (default and rest parameters are not counted).
 var promises = {};
-var NOT_PROMISED = ["fstat", "close", "fsync", "fdatasync", "ftruncate", "open", "read", "write"];
+var LENGTHS = {
+  readFile: [3, 2, 2], writeFile: [4, 3, 3], appendFile: [4, 3, 3], stat: [1, 1, 1], lstat: [1, 1, 1],
+  fstat: [1, 1], readdir: [3, 2, 2], mkdir: [3, 2, 2], rmdir: [3, 2, 2], rm: [3, 2, 2], unlink: [2, 1, 1],
+  rename: [3, 2, 2], copyFile: [4, 3, 3], cp: [4, 3, 3], realpath: [3, 2, 2], access: [3, 2, 1],
+  readlink: [3, 2, 2], symlink: [4, 3, 3], link: [3, 2, 2], chmod: [3, 2, 2], truncate: [3, 2, 1],
+  utimes: [4, 3, 3], mkdtemp: [3, 2, 2], open: [4, 3, 3], close: [1, 1], fsync: [2, 1], fdatasync: [2, 1],
+  ftruncate: [1, 1], read: [6, 5], write: [6, 5], readv: [4, 3], writev: [4, 3], chown: [4, 3, 3], fchown: [4, 3], lchown: [4, 3, 3],
+  fchmod: [3, 2], futimes: [4, 3], lutimes: [4, 3, 3], statfs: [1, 1, 1]
+};
+var NOT_PROMISED = ["fstat", "close", "fsync", "fdatasync", "ftruncate", "open", "read", "write", "fchown", "fchmod", "futimes", "readv", "writev"];
 var slice = Array.prototype.slice;
-function named(f, name) { Object.defineProperty(f, "name", { value: name }); return f; }
+function named(f, name, len) {
+  Object.defineProperty(f, "name", { value: name, configurable: true });
+  if (len !== undefined) Object.defineProperty(f, "length", { value: len, configurable: true });
+  return f;
+}
 function runAsync(op, args, done) {
   var run = asyncRunner(done);
   run.done = done;
   op.apply(null, [run].concat(args));
 }
 Object.keys(ops).forEach(function (n) {
-  var op = ops[n];
-  fs[n + "Sync"] = named(function () { return op.apply(null, [SYNC].concat(slice.call(arguments))); }, n + "Sync");
+  var op = ops[n], len = LENGTHS[n] || [];
+  fs[n + "Sync"] = named(function () { return op.apply(null, [SYNC].concat(slice.call(arguments))); }, n + "Sync", len[1]);
   fs[n] = named(function () {
     var args = slice.call(arguments);
     var cb = args.pop();
     if (typeof cb !== "function") throw argType("cb", "of type function", cb);
     runAsync(op, args, cb);
-  }, n);
+  }, n, len[0]);
   if (NOT_PROMISED.indexOf(n) < 0) {
-    promises[n] = named(function () {
+    promises[n] = named(async function () {
       var args = slice.call(arguments);
-      return new Promise(function (resolve, reject) {
+      return await new Promise(function (resolve, reject) {
         runAsync(op, args, function (err, v) { if (err) reject(err); else resolve(v); });
       });
-    }, n);
+    }, n, len[2]);
   }
 });
-fs.realpathSync.native = fs.realpathSync;
-fs.realpath.native = fs.realpath;
+// `native` variants: the same operations (the OS realpath is what both use).
+fs.realpathSync.native = named(function (path, options) { return fs.realpathSync(path, options); }, "", 2);
+fs.realpath.native = named(function (path, options, callback) { return fs.realpath.apply(null, arguments); }, "", 3);
 fs.existsSync = function existsSync(path) {
   try { return h.exists(toPath(path)); } catch (e) { return false; }
 };
@@ -460,105 +581,135 @@ fs.read = function read(fd, buffer, offset, length, position, cb) {
   }
   runAsync(ops.read, args, function (err, n) { if (err) cb(err); else cb(null, n, buffer); });
 };
-fs.write = function write(fd, data) {
+fs.write = function write(fd, buffer, offsetOrOptions, length, position, callback) {
+  var data = buffer;
   var args = slice.call(arguments);
   var cb = args.pop();
   if (typeof cb !== "function") throw argType("cb", "of type function", cb);
   runAsync(ops.write, args, function (err, n) { if (err) cb(err); else cb(null, n, data); });
 };
+// readv / writev report (err, bytes, buffers).
+["readv", "writev"].forEach(function (n) {
+  fs[n] = named(function (fd, buffers, position, callback) {
+    var args = slice.call(arguments);
+    var cb = args.pop();
+    if (typeof cb !== "function") throw argType("cb", "of type function", cb);
+    runAsync(ops[n], args, function (err, bytes) { if (err) cb(err); else cb(null, bytes, buffers); });
+  }, n);
+});
+// exists: util.promisify(fs.exists) resolves with the boolean.
+Object.defineProperty(fs.exists, Symbol.for("nodejs.util.promisify.custom"), {
+  value: named(function (path) {
+    return new Promise(function (resolve) { fs.exists(path, resolve); });
+  }, "exists"),
+  writable: false, enumerable: false, configurable: true
+});
 
 // ------------------------------------------------------------------- Dir
 // A directory stream (src/host/fs.rs keeps the OS handle): entries are read
 // `bufferSize` at a time as they are asked for — on the I/O pool for the
 // callback / promise forms, one request at a time — not all at open.
-function Dir(path, id, opts) {
-  this.path = path;
-  this._id = id;
-  this._buf = [];
-  this._size = opts && opts.bufferSize > 0 ? opts.bufferSize | 0 : 32;
-  this._ended = false;
-  this._closed = false;
-  this._queue = [];
-  this._busy = false;
-}
+var kDirPath = Symbol("path");
 function dirClosed() { return codeError(Error, "Directory handle was closed", "ERR_DIR_CLOSED"); }
-Dir.prototype._fill = function (ents) {
-  var p = this.path;
-  if (ents.length === 0) this._ended = true;
-  for (var i = 0; i < ents.length; i++) this._buf.push(new Dirent(ents[i][0], ents[i][1], p));
-};
-Dir.prototype.readSync = function () {
-  if (this._closed) throw dirClosed();
-  if (this._buf.length === 0 && !this._ended) this._fill(h.dirRead(this._id, this._size));
-  return this._buf.length ? this._buf.shift() : null;
-};
-// Runs the queued asynchronous requests in order.
-Dir.prototype._pump = function () {
-  var self = this;
-  if (self._busy || self._queue.length === 0) return;
-  var job = self._queue.shift();
-  self._busy = true;
-  var finish = function (err, v) {
-    self._busy = false;
-    job.cb(err, v);
-    self._pump();
-  };
-  if (job.close) {
+class Dir {
+  constructor(path, id, opts) {
+    this[kDirPath] = path;
+    this._id = id;
+    this._buf = [];
+    this._size = opts && opts.bufferSize > 0 ? opts.bufferSize | 0 : 32;
+    this._ended = false;
+    this._closed = false;
+    this._queue = [];
+    this._busy = false;
+  }
+  get path() { return this[kDirPath]; }
+  _fill(ents) {
+    var p = this[kDirPath];
+    if (ents.length === 0) this._ended = true;
+    for (var i = 0; i < ents.length; i++) this._buf.push(new Dirent(ents[i][0], ents[i][1], p));
+  }
+  readSync() {
+    if (this._closed) throw dirClosed();
+    if (this._buf.length === 0 && !this._ended) this._fill(h.dirRead(this._id, this._size));
+    return this._buf.length ? this._buf.shift() : null;
+  }
+  // Runs the queued asynchronous requests in order.
+  _pump() {
+    var self = this;
+    if (self._busy || self._queue.length === 0) return;
+    var job = self._queue.shift();
+    self._busy = true;
+    var finish = function (err, v) {
+      self._busy = false;
+      job.cb(err, v);
+      self._pump();
+    };
+    if (job.close) {
+      if (self._closed) { defer(function () { finish(dirClosed()); }); return; }
+      self._closed = true;
+      self._buf = [];
+      h.async.dirClose(self._id, function (err) { finish(err || null); });
+      return;
+    }
     if (self._closed) { defer(function () { finish(dirClosed()); }); return; }
-    self._closed = true;
-    self._buf = [];
-    h.async.dirClose(self._id, function (err) { finish(err || null); });
-    return;
+    if (self._buf.length || self._ended) {
+      defer(function () { finish(null, self._buf.length ? self._buf.shift() : null); });
+      return;
+    }
+    h.async.dirRead(self._id, self._size, function (err, ents) {
+      if (err) { finish(err); return; }
+      self._fill(ents);
+      finish(null, self._buf.length ? self._buf.shift() : null);
+    });
   }
-  if (self._closed) { defer(function () { finish(dirClosed()); }); return; }
-  if (self._buf.length || self._ended) {
-    defer(function () { finish(null, self._buf.length ? self._buf.shift() : null); });
-    return;
+  _request(close, cb) {
+    if (typeof cb === "function") {
+      this._queue.push({ close: close, cb: cb });
+      this._pump();
+      return;
+    }
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      self._queue.push({ close: close, cb: function (err, v) { if (err) reject(err); else resolve(v); } });
+      self._pump();
+    });
   }
-  h.async.dirRead(self._id, self._size, function (err, ents) {
-    if (err) { finish(err); return; }
-    self._fill(ents);
-    finish(null, self._buf.length ? self._buf.shift() : null);
+  read(callback) { return this._request(false, callback); }
+  closeSync() {
+    if (this._closed) throw dirClosed();
+    this._closed = true;
+    this._buf = [];
+    h.dirClose(this._id);
+  }
+  close(callback) { return this._request(true, callback); }
+  // Reads to the end, then closes the directory (also when the loop stops early).
+  async *entries() {
+    try {
+      for (;;) {
+        var e = await this.read();
+        if (e === null) break;
+        yield e;
+      }
+    } finally {
+      if (!this._closed) await this.close();
+    }
+  }
+}
+Object.defineProperty(Dir.prototype, Symbol.asyncIterator, {
+  value: Dir.prototype.entries, writable: true, enumerable: false, configurable: true
+});
+if (Symbol.asyncDispose) {
+  Object.defineProperty(Dir.prototype, Symbol.asyncDispose, {
+    value: named(function () { return this._closed ? Promise.resolve() : this.close(); }, "[Symbol.asyncDispose]"),
+    writable: true, configurable: true
   });
-};
-Dir.prototype._request = function (close, cb) {
-  if (typeof cb === "function") {
-    this._queue.push({ close: close, cb: cb });
-    this._pump();
-    return;
-  }
-  var self = this;
-  return new Promise(function (resolve, reject) {
-    self._queue.push({ close: close, cb: function (err, v) { if (err) reject(err); else resolve(v); } });
-    self._pump();
+}
+if (Symbol.dispose) {
+  Object.defineProperty(Dir.prototype, Symbol.dispose, {
+    value: named(function () { if (!this._closed) this.closeSync(); }, "[Symbol.dispose]"),
+    writable: true, configurable: true
   });
-};
-Dir.prototype.read = function (cb) { return this._request(false, cb); };
-Dir.prototype.closeSync = function () {
-  if (this._closed) throw dirClosed();
-  this._closed = true;
-  this._buf = [];
-  h.dirClose(this._id);
-};
-Dir.prototype.close = function (cb) { return this._request(true, cb); };
-Dir.prototype.entries = function () { return this[Symbol.asyncIterator](); };
-Dir.prototype[Symbol.asyncIterator] = function () {
-  var self = this;
-  return {
-    next: function () {
-      return self.read().then(function (e) {
-        if (e !== null) return { value: e, done: false };
-        return (self._closed ? Promise.resolve() : self.close()).then(function () { return { value: undefined, done: true }; });
-      });
-    },
-    return: function () {
-      return (self._closed ? Promise.resolve() : self.close()).then(function () { return { value: undefined, done: true }; });
-    },
-    [Symbol.asyncIterator]: function () { return this; }
-  };
-};
-if (Symbol.asyncDispose) Dir.prototype[Symbol.asyncDispose] = function () { return this._closed ? Promise.resolve() : this.close(); };
-if (Symbol.dispose) Dir.prototype[Symbol.dispose] = function () { if (!this._closed) this.closeSync(); };
+}
 function dirOptions(opts) {
   var o = options(opts, { encoding: "utf8", bufferSize: 32 });
   if (typeof o.bufferSize !== "number" || !(o.bufferSize >= 1) || o.bufferSize !== Math.floor(o.bufferSize)) {
@@ -576,13 +727,16 @@ fs.opendir = function opendir(path, opts, cb) {
   var p = toPath(path), o = dirOptions(opts);
   h.async.dirOpen(p, function (err, id) { if (err) cb(err); else cb(null, new Dir(p, id, o)); });
 };
-promises.opendir = function opendir(path, opts) {
+promises.opendir = function opendir(path, options, callback) {
+  var opts = options;
   return new Promise(function (resolve, reject) {
     var p = toPath(path), o = dirOptions(opts);
     h.async.dirOpen(p, function (err, id) { if (err) reject(err); else resolve(new Dir(p, id, o)); });
   });
 };
-fs.Dir = Dir;
+Object.defineProperty(promises.opendir, Symbol.for("nodejs.util.promisify.custom"), {
+  value: promises.opendir, writable: false, enumerable: false, configurable: true
+});
 
 // --------------------------------------------------------------- watchers
 var EE = lib.events;
@@ -658,9 +812,162 @@ fs.unwatchFile = function unwatchFile(filename, listener) {
     statWatchers.delete(p);
   }
 };
-fs.Stats = Stats;
-fs.BigIntStats = BigIntStats;
+fs.Stats = deprecated;
 fs.Dirent = Dirent;
+
+// ------------------------------------------------------------------- glob
+// Patterns: `*` and `?` within one path segment (not matching a leading dot),
+// `**` for any number of directories, `[...]` classes and `{a,b}`
+// alternatives. Results are relative to `cwd` (absolute for an absolute
+// pattern), each listed once.
+function expandBraces(p) {
+  var m = /\{([^{}]*)\}/.exec(p);
+  if (!m) return [p];
+  var out = [];
+  m[1].split(",").forEach(function (alt) {
+    out = out.concat(expandBraces(p.slice(0, m.index) + alt + p.slice(m.index + m[0].length)));
+  });
+  return out;
+}
+function segmentRegExp(seg) {
+  var re = "", i = 0;
+  while (i < seg.length) {
+    var c = seg[i++];
+    if (c === "*") re += "[^/]*";
+    else if (c === "?") re += "[^/]";
+    else if (c === "[") {
+      var end = seg.indexOf("]", i + 1);
+      if (end < 0) { re += "\\["; continue; }
+      var body = seg.slice(i, end).replace(/\\/g, "\\\\");
+      if (body[0] === "!") body = "^" + body.slice(1);
+      re += "[" + body + "]";
+      i = end + 1;
+    } else re += c.replace(/[.+^$()|{}\\\]\[]/g, "\\$&");
+  }
+  var dotOk = seg[0] === ".";
+  return new RegExp("^" + (dotOk ? "" : "(?!\\.)") + re + "$");
+}
+function isMagic(seg) { return /[*?[]/.test(seg); }
+function globOptions(o) {
+  o = options(o, { cwd: undefined, exclude: undefined, withFileTypes: false });
+  var cwd = o.cwd === undefined ? g.process.cwd() : toPath(o.cwd, "options.cwd");
+  var ex = o.exclude;
+  var excluded = function () { return false; };
+  if (typeof ex === "function") excluded = ex;
+  else if (Array.isArray(ex)) {
+    var res = [];
+    ex.forEach(function (p) { expandBraces(p).forEach(function (q) { res.push(q.split("/").map(segmentRegExp)); }); });
+    excluded = function (rel) {
+      var parts = String(rel).split("/");
+      return res.some(function (segs) {
+        return segs.length === parts.length && segs.every(function (r, k) { return r.test(parts[k]); });
+      });
+    };
+  }
+  return { cwd: cwd, excluded: excluded, withFileTypes: !!o.withFileTypes };
+}
+function joinPath(a, b) { return a === "" ? b : a === "/" ? "/" + b : a + "/" + b; }
+function globWalk(patterns, o) {
+  var seen = new Set(), out = [];
+  var abs = function (rel) { return rel === "" ? o.cwd : rel[0] === "/" || /^[A-Za-z]:/.test(rel) ? rel : o.cwd + "/" + rel; };
+  var list = function (rel) {
+    try { return h.readdir(abs(rel), true); } catch (e) { return []; }
+  };
+  var emit = function (rel, type) {
+    if (seen.has(rel)) return;
+    seen.add(rel);
+    if (o.withFileTypes) {
+      var full = abs(rel), cut = full.lastIndexOf("/");
+      var d = new Dirent(full.slice(cut + 1), type, full.slice(0, cut) || "/");
+      if (o.excluded(d)) return;
+      out.push(d);
+    } else {
+      if (o.excluded(rel)) return;
+      out.push(rel);
+    }
+  };
+  var typeOf = function (rel) {
+    try {
+      var m = h.stat(abs(rel), false, false, false)[1] & S_IFMT;
+      return DIRENT_TYPES.indexOf(m) > 0 ? DIRENT_TYPES.indexOf(m) : 0;
+    } catch (e) { return -1; }
+  };
+  var walk = function (rel, segs, i, type) {
+    if (!o.withFileTypes && rel !== "" && o.excluded(rel)) return;
+    if (i === segs.length) { emit(rel === "" ? "." : rel, type); return; }
+    var seg = segs[i];
+    if (seg === "**") {
+      walk(rel, segs, i + 1, type);
+      list(rel).forEach(function (e) {
+        if (e[0][0] === ".") return;
+        if (e[1] === 2) walk(joinPath(rel, e[0]), segs, i, 2);
+      });
+      return;
+    }
+    if (!isMagic(seg)) {
+      var next = joinPath(rel, seg);
+      var t = typeOf(next);
+      if (t >= 0 && (i + 1 === segs.length || t === 2 || t === 3)) walk(next, segs, i + 1, t);
+      return;
+    }
+    var re = segmentRegExp(seg);
+    list(rel).forEach(function (e) {
+      if (!re.test(e[0])) return;
+      if (i + 1 < segs.length && e[1] !== 2 && e[1] !== 3) return;
+      walk(joinPath(rel, e[0]), segs, i + 1, e[1]);
+    });
+  };
+  patterns.forEach(function (pat) {
+    expandBraces(String(pat).replace(/\\/g, "/")).forEach(function (p) {
+      var segs = p.split("/");
+      var start = "";
+      if (segs[0] === "") { start = "/"; segs.shift(); }
+      else if (/^[A-Za-z]:$/.test(segs[0])) { start = segs.shift() + "/"; }
+      segs = segs.filter(function (x, k) { return x !== "" && !(x === "." && k > 0); });
+      if (segs[0] === ".") segs.shift();
+      walk(start === "/" ? "/" : start ? start.slice(0, -1) : "", segs, 0, 2);
+    });
+  });
+  return out;
+}
+function globPatterns(pattern) {
+  var list = Array.isArray(pattern) ? pattern : [pattern];
+  list.forEach(function (p, i) {
+    if (typeof p !== "string") throw argType(Array.isArray(pattern) ? "pattern[" + i + "]" : "pattern", "of type string", p);
+  });
+  return list;
+}
+var experimentalWarned = {};
+function experimental(name) {
+  if (experimentalWarned[name]) return;
+  experimentalWarned[name] = true;
+  g.process.emitWarning(name + " is an experimental feature and might change at any time", "ExperimentalWarning");
+}
+function globAll(pattern, options) { return globWalk(globPatterns(pattern), globOptions(options)); }
+fs.globSync = function globSync(pattern, options) {
+  experimental("globSync");
+  return globAll(pattern, options);
+};
+fs.glob = function glob(pattern, options, callback) {
+  experimental("glob");
+  if (typeof options === "function") { callback = options; options = undefined; }
+  if (typeof callback !== "function") throw argType("callback", "of type function", callback);
+  var r, err = null;
+  try { r = globAll(pattern, options); } catch (e) { err = e; }
+  defer(function () { if (err) callback(err); else callback(null, r); });
+};
+promises.glob = async function* glob(pattern, options) {
+  experimental("glob");
+  var found = globAll(pattern, options);
+  for (var i = 0; i < found.length; i++) yield found[i];
+};
+
+// openAsBlob: the file's contents as a Blob.
+fs.openAsBlob = function openAsBlob(path, opts = undefined) {
+  var p = toPath(path);
+  var o = options(opts, { type: "" });
+  return promises.readFile(p).then(function (b) { return new g.Blob([b], { type: String(o.type) }); });
+};
 
 // fs/promises FileHandle: each method runs its operation on the I/O pool.
 function FileHandle(fd) { EE.call(this); this.fd = fd; }
@@ -710,52 +1017,87 @@ FileHandle.prototype.close = function () {
   });
 };
 if (Symbol.asyncDispose) FileHandle.prototype[Symbol.asyncDispose] = FileHandle.prototype.close;
-promises.open = function open(path, flags, mode) {
-  return new Promise(function (resolve, reject) {
+promises.open = async function open(path, flags, mode) {
+  return await new Promise(function (resolve, reject) {
     runAsync(ops.open, [path, flags, mode], function (err, fd) { if (err) reject(err); else resolve(new FileHandle(fd)); });
   });
 };
 promises.constants = fs.constants;
-fs.promises = promises;
 
-// ----------------------------------------------------------------- streams
-// File streams open, read and write on the I/O pool.
-function ReadStream(path, opts) {
-  if (!(this instanceof ReadStream)) return new ReadStream(path, opts);
-  var o = options(opts, { flags: "r", highWaterMark: 65536, autoClose: true });
-  stream.Readable.call(this, { highWaterMark: o.highWaterMark, encoding: o.encoding, emitClose: o.emitClose });
-  this.path = o.fd === undefined || o.fd === null ? toPath(path) : undefined;
-  this.fd = o.fd === undefined ? null : typeof o.fd === "object" ? o.fd.fd : o.fd;
+// ---------// ----------------------------------------------------------------- streams
+// File streams open (in `_construct`), read and write on the I/O pool.
+function streamFd(o) {
+  if (o.fd === undefined || o.fd === null) return null;
+  return typeof o.fd === "object" ? o.fd.fd : o.fd;
+}
+function openStream(callback) {
+  var self = this;
+  if (typeof self.fd === "number") { callback(); return; }
+  h.async.open(self.path, self.flags, self.mode, function (err, fd) {
+    if (err) { callback(err); return; }
+    self.fd = fd;
+    callback();
+    self.emit("open", fd);
+    self.emit("ready");
+  });
+}
+named(openStream, "_construct");
+function closeStream(err, cb) {
+  if (this.fd !== null && this.fd !== undefined) {
+    try { h.close(this.fd); } catch (e) { err = err || e; }
+    this.fd = null;
+  }
+  cb(err);
+}
+function autoCloseAccessor(proto, key) {
+  Object.defineProperty(proto, "autoClose", {
+    configurable: true, enumerable: false,
+    get: function () { return this[key].autoDestroy; },
+    set: function (v) { this[key].autoDestroy = v; }
+  });
+  Object.defineProperty(proto, "pending", {
+    configurable: true, enumerable: false,
+    get: function () { return this.fd === null; }
+  });
+}
+// `open()` is a deprecated leftover (DEP0135): the stream opens itself.
+function deprecatedOpen(code) {
+  var warned = false;
+  var deprecated = function () {
+    if (!warned) {
+      warned = true;
+      g.process.emitWarning("ReadStream.prototype.open() is deprecated", "DeprecationWarning", code);
+    }
+  };
+  Object.setPrototypeOf(deprecated, function () {});
+  return named(deprecated, "deprecated");
+}
+
+function ReadStream(path, options) {
+  if (!(this instanceof ReadStream)) return new ReadStream(path, options);
+  var o = options_(options, { flags: "r", highWaterMark: 65536, autoClose: true });
+  this.fd = streamFd(o);
+  this.path = this.fd === null ? toPath(path) : undefined;
   this.flags = o.flags;
   this.mode = modeArg(o.mode, 0o666);
   this.start = o.start;
   this.end = o.end === undefined ? Infinity : o.end;
   this.pos = o.start;
   this.bytesRead = 0;
-  this.autoClose = o.autoClose !== false;
-  this.pending = true;
-  var self = this;
-  if (this.fd === null) {
-    h.async.open(this.path, this.flags, this.mode, function (err, fd) {
-      if (err) { self.destroy(err); return; }
-      if (self.destroyed) { h.close(fd); return; }
-      self.fd = fd;
-      self.pending = false;
-      self.emit("open", fd);
-      self.emit("ready");
-      if (self._wantRead) { self._wantRead = false; self._read(self.readableHighWaterMark); }
-    });
-  } else {
-    this.pending = false;
-  }
+  stream.Readable.call(this, {
+    highWaterMark: o.highWaterMark, encoding: o.encoding, emitClose: o.emitClose,
+    autoDestroy: o.autoClose !== false, signal: o.signal
+  });
 }
 Object.setPrototypeOf(ReadStream.prototype, stream.Readable.prototype);
 Object.setPrototypeOf(ReadStream, stream.Readable);
+autoCloseAccessor(ReadStream.prototype, "_readableState");
+ReadStream.prototype.open = deprecatedOpen("DEP0135");
+ReadStream.prototype._construct = openStream;
 ReadStream.prototype._read = function (n) {
-  if (this.fd === null) { this._wantRead = true; return; }
   var want = n;
   if (this.end !== Infinity) {
-    var at = this.pos === undefined ? this.bytesRead : this.pos;
+    var at = this.pos === undefined ? this.bytesRead + (this.start || 0) : this.pos;
     want = Math.min(n, this.end - at + 1);
   }
   if (want <= 0) { this.push(null); return; }
@@ -771,54 +1113,35 @@ ReadStream.prototype._read = function (n) {
     else self.push(chunk);
   });
 };
-ReadStream.prototype._destroy = function (err, cb) {
-  if (this.fd !== null && this.autoClose) {
-    try { h.close(this.fd); } catch (e) { err = err || e; }
-    this.fd = null;
-  }
-  cb(err);
-};
+ReadStream.prototype._destroy = function (err, cb) { closeStream.call(this, err, cb); };
 ReadStream.prototype.close = function (cb) {
-  if (typeof cb === "function") this.once("close", cb);
+  if (typeof cb === "function") stream.finished(this, cb);
   this.destroy();
 };
 
-function WriteStream(path, opts) {
-  if (!(this instanceof WriteStream)) return new WriteStream(path, opts);
-  var o = options(opts, { flags: "w", encoding: "utf8", mode: 0o666, autoClose: true });
-  stream.Writable.call(this, { highWaterMark: o.highWaterMark, defaultEncoding: o.encoding, emitClose: o.emitClose });
-  this.path = o.fd === undefined || o.fd === null ? toPath(path) : undefined;
+function WriteStream(path, options) {
+  if (!(this instanceof WriteStream)) return new WriteStream(path, options);
+  var o = options_(options, { flags: "w", encoding: "utf8", mode: 0o666, autoClose: true });
+  this.fd = streamFd(o);
+  this.path = this.fd === null ? toPath(path) : undefined;
   this.flags = o.flags;
   this.mode = modeArg(o.mode, 0o666);
-  this.fd = o.fd === undefined ? null : typeof o.fd === "object" ? o.fd.fd : o.fd;
+  this.start = o.start;
   this.pos = o.start;
   this.bytesWritten = 0;
-  this.autoClose = o.autoClose !== false;
-  this.pending = this.fd === null;
-  this._onOpen = [];
-  if (this.fd === null) {
-    var self = this;
-    h.async.open(this.path, this.flags, this.mode, function (err, fd) {
-      if (err) { self.destroy(err); return; }
-      if (self.destroyed) { h.close(fd); return; }
-      self.fd = fd;
-      self.pending = false;
-      self.emit("open", fd);
-      self.emit("ready");
-      var waiting = self._onOpen;
-      self._onOpen = [];
-      waiting.forEach(function (f) { f(); });
-    });
-  }
+  stream.Writable.call(this, {
+    highWaterMark: o.highWaterMark, defaultEncoding: o.encoding, emitClose: o.emitClose,
+    autoDestroy: o.autoClose !== false, signal: o.signal
+  });
 }
 Object.setPrototypeOf(WriteStream.prototype, stream.Writable.prototype);
 Object.setPrototypeOf(WriteStream, stream.Writable);
-WriteStream.prototype._write = function (chunk, enc, cb) {
+autoCloseAccessor(WriteStream.prototype, "_writableState");
+WriteStream.prototype.open = deprecatedOpen("DEP0135");
+WriteStream.prototype._construct = openStream;
+WriteStream.prototype._write = function (data, encoding, cb) {
   var self = this;
-  if (this.fd === null) {
-    this._onOpen.push(function () { self._write(chunk, enc, cb); });
-    return;
-  }
+  var chunk = typeof data === "string" ? Buf.from(data, encoding) : data;
   var pos = this.pos === undefined ? null : this.pos;
   if (this.pos !== undefined) this.pos += chunk.length;
   h.async.write(this.fd, chunk, pos, function (err, n) {
@@ -827,21 +1150,77 @@ WriteStream.prototype._write = function (chunk, enc, cb) {
     cb();
   });
 };
-WriteStream.prototype._final = function (cb) {
-  if (this.fd === null && !this.destroyed) { this._onOpen.push(cb); return; }
-  cb();
+WriteStream.prototype._writev = function (data, cb) {
+  var parts = data.map(function (d) { return typeof d.chunk === "string" ? Buf.from(d.chunk, d.encoding) : d.chunk; });
+  this._write(Buf.concat(parts), "buffer", cb);
 };
-WriteStream.prototype._destroy = ReadStream.prototype._destroy;
+WriteStream.prototype._destroy = function (err, cb) { closeStream.call(this, err, cb); };
 WriteStream.prototype.close = function (cb) {
-  if (typeof cb === "function") this.once("close", cb);
-  if (!this.writableEnded) this.end(); else this.destroy();
+  if (typeof cb === "function") {
+    if (this.closed) { g.process.nextTick(cb); return; }
+    this.on("close", cb);
+  }
+  if (!this.autoClose) this.on("finish", this.destroy);
+  this.end();
 };
 WriteStream.prototype.destroySoon = WriteStream.prototype.end;
 
-fs.ReadStream = ReadStream;
-fs.WriteStream = WriteStream;
-fs.createReadStream = function createReadStream(path, opts) { return new ReadStream(path, opts); };
-fs.createWriteStream = function createWriteStream(path, opts) { return new WriteStream(path, opts); };
+fs.createReadStream = function createReadStream(path, options) { return new ReadStream(path, options); };
+fs.createWriteStream = function createWriteStream(path, options) { return new WriteStream(path, options); };
+
+// fs/promises.watch: the `fs.watch` events as an async iterator of
+// `{ eventType, filename }`, ended by `options.signal`.
+promises.watch = named(async function* (filename, options = undefined) {
+  var o = options_(options, { persistent: true, recursive: false, encoding: "utf8" });
+  if (o.signal && o.signal.aborted) throw abortError(o.signal.reason);
+  var queue = [], wake = null, failed = null, closed = false;
+  var w = fs.watch(filename, { persistent: o.persistent, recursive: o.recursive, encoding: o.encoding });
+  w.on("change", function (eventType, name) {
+    queue.push({ eventType: eventType, filename: name });
+    if (wake) { var f = wake; wake = null; f(); }
+  });
+  var onAbort = function () {
+    failed = abortError(o.signal.reason);
+    if (wake) { var f = wake; wake = null; f(); }
+  };
+  if (o.signal) o.signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    for (;;) {
+      while (queue.length) yield queue.shift();
+      if (failed) throw failed;
+      if (closed) return;
+      await new Promise(function (resolve) { wake = resolve; });
+    }
+  } finally {
+    closed = true;
+    if (o.signal) o.signal.removeEventListener("abort", onAbort);
+    w.close();
+  }
+}, "_watch");
+function abortError(reason) {
+  var e = new Error("The operation was aborted");
+  e.name = "AbortError";
+  e.code = "ABORT_ERR";
+  if (reason !== undefined) e.cause = reason;
+  return e;
+}
+
+// Exported as Node exports them: some as (lazy, in Node) accessors.
+function accessor(name, get, settable) {
+  var value = get;
+  var d = { configurable: true, enumerable: true, get: function () { return value; } };
+  if (settable) d.set = function (v) { value = v; };
+  Object.defineProperty(fs, name, d);
+}
+accessor("Dir", Dir, true);
+accessor("opendir", fs.opendir, true);
+accessor("opendirSync", fs.opendirSync, true);
+accessor("ReadStream", ReadStream, true);
+accessor("WriteStream", WriteStream, true);
+accessor("FileReadStream", ReadStream, true);
+accessor("FileWriteStream", WriteStream, true);
+accessor("promises", promises, false);
+Object.defineProperty(fs, "constants", { value: fs.constants, writable: false, enumerable: true, configurable: false });
 
 lib.fs = fs;
 lib["fs/promises"] = promises;
