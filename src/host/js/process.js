@@ -756,7 +756,8 @@ proc.getBuiltinModule = function getBuiltinModule(id) {
   if (typeof id !== "string") throw invalidArgType("id", "of type string", id);
   var cjs = typeof __kataan_cjs === "object" ? __kataan_cjs : undefined;
   var name = id.slice(0, 5) === "node:" ? id.slice(5) : id;
-  if (!cjs || (name === "test" && id.slice(0, 5) !== "node:")) return undefined;
+  var schemeOnly = name === "test" || name === "test/reporters" || name === "sea";
+  if (!cjs || (schemeOnly && id.slice(0, 5) !== "node:")) return undefined;
   try { return cjs.builtin(name); } catch (e) { return undefined; }
 };
 

@@ -81,7 +81,7 @@ pub type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
 
 /// The lazy modules (see the module docs). A test checks each export list
 /// against what the module returns.
-pub const LAZY: [LazyLib; 43] = [
+pub const LAZY: [LazyLib; 45] = [
     (
         "string_decoder",
         STRING_DECODER_JS,
@@ -305,10 +305,23 @@ pub const LAZY: [LazyLib; 43] = [
             "only",
             "run",
             "skip",
+            "snapshot",
             "suite",
             "test",
             "todo",
         ],
+        false,
+    ),
+    (
+        "test/reporters",
+        include_str!("js/test_reporters.js"),
+        &["dot", "junit", "lcov", "spec", "tap"],
+        false,
+    ),
+    (
+        "sea",
+        include_str!("js/sea.js"),
+        &["getAsset", "getAssetAsBlob", "getRawAsset", "isSea"],
         false,
     ),
     (
@@ -1043,6 +1056,7 @@ const ZLIB_EXPORTS: &[&str] = &[
 /// The export names of `node:assert` and `node:assert/strict`.
 const ASSERT_EXPORTS: &[&str] = &[
     "AssertionError",
+    "CallTracker",
     "deepEqual",
     "deepStrictEqual",
     "doesNotMatch",
@@ -1057,6 +1071,7 @@ const ASSERT_EXPORTS: &[&str] = &[
     "notEqual",
     "notStrictEqual",
     "ok",
+    "partialDeepStrictEqual",
     "rejects",
     "strict",
     "strictEqual",

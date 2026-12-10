@@ -280,14 +280,14 @@ fn path_relative(from: &str, to: &str) -> String {
 
 fn install_path(interp: &mut Interp) {
     let path = new_ns(interp);
-    set_fn(interp, path, "join", 2, |cx, _t, args| {
+    set_fn(interp, path, "join", 0, |cx, _t, args| {
         let mut parts = Vec::with_capacity(args.len());
         for &a in args {
             parts.push(cx.to_string(a)?);
         }
         Ok(cx.string(&path_join(&parts)))
     });
-    set_fn(interp, path, "resolve", 2, |cx, _t, args| {
+    set_fn(interp, path, "resolve", 0, |cx, _t, args| {
         let mut parts = Vec::with_capacity(args.len());
         for &a in args {
             parts.push(cx.to_string(a)?);
@@ -372,6 +372,9 @@ fn install_path(interp: &mut Interp) {
     });
     set_str(interp, path, "sep", "/");
     set_str(interp, path, "delimiter", ":");
+    set_fn(interp, path, "matchesGlob", 2, |cx, _t, args| {
+        matches_glob_fn(cx, args, false)
+    });
     set_fn(interp, path, "toNamespacedPath", 1, |_cx, _t, args| {
         Ok(arg(args, 0))
     });
@@ -386,6 +389,125 @@ fn install_path(interp: &mut Interp) {
             .set_property(ns, "win32", NanBox::handle(win.to_raw()));
     }
     declare(interp, "path", if cfg!(windows) { win } else { path });
+}
+
+/// `path.matchesGlob(path, pattern)`: both strings, else Node's type error.
+fn matches_glob_fn(cx: &mut Ctx<'_>, args: &[NanBox], windows: bool) -> Result<NanBox, NanBox> {
+    let mut parts = Vec::with_capacity(2);
+    for (i, name) in ["path", "pattern"].iter().enumerate() {
+        let v = arg(args, i);
+        if cx.type_of(v) != "string" {
+            let e = cx.type_error(&format!(
+                "The \"{name}\" argument must be of type string. Received {}",
+                cx.type_of(v)
+            ));
+            let code = cx.string("ERR_INVALID_ARG_TYPE");
+            cx.set(e, "code", code);
+            return Err(e);
+        }
+        parts.push(cx.to_string(v)?);
+    }
+    Ok(NanBox::boolean(glob_match(&parts[1], &parts[0], windows)))
+}
+
+/// Whether `path` matches the glob `pattern`: `*` and `?` within a path
+/// segment, `**` across segments, `[...]` / `[!...]` classes and `{a,b}`
+/// alternatives; on Windows either slash separates.
+#[must_use]
+pub fn glob_match(pattern: &str, path: &str, windows: bool) -> bool {
+    let norm = |s: &str| -> Vec<char> {
+        s.chars()
+            .map(|c| if windows && c == '\\' { '/' } else { c })
+            .collect()
+    };
+    expand_braces(pattern)
+        .iter()
+        .any(|p| glob_here(&norm(p), &norm(path)))
+}
+
+/// `{a,b}` alternatives, expanded (nested ones too).
+fn expand_braces(pattern: &str) -> Vec<String> {
+    let bytes: Vec<char> = pattern.chars().collect();
+    let Some(open) = bytes.iter().position(|&c| c == '{') else {
+        return vec![pattern.to_string()];
+    };
+    let mut depth = 0;
+    let mut close = None;
+    let mut commas = Vec::new();
+    for (i, &c) in bytes.iter().enumerate().skip(open) {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            ',' if depth == 1 => commas.push(i),
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return vec![pattern.to_string()];
+    };
+    let head: String = bytes[..open].iter().collect();
+    let tail: String = bytes[close + 1..].iter().collect();
+    let mut bounds = vec![open];
+    bounds.extend(&commas);
+    bounds.push(close);
+    let mut out = Vec::new();
+    for w in bounds.windows(2) {
+        let alt: String = bytes[w[0] + 1..w[1]].iter().collect();
+        out.extend(expand_braces(&format!("{head}{alt}{tail}")));
+    }
+    out
+}
+
+fn glob_here(p: &[char], s: &[char]) -> bool {
+    match p.first() {
+        None => s.is_empty(),
+        Some('*') if p.get(1) == Some(&'*') => {
+            // `**`: any number of whole segments (with the `/` after it).
+            let rest = if p.get(2) == Some(&'/') {
+                &p[3..]
+            } else {
+                &p[2..]
+            };
+            if glob_here(rest, s) {
+                return true;
+            }
+            (0..s.len()).any(|i| s[i] == '/' && glob_here(rest, &s[i + 1..]))
+                || (rest.is_empty() && !s.is_empty())
+        }
+        Some('*') => (0..=s.len())
+            .take_while(|&i| i == 0 || s[i - 1] != '/')
+            .any(|i| glob_here(&p[1..], &s[i..])),
+        Some('?') => s.first().is_some_and(|&c| c != '/') && glob_here(&p[1..], &s[1..]),
+        Some('[') => {
+            let Some(end) = p.iter().skip(2).position(|&c| c == ']').map(|i| i + 2) else {
+                return s.first() == Some(&'[') && glob_here(&p[1..], &s[1..]);
+            };
+            let Some(&c) = s.first() else { return false };
+            let (negate, set) = match p[1] {
+                '!' | '^' => (true, &p[2..end]),
+                _ => (false, &p[1..end]),
+            };
+            let mut hit = false;
+            let mut i = 0;
+            while i < set.len() {
+                if i + 2 < set.len() && set[i + 1] == '-' {
+                    hit |= set[i] <= c && c <= set[i + 2];
+                    i += 3;
+                } else {
+                    hit |= set[i] == c;
+                    i += 1;
+                }
+            }
+            hit != negate && c != '/' && glob_here(&p[end + 1..], &s[1..])
+        }
+        Some(&c) => s.first() == Some(&c) && glob_here(&p[1..], &s[1..]),
+    }
 }
 
 /// The working directory, for `path.win32.resolve`.
@@ -406,14 +528,17 @@ fn cwd_string() -> String {
 fn install_win32_path(interp: &mut Interp) -> Handle {
     use super::winpath as w;
     let path = new_ns(interp);
+    set_fn(interp, path, "matchesGlob", 2, |cx, _t, args| {
+        matches_glob_fn(cx, args, true)
+    });
     fn strings(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Vec<String>, NanBox> {
         args.iter().map(|&a| cx.to_string(a)).collect()
     }
-    set_fn(interp, path, "join", 2, |cx, _t, args| {
+    set_fn(interp, path, "join", 0, |cx, _t, args| {
         let parts = strings(cx, args)?;
         Ok(cx.string(&w::join(&parts)))
     });
-    set_fn(interp, path, "resolve", 2, |cx, _t, args| {
+    set_fn(interp, path, "resolve", 0, |cx, _t, args| {
         let parts = strings(cx, args)?;
         Ok(cx.string(&w::resolve(&parts, &cwd_string())))
     });
@@ -917,6 +1042,12 @@ fn qs_escape(s: &str) -> String {
 }
 
 fn qs_unescape(s: &str) -> String {
+    String::from_utf8_lossy(&qs_unescape_bytes(s, false)).into_owned()
+}
+
+/// `querystring.unescapeBuffer`: the bytes `s`'s `%XX` escapes stand for
+/// (and `+` as a space, with `decode_spaces`).
+fn qs_unescape_bytes(s: &str, decode_spaces: bool) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -929,10 +1060,14 @@ fn qs_unescape(s: &str) -> String {
             i += 3;
             continue;
         }
-        out.push(b[i]);
+        out.push(if decode_spaces && b[i] == b'+' {
+            b' '
+        } else {
+            b[i]
+        });
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 fn install_querystring(interp: &mut Interp) {
@@ -941,11 +1076,19 @@ fn install_querystring(interp: &mut Interp) {
         let s = str_arg(cx, args, 0)?;
         Ok(cx.string(&qs_escape(&s)))
     });
-    set_fn(interp, qs, "unescape", 1, |cx, _t, args| {
+    set_fn(interp, qs, "unescape", 2, |cx, _t, args| {
         let s = str_arg(cx, args, 0)?;
-        Ok(cx.string(&qs_unescape(&s)))
+        let spaces = cx.to_boolean(arg(args, 1));
+        let bytes = qs_unescape_bytes(&s, spaces);
+        Ok(cx.string(&String::from_utf8_lossy(&bytes)))
     });
-    set_fn(interp, qs, "parse", 3, |cx, _t, args| {
+    set_fn(interp, qs, "unescapeBuffer", 2, |cx, _t, args| {
+        let s = str_arg(cx, args, 0)?;
+        let spaces = cx.to_boolean(arg(args, 1));
+        super::buffer::make_buffer(cx, qs_unescape_bytes(&s, spaces))
+    });
+    // (Lengths as Node's `(qs, sep, eq, options)` / `(obj, sep, eq, options)`.)
+    set_fn(interp, qs, "parse", 4, |cx, _t, args| {
         let s = str_arg(cx, args, 0)?;
         let sep = opt_sep(cx, args, 1, "&")?;
         let eq = opt_sep(cx, args, 2, "=")?;
@@ -979,7 +1122,7 @@ fn install_querystring(interp: &mut Interp) {
         }
         Ok(out)
     });
-    set_fn(interp, qs, "stringify", 3, |cx, _t, args| {
+    set_fn(interp, qs, "stringify", 4, |cx, _t, args| {
         let obj = arg(args, 0);
         let sep = opt_sep(cx, args, 1, "&")?;
         let eq = opt_sep(cx, args, 2, "=")?;

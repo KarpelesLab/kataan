@@ -621,6 +621,7 @@ impl Resolver {
     /// # Errors
     /// A [`ResolveError`] when nothing matches.
     pub fn resolve(&self, spec: &str, base: &Path, kind: Kind) -> Result<Resolved, ResolveError> {
+        const SCHEME_ONLY: [&str; 3] = ["test", "test/reporters", "sea"];
         if let Some(name) = spec.strip_prefix("node:") {
             return if self.is_builtin(name) {
                 Ok(Resolved::Builtin(name.to_string()))
@@ -631,8 +632,9 @@ impl Resolver {
                 })
             };
         }
-        // `node:test` is reachable only with its scheme, as in Node.
-        if self.is_builtin(spec) && spec != "test" {
+        // `node:test` (and `node:test/reporters`, `node:sea`) are reachable
+        // only with their scheme, as in Node.
+        if self.is_builtin(spec) && !SCHEME_ONLY.contains(&spec) {
             return Ok(Resolved::Builtin(spec.to_string()));
         }
         if let Some(rest) = spec.strip_prefix("file://") {

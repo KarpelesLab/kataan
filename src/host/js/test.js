@@ -561,18 +561,19 @@ function register(kind, args, extra) {
   return p.then(function () {});
 }
 
+// (Shaped as Node's: each `(name, options, fn)`, all named `test`.)
 function variants(kind) {
-  var f = function () { return register(kind, arguments); };
-  f.skip = function () { return register(kind, arguments, { skip: true }); };
-  f.todo = function () { return register(kind, arguments, { todo: true }); };
-  f.only = function () { return register(kind, arguments, { only: true }); };
+  var f = function test(name, options, fn) { return register(kind, arguments); };
+  f.skip = (0, function (name, options, fn) { return register(kind, arguments, { skip: true }); });
+  f.todo = (0, function (name, options, fn) { return register(kind, arguments, { todo: true }); });
+  f.only = (0, function (name, options, fn) { return register(kind, arguments, { only: true }); });
   return f;
 }
 
 var test = variants("test");
 var describe = variants("suite");
 function hook(name) {
-  return function (fn) { collecting.hooks[name].push(fn); };
+  return (0, function (fn, options) { collecting.hooks[name].push(fn); });
 }
 
 // ------------------------------------------------------------------ mock
@@ -601,32 +602,95 @@ function makeMockFn(original, impl) {
   return fn;
 }
 var restorers = [];
-var mock = {
-  fn: function (original, impl) { return makeMockFn(original, impl); },
-  method: function (obj, name, impl) {
-    var original = obj[name];
-    var m = makeMockFn(original, impl);
-    obj[name] = m;
-    var restore = function () { obj[name] = original; };
-    var inner = m.mock.restore;
-    m.mock.restore = function () { inner(); restore(); };
-    restorers.push(restore);
-    return m;
-  },
-  reset: function () { restorers.splice(0).forEach(function (r) { r(); }); },
-  restoreAll: function () { restorers.splice(0).forEach(function (r) { r(); }); }
+// `mock.method` / `getter` / `setter`: the property (or its accessor half)
+// replaced by a mock until restored.
+function mockProperty(obj, name, impl, options, half) {
+  var desc = Object.getOwnPropertyDescriptor(obj, name);
+  var owner = obj;
+  while (!desc && (owner = Object.getPrototypeOf(owner))) desc = Object.getOwnPropertyDescriptor(owner, name);
+  var original = desc ? (half ? desc[half] : desc.value) : undefined;
+  if (typeof original !== "function") {
+    var e = new TypeError('The argument \'methodName\' must be a method. Received ' + String(name));
+    e.code = "ERR_INVALID_ARG_VALUE";
+    throw e;
+  }
+  var m = makeMockFn(original, impl);
+  var next = { configurable: true, enumerable: desc.enumerable };
+  if (half) {
+    next.get = half === "get" ? m : desc.get;
+    next.set = half === "set" ? m : desc.set;
+  } else {
+    next.value = m;
+    next.writable = true;
+  }
+  var had = Object.prototype.hasOwnProperty.call(obj, name);
+  var before = had ? Object.getOwnPropertyDescriptor(obj, name) : undefined;
+  Object.defineProperty(obj, name, next);
+  var restore = function () {
+    if (before) Object.defineProperty(obj, name, before);
+    else delete obj[name];
+  };
+  var inner = m.mock.restore;
+  m.mock.restore = function () { inner(); restore(); };
+  restorers.push(restore);
+  return m;
+}
+class MockTracker {
+  fn(original = function () {}, implementation = original, options = {}) {
+    return makeMockFn(original, implementation);
+  }
+  method(objectOrFunction, methodName, implementation = undefined, options = {}) {
+    if (implementation !== null && typeof implementation === "object") { options = implementation; implementation = undefined; }
+    var half = options && options.getter ? "get" : options && options.setter ? "set" : undefined;
+    return mockProperty(objectOrFunction, methodName, implementation, options, half);
+  }
+  getter(object, methodName, implementation = undefined, options = {}) {
+    return mockProperty(object, methodName, implementation, options, "get");
+  }
+  setter(object, methodName, implementation = undefined, options = {}) {
+    return mockProperty(object, methodName, implementation, options, "set");
+  }
+  reset() { restorers.splice(0).forEach(function (r) { r(); }); }
+  restoreAll() { restorers.splice(0).forEach(function (r) { r(); }); }
+  // (Fake timers are not implemented.)
+  get timers() {
+    var e = new Error("mock.timers is not implemented");
+    e.code = "ERR_METHOD_NOT_IMPLEMENTED";
+    throw e;
+  }
+}
+var mock = new MockTracker();
+// `snapshot`: the serializers and the path resolver snapshot tests use.
+var snapshotConfig = { serializers: [], resolvePath: undefined };
+var snapshot = Object.create(null);
+snapshot.setDefaultSnapshotSerializers = function setDefaultSnapshotSerializers(serializers) {
+  if (!Array.isArray(serializers)) {
+    var e = new TypeError('The "serializers" argument must be an instance of Array.');
+    e.code = "ERR_INVALID_ARG_TYPE";
+    throw e;
+  }
+  snapshotConfig.serializers = serializers.slice();
+};
+snapshot.setResolveSnapshotPath = function setResolveSnapshotPath(fn) {
+  if (typeof fn !== "function") {
+    var e = new TypeError('The "fn" argument must be of type function.');
+    e.code = "ERR_INVALID_ARG_TYPE";
+    throw e;
+  }
+  snapshotConfig.resolvePath = fn;
 };
 
 test.test = test;
-test.it = variants("test");
+test.it = test;
 test.describe = describe;
 test.suite = describe;
 test.before = hook("before");
 test.after = hook("after");
 test.beforeEach = hook("beforeEach");
 test.afterEach = hook("afterEach");
-test.mock = mock;
-test.run = function () {
+Object.defineProperty(test, "mock", { configurable: true, enumerable: true, get: function () { return mock; } });
+Object.defineProperty(test, "snapshot", { configurable: true, enumerable: true, get: function () { return snapshot; } });
+test.run = function run(options = {}) {
   var e = new Error("run() is not supported; use `kataan test`");
   e.code = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
   throw e;

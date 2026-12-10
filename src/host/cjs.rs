@@ -604,11 +604,12 @@ Module.SourceMap = SourceMap;
   hAdd(name, typeof what === "string" ? [] : what);
 });
 // (`node:test` is in neither: it exists only with its scheme, as in Node.)
-Module.builtinModules = keys(builtins).filter(function (n) { return n !== "test"; }).concat(["module"]).sort();
+var schemeOnly = { test: 1, "test/reporters": 1, sea: 1 };
+Module.builtinModules = keys(builtins).filter(function (n) { return !schemeOnly[n]; }).concat(["module"]).sort();
 Module.isBuiltin = function isBuiltin(id) {
   var n = String(id);
   if (n.slice(0, 5) === "node:") n = n.slice(5);
-  else if (n === "test") return false;
+  else if (schemeOnly[n]) return false;
   return n === "module" || n in builtins;
 };
 addBuiltin("module", Module);

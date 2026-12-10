@@ -143,7 +143,8 @@ function generateMessage(actual, expected, operator) {
 }
 
 // --------------------------------------------------------- AssertionError
-function AssertionError(options) {
+class AssertionError extends Error {
+  constructor(options) {
   if (options === null || typeof options !== "object") {
     var te = new TypeError('The "options" argument must be of type object. Received ' + inspect(options));
     te.code = "ERR_INVALID_ARG_TYPE";
@@ -153,7 +154,8 @@ function AssertionError(options) {
   var generated = message === undefined || message === null;
   if (generated) message = generateMessage(options.actual, options.expected, options.operator);
   else if (message instanceof Error) throw message;
-  var self = Reflect.construct(Error, [String(message)], new.target || AssertionError);
+  super(String(message));
+  var self = this;
   Object.defineProperty(self, "name", { value: "AssertionError", writable: true, configurable: true, enumerable: false });
   self.generatedMessage = generated;
   self.code = "ERR_ASSERTION";
@@ -161,15 +163,12 @@ function AssertionError(options) {
   self.expected = options.expected;
   self.operator = options.operator;
   if (typeof Error.captureStackTrace === "function") Error.captureStackTrace(self, options.stackStartFn || options.stackStartFunction);
-  return self;
+  }
+  toString() {
+    return this.name + " [" + this.code + "]: " + this.message;
+  }
 }
-AssertionError.prototype = Object.create(Error.prototype, {
-  constructor: { value: AssertionError, writable: true, configurable: true }
-});
-Object.defineProperty(AssertionError.prototype, "name", { value: "AssertionError", writable: true, configurable: true });
-AssertionError.prototype.toString = function () {
-  return this.name + " [" + this.code + "]: " + this.message;
-};
+
 
 function fail(obj) {
   if (obj.message instanceof Error) throw obj.message;
@@ -319,8 +318,11 @@ function innerOk(fn, argLen, value, message) {
     throw err;
   }
 }
-function assert(value, message) { innerOk(assert, arguments.length, value, message); }
-function ok(value, message) { innerOk(ok, arguments.length, value, message); }
+// (Node's `assert` is `assert.ok` itself; Kataan keeps two functions, so
+// the failure message can name the one called, but both are `ok(...args)`.)
+function assert(...args) { innerOk(assert, args.length, args[0], args[1]); }
+function ok(...args) { innerOk(ok, args.length, args[0], args[1]); }
+Object.defineProperty(assert, "name", { value: "ok" });
 
 function checkArgs(n, name) {
   if (n < 2) {
@@ -346,7 +348,7 @@ function withMessage(message, actual, expected, operator, fn) {
 
 assert.ok = ok;
 assert.AssertionError = AssertionError;
-assert.fail = function failFn(message) {
+assert.fail = function fail(message, expected, msg, operator, stackStartFn) {
   if (arguments.length >= 2) {
     // Legacy fail(actual, expected, message, operator).
     var a = arguments;
@@ -357,7 +359,7 @@ assert.fail = function failFn(message) {
     throw e;
   }
   if (message instanceof Error) throw message;
-  var err = new AssertionError({ message: message === undefined ? "Failed" : message, operator: "fail", stackStartFn: failFn });
+  var err = new AssertionError({ message: message === undefined ? "Failed" : message, operator: "fail", stackStartFn: fail });
   err.generatedMessage = message === undefined;
   throw err;
 };
@@ -413,6 +415,7 @@ function matchFn(fnName, negate) {
     err.generatedMessage = gen;
     throw err;
   };
+  Object.defineProperty(f, "name", { value: fnName });
   return f;
 }
 assert.match = matchFn("match", false);
@@ -527,14 +530,14 @@ function unwanted(fn, kind, actual, message) {
   throw e;
 }
 
-assert.throws = function throws(fn, expected, message) {
-  var a = splitArgs(expected, message);
+assert.throws = function throws(fn, ...rest) {
+  var a = splitArgs(rest[0], rest[1]);
   var actual = getActual(fn);
   if (actual === NO_EXCEPTION) missing(throws, "exception", a.expected, a.message);
   if (a.expected !== undefined) expectedException(actual, a.expected, a.message, throws);
 };
-assert.doesNotThrow = function doesNotThrow(fn, expected, message) {
-  var a = splitArgs(expected, message);
+assert.doesNotThrow = function doesNotThrow(fn, ...rest) {
+  var a = splitArgs(rest[0], rest[1]);
   var actual = getActual(fn);
   if (actual === NO_EXCEPTION) return;
   if (a.expected !== undefined && typeof a.expected === "function" && a.expected.prototype !== undefined && !(actual instanceof a.expected)) throw actual;
@@ -557,8 +560,8 @@ function waitFor(promiseFn) {
   te2.code = "ERR_INVALID_ARG_TYPE";
   return Promise.reject(te2);
 }
-assert.rejects = function rejects(promiseFn, expected, message) {
-  var a = splitArgs(expected, message);
+assert.rejects = async function rejects(promiseFn, ...rest) {
+  var a = splitArgs(rest[0], rest[1]);
   return waitFor(promiseFn).then(function () {
     missing(rejects, "rejection", a.expected, a.message);
   }, function (actual) {
@@ -566,15 +569,125 @@ assert.rejects = function rejects(promiseFn, expected, message) {
     if (a.expected !== undefined) expectedException(actual, a.expected, a.message, rejects);
   });
 };
-assert.doesNotReject = function doesNotReject(promiseFn, expected, message) {
-  var a = splitArgs(expected, message);
+assert.doesNotReject = async function doesNotReject(promiseFn, ...rest) {
+  var a = splitArgs(rest[0], rest[1]);
   return waitFor(promiseFn).then(function () {}, function (actual) {
     unwanted(doesNotReject, "rejection", actual, a.message);
   });
 };
 
+// `partialDeepStrictEqual` (experimental in Node 22): `expected`'s
+// properties, elements and entries are all found, deep-strict-equal, in
+// `actual`.
+var warnedPartial = false;
+function partialMatch(actual, expected, seen) {
+  if (Object.is(actual, expected)) return true;
+  if (expected === null || typeof expected !== "object" || actual === null || typeof actual !== "object") return false;
+  if (Object.getPrototypeOf(actual) !== Object.getPrototypeOf(expected)) return false;
+  if (seen.has(expected)) return true;
+  seen.add(expected);
+  if (Array.isArray(expected)) {
+    var used = new Array(actual.length).fill(false);
+    return expected.every(function (e) {
+      for (var i = 0; i < actual.length; i++) {
+        if (!used[i] && partialMatch(actual[i], e, seen)) { used[i] = true; return true; }
+      }
+      return false;
+    });
+  }
+  if (expected instanceof Set) {
+    return Array.from(expected).every(function (e) {
+      if (actual.has(e)) return true;
+      return Array.from(actual).some(function (a) { return partialMatch(a, e, seen); });
+    });
+  }
+  if (expected instanceof Map) {
+    return Array.from(expected).every(function (kv) { return actual.has(kv[0]) && partialMatch(actual.get(kv[0]), kv[1], seen); });
+  }
+  if (expected instanceof Date || expected instanceof RegExp || ArrayBuffer.isView(expected) || expected instanceof Error) {
+    return isDeepStrictEqual(actual, expected);
+  }
+  return Reflect.ownKeys(expected).every(function (k) {
+    var d = Object.getOwnPropertyDescriptor(expected, k);
+    if (!d.enumerable) return true;
+    return Object.prototype.hasOwnProperty.call(actual, k) && partialMatch(actual[k], expected[k], seen);
+  });
+}
+assert.partialDeepStrictEqual = function partialDeepStrictEqual(actual, expected, message) {
+  if (!warnedPartial) {
+    warnedPartial = true;
+    if (g.process && typeof g.process.emitWarning === "function") {
+      g.process.emitWarning("assert.partialDeepStrictEqual is an experimental feature and might change at any time", "ExperimentalWarning");
+    }
+  }
+  if (arguments.length < 2) checkArgs(arguments.length);
+  if (!partialMatch(actual, expected, new Set())) {
+    withMessage(message, actual, expected, "partialDeepStrictEqual", partialDeepStrictEqual);
+  }
+};
+
+// `CallTracker` (deprecated, DEP0173): counts the calls of wrapped functions.
+class CallTracker {
+  #calls = [];
+  calls(fn, exact = 1) {
+    if (typeof fn === "number") { exact = fn; fn = function () {}; }
+    else if (fn === undefined) fn = function () {};
+    var record = { fn: fn, exact: exact, actual: 0, calls: [], stack: new Error() };
+    this.#calls.push(record);
+    var tracked = function (...args) {
+      record.actual++;
+      record.calls.push({ thisArg: this, arguments: args });
+      return Reflect.apply(fn, this, args);
+    };
+    Object.defineProperty(tracked, "length", { value: fn.length });
+    record.tracked = tracked;
+    return tracked;
+  }
+  getCalls(fn) {
+    var r = this.#calls.find(function (c) { return c.tracked === fn; });
+    if (!r) {
+      var e = new TypeError("The argument 'fn' must be a tracked function");
+      e.code = "ERR_INVALID_ARG_VALUE";
+      throw e;
+    }
+    return r.calls.slice();
+  }
+  report() {
+    return this.#calls.filter(function (c) { return c.actual !== c.exact; }).map(function (c) {
+      return {
+        message: "Expected the " + (c.fn.name || "calls") + " function to be executed " + c.exact +
+          " time(s) but was executed " + c.actual + " time(s).",
+        actual: c.actual, expected: c.exact, operator: c.fn.name || "calls", stack: c.stack
+      };
+    });
+  }
+  reset(fn) {
+    this.#calls.forEach(function (c) {
+      if (fn === undefined || c.tracked === fn) { c.actual = 0; c.calls = []; }
+    });
+  }
+  verify() {
+    var errors = this.report();
+    if (errors.length === 0) return;
+    var message = errors.length === 1 ? errors[0].message : "Functions were not called the expected number of times";
+    throw new AssertionError({ message: message, details: errors, operator: "verify" });
+  }
+}
+var warnedTracker = false;
+assert.CallTracker = function deprecated(...args) {
+  if (!warnedTracker) {
+    warnedTracker = true;
+    if (g.process && typeof g.process.emitWarning === "function") {
+      g.process.emitWarning("assert.CallTracker is deprecated.", "DeprecationWarning", "DEP0173");
+    }
+  }
+  return Reflect.construct(CallTracker, args, new.target || CallTracker);
+};
+Object.setPrototypeOf(assert.CallTracker, CallTracker);
+assert.CallTracker.prototype = CallTracker.prototype;
+
 // assert.strict: the same API with the strict comparisons.
-function strict(value, message) { innerOk(strict, arguments.length, value, message); }
+function strict(...args) { innerOk(strict, args.length, args[0], args[1]); }
 Object.keys(assert).forEach(function (k) { strict[k] = assert[k]; });
 strict.equal = assert.strictEqual;
 strict.notEqual = assert.notStrictEqual;
