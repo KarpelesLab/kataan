@@ -22,6 +22,56 @@ var defProp = Object.defineProperty;
 var kHandle = Symbol("kHandle");
 var kState = Symbol("kState");
 
+// ------------------------------------------------------------------- shape
+// Node defines some of these as ES classes (non-enumerable members, a
+// read-only `prototype`) and gives some functions another `length`/`name`.
+function setLen(f, n) { defProp(f, "length", { value: n, configurable: true }); return f; }
+function setName(f, n) { defProp(f, "name", { value: n, configurable: true }); return f; }
+function classLike(Ctor) {
+  [Ctor, Ctor.prototype].forEach(function (o) {
+    Object.getOwnPropertyNames(o).forEach(function (k) {
+      if (k === "prototype" || k === "length" || k === "name") return;
+      var d = Object.getOwnPropertyDescriptor(o, k);
+      if (d.enumerable && d.configurable) {
+        d.enumerable = false;
+        defProp(o, k, d);
+      }
+    });
+  });
+  defProp(Ctor, "prototype", { writable: false });
+}
+var inspectCustom = Symbol.for("nodejs.util.inspect.custom");
+// `proto[inspect.custom]`: `Name { ...fields(this) }` (a class method).
+function defInspect(proto, label, fields) {
+  var m = {
+    [inspectCustom](depth, options) {
+      if (depth < 0) return this;
+      var inspect = arguments[2];
+      var o = fields(this);
+      if (typeof inspect !== "function") return o;
+      var opts = Object.assign({}, options);
+      if (opts.depth !== null && opts.depth !== undefined) opts.depth = depth - 1;
+      return label + " " + inspect(o, opts);
+    }
+  }[inspectCustom];
+  defProp(proto, inspectCustom, { value: m, writable: true, configurable: true });
+}
+// A constructor that warns once (`code`) and otherwise is `fn` itself.
+function deprecateCtor(fn, msg, code) {
+  var warned = false;
+  function deprecated() {
+    if (!warned) {
+      warned = true;
+      var p = g.process;
+      if (p && typeof p.emitWarning === "function") p.emitWarning(msg, "DeprecationWarning", code);
+    }
+    return new.target ? Reflect.construct(fn, arguments, new.target) : fn.apply(this, arguments);
+  }
+  Object.setPrototypeOf(deprecated, fn);
+  deprecated.prototype = fn.prototype;
+  return deprecated;
+}
+
 // ------------------------------------------------------------------ errors
 function codeError(Ctor, msg, code) {
   var e = new Ctor(msg);
@@ -187,11 +237,11 @@ Hash.prototype.copy = function copy(options) {
 };
 Hash.prototype.update = C.hashUpdate;
 Hash.prototype.digest = C.hashDigest;
-Hash.prototype._transform = function (chunk, encoding, callback) {
+Hash.prototype._transform = function _transform(chunk, encoding, callback) {
   this.update(chunk, encoding === "buffer" ? undefined : encoding);
   callback();
 };
-Hash.prototype._flush = function (callback) {
+Hash.prototype._flush = function _flush(callback) {
   this.push(this.digest());
   callback();
 };
@@ -206,7 +256,7 @@ function Hmac(hmac, key, options) {
   if (C.hmacNew(hmac, k, this, options) === null) throw codeError(TypeError, "Invalid digest: " + hmac, "ERR_CRYPTO_INVALID_DIGEST");
 }
 inherit(Hmac, LazyTransform);
-Hmac.prototype.update = C.hmacUpdate;
+Hmac.prototype.update = Hash.prototype.update;
 Hmac.prototype.digest = C.hmacDigest;
 Hmac.prototype._transform = Hash.prototype._transform;
 Hmac.prototype._flush = Hash.prototype._flush;
@@ -447,7 +497,6 @@ function CipherBase(cipher, key, iv, options, decrypt) {
   this[kState] = { h: st, decrypt: decrypt, aead: aead, tagLen: tagLen, done: false, decoder: null, decEnc: null, tagSet: false };
   LazyTransform.call(this, options);
 }
-inherit(CipherBase, LazyTransform);
 function decode(s, b, enc) {
   b = B(b);
   if (enc === undefined || enc === null || enc === "buffer") return b;
@@ -457,14 +506,15 @@ function decode(s, b, enc) {
   }
   return s.decoder.write(b);
 }
-CipherBase.prototype.update = function update(data, inputEncoding, outputEncoding) {
+var cipherProto = {};
+cipherProto.update = function update(data, inputEncoding, outputEncoding) {
   var s = this[kState];
   if (s.done) throw new Error("Trying to add data in unsupported state");
   if (typeof data === "string") data = Buf.from(data, inputEncoding);
   else if (!isView(data)) throw argType("data", "of type string or an instance of Buffer, TypedArray, or DataView", data);
   return decode(s, C.cipherUpdate(s.h, data), outputEncoding);
 };
-CipherBase.prototype.final = function final(outputEncoding) {
+cipherProto.final = function final(outputEncoding) {
   var s = this[kState];
   if (s.done) throw invalidState();
   s.done = true;
@@ -473,13 +523,13 @@ CipherBase.prototype.final = function final(outputEncoding) {
   var r = decode(s, out, outputEncoding);
   return s.decoder ? r + s.decoder.end() : r;
 };
-CipherBase.prototype.setAutoPadding = function setAutoPadding(ap) {
+cipherProto.setAutoPadding = function setAutoPadding(ap) {
   var s = this[kState];
   if (s.done) throw invalidState("setAutoPadding");
   C.cipherSetPadding(s.h, ap === undefined ? true : !!ap);
   return this;
 };
-CipherBase.prototype.setAAD = function setAAD(aadbuf, options) {
+cipherProto.setAAD = function setAAD(aadbuf, options) {
   var s = this[kState];
   var b = bytesOf(aadbuf);
   if (b === undefined || typeof aadbuf === "string") throw argType("buffer", "an instance of ArrayBuffer, Buffer, TypedArray, or DataView", aadbuf);
@@ -487,11 +537,11 @@ CipherBase.prototype.setAAD = function setAAD(aadbuf, options) {
   if (s.done || !s.aead || !C.cipherSetAAD(s.h, b)) throw invalidState("setAAD");
   return this;
 };
-CipherBase.prototype._transform = function (chunk, encoding, callback) {
+cipherProto._transform = function _transform(chunk, encoding, callback) {
   this.push(this.update(chunk, encoding === "buffer" ? undefined : encoding));
   callback();
 };
-CipherBase.prototype._flush = function (callback) {
+cipherProto._flush = function _flush(callback) {
   var out;
   try { out = this.final(); } catch (e) { callback(e); return; }
   this.push(out);
@@ -502,7 +552,9 @@ function Cipheriv(cipher, key, iv, options) {
   if (!(this instanceof Cipheriv)) return new Cipheriv(cipher, key, iv, options);
   CipherBase.call(this, cipher, key, iv, options, false);
 }
-inherit(Cipheriv, CipherBase);
+inherit(Cipheriv, LazyTransform);
+// (Cipheriv and Decipheriv share the stream methods, each holding them itself.)
+Object.assign(Cipheriv.prototype, cipherProto);
 Cipheriv.prototype.getAuthTag = function getAuthTag() {
   var s = this[kState];
   var t = s.done && s.aead ? C.cipherGetAuthTag(s.h) : undefined;
@@ -513,7 +565,8 @@ function Decipheriv(cipher, key, iv, options) {
   if (!(this instanceof Decipheriv)) return new Decipheriv(cipher, key, iv, options);
   CipherBase.call(this, cipher, key, iv, options, true);
 }
-inherit(Decipheriv, CipherBase);
+inherit(Decipheriv, LazyTransform);
+Object.assign(Decipheriv.prototype, cipherProto);
 Decipheriv.prototype.setAuthTag = function setAuthTag(tagbuf, encoding) {
   var s = this[kState];
   var b = bytesOf(tagbuf, encoding);
@@ -527,9 +580,6 @@ Decipheriv.prototype.setAuthTag = function setAuthTag(tagbuf, encoding) {
   C.cipherSetAuthTag(s.h, b);
   return this;
 };
-// (The pre-IV `createCipher` API is gone from Node 22; the constructors stay.)
-function Cipher() { throw codeError(Error, "crypto.Cipher is not supported; use createCipheriv", "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"); }
-function Decipher() { throw codeError(Error, "crypto.Decipher is not supported; use createDecipheriv", "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"); }
 
 function createCipheriv(cipher, key, iv, options) { return new Cipheriv(cipher, key, iv, options); }
 function createDecipheriv(cipher, key, iv, options) { return new Decipheriv(cipher, key, iv, options); }
@@ -577,6 +627,9 @@ function KeyObject(type, handle) {
   this[kKeyType] = type;
   defProp(this, kHandle, { value: handle.__kataanKey, enumerable: false, configurable: false, writable: false });
 }
+// (Node's KeyObject extends an anonymous native base class.)
+var NativeKeyObject = [function () {}][0];
+inherit(KeyObject, NativeKeyObject);
 function wrapKey(handle) {
   var info = C.keyInfo(handle);
   var Ctor = info[0] === "secret" ? SecretKeyObject : info[0] === "public" ? PublicKeyObject : PrivateKeyObject;
@@ -943,7 +996,7 @@ function checkDigest(algorithm) {
   validateString(algorithm, "algorithm");
   if (C.hashInfo(algorithm) === null) throw codeError(TypeError, "Invalid digest: " + algorithm, "ERR_CRYPTO_INVALID_DIGEST");
 }
-function sign(algorithm, data, key, callback) {
+function signOneShot(algorithm, data, key, callback) {
   checkDigest(algorithm);
   if (callback !== undefined) validateFunction(callback, "callback");
   if (typeof data === "string") data = Buf.from(data);
@@ -957,7 +1010,7 @@ function sign(algorithm, data, key, callback) {
     else callback(null, B(sig));
   });
 }
-function verify(algorithm, data, key, signature, callback) {
+function verifyOneShot(algorithm, data, key, signature, callback) {
   checkDigest(algorithm);
   if (callback !== undefined) validateFunction(callback, "callback");
   if (typeof data === "string") data = Buf.from(data);
@@ -978,7 +1031,7 @@ function Sign(algorithm, options) {
   stream.Writable.call(this, options);
 }
 inherit(Sign, stream.Writable);
-Sign.prototype._write = function (chunk, encoding, callback) {
+Sign.prototype._write = function _write(chunk, encoding, callback) {
   this.update(chunk, encoding === "buffer" ? undefined : encoding);
   callback();
 };
@@ -989,7 +1042,7 @@ Sign.prototype.update = function update(data, encoding) {
   return this;
 };
 function sigData(s) { return Buf.concat(s.chunks); }
-Sign.prototype.sign = function signFinal(privateKey, outputEncoding) {
+Sign.prototype.sign = function sign(privateKey, outputEncoding) {
   if (privateKey === undefined || privateKey === null) throw codeError(Error, "No key provided to sign", "ERR_CRYPTO_SIGN_KEY_REQUIRED");
   var o = sigOptions(privateKey);
   var hdl = signKeyHandle(privateKey);
@@ -1009,7 +1062,7 @@ function Verify(algorithm, options) {
 inherit(Verify, stream.Writable);
 Verify.prototype._write = Sign.prototype._write;
 Verify.prototype.update = Sign.prototype.update;
-Verify.prototype.verify = function verifyFinal(object, signature, sigEncoding) {
+Verify.prototype.verify = function verify(object, signature, sigEncoding) {
   if (object === undefined || object === null) throw codeError(Error, "No key provided to sign", "ERR_CRYPTO_SIGN_KEY_REQUIRED");
   var sig = bytesOf(signature, sigEncoding);
   if (sig === undefined) throw argType("signature", "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView", signature);
@@ -1085,33 +1138,6 @@ ECDH.prototype.getPublicKey = function getPublicKey(encoding, format) {
   var p = f === "uncompressed" ? new U8(s.pub) : C.ecPointConvert(s.curve, s.pub, f);
   return encodeOut(p, encoding);
 };
-ECDH.prototype.getPrivateKey = function getPrivateKey(encoding) {
-  var s = this[kState];
-  if (!s.priv) throw codeError(Error, "Failed to get ECDH private key", "ERR_CRYPTO_OPERATION_FAILED");
-  return encodeOut(new U8(s.priv), encoding);
-};
-ECDH.prototype.setPrivateKey = function setPrivateKey(key, encoding) {
-  var b = bytesOf(key, encoding);
-  if (b === undefined) throw argType("key", "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView", key);
-  var s = this[kState];
-  s.pub = C.ecdhPublic(s.curve, b);
-  s.priv = new U8(b);
-  return this;
-};
-ECDH.prototype.setPublicKey = function setPublicKey(key, encoding) {
-  var b = bytesOf(key, encoding);
-  if (b === undefined) throw argType("key", "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView", key);
-  var s = this[kState];
-  s.pub = C.ecPointConvert(s.curve, b, "uncompressed");
-  return this;
-};
-ECDH.prototype.computeSecret = function computeSecret(key, inputEncoding, outputEncoding) {
-  var b = bytesOf(key, inputEncoding);
-  if (b === undefined) throw argType("key", "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView", key);
-  var s = this[kState];
-  if (!s.priv) throw codeError(Error, "Failed to get ECDH private key", "ERR_CRYPTO_OPERATION_FAILED");
-  return encodeOut(C.ecdhCompute(s.curve, s.priv, b), outputEncoding);
-};
 ECDH.convertKey = function convertKey(key, curve, inEnc, outEnc, format) {
   validateString(curve, "curve");
   var b = bytesOf(key, inEnc);
@@ -1159,6 +1185,7 @@ function DiffieHellman(sizeOrKey, keyEncoding, generator, genEncoding) {
   if (!C.primeCheck(prime, 32)) bad |= 1;
   else if (!C.primeCheck(shiftRight1(prime), 32)) bad |= 2;
   this[kState].verifyError = bad;
+  defProp(this, "verifyError", { value: bad, enumerable: true });
 }
 function bitLength(b) {
   for (var i = 0; i < b.length; i++) {
@@ -1174,10 +1201,7 @@ function shiftRight1(b) {
   }
   return out;
 }
-defProp(DiffieHellman.prototype, "verifyError", {
-  get: function () { return this[kState].verifyError; }, configurable: true, enumerable: true
-});
-DiffieHellman.prototype.generateKeys = function generateKeys(encoding) {
+DiffieHellman.prototype.generateKeys = function dhGenerateKeys(encoding) {
   var s = this[kState];
   if (!s.priv) {
     // A random exponent below p - 1, at least 2.
@@ -1192,45 +1216,65 @@ DiffieHellman.prototype.generateKeys = function generateKeys(encoding) {
   s.pub = C.dhCompute(s.p, s.g, s.priv);
   return encodeOut(new U8(s.pub), encoding);
 };
-DiffieHellman.prototype.computeSecret = function computeSecret(key, inputEncoding, outputEncoding) {
+// (ECDH shares computeSecret / getPrivateKey / setPrivateKey / setPublicKey
+// with DiffieHellman: an ECDH state carries its `curve`.)
+DiffieHellman.prototype.computeSecret = function dhComputeSecret(key, inputEncoding, outputEncoding) {
   var s = this[kState];
   var b = bytesOf(key, inputEncoding);
   if (b === undefined) throw argType("key", "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView", key);
+  if (s.curve !== undefined) {
+    if (!s.priv) throw codeError(Error, "Failed to get ECDH private key", "ERR_CRYPTO_OPERATION_FAILED");
+    return encodeOut(C.ecdhCompute(s.curve, s.priv, b), outputEncoding);
+  }
   if (!s.priv) throw codeError(Error, "No private key - did you forget to generate one?", "ERR_CRYPTO_INVALID_STATE");
   return encodeOut(C.dhCompute(s.p, b, s.priv), outputEncoding);
 };
-DiffieHellman.prototype.getPrime = function getPrime(encoding) { return encodeOut(new U8(this[kState].p), encoding); };
-DiffieHellman.prototype.getGenerator = function getGenerator(encoding) { return encodeOut(new U8(this[kState].g), encoding); };
-DiffieHellman.prototype.getPublicKey = function getPublicKey(encoding) {
+DiffieHellman.prototype.getPrime = function dhGetPrime(encoding) { return encodeOut(new U8(this[kState].p), encoding); };
+DiffieHellman.prototype.getGenerator = function dhGetGenerator(encoding) { return encodeOut(new U8(this[kState].g), encoding); };
+DiffieHellman.prototype.getPublicKey = function dhGetPublicKey(encoding) {
   var s = this[kState];
   if (!s.pub) throw codeError(Error, "No public key - did you forget to generate one?", "ERR_CRYPTO_INVALID_STATE");
   return encodeOut(new U8(s.pub), encoding);
 };
-DiffieHellman.prototype.getPrivateKey = function getPrivateKey(encoding) {
+DiffieHellman.prototype.getPrivateKey = function dhGetPrivateKey(encoding) {
   var s = this[kState];
-  if (!s.priv) throw codeError(Error, "No private key - did you forget to generate one?", "ERR_CRYPTO_INVALID_STATE");
+  if (!s.priv) {
+    if (s.curve !== undefined) throw codeError(Error, "Failed to get ECDH private key", "ERR_CRYPTO_OPERATION_FAILED");
+    throw codeError(Error, "No private key - did you forget to generate one?", "ERR_CRYPTO_INVALID_STATE");
+  }
   return encodeOut(new U8(s.priv), encoding);
 };
 DiffieHellman.prototype.setPublicKey = function setPublicKey(key, encoding) {
   var b = bytesOf(key, encoding);
   if (b === undefined) throw argType("key", "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView", key);
-  this[kState].pub = new U8(b);
+  var s = this[kState];
+  s.pub = s.curve !== undefined ? C.ecPointConvert(s.curve, b, "uncompressed") : new U8(b);
   return this;
 };
 DiffieHellman.prototype.setPrivateKey = function setPrivateKey(key, encoding) {
   var b = bytesOf(key, encoding);
   if (b === undefined) throw argType("key", "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView", key);
   var s = this[kState];
+  if (s.curve !== undefined) {
+    s.pub = C.ecdhPublic(s.curve, b);
+    s.priv = new U8(b);
+    return this;
+  }
   // (Like Node, the public key is derived by the next generateKeys().)
   s.priv = new U8(b);
   s.pub = null;
   return this;
 };
+ECDH.prototype.computeSecret = DiffieHellman.prototype.computeSecret;
+ECDH.prototype.getPrivateKey = DiffieHellman.prototype.getPrivateKey;
+ECDH.prototype.setPrivateKey = DiffieHellman.prototype.setPrivateKey;
+ECDH.prototype.setPublicKey = DiffieHellman.prototype.setPublicKey;
 function DiffieHellmanGroup(name) {
   if (!(this instanceof DiffieHellmanGroup)) return new DiffieHellmanGroup(name);
   validateString(name, "name");
   var grp = C.dhGroup(name);
   this[kState] = dhState(grp[0], grp[1]);
+  defProp(this, "verifyError", { value: 0, enumerable: true });
 }
 DiffieHellmanGroup.prototype.generateKeys = DiffieHellman.prototype.generateKeys;
 DiffieHellmanGroup.prototype.computeSecret = DiffieHellman.prototype.computeSecret;
@@ -1238,13 +1282,10 @@ DiffieHellmanGroup.prototype.getPrime = DiffieHellman.prototype.getPrime;
 DiffieHellmanGroup.prototype.getGenerator = DiffieHellman.prototype.getGenerator;
 DiffieHellmanGroup.prototype.getPublicKey = DiffieHellman.prototype.getPublicKey;
 DiffieHellmanGroup.prototype.getPrivateKey = DiffieHellman.prototype.getPrivateKey;
-defProp(DiffieHellmanGroup.prototype, "verifyError", {
-  get: function () { return this[kState].verifyError; }, configurable: true, enumerable: true
-});
 function createDiffieHellman(prime, primeEncoding, generator, generatorEncoding) {
   return new DiffieHellman(prime, primeEncoding, generator, generatorEncoding);
 }
-function getDiffieHellman(name) { return new DiffieHellmanGroup(name); }
+function createDiffieHellmanGroup(name) { return new DiffieHellmanGroup(name); }
 
 // ------------------------------------------------------------------ primes
 function bigToBytes(n) {
@@ -1417,7 +1458,7 @@ function normIp(ip) {
   for (var i = head.length + tail.length; i < 8; i++) fill.push("0");
   return head.concat(parts.length > 1 ? fill : [], tail).map(function (p) { return parseInt(p, 16).toString(16); }).join(":");
 }
-X.checkIP = function checkIP(ip) {
+X.checkIP = function checkIP(ip, options) {
   validateString(ip, "ip");
   if (!lib.net || !lib.net.isIP(ip)) throw codeError(TypeError, "Invalid IP", "ERR_INVALID_ARG_VALUE");
   var want = normIp(ip);
@@ -1436,7 +1477,7 @@ X.checkPrivateKey = function checkPrivateKey(pkey) {
   if (pkey.type !== "private") throw codeError(TypeError, "Invalid key object type " + pkey.type + ", expected private.", "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE");
   return C.keyEquals(C.keyPublic(pkey[kHandle]), C.keyImport(x(this).spki, "der", "spki", undefined, true));
 };
-X.verify = function verifyCert(pkey) {
+X.verify = function verify(pkey) {
   if (!(pkey instanceof KeyObject)) throw argType("pkey", "an instance of KeyObject", pkey);
   if (pkey.type !== "public") {
     throw codeError(TypeError, "The argument 'pkey' is invalid. Received " + pkey.constructor.name +
@@ -1496,7 +1537,15 @@ X.toLegacyObject = function toLegacyObject() {
   o.raw = i.raw;
   return o;
 };
-defProp(X, Symbol.toStringTag, { value: "X509Certificate", configurable: true });
+defInspect(X, "X509Certificate", function (c) {
+  return {
+    subject: c.subject, subjectAltName: c.subjectAltName, issuer: c.issuer, infoAccess: c.infoAccess,
+    validFrom: c.validFrom, validTo: c.validTo, validFromDate: c.validFromDate, validToDate: c.validToDate,
+    fingerprint: c.fingerprint, fingerprint256: c.fingerprint256, fingerprint512: c.fingerprint512,
+    keyUsage: c.keyUsage, serialNumber: c.serialNumber
+  };
+});
+classLike(X509Certificate);
 
 // Signed public key and challenge (SPKAC) — not supported.
 function Certificate() {
@@ -1505,12 +1554,12 @@ function Certificate() {
 function spkacUnsupported() {
   throw codeError(Error, "SPKAC (crypto.Certificate) is not supported", "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM");
 }
-Certificate.exportChallenge = spkacUnsupported;
-Certificate.exportPublicKey = spkacUnsupported;
-Certificate.verifySpkac = spkacUnsupported;
-Certificate.prototype.exportChallenge = spkacUnsupported;
-Certificate.prototype.exportPublicKey = spkacUnsupported;
-Certificate.prototype.verifySpkac = spkacUnsupported;
+Certificate.exportChallenge = function exportChallenge(spkac, encoding) { spkacUnsupported(); };
+Certificate.exportPublicKey = function exportPublicKey(spkac, encoding) { spkacUnsupported(); };
+Certificate.verifySpkac = function verifySpkac(spkac, encoding) { spkacUnsupported(); };
+Certificate.prototype.exportChallenge = Certificate.exportChallenge;
+Certificate.prototype.exportPublicKey = Certificate.exportPublicKey;
+Certificate.prototype.verifySpkac = Certificate.verifySpkac;
 
 // ------------------------------------------------------------- misc / FIPS
 function timingSafeEqual(buf1, buf2) {
@@ -1565,7 +1614,7 @@ var exports = {
   createCipheriv: createCipheriv,
   createDecipheriv: createDecipheriv,
   createDiffieHellman: createDiffieHellman,
-  createDiffieHellmanGroup: getDiffieHellman,
+  createDiffieHellmanGroup: createDiffieHellmanGroup,
   createECDH: createECDH,
   createHash: createHash,
   createHmac: createHmac,
@@ -1580,7 +1629,7 @@ var exports = {
   getCiphers: getCiphers,
   getCipherInfo: getCipherInfo,
   getCurves: getCurves,
-  getDiffieHellman: getDiffieHellman,
+  getDiffieHellman: createDiffieHellmanGroup,
   getHashes: getHashes,
   hkdf: hkdf,
   hkdfSync: hkdfSync,
@@ -1601,31 +1650,57 @@ var exports = {
   randomUUID: randomUUID,
   scrypt: scrypt,
   scryptSync: scryptSync,
-  sign: sign,
+  sign: signOneShot,
   setEngine: setEngine,
   timingSafeEqual: timingSafeEqual,
   getFips: getFips,
   setFips: setFips,
-  verify: verify,
+  verify: verifyOneShot,
   hash: hash,
   Certificate: Certificate,
-  Cipher: Cipher,
+  Cipher: undefined,
   Cipheriv: Cipheriv,
-  Decipher: Decipher,
+  Decipher: undefined,
   Decipheriv: Decipheriv,
   DiffieHellman: DiffieHellman,
   DiffieHellmanGroup: DiffieHellmanGroup,
   ECDH: ECDH,
-  Hash: Hash,
-  Hmac: Hmac,
+  Hash: deprecateCtor(Hash, "crypto.Hash constructor is deprecated.", "DEP0179"),
+  Hmac: deprecateCtor(Hmac, "crypto.Hmac constructor is deprecated.", "DEP0181"),
   KeyObject: KeyObject,
   Sign: Sign,
   Verify: Verify,
   X509Certificate: X509Certificate,
   secureHeapUsed: secureHeapUsed,
-  constants: constants,
-  getRandomValues: getRandomValues
+  constants: constants
 };
+defProp(exports, "constants", { writable: false, configurable: false });
+// (`length` / `name` as Node reports them.)
+setName(getCiphers, "");
+setName(getCurves, "");
+setName(getHashes, "");
+setName(setLen(timingSafeEqual, 0), "");
+setLen(checkPrime, 1);
+setLen(checkPrimeSync, 1);
+setLen(generatePrimeSync, 1);
+setLen(hash, 2);
+setLen(randomFillSync, 1);
+setLen(scrypt, 4);
+setLen(scryptSync, 3);
+classLike(KeyObject);
+classLike(SecretKeyObject);
+classLike(PublicKeyObject);
+classLike(PrivateKeyObject);
+defProp(exports, "fips", { get: getFips, set: setFips, enumerable: false, configurable: false });
+// `prng` / `pseudoRandomBytes` / `rng`: legacy aliases of randomBytes.
+["prng", "pseudoRandomBytes", "rng"].forEach(function (k) {
+  defProp(exports, k, {
+    get: function () { return randomBytes; },
+    set: function (v) { defProp(exports, k, { value: v, writable: true, enumerable: true, configurable: true }); },
+    enumerable: false,
+    configurable: true
+  });
+});
 // `webcrypto` / `subtle` are the global WebCrypto object, read on use (it
 // installs on first touch, src/host/lazy.rs). Where the global `crypto` is
 // this module (`kataan -e`, as `node -e`), the Web Crypto object it shadows
@@ -1639,5 +1714,6 @@ function webcrypto() {
 }
 defProp(exports, "webcrypto", { get: webcrypto, configurable: false, enumerable: true });
 defProp(exports, "subtle", { get: function () { return webcrypto().subtle; }, configurable: false, enumerable: true });
+defProp(exports, "getRandomValues", { get: function () { return getRandomValues; }, configurable: false, enumerable: true });
 return exports;
 })
