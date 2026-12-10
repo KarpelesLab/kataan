@@ -2414,11 +2414,60 @@ call arguments, destructuring, templates, class bodies, `try` /
 every tier, plain and under `KATAAN_GC_VERIFY=panic
 KATAAN_GC_THRESHOLD=256`), and by test262 in the default and eager tiers
 with `KATAAN_SUSPEND_POISON=1`, which clears to the TDZ sentinel so a
-wrongly cleared register shows (53374 pass, as without). **Still open:**
-an inlined callee's sub-window above the body's registers (the compiled
-tier's own) is not cleared at a suspension; a frame's published copy
-(`frame_shadow`) and the legacy `f.arguments` record (`vm_args_buf`) hold
-dead arguments for the length of a call; `GeneratorStart` clears nothing.
+wrongly cleared register shows (53374 pass, as without). **Second pass
+(2026-12-10):** `GeneratorStart` carries a set too (a default
+parameter's or a destructured parameter's temporaries, a parameter the body
+never reads; the creation fast path `gen_fast::create` clears it as the
+arm does). A compiled body's copy of a generator or async body also clears
+the sub-window its inlined calls run in (`suspend_live::widen`): no async or
+generator callee is inlined, so every suspension of the copy is the
+function's own, outside any inlined activation, and an inlined activation
+writes each of its registers before reading it — the whole sub-window is
+dead at every suspension; of it, the registers some op of the copy may
+write a heap reference to (flow-insensitively) join every set. It mattered
+for sync generators resumed natively, whose register file stays at the
+compiled body's size between resumptions (`gen_fast::keep_regs`) and kept
+the last inlined call's values alive; an async function's window is
+discarded with its activation. A set is now stored as its registers in
+short runs (a store each) and its runs of 16 or more (a fill each), with
+the value it clears to (`suspend_live::Clears`): a fill costs ~30
+instructions to set up and most sets are a few scattered registers; a set
+is worked out only from the body that holds its op. Interpreter cost,
+callgrind on 300k generator yields (11 registers cleared each) plus 100k
+awaits (7 each), `KATAAN_JIT=0`: 1,555M instructions at a11d3570 (before
+any clearing), 1,629M after 285fb01d (+4.7%), 1,594M now (+2.5%: ~87
+instructions a suspension in `Clears::clear`, ~10 in the arms). The
+earlier "+3%, ~80 instructions" was measured against a base older than
+a11d3570: the dispatch block's extra instruction per op (a spill of the op
+index) came with the module-namespace method path (7df96068), not the
+clearing — it is in a11d3570 too. Moving the clearing out of the dispatch
+function (a wrapper clearing on a `Yield` exit) cost more (1,632M: the
+wrapper is inlined into every caller) and left the dispatch block as it
+was. Wall clock (min of 11): 67.2 ms at a11d3570, 72.6 after 285fb01d,
+71.0 now and 72.2 now with the clearing off — the remaining gap is the
+interpreter's code layout, which moves `bench/js/fib.js` (no suspension at
+all) by ±9% between the same binaries (213.5 / 194.8 / 209.7 ms).
+**Per-call frame copies keep dead arguments (not changed, and why):**
+`vm_args_buf` is the legacy `f.arguments` record: for a sloppy ordinary
+function any code holding `f` may read it during the whole activation, so
+it cannot be dropped early; for any other function it is unobservable, but
+it is not what keeps the arguments alive — the same values are published
+as the activation's inputs (`frame_shadow` for a nested activation,
+`top_frame_roots` for the outermost) and usually sit in the caller's
+argument registers, which the caller's published copy holds for the call.
+Leaving a dead register out of a published copy is unsound on its own: the
+caller's real file keeps the handle, which the next publish copies again
+and the outermost frame's safepoint roots directly, so the collector would
+mark a freed cell (`KATAAN_GC_VERIFY=panic` stops on that). Doing it
+soundly is this clearing at every call site — a set per call op and stores
+into the caller's file before the call — and in the compiled tier too,
+whose callers' windows on the register stack are rooted whole (no
+`frame_shadow`). Measured parts: a clear costs ~22 + ~6.5 instructions a
+register (above); a JS-to-JS call costs ~1,100 instructions in the
+interpreter (`call_with`; fib.js 2,890 per activation) but a whole fib
+activation ~127 in the compiled tier: ~+1-2% interpreted, ~+20-35% on
+compiled call-heavy code (fib.js, method_calls.js), for retention that ends
+when the call returns. Not done.
 **The GC stress run is fast again:** `cargo test --release --lib gc` under
 `KATAAN_GC_VERIFY=panic KATAAN_GC_THRESHOLD=256` took 868 s with
 `KATAAN_JIT=0` (the interpreter polls every back-edge, so a churn collects
