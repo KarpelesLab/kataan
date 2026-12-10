@@ -1116,11 +1116,15 @@ fn run_conn(mut stream: NetStream, mode: Mode, c: Conn) {
                 return;
             }
             let own = eng.own.clone();
-            c.ev.send(Box::new(Ev::Secure(Box::new(secure_info(&eng.conn, own)))));
+            let info = secure_info(&eng.conn, own);
             let t = Arc::new(Tls {
                 eng: Mutex::new(eng),
             });
+            // The engine is reachable (`with_sock_tls`: `renegotiate()`,
+            // `exportKeyingMaterial()`) before 'secure' runs, whose handlers
+            // may call them at once.
             let _ = c.shared.tls.set(t.clone());
+            c.ev.send(Box::new(Ev::Secure(Box::new(info))));
             Some(t)
         }
     };
