@@ -300,7 +300,7 @@ pub struct CallSite {
     pub fresh: bool,
     /// A `g.next(v)` site's native resumption memo (`super::gen_native`).
     pub gnat: super::gen_native::GenMemo,
-    /// The bodies whose native entries the ways name (see [`KeepBodies`]).
+    /// The bodies whose native entries the ways name (see `KeepBodies`).
     pub keep: KeepBodies,
 }
 
