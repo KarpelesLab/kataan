@@ -7580,6 +7580,65 @@ fn chained_guard_ok(ops: &[crate::nbvm::Op], pc: usize) -> bool {
 /// for any other op. Every inlined body is its guard, then its ops, then its
 /// one leave (`inline::expand`), so guards and leaves nest as brackets.
 #[cfg(all(feature = "alloc", jit_native))]
+/// Per op of a generic body: a `CheckTdz` of register `r` that an earlier
+/// `CheckTdz` of `r` makes redundant — `this` in a derived constructor
+/// tested before each `this.x = …` after `super(…)`. Every op from that
+/// one to this is a plain property write or read, a constant or a copy
+/// into another register (none writes `r`; a setter or getter they may run
+/// writes none of this activation's registers), and none of them but the
+/// first is a branch, handler, call-fallback or entry target: once `r`
+/// passed the first test it is no longer the TDZ sentinel here (a binding
+/// never goes back to it). `KATAAN_JIT_TDZREPEAT=0` keeps every test.
+fn tdz_repeats(ops: &[GenericOp], bytecode: &[crate::nbvm::Op], osr: &[usize]) -> Vec<bool> {
+    use crate::nbvm::Op;
+    let mut out = alloc::vec![false; ops.len()];
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_TDZREPEAT").is_none_or(|v| v != "0"));
+    if !on || ops.len() != bytecode.len() {
+        return out;
+    }
+    let mut target = alloc::vec![false; ops.len() + 1];
+    for &e in osr {
+        if let Some(t) = target.get_mut(e) {
+            *t = true;
+        }
+    }
+    for op in bytecode {
+        let t = match *op {
+            Op::Jump { target } | Op::JumpIfFalse { target, .. } => target,
+            Op::PushHandler { target, .. } => target,
+            Op::InlineGuard { call, .. } => call,
+            _ => continue,
+        };
+        if let Some(x) = target.get_mut(t) {
+            *x = true;
+        }
+    }
+    for i in 0..ops.len() {
+        let Some(&Op::CheckTdz { src: r }) = bytecode.get(i) else {
+            continue;
+        };
+        for j in i + 1..ops.len() {
+            if target[j] {
+                break;
+            }
+            match &bytecode[j] {
+                Op::CheckTdz { src } if *src == r => {
+                    if matches!(ops[j], GenericOp::CheckTdz { .. }) {
+                        out[j] = true;
+                    }
+                    break;
+                }
+                Op::SetProp { .. } | Op::SetPropStrict { .. } => {}
+                Op::GetProp { dst, .. } | Op::LoadConst { dst, .. } | Op::Move { dst, .. }
+                    if *dst != r => {}
+                _ => break,
+            }
+        }
+    }
+    out
+}
+
 /// The most adds a fresh chain (`recv_cache::fresh_adds`) makes on its
 /// fast path, its first add checking the world outside the object for all
 /// of them: enough for a constructor's two dozen fields.
@@ -10782,6 +10841,10 @@ impl JitFunction {
         let mut pre_resume: Vec<(usize, u8, Label)> = Vec::new();
         // The inlined calls' `JumpIfFalse`s the guard fuses (see
         // `call_seq::InlineEmit::fused_miss`): emitted as nothing.
+        // The `CheckTdz`s that repeat one made just before on the same
+        // register (`tdz_repeats`): emitted as nothing.
+        let tdz_repeat = tdz_repeats(ops, bytecode, osr_entries);
+        num.tdz_repeat.clone_from(&tdz_repeat);
         let fused_test = recv_cache::fused_guard_tests(ops, osr_entries, &catch_targets, |i| {
             rc.sites[i].is_none()
         });
@@ -12637,7 +12700,17 @@ impl JitFunction {
                     }
                     a.bind(walk);
                     walk_to_slot!($r, general);
-                    family_checks!(recv_cache::Family::Obj, general);
+                    // (Not an ordinary object: a VM function — a class's
+                    // field initializer tested before its call — is truthy
+                    // too, its live cell decoded already.)
+                    let not_obj = a.new_label();
+                    family_checks!(recv_cache::Family::Obj, not_obj);
+                    let cold_fn = a.cold_begin();
+                    a.bind(not_obj);
+                    a.cmp_byte_at_rcx_imm(layout.off_cell_tag, layout.props.vmfn_disc);
+                    a.je($yes.unwrap_or(yes));
+                    a.jmp(general);
+                    a.cold_end(cold_fn);
                     // (`rax`: the receiver's bits, from the walk.)
                     let skip_fill = a.new_label();
                     if p.fill {
@@ -12747,7 +12820,17 @@ impl JitFunction {
                     }
                     a.bind(walk);
                     walk_to_slot!($r, general);
-                    family_checks!(recv_cache::Family::Obj, general);
+                    // (Not an ordinary object: a VM function — a class's
+                    // field initializer tested before its call — is truthy
+                    // too, its live cell decoded already.)
+                    let not_obj = a.new_label();
+                    family_checks!(recv_cache::Family::Obj, not_obj);
+                    let cold_fn = a.cold_begin();
+                    a.bind(not_obj);
+                    a.cmp_byte_at_rcx_imm(layout.off_cell_tag, layout.props.vmfn_disc);
+                    a.je($yes);
+                    a.jmp(general);
+                    a.cold_end(cold_fn);
                     // (`rax`: the receiver's bits, from the walk.)
                     let skip_fill = a.new_label();
                     if p.fill {
@@ -15258,13 +15341,15 @@ impl JitFunction {
                     if !ok(src) {
                         return None;
                     }
-                    let done = a.new_label();
-                    a.load_rax(disp(src));
-                    a.movabs_r11(NanBox::tdz().to_bits() as i64);
-                    a.cmp_rax_r11();
-                    a.jne(done);
-                    exec_op!(pc);
-                    a.bind(done);
+                    if !tdz_repeat.get(op_idx).copied().unwrap_or(false) {
+                        let done = a.new_label();
+                        a.load_rax(disp(src));
+                        a.movabs_r11(NanBox::tdz().to_bits() as i64);
+                        a.cmp_rax_r11();
+                        a.jne(done);
+                        exec_op!(pc);
+                        a.bind(done);
+                    }
                 }
                 GenericOp::ToNumeric { dst, src, pc } => {
                     if !ok(dst) || !ok(src) {

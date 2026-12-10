@@ -3820,7 +3820,17 @@ impl X64Assembler {
             r::R9
         };
         self.p_slot_rooted(l, r::RCX, other);
-        self.p_plain_shaped(l, other);
+        // (Not an ordinary object: a VM function — a class's field
+        // initializer tested before its call — is truthy too, its live cell
+        // decoded already. Out of line.)
+        let not_obj = self.new_label();
+        self.p_plain_shaped(l, not_obj);
+        let cold = self.cold_begin();
+        self.bind(not_obj);
+        self.cmp_byte_at_rcx_imm(l.off_cell_tag, l.props.vmfn_disc);
+        self.g_jcc(cc::E, truthy);
+        self.jmp(other);
+        self.cold_end(cold);
         let skip_fill = self.new_label();
         if let Some(s) = shape {
             self.p_cmp_shape(r::RCX, l.off_shape, s, r::RDX);

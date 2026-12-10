@@ -1314,6 +1314,9 @@ pub(super) struct NumGen {
     /// The body's `switch` dispatches compiled to jump tables
     /// (`switch_tree::Dispatch`), by their first op (ascending).
     pub(super) dispatches: Vec<super::switch_tree::Dispatch>,
+    /// Per op: a `CheckTdz` an earlier one makes redundant
+    /// (`super::tdz_repeats`), emitted as nothing.
+    pub(super) tdz_repeat: Vec<bool>,
     types: Types,
     /// Per register: never a Number, a String or a BigInt
     /// ([`ident::identity_regs`]), so `===` with it compares words.
@@ -2621,6 +2624,7 @@ impl NumGen {
             icur: Vec::new(),
             loop_body: Vec::new(),
             dispatches: plan_dispatches(bytecode),
+            tdz_repeat: Vec::new(),
         };
         me.icur = (0..n).filter(|&pc| me.iter_hoisted(pc).is_some()).collect();
         me
@@ -5015,6 +5019,8 @@ impl NumGen {
             GenericOp::CheckTdz { .. }
                 if reg.is_some_and(|ri| self.regions[ri].spec.is_some())
                     && self.reuse_planned(pc).is_some() => {}
+            GenericOp::CheckTdz { .. }
+                if reg.is_some() && self.tdz_repeat.get(pc).copied().unwrap_or(false) => {}
             GenericOp::CheckTdz { src, pc: opc } if reg.is_some() => {
                 let stub = a.new_label();
                 let resume = a.new_label();
