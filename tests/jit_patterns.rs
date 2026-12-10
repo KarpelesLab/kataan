@@ -452,6 +452,31 @@ fn fresh_chain_class_fields() {
 }
 
 #[test]
+fn fresh_runs_through_constants() {
+    // A fresh add run whose adds have constants between them (stored by
+    // the run's first add), in base and derived constructors, with values
+    // that make the run miss and the adds go one by one.
+    let source = r#"
+        const log = [];
+        class R { constructor(a) { this.a = a; this.b = 1; this.c = a; this.d = 'k'; this.e = a; } }
+        class S extends R { constructor(a) { super(a); this.f = 2; this.g = a; } }
+        let s = 0;
+        for (let i = 0; i < 4000; i++) {
+          const v = i === 3000 ? 'str' : i === 3500 ? { n: 1 } : i;
+          const o = i & 1 ? new R(v) : new S(v);
+          s = (s + (typeof o.a === 'number' ? o.a : 7) + o.b + (o.f | 0) + o.d.length) | 0;
+          if (i % 997 === 0 || i === 3000 || i === 3500) log.push(Object.keys(o).join() + ':' + String(o.c) + ':' + String(o.g));
+        }
+        log.push(s);
+        console.log(log.join('|'));
+    "#;
+    same_everywhere(
+        source,
+        "a,b,c,d,e,f,g:0:0|a,b,c,d,e:997:undefined|a,b,c,d,e,f,g:1994:1994|a,b,c,d,e:2991:undefined|a,b,c,d,e,f,g:str:str|a,b,c,d,e,f,g:[object Object]:[object Object]|a,b,c,d,e,f,g:3988:3988|8003514\n",
+    );
+}
+
+#[test]
 fn switch_dispatch() {
     let source = r#"
         const log = [];

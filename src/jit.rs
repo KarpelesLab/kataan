@@ -7677,6 +7677,15 @@ fn tdz_repeats(ops: &[GenericOp], bytecode: &[crate::nbvm::Op], osr: &[usize]) -
     out
 }
 
+/// Whether a fresh chain's straight run of adds may hold a constant
+/// between two of them (`this.x = x; this.y = 1;`): the run's first add
+/// stores it first (`KATAAN_JIT_RUNCONST=0` turns it off). Read once per
+/// process.
+fn run_const_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_RUNCONST").is_none_or(|v| v != "0"))
+}
+
 /// The most adds a fresh chain (`recv_cache::fresh_adds`) makes on its
 /// fast path, its first add checking the world outside the object for all
 /// of them: enough for a constructor's two dozen fields.
@@ -10860,17 +10869,37 @@ impl JitFunction {
         // Per first add of a fresh chain, the straight run of its adds (two
         // or more consecutive ops of the chain) that the first can make at
         // once (`X64Assembler::p_add_fresh_run`).
+        // (Between two of its adds a run may also hold constants, each
+        // the next add's value and no earlier one's: the run's first add
+        // stores them where they go, `run_gap_consts`.)
         let fresh_run: Vec<Option<Vec<usize>>> = fresh_chain
             .iter()
             .map(|c| {
                 let c = c.as_ref()?;
-                let n = c
-                    .iter()
-                    .enumerate()
-                    .take_while(|&(k, &q)| {
-                        q == c[0] + k && matches!(ops[q], GenericOp::SetProp { .. })
-                    })
-                    .count();
+                let mut n = 0;
+                for (k, &q) in c.iter().enumerate() {
+                    let GenericOp::SetProp { val, .. } = ops[q] else {
+                        break;
+                    };
+                    if k > 0 {
+                        let gap = c[k - 1] + 1..q;
+                        let earlier = |r: u16| {
+                            c[..k]
+                                .iter()
+                                .any(|&e| matches!(ops[e], GenericOp::SetProp { val: v, obj, .. } if v == r || obj == r))
+                        };
+                        let consts_ok = run_const_enabled()
+                            && gap.len() <= 1
+                            && gap.clone().all(|g| {
+                                matches!(ops[g], GenericOp::Const { dst, .. }
+                                    if dst == val && !earlier(dst))
+                            });
+                        if !gap.is_empty() && !consts_ok {
+                            break;
+                        }
+                    }
+                    n = k + 1;
+                }
                 (n >= 2).then(|| c[..n].to_vec())
             })
             .collect();
@@ -13282,6 +13311,13 @@ impl JitFunction {
                 }
                 a.bind(end);
                 pending_run = None;
+            }
+            // (Every later op of a run being emitted is counted.)
+            if let Some((head, last, p, _, seen)) = pending_run.as_mut()
+                && (*head + 1..=*last).contains(&op_idx)
+                && *p == pass
+            {
+                *seen += 1;
             }
             while let Some(k) = pre_resume
                 .iter()
@@ -18723,12 +18759,6 @@ impl JitFunction {
                         .get(set_call as usize)
                         .copied()
                         .unwrap_or(core::ptr::null());
-                    if let Some((head, last, p, _, seen)) = pending_run.as_mut()
-                        && (*head + 1..=*last).contains(&op_idx)
-                        && *p == pass
-                    {
-                        *seen += 1;
-                    }
                     let helper = a.new_label();
                     let done = a.new_label();
                     // An add to the object an inlined `new` just allocated
@@ -18813,16 +18843,31 @@ impl JitFunction {
                         // the register file the adds read, as it would be
                         // there).
                         let run = fresh_run[op_idx].as_ref().filter(|run| {
-                            let n = run.len();
+                            let last = run[run.len() - 1];
                             proven
                                 && pass != numeric::PASS_INT
                                 && pending_run.is_none()
-                                && run.iter().enumerate().all(|(k, &q)| {
+                                && (op_idx..=last).enumerate().all(|(k, q)| {
                                     sched.get(si + k) == Some(&(q, pass))
-                                        && matches!(ops[q], GenericOp::SetProp { val: v, .. }
-                                            if num.result_xmm(op_idx, v) == num.result_xmm(q, v))
+                                        && match ops[q] {
+                                            GenericOp::SetProp { val: v, .. } => {
+                                                num.result_xmm(op_idx, v) == num.result_xmm(q, v)
+                                            }
+                                            // (A constant the run stores
+                                            // first: in the register file
+                                            // only, and no cold op.)
+                                            GenericOp::Const { dst, .. } => {
+                                                num.result_xmm(q, dst).is_none()
+                                                    && num.result_xmm(op_idx, dst).is_none()
+                                                    && !fallback_cold
+                                                        .get(q)
+                                                        .copied()
+                                                        .unwrap_or(true)
+                                            }
+                                            _ => false,
+                                        }
                                 })
-                                && sched.get(si + n) == Some(&(run[n - 1] + 1, pass))
+                                && sched.get(si + (last - op_idx) + 1) == Some(&(last + 1, pass))
                         });
                         // In a speculative loop's fast version, where the
                         // code from here to the chain's later adds runs
@@ -18889,6 +18934,14 @@ impl JitFunction {
                             );
                         } else {
                             if let Some(run) = run {
+                                // (The constants between its adds, where
+                                // their ops would leave them.)
+                                for q in op_idx..run[run.len() - 1] {
+                                    if let GenericOp::Const { dst, imm } = ops[q] {
+                                        a.movabs_rax(imm as i64);
+                                        a.store_rax(disp(dst));
+                                    }
+                                }
                                 let mut items = Vec::with_capacity(run.len());
                                 for &q in run {
                                     let GenericOp::SetProp {
