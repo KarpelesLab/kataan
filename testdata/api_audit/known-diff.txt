@@ -142,8 +142,6 @@
 - crypto accessor get e -> object Crypto
 + crypto data we object Crypto
 - dgram.Socket.prototype[Symbol.asyncDispose] [[Prototype]] AsyncFunction.prototype
-- domain.Domain.prototype data -- object Object
-+ domain.Domain.prototype data w- object Object
 + domain.Domain.prototype.add data we function len=1
 - domain.Domain.prototype.add data we function len=1 name=""
 + domain.Domain.prototype.bind data we function len=1
@@ -160,10 +158,6 @@
 - domain.Domain.prototype.run data we function len=1 name=""
 + domain.active accessor get set e -> null
 - domain.active data we null
-+ domain.create data we function len=0
-- domain.create data we function len=0 name="createDomain"
-- domain.createDomain data we function len=0 = domain.create
-+ domain.createDomain data we function len=0 name="create" = domain.create
 + events.init data we function len=1
 - events.init data we function len=1 name=""
 - fs.Dir.prototype.processReadResult data w- function len=2
@@ -171,7 +165,6 @@
 + fs.Dir.prototype[Symbol.asyncDispose] data w- function len=0
 + fs.Dir.prototype[Symbol.dispose] data w- function len=0
 + http.OutgoingMessage.prototype.writable accessor get -
-- http.WebSocket accessor get e -> function len=1 = WebSocket
 + http.globalAgent.domain data w- null
 - http.validateHeaderName data we function len=0
 + http.validateHeaderName data we function len=1

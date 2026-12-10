@@ -115,6 +115,7 @@ function Domain() {
 }
 Object.setPrototypeOf(Domain.prototype, EE.prototype);
 Object.setPrototypeOf(Domain, EE);
+Object.defineProperty(Domain, "prototype", { writable: false });
 Domain.prototype.members = undefined;
 
 Domain.prototype.enter = function enter() {
@@ -322,8 +323,8 @@ if (proc) {
 exportsObj = {
   Domain: Domain,
   _stack: undefined,
-  create: function create() { return new Domain(); },
-  createDomain: function createDomain() { return new Domain(); }
+  // (One function under both names, named as Node's.)
+  create: function createDomain() { return new Domain(); }
 };
 defProp(exportsObj, "active", {
   get: current,

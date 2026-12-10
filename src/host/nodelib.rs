@@ -492,6 +492,7 @@ pub const LAZY: [LazyLib; 45] = [
             "setMaxIdleHTTPParsers",
             "validateHeaderName",
             "validateHeaderValue",
+            "WebSocket",
         ],
         true,
     ),

@@ -1644,7 +1644,8 @@ var api = {
   validateHeaderName: function (name) { validateHeaderName(name); },
   validateHeaderValue: validateHeaderValue,
   get MessageEvent() { return g.MessageEvent; },
-  get CloseEvent() { return closeEventClass(); }
+  get CloseEvent() { return closeEventClass(); },
+  get WebSocket() { return g.WebSocket; }
 };
 // The WebSocket close event (Node's http exports it with its WebSocket).
 var CloseEventClass = null;
