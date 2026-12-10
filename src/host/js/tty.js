@@ -65,7 +65,7 @@ function ReadStream(fd, options) {
 Object.setPrototypeOf(ReadStream.prototype, stream.Readable.prototype);
 Object.setPrototypeOf(ReadStream, stream.Readable);
 
-ReadStream.prototype.setRawMode = function setRawMode(flag) {
+ReadStream.prototype.setRawMode = function (flag) {
   flag = !!flag;
   var errno = h.ttySetRawMode(this.fd, flag);
   if (errno !== 0) {
@@ -145,7 +145,7 @@ var CI_256 = ["APPVEYOR", "BUILDKITE", "CIRCLECI", "DRONE", "GITEA_ACTIONS", "GI
 
 // The bits of color the terminal described by `env` supports: 1, 4, 8 or
 // 24, decided from the environment as Node decides it.
-function getColorDepth(env) {
+function getColorDepth(env = g.process.env) {
   if (env === undefined) env = g.process.env;
   if (env.FORCE_COLOR !== undefined) {
     var f = FORCE[env.FORCE_COLOR];
@@ -209,14 +209,14 @@ var CSI = "\x1b[";
 function emit(s, text, cb) {
   return s.write(text, cb);
 }
-WriteStream.prototype.cursorTo = function cursorTo(x, y, cb) {
+WriteStream.prototype.cursorTo = function (x, y, cb) {
   if (typeof y === "function") { cb = y; y = undefined; }
   if (Number.isNaN(x)) throw codeError(TypeError, 'The "x" argument must be of type number. Received NaN', "ERR_INVALID_ARG_VALUE");
   if (Number.isNaN(y)) throw codeError(TypeError, 'The "y" argument must be of type number. Received NaN', "ERR_INVALID_ARG_VALUE");
   if (typeof x !== "number") { if (typeof cb === "function") g.process.nextTick(cb, null); return true; }
   return emit(this, typeof y !== "number" ? CSI + (x + 1) + "G" : CSI + (y + 1) + ";" + (x + 1) + "H", cb);
 };
-WriteStream.prototype.moveCursor = function moveCursor(dx, dy, cb) {
+WriteStream.prototype.moveCursor = function (dx, dy, cb) {
   var s = "";
   if (dx < 0) s += CSI + -dx + "D";
   else if (dx > 0) s += CSI + dx + "C";
@@ -225,13 +225,13 @@ WriteStream.prototype.moveCursor = function moveCursor(dx, dy, cb) {
   if (s === "") { if (typeof cb === "function") g.process.nextTick(cb, null); return true; }
   return emit(this, s, cb);
 };
-WriteStream.prototype.clearLine = function clearLine(dir, cb) {
+WriteStream.prototype.clearLine = function (dir, cb) {
   return emit(this, dir < 0 ? CSI + "1K" : dir > 0 ? CSI + "0K" : CSI + "2K", cb);
 };
-WriteStream.prototype.clearScreenDown = function clearScreenDown(cb) {
+WriteStream.prototype.clearScreenDown = function (cb) {
   return emit(this, CSI + "0J", cb);
 };
-WriteStream.prototype.getWindowSize = function getWindowSize() {
+WriteStream.prototype.getWindowSize = function () {
   return [this.columns, this.rows];
 };
 

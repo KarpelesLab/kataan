@@ -557,7 +557,7 @@ classes.forEach(function (c) { zlib[c[0]] = c[1]; });
 [0, 1, 4, 5, 2, 3, 6, 7, 8].forEach(function (i) {
   var c = classes[i], Ctor = c[1];
   defProp(zlib, "create" + c[0], {
-    configurable: true, enumerable: true, writable: true,
+    configurable: true, enumerable: true, writable: false,
     value: function value(options) { return new Ctor(options); }
   });
 });
