@@ -10717,9 +10717,13 @@ impl crate::nbvm::VmHost for Interp {
         this: NanBox,
         args: &[NanBox],
     ) -> Result<NanBox, crate::nbvm::HostError> {
-        // With one realm there is none to enter, and the general call would
-        // reach this same dispatch through its by-id chain.
-        if self.in_main_realm(Some(method))
+        // A method of the running realm has no realm to enter, and the
+        // general call would reach this same dispatch through its by-id
+        // chain.
+        if self.running_realm_settled()
+            && method
+                .as_handle()
+                .is_some_and(|m| self.realm.is_running_realm_fn(Handle::from_raw(m)))
             && let Some(name) = method
                 .as_handle()
                 .and_then(|m| self.realm.bound_native_at(Handle::from_raw(m)))
@@ -10747,8 +10751,10 @@ impl crate::nbvm::VmHost for Interp {
         replace: NanBox,
         all: bool,
     ) -> Option<Result<crate::nbvm::ReplaceStep, crate::nbvm::HostError>> {
+        // (The running realm's `replace`, its RegExp protocol proved on
+        // its own intrinsics.)
         #[cfg(feature = "regex")]
-        if self.in_main_realm(None) {
+        if self.running_realm_settled() {
             return Some(
                 self.string_replace_planned(recv, search, replace, all)
                     .map_err(exec_to_host),
@@ -10766,7 +10772,7 @@ impl crate::nbvm::VmHost for Interp {
         func: bool,
     ) -> Option<Result<crate::nbvm::ReplaceStep, crate::nbvm::HostError>> {
         #[cfg(feature = "regex")]
-        if self.in_main_realm(None) {
+        if self.running_realm_settled() {
             let h = Handle::from_raw(search.as_handle()?);
             if !self.regexp_pristine(h, regexp::NEED_EXEC | regexp::NEED_REPLACE) {
                 return None;

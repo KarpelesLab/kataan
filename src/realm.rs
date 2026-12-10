@@ -2483,6 +2483,7 @@ impl Realm {
 
     /// Notes that the function at `raw` (a handle's raw bits) belongs to a
     /// created realm (see [`Realm::created_fns`]).
+    #[inline]
     pub fn note_created_fn(&mut self, raw: u64, idx: usize) {
         let i = (raw & 0xffff_ffff) as usize;
         if i >= self.created_fns.len() {
@@ -3566,10 +3567,19 @@ impl Realm {
     /// that is the first realm's (`root_array_proto`) or, while a created
     /// realm runs, that realm's own (its tag, `jit_array_tag`); `None` for
     /// an explicit link or another created realm's.
-    #[inline]
+    #[inline(always)]
     fn plain_array_default(&self, a: &crate::cell::ArrayElems) -> Option<Handle> {
         match a.proto_tag() {
             crate::cell::ARRAY_PROTO_MAIN => self.root_array_proto,
+            t => self.plain_array_default_tagged(t),
+        }
+    }
+
+    /// [`plain_array_default`](Self::plain_array_default) of a tag other
+    /// than the first realm's.
+    #[inline(never)]
+    fn plain_array_default_tagged(&self, t: u8) -> Option<Handle> {
+        match t {
             crate::cell::ARRAY_PROTO_SET => None,
             t if self.in_created_realm && t == self.jit_array_tag => self.running_array_default(),
             _ => None,

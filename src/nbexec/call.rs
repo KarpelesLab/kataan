@@ -431,19 +431,18 @@ impl Interp {
     /// compiled code validated in it stay validated; a change otherwise.
     fn switch_global_epoch(&mut self, left: Option<usize>, out: (usize, u64)) {
         let key = |r: Option<usize>| r.map_or(0, |i| i + 1);
-        let mut note = |r: Option<usize>, k: (usize, u64)| -> bool {
-            let i = key(r);
-            if i >= self.glob_epoch_keys.len() {
-                self.glob_epoch_keys.resize(i + 1, (0, 0));
-            }
-            core::mem::replace(&mut self.glob_epoch_keys[i], k) != k
-        };
-        note(left, out);
+        let (l, c) = (key(left), key(self.cur_realm));
+        // (One bounds check for both records.)
+        let need = l.max(c) + 1;
+        if self.glob_epoch_keys.len() < need {
+            self.glob_epoch_keys.resize(need, (0, 0));
+        }
+        self.glob_epoch_keys[l] = out;
         let into = (self.global_scope.id(), self.global_this.to_bits());
-        if note(self.cur_realm, into) {
+        if core::mem::replace(&mut self.glob_epoch_keys[c], into) != into {
             crate::env::bump_global_binding_epoch();
         }
-        let realm = u32::try_from(key(self.cur_realm)).unwrap_or(u32::MAX);
+        let realm = u32::try_from(c).unwrap_or(u32::MAX);
         crate::env::global_binding_epoch_switch(realm, self.realm.epoch_owner);
     }
 

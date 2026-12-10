@@ -5768,7 +5768,11 @@ fn tag_new_fn_realm(ctx: &mut Ctx, f: Handle) {
             && let Some(idx) = (n as usize).checked_sub(1)
             && crate::realm::Realm::fn_realm_byte(idx) != crate::realm::Realm::FN_REALM_FAR
         {
-            ctx.realm.note_created_fn(f.to_raw(), idx);
+            // (`link_vm_fn_proto` noted it already, for its default
+            // `[[Prototype]]`, unless that was linked explicitly.)
+            if !ctx.realm.is_running_realm_fn(f) {
+                ctx.realm.note_created_fn(f.to_raw(), idx);
+            }
             return;
         }
     }
