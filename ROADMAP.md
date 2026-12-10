@@ -4343,6 +4343,24 @@ add is its own fresh-chain step (~20 instructions with its shape count
 moves) when the values are computed between the adds, and a far read is
 three dependent loads.
 
+
+**Derived classes and calls (2026-12-11).** Six narrower costs cut, each
+behind a `KATAAN_JIT_*=0` switch: a class field's define joins the fresh-object
+add path (`INITFRESH`, ~48 → ~14 instructions); adds separated by constant
+stores batch into one run, one shape refcount update per run (`RUNCONST`);
+super calls and field setup no longer block the polymorphic method guard's
+in-loop proof (`CLASSKEYS`); plain inlined calls stop pinning the arena
+(`PINCALL`); a call inside an inlined body skips re-testing the marker it set
+(`MARKSKIP`); a field initializer's truthiness test is decided against the
+guard's proved callee (`FNTEST`). Instructions: a three-level derived
+construction with a field −10.6%, `bench/js4/derived_class` −3.3%, `fib`
+−2.8%; wall time still ~2× node (derived) and ~1.3× (`fib(35)`). **Still
+open:** shape refcounts elided across a whole construction (sound only where
+no exit to Rust can intervene); preallocation at the most-derived `new` for a
+`super()` chain (preallocation is off in promoted loops, whose copies emit
+separate guards); per call, ~45 instructions of call sequence, ~30 re-checking
+the inlined guard after the call, 9 per global read (whose empty-entry test
+could go only if the cache filled every entry on an epoch change).
 **Considered and deferred.**
 - *Interned (atom) shape keys.* Realm boot creates ~1,100 shape nodes at
   ~325 instructions each (two allocations: node and key), about 13% of
