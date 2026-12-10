@@ -78,10 +78,17 @@
   }
   function isAbortSignal(v) {
     var S = $AbortSignal || g.AbortSignal;
-    // The host AbortSignal is a JS class: an instance (not merely an object
-    // inheriting its prototype) carries its own listener list.
-    return typeof S === 'function' && v instanceof S &&
-      call(OP.hasOwnProperty, v, ['_listeners']);
+    // (A real instance, not merely an object inheriting its prototype:
+    // the brand-checking `aborted` getter accepts it.)
+    if (typeof S !== 'function' || !(v instanceof S)) return false;
+    var d = Object.getOwnPropertyDescriptor(S.prototype, 'aborted');
+    if (!d || typeof d.get !== 'function') return false;
+    try {
+      call(d.get, v, []);
+      return true;
+    } catch (e) {
+      return false;
+    }
   }
 
   // -------------------------------------------------------------------------
