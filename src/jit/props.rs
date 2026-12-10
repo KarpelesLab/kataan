@@ -2745,8 +2745,11 @@ impl X64Assembler {
             self.g_load(r::R8, r::R8, p.dict_threshold);
             self.g_cmp_imm(r::R8, slot);
             self.g_jcc(cc::BE, miss);
-            self.g_movabs(r::R11, site as u64);
-            self.p_add_chain(l, miss);
+            // (A define, with no site, never consults the prototype chain.)
+            if !site.is_null() {
+                self.g_movabs(r::R11, site as u64);
+                self.p_add_chain(l, miss);
+            }
         }
         // (A value proven a Number keeps the slot's record.)
         if b.num && !number {
@@ -2813,10 +2816,9 @@ impl X64Assembler {
         max_slot: u32,
         miss: Label,
     ) {
-        if sites.is_empty() {
-            return;
+        if !sites.is_empty() {
+            self.g_load(r::RSI, r::RCX, l.props.off_proto);
         }
-        self.g_load(r::RSI, r::RCX, l.props.off_proto);
         self.p_add_fresh_proof(l, realm_off, sites, max_slot, miss);
     }
 
@@ -2853,15 +2855,16 @@ impl X64Assembler {
         miss: Label,
     ) {
         use core::mem::offset_of;
-        let Some(&head) = sites.first() else {
-            return;
-        };
         let i = |v: usize| i32::try_from(v).expect("site offset fits in i32");
         let p = &l.props;
         // Below the dictionary threshold.
         self.g_load(scratch, realm, p.dict_threshold);
         self.g_cmp_imm(scratch, i32::try_from(max_slot).expect("a small slot"));
         self.g_jcc(cc::BE, miss);
+        // (A chain of defines alone has no prototype chain to prove.)
+        let Some(&head) = sites.first() else {
+            return;
+        };
         // The prototype chain: the chain's proof, else every site's entry.
         let run_off = offset_of!(MethodSite, run);
         let proof_stamp = i(run_off + offset_of!(RunProof, stamp));

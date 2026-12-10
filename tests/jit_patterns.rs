@@ -389,6 +389,69 @@ fn forwarding_constructors_and_fields() {
 }
 
 #[test]
+fn fresh_chain_class_fields() {
+    // A class field's define joins the fresh-object add chain of the
+    // allocation `super(…)` made, through the field initializer's inlined
+    // guard: past a setter on the prototype chain, past the inline room,
+    // with initializers that see `this`, throw or freeze it, and a
+    // Number-only slot that later holds a string.
+    let source = r#"
+        const log = [];
+        class A { constructor(x) { this.x = x; this.y = 1; } }
+        class B extends A { constructor(x, z) { super(x); this.z = z; } }
+        class C extends B { w = 3; v = 'v'; constructor(x) { super(x, x + 1); } }
+        let s = 0;
+        for (let i = 0; i < 3000; i++) { const o = new C(i); s = (s + o.x + o.z + o.w + o.y + o.v.length) | 0; }
+        log.push(s);
+        // A setter on the prototype chain: a field defines past it.
+        let hits = 0;
+        Object.defineProperty(A.prototype, 'w', { set(v) { hits++; }, configurable: true });
+        for (let i = 0; i < 300; i++) { const o = new C(i); s = (s + o.w) | 0; }
+        log.push(s, hits, Object.getOwnPropertyDescriptor(new C(1), 'w').writable);
+        // Fields past the inline room, of mixed kinds.
+        class D extends A { a = 1; b = 2; c = 3; d = 'd'; e = 5; f = 6; g = 7; h = 8; k = 9; m = 10; n = 11; p = 12; q = 13; constructor(x) { super(x); } }
+        let t = 0;
+        for (let i = 0; i < 3000; i++) { const o = new D(i); t = (t + o.a + o.c + o.e + o.k + o.q + o.x + o.n) | 0; if (i === 2500) log.push(Object.keys(o).join()); }
+        log.push(t);
+        // A field whose initializer sees `this`, one that throws, one that freezes.
+        let leaked = null;
+        class E extends A { u = (leaked = this, 4); constructor(x) { super(x); } }
+        for (let i = 0; i < 2000; i++) new E(i);
+        log.push(leaked.x, leaked.u, Object.keys(leaked).join());
+        let boom = false;
+        class F extends A { u = 1; v = (() => { if (boom) throw new RangeError('b'); return 2; })(); constructor(x) { super(x); } }
+        for (let i = 0; i < 2000; i++) new F(i);
+        boom = true;
+        try { new F(1); } catch (e) { log.push(e.name); }
+        class G extends A { u = Object.freeze(this) && 1; constructor(x) { super(x); } }
+        try { new G(1); } catch (e) { log.push(e.name); }
+        // A number-only field that then gets a string.
+        class H extends A { u = 1; constructor(x, u) { super(x); if (u !== undefined) this.u = u; } }
+        let hs = '';
+        for (let i = 0; i < 3000; i++) { const o = new H(i, i === 2999 ? 'str' : undefined); if (i % 1000 === 999) hs += o.u; }
+        log.push(hs);
+        // A base class with fields only, and a field holding another fresh object.
+        class P { a = 1; b = { c: 2 }; d = this.a + 1; }
+        let ps = 0;
+        for (let i = 0; i < 3000; i++) { const o = new P(); ps = (ps + o.a + o.b.c + o.d) | 0; }
+        log.push(ps);
+        // A field the prototype later makes non-writable, and a key change mid-run.
+        class Q extends A { u = 5; constructor(x) { super(x); } }
+        let qs = 0;
+        for (let i = 0; i < 3000; i++) {
+          if (i === 2000) Object.defineProperty(A.prototype, 'u', { value: 9, writable: false, configurable: true });
+          const o = new Q(i); qs = (qs + o.u) | 0;
+        }
+        log.push(qs);
+        console.log(log.join('|'));
+    "#;
+    same_everywhere(
+        source,
+        "9015000|9015900|0|true|x,y,a,b,c,d,e,f,g,h,k,m,n,p,q|4624500|1999|4|x,y,u|RangeError|TypeError|11str|15000|15000\n",
+    );
+}
+
+#[test]
 fn switch_dispatch() {
     let source = r#"
         const log = [];

@@ -5484,6 +5484,27 @@ impl JitProto {
         // `baked`).
         let mut prefix_at: Vec<Option<poly::Prefix>> = alloc::vec![None; keys.len()];
         for (pc, op) in ops.iter().enumerate() {
+            // A define's settled add (a class field's, which a fresh chain
+            // makes inline: `recv_cache::fresh_adds`), compiled in like a
+            // write site's below.
+            if let GenericOp::InitProp {
+                site, plain: true, ..
+            } = *op
+            {
+                let site = site as usize;
+                if recv_cache::init_fresh_enabled()
+                    && let (Some(Some(w)), Some(key), Some(slot)) =
+                        (warm.get(pc), keys.get(site), add_at.get_mut(site))
+                    && w.by_add
+                    && w.hits >= 4
+                    && w.shape.lookup(key) == Some(w.slot)
+                    && let Some(b) = props::BakedAdd::of(&w.shape, w.slot)
+                {
+                    *slot = Some(b);
+                    baked.push(alloc::rc::Rc::clone(&w.shape));
+                }
+                continue;
+            }
             let (site, write) = match *op {
                 GenericOp::GetProp { site, .. } => (site as usize, false),
                 GenericOp::SetProp { site, .. } => (site as usize, true),
@@ -10772,16 +10793,30 @@ impl JitFunction {
         // the first can make at once (`X64Assembler::p_add_fresh_run`).
         // A fresh add's compiled-in transition, when its site qualifies (as
         // the emitter's `fresh` test below).
+        // (A fresh chain's define, `GenericOp::InitProp`, needs no method
+        // site: it never consults the prototype chain.)
         let add_of = |q: usize| {
-            let GenericOp::SetProp { site, .. } = ops[q] else {
-                return None;
+            let (site, set) = match ops[q] {
+                GenericOp::SetProp { site, .. } => (site, true),
+                GenericOp::InitProp {
+                    site, plain: true, ..
+                } if recv_cache::init_fresh_enabled() => (site, false),
+                _ => return None,
             };
             let s = sites.get(site as usize)?;
             s.add.filter(|b| {
                 s.baked.is_none()
-                    && !s.method_ptr.is_null()
+                    && (!set || !s.method_ptr.is_null())
                     && (b.slot < crate::object::FAR_FROM as u32 || props::far_adds_enabled())
             })
+        };
+        // The method site whose prototype-chain proof a fresh chain's add
+        // needs (`None` for a define, which needs none).
+        let chain_site = |q: usize| match ops[q] {
+            GenericOp::SetProp { site, .. } => {
+                Some(sites.get(site as usize).map(|s| s.method_ptr.cast_const()))
+            }
+            _ => None,
         };
         // Per first add of a fresh chain whose guard's way may hold the
         // object, the chain's adds that take the fast path after it (each
@@ -10832,7 +10867,9 @@ impl JitFunction {
                 let n = c
                     .iter()
                     .enumerate()
-                    .take_while(|&(k, &q)| q == c[0] + k)
+                    .take_while(|&(k, &q)| {
+                        q == c[0] + k && matches!(ops[q], GenericOp::SetProp { .. })
+                    })
                     .count();
                 (n >= 2).then(|| c[..n].to_vec())
             })
@@ -13972,10 +14009,9 @@ impl JitFunction {
                         let mut chain_sites = Vec::with_capacity(chain.len());
                         let mut max_slot = 0;
                         for &q in chain {
-                            let GenericOp::SetProp { site: qs, .. } = ops[q] else {
-                                return None;
-                            };
-                            chain_sites.push(sites.get(qs as usize)?.method_ptr.cast_const());
+                            if let Some(m) = chain_site(q) {
+                                chain_sites.push(m?);
+                            }
                             max_slot = max_slot.max(add_of(q)?.slot);
                         }
                         Some((chain_sites, max_slot, run, moves, end))
@@ -15315,6 +15351,67 @@ impl JitFunction {
                     let s = sites.get(site as usize)?;
                     let helper = a.new_label();
                     let done = a.new_label();
+                    // A class field's define on the object an inlined `new`
+                    // just allocated (`recv_cache::fresh_adds`), while its
+                    // guard's way still holds it: the chain's add, as a
+                    // `SetProp`'s below but with no prototype chain to
+                    // check. Everything else is the ordinary define.
+                    let fresh = fresh_add[op_idx].and_then(|f| {
+                        let b = add_of(op_idx)?;
+                        let g = rc.sites[f.guard]?;
+                        let ok = g.family == recv_cache::Family::Obj
+                            && !shape_ways.contains(&g.way)
+                            && match f.prev {
+                                None => f.k == 0,
+                                Some(q) => fresh_to[q] == Some(b.from),
+                            };
+                        ok.then_some((b, g.way, f.k))
+                    });
+                    let fresh_done = a.new_label();
+                    if let Some((b, w, k)) = fresh {
+                        let first = k == 0;
+                        let regular = a.new_label();
+                        let _ = num.operand_xmm(&mut a, op_idx, val, false);
+                        a.load_rax(disp(obj));
+                        a.g_cmp_mem(call_seq::r::RAX, call_seq::r::RBP, rc_key(w));
+                        a.jne(regular);
+                        a.g_load(call_seq::r::RCX, call_seq::r::RBP, rc_cell(w));
+                        let chain = fresh_chain[op_idx].as_ref().filter(|_| first);
+                        if let Some(chain) = chain {
+                            let mut chain_sites = Vec::with_capacity(chain.len());
+                            let mut max_slot = 0;
+                            for &q in chain {
+                                if let Some(m) = chain_site(q) {
+                                    chain_sites.push(m?);
+                                }
+                                max_slot = max_slot.max(add_of(q)?.slot);
+                            }
+                            a.p_add_fresh_prelude(
+                                &layout,
+                                helpers.call_layout.realm,
+                                &chain_sites,
+                                max_slot,
+                                regular,
+                            );
+                        }
+                        let proven = if first {
+                            chain.is_some()
+                        } else {
+                            fresh_proven[op_idx]
+                        };
+                        a.p_add_fresh(
+                            &layout,
+                            helpers.call_layout.realm,
+                            core::ptr::null(),
+                            b,
+                            (first, proven, k),
+                            (disp(val), num.is_number_at(op_idx, val)),
+                            regular,
+                        );
+                        a.jmp(fresh_done);
+                        a.bind(regular);
+                        fresh_to[op_idx] = Some(b.to);
+                    }
                     if plain && fresh_init.get(op_idx).copied().unwrap_or(false) {
                         // A fresh literal's own property: no receiver walk.
                         a.p_init_prop_fresh(
@@ -15349,6 +15446,12 @@ impl JitFunction {
                     a.call_rax();
                     throw_check!();
                     a.bind(done);
+                    // Off a fresh add's fast path: the chain's later adds
+                    // must not take theirs.
+                    if let Some((_, w, _)) = fresh {
+                        a.store_empty(rc_key(w));
+                    }
+                    a.bind(fresh_done);
                     // An add: maybe to an object a layout-proving way holds.
                     for &w in &shape_ways {
                         a.store_empty(rc_key(w));
@@ -18667,11 +18770,9 @@ impl JitFunction {
                             let mut chain_sites = Vec::with_capacity(chain.len());
                             let mut max_slot = 0;
                             for &q in chain {
-                                let GenericOp::SetProp { site: qs, .. } = ops[q] else {
-                                    return None;
-                                };
-                                let si_q = sites.get(qs as usize)?;
-                                chain_sites.push(si_q.method_ptr.cast_const());
+                                if let Some(m) = chain_site(q) {
+                                    chain_sites.push(m?);
+                                }
                                 max_slot = max_slot.max(add_of(q)?.slot);
                             }
                             // (Run-proved in a speculative loop's fast

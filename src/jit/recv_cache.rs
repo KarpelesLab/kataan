@@ -328,6 +328,15 @@ pub(super) fn fresh_inits(
     out
 }
 
+/// Whether a fresh-object add chain ([`fresh_adds`]) takes in a class
+/// field's define (`GenericOp::InitProp`) and goes on through the guard of
+/// an inlined call that allocates nothing (the field initializer's): unless
+/// `KATAAN_JIT_INITFRESH=0`. Read once per process.
+pub(super) fn init_fresh_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_INITFRESH").is_none_or(|v| v != "0"))
+}
+
 /// One `SetProp` of a **fresh-object add chain** ([`fresh_adds`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FreshAdd {
@@ -412,6 +421,28 @@ pub(super) fn fresh_adds(
                 Some(GenericOp::Interp { .. }) => is_super_call(bytecode, call as usize),
                 _ => false,
             };
+            // (A call that allocates nothing — a class's field
+            // initializer — leaves the chain going when it names none of
+            // its registers: its guard runs no Rust code, its miss takes
+            // the fallback call (a branch target, which ends the chain, and
+            // a call, which empties the way), and its body reaches the
+            // object only through the registers this follows.)
+            let through = !allocates
+                && init_fresh_enabled()
+                && cur.as_ref().is_some_and(|(_, ts, _, _)| {
+                    bytecode.get(i).is_some_and(|b| {
+                        let names = core::cell::Cell::new(false);
+                        crate::bytecode::op_for_each_reg(b, &|r| {
+                            if ts.contains(&r) {
+                                names.set(true);
+                            }
+                        });
+                        !names.get()
+                    })
+                });
+            if through {
+                continue;
+            }
             cur = if allocates {
                 n_caps
                     .checked_sub(1)
@@ -432,6 +463,21 @@ pub(super) fn fresh_adds(
                 cur = Some((g, ts, k + 1, Some(i)));
                 continue;
             }
+            // (A define — a class field's — adds as a `SetProp` does, but
+            // for the prototype chain, which it never consults.)
+            (
+                GenericOp::InitProp {
+                    obj,
+                    val,
+                    plain: true,
+                    ..
+                },
+                _,
+            ) if init_fresh_enabled() && is_t(obj) && !is_t(val) => {
+                out[i] = Some(FreshAdd { guard: g, k, prev });
+                cur = Some((g, ts, k + 1, Some(i)));
+                continue;
+            }
             (GenericOp::Move { dst, src }, _) => {
                 if is_t(src) {
                     if !ts.contains(&dst) {
@@ -442,6 +488,12 @@ pub(super) fn fresh_adds(
                 }
             }
             (GenericOp::CheckTdz { .. } | GenericOp::InlineLeave, _) => {}
+            // (A constant overwriting a copy — a later inlined body reusing
+            // the register — only drops that copy.)
+            (_, Some(Op::LoadConst { dst, .. })) if init_fresh_enabled() => {
+                let d = *dst;
+                ts.retain(|&x| x != d);
+            }
             (GenericOp::Jump { target: t }, _) if t > i && t <= n => {
                 snap[t] = Some((g, ts, k, prev));
                 continue;
