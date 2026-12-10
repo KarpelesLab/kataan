@@ -4897,7 +4897,15 @@ pub(crate) fn jit_helper_call_method(
                     }
                 };
             }
-        } else if ctx.host.is_some() && key != "caller" && host_method_direct_on() {
+        } else if ctx.host.is_some()
+            && key != "caller"
+            && host_method_direct_on()
+            // (A module namespace's method is the interpreter arm's: its
+            // `[[Get]]`, which may evaluate a deferred module, then the call.)
+            && !recv_val
+                .as_handle()
+                .is_some_and(|h| ctx.realm.is_host_exotic(Handle::from_raw(h)))
+        {
             // Not a VM function: the interpreter arm's other steps (`Math.f`,
             // an array higher-order built-in over a VM callback, then the
             // host's method call), without setting up a one-op frame.

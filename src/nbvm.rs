@@ -3205,7 +3205,10 @@ fn proto_owns_key(realm: &Realm, h: Handle, key: &str) -> bool {
 fn vm_method_of(ctx: &Ctx, recv: NanBox, key: &str) -> Option<NanBox> {
     let mut cur = recv.as_handle().map(Handle::from_raw);
     while let Some(c) = cur {
+        // (A host-exotic object — a module namespace — has a `[[Get]]` of
+        // its own: a live binding read, a deferred namespace's evaluation.)
         if ctx.realm.proxy_at(c).is_some()
+            || ctx.realm.is_host_exotic(c)
             || ctx.realm.accessor(c, key).is_some()
             || (key == "prototype" && ctx.realm.fn_owes_proto(c))
         {
@@ -13296,6 +13299,41 @@ fn run_frame_at_ic(
                         Some(c) => Some(c),
                         None => vm_method_of_cached(ctx, recv_val, key, site_cache!(site)),
                     };
+                    // A module namespace's method: its `[[Get]]` (a live
+                    // binding; a deferred namespace's evaluation, which may
+                    // collect, this frame's registers published), then the
+                    // call, as `Op::CallWithMethod` makes them.
+                    if method.is_none()
+                        && recv_val
+                            .as_handle()
+                            .is_some_and(|h| ctx.realm.is_host_exotic(Handle::from_raw(h)))
+                    {
+                        let got = vm_get_prop(
+                            ctx,
+                            funcs,
+                            recv_val,
+                            key,
+                            &mut PropertyCache::default(),
+                            Some(regs),
+                        )
+                        .and_then(|f| {
+                            call_got_method(
+                                ctx,
+                                funcs,
+                                regs,
+                                f,
+                                recv_val,
+                                key,
+                                args,
+                                site_cache!(site),
+                            )
+                        });
+                        match got {
+                            Ok(ret) => regs[*dst as usize] = ret,
+                            Err(e) => handle_throw!(e),
+                        }
+                        continue;
+                    }
                     let outcome = match method {
                         Some(closure) => {
                             // The callee feedback the machine-code tier inlines
