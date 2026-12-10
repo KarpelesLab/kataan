@@ -2242,11 +2242,9 @@ against its marks, a minor one through the slots noted since), and a full
 collection's ephemeron step reads which realms have a function marked
 (`gc::LiveSet::created_fns`). A context's built-ins now report its own
 `%Function.prototype%` from any realm (they reported the running realm's).
-Still main-realm only: the array-iteration, species and spread memos
-(`plain_array_root_proto` publishes to compiled code, which tests the
-first realm's arrays), the RegExp, Promise and generator default records,
-and compiled code's inline closure allocation (a context's closure is made
-by the helper, which now inserts nothing). Test:
+(The array-iteration and spread memos, the RegExp, Promise and generator
+records followed: "A created realm's own fast-path records" below; still
+main-realm only: compiled code's inline closure allocation.) Test:
 `host_vm::vm_realm_default_protos`. **Calls across realms (2026-12-10):** a
 compiled call of another realm's compiled function no longer takes the
 general call (`call_with`): `call_compiled_with` finds its body in the
@@ -2261,11 +2259,42 @@ template (2026-12-10):** every created realm (`vm.createContext`,
 `ShadowRealm`, `$262.createRealm`, a cooperative agent) is a copy of a
 pristine realm the interpreter builds on its first one
 (`nbexec::realm_template`), not a fresh run of `install_globals`; see
-§5.1. **Still open:** the cross-realm call is
-still ~2,400 instructions (entering and leaving the realm ~1,000 of them:
-the 13 intrinsic slots and the global scope swapped, both epochs switched
-and recorded, a guard pushed); inline closure allocation in a created
-realm. (A user CommonJS module `require`d
+§5.1. **A created realm's own fast-path records (2026-12-11):** what
+ran only while the main realm did now runs in a created realm on that
+realm's own records. *Closures* owe their `prototype` there too
+(`Realm::defer_vm_fn_prototype`; `RealmDefaults::object_proto` names the
+realm's `%Object.prototype%`, which the owed object gets whichever realm
+runs when it is made), are noted in the per-slot table once and without a
+host round trip, and the interpreter's `BindThis` binds a sloppy call's
+`undefined` to the running realm's global `this` value without the host.
+*RegExps and promises:* each created realm records its
+`%RegExp.prototype%` and `%Promise.prototype%`
+(`RealmDefaults::regexp_proto` / `promise_proto`); its RegExp is noted in
+the per-slot table (a `Cell::RegExp` has no byte to spare; `GetFunctionRealm`
+skips RegExps), its promise carries `PromiseState::realm_tag`, so neither
+inserts a side-table link and a live one keeps its realm alive; the VM
+makes its regex literals, the host's RegExp protocol proof
+(`regexp_pristine`) and the VM's mirror of it serve the running realm (the
+mirror names the realm it was proved in), `%RegExp%` and the `Promise`
+intrinsics are recorded per realm (`CreatedRealm::regexp_ctor`,
+`promise_intrinsics`), and the string RegExp ops, `Promise.resolve`,
+`await` of a settled promise and the batch resumptions run there.
+*Generators:* the lazily built `%GeneratorPrototype%` (and async
+generator / `%AsyncIteratorPrototype%`) methods are noted as the realm's
+that built them (`Interp::note_lazy_builtin`): they were the main
+realm's, so a context's every `next()` entered the main realm and back,
+threw the main realm's `TypeError`, and reported the main realm's
+`%Function.prototype%` (Node: the context's); the direct resumptions run
+for a generator and a `next` of the running realm. *Array iteration and
+spreads:* the open published to compiled code (`Realm::array_iter_jit`)
+describes the running realm's arrays — each realm keeps its own across
+switches (`array_iter_jits`) — and compiled code compares an array's
+record byte with the running realm's tag (`p_cmp_realm_tag`, a read of
+`Realm::jit_array_tag`) at `for-of`, spread-call and destructuring sites
+where it compared with the main realm's constant (the only codegen
+change, x86-64; the aarch64 backend leaves these ops to helpers). Measured
+and still open: §5.1. Test: `host_vm::vm_realm_records`. (A user CommonJS
+module `require`d
 from a function is no nested run — its wrapper is an ordinary VM call — and
 already collected: a module allocating 4M objects required from an async
 function peaks at ~19 MB RSS, as when run directly.)
@@ -4749,12 +4778,61 @@ materialize-on-read hook in every global read path, scope and object,
 for at most a third of a copy (~0.5 M instructions, ~120 KB a context).
 Left open: the copy took the larger share at a fraction of the risk.
 
-**Still open:** a cheaper cross-realm call still (entering
-and leaving the realm is ~1,000 of its ~2,400 instructions: 13 intrinsic
-slots and the global scope swapped, both epochs switched and recorded, a
-guard pushed and popped); inline closure allocation, the array-iteration /
-species / spread memos and the RegExp, Promise and generator records in a
-created realm.
+**A created realm's own fast-path records (2026-12-11)** (§4.0, same
+heading): each workload run as a function body inside a context
+(`vm.runInContext('(function(){…})()', vm.createContext({console}))`)
+and the same body as a main-realm script, callgrind instructions
+(release, x86-64). The context's numbers include ~55 M of setup
+(`require('node:vm')`, the template build and the copy: an empty body
+counts 60.07 M in a context, 5.04 M in the main realm):
+
+| workload (function body) | context, before | context, after | main realm |
+|---|---:|---:|---:|
+| closures: two made and called per iteration (300k) | 747.4 M | 600.3 M | 239.3 M |
+| `for-of` over a 100-element array (20k) | 140.4 M | 131.7 M | 54.2 M |
+| spreads: `[...a, k]`, `f(...a)`, `Math.max(...a)` (200k) | 1,952.3 M | 1,351.5 M | 1,243.6 M |
+| RegExp `exec`, `replace(/\d/g)`, `split(/,/)` (100k) | 6,030.1 M | 1,260.2 M | 1,146.7 M |
+| `async`/`await` of an async call (100k) | 740.9 M | 378.6 M | 321.2 M |
+| generators: `for-of` over `g(10)` (20k) | 1,539.8 M | 384.9 M | 265.2 M |
+| main code calling a context's function, 3M bare calls | 7,365 M (2,455 a call) | 6,732 M (2,244 a call) | 0.075 G |
+| `kataan run empty.js` | 5.04 M | 5.03 M | |
+
+Net of the setup, a context's RegExp, async and generator bodies are now
+within 5–30% of the main realm's (they were 5x, 2.2x and 5.6x). What is
+left: *closures* — compiled code's inline closure allocation still runs
+in the main realm only (a context's closure is made by the op's helper,
+~2.5x): it would have to note the closure in the per-slot realm table
+(`Realm::created_fns`, a byte store and a push onto the young list the
+minor collections prune) — a store, not a record read, so left for a
+change to where a closure's realm is kept (a byte in `Cell::VmFunction`
+that `fn_realm_no` and the collections' liveness step read); *`for-of`*
+— the body's own loop is as fast; the difference is the dead-realm poll
+compiled loops make every 32 back-edges once a realm exists
+(`REALM_POLL_INTERVAL`: `jit_helper_backedge` and `wants_recompile`, ~18 M
+of it). *Calls across realms:* a realm's intrinsics snapshot now carries a
+stamp (`RealmIntrinsics::stamp`, minted by every intrinsic-slot setter
+from a process-wide counter), so `restore_intrinsics` tells the record a
+realm last ran with by the stamp instead of comparing 12 slots (~120
+instructions a switch); entering moves the caller's scopes into the guard
+instead of cloning them; the global binding epoch's two records take one
+bounds check. A pointer swap of a realm record was measured and not
+made: copying the 12 slots is ~40 of a switch's ~400 instructions, while
+every allocation and compiled code read the slots at fixed offsets of the
+realm (a record pointer would add a load to each). A cross-realm call is
+still ~2,240 instructions: of them entering and leaving the realm ~800
+(`restore_intrinsics` ~136 twice with `set_running_realm`, the guard and
+its snapshot ~200, the two epoch switches ~150), the rest the helper
+call itself (`call_compiled_with` found through the host's newest table,
+the native entry), which a compiled call site of another realm's callee
+— entering the realm in line — would remove.
+(Also found on the way: `realm::tests::minor_collections_prune_only_the_young_owing_closures`
+failed under `KATAAN_GC_VERIFY=panic` on a verification false positive,
+not a collector bug: the verification mode's record of swept handles
+outlived the compaction that dropped their slots, and a slot pushed
+after it at generation `0` took a recorded handle's bits. The records
+now end with the compaction (`Heap::compact_to`); regression test
+`heap::tests::gc_verify_records_end_with_the_compaction_that_drops_their_slots`,
+in the `--lib gc` filter.)
 
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
