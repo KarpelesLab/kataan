@@ -103,12 +103,13 @@ const SKIP_GLOBALS = new Set([
 
 // Symbol-keyed properties compared: the well-known and registry symbols.
 // Node's private `Symbol(kFoo)` keys are internals.
+// (Well-known names first: Node 22 defines `Symbol.dispose` as
+// `Symbol.for('nodejs.dispose')`, engines with the proposal natively.)
 function symbolLabel(sym) {
-  const d = sym.description;
-  if (Symbol.keyFor(sym) !== undefined) return '[Symbol.for(' + d + ')]';
   for (const k of Object.getOwnPropertyNames(Symbol)) {
     if (Symbol[k] === sym) return '[Symbol.' + k + ']';
   }
+  if (Symbol.keyFor(sym) !== undefined) return '[Symbol.for(' + sym.description + ')]';
   return null;
 }
 
@@ -313,6 +314,16 @@ for (const name of ECMASCRIPT) {
   const asyncIterProto = Object.getPrototypeOf(Object.getPrototypeOf(
     Object.getPrototypeOf((async function* () {})())));
   if (!seen.has(asyncIterProto)) seen.set(asyncIterProto, 'AsyncIterator.prototype');
+  const generatorFn = Object.getPrototypeOf(function* () {});
+  const asyncGeneratorFn = Object.getPrototypeOf(async function* () {});
+  const intrinsics = [
+    [generatorFn, 'GeneratorFunction.prototype'],
+    [generatorFn.prototype, 'Generator.prototype'],
+    [asyncGeneratorFn, 'AsyncGeneratorFunction.prototype'],
+    [asyncGeneratorFn.prototype, 'AsyncGenerator.prototype'],
+    [Object.getPrototypeOf(async function () {}), 'AsyncFunction.prototype'],
+  ];
+  for (const [v, name] of intrinsics) if (!seen.has(v)) seen.set(v, name);
 }
 
 // Roots: the global object's properties (named bare: `process`, `Buffer`),

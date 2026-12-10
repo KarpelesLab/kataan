@@ -81,7 +81,7 @@ pub type LazyLib = (&'static str, &'static str, &'static [&'static str], bool);
 
 /// The lazy modules (see the module docs). A test checks each export list
 /// against what the module returns.
-pub const LAZY: [LazyLib; 40] = [
+pub const LAZY: [LazyLib; 41] = [
     (
         "string_decoder",
         STRING_DECODER_JS,
@@ -764,6 +764,56 @@ pub const LAZY: [LazyLib; 40] = [
         false,
     ),
     ("v8", include_str!("js/v8.js"), V8_EXPORTS, false),
+    // (Completes the eager native `util`: src/host/node.rs.)
+    ("util", include_str!("js/util.js"), UTIL_EXPORTS, false),
+];
+
+/// The export names of `node:util`.
+const UTIL_EXPORTS: &[&str] = &[
+    "MIMEParams",
+    "MIMEType",
+    "TextDecoder",
+    "TextEncoder",
+    "aborted",
+    "callbackify",
+    "debug",
+    "debuglog",
+    "deprecate",
+    "format",
+    "formatWithOptions",
+    "getCallSite",
+    "getCallSites",
+    "getSystemErrorMap",
+    "getSystemErrorMessage",
+    "getSystemErrorName",
+    "inherits",
+    "inspect",
+    "isArray",
+    "isBoolean",
+    "isBuffer",
+    "isDate",
+    "isDeepStrictEqual",
+    "isError",
+    "isFunction",
+    "isNull",
+    "isNullOrUndefined",
+    "isNumber",
+    "isObject",
+    "isPrimitive",
+    "isRegExp",
+    "isString",
+    "isSymbol",
+    "isUndefined",
+    "log",
+    "parseArgs",
+    "parseEnv",
+    "promisify",
+    "stripVTControlCharacters",
+    "styleText",
+    "toUSVString",
+    "transferableAbortController",
+    "transferableAbortSignal",
+    "types",
 ];
 
 /// The export names of `node:console` (the global `console`'s keys).
@@ -1102,6 +1152,14 @@ pub fn install(interp: &mut Interp) -> NanBox {
         super::wasi::install(interp, crate::heap::Handle::from_raw(h));
     }
     let g = interp.global_object().expect("global object");
+    // The native half of `node:util` (src/host/node.rs), which `js/util.js`
+    // completes.
+    if let (Some(h), Some(u)) = (
+        host.as_handle().map(crate::heap::Handle::from_raw),
+        interp.realm().get_property(g, "util"),
+    ) {
+        interp.realm_mut().set_hidden_property(h, "nativeUtil", u);
+    }
     interp.realm_mut().set_property(g, "__kataan_lib", lib);
     interp
         .realm_mut()

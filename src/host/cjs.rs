@@ -308,27 +308,30 @@ if (g.util) {
   var ut = g.util.types;
   if (ut && !ut.isKeyObject) {
     // (By class: `node:crypto` loads only to answer for an object.)
-    ut.isKeyObject = function isKeyObject(v) {
+    // (Read-only and enumerable, as Node's.)
+    defProp(ut, "isKeyObject", { enumerable: true, configurable: true, value: function (v) {
       if (v === null || typeof v !== "object") return false;
       var c = lib.crypto;
       return !!(c && typeof c.KeyObject === "function" && v instanceof c.KeyObject);
-    };
-    ut.isCryptoKey = function isCryptoKey(v) {
+    } });
+    defProp(ut, "isCryptoKey", { enumerable: true, configurable: true, value: function (v) {
       if (v === null || typeof v !== "object") return false;
       var C = g.CryptoKey;
       return typeof C === "function" && v instanceof C;
-    };
+    } });
+    defProp(ut, "isArrayBufferView", { enumerable: true, writable: true, configurable: true, value: g.ArrayBuffer.isView });
   }
   addBuiltin("util/types", ut);
   // `sys`: `util`, with Node's runtime deprecation warning on its first load.
   defProp(builtins, "sys", { configurable: true, enumerable: true, get: function () {
-    defProp(builtins, "sys", { value: g.util, writable: true, configurable: true, enumerable: true });
+    var u = builtin("util");
+    defProp(builtins, "sys", { value: u, writable: true, configurable: true, enumerable: true });
     if (g.process && typeof g.process.emitWarning === "function") {
       g.process.emitWarning("sys is deprecated. Use util instead.", "DeprecationWarning", "DEP0025");
     }
-    return g.util;
+    return u;
   } });
-  hAdd("sys", keys(g.util));
+  hAdd("sys", (h.lazy && h.lazy.util) || keys(g.util));
 }
 // (`Blob` is read on use: the CLI installs it on first use, `crate::host::lazy`.)
 if (g.Buffer) {

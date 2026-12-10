@@ -1607,7 +1607,7 @@
     var ctx = makeContext(opts, legacy.length > 0 ? legacy : undefined);
     return formatValue(ctx, value, 0);
   }
-  defineProp(inspect, 'custom', { value: customSymbol, enumerable: false, writable: false, configurable: false });
+  defineProp(inspect, 'custom', { value: customSymbol, enumerable: true, writable: true, configurable: true });
   defineProp(inspect, 'defaultOptions', {
     get: function () { return defaultOptions; },
     set: function (options) {
@@ -1618,7 +1618,7 @@
       var ks = ObjectKeys(options);
       for (var i = 0; i < ks.length; i++) defaultOptions[ks[i]] = options[ks[i]];
     },
-    enumerable: true,
+    enumerable: false,
     configurable: true,
   });
   inspect.colors = colors;
