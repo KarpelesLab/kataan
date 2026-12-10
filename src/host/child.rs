@@ -30,7 +30,7 @@ use crate::heap::Handle;
 use crate::nanbox::NanBox;
 use crate::nbexec::{Ctx, Interp, Serialized};
 use alloc::boxed::Box;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use std::collections::HashMap;
@@ -714,44 +714,56 @@ fn exec_path(cx: &mut Ctx<'_>, _args: &[NanBox]) -> Result<NanBox, NanBox> {
 }
 
 /// `childKill(pid, signal)` — sends `signal` (a name such as `"SIGTERM"`, or
-/// a number) to process `pid`; returns whether it was delivered.
+/// a number) to process `pid`; returns `0`, or `[errno, code]` when it could
+/// not be sent (an unknown name is `EINVAL`).
 fn child_kill(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let pid = cx.to_number(arg(args, 0))?;
     let sig = arg(args, 1);
-    let sig = if sig.is_undefined() || sig.is_null() {
-        "TERM".to_string()
+    let num = if sig.is_undefined() || sig.is_null() {
+        super::signals::number("SIGTERM")
+    } else if sig.is_number() {
+        let n = cx.to_number(sig)?;
+        (n.fract() == 0.0 && (0.0..=f64::from(i32::MAX)).contains(&n)).then_some(n as i32)
     } else {
         let s = cx.to_string(sig)?;
-        s.strip_prefix("SIG").map_or(s.clone(), ToString::to_string)
+        super::signals::number(&s)
     };
-    if !(pid >= 1.0 && pid.fract() == 0.0) {
-        return Ok(NanBox::boolean(false));
+    let res = match num {
+        Some(num) if pid >= 1.0 && pid.fract() == 0.0 && pid <= f64::from(i32::MAX) => {
+            child_signal(pid as i32, num)
+        }
+        _ => Err((if cfg!(windows) { -4071 } else { -22 }, "EINVAL")),
+    };
+    Ok(match res {
+        Ok(()) => NanBox::number(0.0),
+        Err((errno, code)) => {
+            let c = cx.string(code);
+            cx.new_array(alloc::vec![NanBox::number(f64::from(errno)), c])
+        }
+    })
+}
+
+/// Sends signal `num` to child `pid`: `kill(2)` on Unix.
+#[cfg(not(windows))]
+fn child_signal(pid: i32, num: i32) -> Result<(), (i32, &'static str)> {
+    super::signals::kill(pid, num)
+}
+
+/// Windows has no signals: signal 0 checks the child exists, and any other
+/// ends it with its process tree (`taskkill`).
+#[cfg(windows)]
+fn child_signal(pid: i32, num: i32) -> Result<(), (i32, &'static str)> {
+    if num == 0 {
+        return super::signals::kill(pid, 0);
     }
-    // Without libc (and with no `unsafe`), the portable route to kill(2) on
-    // Unix is the `kill` utility.
-    #[cfg(unix)]
-    let ok = Command::new("kill")
-        .arg("-s")
-        .arg(&sig)
-        .arg(alloc::format!("{}", pid as u64))
+    let ok = Command::new("taskkill")
+        .args(["/PID", &alloc::format!("{pid}"), "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
-    // Windows has no signals: any of them ends the process (`taskkill`).
-    #[cfg(not(unix))]
-    let ok = {
-        let _ = sig;
-        Command::new("taskkill")
-            .args(["/PID", &alloc::format!("{}", pid as u64), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    };
-    Ok(NanBox::boolean(ok))
+    if ok { Ok(()) } else { Err((-4040, "ESRCH")) }
 }
 
 /// Adds the asynchronous child-process primitives to the host object `h`.

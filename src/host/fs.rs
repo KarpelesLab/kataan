@@ -1960,21 +1960,11 @@ fn p_spawn(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 
 #[cfg(unix)]
 pub(super) fn signal_name(n: i32) -> String {
-    let name = match n {
-        1 => "SIGHUP",
-        2 => "SIGINT",
-        3 => "SIGQUIT",
-        4 => "SIGILL",
-        6 => "SIGABRT",
-        8 => "SIGFPE",
-        9 => "SIGKILL",
-        11 => "SIGSEGV",
-        13 => "SIGPIPE",
-        14 => "SIGALRM",
-        15 => "SIGTERM",
-        _ => return alloc::format!("SIG{n}"),
-    };
-    name.to_string()
+    // (The first name a number has: `SIGABRT` before `SIGIOT`.)
+    super::osconst::signals()
+        .into_iter()
+        .find(|&(_, v)| v == n)
+        .map_or_else(|| alloc::format!("SIG{n}"), |(name, _)| name.to_string())
 }
 
 // ------------------------------------------------------------- watchers

@@ -133,12 +133,38 @@ function ChildProcess() {
 }
 Object.setPrototypeOf(ChildProcess.prototype, EE.prototype);
 Object.setPrototypeOf(ChildProcess, EE);
+// A signal name, or a number some signal has; else ERR_UNKNOWN_SIGNAL.
+function validSignal(sig) {
+  var table = typeof h.signalTable === "function" ? h.signalTable() : null;
+  if (table) {
+    if (typeof sig === "number" && sig === (sig | 0)) {
+      for (var k in table) if (table[k] === sig) return sig;
+    } else if (typeof sig === "string" && Object.prototype.hasOwnProperty.call(table, sig.toUpperCase())) {
+      return sig.toUpperCase();
+    }
+  } else if (sig !== undefined) {
+    return sig;
+  }
+  var e = new TypeError("Unknown signal: " + String(sig));
+  e.code = "ERR_UNKNOWN_SIGNAL";
+  throw e;
+}
 ChildProcess.prototype.kill = function kill(sig) {
+  var signal = sig === 0 ? 0 : validSignal(sig === undefined ? "SIGTERM" : sig);
   if (this.pid === undefined || this.exitCode !== null || this.signalCode !== null) return false;
-  if (sig === 0) return h.childKill(this.pid, 0);
-  var ok = h.childKill(this.pid, sig === undefined ? "SIGTERM" : sig);
-  if (ok) this.killed = true;
-  return ok;
+  var err = h.childKill(this.pid, signal);
+  if (err === 0) {
+    this.killed = true;
+    return true;
+  }
+  if (err[1] === "ESRCH") return false; // already gone
+  var ke = new Error("kill " + err[1]);
+  ke.errno = err[0];
+  ke.code = err[1];
+  ke.syscall = "kill";
+  if (err[1] === "EINVAL" || err[1] === "ENOSYS") throw ke;
+  this.emit("error", ke);
+  return false;
 };
 ChildProcess.prototype.ref = function ref() { if (this._id !== null) h.refSource(this._id, true); };
 ChildProcess.prototype.unref = function unref() { if (this._id !== null) h.refSource(this._id, false); };
