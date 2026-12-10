@@ -399,7 +399,7 @@ fn can_open_array(realm: &mut Realm, v: NanBox) -> bool {
     {
         // For a plain array of the running realm (the arrays compiled code
         // tests by its tag), publish the open to compiled code.
-        if ok && root.is_some() && realm.array_tag_is_running(h) {
+        if ok && root.is_some() && (!realm.in_created_realm || realm.array_tag_is_running(h)) {
             publish_open(realm, f, n);
         }
         return ok;

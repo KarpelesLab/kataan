@@ -1907,17 +1907,13 @@ impl Realm {
     /// links a RegExp: in a single-realm run the first such prototype becomes
     /// the default every unlinked promise reports, so making a promise inserts
     /// no side-table entry.
+    #[inline]
     pub fn link_promise_proto(&mut self, h: Handle, proto: Handle) {
-        // A created realm's own `%Promise.prototype%`: the cell carries the
-        // realm's tag (see `realm_defaults`).
         if self.in_created_realm {
-            if let Some(t) = self.running_defaults_tag(|d| d.promise_proto == Some(proto))
-                && let Some(Cell::Promise(s)) = self.heap.get_mut(h)
-            {
-                s.realm_tag = t;
-                return;
-            }
-        } else if matches!(self.heap.get(h), Some(Cell::Promise(_))) {
+            self.link_created_promise_proto(h, proto);
+            return;
+        }
+        if matches!(self.heap.get(h), Some(Cell::Promise(_))) {
             match self.promise_default_proto {
                 None => {
                     crate::object::bump_proto_epoch();
@@ -1936,6 +1932,20 @@ impl Realm {
     /// becomes the default every unlinked RegExp reports, so no entry is made
     /// for it (as [`link_vm_fn_proto`](Self::link_vm_fn_proto) does for
     /// closures); any other link is recorded explicitly.
+    /// [`link_promise_proto`](Self::link_promise_proto) in a created realm:
+    /// its own `%Promise.prototype%` is the cell's tag (see
+    /// `realm_defaults`), anything else an explicit link.
+    #[inline(never)]
+    fn link_created_promise_proto(&mut self, h: Handle, proto: Handle) {
+        if let Some(t) = self.running_defaults_tag(|d| d.promise_proto == Some(proto))
+            && let Some(Cell::Promise(s)) = self.heap.get_mut(h)
+        {
+            s.realm_tag = t;
+            return;
+        }
+        self.set_native_proto(h, proto);
+    }
+
     pub fn link_regexp_proto(&mut self, h: Handle, proto: Handle) {
         // A created realm's own `%RegExp.prototype%`: the cell carries the
         // realm's tag (see `realm_defaults`).
