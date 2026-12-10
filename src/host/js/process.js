@@ -47,7 +47,7 @@ function stdioStream(fd, write) {
   // A terminal's size follows SIGWINCH (`'resize'`), as in Node.
   if (s.isTTY && typeof s._refreshSize === "function" && proc.platform !== "win32" &&
       typeof h.signalMain === "function" && h.signalMain()) {
-    proc.on("SIGWINCH", function () { s._refreshSize(); });
+    try { proc.on("SIGWINCH", function () { s._refreshSize(); }); } catch (e) { /* no signals here */ }
   }
   return s;
 }
@@ -107,10 +107,10 @@ proc.abort = function abort() { h.exit(134); };
 // ----------------------------------------------------- signals and kill
 // A signal's OS handler is in while `process` has listeners for it; each
 // delivery emits `(name, signum)`. Only the main thread's `process` gets
-// signals. The native side is src/host/signals.rs. (Node watches through
-// `newListener` / `removeListener` listeners; here `process`'s own
-// add / remove methods do it, so `process` has no such listeners: any
-// listener on those events makes every add / remove emit.)
+// signals. The native side is src/host/signals.rs. As in Node, `process`'s
+// own `newListener` / `removeListener` listeners drive it. Where the
+// platform cannot deliver signals, adding a listener throws
+// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` (rather than never firing).
 var signalNums = typeof h.signalTable === "function" ? h.signalTable() : {};
 function isSignal(type) {
   return typeof type === "string" && Object.prototype.hasOwnProperty.call(signalNums, type);
@@ -132,6 +132,15 @@ function received(v) {
   if (shown.length > 28) shown = shown.slice(0, 25) + "...";
   return "Received type " + typeof v + " (" + shown + ")";
 }
+// (Node tracks `multipleResolves` listeners the same way, on every thread:
+// these are its pair, so `process.listenerCount("newListener")` matches.)
+var hasMultipleResolvesListener = false;
+proc.on("newListener", (eventName) => {
+  if (eventName === "multipleResolves") hasMultipleResolvesListener = true;
+});
+proc.on("removeListener", (eventName) => {
+  if (eventName === "multipleResolves") hasMultipleResolvesListener = proc.listenerCount("multipleResolves") !== 0;
+});
 if (typeof h.signalStart === "function" && h.signalMain()) {
   var watching = false;
   var listening = Object.create(null);
@@ -140,45 +149,32 @@ if (typeof h.signalStart === "function" && h.signalMain()) {
       if (signalNums[name] === signum) proc.emit(name, name, signum);
     }
   };
-  var startListening = function (type) {
+  // `newListener`: the first listener for a signal puts its handler in (a
+  // failure throws, and the listener is not added).
+  proc.on("newListener", function startListeningIfSignal(type) {
+    if (!isSignal(type) || listening[type]) return;
     if (!watching) {
       h.signalWatch(onSignal);
       watching = true;
     }
     var err = h.signalStart(signalNums[type]);
-    if (err !== 0) throw errnoError(err, "uv_signal_start");
-    listening[type] = true;
-  };
-  // Takes out the handlers of signals left without listeners.
-  var stopIdle = function () {
-    for (var type in listening) {
-      if (proc.listenerCount(type) !== 0) continue;
-      delete listening[type];
-      var shared = false;
-      // (`SIGIO` and `SIGPOLL` share a number.)
-      for (var other in listening) if (signalNums[other] === signalNums[type]) shared = true;
-      if (!shared) h.signalStop(signalNums[type]);
+    if (err !== 0) {
+      if (err[1] === "ENOSYS") {
+        var ue = new TypeError("The feature signal listeners (" + type + ") is unavailable on the current platform, which is being used to run Kataan");
+        ue.code = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
+        throw ue;
+      }
+      throw errnoError(err, "uv_signal_start");
     }
-  };
-  var own = function (name, f) {
-    Object.defineProperty(proc, name, { configurable: true, writable: true, enumerable: false, value: f });
-  };
-  // (`once` / `prependOnceListener` add through these.)
-  ["on", "addListener", "prependListener"].forEach(function (name) {
-    var base = proc[name];
-    own(name, function (type, listener) {
-      // (As `newListener` would: after the listener check, before adding.)
-      if (typeof listener === "function" && isSignal(type) && !listening[type]) startListening(type);
-      return base.apply(this, arguments);
-    });
+    listening[type] = true;
   });
-  ["removeListener", "off", "removeAllListeners"].forEach(function (name) {
-    var base = proc[name];
-    own(name, function () {
-      var r = base.apply(this, arguments);
-      stopIdle();
-      return r;
-    });
+  // `removeListener`: the last one gone takes it out.
+  proc.on("removeListener", function stopListeningIfSignal(type) {
+    if (!listening[type] || proc.listenerCount(type) !== 0) return;
+    delete listening[type];
+    // (`SIGIO` and `SIGPOLL` share a number.)
+    for (var other in listening) if (signalNums[other] === signalNums[type]) return;
+    h.signalStop(signalNums[type]);
   });
 }
 if (typeof h.processKill === "function") {

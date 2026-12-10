@@ -22,7 +22,6 @@ fn run_e(source: &str) -> (String, String, Option<i32>) {
     )
 }
 
-#[cfg(unix)]
 /// Writes `source` to a fresh temp file `<tag>.js` and runs `kataan run` on
 /// it; returns (stdout, stderr, exit code).
 fn run_file(tag: &str, source: &str) -> (String, String, Option<i32>) {
@@ -99,6 +98,40 @@ fn process_kill_missing_process() {
         out, "Error ESRCH kill ESRCH kill errno,code,syscall\n",
         "stderr: {err}"
     );
+}
+
+/// As in Node, `process`'s own `newListener` / `removeListener` listeners
+/// watch signals (`startListeningIfSignal` / `stopListeningIfSignal`, after
+/// the `multipleResolves` pair every thread has); a worker has only the
+/// latter. A user's listeners on those events see every add / remove.
+#[test]
+fn signal_watching_listeners_match_node() {
+    let (out, err, code) = run_file(
+        "newlistener",
+        r#"const { Worker } = require('worker_threads');
+const names = (ev) => process.listeners(ev).map((f) => f.name);
+console.log(process.listenerCount('newListener'), process.listenerCount('removeListener'), names('newListener'), names('removeListener'));
+const seen = [];
+process.on('newListener', (t) => seen.push('+' + String(t)));
+process.on('removeListener', (t) => seen.push('-' + String(t)));
+const f = () => {};
+process.on('SIGINT', f);
+process.once('SIGTERM', f);
+process.off('SIGINT', f);
+process.removeAllListeners('SIGTERM');
+console.log(seen.join(' '), process.listenerCount('SIGINT'), process.listenerCount('SIGTERM'));
+const w = new Worker("const p = process; require('worker_threads').parentPort.postMessage([p.listenerCount('newListener'), p.listenerCount('removeListener')].join(' '))", { eval: true });
+w.on('message', (m) => console.log('worker', m));
+"#,
+    );
+    assert_eq!(
+        out,
+        "2 2 [ '', 'startListeningIfSignal' ] [ '', 'stopListeningIfSignal' ]\n\
+         +removeListener +SIGINT +SIGTERM -SIGINT -SIGTERM 0 0\n\
+         worker 1 1\n",
+        "stderr: {err}"
+    );
+    assert_eq!(code, Some(0));
 }
 
 #[cfg(unix)]
