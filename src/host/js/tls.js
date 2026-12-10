@@ -372,7 +372,7 @@ TLSSocket.prototype._issuerPool = function () {
   return pool;
 };
 // (As in Node, the session's details are gone with the socket.)
-TLSSocket.prototype.getPeerCertificate = function getPeerCertificate(detailed) {
+TLSSocket.prototype.getPeerCertificate = function (detailed) {
   if (!this._info || this.destroyed) return null;
   if (!this._info.cert) return {};
   var x = x509Of(this._info.cert);
@@ -394,42 +394,42 @@ TLSSocket.prototype.getPeerCertificate = function getPeerCertificate(detailed) {
   }
   return out;
 };
-TLSSocket.prototype.getCertificate = function getCertificate() {
+TLSSocket.prototype.getCertificate = function () {
   if (!this._info) return null;
   var x = x509Of(this._info.ownCert);
   return x ? certObject(x) : {};
 };
-TLSSocket.prototype.getX509Certificate = function getX509Certificate() {
+TLSSocket.prototype.getX509Certificate = function () {
   return this._info ? x509Of(this._info.ownCert) : undefined;
 };
-TLSSocket.prototype.getPeerX509Certificate = function getPeerX509Certificate() {
+TLSSocket.prototype.getPeerX509Certificate = function () {
   return this._info ? x509Of(this._info.cert) : undefined;
 };
-TLSSocket.prototype.getProtocol = function getProtocol() { return this._info && !this.destroyed ? this._info.protocol : null; };
-TLSSocket.prototype.getCipher = function getCipher() {
+TLSSocket.prototype.getProtocol = function socketMethodProxy() { return this._info && !this.destroyed ? this._info.protocol : null; };
+TLSSocket.prototype.getCipher = function socketMethodProxy() {
   if (!this._info || this.destroyed) return null;
   var std = this._info.cipher || "unknown";
   return { name: this._info.cipherName || std, standardName: std, version: this._info.protocol };
 };
 // (A session is an opaque token naming one this process keeps: it resumes
 // within the process only.)
-TLSSocket.prototype.getSession = function getSession() { return this.destroyed || !this._session ? undefined : this._session; };
-TLSSocket.prototype.getTLSTicket = function getTLSTicket() { return undefined; };
-TLSSocket.prototype.isSessionReused = function isSessionReused() { return !!(this._info && this._info.resumed); };
-TLSSocket.prototype.setSession = function setSession(session) {
+TLSSocket.prototype.getSession = function socketMethodProxy() { return this.destroyed || !this._session ? undefined : this._session; };
+TLSSocket.prototype.getTLSTicket = function socketMethodProxy() { return undefined; };
+TLSSocket.prototype.isSessionReused = function socketMethodProxy() { return !!(this._info && this._info.resumed); };
+TLSSocket.prototype.setSession = function (session) {
   if (this._tlsOptions) this._tlsOptions.session = Buf.from(session);
 };
 // The key exchange's ephemeral key (a client's view; servers get null).
-TLSSocket.prototype.getEphemeralKeyInfo = function getEphemeralKeyInfo() {
+TLSSocket.prototype.getEphemeralKeyInfo = function socketMethodProxy() {
   if (!this._info || this._isServer || this.destroyed) return null;
   return Object.assign({}, this._info.group || {});
 };
-TLSSocket.prototype.getFinished = function getFinished() { return undefined; };
-TLSSocket.prototype.getPeerFinished = function getPeerFinished() { return undefined; };
-TLSSocket.prototype.getSharedSigalgs = function getSharedSigalgs() { return []; };
-TLSSocket.prototype.setServername = function setServername() {};
+TLSSocket.prototype.getFinished = function socketMethodProxy() { return undefined; };
+TLSSocket.prototype.getPeerFinished = function socketMethodProxy() { return undefined; };
+TLSSocket.prototype.getSharedSigalgs = function socketMethodProxy() { return []; };
+TLSSocket.prototype.setServername = function () {};
 TLSSocket.prototype.setMaxSendFragment = function setMaxSendFragment() { return false; };
-TLSSocket.prototype.enableTrace = function enableTrace() {};
+TLSSocket.prototype.enableTrace = function socketMethodProxy() {};
 function typeName(v) {
   if (v === null) return "null";
   if (typeof v === "function") return "function " + v.name;
@@ -451,7 +451,7 @@ function argType(name, what, v) {
 // it — so a server whose renegotiation asks for a certificate gets none,
 // which is also what Node 22 gets when the client resumes its session, its
 // default; see ROADMAP §4.5.)
-TLSSocket.prototype.renegotiate = function renegotiate(options, cb) {
+TLSSocket.prototype.renegotiate = function (options, cb) {
   if (options === null || typeof options !== "object") throw argType("options", "of type object", options);
   if (cb !== undefined && typeof cb !== "function") throw argType("callback", "of type function", cb);
   if (this.destroyed) return;
@@ -479,7 +479,7 @@ TLSSocket.prototype.renegotiate = function renegotiate(options, cb) {
   if (cb) this.once("secure", function () { cb(null); });
   return true;
 };
-TLSSocket.prototype.exportKeyingMaterial = function exportKeyingMaterial(length, label, context) {
+TLSSocket.prototype.exportKeyingMaterial = function (length, label, context) {
   if (typeof length !== "number") throw argType("length", "of type number", length);
   if (typeof label !== "string") throw argType("label", "of type string", label);
   if (context !== undefined && !ArrayBuffer.isView(context)) {
@@ -552,7 +552,7 @@ TLSSocket.prototype._wrapIn = function (chunk) {
     if (this.destroyed) return;
   }
   if (r.data) {
-    this.bytesRead += r.data.length;
+    this._bytesRead += r.data.length;
     this._active();
     if (!this.push(r.data) && !w.paused) { w.paused = true; this._parent.pause(); }
   }
@@ -682,11 +682,11 @@ Server.prototype._adopt = function (aid, local, remote) {
   s._id = h.netStart(aid, this._ctx.id, s._onNative.bind(s));
   return s;
 };
-Server.prototype.setSecureContext = function setSecureContext(options) {
+Server.prototype.setSecureContext = function (options) {
   this._tlsOpts = Object.assign({}, this._tlsOpts, options);
   this._ctx = serverContext(this._tlsOpts, this._ctx ? this._ctx.ticketKeys : undefined);
 };
-Server.prototype.addContext = function addContext() {};
+Server.prototype.addContext = function () {};
 Server.prototype.getTicketKeys = function getTicketKeys() { return this._ctx ? Buf.from(this._ctx.ticketKeys) : Buf.alloc(48); };
 Server.prototype.setTicketKeys = function setTicketKeys(keys) {
   if (!Buf.isBuffer(keys) || keys.length !== 48) throw codeError(TypeError, "Session ticket keys must be a 48-byte buffer", "ERR_INVALID_ARG_VALUE");

@@ -89,6 +89,18 @@ NUMBERS.split(" ").forEach(function (p) { var i = p.indexOf("="); constants[p.sl
 HEADER_NAMES.split(" ").forEach(function (n) { constants["HTTP2_HEADER_" + n.replace(/^:/, "").toUpperCase().replace(/-/g, "_")] = n; });
 METHOD_NAMES.split(" ").forEach(function (m) { constants["HTTP2_METHOD_" + m.replace(/-/g, "_")] = m; });
 STATUS_NAMES.split(" ").forEach(function (p) { var i = p.indexOf("="); constants["HTTP_STATUS_" + p.slice(0, i)] = Number(p.slice(i + 1)); });
+// Node's constants are read-only; a few nghttp2 internals are also there,
+// read-only and hidden from enumeration.
+Object.keys(constants).forEach(function (k) {
+  Object.defineProperty(constants, k, { writable: false, configurable: false });
+});
+("NGHTTP2_ERR_DEFERRED=-508 NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE=-509 NGHTTP2_ERR_INVALID_ARGUMENT=-501 " +
+  "NGHTTP2_ERR_STREAM_CLOSED=-510 NGHTTP2_ERR_NOMEM=-901 NGHTTP2_HCAT_REQUEST=0 NGHTTP2_HCAT_RESPONSE=1 " +
+  "NGHTTP2_HCAT_PUSH_RESPONSE=2 NGHTTP2_HCAT_HEADERS=3 NGHTTP2_NV_FLAG_NONE=0 NGHTTP2_NV_FLAG_NO_INDEX=1 " +
+  "STREAM_OPTION_EMPTY_PAYLOAD=1 STREAM_OPTION_GET_TRAILERS=2").split(" ").forEach(function (p) {
+  var i = p.indexOf("=");
+  Object.defineProperty(constants, p.slice(0, i), { value: Number(p.slice(i + 1)) });
+});
 
 var NO_ERROR = 0, PROTOCOL_ERROR = 1, INTERNAL_ERROR = 2, REFUSED_STREAM = 7, CANCEL = 8;
 var ERROR_NAMES = ["NGHTTP2_NO_ERROR", "NGHTTP2_PROTOCOL_ERROR", "NGHTTP2_INTERNAL_ERROR",

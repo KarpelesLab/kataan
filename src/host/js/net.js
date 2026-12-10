@@ -106,7 +106,7 @@ function Socket(options) {
     signal: options.signal
   });
   this.connecting = false;
-  this.bytesRead = 0;
+  this._bytesRead = 0;
   this.server = null;
   this._server = null;
   this._id = null;
@@ -169,7 +169,7 @@ Socket.prototype._onNative = function (kind, a, b) {
       if (this._onHandshakeStart) this._onHandshakeStart();
       break;
     case "data":
-      this.bytesRead += a.length;
+      this._bytesRead += a.length;
       this._active();
       this._owed = true;
       if (this.destroyed) h.netFlow(this._id, false);
@@ -237,7 +237,7 @@ Socket.prototype._startNative = function (host, port) {
   if (this._unrefed) h.refSource(this._id, false);
 };
 
-Socket.prototype.connect = function connect() {
+Socket.prototype.connect = function () {
   var args = normalizeArgs(arguments);
   var opts = args[0], cb = args[1];
   if (this.destroyed) {
@@ -299,12 +299,13 @@ Socket.prototype._active = function () {
   if (typeof this._timer.refresh === "function") this._timer.refresh();
   else { this._clearTimer(); this._armTimer(); }
 };
-Socket.prototype.setTimeout = function setTimeout(ms, cb) {
+Socket.prototype.setTimeout = function setStreamTimeout(ms, cb) {
   if (typeof ms !== "number" || !(ms >= 0)) {
     throw codeError(RangeError, 'The value of "msecs" is out of range. It must be a non-negative finite number. Received ' + String(ms), "ERR_OUT_OF_RANGE");
   }
   this._clearTimer();
   this._timeoutMs = ms;
+  this.timeout = ms;
   if (typeof cb === "function") {
     if (ms === 0) this.removeListener("timeout", cb);
     else this.once("timeout", cb);
@@ -312,48 +313,57 @@ Socket.prototype.setTimeout = function setTimeout(ms, cb) {
   if (ms > 0 && !this.destroyed) this._armTimer();
   return this;
 };
-Socket.prototype.setNoDelay = function setNoDelay(on) {
+Socket.prototype.setNoDelay = function (on) {
   on = on === undefined ? true : !!on;
   this._noDelay = on;
   if (this._id !== null && !this.connecting) h.netNoDelay(this._id, on);
   return this;
 };
 // (std offers no SO_KEEPALIVE setter: accepted, not applied.)
-Socket.prototype.setKeepAlive = function setKeepAlive() { return this; };
-Socket.prototype.address = function address() {
+Socket.prototype.setKeepAlive = function (enable, initialDelay) { return this; };
+Socket.prototype.address = function () {
   var a = this._sockname;
   return a ? { address: a.address, family: a.family, port: a.port } : {};
 };
-Socket.prototype.ref = function ref() {
+Socket.prototype.ref = function () {
   this._unrefed = false;
   if (this._id !== null) h.refSource(this._id, true);
   return this;
 };
-Socket.prototype.unref = function unref() {
+Socket.prototype.unref = function () {
   this._unrefed = true;
   if (this._id !== null) h.refSource(this._id, false);
   return this;
 };
-Socket.prototype.resetAndDestroy = function resetAndDestroy() { return this.destroy(); };
-Socket.prototype.destroySoon = function destroySoon() {
+Socket.prototype.resetAndDestroy = function () { return this.destroy(); };
+Socket.prototype.destroySoon = function () {
   if (this.writable) this.end();
   if (this.writableFinished) this.destroy();
   else this.once("finish", this.destroy);
 };
-function getter(name, fn) { Object.defineProperty(Socket.prototype, name, { get: fn, configurable: true }); }
-getter("remoteAddress", function () { return this._peername ? this._peername.address : undefined; });
-getter("remoteFamily", function () { return this._peername ? this._peername.family : undefined; });
-getter("remotePort", function () { return this._peername ? this._peername.port : undefined; });
-getter("localAddress", function () { return this._sockname ? this._sockname.address : undefined; });
-getter("localFamily", function () { return this._sockname ? this._sockname.family : undefined; });
-getter("localPort", function () { return this._sockname ? this._sockname.port : undefined; });
+// (Node's own stream methods, which here are the stream's.)
+Socket.prototype.end = function (data, encoding, callback) { return Duplex.prototype.end.apply(this, arguments); };
+Socket.prototype.pause = function () { return Duplex.prototype.pause.call(this); };
+Socket.prototype.resume = function () { return Duplex.prototype.resume.call(this); };
+Socket.prototype.read = function (n) { return Duplex.prototype.read.apply(this, arguments); };
+// (Its address and byte counts enumerate, as Node's.)
+function getter(name, fn, enumerable) {
+  Object.defineProperty(Socket.prototype, name, { get: fn, configurable: true, enumerable: !!enumerable });
+}
+getter("remoteAddress", function () { return this._peername ? this._peername.address : undefined; }, true);
+getter("remoteFamily", function () { return this._peername ? this._peername.family : undefined; }, true);
+getter("remotePort", function () { return this._peername ? this._peername.port : undefined; }, true);
+getter("localAddress", function () { return this._sockname ? this._sockname.address : undefined; }, true);
+getter("localFamily", function () { return this._sockname ? this._sockname.family : undefined; }, true);
+getter("localPort", function () { return this._sockname ? this._sockname.port : undefined; }, true);
 getter("pending", function () { return this._id === null || this.connecting; });
-getter("timeout", function () { return this._timeoutMs || undefined; });
+getter("bufferSize", function () { return this._id !== null ? this.writableLength : undefined; });
+getter("bytesRead", function () { return this._bytesRead; }, true);
 getter("bytesWritten", function () {
   var n = this._bytesOut, q = this._writableState.queue;
   for (var i = 0; i < q.length; i++) n += typeof q[i].chunk === "string" ? globalThis.Buffer.byteLength(q[i].chunk, q[i].encoding) : q[i].chunk.length;
   return n;
-});
+}, true);
 getter("readyState", function () {
   if (this.connecting) return "opening";
   if (this.readable && this.writable) return "open";
@@ -396,7 +406,7 @@ function Server(options, listener) {
   this.pauseOnConnect = !!options.pauseOnConnect;
   this.noDelay = options.noDelay;
   this.maxConnections = undefined;
-  this.listening = false;
+  this._listening = false;
   this._id = null;
   this._address = null;
   this._connections = 0;
@@ -406,8 +416,17 @@ function Server(options, listener) {
   if (typeof listener === "function") this.on("connection", listener);
 }
 inherit(Server, EE);
+Object.defineProperty(Server.prototype, "listening", {
+  configurable: true, enumerable: true,
+  get: function () { return !!this._listening; }
+});
+// A rejected `connection` handler (with captureRejections) ends its socket.
+Server.prototype[Symbol.for("nodejs.rejection")] = function (err, event, sock) {
+  if (event === "connection") sock.destroy(err);
+  else this.emit("error", err);
+};
 
-Server.prototype.listen = function listen() {
+Server.prototype.listen = function () {
   var args = Array.prototype.slice.call(arguments);
   var cb = typeof args[args.length - 1] === "function" ? args.pop() : null;
   var opts = {};
@@ -452,7 +471,7 @@ Server.prototype.listen = function listen() {
   this._id = res.id;
   this._native = true;
   this._address = { address: res.address, family: res.family, port: res.port };
-  this.listening = true;
+  this._listening = true;
   if (this._unrefed) h.refSource(this._id, false);
   tick(function () {
     if (later) bound();
@@ -487,7 +506,7 @@ Server.prototype._listenShared = function (cw, host, port) {
     self._native = true;
     self._cluster = { worker: cw, key: info.key };
     self._address = info.address;
-    self.listening = true;
+    self._listening = true;
     if (self._unrefed) h.refSource(self._id, false);
     self.emit("listening");
   });
@@ -507,7 +526,7 @@ Server.prototype._listenPath = function (p, cb) {
   this._id = res.id;
   this._native = true;
   this._address = p;
-  this.listening = true;
+  this._listening = true;
   if (this._unrefed) h.refSource(this._id, false);
   tick(function () { if (self.listening) self.emit("listening"); });
   return this;
@@ -559,7 +578,7 @@ Server.prototype._maybeClosed = function () {
   tick(function () { self.emit("close"); });
 };
 
-Server.prototype.close = function close(cb) {
+Server.prototype.close = function (cb) {
   if (typeof cb === "function") {
     if (!this.listening) {
       this.once("close", function () { cb(codeError(Error, "Server is not running.", "ERR_SERVER_NOT_RUNNING")); });
@@ -572,27 +591,27 @@ Server.prototype.close = function close(cb) {
     this._cluster.worker._release(this._cluster.key);
     this._cluster = null;
   }
-  this.listening = false;
+  this._listening = false;
   this._closing = true;
   this._maybeClosed();
   return this;
 };
-Server.prototype.address = function address() {
+Server.prototype.address = function () {
   if (!this.listening || !this._address) return null;
   if (typeof this._address === "string") return this._address;
   return { address: this._address.address, family: this._address.family, port: this._address.port };
 };
-Server.prototype.getConnections = function getConnections(cb) {
+Server.prototype.getConnections = function (cb) {
   var n = this._connections;
   if (typeof cb === "function") tick(cb, null, n);
   return this;
 };
-Server.prototype.ref = function ref() {
+Server.prototype.ref = function () {
   this._unrefed = false;
   if (this._native) h.refSource(this._id, true);
   return this;
 };
-Server.prototype.unref = function unref() {
+Server.prototype.unref = function () {
   this._unrefed = true;
   if (this._native) h.refSource(this._id, false);
   return this;
@@ -607,48 +626,81 @@ if (Symbol.asyncDispose) {
 function createServer(options, listener) { return new Server(options, listener); }
 
 // ------------------------------------------------------------ SocketAddress / BlockList
-function SocketAddress(options) {
-  options = options || {};
-  var family = String(options.family || "ipv4").toLowerCase();
-  this.address = options.address !== undefined ? String(options.address) : family === "ipv6" ? "::" : "127.0.0.1";
-  this.port = options.port !== undefined ? validatePort(options.port) : 0;
-  this.family = family;
-  this.flowlabel = options.flowlabel | 0;
+var kAddr = Symbol("kataan.socketAddress");
+class SocketAddress {
+  constructor(options) {
+    options = options || {};
+    var family = String(options.family || "ipv4").toLowerCase();
+    this[kAddr] = {
+      address: options.address !== undefined ? String(options.address) : family === "ipv6" ? "::" : "127.0.0.1",
+      port: options.port !== undefined ? validatePort(options.port) : 0,
+      family: family,
+      flowlabel: options.flowlabel | 0
+    };
+  }
+  get address() { return this[kAddr].address; }
+  get port() { return this[kAddr].port; }
+  get family() { return this[kAddr].family; }
+  get flowlabel() { return this[kAddr].flowlabel; }
+  toJSON() {
+    var a = this[kAddr];
+    return { address: a.address, port: a.port, family: a.family, flowlabel: a.flowlabel };
+  }
+  [Symbol.for("nodejs.util.inspect.custom")](depth, options) {
+    var inspect = arguments[2];
+    if (depth < 0) return this;
+    return "SocketAddress " + (typeof inspect === "function" ? inspect(this.toJSON(), options) : JSON.stringify(this.toJSON()));
+  }
+  static isSocketAddress(value) { return value !== null && typeof value === "object" && kAddr in value; }
+  // `host:port`, `[v6]:port` or a bare address; undefined when unparsable.
+  static parse(input) {
+    if (typeof input !== "string") throw codeError(TypeError, 'The "input" argument must be of type string. Received ' + describe(input), "ERR_INVALID_ARG_TYPE");
+    var m = /^\[([^\]]+)\](?::(\d+))?$/.exec(input) || /^([^:]+)(?::(\d+))?$/.exec(input);
+    var host = m ? m[1] : input;
+    var fam = isIP(host);
+    if (!fam) return undefined;
+    try {
+      return new SocketAddress({ address: host, port: m && m[2] !== undefined ? Number(m[2]) : 0, family: fam === 6 ? "ipv6" : "ipv4" });
+    } catch (e) {
+      return undefined;
+    }
+  }
 }
 
 function v4Number(a) {
   var p = a.split(".");
   return ((+p[0] << 24) >>> 0) + (+p[1] << 16) + (+p[2] << 8) + +p[3];
 }
-function BlockList() { this._rules = []; }
-BlockList.prototype.addAddress = function (address, family) {
-  this._rules.push({ kind: "address", address: String(address), family: family || (isIPv6(address) ? "ipv6" : "ipv4") });
-};
-BlockList.prototype.addRange = function (start, end, family) {
-  this._rules.push({ kind: "range", start: String(start), end: String(end), family: family || "ipv4" });
-};
-BlockList.prototype.addSubnet = function (net, prefix, family) {
-  this._rules.push({ kind: "subnet", net: String(net), prefix: prefix, family: family || (isIPv6(net) ? "ipv6" : "ipv4") });
-};
-BlockList.prototype.check = function (address, family) {
-  if (address instanceof SocketAddress) { family = address.family; address = address.address; }
-  address = String(address);
-  for (var i = 0; i < this._rules.length; i++) {
-    var r = this._rules[i];
-    if (r.kind === "address" && r.address === address) return true;
-    if (!isIPv4(address)) continue;
-    var n = v4Number(address);
-    if (r.kind === "range" && isIPv4(r.start) && n >= v4Number(r.start) && n <= v4Number(r.end)) return true;
-    if (r.kind === "subnet" && isIPv4(r.net)) {
-      var bits = 32 - r.prefix;
-      var mask = bits >= 32 ? 0 : (0xffffffff << bits) >>> 0;
-      if (((n & mask) >>> 0) === ((v4Number(r.net) & mask) >>> 0)) return true;
-    }
+class BlockList {
+  constructor() { this._rules = []; }
+  static isBlockList(value) { return value instanceof BlockList; }
+  addAddress(address, family = undefined) {
+    this._rules.push({ kind: "address", address: String(address), family: family || (isIPv6(address) ? "ipv6" : "ipv4") });
   }
-  return false;
-};
-Object.defineProperty(BlockList.prototype, "rules", {
-  get: function () {
+  addRange(start, end, family = undefined) {
+    this._rules.push({ kind: "range", start: String(start), end: String(end), family: family || "ipv4" });
+  }
+  addSubnet(net, prefix, family = undefined) {
+    this._rules.push({ kind: "subnet", net: String(net), prefix: prefix, family: family || (isIPv6(net) ? "ipv6" : "ipv4") });
+  }
+  check(address, family = undefined) {
+    if (address instanceof SocketAddress) { family = address.family; address = address.address; }
+    address = String(address);
+    for (var i = 0; i < this._rules.length; i++) {
+      var r = this._rules[i];
+      if (r.kind === "address" && r.address === address) return true;
+      if (!isIPv4(address)) continue;
+      var n = v4Number(address);
+      if (r.kind === "range" && isIPv4(r.start) && n >= v4Number(r.start) && n <= v4Number(r.end)) return true;
+      if (r.kind === "subnet" && isIPv4(r.net)) {
+        var bits = 32 - r.prefix;
+        var mask = bits >= 32 ? 0 : (0xffffffff << bits) >>> 0;
+        if (((n & mask) >>> 0) === ((v4Number(r.net) & mask) >>> 0)) return true;
+      }
+    }
+    return false;
+  }
+  get rules() {
     return this._rules.map(function (r) {
       var fam = r.family === "ipv6" ? "IPv6" : "IPv4";
       if (r.kind === "address") return "Address: " + fam + " " + r.address;
@@ -656,15 +708,20 @@ Object.defineProperty(BlockList.prototype, "rules", {
       return "Subnet: " + fam + " " + r.net + "/" + r.prefix;
     }).reverse();
   }
-});
+  [Symbol.for("nodejs.util.inspect.custom")](depth, options) {
+    var inspect = arguments[2];
+    if (depth < 0) return this;
+    return "BlockList " + (typeof inspect === "function" ? inspect({ rules: this.rules }, options) : JSON.stringify({ rules: this.rules }));
+  }
+}
 
 var autoSelect = true, autoSelectTimeout = 250;
 
 return {
-  BlockList: BlockList,
+  get BlockList() { return BlockList; },
   Server: Server,
   Socket: Socket,
-  SocketAddress: SocketAddress,
+  get SocketAddress() { return SocketAddress; },
   Stream: Socket,
   connect: connect,
   createConnection: connect,

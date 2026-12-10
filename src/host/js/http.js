@@ -1097,7 +1097,7 @@ function Agent(options) {
 }
 inherit(Agent, EE);
 Agent.defaultMaxSockets = Infinity;
-Agent.prototype.createConnection = function createConnection(options, cb) {
+Agent.prototype.createConnection = function connect(options, cb) {
   return net.createConnection(options, cb);
 };
 Agent.prototype.getName = function getName(options) {

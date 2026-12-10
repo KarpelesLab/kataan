@@ -149,7 +149,7 @@ function validSignal(sig) {
   e.code = "ERR_UNKNOWN_SIGNAL";
   throw e;
 }
-ChildProcess.prototype.kill = function kill(sig) {
+ChildProcess.prototype.kill = function (sig) {
   var signal = sig === 0 ? 0 : validSignal(sig === undefined ? "SIGTERM" : sig);
   if (this.pid === undefined || this.exitCode !== null || this.signalCode !== null) return false;
   var err = h.childKill(this.pid, signal);
@@ -166,8 +166,8 @@ ChildProcess.prototype.kill = function kill(sig) {
   this.emit("error", ke);
   return false;
 };
-ChildProcess.prototype.ref = function ref() { if (this._id !== null) h.refSource(this._id, true); };
-ChildProcess.prototype.unref = function unref() { if (this._id !== null) h.refSource(this._id, false); };
+ChildProcess.prototype.ref = function () { if (this._id !== null) h.refSource(this._id, true); };
+ChildProcess.prototype.unref = function () { if (this._id !== null) h.refSource(this._id, false); };
 ChildProcess.prototype.disconnect = function disconnect() {
   if (!this.connected) {
     this.emit("error", ipcError("ERR_IPC_DISCONNECTED", "IPC channel is already disconnected"));

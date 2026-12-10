@@ -297,7 +297,7 @@ Resolver.prototype.resolve = function resolve(name, rrtype, callback) {
   if (TYPES.indexOf(rrtype) < 0) throw invalidArg("rrtype", rrtype);
   return this[METHOD[rrtype]](name, callback);
 };
-Resolver.prototype.reverse = function reverse(ip, callback) {
+Resolver.prototype.reverse = function getHostByAddr(ip, callback) {
   checkCallback(callback);
   var qname = typeof ip === "string" ? h.dnsReverseName(ip) : null;
   if (qname === null) throw dnsException("EINVAL", "getHostByAddr", String(ip));
