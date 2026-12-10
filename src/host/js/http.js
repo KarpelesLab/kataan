@@ -464,6 +464,7 @@ function OutgoingMessage(options) {
   this.socket = null;
   this._pending = [];
   this._pendingBytes = 0;
+  this._hwm = options && options.highWaterMark !== undefined ? options.highWaterMark : stream.getDefaultHighWaterMark(false);
   this._trailer = "";
   this._needDrain = false;
   this.strictContentLength = false;
@@ -491,7 +492,7 @@ OutgoingMessage.prototype[Symbol.for("nodejs.rejection")] = function (err, event
 Object.defineProperty(OutgoingMessage.prototype, "writableEnded", { get: function () { return this.finished; }, configurable: true });
 Object.defineProperty(OutgoingMessage.prototype, "writable", { get: function () { return !this.finished && !this.destroyed; }, configurable: true });
 Object.defineProperty(OutgoingMessage.prototype, "writableLength", { get: function () { return this._pendingBytes + (this.socket ? this.socket.writableLength : 0); }, configurable: true });
-Object.defineProperty(OutgoingMessage.prototype, "writableHighWaterMark", { get: function () { return this.socket ? this.socket.writableHighWaterMark : 16384; }, configurable: true });
+Object.defineProperty(OutgoingMessage.prototype, "writableHighWaterMark", { get: function () { return this.socket ? this.socket.writableHighWaterMark : this._hwm; }, configurable: true });
 Object.defineProperty(OutgoingMessage.prototype, "writableNeedDrain", { get: function () { return this._needDrain; }, configurable: true });
 Object.defineProperty(OutgoingMessage.prototype, "writableObjectMode", { get: function () { return false; }, configurable: true });
 Object.defineProperty(OutgoingMessage.prototype, "writableCorked", { get: function () { return this.socket ? this.socket.writableCorked : 0; }, configurable: true });
@@ -638,7 +639,7 @@ OutgoingMessage.prototype._writeRaw = function (data, enc, cb) {
   }
   this._pending.push([data, enc, cb]);
   this._pendingBytes += byteLen(data, enc);
-  return this._pendingBytes < 16384;
+  return this._pendingBytes < this._hwm;
 };
 OutgoingMessage.prototype._flushPending = function () {
   var p = this._pending, s = this.socket;
@@ -751,7 +752,7 @@ OutgoingMessage.prototype.setTimeout = function setTimeout(ms, cb) {
 // ------------------------------------------------------------ ServerResponse
 function ServerResponse(req, options) {
   if (!(this instanceof ServerResponse)) return new ServerResponse(req, options);
-  OutgoingMessage.call(this);
+  OutgoingMessage.call(this, options);
   this.req = req;
   this._isResponse = true;
   this.statusCode = 200;
@@ -999,7 +1000,7 @@ function serveConnection(server, socket) {
       return "upgrade";
     }
     req.upgrade = !!info.upgrade;
-    var res = new server.ServerResponse(req);
+    var res = new server.ServerResponse(req, { highWaterMark: socket.writableHighWaterMark });
     res._server = server;
     publish("http.server.response.created", function () { return { request: req, response: res }; });
     // (`maxRequestsPerSocket` counts HTTP/1.1 requests: the last one allowed

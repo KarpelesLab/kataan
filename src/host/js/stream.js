@@ -1664,11 +1664,18 @@ function duplexPair(options) {
   });
   return sides;
 }
-var defaultHwm = [16384, 16];
+var defaultHwm = [65536, 16];
 function getDefaultHighWaterMark(objectMode) { return defaultHwm[objectMode ? 1 : 0]; }
 function setDefaultHighWaterMark(objectMode, value) {
-  if (typeof value !== "number" || !(value >= 0)) {
-    throw codeError(RangeError, 'The value of "value" is out of range. It must be >= 0. Received ' + String(value), "ERR_OUT_OF_RANGE");
+  if (typeof value !== "number") {
+    var got = value === null ? "null" : typeof value === "string" ? "type string ('" + value + "')" : "type " + typeof value;
+    throw codeError(TypeError, 'The "value" argument must be of type number. Received ' + got, "ERR_INVALID_ARG_TYPE");
+  }
+  if (value !== Math.floor(value)) {
+    throw codeError(RangeError, 'The value of "value" is out of range. It must be an integer. Received ' + String(value), "ERR_OUT_OF_RANGE");
+  }
+  if (value < 0 || value > Number.MAX_SAFE_INTEGER) {
+    throw codeError(RangeError, 'The value of "value" is out of range. It must be >= 0 && <= 9007199254740991. Received ' + String(value), "ERR_OUT_OF_RANGE");
   }
   defaultHwm[objectMode ? 1 : 0] = value;
 }
