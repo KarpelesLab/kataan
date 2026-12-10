@@ -909,13 +909,53 @@ pub struct Realm {
     /// [`restore_intrinsics`](Self::restore_intrinsics)).
     epoch_intrinsics: Vec<[u64; 13]>,
     /// Per heap slot: the realm (`running_realm`'s numbering) of the
-    /// function there, when a created realm's (`Interp::fn_realm`, of which
-    /// this is a copy by slot): `0` for the main realm's (or no function),
-    /// [`Realm::FN_REALM_FAR`] for a created realm numbered past what fits.
-    /// A collection that frees a created realm's function rebuilds it before
-    /// the slot can be reused, so an entry always describes the function at
-    /// its slot now. One load answers "is it the running realm's own".
+    /// function there, when a created realm's: `0` for the main realm's (or
+    /// no function), [`Realm::FN_REALM_FAR`] for a created realm numbered
+    /// past what fits (whose functions `Interp::fn_realm` lists). The record
+    /// of every function of a created realm numbered below it: every
+    /// collection clears the entries of the slots it freed
+    /// ([`Realm::prune_created_fns`]) before a slot can be reused, so an
+    /// entry always describes the function at its slot now. One load
+    /// answers "is it the running realm's own", and a full collection's
+    /// ephemeron step reads which realms have a function marked
+    /// ([`gc::LiveSet::created_fns`]).
     created_fns: Vec<u8>,
+    /// The slots of [`Realm::created_fns`] noted since the last collection
+    /// (the only ones a minor collection may have freed).
+    created_fns_young: Vec<u32>,
+    /// Per created realm with a tag ([`Realm::realm_tag`]; by
+    /// `running_realm`'s numbering): its **default-prototype records**, the
+    /// created realm's own counterparts of the main realm's
+    /// (`vm_fn_default_proto`, `root_array_proto`, `coll_default`), so that
+    /// a closure, array or `Map`/`Set` made there needs no explicit
+    /// `[[Prototype]]` link, and compiled code's inline paths serve them
+    /// (see [`RealmDefaults`]). Set by the host when the realm is made,
+    /// emptied when it is freed: a live closure of it keeps it alive (a
+    /// function of it, [`Realm::created_fns`]), and so does a live array or
+    /// collection carrying its tag (the edge to its
+    /// [`RealmDefaults::keep`] every collection's marking adds), so a
+    /// realm's number — and tag — is never reused while one lives.
+    realm_defaults: Vec<RealmDefaults>,
+    /// The running realm's tag for arrays: what a new dense array's
+    /// `[[Prototype]]` record is ([`crate::cell::ArrayElems::proto_tag`]) —
+    /// [`ARRAY_PROTO_MAIN`](crate::cell::ARRAY_PROTO_MAIN) in the main realm,
+    /// the realm's tag in a created one whose `%Array.prototype%` is its
+    /// default record — else [`Realm::TAG_NONE`], which no array carries
+    /// (`jit_array_proto_default` is then clear). Compiled code compares an
+    /// array's record with it and gives a new array it.
+    jit_array_tag: u8,
+    /// The running realm's tag for `Map`/`Set`: what a collection made by
+    /// its default constructor is flagged with (`Cell::Collection`'s
+    /// `default_proto`): [`COLL_PROTO_MAIN`](crate::cell::COLL_PROTO_MAIN)
+    /// in the main realm, the realm's tag in a created one, else
+    /// [`Realm::TAG_NONE`]. Compiled code's collection paths compare a
+    /// receiver's flag with it.
+    jit_coll_tag: u8,
+    /// Whether the running realm has no default-prototype records (a realm
+    /// being built, or one numbered past the tags): compiled code's
+    /// collection and array method paths, whose proofs are made on the
+    /// running realm's records, then leave every call to the interpreter.
+    pub jit_tagless: bool,
     /// The last `Map`/`Set` lookup's hit (`coll_fast`): the collection's
     /// handle bits, the key's bits as passed, and the entry's position, so
     /// the update that follows it (`m.set(k, (m.get(k) || 0) + 1)`) finds
@@ -1339,6 +1379,28 @@ pub struct VmArrayIterIntrinsics {
 /// `$262.createRealm` so a second global environment can be installed on the
 /// shared heap without disturbing the original realm's defaults. See
 /// [`Realm::intrinsics_snapshot`].
+/// A created realm's default-prototype records (see
+/// [`Realm::realm_defaults`]): the `[[Prototype]]` of a closure, array or
+/// `Map`/`Set` of it that carries no explicit link.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct RealmDefaults {
+    /// Its `%Function.prototype%`: a closure of it
+    /// ([`Realm::created_fns`]).
+    fn_proto: Option<Handle>,
+    /// Its `%Array.prototype%`: an array carrying its tag.
+    array_proto: Option<Handle>,
+    /// Its default `Map` (index 0) and `Set` (index 1) constructor and that
+    /// constructor's `prototype`, recorded by the first
+    /// [`link_collection_proto`](Realm::link_collection_proto) made there
+    /// (as `coll_default` is the main realm's): a collection carrying its
+    /// tag.
+    coll: [Option<(Handle, Handle)>; 2],
+    /// What keeps the realm alive while a cell carrying its tag does (the
+    /// host's key for it, its global object): the edge such a cell adds to
+    /// every collection's marking. `None` for no records.
+    keep: Option<Handle>,
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct RealmIntrinsics {
     /// `%Object.prototype%` — the default `[[Prototype]]` of a plain object.
@@ -1566,6 +1628,11 @@ impl Realm {
             epoch_owner: crate::object::new_epoch_owner(),
             epoch_intrinsics: Vec::new(),
             created_fns: Vec::new(),
+            created_fns_young: Vec::new(),
+            realm_defaults: Vec::new(),
+            jit_array_tag: crate::cell::ARRAY_PROTO_MAIN,
+            jit_coll_tag: crate::cell::COLL_PROTO_MAIN,
+            jit_tagless: false,
             coll_hint: (u64::MAX, 0, 0),
             str_special: false,
             regexp_special: false,
@@ -1761,7 +1828,16 @@ impl Realm {
         let Some(proto) = self.function_proto_intrinsic else {
             return;
         };
-        if !self.in_created_realm {
+        if self.in_created_realm {
+            // A created realm's own default (see `realm_defaults`): the
+            // closure is noted as its function, which `object_proto` reads.
+            let n = self.running_realm as usize;
+            if self.realm_defaults.get(n).and_then(|d| d.fn_proto) == Some(proto) {
+                self.note_created_fn(f.to_raw(), n - 1);
+                self.jit_vmfn_plain = false;
+                return;
+            }
+        } else {
             match self.vm_fn_default_proto {
                 None => {
                     crate::object::bump_proto_epoch();
@@ -1829,20 +1905,22 @@ impl Realm {
     /// is non-writable and non-configurable, so it is that very object for
     /// the constructor's life.)
     pub fn link_collection_proto(&mut self, h: Handle, ctor: Handle, proto: Handle) {
-        if !self.in_created_realm
-            && let Some(Cell::Collection {
-                is_set,
-                is_weak: false,
-                ..
-            }) = self.heap.get(h)
+        // (In a created realm, its own records: `realm_defaults`.)
+        if let Some(Cell::Collection {
+            is_set,
+            is_weak: false,
+            ..
+        }) = self.heap.get(h)
         {
-            let k = usize::from(*is_set);
-            let ok = match self.coll_default[k] {
-                None => {
-                    self.coll_default[k] = Some((ctor, proto));
+            let is_set = *is_set;
+            let tag = self.jit_coll_tag;
+            let ok = match self.running_coll_default_mut(is_set) {
+                None => false,
+                Some(slot @ None) => {
+                    *slot = Some((ctor, proto));
                     true
                 }
-                Some((c, p)) => c == ctor && p == proto,
+                Some(Some((c, p))) => *c == ctor && *p == proto,
             };
             if ok
                 && !self.native_protos.contains_key(&h.to_raw())
@@ -1850,7 +1928,7 @@ impl Realm {
                 && !self.is_host_exotic(h)
                 && let Some(Cell::Collection { default_proto, .. }) = self.heap.get_mut(h)
             {
-                *default_proto = true;
+                *default_proto = tag;
                 return;
             }
         }
@@ -1861,10 +1939,10 @@ impl Realm {
     /// [`new_default_collection`](Realm::new_default_collection)).
     #[must_use]
     pub fn is_default_set_ctor(&self, ctor: NanBox) -> bool {
-        !self.in_created_realm
-            && ctor
-                .as_handle()
-                .is_some_and(|c| self.coll_default[1].is_some_and(|(dc, _)| dc.to_raw() == c))
+        ctor.as_handle().is_some_and(|c| {
+            self.coll_default_of_tag(self.jit_coll_tag, true)
+                .is_some_and(|(dc, _)| dc.to_raw() == c)
+        })
     }
 
     /// `new C()` / `new C(undefined)` / `new C(null)` when `C` is the
@@ -1876,21 +1954,22 @@ impl Realm {
     /// change, and an absent iterable adds nothing), without the host's
     /// round trip. `None` for anything else.
     pub fn new_default_collection(&mut self, ctor: NanBox, args: &[NanBox]) -> Option<NanBox> {
-        if self.in_created_realm
-            || args
-                .first()
-                .is_some_and(|a| !a.is_undefined() && !a.is_null())
+        if args
+            .first()
+            .is_some_and(|a| !a.is_undefined() && !a.is_null())
         {
             return None;
         }
         let c = Handle::from_raw(ctor.as_handle()?);
-        let k = self
-            .coll_default
-            .iter()
-            .position(|d| d.is_some_and(|(dc, _)| dc == c))?;
+        let tag = self.jit_coll_tag;
+        let k = [false, true].into_iter().position(|is_set| {
+            self.coll_default_of_tag(tag, is_set)
+                .is_some_and(|(dc, _)| dc == c)
+        })?;
         let h = self.new_collection(k == 1);
+        let tag = self.jit_coll_tag;
         if let Some(Cell::Collection { default_proto, .. }) = self.heap.get_mut(h) {
-            *default_proto = true;
+            *default_proto = tag;
         }
         Some(NanBox::handle(h.to_raw()))
     }
@@ -1964,10 +2043,10 @@ impl Realm {
     fn coll_default_to_explicit(&mut self, handle: Handle) {
         if let Some(Cell::Collection {
             is_set,
-            default_proto: true,
+            default_proto: tag @ 1..,
             ..
         }) = self.heap.get(handle)
-            && let Some((_, proto)) = self.coll_default[usize::from(*is_set)]
+            && let Some((_, proto)) = self.coll_default_of_tag(*tag, *is_set)
         {
             self.set_native_proto(handle, proto);
         }
@@ -1981,11 +2060,11 @@ impl Realm {
     /// it did before.
     fn clear_collection_default_proto(&mut self, handle: Handle) {
         if let Some(Cell::Collection {
-            default_proto: d @ true,
+            default_proto: d @ 1..,
             ..
         }) = self.heap.get_mut(handle)
         {
-            *d = false;
+            *d = 0;
         }
     }
 
@@ -2301,6 +2380,7 @@ impl Realm {
         self.running_realm = realm;
         self.in_created_realm = realm != 0;
         self.jit_calls_off = realm == Self::REALM_BUILDING;
+        self.refresh_realm_tags();
     }
 
     /// Notes that the function at `raw` (a handle's raw bits) belongs to a
@@ -2310,25 +2390,249 @@ impl Realm {
         if i >= self.created_fns.len() {
             self.created_fns.resize(i + 1, 0);
         }
-        self.created_fns[i] = u8::try_from(idx + 1)
+        if self.created_fns[i] == 0 {
+            self.created_fns_young.push(i as u32);
+        }
+        self.created_fns[i] = Self::fn_realm_byte(idx);
+    }
+
+    /// Records the default-prototype records of created realm `realm`
+    /// (`running_realm`'s numbering) — its `%Function.prototype%`,
+    /// `%Array.prototype%`, and `keep`, the object whose marking keeps it
+    /// alive (see [`RealmDefaults`]) — or, with `None`, forgets them (the
+    /// realm was freed). A realm numbered past the tags keeps explicit
+    /// links.
+    pub fn set_realm_defaults(&mut self, realm: usize, recs: Option<(Handle, Handle, Handle)>) {
+        if Self::realm_tag(realm).is_none() {
+            return;
+        }
+        if realm >= self.realm_defaults.len() {
+            if recs.is_none() {
+                return;
+            }
+            self.realm_defaults
+                .resize(realm + 1, RealmDefaults::default());
+        }
+        self.realm_defaults[realm] =
+            recs.map_or_else(RealmDefaults::default, |(f, a, k)| RealmDefaults {
+                fn_proto: Some(f),
+                array_proto: Some(a),
+                coll: [None; 2],
+                keep: Some(k),
+            });
+        while self.realm_defaults.last().is_some_and(|d| d.keep.is_none()) {
+            self.realm_defaults.pop();
+        }
+        self.refresh_realm_tags();
+    }
+
+    /// No created realm's tag: the running realm's tags while it has no
+    /// default-prototype records (see [`Realm::jit_array_tag`]).
+    pub const TAG_NONE: u8 = u8::MAX;
+
+    /// The tag of created realm `realm` (`running_realm`'s numbering): what
+    /// an array or collection carrying that realm's default `[[Prototype]]`
+    /// records (`realm + 1`, past both the main realm's and the explicit
+    /// link's records), or `None` for one numbered past the tags (or the
+    /// main realm).
+    #[inline]
+    #[must_use]
+    pub fn realm_tag(realm: usize) -> Option<u8> {
+        u8::try_from(realm + 1)
+            .ok()
+            .filter(|&t| realm != 0 && t < Self::TAG_NONE)
+    }
+
+    /// The default-prototype records of the created realm tagged `tag`.
+    #[inline]
+    fn defaults_of_tag(&self, tag: u8) -> Option<&RealmDefaults> {
+        self.realm_defaults.get(usize::from(tag).wrapping_sub(1))
+    }
+
+    /// Recomputes the running realm's tags ([`Realm::jit_array_tag`],
+    /// [`Realm::jit_coll_tag`], [`Realm::jit_tagless`]) and whether a new
+    /// array needs no explicit record (`jit_array_proto_default`).
+    fn refresh_realm_tags(&mut self) {
+        let realm = self.running_realm as usize;
+        if !self.in_created_realm {
+            self.jit_array_tag = crate::cell::ARRAY_PROTO_MAIN;
+            self.jit_coll_tag = crate::cell::COLL_PROTO_MAIN;
+            self.jit_tagless = false;
+            self.jit_array_proto_default = self
+                .array_proto_intrinsic
+                .is_none_or(|p| Some(p) == self.root_array_proto);
+            return;
+        }
+        let tag = Self::realm_tag(realm).filter(|_| {
+            self.realm_defaults
+                .get(realm)
+                .is_some_and(|d| d.keep.is_some())
+        });
+        match tag {
+            Some(t) => {
+                let arr_ok = self.array_proto_intrinsic.is_some()
+                    && self.realm_defaults[realm].array_proto == self.array_proto_intrinsic;
+                self.jit_array_tag = if arr_ok { t } else { Self::TAG_NONE };
+                self.jit_array_proto_default = arr_ok;
+                self.jit_coll_tag = t;
+                self.jit_tagless = false;
+            }
+            None => {
+                self.jit_array_tag = Self::TAG_NONE;
+                self.jit_array_proto_default = false;
+                self.jit_coll_tag = Self::TAG_NONE;
+                self.jit_tagless = true;
+            }
+        }
+    }
+
+    /// The `[[Prototype]]` a new dense array made now gets with no explicit
+    /// record ([`Realm::jit_array_tag`]'s): the first realm's
+    /// `%Array.prototype%` in the main realm, a created realm's default
+    /// record there. `None` when a new array needs an explicit link.
+    #[must_use]
+    #[inline]
+    pub(crate) fn running_array_default(&self) -> Option<Handle> {
+        if !self.in_created_realm {
+            return self.root_array_proto;
+        }
+        if self.jit_array_tag == Self::TAG_NONE {
+            return None;
+        }
+        self.defaults_of_tag(self.jit_array_tag)?.array_proto
+    }
+
+    /// The default `[[Prototype]]` an array's record names
+    /// ([`crate::cell::ArrayElems::proto_tag`]): the first realm's
+    /// `%Array.prototype%`, a created realm's default record, or `None` for
+    /// an explicit link (in the side tables).
+    #[must_use]
+    #[inline]
+    pub(crate) fn array_default_of_tag(&self, tag: u8) -> Option<Handle> {
+        match tag {
+            crate::cell::ARRAY_PROTO_MAIN => self.root_array_proto,
+            crate::cell::ARRAY_PROTO_SET => None,
+            t => self.defaults_of_tag(t)?.array_proto,
+        }
+    }
+
+    /// The default `Map` (`is_set` false) or `Set` constructor and its
+    /// `prototype` of the collection flag `tag` (`Cell::Collection`'s
+    /// `default_proto`).
+    #[must_use]
+    #[inline]
+    pub(crate) fn coll_default_of_tag(&self, tag: u8, is_set: bool) -> Option<(Handle, Handle)> {
+        match tag {
+            0 => None,
+            crate::cell::COLL_PROTO_MAIN => self.coll_default[usize::from(is_set)],
+            t => self.defaults_of_tag(t)?.coll[usize::from(is_set)],
+        }
+    }
+
+    /// The running realm's default `Map`/`Set` record slot for `is_set`
+    /// (`None` while it has none: a realm without a tag).
+    fn running_coll_default_mut(&mut self, is_set: bool) -> Option<&mut Option<(Handle, Handle)>> {
+        let k = usize::from(is_set);
+        if !self.in_created_realm {
+            return Some(&mut self.coll_default[k]);
+        }
+        if self.jit_tagless {
+            return None;
+        }
+        let i = self.running_realm as usize;
+        Some(&mut self.realm_defaults.get_mut(i)?.coll[k])
+    }
+
+    /// The running realm's default `[[Prototype]]` for a `Map`
+    /// (`is_set` false) or `Set` made by its default constructor, once
+    /// recorded.
+    #[must_use]
+    pub(crate) fn running_coll_default(&self, is_set: bool) -> Option<Handle> {
+        self.coll_default_of_tag(self.jit_coll_tag, is_set)
+            .map(|(_, p)| p)
+    }
+
+    /// The marking edge a cell carrying a created realm's tag adds: that
+    /// realm's [`RealmDefaults::keep`] (see [`Realm::realm_defaults`]).
+    /// (A collection adds its default record too, which the realm's
+    /// global object need not reach any more.)
+    fn realm_keep_edge(defaults: &[RealmDefaults], cell: &Cell, out: &mut Vec<Handle>) {
+        let (tag, coll) = match cell {
+            Cell::Array(a) => (a.proto_tag(), None),
+            Cell::Collection {
+                default_proto,
+                is_set,
+                ..
+            } => (*default_proto, Some(*is_set)),
+            _ => return,
+        };
+        if tag > crate::cell::ARRAY_PROTO_SET
+            && let Some(d) = defaults.get(usize::from(tag) - 1)
+        {
+            out.extend(d.keep);
+            if let Some((c, p)) = coll.and_then(|k| d.coll[usize::from(k)]) {
+                out.extend([c, p]);
+            }
+        }
+    }
+
+    /// The extra marking edges of `cell` its own trace does not report:
+    /// the symbols it uses as keys, and the realm a created realm's tag on
+    /// it names ([`Self::realm_keep_edge`]).
+    #[inline]
+    fn scan_edges(
+        symbols_by_id: &alloc::collections::BTreeMap<u64, Handle>,
+        defaults: &[RealmDefaults],
+        cell: &Cell,
+        out: &mut Vec<Handle>,
+    ) {
+        if !defaults.is_empty() {
+            Self::realm_keep_edge(defaults, cell, out);
+        }
+        Self::symbol_key_edges(symbols_by_id, cell, out);
+    }
+
+    /// [`Realm::created_fns`]'s entry for a function of created realm
+    /// `idx` (`created_realms`' numbering).
+    #[inline]
+    #[must_use]
+    pub fn fn_realm_byte(idx: usize) -> u8 {
+        u8::try_from(idx + 1)
             .ok()
             .filter(|&n| n < Self::FN_REALM_FAR)
-            .unwrap_or(Self::FN_REALM_FAR);
+            .unwrap_or(Self::FN_REALM_FAR)
+    }
+
+    /// After a collection swept: clears the [`Realm::created_fns`] entries
+    /// of the slots it freed — for a minor one only those noted since the
+    /// last collection can be (`created_fns_young`), for a full one any.
+    fn prune_created_fns(&mut self, full: bool) {
+        let heap = &self.heap;
+        let fns = &mut self.created_fns;
+        if full {
+            for (i, b) in fns.iter_mut().enumerate() {
+                if *b != 0 && heap.live_handle_at(i as u32).is_none() {
+                    *b = 0;
+                }
+            }
+        } else {
+            for &i in &self.created_fns_young {
+                if heap.live_handle_at(i).is_none()
+                    && let Some(b) = fns.get_mut(i as usize)
+                {
+                    *b = 0;
+                }
+            }
+        }
+        self.created_fns_young.clear();
+        while fns.last() == Some(&0) {
+            fns.pop();
+        }
     }
 
     /// [`Realm::created_fns`]'s mark of a function of a created realm whose
     /// number does not fit (looked up in `Interp::fn_realm`).
     pub const FN_REALM_FAR: u8 = u8::MAX;
-
-    /// Rebuilds [`Realm::created_fns`] from the functions of created realms
-    /// that still live (`raws`, handles' raw bits), dropping the bits of
-    /// slots freed since.
-    pub fn rebuild_created_fns(&mut self, fns: impl Iterator<Item = (u64, usize)>) {
-        self.created_fns.clear();
-        for (raw, idx) in fns {
-            self.note_created_fn(raw, idx);
-        }
-    }
 
     /// The realm of the function `h` by [`Realm::created_fns`]
     /// (`running_realm`'s numbering: `0` the main realm's), or
@@ -2699,10 +3003,7 @@ impl Realm {
                 is_set,
                 is_weak: false,
                 ..
-            }) => Some((
-                *is_set,
-                self.coll_default[usize::from(*is_set)].map(|(_, p)| p),
-            )),
+            }) => Some((*is_set, self.running_coll_default(*is_set))),
             _ => None,
         }
     }
@@ -2836,6 +3137,22 @@ impl Realm {
         core::mem::offset_of!(Realm, jit_array_proto_default)
     }
 
+    /// The byte offsets, within a `Realm`, of `jit_array_tag` and
+    /// `jit_coll_tag` (bytes), which compiled code's array and collection
+    /// paths compare a cell's `[[Prototype]]` record with.
+    #[cfg(all(feature = "jit", jit_native))]
+    #[must_use]
+    pub(crate) fn jit_array_tag_offset() -> usize {
+        core::mem::offset_of!(Realm, jit_array_tag)
+    }
+
+    /// See [`Realm::jit_array_tag_offset`].
+    #[cfg(all(feature = "jit", jit_native))]
+    #[must_use]
+    pub(crate) fn jit_coll_tag_offset() -> usize {
+        core::mem::offset_of!(Realm, jit_coll_tag)
+    }
+
     /// The byte offset, within a `Realm`, of `jit_vmfn_plain` (a `bool`),
     /// which compiled code's inline closure allocation requires set.
     #[cfg(all(feature = "jit", jit_native))]
@@ -2859,9 +3176,7 @@ impl Realm {
     /// Recomputes `jit_array_proto_default` after either array prototype
     /// pointer changed: exactly when `new_array_cell` records nothing.
     fn refresh_array_proto_default(&mut self) {
-        self.jit_array_proto_default = self
-            .array_proto_intrinsic
-            .is_none_or(|p| Some(p) == self.root_array_proto);
+        self.refresh_realm_tags();
     }
 
     /// What compiled code's inline object allocation reads, as byte offsets
@@ -5379,6 +5694,14 @@ impl Realm {
         if let Some(p) = self.array_proto_intrinsic
             && Some(p) != self.root_array_proto
         {
+            // (A created realm's own default record: `realm_defaults`.)
+            if self.jit_array_proto_default {
+                let tag = self.jit_array_tag;
+                if let Some(Cell::Array(a)) = self.heap.get_mut(h) {
+                    a.set_realm_tag(tag);
+                }
+                return h;
+            }
             self.native_protos.insert(h.to_raw(), p);
             self.gc_side_log.push(h.to_raw());
             self.mark_array_proto_set(h);
@@ -5484,7 +5807,7 @@ impl Realm {
         self.heap.alloc(Cell::Collection {
             is_set,
             is_weak: false,
-            default_proto: false,
+            default_proto: 0,
             entries: Vec::with_capacity(4),
             live: 0,
             iters: 0,
@@ -7202,6 +7525,17 @@ impl Realm {
         if self.has_explicit_null_proto(handle) {
             return None;
         }
+        // A created realm's VM closure with no explicit link (see
+        // `realm_defaults`).
+        if !self.realm_defaults.is_empty()
+            && matches!(cell, Some(Cell::VmFunction { .. }))
+            && let Some(p) = self
+                .realm_defaults
+                .get(usize::from(self.fn_realm_no(handle)))
+                .and_then(|d| d.fn_proto)
+        {
+            return Some(p);
+        }
         // A VM closure with no explicit link (see `vm_fn_default_proto`):
         // the commonest of these cells, tested first (none of the kinds
         // below is one).
@@ -7213,14 +7547,15 @@ impl Realm {
             }
             return Some(p);
         }
-        // A Map/Set made by its default constructor (see `coll_default`).
+        // A Map/Set made by its default constructor (see `coll_default`,
+        // `realm_defaults`).
         if let Some(Cell::Collection {
-            default_proto: true,
+            default_proto: tag @ 1..,
             is_set,
             ..
         }) = cell
         {
-            return self.coll_default[usize::from(*is_set)].map(|(_, p)| p);
+            return self.coll_default_of_tag(*tag, *is_set).map(|(_, p)| p);
         }
         // A RegExp with no explicit link (see `regexp_default_proto`).
         if let Some(p) = self.regexp_default_proto
@@ -7235,9 +7570,15 @@ impl Realm {
             return Some(p);
         }
         // The commonest remaining case first (the last test below, which no
-        // other test in between accepts): a dense array.
-        if matches!(cell, Some(Cell::Array(_))) {
-            return self.root_array_proto;
+        // other test in between accepts): a dense array, the first realm's
+        // or a created realm's (`realm_defaults`) by its record.
+        if let Some(Cell::Array(a)) = cell {
+            return match a.proto_tag() {
+                crate::cell::ARRAY_PROTO_MAIN | crate::cell::ARRAY_PROTO_SET => {
+                    self.root_array_proto
+                }
+                t => self.array_default_of_tag(t),
+            };
         }
         // A Symbol primitive's `[[Prototype]]` is `%Symbol.prototype%`.
         if matches!(cell, Some(Cell::Symbol { .. })) {
@@ -7266,6 +7607,16 @@ impl Realm {
         ) {
             if self.callable_null_protos.contains(&handle.to_raw()) {
                 return None;
+            }
+            // A created realm's built-in: its own `%Function.prototype%`
+            // (`realm_defaults`), whichever realm runs.
+            if !self.realm_defaults.is_empty()
+                && let Some(p) = self
+                    .realm_defaults
+                    .get(usize::from(self.fn_realm_no(handle)))
+                    .and_then(|d| d.fn_proto)
+            {
+                return Some(p);
             }
             return self.function_proto_intrinsic;
         }
@@ -11193,6 +11544,8 @@ impl Realm {
             owed_fn_protos_old,
             vm_array_iter,
             weak,
+            created_fns,
+            realm_defaults,
             ..
         } = self;
         // The weak collections are ephemeron tables too (`weak_coll`).
@@ -11202,7 +11555,7 @@ impl Realm {
         let marked = gc::mark_with_ephemerons_scan(
             heap,
             roots.iter().copied(),
-            |cell, out| Self::symbol_key_edges(symbols_by_id, cell, out),
+            |cell, out| Self::scan_edges(symbols_by_id, realm_defaults, cell, out),
             |heap, marked, extra| {
                 wscan.expand(heap, marked, extra);
                 Self::ephemeron_expand(marked, aux_props, fn_protos, fn_ctor, extra);
@@ -11212,7 +11565,15 @@ impl Realm {
                         extra.push(*proto);
                     }
                 }
-                extern_expand(marked, extra);
+                // (With the per-slot realm table of functions: which
+                // created realms have one marked.)
+                extern_expand(
+                    &gc::MarksWithFns {
+                        marked,
+                        fns: created_fns,
+                    },
+                    extra,
+                );
             },
         );
         extern_prune(&marked);
@@ -11251,6 +11612,7 @@ impl Realm {
         );
         // Phase 3 — sweep the unmarked objects and promote the survivors.
         let stats = gc::sweep_full(heap, &marked);
+        self.prune_created_fns(true);
         self.collect_finalizations();
         stats
     }
@@ -11303,6 +11665,7 @@ impl Realm {
             owed_fn_protos_old,
             vm_array_iter,
             weak,
+            realm_defaults,
             ..
         } = self;
         use gc::LiveSet as _;
@@ -11311,7 +11674,7 @@ impl Realm {
         let walk_all = core::mem::take(gc_side_walk_all);
         if heap.gc_verify()
             && let Some((container, target)) = gc::remembered_violation(heap, |cell, out| {
-                Self::symbol_key_edges(symbols_by_id, cell, out);
+                Self::scan_edges(symbols_by_id, realm_defaults, cell, out);
                 Self::weak_verify_edges(cell, out);
             })
         {
@@ -11338,7 +11701,7 @@ impl Realm {
         let mark = gc::mark_minor(
             heap,
             roots,
-            |cell, out| Self::symbol_key_edges(symbols_by_id, cell, out),
+            |cell, out| Self::scan_edges(symbols_by_id, realm_defaults, cell, out),
             |heap, live, extra| {
                 wscan.expand(heap, live, extra);
                 if walk_all {
@@ -11449,6 +11812,7 @@ impl Realm {
         aux_props.clear_fresh();
         gc_symbol_log.clear();
         let stats = gc::sweep_minor(heap, mark);
+        self.prune_created_fns(false);
         self.collect_finalizations();
         stats
     }
@@ -11536,6 +11900,7 @@ impl Realm {
                 owed_fn_protos,
                 owed_fn_protos_old,
                 weak,
+                realm_defaults,
                 ..
             } = self;
             let mut wscan = weak.scan_full(heap);
@@ -11545,7 +11910,7 @@ impl Realm {
             let marked = gc::mark_with_ephemerons_scan(
                 heap,
                 roots.iter().copied().chain(weak_roots),
-                |cell, out| Self::symbol_key_edges(symbols_by_id, cell, out),
+                |cell, out| Self::scan_edges(symbols_by_id, realm_defaults, cell, out),
                 |heap, marked, extra| {
                     wscan.expand(heap, marked, extra);
                     Self::ephemeron_expand(marked, aux_props, fn_protos, fn_ctor, extra);
@@ -11590,6 +11955,16 @@ impl Realm {
         // this reproduces the same marked set.
         let extra = self.gc_side_table_values();
         let mut all: alloc::vec::Vec<Handle> = roots.iter().copied().chain(extra).collect();
+        // The per-slot realm table moves with its functions.
+        let tagged_fns: alloc::vec::Vec<(Handle, u8)> = self
+            .created_fns
+            .iter()
+            .enumerate()
+            .filter(|&(_, &b)| b != 0)
+            .filter_map(|(i, &b)| Some((self.heap.live_handle_at(i as u32)?, b)))
+            .collect();
+        self.created_fns.clear();
+        self.created_fns_young.clear();
 
         // Split the borrow so the moving collector (which takes `&mut heap`) can hand the
         // forwarding function to a closure that repairs the realm's out-of-heap handle tables.
@@ -11610,10 +11985,31 @@ impl Realm {
             owed_fn_protos,
             coll_default,
             weak,
+            created_fns,
+            realm_defaults,
             ..
         } = self;
         let stats = gc::compact_with(heap, &mut all, &mut |forward| {
             weak.relocate(forward);
+            for d in realm_defaults.iter_mut() {
+                for h in [&mut d.fn_proto, &mut d.array_proto, &mut d.keep]
+                    .into_iter()
+                    .flatten()
+                {
+                    *h = forward(*h);
+                }
+                for (c, p) in d.coll.iter_mut().flatten() {
+                    *c = forward(*c);
+                    *p = forward(*p);
+                }
+            }
+            for &(h, b) in &tagged_fns {
+                let i = forward(h).index() as usize;
+                if i >= created_fns.len() {
+                    created_fns.resize(i + 1, 0);
+                }
+                created_fns[i] = b;
+            }
             for h in owed_fn_protos.iter_mut() {
                 *h = forward(Handle::from_raw(*h)).to_raw();
             }
@@ -11695,6 +12091,7 @@ impl Realm {
         let mut marker = gc::IncrementalMarker::new(roots);
         while !marker.step(&self.heap, step_budget.max(1)) {}
         let swept = marker.sweep(&mut self.heap);
+        self.prune_created_fns(true);
         Stats {
             marked: before - swept,
             swept,
@@ -11736,6 +12133,7 @@ impl Realm {
         self.jit_marking = false;
         let before = self.heap.len();
         let swept = marker.sweep(&mut self.heap);
+        self.prune_created_fns(true);
         Stats {
             marked: before - swept,
             swept,

@@ -12886,7 +12886,7 @@ impl JitFunction {
                 a.g_cmp_byte_imm(call_seq::r::R15, cl.hosted, 0);
                 a.g_jcc(call_seq::cc::E, $general);
                 a.g_load(call_seq::r::R9, call_seq::r::R15, cl.realm);
-                a.g_cmp_byte_imm(call_seq::r::R9, cl.multi_realm, 0);
+                a.g_cmp_byte_imm(call_seq::r::R9, cl.tagless, 0);
                 a.g_jcc(call_seq::cc::NE, $general);
                 a.p_str_proof($method, $prove, $general);
                 if let Some(p) = proof {
@@ -14655,7 +14655,7 @@ impl JitFunction {
                             a.g_cmp_byte_imm(call_seq::r::R15, cl.hosted, 0);
                             a.g_jcc(call_seq::cc::E, slow);
                             a.g_load(call_seq::r::R9, call_seq::r::R15, cl.realm);
-                            a.g_cmp_byte_imm(call_seq::r::R9, cl.multi_realm, 0);
+                            a.g_cmp_byte_imm(call_seq::r::R9, cl.tagless, 0);
                             a.g_jcc(call_seq::cc::NE, slow);
                         }
                         a.bind(retry);
@@ -14668,7 +14668,7 @@ impl JitFunction {
                             (fill, slow, done),
                             helpers.coll_lookup as usize as u64,
                             cm_plan.get(op_idx).copied().unwrap_or(0),
-                            proof.map(|p| (p, cl.hosted, cl.multi_realm)),
+                            proof.map(|p| (p, cl.hosted, cl.tagless)),
                         );
                         let cold = a.cold_begin();
                         a.bind(fill);
@@ -14712,7 +14712,7 @@ impl JitFunction {
                         a.g_cmp_byte_imm(call_seq::r::R15, cl.hosted, 0);
                         a.g_jcc(call_seq::cc::E, slow);
                         a.g_load(call_seq::r::R9, call_seq::r::R15, cl.realm);
-                        a.g_cmp_byte_imm(call_seq::r::R9, cl.multi_realm, 0);
+                        a.g_cmp_byte_imm(call_seq::r::R9, cl.tagless, 0);
                         a.g_jcc(call_seq::cc::NE, slow);
                         a.bind(retry);
                         a.coll_update(
@@ -15052,7 +15052,7 @@ impl JitFunction {
                         a.g_cmp_byte_imm(call_seq::r::R15, cl.hosted, 0);
                         a.g_jcc(call_seq::cc::E, general);
                         a.g_load(call_seq::r::R9, call_seq::r::R15, cl.realm);
-                        a.g_cmp_byte_imm(call_seq::r::R9, cl.multi_realm, 0);
+                        a.g_cmp_byte_imm(call_seq::r::R9, cl.tagless, 0);
                         a.g_jcc(call_seq::cc::NE, general);
                         a.p_str_proof(si.method_ptr, prove, general);
                         walk_to_slot!(recv, general);
@@ -15060,7 +15060,12 @@ impl JitFunction {
                         a.jne(general);
                         a.cmp_byte_at_rcx_imm(layout.off_arr_side, 0);
                         a.jne(general);
-                        a.cmp_byte_at_rcx_imm(layout.off_arr_proto_set, 0);
+                        a.p_cmp_realm_tag(
+                            cl.realm,
+                            layout.props.array_tag,
+                            layout.off_arr_proto_set,
+                            call_seq::r::R11,
+                        );
                         a.jne(general);
                         let op_ptr: *const crate::nbvm::Op = bytecode.get(op_idx)?;
                         a.mov_rdi_r15();
@@ -18688,14 +18693,19 @@ impl JitFunction {
                         a.g_cmp_byte_imm(call_seq::r::R15, cl.hosted, 0);
                         a.g_jcc(call_seq::cc::E, miss);
                         a.g_load(call_seq::r::R9, call_seq::r::R15, cl.realm);
-                        a.g_cmp_byte_imm(call_seq::r::R9, cl.multi_realm, 0);
+                        a.g_cmp_byte_imm(call_seq::r::R9, cl.tagless, 0);
                         a.g_jcc(call_seq::cc::NE, miss);
                         walk_to_slot!(obj, miss);
                         a.cmp_byte_at_rcx_imm(layout.off_cell_tag, layout.cell_array_disc);
                         a.jne(miss);
                         a.cmp_byte_at_rcx_imm(layout.off_arr_side, 0);
                         a.jne(miss);
-                        a.cmp_byte_at_rcx_imm(layout.off_arr_proto_set, 0);
+                        a.p_cmp_realm_tag(
+                            cl.realm,
+                            layout.props.array_tag,
+                            layout.off_arr_proto_set,
+                            call_seq::r::R11,
+                        );
                         a.jne(miss);
                         // (Falls through with `rax` = the slot's value, the
                         // proved built-in.)
@@ -18732,7 +18742,7 @@ impl JitFunction {
                         a.g_cmp_byte_imm(call_seq::r::R15, cl.hosted, 0);
                         a.g_jcc(call_seq::cc::E, miss);
                         a.g_load(call_seq::r::R9, call_seq::r::R15, cl.realm);
-                        a.g_cmp_byte_imm(call_seq::r::R9, cl.multi_realm, 0);
+                        a.g_cmp_byte_imm(call_seq::r::R9, cl.tagless, 0);
                         a.g_jcc(call_seq::cc::NE, miss);
                         a.coll_method_read(
                             &layout,
@@ -21194,7 +21204,7 @@ impl JitFunction {
                             a.g_cmp_byte_imm(call_seq::r::R15, cl.hosted, 0);
                             a.g_jcc(call_seq::cc::E, general);
                             a.g_load(call_seq::r::R9, call_seq::r::R15, cl.realm);
-                            a.g_cmp_byte_imm(call_seq::r::R9, cl.multi_realm, 0);
+                            a.g_cmp_byte_imm(call_seq::r::R9, cl.tagless, 0);
                             a.g_jcc(call_seq::cc::NE, general);
                             a.bind(retry);
                             if let Some(acc) = dv {
@@ -21342,7 +21352,7 @@ impl JitFunction {
                         a.g_cmp_byte_imm(call_seq::r::R15, cl.hosted, 0);
                         a.g_jcc(call_seq::cc::E, general);
                         a.g_load(call_seq::r::R9, call_seq::r::R15, cl.realm);
-                        a.g_cmp_byte_imm(call_seq::r::R9, cl.multi_realm, 0);
+                        a.g_cmp_byte_imm(call_seq::r::R9, cl.tagless, 0);
                         a.g_jcc(call_seq::cc::NE, general);
                         a.load_rax(disp(callee));
                         a.p_str_proof_rax(si.method_ptr, prove, general);

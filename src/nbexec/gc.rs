@@ -214,7 +214,6 @@ impl Interp {
         // (`RefCell` because the expand hook reads the table and the prune hook
         // rewrites it, and both are handed to the collector at once.)
         let arg_maps = core::cell::RefCell::new(core::mem::take(&mut self.arg_maps));
-        let fns_before = self.fn_realm.len();
         let fn_realm = core::cell::RefCell::new(core::mem::take(&mut self.fn_realm));
         let env_realm = core::cell::RefCell::new(core::mem::take(&mut self.env_realm));
         let realms = &self.created_realms;
@@ -257,12 +256,8 @@ impl Interp {
             },
         );
         self.arg_maps = arg_maps.into_inner();
+        // (The per-slot realm table dropped its dead functions itself.)
         self.fn_realm = fn_realm.into_inner();
-        if self.fn_realm.len() < fns_before {
-            // (Dead functions' slots may be reused by the main realm's.)
-            self.realm
-                .rebuild_created_fns(self.fn_realm.iter().map(|(k, v)| (*k, *v)));
-        }
         self.env_realm = env_realm.into_inner();
         if ran.is_some() {
             for s in self.rooted_scopes().into_iter().flatten() {
@@ -321,6 +316,7 @@ impl Interp {
                 continue;
             }
             *r = CreatedRealm::freed();
+            self.realm.set_realm_defaults(i + 1, None);
             self.free_realms.push(i);
             freed_any = true;
         }
@@ -351,16 +347,35 @@ impl Interp {
     /// Records that the function at `raw` (a handle's raw bits) belongs to
     /// created realm `idx` (`GetFunctionRealm`), for the host and for the
     /// main realm's fast paths (`Realm::is_created_fn`).
+    /// The per-slot table (`Realm::created_fns`) is the record for a realm
+    /// numbered below [`Realm::FN_REALM_FAR`](crate::realm::Realm::FN_REALM_FAR);
+    /// `fn_realm` holds the functions of the realms past it.
     pub(crate) fn note_fn_realm(&mut self, raw: u64, idx: usize) {
-        self.fn_realm.insert(raw, idx);
+        if crate::realm::Realm::fn_realm_byte(idx) == crate::realm::Realm::FN_REALM_FAR {
+            self.fn_realm.insert(raw, idx);
+        } else {
+            self.fn_realm.remove(&raw);
+        }
         self.realm.note_created_fn(raw, idx);
     }
 
     /// [`note_fn_realm`](Self::note_fn_realm) unless `raw` already has a
     /// realm.
     pub(crate) fn note_fn_realm_once(&mut self, raw: u64, idx: usize) {
-        let idx = *self.fn_realm.entry(raw).or_insert(idx);
-        self.realm.note_created_fn(raw, idx);
+        if self.fn_realm_of(raw).is_none() {
+            self.note_fn_realm(raw, idx);
+        }
+    }
+
+    /// The created realm (`created_realms` index) the function at `raw` (a
+    /// handle's raw bits) was noted in, if any: the per-slot table's entry,
+    /// or `fn_realm`'s for a realm numbered past it.
+    pub(crate) fn fn_realm_of(&self, raw: u64) -> Option<usize> {
+        match self.realm.fn_realm_no(Handle::from_raw(raw)) {
+            0 => None,
+            crate::realm::Realm::FN_REALM_FAR => self.fn_realm.get(&raw).copied(),
+            n => Some(usize::from(n) - 1),
+        }
     }
 
     /// How many created realms are alive (not freed), and how many slots
@@ -745,6 +760,15 @@ fn expand_live_realms(
     for (&key, &i) in fn_realm.iter().chain(env_realm.iter()) {
         if !live.get(i).copied().unwrap_or(true) && marked.contains(&Handle::from_raw(key)) {
             wake(i, live, extra);
+        }
+    }
+    // The functions of the realms numbered below `FN_REALM_FAR`, by slot.
+    for (slot, &b) in marked.created_fns().iter().enumerate() {
+        if b != 0 && b != crate::realm::Realm::FN_REALM_FAR {
+            let i = usize::from(b) - 1;
+            if !live.get(i).copied().unwrap_or(true) && marked.contains_index(slot) {
+                wake(i, live, extra);
+            }
         }
     }
 }

@@ -512,6 +512,16 @@ impl Interp {
         // (Its intrinsics name it: entering it makes it the running realm.)
         self.created_realms[idx].intrinsics.realm =
             u32::try_from(idx + 1).unwrap_or(crate::realm::Realm::REALM_BUILDING);
+        // Its default-prototype records (`Realm::realm_defaults`): a
+        // closure, array or collection it makes needs no explicit link; one
+        // that lives keeps it alive through its global object.
+        if let (Some(fp), Some(ap), Some(g)) = (
+            new_intrinsics.function_proto,
+            new_intrinsics.array_proto,
+            new_global_this.as_handle().map(Handle::from_raw),
+        ) {
+            self.realm.set_realm_defaults(idx + 1, Some((fp, ap, g)));
+        }
         // `GetFunctionRealm` tagging: every function the build made (its
         // `Object`/`Function`/`Array`/… constructors AND their prototype
         // methods / accessor getters+setters / static methods, each a distinct

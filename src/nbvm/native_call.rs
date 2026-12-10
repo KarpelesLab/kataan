@@ -1090,7 +1090,7 @@ pub(super) fn prove_array_push(realm: &mut Realm, site: &mut crate::jit::MethodS
     // its auxiliary object for life, except across a cell swap, which bumps
     // the prototype epoch.)
     let start = realm
-        .root_array_proto()
+        .running_array_default()
         .and_then(|p| match realm.jit_object(p) {
             Some(_) => Some(p),
             None => realm.jit_aux_of(p),
@@ -1148,7 +1148,7 @@ pub(super) fn prove_dataview(
 #[cfg(all(feature = "jit", jit_native))]
 pub(super) fn prove_array_hof(realm: &mut Realm, site: &mut crate::jit::MethodSite) {
     let start = realm
-        .root_array_proto()
+        .running_array_default()
         .and_then(|p| match realm.jit_object(p) {
             Some(_) => Some(p),
             None => realm.jit_aux_of(p),
@@ -1165,7 +1165,7 @@ pub(super) fn prove_array_hof(realm: &mut Realm, site: &mut crate::jit::MethodSi
 #[cfg(all(feature = "jit", jit_native))]
 pub(super) fn prove_array_pop(realm: &mut Realm, site: &mut crate::jit::MethodSite) {
     let start = realm
-        .root_array_proto()
+        .running_array_default()
         .and_then(|p| match realm.jit_object(p) {
             Some(_) => Some(p),
             None => realm.jit_aux_of(p),
@@ -1415,7 +1415,7 @@ pub(crate) const STR_CALL_LENT: u8 = 0x80;
 #[cfg(all(feature = "jit", jit_native))]
 pub(super) fn prove_array_shift(realm: &mut Realm, site: &mut crate::jit::MethodSite) {
     let start = realm
-        .root_array_proto()
+        .running_array_default()
         .and_then(|p| match realm.jit_object(p) {
             Some(_) => Some(p),
             None => realm.jit_aux_of(p),

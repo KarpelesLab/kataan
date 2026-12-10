@@ -472,6 +472,9 @@ impl Drop for ExternalBytes {
 /// [`Cell::Collection`]'s `remaps`): `(epoch before, map)` pairs.
 pub type CollRemaps = Vec<(u32, Vec<u32>)>;
 
+/// [`Cell::Collection`]'s `default_proto` for the main realm's default.
+pub const COLL_PROTO_MAIN: u8 = 1;
+
 /// A heap-allocated reference value.
 ///
 /// No `repr`: the enum takes its tag from the niche of an object's first
@@ -607,15 +610,19 @@ pub enum Cell {
         is_set: bool,
         /// Whether this is a `WeakMap`/`WeakSet` (keys must be objects/symbols).
         is_weak: bool,
-        /// Whether its `[[Prototype]]` is the realm's default for its kind
+        /// Whether its `[[Prototype]]` is a realm's default for its kind
         /// (`Realm::link_collection_proto`): the `Map`/`Set` constructor's
         /// own `prototype`, recorded once instead of a side-table entry per
-        /// collection. An explicit link made later (`setPrototypeOf`) takes
+        /// collection — `0` for none, [`COLL_PROTO_MAIN`] for the main
+        /// realm's, a created realm's tag (`Realm::realm_tag`) for that
+        /// realm's. An explicit link made later (`setPrototypeOf`) takes
         /// precedence over it. A collection so flagged has no auxiliary
         /// object (no own named property) and is not host-exotic: gaining
         /// either turns the flag into an explicit link
-        /// (`Realm::coll_default_to_explicit`).
-        default_proto: bool,
+        /// (`Realm::coll_default_to_explicit`). Compiled code compares it
+        /// with the running realm's tag for collections
+        /// (`Realm::jit_coll_tag`).
+        default_proto: u8,
         /// The entries, in insertion order, compared by `SameValueZero`-ish
         /// strict equality. A deleted entry stays in place as a tombstone
         /// (`(hole, hole)`), so a live iterator's index cursor stays valid; the
@@ -685,6 +692,13 @@ const _: () = assert!(core::mem::size_of::<ArrayElems>() + 8 <= core::mem::size_
 /// (see [`ArrayElems`]).
 pub const ARRAY_INLINE_CAP: usize = 3;
 
+/// [`ArrayElems`]' `[[Prototype]]` record for the first realm's
+/// `%Array.prototype%`.
+pub const ARRAY_PROTO_MAIN: u8 = 0;
+
+/// [`ArrayElems`]' `[[Prototype]]` record for one set explicitly.
+pub const ARRAY_PROTO_SET: u8 = 1;
+
 /// [`ArrayElems`]'s `inline_len` while the elements live in the `Vec`.
 pub const ARRAY_ON_HEAP: u8 = u8::MAX;
 
@@ -726,7 +740,13 @@ pub const ARRAY_ON_HEAP: u8 = u8::MAX;
 pub struct ArrayElems {
     elems: Vec<NanBox>,
     side: bool,
-    proto_set: bool,
+    /// The array's `[[Prototype]]` record: [`ARRAY_PROTO_MAIN`] (the first
+    /// realm's `%Array.prototype%`), [`ARRAY_PROTO_SET`] (set explicitly, a
+    /// realm side-table entry or an explicit `null`; sticky), or a created
+    /// realm's tag (`Realm::realm_tag`: that realm's `%Array.prototype%`, its
+    /// default record). Compiled code compares it with the running realm's
+    /// tag for arrays (`Realm::jit_array_tag`).
+    proto_set: u8,
     inline_len: u8,
     /// Queue mode's dead prefix length (meaningless otherwise; compiled
     /// code's inline allocation leaves it unset).
@@ -864,7 +884,7 @@ impl ArrayElems {
             Self {
                 elems: Vec::new(),
                 side: false,
-                proto_set: false,
+                proto_set: ARRAY_PROTO_MAIN,
                 inline_len: elems.len() as u8,
                 head: 0,
                 inline,
@@ -879,7 +899,7 @@ impl ArrayElems {
         Self {
             elems,
             side: false,
-            proto_set: false,
+            proto_set: ARRAY_PROTO_MAIN,
             inline_len: ARRAY_ON_HEAP,
             head: 0,
             inline: INLINE_FILL,
@@ -897,15 +917,31 @@ impl ArrayElems {
         self.side = true;
     }
 
-    /// Whether the array's `[[Prototype]]` was (ever) set explicitly.
+    /// Whether the array's `[[Prototype]]` may be other than the first
+    /// realm's `%Array.prototype%`: set explicitly (ever), or a created
+    /// realm's default.
     #[must_use]
     pub fn has_proto_set(&self) -> bool {
+        self.proto_set != ARRAY_PROTO_MAIN
+    }
+
+    /// The array's `[[Prototype]]` record (see the field).
+    #[must_use]
+    #[inline]
+    pub fn proto_tag(&self) -> u8 {
         self.proto_set
     }
 
     /// Records that the array's `[[Prototype]]` was set explicitly.
     pub fn mark_proto_set(&mut self) {
-        self.proto_set = true;
+        self.proto_set = ARRAY_PROTO_SET;
+    }
+
+    /// Records that the array's `[[Prototype]]` is the default of the
+    /// created realm tagged `tag` (`Realm::realm_tag`).
+    pub fn set_realm_tag(&mut self, tag: u8) {
+        debug_assert!(tag > ARRAY_PROTO_SET);
+        self.proto_set = tag;
     }
 
     /// Whether the elements are inline (in the cell).
@@ -1595,7 +1631,7 @@ pub(crate) fn jit_coll_layout() -> CollCellLayout {
     let cell = Cell::Collection {
         is_set: true,
         is_weak: false,
-        default_proto: false,
+        default_proto: 0,
         entries,
         live: 3,
         iters: 0,

@@ -67,3 +67,14 @@ fn vm_from_esm() {
 fn vm_realms_fast_paths() {
     assert_eq!(run("realms.js"), expected("realms.js"));
 }
+
+/// A context's own default prototypes (`Realm::realm_defaults`): its
+/// arrays, closures, built-ins and collections carry its own prototypes
+/// seen from either realm, its compiled loops see a change to its `push` or
+/// `Map.prototype.get`, main code pushing onto its array goes through its
+/// `push`, its objects outlive it while other contexts come and go, and
+/// hundreds of contexts live at once.
+#[test]
+fn vm_realm_default_protos() {
+    assert_eq!(run("realm_defaults.js"), expected("realm_defaults.js"));
+}

@@ -2020,23 +2020,18 @@ impl Interp {
     /// main realm). An ordinary/native function is looked up in the `fn_realm`
     /// side table (absent ⇒ main realm).
     pub(crate) fn get_function_realm(&self, f: Handle) -> Option<usize> {
-        // Every path below ends in a `fn_realm` lookup, so with no entry there
-        // the answer is `None` — skip the hidden-property reads (the common
-        // single-realm case, on every host-side call).
-        if self.fn_realm.is_empty() {
+        // Every path below ends in a function's realm record, so with no
+        // created realm the answer is `None` — skip the hidden-property reads
+        // (the common single-realm case, on every host-side call). (A live
+        // function of a created realm keeps it alive.)
+        if self.created_realms.is_empty() {
             return None;
         }
         // A function cell (never a bound function object or a proxy) is its
         // own realm's: one no created realm owns is the main realm's.
         if self.realm.is_callable_cell(f) || self.realm.is_vm_function(f) {
-            if !self.realm.is_created_fn(f) {
-                return None;
-            }
             // (No bound function object nor proxy: its own entry.)
-            return match self.realm.fn_realm_no(f) {
-                crate::realm::Realm::FN_REALM_FAR => self.fn_realm.get(&f.to_raw()).copied(),
-                n => Some(usize::from(n) - 1),
-            };
+            return self.fn_realm_of(f.to_raw());
         }
         if let Some(target) = self.realm.get_property(f, BOUND_TARGET)
             && let Some(th) = target.as_handle().map(Handle::from_raw)
@@ -2046,10 +2041,7 @@ impl Interp {
         if let Some((target, _)) = self.realm.proxy_at(f) {
             return self.get_function_realm(target);
         }
-        if let Some(idx) = self.fn_realm.get(&f.to_raw()).copied() {
-            return Some(idx);
-        }
-        None
+        self.fn_realm_of(f.to_raw())
     }
 
     /// The `created_realms` index of the realm a *captured closure scope* roots

@@ -2,9 +2,10 @@
 //!
 //! The site's method proof (`MethodSite::set_str_proof`, made by
 //! `native_call::prove_array_push`) says that the lookup of `push` on an
-//! array without side-table state or a set `[[Prototype]]` finds the
-//! built-in (`Realm::plain_recv_lookup_start` starts it at the realm's first
-//! `%Array.prototype%`, which owns it as a data property). With that,
+//! array without side-table state whose `[[Prototype]]` is the running
+//! realm's default (its record is the running realm's tag for arrays,
+//! `Realm::jit_array_tag`) finds the built-in: that default
+//! `%Array.prototype%` owns it as a data property. With that,
 //! `push` of one value is exactly what `Realm::array_push_plain` does — the
 //! array's elements gain the value at the end — under the same guards:
 //! no array prototype has an index accessor, the array never had side-table
@@ -86,7 +87,7 @@ impl X64Assembler {
         self.jne(miss);
         self.cmp_byte_at_rcx_imm(l.off_arr_side, 0);
         self.jne(miss);
-        self.cmp_byte_at_rcx_imm(l.off_arr_proto_set, 0);
+        self.p_cmp_realm_tag(realm_off, l.props.array_tag, l.off_arr_proto_set, r::R11);
         self.jne(miss);
         // (`proved`: the site's run proof covers the realm's flag.)
         if !proved {
@@ -162,7 +163,7 @@ impl X64Assembler {
         self.jne(miss);
         self.cmp_byte_at_rcx_imm(l.off_arr_side, 0);
         self.jne(miss);
-        self.cmp_byte_at_rcx_imm(l.off_arr_proto_set, 0);
+        self.p_cmp_realm_tag(realm_off, l.props.array_tag, l.off_arr_proto_set, r::R11);
         self.jne(miss);
         self.g_load(r::R11, r::R15, realm_off);
         self.g_cmp_byte_imm(r::R11, l.props.proto_index_dirty, 0);
@@ -283,7 +284,7 @@ impl X64Assembler {
         self.jne(miss);
         self.cmp_byte_at_rcx_imm(l.off_arr_side, 0);
         self.jne(miss);
-        self.cmp_byte_at_rcx_imm(l.off_arr_proto_set, 0);
+        self.p_cmp_realm_tag(realm_off, l.props.array_tag, l.off_arr_proto_set, r::R11);
         self.jne(miss);
         // (`proved`: the site's run proof covers the realm's flag.)
         if !proved {

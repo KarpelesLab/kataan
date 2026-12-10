@@ -910,20 +910,23 @@ impl Realm {
             // (so no auxiliary object), and one whose `[[Prototype]]` was never
             // set has the realm's first `%Array.prototype%`: what the side-table
             // lookups below would find (see `plain_array_root_proto`).
-            Cell::Array(a) if !a.has_side_state() && !a.has_proto_set() => {
-                Some(self.root_array_proto)
+            // (A created realm's array carries its default: `realm_defaults`.)
+            Cell::Array(a)
+                if !a.has_side_state() && a.proto_tag() != crate::cell::ARRAY_PROTO_SET =>
+            {
+                Some(self.array_default_of_tag(a.proto_tag()))
             }
             // A Map/Set with its default `[[Prototype]]` (no explicit link
             // since, see `Realm::clear_collection_default_proto`).
             Cell::Collection {
-                default_proto: true,
+                default_proto: tag @ 1..,
                 is_set,
                 ..
             } => {
                 if self.aux_obj(h).is_some_and(|o| o.has_own_key(key)) {
                     return None;
                 }
-                Some(self.coll_default[usize::from(*is_set)].map(|(_, p)| p))
+                Some(self.coll_default_of_tag(*tag, *is_set).map(|(_, p)| p))
             }
             Cell::Array(_)
             | Cell::RegExp { .. }
@@ -1124,8 +1127,9 @@ impl Realm {
             if self.aux_props.contains_key(&recv.to_raw()) || self.is_host_exotic(recv) {
                 return None;
             }
-            let proto = if *default_proto && !WEAK {
-                self.coll_default[usize::from(*is_set)].map(|(_, p)| p)
+            let proto = if *default_proto != 0 && !WEAK {
+                self.coll_default_of_tag(*default_proto, *is_set)
+                    .map(|(_, p)| p)
             } else {
                 self.coll_recv_proto(recv)
             };
@@ -1212,7 +1216,7 @@ impl Realm {
         let Some(Cell::Collection {
             is_set,
             is_weak: false,
-            default_proto: true,
+            default_proto: tag @ 1..,
             ..
         }) = self.heap.get_hot(recv)
         else {
@@ -1226,7 +1230,10 @@ impl Realm {
         };
         !self.aux_props.contains_key(&recv.to_raw())
             && !self.is_host_exotic(recv)
-            && self.coll_default[usize::from(*is_set)].map(|(_, p)| p.to_raw()) == Some(first.0)
+            && self
+                .coll_default_of_tag(*tag, *is_set)
+                .map(|(_, p)| p.to_raw())
+                == Some(first.0)
     }
 
     /// [`object_proto`](Self::object_proto) of a collection without the

@@ -126,11 +126,52 @@ pub trait Trace {
 pub trait LiveSet {
     /// Whether `handle` is (as far as this collection is concerned) alive.
     fn contains(&self, handle: &Handle) -> bool;
+
+    /// Whether the object at slot `index` (whatever its generation) is
+    /// marked: what a per-slot table's ephemeron step asks.
+    fn contains_index(&self, _index: usize) -> bool {
+        false
+    }
+
+    /// The realm's per-slot table of created realms' functions
+    /// (`Realm::created_fns`), when the collection hands it to the hooks
+    /// (a full collection does): which created realms have a function
+    /// marked, read with [`contains_index`](Self::contains_index).
+    fn created_fns(&self) -> &[u8] {
+        &[]
+    }
 }
 
 impl LiveSet for MarkSet {
     fn contains(&self, handle: &Handle) -> bool {
         MarkSet::contains(self, handle)
+    }
+
+    fn contains_index(&self, index: usize) -> bool {
+        self.marks.get(index).is_some_and(|&t| t != 0)
+    }
+}
+
+/// A full collection's [`MarkSet`] together with the realm's per-slot
+/// table of created realms' functions (see [`LiveSet::created_fns`]).
+pub struct MarksWithFns<'a> {
+    /// The marked set.
+    pub marked: &'a MarkSet,
+    /// `Realm::created_fns`.
+    pub fns: &'a [u8],
+}
+
+impl LiveSet for MarksWithFns<'_> {
+    fn contains(&self, handle: &Handle) -> bool {
+        self.marked.contains(handle)
+    }
+
+    fn contains_index(&self, index: usize) -> bool {
+        LiveSet::contains_index(self.marked, index)
+    }
+
+    fn created_fns(&self) -> &[u8] {
+        self.fns
     }
 }
 

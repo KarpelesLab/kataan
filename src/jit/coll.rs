@@ -297,7 +297,7 @@ impl MethodSite {
             tries,
             ..CollProof::EMPTY
         };
-        if tries > COLL_TRIES || realm.in_created_realm {
+        if tries > COLL_TRIES || realm.jit_tagless {
             return false;
         }
         let key = self.key();
@@ -474,7 +474,7 @@ impl X64Assembler {
         self.g_cmp_byte_imm(r::RCX, c.is_weak, 0);
         self.g_jcc(cc::NE, slow);
         if callee.is_none() {
-            self.g_cmp_byte_imm(r::RCX, c.default_proto, 1);
+            self.p_cmp_realm_tag(realm_off, l.props.coll_tag, c.default_proto, r::R9);
             self.g_jcc(cc::NE, slow);
         }
         // movzx r9d, byte [rcx + is_set]
@@ -697,7 +697,7 @@ impl X64Assembler {
             self.g_jcc(cc::A, slow);
             self.g_cmp_byte_imm(r::RCX, c.is_weak, 0);
             self.g_jcc(cc::NE, slow);
-            self.g_cmp_byte_imm(r::RCX, c.default_proto, 1);
+            self.p_cmp_realm_tag(realm_off, l.props.coll_tag, c.default_proto, r::R9);
             self.g_jcc(cc::NE, slow);
             // The proof, at the current epoch, with the built-in still in
             // the prototype's slot, for the receiver's kind.
@@ -751,7 +751,7 @@ impl X64Assembler {
             // ... of the proof's kind (with the default `[[Prototype]]`
             // unless the method was read).
             if callee.is_none() {
-                self.g_cmp_byte_imm(r::RCX, c.default_proto, 1);
+                self.p_cmp_realm_tag(realm_off, l.props.coll_tag, c.default_proto, r::R9);
                 self.g_jcc(cc::NE, slow);
             }
             self.g_mem(false, &[0x0f, 0xb6], r::R9, r::RCX, c.is_set);
@@ -1030,7 +1030,7 @@ impl X64Assembler {
         self.g_jcc(cc::NE, miss);
         self.g_cmp_byte_imm(r::RCX, c.is_weak, 0);
         self.g_jcc(cc::NE, miss);
-        self.g_cmp_byte_imm(r::RCX, c.default_proto, 1);
+        self.p_cmp_realm_tag(realm_off, l.props.coll_tag, c.default_proto, r::R9);
         self.g_jcc(cc::NE, miss);
         self.g_movabs(r::R11, site as u64);
         self.g_load_abs(r::R9, crate::object::proto_epoch_addr() as u64);

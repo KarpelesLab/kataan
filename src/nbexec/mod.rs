@@ -11746,8 +11746,11 @@ impl crate::nbvm::VmHost for Interp {
 
     fn tag_fn_realm(&mut self, f: NanBox, idx: usize) {
         // (Called while the VM holds the realm: the caller notes the
-        // function in the realm's `created_fns`.)
-        if let Some(raw) = f.as_handle() {
+        // function in the realm's `created_fns`, the record of a realm
+        // numbered below `FN_REALM_FAR`.)
+        if let Some(raw) = f.as_handle()
+            && crate::realm::Realm::fn_realm_byte(idx) == crate::realm::Realm::FN_REALM_FAR
+        {
             self.fn_realm.insert(raw, idx);
         }
     }
@@ -11756,8 +11759,7 @@ impl crate::nbvm::VmHost for Interp {
         if self.created_realms.is_empty() {
             return None;
         }
-        f.as_handle()
-            .and_then(|raw| self.fn_realm.get(&raw).copied())
+        f.as_handle().and_then(|raw| self.fn_realm_of(raw))
     }
 
     fn adopt_fn_realm(&mut self, f: NanBox, idx: usize) {

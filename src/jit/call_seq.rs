@@ -1121,6 +1121,11 @@ pub struct CallLayout {
     /// guard (a realm is being built), where `multi_realm` guards the fast
     /// paths that lean on the main realm's state.
     pub calls_off: i32,
+    /// realm: `jit_tagless: bool` — the running realm has no
+    /// default-prototype records: the guard of the array and collection
+    /// method paths, whose proofs are made on the running realm's records
+    /// (`Realm::jit_array_tag`).
+    pub tagless: i32,
     /// realm: `str_special: bool`.
     pub str_special: i32,
     /// realm: `vm_mark`, `vm_callee_stack`'s length with the headerless

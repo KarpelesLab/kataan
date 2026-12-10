@@ -151,6 +151,14 @@ pub(crate) struct PropsLayout {
     /// `Realm`-relative offset of `jit_array_proto_default` (`bool`): inline
     /// array allocation requires it set (`p_alloc_array`).
     pub array_proto_default: i32,
+    /// `Realm`-relative offsets of the running realm's tags for arrays and
+    /// collections (`Realm::jit_array_tag`, `Realm::jit_coll_tag`, bytes):
+    /// what a new array's `[[Prototype]]` record is, and what an array's or
+    /// a collection's must be for a proof made in the running realm to hold
+    /// for it.
+    pub array_tag: i32,
+    /// See `array_tag`.
+    pub coll_tag: i32,
     /// `Realm`-relative offset of the root shape's `Rc` word.
     pub root_shape: i32,
     /// `Realm`-relative offset of the default object prototype's raw `proto`
@@ -189,6 +197,8 @@ impl PropsLayout {
             rare_pool_ptr: i(alloc.rare_pool_ptr),
             rare_pool_len: i(alloc.rare_pool_len),
             array_proto_default: i(crate::realm::Realm::jit_array_proto_default_offset()),
+            array_tag: i(crate::realm::Realm::jit_array_tag_offset()),
+            coll_tag: i(crate::realm::Realm::jit_coll_tag_offset()),
             root_shape: i(root_shape),
             shape_parent,
             rc_strong,
@@ -4423,15 +4433,14 @@ impl X64Assembler {
             self.g_jcc(cc::E, miss);
         }
         self.p_pop_free_slot(l, miss);
-        // `Cell::Array(ArrayElems::from_slice(elems))`, field by field.
+        // `Cell::Array(ArrayElems::from_slice(elems))`, field by field: its
+        // `[[Prototype]]` record the running realm's tag for arrays.
         self.p_store_rcx_imm(1, l.off_cell_tag, u32::from(l.cell_array_disc));
         self.p_store_empty_vec(l, l.off_arr_vec);
-        if l.off_arr_proto_set == l.off_arr_side + 1 {
-            self.p_store_rcx_imm(2, l.off_arr_side, 0);
-        } else {
-            self.p_store_rcx_imm(1, l.off_arr_side, 0);
-            self.p_store_rcx_imm(1, l.off_arr_proto_set, 0);
-        }
+        self.p_store_rcx_imm(1, l.off_arr_side, 0);
+        self.g_load(r::R9, r::R15, realm_off);
+        self.g_mem(false, &[0x0f, 0xb6], r::R11, r::R9, p.array_tag); // movzx r11d, byte [r9+tag]
+        self.g_mem(false, &[0x88], r::R11, r::RCX, l.off_arr_proto_set); // mov [rcx+..], r11b
         self.p_store_rcx_imm(1, l.off_arr_inline_len, elems.len() as u32);
         // Promoted registers' current values reach the frame first.
         self.spill_before_call();
@@ -4452,6 +4461,16 @@ impl X64Assembler {
         self.shl_rax_imm(32);
         self.p_or_rax_rdx();
         self.p_or_handle_tag_rax();
+    }
+
+    /// `cmp byte [rcx + disp], tag`, `tag` the byte at `tag_off` in the
+    /// running realm (one of its tags, `PropsLayout::array_tag` /
+    /// `coll_tag`): equal when the cell's record names the running realm's
+    /// default. Clobbers `scratch` (and the flags).
+    pub(crate) fn p_cmp_realm_tag(&mut self, realm_off: i32, tag_off: i32, disp: i32, scratch: u8) {
+        self.g_load(scratch, r::R15, realm_off);
+        self.g_mem(false, &[0x0f, 0xb6], scratch, scratch, tag_off); // movzx
+        self.g_mem(false, &[0x38], scratch, r::RCX, disp); // cmp byte [rcx+disp], reg8
     }
 
     /// Inline [`Realm::new_box`](crate::realm::Realm::new_box) when the heap
