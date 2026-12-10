@@ -495,7 +495,7 @@ fn io_callback_collects(setup: &str, expected: &str) {
     run_on(
         &mut interp,
         &format!(
-            "var node = globalThis[Symbol.for('kataan.cjs')];
+            "var node = __kataan_cjs;
              function churn(v) {{
                var sink = [];
                for (var i = 0; i < {n}; i++) sink[i & 1023] = {{ i: i, a: [i] }};
