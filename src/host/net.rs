@@ -44,7 +44,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -539,8 +539,10 @@ enum Ev {
     /// A Unix-domain socket connected (it has no addresses).
     ConnectPipe,
     Secure(Box<SecureInfo>),
-    /// A server took a client's hello for a renegotiation.
-    HandshakeStart,
+    /// The peer's hello started a handshake (a renegotiation); `true` when
+    /// the engine's reply waits for the loop: it is flushed once the
+    /// 'handshakestart' handlers ran, and only if the socket still exists.
+    HandshakeStart(bool),
     /// A client got a resumable session (its `getSession()` token).
     Session(Vec<u8>),
     Data(Vec<u8>),
@@ -1252,10 +1254,15 @@ fn reader(
                 // after its last flight is queued for the writer, and
                 // counted: a `destroy()` from a 'secure' handler still
                 // sends it (`net_destroy` waits for counted flushes).
+                // A hello alone (the handshake not done in this read):
+                // the reply waits until the loop has run 'handshakestart'
+                // (Node checks its limits inside OpenSSL's callback, before
+                // the reply is written, so a `destroy()` there sends none).
+                let held = r.started && r.secure.is_none() && nudge.is_some();
                 if r.started {
-                    ev.send(Box::new(Ev::HandshakeStart));
+                    ev.send(Box::new(Ev::HandshakeStart(held)));
                 }
-                if let Some(n) = nudge {
+                if let Some(n) = nudge.filter(|_| !held) {
                     let counted = r.secure.is_some();
                     if counted {
                         shared.flushes.fetch_add(1, Ordering::AcqRel);
@@ -1467,7 +1474,11 @@ pub(super) fn secure_value(cx: &mut Ctx<'_>, info: SecureInfo) -> Result<NanBox,
 /// none.
 fn open_conn(cx: &mut Ctx<'_>, cb: NanBox, accepted: bool) -> (u64, Conn) {
     let slot = cx.persist(cb);
+    // (The source's id, for a held TLS reply's flush; set once it is open.)
+    let conn_id = Arc::new(AtomicU64::new(0));
+    let handler_id = conn_id.clone();
     let handler = move |cx: &mut Ctx<'_>, e| {
+        let conn_id = &handler_id;
         let f = cx.persistent(slot);
         let u = NanBox::undefined();
         let call: Vec<NanBox> = match e {
@@ -1491,7 +1502,15 @@ fn open_conn(cx: &mut Ctx<'_>, cb: NanBox, accepted: bool) -> (u64, Conn) {
                         let o = secure_value(cx, *info)?;
                         alloc::vec![k, o]
                     }
-                    Ev::HandshakeStart => alloc::vec![cx.string("handshakestart")],
+                    Ev::HandshakeStart(held) => {
+                        let k = cx.string("handshakestart");
+                        cx.call(f, u, &[k])?;
+                        // (The held reply, if the handlers left the socket.)
+                        if held {
+                            flush_sock(conn_id.load(Ordering::Acquire));
+                        }
+                        return Ok(());
+                    }
                     Ev::Session(token) => {
                         let k = cx.string("session");
                         let v = make_buffer(cx, token)?;
@@ -1525,6 +1544,7 @@ fn open_conn(cx: &mut Ctx<'_>, cb: NanBox, accepted: bool) -> (u64, Conn) {
         super::timers::open_source_as(cx, "TCPWRAP", handler)
     };
     let id = ev.id();
+    conn_id.store(id, Ordering::Release);
     let (tx, rx) = mpsc::channel();
     let (ctx, crx) = mpsc::channel();
     let shared = Shared::new();
