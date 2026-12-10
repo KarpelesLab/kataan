@@ -1995,6 +1995,23 @@ where
     interp.realm_mut().set_property(obj, name, v);
 }
 
+/// [`set_fn`] under several names: one function (named after the first),
+/// as Node's aliases are (`readUint8 === readUInt8`).
+fn set_fn_aliased<F>(
+    interp: &mut Interp,
+    obj: crate::heap::Handle,
+    names: &[String],
+    length: u32,
+    f: F,
+) where
+    F: FnMut(&mut Ctx<'_>, NanBox, &[NanBox]) -> R + 'static,
+{
+    let v = interp.register_fn(&names[0], length, f);
+    for n in names {
+        interp.realm_mut().set_property(obj, n, v);
+    }
+}
+
 /// Installs the `Buffer` global (and the `node:buffer` extras).
 pub(crate) fn install(interp: &mut Interp) {
     let pool: Pool = Rc::default();
@@ -2037,6 +2054,47 @@ pub(crate) fn install(interp: &mut Interp) {
     install_statics(interp, bctor, &pool);
     install_proto(interp, bproto);
     install_module(interp);
+    install_node_shape(interp, bctor, bproto);
+}
+
+/// What Node's `Buffer` also is: a subclass of `Uint8Array` (as a
+/// constructor too), a non-enumerable global with a non-enumerable
+/// `prototype`, and the legacy `parent` / `offset` accessors.
+fn install_node_shape(
+    interp: &mut Interp,
+    bctor: crate::heap::Handle,
+    bproto: crate::heap::Handle,
+) {
+    use crate::heap::Handle;
+    if let Some(g) = interp.global_object() {
+        if let Some(u8ctor) = interp
+            .realm()
+            .get_property(g, "Uint8Array")
+            .and_then(|v| v.as_handle())
+        {
+            interp
+                .realm_mut()
+                .set_object_proto(bctor, Some(Handle::from_raw(u8ctor)));
+        }
+        interp.realm_mut().mark_hidden(g, "Buffer");
+    }
+    interp.realm_mut().mark_hidden(bctor, "prototype");
+    let parent = interp.register_fn("get parent", 0, |cx, this, _args| {
+        if !is_uint8_array(cx, this) {
+            return Ok(NanBox::undefined());
+        }
+        let b = cx.get(this, "buffer")?;
+        Ok(b)
+    });
+    let offset = interp.register_fn("get offset", 0, |cx, this, _args| {
+        if !is_uint8_array(cx, this) {
+            return Ok(NanBox::undefined());
+        }
+        cx.get(this, "byteOffset")
+    });
+    let realm = interp.realm_mut();
+    realm.define_accessor(bproto, "parent", parent, NanBox::undefined());
+    realm.define_accessor(bproto, "offset", offset, NanBox::undefined());
 }
 
 /// `(Buffer.prototype, Uint8Array.prototype)`.
@@ -2259,9 +2317,13 @@ fn adjust_offset(n: f64, len: usize) -> usize {
 }
 
 fn install_proto(interp: &mut Interp, proto: crate::heap::Handle) {
-    for name in ["toString", "toLocaleString"] {
-        set_fn(interp, proto, name, 3, buf_to_string);
-    }
+    set_fn_aliased(
+        interp,
+        proto,
+        &["toString".into(), "toLocaleString".into()],
+        3,
+        buf_to_string,
+    );
     set_fn(interp, proto, "toJSON", 0, |cx, this, _args| {
         let bytes = read_bytes(cx, this);
         let data: Vec<NanBox> = bytes
@@ -2344,20 +2406,22 @@ fn install_proto(interp: &mut Interp, proto: crate::heap::Handle) {
         });
     }
     // `<encoding>Slice(start, end)` / `<encoding>Write(string, offset, length)`.
-    for (prefix, enc) in [
-        ("utf8", Enc::Utf8),
-        ("ucs2", Enc::Utf16le),
-        ("latin1", Enc::Latin1),
-        ("ascii", Enc::Ascii),
-        ("hex", Enc::Hex),
-        ("base64", Enc::Base64),
-        ("base64url", Enc::Base64Url),
+    // (Lengths as Node's: the slices declare no parameter, the writes one or
+    // none.)
+    for (prefix, enc, write_len) in [
+        ("utf8", Enc::Utf8, 1),
+        ("ucs2", Enc::Utf16le, 0),
+        ("latin1", Enc::Latin1, 1),
+        ("ascii", Enc::Ascii, 1),
+        ("hex", Enc::Hex, 0),
+        ("base64", Enc::Base64, 0),
+        ("base64url", Enc::Base64Url, 0),
     ] {
         set_fn(
             interp,
             proto,
             &format!("{prefix}Slice"),
-            2,
+            0,
             move |cx, this, args| {
                 let len = this_len(cx, this)?;
                 let s = arg(args, 0);
@@ -2386,7 +2450,7 @@ fn install_proto(interp: &mut Interp, proto: crate::heap::Handle) {
             interp,
             proto,
             &format!("{prefix}Write"),
-            3,
+            write_len,
             move |cx, this, args| {
                 let len = this_len(cx, this)?;
                 let o = arg(args, 1);
@@ -2437,53 +2501,34 @@ fn install_numeric(interp: &mut Interp, proto: crate::heap::Handle) {
             if let Some(bits) = stem.strip_prefix("UInt") {
                 names.push(format!("Uint{bits}{suffix}"));
             }
-            for n in names {
-                set_fn(
-                    interp,
-                    proto,
-                    &format!("read{n}"),
-                    1,
-                    move |cx, this, args| read_int(cx, this, arg(args, 0), width, signed, le),
-                );
-                set_fn(
-                    interp,
-                    proto,
-                    &format!("write{n}"),
-                    2,
-                    move |cx, this, args| {
-                        write_int(cx, this, arg(args, 0), arg(args, 1), width, signed, le)
-                    },
-                );
-            }
+            // (Node's `offset = 0` default: one declared parameter less.)
+            let reads: Vec<String> = names.iter().map(|n| format!("read{n}")).collect();
+            set_fn_aliased(interp, proto, &reads, 0, move |cx, this, args| {
+                read_int(cx, this, arg(args, 0), width, signed, le)
+            });
+            let writes: Vec<String> = names.iter().map(|n| format!("write{n}")).collect();
+            set_fn_aliased(interp, proto, &writes, 1, move |cx, this, args| {
+                write_int(cx, this, arg(args, 0), arg(args, 1), width, signed, le)
+            });
         }
     }
     // Variable width (1..=6 bytes).
-    for (stem, signed) in [("UInt", false), ("Uint", false), ("Int", true)] {
+    for (stems, signed) in [(&["UInt", "Uint"][..], false), (&["Int"][..], true)] {
         for (suffix, le) in [("LE", true), ("BE", false)] {
-            set_fn(
-                interp,
-                proto,
-                &format!("read{stem}{suffix}"),
-                2,
-                move |cx, this, args| {
-                    let off = arg(args, 0);
-                    if off.is_undefined() {
-                        return Err(arg_type(cx, "offset", "of type number", off));
-                    }
-                    let w = var_width(cx, arg(args, 1))?;
-                    read_int(cx, this, off, w, signed, le)
-                },
-            );
-            set_fn(
-                interp,
-                proto,
-                &format!("write{stem}{suffix}"),
-                3,
-                move |cx, this, args| {
-                    let w = var_width(cx, arg(args, 2))?;
-                    write_int(cx, this, arg(args, 0), arg(args, 1), w, signed, le)
-                },
-            );
+            let reads: Vec<String> = stems.iter().map(|s| format!("read{s}{suffix}")).collect();
+            let writes: Vec<String> = stems.iter().map(|s| format!("write{s}{suffix}")).collect();
+            set_fn_aliased(interp, proto, &reads, 2, move |cx, this, args| {
+                let off = arg(args, 0);
+                if off.is_undefined() {
+                    return Err(arg_type(cx, "offset", "of type number", off));
+                }
+                let w = var_width(cx, arg(args, 1))?;
+                read_int(cx, this, off, w, signed, le)
+            });
+            set_fn_aliased(interp, proto, &writes, 3, move |cx, this, args| {
+                let w = var_width(cx, arg(args, 2))?;
+                write_int(cx, this, arg(args, 0), arg(args, 1), w, signed, le)
+            });
         }
     }
     for (stem, width) in [("Float", 4usize), ("Double", 8)] {
@@ -2492,38 +2537,31 @@ fn install_numeric(interp: &mut Interp, proto: crate::heap::Handle) {
                 interp,
                 proto,
                 &format!("read{stem}{suffix}"),
-                1,
+                0,
                 move |cx, this, args| read_float(cx, this, arg(args, 0), width, le),
             );
             set_fn(
                 interp,
                 proto,
                 &format!("write{stem}{suffix}"),
-                2,
+                1,
                 move |cx, this, args| write_float(cx, this, arg(args, 0), arg(args, 1), width, le),
             );
         }
     }
-    for (stem, signed) in [
-        ("BigInt64", true),
-        ("BigUInt64", false),
-        ("BigUint64", false),
+    for (stems, signed) in [
+        (&["BigInt64"][..], true),
+        (&["BigUInt64", "BigUint64"][..], false),
     ] {
         for (suffix, le) in [("LE", true), ("BE", false)] {
-            set_fn(
-                interp,
-                proto,
-                &format!("read{stem}{suffix}"),
-                1,
-                move |cx, this, args| read_big(cx, this, arg(args, 0), signed, le),
-            );
-            set_fn(
-                interp,
-                proto,
-                &format!("write{stem}{suffix}"),
-                2,
-                move |cx, this, args| write_big(cx, this, arg(args, 0), arg(args, 1), signed, le),
-            );
+            let reads: Vec<String> = stems.iter().map(|s| format!("read{s}{suffix}")).collect();
+            let writes: Vec<String> = stems.iter().map(|s| format!("write{s}{suffix}")).collect();
+            set_fn_aliased(interp, proto, &reads, 0, move |cx, this, args| {
+                read_big(cx, this, arg(args, 0), signed, le)
+            });
+            set_fn_aliased(interp, proto, &writes, 1, move |cx, this, args| {
+                write_big(cx, this, arg(args, 0), arg(args, 1), signed, le)
+            });
         }
     }
 }
@@ -2698,6 +2736,14 @@ fn install_module(interp: &mut Interp) {
         NanBox::number(K_STRING_MAX_LENGTH),
     );
     realm.set_property(m, "constants", NanBox::handle(constants.to_raw()));
+    // (Read-only, as Node's.)
+    for (o, k) in [
+        (constants, "MAX_LENGTH"),
+        (constants, "MAX_STRING_LENGTH"),
+        (m, "constants"),
+    ] {
+        realm.set_readonly_property(o, k);
+    }
     if let Some(g) = interp.global_object() {
         interp
             .realm_mut()

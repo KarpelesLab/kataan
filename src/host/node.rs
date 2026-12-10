@@ -759,7 +759,10 @@ fn install_util(interp: &mut Interp) {
         ("isFloat64Array", &["Float64Array"]),
     ];
     for (name, kinds) in KINDS {
-        set_fn(interp, types, name, 1, move |cx, _t, args| {
+        // (Node's checks are V8 builtins of length 0; its typed-array ones,
+        // JS functions of one parameter.)
+        let length = u32::from(name.ends_with("Array"));
+        set_fn(interp, types, name, length, move |cx, _t, args| {
             let k = cx.interp_mut().inspect_kind(arg(args, 0));
             Ok(NanBox::boolean(k.is_some_and(|k| kinds.contains(&k))))
         });
@@ -786,17 +789,17 @@ fn install_util(interp: &mut Interp) {
             k == "DataView" || (k.len() > 5 && k.ends_with("Array") && k != "Array")
         })))
     });
-    set_fn(interp, types, "isAsyncFunction", 1, |cx, _t, args| {
+    set_fn(interp, types, "isAsyncFunction", 0, |cx, _t, args| {
         Ok(NanBox::boolean(
             cx.interp_mut().function_flavour(arg(args, 0)).0,
         ))
     });
-    set_fn(interp, types, "isGeneratorFunction", 1, |cx, _t, args| {
+    set_fn(interp, types, "isGeneratorFunction", 0, |cx, _t, args| {
         Ok(NanBox::boolean(
             cx.interp_mut().function_flavour(arg(args, 0)).1,
         ))
     });
-    set_fn(interp, types, "isGeneratorObject", 1, |cx, _t, args| {
+    set_fn(interp, types, "isGeneratorObject", 0, |cx, _t, args| {
         Ok(NanBox::boolean(
             cx.interp_mut().is_generator_object(arg(args, 0)),
         ))
@@ -805,7 +808,7 @@ fn install_util(interp: &mut Interp) {
         interp,
         types,
         "isModuleNamespaceObject",
-        1,
+        0,
         |cx, _t, args| {
             Ok(NanBox::boolean(
                 cx.interp_mut().is_module_namespace(arg(args, 0)),
@@ -813,7 +816,7 @@ fn install_util(interp: &mut Interp) {
         },
     );
     // No value is a V8 `External` here (no native addons).
-    set_fn(interp, types, "isExternal", 1, |_cx, _t, _args| {
+    set_fn(interp, types, "isExternal", 0, |_cx, _t, _args| {
         Ok(NanBox::boolean(false))
     });
     // (`isKeyObject` / `isCryptoKey` are JS, over `node:crypto` and the
@@ -1030,6 +1033,10 @@ fn opt_sep(cx: &mut Ctx<'_>, args: &[NanBox], i: usize, default: &str) -> Result
 // process (additive: fetch-or-create the global)
 // ===========================================================================
 
+/// The Node release whose API `process.version` reports Kataan as
+/// implementing.
+pub const NODE_VERSION: &str = "v22.13.1";
+
 fn install_process(interp: &mut Interp) {
     let g = interp.global_object().expect("global");
     // Fetch-or-create — the timers agent also augments `process` (nextTick), so we
@@ -1048,16 +1055,26 @@ fn install_process(interp: &mut Interp) {
     };
     set_str(interp, proc, "platform", os_platform());
     set_str(interp, proc, "arch", os_arch());
-    set_str(interp, proc, "version", "v20.0.0");
+    set_str(interp, proc, "version", NODE_VERSION);
     set_num(interp, proc, "pid", f64::from(std::process::id()));
+    // (No portable parent-process query on Windows.)
+    #[cfg(unix)]
+    let ppid = std::os::unix::process::parent_id();
+    #[cfg(not(unix))]
+    let ppid = 0u32;
+    set_num(interp, proc, "ppid", f64::from(ppid));
 
     // `process.versions`.
     let versions = interp.realm_mut().new_object();
-    set_str(interp, versions, "node", "20.0.0");
+    set_str(interp, versions, "node", &NODE_VERSION[1..]);
     set_str(interp, versions, "kataan", env!("CARGO_PKG_VERSION"));
     interp
         .realm_mut()
         .set_property(proc, "versions", NanBox::handle(versions.to_raw()));
+    // As in Node, these are read-only (and enumerable).
+    for key in ["platform", "arch", "version", "pid", "versions"] {
+        interp.realm_mut().set_readonly_property(proc, key);
+    }
 
     // `process.argv` — ["node", ...].
     let argv = interp.realm_mut().new_array(vec![]);
@@ -1081,6 +1098,8 @@ fn install_process(interp: &mut Interp) {
         .set_property(proc, "env", NanBox::handle(env.to_raw()));
 
     set_fn(interp, proc, "cwd", 0, |cx, _t, _a| Ok(cx.string(&cwd())));
+    // (A non-enumerable global, as in Node.)
+    interp.realm_mut().mark_hidden(g, "process");
 }
 
 /// Sets `process.argv` to `args` (Node's shape: the runtime, then the script

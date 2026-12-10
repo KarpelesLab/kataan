@@ -92,7 +92,38 @@ Object.defineProperty(proc, "stdin", {
 });
 
 var exiting = false;
-proc.exitCode = undefined;
+// `process.exitCode`: an integer (or integer string), `undefined` or `null`,
+// as Node validates it.
+function describeReceived(v) {
+  if (v === null || v === undefined) return " Received " + v;
+  if (typeof v === "function") return " Received function " + (v.name || "<anonymous>");
+  if (typeof v === "object") {
+    var c = v.constructor;
+    return " Received " + (c && c.name ? "an instance of " + c.name : "an object");
+  }
+  var shown = typeof v === "string" ? "'" + v + "'" : String(v);
+  return " Received type " + typeof v + " (" + shown + ")";
+}
+var exitCodeValue;
+function validateExitCode(code) {
+  if (code === undefined || code === null) return;
+  if (typeof code === "number") {
+    if (Number.isInteger(code)) return;
+    var re = new RangeError('The value of "code" is out of range. It must be an integer. Received ' + code);
+    re.code = "ERR_OUT_OF_RANGE";
+    throw re;
+  }
+  if (typeof code === "string" && /^\s*-?\d+\s*$/.test(code)) return;
+  var te = new TypeError('The "code" argument must be of type number.' + describeReceived(code));
+  te.code = "ERR_INVALID_ARG_TYPE";
+  throw te;
+}
+delete proc.exitCode;
+Object.defineProperty(proc, "exitCode", {
+  configurable: false, enumerable: true,
+  get: function () { return exitCodeValue; },
+  set: function (code) { validateExitCode(code); exitCodeValue = code; }
+});
 proc.exit = function exit(code) {
   if (code !== undefined) proc.exitCode = code;
   if (!exiting) {
@@ -102,7 +133,7 @@ proc.exit = function exit(code) {
   }
   h.exit(proc.exitCode === undefined ? 0 : Number(proc.exitCode) | 0);
 };
-proc.reallyExit = proc.exit;
+proc.reallyExit = function reallyExit(code) { h.exit(code === undefined ? 0 : Number(code) | 0); };
 proc.abort = function abort() { h.exit(134); };
 
 // ----------------------------------------------------- signals and kill
@@ -203,7 +234,7 @@ if (typeof h.processKill === "function") {
   };
 }
 
-proc.emitWarning = function emitWarning(warning, type, code) {
+proc.emitWarning = function emitWarning(warning, type, code, ctor) {
   var w = warning;
   if (typeof type === "object" && type !== null) { code = type.code; type = type.type; }
   if (typeof w === "string") {
@@ -212,11 +243,14 @@ proc.emitWarning = function emitWarning(warning, type, code) {
     if (code !== undefined) w.code = code;
   }
   if (w.name === "DeprecationWarning" && proc.noDeprecation) return;
-  proc.nextTick(function () {
-    proc.emit("warning", w);
-    h.stderr("(kataan:" + proc.pid + ") " + (w.code ? "[" + w.code + "] " : "") + w.name + ": " + w.message + "\n");
-  });
+  proc.nextTick(function () { proc.emit("warning", w); });
 };
+// The default 'warning' listener (as Node's, it is in `process.eventNames()`
+// from the start): print the warning on stderr.
+proc.on("warning", function onWarning(w) {
+  if (!w || typeof w !== "object") return;
+  h.stderr("(kataan:" + proc.pid + ") " + (w.code ? "[" + w.code + "] " : "") + w.name + ": " + w.message + "\n");
+});
 
 // ------------------------------------------- uncaught errors and rejections
 // The event loop hands every throw nothing caught to `onUncaught`, and the
@@ -558,14 +592,19 @@ if (typeof g.setTimeout === "function" && typeof h.timerRef === "function") {
   g.clearInterval = function clearInterval(t) { raw.clearInterval(idOf(t)); if (t instanceof Timeout) t._destroyed = true; };
   g.clearImmediate = function clearImmediate(t) { raw.clearImmediate(idOf(t)); };
   // `util.promisify(setTimeout)` / `(setImmediate)` resolve after the delay.
+  // (Getters, as Node's, each handing out one function.)
   var custom = Symbol.for("nodejs.util.promisify.custom");
+  var promisedTimeout = function setTimeout(ms, value) {
+    return new Promise(function (resolve) { g.setTimeout(resolve, ms, value); });
+  };
+  var promisedImmediate = function setImmediate(value) {
+    return new Promise(function (resolve) { g.setImmediate(resolve, value); });
+  };
   Object.defineProperty(g.setTimeout, custom, {
-    configurable: true,
-    value: function (ms, value) { return new Promise(function (resolve) { g.setTimeout(resolve, ms, value); }); }
+    configurable: true, enumerable: true, get: function () { return promisedTimeout; }
   });
   Object.defineProperty(g.setImmediate, custom, {
-    configurable: true,
-    value: function (value) { return new Promise(function (resolve) { g.setImmediate(resolve, value); }); }
+    configurable: true, enumerable: true, get: function () { return promisedImmediate; }
   });
 }
 
@@ -579,6 +618,296 @@ if (g.util && typeof g.util.promisify === "function" && !g.util.promisify.custom
   };
   promisify.custom = promisifyCustom;
   g.util.promisify = promisify;
+}
+
+// ------------------------------------------------- the rest of Node 22's API
+function defineData(obj, key, value, writable, enumerable) {
+  Object.defineProperty(obj, key, { value: value, writable: writable, enumerable: enumerable, configurable: true });
+}
+function invalidArgType(name, expected, v) {
+  var e = new TypeError('The "' + name + '" argument must be ' + expected + "." + describeReceived(v));
+  e.code = "ERR_INVALID_ARG_TYPE";
+  return e;
+}
+// `process` is an instance of a `process` class (an EventEmitter).
+(function () {
+  var shape = Object.getPrototypeOf(proc);
+  if (shape && !Object.prototype.hasOwnProperty.call(shape, "constructor")) {
+    var ProcessCtor = function process() {
+      var e = new TypeError("Illegal constructor");
+      e.code = "ERR_ILLEGAL_CONSTRUCTOR";
+      throw e;
+    };
+    ProcessCtor.prototype = shape;
+    defineData(shape, "constructor", ProcessCtor, true, false);
+  }
+  defineData(proc, Symbol.toStringTag, "process", true, false);
+})();
+
+// Read-only (enumerable) facts about the runtime.
+var argv0 = proc.argv && proc.argv[0] ? String(proc.argv[0]).replace(/^.*[\\/]/, "").replace(/\.exe$/i, "") : "kataan";
+defineData(proc, "argv0", argv0, false, true);
+defineData(proc, "release", proc.release || { name: "node" }, false, true);
+defineData(proc, "config", Object.freeze({ target_defaults: Object.freeze({}), variables: Object.freeze({}) }), false, true);
+defineData(proc, "features", Object.freeze({
+  inspector: false, debug: false, uv: true, ipv6: true, tls_alpn: true, tls_sni: true,
+  tls_ocsp: false, tls: true, cached_builtins: true, require_module: false, typescript: false
+}), false, true);
+defineData(proc, "debugPort", 9229, true, true);
+if (proc.ppid === undefined) defineData(proc, "ppid", 0, true, true);
+
+// The `NODE_OPTIONS` flags accepted in the environment (the commonly
+// checked subset).
+var allowedFlags;
+Object.defineProperty(proc, "allowedNodeEnvironmentFlags", {
+  configurable: true, enumerable: true,
+  get: function () {
+    if (!allowedFlags) {
+      allowedFlags = new Set(["--conditions", "-C", "--enable-source-maps", "--experimental-vm-modules",
+        "--max-old-space-size", "--no-deprecation", "--no-warnings", "--pending-deprecation",
+        "--require", "-r", "--import", "--stack-trace-limit", "--throw-deprecation",
+        "--trace-deprecation", "--trace-warnings", "--unhandled-rejections", "--input-type",
+        "--title", "--tls-min-v1.2", "--tls-max-v1.3", "--use-openssl-ca", "--inspect", "--env-file"]);
+    }
+    return allowedFlags;
+  },
+  set: function (v) {
+    Object.defineProperty(proc, "allowedNodeEnvironmentFlags", { value: v, writable: true, configurable: true, enumerable: true });
+  }
+});
+
+// `/proc` figures where the platform has them (Linux); zeros elsewhere.
+function readProcFile(name) {
+  if (proc.platform !== "linux" && proc.platform !== "android") return null;
+  try { return String(lib.fs.readFileSync("/proc/self/" + name, "latin1")); } catch (e) { return null; }
+}
+var CLOCK_TICK_US = 10000; // USER_HZ = 100
+function procStat() {
+  var text = readProcFile("stat");
+  if (!text) return null;
+  // (The command name, in parentheses, may itself hold spaces.)
+  return text.slice(text.lastIndexOf(")") + 2).split(" ");
+}
+function validateCpuUsage(prev) {
+  if (prev === undefined) return;
+  if (prev === null || typeof prev !== "object") throw invalidArgType("prevValue", "of type object", prev);
+  ["user", "system"].forEach(function (k) {
+    if (typeof prev[k] !== "number") throw invalidArgType("prevValue." + k, "of type number", prev[k]);
+    if (prev[k] < 0 || !isFinite(prev[k])) {
+      var e = new RangeError("The property 'prevValue." + k + "' is invalid. Received " + prev[k]);
+      e.code = "ERR_INVALID_ARG_VALUE";
+      throw e;
+    }
+  });
+}
+proc.cpuUsage = function cpuUsage(prevValue) {
+  validateCpuUsage(prevValue);
+  var f = procStat();
+  var user = f ? Number(f[11]) * CLOCK_TICK_US : 0;
+  var system = f ? Number(f[12]) * CLOCK_TICK_US : 0;
+  if (prevValue) return { user: user - prevValue.user, system: system - prevValue.system };
+  return { user: user, system: system };
+};
+proc.resourceUsage = function resourceUsage() {
+  var f = procStat();
+  var status = readProcFile("status") || "";
+  var hwm = /VmHWM:\s*(\d+)/.exec(status);
+  var vol = /^voluntary_ctxt_switches:\s*(\d+)/m.exec(status);
+  var invol = /nonvoluntary_ctxt_switches:\s*(\d+)/.exec(status);
+  return {
+    userCPUTime: f ? Number(f[11]) * CLOCK_TICK_US : 0,
+    systemCPUTime: f ? Number(f[12]) * CLOCK_TICK_US : 0,
+    maxRSS: hwm ? Number(hwm[1]) : 0,
+    sharedMemorySize: 0, unsharedDataSize: 0, unsharedStackSize: 0,
+    minorPageFault: f ? Number(f[7]) : 0,
+    majorPageFault: f ? Number(f[9]) : 0,
+    swappedOut: 0, fsRead: 0, fsWrite: 0, ipcSent: 0, ipcReceived: 0, signalsCount: 0,
+    voluntaryContextSwitches: vol ? Number(vol[1]) : 0,
+    involuntaryContextSwitches: invol ? Number(invol[1]) : 0
+  };
+};
+function rssBytes() {
+  var statm = readProcFile("statm");
+  return statm ? Number(statm.split(" ")[1]) * 4096 : 0;
+}
+proc.memoryUsage = function memoryUsage() {
+  return { rss: rssBytes(), heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 };
+};
+proc.memoryUsage.rss = function rss() { return rssBytes(); };
+proc.availableMemory = function availableMemory() {
+  var os = g.os;
+  return os && typeof os.freemem === "function" ? os.freemem() : 0;
+};
+proc.constrainedMemory = function constrainedMemory() { return 0; };
+// (Kataan keeps no list of resources to report.)
+proc.getActiveResourcesInfo = function getActiveResourcesInfo() { return []; };
+
+// The builtin module `id` (`node:` optional), or undefined.
+proc.getBuiltinModule = function getBuiltinModule(id) {
+  if (typeof id !== "string") throw invalidArgType("id", "of type string", id);
+  var cjs = g[Symbol.for("kataan.cjs")];
+  var name = id.slice(0, 5) === "node:" ? id.slice(5) : id;
+  if (!cjs || (name === "test" && id.slice(0, 5) !== "node:")) return undefined;
+  try { return cjs.builtin(name); } catch (e) { return undefined; }
+};
+
+// `.env` files: `KEY=value` lines (quoted values, `export` prefixes and `#`
+// comments allowed).
+function parseEnvText(content) {
+  var out = {};
+  var text = String(content).replace(/\r\n?/g, "\n");
+  var re = /^\s*(?:export\s+)?([\w.-]+)\s*=\s*("(?:\\.|[^"\\])*"|'[^']*'|`[^`]*`|[^\n#]*)?[^\n]*$/gm;
+  var m;
+  while ((m = re.exec(text)) !== null) {
+    var v = m[2] === undefined ? "" : m[2].trim();
+    var q = v.charAt(0);
+    if ((q === '"' || q === "'" || q === "`") && v.charAt(v.length - 1) === q && v.length > 1) {
+      v = v.slice(1, -1);
+      if (q === '"') v = v.replace(/\\n/g, "\n");
+    }
+    out[m[1]] = v;
+  }
+  return out;
+}
+proc.loadEnvFile = function loadEnvFile(path) {
+  var file = path === undefined ? ".env" : path;
+  if (typeof file !== "string" && !(file instanceof Uint8Array) && !(file && typeof file.href === "string")) {
+    throw invalidArgType("path", "of type string or an instance of Buffer or URL", file);
+  }
+  var parsed = parseEnvText(lib.fs.readFileSync(file, "utf8"));
+  for (var k in parsed) {
+    if (!Object.prototype.hasOwnProperty.call(proc.env, k)) proc.env[k] = parsed[k];
+  }
+};
+// (`util.parseEnv` is the same parser: src/host/js/util.js.)
+h.parseEnv = function parseEnv(content) {
+  if (typeof content !== "string") throw invalidArgType("content", "of type string", content);
+  return parseEnvText(content);
+};
+
+proc.openStdin = function () {
+  proc.stdin.resume();
+  return proc.stdin;
+};
+// Native addons are not supported.
+proc.dlopen = function dlopen() {
+  var e = new Error("Native addons are not supported by Kataan");
+  e.code = "ERR_DLOPEN_FAILED";
+  throw e;
+};
+// (Node's internal bindings are not exposed.)
+proc.binding = function binding(name) {
+  var e = new Error("No such module: " + name);
+  e.code = "ERR_INVALID_MODULE";
+  throw e;
+};
+var warnedAssert = false;
+proc.assert = function deprecated(value, message) {
+  if (!warnedAssert) {
+    warnedAssert = true;
+    proc.emitWarning("process.assert() is deprecated. Please use the `assert` module instead.", "DeprecationWarning", "DEP0100");
+  }
+  if (!value) {
+    var e = new Error(message || "assertion error");
+    e.code = "ERR_ASSERTION";
+    throw e;
+  }
+};
+Object.defineProperty(proc.assert, "length", { value: 0 });
+
+var sourceMaps = false;
+proc.setSourceMapsEnabled = function setSourceMapsEnabled(val) {
+  if (typeof val !== "boolean") throw invalidArgType("val", "of type boolean", val);
+  sourceMaps = val;
+};
+Object.defineProperty(proc, "sourceMapsEnabled", {
+  configurable: true, enumerable: true, get: function () { return sourceMaps; }
+});
+
+// `process.report`: the diagnostic report's settings, and a minimal report.
+var reportSettings = {
+  compact: false, directory: "", filename: "", reportOnFatalError: false,
+  reportOnSignal: false, reportOnUncaughtException: false, signal: "SIGUSR2", excludeNetwork: false
+};
+var report = {
+  getReport: function getReport(err) {
+    return {
+      header: {
+        reportVersion: 3, event: "JavaScript API", trigger: "GetReport",
+        nodejsVersion: proc.version, processId: proc.pid, cwd: proc.cwd(),
+        commandLine: (proc.argv || []).slice(), arch: proc.arch, platform: proc.platform,
+        componentVersions: proc.versions, release: proc.release
+      },
+      javascriptStack: {
+        message: err ? String(err) : "No stack.",
+        stack: err && err.stack ? String(err.stack).split("\n").slice(1) : []
+      },
+      resourceUsage: proc.resourceUsage(),
+      environmentVariables: Object.assign({}, proc.env),
+      sharedObjects: []
+    };
+  },
+  writeReport: function writeReport(file, err) {
+    if (typeof file !== "string") {
+      err = file;
+      file = reportSettings.filename || "report." + Date.now() + "." + proc.pid + ".json";
+    }
+    lib.fs.writeFileSync(file, JSON.stringify(report.getReport(err), null, 2));
+    return file;
+  }
+};
+Object.keys(reportSettings).forEach(function (k) {
+  Object.defineProperty(report, k, {
+    configurable: true, enumerable: true,
+    get: function () { return reportSettings[k]; },
+    set: function (v) { reportSettings[k] = v; }
+  });
+});
+Object.defineProperty(proc, "report", { configurable: true, enumerable: true, get: function () { return report; } });
+
+// `process.finalization`: a callback at exit for an object still alive.
+var finalizers = [];
+function runFinalizers(event) {
+  var list = finalizers;
+  finalizers = [];
+  list.forEach(function (f) {
+    if (f.event !== event) { finalizers.push(f); return; }
+    var obj = f.ref.deref();
+    if (obj !== undefined) f.callback(obj, event);
+  });
+}
+var finalizerHooks = false;
+function addFinalizer(obj, callback, event) {
+  if (obj === null || (typeof obj !== "object" && typeof obj !== "function")) throw invalidArgType("obj", "of type object", obj);
+  if (typeof callback !== "function") throw invalidArgType("callback", "of type function", callback);
+  if (!finalizerHooks) {
+    finalizerHooks = true;
+    proc.on("exit", function () { runFinalizers("exit"); });
+    proc.on("beforeExit", function () { runFinalizers("beforeExit"); });
+  }
+  finalizers.push({ ref: new WeakRef(obj), callback: callback, event: event });
+}
+var finalization = {
+  register: function register(obj, callback) { addFinalizer(obj, callback, "exit"); },
+  registerBeforeExit: function registerBeforeExit(obj, callback) { addFinalizer(obj, callback, "beforeExit"); },
+  unregister: function unregister(obj) {
+    finalizers = finalizers.filter(function (f) { return f.ref.deref() !== obj; });
+  }
+};
+Object.defineProperty(proc, "finalization", {
+  configurable: true, enumerable: true,
+  get: function () { return finalization; },
+  set: function (v) {
+    Object.defineProperty(proc, "finalization", { value: v, writable: true, configurable: true, enumerable: true });
+  }
+});
+
+// Names and lengths as Node's.
+if (typeof proc.nextTick === "function") Object.defineProperty(proc.nextTick, "name", { value: "nextTick" });
+if (typeof proc.chdir === "function" && proc.chdir.length === 0) Object.defineProperty(proc.chdir, "length", { value: 1 });
+if (typeof proc.umask === "function" && proc.umask.length === 0) Object.defineProperty(proc.umask, "length", { value: 1 });
+if (typeof proc.hrtime === "function" && typeof proc.hrtime.bigint === "function" && proc.hrtime.bigint.name === "") {
+  Object.defineProperty(proc.hrtime.bigint, "name", { value: "bigint" });
 }
 
 // Run when the program finishes on its own (the CLI calls it).

@@ -81,18 +81,27 @@ function nodeModulePaths(dir) {
 }
 function stripBOM(s) { return s.charCodeAt(0) === 0xFEFF ? s.slice(1) : s; }
 
-function Module(id, parent) {
+// (The parent is kept under a private symbol: `module.parent` is an
+// accessor of the prototype, as in Node.)
+var kParent = g.Symbol("kParent");
+function Module(id = "", parent) {
   this.id = id;
   this.path = dirname(id);
   this.exports = {};
+  defProp(this, kParent, { value: parent, writable: true, configurable: true });
   this.filename = id;
   this.loaded = false;
   this.children = [];
   this.paths = nodeModulePaths(this.path);
-  defProp(this, "parent", { value: parent, writable: true, configurable: true });
   if (parent) parent.children.push(this);
 }
-Module.prototype.require = function require(id) { return requireFrom(this, id); };
+// (Assigned anonymous functions, as Node's are.)
+Module.prototype.require = function (id) { return requireFrom(this, id); };
+defProp(Module.prototype, "parent", { configurable: true, enumerable: false,
+  get: function () { return this[kParent]; },
+  set: function (v) { defProp(this, kParent, { value: v, writable: true, configurable: true }); } });
+defProp(Module.prototype, "isPreloading", { configurable: true, enumerable: false,
+  get: function () { return false; } });
 
 function resolveFrom(mod, id) {
   if (typeof id !== "string") {
@@ -101,7 +110,19 @@ function resolveFrom(mod, id) {
   if (id === "") throw codeError("The argument 'id' must be a non-empty string. Received ''", "ERR_INVALID_ARG_VALUE", TypeErr);
   return hResolve(id, mod ? mod.path : hCwd(), "require");
 }
-function requireFrom(mod, id) { return loadKey(resolveFrom(mod, id), mod, false); }
+function requireFrom(mod, id) {
+  if (typeof id !== "string") resolveFrom(mod, id);
+  if (id === "") resolveFrom(mod, id);
+  return Module._load(id, mod, false);
+}
+// A `_resolveFilename` result as a loader key: builtins carry `node:`.
+function keyOf(filename) {
+  var f = String(filename);
+  if (f.slice(0, 5) === "node:") return f;
+  // (A file's is an absolute path: never a builtin's name.)
+  if (f in builtins || f === "module") return "node:" + f;
+  return f;
+}
 
 function builtin(name) {
   var b = builtins[name];
@@ -126,15 +147,7 @@ function loadKey(key, parent, isMain) {
   cache[key] = m;
   var ok = false;
   try {
-    if (fmt === "json") {
-      try { m.exports = jsonParse(stripBOM(hRead(key))); }
-      catch (e) { if (e && typeof e === "object") e.message = key + ": " + e.message; throw e; }
-    } else {
-      var src = stripBOM(hRead(key));
-      if (src.charCodeAt(0) === 35 && src.charCodeAt(1) === 33) src = "//" + src.slice(2);
-      var fn = hCompile(src, key);
-      apply(fn, m.exports, [m.exports, makeRequire(m), m, m.filename, m.path]);
-    }
+    evaluate(m, key, fmt);
     ok = true;
   } finally {
     if (!ok) {
@@ -146,12 +159,108 @@ function loadKey(key, parent, isMain) {
   return m.exports;
 }
 
+// Runs module `m` from `key`: through `Module._extensions` (the handler for
+// its extension, else `.js`'s), as Node does.
+function evaluate(m, key, fmt) {
+  var exts = Module._extensions;
+  var handler = fmt === "json" ? exts[".json"] : exts[extname(key)];
+  if (typeof handler !== "function" || (fmt !== "json" && handler === defaultJson)) handler = exts[".js"];
+  handler(m, key);
+}
+function extname(p) {
+  var base = p.slice(sepIndex(p) + 1);
+  var i = base.lastIndexOf(".");
+  return i <= 0 ? "" : base.slice(i);
+}
+function defaultJs(module, filename) {
+  module._compile(hRead(filename), filename);
+}
+function defaultJson(module, filename) {
+  try { module.exports = jsonParse(stripBOM(hRead(filename))); }
+  catch (e) { if (e && typeof e === "object") e.message = filename + ": " + e.message; throw e; }
+}
+function defaultNode(module, filename) {
+  throw codeError("Cannot load native addon " + filename + ": native addons are not supported", "ERR_DLOPEN_FAILED");
+}
+
+// `module.SourceMap`: a Source Map v3 payload, its mappings decoded.
+var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function decodeMappings(text) {
+  var out = [], line = 0, col = 0, src = 0, oLine = 0, oCol = 0, name = 0;
+  var i = 0, seg = [], value = 0, shift = 0;
+  function flush() {
+    if (seg.length === 0) return;
+    col += seg[0];
+    var e = [line, col];
+    if (seg.length >= 4) {
+      src += seg[1]; oLine += seg[2]; oCol += seg[3];
+      e.push(src, oLine, oCol);
+      if (seg.length >= 5) { name += seg[4]; e.push(name); }
+    }
+    out.push(e);
+    seg = [];
+  }
+  for (; i < text.length; i++) {
+    var c = text.charAt(i);
+    if (c === ",") { flush(); continue; }
+    if (c === ";") { flush(); line++; col = 0; continue; }
+    var d = B64.indexOf(c);
+    if (d < 0) continue;
+    value += (d & 31) << shift;
+    if (d & 32) { shift += 5; continue; }
+    seg.push(value & 1 ? -(value >>> 1) : value >>> 1);
+    value = 0; shift = 0;
+  }
+  flush();
+  return out;
+}
+class SourceMap {
+  #payload;
+  #lineLengths;
+  #entries;
+  constructor(payload, { lineLengths } = {}) {
+    if (payload === null || typeof payload !== "object") {
+      throw codeError('The "payload" argument must be of type object.', "ERR_INVALID_ARG_TYPE", TypeErr);
+    }
+    this.#payload = payload;
+    this.#lineLengths = lineLengths;
+    this.#entries = payload.sections ? [] : decodeMappings(String(payload.mappings || ""));
+  }
+  get payload() { return this.#payload; }
+  get lineLengths() { return this.#lineLengths; }
+  // The mapping at zero-based generated `(line, column)`: the last one at or
+  // before it on that line, or `{}`.
+  findEntry(lineOffset, columnOffset) {
+    var best;
+    var list = this.#entries;
+    for (var i = 0; i < list.length; i++) {
+      var e = list[i];
+      if (e[0] > lineOffset) break;
+      if (e[0] === lineOffset && e[1] <= columnOffset) best = e;
+    }
+    if (!best || best.length < 5) return {};
+    var sources = this.#payload.sources || [], names = this.#payload.names || [];
+    var out = {
+      generatedLine: best[0], generatedColumn: best[1],
+      originalSource: String((this.#payload.sourceRoot || "") + sources[best[2]]),
+      originalLine: best[3], originalColumn: best[4]
+    };
+    if (best.length > 5) out.name = names[best[5]];
+    return out;
+  }
+  // `findEntry` for one-based positions, in the shape of a stack frame.
+  findOrigin(lineNumber, columnNumber) {
+    var e = this.findEntry(lineNumber - 1, columnNumber - 1);
+    if (e.originalSource === undefined) return {};
+    return { name: e.name, fileName: e.originalSource, lineNumber: e.originalLine + 1, columnNumber: e.originalColumn + 1 };
+  }
+}
+
 function makeRequire(mod) {
   var require = function require(id) { return requireFrom(mod, id); };
-  var resolve = function resolve(id) {
-    var k = resolveFrom(mod, id);
-    if (k.slice(0, 5) !== "node:") return k;
-    return id.slice(0, 5) === "node:" ? id : k.slice(5);
+  var resolve = function resolve(request, options) {
+    if (typeof request !== "string" || request === "") resolveFrom(mod, request);
+    return Module._resolveFilename(request, mod, false, options);
   };
   resolve.paths = function paths(id) {
     if (id.slice(0, 5) === "node:" || id in builtins) return null;
@@ -159,6 +268,7 @@ function makeRequire(mod) {
   };
   require.resolve = resolve;
   require.main = mainModule;
+  require.extensions = Module._extensions;
   require.cache = cache;
   return require;
 }
@@ -293,6 +403,116 @@ if (g.setTimeout) {
 Module.Module = Module;
 Module.createRequire = createRequire;
 Module._cache = cache;
+Module._pathCache = create(null);
+Module._extensions = create(null);
+Module._extensions[".js"] = defaultJs;
+Module._extensions[".json"] = defaultJson;
+Module._extensions[".node"] = defaultNode;
+Module._nodeModulePaths = nodeModulePaths;
+// `request` as `parent` resolves it (from `options.paths` instead, if given):
+// a file's path, or a builtin's name.
+function toFilename(request, k) {
+  if (k.slice(0, 5) !== "node:") return k;
+  return request.slice(0, 5) === "node:" ? request : k.slice(5);
+}
+Module._resolveFilename = function (request, parent, isMain, options) {
+  if (options && options.paths) {
+    var last;
+    for (var i = 0; i < options.paths.length; i++) {
+      try { return toFilename(request, hResolve(request, String(options.paths[i]), "require")); }
+      catch (e) { last = e; }
+    }
+    if (last) throw last;
+  }
+  return toFilename(request, resolveFrom(parent && parent.path !== undefined ? parent : null, request));
+};
+Module._load = function (request, parent, isMain) {
+  return loadKey(keyOf(Module._resolveFilename(request, parent, isMain)), parent || null, !!isMain);
+};
+Module.prototype._compile = function (content, filename) {
+  var src = stripBOM(String(content));
+  if (src.charCodeAt(0) === 35 && src.charCodeAt(1) === 33) src = "//" + src.slice(2);
+  var fn = hCompile(src, filename);
+  return apply(fn, this.exports, [this.exports, makeRequire(this), this, filename, dirname(filename)]);
+};
+Module.prototype.load = function (filename) {
+  this.filename = filename;
+  this.paths = nodeModulePaths(dirname(filename));
+  evaluate(this, filename, hFormat(filename));
+  this.loaded = true;
+};
+Module.runMain = function executeUserEntryPoint(main = g.process && g.process.argv[1]) {
+  var key = resolveFrom(null, hResolveAbs(String(main)));
+  loadKey(key, null, true);
+};
+function hResolveAbs(p) {
+  return /^([A-Za-z]:)?[\\/]/.test(p) ? p : hCwd() + SEP + p;
+}
+Module.syncBuiltinESMExports = function syncBuiltinESMExports() {};
+Module.findSourceMap = function findSourceMap(path) { return undefined; };
+// Module customization hooks are not supported.
+Module.register = function register(specifier) {
+  throw codeError("The module.register() method is not implemented", "ERR_METHOD_NOT_IMPLEMENTED");
+};
+// TypeScript's type syntax erased (`mode: "strip"`; `"transform"`, which
+// also rewrites enums and namespaces, is not supported).
+Module.stripTypeScriptTypes = function stripTypeScriptTypes(code, options) {
+  if (typeof code !== "string") {
+    throw codeError('The "code" argument must be of type string.', "ERR_INVALID_ARG_TYPE", TypeErr);
+  }
+  if (options && options.mode === "transform") {
+    throw codeError("The stripTypeScriptTypes() 'transform' mode is not supported", "ERR_METHOD_NOT_IMPLEMENTED");
+  }
+  return h.stripTypes(code);
+};
+// Kataan's code cache is set when the process starts (`--cache-dir`,
+// `KATAAN_CACHE_DIR`), not from a running program.
+var compileCacheStatus = create(null);
+["FAILED", "ENABLED", "ALREADY_ENABLED", "DISABLED"].forEach(function (n, i) {
+  defProp(compileCacheStatus, n, { value: i, enumerable: true });
+});
+var moduleConstants = create(null);
+defProp(moduleConstants, "compileCacheStatus", { value: compileCacheStatus, enumerable: true });
+Module.constants = moduleConstants;
+Module.enableCompileCache = function enableCompileCache(cacheDir) {
+  return { status: compileCacheStatus.FAILED, message: "Kataan's code cache is configured at startup (--cache-dir)" };
+};
+Module.flushCompileCache = function flushCompileCache() {};
+Module.getCompileCacheDir = function getCompileCacheDir() { return undefined; };
+var home = g.process && g.process.env ? (g.process.env.HOME || g.process.env.USERPROFILE) : undefined;
+Module.globalPaths = (home ? [home + SEP + ".node_modules", home + SEP + ".node_libraries"] : []);
+var wrapper = ["(function (exports, require, module, __filename, __dirname) { ", "\n});"];
+var wrap = function wrap(script) { return wrapper[0] + script + wrapper[1]; };
+defProp(Module, "wrap", { configurable: true, enumerable: false,
+  get: function () { return wrap; }, set: function (v) { wrap = v; } });
+defProp(Module, "wrapper", { configurable: true, enumerable: false,
+  get: function () { return wrapper; }, set: function (v) { wrapper = v; } });
+Module.SourceMap = SourceMap;
+[
+  ["_http_agent", "http", ["Agent", "globalAgent"]],
+  ["_http_client", "http", ["ClientRequest"]],
+  ["_http_incoming", "http", ["IncomingMessage"]],
+  ["_http_outgoing", "http", ["OutgoingMessage", "validateHeaderName", "validateHeaderValue"]],
+  ["_http_server", "http", ["STATUS_CODES", "Server", "ServerResponse"]],
+  ["_tls_common", "tls", ["SecureContext", "createSecureContext"]],
+  ["_tls_wrap", "tls", ["Server", "TLSSocket", "connect", "createServer"]],
+  ["_stream_duplex", "stream", "Duplex"],
+  ["_stream_passthrough", "stream", "PassThrough"],
+  ["_stream_readable", "stream", "Readable"],
+  ["_stream_transform", "stream", "Transform"],
+  ["_stream_writable", "stream", "Writable"]
+].forEach(function (a) {
+  var name = a[0], from = a[1], what = a[2];
+  if (!(from in builtins)) return;
+  defProp(builtins, name, { configurable: true, enumerable: true, get: function () {
+    var src = builtin(from), v;
+    if (typeof what === "string") v = src[what];
+    else { v = {}; what.forEach(function (k) { v[k] = src[k]; }); }
+    defProp(builtins, name, { value: v, writable: true, configurable: true, enumerable: true });
+    return v;
+  } });
+  hAdd(name, typeof what === "string" ? [] : what);
+});
 // (`node:test` is in neither: it exists only with its scheme, as in Node.)
 Module.builtinModules = keys(builtins).filter(function (n) { return n !== "test"; }).concat(["module"]).sort();
 Module.isBuiltin = function isBuiltin(id) {
@@ -484,7 +704,24 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
         let p = str_arg(cx, args, 0)?;
         Ok(cx.string(&super::winpath::path_to_file_url(&p, cfg!(windows))))
     });
+    // `module.stripTypeScriptTypes`.
+    let strip_types = interp.register_fn("stripTypes", 1, |cx, _t, args| {
+        let src = str_arg(cx, args, 0)?;
+        match crate::ts_strip::strip_types(&src) {
+            Ok(js) => Ok(cx.string(&js)),
+            Err(e) => {
+                let g = cx.global();
+                let ctor = cx.get(g, "SyntaxError")?;
+                let m = cx.string(&e.to_string());
+                let err = cx.construct(ctor, &[m]).unwrap_or(m);
+                let c = cx.string("ERR_INVALID_TYPESCRIPT_SYNTAX");
+                cx.set(err, "code", c);
+                Err(err)
+            }
+        }
+    });
     for (name, f) in [
+        ("stripTypes", strip_types),
         ("urlToPath", url_to_path),
         ("pathToUrl", path_to_url),
         ("compile", compile),
