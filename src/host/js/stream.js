@@ -31,8 +31,9 @@ inherit(Stream, EE);
 Stream.prototype.pipe = function (dest, opts) { return pipeImpl(this, dest, opts); };
 
 // ---------------------------------------------------------------- Readable
-function ReadableState(opts, isDuplex) {
+function ReadableState(opts, stream, isDuplex) {
   opts = opts || {};
+  this.constructed = true;
   this.objectMode = !!(opts.objectMode || (isDuplex && opts.readableObjectMode));
   var hwm = opts.readableHighWaterMark !== undefined && isDuplex ? opts.readableHighWaterMark : opts.highWaterMark;
   this.highWaterMark = hwm !== undefined ? hwm : this.objectMode ? 16 : 16384;
@@ -70,7 +71,7 @@ ReadableState.prototype.setEncoding = function (enc) {
 function Readable(opts) {
   if (!(this instanceof Readable)) return new Readable(opts);
   var isDuplex = this instanceof Duplex;
-  this._readableState = new ReadableState(opts, isDuplex);
+  this._readableState = new ReadableState(opts, this, isDuplex);
   if (opts) {
     if (typeof opts.read === "function") this._read = opts.read;
     if (typeof opts.destroy === "function") this._destroy = opts.destroy;
@@ -78,11 +79,12 @@ function Readable(opts) {
   }
   Stream.call(this, opts);
   if (opts && opts.signal) attachSignal(this, opts.signal);
+  if (!isDuplex && typeof this._construct === "function") startConstruct(this);
 }
 inherit(Readable, Stream);
 var R = Readable.prototype;
 
-R._read = function () {
+R._read = function (n) {
   throw codeError(Error, "The _read() method is not implemented", "ERR_METHOD_NOT_IMPLEMENTED");
 };
 
@@ -143,6 +145,7 @@ R.push = function (chunk, encoding) { return readableAddChunk(this, chunk, encod
 R.unshift = function (chunk, encoding) { return readableAddChunk(this, chunk, encoding, true); };
 
 function maybeRead(stream, state) {
+  if (state.constructed === false) return;
   if (state.reading || state.ended || state.destroyed || state.length >= state.highWaterMark) return;
   state.reading = true;
   var before = state.length;
@@ -499,6 +502,7 @@ function WritableState(opts, stream, isDuplex) {
   var hwm = opts.writableHighWaterMark !== undefined && isDuplex ? opts.writableHighWaterMark : opts.highWaterMark;
   this.highWaterMark = hwm !== undefined ? hwm : this.objectMode ? 16 : 16384;
   this.decodeStrings = opts.decodeStrings !== false;
+  this.constructed = true;
   this.defaultEncoding = opts.defaultEncoding || "utf8";
   // Buffered writes, and whether all of them are Buffers / have no callback.
   this.queue = [];
@@ -542,10 +546,12 @@ function Writable(opts) {
     if (typeof opts.writev === "function") this._writev = opts.writev;
     if (typeof opts.final === "function") this._final = opts.final;
     if (typeof opts.destroy === "function") this._destroy = opts.destroy;
+    if (typeof opts.construct === "function") this._construct = opts.construct;
   }
   if (!isDuplex) {
     Stream.call(this, opts);
     if (opts && opts.signal) attachSignal(this, opts.signal);
+    if (typeof this._construct === "function") startConstruct(this);
   }
 }
 inherit(Writable, Stream);
@@ -616,7 +622,7 @@ W.write = function (chunk, encoding, cb) {
   var len = state.objectMode ? 1 : chunk.length;
   state.length += len;
   state.pendingcb++;
-  if (state.writing || state.corked || state.errored) {
+  if (state.writing || state.corked || state.errored || state.constructed === false) {
     state.queue.push({ chunk: chunk, encoding: encoding, callback: cb });
     if (state.allBuffers && encoding !== "buffer") state.allBuffers = false;
     if (state.allNoop && cb !== nop) state.allNoop = false;
@@ -727,7 +733,7 @@ function errorBuffer(state) {
 // Hands the buffered writes over: all at once to `_writev`, else one by
 // one to `_write` for as long as each completes synchronously.
 function clearBuffer(stream, state) {
-  if (state.corked || state.destroyed || state.bufferProcessing) return;
+  if (state.corked || state.destroyed || state.bufferProcessing || state.constructed === false) return;
   var q = state.queue;
   if (!q.length) return;
   state.bufferProcessing = true;
@@ -755,7 +761,7 @@ function clearBuffer(stream, state) {
 }
 
 function needFinish(state) {
-  return state.ending && !state.destroyed && state.length === 0 && !state.errored &&
+  return state.ending && state.constructed !== false && !state.destroyed && state.length === 0 && !state.errored &&
     state.queue.length === 0 && !state.finished && !state.writing && !state.errorEmitted;
 }
 
@@ -918,12 +924,59 @@ function destroyImpl(err, cb) {
     if (typeof cb === "function") cb(e);
     if ((rs || ws).emitClose) tick(emitClose, self);
   };
-  try {
-    this._destroy(err || null, after);
-  } catch (e) {
-    after(e);
-  }
+  var call = function () {
+    try {
+      self._destroy(err || null, after);
+    } catch (e) {
+      after(e);
+    }
+  };
+  // A stream still constructing is torn down once `_construct` is done.
+  if (s.constructed === false) s.afterConstruct = call;
+  else call();
   return this;
+}
+
+// `_construct(cb)` runs on the next tick; reads, writes, `_final` and
+// `_destroy` wait for its callback.
+function startConstruct(stream) {
+  var rs = stream._readableState, ws = stream._writableState;
+  if (rs) rs.constructed = false;
+  if (ws) ws.constructed = false;
+  tick(function () {
+    var called = false;
+    var done = function (err) {
+      if (called) {
+        errorOrDestroy(stream, err || codeError(Error, "Callback called multiple times", "ERR_MULTIPLE_CALLBACK"));
+        return;
+      }
+      called = true;
+      if (rs) rs.constructed = true;
+      if (ws) ws.constructed = true;
+      var s = rs || ws;
+      var pending = s.afterConstruct;
+      if (pending) {
+        s.afterConstruct = null;
+        if (err && typeof err === "object") {
+          if (rs && !rs.errored) rs.errored = err;
+          if (ws && !ws.errored) ws.errored = err;
+        }
+        pending();
+        return;
+      }
+      if (err) { errorOrDestroy(stream, err, true); return; }
+      if (rs) scheduleFlow(stream, rs);
+      if (ws) {
+        clearBuffer(stream, ws);
+        finishMaybe(stream, ws, true);
+      }
+    };
+    try {
+      stream._construct(done);
+    } catch (e) {
+      done(e);
+    }
+  });
 }
 function emitError(stream, err) {
   var rs = stream._readableState, ws = stream._writableState;
@@ -965,6 +1018,7 @@ function Duplex(opts) {
   Readable.call(this, opts);
   Writable.call(this, opts);
   this.allowHalfOpen = !opts || opts.allowHalfOpen !== false;
+  if (typeof this._construct === "function") startConstruct(this);
   if (opts && opts.readable === false) { this._readableState.ended = true; this._readableState.endEmitted = true; }
   if (opts && opts.writable === false) { this._writableState.ending = true; this._writableState.finished = true; }
 }

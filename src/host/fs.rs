@@ -1152,6 +1152,114 @@ fn p_fsync(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     })
 }
 
+/// A `uid` / `gid` argument: `-1` (or anything out of range) leaves the id
+/// unchanged.
+fn id_arg(cx: &mut Ctx<'_>, args: &[NanBox], i: usize) -> Option<u32> {
+    num_arg(cx, args, i)
+        .filter(|&n| (0.0..=f64::from(u32::MAX - 1)).contains(&n))
+        .map(|n| n as u32)
+}
+
+/// `chown(path, uid, gid, follow)`: `follow` false is `lchown`. Windows has
+/// no owners to change, and (as there in Node) it succeeds doing nothing.
+fn p_chown(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
+    let p = str_arg(cx, args, 0)?;
+    let uid = id_arg(cx, args, 1);
+    let gid = id_arg(cx, args, 2);
+    let follow = cx.to_boolean(arg(args, 3));
+    job(move || {
+        #[cfg(unix)]
+        let r = if follow {
+            std::os::unix::fs::chown(&p, uid, gid)
+        } else {
+            std::os::unix::fs::lchown(&p, uid, gid)
+        };
+        #[cfg(not(unix))]
+        let r = {
+            let _ = (uid, gid);
+            fs::symlink_metadata(&p).map(|_| ())
+        };
+        done(
+            r.map(|()| Out::Undef),
+            if follow { "chown" } else { "lchown" },
+            &p,
+        )
+    })
+}
+
+/// `fchown(fd, uid, gid)`.
+fn p_fchown(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
+    let fd = fd_arg(cx, args);
+    let uid = id_arg(cx, args, 1);
+    let gid = id_arg(cx, args, 2);
+    let file = file_of(fd);
+    job(move || {
+        let Some(f) = file else {
+            return bad_fd("fchown");
+        };
+        #[cfg(unix)]
+        let r = std::os::unix::fs::fchown(&*f, uid, gid);
+        #[cfg(not(unix))]
+        let r = {
+            let _ = (uid, gid);
+            f.metadata().map(|_| ())
+        };
+        match r {
+            Ok(()) => Out::Undef,
+            Err(e) => sys(e, "fchown", None, None),
+        }
+    })
+}
+
+/// `fchmod(fd, mode)`.
+fn p_fchmod(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
+    let fd = fd_arg(cx, args);
+    let mode = num_arg(cx, args, 1).map_or(0o644, |m| m as u32);
+    let file = file_of(fd);
+    job(move || {
+        let Some(f) = file else {
+            return bad_fd("fchmod");
+        };
+        #[cfg(unix)]
+        let r = {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(mode))
+        };
+        #[cfg(not(unix))]
+        let r = f.metadata().and_then(|m| {
+            let mut perm = m.permissions();
+            perm.set_readonly(mode & 0o200 == 0);
+            f.set_permissions(perm)
+        });
+        match r {
+            Ok(()) => Out::Undef,
+            Err(e) => sys(e, "fchmod", None, None),
+        }
+    })
+}
+
+/// `futimes(fd, atime, mtime)`, the times in seconds.
+fn p_futimes(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
+    let fd = fd_arg(cx, args);
+    let at = |s: Option<f64>| {
+        let s = s.unwrap_or(0.0).max(0.0);
+        UNIX_EPOCH + core::time::Duration::from_secs_f64(s)
+    };
+    let atime = at(num_arg(cx, args, 1));
+    let mtime = at(num_arg(cx, args, 2));
+    let file = file_of(fd);
+    job(move || {
+        let Some(f) = file else {
+            return bad_fd("futime");
+        };
+        let times = fs::FileTimes::new().set_accessed(atime).set_modified(mtime);
+        match f.set_times(times) {
+            Ok(()) => Out::Undef,
+            Err(e) => sys(e, "futime", None, None),
+        }
+    })
+}
+
 // ------------------------------------------------- recursive readdir
 
 /// `readdirTree(path)` — the recursive `readdir` in one job: breadth-first,
@@ -1665,7 +1773,7 @@ fn p_dir_close(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 }
 
 /// The job-based primitives, by the name JS calls them.
-const JOBS: [(&str, u32, Prep); 33] = [
+const JOBS: [(&str, u32, Prep); 37] = [
     ("readFile", 2, p_read_file),
     ("writeFile", 4, p_write_file),
     ("stat", 4, p_stat),
@@ -1699,6 +1807,10 @@ const JOBS: [(&str, u32, Prep); 33] = [
     ("dirOpen", 1, p_dir_open),
     ("dirRead", 2, p_dir_read),
     ("dirClose", 1, p_dir_close),
+    ("chown", 4, p_chown),
+    ("fchown", 3, p_fchown),
+    ("fchmod", 2, p_fchmod),
+    ("futimes", 3, p_futimes),
 ];
 
 /// Registers each job primitive twice on `h`: synchronous as `h.<name>`, and
