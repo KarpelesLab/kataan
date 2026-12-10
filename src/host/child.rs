@@ -424,13 +424,12 @@ fn spawn_async(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     };
     let pid = child.id();
     let cb = cx.persist(on_event);
-    let sender = super::timers::open_source_as(cx, "PROCESSWRAP", move |cx, ev| match ev {
+    let sender = super::timers::open_source_job_as(cx, "PROCESSWRAP", move |cx, ev| match ev {
         super::timers::SourceEvent::Data(b) => {
             let Ok(ev) = b.downcast::<ChildEvent>() else {
-                return Ok(());
+                return Ok(None);
             };
             let f = cx.persistent(cb);
-            let u = NanBox::undefined();
             let call_args = match *ev {
                 ChildEvent::Data(fd, bytes) => {
                     let kind = cx.string("data");
@@ -456,11 +455,11 @@ fn spawn_async(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
                 }
                 ChildEvent::Disconnect => alloc::vec![cx.string("disconnect")],
             };
-            cx.call(f, u, &call_args).map(|_| ())
+            Ok(Some(super::timers::JobCall::new(f, call_args)))
         }
         super::timers::SourceEvent::Closed => {
             cx.release_persistent(cb);
-            Ok(())
+            Ok(None)
         }
     });
     let id = sender.id();
@@ -680,22 +679,22 @@ fn ipc_open(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
         return Ok(NanBox::null());
     };
     let cb = cx.persist(arg(args, 0));
-    let sender = super::timers::open_source_as(cx, "PIPEWRAP", move |cx, ev| match ev {
+    let sender = super::timers::open_source_job_as(cx, "PIPEWRAP", move |cx, ev| match ev {
         super::timers::SourceEvent::Data(b) => {
             let Ok(ev) = b.downcast::<ChildEvent>() else {
-                return Ok(());
+                return Ok(None);
             };
             let f = cx.persistent(cb);
             let call_args = match *ev {
                 ChildEvent::Message(text) => alloc::vec![cx.string("message"), cx.string(&text)],
                 ChildEvent::Disconnect => alloc::vec![cx.string("disconnect")],
-                _ => return Ok(()),
+                _ => return Ok(None),
             };
-            cx.call(f, NanBox::undefined(), &call_args).map(|_| ())
+            Ok(Some(super::timers::JobCall::new(f, call_args)))
         }
         super::timers::SourceEvent::Closed => {
             cx.release_persistent(cb);
-            Ok(())
+            Ok(None)
         }
     });
     let id = sender.id();

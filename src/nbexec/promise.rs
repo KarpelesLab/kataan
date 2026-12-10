@@ -1139,7 +1139,12 @@ impl Interp {
             return self.call_with_this(f, this, args);
         }
         self.realm.clear_kept_objects();
-        self.event_loop_safepoint(&[]);
+        // (The call's own values survive the collection made first: an
+        // embedder may pass a fresh object as an argument.)
+        let mut keep = Vec::with_capacity(args.len() + 2);
+        keep.extend_from_slice(&[f, this]);
+        keep.extend_from_slice(args);
+        self.event_loop_safepoint(&keep);
         let mut sc = self.root_scope_loop(&[f, this]);
         for a in args {
             sc.hold(*a);

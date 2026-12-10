@@ -481,3 +481,134 @@ fn host_loop_callbacks_collect_and_run_cleanups() {
         "{peak} objects at once: the timers did not collect"
     );
 }
+
+/// Runs `setup` (which defines `cb`'s users) in the CLI's runtime with
+/// `churn(v)` defined — a loop of short-lived objects returning `v` —
+/// then the event loop, and checks that `globalThis.result` is `expected`
+/// and that the I/O callback's churn collected inside the callback: its
+/// peak stays far below what it made (the callback is called by the loop
+/// as a job, `timers::JobCall`, where it used to be a nested call that
+/// held everything to the end).
+fn io_callback_collects(setup: &str, expected: &str) {
+    let n = if verifying() { 20_000 } else { 1_000_000 };
+    let mut interp = cli_interp(false);
+    run_on(
+        &mut interp,
+        &format!(
+            "var node = globalThis[Symbol.for('kataan.cjs')];
+             function churn(v) {{
+               var sink = [];
+               for (var i = 0; i < {n}; i++) sink[i & 1023] = {{ i: i, a: [i] }};
+               return v;
+             }}
+             {setup}"
+        ),
+    );
+    super::timers::run_event_loop(&mut interp).expect("loop");
+    let peak = interp.realm().heap_high_water();
+    assert_eq!(run_on(&mut interp, "String(globalThis.result)"), expected);
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+    assert!(
+        verifying() || peak < 500_000,
+        "{peak} objects at once: the I/O callback did not collect"
+    );
+}
+
+/// A path to read: this crate's manifest, as a JS string literal.
+fn manifest_literal() -> String {
+    format!("{:?}", concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+}
+
+#[test]
+fn an_fs_read_file_callback_collects() {
+    io_callback_collects(
+        &format!(
+            "node.builtin('fs').readFile({}, function (err, data) {{
+               var kept = {{ len: data.length }};
+               churn(0);
+               globalThis.result = [err, kept.len > 0, data.toString().indexOf('[package]') >= 0].join();
+             }});",
+            manifest_literal()
+        ),
+        ",true,true",
+    );
+}
+
+#[test]
+fn an_fs_promises_continuation_collects() {
+    io_callback_collects(
+        &format!(
+            "(async function () {{
+               var data = await node.builtin('fs').promises.readFile({});
+               churn(0);
+               globalThis.result = data.toString().indexOf('[package]') >= 0;
+             }})();",
+            manifest_literal()
+        ),
+        "true",
+    );
+}
+
+#[test]
+fn a_zlib_callback_collects() {
+    io_callback_collects(
+        "var zlib = node.builtin('zlib');
+         zlib.deflate(Buffer.from('collect me'), function (err, z) {
+           churn(0);
+           zlib.inflate(z, function (err2, back) {
+             churn(0);
+             globalThis.result = [err, err2, back.toString()].join();
+           });
+         });",
+        ",,collect me",
+    );
+}
+
+#[test]
+fn a_dns_lookup_callback_collects() {
+    io_callback_collects(
+        "node.builtin('dns').lookup('localhost', function (err, address, family) {
+           churn(0);
+           globalThis.result = [err, typeof address, family === 4 || family === 6].join();
+         });",
+        ",string,true",
+    );
+}
+
+#[test]
+fn a_child_exit_callback_collects() {
+    io_callback_collects(
+        "var child = node.builtin('child_process')
+               .spawn(process.execPath, ['--list', 'no_such_test_name']);
+         child.on('error', function (e) { globalThis.result = 'error ' + e.message; });
+         child.on('exit', function (code) {
+           var kept = { code: code };
+           churn(0);
+           globalThis.result = typeof kept.code;
+         });",
+        "number",
+    );
+}
+
+#[test]
+fn a_net_data_callback_collects() {
+    io_callback_collects(
+        "var net = node.builtin('net');
+         var server = net.createServer(function (s) {
+           s.on('error', function () {});
+           s.end('payload');
+         });
+         server.on('error', function (e) { globalThis.result = 'server ' + e.message; });
+         server.listen(0, '127.0.0.1', function () {
+           var got = [];
+           var c = net.connect(server.address().port, '127.0.0.1');
+           c.on('error', function (e) { globalThis.result = 'client ' + e.message; });
+           c.on('data', function (d) { got.push(churn(d)); });
+           c.on('end', function () {
+             server.close();
+             globalThis.result = Buffer.concat(got).toString();
+           });
+         });",
+        "payload",
+    );
+}

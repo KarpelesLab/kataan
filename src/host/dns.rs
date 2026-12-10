@@ -676,17 +676,17 @@ pub(super) fn dns_query(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, Nan
                 }
                 Err(code) => alloc::vec![cx.string(code)],
             };
-            cx.call(f, NanBox::undefined(), &call).map(|_| ())
+            Ok(Some(super::timers::JobCall::new(f, call)))
         },
     );
-    let sender = super::timers::open_source_as(cx, "QUERYWRAP", move |cx, ev| match ev {
+    let sender = super::timers::open_source_job_as(cx, "QUERYWRAP", move |cx, ev| match ev {
         super::timers::SourceEvent::Data(b) => {
             match (b.downcast::<Result<Vec<Record>, QueryError>>(), done.take()) {
                 (Ok(v), Some(d)) => d(cx, *v),
-                _ => Ok(()),
+                _ => Ok(None),
             }
         }
-        super::timers::SourceEvent::Closed => Ok(()),
+        super::timers::SourceEvent::Closed => Ok(None),
     });
     let id = sender.id();
     let fallback = sender.clone();
