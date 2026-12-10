@@ -2139,12 +2139,53 @@ and `KATAAN_JIT=0|eager`. **Still open:** a module body evaluated from
 anywhere else (a dynamic `import()`, a deferred namespace's first access,
 `ShadowRealm.prototype.importValue`, a multi-realm program) still does not
 collect; a `FinalizationRegistry` cleanup runs only from the collecting
-event loop; dead realms wait for a *full* collection
-(minor ones root every realm), and a JIT-compiled top-level loop whose
-allocations happen in natives reaches a collecting safepoint rarely, so
-up to ~1,000 dead `ShadowRealm`s were seen waiting at once (~180 under
-`KATAAN_JIT=0`); a multi-realm run also keeps the single-realm fast paths
-off (`multi_realm`), several times slower on allocation-heavy code. (A user CommonJS module `require`d
+event loop. **Realm-aware fast paths (2026-12-10):** the
+single-realm fast paths no longer switch off for good once a second realm
+exists. They are keyed by the *running* realm instead: `Realm::running_realm`
+/ `in_created_realm` follow every swap of the intrinsic slots
+(`restore_intrinsics`; a realm being built counts as a created one), and the
+fast paths that lean on main-realm-only state (the default `[[Prototype]]`s
+unlinked cells report, recorded symbol keys, compiled code's memos —
+compiled code's guard byte, `CallLayout::multi_realm`, now reads
+`in_created_realm`) run whenever the main realm runs. What the running
+realm cannot vouch for is the callee: a created realm's function reached
+from main code. `Realm::created_fns`, a bitmap by heap slot of
+`Interp::fn_realm`'s keys (rebuilt when a collection prunes that table),
+answers "not a created realm's" in one load, so the method fast paths'
+classification (`native_call::classify`, `array_hof::try_call`, the
+iterator-helper and generator paths) and the native-id checks
+(`realm_fast_for`) leave such a built-in to the general path, which enters
+its realm; the same bitmap skips `enter_fn_realm`'s and
+`tag_new_fn_realm`'s table lookups on main-realm calls. VM functions carry
+a **home realm** (`TierSlot::home`, stamped when their table is
+registered, in the realm their code runs in; eval code is now cached per
+realm, and a dynamic function is compiled inside its realm), and compiled
+code only fills a call site with, directly calls, or inlines a function of
+its own home realm (`fill_call_site`, `call_compiled_with`, `call_hosted`,
+`DirectCallee`, `inline_candidate_key`; generator and async resumptions
+check the frame's function). Host calls may collect again while realms
+exist (`host_roots` and the scoped-callback paths: `in_main_realm`). Building
+a realm no longer leaves the main realm's `regexp_ctor` and captured
+`Promise` intrinsics pointing at the child's (which had kept the lean
+RegExp split / species and `Promise` combinator paths off), and a
+generator object names its function (`FRAME_CALLEE`) only when it is a
+created realm's (a main one resumes in the main realm).
+Measured: see §5.1 "Realm-aware fast paths" (e.g. an allocation loop over
+built-ins with one idle context, 62.9 G instructions before, 5.6 G now,
+as without the context). **Dead realms:** a
+created realm weighs `REALM_EXTERNAL_BYTES` (512 KB) on the external-memory
+trigger, so making realms brings a full collection about (at least every
+~64, or as many as live), and once several realms exist compiled loops poll
+every 32 back-edges instead of 1,024 (`REALM_POLL_INTERVAL`): a loop making
+3,000 `ShadowRealm`s peaked at 654 MB RSS (some 1,100 dead realms waiting)
+and now at 52 MB, in 2.1 s instead of 4.6 s; 3,000 contexts 55 MB, 2.2 s
+instead of 8.6 s. **Still open:** code running *inside* a created realm
+keeps the general paths (`in_created_realm`): its fast paths need per-realm
+copies of the main-realm-only state (the default-prototype records, the
+built-in classification by realm rather than "not created"); and a call
+across realms switches the intrinsic slots, which retires every validated
+prototype chain (`bump_proto_epoch`), so a hot loop calling a context's
+function from main code stays slow. (A user CommonJS module `require`d
 from a function is no nested run — its wrapper is an ordinary VM call — and
 already collected: a module allocating 4M objects required from an async
 function peaks at ~19 MB RSS, as when run directly.) **Byte-level
@@ -4206,15 +4247,57 @@ three dependent loads.
   ~325 instructions each (two allocations: node and key), about 13% of
   `Interp::new`. Interning would save the key allocation (~40 instructions)
   but add a table probe, about 1% of boot, while every shape API and caller
-  takes `&str`; not worth the churn on its own. The bigger lever is sharing
-  built-in transition chains across realms (a per-thread layout cache),
-  which pays only for multi-realm programs (`vm`, workers).
+  takes `&str`; not worth the churn on its own. (Sharing built-in
+  transition chains across realms turned out to be there already: every
+  realm grows its layouts from the one `Realm::root_shape`, so a created
+  realm's `install_globals` finds the main realm's transitions cached and
+  makes only ~86 new nodes, under 2% of building it; see "Realm-aware fast
+  paths" below.)
 - *Per-site right-sized spill.* With one part size, right-sizing would need
   several part types behind one pointer; the 80-byte part already matches
   node's per-object memory at 8 fields.
 - *Freeing a header word* (the prototype into the shape) for a fifth inline
   slot: every prototype-reading JIT path changes and shapes split per
   prototype, for one slot.
+
+#### Realm-aware fast paths (2026-12)
+
+The single-realm fast paths used to switch off for good once a second realm
+existed; they are now keyed by the running realm (see §4.0, "Realm-aware
+fast paths", for the mechanism). Measured on an otherwise idle machine
+under load from other jobs (callgrind instructions, which load does not
+skew):
+
+| program | before, plain | before, one idle context | after, plain | after, one idle context |
+|---|---:|---:|---:|---:|
+| allocation loop with natives (`map`, `padStart`, `Map`, `Object.keys`) | 5.98 G | 62.9 G | 5.98 G | 5.62 G |
+| `bench/js2/eventsim` | 2.46 G | — | 2.46 G | 2.55 G (`ShadowRealm`) |
+| `bench/js2/imgfilter` | 3.20 G | — | 3.20 G | 3.22 G (`ShadowRealm`) |
+| `bench/js2/linalg` | 2.58 G | — | 2.58 G | 2.59 G (`ShadowRealm`) |
+| a loop *inside* a context calling a function there (3M calls) | — | 11.6 G | — | 6.6 G (main realm: 0.38 G) |
+| main code calling a context's function (3M calls) | — | 10.5 G | — | 10.8 G |
+| `kataan run empty.js` | 4.87 M | | 4.87 M | |
+
+Wall clock (best of 3, `bench/js*` with a context or a `ShadowRealm` made
+first and left idle): before, 3x–30x slower than plain (`minilang` 164 →
+5,146 ms, `solver` 213 → 6,974 ms, `accessors` 73 → 5,104 ms); after,
+mostly within the noise of a loaded machine (a few ms more for
+`require('node:vm')` and the context itself; the programs whose wall clock
+still read 10–40% slower count the same instructions as plain).
+
+**Context creation** is unchanged: ~0.9 ms and ~5.8 M instructions per
+`vm.createContext({})` / `new ShadowRealm()`, ~568 KB RSS each (node:
+0.22 ms, 159 KB). Half is `install_globals` (~2.5 M instructions; the
+shapes are shared already, ~86 new nodes per realm), the other half the
+`GetFunctionRealm` tagging walk in `create_realm_env` (~2.8 M: it lists
+every key of every object to depth 3 as strings). **Still open:** a walk
+that visits property values without materializing keys (it must tag
+exactly the same set, `or_insert` order included); per-realm copies of the
+built-ins built by cloning the main realm's (as `realm_boot` forks an
+interpreter) instead of re-running `install_globals`; code *inside* a
+context on the fast paths (per-realm default-prototype records and a
+by-realm built-in classification); and cheaper realm switches (each one
+retires every validated prototype chain).
 
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
