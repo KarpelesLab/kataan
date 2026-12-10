@@ -1508,6 +1508,35 @@ struct PerfState {
     entries: Vec<PerfEntry>,
 }
 
+/// `performance.mark` / `measure` (`method`) as `node:perf_hooks` makes
+/// them, returning a `PerformanceMark` / `PerformanceMeasure`: the first call
+/// loads the module (by reading the global `PerformanceMark`, a deferred
+/// trigger), which upgrades `performance` in place, removing these own
+/// methods, and the call goes to its prototype's. `None` where the module
+/// does not load (this build or embedder has no `perf_hooks`): the call is
+/// this file's own.
+fn via_perf_hooks(
+    cx: &mut Ctx<'_>,
+    perf_slot: u32,
+    method: &str,
+    args: &[NanBox],
+) -> Option<Result<NanBox, NanBox>> {
+    let perf = cx.persistent(perf_slot);
+    let g = cx.global();
+    if let Err(e) = cx.holding(args, |cx| cx.get(g, "PerformanceMark")) {
+        return Some(Err(e));
+    }
+    if cx.has_own(perf, method) {
+        return None;
+    }
+    let f = match cx.get(perf, method) {
+        Ok(f) if cx.is_callable(f) => f,
+        Ok(_) => return None,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(cx.call(f, perf, args))
+}
+
 fn install_performance(interp: &mut Interp) {
     let start = Instant::now();
     let time_origin = SystemTime::now()
@@ -1538,7 +1567,11 @@ fn install_performance(interp: &mut Interp) {
     // mark(name)
     let st = state.clone();
     let mark_start = start;
+    let perf_slot = interp.persist(perf);
     add_method(interp, perf, "mark", 1, move |cx, _this, args| {
+        if let Some(r) = via_perf_hooks(cx, perf_slot, "mark", args) {
+            return r;
+        }
         let name = cx.to_string(arg(args, 0))?;
         let start_time = mark_start.elapsed().as_secs_f64() * 1000.0;
         st.borrow_mut().entries.push(PerfEntry {
@@ -1554,6 +1587,9 @@ fn install_performance(interp: &mut Interp) {
     let st = state.clone();
     let measure_start = start;
     add_method(interp, perf, "measure", 1, move |cx, _this, args| {
+        if let Some(r) = via_perf_hooks(cx, perf_slot, "measure", args) {
+            return r;
+        }
         let name = cx.to_string(arg(args, 0))?;
         let now = measure_start.elapsed().as_secs_f64() * 1000.0;
         let resolve_mark = |cx: &mut Ctx, v: NanBox, fallback: f64| -> f64 {

@@ -405,6 +405,14 @@ fn node_buffer_shape() {
     );
 }
 
+/// The global `performance.mark` / `measure` make `PerformanceMark` /
+/// `PerformanceMeasure` entries before `node:perf_hooks` is required (the
+/// first call loads it) — recorded from Node 22.13.
+#[test]
+fn node_global_performance_entries() {
+    assert_eq!(run("core/perf_mark.js"), expected("core/perf_mark.js"));
+}
+
 /// `worker_threads`: a `Worker` runs a file (CommonJS, ES module, or a
 /// `file:` URL) on its own thread; `workerData` and messages arrive as
 /// structured clones (shared / cyclic references, `-0`, BigInt, `Map`,

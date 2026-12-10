@@ -1,0 +1,12 @@
+PerformanceMark true true
+start mark number 0 { step: 1 }
+[object PerformanceMark] 0
+PerformanceMeasure true span measure true
+PerformanceMeasure 0
+PerformanceMeasure:whole PerformanceMark:start PerformanceMeasure:span PerformanceMark:end
+2 true
+SyntaxError The "missing" performance mark has not been set
+ERR_MISSING_ARGS
+true true Performance
+false function mark 1
+0 2
