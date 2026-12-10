@@ -612,3 +612,221 @@ fn a_net_data_callback_collects() {
         "payload",
     );
 }
+
+/// A fresh directory for a test to watch (removed by the caller), as a JS
+/// string literal.
+fn scratch_dir(tag: &str) -> (std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("kataan-gc-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let lit = format!("{:?}", dir.to_str().expect("utf-8 path"));
+    (dir, lit)
+}
+
+/// `fs.watch`: a poll's events reach the listeners through one call the
+/// loop makes (the JS side emits each).
+#[test]
+fn an_fs_watch_listener_collects() {
+    let (dir, lit) = scratch_dir("watch");
+    io_callback_collects(
+        &format!(
+            "var fs = node.builtin('fs'), done = false, kept = {{ k: 'kept' }};
+             var w = fs.watch({lit}, function (type, name) {{
+               if (done) return;
+               done = true;
+               var seen = {{ name: name }};
+               churn(0);
+               w.close();
+               globalThis.result = [seen.name, kept.k].join();
+             }});
+             w.on('error', function (e) {{ globalThis.result = 'error ' + e.message; }});
+             fs.writeFileSync({lit} + '/f.txt', 'x');"
+        ),
+        "f.txt,kept",
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A TLS server's `'handshakestart'` (a client's renegotiation): its
+/// handlers run as the loop's job, and the reply held for them is flushed
+/// afterwards (the renegotiation completes).
+#[test]
+fn a_tls_handshakestart_handler_collects() {
+    let certs = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/node/net/certs/");
+    io_callback_collects(
+        &format!(
+            "var tls = node.builtin('tls'), fs = node.builtin('fs');
+             var read = function (f) {{ return fs.readFileSync({certs:?} + f); }};
+             var kept = {{ k: 'kept' }}, starts = 0;
+             var server = tls.createServer({{ key: read('key.pem'), cert: read('cert.pem'), maxVersion: 'TLSv1.2' }}, function (s) {{
+               s.on('error', function (e) {{ globalThis.result = 'server ' + e.message; }});
+               var own = s._onHandshakeStart;
+               s._onHandshakeStart = function () {{
+                 starts = churn(starts + 1);
+                 return own.call(this);
+               }};
+               s.on('data', function (d) {{ s.write(d); }});
+               s.on('end', function () {{ s.end(); }});
+             }});
+             server.on('error', function (e) {{ globalThis.result = 'listen ' + e.message; }});
+             server.listen(0, '127.0.0.1', function () {{
+               var c = tls.connect({{ port: server.address().port, host: '127.0.0.1', servername: 'localhost', ca: read('ca-cert.pem') }});
+               c.on('error', function (e) {{ globalThis.result = 'client ' + e.message; }});
+               c.once('secureConnect', function () {{
+                 c.renegotiate({{}}, function (err) {{
+                   c.end();
+                   server.close();
+                   globalThis.result = [err, starts > 0, kept.k].join();
+                 }});
+               }});
+             }});"
+        ),
+        ",true,kept",
+    );
+}
+
+/// A `MessagePort`'s `'message'` and `'close'`: the hub's dispatcher is
+/// called by the loop.
+#[test]
+fn a_message_port_listener_collects() {
+    io_callback_collects(
+        "var wt = node.builtin('worker_threads');
+         var ch = new wt.MessageChannel(), kept = { k: 'kept' }, got = [];
+         ch.port2.on('message', function (m) {
+           got.push(churn(m.v));
+           ch.port1.close();
+         });
+         ch.port2.on('close', function () {
+           churn(0);
+           globalThis.result = [got.join(), kept.k].join();
+         });
+         ch.port1.postMessage({ v: 5 });",
+        "5,kept",
+    );
+}
+
+/// A worker's events on its parent (`'online'`, `'exit'`) and the message
+/// it posts.
+///
+/// Not under `KATAAN_GC_VERIFY`: a worker's own startup (`install_all`, at
+/// `streams::install`'s prelude) uses a collected handle there, with or
+/// without this test's callbacks; the port's delivery is covered there by
+/// [`a_message_port_listener_collects`].
+#[test]
+fn a_worker_event_listener_collects() {
+    if verifying() {
+        return;
+    }
+    io_callback_collects(
+        "var wt = node.builtin('worker_threads');
+         var kept = { k: 'kept' }, got = [];
+         var w = new wt.Worker(\"require('worker_threads').parentPort.postMessage({ v: 7 })\", { eval: true });
+         w.on('error', function (e) { globalThis.result = 'error ' + e.message; });
+         w.on('online', function () { got.push(churn('online')); });
+         w.on('message', function (m) { got.push(churn(m.v)); });
+         w.on('exit', function (code) {
+           var seen = { code: code };
+           churn(0);
+           globalThis.result = [got.join(' '), seen.code, kept.k].join();
+         });",
+        "online 7,0,kept",
+    );
+}
+
+/// A signal's listener (`process.on('SIGUSR2')`), the process signalling
+/// itself (by name: the numbers differ by platform).
+#[cfg(unix)]
+#[test]
+fn a_signal_listener_collects() {
+    io_callback_collects(
+        "var kept = { k: 'kept' };
+         // (A signal's source does not keep the loop alive.)
+         var alive = setInterval(function () {}, 10);
+         process.on('SIGUSR2', function onSig(name) {
+           var seen = { name: name };
+           churn(0);
+           clearInterval(alive);
+           process.removeListener('SIGUSR2', onSig);
+           globalThis.result = [seen.name, kept.k].join();
+         });
+         process.kill(process.pid, 'SIGUSR2');",
+        "SIGUSR2,kept",
+    );
+}
+
+/// A `dgram` socket's `'message'` and `'close'`.
+#[test]
+fn a_dgram_message_listener_collects() {
+    io_callback_collects(
+        "var dgram = node.builtin('dgram');
+         var s = dgram.createSocket('udp4'), kept = { k: 'kept' }, got = [];
+         s.on('error', function (e) { globalThis.result = 'error ' + e.message; });
+         s.on('message', function (m) {
+           got.push(churn(m.toString()));
+           s.close();
+         });
+         s.on('close', function () {
+           churn(0);
+           globalThis.result = [got.join(), kept.k].join();
+         });
+         s.bind(0, '127.0.0.1', function () {
+           s.send('ping', s.address().port, '127.0.0.1');
+         });",
+        "ping,kept",
+    );
+}
+
+/// A cluster worker's private listener (`clusterWorkerListen`): its
+/// `'connection'` (a preamble naming the proxied peer) and `'close'`
+/// events. The primitives are installed on a global of their own here.
+#[test]
+fn a_cluster_listener_event_collects() {
+    let n = if verifying() { 20_000 } else { 1_000_000 };
+    let mut interp = cli_interp(false);
+    interp.with_ctx(|cx| {
+        let o = cx.new_object();
+        let h = crate::heap::Handle::from_raw(o.as_handle().expect("an object"));
+        super::net::install(cx, h);
+        super::cluster::install(cx, h);
+        let g = cx.global();
+        cx.set_property(g, "prims", o).expect("define prims");
+    });
+    run_on(
+        &mut interp,
+        &format!(
+            "var node = __kataan_cjs, net = node.builtin('net');
+             function churn(v) {{
+               var sink = [];
+               for (var i = 0; i < {n}; i++) sink[i & 1023] = {{ i: i, a: [i] }};
+               return v;
+             }}
+             var kept = {{ k: 'kept' }}, got = [], c;
+             var res = prims.clusterWorkerListen(function (kind, aid, local, remote) {{
+               got.push(churn(kind));
+               if (kind === 'connection') {{
+                 got.push(remote.port, local.port);
+                 c.destroy();
+                 prims.netServerClose(res.id);
+               }} else {{
+                 globalThis.result = [got.join(' '), kept.k].join();
+               }}
+             }});
+             if (res.error) globalThis.result = 'listen ' + res.error;
+             c = net.connect(res.port, '127.0.0.1', function () {{
+               c.write('KCL1 ' + res.token + ' 127.0.0.1 1001 127.0.0.1 1002\\n');
+             }});
+             c.on('error', function () {{}});"
+        ),
+    );
+    super::timers::run_event_loop(&mut interp).expect("loop");
+    let peak = interp.realm().heap_high_water();
+    assert_eq!(
+        run_on(&mut interp, "String(globalThis.result)"),
+        "connection 1001 1002 close,kept"
+    );
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+    assert!(
+        verifying() || peak < 500_000,
+        "{peak} objects at once: the cluster listener's callback did not collect"
+    );
+}
