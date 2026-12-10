@@ -405,4 +405,96 @@ if (isMainThread) {
         );
         assert_eq!(code, Some(0));
     }
+
+    /// Output still buffered for a pipe when a signal's default action
+    /// ends the process is written out first (Node writes pipes
+    /// synchronously, so it loses nothing either), and the parent still
+    /// sees the process killed by that signal. (Run as a process-group
+    /// leader so `kill(-pid)` reaches it without `process.kill`'s own
+    /// flush of a self-kill.)
+    #[test]
+    fn buffered_stdout_survives_a_fatal_signal() {
+        use std::os::unix::process::CommandExt;
+        for (sig, num) in [("SIGTERM", 15), ("SIGINT", 2), ("SIGHUP", 1)] {
+            // (One large write, still in the buffer when the signal comes.)
+            let src = format!(
+                "let s = ''; for (let i = 0; i < 2000; i++) s += 'line ' + i + '\\n'; \
+                 process.stdout.write(s + 'end\\n'); \
+                 process.kill(-process.pid, '{sig}'); setTimeout(() => console.log('not reached'), 5000)"
+            );
+            let out = Command::new(env!("CARGO_BIN_EXE_kataan"))
+                .args(["run", "-e", &src])
+                .process_group(0)
+                .stdin(Stdio::null())
+                .output()
+                .expect("spawn kataan");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut want: String = (0..2000).map(|i| format!("line {i}\n")).collect();
+            want.push_str("end\n");
+            assert!(
+                stdout == want,
+                "{sig}: {} bytes, ends {:?}",
+                stdout.len(),
+                stdout.get(stdout.len().saturating_sub(20)..)
+            );
+            assert_eq!(out.status.signal(), Some(num), "{sig}");
+        }
+    }
+
+    /// As Node does at startup, signals inherited as ignored (a shell's
+    /// `trap '' INT`, `nohup`) get their default action back: SIGINT and
+    /// SIGHUP kill the process again. On Linux the ignored set is then
+    /// exactly Node's: SIGPIPE and SIGXFSZ.
+    #[test]
+    fn inherited_ignored_signals_are_reset() {
+        let src = if cfg!(target_os = "linux") {
+            "console.log(require('fs').readFileSync('/proc/self/status', 'utf8').match(/SigIgn:\\s*(\\w+)/)[1]); \
+             setInterval(() => {}, 1000); console.log('ready')"
+        } else {
+            KEEP_ALIVE
+        };
+        for (sig, num) in [("INT", 2), ("HUP", 1)] {
+            let mut child = Command::new("sh")
+                .args([
+                    "-c",
+                    "trap '' INT HUP; exec \"$0\" run -e \"$1\"",
+                    env!("CARGO_BIN_EXE_kataan"),
+                    src,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn sh");
+            let pid = child.id();
+            // A watchdog, so a regression (the signal still ignored) hangs
+            // no test.
+            let (done, watch) = mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                if watch.recv_timeout(Duration::from_secs(30)).is_err() {
+                    let _ = Command::new("kill")
+                        .args(["-s", "KILL", &pid.to_string()])
+                        .status();
+                }
+            });
+            let mut out = child.stdout.take().expect("stdout");
+            let mut got = Vec::new();
+            let mut buf = [0u8; 256];
+            while !String::from_utf8_lossy(&got).contains("ready\n") {
+                let n = out.read(&mut buf).expect("read stdout");
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            send(pid, sig);
+            out.read_to_end(&mut got).expect("read stdout");
+            let status = child.wait().expect("wait");
+            let _ = done.send(());
+            let got = String::from_utf8_lossy(&got);
+            if cfg!(target_os = "linux") {
+                assert_eq!(got, "0000000001001000\nready\n", "{sig}");
+            }
+            assert_eq!(status.signal(), Some(num), "{sig}: {got}");
+        }
+    }
 }

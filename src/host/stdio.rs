@@ -19,7 +19,10 @@
 //!
 //! Stderr is written through immediately, after first flushing what is
 //! buffered for stdout, so the two interleave in program order.
-//! [`flush`] runs before the process exits or hands its stdio to a child.
+//! [`flush`] runs before the process exits or hands its stdio to a child,
+//! and — in the CLI, on Unix — before a signal's default action ends the
+//! process (`signals::cli_startup`), so no output written before the signal
+//! is lost (Node writes to pipes and files synchronously).
 
 #[cfg(feature = "std")]
 pub use imp::{enable_streaming, flush, is_streaming, stdout_is_tty, write_stderr, write_stdout};
@@ -104,6 +107,9 @@ mod imp {
             let _ = std::thread::Builder::new()
                 .name("kataan-stdout".into())
                 .spawn(flusher);
+            // (A signal that kills the process writes the buffer out first.)
+            #[cfg(feature = "module")]
+            crate::host::signals::guard_buffered_output();
         });
         let mut b = lock(&BUF);
         let was_empty = b.is_empty();

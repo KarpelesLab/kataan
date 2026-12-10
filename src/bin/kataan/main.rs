@@ -71,6 +71,10 @@ fn limit_address_space() {
 fn main() -> ExitCode {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     limit_address_space();
+    // Signals as Node sets them up: dispositions inherited as ignored back to
+    // their defaults, and buffered stdout written out before a signal's
+    // default action ends the process (`kataan::host::signals`).
+    kataan::host::signals::cli_startup();
     // Run on a large stack so deep JS recursion is bounded by the engine's
     // call-depth guard (a thrown RangeError), not a host stack overflow.
     std::thread::Builder::new()

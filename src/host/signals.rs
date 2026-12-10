@@ -7,13 +7,19 @@
 //! the disposition the process had, so as in Node an unhandled SIGINT or
 //! SIGTERM kills the process and the parent sees it killed by that signal.
 //!
-//! - Unix (Linux and Apple; elsewhere listeners are accepted but never
-//!   fire): `sigaction` installs [`unix::on_signal`], which is
+//! - Unix: `sigaction` installs `unix::on_signal`, which is
 //!   async-signal-safe: it bumps the signal's pending counter (a lock-free
-//!   atomic) and `write`s one byte to a non-blocking self-pipe. A reader
-//!   thread wakes on the byte and hands the pending counts to the event loop
-//!   through an event source. Removing the last listener restores the
-//!   disposition saved when the handler went in.
+//!   atomic) and, unless one is already waiting, `write`s one byte to a
+//!   non-blocking self-pipe. A reader thread wakes on the byte and hands the
+//!   pending counts to the event loop through an event source. Removing the
+//!   last listener restores the disposition saved when the handler went in.
+//!   The C library's `struct sigaction` is written out per platform: glibc
+//!   and musl on Linux x86 / x86-64 / ARM / AArch64 / RISC-V 64 /
+//!   LoongArch 64 / PowerPC, Apple systems, FreeBSD, DragonFly, NetBSD and
+//!   OpenBSD (`sigaction_abi` in `build.rs`). On any other Unix (Linux on
+//!   MIPS, SPARC or s390x, Android, illumos, ...) adding a signal listener
+//!   throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` rather than accepting a
+//!   listener that would never fire; `process.kill` works everywhere.
 //! - Windows: `SetConsoleCtrlHandler`, installed while SIGINT, SIGBREAK or
 //!   SIGHUP has a listener, maps Ctrl+C to SIGINT, Ctrl+Break to SIGBREAK and
 //!   closing the console to SIGHUP. The handler runs on a thread the OS
@@ -30,34 +36,56 @@
 use crate::heap::Handle;
 use crate::nanbox::NanBox;
 use crate::nbexec::{Ctx, Interp};
-use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use super::timers::LoopSender;
 
 /// Signal numbers handled are `1..NSIG` (Linux's real-time signals end at
 /// 64).
+#[cfg(any(sigaction_abi, windows))]
 const NSIG: usize = 65;
 
 /// Per signal, how many deliveries the loop has not seen yet. Bumped by the
 /// signal handler (only a lock-free atomic add, async-signal-safe).
-static PENDING: [AtomicU32; NSIG] = [const { AtomicU32::new(0) }; NSIG];
+#[cfg(any(sigaction_abi, windows))]
+static PENDING: [core::sync::atomic::AtomicU32; NSIG] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; NSIG];
 
 /// The current event source into the main thread's loop (replaced when a
 /// new runtime starts watching).
 static SENDER: Mutex<Option<LoopSender>> = Mutex::new(None);
 
+/// Per signal, whether a JS listener has its handler in (Unix).
+#[cfg(sigaction_abi)]
+static WATCHED: [AtomicBool; NSIG] = [const { AtomicBool::new(false) }; NSIG];
+
+/// Per signal, whether our handler stands in for its default action, to
+/// write buffered stdout out first ([`guard_buffered_output`]).
+#[cfg(sigaction_abi)]
+static FATAL: [AtomicBool; NSIG] = [const { AtomicBool::new(false) }; NSIG];
+
 /// Hands every pending delivery to the loop (from the reader thread, or the
-/// Windows console handler's thread — never from a signal handler).
+/// Windows console handler's thread — never from a signal handler). A
+/// signal no listener wants that stands for a default action ends the
+/// process here ([`die_of`]).
+#[cfg(any(sigaction_abi, windows))]
 fn deliver() {
     let mut batch: Vec<(i32, u32)> = Vec::new();
     for (sig, p) in PENDING.iter().enumerate() {
         let n = p.swap(0, Ordering::AcqRel);
-        if n > 0 {
-            batch.push((sig as i32, n));
+        if n == 0 {
+            continue;
         }
+        #[cfg(sigaction_abi)]
+        if !WATCHED[sig].load(Ordering::Acquire) {
+            if FATAL[sig].load(Ordering::Acquire) {
+                die_of(sig as i32);
+            }
+            continue;
+        }
+        batch.push((sig as i32, n));
     }
     if batch.is_empty() {
         return;
@@ -67,7 +95,74 @@ fn deliver() {
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     if let Some(s) = s {
-        s.send(Box::new(batch));
+        s.send(alloc::boxed::Box::new(batch));
+    }
+}
+
+/// Ends the process by `sig`'s default action, after writing out what is
+/// buffered for stdout (waiting at most two seconds for it: a stdout nobody
+/// reads must not keep the process alive).
+#[cfg(sigaction_abi)]
+fn die_of(sig: i32) -> ! {
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let flushing = std::thread::Builder::new()
+        .name("kataan-exit-flush".into())
+        .spawn(move || {
+            super::stdio::flush();
+            let _ = done.send(());
+        });
+    if flushing.is_ok() {
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
+    }
+    sys::raise_default(sig);
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Whether the CLI asked for [`guard_buffered_output`] ([`cli_startup`]).
+static GUARD_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// The signals whose default action ends the process and that a terminal,
+/// a supervisor or a user commonly sends.
+#[cfg(unix)]
+const FATAL_SIGNALS: [&str; 7] = [
+    "SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM", "SIGUSR1", "SIGUSR2", "SIGALRM",
+];
+
+/// The `kataan` CLI's signal setup, before anything runs:
+///
+/// - As Node does at startup, each of signals 1–31 inherited as ignored
+///   (say SIGHUP under `nohup`, SIGINT from a shell's background job) goes
+///   back to its default action — a handler someone installed stays — and
+///   SIGPIPE and SIGXFSZ are ignored (a write then fails with `EPIPE` /
+///   `EFBIG` instead of killing the process). (Unlike libuv, `std` does not
+///   reset SIGXFSZ for children, which inherit it ignored.)
+/// - Stdout written to a pipe or file is buffered for a moment
+///   (`stdio.rs`); once it is, a signal with a default action that ends the
+///   process (SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGALRM)
+///   first writes that buffer out, then ends the process by that same
+///   action, so the parent still sees it killed by the signal and no output
+///   is lost (Node writes to pipes and files synchronously).
+///
+/// Unix only (with a known `struct sigaction`, see `build.rs`); elsewhere a
+/// no-op.
+pub fn cli_startup() {
+    #[cfg(unix)]
+    sys::reset_inherited();
+    GUARD_ARMED.store(true, Ordering::Release);
+}
+
+/// Called by `stdio.rs` when stdout output starts being buffered: arms the
+/// flush-before-dying handler of [`cli_startup`] (once it asked for it).
+pub(super) fn guard_buffered_output() {
+    if !GUARD_ARMED.load(Ordering::Acquire) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let sigs: Vec<i32> = FATAL_SIGNALS.iter().filter_map(|n| number(n)).collect();
+        sys::guard_fatal(&sigs);
     }
 }
 
@@ -80,108 +175,182 @@ const EINVAL: SysError = (-4071, "EINVAL");
 #[cfg(not(windows))]
 const EINVAL: SysError = (-22, "EINVAL");
 
-#[cfg(any(
-    all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "riscv64",
-            target_arch = "loongarch64"
-        )
-    ),
-    target_vendor = "apple"
-))]
+#[cfg(unix)]
 mod unix {
     //! `sigaction` and the self-pipe.
-    use super::{NSIG, PENDING, SysError};
-    use core::ffi::{c_int, c_void};
-    use core::sync::atomic::{AtomicI32, Ordering};
+    use super::SysError;
+    #[cfg(sigaction_abi)]
+    use super::{NSIG, PENDING};
+    use core::ffi::c_int;
+    #[cfg(sigaction_abi)]
+    use core::ffi::c_void;
+    #[cfg(sigaction_abi)]
+    use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    #[cfg(sigaction_abi)]
     use std::io::Read;
+    #[cfg(sigaction_abi)]
     use std::os::fd::IntoRawFd;
+    #[cfg(sigaction_abi)]
     use std::os::unix::net::UnixStream;
+    #[cfg(sigaction_abi)]
     use std::sync::{Mutex, OnceLock, PoisonError};
+
+    // ---- `struct sigaction`, per C library. Each `SigAction` is
+    // `#[repr(C)]` with the C type's fields in order; the mask is written
+    // as the 32-bit words `sigset_t` is made of (it is only ever zeroed or
+    // copied whole). `SA_RESTART` is the platform's value.
 
     /// glibc's and musl's `struct sigaction` on these architectures:
     /// handler, a 1024-bit mask, flags, restorer (which the C library fills
-    /// in itself).
-    #[cfg(target_os = "linux")]
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub(super) struct SigAction {
-        handler: usize,
-        mask: [u32; 32],
-        flags: c_int,
-        restorer: usize,
-    }
-    #[cfg(target_os = "linux")]
-    const SA_RESTART: c_int = 0x1000_0000;
-    #[cfg(target_os = "linux")]
-    impl SigAction {
-        const EMPTY: Self = Self {
-            handler: 0,
-            mask: [0; 32],
-            flags: 0,
-            restorer: 0,
-        };
-        fn handling(handler: usize) -> Self {
-            Self {
-                handler,
-                flags: SA_RESTART,
-                ..Self::EMPTY
+    /// in itself). (MIPS, SPARC and s390x order the fields differently and
+    /// are left out.)
+    #[cfg(all(sigaction_abi, target_os = "linux"))]
+    mod abi {
+        use core::ffi::c_int;
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        pub(in super::super) struct SigAction {
+            pub(super) handler: usize,
+            mask: [u32; 32],
+            flags: c_int,
+            restorer: usize,
+        }
+        impl SigAction {
+            pub(super) const fn new(handler: usize, flags: c_int) -> Self {
+                Self {
+                    handler,
+                    mask: [0; 32],
+                    flags,
+                    restorer: 0,
+                }
             }
         }
+        pub(super) const SA_RESTART: c_int = 0x1000_0000;
     }
 
-    /// Apple's `struct sigaction`: handler, a 32-bit mask, flags.
-    #[cfg(target_vendor = "apple")]
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub(super) struct SigAction {
-        handler: usize,
-        mask: u32,
-        flags: c_int,
-    }
-    #[cfg(target_vendor = "apple")]
-    const SA_RESTART: c_int = 0x0002;
-    #[cfg(target_vendor = "apple")]
-    impl SigAction {
-        const EMPTY: Self = Self {
-            handler: 0,
-            mask: 0,
-            flags: 0,
-        };
-        fn handling(handler: usize) -> Self {
-            Self {
-                handler,
-                flags: SA_RESTART,
-                ..Self::EMPTY
+    /// Apple's and OpenBSD's `struct sigaction`: handler, a 32-bit mask,
+    /// flags.
+    #[cfg(all(sigaction_abi, any(target_vendor = "apple", target_os = "openbsd")))]
+    mod abi {
+        use core::ffi::c_int;
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        pub(in super::super) struct SigAction {
+            pub(super) handler: usize,
+            mask: u32,
+            flags: c_int,
+        }
+        impl SigAction {
+            pub(super) const fn new(handler: usize, flags: c_int) -> Self {
+                Self {
+                    handler,
+                    mask: 0,
+                    flags,
+                }
             }
         }
+        pub(super) const SA_RESTART: c_int = 0x0002;
     }
+
+    /// FreeBSD's and DragonFly's `struct sigaction`: handler, flags, a
+    /// 128-bit mask.
+    #[cfg(all(sigaction_abi, any(target_os = "freebsd", target_os = "dragonfly")))]
+    mod abi {
+        use core::ffi::c_int;
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        pub(in super::super) struct SigAction {
+            pub(super) handler: usize,
+            flags: c_int,
+            mask: [u32; 4],
+        }
+        impl SigAction {
+            pub(super) const fn new(handler: usize, flags: c_int) -> Self {
+                Self {
+                    handler,
+                    flags,
+                    mask: [0; 4],
+                }
+            }
+        }
+        pub(super) const SA_RESTART: c_int = 0x0002;
+    }
+
+    /// NetBSD's `struct sigaction` (the one `__sigaction14` takes):
+    /// handler, a 128-bit mask, flags.
+    #[cfg(all(sigaction_abi, target_os = "netbsd"))]
+    mod abi {
+        use core::ffi::c_int;
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        pub(in super::super) struct SigAction {
+            pub(super) handler: usize,
+            mask: [u32; 4],
+            flags: c_int,
+        }
+        impl SigAction {
+            pub(super) const fn new(handler: usize, flags: c_int) -> Self {
+                Self {
+                    handler,
+                    mask: [0; 4],
+                    flags,
+                }
+            }
+        }
+        pub(super) const SA_RESTART: c_int = 0x0002;
+    }
+
+    #[cfg(sigaction_abi)]
+    use abi::{SA_RESTART, SigAction};
+
+    /// `SIG_DFL` / `SIG_IGN`, as handler values.
+    #[cfg(sigaction_abi)]
+    const SIG_DFL: usize = 0;
+    #[cfg(sigaction_abi)]
+    const SIG_IGN: usize = 1;
 
     // (Declarations only: each call site states its own SAFETY.)
     #[allow(unsafe_code)]
     unsafe extern "C" {
+        #[cfg(sigaction_abi)]
+        #[cfg_attr(target_os = "netbsd", link_name = "__sigaction14")]
         fn sigaction(sig: c_int, act: *const SigAction, old: *mut SigAction) -> c_int;
+        #[cfg(sigaction_abi)]
         fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
         fn kill(pid: i32, sig: c_int) -> c_int;
+        #[cfg(all(sigaction_abi, not(target_os = "dragonfly")))]
         #[cfg_attr(target_os = "linux", link_name = "__errno_location")]
-        #[cfg_attr(target_vendor = "apple", link_name = "__error")]
+        #[cfg_attr(
+            any(target_vendor = "apple", target_os = "freebsd"),
+            link_name = "__error"
+        )]
+        #[cfg_attr(
+            any(target_os = "netbsd", target_os = "openbsd"),
+            link_name = "__errno"
+        )]
         fn errno_location() -> *mut c_int;
     }
 
     /// The self-pipe's (non-blocking) write end, or -1 before it exists.
+    #[cfg(sigaction_abi)]
     static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
+    /// Whether a byte is in the self-pipe that the reader has not taken
+    /// yet: the handler writes only when there is none, so the pipe never
+    /// fills and its `write` never fails (nor sets `errno`).
+    #[cfg(sigaction_abi)]
+    static WOKEN: AtomicBool = AtomicBool::new(false);
+
     /// The signal handler.
+    #[cfg(sigaction_abi)]
     #[allow(unsafe_code)]
     extern "C" fn on_signal(sig: c_int) {
         // SAFETY: `errno_location` returns this thread's `errno` slot, valid
         // for the thread's life; the handler saves it and puts it back, so
         // the `write` below cannot clobber the interrupted code's errno.
+        // (DragonFly has no such function to call; there the one-byte
+        // `write` below cannot fail, see `WOKEN`.)
+        #[cfg(not(target_os = "dragonfly"))]
         let saved = unsafe { *errno_location() };
         if let Ok(i) = usize::try_from(sig)
             && i < NSIG
@@ -189,21 +358,24 @@ mod unix {
             PENDING[i].fetch_add(1, Ordering::AcqRel);
         }
         let fd = WRITE_FD.load(Ordering::Acquire);
-        if fd >= 0 {
+        if fd >= 0 && !WOKEN.swap(true, Ordering::AcqRel) {
             let byte = sig as u8;
             // SAFETY: `write(2)` is async-signal-safe (POSIX lists it); it
             // reads one byte from a live local. The descriptor is a
-            // non-blocking socket kept open for the process's life, so the
-            // call never blocks; when the pipe is full the byte is dropped,
-            // which is harmless (the bytes queued already wake the reader,
-            // and it drains every pending counter).
+            // non-blocking socket kept open for the process's life, holding
+            // at most this byte (`WOKEN`), so the call neither blocks nor
+            // fails.
             let _ = unsafe { write(fd, (&raw const byte).cast::<c_void>(), 1) };
         }
         // SAFETY: as above.
-        unsafe { *errno_location() = saved };
+        #[cfg(not(target_os = "dragonfly"))]
+        unsafe {
+            *errno_location() = saved;
+        }
     }
 
     /// Creates the self-pipe and its reader thread, once per process.
+    #[cfg(sigaction_abi)]
     fn ensure_pipe() -> bool {
         static READY: OnceLock<bool> = OnceLock::new();
         *READY.get_or_init(|| {
@@ -221,7 +393,12 @@ mod unix {
                     loop {
                         match reader.read(&mut buf) {
                             Ok(0) => break,
-                            Ok(_) => super::deliver(),
+                            Ok(_) => {
+                                // (Re-armed before the counters are read: a
+                                // signal from now on writes again.)
+                                WOKEN.store(false, Ordering::Release);
+                                super::deliver();
+                            }
                             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                             Err(_) => break,
                         }
@@ -236,105 +413,153 @@ mod unix {
         })
     }
 
-    /// The dispositions replaced by our handler, to put back.
+    /// The dispositions replaced by a JS listener's handler, to put back.
+    #[cfg(sigaction_abi)]
     static SAVED: Mutex<[Option<SigAction>; NSIG]> = Mutex::new([None; NSIG]);
 
+    #[cfg(sigaction_abi)]
     fn os_error() -> SysError {
         let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(22);
         super::errno_code(raw)
     }
 
-    /// Installs the handler for `sig`.
+    /// `sig`'s slot in the per-signal tables, when it is a signal number.
+    #[cfg(sigaction_abi)]
+    fn slot_of(sig: i32) -> Option<usize> {
+        usize::try_from(sig).ok().filter(|&s| s > 0 && s < NSIG)
+    }
+
+    /// Sets `sig`'s disposition to `act`, returning the one it had.
+    #[cfg(sigaction_abi)]
     #[allow(unsafe_code)]
-    pub(super) fn start(sig: i32) -> Result<(), SysError> {
-        let Ok(slot) = usize::try_from(sig) else {
-            return Err(super::EINVAL);
-        };
-        if slot == 0 || slot >= NSIG {
-            return Err(super::EINVAL);
-        }
-        let mut saved = SAVED.lock().unwrap_or_else(PoisonError::into_inner);
-        if saved[slot].is_some() {
-            return Ok(());
-        }
-        if !ensure_pipe() {
-            return Err((-24, "EMFILE"));
-        }
-        let act = SigAction::handling(on_signal as extern "C" fn(c_int) as usize);
-        let mut old = SigAction::EMPTY;
+    fn set_action(sig: i32, act: &SigAction) -> Result<SigAction, SysError> {
+        let mut old = SigAction::new(SIG_DFL, 0);
         // SAFETY: `sigaction` reads one `struct sigaction` from `act` and
-        // writes one to `old`, both live locals of this platform's layout.
-        // The handler it installs is async-signal-safe (see `on_signal`).
-        // SIGKILL / SIGSTOP are refused with EINVAL.
-        if unsafe { sigaction(sig, &raw const act, &raw mut old) } != 0 {
+        // writes one to `old`, both live values of this platform's layout
+        // (`abi`). A handler it installs is `on_signal`, which is
+        // async-signal-safe. SIGKILL / SIGSTOP are refused with EINVAL.
+        if unsafe { sigaction(sig, act, &raw mut old) } != 0 {
             return Err(os_error());
         }
-        saved[slot] = Some(old);
+        Ok(old)
+    }
+
+    /// `sig`'s current disposition.
+    #[cfg(sigaction_abi)]
+    #[allow(unsafe_code)]
+    fn get_action(sig: i32) -> Option<SigAction> {
+        let mut old = SigAction::new(SIG_DFL, 0);
+        // SAFETY: with a null `act`, `sigaction` only writes the current
+        // `struct sigaction` (this platform's layout) to the live `old`.
+        (unsafe { sigaction(sig, core::ptr::null(), &raw mut old) } == 0).then_some(old)
+    }
+
+    /// Our handler, as an action.
+    #[cfg(sigaction_abi)]
+    fn handling() -> SigAction {
+        SigAction::new(on_signal as extern "C" fn(c_int) as usize, SA_RESTART)
+    }
+
+    /// Installs the handler for `sig` (a JS listener wants it).
+    #[cfg(sigaction_abi)]
+    pub(super) fn start(sig: i32) -> Result<(), SysError> {
+        let Some(slot) = slot_of(sig) else {
+            return Err(super::EINVAL);
+        };
+        let mut saved = SAVED.lock().unwrap_or_else(PoisonError::into_inner);
+        if saved[slot].is_none() {
+            if !ensure_pipe() {
+                return Err((-24, "EMFILE"));
+            }
+            saved[slot] = Some(set_action(sig, &handling())?);
+        }
+        super::WATCHED[slot].store(true, Ordering::Release);
         Ok(())
     }
 
     /// Puts back the disposition `sig` had before [`start`].
-    #[allow(unsafe_code)]
+    #[cfg(sigaction_abi)]
     pub(super) fn stop(sig: i32) {
-        let Ok(slot) = usize::try_from(sig) else {
+        let Some(slot) = slot_of(sig) else {
             return;
         };
-        if slot >= NSIG {
+        let mut saved = SAVED.lock().unwrap_or_else(PoisonError::into_inner);
+        super::WATCHED[slot].store(false, Ordering::Release);
+        if let Some(old) = saved[slot].take() {
+            let _ = set_action(sig, &old);
+        }
+    }
+
+    /// Node's startup reset: each of signals 1–31 the process inherited as
+    /// ignored goes back to its default (SIGKILL / SIGSTOP cannot be
+    /// touched; a handler someone installed is left alone), and SIGPIPE /
+    /// SIGXFSZ are ignored (a write fails with `EPIPE` / `EFBIG` rather than
+    /// killing the process).
+    #[cfg(sigaction_abi)]
+    pub(super) fn reset_inherited() {
+        let ignored = [super::number("SIGPIPE"), super::number("SIGXFSZ")];
+        for sig in 1..32 {
+            if ignored.contains(&Some(sig)) {
+                let _ = set_action(sig, &SigAction::new(SIG_IGN, 0));
+            } else if get_action(sig).is_some_and(|a| a.handler == SIG_IGN) {
+                let _ = set_action(sig, &SigAction::new(SIG_DFL, 0));
+            }
+        }
+    }
+
+    /// Puts our handler in for each of `sigs` whose disposition is the
+    /// default, so its delivery can write buffered stdout out before the
+    /// default action ([`super::die_of`]). A signal a JS listener holds
+    /// gets it as the disposition to go back to.
+    #[cfg(sigaction_abi)]
+    pub(super) fn guard_fatal(sigs: &[i32]) {
+        if !ensure_pipe() {
             return;
         }
         let mut saved = SAVED.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(old) = saved[slot].take() {
-            // SAFETY: `old` is the `struct sigaction` the kernel handed back
-            // when our handler went in; `sigaction` reads it, writes nothing.
-            let _ = unsafe { sigaction(sig, &raw const old, core::ptr::null_mut()) };
+        for &sig in sigs {
+            let Some(slot) = slot_of(sig) else {
+                continue;
+            };
+            match &mut saved[slot] {
+                Some(old) if old.handler == SIG_DFL => *old = handling(),
+                Some(_) => continue,
+                None => {
+                    if get_action(sig).is_none_or(|a| a.handler != SIG_DFL)
+                        || set_action(sig, &handling()).is_err()
+                    {
+                        continue;
+                    }
+                }
+            }
+            super::FATAL[slot].store(true, Ordering::Release);
         }
     }
+
+    /// Ends the process by `sig`'s default action: the default disposition
+    /// back, then the signal again (`kill` to this process).
+    #[cfg(sigaction_abi)]
+    pub(super) fn raise_default(sig: i32) {
+        let _ = set_action(sig, &SigAction::new(SIG_DFL, 0));
+        let _ = send(std::process::id() as i32, sig);
+    }
+
+    // ---- Unix without a known `struct sigaction` layout: adding a
+    // listener fails (`ENOSYS`, which `process.on` reports as
+    // `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`); `kill` still works.
+
+    #[cfg(not(sigaction_abi))]
+    pub(super) fn start(_sig: i32) -> Result<(), SysError> {
+        Err((-38, "ENOSYS"))
+    }
+    #[cfg(not(sigaction_abi))]
+    pub(super) fn stop(_sig: i32) {}
+    #[cfg(not(sigaction_abi))]
+    pub(super) fn reset_inherited() {}
+    #[cfg(not(sigaction_abi))]
+    pub(super) fn guard_fatal(_sigs: &[i32]) {}
 
     /// `kill(pid, sig)`.
-    #[allow(unsafe_code)]
-    pub(super) fn send(pid: i32, sig: i32) -> Result<(), SysError> {
-        // SAFETY: `kill(2)` takes two integers and touches no memory.
-        if unsafe { kill(pid, sig) } == 0 {
-            Ok(())
-        } else {
-            Err(os_error())
-        }
-    }
-}
-
-#[cfg(all(
-    unix,
-    not(any(
-        all(
-            target_os = "linux",
-            any(
-                target_arch = "x86_64",
-                target_arch = "x86",
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "riscv64",
-                target_arch = "loongarch64"
-            )
-        ),
-        target_vendor = "apple"
-    ))
-))]
-mod unix {
-    //! Unix without a known `struct sigaction` layout: listeners are
-    //! accepted but never fire; `kill` still works.
-    use super::SysError;
-    use core::ffi::c_int;
-
-    #[allow(unsafe_code)]
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: c_int) -> c_int;
-    }
-
-    pub(super) fn start(_sig: i32) -> Result<(), SysError> {
-        Ok(())
-    }
-    pub(super) fn stop(_sig: i32) {}
-
     #[allow(unsafe_code)]
     pub(super) fn send(pid: i32, sig: i32) -> Result<(), SysError> {
         // SAFETY: `kill(2)` takes two integers and touches no memory.

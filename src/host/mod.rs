@@ -45,7 +45,7 @@ pub(crate) mod pending;
 mod repl;
 pub mod resolve;
 #[cfg(feature = "module")]
-mod signals;
+pub mod signals;
 pub mod stdio;
 pub mod streams;
 #[cfg(feature = "crypto")]
