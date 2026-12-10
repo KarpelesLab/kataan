@@ -11789,6 +11789,20 @@ impl crate::nbvm::VmHost for Interp {
         true
     }
 
+    fn enter_realm_no(&mut self, realm: u32) -> bool {
+        let realm = match realm {
+            0 => None,
+            n if (n as usize) <= self.created_realms.len() => Some(n as usize - 1),
+            _ => return false,
+        };
+        if realm == self.cur_realm {
+            return false;
+        }
+        let guard = self.enter_realm(realm);
+        self.vm_realm_guards.push(guard);
+        true
+    }
+
     fn leave_fn_realm(&mut self) {
         if let Some(guard) = self.vm_realm_guards.pop() {
             self.leave_realm(guard);

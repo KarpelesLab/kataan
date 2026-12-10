@@ -1835,8 +1835,19 @@ pub trait VmHost {
     /// and return `true` — the activation's exit then calls
     /// [`VmHost::leave_fn_realm`]. Only called once a second realm exists.
     fn enter_fn_realm(&mut self, callee: NanBox) -> bool;
-    /// Undoes the innermost [`VmHost::enter_fn_realm`] that returned `true`.
+    /// Undoes the innermost [`VmHost::enter_fn_realm`] (or
+    /// [`VmHost::enter_realm_no`]) that returned `true`.
     fn leave_fn_realm(&mut self);
+    /// [`VmHost::enter_fn_realm`] of a callee known to be of realm `realm`
+    /// (`Realm::running_realm`'s numbering): makes it the running realm and
+    /// returns `true` when it is not already, else changes nothing. Must not
+    /// collect, allocate a cell or look at any closure (compiled code's
+    /// cross-realm call enters the realm with it, see
+    /// `crate::jit::call_seq::XRealmWay`).
+    fn enter_realm_no(&mut self, realm: u32) -> bool {
+        let _ = realm;
+        false
+    }
     /// An error of the built-in constructor `name` from the realm of the
     /// function `callee` (GetFunctionRealm).
     fn make_error_in(&mut self, name: &str, message: &str, callee: NanBox) -> NanBox;

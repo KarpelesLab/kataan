@@ -21,8 +21,23 @@ pub(crate) struct SavedRealm {
     pub(crate) current: Scope,
     /// The caller realm's realm-wide intrinsic slots (`%Object.prototype%`,
     /// `%Symbol.prototype%`, `%ThrowTypeError%`, …), which live in one set of
-    /// `Realm` fields rather than per-realm ones.
-    pub(crate) intrinsics: RealmIntrinsics,
+    /// `Realm` fields rather than per-realm ones — `None` when they are the
+    /// very ones the interpreter records for that realm (`main_intrinsics`,
+    /// `CreatedRealm::intrinsics`: the same stamp), which leaving restores
+    /// (a switch then copies no snapshot around).
+    pub(crate) intrinsics: Option<alloc::boxed::Box<RealmIntrinsics>>,
+}
+
+impl Interp {
+    /// The intrinsics the interpreter records for realm `realm` (`None`:
+    /// the main realm's) — what entering it restores.
+    #[inline]
+    fn realm_intrinsics_record(&self, realm: Option<usize>) -> &RealmIntrinsics {
+        match realm {
+            Some(idx) if idx < self.created_realms.len() => &self.created_realms[idx].intrinsics,
+            _ => &self.main_intrinsics,
+        }
+    }
 }
 
 impl Interp {
@@ -384,21 +399,23 @@ impl Interp {
         if realm == self.cur_realm {
             return RealmGuard::Unchanged;
         }
-        let (gt, gs, intr) = match realm {
+        let (gt, gs) = match realm {
             Some(idx) if idx < self.created_realms.len() => (
                 self.created_realms[idx].global_this,
                 self.created_realms[idx].global_scope.clone(),
-                self.created_realms[idx].intrinsics,
             ),
-            _ => (
-                self.main_global_this,
-                self.main_global_scope.clone(),
-                self.main_intrinsics,
-            ),
+            _ => (self.main_global_this, self.main_global_scope.clone()),
         };
         let depth = self.realm_guards.len();
         let left = self.cur_realm;
         let out = (self.global_scope.id(), self.global_this.to_bits());
+        // (The caller's intrinsics: its record's, when they are — by the
+        // stamp — else a snapshot.)
+        let rec = self.realm_intrinsics_record(left);
+        let intrinsics = (rec.stamp == 0
+            || rec.stamp != self.realm.intrinsics_stamp()
+            || rec.realm != self.realm.running_realm)
+            .then(|| alloc::boxed::Box::new(self.realm.intrinsics_snapshot()));
         // (The caller's scopes moved into the guard, not cloned.)
         let current = core::mem::replace(&mut self.current, gs.clone());
         self.realm_guards.push(SavedRealm {
@@ -406,7 +423,7 @@ impl Interp {
             global_this: core::mem::replace(&mut self.global_this, gt),
             global_scope: core::mem::replace(&mut self.global_scope, gs),
             current,
-            intrinsics: self.realm.intrinsics_snapshot(),
+            intrinsics,
         });
         let guard = RealmGuard::Swapped(depth);
         self.cur_realm = realm;
@@ -419,7 +436,12 @@ impl Interp {
         // through — none of which take a realm parameter. Leaving them pinned to
         // whichever realm was built last is what made `ToObject(sym)` inside a
         // cross-realm `eval` reach the *main* realm's `%Symbol.prototype%`.
-        self.realm.restore_intrinsics(intr);
+        // (The record by reference: the fields apart from the realm.)
+        let intr = match realm {
+            Some(idx) if idx < self.created_realms.len() => &self.created_realms[idx].intrinsics,
+            _ => &self.main_intrinsics,
+        };
+        self.realm.restore_intrinsics_ref(intr);
         guard
     }
 
@@ -470,7 +492,18 @@ impl Interp {
             // (Compiled code keeps global read addresses per scope epoch.)
             self.switch_global_epoch(left, out);
             self.current = current;
-            self.realm.restore_intrinsics(intrinsics);
+            match intrinsics {
+                Some(i) => self.realm.restore_intrinsics_ref(&i),
+                None => {
+                    let rec = match realm {
+                        Some(idx) if idx < self.created_realms.len() => {
+                            &self.created_realms[idx].intrinsics
+                        }
+                        _ => &self.main_intrinsics,
+                    };
+                    self.realm.restore_intrinsics_ref(rec);
+                }
+            }
         }
     }
 

@@ -203,6 +203,11 @@ pub(super) struct TierRuntime {
     /// calls [`jit_helper_backedge`], which may have that body recompiled
     /// ([`site_request`]).
     site_req: u64,
+    /// What each running cross-realm call (compiled code's, through the
+    /// trampoline: `crate::jit::call_seq::XRealmWay`) changed, innermost
+    /// last: the function table it replaced, and what it keeps alive while
+    /// the callee runs.
+    xrealm: alloc::vec::Vec<XRealmSaved>,
     /// The last body a [`site_request`] looked for: its bytecode's address
     /// and the function id it found (`usize::MAX`: none).
     site_memo: (usize, usize),
@@ -255,6 +260,7 @@ impl Default for TierRuntime {
             tail: None,
             site_req: 0,
             site_memo: (0, usize::MAX),
+            xrealm: alloc::vec::Vec::new(),
         }
     }
 }
@@ -4037,6 +4043,249 @@ fn call_compiled_across(
     r
 }
 
+/// What a running cross-realm call through the trampoline changed
+/// ([`TierRuntime::xrealm`]): the function table it replaced (`jit_funcs`),
+/// the callee's table and body, kept alive while it runs.
+pub(super) struct XRealmSaved {
+    funcs: Option<*const [FnProto]>,
+    _table: Option<super::FnTable>,
+    _body: Rc<crate::jit::JitProto>,
+}
+
+/// Lends the realm to the host for `f` as `with_host` does, but without what
+/// a host *call* needs (the owed closures made, the crossing counted): for
+/// the realm switches of compiled code's cross-realm calls, which neither
+/// collect nor look at a closure (`VmHost::enter_realm_no`).
+#[inline]
+fn with_host_switch<R>(ctx: &mut Ctx, f: impl FnOnce(&mut dyn super::VmHost) -> R) -> Option<R> {
+    let host = ctx.host.as_deref_mut()?;
+    core::mem::swap(&mut ctx.realm, host.realm_slot());
+    let r = f(host);
+    core::mem::swap(&mut ctx.realm, host.realm_slot());
+    Some(r)
+}
+
+jit_extern! {
+/// The cross-realm trampoline's entry step (`crate::jit::call_seq::
+/// xrealm_trampoline`): enters the realm of the callee `callee` its way's
+/// record `rec` names (and that record's function table), answering the
+/// callee's native-call entry; `0`, having changed nothing, when the callee
+/// is not of that realm or the realm cannot be entered so (the trampoline
+/// then makes the call the general way, [`jit_xrealm_fallback`]).
+///
+/// # Safety
+/// `ctx` is the live `Ctx` compiled code runs with; `rec` a record a call
+/// site keeps (alive for this call).
+pub(crate) fn jit_xrealm_enter(
+    ctx_raw: *mut core::ffi::c_void,
+    rec: *const crate::jit::XRealmWay,
+    callee: u64,
+) -> u64 {
+    // SAFETY: see the function contract.
+    #[allow(unsafe_code)]
+    let (ctx, rec) = unsafe { (&mut *(ctx_raw as *mut Ctx), &*rec) };
+    let Some(h) = NanBox::from_bits(callee).as_handle().map(Handle::from_raw) else {
+        return 0;
+    };
+    let home = rec.realm;
+    if !ctx.realm.multi_realm
+        || ctx.realm.jit_calls_off
+        || home == ctx.realm.running_realm
+        || u32::from(ctx.realm.fn_realm_no(h)) != home
+    {
+        return 0;
+    }
+    if !with_host_switch(ctx, |host| host.enter_realm_no(home)).unwrap_or(false) {
+        return 0;
+    }
+    if ctx.realm.running_realm != home {
+        with_host_switch(ctx, |host| host.leave_fn_realm());
+        return 0;
+    }
+    let funcs = match &rec.table {
+        Some(t) => ctx.jit_funcs.replace(&**t as *const [FnProto]),
+        None => ctx.jit_funcs,
+    };
+    ctx.jit_rt.xrealm.push(XRealmSaved {
+        funcs,
+        _table: rec.table.clone(),
+        _body: Rc::clone(&rec.body),
+    });
+    rec.entry
+}
+}
+
+jit_extern! {
+/// The cross-realm trampoline's exit step: back to the realm (and function
+/// table) the innermost [`jit_xrealm_enter`] left.
+///
+/// # Safety
+/// `ctx` is the live `Ctx` compiled code runs with, after a successful
+/// [`jit_xrealm_enter`].
+pub(crate) fn jit_xrealm_leave(ctx_raw: *mut core::ffi::c_void) {
+    // SAFETY: see the function contract.
+    #[allow(unsafe_code)]
+    let ctx = unsafe { &mut *(ctx_raw as *mut Ctx) };
+    let saved = ctx.jit_rt.xrealm.pop();
+    with_host_switch(ctx, |host| host.leave_fn_realm());
+    if let Some(s) = saved {
+        ctx.jit_funcs = s.funcs;
+    }
+}
+}
+
+jit_extern! {
+/// The cross-realm trampoline's call when [`jit_xrealm_enter`] declined:
+/// the general call of the callee (which enters its realm), over the
+/// arguments the call sequence laid out. `saved` holds the trampoline's kept
+/// registers: the way (`r11`), `this` (`r9`), the captures (`r8`), the
+/// arguments (`rcx`), their count (`rdx`) and the callee's window (`rsi`).
+/// The window, laid out but not yet filled, is filled with `undefined`
+/// first (the collector roots it). Returns the result, or the throw
+/// sentinel with the error pending. (Not reached in practice — a way is
+/// made only for a callee of its realm, which only a realm being built
+/// stops entering, and the call sequence leaves that case to its helper
+/// before it calls — but kept exact rather than trusted: the call is right,
+/// though a stack captured inside it lacks the native activations below.)
+///
+/// # Safety
+/// `ctx` is the live `Ctx` compiled code runs with; `saved` the
+/// trampoline's six words, the way one of a live call site's.
+pub(crate) fn jit_xrealm_fallback(ctx_raw: *mut core::ffi::c_void, saved: *const u64) -> u64 {
+    // SAFETY: see the function contract: the way, the arguments right past
+    // the callee's header (on the register stack) and its window, laid out
+    // up to the stack top, as the call sequence left them.
+    #[allow(unsafe_code)]
+    let (ctx, callee, this, argv) = unsafe {
+        let ctx = &mut *(ctx_raw as *mut Ctx);
+        let way = &*(*saved as *const crate::jit::CallTarget);
+        let argv = *saved.add(3) as *const u64;
+        let argc = *saved.add(4) as usize & 0x7fff_ffff;
+        let window = *saved.add(5) as *mut u64;
+        let words = (way.frame_bytes / 8) as usize;
+        for i in 0..words {
+            window.add(i).write(NanBox::undefined().to_bits());
+        }
+        let callee = NanBox::from_bits(*argv.sub(4));
+        let this = NanBox::from_bits(*saved.add(1));
+        let args: alloc::vec::Vec<NanBox> = (0..argc)
+            .map(|i| NanBox::from_bits(*argv.add(i)))
+            .collect();
+        (ctx, callee, this, args)
+    };
+    // SAFETY: `jit_funcs` outlives this call (borrowed down the call tree).
+    #[allow(unsafe_code)]
+    let funcs = unsafe {
+        &*ctx
+            .jit_funcs
+            .expect("jit_funcs set before generic dispatch")
+    };
+    let pub_mark = ctx.frame_shadow.len();
+    ctx.frames_published += 1;
+    let r = super::call_closure(ctx, funcs, callee, &argv, this);
+    ctx.frames_published -= 1;
+    ctx.frame_shadow.truncate(pub_mark);
+    match r {
+        Ok(v) => v.to_bits(),
+        Err(e) => {
+            ctx.jit_pending_fault = Some(e);
+            NanBox::jit_throw_bits()
+        }
+    }
+}
+}
+
+/// Points `site` at the compiled function `fid` of another realm (whose
+/// closure `callee` with `n_caps` captures it was called with) by a
+/// cross-realm way ([`crate::jit::XRealmWay`]), when compiled code may call
+/// it so: x86-64 (the trampoline's), several realms, none being built,
+/// `KATAAN_JIT_XREALM` not `0`; a function of a realm other than the running
+/// one (its home, which the closure names too), with a compiled body that
+/// has a native-call entry over its own register count. Returns whether it
+/// did.
+fn fill_xrealm_way(
+    ctx: &mut Ctx,
+    funcs: &[FnProto],
+    site: &mut CallSite,
+    callee: Handle,
+    (fid, n_caps): (u32, usize),
+) -> bool {
+    #[cfg(all(jit_x64, feature = "std"))]
+    {
+        if !ctx.realm.multi_realm || ctx.realm.jit_calls_off || !xrealm_calls_enabled() {
+            return false;
+        }
+        let id = fid as usize;
+        // The callee's own table: the caller's, or (a function code
+        // defined after it was taken) the host's newest.
+        let (table, newer) = match funcs.get(id) {
+            Some(_) => (None, None),
+            None => {
+                let Some(t) = super::with_host(ctx, |h| h.vm_table_now())
+                    .flatten()
+                    .filter(|t| id < t.len())
+                else {
+                    return false;
+                };
+                (Some(t.clone()), Some(t))
+            }
+        };
+        let proto = match &newer {
+            Some(t) => &t[id],
+            None => &funcs[id],
+        };
+        let home = proto.tier.home();
+        if home == ctx.realm.running_realm
+            || home == crate::realm::Realm::REALM_BUILDING
+            || home >= u32::from(crate::realm::Realm::FN_REALM_FAR)
+            || u32::from(ctx.realm.fn_realm_no(callee)) != home
+            || proto.is_generator
+            || n_caps < proto.n_captures
+        {
+            return false;
+        }
+        let Some(jit) = direct_jit(ctx, proto, id) else {
+            return false;
+        };
+        if jit.n_regs() < proto.n_regs {
+            return false;
+        }
+        let Some(entry) = jit.xrealm_entry_for(site) else {
+            return false;
+        };
+        let tramp = match crate::jit::xrealm_trampoline_addr() {
+            0 => crate::jit::xrealm_trampoline(
+                jit_xrealm_enter as *const () as u64,
+                jit_xrealm_leave as *const () as u64,
+                jit_xrealm_fallback as *const () as u64,
+                super::jit_generic_helpers().call_layout.stack,
+            ),
+            t => t,
+        };
+        if tramp == 0 {
+            return false;
+        }
+        let rec = crate::jit::XRealmWay {
+            entry,
+            realm: home,
+            table,
+            body: Rc::clone(&jit),
+        };
+        site.fill_xrealm(
+            u64::from(fid) | ((n_caps as u64) << 32),
+            jit.native_frame_bytes(),
+            tramp,
+            rec,
+        );
+        true
+    }
+    #[cfg(not(all(jit_x64, feature = "std")))]
+    {
+        let _ = (ctx, funcs, site, callee, fid, n_caps);
+        false
+    }
+}
+
 /// Whether a compiled call of another realm's compiled function enters its
 /// realm around a direct call ([`call_compiled_across`]) rather than taking
 /// the general call (`KATAAN_JIT_XREALM=0` turns it off, read once per
@@ -6136,14 +6385,20 @@ fn fill_call_site_or_gen(ctx: &mut Ctx, callee: NanBox, site: &mut CallSite) -> 
     };
     let id = fid as usize;
     let Some(proto) = funcs.get(id) else {
+        // (Another realm's function, defined after this table was taken.)
+        fill_xrealm_way(ctx, funcs, site, Handle::from_raw(raw), (fid, n_caps));
         return false;
     };
     if proto.is_generator {
         return true;
     }
-    // (A callee of another realm is entered by the general path, which
-    // switches realms.)
-    if n_caps < proto.n_captures || proto.tier.home() != ctx.realm.running_realm {
+    // (A callee of another realm is entered through the cross-realm
+    // trampoline, which switches realms, or else by the general path.)
+    if proto.tier.home() != ctx.realm.running_realm {
+        fill_xrealm_way(ctx, funcs, site, Handle::from_raw(raw), (fid, n_caps));
+        return false;
+    }
+    if n_caps < proto.n_captures {
         return false;
     }
     let Some(jit) = direct_jit(ctx, proto, id) else {

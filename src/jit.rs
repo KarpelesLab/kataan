@@ -126,9 +126,11 @@ mod typeof_test;
 pub use call_seq::{
     CallLayout, CallMemo, CallSite, CallTarget, CalleeHelper, CalleeInfo, ConstructAllocHelper,
     ConstructFast, ConstructHelper, ConstructResultHelper, FRAME_HEADER, FnCallMemo, HDR_CONSTRUCT,
-    IdentMemo, JitStack, MethodHelper, PollLayout, SuperTwiceHelper, header_argc,
+    IdentMemo, JitStack, MethodHelper, PollLayout, SuperTwiceHelper, XRealmWay, header_argc,
     inline_hframe_enabled, own_acc_enabled, watch_memo_enabled,
 };
+#[cfg(all(jit_x64, feature = "std"))]
+pub(crate) use call_seq::{xrealm_trampoline, xrealm_trampoline_addr};
 #[cfg(all(feature = "alloc", jit_native))]
 pub use deopt::DeoptInfo;
 #[cfg(all(feature = "alloc", jit_native))]
@@ -6221,11 +6223,16 @@ impl JitProto {
                 // writes the cache meanwhile).
                 #[allow(unsafe_code)]
                 let c = unsafe { &*c.get() };
+                // (A cross-realm way names its callee's entry through its
+                // record: its `code` is the trampoline.)
                 let ts: Vec<call_seq::CallTarget> = c
                     .targets
                     .iter()
                     .filter(|t| t.key != CallSite::EMPTY)
-                    .copied()
+                    .map(|t| match c.xway_of(t) {
+                        Some(r) => call_seq::CallTarget::plain(t.key, r.entry, t.frame_bytes),
+                        None => *t,
+                    })
                     .collect();
                 (!ts.is_empty()).then_some((pc as usize, ts))
             })
@@ -6512,6 +6519,22 @@ impl JitProto {
         Some(t)
     }
 
+    /// The native-call entry a cross-realm way of `site` calls (through
+    /// the trampoline, see [`call_seq::XRealmWay`]): the one that skips the
+    /// argument-count test when the site passes exactly the parameter
+    /// count, else the general one — never the pinned one (the trampoline
+    /// makes calls of its own first). `None` if the body has none.
+    #[must_use]
+    pub fn xrealm_entry_for(&self, site: &CallSite) -> Option<u64> {
+        let e = self.native_entry?;
+        let off = if usize::try_from(site.entry_argc).ok() == Some(self.n_params) {
+            e.exact
+        } else {
+            e.general
+        };
+        Some((self.func.code_ptr() + off) as u64)
+    }
+
     /// Whether `code` is an address inside this body's machine code.
     pub(crate) fn code_holds(&self, code: u64) -> bool {
         let base = self.func.code_ptr() as u64;
@@ -6561,10 +6584,24 @@ impl JitProto {
             let c = unsafe { &mut *c.get() };
             for w in 0..CallSite::WAYS {
                 let t = c.targets[w];
-                if t.key == CallSite::EMPTY
-                    || t.key & 0xffff_ffff != u64::from(id)
-                    || !old.is_native_entry(t.code)
+                if t.key == CallSite::EMPTY || t.key & 0xffff_ffff != u64::from(id) {
+                    continue;
+                }
+                // A cross-realm way into `old`: a record for `new`.
+                if let Some(r) = c.xway_of(&t)
+                    && old.is_native_entry(r.entry)
+                    && let Some(entry) = new.xrealm_entry_for(c)
                 {
+                    let rec = call_seq::XRealmWay {
+                        entry,
+                        realm: r.realm,
+                        table: r.table.clone(),
+                        body: alloc::rc::Rc::clone(new),
+                    };
+                    c.replace_xrealm(w, new.native_frame_bytes(), rec);
+                    continue;
+                }
+                if !old.is_native_entry(t.code) {
                     continue;
                 }
                 if let Some(t) = new.call_target(t.key, c) {

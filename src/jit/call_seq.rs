@@ -302,6 +302,8 @@ pub struct CallSite {
     pub gnat: super::gen_native::GenMemo,
     /// The bodies whose native entries the ways name (see `KeepBodies`).
     pub keep: KeepBodies,
+    /// The cross-realm ways' records (see [`XRealmWay`]).
+    pub xways: XRealmWays,
 }
 
 /// The compiled bodies a [`CallSite`]'s ways enter, kept alive by the site:
@@ -328,6 +330,139 @@ impl KeepBodies {
         Self(alloc::vec::Vec::new())
     }
 }
+
+/// A way into another realm's compiled function (a **cross-realm way**):
+/// what the call sequence's entry, the cross-realm trampoline
+/// ([`xrealm_trampoline`]), enters the callee's realm with before it calls
+/// the callee's own native-call entry. The way's `code` is the trampoline,
+/// its `hl_code` this record's address (its `hl_frame` is
+/// [`CallTarget::NO_HL`]: never headerless), its `frame_bytes` the callee's.
+/// `#[repr(C)]`: the trampoline hands the record to its helper.
+#[repr(C)]
+pub struct XRealmWay {
+    /// The callee body's native-call entry the trampoline calls.
+    pub entry: u64,
+    /// The callee's realm (`Realm::running_realm`'s numbering).
+    pub realm: u32,
+    /// The function table the callee runs with (its realm's, newer than
+    /// the caller's), or `None` for the caller's own.
+    pub table: Option<crate::nbvm::FnTable>,
+    /// The callee's body, kept alive while the way enters it.
+    pub body: alloc::rc::Rc<super::JitProto>,
+}
+
+impl core::fmt::Debug for XRealmWay {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("XRealmWay")
+            .field("entry", &self.entry)
+            .field("realm", &self.realm)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A site's [`XRealmWay`]s, kept while a way names one.
+#[derive(Default)]
+pub struct XRealmWays(alloc::vec::Vec<alloc::rc::Rc<XRealmWay>>);
+
+impl core::fmt::Debug for XRealmWays {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "XRealmWays({})", self.0.len())
+    }
+}
+
+impl XRealmWays {
+    /// None kept.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(alloc::vec::Vec::new())
+    }
+}
+
+/// The address of the **cross-realm trampoline** (x86-64), made once per
+/// process: the `code` of every cross-realm way ([`XRealmWay`]). A call
+/// sequence calls it as it calls any way's native-call entry — the
+/// callee's header and arguments laid out, the way in `r11` — and it:
+///
+/// 1. keeps the entry's arguments (`rsi` … `r9`) and the way, and calls
+///    `enter(ctx, way.hl_code, callee)` (the callee value from its
+///    header), which enters the callee's realm (and its function table)
+///    and answers the callee's entry, or `0` when it cannot;
+/// 2. calls that entry with the arguments as they were (and `r10` the
+///    register stack, as a call sequence leaves it);
+/// 3. calls `leave(ctx)` (the callee's result kept), which leaves the
+///    realm, and returns the result.
+///
+/// When `enter` answers `0` it calls `fallback(ctx, saved)` instead
+/// (`saved`: the kept `r11`, `r9`, `r8`, `rcx`, `rdx`, `rsi`, in that
+/// order), which makes the call the general way, and returns its result.
+/// The call sequence treats the trampoline as the callee: everything it
+/// spills and reloads around a native call it does around this one.
+#[cfg(all(jit_x64, feature = "std"))]
+pub(crate) fn xrealm_trampoline(enter: u64, leave: u64, fallback: u64, stack_off: i32) -> u64 {
+    *XREALM_TRAMPOLINE.get_or_init(|| {
+        let mut c: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let movabs_rax = |c: &mut alloc::vec::Vec<u8>, imm: u64| {
+            c.extend_from_slice(&[0x48, 0xb8]);
+            c.extend_from_slice(&imm.to_le_bytes());
+        };
+        // push rbp; mov rbp, rsp (rsp 16-aligned from here)
+        c.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5]);
+        // push rsi; push rdx; push rcx; push r8; push r9; push r11
+        c.extend_from_slice(&[0x56, 0x52, 0x51, 0x41, 0x50, 0x41, 0x51, 0x41, 0x53]);
+        // mov rdi, r15; mov rsi, [r11 + SITE_HL_CODE]
+        c.extend_from_slice(&[0x4c, 0x89, 0xff, 0x49, 0x8b, 0x73]);
+        c.push(SITE_HL_CODE as u8);
+        // mov rdx, [rcx - 32]: the callee value, the header's second word
+        // (`rcx` is the arguments, right past the header).
+        const _: () = assert!(FRAME_HEADER == 5);
+        c.extend_from_slice(&[0x48, 0x8b, 0x51, 0xe0]);
+        movabs_rax(&mut c, enter);
+        c.extend_from_slice(&[0xff, 0xd0]); // call rax
+        // test rax, rax; jz fail (rel32, patched below)
+        c.extend_from_slice(&[0x48, 0x85, 0xc0, 0x0f, 0x84, 0, 0, 0, 0]);
+        let jz_end = c.len();
+        // pop r11; pop r9; pop r8; pop rcx; pop rdx; pop rsi
+        c.extend_from_slice(&[0x41, 0x5b, 0x41, 0x59, 0x41, 0x58, 0x59, 0x5a, 0x5e]);
+        // mov r10, [r15 + stack_off]
+        c.extend_from_slice(&[0x4d, 0x8b, 0x97]);
+        c.extend_from_slice(&stack_off.to_le_bytes());
+        c.extend_from_slice(&[0xff, 0xd0]); // call rax
+        // push rax; push rax; mov rdi, r15; call leave; pop rax; pop rax
+        c.extend_from_slice(&[0x50, 0x50, 0x4c, 0x89, 0xff]);
+        movabs_rax(&mut c, leave);
+        c.extend_from_slice(&[0xff, 0xd0, 0x58, 0x58]);
+        // pop rbp; ret
+        c.extend_from_slice(&[0x5d, 0xc3]);
+        let fail = c.len();
+        let rel = i32::try_from(fail - jz_end).unwrap_or(0);
+        c[jz_end - 4..jz_end].copy_from_slice(&rel.to_le_bytes());
+        // fail: mov rdi, r15; mov rsi, rsp; call fallback; mov rsp, rbp;
+        // pop rbp; ret
+        c.extend_from_slice(&[0x4c, 0x89, 0xff, 0x48, 0x89, 0xe6]);
+        movabs_rax(&mut c, fallback);
+        c.extend_from_slice(&[0xff, 0xd0, 0x48, 0x89, 0xec, 0x5d, 0xc3]);
+        match super::JitFunction::from_code(&c) {
+            Some(f) => {
+                let addr = f.buf.ptr() as u64;
+                // (Made once for the process, never freed.)
+                core::mem::forget(f);
+                addr
+            }
+            None => 0,
+        }
+    })
+}
+
+/// The cross-realm trampoline's address once made ([`xrealm_trampoline`]),
+/// else `0`.
+#[cfg(all(jit_x64, feature = "std"))]
+pub(crate) fn xrealm_trampoline_addr() -> u64 {
+    XREALM_TRAMPOLINE.get().copied().unwrap_or(0)
+}
+
+/// Where [`xrealm_trampoline`] keeps its address.
+#[cfg(all(jit_x64, feature = "std"))]
+static XREALM_TRAMPOLINE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
 /// [`CallSite::fresh_misses`] at which a site turns [`CallSite::fresh`].
 pub(crate) const FRESH_LIMIT: i8 = 16;
@@ -763,6 +898,7 @@ impl CallSite {
             fresh: false,
             gnat: super::gen_native::GenMemo::new(),
             keep: KeepBodies::new(),
+            xways: XRealmWays::new(),
         }
     }
 
@@ -773,6 +909,60 @@ impl CallSite {
     pub fn fill_from(&mut self, target: CallTarget, body: &alloc::rc::Rc<super::JitProto>) {
         self.fill(target);
         self.keep_body(body);
+    }
+
+    /// [`CallSite::fill`] with a cross-realm way (see [`XRealmWay`]) for
+    /// function key `key` into `rec`'s callee, whose window and inlined
+    /// calls' room take `frame` bytes, entered through the trampoline at
+    /// `trampoline`. The site keeps `rec` while a way names it.
+    pub fn fill_xrealm(&mut self, key: u64, frame: u64, trampoline: u64, rec: XRealmWay) {
+        if self.holds(key) {
+            return;
+        }
+        let rec = alloc::rc::Rc::new(rec);
+        let mut t = CallTarget::plain(key, trampoline, frame);
+        t.hl_code = alloc::rc::Rc::as_ptr(&rec) as u64;
+        self.fill(t);
+        if self.holds(key) {
+            self.xways.0.push(rec);
+        }
+        self.prune_xways();
+    }
+
+    /// Points the cross-realm way `w` at `rec` (its callee recompiled; a
+    /// call through the old record in flight keeps what it entered).
+    pub fn replace_xrealm(&mut self, w: usize, frame: u64, rec: XRealmWay) {
+        let rec = alloc::rc::Rc::new(rec);
+        if let Some(t) = self.targets.get_mut(w) {
+            t.hl_code = alloc::rc::Rc::as_ptr(&rec) as u64;
+            t.frame_bytes = frame;
+            self.xways.0.push(rec);
+        }
+        self.prune_xways();
+    }
+
+    /// The cross-realm record way `t` of this site names, if it is a
+    /// cross-realm way.
+    #[must_use]
+    pub fn xway_of(&self, t: &CallTarget) -> Option<&alloc::rc::Rc<XRealmWay>> {
+        if t.hl_code == 0 || t.hl_frame != CallTarget::NO_HL {
+            return None;
+        }
+        self.xways
+            .0
+            .iter()
+            .find(|r| alloc::rc::Rc::as_ptr(r) as u64 == t.hl_code)
+    }
+
+    /// Lets go of the cross-realm records no way names any more.
+    fn prune_xways(&mut self) {
+        let targets = self.targets;
+        self.xways.0.retain(|r| {
+            let p = alloc::rc::Rc::as_ptr(r) as u64;
+            targets
+                .iter()
+                .any(|t| t.key != Self::EMPTY && t.hl_frame == CallTarget::NO_HL && t.hl_code == p)
+        });
     }
 
     /// Keeps `body` alive while a way enters it (see [`KeepBodies`]), and
@@ -842,6 +1032,9 @@ impl CallSite {
         self.memo = [CallMemo::empty(); Self::WAYS];
         self.fast = ConstructFast::empty();
         self.next = (way + 1) % Self::WAYS;
+        if !self.xways.0.is_empty() {
+            self.prune_xways();
+        }
     }
 }
 

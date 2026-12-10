@@ -2416,9 +2416,23 @@ impl Realm {
     /// Restores the realm-wide intrinsic prototype pointers captured by
     /// [`intrinsics_snapshot`](Realm::intrinsics_snapshot).
     pub fn restore_intrinsics(&mut self, s: RealmIntrinsics) {
+        self.restore_intrinsics_ref(&s);
+    }
+
+    /// The stamp of the intrinsic slots as they stand
+    /// ([`RealmIntrinsics::stamp`]; `0`: none minted yet).
+    #[must_use]
+    #[inline]
+    pub fn intrinsics_stamp(&self) -> u32 {
+        self.intrinsics_stamp
+    }
+
+    /// [`restore_intrinsics`](Self::restore_intrinsics) from a record kept
+    /// elsewhere (no copy of it made).
+    pub fn restore_intrinsics_ref(&mut self, s: &RealmIntrinsics) {
         // The default `[[Prototype]]`s may change: a chain validated in the
         // realm left stays validated for it, not for the one entered.
-        let new_intrinsics = self.note_epoch_intrinsics(&s);
+        let new_intrinsics = self.note_epoch_intrinsics(s);
         if new_intrinsics {
             crate::object::bump_proto_epoch();
         }

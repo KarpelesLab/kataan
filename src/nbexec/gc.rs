@@ -606,7 +606,9 @@ impl Interp {
             for s in [&g.global_scope, &g.current] {
                 s.for_each_handle(&mut |h| out.push(h));
             }
-            out.extend(intrinsic_handles(&g.intrinsics));
+            if let Some(i) = &g.intrinsics {
+                out.extend(intrinsic_handles(i));
+            }
         }
         for h in &self.held_envs {
             for s in &h.scopes {
