@@ -1399,7 +1399,7 @@ fn retarget(
     funcs: &[FnProto],
     id: usize,
     old: &crate::jit::JitProto,
-    new: &crate::jit::JitProto,
+    new: &Rc<crate::jit::JitProto>,
 ) {
     let (Some(proto), Ok(fid)) = (funcs.get(id), u32::try_from(id)) else {
         return;
@@ -6022,9 +6022,11 @@ fn fill_call_site_or_gen(ctx: &mut Ctx, callee: NanBox, site: &mut CallSite) -> 
     if jit.n_regs() < proto.n_regs {
         return false;
     }
-    // The compiled body stays alive for the context's life (`direct` and the
-    // JIT cache never drop one), so the raw entry address does too.
-    site.fill(target);
+    // The site keeps the body alive while a way enters it: neither the
+    // context's `direct` memo (reset with a pooled context) nor the function
+    // table (a copy may be dropped with its tier slots) need outlive the
+    // body the site belongs to.
+    site.fill_from(target, &jit);
     false
 }
 
@@ -6342,7 +6344,7 @@ fn fill_construct_site(ctx: &mut Ctx, ctor: NanBox, site: &mut CallSite) {
         && let Some(target) = jit.call_target(u64::from(fid) | ((n_caps as u64) << 32), site)
         && jit.n_regs() >= proto.n_regs
     {
-        site.fill(target);
+        site.fill_from(target, &jit);
     }
 }
 

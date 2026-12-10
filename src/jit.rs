@@ -6472,6 +6472,22 @@ impl JitProto {
         Some(t)
     }
 
+    /// Whether `code` is an address inside this body's machine code.
+    pub(crate) fn code_holds(&self, code: u64) -> bool {
+        let base = self.func.code_ptr() as u64;
+        code >= base && code < base + self.code_len() as u64
+    }
+
+    /// Whether `site` is one of this body's own call sites.
+    pub(crate) fn owns_site(&self, site: *const CallSite) -> bool {
+        let p = site.cast::<core::cell::UnsafeCell<CallSite>>();
+        let within = |s: &[core::cell::UnsafeCell<CallSite>]| s.as_ptr_range().contains(&p);
+        self.sites.as_ref().is_some_and(|s| within(&s.calls))
+            || self.a64.as_ref().is_some_and(|s| {
+                within(&s.calls) || s.methods.iter().any(|(_, c)| core::ptr::eq(c, p))
+            })
+    }
+
     /// Whether `code` is one of this body's native-call entry addresses.
     fn is_native_entry(&self, code: u64) -> bool {
         let Some(e) = self.native_entry else {
@@ -6493,7 +6509,7 @@ impl JitProto {
     /// way's code and window size change: an activation the site entered
     /// is popped by its header, not by the way, so a site whose call is in
     /// flight may be pointed elsewhere.
-    pub fn retarget_calls(&self, id: u32, old: &JitProto, new: &JitProto) {
+    pub fn retarget_calls(&self, id: u32, old: &JitProto, new: &alloc::rc::Rc<JitProto>) {
         let Some(s) = self.sites.as_ref() else {
             return;
         };
@@ -6513,6 +6529,7 @@ impl JitProto {
                 }
                 if let Some(t) = new.call_target(t.key, c) {
                     c.targets[w] = t;
+                    c.keep_body(new);
                 }
             }
         }

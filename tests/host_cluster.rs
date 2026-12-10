@@ -25,8 +25,15 @@ fn expected(rel: &str) -> String {
 
 /// Runs `kataan run <fixture>` and returns its stdout, asserting success.
 fn run(rel: &str) -> String {
+    run_with(rel, &[])
+}
+
+/// [`run`] with environment variables `envs` set (for the primary and,
+/// inherited, its workers).
+fn run_with(rel: &str, envs: &[(&str, &str)]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_kataan"))
         .args(["run", fixture(rel).to_str().expect("utf-8 path")])
+        .envs(envs.iter().copied())
         .current_dir(std::env::temp_dir())
         .output()
         .expect("spawn kataan");
@@ -34,7 +41,7 @@ fn run(rel: &str) -> String {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
-        "{rel} failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        "{rel} {envs:?} failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
         out.status
     );
     stdout
@@ -56,4 +63,26 @@ fn cluster_workers_and_events() {
 #[test]
 fn cluster_workers_share_an_http_port() {
     assert_eq!(run("http.js"), expected("http.js"));
+}
+
+/// `basics.js` in every JIT mode, and again with a `newListener` listener
+/// on `process` first (`newlistener.js`): compiled call sites into the
+/// bodies of a function table that was later dropped (a lazily loaded
+/// module's) once entered freed code and crashed — by default with the
+/// listener, under an eager JIT without it.
+#[test]
+fn cluster_workers_in_every_jit_mode() {
+    for mode in ["0", "1", "eager"] {
+        let envs = [("KATAAN_JIT", mode)];
+        assert_eq!(
+            run_with("basics.js", &envs),
+            expected("basics.js"),
+            "KATAAN_JIT={mode}"
+        );
+        assert_eq!(
+            run_with("newlistener.js", &envs),
+            expected("basics.js"),
+            "newlistener.js, KATAAN_JIT={mode}"
+        );
+    }
 }

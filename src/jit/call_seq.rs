@@ -300,6 +300,33 @@ pub struct CallSite {
     pub fresh: bool,
     /// A `g.next(v)` site's native resumption memo (`super::gen_native`).
     pub gnat: super::gen_native::GenMemo,
+    /// The bodies whose native entries the ways name (see [`KeepBodies`]).
+    pub keep: KeepBodies,
+}
+
+/// The compiled bodies a [`CallSite`]'s ways enter, kept alive by the site:
+/// a way holds a raw entry address, and the body the site's own code
+/// belongs to may outlive every other owner of its callee's body — a
+/// function table copy (eval code's, a lazily loaded module's evaluation)
+/// dropped with its tier slots, a pooled context's compiled-callee memo
+/// reset. A call into freed code then crashed. Not the site's own body (a
+/// self-recursive call), which would keep itself alive forever; a cycle of
+/// mutually recursive bodies does stay alive with its tables.
+#[derive(Default)]
+pub struct KeepBodies(alloc::vec::Vec<alloc::rc::Rc<super::JitProto>>);
+
+impl core::fmt::Debug for KeepBodies {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "KeepBodies({})", self.0.len())
+    }
+}
+
+impl KeepBodies {
+    /// None kept.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(alloc::vec::Vec::new())
+    }
 }
 
 /// [`CallSite::fresh_misses`] at which a site turns [`CallSite::fresh`].
@@ -735,6 +762,35 @@ impl CallSite {
             fresh_misses: 0,
             fresh: false,
             gnat: super::gen_native::GenMemo::new(),
+            keep: KeepBodies::new(),
+        }
+    }
+
+    /// [`CallSite::fill`] with a way into `body` (whose
+    /// [`call_target`](super::JitProto::call_target) `target` is), which
+    /// the site then keeps alive (see [`KeepBodies`]) while a way enters
+    /// it — unless `body` is the one this site's code belongs to.
+    pub fn fill_from(&mut self, target: CallTarget, body: &alloc::rc::Rc<super::JitProto>) {
+        self.fill(target);
+        self.keep_body(body);
+    }
+
+    /// Keeps `body` alive while a way enters it (see [`KeepBodies`]), and
+    /// lets go of the kept bodies no way enters any more.
+    pub fn keep_body(&mut self, body: &alloc::rc::Rc<super::JitProto>) {
+        let site: *const CallSite = self;
+        let targets = self.targets;
+        let entered = |b: &super::JitProto| {
+            targets
+                .iter()
+                .any(|t| t.key != Self::EMPTY && (b.code_holds(t.code) || b.code_holds(t.hl_code)))
+        };
+        self.keep.0.retain(|b| entered(b));
+        if !body.owns_site(site)
+            && entered(body)
+            && !self.keep.0.iter().any(|b| alloc::rc::Rc::ptr_eq(b, body))
+        {
+            self.keep.0.push(alloc::rc::Rc::clone(body));
         }
     }
 
