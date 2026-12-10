@@ -60,7 +60,9 @@ use crate::nbexec::{ExecError, Interp};
 #[cfg(feature = "std")]
 pub(crate) use imp::install_async;
 #[cfg(feature = "std")]
-pub(crate) use imp::{Completion, IoSender, io_begin, rejection_hook, set_rejection_hook};
+pub(crate) use imp::{
+    Completion, IoSender, enable_node_handles, io_begin, rejection_hook, set_rejection_hook,
+};
 #[cfg(feature = "std")]
 pub use imp::{
     HandlerResult, JobCall, LoopSender, SourceEvent, close_source, handle_uncaught, is_alive,
@@ -138,10 +140,13 @@ pub fn run_event_loop(interp: &mut Interp) -> Result<(), ExecError> {
 mod imp {
     use super::{ExecError, Interp};
     use crate::NanBox;
+    use crate::heap::Handle;
     use crate::nbexec::Ctx;
     use crate::parser::Parser;
     use alloc::boxed::Box;
     use alloc::collections::{BTreeMap, VecDeque};
+    use alloc::rc::Rc;
+    use alloc::string::String;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use core::any::Any;
@@ -182,6 +187,10 @@ mod imp {
         period: Option<f64>,
         /// Whether it keeps the loop alive (`unref()` clears it).
         refed: bool,
+        /// Whether its `Timeout`'s primitive (`+timeout`) was taken: what
+        /// lets `clearTimeout` cancel it by that number in a Node-shaped
+        /// runtime ([`enable_node_handles`]), as in Node.
+        primitive: bool,
         origin: Origin,
     }
 
@@ -342,9 +351,10 @@ mod imp {
     }
 
     /// The host timer store — a side table for the running thread's interpreter.
+    ///
+    /// A timer's or an immediate's id is its async id (`Origin::id`, from
+    /// `last_async_id`; 0 is never handed out).
     struct TimerStore {
-        /// Monotonic timer-id source (ids start at 1; 0 is never handed out).
-        next_id: u64,
         /// Monotonic insertion counter for equal-`due` tie-breaking.
         seq: u64,
         /// The clock's origin.
@@ -397,6 +407,14 @@ mod imp {
         next_res: Option<u32>,
         /// The last async id handed out.
         last_async_id: f64,
+        /// Whether the timer functions hand out Node's `Timeout` /
+        /// `Immediate` objects ([`enable_node_handles`]) rather than bare
+        /// ids.
+        node_handles: bool,
+        /// Their classes, once the first such handle was made.
+        node_classes: Option<Rc<NodeClasses>>,
+        /// The `id` of the next `TimersList` a `Timeout` shows.
+        list_ids: u64,
         /// `node:async_hooks`' dispatcher (a persistent handle) while a hook
         /// is enabled: called as `(event, asyncId, type, triggerAsyncId)`
         /// for the timers, immediates, nextTicks and sources here.
@@ -417,7 +435,6 @@ mod imp {
         fn default() -> Self {
             let (tx, rx) = mpsc::channel();
             Self {
-                next_id: 0,
                 seq: 0,
                 origin: Instant::now(),
                 skew: 0.0,
@@ -442,6 +459,9 @@ mod imp {
                 exec_res: None,
                 next_res: None,
                 last_async_id: 1.0,
+                node_handles: false,
+                node_classes: None,
+                list_ids: 0,
                 async_hook: None,
                 idle_ms: 0.0,
                 loop_start: None,
@@ -711,7 +731,10 @@ mod imp {
 
     /// `nextTimerResource(obj)`: the `Timeout` / `Immediate` object the next
     /// `setTimeout` / `setInterval` / `setImmediate` reports as its
-    /// resource (its hooks' and `executionAsyncResource()`'s).
+    /// resource (its hooks' and `executionAsyncResource()`'s). The base
+    /// timers' only: in a Node-shaped runtime (the CLI's, or one with
+    /// `process`'s Node half) the timers make their own objects and drop
+    /// this one.
     pub fn set_next_timer_resource(cx: &mut Ctx<'_>, obj: NanBox) {
         let idx = cx.is_object(obj).then(|| cx.persist(obj));
         if let Some(old) = with_store(|s| core::mem::replace(&mut s.next_res, idx)) {
@@ -1219,10 +1242,11 @@ mod imp {
     /// after [`install`](super::install), which resets the store. Each timer
     /// is due its captured remaining delay from now (the loop's clock), in
     /// the captured order, with the same callback, arguments, period, ref'd
-    /// state and **id**: the restored heap holds the ids the program kept
-    /// (a number, or the `_id` of a Node `Timeout` object), so
-    /// `clearTimeout` / `clearInterval` from restored code cancels the
-    /// re-armed timer. Ids this loop hands out afterwards start above them.
+    /// state and **id**: the restored heap holds the numeric ids the program
+    /// kept (the base timers'), so `clearTimeout` / `clearInterval` from
+    /// restored code cancels the re-armed timer. (The `Timeout` objects of a
+    /// Node-shaped runtime (the CLI's) are not recognized as
+    /// handles after a restore.) Ids this loop hands out afterwards start above them.
     /// A snapshot without timers restores exactly as `restore_snapshot`.
     ///
     /// # Errors
@@ -1254,7 +1278,8 @@ mod imp {
             with_store(|s| {
                 let due = s.real_now().max(s.now) + t.remaining;
                 let seq = s.next_seq();
-                s.next_id = s.next_id.max(t.id);
+                // (Ids are async ids: new ones continue above these.)
+                s.last_async_id = s.last_async_id.max(t.id as f64);
                 s.insert(TimerEntry {
                     id: t.id,
                     due,
@@ -1264,10 +1289,11 @@ mod imp {
                     delay: t.delay,
                     period: t.period,
                     refed: t.refed,
+                    primitive: false,
                     // (A restored timer runs outside any async context.)
                     origin: Origin {
                         ctx: None,
-                        id: 0.0,
+                        id: t.id as f64,
                         trigger: 0.0,
                         res: None,
                     },
@@ -1317,6 +1343,13 @@ mod imp {
         interp.define_symbol_constant(h, run_key, run_ticks);
         let hooks_key = interp.symbol_for("kataan.loopHooks");
         interp.define_symbol_constant(h, hooks_key, loop_hooks);
+        // (`process`'s Node half turns the Node-shaped timer objects on.)
+        let node_timers = interp.register_fn("nodeTimers", 0, |_cx, _this, _args| {
+            enable_node_handles();
+            Ok(NanBox::undefined())
+        });
+        let timers_key = interp.symbol_for("kataan.nodeTimers");
+        interp.define_symbol_constant(h, timers_key, node_timers);
     }
 
     /// The `AbortController` / `AbortSignal` classes. `AbortSignal` extends
@@ -1601,18 +1634,25 @@ mod imp {
         let old = STORE.with(|s| core::mem::take(&mut *s.borrow_mut()));
         drop(old);
 
-        interp.register_global_fn("setTimeout", 1, |cx, _this, args| {
+        // (Node's lengths.)
+        interp.register_global_fn("setTimeout", 5, |cx, _this, args| {
             schedule_timer(cx, args, false)
         });
-        interp.register_global_fn("setInterval", 1, |cx, _this, args| {
+        interp.register_global_fn("setInterval", 5, |cx, _this, args| {
             schedule_timer(cx, args, true)
         });
-        interp.register_global_fn("setImmediate", 1, |cx, _this, args| {
+        interp.register_global_fn("setImmediate", 4, |cx, _this, args| {
             schedule_immediate(cx, args)
         });
-        interp.register_global_fn("clearTimeout", 1, |cx, _this, args| clear_timer(cx, args));
-        interp.register_global_fn("clearInterval", 1, |cx, _this, args| clear_timer(cx, args));
-        interp.register_global_fn("clearImmediate", 1, |cx, _this, args| clear_timer(cx, args));
+        interp.register_global_fn("clearTimeout", 1, |cx, _this, args| {
+            clear_timer(cx, args, Clear::Timeout)
+        });
+        interp.register_global_fn("clearInterval", 1, |cx, _this, args| {
+            clear_timer(cx, args, Clear::Timeout)
+        });
+        interp.register_global_fn("clearImmediate", 1, |cx, _this, args| {
+            clear_timer(cx, args, Clear::Immediate)
+        });
         interp.register_global_fn("queueMicrotask", 1, |cx, _this, args| {
             queue_microtask(cx, args)
         });
@@ -1668,12 +1708,16 @@ mod imp {
     }
 
     /// `setTimeout(cb, delay?, ...args)` / `setInterval(cb, delay?, ...args)`.
-    /// Returns the numeric timer id.
+    /// Returns the numeric timer id, or Node's `Timeout` object in a
+    /// Node-shaped runtime ([`enable_node_handles`]).
     fn schedule_timer(
         cx: &mut Ctx<'_>,
         args: &[NanBox],
         is_interval: bool,
     ) -> Result<NanBox, NanBox> {
+        if with_store(|s| s.node_handles) {
+            return schedule_node_timer(cx, args, is_interval);
+        }
         let cb = args.first().copied().unwrap_or_else(|| cx.undefined());
         // A non-callable callback is a TypeError now, as in Node (it used to
         // be queued and then fail the whole event loop when it fired).
@@ -1685,14 +1729,36 @@ mod imp {
             None => 0.0,
         };
         let delay = clamp_delay(delay);
-        let period = if is_interval { Some(delay) } else { None };
-        let extra: Vec<u32> = args.iter().skip(2).map(|v| cx.persist(*v)).collect();
-        let cb_idx = cx.persist(cb);
         let mut origin = capture(cx);
         origin.res = take_next_res();
-        let id = with_store(|s| {
-            s.next_id += 1;
-            let id = s.next_id;
+        let id = arm_timer(
+            cx,
+            cb,
+            &args[2.min(args.len())..],
+            delay,
+            is_interval,
+            origin,
+        );
+        announce(cx, origin, Kind::Timeout)?;
+        Ok(cx.number(id as f64))
+    }
+
+    /// Pins `cb` and `extra` and schedules them `delay` ms from the loop's
+    /// cached time (and every `delay` ms when `is_interval`), as the timer
+    /// `origin` (whose async id is its id). Returns the id.
+    fn arm_timer(
+        cx: &mut Ctx<'_>,
+        cb: NanBox,
+        extra: &[NanBox],
+        delay: f64,
+        is_interval: bool,
+        origin: Origin,
+    ) -> u64 {
+        let period = if is_interval { Some(delay) } else { None };
+        let extra: Vec<u32> = extra.iter().map(|v| cx.persist(*v)).collect();
+        let cb_idx = cx.persist(cb);
+        let id = origin.id as u64;
+        with_store(|s| {
             let seq = s.next_seq();
             // Counted from the loop's cached time, as Node counts it.
             let due = s.now + delay;
@@ -1705,27 +1771,36 @@ mod imp {
                 delay,
                 period,
                 refed: true,
+                primitive: false,
                 origin,
             });
-            id
         });
-        announce(cx, origin, Kind::Timeout)?;
-        Ok(cx.number(id as f64))
+        id
     }
 
     /// `setImmediate(cb, ...args)` — runs in the loop's check phase.
     fn schedule_immediate(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+        if with_store(|s| s.node_handles) {
+            return schedule_node_immediate(cx, args);
+        }
         let cb = args.first().copied().unwrap_or_else(|| cx.undefined());
         if !cx.is_callable(cb) {
             return Err(cx.type_error("The immediate callback must be a function"));
         }
-        let extra: Vec<u32> = args.iter().skip(1).map(|v| cx.persist(*v)).collect();
-        let cb_idx = cx.persist(cb);
         let mut origin = capture(cx);
         origin.res = take_next_res();
-        let id = with_store(|s| {
-            s.next_id += 1;
-            let id = s.next_id;
+        let id = queue_immediate(cx, cb, &args[1.min(args.len())..], origin);
+        announce(cx, origin, Kind::Immediate)?;
+        Ok(cx.number(id as f64))
+    }
+
+    /// Pins `cb` and `extra` and queues them for the check phase as the
+    /// immediate `origin`. Returns its id.
+    fn queue_immediate(cx: &mut Ctx<'_>, cb: NanBox, extra: &[NanBox], origin: Origin) -> u64 {
+        let extra: Vec<u32> = extra.iter().map(|v| cx.persist(*v)).collect();
+        let cb_idx = cx.persist(cb);
+        let id = origin.id as u64;
+        with_store(|s| {
             s.immediates.insert(
                 id,
                 Immediate {
@@ -1737,39 +1812,666 @@ mod imp {
             );
             s.refed_immediates += 1;
             s.immediate_order.push_back(id);
-            id
         });
-        announce(cx, origin, Kind::Immediate)?;
-        Ok(cx.number(id as f64))
+        id
+    }
+
+    /// Which of the clearing functions was called.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Clear {
+        /// `clearTimeout` / `clearInterval` (and `timeout.close()`).
+        Timeout,
+        /// `clearImmediate`.
+        Immediate,
     }
 
     /// `clearTimeout` / `clearInterval` / `clearImmediate` — cancel by id and
-    /// release the pinned callback + argument handles.
-    fn clear_timer(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
-        let Some(id) = args.first().and_then(|v| v.as_number()) else {
+    /// release the pinned callback + argument handles. In a Node-shaped
+    /// runtime they take the `Timeout` / `Immediate` object (or, for a
+    /// `Timeout`, the number its primitive gave), as Node's do.
+    fn clear_timer(cx: &mut Ctx<'_>, args: &[NanBox], which: Clear) -> Result<NanBox, NanBox> {
+        let v = args.first().copied().unwrap_or(NanBox::undefined());
+        if with_store(|s| s.node_handles) {
+            return clear_node_timer(cx, v, which);
+        }
+        let Some(id) = v.as_number() else {
             return Ok(cx.undefined());
         };
-        // Ids are small positive integers: any other number names no timer.
-        if !((0.0..9_007_199_254_740_992.0).contains(&id) && (id as u64) as f64 == id) {
+        let Some(id) = timer_id(id) else {
             return Ok(cx.undefined());
-        }
-        let id = id as u64;
+        };
+        cancel(cx, id, None)?;
+        Ok(cx.undefined())
+    }
+
+    /// `n` as a timer id, if it can be one (a small positive integer).
+    fn timer_id(n: f64) -> Option<u64> {
+        ((0.0..9_007_199_254_740_992.0).contains(&n) && (n as u64) as f64 == n).then_some(n as u64)
+    }
+
+    /// Cancels timer / immediate `id` (only of the kind `which`, when
+    /// given): releases what it pinned and retires it. Returns whether it
+    /// was pending.
+    fn cancel(cx: &mut Ctx<'_>, id: u64, which: Option<Clear>) -> Result<bool, NanBox> {
         let removed = with_store(|s| {
-            s.remove(id)
+            let timer = || which != Some(Clear::Immediate);
+            let immediate = || which != Some(Clear::Timeout);
+            (if timer() { s.remove(id) } else { None })
                 .map(|t| (t.cb, t.args, t.origin, Kind::Timeout))
                 .or_else(|| {
-                    s.remove_immediate(id)
-                        .map(|i| (i.cb, i.args, i.origin, Kind::Immediate))
+                    (if immediate() {
+                        s.remove_immediate(id)
+                    } else {
+                        None
+                    })
+                    .map(|i| (i.cb, i.args, i.origin, Kind::Immediate))
                 })
         });
-        if let Some((cb, args, origin, kind)) = removed {
-            cx.release_persistent(cb);
-            for a in args {
-                cx.release_persistent(a);
+        let Some((cb, args, origin, kind)) = removed else {
+            return Ok(false);
+        };
+        cx.release_persistent(cb);
+        for a in args {
+            cx.release_persistent(a);
+        }
+        retire(cx, origin, kind)?;
+        Ok(true)
+    }
+
+    // ------------------------------------------------- Node's timer objects
+    //
+    // `Timeout` / `Immediate` objects as Node's (own properties, symbols,
+    // prototype methods), made natively: the classes are built on the first
+    // timer, without any JS to parse or compile. A timer's id is its async id
+    // (`[Symbol(asyncId)]`): what `+timeout` gives and `clearTimeout` takes.
+
+    /// The prototypes (persistent handles) and the property keys of the
+    /// objects' private symbols.
+    struct NodeClasses {
+        timeout_proto: u32,
+        immediate_proto: u32,
+        list_proto: u32,
+        /// `Symbol(refed)`, `Symbol(kHasPrimitive)`, `Symbol(asyncId)`,
+        /// `Symbol(triggerId)`, `Symbol(kAsyncContextFrame)`.
+        refed: String,
+        has_primitive: String,
+        async_id: String,
+        trigger_id: String,
+        frame: String,
+    }
+
+    /// Makes the timer functions hand out Node's `Timeout` / `Immediate`
+    /// objects from now on (what `process`'s Node half, or the CLI's host
+    /// runtime from the start, asks for). Their classes are built on the
+    /// first timer scheduled after this, not now.
+    pub(crate) fn enable_node_handles() {
+        with_store(|s| s.node_handles = true);
+    }
+
+    /// The classes, if they were built.
+    fn classes() -> Option<Rc<NodeClasses>> {
+        with_store(|s| s.node_classes.clone())
+    }
+
+    /// The handle of `v`, if it is an object (or function).
+    fn handle_of(v: NanBox) -> Option<Handle> {
+        v.as_handle().map(Handle::from_raw)
+    }
+
+    /// Own property `key` (an internal key: a symbol's) of `v`.
+    fn own(cx: &mut Ctx<'_>, v: NanBox, key: &str) -> Option<NanBox> {
+        let h = handle_of(v)?;
+        cx.interp_mut().realm().get_property(h, key)
+    }
+
+    fn put(cx: &mut Ctx<'_>, v: NanBox, key: &str, value: NanBox) {
+        if let Some(h) = handle_of(v) {
+            cx.interp_mut().realm_mut().set_property(h, key, value);
+        }
+    }
+
+    /// Whether `v`'s prototype is the persistent `proto`.
+    fn is_instance(cx: &mut Ctx<'_>, v: NanBox, proto: u32) -> bool {
+        let Some(h) = handle_of(v) else {
+            return false;
+        };
+        let p = cx.persistent(proto).as_handle();
+        cx.interp_mut().realm().object_proto(h).map(Handle::to_raw) == p
+    }
+
+    /// Builds the classes (once).
+    fn node_classes(cx: &mut Ctx<'_>) -> Rc<NodeClasses> {
+        if let Some(c) = classes() {
+            return c;
+        }
+        let interp = cx.interp_mut();
+        let mut key = |desc: &str| {
+            let d = crate::realm::user_key_wtf8_owned(desc.as_bytes().to_vec());
+            let sym = NanBox::handle(interp.realm_mut().new_symbol(&d).to_raw());
+            interp.member_key(sym)
+        };
+        let (refed, has_primitive, async_id, trigger_id, frame) = (
+            key("refed"),
+            key("kHasPrimitive"),
+            key("asyncId"),
+            key("triggerId"),
+            key("kAsyncContextFrame"),
+        );
+        let custom = interp.symbol_for("nodejs.util.inspect.custom");
+        let custom = interp.member_key(custom);
+        let dispose = interp.well_known_symbol("dispose");
+        let dispose = interp.member_key(dispose);
+        let to_primitive = interp.well_known_symbol("toPrimitive");
+        let to_primitive = interp.member_key(to_primitive);
+        let class = |interp: &mut Interp, name: &'static str| {
+            let proto = interp.realm_mut().new_object();
+            let ctor = interp.register_fn(name, 0, move |cx, _this, _args| {
+                let e = cx.type_error("Illegal constructor");
+                let code = cx.string("ERR_ILLEGAL_CONSTRUCTOR");
+                cx.set(e, "code", code);
+                Err(e)
+            });
+            if let Some(c) = handle_of(ctor) {
+                interp.install_fn_prototype(c, proto, true);
             }
-            retire(cx, origin, kind)?;
+            interp
+                .realm_mut()
+                .set_hidden_property(proto, "constructor", ctor);
+            proto
+        };
+        let timeout = class(interp, "Timeout");
+        let immediate = class(interp, "Immediate");
+        let list = class(interp, "TimersList");
+        let methods = |interp: &mut Interp, proto: Handle, list: &[(&str, &str, u32, Method)]| {
+            for &(key, name, len, m) in list {
+                let f =
+                    interp.register_fn(name, len, move |cx, this, args| method(cx, m, this, args));
+                interp.realm_mut().set_hidden_property(proto, key, f);
+            }
+        };
+        methods(
+            interp,
+            timeout,
+            &[
+                ("refresh", "refresh", 0, Method::Refresh),
+                ("unref", "unref", 0, Method::Unref),
+                ("ref", "ref", 0, Method::Ref),
+                ("hasRef", "hasRef", 0, Method::HasRef),
+                ("close", "close", 0, Method::Close),
+                (&custom, "[nodejs.util.inspect.custom]", 3, Method::Inspect),
+                (&dispose, "[Symbol.dispose]", 0, Method::Close),
+                (
+                    &to_primitive,
+                    "[Symbol.toPrimitive]",
+                    0,
+                    Method::ToPrimitive,
+                ),
+            ],
+        );
+        methods(
+            interp,
+            immediate,
+            &[
+                ("ref", "ref", 0, Method::Ref),
+                ("unref", "unref", 0, Method::Unref),
+                ("hasRef", "hasRef", 0, Method::HasRef),
+                (&dispose, "[Symbol.dispose]", 0, Method::DisposeImmediate),
+            ],
+        );
+        let c = Rc::new(NodeClasses {
+            timeout_proto: interp.persist(NanBox::handle(timeout.to_raw())),
+            immediate_proto: interp.persist(NanBox::handle(immediate.to_raw())),
+            list_proto: interp.persist(NanBox::handle(list.to_raw())),
+            refed,
+            has_primitive,
+            async_id,
+            trigger_id,
+            frame,
+        });
+        with_store(|s| s.node_classes = Some(c.clone()));
+        c
+    }
+
+    /// A prototype method of the classes.
+    #[derive(Clone, Copy)]
+    enum Method {
+        Refresh,
+        Unref,
+        Ref,
+        HasRef,
+        Close,
+        DisposeImmediate,
+        Inspect,
+        ToPrimitive,
+    }
+
+    fn method(
+        cx: &mut Ctx<'_>,
+        m: Method,
+        this: NanBox,
+        args: &[NanBox],
+    ) -> Result<NanBox, NanBox> {
+        let Some(c) = classes() else {
+            return Ok(NanBox::undefined());
+        };
+        let id = own(cx, this, &c.async_id)
+            .and_then(|v| v.as_number())
+            .and_then(timer_id);
+        match m {
+            Method::Ref | Method::Unref => {
+                let on = matches!(m, Method::Ref);
+                let refed = own(cx, this, &c.refed).is_some_and(|v| cx.to_boolean(v));
+                if refed != on {
+                    put(cx, this, &c.refed, NanBox::boolean(on));
+                    if let Some(id) = id {
+                        set_timer_ref(id, on);
+                    }
+                }
+                Ok(this)
+            }
+            Method::HasRef => {
+                let refed = own(cx, this, &c.refed).is_some_and(|v| cx.to_boolean(v));
+                Ok(NanBox::boolean(refed))
+            }
+            Method::Close => {
+                clear_node_timer(cx, this, Clear::Timeout)?;
+                Ok(this)
+            }
+            Method::DisposeImmediate => clear_node_timer(cx, this, Clear::Immediate),
+            Method::ToPrimitive => {
+                let v = own(cx, this, &c.async_id).unwrap_or(NanBox::undefined());
+                let taken = own(cx, this, &c.has_primitive).is_some_and(|v| cx.to_boolean(v));
+                if !taken && handle_of(this).is_some() {
+                    put(cx, this, &c.has_primitive, NanBox::boolean(true));
+                    if let Some(id) = id {
+                        with_store(|s| {
+                            if let Some(t) = s.timers.get_mut(&id) {
+                                t.primitive = true;
+                            }
+                        });
+                    }
+                }
+                Ok(v)
+            }
+            // `inspect(this, { ...options, depth: 0, customInspect: false })`.
+            Method::Inspect => {
+                let options = args.get(1).copied().unwrap_or(NanBox::undefined());
+                let inspect = args.get(2).copied().unwrap_or(NanBox::undefined());
+                if !cx.is_callable(inspect) {
+                    return Ok(NanBox::undefined());
+                }
+                let opts = cx.new_object();
+                if cx.is_object(options) {
+                    for k in cx.own_keys(options) {
+                        let v = cx.get(options, &k)?;
+                        cx.set(opts, &k, v);
+                    }
+                }
+                cx.set(opts, "depth", NanBox::number(0.0));
+                cx.set(opts, "customInspect", NanBox::boolean(false));
+                let u = cx.undefined();
+                cx.call(inspect, u, &[this, opts])
+            }
+            Method::Refresh => {
+                if let Some(id) = id
+                    && refresh_timer(id)
+                {
+                    let start = with_store(|s| s.real_now().max(s.now).floor());
+                    cx.set_property(this, "_idleStart", NanBox::number(start))?;
+                    return Ok(this);
+                }
+                // Fired already: armed again, as a new async resource.
+                let after = cx.get(this, "_idleTimeout")?.as_number().unwrap_or(-1.0);
+                let cb = cx.get(this, "_onTimeout")?;
+                if after >= 0.0 && cx.is_callable(cb) && handle_of(this).is_some() {
+                    rearm(cx, &c, this, cb, after)?;
+                }
+                Ok(this)
+            }
+        }
+    }
+
+    /// Schedules the `Timeout` `t` that fired again (`refresh()`).
+    fn rearm(
+        cx: &mut Ctx<'_>,
+        c: &NodeClasses,
+        t: NanBox,
+        cb: NanBox,
+        after: f64,
+    ) -> Result<(), NanBox> {
+        let is_interval = cx.get(t, "_repeat")?.as_number().is_some();
+        let list = cx.get(t, "_timerArgs")?;
+        let extra: Vec<NanBox> = match cx.array_len(list) {
+            Some(n) => (0..n).map(|i| cx.array_get(list, i)).collect(),
+            None => Vec::new(),
+        };
+        let refed = own(cx, t, &c.refed).is_some_and(|v| cx.to_boolean(v));
+        let primitive = own(cx, t, &c.has_primitive).is_some_and(|v| cx.to_boolean(v));
+        let mut origin = capture(cx);
+        origin.res = Some(cx.persist(t));
+        let id = arm_timer(cx, cb, &extra, clamp_delay(after), is_interval, origin);
+        with_store(|s| {
+            if let Some(e) = s.timers.get_mut(&id) {
+                e.primitive = primitive;
+            }
+        });
+        if !refed {
+            set_timer_ref(id, false);
+        }
+        cx.set_property(t, "_destroyed", NanBox::boolean(false))?;
+        put(cx, t, &c.async_id, NanBox::number(origin.id));
+        put(cx, t, &c.trigger_id, NanBox::number(origin.trigger));
+        link(cx, c, t, after);
+        announce(cx, origin, Kind::Timeout)
+    }
+
+    /// Links the `Timeout` `t` (of delay `after`) into a fresh one-timer
+    /// `TimersList`, as its `_idlePrev` / `_idleNext` (from now).
+    fn link(cx: &mut Ctx<'_>, c: &NodeClasses, t: NanBox, after: f64) {
+        let start = with_store(|s| {
+            s.list_ids += 1;
+            (s.now.floor(), s.list_ids - 1)
+        });
+        let proto = cx
+            .persistent(c.list_proto)
+            .as_handle()
+            .map(Handle::from_raw);
+        let l = cx.interp_mut().realm_mut().new_object_with_proto(proto);
+        let l = NanBox::handle(l.to_raw());
+        cx.set(l, "_idleNext", t);
+        cx.set(l, "_idlePrev", t);
+        cx.set(l, "expiry", NanBox::number(start.0 + after));
+        cx.set(l, "id", NanBox::number(start.1 as f64));
+        cx.set(l, "msecs", NanBox::number(after));
+        cx.set(l, "priorityQueuePosition", NanBox::number(1.0));
+        cx.set(t, "_idleStart", NanBox::number(start.0));
+        cx.set(t, "_idlePrev", l);
+        cx.set(t, "_idleNext", l);
+    }
+
+    /// How Node's `ERR_INVALID_ARG_TYPE` shows the received `v`.
+    fn received(cx: &mut Ctx<'_>, v: NanBox) -> String {
+        if v.is_undefined() || v.is_null() {
+            return alloc::format!(" Received {}", cx.interp_mut().display(v));
+        }
+        let ty = cx.type_of(v);
+        if ty == "function" {
+            let name = cx
+                .get(v, "name")
+                .ok()
+                .map(|n| cx.interp_mut().display(n))
+                .filter(|n| !n.is_empty());
+            return alloc::format!(
+                " Received function {}",
+                name.as_deref().unwrap_or("<anonymous>")
+            );
+        }
+        if cx.is_object(v) {
+            let ctor = cx.get(v, "constructor").ok().filter(|c| cx.is_callable(*c));
+            let name = ctor
+                .and_then(|c| cx.get(c, "name").ok())
+                .map(|n| cx.interp_mut().display(n))
+                .filter(|n| !n.is_empty());
+            return match name {
+                Some(n) => alloc::format!(" Received an instance of {n}"),
+                None => " Received [object Object]".into(),
+            };
+        }
+        let shown = cx.interp_mut().display(v);
+        let mut s = match ty {
+            "string" => alloc::format!("'{shown}'"),
+            "bigint" => alloc::format!("{shown}n"),
+            _ => shown,
+        };
+        if s.chars().count() > 28 {
+            s = s.chars().take(25).collect::<String>() + "...";
+        }
+        alloc::format!(" Received type {ty} ({s})")
+    }
+
+    /// Node's `validateFunction(callback, 'callback')`.
+    fn validate_callback(cx: &mut Ctx<'_>, cb: NanBox) -> Result<(), NanBox> {
+        if cx.is_callable(cb) {
+            return Ok(());
+        }
+        let msg = alloc::format!(
+            "The \"callback\" argument must be of type function.{}",
+            received(cx, cb)
+        );
+        let e = cx.type_error(&msg);
+        let code = cx.string("ERR_INVALID_ARG_TYPE");
+        cx.set(e, "code", code);
+        Err(e)
+    }
+
+    /// Node's `Timeout` delay: `after * 1`, and 1 for one that is not in
+    /// [1, 2^31 - 1] (with a `TimeoutOverflowWarning` above it).
+    fn timeout_delay(cx: &mut Ctx<'_>, after: NanBox) -> Result<f64, NanBox> {
+        let d = cx.to_number(after)?;
+        if d > 2_147_483_647.0 {
+            let g = cx.global();
+            let process = cx.get(g, "process")?;
+            let emit = if cx.is_object(process) {
+                cx.get(process, "emitWarning")?
+            } else {
+                NanBox::undefined()
+            };
+            if cx.is_callable(emit) {
+                let shown = cx.interp_mut().display(NanBox::number(d));
+                let msg = cx.string(&alloc::format!(
+                    "{shown} does not fit into a 32-bit signed integer.\nTimeout duration was set to 1."
+                ));
+                let ty = cx.string("TimeoutOverflowWarning");
+                cx.call(emit, process, &[msg, ty])?;
+            }
+        }
+        Ok(clamp_delay(d))
+    }
+
+    /// Drops a resource object set for the next timer (the Node-shaped
+    /// timers make their own).
+    fn drop_next_res(cx: &mut Ctx<'_>) {
+        if let Some(old) = take_next_res() {
+            cx.release_persistent(old);
+        }
+    }
+
+    /// The extra arguments of a timer, as its `_timerArgs` / `_argv`.
+    fn rest_args(cx: &mut Ctx<'_>, extra: &[NanBox]) -> NanBox {
+        if extra.is_empty() {
+            NanBox::undefined()
+        } else {
+            cx.new_array(extra.to_vec())
+        }
+    }
+
+    /// [`schedule_timer`] handing out a `Timeout`.
+    fn schedule_node_timer(
+        cx: &mut Ctx<'_>,
+        args: &[NanBox],
+        is_interval: bool,
+    ) -> Result<NanBox, NanBox> {
+        let cb = args.first().copied().unwrap_or(NanBox::undefined());
+        validate_callback(cx, cb)?;
+        let after = timeout_delay(cx, args.get(1).copied().unwrap_or(NanBox::undefined()))?;
+        let extra = &args[2.min(args.len())..];
+        let c = node_classes(cx);
+        drop_next_res(cx);
+        let mut origin = capture(cx);
+        let proto = cx
+            .persistent(c.timeout_proto)
+            .as_handle()
+            .map(Handle::from_raw);
+        let t = cx.interp_mut().realm_mut().new_object_with_proto(proto);
+        let t = NanBox::handle(t.to_raw());
+        let timer_args = rest_args(cx, extra);
+        let repeat = if is_interval {
+            NanBox::number(after)
+        } else {
+            NanBox::null()
+        };
+        cx.set(t, "_idleTimeout", NanBox::number(after));
+        cx.set(t, "_idlePrev", NanBox::null());
+        cx.set(t, "_idleNext", NanBox::null());
+        cx.set(t, "_idleStart", NanBox::null());
+        cx.set(t, "_onTimeout", cb);
+        cx.set(t, "_timerArgs", timer_args);
+        cx.set(t, "_repeat", repeat);
+        cx.set(t, "_destroyed", NanBox::boolean(false));
+        put(cx, t, &c.refed, NanBox::boolean(true));
+        put(cx, t, &c.has_primitive, NanBox::boolean(false));
+        put(cx, t, &c.async_id, NanBox::number(origin.id));
+        put(cx, t, &c.trigger_id, NanBox::number(origin.trigger));
+        put(cx, t, &c.frame, NanBox::undefined());
+        link(cx, &c, t, after);
+        origin.res = Some(cx.persist(t));
+        arm_timer(cx, cb, extra, after, is_interval, origin);
+        announce(cx, origin, Kind::Timeout)?;
+        Ok(t)
+    }
+
+    /// [`schedule_immediate`] handing out an `Immediate`.
+    fn schedule_node_immediate(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+        let cb = args.first().copied().unwrap_or(NanBox::undefined());
+        validate_callback(cx, cb)?;
+        let extra = &args[1.min(args.len())..];
+        let c = node_classes(cx);
+        drop_next_res(cx);
+        let mut origin = capture(cx);
+        let proto = cx
+            .persistent(c.immediate_proto)
+            .as_handle()
+            .map(Handle::from_raw);
+        let i = cx.interp_mut().realm_mut().new_object_with_proto(proto);
+        let i = NanBox::handle(i.to_raw());
+        let argv = rest_args(cx, extra);
+        cx.set(i, "_idleNext", NanBox::null());
+        cx.set(i, "_idlePrev", NanBox::null());
+        cx.set(i, "_onImmediate", cb);
+        cx.set(i, "_argv", argv);
+        cx.set(i, "_destroyed", NanBox::boolean(false));
+        put(cx, i, &c.refed, NanBox::boolean(true));
+        put(cx, i, &c.async_id, NanBox::number(origin.id));
+        put(cx, i, &c.trigger_id, NanBox::number(origin.trigger));
+        put(cx, i, &c.frame, NanBox::undefined());
+        origin.res = Some(cx.persist(i));
+        queue_immediate(cx, cb, extra, origin);
+        announce(cx, origin, Kind::Immediate)?;
+        Ok(i)
+    }
+
+    /// How a `Timeout` / `Immediate` ended.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum End {
+        /// It ran (a one-shot).
+        Fired,
+        /// `clearTimeout` / `clearInterval` / `close()`.
+        ClearTimeout,
+        /// `clearImmediate`.
+        ClearImmediate,
+    }
+
+    /// Updates the `Timeout` / `Immediate` `t` as Node's at its end: a
+    /// cleared `Timeout` loses its callback and delay; one that ended is
+    /// `_destroyed` and off its list.
+    fn settle(cx: &mut Ctx<'_>, c: &NodeClasses, t: NanBox, end: End) -> Result<(), NanBox> {
+        if is_instance(cx, t, c.timeout_proto) {
+            if end == End::ClearImmediate {
+                return Ok(());
+            }
+            if end == End::ClearTimeout {
+                let cb = cx.get(t, "_onTimeout")?;
+                if !cx.to_boolean(cb) {
+                    return Ok(());
+                }
+                cx.set_property(t, "_onTimeout", NanBox::null())?;
+                if cx.get(t, "_destroyed").is_ok_and(|d| cx.to_boolean(d)) {
+                    return Ok(());
+                }
+                cx.set_property(t, "_idleTimeout", NanBox::number(-1.0))?;
+            }
+            cx.set_property(t, "_destroyed", NanBox::boolean(true))?;
+            cx.set_property(t, "_idlePrev", NanBox::null())?;
+            cx.set_property(t, "_idleNext", NanBox::null())?;
+        } else if end != End::ClearTimeout && is_instance(cx, t, c.immediate_proto) {
+            cx.set_property(t, "_destroyed", NanBox::boolean(true))?;
+            cx.set_property(t, "_onImmediate", NanBox::null())?;
+        }
+        Ok(())
+    }
+
+    /// [`clear_timer`] in a Node-shaped runtime.
+    fn clear_node_timer(cx: &mut Ctx<'_>, v: NanBox, which: Clear) -> Result<NanBox, NanBox> {
+        // (No object of ours before the classes exist.)
+        let Some(c) = classes() else {
+            return Ok(cx.undefined());
+        };
+        let (id, obj) = if cx.is_object(v) {
+            let id = own(cx, v, &c.async_id)
+                .and_then(|n| n.as_number())
+                .and_then(timer_id);
+            let Some(id) = id else {
+                return Ok(cx.undefined());
+            };
+            (id, Some(v))
+        } else {
+            // A `Timeout`'s primitive (a number, or its string), once taken.
+            if which != Clear::Timeout {
+                return Ok(cx.undefined());
+            }
+            let id = match v.as_number() {
+                Some(n) => timer_id(n),
+                None if cx.type_of(v) == "string" => {
+                    let s = cx.to_string(v)?;
+                    s.parse::<u64>().ok().filter(|n| alloc::format!("{n}") == s)
+                }
+                None => None,
+            };
+            let Some(id) = id else {
+                return Ok(cx.undefined());
+            };
+            (id, None)
+        };
+        // The pending entry, if it is this object's (or the primitive's).
+        let res = with_store(|s| match which {
+            Clear::Timeout => s
+                .timers
+                .get(&id)
+                .filter(|t| obj.is_some() || t.primitive)
+                .and_then(|t| t.origin.res),
+            Clear::Immediate => s.immediates.get(&id).and_then(|i| i.origin.res),
+        });
+        let res = res.map(|r| cx.persistent(r));
+        let pending = match (res, obj) {
+            (Some(r), Some(o)) => r.as_handle() == o.as_handle(),
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if let Some(t) = obj.or(res.filter(|_| pending)) {
+            let end = match which {
+                Clear::Timeout => End::ClearTimeout,
+                Clear::Immediate => End::ClearImmediate,
+            };
+            settle(cx, &c, t, end)?;
+        }
+        if pending {
+            cancel(cx, id, Some(which))?;
         }
         Ok(cx.undefined())
+    }
+
+    /// Marks the `Timeout` / `Immediate` `res` of a one-shot that ran as
+    /// ended, as Node's are.
+    fn settle_fired(interp: &mut Interp, res: u32) -> Result<(), ExecError> {
+        let Some(c) = classes() else {
+            return Ok(());
+        };
+        let Some(t) = interp.persistent(res) else {
+            return Ok(());
+        };
+        interp
+            .with_ctx(|cx| settle(cx, &c, t, End::Fired))
+            .map_err(ExecError::Throw)
     }
 
     /// `queueMicrotask(cb)` — schedule `cb` onto the engine's existing promise-job
@@ -1859,20 +2561,32 @@ mod imp {
             .iter()
             .map(|i| interp.persistent(*i).unwrap_or_else(NanBox::undefined))
             .collect();
+        // A `Timeout` / `Immediate` object's callback runs with it as `this`,
+        // as in Node.
+        let this = match (kind, origin.res) {
+            (Kind::Timeout | Kind::Immediate, Some(r)) => {
+                interp.persistent(r).unwrap_or_else(NanBox::undefined)
+            }
+            _ => NanBox::undefined(),
+        };
         let outer = enter(interp, origin, kind)?;
         // (A job of the loop's: from the top level, it may collect. What
         // this frame holds is persistent.)
-        let outcome = interp.call_job(callee, NanBox::undefined(), &call_args);
+        let outcome = interp.call_job(callee, this, &call_args);
         let left = leave(interp, origin, kind, outer, outcome.is_ok());
         let mut retired = Ok(());
+        if release && let (Kind::Timeout | Kind::Immediate, Some(r)) = (kind, origin.res) {
+            retired = settle_fired(interp, r);
+        }
         if release {
             interp.release_persistent(cb);
             for i in args {
                 interp.release_persistent(*i);
             }
-            retired = interp
+            let r = interp
                 .with_ctx(|cx| retire(cx, origin, kind))
                 .map_err(ExecError::Throw);
+            retired = retired.and(r);
         }
         outcome?;
         left?;

@@ -530,73 +530,12 @@ if (typeof proc.chdir !== "function") {
     throw e;
   };
 }
-// Timers hand out Timeout / Immediate objects, as Node's do: `ref()`,
-// `unref()`, `hasRef()`, `refresh()`, `close()`, and the numeric id as their
-// primitive value (so `clearTimeout(+t)` works too).
-if (typeof g.setTimeout === "function" && typeof h.timerRef === "function") {
-  var raw = {
-    setTimeout: g.setTimeout, setInterval: g.setInterval, setImmediate: g.setImmediate,
-    clearTimeout: g.clearTimeout, clearInterval: g.clearInterval, clearImmediate: g.clearImmediate
-  };
-  // (Made before the host schedules the timer, which takes it as the
-  // timer's async_hooks resource: `h.nextTimerResource`; the id comes after.)
-  var Timeout = function Timeout(cb, ms, repeat) {
-    this._idleTimeout = ms;
-    this._onTimeout = cb;
-    this._repeat = repeat ? ms : null;
-    this._destroyed = false;
-  };
-  var withId = function (t, id) {
-    Object.defineProperty(t, "_id", { value: id });
-    return t;
-  };
-  var hasResources = typeof h.nextTimerResource === "function";
-  var schedule = function (rawFn, t, args) {
-    if (hasResources) h.nextTimerResource(t);
-    var id;
-    try {
-      id = rawFn.apply(undefined, args);
-    } catch (e) {
-      // (Scheduled, the host took it; refused, it is dropped.)
-      if (hasResources) h.nextTimerResource(undefined);
-      throw e;
-    }
-    return withId(t, id);
-  };
-  // `hasRef()` is the object's own flag (it outlives the timer, as in Node).
-  Timeout.prototype.ref = function ref() { this._unrefed = false; h.timerRef(this._id, true); return this; };
-  Timeout.prototype.unref = function unref() { this._unrefed = true; h.timerRef(this._id, false); return this; };
-  Timeout.prototype.hasRef = function hasRef() { return !this._unrefed; };
-  Timeout.prototype.refresh = function refresh() { h.timerRefresh(this._id); return this; };
-  Timeout.prototype.close = function close() { raw.clearTimeout(this._id); this._destroyed = true; return this; };
-  Timeout.prototype[Symbol.toPrimitive] = function () { return this._id; };
-  if (Symbol.dispose) Timeout.prototype[Symbol.dispose] = function () { this.close(); };
-  var Immediate = function Immediate(cb) {
-    this._onImmediate = cb;
-  };
-  Immediate.prototype.ref = Timeout.prototype.ref;
-  Immediate.prototype.unref = Timeout.prototype.unref;
-  Immediate.prototype.hasRef = Timeout.prototype.hasRef;
-  if (Symbol.dispose) Immediate.prototype[Symbol.dispose] = function () { raw.clearImmediate(this._id); };
-  var idOf = function (t) {
-    if (t !== null && typeof t === "object" && typeof t._id === "number") return t._id;
-    if (typeof t === "string" && t !== "") return Number(t);
-    return t;
-  };
-  g.setTimeout = function setTimeout(cb, ms) {
-    var d = Number(ms);
-    return schedule(raw.setTimeout, new Timeout(cb, d >= 1 && d <= 2147483647 ? d : 1, false), arguments);
-  };
-  g.setInterval = function setInterval(cb, ms) {
-    var d = Number(ms);
-    return schedule(raw.setInterval, new Timeout(cb, d >= 1 && d <= 2147483647 ? d : 1, true), arguments);
-  };
-  g.setImmediate = function setImmediate(cb) {
-    return schedule(raw.setImmediate, new Immediate(cb), arguments);
-  };
-  g.clearTimeout = function clearTimeout(t) { raw.clearTimeout(idOf(t)); if (t instanceof Timeout) t._destroyed = true; };
-  g.clearInterval = function clearInterval(t) { raw.clearInterval(idOf(t)); if (t instanceof Timeout) t._destroyed = true; };
-  g.clearImmediate = function clearImmediate(t) { raw.clearImmediate(idOf(t)); };
+// Timers hand out Timeout / Immediate objects, as Node's do (made by
+// src/host/timers.rs and js/timers.js once this asks for them).
+var nodeTimers = proc[Symbol.for("kataan.nodeTimers")];
+delete proc[Symbol.for("kataan.nodeTimers")];
+if (typeof nodeTimers === "function") nodeTimers();
+if (typeof g.setTimeout === "function") {
   // `util.promisify(setTimeout)` / `(setImmediate)` resolve after the delay.
   // (Getters, as Node's, each handing out one function.)
   var custom = Symbol.for("nodejs.util.promisify.custom");

@@ -23,9 +23,10 @@
 //! What a script observes differs from an eager install only before first
 //! use, in reflection (`Object.getOwnPropertyNames(globalThis)` does not list
 //! the deferred names; `"fetch" in globalThis` is true), in the global
-//! object's prototype chain (one extra ordinary object), and in timer
-//! handles, which are numbers until the `process` group (whose `Timeout`
-//! objects wrap them) is installed.
+//! object's prototype chain (one extra ordinary object). (Timer handles are
+//! Node's `Timeout` / `Immediate` objects from the first call, whatever is
+//! installed: `super::timers` makes them, evaluating their small classes
+//! on the first timer.)
 
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -189,6 +190,9 @@ pub fn install(interp: &mut Interp, defer_process: bool) -> Deferred {
     super::web::install(interp);
     super::node::install(interp);
     super::timers::install_without_abort(interp);
+    // Timers hand out Node's `Timeout` / `Immediate` objects from the first
+    // call (their classes evaluate then, not now).
+    super::timers::enable_node_handles();
     define_triggers(interp, holder, &deferred, Group::Abort);
     define_triggers(interp, holder, &deferred, Group::Messaging);
     super::messaging::install_clone_hooks(interp);
