@@ -542,6 +542,15 @@ pub enum Cell {
         /// made when first observed (see `Realm::defer_vm_fn_prototype`).
         /// While set, the closure has no auxiliary object.
         owes_proto: bool,
+        /// The created realm the closure belongs to (GetFunctionRealm), by
+        /// `Realm::running_realm`'s numbering: `0` for the main realm's — or
+        /// for one the per-slot realm table (`Realm::created_fns`) records
+        /// instead. Set only for a realm with default-prototype records
+        /// (`Realm::realm_defaults`), whose `keep` every marking reaches from
+        /// the closure, so the realm (and its number) outlives it. Compiled
+        /// code's inline closure allocation writes the running realm's
+        /// (`Realm::jit_vmfn_realm`).
+        realm: u8,
         /// The captured cells, in the order the function's compiled body
         /// expects (see [`Captures`]).
         captures: Captures,
@@ -1281,14 +1290,16 @@ pub(crate) fn jit_captures_offsets() -> (usize, usize, usize) {
 }
 
 /// The byte layout of a `Cell::VmFunction`, for compiled code that identifies a
-/// callee without a helper: `(discriminant, func_off, captures_off, owes_proto_off)`, the
-/// offsets relative to the `Cell` (the captures being a [`Captures`]: see
-/// [`jit_captures_offsets`] for its fields).
+/// callee without a helper: `(discriminant, func_off, captures_off,
+/// owes_proto_off, realm_off)`, the offsets relative to the `Cell` (the
+/// captures being a [`Captures`]: see [`jit_captures_offsets`] for its
+/// fields).
 #[cfg(all(feature = "jit", jit_native))]
-pub(crate) fn jit_vm_function_layout() -> (u8, usize, usize, usize) {
+pub(crate) fn jit_vm_function_layout() -> (u8, usize, usize, usize, usize) {
     let cell = Cell::VmFunction {
         func: 7,
         owes_proto: false,
+        realm: 0,
         captures: Captures::from_slice(&[NanBox::undefined()]),
     };
     let base = core::ptr::addr_of!(cell) as usize;
@@ -1299,6 +1310,7 @@ pub(crate) fn jit_vm_function_layout() -> (u8, usize, usize, usize) {
     let Cell::VmFunction {
         func,
         owes_proto,
+        realm,
         captures,
     } = &cell
     else {
@@ -1309,6 +1321,7 @@ pub(crate) fn jit_vm_function_layout() -> (u8, usize, usize, usize) {
         core::ptr::addr_of!(*func) as usize - base,
         core::ptr::addr_of!(*captures) as usize - base,
         core::ptr::addr_of!(*owes_proto) as usize - base,
+        core::ptr::addr_of!(*realm) as usize - base,
     )
 }
 
@@ -1840,10 +1853,12 @@ impl Cell {
             Cell::VmFunction {
                 func,
                 owes_proto,
+                realm,
                 captures,
             } => Cell::VmFunction {
                 func: *func,
                 owes_proto: *owes_proto,
+                realm: *realm,
                 captures: captures.clone(),
             },
             Cell::Native(id) => Cell::Native(*id),

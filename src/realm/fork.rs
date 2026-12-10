@@ -54,6 +54,7 @@ impl Realm {
             jit_marking: self.jit_marking.clone(),
             jit_array_proto_default: self.jit_array_proto_default.clone(),
             jit_vmfn_plain: self.jit_vmfn_plain.clone(),
+            jit_vmfn_realm: self.jit_vmfn_realm.clone(),
             jit_default_proto: self.jit_default_proto.clone(),
             next_symbol_id: self.next_symbol_id.clone(),
             symbols_by_id: self.symbols_by_id.clone(),

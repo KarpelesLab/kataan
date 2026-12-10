@@ -99,3 +99,13 @@ fn vm_realm_records() {
 fn vm_contexts_copied_from_a_template() {
     assert_eq!(run("realm_template.js"), expected("realm_template.js"));
 }
+
+/// A context's closures made by compiled code carry their realm in their
+/// cell (`Cell::VmFunction::realm`): the context's `Function.prototype`
+/// and owed `Object.prototype`, its errors, seen from either realm, and
+/// a kept closure keeps its context (and its realm's number) while
+/// hundreds of others come and go.
+#[test]
+fn vm_realm_closures() {
+    assert_eq!(run("realm_closures.js"), expected("realm_closures.js"));
+}

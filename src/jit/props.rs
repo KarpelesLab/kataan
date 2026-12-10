@@ -100,6 +100,11 @@ pub(crate) struct PropsLayout {
     pub off_vmfn_func: i32,
     /// Slot-relative offset of a VM function's `owes_proto: bool`.
     pub off_vmfn_owes_proto: i32,
+    /// Slot-relative offset of a VM function's `realm: u8`.
+    pub off_vmfn_realm: i32,
+    /// `Realm`-relative offset of `Realm::jit_vmfn_realm`, what compiled
+    /// code's inline closure allocation writes there.
+    pub vmfn_realm: i32,
     /// `Realm`-relative offsets of the owing closures list's data pointer,
     /// length and capacity (`Realm::jit_owed_offsets`).
     pub owed_ptr: i32,
@@ -177,7 +182,8 @@ impl PropsLayout {
     ) -> Self {
         let i = |v: usize| i32::try_from(v).expect("jit layout offset fits in i32");
         let (heap_ptr, heap_len) = crate::realm::Realm::jit_heap_offsets();
-        let (vmfn_disc, func_off, caps_off, owes_off) = crate::cell::jit_vm_function_layout();
+        let (vmfn_disc, func_off, caps_off, owes_off, realm_off) =
+            crate::cell::jit_vm_function_layout();
         let (caps_vec, caps_inline_len, caps_inline) = crate::cell::jit_captures_offsets();
         let (native_disc, native_id_off) = crate::cell::jit_native_layout();
         let (box_disc, box_val_off) = crate::cell::jit_box_layout();
@@ -219,6 +225,8 @@ impl PropsLayout {
             off_box_val: i(cell_base + box_val_off),
             off_vmfn_func: i(cell_base + func_off),
             off_vmfn_owes_proto: i(cell_base + owes_off),
+            off_vmfn_realm: i(cell_base + realm_off),
+            vmfn_realm: i(crate::realm::Realm::jit_vmfn_realm_offset()),
             off_vmfn_caps_ptr: i(cell_base + caps_off + caps_vec + obj.vec_ptr_off),
             off_vmfn_caps_len: i(cell_base + caps_off + caps_vec + obj.vec_len_off),
             off_vmfn_caps_inline_len: i(cell_base + caps_off + caps_inline_len),
@@ -4507,8 +4515,9 @@ impl X64Assembler {
     /// [`Self::p_alloc_object`] for an object) — the captures inline, the
     /// unused inline slots `undefined`, an empty `Vec`. Then `rax` = the
     /// closure's handle bits; otherwise to `miss`, having changed nothing.
+    /// Its realm byte is the running realm's (`Realm::jit_vmfn_realm`).
     /// (The caller checks that the closure needs nothing else: no
-    /// `[[Prototype]]` record, no realm tag.) `owes`: the closure owes its
+    /// `[[Prototype]]` record, no per-slot realm table entry.) `owes`: the closure owes its
     /// `prototype` (its `owes_proto` set; the caller lists it, see
     /// `Realm::defer_vm_fn_prototype`). Clobbers `rax`, `rcx`, `rdx`,
     /// `r9`, `r11`.
@@ -4532,6 +4541,10 @@ impl X64Assembler {
         self.p_store_rcx_imm(1, l.off_cell_tag, u32::from(p.vmfn_disc));
         self.p_store_rcx_imm(4, p.off_vmfn_func, func);
         self.p_store_rcx_imm(1, p.off_vmfn_owes_proto, u32::from(owes));
+        // The running realm's byte (`Realm::jit_vmfn_realm`; `r9` is still
+        // the realm).
+        self.g_mem(false, &[0x0f, 0xb6], r::R11, r::R9, p.vmfn_realm); // movzx r11d, byte [r9+..]
+        self.g_mem(false, &[0x88], r::R11, r::RCX, p.off_vmfn_realm); // mov [rcx+..], r11b
         self.p_store_empty_vec(l, p.off_vmfn_caps_vec);
         self.p_store_rcx_imm(1, p.off_vmfn_caps_inline_len, caps.len() as u32);
         // Promoted registers' current values reach the frame first.

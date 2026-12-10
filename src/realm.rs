@@ -325,8 +325,21 @@ pub struct Realm {
     /// Whether [`link_vm_fn_proto`](Realm::link_vm_fn_proto) is a no-op in
     /// this (single) realm: a new VM closure's `[[Prototype]]` is the
     /// recorded default (`vm_fn_default_proto` is `%Function.prototype%`).
-    /// Compiled code's inline closure allocation requires it set.
+    /// Compiled code's inline closure allocation requires it set. In a
+    /// created realm: a new closure there needs nothing but its cell with
+    /// [`Realm::jit_vmfn_realm`] in its realm byte — the realm's own
+    /// `%Function.prototype%` is its default record, and it may owe its
+    /// `prototype` (`may_owe_in_created_realm`). Cleared by every change of
+    /// the running realm or its records, set again by the next closure
+    /// [`link_vm_fn_proto`](Realm::link_vm_fn_proto) links.
     jit_vmfn_plain: bool,
+    /// The realm byte (`Cell::VmFunction::realm`) of a closure made now:
+    /// the running realm's number in a created realm with default-prototype
+    /// records ([`Realm::realm_defaults`]), else `0` (the main realm's, or
+    /// a realm whose closures the per-slot table records). Compiled code's
+    /// inline closure allocation writes it, and in a run with several
+    /// realms makes a closure inline only while it is not `0`.
+    jit_vmfn_realm: u8,
     /// `default_object_proto` as an object's raw `proto` word (`NO_PROTO` for
     /// none): what compiled code's inline `Op::NewObject` gives the new object.
     #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
@@ -1715,6 +1728,7 @@ impl Realm {
             jit_marking: false,
             jit_array_proto_default: true,
             jit_vmfn_plain: false,
+            jit_vmfn_realm: 0,
             jit_default_proto: crate::object::NO_PROTO,
             next_symbol_id: 1,
             symbols_by_id: alloc::collections::BTreeMap::new(),
@@ -1880,7 +1894,12 @@ impl Realm {
             let n = self.running_realm as usize;
             if self.realm_defaults.get(n).and_then(|d| d.fn_proto) == Some(proto) {
                 self.note_created_fn(f.to_raw(), n - 1);
-                self.jit_vmfn_plain = false;
+                // Compiled code makes the next one itself when the realm
+                // byte in the cell is the record (not the per-slot table)
+                // and the closure may owe its `prototype`.
+                self.jit_vmfn_plain = self.jit_vmfn_realm != 0
+                    && usize::from(self.jit_vmfn_realm) == n
+                    && self.may_owe_in_created_realm(f);
                 return;
             }
         } else {
@@ -2472,6 +2491,7 @@ impl Realm {
         // prototype epoch, says whether it still holds).
         if realm != self.running_realm {
             self.swap_array_iter_jit(realm);
+            self.jit_vmfn_plain = false;
         }
         self.running_realm = realm;
         self.in_created_realm = realm != 0;
@@ -2507,16 +2527,41 @@ impl Realm {
 
     /// Notes that the function at `raw` (a handle's raw bits) belongs to a
     /// created realm (see [`Realm::created_fns`]).
+    ///
+    /// A closure of a realm with default-prototype records
+    /// ([`Realm::realm_defaults`]) carries its realm in its cell instead
+    /// (`Cell::VmFunction::realm`): no table entry, nothing for the
+    /// collections to prune, and a byte compiled code writes too.
     #[inline]
     pub fn note_created_fn(&mut self, raw: u64, idx: usize) {
         let i = (raw & 0xffff_ffff) as usize;
+        let n = Self::fn_realm_byte(idx);
+        let cell_ok = self
+            .realm_defaults
+            .get(usize::from(n))
+            .is_some_and(|d| d.keep.is_some());
+        let h = Handle::from_raw(raw);
+        if matches!(self.heap.peek(h), Some(Cell::VmFunction { .. }))
+            && let Some(Cell::VmFunction { realm, .. }) = self.heap.get_mut(h)
+        {
+            if cell_ok {
+                *realm = n;
+                if let Some(b) = self.created_fns.get_mut(i) {
+                    // (The slot stays in the young list, if there: a
+                    // cleared entry prunes as a no-op.)
+                    *b = 0;
+                }
+                return;
+            }
+            *realm = 0;
+        }
         if i >= self.created_fns.len() {
             self.created_fns.resize(i + 1, 0);
         }
         if self.created_fns[i] == 0 {
             self.created_fns_young.push(i as u32);
         }
-        self.created_fns[i] = Self::fn_realm_byte(idx);
+        self.created_fns[i] = n;
     }
 
     /// Records the default-prototype records of created realm `realm`
@@ -2556,6 +2601,9 @@ impl Realm {
             });
         while self.realm_defaults.last().is_some_and(|d| d.keep.is_none()) {
             self.realm_defaults.pop();
+        }
+        if self.in_created_realm {
+            self.jit_vmfn_plain = false;
         }
         self.refresh_realm_tags();
     }
@@ -2648,6 +2696,7 @@ impl Realm {
     fn refresh_realm_tags(&mut self) {
         let realm = self.running_realm as usize;
         if !self.in_created_realm {
+            self.set_jit_vmfn_realm(0);
             self.jit_array_tag = crate::cell::ARRAY_PROTO_MAIN;
             self.jit_coll_tag = crate::cell::COLL_PROTO_MAIN;
             self.jit_tagless = false;
@@ -2661,6 +2710,8 @@ impl Realm {
                 .get(realm)
                 .is_some_and(|d| d.keep.is_some())
         });
+        // (A tag fits, so the number does: `realm < TAG_NONE - 1`.)
+        self.set_jit_vmfn_realm(tag.map_or(0, |_| realm as u8));
         match tag {
             Some(t) => {
                 let arr_ok = self.array_proto_intrinsic.is_some()
@@ -2676,6 +2727,16 @@ impl Realm {
                 self.jit_coll_tag = Self::TAG_NONE;
                 self.jit_tagless = true;
             }
+        }
+    }
+
+    /// Sets [`Realm::jit_vmfn_realm`]; a change clears
+    /// [`Realm::jit_vmfn_plain`].
+    #[inline]
+    fn set_jit_vmfn_realm(&mut self, b: u8) {
+        if self.jit_vmfn_realm != b {
+            self.jit_vmfn_realm = b;
+            self.jit_vmfn_plain = false;
         }
     }
 
@@ -2761,6 +2822,8 @@ impl Realm {
             } => (*default_proto, Some(*is_set)),
             // (Its tag is a created realm's alone: `0` is none.)
             Cell::Promise(s) => (s.realm_tag, None),
+            // (Its realm byte is the realm's number, its tag less one.)
+            Cell::VmFunction { realm, .. } => (realm.wrapping_add(1), None),
             _ => return,
         };
         if tag > crate::cell::ARRAY_PROTO_SET
@@ -2786,7 +2849,10 @@ impl Realm {
         if !defaults.is_empty()
             && matches!(
                 cell,
-                Cell::Array(_) | Cell::Collection { .. } | Cell::Promise(_)
+                Cell::Array(_)
+                    | Cell::Collection { .. }
+                    | Cell::Promise(_)
+                    | Cell::VmFunction { realm: 1.., .. }
             )
         {
             Self::realm_keep_edge(defaults, cell, out);
@@ -2845,7 +2911,16 @@ impl Realm {
     #[must_use]
     pub fn fn_realm_no(&self, h: Handle) -> u8 {
         let i = (h.to_raw() & 0xffff_ffff) as usize;
-        self.created_fns.get(i).copied().unwrap_or(0)
+        let b = self.created_fns.get(i).copied().unwrap_or(0);
+        // A closure's own realm byte (see `note_created_fn`), which only a
+        // realm with default-prototype records gives.
+        if b != 0 || self.realm_defaults.is_empty() {
+            return b;
+        }
+        match self.heap.peek(h) {
+            Some(Cell::VmFunction { realm, .. }) => *realm,
+            _ => 0,
+        }
     }
 
     /// Whether `h` may be a function of a created realm (see
@@ -3365,6 +3440,14 @@ impl Realm {
         core::mem::offset_of!(Realm, jit_vmfn_plain)
     }
 
+    /// The byte offset, within a `Realm`, of `jit_vmfn_realm` (a `u8`),
+    /// the realm byte compiled code's inline closure allocation writes.
+    #[cfg(all(feature = "jit", jit_native))]
+    #[must_use]
+    pub(crate) fn jit_vmfn_realm_offset() -> usize {
+        core::mem::offset_of!(Realm, jit_vmfn_realm)
+    }
+
     /// Where compiled code's inline back-edge poll reads the collection
     /// trigger: the offsets of [`gc_pressure`](Self::gc_pressure)'s counter
     /// and of [`gc_next_threshold`](Self::gc_next_threshold)'s field.
@@ -3522,6 +3605,11 @@ impl Realm {
         self.intrinsic_slot_changed();
         self.default_object_proto = Some(proto);
         self.jit_default_proto = proto.to_raw();
+        // (A created realm's inline closure may owe its `prototype` only
+        // with its own `%Object.prototype%` running.)
+        if self.in_created_realm {
+            self.jit_vmfn_plain = false;
+        }
     }
 
     /// The realm's `%Object.prototype%`, if wired.
@@ -7365,6 +7453,7 @@ impl Realm {
         self.heap.alloc(Cell::VmFunction {
             func,
             owes_proto: false,
+            realm: 0,
             captures: captures.into(),
         })
     }
@@ -7375,6 +7464,7 @@ impl Realm {
         self.heap.alloc(Cell::VmFunction {
             func,
             owes_proto: false,
+            realm: 0,
             captures: crate::cell::Captures::from_slice(captures),
         })
     }

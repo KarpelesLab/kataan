@@ -17407,10 +17407,11 @@ impl JitFunction {
                             a.store_rax(disp(*dst));
                         }
                         // A closure that needs nothing but its cell (see
-                        // `compile_generic_closures`), in the main realm of
-                        // a single-realm run whose closures' prototype is
-                        // the recorded default: inline from the heap's free
-                        // list, else the interpreter's op.
+                        // `compile_generic_closures`) and its realm byte, in
+                        // a realm whose closures' prototype is the recorded
+                        // default (the main realm of a single-realm run, or
+                        // a created realm with records): inline from the
+                        // heap's free list, else the interpreter's op.
                         crate::nbvm::Op::MakeClosure {
                             dst,
                             func,
@@ -17422,13 +17423,25 @@ impl JitFunction {
                             let slow = a.new_label();
                             let done = a.new_label();
                             let cl = &helpers.call_layout;
-                            a.g_cmp_byte_imm(call_seq::r::R15, cl.main_realm, 0);
-                            a.g_jcc(call_seq::cc::E, slow);
                             a.g_load(call_seq::r::R9, call_seq::r::R15, cl.realm);
-                            a.g_cmp_byte_imm(call_seq::r::R9, cl.multi_realm, 0);
-                            a.g_jcc(call_seq::cc::NE, slow);
                             a.g_cmp_byte_imm(call_seq::r::R9, cl.vmfn_plain, 0);
                             a.g_jcc(call_seq::cc::E, slow);
+                            // With several realms: in a created realm whose
+                            // closures carry it in their realm byte (the
+                            // interpreter's `link_vm_fn_proto` set
+                            // `vmfn_plain` in this very realm), else in the
+                            // main realm of a single-realm run.
+                            let single = a.new_label();
+                            let go = a.new_label();
+                            a.g_cmp_byte_imm(call_seq::r::R9, cl.multi_realm, 0);
+                            a.g_jcc(call_seq::cc::E, single);
+                            a.g_cmp_byte_imm(call_seq::r::R9, layout.props.vmfn_realm, 0);
+                            a.g_jcc(call_seq::cc::E, slow);
+                            a.jmp(go);
+                            a.bind(single);
+                            a.g_cmp_byte_imm(call_seq::r::R15, cl.main_realm, 0);
+                            a.g_jcc(call_seq::cc::E, slow);
+                            a.bind(go);
                             // The `Op::InitFnPrototype` that follows (see
                             // `owed_fused`) defers its work (as
                             // `Realm::defer_vm_fn_prototype`, whose terms past
