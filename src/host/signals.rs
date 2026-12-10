@@ -156,11 +156,8 @@ pub fn cli_startup() {
 /// Called by `stdio.rs` when stdout output starts being buffered: arms the
 /// flush-before-dying handler of [`cli_startup`] (once it asked for it).
 pub(super) fn guard_buffered_output() {
-    if !GUARD_ARMED.load(Ordering::Acquire) {
-        return;
-    }
     #[cfg(unix)]
-    {
+    if GUARD_ARMED.load(Ordering::Acquire) {
         let sigs: Vec<i32> = FATAL_SIGNALS.iter().filter_map(|n| number(n)).collect();
         sys::guard_fatal(&sigs);
     }
