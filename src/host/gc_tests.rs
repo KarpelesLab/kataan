@@ -707,16 +707,8 @@ fn a_message_port_listener_collects() {
 
 /// A worker's events on its parent (`'online'`, `'exit'`) and the message
 /// it posts.
-///
-/// Not under `KATAAN_GC_VERIFY`: a worker's own startup (`install_all`, at
-/// `streams::install`'s prelude) uses a collected handle there, with or
-/// without this test's callbacks; the port's delivery is covered there by
-/// [`a_message_port_listener_collects`].
 #[test]
 fn a_worker_event_listener_collects() {
-    if verifying() {
-        return;
-    }
     io_callback_collects(
         "var wt = node.builtin('worker_threads');
          var kept = { k: 'kept' }, got = [];
@@ -829,4 +821,64 @@ fn a_cluster_listener_event_collects() {
         verifying() || peak < 500_000,
         "{peak} objects at once: the cluster listener's callback did not collect"
     );
+}
+
+/// A worker thread starts and exchanges messages with collection on in both
+/// threads. Its startup installs the host runtime straight from Rust
+/// (`super::install_all`): each installer's prelude run is then the
+/// outermost run of the worker's interpreter, which collects, so what an
+/// installer holds across it must be rooted (a `KATAAN_GC_VERIFY=panic`
+/// worker once failed in `streams::install`, whose codec object was not).
+/// The worker's message handler churns, and so does the parent's.
+#[test]
+fn a_worker_exchanges_messages_under_collection() {
+    let n = if verifying() { 5_000 } else { 200_000 };
+    let mut interp = cli_interp(false);
+    run_on(
+        &mut interp,
+        &format!(
+            "var wt = __kataan_cjs.builtin('worker_threads');
+             var src = \"var p = require('worker_threads').parentPort;\" +
+               \"p.on('message', function (m) {{\" +
+               \"  var kept = {{ m: m }}, sink = [];\" +
+               \"  for (var i = 0; i < {n}; i++) sink[i & 1023] = {{ i: i }};\" +
+               \"  p.postMessage({{ twice: kept.m * 2 }});\" +
+               \"  if (m === 3) p.close();\" +
+               \"}});\";
+             var w = new wt.Worker(src, {{ eval: true }});
+             var got = [];
+             w.on('error', function (e) {{ globalThis.result = 'error ' + e.message; }});
+             w.on('message', function (v) {{
+               var kept = {{ v: v.twice }}, sink = [];
+               for (var i = 0; i < {n}; i++) sink[i & 1023] = {{ i: i }};
+               got.push(kept.v);
+             }});
+             w.on('exit', function (code) {{
+               if (globalThis.result === undefined) globalThis.result = got.join() + ';' + code;
+             }});
+             w.postMessage(1); w.postMessage(2); w.postMessage(3);"
+        ),
+    );
+    super::timers::run_event_loop(&mut interp).expect("loop");
+    assert_eq!(run_on(&mut interp, "String(globalThis.result)"), "2,4,6;0");
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+}
+
+/// A worker that does nothing starts (installing its runtime) under
+/// collection and exits cleanly.
+#[test]
+fn a_worker_starts_under_collection() {
+    let mut interp = cli_interp(false);
+    run_on(
+        &mut interp,
+        "var wt = __kataan_cjs.builtin('worker_threads');
+         var w = new wt.Worker('1', { eval: true });
+         var events = [];
+         w.on('online', function () { events.push('online'); });
+         w.on('error', function (e) { events.push('error ' + e.message); });
+         w.on('exit', function (code) { events.push('exit ' + code); });",
+    );
+    super::timers::run_event_loop(&mut interp).expect("loop");
+    assert_eq!(run_on(&mut interp, "events.join()"), "online,exit 0");
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
 }
