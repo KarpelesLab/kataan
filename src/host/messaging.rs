@@ -591,9 +591,35 @@ fn is_untransferable(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox
     Ok(NanBox::boolean(cx.is_marked_untransferable(arg(args, 0))))
 }
 
+/// The hidden global slot holding the messaging prelude's internals (what
+/// `node:worker_threads` builds its ports with).
+const INTERNALS_SLOT: &str = "\u{0}kataanMessaging";
+
+/// `messaging()` — the messaging prelude's internals, installing the
+/// deferred group first (through its `MessagePort` global) when needed;
+/// `undefined` if a script replaced the global before it installed.
+fn messaging_internals(cx: &mut Ctx<'_>, _args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let g = cx.global();
+    let _ = cx.get(g, "MessagePort")?;
+    let v = cx
+        .interp_mut()
+        .global_object()
+        .and_then(|g| cx.interp_mut().realm().get_property(g, INTERNALS_SLOT));
+    Ok(v.unwrap_or_else(NanBox::undefined))
+}
+
+/// `hardwareConcurrency()` — `navigator.hardwareConcurrency`: the
+/// parallelism available to this process (as `os.availableParallelism()`).
+fn hardware_concurrency(_cx: &mut Ctx<'_>, _args: &[NanBox]) -> Result<NanBox, NanBox> {
+    let n = std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get);
+    Ok(NanBox::number(n as f64))
+}
+
 /// The primitives, by name (for the preludes' host objects).
 type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> Result<NanBox, NanBox>;
-const PRIMS: [(&str, u32, Prim); 16] = [
+const PRIMS: [(&str, u32, Prim); 18] = [
+    ("messaging", 0, messaging_internals),
+    ("hardwareConcurrency", 0, hardware_concurrency),
     ("portPair", 0, port_pair),
     ("portPost", 3, port_post),
     ("portStart", 1, port_start),
@@ -694,5 +720,12 @@ pub fn install(interp: &mut Interp) {
         let u = cx.undefined();
         cx.call(factory, u, &[prims])
     });
-    out.expect("kataan messaging prelude must install");
+    let internals = out.expect("kataan messaging prelude must install");
+    if internals.as_handle().is_some()
+        && let Some(g) = interp.global_object()
+    {
+        interp
+            .realm_mut()
+            .set_hidden_property(g, INTERNALS_SLOT, internals);
+    }
 }

@@ -37,7 +37,7 @@ use crate::nbexec::{Ctx, Interp};
 
 /// The globals of each deferred group, in [`Group`] order. A test checks the
 /// lists against what the installers define.
-pub const DEFERRED_GLOBALS: [&[&str]; 6] = [
+pub const DEFERRED_GLOBALS: [&[&str]; 7] = [
     &["Crypto", "crypto", "SubtleCrypto", "CryptoKey"],
     &[
         "Blob",
@@ -71,11 +71,24 @@ pub const DEFERRED_GLOBALS: [&[&str]; 6] = [
     &["AbortSignal", "AbortController"],
     &[
         "BroadcastChannel",
+        "CustomEvent",
         "Event",
         "EventTarget",
         "MessageChannel",
         "MessageEvent",
         "MessagePort",
+        "Navigator",
+        "WebSocket",
+        "navigator",
+    ],
+    &[
+        "Performance",
+        "PerformanceEntry",
+        "PerformanceMark",
+        "PerformanceMeasure",
+        "PerformanceObserver",
+        "PerformanceObserverEntryList",
+        "PerformanceResourceTiming",
     ],
 ];
 
@@ -98,15 +111,20 @@ pub enum Group {
     /// `EventTarget` / `Event` / `MessageEvent` and `MessageChannel` /
     /// `MessagePort` / `BroadcastChannel`.
     Messaging = 5,
+    /// The performance timeline's classes (`Performance`, `PerformanceEntry`,
+    /// `PerformanceObserver`, ...): `node:perf_hooks`'s, which defines them
+    /// as it loads.
+    Perf = 6,
 }
 
-const GROUPS: [Group; 6] = [
+const GROUPS: [Group; 7] = [
     Group::Crypto,
     Group::Fetch,
     Group::Process,
     Group::Dom,
     Group::Abort,
     Group::Messaging,
+    Group::Perf,
 ];
 
 /// A global trigger: its group, name and getter (a persistent slot).
@@ -116,12 +134,17 @@ type Trigger = (Group, &'static str, u32);
 /// closures).
 #[derive(Clone, Debug, Default)]
 pub struct Deferred {
-    loaded: Rc<[Cell<bool>; 6]>,
+    loaded: Rc<[Cell<bool>; 7]>,
     /// Each global trigger: its group, name and getter (a persistent slot),
     /// so installing a group removes only accessors that are still ours.
     triggers: Rc<RefCell<Vec<Trigger>>>,
     /// The trigger object (a persistent slot).
     holder: Rc<Cell<Option<u32>>>,
+    /// The core modules' registry (a persistent slot), once the deferred
+    /// `process` group installed them: what [`Group::Perf`] loads
+    /// `node:perf_hooks` from.
+    #[cfg_attr(not(feature = "module"), allow(dead_code))]
+    lib: Rc<Cell<Option<u32>>>,
 }
 
 impl Deferred {
@@ -146,6 +169,7 @@ pub fn install(interp: &mut Interp, defer_process: bool) -> Deferred {
             Group::Fetch => true,
             Group::Process => defer_process,
             Group::Dom | Group::Abort | Group::Messaging => true,
+            Group::Perf => cfg!(feature = "module"),
         };
         deferred.loaded[g as usize].set(!on);
     }
@@ -170,6 +194,7 @@ pub fn install(interp: &mut Interp, defer_process: bool) -> Deferred {
     super::messaging::install_clone_hooks(interp);
     define_triggers(interp, holder, &deferred, Group::Crypto);
     define_triggers(interp, holder, &deferred, Group::Fetch);
+    define_triggers(interp, holder, &deferred, Group::Perf);
     if defer_process {
         defer_node_process(interp, &deferred);
         // A promise rejection nobody handles must reach `process`'s
@@ -201,6 +226,23 @@ pub fn install(interp: &mut Interp, defer_process: bool) -> Deferred {
     deferred
 }
 
+/// Loads `node:perf_hooks` (which defines the [`Group::Perf`] globals) when
+/// the core modules were installed eagerly (by the CommonJS loader): the way
+/// a script would, through `process.getBuiltinModule` where there is one,
+/// else the loader's builtin table.
+#[cfg(feature = "module")]
+const PERF_LOADER: &str = r#"
+(function () {
+  var g = globalThis;
+  var p = g.process;
+  if (p && typeof p.getBuiltinModule === 'function') {
+    try { if (p.getBuiltinModule('perf_hooks')) return; } catch (e) { /* the loader's turn */ }
+  }
+  var cjs = g[Symbol.for('kataan.cjs')];
+  if (cjs && typeof cjs.builtin === 'function') cjs.builtin('perf_hooks');
+})();
+"#;
+
 /// Defines the accessor triggers of `group`'s globals on the trigger object
 /// `holder` (none if the group is not deferred).
 /// Whether this build's installers define the deferred global `name`
@@ -211,6 +253,7 @@ fn built(name: &str) -> bool {
             cfg!(feature = "fetch")
         }
         "CompressionStream" | "DecompressionStream" => cfg!(feature = "compression"),
+        n if n.starts_with("Performance") => cfg!(feature = "module"),
         _ => true,
     }
 }
@@ -348,6 +391,24 @@ pub fn load_group(cx: &mut Ctx<'_>, state: &Deferred, group: Group) -> Result<()
     if group == Group::Fetch {
         load_group(cx, state, Group::Abort)?;
     }
+    // `node:perf_hooks` comes with the core modules (and makes `Performance`
+    // an `EventTarget`).
+    #[cfg(feature = "module")]
+    if group == Group::Perf {
+        load_group(cx, state, Group::Process)?;
+        load_group(cx, state, Group::Messaging)?;
+        match state.lib.get() {
+            // (The registry's `perf_hooks` getter loads it.)
+            Some(slot) => {
+                let lib = cx.persistent(slot);
+                cx.get(lib, "perf_hooks")?;
+            }
+            None => {
+                let _ = super::support::run_prelude(cx.interp_mut(), "perf", PERF_LOADER, &[]);
+            }
+        }
+        return Ok(());
+    }
     let interp = cx.interp_mut();
     match group {
         #[cfg(feature = "crypto")]
@@ -360,7 +421,8 @@ pub fn load_group(cx: &mut Ctx<'_>, state: &Deferred, group: Group) -> Result<()
         }
         #[cfg(feature = "module")]
         Group::Process => {
-            let _ = super::nodelib::install(interp);
+            let lib = super::nodelib::install(interp);
+            state.lib.set(Some(interp.persist(lib)));
         }
         Group::Dom => super::support::install_dom_exception(interp),
         Group::Abort => super::timers::install_abort(interp),

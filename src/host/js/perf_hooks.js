@@ -49,6 +49,25 @@ function domError(msg, name) {
   e.name = name;
   return e;
 }
+// The WebIDL shape: members enumerable (all but `skip`), explicit lengths,
+// a read-only `prototype`, @@toStringTag when `tag` is given.
+function webidl(cls, tag, lengths, skip) {
+  var proto = cls.prototype;
+  Object.getOwnPropertyNames(proto).forEach(function (k) {
+    if (k === "constructor" || (skip && skip.indexOf(k) >= 0)) return;
+    var d = Object.getOwnPropertyDescriptor(proto, k);
+    d.enumerable = true;
+    defineProperty(proto, k, d);
+  });
+  if (lengths) {
+    Object.keys(lengths).forEach(function (k) {
+      var f = k === "constructor" ? cls : proto[k];
+      defineProperty(f, "length", { value: lengths[k], configurable: true });
+    });
+  }
+  defineProperty(cls, "prototype", { writable: false });
+  if (tag) defineProperty(proto, Symbol.toStringTag, { value: tag, configurable: true });
+}
 function clone(v) {
   if (v === undefined || v === null) return null;
   return typeof g.structuredClone === "function" ? g.structuredClone(v) : v;
@@ -87,6 +106,7 @@ class PerformanceEntry {
     return { name: d.name, entryType: d.entryType, startTime: d.startTime, duration: d.duration, detail: d.detail };
   }
 }
+webidl(PerformanceEntry, null, { constructor: 0 });
 
 function makeEntry(Ctor, name, entryType, startTime, duration, detail) {
   var e = Object.create(Ctor.prototype);
@@ -111,6 +131,7 @@ class PerformanceMark extends PerformanceEntry {
   get detail() { return data(this).detail; }
   toJSON() { return PerformanceEntry.prototype.toJSON.call(this); }
 }
+webidl(PerformanceMark, "PerformanceMark", { constructor: 1 }, ["toJSON"]);
 
 class PerformanceMeasure extends PerformanceEntry {
   constructor(token) {
@@ -119,12 +140,39 @@ class PerformanceMeasure extends PerformanceEntry {
   get detail() { return data(this).detail; }
   toJSON() { return PerformanceEntry.prototype.toJSON.call(this); }
 }
+webidl(PerformanceMeasure, "PerformanceMeasure", { constructor: 0 }, ["toJSON"]);
 
+// (No fetch records resource timings here: the class is for `instanceof`
+// and for entries a script builds with `markResourceTiming`.)
+var RESOURCE_FIELDS = ["initiatorType", "nextHopProtocol", "workerStart", "redirectStart",
+  "redirectEnd", "fetchStart", "domainLookupStart", "domainLookupEnd", "connectStart",
+  "connectEnd", "secureConnectionStart", "requestStart", "responseStart", "responseEnd",
+  "transferSize", "encodedBodySize", "decodedBodySize", "deliveryType", "responseStatus"];
 class PerformanceResourceTiming extends PerformanceEntry {
   constructor(token) {
     super(token);
   }
+  get name() { return data(this).name; }
+  get startTime() { return data(this).startTime; }
+  get duration() { return data(this).duration; }
+  toJSON() {
+    var d = data(this), out = { name: d.name, entryType: d.entryType, startTime: d.startTime, duration: d.duration };
+    for (var i = 0; i < RESOURCE_FIELDS.length; i++) out[RESOURCE_FIELDS[i]] = this[RESOURCE_FIELDS[i]];
+    return out;
+  }
 }
+RESOURCE_FIELDS.forEach(function (k) {
+  defineProperty(PerformanceResourceTiming.prototype, k, {
+    get: function () {
+      var r = data(this).resource || {};
+      if (r[k] !== undefined) return r[k];
+      return k === "initiatorType" || k === "nextHopProtocol" || k === "deliveryType" ? "" : 0;
+    },
+    configurable: true
+  });
+});
+webidl(PerformanceResourceTiming, "PerformanceResourceTiming", { constructor: 0 },
+  ["name", "startTime", "duration"]);
 
 // The timeline: marks and measures, in insertion order.
 var buffer = [];
@@ -187,25 +235,32 @@ priorEntries.forEach(function (e) {
 
 // ---- node timing -------------------------------------------------------------
 
-class PerformanceNodeTiming {
+// (As Node's: the milestones are own properties of the one instance.)
+class PerformanceNodeTiming extends PerformanceEntry {
   constructor(token) {
-    if (token !== kToken) throw illegal();
+    super(token);
+    var self = this;
+    ["name", "entryType", "startTime"].forEach(function (k) {
+      defineProperty(self, k, { value: k === "startTime" ? 0 : "node", enumerable: true, configurable: true });
+    });
+    var getters = {
+      duration: function () { return now(); },
+      nodeStart: function () { return 0; },
+      v8Start: function () { return 0; },
+      environment: function () { return 0; },
+      loopStart: function () {
+        var t = h.loopTiming();
+        return t[1] < 0 ? -1 : Math.max(0, now() - t[1]);
+      },
+      loopExit: function () { return -1; },
+      bootstrapComplete: function () { return 0; },
+      idleTime: function () { return h.loopTiming()[0]; },
+      uvMetricsInfo: function () { return { loopCount: 0, events: 0, eventsWaiting: 0 }; }
+    };
+    Object.keys(getters).forEach(function (k) {
+      defineProperty(self, k, { get: getters[k], enumerable: true, configurable: true });
+    });
   }
-  get name() { return "node"; }
-  get entryType() { return "node"; }
-  get startTime() { return 0; }
-  get duration() { return now(); }
-  get nodeStart() { return 0; }
-  get v8Start() { return 0; }
-  get environment() { return 0; }
-  get bootstrapComplete() { return 0; }
-  get loopStart() {
-    var t = h.loopTiming();
-    return t[1] < 0 ? -1 : Math.max(0, now() - t[1]);
-  }
-  get loopExit() { return -1; }
-  get idleTime() { return h.loopTiming()[0]; }
-  get uvMetricsInfo() { return { loopCount: 0, events: 0, eventsWaiting: 0 }; }
   toJSON() {
     return {
       name: "node", entryType: "node", startTime: 0, duration: this.duration,
@@ -277,6 +332,11 @@ function timerify(fn, options) {
 
 function Performance() { throw illegal(); }
 var PerfProto = Performance.prototype;
+// (An EventTarget, as Node's.)
+if (typeof g.EventTarget === "function") {
+  Object.setPrototypeOf(Performance, g.EventTarget);
+  Object.setPrototypeOf(PerfProto, g.EventTarget.prototype);
+}
 var perfMethods = {
   clearMarks: function clearMarks(name) {
     buffer = buffer.filter(function (e) {
@@ -324,20 +384,32 @@ var perfMethods = {
     }
     return addEntry(makeEntry(PerformanceMeasure, name, "measure", start, end - start, detail));
   },
-  now: function now_() { return now(); },
+  now: function now() { return rawNow(); },
   setResourceTimingBufferSize: function setResourceTimingBufferSize() {},
   timerify: timerify,
   toJSON: function toJSON() {
     return { nodeTiming: nodeTiming, timeOrigin: timeOrigin, eventLoopUtilization: eventLoopUtilization() };
   }
 };
+// (Node's own additions are not enumerable.)
+var NODE_ONLY = ["eventLoopUtilization", "markResourceTiming", "timerify"];
+var PERF_LENGTHS = { clearMarks: 0, clearMeasures: 0, getEntriesByName: 1, mark: 1,
+  markResourceTiming: 7, measure: 1, setResourceTimingBufferSize: 1, timerify: 1 };
 Object.keys(perfMethods).forEach(function (k) {
-  defineProperty(PerfProto, k, { value: perfMethods[k], writable: true, configurable: true, enumerable: true });
+  var f = perfMethods[k];
+  if (PERF_LENGTHS[k] !== undefined) defineProperty(f, "length", { value: PERF_LENGTHS[k], configurable: true });
+  defineProperty(PerfProto, k, { value: f, writable: true, configurable: true, enumerable: NODE_ONLY.indexOf(k) < 0 });
 });
-defineProperty(PerfProto, "nodeTiming", { get: function () { return nodeTiming; }, configurable: true, enumerable: true });
+defineProperty(PerfProto, "nodeTiming", { value: nodeTiming, writable: true, configurable: true });
 defineProperty(PerfProto, "timeOrigin", { get: function () { return timeOrigin; }, configurable: true, enumerable: true });
-defineProperty(PerfProto, "onresourcetimingbufferfull", { value: null, writable: true, configurable: true, enumerable: true });
+var onBufferFull = null;
+defineProperty(PerfProto, "onresourcetimingbufferfull", {
+  get: function () { return onBufferFull; },
+  set: function (v) { onBufferFull = typeof v === "function" || (v !== null && typeof v === "object") ? v : null; },
+  configurable: true, enumerable: true
+});
 defineProperty(PerfProto, Symbol.toStringTag, { value: "Performance", configurable: true });
+defineProperty(Performance, "prototype", { writable: false });
 
 // The upgrade of the global object: its own timeline methods give way to the
 // prototype's.
@@ -361,6 +433,8 @@ class PerformanceObserverEntryList {
   getEntriesByType(type) { return byType(this._records, type); }
   getEntriesByName(name, type) { return byName(this._records, name, type); }
 }
+webidl(PerformanceObserverEntryList, "PerformanceObserverEntryList",
+  { constructor: 0, getEntriesByName: 1 });
 
 class PerformanceObserver {
   constructor(callback) {
@@ -410,6 +484,7 @@ class PerformanceObserver {
   }
   static get supportedEntryTypes() { return SUPPORTED; }
 }
+webidl(PerformanceObserver, "PerformanceObserver", { observe: 0 });
 
 // ---- histograms ----------------------------------------------------------------
 
@@ -604,8 +679,7 @@ class RecordableHistogram extends Histogram {
   }
 }
 
-function createHistogram(options) {
-  if (options === undefined) options = {};
+function createHistogram(options = {}) {
   if (options === null || typeof options !== "object") throw argType("options", "object", options);
   var figures = options.figures === undefined ? 3 : options.figures;
   if (typeof figures !== "number") throw argType("options.figures", "number", figures);
@@ -646,8 +720,7 @@ if (Symbol.dispose) {
   });
 }
 
-function monitorEventLoopDelay(options) {
-  if (options === undefined) options = {};
+function monitorEventLoopDelay(options = {}) {
   if (options === null || typeof options !== "object") throw argType("options", "object", options);
   var resolution = options.resolution === undefined ? 10 : options.resolution;
   if (typeof resolution !== "number") throw argType("options.resolution", "number", resolution);
@@ -661,7 +734,8 @@ function monitorEventLoopDelay(options) {
   return eld;
 }
 
-var constants = {
+var constants = {};
+var GC_CONSTANTS = {
   NODE_PERFORMANCE_GC_MAJOR: 4,
   NODE_PERFORMANCE_GC_MINOR: 1,
   NODE_PERFORMANCE_GC_INCREMENTAL: 8,
@@ -674,8 +748,40 @@ var constants = {
   NODE_PERFORMANCE_GC_FLAGS_ALL_EXTERNAL_MEMORY: 32,
   NODE_PERFORMANCE_GC_FLAGS_SCHEDULE_IDLE: 64
 };
+// (The entry types and milestones are there too, not enumerable.)
+var HIDDEN_CONSTANTS = {
+  NODE_PERFORMANCE_ENTRY_TYPE_GC: 0,
+  NODE_PERFORMANCE_ENTRY_TYPE_HTTP: 1,
+  NODE_PERFORMANCE_ENTRY_TYPE_HTTP2: 2,
+  NODE_PERFORMANCE_ENTRY_TYPE_NET: 3,
+  NODE_PERFORMANCE_ENTRY_TYPE_DNS: 4,
+  NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN_TIMESTAMP: 0,
+  NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN: 1,
+  NODE_PERFORMANCE_MILESTONE_ENVIRONMENT: 2,
+  NODE_PERFORMANCE_MILESTONE_NODE_START: 3,
+  NODE_PERFORMANCE_MILESTONE_V8_START: 4,
+  NODE_PERFORMANCE_MILESTONE_LOOP_START: 5,
+  NODE_PERFORMANCE_MILESTONE_LOOP_EXIT: 6,
+  NODE_PERFORMANCE_MILESTONE_BOOTSTRAP_COMPLETE: 7
+};
+Object.keys(GC_CONSTANTS).forEach(function (k) {
+  defineProperty(constants, k, { value: GC_CONSTANTS[k], enumerable: true });
+});
+Object.keys(HIDDEN_CONSTANTS).forEach(function (k) {
+  defineProperty(constants, k, { value: HIDDEN_CONSTANTS[k] });
+});
 
-return {
+// The classes are globals too (src/host/lazy.rs loads this module for them).
+var hasOwn = Object.prototype.hasOwnProperty;
+[["Performance", Performance], ["PerformanceEntry", PerformanceEntry],
+  ["PerformanceMark", PerformanceMark], ["PerformanceMeasure", PerformanceMeasure],
+  ["PerformanceObserver", PerformanceObserver],
+  ["PerformanceObserverEntryList", PerformanceObserverEntryList],
+  ["PerformanceResourceTiming", PerformanceResourceTiming]].forEach(function (e) {
+  if (!hasOwn.call(g, e[0])) defineProperty(g, e[0], { value: e[1], writable: true, configurable: true });
+});
+
+var exportsObj = {
   Performance: Performance,
   PerformanceEntry: PerformanceEntry,
   PerformanceMark: PerformanceMark,
@@ -685,7 +791,8 @@ return {
   PerformanceResourceTiming: PerformanceResourceTiming,
   monitorEventLoopDelay: monitorEventLoopDelay,
   createHistogram: createHistogram,
-  performance: perf,
-  constants: constants
+  performance: perf
 };
+defineProperty(exportsObj, "constants", { value: constants, enumerable: true, configurable: true });
+return exportsObj;
 })

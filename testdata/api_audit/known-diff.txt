@@ -1,671 +1,209 @@
-- AbortController data w- function len=0 name="AbortController"
-+ AbortController data we function len=0 name="AbortController"
+- AbortController data w- function len=0
++ AbortController data we function len=0
 - AbortController.prototype data -- object AbortController
 + AbortController.prototype data -- object Object
-+ AbortController.prototype.abort data w- function len=1 name="abort"
-- AbortController.prototype.abort data we function len=0 name="abort"
++ AbortController.prototype.abort data w- function len=1
+- AbortController.prototype.abort data we function len=0
 - AbortController.prototype.signal accessor get e
-- AbortController.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
+- AbortController.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - AbortController.prototype[Symbol.toStringTag] data -- string
 - AbortSignal [[Prototype]] class EventTarget
-- AbortSignal data w- function len=0 name="AbortSignal"
-+ AbortSignal data we function len=0 name="AbortSignal"
-- AbortSignal.abort data w- function len=0 name="abort"
-+ AbortSignal.abort data w- function len=1 name="abort"
-- AbortSignal.any data w- function len=1 name="any"
+- AbortSignal data w- function len=0
++ AbortSignal data we function len=0
+- AbortSignal.abort data w- function len=0
++ AbortSignal.abort data w- function len=1
+- AbortSignal.any data w- function len=1
 - AbortSignal.prototype [[Prototype]] EventTarget.prototype = EventTarget.prototype
 - AbortSignal.prototype data -- object AbortSignal
 + AbortSignal.prototype data -- object Object
 - AbortSignal.prototype.aborted accessor get e
-+ AbortSignal.prototype.addEventListener data w- function len=2 name="addEventListener"
-+ AbortSignal.prototype.dispatchEvent data w- function len=1 name="dispatchEvent"
++ AbortSignal.prototype.addEventListener data w- function len=2
++ AbortSignal.prototype.dispatchEvent data w- function len=1
 - AbortSignal.prototype.onabort accessor get set e
 - AbortSignal.prototype.reason accessor get -
-+ AbortSignal.prototype.removeEventListener data w- function len=2 name="removeEventListener"
-- AbortSignal.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
++ AbortSignal.prototype.removeEventListener data w- function len=2
+- AbortSignal.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - AbortSignal.prototype[Symbol.toStringTag] data -- string
-- Blob data w- function len=0 name="Blob"
-+ Blob data w- function len=2 name="Blob"
-+ Blob.prototype.arrayBuffer data w- function len=0 name="arrayBuffer"
-- Blob.prototype.arrayBuffer data we function len=0 name="arrayBuffer"
-+ Blob.prototype.bytes data w- function len=0 name="bytes"
-- Blob.prototype.bytes data we function len=0 name="bytes"
-+ Blob.prototype.size accessor get -
-- Blob.prototype.size accessor get e
-+ Blob.prototype.slice data w- function len=3 name="slice"
-- Blob.prototype.slice data we function len=0 name="slice"
-+ Blob.prototype.stream data w- function len=0 name="stream"
-- Blob.prototype.stream data we function len=0 name="stream"
-+ Blob.prototype.text data w- function len=0 name="text"
-- Blob.prototype.text data we function len=0 name="text"
-+ Blob.prototype.type accessor get -
-- Blob.prototype.type accessor get e
-- Blob.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-+ BroadcastChannel.prototype data -- object BroadcastChannel
-- BroadcastChannel.prototype data -- object EventTarget
-+ BroadcastChannel.prototype.close data w- function len=0 name="close"
-- BroadcastChannel.prototype.close data we function len=0 name="close"
-+ BroadcastChannel.prototype.name accessor get -
-- BroadcastChannel.prototype.name accessor get e
-+ BroadcastChannel.prototype.postMessage data w- function len=1 name="postMessage"
-- BroadcastChannel.prototype.postMessage data we function len=1 name="postMessage"
-- BroadcastChannel.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-+ BroadcastChannel.prototype[Symbol.toStringTag] data -- string
+- Blob.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- BroadcastChannel.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
++ Buffer.prototype.asciiWrite data we function len=1
 - Buffer.prototype.asciiWrite data we function len=1 name=""
-+ Buffer.prototype.asciiWrite data we function len=1 name="asciiWrite"
-- Buffer.prototype.inspect data we function len=2 name="inspect"
+- Buffer.prototype.inspect data we function len=2
++ Buffer.prototype.latin1Write data we function len=1
 - Buffer.prototype.latin1Write data we function len=1 name=""
-+ Buffer.prototype.latin1Write data we function len=1 name="latin1Write"
-+ Buffer.prototype.readDoubleBE data we function len=0 name="readDoubleBE"
-- Buffer.prototype.readDoubleBE data we function len=0 name="readDoubleBackwards"
-- Buffer.prototype.readDoubleLE data we function len=0 name="readDoubleForwards"
-+ Buffer.prototype.readDoubleLE data we function len=0 name="readDoubleLE"
-+ Buffer.prototype.readFloatBE data we function len=0 name="readFloatBE"
-- Buffer.prototype.readFloatBE data we function len=0 name="readFloatBackwards"
-- Buffer.prototype.readFloatLE data we function len=0 name="readFloatForwards"
-+ Buffer.prototype.readFloatLE data we function len=0 name="readFloatLE"
++ Buffer.prototype.utf8Write data we function len=1
 - Buffer.prototype.utf8Write data we function len=1 name=""
-+ Buffer.prototype.utf8Write data we function len=1 name="utf8Write"
-+ Buffer.prototype.writeDoubleBE data we function len=1 name="writeDoubleBE"
-- Buffer.prototype.writeDoubleBE data we function len=1 name="writeDoubleBackwards"
-- Buffer.prototype.writeDoubleLE data we function len=1 name="writeDoubleForwards"
-+ Buffer.prototype.writeDoubleLE data we function len=1 name="writeDoubleLE"
-+ Buffer.prototype.writeFloatBE data we function len=1 name="writeFloatBE"
-- Buffer.prototype.writeFloatBE data we function len=1 name="writeFloatBackwards"
-- Buffer.prototype.writeFloatLE data we function len=1 name="writeFloatForwards"
-+ Buffer.prototype.writeFloatLE data we function len=1 name="writeFloatLE"
 - Buffer.prototype[Symbol.for(nodejs.util.inspect.custom)] data we function len=2 name="inspect" = Buffer.prototype.inspect
 - Buffer[Symbol.species] [[Prototype]] class Uint8Array
 - Buffer[Symbol.species] accessor get - -> function len=3 name="FastBuffer"
 - Buffer[Symbol.species].prototype data -- object Object = Buffer.prototype
-- ByteLengthQueuingStrategy.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- CompressionStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- CountQueuingStrategy.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- CustomEvent [[Prototype]] class Event
-- CustomEvent data w- function len=1 name="CustomEvent"
-- CustomEvent.prototype [[Prototype]] Event.prototype = Event.prototype
-- CustomEvent.prototype data -- object CustomEvent
-- CustomEvent.prototype.detail accessor get e
-- CustomEvent.prototype[Symbol.toStringTag] data -- string
+- ByteLengthQueuingStrategy.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- CompressionStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- CountQueuingStrategy.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 + DOMException [[Prototype]] class Error
-- DecompressionStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- Event data w- function len=1 name="Event"
-+ Event data w- function len=2 name="Event"
-+ Event.prototype.AT_TARGET data -e number
-+ Event.prototype.BUBBLING_PHASE data -e number
-+ Event.prototype.CAPTURING_PHASE data -e number
-+ Event.prototype.NONE data -e number
-+ Event.prototype.bubbles accessor get -
-- Event.prototype.bubbles accessor get e
-+ Event.prototype.cancelBubble accessor get set -
-- Event.prototype.cancelBubble accessor get set e
-+ Event.prototype.cancelable accessor get -
-- Event.prototype.cancelable accessor get e
-+ Event.prototype.composed accessor get -
-- Event.prototype.composed accessor get e
-+ Event.prototype.composedPath data w- function len=0 name="composedPath"
-- Event.prototype.composedPath data we function len=0 name="composedPath"
-+ Event.prototype.currentTarget accessor get -
-- Event.prototype.currentTarget accessor get e
-+ Event.prototype.defaultPrevented accessor get -
-- Event.prototype.defaultPrevented accessor get e
-+ Event.prototype.eventPhase accessor get -
-- Event.prototype.eventPhase accessor get e
-- Event.prototype.initEvent data we function len=1 name="initEvent"
-+ Event.prototype.isTrusted accessor get -
-- Event.prototype.isTrusted accessor get e
-+ Event.prototype.preventDefault data w- function len=0 name="preventDefault"
-- Event.prototype.preventDefault data we function len=0 name="preventDefault"
-- Event.prototype.returnValue accessor get e
-+ Event.prototype.returnValue accessor get set -
-+ Event.prototype.srcElement accessor get -
-- Event.prototype.srcElement accessor get e
-+ Event.prototype.stopImmediatePropagation data w- function len=0 name="stopImmediatePropagation"
-- Event.prototype.stopImmediatePropagation data we function len=0 name="stopImmediatePropagation"
-+ Event.prototype.stopPropagation data w- function len=0 name="stopPropagation"
-- Event.prototype.stopPropagation data we function len=0 name="stopPropagation"
-+ Event.prototype.target accessor get -
-- Event.prototype.target accessor get e
-+ Event.prototype.timeStamp accessor get -
-- Event.prototype.timeStamp accessor get e
-+ Event.prototype.type accessor get -
-- Event.prototype.type accessor get e
-- Event.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-+ EventTarget.prototype.addEventListener data w- function len=3 name="addEventListener"
-- EventTarget.prototype.addEventListener data we function len=2 name="addEventListener"
-+ EventTarget.prototype.dispatchEvent data w- function len=1 name="dispatchEvent"
-- EventTarget.prototype.dispatchEvent data we function len=1 name="dispatchEvent"
-+ EventTarget.prototype.removeEventListener data w- function len=3 name="removeEventListener"
-- EventTarget.prototype.removeEventListener data we function len=2 name="removeEventListener"
-- EventTarget.prototype[Symbol.for(nodejs.internal.kHybridDispatch)] data w- function len=3 name="[nodejs.internal.kHybridDispatch]"
-- EventTarget.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- EventTarget[Symbol.for(nodejs.event_target)] data we boolean
-- File data w- function len=2 name="File"
-+ File data w- function len=3 name="File"
-+ File.prototype.lastModified accessor get -
-- File.prototype.lastModified accessor get e
-+ File.prototype.name accessor get -
-- File.prototype.name accessor get e
-- File.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-+ FormData.prototype.append data w- function len=3 name="append"
-- FormData.prototype.append data we function len=2 name="append"
-+ FormData.prototype.delete data w- function len=1 name="delete"
-- FormData.prototype.delete data we function len=1 name="delete"
-+ FormData.prototype.entries [[Prototype]] GeneratorFunction.prototype
-+ FormData.prototype.entries data w- function len=0 name="entries"
-- FormData.prototype.entries data we function len=0 name="entries"
-+ FormData.prototype.entries.prototype [[Prototype]] ? = Generator.prototype
-+ FormData.prototype.entries.prototype data w- object Generator
-+ FormData.prototype.forEach data w- function len=2 name="forEach"
-- FormData.prototype.forEach data we function len=1 name="forEach"
-+ FormData.prototype.get data w- function len=1 name="get"
-- FormData.prototype.get data we function len=1 name="get"
-+ FormData.prototype.getAll data w- function len=1 name="getAll"
-- FormData.prototype.getAll data we function len=1 name="getAll"
-+ FormData.prototype.has data w- function len=1 name="has"
-- FormData.prototype.has data we function len=1 name="has"
-+ FormData.prototype.keys [[Prototype]] GeneratorFunction.prototype
-+ FormData.prototype.keys data w- function len=0 name="keys"
-- FormData.prototype.keys data we function len=0 name="keys"
-+ FormData.prototype.keys.prototype [[Prototype]] ? = Generator.prototype
-+ FormData.prototype.keys.prototype data w- object Generator
-+ FormData.prototype.set data w- function len=3 name="set"
-- FormData.prototype.set data we function len=2 name="set"
-+ FormData.prototype.values [[Prototype]] GeneratorFunction.prototype
-+ FormData.prototype.values data w- function len=0 name="values"
-- FormData.prototype.values data we function len=0 name="values"
-+ FormData.prototype.values.prototype [[Prototype]] ? = Generator.prototype
-+ FormData.prototype.values.prototype data w- object Generator
-- FormData.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- FormData.prototype[Symbol.iterator] data w- function len=0 name="entries" = FormData.prototype.entries
-+ FormData.prototype[Symbol.iterator] data we function len=0 name="entries" = FormData.prototype.entries
-- Headers data w- function len=0 name="Headers"
-+ Headers data w- function len=1 name="Headers"
-+ Headers.prototype.append data w- function len=2 name="append"
-- Headers.prototype.append data we function len=2 name="append"
-+ Headers.prototype.delete data w- function len=1 name="delete"
-- Headers.prototype.delete data we function len=1 name="delete"
-+ Headers.prototype.entries [[Prototype]] GeneratorFunction.prototype
-+ Headers.prototype.entries data w- function len=0 name="entries"
-- Headers.prototype.entries data we function len=0 name="entries"
-+ Headers.prototype.entries.prototype [[Prototype]] ? = Generator.prototype
-+ Headers.prototype.entries.prototype data w- object Generator
-+ Headers.prototype.forEach data w- function len=2 name="forEach"
-- Headers.prototype.forEach data we function len=1 name="forEach"
-+ Headers.prototype.get data w- function len=1 name="get"
-- Headers.prototype.get data we function len=1 name="get"
-+ Headers.prototype.getSetCookie data w- function len=0 name="getSetCookie"
-- Headers.prototype.getSetCookie data we function len=0 name="getSetCookie"
-+ Headers.prototype.has data w- function len=1 name="has"
-- Headers.prototype.has data we function len=1 name="has"
-+ Headers.prototype.keys [[Prototype]] GeneratorFunction.prototype
-+ Headers.prototype.keys data w- function len=0 name="keys"
-- Headers.prototype.keys data we function len=0 name="keys"
-+ Headers.prototype.keys.prototype [[Prototype]] ? = Generator.prototype
-+ Headers.prototype.keys.prototype data w- object Generator
-+ Headers.prototype.set data w- function len=2 name="set"
-- Headers.prototype.set data we function len=2 name="set"
-+ Headers.prototype.values [[Prototype]] GeneratorFunction.prototype
-+ Headers.prototype.values data w- function len=0 name="values"
-- Headers.prototype.values data we function len=0 name="values"
-+ Headers.prototype.values.prototype [[Prototype]] ? = Generator.prototype
-+ Headers.prototype.values.prototype data w- object Generator
-- Headers.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- Headers.prototype[Symbol.iterator] data w- function len=0 name="entries" = Headers.prototype.entries
-+ Headers.prototype[Symbol.iterator] data we function len=0 name="entries" = Headers.prototype.entries
-+ MessageChannel.prototype data -- object MessageChannel
-+ MessageChannel.prototype[Symbol.toStringTag] data -- string
-- MessageEvent data w- function len=1 name="MessageEvent"
-+ MessageEvent data w- function len=2 name="MessageEvent"
-+ MessageEvent.prototype.data accessor get -
-- MessageEvent.prototype.data accessor get e
-- MessageEvent.prototype.initMessageEvent data we function len=1 name="initMessageEvent"
-+ MessageEvent.prototype.lastEventId accessor get -
-- MessageEvent.prototype.lastEventId accessor get e
-+ MessageEvent.prototype.origin accessor get -
-- MessageEvent.prototype.origin accessor get e
-+ MessageEvent.prototype.ports accessor get -
-- MessageEvent.prototype.ports accessor get e
-+ MessageEvent.prototype.source accessor get -
-- MessageEvent.prototype.source accessor get e
-+ MessagePort [[Prototype]] class EventTarget
-- MessagePort [[Prototype]] class NodeEventTarget
-+ MessagePort.prototype [[Prototype]] EventTarget.prototype = EventTarget.prototype
-- MessagePort.prototype [[Prototype]] NodeEventTarget.prototype
-+ MessagePort.prototype data -- object MessagePort
-- MessagePort.prototype data w- object EventTarget
-- MessagePort.prototype.[[Prototype]] [[Prototype]] EventTarget.prototype = EventTarget.prototype
-- MessagePort.prototype.[[Prototype]].addListener data we function len=2 name="addListener"
-- MessagePort.prototype.[[Prototype]].emit data we function len=2 name="emit"
-- MessagePort.prototype.[[Prototype]].eventNames data we function len=0 name="eventNames"
-- MessagePort.prototype.[[Prototype]].getMaxListeners data we function len=0 name="getMaxListeners"
-- MessagePort.prototype.[[Prototype]].listenerCount data we function len=1 name="listenerCount"
-- MessagePort.prototype.[[Prototype]].off data we function len=3 name="off"
-- MessagePort.prototype.[[Prototype]].on data we function len=2 name="on"
-- MessagePort.prototype.[[Prototype]].once data we function len=2 name="once"
-- MessagePort.prototype.[[Prototype]].removeAllListeners data we function len=1 name="removeAllListeners"
-- MessagePort.prototype.[[Prototype]].removeListener data we function len=3 name="removeListener"
-- MessagePort.prototype.[[Prototype]].setMaxListeners data we function len=1 name="setMaxListeners"
-+ MessagePort.prototype.addListener data we function len=2 name="on"
-+ MessagePort.prototype.close data w- function len=0 name="close"
+- DecompressionStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- Event.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- EventTarget.prototype[Symbol.for(nodejs.internal.kHybridDispatch)] data w- function len=3
+- EventTarget.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- File.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- FormData.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- Headers.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
++ MessagePort.prototype.close data we function len=0
 - MessagePort.prototype.close data we function len=1 name=""
-+ MessagePort.prototype.emit data we function len=2 name="emit"
-+ MessagePort.prototype.eventNames data we function len=0 name="eventNames"
-+ MessagePort.prototype.getMaxListeners data we function len=0 name="getMaxListeners"
-+ MessagePort.prototype.hasRef data w- function len=0 name="hasRef"
++ MessagePort.prototype.hasRef data we function len=0
 - MessagePort.prototype.hasRef data we function len=0 name=""
-+ MessagePort.prototype.listenerCount data we function len=1 name="listenerCount"
-+ MessagePort.prototype.off data we function len=2 name="off"
-+ MessagePort.prototype.on data we function len=2 name="on" = MessagePort.prototype.addListener
-+ MessagePort.prototype.once data we function len=2 name="once"
-+ MessagePort.prototype.postMessage data w- function len=2 name="postMessage"
-- MessagePort.prototype.postMessage data we function len=0 name="postMessage"
-+ MessagePort.prototype.ref data w- function len=0 name="ref"
-- MessagePort.prototype.ref data we function len=0 name="ref"
-+ MessagePort.prototype.removeAllListeners data we function len=1 name="removeAllListeners"
-+ MessagePort.prototype.removeListener data we function len=2 name="off" = MessagePort.prototype.off
-+ MessagePort.prototype.setMaxListeners data we function len=0 name="setMaxListeners"
-+ MessagePort.prototype.start data w- function len=0 name="start"
-- MessagePort.prototype.start data we function len=0 name="start"
-+ MessagePort.prototype.unref data w- function len=0 name="unref"
-- MessagePort.prototype.unref data we function len=0 name="unref"
 - MessagePort.prototype[Symbol.for(nodejs.util.inspect.custom)] data -- function len=0 name="inspect"
-+ MessagePort.prototype[Symbol.toStringTag] data -- string
-- Navigator data w- function len=0 name="Navigator"
-- Navigator.prototype data -- object Object
-- Navigator.prototype.hardwareConcurrency accessor get e
-- Navigator.prototype.language accessor get e
-- Navigator.prototype.languages accessor get e
-- Navigator.prototype.platform accessor get e
-- Navigator.prototype.userAgent accessor get e
-- Performance [[Prototype]] class EventTarget
-- Performance data w- function len=0 name="Performance"
-- Performance.prototype [[Prototype]] EventTarget.prototype = EventTarget.prototype
-- Performance.prototype data -- object Performance
-- Performance.prototype.clearMarks data we function len=0 name="clearMarks"
-- Performance.prototype.clearMeasures data we function len=0 name="clearMeasures"
-- Performance.prototype.clearResourceTimings data we function len=0 name="clearResourceTimings"
-- Performance.prototype.eventLoopUtilization data w- function len=2 name="eventLoopUtilization"
-- Performance.prototype.getEntries data we function len=0 name="getEntries"
-- Performance.prototype.getEntriesByName data we function len=1 name="getEntriesByName"
-- Performance.prototype.getEntriesByType data we function len=1 name="getEntriesByType"
-- Performance.prototype.mark data we function len=1 name="mark"
-- Performance.prototype.markResourceTiming data w- function len=7 name="markResourceTiming"
-- Performance.prototype.measure data we function len=1 name="measure"
-- Performance.prototype.nodeTiming [[Prototype]] PerformanceNodeTiming.prototype
-- Performance.prototype.nodeTiming data w- object Object
-- Performance.prototype.nodeTiming.[[Prototype]] [[Prototype]] PerformanceEntry.prototype = PerformanceEntry.prototype
-- Performance.prototype.nodeTiming.[[Prototype]].toJSON data w- function len=0 name="toJSON"
-- Performance.prototype.nodeTiming.[[Prototype]][Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- Performance.prototype.nodeTiming.bootstrapComplete accessor get e
-- Performance.prototype.nodeTiming.duration accessor get e
-- Performance.prototype.nodeTiming.entryType data -e string
-- Performance.prototype.nodeTiming.environment accessor get e
-- Performance.prototype.nodeTiming.idleTime accessor get e
-- Performance.prototype.nodeTiming.loopExit accessor get e
-- Performance.prototype.nodeTiming.loopStart accessor get e
-- Performance.prototype.nodeTiming.name data -e string
-- Performance.prototype.nodeTiming.nodeStart accessor get e
-- Performance.prototype.nodeTiming.startTime data -e number
-- Performance.prototype.nodeTiming.uvMetricsInfo accessor get e
-- Performance.prototype.nodeTiming.v8Start accessor get e
-- Performance.prototype.now data we function len=0 name="now"
-- Performance.prototype.onresourcetimingbufferfull accessor get set e
-- Performance.prototype.setResourceTimingBufferSize data we function len=1 name="setResourceTimingBufferSize"
-- Performance.prototype.timeOrigin accessor get e
-- Performance.prototype.timerify data w- function len=1 name="timerify"
-- Performance.prototype.toJSON data we function len=0 name="toJSON"
-- Performance.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- Performance.prototype[Symbol.toStringTag] data -- string
-- PerformanceEntry data w- function len=0 name="PerformanceEntry"
-- PerformanceEntry.prototype data -- object Object
-- PerformanceEntry.prototype.duration accessor get e
-- PerformanceEntry.prototype.entryType accessor get e
-- PerformanceEntry.prototype.name accessor get e
-- PerformanceEntry.prototype.startTime accessor get e
-- PerformanceEntry.prototype.toJSON data we function len=0 name="toJSON"
-- PerformanceEntry.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- PerformanceMark [[Prototype]] class PerformanceEntry
-- PerformanceMark data w- function len=1 name="PerformanceMark"
-- PerformanceMark.prototype [[Prototype]] PerformanceEntry.prototype = PerformanceEntry.prototype
-- PerformanceMark.prototype data -- object PerformanceMark
-- PerformanceMark.prototype.detail accessor get e
-- PerformanceMark.prototype.toJSON data w- function len=0 name="toJSON"
-- PerformanceMark.prototype[Symbol.toStringTag] data -- string
-- PerformanceMeasure [[Prototype]] class PerformanceEntry
-- PerformanceMeasure data w- function len=0 name="PerformanceMeasure"
-- PerformanceMeasure.prototype [[Prototype]] PerformanceEntry.prototype = PerformanceEntry.prototype
-- PerformanceMeasure.prototype data -- object PerformanceMeasure
-- PerformanceMeasure.prototype.detail accessor get e
-- PerformanceMeasure.prototype.toJSON data w- function len=0 name="toJSON"
-- PerformanceMeasure.prototype[Symbol.toStringTag] data -- string
-- PerformanceObserver data w- function len=1 name="PerformanceObserver"
-- PerformanceObserver.prototype data -- object PerformanceObserver
-- PerformanceObserver.prototype.disconnect data we function len=0 name="disconnect"
-- PerformanceObserver.prototype.observe data we function len=0 name="observe"
-- PerformanceObserver.prototype.takeRecords data we function len=0 name="takeRecords"
-- PerformanceObserver.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- PerformanceObserver.prototype[Symbol.toStringTag] data -- string
-- PerformanceObserver.supportedEntryTypes [[Prototype]] Array.prototype = Array.prototype
-- PerformanceObserver.supportedEntryTypes accessor get - -> object Array
-- PerformanceObserver.supportedEntryTypes.length data -- number
-- PerformanceObserverEntryList data w- function len=0 name="PerformanceObserverEntryList"
-- PerformanceObserverEntryList.prototype data -- object PerformanceObserverEntryList
-- PerformanceObserverEntryList.prototype.getEntries data we function len=0 name="getEntries"
-- PerformanceObserverEntryList.prototype.getEntriesByName data we function len=1 name="getEntriesByName"
-- PerformanceObserverEntryList.prototype.getEntriesByType data we function len=1 name="getEntriesByType"
-- PerformanceObserverEntryList.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- PerformanceObserverEntryList.prototype[Symbol.toStringTag] data -- string
-- PerformanceResourceTiming [[Prototype]] class PerformanceEntry
-- PerformanceResourceTiming data w- function len=0 name="PerformanceResourceTiming"
-- PerformanceResourceTiming.prototype [[Prototype]] PerformanceEntry.prototype = PerformanceEntry.prototype
-- PerformanceResourceTiming.prototype data -- object PerformanceResourceTiming
-- PerformanceResourceTiming.prototype.connectEnd accessor get e
-- PerformanceResourceTiming.prototype.connectStart accessor get e
-- PerformanceResourceTiming.prototype.decodedBodySize accessor get e
-- PerformanceResourceTiming.prototype.deliveryType accessor get e
-- PerformanceResourceTiming.prototype.domainLookupEnd accessor get e
-- PerformanceResourceTiming.prototype.domainLookupStart accessor get e
-- PerformanceResourceTiming.prototype.duration accessor get -
-- PerformanceResourceTiming.prototype.encodedBodySize accessor get e
-- PerformanceResourceTiming.prototype.fetchStart accessor get e
-- PerformanceResourceTiming.prototype.initiatorType accessor get e
-- PerformanceResourceTiming.prototype.name accessor get -
-- PerformanceResourceTiming.prototype.nextHopProtocol accessor get e
-- PerformanceResourceTiming.prototype.redirectEnd accessor get e
-- PerformanceResourceTiming.prototype.redirectStart accessor get e
-- PerformanceResourceTiming.prototype.requestStart accessor get e
-- PerformanceResourceTiming.prototype.responseEnd accessor get e
-- PerformanceResourceTiming.prototype.responseStart accessor get e
-- PerformanceResourceTiming.prototype.responseStatus accessor get e
-- PerformanceResourceTiming.prototype.secureConnectionStart accessor get e
-- PerformanceResourceTiming.prototype.startTime accessor get -
-- PerformanceResourceTiming.prototype.toJSON data we function len=0 name="toJSON"
-- PerformanceResourceTiming.prototype.transferSize accessor get e
-- PerformanceResourceTiming.prototype.workerStart accessor get e
-- PerformanceResourceTiming.prototype[Symbol.toStringTag] data -- string
-- ReadableByteStreamController.prototype data -- object ReadableByteStreamController
-+ ReadableByteStreamController.prototype data w- object ReadableByteStreamController
-- ReadableByteStreamController.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
+- Performance.prototype.nodeTiming.[[Prototype]][Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- Performance.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- PerformanceEntry.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- PerformanceObserver.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- PerformanceObserverEntryList.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- ReadableByteStreamController.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - ReadableStream.prototype[Symbol.for(nodejs.stream.disturbed)] accessor get -
 - ReadableStream.prototype[Symbol.for(nodejs.stream.errored)] accessor get -
 - ReadableStream.prototype[Symbol.for(nodejs.stream.readable)] accessor get -
-- ReadableStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
+- ReadableStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - ReadableStreamBYOBReader.prototype.read [[Prototype]] AsyncFunction.prototype
-- ReadableStreamBYOBReader.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- ReadableStreamBYOBRequest.prototype data -- object ReadableStreamBYOBRequest
-+ ReadableStreamBYOBRequest.prototype data w- object ReadableStreamBYOBRequest
-- ReadableStreamBYOBRequest.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- ReadableStreamDefaultController.prototype data -- object ReadableStreamDefaultController
-+ ReadableStreamDefaultController.prototype data w- object ReadableStreamDefaultController
-- ReadableStreamDefaultController.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- ReadableStreamDefaultReader.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- Request data w- function len=1 name="Request"
-+ Request data w- function len=2 name="Request"
+- ReadableStreamBYOBReader.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- ReadableStreamBYOBRequest.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- ReadableStreamDefaultController.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- ReadableStreamDefaultReader.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - Request.prototype.attribute data -e undefined
-+ Request.prototype.cache accessor get -
-- Request.prototype.cache accessor get e
-+ Request.prototype.clone data w- function len=0 name="clone"
-- Request.prototype.clone data we function len=0 name="clone"
-+ Request.prototype.credentials accessor get -
-- Request.prototype.credentials accessor get e
-+ Request.prototype.destination accessor get -
-- Request.prototype.destination accessor get e
-+ Request.prototype.duplex accessor get -
-- Request.prototype.duplex accessor get e
-+ Request.prototype.headers accessor get -
-- Request.prototype.headers accessor get e
-+ Request.prototype.integrity accessor get -
-- Request.prototype.integrity accessor get e
-+ Request.prototype.isHistoryNavigation accessor get -
-- Request.prototype.isHistoryNavigation accessor get e
-+ Request.prototype.isReloadNavigation accessor get -
-- Request.prototype.isReloadNavigation accessor get e
-+ Request.prototype.keepalive accessor get -
-- Request.prototype.keepalive accessor get e
-+ Request.prototype.method accessor get -
-- Request.prototype.method accessor get e
-+ Request.prototype.mode accessor get -
-- Request.prototype.mode accessor get e
-+ Request.prototype.redirect accessor get -
-- Request.prototype.redirect accessor get e
-+ Request.prototype.referrer accessor get -
-- Request.prototype.referrer accessor get e
-+ Request.prototype.referrerPolicy accessor get -
-- Request.prototype.referrerPolicy accessor get e
-+ Request.prototype.signal accessor get -
-- Request.prototype.signal accessor get e
-+ Request.prototype.url accessor get -
-- Request.prototype.url accessor get e
-- Request.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- Response data w- function len=0 name="Response"
-+ Response data w- function len=2 name="Response"
-+ Response.error data w- function len=0 name="error"
-- Response.error data we function len=0 name="error"
-+ Response.json data w- function len=2 name="json"
-- Response.json data we function len=1 name="json"
-- Response.prototype.arrayBuffer data we function len=0 name="arrayBuffer"
-+ Response.prototype.arrayBuffer data we function len=0 name="arrayBuffer" = Request.prototype.arrayBuffer
-- Response.prototype.blob data we function len=0 name="blob"
-+ Response.prototype.blob data we function len=0 name="blob" = Request.prototype.blob
-- Response.prototype.bytes data we function len=0 name="bytes"
-+ Response.prototype.bytes data we function len=0 name="bytes" = Request.prototype.bytes
-+ Response.prototype.clone data w- function len=0 name="clone"
-- Response.prototype.clone data we function len=0 name="clone"
-- Response.prototype.formData data we function len=0 name="formData"
-+ Response.prototype.formData data we function len=0 name="formData" = Request.prototype.formData
-+ Response.prototype.headers accessor get -
-- Response.prototype.headers accessor get e
-- Response.prototype.json data we function len=0 name="json"
-+ Response.prototype.json data we function len=0 name="json" = Request.prototype.json
-+ Response.prototype.ok accessor get -
-- Response.prototype.ok accessor get e
-+ Response.prototype.redirected accessor get -
-- Response.prototype.redirected accessor get e
-+ Response.prototype.status accessor get -
-- Response.prototype.status accessor get e
-+ Response.prototype.statusText accessor get -
-- Response.prototype.statusText accessor get e
-- Response.prototype.text data we function len=0 name="text"
-+ Response.prototype.text data we function len=0 name="text" = Request.prototype.text
-+ Response.prototype.type accessor get -
-- Response.prototype.type accessor get e
-+ Response.prototype.url accessor get -
-- Response.prototype.url accessor get e
-- Response.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-+ Response.redirect data w- function len=2 name="redirect"
-- Response.redirect data we function len=1 name="redirect"
-- TextDecoder data w- function len=0 name="TextDecoder"
-+ TextDecoder data we function len=0 name="TextDecoder"
-- TextDecoder.prototype data -- object TextDecoder
-+ TextDecoder.prototype data we object Object
-- TextDecoder.prototype.decode data we function len=0 name="decode"
-+ TextDecoder.prototype.decode data we function len=1 name="decode"
-- TextDecoder.prototype.encoding accessor get e
-- TextDecoder.prototype.fatal accessor get e
-- TextDecoder.prototype.ignoreBOM accessor get e
-- TextDecoder.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- TextDecoder.prototype[Symbol.toStringTag] data -- string
-- TextDecoderStream.prototype data -- object Object
-+ TextDecoderStream.prototype data -- object TextDecoderStream
-- TextDecoderStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-+ TextDecoderStream.prototype[Symbol.toStringTag] data -- string
-- TextEncoder data w- function len=0 name="TextEncoder"
-+ TextEncoder data we function len=0 name="TextEncoder"
-- TextEncoder.prototype data -- object TextEncoder
-+ TextEncoder.prototype data we object Object
-- TextEncoder.prototype.encode data we function len=0 name="encode"
-+ TextEncoder.prototype.encode data we function len=1 name="encode"
-- TextEncoder.prototype.encoding accessor get e
-- TextEncoder.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- TextEncoder.prototype[Symbol.toStringTag] data -- string
-- TextEncoderStream.prototype data -- object Object
-+ TextEncoderStream.prototype data -- object TextEncoderStream
-- TextEncoderStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-+ TextEncoderStream.prototype[Symbol.toStringTag] data -- string
-- TransformStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- TransformStreamDefaultController.prototype data -- object TransformStreamDefaultController
-+ TransformStreamDefaultController.prototype data w- object TransformStreamDefaultController
-- TransformStreamDefaultController.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- URL data w- function len=1 name="URL"
-+ URL data we function len=1 name="URL"
-- URL.canParse data we function len=1 name="canParse"
-- URL.createObjectURL data we function len=1 name="createObjectURL"
-- URL.parse data we function len=1 name="parse"
+- Request.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- Response.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- TextDecoderStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- TextEncoder.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- TextEncoderStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- TransformStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- TransformStreamDefaultController.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- URL data w- function len=1
++ URL data we function len=1
+- URL.canParse data we function len=1
+- URL.createObjectURL data we function len=1
+- URL.parse data we function len=1
 - URL.prototype data -- object URL
 + URL.prototype data we object Object
 - URL.prototype.origin accessor get e
 + URL.prototype.origin accessor get set e
 - URL.prototype.searchParams accessor get e
 + URL.prototype.searchParams accessor get set e
-- URL.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
+- URL.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - URL.prototype[Symbol.toStringTag] data -- string
-- URL.revokeObjectURL data we function len=1 name="revokeObjectURL"
-- URLSearchParams data w- function len=0 name="URLSearchParams"
-+ URLSearchParams data we function len=0 name="URLSearchParams"
+- URL.revokeObjectURL data we function len=1
+- URLSearchParams data w- function len=0
++ URLSearchParams data we function len=0
 - URLSearchParams.prototype data -- object URLSearchParams
 + URLSearchParams.prototype data we object Object
 - URLSearchParams.prototype.size accessor get e
-- URLSearchParams.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
+- URLSearchParams.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - URLSearchParams.prototype[Symbol.iterator] data w- function len=0 name="entries" = URLSearchParams.prototype.entries
-+ URLSearchParams.prototype[Symbol.iterator] data we function len=0 name="[Symbol.iterator]"
++ URLSearchParams.prototype[Symbol.iterator] data we function len=0
 - URLSearchParams.prototype[Symbol.toStringTag] data -- string
-- WebSocket [[Prototype]] class EventTarget
-- WebSocket data w- function len=1 name="WebSocket"
-- WebSocket.CLOSED data -e number
-- WebSocket.CLOSING data -e number
-- WebSocket.CONNECTING data -e number
-- WebSocket.OPEN data -e number
-- WebSocket.prototype [[Prototype]] EventTarget.prototype = EventTarget.prototype
-- WebSocket.prototype data -- object WebSocket
-- WebSocket.prototype.CLOSED data -e number
-- WebSocket.prototype.CLOSING data -e number
-- WebSocket.prototype.CONNECTING data -e number
-- WebSocket.prototype.OPEN data -e number
-- WebSocket.prototype.binaryType accessor get set e
-- WebSocket.prototype.bufferedAmount accessor get e
-- WebSocket.prototype.close data we function len=0 name="close"
-- WebSocket.prototype.extensions accessor get e
-- WebSocket.prototype.onclose accessor get set e
-- WebSocket.prototype.onerror accessor get set e
-- WebSocket.prototype.onmessage accessor get set e
-- WebSocket.prototype.onopen accessor get set e
-- WebSocket.prototype.protocol accessor get e
-- WebSocket.prototype.readyState accessor get e
-- WebSocket.prototype.send data we function len=1 name="send"
-- WebSocket.prototype.url accessor get e
-- WebSocket.prototype[Symbol.toStringTag] data -- string
-- WritableStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- WritableStreamDefaultController.prototype data -- object WritableStreamDefaultController
-+ WritableStreamDefaultController.prototype data w- object WritableStreamDefaultController
-- WritableStreamDefaultController.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
-- WritableStreamDefaultWriter.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
+- WritableStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- WritableStreamDefaultController.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
+- WritableStreamDefaultWriter.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - [builtin] _http_common
 - [builtin] _stream_wrap
 - _http_common [module] object Object
 - _http_common.CRLF data we string
-- _http_common.HTTPParser data we function len=0 name="HTTPParser"
+- _http_common.HTTPParser data we function len=0
 - _http_common.chunkExpression data we object RegExp
 - _http_common.continueExpression data we object RegExp
-- _http_common.freeParser data we function len=3 name="freeParser"
-- _http_common.isLenient data we function len=0 name="isLenient"
+- _http_common.freeParser data we function len=3
+- _http_common.isLenient data we function len=0
 - _http_common.kIncomingMessage data we symbol
 - _http_common.methods data we object Array
 - _http_common.parsers data we object Object
-- _http_common.prepareError data we function len=3 name="prepareError"
-- _http_incoming.readStart data we function len=1 name="readStart"
-- _http_incoming.readStop data we function len=1 name="readStop"
+- _http_common.prepareError data we function len=3
+- _http_incoming.readStart data we function len=1
+- _http_incoming.readStop data we function len=1
 - _http_outgoing.kHighWaterMark data we symbol
 - _http_outgoing.kUniqueHeaders data we symbol
-- _http_outgoing.parseUniqueHeadersOption data we function len=1 name="parseUniqueHeadersOption"
-- _http_outgoing.validateHeaderName data we function len=0 name="wrappedFn" = http.validateHeaderName
-+ _http_outgoing.validateHeaderName data we function len=1 name="validateHeaderName" = http.validateHeaderName
-- _http_outgoing.validateHeaderValue data we function len=0 name="wrappedFn" = http.validateHeaderValue
-+ _http_outgoing.validateHeaderValue data we function len=2 name="validateHeaderValue" = http.validateHeaderValue
-- _http_server.httpServerPreClose data we function len=1 name="httpServerPreClose"
+- _http_outgoing.parseUniqueHeadersOption data we function len=1
+- _http_outgoing.validateHeaderName data we function len=0 = http.validateHeaderName
++ _http_outgoing.validateHeaderName data we function len=1 = http.validateHeaderName
+- _http_outgoing.validateHeaderValue data we function len=0 = http.validateHeaderValue
++ _http_outgoing.validateHeaderValue data we function len=2 = http.validateHeaderValue
+- _http_server.httpServerPreClose data we function len=1
 - _http_server.kConnectionsCheckingInterval data we symbol
 - _http_server.kServerResponse data we symbol
-- _http_server.setupConnectionsTracking data we function len=0 name="setupConnectionsTracking"
-- _http_server.storeHTTPOptions data we function len=1 name="storeHTTPOptions"
+- _http_server.setupConnectionsTracking data we function len=0
+- _http_server.storeHTTPOptions data we function len=1
 - _stream_wrap [[Prototype]] class Socket
 - _stream_wrap [module] function len=1 name="JSStreamSocket"
 - _stream_wrap.StreamWrap accessor get - -> function len=1 name="JSStreamSocket" = _stream_wrap
 - _stream_wrap.prototype data -- object Object
-+ _tls_common.SecureContext data we function len=1 name="SecureContext" = tls.SecureContext
-- _tls_common.SecureContext data we function len=4 name="SecureContext" = tls.SecureContext
-- _tls_common.translatePeerCertificate data we function len=1 name="translatePeerCertificate"
++ _tls_common.SecureContext data we function len=1 = tls.SecureContext
+- _tls_common.SecureContext data we function len=4 = tls.SecureContext
+- _tls_common.translatePeerCertificate data we function len=1
 - assert [module] function len=0 name="ok"
 + assert [module] function len=2 name="assert"
 - assert.AssertionError [[Prototype]] class Error
 - assert.AssertionError.prototype data -- object Object
 + assert.AssertionError.prototype data w- object Object
 + assert.AssertionError.prototype.name data w- string
-- assert.AssertionError.prototype.toString data w- function len=0 name="toString"
+- assert.AssertionError.prototype.toString data w- function len=0
 + assert.AssertionError.prototype.toString data we function len=0 name=""
-- assert.AssertionError.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2 name="[nodejs.util.inspect.custom]"
+- assert.AssertionError.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - assert.CallTracker [[Prototype]] class CallTracker
 - assert.CallTracker data we function len=0 name="deprecated"
 - assert.CallTracker.prototype data w- object Object
-- assert.CallTracker.prototype.calls data w- function len=1 name="calls"
-- assert.CallTracker.prototype.getCalls data w- function len=1 name="getCalls"
-- assert.CallTracker.prototype.report data w- function len=0 name="report"
-- assert.CallTracker.prototype.reset data w- function len=1 name="reset"
-- assert.CallTracker.prototype.verify data w- function len=0 name="verify"
-- assert.doesNotMatch data we function len=3 name="doesNotMatch"
+- assert.CallTracker.prototype.calls data w- function len=1
+- assert.CallTracker.prototype.getCalls data w- function len=1
+- assert.CallTracker.prototype.report data w- function len=0
+- assert.CallTracker.prototype.reset data w- function len=1
+- assert.CallTracker.prototype.verify data w- function len=0
+- assert.doesNotMatch data we function len=3
 + assert.doesNotMatch data we function len=3 name="f"
 - assert.doesNotReject [[Prototype]] AsyncFunction.prototype
-- assert.doesNotReject data we function len=1 name="doesNotReject"
-+ assert.doesNotReject data we function len=3 name="doesNotReject"
-- assert.doesNotThrow data we function len=1 name="doesNotThrow"
-+ assert.doesNotThrow data we function len=3 name="doesNotThrow"
+- assert.doesNotReject data we function len=1
++ assert.doesNotReject data we function len=3
+- assert.doesNotThrow data we function len=1
++ assert.doesNotThrow data we function len=3
 + assert.fail data we function len=1 name="failFn"
-- assert.fail data we function len=5 name="fail"
+- assert.fail data we function len=5
+- assert.match data we function len=3
 + assert.match data we function len=3 name="f"
-- assert.match data we function len=3 name="match"
-- assert.ok data we function len=0 name="ok" = assert
-+ assert.ok data we function len=2 name="ok"
-- assert.partialDeepStrictEqual data we function len=3 name="partialDeepStrictEqual"
+- assert.ok data we function len=0 = assert
++ assert.ok data we function len=2
+- assert.partialDeepStrictEqual data we function len=3
 - assert.rejects [[Prototype]] AsyncFunction.prototype
-- assert.rejects data we function len=1 name="rejects"
-+ assert.rejects data we function len=3 name="rejects"
-- assert.strict data we function len=0 name="strict" = assert/strict
-+ assert.strict data we function len=2 name="strict" = assert/strict
-- assert.throws data we function len=1 name="throws"
-+ assert.throws data we function len=3 name="throws"
+- assert.rejects data we function len=1
++ assert.rejects data we function len=3
+- assert.strict data we function len=0 = assert/strict
++ assert.strict data we function len=2 = assert/strict
+- assert.throws data we function len=1
++ assert.throws data we function len=3
 - assert/strict [module] function len=0 name="strict"
 + assert/strict [module] function len=2 name="strict"
 - assert/strict.CallTracker data we function len=0 name="deprecated" = assert.CallTracker
-- assert/strict.doesNotMatch data we function len=3 name="doesNotMatch" = assert.doesNotMatch
+- assert/strict.doesNotMatch data we function len=3 = assert.doesNotMatch
 + assert/strict.doesNotMatch data we function len=3 name="f" = assert.doesNotMatch
-- assert/strict.doesNotReject data we function len=1 name="doesNotReject" = assert.doesNotReject
-+ assert/strict.doesNotReject data we function len=3 name="doesNotReject" = assert.doesNotReject
-- assert/strict.doesNotThrow data we function len=1 name="doesNotThrow" = assert.doesNotThrow
-+ assert/strict.doesNotThrow data we function len=3 name="doesNotThrow" = assert.doesNotThrow
+- assert/strict.doesNotReject data we function len=1 = assert.doesNotReject
++ assert/strict.doesNotReject data we function len=3 = assert.doesNotReject
+- assert/strict.doesNotThrow data we function len=1 = assert.doesNotThrow
++ assert/strict.doesNotThrow data we function len=3 = assert.doesNotThrow
 + assert/strict.fail data we function len=1 name="failFn" = assert.fail
-- assert/strict.fail data we function len=5 name="fail" = assert.fail
+- assert/strict.fail data we function len=5 = assert.fail
+- assert/strict.match data we function len=3 = assert.match
 + assert/strict.match data we function len=3 name="f" = assert.match
-- assert/strict.match data we function len=3 name="match" = assert.match
-- assert/strict.ok data we function len=0 name="ok" = assert
-+ assert/strict.ok data we function len=2 name="ok" = assert.ok
-- assert/strict.partialDeepStrictEqual data we function len=3 name="partialDeepStrictEqual" = assert.partialDeepStrictEqual
-- assert/strict.rejects data we function len=1 name="rejects" = assert.rejects
-+ assert/strict.rejects data we function len=3 name="rejects" = assert.rejects
-- assert/strict.strict data we function len=0 name="strict" = assert/strict
-+ assert/strict.strict data we function len=2 name="strict" = assert/strict
-- assert/strict.throws data we function len=1 name="throws" = assert.throws
-+ assert/strict.throws data we function len=3 name="throws" = assert.throws
-- async_hooks.AsyncLocalStorage accessor get e -> function len=0 name="AsyncLocalStorage"
-+ async_hooks.AsyncLocalStorage data we function len=0 name="AsyncLocalStorage"
-- async_hooks.AsyncResource data we function len=1 name="AsyncResource"
-+ async_hooks.AsyncResource data we function len=2 name="AsyncResource"
-+ atob data w- function len=1 name="atob"
-- atob data we function len=1 name="atob"
-+ btoa data w- function len=1 name="btoa"
-- btoa data we function len=1 name="btoa"
-+ buffer.Blob accessor get e -> function len=2 name="Blob" = Blob
-- buffer.Blob data we function len=0 name="Blob" = Blob
-+ buffer.File accessor get e -> function len=3 name="File" = File
-- buffer.File data we function len=2 name="File" = File
+- assert/strict.ok data we function len=0 = assert
++ assert/strict.ok data we function len=2 = assert.ok
+- assert/strict.partialDeepStrictEqual data we function len=3 = assert.partialDeepStrictEqual
+- assert/strict.rejects data we function len=1 = assert.rejects
++ assert/strict.rejects data we function len=3 = assert.rejects
+- assert/strict.strict data we function len=0 = assert/strict
++ assert/strict.strict data we function len=2 = assert/strict
+- assert/strict.throws data we function len=1 = assert.throws
++ assert/strict.throws data we function len=3 = assert.throws
+- async_hooks.AsyncLocalStorage accessor get e -> function len=0
++ async_hooks.AsyncLocalStorage data we function len=0
+- async_hooks.AsyncResource data we function len=1
++ async_hooks.AsyncResource data we function len=2
++ buffer.Blob accessor get e -> function len=0 = Blob
+- buffer.Blob data we function len=0 = Blob
++ buffer.File accessor get e -> function len=2 = File
+- buffer.File data we function len=2 = File
 - buffer.INSPECT_MAX_BYTES accessor get set e -> number
 + buffer.INSPECT_MAX_BYTES data we number
 - buffer.SlowBuffer [[Prototype]] class Uint8Array
@@ -673,17 +211,17 @@
 - buffer.SlowBuffer.prototype data w- object Object
 - buffer.constants data -e object Object
 + buffer.constants data we object Object
-- buffer.resolveObjectURL accessor get set e -> function len=1 name="resolveObjectURL"
-+ child_process.ChildProcess.prototype.disconnect data we function len=0 name="disconnect"
-+ child_process.ChildProcess.prototype.send data we function len=4 name="send"
-+ clearInterval data w- function len=1 name="clearInterval"
-- clearInterval data we function len=1 name="clearInterval"
-+ clearTimeout data w- function len=1 name="clearTimeout"
-- clearTimeout data we function len=1 name="clearTimeout"
-- cluster.[[Prototype]].addListener data we function len=2 name="addListener"
+- buffer.resolveObjectURL accessor get set e -> function len=1
++ child_process.ChildProcess.prototype.disconnect data we function len=0
++ child_process.ChildProcess.prototype.send data we function len=4
++ clearInterval data w- function len=1
+- clearInterval data we function len=1
++ clearTimeout data w- function len=1
+- clearTimeout data we function len=1
+- cluster.[[Prototype]].addListener data we function len=2
 + cluster.[[Prototype]].addListener data we function len=2 name="addListener_"
-- cluster.[[Prototype]].emit data we function len=0 name="emit"
-+ cluster.[[Prototype]].emit data we function len=1 name="emit"
+- cluster.[[Prototype]].emit data we function len=0
++ cluster.[[Prototype]].emit data we function len=1
 - cluster.[[Prototype]].on data we function len=2 name="addListener" = cluster.[[Prototype]].addListener
 + cluster.[[Prototype]].on data we function len=2 name="addListener_" = cluster.[[Prototype]].addListener
 - console [[Prototype]] ?
@@ -691,127 +229,89 @@
 - console [module] object console = console
 + console data w- object Object
 - console data w- object console
-- console.Console.prototype.count data we function len=0 name="count"
-+ console.Console.prototype.count data we function len=1 name="count"
-- console.Console.prototype.countReset data we function len=0 name="countReset"
-+ console.Console.prototype.countReset data we function len=1 name="countReset"
-+ console.Console.prototype.debug data we function len=0 name="debug"
-- console.Console.prototype.debug data we function len=0 name="log"
-+ console.Console.prototype.dirxml data we function len=0 name="dirxml"
-- console.Console.prototype.dirxml data we function len=0 name="log" = console.Console.prototype.debug
-+ console.Console.prototype.error data we function len=0 name="error"
-- console.Console.prototype.error data we function len=0 name="warn"
-- console.Console.prototype.groupCollapsed data we function len=0 name="group" = console.Console.prototype.group
-+ console.Console.prototype.groupCollapsed data we function len=0 name="groupCollapsed"
-+ console.Console.prototype.info data we function len=0 name="info"
-- console.Console.prototype.info data we function len=0 name="log" = console.Console.prototype.debug
-+ console.Console.prototype.log data we function len=0 name="log"
-- console.Console.prototype.log data we function len=0 name="log" = console.Console.prototype.debug
-- console.Console.prototype.time data we function len=0 name="time"
-+ console.Console.prototype.time data we function len=1 name="time"
-- console.Console.prototype.timeEnd data we function len=0 name="timeEnd"
-+ console.Console.prototype.timeEnd data we function len=1 name="timeEnd"
-- console.Console.prototype.timeLog data we function len=0 name="timeLog"
-+ console.Console.prototype.timeLog data we function len=1 name="timeLog"
-+ console.Console.prototype.warn data we function len=0 name="warn"
-- console.Console.prototype.warn data we function len=0 name="warn" = console.Console.prototype.error
-+ console.assert data we function len=0 name="assert"
-- console.assert data we function len=1 name="assert"
-+ console.debug data we function len=0 name="debug"
++ console.assert data we function len=0
+- console.assert data we function len=1
++ console.debug data we function len=0
 - console.debug data we function len=0 name="log"
-+ console.dir data we function len=1 name="dir"
-- console.dir data we function len=2 name="dir"
-+ console.dirxml data we function len=0 name="dirxml"
++ console.dir data we function len=1
+- console.dir data we function len=2
++ console.dirxml data we function len=0
 - console.dirxml data we function len=0 name="log"
-+ console.error data we function len=0 name="error"
++ console.error data we function len=0
 - console.error data we function len=0 name="warn"
++ console.groupCollapsed data we function len=0
 - console.groupCollapsed data we function len=0 name="group"
-+ console.groupCollapsed data we function len=0 name="groupCollapsed"
-+ console.info data we function len=0 name="info"
++ console.info data we function len=0
 - console.info data we function len=0 name="log"
-+ console.table data we function len=1 name="table"
-- console.table data we function len=2 name="table"
++ console.table data we function len=1
+- console.table data we function len=2
 - console[Symbol.toStringTag] data -- string
 - crypto accessor get e -> object Crypto
 + crypto data we object Crypto
 - dgram.Socket.prototype[Symbol.asyncDispose] [[Prototype]] AsyncFunction.prototype
 - domain.Domain.prototype data -- object Object
 + domain.Domain.prototype data w- object Object
++ domain.Domain.prototype.add data we function len=1
 - domain.Domain.prototype.add data we function len=1 name=""
-+ domain.Domain.prototype.add data we function len=1 name="add"
++ domain.Domain.prototype.bind data we function len=1
 - domain.Domain.prototype.bind data we function len=1 name=""
-+ domain.Domain.prototype.bind data we function len=1 name="bind"
++ domain.Domain.prototype.enter data we function len=0
 - domain.Domain.prototype.enter data we function len=0 name=""
-+ domain.Domain.prototype.enter data we function len=0 name="enter"
++ domain.Domain.prototype.exit data we function len=0
 - domain.Domain.prototype.exit data we function len=0 name=""
-+ domain.Domain.prototype.exit data we function len=0 name="exit"
++ domain.Domain.prototype.intercept data we function len=1
 - domain.Domain.prototype.intercept data we function len=1 name=""
-+ domain.Domain.prototype.intercept data we function len=1 name="intercept"
++ domain.Domain.prototype.remove data we function len=1
 - domain.Domain.prototype.remove data we function len=1 name=""
-+ domain.Domain.prototype.remove data we function len=1 name="remove"
++ domain.Domain.prototype.run data we function len=1
 - domain.Domain.prototype.run data we function len=1 name=""
-+ domain.Domain.prototype.run data we function len=1 name="run"
 + domain.active accessor get set e -> null
 - domain.active data we null
-+ domain.create data we function len=0 name="create"
++ domain.create data we function len=0
 - domain.create data we function len=0 name="createDomain"
+- domain.createDomain data we function len=0 = domain.create
 + domain.createDomain data we function len=0 name="create" = domain.create
-- domain.createDomain data we function len=0 name="createDomain" = domain.create
++ events.init data we function len=1
 - events.init data we function len=1 name=""
-+ events.init data we function len=1 name="init"
-+ fetch data w- function len=1 name="fetch"
-- fetch data we function len=1 name="fetch"
-- fs.Dir.prototype.processReadResult data w- function len=2 name="processReadResult"
-- fs.Dir.prototype.readSyncRecursive data w- function len=1 name="readSyncRecursive"
-+ fs.Dir.prototype[Symbol.asyncDispose] data w- function len=0 name="[Symbol.asyncDispose]"
-+ fs.Dir.prototype[Symbol.dispose] data w- function len=0 name="[Symbol.dispose]"
+- fs.Dir.prototype.processReadResult data w- function len=2
+- fs.Dir.prototype.readSyncRecursive data w- function len=1
++ fs.Dir.prototype[Symbol.asyncDispose] data w- function len=0
++ fs.Dir.prototype[Symbol.dispose] data w- function len=0
 - global data we object global = globalThis
 + globalThis data w- object Object = globalThis
 - globalThis data w- object global = globalThis
 + globalThis[Symbol.for(kataan.cjs)] data -- object Object
-+ globalThis[Symbol.for(kataan.cjs)].builtin data we function len=1 name="builtin"
-+ globalThis[Symbol.for(kataan.cjs)].createRequire data we function len=1 name="createRequire"
-+ globalThis[Symbol.for(kataan.cjs)].evalGlobals data we function len=1 name="evalGlobals"
-+ globalThis[Symbol.for(kataan.cjs)].load data we function len=1 name="load"
-+ globalThis[Symbol.for(kataan.cjs)].runEval data we function len=1 name="runEval"
-+ globalThis[Symbol.for(kataan.cjs)].runMain data we function len=1 name="runMain"
-+ globalThis[Symbol.for(kataan.messaging)] data -- object Object
-+ globalThis[Symbol.for(kataan.messaging)].isPort data we function len=1 name="isPort"
-+ globalThis[Symbol.for(kataan.messaging)].isUntransferable data we function len=1 name="isUntransferable"
-+ globalThis[Symbol.for(kataan.messaging)].makePort data we function len=1 name="makePort"
-+ globalThis[Symbol.for(kataan.messaging)].markUntransferable data we function len=1 name="markUntransferable"
-+ globalThis[Symbol.for(kataan.messaging)].nodeStyle data we function len=1 name="nodeStyle"
-+ globalThis[Symbol.for(kataan.messaging)].portId data we function len=1 name="portId"
-+ globalThis[Symbol.for(kataan.messaging)].receive data we function len=1 name="receive"
++ globalThis[Symbol.for(kataan.cjs)].builtin data we function len=1
++ globalThis[Symbol.for(kataan.cjs)].createRequire data we function len=1
++ globalThis[Symbol.for(kataan.cjs)].evalGlobals data we function len=1
++ globalThis[Symbol.for(kataan.cjs)].load data we function len=1
++ globalThis[Symbol.for(kataan.cjs)].runEval data we function len=1
++ globalThis[Symbol.for(kataan.cjs)].runMain data we function len=1
 - globalThis[Symbol.toStringTag] data -- string
-- http.MessageEvent accessor get e -> function len=1 name="MessageEvent" = MessageEvent
-+ http.MessageEvent accessor get e -> function len=2 name="MessageEvent" = MessageEvent
 + http.OutgoingMessage.prototype.writable accessor get -
-- http.WebSocket accessor get e -> function len=1 name="WebSocket" = WebSocket
+- http.WebSocket accessor get e -> function len=1 = WebSocket
 + http.globalAgent.domain data w- null
-- http.validateHeaderName data we function len=0 name="wrappedFn"
-+ http.validateHeaderName data we function len=1 name="validateHeaderName"
+- http.validateHeaderName data we function len=0
++ http.validateHeaderName data we function len=1
 - http.validateHeaderName.withoutStackTrace data we function len=2 name=""
-- http.validateHeaderValue data we function len=0 name="wrappedFn"
-+ http.validateHeaderValue data we function len=2 name="validateHeaderValue"
+- http.validateHeaderValue data we function len=0
++ http.validateHeaderValue data we function len=2
 - http.validateHeaderValue.withoutStackTrace data we function len=2 name=""
-+ http2.Http2ServerResponse.prototype.setHeaders data w- function len=1 name="setHeaders"
-- module.createRequire data we function len=1 name="createRequire"
-+ module.createRequire data we function len=1 name="createRequire" = globalThis[Symbol.for(kataan.cjs)].createRequire
++ http2.Http2ServerResponse.prototype.setHeaders data w- function len=1
+- module.createRequire data we function len=1
++ module.createRequire data we function len=1 = globalThis[Symbol.for(kataan.cjs)].createRequire
 - module.prototype.require.main data we object Object = process.mainModule
-- module.stripTypeScriptTypes data we function len=1 name="stripTypeScriptTypes"
-+ module.stripTypeScriptTypes data we function len=2 name="stripTypeScriptTypes"
-- navigator [[Prototype]] Navigator.prototype = Navigator.prototype
-- navigator accessor get e -> object Object
+- module.stripTypeScriptTypes data we function len=1
++ module.stripTypeScriptTypes data we function len=2
 - net.Server.prototype[Symbol.asyncDispose] [[Prototype]] AsyncFunction.prototype
 - net.Socket.prototype._writev data we function len=2 name=""
-+ net.Socket.prototype.emit data we function len=1 name="emit"
++ net.Socket.prototype.emit data we function len=1
 - node:sea [module] object Object
 + node:sea [require throws]
-- node:sea.getAsset data we function len=2 name="getAsset"
-- node:sea.getAssetAsBlob data we function len=2 name="getAssetAsBlob"
-- node:sea.getRawAsset data we function len=1 name="getRawAsset"
-- node:sea.isSea data we function len=0 name="isSea"
+- node:sea.getAsset data we function len=2
+- node:sea.getAssetAsBlob data we function len=2
+- node:sea.getRawAsset data we function len=1
+- node:sea.isSea data we function len=0
 + node:test [module] function len=0 name="f"
 - node:test [module] function len=3 name="test"
 + node:test.after data we function len=1 name=""
@@ -838,37 +338,37 @@
 - node:test.mock [[Prototype]] MockTracker.prototype
 - node:test.mock accessor get e -> object Object
 + node:test.mock data we object Object
-- node:test.mock.[[Prototype]].fn data w- function len=0 name="fn"
-- node:test.mock.[[Prototype]].getter data w- function len=2 name="getter"
-- node:test.mock.[[Prototype]].method data w- function len=2 name="method"
-- node:test.mock.[[Prototype]].reset data w- function len=0 name="reset"
-- node:test.mock.[[Prototype]].restoreAll data w- function len=0 name="restoreAll"
-- node:test.mock.[[Prototype]].setter data w- function len=2 name="setter"
+- node:test.mock.[[Prototype]].fn data w- function len=0
+- node:test.mock.[[Prototype]].getter data w- function len=2
+- node:test.mock.[[Prototype]].method data w- function len=2
+- node:test.mock.[[Prototype]].reset data w- function len=0
+- node:test.mock.[[Prototype]].restoreAll data w- function len=0
+- node:test.mock.[[Prototype]].setter data w- function len=2
 - node:test.mock.[[Prototype]].timers accessor get -
-+ node:test.mock.fn data we function len=2 name="fn"
-+ node:test.mock.method data we function len=3 name="method"
-+ node:test.mock.reset data we function len=0 name="reset"
-+ node:test.mock.restoreAll data we function len=0 name="restoreAll"
++ node:test.mock.fn data we function len=2
++ node:test.mock.method data we function len=3
++ node:test.mock.reset data we function len=0
++ node:test.mock.restoreAll data we function len=0
 + node:test.only data we function len=0 name=""
 - node:test.only data we function len=3 name=""
+- node:test.run data we function len=0
 + node:test.run data we function len=0 name=""
-- node:test.run data we function len=0 name="run"
 + node:test.skip data we function len=0 name=""
 - node:test.skip data we function len=3 name=""
 - node:test.snapshot [[Prototype]] null
 - node:test.snapshot accessor get e -> object Object
-- node:test.snapshot.setDefaultSnapshotSerializers data we function len=1 name="setDefaultSnapshotSerializers"
-- node:test.snapshot.setResolveSnapshotPath data we function len=1 name="setResolveSnapshotPath"
+- node:test.snapshot.setDefaultSnapshotSerializers data we function len=1
+- node:test.snapshot.setResolveSnapshotPath data we function len=1
 + node:test.suite data we function len=0 name="f" = node:test.describe
 - node:test.suite data we function len=3 name="test" = node:test.describe
 + node:test.test data we function len=0 name="f" = node:test
-- node:test.test data we function len=3 name="test" = node:test
+- node:test.test data we function len=3 = node:test
 + node:test.todo data we function len=0 name=""
 - node:test.todo data we function len=3 name=""
 - node:test/reporters [module] object Object
 + node:test/reporters [require throws]
 - node:test/reporters.dot [[Prototype]] AsyncGeneratorFunction.prototype
-- node:test/reporters.dot accessor get e -> function len=1 name="dot"
+- node:test/reporters.dot accessor get e -> function len=1
 - node:test/reporters.dot.prototype [[Prototype]] ? = AsyncGenerator.prototype
 - node:test/reporters.dot.prototype data w- object AsyncGenerator
 - node:test/reporters.junit [[Prototype]] AsyncGeneratorFunction.prototype
@@ -878,7 +378,7 @@
 - node:test/reporters.lcov [[Prototype]] LcovReporter.prototype
 - node:test/reporters.lcov accessor get e -> object Object
 - node:test/reporters.lcov.[[Prototype]] [[Prototype]] Transform.prototype = stream.Transform.prototype
-- node:test/reporters.lcov.[[Prototype]]._transform data w- function len=3 name="_transform"
+- node:test/reporters.lcov.[[Prototype]]._transform data w- function len=3
 - node:test/reporters.lcov.allowHalfOpen data we boolean
 - node:test/reporters.lcov.domain data w- null
 - node:test/reporters.spec data -e function len=0 name="value"
@@ -889,169 +389,31 @@
 - os [module] object Object
 + os [module] object Object = os
 + os data we object Object
-+ os.availableParallelism data we function len=0 name="availableParallelism"
-- os.availableParallelism data we function len=0 name="getAvailableParallelism"
-+ os.freemem data we function len=0 name="freemem"
-- os.freemem data we function len=0 name="getFreeMem"
-+ os.homedir data we function len=0 name="homedir"
-- os.homedir data we function len=0 name="wrappedFn"
-- os.homedir.withoutStackTrace data we function len=0 name="checkError"
-+ os.hostname data we function len=0 name="hostname"
-- os.hostname data we function len=0 name="wrappedFn"
-- os.hostname.withoutStackTrace data we function len=0 name="checkError"
-- os.machine data we function len=0 name="getMachine"
-+ os.machine data we function len=0 name="machine"
-- os.release data we function len=0 name="getOSRelease"
-+ os.release data we function len=0 name="release"
-- os.totalmem data we function len=0 name="getTotalMem"
-+ os.totalmem data we function len=0 name="totalmem"
-- os.type data we function len=0 name="getOSType"
-+ os.type data we function len=0 name="type"
-+ os.uptime data we function len=0 name="uptime"
-- os.uptime data we function len=0 name="wrappedFn"
-- os.uptime.withoutStackTrace data we function len=0 name="checkError"
-- os.version data we function len=0 name="getOSVersion"
-+ os.version data we function len=0 name="version"
-- path.posix.format data we function len=1 name="bound _format"
-+ path.posix.format data we function len=1 name="format"
-- path.posix.join data we function len=0 name="join"
-+ path.posix.join data we function len=2 name="join"
-- path.posix.matchesGlob data we function len=2 name="matchesGlob"
-- path.posix.resolve data we function len=0 name="resolve"
-+ path.posix.resolve data we function len=2 name="resolve"
-- path.win32.format data we function len=1 name="bound _format"
-+ path.win32.format data we function len=1 name="format"
-- path.win32.join data we function len=0 name="join"
-+ path.win32.join data we function len=2 name="join"
-- path.win32.matchesGlob data we function len=2 name="matchesGlob"
-- path.win32.resolve data we function len=0 name="resolve"
-+ path.win32.resolve data we function len=2 name="resolve"
-+ perf_hooks.Performance data we function len=0 name="Performance"
-- perf_hooks.Performance data we function len=0 name="Performance" = Performance
-+ perf_hooks.Performance.prototype data w- object Performance = performance.[[Prototype]]
-- perf_hooks.PerformanceEntry data we function len=0 name="PerformanceEntry" = PerformanceEntry
-+ perf_hooks.PerformanceEntry data we function len=1 name="PerformanceEntry"
-+ perf_hooks.PerformanceEntry.prototype data -- object Object
-+ perf_hooks.PerformanceEntry.prototype.duration accessor get -
-+ perf_hooks.PerformanceEntry.prototype.entryType accessor get -
-+ perf_hooks.PerformanceEntry.prototype.name accessor get -
-+ perf_hooks.PerformanceEntry.prototype.startTime accessor get -
-+ perf_hooks.PerformanceEntry.prototype.toJSON data w- function len=0 name="toJSON"
-+ perf_hooks.PerformanceMark [[Prototype]] class PerformanceEntry
-- perf_hooks.PerformanceMark data we function len=1 name="PerformanceMark" = PerformanceMark
-+ perf_hooks.PerformanceMark data we function len=2 name="PerformanceMark"
-+ perf_hooks.PerformanceMark.prototype [[Prototype]] PerformanceEntry.prototype = perf_hooks.PerformanceEntry.prototype
-+ perf_hooks.PerformanceMark.prototype data -- object Object
-+ perf_hooks.PerformanceMark.prototype.detail accessor get -
-+ perf_hooks.PerformanceMark.prototype.toJSON data w- function len=0 name="toJSON"
-+ perf_hooks.PerformanceMeasure [[Prototype]] class PerformanceEntry
-- perf_hooks.PerformanceMeasure data we function len=0 name="PerformanceMeasure" = PerformanceMeasure
-+ perf_hooks.PerformanceMeasure data we function len=1 name="PerformanceMeasure"
-+ perf_hooks.PerformanceMeasure.prototype [[Prototype]] PerformanceEntry.prototype = perf_hooks.PerformanceEntry.prototype
-+ perf_hooks.PerformanceMeasure.prototype data -- object Object
-+ perf_hooks.PerformanceMeasure.prototype.detail accessor get -
-+ perf_hooks.PerformanceMeasure.prototype.toJSON data w- function len=0 name="toJSON"
-+ perf_hooks.PerformanceObserver data we function len=1 name="PerformanceObserver"
-- perf_hooks.PerformanceObserver data we function len=1 name="PerformanceObserver" = PerformanceObserver
-+ perf_hooks.PerformanceObserver.prototype data -- object Object
-+ perf_hooks.PerformanceObserver.prototype.disconnect data w- function len=0 name="disconnect"
-+ perf_hooks.PerformanceObserver.prototype.observe data w- function len=1 name="observe"
-+ perf_hooks.PerformanceObserver.prototype.takeRecords data w- function len=0 name="takeRecords"
-+ perf_hooks.PerformanceObserver.supportedEntryTypes [[Prototype]] Array.prototype = Array.prototype
-+ perf_hooks.PerformanceObserver.supportedEntryTypes accessor get - -> object Array
-+ perf_hooks.PerformanceObserver.supportedEntryTypes.length data -- number
-- perf_hooks.PerformanceObserverEntryList data we function len=0 name="PerformanceObserverEntryList" = PerformanceObserverEntryList
-+ perf_hooks.PerformanceObserverEntryList data we function len=2 name="PerformanceObserverEntryList"
-+ perf_hooks.PerformanceObserverEntryList.prototype data -- object Object
-+ perf_hooks.PerformanceObserverEntryList.prototype.getEntries data w- function len=0 name="getEntries"
-+ perf_hooks.PerformanceObserverEntryList.prototype.getEntriesByName data w- function len=2 name="getEntriesByName"
-+ perf_hooks.PerformanceObserverEntryList.prototype.getEntriesByType data w- function len=1 name="getEntriesByType"
-+ perf_hooks.PerformanceResourceTiming [[Prototype]] class PerformanceEntry
-- perf_hooks.PerformanceResourceTiming data we function len=0 name="PerformanceResourceTiming" = PerformanceResourceTiming
-+ perf_hooks.PerformanceResourceTiming data we function len=1 name="PerformanceResourceTiming"
-+ perf_hooks.PerformanceResourceTiming.prototype [[Prototype]] PerformanceEntry.prototype = perf_hooks.PerformanceEntry.prototype
-+ perf_hooks.PerformanceResourceTiming.prototype data -- object Object
-- perf_hooks.constants data -e object Object
-+ perf_hooks.constants data we object Object
-- perf_hooks.constants.NODE_PERFORMANCE_ENTRY_TYPE_DNS data -- number
-- perf_hooks.constants.NODE_PERFORMANCE_ENTRY_TYPE_GC data -- number
-- perf_hooks.constants.NODE_PERFORMANCE_ENTRY_TYPE_HTTP data -- number
-- perf_hooks.constants.NODE_PERFORMANCE_ENTRY_TYPE_HTTP2 data -- number
-- perf_hooks.constants.NODE_PERFORMANCE_ENTRY_TYPE_NET data -- number
-- perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_ALL_AVAILABLE_GARBAGE data -e number
-+ perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_ALL_AVAILABLE_GARBAGE data we number
-- perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_ALL_EXTERNAL_MEMORY data -e number
-+ perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_ALL_EXTERNAL_MEMORY data we number
-- perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_CONSTRUCT_RETAINED data -e number
-+ perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_CONSTRUCT_RETAINED data we number
-- perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_FORCED data -e number
-+ perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_FORCED data we number
-- perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_NO data -e number
-+ perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_NO data we number
-- perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_SCHEDULE_IDLE data -e number
-+ perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_SCHEDULE_IDLE data we number
-- perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_SYNCHRONOUS_PHANTOM_PROCESSING data -e number
-+ perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_SYNCHRONOUS_PHANTOM_PROCESSING data we number
-- perf_hooks.constants.NODE_PERFORMANCE_GC_INCREMENTAL data -e number
-+ perf_hooks.constants.NODE_PERFORMANCE_GC_INCREMENTAL data we number
-- perf_hooks.constants.NODE_PERFORMANCE_GC_MAJOR data -e number
-+ perf_hooks.constants.NODE_PERFORMANCE_GC_MAJOR data we number
-- perf_hooks.constants.NODE_PERFORMANCE_GC_MINOR data -e number
-+ perf_hooks.constants.NODE_PERFORMANCE_GC_MINOR data we number
-- perf_hooks.constants.NODE_PERFORMANCE_GC_WEAKCB data -e number
-+ perf_hooks.constants.NODE_PERFORMANCE_GC_WEAKCB data we number
-- perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_BOOTSTRAP_COMPLETE data -- number
-- perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_ENVIRONMENT data -- number
-- perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_LOOP_EXIT data -- number
-- perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_LOOP_START data -- number
-- perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_NODE_START data -- number
-- perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN data -- number
-- perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN_TIMESTAMP data -- number
-- perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_V8_START data -- number
-- perf_hooks.createHistogram data we function len=0 name="createHistogram"
-+ perf_hooks.createHistogram data we function len=1 name="createHistogram"
-- perf_hooks.monitorEventLoopDelay data we function len=0 name="monitorEventLoopDelay"
-+ perf_hooks.monitorEventLoopDelay data we function len=1 name="monitorEventLoopDelay"
-+ performance [[Prototype]] Performance.prototype
-- performance [[Prototype]] Performance.prototype = Performance.prototype
-+ performance data we object Object
-- performance data we object Performance
-+ performance.[[Prototype]].clearMarks data we function len=1 name="clearMarks"
-+ performance.[[Prototype]].clearMeasures data we function len=1 name="clearMeasures"
-+ performance.[[Prototype]].clearResourceTimings data we function len=0 name="clearResourceTimings"
-+ performance.[[Prototype]].eventLoopUtilization data we function len=2 name="eventLoopUtilization"
-+ performance.[[Prototype]].getEntries data we function len=0 name="getEntries"
-+ performance.[[Prototype]].getEntriesByName data we function len=2 name="getEntriesByName"
-+ performance.[[Prototype]].getEntriesByType data we function len=1 name="getEntriesByType"
-+ performance.[[Prototype]].mark data we function len=2 name="mark"
-+ performance.[[Prototype]].markResourceTiming data we function len=0 name="markResourceTiming"
-+ performance.[[Prototype]].measure data we function len=3 name="measure"
-+ performance.[[Prototype]].nodeTiming accessor get e
-+ performance.[[Prototype]].now data we function len=0 name="now_"
-+ performance.[[Prototype]].onresourcetimingbufferfull data we null
-+ performance.[[Prototype]].setResourceTimingBufferSize data we function len=0 name="setResourceTimingBufferSize"
-+ performance.[[Prototype]].timeOrigin accessor get e
-+ performance.[[Prototype]].timerify data we function len=2 name="timerify"
-+ performance.[[Prototype]].toJSON data we function len=0 name="toJSON"
-+ performance.[[Prototype]][Symbol.toStringTag] data -- string
+- os.homedir.withoutStackTrace data we function len=0
+- os.hostname.withoutStackTrace data we function len=0
+- os.uptime.withoutStackTrace data we function len=0
+- path.posix.join data we function len=0
++ path.posix.join data we function len=2
+- path.posix.matchesGlob data we function len=2
+- path.posix.resolve data we function len=0
++ path.posix.resolve data we function len=2
+- path.win32.join data we function len=0
++ path.win32.join data we function len=2
+- path.win32.matchesGlob data we function len=2
+- path.win32.resolve data we function len=0
++ path.win32.resolve data we function len=2
 - process.assert [[Prototype]] class assert
++ process.chdir data we function len=1
 - process.chdir data we function len=1 name=""
-+ process.chdir data we function len=1 name="chdir"
-+ process.cwd data we function len=0 name="cwd"
-- process.cwd data we function len=0 name="wrappedCwd"
-+ process.hrtime.bigint data we function len=0 name="bigint"
-- process.hrtime.bigint data we function len=0 name="hrtimeBigInt"
-- process.loadEnvFile data we function len=0 name="loadEnvFile"
-+ process.loadEnvFile data we function len=1 name="loadEnvFile"
+- process.loadEnvFile data we function len=0
++ process.loadEnvFile data we function len=1
 - process.mainModule [[Prototype]] ? = module.prototype
 + process.mainModule [[Prototype]] Module.prototype = module.prototype
 - process.moduleLoadList data -e object Array
-- process.reallyExit data we function len=0 name="reallyExit"
-+ process.reallyExit data we function len=1 name="reallyExit"
+- process.reallyExit data we function len=0
++ process.reallyExit data we function len=1
++ process.setUncaughtExceptionCaptureCallback data we function len=1
 - process.setUncaughtExceptionCaptureCallback data we function len=1 name=""
-+ process.setUncaughtExceptionCaptureCallback data we function len=1 name="setUncaughtExceptionCaptureCallback"
-+ process.umask data we function len=1 name="umask"
-- process.umask data we function len=1 name="wrappedUmask"
 + process[Symbol.for(kataan.domainCapture)] data -- function len=1 name="value"
 + process[Symbol.for(kataan.domainRejection)] data -- function len=2 name="value"
 + process[Symbol.for(kataan.exit)] data -- function len=0 name="value"
@@ -1064,43 +426,41 @@
 - querystring.decode data we function len=4 name="parse"
 + querystring.encode data we function len=3 name="stringify"
 - querystring.encode data we function len=4 name="stringify"
-+ querystring.escape data we function len=1 name="escape"
-- querystring.escape data we function len=1 name="qsEscape"
-+ querystring.parse data we function len=3 name="parse" = querystring.decode
-- querystring.parse data we function len=4 name="parse" = querystring.decode
-+ querystring.stringify data we function len=3 name="stringify" = querystring.encode
-- querystring.stringify data we function len=4 name="stringify" = querystring.encode
-+ querystring.unescape data we function len=1 name="unescape"
-- querystring.unescape data we function len=2 name="qsUnescape"
-- querystring.unescapeBuffer data we function len=2 name="unescapeBuffer"
-+ queueMicrotask data w- function len=1 name="queueMicrotask"
-- queueMicrotask data we function len=1 name="queueMicrotask"
++ querystring.parse data we function len=3 = querystring.decode
+- querystring.parse data we function len=4 = querystring.decode
++ querystring.stringify data we function len=3 = querystring.encode
+- querystring.stringify data we function len=4 = querystring.encode
++ querystring.unescape data we function len=1
+- querystring.unescape data we function len=2
+- querystring.unescapeBuffer data we function len=2
++ queueMicrotask data w- function len=1
+- queueMicrotask data we function len=1
 + readline.Interface.prototype.[[Prototype]][Symbol.dispose] data w- function len=0 name=""
-- repl.REPLServer.prototype.close data we function len=0 name="close"
+- repl.REPLServer.prototype.close data we function len=0
 - repl.REPLServer.prototype.complete data we function len=0 name=""
-+ repl.REPLServer.prototype.complete data we function len=2 name="complete"
++ repl.REPLServer.prototype.complete data we function len=2
 - repl.REPLServer.prototype.completeOnEditorMode data we function len=1 name=""
++ repl.REPLServer.prototype.createContext data we function len=0
 - repl.REPLServer.prototype.createContext data we function len=0 name=""
-+ repl.REPLServer.prototype.createContext data we function len=0 name="createContext"
++ repl.REPLServer.prototype.defineCommand data we function len=2
 - repl.REPLServer.prototype.defineCommand data we function len=2 name=""
-+ repl.REPLServer.prototype.defineCommand data we function len=2 name="defineCommand"
++ repl.REPLServer.prototype.displayPrompt data we function len=1
 - repl.REPLServer.prototype.displayPrompt data we function len=1 name=""
-+ repl.REPLServer.prototype.displayPrompt data we function len=1 name="displayPrompt"
-+ repl.REPLServer.prototype.parseREPLKeyword data we function len=2 name="parseREPLKeyword"
++ repl.REPLServer.prototype.parseREPLKeyword data we function len=2
 - repl.REPLServer.prototype.resetContext data we function len=0 name=""
-+ repl.REPLServer.prototype.resetContext data we function len=1 name="resetContext"
-+ repl.REPLServer.prototype.write data we function len=2 name="write"
++ repl.REPLServer.prototype.resetContext data we function len=1
++ repl.REPLServer.prototype.write data we function len=2
 + repl.Recoverable.prototype data -- object Object
 - repl.Recoverable.prototype data w- object Object
 - repl.builtinModules accessor get set e -> object Array
 + repl.builtinModules data we object Array
-+ require data we function len=1 name="require"
-+ setImmediate data we function len=1 name="setImmediate"
-- setImmediate data we function len=4 name="setImmediate"
-+ setInterval data w- function len=2 name="setInterval"
-- setInterval data we function len=5 name="setInterval"
-+ setTimeout data w- function len=2 name="setTimeout"
-- setTimeout data we function len=5 name="setTimeout"
++ require data we function len=1
++ setImmediate data we function len=1
+- setImmediate data we function len=4
++ setInterval data w- function len=2
+- setInterval data we function len=5
++ setTimeout data w- function len=2
+- setTimeout data we function len=5
 - stream.Readable.ReadableState.prototype.autoDestroy accessor get set -
 - stream.Readable.ReadableState.prototype.closeEmitted accessor get set -
 - stream.Readable.ReadableState.prototype.closed accessor get set -
@@ -1161,37 +521,37 @@
 + stream.Writable.prototype[Symbol.asyncDispose] data w- function len=0 name=""
 - stream.Writable.prototype[Symbol.asyncDispose] data we function len=0 name=""
 + stream.Writable.prototype[Symbol.for(nodejs.asyncDispose)] data we function len=0 name=""
-+ structuredClone data w- function len=1 name="structuredClone"
-- structuredClone data we function len=2 name="structuredClone"
++ structuredClone data w- function len=1
+- structuredClone data we function len=2
 - timers.active [[Prototype]] class active
 - timers.active data we function len=0 name="deprecated"
 - timers.enroll [[Prototype]] class enroll
 - timers.enroll data we function len=0 name="deprecated"
 - timers.promises accessor get e -> object Object = timers/promises
 + timers.promises data we object Object = timers/promises
-+ timers.setImmediate data we function len=1 name="setImmediate" = setImmediate
-- timers.setImmediate data we function len=4 name="setImmediate" = setImmediate
-+ timers.setInterval data we function len=2 name="setInterval" = setInterval
-- timers.setInterval data we function len=5 name="setInterval" = setInterval
-+ timers.setTimeout data we function len=2 name="setTimeout" = setTimeout
-- timers.setTimeout data we function len=5 name="setTimeout" = setTimeout
++ timers.setImmediate data we function len=1 = setImmediate
+- timers.setImmediate data we function len=4 = setImmediate
++ timers.setInterval data we function len=2 = setInterval
+- timers.setInterval data we function len=5 = setInterval
++ timers.setTimeout data we function len=2 = setTimeout
+- timers.setTimeout data we function len=5 = setTimeout
 - timers.unenroll [[Prototype]] class unenroll
 - timers.unenroll data we function len=0 name="deprecated"
 - timers/promises.scheduler [[Prototype]] Scheduler.prototype
-- timers/promises.scheduler.[[Prototype]].wait data w- function len=2 name="wait"
-- timers/promises.scheduler.[[Prototype]].yield data w- function len=0 name="yield"
-+ timers/promises.scheduler.wait data we function len=2 name="wait"
+- timers/promises.scheduler.[[Prototype]].wait data w- function len=2
+- timers/promises.scheduler.[[Prototype]].yield data w- function len=0
++ timers/promises.scheduler.wait data we function len=2
 + timers/promises.scheduler.yield data we function len=0 name="yield_"
-- timers/promises.setImmediate data we function len=1 name="setImmediate" = setImmediate[Symbol.for(nodejs.util.promisify.custom)]
-+ timers/promises.setImmediate data we function len=2 name="setImmediate"
+- timers/promises.setImmediate data we function len=1 = setImmediate[Symbol.for(nodejs.util.promisify.custom)]
++ timers/promises.setImmediate data we function len=2
 - timers/promises.setInterval [[Prototype]] AsyncGeneratorFunction.prototype
-- timers/promises.setInterval data we function len=2 name="setInterval"
+- timers/promises.setInterval data we function len=2
 - timers/promises.setInterval.prototype [[Prototype]] ? = AsyncGenerator.prototype
 - timers/promises.setInterval.prototype data w- object AsyncGenerator
-- timers/promises.setTimeout data we function len=2 name="setTimeout" = setTimeout[Symbol.for(nodejs.util.promisify.custom)]
-+ timers/promises.setTimeout data we function len=3 name="setTimeout"
-+ tls.SecureContext data we function len=1 name="SecureContext"
-- tls.SecureContext data we function len=4 name="SecureContext"
+- timers/promises.setTimeout data we function len=2 = setTimeout[Symbol.for(nodejs.util.promisify.custom)]
++ timers/promises.setTimeout data we function len=3
++ tls.SecureContext data we function len=1
+- tls.SecureContext data we function len=4
 - tls.Server.prototype.setOptions [[Prototype]] class ?
 + tls.Server.prototype.setOptions data we function len=0 name=""
 - tls.Server.prototype.setOptions data we function len=0 name="deprecated"
@@ -1205,7 +565,7 @@
 + tls.TLSSocket.prototype.setNoDelay data we function len=0 name=""
 + tls.TLSSocket.prototype.unref data we function len=0 name=""
 - tls.createSecurePair [[Prototype]] class createSecurePair
-+ tls.createSecurePair data we function len=0 name="createSecurePair"
++ tls.createSecurePair data we function len=0
 - tls.createSecurePair data we function len=0 name="deprecated"
 + tty.ReadStream [[Prototype]] class Readable
 - tty.ReadStream [[Prototype]] class Socket
@@ -1220,72 +580,44 @@
 + util data we object Object
 - v8.Deserializer.prototype data -- object Object
 + v8.Deserializer.prototype data w- object Object
-- v8.Deserializer.prototype.readValue data we function len=0 name="readValue"
+- v8.Deserializer.prototype.readValue data we function len=0
 + v8.Deserializer.prototype.readValue data we function len=0 name="readValue_"
-- v8.Deserializer.prototype.transferArrayBuffer data we function len=0 name="transferArrayBuffer"
-+ v8.Deserializer.prototype.transferArrayBuffer data we function len=2 name="transferArrayBuffer"
+- v8.Deserializer.prototype.transferArrayBuffer data we function len=0
++ v8.Deserializer.prototype.transferArrayBuffer data we function len=2
 - v8.Serializer.prototype data -- object Object
 + v8.Serializer.prototype data w- object Object
-- v8.Serializer.prototype.transferArrayBuffer data we function len=0 name="transferArrayBuffer"
-+ v8.Serializer.prototype.transferArrayBuffer data we function len=2 name="transferArrayBuffer"
-- v8.Serializer.prototype.writeDouble data we function len=0 name="writeDouble"
-+ v8.Serializer.prototype.writeDouble data we function len=1 name="writeDouble"
-- v8.Serializer.prototype.writeRawBytes data we function len=0 name="writeRawBytes"
-+ v8.Serializer.prototype.writeRawBytes data we function len=1 name="writeRawBytes"
-- v8.Serializer.prototype.writeUint32 data we function len=0 name="writeUint32"
-+ v8.Serializer.prototype.writeUint32 data we function len=1 name="writeUint32"
-- v8.Serializer.prototype.writeUint64 data we function len=0 name="writeUint64"
-+ v8.Serializer.prototype.writeUint64 data we function len=2 name="writeUint64"
-- v8.Serializer.prototype.writeValue data we function len=0 name="writeValue"
+- v8.Serializer.prototype.transferArrayBuffer data we function len=0
++ v8.Serializer.prototype.transferArrayBuffer data we function len=2
+- v8.Serializer.prototype.writeDouble data we function len=0
++ v8.Serializer.prototype.writeDouble data we function len=1
+- v8.Serializer.prototype.writeRawBytes data we function len=0
++ v8.Serializer.prototype.writeRawBytes data we function len=1
+- v8.Serializer.prototype.writeUint32 data we function len=0
++ v8.Serializer.prototype.writeUint32 data we function len=1
+- v8.Serializer.prototype.writeUint64 data we function len=0
++ v8.Serializer.prototype.writeUint64 data we function len=2
+- v8.Serializer.prototype.writeValue data we function len=0
 + v8.Serializer.prototype.writeValue data we function len=1 name="writeValue_"
-- v8.promiseHooks.createHook data we function len=0 name="createHook"
-+ v8.promiseHooks.createHook data we function len=1 name="createHook"
-- vm.Script data we function len=1 name="Script"
-+ vm.Script data we function len=2 name="Script"
-+ vm.Script.prototype.[[Prototype]].createCachedData data w- function len=0 name="createCachedData"
-- vm.Script.prototype.[[Prototype]].createCachedData data we function len=0 name="createCachedData"
-- vm.Script.prototype.[[Prototype]].runInContext data we function len=0 name="runInContext"
-- vm.compileFunction data we function len=2 name="compileFunction"
-+ vm.compileFunction data we function len=3 name="compileFunction"
-- vm.createContext data we function len=0 name="createContext"
-+ vm.createContext data we function len=2 name="createContext"
-- vm.measureMemory data we function len=0 name="measureMemory"
-+ vm.measureMemory data we function len=1 name="measureMemory"
-- wasi.WASI data we function len=0 name="WASI"
-+ wasi.WASI data we function len=1 name="WASI"
+- v8.promiseHooks.createHook data we function len=0
++ v8.promiseHooks.createHook data we function len=1
+- vm.Script data we function len=1
++ vm.Script data we function len=2
++ vm.Script.prototype.[[Prototype]].createCachedData data w- function len=0
+- vm.Script.prototype.[[Prototype]].createCachedData data we function len=0
+- vm.Script.prototype.[[Prototype]].runInContext data we function len=0
+- vm.compileFunction data we function len=2
++ vm.compileFunction data we function len=3
+- vm.createContext data we function len=0
++ vm.createContext data we function len=2
+- vm.measureMemory data we function len=0
++ vm.measureMemory data we function len=1
+- wasi.WASI data we function len=0
++ wasi.WASI data we function len=1
 - wasi.WASI.prototype data -- object Object
 + wasi.WASI.prototype data w- object Object
-- wasi.WASI.prototype.getImportObject data w- function len=0 name="getImportObject"
-+ wasi.WASI.prototype.getImportObject data we function len=0 name="getImportObject"
-- wasi.WASI.prototype.initialize data w- function len=1 name="initialize"
-+ wasi.WASI.prototype.initialize data we function len=1 name="initialize"
-- wasi.WASI.prototype.start data w- function len=1 name="start"
-+ wasi.WASI.prototype.start data we function len=1 name="start"
-+ worker_threads.BroadcastChannel accessor get e -> function len=1 name="BroadcastChannel" = BroadcastChannel
-- worker_threads.BroadcastChannel data we function len=1 name="BroadcastChannel" = BroadcastChannel
-+ worker_threads.MessageChannel accessor get e -> function len=0 name="MessageChannel" = MessageChannel
-- worker_threads.MessageChannel data we function len=0 name="MessageChannel" = MessageChannel
-+ worker_threads.MessagePort accessor get e -> function len=0 name="MessagePort" = MessagePort
-- worker_threads.MessagePort data we function len=0 name="MessagePort" = MessagePort
-- worker_threads.Worker data we function len=1 name="Worker"
-+ worker_threads.Worker data we function len=2 name="Worker"
-- worker_threads.Worker.prototype data -- object Object
-+ worker_threads.Worker.prototype data w- object Object
-- worker_threads.Worker.prototype.getHeapSnapshot data w- function len=1 name="getHeapSnapshot"
-- worker_threads.Worker.prototype.postMessage data w- function len=0 name="postMessage"
-+ worker_threads.Worker.prototype.postMessage data we function len=2 name="postMessage"
-- worker_threads.Worker.prototype.ref data w- function len=0 name="ref"
-+ worker_threads.Worker.prototype.ref data we function len=0 name="ref"
-- worker_threads.Worker.prototype.resourceLimits accessor get -
-- worker_threads.Worker.prototype.stderr accessor get -
-- worker_threads.Worker.prototype.stdin accessor get -
-- worker_threads.Worker.prototype.stdout accessor get -
-- worker_threads.Worker.prototype.terminate data w- function len=1 name="terminate"
-+ worker_threads.Worker.prototype.terminate data we function len=1 name="terminate"
-- worker_threads.Worker.prototype.threadId accessor get -
-- worker_threads.Worker.prototype.unref data w- function len=0 name="unref"
-+ worker_threads.Worker.prototype.unref data we function len=0 name="unref"
-- worker_threads.markAsUncloneable data we function len=1 name="markAsUncloneable"
-- worker_threads.moveMessagePortToContext data we function len=0 name="moveMessagePortToContext"
-- worker_threads.postMessageToThread [[Prototype]] AsyncFunction.prototype
-- worker_threads.postMessageToThread data we function len=4 name="postMessageToThread"
+- wasi.WASI.prototype.getImportObject data w- function len=0
++ wasi.WASI.prototype.getImportObject data we function len=0
+- wasi.WASI.prototype.initialize data w- function len=1
++ wasi.WASI.prototype.initialize data we function len=1
+- wasi.WASI.prototype.start data w- function len=1
++ wasi.WASI.prototype.start data we function len=1

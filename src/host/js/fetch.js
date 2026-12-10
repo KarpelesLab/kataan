@@ -19,6 +19,58 @@
   function tag(cls, name) {
     Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
   }
+  // WebIDL members are enumerable: the own string-keyed members of `obj`
+  // but `constructor` (and a class's own `prototype` / `length` / `name`).
+  function idl(obj) {
+    var keys = Object.getOwnPropertyNames(obj);
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (k === 'constructor') continue;
+      if (typeof obj === 'function' && (k === 'prototype' || k === 'length' || k === 'name')) continue;
+      var d = Object.getOwnPropertyDescriptor(obj, k);
+      d.enumerable = true;
+      Object.defineProperty(obj, k, d);
+    }
+  }
+  function setLength(fn, n) {
+    Object.defineProperty(fn, 'length', { value: n, configurable: true });
+  }
+  // The pair iterators of FormData / Headers (`<Name> Iterator` objects over
+  // a snapshot of the entries).
+  var ITER = new WeakMap();
+  var IteratorProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+  function pairIterator(name) {
+    var proto = Object.create(IteratorProto);
+    Object.defineProperty(proto, 'next', {
+      value: function next() {
+        var st = ITER.get(this);
+        if (!st || st.proto !== proto) throw new TypeError('next method called on incompatible receiver');
+        if (st.i >= st.list.length) return { value: undefined, done: true };
+        var e = st.list[st.i++];
+        return { value: st.kind === 0 ? [e[0], e[1]] : st.kind === 1 ? e[0] : e[1], done: false };
+      }, writable: true, enumerable: true, configurable: true
+    });
+    Object.defineProperty(proto, Symbol.toStringTag, { value: name + ' Iterator', configurable: true });
+    return function (list, kind) {
+      var it = Object.create(proto);
+      ITER.set(it, { proto: proto, list: list, kind: kind, i: 0 });
+      return it;
+    };
+  }
+  function iterable(cls, name, entries) {
+    var make = pairIterator(name);
+    var methods = {
+      entries: function entries() { return make(entries_(this), 0); },
+      keys: function keys() { return make(entries_(this), 1); },
+      values: function values() { return make(entries_(this), 2); }
+    };
+    function entries_(self) { return entries(self); }
+    Object.keys(methods).forEach(function (k) {
+      Object.defineProperty(cls.prototype, k, { value: methods[k], writable: true, configurable: true });
+    });
+    Object.defineProperty(cls.prototype, Symbol.iterator,
+      { value: methods.entries, writable: true, configurable: true });
+  }
   function isObject(v) {
     return (typeof v === 'object' && v !== null) || typeof v === 'function';
   }
@@ -150,6 +202,9 @@
       bytes() { return Promise.resolve(BLOB.get(this).bytes.slice()); }
       stream() { return streamOf(BLOB.get(this).bytes.slice()); }
     };
+    setLength(Blob, 0);
+    setLength(Blob.prototype.slice, 0);
+    idl(Blob.prototype);
     tag(Blob, 'Blob');
     define('Blob', Blob);
     // The structured clone of a Blob (or File: as in Node, the clone is a
@@ -177,6 +232,8 @@
       get name() { return BLOB.get(this).name; }
       get lastModified() { return BLOB.get(this).lastModified; }
     };
+    setLength(File, 2);
+    idl(File.prototype);
     tag(File, 'File');
     define('File', File);
   }
@@ -250,11 +307,16 @@
         var l = FORM.get(this).slice();
         for (var i = 0; i < l.length; i++) cb.call(thisArg, l[i][1], l[i][0], this);
       }
-      *entries() { var l = FORM.get(this).slice(); for (var i = 0; i < l.length; i++) yield [l[i][0], l[i][1]]; }
-      *keys() { var l = FORM.get(this).slice(); for (var i = 0; i < l.length; i++) yield l[i][0]; }
-      *values() { var l = FORM.get(this).slice(); for (var i = 0; i < l.length; i++) yield l[i][1]; }
     };
-    FormData.prototype[Symbol.iterator] = FormData.prototype.entries;
+    iterable(FormData, 'FormData', function (fd) {
+      var l = FORM.get(fd);
+      if (!l) throw new TypeError('Illegal invocation');
+      return l.slice();
+    });
+    setLength(FormData.prototype.append, 2);
+    setLength(FormData.prototype.set, 2);
+    setLength(FormData.prototype.forEach, 1);
+    idl(FormData.prototype);
     tag(FormData, 'FormData');
     define('FormData', FormData);
   }
@@ -455,11 +517,11 @@
       var e = sortedEntries(headersState(this));
       for (var i = 0; i < e.length; i++) cb.call(thisArg, e[i][1], e[i][0], this);
     }
-    *entries() { var e = sortedEntries(headersState(this)); for (var i = 0; i < e.length; i++) yield e[i]; }
-    *keys() { var e = sortedEntries(headersState(this)); for (var i = 0; i < e.length; i++) yield e[i][0]; }
-    *values() { var e = sortedEntries(headersState(this)); for (var i = 0; i < e.length; i++) yield e[i][1]; }
   }
-  Headers.prototype[Symbol.iterator] = Headers.prototype.entries;
+  iterable(Headers, 'Headers', function (h) { return sortedEntries(headersState(h)); });
+  setLength(Headers, 0);
+  setLength(Headers.prototype.forEach, 1);
+  idl(Headers.prototype);
   tag(Headers, 'Headers');
   function makeHeaders(list, guard) {
     var h = new Headers();
@@ -546,7 +608,8 @@
   function mimeEssence(t) {
     return t ? t.split(';')[0].trim().toLowerCase() : '';
   }
-  var bodyMixin = {
+  // (A fresh set of functions for each class that mixes it in.)
+  function bodyMixin() { return {
     get body() { return getBody(bodyState(this)); },
     get bodyUsed() { return isUsed(bodyState(this)); },
     arrayBuffer: function () {
@@ -582,11 +645,12 @@
         throw new TypeError('Content-Type was not one of "multipart/form-data" or "application/x-www-form-urlencoded".');
       });
     }
-  };
+  }; }
   function mixBody(cls) {
-    var names = Object.getOwnPropertyNames(bodyMixin);
+    var mixin = bodyMixin();
+    var names = Object.getOwnPropertyNames(mixin);
     for (var i = 0; i < names.length; i++) {
-      var d = Object.getOwnPropertyDescriptor(bodyMixin, names[i]);
+      var d = Object.getOwnPropertyDescriptor(mixin, names[i]);
       d.enumerable = true;
       Object.defineProperty(cls.prototype, names[i], d);
     }
@@ -786,6 +850,8 @@
     }
   }
   mixBody(Request);
+  setLength(Request, 1);
+  idl(Request.prototype);
   tag(Request, 'Request');
 
   // ---------------------------------------------------------------------
@@ -871,6 +937,11 @@
     }
   }
   mixBody(Response);
+  setLength(Response, 0);
+  setLength(Response.json, 1);
+  setLength(Response.redirect, 1);
+  idl(Response);
+  idl(Response.prototype);
   tag(Response, 'Response');
 
   // ---------------------------------------------------------------------
@@ -1214,4 +1285,8 @@
   define('Request', Request);
   define('Response', Response);
   define('fetch', fetch);
+  // (Unlike the classes, `fetch` is an enumerable global, as in Node.)
+  if (Object.getOwnPropertyDescriptor(g, 'fetch').value === fetch) {
+    Object.defineProperty(g, 'fetch', { enumerable: true });
+  }
 })

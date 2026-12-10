@@ -18,6 +18,21 @@
   function tag(cls, name) {
     Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
   }
+  // WebIDL members are enumerable: the named own members of `proto` (all
+  // but `constructor` when `names` is absent).
+  function idl(proto, names) {
+    var keys = names || Object.getOwnPropertyNames(proto);
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i] === 'constructor') continue;
+      var d = Object.getOwnPropertyDescriptor(proto, keys[i]);
+      if (!d) continue;
+      d.enumerable = true;
+      Object.defineProperty(proto, keys[i], d);
+    }
+  }
+  function setLength(fn, n) {
+    Object.defineProperty(fn, 'length', { value: n, configurable: true });
+  }
   function domError(msg, name) {
     return new g.DOMException(msg, name);
   }
@@ -55,7 +70,6 @@
     get isTrusted() { return ev(this).trusted; }
     get timeStamp() { return ev(this).timeStamp; }
     get returnValue() { return !ev(this).defaultPrevented; }
-    set returnValue(v) { if (!v) this.preventDefault(); }
     get cancelBubble() { return ev(this).stop; }
     set cancelBubble(v) { if (v) ev(this).stop = true; }
     composedPath() {
@@ -68,13 +82,36 @@
     }
     stopPropagation() { ev(this).stop = true; }
     stopImmediatePropagation() { var s = ev(this); s.stop = true; s.stopNow = true; }
+    // (Legacy: re-initializes an event that is not being dispatched.)
+    initEvent(type, bubbles, cancelable) {
+      if (arguments.length === 0) throw new TypeError('The "type" argument must be specified');
+      var s = ev(this);
+      if (s.dispatching) return;
+      s.type = String(type);
+      s.bubbles = !!bubbles;
+      s.cancelable = !!cancelable;
+    }
   }
+  setLength(Event, 1);
+  setLength(Event.prototype.initEvent, 1);
   var PHASES = ['NONE', 'CAPTURING_PHASE', 'AT_TARGET', 'BUBBLING_PHASE'];
   for (var pi = 0; pi < PHASES.length; pi++) {
     Object.defineProperty(Event, PHASES[pi], { value: pi, enumerable: true });
-    Object.defineProperty(Event.prototype, PHASES[pi], { value: pi, enumerable: true });
   }
+  idl(Event.prototype);
   tag(Event, 'Event');
+
+  class CustomEvent extends Event {
+    constructor(type, init) {
+      if (arguments.length === 0) throw new TypeError('The "type" argument must be specified');
+      super(type, init);
+      ev(this).detail = init == null || init.detail === undefined ? null : init.detail;
+    }
+    get detail() { return ev(this).detail; }
+  }
+  setLength(CustomEvent, 1);
+  idl(CustomEvent.prototype);
+  tag(CustomEvent, 'CustomEvent');
 
   class MessageEvent extends Event {
     constructor(type, init) {
@@ -93,14 +130,33 @@
     get lastEventId() { return ev(this).lastEventId; }
     get source() { return ev(this).source; }
     get ports() { return ev(this).ports; }
+    // (Legacy.)
+    initMessageEvent(type, bubbles, cancelable, data, origin, lastEventId, source, ports) {
+      if (arguments.length === 0) throw new TypeError('The "type" argument must be specified');
+      var s = ev(this);
+      if (s.dispatching) return;
+      this.initEvent(type, bubbles, cancelable);
+      s.data = data === undefined ? null : data;
+      s.origin = origin === undefined ? '' : String(origin);
+      s.lastEventId = lastEventId === undefined ? '' : String(lastEventId);
+      s.source = source === undefined ? null : source;
+      s.ports = Object.freeze(ports === undefined ? [] : Array.from(ports));
+    }
   }
+  setLength(MessageEvent, 1);
+  setLength(MessageEvent.prototype.initMessageEvent, 1);
+  idl(MessageEvent.prototype);
   tag(MessageEvent, 'MessageEvent');
 
   // ---------------------------------------------------------- EventTarget
   var LISTENERS = new WeakMap();
-  // Subclass hooks: called with (target, type, count) after a listener is
-  // added or removed.
-  var kAdded = Symbol('added'), kRemoved = Symbol('removed');
+  // Subclass hooks: told (target, type, +1 / -1) after a listener is added
+  // or removed (ports and channels count their message listeners).
+  function listenersChanged(t, type, delta) {
+    if (type !== 'message' && type !== 'messageerror') return;
+    if (PORT.has(t)) portListeners(t, delta);
+    else if (BC.has(t)) bcListeners(t, delta);
+  }
   function listOf(t, type, make) {
     var m = LISTENERS.get(t);
     if (!m) {
@@ -127,7 +183,7 @@
     if (i < 0) return;
     entry.removed = true;
     l.splice(i, 1);
-    if (typeof t[kRemoved] === 'function') t[kRemoved](type, l.length);
+    listenersChanged(t, type, -1);
   }
   class EventTarget {
     constructor() { LISTENERS.set(this, new Map()); }
@@ -150,7 +206,7 @@
         var self = this;
         o.signal.addEventListener('abort', function () { removeEntry(self, type, entry); }, { once: true });
       }
-      if (typeof this[kAdded] === 'function') this[kAdded](type, l.length);
+      listenersChanged(this, type, 1);
     }
     removeEventListener(type, callback, options) {
       var o = flatten(options);
@@ -193,7 +249,12 @@
       return !s.defaultPrevented;
     }
   }
+  setLength(EventTarget.prototype.addEventListener, 2);
+  setLength(EventTarget.prototype.removeEventListener, 2);
+  idl(EventTarget.prototype);
   tag(EventTarget, 'EventTarget');
+  Object.defineProperty(EventTarget, Symbol.for('nodejs.event_target'),
+    { value: true, writable: true, enumerable: true, configurable: true });
   // A listener's throw is reported, not propagated (as an uncaught
   // exception, after the dispatch).
   function reportError(err) {
@@ -219,45 +280,67 @@
     });
   }
 
-  // Node's EventEmitter-style methods on an EventTarget (NodeEventTarget):
-  // a `message` listener gets the message itself.
+  // Node's EventEmitter-style methods on an EventTarget (NodeEventTarget,
+  // MessagePort's base): a `message` listener gets the message itself.
   var EMITTED = new WeakMap();
-  function nodeStyle(proto) {
-    function wrap(self, type, fn, once) {
-      var m = EMITTED.get(self);
-      if (!m) { m = []; EMITTED.set(self, m); }
-      var w = function (e) {
-        if (once) self.off(type, fn);
-        var arg = (type === 'message' || type === 'messageerror') && e instanceof MessageEvent ? e.data : e;
-        return fn.call(self, arg);
-      };
-      m.push({ type: type, fn: fn, w: w });
-      return w;
-    }
-    proto.on = proto.addListener = function on(type, fn) {
-      this.addEventListener(type, wrap(this, String(type), fn, false));
-      return this;
+  function wrap(self, type, fn, once) {
+    var m = EMITTED.get(self);
+    if (!m) { m = []; EMITTED.set(self, m); }
+    var w = function (e) {
+      if (once) self.off(type, fn);
+      var arg = (type === 'message' || type === 'messageerror') && e instanceof MessageEvent ? e.data : e;
+      return fn.call(self, arg);
     };
-    proto.once = function once(type, fn) {
-      this.addEventListener(type, wrap(this, String(type), fn, true));
-      return this;
-    };
-    proto.off = proto.removeListener = function off(type, fn) {
-      var m = EMITTED.get(this);
-      type = String(type);
-      if (m) {
-        for (var i = 0; i < m.length; i++) {
-          if (m[i].type === type && m[i].fn === fn) {
-            var w = m[i].w;
-            m.splice(i, 1);
-            this.removeEventListener(type, w);
-            break;
-          }
+    m.push({ type: type, fn: fn, w: w });
+    return w;
+  }
+  function offImpl(self, type, fn) {
+    var m = EMITTED.get(self);
+    type = String(type);
+    if (m) {
+      for (var i = 0; i < m.length; i++) {
+        if (m[i].type === type && m[i].fn === fn) {
+          var w = m[i].w;
+          m.splice(i, 1);
+          self.removeEventListener(type, w);
+          break;
         }
       }
+    }
+    return self;
+  }
+  class NodeEventTarget extends EventTarget {
+    setMaxListeners(n) { return this; }
+    getMaxListeners() { return Infinity; }
+    eventNames() {
+      var m = LISTENERS.get(this);
+      var out = [];
+      if (m) m.forEach(function (l, k) { if (l.length) out.push(k); });
+      return out;
+    }
+    listenerCount(type) {
+      var l = listOf(this, String(type), false);
+      return l ? l.length : 0;
+    }
+    off(type, listener, options) { return offImpl(this, type, listener); }
+    removeListener(type, listener, options) { return offImpl(this, type, listener); }
+    on(type, listener) {
+      this.addEventListener(type, wrap(this, String(type), listener, false));
       return this;
-    };
-    proto.removeAllListeners = function removeAllListeners(type) {
+    }
+    addListener(type, listener) {
+      this.addEventListener(type, wrap(this, String(type), listener, false));
+      return this;
+    }
+    emit(type, arg) {
+      var e = arg instanceof Event ? arg : new MessageEvent(String(type), { data: arg });
+      return this.dispatchEvent(e);
+    }
+    once(type, listener) {
+      this.addEventListener(type, wrap(this, String(type), listener, true));
+      return this;
+    }
+    removeAllListeners(type) {
       var m = LISTENERS.get(this);
       if (!m) return this;
       var types = type === undefined ? Array.from(m.keys()) : [String(type)];
@@ -268,38 +351,21 @@
       var em = EMITTED.get(this);
       if (em) EMITTED.set(this, em.filter(function (x) { return type !== undefined && x.type !== String(type); }));
       return this;
-    };
-    proto.emit = function emit(type, arg) {
-      var e = arg instanceof Event ? arg : new MessageEvent(String(type), { data: arg });
-      return this.dispatchEvent(e);
-    };
-    proto.listenerCount = function listenerCount(type) {
-      var l = listOf(this, String(type), false);
-      return l ? l.length : 0;
-    };
-    proto.eventNames = function eventNames() {
-      var m = LISTENERS.get(this);
-      var out = [];
-      if (m) m.forEach(function (l, k) { if (l.length) out.push(k); });
-      return out;
-    };
-    proto.setMaxListeners = function setMaxListeners() { return this; };
-    proto.getMaxListeners = function getMaxListeners() { return Infinity; };
+    }
   }
+  idl(NodeEventTarget.prototype);
 
   // ----------------------------------------------------------- MessagePort
   var PORT = new WeakMap();   // port -> state
   var BY_ID = new Map();      // id -> port (ports that may get events here)
-  var CONSTRUCTING = false;
   function portState(p) {
     var s = PORT.get(p);
     if (!s) throw new TypeError('Illegal invocation');
     return s;
   }
   function makePort(id) {
-    CONSTRUCTING = true;
-    var p;
-    try { p = new MessagePort(); } finally { CONSTRUCTING = false; }
+    var p = Object.create(MessagePort.prototype);
+    LISTENERS.set(p, new Map());
     h.cloneTag(p, "MessagePort");
     PORT.set(p, { id: id, closed: false, detached: false, started: false, listeners: 0, refed: true, active: false });
     BY_ID.set(id, p);
@@ -324,11 +390,17 @@
     syncRef(p);
     BY_ID.delete(s.id);
   }
-  class MessagePort extends EventTarget {
-    constructor() {
-      if (!CONSTRUCTING) throw new TypeError('Constructor cannot be called');
-      super();
-    }
+  // (A plain function, as Node's: not constructible from script.)
+  function MessagePort() {
+    var e = new TypeError('Constructor cannot be called');
+    e.code = 'ERR_CONSTRUCT_CALL_INVALID';
+    throw e;
+  }
+  Object.setPrototypeOf(MessagePort, NodeEventTarget);
+  MessagePort.prototype = Object.create(NodeEventTarget.prototype, {
+    constructor: { value: MessagePort, writable: true, configurable: true }
+  });
+  var portMethods = {
     postMessage(message, transfer) {
       var s = portState(this);
       if (arguments.length === 0) {
@@ -348,13 +420,13 @@
         return;
       }
       h.portPost(s.id, message, list);
-    }
+    },
     start() {
       var s = portState(this);
       if (s.started || s.closed || s.detached) return;
       s.started = true;
       h.portStart(s.id);
-    }
+    },
     close() {
       var s = portState(this);
       if (s.closed) return;
@@ -366,28 +438,28 @@
       g.process && g.process.nextTick
         ? g.process.nextTick(function () { self.dispatchEvent(new Event('close')); })
         : g.queueMicrotask(function () { self.dispatchEvent(new Event('close')); });
-    }
-    ref() { var s = portState(this); s.refed = true; syncRef(this); return this; }
-    unref() { var s = portState(this); s.refed = false; syncRef(this); return this; }
+    },
+    ref() { var s = portState(this); s.refed = true; syncRef(this); return this; },
+    unref() { var s = portState(this); s.refed = false; syncRef(this); return this; },
     hasRef() { var s = portState(this); return s.active; }
-    [kAdded](type, n) {
-      if (type !== 'message' && type !== 'messageerror') return;
-      var s = PORT.get(this);
+  };
+  setLength(portMethods.postMessage, 0);
+  Object.keys(portMethods).forEach(function (k) {
+    Object.defineProperty(MessagePort.prototype, k,
+      { value: portMethods[k], writable: true, enumerable: true, configurable: true });
+  });
+  function portListeners(p, delta) {
+    var s = PORT.get(p);
+    if (delta > 0) {
       s.listeners++;
-      if (s.listeners === 1) { s.refed = true; this.start(); }
-      syncRef(this);
-    }
-    [kRemoved](type, n) {
-      if (type !== 'message' && type !== 'messageerror') return;
-      var s = PORT.get(this);
+      if (s.listeners === 1) { s.refed = true; p.start(); }
+    } else {
       s.listeners = Math.max(0, s.listeners - 1);
-      syncRef(this);
     }
+    syncRef(p);
   }
   handlerAttribute(MessagePort.prototype, 'message');
   handlerAttribute(MessagePort.prototype, 'messageerror');
-  nodeStyle(MessagePort.prototype);
-  tag(MessagePort, 'MessagePort');
 
   class MessageChannel {
     constructor() {
@@ -397,7 +469,6 @@
       Object.defineProperty(this, 'port2', { value: p2, enumerable: true, configurable: true });
     }
   }
-  tag(MessageChannel, 'MessageChannel');
 
   // ------------------------------------------------------ BroadcastChannel
   var BC = new WeakMap();
@@ -441,21 +512,15 @@
     }
     ref() { var s = bcState(this); s.refed = true; bcSync(this); return this; }
     unref() { var s = bcState(this); s.refed = false; bcSync(this); return this; }
-    [kAdded](type) {
-      if (type !== 'message' && type !== 'messageerror') return;
-      BC.get(this).listeners++;
-      bcSync(this);
-    }
-    [kRemoved](type) {
-      if (type !== 'message' && type !== 'messageerror') return;
-      var s = BC.get(this);
-      s.listeners = Math.max(0, s.listeners - 1);
-      bcSync(this);
-    }
+  }
+  function bcListeners(b, delta) {
+    var s = BC.get(b);
+    s.listeners = Math.max(0, s.listeners + delta);
+    bcSync(b);
   }
   handlerAttribute(BroadcastChannel.prototype, 'message');
   handlerAttribute(BroadcastChannel.prototype, 'messageerror');
-  tag(BroadcastChannel, 'BroadcastChannel');
+  idl(BroadcastChannel.prototype, ['name', 'postMessage', 'close']);
 
   // ------------------------------------------------------------- delivery
   h.hubInit(function (kind, id, value) {
@@ -499,29 +564,124 @@
     return makePort(id);
   });
 
+  // ------------------------------------------------------------ WebSocket
+  // The interface only: this build has no WebSocket client, so constructing
+  // one throws ERR_METHOD_NOT_IMPLEMENTED (after the argument checks).
+  function noSocket() { throw new TypeError('Illegal invocation'); }
+  class WebSocket extends EventTarget {
+    constructor(url, protocols) {
+      if (arguments.length === 0) {
+        throw new TypeError('WebSocket constructor: 1 argument required, but 0 found.');
+      }
+      var e = new Error('The WebSocket client is not implemented');
+      e.code = 'ERR_METHOD_NOT_IMPLEMENTED';
+      throw e;
+    }
+    close(code, reason) { noSocket(); }
+    send(data) { noSocket(); }
+    get readyState() { return noSocket(); }
+    get bufferedAmount() { return noSocket(); }
+    get url() { return noSocket(); }
+    get extensions() { return noSocket(); }
+    get protocol() { return noSocket(); }
+    get onopen() { return noSocket(); }
+    set onopen(v) { noSocket(); }
+    get onerror() { return noSocket(); }
+    set onerror(v) { noSocket(); }
+    get onclose() { return noSocket(); }
+    set onclose(v) { noSocket(); }
+    get onmessage() { return noSocket(); }
+    set onmessage(v) { noSocket(); }
+    get binaryType() { return noSocket(); }
+    set binaryType(v) { noSocket(); }
+  }
+  setLength(WebSocket, 1);
+  setLength(WebSocket.prototype.close, 0);
+  idl(WebSocket.prototype);
+  ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(function (k, i) {
+    Object.defineProperty(WebSocket, k, { value: i, enumerable: true });
+    Object.defineProperty(WebSocket.prototype, k, { value: i, enumerable: true });
+  });
+  tag(WebSocket, 'WebSocket');
+
+  // ------------------------------------------------------------ Navigator
+  var NAV_TOKEN = {};
+  var navLanguage, navLanguages;
+  class Navigator {
+    constructor(token) {
+      if (token !== NAV_TOKEN) {
+        var e = new TypeError('Illegal constructor');
+        e.code = 'ERR_ILLEGAL_CONSTRUCTOR';
+        throw e;
+      }
+    }
+    get hardwareConcurrency() { return h.hardwareConcurrency(); }
+    get language() {
+      if (navLanguage === undefined) {
+        var loc;
+        try { loc = new Intl.DateTimeFormat().resolvedOptions().locale; } catch (e) { /* no Intl */ }
+        navLanguage = typeof loc === 'string' && loc ? loc : 'en-US';
+      }
+      return navLanguage;
+    }
+    get languages() {
+      if (!navLanguages) navLanguages = Object.freeze([this.language]);
+      return navLanguages;
+    }
+    get platform() {
+      var p = g.process, arch = p && p.arch;
+      switch (p && p.platform) {
+        case 'darwin': return 'MacIntel';
+        case 'win32': return 'Win32';
+        case 'linux':
+          return 'Linux ' + (arch === 'x64' ? 'x86_64' : arch === 'arm64' ? 'aarch64' : arch === 'ia32' ? 'i686' : arch);
+        default: return p ? String(p.platform) : '';
+      }
+    }
+    get userAgent() {
+      var v = g.process && g.process.version;
+      return 'Node.js/' + (typeof v === 'string' ? v.slice(1, v.indexOf('.')) : '22');
+    }
+  }
+  setLength(Navigator, 0);
+  idl(Navigator.prototype);
+  Object.defineProperty(Navigator, 'prototype', { writable: false });
+  var navigator = new Navigator(NAV_TOKEN);
+
+  // `worker_threads.markAsUncloneable`: an object no clone may copy.
+  var UNCLONEABLE = 'kataan.Uncloneable';
+  h.cloneRegister(UNCLONEABLE, function () {
+    throw domError('Cannot clone object of unsupported type.', 'DataCloneError');
+  }, function () { return undefined; });
+
   define('Event', Event);
   define('EventTarget', EventTarget);
   define('MessageEvent', MessageEvent);
+  define('CustomEvent', CustomEvent);
   define('MessagePort', MessagePort);
   define('MessageChannel', MessageChannel);
   define('BroadcastChannel', BroadcastChannel);
+  define('WebSocket', WebSocket);
+  define('Navigator', Navigator);
+  if (!hasOwn.call(g, 'navigator')) {
+    var navGetter = Object.getOwnPropertyDescriptor({ get navigator() { return navigator; } }, 'navigator').get;
+    Object.defineProperty(g, 'navigator', { get: navGetter, enumerable: true, configurable: true });
+  }
 
-  // For worker_threads (src/host/js/worker_threads.js).
-  Object.defineProperty(g, Symbol.for('kataan.messaging'), {
-    value: {
-      makePort: makePort,
-      portId: function (p) { return portState(p).id; },
-      isPort: function (p) { return PORT.has(p); },
-      receive: function (p) {
-        var s = portState(p);
-        if (s.closed || s.detached) return undefined;
-        var r = h.portReceive(s.id);
-        return r === undefined ? undefined : { message: r[0] };
-      },
-      markUntransferable: h.markUntransferable,
-      isUntransferable: h.isUntransferable,
-      nodeStyle: nodeStyle
+  // For worker_threads (src/host/js/worker_threads.js): src/host/messaging.rs
+  // keeps it where scripts cannot see it.
+  return {
+    makePort: makePort,
+    portId: function (p) { return portState(p).id; },
+    isPort: function (p) { return PORT.has(p); },
+    receive: function (p) {
+      var s = portState(p);
+      if (s.closed || s.detached) return undefined;
+      var r = h.portReceive(s.id);
+      return r === undefined ? undefined : { message: r[0] };
     },
-    configurable: true
-  });
+    markUntransferable: h.markUntransferable,
+    isUntransferable: h.isUntransferable,
+    markUncloneable: function (o) { h.cloneTag(o, UNCLONEABLE); }
+  };
 })
