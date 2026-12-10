@@ -2211,14 +2211,57 @@ bookkeeping) and tags every function cell allocated since, which also
 tags the ones only a prototype reaches (`%TypedArray%` and its statics,
 the `Error` stack accessors), whose errors are now their realm's, as in
 Node. Measured: see §5.1 "Realm-aware fast paths". Test:
-`host_vm::vm_realms_fast_paths`. **Still open:** a created realm's
-*default-prototype records* (an array, closure, `Map`/`Set`, promise or
-RegExp it makes carries an explicit `[[Prototype]]` link, and the paths
-that read the main realm's defaults — compiled code's inline `push` /
-collection / closure allocation, the array-iterator, RegExp, Promise and
-generator fast paths — stay main-realm only); the cross-realm call itself
-(~3,300 instructions through the general call, half of it entering and
-leaving the realm). (A user CommonJS module `require`d
+`host_vm::vm_realms_fast_paths`. **A created realm's default-prototype
+records (2026-12-10):** each created realm numbered below 254 has its own
+(`Realm::realm_defaults`: its `%Function.prototype%`, `%Array.prototype%`,
+default `Map` / `Set` constructor and prototype, and `keep`, its global
+object), the counterparts of the main realm's `vm_fn_default_proto`,
+`root_array_proto` and `coll_default`. What it makes carries the realm's
+*tag* (its number plus one) instead of an explicit `[[Prototype]]` link: an
+array in its `proto_set` byte (`0` the first realm's default, `1` an
+explicit link, a tag a created realm's default), a `Map`/`Set` in its
+`default_proto` byte (`1` the main realm's), a closure (and a built-in) in
+the per-slot realm table (`Realm::created_fns`), which `object_proto` reads
+— so making one inserts no side-table entry. Compiled code compares an
+array's or a collection's byte with the running realm's tag
+(`Realm::jit_array_tag` / `jit_coll_tag`, read through the realm pointer:
+`X64Assembler::p_cmp_realm_tag`; inline array allocation writes it) where
+it compared with the main realm's constant, the array and collection
+method guards test `Realm::jit_tagless` (no records: a realm being built,
+or one numbered past the tags) instead of "a created realm runs", and the
+proofs (`prove_array_push` / `pop` / `shift` / hof, `prove_coll`) are made
+on the running realm's records: compiled code runs only in its home realm,
+so a proof and the tag compared always describe the same realm. A live
+tagged cell keeps its realm alive (every collection's marking adds an edge
+from it to the realm's `keep`, `Realm::scan_edges`), so a realm's number —
+its tag — is never reused while one lives (as in V8, where an object keeps
+its native context). The per-slot table is now *the* record of a created
+realm's functions below 255: `Interp::fn_realm` holds only the realms past
+it, every collection clears the entries of the slots it frees (a full one
+against its marks, a minor one through the slots noted since), and a full
+collection's ephemeron step reads which realms have a function marked
+(`gc::LiveSet::created_fns`). A context's built-ins now report its own
+`%Function.prototype%` from any realm (they reported the running realm's).
+Still main-realm only: the array-iteration, species and spread memos
+(`plain_array_root_proto` publishes to compiled code, which tests the
+first realm's arrays), the RegExp, Promise and generator default records,
+and compiled code's inline closure allocation (a context's closure is made
+by the helper, which now inserts nothing). Test:
+`host_vm::vm_realm_default_protos`. **Calls across realms (2026-12-10):** a
+compiled call of another realm's compiled function no longer takes the
+general call (`call_with`): `call_compiled_with` finds its body in the
+host's newest table when the caller's is older, and
+`call_compiled_across` enters the callee's realm around the direct call
+(declining before entering when the body is not compiled;
+`KATAAN_JIT_XREALM=0` turns it off); entering and leaving got cheaper too
+(the intrinsics' epoch record compares the snapshot itself instead of
+building words, a guard pops instead of draining, the array-default
+refresh runs once). Measured: see §5.1. **Still open:** context creation
+by cloning a pristine template realm (see §5.1); the cross-realm call is
+still ~2,400 instructions (entering and leaving the realm ~1,000 of them:
+the 13 intrinsic slots and the global scope swapped, both epochs switched
+and recorded, a guard pushed); inline closure allocation in a created
+realm. (A user CommonJS module `require`d
 from a function is no nested run — its wrapper is an ordinary VM call — and
 already collected: a module allocating 4M objects required from an async
 function peaks at ~19 MB RSS, as when run directly.)
@@ -4489,16 +4532,52 @@ still read 10–40% slower count the same instructions as plain).
 already, ~86 new nodes per realm), the minor collections its allocations
 bring ~0.6 M, the rest the context's own setup; the tagging walk (~2.8 M)
 is gone (the heap's allocation mark lists the functions the build made).
+
+Then a created realm's default-prototype records, calls across realms and
+the per-slot realm table (§4.0, "A created realm's default-prototype
+records", "Calls across realms"), measured the same way (callgrind
+instructions; wall clock best of 3 on a loaded machine):
+
+| program | before | after | the same in the main realm |
+|---|---:|---:|---:|
+| classes, arrays, `Map`, string methods, `map`/`filter`/`reduce`, `Object.keys` inside a context | 1.567 G (79 ms) | 0.973 G (49 ms) | 0.926 G (43 ms, as a script) |
+| `push` of an object in a loop inside a context (300k) | 0.414 G | 0.150 G | |
+| `Map` `get`/`set` in a loop inside a context (200k) | 0.475 G | 0.158 G | |
+| a closure and an array made per iteration inside a context (300k) | 0.676 G | 0.343 G | |
+| main code calling a context's function, 3M bare calls | 10.00 G (441 ms) | 7.32 G (281 ms) | 0.075 G |
+| main code calling a context's function, 1M iterations with property reads and method calls between | 3.83 G (179 ms) | 2.93 G (124 ms) | 0.45 G |
+| a context made (`vm.createContext({})`, per context of 20) | 4.25 M | 3.88 M | |
+| `kataan run empty.js` | 4.881 M | 4.880 M | |
+
+1,000 contexts kept alive: 0.75 → 0.74 ms each (node 0.19 ms), RSS 579 →
+570 KB each (node 159 KB): `Interp::fn_realm`'s `BTreeMap` entry per
+function of a context is gone (the per-slot table records them), and a
+context's closures, arrays and collections insert no side-table link. What
+remains is the realm itself: ~3,400 cells (`Realm::reserve_for_intrinsics`
+sizes the build for 3,600), ~960 auxiliary objects of its built-ins (the
+`aux_props` entries and their index), their name strings, and the global
+scope's bindings — the template clone below would not shrink those, only
+lazily built built-ins would.
+
 **Still open:** per-realm copies of the built-ins made by cloning a
-pristine template realm's (the cells copied and their handles remapped,
-as compaction's `Relocate` does, the handle-keyed side tables and the
-realm's records copied with them) instead of re-running `install_globals`;
-per-realm default-prototype records, so a context's arrays, closures and
-collections need no explicit `[[Prototype]]` link and compiled code's
-inline paths serve them; a cheaper cross-realm call (entering and leaving
-the realm is half of its ~3,300 instructions); `Interp::fn_realm` (a
-`BTreeMap` entry per created realm's function, ~1,000 a realm) could give
-way to the per-slot table for realms numbered below 255.
+pristine template realm's instead of re-running `install_globals`: a
+hidden template realm built once (pinned, never run), its build's cells
+(the allocation mark lists them) copied with `Cell::try_clone` and their
+handles forwarded as compaction's `Relocate` does (identity outside the
+set: well-known symbols, shared shapes), the handle-keyed side tables the
+build wrote (`aux_props`, `native_protos`, `callable_null_protos`,
+`fn_source`, the array flag sets, the owed-prototype lists) copied with
+forwarded keys, the global scope forked with forwarded values, the
+interpreter's captures (`RealmIntrinsics`, `%RegExp.prototype%` and
+`%RegExp%`, the `Intl` prototypes, the `Promise` intrinsics) and the
+per-slot function tags remapped — what the build writes into the
+id-keyed tables (`fn_protos`, `fn_ctor`, `intl_protos`) needs auditing
+first; a cheaper cross-realm call still (entering
+and leaving the realm is ~1,000 of its ~2,400 instructions: 13 intrinsic
+slots and the global scope swapped, both epochs switched and recorded, a
+guard pushed and popped); inline closure allocation, the array-iteration /
+species / spread memos and the RegExp, Promise and generator records in a
+created realm.
 
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
