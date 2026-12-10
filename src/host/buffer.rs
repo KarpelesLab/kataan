@@ -2142,7 +2142,7 @@ fn install_inspect_max(interp: &mut Interp, m: crate::heap::Handle) {
         let Some(n) = v.as_number() else {
             return Err(arg_type(cx, "INSPECT_MAX_BYTES", "of type number", v));
         };
-        if !(n >= 0.0) {
+        if n.is_nan() || n < 0.0 {
             return Err(out_of_range(cx, "INSPECT_MAX_BYTES", ">= 0", v));
         }
         let g = cx.global();
