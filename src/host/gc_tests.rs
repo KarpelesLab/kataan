@@ -378,3 +378,106 @@ fn a_weakmap_keyed_by_vm_sandboxes_does_not_keep_their_realms() {
         );
     }
 }
+
+/// An in-memory module host for the tests below: specifiers are keys.
+struct MemModules(alloc::collections::BTreeMap<String, String>);
+
+impl crate::nbexec::module::ModuleHost for MemModules {
+    fn resolve(&self, specifier: &str, _referrer: Option<&str>) -> Result<String, String> {
+        Ok(String::from(specifier))
+    }
+    fn load(&self, key: &str) -> Result<String, String> {
+        self.0
+            .get(key)
+            .cloned()
+            .ok_or_else(|| format!("no module {key}"))
+    }
+}
+
+/// A program that made a `node:vm` context first: a dynamically imported
+/// module whose top level allocates heavily still collects, and so does
+/// the context's own `importValue`-free work around it.
+#[test]
+fn a_dynamic_import_after_vm_create_context_collects() {
+    let n = if verifying() { 20_000 } else { 400_000 };
+    let lib = format!(
+        "const sink = [];
+         export let last;
+         for (let i = 0; i < {n}; i++) {{ last = {{ i: i, list: [i] }}; sink[i & 1023] = last; }}"
+    );
+    let mut interp = cli_interp(false);
+    interp.set_module_host(alloc::rc::Rc::new(MemModules(
+        [(String::from("lib.mjs"), lib)].into_iter().collect(),
+    )));
+    run_on(
+        &mut interp,
+        &format!(
+            "{VM}
+             var ctx = vm.createContext({{ k: 21 }});
+             vm.runInContext('var twice = k * 2;', ctx);
+             import('lib.mjs').then(function (ns) {{
+               globalThis.result = [ctx.twice, ns.last.list[0]].join();
+             }});"
+        ),
+    );
+    let peak = interp.realm().heap_high_water();
+    assert_eq!(
+        run_on(&mut interp, "globalThis.result"),
+        format!("42,{}", n - 1)
+    );
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+    assert!(
+        verifying() || peak < 250_000,
+        "{peak} objects at once: the module body did not collect"
+    );
+}
+
+/// The host event loop's callbacks are jobs of a collecting loop: a timer
+/// churning garbage collects inside, and the `FinalizationRegistry`
+/// cleanups the collections owe run from the loop (they never did: no
+/// cleanup ran once the script had returned, and nothing a timer made was
+/// freed before the loop ended).
+#[test]
+fn host_loop_callbacks_collect_and_run_cleanups() {
+    let (n, hold) = if verifying() {
+        (2_000, 0)
+    } else {
+        (40_000, 150_000)
+    };
+    let churn = if verifying() { 20_000 } else { 1_000_000 };
+    let mut interp = cli_interp(false);
+    run_on(
+        &mut interp,
+        &format!(
+            "var cleaned = 0, kept = {{ k: 'kept' }};
+             var fr = new FinalizationRegistry(function () {{ cleaned++; }});
+             var targets = [];
+             (function () {{
+               for (var i = 0; i < {n}; i++) {{ var o = {{ i: i }}; targets.push(o); fr.register(o, i); }}
+             }})();
+             fr.register(kept, 'kept');
+             var turns = 4;
+             function turn() {{
+               targets = null;
+               var held = [];
+               for (var i = 0; i < {hold}; i++) held.push({{ i: i }});
+               var sink = [];
+               for (var i = 0; i < {churn}; i++) sink[i & 1023] = {{ i: i }};
+               if (--turns > 0) setTimeout(turn, 0);
+               else setTimeout(function () {{ globalThis.result = [cleaned, kept.k].join(); }}, 0);
+             }}
+             setTimeout(turn, 0);"
+        ),
+    );
+    super::timers::run_event_loop(&mut interp).expect("loop");
+    let peak = interp.realm().heap_high_water();
+    assert_eq!(
+        run_on(&mut interp, "globalThis.result"),
+        format!("{n},kept")
+    );
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+    assert!(
+        verifying() || peak < 1_000_000,
+        "{peak} objects at once: the timers did not collect"
+    );
+}

@@ -1618,7 +1618,9 @@ mod imp {
             .map(|i| interp.persistent(*i).unwrap_or_else(NanBox::undefined))
             .collect();
         let outer = enter(interp, origin, kind)?;
-        let outcome = interp.call_with_this(callee, NanBox::undefined(), &call_args);
+        // (A job of the loop's: from the top level, it may collect. What
+        // this frame holds is persistent.)
+        let outcome = interp.call_job(callee, NanBox::undefined(), &call_args);
         let left = leave(interp, origin, kind, outer, outcome.is_ok());
         let mut retired = Ok(());
         if release {
@@ -1967,7 +1969,7 @@ mod imp {
                 s.exec_res = None;
                 o
             });
-            let drained = interp.drain_microtasks();
+            let drained = interp.drain_microtasks_job();
             with_store(|s| {
                 (s.exec_id, s.trigger_id, s.exec_kind, s.exec_res) = outer;
             });
@@ -1977,10 +1979,17 @@ mod imp {
             // late), whose listeners may queue more work.
             if with_store(|s| s.ticks.is_empty()) {
                 let events = interp.take_promise_rejections_in_context();
-                if events.is_empty() {
+                if !events.is_empty() {
+                    report_rejections(interp, events)?;
+                    continue;
+                }
+                // A `FinalizationRegistry` cleanup a collection queued runs
+                // as a task of its own, its jobs drained after it (as in
+                // Node: `HostEnqueueFinalizationRegistryCleanupJob`) — from the
+                // loop itself, never a checkpoint inside a call.
+                if !interp.at_top_level() || !interp.run_finalization_cleanup()? {
                     break;
                 }
-                report_rejections(interp, events)?;
             }
         }
         Ok(())

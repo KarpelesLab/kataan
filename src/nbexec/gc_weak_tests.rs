@@ -274,6 +274,143 @@ fn unregistered_cells_and_dead_registries_run_no_cleanup() {
     assert_eq!(v, "true,false,kept-cell");
 }
 
+/// A `FinalizationRegistry` made before a heap snapshot keeps working once
+/// the snapshot is restored into another interpreter: a target that dies
+/// there has its cleanup run, a live one not; one whose target had died
+/// before the capture (its box empty, its cleanup not yet queued) runs too.
+#[test]
+fn a_finalization_registry_survives_a_snapshot() {
+    let src = "var log = [];
+               var fr = new FinalizationRegistry(function (h) { log.push(h); });
+               var targets = [{ t: 1 }, { t: 2 }];
+               fr.register(targets[0], 'a');
+               fr.register(targets[1], 'b');
+               var kept = { k: 'kept' };
+               fr.register(kept, 'kept');";
+    let leak = |src: &str| -> &'static crate::ast::Program {
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Parser::parse_program(src).expect("parse"),
+        ))
+    };
+    let mut a = Interp::new();
+    a.run(leak(src)).expect("exec");
+    let bytes = a.snapshot(&[]).expect("snapshot");
+    // The target holds the same code (it ran the same program).
+    let mut b = Interp::new();
+    b.run(leak(src)).expect("exec");
+    b.restore_snapshot(&bytes).expect("restore");
+    b.run(leak(&format!(
+        "{churn}
+         targets = null;
+         churnTurns(function () {{ globalThis.result = [log.sort().join(), kept.k].join(); }});",
+        churn = churn_turns(scale(200_000)),
+    )))
+    .expect("exec");
+    let v = b.run(leak("globalThis.result")).expect("exec");
+    assert_eq!(b.realm().gc_verify_hits(), 0, "a swept object was used");
+    assert_eq!(b.realm().to_display_string(v), "a,b,kept");
+}
+
+/// An embedder with no event loop but its own calls (`Interp::call_job`):
+/// the callbacks collect, the cleanups the collections owe stay owed (a
+/// job boundary of the embedder's is no place to run them unasked) until
+/// `Interp::run_jobs` runs them, each a job of its own.
+#[test]
+fn an_embedder_without_a_loop_takes_cleanups_through_run_jobs() {
+    let (calls, per, hold) = if verifying() {
+        (10, 100, 0)
+    } else {
+        (40, 1_000, 70_000)
+    };
+    let leak = |src: &str| -> &'static crate::ast::Program {
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(
+            Parser::parse_program(src).expect("parse"),
+        ))
+    };
+    let mut interp = Interp::new();
+    let f = interp
+        .run(leak(&format!(
+            "var cleaned = 0, kept = {{ k: 'kept' }};
+             var fr = new FinalizationRegistry(function () {{ cleaned++; }});
+             fr.register(kept, 'kept');
+             globalThis.onEvent = function (i) {{
+               var held = [];
+               for (var j = 0; j < {hold}; j++) held.push({{ j: j }});
+               for (var j = 0; j < {per}; j++) fr.register({{ i: i, j: j }}, j);
+               var sink = [];
+               for (var j = 0; j < 200000; j++) sink[j & 1023] = {{ j: j }};
+               return held.length;
+             }};
+             onEvent"
+        )))
+        .expect("exec");
+    for i in 0..calls {
+        let v = interp
+            .call_job(
+                f,
+                crate::nanbox::NanBox::undefined(),
+                &[crate::nanbox::NanBox::number(f64::from(i))],
+            )
+            .expect("call");
+        assert_eq!(v.as_number(), Some(hold as f64));
+    }
+    let cleaned = |interp: &mut Interp| {
+        interp.with_ctx(|cx| {
+            let g = cx.global();
+            cx.get(g, "cleaned").ok().and_then(|v| v.as_number())
+        })
+    };
+    assert_eq!(
+        cleaned(&mut interp),
+        Some(0.0),
+        "a cleanup ran outside a job of its own"
+    );
+    assert!(interp.finalization_cleanups_pending());
+    interp.run_jobs().expect("jobs");
+    let before = cleaned(&mut interp);
+    assert!(
+        before.is_some_and(|c| c > 0.0),
+        "no cleanup ran: {before:?}"
+    );
+    for i in 0..calls {
+        interp
+            .call_job(
+                f,
+                crate::nanbox::NanBox::undefined(),
+                &[crate::nanbox::NanBox::number(f64::from(i))],
+            )
+            .expect("call");
+    }
+    assert_eq!(
+        cleaned(&mut interp),
+        before,
+        "a cleanup ran outside a job of its own"
+    );
+    assert!(interp.finalization_cleanups_pending());
+    assert!(interp.has_pending_jobs());
+    interp.run_jobs().expect("jobs");
+    assert!(!interp.has_pending_jobs());
+    let after = interp.run(leak("[cleaned, kept.k].join()")).expect("exec");
+    let after = interp.realm().to_display_string(after);
+    let (count, kept) = after.split_once(',').expect("pair");
+    assert_eq!(kept, "kept");
+    let count: f64 = count.parse().expect("count");
+    assert!(
+        count > before.unwrap_or(0.0) && count <= f64::from(2 * calls * per),
+        "{count} cleanups"
+    );
+    assert_eq!(
+        interp.realm().gc_verify_hits(),
+        0,
+        "a swept object was used"
+    );
+    assert!(
+        verifying() || interp.realm().heap_high_water() < 1_000_000,
+        "{} objects at once: the callbacks did not collect",
+        interp.realm().heap_high_water()
+    );
+}
+
 /// A cleanup callback that throws ends its own job only; one that
 /// registers more cells sees them collected later.
 #[test]

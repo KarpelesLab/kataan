@@ -1652,6 +1652,15 @@ pub fn restore_full(
         }
     }
     crate::object::bump_proto_epoch();
+    // Pass 4: a `FinalizationRegistry`'s cells are heap objects (a `Map` from
+    // a weak box holding the target to the held value and token), but the
+    // realm's list of target boxes is not: list the restored ones, so a
+    // target that dies here has its cleanup run.
+    for (cell, h) in snap.cells.iter().zip(&handles) {
+        if matches!(cell, SnapCell::Object(_)) {
+            realm.relist_finalization_cells(*h);
+        }
+    }
 
     let roots = snap
         .roots

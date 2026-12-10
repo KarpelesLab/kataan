@@ -997,31 +997,173 @@ impl Interp {
         self.event_loop(Some(keep))
     }
 
+    /// The collecting event loop's microtask checkpoint: runs promise jobs
+    /// until none is left, each one a job of the loop's own (the last one
+    /// over, `ClearKeptObjects`; a collection between two when due; a VM
+    /// resumption collecting inside its body), `keep` rooted throughout.
+    fn drain_microtasks_collecting(&mut self, keep: &[NanBox]) -> Result<(), ExecError> {
+        let outer = core::mem::replace(&mut self.async_batch, true);
+        let outer_gc = core::mem::replace(&mut self.async_batch_gc, true);
+        // A VM resumption job run from here may collect inside its
+        // body (`job_gc`), with `keep` rooted (`loop_keep`).
+        let outer_keep = core::mem::replace(&mut self.loop_keep, keep.to_vec());
+        let mut r = Ok(());
+        while r.is_ok() && !self.microtasks.is_empty() {
+            // A job is over (the script's, the last one's):
+            // `ClearKeptObjects`.
+            self.realm.clear_kept_objects();
+            self.event_loop_safepoint(keep);
+            self.job_gc = true;
+            r = self.run_one_microtask();
+            self.job_gc = false;
+        }
+        self.loop_keep = outer_keep;
+        self.async_batch = outer;
+        self.async_batch_gc = outer_gc;
+        r
+    }
+
+    /// Whether nothing of the engine is on the Rust stack: no VM activation,
+    /// no host function call, no crossing — an embedder's own event loop
+    /// between two of its callbacks, where a job may run as the collecting
+    /// event loop runs its own.
+    pub(crate) fn at_top_level(&self) -> bool {
+        let hr = &self.realm.host_roots;
+        self.realm.vm_total_depth == 0 && hr.host_calls == 0 && hr.crossings == 0 && hr.scope == 0
+    }
+
+    /// Runs the engine's own job queues to quiescence: promise jobs, the
+    /// engine's timers (`setTimeout` without a host runtime) and the
+    /// `FinalizationRegistry` cleanups owed, each cleanup a job of its own
+    /// (what `HostEnqueueFinalizationRegistryCleanupJob` asks of a host).
+    ///
+    /// [`run`](Self::run) does this itself once its script returns. An
+    /// embedder with no event loop of its own calls it again whenever it
+    /// wants the work queued since to happen — after calling into JS from
+    /// Rust (a resolved deferred, a callback), or periodically in a
+    /// long-lived process: a collection made meanwhile may have found
+    /// registered targets dead, and their cleanups run only from here.
+    /// Called with nothing of the engine on the stack (not from inside a
+    /// host function), it collects garbage between jobs and inside them, as
+    /// `run`'s own loop does. (An embedder that runs its own loop instead
+    /// takes the cleanups one at a time with
+    /// [`run_finalization_cleanup`](Self::run_finalization_cleanup).)
+    ///
+    /// # Errors
+    /// The first uncaught throw of a job (the jobs after it stay queued), or
+    /// a host interrupt.
+    pub fn run_jobs(&mut self) -> Result<(), ExecError> {
+        if self.at_top_level() {
+            self.run_event_loop_collecting(&[])
+        } else {
+            self.run_event_loop()
+        }
+    }
+
+    /// Whether any engine job is queued: a promise job, an engine timer, or
+    /// a `FinalizationRegistry` cleanup owed (see [`run_jobs`](Self::run_jobs)).
+    #[must_use]
+    pub fn has_pending_jobs(&self) -> bool {
+        !self.microtasks.is_empty()
+            || !self.macrotasks.is_empty()
+            || self.realm.finalizations_pending()
+    }
+
+    /// Whether a `FinalizationRegistry` cleanup is owed: a collection found
+    /// a registered target dead, and its registry's callback has not been
+    /// called for it yet (see
+    /// [`run_finalization_cleanup`](Self::run_finalization_cleanup)).
+    #[must_use]
+    pub fn finalization_cleanups_pending(&self) -> bool {
+        self.realm.finalizations_pending()
+    }
+
+    /// Runs the first `FinalizationRegistry` cleanup owed as a job of its
+    /// own — the registry's callback called with the held value — for an
+    /// embedder that runs its own event loop: the engine's half of
+    /// `HostEnqueueFinalizationRegistryCleanupJob`, which leaves *when* to
+    /// the host. Run it as a task of the loop (Node runs them as tasks of
+    /// their own), the promise jobs it queues drained after it. Returns
+    /// whether one ran; a throw from the callback is the error, and the
+    /// other cleanups stay owed.
+    ///
+    /// Called with nothing of the engine on the stack, the cleanup is a job
+    /// of the collecting loop's kind (the last job over, a collection first
+    /// when one is due, the callback collecting inside).
+    ///
+    /// # Errors
+    /// The callback's throw, or a host interrupt.
+    pub fn run_finalization_cleanup(&mut self) -> Result<bool, ExecError> {
+        if !self.realm.finalizations_pending() {
+            return Ok(false);
+        }
+        if self.at_top_level() {
+            self.realm.clear_kept_objects();
+            self.event_loop_safepoint(&[]);
+            self.run_one_finalization(true)?;
+        } else {
+            self.run_one_finalization(false)?;
+        }
+        Ok(true)
+    }
+
+    /// `Call(f, this, args)` of a callback an embedder's own event loop runs
+    /// as a job (a timer, an I/O completion, a `nextTick`): at the top level
+    /// (nothing of the engine on the stack: no run, no host function call
+    /// in progress), a job the way the
+    /// collecting event loop runs its own — the last job over
+    /// (`ClearKeptObjects`), a collection made first when one is due, and a
+    /// VM `f` run with collection on, `f`, `this` and `args` rooted.
+    /// Elsewhere the plain call.
+    ///
+    /// What an embedder with an event loop of its own calls its callbacks
+    /// with (the host runtime's timers do), rather than a plain call from
+    /// [`with_ctx`](Self::with_ctx), which never collects: then a
+    /// long-lived process collects in its callbacks, and the
+    /// `FinalizationRegistry` cleanups that owes are taken with
+    /// [`run_finalization_cleanup`](Self::run_finalization_cleanup) (or
+    /// [`run_jobs`](Self::run_jobs), with the promise jobs). The values the
+    /// embedder holds across it are persistent handles
+    /// ([`persist`](Self::persist)): a bare handle from before it may name a
+    /// freed object afterwards.
+    ///
+    /// # Errors
+    /// What `f` throws, or a host interrupt.
+    pub fn call_job(
+        &mut self,
+        f: NanBox,
+        this: NanBox,
+        args: &[NanBox],
+    ) -> Result<NanBox, ExecError> {
+        if !self.at_top_level() {
+            return self.call_with_this(f, this, args);
+        }
+        self.realm.clear_kept_objects();
+        self.event_loop_safepoint(&[]);
+        let mut sc = self.root_scope_loop(&[f, this]);
+        for a in args {
+            sc.hold(*a);
+        }
+        sc.call_cb(f, this, args)
+    }
+
+    /// The microtask checkpoint of an embedder's own event loop: drains the
+    /// promise jobs, at the top level as the collecting event loop runs them
+    /// (each a job of its own that may collect).
+    #[cfg(feature = "host")]
+    pub(crate) fn drain_microtasks_job(&mut self) -> Result<(), ExecError> {
+        if self.at_top_level() {
+            self.drain_microtasks_collecting(&[])
+        } else {
+            self.drain_microtasks()
+        }
+    }
+
     fn event_loop(&mut self, keep: Option<&[NanBox]>) -> Result<(), ExecError> {
         loop {
             match keep {
                 None => self.drain_microtasks()?,
-                Some(keep) => {
-                    let outer = core::mem::replace(&mut self.async_batch, true);
-                    let outer_gc = core::mem::replace(&mut self.async_batch_gc, true);
-                    // A VM resumption job run from here may collect inside its
-                    // body (`job_gc`), with `keep` rooted (`loop_keep`).
-                    let outer_keep = core::mem::replace(&mut self.loop_keep, keep.to_vec());
-                    let mut r = Ok(());
-                    while r.is_ok() && !self.microtasks.is_empty() {
-                        // A job is over (the script's, the last one's):
-                        // `ClearKeptObjects`.
-                        self.realm.clear_kept_objects();
-                        self.event_loop_safepoint(keep);
-                        self.job_gc = true;
-                        r = self.run_one_microtask();
-                        self.job_gc = false;
-                    }
-                    self.loop_keep = outer_keep;
-                    self.async_batch = outer;
-                    self.async_batch_gc = outer_gc;
-                    r?;
-                }
+                Some(keep) => self.drain_microtasks_collecting(keep)?,
             }
             // An `Atomics.waitAsync` promise another agent has notified settles
             // here, queueing the microtasks its `await`/`then` continuation runs.

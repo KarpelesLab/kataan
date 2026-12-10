@@ -447,6 +447,38 @@ impl Realm {
         }
     }
 
+    /// After a snapshot restore: when `reg` is a `FinalizationRegistry`,
+    /// lists the target box of each of its cells with it, as
+    /// [`finalization_register`](Self::finalization_register) does for a
+    /// cell registered here — the registry and its cells are heap objects a
+    /// snapshot carries, but this list is not — so a collection that empties
+    /// one queues its cleanup. A box already empty (its target died before
+    /// the capture, its cleanup not yet queued there) has its cleanup queued
+    /// now.
+    pub(crate) fn relist_finalization_cells(&mut self, reg: Handle) {
+        let Some(cells) = self
+            .get_property(reg, crate::nbexec::FINREG_CELLS)
+            .and_then(|c| c.as_handle())
+            .map(Handle::from_raw)
+        else {
+            return;
+        };
+        for (target_box, _) in self.collection_entries(cells).unwrap_or_default() {
+            let Some(b) = target_box.as_handle().map(Handle::from_raw) else {
+                continue;
+            };
+            if !is_weak_coll(&self.heap, b) {
+                continue;
+            }
+            self.weak.fin_boxes.insert(b.to_raw(), reg.to_raw());
+            self.weak.fin_boxes_fresh.push(b.to_raw());
+            if self.weak_box_value(b).is_none() {
+                self.weak.emptied.push((b, reg));
+            }
+        }
+        self.collect_finalizations();
+    }
+
     /// Takes the first owed finalization cleanup (for the event loop to
     /// run): `(registry, held value)`.
     pub(crate) fn pop_finalization(&mut self) -> Option<(Handle, NanBox)> {
