@@ -51,17 +51,35 @@ fn timed_ms(src: &str) -> f64 {
         .max(1.0) // floor: sub-millisecond noise must not inflate the ratio
 }
 
-/// Best-of-3 — the minimum is the least noisy estimator under contention.
-fn best_ms(src: &str) -> f64 {
-    (0..3).map(|_| timed_ms(src)).fold(f64::INFINITY, f64::min)
+/// Best-of-3 of `small` and `large`, measured interleaved (small, large,
+/// small, …) so a load swing during the measurement hits both alike — the
+/// minimum is the least noisy estimator under contention.
+fn best_pair_ms(small: &str, large: &str) -> (f64, f64) {
+    (0..3).fold((f64::INFINITY, f64::INFINITY), |(s, l), _| {
+        (s.min(timed_ms(small)), l.min(timed_ms(large)))
+    })
 }
 
 /// Asserts that scaling `n` by 4 does not scale the timed loop by more than
 /// `bound`. `make(n)` must print the loop's elapsed milliseconds.
+///
+/// A ratio over the bound is measured again, up to three attempts in all, and
+/// the best one counts: a complexity regression (~16 for quadratic against a
+/// bound of 8) fails every attempt, a load spike on a shared CI runner does
+/// not recur three times in a row.
 fn assert_scaling(name: &str, n: usize, bound: f64, make: impl Fn(usize) -> String) {
-    let small = best_ms(&make(n));
-    let large = best_ms(&make(n * 4));
-    let ratio = large / small;
+    let (small_src, large_src) = (make(n), make(n * 4));
+    let (mut small, mut large) = best_pair_ms(&small_src, &large_src);
+    let mut ratio = large / small;
+    for _ in 1..3 {
+        if ratio <= bound {
+            break;
+        }
+        let (s, l) = best_pair_ms(&small_src, &large_src);
+        if l / s < ratio {
+            (small, large, ratio) = (s, l, l / s);
+        }
+    }
     assert!(
         ratio <= bound,
         "{name}: scaling n x4 scaled the work x{ratio:.1} (bound {bound:.1}) — \
@@ -445,9 +463,26 @@ fn module_loading_is_linear() {
 /// timed loop by more than `bound2`, nor quadrupling it by more than `bound4`.
 fn assert_scaling3(name: &str, n: usize, bounds: (f64, f64), make: impl Fn(usize) -> String) {
     let (bound2, bound4) = bounds;
-    let t1 = best_ms(&make(n));
-    let t2 = best_ms(&make(n * 2));
-    let t4 = best_ms(&make(n * 4));
+    let srcs = [make(n), make(n * 2), make(n * 4)];
+    // Interleaved best-of-3, measured again (three attempts in all) while
+    // over a bound, as `assert_scaling` does.
+    let measure = || {
+        (0..3).fold([f64::INFINITY; 3], |best, _| {
+            core::array::from_fn(|i| best[i].min(timed_ms(&srcs[i])))
+        })
+    };
+    let over = |[t1, t2, t4]: [f64; 3]| (t2 / t1 / bound2).max(t4 / t1 / bound4);
+    let mut t = measure();
+    for _ in 1..3 {
+        if over(t) <= 1.0 {
+            break;
+        }
+        let again = measure();
+        if over(again) < over(t) {
+            t = again;
+        }
+    }
+    let [t1, t2, t4] = t;
     let (r2, r4) = (t2 / t1, t4 / t1);
     assert!(
         r2 <= bound2 && r4 <= bound4,
