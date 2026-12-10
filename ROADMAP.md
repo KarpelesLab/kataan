@@ -4825,7 +4825,8 @@ still ~2,240 instructions: of them entering and leaving the realm ~800
 its snapshot ~200, the two epoch switches ~150), the rest the helper
 call itself (`call_compiled_with` found through the host's newest table,
 the native entry), which a compiled call site of another realm's callee
-— entering the realm in line — would remove.
+— entering the realm in line — would remove. (Since closed: "Calls
+across realms, compiled" below.)
 (Also found on the way: `realm::tests::minor_collections_prune_only_the_young_owing_closures`
 failed under `KATAAN_GC_VERIFY=panic` on a verification false positive,
 not a collector bug: the verification mode's record of swept handles
@@ -4852,7 +4853,7 @@ when its closure's `[[Prototype]]` is the realm's default record and it may
 owe its `prototype` (`may_owe_in_created_realm`); any realm switch or
 change of the realm's records clears it. (Still not inlined: the main
 realm's closures while other realms exist, whose realm the interpreter
-asks the host for.) *`for-of`:* the activation that may leave at a loop
+asks the host for — since closed below.) *`for-of`:* the activation that may leave at a loop
 header polls through `jit_helper_backedge`'s slow path every time, which
 returned the interval its entry chose and never looked again: once any
 realm had been made, such a loop polled every 32 back-edges for good (each
@@ -4873,6 +4874,57 @@ closures pay the byte store (+0.5%); bench/js is unchanged (within
 peaks at 61 MB RSS as before, 3,000 contexts at 66–70 MB (69–70 before;
 the peak moves by a few MB between builds of the same code, on this
 machine).
+
+**Calls across realms, compiled (2026-12-11)** (§4.0): a call site's way
+into another realm's compiled function is a *cross-realm way*
+(`jit::call_seq::XRealmWay`): its code is a process-wide trampoline
+(`call_seq::xrealm_trampoline`, x86-64 and aarch64) that the call
+sequence calls as it calls any callee's native-call entry, header,
+arguments and all. The trampoline keeps the entry's arguments, enters the
+callee's realm and function table (`jit_xrealm_enter`, through
+`VmHost::enter_realm_no`: the realm lent to the host without a host call's
+pass over the owed closures or its crossing count), calls the callee's
+entry, and leaves (`jit_xrealm_leave`). So stack traces (the walk names
+the callee's entry for such a way), throws, the depth limit and
+recompilation (`retarget_calls`) work as for a same-realm native call. A
+way is made (`fill_xrealm_way`) only for a callee of the realm it names
+(not one being built, nor one numbered past the per-slot table), and the
+trampoline checks again: otherwise it makes the general call
+(`jit_xrealm_fallback`, not reached in practice). On aarch64, whose call
+sequences still leave every call inside a created realm to the helper,
+only calls from the main realm into a context take it. Entering a realm
+no longer needs every owed closure made first: a main-realm closure first
+materialized while another realm runs gets the main realm's
+`%Object.prototype%` (`Realm::main_object_proto`). The switch itself
+copies no intrinsics snapshot when the caller's slots are its realm's
+record by the stamp (`SavedRealm::intrinsics` is then `None`, and leaving
+restores from the record by reference, `Realm::restore_intrinsics_ref`).
+And entering the main realm sets `jit_vmfn_plain` from its records
+instead of clearing it, so compiled code makes the main realm's closures
+inline again right after a call into a context (before, the first
+closure after every switch took the interpreter's op). Callgrind
+instructions (release, x86-64; each total includes the ~55 M of
+`require('node:vm')` and the context):
+
+| workload | before | after |
+|---|---:|---:|
+| 3M bare calls from main into a context's function | 6,853 M (~2,265 a call) | 3,548 M (~1,163 a call) |
+| mixed: 300k iterations of `lib.add`, `lib.mk` (an object), every 8th `lib.sum(arr)`, every 1024th a throw caught across, and a main arrow | 1,953 M | 1,076 M |
+| 300k iterations making two main closures and calling a context's identity function | 1,315 M | 651 M |
+| the same with a main-realm identity function | 318 M | 318 M |
+| closures (300k, two made and called), `require('node:vm')` loaded, no context | 296.5 M | 296.5 M |
+| the same with an idle context | 304.8 M | 304.8 M |
+
+The idle context's 8.3 M over the loop without one is its creation
+(5.3 M) and one minor collection's sweep of its ~20k young cells
+(2.5 M); the loop itself, closures inline, runs at the same count. Under
+qemu (aarch64), 1M calls from main into a context: 1,024–1,057 ms against
+2,040–2,054 ms with `KATAAN_JIT_XREALM=0`. What a call still costs
+(~1,160): the switch's two halves (the intrinsics' 12 slots copied each
+way, ~140; the global and prototype epochs, ~70 each; the host's guard,
+~100 in and ~80 out; the realm's tags, ~80), the trampoline's two helpers
+(~180) and the call itself. New fixture `testdata/node/vm/realm_calls.js`
+(`host_vm::vm_realm_calls`, from Node 22).
 
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
