@@ -2097,9 +2097,49 @@ Rust frames: unaudited). Tests: `nbexec::gc_tests`
 `host::gc_tests` (`collection_goes_on_after_vm_create_context`,
 `a_loop_making_vm_contexts_stays_bounded`), also under
 `KATAAN_GC_VERIFY=panic KATAAN_GC_THRESHOLD=256` and `KATAAN_JIT=0|eager`.
-**Still open:** `WeakMap` / `WeakSet` trace their keys strongly (a user
-`WeakMap` keyed by a sandbox or a `ShadowRealm` keeps its realm alive);
-the module-body case above; dead realms wait for a *full* collection
+**Weak collections are weak, and module bodies collect (2026-12-10):**
+`WeakMap` / `WeakSet` traced their keys and values strongly, so an
+object-keyed cache never shrank and a `WeakMap` keyed by a sandbox or a
+`ShadowRealm` kept its realm alive. A weak `Cell::Collection` now traces no
+entry (`Trace::trace_weak` reports them to the markers without an ephemeron
+hook: plain `gc::collect`, compaction's re-mark, the incremental marker);
+the realm lists every weak collection (`realm::weak_coll`) and runs them
+through the collection's ephemeron fixpoint (a value lives while its key
+does, to a fixpoint, so chains across tables resolve and value-to-key
+cycles die), then drops the dead keys' entries before the sweep. A minor
+collection scans only the weak collections made since the last one and
+the remembered old ones — of one only appended to, the appended entries —
+every old key presumed alive; `KATAAN_GC_VERIFY` reports an old weak
+collection outside the remembered set holding a young entry. `WeakRef`
+holds its target in a one-entry weak box, kept until the job ends
+(`AddToKeptObjects`; the collecting event loop clears the list before each
+job); a `FinalizationRegistry`'s cells are a `Map` from a weak target box to
+`[held value, token box]`, and a collection that empties a target box
+queues the cleanup, which the event loop runs as a job of its own (before
+it never ran). A loop filing 200k objects in a `WeakMap`, a `WeakSet` and a
+registry runs ~196k of the cleanups by its end (none before) at 92 MB RSS
+(163 MB before, every entry kept).
+**Module bodies collect while `Evaluate()` runs:** the graph walk's frames
+hold module keys only (the capability lives in its record, rooted with the
+graph), so `gc_world_is_simple` no longer declines during an evaluation;
+the outermost `evaluate_entry` runs `Evaluate()` under a root scope of the
+event loop's level (`Interp::with_module_body_gc`), and so does the loop's
+own job running an async module's continuation
+(`AsyncModuleExecutionFulfilled` / `Rejected`): a body called while that
+scope is the live one (`ModuleRegistry::body_gc`) is entered as a
+collecting callback. An ESM graph whose two modules each churn 10M objects
+around a top-level `await` peaks at 22 MB RSS (2.77 GB before). Tests:
+`nbexec::gc_weak_tests` (entries dying with their keys, observed through
+cleanups and the heap's size; chains and cycles across tables; an old table
+keyed by young objects; a `ShadowRealm` key; `WeakRef` within and after a
+job; unregistering; a module's top-level loop; a top-level-await graph)
+and `host::gc_tests::a_weakmap_keyed_by_vm_sandboxes_does_not_keep_their_realms`,
+also under `KATAAN_GC_VERIFY=panic KATAAN_GC_THRESHOLD=256`, `KATAAN_GC_MINOR=0`
+and `KATAAN_JIT=0|eager`. **Still open:** a module body evaluated from
+anywhere else (a dynamic `import()`, a deferred namespace's first access,
+`ShadowRealm.prototype.importValue`, a multi-realm program) still does not
+collect; a `FinalizationRegistry` cleanup runs only from the collecting
+event loop; dead realms wait for a *full* collection
 (minor ones root every realm), and a JIT-compiled top-level loop whose
 allocations happen in natives reaches a collecting safepoint rarely, so
 up to ~1,000 dead `ShadowRealm`s were seen waiting at once (~180 under
