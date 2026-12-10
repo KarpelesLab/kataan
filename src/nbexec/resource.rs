@@ -448,7 +448,12 @@ impl Interp {
         self.realm.multi_realm = true;
         self.realm
             .set_running_realm(crate::realm::Realm::REALM_BUILDING);
+        // (The list's storage is kept for the next realm.)
+        let buf = core::mem::take(&mut self.realm.building_buf);
+        let outer_building = self.realm.building_fns.replace(buf);
         self.install_globals();
+        let mut built_fns =
+            core::mem::replace(&mut self.realm.building_fns, outer_building).unwrap_or_default();
         self.release_env(held);
         if self.own_stack {
             self.drop_proto_stack();
@@ -508,64 +513,27 @@ impl Interp {
         // (Its intrinsics name it: entering it makes it the running realm.)
         self.created_realms[idx].intrinsics.realm =
             u32::try_from(idx + 1).unwrap_or(crate::realm::Realm::REALM_BUILDING);
-        // `GetFunctionRealm` tagging: every callable reachable from this realm's
-        // global (its `Object`/`Function`/`Array`/… constructors AND their
-        // prototype methods / accessor getters+setters / static methods, each a
-        // distinct heap cell from every other realm's) belongs to realm `idx`.
-        // Recording them lets `GetPrototypeFromConstructor` pick *this* realm's
-        // intrinsic default for a cross-realm `newTarget`, lets a cross-realm
-        // intrinsic method throw *this* realm's `%TypeError%` (see `make_error`),
-        // and lets `ArraySpeciesCreate` recognize `realmC.[[%Array%]]`.
-        //
-        // A *bounded breadth-first* walk over own data properties (recursing into
-        // object values) and accessor getters/setters, guarded by a `visited` set,
-        // so the shared iterator/regexp/intl prototypes and any cycles terminate.
-        if let Some(gt) = new_global_this.as_handle().map(Handle::from_raw) {
-            let mut visited = alloc::collections::BTreeSet::new();
-            let mut queue = alloc::vec::Vec::new();
-            queue.push((gt, 0u32));
-            visited.insert(gt.to_raw());
-            while let Some((obj, depth)) = queue.pop() {
-                if depth > 3 {
-                    continue;
-                }
-                // A native cell (a constructor such as `String`/`Array`) stores its
-                // own properties — including `prototype` and static methods — in an
-                // *auxiliary* object, not the cell itself, so both key stores must
-                // be walked to reach e.g. `String.prototype` (and thence its methods).
-                let mut keys = self.realm.object_all_keys(obj);
-                keys.extend(self.realm.aux_all_keys(obj));
-                for key in keys {
-                    // Accessor (getter/setter) — tag both halves; they never carry
-                    // a nested object graph to recurse into.
-                    if let Some((g, s)) = self.realm.accessor(obj, &key) {
-                        for f in [g, s] {
-                            if let Some(h) = f.as_handle().map(Handle::from_raw)
-                                && self.is_callable(h)
-                            {
-                                self.note_fn_realm_once(h.to_raw(), idx);
-                            }
-                        }
-                        continue;
-                    }
-                    let Some(v) = self.realm.get_property(obj, &key) else {
-                        continue;
-                    };
-                    let Some(h) = v.as_handle().map(Handle::from_raw) else {
-                        continue;
-                    };
-                    if self.is_callable(h) {
-                        self.note_fn_realm_once(h.to_raw(), idx);
-                    }
-                    // Recurse into object values (a constructor's `.prototype`, a
-                    // namespace object such as `Math`/`JSON`/`Reflect`, …) once, so
-                    // prototype methods are tagged. Bounded by `visited` + depth.
-                    if self.is_object_value(v) && visited.insert(h.to_raw()) {
-                        queue.push((h, depth + 1));
-                    }
-                }
+        // `GetFunctionRealm` tagging: every function the build made (its
+        // `Object`/`Function`/`Array`/… constructors AND their prototype
+        // methods / accessor getters+setters / static methods, each a distinct
+        // heap cell from every other realm's) belongs to realm `idx`, and so
+        // does its `%Function.prototype%` (itself callable). Recording them
+        // lets `GetPrototypeFromConstructor` pick *this* realm's intrinsic
+        // default for a cross-realm `newTarget`, lets a cross-realm intrinsic
+        // method throw *this* realm's `%TypeError%` (see `make_error`), and
+        // lets `ArraySpeciesCreate` recognize `realmC.[[%Array%]]`. (A
+        // function a collection during the build freed is skipped.)
+        for &raw in built_fns
+            .iter()
+            .chain(new_intrinsics.function_proto.map(Handle::to_raw).iter())
+        {
+            let h = Handle::from_raw(raw);
+            if self.realm.is_live(h) && self.is_callable(h) {
+                self.note_fn_realm_once(raw, idx);
             }
         }
+        built_fns.clear();
+        self.realm.building_buf = built_fns;
         idx
     }
 

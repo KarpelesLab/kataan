@@ -56,3 +56,14 @@ fn vm_scripts_and_contexts() {
 fn vm_from_esm() {
     assert_eq!(run("esm.mjs"), expected("esm.mjs"));
 }
+
+/// Code running inside a context (calls, array, string, `Map` and
+/// `instanceof` fast paths making the context's objects), main code calling
+/// a context's function in a hot loop with each realm's own
+/// `String.prototype`, prototype changes seen across a realm switch, and the
+/// realm of a context's built-ins reached only through a prototype
+/// (`%TypedArray%`).
+#[test]
+fn vm_realms_fast_paths() {
+    assert_eq!(run("realms.js"), expected("realms.js"));
+}

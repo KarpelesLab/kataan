@@ -1,0 +1,8 @@
+%TypedArray%() true false
+%TypedArray%.from true false
+199990000,33,true,true,true,43,true,999,600,120,1
+[ true, true, true, true ] [ false, false, false, false ]
+ctx:3/main:4 ctx:3/main:4 ctx:3/main:4
+2 2 2 2 4 4 4
+undefined 5 5
+2000 true

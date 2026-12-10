@@ -178,6 +178,8 @@ impl Realm {
             running_realm: self.running_realm.clone(),
             realms_made: self.realms_made.clone(),
             created_fns: self.created_fns.clone(),
+            building_fns: self.building_fns.clone(),
+            building_buf: alloc::vec::Vec::new(),
             coll_hint: self.coll_hint.clone(),
             str_special: self.str_special.clone(),
             regexp_special: self.regexp_special.clone(),

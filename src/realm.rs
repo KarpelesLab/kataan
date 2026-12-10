@@ -902,6 +902,13 @@ pub struct Realm {
     /// its realm. (A slot freed and reused keeps its bit until the host
     /// rebuilds the map: only ever a needless general path.)
     created_fns: Vec<u64>,
+    /// While a created realm is built (`Interp::create_realm_env`): the raw
+    /// handles of every function cell allocated, so the realm's functions are
+    /// tagged with it once it has an index (`GetFunctionRealm`) without a
+    /// walk over its objects. `None` otherwise.
+    pub(crate) building_fns: Option<Vec<u64>>,
+    /// [`Realm::building_fns`]'s storage between builds.
+    pub(crate) building_buf: Vec<u64>,
     /// The last `Map`/`Set` lookup's hit (`coll_fast`): the collection's
     /// handle bits, the key's bits as passed, and the entry's position, so
     /// the update that follows it (`m.set(k, (m.get(k) || 0) + 1)`) finds
@@ -1526,6 +1533,8 @@ impl Realm {
             running_realm: 0,
             realms_made: 0,
             created_fns: Vec::new(),
+            building_fns: None,
+            building_buf: Vec::new(),
             coll_hint: (u64::MAX, 0, 0),
             str_special: false,
             regexp_special: false,
@@ -5305,13 +5314,26 @@ impl Realm {
 
     /// Allocates a built-in (native) function with the given id.
     pub fn new_native(&mut self, id: u16) -> Handle {
-        self.heap.alloc(Cell::Native(id))
+        let h = self.heap.alloc(Cell::Native(id));
+        self.note_building_fn(h);
+        h
+    }
+
+    /// Notes the function cell `h` just allocated while a realm is built
+    /// (see [`Realm::building_fns`]).
+    #[inline]
+    fn note_building_fn(&mut self, h: Handle) {
+        if let Some(v) = &mut self.building_fns {
+            v.push(h.to_raw());
+        }
     }
 
     /// Allocates a **host** (dynamically-registered) native function naming the
     /// registry entry `id` (see `Interp::register_fn`, `ROADMAP.md` §4.0).
     pub fn new_host_fn(&mut self, id: u32) -> Handle {
-        self.heap.alloc(Cell::HostFn(id))
+        let h = self.heap.alloc(Cell::HostFn(id));
+        self.note_building_fn(h);
+        h
     }
 
     /// The host-function registry index at `handle`, or `None` if the cell is
@@ -6162,7 +6184,9 @@ impl Realm {
 
     /// Allocates a bound native function (e.g. a promise resolve/reject).
     pub fn new_bound_native(&mut self, id: u16, target: Handle) -> Handle {
-        self.heap.alloc(Cell::BoundNative { id, target })
+        let h = self.heap.alloc(Cell::BoundNative { id, target });
+        self.note_building_fn(h);
+        h
     }
 
     /// Allocates a `Date` from a millisecond timestamp.
@@ -6629,21 +6653,25 @@ impl Realm {
     /// Allocates a bytecode-VM closure over function-table entry `func`
     /// capturing `captures`.
     pub fn new_vm_function(&mut self, func: u32, captures: Vec<NanBox>) -> Handle {
-        self.heap.alloc(Cell::VmFunction {
+        let h = self.heap.alloc(Cell::VmFunction {
             func,
             owes_proto: false,
             captures: captures.into(),
-        })
+        });
+        self.note_building_fn(h);
+        h
     }
 
     /// [`new_vm_function`](Self::new_vm_function) over a slice of captures
     /// (a small closure's stay inline in its cell: no other allocation).
     pub fn new_vm_function_from(&mut self, func: u32, captures: &[NanBox]) -> Handle {
-        self.heap.alloc(Cell::VmFunction {
+        let h = self.heap.alloc(Cell::VmFunction {
             func,
             owes_proto: false,
             captures: crate::cell::Captures::from_slice(captures),
-        })
+        });
+        self.note_building_fn(h);
+        h
     }
 
     /// Replaces the captured values of the VM closure at `handle` (a snapshot
