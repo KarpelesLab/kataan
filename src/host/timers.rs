@@ -86,6 +86,10 @@ pub fn exit_process(code: i32) -> ! {
     // Node's exit does.)
     #[cfg(feature = "module")]
     super::coreprims::reset_terminal();
+    // (A forked child's channel to its parent closes gracefully, so the
+    // messages it sent last are not lost to a reset.)
+    #[cfg(feature = "module")]
+    super::child::close_parent_channel_for_exit();
     std::process::exit(code)
 }
 

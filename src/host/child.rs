@@ -80,6 +80,49 @@ enum IpcOut {
 /// the first interpreter does: not a worker thread's).
 static IPC_CLAIMED: AtomicBool = AtomicBool::new(false);
 
+/// The process is exiting: closes this child's channel to its parent
+/// gracefully. A socket closed with unread incoming data is reset, and a
+/// reset can make the parent drop what it has not read yet — the messages
+/// this child sent just before exiting (a TCP channel on Windows lost a
+/// worker's `'online'` that way). So the write side is half-closed (a FIN
+/// after the data), then what the parent sent is read and dropped until its
+/// end or a short deadline, before the process closes the socket.
+pub(super) fn close_parent_channel_for_exit() {
+    let streams: Vec<IpcStream> = IPC.with(|m| {
+        let mut m = m.borrow_mut();
+        let ids: Vec<u64> = m
+            .iter()
+            .filter(|(_, o)| matches!(o, IpcOut::Direct(_)))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| match m.remove(&id) {
+                Some(IpcOut::Direct(s)) => Some(s),
+                _ => None,
+            })
+            .collect()
+    });
+    for mut s in streams {
+        s.shutdown_write();
+        let deadline = std::time::Instant::now() + Duration::from_millis(100);
+        s.set_read_timeout(Duration::from_millis(20));
+        let mut buf = [0u8; 4096];
+        while std::time::Instant::now() < deadline {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+    }
+}
+
 /// Set (to `advanced`) in a forked child whose channel uses the structured
 /// clone (`serialization: 'advanced'`) instead of JSON.
 const IPC_SERIALIZATION_ENV: &str = "KATAAN_IPC_SERIALIZATION";
@@ -110,6 +153,32 @@ impl IpcStream {
             }
             Self::Tcp(s) => {
                 let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    /// Half-closes the channel for writing: a FIN follows what was
+    /// written.
+    fn shutdown_write(&self) {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }
+            Self::Tcp(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }
+        }
+    }
+
+    fn set_read_timeout(&self, t: Duration) {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let _ = s.set_read_timeout(Some(t));
+            }
+            Self::Tcp(s) => {
+                let _ = s.set_read_timeout(Some(t));
             }
         }
     }
