@@ -2,10 +2,11 @@
 // (what `process.stdin` / `process.stdout` / `process.stderr` are on a
 // terminal). Only the standard streams can be terminals here; the window
 // size and raw mode are native (src/host/coreprims.rs). The streams are
-// `stream.Readable` / `stream.Writable`s rather than `net.Socket`s, and no
-// `resize` event fires on its own: the host catches no signals (SIGWINCH
-// included; see ROADMAP's `process` notes), so `_refreshSize()` re-reads the
-// size and emits it when it changed.
+// `stream.Readable` / `stream.Writable`s rather than `net.Socket`s. On Unix,
+// `process.stdout` / `process.stderr` listen for SIGWINCH (see
+// src/host/js/process.js) and call `_refreshSize()`, which re-reads the size
+// and emits `'resize'` when it changed. Windows has no SIGWINCH and the
+// console's resizes are not watched, so no `'resize'` fires there.
 (function (lib, h) {
 "use strict";
 var g = globalThis;

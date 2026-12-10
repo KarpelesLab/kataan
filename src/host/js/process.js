@@ -44,6 +44,11 @@ function stdioStream(fd, write) {
   };
   s.destroySoon = s.destroy;
   s._destroy = function (err, cb) { cb(err); };
+  // A terminal's size follows SIGWINCH (`'resize'`), as in Node.
+  if (s.isTTY && typeof s._refreshSize === "function" && proc.platform !== "win32" &&
+      typeof h.signalMain === "function" && h.signalMain()) {
+    proc.on("SIGWINCH", function () { s._refreshSize(); });
+  }
   return s;
 }
 var stdout, stderr, stdin;
@@ -98,6 +103,83 @@ proc.exit = function exit(code) {
 };
 proc.reallyExit = proc.exit;
 proc.abort = function abort() { h.exit(134); };
+
+// ----------------------------------------------------- signals and kill
+// A signal's OS handler is in while `process` has listeners for it (the
+// `newListener` / `removeListener` hooks, as Node's are); each delivery
+// emits `(name, signum)`. Only the main thread's `process` gets signals.
+// The native side is src/host/signals.rs.
+var signalNums = typeof h.signalTable === "function" ? h.signalTable() : {};
+function isSignal(type) {
+  return typeof type === "string" && Object.prototype.hasOwnProperty.call(signalNums, type);
+}
+function errnoError(err, syscall) {
+  var e = new Error(syscall + " " + err[1]);
+  e.errno = err[0];
+  e.code = err[1];
+  e.syscall = syscall;
+  return e;
+}
+function received(v) {
+  if (v == null) return "Received " + v;
+  if (typeof v === "function") return "Received function " + (v.name || "<anonymous>");
+  if (typeof v === "object") {
+    return v.constructor && v.constructor.name ? "Received an instance of " + v.constructor.name : "Received " + inspect(v);
+  }
+  var shown = typeof v === "string" ? "'" + v + "'" : inspect(v);
+  if (shown.length > 28) shown = shown.slice(0, 25) + "...";
+  return "Received type " + typeof v + " (" + shown + ")";
+}
+if (typeof h.signalStart === "function" && h.signalMain()) {
+  var watching = false;
+  var listening = Object.create(null);
+  var onSignal = function (signum) {
+    for (var name in listening) {
+      if (signalNums[name] === signum) proc.emit(name, name, signum);
+    }
+  };
+  proc.on("newListener", function (type) {
+    if (!isSignal(type) || listening[type]) return;
+    if (!watching) {
+      h.signalWatch(onSignal);
+      watching = true;
+    }
+    var err = h.signalStart(signalNums[type]);
+    if (err !== 0) throw errnoError(err, "uv_signal_start");
+    listening[type] = true;
+  });
+  proc.on("removeListener", function (type) {
+    if (!listening[type] || proc.listenerCount(type) !== 0) return;
+    delete listening[type];
+    // (`SIGIO` and `SIGPOLL` share a number.)
+    for (var other in listening) if (signalNums[other] === signalNums[type]) return;
+    h.signalStop(signalNums[type]);
+  });
+}
+if (typeof h.processKill === "function") {
+  proc.kill = function kill(pid, sig) {
+    // (As Node checks: a numeric string passes.)
+    if (pid != (pid | 0)) {
+      var te = new TypeError('The "pid" argument must be of type number. ' + received(pid));
+      te.code = "ERR_INVALID_ARG_TYPE";
+      throw te;
+    }
+    var num;
+    if (sig === (sig | 0)) num = sig;
+    else {
+      sig = sig || "SIGTERM";
+      if (!isSignal(sig) || !signalNums[sig]) {
+        var ue = new TypeError("Unknown signal: " + sig);
+        ue.code = "ERR_UNKNOWN_SIGNAL";
+        throw ue;
+      }
+      num = signalNums[sig];
+    }
+    var err = h.processKill(Number(pid), num);
+    if (err !== 0) throw errnoError(err, "kill");
+    return true;
+  };
+}
 
 proc.emitWarning = function emitWarning(warning, type, code) {
   var w = warning;
