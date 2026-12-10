@@ -334,13 +334,12 @@ function fatal(err, code) {
 }
 // `process.setUncaughtExceptionCaptureCallback(fn)`: `fn` takes every
 // uncaught exception instead of the 'uncaughtException' event. `node:domain`
-// installs `proc[kDomainCapture]` instead (it returns whether the active
+// installs `h.domainCapture` instead (it returns whether the active
 // domain took the error), which makes the public setter throw.
 var captureFn = null;
-var kDomainCapture = Symbol.for("kataan.domainCapture");
 proc.domain = null;
 proc.setUncaughtExceptionCaptureCallback = function setUncaughtExceptionCaptureCallback(fn) {
-  if (typeof proc[kDomainCapture] === "function") {
+  if (typeof h.domainCapture === "function") {
     var de = new Error("The `domain` module is in use, which is mutually exclusive with calling process.setUncaughtExceptionCaptureCallback()");
     de.code = "ERR_DOMAIN_CANNOT_SET_UNCAUGHT_EXCEPTION_CAPTURE";
     throw de;
@@ -361,7 +360,7 @@ proc.setUncaughtExceptionCaptureCallback = function setUncaughtExceptionCaptureC
 };
 proc.hasUncaughtExceptionCaptureCallback = function hasUncaughtExceptionCaptureCallback() {
   if (captureFn !== null) return true;
-  var dc = proc[kDomainCapture];
+  var dc = h.domainCapture;
   return typeof dc === "function" && proc.domain !== null && proc.domain !== undefined;
 };
 function onUncaught(err, fromPromise) {
@@ -375,7 +374,7 @@ function onUncaught(err, fromPromise) {
     try { captureFn(err); } catch (e3) { fatal(e3, 7); }
     return;
   }
-  var dcap = proc[kDomainCapture];
+  var dcap = h.domainCapture;
   if (typeof dcap === "function" && !fromPromise) {
     var took = false;
     try { took = dcap(err); } catch (e4) { fatal(e4, 7); }
@@ -429,14 +428,13 @@ function warnRejection(reason) {
   w2.name = "UnhandledPromiseRejectionWarning";
   proc.emitWarning(w2);
 }
-// `node:domain` installs `proc[kDomainRejection](reason, asyncContext)`: a
+// `node:domain` installs `h.domainRejection(reason, asyncContext)`: a
 // rejection left unhandled in a domain goes to the domain's 'error' (it
 // returns whether the domain took it), as Node does.
-var kDomainRejection = Symbol.for("kataan.domainRejection");
 function unhandled(promise, reason, context) {
   if (mode === undefined) mode = rejectionMode();
   reported.add(promise);
-  var dr = proc[kDomainRejection];
+  var dr = h.domainRejection;
   if (typeof dr === "function" && dr(reason, context)) return;
   if (mode === "strict") {
     onUncaught(rejectionError(reason), true);
@@ -470,7 +468,12 @@ function onRejections(events) {
   }
   for (var k = 0; k < pending.length; k++) if (pending[k]) unhandled(pending[k][0], pending[k][1], pending[k][3]);
 }
+// (The event loop's hooks, handed over by src/host/timers.rs on `process`:
+// moved off it, to the host object, so scripts do not see them.)
 var loopHooks = proc[Symbol.for("kataan.loopHooks")];
+h.runTicks = proc[Symbol.for("kataan.runTicks")];
+delete proc[Symbol.for("kataan.loopHooks")];
+delete proc[Symbol.for("kataan.runTicks")];
 if (typeof loopHooks === "function") {
   loopHooks(onUncaught, onRejections);
   // A throw from a `queueMicrotask` callback is an uncaught exception (not a
@@ -594,6 +597,12 @@ if (typeof g.setTimeout === "function" && typeof h.timerRef === "function") {
   // `util.promisify(setTimeout)` / `(setImmediate)` resolve after the delay.
   // (Getters, as Node's, each handing out one function.)
   var custom = Symbol.for("nodejs.util.promisify.custom");
+  // (`node:timers/promises`' functions, where the loader is in.)
+  var promised = function (name, fallback) {
+    var cjs = typeof __kataan_cjs === "object" ? __kataan_cjs : undefined;
+    var tp = cjs ? cjs.builtin("timers/promises") : undefined;
+    return tp && typeof tp[name] === "function" ? tp[name] : fallback;
+  };
   var promisedTimeout = function setTimeout(ms, value) {
     return new Promise(function (resolve) { g.setTimeout(resolve, ms, value); });
   };
@@ -601,10 +610,10 @@ if (typeof g.setTimeout === "function" && typeof h.timerRef === "function") {
     return new Promise(function (resolve) { g.setImmediate(resolve, value); });
   };
   Object.defineProperty(g.setTimeout, custom, {
-    configurable: true, enumerable: true, get: function () { return promisedTimeout; }
+    configurable: true, enumerable: true, get: function () { return promised("setTimeout", promisedTimeout); }
   });
   Object.defineProperty(g.setImmediate, custom, {
-    configurable: true, enumerable: true, get: function () { return promisedImmediate; }
+    configurable: true, enumerable: true, get: function () { return promised("setImmediate", promisedImmediate); }
   });
 }
 
@@ -911,14 +920,12 @@ if (typeof proc.hrtime === "function" && typeof proc.hrtime.bigint === "function
 }
 
 // Run when the program finishes on its own (the CLI calls it).
-Object.defineProperty(proc, Symbol.for("kataan.exit"), {
-  value: function () {
+h.processExit = (function () {
     if (exiting) return proc.exitCode;
     exiting = true;
     proc._exiting = true;
     var code = proc.exitCode === undefined ? 0 : Number(proc.exitCode) | 0;
     proc.emit("exit", code);
     return proc.exitCode === undefined ? code : Number(proc.exitCode) | 0;
-  }
 });
 })

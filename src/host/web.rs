@@ -36,6 +36,24 @@ pub fn install(interp: &mut Interp) {
     install_url(interp);
     install_performance(interp);
     install_console(interp);
+    // As Node's: the URL classes are non-enumerable globals with read-only,
+    // non-enumerable prototypes.
+    if let Some(g) = interp.global_object() {
+        for name in ["URL", "URLSearchParams"] {
+            let Some(ctor) = interp
+                .realm()
+                .get_property(g, name)
+                .and_then(|v| v.as_handle())
+                .map(Handle::from_raw)
+            else {
+                continue;
+            };
+            let realm = interp.realm_mut();
+            realm.mark_hidden(ctor, "prototype");
+            realm.set_readonly_property(ctor, "prototype");
+            realm.mark_hidden(g, name);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1642,15 +1660,26 @@ fn install_console(interp: &mut Interp) {
     // The printing methods (log/info/warn/error/debug) share Node's
     // `formatWithOptions` (src/host/inspect.rs) and emit via the persisted
     // native logger.
-    // (`dirxml` logs its arguments, as Node's does.)
-    for name in ["log", "info", "warn", "error", "debug", "dirxml"] {
+    // (Named as Node's: `info` / `debug` / `dirxml` are copies of `log`,
+    // `error` of `warn`.)
+    for (name, fn_name) in [
+        ("log", "log"),
+        ("info", "log"),
+        ("debug", "log"),
+        ("dirxml", "log"),
+        ("warn", "warn"),
+        ("error", "warn"),
+    ] {
         let st = state.clone();
-        let to_err = matches!(name, "warn" | "error");
-        add_method(interp, console, name, 0, move |cx, _this, args| {
+        let to_err = fn_name == "warn";
+        let f = interp.register_fn(fn_name, 0, move |cx, _this, args| {
             let line = super::inspect::format_log(cx, args, to_err)?;
             emit_to(cx, log_idx, st.borrow().indent, &line, to_err);
             Ok(NanBox::undefined())
         });
+        if let Some(h) = console.as_handle().map(Handle::from_raw) {
+            interp.realm_mut().set_property(h, name, f);
+        }
     }
 
     // clear() — on a terminal stdout, the cursor home and the screen below
@@ -1664,7 +1693,7 @@ fn install_console(interp: &mut Interp) {
 
     // dir(obj, options) — `inspect` without custom inspectors.
     let st = state.clone();
-    add_method(interp, console, "dir", 1, move |cx, _this, args| {
+    add_method(interp, console, "dir", 2, move |cx, _this, args| {
         let s = super::inspect::inspect_for_dir(cx, arg(args, 0), arg(args, 1))?;
         emit(cx, log_idx, st.borrow().indent, &s);
         Ok(NanBox::undefined())
@@ -1687,7 +1716,7 @@ fn install_console(interp: &mut Interp) {
     // assert(cond, ...msg) — as `console.warn` with an "Assertion failed"
     // prefix (merged into a string format argument).
     let st = state.clone();
-    add_method(interp, console, "assert", 0, move |cx, _this, args| {
+    add_method(interp, console, "assert", 1, move |cx, _this, args| {
         if cx.to_boolean(arg(args, 0)) {
             return Ok(NanBox::undefined());
         }
@@ -1708,7 +1737,7 @@ fn install_console(interp: &mut Interp) {
     // table(data, properties) — Node's box-drawn table; non-tabular data is
     // logged.
     let st = state.clone();
-    add_method(interp, console, "table", 1, move |cx, _this, args| {
+    add_method(interp, console, "table", 2, move |cx, _this, args| {
         let data = arg(args, 0);
         let text = match super::inspect::table(cx, data, arg(args, 1))? {
             Some(t) => t,
@@ -1718,10 +1747,11 @@ fn install_console(interp: &mut Interp) {
         Ok(NanBox::undefined())
     });
 
-    // group / groupCollapsed (print label, then indent)
+    // group / groupCollapsed (print label, then indent; both named `group`,
+    // as Node's)
     for name in ["group", "groupCollapsed"] {
         let st = state.clone();
-        add_method(interp, console, name, 0, move |cx, _this, args| {
+        let f = interp.register_fn("group", 0, move |cx, _this, args| {
             let indent = st.borrow().indent;
             if !args.is_empty() {
                 let line = super::inspect::format_log(cx, args, false)?;
@@ -1730,6 +1760,9 @@ fn install_console(interp: &mut Interp) {
             st.borrow_mut().indent += 1;
             Ok(NanBox::undefined())
         });
+        if let Some(h) = console.as_handle().map(Handle::from_raw) {
+            interp.realm_mut().set_property(h, name, f);
+        }
     }
 
     // groupEnd

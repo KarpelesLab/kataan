@@ -55,6 +55,8 @@ var TypeErr = g.TypeError, Err = g.Error;
 var hResolve = h.resolve, hFormat = h.format, hRead = h.read, hAdd = h.addBuiltin, hCwd = h.cwd, hCompile = h.compile;
 var cache = create(null);
 var builtins = create(null);
+// `URL.createObjectURL`'s registry.
+var blobURLs = new g.Map();
 var gPath = g.path, gUtil = g.util;
 var mainModule;
 
@@ -340,7 +342,15 @@ if (gUtil) {
 if (g.Buffer) {
   var bufMod = { Buffer: g.Buffer, atob: g.atob, btoa: g.btoa, get Blob() { return g.Blob; }, get File() { return g.File; } };
   var bx = h.bufferMod || {};
-  keys(bx).forEach(function (k) { bufMod[k] = bx[k]; });
+  // (Each with its attributes: `constants` is read-only.)
+  keys(bx).forEach(function (k) { defProp(bufMod, k, g.Object.getOwnPropertyDescriptor(bx, k)); });
+  var resolveObjectURL = function resolveObjectURL(url) {
+    var blob = blobURLs.get(String(url));
+    return blob;
+  };
+  defProp(bufMod, "resolveObjectURL", { configurable: true, enumerable: true,
+    get: function () { return resolveObjectURL; },
+    set: function (v) { defProp(bufMod, "resolveObjectURL", { value: v, writable: true, configurable: true, enumerable: true }); } });
   addBuiltin("buffer", bufMod);
 }
 var lib = h.lib || {};
@@ -399,19 +409,84 @@ if (g.setTimeout) {
     });
   };
   var tp = {
-    setTimeout: function setTimeout(ms, value, opts) {
+    setTimeout: function setTimeout(ms, value, opts = {}) {
       return later(function (f) { return g.setTimeout(f, ms); }, g.clearTimeout, value, opts);
     },
-    setImmediate: function setImmediate(value, opts) {
+    setImmediate: function setImmediate(value, opts = {}) {
       var sched = g.setImmediate || function (f) { return g.setTimeout(f, 0); };
       return later(sched, g.clearImmediate || g.clearTimeout, value, opts);
+    },
+    // `value` every `ms` milliseconds, as an async iterator; ticks that come
+    // while the consumer is busy are counted, not lost.
+    setInterval: async function* setInterval(ms, value, opts = {}) {
+      var signal = opts && opts.signal;
+      if (signal && signal.aborted) throw abortErr(signal);
+      var pending = 0, wake = null, aborted = false;
+      var id = g.setInterval(function () {
+        pending++;
+        if (wake) { var w = wake; wake = null; w(); }
+      }, ms);
+      if (opts && opts.ref === false && id && typeof id.unref === "function") id.unref();
+      var onAbort = function () {
+        aborted = true;
+        if (wake) { var w = wake; wake = null; w(); }
+      };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        for (;;) {
+          if (aborted) throw abortErr(signal);
+          if (pending === 0) {
+            await new Promise(function (resolve) { wake = resolve; });
+            continue;
+          }
+          pending--;
+          yield value;
+        }
+      } finally {
+        g.clearInterval(id);
+        if (signal) signal.removeEventListener("abort", onAbort);
+      }
     }
   };
-  tp.scheduler = {
-    wait: function wait(ms, opts) { return tp.setTimeout(ms, undefined, opts); },
-    yield: function yield_() { return tp.setImmediate(); }
+  class Scheduler {
+    wait(delay, options) { return tp.setTimeout(delay, undefined, options); }
+    yield() { return tp.setImmediate(); }
+  }
+  tp.scheduler = new Scheduler();
+  // Node's legacy timer-list API, deprecated (DEP0095, DEP0096, DEP0126,
+  // DEP0127): an object gets an `_onTimeout` call once idle that long.
+  var deprecateTimers = function (fn, name, code) {
+    var warned = false;
+    function deprecated(...args) {
+      if (!warned) {
+        warned = true;
+        if (g.process && typeof g.process.emitWarning === "function") {
+          g.process.emitWarning("timers." + name + "() is deprecated. Please use setTimeout instead.", "DeprecationWarning", code);
+        }
+      }
+      return apply(fn, this, args);
+    }
+    g.Object.setPrototypeOf(deprecated, fn);
+    return deprecated;
   };
-  t.promises = tp;
+  var kIdle = g.Symbol("kIdleTimer");
+  var unenroll = function unenroll(item) {
+    if (item && item[kIdle] !== undefined) { g.clearTimeout(item[kIdle]); item[kIdle] = undefined; }
+  };
+  var enroll = function enroll(item, msecs) {
+    unenroll(item);
+    item._idleTimeout = msecs;
+  };
+  var active = function active(item) {
+    unenroll(item);
+    if (item && item._idleTimeout >= 0) {
+      item[kIdle] = g.setTimeout(function () { if (typeof item._onTimeout === "function") item._onTimeout(); }, item._idleTimeout);
+    }
+  };
+  t.active = deprecateTimers(active, "active", "DEP0126");
+  t.enroll = deprecateTimers(enroll, "enroll", "DEP0095");
+  t.unenroll = deprecateTimers(unenroll, "unenroll", "DEP0096");
+  defProp(t, "promises", { configurable: true, enumerable: true, get: function () { return tp; } });
   addBuiltin("timers", t);
   addBuiltin("timers/promises", tp);
 }
@@ -538,7 +613,15 @@ Module.isBuiltin = function isBuiltin(id) {
 };
 addBuiltin("module", Module);
 
+// (The shared host object of the bundled modules: src/host/nodelib.rs.)
+var libHost = lib.host;
 h.api = {
+  // Runs the queued nextTicks (src/host/timers.rs's hook).
+  runTicks: function () {
+    var t = libHost && libHost.runTicks;
+    if (!t) { var p = g.process; t = p && p[g.Symbol.for("kataan.runTicks")]; }
+    if (t) t();
+  },
   load: function (key) { return loadKey(key, null, false); },
   runMain: function (key) { loadKey(key, null, true); },
   // A worker's `eval: true` source, as a CommonJS main module named
@@ -592,6 +675,76 @@ h.api = {
   builtin: builtin,
   createRequire: createRequire
 };
+
+// The global object's shape as Node's.
+(function () {
+  var O = g.Object, tag = g.Symbol.toStringTag, own = O.prototype.hasOwnProperty;
+  defProp(g, "global", { value: g, writable: true, enumerable: true, configurable: true });
+  defProp(g, tag, { value: "global", writable: false, enumerable: false, configurable: true });
+  var c = g.console;
+  if (c && typeof c === "object" && !own.call(c, tag)) {
+    O.setPrototypeOf(c, create(O.prototype));
+    defProp(c, tag, { value: "console", writable: false, enumerable: false, configurable: true });
+  }
+  // The timer and scheduling functions are enumerable, with Node's lengths.
+  [["setTimeout", 5], ["setInterval", 5], ["setImmediate", 4], ["clearTimeout"], ["clearInterval"],
+   ["clearImmediate"], ["queueMicrotask"], ["structuredClone", 2]].forEach(function (e) {
+    var d = O.getOwnPropertyDescriptor(g, e[0]);
+    if (!d || !d.configurable) return;
+    defProp(g, e[0], { enumerable: true });
+    if (e[1] !== undefined && typeof d.value === "function") {
+      try { defProp(d.value, "length", { value: e[1] }); } catch (err) { /* a frozen function keeps its own */ }
+    }
+  });
+  var U = g.URL, USP = g.URLSearchParams;
+  if (typeof U === "function") {
+    var statics = {
+      canParse: function canParse(url, base = undefined) {
+        try { new U(url, base); return true; } catch (e) { return false; }
+      },
+      parse: function parse(url, base = undefined) {
+        try { return new U(url, base); } catch (e) { return null; }
+      },
+      // `blob:nodedata:` URLs for Blobs, resolved by `buffer.resolveObjectURL`.
+      createObjectURL: function createObjectURL(obj) {
+        if (!g.Blob || !(obj instanceof g.Blob)) {
+          throw codeError('The "obj" argument must be an instance of Blob.', "ERR_INVALID_ARG_TYPE", TypeErr);
+        }
+        var id = "blob:nodedata:" + g.crypto.randomUUID();
+        blobURLs.set(id, obj);
+        return id;
+      },
+      revokeObjectURL: function revokeObjectURL(url) {
+        if (arguments.length === 0) throw codeError('The "url" argument must be specified', "ERR_MISSING_ARGS", TypeErr);
+        blobURLs.delete(String(url));
+      }
+    };
+    keys(statics).forEach(function (k) {
+      if (!own.call(U, k)) defProp(U, k, { value: statics[k], writable: true, enumerable: true, configurable: true });
+    });
+    var up = U.prototype;
+    defProp(up, tag, { value: "URL", writable: false, enumerable: false, configurable: true });
+    // (Read-only, as Node's.)
+    ["origin", "searchParams"].forEach(function (k) {
+      var d = O.getOwnPropertyDescriptor(up, k);
+      if (d && d.get && d.set && d.configurable) defProp(up, k, { get: d.get, set: undefined });
+    });
+  }
+  if (typeof USP === "function") {
+    var sp = USP.prototype;
+    defProp(sp, tag, { value: "URLSearchParams", writable: false, enumerable: false, configurable: true });
+    if (!own.call(sp, "size") && typeof sp.forEach === "function") {
+      defProp(sp, "size", { configurable: true, enumerable: true, get: function size() {
+        var n = 0;
+        sp.forEach.call(this, function () { n++; });
+        return n;
+      } });
+    }
+    if (typeof sp.entries === "function") {
+      defProp(sp, g.Symbol.iterator, { value: sp.entries, writable: true, enumerable: false, configurable: true });
+    }
+  }
+})();
 
 // The globals only the eager install defines (`path`, `os`, `util`,
 // `querystring`, and the plain-script `require` shim of src/host/node.rs)
@@ -902,7 +1055,7 @@ pub fn run_main(interp: &mut Interp, path: &str) -> Result<NanBox, ExecError> {
     // script run drains on return), as Node runs them after a CommonJS main.
     let src = alloc::format!(
         "__kataan_cjs.runMain({});\n\
-         (function () {{ var p = globalThis.process, t = p && p[Symbol.for(\"kataan.runTicks\")]; if (t) t(); }})();",
+         __kataan_cjs.runTicks();",
         js_string(path)
     );
     run_source(interp, &src, &[])
@@ -916,7 +1069,7 @@ pub fn run_main(interp: &mut Interp, path: &str) -> Result<NanBox, ExecError> {
 pub fn run_eval_main(interp: &mut Interp, source: &str) -> Result<NanBox, ExecError> {
     let src = alloc::format!(
         "__kataan_cjs.runEval({});\n\
-         (function () {{ var p = globalThis.process, t = p && p[Symbol.for(\"kataan.runTicks\")]; if (t) t(); }})();",
+         __kataan_cjs.runTicks();",
         js_string(source)
     );
     run_source(interp, &src, &[])
@@ -1138,10 +1291,10 @@ pub fn before_exit(interp: &mut Interp) -> Result<(), ExecError> {
 /// # Errors
 /// A throw from an `exit` listener.
 pub fn finish(interp: &mut Interp) -> Result<i32, ExecError> {
-    let v = run_source(
-        interp,
-        "(function () { var p = globalThis.process, f = p && p[Symbol.for(\"kataan.exit\")]; return f ? f() : 0; })()",
-        &[],
-    )?;
+    // (`process.js`'s hook: absent while `process`'s Node half is not in.)
+    let Some(exit) = super::nodelib::host_hook(interp, "processExit") else {
+        return Ok(0);
+    };
+    let v = interp.call_with_this(exit, NanBox::undefined(), &[])?;
     Ok(v.as_number().map_or(0, |n| n as i32))
 }

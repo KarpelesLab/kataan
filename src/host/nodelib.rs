@@ -1224,6 +1224,22 @@ if (util && typeof util.isDeepStrictEqual !== "function") {
 }
 })(globalThis.__kataan_lib, globalThis.__kataan_lib_host);"#;
 
+/// The global object's internal slot holding the bundled modules' shared
+/// host object (where `process.js` leaves its hooks: `processExit`, ...).
+pub(crate) const LIB_HOST_KEY: &str = "\u{0}kataanLibHost";
+
+/// The function `name` the bundled modules left on their host object, if
+/// they did.
+pub(crate) fn host_hook(interp: &Interp, name: &str) -> Option<NanBox> {
+    let g = interp.global_object()?;
+    let host = interp.realm().get_property(g, LIB_HOST_KEY)?.as_handle()?;
+    let f = interp
+        .realm()
+        .get_property(crate::heap::Handle::from_raw(host), name)?;
+    let h = crate::heap::Handle::from_raw(f.as_handle()?);
+    interp.is_callable(h).then_some(f)
+}
+
 /// Runs the module sources on `interp` and returns the registry object
 /// (`{ events, stream, fs, … }`, keyed by builtin name).
 ///
@@ -1284,6 +1300,17 @@ pub fn install(interp: &mut Interp) -> NanBox {
     }
     interp.realm_mut().delete_property(g, "__kataan_lib");
     interp.realm_mut().delete_property(g, "__kataan_lib_host");
+    // (The loader reaches the shared host object through the registry: a
+    // non-enumerable entry, so no builtin of that name; the CLI, through an
+    // internal slot of the global object no script can name.)
+    if let Some(l) = lib.as_handle() {
+        interp
+            .realm_mut()
+            .set_hidden_property(crate::heap::Handle::from_raw(l), "host", host);
+    }
+    interp
+        .realm_mut()
+        .set_hidden_property(g, LIB_HOST_KEY, host);
     if let Some(l) = lib.as_handle() {
         let registered: alloc::vec::Vec<&str> = due.iter().map(|d| d.0).collect();
         define_lazy(interp, crate::heap::Handle::from_raw(l), host, &registered);

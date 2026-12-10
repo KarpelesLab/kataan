@@ -76,29 +76,8 @@
 - TextEncoderStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - TransformStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - TransformStreamDefaultController.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- URL data w- function len=1
-+ URL data we function len=1
-- URL.canParse data we function len=1
-- URL.createObjectURL data we function len=1
-- URL.parse data we function len=1
-- URL.prototype data -- object URL
-+ URL.prototype data we object Object
-- URL.prototype.origin accessor get e
-+ URL.prototype.origin accessor get set e
-- URL.prototype.searchParams accessor get e
-+ URL.prototype.searchParams accessor get set e
 - URL.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- URL.prototype[Symbol.toStringTag] data -- string
-- URL.revokeObjectURL data we function len=1
-- URLSearchParams data w- function len=0
-+ URLSearchParams data we function len=0
-- URLSearchParams.prototype data -- object URLSearchParams
-+ URLSearchParams.prototype data we object Object
-- URLSearchParams.prototype.size accessor get e
 - URLSearchParams.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
-- URLSearchParams.prototype[Symbol.iterator] data w- function len=0 name="entries" = URLSearchParams.prototype.entries
-+ URLSearchParams.prototype[Symbol.iterator] data we function len=0
-- URLSearchParams.prototype[Symbol.toStringTag] data -- string
 - WritableStream.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - WritableStreamDefaultController.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
 - WritableStreamDefaultWriter.prototype[Symbol.for(nodejs.util.inspect.custom)] data w- function len=2
@@ -209,43 +188,14 @@
 - buffer.SlowBuffer [[Prototype]] class Uint8Array
 - buffer.SlowBuffer.prototype [[Prototype]] Uint8Array.prototype = Uint8Array.prototype
 - buffer.SlowBuffer.prototype data w- object Object
-- buffer.constants data -e object Object
-+ buffer.constants data we object Object
-- buffer.resolveObjectURL accessor get set e -> function len=1
 + child_process.ChildProcess.prototype.disconnect data we function len=0
 + child_process.ChildProcess.prototype.send data we function len=4
-+ clearInterval data w- function len=1
-- clearInterval data we function len=1
-+ clearTimeout data w- function len=1
-- clearTimeout data we function len=1
 - cluster.[[Prototype]].addListener data we function len=2
 + cluster.[[Prototype]].addListener data we function len=2 name="addListener_"
 - cluster.[[Prototype]].emit data we function len=0
 + cluster.[[Prototype]].emit data we function len=1
 - cluster.[[Prototype]].on data we function len=2 name="addListener" = cluster.[[Prototype]].addListener
 + cluster.[[Prototype]].on data we function len=2 name="addListener_" = cluster.[[Prototype]].addListener
-- console [[Prototype]] ?
-+ console [module] object Object = console
-- console [module] object console = console
-+ console data w- object Object
-- console data w- object console
-+ console.assert data we function len=0
-- console.assert data we function len=1
-+ console.debug data we function len=0
-- console.debug data we function len=0 name="log"
-+ console.dir data we function len=1
-- console.dir data we function len=2
-+ console.dirxml data we function len=0
-- console.dirxml data we function len=0 name="log"
-+ console.error data we function len=0
-- console.error data we function len=0 name="warn"
-+ console.groupCollapsed data we function len=0
-- console.groupCollapsed data we function len=0 name="group"
-+ console.info data we function len=0
-- console.info data we function len=0 name="log"
-+ console.table data we function len=1
-- console.table data we function len=2
-- console[Symbol.toStringTag] data -- string
 - crypto accessor get e -> object Crypto
 + crypto data we object Crypto
 - dgram.Socket.prototype[Symbol.asyncDispose] [[Prototype]] AsyncFunction.prototype
@@ -277,10 +227,6 @@
 - fs.Dir.prototype.readSyncRecursive data w- function len=1
 + fs.Dir.prototype[Symbol.asyncDispose] data w- function len=0
 + fs.Dir.prototype[Symbol.dispose] data w- function len=0
-- global data we object global = globalThis
-+ globalThis data w- object Object = globalThis
-- globalThis data w- object global = globalThis
-- globalThis[Symbol.toStringTag] data -- string
 + http.OutgoingMessage.prototype.writable accessor get -
 - http.WebSocket accessor get e -> function len=1 = WebSocket
 + http.globalAgent.domain data w- null
@@ -402,11 +348,6 @@
 + process.reallyExit data we function len=1
 + process.setUncaughtExceptionCaptureCallback data we function len=1
 - process.setUncaughtExceptionCaptureCallback data we function len=1 name=""
-+ process[Symbol.for(kataan.domainCapture)] data -- function len=1 name="value"
-+ process[Symbol.for(kataan.domainRejection)] data -- function len=2 name="value"
-+ process[Symbol.for(kataan.exit)] data -- function len=0 name="value"
-+ process[Symbol.for(kataan.loopHooks)] data -- function len=2 name="__kataan_loop_hooks"
-+ process[Symbol.for(kataan.runTicks)] data -- function len=0 name="__kataan_run_ticks"
 + querystring.decode data we function len=3 name="parse"
 - querystring.decode data we function len=4 name="parse"
 + querystring.encode data we function len=3 name="stringify"
@@ -418,8 +359,6 @@
 + querystring.unescape data we function len=1
 - querystring.unescape data we function len=2
 - querystring.unescapeBuffer data we function len=2
-+ queueMicrotask data w- function len=1
-- queueMicrotask data we function len=1
 + readline.Interface.prototype.[[Prototype]][Symbol.dispose] data w- function len=0 name=""
 - repl.REPLServer.prototype.close data we function len=0
 - repl.REPLServer.prototype.complete data we function len=0 name=""
@@ -439,12 +378,6 @@
 - repl.Recoverable.prototype data w- object Object
 - repl.builtinModules accessor get set e -> object Array
 + repl.builtinModules data we object Array
-+ setImmediate data we function len=1
-- setImmediate data we function len=4
-+ setInterval data w- function len=2
-- setInterval data we function len=5
-+ setTimeout data w- function len=2
-- setTimeout data we function len=5
 - stream.Readable.ReadableState.prototype.autoDestroy accessor get set -
 - stream.Readable.ReadableState.prototype.closeEmitted accessor get set -
 - stream.Readable.ReadableState.prototype.closed accessor get set -
@@ -505,35 +438,6 @@
 + stream.Writable.prototype[Symbol.asyncDispose] data w- function len=0 name=""
 - stream.Writable.prototype[Symbol.asyncDispose] data we function len=0 name=""
 + stream.Writable.prototype[Symbol.for(nodejs.asyncDispose)] data we function len=0 name=""
-+ structuredClone data w- function len=1
-- structuredClone data we function len=2
-- timers.active [[Prototype]] class active
-- timers.active data we function len=0 name="deprecated"
-- timers.enroll [[Prototype]] class enroll
-- timers.enroll data we function len=0 name="deprecated"
-- timers.promises accessor get e -> object Object = timers/promises
-+ timers.promises data we object Object = timers/promises
-+ timers.setImmediate data we function len=1 = setImmediate
-- timers.setImmediate data we function len=4 = setImmediate
-+ timers.setInterval data we function len=2 = setInterval
-- timers.setInterval data we function len=5 = setInterval
-+ timers.setTimeout data we function len=2 = setTimeout
-- timers.setTimeout data we function len=5 = setTimeout
-- timers.unenroll [[Prototype]] class unenroll
-- timers.unenroll data we function len=0 name="deprecated"
-- timers/promises.scheduler [[Prototype]] Scheduler.prototype
-- timers/promises.scheduler.[[Prototype]].wait data w- function len=2
-- timers/promises.scheduler.[[Prototype]].yield data w- function len=0
-+ timers/promises.scheduler.wait data we function len=2
-+ timers/promises.scheduler.yield data we function len=0 name="yield_"
-- timers/promises.setImmediate data we function len=1 = setImmediate[Symbol.for(nodejs.util.promisify.custom)]
-+ timers/promises.setImmediate data we function len=2
-- timers/promises.setInterval [[Prototype]] AsyncGeneratorFunction.prototype
-- timers/promises.setInterval data we function len=2
-- timers/promises.setInterval.prototype [[Prototype]] ? = AsyncGenerator.prototype
-- timers/promises.setInterval.prototype data w- object AsyncGenerator
-- timers/promises.setTimeout data we function len=2 = setTimeout[Symbol.for(nodejs.util.promisify.custom)]
-+ timers/promises.setTimeout data we function len=3
 + tls.SecureContext data we function len=1
 - tls.SecureContext data we function len=4
 - tls.Server.prototype.setOptions [[Prototype]] class ?

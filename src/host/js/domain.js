@@ -16,14 +16,14 @@
 //   sees it as `process.domain`, and a promise rejected with no handler
 //   while a domain is active goes to the domain's 'error' listeners (as
 //   `emit('error', reason)`, without `domainThrown`) instead of
-//   'unhandledRejection' (`process.js`: `Symbol.for("kataan.domainRejection")`);
+//   'unhandledRejection' (`process.js`: `h.domainRejection`);
 // - `queueMicrotask` (a `Microtask` resource, paired as above; a throw
 //   there leaves the domain and is an uncaught exception) and promise
 //   reactions (`then` / `catch` / `finally`) run their callback inside the
 //   domain active when they were queued;
 // - a throw nothing catches while a domain is active goes to that domain's
 //   'error' listeners (`domainThrown: true`) through the process's capture
-//   hook (`process.js`: `Symbol.for("kataan.domainCapture")`), after which
+//   hook (`process.js`: `h.domainCapture`), after which
 //   the domain stack is empty, as each callback starts with none. A domain
 //   without 'error' listeners leaves the error to 'uncaughtException' / the
 //   fatal path.
@@ -287,8 +287,7 @@ ah.createHook({
 }).enable();
 
 if (proc) {
-  defProp(proc, Symbol.for("kataan.domainCapture"), {
-    value: function (er) {
+  h.domainCapture = (function (er) {
       var d = current();
       if (!d || typeof d._errorHandler !== "function") {
         // (No domain is active: as after a handled one, none is set.)
@@ -296,20 +295,15 @@ if (proc) {
         return false;
       }
       return d._errorHandler(er);
-    },
-    configurable: true
   });
   // A rejection nothing handled, made while a domain was active (`context`:
   // the async context then): the domain's 'error' listeners take it.
-  defProp(proc, Symbol.for("kataan.domainRejection"), {
-    value: function (reason, context) {
-      var d = context instanceof Map ? context.get(als) : undefined;
-      if (!(d instanceof Domain) || EE.prototype.listenerCount.call(d, "error") === 0) return false;
-      d.emit("error", reason);
-      return true;
-    },
-    configurable: true
-  });
+  h.domainRejection = function (reason, context) {
+    var d = context instanceof Map ? context.get(als) : undefined;
+    if (!(d instanceof Domain) || EE.prototype.listenerCount.call(d, "error") === 0) return false;
+    d.emit("error", reason);
+    return true;
+  };
   // `process.domain`: the active domain (an accessor, as in Node).
   defProp(proc, "domain", {
     get: current,
