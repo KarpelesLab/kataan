@@ -2350,11 +2350,16 @@ writes. Measured (peak RSS, a callback churning 6M objects): `fs.readFile`
 `'exit'` 459 → 28 MB, a socket's `'data'` 460 → 29 MB (`fs.promises`
 was already bounded, 29 MB: its continuation is a promise job). Tests:
 `host::gc_tests` (`an_fs_read_file_callback_collects` and its siblings).
-Still a nested call: `fs.watch` (several listener calls per event), a
-TLS `'handshakestart'` (work follows the call), and the sources outside
-these modules (`worker_threads`, `MessagePort`, signals, `dgram`,
-`cluster`) and the `Wake::Io` completions of `fetch` / `crypto` (which
-take `&mut Interp` and settle promises, whose jobs do collect).
+Since converted the same way (2026-12-11): `fs.watch` and signals (one
+call carrying the event's listener batch, which the JS side emits in
+order), a TLS `'handshakestart'` (its held reply flushed by the call's
+`JobCall::then`, after the handlers and only if the socket survives),
+`worker_threads` parent events, `MessagePort` / `BroadcastChannel`,
+`dgram` and `cluster` (`host::gc_tests`: peak live objects ~75k with a
+callback making 2M, 2–6M before). Still nested: the `Wake::Io`
+completions of `fetch` / `crypto` (they settle promises, whose jobs do
+collect) and the structured-clone hooks run while a message is
+deserialized.
 **A method call through a deferred namespace evaluates the module:**
 `import defer * as ns …; ns.get()` called the hoisted function the
 namespace was built with, the module never run (its bindings in their
