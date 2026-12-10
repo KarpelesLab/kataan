@@ -333,3 +333,48 @@ fn a_loop_making_vm_contexts_stays_bounded() {
         );
     }
 }
+
+/// A `WeakMap` / `WeakSet` keyed by a `node:vm` context's sandbox (or
+/// holding what its code made) no longer keeps the context's realm alive:
+/// the tables are ephemeron tables now, so a loop making contexts and
+/// filing each in one stays bounded, the entries kept intact.
+#[test]
+fn a_weakmap_keyed_by_vm_sandboxes_does_not_keep_their_realms() {
+    let n = if cfg!(debug_assertions) || verifying() {
+        300
+    } else {
+        5_000
+    };
+    let mut interp = cli_interp(false);
+    let out = run_on(
+        &mut interp,
+        &format!(
+            "{VM}
+             var byBox = new WeakMap(), fns = new WeakSet(), kept = [];
+             function make(i) {{
+               var box = {{ i: i }};
+               var c = vm.createContext(box);
+               var get = vm.runInContext('(function () {{ return i; }})', c);
+               byBox.set(box, {{ get: get, ctx: c }});
+               fns.add(get);
+               if (i % 500 === 0) kept.push(box);
+             }}
+             for (var i = 0; i < {n}; i++) make(i);
+             kept.map(function (b) {{
+               var e = byBox.get(b);
+               return fns.has(e.get) && e.ctx === b ? e.get() : -1;
+             }}).join('+')"
+        ),
+    );
+    let kept: alloc::vec::Vec<String> = (0..n).step_by(500).map(|i| format!("{i}")).collect();
+    assert_eq!(out, kept.join("+"));
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+    let (live, _) = interp.realm_counts();
+    assert!(live >= kept.len(), "{live} realms alive");
+    if !verifying() && n >= 5_000 {
+        assert!(
+            live < kept.len() + 200,
+            "{live} of {n} realms alive: the WeakMap kept them"
+        );
+    }
+}

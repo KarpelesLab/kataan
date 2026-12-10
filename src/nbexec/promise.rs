@@ -959,6 +959,30 @@ impl Interp {
         Ok(())
     }
 
+    /// Runs the first owed `FinalizationRegistry` cleanup: the registry's
+    /// callback called with the held value. `gc` as for
+    /// [`Self::run_one_macrotask_in`].
+    fn run_one_finalization(&mut self, gc: bool) -> Result<(), ExecError> {
+        let Some((registry, held)) = self.realm.pop_finalization() else {
+            return Ok(());
+        };
+        let Some(cb) = self
+            .realm
+            .get_property(registry, super::FINREG_TAG)
+            .filter(|cb| self.is_callable_value(*cb))
+        else {
+            return Ok(());
+        };
+        if gc {
+            let mut sc = self.root_scope_loop(&[cb]);
+            sc.hold(held);
+            sc.call_cb(cb, NanBox::undefined(), &[held])?;
+            return Ok(());
+        }
+        self.call(cb, &[held])?;
+        Ok(())
+    }
+
     /// Runs the event loop to quiescence: drain all microtasks, then run the
     /// earliest-due `setTimeout` macrotask (draining microtasks after each), until
     /// both queues are empty.
@@ -985,6 +1009,9 @@ impl Interp {
                     let outer_keep = core::mem::replace(&mut self.loop_keep, keep.to_vec());
                     let mut r = Ok(());
                     while r.is_ok() && !self.microtasks.is_empty() {
+                        // A job is over (the script's, the last one's):
+                        // `ClearKeptObjects`.
+                        self.realm.clear_kept_objects();
                         self.event_loop_safepoint(keep);
                         self.job_gc = true;
                         r = self.run_one_microtask();
@@ -1002,8 +1029,24 @@ impl Interp {
             if self.agent_settle_async_wakes() {
                 continue;
             }
+            // A `FinalizationRegistry` cleanup a collection queued runs as a
+            // job of its own (`HostEnqueueFinalizationRegistryCleanupJob`).
+            if self.realm.finalizations_pending() {
+                if let Some(keep) = keep {
+                    self.realm.clear_kept_objects();
+                    self.event_loop_safepoint(keep);
+                    let outer_keep = core::mem::replace(&mut self.loop_keep, keep.to_vec());
+                    let r = self.run_one_finalization(true);
+                    self.loop_keep = outer_keep;
+                    r?;
+                } else {
+                    self.run_one_finalization(false)?;
+                }
+                continue;
+            }
             if !self.macrotasks.is_empty() {
                 if let Some(keep) = keep {
+                    self.realm.clear_kept_objects();
                     self.event_loop_safepoint(keep);
                     // (`keep` is rooted while the timer runs, as for a job.)
                     let outer_keep = core::mem::replace(&mut self.loop_keep, keep.to_vec());

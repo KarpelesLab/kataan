@@ -1352,6 +1352,22 @@ impl<T> Heap<T> {
         })
     }
 
+    /// Whether `handle`'s object is in the **remembered set** now (an old
+    /// object stored into since the last collection, or a sticky one): what a
+    /// minor collection rescans. `false` for a stale handle.
+    #[must_use]
+    pub fn is_remembered(&self, handle: Handle) -> bool {
+        self.slots
+            .get(handle.index as usize)
+            .is_some_and(|s| s.is_live() && s.generation == handle.generation && s.dirty != CLEAN)
+    }
+
+    /// [`remembered_from`](Heap::remembered_from) of `handle`'s slot.
+    #[must_use]
+    pub fn remembered_from_handle(&self, handle: Handle) -> usize {
+        self.remembered_from(handle.index)
+    }
+
     /// A minor collection's mark: promotes `handle`'s object to the old
     /// generation if it is a live young one, returning whether it was (so
     /// whether it still has to be traced). The age *is* the mark bit — every

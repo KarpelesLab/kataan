@@ -2313,6 +2313,25 @@ impl Trace for Cell {
         self.trace_each(visit);
     }
 
+    /// A weak collection's keys and values (see `trace_each`).
+    fn trace_weak<F: FnMut(Handle)>(&self, mut visit: F) {
+        if let Cell::Collection {
+            is_weak: true,
+            entries,
+            ..
+        } = self
+        {
+            for (k, v) in entries {
+                if let Some(raw) = k.as_handle() {
+                    visit(Handle::from_raw(raw));
+                }
+                if let Some(raw) = v.as_handle() {
+                    visit(Handle::from_raw(raw));
+                }
+            }
+        }
+    }
+
     /// An array's elements and a collection's entries from `from` on (each
     /// owns no other handle); anything else whole.
     fn trace_tail<F: FnMut(Handle)>(&self, from: usize, mut visit: F) {
@@ -2324,6 +2343,8 @@ impl Trace for Cell {
                     }
                 }
             }
+            // (A weak collection's entries are ephemerons: `trace_weak`.)
+            Cell::Collection { is_weak: true, .. } => {}
             Cell::Collection { entries, .. } => {
                 for (k, v) in entries.get(from..).unwrap_or(&[]) {
                     if let Some(raw) = k.as_handle() {
@@ -2347,6 +2368,7 @@ impl Trace for Cell {
                     }
                 }
             }
+            Cell::Collection { is_weak: true, .. } => {}
             Cell::Collection { entries, .. } => {
                 for (k, v) in &entries[..to.min(entries.len())] {
                     if let Some(raw) = k.as_handle() {
@@ -2396,6 +2418,10 @@ impl Trace for Cell {
                     }
                 }
             }
+            // A `WeakMap` / `WeakSet` holds its entries weakly: a value
+            // lives while its key does, which the realm's ephemeron pass
+            // decides (`Realm::collect_with`; see `trace_weak`).
+            Cell::Collection { is_weak: true, .. } => {}
             // A collection's keys and values are reachable.
             Cell::Collection { entries, .. } => {
                 for (k, v) in entries {

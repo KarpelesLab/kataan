@@ -246,6 +246,9 @@ impl Realm {
         for v in vals {
             self.write_barrier(h, v);
         }
+        if weak {
+            self.note_weak_coll(h);
+        }
     }
 
     /// Rebinds the target of the bound native `h`.

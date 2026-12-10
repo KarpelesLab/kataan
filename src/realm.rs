@@ -44,6 +44,7 @@ pub(crate) mod snap_access;
 mod sym_memo;
 use method_names::MethodNames;
 mod text_memo;
+mod weak_coll;
 pub(crate) use text_memo::{AccHit, TextHit, getkey_enabled};
 #[cfg(all(feature = "jit", jit_native))]
 pub(crate) use text_memo::{KeyTextLayout, jit_key_text_layout};
@@ -279,6 +280,9 @@ pub struct Realm {
     /// ever survived one, however long ago (they leave only with a full
     /// collection), which grew with the program's run.
     owed_fn_protos_old: usize,
+    /// The weak collections, finalization registries, `WeakRef` kept list
+    /// and owed cleanups (see `realm::weak_coll`).
+    weak: weak_coll::WeakState,
     /// The own-property object an owing closure presents to a reader (see
     /// [`Realm::defer_vm_fn_prototype`]): its `prototype` (non-enumerable,
     /// non-configurable, writable) and constructible marker, exactly the keys
@@ -1519,6 +1523,7 @@ impl Realm {
             hidden_slot_shape: None,
             owed_fn_protos: Vec::new(),
             owed_fn_protos_old: 0,
+            weak: weak_coll::WeakState::default(),
             owed_fn_props: None,
             iter_result_shape: None,
             gen_shapes: [None, None],
@@ -5517,6 +5522,7 @@ impl Realm {
     pub fn set_collection_weak(&mut self, handle: Handle) {
         if let Some(Cell::Collection { is_weak, .. }) = self.heap.get_mut(handle) {
             *is_weak = true;
+            self.note_weak_coll(handle);
         }
     }
 
@@ -7186,6 +7192,12 @@ impl Realm {
             self.regexp_special = true;
         }
         self.heap.swap(a, b);
+        // A weak collection's cell changed handles: list both (the registry
+        // filters the one no longer weak).
+        if self.collection_is_weak(a) || self.collection_is_weak(b) {
+            self.note_weak_coll(a);
+            self.note_weak_coll(b);
+        }
         self.cell_swaps = self.cell_swaps.wrapping_add(1);
         self.regexp_lend_clear();
         // A watched object may have moved: retire every validated chain.
@@ -10184,6 +10196,7 @@ impl Realm {
                 .chain(self.host_roots.handles.iter())
                 .filter_map(|nb| nb.as_handle().map(Handle::from_raw)),
         );
+        self.weak.roots(&mut r, false);
         // Forward-safety JIT shadow roots (empty today — see `jit_shadow_roots`).
         r.extend(
             self.jit_shadow_roots
@@ -10212,6 +10225,8 @@ impl Realm {
     pub fn gc_roots(&self, out: &mut Vec<Handle>) {
         self.gc_roots_but_native_protos(out);
         out.extend(self.vm_fn_meta.iter().map(|(n, _)| *n));
+        // The `WeakRef` targets kept for the current job, the owed cleanups.
+        self.weak.roots(out, false);
     }
 
     /// [`gc_roots`](Self::gc_roots) for a **minor** collection: the same, but
@@ -10225,6 +10240,7 @@ impl Realm {
     /// young, asks for the whole table instead: `gc_side_walk_all`).
     fn gc_roots_minor(&self, out: &mut Vec<Handle>) {
         self.gc_roots_but_native_protos(out);
+        self.weak.roots(out, true);
         // (The function names registered since the last collection; all of
         // them after a compaction, which keeps ages.)
         let fresh = if self.gc_side_walk_all || !fn_meta_watermark() {
@@ -10957,15 +10973,19 @@ impl Realm {
             owed_fn_protos,
             owed_fn_protos_old,
             vm_array_iter,
+            weak,
             ..
         } = self;
+        // The weak collections are ephemeron tables too (`weak_coll`).
+        let mut wscan = weak.scan_full(heap);
         // Phase 1 — mark from the real roots, expanding the weak-key side-tables
         // to a fixpoint (an entry's value is a root only while its key is live).
         let marked = gc::mark_with_ephemerons_scan(
             heap,
             roots.iter().copied(),
             |cell, out| Self::symbol_key_edges(symbols_by_id, cell, out),
-            |_, marked, extra| {
+            |heap, marked, extra| {
+                wscan.expand(heap, marked, extra);
                 Self::ephemeron_expand(marked, aux_props, fn_protos, fn_ctor, extra);
                 // (Not rooted by `gc_roots`: see there.)
                 for (key, proto) in &*native_protos {
@@ -10977,6 +10997,8 @@ impl Realm {
             },
         );
         extern_prune(&marked);
+        let dead = weak.prune_find(heap, &wscan, &marked, true);
+        weak_coll::WeakState::prune_apply(heap, dead);
         Self::prune_values_fns(vm_array_iter, &marked);
         // The owing closures list is weak; every survivor ends old.
         owed_fn_protos.retain(|h| marked.contains(&Handle::from_raw(*h)));
@@ -11009,7 +11031,9 @@ impl Realm {
             },
         );
         // Phase 3 — sweep the unmarked objects and promote the survivors.
-        gc::sweep_full(heap, &marked)
+        let stats = gc::sweep_full(heap, &marked);
+        self.collect_finalizations();
+        stats
     }
 
     /// Runs a **minor** (generational) collection — reclaims only short-lived
@@ -11059,6 +11083,7 @@ impl Realm {
             owed_fn_protos,
             owed_fn_protos_old,
             vm_array_iter,
+            weak,
             ..
         } = self;
         use gc::LiveSet as _;
@@ -11068,6 +11093,7 @@ impl Realm {
         if heap.gc_verify()
             && let Some((container, target)) = gc::remembered_violation(heap, |cell, out| {
                 Self::symbol_key_edges(symbols_by_id, cell, out);
+                Self::weak_verify_edges(cell, out);
             })
         {
             let kind = |h: Handle| match heap.peek(h) {
@@ -11088,11 +11114,14 @@ impl Realm {
                 kind(target)
             ));
         }
+        // The young and the remembered weak collections (`weak_coll`).
+        let mut wscan = weak.scan_minor(heap);
         let mark = gc::mark_minor(
             heap,
             roots,
             |cell, out| Self::symbol_key_edges(symbols_by_id, cell, out),
-            |_, live, extra| {
+            |heap, live, extra| {
+                wscan.expand(heap, live, extra);
                 if walk_all {
                     Self::ephemeron_expand(live, aux_props, fn_protos, fn_ctor, extra);
                 } else {
@@ -11114,6 +11143,10 @@ impl Realm {
             },
         );
         {
+            // (Its liveness view is read before any entry is dropped: an
+            // old key counts as alive, a young one as marked.)
+            let dead = weak.prune_find(heap, &wscan, &gc::MinorLive(heap), false);
+            weak_coll::WeakState::prune_apply(heap, dead);
             let live = gc::MinorLive(heap);
             extern_prune(&live);
             Self::prune_values_fns(vm_array_iter, &live);
@@ -11196,7 +11229,9 @@ impl Realm {
         gc_side_log.clear();
         aux_props.clear_fresh();
         gc_symbol_log.clear();
-        gc::sweep_minor(heap, mark)
+        let stats = gc::sweep_minor(heap, mark);
+        self.collect_finalizations();
+        stats
     }
 
     /// Test-only: the live entry counts of the value-reachable side-tables, used
@@ -11281,16 +11316,27 @@ impl Realm {
                 native_class_tags,
                 owed_fn_protos,
                 owed_fn_protos_old,
+                weak,
                 ..
             } = self;
+            let mut wscan = weak.scan_full(heap);
+            // (With what the weak bookkeeping holds, as phase 3 roots it.)
+            let mut weak_roots = alloc::vec::Vec::new();
+            weak.roots(&mut weak_roots, false);
             let marked = gc::mark_with_ephemerons_scan(
                 heap,
-                roots.iter().copied(),
+                roots.iter().copied().chain(weak_roots),
                 |cell, out| Self::symbol_key_edges(symbols_by_id, cell, out),
-                |_, marked, extra| {
+                |heap, marked, extra| {
+                    wscan.expand(heap, marked, extra);
                     Self::ephemeron_expand(marked, aux_props, fn_protos, fn_ctor, extra);
                 },
             );
+            // A weak collection's dead entries go now: the moving collector
+            // re-marks with every remaining entry strong (`Trace::trace_weak`),
+            // which, every key left being live, marks the same set.
+            let dead = weak.prune_find(heap, &wscan, &marked, true);
+            weak_coll::WeakState::prune_apply(heap, dead);
             // The owing closures list is weak; the survivors move below.
             // Compaction keeps ages, so a young survivor stays young: the
             // next minor collection checks the whole list.
@@ -11344,9 +11390,11 @@ impl Realm {
             typed_len_protos,
             owed_fn_protos,
             coll_default,
+            weak,
             ..
         } = self;
         let stats = gc::compact_with(heap, &mut all, &mut |forward| {
+            weak.relocate(forward);
             for h in owed_fn_protos.iter_mut() {
                 *h = forward(Handle::from_raw(*h)).to_raw();
             }

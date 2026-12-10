@@ -638,13 +638,13 @@ impl Interp {
                 NanBox::handle(self.realm.new_symbol_wtf8(desc.as_deref()).to_raw())
             }
             // `WeakRef.prototype.deref()` — RequireInternalSlot(this, [[Target]]),
-            // then return the held target (never collected here).
+            // then the target if it is alive (kept for the current job), else
+            // undefined.
             N_WEAKREF_DEREF => {
                 let this = self.this_val;
                 let target = this
                     .as_handle()
-                    .map(Handle::from_raw)
-                    .and_then(|h| self.realm.get_property(h, WEAKREF_TARGET));
+                    .and_then(|h| self.realm.weak_ref_target(Handle::from_raw(h)));
                 match target {
                     Some(t) => t,
                     None => {
@@ -657,13 +657,12 @@ impl Interp {
             // `FinalizationRegistry.prototype.register(target, heldValue [, token])`.
             N_FINREG_REGISTER => {
                 let this = self.this_val;
-                let Some(cells) = this
+                let Some((registry, cells)) = this
                     .as_handle()
                     .map(Handle::from_raw)
                     .filter(|h| self.realm.get_property(*h, FINREG_TAG).is_some())
-                    .and_then(|h| self.realm.get_property(h, FINREG_CELLS))
-                    .and_then(|c| c.as_handle())
-                    .map(Handle::from_raw)
+                    .and_then(|h| Some((h, self.realm.get_property(h, FINREG_CELLS)?)))
+                    .and_then(|(h, c)| Some((h, Handle::from_raw(c.as_handle()?))))
                 else {
                     return Err(self.type_error(
                         "FinalizationRegistry.prototype.register requires that 'this' be a FinalizationRegistry",
@@ -693,8 +692,8 @@ impl Interp {
                         "FinalizationRegistry.register: unregisterToken must be an object or a non-registered symbol",
                     ));
                 };
-                let cell = self.realm.new_array(alloc::vec![target, held, token]);
-                self.realm.array_push(cells, NanBox::handle(cell.to_raw()));
+                self.realm
+                    .finalization_register(registry, cells, target, held, token);
                 NanBox::undefined()
             }
             // `FinalizationRegistry.prototype.unregister(token)` — remove every cell
@@ -719,37 +718,9 @@ impl Interp {
                         "FinalizationRegistry.unregister: token must be an object or a non-registered symbol",
                     ));
                 }
-                let existing = self
+                let removed = self
                     .realm
-                    .array_elements(cells)
-                    .map(<[_]>::to_vec)
-                    .unwrap_or_default();
-                let mut kept = Vec::with_capacity(existing.len());
-                let mut removed = false;
-                for cell in existing {
-                    let cell_token = cell
-                        .as_handle()
-                        .map(Handle::from_raw)
-                        .and_then(|h| self.realm.array_elements(h))
-                        .and_then(|e| e.get(2).copied())
-                        .unwrap_or(NanBox::undefined());
-                    if !matches!(cell_token.unpack(), Unpacked::Undefined)
-                        && self.realm.same_value(cell_token, token)
-                    {
-                        removed = true;
-                    } else {
-                        kept.push(cell);
-                    }
-                }
-                if removed {
-                    let registry = this.as_handle().map(Handle::from_raw).unwrap();
-                    let fresh = self.realm.new_array(kept);
-                    self.realm.set_hidden_property(
-                        registry,
-                        FINREG_CELLS,
-                        NanBox::handle(fresh.to_raw()),
-                    );
-                }
+                    .finalization_unregister(cells, &|realm, t| realm.same_value(t, token));
                 NanBox::boolean(removed)
             }
             // `Symbol.prototype.toString()` — `thisSymbolValue` then `SymbolDescriptiveString`.

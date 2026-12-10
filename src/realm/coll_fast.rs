@@ -302,10 +302,21 @@ impl Realm {
         self.coll_fast_of::<true>(h, op, a, b)
     }
 
-    /// `WeakRef.prototype.deref()` on `h`: its target when `h` is a WeakRef
-    /// (the host's `[[WeakRefTarget]]` slot); `None` otherwise (the general
-    /// path's `TypeError`).
-    pub(crate) fn weak_ref_target(&self, h: Handle) -> Option<NanBox> {
-        self.get_property(h, crate::nbexec::WEAKREF_TARGET)
+    /// `WeakRef.prototype.deref()` on `h`: when `h` is a WeakRef (the
+    /// host's `[[WeakRefTarget]]` slot, a weak box), its target if alive —
+    /// kept for the current job (`AddToKeptObjects`) — else `undefined`;
+    /// `None` otherwise (the general path's `TypeError`).
+    pub(crate) fn weak_ref_target(&mut self, h: Handle) -> Option<NanBox> {
+        let b = self.get_property(h, crate::nbexec::WEAKREF_TARGET)?;
+        let target = b
+            .as_handle()
+            .and_then(|b| self.weak_box_value(Handle::from_raw(b)));
+        Some(match target {
+            Some(t) => {
+                self.keep_during_job(t);
+                t
+            }
+            None => NanBox::undefined(),
+        })
     }
 }

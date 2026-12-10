@@ -43,6 +43,7 @@ impl Realm {
             hidden_slot_shape: self.hidden_slot_shape.clone(),
             owed_fn_protos: self.owed_fn_protos.clone(),
             owed_fn_protos_old: self.owed_fn_protos_old.clone(),
+            weak: self.weak.clone(),
             owed_fn_props: self.owed_fn_props.clone(),
             iter_result_shape: self.iter_result_shape.clone(),
             gen_shapes: self.gen_shapes.clone(),

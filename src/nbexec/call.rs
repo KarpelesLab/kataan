@@ -2896,16 +2896,20 @@ impl Interp {
             }
             return Ok(err);
         }
-        // `new WeakRef(target)` — holds the target. `deref()` always returns it
-        // (sound because GC is never driven mid-execution). `target` must be
-        // weakly holdable (an object or a non-registered symbol).
+        // `new WeakRef(target)` — holds the target weakly, in a one-entry
+        // weak box (`realm::weak_coll`), kept alive for the current job
+        // (`AddToKeptObjects`). `target` must be weakly holdable (an object
+        // or a non-registered symbol).
         if id == N_WEAKREF {
             let target = args.first().copied().unwrap_or(NanBox::undefined());
             if !self.can_be_held_weakly(target) {
                 return Err(self.type_error("WeakRef: invalid target"));
             }
+            self.realm.keep_during_job(target);
             let obj = self.realm.new_object();
-            self.realm.set_hidden_property(obj, WEAKREF_TARGET, target);
+            let cell = self.realm.new_weak_box(target);
+            self.realm
+                .set_hidden_property(obj, WEAKREF_TARGET, NanBox::handle(cell.to_raw()));
             // Link to `WeakRef.prototype` (or `newTarget.prototype` for a subclass)
             // so `instanceof`, `Object.getPrototypeOf`, and the brand-checking
             // `deref` / `[Symbol.toStringTag]` resolve.
@@ -2915,9 +2919,9 @@ impl Interp {
             }
             return Ok(NanBox::handle(obj.to_raw()));
         }
-        // `new FinalizationRegistry(cb)` — `cb` must be callable. Bounded: with no
-        // mid-execution GC the cleanup callback never fires, so the recorded cells
-        // are never visited; `register`/`unregister` still maintain `[[Cells]]`.
+        // `new FinalizationRegistry(cb)` — `cb` must be callable. Its cells'
+        // targets are held weakly; a collection that finds one dead queues
+        // `cb(heldValue)` as a job of its own (`realm::weak_coll`).
         if id == N_FINALIZATION_REGISTRY {
             let cb = args.first().copied().unwrap_or(NanBox::undefined());
             if !cb
@@ -2930,9 +2934,8 @@ impl Interp {
                 );
             }
             let obj = self.realm.new_object();
-            self.realm
-                .set_hidden_property(obj, FINREG_TAG, NanBox::boolean(true));
-            let cells = self.realm.new_array(Vec::new());
+            self.realm.set_hidden_property(obj, FINREG_TAG, cb);
+            let cells = self.realm.new_collection(false);
             self.realm
                 .set_hidden_property(obj, FINREG_CELLS, NanBox::handle(cells.to_raw()));
             let default = self.intrinsic_proto("FinalizationRegistry");

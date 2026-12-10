@@ -79,6 +79,21 @@ pub trait Trace {
         let _ = (to, visit);
     }
 
+    /// Visits the handles this object holds **weakly**, as an ephemeron
+    /// table (a `WeakMap` / `WeakSet`'s keys and values), which
+    /// [`trace_each`](Self::trace_each) does not report. A collection that
+    /// runs the ephemeron fixpoint (a full or minor collection through the
+    /// realm, which expands such tables itself) ignores them; the plain
+    /// markers here ([`collect`], [`compact`], [`IncrementalMarker`]), which
+    /// have no weak-key hook, treat them as strong edges, so they stay sound
+    /// (if not weak). The default visits none.
+    fn trace_weak<F: FnMut(Handle)>(&self, visit: F)
+    where
+        Self: Sized,
+    {
+        let _ = visit;
+    }
+
     /// Drops a swept object. The default is plain `drop`; an implementation
     /// may special-case its common shapes so the sweep's per-object cost is not
     /// the full drop glue, and hand reusable parts to the heap's `pool`.
@@ -223,6 +238,8 @@ impl MarkSet {
 
 /// Marks everything reachable from `roots` (depth-first over outgoing handle
 /// edges) and returns the marked set.
+/// Weakly held edges ([`Trace::trace_weak`]) count as strong here: this
+/// marker has no ephemeron hook (see there).
 fn mark<T: Trace>(heap: &Heap<T>, roots: impl IntoIterator<Item = Handle>) -> MarkSet {
     let mut marked = MarkSet::with_slots(heap.slot_capacity());
     let mut work: Vec<Handle> = Vec::new();
@@ -235,7 +252,7 @@ fn mark<T: Trace>(heap: &Heap<T>, roots: impl IntoIterator<Item = Handle>) -> Ma
         heap,
         &mut marked,
         &mut work,
-        &mut |_, _| {},
+        &mut |obj, side| obj.trace_weak(|h| side.push(h)),
         &mut Vec::new(),
     );
     marked
@@ -635,6 +652,8 @@ impl IncrementalMarker {
             let mut edges: Vec<Handle> = Vec::new();
             if let Some(obj) = heap.get(handle) {
                 obj.trace(&mut |h| edges.push(h));
+                // (No ephemeron hook here: weak edges count as strong.)
+                obj.trace_weak(|h| edges.push(h));
             }
             for edge in edges {
                 if heap.is_live(edge) {

@@ -2773,9 +2773,11 @@ pub(crate) const ERROR_CLASS: &str = "\u{0}errclass";
 // BigInt-size, and JSON-depth caps now live in [`crate::limits::Limits`] and are
 // read live from `self.realm.limits`, so an embedder can tune them per realm.
 pub(crate) const SYMBOL_NO_DESC: &str = "\u{0}nodesc";
-/// Hidden key holding a `WeakRef`'s target (returned by `deref`).
+/// Hidden key holding a `WeakRef`'s `[[WeakRefTarget]]`: a one-entry weak
+/// box (`Realm::new_weak_box`), empty once the target died.
 pub(crate) const WEAKREF_TARGET: &str = "\u{0}wrtarget";
-/// Hidden marker tagging a `FinalizationRegistry` instance.
+/// Hidden slot tagging a `FinalizationRegistry` instance: its cleanup
+/// callback.
 const FINREG_TAG: &str = "\u{0}finreg";
 const GEN_BUF: &str = "\u{0}gbuf";
 const GEN_IDX: &str = "\u{0}gidx";
@@ -3251,12 +3253,14 @@ const N_ERROR_PROTO_STACK_SET: u16 = 670;
 /// receiver (so a poisoned `toString` propagates), then return a
 /// `%StringIteratorPrototype%` iterator over the string's code points.
 pub(crate) const N_STRING_PROTO_ITER: u16 = 962;
-/// Hidden array property holding a `FinalizationRegistry`'s `[[Cells]]`: each
-/// cell is a 3-element array `[target, heldValue, unregisterToken]` where an
-/// absent (~empty~) token is stored as `undefined` (safe: `undefined` can never
-/// be a real token — `CanBeHeldWeakly(undefined)` is false, so `unregister`
-/// never matches against it).
-const FINREG_CELLS: &str = "\u{0}finregcells";
+/// Hidden `Map` property holding a `FinalizationRegistry`'s `[[Cells]]`: each
+/// cell maps a weak box holding its target (`Realm::new_weak_box`) to
+/// `[heldValue, unregisterToken box]`, so the target and the token are held
+/// weakly, the held value strongly (see `realm::weak_coll`); an absent
+/// (~empty~) token is stored as `undefined` (safe: `undefined` can never be a
+/// real token — `CanBeHeldWeakly(undefined)` is false, so `unregister` never
+/// matches against it).
+pub(crate) const FINREG_CELLS: &str = "\u{0}finregcells";
 /// Hidden brand + payload on a RawJSON object (the validated source text).
 const RAW_JSON_BRAND: &str = "\u{0}rawjson";
 /// Hidden-property keys for a capability state object built around a foreign `C`.
@@ -3292,6 +3296,8 @@ mod gc;
 mod gc_reentry_tests;
 #[cfg(test)]
 mod gc_tests;
+#[cfg(test)]
+mod gc_weak_tests;
 mod generator;
 mod host_bytes;
 pub use host_bytes::BufferKind;
