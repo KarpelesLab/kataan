@@ -236,9 +236,18 @@ impl Realm {
         if !matches!(self.heap.get(handle), Some(Cell::RegExp { .. })) {
             return None;
         }
+        // (A created realm's is noted in the per-slot table.)
+        let default = if self.realm_defaults.is_empty() {
+            self.regexp_default_proto
+        } else {
+            match self.fn_realm_no(handle) {
+                0 => self.regexp_default_proto,
+                _ => self.created_regexp_default(handle),
+            }
+        };
         // (Until some RegExp is given a side-table entry, none has one.)
         if !self.regexp_special && rx_plain_on() {
-            return self.regexp_default_proto;
+            return default;
         }
         if self.aux_props.contains_key(&raw)
             || self.native_protos.contains_key(&raw)
@@ -246,7 +255,7 @@ impl Realm {
         {
             return None;
         }
-        self.regexp_default_proto
+        default
     }
 
     /// `a < b` for two plain string cells both held in their rope nodes
@@ -407,15 +416,15 @@ impl Realm {
     /// RegExp with no own property beside its `lastIndex` slot whose
     /// `[[Prototype]]` is the proved `%RegExp.prototype%`, which still holds
     /// the proved methods of `need` (the host's `NEED_*` bits) under the
-    /// proved key epoch and cell-swap count, in a single-realm run. `false`
-    /// (ask the host) otherwise.
+    /// proved key epoch and cell-swap count, in the realm that proved it.
+    /// `false` (ask the host) otherwise.
     #[cfg_attr(not(jit_native), allow(dead_code))]
     #[inline]
     pub(crate) fn regexp_pristine_mirrored(&self, handle: Handle, need: u32) -> bool {
         let Some((proto, epoch, keys, swaps)) = &self.regexp_proof_mirror else {
             return false;
         };
-        !self.in_created_realm
+        self.regexp_proof_mirror_realm == self.running_realm
             && *swaps == self.cell_swap_count()
             && self.plain_regexp_default_proto(handle) == Some(*proto)
             && self.own_data_epoch_hold(*proto, *epoch, keys, need)

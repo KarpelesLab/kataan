@@ -16468,7 +16468,15 @@ impl JitFunction {
                             a.p_array_iter_open(helpers.call_layout.realm, slow);
                             walk_to_slot!(*src, slow);
                             family_checks!(recv_cache::Family::Arr, slow);
-                            a.cmp_byte_at_rcx_imm(layout.off_arr_proto_set, 0);
+                            // (The running realm's default `[[Prototype]]`
+                            // record, whose arrays the published open
+                            // describes: `Realm::array_iter_jit`.)
+                            a.p_cmp_realm_tag(
+                                helpers.call_layout.realm,
+                                layout.props.array_tag,
+                                layout.off_arr_proto_set,
+                                call_seq::r::R11,
+                            );
                             a.jne(slow);
                             // r8 = the count, r11 = the first element.
                             a.p_arr_len_ptr(&layout);
@@ -17039,7 +17047,15 @@ impl JitFunction {
                             let fin = a.new_label();
                             walk_to_slot!(src, slow);
                             family_checks!(recv_cache::Family::Arr, slow);
-                            a.cmp_byte_at_rcx_imm(layout.off_arr_proto_set, 0);
+                            // (The running realm's default `[[Prototype]]`
+                            // record, whose arrays the published open
+                            // describes: `Realm::array_iter_jit`.)
+                            a.p_cmp_realm_tag(
+                                helpers.call_layout.realm,
+                                layout.props.array_tag,
+                                layout.off_arr_proto_set,
+                                call_seq::r::R11,
+                            );
                             a.jne(slow);
                             a.p_array_iter_open(helpers.call_layout.realm, slow);
                             a.load_rax(disp(src));
@@ -17087,7 +17103,15 @@ impl JitFunction {
                             a.p_array_iter_open(helpers.call_layout.realm, slow);
                             walk_to_slot!(*src, slow);
                             family_checks!(recv_cache::Family::Arr, slow);
-                            a.cmp_byte_at_rcx_imm(layout.off_arr_proto_set, 0);
+                            // (The running realm's default `[[Prototype]]`
+                            // record, whose arrays the published open
+                            // describes: `Realm::array_iter_jit`.)
+                            a.p_cmp_realm_tag(
+                                helpers.call_layout.realm,
+                                layout.props.array_tag,
+                                layout.off_arr_proto_set,
+                                call_seq::r::R11,
+                            );
                             a.jne(slow);
                             // r8 = the count, r11 = the first element.
                             a.p_arr_len_ptr(&layout);
@@ -17261,7 +17285,15 @@ impl JitFunction {
                             }
                             walk_to_slot!(*src, slow);
                             family_checks!(recv_cache::Family::Arr, slow);
-                            a.cmp_byte_at_rcx_imm(layout.off_arr_proto_set, 0);
+                            // (The running realm's default `[[Prototype]]`
+                            // record, whose arrays the published open
+                            // describes: `Realm::array_iter_jit`.)
+                            a.p_cmp_realm_tag(
+                                helpers.call_layout.realm,
+                                layout.props.array_tag,
+                                layout.off_arr_proto_set,
+                                call_seq::r::R11,
+                            );
                             a.jne(slow);
                             // r8 = the count, r11 = the first element.
                             a.p_arr_len_ptr(&layout);

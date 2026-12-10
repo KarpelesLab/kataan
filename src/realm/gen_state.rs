@@ -230,7 +230,11 @@ impl Realm {
             // `PromiseState::tainted`.)
             Some(Cell::Promise(s))
                 if !s.tainted
-                    && self.promise_default_proto == Some(proto)
+                    && match s.realm_tag {
+                        0 => self.promise_default_proto == Some(proto),
+                        // (A created realm's, by its records.)
+                        t => self.tag_regexp_promise_protos(t).1 == Some(proto),
+                    }
                     && crate::nbexec::promise::await_plain_on() =>
             {
                 Some(proto)

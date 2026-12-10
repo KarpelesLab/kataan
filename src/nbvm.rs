@@ -4034,12 +4034,12 @@ fn settle_unwatched(ctx: &mut Ctx, p: NanBox, v: NanBox) -> bool {
     true
 }
 
-/// A fresh promise of the intrinsic `%Promise.prototype%`, made without the
-/// host while one realm exists (as the host's `new_promise` makes it).
+/// A fresh promise of the running realm's intrinsic `%Promise.prototype%`,
+/// made without the host (as the host's `new_promise` makes it: a created
+/// realm's carries its tag, `Realm::link_promise_proto`).
 #[inline]
 fn vm_new_promise(ctx: &mut Ctx) -> Option<NanBox> {
-    if !ctx.realm.in_created_realm
-        && crate::nbexec::promise::await_settle_on()
+    if crate::nbexec::promise::await_settle_on()
         && let Some(proto) = ctx.realm.promise_proto_intrinsic()
     {
         let p = ctx.realm.new_promise();
@@ -4122,13 +4122,13 @@ fn job_ctx(host: &mut dyn VmHost, gc: bool) -> Ctx<'_> {
 /// The next queued job, when [`VmHost::peek_batch_job`] offers it and it is
 /// the resumption of a VM async function's frame cell (`None`) or of a VM
 /// async generator (its frame cell) of `table`, with its value and whether
-/// it fulfilled: dequeued, for the caller to run now. (Only while one realm
-/// exists: a frame of another realm resumes in its own.)
+/// it fulfilled: dequeued, for the caller to run now. (Only a frame of the
+/// running realm's function: one of another realm resumes in its own.)
 fn next_batch_resume(
     ctx: &mut Ctx,
     table: &FnTable,
 ) -> Option<(Handle, Option<Handle>, bool, NanBox)> {
-    if ctx.realm.in_created_realm || !ctx.microtasks.is_empty() {
+    if !ctx.microtasks.is_empty() {
         return None;
     }
     // (The collecting event loop collects between jobs: a batch ends once a
@@ -4428,15 +4428,15 @@ fn resume_async_general(
 
 /// `Await(v)` in a resumption job of the collecting event loop, when its
 /// own resumption would be the very next job and runs no code first: the
-/// job queue is empty (the host's batch mode, `table` the host's, one realm,
-/// no collection due), and `v` is not an object (PromiseResolve makes a
+/// job queue is empty (the host's batch mode, `table` the host's, no
+/// collection due), and `v` is not an object (PromiseResolve makes a
 /// promise fulfilled with it) or is a promise of `%Promise%` owning nothing
 /// (so PromiseResolve returns it without running code) that is already
 /// fulfilled. Then PerformPromiseThen would queue the resumption at once as
 /// the only job, which the loop would run next: its value (`Some`), for the
 /// caller to resume with in place. `None` otherwise: the ordinary await.
 fn await_settled_now(ctx: &mut Ctx, table: &FnTable, v: NanBox) -> Option<NanBox> {
-    if ctx.realm.in_created_realm || !ctx.microtasks.is_empty() {
+    if !ctx.microtasks.is_empty() {
         return None;
     }
     let host = ctx.host.as_deref()?;
@@ -4457,10 +4457,11 @@ fn await_settled_now(ctx: &mut Ctx, table: &FnTable, v: NanBox) -> Option<NanBox
     let ctor = ctx
         .realm
         .plain_promise_constructor(h, &mut PropertyCache::default())?;
-    (ctor
-        .as_handle()
-        .and_then(|c| ctx.realm.native_at(Handle::from_raw(c)))
-        == Some(crate::nbexec::N_PROMISE))
+    // (In a created realm, its own `%Promise%`: PromiseResolve wraps
+    // another realm's promise.)
+    let c = Handle::from_raw(ctor.as_handle()?);
+    (ctx.realm.native_at(c) == Some(crate::nbexec::N_PROMISE)
+        && (!ctx.realm.in_created_realm || ctx.realm.is_running_realm_fn(c)))
     .then_some(value)
 }
 
@@ -5757,6 +5758,19 @@ fn tag_new_fn_realm(ctx: &mut Ctx, f: Handle) {
     // A single-realm run (no second realm ever existed): nothing to tag.
     if !ctx.realm.multi_realm && ctx.in_realm.is_none() {
         return;
+    }
+    // A created realm numbered in the per-slot table runs (the host's realm
+    // index is its number less one): the table is its record, and the host
+    // keeps none.
+    if ctx.realm.multi_realm && ctx.realm.in_created_realm {
+        let n = ctx.realm.running_realm;
+        if n != crate::realm::Realm::REALM_BUILDING
+            && let Some(idx) = (n as usize).checked_sub(1)
+            && crate::realm::Realm::fn_realm_byte(idx) != crate::realm::Realm::FN_REALM_FAR
+        {
+            ctx.realm.note_created_fn(f.to_raw(), idx);
+            return;
+        }
     }
     let running = if ctx.realm.multi_realm {
         ctx.host.as_deref().and_then(|h| h.realm_index())
@@ -12111,18 +12125,21 @@ fn run_frame_at_ic(
             }
             Op::BindThis { this } => {
                 let t = regs[*this as usize];
-                // Fast path, no host round trip. Running in the main realm, the
-                // callee is the main realm's (activations follow realms), so
+                // Fast path, no host round trip. The callee is the running
+                // realm's (activations follow realms), so
                 // `OrdinaryCallBindThis` binds an `undefined`/`null` this to
-                // the main global `this` (which `global_this_of` returns for an
-                // untagged callee). An object this is already its own
-                // `ToObject`.
+                // that realm's global `this` value (which `global_this_of`
+                // returns for it: the main global `this`, or a created
+                // realm's, a context's proxy in front of its global object
+                // included). An object this is already its own `ToObject`.
                 if let Some(h) = ctx.host.as_deref() {
                     if t.is_undefined() || t.is_null() {
-                        if !ctx.realm.in_created_realm {
-                            regs[*this as usize] = h.global_this();
-                            continue;
-                        }
+                        regs[*this as usize] = if ctx.realm.in_created_realm {
+                            h.global_this_value()
+                        } else {
+                            h.global_this()
+                        };
+                        continue;
                     } else if is_object_value(&ctx.realm, t) {
                         continue;
                     }

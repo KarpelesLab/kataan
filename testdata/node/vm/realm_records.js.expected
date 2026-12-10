@@ -1,0 +1,22 @@
+closures true
+closures from main true false
+main closures true true
+regexp loop 36000 x#### true true true
+ctx regexp from main true false "x[b]y[b]" ["ab","b"]
+ctx exec a
+ctx exec a
+ctx exec a
+ctx exec \d
+patched exec 3 q#
+main regexp unpatched 3000 q#
+generators 20000 2000 true true true
+ctx generator from main {"value":1,"done":false} [2] true
+ctx next error realm true false
+ctx arrays 2754000
+main over both 2562000
+ctx over main 18000
+ctx patched iterator patched patched
+ctx restored iterator 5,6
+main iterator 7,8 9 0,1
+ctx async 4546350 true true
+done 4546350

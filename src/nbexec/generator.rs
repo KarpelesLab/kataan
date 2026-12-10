@@ -45,6 +45,7 @@ impl Interp {
             ("throw", N_GEN_THROW),
         ] {
             let f = self.realm.new_native(nid);
+            self.note_lazy_builtin(f);
             self.install_fn_name_length(f, name, 1);
             self.realm
                 .set_property(gp, name, NanBox::handle(f.to_raw()));
@@ -232,6 +233,7 @@ impl Interp {
             .map(Handle::from_raw);
         let aip = self.realm.new_object_with_proto(obj_proto);
         let self_iter = self.realm.new_native(N_ITERATOR_PROTO_SELF);
+        self.note_lazy_builtin(self_iter);
         self.install_fn_name_length(self_iter, "[Symbol.asyncIterator]", 0);
         let sym = self.well_known_symbol("asyncIterator");
         let key = self.member_key(sym);
@@ -239,6 +241,7 @@ impl Interp {
             .set_hidden_property(aip, &key, NanBox::handle(self_iter.to_raw()));
         // `%AsyncIteratorPrototype%[@@asyncDispose]` (length 0).
         let dispose = self.realm.new_native(N_ASYNC_ITERATOR_DISPOSE);
+        self.note_lazy_builtin(dispose);
         self.install_fn_name_length(dispose, "[Symbol.asyncDispose]", 0);
         let dsym = self.well_known_symbol("asyncDispose");
         let dkey = self.member_key(dsym);
@@ -280,6 +283,7 @@ impl Interp {
             ("throw", N_ASYNC_GEN_THROW),
         ] {
             let f = self.realm.new_native(nid);
+            self.note_lazy_builtin(f);
             self.install_fn_name_length(f, name, 1);
             self.realm
                 .set_property(agp, name, NanBox::handle(f.to_raw()));

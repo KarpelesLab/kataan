@@ -3421,6 +3421,11 @@ struct CreatedRealm {
     /// The realm's `Temporal` prototypes, by `TemporalKind` (the main
     /// realm's are `Interp::temporal_protos`).
     temporal_protos: Vec<Option<Handle>>,
+    /// The realm's `%RegExp%` (the main realm's is `Interp::regexp_ctor`).
+    regexp_ctor: Option<Handle>,
+    /// The realm's [`promise::PromiseIntrinsics`] (the main realm's are
+    /// `Interp::promise_intrinsics`).
+    promise_intrinsics: Option<promise::PromiseIntrinsics>,
 }
 
 impl CreatedRealm {
@@ -3446,6 +3451,8 @@ impl CreatedRealm {
             pinned: false,
             freed: false,
             temporal_protos: Vec::new(),
+            regexp_ctor: None,
+            promise_intrinsics: None,
         }
     }
 

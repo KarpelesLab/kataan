@@ -5478,7 +5478,7 @@ fn gen_call(
     #[allow(unsafe_code)]
     let cache = unsafe { &*cache.cast::<crate::ic::PropertyCache>() };
     let r = match super::native_call::gen_resume_site(cache) {
-        Some((0, method)) if ctx.host.is_some() && !ctx.realm.in_created_realm => {
+        Some((0, method)) if ctx.host.is_some() => {
             // SAFETY: `jit_funcs` outlives this call (borrowed down the call tree).
             #[allow(unsafe_code)]
             let funcs = unsafe {

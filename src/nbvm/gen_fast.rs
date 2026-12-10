@@ -127,7 +127,7 @@ pub(super) fn create(
     callee: NanBox,
     args: &[super::Reg],
 ) -> Option<Result<NanBox, VmError>> {
-    if !create_on() || ctx.host.is_none() || ctx.realm.in_created_realm {
+    if !create_on() || ctx.host.is_none() {
         return None;
     }
     let ch = Handle::from_raw(callee.as_handle()?);
@@ -192,7 +192,16 @@ pub(super) fn create(
     }
     // (The `this` slot, after the captures, holds `undefined`, as the
     // resize left it.)
-    let global_this = ctx.host.as_deref().map(|h| h.global_this());
+    // (The callee is the running realm's (its home, checked above): its
+    // global `this` value, a context's proxy in front of its global object
+    // included.)
+    let global_this = ctx.host.as_deref().map(|h| {
+        if ctx.realm.in_created_realm {
+            h.global_this_value()
+        } else {
+            h.global_this()
+        }
+    });
     for op in &proto.ops[..start] {
         match *op {
             Op::BindThis { this } => {
@@ -887,6 +896,9 @@ pub(super) fn jit_next(
     if !(rooted && lean_on()) {
         return site_call(ctx, funcs, regs, recv, "next", 0, method, v, rooted);
     }
+    if !own_builtin(ctx, NanBox::from_bits(method)) {
+        return None;
+    }
     let gh = Handle::from_raw(recv.as_handle()?);
     let fh = site_frame(ctx, gh, "next", 0, method).filter(|&fh| home_ok(ctx, funcs, fh))?;
     match lean_next(ctx, funcs, fh, v) {
@@ -1228,7 +1240,7 @@ pub(super) fn jit_for_of_step(
     let nx = Handle::from_raw(regs[next as usize].as_handle()?);
     if regs[done as usize].as_boolean() == Some(true)
         || ctx.host.is_none()
-        || !ctx.realm.realm_fast_for(nx)
+        || !ctx.realm.is_running_realm_fn(nx)
         || ctx.realm.native_at(nx) != Some(crate::nbexec::N_GEN_NEXT)
     {
         return None;
@@ -1347,13 +1359,25 @@ pub(super) fn open(ctx: &mut Ctx, funcs: &[FnProto], g: NanBox) -> Option<NanBox
 }
 
 /// [`open`]'s test of what the lookups found: `f` (`@@iterator`) returns
-/// its receiver and `n` is the intrinsic `next`.
+/// its receiver and `n` is the intrinsic `next` (in a created realm, its
+/// own).
 fn open_fns_ok(ctx: &Ctx, f: NanBox, n: NanBox) -> Option<NanBox> {
     let realm = &ctx.realm;
     (realm.native_at(Handle::from_raw(f.as_handle()?))
         == Some(crate::nbexec::N_ITERATOR_PROTO_SELF)
-        && realm.native_at(Handle::from_raw(n.as_handle()?)) == Some(crate::nbexec::N_GEN_NEXT))
+        && realm.native_at(Handle::from_raw(n.as_handle()?)) == Some(crate::nbexec::N_GEN_NEXT)
+        && own_builtin(ctx, n))
     .then_some(n)
+}
+
+/// Whether the built-in `f` a direct resumption stands in for may be
+/// called so: in a created realm, only one of its own (another realm's is
+/// called by the general path, which enters that realm). In the main realm
+/// as before.
+fn own_builtin(ctx: &Ctx, f: NanBox) -> bool {
+    !ctx.realm.in_created_realm
+        || f.as_handle()
+            .is_some_and(|h| ctx.realm.is_running_realm_fn(Handle::from_raw(h)))
 }
 
 /// [`open`]'s memo: where the chain from the generators' prototype `proto`
@@ -1447,12 +1471,11 @@ pub(super) fn unpublish(ctx: &mut Ctx, mark: usize) {
 }
 
 /// The frame cell of the generator object `g` when the direct path may
-/// resume it: a hosted, single-realm run, and `g` a sync VM generator of a
-/// function in `funcs`.
+/// resume it: a hosted run, and `g` a sync VM generator of a function in
+/// `funcs` whose home is the running realm. (The resumption method the
+/// caller found must be the running realm's: [`own_builtin`].)
 fn direct_target(ctx: &mut Ctx, funcs: &[FnProto], g: NanBox) -> Option<Handle> {
-    if ctx.host.is_none() || ctx.realm.in_created_realm {
-        return None;
-    }
+    ctx.host.as_ref()?;
     let fh = state_of(ctx, Handle::from_raw(g.as_handle()?))?;
     home_ok(ctx, funcs, fh).then_some(fh)
 }
@@ -1572,7 +1595,9 @@ fn chain_link(ctx: &mut Ctx, funcs: &[FnProto], fh: Handle) -> Option<(Handle, u
         return None;
     };
     let (it, nx) = (*f.regs.get(*iter as usize)?, *f.regs.get(*next as usize)?);
-    if ctx.realm.native_at(Handle::from_raw(nx.as_handle()?)) != Some(crate::nbexec::N_GEN_NEXT) {
+    if ctx.realm.native_at(Handle::from_raw(nx.as_handle()?)) != Some(crate::nbexec::N_GEN_NEXT)
+        || !own_builtin(ctx, nx)
+    {
         return None;
     }
     let inner = direct_target(ctx, funcs, it)?;
@@ -1676,7 +1701,7 @@ pub(super) fn site_call(
 ) -> Option<Result<NanBox, VmError>> {
     if MODE_KEYS.get(usize::from(mode)) != Some(&key)
         || ctx.host.is_none()
-        || ctx.realm.in_created_realm
+        || !own_builtin(ctx, NanBox::from_bits(method))
     {
         return None;
     }
@@ -1879,7 +1904,9 @@ pub(super) fn delegate_next(
     next: NanBox,
     v: NanBox,
 ) -> Option<Result<GenOut, VmError>> {
-    if ctx.realm.native_at(Handle::from_raw(next.as_handle()?)) != Some(crate::nbexec::N_GEN_NEXT) {
+    if ctx.realm.native_at(Handle::from_raw(next.as_handle()?)) != Some(crate::nbexec::N_GEN_NEXT)
+        || !own_builtin(ctx, next)
+    {
         return None;
     }
     // (A step `delegate_chain` resumed: the inner call's outcome is known.)

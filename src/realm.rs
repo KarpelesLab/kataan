@@ -681,6 +681,12 @@ pub struct Realm {
     /// ([`regexp_pristine_mirrored`](Realm::regexp_pristine_mirrored)).
     #[cfg_attr(not(jit_native), allow(dead_code))]
     pub(crate) regexp_proof_mirror: Option<RegexpProofMirror>,
+    /// The realm (`running_realm`'s numbering) the mirrored proof was made
+    /// in, the only one it serves: a RegExp's protocol is proved there on
+    /// that realm's intrinsics, and what the lean paths make is made with
+    /// the running realm's.
+    #[cfg_attr(not(jit_native), allow(dead_code))]
+    pub(crate) regexp_proof_mirror_realm: u32,
     /// The `[[Prototype]]` of a Promise cell that carries no `native_protos`
     /// entry, as [`regexp_default_proto`](Realm::regexp_default_proto) is a
     /// RegExp's (see [`link_promise_proto`](Realm::link_promise_proto)).
@@ -803,6 +809,9 @@ pub struct Realm {
     /// The memo's validated open, flat for compiled code (see
     /// [`builtins_fast::ArrayIterJit`]).
     pub(crate) array_iter_jit: builtins_fast::ArrayIterJit,
+    /// Per realm not running (`running_realm`'s numbering), the
+    /// [`array_iter_jit`](Self::array_iter_jit) it left.
+    array_iter_jits: Vec<builtins_fast::ArrayIterJit>,
     /// `%Promise.prototype%` — the `[[Prototype]]` of every engine-created promise.
     /// Captured at install time so an engine-internal promise (dynamic `import()`,
     /// an async function's result, a microtask reaction) never picks up a *tampered*
@@ -1394,6 +1403,16 @@ pub(crate) struct RealmDefaults {
     fn_proto: Option<Handle>,
     /// Its `%Array.prototype%`: an array carrying its tag.
     array_proto: Option<Handle>,
+    /// Its `%Object.prototype%`: the `[[Prototype]]` of the `prototype`
+    /// object a closure of it that owes one is given
+    /// ([`Realm::defer_vm_fn_prototype`]).
+    object_proto: Option<Handle>,
+    /// Its `%RegExp.prototype%` and `%Promise.prototype%`: a RegExp noted
+    /// as its in the per-slot table ([`Realm::created_fns`], whose entry
+    /// keeps it alive as a function's does), a promise carrying its tag
+    /// (`PromiseState::realm_tag`).
+    regexp_proto: Option<Handle>,
+    promise_proto: Option<Handle>,
     /// Its default `Map` (index 0) and `Set` (index 1) constructor and that
     /// constructor's `prototype`, recorded by the first
     /// [`link_collection_proto`](Realm::link_collection_proto) made there
@@ -1775,6 +1794,7 @@ impl Realm {
             regexp_literal_next: 0,
             regexp_lend_pool: [None; REGEXP_LEND_POOL],
             regexp_proof_mirror: None,
+            regexp_proof_mirror_realm: 0,
             promise_default_proto: None,
             coll_default: [None; 2],
             hidden_memo: [const { None }; HIDDEN_MEMOS],
@@ -1800,6 +1820,7 @@ impl Realm {
             array_iter_memo: builtins_fast::ArrayIterMemo::default(),
             species_memo: None,
             array_iter_jit: builtins_fast::ArrayIterJit::default(),
+            array_iter_jits: Vec::new(),
             promise_proto_intrinsic: None,
             symbol_proto_intrinsic: None,
             string_proto_intrinsic: None,
@@ -1887,7 +1908,16 @@ impl Realm {
     /// the default every unlinked promise reports, so making a promise inserts
     /// no side-table entry.
     pub fn link_promise_proto(&mut self, h: Handle, proto: Handle) {
-        if !self.in_created_realm && matches!(self.heap.get(h), Some(Cell::Promise(_))) {
+        // A created realm's own `%Promise.prototype%`: the cell carries the
+        // realm's tag (see `realm_defaults`).
+        if self.in_created_realm {
+            if let Some(t) = self.running_defaults_tag(|d| d.promise_proto == Some(proto))
+                && let Some(Cell::Promise(s)) = self.heap.get_mut(h)
+            {
+                s.realm_tag = t;
+                return;
+            }
+        } else if matches!(self.heap.get(h), Some(Cell::Promise(_))) {
             match self.promise_default_proto {
                 None => {
                     crate::object::bump_proto_epoch();
@@ -1907,7 +1937,18 @@ impl Realm {
     /// for it (as [`link_vm_fn_proto`](Self::link_vm_fn_proto) does for
     /// closures); any other link is recorded explicitly.
     pub fn link_regexp_proto(&mut self, h: Handle, proto: Handle) {
-        if !self.in_created_realm && matches!(self.heap.get(h), Some(Cell::RegExp { .. })) {
+        // A created realm's own `%RegExp.prototype%`: the cell carries the
+        // realm's tag (see `realm_defaults`).
+        if self.in_created_realm {
+            if self
+                .running_defaults_tag(|d| d.regexp_proto == Some(proto))
+                .is_some()
+                && matches!(self.heap.get(h), Some(Cell::RegExp { .. }))
+            {
+                self.note_created_fn(h.to_raw(), self.running_realm as usize - 1);
+                return;
+            }
+        } else if matches!(self.heap.get(h), Some(Cell::RegExp { .. })) {
             match self.regexp_default_proto {
                 None => {
                     crate::object::bump_proto_epoch();
@@ -2274,6 +2315,7 @@ impl Realm {
     pub fn vm_array_iter_mut(&mut self) -> &mut VmArrayIterIntrinsics {
         self.array_iter_memo = builtins_fast::ArrayIterMemo::default();
         self.array_iter_jit = builtins_fast::ArrayIterJit::default();
+        self.array_iter_jits.clear();
         &mut self.vm_array_iter
     }
 
@@ -2414,6 +2456,25 @@ impl Realm {
 
     /// Makes `realm` ([`Realm::running_realm`]'s numbering) the running one.
     pub fn set_running_realm(&mut self, realm: u32) {
+        // The array-iteration open published to compiled code describes
+        // the running realm's arrays (those carrying its tag): each realm
+        // keeps its own, put back when it runs again (its stamp, the
+        // prototype epoch, says whether it still holds).
+        if realm != self.running_realm {
+            let out = self.running_realm as usize;
+            if out != Self::REALM_BUILDING as usize {
+                if out >= self.array_iter_jits.len() {
+                    self.array_iter_jits
+                        .resize(out + 1, builtins_fast::ArrayIterJit::default());
+                }
+                self.array_iter_jits[out] = self.array_iter_jit;
+            }
+            self.array_iter_jit = self
+                .array_iter_jits
+                .get(realm as usize)
+                .copied()
+                .unwrap_or_default();
+        }
         self.running_realm = realm;
         self.in_created_realm = realm != 0;
         self.jit_calls_off = realm == Self::REALM_BUILDING;
@@ -2435,11 +2496,15 @@ impl Realm {
 
     /// Records the default-prototype records of created realm `realm`
     /// (`running_realm`'s numbering) — its `%Function.prototype%`,
-    /// `%Array.prototype%`, and `keep`, the object whose marking keeps it
+    /// `%Array.prototype%`, `%Object.prototype%`, and `keep`, the object whose marking keeps it
     /// alive (see [`RealmDefaults`]) — or, with `None`, forgets them (the
     /// realm was freed). A realm numbered past the tags keeps explicit
     /// links.
-    pub fn set_realm_defaults(&mut self, realm: usize, recs: Option<(Handle, Handle, Handle)>) {
+    pub fn set_realm_defaults(
+        &mut self,
+        realm: usize,
+        recs: Option<(Handle, Handle, Handle, Handle)>,
+    ) {
         if Self::realm_tag(realm).is_none() {
             return;
         }
@@ -2451,16 +2516,77 @@ impl Realm {
                 .resize(realm + 1, RealmDefaults::default());
         }
         self.realm_defaults[realm] =
-            recs.map_or_else(RealmDefaults::default, |(f, a, k)| RealmDefaults {
+            recs.map_or_else(RealmDefaults::default, |(f, a, o, k)| RealmDefaults {
                 fn_proto: Some(f),
                 array_proto: Some(a),
+                object_proto: Some(o),
                 coll: [None; 2],
                 keep: Some(k),
+                ..RealmDefaults::default()
             });
         while self.realm_defaults.last().is_some_and(|d| d.keep.is_none()) {
             self.realm_defaults.pop();
         }
         self.refresh_realm_tags();
+    }
+
+    /// The running created realm's tag when it has default-prototype
+    /// records that `ok` accepts (see [`Realm::realm_defaults`]).
+    fn running_defaults_tag(&self, ok: impl Fn(&RealmDefaults) -> bool) -> Option<u8> {
+        let n = self.running_realm as usize;
+        let t = Self::realm_tag(n)?;
+        self.realm_defaults
+            .get(n)
+            .filter(|d| d.keep.is_some() && ok(d))
+            .map(|_| t)
+    }
+
+    /// Records created realm `realm`'s `%RegExp.prototype%` and
+    /// `%Promise.prototype%` (see [`RealmDefaults`]), once its other
+    /// records are ([`set_realm_defaults`](Self::set_realm_defaults)).
+    pub fn set_realm_regexp_promise_protos(
+        &mut self,
+        realm: usize,
+        regexp: Option<Handle>,
+        promise: Option<Handle>,
+    ) {
+        if let Some(d) = self.realm_defaults.get_mut(realm)
+            && d.keep.is_some()
+        {
+            d.regexp_proto = regexp;
+            d.promise_proto = promise;
+        }
+    }
+
+    /// The default `%RegExp.prototype%` of the RegExp `h` noted as a
+    /// created realm's in the per-slot table (see `link_regexp_proto`).
+    #[inline]
+    pub(crate) fn created_regexp_default(&self, h: Handle) -> Option<Handle> {
+        match self.fn_realm_no(h) {
+            0 | Self::FN_REALM_FAR => None,
+            n => self.realm_defaults.get(usize::from(n))?.regexp_proto,
+        }
+    }
+
+    /// The `%RegExp.prototype%` a RegExp made now in the running realm
+    /// reports by its per-slot entry, with that realm's tag: a created
+    /// realm's own record. `None` in the main realm or a realm without
+    /// records.
+    pub(crate) fn running_regexp_default(&self) -> Option<(u8, Handle)> {
+        if !self.in_created_realm {
+            return None;
+        }
+        let n = self.running_realm as usize;
+        let t = Self::realm_tag(n)?;
+        let d = self.realm_defaults.get(n).filter(|d| d.keep.is_some())?;
+        Some((t, d.regexp_proto?))
+    }
+
+    /// The `%RegExp.prototype%` and `%Promise.prototype%` records of the
+    /// created realm of tag `tag` (`realm_defaults`).
+    pub(crate) fn tag_regexp_promise_protos(&self, tag: u8) -> (Option<Handle>, Option<Handle>) {
+        self.defaults_of_tag(tag)
+            .map_or((None, None), |d| (d.regexp_proto, d.promise_proto))
     }
 
     /// No created realm's tag: the running realm's tags while it has no
@@ -2529,7 +2655,6 @@ impl Realm {
     /// record there. `None` when a new array needs an explicit link.
     #[must_use]
     #[inline]
-    #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
     pub(crate) fn running_array_default(&self) -> Option<Handle> {
         if !self.in_created_realm {
             return self.root_array_proto;
@@ -2604,6 +2729,8 @@ impl Realm {
                 is_set,
                 ..
             } => (*default_proto, Some(*is_set)),
+            // (Its tag is a created realm's alone: `0` is none.)
+            Cell::Promise(s) => (s.realm_tag, None),
             _ => return,
         };
         if tag > crate::cell::ARRAY_PROTO_SET
@@ -2626,7 +2753,12 @@ impl Realm {
         cell: &Cell,
         out: &mut Vec<Handle>,
     ) {
-        if !defaults.is_empty() && matches!(cell, Cell::Array(_) | Cell::Collection { .. }) {
+        if !defaults.is_empty()
+            && matches!(
+                cell,
+                Cell::Array(_) | Cell::Collection { .. } | Cell::Promise(_)
+            )
+        {
             Self::realm_keep_edge(defaults, cell, out);
         }
         Self::symbol_key_edges(symbols_by_id, cell, out);
@@ -3425,11 +3557,31 @@ impl Realm {
     #[inline]
     pub(crate) fn plain_root_array_elems(&self, handle: Handle) -> Option<(Handle, &[NanBox])> {
         match self.heap.get(handle) {
-            Some(Cell::Array(a)) if !a.has_side_state() && !a.has_proto_set() => {
-                Some((self.root_array_proto?, a))
-            }
+            Some(Cell::Array(a)) if !a.has_side_state() => Some((self.plain_array_default(a)?, a)),
             _ => None,
         }
+    }
+
+    /// The default `[[Prototype]]` the array `a` carries by its record when
+    /// that is the first realm's (`root_array_proto`) or, while a created
+    /// realm runs, that realm's own (its tag, `jit_array_tag`); `None` for
+    /// an explicit link or another created realm's.
+    #[inline]
+    fn plain_array_default(&self, a: &crate::cell::ArrayElems) -> Option<Handle> {
+        match a.proto_tag() {
+            crate::cell::ARRAY_PROTO_MAIN => self.root_array_proto,
+            crate::cell::ARRAY_PROTO_SET => None,
+            t if self.in_created_realm && t == self.jit_array_tag => self.running_array_default(),
+            _ => None,
+        }
+    }
+
+    /// Whether the array at `handle` carries the running realm's default
+    /// `[[Prototype]]` record (its tag is `jit_array_tag`): the arrays
+    /// compiled code tests by that byte.
+    #[inline]
+    pub(crate) fn array_tag_is_running(&self, handle: Handle) -> bool {
+        matches!(self.heap.get(handle), Some(Cell::Array(a)) if a.proto_tag() == self.jit_array_tag)
     }
 
     /// Whether the cell at `handle` is an array that owns no named property
@@ -3439,9 +3591,7 @@ impl Realm {
     #[must_use]
     pub(crate) fn plain_array_root_proto(&self, handle: Handle) -> Option<Handle> {
         match self.heap.get(handle) {
-            Some(Cell::Array(a)) if !a.has_side_state() && !a.has_proto_set() => {
-                self.root_array_proto
-            }
+            Some(Cell::Array(a)) if !a.has_side_state() => self.plain_array_default(a),
             _ => None,
         }
     }
@@ -3561,7 +3711,7 @@ impl Realm {
     /// value); every writer, and every read of the `prototype` value (the
     /// VM's `Get` paths, construction, `instanceof`), materializes first.
     pub(crate) fn defer_vm_fn_prototype(&mut self, f: Handle) -> bool {
-        if self.in_created_realm
+        if (self.in_created_realm && !self.may_owe_in_created_realm(f))
             || self.default_object_proto.is_none()
             || self.aux_props.contains_key(&f.to_raw())
         {
@@ -3575,7 +3725,9 @@ impl Realm {
     /// just made in the main realm of a single-realm run).
     pub(crate) fn defer_fresh_vm_fn_prototype(&mut self, f: Handle) -> bool {
         debug_assert!(!self.aux_props.contains_key(&f.to_raw()));
-        if self.in_created_realm || self.default_object_proto.is_none() {
+        if (self.in_created_realm && !self.may_owe_in_created_realm(f))
+            || self.default_object_proto.is_none()
+        {
             return false;
         }
         if self.owed_fn_props.is_none() {
@@ -3651,13 +3803,42 @@ impl Realm {
         }
     }
 
+    /// Whether the fresh closure `f`, made in the running created realm,
+    /// may owe its `prototype`: it is noted as that realm's (its per-slot
+    /// tag), whose default-prototype records name the `%Object.prototype%`
+    /// it runs with — so the owed object can be made later, whichever realm
+    /// runs then, with the `[[Prototype]]` making it now would give it.
+    fn may_owe_in_created_realm(&self, f: Handle) -> bool {
+        self.is_running_realm_fn(f)
+            && self
+                .realm_defaults
+                .get(self.running_realm as usize)
+                .is_some_and(|d| {
+                    d.object_proto.is_some() && d.object_proto == self.default_object_proto
+                })
+    }
+
     #[cold]
     #[inline(never)]
     fn materialize_owing(&mut self, h: Handle) {
         if let Some(Cell::VmFunction { owes_proto, .. }) = self.heap.get_mut(h) {
             *owes_proto = false;
         }
+        // A created realm's closure gets its own realm's `%Object.prototype%`
+        // (`may_owe_in_created_realm`), whichever realm runs now.
+        let own = match self.fn_realm_no(h) {
+            0 => None,
+            n if u32::from(n) == self.running_realm => None,
+            n => self
+                .realm_defaults
+                .get(usize::from(n))
+                .and_then(|d| d.object_proto),
+        };
+        let running = own.map(|p| self.default_object_proto.replace(p));
         let made = self.init_vm_fn_prototype(h, crate::nbvm::VM_CTOR);
+        if let Some(p) = running {
+            self.default_object_proto = p;
+        }
         debug_assert!(made, "an owing closure has no auxiliary object");
     }
 
@@ -6765,7 +6946,15 @@ impl Realm {
         flags: &str,
         lend: bool,
     ) -> Option<Handle> {
-        if !(self.regexp_literal_plain && !self.in_created_realm && regexp_lit_on()) {
+        if self.in_created_realm {
+            // A created realm's: tagged with its own `%RegExp.prototype%`,
+            // as the host's `new_regexp` links it there.
+            self.running_regexp_default().filter(|_| regexp_lit_on())?;
+            let h = self.new_regexp(source, flags);
+            self.note_created_fn(h.to_raw(), self.running_realm as usize - 1);
+            return Some(h);
+        }
+        if !(self.regexp_literal_plain && regexp_lit_on()) {
             return None;
         }
         if lend && let Some(h) = self.regexp_lend_take(source, flags) {
@@ -6819,7 +7008,10 @@ impl Realm {
         let h = Handle::from_raw(raw);
         // (Not while an interleaved collection marks: a pooled cell taken
         // again would be a reachable object its marker never saw.)
+        // (Only the main realm's literals lend: a created realm's RegExp
+        // reports its own realm's prototype.)
         if !matches!(self.heap.get(h), Some(Cell::RegExp { .. }))
+            || self.is_created_fn(h)
             || self.incremental.is_some()
             || self.aux_props.contains_key(&raw)
             || self.regexp_lend_pool.contains(&Some(h))
@@ -6839,8 +7031,11 @@ impl Realm {
     /// Records that the host linked a regex literal to `proto` (see
     /// [`regexp_literal_plain`](Realm::regexp_literal_plain)).
     pub(crate) fn note_regexp_literal(&mut self, proto: Handle) {
-        self.regexp_literal_plain =
-            !self.in_created_realm && self.regexp_default_proto == Some(proto);
+        // (A created realm's literals are its own records': the main
+        // realm's flag stays as its own literals left it.)
+        if !self.in_created_realm {
+            self.regexp_literal_plain = self.regexp_default_proto == Some(proto);
+        }
     }
 
     /// Recompiles the `RegExp` at `handle` in place (`RegExp.prototype.compile`):
@@ -7007,6 +7202,7 @@ impl Realm {
             already_resolved: false,
             tainted: false,
             is_handled: false,
+            realm_tag: 0,
         }))
     }
 
@@ -7598,6 +7794,21 @@ impl Realm {
         }) = cell
         {
             return self.coll_default_of_tag(*tag, *is_set).map(|(_, p)| p);
+        }
+        // A created realm's RegExp or promise with no explicit link, by its
+        // tag (see `realm_defaults`).
+        match cell {
+            Some(Cell::RegExp { .. }) if !self.realm_defaults.is_empty() => {
+                if let Some(p) = self.created_regexp_default(handle) {
+                    return Some(p);
+                }
+            }
+            Some(Cell::Promise(s)) if s.realm_tag != 0 => {
+                return self
+                    .defaults_of_tag(s.realm_tag)
+                    .and_then(|d| d.promise_proto);
+            }
+            _ => {}
         }
         // A RegExp with no explicit link (see `regexp_default_proto`).
         if let Some(p) = self.regexp_default_proto
@@ -12040,9 +12251,16 @@ impl Realm {
         let stats = gc::compact_with(heap, &mut all, &mut |forward| {
             weak.relocate(forward);
             for d in realm_defaults.iter_mut() {
-                for h in [&mut d.fn_proto, &mut d.array_proto, &mut d.keep]
-                    .into_iter()
-                    .flatten()
+                for h in [
+                    &mut d.fn_proto,
+                    &mut d.array_proto,
+                    &mut d.object_proto,
+                    &mut d.regexp_proto,
+                    &mut d.promise_proto,
+                    &mut d.keep,
+                ]
+                .into_iter()
+                .flatten()
                 {
                     *h = forward(*h);
                 }

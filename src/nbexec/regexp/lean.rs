@@ -96,12 +96,12 @@ impl Interp {
     /// (see the module docs): a RegExp cell with no own property beside its
     /// `lastIndex` slot (no auxiliary object), whose `[[Prototype]]` is this
     /// realm's `%RegExp.prototype%`, which holds the intrinsic `exec`,
-    /// `@@replace`, `@@match`, `flags` and flag getters, in a single-realm
-    /// run. Of the methods, only those in `need` (bits [`NEED_EXEC`],
+    /// `@@replace`, `@@match`, `flags` and flag getters (the running
+    /// realm's own). Of the methods, only those in `need` (bits [`NEED_EXEC`],
     /// [`NEED_REPLACE`], [`NEED_MATCH`]) are rechecked on a proven prototype:
     /// the caller's operation reads no other.
     pub(crate) fn regexp_pristine(&mut self, h: Handle, need: u32) -> bool {
-        if !self.in_main_realm(None) {
+        if !self.running_realm_settled() {
             return false;
         }
         let Some(proto) = self.current_regexp_proto() else {
@@ -176,10 +176,11 @@ impl Interp {
             *key = (slot, v.to_bits());
         }
         // The VM's copy, for its own recheck of the fast path's stamp
-        // (`Realm::regexp_pristine_mirrored`): only for the one realm of a
-        // single-realm run, which that recheck alone serves.
-        if pristine_fast_on() && self.in_main_realm(None) {
+        // (`Realm::regexp_pristine_mirrored`): for the running realm, which
+        // that recheck alone serves (`regexp_proof_mirror_realm`).
+        if pristine_fast_on() && self.running_realm_settled() {
             self.realm.regexp_proof_mirror = Some((proto, stamp.2, keys, stamp.3));
+            self.realm.regexp_proof_mirror_realm = self.realm.running_realm;
         }
         self.regexp_proto_proof = Some(RegexpProtoProof {
             stamp,
@@ -197,7 +198,8 @@ impl Interp {
     /// a data property holding `%RegExp%`, whose `@@species` is the
     /// intrinsic getter (which returns its receiver).
     fn regexp_species_default(&mut self) -> bool {
-        let (Some(proto), Some(ctor)) = (self.current_regexp_proto(), self.regexp_ctor) else {
+        let (Some(proto), Some(ctor)) = (self.current_regexp_proto(), self.current_regexp_ctor())
+        else {
             return false;
         };
         let ctor_epoch = self.realm.own_props_epoch(ctor);

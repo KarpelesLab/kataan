@@ -462,6 +462,20 @@ impl FastOp {
                 | FastOp::ObjCreate
                 | FastOp::Math(_)
                 | FastOp::ArrayHof(_)
+                // (A generator of the running realm resumed directly:
+                // `gen_fast::direct_target`.)
+                | FastOp::GenResume(_)
+                // (The running realm's RegExp protocol, proved on its own
+                // `%RegExp.prototype%` by the host, `regexp_pristine`, or
+                // mirrored for the realm that proved it.)
+                | FastOp::RegExpCall
+                | FastOp::StrSplit
+                | FastOp::StrReplace
+                | FastOp::StrReplaceAll
+                | FastOp::StrMatch
+                | FastOp::StrSearch
+                // (A promise of the running realm's own `%Promise%`.)
+                | FastOp::PromiseResolve
         )
     }
 }
@@ -944,7 +958,6 @@ pub(super) fn try_call(
     // own memo (`gen_fast::site_call`), whose receivers are ever new objects.
     if let Some(site) = cache.native.as_deref()
         && let FastOp::GenResume(mode) = site.op
-        && !ctx.realm.in_created_realm
     {
         let method = site.method;
         let arg = args
@@ -1768,7 +1781,7 @@ fn promise_resolve_lean_on() -> bool {
 /// nothing callable, so the promise is fulfilled with `x`.
 fn promise_resolve_fast(ctx: &mut Ctx, h: Handle, x: NanBox) -> Option<NanBox> {
     if !promise_resolve_lean_on()
-        || !ctx.realm.realm_fast_for(h)
+        || !ctx.realm.is_running_realm_fn(h)
         || ctx.realm.native_at(h) != Some(crate::nbexec::N_PROMISE)
     {
         return None;
@@ -1909,8 +1922,7 @@ fn split_by_regexp(
     limit: NanBox,
 ) -> Option<Result<NanBox, VmError>> {
     let r = sep.as_handle()?;
-    if ctx.realm.in_created_realm
-        || ctx.realm.regexp_flags(Handle::from_raw(r)).is_none()
+    if ctx.realm.regexp_flags(Handle::from_raw(r)).is_none()
         || !ctx.realm.is_string_handle(h)
         || !ctx.realm.typeof_is_string(h)
     {
@@ -2085,8 +2097,7 @@ fn run_op(
     // A string matched against a RegExp the host can match in one step.
     if matches!(op, FastOp::StrMatch) {
         let rx = arg(0);
-        if !ctx.realm.in_created_realm
-            && ctx.realm.is_string_handle(h)
+        if ctx.realm.is_string_handle(h)
             && ctx.realm.typeof_is_string(h)
             && rx
                 .as_handle()
@@ -2108,8 +2119,7 @@ fn run_op(
     // second call.
     if matches!(op, FastOp::StrSearch) {
         let rx = arg(0);
-        if !ctx.realm.in_created_realm
-            && ctx.realm.is_string_handle(h)
+        if ctx.realm.is_string_handle(h)
             && ctx.realm.typeof_is_string(h)
             && rx
                 .as_handle()

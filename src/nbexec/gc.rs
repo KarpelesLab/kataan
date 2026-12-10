@@ -337,6 +337,17 @@ impl Interp {
         crate::env::bump_global_binding_epoch();
     }
 
+    /// Whether the running realm is one whose records the interpreter and
+    /// the realm agree on: the main realm, or the created realm both
+    /// [`Interp::cur_realm`] and `Realm::running_realm` name (not a realm
+    /// being built, nor a swap of intrinsics alone).
+    pub(crate) fn running_realm_settled(&self) -> bool {
+        match self.cur_realm {
+            None => !self.realm.in_created_realm,
+            Some(i) => self.realm.running_realm as usize == i + 1,
+        }
+    }
+
     /// Whether the main realm is the running one (no created realm's code
     /// runs): the single-realm fast paths' condition, with `callee` (when
     /// given) a function no created realm owns.
@@ -361,6 +372,17 @@ impl Interp {
             self.fn_realm.remove(&raw);
         }
         self.realm.note_created_fn(raw, idx);
+    }
+
+    /// Notes the built-in function `f`, made on first use (a lazily built
+    /// prototype's method), as the running realm's: what a realm's own
+    /// build notes of every function it makes, so a call of it from its
+    /// realm enters none, and its errors and `[[Prototype]]` are its
+    /// realm's.
+    pub(crate) fn note_lazy_builtin(&mut self, f: Handle) {
+        if let Some(idx) = self.cur_realm {
+            self.note_fn_realm(f.to_raw(), idx);
+        }
     }
 
     /// [`note_fn_realm`](Self::note_fn_realm) unless `raw` already has a
@@ -761,6 +783,10 @@ fn created_realm_roots(r: &CreatedRealm, minor: bool, out: &mut Vec<Handle>) {
     }
     out.extend(intrinsic_handles(&r.intrinsics));
     out.extend(r.regexp_proto);
+    out.extend(r.regexp_ctor);
+    if let Some(p) = &r.promise_intrinsics {
+        out.extend(p.handles());
+    }
     out.extend(r.intl_protos.values().copied());
     out.extend(r.temporal_protos.iter().copied().flatten());
     out.extend(r.owner);

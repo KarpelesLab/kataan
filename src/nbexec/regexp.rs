@@ -520,6 +520,15 @@ impl Interp {
         }
     }
 
+    /// The *currently-running* realm's intrinsic `%RegExp%`, as
+    /// [`current_regexp_proto`](Self::current_regexp_proto) its prototype.
+    pub(crate) fn current_regexp_ctor(&self) -> Option<Handle> {
+        match self.cur_realm {
+            Some(idx) => self.created_realms.get(idx).and_then(|r| r.regexp_ctor),
+            None => self.regexp_ctor,
+        }
+    }
+
     /// Whether `this` is *the currently-running realm's* `RegExp.prototype`
     /// sentinel object (a realm-aware `SameValue`), not merely *some* realm's — a
     /// cross-realm `%RegExp.prototype%` is deliberately **not** treated as the
@@ -1655,7 +1664,7 @@ impl Interp {
         #[cfg(feature = "regex")]
         if !units.is_empty()
             && (matches!(limit.unpack(), Unpacked::Undefined) || limit.as_number().is_some())
-            && ctor.as_handle() == self.regexp_ctor.map(Handle::to_raw)
+            && ctor.as_handle() == self.current_regexp_ctor().map(Handle::to_raw)
             && self.regexp_pristine(h, lean::NEED_EXEC | lean::NEED_MATCH)
             && let Some(source) = self.realm.regexp_source_bytes(h)
             && let Some(re) = self.realm.regex_program_for(&source, &new_flags)
@@ -1760,7 +1769,7 @@ impl Interp {
         lim: usize,
         unicode: bool,
     ) -> Result<Option<Vec<NanBox>>, ExecError> {
-        if ctor.as_handle() != self.regexp_ctor.map(Handle::to_raw)
+        if ctor.as_handle() != self.current_regexp_ctor().map(Handle::to_raw)
             || self.realm.regexp_flags(splitter).is_none()
             || self.realm.regex_aux_last_index_defined(splitter)
         {

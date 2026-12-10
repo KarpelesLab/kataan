@@ -85,6 +85,16 @@ fn vm_realm_default_protos() {
 /// `Math`, a frozen `Array.prototype`) reaches neither another context nor
 /// one made later, `instanceof` across contexts answers as in Node, and
 /// contexts made after heavy collection work.
+/// A context's own records for the fast paths: its closures' owed
+/// `prototype`s, RegExps, promises, generators (whose lazily built
+/// `next` is the context's own) and arrays' iteration and spreads, hot in
+/// loops, seen from either realm; a patched `exec` or `@@iterator` reaches
+/// only its realm's code.
+#[test]
+fn vm_realm_records() {
+    assert_eq!(run("realm_records.js"), expected("realm_records.js"));
+}
+
 #[test]
 fn vm_contexts_copied_from_a_template() {
     assert_eq!(run("realm_template.js"), expected("realm_template.js"));

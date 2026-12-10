@@ -89,52 +89,68 @@ pub(crate) struct PromiseIntrinsics {
     species_key: alloc::rc::Rc<str>,
 }
 
+impl PromiseIntrinsics {
+    /// The handles it names (roots of a created realm's).
+    pub(crate) fn handles(&self) -> [Handle; 3] {
+        [self.ctor, self.then_fn, self.species_get]
+    }
+}
+
 impl Interp {
     /// Records [`PromiseIntrinsics`] (once `Promise`, its prototype methods
     /// and `@@species` exist).
     pub(crate) fn capture_promise_intrinsics(&mut self) {
-        let Some(ctor) = self
-            .current
+        let scope = self.current.clone();
+        let proto = self.realm.promise_proto_intrinsic();
+        if let Some(p) = self.promise_intrinsics_of(&scope, proto) {
+            self.promise_intrinsics = Some(p);
+        }
+    }
+
+    /// The [`PromiseIntrinsics`] of the realm whose global scope is `scope`
+    /// and whose `%Promise.prototype%` is `proto`, as its build left them.
+    pub(crate) fn promise_intrinsics_of(
+        &mut self,
+        scope: &Scope,
+        proto: Option<Handle>,
+    ) -> Option<PromiseIntrinsics> {
+        let ctor = scope
             .get("Promise")
             .and_then(|v| v.as_handle())
-            .map(Handle::from_raw)
-        else {
-            return;
-        };
-        let Some(then_fn) = self
-            .realm
-            .promise_proto_intrinsic()
+            .map(Handle::from_raw)?;
+        let then_fn = proto
             .and_then(|p| self.realm.plain_own_data(p, "then"))
             .and_then(|v| v.as_handle())
-            .map(Handle::from_raw)
-        else {
-            return;
-        };
+            .map(Handle::from_raw)?;
         let sym = self.well_known_symbol("species");
         let species_key: alloc::rc::Rc<str> = self.member_key(sym).into();
-        let Some(species_get) = self
+        let species_get = self
             .realm
             .accessor(ctor, &species_key)
             .and_then(|(g, _)| g.as_handle())
-            .map(Handle::from_raw)
-        else {
-            return;
-        };
-        self.promise_intrinsics = Some(PromiseIntrinsics {
+            .map(Handle::from_raw)?;
+        Some(PromiseIntrinsics {
             ctor,
             then_fn,
             species_get,
             species_key,
-        });
+        })
     }
 
-    /// The captured [`PromiseIntrinsics`], while only the main realm exists
-    /// (each realm has a `Promise` of its own).
+    /// The running realm's captured [`PromiseIntrinsics`] (each realm has a
+    /// `Promise` of its own): the main realm's, or a created realm's while
+    /// it runs.
     fn promise_fast(&self) -> Option<&PromiseIntrinsics> {
-        if !self.in_main_realm(None) {
+        if !self.running_realm_settled() {
             return None;
         }
-        self.promise_intrinsics.as_ref()
+        match self.cur_realm {
+            None => self.promise_intrinsics.as_ref(),
+            Some(i) => self
+                .created_realms
+                .get(i)
+                .and_then(|r| r.promise_intrinsics.as_ref()),
+        }
     }
 
     /// Whether `c` is the intrinsic `%Promise%` (with only the main realm).

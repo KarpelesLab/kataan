@@ -89,6 +89,10 @@ pub struct PromiseState {
     /// `await`) has been registered on the promise. Drives the host's
     /// rejection tracking (`Interp::track_promise_rejections`).
     pub is_handled: bool,
+    /// `0`, or the tag of the created realm (`Realm::realm_tag`) whose
+    /// default `%Promise.prototype%` (`Realm::realm_defaults`) this promise
+    /// reports while it is not `tainted`.
+    pub realm_tag: u8,
 }
 
 /// A suspended bytecode-VM activation: a sync or async generator's frame

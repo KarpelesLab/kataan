@@ -397,8 +397,9 @@ fn can_open_array(realm: &mut Realm, v: NanBox) -> bool {
         && let Some(p) = proto
         && let Some((ok, f, n)) = open_memo_hit(realm, p)
     {
-        // For a plain array, publish the open to compiled code.
-        if ok && root.is_some() {
+        // For a plain array of the running realm (the arrays compiled code
+        // tests by its tag), publish the open to compiled code.
+        if ok && root.is_some() && realm.array_tag_is_running(h) {
             publish_open(realm, f, n);
         }
         return ok;
@@ -485,10 +486,11 @@ fn publish_open(realm: &mut Realm, f: NanBox, n: NanBox) {
         let stamp = m.open_stamp;
         // A fresh array's prototype is the memo's (the first one), and no
         // `return` is reachable for its close (see `fresh_pair_is_plain`).
+        let running = realm.running_array_default();
         let fresh = if m.close_stamp == stamp
-            && realm.root_array_proto().is_some()
-            && realm.fresh_array_proto() == realm.root_array_proto()
-            && realm.root_array_proto().map(Handle::to_raw) == Some(m.open_proto)
+            && running.is_some()
+            && realm.fresh_array_proto() == running
+            && running.map(Handle::to_raw) == Some(m.open_proto)
         {
             stamp
         } else {

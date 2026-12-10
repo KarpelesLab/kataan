@@ -435,13 +435,31 @@ impl Interp {
         // Its default-prototype records (`Realm::realm_defaults`): a
         // closure, array or collection it makes needs no explicit link; one
         // that lives keeps it alive through its global object.
-        if let (Some(fp), Some(ap), Some(g)) = (
+        if let (Some(fp), Some(ap), Some(op), Some(g)) = (
             new_intrinsics.function_proto,
             new_intrinsics.array_proto,
+            new_intrinsics.default_object_proto,
             new_global_this.as_handle().map(Handle::from_raw),
         ) {
-            self.realm.set_realm_defaults(idx + 1, Some((fp, ap, g)));
+            self.realm
+                .set_realm_defaults(idx + 1, Some((fp, ap, op, g)));
+            self.realm.set_realm_regexp_promise_protos(
+                idx + 1,
+                new_regexp_proto,
+                new_intrinsics.promise_proto,
+            );
         }
+        // Its `%RegExp%` (what its pristine `%RegExp.prototype%`'s
+        // `constructor` holds) and `Promise` machinery, for the lean RegExp
+        // and `Promise` paths run in it.
+        self.created_realms[idx].regexp_ctor = new_regexp_proto
+            .and_then(|p| self.realm.plain_own_data(p, "constructor"))
+            .and_then(|v| v.as_handle())
+            .map(Handle::from_raw);
+        self.created_realms[idx].promise_intrinsics = self.promise_intrinsics_of(
+            &self.created_realms[idx].global_scope.clone(),
+            new_intrinsics.promise_proto,
+        );
         // `GetFunctionRealm` tagging: every function the build made (its
         // `Object`/`Function`/`Array`/… constructors AND their prototype
         // methods / accessor getters+setters / static methods, each a distinct

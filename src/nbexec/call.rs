@@ -2043,6 +2043,11 @@ impl Interp {
         if let Some((target, _)) = self.realm.proxy_at(f) {
             return self.get_function_realm(target);
         }
+        // (A created realm's RegExp is noted in the per-slot table too, for
+        // its default `[[Prototype]]`: it is no function of that realm.)
+        if self.realm.regexp_flags(f).is_some() {
+            return None;
+        }
         self.fn_realm_of(f.to_raw())
     }
 
