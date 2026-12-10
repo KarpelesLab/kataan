@@ -118,31 +118,31 @@ Object.setPrototypeOf(Domain, EE);
 Object.defineProperty(Domain, "prototype", { writable: false });
 Domain.prototype.members = undefined;
 
-Domain.prototype.enter = function enter() {
+Domain.prototype.enter = function () {
   sync();
   stack.push(this);
   setActive();
 };
 // Leaves this domain and every domain entered after it.
-Domain.prototype.exit = function exit() {
+Domain.prototype.exit = function () {
   sync();
   var i = stack.lastIndexOf(this);
   if (i < 0) return;
   stack.splice(i);
   setActive();
 };
-Domain.prototype.add = function add(ee) {
+Domain.prototype.add = function (ee) {
   if (ee.domain === this) return;
   if (ee.domain && typeof ee.domain.remove === "function") ee.domain.remove(ee);
   setDomain(ee, this);
   this.members.push(ee);
 };
-Domain.prototype.remove = function remove(ee) {
+Domain.prototype.remove = function (ee) {
   setDomain(ee, null);
   var i = this.members.indexOf(ee);
   if (i >= 0) this.members.splice(i, 1);
 };
-Domain.prototype.run = function run(fn) {
+Domain.prototype.run = function (fn) {
   var args = Array.prototype.slice.call(arguments, 1);
   this.enter();
   var r = apply(fn, this, args);
@@ -157,12 +157,12 @@ function inDomain(d, fn) {
     return r;
   };
 }
-Domain.prototype.bind = function bind(cb) {
+Domain.prototype.bind = function (cb) {
   var bound = inDomain(this, cb);
   defProp(bound, "domain", { value: this, writable: true, configurable: true, enumerable: true });
   return bound;
 };
-Domain.prototype.intercept = function intercept(cb) {
+Domain.prototype.intercept = function (cb) {
   var self = this;
   var f = function (er) {
     if (er instanceof Error) {
@@ -212,14 +212,15 @@ Domain.prototype._errorHandler = function _errorHandler(er) {
 // ------------------------------------------------------------ the hooks
 EE.usingDomains = true;
 var baseInit = EE.init;
-EE.init = function init(opts) {
+EE.init = function (opts) {
   defProp(this, "domain", { value: null, writable: true, configurable: true, enumerable: false });
   var active = exportsObj.active;
   if (active && !(this instanceof Domain)) this.domain = active;
   return apply(baseInit, this, arguments);
 };
 var baseEmit = EE.prototype.emit;
-EE.prototype.emit = function emit(type) {
+EE.prototype.emit = function emit() {
+  var type = arguments[0];
   var d = this.domain;
   if (!d || !(d instanceof Domain) || this === proc) return apply(baseEmit, this, arguments);
   if (type === "error" && EE.prototype.listenerCount.call(this, "error") === 0) {

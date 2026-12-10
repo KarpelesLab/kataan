@@ -163,7 +163,21 @@ class ContextifyScript {
     if (s === undefined) throw codeError(TypeError, "Illegal invocation", "ERR_INVALID_THIS");
     return cacheFor(s.code);
   }
+  // The native runner under `Script`'s: (context or null for this one,
+  // timeout, displayErrors).
+  runInContext() {
+    var context = arguments[0], timeout = arguments[1], displayErrors = arguments[2];
+    if (context !== null && context !== undefined) contextArg(context, "contextifiedObject");
+    return runScript(this, context == null ? null : context, {
+      timeout: timeout === undefined || timeout < 0 ? undefined : timeout,
+      displayErrors: displayErrors === undefined ? true : !!displayErrors
+    });
+  }
 }
+// (Native methods: enumerable.)
+["createCachedData", "runInContext"].forEach(function (k) {
+  Object.defineProperty(ContextifyScript.prototype, k, { enumerable: true });
+});
 
 class Script extends ContextifyScript {
   constructor(code, options = {}) {

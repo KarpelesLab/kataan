@@ -1429,11 +1429,10 @@ function disposer(endedKey) {
   var proto = pair[0], dispose = disposer(pair[1]);
   proto[Symbol.for("nodejs.rejection")] = [function (err) { this.destroy(err); }][0];
   proto[Symbol.for("nodejs.asyncDispose")] = dispose;
-  // (Kataan's `Symbol.asyncDispose` is the engine's own, for `await using`.)
+  // (Kataan's `Symbol.asyncDispose` is the engine's own, for `await using`;
+  // Node 22's is the registry symbol above. Both name the one method.)
   if (Symbol.asyncDispose && Symbol.asyncDispose !== Symbol.for("nodejs.asyncDispose")) {
-    Object.defineProperty(proto, Symbol.asyncDispose, {
-      value: [function () { return dispose.call(this); }][0], writable: true, configurable: true
-    });
+    proto[Symbol.asyncDispose] = dispose;
   }
 });
 W.pipe = [function () {

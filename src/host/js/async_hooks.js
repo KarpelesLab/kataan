@@ -478,7 +478,8 @@ for (var p = 0; p < PROVIDERS.length; p++) asyncWrapProviders[PROVIDERS[p]] = p;
 Object.freeze(asyncWrapProviders);
 
 return {
-  AsyncLocalStorage: AsyncLocalStorage,
+  // (A getter, as Node's.)
+  get AsyncLocalStorage() { return AsyncLocalStorage; },
   createHook: createHook,
   executionAsyncId: executionAsyncId,
   triggerAsyncId: triggerAsyncId,

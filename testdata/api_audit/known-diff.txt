@@ -1,5 +1,10 @@
+# Buffer's methods, species and SlowBuffer are built in src/host/buffer.rs (not
+# reworked this round): Node's anonymous *Write names, its FastBuffer species.
 + Buffer.prototype.asciiWrite data we function len=1
 - Buffer.prototype.asciiWrite data we function len=1 name=""
+# Buffers print through the native fast inspector (src/host/inspect_fast.rs);
+# an inspect.custom method on Buffer.prototype would send every Buffer to the
+# slower JS path.
 - Buffer.prototype.inspect data we function len=2
 + Buffer.prototype.latin1Write data we function len=1
 - Buffer.prototype.latin1Write data we function len=1 name=""
@@ -9,10 +14,17 @@
 - Buffer[Symbol.species] [[Prototype]] class Uint8Array
 - Buffer[Symbol.species] accessor get - -> function len=3 name="FastBuffer"
 - Buffer[Symbol.species].prototype data -- object Object = Buffer.prototype
+# Kataan's DOMException constructor inherits Error (src/host/support.rs).
 + DOMException [[Prototype]] class Error
+# Node internal (NodeEventTarget's hybrid dispatch hook).
 - EventTarget.prototype[Symbol.for(nodejs.internal.kHybridDispatch)] data w- function len=3
+# An async function in Node; Kataan's returns its promise directly (an async
+# wrapper would add a microtask tick to every read).
 - ReadableStreamBYOBReader.prototype.read [[Prototype]] AsyncFunction.prototype
+# An undici leak (a stray `attribute` field on Request.prototype).
 - Request.prototype.attribute data -e undefined
+# Node internals: the legacy `_http_*` / `_stream_wrap` / `_tls_common`
+# modules' private helpers (Node's HTTP parser pool, JSStreamSocket).
 - [builtin] _http_common
 - [builtin] _stream_wrap
 - _http_common [module] object Object
@@ -31,10 +43,6 @@
 - _http_outgoing.kHighWaterMark data we symbol
 - _http_outgoing.kUniqueHeaders data we symbol
 - _http_outgoing.parseUniqueHeadersOption data we function len=1
-- _http_outgoing.validateHeaderName data we function len=0 = http.validateHeaderName
-+ _http_outgoing.validateHeaderName data we function len=1 = http.validateHeaderName
-- _http_outgoing.validateHeaderValue data we function len=0 = http.validateHeaderValue
-+ _http_outgoing.validateHeaderValue data we function len=2 = http.validateHeaderValue
 - _http_server.httpServerPreClose data we function len=1
 - _http_server.kConnectionsCheckingInterval data we symbol
 - _http_server.kServerResponse data we symbol
@@ -44,118 +52,88 @@
 - _stream_wrap [module] function len=1 name="JSStreamSocket"
 - _stream_wrap.StreamWrap accessor get - -> function len=1 name="JSStreamSocket" = _stream_wrap
 - _stream_wrap.prototype data -- object Object
-+ _tls_common.SecureContext data we function len=1 = tls.SecureContext
-- _tls_common.SecureContext data we function len=4 = tls.SecureContext
 - _tls_common.translatePeerCertificate data we function len=1
+# Deliberate: assert and assert.ok are two functions, so a failure message
+# names the one called (src/host/js/assert.js).
 + assert.ok data we function len=0
 - assert.ok data we function len=0 = assert
 - assert/strict.ok data we function len=0 = assert
 + assert/strict.ok data we function len=0 = assert.ok
-- async_hooks.AsyncLocalStorage accessor get e -> function len=0
-+ async_hooks.AsyncLocalStorage data we function len=0
+# src/host/buffer.rs / src/host/cjs.rs: lazy Blob / File, a data INSPECT_MAX_BYTES.
 + buffer.Blob accessor get e -> function len=0 = Blob
 - buffer.Blob data we function len=0 = Blob
 + buffer.File accessor get e -> function len=2 = File
 - buffer.File data we function len=2 = File
 - buffer.INSPECT_MAX_BYTES accessor get set e -> number
 + buffer.INSPECT_MAX_BYTES data we number
+# src/host/buffer.rs: SlowBuffer is a plain function.
 - buffer.SlowBuffer [[Prototype]] class Uint8Array
+# src/host/buffer.rs: SlowBuffer is a plain function.
 - buffer.SlowBuffer.prototype [[Prototype]] Uint8Array.prototype = Uint8Array.prototype
+# src/host/buffer.rs: SlowBuffer is a plain function.
 - buffer.SlowBuffer.prototype data w- object Object
+# Node defines these per instance when an IPC channel exists.
 + child_process.ChildProcess.prototype.disconnect data we function len=0
 + child_process.ChildProcess.prototype.send data we function len=4
-- cluster.[[Prototype]].addListener data we function len=2
-+ cluster.[[Prototype]].addListener data we function len=2 name="addListener_"
-- cluster.[[Prototype]].emit data we function len=0
-+ cluster.[[Prototype]].emit data we function len=1
-- cluster.[[Prototype]].on data we function len=2 name="addListener" = cluster.[[Prototype]].addListener
-+ cluster.[[Prototype]].on data we function len=2 name="addListener_" = cluster.[[Prototype]].addListener
+# The crypto group installs `crypto` as a data global (src/host/lazy.rs,
+# src/host/subtle.rs).
 - crypto accessor get e -> object Crypto
 + crypto data we object Crypto
-- dgram.Socket.prototype[Symbol.asyncDispose] [[Prototype]] AsyncFunction.prototype
-+ domain.Domain.prototype.add data we function len=1
-- domain.Domain.prototype.add data we function len=1 name=""
-+ domain.Domain.prototype.bind data we function len=1
-- domain.Domain.prototype.bind data we function len=1 name=""
-+ domain.Domain.prototype.enter data we function len=0
-- domain.Domain.prototype.enter data we function len=0 name=""
-+ domain.Domain.prototype.exit data we function len=0
-- domain.Domain.prototype.exit data we function len=0 name=""
-+ domain.Domain.prototype.intercept data we function len=1
-- domain.Domain.prototype.intercept data we function len=1 name=""
-+ domain.Domain.prototype.remove data we function len=1
-- domain.Domain.prototype.remove data we function len=1 name=""
-+ domain.Domain.prototype.run data we function len=1
-- domain.Domain.prototype.run data we function len=1 name=""
+# An accessor: the active domain follows the engine's async context.
 + domain.active accessor get set e -> null
 - domain.active data we null
-+ events.init data we function len=1
-- events.init data we function len=1 name=""
+# Node internals; Kataan's Dir also has the explicit-resource-management
+# methods newer Node versions add.
 - fs.Dir.prototype.processReadResult data w- function len=2
 - fs.Dir.prototype.readSyncRecursive data w- function len=1
 + fs.Dir.prototype[Symbol.asyncDispose] data w- function len=0
 + fs.Dir.prototype[Symbol.dispose] data w- function len=0
+# Implementation details of Kataan's HTTP stack (http.globalAgent is made
+# after `domain` loads in the audit, so it carries `domain`).
 + http.OutgoingMessage.prototype.writable accessor get -
 + http.globalAgent.domain data w- null
-- http.validateHeaderName data we function len=0
-+ http.validateHeaderName data we function len=1
-- http.validateHeaderName.withoutStackTrace data we function len=2 name=""
-- http.validateHeaderValue data we function len=0
-+ http.validateHeaderValue data we function len=2
-- http.validateHeaderValue.withoutStackTrace data we function len=2 name=""
+# Newer Node API, kept.
 + http2.Http2ServerResponse.prototype.setHeaders data w- function len=1
+# Module-loader internals (Node's mainModule is made from an internal class).
 - module.prototype.require.main data we object Object = process.mainModule
-- net.Server.prototype[Symbol.asyncDispose] [[Prototype]] AsyncFunction.prototype
+# Kataan's Socket writes chunk by chunk and keeps its own emit (close's
+# hadError argument).
 - net.Socket.prototype._writev data we function len=2 name=""
 + net.Socket.prototype.emit data we function len=1
+# Node exports the spec reporter through a lazy getter whose function is
+# named `value`; Kataan exports its SpecReporter class.
 + node:test/reporters.spec [[Prototype]] class Transform
+# Node exports the spec reporter through a lazy getter whose function is
+# named `value`; Kataan exports its SpecReporter class.
 + node:test/reporters.spec data -e function len=0 name="SpecReporter"
 - node:test/reporters.spec data -e function len=0 name="value"
+# Node exports the spec reporter through a lazy getter whose function is
+# named `value`; Kataan exports its SpecReporter class.
 + node:test/reporters.spec.prototype [[Prototype]] Transform.prototype = stream.Transform.prototype
+# Node exports the spec reporter through a lazy getter whose function is
+# named `value`; Kataan exports its SpecReporter class.
 + node:test/reporters.spec.prototype data -- object Object
+# Node exports the spec reporter through a lazy getter whose function is
+# named `value`; Kataan exports its SpecReporter class.
 + node:test/reporters.spec.prototype._flush data w- function len=1
+# Node exports the spec reporter through a lazy getter whose function is
+# named `value`; Kataan exports its SpecReporter class.
 + node:test/reporters.spec.prototype._transform data w- function len=3
-- os.homedir.withoutStackTrace data we function len=0
-- os.hostname.withoutStackTrace data we function len=0
-- os.uptime.withoutStackTrace data we function len=0
+# process.assert wraps assert lazily; moduleLoadList is Node's bootstrap log;
+# mainModule comes from the loader (above).
 - process.assert [[Prototype]] class assert
-+ process.chdir data we function len=1
-- process.chdir data we function len=1 name=""
 - process.mainModule [[Prototype]] ? = module.prototype
 + process.mainModule [[Prototype]] Module.prototype = module.prototype
 - process.moduleLoadList data -e object Array
-+ process.setUncaughtExceptionCaptureCallback data we function len=1
-- process.setUncaughtExceptionCaptureCallback data we function len=1 name=""
+# Kataan's Symbol.dispose / Symbol.asyncDispose are the engine's own (Node 22
+# uses registry symbols): the streams answer to both.
 + readline.Interface.prototype.[[Prototype]][Symbol.dispose] data w- function len=0 name=""
-- repl.REPLServer.prototype.close data we function len=0
-- repl.REPLServer.prototype.complete data we function len=0 name=""
-+ repl.REPLServer.prototype.complete data we function len=2
-- repl.REPLServer.prototype.completeOnEditorMode data we function len=1 name=""
-+ repl.REPLServer.prototype.createContext data we function len=0
-- repl.REPLServer.prototype.createContext data we function len=0 name=""
-+ repl.REPLServer.prototype.defineCommand data we function len=2
-- repl.REPLServer.prototype.defineCommand data we function len=2 name=""
-+ repl.REPLServer.prototype.displayPrompt data we function len=1
-- repl.REPLServer.prototype.displayPrompt data we function len=1 name=""
+# Kataan's REPLServer keeps its own keyword parser and write path.
 + repl.REPLServer.prototype.parseREPLKeyword data we function len=2
-- repl.REPLServer.prototype.resetContext data we function len=0 name=""
-+ repl.REPLServer.prototype.resetContext data we function len=1
 + repl.REPLServer.prototype.write data we function len=2
-+ repl.Recoverable.prototype data -- object Object
-- repl.Recoverable.prototype data w- object Object
-- repl.builtinModules accessor get set e -> object Array
-+ repl.builtinModules data we object Array
-+ stream.Readable.prototype[Symbol.asyncDispose] data w- function len=0 name=""
-- stream.Readable.prototype[Symbol.asyncDispose] data we function len=0 name=""
-+ stream.Readable.prototype[Symbol.for(nodejs.asyncDispose)] data we function len=0 name=""
-+ stream.Writable.prototype[Symbol.asyncDispose] data w- function len=0 name=""
-- stream.Writable.prototype[Symbol.asyncDispose] data we function len=0 name=""
-+ stream.Writable.prototype[Symbol.for(nodejs.asyncDispose)] data we function len=0 name=""
-+ tls.SecureContext data we function len=1
-- tls.SecureContext data we function len=4
-- tls.Server.prototype.setOptions [[Prototype]] class ?
-+ tls.Server.prototype.setOptions data we function len=0 name=""
-- tls.Server.prototype.setOptions data we function len=0 name="deprecated"
++ stream.Readable.prototype[Symbol.for(nodejs.asyncDispose)] data we function len=0 name="" = stream.Readable.prototype[Symbol.asyncDispose]
++ stream.Writable.prototype[Symbol.for(nodejs.asyncDispose)] data we function len=0 name="" = stream.Writable.prototype[Symbol.asyncDispose]
+# Kataan's TLSSocket runs over its own transport, overriding these.
 + tls.TLSSocket.prototype._destroy data we function len=2 name=""
 + tls.TLSSocket.prototype._final data we function len=1 name=""
 + tls.TLSSocket.prototype._read data we function len=0 name=""
@@ -165,9 +143,7 @@
 + tls.TLSSocket.prototype.setKeepAlive data we function len=0 name=""
 + tls.TLSSocket.prototype.setNoDelay data we function len=0 name=""
 + tls.TLSSocket.prototype.unref data we function len=0 name=""
-- tls.createSecurePair [[Prototype]] class createSecurePair
-+ tls.createSecurePair data we function len=0
-- tls.createSecurePair data we function len=0 name="deprecated"
+# Kataan's tty streams extend Readable / Writable, not net.Socket.
 + tty.ReadStream [[Prototype]] class Readable
 - tty.ReadStream [[Prototype]] class Socket
 + tty.ReadStream.prototype [[Prototype]] Readable.prototype = stream.Readable.prototype
@@ -176,16 +152,3 @@
 + tty.WriteStream [[Prototype]] class Writable
 - tty.WriteStream.prototype [[Prototype]] Socket.prototype = net.Socket.prototype
 + tty.WriteStream.prototype [[Prototype]] Writable.prototype = stream.Writable.prototype
-+ vm.Script.prototype.[[Prototype]].createCachedData data w- function len=0
-- vm.Script.prototype.[[Prototype]].createCachedData data we function len=0
-- vm.Script.prototype.[[Prototype]].runInContext data we function len=0
-- wasi.WASI data we function len=0
-+ wasi.WASI data we function len=1
-- wasi.WASI.prototype data -- object Object
-+ wasi.WASI.prototype data w- object Object
-- wasi.WASI.prototype.getImportObject data w- function len=0
-+ wasi.WASI.prototype.getImportObject data we function len=0
-- wasi.WASI.prototype.initialize data w- function len=1
-+ wasi.WASI.prototype.initialize data we function len=1
-- wasi.WASI.prototype.start data w- function len=1
-+ wasi.WASI.prototype.start data we function len=1

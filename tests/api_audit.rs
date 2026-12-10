@@ -10,10 +10,12 @@
 //! `-` for a Node line Kataan lacks, `+` for a Kataan line Node lacks. The
 //! test fails when a new difference appears, so the gap can only shrink;
 //! re-record the list with `KATAAN_BLESS=1 cargo test --test api_audit`
-//! after fixing (or deliberately accepting) a difference.
+//! after fixing (or deliberately accepting) a difference. `#` lines in the
+//! list are comments on the entry below them (why it stays); re-recording
+//! keeps them with their entry.
 #![cfg(feature = "cli")]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -24,9 +26,24 @@ fn dir() -> PathBuf {
 fn lines(text: &str) -> BTreeSet<String> {
     text.lines()
         .map(|l| l.trim_end_matches('\r'))
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(str::to_string)
         .collect()
+}
+
+/// The `#` comment lines of `known-diff.txt` by the entry they precede, so
+/// re-recording keeps each comment with its entry (dropping it with it).
+fn comments(text: &str) -> HashMap<String, Vec<String>> {
+    let mut out = HashMap::new();
+    let mut pending = Vec::new();
+    for l in text.lines().map(|l| l.trim_end_matches('\r')) {
+        if l.starts_with('#') {
+            pending.push(l.to_string());
+        } else if !l.is_empty() && !pending.is_empty() {
+            out.insert(l.to_string(), core::mem::take(&mut pending));
+        }
+    }
+    out
 }
 
 #[test]
@@ -53,8 +70,16 @@ fn api_surface_matches_node_snapshot() {
 
     let known_path = dir.join("known-diff.txt");
     if std::env::var_os("KATAAN_BLESS").is_some() {
-        let mut text = diff.join("\n");
-        text.push('\n');
+        let notes = comments(&std::fs::read_to_string(&known_path).unwrap_or_default());
+        let mut text = String::new();
+        for l in &diff {
+            for c in notes.get(l).into_iter().flatten() {
+                text.push_str(c);
+                text.push('\n');
+            }
+            text.push_str(l);
+            text.push('\n');
+        }
         std::fs::write(&known_path, text).expect("write known-diff.txt");
         return;
     }

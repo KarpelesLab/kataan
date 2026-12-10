@@ -129,5 +129,12 @@ WASI.prototype.getImportObject = function getImportObject() {
   return { wasi_snapshot_preview1: this.wasiImport };
 };
 
+// (A class's shape, as Node's: `options = kEmptyObject` (no declared
+// parameters), non-enumerable methods, a read-only prototype.)
+Object.defineProperty(WASI, "length", { value: 0 });
+["start", "initialize", "getImportObject"].forEach(function (k) {
+  Object.defineProperty(WASI.prototype, k, { enumerable: false });
+});
+Object.defineProperty(WASI, "prototype", { writable: false });
 lib.wasi = { WASI: WASI };
 })

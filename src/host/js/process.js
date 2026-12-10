@@ -341,7 +341,7 @@ function fatal(err, code) {
 // domain took the error), which makes the public setter throw.
 var captureFn = null;
 proc.domain = null;
-proc.setUncaughtExceptionCaptureCallback = function setUncaughtExceptionCaptureCallback(fn) {
+proc.setUncaughtExceptionCaptureCallback = function (fn) {
   if (typeof h.domainCapture === "function") {
     var de = new Error("The `domain` module is in use, which is mutually exclusive with calling process.setUncaughtExceptionCaptureCallback()");
     de.code = "ERR_DOMAIN_CANNOT_SET_UNCAUGHT_EXCEPTION_CAPTURE";
@@ -918,6 +918,7 @@ Object.defineProperty(proc, "finalization", {
 // Names and lengths as Node's.
 if (typeof proc.nextTick === "function") Object.defineProperty(proc.nextTick, "name", { value: "nextTick" });
 if (typeof proc.chdir === "function" && proc.chdir.length === 0) Object.defineProperty(proc.chdir, "length", { value: 1 });
+if (typeof proc.chdir === "function") Object.defineProperty(proc.chdir, "name", { value: "" });
 if (typeof proc.umask === "function" && proc.umask.length === 0) Object.defineProperty(proc.umask, "length", { value: 1 });
 if (typeof proc.hrtime === "function" && typeof proc.hrtime.bigint === "function" && proc.hrtime.bigint.name === "") {
   Object.defineProperty(proc.hrtime.bigint, "name", { value: "bigint" });

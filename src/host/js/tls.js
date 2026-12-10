@@ -93,6 +93,23 @@ function nativeIdentity(options) {
   return o;
 }
 
+// A deprecated function's wrapper, shaped as `util.deprecate`'s: it warns
+// once, then calls `fn`.
+function deprecated(fn, msg, code) {
+  var warned = false;
+  var wrapper = {
+    deprecated(...args) {
+      if (!warned) {
+        warned = true;
+        if (g.process && typeof g.process.emitWarning === "function") g.process.emitWarning(msg, "DeprecationWarning", code);
+      }
+      return Reflect.apply(fn, this, args);
+    }
+  }.deprecated;
+  Object.setPrototypeOf(wrapper, fn);
+  return wrapper;
+}
+
 // ------------------------------------------------------------ SecureContext
 function SecureContext(options) {
   if (!(this instanceof SecureContext)) return new SecureContext(options);
@@ -706,7 +723,8 @@ Server.prototype[Symbol.for("nodejs.rejection")] = function (err, event, sock) {
   else net.Server.prototype[Symbol.for("nodejs.rejection")].call(this, err, event, sock);
 };
 // (Deprecated in Node: the options apply as a new secure context.)
-Server.prototype.setOptions = function () { this.setSecureContext(arguments[0]); };
+Server.prototype.setOptions = deprecated([function () { this.setSecureContext(arguments[0]); }][0],
+  "Server.prototype.setOptions() is deprecated", "DEP0122");
 
 // Whether `host` (lower-case, no trailing dot) matches the DNS name
 // `pattern`, which may have a `*` in its first label (never in a label of
@@ -787,9 +805,11 @@ function convertALPNProtocols(protocols, out) {
 }
 
 // (A secure pair over a raw stream: long deprecated, and not provided.)
-function createSecurePair() {
+var createSecurePair = deprecated(function createSecurePair() {
   throw codeError(Error, "The createSecurePair() method is not implemented", "ERR_METHOD_NOT_IMPLEMENTED");
-}
+}, "tls.createSecurePair() is deprecated. Please use tls.TLSSocket instead.", "DEP0064");
+// (Node's declares four parameters.)
+Object.defineProperty(SecureContext, "length", { value: 4 });
 
 var CIPHERS = ["tls_aes_256_gcm_sha384", "tls_chacha20_poly1305_sha256", "tls_aes_128_gcm_sha256",
   "ecdhe-rsa-aes128-gcm-sha256", "ecdhe-ecdsa-aes128-gcm-sha256", "ecdhe-rsa-aes256-gcm-sha384",

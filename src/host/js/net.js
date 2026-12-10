@@ -617,7 +617,7 @@ Server.prototype.unref = function () {
   return this;
 };
 if (Symbol.asyncDispose) {
-  Server.prototype[Symbol.asyncDispose] = function () {
+  Server.prototype[Symbol.asyncDispose] = async function () {
     var self = this;
     return new Promise(function (resolve) { if (!self.listening) resolve(); else self.close(function () { resolve(); }); });
   };

@@ -85,6 +85,13 @@ function validateHeaderName(name, label) {
     throw codeError(TypeError, (label || "Header name") + " must be a valid HTTP token [\"" + String(name) + "\"]", "ERR_INVALID_HTTP_TOKEN");
   }
 }
+// The exported validators' shape, as Node's: a rest-parameter wrapper
+// carrying the bare function as `withoutStackTrace`.
+function hideFrames(fn) {
+  var wrappedFn = function (...args) { return Reflect.apply(fn, this, args); };
+  wrappedFn.withoutStackTrace = fn;
+  return wrappedFn;
+}
 function validateHeaderValue(name, value) {
   if (value === undefined) {
     throw codeError(TypeError, 'Invalid value "' + value + '" for header "' + name + '"', "ERR_HTTP_INVALID_HEADER_VALUE");
@@ -1641,8 +1648,8 @@ var api = {
       throw codeError(RangeError, 'The value of "max" is out of range. It must be ' + (Number.isInteger(max) ? ">= 1 && <= 9007199254740991" : "an integer") + ". Received " + String(max), "ERR_OUT_OF_RANGE");
     }
   },
-  validateHeaderName: function (name) { validateHeaderName(name); },
-  validateHeaderValue: validateHeaderValue,
+  validateHeaderName: hideFrames([function (name, label) { validateHeaderName(name, label); }][0]),
+  validateHeaderValue: hideFrames([function (name, value) { validateHeaderValue(name, value); }][0]),
   get MessageEvent() { return g.MessageEvent; },
   get CloseEvent() { return closeEventClass(); },
   get WebSocket() { return g.WebSocket; }

@@ -319,7 +319,7 @@ Socket.prototype.close = function (cb) {
   return this;
 };
 if (Symbol.asyncDispose) {
-  Socket.prototype[Symbol.asyncDispose] = function () {
+  Socket.prototype[Symbol.asyncDispose] = async function () {
     var self = this;
     return new Promise(function (resolve) {
       if (self._s.closed) resolve();

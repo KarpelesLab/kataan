@@ -204,5 +204,14 @@ data("networkInterfaces", function networkInterfaces() {
   if (typeof fn === "function") defProp(fn, Symbol.toPrimitive, { value: (0, function () { return fn(); }), writable: true, enumerable: true, configurable: true });
 });
 
+// (Node's carry their unwrapped form, as `withoutStackTrace`.)
+[["homedir", "getHomeDirectory"], ["hostname", "getHostname"], ["uptime", "getUptime"]].forEach(function (e) {
+  var fn = os[e[0]];
+  if (typeof fn !== "function") return;
+  var bare = function () { return fn(); };
+  defProp(bare, "name", { value: e[1], configurable: true });
+  defProp(fn, "withoutStackTrace", { value: bare, writable: true, enumerable: true, configurable: true });
+});
+
 return os;
 })

@@ -45,12 +45,12 @@ var REPL_MODE_SLOPPY = Symbol("repl-sloppy");
 var REPL_MODE_STRICT = Symbol("repl-strict");
 
 // An error that more input may fix: the REPL keeps buffering lines.
-class Recoverable extends SyntaxError {
-  constructor(err) {
-    super();
-    this.err = err;
-  }
+// (A function with a writable prototype inheriting SyntaxError's, as Node's.)
+function Recoverable(err) {
+  this.err = err;
 }
+Object.setPrototypeOf(Recoverable.prototype, SyntaxError.prototype);
+Object.setPrototypeOf(Recoverable, SyntaxError);
 
 function writer(obj) { return util().inspect(obj, writer.options); }
 (function () {
@@ -232,7 +232,7 @@ Object.setPrototypeOf(REPLServer, Interface);
 var contextBuiltins = null;
 function vm() { return cjs.builtin("vm"); }
 
-REPLServer.prototype.createContext = function createContext() {
+REPLServer.prototype.createContext = function () {
   if (this.useGlobal) return g;
   var ctx = vm().createContext();
   if (contextBuiltins === null) {
@@ -258,7 +258,8 @@ REPLServer.prototype.createContext = function createContext() {
 
 // Points the REPL at a fresh state: `_` / `_error`, `require`, the builtin
 // modules as globals. (`quiet`: the constructor's own call, no 'reset'.)
-REPLServer.prototype.resetContext = function resetContext(quiet) {
+REPLServer.prototype.resetContext = function () {
+  var quiet = arguments[0];
   var self = this;
   var ctx = this.createContext();
   this.context = ctx;
@@ -331,7 +332,7 @@ REPLServer.prototype.setPrompt = function setPrompt(prompt) {
   Interface.prototype.setPrompt.call(this, prompt);
 };
 
-REPLServer.prototype.displayPrompt = function displayPrompt(preserveCursor) {
+REPLServer.prototype.displayPrompt = function (preserveCursor) {
   var prompt = this._initialPrompt;
   if (this._bufferedCommand.length) prompt = "... " + "  ".repeat(this.lines.level.length);
   else if (this.editorMode) prompt = "";
@@ -340,7 +341,7 @@ REPLServer.prototype.displayPrompt = function displayPrompt(preserveCursor) {
   this.prompt(preserveCursor);
 };
 
-REPLServer.prototype.defineCommand = function defineCommand(keyword, cmd) {
+REPLServer.prototype.defineCommand = function (keyword, cmd) {
   if (typeof cmd === "function") cmd = { action: cmd };
   else if (cmd === null || typeof cmd !== "object" || typeof cmd.action !== "function") {
     throw codeError(TypeError, 'The "cmd.action" property must be of type function. Received ' + describe(cmd && cmd.action), "ERR_INVALID_ARG_TYPE");
@@ -361,8 +362,16 @@ REPLServer.prototype.setupHistory = function setupHistory(path, cb) {
   if (typeof cb === "function") g.process.nextTick(cb, null, this);
 };
 
-REPLServer.prototype.complete = function complete(line, cb) {
+REPLServer.prototype.complete = function () {
+  var line = arguments[0], cb = arguments[1];
   if (typeof cb === "function") cb(null, [[], line]);
+};
+// A completion callback for the editor mode: `callback` gets the results.
+REPLServer.prototype.completeOnEditorMode = [function (callback) {
+  return function (err, results) { callback(err, results); };
+}][0];
+REPLServer.prototype.close = function close() {
+  return Interface.prototype.close.apply(this, arguments);
 };
 
 // The lines the REPL has evaluated (`.save` writes them).
@@ -587,13 +596,20 @@ function start(prompt, source, evalFn, useGlobal, ignoreUndefined, replMode) {
   return new REPLServer(prompt, source, evalFn, useGlobal, ignoreUndefined, replMode);
 }
 
-return {
+var exportsObj = {
   REPLServer: REPLServer,
   REPL_MODE_SLOPPY: REPL_MODE_SLOPPY,
   REPL_MODE_STRICT: REPL_MODE_STRICT,
   Recoverable: Recoverable,
-  builtinModules: builtinModules,
   start: start,
   writer: writer
 };
+// (An accessor, as Node's.)
+Object.defineProperty(exportsObj, "builtinModules", {
+  get: function () { return builtinModules; },
+  set: function (v) { Object.defineProperty(exportsObj, "builtinModules", { value: v, writable: true, enumerable: true, configurable: true }); },
+  enumerable: true,
+  configurable: true
+});
+return exportsObj;
 })

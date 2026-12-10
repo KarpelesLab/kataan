@@ -98,7 +98,9 @@ function addListener(self, type, listener, prepend) {
   return self;
 }
 
-proto.addListener = function addListener_(type, listener) { return addListener(this, type, listener, false); };
+proto.addListener = function (type, listener) { return addListener(this, type, listener, false); };
+// (Named as Node's: a named expression would shadow the helper.)
+Object.defineProperty(proto.addListener, "name", { value: "addListener", configurable: true });
 proto.on = proto.addListener;
 proto.prependListener = function prependListener(type, listener) { return addListener(this, type, listener, true); };
 
