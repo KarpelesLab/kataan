@@ -58,10 +58,12 @@ const PRELUDE: &str = r#"
     return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' +
       h.slice(16, 20) + '-' + h.slice(20);
   }
-  Object.defineProperty(crypto, 'getRandomValues',
+  // (WebIDL operations: enumerable members of `Crypto.prototype`.)
+  Object.defineProperty(Crypto.prototype, 'getRandomValues',
     { value: getRandomValues, writable: true, enumerable: true, configurable: true });
-  Object.defineProperty(crypto, 'randomUUID',
+  Object.defineProperty(Crypto.prototype, 'randomUUID',
     { value: randomUUID, writable: true, enumerable: true, configurable: true });
+  Object.defineProperty(Crypto, 'prototype', { writable: false });
   // (A global the script defined before a deferred install keeps its own
   // value: src/host/lazy.rs.)
   var own = Object.prototype.hasOwnProperty;
