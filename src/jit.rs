@@ -14916,7 +14916,10 @@ impl JitFunction {
                         a.g_cmp_byte_imm(call_seq::r::R15, cl.hosted, 0);
                         a.g_jcc(call_seq::cc::E, general);
                         a.g_load(call_seq::r::R9, call_seq::r::R15, cl.realm);
-                        a.g_cmp_byte_imm(call_seq::r::R9, cl.multi_realm, 0);
+                        // (Any realm's code but a realm's being built: the
+                        // proof is of the running realm's own built-in, on
+                        // its `%String.prototype%`.)
+                        a.g_cmp_byte_imm(call_seq::r::R9, cl.calls_off, 0);
                         a.g_jcc(call_seq::cc::NE, general);
                         a.g_cmp_byte_imm(call_seq::r::R9, cl.str_special, 0);
                         a.g_jcc(call_seq::cc::NE, general);
@@ -14986,7 +14989,10 @@ impl JitFunction {
                         a.g_cmp_byte_imm(call_seq::r::R15, cl.hosted, 0);
                         a.g_jcc(call_seq::cc::E, general);
                         a.g_load(call_seq::r::R9, call_seq::r::R15, cl.realm);
-                        a.g_cmp_byte_imm(call_seq::r::R9, cl.multi_realm, 0);
+                        // (Any realm's code but a realm's being built: the
+                        // proof is of the running realm's own built-in, on
+                        // its `%String.prototype%`.)
+                        a.g_cmp_byte_imm(call_seq::r::R9, cl.calls_off, 0);
                         a.g_jcc(call_seq::cc::NE, general);
                         a.g_cmp_byte_imm(call_seq::r::R9, cl.str_special, 0);
                         a.g_jcc(call_seq::cc::NE, general);
@@ -21274,7 +21280,10 @@ impl JitFunction {
                         a.g_cmp_byte_imm(call_seq::r::R15, cl.hosted, 0);
                         a.g_jcc(call_seq::cc::E, general);
                         a.g_load(call_seq::r::R9, call_seq::r::R15, cl.realm);
-                        a.g_cmp_byte_imm(call_seq::r::R9, cl.multi_realm, 0);
+                        // (Any realm's code but a realm's being built: the
+                        // proof is of the running realm's own built-in, on
+                        // its `%String.prototype%`.)
+                        a.g_cmp_byte_imm(call_seq::r::R9, cl.calls_off, 0);
                         a.g_jcc(call_seq::cc::NE, general);
                         a.g_cmp_byte_imm(call_seq::r::R9, cl.str_special, 0);
                         a.g_jcc(call_seq::cc::NE, general);

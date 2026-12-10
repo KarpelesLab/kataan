@@ -7055,6 +7055,7 @@ pub(super) fn call_layout() -> crate::jit::CallLayout {
         // (The guard of the main realm's fast paths: the running realm is a
         // created one.)
         multi_realm: i(offset_of!(crate::realm::Realm, in_created_realm)),
+        calls_off: i(offset_of!(crate::realm::Realm, jit_calls_off)),
         str_special: i(offset_of!(crate::realm::Realm, str_special)),
         callee_len: i(offset_of!(crate::realm::Realm, vm_mark)),
         hosted: i(offset_of!(Ctx<'static>, jit_rt) + offset_of!(TierRuntime, hosted)),

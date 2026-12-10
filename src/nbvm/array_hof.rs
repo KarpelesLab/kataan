@@ -263,9 +263,9 @@ pub(super) fn try_call(
     // The method must be the built-in `Array.prototype[key]` itself.
     let m = Handle::from_raw(chain_data(&ctx.realm, h, key).ok()??.as_handle()?);
     let (id, target) = ctx.realm.bound_native_at(m)?;
-    // (A created realm's built-in makes its realm's arrays: the host's.)
+    // (Another realm's built-in makes its realm's arrays: the host's.)
     if id != N_ARRAY_PROTO_FN
-        || !ctx.realm.realm_fast_for(m)
+        || !ctx.realm.is_running_realm_fn(m)
         || ctx.realm.string_value(target).as_deref() != Some(key)
     {
         return None;
@@ -326,10 +326,12 @@ fn run_unframed(
     let h = Handle::from_raw(recv.as_handle()?);
     let len = ctx.realm.array_elements(h)?.len();
     let cb = args.first().copied()?;
-    if ctx.realm.in_created_realm
-        || !cb
-            .as_handle()
-            .is_some_and(|c| ctx.realm.is_vm_function(Handle::from_raw(c)))
+    // (In any realm: the caller proved the method the running realm's own;
+    // what it makes, `ArraySpeciesCreate`'s array, is made in the running
+    // realm, and the callback's call enters its own realm.)
+    if !cb
+        .as_handle()
+        .is_some_and(|c| ctx.realm.is_vm_function(Handle::from_raw(c)))
         // A sparse tail (`length` beyond the dense storage) is the host's.
         || ctx.realm.array_length(h) != Some(len)
     {

@@ -3573,13 +3573,12 @@ fn enter_frame_realm(host: &mut dyn VmHost, holder: NanBox) -> bool {
             ),
         }
     });
-    // (Running in the main realm, a function no created realm owns is the
-    // main realm's: nothing to enter, and no lookup.)
+    // (A function the running realm owns, or none: nothing to enter, and
+    // no lookup.)
     let realm = host.realm_slot();
-    if !realm.in_created_realm
-        && callee
-            .and_then(|c| c.as_handle())
-            .is_none_or(|c| !realm.is_created_fn(Handle::from_raw(c)))
+    if callee
+        .and_then(|c| c.as_handle())
+        .is_none_or(|c| realm.is_running_realm_fn(Handle::from_raw(c)))
     {
         return false;
     }
@@ -6920,14 +6919,12 @@ fn call_with(
     // realm exists): what the host does on this function's behalf — the
     // errors it raises, a revoked proxy's `TypeError`, its global lookups —
     // belongs to the function's realm.
-    // (Running in the main realm, a callee no created realm owns is the
-    // main realm's: no switch, and no lookup.)
+    // (A callee the running realm owns: no switch, and no lookup.)
     let entered_realm = ctx.realm.multi_realm
-        && ctx.pending_callee.is_some_and(|c| {
-            ctx.realm.in_created_realm
-                || c.as_handle()
-                    .is_some_and(|h| ctx.realm.is_created_fn(Handle::from_raw(h)))
-        })
+        && ctx
+            .pending_callee
+            .and_then(|c| c.as_handle())
+            .is_some_and(|h| !ctx.realm.is_running_realm_fn(Handle::from_raw(h)))
         && ctx
             .pending_callee
             .filter(|c| c.as_handle().is_some())
@@ -13711,10 +13708,9 @@ fn run_frame_at_ic(
 /// test while only one realm exists.
 fn tail_call_changes_realm(ctx: &Ctx, callee: NanBox) -> bool {
     ctx.realm.multi_realm
-        && (ctx.realm.in_created_realm
-            || callee
-                .as_handle()
-                .is_some_and(|h| ctx.realm.is_created_fn(Handle::from_raw(h))))
+        && callee.as_handle().map_or(ctx.realm.in_created_realm, |h| {
+            !ctx.realm.is_running_realm_fn(Handle::from_raw(h))
+        })
         && ctx
             .host
             .as_deref()

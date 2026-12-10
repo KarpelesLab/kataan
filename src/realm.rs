@@ -892,6 +892,11 @@ pub struct Realm {
     /// A VM function's home realm (`FnProto::tier`'s) is the one its code was
     /// installed in.
     pub running_realm: u32,
+    /// Whether a realm is being built ([`Realm::REALM_BUILDING`] runs):
+    /// compiled code's call sequences then leave every call to the
+    /// interpreter (`CallLayout::calls_off`). A call site holds only a
+    /// callee of its body's own realm, so in any other realm they run.
+    pub jit_calls_off: bool,
     /// How many realms the host has made (wrapping): compiled loops poll
     /// more often while it moves (`jit_tier::refresh_poll_interval`).
     pub realms_made: u32,
@@ -1563,6 +1568,7 @@ impl Realm {
             multi_realm: false,
             in_created_realm: false,
             running_realm: 0,
+            jit_calls_off: false,
             realms_made: 0,
             epoch_owner: crate::object::new_epoch_owner(),
             epoch_intrinsics: Vec::new(),
@@ -2303,6 +2309,7 @@ impl Realm {
     pub fn set_running_realm(&mut self, realm: u32) {
         self.running_realm = realm;
         self.in_created_realm = realm != 0;
+        self.jit_calls_off = realm == Self::REALM_BUILDING;
     }
 
     /// Notes that the function at `raw` (a handle's raw bits) belongs to a
@@ -2348,6 +2355,18 @@ impl Realm {
     #[must_use]
     pub fn is_created_fn(&self, h: Handle) -> bool {
         self.fn_realm_no(h) != 0
+    }
+
+    /// Whether the function `h` is the running realm's own by
+    /// [`Realm::created_fns`] (a function cell of the main realm while it
+    /// runs, of the running created realm's while that one does): a call of
+    /// it switches no realm. (`false` for anything else, a bound function
+    /// object or a proxy included.)
+    #[inline]
+    #[must_use]
+    pub fn is_running_realm_fn(&self, h: Handle) -> bool {
+        let n = self.fn_realm_no(h);
+        n != Self::FN_REALM_FAR && u32::from(n) == self.running_realm
     }
 
     /// Whether a main-realm fast path may treat the callable `f` as the
@@ -2469,12 +2488,11 @@ impl Realm {
     /// `GetMethod(f, @@hasInstance)` on the VM function `f` when the lookup
     /// runs no code and finds a data property: `f`'s own (in its auxiliary
     /// object), else one of the ordinary chain from its `[[Prototype]]`.
-    /// `None` for an accessor, an exotic object on the chain, a miss, or a
-    /// multi-realm run.
+    /// `None` for an accessor, an exotic object on the chain, or a miss.
     #[must_use]
     pub(crate) fn user_has_instance(&self, f: Handle) -> Option<NanBox> {
         let k = self.has_instance_key.as_deref()?;
-        if self.in_created_realm || !self.is_vm_function(f) {
+        if !self.is_vm_function(f) {
             return None;
         }
         // A VM function's Symbol-keyed own property lives in its auxiliary
@@ -2501,12 +2519,13 @@ impl Realm {
     /// Whether `GetMethod(f, @@hasInstance)` on the VM function (or built-in) `f` is
     /// `%Function.prototype%[@@hasInstance]`: `f` owns no such property and
     /// its `[[Prototype]]` is `%Function.prototype%`, whose own one is
-    /// non-writable and non-configurable (installed so at setup). Single-realm
-    /// runs only (another realm's intrinsics name another symbol's key).
+    /// non-writable and non-configurable (installed so at setup) — the
+    /// running realm's, in any realm.
     #[must_use]
     pub(crate) fn inherits_default_has_instance(&self, f: Handle) -> bool {
-        !self.in_created_realm
-            && self.is_plain_fn_cell(f)
+        // (Any realm: `f`'s `[[Prototype]]` is the running realm's
+        // `%Function.prototype%`, and every realm keys `@@hasInstance` alike.)
+        self.is_plain_fn_cell(f)
             && self
                 .object_proto(f)
                 .is_some_and(|p| self.is_function_proto_intrinsic(p))

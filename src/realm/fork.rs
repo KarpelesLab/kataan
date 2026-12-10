@@ -176,6 +176,7 @@ impl Realm {
             multi_realm: self.multi_realm.clone(),
             in_created_realm: self.in_created_realm.clone(),
             running_realm: self.running_realm.clone(),
+            jit_calls_off: self.jit_calls_off,
             realms_made: self.realms_made.clone(),
             epoch_owner: crate::object::new_epoch_owner(),
             epoch_intrinsics: alloc::vec::Vec::new(),

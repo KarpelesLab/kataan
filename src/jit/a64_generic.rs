@@ -169,7 +169,8 @@ pub(crate) struct Layout {
     pub off_slot_dirty: i32,
     /// The native call sequence's: `ctx`-relative the `*mut JitStack` and
     /// `call_depth`; `Realm`-relative `vm_total_depth`, the call depth
-    /// limit, `multi_realm` and the header's realm mark word (`vm_mark`).
+    /// limit, the realm guard (`CallLayout::calls_off`) and the header's
+    /// realm mark word (`vm_mark`).
     pub stack: i32,
     pub call_depth: i32,
     pub total_depth: i32,
@@ -2111,8 +2112,9 @@ fn emit_native_call(
     }
     a.b(slow);
     a.bind(hit);
-    // The depth limits (`call_with`'s recursion guard), one realm, a nested
-    // call (`ctx.call_depth != 0`, as `call_compiled_with` requires).
+    // The depth limits (`call_with`'s recursion guard), no realm being
+    // built, a nested call (`ctx.call_depth != 0`, as `call_compiled_with`
+    // requires).
     a.ldr(11, CTX, i64::from(l.realm));
     a.ldr(0, CTX, i64::from(l.call_depth));
     a.cbz(0, slow);
@@ -2415,7 +2417,7 @@ impl super::JitProto {
             call_depth: helpers.call_layout.call_depth,
             total_depth: helpers.call_layout.total_depth,
             max_depth: helpers.call_layout.max_depth,
-            multi_realm: helpers.call_layout.multi_realm,
+            multi_realm: helpers.call_layout.calls_off,
             vm_mark: helpers.call_layout.callee_len,
             vmfn_disc: jl.props.vmfn_disc,
             off_vmfn_func: jl.props.off_vmfn_func,

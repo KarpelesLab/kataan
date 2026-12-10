@@ -394,14 +394,86 @@ pub(super) fn is_set_add(realm: &Realm, v: NanBox) -> bool {
     matches!(classify(realm, v), FastOp::SetAdd)
 }
 
-/// The function cell `v` as one of the built-ins served here. (A created
-/// realm's built-in is none: what it makes and throws is its realm's, which
-/// only the general path, entering that realm, gives.)
+impl FastOp {
+    /// Whether the op, of a created realm's own built-in run while that
+    /// realm runs, is what the main realm's is for the main realm: it leans
+    /// on none of the records only the main realm keeps (the default
+    /// `[[Prototype]]`s unlinked cells report, the captured iterator,
+    /// RegExp, Promise and generator intrinsics, their proofs), makes what
+    /// it makes through the running realm's intrinsics (`Realm::new_array`
+    /// links the running realm's `%Array.prototype%`), and leaves any call
+    /// to the general path, which enters the callee's realm.
+    pub(super) fn realm_neutral(self) -> bool {
+        matches!(
+            self,
+            FastOp::ArrayPush
+                | FastOp::ArrayPop
+                | FastOp::ArrayShift
+                | FastOp::ArrayUnshift
+                | FastOp::ArraySplice
+                | FastOp::StrIndexOf
+                | FastOp::StrCharCodeAt
+                | FastOp::StrCharAt
+                | FastOp::MapGet
+                | FastOp::MapSet
+                | FastOp::MapHas
+                | FastOp::SetAdd
+                | FastOp::SetHas
+                | FastOp::MapDelete
+                | FastOp::SetDelete
+                | FastOp::ObjHasOwn
+                | FastOp::StrSlice
+                | FastOp::StrSubstring
+                | FastOp::StrSubstr
+                | FastOp::StrStartsWith
+                | FastOp::StrEndsWith
+                | FastOp::StrIncludes
+                | FastOp::StrFromCharCode
+                | FastOp::NumPred(_)
+                | FastOp::ArrayIsArray
+                | FastOp::FnCall
+                | FastOp::FnApply
+                | FastOp::NumToFixed
+                | FastOp::NumToString
+                | FastOp::NumToPrecision
+                | FastOp::ArrIndexOf
+                | FastOp::ArrIncludes
+                | FastOp::ArrJoin
+                | FastOp::ArrSlice
+                | FastOp::ArrAt
+                | FastOp::ArrLastIndexOf
+                | FastOp::ArrReverse
+                | FastOp::ArrFill
+                | FastOp::StrAt
+                | FastOp::StrCodePointAt
+                | FastOp::StrConcat
+                | FastOp::StrRepeat
+                | FastOp::StrLastIndexOf
+                | FastOp::StrCase(_)
+                | FastOp::StrWellFormed(_)
+                | FastOp::StrTrim(..)
+                | FastOp::StrPad(_)
+                | FastOp::ObjKeys
+                | FastOp::ObjNames
+                | FastOp::ObjGetProto
+                | FastOp::ObjEntries
+                | FastOp::ObjValues
+                | FastOp::ObjStaticHasOwn
+                | FastOp::ObjCreate
+                | FastOp::Math(_)
+                | FastOp::ArrayHof(_)
+        )
+    }
+}
+
+/// The function cell `v` as one of the built-ins served here. (Another
+/// realm's built-in than the running one's is none: what it makes and throws
+/// is its realm's, which only the general path, entering that realm, gives.)
 fn classify(realm: &Realm, v: NanBox) -> FastOp {
     let Some(f) = v.as_handle().map(Handle::from_raw) else {
         return FastOp::None;
     };
-    if realm.is_created_fn(f) {
+    if !realm.is_running_realm_fn(f) {
         return FastOp::None;
     }
     match realm.native_at(f) {
@@ -865,13 +937,16 @@ pub(super) fn try_call(
     cache: &mut PropertyCache,
     from_jit: bool,
 ) -> Option<Result<NanBox, VmError>> {
-    if ctx.host.is_none() || ctx.realm.in_created_realm {
+    // (In a created realm, its own built-ins of the ops
+    // `FastOp::realm_neutral` names: see `run_op`.)
+    if ctx.host.is_none() {
         return None;
     }
     // A generator's `next` / `throw` / `return`: proved by the generator's
     // own memo (`gen_fast::site_call`), whose receivers are ever new objects.
     if let Some(site) = cache.native.as_deref()
         && let FastOp::GenResume(mode) = site.op
+        && !ctx.realm.in_created_realm
     {
         let method = site.method;
         let arg = args
@@ -1231,7 +1306,10 @@ pub(super) fn str_call(
     let lent = code & STR_CALL_LENT != 0;
     let op = str_call_op(code & !STR_CALL_LENT)?;
     let h = Handle::from_raw(recv.as_handle()?);
-    if ctx.host.is_none() || ctx.realm.in_created_realm || args.len() > 2 {
+    // (In a created realm, its own built-ins of the ops
+    // `FastOp::realm_neutral` names: `prove_str_method` proved the method on
+    // the running realm's `%String.prototype%`.)
+    if ctx.host.is_none() || args.len() > 2 || (ctx.realm.in_created_realm && !op.realm_neutral()) {
         return None;
     }
     if matches!(op, FastOp::StrCharCodeAt | FastOp::StrCodePointAt)
@@ -1492,7 +1570,7 @@ pub(super) fn try_call_got(
     args: &[Reg],
     cache: &mut PropertyCache,
 ) -> Option<Result<NanBox, VmError>> {
-    if ctx.host.is_none() || ctx.realm.in_created_realm || method.as_handle().is_none() {
+    if ctx.host.is_none() || method.as_handle().is_none() {
         return None;
     }
     let (h, prim) = match recv.as_handle() {
@@ -1512,7 +1590,7 @@ pub(super) fn try_call_got(
         site.method = method.to_bits();
         site.op = classify(&ctx.realm, method);
     }
-    if matches!(site.op, FastOp::None) {
+    if matches!(site.op, FastOp::None) || (ctx.realm.in_created_realm && !site.op.realm_neutral()) {
         return None;
     }
     let (op, method) = (site.op, site.method);
@@ -1573,7 +1651,8 @@ pub(super) fn try_get_general(
     key: &str,
     cache: &mut PropertyCache,
 ) -> Option<NanBox> {
-    if ctx.host.is_none() || ctx.realm.in_created_realm {
+    // (The method read only: a created realm's own built-in too.)
+    if ctx.host.is_none() {
         return None;
     }
     let (h, prim) = match recv.as_handle() {
@@ -1860,6 +1939,11 @@ fn run_op(
     regs: &[NanBox],
     args: &[Reg],
 ) -> Option<Result<NanBox, VmError>> {
+    // In a created realm (whose own built-in `classify` found), only the
+    // ops that lean on no state the main realm alone keeps.
+    if ctx.realm.in_created_realm && !op.realm_neutral() {
+        return None;
+    }
     // Only the Number methods take a primitive receiver; anything else the
     // chain of `%Number.prototype%` reaches (`hasOwnProperty`, …) would get
     // the prototype as its `this`.
@@ -3395,15 +3479,13 @@ fn plain_primitive(realm: &Realm, v: NanBox) -> bool {
 /// computed here instead of through the host: the very steps the host's
 /// `call_native` takes for such arguments (no user code can run, nothing can
 /// throw, and the results are realm-independent). `None` for anything else —
-/// the caller takes the host's general path. A multi-realm run is left alone.
+/// the caller takes the host's general path. Any realm's alike.
 pub(super) fn try_call_value(realm: &mut Realm, f: NanBox, args: &[NanBox]) -> Option<NanBox> {
     use crate::nbexec::{
         N_BIGINT, N_BOOLEAN, N_IS_FINITE, N_IS_NAN, N_NUMBER, N_PARSE_FLOAT, N_PARSE_INT, N_STRING,
     };
+    // (Any realm's: these results are realm-independent.)
     let id = realm.native_at(Handle::from_raw(f.as_handle()?))?;
-    if realm.in_created_realm {
-        return None;
-    }
     let a0 = args.first().copied().unwrap_or(NanBox::undefined());
     Some(match id {
         // `Boolean(v)` is ToBoolean, which never runs code.

@@ -1117,6 +1117,10 @@ pub struct CallLayout {
     pub max_depth: i32,
     /// realm: `multi_realm: bool`.
     pub multi_realm: i32,
+    /// realm: `jit_calls_off: bool` — the native call sequences' realm
+    /// guard (a realm is being built), where `multi_realm` guards the fast
+    /// paths that lean on the main realm's state.
+    pub calls_off: i32,
     /// realm: `str_special: bool`.
     pub str_special: i32,
     /// realm: `vm_mark`, `vm_callee_stack`'s length with the headerless
@@ -2246,8 +2250,9 @@ pub(crate) fn emit_falloff_value(a: &mut X64Assembler) {
 
 /// The limits a native call (or an inlined one's guard) checks before it
 /// lays out an activation, jumping to `fail` when one does not hold: the
-/// activation may make native calls ([`ACT_OK`]), one realm, and the realm's
-/// call depth under the limit. (The context's own `call_depth` is never
+/// activation may make native calls ([`ACT_OK`]), no realm being built, and
+/// the realm's call depth under the limit. (A call site holds a callee of its
+/// own body's realm only, which runs in no other.) (The context's own `call_depth` is never
 /// above the realm's `vm_total_depth`, which every activation counts, so its
 /// limit is implied.) And native-stack room: `rsp` at or above the
 /// thread's limit address ([`JitStack::sp_limit`]), the bound a count cannot
@@ -2259,7 +2264,7 @@ fn emit_limit_checks_deep(a: &mut X64Assembler, l: &CallLayout, extra: i32, fail
     a.g_cmp_byte_imm(RBP, ACT_OK, 0);
     a.g_jcc(cc::NE, fail);
     a.g_load(r::R9, r::R15, l.realm);
-    a.g_cmp_byte_imm(r::R9, l.multi_realm, 0);
+    a.g_cmp_byte_imm(r::R9, l.calls_off, 0);
     a.g_jcc(cc::NE, fail);
     a.g_load(r::RAX, r::R9, l.total_depth);
     if extra > 0 {
@@ -2327,8 +2332,8 @@ pub(crate) fn shared_limits_enabled() -> bool {
 /// the most levels: a site needing fewer may go to `fail` a few levels
 /// early, where the interpreter's call makes the exact check) and notes the
 /// proof in [`LIMITS_BYTE`]; later ones test that byte and check only the
-/// realm count, which a callee may have changed (`multi_realm` only ever
-/// turns on). Leaves `r10` = the register stack, `r9` = the realm;
+/// realm guard, which a callee may have changed (`calls_off`). Leaves `r10`
+/// = the register stack, `r9` = the realm;
 /// clobbers `rax`.
 fn emit_limit_checks_shared(a: &mut X64Assembler, l: &CallLayout, proved: i32, fail: Label) {
     if !shared_limits_enabled() {
@@ -2340,7 +2345,7 @@ fn emit_limit_checks_shared(a: &mut X64Assembler, l: &CallLayout, proved: i32, f
     a.g_cmp_byte_imm(RBP, LIMITS_BYTE, 1);
     a.g_jcc(cc::NE, full);
     a.g_load(r::R9, r::R15, l.realm);
-    a.g_cmp_byte_imm(r::R9, l.multi_realm, 0);
+    a.g_cmp_byte_imm(r::R9, l.calls_off, 0);
     a.g_jcc(cc::NE, fail);
     a.g_load(r::R10, r::R15, l.stack);
     let cold = a.cold_begin_after();
