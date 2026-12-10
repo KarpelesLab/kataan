@@ -2256,8 +2256,12 @@ host's newest table when the caller's is older, and
 `KATAAN_JIT_XREALM=0` turns it off); entering and leaving got cheaper too
 (the intrinsics' epoch record compares the snapshot itself instead of
 building words, a guard pops instead of draining, the array-default
-refresh runs once). Measured: see §5.1. **Still open:** context creation
-by cloning a pristine template realm (see §5.1); the cross-realm call is
+refresh runs once). Measured: see §5.1. **Contexts copied from a
+template (2026-12-10):** every created realm (`vm.createContext`,
+`ShadowRealm`, `$262.createRealm`, a cooperative agent) is a copy of a
+pristine realm the interpreter builds on its first one
+(`nbexec::realm_template`), not a fresh run of `install_globals`; see
+§5.1. **Still open:** the cross-realm call is
 still ~2,400 instructions (entering and leaving the realm ~1,000 of them:
 the 13 intrinsic slots and the global scope swapped, both epochs switched
 and recorded, a guard pushed); inline closure allocation in a created
@@ -4646,20 +4650,106 @@ sizes the build for 3,600), ~960 auxiliary objects of its built-ins (the
 scope's bindings — the template clone below would not shrink those, only
 lazily built built-ins would.
 
-**Still open:** per-realm copies of the built-ins made by cloning a
-pristine template realm's instead of re-running `install_globals`: a
-hidden template realm built once (pinned, never run), its build's cells
-(the allocation mark lists them) copied with `Cell::try_clone` and their
-handles forwarded as compaction's `Relocate` does (identity outside the
-set: well-known symbols, shared shapes), the handle-keyed side tables the
-build wrote (`aux_props`, `native_protos`, `callable_null_protos`,
-`fn_source`, the array flag sets, the owed-prototype lists) copied with
-forwarded keys, the global scope forked with forwarded values, the
-interpreter's captures (`RealmIntrinsics`, `%RegExp.prototype%` and
-`%RegExp%`, the `Intl` prototypes, the `Promise` intrinsics) and the
-per-slot function tags remapped — what the build writes into the
-id-keyed tables (`fn_protos`, `fn_ctor`, `intl_protos`) needs auditing
-first; a cheaper cross-realm call still (entering
+**Realms copied from a template (2026-12-10).** A created realm is now a
+copy of a pristine template realm, not a fresh `install_globals`
+(`nbexec::realm_template`, `realm::template`). The first
+`create_realm_env` of an interpreter builds the template the ordinary
+way and keeps it (so `kataan run empty.js`, which makes no realm, builds
+none); each realm after (the first one included) is a copy:
+
+- *Cells.* The build's cells (the allocation mark lists them, ~3,350):
+  the ~2,010 mutable ones (objects, arrays, natives, bound natives) are
+  copied with `Cell::try_clone` and forwarded with `Relocate` through a
+  slot-indexed position table (a handle outside the build keeps its
+  identity: shared shapes' prototypes, well-known symbols, the iterator
+  prototypes the build borrowed from the main realm); the ~1,340
+  immutable ones (strings, symbols, big integers) are shared — a symbol's
+  identity is its id, which a copy would duplicate. Layouts (`Rc<Shape>`),
+  native ids and property tables come along in bulk. A build that made a
+  closure (`fn_protos` / `fn_ctor` are keyed by function id, so a copy
+  would share its prototype), a collection or typed array (realm records,
+  buffers), an environment or host state refuses the template, and realms
+  are built as before.
+- *Side tables, audited* (counted per build with a probe): `aux_props`
+  (932 entries, the built-ins' own-property objects) and `native_protos`
+  (81) are copied under forwarded keys, as are `callable_null_protos`,
+  the array flag sets, `sparse_array_lengths`, `native_class_tags` and
+  `fn_source` (empty for a build, copied if not). A build writes nothing
+  into `fn_protos`, `fn_ctor`, `owed_fn_protos`, `typed_len_protos`,
+  `length_tracking_views`, `host_exotic`, `host_native_state` or
+  `private_classes` (checked: a build that does is refused);
+  `intl_protos` is swapped per realm as before (the copy forwards the
+  template's ten).
+- *The interpreter's captures.* The global scope is forked
+  (`Scope::fork_root`) and its values forwarded; the intrinsic slots,
+  `%RegExp.prototype%`, the `Intl` and `Temporal` prototypes are
+  forwarded; the realm's `%Array.prototype.values%` is recorded for the
+  VM's array iteration as a build records it. Everything after — the
+  realm's number, its default-prototype records (`realm_defaults`,
+  `jit_array_tag` / `jit_coll_tag` follow), the per-slot realm tags of its
+  functions (now listed by the template instead of a heap walk) — is the
+  same code for a copy as for a build.
+- *Pristine.* No code runs in the template and nothing hands its cells
+  out: what a build leaves on the interpreter beyond its own records is
+  put back after the template's (`builtin_iter_protos`, the VM's array
+  iteration records). The audit found one such leak in every build:
+  `Interp::temporal_protos` was overwritten by each realm built, so after
+  any `createContext` the main realm made `Temporal` objects with the
+  context's prototypes; each created realm now keeps its own
+  (`CreatedRealm::temporal_protos`, read by `temporal_proto` for the
+  running realm). A test-only check (`Interp::realm_template_leaks`)
+  walks every root, every created realm's roots, every live cell's edges
+  and the side tables for a reference into the template's copied cells.
+- *GC.* The template's cells are roots of every full collection, and of
+  minor ones until they are all old (they are never written, so old
+  template cells need no remembered-set entry).
+
+`KATAAN_REALM_TEMPLATE=0` (or `realm_template::set_thread_copying`)
+builds every realm instead, for comparison. Tests: `tests/global_graph.rs`
+(a copied realm's global graph — the first copy and a later one — equals
+a built one's, 4,000+ lines), `host_vm::vm_contexts_copied_from_a_template`
+(recorded from Node 22: distinct built-ins, a patched or frozen
+`Array.prototype` / `Object.prototype` / `Math` reaching no other or later
+context, `instanceof` across contexts, contexts made after heavy
+collection), `nbexec::realm_template_tests` (independence, no leak after
+collections, the leak check itself, per-realm `Temporal` prototypes).
+
+Measured (release, x86-64, `vm.createContext({})` under `kataan run`;
+instructions by callgrind as the difference between 40 and 20 contexts,
+so the one-time template build is not counted; wall and RSS over 1,000
+contexts kept alive, 5 interleaved runs, on a loaded machine):
+
+| | before (built) | after (copied) | node 22 |
+|---|---:|---:|---:|
+| instructions per context | 4.95 M | 1.52 M | |
+| of which making the realm (`create_realm_env`) | — | 1.35 M | |
+| wall per context, 1,000 kept | 0.79–0.88 ms | 0.46–0.48 ms | 0.19–0.20 ms |
+| RSS per context, 1,000 kept | 570 KB | 361 KB | 158 KB |
+| `kataan run empty.js` | 4.964 M | 4.958 M | |
+
+The first realm of a process pays the build once (~3.5 M instructions)
+on top of its copy. Test262 (staging) unchanged at 53,374 in default and
+`KATAAN_JIT=eager` modes (its `ShadowRealm` / `$262.createRealm` tests
+make every realm by copy). What a copy costs now (per context, ~2,010
+copied cells and 932 own-property objects): `Cell::try_clone` and the
+object clones' allocations (~0.45 M), forwarding (~0.25 M), the
+`aux_props` inserts and index growth (~0.15 M), the functions' realm tags
+(~0.13 M), heap allocation (~0.07 M). The rest of the gap to Node is
+memory: a cell is a 64-byte heap slot plus its object's spill and
+attribute storage, where V8 deserializes a context from its startup
+snapshot into compact pages.
+
+**Lazily built namespaces — measured, not done.** Of a fresh realm's
+~1,100 JS-reachable built-in objects, `Temporal` holds 242, `Intl` 82 and
+`WebAssembly` 64 (with their own-property objects, roughly a third of a
+copy's cells). Building them on first use would need the global binding
+to stay an ordinary data property until then (`Object.getOwnPropertyDescriptor`,
+`Reflect.ownKeys(globalThis)`, compiled code's global reads): a
+materialize-on-read hook in every global read path, scope and object,
+for at most a third of a copy (~0.5 M instructions, ~120 KB a context).
+Left open: the copy took the larger share at a fraction of the risk.
+
+**Still open:** a cheaper cross-realm call still (entering
 and leaving the realm is ~1,000 of its ~2,400 instructions: 13 intrinsic
 slots and the global scope swapped, both epochs switched and recorded, a
 guard pushed and popped); inline closure allocation, the array-iteration /
