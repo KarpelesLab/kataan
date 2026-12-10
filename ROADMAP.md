@@ -2135,11 +2135,10 @@ keyed by young objects; a `ShadowRealm` key; `WeakRef` within and after a
 job; unregistering; a module's top-level loop; a top-level-await graph)
 and `host::gc_tests::a_weakmap_keyed_by_vm_sandboxes_does_not_keep_their_realms`,
 also under `KATAAN_GC_VERIFY=panic KATAAN_GC_THRESHOLD=256`, `KATAAN_GC_MINOR=0`
-and `KATAAN_JIT=0|eager`. **Still open:** a module body evaluated from
-anywhere else (a dynamic `import()`, a deferred namespace's first access,
-`ShadowRealm.prototype.importValue`, a multi-realm program) still does not
-collect; a `FinalizationRegistry` cleanup runs only from the collecting
-event loop. **Realm-aware fast paths (2026-12-10):** the
+and `KATAAN_JIT=0|eager`. (The two gaps this left — module bodies
+evaluated from anywhere else, cleanups only from the collecting event
+loop — are closed below, "Every module body collects".)
+**Realm-aware fast paths (2026-12-10):** the
 single-realm fast paths no longer switch off for good once a second realm
 exists. They are keyed by the *running* realm instead: `Realm::running_realm`
 / `in_created_realm` follow every swap of the intrinsic slots
@@ -2188,7 +2187,109 @@ prototype chain (`bump_proto_epoch`), so a hot loop calling a context's
 function from main code stays slow. (A user CommonJS module `require`d
 from a function is no nested run — its wrapper is an ordinary VM call — and
 already collected: a module allocating 4M objects required from an async
-function peaks at ~19 MB RSS, as when run directly.) **Byte-level
+function peaks at ~19 MB RSS, as when run directly.)
+**Every module body collects; cleanups reach every loop (2026-12-10):**
+a module graph evaluated from inside a host operation now collects as the
+outermost `evaluate_entry` does. `Interp::with_entered_module_body_gc`
+wraps such an `Evaluate()`: when the host call it runs in is in an active
+root-scope position (`realm::host_roots`: the first host call since a
+vouched crossing from a fully published VM frame, or one the collecting
+loop's job relayed to; numbered on the spot when it was dispatched without
+a number and nothing was numbered since), it opens a root scope over what
+the caller holds and makes it the module bodies' (`ModuleRegistry::body_gc`).
+A dynamic `import()` lends its frame's registers (`Op::DynImport` crosses
+with `with_host_regs`; the host entry vouches and numbers itself), so a
+script's `import()` evaluating the graph in place collects; one from a
+module body, deferred to a job, collects from the loop's scope
+(`N_DYNAMIC_IMPORT_JOB` runs under it); `ShadowRealm.prototype.importValue`
+collects with its promise rooted and its realm swap held (`HeldEnv`); a
+deferred namespace's first access collects inside the audited segment of
+the member access, the namespace held for the segment, as a getter would.
+A program that made a second realm first collects too (the realm-aware
+paths). A module body is entered as a VM callback directly
+(`vm_call_proto`), in the running realm: a graph loaded into a
+`ShadowRealm` now runs *in* it (its body function is the realm's), where
+it used to run with the main realm's intrinsics (`Object.getPrototypeOf([])
+=== Array.prototype` was `false` inside an imported module). Measured
+(peak RSS, a module churning 10M objects at its top level): a script's
+`import()` 1.46 GB → 21 MB, a top-level `await import()` 1.47 GB → 25 MB,
+`importValue` 2.93 GB → 32 MB, a deferred namespace 1.47 GB → 25 MB,
+`import()` after `vm.createContext` 1.47 GB → 26 MB.
+**Finalization cleanups:** the spec leaves *when* a cleanup runs to the
+host (`HostEnqueueFinalizationRegistryCleanupJob`: a job of its own, never
+inside running JS); V8 posts it as a task to the embedder's platform, so
+d8 and Node run it from their loops, and `cleanupSome` was dropped from the
+proposal (V8 had it behind a flag; Kataan does not implement it). So a long
+synchronous program sees none until it returns, by design. The engine's own
+loop (`run`'s end, `Interp::run_jobs`) ran them; the host runtime's loop
+(`host::timers`) never did, and never collected either: a timer, an
+immediate, a `nextTick` and the promise jobs after them ran as nested,
+non-collecting calls, so the CLI held everything a callback made until the
+process ended (a timer churning 6M objects peaked at 427 MB; an async
+function resumed from a timer, 427 MB). Now the host loop's callbacks are
+jobs of a collecting loop (`Interp::call_job`: the last job over, a
+collection first when due, a VM callback collecting inside; its
+checkpoint drains the promise jobs as the collecting loop does,
+`drain_microtasks_job`), and after each checkpoint the loop runs the owed
+cleanups as tasks of their own (`Interp::run_finalization_cleanup`): those
+two programs peak at 20 and 21 MB, and 100k registered objects dropped in
+a timer get their 100k cleanups (0 before). The embedding API, for a
+program with no loop of its own: `Interp::run_jobs` runs every queue to
+quiescence (promise jobs, engine timers, cleanups — collecting when called
+from the top level), `has_pending_jobs` / `finalization_cleanups_pending`
+say whether to; an embedder with its own loop calls its callbacks with
+`call_job` and takes cleanups one at a time with `run_finalization_cleanup`.
+**Snapshots:** a `FinalizationRegistry` survives a heap snapshot: its cells
+were always heap objects the snapshot carries, but the realm's list of
+target boxes (`WeakState::fin_boxes`) is not, so after a restore no target
+ever queued a cleanup; the restore now relists each registry's boxes
+(`Realm::relist_finalization_cells`), queueing at once a cleanup whose
+target had already died before the capture. Cleanups the source had owed
+but not run when it captured stay the source's (they are jobs, which a
+snapshot leaves out). Tests: `nbexec::gc_weak_tests` (a script's `import()`,
+a module's `await import()`, `importValue` and the realm its body runs in,
+a deferred namespace, a second realm alive; a registry across a snapshot;
+an embedder driving `call_job` / `run_jobs`) and `host::gc_tests`
+(`a_dynamic_import_after_vm_create_context_collects`,
+`host_loop_callbacks_collect_and_run_cleanups`), also under
+`KATAAN_GC_VERIFY=panic KATAAN_GC_THRESHOLD=256` and `KATAAN_JIT=0|eager`.
+**Still open:** an I/O completion (`host::timers` `Wake::Io`, a socket's or
+a file's callback) is a Rust closure that calls into JS holding its own
+state, unaudited, so it does not collect (a `fs.readFile` callback churning
+6M objects still peaks at 460 MB); the garbage is collected by the next
+timer or promise job. **Stale registers keep dead weak targets alive while
+a frame is suspended:** `async function f() { fr.register({}, 'x'); await
+…; }` never sees its cleanup before `f` returns (Node does, after a
+`gc()`): the object sits in the argument temporary of the `register` call,
+and a suspended frame saves its whole register file; a frame's published
+copy (`frame_shadow`) and the legacy `f.arguments` record (`vm_args_buf`)
+are other holders, live for a call. Clearing argument registers at call
+return is unsound — a call's arguments are any registers (`Vec<Reg>`), the
+caller's live locals among them — and clearing dead registers at a
+safepoint or a suspension needs register liveness at the resume point for
+exactly the code `nbvm::fresh_lit`'s analysis refuses (generators, async
+functions, handlers, `arguments`, direct `eval`), and the same in the
+compiled tier's frames. The cheap sound shape is the compiler's: an
+`Await` / `Yield` op carrying the register watermark at that point (the
+registers above it are free by the allocator's stack discipline), the
+suspension saving only those below — no cost on the call path, one field
+on the two ops and the JIT's suspension. Not done: it changes the bytecode
+format and the compiled tier. A cleanup a program depends on is registered
+from a helper function (its frame has returned by the next job).
+**The GC stress run is fast again:** `cargo test --release --lib gc` under
+`KATAAN_GC_VERIFY=panic KATAAN_GC_THRESHOLD=256` took 868 s with
+`KATAAN_JIT=0` (the interpreter polls every back-edge, so a churn collects
+every 256 allocations; the compiled tiers poll less), dominated by
+`host_persisted_values_survive_collections` (723 s alone) and
+`unreachable_shadow_realms_are_freed`. The verification keeps every swept
+object, and its record of them was a set ordered by handle that every heap
+access searched, as did each minor collection's whole-heap invariant walk
+for every old slot — a search over millions of entries per access. It is
+now one indexed load (`heap::FreedSet`, the generation recorded per slot),
+and the walk passes over runs of 64 recorded slots at once: the same
+checks, 723 s → 94 s for that test with the per-slot record alone, and the whole run 125 s (`KATAAN_JIT=0`),
+48 s (`eager`), 53 s (default), 97 tests.
+**Byte-level
 access has landed** (`src/nbexec/host_bytes.rs`, 2026-12-06):
 `Ctx::new_array_buffer` / `new_uint8_array` take `impl Into<Vec<u8>>` — a `Vec`
 *becomes* the buffer's store (no copy), a slice is copied once;
