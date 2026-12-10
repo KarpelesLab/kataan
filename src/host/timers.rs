@@ -1326,7 +1326,7 @@ mod imp {
     /// stand-in named `EventTarget` takes its place, and `js/messaging.js`
     /// moves `AbortSignal` onto the real one when it installs.
     const ABORT_PRELUDE: &str = r#"
-(function () {
+(function (unrefTimer) {
   'use strict';
   var g = globalThis;
   var defineProperty = Object.defineProperty;
@@ -1468,9 +1468,13 @@ mod imp {
           '. Received ' + String(delay), 'ERR_OUT_OF_RANGE');
       }
       var s = new AbortSignal(KEY);
-      g.setTimeout(function () {
+      var t = g.setTimeout(function () {
         s.#abort(makeError('The operation was aborted due to timeout', 'TimeoutError'));
       }, delay);
+      // (As in Node, the timer does not keep the process alive: the base
+      // timers hand back a numeric id, the CLI's a `Timeout`.)
+      if (typeof t === 'number') unrefTimer(t);
+      else if (t != null && typeof t.unref === 'function') t.unref();
       return s;
     }
     static any(signals) {
@@ -1547,7 +1551,7 @@ mod imp {
   if (!own.call(g, 'AbortController')) {
     defineProperty(g, 'AbortController', { value: AbortController, writable: true, configurable: true });
   }
-})();
+})
 "#;
 
     /// Installs `f` as the loop's promise-rejection handler (replacing any)
@@ -1574,8 +1578,19 @@ mod imp {
         let leaked = Box::leak(boxed);
         // (Installed on first use from a deferred trigger, `crate::host::lazy`,
         // whose call roots what it holds: the run may collect.)
+        // The prelude evaluates to its setup function, which takes the
+        // native that unrefs `AbortSignal.timeout`'s timer.
+        let unref = interp.register_fn("unrefTimer", 1, |_cx, _this, args| {
+            if let Some(id) = args.first().and_then(|v| v.as_number()) {
+                set_timer_ref(id as u64, false);
+            }
+            Ok(NanBox::undefined())
+        });
+        let setup = interp
+            .run_rooted(leaked, &[unref])
+            .expect("kataan abort prelude must evaluate");
         interp
-            .run_rooted(leaked, &[])
+            .call_with_this(setup, NanBox::undefined(), &[unref])
             .expect("kataan abort prelude must evaluate");
     }
 

@@ -166,12 +166,25 @@ fn abort_signal_static_abort() {
     assert_eq!(out, ["true:reason-x"]);
 }
 
+/// `AbortSignal.timeout`'s timer is unref'd, as in Node: another timer
+/// keeps the loop alive until it fires.
 #[test]
 fn abort_signal_timeout_aborts_via_event_loop() {
     let out = run("var s = AbortSignal.timeout(5);\
          s.addEventListener('abort', function () { console.log('timedout:' + s.reason.name); });\
+         setTimeout(function () { console.log('later'); }, 50);\
          console.log('start:' + s.aborted);");
-    assert_eq!(out, ["start:false", "timedout:TimeoutError"]);
+    assert_eq!(out, ["start:false", "timedout:TimeoutError", "later"]);
+}
+
+/// Alone, `AbortSignal.timeout`'s timer does not keep the loop alive (Node
+/// exits without aborting the signal).
+#[test]
+fn abort_signal_timeout_is_unrefd() {
+    let out = run("var s = AbortSignal.timeout(5);\
+         s.addEventListener('abort', function () { console.log('timedout'); });\
+         console.log('start:' + s.aborted);");
+    assert_eq!(out, ["start:false"]);
 }
 
 #[test]

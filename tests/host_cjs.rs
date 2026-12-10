@@ -376,6 +376,24 @@ fn transform_backpressure() {
     );
 }
 
+/// `AbortSignal.timeout`'s timer is unref'd, as in Node: it aborts while
+/// another timer keeps the loop alive, and does not hold the process alone.
+#[test]
+fn abort_signal_timeout_unrefd() {
+    assert_eq!(
+        run("loop/abort-timeout.js"),
+        expected("loop/abort-timeout.js")
+    );
+}
+
+/// The default stream `highWaterMark` (64 KiB for bytes, 16 objects), as
+/// streams, fs / net / child / http / zlib streams take it, and
+/// `setDefaultHighWaterMark`'s validation — recorded from Node 22.13.
+#[test]
+fn node_stream_default_high_water_mark() {
+    assert_eq!(run("core/stream_hwm.js"), expected("core/stream_hwm.js"));
+}
+
 /// `worker_threads`: a `Worker` runs a file (CommonJS, ES module, or a
 /// `file:` URL) on its own thread; `workerData` and messages arrive as
 /// structured clones (shared / cyclic references, `-0`, BigInt, `Map`,

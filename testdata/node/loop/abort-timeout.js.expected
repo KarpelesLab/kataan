@@ -1,0 +1,5 @@
+start false object
+first aborted TimeoutError The operation was aborted due to timeout
+keeper fired true
+lone false
+exit 0
