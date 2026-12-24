@@ -1,0 +1,378 @@
+//! Differential tests of the generic tier's fast paths for method calls,
+//! closure creation, array `push`/`pop`/elements/`length` and `Map`/`Set`
+//! methods (the aarch64 baseline body's inline paths, and the x86-64
+//! tier's): each program prints what node prints, under the interpreter
+//! (`KATAAN_JIT=0`), the default tiering, an eager JIT, an eager JIT taking
+//! forced deoptimization exits, and with frequent verified collections.
+//! Every program warms its fast path first, then hits the cases that must
+//! leave it (polymorphic and primitive receivers, methods redefined or
+//! shadowed mid-loop, accessors, holes, out-of-bounds reads, frozen arrays,
+//! setters on prototypes, objects from `vm` contexts, ...).
+
+use std::process::Command;
+
+fn run(source: &str, envs: &[(&str, &str)]) -> (String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_kataan"))
+        .args(["run", "-e", source])
+        .envs(envs.iter().copied())
+        .output()
+        .expect("spawn kataan");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `source` prints `want` (node's output) in every tier.
+fn same_everywhere(source: &str, want: &str) {
+    for envs in [
+        &[("KATAAN_JIT", "0")][..],
+        &[][..],
+        &[("KATAAN_JIT", "eager")][..],
+        &[("KATAAN_JIT", "eager"), ("KATAAN_JIT_DEOPT_STRESS", "1")][..],
+        &[
+            ("KATAAN_GC_VERIFY", "panic"),
+            ("KATAAN_GC_THRESHOLD", "256"),
+        ][..],
+        &[
+            ("KATAAN_JIT", "eager"),
+            ("KATAAN_GC_VERIFY", "panic"),
+            ("KATAAN_GC_THRESHOLD", "256"),
+        ][..],
+    ] {
+        let (got, err) = run(source, envs);
+        assert_eq!(got, want, "{envs:?}: stderr: {err}");
+    }
+}
+
+/// Method calls: polymorphic receivers (classes, literals, own function
+/// properties, inherited through `Object.create`), a method redefined on its
+/// prototype mid-loop, an accessor where a method was, an own property
+/// shadowing and then deleted, non-callable and missing methods, `this`
+/// and rest arguments, throws, a swapped prototype, primitive receivers,
+/// recursion, a site of twelve receiver layouts and a runaway recursion.
+#[test]
+fn method_calls() {
+    let source = r#"
+    const log = [];
+    class A { constructor(v) { this.v = v; } get() { return this.v; } twice(x) { return this.v * 2 + x; } }
+    class B extends A { get() { return -this.v; } }
+    class C { constructor() { this.v = 7; this.get = function () { return 'own' + this.v; }; } }
+    const objs = [new A(1), new B(2), new C(), { v: 4, get() { return 'lit' + this.v; } }, Object.create(new A(5))];
+    let acc = 0, s = '';
+    function run(o) { return o.get(); }
+    for (let i = 0; i < 3000; i++) { const r = run(objs[i % objs.length]); if (typeof r === 'number') acc += r; else if (i < 10) s += r; }
+    log.push(acc, s);
+    // Monomorphic warm, then the method redefined on the prototype mid-loop.
+    function sum(o, n) { let t = 0; for (let i = 0; i < n; i++) { t += o.twice(i); if (i === 500) A.prototype.twice = function (x) { return x; }; } return t; }
+    log.push(sum(new A(3), 1000));
+    // An accessor where a method was: the getter runs, its function is called.
+    const g = new A(9);
+    function callGet(o) { return o.get(); }
+    for (let i = 0; i < 1000; i++) callGet(g);
+    Object.defineProperty(A.prototype, 'get', { get() { log.push('getter'); return () => 'from getter'; }, configurable: true });
+    log.push(callGet(g));
+    // An own property shadows mid-loop; then deleted again.
+    const h = new A(11);
+    let hs = 0;
+    for (let i = 0; i < 1000; i++) {
+      if (i === 300) h.twice = (x) => 1000;
+      if (i === 600) delete h.twice;
+      hs += h.twice(1);
+    }
+    log.push(hs);
+    // Not callable: a TypeError at the call; a missing method too.
+    const bad = { m: 5 };
+    for (let i = 0; i < 2; i++) { try { bad.m(); } catch (e) { log.push(e.constructor.name); } }
+    function callM(o) { return o.m(); }
+    const good = { m() { return 1; } };
+    let gm = 0;
+    for (let i = 0; i < 1000; i++) gm += callM(good);
+    try { callM({}); } catch (e) { log.push(e.constructor.name, gm); }
+    // `this` and arguments, a rest parameter, and a throw inside the callee.
+    class D { f(a, b, ...r) { return [this === d, a, b, r.length].join(); } t() { throw new Error('boom'); } }
+    const d = new D();
+    let last = '';
+    for (let i = 0; i < 1000; i++) last = d.f(i, i + 1, 1, 2, 3);
+    log.push(last);
+    let caught = 0;
+    for (let i = 0; i < 300; i++) { try { d.t(); } catch (e) { caught++; } }
+    log.push(caught);
+    // Prototype swapped under the receiver.
+    const p1 = { k() { return 'p1'; } }, p2 = { k() { return 'p2'; } };
+    const o = Object.create(p1);
+    let ks = '';
+    for (let i = 0; i < 1000; i++) { if (i === 700) Object.setPrototypeOf(o, p2); if (i % 100 === 0) ks += o.k(); else o.k(); }
+    log.push(ks);
+    // Primitive receivers and built-in methods through the same site.
+    function up(x) { return x.toString(); }
+    const vals = [1, 'a', true, [1, 2], { toString() { return 'obj'; } }];
+    let us = '';
+    for (let i = 0; i < 1000; i++) { const r = up(vals[i % 5]); if (i < 5) us += r + ';'; }
+    log.push(us);
+    // Recursion through a method; a method of many receiver shapes.
+    class F { fib(n) { return n < 2 ? n : this.fib(n - 1) + this.fib(n - 2); } }
+    log.push(new F().fib(20));
+    const shapes = [];
+    for (let k = 0; k < 12; k++) { const x = { ['p' + k]: k }; x.m = function () { return this['p' + k]; }; shapes.push(x); }
+    let sm = 0;
+    for (let i = 0; i < 2400; i++) sm += shapes[i % 12].m();
+    log.push(sm);
+    // Deep recursion through a method: a RangeError, caught.
+    class R { d(n) { return 1 + this.d(n + 1); } }
+    try { new R().d(0); } catch (e) { log.push(e.constructor.name); }
+    console.log(log.join('|'));
+"#;
+    let want = "2400|own7lit4own7lit4|502506|getter|from getter|300700|TypeError|TypeError|TypeError|1000|true,999,1000,3|300|p1p1p1p1p1p1p1p2p2p2|1;a;true;1,2;obj;|6765|13200|RangeError\n";
+    same_everywhere(source, want);
+}
+
+/// Closures made in loops: captures, `prototype` objects and identity,
+/// `new` on fresh closures, `Function.prototype` changed mid-loop, async
+/// functions and generators, more captures than fit inline, closures made
+/// inside a `vm` context (its `Function.prototype`) and main-realm
+/// closures passed into one.
+#[test]
+fn closure_creation() {
+    let source = r#"
+    const log = [];
+    // Closures made in a loop: captures, `prototype` objects, identity.
+    function make(n) {
+      const fs = [];
+      for (let i = 0; i < n; i++) {
+        const k = i * 2;
+        fs.push(function () { return i + k; });
+        fs.push(() => i - k);
+      }
+      return fs;
+    }
+    const fs = make(2000);
+    let t = 0;
+    for (const f of fs) t += f();
+    log.push(t, fs[0] !== fs[2], typeof fs[0].prototype, fs[0].prototype.constructor === fs[0]);
+    log.push(fs[1].prototype === undefined, Object.getPrototypeOf(fs[0]) === Function.prototype);
+    log.push(fs[4].name, fs[5].name, fs[4].length);
+    // A closure's `prototype` read and replaced, and used with `new`.
+    function ctorMaker() { return function P(x) { this.x = x; }; }
+    let px = 0;
+    for (let i = 0; i < 1000; i++) {
+      const P = ctorMaker();
+      if (i === 500) P.prototype.y = 3;
+      const o = new P(i);
+      px += o.x + (o.y || 0) + (o instanceof P ? 1 : 0);
+    }
+    log.push(px);
+    // Function.prototype changed mid-loop: new closures see it.
+    let fp = 0;
+    for (let i = 0; i < 1000; i++) {
+      if (i === 600) Function.prototype.extra = 5;
+      const f = function () {};
+      fp += f.extra || 0;
+    }
+    delete Function.prototype.extra;
+    log.push(fp);
+    // Async functions and generators made in a loop (not plain closures).
+    let kinds = '';
+    for (let i = 0; i < 300; i++) {
+      const a = async function () { return i; };
+      const g = function* () { yield i; };
+      if (i === 299) kinds = [Object.getPrototypeOf(a).constructor.name, g().next().value, a() instanceof Promise].join();
+    }
+    log.push(kinds);
+    // Many captures (past the inline count), and captured-variable updates.
+    function many(n) {
+      let a = 1, b = 2, c = 3, d = 4, s = 0;
+      for (let i = 0; i < n; i++) {
+        const f = () => a + b + c + d + i;
+        const g = () => { a++; };
+        g();
+        s += f();
+      }
+      return s;
+    }
+    log.push(many(1000));
+    // Closures in vm contexts: their realm's Function.prototype.
+    const vm = require('vm');
+    const ctx = vm.createContext({ out: [] });
+    vm.runInContext(`
+      Function.prototype.where = 'context';
+      const made = [];
+      for (let i = 0; i < 2000; i++) made.push(function () { return i; });
+      out.push(made.length, made[1999](), made[7].where, made[3] instanceof Function, typeof made[9].prototype);
+    `, ctx);
+    log.push(ctx.out.join(), (function () {}).where === undefined);
+    // Main-realm closures made after a context exists, crossing into it.
+    const fromCtx = vm.runInContext('(function (f) { return f() + 1; })', ctx);
+    let cross = 0;
+    for (let i = 0; i < 1000; i++) cross += fromCtx(() => i);
+    log.push(cross, Object.getPrototypeOf(() => 1) === Function.prototype);
+    console.log(log.join('|'));
+"#;
+    let want = "3998000|true|object|true|true|true|||0|500503|2000|AsyncFunction,299,true|1010000|2000,1999,context,true,object|true|500500|true\n";
+    same_everywhere(source, want);
+}
+
+/// Array `push`/`pop`/`length`/elements: holes answered by the
+/// prototype, out-of-bounds reads, frozen, sealed and non-extensible
+/// arrays, a non-writable `length`, a setter on `Array.prototype` at the
+/// next index, `push`/`pop` replaced on the prototype and on one array,
+/// subclass instances and array-likes, object values (the write barrier),
+/// typed arrays, and arrays of a `vm` context with its own `push`.
+#[test]
+fn array_methods() {
+    let source = r#"
+    const log = [];
+    // push / pop / length / element reads, warm then edge cases.
+    function fill(a, n) { for (let i = 0; i < n; i++) a.push(i * 3); return a.length; }
+    function drain(a) { let s = 0; while (a.length) s += a.pop(); return s; }
+    function sum(a) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }
+    const a = [];
+    log.push(fill(a, 3000), sum(a), drain(a), a.length, a.pop());
+    // Holes and out-of-bounds reads (the prototype answers a hole).
+    const h = [1, , 3];
+    let hs = '';
+    for (let i = 0; i < 1000; i++) { const v = h[i % 5]; if (i < 5) hs += String(v) + ','; }
+    Array.prototype[1] = 'proto';
+    log.push(hs, h[1], h[4], h.pop(), h.pop(), h.pop(), h.length);
+    delete Array.prototype[1];
+    // pop over a hole asks the prototype chain.
+    const hp = [0, , ];
+    Array.prototype[1] = 'P1';
+    log.push(hp.length, hp.pop(), hp.length);
+    delete Array.prototype[1];
+    // Frozen, sealed and non-extensible arrays.
+    const fz = Object.freeze([1, 2, 3]);
+    function tryPush(x) { try { return x.push(4); } catch (e) { return e.constructor.name; } }
+    function tryPop(x) { try { return x.pop(); } catch (e) { return e.constructor.name; } }
+    const warm = [];
+    for (let i = 0; i < 1000; i++) { tryPush(warm); tryPop(warm); }
+    log.push(tryPush(fz), tryPop(fz), fz.length, tryPush(Object.seal([1])), tryPop(Object.seal([1])));
+    log.push(tryPush(Object.preventExtensions([1])), tryPop(Object.preventExtensions([1, 2])));
+    // A non-writable length.
+    const nl = [1, 2];
+    Object.defineProperty(nl, 'length', { writable: false });
+    log.push(tryPush(nl), tryPop(nl), nl.length);
+    // A setter on Array.prototype at the next index.
+    const sp = [0, 1];
+    for (let i = 0; i < 1000; i++) { sp.push(i); sp.pop(); }
+    Object.defineProperty(Array.prototype, '2', { set(v) { log.push('setter ' + v); }, configurable: true });
+    sp.push(9);
+    log.push(sp.length, sp.hasOwnProperty(2));
+    delete Array.prototype[2];
+    // push / pop replaced on Array.prototype, then on one array, then restored.
+    const origPush = Array.prototype.push, origPop = Array.prototype.pop;
+    const r = [];
+    let calls = 0;
+    for (let i = 0; i < 2000; i++) {
+      if (i === 800) Array.prototype.push = function (v) { calls++; return origPush.call(this, v * 2); };
+      if (i === 1200) Array.prototype.push = origPush;
+      if (i === 1500) r.push = function (v) { calls += 10; return 0; };
+      r.push(i);
+    }
+    delete r.push;
+    Array.prototype.pop = function () { return 'mine'; };
+    log.push(calls, r.length, sum(r), r.pop());
+    Array.prototype.pop = origPop;
+    log.push(r.pop());
+    // Subclass instances and array-likes through the same sites.
+    class MyArr extends Array {}
+    const ma = new MyArr();
+    log.push(fill(ma, 100), drain(ma), ma instanceof MyArr);
+    const like = { length: 0, push: Array.prototype.push, pop: Array.prototype.pop };
+    log.push(fill(like, 50), drain(like), like.length);
+    // Several values, objects (the write barrier), and a long array.
+    const objs = [];
+    for (let i = 0; i < 5000; i++) { objs.push({ i }); if (i % 7 === 0) objs.push([i], 'x' + i); }
+    let os = 0;
+    for (let i = 0; i < objs.length; i++) { const o = objs[i]; if (typeof o === 'object' && !Array.isArray(o)) os += o.i; }
+    log.push(objs.length, os, objs.pop().i);
+    // Typed-array lengths and element access next to arrays.
+    const ta = new Float64Array(64);
+    for (let i = 0; i < ta.length; i++) ta[i] = i / 2;
+    let ts = 0;
+    for (let i = 0; i < 1000; i++) ts += ta[i % 70] || 0;
+    log.push(ts, ta.length);
+    // Arrays from a vm context: their own Array.prototype.
+    const vm = require('vm');
+    const ctx = vm.createContext({});
+    const ca = vm.runInContext('Array.prototype.push = function (v) { this[this.length] = v + 100; return this.length; }; []', ctx);
+    const local = [];
+    for (let i = 0; i < 1000; i++) { fill(local, 1); fill(ca, 1); }
+    log.push(local[999], ca[999], ca.length, drain(ca) > 0, Array.isArray(ca));
+    const cx = vm.runInContext('const xs = []; for (let i = 0; i < 2000; i++) xs.push(i); let s = 0; while (xs.length) s += xs.pop(); s', ctx);
+    log.push(cx);
+    console.log(log.join('|'));
+"#;
+    let want = "3000|13495500|13495500|0||1,undefined,3,undefined,undefined,|proto||3|proto|1|0|2|P1|1|TypeError|TypeError|3|TypeError|TypeError|TypeError|2|TypeError|TypeError|2|setter 9|3|false|5400|1500|1524050|mine|1499|100|14850|true|50|3675|0|6430|12497500|4999|14207|64|0|100|1000|true|true|2199000\n";
+    same_everywhere(source, want);
+}
+
+/// `Map`/`Set` `get`/`set`/`has`/`add`/`delete` over every key kind
+/// (`-0`, `NaN`, strings short and long, objects, symbols, BigInts),
+/// methods replaced mid-loop, subclasses, own and swapped-prototype
+/// methods, `WeakMap`, and collections of a `vm` context.
+#[test]
+fn collection_methods() {
+    let source = r#"
+    const log = [];
+    // Map / Set get, set, has, add, delete over every key kind.
+    function build(n) { const m = new Map(); for (let i = 0; i < n; i++) m.set(i, i * 2); return m; }
+    function total(m, n) { let s = 0; for (let i = 0; i < n; i++) if (m.has(i)) s += m.get(i); return s; }
+    const m = build(3000);
+    log.push(m.size, total(m, 3100), m.get(-0), m.has(NaN));
+    m.set(NaN, 'nan'); m.set(-0, 'zero');
+    log.push(m.get(NaN), m.get(0), m.size);
+    const small = new Map();
+    const keys = ['a', 'bb', 1, 1.5, true, null, undefined, {}, [], 'a long string key that is not small at all', Symbol.iterator, 10n];
+    for (let r = 0; r < 200; r++) for (let i = 0; i < keys.length; i++) small.set(keys[i], (small.get(keys[i]) || 0) + i);
+    log.push(small.size, [...small.values()].join());
+    log.push(small.has('a'), small.has('a long string key that is not small at all'), small.get(10n), small.has({}));
+    for (let i = 0; i < 1000; i++) { small.delete('bb'); small.set('bb', i); }
+    log.push(small.get('bb'), small.size, [...small.keys()].slice(0, 3).join());
+    const s = new Set();
+    for (let i = 0; i < 2000; i++) { s.add(i % 37); if (i % 5 === 0) s.delete(i % 11); }
+    let sc = 0;
+    for (let i = 0; i < 2000; i++) if (s.has(i % 50)) sc++;
+    log.push(s.size, sc);
+    // Methods replaced on the prototype mid-loop, and restored.
+    const origGet = Map.prototype.get;
+    let g = 0;
+    for (let i = 0; i < 2000; i++) {
+      if (i === 900) Map.prototype.get = function (k) { return 1; };
+      if (i === 1400) Map.prototype.get = origGet;
+      const v = m.get(1 + i % 100); g += typeof v === "number" ? v : 0;
+    }
+    log.push(g);
+    // Subclasses, own properties, and a swapped prototype.
+    class MyMap extends Map { get(k) { return 'sub'; } }
+    const mm = new MyMap([[1, 1]]);
+    function getOne(x) { return x.get(1); }
+    let ss = '';
+    for (let i = 0; i < 1000; i++) { const r = getOne(i % 2 ? mm : m); if (i < 4) ss += r + ','; }
+    const own = new Map([[1, 'own']]);
+    own.get = () => 'shadow';
+    const swapped = new Map([[1, 'swapped']]);
+    Object.setPrototypeOf(swapped, { get() { return 'proto'; } });
+    log.push(ss, getOne(own), getOne(swapped));
+    // WeakMap and a Map from a vm context.
+    const wm = new WeakMap();
+    const ks = [];
+    for (let i = 0; i < 500; i++) { const k = { i }; ks.push(k); wm.set(k, i); }
+    let ws = 0;
+    for (const k of ks) if (wm.has(k)) ws += wm.get(k);
+    log.push(ws);
+    const vm = require('vm');
+    const ctx = vm.createContext({});
+    const cm = vm.runInContext('Map.prototype.get = function () { return "ctx"; }; new Map([[1, 2]])', ctx);
+    let cs = '';
+    for (let i = 0; i < 1000; i++) { const r = getOne(i % 2 ? cm : m); if (i < 2) cs += r; }
+    log.push(cs, vm.runInContext('const q = new Map(); for (let i = 0; i < 3000; i++) q.set(i, i); let t = 0; for (let i = 0; i < 3000; i++) if (q.has(i)) t += q.get(i) === "ctx" ? 1 : 0; t', ctx));
+    // Values that are objects (the write barrier), and many updates of one key.
+    const om = new Map();
+    for (let i = 0; i < 3000; i++) om.set(i % 10, { i });
+    log.push(om.get(9).i, om.size);
+    console.log(log.join('|'));
+"#;
+    let want = "3000|8997000|0|false|nan|zero|3001|12|0,200,400,600,800,1000,1200,1400,1600,1800,2000,2200|true|true|2200|false|999|12|a,1,1.5|33|1320|152000|2,sub,2,sub,|shadow|proto|124750|2ctx|3000|2999|10\n";
+    same_everywhere(source, want);
+}

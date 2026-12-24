@@ -12,9 +12,10 @@
 //! describes: a property read's monomorphic hit through its site's inline
 //! cache, a global binding through a cached address checked against the
 //! global binding epoch, a plain array's present element and `.length`, a
-//! captured variable's box. Their misses, property writes and method calls
-//! call the x86-64 tier's runtime helpers (each site with its own caches,
-//! [`Sites`]); every other op is the interpreter's own, run on the same
+//! captured variable's box, and a method call's lookup through its site's
+//! chain cache (`MethodSite`) followed by the native call sequence. Their
+//! misses and property writes call the x86-64 tier's runtime helpers (each
+//! site with its own caches, [`Sites`]); every other op is the interpreter's own, run on the same
 //! register file by `jit_helper_exec_op`. So the body has the interpreter's
 //! semantics by construction. A body that no `try` region, suspension or
 //! early `new.target` keeps from it has a native-call entry, which
@@ -111,6 +112,9 @@ pub(crate) struct Helpers {
     /// `jit_helper_make_arguments(ctx, argc, argv, mapped) -> object`
     /// (never throws): a native-call entry's `arguments` object.
     pub make_arguments: u64,
+    /// `jit_method_info(ctx, recv, site, out) -> CalleeInfo`: a method
+    /// call's callee lookup when the inline chain cache missed (refills it).
+    pub method_info: u64,
 }
 
 /// The heap layout the inline property read walks (every offset from the
@@ -189,6 +193,13 @@ pub(crate) struct Layout {
     /// The typed-array element layout (`typed::TypedLayout`), when element
     /// sites read and write typed-array views inline (`None`: the helpers).
     pub typed: Option<super::typed::TypedLayout>,
+    /// `ctx`-relative: whether the run is hosted (`bool`), what a method
+    /// call's inline lookup requires (as `jit_method_info`).
+    pub hosted: i32,
+    /// Object-relative: the `[[Prototype]]` handle word.
+    pub off_proto: i32,
+    /// `ObjectRare`-relative: the accessor list's length word.
+    pub rare_acc_len: i32,
 }
 
 /// The per-site state a body's code points into: one `PropertyCache` per
@@ -210,6 +221,9 @@ pub(crate) struct Sites {
     /// Per `CallValue`: its call site (the callees the native call
     /// sequence enters, which its slow path fills).
     pub calls: Vec<core::cell::UnsafeCell<super::CallSite>>,
+    /// Per `CallMethod`: its method site (over its `caches` entry), whose
+    /// chain cache the inline lookup reads and `jit_method_info` fills.
+    pub call_methods: Vec<core::cell::UnsafeCell<super::MethodSite>>,
 }
 
 impl Sites {
@@ -232,19 +246,26 @@ impl Sites {
                 _ => None,
             })
             .collect();
+        let call_methods = ops
+            .iter()
+            .filter(|op| cache_op(op))
+            .zip(caches.iter())
+            .filter_map(|(op, c)| match op {
+                Op::CallMethod { key, .. } => Some(core::cell::UnsafeCell::new(
+                    super::MethodSite::new(key, c.get().cast()),
+                )),
+                _ => None,
+            })
+            .collect();
         let calls = ops
             .iter()
-            .filter(|op| {
-                matches!(
-                    op,
-                    Op::CallValue { .. } | Op::CallWithMethod { .. } | Op::Construct { .. }
-                )
-            })
+            .filter(|op| call_op(op))
             .map(|_| core::cell::UnsafeCell::new(super::CallSite::new()))
             .collect();
         Self {
             caches,
             calls,
+            call_methods,
             globals: (0..g)
                 .map(|_| core::cell::UnsafeCell::new([0; 2]))
                 .collect(),
@@ -293,12 +314,7 @@ impl Sites {
                 })
                 .collect::<Vec<_>>()
         };
-        let calls = ops.iter().enumerate().filter(|(_, op)| {
-            matches!(
-                op,
-                Op::CallValue { .. } | Op::CallWithMethod { .. } | Op::Construct { .. }
-            )
-        });
+        let calls = ops.iter().enumerate().filter(|(_, op)| call_op(op));
         let getters = ops
             .iter()
             .enumerate()
@@ -314,6 +330,17 @@ impl Sites {
             .filter(|(_, ts)| !ts.is_empty())
             .collect()
     }
+}
+
+/// Whether `op` has a native call sequence over a [`Sites::calls`] site.
+fn call_op(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::CallValue { .. }
+            | Op::CallWithMethod { .. }
+            | Op::Construct { .. }
+            | Op::CallMethod { .. }
+    )
 }
 
 /// Whether `op` reads or writes a global binding through a [`Sites`] pair.
@@ -599,6 +626,7 @@ pub(crate) fn compile(
     let mut next_global = 0usize;
     let mut next_method = 0usize;
     let mut next_call = 0usize;
+    let mut next_cmethod = 0usize;
     let hole_bits = NanBox::hole().to_bits();
     // `x14` = the arena slot of the heap handle in `x9`, else to `miss`.
     // Clobbers `x10..x13`, `x15`.
@@ -1293,20 +1321,153 @@ pub(crate) fn compile(
                     thrown,
                 )?;
             }
-            Op::CallMethod { .. } => {
+            Op::CallMethod {
+                dst,
+                recv,
+                ref args,
+                ..
+            } => {
+                // The method through the site's chain cache inline (its
+                // ways: a receiver layout, and for an inherited method the
+                // chain as validated at the prototype epoch the way was
+                // stamped with), then the native call sequence with `this`
+                // the receiver. A lookup miss asks `jit_method_info`, which
+                // refills the chain cache (and answers only a VM closure);
+                // anything else is `jit_helper_call_method`, the
+                // interpreter's call, which also fills the call site.
+                use super::props::entry_off as E;
+                let site = sites.calls.get(next_call)?.get() as u64;
+                next_call += 1;
+                let ms = sites.call_methods.get(next_cmethod)?.get() as u64;
+                next_cmethod += 1;
+                let decode = a.new_label();
+                let general = a.new_label();
+                let lookup = a.new_label();
+                let after = a.new_label();
+                a.ldrb(10, CTX, i64::from(l.hosted));
+                a.cbz(10, general);
+                a.ldr(9, REGS, slot(recv));
+                walk(&mut a, general);
+                // An ordinary shaped object, not host-exotic (any other
+                // receiver is the interpreter's call: neither the ways nor
+                // the lookup helper serve it), with no accessors of its
+                // own (what the ways record).
+                a.ldrb(10, 14, i64::from(l.off_cell_tag));
+                a.cmp_imm(10, i64::from(l.cell_object_disc));
+                a.b_cond(Cond::Ne, general);
+                if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
+                    a.ldrb(10, 14, i64::from(l.off_od_tag));
+                    a.cmp_imm(10, i64::from(l.obj_shaped_disc));
+                    a.b_cond(Cond::Ne, general);
+                }
+                a.ldrb(10, 14, i64::from(l.off_jit_flags));
+                a.tbnz(
+                    10,
+                    crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
+                    general,
+                );
+                let no_acc = a.new_label();
+                a.ldr(10, 14, i64::from(l.off_extra));
+                a.cbz(10, no_acc);
+                a.ldr(10, 10, i64::from(l.extra_rare));
+                a.cbz(10, no_acc);
+                a.ldr(10, 10, i64::from(l.rare_acc_len));
+                a.cbnz(10, lookup);
+                a.bind(no_acc);
+                // x3 = the way, x4 = ways left, x5 = the receiver's shape.
+                let way = a.new_label();
+                let next = a.new_label();
+                let own = a.new_label();
+                a.mov_imm(3, ms + E::ENTRIES as u64);
+                a.mov_imm(4, super::props::METHOD_WAYS as u64);
+                a.ldr(5, 14, i64::from(l.off_shape));
+                a.bind(way);
+                a.ldr(10, 3, i64::from(E::SHAPE));
+                a.cmp(10, 5);
+                a.b_cond(Cond::Ne, next);
+                a.ldr_w(10, 3, i64::from(E::ACC));
+                a.cbnz(10, next);
+                a.ldr_w(10, 3, i64::from(E::DEPTH));
+                a.cbz(10, own);
+                // Inherited: the stamp still the prototype epoch, the
+                // receiver's `[[Prototype]]` the recorded one, the holder's
+                // value at its recorded address.
+                a.mov_imm(11, crate::object::proto_epoch_addr() as u64);
+                a.ldr(11, 11, 0);
+                a.ldr(12, 3, i64::from(E::STAMP));
+                a.cmp(11, 12);
+                a.b_cond(Cond::Ne, next);
+                a.ldr(11, 14, i64::from(l.off_proto));
+                a.ldr(12, 3, i64::from(E::PROTO));
+                a.cmp(11, 12);
+                a.b_cond(Cond::Ne, next);
+                a.ldr(15, 3, i64::from(E::VALUE));
+                a.cbz(15, next);
+                a.ldr(9, 15, 0);
+                a.b(decode);
+                // The receiver's own: its `slot`-th value.
+                a.bind(own);
+                {
+                    let spill = a.new_label();
+                    let far = a.new_label();
+                    let have = a.new_label();
+                    a.ldr_w(12, 3, i64::from(E::SLOT));
+                    a.ldrh(13, 14, i64::from(l.off_slots_len));
+                    a.cmp(12, 13);
+                    a.b_cond(Cond::Hs, next);
+                    a.cmp_imm(12, INLINE);
+                    a.b_cond(Cond::Hs, spill);
+                    a.add_shifted(15, 14, 12, Shift::Lsl, 3);
+                    a.add_imm(15, 15, i64::from(l.off_inline));
+                    a.b(have);
+                    a.bind(spill);
+                    a.ldr(15, 14, i64::from(l.off_extra));
+                    a.cmp_imm(12, FAR_FROM);
+                    a.b_cond(Cond::Hs, far);
+                    a.add_shifted(15, 15, 12, Shift::Lsl, 3);
+                    a.add_imm(15, 15, i64::from(l.extra_near) - 8 * INLINE);
+                    a.b(have);
+                    a.bind(far);
+                    a.ldr(15, 15, i64::from(l.extra_rare));
+                    a.ldr(15, 15, i64::from(l.rare_far_ptr));
+                    a.add_shifted(15, 15, 12, Shift::Lsl, 3);
+                    a.sub_imm(15, 15, 8 * FAR_FROM);
+                    a.bind(have);
+                    a.ldr(9, 15, 0);
+                    a.b(decode);
+                }
+                a.bind(next);
+                a.add_imm(3, 3, i64::from(E::SIZE));
+                a.sub_imm(4, 4, 1);
+                a.cbnz(4, way);
+                a.b(lookup);
+                emit_native_call(
+                    &mut a,
+                    l,
+                    (op, n_regs),
+                    (dst, recv, Some(recv), args),
+                    (site, h.call_method, cache),
+                    thrown,
+                    None,
+                    Some((decode, general)),
+                )?;
+                a.b(after);
+                // The lookup's miss: the helper's, with the method (a VM
+                // closure) left on the native stack.
+                a.bind(lookup);
+                a.sub_imm(SP, SP, 16);
                 a.mov(0, CTX);
-                a.mov(1, REGS);
-                a.mov_imm(2, n_regs as u64);
-                a.mov_imm(3, core::ptr::from_ref(op) as u64);
-                a.mov_imm(4, cache);
-                a.mov_imm(5, 0);
-                let helper = if matches!(op, Op::CallMethod { .. }) {
-                    h.call_method
-                } else {
-                    h.call_with_method
-                };
-                a.call_abs(helper);
-                a.cbnz(0, thrown);
+                a.ldr(1, REGS, slot(recv));
+                a.mov_imm(2, ms);
+                a.mov_sp(3, SP);
+                a.call_abs(h.method_info);
+                a.ldr(9, SP, 0);
+                a.add_imm(SP, SP, 16);
+                a.mov_imm(10, u64::MAX);
+                a.cmp(0, 10);
+                a.b_cond(Cond::Eq, general);
+                a.b(decode);
+                a.bind(after);
             }
             Op::CheckTdz { src } => {
                 // Nothing unless the binding is still uninitialized (then the
@@ -1991,6 +2152,7 @@ fn emit_call_value(
         (site, slow_helper, slow_arg4),
         thrown,
         None,
+        None,
     )
 }
 
@@ -2020,6 +2182,7 @@ fn emit_construct(
         (site, h.construct, site),
         thrown,
         Some((h.construct_info, h.construct_result)),
+        None,
     )
 }
 
@@ -2073,7 +2236,11 @@ pub(crate) fn xrealm_trampoline_code(enter: u64, leave: u64, fallback: u64) -> O
 }
 
 /// The native call sequence of [`emit_call_value`] and [`emit_construct`]
-/// (`construct`: the latter's `(construct_info, construct_result)`).
+/// (`construct`: the latter's `(construct_info, construct_result)`), and of
+/// a method call (`method`: `(decode, slow)`, labels the caller's inline
+/// lookup branches to — `decode` with the method's value in `x9`, which
+/// the sequence then identifies instead of reading register `callee`;
+/// `slow` the interpreter's call, bound with the sequence's own).
 #[allow(clippy::too_many_arguments)]
 fn emit_native_call(
     a: &mut A64Assembler,
@@ -2083,6 +2250,7 @@ fn emit_native_call(
     (site, slow_helper, slow_arg4): (u64, u64, u64),
     thrown: Label,
     construct: Option<(u64, u64)>,
+    method: Option<(Label, Label)>,
 ) -> Option<()> {
     use super::call_seq::{CallSite, CallTarget, FRAME_HEADER, STACK_BASE, STACK_FRAMES};
     use super::call_seq::{STACK_LIMIT, STACK_SP_LIMIT, STACK_TOP};
@@ -2131,7 +2299,10 @@ fn emit_native_call(
         a.b(decoded);
     }
     // The callee: a VM closure's key (x10) and captures (x12).
-    a.ldr(9, REGS, slot(callee));
+    match method {
+        Some((at, _)) => a.bind(at),
+        None => a.ldr(9, REGS, slot(callee)),
+    }
     a.mov_imm(10, NanBox::handle(0).to_bits());
     a.cmp(9, 10);
     a.b_cond(Cond::Lo, slow);
@@ -2321,6 +2492,9 @@ fn emit_native_call(
     if construct.is_none() {
         a.bind(slow);
     }
+    if let Some((_, s)) = method {
+        a.bind(s);
+    }
     a.mov(0, CTX);
     a.mov(1, REGS);
     a.mov_imm(2, n_regs as u64);
@@ -2444,6 +2618,7 @@ impl super::JitProto {
             value_bin: helpers.value_bin as usize as u64,
             make_rest: helpers.make_rest as usize as u64,
             make_arguments: helpers.make_arguments as usize as u64,
+            method_info: helpers.method_info as usize as u64,
         };
         let jl = super::compute_jit_layout();
         let (heap_ptr, heap_len) = (jl.props.heap_ptr, jl.props.heap_len);
@@ -2493,6 +2668,9 @@ impl super::JitProto {
             off_vmfn_caps_ptr: jl.props.off_vmfn_caps_ptr,
             off_vmfn_caps_len: jl.props.off_vmfn_caps_len,
             typed: Some(*super::typed::typed_layout()),
+            hosted: helpers.call_layout.hosted,
+            off_proto: jl.props.off_proto,
+            rare_acc_len: jl.props.rare_acc_len,
         };
         let sites = alloc::boxed::Box::new(Sites::for_ops(&bytecode));
         let native = native_shape(proto);
@@ -2574,6 +2752,7 @@ mod tests {
         value_bin: 0x1_6000,
         make_rest: 0x1_b000,
         make_arguments: 0x1_c000,
+        method_info: 0x1_d000,
     };
 
     const L: Layout = Layout {
@@ -2622,6 +2801,9 @@ mod tests {
         off_vmfn_caps_ptr: 40,
         off_vmfn_caps_len: 48,
         typed: None,
+        hosted: 88,
+        off_proto: 32,
+        rare_acc_len: 8,
     };
 
     #[test]

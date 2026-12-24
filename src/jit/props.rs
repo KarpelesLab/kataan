@@ -535,6 +535,15 @@ pub(crate) mod entry_off {
     /// `levels[0].handle` (the receiver's recorded `[[Prototype]]`).
     pub(crate) const PROTO: i32 =
         (offset_of!(MethodEntry, levels) + offset_of!(ChainLevel, handle)) as i32;
+    /// `depth`, `slot`, `acc` (each a `u32`) and `stamp`, and the entry's
+    /// size (the aarch64 baseline body's inline lookup walks the ways).
+    pub(crate) const DEPTH: i32 = offset_of!(MethodEntry, depth) as i32;
+    pub(crate) const SLOT: i32 = offset_of!(MethodEntry, slot) as i32;
+    pub(crate) const ACC: i32 = offset_of!(MethodEntry, acc) as i32;
+    pub(crate) const STAMP: i32 = offset_of!(MethodEntry, stamp) as i32;
+    pub(crate) const SIZE: i32 = core::mem::size_of::<MethodEntry>() as i32;
+    /// [`MethodSite`](super::MethodSite)-relative: its first entry.
+    pub(crate) const ENTRIES: i32 = offset_of!(super::MethodSite, entries) as i32;
 }
 
 /// A property site's prototype-chain caches. For a method call, read by
