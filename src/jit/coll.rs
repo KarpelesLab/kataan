@@ -241,6 +241,14 @@ pub(crate) struct CollLayout {
     entry_val: i32,
 }
 
+impl CollLayout {
+    /// A collection cell's tag (the aarch64 baseline body's receiver check
+    /// before its `Map`/`Set` method helper).
+    pub(crate) fn disc(&self) -> u8 {
+        self.disc
+    }
+}
+
 /// The process's [`CollLayout`] (probed once).
 pub(crate) fn coll_layout() -> &'static CollLayout {
     use std::sync::OnceLock;

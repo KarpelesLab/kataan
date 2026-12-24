@@ -16,7 +16,9 @@
 //! chain cache (`MethodSite`) followed by the native call sequence, a
 //! closure that needs nothing but its cell (from the heap's free list, as
 //! the x86-64 tier's `p_alloc_closure`), and a plain array's `push(x)` /
-//! `pop()` under its site's proof of the built-in (`arr_push`). Their
+//! `pop()` under its site's proof of the built-in (`arr_push`); a
+//! `Map`/`Set` method call goes to its lean helper (`jit_helper_coll_call`)
+//! first. Their
 //! misses and property writes call the x86-64 tier's runtime helpers (each
 //! site with its own caches, [`Sites`]); every other op is the interpreter's own, run on the same
 //! register file by `jit_helper_exec_op`. So the body has the interpreter's
@@ -124,6 +126,10 @@ pub(crate) struct Helpers {
     /// `jit_helper_str_proof(ctx, recv, site, _) -> 0`: (re)makes a method
     /// site's proof that its key names the built-in (`push`, `pop`).
     pub str_proof: u64,
+    /// `jit_helper_coll_call(ctx, regs, n_regs, op, cache, _) -> 0 | 1`: a
+    /// `Map`/`Set` method call the site's memo serves (`0`, the result
+    /// stored), else `1` (nothing done).
+    pub coll_call: u64,
 }
 
 /// The heap layout the inline property read walks (every offset from the
@@ -246,6 +252,8 @@ pub(crate) struct Layout {
     pub max_array_len: i32,
     pub off_arr_proto_set: i32,
     pub off_arr_cap: i32,
+    /// A `Map`/`Set` cell's tag (`coll::CollLayout`).
+    pub coll_disc: u8,
 }
 
 /// The per-site state a body's code points into: one `PropertyCache` per
@@ -1704,7 +1712,32 @@ pub(crate) fn compile(
                     a.bind(call);
                 }
                 let other_recv = a.new_label();
+                let interp_call = a.new_label();
                 let skip = sites.call_skips.get(next_cmethod - 1)?.get() as u64;
+                if matches!(key.as_str(), "get" | "set" | "has" | "add" | "delete")
+                    && (1..=2).contains(&args.len())
+                {
+                    // `m.get(k)`, `s.add(v)`, …: on a `Map`/`Set` cell, the
+                    // site's memo of that collection method served in one
+                    // helper call (`jit_helper_coll_call`, which runs no
+                    // code), else the interpreter's call.
+                    let other = a.new_label();
+                    a.ldr(9, REGS, slot(recv));
+                    walk(&mut a, other);
+                    a.ldrb(10, 14, i64::from(l.off_cell_tag));
+                    a.cmp_imm(10, i64::from(l.coll_disc));
+                    a.b_cond(Cond::Ne, other);
+                    a.mov(0, CTX);
+                    a.mov(1, REGS);
+                    a.mov_imm(2, n_regs as u64);
+                    a.mov_imm(3, core::ptr::from_ref(op) as u64);
+                    a.mov_imm(4, cache);
+                    a.mov_imm(5, 0);
+                    a.call_abs(h.coll_call);
+                    a.cbz(0, after);
+                    a.b(other_recv);
+                    a.bind(other);
+                }
                 a.ldrb(10, CTX, i64::from(l.hosted));
                 a.cbz(10, general);
                 // (A site whose lookup found no VM closure lately: the
@@ -1715,7 +1748,7 @@ pub(crate) fn compile(
                 a.cbz(10, try_lookup);
                 a.sub_imm(10, 10, 1);
                 a.strb(10, 13, 0);
-                a.b(other_recv);
+                a.b(interp_call);
                 a.bind(try_lookup);
                 a.ldr(9, REGS, slot(recv));
                 walk(&mut a, other_recv);
@@ -1847,7 +1880,12 @@ pub(crate) fn compile(
                 // Any other receiver (a primitive, an array, a collection,
                 // an exotic object): the interpreter's call, with no call
                 // site to fill (no way of the sequence is tried for it).
+                // (Its next calls skip the walk too, as above.)
                 a.bind(other_recv);
+                a.mov_imm(13, skip);
+                a.mov_imm(10, u64::from(CALL_SKIP));
+                a.strb(10, 13, 0);
+                a.bind(interp_call);
                 a.mov(0, CTX);
                 a.mov(1, REGS);
                 a.mov_imm(2, n_regs as u64);
@@ -3014,6 +3052,7 @@ impl super::JitProto {
             method_info: helpers.method_info as usize as u64,
             owe_fn_proto: helpers.owe_fn_proto as usize as u64,
             str_proof: helpers.str_proof as usize as u64,
+            coll_call: helpers.coll_call as usize as u64,
         };
         let jl = super::compute_jit_layout();
         let (heap_ptr, heap_len) = (jl.props.heap_ptr, jl.props.heap_len);
@@ -3090,6 +3129,7 @@ impl super::JitProto {
             max_array_len: jl.props.max_array_len,
             off_arr_proto_set: jl.off_arr_proto_set,
             off_arr_cap: jl.off_arr_cap,
+            coll_disc: super::coll::coll_layout().disc(),
         };
         let mut sites = alloc::boxed::Box::new(Sites::for_ops(&bytecode));
         // (As the x86-64 tier's `inline_closures`.)
@@ -3179,6 +3219,7 @@ mod tests {
         method_info: 0x1_d000,
         owe_fn_proto: 0x1_e000,
         str_proof: 0x1_f000,
+        coll_call: 0x2_1000,
     };
 
     const L: Layout = Layout {
@@ -3254,6 +3295,7 @@ mod tests {
         max_array_len: 168,
         off_arr_proto_set: 4,
         off_arr_cap: 56,
+        coll_disc: 6,
     };
 
     #[test]
