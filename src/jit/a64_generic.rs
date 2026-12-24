@@ -15,7 +15,8 @@
 //! captured variable's box, and a method call's lookup through its site's
 //! chain cache (`MethodSite`) followed by the native call sequence, a
 //! closure that needs nothing but its cell (from the heap's free list, as
-//! the x86-64 tier's `p_alloc_closure`). Their
+//! the x86-64 tier's `p_alloc_closure`), and a plain array's `push(x)` /
+//! `pop()` under its site's proof of the built-in (`arr_push`). Their
 //! misses and property writes call the x86-64 tier's runtime helpers (each
 //! site with its own caches, [`Sites`]); every other op is the interpreter's own, run on the same
 //! register file by `jit_helper_exec_op`. So the body has the interpreter's
@@ -120,6 +121,9 @@ pub(crate) struct Helpers {
     /// `jit_helper_owe_fn_proto(ctx, f) -> 0`: lists an inline closure
     /// that owes its `prototype` when the realm's list had no room.
     pub owe_fn_proto: u64,
+    /// `jit_helper_str_proof(ctx, recv, site, _) -> 0`: (re)makes a method
+    /// site's proof that its key names the built-in (`push`, `pop`).
+    pub str_proof: u64,
 }
 
 /// The heap layout the inline property read walks (every offset from the
@@ -231,6 +235,17 @@ pub(crate) struct Layout {
     pub off_vmfn_realm: i32,
     pub off_vmfn_caps_vec: i32,
     pub empty_vec: [u64; 3],
+    /// The inline `push` / `pop`'s (`arr_push`): `Realm`-relative the
+    /// "no default-prototype records" byte (`jit_tagless`), the running
+    /// realm's array tag, the "an array prototype has an index accessor"
+    /// byte and `max_array_len`; slot-relative an array's `[[Prototype]]`
+    /// record byte and its `Vec`'s capacity.
+    pub tagless: i32,
+    pub array_tag: i32,
+    pub proto_index_dirty: i32,
+    pub max_array_len: i32,
+    pub off_arr_proto_set: i32,
+    pub off_arr_cap: i32,
 }
 
 /// The per-site state a body's code points into: one `PropertyCache` per
@@ -255,6 +270,10 @@ pub(crate) struct Sites {
     /// Per `CallMethod`: its method site (over its `caches` entry), whose
     /// chain cache the inline lookup reads and `jit_method_info` fills.
     pub call_methods: Vec<core::cell::UnsafeCell<super::MethodSite>>,
+    /// Per `CallMethod`: how many more calls skip the inline lookup (set
+    /// when `jit_method_info` found no VM closure to enter: a built-in
+    /// method such as `Math.sqrt`, whose lookup would miss every time).
+    pub call_skips: Vec<core::cell::UnsafeCell<u8>>,
     /// Per op: whether it is a `MakeClosure` whose closure is allocated
     /// inline (a function whose closure needs nothing at creation but its
     /// cell, with at most `CAPTURES_INLINE_CAP` captures; all `false` by
@@ -293,6 +312,11 @@ impl Sites {
                 _ => None,
             })
             .collect();
+        let call_skips = ops
+            .iter()
+            .filter(|op| matches!(op, Op::CallMethod { .. }))
+            .map(|_| core::cell::UnsafeCell::new(0))
+            .collect();
         let calls = ops
             .iter()
             .filter(|op| call_op(op))
@@ -302,6 +326,7 @@ impl Sites {
             caches,
             calls,
             call_methods,
+            call_skips,
             closures: alloc::vec![false; ops.len()],
             globals: (0..g)
                 .map(|_| core::cell::UnsafeCell::new([0; 2]))
@@ -398,6 +423,11 @@ fn cache_op(op: &Op) -> bool {
             | Op::CallWithMethod { .. }
     )
 }
+
+/// How many calls a `CallMethod` site whose lookup found no VM closure
+/// makes through the interpreter before it tries the lookup again
+/// ([`Sites::call_skips`]).
+const CALL_SKIP: u8 = 64;
 
 /// `crate::object::INLINE_SLOTS`, and where the far spill begins.
 const INLINE: i64 = crate::object::INLINE_SLOTS as i64;
@@ -1497,8 +1527,8 @@ pub(crate) fn compile(
             Op::CallMethod {
                 dst,
                 recv,
+                ref key,
                 ref args,
-                ..
             } => {
                 // The method through the site's chain cache inline (its
                 // ways: a receiver layout, and for an inherited method the
@@ -1517,27 +1547,195 @@ pub(crate) fn compile(
                 let general = a.new_label();
                 let lookup = a.new_label();
                 let after = a.new_label();
+                let push = key == "push" && args.len() == 1;
+                if push || (key == "pop" && args.is_empty()) {
+                    // `a.push(x)` / `a.pop()` with no call (`arr_push`): on
+                    // an array without side-table state whose
+                    // `[[Prototype]]` record is the running realm's tag for
+                    // arrays, while the site's proof (`MethodSite::
+                    // set_str_proof`, made for the running realm by
+                    // `jit_helper_str_proof`) says its lookup finds the
+                    // built-in and no array prototype has an index
+                    // accessor: `Realm::array_push_plain`'s append when it
+                    // needs no allocation and nothing from the write
+                    // barrier, `Realm::array_pop_plain`'s removal of a last
+                    // element that is no hole. Anything else is the call's,
+                    // with nothing done.
+                    use super::props::entry_off as E;
+                    let call = a.new_label();
+                    let prove = a.new_label();
+                    let heap = a.new_label();
+                    a.ldrb(10, CTX, i64::from(l.hosted));
+                    a.cbz(10, call);
+                    a.ldr(11, CTX, i64::from(l.realm));
+                    a.ldrb(10, 11, i64::from(l.tagless));
+                    a.cbnz(10, call);
+                    a.mov_imm(12, ms);
+                    a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+                    a.ldr(10, 10, 0);
+                    a.ldr(13, 12, i64::from(E::PROOF_STAMP));
+                    a.cmp(10, 13);
+                    a.b_cond(Cond::Ne, prove);
+                    a.ldr(13, 12, i64::from(E::PROOF_PTR));
+                    a.ldr(13, 13, 0);
+                    a.ldr(10, 12, i64::from(E::PROOF_METHOD));
+                    a.cmp(10, 13);
+                    a.b_cond(Cond::Ne, call);
+                    a.ldr(9, REGS, slot(recv));
+                    walk(&mut a, call);
+                    a.ldrb(10, 14, i64::from(l.off_cell_tag));
+                    a.cmp_imm(10, i64::from(l.cell_array_disc));
+                    a.b_cond(Cond::Ne, call);
+                    a.ldrb(10, 14, i64::from(l.off_arr_side));
+                    a.cbnz(10, call);
+                    a.ldr(11, CTX, i64::from(l.realm));
+                    a.ldrb(10, 11, i64::from(l.array_tag));
+                    a.ldrb(13, 14, i64::from(l.off_arr_proto_set));
+                    a.cmp(10, 13);
+                    a.b_cond(Cond::Ne, call);
+                    a.ldrb(10, 11, i64::from(l.proto_index_dirty));
+                    a.cbnz(10, call);
+                    if push {
+                        // The write barrier: nothing to do (a non-handle
+                        // value; or no incremental marking, and a young
+                        // container, one its next minor collection rescans
+                        // whole, or an old value).
+                        let no_barrier = a.new_label();
+                        let old = crate::gc::OLD_AGE;
+                        a.ldr(8, REGS, slot(args[0]));
+                        a.mov_imm(0, NanBox::handle(0).to_bits());
+                        a.cmp(8, 0);
+                        a.b_cond(Cond::Lo, no_barrier);
+                        a.ldrb(2, 11, i64::from(l.marking));
+                        a.cbnz(2, call);
+                        a.ldrb(2, 14, i64::from(l.off_slot_age));
+                        a.cmp_imm(2, i64::from(old));
+                        a.b_cond(Cond::Lo, no_barrier);
+                        a.ldrb(2, 14, i64::from(l.off_slot_dirty));
+                        a.mov_imm(3, u64::from(crate::heap::JIT_DIRTY_WHOLE));
+                        a.tst(2, 3);
+                        a.b_cond(Cond::Ne, no_barrier);
+                        a.ldr(2, 11, i64::from(l.heap_ptr));
+                        a.ldr(3, 11, i64::from(l.heap_len));
+                        a.mov_w(0, 8);
+                        a.cmp(0, 3);
+                        a.b_cond(Cond::Hs, call);
+                        a.mov_imm(3, l.stride as u64);
+                        a.mul(0, 0, 3);
+                        a.add(0, 0, 2);
+                        a.ldrb(2, 0, i64::from(l.off_slot_age));
+                        a.cmp_imm(2, i64::from(old));
+                        a.b_cond(Cond::Lo, call);
+                        a.bind(no_barrier);
+                        // x12 = the length, below `max_array_len`; the
+                        // value appended inline (an element left in the
+                        // cell) or in the `Vec`'s spare capacity.
+                        let stored = a.new_label();
+                        a.ldr(13, 11, i64::from(l.max_array_len));
+                        a.ldrb(12, 14, i64::from(l.off_arr_inline_len));
+                        a.cmp_imm(12, i64::from(crate::cell::ARRAY_ON_HEAP));
+                        a.b_cond(Cond::Eq, heap);
+                        a.cmp(12, 13);
+                        a.b_cond(Cond::Hs, call);
+                        a.cmp_imm(12, crate::cell::ARRAY_INLINE_CAP as i64);
+                        a.b_cond(Cond::Hs, call);
+                        a.add_imm(10, 14, i64::from(l.off_arr_inline));
+                        a.str_idx(8, 10, 12);
+                        a.add_imm(12, 12, 1);
+                        a.strb(12, 14, i64::from(l.off_arr_inline_len));
+                        a.b(stored);
+                        a.bind(heap);
+                        a.ldr(12, 14, i64::from(l.off_arr_len));
+                        a.cmp(12, 13);
+                        a.b_cond(Cond::Hs, call);
+                        a.ldr(10, 14, i64::from(l.off_arr_cap));
+                        a.cmp(12, 10);
+                        a.b_cond(Cond::Hs, call);
+                        a.ldr(10, 14, i64::from(l.off_arr_ptr));
+                        a.str_idx(8, 10, 12);
+                        a.add_imm(12, 12, 1);
+                        a.str(12, 14, i64::from(l.off_arr_len));
+                        a.bind(stored);
+                        a.scvtf(0, 12);
+                        a.str_d(0, REGS, slot(dst));
+                    } else {
+                        // The last element (`undefined` from an empty
+                        // array), its inline slot reset to `undefined`.
+                        let empty = a.new_label();
+                        let out = a.new_label();
+                        a.mov_imm(2, NanBox::undefined().to_bits());
+                        a.mov_imm(3, hole_bits);
+                        a.ldrb(12, 14, i64::from(l.off_arr_inline_len));
+                        a.cmp_imm(12, i64::from(crate::cell::ARRAY_ON_HEAP));
+                        a.b_cond(Cond::Eq, heap);
+                        a.cbz(12, empty);
+                        a.sub_imm(12, 12, 1);
+                        a.add_imm(10, 14, i64::from(l.off_arr_inline));
+                        a.ldr_idx(0, 10, 12);
+                        a.cmp(0, 3);
+                        a.b_cond(Cond::Eq, call);
+                        a.str_idx(2, 10, 12);
+                        a.strb(12, 14, i64::from(l.off_arr_inline_len));
+                        a.b(out);
+                        a.bind(heap);
+                        a.ldr(12, 14, i64::from(l.off_arr_len));
+                        a.cbz(12, empty);
+                        a.sub_imm(12, 12, 1);
+                        a.ldr(10, 14, i64::from(l.off_arr_ptr));
+                        a.ldr_idx(0, 10, 12);
+                        a.cmp(0, 3);
+                        a.b_cond(Cond::Eq, call);
+                        a.str(12, 14, i64::from(l.off_arr_len));
+                        a.b(out);
+                        a.bind(empty);
+                        a.mov(0, 2);
+                        a.bind(out);
+                        a.str(0, REGS, slot(dst));
+                    }
+                    a.b(after);
+                    // A stale proof: made again for the running realm,
+                    // then the call.
+                    a.bind(prove);
+                    a.mov(0, CTX);
+                    a.ldr(1, REGS, slot(recv));
+                    a.mov_imm(2, ms);
+                    a.mov_imm(3, 0);
+                    a.call_abs(h.str_proof);
+                    a.bind(call);
+                }
+                let other_recv = a.new_label();
+                let skip = sites.call_skips.get(next_cmethod - 1)?.get() as u64;
                 a.ldrb(10, CTX, i64::from(l.hosted));
                 a.cbz(10, general);
+                // (A site whose lookup found no VM closure lately: the
+                // interpreter's call, counting down to the next try.)
+                let try_lookup = a.new_label();
+                a.mov_imm(13, skip);
+                a.ldrb(10, 13, 0);
+                a.cbz(10, try_lookup);
+                a.sub_imm(10, 10, 1);
+                a.strb(10, 13, 0);
+                a.b(other_recv);
+                a.bind(try_lookup);
                 a.ldr(9, REGS, slot(recv));
-                walk(&mut a, general);
+                walk(&mut a, other_recv);
                 // An ordinary shaped object, not host-exotic (any other
                 // receiver is the interpreter's call: neither the ways nor
                 // the lookup helper serve it), with no accessors of its
                 // own (what the ways record).
                 a.ldrb(10, 14, i64::from(l.off_cell_tag));
                 a.cmp_imm(10, i64::from(l.cell_object_disc));
-                a.b_cond(Cond::Ne, general);
+                a.b_cond(Cond::Ne, other_recv);
                 if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
                     a.ldrb(10, 14, i64::from(l.off_od_tag));
                     a.cmp_imm(10, i64::from(l.obj_shaped_disc));
-                    a.b_cond(Cond::Ne, general);
+                    a.b_cond(Cond::Ne, other_recv);
                 }
                 a.ldrb(10, 14, i64::from(l.off_jit_flags));
                 a.tbnz(
                     10,
                     crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
-                    general,
+                    other_recv,
                 );
                 let no_acc = a.new_label();
                 a.ldr(10, 14, i64::from(l.off_extra));
@@ -1636,10 +1834,28 @@ pub(crate) fn compile(
                 a.call_abs(h.method_info);
                 a.ldr(9, SP, 0);
                 a.add_imm(SP, SP, 16);
+                let found = a.new_label();
                 a.mov_imm(10, u64::MAX);
                 a.cmp(0, 10);
-                a.b_cond(Cond::Eq, general);
+                a.b_cond(Cond::Ne, found);
+                a.mov_imm(13, skip);
+                a.mov_imm(10, u64::from(CALL_SKIP));
+                a.strb(10, 13, 0);
+                a.b(general);
+                a.bind(found);
                 a.b(decode);
+                // Any other receiver (a primitive, an array, a collection,
+                // an exotic object): the interpreter's call, with no call
+                // site to fill (no way of the sequence is tried for it).
+                a.bind(other_recv);
+                a.mov(0, CTX);
+                a.mov(1, REGS);
+                a.mov_imm(2, n_regs as u64);
+                a.mov_imm(3, core::ptr::from_ref(op) as u64);
+                a.mov_imm(4, cache);
+                a.mov_imm(5, 0);
+                a.call_abs(h.call_method);
+                a.cbnz(0, thrown);
                 a.bind(after);
             }
             Op::CheckTdz { src } => {
@@ -2797,6 +3013,7 @@ impl super::JitProto {
             make_arguments: helpers.make_arguments as usize as u64,
             method_info: helpers.method_info as usize as u64,
             owe_fn_proto: helpers.owe_fn_proto as usize as u64,
+            str_proof: helpers.str_proof as usize as u64,
         };
         let jl = super::compute_jit_layout();
         let (heap_ptr, heap_len) = (jl.props.heap_ptr, jl.props.heap_len);
@@ -2867,6 +3084,12 @@ impl super::JitProto {
             off_vmfn_realm: jl.props.off_vmfn_realm,
             off_vmfn_caps_vec: jl.props.off_vmfn_caps_vec,
             empty_vec: jl.arr_empty_vec,
+            tagless: helpers.call_layout.tagless,
+            array_tag: jl.props.array_tag,
+            proto_index_dirty: jl.props.proto_index_dirty,
+            max_array_len: jl.props.max_array_len,
+            off_arr_proto_set: jl.off_arr_proto_set,
+            off_arr_cap: jl.off_arr_cap,
         };
         let mut sites = alloc::boxed::Box::new(Sites::for_ops(&bytecode));
         // (As the x86-64 tier's `inline_closures`.)
@@ -2955,6 +3178,7 @@ mod tests {
         make_arguments: 0x1_c000,
         method_info: 0x1_d000,
         owe_fn_proto: 0x1_e000,
+        str_proof: 0x1_f000,
     };
 
     const L: Layout = Layout {
@@ -3024,6 +3248,12 @@ mod tests {
         off_vmfn_realm: 14,
         off_vmfn_caps_vec: 40,
         empty_vec: [8, 0, 0],
+        tagless: 160,
+        array_tag: 161,
+        proto_index_dirty: 162,
+        max_array_len: 168,
+        off_arr_proto_set: 4,
+        off_arr_cap: 56,
     };
 
     #[test]

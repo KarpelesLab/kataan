@@ -544,6 +544,14 @@ pub(crate) mod entry_off {
     pub(crate) const SIZE: i32 = core::mem::size_of::<MethodEntry>() as i32;
     /// [`MethodSite`](super::MethodSite)-relative: its first entry.
     pub(crate) const ENTRIES: i32 = offset_of!(super::MethodSite, entries) as i32;
+    /// [`MethodSite`](super::MethodSite)-relative: its string/array-method
+    /// proof's `stamp`, `ptr` and `method` words.
+    pub(crate) const PROOF_STAMP: i32 =
+        (offset_of!(super::MethodSite, str_proof) + offset_of!(super::StrProof, stamp)) as i32;
+    pub(crate) const PROOF_PTR: i32 =
+        (offset_of!(super::MethodSite, str_proof) + offset_of!(super::StrProof, ptr)) as i32;
+    pub(crate) const PROOF_METHOD: i32 =
+        (offset_of!(super::MethodSite, str_proof) + offset_of!(super::StrProof, method)) as i32;
 }
 
 /// A property site's prototype-chain caches. For a method call, read by
