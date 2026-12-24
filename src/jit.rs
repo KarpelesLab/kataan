@@ -5236,7 +5236,7 @@ impl JitProto {
         // x86-64 emitter below never runs there.
         if cfg!(target_arch = "aarch64") {
             return if a64_generic::enabled() {
-                Self::compile_a64_baseline(proto, helpers)
+                Self::compile_a64_baseline(proto, helpers, plain)
             } else {
                 None
             };

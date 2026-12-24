@@ -13,7 +13,9 @@
 //! cache, a global binding through a cached address checked against the
 //! global binding epoch, a plain array's present element and `.length`, a
 //! captured variable's box, and a method call's lookup through its site's
-//! chain cache (`MethodSite`) followed by the native call sequence. Their
+//! chain cache (`MethodSite`) followed by the native call sequence, a
+//! closure that needs nothing but its cell (from the heap's free list, as
+//! the x86-64 tier's `p_alloc_closure`). Their
 //! misses and property writes call the x86-64 tier's runtime helpers (each
 //! site with its own caches, [`Sites`]); every other op is the interpreter's own, run on the same
 //! register file by `jit_helper_exec_op`. So the body has the interpreter's
@@ -115,6 +117,9 @@ pub(crate) struct Helpers {
     /// `jit_method_info(ctx, recv, site, out) -> CalleeInfo`: a method
     /// call's callee lookup when the inline chain cache missed (refills it).
     pub method_info: u64,
+    /// `jit_helper_owe_fn_proto(ctx, f) -> 0`: lists an inline closure
+    /// that owes its `prototype` when the realm's list had no room.
+    pub owe_fn_proto: u64,
 }
 
 /// The heap layout the inline property read walks (every offset from the
@@ -200,6 +205,32 @@ pub(crate) struct Layout {
     pub off_proto: i32,
     /// `ObjectRare`-relative: the accessor list's length word.
     pub rare_acc_len: i32,
+    /// The inline closure allocation's (see `X64Assembler::p_alloc_closure`):
+    /// `Realm`-relative the "in a created realm" byte, `jit_vmfn_plain`,
+    /// `jit_vmfn_realm`, the heap's free list (data pointer, length) and
+    /// allocation count, the owing closures list (data pointer, length,
+    /// capacity) and the default object prototype word; `ctx`-relative the
+    /// "runs in the main realm" byte; slot-relative the generation, the
+    /// occupancy byte (and its value), and a VM function's `owes_proto`,
+    /// realm byte and captures `Vec` (whose empty words are `empty_vec`).
+    pub in_created: i32,
+    pub vmfn_plain: i32,
+    pub vmfn_realm: i32,
+    pub free_ptr: i32,
+    pub free_len: i32,
+    pub heap_allocs: i32,
+    pub owed_ptr: i32,
+    pub owed_len: i32,
+    pub owed_cap: i32,
+    pub default_proto: i32,
+    pub main_realm: i32,
+    pub off_slot_gen: i32,
+    pub off_slot_occ: i32,
+    pub slot_occupied: u8,
+    pub off_vmfn_owes_proto: i32,
+    pub off_vmfn_realm: i32,
+    pub off_vmfn_caps_vec: i32,
+    pub empty_vec: [u64; 3],
 }
 
 /// The per-site state a body's code points into: one `PropertyCache` per
@@ -224,6 +255,11 @@ pub(crate) struct Sites {
     /// Per `CallMethod`: its method site (over its `caches` entry), whose
     /// chain cache the inline lookup reads and `jit_method_info` fills.
     pub call_methods: Vec<core::cell::UnsafeCell<super::MethodSite>>,
+    /// Per op: whether it is a `MakeClosure` whose closure is allocated
+    /// inline (a function whose closure needs nothing at creation but its
+    /// cell, with at most `CAPTURES_INLINE_CAP` captures; all `false` by
+    /// default).
+    pub closures: Vec<bool>,
 }
 
 impl Sites {
@@ -266,6 +302,7 @@ impl Sites {
             caches,
             calls,
             call_methods,
+            closures: alloc::vec![false; ops.len()],
             globals: (0..g)
                 .map(|_| core::cell::UnsafeCell::new([0; 2]))
                 .collect(),
@@ -1010,6 +1047,24 @@ pub(crate) fn compile(
         }
     }
     let mut next_dispatch = 0usize;
+    // The inline closures whose `Op::InitFnPrototype` right after them (the
+    // codegen pairs them) they do too: that op then emits nothing. (Not
+    // when anything enters at that op.)
+    let entered = |t: usize| {
+        entries.contains(&t)
+            || ops.iter().any(|o| {
+                matches!(o, Op::Jump { target } | Op::JumpIfFalse { target, .. }
+                    | Op::PushHandler { target, .. } if *target == t)
+            })
+    };
+    let owed: Vec<bool> = (0..n)
+        .map(|pc| {
+            sites.closures.get(pc).copied().unwrap_or(false)
+                && matches!((&ops[pc], ops.get(pc + 1)),
+                    (Op::MakeClosure { dst, .. }, Some(Op::InitFnPrototype { f })) if f == dst)
+                && !entered(pc + 1)
+        })
+        .collect();
     for (pc, op) in ops.iter().enumerate() {
         a.bind(labels[pc]);
         // A `switch` dispatch: one jump table on its subject's exact int32
@@ -1030,6 +1085,124 @@ pub(crate) fn compile(
             0
         };
         match *op {
+            // (Done by the inline closure before it.)
+            Op::InitFnPrototype { .. } if pc > 0 && owed[pc - 1] => {}
+            Op::MakeClosure {
+                dst,
+                func,
+                ref captures,
+            } if sites.closures.get(pc).copied().unwrap_or(false) => {
+                // A closure that needs nothing but its cell and its realm
+                // byte, in a realm whose closures' prototype is the
+                // recorded default (`vmfn_plain`, which the interpreter
+                // sets; the main realm of a single-realm run, or a created
+                // realm whose closures carry it in their realm byte),
+                // inline from the heap's free list when no incremental
+                // marking runs (as the x86-64 tier's `p_alloc_closure`);
+                // else the interpreter's op.
+                let owe = owed[pc];
+                let slow = a.new_label();
+                let done = a.new_label();
+                let single = a.new_label();
+                let go = a.new_label();
+                a.ldr(11, CTX, i64::from(l.realm));
+                a.ldrb(10, 11, i64::from(l.vmfn_plain));
+                a.cbz(10, slow);
+                a.ldrb(10, 11, i64::from(l.in_created));
+                a.cbz(10, single);
+                a.ldrb(10, 11, i64::from(l.vmfn_realm));
+                a.cbz(10, slow);
+                a.b(go);
+                a.bind(single);
+                a.ldrb(10, CTX, i64::from(l.main_realm));
+                a.cbz(10, slow);
+                a.bind(go);
+                if owe {
+                    // (`Realm::defer_vm_fn_prototype`'s terms: a default
+                    // `[[Prototype]]` for the closure's `prototype`.)
+                    a.ldr(10, 11, i64::from(l.default_proto));
+                    a.cmp_imm(10, -1); // `NO_PROTO`
+                    a.b_cond(Cond::Eq, slow);
+                }
+                a.ldrb(10, 11, i64::from(l.marking));
+                a.cbnz(10, slow);
+                // The free list's last slot: x2 = its index, x14 = it.
+                a.ldr(12, 11, i64::from(l.free_len));
+                a.cbz(12, slow);
+                a.sub_imm(12, 12, 1);
+                a.ldr(13, 11, i64::from(l.free_ptr));
+                a.add_shifted(13, 13, 12, Shift::Lsl, 2);
+                a.ldr_w(2, 13, 0);
+                a.str(12, 11, i64::from(l.free_len));
+                a.ldr(12, 11, i64::from(l.heap_allocs));
+                a.add_imm(12, 12, 1);
+                a.str(12, 11, i64::from(l.heap_allocs));
+                a.ldr(12, 11, i64::from(l.heap_ptr));
+                a.mov_imm(13, l.stride as u64);
+                a.mul(14, 2, 13);
+                a.add(14, 14, 12);
+                // `Cell::VmFunction`, field by field.
+                a.mov_imm(10, u64::from(l.vmfn_disc));
+                a.strb(10, 14, i64::from(l.off_cell_tag));
+                a.mov_imm(10, u64::from(func));
+                a.str_w(10, 14, i64::from(l.off_vmfn_func));
+                a.mov_imm(10, u64::from(owe));
+                a.strb(10, 14, i64::from(l.off_vmfn_owes_proto));
+                a.ldrb(10, 11, i64::from(l.vmfn_realm));
+                a.strb(10, 14, i64::from(l.off_vmfn_realm));
+                for (k, &w) in l.empty_vec.iter().enumerate() {
+                    a.mov_imm(10, w);
+                    a.str(10, 14, i64::from(l.off_vmfn_caps_vec) + 8 * k as i64);
+                }
+                a.mov_imm(10, captures.len() as u64);
+                a.strb(10, 14, i64::from(l.off_vmfn_caps_inline_len));
+                for (k, &c) in captures.iter().enumerate() {
+                    a.ldr(10, REGS, slot(c));
+                    a.str(10, 14, i64::from(l.off_vmfn_caps_inline) + 8 * k as i64);
+                }
+                a.mov_imm(10, NanBox::undefined().to_bits());
+                for k in captures.len()..crate::cell::CAPTURES_INLINE_CAP {
+                    a.str(10, 14, i64::from(l.off_vmfn_caps_inline) + 8 * k as i64);
+                }
+                // The slot: its generation stays; age 0, occupied.
+                a.strb(super::a64::ZR, 14, i64::from(l.off_slot_age));
+                a.mov_imm(10, u64::from(l.slot_occupied));
+                a.strb(10, 14, i64::from(l.off_slot_occ));
+                // x0 = NanBox::handle(generation << 32 | index).
+                a.ldrh(10, 14, i64::from(l.off_slot_gen));
+                a.mov_imm(0, NanBox::handle(0).to_bits());
+                a.orr(0, 0, 2);
+                a.add_shifted(0, 0, 10, Shift::Lsl, 32);
+                a.str(0, REGS, slot(dst));
+                if owe {
+                    // Owing its `prototype`: appended to the realm's list
+                    // in place while it has room, else by the helper.
+                    let push_slow = a.new_label();
+                    a.ldr(12, 11, i64::from(l.owed_len));
+                    a.ldr(13, 11, i64::from(l.owed_cap));
+                    a.cmp(12, 13);
+                    a.b_cond(Cond::Hs, push_slow);
+                    a.ldr(13, 11, i64::from(l.owed_ptr));
+                    a.mov_imm(10, 0x0000_ffff_ffff_ffff); // the raw handle
+                    a.and(10, 10, 0);
+                    a.add_shifted(13, 13, 12, Shift::Lsl, 3);
+                    a.str(10, 13, 0);
+                    a.add_imm(12, 12, 1);
+                    a.str(12, 11, i64::from(l.owed_len));
+                    a.b(done);
+                    a.bind(push_slow);
+                    a.mov(1, 0);
+                    a.mov(0, CTX);
+                    a.call_abs(h.owe_fn_proto);
+                }
+                a.b(done);
+                a.bind(slow);
+                exec_op(&mut a, pc);
+                if owe {
+                    exec_op(&mut a, pc + 1);
+                }
+                a.bind(done);
+            }
             Op::LoadConst { dst, value } => {
                 a.mov_imm(9, value.to_bits());
                 a.str(9, REGS, slot(dst));
@@ -2571,9 +2744,13 @@ fn native_shape(proto: &crate::nbvm::FnProto) -> Option<NativeShape> {
 impl super::JitProto {
     /// Compiles `proto` to the baseline generic body (see the module docs),
     /// or `None` when it is not [`eligible`] or its code does not encode.
+    /// `plain(func)`: whether function `func`'s closures need nothing at
+    /// creation but their cell (as for the x86-64 tier's
+    /// `compile_generic_closures`).
     pub(crate) fn compile_a64_baseline(
         proto: &crate::nbvm::FnProto,
         helpers: &super::GenericHelpers,
+        plain: &dyn Fn(u32) -> bool,
     ) -> Option<Self> {
         if !eligible(&proto.ops, proto.is_async, proto.is_generator) {
             return None;
@@ -2619,6 +2796,7 @@ impl super::JitProto {
             make_rest: helpers.make_rest as usize as u64,
             make_arguments: helpers.make_arguments as usize as u64,
             method_info: helpers.method_info as usize as u64,
+            owe_fn_proto: helpers.owe_fn_proto as usize as u64,
         };
         let jl = super::compute_jit_layout();
         let (heap_ptr, heap_len) = (jl.props.heap_ptr, jl.props.heap_len);
@@ -2671,8 +2849,31 @@ impl super::JitProto {
             hosted: helpers.call_layout.hosted,
             off_proto: jl.props.off_proto,
             rare_acc_len: jl.props.rare_acc_len,
+            in_created: helpers.call_layout.multi_realm,
+            vmfn_plain: helpers.call_layout.vmfn_plain,
+            vmfn_realm: jl.props.vmfn_realm,
+            free_ptr: jl.props.free_ptr,
+            free_len: jl.props.free_len,
+            heap_allocs: jl.props.heap_allocs,
+            owed_ptr: jl.props.owed_ptr,
+            owed_len: jl.props.owed_len,
+            owed_cap: jl.props.owed_cap,
+            default_proto: jl.props.default_proto,
+            main_realm: helpers.call_layout.main_realm,
+            off_slot_gen: jl.off_slot_gen,
+            off_slot_occ: jl.off_slot_occ,
+            slot_occupied: jl.slot_occupied_disc,
+            off_vmfn_owes_proto: jl.props.off_vmfn_owes_proto,
+            off_vmfn_realm: jl.props.off_vmfn_realm,
+            off_vmfn_caps_vec: jl.props.off_vmfn_caps_vec,
+            empty_vec: jl.arr_empty_vec,
         };
-        let sites = alloc::boxed::Box::new(Sites::for_ops(&bytecode));
+        let mut sites = alloc::boxed::Box::new(Sites::for_ops(&bytecode));
+        // (As the x86-64 tier's `inline_closures`.)
+        for (c, op) in sites.closures.iter_mut().zip(bytecode.iter()) {
+            *c = matches!(op, Op::MakeClosure { func, captures, .. }
+                if captures.len() <= crate::cell::CAPTURES_INLINE_CAP && plain(*func));
+        }
         let native = native_shape(proto);
         let (code, native_at) = compile(
             &bytecode,
@@ -2753,6 +2954,7 @@ mod tests {
         make_rest: 0x1_b000,
         make_arguments: 0x1_c000,
         method_info: 0x1_d000,
+        owe_fn_proto: 0x1_e000,
     };
 
     const L: Layout = Layout {
@@ -2804,6 +3006,24 @@ mod tests {
         hosted: 88,
         off_proto: 32,
         rare_acc_len: 8,
+        in_created: 96,
+        vmfn_plain: 97,
+        vmfn_realm: 98,
+        free_ptr: 104,
+        free_len: 112,
+        heap_allocs: 120,
+        owed_ptr: 128,
+        owed_len: 136,
+        owed_cap: 144,
+        default_proto: 152,
+        main_realm: 99,
+        off_slot_gen: 64,
+        off_slot_occ: 62,
+        slot_occupied: 1,
+        off_vmfn_owes_proto: 13,
+        off_vmfn_realm: 14,
+        off_vmfn_caps_vec: 40,
+        empty_vec: [8, 0, 0],
     };
 
     #[test]
