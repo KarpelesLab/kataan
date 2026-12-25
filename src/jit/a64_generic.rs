@@ -33,7 +33,10 @@
 //! inline, and a `DataView` accessor reads or writes the view its site's
 //! memo names in place (`a64_dv`); `a.map(f)`, `a.forEach(f)`, … on a
 //! plain array under its site's proof of the built-in runs straight
-//! through `jit_helper_hof_call` (`array_hof::run`). A call whose method was read before its arguments
+//! through `jit_helper_hof_call` (`array_hof::run`); a static built-in
+//! (`Array.isArray`, `Object.hasOwn`, `o.hasOwnProperty`, the `Number`
+//! predicates, …) its site proves is computed directly (`a64_direct`). A
+//! call whose method was read before its arguments
 //! (`CallWithMethod`) takes the same `Map`/`Set` and string paths when that
 //! method is the built-in its site's proof found, and that read itself of
 //! `push` / `pop` / `shift` on a plain array is the proved built-in with no
@@ -168,6 +171,14 @@ pub(crate) struct Helpers {
     /// `jit_helper_hof_call(ctx, regs, n_regs, op, _, code) -> 0 | 1 |
     /// throw`: an array higher-order built-in's direct run (`array_hof`).
     pub hof_call: u64,
+    /// `jit_helper_direct_fill(ctx, recv, site, kind) -> 0`,
+    /// `jit_helper_direct_call(ctx, kind, a0, a1) -> bits | throw` and
+    /// `jit_helper_direct_has_own(ctx, o, k, site) -> bits | throw`: a
+    /// direct static built-in call's memo refill and its pure helpers
+    /// (`a64_direct`).
+    pub direct_fill: u64,
+    pub direct_call: u64,
+    pub direct_has_own: u64,
 }
 
 /// The heap layout the inline property read walks (every offset from the
@@ -292,6 +303,10 @@ pub(crate) struct Layout {
     pub off_arr_cap: i32,
     /// A `Map`/`Set` cell's tag (`coll::CollLayout`).
     pub coll_disc: u8,
+    /// A built-in function cell's tag and the slot-relative offset of its
+    /// native id (a `u16`; `a64_direct`'s `o.hasOwnProperty` guard).
+    pub native_disc: u8,
+    pub off_native_id: i32,
     /// The inline `Map`/`Set` calls' layout (`None`: the helpers).
     pub coll: Option<super::a64_coll::CollA64>,
     /// The string fast paths' layout (`None`: the general paths).
@@ -1885,11 +1900,21 @@ pub(crate) fn compile(
                     // the call it is for): through the method site's chain
                     // cache, which its helper fills, as at a `CallMethod`
                     // site (in a hosted run, as there).
+                    // A built-in function receiver's own method
+                    // (`Array.isArray`) first: the site's `NativeOwn` memo
+                    // of it, in one realm (as x86-64's read).
                     let (m, _) = sites.methods.get(next_method)?;
                     let found = a.new_label();
+                    let chain = a.new_label();
                     a.bind(ways);
                     a.ldrb(10, CTX, i64::from(l.hosted));
                     a.cbz(10, miss);
+                    a.ldr(11, CTX, i64::from(l.realm));
+                    a.ldrb(10, 11, i64::from(l.in_created));
+                    a.cbnz(10, chain);
+                    super::a64_direct::native_own_hit(&mut a, obj, m.get() as u64, chain);
+                    a.b(got);
+                    a.bind(chain);
                     a.ldr(9, REGS, slot(obj));
                     walk(&mut a, miss);
                     chain_ways(&mut a, m.get() as u64, (found, miss, miss));
@@ -2012,6 +2037,31 @@ pub(crate) fn compile(
                     a.b_cond(Cond::Ne, call);
                     super::a64_math::emit(&mut a, f, (args, dst), (call, after));
                     a.bind(call);
+                }
+                if let Some(kind) = super::direct_call::kind_of(key, args.len()) {
+                    // `Array.isArray(xs[i])`, …: the static built-in the call
+                    // site's helper last served, computed directly
+                    // (`a64_direct`).
+                    let (body, with_recv) = super::direct_call::body_kind(kind);
+                    let mut argv: Vec<crate::nbvm::Reg> = Vec::with_capacity(args.len() + 1);
+                    if with_recv {
+                        argv.push(recv);
+                    }
+                    argv.extend_from_slice(args);
+                    super::a64_direct::emit_got(
+                        &mut a,
+                        (l, h),
+                        &super::a64_direct::Call {
+                            guard: kind,
+                            kind: body,
+                            dst,
+                            recv,
+                            args: &argv,
+                        },
+                        (callee, site),
+                        after,
+                        &walk,
+                    );
                 }
                 // `m.get(a[i])`, `m.set(k, m.get(k) + 1)`, … (the method
                 // read before the arguments): when that method is the very
@@ -2436,6 +2486,35 @@ pub(crate) fn compile(
                     a.mov_imm(3, 0);
                     a.call_abs(h.str_proof);
                     a.bind(other);
+                }
+                if let Some(kind) = super::direct_call::kind_of(key, args.len()) {
+                    // `Array.isArray(x)`, `Object.hasOwn(o, k)`,
+                    // `o.hasOwnProperty(k)`, …: a static built-in (or that
+                    // prototype method) the site proves, computed directly
+                    // (`a64_direct`).
+                    let (body, with_recv) = super::direct_call::body_kind(kind);
+                    let mut argv: Vec<crate::nbvm::Reg> = Vec::with_capacity(args.len() + 1);
+                    if with_recv {
+                        argv.push(recv);
+                    }
+                    argv.extend_from_slice(args);
+                    super::a64_direct::emit_site(
+                        &mut a,
+                        (l, h),
+                        &super::a64_direct::Call {
+                            guard: kind,
+                            kind: body,
+                            dst,
+                            recv,
+                            args: &argv,
+                        },
+                        ms,
+                        after,
+                        &super::a64_direct::Body {
+                            walk: &walk,
+                            chain: &chain_ways,
+                        },
+                    );
                 }
                 let other_recv = a.new_label();
                 let interp_call = a.new_label();
@@ -3914,6 +3993,9 @@ impl super::JitProto {
             lit_string: helpers.lit_string as usize as u64,
             math_memo: helpers.math_memo as usize as u64,
             hof_call: helpers.hof_call as usize as u64,
+            direct_fill: helpers.direct_fill as usize as u64,
+            direct_call: helpers.direct_call as usize as u64,
+            direct_has_own: helpers.direct_has_own as usize as u64,
         };
         let jl = super::compute_jit_layout();
         let (heap_ptr, heap_len) = (jl.props.heap_ptr, jl.props.heap_len);
@@ -3991,6 +4073,8 @@ impl super::JitProto {
             off_arr_proto_set: jl.off_arr_proto_set,
             off_arr_cap: jl.off_arr_cap,
             coll_disc: super::coll::coll_layout().disc(),
+            native_disc: jl.props.native_disc,
+            off_native_id: jl.props.off_native_id,
             coll: super::a64_coll::CollA64::probe(),
             str: Some(super::a64_str::StrA64::probe(
                 helpers.call_layout.str_special,
@@ -4091,6 +4175,9 @@ mod tests {
         lit_string: 0x2_5000,
         math_memo: 0x2_6000,
         hof_call: 0x2_7000,
+        direct_fill: 0x2_8000,
+        direct_call: 0x2_9000,
+        direct_has_own: 0x2_a000,
     };
 
     const L: Layout = Layout {
@@ -4167,6 +4254,8 @@ mod tests {
         off_arr_proto_set: 4,
         off_arr_cap: 56,
         coll_disc: 6,
+        native_disc: 7,
+        off_native_id: 8,
         coll: None,
         str: None,
     };

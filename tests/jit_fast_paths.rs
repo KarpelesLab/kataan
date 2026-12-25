@@ -1,6 +1,6 @@
 //! Differential tests of the generic tier's fast paths for method calls,
 //! closure creation, array `push`/`pop`/`shift`/elements/`length`, `Map`/`Set`
-//! and string methods, `Math` functions, the array higher-order built-ins (the aarch64 baseline body's inline paths, and the x86-64
+//! and string methods, `Math` functions, the array higher-order and static built-ins (the aarch64 baseline body's inline paths, and the x86-64
 //! tier's): each program prints what node prints, under the interpreter
 //! (`KATAAN_JIT=0`), the default tiering, an eager JIT, an eager JIT taking
 //! forced deoptimization exits, and with frequent verified collections.
@@ -1363,5 +1363,137 @@ log.push(dp);
 console.log(log.join('|'));
 "#;
     let want = "1032846|1,2,3,40,9;[10,20,null,null];5;3;1,2,3,40,9|3,5,false,5,1,9,3|4,5,true,5,3,1P35,4|5500|at22|TypeError,mTypeError,TypeError,mTypeError,TypeError,mTypeError,TypeError,mTypeError,TypeError,mTypeError,TypeError,mTypeError,|3926743|true,true,2,4,6,2,false,3,3|500|a199,b199;2,4,6;5|11994000|18|4050\n";
+    same_everywhere(source, want);
+}
+
+/// Direct calls of static built-ins (`Array.isArray`, the `Number`
+/// predicates, `Object.hasOwn`, `o.hasOwnProperty`, `String.fromCharCode`,
+/// `Object.getPrototypeOf`, `Object.is`), with the method read at the call
+/// and before the arguments: every kind of input (arrays, array subclasses,
+/// proxies, revoked proxies, functions, primitives, BigInts, Symbols, edge
+/// Numbers); `Object.hasOwn` on proxies (whose trap runs), strings, String
+/// objects, arrays, symbols and objects whose shape and accessors change at
+/// one site; `hasOwnProperty` shadowed on the object, replaced on
+/// `Object.prototype` and on a class; the built-ins replaced, deleted and
+/// restored mid-loop, and replaced by the Number `0` after a prototype
+/// change (a memo whose empty proof was `0` took that for the built-in);
+/// another realm's built-ins.
+#[test]
+fn static_builtins() {
+    let source = r#"
+const log = [];
+const trap = [];
+// Every built-in on every kind of input, at a CallMethod site and with the method read first (CallWithMethod).
+const id = (x) => x;
+const px = new Proxy([1], {});
+const pxo = new Proxy({ a: 1 }, { has() { return true; }, getOwnPropertyDescriptor(t, k) { trap.push(String(k)); return Reflect.getOwnPropertyDescriptor(t, k); } });
+const vals = [[], [1, 2], {}, { a: 1 }, px, pxo, function () {}, () => 1, 'str', '', 0, -0, 1.5, 2 ** 53, 2 ** 53 - 1, -(2 ** 53 - 1), 2 ** 52 + 0.5, 1e300, NaN, Infinity, -Infinity, null, undefined, true, 7n, Symbol.iterator, new Date(0), /x/, new Map(), Object.create(null), new (class extends Array {})()];
+function preds(v) {
+  return [Array.isArray(v), Number.isInteger(v), Number.isSafeInteger(v), Number.isFinite(v), Number.isNaN(v), Array.isArray(id(v)), Number.isInteger(id(v)), Number.isNaN(id(v))].map((b) => (b ? 1 : 0)).join('');
+}
+let pr = '';
+for (let r = 0; r < 300; r++) { const s = vals.map(preds).join(','); if (r === 299) pr = s; }
+log.push(pr);
+// Object.is of every pair.
+function same(a, b) { return Object.is(a, b) ? 1 : 0; }
+function same2(a, b) { return Object.is(id(a), b) ? 1 : 0; }
+let si = '';
+const isv = [0, -0, NaN, 0 / 0, -NaN, 1, '1', 'a', 'a' + '', 1n, 1n, null, undefined, vals[0], vals[0], Infinity];
+for (let r = 0; r < 50; r++) { let s = ''; for (const a of isv) for (const b of isv) s += '' + same(a, b) + same2(a, b); if (r === 49) si = s; }
+log.push(si);
+// Object.hasOwn and hasOwnProperty: own, inherited, accessors, arrays, strings, proxies, symbols, numbers as keys, objects whose shape changes.
+const sym = Symbol('k');
+const base = { inh: 1 };
+const objs = [{ a: 1 }, Object.create(base), { get a() { return 1; } }, [1, 2], 'abc', new String('xy'), pxo, { [sym]: 1 }, { 1: 'one' }, Object.create(null)];
+const keys = ['a', 'inh', '0', 1, 'length', sym, 'x', 'toString'];
+let ho = '';
+for (let r = 0; r < 100; r++) {
+  let s = '';
+  for (const o of objs) for (const k of keys) { try { s += Object.hasOwn(o, k) ? 1 : 0; } catch (e) { s += 'E'; } try { s += Object.prototype.hasOwnProperty.call(o, k) ? 1 : 0; } catch (e) { s += 'F'; } }
+  if (r === 99) ho = s;
+}
+log.push(ho, trap.length);
+let hn = '';
+for (const k of [undefined, null]) { try { Object.hasOwn(k, 'a'); } catch (e) { hn += e.constructor.name; } }
+log.push(hn);
+// One site, one shape, then the shape changes (a property added, deleted, the key's answer changes).
+function has(o, k) { return Object.hasOwn(o, k); }
+function hop(o, k) { return o.hasOwnProperty(k); }
+let sc = 0;
+const o1 = { a: 1, b: 2 };
+for (let i = 0; i < 3000; i++) {
+  if (i === 1000) delete o1.a;
+  if (i === 1500) o1.a = 5;
+  if (i === 2000) Object.defineProperty(o1, 'c', { get() { return 1; }, configurable: true });
+  if (i === 2500) delete o1.c;
+  sc += has(o1, 'a') * 1 + has(o1, 'c') * 10 + hop(o1, 'a') * 100 + hop(o1, 'b') * 1000;
+}
+log.push(sc);
+// hasOwnProperty shadowed on the object, replaced on Object.prototype, and on a class prototype.
+let sh = '';
+const o2 = { a: 1 };
+for (let i = 0; i < 2000; i++) {
+  if (i === 500) o2.hasOwnProperty = () => 'own';
+  if (i === 700) delete o2.hasOwnProperty;
+  const orig = Object.prototype.hasOwnProperty;
+  if (i === 1000) Object.prototype.hasOwnProperty = function (k) { return 'patched' + k; };
+  if (i === 1200) Object.prototype.hasOwnProperty = orig;
+  const r = hop(o2, 'a');
+  if (i === 600 || i === 800 || i === 1100 || i === 1999) sh += r + ',';
+}
+class K { hasOwnProperty() { return 'K'; } }
+sh += hop(new K(), 'x') + ',';
+try { hop(Object.create(null), 'a'); } catch (e) { sh += e.constructor.name; }
+log.push(sh);
+// The static built-ins replaced, deleted and restored mid-loop, and replaced by a non-function after a prototype change.
+function many(i, v) { return [Array.isArray(v), Number.isInteger(i), Object.hasOwn({ q: 1 }, 'q'), Object.getPrototypeOf(v) === Array.prototype, Object.is(i, i), String.fromCharCode(65 + (i % 26))].map(String).join(''); }
+let rp = '';
+const saved = { isArray: Array.isArray, isInteger: Number.isInteger, hasOwn: Object.hasOwn, is: Object.is, gp: Object.getPrototypeOf, fcc: String.fromCharCode };
+for (let i = 0; i < 3000; i++) {
+  if (i === 1000) { Array.isArray = () => 'A'; Number.isInteger = () => 'I'; Object.hasOwn = () => 'H'; Object.is = () => 'S'; Object.getPrototypeOf = () => 'P'; String.fromCharCode = () => 'C'; }
+  if (i === 1200) { Array.isArray = saved.isArray; Number.isInteger = saved.isInteger; Object.hasOwn = saved.hasOwn; Object.is = saved.is; Object.getPrototypeOf = saved.gp; String.fromCharCode = saved.fcc; }
+  if (i === 1500) delete Array.isArray;
+  if (i === 1600) Array.isArray = saved.isArray;
+  let r;
+  try { r = many(i, i & 1 ? [] : {}); } catch (e) { r = e.constructor.name; }
+  if (i % 250 === 0 || i === 1100 || i === 1550) rp += r + ';';
+}
+log.push(rp);
+let z = '';
+for (const [obj, k] of [[Array, 'isArray'], [Number, 'isInteger'], [Object, 'hasOwn'], [Object, 'is']]) {
+  const f = new Function('o', 'x', 'return o.' + k + '(x, x);');
+  for (let i = 0; i < 2000; i++) f(obj, []);
+  const keep = obj[k];
+  obj[k] = 0;
+  Array.prototype['zz' + k] = 1;
+  try { z += String(f(obj, [])); } catch (e) { z += e.constructor.name; }
+  try { z += String(f(obj, [])); } catch (e) { z += e.constructor.name; }
+  obj[k] = keep;
+  delete Array.prototype['zz' + k];
+}
+log.push(z);
+// String.fromCharCode and getPrototypeOf on edge inputs.
+let fc = '';
+const units = [65, 65.9, -1, 255, 256, 65535, 65536 + 66, NaN, '67', 0x1f600, 233];
+for (let r = 0; r < 100; r++) { let s = ''; for (const u of units) s += String.fromCharCode(u).charCodeAt(0) + ':'; if (r === 99) fc = s; }
+log.push(fc);
+let gp = '';
+const gps = [{}, [], Object.create(null), function () {}, 'a', 5, true, Object.create({ tag: 'p' }), new Proxy({}, { getPrototypeOf() { return Array.prototype; } })];
+for (let r = 0; r < 100; r++) { let s = ''; for (const g of gps) { const p = Object.getPrototypeOf(g); s += (p === null ? 'n' : p === Object.prototype ? 'O' : p === Array.prototype ? 'A' : p === Function.prototype ? 'F' : p === String.prototype ? 'S' : p.tag || '?'); } if (r === 99) gp = s; }
+try { Object.getPrototypeOf(undefined); } catch (e) { gp += e.constructor.name; }
+log.push(gp);
+// A revoked proxy.
+const rv = Proxy.revocable([], {});
+rv.revoke();
+let rr = '';
+for (let i = 0; i < 300; i++) { try { Array.isArray(rv.proxy); } catch (e) { if (i === 299) rr = e.constructor.name; } }
+log.push(rr);
+// A vm context's built-ins.
+const vm = require('vm');
+const cf = vm.runInContext('(function (n) { let s = 0; const o = { a: 1 }; for (let i = 0; i < n; i++) { if (Array.isArray([i])) s++; if (Object.hasOwn(o, "a")) s++; if (o.hasOwnProperty("a")) s++; if (Number.isInteger(i / 2)) s++; s += String.fromCharCode(65).length; } return s; })', vm.createContext({}));
+log.push(cf(2000), cf(3), Array.isArray(vm.runInContext('[]', vm.createContext({}))));
+console.log(log.join('|'));
+"#;
+    let want = "10000100,10000100,00000000,00000000,10000100,00000000,00000000,00000000,00000000,00000000,01110010,01110010,00010000,01010010,01110010,01110010,01110010,01010010,00001001,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,10000100|11000000000000000000000000000000001100000000000000000000000000000000111111000000000000000000000000001111110000000000000000000000000011111100000000000000000000000000000000110000000000000000000000000000000011000000000000000000000000000000001111000000000000000000000000000011110000000000000000000000000000000011110000000000000000000000000000111100000000000000000000000000000000110000000000000000000000000000000011000000000000000000000000000000001111000000000000000000000000000011110000000000000000000000000000000011|1100000000000000000000000000000011000000000000000000111111000000000011111100000000001111110000001100000000000000000000000011000000000011000000000000000000000000|1600|TypeErrorTypeError|3257500|own,true,patcheda,patcheda,K,TypeError|falsetruetruefalsetrueA;falsetruetruefalsetrueQ;falsetruetruefalsetrueG;falsetruetruefalsetrueW;AIHfalseSC;AIHfalseSC;falsetruetruefalsetrueC;TypeError;TypeError;falsetruetruefalsetrueI;falsetruetruefalsetrueY;falsetruetruefalsetrueO;falsetruetruefalsetrueE;falsetruetruefalsetrueU;|TypeErrorTypeErrorTypeErrorTypeErrorTypeErrorTypeErrorTypeErrorTypeError|65:65:65535:255:256:65535:66:0:67:62976:233:|OAnFS??pATypeError|TypeError|9000|14|true\n";
     same_everywhere(source, want);
 }

@@ -712,8 +712,10 @@ struct NativeOwn {
     tries: u32,
     /// A direct built-in call site's proof (`super::direct_call`): the bits
     /// of the method value at `value` when it was proved, under this memo's
-    /// stamp, to be the built-in the site's key names; `0` (no handle's
-    /// bits): none. Every refill of the memo empties it.
+    /// stamp, to be the built-in the site's key names; `u64::MAX` (no
+    /// value's bits: `0` would be the Number `+0`'s, which a slot can hold
+    /// once its built-in is replaced): none. Every refill of the memo
+    /// empties it.
     direct: u64,
 }
 
@@ -839,7 +841,7 @@ impl MethodSite {
                 value: 0,
                 fills: 0,
                 tries: 0,
-                direct: 0,
+                direct: u64::MAX,
             },
             own_key: OwnKeyMemo {
                 shape: 0,
@@ -1120,7 +1122,7 @@ impl MethodSite {
             value: ptr as u64,
             fills,
             tries: self.native_own.tries,
-            direct: 0,
+            direct: u64::MAX,
         };
     }
 
@@ -1172,6 +1174,20 @@ impl MethodSite {
     ) {
         self.native_own.tries = self.native_own.tries.saturating_add(1);
         self.fill(realm, recv);
+    }
+
+    /// The offsets, from a site, of its [`NativeOwn`] memo's receiver,
+    /// stamp and value-slot address words (the aarch64 direct calls,
+    /// `super::a64_direct`).
+    pub(crate) fn native_own_offsets() -> [i32; 3] {
+        use core::mem::offset_of;
+        let own = offset_of!(MethodSite, native_own);
+        let i = |v: usize| i32::try_from(own + v).expect("site offset fits in i32");
+        [
+            i(offset_of!(NativeOwn, recv)),
+            i(offset_of!(NativeOwn, stamp)),
+            i(offset_of!(NativeOwn, value)),
+        ]
     }
 
     /// The offsets, from a site, of its [`NativeOwn`] memo's `direct` proof
