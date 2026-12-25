@@ -50,6 +50,8 @@ mod a64_coll;
 mod a64_generic;
 mod a64_numeric;
 #[cfg(all(feature = "alloc", jit_native))]
+mod a64_str;
+#[cfg(all(feature = "alloc", jit_native))]
 mod arr_push;
 #[cfg(all(feature = "alloc", jit_native))]
 mod bool_thread;

@@ -21,7 +21,12 @@
 //! `pop()` under its site's proof of the built-in (`arr_push`); a
 //! `Map`/`Set` method call is served with no call when it can (`a64_coll`:
 //! a scan or hash probe, an in-place update or append) and goes to its lean
-//! helper (`jit_helper_coll_call`) otherwise. Their
+//! helper (`jit_helper_coll_call`) otherwise; a `String.prototype` method
+//! on a plain string goes straight to its built-in (`a64_str`: no call at
+//! all for `charCodeAt` on an ASCII string), a string's memoized `.length`
+//! is read inline, a string literal is a load of its word in the body's
+//! `LitCells`, and a `PlainPrims` guard decides its non-string operands
+//! inline. Their
 //! misses and property writes call the x86-64 tier's runtime helpers (each
 //! site with its own caches, [`Sites`]); every other op is the interpreter's own, run on the same
 //! register file by `jit_helper_exec_op`. So the body has the interpreter's
@@ -139,6 +144,12 @@ pub(crate) struct Helpers {
     /// (`a64_coll`), which run no code.
     pub coll_lookup: u64,
     pub coll_write: u64,
+    /// `jit_helper_str_call(ctx, regs, n_regs, op, site, code) -> 0 | throw
+    /// | decline`: a direct `String.prototype` method call (`a64_str`).
+    pub str_call: u64,
+    /// `jit_helper_lit_string(ctx, regs, n_regs, op, cells, index) -> 0`: a
+    /// string literal's first evaluation, which fills its word.
+    pub lit_string: u64,
 }
 
 /// The heap layout the inline property read walks (every offset from the
@@ -265,12 +276,13 @@ pub(crate) struct Layout {
     pub coll_disc: u8,
     /// The inline `Map`/`Set` calls' layout (`None`: the helpers).
     pub coll: Option<super::a64_coll::CollA64>,
+    /// The string fast paths' layout (`None`: the general paths).
+    pub str: Option<super::a64_str::StrA64>,
 }
 
 /// The per-site state a body's code points into: one `PropertyCache` per
 /// property op ([`cache_sites`]), owned by the `JitProto` alongside the
 /// code (the vector is never resized, so the addresses stay put).
-#[derive(Default)]
 pub(crate) struct Sites {
     pub caches: Vec<core::cell::UnsafeCell<crate::ic::PropertyCache>>,
     /// One `[epoch, binding address]` pair per global binding op: the
@@ -293,6 +305,11 @@ pub(crate) struct Sites {
     /// when `jit_method_info` found no VM closure to enter: a built-in
     /// method such as `Math.sqrt`, whose lookup would miss every time).
     pub call_skips: Vec<core::cell::UnsafeCell<u8>>,
+    /// One word per literal site (`jit::lit_site`: a string literal, ...),
+    /// in op order: the literal's cell once evaluated (`0` before), which
+    /// the code loads (`crate::realm::LitCells`, GC roots while the body
+    /// lives).
+    pub lits: alloc::rc::Rc<crate::realm::LitCells>,
     /// Per op: whether it is a `MakeClosure` whose closure is allocated
     /// inline (a function whose closure needs nothing at creation but its
     /// cell, with at most `CAPTURES_INLINE_CAP` captures; all `false` by
@@ -341,8 +358,10 @@ impl Sites {
             .filter(|op| call_op(op))
             .map(|_| core::cell::UnsafeCell::new(super::CallSite::new()))
             .collect();
+        let n_lits = ops.iter().filter(|op| super::lit_site(op)).count();
         Self {
             caches,
+            lits: alloc::rc::Rc::new(crate::realm::LitCells::new(n_lits)),
             calls,
             call_methods,
             call_skips,
@@ -713,6 +732,25 @@ pub(crate) fn compile(
     let mut next_method = 0usize;
     let mut next_call = 0usize;
     let mut next_cmethod = 0usize;
+    // Each literal site's word in `sites.lits`, by pc.
+    let lit_word: Vec<Option<usize>> = {
+        let mut k = 0;
+        ops.iter()
+            .map(|op| {
+                super::lit_site(op).then(|| {
+                    k += 1;
+                    k - 1
+                })
+            })
+            .collect()
+    };
+    // The direct string calls that hand a lending literal back
+    // (`a64_str::lent`).
+    let str_lent = if l.str.is_some() {
+        super::a64_str::lent(ops, entries)
+    } else {
+        Vec::new()
+    };
     let hole_bits = NanBox::hole().to_bits();
     // `x14` = the arena slot of the heap handle in `x9`, else to `miss`.
     // Clobbers `x10..x13`, `x15`.
@@ -1722,6 +1760,28 @@ pub(crate) fn compile(
                     a.call_abs(h.str_proof);
                     a.bind(call);
                 }
+                if let (Some(s), Some(code)) =
+                    (l.str.as_ref(), super::a64_str::call_code(key, args))
+                {
+                    // `s.slice(a, b)`, `s.charCodeAt(i)`, …: a
+                    // `String.prototype` method on a plain string cell
+                    // under the site's proof of the built-in (`a64_str`).
+                    let lent = if str_lent.get(pc) == Some(&true) {
+                        crate::nbvm::native_call::STR_CALL_LENT
+                    } else {
+                        0
+                    };
+                    super::a64_str::emit_call(
+                        &mut a,
+                        (l, s, h),
+                        (op, n_regs),
+                        (recv, args, dst),
+                        (key, code | lent),
+                        ms,
+                        (after, thrown),
+                        &walk,
+                    );
+                }
                 let other_recv = a.new_label();
                 let interp_call = a.new_label();
                 let skip = sites.call_skips.get(next_cmethod - 1)?.get() as u64;
@@ -1925,6 +1985,73 @@ pub(crate) fn compile(
                 a.call_abs(h.call_method);
                 a.cbnz(0, thrown);
                 a.bind(after);
+            }
+            Op::PlainPrims { dst, ref regs } if l.str.is_some() => {
+                // `true` when no checked register holds a heap value;
+                // `false` at the first that is no string cell (an object, a
+                // BigInt, a Symbol: `plain_prim` is false for it); a string
+                // cell is the interpreter's (as the x86-64 tier's).
+                let slow = a.new_label();
+                let done = a.new_label();
+                let not_plain = a.new_label();
+                let mut seen: Vec<u16> = Vec::new();
+                let mut heaps = Vec::new();
+                for &r in regs {
+                    if seen.contains(&r) {
+                        continue;
+                    }
+                    seen.push(r);
+                    let heap = a.new_label();
+                    a.ldr(9, REGS, slot(r));
+                    a.mov_imm(10, NanBox::handle(0).to_bits());
+                    a.cmp(9, 10);
+                    a.b_cond(Cond::Hs, heap);
+                    heaps.push(heap);
+                }
+                a.mov_imm(9, true_bits);
+                a.str(9, REGS, slot(dst));
+                a.b(done);
+                let str_disc = l.str.as_ref().map_or(0, |s| s.cell_str_disc);
+                for heap in heaps {
+                    // (x9: the register's bits, as its test left them.)
+                    a.bind(heap);
+                    walk(&mut a, slow);
+                    a.ldrb(10, 14, i64::from(l.off_cell_tag));
+                    a.cmp_imm(10, i64::from(str_disc));
+                    a.b_cond(Cond::Ne, not_plain);
+                    a.b(slow);
+                }
+                a.bind(not_plain);
+                a.mov_imm(9, false_bits);
+                a.str(9, REGS, slot(dst));
+                a.b(done);
+                a.bind(slow);
+                exec_op(&mut a, pc);
+                a.bind(done);
+            }
+            Op::NewString { dst, .. } | Op::NewBigInt { dst, .. }
+                if lit_word.get(pc).copied().flatten().is_some() =>
+            {
+                // A literal: the cell its word holds, one load; the first
+                // evaluation (or the first after a compaction emptied the
+                // word) fills it out of line (`jit_helper_lit_string`).
+                let i = lit_word.get(pc).copied().flatten()?;
+                let slow = a.new_label();
+                let done = a.new_label();
+                a.mov_imm(10, sites.lits.word_addr(i));
+                a.ldr(9, 10, 0);
+                a.cbz(9, slow);
+                a.str(9, REGS, slot(dst));
+                a.b(done);
+                a.bind(slow);
+                a.mov(0, CTX);
+                a.mov(1, REGS);
+                a.mov_imm(2, n_regs as u64);
+                a.mov_imm(3, core::ptr::from_ref(op) as u64);
+                a.mov_imm(4, alloc::rc::Rc::as_ptr(&sites.lits) as u64);
+                a.mov_imm(5, i as u64);
+                a.call_abs(h.lit_string);
+                a.bind(done);
             }
             Op::CheckTdz { src } => {
                 // Nothing unless the binding is still uninitialized (then the
@@ -2177,6 +2304,10 @@ pub(crate) fn compile(
                 a.str_d(0, REGS, slot(dst));
                 a.b(done);
                 a.bind(not_array);
+                // A string's memoized `.length` (`a64_str::len`).
+                if let Some(s) = &l.str {
+                    super::a64_str::len(&mut a, l, s, (miss, got));
+                }
                 // A typed array's `.length`.
                 if let Some(t) = &l.typed {
                     typed_len(&mut a, t, miss);
@@ -3172,6 +3303,8 @@ impl super::JitProto {
             coll_call: helpers.coll_call as usize as u64,
             coll_lookup: helpers.coll_lookup as usize as u64,
             coll_write: helpers.coll_write as usize as u64,
+            str_call: helpers.str_call as usize as u64,
+            lit_string: helpers.lit_string as usize as u64,
         };
         let jl = super::compute_jit_layout();
         let (heap_ptr, heap_len) = (jl.props.heap_ptr, jl.props.heap_len);
@@ -3250,6 +3383,9 @@ impl super::JitProto {
             off_arr_cap: jl.off_arr_cap,
             coll_disc: super::coll::coll_layout().disc(),
             coll: super::a64_coll::CollA64::probe(),
+            str: Some(super::a64_str::StrA64::probe(
+                helpers.call_layout.str_special,
+            )),
         };
         let mut sites = alloc::boxed::Box::new(Sites::for_ops(&bytecode));
         // (As the x86-64 tier's `inline_closures`.)
@@ -3342,6 +3478,8 @@ mod tests {
         coll_call: 0x2_1000,
         coll_lookup: 0x2_2000,
         coll_write: 0x2_3000,
+        str_call: 0x2_4000,
+        lit_string: 0x2_5000,
     };
 
     const L: Layout = Layout {
@@ -3419,6 +3557,7 @@ mod tests {
         off_arr_cap: 56,
         coll_disc: 6,
         coll: None,
+        str: None,
     };
 
     #[test]

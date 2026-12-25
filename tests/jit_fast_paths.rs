@@ -1,5 +1,5 @@
 //! Differential tests of the generic tier's fast paths for method calls,
-//! closure creation, array `push`/`pop`/elements/`length` and `Map`/`Set`
+//! closure creation, array `push`/`pop`/elements/`length`, `Map`/`Set` and string
 //! methods (the aarch64 baseline body's inline paths, and the x86-64
 //! tier's): each program prints what node prints, under the interpreter
 //! (`KATAAN_JIT=0`), the default tiering, an eager JIT, an eager JIT taking
@@ -509,5 +509,92 @@ fn binding_cells() {
     console.log(log.join('|'));
 "#;
     let want = "4498500|17|2999|5000,4999,x5000|19950|11899000|501500|ReferenceError|8997000\n";
+    same_everywhere(source, want);
+}
+
+/// String methods: `charCodeAt` on ASCII leaves, short and append-built
+/// strings, ropes, non-ASCII text and lone surrogates; indices negative,
+/// fractional, NaN, infinite, huge or not Numbers; the direct calls of
+/// `charAt`, `at`, `codePointAt`, `slice`, `indexOf`, ... and `length`;
+/// String objects and other receivers at one site; `String.prototype`
+/// methods replaced, shadowed by accessors and restored mid-loop; throwing
+/// calls; regexp literals' `replace` / `match` / `split`; and a `vm`
+/// context's own `String.prototype`.
+#[test]
+fn string_methods() {
+    let source = r#"
+    const log = [];
+    // charCodeAt over ASCII leaves, short strings, append-built strings, surrogates, ropes.
+    function codes(s, n) { let t = 0; for (let i = 0; i < n; i++) t += s.charCodeAt(i % (s.length + 2)) || 0; return t; }
+    let built = '';
+    for (let i = 0; i < 200; i++) built += String.fromCharCode(97 + (i % 26));
+    const rope = 'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(3) + 'tail of a rope'.repeat(4);
+    log.push(codes('hello world', 3000), codes('a much longer leaf string than any node holds', 3000), codes(built, 3000), codes(rope, 3000));
+    log.push(codes('h\u00e9llo w\u00f6rld', 3000), codes('emoji \u{1F600} and \ud800 lone', 3000), codes('', 100));
+    // Indices: negative, fractional, NaN, Infinity, huge, strings, objects with valueOf, missing.
+    const idx = [-1, -0.5, 0.9, 1.5, NaN, Infinity, -Infinity, 2 ** 31, 2 ** 53, '3', null, undefined, true, { valueOf() { return 4; } }, [], [2]];
+    let is = [];
+    for (let r = 0; r < 200; r++) for (const i of idx) { const v = 'abcdef'.charCodeAt(i); if (r === 199) is.push(Number.isNaN(v) ? 'N' : v); }
+    log.push(is.join());
+    function noArg(s) { return s.charCodeAt(); }
+    let na = 0;
+    for (let i = 0; i < 1000; i++) na += noArg('xyz');
+    log.push(na);
+    // charAt, at, codePointAt, slice, substring, indexOf, includes, case, trim, pad, split.
+    function many(s, i) {
+      return s.charAt(i) + s.at(-1 - (i % 3)) + s.codePointAt(i) + s.slice(i, i + 3) + s.substring(i + 4, i) + s.indexOf('o', i) +
+        s.includes('lo') + s.toUpperCase().length + s.trim().length + s.padStart(20, '-').length + s.split('o').length + s.startsWith('he') + s.endsWith('d');
+    }
+    let ms = '';
+    for (let i = 0; i < 2000; i++) { const r = many(i % 2 ? '  hello world  ' : 'h\u00e9llo \u{1F600} world', i % 9); if (i % 400 < 2) ms += r + ';'; }
+    log.push(ms);
+    // String objects, primitives, and other receivers at one site.
+    function at3(s) { return s.charCodeAt(3); }
+    const recvs = ['abcd', new String('wxyz'), 'ab\u00e7d', { charCodeAt() { return -1; } }, ['q']];
+    let rr = 0;
+    for (let i = 0; i < 3000; i++) { try { rr += at3(recvs[i % recvs.length]) || 0; } catch (e) { rr += 1000; } }
+    log.push(rr);
+    // String.prototype methods replaced, then shadowed, mid-loop; restored.
+    const origCca = String.prototype.charCodeAt, origSlice = String.prototype.slice;
+    let rp = 0;
+    for (let i = 0; i < 3000; i++) {
+      if (i === 1000) { String.prototype.charCodeAt = function (j) { return 7; }; String.prototype.slice = function () { return 'S'; }; }
+      if (i === 2000) { String.prototype.charCodeAt = origCca; String.prototype.slice = origSlice; }
+      rp += 'hello'.charCodeAt(i % 5) + 'hello'.slice(1, 3).length;
+    }
+    log.push(rp);
+    let sh = 0;
+    for (let i = 0; i < 3000; i++) {
+      if (i === 1000) Object.defineProperty(Object.prototype, 'trimEnd', { value() { return 'never'; }, configurable: true, writable: true });
+      if (i === 1500) Object.defineProperty(String.prototype, 'shadow', { get() { return 1; }, configurable: true });
+      if (i === 2000) Object.defineProperty(String.prototype, 'charCodeAt', { get() { sh += 1000; return () => 1; }, configurable: true });
+      sh += ' x '.trimEnd().length + 'xy'.charCodeAt(i % 2);
+    }
+    Object.defineProperty(String.prototype, 'charCodeAt', { value: origCca, configurable: true, writable: true, enumerable: false });
+    delete Object.prototype.trimEnd; delete String.prototype.shadow;
+    log.push(sh);
+    // Lengths: leaves, short, ropes, append-built, surrogates, String objects.
+    function lens(a) { let t = 0; for (let i = 0; i < 3000; i++) t += a[i % a.length].length; return t; }
+    let grow = '';
+    for (let i = 0; i < 100; i++) grow += 'ab\u00e9';
+    log.push(lens(['', 'a', 'hello world', 'x'.repeat(40) + 'y'.repeat(50), grow, '\u{1F600}\u{1F600}', new String('abc'), [1, 2, 3, 4]]));
+    // Throwing calls: a Symbol receiver's method, repeat with a bad count, normalize with a bad form.
+    let th = '';
+    for (let i = 0; i < 500; i++) { try { 'ab'.repeat(i === 499 ? -1 : 1); 'x'.normalize(i === 498 ? 'bad' : 'NFC'); } catch (e) { th += e.constructor.name; } }
+    log.push(th);
+    // replace / match with literal regexps (the lending path), and split by a regexp.
+    let rx = 0;
+    for (let i = 0; i < 2000; i++) { rx += 'a-b-c'.replace(/-/g, '+').length + ('x1y22z333'.match(/\d+/) || [''])[0].length + 'a1b2c3'.split(/\d/).length; }
+    log.push(rx);
+    // A cross-realm string method: a vm context's own String.prototype changed.
+    const vm = require('vm');
+    const ctx = vm.createContext({});
+    const cr = vm.runInContext("String.prototype.charCodeAt = function () { return 42; }; String.prototype.slice = function () { return 'ctx'; }; (function (n) { let t = 0, u = ''; for (let i = 0; i < n; i++) { t += 'abc'.charCodeAt(1); u = 'abc'.slice(1); } return t + u; })", ctx);
+    log.push(cr(2000), 'abc'.charCodeAt(1), 'abc'.slice(1));
+    const ctxFn = vm.runInContext("(function (s, n) { let t = 0; for (let i = 0; i < n; i++) t += s.charCodeAt(i % 3) + s.indexOf('c'); return t; })", vm.createContext({}));
+    log.push(ctxFn('abc', 2000), ctxFn(new String('abc'), 10));
+    console.log(log.join('|'));
+"#;
+    let want = "257696|269190|324346|274758|319373|24150025|0|N,97,97,98,97,N,N,N,N,100,97,97,98,101,97,99|120000|hd104hélhéll4true1414203falsetrue;  32 he hel6true1511203falsefalse;ol111o �o 😀4true1414203falsetrue;ld108lo lo w6true1511203falsefalse; r32 wo wor10true1414203falsetrue;  32  h  he6true1511203falsefalse;ld108lo lo �4true1414203falsetrue;l 108llollo 6true1511203falsefalse;�l56832� w� wo10true1414203falsetrue;wd119worworl9true1511203falsefalse;|792600|224800|248000|154875|RangeErrorRangeError|20000|84000ctx|98|bc|199999|999\n";
     same_everywhere(source, want);
 }
