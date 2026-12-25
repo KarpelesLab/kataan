@@ -944,9 +944,14 @@ fn streamed_exchange(ex: &mut Exchange, link: &RefCell<Link>) -> Result<(), Stri
 
     // Response head (skipping interim 1xx responses).
     let mut r = BufReader::with_capacity(16 * 1024, reader);
+    let mut interim = 0;
     let (status, reason, headers) = loop {
         let (status, reason, headers) = read_head(&mut r)?;
         if (100..200).contains(&status) && status != 101 {
+            interim += 1;
+            if interim > MAX_INTERIM {
+                return Err("too many interim responses".into());
+            }
             continue;
         }
         break (status, reason, headers);
@@ -975,25 +980,29 @@ fn streamed_exchange(ex: &mut Exchange, link: &RefCell<Link>) -> Result<(), Stri
     };
     if chunked {
         loop {
-            let mut line = String::new();
-            if r.read_line(&mut line).map_err(|e| io_text(&e))? == 0 {
+            let Some(line) = read_line_limited(&mut r, MAX_LINE)? else {
                 return Err("unexpected end of chunked body".into());
-            }
+            };
             let size = line.trim().split(';').next().unwrap_or("").trim();
             let size = u64::from_str_radix(size, 16).map_err(|_| String::from("bad chunk size"))?;
             if size == 0 {
-                // Trailers, up to the blank line.
-                loop {
-                    let mut t = String::new();
-                    if r.read_line(&mut t).map_err(|e| io_text(&e))? == 0 || t.trim().is_empty() {
+                // Trailers, up to the blank line (under the head's limits).
+                let mut lines = 0;
+                let mut total = 0;
+                while let Some(t) = read_line_limited(&mut r, MAX_LINE)? {
+                    if t.trim().is_empty() {
                         break;
+                    }
+                    lines += 1;
+                    total += t.len();
+                    if lines > MAX_HEADERS || total > MAX_HEAD_BYTES {
+                        return Err("response trailers too large".into());
                     }
                 }
                 break;
             }
             copy_exact(&mut r, size, &mut emit)?;
-            let mut crlf = String::new();
-            r.read_line(&mut crlf).map_err(|e| io_text(&e))?;
+            read_line_limited(&mut r, MAX_LINE)?;
         }
     } else if let Some(n) = length {
         copy_exact(&mut r, n, &mut emit)?;
@@ -1016,12 +1025,48 @@ fn streamed_exchange(ex: &mut Exchange, link: &RefCell<Link>) -> Result<(), Stri
 /// A parsed response head: status, reason phrase, headers.
 type Head = (u16, String, Vec<(String, String)>);
 
+/// The most bytes one line of a response head (or a chunk-size / trailer
+/// line) may take.
+const MAX_LINE: usize = 16 * 1024;
+/// The most header (or trailer) lines, and bytes, a response may send.
+const MAX_HEADERS: usize = 1000;
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+/// The most interim (1xx) responses taken before the final one.
+const MAX_INTERIM: usize = 100;
+
+/// Reads one line (up to and including its LF, or to the end of input),
+/// failing once it passes `max` bytes; `None` at the end of input.
+fn read_line_limited(r: &mut impl BufRead, max: usize) -> Result<Option<String>, String> {
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let buf = r.fill_buf().map_err(|e| io_text(&e))?;
+        if buf.is_empty() {
+            break;
+        }
+        let (take, done) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (buf.len(), false),
+        };
+        if line.len() + take > max {
+            return Err("response line too long".into());
+        }
+        line.extend_from_slice(&buf[..take]);
+        r.consume(take);
+        if done {
+            break;
+        }
+    }
+    if line.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+}
+
 /// Reads one response head.
 fn read_head(r: &mut impl BufRead) -> Result<Head, String> {
-    let mut line = String::new();
-    if r.read_line(&mut line).map_err(|e| io_text(&e))? == 0 {
+    let Some(line) = read_line_limited(r, MAX_LINE)? else {
         return Err("connection closed before the response head".into());
-    }
+    };
     let line = line.trim_end();
     let mut parts = line.splitn(3, ' ');
     let version = parts.next().unwrap_or("");
@@ -1034,14 +1079,18 @@ fn read_head(r: &mut impl BufRead) -> Result<Head, String> {
         .ok_or_else(|| String::from("malformed response status code"))?;
     let reason = parts.next().unwrap_or("").to_string();
     let mut headers = Vec::new();
+    let mut total = line.len();
     loop {
-        let mut h = String::new();
-        if r.read_line(&mut h).map_err(|e| io_text(&e))? == 0 {
+        let Some(h) = read_line_limited(r, MAX_LINE)? else {
             return Err("connection closed inside the response head".into());
-        }
+        };
+        total += h.len();
         let h = h.trim_end_matches(['\r', '\n']);
         if h.is_empty() {
             break;
+        }
+        if headers.len() >= MAX_HEADERS || total > MAX_HEAD_BYTES {
+            return Err("response head too large".into());
         }
         if let Some((k, v)) = h.split_once(':') {
             headers.push((k.trim().to_string(), v.trim().to_string()));
@@ -1204,5 +1253,47 @@ mod tests {
         );
         assert_eq!(parse_data_url("data:nocomma"), None);
         assert_eq!(parse_data_url("data:;base64,=AB"), None);
+    }
+
+    #[test]
+    fn response_heads_are_bounded() {
+        let ok = b"HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\n\r\nbody";
+        let (status, reason, headers) = read_head(&mut &ok[..]).unwrap();
+        assert_eq!((status, reason.as_str(), headers.len()), (200, "OK", 2));
+
+        let mut long = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
+        long.extend(core::iter::repeat_n(b'a', MAX_LINE));
+        assert_eq!(
+            read_head(&mut &long[..]).unwrap_err(),
+            "response line too long"
+        );
+
+        let mut many = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for _ in 0..=MAX_HEADERS {
+            many.extend_from_slice(b"X: 1\r\n");
+        }
+        many.extend_from_slice(b"\r\n");
+        assert_eq!(
+            read_head(&mut &many[..]).unwrap_err(),
+            "response head too large"
+        );
+
+        let mut big = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for _ in 0..10 {
+            big.extend_from_slice(b"X: ");
+            big.extend(core::iter::repeat_n(b'a', 8 * 1024));
+            big.extend_from_slice(b"\r\n");
+        }
+        assert_eq!(
+            read_head(&mut &big[..]).unwrap_err(),
+            "response head too large"
+        );
+
+        let mut endless = b"HTTP/1.1 200 OK".to_vec();
+        endless.extend(core::iter::repeat_n(b'x', 64 * 1024));
+        assert_eq!(
+            read_head(&mut &endless[..]).unwrap_err(),
+            "response line too long"
+        );
     }
 }
