@@ -4957,6 +4957,30 @@ aware or not (a `CallMethod` there is `jit_helper_call_method`, which
 enters the callee through `call_compiled_with`): those are backend gaps,
 not realm ones.
 
+**aarch64 fast paths (2026-12-25)** (§4.0): the aarch64 baseline
+(`a64_generic`) now has (1) inline `CallMethod` through the site's method
+cache, entering the callee by the direct call sequence, with a site that
+finds a built-in or a non-object receiver skipping the lookup for its next
+64 calls; (2) inline plain-closure allocation from the free list (realm
+byte, deferred `prototype`, off during incremental marking); (3) inline
+array `push`/`pop` with x86-64's guards (element reads, writes and
+`.length` were already inline); (4) `Map`/`Set` methods through
+`jit_helper_coll_call` first. Guest instructions per iteration (qemu):
+
+| loop (aarch64, qemu) | before | after |
+|---|---:|---:|
+| method call `p.add(s)` | 1,097 | 292 |
+| two closures made per iteration | 1,030 | 382 |
+| closure over a fresh `let` box | 1,202 | 802 |
+| array push / read / pop | 1,275 | 407 |
+| `Map` set / has / get | 1,652 | 1,391 |
+
+`bench/js`: richards_like −33%, array_ops −18%, nbody_like +0.5%,
+string_build +1.1%. Test: `tests/jit_fast_paths.rs` (differential against
+node). Still open on aarch64: an inline `Map`/`Set` hash probe, inline
+`NewBox`/cell writes, and ~5 instructions per call lost at string-method
+sites.
+
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
 Four O(subject) costs on matches that should be O(1) are fixed: the scan retried
