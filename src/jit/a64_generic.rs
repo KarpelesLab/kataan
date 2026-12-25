@@ -1925,26 +1925,27 @@ pub(crate) fn compile(
                     // the call it is for): through the method site's chain
                     // cache, which its helper fills, as at a `CallMethod`
                     // site (in a hosted run, as there).
-                    // A built-in function receiver's own method
-                    // (`Array.isArray`) first: the site's `NativeOwn` memo
-                    // of it, in one realm (as x86-64's read).
+                    // A receiver that is no ordinary object (a built-in
+                    // function's own method, `Array.isArray`): the site's
+                    // `NativeOwn` memo of it, in one realm (as x86-64's
+                    // read).
                     let (m, _) = sites.methods.get(next_method)?;
                     let found = a.new_label();
-                    let chain = a.new_label();
+                    let native = a.new_label();
                     a.bind(ways);
                     a.ldrb(10, CTX, i64::from(l.hosted));
                     a.cbz(10, miss);
-                    a.ldr(11, CTX, i64::from(l.realm));
-                    a.ldrb(10, 11, i64::from(l.in_created));
-                    a.cbnz(10, chain);
-                    super::a64_direct::native_own_hit(&mut a, obj, m.get() as u64, chain);
-                    a.b(got);
-                    a.bind(chain);
                     a.ldr(9, REGS, slot(obj));
                     walk(&mut a, miss);
-                    chain_ways(&mut a, m.get() as u64, (found, miss, miss));
+                    chain_ways(&mut a, m.get() as u64, (found, native, miss));
                     a.bind(found);
                     a.mov(0, 9);
+                    a.b(got);
+                    a.bind(native);
+                    a.ldr(11, CTX, i64::from(l.realm));
+                    a.ldrb(10, 11, i64::from(l.in_created));
+                    a.cbnz(10, miss);
+                    super::a64_direct::native_own_hit(&mut a, obj, m.get() as u64, miss);
                     a.b(got);
                 }
                 a.bind(miss);
