@@ -562,6 +562,9 @@ fn abort_before_during_and_by_timeout() {
         console.log(new TextDecoder().decode((await reader.read()).value));
         ac2.abort(new Error('custom'));
         try { await reader.read(); } catch (e) { console.log('body', e.message); }
+        // A timer counts from the loop's cached time (as libuv's), so take
+        // t0 at the start of a fresh iteration, not after this one's work.
+        await new Promise((r) => setTimeout(r, 0));
         const t0 = performance.now();
         try { await fetch(BASE + '/stall', { signal: AbortSignal.timeout(100) }); }
         catch (e) { console.log('timeout', e.name, performance.now() - t0 >= 90); }
