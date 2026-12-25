@@ -723,3 +723,57 @@ fn method_read_first_calls() {
     let want = "48|64|148876|47,47,47,47,47|b,suba,b,suba,patchedb,subpatcheda,patchedb,subpatcheda,b,suba,b,suba,|500|121000|ctxcs|main|yz\n";
     same_everywhere(source, want);
 }
+
+/// String equality: `v === 'lit'` (`!==`, `==`, `!=`) over short strings
+/// held in their nodes, leaves, append-built strings, ropes, lone and paired
+/// surrogates, NUL bytes, literals at and past the 32-byte word boundary, String
+/// objects, objects with `toString`/`valueOf` (loose), Symbols and BigInts;
+/// the booleans stored as well as branched on, a loop driven by a comparison,
+/// and `a === b` of two variables (equal and distinct strings, ropes, objects,
+/// `NaN`, `-0`, BigInts).
+#[test]
+fn string_equality() {
+    let source = r#"
+    const log = [];
+    // s === 'lit' / !== / == / != over short strings, leaves, append-built strings, ropes, surrogates.
+    let built = '';
+    for (let i = 0; i < 40; i++) built += 'ab';
+    const rope = 'hello'.repeat(5) + 'world'.repeat(5);
+    const vals = ['o', 'oo', '', 'O', 'hello', 'hell', 'helloo', 'h\u00e9llo', '\u{1F600}', '\ud800', '\udc00', 'a\0', 'a',
+      'abcdefghijklmnopqrstuvwxyz0123456789A', 'abcdefghijklmnopqrstuvwxyz0123456789', 'abcdefghijklmnopqrstuvwxyz012345678B',
+      built, rope, 'x'.repeat(100), new String('o'), 0, null, undefined, NaN, -0, true, {}, [], ['o'], { toString() { return 'o'; } },
+      { valueOf() { return 'hello'; } }, Symbol.iterator, 1n];
+    function cmp(v) {
+      return (v === 'o' ? 1 : 0) + (v !== 'hello' ? 2 : 0) + (v == 'o' ? 4 : 0) + (v != 'hello' ? 8 : 0) +
+        (v === '' ? 16 : 0) + (v === 'h\u00e9llo' ? 32 : 0) + (v === '\u{1F600}' ? 64 : 0) + (v === '\ud800' ? 128 : 0) +
+        (v === 'a\0' ? 256 : 0) + (v === 'abcdefghijklmnopqrstuvwxyz0123456789A' ? 512 : 0) +
+        (v === 'abcdefghijklmnopqrstuvwxyz0123456789' ? 1024 : 0) + (v == 'abcdefghijklmnopqrstuvwxyz012345678B' ? 2048 : 0);
+    }
+    const res = [];
+    for (let r = 0; r < 300; r++) for (let i = 0; i < vals.length; i++) { const x = cmp(vals[i]); if (r === 299) res.push(x); }
+    log.push(res.join());
+    // Stored booleans, not only branched on.
+    function eqs(v) { const a = v === 'abc', b = v !== 'abc', c = v == 'abc', d = v != 'abc'; return [a, b, c, d].join(''); }
+    let es = '';
+    for (let i = 0; i < 2000; i++) { const r = eqs(i % 3 ? 'ab' + 'c' : 'abd'); if (i < 3) es += r + ';'; }
+    log.push(es);
+    // A loop driven by a comparison (a backward branch on the test), and one built by concatenation.
+    function scan(s) { let i = 0, n = 0; while (s[i] !== 'z') { if (s[i] === 'a') n++; i++; } return n * 1000 + i; }
+    let sc = 0;
+    for (let i = 0; i < 300; i++) sc += scan('banana bandana z');
+    log.push(sc);
+    let cc = 0;
+    for (let i = 0; i < 3000; i++) { const s = 'ab'.slice(0, i % 3) + (i % 2 ? 'c' : ''); if (s === 'abc') cc++; if (s !== 'a') cc += 2; if (s === '') cc += 4; }
+    log.push(cc);
+    // Two variables compared: same and distinct strings, ropes, objects, mixed types.
+    const ps = ['o', 'o', 'hello', 'hel' + 'lo', rope, 'hello'.repeat(5) + 'world'.repeat(5), built, 'ab'.repeat(40), 'a\0', 'a', {}, [], null, undefined, 0, -0, NaN, 1n, 1n, 'abcdefghijklmnopqrstuvwxyz0123456789A', 'abcdefghijklmnopqrstuvwxyz0123456789B'];
+    function same(a, b) { return a === b; }
+    let pr = [];
+    for (let r = 0; r < 50; r++) for (let i = 0; i + 1 < ps.length; i++) { const x = same(ps[i], ps[i + 1]) ? 1 : 0; if (r === 49) pr.push(x); }
+    const o = {};
+    log.push(pr.join(''), same(o, o), same(ps, ps), same('x', 'x'), same(NaN, NaN), same(0, -0));
+    console.log(log.join('|'));
+"#;
+    let want = "15,10,26,10,0,10,10,42,74,138,10,266,10,522,1034,2058,10,10,10,14,10,10,10,10,10,10,10,10,14,14,2,10,10|falsetruefalsetrue;truefalsetruefalse;truefalsetruefalse;|1804500|7500|10101010000000100100|true|true|true|false|true\n";
+    same_everywhere(source, want);
+}

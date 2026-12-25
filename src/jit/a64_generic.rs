@@ -1169,6 +1169,30 @@ pub(crate) fn compile(
         }
     }
     let mut next_dispatch = 0usize;
+    // The branch fusions (as the x86-64 tier's): an op whose result only
+    // the `JumpIfFalse` right after tests (`while (q.length)`, `if (s ===
+    // 'o')`) stores it as usual and then branches to that test's successor
+    // itself, on what its fast path knows of the value. `test_of(pc, dst)`
+    // is the target of that test (no `switch` dispatch starting at it);
+    // `branch_on(a, test, truthy, target)` the test at `test`'s branch.
+    let test_of = |pc: usize, dst: u16| match ops.get(pc + 1) {
+        Some(&Op::JumpIfFalse { cond, target })
+            if cond == dst && target <= n && !dispatches.iter().any(|d| d.ops[0] == pc + 1) =>
+        {
+            Some(target)
+        }
+        _ => None,
+    };
+    let branch_on = |a: &mut A64Assembler, test: usize, truthy: bool, target: usize| {
+        if truthy {
+            a.b(labels[test + 1]);
+        } else {
+            if target <= test {
+                poll(a, target);
+            }
+            a.b(labels[target]);
+        }
+    };
     // The inline closures whose `Op::InitFnPrototype` right after them (the
     // codegen pairs them) they do too: that op then emits nothing. (Not
     // when anything enters at that op.)
@@ -1479,7 +1503,80 @@ pub(crate) fn compile(
                 a.b(done);
                 a.bind(slow);
                 if matches!(op, Op::StrictEq { .. }) {
-                    // (Not both Numbers: the helper, which never throws.)
+                    // Not both Numbers: the same bits are equal, and unless
+                    // both are heap values (strings and BigInts compare by
+                    // contents) unequal; two distinct handles are unequal
+                    // when either is compared by identity (an object, a VM
+                    // function, an array), and two strings held in their
+                    // nodes compare their first 32 bytes, then their
+                    // lengths when both fit (as the x86-64 tier's
+                    // `p_strict_eq_identity` and `p_small_str_eq`). Anything
+                    // else is the helper's, which never throws.
+                    let same = a.new_label();
+                    let unequal = a.new_label();
+                    let helper = a.new_label();
+                    a.cmp(9, 10);
+                    a.b_cond(Cond::Eq, same);
+                    a.mov_imm(11, NanBox::handle(0).to_bits());
+                    a.cmp(9, 11);
+                    a.b_cond(Cond::Lo, unequal);
+                    a.cmp(10, 11);
+                    a.b_cond(Cond::Lo, unequal);
+                    // x4 / x6 = the cells' tags, x5 / x7 their rope words.
+                    a.mov(3, 10);
+                    for (t, rope) in [(4u8, 5u8), (6, 7)] {
+                        if t == 6 {
+                            a.mov(9, 3);
+                        }
+                        walk(&mut a, helper);
+                        a.ldrb(t, 14, i64::from(l.off_cell_tag));
+                        for disc in [l.cell_object_disc, l.vmfn_disc, l.cell_array_disc] {
+                            a.cmp_imm(t, i64::from(disc));
+                            a.b_cond(Cond::Eq, unequal);
+                        }
+                        if let Some(s) = &l.str {
+                            a.ldr(rope, 14, i64::from(s.off_str_rope));
+                        }
+                    }
+                    if let Some(s) = &l.str {
+                        let r = &s.rope;
+                        for (t, rope) in [(4u8, 5u8), (6, 7)] {
+                            a.cmp_imm(t, i64::from(s.cell_str_disc));
+                            a.b_cond(Cond::Ne, helper);
+                            a.ldrb(t, rope, i64::from(r.tag));
+                            a.cmp_imm(t, i64::from(r.small_tag));
+                            a.b_cond(Cond::Ne, helper);
+                        }
+                        for k in 0..4 {
+                            let d = i64::from(r.small_buf) + 8 * k;
+                            a.ldr(4, 5, d);
+                            a.ldr(6, 7, d);
+                            a.cmp(4, 6);
+                            a.b_cond(Cond::Ne, unequal);
+                        }
+                        a.ldrb(4, 5, i64::from(r.small_len));
+                        a.ldrb(6, 7, i64::from(r.small_len));
+                        a.cmp_imm(4, 32);
+                        a.b_cond(Cond::Hi, helper);
+                        a.cmp(4, 6);
+                        a.cset(11, Cond::Eq);
+                        a.mov_imm(9, false_bits);
+                        a.add(9, 9, 11);
+                        a.str(9, REGS, slot(dst));
+                        a.b(done);
+                    }
+                    a.b(helper);
+                    a.bind(same);
+                    a.mov_imm(9, true_bits);
+                    a.str(9, REGS, slot(dst));
+                    a.b(done);
+                    a.bind(unequal);
+                    a.mov_imm(9, false_bits);
+                    a.str(9, REGS, slot(dst));
+                    a.b(done);
+                    a.bind(helper);
+                    a.ldr(9, REGS, slot(ra));
+                    a.ldr(10, REGS, slot(rb));
                     a.mov(0, CTX);
                     a.mov(1, 9);
                     a.mov(2, 10);
@@ -2067,6 +2164,37 @@ pub(crate) fn compile(
                 a.call_abs(h.call_method);
                 a.cbnz(0, thrown);
                 a.bind(after);
+            }
+            Op::StrEqConst {
+                dst,
+                src,
+                ref lit,
+                kind,
+            } if l.str.is_some() && lit.len() <= crate::rope::SMALL_CAP => {
+                // `v === 'lit'` (`!==`, `==`, `!=`): a string compared
+                // inline (`a64_str::eq_const`), for `===` a non-string
+                // unequal; anything else the interpreter's op. Tested by
+                // the `JumpIfFalse` right after: each answer, once stored,
+                // goes straight to that test's successor.
+                let s = l.str.as_ref()?;
+                let neg = kind & crate::nbvm::STR_EQ_NEGATE != 0;
+                let loose = kind & crate::nbvm::STR_EQ_LOOSE != 0;
+                let (eq, ne, slow, done) =
+                    (a.new_label(), a.new_label(), a.new_label(), a.new_label());
+                super::a64_str::eq_const(&mut a, (l, s), (src, lit, loose), (eq, ne, slow), &walk);
+                let test = test_of(pc, dst);
+                for (at, answer) in [(eq, !neg), (ne, neg)] {
+                    a.bind(at);
+                    a.mov_imm(9, if answer { true_bits } else { false_bits });
+                    a.str(9, REGS, slot(dst));
+                    match test {
+                        Some(target) => branch_on(&mut a, pc + 1, answer, target),
+                        None => a.b(done),
+                    }
+                }
+                a.bind(slow);
+                exec_op(&mut a, pc);
+                a.bind(done);
             }
             Op::PlainPrims { dst, ref regs } if l.str.is_some() => {
                 // `true` when no checked register holds a heap value;

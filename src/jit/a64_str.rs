@@ -320,3 +320,93 @@ pub(super) fn emit_call(
     }
     a.bind(general);
 }
+
+/// `src === lit` (`!==`, `==`, `!=`; `loose` for the latter two) for a
+/// literal of at most `SMALL_CAP` bytes, as the x86-64 tier's
+/// `Op::StrEqConst` arm: a string held in its node (`Node::Small`) compared
+/// byte for byte (WTF-8 is canonical, so the bytes decide; the node's bytes
+/// past its length are zero, so a word ending inside its buffer is compared
+/// whole), a leaf or an append buffer's string of another byte length
+/// unequal, and for `===` any non-string unequal; to `eq` or `ne` by the
+/// comparison (before any negation), to `slow` for anything else (a
+/// concatenation, a loose compare with a non-string), nothing done.
+/// `walk` is the body's. Clobbers `x9..x15`.
+pub(super) fn eq_const(
+    a: &mut A64Assembler,
+    (l, s): (&Layout, &StrA64),
+    (src, lit, loose): (Reg, &[u8], bool),
+    (eq, ne, slow): (Label, Label, Label),
+    walk: &dyn Fn(&mut A64Assembler, Label),
+) {
+    let r = &s.rope;
+    let n = lit.len();
+    let not_str = if loose { slow } else { ne };
+    let not_small = a.new_label();
+    let not_leaf = a.new_label();
+    a.ldr(9, REGS, slot(src));
+    a.mov_imm(10, NanBox::handle(0).to_bits());
+    a.cmp(9, 10);
+    a.b_cond(Cond::Lo, not_str);
+    walk(a, slow);
+    a.ldrb(10, 14, i64::from(l.off_cell_tag));
+    a.cmp_imm(10, i64::from(s.cell_str_disc));
+    a.b_cond(Cond::Ne, not_str);
+    a.ldr(11, 14, i64::from(s.off_str_rope));
+    a.ldrb(10, 11, i64::from(r.tag));
+    a.cmp_imm(10, i64::from(r.small_tag));
+    a.b_cond(Cond::Ne, not_small);
+    a.ldrb(10, 11, i64::from(r.small_len));
+    a.cmp_imm(10, n as i64);
+    a.b_cond(Cond::Ne, ne);
+    // The bytes: whole words while they end inside the buffer (zero
+    // padded past the text), then four, two and one at a time.
+    let mut at = 0usize;
+    while at < n {
+        let d = i64::from(r.small_buf) + at as i64;
+        let rest = n - at;
+        let mut word = [0u8; 8];
+        let take = if rest >= 8 || at + 8 <= crate::rope::SMALL_CAP {
+            8
+        } else if rest >= 4 {
+            4
+        } else if rest >= 2 {
+            2
+        } else {
+            1
+        };
+        let k = take.min(rest);
+        word[..k].copy_from_slice(&lit[at..at + k]);
+        let w = u64::from_le_bytes(word);
+        match take {
+            8 => a.ldr(10, 11, d),
+            4 => a.ldr_w(10, 11, d),
+            2 => a.ldrh(10, 11, d),
+            _ => a.ldrb(10, 11, d),
+        }
+        if w == 0 {
+            a.cbnz(10, ne);
+        } else {
+            a.mov_imm(12, w);
+            a.cmp(10, 12);
+            a.b_cond(Cond::Ne, ne);
+        }
+        at += take;
+    }
+    a.b(eq);
+    // A longer flat string: unequal by its length, else (never in
+    // practice) the general compare.
+    a.bind(not_small);
+    a.cmp_imm(10, i64::from(r.leaf_tag));
+    a.b_cond(Cond::Ne, not_leaf);
+    a.ldr(10, 11, i64::from(r.leaf_len));
+    a.cmp_imm(10, n as i64);
+    a.b_cond(Cond::Ne, ne);
+    a.b(slow);
+    a.bind(not_leaf);
+    a.cmp_imm(10, i64::from(r.build_tag));
+    a.b_cond(Cond::Ne, slow);
+    a.ldr(10, 11, i64::from(r.build_len));
+    a.cmp_imm(10, n as i64);
+    a.b_cond(Cond::Ne, ne);
+    a.b(slow);
+}
