@@ -18,19 +18,62 @@ pub(crate) enum Kind {
     Dir(DirState),
 }
 
-/// An open directory: its host path (the root its paths resolve under) and
-/// the listing `fd_readdir` pages through.
+/// An open directory: the preopen it lives under, its place beneath that
+/// preopen, and the listing `fd_readdir` pages through.
+///
+/// A directory opened by `path_open` is *not* remembered by its host path:
+/// the guest could later swap the directory for a symlink pointing anywhere
+/// (rename/remove it, then `path_symlink` in its place), and a stored host
+/// path would then be trusted as a root outside the sandbox. Instead every
+/// use re-walks `parts` from the (canonical, host-chosen) preopen `root`
+/// through the confined [`path::resolve`], so a swapped-in link is expanded
+/// as guest text and confined like any other.
 pub(crate) struct DirState {
-    pub(crate) host: PathBuf,
+    /// The preopen's host directory (canonicalized once, at startup).
+    root: PathBuf,
+    /// The components beneath `root` (empty: the preopen itself).
+    parts: Vec<String>,
     entries: Vec<DirEnt>,
 }
 
+/// Where a directory descriptor currently resolves to.
+struct DirLoc {
+    root: PathBuf,
+    /// The components beneath `root`, freshly resolved (no symlinks).
+    parts: Vec<String>,
+    /// The host directory those components name.
+    host: PathBuf,
+}
+
 impl DirState {
-    pub(crate) fn new(host: PathBuf) -> Self {
+    /// A preopened directory.
+    pub(crate) fn new(root: PathBuf) -> Self {
         DirState {
-            host,
+            root,
+            parts: Vec::new(),
             entries: Vec::new(),
         }
+    }
+
+    /// Re-resolves this directory from its preopen, confining any symlink
+    /// met on the way; `ENOTDIR` if it no longer names a directory.
+    fn locate(&self) -> Result<DirLoc, Errno> {
+        if self.parts.is_empty() {
+            return Ok(DirLoc {
+                root: self.root.clone(),
+                parts: Vec::new(),
+                host: self.root.clone(),
+            });
+        }
+        let r = path::resolve(&self.root, &self.parts.join("/"), true)?;
+        if !io(std::fs::symlink_metadata(&r.host))?.is_dir() {
+            return Err(ENOTDIR);
+        }
+        Ok(DirLoc {
+            root: self.root.clone(),
+            parts: r.parts,
+            host: r.host,
+        })
     }
 }
 
@@ -282,16 +325,15 @@ impl Wasi {
         self.fds.get_mut(&fd).ok_or(EBADF)
     }
 
-    /// The host directory of directory descriptor `fd`, after checking
+    /// Where directory descriptor `fd` currently resolves, after checking
     /// `rights` on it.
-    fn dir(&mut self, fd: u32, rights: u64) -> Result<PathBuf, Errno> {
+    fn dir(&mut self, fd: u32, rights: u64) -> Result<DirLoc, Errno> {
         let e = self.entry(fd)?;
         let Kind::Dir(d) = &e.kind else {
             return Err(ENOTDIR);
         };
-        let host = d.host.clone();
         need(e, rights)?;
-        Ok(host)
+        d.locate()
     }
 
     /// Reads and resolves a guest path argument beneath directory `fd`.
@@ -304,9 +346,23 @@ impl Wasi {
         len: u32,
         follow: bool,
     ) -> Result<Resolved, Errno> {
-        let root = self.dir(fd, rights)?;
+        Ok(self.resolve_in(m, fd, rights, ptr, len, follow)?.1)
+    }
+
+    /// [`Self::resolve`], also returning where the directory itself is.
+    fn resolve_in(
+        &mut self,
+        m: &Mem,
+        fd: u32,
+        rights: u64,
+        ptr: u32,
+        len: u32,
+        follow: bool,
+    ) -> Result<(DirLoc, Resolved), Errno> {
+        let dir = self.dir(fd, rights)?;
         let s = path::guest_str(m.get(ptr, len)?)?;
-        path::resolve(&root, s, follow)
+        let r = path::resolve(&dir.host, s, follow)?;
+        Ok((dir, r))
     }
 
     /// The lowest free descriptor number.
@@ -398,7 +454,7 @@ impl Wasi {
                 need(e, R_FD_FILESTAT_GET)?;
                 let st = match &e.kind {
                     Kind::File(f) => stat_of(&io(f.metadata())?),
-                    Kind::Dir(d) => stat_of(&io(std::fs::metadata(&d.host))?),
+                    Kind::Dir(d) => stat_of(&io(std::fs::metadata(d.locate()?.host))?),
                     _ => tty_stat(),
                 };
                 put_filestat(m, a.u32(1), &st)
@@ -419,7 +475,7 @@ impl Wasi {
                 check_fstflags(fst)?;
                 match &e.kind {
                     Kind::File(f) => io(f.set_times(file_times(atim, mtim, fst))),
-                    Kind::Dir(d) => set_path_times(&d.host, atim, mtim, fst),
+                    Kind::Dir(d) => set_path_times(&d.locate()?.host, atim, mtim, fst),
                     _ => Err(EBADF),
                 }
             }
@@ -753,7 +809,7 @@ impl Wasi {
             return Err(ENOTDIR);
         };
         if cookie == 0 || d.entries.is_empty() {
-            d.entries = list_dir(&d.host)?;
+            d.entries = list_dir(&d.locate()?.host)?;
         }
         let mut out: Vec<u8> = Vec::new();
         for (i, ent) in d.entries.iter().enumerate().skip(cookie as usize) {
@@ -796,7 +852,7 @@ impl Wasi {
             rights |= R_PATH_FILESTAT_SET_SIZE;
         }
         let follow = dirflags & LOOKUP_SYMLINK_FOLLOW != 0 && !(creat && excl);
-        let r = self.resolve(m, dirfd, rights, p, plen, follow)?;
+        let (dir, r) = self.resolve_in(m, dirfd, rights, p, plen, follow)?;
         let parent_inh = self.entry(dirfd)?.inh;
         let meta = if follow {
             std::fs::metadata(&r.host)
@@ -818,8 +874,14 @@ impl Wasi {
                     if trunc || base & R_FD_WRITE != 0 {
                         return Err(EISDIR);
                     }
+                    let mut parts = dir.parts;
+                    parts.extend(r.parts);
                     FdEntry {
-                        kind: Kind::Dir(DirState::new(r.host)),
+                        kind: Kind::Dir(DirState {
+                            root: dir.root,
+                            parts,
+                            entries: Vec::new(),
+                        }),
                         base: base & parent_inh & RIGHTS_DIR,
                         inh: inh & parent_inh,
                         flags: fdflags,
@@ -982,4 +1044,94 @@ fn make_symlink(target: &str, link: &Resolved) -> Result<(), Errno> {
 #[cfg(not(any(unix, windows)))]
 fn make_symlink(_: &str, _: &Resolved) -> Result<(), Errno> {
     Err(ENOTSUP)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::{Args, Mem, Wasi, WasiConfig, WasiInput, WasiOutput};
+    use super::*;
+    use crate::wasm_rt::Val;
+
+    /// Places `s` at `at` in `mem`, returning `(ptr, len)` as call args.
+    fn put(mem: &mut [u8], at: usize, s: &str) -> [Val; 2] {
+        mem[at..at + s.len()].copy_from_slice(s.as_bytes());
+        [Val::I32(at as i32), Val::I32(s.len() as i32)]
+    }
+
+    fn call(w: &mut Wasi, mem: &mut [u8], name: &str, args: &[Val]) -> Result<(), Errno> {
+        w.dispatch_fs(name, &Args(args), &mut Mem(mem))
+    }
+
+    fn open(w: &mut Wasi, mem: &mut [u8], dirfd: i32, p: &str, oflags: i32) -> Result<u32, Errno> {
+        let [pp, pl] = put(mem, 1024, p);
+        call(
+            w,
+            mem,
+            "path_open",
+            &[
+                Val::I32(dirfd),
+                Val::I32(1),
+                pp,
+                pl,
+                Val::I32(oflags),
+                Val::I64(if oflags & i32::from(OFLAGS_DIRECTORY) != 0 {
+                    RIGHTS_DIR as i64
+                } else {
+                    (R_FD_READ | R_FD_WRITE) as i64
+                }),
+                Val::I64(-1),
+                Val::I32(0),
+                Val::I32(512),
+            ],
+        )?;
+        Ok(u32::from_le_bytes(mem[512..516].try_into().unwrap()))
+    }
+
+    /// A directory descriptor whose directory is swapped for a symlink
+    /// pointing out of the preopen must not become a root outside it.
+    #[test]
+    fn swapped_dir_fd_cannot_escape() {
+        let base = std::env::temp_dir().join(std::format!(
+            "kataan-wasi-dirfd-escape-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let sb = base.join("sb");
+        std::fs::create_dir_all(&sb).unwrap();
+        std::fs::write(base.join("secret.txt"), b"host secret").unwrap();
+        let mut w = Wasi::new(WasiConfig {
+            preopens: std::vec![("/".into(), sb.clone())],
+            stdin: WasiInput::Bytes(Vec::new()),
+            stdout: WasiOutput::Capture,
+            stderr: WasiOutput::Capture,
+            ..WasiConfig::default()
+        })
+        .unwrap();
+        let mut mem = std::vec![0u8; 4096];
+        let m = &mut mem[..];
+        let [dp, dl] = put(m, 2048, "d");
+        call(&mut w, m, "path_create_directory", &[Val::I32(3), dp, dl]).unwrap();
+        let fd = open(&mut w, m, 3, "d", i32::from(OFLAGS_DIRECTORY)).unwrap();
+        // The descriptor works while `d` is a real directory.
+        std::fs::write(sb.join("d").join("inner.txt"), b"x").unwrap();
+        assert!(open(&mut w, m, fd as i32, "inner.txt", 0).is_ok());
+        call(&mut w, m, "path_remove_directory", &[Val::I32(3), dp, dl]).unwrap_err();
+        std::fs::remove_file(sb.join("d").join("inner.txt")).unwrap();
+        call(&mut w, m, "path_remove_directory", &[Val::I32(3), dp, dl]).unwrap();
+        let [tp, tl] = put(m, 3072, "..");
+        // The link itself may be planted (it is confined when used)...
+        call(&mut w, m, "path_symlink", &[tp, tl, Val::I32(3), dp, dl]).unwrap();
+        // ...but nothing reached through the old descriptor escapes.
+        assert_eq!(open(&mut w, m, fd as i32, "secret.txt", 0), Err(ENOTCAPABLE));
+        assert_eq!(
+            open(&mut w, m, fd as i32, "secret.txt", i32::from(OFLAGS_CREAT)),
+            Err(ENOTCAPABLE)
+        );
+        let [sp, sl] = put(m, 2048, "x");
+        assert_eq!(
+            call(&mut w, m, "path_create_directory", &[Val::I32(fd as i32), sp, sl]),
+            Err(ENOTCAPABLE)
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
