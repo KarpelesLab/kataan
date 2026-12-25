@@ -172,13 +172,18 @@ impl IpcStream {
     }
 
     fn set_read_timeout(&self, t: Duration) {
+        self.set_read_timeout_opt(Some(t));
+    }
+
+    /// Sets (`Some`) or clears (`None`) the read timeout.
+    fn set_read_timeout_opt(&self, t: Option<Duration>) {
         match self {
             #[cfg(unix)]
             Self::Unix(s) => {
-                let _ = s.set_read_timeout(Some(t));
+                let _ = s.set_read_timeout(t);
             }
             Self::Tcp(s) => {
-                let _ = s.set_read_timeout(Some(t));
+                let _ = s.set_read_timeout(t);
             }
         }
     }
@@ -337,6 +342,10 @@ fn ipc_writer(mut stream: IpcStream, rx: &Receiver<Vec<u8>>) {
     stream.shutdown();
 }
 
+/// How long a connection to a forked child's IPC listener may take to present
+/// its token before it is dropped.
+const IPC_TOKEN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The parent's side of a forked child's channel: waits (polling, so a
 /// child that never connects cannot leak the thread past its exit) for the
 /// connection that presents `token`, then reads and writes it.
@@ -358,18 +367,31 @@ fn ipc_serve(
                 let Ok(mut reader) = st.try_clone() else {
                     continue;
                 };
-                // The first line is the token.
+                // The first line is the token. Any local program can connect
+                // (notably on the loopback-TCP fallback), so the token must
+                // arrive within a deadline: a client that connects and stays
+                // silent is dropped, and the loop goes back to accepting the
+                // real child, instead of blocking this thread forever.
+                let deadline = std::time::Instant::now() + IPC_TOKEN_TIMEOUT;
                 let mut got = Vec::new();
                 let mut byte = [0u8; 1];
                 while got.len() <= token.len() {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    st.set_read_timeout(left);
                     match reader.read(&mut byte) {
                         Ok(1) if byte[0] != b'\n' => got.push(byte[0]),
                         _ => break,
                     }
                 }
                 if got == token.as_bytes() {
+                    // The channel itself blocks without a timeout.
+                    st.set_read_timeout_opt(None);
                     break st;
                 }
+                st.shutdown();
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if exited {
