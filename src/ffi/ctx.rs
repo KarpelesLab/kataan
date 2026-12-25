@@ -60,7 +60,7 @@ pub enum KtDeferredSlot {}
 pub enum KtScopeSlot {}
 
 /// A JS value held by C: `1 + index` into the context's handle table in the low
-/// bits plus the entry's generation in the high bits (see [`pack`]; `NULL` is
+/// bits plus the entry's generation in the high bits (see `pack`; `NULL` is
 /// never a valid value). Valid until the handle scope it was created in closes;
 /// afterwards it is rejected (`KT_INVALID_HANDLE`) rather than aliasing whatever
 /// value later reuses the same table index.
