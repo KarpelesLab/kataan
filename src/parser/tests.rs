@@ -1581,3 +1581,127 @@ fn decorators_are_kept_on_classes_and_elements() {
     assert!(Parser::parse_program("@a let x = 1;").is_err());
     assert!(Parser::parse_program("class C { @a constructor() {} }").is_err());
 }
+
+/// A `var` is checked against the lexical names of every scope it hoists
+/// through where it is declared (not by each scope re-walking its subtree for
+/// VarDeclaredNames, which was O(depth × statements)): the early errors are
+/// unchanged.
+#[test]
+fn var_lexical_conflicts_through_nested_scopes() {
+    for src in [
+        "{ var a; } var a;",
+        "try {} catch (e) { var e; }",
+        "try {} catch (e) { { var e; } }",
+        "function f() { let x; } var x;",
+        "{ let x; function g() { var x; } }",
+        "{ let x; (() => { var x; }); }",
+        "{ let x; class C { static { var x; } } }",
+        "for (let i;;) { function f() { var i; } }",
+        "{ function f() {} function f() {} }",
+        "l: { var a; } var a;",
+        "let a; { let a; { var b; } }",
+        "switch (0) { case 1: var a; case 2: var a; }",
+        "for (var i;;) { var i; }",
+        "for (let i of []) { let i; }",
+    ] {
+        assert!(Parser::parse_program(src).is_ok(), "{src}");
+    }
+    for src in [
+        "{ let a; { var a; } }",
+        "{ { var a; } let a; }",
+        "{ var a; let a; }",
+        "let a; if (1) { var a; }",
+        "let a; while (0) { l: { var a; } }",
+        "switch (0) { case 1: let a; case 2: { var a; } }",
+        "for (let i;;) { var i; }",
+        "for (let i of []) { { var i; } }",
+        "for (const i in {}) var i;",
+        "try {} catch ([e]) { { var e; } }",
+        "try {} catch ({ e }) { for (var e of []); }",
+        "{ let x; for (var x;;); }",
+        "{ let x; for (var x in {}); }",
+        "{ let x; for (var [x] of []); }",
+        "{ let x; try {} catch (e) { var x; } }",
+        "{ let x; try { var x; } finally {} }",
+        "{ let x; try {} finally { var x; } }",
+        "function f() { let x; { var x; } }",
+        "function f() { var x; let x; }",
+        "(() => { let x; { var x; } });",
+        "class C { static { let x; { var x; } } }",
+        "class C { m() { const x = 1; if (1) var x; } }",
+        "{ function f() {} var f; }",
+        "{ class C {} { var C; } }",
+        "let a; { function g() {} } { { var a; } }",
+    ] {
+        assert!(Parser::parse_program(src).is_err(), "{src}");
+    }
+    // A module top level: an exported `var` against a lexical name, and a
+    // nested `var` against one.
+    for src in ["export var a; let a;", "let a; { var a; }"] {
+        assert!(Parser::parse_module(src).is_err(), "{src}");
+    }
+}
+
+/// Deep block nesting over many `var`s validates in linear time (it was
+/// quadratic: each block re-walked its subtree).
+#[test]
+fn deep_blocks_over_many_vars_validate() {
+    on_big_stack(|| {
+        let depth = 2000;
+        let src = alloc::format!(
+            "{}{}{}",
+            "{let q;".repeat(depth),
+            "var a;".repeat(20_000),
+            "}".repeat(depth)
+        );
+        assert!(Parser::parse_program(&src).is_ok());
+        let src = alloc::format!(
+            "{}{}{}",
+            "{let a;".repeat(depth),
+            "var b;".repeat(20_000),
+            String::from("{ var a; }}") + &"}".repeat(depth - 1)
+        );
+        assert!(Parser::parse_program(&src).is_err());
+    });
+}
+
+/// Runs `f` on a thread with a generous stack (as the production threads
+/// have), for the parser's recursion over deep nesting.
+fn on_big_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            crate::stack::set_thread_stack_size(64 * 1024 * 1024);
+            f();
+        })
+        .expect("spawn")
+        .join()
+        .expect("join");
+}
+
+/// Duplicate-name checks over parameter and binding lists are set lookups
+/// (they were pairwise), with the same errors.
+#[test]
+fn duplicate_binding_names_in_long_lists() {
+    for src in [
+        "\"use strict\"; function f(a, b, a) {}",
+        "(a, b, a) => 0;",
+        "function f(a, [b, a]) {}",
+        "try {} catch ([a, b, a]) {}",
+        "for (let [a, b, a] of []);",
+        "for (let a, [b, a] = [];;);",
+        "function f(a) { let a; }",
+        "try {} catch (e) { let e; }",
+    ] {
+        assert!(Parser::parse_program(src).is_err(), "{src}");
+    }
+    assert!(Parser::parse_program("function f(a, b, a) {}").is_ok());
+    let names: Vec<String> = (0..60_000).map(|i| alloc::format!("a{i}")).collect();
+    let list = names.join(",");
+    let src = alloc::format!("\"use strict\"; function f({list}) {{}}");
+    assert!(Parser::parse_program(&src).is_ok());
+    let src = alloc::format!("\"use strict\"; function f({list}, a5) {{}}");
+    assert!(Parser::parse_program(&src).is_err());
+    let src = alloc::format!("try {{}} catch ([{list}]) {{ let b; }}");
+    assert!(Parser::parse_program(&src).is_ok());
+}

@@ -52,6 +52,18 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The span of the first name in `names` that repeats an earlier one.
+/// The early errors a `var` raises when it redeclares a name an enclosing
+/// scope binds (see `Validator::var_guard`).
+const LEX_VAR_CONFLICT: &str = "a lexical declaration conflicts with a `var` of the same name";
+const FOR_HEAD_VAR_CONFLICT: &str =
+    "a lexical for-head binding may not be redeclared by a `var` in the loop body";
+const CATCH_VAR_CONFLICT: &str = "a destructuring `catch` binding may not be redeclared by a `var`";
+
+/// Owned copies of `bound`'s names (for `Validator::var_guard`).
+fn owned_names(bound: &[(&str, Span)]) -> Vec<Box<str>> {
+    bound.iter().map(|(n, _)| Box::from(*n)).collect()
+}
+
 fn first_duplicate<'a>(names: impl Iterator<Item = (&'a str, Span)>) -> Option<Span> {
     let mut seen = BTreeSet::new();
     names
@@ -103,6 +115,7 @@ pub(crate) fn validate_program_with(
     let mut v = Validator {
         private_scopes,
         labels: Vec::new(),
+        var_guard: BTreeMap::new(),
         is_module: program.source_type == SourceType::Module,
         in_assign_target: false,
     };
@@ -117,7 +130,7 @@ pub(crate) fn validate_program_with(
         in_field_init: in_field_initializer,
         ..Ctx::top(strict)
     };
-    v.check_top_level_scope(&program.body, strict)?;
+    let top_lexical = v.check_top_level_scope(&program.body, strict)?;
     // `using` / `await using` declarations are not permitted at the top level of
     // a *Script* (they are allowed in a Module, a block, or a function body).
     if program.source_type == SourceType::Script {
@@ -132,9 +145,12 @@ pub(crate) fn validate_program_with(
             }
         }
     }
-    for stmt in &program.body {
-        v.stmt(stmt, &ctx)?;
-    }
+    v.guarded(top_lexical, LEX_VAR_CONFLICT, |v| {
+        for stmt in &program.body {
+            v.stmt(stmt, &ctx)?;
+        }
+        Ok(())
+    })?;
     if v.is_module {
         v.check_module_exports(&program.body)?;
     }
@@ -249,6 +265,16 @@ struct Validator {
     /// labels an iteration statement (so `continue label` is only valid for an
     /// iteration label). Reset to empty at every function boundary.
     labels: Vec<(Box<str>, bool)>,
+    /// The names a `var` may not declare here, each with the early error it
+    /// would raise (innermost last): the lexically-declared names of every
+    /// enclosing block/switch/catch/top-level scope of the current function,
+    /// the lexical bindings of enclosing `for` heads, and the names of an
+    /// enclosing destructuring `catch` parameter. A `var` hoists through all of
+    /// them, so each `var` binding is checked against this set where it is
+    /// declared — rather than every scope re-walking its whole subtree for
+    /// VarDeclaredNames, which was O(depth × statements). Reset at every
+    /// function boundary (a function is a new var scope).
+    var_guard: BTreeMap<Box<str>, Vec<&'static str>>,
     /// Whether the program's goal symbol is Module (vs Script). `import.meta`
     /// is valid only in a module.
     is_module: bool,
@@ -284,11 +310,13 @@ impl Validator {
         match stmt {
             Stmt::Expr { expression, .. } => self.expr(expression, ctx),
             Stmt::Block { body, .. } => {
-                self.check_lexical_scope(body, ctx.strict)?;
-                for s in body {
-                    self.stmt(s, ctx)?;
-                }
-                Ok(())
+                let lexical = self.check_lexical_scope(body, ctx.strict)?;
+                self.guarded(lexical, LEX_VAR_CONFLICT, |v| {
+                    for s in body {
+                        v.stmt(s, ctx)?;
+                    }
+                    Ok(())
+                })
             }
             Stmt::Empty { .. } | Stmt::Debugger { .. } => Ok(()),
             Stmt::Var(decl) => self.var_decl(decl, ctx),
@@ -314,6 +342,7 @@ impl Validator {
                 body,
                 ..
             } => {
+                let mut head_lexical = Vec::new();
                 if let Some(init) = init {
                     match init {
                         crate::ast::ForInit::Var(d) => {
@@ -330,7 +359,7 @@ impl Validator {
                                 // it — `for (let [z, z] = …; …)`, and equally
                                 // `for (let a, [a] = …; …)` — is an early error.
                                 self.check_no_dup_bound_names(&bound)?;
-                                self.check_no_var_redeclare(&bound, body)?;
+                                head_lexical = owned_names(&bound);
                             }
                         }
                         crate::ast::ForInit::Expr(e) => self.expr(e, ctx)?,
@@ -343,7 +372,10 @@ impl Validator {
                     self.expr(u, ctx)?;
                 }
                 self.check_loop_body(body)?;
-                self.stmt(body, &loop_ctx(ctx))
+                // A lexical head binding may not be redeclared by a `var` in
+                // the loop body.
+                let lc = loop_ctx(ctx);
+                self.guarded(head_lexical, FOR_HEAD_VAR_CONFLICT, |v| v.stmt(body, &lc))
             }
             Stmt::ForIn {
                 left, right, body, ..
@@ -370,17 +402,19 @@ impl Validator {
                 // in the VarDeclaredNames of the loop body. (`var` heads are
                 // exempt — they share the same var scope.) The BoundNames must
                 // also be distinct (no `for (let [x, x] of …)`).
+                let mut head_lexical = Vec::new();
                 if let ForLeft::Decl { kind, target, .. } = left
                     && *kind != VarDeclKind::Var
                 {
                     let mut bound = Vec::new();
                     collect_bound_names(target, &mut bound);
                     self.check_no_dup_bound_names(&bound)?;
-                    self.check_no_var_redeclare(&bound, body)?;
+                    head_lexical = owned_names(&bound);
                 }
                 self.expr(right, ctx)?;
                 self.check_loop_body(body)?;
-                self.stmt(body, &loop_ctx(ctx))
+                let lc = loop_ctx(ctx);
+                self.guarded(head_lexical, FOR_HEAD_VAR_CONFLICT, |v| v.stmt(body, &lc))
             }
             Stmt::While { test, body, .. } => {
                 self.expr(test, ctx)?;
@@ -399,30 +433,32 @@ impl Validator {
             } => {
                 self.expr(discriminant, ctx)?;
                 let all: Vec<&Stmt> = cases.iter().flat_map(|c| c.body.iter()).collect();
-                self.check_lexical_scope_refs(&all, false, ctx.strict)?;
+                let lexical = self.check_lexical_scope_refs(&all, false, ctx.strict)?;
                 // A `switch` is a `break` target but not a `continue` target.
                 let mut c = *ctx;
                 c.in_breakable = true;
-                for case in cases {
-                    if let Some(t) = &case.test {
-                        self.expr(t, ctx)?;
-                    }
-                    for s in &case.body {
-                        // A `using` / `await using` declaration may not appear as
+                self.guarded(lexical, LEX_VAR_CONFLICT, |v| {
+                    for case in cases {
+                        if let Some(t) = &case.test {
+                            v.expr(t, ctx)?;
+                        }
+                        for s in &case.body {
+                            // A `using` / `await using` declaration may not appear as
                         // a direct statement of a `CaseClause`/`DefaultClause`
                         // (it must be inside a block).
                         if let Stmt::Var(decl) = s
                             && matches!(decl.kind, VarDeclKind::Using | VarDeclKind::AwaitUsing)
                         {
-                            return Err(self.err(
-                                decl.span,
-                                "a `using` declaration is not allowed directly in a `switch` case",
-                            ));
+                                return Err(v.err(
+                                    decl.span,
+                                    "a `using` declaration is not allowed directly in a `switch` case",
+                                ));
+                            }
+                            v.stmt(s, &c)?;
                         }
-                        self.stmt(s, &c)?;
                     }
-                }
-                Ok(())
+                    Ok(())
+                })
             }
             Stmt::Try {
                 block,
@@ -430,25 +466,24 @@ impl Validator {
                 finalizer,
                 ..
             } => {
-                self.check_lexical_scope(block, ctx.strict)?;
-                for s in block {
-                    self.stmt(s, ctx)?;
-                }
+                let lexical = self.check_lexical_scope(block, ctx.strict)?;
+                self.guarded(lexical, LEX_VAR_CONFLICT, |v| v.stmts(block, ctx))?;
                 if let Some(h) = handler {
-                    self.check_lexical_scope(&h.body, ctx.strict)?;
+                    let lexical = self.check_lexical_scope(&h.body, ctx.strict)?;
+                    let mut catch_names = Vec::new();
                     if let Some(p) = &h.param {
                         self.binding_target(p, ctx)?;
-                        self.check_catch_param(p, &h.body)?;
+                        catch_names = self.check_catch_param(p, &h.body)?;
                     }
-                    for s in &h.body {
-                        self.stmt(s, ctx)?;
-                    }
+                    // A destructuring catch binding may not be redeclared by a
+                    // `var` in the body (a simple one may: Annex B).
+                    self.guarded(lexical, LEX_VAR_CONFLICT, |v| {
+                        v.guarded(catch_names, CATCH_VAR_CONFLICT, |v| v.stmts(&h.body, ctx))
+                    })?;
                 }
                 if let Some(f) = finalizer {
-                    self.check_lexical_scope(f, ctx.strict)?;
-                    for s in f {
-                        self.stmt(s, ctx)?;
-                    }
+                    let lexical = self.check_lexical_scope(f, ctx.strict)?;
+                    self.guarded(lexical, LEX_VAR_CONFLICT, |v| v.stmts(f, ctx))?;
                 }
                 Ok(())
             }
@@ -649,6 +684,8 @@ impl Validator {
             ForLeft::Decl { kind, target, .. } => {
                 if *kind != VarDeclKind::Var {
                     self.check_lexical_binding_names(target)?;
+                } else {
+                    self.check_var_binding(target)?;
                 }
                 self.binding_target(target, ctx)
             }
@@ -673,36 +710,64 @@ impl Validator {
         }
     }
 
-    /// It is a Syntax Error if any element of `bound` (the BoundNames of a
-    /// lexical for-head declaration) also occurs in the VarDeclaredNames of the
-    /// loop body.
-    fn check_no_var_redeclare(&self, bound: &[(&str, Span)], body: &Stmt) -> Result<()> {
-        if bound.is_empty() {
-            return Ok(());
+    /// It is a Syntax Error if the BoundNames of a for-head ForDeclaration
+    /// contain any duplicate entries (e.g. `for (let [x, x] of …)`).
+    fn check_no_dup_bound_names(&self, bound: &[(&str, Span)]) -> Result<()> {
+        match first_duplicate(bound.iter().copied()) {
+            Some(span) => Err(self.err(
+                span,
+                "a for-in/of binding list may not contain a duplicate name",
+            )),
+            None => Ok(()),
         }
-        let mut vars = Vec::new();
-        collect_vars_only(body, &mut vars);
-        for (name, span) in bound {
-            if vars.contains(name) {
-                return Err(self.err(
-                    *span,
-                    "a lexical for-head binding may not be redeclared by a `var` \
-                     in the loop body",
-                ));
-            }
+    }
+
+    /// Validates a statement list in order.
+    fn stmts(&mut self, body: &[Stmt], ctx: &Ctx) -> Result<()> {
+        for s in body {
+            self.stmt(s, ctx)?;
         }
         Ok(())
     }
 
-    /// It is a Syntax Error if the BoundNames of a for-head ForDeclaration
-    /// contain any duplicate entries (e.g. `for (let [x, x] of …)`).
-    fn check_no_dup_bound_names(&self, bound: &[(&str, Span)]) -> Result<()> {
-        for (i, (name, _)) in bound.iter().enumerate() {
-            if bound[..i].iter().any(|(n, _)| n == name) {
-                return Err(self.err(
-                    bound[i].1,
-                    "a for-in/of binding list may not contain a duplicate name",
-                ));
+    /// Runs `f` with `names` added to [`Validator::var_guard`] (a `var` of one
+    /// of them inside raises `msg`), removing them again afterwards.
+    fn guarded(
+        &mut self,
+        names: Vec<Box<str>>,
+        msg: &'static str,
+        f: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        if names.is_empty() {
+            return f(self);
+        }
+        for n in &names {
+            self.var_guard.entry(n.clone()).or_default().push(msg);
+        }
+        let result = f(self);
+        for n in names {
+            if let Some(msgs) = self.var_guard.get_mut(&n) {
+                msgs.pop();
+                if msgs.is_empty() {
+                    self.var_guard.remove(&n);
+                }
+            }
+        }
+        result
+    }
+
+    /// A `var` binding of `target`'s names: an early error if one of them is
+    /// lexically declared by a scope it hoists through (see
+    /// [`Validator::var_guard`]).
+    fn check_var_binding(&self, target: &BindingTarget) -> Result<()> {
+        if self.var_guard.is_empty() {
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        collect_bound_names(target, &mut names);
+        for (name, span) in names {
+            if let Some(msg) = self.var_guard.get(name).and_then(|m| m.last()) {
+                return Err(self.err(span, msg));
             }
         }
         Ok(())
@@ -712,6 +777,8 @@ impl Validator {
         for d in &decl.declarations {
             if decl.kind != VarDeclKind::Var {
                 self.check_lexical_binding_names(&d.target)?;
+            } else {
+                self.check_var_binding(&d.target)?;
             }
             if let Some(init) = &d.init {
                 self.expr(init, ctx)?;
@@ -815,15 +882,15 @@ impl Validator {
         // `super.prop` is not permitted in its body or parameter list.
         let c = Ctx::function_boundary(strict, false, /* super_property */ false, false);
         let saved_labels = core::mem::take(&mut self.labels);
+        let saved_guard = core::mem::take(&mut self.var_guard);
         for p in &f.params {
             self.param(p, &c)?;
         }
-        self.check_top_level_scope(&f.body, strict)?;
+        let lexical = self.check_top_level_scope(&f.body, strict)?;
         self.check_params_vs_body_lexical(&f.params, &f.body)?;
-        for s in &f.body {
-            self.stmt(s, &c)?;
-        }
+        self.guarded(lexical, LEX_VAR_CONFLICT, |v| v.stmts(&f.body, &c))?;
         self.labels = saved_labels;
+        self.var_guard = saved_guard;
         Ok(())
     }
 
@@ -846,15 +913,15 @@ impl Validator {
             false,
         );
         let saved_labels = core::mem::take(&mut self.labels);
+        let saved_guard = core::mem::take(&mut self.var_guard);
         for p in &f.params {
             self.param(p, &c)?;
         }
-        self.check_top_level_scope(&f.body, strict)?;
+        let lexical = self.check_top_level_scope(&f.body, strict)?;
         self.check_params_vs_body_lexical(&f.params, &f.body)?;
-        for s in &f.body {
-            self.stmt(s, &c)?;
-        }
+        self.guarded(lexical, LEX_VAR_CONFLICT, |v| v.stmts(&f.body, &c))?;
         self.labels = saved_labels;
+        self.var_guard = saved_guard;
         Ok(())
     }
 
@@ -907,16 +974,15 @@ impl Validator {
             in_static_block: ctx.in_static_block && !a.is_async,
         };
         let saved_labels = core::mem::take(&mut self.labels);
+        let saved_guard = core::mem::take(&mut self.var_guard);
         for p in &a.params {
             self.param(p, &c)?;
         }
         match &a.body {
             ArrowBody::Block(body) => {
-                self.check_top_level_scope(body, strict)?;
+                let lexical = self.check_top_level_scope(body, strict)?;
                 self.check_params_vs_body_lexical(&a.params, body)?;
-                for s in body {
-                    self.stmt(s, &c)?;
-                }
+                self.guarded(lexical, LEX_VAR_CONFLICT, |v| v.stmts(body, &c))?;
             }
             ArrowBody::Expr(_) => {
                 if let Some(e) = a.body.concise_expr() {
@@ -925,6 +991,7 @@ impl Validator {
             }
         }
         self.labels = saved_labels;
+        self.var_guard = saved_guard;
         Ok(())
     }
 
@@ -1016,18 +1083,14 @@ impl Validator {
         if simple && !strict && !unique_required {
             return Ok(());
         }
-        let mut names: Vec<(&str, Span)> = Vec::new();
+        let mut bound = Vec::new();
         for p in params {
-            let mut bound = Vec::new();
             collect_bound_names(&p.target, &mut bound);
-            for (name, span) in bound {
-                if names.iter().any(|(n, _)| *n == name) {
-                    return Err(self.err(span, "duplicate parameter name not allowed here"));
-                }
-                names.push((name, span));
-            }
         }
-        Ok(())
+        match first_duplicate(bound.into_iter()) {
+            Some(span) => Err(self.err(span, "duplicate parameter name not allowed here")),
+            None => Ok(()),
+        }
     }
 
     // --- classes --------------------------------------------------------
@@ -1202,12 +1265,12 @@ impl Validator {
                     c2.in_function = false;
                     c2.in_static_block = true;
                     let saved = core::mem::take(&mut self.labels);
+                    let saved_guard = core::mem::take(&mut self.var_guard);
                     // A class static block is always strict-mode code.
-                    self.check_top_level_scope(body, true)?;
-                    for s in body {
-                        self.stmt(s, &c2)?;
-                    }
+                    let lexical = self.check_top_level_scope(body, true)?;
+                    self.guarded(lexical, LEX_VAR_CONFLICT, |v| v.stmts(body, &c2))?;
                     self.labels = saved;
+                    self.var_guard = saved_guard;
                 }
             }
         }
@@ -1717,7 +1780,7 @@ impl Validator {
 
     /// Checks a *block* lexical scope (a `{ … }` block or catch/finally body),
     /// where a function declaration is itself a lexically-declared name.
-    fn check_lexical_scope(&self, body: &[Stmt], strict: bool) -> Result<()> {
+    fn check_lexical_scope(&self, body: &[Stmt], strict: bool) -> Result<Vec<Box<str>>> {
         let refs: Vec<&Stmt> = body.iter().collect();
         self.check_lexical_scope_refs(&refs, false, strict)
     }
@@ -1725,7 +1788,7 @@ impl Validator {
     /// Checks a *top-level* scope (the program body, a function body, or a
     /// static block), where a top-level function declaration is **var**-scoped
     /// rather than lexical and so does not clash with a `var` of the same name.
-    fn check_top_level_scope(&self, body: &[Stmt], strict: bool) -> Result<()> {
+    fn check_top_level_scope(&self, body: &[Stmt], strict: bool) -> Result<Vec<Box<str>>> {
         let refs: Vec<&Stmt> = body.iter().collect();
         self.check_lexical_scope_refs(&refs, true, strict)
     }
@@ -1777,7 +1840,7 @@ impl Validator {
         let mut lexical: Vec<(&str, Span, bool)> = Vec::new();
         let mut vars: Vec<&str> = Vec::new();
         for stmt in body {
-            collect_top_level_decls(stmt, &mut lexical, &mut vars, true);
+            collect_top_level_decls(stmt, &mut lexical, &mut vars, true, true);
             if let Stmt::Import(decl) = stmt {
                 for s in &decl.specifiers {
                     let (name, span) = match s {
@@ -1822,7 +1885,7 @@ impl Validator {
                 ExportDecl::Decl { declaration, span } => {
                     let mut names: Vec<(&str, Span, bool)> = Vec::new();
                     let mut vsink: Vec<&str> = Vec::new();
-                    collect_top_level_decls(declaration, &mut names, &mut vsink, true);
+                    collect_top_level_decls(declaration, &mut names, &mut vsink, true, true);
                     for n in names.into_iter().map(|(n, _, _)| n).chain(vsink) {
                         exported.push((n.to_string(), *span));
                     }
@@ -1889,7 +1952,7 @@ impl Validator {
         let mut lexical: Vec<(&str, Span, bool)> = Vec::new();
         let mut vars: Vec<&str> = Vec::new();
         for stmt in body {
-            collect_top_level_decls(stmt, &mut lexical, &mut vars, true);
+            collect_top_level_decls(stmt, &mut lexical, &mut vars, true, false);
         }
         if lexical.is_empty() {
             return Ok(());
@@ -1898,13 +1961,14 @@ impl Validator {
         for p in params {
             collect_bound_names(&p.target, &mut param_names);
         }
+        let param_names: BTreeSet<&str> = param_names.into_iter().map(|(n, _)| n).collect();
         for (name, span, is_function) in &lexical {
             // A top-level `FunctionDeclaration` in a function body is var-scoped,
             // so it may shadow a parameter (`function f(a){ function a(){} }`).
             if *is_function {
                 continue;
             }
-            if param_names.iter().any(|(n, _)| *n == *name) {
+            if param_names.contains(name) {
                 return Err(self.err(
                     *span,
                     "a lexical declaration conflicts with a parameter of the same name",
@@ -1920,7 +1984,11 @@ impl Validator {
     ///   (`catch (x) { let x; }`, incl. a block-level function declaration).
     /// - They must not occur in the body's VarDeclaredNames — *except* a simple
     ///   `catch (e)` binding may be redeclared by a `var` (Annex B).
-    fn check_catch_param(&self, param: &BindingTarget, body: &[Stmt]) -> Result<()> {
+    ///
+    /// Returns the names a `var` in the body may not redeclare (the walk checks
+    /// them through [`Validator::var_guard`]): the bound names of a
+    /// destructuring binding, none for a simple one.
+    fn check_catch_param(&self, param: &BindingTarget, body: &[Stmt]) -> Result<Vec<Box<str>>> {
         let mut bound = Vec::new();
         collect_bound_names(param, &mut bound);
         self.check_no_dup_catch_names(&bound)?;
@@ -1933,47 +2001,38 @@ impl Validator {
         let mut lexical: Vec<(&str, Span, bool)> = Vec::new();
         let mut sink = Vec::new();
         for stmt in body {
-            collect_top_level_decls(stmt, &mut lexical, &mut sink, false);
+            collect_top_level_decls(stmt, &mut lexical, &mut sink, false, false);
         }
-        for (name, span, _) in &lexical {
-            if bound.iter().any(|(n, _)| *n == *name) {
-                return Err(self.err(
-                    *span,
-                    "a `catch` body may not lexically redeclare the catch parameter",
-                ));
+        if !lexical.is_empty() {
+            let bound_set: BTreeSet<&str> = bound.iter().map(|(n, _)| *n).collect();
+            for (name, span, _) in &lexical {
+                if bound_set.contains(name) {
+                    return Err(self.err(
+                        *span,
+                        "a `catch` body may not lexically redeclare the catch parameter",
+                    ));
+                }
             }
         }
 
         // A non-simple (destructuring) catch binding additionally forbids any
         // `var` redeclaration of its names.
-        if !simple {
-            let mut vars = Vec::new();
-            for stmt in body {
-                collect_vars_only(stmt, &mut vars);
-            }
-            for (name, span) in &bound {
-                if vars.contains(name) {
-                    return Err(self.err(
-                        *span,
-                        "a destructuring `catch` binding may not be redeclared by a `var`",
-                    ));
-                }
-            }
-        }
-        Ok(())
+        Ok(if simple {
+            Vec::new()
+        } else {
+            owned_names(&bound)
+        })
     }
 
     /// The `CatchParameter` BoundNames must not contain duplicates.
     fn check_no_dup_catch_names(&self, bound: &[(&str, Span)]) -> Result<()> {
-        for (i, (name, _)) in bound.iter().enumerate() {
-            if bound[..i].iter().any(|(n, _)| n == name) {
-                return Err(self.err(
-                    bound[i].1,
-                    "a `catch` binding list may not contain a duplicate name",
-                ));
-            }
+        match first_duplicate(bound.iter().copied()) {
+            Some(span) => Err(self.err(
+                span,
+                "a `catch` binding list may not contain a duplicate name",
+            )),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Enforces that a scope's lexically-declared names are unique and do not
@@ -1984,21 +2043,27 @@ impl Validator {
     /// bound by `FunctionDeclaration`s — block-level functions get web-compat
     /// var-style hoisting. Duplicates involving a `let`/`const`/`class`, and any
     /// duplicate at all in strict mode, remain early errors.
+    ///
+    /// Only the scope's *immediate* `var`s are checked here (and a top-level
+    /// scope's function declarations); a `var` nested deeper is checked where
+    /// the walk declares it, against the returned lexical names (the caller
+    /// adds them to [`Validator::var_guard`] for the scope's body).
     fn check_lexical_scope_refs(
         &self,
         body: &[&Stmt],
         top_level: bool,
         strict: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<Box<str>>> {
         let mut lexical: Vec<(&str, Span, bool)> = Vec::new();
         let mut vars: Vec<&str> = Vec::new();
 
         for stmt in body {
-            collect_top_level_decls(stmt, &mut lexical, &mut vars, top_level);
+            collect_top_level_decls(stmt, &mut lexical, &mut vars, top_level, false);
         }
         if lexical.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
+        let owned = || lexical.iter().map(|(n, _, _)| Box::from(*n)).collect();
         // A small scope (most of them) is checked pairwise, without building
         // the sets below.
         if lexical.len() <= 16 && vars.len() <= 32 {
@@ -2013,13 +2078,10 @@ impl Validator {
             }
             for (name, span, _) in &lexical {
                 if vars.contains(name) {
-                    return Err(self.err(
-                        *span,
-                        "a lexical declaration conflicts with a `var` of the same name",
-                    ));
+                    return Err(self.err(*span, LEX_VAR_CONFLICT));
                 }
             }
-            return Ok(());
+            return Ok(owned());
         }
         // Each name, and whether every declaration of it so far is a function
         // (a set, not a pairwise scan: a scope with thousands of declarations —
@@ -2041,25 +2103,23 @@ impl Validator {
         let vars: BTreeSet<&str> = vars.into_iter().collect();
         for (name, span, _) in &lexical {
             if vars.contains(&**name) {
-                return Err(self.err(
-                    *span,
-                    "a lexical declaration conflicts with a `var` of the same name",
-                ));
+                return Err(self.err(*span, LEX_VAR_CONFLICT));
             }
         }
-        Ok(())
+        Ok(owned())
     }
 }
 
 /// Records the top-level lexical and var declarations of a single statement for
-/// the redeclaration check. `var` names are collected through nested
-/// non-function blocks (hoisting); lexical names are only the immediate
-/// declarations of this scope.
+/// the redeclaration check. Lexical names are only the immediate declarations
+/// of this scope; with `deep_vars`, `var` names are collected through nested
+/// non-function blocks (hoisting), otherwise only the immediate ones.
 fn collect_top_level_decls<'a>(
     stmt: &'a Stmt,
     lexical: &mut Vec<(&'a str, Span, bool)>,
     vars: &mut Vec<&'a str>,
     top_level: bool,
+    deep_vars: bool,
 ) {
     match stmt {
         Stmt::Var(decl) => {
@@ -2097,18 +2157,21 @@ fn collect_top_level_decls<'a>(
                 lexical.push((&*id.name, id.span, false));
             }
         }
-        Stmt::Labeled { body, .. } => collect_top_level_decls(body, lexical, vars, top_level),
+        Stmt::Labeled { body, .. } => {
+            collect_top_level_decls(body, lexical, vars, top_level, deep_vars);
+        }
         // An `export <declaration>` / `export default <decl>` contributes its
         // inner declaration's bound names to the enclosing (module top-level)
         // scope, so a duplicate `export function f` + `function f` (or two
         // `export default function`s) is caught by the lexical-uniqueness check.
         Stmt::Export(decl) => {
             if let Some(inner) = export_inner_decl(decl) {
-                collect_top_level_decls(inner, lexical, vars, top_level);
+                collect_top_level_decls(inner, lexical, vars, top_level, deep_vars);
             }
         }
         // `var` hoists out of nested non-function statements.
-        other => collect_vars_only(other, vars),
+        other if deep_vars => collect_vars_only(other, vars),
+        _ => {}
     }
 }
 
