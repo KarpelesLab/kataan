@@ -1017,3 +1017,64 @@ fn dataview_accessors() {
     let want = "0,0,0,0,0,0,0,0,0,false,0,0,false,0,0,0;0,0,0,0,0,0,0,0,0,true,0,2147483648,true,0,6.3e-322,0;1,1,1,1,256,1,1,16777216,1,false,1,1065353216,false,1,3.03865e-319,63;-1,255,255,-1,65535,65535,-1,4294967295,4294967295,false,-1,3212836864,false,-1,3.045e-319,191;127,127,127,127,32512,127,127,2130706432,127,false,127,1123942400,false,127,6.228832e-317,0;-128,128,128,-128,33023,65408,-128,2164260863,4294967168,false,-128,3271557120,false,-128,1.2237e-319,192;-1,255,255,255,65280,255,255,4278190080,255,false,255,1132396544,false,255,7.2669863e-317,64;0,0,0,256,1,256,256,65536,256,false,256,1132462080,false,256,1.41975e-319,0;-1,255,255,-1,65535,65535,65535,4294901760,65535,false,65535,1199570688,false,65535,1.8650332446e-314,64;-1,255,255,32767,65407,32767,-32769,4286578687,4294934527,false,-32769,3338666240,false,-32769,2.652779004e-315,192;0,0,0,0,0,0,-2147483648,128,2147483648,false,2147483648,1325400064,false,2147483648,2.8364e-319,0;-1,255,255,-1,65535,65535,2147483647,4294967167,2147483647,false,-2147483648,3472883712,false,-2147483649,1.73833895480146e-310,193;5,5,5,5,1280,5,5,83886080,5,false,4294967296,1333788672,false,4294967301,4.34584738293563e-310,65;1,1,1,1,256,1,1,16777216,1,false,1.5,1069547520,false,1.5,3.13984e-319,0;-1,255,255,-1,65535,65535,-1,4294967295,4294967295,false,-1.5,3217031168,false,-1.5,3.14616e-319,191;0,0,0,0,0,0,0,0,0,false,0.10000000149011612,1036831949,false,0.1,-1.5423487136675799e-180,63;0,0,0,0,0,0,0,0,0,false,Infinity,2139095040,false,Infinity,3.0418e-319,0;0,0,0,0,0,0,0,0,0,false,-Infinity,4286578688,false,-Infinity,3.04814e-319,255;0,0,0,0,0,0,0,0,0,false,9223372036854776000,1593835520,false,9223372036854776000,2.8365e-319,67;0,0,0,0,0,0,0,0,0,false,-18446744073709552000,3749707776,false,-18446744073709552000,3.04517e-319,0;0,0,0,0,0,0,0,0,0,false,Infinity,2139095040,false,1e+300,-1.3586411504376828e-171,126;0,0,0,0,0,0,0,0,0,false,3.3999999521443642e+38,2139081118,false,3.4e+38,-9.91241469306196e-88,71;0,0,0,0,0,0,0,0,0,false,1.401298464324817e-45,1,false,1e-45,-4.039442943171463e-32,185|true,false,2143289345|RangeError,14906/undefined/993671681,14907/undefined/993671681,14907/undefined/993671681,314/undefined/989986815,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,14907/undefined/993671937,14907/undefined/993671937,15162/undefined/993722879|true,0,true,0,true|0,1290,2580,3870,104128,203870,7740,0,|TypeError|sub00,00,sub00,00,sub0patched,0patched,sub00,00,sub00,0own,sub00,00,|516570|499438\n";
     same_everywhere(source, want);
 }
+
+/// Array `push` / `pop` / `shift` read before their arguments (the method
+/// read a `CallWithMethod` calls): warmed on plain arrays, then holey
+/// arrays, an array with an own property or an own `push`, another
+/// prototype, a subclass, array-likes, a frozen array and primitives; the
+/// method replaced while the arguments are evaluated (the value read is
+/// the one called), replaced mid-loop, made a getter, and replaced with `0`
+/// (which no proof may match); and a `vm` context's arrays.
+#[test]
+fn array_method_reads() {
+    let source = r#"
+    const log = [];
+    // push / pop / shift read before their (computed) arguments, warmed, then every receiver the read leaves alone.
+    const xs = [1, 2, 3];
+    function id(v) { return v; }
+    function run(a, n) { let s = 0; for (let i = 0; i < n; i++) { s += a.push(xs[i % 3], id(i)); s += a.pop(xs[i % 3]); s += a.shift(id(i)) | 0; if (a.length > 20) a.length = 0; } return s; }
+    log.push(run([], 2000), run([7, 8, 9], 2000));
+    // Holey arrays, an own property (side state), another prototype, a subclass, array-likes, primitives.
+    const holey = [1, , 3];
+    const own = [1, 2]; own.extra = 1;
+    const ownPush = [1]; ownPush.push = function (v) { return 'own' + v; };
+    const proto = Object.setPrototypeOf([1, 2], { push(v) { return 'proto' + v; }, pop() { return 'ppop'; }, shift() { return 'pshift'; } });
+    const sub = new (class extends Array {})(); sub.push(4, 5);
+    const like = { length: 0, push: Array.prototype.push, pop: Array.prototype.pop, shift: Array.prototype.shift };
+    const odd = [holey, own, ownPush, proto, sub, like, Object.freeze([1, 2]), 'str', 5];
+    let r = [];
+    for (let k = 0; k < 40; k++) for (const o of odd) { let t = ''; for (const m of ['push', 'pop', 'shift']) { try { t += String(m === 'push' ? o.push(xs[k % 3]) : m === 'pop' ? o.pop(xs[k % 3]) : o.shift(xs[k % 3])) + ','; } catch (e) { t += e.constructor.name + ','; } } if (k === 39) r.push(t); }
+    log.push(r.join('/'));
+    // The method replaced while the arguments are evaluated (the read value is called), then mid-loop, then a getter, then 0.
+    const orig = { push: Array.prototype.push, pop: Array.prototype.pop, shift: Array.prototype.shift };
+    function swap(v) { Array.prototype.push = function () { return 'swapped'; }; return v; }
+    const b = [];
+    let sw = '';
+    for (let i = 0; i < 300; i++) { const n = b.push(i === 200 ? swap(i) : xs[i % 3]); if (i >= 199 && i <= 202) sw += n + ','; Array.prototype.push = orig.push; }
+    log.push(sw, b.length);
+    let mid = 0;
+    for (let i = 0; i < 3000; i++) {
+      if (i === 1000) Array.prototype.shift = function () { return 1000; };
+      if (i === 1500) Array.prototype.shift = orig.shift;
+      if (i === 2000) Object.defineProperty(Array.prototype, 'pop', { get() { mid += 7; return orig.pop; }, configurable: true });
+      if (i === 2500) Object.defineProperty(Array.prototype, 'pop', { value: orig.pop, writable: true, configurable: true });
+      const a = [i, 1];
+      mid += a.shift(xs[i % 3]) + a.pop(id(i));
+    }
+    log.push(mid);
+    let zr = '';
+    for (const m of ['push', 'pop', 'shift']) {
+      Array.prototype[m] = 0;
+      for (let i = 0; i < 30; i++) { try { [1, 2][m](xs[i % 3]); } catch (e) { if (i === 29) zr += e.constructor.name; } }
+      Array.prototype[m] = orig[m];
+    }
+    log.push(zr);
+    // A vm context's arrays.
+    const vm = require('vm');
+    const cf = vm.runInContext("(function (n, xs) { const a = []; let s = 0; for (let i = 0; i < n; i++) { s += a.push(xs[i % 2]); s += a.shift(xs[0]); } return s; })", vm.createContext({}));
+    log.push(cf(2000, [5, 6]), cf(10, xs));
+    console.log(log.join('|'));
+"#;
+    let want = "2006999|2013017|1,1,undefined,/1,1,undefined,/own1,undefined,undefined,/proto1,ppop,pshift,/1,1,undefined,/1,1,undefined,/TypeError,TypeError,TypeError,/TypeError,TypeError,TypeError,/TypeError,TypeError,TypeError,|200,201,202,203,|300|4376750|TypeErrorTypeErrorTypeError|13000|25\n";
+    same_everywhere(source, want);
+}

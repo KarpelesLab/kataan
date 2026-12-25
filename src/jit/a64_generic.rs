@@ -31,7 +31,9 @@
 //! inline, and a `DataView` accessor reads or writes the view its site's
 //! memo names in place (`a64_dv`). A call whose method was read before its arguments
 //! (`CallWithMethod`) takes the same `Map`/`Set` and string paths when that
-//! method is the built-in its site's proof found. Their
+//! method is the built-in its site's proof found, and that read itself of
+//! `push` / `pop` / `shift` on a plain array is the proved built-in with no
+//! call (`arr_push::method_read_enabled`). Their
 //! misses and property writes call the x86-64 tier's runtime helpers (each
 //! site with its own caches, [`Sites`]); every other op is the interpreter's own, run on the same
 //! register file by `jit_helper_exec_op`. So the body has the interpreter's
@@ -1685,13 +1687,74 @@ pub(crate) fn compile(
                 let miss = a.new_label();
                 let done = a.new_label();
                 let got = a.new_label();
+                // `a.push` / `a.pop` / `a.shift` read before the call's
+                // arguments, on an array that owns no named property (no
+                // side-table state) and keeps the default `[[Prototype]]`
+                // (its record the running realm's tag for arrays): the
+                // built-in the site's proof found where the lookup
+                // continues (`native_call::prove_array_push` and the like),
+                // while that slot still holds it — x86-64's method read.
+                // A stale proof is made again and tested once more; any
+                // other receiver is the paths below.
+                let arr_read = matches!(op, Op::GetMethod { .. })
+                    && matches!(key.as_str(), "push" | "pop" | "shift")
+                    && super::arr_push::method_read_enabled();
+                if arr_read {
+                    use super::props::entry_off as E;
+                    let (m, _) = sites.methods.get(next_method)?;
+                    let m = m.get() as u64;
+                    let other = a.new_label();
+                    let prove = a.new_label();
+                    let check = a.new_label();
+                    a.ldrb(10, CTX, i64::from(l.hosted));
+                    a.cbz(10, other);
+                    a.ldr(11, CTX, i64::from(l.realm));
+                    a.ldrb(10, 11, i64::from(l.tagless));
+                    a.cbnz(10, other);
+                    a.ldr(9, REGS, slot(obj));
+                    walk(&mut a, other);
+                    a.ldrb(10, 14, i64::from(l.off_cell_tag));
+                    a.cmp_imm(10, i64::from(l.cell_array_disc));
+                    a.b_cond(Cond::Ne, other);
+                    a.ldrb(10, 14, i64::from(l.off_arr_side));
+                    a.cbnz(10, miss);
+                    a.ldr(11, CTX, i64::from(l.realm));
+                    a.ldrb(10, 11, i64::from(l.array_tag));
+                    a.ldrb(13, 14, i64::from(l.off_arr_proto_set));
+                    a.cmp(10, 13);
+                    a.b_cond(Cond::Ne, miss);
+                    // The proof at the current prototype epoch, and its
+                    // slot still holding the proved method (then in x0).
+                    a.mov_wide(12, m);
+                    a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+                    a.ldr(10, 10, 0);
+                    a.ldr(13, 12, i64::from(E::PROOF_STAMP));
+                    a.cmp(10, 13);
+                    a.b_cond(Cond::Ne, prove);
+                    a.bind(check);
+                    a.ldr(13, 12, i64::from(E::PROOF_PTR));
+                    a.ldr(0, 13, 0);
+                    a.ldr(10, 12, i64::from(E::PROOF_METHOD));
+                    a.cmp(0, 10);
+                    a.b_cond(Cond::Eq, got);
+                    a.b(miss);
+                    a.bind(prove);
+                    a.mov(0, CTX);
+                    a.ldr(1, REGS, slot(obj));
+                    a.mov_wide(2, m);
+                    a.mov_imm(3, 0);
+                    a.call_abs(h.str_proof);
+                    a.mov_wide(12, m);
+                    a.b(check);
+                    a.bind(other);
+                }
                 a.ldr(9, REGS, slot(obj));
                 prop_slot(&mut a, cache, false, miss);
                 a.ldr(0, 15, 0);
                 a.b(got);
                 a.bind(miss);
                 a.mov(0, CTX);
-                a.mov(1, 9);
+                a.ldr(1, REGS, slot(obj));
                 if matches!(op, Op::GetMethod { .. }) {
                     // (A method read first asks the site's built-in memo.)
                     let (m, c) = sites.methods.get(next_method)?;
