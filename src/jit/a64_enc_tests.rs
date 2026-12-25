@@ -213,6 +213,40 @@ fn out_of_range_operands_refuse_the_code() {
 }
 
 #[test]
+fn wide_values_load_from_the_literal_pool() {
+    // `ldr x2, 1f; ldr x3, 1f; ldr x4, 2f; mov x5, #0x12340000; ret`, the
+    // pool after an alignment `brk #0`: `1: .quad 0x123456789abcdef0`,
+    // `2: .quad 0x7fff00011235`, as the GNU assembler encodes them; a
+    // value two instructions build is moved, not loaded.
+    let mut a = A64Assembler::new();
+    a.mov_wide(2, 0x1234_5678_9abc_def0);
+    a.mov_wide(3, 0x1234_5678_9abc_def0);
+    a.mov_wide(4, 0x0000_7fff_0001_1235);
+    a.mov_wide(5, 0x1234_0000);
+    a.ret();
+    let code = a.finish().expect("in reach");
+    let words: Vec<u32> = code
+        .chunks(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    assert_eq!(
+        words,
+        [
+            0x5800_00c2, // ldr x2, +24
+            0x5800_00a3, // ldr x3, +20
+            0x5800_00c4, // ldr x4, +24
+            0xd2a2_4685, // mov x5, #0x12340000
+            0xd65f_03c0, // ret
+            0xd420_0000, // brk #0
+            0x9abc_def0,
+            0x1234_5678,
+            0x0001_1235,
+            0x0000_7fff,
+        ]
+    );
+}
+
+#[test]
 fn adr_reaches_labels_both_ways() {
     // `adr x11, 1f; nop; nop; 1: nop` and `1: nop; nop; adr x2, 1b`, as
     // the GNU assembler encodes them.

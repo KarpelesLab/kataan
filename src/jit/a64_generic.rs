@@ -724,7 +724,7 @@ pub(crate) fn compile(
         a.mov(0, CTX);
         a.mov(1, REGS);
         a.mov_imm(2, n_regs as u64);
-        a.mov_imm(3, core::ptr::from_ref(&ops[pc]) as u64);
+        a.mov_wide(3, core::ptr::from_ref(&ops[pc]) as u64);
         a.call_abs(h.exec_op);
         a.cbnz(0, thrown);
     };
@@ -1500,7 +1500,7 @@ pub(crate) fn compile(
                 a.mov(0, CTX);
                 a.mov(1, REGS);
                 a.mov_imm(2, n_regs as u64);
-                a.mov_imm(3, core::ptr::from_ref(op) as u64);
+                a.mov_wide(3, core::ptr::from_ref(op) as u64);
                 a.mov_imm(4, pc as u64);
                 a.call_abs(h.suspend);
                 a.mov_imm(9, throw_bits);
@@ -1702,7 +1702,7 @@ pub(crate) fn compile(
                 } else {
                     a.mov_imm(2, key.as_ptr() as u64);
                     a.mov_imm(3, key.len() as u64);
-                    a.mov_imm(4, cache);
+                    a.mov_wide(4, cache);
                     a.call_abs(h.get);
                 }
                 a.mov_imm(9, throw_bits);
@@ -1743,7 +1743,7 @@ pub(crate) fn compile(
                 a.ldr(1, REGS, slot(obj));
                 a.mov_imm(2, key.as_ptr() as u64);
                 a.mov_imm(3, key.len() as u64);
-                a.mov_imm(4, cache);
+                a.mov_wide(4, cache);
                 a.ldr(5, REGS, slot(src));
                 a.call_abs(helper);
                 a.mov_imm(9, throw_bits);
@@ -2109,8 +2109,8 @@ pub(crate) fn compile(
                     a.mov(0, CTX);
                     a.mov(1, REGS);
                     a.mov_imm(2, n_regs as u64);
-                    a.mov_imm(3, core::ptr::from_ref(op) as u64);
-                    a.mov_imm(4, cache);
+                    a.mov_wide(3, core::ptr::from_ref(op) as u64);
+                    a.mov_wide(4, cache);
                     a.mov_imm(5, 0);
                     a.call_abs(h.coll_call);
                     a.cbz(0, after);
@@ -2122,7 +2122,7 @@ pub(crate) fn compile(
                 // counting down to the next try. Tested first: only a
                 // hosted run sets the count.)
                 let try_lookup = a.new_label();
-                a.mov_imm(13, skip);
+                a.mov_wide(13, skip);
                 a.ldrb(10, 13, 0);
                 a.cbz(10, try_lookup);
                 a.sub_imm(10, 10, 1);
@@ -2252,7 +2252,7 @@ pub(crate) fn compile(
                 a.mov_imm(10, u64::MAX);
                 a.cmp(0, 10);
                 a.b_cond(Cond::Ne, found);
-                a.mov_imm(13, skip);
+                a.mov_wide(13, skip);
                 a.mov_imm(10, u64::from(CALL_SKIP));
                 a.strb(10, 13, 0);
                 a.b(general);
@@ -2263,15 +2263,15 @@ pub(crate) fn compile(
                 // site to fill (no way of the sequence is tried for it).
                 // (Its next calls skip the walk too, as above.)
                 a.bind(other_recv);
-                a.mov_imm(13, skip);
+                a.mov_wide(13, skip);
                 a.mov_imm(10, u64::from(CALL_SKIP));
                 a.strb(10, 13, 0);
                 a.bind(interp_call);
                 a.mov(0, CTX);
                 a.mov(1, REGS);
                 a.mov_imm(2, n_regs as u64);
-                a.mov_imm(3, core::ptr::from_ref(op) as u64);
-                a.mov_imm(4, cache);
+                a.mov_wide(3, core::ptr::from_ref(op) as u64);
+                a.mov_wide(4, cache);
                 a.mov_imm(5, 0);
                 a.call_abs(h.call_method);
                 a.cbnz(0, thrown);
@@ -2369,7 +2369,7 @@ pub(crate) fn compile(
                 a.mov(0, CTX);
                 a.mov(1, REGS);
                 a.mov_imm(2, n_regs as u64);
-                a.mov_imm(3, core::ptr::from_ref(op) as u64);
+                a.mov_wide(3, core::ptr::from_ref(op) as u64);
                 a.mov_imm(4, alloc::rc::Rc::as_ptr(&sites.lits) as u64);
                 a.mov_imm(5, i as u64);
                 a.call_abs(h.lit_string);
@@ -3507,7 +3507,7 @@ fn emit_native_call(
     a.mov(0, CTX);
     a.mov(1, REGS);
     a.mov_imm(2, n_regs as u64);
-    a.mov_imm(3, core::ptr::from_ref(op) as u64);
+    a.mov_wide(3, core::ptr::from_ref(op) as u64);
     a.mov_imm(4, slow_arg4);
     a.mov_imm(5, site);
     a.call_abs(slow_helper);

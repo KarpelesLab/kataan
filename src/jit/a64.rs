@@ -177,6 +177,10 @@ pub(crate) struct A64Assembler {
     /// frame word only straight-line code may trust, emptied by any call
     /// (see [`clear_after_calls`](Self::clear_after_calls)).
     clear_after_call: Option<i64>,
+    /// The literal pool (see [`mov_wide`](Self::mov_wide)): each distinct
+    /// 64-bit value a `ldr` (literal) loads, with the label of its word,
+    /// laid out after the code by [`finish`](Self::finish).
+    lits: Vec<(u64, Label)>,
 }
 
 impl A64Assembler {
@@ -240,6 +244,18 @@ impl A64Assembler {
     pub(crate) fn finish(mut self) -> Option<Vec<u8>> {
         if self.failed {
             return None;
+        }
+        // The literal pool, eight-byte aligned, after the last instruction
+        // (which never falls through: every body ends in a branch or a
+        // `ret`).
+        if !self.lits.is_empty() {
+            if self.code.len() % 8 != 0 {
+                self.brk(0);
+            }
+            for (v, label) in core::mem::take(&mut self.lits) {
+                self.bind(label);
+                self.code.extend_from_slice(&v.to_le_bytes());
+            }
         }
         for &(at, label, fix) in &self.fixups {
             let target = *self.labels.get(label)?;
@@ -845,10 +861,34 @@ impl A64Assembler {
         self.emit(0xD65F_03C0);
     }
 
-    /// Calls the absolute address `target` (`mov x16, #target; blr x16`).
+    /// Calls the absolute address `target` (`x16` = `target`, by
+    /// [`mov_wide`](Self::mov_wide); `blr x16`).
     pub(crate) fn call_abs(&mut self, target: u64) {
-        self.mov_imm(IP0, target);
+        self.mov_wide(IP0, target);
         self.blr(IP0);
+    }
+
+    /// `xd` = `v`: [`mov_imm`](Self::mov_imm) when that takes at most two
+    /// instructions, else one `ldr xd, <literal>` of the word the pool
+    /// holds for `v` (an address: a helper's, a site's), within the
+    /// ±1 MiB a conditional branch reaches too.
+    pub(crate) fn mov_wide(&mut self, d: Reg, v: u64) {
+        let half = |i: u32| (v >> (16 * i)) & 0xFFFF;
+        let zeros = (0..4).filter(|&i| half(i) == 0).count();
+        let ones = (0..4).filter(|&i| half(i) == 0xFFFF).count();
+        if zeros.max(ones) >= 2 {
+            self.mov_imm(d, v);
+            return;
+        }
+        let label = match self.lits.iter().find(|(w, _)| *w == v) {
+            Some(&(_, l)) => l,
+            None => {
+                let l = self.new_label();
+                self.lits.push((v, l));
+                l
+            }
+        };
+        self.branch_to(0x5800_0000 | rd(d), label, Fix::Imm19);
     }
 
     /// `nop`.
