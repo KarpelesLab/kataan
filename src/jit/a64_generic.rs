@@ -19,7 +19,9 @@
 //! closure that needs nothing but its cell (from the heap's free list, as
 //! the x86-64 tier's `p_alloc_closure`), and a plain array's `push(x, …)`
 //! (up to four values) / `pop()` under its site's proof of the built-in
-//! (`arr_push`); `v === 'lit'` and `a === b` of strings held in their
+//! (`arr_push`), and `shift()` of an array of at most one element;
+//! `Math.f(x)` is computed in place under its site's proof of the
+//! built-in (`a64_math`); `v === 'lit'` and `a === b` of strings held in their
 //! nodes are compared inline (`a64_str::eq_const`); a
 //! `Map`/`Set` method call is served with no call when it can (`a64_coll`:
 //! a scan or hash probe, an in-place update or append) and goes to its lean
@@ -2227,7 +2229,12 @@ pub(crate) fn compile(
                     && (args.len() == 1
                         || (super::push_n_enabled()
                             && (2..=super::arr_push::PUSH_N_MAX).contains(&args.len())));
-                if push || (key == "pop" && args.is_empty()) {
+                // (`a.shift()` too, on an array of at most one element,
+                // where it removes exactly what `pop()` does: x86-64's
+                // `ap_shift`; a longer one, whose shift moves elements, is
+                // the call's.)
+                let shift = key == "shift" && args.is_empty() && super::arr_push::shift_enabled();
+                if push || (key == "pop" && args.is_empty()) || shift {
                     // `a.push(x)` / `a.pop()` with no call (`arr_push`): on
                     // an array without side-table state whose
                     // `[[Prototype]]` record is the running realm's tag for
@@ -2286,6 +2293,10 @@ pub(crate) fn compile(
                         a.ldrb(12, 14, i64::from(l.off_arr_inline_len));
                         a.cmp_imm(12, i64::from(crate::cell::ARRAY_ON_HEAP));
                         a.b_cond(Cond::Eq, heap);
+                        if shift {
+                            a.cmp_imm(12, 1);
+                            a.b_cond(Cond::Hi, call);
+                        }
                         a.cbz(12, empty);
                         a.sub_imm(12, 12, 1);
                         a.add_imm(10, 14, i64::from(l.off_arr_inline));
@@ -2297,6 +2308,10 @@ pub(crate) fn compile(
                         a.b(out);
                         a.bind(heap);
                         a.ldr(12, 14, i64::from(l.off_arr_len));
+                        if shift {
+                            a.cmp_imm(12, 1);
+                            a.b_cond(Cond::Hi, call);
+                        }
                         a.cbz(12, empty);
                         a.sub_imm(12, 12, 1);
                         a.ldr(10, 14, i64::from(l.off_arr_ptr));

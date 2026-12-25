@@ -1,6 +1,6 @@
 //! Differential tests of the generic tier's fast paths for method calls,
-//! closure creation, array `push`/`pop`/elements/`length`, `Map`/`Set` and string
-//! methods (the aarch64 baseline body's inline paths, and the x86-64
+//! closure creation, array `push`/`pop`/`shift`/elements/`length`, `Map`/`Set`
+//! and string methods, `Math` functions (the aarch64 baseline body's inline paths, and the x86-64
 //! tier's): each program prints what node prints, under the interpreter
 //! (`KATAAN_JIT=0`), the default tiering, an eager JIT, an eager JIT taking
 //! forced deoptimization exits, and with frequent verified collections.
@@ -1149,5 +1149,76 @@ fn math_functions() {
     console.log(log.join('|'));
 "#;
     let want = "145353|0 0 0 0 0 0 32 0 0|-0 0 -0 -0 -0 -0 32 -0 -0|NaN NaN NaN NaN NaN NaN 32 NaN NaN|Infinity Infinity Infinity Infinity Infinity Infinity 32 Infinity Infinity|NaN Infinity -Infinity -Infinity -Infinity -Infinity 32 -Infinity -Infinity|0.7071067811865476 0.5 0 1 0 1 32 0.5 0.5|NaN 0.5 -1 -0 -0 -0 32 -0.5 -0.5|1.224744871391589 1.5 1 2 1 2 31 1.5 1.5|1.5811388300841898 2.5 2 3 2 3 30 2.5 2.5|NaN 2.5 -3 -2 -2 -2 0 -2.5 -2.5|NaN 1.5 -2 -1 -1 -1 0 -1.5 -1.5|0.7071067811865475 0.49999999999999994 0 1 0 0 32 0.49999999999999994 0.49999999999999994|NaN 0.49999999999999994 -1 -0 -0 -0 32 -0.49999999999999994 -0.49999999999999994|67108863.99999999 4503599627370495.5 4503599627370495 4503599627370496 4503599627370495 4503599627370496 0 4503599627370495.5 4503599627370495.5|67108864 4503599627370497 4503599627370497 4503599627370497 4503599627370497 4503599627370497 31 4503599627370497 4503599627370497|NaN 4503599627370497 -4503599627370497 -4503599627370497 -4503599627370497 -4503599627370497 0 -4503599627370497 -4503599627370497|1e+150 1e+300 1e+300 1e+300 1e+300 1e+300 32 1e+300 1e+300|NaN 1e+300 -1e+300 -1e+300 -1e+300 -1e+300 32 -1e+300 -1e+300|2.2227587494850775e-162 5e-324 0 1 0 0 32 5e-324 5e-324|NaN 5e-324 -1 -0 -0 -0 32 -5e-324 -5e-324|46340.95001184158 2147483648 2147483648 2147483648 2147483648 2147483648 0 2147483648 2147483648|NaN 2147483648 -2147483648 -2147483648 -2147483648 -2147483648 0 -2147483648 -2147483648|65536.00003814697 4294967301 4294967301 4294967301 4294967301 4294967301 29 4294967301 4294967301|3037000499.97605 9223372036854776000 9223372036854776000 9223372036854776000 9223372036854776000 9223372036854776000 32 9223372036854776000 9223372036854776000|NaN 9223372036854776000 -9223372036854776000 -9223372036854776000 -9223372036854776000 -9223372036854776000 32 -9223372036854776000 -9223372036854776000|4294967296 18446744073709552000 18446744073709552000 18446744073709552000 18446744073709552000 18446744073709552000 32 18446744073709552000 18446744073709552000|1.9235384061671346 3.7 3 4 3 4 30 3.7 3.7|NaN 3.7 -4 -3 -3 -4 0 -3.7 -3.7|NaN 0.3 -1 -0 -0 -0 32 -0.3 -0.3|2.6457513110645907 7 7 7 7 7 29 7 7|0 -0 1 -0 0|0 -0 1 -0 0|-0 -0 1 -0 0|NaN NaN NaN NaN 0|NaN NaN NaN NaN 0|Infinity -Infinity Infinity -Infinity 0|4294967295 5 4294967295 3 -5|2147483648 2 2147483648 2 0|-1 -2147483648 1 -2147483648 -2147483648|987654321 123456789 987654321 3 -67153019|9223372036854776000 3 9223372036854776000 3 0|3.9 -2.9 3.9 -2.9 -6|100000000000000000000 7 100000000000000000000 3 -1250951168|NaN NaN NaN NaN 0|-Infinity Infinity 5 1 NaN|-2,2.5,1,-6;5,4.5,4.5,12;2,2,2,6;|400|-0,-0,NaN,-0,32,0;NaN,NaN,NaN,NaN,32,NaN;3,1.5811388300841898,2.5,2,30,2.5;-2,NaN,1,-3,0,2.5;Infinity,Infinity,Infinity,Infinity,32,Infinity;-7,NaN,0.5,-8,0,7.25;1,0.7071067811865476,0.5,0,32,0.5;-0,NaN,-0,-1,32,0.5;|1866395.5499142262|62866.76680202908|TypeErrorTypeErrorTypeError|22,fake12fs4,22,fake32fs4,|3058620.911765691|19.414213562373096\n";
+    same_everywhere(source, want);
+}
+
+/// Array `shift()`: queues of at most one element (the inline removal) and
+/// longer ones (the call's), inline elements and the `Vec`; length 0, a
+/// length past the elements and a hole as the only element; holes read
+/// through an index on `Array.prototype` and `Object.prototype`, and an
+/// accessor at index 0 on `Array.prototype`; frozen, sealed,
+/// non-extensible and non-writable-length arrays of length 0 and 1;
+/// `shift` replaced mid-loop and restored, an own `shift`, another
+/// prototype, a subclass, an array-like and primitives; and a `vm`
+/// context's arrays.
+#[test]
+fn array_shift() {
+    let source = r#"
+    const log = [];
+    // A queue of at most one element (the inline removal), and longer ones (the call's), inline elements and the Vec.
+    function drain(n, k) { const q = []; let s = 0; for (let i = 0; i < n; i++) { for (let j = 0; j < k; j++) q.push(i * k + j); while (q.length) s += q.shift(); } return s; }
+    log.push(drain(3000, 1), drain(500, 3), drain(100, 40));
+    const big = []; for (let i = 0; i < 200; i++) big.push({ i });
+    let bs = 0; for (let i = 0; i < 200; i++) bs += big.shift().i;
+    log.push(bs, big.length);
+    // Length 0: undefined, the length still 0; an empty array with extra length; a hole as the only element.
+    const e = [];
+    let es = '';
+    for (let i = 0; i < 300; i++) { const r = e.shift(); if (i === 299) es += String(r) + e.length; }
+    const sparse = []; sparse.length = 1;
+    const holey = [, 1]; holey.length = 1;
+    log.push(es, String(sparse.shift()), sparse.length, String(holey.shift()), holey.length);
+    // A hole read through the prototype: an index on Array.prototype (and Object.prototype), then a setter there.
+    Array.prototype[0] = 'proto0';
+    let ph = '';
+    for (let i = 0; i < 100; i++) { const a = []; a.length = 1; const r = a.shift(); if (i === 99) ph += r + a.length; }
+    delete Array.prototype[0];
+    Object.prototype[0] = 'obj0';
+    { const a = [, 2]; a.length = 1; ph += ',' + a.shift(); }
+    delete Object.prototype[0];
+    let sets = 0;
+    Object.defineProperty(Array.prototype, '0', { get() { return 'g'; }, set(v) { sets++; }, configurable: true });
+    let gs = '';
+    for (let i = 0; i < 200; i++) { const a = [i]; const r = a.shift(); if (i === 199) gs += r + ',' + a.length; const b = [i, i + 1]; const r2 = b.shift(); if (i === 199) gs += ',' + r2 + ',' + b.length + ',' + b[0]; }
+    delete Array.prototype[0];
+    log.push(ph, gs, sets);
+    // Frozen, sealed, non-extensible, non-writable length, length 0 and 1.
+    const odd = [Object.freeze([]), Object.freeze([1]), Object.seal([2]), Object.seal([]), Object.preventExtensions([3]), Object.defineProperty([4], 'length', { writable: false }), Object.defineProperty([], 'length', { writable: false })];
+    let oe = [];
+    for (let r = 0; r < 60; r++) for (const o of odd) { try { const v = o.shift(); if (r === 59) oe.push(String(v) + o.length); } catch (x) { if (r === 59) oe.push(x.constructor.name + o.length); } }
+    log.push(oe.join());
+    // shift replaced mid-loop, restored; own shift; another prototype; a subclass; array-likes and primitives.
+    const orig = Array.prototype.shift;
+    let ms = 0;
+    for (let i = 0; i < 3000; i++) {
+      if (i === 1000) Array.prototype.shift = function () { return 1000; };
+      if (i === 1500) Array.prototype.shift = orig;
+      const a = [i];
+      ms += a.shift();
+      if (i === 2000) a.shift = () => -5;
+      if (i === 2000) ms += a.shift();
+    }
+    log.push(ms);
+    const others = [Object.setPrototypeOf([1], { shift() { return 'p'; } }), new (class extends Array {})(), { length: 1, 0: 'like', shift: orig }, 'str', 5];
+    let ot = '';
+    for (let r = 0; r < 50; r++) for (const o of others) { try { const v = o.shift(); if (r === 49) ot += String(v) + ','; } catch (x) { if (r === 49) ot += x.constructor.name + ','; } }
+    log.push(ot);
+    // A vm context's arrays.
+    const vm = require('vm');
+    const cf = vm.runInContext("(function (n) { const q = []; let s = 0; for (let i = 0; i < n; i++) { q.push(i); s += q.shift(); } return s; })", vm.createContext({}));
+    log.push(cf(2000), cf(3));
+    console.log(log.join('|'));
+"#;
+    let want = "4498500|1124250|7998000|19900|0|undefined0|undefined|0|undefined|0|proto00,obj0|199,0,199,1,200|0|TypeError0,TypeError1,TypeError1,undefined0,undefined0,TypeError1,TypeError0|4373745|p,undefined,undefined,TypeError,TypeError,|1999000|3\n";
     same_everywhere(source, want);
 }
