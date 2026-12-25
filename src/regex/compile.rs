@@ -25,6 +25,8 @@ pub(crate) fn compile(
         group_names,
         unicode,
         reverse: false,
+        base: 0,
+        nested: 0,
     };
     c.emit(Inst::Save(0));
     c.compile(ast)?;
@@ -50,9 +52,104 @@ struct Compiler<'a> {
     /// right. A lookahead nested inside a lookbehind resets to forward; a nested
     /// lookbehind flips back to reverse.
     reverse: bool,
+    /// Instructions already committed by the enclosing compilers (the parent
+    /// program a lookaround sub-program is being compiled for, and its parents).
+    /// Lookaround bodies are compiled by separate sub-compilers, but they share
+    /// one instruction budget with the whole pattern: `check_size` counts
+    /// `base + prog.len() + nested` against `MAX_PROG_SIZE`.
+    base: usize,
+    /// Total instructions held inside the lookaround sub-programs embedded in
+    /// `prog` (recursively), which `prog.len()` counts as one `Look` each.
+    nested: usize,
 }
 
-impl Compiler<'_> {
+impl<'a> Compiler<'a> {
+    /// Instructions this compiler accounts for against the shared budget.
+    fn total(&self) -> usize {
+        self.base
+            .saturating_add(self.prog.len())
+            .saturating_add(self.nested)
+    }
+
+    /// A sub-compiler for a lookaround body, sharing this compiler's budget.
+    fn sub(&self, reverse: bool) -> Compiler<'a> {
+        Compiler {
+            prog: Vec::new(),
+            groups: 0,
+            group_names: self.group_names,
+            unicode: self.unicode,
+            reverse,
+            // `+ 1` for the `Look`/`LookBehind` instruction that will hold it.
+            base: self.total().saturating_add(1),
+            nested: 0,
+        }
+    }
+
+    /// A pure lower bound on the instructions `compile(node)` emits (including
+    /// lookaround sub-programs), used to reject an over-budget bounded
+    /// quantifier before expanding it. Linear in the size of `node` — unlike
+    /// compiling a throwaway copy, it does not re-walk nested quantifiers once
+    /// per enclosing level, which was exponential in nesting depth.
+    fn est_size(&self, node: &Node) -> usize {
+        match node {
+            Node::Empty => 0,
+            Node::Char(c) => {
+                if !self.unicode && *c > 0xFFFF {
+                    2
+                } else {
+                    1
+                }
+            }
+            Node::Any
+            | Node::Start
+            | Node::End
+            | Node::WordBoundary { .. }
+            | Node::Class { .. }
+            | Node::ClassSet { .. }
+            | Node::Backref(_)
+            | Node::NamedBackref(_) => 1,
+            Node::Concat(nodes) => nodes
+                .iter()
+                .fold(0usize, |a, n| a.saturating_add(self.est_size(n))),
+            Node::Group { index, inner } => {
+                let extra = if index.is_some() { 2 } else { 0 };
+                self.est_size(inner).saturating_add(extra)
+            }
+            Node::Modifier { inner, .. } => self.est_size(inner).saturating_add(2),
+            Node::Alt(branches) => branches
+                .iter()
+                .fold(0usize, |a, n| a.saturating_add(self.est_size(n)))
+                .saturating_add(branches.len().saturating_sub(1).saturating_mul(2)),
+            // The `Look` itself plus its body and the body's trailing `Match`.
+            Node::Look { inner, .. } | Node::LookBehind { inner, .. } => {
+                self.est_size(inner).saturating_add(2)
+            }
+            Node::Repeat {
+                inner, min, max, ..
+            } => {
+                let i = self.est_size(inner);
+                let (min, max) = if can_match_empty(inner) {
+                    (*min, *max)
+                } else {
+                    let cap = crate::limits::DEFAULT_MAX_STRING_LEN;
+                    if *min > cap {
+                        return 1;
+                    }
+                    (*min, max.filter(|m| *m <= cap))
+                };
+                let mandatory = min.saturating_mul(i);
+                match max {
+                    // Each optional copy is a `Split` around one body.
+                    Some(max) => mandatory.saturating_add(
+                        max.saturating_sub(min).saturating_mul(i.saturating_add(1)),
+                    ),
+                    // `Split; body; Jmp`.
+                    None => mandatory.saturating_add(i).saturating_add(2),
+                }
+            }
+        }
+    }
+
     fn emit(&mut self, inst: Inst) -> usize {
         self.prog.push(inst);
         self.prog.len() - 1
@@ -65,7 +162,7 @@ impl Compiler<'_> {
     /// Emits, then errors if the program has grown past the instruction budget.
     /// Checked after each emit so even a runaway expansion stops promptly.
     fn check_size(&self) -> Result<(), RegexError> {
-        if self.prog.len() > MAX_PROG_SIZE {
+        if self.total() > MAX_PROG_SIZE {
             return Err(RegexError::new("compiled pattern too large"));
         }
         Ok(())
@@ -163,16 +260,15 @@ impl Compiler<'_> {
             Node::Look { neg, inner } => {
                 // A lookahead always matches forward (direction `+1`), even when
                 // nested inside a lookbehind — reset `reverse`.
-                let mut sub = Compiler {
-                    prog: Vec::new(),
-                    groups: 0,
-                    group_names: self.group_names,
-                    unicode: self.unicode,
-                    reverse: false,
-                };
+                let mut sub = self.sub(false);
                 sub.compile(inner)?;
                 sub.emit(Inst::Match);
+                sub.check_size()?;
                 self.groups = self.groups.max(sub.groups);
+                self.nested = self
+                    .nested
+                    .saturating_add(sub.prog.len())
+                    .saturating_add(sub.nested);
                 self.emit(Inst::Look {
                     neg: *neg,
                     prog: sub.prog,
@@ -182,16 +278,15 @@ impl Compiler<'_> {
                 // A lookbehind matches right-to-left (direction `-1`): compile its
                 // body in reverse so the VM consumes the subject backward from the
                 // assertion point.
-                let mut sub = Compiler {
-                    prog: Vec::new(),
-                    groups: 0,
-                    group_names: self.group_names,
-                    unicode: self.unicode,
-                    reverse: true,
-                };
+                let mut sub = self.sub(true);
                 sub.compile(inner)?;
                 sub.emit(Inst::Match);
+                sub.check_size()?;
                 self.groups = self.groups.max(sub.groups);
+                self.nested = self
+                    .nested
+                    .saturating_add(sub.prog.len())
+                    .saturating_add(sub.nested);
                 self.emit(Inst::LookBehind {
                     neg: *neg,
                     prog: sub.prog,
@@ -326,23 +421,22 @@ impl Compiler<'_> {
             // Bounded `{min,max}`: project the expanded size *before* emitting any
             // copies, so a bound like `a{1000000}` (or `(a{K}){K}`) is rejected up
             // front rather than after it has already allocated a huge program
-            // (RE-3). One copy of `inner` is compiled into a scratch program to
-            // learn its instruction count.
+            // (RE-3). `est_size` is a pure lower bound on one copy's size
+            // (lookaround bodies included); compiling a scratch copy instead
+            // re-compiled every nested bounded quantifier once per enclosing
+            // level, exponential in nesting depth.
             Some(max) => {
-                let mut probe = Compiler {
-                    prog: Vec::new(),
-                    groups: 0,
-                    group_names: self.group_names,
-                    unicode: self.unicode,
-                    reverse: self.reverse,
-                };
-                probe.compile(inner)?;
-                let inner_size = probe.prog.len().max(1);
+                // A `{0}` copy is never compiled, but a static error inside it
+                // (a negated `v`-mode class holding strings) must still be
+                // reported, as compiling the old size probe did.
+                if max == 0 {
+                    check_static_errors(inner)?;
+                }
+                let inner_size = self.est_size(inner).max(1);
                 // Each mandatory copy is `inner_size`; each optional copy adds ~1
                 // split around `inner_size`.
                 let projected = self
-                    .prog
-                    .len()
+                    .total()
                     .saturating_add(max.saturating_mul(inner_size.saturating_add(1)));
                 if projected > MAX_PROG_SIZE {
                     return Err(RegexError::new("compiled pattern too large"));
@@ -649,6 +743,28 @@ fn can_match_empty(node: &Node) -> bool {
         Node::Concat(kids) => kids.iter().all(can_match_empty),
         Node::Alt(kids) => kids.iter().any(can_match_empty),
         Node::Repeat { inner, min, .. } => *min == 0 || can_match_empty(inner),
+    }
+}
+
+/// Reports the compile errors `compile(node)` raises independently of the
+/// instruction budget: a negated `v`-mode class that may contain strings.
+fn check_static_errors(node: &Node) -> Result<(), RegexError> {
+    match node {
+        Node::ClassSet { neg: true, set } => {
+            if set_strings(set).iter().any(|s| s.len() != 1) {
+                return Err(RegexError::new(
+                    "negated character class may not contain strings",
+                ));
+            }
+            Ok(())
+        }
+        Node::Group { inner, .. }
+        | Node::Modifier { inner, .. }
+        | Node::Look { inner, .. }
+        | Node::LookBehind { inner, .. }
+        | Node::Repeat { inner, .. } => check_static_errors(inner),
+        Node::Concat(kids) | Node::Alt(kids) => kids.iter().try_for_each(check_static_errors),
+        _ => Ok(()),
     }
 }
 

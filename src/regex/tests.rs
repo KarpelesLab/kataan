@@ -1363,3 +1363,59 @@ fn validate_agrees_with_new() {
         assert_eq!(new, checked, "/{src}/{flags}");
     }
 }
+
+/// Lookaround bodies are compiled by sub-compilers, but they share the
+/// pattern's instruction budget, and a bounded quantifier's size projection
+/// counts them: `(?:(?=a{10000})){10000}` was 10^8 instructions (an abort),
+/// both from `new` and from parse-time `validate`.
+#[test]
+fn lookaround_bodies_count_against_program_size() {
+    for p in [
+        "(?:(?=a{10000})){10000}",
+        "(?:(?<=a{10000})){10000}",
+        "(?:(?!(?=a{10000}))){10000}",
+        "(?=a{60000})(?=a{60000})",
+    ] {
+        assert!(Regex::new(p, "").is_err(), "{p}");
+        assert!(Regex::validate(p, "").is_err(), "{p}");
+    }
+    let r = Regex::new("(?:(?=a{100})){100}b", "").unwrap();
+    assert!(r.is_match(&("a".repeat(100) + "b")) || !r.is_match("b"));
+    assert!(
+        Regex::new("(?=(a{3}))\\1{2}", "")
+            .unwrap()
+            .is_match("aaaaaa")
+    );
+}
+
+/// A bounded quantifier's size check is a pure walk of the parsed tree: the
+/// throwaway compile it replaced re-compiled each nested level once per
+/// enclosing level, exponential in nesting depth (~1 min at depth 30).
+#[test]
+fn nested_bounded_quantifiers_compile_linearly() {
+    let n = 40;
+    let p = "(?:".repeat(n) + "a" + &")?".repeat(n);
+    let r = Regex::new(&p, "").unwrap();
+    assert_eq!(r.find_from("a", 0), Some((0, 1)));
+    assert_eq!(r.find_from("b", 0), Some((0, 0)));
+    let p = "(?:".repeat(n) + "a" + &"){1,2}".repeat(n);
+    assert!(Regex::new(&p, "").is_err());
+    // `{0}` still reports a static error in the copy it never emits.
+    assert!(Regex::new("[^\\q{ab}]{0}", "v").is_err());
+}
+
+/// Clearing a quantified group's captures stashes them on the backtracker's
+/// side stack; that stack is capped (and the clear charged per slot) like the
+/// frame stack, so a group with thousands of captures iterated over a long
+/// subject gives up cleanly instead of growing to gigabytes.
+#[test]
+fn capture_clear_side_stack_is_bounded() {
+    let p = "(?:(a)".to_string() + &"|(b)".repeat(10_000) + ")*$";
+    let r = Regex::new(&p, "").unwrap();
+    let subject = "a".repeat(100_000);
+    let _ = r.find_from(&subject, 0);
+    // Ordinary quantified captures are unaffected.
+    let c = re("(?:(a)|(b))*", "").captures_from("abab", 0).unwrap();
+    assert_eq!(c.group(2), Some((3, 4)));
+    assert_eq!(c.group(1), None);
+}

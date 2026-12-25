@@ -526,6 +526,15 @@ impl Ctx<'_> {
         self.steps.set(n);
         n <= self.budget
     }
+
+    /// Records `n` steps at once (an instruction whose work is proportional to
+    /// `n`, such as clearing `n` capture slots); `false` once over budget.
+    #[inline]
+    fn tick_n(&self, n: usize) -> bool {
+        let n = self.steps.get().saturating_add(n as u64);
+        self.steps.set(n);
+        n <= self.budget
+    }
 }
 
 /// The backtracking executor's explicit stack. `frames` holds choice points
@@ -796,6 +805,13 @@ fn backtrack(
                 Inst::ClearCaptures { from, to } => {
                     let lo = (*from).min(saves.len());
                     let hi = (*to + 1).min(saves.len());
+                    // Clearing `n` slots saves `n` slots on the side stack, so
+                    // it costs `n` steps and counts against the stack cap — one
+                    // frame per iteration could otherwise stash thousands of
+                    // slots each (`/(?:(a)|(b)|…)*/`) with no bound at all.
+                    if !ctx.tick_n(hi - lo) || slots.len() + (hi - lo) > MAX_STACK {
+                        return false;
+                    }
                     slots.extend_from_slice(&saves[lo..hi]);
                     stack.push(Frame::Clear { lo, n: hi - lo });
                     for s in &mut saves[lo..hi] {
@@ -900,6 +916,10 @@ fn backtrack(
                         // Positive: adopt the sub-match's captures; a later failure
                         // restores the originals so backtracking past the assertion
                         // is sound.
+                        if !ctx.tick_n(saves.len()) || slots.len() + saves.len() > MAX_STACK {
+                            *sub_pool = Some(sc);
+                            return false;
+                        }
                         slots.extend_from_slice(saves);
                         saves.copy_from_slice(&sc.saves);
                         stack.push(Frame::Saves);
