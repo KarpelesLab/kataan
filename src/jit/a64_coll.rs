@@ -22,6 +22,11 @@
 //! (`jit_helper_coll_lookup` / `jit_helper_coll_write`, which run no code),
 //! whose miss is the site's lean helper and then the interpreter's call,
 //! with nothing done.
+//!
+//! A body with a `get` after a `has` (or a `set` after a `get`) of one key
+//! register keeps x86-64's lookup memo in its frame ([`MEMO_RECV`]): a
+//! lookup on a `Map` notes its receiver, key and entry, and the later site
+//! answers from it (or updates that entry in place) with no scan or probe.
 
 use super::Label;
 use super::a64::{A64Assembler, Cond, Shift};
@@ -131,6 +136,17 @@ const POS: u8 = 3;
 const MASK: u8 = 4;
 const SLOTS: u8 = 1;
 
+/// The body's `Map` lookup memo (`coll::CollMemo`), `fp`-relative: the
+/// receiver's bits (`0`, which no collection's are, while empty), the key's
+/// bits as the program passed them and the entry found (`0`: none has the
+/// key). The receiver word is emptied at every entry and after every call
+/// (`A64Assembler::clear_after_calls`): only Rust code, behind a call, can
+/// reallocate a collection's entries, index it, free or reuse its slot or
+/// change its `[[Prototype]]`; the inline writes empty it themselves.
+pub(super) const MEMO_RECV: i64 = 48;
+const MEMO_KEY: i64 = 56;
+const MEMO_ENTRY: i64 = 64;
+
 /// `NanBox::handle(0)`: a value is a heap handle iff it is, unsigned, at
 /// least this.
 const FLOOR: u64 = NanBox::handle(0).to_bits();
@@ -188,7 +204,9 @@ pub(super) fn barrier(a: &mut A64Assembler, l: &Layout, (v, cont): (u8, u8), mis
 /// with `x14` the receiver's slot (a `Map`/`Set` cell, its tag checked),
 /// `x11` the realm and `x12` / `x13` the arena, as the body's walk leaves
 /// them. The result stored to `dst` and on to `after`; anything not served
-/// to `lean` (the site's lean helper), with nothing done.
+/// to `lean` (the site's lean helper), with nothing done. `memo`: when the
+/// body keeps the lookup memo ([`MEMO_RECV`]), how this site uses it
+/// (`coll::MEMO_CHECK` / `MEMO_FILL`; any write empties it).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
     a: &mut A64Assembler,
@@ -199,6 +217,7 @@ pub(super) fn emit(
     (recv, key, val, dst): (u16, u16, u16, u16),
     ms: u64,
     (lean, after): (Label, Label),
+    memo: Option<u8>,
 ) {
     let cl = &c.c;
     let [stamp, ptr, method, is_set, tries] = c.site.map(i64::from);
@@ -255,6 +274,33 @@ pub(super) fn emit(
     a.ldr(9, 0, is_set);
     a.cmp(10, 9);
     a.b_cond(Cond::Ne, stale);
+    // The memo's answer, under the proof of `Map` kind (the receiver's): a
+    // lookup's, or the entry a `set` updates in place.
+    let use_memo = |flag: u8| memo.is_some_and(|m| m & flag != 0);
+    let check = use_memo(super::coll::MEMO_CHECK)
+        && matches!(kind, Kind::Lookup(_) | Kind::Write(CollWrite::MapSet));
+    if check {
+        let miss = a.new_label();
+        a.cbnz(9, miss);
+        a.ldr(9, REGS, slot(recv));
+        a.ldr(10, super::a64::FP, MEMO_RECV);
+        a.cmp(9, 10);
+        a.b_cond(Cond::Ne, miss);
+        a.ldr(9, REGS, slot(key));
+        a.ldr(10, super::a64::FP, MEMO_KEY);
+        a.cmp(9, 10);
+        a.b_cond(Cond::Ne, miss);
+        a.ldr(E, super::a64::FP, MEMO_ENTRY);
+        if w.is_none() {
+            a.cbz(E, absent);
+        }
+        a.cbnz(E, found);
+        a.bind(miss);
+    }
+    // (A change to any collection's entries empties the memo.)
+    if memo.is_some() && w.is_some() {
+        a.str(super::a64::ZR, super::a64::FP, MEMO_RECV);
+    }
     // The key's bits, `-0` as `+0`.
     a.ldr(K, REGS, slot(key));
     a.mov_imm(10, NanBox::number(-0.0).to_bits());
@@ -297,7 +343,25 @@ pub(super) fn emit(
                 a.bind(hashed);
                 hash_probe(a, l, c, (found, absent, probe));
             }
+            // A lookup's answer noted in the memo (the entry, or `0`), for
+            // a `Map`.
+            let fill = use_memo(super::coll::MEMO_FILL);
+            let note = |a: &mut A64Assembler, entry: u8| {
+                let skip = a.new_label();
+                a.mov_imm(10, ms);
+                a.ldr(9, 10, is_set);
+                a.cbnz(9, skip);
+                a.ldr(9, REGS, slot(recv));
+                a.str(9, super::a64::FP, MEMO_RECV);
+                a.ldr(9, REGS, slot(key));
+                a.str(9, super::a64::FP, MEMO_KEY);
+                a.str(entry, super::a64::FP, MEMO_ENTRY);
+                a.bind(skip);
+            };
             a.bind(absent);
+            if fill {
+                note(a, super::a64::ZR);
+            }
             result(
                 a,
                 if get {
@@ -307,6 +371,9 @@ pub(super) fn emit(
                 },
             );
             a.bind(found);
+            if fill {
+                note(a, E);
+            }
             if get {
                 a.ldr(0, E, i64::from(cl.entry_val));
                 a.str(0, REGS, slot(dst));

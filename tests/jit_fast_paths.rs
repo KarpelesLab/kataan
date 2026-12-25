@@ -598,3 +598,67 @@ fn string_methods() {
     let want = "257696|269190|324346|274758|319373|24150025|0|N,97,97,98,97,N,N,N,N,100,97,97,98,101,97,99|120000|hd104hélhéll4true1414203falsetrue;  32 he hel6true1511203falsefalse;ol111o �o 😀4true1414203falsetrue;ld108lo lo w6true1511203falsefalse; r32 wo wor10true1414203falsetrue;  32  h  he6true1511203falsefalse;ld108lo lo �4true1414203falsetrue;l 108llollo 6true1511203falsefalse;�l56832� w� wo10true1414203falsetrue;wd119worworl9true1511203falsefalse;|792600|224800|248000|154875|RangeErrorRangeError|20000|84000ctx|98|bc|199999|999\n";
     same_everywhere(source, want);
 }
+
+/// The `Map` lookup memo (a `get` after a `has`, a `set` after a `get` of
+/// the same key): present and absent keys of small and indexed maps, the
+/// map changed in between (deleted inline and by a call, set, re-set), the
+/// counting idiom, a site over Maps and Sets, two maps with one key in
+/// turn, `-0` and `NaN` keys, and collections between the two calls.
+#[test]
+fn collection_lookup_memo() {
+    let source = r#"
+    const log = [];
+    // has then get, small and indexed maps, present and absent keys, String and Number keys.
+    function hg(m, n) { let s = 0; for (let i = 0; i < n; i++) { const k = i % 50; if (m.has(k)) s += m.get(k); else s -= 1; if (m.has('s' + k)) s += m.get('s' + k); } return s; }
+    const small = new Map([[1, 10], [3, 30], ['s3', 300]]);
+    const big = new Map();
+    for (let i = 0; i < 40; i += 2) { big.set(i, i * 2); big.set('s' + i, i); }
+    log.push(hg(small, 2000), hg(big, 2000));
+    // The map changed between has and get: deleted, set, cleared, by a call and inline.
+    const m = new Map();
+    for (let i = 0; i < 20; i++) m.set(i, i);
+    let ch = 0;
+    function drop(mm, k) { mm.delete(k); }
+    for (let i = 0; i < 3000; i++) {
+      const k = i % 20;
+      if (m.has(k)) {
+        if (i % 3 === 0) m.delete(k);
+        else if (i % 3 === 1) drop(m, k);
+        else m.set(k, -k);
+        const v = m.get(k);
+        ch += v === undefined ? 1000 : v;
+        m.set(k, k);
+      }
+    }
+    log.push(ch, m.size);
+    // set(k, get(k) + 1): the counting idiom; a Set receiver at the same shape of code.
+    const cnt = new Map();
+    const words = ['a', 'b', 'c', 'a', 'd', 'a', 'b'];
+    for (let i = 0; i < 7000; i++) { const w = words[i % 7]; cnt.set(w, (cnt.get(w) || 0) + 1); }
+    log.push([...cnt].join());
+    const big2 = new Map();
+    for (let i = 0; i < 100; i++) big2.set(i, 0);
+    for (let i = 0; i < 5000; i++) { const k = i % 120; if (big2.has(k)) big2.set(k, big2.get(k) + 1); else big2.set(k, 1); }
+    let b2 = 0; for (const [k, v] of big2) b2 += k * v;
+    log.push(big2.size, b2);
+    const st = new Set([1, 2, 3]);
+    function either(c, k) { return c.has(k) ? (c.get ? c.get(k) : 'set') : 'no'; }
+    let es = '';
+    for (let i = 0; i < 1000; i++) { const r = either(i % 2 ? st : small, i % 4); if (i < 8) es += r + ','; }
+    log.push(es);
+    // Two maps with the same key in turn; a key that is -0 / NaN; get through a subclass.
+    const ma = new Map([[0, 'a'], [NaN, 'na']]), mb = new Map([[0, 'b']]);
+    let ab = '';
+    for (let i = 0; i < 1000; i++) { const mm = i % 2 ? ma : mb; const k = i % 3 === 0 ? -0 : (i % 3 === 1 ? 0 : NaN); if (mm.has(k)) { const v = mm.get(k); if (i < 12) ab += v; } else if (i < 12) ab += '-'; }
+    log.push(ab);
+    // GC between has and get (allocation in between).
+    const gm = new Map();
+    for (let i = 0; i < 30; i++) gm.set('k' + i, { i });
+    let gs = 0, junk = [];
+    for (let i = 0; i < 3000; i++) { const k = 'k' + (i % 35); if (gm.has(k)) { junk.push(new Array(20).fill(i)); if (junk.length > 50) junk = []; gs += gm.get(k).i; } }
+    log.push(gs);
+    console.log(log.join('|'));
+"#;
+    let want = "11680|44400|1990500|20|a,3000,b,2000,c,1000,d,1000|120|295900|no,set,no,set,no,set,no,set,|ba-abnaba-abna|37275\n";
+    same_everywhere(source, want);
+}

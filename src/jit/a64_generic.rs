@@ -647,12 +647,29 @@ pub(crate) fn compile(
         a.new_label()
     };
 
+    // The `Map` lookup memo (`a64_coll`, as the x86-64 tier's
+    // `coll::CollMemo`): for a body with a site that uses it, three frame
+    // words above the saved registers, the receiver's emptied by the
+    // prologue (so at every entry) and after every call.
+    let memo_plan = if l.coll.is_some() && super::coll::memo_enabled() {
+        super::coll::memo_plan(ops)
+    } else {
+        Vec::new()
+    };
+    let has_memo = !memo_plan.is_empty();
+    let frame: i32 = if has_memo { 80 } else { 48 };
+    if has_memo {
+        a.clear_after_calls(Some(super::a64_coll::MEMO_RECV));
+    }
     // Prologue: the frame record and the four callee-saved registers.
     let prologue = |a: &mut A64Assembler| {
-        a.stp_pre(FP, LR, SP, -48);
+        a.stp_pre(FP, LR, SP, -frame);
         a.mov_sp(FP, SP);
         a.stp(CTX, REGS, SP, 16);
         a.stp(COUNT, QNAN_R, SP, 32);
+        if has_memo {
+            a.str(super::a64::ZR, FP, super::a64_coll::MEMO_RECV);
+        }
         a.mov(CTX, 0);
         a.mov(REGS, 1);
         a.mov_imm(COUNT, 1); // poll at the first back-edge
@@ -1812,6 +1829,7 @@ pub(crate) fn compile(
                             (recv, k, v, dst),
                             ms,
                             (lean, after),
+                            has_memo.then(|| memo_plan.get(pc).copied().unwrap_or(0)),
                         );
                         a.bind(lean);
                     }
@@ -2661,7 +2679,7 @@ pub(crate) fn compile(
     a.bind(epilogue);
     a.ldp(COUNT, QNAN_R, SP, 32);
     a.ldp(CTX, REGS, SP, 16);
-    a.ldp_post(FP, LR, SP, 48);
+    a.ldp_post(FP, LR, SP, frame);
     a.ret();
     // The native-call entry (see the function docs): x2 = argc, x3 = argv,
     // x4 = the captures, x5 = `this`.

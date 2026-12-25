@@ -173,6 +173,10 @@ pub(crate) struct A64Assembler {
     /// Set when an operand could not be encoded (an immediate out of
     /// range): [`finish`](Self::finish) then refuses the code.
     failed: bool,
+    /// When set, every `blr` is followed by `str xzr, [fp, #disp]`: a
+    /// frame word only straight-line code may trust, emptied by any call
+    /// (see [`clear_after_calls`](Self::clear_after_calls)).
+    clear_after_call: Option<i64>,
 }
 
 impl A64Assembler {
@@ -180,6 +184,13 @@ impl A64Assembler {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// From now on, empties the frame word at `[fp + disp]` right after
+    /// every call (`blr`, so every [`call_abs`](Self::call_abs) too); `None`
+    /// stops it.
+    pub(crate) fn clear_after_calls(&mut self, disp: Option<i64>) {
+        self.clear_after_call = disp;
     }
 
     /// The bytes emitted so far.
@@ -794,9 +805,13 @@ impl A64Assembler {
         self.emit(0xD61F_0000 | rn(n));
     }
 
-    /// `blr xn`.
+    /// `blr xn` (and the word [`clear_after_calls`](Self::clear_after_calls)
+    /// names emptied after it).
     pub(crate) fn blr(&mut self, n: Reg) {
         self.emit(0xD63F_0000 | rn(n));
+        if let Some(d) = self.clear_after_call {
+            self.str(ZR, FP, d);
+        }
     }
 
     /// `ret` (to `x30`).
