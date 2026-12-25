@@ -29,8 +29,12 @@
 //! Loop back-edges are necessary but not sufficient. A program can also spin
 //! without a back-edge — deep recursion, or one long-running builtin
 //! (`"x".repeat(1e9)`, a large `sort`, a catastrophic regex). So the engine
-//! checks at back-edges *and* at call entry, and the regex VM folds the flag
-//! into its existing step budget. See `Interp::check_interrupt`.
+//! checks at back-edges *and* at call entry. See `Interp::check_interrupt`.
+//!
+//! The regex matcher does **not** poll the flag: a single match runs to
+//! completion (or to its own step budget, `limits::DEFAULT_REGEX_STEP_BASE`
+//! plus a per-code-unit allowance, after which it gives up as a no-match), and
+//! the interrupt is observed at the engine's next check point after it returns.
 //!
 //! # Deliberately not catchable
 //!
