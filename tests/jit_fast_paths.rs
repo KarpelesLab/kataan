@@ -777,3 +777,87 @@ fn string_equality() {
     let want = "15,10,26,10,0,10,10,42,74,138,10,266,10,522,1034,2058,10,10,10,14,10,10,10,10,10,10,10,10,14,14,2,10,10|falsetruefalsetrue;truefalsetruefalse;truefalsetruefalse;|1804500|7500|10101010000000100100|true|true|true|false|true\n";
     same_everywhere(source, want);
 }
+
+/// Array `push` of several values (`CallMethod`) and of values read after the
+/// method (`CallWithMethod`): inline elements filling up into the `Vec`, the
+/// new length as the result, old arrays given objects (the write barrier),
+/// receivers the inline append leaves alone (frozen, sealed, non-extensible,
+/// a non-writable `length`, array-likes, a subclass, typed arrays, strings),
+/// past the length limit, a setter on `Array.prototype`, `push` redefined,
+/// shadowed and replaced with a non-callable (also a string and a `Map`
+/// method replaced with `0`, which the empty proofs must never match), and a
+/// `vm` context's arrays.
+#[test]
+fn array_push_values() {
+    let source = r#"
+    const log = [];
+    // push of 2..5 values (5: past the inline count), inline elements filling up into the Vec.
+    function fill(n) { const a = []; for (let i = 0; i < n; i++) { a.push(i, -i); a.push(i, i, i); a.push(i, 1, 2, 3); a.push(9, 8, 7, 6, 5); } return a; }
+    const f = fill(300);
+    log.push(f.length, f.slice(0, 16).join(), f[f.length - 1], fill(1).join());
+    // The new length as the result; pushes of objects, strings, holes' neighbours, old arrays (barrier).
+    const keep = [];
+    for (let i = 0; i < 50; i++) keep.push([]);
+    let lens = 0;
+    for (let r = 0; r < 200; r++) for (let i = 0; i < 50; i++) { lens += keep[i].push({ r }, 's' + r); if (keep[i].length > 40) keep[i].length = 0; }
+    log.push(lens, keep[7].length, keep[7].slice(0, 2).map((x) => (typeof x === 'object' ? x.r : x)).join('+'));
+    // The method read before the arguments: one and several values, call arguments.
+    const xs = [1, 2, 3];
+    function id(v) { return v; }
+    let w = [], ws = 0;
+    for (let i = 0; i < 3000; i++) { ws += w.push(xs[i % 3], id(i)); ws += w.push(xs[(i + 1) % 3]); if (w.length > 100) w = []; }
+    log.push(ws, w.length);
+    // Receivers the inline append leaves alone: frozen, non-extensible, sealed, a non-writable length,
+    // an array with a setter on its prototype, a subclass, array-likes, typed arrays, strings.
+    const odd = [Object.freeze([1]), Object.preventExtensions([2]), Object.seal([3]), Object.defineProperty([4], 'length', { writable: false }),
+      { length: 1, push: Array.prototype.push }, { push: Array.prototype.push }, new (class extends Array {})(), new Uint8Array(2), 'str', null];
+    let oe = [];
+    for (let r = 0; r < 100; r++) for (const o of odd) { try { const n = o.push(xs[r % 3], 7); if (r === 99) oe.push(n); } catch (e) { if (r === 99) oe.push(e.constructor.name); } }
+    log.push(oe.join());
+    // Past the length limit (2^32 - 1): a RangeError, the elements set anyway as the spec says.
+    const big = [];
+    big.length = 2 ** 32 - 3;
+    let br = '';
+    for (let i = 0; i < 4; i++) { try { br += big.push(xs[i % 3], xs[i % 3]) + ','; } catch (e) { br += e.constructor.name + big.length + ','; } }
+    log.push(br, big[2 ** 32 - 3], big[2 ** 32 - 2]);
+    // A setter on Array.prototype at an index, then push redefined, then shadowed, then restored.
+    const orig = Array.prototype.push;
+    let st = 0, sl = '';
+    for (let i = 0; i < 3000; i++) {
+      const a = [];
+      if (i === 1000) Object.defineProperty(Array.prototype, '1', { set(v) { st += v; }, configurable: true });
+      if (i === 1500) delete Array.prototype[1];
+      if (i === 2000) Array.prototype.push = function (...v) { st += 1000 * v.length; return -1; };
+      if (i === 2500) Array.prototype.push = orig;
+      st += a.push(i, xs[i % 3]) + a.push(id(3), 4);
+      if (i === 2700) a.push = function () { return 'own'; };
+      if (i === 2700) sl = a.push(1, 2);
+    }
+    log.push(st, sl);
+    // push replaced with a non-callable, at both kinds of site.
+    const z = [];
+    let zr = '';
+    Array.prototype.push = 0;
+    for (let i = 0; i < 50; i++) { try { z.push(xs[i % 3], 1); } catch (e) { if (i === 49) zr += e.constructor.name; } try { z.push(1, 2); } catch (e) { if (i === 49) zr += e.constructor.name; } }
+    Array.prototype.push = orig;
+    log.push(zr, z.length);
+    // A string method and a Map method replaced with a non-callable, read before computed arguments.
+    const os = String.prototype.slice, og = Map.prototype.get;
+    const mp = new Map([[1, 2]]);
+    let zz = 0;
+    for (let i = 0; i < 60; i++) {
+      if (i === 30) { String.prototype.slice = 0; Map.prototype.get = 0; }
+      try { zz += 'abc'.slice(xs[i & 1]).length; } catch (e) { zz += 100; }
+      try { zz += mp.get(xs[i & 1]) || 0; } catch (e) { zz += 1000; }
+    }
+    String.prototype.slice = os; Map.prototype.get = og;
+    log.push(zz);
+    // A vm context's arrays (another realm's push and Array.prototype).
+    const vm = require('vm');
+    const cf = vm.runInContext("(function (n, xs) { const a = []; let s = 0; for (let i = 0; i < n; i++) { s += a.push(xs[i % 2], i); if (a.length > 50) a.length = 0; } return s; })", vm.createContext({}));
+    log.push(cf(2000, [5, 6]), cf(10, xs));
+    console.log(log.join('|'));
+"#;
+    let want = "4200|0,0,0,0,0,0,1,2,3,9,8,7,6,5,1,-1|5|0,0,0,0,0,0,1,2,3,9,8,7,6,5|214500|22|189+s189|311376|24|TypeError,TypeError,TypeError,TypeError,201,200,200,TypeError,TypeError,TypeError|4294967295,RangeError4294967295,RangeError4294967295,RangeError4294967295,|1|1|14000|own|TypeErrorTypeError|0|33075|53952|110\n";
+    same_everywhere(source, want);
+}

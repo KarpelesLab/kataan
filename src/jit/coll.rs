@@ -193,11 +193,13 @@ pub(crate) struct CollProof {
 }
 
 impl CollProof {
-    /// The empty proof.
+    /// The empty proof. (Its `method` is no value's bits: a method read
+    /// is compared with it before any proof is made, and `0` is the Number
+    /// `+0`'s.)
     pub(crate) const EMPTY: Self = Self {
         stamp: 0,
         ptr: 0,
-        method: 0,
+        method: u64::MAX,
         is_set: 0,
         tries: 0,
     };

@@ -17,8 +17,10 @@
 //! lookup through its site's
 //! chain cache (`MethodSite`) followed by the native call sequence, a
 //! closure that needs nothing but its cell (from the heap's free list, as
-//! the x86-64 tier's `p_alloc_closure`), and a plain array's `push(x)` /
-//! `pop()` under its site's proof of the built-in (`arr_push`); a
+//! the x86-64 tier's `p_alloc_closure`), and a plain array's `push(x, …)`
+//! (up to four values) / `pop()` under its site's proof of the built-in
+//! (`arr_push`); `v === 'lit'` and `a === b` of strings held in their
+//! nodes are compared inline (`a64_str::eq_const`); a
 //! `Map`/`Set` method call is served with no call when it can (`a64_coll`:
 //! a scan or hash probe, an in-place update or append) and goes to its lean
 //! helper (`jit_helper_coll_call`) otherwise; a `String.prototype` method
@@ -787,6 +789,94 @@ pub(crate) fn compile(
         Vec::new()
     };
     let hole_bits = NanBox::hole().to_bits();
+    // `Realm::array_push_plain`'s append of the registers `vals` in turn
+    // (`arr_push`, `a.push(x)` / `a.push(x, y, …)`), with `x14` the arena
+    // slot of a plain array the caller proved (no side-table state, its
+    // `[[Prototype]]` record the running realm's tag for arrays, no array
+    // prototype with an index accessor) and `x11` the realm: done here only
+    // when all of them fit (every value's write barrier has nothing to do,
+    // the new length stays within `max_array_len`, and the inline elements
+    // or the `Vec`'s spare capacity hold them all), the new length stored
+    // to `dst`; else to `call` with nothing done. Clobbers `x0`, `x2`,
+    // `x3`, `x8`, `x10`, `x12`, `x13`.
+    let push_n = |a: &mut A64Assembler, vals: &[u16], dst: u16, call: Label| {
+        let k = vals.len() as i64;
+        let old = crate::gc::OLD_AGE;
+        // The write barrier, per value: nothing to do (a non-handle value;
+        // or no incremental marking, and a young container, one its next
+        // minor collection rescans whole, or an old value).
+        for &v in vals {
+            let no_barrier = a.new_label();
+            a.ldr(8, REGS, slot(v));
+            a.mov_imm(0, NanBox::handle(0).to_bits());
+            a.cmp(8, 0);
+            a.b_cond(Cond::Lo, no_barrier);
+            a.ldrb(2, 11, i64::from(l.marking));
+            a.cbnz(2, call);
+            a.ldrb(2, 14, i64::from(l.off_slot_age));
+            a.cmp_imm(2, i64::from(old));
+            a.b_cond(Cond::Lo, no_barrier);
+            a.ldrb(2, 14, i64::from(l.off_slot_dirty));
+            a.mov_imm(3, u64::from(crate::heap::JIT_DIRTY_WHOLE));
+            a.tst(2, 3);
+            a.b_cond(Cond::Ne, no_barrier);
+            a.ldr(2, 11, i64::from(l.heap_ptr));
+            a.ldr(3, 11, i64::from(l.heap_len));
+            a.mov_w(0, 8);
+            a.cmp(0, 3);
+            a.b_cond(Cond::Hs, call);
+            a.mov_imm(3, l.stride as u64);
+            a.mul(0, 0, 3);
+            a.add(0, 0, 2);
+            a.ldrb(2, 0, i64::from(l.off_slot_age));
+            a.cmp_imm(2, i64::from(old));
+            a.b_cond(Cond::Lo, call);
+            a.bind(no_barrier);
+        }
+        // x12 = the length, x3 = the new one (within `max_array_len`); the
+        // values stored from x10 = the elements' address on (one value:
+        // still in x8 from its barrier check).
+        let store = |a: &mut A64Assembler| {
+            if let [_] = vals {
+                a.str_idx(8, 10, 12);
+            } else {
+                a.add_shifted(10, 10, 12, Shift::Lsl, 3);
+                for (i, &v) in vals.iter().enumerate() {
+                    a.ldr(8, REGS, slot(v));
+                    a.str(8, 10, 8 * i as i64);
+                }
+            }
+        };
+        let heap = a.new_label();
+        let stored = a.new_label();
+        a.ldr(13, 11, i64::from(l.max_array_len));
+        a.ldrb(12, 14, i64::from(l.off_arr_inline_len));
+        a.cmp_imm(12, i64::from(crate::cell::ARRAY_ON_HEAP));
+        a.b_cond(Cond::Eq, heap);
+        a.add_imm(3, 12, k);
+        a.cmp(3, 13);
+        a.b_cond(Cond::Hi, call);
+        a.cmp_imm(3, crate::cell::ARRAY_INLINE_CAP as i64);
+        a.b_cond(Cond::Hi, call);
+        a.add_imm(10, 14, i64::from(l.off_arr_inline));
+        store(a);
+        a.strb(3, 14, i64::from(l.off_arr_inline_len));
+        a.b(stored);
+        a.bind(heap);
+        a.ldr(12, 14, i64::from(l.off_arr_len));
+        a.add_imm(3, 12, k);
+        a.cmp(3, 13);
+        a.b_cond(Cond::Hi, call);
+        a.ldr(10, 14, i64::from(l.off_arr_cap));
+        a.cmp(3, 10);
+        a.b_cond(Cond::Hi, call);
+        a.ldr(10, 14, i64::from(l.off_arr_ptr));
+        store(a);
+        a.str(3, 14, i64::from(l.off_arr_len));
+        a.bind(stored);
+        a.scvtf(0, 3);
+        a.str_d(0, REGS, slot(dst));
+    };
     // `x14` = the arena slot of the heap handle in `x9`, else to `miss`.
     // Clobbers `x10..x13`, `x15`.
     let walk = |a: &mut A64Assembler, miss: Label| {
@@ -1718,6 +1808,65 @@ pub(crate) fn compile(
                     );
                     a.bind(other);
                 }
+                // `a.push(x, f(y))` likewise: when the method read is the
+                // very built-in `push` the site's proof found, the appends
+                // in place (`push_n`, under the `CallMethod` arm's guards
+                // of the receiver), else the call. A stale proof is made
+                // again and tested once more.
+                if key == "push"
+                    && super::push_n_enabled()
+                    && (1..=super::arr_push::PUSH_N_MAX).contains(&args.len())
+                {
+                    use super::props::entry_off as E;
+                    let call = a.new_label();
+                    let prove = a.new_label();
+                    let proven = a.new_label();
+                    a.ldrb(10, CTX, i64::from(l.hosted));
+                    a.cbz(10, call);
+                    a.ldr(11, CTX, i64::from(l.realm));
+                    a.ldrb(10, 11, i64::from(l.tagless));
+                    a.cbnz(10, call);
+                    a.mov_imm(12, ms);
+                    a.ldr(9, REGS, slot(callee));
+                    a.ldr(10, 12, i64::from(E::PROOF_METHOD));
+                    a.cmp(9, 10);
+                    a.b_cond(Cond::Eq, proven);
+                    a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+                    a.ldr(10, 10, 0);
+                    a.ldr(13, 12, i64::from(E::PROOF_STAMP));
+                    a.cmp(10, 13);
+                    a.b_cond(Cond::Ne, prove);
+                    a.b(call);
+                    a.bind(proven);
+                    a.ldr(9, REGS, slot(recv));
+                    walk(&mut a, call);
+                    a.ldrb(10, 14, i64::from(l.off_cell_tag));
+                    a.cmp_imm(10, i64::from(l.cell_array_disc));
+                    a.b_cond(Cond::Ne, call);
+                    a.ldrb(10, 14, i64::from(l.off_arr_side));
+                    a.cbnz(10, call);
+                    a.ldr(11, CTX, i64::from(l.realm));
+                    a.ldrb(10, 11, i64::from(l.array_tag));
+                    a.ldrb(13, 14, i64::from(l.off_arr_proto_set));
+                    a.cmp(10, 13);
+                    a.b_cond(Cond::Ne, call);
+                    a.ldrb(10, 11, i64::from(l.proto_index_dirty));
+                    a.cbnz(10, call);
+                    push_n(&mut a, args, dst, call);
+                    a.b(after);
+                    a.bind(prove);
+                    a.mov(0, CTX);
+                    a.ldr(1, REGS, slot(recv));
+                    a.mov_imm(2, ms);
+                    a.mov_imm(3, 0);
+                    a.call_abs(h.str_proof);
+                    a.mov_imm(12, ms);
+                    a.ldr(9, REGS, slot(callee));
+                    a.ldr(10, 12, i64::from(E::PROOF_METHOD));
+                    a.cmp(9, 10);
+                    a.b_cond(Cond::Eq, proven);
+                    a.bind(call);
+                }
                 // `s.split(sep)`, … likewise: the direct string call.
                 if let (Some(s), Some(code)) =
                     (l.str.as_ref(), super::a64_str::call_code(key, args))
@@ -1782,7 +1931,10 @@ pub(crate) fn compile(
                 let general = a.new_label();
                 let lookup = a.new_label();
                 let after = a.new_label();
-                let push = key == "push" && args.len() == 1;
+                let push = key == "push"
+                    && (args.len() == 1
+                        || (super::push_n_enabled()
+                            && (2..=super::arr_push::PUSH_N_MAX).contains(&args.len())));
                 if push || (key == "pop" && args.is_empty()) {
                     // `a.push(x)` / `a.pop()` with no call (`arr_push`): on
                     // an array without side-table state whose
@@ -1831,68 +1983,7 @@ pub(crate) fn compile(
                     a.ldrb(10, 11, i64::from(l.proto_index_dirty));
                     a.cbnz(10, call);
                     if push {
-                        // The write barrier: nothing to do (a non-handle
-                        // value; or no incremental marking, and a young
-                        // container, one its next minor collection rescans
-                        // whole, or an old value).
-                        let no_barrier = a.new_label();
-                        let old = crate::gc::OLD_AGE;
-                        a.ldr(8, REGS, slot(args[0]));
-                        a.mov_imm(0, NanBox::handle(0).to_bits());
-                        a.cmp(8, 0);
-                        a.b_cond(Cond::Lo, no_barrier);
-                        a.ldrb(2, 11, i64::from(l.marking));
-                        a.cbnz(2, call);
-                        a.ldrb(2, 14, i64::from(l.off_slot_age));
-                        a.cmp_imm(2, i64::from(old));
-                        a.b_cond(Cond::Lo, no_barrier);
-                        a.ldrb(2, 14, i64::from(l.off_slot_dirty));
-                        a.mov_imm(3, u64::from(crate::heap::JIT_DIRTY_WHOLE));
-                        a.tst(2, 3);
-                        a.b_cond(Cond::Ne, no_barrier);
-                        a.ldr(2, 11, i64::from(l.heap_ptr));
-                        a.ldr(3, 11, i64::from(l.heap_len));
-                        a.mov_w(0, 8);
-                        a.cmp(0, 3);
-                        a.b_cond(Cond::Hs, call);
-                        a.mov_imm(3, l.stride as u64);
-                        a.mul(0, 0, 3);
-                        a.add(0, 0, 2);
-                        a.ldrb(2, 0, i64::from(l.off_slot_age));
-                        a.cmp_imm(2, i64::from(old));
-                        a.b_cond(Cond::Lo, call);
-                        a.bind(no_barrier);
-                        // x12 = the length, below `max_array_len`; the
-                        // value appended inline (an element left in the
-                        // cell) or in the `Vec`'s spare capacity.
-                        let stored = a.new_label();
-                        a.ldr(13, 11, i64::from(l.max_array_len));
-                        a.ldrb(12, 14, i64::from(l.off_arr_inline_len));
-                        a.cmp_imm(12, i64::from(crate::cell::ARRAY_ON_HEAP));
-                        a.b_cond(Cond::Eq, heap);
-                        a.cmp(12, 13);
-                        a.b_cond(Cond::Hs, call);
-                        a.cmp_imm(12, crate::cell::ARRAY_INLINE_CAP as i64);
-                        a.b_cond(Cond::Hs, call);
-                        a.add_imm(10, 14, i64::from(l.off_arr_inline));
-                        a.str_idx(8, 10, 12);
-                        a.add_imm(12, 12, 1);
-                        a.strb(12, 14, i64::from(l.off_arr_inline_len));
-                        a.b(stored);
-                        a.bind(heap);
-                        a.ldr(12, 14, i64::from(l.off_arr_len));
-                        a.cmp(12, 13);
-                        a.b_cond(Cond::Hs, call);
-                        a.ldr(10, 14, i64::from(l.off_arr_cap));
-                        a.cmp(12, 10);
-                        a.b_cond(Cond::Hs, call);
-                        a.ldr(10, 14, i64::from(l.off_arr_ptr));
-                        a.str_idx(8, 10, 12);
-                        a.add_imm(12, 12, 1);
-                        a.str(12, 14, i64::from(l.off_arr_len));
-                        a.bind(stored);
-                        a.scvtf(0, 12);
-                        a.str_d(0, REGS, slot(dst));
+                        push_n(&mut a, args, dst, call);
                     } else {
                         // The last element (`undefined` from an empty
                         // array), its inline slot reset to `undefined`.

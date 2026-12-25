@@ -821,10 +821,12 @@ impl MethodSite {
             fills: 0,
             saw_getter: false,
             add: AddEntry::default(),
+            // (No value's bits: a method read is compared with `method`
+            // before any proof is made, and `0` is the Number `+0`'s.)
             str_proof: StrProof {
                 stamp: u64::MAX,
                 ptr: 0,
-                method: 0,
+                method: u64::MAX,
             },
             run: RunProof {
                 stamp: u64::MAX,
