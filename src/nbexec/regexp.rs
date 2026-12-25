@@ -4,6 +4,8 @@ use super::*;
 mod groups;
 #[cfg(feature = "regex")]
 mod lean;
+#[cfg(all(test, feature = "regex"))]
+mod sec_tests;
 #[cfg(feature = "regex")]
 pub(crate) use lean::{
     NEED_EXEC, NEED_MATCH, NEED_REPLACE, NEED_SEARCH, NEED_SPLIT, RegexpProtoProof,
@@ -1738,6 +1740,13 @@ impl Interp {
                 let n = self.read_member(zh, "length")?;
                 let ncaps =
                     (self.coerce_to_integer_or_infinity(n)?.max(1.0) as usize).saturating_sub(1);
+                // A user `exec` controls `length`: an array that would outgrow
+                // the realm's array-length limit (before `lim` stops it) is a
+                // RangeError up front, not tens of GB of `undefined` captures.
+                if parts.len().saturating_add(ncaps).min(lim) > self.realm.limits.max_array_len {
+                    let m = self.new_str("Invalid array length");
+                    return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
+                }
                 for i in 1..=ncaps {
                     let cap = self.read_member(zh, &alloc::format!("{i}"))?;
                     parts.push(cap);
@@ -2333,7 +2342,14 @@ impl Interp {
             // Captures are carried as WTF-8 bytes, not `String`: a capture can be a
             // lone surrogate (`/./g` matches each half of an astral pair), and a
             // `String` round-trip folds it to U+FFFD.
-            let mut captures: Vec<Option<Vec<u8>>> = Vec::with_capacity(n_captures);
+            // `length` comes from a user `exec` result, so it may be anything up
+            // to 2^53-1: bound it by the array-length limit (the captures become
+            // a replacer's argument list) and never pre-size from it.
+            if n_captures > self.realm.limits.max_array_len {
+                let m = self.new_str("Invalid array length");
+                return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
+            }
+            let mut captures: Vec<Option<Vec<u8>>> = Vec::with_capacity(n_captures.min(64));
             for i in 1..=n_captures {
                 let cap = self.get_own_fast(rh, &alloc::format!("{i}"))?;
                 if matches!(cap.unpack(), Unpacked::Undefined) {
