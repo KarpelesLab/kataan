@@ -12,9 +12,16 @@ function raw(port, data, wait) {
   return new Promise((resolve) => {
     const s = net.connect(port, '127.0.0.1', () => s.write(data));
     let out = '';
-    s.on('data', (d) => { out += d; });
+    // A 200 keeps the connection open: end once its body is all here (the
+    // server's replies carry Content-Length); the timer only bounds a hang.
+    s.on('data', (d) => {
+      out += d;
+      const head = out.indexOf('\r\n\r\n');
+      const m = head >= 0 && /\r\ncontent-length: *(\d+)/i.exec(out.slice(0, head));
+      if (m && Buffer.byteLength(out.slice(head + 4)) >= +m[1]) s.destroy();
+    });
     s.on('error', () => {});
-    const t = setTimeout(() => s.destroy(), wait || 300);
+    const t = setTimeout(() => s.destroy(), wait || 5000);
     s.on('close', () => { clearTimeout(t); resolve(out.split('\r\n')[0] + ' | ' + (out.split('\r\n\r\n')[1] || '')); });
   });
 }
