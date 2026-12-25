@@ -2002,15 +2002,21 @@ pub(crate) fn compile(
                 }
                 a.b(done);
                 a.bind(fetch);
+                // The epoch noted *before* validating (`x10`, as checked
+                // above), the address emptied meanwhile: the helper lists a
+                // write address for the minor collector under the epoch it
+                // reads (`crate::env::WriteLog`), which must not be older
+                // than the one the site then holds it under.
+                a.mov_imm(11, cache);
+                a.str(10, 11, 0);
+                a.mov_imm(12, 0);
+                a.str(12, 11, 8);
                 a.mov(0, CTX);
                 a.mov_imm(1, core::ptr::from_ref(op) as u64);
                 a.call_abs(h.global_ref);
                 a.cbz(0, slow);
                 a.mov(13, 0);
-                a.mov_imm(10, l.global_epoch);
-                a.ldr(10, 10, 0);
                 a.mov_imm(11, cache);
-                a.str(10, 11, 0);
                 a.str(13, 11, 8);
                 a.b(hit);
                 a.bind(slow);
