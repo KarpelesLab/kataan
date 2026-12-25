@@ -13888,3 +13888,33 @@ fn typeof_tests_classify_every_kind_of_value() {
          oobject,oobject,oobject,oobject,oobject,oobject,ffunction,oobject,oobject"
     );
 }
+
+/// The compiler's per-argument "a later argument may assign" question is
+/// answered by one pass (it was quadratic in the argument count); the
+/// semantics it guards are unchanged.
+#[test]
+fn tail_call_argument_scan_keeps_its_semantics() {
+    // A later argument's assignment does not change an earlier one's value
+    // (a proper tail call, then an ordinary one).
+    assert_eq!(
+        run(
+            "'use strict'; function g(a, b, c) { return a * 100 + b * 10 + c; } \
+             function f() { let x = 1; return g(x, x = 2, x); } f()"
+        ),
+        "122"
+    );
+    assert_eq!(
+        run("function g(a, b, c) { return a * 100 + b * 10 + c; } \
+             let x = 1; g(x, x = 2, x)"),
+        "122"
+    );
+    // Many arguments compile in linear time.
+    let args = alloc::vec!["1"; 30_000].join(",");
+    assert_eq!(
+        run(&alloc::format!(
+            "'use strict'; function g() {{ return arguments.length; }} \
+             function f() {{ return g({args}); }} f()"
+        )),
+        "30000"
+    );
+}

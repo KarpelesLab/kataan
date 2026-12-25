@@ -17816,6 +17816,18 @@ fn args_may_assign(arguments: &[crate::ast::Argument]) -> bool {
     })
 }
 
+/// `args_may_assign(&arguments[i + 1..])` for every `i`, in one right-to-left
+/// pass (asking it per argument was quadratic in the argument count).
+fn later_args_may_assign(arguments: &[crate::ast::Argument]) -> Vec<bool> {
+    let mut out = alloc::vec![false; arguments.len()];
+    let mut later = false;
+    for (i, a) in arguments.iter().enumerate().rev() {
+        out[i] = later;
+        later = later || args_may_assign(core::slice::from_ref(a));
+    }
+    out
+}
+
 /// What one scan of a function's parameters and body finds: the names it
 /// references directly, the free variables of the functions nested in it,
 /// and its own free variables (the names of both it does not bind, so they
@@ -21306,12 +21318,15 @@ impl Compiler {
     ) -> Result<bool, CompileError> {
         let (f, this) = self.env_callee(name);
         let mut args = Vec::with_capacity(arguments.len());
+        let later_assigns = later_args_may_assign(arguments);
         for (i, a) in arguments.iter().enumerate() {
             let crate::ast::Argument::Item(e) = a else {
                 return Err(CompileError::Unsupported("tail call argument"));
             };
             let r = self.expr(e)?;
-            args.push(self.pin_operand(r, args_may_assign(&arguments[i + 1..])));
+            args.push(self.pin_operand(r, later_assigns[i]));
+            // (Each argument takes a register: give up once they ran out.)
+            self.check_code_size()?;
         }
         let arr = self.alloc();
         self.ops.push(Op::NewArray { dst: arr, len: 0 });
@@ -24574,12 +24589,15 @@ impl Compiler {
         }
         // Evaluate the arguments (matching the ordinary call's arg-first order).
         let mut args = Vec::with_capacity(arguments.len());
+        let later_assigns = later_args_may_assign(arguments);
         for (i, a) in arguments.iter().enumerate() {
             let crate::ast::Argument::Item(e) = a else {
                 return Ok(false);
             };
             let r = self.expr(e)?;
-            args.push(self.pin_operand(r, args_may_assign(&arguments[i + 1..])));
+            args.push(self.pin_operand(r, later_assigns[i]));
+            // (Each argument takes a register: give up once they ran out.)
+            self.check_code_size()?;
         }
         // A direct call to a hoisted function by name reuses the frame in place;
         // any other callee is an indirect call through a function value.
