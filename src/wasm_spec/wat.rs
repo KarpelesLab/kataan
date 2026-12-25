@@ -2298,6 +2298,11 @@ impl Ctx {
 
     /// A folded instruction `(op imm* folded*)` / `(block …)` / `(if …)`.
     fn folded(&mut self, fc: &mut FuncCtx, l: &[Sx], out: &mut Vec<u8>) -> R<()> {
+        // (Nesting is bounded by the s-expression parser, but a level costs
+        // kilobytes in a debug build and the thread's stack may be small.)
+        if crate::stack::exhausted() {
+            return Err(String::from("nesting too deep"));
+        }
         let kw = l.first().and_then(Sx::atom).ok_or("unexpected token")?;
         let mut c = Cur::new(l, 1);
         match kw {

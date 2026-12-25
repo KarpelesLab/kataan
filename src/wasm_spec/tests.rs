@@ -1039,3 +1039,24 @@ fn memory64_atomic_end_overflow_traps() {
         run_wast(&script).unwrap_or_else(|e| panic!("{shared}: {e}"));
     }
 }
+
+/// Hostile nesting is an error, not a native stack overflow (the encoder
+/// recursed per folded level and the tree dropped recursively).
+#[test]
+fn deep_wat_nesting_is_an_error() {
+    let deep = |n: usize, open: &str, close: &str| {
+        let mut s = String::from("(module (func ");
+        s.push_str(&open.repeat(n));
+        s.push_str(&close.repeat(n));
+        s.push_str("))");
+        s
+    };
+    let e = wat_to_binary(&deep(1_000_000, "(block ", ")")).unwrap_err();
+    assert!(e.contains("nesting too deep"), "{e}");
+    let e = wat_to_binary(&"(".repeat(1_000_000)).unwrap_err();
+    assert!(e.contains("nesting too deep"), "{e}");
+    // Near the cap: an error or a module, never a crash.
+    let _ = wat_to_binary(&deep(990, "(block ", ")"));
+    // Ordinary nesting still assembles.
+    assert!(wat_to_binary(&deep(60, "(block ", ")")).is_ok());
+}

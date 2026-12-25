@@ -45,6 +45,12 @@ impl Sx {
     }
 }
 
+/// The deepest list nesting [`parse`] accepts. Everything over the tree
+/// recurses (the WAT encoder's folded instructions, and dropping the tree
+/// itself), so a bound keeps hostile input off the native stack's end; the
+/// spec suite nests at most a few dozen deep.
+pub(crate) const MAX_DEPTH: usize = 1000;
+
 fn is_idchar(c: u8) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(
@@ -125,6 +131,9 @@ pub(crate) fn parse(src: &str) -> Result<Vec<Sx>, String> {
                 need_sep = false;
             }
             b'(' => {
+                if stack.len() >= MAX_DEPTH {
+                    return Err(String::from("nesting too deep"));
+                }
                 stack.push((Vec::new(), line));
                 i += 1;
                 need_sep = false;
