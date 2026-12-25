@@ -74,6 +74,25 @@ const STREAM_COST: usize = 548;
 const SESSION_COST: usize = 59_000;
 /// The most custom SETTINGS parameters kept from the peer.
 const MAX_CUSTOM_SETTINGS: usize = 10;
+/// The most acknowledgements (PING / SETTINGS ACKs) the peer's frames may
+/// queue in the output before it is taken: past it the peer is flooding
+/// and the connection ends with ENHANCE_YOUR_CALM (nghttp2's outbound
+/// queue limit, 1000; here per batch of input).
+const MAX_QUEUED_ACKS: u32 = 1000;
+/// nghttp2's text for that error (`NGHTTP2_ERR_FLOODED`), as Node reports it.
+pub(crate) const FLOODING: &str =
+    "Flooding was detected in this HTTP/2 session, and it must be closed";
+/// The RST_STREAM frames a client may send a server: a token bucket of
+/// this many, refilled by [`PEER_RESET_RATE`] a second (nghttp2's stream
+/// reset rate limit, which Node relies on). Past it the connection ends
+/// with INTERNAL_ERROR, reported as Node does ("Protocol error"): the
+/// "rapid reset" attack (CVE-2023-44487) opens and cancels streams without
+/// end, each costing the server work but never counting against the
+/// concurrency limit. (nghttp2's burst is 1000; twice that here, as a
+/// node:http2 client closing a whole batch of open streams at once sends
+/// every RST_STREAM before it goes, where Node's drops them.)
+const PEER_RESET_BURST: u32 = 2000;
+const PEER_RESET_RATE: u32 = 33;
 
 /// How DATA and HEADERS frames are padded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,6 +389,12 @@ pub(crate) struct Session {
     rejected: u32,
     /// Data, an END_STREAM or trailers wait for [`Session::send`].
     send_pending: bool,
+    /// The acknowledgements queued in `out` since it was last taken.
+    queued_acks: u32,
+    /// What remains of the [`PEER_RESET_BURST`] bucket, and when it was
+    /// last refilled.
+    reset_tokens: u32,
+    reset_stamp: std::time::Instant,
 }
 
 impl Session {
@@ -413,6 +438,9 @@ impl Session {
             remote_custom: Vec::new(),
             rejected: 0,
             send_pending: false,
+            queued_acks: 0,
+            reset_tokens: PEER_RESET_BURST,
+            reset_stamp: std::time::Instant::now(),
         };
         if !server {
             s.out.extend_from_slice(PREFACE);
@@ -500,6 +528,7 @@ impl Session {
 
     /// Takes the bytes to write to the transport.
     pub(crate) fn take_output(&mut self) -> Vec<u8> {
+        self.queued_acks = 0;
         core::mem::take(&mut self.out)
     }
 
@@ -667,6 +696,17 @@ impl Session {
             let f = if rest.is_empty() { END_HEADERS } else { 0 };
             self.frame(CONTINUATION, f, id, c);
         }
+    }
+
+    /// Counts an acknowledgement the peer asked for; false (the connection
+    /// failed) when there are too many queued: a flood.
+    fn may_ack(&mut self) -> bool {
+        self.queued_acks += 1;
+        if self.queued_acks > MAX_QUEUED_ACKS {
+            self.conn_error(ENHANCE_YOUR_CALM, FLOODING);
+            return false;
+        }
+        true
     }
 
     fn rst_frame(&mut self, id: u32, code: u32) {
@@ -1259,10 +1299,12 @@ impl Session {
                     let mut payload = [0u8; 8];
                     payload.copy_from_slice(p);
                     let ack = flags & ACK != 0;
-                    if !ack {
-                        self.frame(PING, ACK, 0, &payload);
+                    if ack || self.may_ack() {
+                        if !ack {
+                            self.frame(PING, ACK, 0, &payload);
+                        }
+                        self.events.push(Event::Ping { payload, ack });
                     }
-                    self.events.push(Event::Ping { payload, ack });
                 }
             }
             GOAWAY => self.on_goaway(id, p),
@@ -1709,6 +1751,28 @@ impl Session {
             });
             self.open_waiting();
         }
+        self.limit_resets();
+    }
+
+    /// Takes a token for a RST_STREAM a client sent (on any stream, as
+    /// nghttp2 counts them); none left ends the connection.
+    fn limit_resets(&mut self) {
+        if !self.server || self.dead {
+            return;
+        }
+        let secs = self.reset_stamp.elapsed().as_secs();
+        if secs > 0 {
+            let add = u32::try_from(secs)
+                .unwrap_or(u32::MAX)
+                .saturating_mul(PEER_RESET_RATE);
+            self.reset_tokens = self.reset_tokens.saturating_add(add).min(PEER_RESET_BURST);
+            self.reset_stamp += core::time::Duration::from_secs(secs);
+        }
+        if self.reset_tokens == 0 {
+            self.conn_error(INTERNAL_ERROR, "Protocol error");
+            return;
+        }
+        self.reset_tokens -= 1;
     }
 
     fn on_settings(&mut self, flags: u8, id: u32, p: &[u8]) {
@@ -1739,6 +1803,9 @@ impl Session {
         }
         if !p.len().is_multiple_of(6) {
             self.conn_error(FRAME_SIZE_ERROR, "bad SETTINGS length");
+            return;
+        }
+        if !self.may_ack() {
             return;
         }
         let old = self.remote;
@@ -2637,5 +2704,67 @@ mod tests {
                 remote: true
             }]
         );
+    }
+
+    #[test]
+    fn ping_and_settings_floods_end_the_connection() {
+        let ping = [0u8, 0, 8, PING, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        // Answered while the output keeps being taken.
+        let (_, mut s) = pair();
+        for _ in 0..3 {
+            let batch: Vec<u8> = ping.repeat(MAX_QUEUED_ACKS as usize);
+            s.receive(&batch);
+            assert!(!s.is_dead());
+            assert_eq!(s.take_output().len(), batch.len());
+            s.take_events();
+        }
+        // One more than may wait unwritten: a flood.
+        s.receive(&ping.repeat(MAX_QUEUED_ACKS as usize + 1));
+        assert!(s.is_dead());
+        assert_eq!(
+            s.take_events().last(),
+            Some(&Event::Error {
+                code: ENHANCE_YOUR_CALM,
+                msg: FLOODING
+            })
+        );
+        let settings = [0u8, 0, 0, SETTINGS, 0, 0, 0, 0, 0];
+        let (_, mut s) = pair();
+        s.receive(&settings.repeat(MAX_QUEUED_ACKS as usize + 1));
+        assert!(s.is_dead());
+    }
+
+    #[test]
+    fn rapid_resets_end_the_connection() {
+        // A burst of streams opened and cancelled is taken...
+        let (mut c, mut s) = pair();
+        for _ in 0..PEER_RESET_BURST {
+            let id = c.request(get(), false).expect("opens");
+            c.rst(id, CANCEL);
+            pump(&mut c, &mut s);
+        }
+        assert!(!s.is_dead());
+        // ...but they cannot go on (the bucket refills 33 a second).
+        let mut more = 0;
+        while !s.is_dead() && more < 100_000 {
+            let id = c.request(get(), false).expect("opens");
+            c.rst(id, CANCEL);
+            pump(&mut c, &mut s);
+            more += 1;
+        }
+        assert!(s.is_dead(), "{more}");
+        assert!(s.take_events().contains(&Event::Error {
+            code: INTERNAL_ERROR,
+            msg: "Protocol error"
+        }));
+        // (A client is not limited.)
+        let (mut c, mut s) = pair();
+        for _ in 0..(PEER_RESET_BURST + 10) {
+            let id = c.request(get(), false).expect("opens");
+            pump(&mut c, &mut s);
+            s.rst(id, CANCEL);
+            pump(&mut c, &mut s);
+        }
+        assert!(!c.is_dead());
     }
 }

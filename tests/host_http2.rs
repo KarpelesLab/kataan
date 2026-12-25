@@ -122,3 +122,11 @@ fn http2_priority() {
 fn http2_push_limit() {
     assert_eq!(run("http2-push-limit.js"), expected("http2-push-limit.js"));
 }
+
+/// Abuse limits: a PING flood whose acknowledgements are never read ends
+/// with a flooding error, streams opened and reset before an answer (rapid
+/// reset) end the connection, a well-behaved PING exchange stays up.
+#[test]
+fn http2_flood_limits() {
+    assert_eq!(run("http2-flood.js"), expected("http2-flood.js"));
+}

@@ -550,6 +550,26 @@ Http2Session.prototype._pump = function (now) {
     later(sessionSend, this);
   }
 };
+// The peer asked for an acknowledgement (a PING or SETTINGS ACK) while
+// the socket still holds what we wrote earlier: a peer that keeps asking
+// without reading makes the output grow without bound, so past
+// MAX_BACKLOGGED_ACKS of them the session ends with ENHANCE_YOUR_CALM, as
+// nghttp2's outbound-queue flood check does. True when it ended.
+var MAX_BACKLOGGED_ACKS = 10000;
+var FLOODED = "Flooding was detected in this HTTP/2 session, and it must be closed";
+Http2Session.prototype._ackFlood = function () {
+  var s = this._socket;
+  if (!s || !(s.writableLength > s.writableHighWaterMark)) {
+    this._backloggedAcks = 0;
+    return false;
+  }
+  this._backloggedAcks = (this._backloggedAcks || 0) + 1;
+  if (this._backloggedAcks <= MAX_BACKLOGGED_ACKS) return false;
+  var err = E.PROTOCOL(FLOODED);
+  err.errno = -904;
+  this.destroy(err, 11);
+  return true;
+};
 Http2Session.prototype._flushOut = function () {
   var bufs = this._outBufs;
   if (bufs.length === 0) return;
@@ -598,6 +618,7 @@ Http2Session.prototype._onEvent = function (ev) {
       break;
     }
     case 5:
+      if (this._ackFlood()) return;
       this._remoteSettings = undefined;
       this.emit("remoteSettings", this.remoteSettings);
       break;
@@ -615,6 +636,7 @@ Http2Session.prototype._onEvent = function (ev) {
         var p = this._pings.shift();
         if (p) p.cb(null, nowMs() - p.start, ev[1]);
       } else {
+        if (this._ackFlood()) return;
         this.emit("ping", ev[1]);
       }
       break;
@@ -625,10 +647,13 @@ Http2Session.prototype._onEvent = function (ev) {
       if (ev[1] === NO_ERROR) this.close();
       else this.destroy(E.SESSION_ERROR(ev[1]), NO_ERROR);
       break;
-    case 9:
+    case 9: {
       this._goawaySent = true;
-      this.destroy(E.PROTOCOL(ev[2]), ev[1]);
+      var perr = E.PROTOCOL(ev[2]);
+      if (ev[2] === FLOODED) perr.errno = -904;
+      this.destroy(perr, ev[1]);
       break;
+    }
     case 10: this._onPush(ev[1], ev[2], ev[3], ev[4]); break;
     case 11:
       this._updateTimer();
