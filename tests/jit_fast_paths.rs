@@ -1,6 +1,6 @@
 //! Differential tests of the generic tier's fast paths for method calls,
 //! closure creation, array `push`/`pop`/`shift`/elements/`length`, `Map`/`Set`
-//! and string methods, `Math` functions (the aarch64 baseline body's inline paths, and the x86-64
+//! and string methods, `Math` functions, the array higher-order built-ins (the aarch64 baseline body's inline paths, and the x86-64
 //! tier's): each program prints what node prints, under the interpreter
 //! (`KATAAN_JIT=0`), the default tiering, an eager JIT, an eager JIT taking
 //! forced deoptimization exits, and with frequent verified collections.
@@ -1220,5 +1220,148 @@ fn array_shift() {
     console.log(log.join('|'));
 "#;
     let want = "4498500|1124250|7998000|19900|0|undefined0|undefined|0|undefined|0|proto00,obj0|199,0,199,1,200|0|TypeError0,TypeError1,TypeError1,undefined0,undefined0,TypeError1,TypeError0|4373745|p,undefined,undefined,TypeError,TypeError,|1999000|3\n";
+    same_everywhere(source, want);
+}
+
+/// Array higher-order built-ins (`forEach`, `map`, `filter`, `reduce`,
+/// `reduceRight`, `some`, `every`, the `find` family, `flatMap`, `sort`),
+/// the direct run on a proved site: callbacks that grow, shrink and write
+/// the array mid-iteration; holes (and one read through `Array.prototype`);
+/// `thisArg` with sloppy and strict callbacks; a callback that throws;
+/// non-callable callbacks; `Array.prototype.map` replaced mid-loop and
+/// restored, and an own `map`; subclasses, `Symbol.species` (on a subclass,
+/// on a `constructor` and on `Array` mid-loop); array-likes, a proxy, a
+/// frozen array and a `vm` context's arrays; nested and recursive calls.
+#[test]
+fn array_higher_order() {
+    let source = r#"
+const log = [];
+// Warm every built-in on a plain array, then the cases that leave the direct run.
+function all(a, k) {
+  let s = 0;
+  a.forEach((x, i) => { s += x * i; });
+  s += a.map((x) => x + k).length;
+  s += a.filter((x) => x & 1).length;
+  s += a.reduce((p, x) => p + x, 0) + a.reduceRight((p, x) => p * 2 + x, 1);
+  s += a.some((x) => x > k) ? 1 : 0;
+  s += a.every((x) => x < 100) ? 2 : 0;
+  s += (a.find((x) => x === k) ?? -1) + a.findIndex((x) => x === k) + (a.findLast((x) => x < k) ?? -2) + a.findLastIndex((x) => x > k);
+  s += a.flatMap((x) => [x, x]).length;
+  s += a.slice().sort((x, y) => y - x)[0];
+  return s;
+}
+let w = 0;
+for (let i = 0; i < 2000; i++) w += all([1, 2, 3, 4, 5, 6], i % 7);
+log.push(w);
+// A callback that grows, shrinks and writes the array mid-iteration.
+function mut(n) {
+  let out = '';
+  for (let r = 0; r < n; r++) {
+    const a = [1, 2, 3, 4, 5];
+    const seen = [];
+    a.forEach((x, i, arr) => { seen.push(x); if (i === 1) arr.pop(); if (i === 2) arr.push(9); if (i === 0) arr[3] = 40; });
+    const b = [1, 2, 3, 4];
+    const m = b.map((x, i, arr) => { if (i === 0) arr.length = 2; return x * 10; });
+    const c = [5, 6, 7];
+    const f = c.filter((x, i, arr) => { arr[i + 1] = -1; return x > 0; });
+    const d = [1, 2, 3];
+    const red = d.reduce((p, x, i, arr) => { if (i === 1) arr.shift(); return p + x; });
+    if (r === n - 1) out = seen.join() + ';' + JSON.stringify(m) + ';' + f.join() + ';' + red + ';' + a.join();
+  }
+  return out;
+}
+log.push(mut(500));
+// Holes: skipped by forEach/map/filter/some/every/reduce, visited by find/findIndex.
+function holes(n) {
+  let out = '';
+  for (let r = 0; r < n; r++) {
+    const a = [1, , 3, , 5];
+    let c = 0;
+    a.forEach(() => c++);
+    const m = a.map((x) => x * 2);
+    let fc = 0;
+    a.find(() => { fc++; return false; });
+    const ki = a.findIndex((x) => x === undefined);
+    const red = a.reduce((p, x) => p + x, 0);
+    if (r === n - 1) out = c + ',' + m.length + ',' + (1 in m) + ',' + fc + ',' + ki + ',' + red + ',' + a.filter(() => true).length;
+  }
+  return out;
+}
+log.push(holes(500));
+Array.prototype[1] = 'P';
+log.push(holes(3));
+delete Array.prototype[1];
+// thisArg, strict and sloppy callbacks.
+const ctx = { k: 3 };
+let ta = 0;
+for (let i = 0; i < 500; i++) { [1, 2].forEach(function (x) { ta += x * this.k; }, ctx); ta += [1, 2].map(function () { return typeof this; }, 5)[0] === 'object' ? 1 : 0; ta += [1].some(function () { 'use strict'; return this === 7; }, 7) ? 1 : 0; }
+log.push(ta);
+// A callback that throws: the exception and how far the loop got.
+let th = '';
+for (let i = 0; i < 300; i++) {
+  let seen = 0;
+  try { [1, 2, 3].map((x) => { seen++; if (x === 2) throw new Error('at' + x); return x; }); } catch (e) { if (i === 299) th = e.message + seen; }
+}
+log.push(th);
+// Non-callable callbacks.
+const bad = [undefined, null, 1, 'f', {}, Symbol('s')];
+let nc = '';
+for (let i = 0; i < 60; i++) for (const b of bad) { try { [1].forEach(b); } catch (e) { if (i === 59) nc += e.constructor.name + ','; } try { [].map(b); } catch (e) { if (i === 59) nc += 'm' + e.constructor.name + ','; } }
+log.push(nc);
+// Array.prototype.map replaced mid-loop and restored; an own map; forEach deleted.
+const origMap = Array.prototype.map;
+let rm = 0;
+for (let i = 0; i < 3000; i++) {
+  if (i === 1000) Array.prototype.map = function (f) { return [f(100)]; };
+  if (i === 1500) Array.prototype.map = origMap;
+  const a = [i, 1];
+  rm += a.map((x) => x + 1)[0];
+  if (i === 2000) { a.map = () => [-7]; rm += a.map((x) => x)[0]; }
+}
+log.push(rm);
+// Subclasses and species: the result's constructor.
+class MyArr extends Array {}
+let sp = '';
+for (let i = 0; i < 300; i++) {
+  const m = MyArr.from([1, 2, 3]);
+  const r = m.map((x) => x * 2);
+  const f = m.filter((x) => x > 1);
+  if (i === 299) sp += (r instanceof MyArr) + ',' + (f instanceof MyArr) + ',' + r.join() + ',' + f.length;
+}
+class NoSpecies extends Array { static get [Symbol.species]() { return Array; } }
+const ns = NoSpecies.from([1, 2]);
+sp += ',' + (ns.map((x) => x) instanceof NoSpecies);
+const plain = [1, 2, 3];
+plain.constructor = { [Symbol.species]: function (n) { return { length: 0, n }; } };
+const pm = plain.map((x) => x);
+sp += ',' + pm.n + ',' + pm[2];
+log.push(sp);
+// Array.prototype.constructor's species changed mid-loop.
+let sp2 = 0;
+for (let i = 0; i < 1000; i++) {
+  if (i === 500) Object.defineProperty(Array, Symbol.species, { get() { return function (n) { const o = []; o.tag = 'T'; return o; }; }, configurable: true });
+  const r = [1, 2].map((x) => x);
+  if (r.tag === 'T') sp2++;
+}
+log.push(sp2);
+// Other receivers: array-likes, strings via call, a proxy, a frozen array, a vm context's array.
+let ot = '';
+const like = { length: 2, 0: 'a', 1: 'b', map: Array.prototype.map };
+const px = new Proxy([1, 2, 3], {});
+for (let i = 0; i < 200; i++) {
+  const r = like.map((x) => x + i) + ';' + px.map((x) => x * 2).join() + ';' + Object.freeze([4, 5]).filter((x) => x > 4).join();
+  if (i === 199) ot = r;
+}
+const vm = require('vm');
+const cf = vm.runInContext('(function (n) { let s = 0; for (let i = 0; i < n; i++) s += [1, 2, 3].map((x) => x * i).reduce((p, x) => p + x); return s; })', vm.createContext({}));
+log.push(ot, cf(2000), cf(3));
+// Nested and recursive higher-order calls.
+function deep(a, d) { return d === 0 ? a.length : a.map((x) => deep(a, d - 1)).reduce((p, x) => p + x, 0); }
+let dp = 0;
+for (let i = 0; i < 50; i++) dp += deep([1, 2, 3], 3);
+log.push(dp);
+console.log(log.join('|'));
+"#;
+    let want = "1032846|1,2,3,40,9;[10,20,null,null];5;3;1,2,3,40,9|3,5,false,5,1,9,3|4,5,true,5,3,1P35,4|5500|at22|TypeError,mTypeError,TypeError,mTypeError,TypeError,mTypeError,TypeError,mTypeError,TypeError,mTypeError,TypeError,mTypeError,|3926743|true,true,2,4,6,2,false,3,3|500|a199,b199;2,4,6;5|11994000|18|4050\n";
     same_everywhere(source, want);
 }

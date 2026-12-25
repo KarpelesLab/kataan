@@ -31,7 +31,9 @@
 //! is read inline, a string literal is a load of its word in the body's
 //! `LitCells`, a `PlainPrims` guard decides its non-string operands
 //! inline, and a `DataView` accessor reads or writes the view its site's
-//! memo names in place (`a64_dv`). A call whose method was read before its arguments
+//! memo names in place (`a64_dv`); `a.map(f)`, `a.forEach(f)`, … on a
+//! plain array under its site's proof of the built-in runs straight
+//! through `jit_helper_hof_call` (`array_hof::run`). A call whose method was read before its arguments
 //! (`CallWithMethod`) takes the same `Map`/`Set` and string paths when that
 //! method is the built-in its site's proof found, and that read itself of
 //! `push` / `pop` / `shift` on a plain array is the proved built-in with no
@@ -163,6 +165,9 @@ pub(crate) struct Helpers {
     /// inline `Math.f(x)` site's proof that `recv[key]` is the built-in
     /// `native` (`MethodSite::fill_math`, which runs no code).
     pub math_memo: u64,
+    /// `jit_helper_hof_call(ctx, regs, n_regs, op, _, code) -> 0 | 1 |
+    /// throw`: an array higher-order built-in's direct run (`array_hof`).
+    pub hof_call: u64,
 }
 
 /// The heap layout the inline property read walks (every offset from the
@@ -2368,6 +2373,70 @@ pub(crate) fn compile(
                         &walk,
                     );
                 }
+                if let Some(hof) = crate::nbvm::array_hof::hof_for(key.as_bytes())
+                    && super::hof_direct_enabled()
+                    && !args.is_empty()
+                {
+                    // `a.map(f)`, `a.forEach(f)`, …: on an array without
+                    // side-table state whose `[[Prototype]]` record is the
+                    // running realm's tag for arrays, while the site's
+                    // proof (`native_call::prove_array_hof`, made by
+                    // `jit_helper_str_proof`) says its lookup finds the
+                    // built-in: `array_hof::run` straight through
+                    // `jit_helper_hof_call`, with no lookup (x86-64's direct
+                    // run). A decline is the general call's, nothing done;
+                    // a stale proof is made again for the next call.
+                    use super::props::entry_off as E;
+                    let other = a.new_label();
+                    let prove = a.new_label();
+                    a.ldrb(10, CTX, i64::from(l.hosted));
+                    a.cbz(10, other);
+                    a.ldr(11, CTX, i64::from(l.realm));
+                    a.ldrb(10, 11, i64::from(l.tagless));
+                    a.cbnz(10, other);
+                    a.mov_wide(12, ms);
+                    a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+                    a.ldr(10, 10, 0);
+                    a.ldr(13, 12, i64::from(E::PROOF_STAMP));
+                    a.cmp(10, 13);
+                    a.b_cond(Cond::Ne, prove);
+                    a.ldr(13, 12, i64::from(E::PROOF_PTR));
+                    a.ldr(13, 13, 0);
+                    a.ldr(10, 12, i64::from(E::PROOF_METHOD));
+                    a.cmp(10, 13);
+                    a.b_cond(Cond::Ne, other);
+                    a.ldr(9, REGS, slot(recv));
+                    walk(&mut a, other);
+                    a.ldrb(10, 14, i64::from(l.off_cell_tag));
+                    a.cmp_imm(10, i64::from(l.cell_array_disc));
+                    a.b_cond(Cond::Ne, other);
+                    a.ldrb(10, 14, i64::from(l.off_arr_side));
+                    a.cbnz(10, other);
+                    a.ldr(11, CTX, i64::from(l.realm));
+                    a.ldrb(10, 11, i64::from(l.array_tag));
+                    a.ldrb(13, 14, i64::from(l.off_arr_proto_set));
+                    a.cmp(10, 13);
+                    a.b_cond(Cond::Ne, other);
+                    a.mov(0, CTX);
+                    a.mov(1, REGS);
+                    a.mov_imm(2, n_regs as u64);
+                    a.mov_wide(3, core::ptr::from_ref(op) as u64);
+                    a.mov_imm(4, 0);
+                    a.mov_imm(5, crate::nbvm::array_hof::hof_code(hof) as u64);
+                    a.call_abs(h.hof_call);
+                    a.cbz(0, after);
+                    a.mov_imm(9, NanBox::jit_throw_bits());
+                    a.cmp(0, 9);
+                    a.b_cond(Cond::Eq, thrown);
+                    a.b(other);
+                    a.bind(prove);
+                    a.mov(0, CTX);
+                    a.ldr(1, REGS, slot(recv));
+                    a.mov_wide(2, ms);
+                    a.mov_imm(3, 0);
+                    a.call_abs(h.str_proof);
+                    a.bind(other);
+                }
                 let other_recv = a.new_label();
                 let interp_call = a.new_label();
                 let skip = sites.call_skips.get(next_cmethod - 1)?.get() as u64;
@@ -3844,6 +3913,7 @@ impl super::JitProto {
             str_call: helpers.str_call as usize as u64,
             lit_string: helpers.lit_string as usize as u64,
             math_memo: helpers.math_memo as usize as u64,
+            hof_call: helpers.hof_call as usize as u64,
         };
         let jl = super::compute_jit_layout();
         let (heap_ptr, heap_len) = (jl.props.heap_ptr, jl.props.heap_len);
@@ -4020,6 +4090,7 @@ mod tests {
         str_call: 0x2_4000,
         lit_string: 0x2_5000,
         math_memo: 0x2_6000,
+        hof_call: 0x2_7000,
     };
 
     const L: Layout = Layout {
