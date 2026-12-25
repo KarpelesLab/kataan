@@ -1192,6 +1192,58 @@ pub fn verify(snap: &Snapshot) -> Result<(), SnapError> {
             }
         }
     }
+    target_chains_acyclic(snap)
+}
+
+/// The cell a proxy's or bound built-in's `target` names, if it is a cell.
+fn target_edge(cell: &SnapCell) -> Option<usize> {
+    match cell {
+        SnapCell::Proxy {
+            target: SnapVal::Ref(t),
+            ..
+        }
+        | SnapCell::BoundNative {
+            target: SnapVal::Ref(t),
+            ..
+        } => Some(*t),
+        _ => None,
+    }
+}
+
+/// Rejects a cycle through proxy and bound-built-in `target` links (a proxy
+/// that is its own target, …): a live heap cannot form one — a target exists
+/// before what wraps it and is never re-pointed — but the engine walks these
+/// chains to their end (`proxy_key_target`, …), so a forged one would hang
+/// it. Every cell's chain is walked once (each has at most one such link).
+fn target_chains_acyclic(snap: &Snapshot) -> Result<(), SnapError> {
+    const UNSEEN: usize = usize::MAX;
+    const DONE: usize = usize::MAX - 1;
+    // Per cell: UNSEEN, DONE, or the start of the walk now passing through it.
+    let mut mark = alloc::vec![UNSEEN; snap.cells.len()];
+    for start in 0..snap.cells.len() {
+        let mut cur = start;
+        while mark[cur] == UNSEEN {
+            mark[cur] = start;
+            match snap.cells.get(cur).and_then(target_edge) {
+                Some(t) if t < mark.len() => {
+                    if mark[t] == start {
+                        return Err(SnapError::BadValue("proxy or bound target cycle"));
+                    }
+                    cur = t;
+                }
+                _ => break,
+            }
+        }
+        // Retire this walk's path.
+        let mut cur = start;
+        while mark[cur] == start {
+            mark[cur] = DONE;
+            match snap.cells.get(cur).and_then(target_edge) {
+                Some(t) if t < mark.len() => cur = t,
+                _ => break,
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3383,6 +3435,60 @@ mod tests {
             ..Snapshot::default()
         };
         assert_eq!(restore(&mut r, &cycle), Err(SnapError::ProtoCycle));
+    }
+
+    /// A forged snapshot may not close a loop through proxy / bound-built-in
+    /// targets (the engine walks those chains to their end); an acyclic
+    /// proxy chain still restores.
+    #[test]
+    fn restore_rejects_target_cycles() {
+        let mut r = Realm::new();
+        let proxy = |t: usize| SnapCell::Proxy {
+            target: SnapVal::Ref(t),
+            handler: SnapVal::Ref(2),
+            revoked: false,
+        };
+        let snap = |cells: Vec<SnapCell>| Snapshot {
+            cells,
+            roots: alloc::vec![0],
+            ..Snapshot::default()
+        };
+        let cyc: Result<(), _> = Err(SnapError::BadValue("proxy or bound target cycle"));
+        // A proxy that is its own target.
+        let own = snap(alloc::vec![
+            proxy(0),
+            SnapCell::Object(Ext::default()),
+            SnapCell::Object(Ext::default())
+        ]);
+        assert_eq!(verify(&own), cyc);
+        assert_eq!(restore(&mut r, &own).map(drop), cyc);
+        // A proxy -> bound built-in -> proxy loop.
+        let two = snap(alloc::vec![
+            proxy(1),
+            SnapCell::BoundNative {
+                id: 0,
+                target: SnapVal::Ref(0),
+                ext: Ext::default(),
+            },
+            SnapCell::Object(Ext::default()),
+        ]);
+        assert_eq!(verify(&two), cyc);
+        // A chain into a loop that does not include its start.
+        let tail = snap(alloc::vec![
+            proxy(1),
+            proxy(3),
+            SnapCell::Object(Ext::default()),
+            proxy(1)
+        ]);
+        assert_eq!(verify(&tail), cyc);
+        // proxy -> proxy -> object is fine.
+        let chain = snap(alloc::vec![
+            proxy(1),
+            proxy(2),
+            SnapCell::Object(Ext::default())
+        ]);
+        assert_eq!(verify(&chain), Ok(()));
+        assert!(restore(&mut r, &chain).is_ok());
     }
 
     #[cfg(all(feature = "std", target_os = "linux", target_arch = "x86_64"))]
