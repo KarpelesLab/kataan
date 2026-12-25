@@ -15,14 +15,41 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The UTF-8 text of `v` as a malloc'd, NUL-terminated string (free it), or
+ * NULL on failure (a pending exception, or out of memory). Queries the length
+ * first, so text of any size is copied whole: never read `len` bytes out of a
+ * buffer smaller than `len` -- on KT_BUFFER_TOO_SMALL, `len` is the size that
+ * was *required*, not the size that was written. */
+static char *dup_utf8(kt_ctx *ctx, kt_value v) {
+    /* Coerce once, so a side-effecting toString runs a single time. */
+    kt_value s;
+    if (kt_to_string(ctx, v, &s) != KT_OK) return NULL;
+    char probe; /* a zero-capacity query: only the length comes back */
+    size_t len = 0;
+    int rc = kt_get_utf8(ctx, s, &probe, &len);
+    if (rc != KT_OK && rc != KT_BUFFER_TOO_SMALL) return NULL;
+    char *text = malloc(len + 1);
+    if (!text) return NULL;
+    size_t cap = len;
+    if (kt_get_utf8(ctx, s, text, &cap) != KT_OK || cap != len) {
+        free(text);
+        return NULL;
+    }
+    text[len] = '\0';
+    return text;
+}
+
 /* print(...args): writes its arguments, space-separated. */
 static kt_value print(kt_ctx *ctx, kt_value this_, int argc, const kt_value *argv, void *ud) {
     (void)this_, (void)ud;
     for (int i = 0; i < argc; i++) {
-        char buf[256];
-        size_t len = sizeof buf;
-        if (kt_get_utf8(ctx, argv[i], buf, &len) != KT_OK) return NULL; /* rethrow */
-        printf("%s%.*s", i ? " " : "", (int)len, buf);
+        char *text = dup_utf8(ctx, argv[i]);
+        if (!text) {
+            if (!kt_is_exception_pending(ctx)) kt_throw_error(ctx, "print: out of memory");
+            return NULL; /* rethrow */
+        }
+        printf("%s%s", i ? " " : "", text);
+        free(text);
     }
     printf("\n");
     return NULL;
@@ -38,13 +65,24 @@ static void buffer_free(void *data, void *hint) {
 static kt_value buffer_ctor(kt_ctx *ctx, kt_value this_, int argc, const kt_value *argv, void *ud) {
     (void)ud;
     double n = 0;
-    if (argc < 1 || kt_to_number(ctx, argv[0], &n) != KT_OK || n < 0 || n > 4096) {
+    /* Written as a positive range test so NaN fails it too (`n < 0 || n > 4096`
+     * would let NaN through, and casting NaN to size_t is undefined). */
+    if (argc < 1 || kt_to_number(ctx, argv[0], &n) != KT_OK || !(n >= 0 && n <= 4096)) {
         if (!kt_is_exception_pending(ctx)) kt_throw_range_error(ctx, "Buffer size must be 0..4096");
         return NULL;
     }
     size_t *mem = calloc(1, sizeof(size_t) + (size_t)n); /* [length][bytes...] */
+    if (!mem) {
+        kt_throw_error(ctx, "Buffer: out of memory");
+        return NULL;
+    }
     mem[0] = (size_t)n;
-    kt_wrap(ctx, this_, mem, buffer_free, NULL);
+    /* On failure the object does not own `mem` (no finalizer will run). */
+    if (kt_wrap(ctx, this_, mem, buffer_free, NULL) != KT_OK) {
+        free(mem);
+        if (!kt_is_exception_pending(ctx)) kt_throw_type_error(ctx, "Buffer: cannot wrap this object");
+        return NULL;
+    }
     kt_set_property(ctx, this_, "length", kt_new_number(ctx, n));
     return NULL;
 }
@@ -101,11 +139,11 @@ int main(void) {
         "print('script done; waiting on the host');\n";
     if (kt_eval_in(ctx, script, strlen(script), NULL) != KT_OK) {
         kt_value exc;
-        char msg[256];
-        size_t len = sizeof msg;
         kt_get_and_clear_exception(ctx, &exc);
-        kt_get_utf8(ctx, exc, msg, &len);
-        fprintf(stderr, "uncaught: %.*s\n", (int)len, msg);
+        char *msg = dup_utf8(ctx, exc);
+        fprintf(stderr, "uncaught: %s\n", msg ? msg : "(unprintable exception)");
+        free(msg);
+        kt_ctx_free(ctx);
         return 1;
     }
 
