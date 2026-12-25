@@ -229,13 +229,15 @@ pub(super) fn len(a: &mut A64Assembler, l: &Layout, s: &StrA64, (slow, got): (La
 /// is at `ms`. The answer stored to `dst` and on to `after`; a throw to
 /// `thrown`; anything not served falls through, with nothing done.
 /// `walk` is the body's: `x14` = the arena slot of the handle in `x9`,
-/// else to its label.
+/// else to its label. At a `CallWithMethod` site, `callee` is the register
+/// of the method already read: it must be the very built-in the proof
+/// found (and a proof made again is tried at once).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_call(
     a: &mut A64Assembler,
     (l, s, h): (&Layout, &StrA64, &Helpers),
     (op, n_regs): (&Op, usize),
-    (recv, args, dst): (Reg, &[Reg], Reg),
+    (callee, recv, args, dst): (Option<Reg>, Reg, &[Reg], Reg),
     (key, code): (&str, u8),
     ms: u64,
     (after, thrown): (Label, Label),
@@ -244,14 +246,36 @@ pub(super) fn emit_call(
     let general = a.new_label();
     let prove = a.new_label();
     let direct = a.new_label();
+    let retry = a.new_label();
+    a.bind(retry);
     run_guards(a, l, s, general);
-    proof(a, s, ms, (prove, general));
+    match callee {
+        None => proof(a, s, ms, (prove, general)),
+        Some(f) => {
+            // The method read is the proof's built-in; else a proof of
+            // this epoch is the answer (another method), and a stale one
+            // is made again.
+            let proven = a.new_label();
+            a.mov_imm(12, ms);
+            a.ldr(9, REGS, slot(f));
+            a.ldr(10, 12, i64::from(E::PROOF_METHOD));
+            a.cmp(9, 10);
+            a.b_cond(Cond::Eq, proven);
+            a.mov_imm(10, s.proto_epoch);
+            a.ldr(10, 10, 0);
+            a.ldr(13, 12, i64::from(E::PROOF_STAMP));
+            a.cmp(10, 13);
+            a.b_cond(Cond::Ne, prove);
+            a.b(general);
+            a.bind(proven);
+        }
+    }
     a.ldr(9, REGS, slot(recv));
     walk(a, general);
     a.ldrb(10, 14, i64::from(l.off_cell_tag));
     a.cmp_imm(10, i64::from(s.cell_str_disc));
     a.b_cond(Cond::Ne, general);
-    if let ("charCodeAt", &[x]) = (key, args) {
+    if let (None, "charCodeAt", &[x]) = (callee, key, args) {
         // The index: a Number, truncated; a NaN, anything else or out of
         // range (negative: above any length, unsigned) is the direct
         // call's.
@@ -291,5 +315,8 @@ pub(super) fn emit_call(
     a.mov_imm(2, ms);
     a.mov_imm(3, 0);
     a.call_abs(h.str_proof);
+    if callee.is_some() {
+        a.cbnz(0, retry);
+    }
     a.bind(general);
 }

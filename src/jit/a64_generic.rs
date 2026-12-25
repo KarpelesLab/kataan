@@ -26,7 +26,9 @@
 //! all for `charCodeAt` on an ASCII string), a string's memoized `.length`
 //! is read inline, a string literal is a load of its word in the body's
 //! `LitCells`, and a `PlainPrims` guard decides its non-string operands
-//! inline. Their
+//! inline. A call whose method was read before its arguments
+//! (`CallWithMethod`) takes the same `Map`/`Set` and string paths when that
+//! method is the built-in its site's proof found. Their
 //! misses and property writes call the x86-64 tier's runtime helpers (each
 //! site with its own caches, [`Sites`]); every other op is the interpreter's own, run on the same
 //! register file by `jit_helper_exec_op`. So the body has the interpreter's
@@ -301,6 +303,9 @@ pub(crate) struct Sites {
     /// Per `CallMethod`: its method site (over its `caches` entry), whose
     /// chain cache the inline lookup reads and `jit_method_info` fills.
     pub call_methods: Vec<core::cell::UnsafeCell<super::MethodSite>>,
+    /// Per `CallWithMethod`: its method site (over its `caches` entry),
+    /// whose proofs its inline `Map`/`Set` and string calls take.
+    pub with_methods: Vec<core::cell::UnsafeCell<super::MethodSite>>,
     /// Per `CallMethod`: how many more calls skip the inline lookup (set
     /// when `jit_method_info` found no VM closure to enter: a built-in
     /// method such as `Math.sqrt`, whose lookup would miss every time).
@@ -348,6 +353,17 @@ impl Sites {
                 _ => None,
             })
             .collect();
+        let with_methods = ops
+            .iter()
+            .filter(|op| cache_op(op))
+            .zip(caches.iter())
+            .filter_map(|(op, c)| match op {
+                Op::CallWithMethod { key, .. } => Some(core::cell::UnsafeCell::new(
+                    super::MethodSite::new(key, c.get().cast()),
+                )),
+                _ => None,
+            })
+            .collect();
         let call_skips = ops
             .iter()
             .filter(|op| matches!(op, Op::CallMethod { .. }))
@@ -364,6 +380,7 @@ impl Sites {
             lits: alloc::rc::Rc::new(crate::realm::LitCells::new(n_lits)),
             calls,
             call_methods,
+            with_methods,
             call_skips,
             closures: alloc::vec![false; ops.len()],
             globals: (0..g)
@@ -749,6 +766,7 @@ pub(crate) fn compile(
     let mut next_method = 0usize;
     let mut next_call = 0usize;
     let mut next_cmethod = 0usize;
+    let mut next_wmethod = 0usize;
     // Each literal site's word in `sites.lits`, by pc.
     let lit_word: Vec<Option<usize>> = {
         let mut k = 0;
@@ -1567,12 +1585,57 @@ pub(crate) fn compile(
                 dst,
                 callee,
                 recv,
+                ref key,
                 ref args,
-                ..
             } => {
                 // (`jit_helper_call_with_method(.., op, cache, site)`.)
                 let site = sites.calls.get(next_call)?.get() as u64;
                 next_call += 1;
+                let ms = sites.with_methods.get(next_wmethod)?.get() as u64;
+                next_wmethod += 1;
+                let after = a.new_label();
+                // `m.get(a[i])`, `m.set(k, m.get(k) + 1)`, … (the method
+                // read before the arguments): when that method is the very
+                // built-in the site's proof found, the `CallMethod` arm's
+                // inline `Map`/`Set` call (`a64_coll`), else the call.
+                if let (Some(c), Some((kind, k, v))) =
+                    (l.coll.as_ref(), super::a64_coll::Kind::of(key, args))
+                    && (matches!(kind, super::a64_coll::Kind::Lookup(_)) || c.write)
+                {
+                    let other = a.new_label();
+                    a.ldr(9, REGS, slot(recv));
+                    walk(&mut a, other);
+                    a.ldrb(10, 14, i64::from(l.off_cell_tag));
+                    a.cmp_imm(10, i64::from(l.coll_disc));
+                    a.b_cond(Cond::Ne, other);
+                    super::a64_coll::emit(
+                        &mut a,
+                        l,
+                        c,
+                        h,
+                        kind,
+                        (Some(callee), recv, k, v, dst),
+                        ms,
+                        (other, after),
+                        has_memo.then(|| memo_plan.get(pc).copied().unwrap_or(0)),
+                    );
+                    a.bind(other);
+                }
+                // `s.split(sep)`, … likewise: the direct string call.
+                if let (Some(s), Some(code)) =
+                    (l.str.as_ref(), super::a64_str::call_code(key, args))
+                {
+                    super::a64_str::emit_call(
+                        &mut a,
+                        (l, s, h),
+                        (op, n_regs),
+                        (Some(callee), recv, args, dst),
+                        (key, code),
+                        ms,
+                        (after, thrown),
+                        &walk,
+                    );
+                }
                 emit_call_value(
                     &mut a,
                     l,
@@ -1581,6 +1644,7 @@ pub(crate) fn compile(
                     (site, h.call_with_method, cache),
                     thrown,
                 )?;
+                a.bind(after);
             }
             Op::Construct {
                 dst,
@@ -1792,7 +1856,7 @@ pub(crate) fn compile(
                         &mut a,
                         (l, s, h),
                         (op, n_regs),
-                        (recv, args, dst),
+                        (None, recv, args, dst),
                         (key, code | lent),
                         ms,
                         (after, thrown),
@@ -1826,7 +1890,7 @@ pub(crate) fn compile(
                             c,
                             h,
                             kind,
-                            (recv, k, v, dst),
+                            (None, recv, k, v, dst),
                             ms,
                             (lean, after),
                             has_memo.then(|| memo_plan.get(pc).copied().unwrap_or(0)),

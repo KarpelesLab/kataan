@@ -206,7 +206,11 @@ pub(super) fn barrier(a: &mut A64Assembler, l: &Layout, (v, cont): (u8, u8), mis
 /// them. The result stored to `dst` and on to `after`; anything not served
 /// to `lean` (the site's lean helper), with nothing done. `memo`: when the
 /// body keeps the lookup memo ([`MEMO_RECV`]), how this site uses it
-/// (`coll::MEMO_CHECK` / `MEMO_FILL`; any write empties it).
+/// (`coll::MEMO_CHECK` / `MEMO_FILL`; any write empties it). `callee`: at
+/// a `CallWithMethod` site, the register of the method already read, which
+/// must be the proof's built-in itself (then any strong collection of its
+/// kind is served, a subclass instance's too: the lookup is not the
+/// call's).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
     a: &mut A64Assembler,
@@ -214,7 +218,7 @@ pub(super) fn emit(
     c: &CollA64,
     h: &Helpers,
     kind: Kind,
-    (recv, key, val, dst): (u16, u16, u16, u16),
+    (callee, recv, key, val, dst): (Option<u16>, u16, u16, u16, u16),
     ms: u64,
     (lean, after): (Label, Label),
     memo: Option<u8>,
@@ -250,30 +254,53 @@ pub(super) fn emit(
     a.cmp_imm(10, i64::from(cl.disc));
     a.b_cond(Cond::Ne, lean);
     a.bind(checked);
-    // A strong collection with the default `[[Prototype]]` ...
+    // A strong collection (with the default `[[Prototype]]` unless the
+    // method was read) ...
     a.ldrb(10, S, i64::from(cl.is_weak));
     a.cbnz(10, lean);
-    a.ldrb(10, 11, i64::from(c.coll_tag));
-    a.ldrb(9, S, i64::from(cl.default_proto));
-    a.cmp(10, 9);
-    a.b_cond(Cond::Ne, lean);
-    // ... under the proof, at the current epoch, with the built-in still
-    // in the prototype's slot, of the receiver's kind.
+    if callee.is_none() {
+        a.ldrb(10, 11, i64::from(c.coll_tag));
+        a.ldrb(9, S, i64::from(cl.default_proto));
+        a.cmp(10, 9);
+        a.b_cond(Cond::Ne, lean);
+    }
     a.mov_imm(0, ms);
-    a.mov_imm(10, c.proto_epoch);
-    a.ldr(10, 10, 0);
-    a.ldr(9, 0, stamp);
-    a.cmp(10, 9);
-    a.b_cond(Cond::Ne, stale);
-    a.ldr(9, 0, ptr);
-    a.ldr(9, 9, 0);
-    a.ldr(10, 0, method);
-    a.cmp(9, 10);
-    a.b_cond(Cond::Ne, lean);
+    if let Some(f) = callee {
+        // ... the method read the built-in the proof names (else a proof
+        // of this epoch is the answer, another method; a stale one is made
+        // again) ...
+        let proven = a.new_label();
+        a.ldr(9, REGS, slot(f));
+        a.ldr(10, 0, method);
+        a.cmp(9, 10);
+        a.b_cond(Cond::Eq, proven);
+        a.mov_imm(10, c.proto_epoch);
+        a.ldr(10, 10, 0);
+        a.ldr(9, 0, stamp);
+        a.cmp(10, 9);
+        a.b_cond(Cond::Ne, stale);
+        a.b(lean);
+        a.bind(proven);
+    } else {
+        // ... under the proof, at the current epoch, with the built-in
+        // still in the prototype's slot ...
+        a.mov_imm(10, c.proto_epoch);
+        a.ldr(10, 10, 0);
+        a.ldr(9, 0, stamp);
+        a.cmp(10, 9);
+        a.b_cond(Cond::Ne, stale);
+        a.ldr(9, 0, ptr);
+        a.ldr(9, 9, 0);
+        a.ldr(10, 0, method);
+        a.cmp(9, 10);
+        a.b_cond(Cond::Ne, lean);
+    }
+    // ... of the receiver's kind (a method read of the other kind is the
+    // call's `TypeError`).
     a.ldrb(10, S, i64::from(cl.is_set));
     a.ldr(9, 0, is_set);
     a.cmp(10, 9);
-    a.b_cond(Cond::Ne, stale);
+    a.b_cond(Cond::Ne, if callee.is_some() { lean } else { stale });
     // The memo's answer, under the proof of `Map` kind (the receiver's): a
     // lookup's, or the entry a `set` updates in place.
     let use_memo = |flag: u8| memo.is_some_and(|m| m & flag != 0);

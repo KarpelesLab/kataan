@@ -662,3 +662,64 @@ fn collection_lookup_memo() {
     let want = "11680|44400|1990500|20|a,3000,b,2000,c,1000,d,1000|120|295900|no,set,no,set,no,set,no,set,|ba-abnaba-abna|37275\n";
     same_everywhere(source, want);
 }
+
+/// Calls whose method is read before their arguments (`CallWithMethod`):
+/// `Map`/`Set` lookups and updates with element-read and call arguments,
+/// a subclass's own `get`, `Map.prototype.get` replaced and restored
+/// mid-loop, a Set given Map's `has` (the wrong kind), a `WeakMap`, string
+/// methods with computed arguments (one replaced mid-loop, String objects)
+/// and a `vm` context's own prototypes.
+#[test]
+fn method_read_first_calls() {
+    let source = r#"
+    const log = [];
+    // Arguments that are element reads and calls: the method is read first.
+    const keys = [];
+    for (let i = 0; i < 64; i++) keys.push(i % 3 ? i : 'k' + i);
+    const m = new Map(), st = new Set();
+    for (let i = 0; i < 3000; i++) { m.set(keys[i % 64], (m.get(keys[i % 64]) || 0) + 1); st.add(keys[(i * 7) % 64]); }
+    let hs = 0;
+    for (let i = 0; i < 3000; i++) hs += (m.has(keys[i % 70]) ? 1 : 0) + (st.has(keys[i % 70]) ? 2 : 0) + (m.get(keys[i % 64]) || 0);
+    for (let i = 0; i < 64; i += 4) m.delete(keys[i]);
+    log.push(m.size, st.size, hs, [...m.values()].slice(0, 5).join());
+    // A subclass instance (its own get), and Map.prototype.get replaced mid-loop, then restored.
+    class Sub extends Map { get(k) { return 'sub' + super.get(k); } }
+    const sub = new Sub([[1, 'a']]);
+    const mm = new Map([[1, 'b']]);
+    const origGet = Map.prototype.get;
+    let rs = '';
+    for (let i = 0; i < 1500; i++) {
+      if (i === 500) Map.prototype.get = function (k) { return 'patched' + origGet.call(this, k); };
+      if (i === 1000) Map.prototype.get = origGet;
+      const r = (i % 2 ? sub : mm).get(keys[1]);
+      if (i % 250 < 2) rs += r + ',';
+    }
+    log.push(rs);
+    // A Set given Map's own `has`: the wrong kind (TypeError), and a WeakMap.
+    const odd = new Set([1]);
+    odd.has = Map.prototype.has;
+    let te = 0;
+    const wm = new WeakMap([[keys, 5]]);
+    for (let i = 0; i < 500; i++) { try { odd.has(keys[1]); } catch (e) { te++; } te += wm.get([keys][0]) === 5 ? 0 : 1000; }
+    log.push(te);
+    // String methods with computed arguments; one replaced mid-loop; String objects.
+    const seps = [',', ';', ' '];
+    const text = 'a,b;c d,e;f g';
+    let sp = 0;
+    const origIdx = String.prototype.indexOf;
+    for (let i = 0; i < 3000; i++) {
+      if (i === 1000) String.prototype.indexOf = function (x) { return 100; };
+      if (i === 2000) String.prototype.indexOf = origIdx;
+      sp += text.split(seps[i % 3]).length + text.indexOf(seps[i % 3]) + (i % 2 ? new String(text) : text).slice(seps.length - 2, seps.length).length;
+    }
+    log.push(sp);
+    // A vm context's Map and String methods, through its own prototypes.
+    const vm = require('vm');
+    const ctx = vm.createContext({});
+    const f = vm.runInContext("Map.prototype.get = function () { return 'ctx'; }; String.prototype.slice = function () { return 'cs'; }; (function (n, xs) { const m = new Map([[1, 1]]); let r = ''; for (let i = 0; i < n; i++) r = m.get(xs[0]) + 'x'.slice(xs[0]); return r; })", ctx);
+    log.push(f(2000, [1]), new Map([[1, 'main']]).get(keys[1]), 'xyz'.slice(keys[1]));
+    console.log(log.join('|'));
+"#;
+    let want = "48|64|148876|47,47,47,47,47|b,suba,b,suba,patchedb,subpatcheda,patchedb,subpatcheda,b,suba,b,suba,|500|121000|ctxcs|main|yz\n";
+    same_everywhere(source, want);
+}
