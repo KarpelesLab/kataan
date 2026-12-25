@@ -1356,8 +1356,12 @@ fn fill_impl(
     if stop > len || start > stop {
         return Err(oob(cx, None));
     }
+    // `value`'s coercion above may have run user code that shrank the store:
+    // fill only what is still there.
     cx.with_bytes_mut(this, |dst| {
-        let dst = &mut dst[start..stop];
+        let Some(dst) = dst.get_mut(start..stop) else {
+            return;
+        };
         match &fill {
             Fill::Byte(b) => dst.fill(*b),
             Fill::Bytes(p) if p.len() == 1 => dst.fill(p[0]),
@@ -1391,8 +1395,15 @@ fn write_str(cx: &mut Ctx<'_>, this: NanBox, s: NanBox, offset: usize, max: usiz
         .with_bytes_mut(this, |dst| {
             let room = dst.len().saturating_sub(offset).min(max);
             let n = write_cut(&bytes, room, enc);
-            dst[offset..offset + n].copy_from_slice(&bytes[..n]);
-            n
+            // Checked: `offset` was validated against a length read before
+            // user code ran, and the store may have shrunk since.
+            match dst.get_mut(offset..offset + n) {
+                Some(d) => {
+                    d.copy_from_slice(&bytes[..n]);
+                    n
+                }
+                None => 0,
+            }
         })
         .unwrap_or(0);
     Ok(NanBox::number(n as f64))
@@ -1707,8 +1718,8 @@ fn buf_copy(cx: &mut Ctx<'_>, this: NanBox, args: &[NanBox]) -> R {
     if cx.view_parts(target).is_none() {
         return Err(arg_type(cx, "target", BUF_OR_U8, target));
     }
-    let src_len = cx.byte_length(this).unwrap_or(0) as f64;
-    let tgt_len = cx.byte_length(target).unwrap_or(0) as f64;
+    // Every argument is coerced (user `valueOf` may run, and may detach or
+    // shrink either buffer) before the lengths are read; nothing runs after.
     // Node's `toInteger(n, 0)`.
     let int = |cx: &mut Ctx<'_>, v: NanBox| -> Result<f64, NanBox> {
         let n = cx.to_number(v)?;
@@ -1728,24 +1739,27 @@ fn buf_copy(cx: &mut Ctx<'_>, this: NanBox, args: &[NanBox]) -> R {
         n
     };
     let ss = if arg(args, 2).is_undefined() {
-        0.0
+        None
     } else {
-        let n = int(cx, arg(args, 2))?;
-        if n < 0.0 || n > src_len {
-            let range = format!(">= 0 && <= {}", num_str(cx, src_len));
-            return Err(out_of_range(cx, "sourceStart", &range, NanBox::number(n)));
-        }
-        n
+        Some(int(cx, arg(args, 2))?)
     };
-    let mut se = if arg(args, 3).is_undefined() {
-        src_len
+    let se = if arg(args, 3).is_undefined() {
+        None
     } else {
         let n = int(cx, arg(args, 3))?;
         if n < 0.0 {
             return Err(out_of_range(cx, "sourceEnd", ">= 0", NanBox::number(n)));
         }
-        n
+        Some(n)
     };
+    let src_len = cx.byte_length(this).unwrap_or(0) as f64;
+    let tgt_len = cx.byte_length(target).unwrap_or(0) as f64;
+    let ss = ss.unwrap_or(0.0);
+    if ss < 0.0 || ss > src_len {
+        let range = format!(">= 0 && <= {}", num_str(cx, src_len));
+        return Err(out_of_range(cx, "sourceStart", &range, NanBox::number(ss)));
+    }
+    let mut se = se.unwrap_or(src_len);
     if ts >= tgt_len || ss >= se {
         return Ok(NanBox::number(0.0));
     }
@@ -1757,11 +1771,24 @@ fn buf_copy(cx: &mut Ctx<'_>, this: NanBox, args: &[NanBox]) -> R {
         return Ok(NanBox::number(0.0));
     }
     let (ss, ts, nb) = (ss as usize, ts as usize, nb as usize);
-    let chunk = cx
-        .with_bytes(this, |b| b[ss..ss + nb].to_vec())
-        .unwrap_or_default();
-    cx.with_bytes_mut(target, |d| d[ts..ts + nb].copy_from_slice(&chunk));
-    Ok(NanBox::number(nb as f64))
+    // Checked slicing: a store that changed size anyway copies nothing rather
+    // than panicking.
+    let Some(chunk) = cx
+        .with_bytes(this, |b| b.get(ss..ss + nb).map(<[u8]>::to_vec))
+        .flatten()
+    else {
+        return Ok(NanBox::number(0.0));
+    };
+    let copied = cx
+        .with_bytes_mut(target, |d| match d.get_mut(ts..ts + nb) {
+            Some(d) => {
+                d.copy_from_slice(&chunk);
+                true
+            }
+            None => false,
+        })
+        .unwrap_or(false);
+    Ok(NanBox::number(if copied { nb as f64 } else { 0.0 }))
 }
 
 // ===========================================================================
@@ -1805,7 +1832,7 @@ fn read_raw(cx: &Ctx<'_>, this: NanBox, off: usize, width: usize, le: bool) -> u
     cx.with_bytes(this, |b| {
         let mut v = 0u64;
         for k in 0..width {
-            let byte = u64::from(b[off + k]);
+            let byte = u64::from(b.get(off + k).copied().unwrap_or(0));
             let shift = if le { k } else { width - 1 - k } * 8;
             v |= byte << shift;
         }
@@ -1818,7 +1845,9 @@ fn write_raw(cx: &mut Ctx<'_>, this: NanBox, off: usize, width: usize, le: bool,
     cx.with_bytes_mut(this, |b| {
         for k in 0..width {
             let shift = if le { k } else { width - 1 - k } * 8;
-            b[off + k] = (v >> shift) as u8;
+            if let Some(d) = b.get_mut(off + k) {
+                *d = (v >> shift) as u8;
+            }
         }
     });
 }
@@ -2405,7 +2434,11 @@ fn install_statics(interp: &mut Interp, bctor: crate::heap::Handle, pool: &Pool)
             end = (start as f64 + n).min(count as f64) as usize;
         }
         let bytes = cx
-            .with_bytes(view, |b| b[start * el..end.max(start) * el].to_vec())
+            .with_bytes(view, |b| {
+                b.get(start * el..end.max(start) * el)
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_default()
+            })
             .unwrap_or_default();
         pooled(cx, pool, bytes)
     });
@@ -2546,7 +2579,9 @@ fn install_proto(interp: &mut Interp, proto: crate::heap::Handle) {
             &format!("{prefix}Slice"),
             0,
             move |cx, this, args| {
-                let len = this_len(cx, this)?;
+                this_len(cx, this)?;
+                // Coerce first (user `valueOf` may resize the buffer), then
+                // clamp against the length as it is now.
                 let s = arg(args, 0);
                 let s = if s.is_undefined() {
                     0.0
@@ -2555,10 +2590,12 @@ fn install_proto(interp: &mut Interp, proto: crate::heap::Handle) {
                 };
                 let e = arg(args, 1);
                 let e = if e.is_undefined() {
-                    len as f64
+                    None
                 } else {
-                    cx.to_number(e)?
+                    Some(cx.to_number(e)?)
                 };
+                let len = this_len(cx, this)?;
+                let e = e.unwrap_or(len as f64);
                 let (s, e) = (
                     s.max(0.0).min(len as f64) as usize,
                     e.max(0.0).min(len as f64) as usize,
@@ -2573,13 +2610,22 @@ fn install_proto(interp: &mut Interp, proto: crate::heap::Handle) {
         let key = format!("{prefix}Write");
         let fn_name = if write_len == 1 { "" } else { key.as_str() };
         let write = interp.register_fn(fn_name, write_len, move |cx, this, args| {
-            let len = this_len(cx, this)?;
+            this_len(cx, this)?;
+            // Coerce both numbers (user `valueOf` may resize the buffer) before
+            // reading the length they are checked against.
             let o = arg(args, 1);
             let o = if o.is_undefined() {
                 0.0
             } else {
                 cx.to_number(o)?
             };
+            let l = arg(args, 2);
+            let l = if l.is_undefined() {
+                None
+            } else {
+                Some(cx.to_number(l)?)
+            };
+            let len = this_len(cx, this)?;
             if !(0.0..=len as f64).contains(&o) {
                 return Err(coded(
                     cx,
@@ -2588,12 +2634,7 @@ fn install_proto(interp: &mut Interp, proto: crate::heap::Handle) {
                     "\"offset\" is outside of buffer bounds",
                 ));
             }
-            let l = arg(args, 2);
-            let max = if l.is_undefined() {
-                len
-            } else {
-                cx.to_number(l)?.max(0.0) as usize
-            };
+            let max = l.map_or(len, |l| l.max(0.0) as usize);
             write_str(cx, this, arg(args, 0), o as usize, max, enc)
         });
         interp.realm_mut().set_property(proto, &key, write);
