@@ -369,7 +369,7 @@ impl SwitchEpoch {
     pub(crate) const SLOT_BITS: u32 = 20;
 
     /// The realm part's mask.
-    const SLOT_MASK: u64 = (1 << Self::SLOT_BITS) - 1;
+    pub(crate) const SLOT_MASK: u64 = (1 << Self::SLOT_BITS) - 1;
 
     /// No change yet, the main realm running (realm part 1; the value is
     /// never `0`, every user's "never validated" stamp).

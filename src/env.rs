@@ -56,7 +56,10 @@ struct Binding {
 /// running Rust: its slot is listed when the address is handed out for
 /// writing (`jit`), with the global binding epoch it was validated under.
 /// Compiled code uses the address only while that epoch is current, so the
-/// entry stays until a collection that scanned it finds the epoch changed.
+/// entry stays until a collection that scanned it finds that epoch can never
+/// be current again: a *change* since ([`stamp_may_recur`]). A realm switch
+/// alone does not do: it moves only the epoch's realm part, which the next
+/// switch back restores (see [`crate::object::SwitchEpoch`]).
 struct WriteLog {
     /// The slots a heap handle was written into since the last collection.
     slots: Vec<u32>,
@@ -121,6 +124,19 @@ pub(crate) fn bump_global_binding_epoch() {
 /// [`crate::object::SwitchEpoch::switch_to`]).
 pub(crate) fn global_binding_epoch_switch(realm: u32, owner: u64) {
     GLOBAL_BINDING_EPOCH.switch_to(realm, owner);
+}
+
+/// Whether a binding address validated under the global binding epoch
+/// `stamp` may be used again while the epoch is `now`: no change counted
+/// between the two. Their realm parts may differ: a realm switch (this
+/// interpreter's into another realm, or the owner's on another thread, see
+/// [`crate::object::SwitchEpoch`]) moves only that part, and the switch back
+/// makes `stamp` current again with no revalidation. Changes only ever add up,
+/// so a stamp of an older count is retired for good.
+#[inline]
+const fn stamp_may_recur(stamp: u64, now: u64) -> bool {
+    const BITS: u32 = crate::object::SwitchEpoch::SLOT_BITS;
+    stamp >> BITS == now >> BITS
 }
 
 /// The address of the global binding epoch counter, which compiled code reads
@@ -428,9 +444,16 @@ impl Scope {
     /// ([`for_each_handle_minor`](Self::for_each_handle_minor) or
     /// [`for_each_handle`](Self::for_each_handle)): every object its bindings
     /// hold is now old, so the write logs start over. A compiled-code write
-    /// address stays listed while the epoch it was validated under is
-    /// current (compiled code may still store through it).
+    /// address stays listed while the epoch it was validated under may be
+    /// current again (compiled code may still store through it: see
+    /// [`stamp_may_recur`]).
     pub fn gc_log_reset(&self) {
+        self.gc_log_reset_at(global_binding_epoch());
+    }
+
+    /// [`gc_log_reset`](Self::gc_log_reset) with the global binding epoch at
+    /// `epoch`.
+    fn gc_log_reset_at(&self, epoch: u64) {
         let mut cur = Some(self.clone());
         while let Some(s) = cur {
             let mut data = s.0.borrow_mut();
@@ -442,8 +465,7 @@ impl Scope {
                     }
                 }
                 log.slots.clear();
-                let epoch = global_binding_epoch();
-                log.jit.retain(|_, e| *e == epoch);
+                log.jit.retain(|_, e| stamp_may_recur(*e, epoch));
                 log.all = false;
             }
             cur = data.parent.clone();
@@ -1061,5 +1083,41 @@ mod tests {
         // Redeclaring keeps the binding's kind (as the former name sets did).
         s.declare("k", NanBox::number(9.0));
         assert!(s.is_const("k"));
+    }
+
+    /// A write address handed to compiled code stays listed across a
+    /// collection that runs while the epoch's realm part is another realm's
+    /// (a call into a `ShadowRealm`, or another thread's interpreter switching
+    /// realms): switching back makes the address valid again without
+    /// revalidation, and compiled code then stores through it unlogged. Only
+    /// a counted change retires it.
+    #[test]
+    fn a_jit_write_address_outlives_a_realm_switch_not_a_change() {
+        const ONE: u64 = 1 << crate::object::SwitchEpoch::SLOT_BITS;
+        if !write_log_enabled() {
+            return;
+        }
+        let s = Scope::root();
+        s.declare("t", NanBox::number(0.0));
+        let cache = SlotCache::default();
+        assert!(s.jit_binding_ptr("t", &cache, true).is_some());
+        let listed = || {
+            let data = s.0.borrow();
+            let log = data.log.as_deref().expect("a root scope's write log");
+            log.jit.values().copied().collect::<Vec<u64>>()
+        };
+        let [stamp] = listed()[..] else {
+            panic!("the write address is listed once");
+        };
+        // The same count, another realm part: collected while elsewhere.
+        let elsewhere = (stamp | crate::object::SwitchEpoch::SLOT_MASK) ^ 1;
+        assert_ne!(elsewhere, stamp);
+        s.gc_log_reset_at(elsewhere);
+        assert_eq!(listed(), [stamp], "dropped while its epoch can return");
+        s.gc_log_reset_at(stamp);
+        assert_eq!(listed(), [stamp]);
+        // A change since: never current again.
+        s.gc_log_reset_at(stamp + ONE);
+        assert!(listed().is_empty(), "kept past a change");
     }
 }
