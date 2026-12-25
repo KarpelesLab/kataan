@@ -1766,10 +1766,10 @@ pub(crate) fn compile(
                     a.b(other_recv);
                     a.bind(other);
                 }
-                a.ldrb(10, CTX, i64::from(l.hosted));
-                a.cbz(10, general);
-                // (A site whose lookup found no VM closure lately: the
-                // interpreter's call, counting down to the next try.)
+                // (A site whose lookup found no VM closure lately, or whose
+                // receiver was no plain object: the interpreter's call,
+                // counting down to the next try. Tested first: only a
+                // hosted run sets the count.)
                 let try_lookup = a.new_label();
                 a.mov_imm(13, skip);
                 a.ldrb(10, 13, 0);
@@ -1778,6 +1778,8 @@ pub(crate) fn compile(
                 a.strb(10, 13, 0);
                 a.b(interp_call);
                 a.bind(try_lookup);
+                a.ldrb(10, CTX, i64::from(l.hosted));
+                a.cbz(10, general);
                 a.ldr(9, REGS, slot(recv));
                 walk(&mut a, other_recv);
                 // An ordinary shaped object, not host-exotic (any other
