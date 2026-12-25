@@ -4992,11 +4992,23 @@ stamped with the epoch read *after* its fill helper, so an epoch bump in
 between let a collection drop the write-log entry while compiled code kept
 writing young values through the address (x86-64 read it before); and
 `src/env.rs` now drops log entries only on a real epoch change, not on a
-realm switch back. Still open on aarch64: x86-64's frame-slot lookup memo
-and `CallWithMethod` collection sites; inline string methods
-(`charCodeAt` etc. — ~420 instructions per call go to
-`native_call::try_call` in a string-method loop); the ~16 instructions a
-skipping built-in method site still pays.
+realm switch back.
+
+**aarch64 strings, lookup memo, read-first calls (2026-12-25):** the 25
+`String.prototype` keys x86-64 serves go straight to `jit_helper_str_call`
+(`src/jit/a64_str.rs`), `charCodeAt` on an ASCII string with an in-range
+index needs no call, and a string's cached `.length`, string literals,
+`PlainPrims` guards and the regexp lending flag are inline; x86-64's
+`CollMemo` lives in three frame words cleared at entry and after every
+call (`A64Assembler::clear_after_calls`); `CallWithMethod` sites
+(`m.set(k, m.get(k) + 1)`) take the inline Map/Set and string paths.
+Per iteration (qemu): `charCodeAt` loop 762 → 195, `indexOf` +
+`charCodeAt` 1,714 → 872, `m.set(k, m.get(k)+1)` 1,093 → 512;
+`bench/js` string_build −27%, map_set −24%, array_ops −11%, regex −7.5%.
+Still open on aarch64: DataView accessors, multi-argument `push` at
+`CallWithMethod` sites, the `while (q.length)` branch fusion, inline
+`s === 'o'` comparisons, and the ~16 instructions a skipping built-in
+method site still pays.
 
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
