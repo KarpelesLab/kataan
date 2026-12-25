@@ -13995,3 +13995,30 @@ fn parameter_scans_keep_their_semantics() {
         "2999"
     );
 }
+
+/// A BigInt product past `limits.max_bigint_bits` is a catchable
+/// `RangeError` (as `**` and `<<` are), not an allocation that aborts the
+/// process; a sum or difference past it likewise.
+#[test]
+fn bigint_mul_past_the_size_limit_throws() {
+    assert_eq!(
+        run(
+            "let x = 1n << 600000000n; try { for (;;) x = x * x; } catch (e) { e.constructor.name + ': ' + e.message }"
+        ),
+        "RangeError: Maximum BigInt size exceeded"
+    );
+    assert_eq!(
+        run("let x = 1n << 1073741823n; try { x + x; 'noThrow' } catch (e) { e.constructor.name }"),
+        "RangeError"
+    );
+    assert_eq!(
+        run(
+            "let x = -(1n << 1073741823n); try { x - (1n << 5n); 'noThrow' } catch (e) { e.constructor.name }"
+        ),
+        "RangeError"
+    );
+    assert_eq!(
+        run("String(12345678901234567890n * 98765432109876543210n)"),
+        "1219326311370217952237463801111263526900"
+    );
+}

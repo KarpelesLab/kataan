@@ -429,6 +429,37 @@ impl BigInt {
         Self(self.0.mul(&other.0))
     }
 
+    /// Like [`mul`](Self::mul), but refuses to build a product larger than
+    /// `max_bits` bits, returning `None` instead. The product of an `a`-bit and
+    /// a `b`-bit magnitude has at most `a + b` bits, so the check runs before
+    /// anything is allocated (`x = x * x` in a loop would otherwise double the
+    /// size each turn until the allocator aborts).
+    #[must_use]
+    pub fn try_mul(&self, other: &Self, max_bits: u64) -> Option<Self> {
+        if self.small2(other).is_none() && self.bit_len() + other.bit_len() > max_bits {
+            return None;
+        }
+        Some(self.mul(other))
+    }
+
+    /// Like [`add`](Self::add), but refuses a sum past `max_bits` bits.
+    #[must_use]
+    pub fn try_add(&self, other: &Self, max_bits: u64) -> Option<Self> {
+        if self.small2(other).is_none() && self.bit_len().max(other.bit_len()) >= max_bits {
+            return None;
+        }
+        Some(self.add(other))
+    }
+
+    /// Like [`sub`](Self::sub), but refuses a difference past `max_bits` bits.
+    #[must_use]
+    pub fn try_sub(&self, other: &Self, max_bits: u64) -> Option<Self> {
+        if self.small2(other).is_none() && self.bit_len().max(other.bit_len()) >= max_bits {
+            return None;
+        }
+        Some(self.sub(other))
+    }
+
     /// Returns `(quotient, remainder)` with truncated (toward-zero) division;
     /// the remainder takes the dividend's sign. Returns `None` on divide-by-zero.
     #[must_use]
@@ -965,5 +996,22 @@ mod tests {
         assert_eq!(BigInt::from_i128(255).to_u64_wrapping(), 255);
         // Only the low 64 bits survive.
         assert_eq!(b("18446744073709551617").to_u64_wrapping(), 1); // 2^64 + 1
+    }
+
+    /// `try_mul` / `try_add` / `try_sub` refuse a result past the size
+    /// limit before building it, and agree with the plain ops below it.
+    #[test]
+    fn sized_ops_refuse_past_the_limit() {
+        let one = BigInt::from_i128(1);
+        let x = one.shl_bits(1000); // 1001 bits
+        assert!(x.try_mul(&x, 2000).is_none());
+        assert_eq!(x.try_mul(&x, 2002), Some(x.mul(&x)));
+        assert!(x.try_add(&x, 1001).is_none());
+        assert_eq!(x.try_add(&x, 1002), Some(x.add(&x)));
+        assert!(x.neg().try_sub(&x, 1001).is_none());
+        assert_eq!(x.try_sub(&one, 1002), Some(x.sub(&one)));
+        // Small operands never consult the limit.
+        let s = BigInt::from_i128(7);
+        assert_eq!(s.try_mul(&s, 1), Some(BigInt::from_i128(49)));
     }
 }

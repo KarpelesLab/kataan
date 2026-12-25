@@ -2587,9 +2587,22 @@ impl Interp {
                 ExecError::Throw(this.make_error(N_RANGE_ERROR, Some(m)))
             };
             let r = match op {
-                BinaryOp::Add => val(self, x.add(&y)),
-                BinaryOp::Sub => val(self, x.sub(&y)),
-                BinaryOp::Mul => val(self, x.mul(&y)),
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
+                    // Refuse a result past the size limit before building it:
+                    // `x = x * x` in a loop doubles the size each turn until
+                    // the allocator aborts, uncatchably.
+                    let max = self.realm.limits.max_bigint_bits;
+                    let r = match op {
+                        BinaryOp::Add => x.try_add(&y, max),
+                        BinaryOp::Sub => x.try_sub(&y, max),
+                        _ => x.try_mul(&y, max),
+                    };
+                    let Some(r) = r else {
+                        let m = self.new_str("Maximum BigInt size exceeded");
+                        return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
+                    };
+                    val(self, r)
+                }
                 BinaryOp::Div => match x.divmod(&y) {
                     Some((q, _)) => val(self, q),
                     None => return Err(range_throw(self, "Division by zero")),

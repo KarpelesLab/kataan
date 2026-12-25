@@ -5973,9 +5973,11 @@ impl Realm {
             return Err(false);
         };
         let n = match op {
-            B::Add => x.add(y),
-            B::Sub => x.sub(y),
-            B::Mul => x.mul(y),
+            // A result past the size limit declines (`Err(true)`): the
+            // general path throws the RangeError.
+            B::Add => x.try_add(y, self.limits.max_bigint_bits).ok_or(true)?,
+            B::Sub => x.try_sub(y, self.limits.max_bigint_bits).ok_or(true)?,
+            B::Mul => x.try_mul(y, self.limits.max_bigint_bits).ok_or(true)?,
             B::Div | B::Mod => {
                 if y.is_zero() {
                     return Err(true);
