@@ -13918,3 +13918,42 @@ fn tail_call_argument_scan_keeps_its_semantics() {
         "30000"
     );
 }
+
+/// The compiler's per-parameter "a later parameter binds it" questions are
+/// answered by one pass (they were quadratic in the parameter count); the
+/// semantics they guard are unchanged.
+#[test]
+fn parameter_scans_keep_their_semantics() {
+    // A default reading a later parameter is in its TDZ; an earlier one is not.
+    assert_eq!(
+        run("function f(a = b, b) {} let r; try { f(); r = 'none'; } \
+             catch (e) { r = e.constructor.name; } r"),
+        "ReferenceError"
+    );
+    assert_eq!(
+        run("function f(a, b = a, [c] = [b]) { return c; } f(3)"),
+        "3"
+    );
+    assert_eq!(
+        run("function f(a = 1, {b} = {b: a}, c = b + 1) { return c; } f()"),
+        "2"
+    );
+    // A mapped `arguments` aliases the last parameter of a duplicated name.
+    assert_eq!(
+        run("function f(a, a) { a = 9; return arguments[0] + ',' + arguments[1]; } f(1, 2)"),
+        "1,9"
+    );
+    assert_eq!(
+        run("function f(a, b) { b = 7; return arguments[1]; } f(1, 2)"),
+        "7"
+    );
+    // Many parameters compile in linear time.
+    let params: Vec<String> = (0..3_000).map(|i| alloc::format!("a{i} = {i}")).collect();
+    assert_eq!(
+        run(&alloc::format!(
+            "function f({}) {{ return a2999; }} f()",
+            params.join(",")
+        )),
+        "2999"
+    );
+}

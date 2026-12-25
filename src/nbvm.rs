@@ -19852,14 +19852,27 @@ impl Compiler {
         // Such a parameter list binds every name in its TDZ first and initializes
         // them strictly left to right (`param_tdz`).
         let mut param_tdz = false;
+        // Each parameter name's last position: a name is bound by `params[i..]`
+        // iff its last position is at least `i` (one pass, where collecting
+        // the names of `params[i..]` for every `i` was quadratic).
+        let mut last_bound: alloc::collections::BTreeMap<String, usize> =
+            alloc::collections::BTreeMap::new();
+        if params
+            .iter()
+            .any(|p| p.default.is_some() || !matches!(p.target, BindingTarget::Ident(_)))
+        {
+            for (j, q) in params.iter().enumerate() {
+                let mut names = NameSet::new();
+                pattern_names(&q.target, &mut names);
+                for n in names.iter() {
+                    last_bound.insert(String::from(n), j);
+                }
+            }
+        }
         for (i, p) in params.iter().enumerate() {
             // (A plain name without a default references nothing.)
             if p.default.is_none() && matches!(p.target, BindingTarget::Ident(_)) {
                 continue;
-            }
-            let mut later = NameSet::new();
-            for q in &params[i..] {
-                pattern_names(&q.target, &mut later);
             }
             let mut direct = NameSet::new();
             let mut nested = NameSet::new();
@@ -19870,9 +19883,10 @@ impl Compiler {
             if direct
                 .iter()
                 .chain(nested.iter())
-                .any(|n| later.contains(n))
+                .any(|n| last_bound.get(n).is_some_and(|&j| j >= i))
             {
                 param_tdz = true;
+                break;
             }
         }
         // `hasParameterExpressions`: the body's `var`s live in an environment of
@@ -20189,11 +20203,18 @@ impl Compiler {
             // CreateMappedArgumentsObject's map: index i aliases parameter i's
             // cell (a duplicated name maps only its last occurrence).
             let mut cells = Vec::new();
+            // Each simple parameter name's last position (one pass: scanning
+            // the later parameters for every one was quadratic).
+            let mut last: alloc::collections::BTreeMap<&str, usize> =
+                alloc::collections::BTreeMap::new();
+            for (i, p) in params.iter().enumerate() {
+                if let BindingTarget::Ident(Ident { name, .. }) = &p.target {
+                    last.insert(&**name, i);
+                }
+            }
             for (i, p) in params.iter().enumerate() {
                 if let BindingTarget::Ident(Ident { name, .. }) = &p.target
-                    && !params[i + 1..]
-                        .iter()
-                        .any(|q| matches!(&q.target, BindingTarget::Ident(Ident { name: n, .. }) if n == name))
+                    && last.get(&**name) == Some(&i)
                     && let Some(b) = c.scopes[0].get(&**name).copied()
                     && b.cell
                 {
