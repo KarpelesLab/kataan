@@ -5053,7 +5053,7 @@ collector excluded): read-first `push` 1,395 → 667, `Math.sqrt(i)` 412 →
 sort −9%, json −0.5%; first reported as 38.58G / −12.3% with nbody_like
 −19%, but that count's nbody_like runs were cut short by a binary
 replaced under qemu — re-measured 2026-12-26 from read-only copies,
-nbody_like is 10.02G either side). Still
+nbody_like is 10.02G after that round; its gain was not re-measured). Still
 x86-64-only: the direct static built-ins (`direct_call`: `Array.isArray`,
 `Object.hasOwn`, `String.fromCharCode`, …), the array higher-order
 built-ins' direct run (`array_hof`), the `for-in` `hasOwnProperty` memo,
