@@ -18,6 +18,13 @@ const MAX_RESERVE: usize = 1024;
 /// The WebAssembly 2.0 limit on memory size, in pages (4 GiB).
 pub(crate) const MAX_PAGES: u32 = 65536;
 
+/// The most locals (summed over every function) one module may declare.
+/// Each costs a type while decoding and up to two slots once validated, and
+/// a function's few bytes may declare up to the per-function limit, so
+/// without a module-wide bound a ~1 MB module could ask for ~100 GB. Real
+/// modules stay far below (binaryen's output averages tens per function).
+pub(crate) const MAX_MODULE_LOCALS: u64 = 8_000_000;
+
 /// A raw function body: declared locals plus the instruction bytes.
 pub(crate) struct RawBody<'a> {
     pub(crate) locals: Vec<ValType>,
@@ -703,6 +710,7 @@ pub(crate) fn decode<'a>(
                 if n != n_declared_funcs.unwrap_or(0) {
                     return err("function and code section have inconsistent lengths");
                 }
+                let mut module_locals: u64 = 0;
                 for _ in 0..n {
                     let size = s.u32()? as usize;
                     let fb = s.bytes(size)?;
@@ -718,6 +726,13 @@ pub(crate) fn decode<'a>(
                             return err("too many locals");
                         }
                         if total > u64::from(limits.max_locals) {
+                            return err("too many locals");
+                        }
+                        // Locals are expanded eagerly (a type each here,
+                        // default slots at validation), and a few bytes
+                        // declare thousands: bound the whole module too.
+                        module_locals += u64::from(cnt);
+                        if module_locals > MAX_MODULE_LOCALS {
                             return err("too many locals");
                         }
                         locals.extend(core::iter::repeat_n(t, cnt as usize));

@@ -1442,3 +1442,50 @@ fn suspend_and_resume_an_activation() {
         vec![Val::I32(7), Val::I32(5), Val::I32(0), Val::I32(1)]
     );
 }
+
+/// `n` functions `() -> ()`, each declaring `per` i32 locals in one group.
+fn many_locals_module(n: u32, per: u32) -> Vec<u8> {
+    fn leb(mut v: u32, out: &mut Vec<u8>) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+    fn section(id: u8, body: &[u8], out: &mut Vec<u8>) {
+        out.push(id);
+        leb(body.len() as u32, out);
+        out.extend_from_slice(body);
+    }
+    let mut m = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    section(1, &[1, 0x60, 0, 0], &mut m);
+    let mut funcs = Vec::new();
+    leb(n, &mut funcs);
+    funcs.extend(core::iter::repeat_n(0u8, n as usize));
+    section(3, &funcs, &mut m);
+    let mut body = vec![1];
+    leb(per, &mut body);
+    body.extend([0x7f, 0x0b]);
+    let mut code = Vec::new();
+    leb(n, &mut code);
+    for _ in 0..n {
+        leb(body.len() as u32, &mut code);
+        code.extend_from_slice(&body);
+    }
+    section(10, &code, &mut m);
+    m
+}
+
+/// Each function stays under the per-function locals limit, but their sum
+/// is bounded module-wide (a few bytes declare 50,000 eagerly expanded
+/// locals, so a ~1 MB module could otherwise ask for ~100 GB).
+#[test]
+fn module_wide_locals_budget() {
+    assert!(Module::decode(&many_locals_module(4, 50_000)).is_ok());
+    let e = Module::decode(&many_locals_module(200, 50_000)).unwrap_err();
+    assert_eq!(e.0, "too many locals");
+}
