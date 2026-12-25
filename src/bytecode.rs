@@ -388,6 +388,10 @@ pub enum VerifyError {
         /// the offending op's index
         pc: usize,
     },
+    /// A `MapArguments` parameter index beyond any frame's parameters (the
+    /// compiler only maps parameters, which live in the `u16` register
+    /// space).
+    ArgumentIndex(u32),
 }
 
 /// The largest register file a frame may declare: every register operand is
@@ -1020,7 +1024,12 @@ fn verify_op_with(
         }
         Op::MapArguments { args, cells } => {
             reg(*args)?;
-            for (_, r) in cells {
+            for (i, r) in cells {
+                // A parameter index: parameters are registers, so the index
+                // is below the largest frame (the realm sizes its map by it).
+                if *i as usize >= MAX_FRAME_REGS {
+                    return Err(VerifyError::ArgumentIndex(*i));
+                }
                 reg(*r)?;
             }
             Ok(())
@@ -4238,6 +4247,25 @@ mod tests {
         let mut huge = deserialize(&serialize(&protos)).unwrap();
         huge[0].n_regs = MAX_FRAME_REGS + 1;
         assert!(matches!(verify(&huge), Err(VerifyError::Header { .. })));
+    }
+
+    /// A loaded `MapArguments` naming a parameter index beyond the register
+    /// space is rejected (the realm would size its parameter map by it).
+    #[test]
+    fn verify_rejects_wild_argument_index() {
+        let program = Parser::parse_program("function f(a) { return a; } f(1)").unwrap();
+        let mut protos = Vec::new();
+        crate::nbvm::compile_program_into(&program, true, &mut protos).unwrap();
+        let with = |cells: Vec<(u32, Reg)>| {
+            let mut p = deserialize(&serialize(&protos)).unwrap();
+            p[0].ops.insert(0, Op::MapArguments { args: 0, cells });
+            p
+        };
+        assert_eq!(
+            verify(&with(alloc::vec![(u32::MAX, 0)])),
+            Err(VerifyError::ArgumentIndex(u32::MAX))
+        );
+        assert_eq!(verify(&with(alloc::vec![(0, 0)])), Ok(()));
     }
 
     /// Loaded code may not carry the JIT's internal inline ops, nor an

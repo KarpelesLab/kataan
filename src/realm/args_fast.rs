@@ -201,7 +201,10 @@ impl Realm {
             .unwrap_or(0.0) as usize;
         let mut map: alloc::vec::Vec<NanBox> = alloc::vec::Vec::new();
         for &(i, c) in cells {
-            if i < argc && c.as_handle().is_some() {
+            // `i` is a parameter index (the verifier bounds a loaded one to
+            // the register space); never size the map past that, whatever
+            // the object's `length` claims.
+            if i < argc && i < crate::bytecode::MAX_FRAME_REGS && c.as_handle().is_some() {
                 if map.len() <= i {
                     map.resize(i + 1, NanBox::undefined());
                 }
