@@ -41,6 +41,10 @@ use crate::common::Span;
 use crate::error::{Error, Result};
 use alloc::vec::Vec;
 
+/// The `SyntaxError` for a source longer than a [`Span`] (a `u32` byte offset)
+/// can address — 4 GiB.
+const SOURCE_TOO_LARGE: &str = "source text too large (over 4 GiB)";
+
 /// Tracks why we are inside a `{ … }`, so a `}` can be disambiguated between
 /// "close a block/object" and "resume a template literal after `${ … }`".
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -245,6 +249,11 @@ impl<'src> Lexer<'src> {
     /// returned token's [`Token::newline_before`] records whether a line
     /// terminator was skipped before it (for ASI).
     pub fn next_token(&mut self) -> Result<Token> {
+        // Token spans are `u32` byte offsets: a source they cannot address is
+        // refused up front instead of having its offsets silently wrap.
+        if self.pos == 0 && u32::try_from(self.bytes.len()).is_err() {
+            return Err(Error::syntax(SOURCE_TOO_LARGE, Span::new(0, 0)));
+        }
         // A hashbang (`#!…`) comment is only recognized as the very first thing
         // in the source (before any whitespace), and runs to the end of the
         // line. It is otherwise lexically a line comment.
