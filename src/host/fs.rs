@@ -1017,25 +1017,61 @@ fn p_utimes(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     })
 }
 
+/// Unpredictable bytes for `mkdtemp` names: the OS CSPRNG when the crypto
+/// stack is built in, else SipHash keyed by `std`'s per-process random seed
+/// (itself drawn from the OS) over a counter.
+fn temp_name_entropy(dst: &mut [u8]) {
+    #[cfg(feature = "crypto")]
+    {
+        use purecrypto::rng::{OsRng, RngCore};
+        OsRng.fill_bytes(dst);
+    }
+    #[cfg(not(feature = "crypto"))]
+    {
+        use core::hash::{BuildHasher, Hasher};
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let keyed = std::collections::hash_map::RandomState::new();
+        for chunk in dst.chunks_mut(8) {
+            let mut h = keyed.build_hasher();
+            h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+            let bytes = h.finish().to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+    }
+}
+
 fn p_mkdtemp(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let prefix = str_arg(cx, args, 0)?;
     job(move || {
-        let mut seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64)
-            ^ (u64::from(std::process::id()) << 32);
+        // Owner-only, as mkdtemp(3) creates it: the directory is private until
+        // its creator widens it.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
         for _ in 0..100 {
             let mut name = prefix.clone();
-            for _ in 0..6 {
-                // xorshift64*
-                seed ^= seed >> 12;
-                seed ^= seed << 25;
-                seed ^= seed >> 27;
-                let r = seed.wrapping_mul(0x2545_F491_4F6C_DD1D);
-                name.push(CHARS[(r >> 58) as usize % CHARS.len()] as char);
+            let mut pushed = 0;
+            while pushed < 6 {
+                let mut raw = [0u8; 16];
+                temp_name_entropy(&mut raw);
+                // Rejection sampling keeps the 62 characters equally likely.
+                for &b in raw.iter().filter(|&&b| usize::from(b) < CHARS.len() * 4) {
+                    if pushed == 6 {
+                        break;
+                    }
+                    name.push(CHARS[usize::from(b) % CHARS.len()] as char);
+                    pushed += 1;
+                }
             }
-            match fs::create_dir(&name) {
+            // `create_dir` fails with EEXIST rather than reusing a directory
+            // that is already there (someone else's, or a planted one).
+            match builder.create(&name) {
                 Ok(()) => return Out::Str(name),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => {
