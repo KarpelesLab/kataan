@@ -1143,14 +1143,22 @@ mod tests {
         // The link itself may be planted (it is confined when used)...
         call(&mut w, m, "path_symlink", &[tp, tl, Val::I32(3), dp, dl]).unwrap();
         // ...but nothing reached through the old descriptor escapes.
-        assert_eq!(open(&mut w, m, fd as i32, "secret.txt", 0), Err(ENOTCAPABLE));
+        assert_eq!(
+            open(&mut w, m, fd as i32, "secret.txt", 0),
+            Err(ENOTCAPABLE)
+        );
         assert_eq!(
             open(&mut w, m, fd as i32, "secret.txt", i32::from(OFLAGS_CREAT)),
             Err(ENOTCAPABLE)
         );
         let [sp, sl] = put(m, 2048, "x");
         assert_eq!(
-            call(&mut w, m, "path_create_directory", &[Val::I32(fd as i32), sp, sl]),
+            call(
+                &mut w,
+                m,
+                "path_create_directory",
+                &[Val::I32(fd as i32), sp, sl]
+            ),
             Err(ENOTCAPABLE)
         );
         let _ = std::fs::remove_dir_all(&base);
@@ -1173,7 +1181,12 @@ mod tests {
             mem[i * 8..i * 8 + 4].copy_from_slice(&0u32.to_le_bytes());
             mem[i * 8 + 4..i * 8 + 8].copy_from_slice(&65536u32.to_le_bytes());
         }
-        let args = [Val::I32(1), Val::I32(0), Val::I32(n as i32), Val::I32(60000)];
+        let args = [
+            Val::I32(1),
+            Val::I32(0),
+            Val::I32(n as i32),
+            Val::I32(60000),
+        ];
         call(&mut w, &mut mem, "fd_write", &args).unwrap();
         let written = u32::from_le_bytes(mem[60000..60004].try_into().unwrap());
         assert_eq!(written, 65536);
