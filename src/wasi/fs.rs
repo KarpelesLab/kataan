@@ -730,42 +730,63 @@ impl Wasi {
         at: Option<u64>,
     ) -> Result<(), Errno> {
         let iov = m.iovs(iovs, n)?;
-        let mut data = Vec::new();
         for &(p, l) in &iov {
-            data.extend_from_slice(m.get(p, l)?);
+            m.get(p, l)?;
         }
+        // Iovecs may all alias the same memory, so their sum is unbounded by
+        // the memory itself: a call writes at most a memory's worth (a short
+        // write, as `writev` may do), which also keeps the count within
+        // `nwritten`, and file writes go buffer by buffer, never gathered.
+        let cap = m.0.len().min(u32::MAX as usize);
         let e = self.entry(fd)?;
         need(e, R_FD_WRITE)?;
+        let mut total = 0usize;
         match &mut e.kind {
             Kind::Stdout | Kind::Stderr => {
                 if at.is_some() {
                     return Err(ESPIPE);
                 }
                 let err = matches!(e.kind, Kind::Stderr);
+                // Gathered (bounded by `cap`), so an output callback still
+                // sees one `fd_write` at a time.
+                let mut data = Vec::new();
+                for &(p, l) in &iov {
+                    let k = (l as usize).min(cap - data.len());
+                    data.extend_from_slice(m.get(p, k as u32)?);
+                }
+                total = data.len();
                 self.write_stdio(err, &data)?;
             }
-            Kind::File(f) => match at {
-                Some(o) => {
-                    let mut done = 0;
-                    while done < data.len() {
-                        let k = io(write_at(f, &data[done..], o + done as u64))?;
-                        if k == 0 {
-                            return Err(EIO);
+            Kind::File(f) => {
+                if at.is_none() && e.flags & FDFLAGS_APPEND != 0 {
+                    io(f.seek(SeekFrom::End(0)))?;
+                }
+                for &(p, l) in &iov {
+                    let k = (l as usize).min(cap - total);
+                    if k == 0 {
+                        continue;
+                    }
+                    let data = m.get(p, k as u32)?;
+                    match at {
+                        Some(o) => {
+                            let mut done = 0;
+                            while done < data.len() {
+                                let w = io(write_at(f, &data[done..], o + (total + done) as u64))?;
+                                if w == 0 {
+                                    return Err(EIO);
+                                }
+                                done += w;
+                            }
                         }
-                        done += k;
+                        None => io(f.write_all(data))?,
                     }
+                    total += k;
                 }
-                None => {
-                    if e.flags & FDFLAGS_APPEND != 0 {
-                        io(f.seek(SeekFrom::End(0)))?;
-                    }
-                    io(f.write_all(&data))?;
-                }
-            },
+            }
             Kind::Dir(_) => return Err(EISDIR),
             Kind::Stdin => return Err(EBADF),
         }
-        m.put_u32(nwritten, data.len() as u32)
+        m.put_u32(nwritten, total as u32)
     }
 
     fn fd_seek(&mut self, fd: u32, off: i64, whence: u32) -> Result<u64, Errno> {
@@ -1133,5 +1154,37 @@ mod tests {
             Err(ENOTCAPABLE)
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A call over aliasing iovecs writes at most a memory's worth rather
+    /// than gathering their (unbounded) sum.
+    #[test]
+    fn aliasing_iovecs_are_bounded() {
+        let mut w = Wasi::new(WasiConfig {
+            stdin: WasiInput::Bytes(Vec::new()),
+            stdout: WasiOutput::Capture,
+            stderr: WasiOutput::Capture,
+            ..WasiConfig::default()
+        })
+        .unwrap();
+        let mut mem = std::vec![0u8; 65536];
+        let n = 4096u32;
+        for i in 0..n as usize {
+            mem[i * 8..i * 8 + 4].copy_from_slice(&0u32.to_le_bytes());
+            mem[i * 8 + 4..i * 8 + 8].copy_from_slice(&65536u32.to_le_bytes());
+        }
+        let args = [Val::I32(1), Val::I32(0), Val::I32(n as i32), Val::I32(60000)];
+        call(&mut w, &mut mem, "fd_write", &args).unwrap();
+        let written = u32::from_le_bytes(mem[60000..60004].try_into().unwrap());
+        assert_eq!(written, 65536);
+        assert_eq!(w.take_stdout().len(), 65536);
+        // Two small iovecs are both written.
+        mem[..8].copy_from_slice(&[100, 0, 0, 0, 3, 0, 0, 0]);
+        mem[8..16].copy_from_slice(&[200, 0, 0, 0, 2, 0, 0, 0]);
+        mem[100..103].copy_from_slice(b"abc");
+        mem[200..202].copy_from_slice(b"de");
+        let args = [Val::I32(1), Val::I32(0), Val::I32(2), Val::I32(60000)];
+        call(&mut w, &mut mem, "fd_write", &args).unwrap();
+        assert_eq!(w.take_stdout(), b"abcde");
     }
 }
