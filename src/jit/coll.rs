@@ -97,7 +97,7 @@ pub(crate) fn memo_enabled() -> bool {
 /// Whether an inline lookup probes a collection's hash index in line
 /// (`X64Assembler::coll_hash_probe`) rather than through the helper
 /// (`KATAAN_JIT_COLLHASH=0` turns it off; read once per process).
-fn hash_enabled() -> bool {
+pub(crate) fn hash_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_COLLHASH").is_none_or(|v| v != "0"))
@@ -118,7 +118,7 @@ pub(crate) fn write_enabled() -> bool {
 /// indexes it there ([`X64Assembler::coll_update`]) rather than through
 /// `jit_helper_coll_write` (`KATAAN_JIT_COLLINS=0` turns it off; read once
 /// per process).
-fn insert_enabled() -> bool {
+pub(crate) fn insert_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_COLLINS").is_none_or(|v| v != "0"))
@@ -215,30 +215,30 @@ pub(crate) enum CollWrite {
 }
 
 /// The proofs a site tries before it leaves its calls to the helper.
-const COLL_TRIES: u64 = 64;
+pub(crate) const COLL_TRIES: u64 = 64;
 
 /// The longest String key compared inline (three words).
-const KEY_MAX: u8 = 24;
+pub(crate) const KEY_MAX: u8 = 24;
 
 /// The layout of a collection cell, as offsets from a heap slot.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CollLayout {
-    disc: u8,
-    is_set: i32,
-    is_weak: i32,
-    default_proto: i32,
-    entries_ptr: i32,
-    entries_len: i32,
-    entries_cap: i32,
-    live: i32,
-    index: i32,
+    pub(crate) disc: u8,
+    pub(crate) is_set: i32,
+    pub(crate) is_weak: i32,
+    pub(crate) default_proto: i32,
+    pub(crate) entries_ptr: i32,
+    pub(crate) entries_len: i32,
+    pub(crate) entries_cap: i32,
+    pub(crate) live: i32,
+    pub(crate) index: i32,
     /// The compaction epoch (`u32`).
-    epoch: i32,
+    pub(crate) epoch: i32,
     /// `CollIndex::head` (`u32`), from the index's box.
-    index_head: i32,
-    entry_size: i32,
-    entry_key: i32,
-    entry_val: i32,
+    pub(crate) index_head: i32,
+    pub(crate) entry_size: i32,
+    pub(crate) entry_key: i32,
+    pub(crate) entry_val: i32,
 }
 
 impl CollLayout {
@@ -339,7 +339,7 @@ impl MethodSite {
 
     /// The offsets, from a site, of its [`CollProof`]'s fields: `stamp`,
     /// `ptr`, `method`, `is_set`, `tries`.
-    fn coll_offsets() -> [i32; 5] {
+    pub(crate) fn coll_offsets() -> [i32; 5] {
         use core::mem::offset_of;
         let m = offset_of!(MethodSite, coll);
         let i = |v: usize| i32::try_from(m + v).expect("site offset fits in i32");

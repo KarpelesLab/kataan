@@ -485,6 +485,23 @@ impl A64Assembler {
         self.emit(0xCA00_0000 | rm(m) | rn(n) | rd(d));
     }
 
+    /// `eor xd, xn, xm, <shift> #amount`.
+    pub(crate) fn eor_shifted(&mut self, d: Reg, n: Reg, m: Reg, shift: Shift, amount: u8) {
+        self.emit(
+            0xCA00_0000
+                | ((shift as u32) << 22)
+                | rm(m)
+                | (u32::from(amount & 63) << 10)
+                | rn(n)
+                | rd(d),
+        );
+    }
+
+    /// `ror xd, xn, #s` (`extr xd, xn, xn, #s`).
+    pub(crate) fn ror_imm(&mut self, d: Reg, n: Reg, s: u8) {
+        self.emit(0x93C0_0000 | rm(n) | (u32::from(s & 63) << 10) | rn(n) | rd(d));
+    }
+
     /// `tst xn, xm` (`ands xzr, xn, xm`).
     pub(crate) fn tst(&mut self, n: Reg, m: Reg) {
         self.emit(0xEA00_0000 | rm(m) | rn(n) | rd(ZR));

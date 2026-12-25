@@ -17,8 +17,9 @@
 //! closure that needs nothing but its cell (from the heap's free list, as
 //! the x86-64 tier's `p_alloc_closure`), and a plain array's `push(x)` /
 //! `pop()` under its site's proof of the built-in (`arr_push`); a
-//! `Map`/`Set` method call goes to its lean helper (`jit_helper_coll_call`)
-//! first. Their
+//! `Map`/`Set` method call is served with no call when it can (`a64_coll`:
+//! a scan or hash probe, an in-place update or append) and goes to its lean
+//! helper (`jit_helper_coll_call`) otherwise. Their
 //! misses and property writes call the x86-64 tier's runtime helpers (each
 //! site with its own caches, [`Sites`]); every other op is the interpreter's own, run on the same
 //! register file by `jit_helper_exec_op`. So the body has the interpreter's
@@ -130,6 +131,12 @@ pub(crate) struct Helpers {
     /// `Map`/`Set` method call the site's memo serves (`0`, the result
     /// stored), else `1` (nothing done).
     pub coll_call: u64,
+    /// `jit_helper_coll_lookup(ctx, recv, key, op) -> bits | hole` and
+    /// `jit_helper_coll_write(ctx, recv, key, val) -> bits | hole`: an
+    /// inline `Map`/`Set` call's out-of-line probe and write
+    /// (`a64_coll`), which run no code.
+    pub coll_lookup: u64,
+    pub coll_write: u64,
 }
 
 /// The heap layout the inline property read walks (every offset from the
@@ -254,6 +261,8 @@ pub(crate) struct Layout {
     pub off_arr_cap: i32,
     /// A `Map`/`Set` cell's tag (`coll::CollLayout`).
     pub coll_disc: u8,
+    /// The inline `Map`/`Set` calls' layout (`None`: the helpers).
+    pub coll: Option<super::a64_coll::CollA64>,
 }
 
 /// The per-site state a body's code points into: one `PropertyCache` per
@@ -442,13 +451,13 @@ const INLINE: i64 = crate::object::INLINE_SLOTS as i64;
 const FAR_FROM: i64 = (crate::object::INLINE_SLOTS + crate::object::SPILL_NEAR) as i64;
 
 /// `ctx`.
-const CTX: u8 = 19;
+pub(super) const CTX: u8 = 19;
 /// The register file.
-const REGS: u8 = 20;
+pub(super) const REGS: u8 = 20;
 /// The back-edge poll countdown.
 const COUNT: u8 = 21;
 /// `QNAN` (a word is a Number iff `bits & QNAN != QNAN`).
-const QNAN_R: u8 = 22;
+pub(super) const QNAN_R: u8 = 22;
 
 /// The NanBox `QNAN` mask (`nanbox::QNAN`).
 const QNAN: u64 = 0x7ffc_0000_0000_0000;
@@ -548,7 +557,7 @@ pub(crate) fn osr_entries(ops: &[Op]) -> Vec<usize> {
 }
 
 /// The byte offset of register `r` in the register file.
-fn slot(r: u16) -> i64 {
+pub(super) fn slot(r: u16) -> i64 {
     i64::from(r) * 8
 }
 
@@ -1727,6 +1736,23 @@ pub(crate) fn compile(
                     a.ldrb(10, 14, i64::from(l.off_cell_tag));
                     a.cmp_imm(10, i64::from(l.coll_disc));
                     a.b_cond(Cond::Ne, other);
+                    // (With no call at all first, `a64_coll`.)
+                    if let (Some(c), Some((kind, k, v))) =
+                        (l.coll.as_ref(), super::a64_coll::Kind::of(key, args))
+                    {
+                        let lean = a.new_label();
+                        super::a64_coll::emit(
+                            &mut a,
+                            l,
+                            c,
+                            h,
+                            kind,
+                            (recv, k, v, dst),
+                            ms,
+                            (lean, after),
+                        );
+                        a.bind(lean);
+                    }
                     a.mov(0, CTX);
                     a.mov(1, REGS);
                     a.mov_imm(2, n_regs as u64);
@@ -3057,6 +3083,8 @@ impl super::JitProto {
             owe_fn_proto: helpers.owe_fn_proto as usize as u64,
             str_proof: helpers.str_proof as usize as u64,
             coll_call: helpers.coll_call as usize as u64,
+            coll_lookup: helpers.coll_lookup as usize as u64,
+            coll_write: helpers.coll_write as usize as u64,
         };
         let jl = super::compute_jit_layout();
         let (heap_ptr, heap_len) = (jl.props.heap_ptr, jl.props.heap_len);
@@ -3134,6 +3162,7 @@ impl super::JitProto {
             off_arr_proto_set: jl.off_arr_proto_set,
             off_arr_cap: jl.off_arr_cap,
             coll_disc: super::coll::coll_layout().disc(),
+            coll: super::a64_coll::CollA64::probe(),
         };
         let mut sites = alloc::boxed::Box::new(Sites::for_ops(&bytecode));
         // (As the x86-64 tier's `inline_closures`.)
@@ -3224,6 +3253,8 @@ mod tests {
         owe_fn_proto: 0x1_e000,
         str_proof: 0x1_f000,
         coll_call: 0x2_1000,
+        coll_lookup: 0x2_2000,
+        coll_write: 0x2_3000,
     };
 
     const L: Layout = Layout {
@@ -3300,6 +3331,7 @@ mod tests {
         off_arr_proto_set: 4,
         off_arr_cap: 56,
         coll_disc: 6,
+        coll: None,
     };
 
     #[test]

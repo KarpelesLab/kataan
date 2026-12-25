@@ -376,3 +376,87 @@ fn collection_methods() {
     let want = "3000|8997000|0|false|nan|zero|3001|12|0,200,400,600,800,1000,1200,1400,1600,1800,2000,2200|true|true|2200|false|999|12|a,1,1.5|33|1320|152000|2,sub,2,sub,|shadow|proto|124750|2ctx|3000|2999|10\n";
     same_everywhere(source, want);
 }
+
+/// The inline `Map`/`Set` scans and hash probes: String keys (literals and
+/// concatenations, held in their node or not, a flat entry against a short
+/// key), indexed collections that grow, lose entries to tombstones and
+/// take them back, Sets of objects (the write barrier), `-0`, `NaN` and
+/// other primitive keys, one site over both kinds and a `WeakSet`,
+/// `set`/`add`/`delete` replaced mid-loop, chained `set`, a subclass and a
+/// frozen `Map`.
+#[test]
+fn collection_inline_paths() {
+    let source = r#"
+    const log = [];
+    // String keys: literals, concatenations, short and long, in small and indexed collections.
+    function fillStr(m, n, p) { for (let i = 0; i < n; i++) m.set(p + i, i); return m; }
+    function sumStr(m, n, p) { let s = 0; for (let i = 0; i < n; i++) { const k = p + i; if (m.has(k)) s += m.get(k); } return s; }
+    const sm = fillStr(new Map(), 6, 'k');
+    const big = fillStr(new Map(), 4000, 'key');
+    const longP = 'a prefix long enough to leave the node behind ';
+    const lm = fillStr(new Map(), 300, longP);
+    log.push(sumStr(sm, 10, 'k'), sumStr(big, 4100, 'key'), sumStr(lm, 310, longP), sumStr(big, 50, 'kex'));
+    log.push(sm.get('k3'), big.get('key3999'), big.get('key' + '4000'), lm.get(longP + 7));
+    // Same text built differently: a flat long entry against a short key.
+    const flat = new Map([['x'.repeat(30), 1], ['yy', 2], ['z'.repeat(5), 3]]);
+    let fs = 0;
+    for (let i = 0; i < 1000; i++) fs += (flat.get('yy') || 0) + (flat.get('zzzzz') || 0) + (flat.get('x'.repeat(30)) || 0) + (flat.has('q') ? 100 : 0);
+    log.push(fs);
+    // Indexed deletes and re-adds; tombstones; size.
+    const d = new Map();
+    for (let i = 0; i < 2000; i++) d.set(i, i);
+    for (let i = 0; i < 2000; i += 3) d.delete(i);
+    for (let i = 0; i < 2000; i += 6) d.set(i, -i);
+    let ds = 0;
+    for (let i = 0; i < 2000; i++) { const v = d.get(i); if (v !== undefined) ds += v; }
+    log.push(d.size, ds, [...d.keys()].slice(0, 6).join());
+    // Sets of strings, numbers, objects; deletes; -0, NaN, booleans, null.
+    const st = new Set();
+    const objs = [];
+    for (let i = 0; i < 3000; i++) { const o = { i }; objs.push(o); st.add(o); st.add('s' + (i % 100)); st.add(i % 250); }
+    let so = 0;
+    for (let i = 0; i < 3000; i++) if (st.has(objs[i])) so++;
+    for (let i = 0; i < 3000; i += 2) st.delete(objs[i]);
+    let so2 = 0;
+    for (let i = 0; i < 3000; i++) if (st.has(objs[i])) so2++;
+    st.add(-0); st.add(NaN); st.add(true); st.add(null); st.add(undefined);
+    log.push(st.size, so, so2, st.has(0), st.has(-0), st.has(NaN), st.has(false), st.has(null), st.has('s99'), st.has('s100'));
+    // One site over Maps and Sets in turn (the proof's kind), and a site over a WeakSet.
+    function has(c, k) { return c.has(k); }
+    const mk = new Map([[1, 1]]), sk = new Set([1]), ws = new WeakSet(objs.slice(0, 10));
+    let hk = 0;
+    for (let i = 0; i < 1000; i++) hk += (has(i % 2 ? mk : sk, 1) ? 1 : 0) + (has(ws, objs[i % 20]) ? 10 : 0);
+    log.push(hk);
+    // set / add / delete replaced on the prototype mid-loop.
+    const origSet = Map.prototype.set, origAdd = Set.prototype.add, origDel = Map.prototype.delete;
+    const r = new Map(), rs = new Set();
+    let calls = 0;
+    for (let i = 0; i < 3000; i++) {
+      if (i === 1000) { Map.prototype.set = function (k, v) { calls++; return origSet.call(this, k, v + 1); }; Set.prototype.add = function (v) { calls++; return origAdd.call(this, -v); }; }
+      if (i === 2000) { Map.prototype.set = origSet; Set.prototype.add = origAdd; Map.prototype.delete = function () { calls++; return 'del'; }; }
+      r.set(i, i); rs.add(i);
+      if (i % 7 === 0) r.delete(i - 1);
+    }
+    Map.prototype.delete = origDel;
+    let rsum = 0;
+    for (const v of r.values()) rsum += v;
+    log.push(calls, r.size, rs.size, rsum, rs.has(-1500), rs.has(1500));
+    // Chained set returns the map; get of missing; values that are objects with collections.
+    const ch = new Map();
+    for (let i = 0; i < 500; i++) ch.set(i, { i }).set('k' + i, [i]);
+    let cs = 0;
+    for (let i = 0; i < 500; i++) cs += ch.get(i).i + ch.get('k' + i)[0];
+    log.push(ch.size, cs, ch.get('nope'), ch.has(500));
+    // A subclass that adds, and a frozen map.
+    class Counting extends Map { set(k, v) { this.n = (this.n || 0) + 1; return super.set(k, v); } }
+    const cm = new Counting();
+    function put(m, k) { m.set(k, k); }
+    for (let i = 0; i < 1000; i++) put(i % 2 ? cm : r, i);
+    const fz = Object.freeze(new Map());
+    for (let i = 0; i < 100; i++) fz.set(i, i);
+    log.push(cm.n, cm.size, fz.size);
+    console.log(log.join('|'));
+"#;
+    let want = "15|7998000|44850|0|3|3999||7|6000|1667|999001|1,2,4,5,7,8|1854|3000|1500|true|true|true|false|true|true|false|6000|2143|2715|3000|4214357|true|false|1000|249500||false|500|500|100\n";
+    same_everywhere(source, want);
+}
