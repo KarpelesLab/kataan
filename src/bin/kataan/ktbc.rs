@@ -75,7 +75,8 @@ pub(crate) fn cache_dir() -> Option<PathBuf> {
 
 /// The code cache of this run (`--cache-dir` / `KATAAN_CACHE_DIR`), opened
 /// for this build of the engine; `None` without one, or when its directory
-/// cannot be created (the run then just compiles).
+/// cannot be created or is not private to the current user — owned by
+/// another user, or group/world-writable (the run then just compiles).
 pub(crate) fn open_cache() -> Option<Rc<DirCodeCache>> {
     let dir = cache_dir()?;
     DirCodeCache::open(&dir, build_tag()).ok().map(Rc::new)
@@ -164,6 +165,10 @@ pub(crate) fn load_artifact(bytes: Vec<u8>, path: &str) -> Result<Prepared, Exit
 /// printing any `console` output and a non-empty completion value. A `.ktbc`
 /// file is untrusted input: the lazy loader verifies every proto header now
 /// and each body when it faults in (a body failing verification throws).
+/// Verification makes *loading* memory-safe — a forged file cannot corrupt
+/// the engine — but it does not sandbox the program: the code then runs with
+/// the same privileges as JavaScript source would, so only run artifacts you
+/// would run as source.
 pub(crate) fn run_bare(bytes: Vec<u8>, origin: &str) -> ExitCode {
     let protos = match kataan::bytecode::deserialize_lazy(SharedBytes::from(bytes)) {
         Ok(p) => p,
