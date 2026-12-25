@@ -192,6 +192,23 @@ fn shared_array_buffer_identity_across_views() {
 }
 
 #[test]
+fn immutable_buffer_views_stay_immutable_after_restore() {
+    let got = resume_matches(
+        "var buf = new ArrayBuffer(4);
+         new Uint8Array(buf)[0] = 5;
+         var imm = buf.transferToImmutable();
+         var view = new Uint8Array(imm);
+         ({ imm, view })",
+        &[
+            "try { snap.view[0] = 9; } catch (e) {} snap.view[0]",
+            "try { Reflect.set(snap.view, 1, 7); } catch (e) {} snap.view[1]",
+        ],
+    );
+    assert_eq!(got[0], "5");
+    assert_eq!(got[1], "0");
+}
+
+#[test]
 fn restored_objects_link_to_the_targets_intrinsics() {
     let got = resume_matches(
         "class Pt { constructor(x) { this.x = x; } norm() { return Math.abs(this.x); } }

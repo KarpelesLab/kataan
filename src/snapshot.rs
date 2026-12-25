@@ -1668,6 +1668,13 @@ pub fn restore_full(
 
     // Pass 3: integrity levels, then a prototype-cycle check.
     for (cell, h) in snap.cells.iter().zip(&handles) {
+        // A view's immutability is read from its buffer object's hidden slot
+        // when the view is pointed at it; in pass 2 that object's properties
+        // may not have been filled yet, so point it again now that they are.
+        if let SnapCell::TypedArray { array_buffer, .. } = cell {
+            let ab = rs.handle(array_buffer, "typed-array buffer object")?;
+            realm.set_typed_array_object(*h, ab);
+        }
         let ext = match cell {
             SnapCell::Object(e)
             | SnapCell::Date { ext: e, .. }
