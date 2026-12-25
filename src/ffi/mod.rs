@@ -524,9 +524,19 @@ pub unsafe extern "C" fn kt_eval_with_external_buffer(
         let Ok(src) = core::str::from_utf8(sbytes) else {
             return KtStatus::InvalidInput;
         };
+        // An empty region may arrive as `NULL`, but the engine views the store
+        // through `slice::from_raw_parts`, which requires a non-null, aligned
+        // pointer even for zero bytes: substitute a dangling one (`NULL` with a
+        // non-zero length was refused above).
+        let data = if data_len == 0 {
+            core::ptr::NonNull::<u8>::dangling().as_ptr()
+        } else {
+            data
+        };
         // SAFETY: forwarded to the caller's `kt_eval_with_external_buffer`
         // contract — `data`/`data_len` is a valid, unique mutable region for the
-        // call; the wrapped buffer is dropped before this returns.
+        // call (or a dangling, never-dereferenced pointer for an empty one); the
+        // wrapped buffer is dropped before this returns.
         let (text, ok) = match unsafe { eval_with_external_buffer(src, data, data_len) } {
             Ok(value) => (value, true),
             Err(message) => (message, false),
@@ -1151,6 +1161,44 @@ mod tests {
             .collect();
         assert_eq!(alloc::string::String::from_utf8(bytes).unwrap(), "9");
         assert_eq!(data[5], 77); // the external region itself was mutated
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn eval_with_external_buffer_accepts_an_empty_null_region() {
+        // `(NULL, 0)` is an empty buffer (the engine must not build a slice from
+        // the null pointer); `NULL` with a non-zero length is refused.
+        let src = "new Uint8Array(buffer).length + ':' + buffer.byteLength";
+        let mut out = [0 as c_char; 16];
+        let mut len = out.len();
+        let rc = unsafe {
+            kt_eval_with_external_buffer(
+                src.as_ptr() as *const c_char,
+                src.len(),
+                core::ptr::null_mut(),
+                0,
+                out.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, KtStatus::Ok as i32);
+        let text: alloc::vec::Vec<u8> = out[..len]
+            .iter()
+            .map(|&b| u8::from_ne_bytes(b.to_ne_bytes()))
+            .collect();
+        assert_eq!(text, b"0:0");
+        let mut len = out.len();
+        let rc = unsafe {
+            kt_eval_with_external_buffer(
+                src.as_ptr() as *const c_char,
+                src.len(),
+                core::ptr::null_mut(),
+                4,
+                out.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, KtStatus::NullPointer as i32);
     }
 
     #[cfg(feature = "std")]
