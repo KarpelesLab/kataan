@@ -63,6 +63,21 @@ unsigned char *kt_alloc(size_t len);
 void kt_free(unsigned char *ptr, size_t len);
 
 /*
+ * Declares that the calling thread's native stack is `bytes` bytes and that the
+ * caller sits near its top. The engine bounds its native recursion (parser,
+ * compiler, recursive built-ins such as JSON.stringify over nested data) by a
+ * per-thread limit, failing with a catchable SyntaxError / RangeError before
+ * the stack overflows. A thread that declares nothing is assumed to have
+ * 2 MiB. Call this first thing on every thread that runs the engine (one-shot
+ * entry points and kt_ctx alike) whose stack size is known and differs:
+ * REQUIRED when the stack is smaller than 2 MiB (or deep input can overflow it
+ * and crash the process), recommended when it is larger. `0` withdraws the
+ * declaration. Affects only the calling thread; it may be called again (e.g.
+ * by a thread pool reusing a thread).
+ */
+void kt_set_thread_stack_size(size_t bytes);
+
+/*
  * Returns the engine version as a static NUL-terminated string. The pointer is
  * valid for the lifetime of the program and must not be freed.
  */

@@ -107,6 +107,27 @@ pub unsafe extern "C" fn kt_free(ptr: *mut u8, len: usize) {
     unsafe { std::alloc::dealloc(ptr, layout) }
 }
 
+/// Declares that the calling thread's native stack is `bytes` bytes and that the
+/// caller sits near its top, so the engine's recursion checks (the parser, the
+/// compiler, recursive built-ins) fail with a catchable error before the stack
+/// overflows. Call it first thing on every thread that runs the engine with a
+/// stack of a known size other than the 2 MiB assumed otherwise — *required*
+/// for a smaller stack (or the engine can crash on deep input), useful for a
+/// larger one (to make its full depth available). `0` withdraws the
+/// declaration (back to the 2 MiB default). Affects only the calling thread.
+///
+/// # Safety
+///
+/// Always safe to call; it records a limit address and touches no memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn kt_set_thread_stack_size(bytes: usize) {
+    if bytes == 0 {
+        crate::stack::set_stack_limit(0);
+    } else {
+        crate::stack::set_thread_stack_size(bytes);
+    }
+}
+
 /// Returns the engine version as a static, NUL-terminated C string. The
 /// returned pointer is valid for the lifetime of the program and must not be
 /// freed by the caller.

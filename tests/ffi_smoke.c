@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <pthread.h>
 
 #define CHECK(cond, ...)                                   \
     do {                                                   \
@@ -464,9 +465,50 @@ static void context_api_checks(void) {
     printf("  kt_ctx_free ran %d more Counter finalizers\n", finalized - 41);
 }
 
+/* ---- declared native stack -------------------------------------------- */
+
+/* On a thread with a small stack, kt_set_thread_stack_size makes deep input a
+ * catchable error instead of a stack overflow (the engine otherwise assumes
+ * 2 MiB, more than this thread has). */
+#define SMALL_STACK (512u * 1024u)
+
+static void *small_stack_thread(void *arg) {
+    int *rc = arg;
+    kt_set_thread_stack_size(SMALL_STACK);
+    enum { DEPTH = 20000 };
+    char *src = malloc(2 * DEPTH + 1);
+    if (!src) {
+        *rc = -1;
+        return NULL;
+    }
+    memset(src, '[', DEPTH);
+    memset(src + DEPTH, ']', DEPTH);
+    src[2 * DEPTH] = '\0';
+    char out[256];
+    size_t out_len = sizeof(out) - 1;
+    *rc = kt_eval(src, 2 * DEPTH, out, &out_len);
+    free(src);
+    return NULL;
+}
+
+static void stack_declaration_checks(void) {
+    pthread_attr_t attr;
+    pthread_t t;
+    int rc = 1;
+    CHECK(pthread_attr_init(&attr) == 0, "pthread_attr_init");
+    CHECK(pthread_attr_setstacksize(&attr, SMALL_STACK) == 0, "pthread_attr_setstacksize");
+    CHECK(pthread_create(&t, &attr, small_stack_thread, &rc) == 0, "pthread_create");
+    pthread_join(t, NULL);
+    pthread_attr_destroy(&attr);
+    /* A recoverable error (the nesting limit), not a crash and not success. */
+    CHECK(rc == KT_INVALID_INPUT, "deep nesting on a declared 512 KiB stack returned %d", rc);
+    printf("  deep nesting on a declared 512 KiB stack: a catchable error\n");
+}
+
 int main(void) {
     /* First, while the peak RSS is still low enough to measure growth. */
     gc_in_callback_checks();
+    stack_declaration_checks();
 
     /* kt_version() returns a non-empty static C string. */
     const char *v = kt_version();
