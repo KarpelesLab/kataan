@@ -301,12 +301,14 @@ impl Interp {
     /// `.raw` is still preserved (ES2018).
     pub(crate) fn template_object_for_site(
         &mut self,
-        site: usize,
+        site: u64,
         cooked: &[Option<Vec<u8>>],
         raw: &[String],
     ) -> NanBox {
         let cache_key = (site, self.eval_site_epoch);
-        if let Some(cached) = self.tagged_template_cache.get(&cache_key) {
+        if let Some(bucket) = self.tagged_template_cache.get(&cache_key)
+            && let Some((_, cached)) = bucket.iter().find(|(r, _)| **r == *raw)
+        {
             return *cached;
         }
         let strings: Vec<NanBox> = cooked
@@ -316,6 +318,7 @@ impl Interp {
                 None => NanBox::undefined(),
             })
             .collect();
+        let raw_key: alloc::boxed::Box<[String]> = raw.into();
         let raw: Vec<NanBox> = raw.iter().map(|r| self.new_str(r)).collect();
         let strings_h = self.realm.new_array(strings);
         // Both arrays are frozen, per spec — freeze `.raw` first and `strings`
@@ -327,7 +330,10 @@ impl Interp {
         self.realm.mark_hidden(strings_h, "raw");
         self.realm.freeze_object(strings_h);
         let arr = NanBox::handle(strings_h.to_raw());
-        self.tagged_template_cache.insert(cache_key, arr);
+        self.tagged_template_cache
+            .entry(cache_key)
+            .or_default()
+            .push((raw_key, arr));
         arr
     }
 

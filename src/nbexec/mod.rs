@@ -307,7 +307,14 @@ pub struct Interp {
     /// calls whose identical source text shares one cached-and-leaked AST: per
     /// GetTemplateObject each `eval` invocation is a *different* site, but a loop inside
     /// one eval is the *same* site.
-    tagged_template_cache: alloc::collections::BTreeMap<(usize, u64), NanBox>,
+    ///
+    /// The site identity is a 64-bit hash, so each entry also keeps the site's
+    /// raw strings: a hit must match them (a colliding site — distinct text
+    /// under one hash — gets its own array instead of another site's), and a
+    /// bucket holds every distinct site under its key.
+    #[allow(clippy::type_complexity)]
+    tagged_template_cache:
+        alloc::collections::BTreeMap<(u64, u64), Vec<(alloc::boxed::Box<[String]>, NanBox)>>,
     /// Set by the first-class `String.prototype.{match,…,split}` call path once it
     /// has done `GetMethod(searchValue, @@method)` (found nothing) and is about to
     /// run the string algorithm: the method-dispatch delegate then does not look
@@ -11931,7 +11938,7 @@ impl crate::nbvm::VmHost for Interp {
     }
 
     fn template_object(&mut self, site: u64, cooked: &[Option<Vec<u8>>], raw: &[String]) -> NanBox {
-        self.template_object_for_site(site as usize, cooked, raw)
+        self.template_object_for_site(site, cooked, raw)
     }
 
     fn to_string(&mut self, v: NanBox) -> Result<NanBox, crate::nbvm::HostError> {

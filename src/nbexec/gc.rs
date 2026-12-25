@@ -654,7 +654,11 @@ impl Interp {
             .symbol_registry
             .values()
             .chain(self.well_known_symbols.values())
-            .chain(self.tagged_template_cache.values())
+            .chain(
+                self.tagged_template_cache
+                    .values()
+                    .flat_map(|bucket| bucket.iter().map(|(_, v)| v)),
+            )
         {
             push(out, *v);
         }

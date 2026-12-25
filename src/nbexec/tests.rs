@@ -13889,6 +13889,44 @@ fn typeof_tests_classify_every_kind_of_value() {
     );
 }
 
+/// A tagged-template site's identity is a 64-bit hash: two sites whose text
+/// differs but whose ids collide must not share one template object (the
+/// second site's tag got the first's frozen strings), while a site evaluated
+/// again keeps getting its own one.
+#[test]
+fn template_site_cache_checks_the_raw_strings_on_a_hit() {
+    let mut interp = Interp::new();
+    let site = 0xdead_beef_0123_4567_u64;
+    let a_raw = [String::from("<b>"), String::from("</b>")];
+    let b_raw = [String::from("<script>"), String::from("</script>")];
+    let cooked = |r: &[String]| -> Vec<Option<Vec<u8>>> {
+        r.iter().map(|s| Some(s.as_bytes().to_vec())).collect()
+    };
+    let a1 = interp.template_object_for_site(site, &cooked(&a_raw), &a_raw);
+    let b1 = interp.template_object_for_site(site, &cooked(&b_raw), &b_raw);
+    let a2 = interp.template_object_for_site(site, &cooked(&a_raw), &a_raw);
+    let b2 = interp.template_object_for_site(site, &cooked(&b_raw), &b_raw);
+    assert_ne!(a1.to_bits(), b1.to_bits(), "colliding sites share an array");
+    assert_eq!(
+        a1.to_bits(),
+        a2.to_bits(),
+        "a site's template object changed"
+    );
+    assert_eq!(
+        b1.to_bits(),
+        b2.to_bits(),
+        "a site's template object changed"
+    );
+    // Ids past 32 bits are kept whole (not truncated to a 32-bit usize).
+    let hi = interp.template_object_for_site(site | (1 << 40), &cooked(&a_raw), &a_raw);
+    assert_ne!(hi.to_bits(), a1.to_bits());
+    // The same site, evaluated again from script, is one object.
+    assert_eq!(
+        run("function t(s) { return s; } function f() { return t`a${1}b`; } f() === f()"),
+        "true"
+    );
+}
+
 /// The compiler's per-argument "a later argument may assign" question is
 /// answered by one pass (it was quadratic in the argument count); the
 /// semantics it guards are unchanged.
