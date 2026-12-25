@@ -1195,3 +1195,33 @@ fn legacy_caller_across_headerless_activations() {
         assert_eq!(got, want, "{envs:?}: stderr: {err}");
     }
 }
+
+/// A store through a view over an immutable `ArrayBuffer` writes nothing (it
+/// throws) on every tier: compiled code's inline element store — walked or
+/// hoisted out of a loop — leaves such a view to the helper, even after the
+/// same site warmed up on ordinary views.
+#[test]
+fn immutable_buffer_view_stores() {
+    let source = r#"
+        const r = [];
+        const f = new Float64Array(new ArrayBuffer(64).transferToImmutable());
+        const m = new Float64Array(8);
+        function store(a, n) { let c = 0; for (let i = 0; i < n; i++) { try { a[i & 7] = i; } catch (e) { c++; } } return c; }
+        for (let k = 0; k < 20; k++) store(m, 10000);
+        r.push(store(f, 100000), f.join(), m[7]);
+        function store2(a, n) { for (let i = 0; i < n; i++) a[i & 3] = i & 255; }
+        const u8 = new Uint8Array(4);
+        for (let k = 0; k < 20; k++) store2(u8, 10000);
+        const u = new Uint8Array(new ArrayBuffer(4).transferToImmutable());
+        try { store2(u, 100000); r.push('noThrow'); } catch (e) { r.push(e.constructor.name); }
+        r.push(u.join());
+        const i32 = new Int32Array(new ArrayBuffer(16).transferToImmutable());
+        function store3(n) { let c = 0; for (let i = 0; i < n; i++) { try { i32[i & 3] = i; } catch (e) { c++; } } return c; }
+        r.push(store3(200000), i32.join());
+        console.log(r.join(' '));
+    "#;
+    same_everywhere(
+        source,
+        "100000 0,0,0,0,0,0,0,0 9999 TypeError 0,0,0,0 200000 0,0,0,0\n",
+    );
+}

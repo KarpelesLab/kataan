@@ -4872,6 +4872,9 @@ impl Realm {
         length: usize,
         kind: u8,
     ) -> Handle {
+        // (A buffer is immutable from its creation on: the view's flag is
+        // fixed here.)
+        let immutable = self.buffer_is_immutable(array_buffer);
         self.heap.alloc(Cell::TypedArray {
             buffer,
             array_buffer,
@@ -4879,7 +4882,23 @@ impl Realm {
             length,
             kind,
             shared_tracking: false,
+            immutable,
         })
+    }
+
+    /// Whether the `ArrayBuffer` object `buf` is immutable
+    /// (`transferToImmutable` / `sliceToImmutable`).
+    fn buffer_is_immutable(&self, buf: Handle) -> bool {
+        self.get_property(buf, crate::nbexec::ARRAY_BUFFER_IMMUTABLE)
+            .is_some()
+    }
+
+    /// Whether the typed-array view `handle` is over an immutable buffer
+    /// (no element store may write through it).
+    #[must_use]
+    #[inline]
+    pub fn typed_immutable(&self, handle: Handle) -> bool {
+        self.heap.get(handle).is_some_and(Cell::typed_immutable)
     }
 
     /// [`new_typed_array`](Self::new_typed_array) with `[[Prototype]]`
@@ -5117,8 +5136,15 @@ impl Realm {
     /// Rebinds the `[[ViewedArrayBuffer]]` object handle of the view at `handle`
     /// (used by snapshot restore's second pass). No-op for a non-view.
     pub fn set_typed_array_object(&mut self, handle: Handle, new_obj: Handle) {
-        if let Some(Cell::TypedArray { array_buffer, .. }) = self.heap.get_mut(handle) {
+        let imm = self.buffer_is_immutable(new_obj);
+        if let Some(Cell::TypedArray {
+            array_buffer,
+            immutable,
+            ..
+        }) = self.heap.get_mut(handle)
+        {
             *array_buffer = new_obj;
+            *immutable = imm;
         }
     }
 
@@ -5158,10 +5184,15 @@ impl Realm {
     /// `view[i] = value` — coerces `value` to the view's element kind and encodes
     /// it into the shared bytes. A write past the view's length is ignored (typed
     /// arrays are fixed-length). Returns `false` if `handle` is not a view.
+    /// A view over an immutable buffer writes nothing (callers that must
+    /// throw for it check [`typed_immutable`](Self::typed_immutable) first).
     pub fn typed_set(&mut self, handle: Handle, i: usize, value: NanBox) -> bool {
         if let Some(n) = value.as_number()
             && self.typed_set_fast(handle, i, n)
         {
+            return true;
+        }
+        if self.typed_immutable(handle) {
             return true;
         }
         self.sync_typed_len(handle);

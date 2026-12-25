@@ -2495,6 +2495,10 @@ pub(crate) fn compile(
             a.bind(entry);
             typed_elem(&mut a, t, miss);
             if write {
+                // A view over an immutable buffer: the helper's (it throws).
+                a.ldrb(2, 14, i64::from(t.off_immutable));
+                a.cmp_imm(2, 0);
+                a.b_cond(Cond::Ne, miss);
                 typed_set(&mut a, ok, miss);
             } else {
                 typed_get(&mut a, ok, miss);

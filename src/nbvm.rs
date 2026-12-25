@@ -14348,10 +14348,12 @@ fn typed_array_index_set(ctx: &mut Ctx, recv: NanBox, key: NanBox, value: NanBox
     let Some((h, i)) = typed_array_index(ctx, recv, key) else {
         return false;
     };
+    // (A view over an immutable buffer is the general path's: it throws.)
     if ctx
         .realm
         .typed_kind(h)
         .is_none_or(crate::nbexec::is_bigint_kind)
+        || ctx.realm.typed_immutable(h)
     {
         return false;
     }

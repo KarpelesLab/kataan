@@ -14041,3 +14041,22 @@ fn proxy_own_keys_huge_length_throws() {
         "a,b"
     );
 }
+
+/// No element store writes through a view over an immutable buffer: `[[Set]]`
+/// (sloppy and strict), `Object.defineProperty`, and the element-store fast
+/// paths a hot loop reaches.
+#[test]
+fn immutable_buffer_view_element_stores_write_nothing() {
+    let src = "var u = new Uint8Array(new ArrayBuffer(4).transferToImmutable()); var r = [];\
+        try { u[0] = 7; } catch (e) { r.push(e.constructor.name); }\
+        try { Object.defineProperty(u, '1', { value: 9 }); } catch (e) { r.push(e.constructor.name); }\
+        r.push(Reflect.defineProperty(u, '1', { value: 9 }), Reflect.defineProperty(u, '1', { value: 0 }));\
+        try { (function () { 'use strict'; u[2] = 5; })(); } catch (e) { r.push(e.constructor.name); }\
+        function st(a, n) { var c = 0; for (var i = 0; i < n; i++) { try { a[i & 3] = i; } catch (e) { c++; } } return c; }\
+        var m = new Uint8Array(4); st(m, 20000); r.push(st(u, 20000));\
+        r.push(u.join()); r.join()";
+    assert_eq!(
+        run(src),
+        "TypeError,TypeError,false,true,TypeError,20000,0,0,0,0"
+    );
+}

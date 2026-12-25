@@ -59,6 +59,9 @@ pub(crate) struct TypedLayout {
     /// A view's `shared_tracking` flag (a `bool` byte): a length-tracking
     /// view over a growable Shared Data Block.
     pub off_shared_tracking: i32,
+    /// A view's `immutable` flag (a `bool` byte): a view over an immutable
+    /// `ArrayBuffer`, whose elements no store may write.
+    pub off_immutable: i32,
     /// `Cell::Bytes`'s discriminant byte.
     pub bytes_disc: u8,
     /// The byte store's tag byte, and `ByteStore::Owned`'s tag.
@@ -108,6 +111,7 @@ pub(crate) fn typed_layout() -> &'static TypedLayout {
             off_length: at(t.length_off),
             off_kind: at(t.kind_off),
             off_shared_tracking: at(t.shared_tracking_off),
+            off_immutable: at(t.immutable_off),
             bytes_disc: t.bytes_disc,
             off_store_tag: at(t.store_tag_off),
             owned_tag: t.owned_tag,
@@ -876,6 +880,10 @@ impl X64Assembler {
         self.p_is_handle(r::RCX, none);
         self.p_slot_rooted(l, r::RCX, none);
         self.t_view(l, t, none);
+        // A view over an immutable buffer is never hoisted: the stores the
+        // slots serve write with no further test (its reads take the walk).
+        self.g_cmp_byte_imm(r::RCX, t.off_immutable, 0);
+        self.g_jcc(cc::NE, none);
         // (The kind slot first holds whether this view's `.length` must
         // stay out of line: bit 8, see `t_shared_len_stale`.)
         self.g_store_imm32(r::RBP, v.kind, 0);
@@ -1133,6 +1141,12 @@ impl X64Assembler {
 
     /// [`t_set`](Self::t_set) testing the kinds (`hint` first, when one).
     fn t_set_general(&mut self, t: &TypedLayout, src: Src, miss: Label, done: Label, hint: u8) {
+        // A walked view over an immutable buffer: the helper's (which
+        // throws); a hoisted view never is one (`t_hoist`).
+        if let Src::View = src {
+            self.g_cmp_byte_imm(r::RCX, t.off_immutable, 0);
+            self.g_jcc(cc::NE, miss);
+        }
         self.t_index(t, src, miss);
         let hint = match src {
             Src::Hoisted(v) if hint != NO_VIEW => v.hint,
@@ -1278,6 +1292,7 @@ mod tests {
             t.off_byte_offset,
             t.off_length,
             t.off_kind,
+            t.off_immutable,
             t.off_store_tag,
             t.off_data_ptr,
             t.off_data_len,

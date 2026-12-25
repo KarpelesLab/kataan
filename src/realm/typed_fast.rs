@@ -151,8 +151,13 @@ impl Realm {
     /// the integer kinds (stored as its low bits, clamped for Uint8Clamped),
     /// any Number for Float32 / Float64. `false` (nothing written) for anything
     /// else.
+    /// A view over an immutable buffer is never written (`false`).
     pub(crate) fn typed_set_fast(&mut self, handle: Handle, i: usize, n: f64) -> bool {
-        let Some((buffer, start, end, kind)) = self.heap.get(handle).and_then(|c| slot(c, i))
+        let Some((buffer, start, end, kind)) = self
+            .heap
+            .get(handle)
+            .filter(|c| !c.typed_immutable())
+            .and_then(|c| slot(c, i))
         else {
             return false;
         };

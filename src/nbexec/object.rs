@@ -1135,6 +1135,16 @@ impl Interp {
                     .realm
                     .get_property(desc, "value")
                     .unwrap_or(NanBox::undefined());
+                // Over an immutable buffer the element is a non-writable
+                // data property: only a define that keeps its value succeeds
+                // (ValidateAndApplyPropertyDescriptor), and it writes nothing.
+                if self.realm.typed_immutable(obj) {
+                    let cur = self.realm.get_element(obj, n as usize);
+                    if !self.realm.same_value(v, cur) {
+                        return fail(self);
+                    }
+                    return Ok(true);
+                }
                 let coerced = if self.realm.typed_kind(obj).is_some_and(is_bigint_kind) {
                     self.coerce_typed_array_write(obj, v)?
                 } else {
