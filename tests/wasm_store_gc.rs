@@ -406,3 +406,35 @@ fn gc_objects_are_collected_with_their_wrappers() {
     // (plus whatever the last collection had not yet seen die) remain.
     assert!(s.objects < 2000, "objects not collected: {s:?}");
 }
+
+#[test]
+fn externrefs_held_only_by_gc_objects_survive_token_sweeps() {
+    // An externref (and an anyref-converted host value) kept only in GC
+    // struct/array fields must survive the externref token sweep that
+    // thousands of transient tokens trigger.
+    let m = r#"(module
+        (type $s (struct (field (mut externref))))
+        (type $a (array (mut externref)))
+        (type $as (struct (field i32) (field anyref)))
+        (func (export "box") (param externref) (result (ref $s))
+          (struct.new $s (local.get 0)))
+        (func (export "unbox") (param (ref $s)) (result externref)
+          (struct.get $s 0 (local.get 0)))
+        (func (export "abox") (param externref) (result (ref $a))
+          (array.new $a (local.get 0) (i32.const 2)))
+        (func (export "aunbox") (param (ref $a)) (result externref)
+          (array.get $a (local.get 0) (i32.const 1)))
+        (func (export "anybox") (param externref) (result (ref $as))
+          (struct.new $as (i32.const 7) (any.convert_extern (local.get 0))))
+        (func (export "anyunbox") (param (ref $as)) (result externref)
+          (extern.convert_any (struct.get $as 1 (local.get 0))))
+        (func (export "id") (param externref) (result externref) (local.get 0)))"#;
+    let src = "const e = new WebAssembly.Instance(new WebAssembly.Module(M0), {}).exports;
+         const s = e.box({ v: 1 });
+         const a = e.abox({ v: 2 });
+         const t = e.anybox({ v: 3 });
+         for (let i = 0; i < 10000; i++) e.id({ i });
+         [e.unbox(s).v, e.aunbox(a).v, e.anyunbox(t).v].join(':')";
+    let (out, _) = run(&[m], src);
+    assert_eq!(out, "1:2:3");
+}

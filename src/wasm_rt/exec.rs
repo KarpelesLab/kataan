@@ -890,7 +890,8 @@ impl<M: Deref<Target = Module>> Store<M> {
     }
 
     /// Calls `f` with every non-null `externref` value held by the store (in
-    /// tables, globals and element segments) — what a host that maps
+    /// tables, globals, element segments, exception payloads and GC struct
+    /// and array fields) — what a host that maps
     /// `externref` tokens to its own objects must keep alive while the store
     /// is idle.
     pub fn for_each_externref(&self, f: &mut dyn FnMut(u64)) {
@@ -924,6 +925,36 @@ impl<M: Deref<Target = Module>> Store<M> {
                     f(tok);
                 }
                 at += ty.width();
+            }
+        }
+        // GC struct and array fields (a freed object's data is empty).
+        for o in &self.gc_objs {
+            match self.types.defs.get(o.ty as usize).map(|d| &d.comp) {
+                Some(super::CompType::Struct(fs)) => {
+                    let mut at = 0;
+                    for fd in fs {
+                        if let super::StorageType::Val(t) = fd.storage {
+                            if let Some(tok) = o.data.get(at).and_then(|s| extern_token(*s, t)) {
+                                f(tok);
+                            }
+                            at += t.width();
+                        } else {
+                            at += 1;
+                        }
+                    }
+                }
+                Some(super::CompType::Array(fd)) => {
+                    if let super::StorageType::Val(t) = fd.storage
+                        && t.is_ref()
+                    {
+                        for s in &o.data {
+                            if let Some(tok) = extern_token(*s, t) {
+                                f(tok);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
