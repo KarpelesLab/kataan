@@ -244,17 +244,33 @@ bool   kt_value_is_object(KtValue v);
  * Model (after N-API):
  *   - kt_ctx owns one engine. The SAME kt_ctx* is passed to every callback, and
  *     every function below works both at top level and inside a callback.
- *     A kt_ctx is single-threaded and must not be used from a kt_wrap
- *     finalizer.
+ *     A kt_ctx is bound to the thread that created it: every kt_* call taking
+ *     it must come from that thread (a call from any other thread is refused
+ *     with KT_INTERNAL, NULL, false or 0, and kt_ctx_free from another thread
+ *     is a no-op that leaks the context). It must not be used from a kt_wrap
+ *     finalizer. If that thread's stack is not the default 2 MiB, declare it
+ *     with kt_set_thread_stack_size first.
+ *   - Callbacks (kt_callback, kt_finalize) must return normally. Never
+ *     longjmp out of one, and never let a C++ exception propagate out of one:
+ *     either would unwind through the engine's frames, which is undefined
+ *     behaviour (state such as handle scopes and the pending exception is
+ *     left corrupt). Catch C++ exceptions inside the callback and report
+ *     them with kt_throw_error instead.
  *   - kt_value is an opaque handle to a JS value. The engine's collector moves
  *     and frees objects, so a kt_value is an entry in the context's handle
  *     table that keeps its value alive (never a raw pointer into the heap).
- *     It stays valid until the handle scope it was created in is closed. Every
+ *     It stays valid until the handle scope it was created in is closed;
+ *     afterwards it is rejected (KT_INVALID_HANDLE, KT_TYPE_INVALID, NULL)
+ *     rather than standing for another value. (Each token carries a
+ *     generation: on 32-bit targets it has 8 bits, so a value kept for 256
+ *     newer handles could still alias one - do not rely on the check, keep
+ *     values within their scope.) Every
  *     callback runs in an implicit scope closed when it returns, so values
  *     created there (and its this_/argv) must not be kept; at top level, open
  *     scopes around loops to bound the table. NULL is never a valid value.
  *   - kt_ref is a persistent reference that survives scopes and callbacks
- *     until kt_ref_delete.
+ *     until kt_ref_delete; a deleted ref (like a settled kt_deferred) is
+ *     rejected with KT_INVALID_HANDLE afterwards.
  *   - Errors: functions that can fail return a KtStatus. A JS throw becomes the
  *     context's pending exception (KT_PENDING_EXCEPTION); fetch it with
  *     kt_get_and_clear_exception. Functions that may run JS refuse to start

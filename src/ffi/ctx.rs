@@ -25,13 +25,19 @@
 //!   `KT_INTERNAL` (or a `NULL` value).
 //!
 //! A `kt_ctx` is single-threaded: it must only be used from the thread that
-//! created it, and never from inside a `kt_wrap` finalizer.
+//! created it (every entry point checks, and refuses a foreign thread with
+//! `KT_INTERNAL` / a `NULL` / `false` / `0` result), and never from inside a
+//! `kt_wrap` finalizer.
+//!
+//! A C callback must return normally: unwinding out of it (`longjmp`, a C++
+//! exception) skips the trampoline's bookkeeping and crosses Rust frames, which
+//! is undefined behaviour.
 
 use super::{KtStatus, copy_out};
 use crate::nanbox::NanBox;
 use crate::nbexec::{Ctx, Interp};
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
+use alloc::collections::BTreeMap;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
@@ -53,14 +59,20 @@ pub enum KtDeferredSlot {}
 /// Pointee of [`kt_handle_scope`]; never instantiated.
 pub enum KtScopeSlot {}
 
-/// A JS value held by C: `1 + index` into the context's handle table (`NULL` is
-/// never a valid value). Valid until the handle scope it was created in closes.
+/// A JS value held by C: `1 + index` into the context's handle table in the low
+/// bits plus the entry's generation in the high bits (see [`pack`]; `NULL` is
+/// never a valid value). Valid until the handle scope it was created in closes;
+/// afterwards it is rejected (`KT_INVALID_HANDLE`) rather than aliasing whatever
+/// value later reuses the same table index.
 #[allow(non_camel_case_types)]
 pub type kt_value = *mut KtValueSlot;
-/// A persistent reference: `1 + persistent slot`. Valid until `kt_ref_delete`.
+/// A persistent reference: `1 + persistent slot`, plus a generation (as for
+/// [`kt_value`]). Valid until `kt_ref_delete`; a deleted ref's token never
+/// matches a later ref that reuses the slot.
 #[allow(non_camel_case_types)]
 pub type kt_ref = *mut KtRefSlot;
-/// A deferred-promise settle token: `1 + persistent slot`. Valid until settled.
+/// A deferred-promise settle token: `1 + persistent slot`, plus a generation.
+/// Valid until settled.
 #[allow(non_camel_case_types)]
 pub type kt_deferred = *mut KtDeferredSlot;
 /// A handle scope: `1 + the handle-table length when it was opened`.
@@ -124,8 +136,13 @@ pub struct KtCtx {
     in_finalizer: Cell<bool>,
     /// Nesting depth of in-flight callbacks.
     depth: Cell<u32>,
-    /// Persistent slot of each live `kt_value` (index = value − 1).
-    handles: RefCell<Vec<u32>>,
+    /// The thread that created the context: the only one allowed to use it.
+    owner: std::thread::ThreadId,
+    /// Source of token generations (see [`pack`]).
+    next_gen: Cell<u32>,
+    /// Persistent slot and generation of each live `kt_value` (index =
+    /// value − 1).
+    handles: RefCell<Vec<(u32, u32)>>,
     /// Open handle scopes, innermost last.
     scopes: RefCell<Vec<OpenScope>>,
     /// Source of unique scope ids (so a closed scope's token never matches a
@@ -133,11 +150,11 @@ pub struct KtCtx {
     next_scope: Cell<usize>,
     /// Persistent slot of the pending exception, if any.
     pending: Cell<Option<u32>>,
-    /// Persistent slots issued as `kt_ref`s (so a bogus ref cannot release
-    /// another table's slot).
-    refs: RefCell<BTreeSet<u32>>,
-    /// Unsettled `kt_deferred` tokens.
-    deferreds: RefCell<BTreeSet<u32>>,
+    /// Persistent slots issued as `kt_ref`s, with each one's generation (so a
+    /// bogus or stale ref cannot release or read another ref's slot).
+    refs: RefCell<BTreeMap<u32, u32>>,
+    /// Unsettled `kt_deferred` tokens, with each one's generation.
+    deferreds: RefCell<BTreeMap<u32, u32>>,
     /// Scripts evaluated at top level, kept alive for the interpreter's lifetime.
     /// Boxed so each AST keeps its address while the `Vec` grows (a run may
     /// push another program while an outer one is still executing).
@@ -166,6 +183,40 @@ impl Drop for ResetOnDrop<'_> {
 #[inline]
 fn token_ptr<T>(slot: usize) -> *mut T {
     ptr::without_provenance_mut(slot)
+}
+
+/// Low bits of a `kt_value` / `kt_ref` / `kt_deferred` token holding its index
+/// (`1 + table index or slot`); the bits above hold a generation, so a token
+/// that outlived its entry is told apart from the entry that later reuses the
+/// index. 64-bit: 32 + 32 bits; 32-bit: 24 + 8 bits.
+const IDX_BITS: u32 = if usize::BITS >= 64 { 32 } else { 24 };
+/// Mask of a generation (the token bits above [`IDX_BITS`]).
+const GEN_MASK: u32 = if usize::BITS - IDX_BITS >= 32 {
+    u32::MAX
+} else {
+    (1u32 << (usize::BITS - IDX_BITS)) - 1
+};
+
+/// Packs `index` (≥ 1) and `generation` into a token.
+fn pack<T>(index: usize, generation: u32) -> *mut T {
+    assert!(
+        index != 0 && index < (1usize << IDX_BITS),
+        "kt token index out of range"
+    );
+    token_ptr(index | ((generation & GEN_MASK) as usize) << IDX_BITS)
+}
+
+/// Splits a token into `(index, generation)`.
+fn unpack<T>(token: *mut T) -> (usize, u32) {
+    let a = token.addr();
+    (a & ((1usize << IDX_BITS) - 1), (a >> IDX_BITS) as u32 & GEN_MASK)
+}
+
+/// Splits a `kt_ref` / `kt_deferred` token into the persistent slot it names
+/// and its generation.
+fn unpack_slot<T>(token: *mut T) -> Option<(u32, u32)> {
+    let (i, generation) = unpack(token);
+    Some((u32::try_from(i.checked_sub(1)?).ok()?, generation))
 }
 
 impl KtCtx {
@@ -201,22 +252,30 @@ impl KtCtx {
         Ok(f(unsafe { &mut *self.interp }))
     }
 
+    /// A fresh token generation.
+    fn bump_gen(&self) -> u32 {
+        let g = self.next_gen.get().wrapping_add(1) & GEN_MASK;
+        self.next_gen.set(g);
+        g
+    }
+
     /// Pins `v` in the handle table, returning its `kt_value`.
     fn push(&self, cx: &mut Ctx<'_>, v: NanBox) -> kt_value {
         let slot = cx.persist(v);
+        let generation = self.bump_gen();
         let mut h = self.handles.borrow_mut();
-        h.push(slot);
-        token_ptr(h.len())
+        h.push((slot, generation));
+        pack(h.len(), generation)
     }
 
     /// The value behind `v`, reflecting any relocation.
     fn read(&self, cx: &Ctx<'_>, v: kt_value) -> Result<NanBox, KtStatus> {
-        let i = v.addr();
+        let (i, generation) = unpack(v);
         let h = self.handles.borrow();
-        if i == 0 || i > h.len() {
-            return Err(KtStatus::InvalidHandle);
+        match i.checked_sub(1).and_then(|i| h.get(i)) {
+            Some(&(slot, g)) if g == generation => Ok(cx.persistent(slot)),
+            _ => Err(KtStatus::InvalidHandle),
         }
-        Ok(cx.persistent(h[i - 1]))
     }
 
     /// Reads `argc` values from `argv`.
@@ -269,7 +328,7 @@ impl KtCtx {
             }
             h.split_off(mark)
         };
-        for slot in tail {
+        for (slot, _) in tail {
             cx.release_persistent(slot);
         }
     }
@@ -332,10 +391,30 @@ fn flat(r: Result<KtStatus, KtStatus>) -> KtStatus {
     r.unwrap_or_else(|s| s)
 }
 
-/// Shared entry wrapper: null-checks `ctx` and turns a panic into `KT_INTERNAL`.
+/// Whether the calling thread is the one that created `ctx`. A context is
+/// single-threaded (its state is unsynchronized `Cell`s and the engine is not
+/// `Send`), so every entry point refuses a call from any other thread.
+///
+/// # Safety
+/// `ctx` must be a live context. Only the immutable `owner` field is read
+/// (through the raw pointer, never forming a reference to the context), so a
+/// foreign thread racing the owner's use of the context does not touch any
+/// state the owner mutates.
+unsafe fn on_owner_thread(ctx: *const KtCtx) -> bool {
+    // SAFETY: caller contract; `owner` is written once, in `kt_ctx_new`.
+    let owner = unsafe { (*ctx).owner };
+    owner == std::thread::current().id()
+}
+
+/// Shared entry wrapper: null-checks `ctx`, refuses a foreign thread, and turns
+/// a panic into `KT_INTERNAL`.
 fn entry(ctx: *mut KtCtx, f: impl FnOnce(&KtCtx) -> KtStatus) -> c_int {
     if ctx.is_null() {
         return KtStatus::NullPointer as c_int;
+    }
+    // SAFETY: a non-null `ctx` is a live context (module contract).
+    if !unsafe { on_owner_thread(ctx) } {
+        return KtStatus::Internal as c_int;
     }
     let r = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: a non-null `ctx` is a live context from `kt_ctx_new` (the
@@ -350,7 +429,8 @@ fn entry(ctx: *mut KtCtx, f: impl FnOnce(&KtCtx) -> KtStatus) -> c_int {
 
 /// [`entry`] for operations returning a value directly (`NULL` on failure).
 fn entry_val(ctx: *mut KtCtx, f: impl FnOnce(&KtCtx) -> Option<kt_value>) -> kt_value {
-    if ctx.is_null() {
+    // SAFETY: a non-null `ctx` is a live context (module contract).
+    if ctx.is_null() || !unsafe { on_owner_thread(ctx) } {
         return ptr::null_mut();
     }
     catch_unwind(AssertUnwindSafe(|| {
@@ -425,12 +505,14 @@ pub extern "C" fn kt_ctx_new() -> *mut KtCtx {
             busy: Cell::new(false),
             in_finalizer: Cell::new(false),
             depth: Cell::new(0),
+            owner: std::thread::current().id(),
+            next_gen: Cell::new(0),
             handles: RefCell::new(Vec::new()),
             scopes: RefCell::new(Vec::new()),
             next_scope: Cell::new(1),
             pending: Cell::new(None),
-            refs: RefCell::new(BTreeSet::new()),
-            deferreds: RefCell::new(BTreeSet::new()),
+            refs: RefCell::new(BTreeMap::new()),
+            deferreds: RefCell::new(BTreeMap::new()),
             programs: RefCell::new(Vec::new()),
         }))
     })
@@ -446,7 +528,10 @@ pub extern "C" fn kt_ctx_new() -> *mut KtCtx {
 /// `ctx` must be null or a context from [`kt_ctx_new`] not already freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kt_ctx_free(ctx: *mut KtCtx) {
-    if ctx.is_null() {
+    // From a foreign thread the context leaks rather than being torn down
+    // under its owner.
+    // SAFETY: a non-null `ctx` is live (caller contract).
+    if ctx.is_null() || !unsafe { on_owner_thread(ctx) } {
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -571,11 +656,13 @@ pub unsafe extern "C" fn kt_open_handle_scope(ctx: *mut KtCtx, out: *mut kt_hand
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kt_close_handle_scope(ctx: *mut KtCtx, scope: kt_handle_scope) -> c_int {
     entry(ctx, |k| {
-        let mark = match k.pop_scope(scope) {
-            Ok(m) => m,
-            Err(e) => return e,
-        };
+        // Pop the scope only once the context agreed to run the release (a
+        // refused call must leave the scope open, not orphan its handles).
         flat(k.with_cx(|cx| {
+            let mark = match k.pop_scope(scope) {
+                Ok(m) => m,
+                Err(e) => return e,
+            };
             k.truncate(cx, mark);
             KtStatus::Ok
         }))
@@ -627,7 +714,8 @@ pub unsafe extern "C" fn kt_close_handle_scope_escape(
 /// `ctx` must be null or live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kt_handle_count(ctx: *mut KtCtx) -> usize {
-    if ctx.is_null() {
+    // SAFETY: a non-null `ctx` is live (caller contract).
+    if ctx.is_null() || !unsafe { on_owner_thread(ctx) } {
         return 0;
     }
     // SAFETY: live context (caller contract).
@@ -651,9 +739,10 @@ pub unsafe extern "C" fn kt_ref_new(ctx: *mut KtCtx, value: kt_value, out: *mut 
         flat(k.with_cx(|cx| match k.read(cx, value) {
             Ok(v) => {
                 let slot = cx.persist(v);
-                k.refs.borrow_mut().insert(slot);
+                let generation = k.bump_gen();
+                k.refs.borrow_mut().insert(slot, generation);
                 // SAFETY: checked non-null; caller contract.
-                unsafe { out.write(token_ptr(slot as usize + 1)) };
+                unsafe { out.write(pack(slot as usize + 1, generation)) };
                 KtStatus::Ok
             }
             Err(e) => e,
@@ -668,7 +757,7 @@ pub unsafe extern "C" fn kt_ref_new(ctx: *mut KtCtx, value: kt_value, out: *mut 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kt_ref_get(ctx: *mut KtCtx, r: kt_ref, out: *mut kt_value) -> c_int {
     entry(ctx, |k| {
-        let Some(slot) = ref_slot(k, r.addr()) else {
+        let Some(slot) = ref_slot(k, r) else {
             return KtStatus::InvalidHandle;
         };
         flat(k.with_cx(|cx| {
@@ -688,20 +777,24 @@ pub unsafe extern "C" fn kt_ref_get(ctx: *mut KtCtx, r: kt_ref, out: *mut kt_val
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kt_ref_delete(ctx: *mut KtCtx, r: kt_ref) -> c_int {
     entry(ctx, |k| {
-        let Some(slot) = ref_slot(k, r.addr()) else {
+        let Some(slot) = ref_slot(k, r) else {
             return KtStatus::InvalidHandle;
         };
-        k.refs.borrow_mut().remove(&slot);
+        // Forget the ref only once the context agreed to run the release (a
+        // refused call must leave the ref live, not leak its slot).
         flat(k.with_cx(|cx| {
+            k.refs.borrow_mut().remove(&slot);
             cx.release_persistent(slot);
             KtStatus::Ok
         }))
     })
 }
 
-fn ref_slot(k: &KtCtx, addr: usize) -> Option<u32> {
-    let slot = u32::try_from(addr.checked_sub(1)?).ok()?;
-    k.refs.borrow().contains(&slot).then_some(slot)
+/// The persistent slot behind a live `kt_ref` (`None` for a bogus, deleted or
+/// stale one).
+fn ref_slot(k: &KtCtx, r: kt_ref) -> Option<u32> {
+    let (slot, generation) = unpack_slot(r)?;
+    (k.refs.borrow().get(&slot) == Some(&generation)).then_some(slot)
 }
 
 // --- value constructors ----------------------------------------------------
@@ -883,7 +976,8 @@ fn inspect<R>(
     value: kt_value,
     f: impl FnOnce(&Ctx<'_>, NanBox) -> R,
 ) -> Option<R> {
-    if ctx.is_null() {
+    // SAFETY: a non-null `ctx` is a live context (module contract).
+    if ctx.is_null() || !unsafe { on_owner_thread(ctx) } {
         return None;
     }
     catch_unwind(AssertUnwindSafe(|| {
@@ -1624,8 +1718,9 @@ pub unsafe extern "C" fn kt_throw_range_error(ctx: *mut KtCtx, msg: *const c_cha
 /// `ctx` must be null or live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kt_is_exception_pending(ctx: *mut KtCtx) -> bool {
-    // SAFETY: live context (caller contract).
-    !ctx.is_null() && unsafe { (*ctx).pending.get().is_some() }
+    // SAFETY: live context (caller contract); the pending slot is read only
+    // from the owning thread.
+    !ctx.is_null() && unsafe { on_owner_thread(ctx) && (*ctx).pending.get().is_some() }
 }
 
 /// Takes the pending exception into `*out` and clears it (`undefined` when
@@ -1959,11 +2054,12 @@ pub unsafe extern "C" fn kt_new_deferred(
         }
         flat(k.with_cx(|cx| match cx.deferred() {
             Ok((p, token)) => {
-                k.deferreds.borrow_mut().insert(token);
+                let generation = k.bump_gen();
+                k.deferreds.borrow_mut().insert(token, generation);
                 let hv = k.push(cx, p);
                 // SAFETY: both checked non-null.
                 unsafe {
-                    deferred.write(token_ptr(token as usize + 1));
+                    deferred.write(pack(token as usize + 1, generation));
                     promise.write(hv);
                 }
                 KtStatus::Ok
@@ -1978,11 +2074,9 @@ pub unsafe extern "C" fn kt_new_deferred(
 
 fn settle(ctx: *mut KtCtx, d: kt_deferred, value: kt_value, fulfill: bool) -> c_int {
     entry(ctx, |k| {
-        let Some(token) = d
-            .addr()
-            .checked_sub(1)
-            .and_then(|t| u32::try_from(t).ok())
-            .filter(|t| k.deferreds.borrow().contains(t))
+        let Some(token) = unpack_slot(d)
+            .filter(|(t, generation)| k.deferreds.borrow().get(t) == Some(generation))
+            .map(|(t, _)| t)
         else {
             return KtStatus::InvalidHandle;
         };
@@ -2249,6 +2343,130 @@ mod tests {
             let before = FINALIZED.load(Ordering::SeqCst);
             kt_ctx_free(ctx);
             assert_eq!(FINALIZED.load(Ordering::SeqCst), before + 1);
+        }
+    }
+
+    #[test]
+    fn stale_tokens_are_rejected_not_aliased() {
+        let ctx = kt_ctx_new();
+        // SAFETY: live context and valid arguments throughout.
+        unsafe {
+            // A value from a closed scope does not name the value that later
+            // reuses its table index.
+            let mut s: kt_handle_scope = ptr::null_mut();
+            assert_eq!(kt_open_handle_scope(ctx, &mut s), 0);
+            let old = kt_new_number(ctx, 1.0);
+            assert_eq!(kt_close_handle_scope(ctx, s), 0);
+            let new = kt_new_number(ctx, 2.0);
+            assert_eq!(unpack(old).0, unpack(new).0, "same table index reused");
+            let mut n = 0.0;
+            assert_eq!(
+                kt_get_number(ctx, old, &mut n),
+                KtStatus::InvalidHandle as c_int
+            );
+            assert_eq!(kt_get_number(ctx, new, &mut n), 0);
+            assert_eq!(n, 2.0);
+
+            // A deleted ref does not name the ref that later reuses its slot,
+            // so kt_unwrap through it cannot return another object's data.
+            let a = kt_new_object(ctx);
+            let mut ra: kt_ref = ptr::null_mut();
+            assert_eq!(kt_ref_new(ctx, a, &mut ra), 0);
+            let b = kt_new_object(ctx);
+            assert_eq!(kt_ref_delete(ctx, ra), 0);
+            let mut rb: kt_ref = ptr::null_mut();
+            assert_eq!(kt_ref_new(ctx, b, &mut rb), 0);
+            assert_eq!(unpack_slot(ra).unwrap().0, unpack_slot(rb).unwrap().0);
+            let mut v: kt_value = ptr::null_mut();
+            assert_eq!(kt_ref_get(ctx, ra, &mut v), KtStatus::InvalidHandle as c_int);
+            assert_eq!(kt_ref_delete(ctx, ra), KtStatus::InvalidHandle as c_int);
+            assert_eq!(kt_ref_get(ctx, rb, &mut v), 0);
+            assert_eq!(kt_ref_delete(ctx, rb), 0);
+
+            // Likewise a settled deferred.
+            let mut d1: kt_deferred = ptr::null_mut();
+            let mut p: kt_value = ptr::null_mut();
+            assert_eq!(kt_new_deferred(ctx, &mut d1, &mut p), 0);
+            let u = kt_undefined(ctx);
+            assert_eq!(kt_resolve_deferred(ctx, d1, u), 0);
+            let mut d2: kt_deferred = ptr::null_mut();
+            assert_eq!(kt_new_deferred(ctx, &mut d2, &mut p), 0);
+            assert_ne!(d1, d2);
+            assert_eq!(
+                kt_reject_deferred(ctx, d1, u),
+                KtStatus::InvalidHandle as c_int
+            );
+            assert_eq!(kt_resolve_deferred(ctx, d2, u), 0);
+            kt_ctx_free(ctx);
+        }
+    }
+
+    #[test]
+    fn refused_release_leaves_refs_and_scopes_intact() {
+        let ctx = kt_ctx_new();
+        // SAFETY: live context and valid arguments throughout.
+        unsafe {
+            let o = kt_new_object(ctx);
+            let mut r: kt_ref = ptr::null_mut();
+            assert_eq!(kt_ref_new(ctx, o, &mut r), 0);
+            let mut s: kt_handle_scope = ptr::null_mut();
+            assert_eq!(kt_open_handle_scope(ctx, &mut s), 0);
+            let inner = kt_new_number(ctx, 5.0);
+
+            // As if called from a finalizer: both releases are refused...
+            (*ctx).in_finalizer.set(true);
+            assert_eq!(kt_ref_delete(ctx, r), KtStatus::InvalidInput as c_int);
+            assert_eq!(
+                kt_close_handle_scope(ctx, s),
+                KtStatus::InvalidInput as c_int
+            );
+            (*ctx).in_finalizer.set(false);
+
+            // ...and change nothing: the ref and the scope are still live.
+            let mut v: kt_value = ptr::null_mut();
+            assert_eq!(kt_ref_get(ctx, r, &mut v), 0);
+            let mut n = 0.0;
+            assert_eq!(kt_get_number(ctx, inner, &mut n), 0);
+            assert_eq!(kt_close_handle_scope(ctx, s), 0);
+            assert_eq!(kt_ref_delete(ctx, r), 0);
+            kt_ctx_free(ctx);
+        }
+    }
+
+    #[test]
+    fn foreign_thread_is_refused() {
+        struct SendPtr(*mut KtCtx);
+        // SAFETY: the other thread only hands the pointer to entry points,
+        // which must refuse it without touching the context.
+        unsafe impl Send for SendPtr {}
+        let ctx = kt_ctx_new();
+        // SAFETY: live context.
+        let g = unsafe { kt_global(ctx) };
+        let p = SendPtr(ctx);
+        let g_addr = g.addr();
+        let (rc, val_null, pending, count) = std::thread::spawn(move || {
+            let p = p;
+            // SAFETY: the context is live; each call must refuse this thread.
+            unsafe {
+                let mut n = 0.0;
+                (
+                    kt_get_number(p.0, token_ptr(g_addr), &mut n),
+                    kt_new_object(p.0).is_null(),
+                    kt_is_exception_pending(p.0),
+                    kt_handle_count(p.0),
+                )
+            }
+        })
+        .join()
+        .unwrap();
+        assert_eq!(rc, KtStatus::Internal as c_int);
+        assert!(val_null);
+        assert!(!pending);
+        assert_eq!(count, 0);
+        // SAFETY: live context, on its own thread.
+        unsafe {
+            assert_eq!(kt_typeof(ctx, g), KtType::Object as c_int);
+            kt_ctx_free(ctx);
         }
     }
 
