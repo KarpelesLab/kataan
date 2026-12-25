@@ -199,21 +199,55 @@ fn ip_text(b: &[u8]) -> String {
     }
 }
 
+/// `prefix:name` as Node prints a subject alternative name: as is when it
+/// is "safe", else (a `,` `"` `\\` `'` or a control character, or for an
+/// IA5String anything outside printable ASCII) the whole entry as a JSON
+/// string, so a crafted name cannot pose as entries of its own (Node's fix
+/// for CVE-2021-44532; `tls.checkServerIdentity` splits on that).
+fn alt_name(prefix: &str, name: &[u8], utf8: bool) -> String {
+    let safe = name.iter().all(|&c| {
+        !matches!(c, b'"' | b'\\' | b',' | b'\'')
+            && if utf8 {
+                c >= b' ' && c != 0x7f
+            } else {
+                (b' '..=b'~').contains(&c)
+            }
+    });
+    if safe {
+        return alloc::format!("{prefix}:{}", String::from_utf8_lossy(name));
+    }
+    let mut out = alloc::format!("\"{prefix}:");
+    let mut bytes = Vec::with_capacity(name.len());
+    for &c in name {
+        match c {
+            b'\\' => bytes.extend_from_slice(b"\\\\"),
+            b'"' => bytes.extend_from_slice(b"\\\""),
+            _ if ((b' '..=b'~').contains(&c) && c != b',') || (utf8 && c & 0x80 != 0) => {
+                bytes.push(c)
+            }
+            _ => bytes.extend_from_slice(alloc::format!("\\u{c:04x}").as_bytes()),
+        }
+    }
+    out.push_str(&String::from_utf8_lossy(&bytes));
+    out.push('"');
+    out
+}
+
 /// One `GeneralName` as OpenSSL prints it, plus (kind, value) for the host
 /// checks.
 fn general_name(tag: u8, v: &[u8]) -> (String, Option<(u8, String)>) {
     match tag {
         0x81 => {
             let s = String::from_utf8_lossy(v).into_owned();
-            (alloc::format!("email:{s}"), Some((1, s)))
+            (alt_name("email", v, false), Some((1, s)))
         }
         0x82 => {
             let s = String::from_utf8_lossy(v).into_owned();
-            (alloc::format!("DNS:{s}"), Some((2, s)))
+            (alt_name("DNS", v, false), Some((2, s)))
         }
         0x86 => {
             let s = String::from_utf8_lossy(v).into_owned();
-            (alloc::format!("URI:{s}"), Some((6, s)))
+            (alt_name("URI", v, false), Some((6, s)))
         }
         0x87 => {
             let s = ip_text(v);
@@ -227,9 +261,13 @@ fn general_name(tag: u8, v: &[u8]) -> (String, Option<(u8, String)>) {
             None,
         ),
         0xa4 => (
-            alloc::format!(
-                "DirName:{}",
-                name_text(v).unwrap_or_default().replace('\n', "/")
+            alt_name(
+                "DirName",
+                name_text(v)
+                    .unwrap_or_default()
+                    .replace('\n', "/")
+                    .as_bytes(),
+                true,
             ),
             None,
         ),
@@ -417,5 +455,26 @@ mod tests {
         assert_eq!(asn1_time(0), "Jan  1 00:00:00 1970 GMT");
         assert_eq!(asn1_time(1_709_251_199), "Feb 29 23:59:59 2024 GMT");
         assert_eq!(asn1_time(4_102_444_800), "Jan  1 00:00:00 2100 GMT");
+    }
+
+    #[test]
+    fn alt_names_quoted_when_unsafe() {
+        assert_eq!(alt_name("DNS", b"example.com", false), "DNS:example.com");
+        assert_eq!(
+            alt_name("email", b"a@b.c, DNS:victim.com", false),
+            "\"email:a@b.c\\u002c DNS:victim.com\""
+        );
+        assert_eq!(
+            alt_name("URI", b"http://x/\"q\\\n\xe9", false),
+            "\"URI:http://x/\\\"q\\\\\\u000a\\u00e9\""
+        );
+        assert_eq!(
+            alt_name("DirName", "CN=caf\u{e9}".as_bytes(), true),
+            "DirName:CN=caf\u{e9}"
+        );
+        assert_eq!(
+            alt_name("DirName", b"CN=a,O=b", true),
+            "\"DirName:CN=a\\u002cO=b\""
+        );
     }
 }

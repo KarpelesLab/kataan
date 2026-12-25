@@ -252,6 +252,20 @@ TLSSocket.prototype._onSecure = function (info) {
     // (Without verification nothing vouches for the peer.)
     this.authorized = verify;
     if (!verify) this.authorizationError = "UNABLE_TO_VERIFY_LEAF_SIGNATURE";
+    // A caller's `checkServerIdentity` judges the verified certificate too
+    // (Node calls it after the chain verified, unless the session was
+    // resumed): an error it returns destroys the socket with it. (The
+    // default check already ran natively, as part of the handshake.)
+    var check = this._checkServerIdentity;
+    if (verify && typeof check === "function" && !info.resumed) {
+      var idErr = check(this._tlsOptions.servername, this.getPeerCertificate(true));
+      if (idErr) {
+        this.authorized = false;
+        this.authorizationError = idErr.code || idErr.message;
+        this.destroy(idErr);
+        return;
+      }
+    }
     this.servername = this._tlsOptions && this._tlsOptions.sni ? this._tlsOptions.sni : false;
     // (Node's `secureConnect` comes from a `secure` listener tls.connect
     // adds first: a listener added from it waits for the next `secure`.
@@ -658,8 +672,15 @@ function connect() {
     else if (args[1] && typeof args[1] === "object") opts = Object.assign({}, args[1], { port: args[0] });
   }
   var host = opts.host || "localhost";
+  // (The built-in check is the default, and runs natively.)
+  var csi = opts.checkServerIdentity;
+  if (csi === checkServerIdentity) csi = undefined;
+  if (csi !== undefined && typeof csi !== "function") {
+    throw codeError(TypeError, "The \"options.checkServerIdentity\" property must be of type function. Received " + typeName(csi), "ERR_INVALID_ARG_TYPE");
+  }
   var s = new TLSSocket(null, opts);
   s._tlsOptions = clientOptions(opts, host);
+  if (csi) s._checkServerIdentity = csi;
   if (cb) s.once("secureConnect", cb);
   // (A Unix-domain socket client runs TLS over its own socket.)
   var socket = opts.socket || (opts.path !== undefined && opts.path !== null ? net.connect({ path: opts.path }) : null);
@@ -744,6 +765,34 @@ function hostMatches(host, pattern) {
   return label.length >= prefix.length + suffix.length && label.length > 0 &&
     label.slice(0, prefix.length) === prefix && label.slice(label.length - suffix.length) === suffix;
 }
+// A subjectaltname string split into its entries, an entry that had to be
+// escaped (`"email:a\u002c DNS:b"`) coming as one, unescaped (Node's
+// splitEscapedAltNames): such a name cannot pose as entries of its own.
+var JSON_STRING = /^"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/;
+function splitEscapedAltNames(altNames) {
+  var result = [], current = "", offset = 0;
+  while (offset !== altNames.length) {
+    var nextSep = altNames.indexOf(",", offset);
+    var nextQuote = altNames.indexOf('"', offset);
+    if (nextQuote !== -1 && (nextSep === -1 || nextQuote < nextSep)) {
+      current += altNames.substring(offset, nextQuote);
+      var m = JSON_STRING.exec(altNames.substring(nextQuote));
+      if (!m) throw codeError(SyntaxError, "Invalid subject alternative name string", "ERR_TLS_CERT_ALTNAME_FORMAT");
+      current += JSON.parse(m[0]);
+      offset = nextQuote + m[0].length;
+    } else if (nextSep !== -1) {
+      current += altNames.substring(offset, nextSep);
+      result.push(current);
+      current = "";
+      offset = nextSep + 2;
+    } else {
+      current += altNames.substring(offset);
+      offset = altNames.length;
+    }
+  }
+  result.push(current);
+  return result;
+}
 // The check a client makes of a server certificate's names (`cert` is
 // what getPeerCertificate() gives): undefined when `hostname` is one of
 // them, else the error to fail with.
@@ -753,7 +802,8 @@ function checkServerIdentity(hostname, cert) {
   var dns = [], ips = [];
   hostname = String(hostname);
   if (alt) {
-    String(alt).split(/, (?=[A-Za-z ]+:)/).forEach(function (entry) {
+    alt = String(alt);
+    (alt.indexOf('"') >= 0 ? splitEscapedAltNames(alt) : alt.split(", ")).forEach(function (entry) {
       if (entry.indexOf("DNS:") === 0) dns.push(entry.slice(4));
       else if (entry.indexOf("IP Address:") === 0) ips.push(entry.slice(11));
     });

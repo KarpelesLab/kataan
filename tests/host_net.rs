@@ -139,6 +139,14 @@ fn tls_and_https() {
     assert_eq!(run("tls.js"), expected("tls.js"));
 }
 
+/// `tls.connect({ checkServerIdentity })` judging the verified peer (an
+/// Error it returns destroys the socket with it), and
+/// `tls.checkServerIdentity` over escaped (quoted) subjectaltname entries.
+#[test]
+fn tls_check_server_identity() {
+    assert_eq!(run("tls-identity.js"), expected("tls-identity.js"));
+}
+
 /// Client certificates (`requestCert` / `rejectUnauthorized` / `ca` on the
 /// server, `key` + `cert` or a secure context on the client, over https
 /// too), PKCS#12 identities and their errors, session resumption

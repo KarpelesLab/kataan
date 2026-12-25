@@ -1,0 +1,15 @@
+plain DNS accepted
+plain second DNS accepted
+quoted email posing as DNS ERR_TLS_CERT_ALTNAME_INVALID Host: victim.com. is not in the cert's altnames: "email:a@b.c\u002c DNS:victim.com", DNS:a.example
+quoted URI posing as DNS ERR_TLS_CERT_ALTNAME_INVALID Host: victim.com. is not in the cert's altnames: DNS:a.example, "URI:http://x/\u002c DNS:victim.com"
+quoted DNS accepted
+IP after a quoted entry accepted
+bad quoting SyntaxError ERR_TLS_CERT_ALTNAME_FORMAT Invalid subject alternative name string
+  called with 127.0.0.1 localhost object
+custom accepts secureConnect authorized=true authorizationError=null
+custom rejects error ERR_PINNED pinned key mismatch authorized=false authorizationError=ERR_PINNED
+  called with localhost
+custom rejects by servername error undefined no localhost authorized=false authorizationError=no localhost
+built-in passed explicitly secureConnect authorized=true authorizationError=null
+not a function throws TypeError ERR_INVALID_ARG_TYPE
+unverified skips it secureConnect authorized=false authorizationError=UNABLE_TO_VERIFY_LEAF_SIGNATURE
