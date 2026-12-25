@@ -379,6 +379,15 @@ pub enum VerifyError {
         /// the offending op's index
         pc: usize,
     },
+    /// An op only the JIT creates, in its own working copies of a body
+    /// (`InlineGuard` / `InlineLeave`): the compiler never emits one, so a
+    /// loaded artifact carrying one is forged.
+    InternalOp {
+        /// the function index
+        func: u32,
+        /// the offending op's index
+        pc: usize,
+    },
 }
 
 /// The largest register file a frame may declare: every register operand is
@@ -435,6 +444,9 @@ fn verify_body(
             | Op::YieldResume { .. }
             | Op::YieldDelegate { .. } => is_generator,
             Op::Await { .. } => is_async,
+            Op::InlineGuard { .. } | Op::InlineLeave => {
+                return Err(VerifyError::InternalOp { func, pc });
+            }
             _ => true,
         };
         if !ok {
@@ -1226,7 +1238,12 @@ fn verify_op_with(
             target(*call)?;
             reg(*callee)?;
             regs(args)?;
-            (0..*n_caps).try_for_each(|i| reg(caps.wrapping_add(i)))
+            (0..*n_caps).try_for_each(|i| {
+                // Non-wrapping: a run past the last register is out of range.
+                Reg::try_from(u32::from(*caps) + u32::from(i))
+                    .map_err(|_| VerifyError::Register(*caps))
+                    .and_then(reg)
+            })
         }
     }
 }
@@ -4221,6 +4238,55 @@ mod tests {
         let mut huge = deserialize(&serialize(&protos)).unwrap();
         huge[0].n_regs = MAX_FRAME_REGS + 1;
         assert!(matches!(verify(&huge), Err(VerifyError::Header { .. })));
+    }
+
+    /// Loaded code may not carry the JIT's internal inline ops, nor an
+    /// `InlineGuard` capture run past the register space.
+    #[test]
+    fn verify_rejects_jit_internal_ops() {
+        let program = Parser::parse_program("function f(a) { return a; } f(1)").unwrap();
+        let mut protos = Vec::new();
+        crate::nbvm::compile_program_into(&program, true, &mut protos).unwrap();
+        assert_eq!(verify(&protos), Ok(()));
+        let with = |op: Op| {
+            let mut p = deserialize(&serialize(&protos)).unwrap();
+            p[0].ops.insert(0, op);
+            p
+        };
+        let leave = with(Op::InlineLeave);
+        assert!(matches!(
+            verify(&leave),
+            Err(VerifyError::InternalOp { func: 0, pc: 0 })
+        ));
+        // The same through the file path (tags 163/164 still decode).
+        assert!(matches!(
+            deserialize_verified(&serialize(&leave)),
+            Err(Ok(VerifyError::InternalOp { .. }))
+        ));
+        let guard = |caps: Reg, n_caps: u16| Op::InlineGuard {
+            dst: 1,
+            call: 0,
+            key: 0,
+            callee: 1,
+            args: Vec::new(),
+            caps,
+            n_caps,
+            poly: 0,
+        };
+        assert!(matches!(
+            verify(&with(guard(0, 0))),
+            Err(VerifyError::InternalOp { .. })
+        ));
+        // `caps + n_caps` past `u16::MAX` must not wrap back into range.
+        let wraps = guard(u16::MAX, 2);
+        let mut seen = Vec::new();
+        let cell = core::cell::RefCell::new(&mut seen);
+        op_for_each_reg(&wraps, &|r| cell.borrow_mut().push(r));
+        assert!(!seen.contains(&0), "a capture run wrapped to register 0");
+        assert!(matches!(
+            verify_op_with(&wraps, &|_| true, 1, 1),
+            Err(VerifyError::Register(_))
+        ));
     }
 
     /// A one-proto artifact whose op stream is exactly `op_bytes` (`n_ops`
