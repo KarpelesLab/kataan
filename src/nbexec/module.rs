@@ -269,34 +269,6 @@ fn posix_path_of_file_url(rest: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-#[cfg(test)]
-mod file_url_tests {
-    use super::{file_url_of_path_on, path_of_file_url_on};
-
-    #[test]
-    fn file_urls_on_both_platforms() {
-        assert_eq!(
-            file_url_of_path_on("/a b/x.mjs", false),
-            "file:///a%20b/x.mjs"
-        );
-        assert_eq!(
-            file_url_of_path_on(r"D:\a\kataan\x.mjs", true),
-            "file:///D:/a/kataan/x.mjs"
-        );
-        assert_eq!(
-            file_url_of_path_on(r"\\?\D:\a\x.mjs", true),
-            "file:///D:/a/x.mjs"
-        );
-        assert_eq!(
-            file_url_of_path_on(r"\\srv\share\p", true),
-            "file://srv/share/p"
-        );
-        assert_eq!(path_of_file_url_on("/a%20b/x", false), "/a b/x");
-        assert_eq!(path_of_file_url_on("/D:/a/b.js", true), r"D:\a\b.js");
-        assert_eq!(path_of_file_url_on("srv/share/p", true), r"\\srv\share\p");
-    }
-}
-
 /// Where a module is in the link/evaluate lifecycle (a coarse subset of the
 /// spec's `[[Status]]`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3895,4 +3867,32 @@ fn cache_module(
         }),
     );
     cache.put(UnitKind::Module, &program.source, &unit);
+}
+
+#[cfg(test)]
+mod file_url_tests {
+    use super::{file_url_of_path_on, path_of_file_url_on};
+
+    #[test]
+    fn file_urls_on_both_platforms() {
+        assert_eq!(
+            file_url_of_path_on("/a b/x.mjs", false),
+            "file:///a%20b/x.mjs"
+        );
+        assert_eq!(
+            file_url_of_path_on(r"D:\a\kataan\x.mjs", true),
+            "file:///D:/a/kataan/x.mjs"
+        );
+        assert_eq!(
+            file_url_of_path_on(r"\\?\D:\a\x.mjs", true),
+            "file:///D:/a/x.mjs"
+        );
+        assert_eq!(
+            file_url_of_path_on(r"\\srv\share\p", true),
+            "file://srv/share/p"
+        );
+        assert_eq!(path_of_file_url_on("/a%20b/x", false), "/a b/x");
+        assert_eq!(path_of_file_url_on("/D:/a/b.js", true), r"D:\a\b.js");
+        assert_eq!(path_of_file_url_on("srv/share/p", true), r"\\srv\share\p");
+    }
 }

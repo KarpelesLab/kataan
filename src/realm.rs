@@ -14564,6 +14564,80 @@ pub fn key_text(key: &str) -> &str {
     }
 }
 
+/// A validated prototype-chain cache hit (see [`Realm::chain_cached_get`]).
+#[derive(Clone, Copy, Debug)]
+pub enum ChainHit {
+    /// A data property's value.
+    Data(NanBox),
+    /// An accessor's `(getter, setter)`, and whether its holder is the receiver.
+    Accessor(NanBox, NanBox, bool),
+    /// No object on the chain has the key (the chain ends in null).
+    Absent,
+}
+
+/// Whether `s`, which the caller has just parsed successfully as an unsigned
+/// integer `i`, is that integer's canonical decimal form (`i.to_string() ==
+/// s`): no leading `+` and no leading zero other than `"0"` itself. The same
+/// test without formatting `i` into a fresh string.
+#[inline]
+#[must_use]
+pub(crate) fn is_canonical_decimal(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && b[0] != b'+' && (b[0] != b'0' || b.len() == 1)
+}
+
+/// The index named by `k` if it is a canonical array-index key (`"0"` ..=
+/// `"4294967294"`, no sign and no leading zero), else `None`.
+#[must_use]
+pub(crate) fn canonical_array_index(k: &str) -> Option<usize> {
+    k.parse::<u32>()
+        .ok()
+        .filter(|&i| i != u32::MAX && is_canonical_decimal(k))
+        .map(|i| i as usize)
+}
+
+/// The end of the run of tombstones in `entries` starting at `from`: the
+/// position of the first live entry at or after it (or the length), as a
+/// collection's dead-prefix mark (see `CollIndex::head`).
+fn dead_prefix_end(entries: &[(NanBox, NanBox)], from: usize) -> u32 {
+    let mut h = from;
+    while entries.get(h).is_some_and(|e| e.0.is_hole()) {
+        h += 1;
+    }
+    u32::try_from(h).unwrap_or(0)
+}
+
+/// Whether a minor collection roots only the function names registered
+/// since the last collection (`Realm::vm_fn_meta_old`): unless
+/// `KATAAN_GC_FNMETA_LOG=0`. Read once per process.
+fn fn_meta_watermark() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("KATAAN_GC_FNMETA_LOG").is_none_or(|v| v != "0"))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        true
+    }
+}
+
+/// Whether a live Set/Map iterator steps on its lean path
+/// (`Realm::collection_iter_advance_kv`, and the step's cached `next`
+/// check, `Realm::coll_iter_next`): unless `KATAAN_JIT_COLLSTEP=0`. Read
+/// once per process.
+pub(crate) fn coll_step_lean_enabled() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_COLLSTEP").is_none_or(|v| v != "0"))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15768,79 +15842,5 @@ mod tests {
         // And the logged walk resumes.
         realm.collect_minor(&[arr]);
         assert_eq!(realm.get_property(arr, "tag"), Some(NanBox::number(3.0)));
-    }
-}
-
-/// A validated prototype-chain cache hit (see [`Realm::chain_cached_get`]).
-#[derive(Clone, Copy, Debug)]
-pub enum ChainHit {
-    /// A data property's value.
-    Data(NanBox),
-    /// An accessor's `(getter, setter)`, and whether its holder is the receiver.
-    Accessor(NanBox, NanBox, bool),
-    /// No object on the chain has the key (the chain ends in null).
-    Absent,
-}
-
-/// Whether `s`, which the caller has just parsed successfully as an unsigned
-/// integer `i`, is that integer's canonical decimal form (`i.to_string() ==
-/// s`): no leading `+` and no leading zero other than `"0"` itself. The same
-/// test without formatting `i` into a fresh string.
-#[inline]
-#[must_use]
-pub(crate) fn is_canonical_decimal(s: &str) -> bool {
-    let b = s.as_bytes();
-    !b.is_empty() && b[0] != b'+' && (b[0] != b'0' || b.len() == 1)
-}
-
-/// The index named by `k` if it is a canonical array-index key (`"0"` ..=
-/// `"4294967294"`, no sign and no leading zero), else `None`.
-#[must_use]
-pub(crate) fn canonical_array_index(k: &str) -> Option<usize> {
-    k.parse::<u32>()
-        .ok()
-        .filter(|&i| i != u32::MAX && is_canonical_decimal(k))
-        .map(|i| i as usize)
-}
-
-/// The end of the run of tombstones in `entries` starting at `from`: the
-/// position of the first live entry at or after it (or the length), as a
-/// collection's dead-prefix mark (see `CollIndex::head`).
-fn dead_prefix_end(entries: &[(NanBox, NanBox)], from: usize) -> u32 {
-    let mut h = from;
-    while entries.get(h).is_some_and(|e| e.0.is_hole()) {
-        h += 1;
-    }
-    u32::try_from(h).unwrap_or(0)
-}
-
-/// Whether a minor collection roots only the function names registered
-/// since the last collection (`Realm::vm_fn_meta_old`): unless
-/// `KATAAN_GC_FNMETA_LOG=0`. Read once per process.
-fn fn_meta_watermark() -> bool {
-    #[cfg(feature = "std")]
-    {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("KATAAN_GC_FNMETA_LOG").is_none_or(|v| v != "0"))
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        true
-    }
-}
-
-/// Whether a live Set/Map iterator steps on its lean path
-/// (`Realm::collection_iter_advance_kv`, and the step's cached `next`
-/// check, `Realm::coll_iter_next`): unless `KATAAN_JIT_COLLSTEP=0`. Read
-/// once per process.
-pub(crate) fn coll_step_lean_enabled() -> bool {
-    #[cfg(feature = "std")]
-    {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_COLLSTEP").is_none_or(|v| v != "0"))
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        true
     }
 }
