@@ -3372,8 +3372,20 @@ pub(crate) fn compile(
             }
             // A compiled `for-in`'s `EnumKeys` (`a64_forin`): through its
             // site, which keeps the key list's slot table.
-            Op::EnumKeys { .. } if sites.forin.site_at.get(pc).copied().flatten().is_some() => {
+            Op::EnumKeys { dst, obj }
+                if sites.forin.site_at.get(pc).copied().flatten().is_some() =>
+            {
                 let s = sites.forin.site_at.get(pc).copied().flatten()?;
+                // The table the site holds, when it still is the object's:
+                // its array, with no call.
+                let done = a.new_label();
+                super::a64_forin::emit_enum_hit(
+                    &mut a,
+                    l,
+                    (dst, obj, sites.forin.site_addr(s)?),
+                    &walk,
+                    done,
+                );
                 a.mov(0, CTX);
                 a.mov(1, REGS);
                 a.mov_imm(2, n_regs as u64);
@@ -3382,6 +3394,7 @@ pub(crate) fn compile(
                 a.mov_imm(5, 0);
                 a.call_abs(h.enum_keys);
                 a.cbnz(0, thrown);
+                a.bind(done);
             }
             // Its key read `cur = arr[i]`: the table's key `i`.
             Op::GetElem { dst, .. } if sites.forin.read_at.get(pc).copied().flatten().is_some() => {

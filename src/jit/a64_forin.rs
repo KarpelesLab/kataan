@@ -249,6 +249,83 @@ fn table_index(a: &mut A64Assembler, site: u64, lp: Loop, miss: Label) {
     a.b_cond(Cond::Hs, miss);
 }
 
+/// The loop's `dst = EnumKeys(obj)` when the table its site holds is
+/// still the key list of `obj`, as `Realm::for_in_table_hit` decides it
+/// (x86-64's `fi_enum_hit`): a hosted run; `obj` a shaped ordinary object
+/// whose flags byte is `0` (no exotic flag) and whose `extra` part, if
+/// any, holds nothing but spilled values (`ObjectExtra::only_spill`, so
+/// it is plain shaped); its shape word and slot count the table's (which
+/// decides that it is no primitive wrapper); its `[[Prototype]]` the one
+/// the table's chain was last found unchanged for, at the prototype epoch
+/// that still is current; and the table's array made. Then that array is
+/// stored with no call, on to `done`; else falls through, nothing done.
+/// Clobbers `x0`, `x9..x15`.
+pub(super) fn emit_enum_hit(
+    a: &mut A64Assembler,
+    l: &Layout,
+    (dst, obj, site): (Reg, Reg, u64),
+    walk: &dyn Fn(&mut A64Assembler, Label),
+    done: Label,
+) {
+    let p = &super::compute_jit_layout().props;
+    let miss = a.new_label();
+    let plain = a.new_label();
+    a.ldrb(10, CTX, i64::from(l.hosted));
+    a.cbz(10, miss);
+    a.ldr(9, REGS, slot(obj));
+    walk(a, miss);
+    plain_object(a, l, miss);
+    a.ldrb(10, 14, i64::from(l.off_jit_flags));
+    a.cbnz(10, miss);
+    // An `extra` part of spilled values only: no class tag (`u32::MAX`),
+    // and a rare part (if any) with no accessors, key-order log, attribute
+    // marks, dictionary, attribute index or hidden prefix.
+    a.ldr(10, 14, i64::from(l.off_extra));
+    a.cbz(10, plain);
+    a.ldr_w(11, 10, i64::from(p.extra_class_tag));
+    a.mvn_w(11, 11);
+    a.cbnz(11, miss);
+    a.ldr(11, 10, i64::from(p.extra_rare));
+    a.cbz(11, plain);
+    a.ldr(12, 11, i64::from(p.rare_acc_len));
+    for off in [p.rare_key_order]
+        .into_iter()
+        .chain(p.rare_marks_len)
+        .chain(p.rare_other_words)
+    {
+        a.ldr(13, 11, i64::from(off));
+        a.orr(12, 12, 13);
+    }
+    a.cbnz(12, miss);
+    a.ldr_w(12, 11, i64::from(p.rare_hidden_prefix));
+    a.cbnz(12, miss);
+    a.bind(plain);
+    a.mov_wide(11, site);
+    a.ldr(11, 11, off!(ForInSite, table));
+    a.ldr(12, 11, off!(KeyTable, shape_word));
+    a.ldr(13, 14, i64::from(l.off_shape));
+    a.cmp(12, 13);
+    a.b_cond(Cond::Ne, miss);
+    a.ldr(12, 11, off!(KeyTable, shape_len));
+    a.ldrh(13, 14, i64::from(l.off_slots_len));
+    a.cmp(12, 13);
+    a.b_cond(Cond::Ne, miss);
+    a.ldr(12, 11, off!(KeyTable, proto_raw));
+    a.ldr(13, 14, i64::from(l.off_proto));
+    a.cmp(12, 13);
+    a.b_cond(Cond::Ne, miss);
+    a.mov_imm(12, crate::object::proto_epoch_addr() as u64);
+    a.ldr(12, 12, 0);
+    a.ldr(13, 11, off!(KeyTable, stamp));
+    a.cmp(12, 13);
+    a.b_cond(Cond::Ne, miss);
+    a.ldr(0, 11, off!(KeyTable, array));
+    a.cbz(0, miss);
+    a.str(0, REGS, slot(dst));
+    a.b(done);
+    a.bind(miss);
+}
+
 /// The loop's key read `dst = arr[i]` (see the module docs): the table's
 /// key `i`, on to `done`; else falls through, nothing done.
 pub(super) fn emit_key_read(a: &mut A64Assembler, (dst, site, lp): (Reg, u64, Loop), done: Label) {

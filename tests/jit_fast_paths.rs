@@ -1,6 +1,8 @@
 //! Differential tests of the generic tier's fast paths for method calls,
 //! closure creation, array `push`/`pop`/`shift`/elements/`length`, `Map`/`Set`
-//! and string methods, `Math` functions, the array higher-order and static built-ins, `for-in` loops (the aarch64 baseline body's inline paths, and the x86-64
+//! and string methods, `Math` functions, the array higher-order and static
+//! built-ins, `for-in` loops (their key lists, `o[k]` and `hasOwnProperty`)
+//! (the aarch64 baseline body's inline paths, and the x86-64
 //! tier's): each program prints what node prints, under the interpreter
 //! (`KATAAN_JIT=0`), the default tiering, an eager JIT, an eager JIT taking
 //! forced deoptimization exits, and with frequent verified collections.
@@ -1626,5 +1628,91 @@ log.push(cf(2000), cf(3));
 console.log(log.join('|'));
 "#;
     let want = "abc6,xy30,abcdefghijkl78,0|ownshadow!inh12|ay1;by2;dy40;b,2 d,40 e,5|a11bG1|true,true,|own:a,own:b,own:hasOwnProperty,|patched:a,patched:b,|true,true,|TypeError|110h2020h|xx1xy1xpa0xpb0Xtrue;yx1yy1ypa0ypb0undefinedfalse;pax1pay1papa0papb0undefinedfalse;|01otrue,12otrue,/0ao,1bo,/0cotrue,1dotrue,/p1otrue,q2otrue,/////v1otrue,/o2otrue,i1ifalse,/|12bpppppppppppppppppppp397|12000|18\n";
+    same_everywhere(source, want);
+}
+
+/// A compiled `for-in`'s key list served from its loop's table with no
+/// call: loops entered again and again over objects of one layout, keys
+/// added and deleted between entries and by the body, enumerable keys
+/// appearing on the prototype between entries and mid-loop, the prototype
+/// swapped for one of the same layout and back, a prototype key made
+/// non-enumerable; non-enumerable, frozen and accessor own keys, a
+/// null-prototype object, a proxy, a dictionary; objects of one key list
+/// but other prototypes, arrays and String objects.
+#[test]
+fn for_in_key_lists() {
+    let source = r#"
+const log = [];
+// The loop entered again and again over objects of one layout (the key list
+// served from the loop's table), then keys added and deleted between entries
+// and during the loop.
+function keys(o) { let s = ''; for (const k in o) s += k + o[k]; return s; }
+const objs = [];
+for (let i = 0; i < 8; i++) objs.push({ a: i, b: 2, c: 3 });
+let ks = '';
+for (let r = 0; r < 800; r++) {
+  const o = objs[r & 7];
+  if (r === 300) o.d = 4;
+  if (r === 400) delete objs[1].b;
+  if (r === 500) { objs[2].b = 'B'; delete objs[2].a; objs[2].a = 'A'; }
+  const s = keys(o);
+  if (r % 100 === 0 || r === 301 || r === 401 || r === 501 || r === 300 || r === 404 || r === 506) ks += s + ',';
+}
+log.push(ks);
+// Keys added and deleted by the body, on every entry.
+function grow(n) {
+  let out = '';
+  for (let r = 0; r < n; r++) {
+    const o = { a: 1, b: 2, c: 3 };
+    let s = '';
+    for (const k in o) { s += k; if (k === 'a') { o.z = 9; delete o.c; } }
+    for (const k in o) s += k;
+    if (r === n - 1) out = s;
+  }
+  return out;
+}
+log.push(grow(400));
+// Enumerable keys appearing on the prototype mid-loop and between entries; the prototype swapped for one of the same layout.
+const P = { pa: 1 };
+const Q = { pa: 2 };
+function inh(o) { let s = ''; for (const k in o) { s += k + o[k]; if (k === 'x' && o.x === 7) P.pz = 'Z'; } return s; }
+let ih = '';
+const ch = Object.create(P); ch.x = 1;
+for (let r = 0; r < 700; r++) {
+  if (r === 200) P.pb = 'b';
+  if (r === 300) Object.setPrototypeOf(ch, Q);
+  if (r === 400) Object.setPrototypeOf(ch, P);
+  if (r === 500) ch.x = 7;
+  if (r === 501) ch.x = 1;
+  if (r === 600) Object.defineProperty(P, 'pb', { enumerable: false });
+  const s = inh(ch);
+  if (r % 100 === 0 || r === 199 || r === 501 || r === 502) ih += s + ',';
+}
+log.push(ih);
+// Non-enumerable, frozen and accessor own keys; a null-prototype object; a proxy; a dictionary.
+const np = Object.create(null); np.m = 1; np.n = 2;
+const hid = { a: 1, b: 2 }; Object.defineProperty(hid, 'h', { value: 3, enumerable: false });
+const fr = Object.freeze({ a: 1, b: 2 });
+const ac = { a: 1, get g() { return 'G'; } };
+const px = new Proxy({ a: 1, b: 2 }, { ownKeys(t) { return ['b', 'a']; } });
+const dict = { a: 1, b: 2 }; for (let i = 0; i < 50; i++) dict['k' + i] = i; for (let i = 0; i < 48; i++) delete dict['k' + i];
+let ot = '';
+for (let r = 0; r < 300; r++) {
+  let s = '';
+  for (const o of [np, hid, fr, ac, px, dict]) s += keys(o) + '/';
+  if (r === 0 || r === 299) ot += s;
+}
+log.push(ot);
+// Objects that share a layout but not a prototype, one turning exotic (a host wrapper) - an array, a String object.
+let mx = '';
+for (let r = 0; r < 300; r++) {
+  const o = r % 3 === 0 ? { a: 1 } : r % 3 === 1 ? Object.create({ q: 1 }, { a: { value: 2, enumerable: true } }) : Object.assign(Object.create(null), { a: 3 });
+  const s = keys(o) + keys([r & 1, 2]) + keys(new String('xy'));
+  if (r >= 297) mx += s + ',';
+}
+log.push(mx);
+console.log(log.join('|'));
+"#;
+    let want = "a0b2c3,a4b2c3,a0b2c3,a4b2c3d4,a5b2c3,a0b2c3,a1c3,a4b2c3d4,a4b2c3d4,a5b2c3,bBc3aA,a0b2c3,a4b2c3d4,|ababz|x1pa1,x1pa1,x1pa1,x1pa1pbb,x1pa2,x1pa1pbb,x7pa1pbb,x1pa1pbbpzZ,x1pa1pbbpzZ,x1pa1pzZ,|m1n2/a1b2/a1b2/a1gG/b2a1/a1b2k4848k4949/m1n2/a1b2/a1b2/a1gG/b2a1/a1b2k4848k4949/|a101120x1y,a2q100120x1y,a301120x1y,\n";
     same_everywhere(source, want);
 }
