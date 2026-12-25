@@ -114,7 +114,7 @@ pub(crate) fn validate_program_with(
     }
     let mut v = Validator {
         private_scopes,
-        labels: Vec::new(),
+        labels: BTreeMap::new(),
         var_guard: BTreeMap::new(),
         is_module: program.source_type == SourceType::Module,
         in_assign_target: false,
@@ -263,8 +263,10 @@ struct Validator {
     private_scopes: Vec<Vec<Box<str>>>,
     /// Active labels in scope, innermost last, each tagged with whether it
     /// labels an iteration statement (so `continue label` is only valid for an
-    /// iteration label). Reset to empty at every function boundary.
-    labels: Vec<(Box<str>, bool)>,
+    /// iteration label). Reset to empty at every function boundary. (A map:
+    /// active labels are distinct — a duplicate is an early error — and a
+    /// linear scan made `l0: l1: … lN: ;` quadratic.)
+    labels: BTreeMap<Box<str>, bool>,
     /// The names a `var` may not declare here, each with the early error it
     /// would raise (innermost last): the lexically-declared names of every
     /// enclosing block/switch/catch/top-level scope of the current function,
@@ -499,7 +501,7 @@ impl Validator {
             Stmt::Break { label, span } => {
                 match label {
                     Some(l) => {
-                        if !self.labels.iter().any(|(n, _)| **n == *l.name) {
+                        if !self.labels.contains_key(&*l.name) {
                             return Err(self.err(l.span, "undefined break label"));
                         }
                     }
@@ -515,9 +517,9 @@ impl Validator {
                     Some(l) => {
                         // `continue label` requires the label to mark an
                         // iteration statement.
-                        match self.labels.iter().find(|(n, _)| **n == *l.name) {
+                        match self.labels.get(&*l.name) {
                             None => return Err(self.err(l.span, "undefined continue label")),
-                            Some((_, is_iter)) if !*is_iter => {
+                            Some(is_iter) if !*is_iter => {
                                 return Err(self.err(
                                     l.span,
                                     "`continue` label does not denote an iteration statement",
@@ -534,29 +536,69 @@ impl Validator {
                 Ok(())
             }
             Stmt::Throw { argument, .. } => self.expr(argument, ctx),
-            Stmt::Labeled { label, body, .. } => {
-                // A `LabelIdentifier` may not be a strict-mode reserved word in
-                // strict code (e.g. an escaped `yield` label `yield:`).
-                if ctx.strict && is_strict_reserved_word(&label.name) {
-                    return Err(self.err(
-                        label.span,
-                        "a strict-mode reserved word may not be used as a label",
-                    ));
+            Stmt::Labeled { .. } => {
+                // A chain of labels (`a: b: c: stmt`) is handled as one: each
+                // label checked and pushed in turn, and the labelled item —
+                // `stmt`, the same for all of them — checked once. (Recursing
+                // label by label re-walked the chain below each one, which made
+                // `l0: l1: … lN: ;` quadratic.)
+                let mut chain = Vec::new();
+                let mut item = stmt;
+                while let Stmt::Labeled { label, body, .. } = item {
+                    chain.push((label, &**body));
+                    item = body;
                 }
-                // A duplicate label in the enclosing set is an early error.
-                if self.labels.iter().any(|(n, _)| **n == *label.name) {
-                    return Err(self.err(label.span, "label has already been declared"));
+                // Mark the labels as iteration labels when they label a loop, so
+                // `continue label` is accepted.
+                let is_iter = labels_an_iteration(item);
+                let mut pushed = 0;
+                let mut result = Ok(());
+                for (i, (label, _)) in chain.iter().enumerate() {
+                    // A `LabelIdentifier` may not be a strict-mode reserved word
+                    // in strict code (e.g. an escaped `yield` label `yield:`).
+                    if ctx.strict && is_strict_reserved_word(&label.name) {
+                        result = Err(self.err(
+                            label.span,
+                            "a strict-mode reserved word may not be used as a label",
+                        ));
+                        break;
+                    }
+                    // A duplicate label in the enclosing set is an early error.
+                    if self.labels.contains_key(&*label.name) {
+                        result = Err(self.err(label.span, "label has already been declared"));
+                        break;
+                    }
+                    if i == 0 {
+                        // The outermost label's body (as `check_labeled_body`
+                        // sees it: through nested labels in sloppy mode; a
+                        // labelled function under a nested label is rejected in
+                        // strict mode).
+                        let checked = match &*chain {
+                            [_, (_, inner), ..] if ctx.strict && labels_a_function(item) => {
+                                Err(self.err(
+                                    inner.span(),
+                                    "a labelled function declaration may not appear in \
+                                     single-statement position",
+                                ))
+                            }
+                            _ => self.check_labeled_body(item, ctx),
+                        };
+                        if let Err(e) = checked {
+                            result = Err(e);
+                            break;
+                        }
+                    }
+                    self.labels.insert(label.name.clone(), is_iter);
+                    pushed += 1;
                 }
-                self.check_labeled_body(body, ctx)?;
-                // Mark the label as an iteration label when it (transitively
-                // through nested labels) labels a loop, so `continue label` is
-                // accepted.
-                let is_iter = labels_an_iteration(body);
-                self.labels.push((label.name.clone(), is_iter));
                 // A labeled iteration statement is itself a `continue` target for
-                // its own label; the loop body sets `in_iteration` already.
-                let result = self.stmt(body, ctx);
-                self.labels.pop();
+                // its own labels; the loop body sets `in_iteration` already.
+                if result.is_ok() {
+                    result = self.stmt(item, ctx);
+                }
+                for (label, _) in &chain[..pushed] {
+                    self.labels.remove(&*label.name);
+                }
                 result
             }
             Stmt::With { object, body, .. } => {

@@ -1679,6 +1679,45 @@ fn on_big_stack(f: impl FnOnce() + Send + 'static) {
         .expect("join");
 }
 
+/// Label chains are checked as one (and the active labels are a set), with
+/// the early errors of each label kept.
+#[test]
+fn label_chains() {
+    for src in [
+        "a: b: c: for (;;) { continue a; }",
+        "a: b: c: for (;;) { continue c; }",
+        "a: b: { break a; }",
+        "a: b: function f() {}",
+        "a: { b: ; } b: ;",
+        "a: b: while (0) { x: y: do { continue b; } while (0); }",
+        "a: { function f() { a: ; } }",
+        "if (1) a: b: ;",
+    ] {
+        assert!(Parser::parse_program(src).is_ok(), "{src}");
+    }
+    for src in [
+        "a: a: ;",
+        "a: b: a: ;",
+        "a: { a: ; }",
+        "a: b: { continue a; }",
+        "a: { b: for (;;) { break c; } }",
+        "\"use strict\"; a: b: function f() {}",
+        "\"use strict\"; a: function f() {}",
+        "a: b: class C {}",
+        "a: b: function* g() {}",
+        "if (1) a: b: function f() {}",
+        "while (0) a: function f() {}",
+        "\"use strict\"; a: yield: ;",
+    ] {
+        assert!(Parser::parse_program(src).is_err(), "{src}");
+    }
+    on_big_stack(|| {
+        let chain: String = (0..2_000).map(|i| alloc::format!("l{i}:")).collect();
+        assert!(Parser::parse_program(&alloc::format!("{chain};")).is_ok());
+        assert!(Parser::parse_program(&alloc::format!("{chain} l7: ;")).is_err());
+    });
+}
+
 /// Duplicate-name checks over parameter and binding lists are set lookups
 /// (they were pairwise), with the same errors.
 #[test]
