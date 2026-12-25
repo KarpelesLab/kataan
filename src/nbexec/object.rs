@@ -2467,12 +2467,23 @@ impl Interp {
             return Err(self.type_error("proxy 'ownKeys' trap must return an array-like object"));
         }
         let rh = result.as_handle().map(Handle::from_raw).unwrap();
-        let len = self
-            .read_member(rh, "length")?
-            .as_number()
-            .map(|n| n.max(0.0) as usize)
-            .unwrap_or(0);
-        let mut keys: Vec<NanBox> = Vec::with_capacity(len);
+        // LengthOfArrayLike: ToLength(? Get(result, "length")). The length is
+        // the trap's to choose, so it sizes nothing up front (a reservation
+        // of `2**40` entries aborts), and a list past the engine's array cap
+        // is a RangeError rather than an unbounded build.
+        let len_val = self.read_member(rh, "length")?;
+        let len_num = self.coerce_to_number(len_val)?;
+        let raw = self.realm.to_number(len_num);
+        let len = if raw.is_nan() || raw <= 0.0 {
+            0
+        } else {
+            raw.min(9_007_199_254_740_991.0) as usize
+        };
+        if len > self.realm.limits.max_array_len {
+            let m = self.new_str("proxy 'ownKeys' trap result is too long");
+            return Err(ExecError::Throw(self.make_error(N_RANGE_ERROR, Some(m))));
+        }
+        let mut keys: Vec<NanBox> = Vec::with_capacity(len.min(1 << 16));
         let mut seen_strs: alloc::collections::BTreeSet<String> =
             alloc::collections::BTreeSet::new();
         let mut seen_syms: alloc::collections::BTreeSet<u64> = alloc::collections::BTreeSet::new();

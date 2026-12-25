@@ -14022,3 +14022,22 @@ fn bigint_mul_past_the_size_limit_throws() {
         "1219326311370217952237463801111263526900"
     );
 }
+
+/// A proxy `ownKeys` trap's result `length` sizes nothing up front: a huge
+/// one is a `RangeError`, not a capacity-overflow abort.
+#[test]
+fn proxy_own_keys_huge_length_throws() {
+    assert_eq!(
+        run(
+            "try { Reflect.ownKeys(new Proxy({}, { ownKeys() { return { length: 2 ** 40 }; } })); 'noThrow' } catch (e) { e.constructor.name }"
+        ),
+        "RangeError"
+    );
+    // ToLength of the length: a numeric string counts.
+    assert_eq!(
+        run(
+            "Reflect.ownKeys(new Proxy({}, { ownKeys() { return { length: '2', 0: 'a', 1: 'b' }; } })).join()"
+        ),
+        "a,b"
+    );
+}
