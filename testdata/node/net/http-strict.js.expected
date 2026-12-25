@@ -1,0 +1,90 @@
+server parser
+ bare LF everywhere
+  clientError HPE_INVALID_VERSION Expected CRLF after version
+  -> "HTTP/1.1 400 Bad Request | "
+ bare LF after request line
+  clientError HPE_INVALID_VERSION Expected CRLF after version
+  -> "HTTP/1.1 400 Bad Request | "
+ bare LF after header
+  clientError HPE_CR_EXPECTED Missing expected CR after header value
+  -> "HTTP/1.1 400 Bad Request | "
+ bare LF ending head
+  clientError HPE_INVALID_HEADER_TOKEN Invalid header field char
+  -> "HTTP/1.1 400 Bad Request | "
+ lone CR in value
+  clientError HPE_LF_EXPECTED Missing expected LF after header value
+  -> "HTTP/1.1 400 Bad Request | "
+ TE with CL
+  clientError HPE_INVALID_TRANSFER_ENCODING Transfer-Encoding can't be present with Content-Length
+  -> "HTTP/1.1 400 Bad Request | "
+ obs-fold
+  clientError HPE_INVALID_HEADER_TOKEN Unexpected whitespace after header value
+  -> "HTTP/1.1 400 Bad Request | "
+ NUL in value
+  clientError HPE_INVALID_HEADER_TOKEN Invalid header value char
+  -> "HTTP/1.1 400 Bad Request | "
+ CTL in value
+  clientError HPE_INVALID_HEADER_TOKEN Invalid header value char
+  -> "HTTP/1.1 400 Bad Request | "
+ DEL in value
+  clientError HPE_INVALID_HEADER_TOKEN Invalid header value char
+  -> "HTTP/1.1 400 Bad Request | "
+ latin1 in value
+  -> "HTTP/1.1 200 OK | ok 0 \"aÃ©b\" {}"
+ tab in value
+  -> "HTTP/1.1 200 OK | ok 0 \"a\\tb\" {}"
+ leading CRLF
+  -> "HTTP/1.1 200 OK | ok 0 undefined {}"
+ chunk size with leading zeros
+  -> "HTTP/1.1 200 OK | ok 1 undefined {}"
+ chunk size overflow
+  clientError HPE_INVALID_CHUNK_SIZE Chunk size overflow
+  -> "HTTP/1.1 400 Bad Request | "
+ chunk size bare LF
+  clientError HPE_CR_EXPECTED Missing expected CR after chunk size
+  -> "HTTP/1.1 400 Bad Request | "
+ chunk data bare LF
+  clientError HPE_CR_EXPECTED Missing expected CR after chunk data
+  -> "HTTP/1.1 400 Bad Request | "
+ chunk end garbage
+  clientError HPE_STRICT Expected LF after chunk data
+  -> "HTTP/1.1 400 Bad Request | "
+ trailers
+  -> "HTTP/1.1 200 OK | ok 1 undefined {\"x-t\":\"1\",\"x-u\":\"2\"}"
+ trailer bare LF
+  clientError HPE_CR_EXPECTED Missing expected CR after header value
+  -> "HTTP/1.1 400 Bad Request | "
+ trailers end bare LF
+  clientError HPE_INVALID_HEADER_TOKEN Invalid header field char
+  -> "HTTP/1.1 400 Bad Request | "
+ CTL in trailer
+  clientError HPE_INVALID_HEADER_TOKEN Invalid header value char
+  -> "HTTP/1.1 400 Bad Request | "
+ oversized trailers
+  clientError HPE_HEADER_OVERFLOW Header overflow
+  -> "HTTP/1.1 400 Bad Request | "
+client parser
+  well-formed: ok 200 "OK" undefined hi {}
+  chunked with trailer: ok 200 "OK" undefined hi {"x-t":"1"}
+  no reason phrase: ok 200 "" undefined hi {}
+  bare LF everywhere: error HPE_CR_EXPECTED Parse Error: Missing expected CR after response line
+  bare LF after header: error HPE_CR_EXPECTED Parse Error: Missing expected CR after header value
+  TE with CL: error HPE_INVALID_TRANSFER_ENCODING Parse Error: Transfer-Encoding can't be present with Content-Length
+  obs-fold: error HPE_INVALID_HEADER_TOKEN Parse Error: Unexpected whitespace after header value
+  CTL in value: error HPE_INVALID_HEADER_TOKEN Parse Error: Invalid header value char
+  chunk size bare LF: error HPE_CR_EXPECTED Parse Error: Missing expected CR after chunk size
+outgoing request path
+  "/čĊX-Injected: 1": TypeError ERR_UNESCAPED_CHARACTERS Request path contains unescaped characters
+  "/a b": TypeError ERR_UNESCAPED_CHARACTERS Request path contains unescaped characters
+  "/Ā": TypeError ERR_UNESCAPED_CHARACTERS Request path contains unescaped characters
+  "/café": no throw
+  "/ok?x=1": no throw
+status line and early hints
+  statusMessage CRLF: TypeError ERR_INVALID_CHAR Invalid character in statusMessage
+  statusMessage property LF: TypeError ERR_INVALID_CHAR Invalid character in statusMessage
+  statusMessage latin1: no throw
+  status 200 "Fineé" undefined
+  hint value CRLF: TypeError ERR_INVALID_CHAR Invalid character in header content ["x-a"]
+  hint link CRLF: TypeError ERR_INVALID_ARG_VALUE The argument 'hints' must be an array or string of format "</styles.css>; rel=preload; as=style". Received '</a.css>; rel=preload\r\nSet-Cookie: x=1'
+  hint bad name: TypeError ERR_INVALID_HTTP_TOKEN Header name must be a valid HTTP token ["x a"]
+  hints 200 undefined

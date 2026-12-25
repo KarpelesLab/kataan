@@ -93,6 +93,16 @@ fn http_server_and_client() {
     assert_eq!(run("http.js"), expected("http.js"));
 }
 
+/// HTTP/1.1 framing and injection guards (llhttp's strict mode, on the
+/// server and the client parser): bare LF / lone CR, Transfer-Encoding with
+/// Content-Length, obs-fold, control characters in values, chunk-size
+/// overflow, bounded trailers and chunk ends; request paths past U+00FF,
+/// CR / LF in a statusMessage or in early hints.
+#[test]
+fn http_strict_parsing_and_injection_guards() {
+    assert_eq!(run("http-strict.js"), expected("http-strict.js"));
+}
+
 /// The diagnostics channels node:http and node:net publish to (client
 /// request created / start / error, response finish; server request start,
 /// response created / finish; `net.client.socket` / `net.server.socket`;

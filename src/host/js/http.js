@@ -130,16 +130,51 @@ Parser.prototype.fail = function (code, msg) {
   this.state = "dead";
   if (this.onError) this.onError(parseError(code, msg));
 };
-// Index of the end of the header block in `b` (after the blank line), or -1.
-function headEnd(b) {
-  for (var i = 0; i + 1 < b.length; i++) {
-    if (b[i] === 10) {
-      if (b[i + 1] === 10) return i + 2;
-      if (b[i + 1] === 13 && i + 2 < b.length && b[i + 2] === 10) return i + 3;
+// Scans a CRLF-terminated block of lines in `b` (a message head when
+// `head`, else a trailer section) up to and including its blank line, as
+// llhttp does in its strict default: every line ends in CRLF (a bare LF or a
+// lone CR is a parse error). Returns the end index, -1 when more input is
+// needed, or -2 after failing the parser.
+Parser.prototype.scanBlock = function (b, head) {
+  var start = 0, line = 0;
+  for (var i = 0; i < b.length; i++) {
+    var c = b[i];
+    if (c === 13) {
+      if (i + 1 >= b.length) return -1;
+      if (b[i + 1] !== 10) { this.fail("HPE_LF_EXPECTED", "Missing expected LF after header value"); return -2; }
+      if (i === start && (line > 0 || !head)) return i + 2;
+      i++;
+      start = i + 1;
+      line++;
+    } else if (c === 10) {
+      if (i === start && (line > 0 || !head)) this.fail("HPE_INVALID_HEADER_TOKEN", "Invalid header field char");
+      else if (head && line === 0) {
+        if (this.kind === "request") this.fail("HPE_INVALID_VERSION", "Expected CRLF after version");
+        else this.fail("HPE_CR_EXPECTED", "Missing expected CR after response line");
+      } else this.fail("HPE_CR_EXPECTED", "Missing expected CR after header value");
+      return -2;
     }
   }
   return -1;
-}
+};
+// Parses header (or trailer) lines into `raw` (name, value pairs); false
+// after failing the parser. No obs-fold, a token for a name, and no control
+// characters but HTAB in a value (llhttp's strict rules).
+Parser.prototype.headerLines = function (lines, raw) {
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i];
+    if (line[0] === " " || line[0] === "\t") {
+      this.fail("HPE_INVALID_HEADER_TOKEN", raw.length ? "Unexpected whitespace after header value" : "Invalid header field char");
+      return false;
+    }
+    var c = line.indexOf(":");
+    if (c <= 0 || !TOKEN.test(line.slice(0, c))) { this.fail("HPE_INVALID_HEADER_TOKEN", "Invalid header token"); return false; }
+    var v = line.slice(c + 1).replace(/^[ \t]+|[ \t]+$/g, "");
+    if (BAD_VALUE.test(v)) { this.fail("HPE_INVALID_HEADER_TOKEN", "Invalid header value char"); return false; }
+    raw.push(line.slice(0, c), v);
+  }
+  return true;
+};
 function lineEnd(b, from) {
   for (var i = from; i < b.length; i++) if (b[i] === 10) return i;
   return -1;
@@ -164,7 +199,8 @@ Parser.prototype.step = function () {
         this.begun = true;
         if (this.onBegin) this.onBegin();
       }
-      var end = headEnd(b);
+      var end = this.scanBlock(b, true);
+      if (end === -2) return false;
       if (end < 0) {
         if (b.length > MAX_HEADER_SIZE) this.fail("HPE_HEADER_OVERFLOW", "Header overflow");
         return false;
@@ -194,11 +230,16 @@ Parser.prototype.step = function () {
         if (b.length > 1024) this.fail("HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size");
         return false;
       }
-      var line = b.subarray(0, i).toString("latin1").replace(/\r$/, "");
+      if (i === 0 || b[i - 1] !== 13) { this.fail("HPE_CR_EXPECTED", "Missing expected CR after chunk size"); return false; }
+      var line = b.subarray(0, i - 1).toString("latin1");
+      if (/[\x00-\x08\x0a-\x1f\x7f]/.test(line)) { this.fail("HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size"); return false; }
       var semi = line.indexOf(";");
-      var hex = (semi >= 0 ? line.slice(0, semi) : line).trim();
+      var hex = (semi >= 0 ? line.slice(0, semi) : line).replace(/[ \t]+$/, "");
       if (!/^[0-9a-fA-F]+$/.test(hex)) { this.fail("HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size"); return false; }
-      this.left = parseInt(hex, 16);
+      // (A size past 64 bits overflows in llhttp; here past 2^53 too.)
+      var digits = hex.replace(/^0+/, "");
+      this.left = digits ? parseInt(digits, 16) : 0;
+      if (digits.length > 16 || this.left > Number.MAX_SAFE_INTEGER) { this.fail("HPE_INVALID_CHUNK_SIZE", "Chunk size overflow"); return false; }
       this.buf = b.subarray(i + 1);
       this.state = this.left === 0 ? "trailers" : "chunk-data";
       return true;
@@ -213,29 +254,36 @@ Parser.prototype.step = function () {
       return true;
     }
     case "chunk-end": {
-      i = lineEnd(b, 0);
-      if (i < 0) return false;
-      if (i > 1 || (i === 1 && b[0] !== 13)) { this.fail("HPE_STRICT", "Expected CRLF after chunk"); return false; }
-      this.buf = b.subarray(i + 1);
+      // (Exactly CRLF: never more than one byte is held waiting for it.)
+      if (b[0] === 10) { this.fail("HPE_CR_EXPECTED", "Missing expected CR after chunk data"); return false; }
+      if (b[0] !== 13) { this.fail("HPE_STRICT", "Expected LF after chunk data"); return false; }
+      if (b.length < 2) return false;
+      if (b[1] !== 10) { this.fail("HPE_STRICT", "Expected LF after chunk data"); return false; }
+      this.buf = b.subarray(2);
       this.state = "chunk-size";
       return true;
     }
     case "trailers": {
-      i = lineEnd(b, 0);
-      if (i < 0) return false;
-      var t = b.subarray(0, i).toString("latin1").replace(/\r$/, "");
-      this.buf = b.subarray(i + 1);
-      if (t === "") { this.done(); return true; }
-      var c = t.indexOf(":");
-      if (c > 0) this.trailers.push(t.slice(0, c).trim(), t.slice(c + 1).trim());
+      // (The trailer section as a whole, held to the head's size limit.)
+      i = this.scanBlock(b, false);
+      if (i === -2) return false;
+      if (i < 0 || i > MAX_HEADER_SIZE + 4) {
+        if (i >= 0 || b.length > MAX_HEADER_SIZE) this.fail("HPE_HEADER_OVERFLOW", "Header overflow");
+        return false;
+      }
+      var tl = b.subarray(0, i).toString("latin1").split("\r\n");
+      tl.length -= 2;
+      this.buf = b.subarray(i);
+      if (!this.headerLines(tl, this.trailers)) return false;
+      this.done();
       return true;
     }
   }
   return false;
 };
 Parser.prototype.head = function (text) {
-  var lines = text.split(/\r?\n/);
-  while (lines.length && lines[lines.length - 1] === "") lines.pop();
+  var lines = text.split("\r\n");
+  lines.length -= 2;
   var first = lines.shift() || "";
   var info = { rawHeaders: [], major: 1, minor: 1 };
   var m;
@@ -259,16 +307,7 @@ Parser.prototype.head = function (text) {
     info.statusMessage = m[4] || "";
   }
   var raw = info.rawHeaders;
-  for (var i = 0; i < lines.length; i++) {
-    var line = lines[i];
-    if ((line[0] === " " || line[0] === "\t") && raw.length) {
-      raw[raw.length - 1] += " " + line.trim();
-      continue;
-    }
-    var c = line.indexOf(":");
-    if (c <= 0 || !TOKEN.test(line.slice(0, c))) { this.fail("HPE_INVALID_HEADER_TOKEN", "Invalid header token"); return; }
-    raw.push(line.slice(0, c), line.slice(c + 1).trim());
-  }
+  if (!this.headerLines(lines, raw)) return;
   // Framing.
   var te = null, cl = null, conn = "", upgrade = false;
   for (var j = 0; j < raw.length; j += 2) {
@@ -279,6 +318,10 @@ Parser.prototype.head = function (text) {
       cl = +v;
     } else if (k === "connection") conn += "," + v.toLowerCase();
     else if (k === "upgrade") upgrade = true;
+  }
+  if (te !== null && cl !== null) {
+    this.fail("HPE_INVALID_TRANSFER_ENCODING", "Transfer-Encoding can't be present with Content-Length");
+    return;
   }
   var chunked = te !== null && /(^|,)\s*chunked\s*$/i.test(te);
   var tokens = conn.split(",").map(function (s) { return s.trim(); });
@@ -779,6 +822,9 @@ ServerResponse.prototype.writeHead = function writeHead(statusCode, reason, head
   this.statusCode = statusCode;
   if (reason !== undefined) this.statusMessage = reason;
   else if (!this.statusMessage) this.statusMessage = STATUS_CODES[statusCode] || "unknown";
+  if (BAD_VALUE.test(String(this.statusMessage))) {
+    throw codeError(TypeError, "Invalid character in statusMessage", "ERR_INVALID_CHAR");
+  }
   var extra = null;
   if (headers) {
     if (Array.isArray(headers)) {
@@ -804,11 +850,26 @@ ServerResponse.prototype.writeContinue = function writeContinue(cb) {
 ServerResponse.prototype.writeProcessing = function writeProcessing(cb) {
   this._writeRaw("HTTP/1.1 102 Processing" + CRLF + CRLF, "latin1", cb);
 };
+// An early hint's `link`: a string, or an array of them, each of the
+// `<uri>; param=value` form (Node's validateLinkHeaderValue).
+var LINK_VALUE = /^(?:<[^>]*>)(?:\s*;\s*[^;"\s]+(?:=(")?[^;"\s]*\1)?)*$/;
+function linkHeaderValue(v) {
+  var list = typeof v === "string" ? [v] : Array.isArray(v) ? v : null;
+  for (var i = 0; list && i < list.length; i++) if (typeof list[i] !== "string" || !LINK_VALUE.test(list[i])) list = null;
+  if (list === null) {
+    var shown;
+    try { shown = lib.util.inspect(v); } catch (e) { shown = String(v); }
+    throw codeError(TypeError, "The argument 'hints' must be an array or string of format \"</styles.css>; rel=preload; as=style\". Received " + shown, "ERR_INVALID_ARG_VALUE");
+  }
+  return list.join(", ");
+}
 ServerResponse.prototype.writeEarlyHints = function writeEarlyHints(hints, cb) {
   var text = "HTTP/1.1 103 Early Hints" + CRLF;
   for (var k in hints) {
     var v = hints[k];
-    if (k === "link" && Array.isArray(v)) v = v.join(", ");
+    if (k === "link") v = linkHeaderValue(v);
+    validateHeaderName(k);
+    validateHeaderValue(k, v);
     text += k + ": " + v + CRLF;
   }
   this._writeRaw(text + CRLF, "latin1", cb);
@@ -1355,7 +1416,9 @@ function ClientRequest(input, options, cb) {
   }
   this.method = method = method.toUpperCase();
   var path = options.path === undefined || options.path === null ? "/" : String(options.path);
-  if (/[\u0000- ]/.test(path)) {
+  // (Node's rule: the head is written as latin1, so anything outside
+  // U+0021..U+00FF, a char whose low byte is CR or LF included, is refused.)
+  if (/[^\u0021-\u00ff]/.test(path)) {
     throw codeError(TypeError, "Request path contains unescaped characters", "ERR_UNESCAPED_CHARACTERS");
   }
   this.path = path;
