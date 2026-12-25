@@ -460,3 +460,54 @@ fn collection_inline_paths() {
     let want = "15|7998000|44850|0|3|3999||7|6000|1667|999001|1,2,4,5,7,8|1854|3000|1500|true|true|true|false|true|true|false|6000|2143|2715|3000|4214357|true|false|1000|249500||false|500|500|100\n";
     same_everywhere(source, want);
 }
+
+/// Binding cells made, read and written inline: a closure over each
+/// iteration's fresh `let`, captured variables written with Numbers,
+/// Strings and objects (old cells given young values across many
+/// collections: the write barrier), a captured parameter's cell, loop
+/// bindings mutated by their closures, and a TDZ read.
+#[test]
+fn binding_cells() {
+    let source = r#"
+    const log = [];
+    // A closure over a fresh `let` per iteration, read later.
+    function makeAll(n) { const fs = []; for (let i = 0; i < n; i++) fs.push(() => i); return fs; }
+    const fs = makeAll(3000);
+    let fsum = 0;
+    for (const f of fs) fsum += f();
+    log.push(fsum, fs[17](), fs[2999]());
+    // Captured variables written in the loop and by the closures: Numbers, Strings, objects (the write barrier).
+    function counter() { let n = 0, last = null, s = ''; return { inc(o) { n++; last = o; s = 'x' + n; return n; }, get() { return [n, last && last.k, s]; } }; }
+    const c = counter();
+    for (let i = 0; i < 5000; i++) c.inc({ k: i });
+    log.push(c.get().join());
+    // Old boxes given young objects across many collections.
+    const keep = [];
+    for (let i = 0; i < 50; i++) { let v = { i }; keep.push({ set(x) { v = x; }, get() { return v; } }); }
+    let junk = [];
+    for (let r = 0; r < 200; r++) { for (const k of keep) k.set({ r, pad: [r, r + 1] }); junk.push(new Array(50).fill(r)); if (junk.length > 20) junk = []; }
+    let ks = 0;
+    for (const k of keep) ks += k.get().r + k.get().pad[1];
+    log.push(ks);
+    // A captured parameter (its cell made per call), written and read.
+    function param(a) { const g = () => a; for (let i = 0; i < 100; i++) a = a + i; return g(); }
+    let ps = 0;
+    for (let i = 0; i < 2000; i++) ps += param(i);
+    log.push(ps);
+    // Loop bindings captured and mutated by their closures, `const` in loops, TDZ.
+    const incs = [];
+    for (let i = 0; i < 1000; i++) { let j = i; incs.push(() => ++j); }
+    let is = 0;
+    for (const f of incs) { f(); is += f(); }
+    log.push(is);
+    let tdz = 'none';
+    try { (function () { const f = () => late; f(); let late = 1; })(); } catch (e) { tdz = e.constructor.name; }
+    log.push(tdz);
+    let cs = 0;
+    for (let i = 0; i < 3000; i++) { const k = i * 2; const f = function () { return k; }; cs += f(); }
+    log.push(cs);
+    console.log(log.join('|'));
+"#;
+    let want = "4498500|17|2999|5000,4999,x5000|19950|11899000|501500|ReferenceError|8997000\n";
+    same_everywhere(source, want);
+}

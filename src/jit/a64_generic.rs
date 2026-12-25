@@ -12,7 +12,9 @@
 //! describes: a property read's monomorphic hit through its site's inline
 //! cache, a global binding through a cached address checked against the
 //! global binding epoch, a plain array's present element and `.length`, a
-//! captured variable's box, and a method call's lookup through its site's
+//! captured variable's box (made from the heap's free list, read, and
+//! written when the write barrier has nothing to do), and a method call's
+//! lookup through its site's
 //! chain cache (`MethodSite`) followed by the native call sequence, a
 //! closure that needs nothing but its cell (from the heap's free list, as
 //! the x86-64 tier's `p_alloc_closure`), and a plain array's `push(x)` /
@@ -2365,6 +2367,83 @@ pub(crate) fn compile(
                 a.cmp(0, 9);
                 a.b_cond(Cond::Eq, thrown);
                 a.str(0, REGS, slot(dst));
+                a.bind(done);
+            }
+            Op::NewBox { dst } => {
+                // A captured variable's binding cell, from the heap's free
+                // list when no incremental marking runs: exactly
+                // `Heap::alloc`'s free-list path over
+                // `Cell::Box(undefined)` (the x86-64 tier's `p_alloc_box`);
+                // else the interpreter's op.
+                let slow = a.new_label();
+                let done = a.new_label();
+                a.ldr(11, CTX, i64::from(l.realm));
+                a.ldrb(10, 11, i64::from(l.marking));
+                a.cbnz(10, slow);
+                // The free list's last slot: x2 = its index, x14 = it.
+                a.ldr(12, 11, i64::from(l.free_len));
+                a.cbz(12, slow);
+                a.sub_imm(12, 12, 1);
+                a.ldr(13, 11, i64::from(l.free_ptr));
+                a.add_shifted(13, 13, 12, Shift::Lsl, 2);
+                a.ldr_w(2, 13, 0);
+                a.str(12, 11, i64::from(l.free_len));
+                a.ldr(12, 11, i64::from(l.heap_allocs));
+                a.add_imm(12, 12, 1);
+                a.str(12, 11, i64::from(l.heap_allocs));
+                a.ldr(12, 11, i64::from(l.heap_ptr));
+                a.mov_imm(13, l.stride as u64);
+                a.mul(14, 2, 13);
+                a.add(14, 14, 12);
+                // `Cell::Box(undefined)`.
+                a.mov_imm(10, u64::from(l.box_disc));
+                a.strb(10, 14, i64::from(l.off_cell_tag));
+                a.mov_imm(10, NanBox::undefined().to_bits());
+                a.str(10, 14, i64::from(l.off_box_val));
+                // The slot: its generation stays; age 0, occupied.
+                a.strb(super::a64::ZR, 14, i64::from(l.off_slot_age));
+                a.mov_imm(10, u64::from(l.slot_occupied));
+                a.strb(10, 14, i64::from(l.off_slot_occ));
+                // NanBox::handle(generation << 32 | index).
+                a.ldrh(10, 14, i64::from(l.off_slot_gen));
+                a.mov_imm(0, NanBox::handle(0).to_bits());
+                a.orr(0, 0, 2);
+                a.add_shifted(0, 0, 10, Shift::Lsl, 32);
+                a.str(0, REGS, slot(dst));
+                a.b(done);
+                a.bind(slow);
+                exec_op(&mut a, pc);
+                a.bind(done);
+            }
+            Op::CellSet { cell, src } => {
+                // A `Cell::Box`'s value, or a one-element array cell's
+                // present element, overwritten in place when the write
+                // barrier has nothing to do for it (as `vm_cell_set` and
+                // the x86-64 tier's inline store); anything else is the
+                // interpreter's op.
+                let miss = a.new_label();
+                let done = a.new_label();
+                let not_box = a.new_label();
+                a.ldr(9, REGS, slot(cell));
+                walk(&mut a, miss);
+                a.ldr(8, REGS, slot(src));
+                super::a64_coll::barrier(&mut a, l, (8, 14), miss);
+                a.ldrb(10, 14, i64::from(l.off_cell_tag));
+                a.cmp_imm(10, i64::from(l.box_disc));
+                a.b_cond(Cond::Ne, not_box);
+                a.str(8, 14, i64::from(l.off_box_val));
+                a.b(done);
+                a.bind(not_box);
+                array(&mut a, miss);
+                a.cbz(12, miss);
+                a.ldr(0, 13, 0);
+                a.mov_imm(10, hole_bits);
+                a.cmp(0, 10);
+                a.b_cond(Cond::Eq, miss);
+                a.str(8, 13, 0);
+                a.b(done);
+                a.bind(miss);
+                exec_op(&mut a, pc);
                 a.bind(done);
             }
             Op::CellGet { dst, cell } => {
