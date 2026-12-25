@@ -5056,6 +5056,45 @@ x86-64-only: the direct static built-ins (`direct_call`: `Array.isArray`,
 built-ins' direct run (`array_hof`), the `for-in` `hasOwnProperty` memo,
 and the numeric tier's speculative loop versions around `Math.f`.
 
+**aarch64 higher-order and static built-ins, `for-in` (2026-12-26):**
+three of the four items left open above are done on aarch64. `a.map(f)`,
+`forEach`, `filter`, `some`, `every`, the `find` family, `reduce`,
+`reduceRight`, `flatMap` and `sort` on a plain array under the site's
+proof of the built-in go straight to `jit_helper_hof_call`
+(`array_hof::run`), past the general call's lookup. The static built-ins
+x86-64's `direct_call` serves (`Array.isArray`, the `Number` predicates,
+`Object.hasOwn`, `o.hasOwnProperty`, `String.fromCharCode`,
+`Object.getPrototypeOf`, `Object.is`) are computed in place or by their
+pure helpers under the same memos (`src/jit/a64_direct.rs`), and a
+`GetMethod` whose receiver the chain cache turns away reads a built-in
+function's own method from its site's `NativeOwn` memo. A hosted `for-in`
+(`src/jit/a64_forin.rs`) takes its `EnumKeys` through its `ForInSite`,
+reads its keys from the key table, makes its liveness check inline and
+serves the body's `o[k]` and `o.hasOwnProperty(k)` from that check's memo
+(four frame words, the object's emptied after every call; the object and
+key words hold the bitwise NOT of their values, so an empty word is no
+value's). Fixed alongside, on both backends: an empty direct proof
+(`NativeOwn::direct`) was `0`, the Number `+0`'s bits, so `Array.isArray =
+0` followed by a prototype change made `Array.isArray([])` return `true`
+under the JIT; it is now `u64::MAX`. Per iteration (qemu, collector
+excluded): `a.forEach(f)` over three elements 2,312 → 2,055,
+`map`/`filter`/`reduce`/`some` 10,429 → 9,378, four static built-ins 2,700
+→ 695, `for (k in o) if (o.hasOwnProperty(k)) s += o[k]` over four keys
+7,431 → 1,284; `bench/js` 39.388G → 39.388G instructions (+0.002%; none of
+its programs runs these paths; every program within ±0.1%). (The 38.58G
+above undercounted nbody_like, 9.22G rather than 10.02G: a counting run's
+binary was overwritten while it ran.) Still x86-64-only: the numeric tier
+(`src/jit/numeric.rs` and `numeric/`, ~18.8k lines: type inference, loop
+register promotion, speculative loop versions with entry-proved `Math.f`,
+int32 versions). On x86-64 it is most of nbody_like: 0.93G instructions
+(callgrind), 2.52G with every region's speculative version dropped, 3.28G
+with no regions at all. An aarch64 port would reuse its planning over the
+bytecode and the lowered ops (`infer`, `plan_regions_sa`, `plan_spec_sa`,
+`plan_math_proofs`) and needs an aarch64 `NumGen` emitter: proven-Number
+arithmetic without guards first, then promotion to `d8..d15` with flushes
+around calls, then the speculative versions and their leaves to the plain
+copy.
+
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
 Four O(subject) costs on matches that should be O(1) are fixed: the scan retried
