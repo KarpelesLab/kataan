@@ -1,9 +1,9 @@
 //! Differential tests of the generic tier's fast paths for method calls,
 //! closure creation, array `push`/`pop`/`shift`/elements/`length`, `Map`/`Set`
 //! and string methods, `Math` functions, the array higher-order and static
-//! built-ins, `for-in` loops (their key lists, `o[k]` and `hasOwnProperty`)
-//! (the aarch64 baseline body's inline paths, and the x86-64
-//! tier's): each program prints what node prints, under the interpreter
+//! built-ins, `for-in` loops (their key lists, `o[k]`, `hasOwnProperty` and
+//! `hasOwnProperty.call`) (the aarch64 baseline body's inline paths, and the
+//! x86-64 tier's): each program prints what node prints, under the interpreter
 //! (`KATAAN_JIT=0`), the default tiering, an eager JIT, an eager JIT taking
 //! forced deoptimization exits, and with frequent verified collections.
 //! Every program warms its fast path first, then hits the cases that must
@@ -1714,5 +1714,100 @@ log.push(mx);
 console.log(log.join('|'));
 "#;
     let want = "a0b2c3,a4b2c3,a0b2c3,a4b2c3d4,a5b2c3,a0b2c3,a1c3,a4b2c3d4,a4b2c3d4,a5b2c3,bBc3aA,a0b2c3,a4b2c3d4,|ababz|x1pa1,x1pa1,x1pa1,x1pa1pbb,x1pa2,x1pa1pbb,x7pa1pbb,x1pa1pbbpzZ,x1pa1pbbpzZ,x1pa1pzZ,|m1n2/a1b2/a1b2/a1gG/b2a1/a1b2k4848k4949/m1n2/a1b2/a1b2/a1gG/b2a1/a1b2k4848k4949/|a101120x1y,a2q100120x1y,a301120x1y,\n";
+    same_everywhere(source, want);
+}
+
+/// `Object.prototype.hasOwnProperty.call(o, k)` and `has.call(o, k)`
+/// (the method read into a variable) in compiled `for-in` loops: objects
+/// of a few layouts, inherited keys; keys deleted and added by the body;
+/// `hasOwnProperty` replaced on `Object.prototype` and restored;
+/// `Function.prototype.call` replaced and restored, an own `call` on the
+/// function added and deleted; the variable rebound to another function;
+/// another object tested with the loop's key; a proxy, a null-prototype
+/// object, arrays, strings, String objects, primitives, `null` and
+/// `undefined` receivers.
+#[test]
+fn for_in_has_own_call() {
+    let source = r#"
+const log = [];
+// `Object.prototype.hasOwnProperty.call(o, k)` and the method read once into a variable, in a for-in.
+const has = Object.prototype.hasOwnProperty;
+function own1(o) { let s = ''; for (const k in o) s += k + (Object.prototype.hasOwnProperty.call(o, k) ? 1 : 0); return s; }
+function own2(o) { let s = ''; for (const k in o) if (has.call(o, k)) s += k + o[k]; return s; }
+const pr = { inh: 1 };
+const shapes = [{ a: 1, b: 2 }, Object.assign(Object.create(pr), { x: 5 }), { p: 1, q: 2, r: 3 }];
+let w = '';
+for (let r = 0; r < 600; r++) { const s = shapes.map(own1).join() + ';' + shapes.map(own2).join(); if (r === 599) w = s; }
+log.push(w);
+// Keys deleted and added by the body before the test; an own key deleted from the prototype.
+function mut(n) {
+  let out = '';
+  for (let r = 0; r < n; r++) {
+    const o = Object.assign(Object.create({ pk: 0 }), { a: 1, b: 2, c: 3 });
+    let s = '';
+    for (const k in o) {
+      if (k === 'a') { delete o.b; o.d = 4; }
+      if (k === 'c') { o.pk = 'own'; }
+      s += k + (has.call(o, k) ? 'y' : 'n') + (Object.prototype.hasOwnProperty.call(o, k) ? 'Y' : 'N');
+    }
+    if (r === n - 1) out = s;
+  }
+  return out;
+}
+log.push(mut(400));
+// hasOwnProperty replaced on Object.prototype (the variable keeps the original), then restored.
+const orig = Object.prototype.hasOwnProperty;
+let rep = '';
+for (let r = 0; r < 600; r++) {
+  if (r === 200) Object.prototype.hasOwnProperty = function (k) { return 'P' + k; };
+  if (r === 400) Object.prototype.hasOwnProperty = orig;
+  const o = { a: 1, b: 2 };
+  let s = '';
+  for (const k in o) s += Object.prototype.hasOwnProperty.call(o, k) + ':' + has.call(o, k) + ',';
+  if (r === 199 || r === 200 || r === 399 || r === 400) rep += s + '|';
+}
+log.push(rep);
+// `.call` replaced on Function.prototype mid-run, an own `call` on the function, then both restored.
+const fcall = Function.prototype.call;
+let fc = '';
+for (let r = 0; r < 700; r++) {
+  if (r === 200) Function.prototype.call = function (t, k) { return 'C' + k; };
+  if (r === 300) Function.prototype.call = fcall;
+  if (r === 400) has.call = function (t, k) { return 'own' + k; };
+  if (r === 500) delete has.call;
+  const o = { a: 1 };
+  let s = '';
+  for (const k in o) s += String(has.call(o, k)) + String(Object.prototype.hasOwnProperty.call(o, k));
+  if (r % 100 === 0 || r === 199 || r === 299 || r === 399 || r === 499) fc += s + ',';
+}
+log.push(fc);
+// The variable rebound to another function mid-loop; another object (not the loop's) tested.
+let hv = has;
+let rb = '';
+for (let r = 0; r < 300; r++) {
+  if (r === 150) hv = function (k) { return 'f' + this.a + k; };
+  if (r === 250) hv = has;
+  const o = { a: 1, b: 2 };
+  const o2 = { b: 3 };
+  let s = '';
+  for (const k in o) s += hv.call(o, k) + '' + has.call(o2, k) + ',';
+  if (r === 149 || r === 150 || r === 299) rb += s;
+}
+log.push(rb);
+// Proxies, null-prototype objects, arrays, strings and primitives.
+const px = new Proxy({ a: 1, b: 2 }, { getOwnPropertyDescriptor(t, k) { return k === 'a' ? undefined : Reflect.getOwnPropertyDescriptor(t, k); } });
+const np = Object.create(null); np.m = 1; np.n = 2;
+let ex = '';
+for (let r = 0; r < 300; r++) {
+  let s = '';
+  for (const v of [px, np, [7, 8], 'st', new String('S'), 5, null]) { for (const k in v) s += k + (has.call(v, k) ? 1 : 0) + (Object.prototype.hasOwnProperty.call(v, k) ? 1 : 0); s += '/'; }
+  if (r === 299) ex = s;
+}
+let th = '';
+for (const v of [null, undefined]) { try { has.call(v, 'x'); } catch (e) { th += e.constructor.name; } }
+log.push(ex, th);
+console.log(log.join('|'));
+"#;
+    let want = "a1b1,x1inh0,p1q1r1;a1b2,x5,p1q2r3|ayYcyYpkyY|true:true,true:true,|Pa:true,Pb:true,|Pa:true,Pb:true,|true:true,true:true,||truetrue,truetrue,truetrue,CaCa,CaCa,truetrue,truetrue,ownaowna,ownaowna,truetrue,truetrue,|truefalse,truetrue,f1afalse,f1btrue,truefalse,truetrue,|b11/m11n11/011111/011111/011///|TypeErrorTypeError\n";
     same_everywhere(source, want);
 }

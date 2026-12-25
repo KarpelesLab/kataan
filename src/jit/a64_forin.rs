@@ -560,3 +560,53 @@ pub(super) fn emit_has_own(
     a.call_abs(h.site_fill);
     a.bind(general);
 }
+
+/// The body's `dst = f.call(this, key)` for the memo's object (`this`)
+/// and key, at the call site `cs` (as x86-64's): `true` when the site's
+/// `FnCallMemo` proves that `f`'s `call` reaches `%Function.prototype.call%`
+/// (that very `f`, at the memo's prototype epoch, the holder's `call` slot
+/// still the intrinsic) and `f` is the built-in `hasOwnProperty`: the
+/// call is then `this.hasOwnProperty(key)`, which the liveness check
+/// answered. On to `done`; else falls through, nothing done. (The site's
+/// memo is filled by `jit_helper_call_method`, which the site passes the
+/// call site.)
+pub(super) fn emit_has_own_call(
+    a: &mut A64Assembler,
+    l: &Layout,
+    (dst, f, this, key): (Reg, Reg, Reg, Reg),
+    (m, cs): (Memo, u64),
+    done: Label,
+    walk: &dyn Fn(&mut A64Assembler, Label),
+) {
+    use super::call_seq::{CallSite, FnCallMemo};
+    let fc = core::mem::offset_of!(CallSite, fncall);
+    let at = |f: usize| i64::try_from(fc + f).unwrap_or(i64::MAX);
+    let other = a.new_label();
+    memo_hit(a, m, (this, key), other);
+    a.ldr(9, REGS, slot(f));
+    a.mov_wide(12, cs);
+    a.ldr(10, 12, at(core::mem::offset_of!(FnCallMemo, recv)));
+    a.cmp(9, 10);
+    a.b_cond(Cond::Ne, other);
+    a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+    a.ldr(10, 10, 0);
+    a.ldr(11, 12, at(core::mem::offset_of!(FnCallMemo, stamp)));
+    a.cmp(10, 11);
+    a.b_cond(Cond::Ne, other);
+    a.ldr(10, 12, at(core::mem::offset_of!(FnCallMemo, slot)));
+    a.ldr(10, 10, 0);
+    a.ldr(11, 12, at(core::mem::offset_of!(FnCallMemo, method)));
+    a.cmp(10, 11);
+    a.b_cond(Cond::Ne, other);
+    walk(a, other);
+    a.ldrb(10, 14, i64::from(l.off_cell_tag));
+    a.cmp_imm(10, i64::from(l.native_disc));
+    a.b_cond(Cond::Ne, other);
+    a.ldrh(10, 14, i64::from(l.off_native_id));
+    a.cmp_imm(10, i64::from(crate::nbexec::N_OBJ_PROTO_HASOWN));
+    a.b_cond(Cond::Ne, other);
+    a.mov_imm(0, NanBox::boolean(true).to_bits());
+    a.str(0, REGS, slot(dst));
+    a.b(done);
+    a.bind(other);
+}

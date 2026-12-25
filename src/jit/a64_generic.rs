@@ -2530,6 +2530,24 @@ pub(crate) fn compile(
                         &chain_ways,
                     );
                 }
+                if let ("call", &[this, k]) = (key.as_str(), &args[..])
+                    && let Some(lp) = sites.forin.key_loop(k)
+                {
+                    // `hasOwnProperty.call(o, k)` in a compiled `for-in`
+                    // over `o`, `k` its key: `true` when the loop's
+                    // liveness check found `k` an own data property of
+                    // this very `o` since the last call and the site's
+                    // memo proves the call `%Function.prototype.call%` of
+                    // the built-in (`a64_forin`).
+                    super::a64_forin::emit_has_own_call(
+                        &mut a,
+                        l,
+                        (dst, recv, this, k),
+                        (fi_memo(lp.site), site),
+                        after,
+                        &walk,
+                    );
+                }
                 if let Some(kind) = super::direct_call::kind_of(key, args.len()) {
                     // `Array.isArray(x)`, `Object.hasOwn(o, k)`,
                     // `o.hasOwnProperty(k)`, …: a static built-in (or that
@@ -2667,7 +2685,13 @@ pub(crate) fn compile(
                 a.mov_imm(2, n_regs as u64);
                 a.mov_wide(3, core::ptr::from_ref(op) as u64);
                 a.mov_wide(4, cache);
-                a.mov_imm(5, 0);
+                // (`f.call(…)`: with the call site, whose `FnCallMemo` the
+                // helper fills for the `hasOwnProperty.call` test above.)
+                if key == "call" {
+                    a.mov_wide(5, site);
+                } else {
+                    a.mov_imm(5, 0);
+                }
                 a.call_abs(h.call_method);
                 a.cbnz(0, thrown);
                 a.bind(after);
