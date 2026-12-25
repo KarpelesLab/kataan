@@ -154,12 +154,20 @@ impl ArtifactStore {
     /// A store backed by the directory `dir` (created if missing): artifacts
     /// persist across processes, and bytes read back are trusted per `trust`.
     ///
+    /// Whatever the directory holds is code this process will run, so it must
+    /// be private to the current user: on Unix one created here is made mode
+    /// `0700`, and an existing one must be owned by the effective user and
+    /// not writable by group or others (another user able to plant files in
+    /// it could substitute the code of any cached source).
+    ///
     /// # Errors
-    /// The directory cannot be created.
+    /// The directory cannot be created, or (Unix) it is not private to the
+    /// current user ([`std::io::ErrorKind::PermissionDenied`]).
     #[cfg(feature = "std")]
     pub fn open_dir(dir: impl Into<std::path::PathBuf>, trust: DiskTrust) -> std::io::Result<Self> {
         let dir = dir.into();
-        std::fs::create_dir_all(&dir)?;
+        private_dir::create(&dir)?;
+        private_dir::check(&dir)?;
         let mut s = Self::new();
         s.dir = Some(dir);
         s.trust = trust;
@@ -248,10 +256,14 @@ impl ArtifactStore {
             static WRITES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
             let n = WRITES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             let tmp = p.with_extension(alloc::format!("tmp{}-{n}", std::process::id()));
-            if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
-                self.stats.disk_writes += 1;
-            } else {
-                let _ = std::fs::remove_file(&tmp);
+            match private_dir::write_new(&tmp, bytes) {
+                Ok(()) if std::fs::rename(&tmp, &p).is_ok() => self.stats.disk_writes += 1,
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                // Nothing of ours to clean up: the name was taken (another
+                // writer's file, or a planted link — never written through).
+                Err(_) => {}
             }
         }
     }
@@ -416,6 +428,78 @@ impl ArtifactStore {
     }
 }
 
+/// The private-directory rules of [`ArtifactStore::open_dir`].
+#[cfg(feature = "std")]
+mod private_dir {
+    use std::io;
+    use std::path::Path;
+
+    /// Creates `dir` (and missing parents), mode `0700` on Unix.
+    pub(super) fn create(dir: &Path) -> io::Result<()> {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(dir)
+    }
+
+    /// Whether `dir` is private to the effective user (Unix: owned by it,
+    /// no group / other write bit). Elsewhere the platform's ACLs decide.
+    pub(super) fn check(dir: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::metadata(dir)?;
+            if !m.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "artifact store path is not a directory",
+                ));
+            }
+            if m.uid() != euid() || m.mode() & 0o022 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "artifact store directory is not private to the current user \
+                     (owned by another user, or group/world-writable)",
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = dir;
+        Ok(())
+    }
+
+    /// Writes `bytes` to the new file `path`: it must not exist (no
+    /// following a planted symlink, no writing into another's file), and on
+    /// Unix it is created mode `0600`.
+    pub(super) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut f = o.open(path)?;
+        if let Err(e) = f.write_all(bytes) {
+            drop(f);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// The effective user id.
+    #[cfg(unix)]
+    fn euid() -> u32 {
+        // `geteuid` cannot fail and has no preconditions; `uid_t` is a
+        // 32-bit unsigned integer on every Unix Rust supports.
+        #[allow(unsafe_code)]
+        unsafe extern "C" {
+            safe fn geteuid() -> u32;
+        }
+        geteuid()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,5 +556,57 @@ mod tests {
         );
         assert_eq!(s.stats().conversions, 1);
         assert_eq!(s.stats().compiles, 0);
+    }
+
+    #[cfg(unix)]
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(alloc::format!(
+            "kataan-store-priv-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// A directory the store creates is private (`0700`), and an existing
+    /// one writable by group or others is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_directory_must_be_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("mode").join("nested");
+        let mut s = ArtifactStore::open_dir(&dir, DiskTrust::Checksum).expect("open");
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        s.insert(1, host_tag(), b"entry");
+        let f = std::fs::metadata(s.path(1, host_tag()).unwrap()).unwrap();
+        assert_eq!(f.permissions().mode() & 0o077, 0, "entries are private");
+        for bad in [0o777, 0o770, 0o722] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(bad)).unwrap();
+            let e = ArtifactStore::open_dir(&dir, DiskTrust::Verify)
+                .err()
+                .expect("refused");
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ArtifactStore::open_dir(&dir, DiskTrust::Verify).is_ok());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A temporary file is created fresh: a symlink planted under its name is
+    /// never written through.
+    #[cfg(unix)]
+    #[test]
+    fn insert_never_writes_through_a_planted_link() {
+        let dir = scratch("link");
+        let victim = scratch("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        let _ = ArtifactStore::open_dir(&dir, DiskTrust::Checksum).expect("open");
+        let tmp = dir.join("planted");
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        assert!(private_dir::write_new(&tmp, b"clobbered").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&victim);
     }
 }

@@ -79,14 +79,31 @@ impl DirCodeCache {
     /// build identified by `build` (entries of another build never match).
     /// `KATAAN_CACHE_TRACE=1` reports each lookup on stderr.
     ///
+    /// The directory must be private to the current user (see
+    /// [`ArtifactStore::open_dir`](super::store::ArtifactStore::open_dir)):
+    /// what it holds runs as this process's code, so a directory another
+    /// user can write to is refused (callers then run without a cache).
+    /// Entries are checked by checksum only; their function bodies are still
+    /// verified as they fault in.
+    ///
     /// # Errors
-    /// The directory cannot be created.
+    /// The directory cannot be created, or is not private to the user.
     pub fn open(dir: &std::path::Path, build: u64) -> std::io::Result<Self> {
-        let store = super::store::ArtifactStore::open_dir(dir, super::store::DiskTrust::Checksum)?;
+        let trace = std::env::var_os("KATAAN_CACHE_TRACE").is_some_and(|v| v == "1");
+        let store =
+            match super::store::ArtifactStore::open_dir(dir, super::store::DiskTrust::Checksum) {
+                Ok(s) => s,
+                Err(e) => {
+                    if trace {
+                        std::eprintln!("kataan: code cache disabled ({}): {e}", dir.display());
+                    }
+                    return Err(e);
+                }
+            };
         Ok(DirCodeCache {
             store: core::cell::RefCell::new(store),
             build,
-            trace: std::env::var_os("KATAAN_CACHE_TRACE").is_some_and(|v| v == "1"),
+            trace,
         })
     }
 
