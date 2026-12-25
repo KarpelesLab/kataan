@@ -608,6 +608,11 @@ impl A64Assembler {
         self.emit(0x9340_7C00 | rn(n) | rd(d));
     }
 
+    /// `clz wd, wn`: the leading zero bits of the low 32 (`32` for zero).
+    pub(crate) fn clz_w(&mut self, d: Reg, n: Reg) {
+        self.emit(0x5AC0_1000 | rn(n) | rd(d));
+    }
+
     /// `sxtb xd, wn`: sign-extends the low 8 bits.
     pub(crate) fn sxtb(&mut self, d: Reg, n: Reg) {
         self.emit(0x9340_1C00 | rn(n) | rd(d));

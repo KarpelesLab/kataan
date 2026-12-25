@@ -1078,3 +1078,76 @@ fn array_method_reads() {
     let want = "2006999|2013017|1,1,undefined,/1,1,undefined,/own1,undefined,undefined,/proto1,ppop,pshift,/1,1,undefined,/1,1,undefined,/TypeError,TypeError,TypeError,/TypeError,TypeError,TypeError,/TypeError,TypeError,TypeError,|200,201,202,203,|300|4376750|TypeErrorTypeErrorTypeError|13000|25\n";
     same_everywhere(source, want);
 }
+
+/// `Math.f(x)` computed inline: every function warmed, then `-0`, `NaN`,
+/// `±Infinity`, halves (`Math.round(-0.5)`, `Math.round(2.5)`), the
+/// largest non-integers, subnormals and values past `2^63`; two to four
+/// arguments with `NaN` anywhere and `-0` against `+0`, `Math.imul`'s
+/// wrap-around; no arguments and more than four; non-Number arguments
+/// (converted, `valueOf` run); arguments read after the method
+/// (`CallWithMethod`); `Math.f` replaced mid-loop and restored, made a
+/// getter, replaced with `0` and deleted; another receiver with the same
+/// method names; and another realm's `Math`.
+#[test]
+fn math_functions() {
+    let source = r#"
+    const log = [];
+    const show = (v) => (Object.is(v, -0) ? '-0' : String(v));
+    // Every inline function warmed on ordinary Numbers, then the edge values: -0, NaN, ±Infinity, halves, huge, tiny.
+    const edge = [0, -0, NaN, Infinity, -Infinity, 0.5, -0.5, 1.5, 2.5, -2.5, -1.5, 0.49999999999999994, -0.49999999999999994,
+      4503599627370495.5, 4503599627370497, -4503599627370497, 1e300, -1e300, 5e-324, -5e-324, 2 ** 31, -(2 ** 31), 2 ** 32 + 5, 2 ** 63, -(2 ** 63), 2 ** 64, 3.7, -3.7, -0.3, 7];
+    function one(x) {
+      return [Math.sqrt(x), Math.abs(x), Math.floor(x), Math.ceil(x), Math.trunc(x), Math.round(x), Math.clz32(x), Math.max(x), Math.min(x)].map(show).join(' ');
+    }
+    let warm = 0;
+    for (let i = 0; i < 3000; i++) warm += one(i * 0.25 - 300).length;
+    log.push(warm);
+    for (const x of edge) log.push(one(x));
+    // Two to four arguments: NaN anywhere, -0 against +0, Infinity; imul's wrap-around and its out-of-range arguments.
+    function two(a, b) { return [Math.max(a, b), Math.min(a, b), Math.max(a, b, 1, -1), Math.min(b, a, 3), Math.imul(a, b)].map(show).join(' '); }
+    for (let i = 0; i < 3000; i++) warm += two(i, 3000 - i).length;
+    const pairs = [[0, -0], [-0, 0], [-0, -0], [NaN, 1], [1, NaN], [Infinity, -Infinity], [0xffffffff, 5], [2 ** 31, 2], [-(2 ** 31), -1], [123456789, 987654321], [2 ** 63, 3], [3.9, -2.9], [1e20, 7], [NaN, NaN]];
+    for (const [a, b] of pairs) log.push(two(a, b));
+    // No arguments, and more than four (the call's); non-Number arguments (converted, valueOf runs).
+    log.push([Math.max(), Math.min(), Math.max(1, 2, 3, 4, 5), Math.min(5, 4, 3, 2, 1), Math.round()].map(show).join(' '));
+    let calls = 0;
+    const obj = { valueOf() { calls++; return -2.5; } };
+    let conv = '';
+    for (let i = 0; i < 300; i++) { const v = i % 3 === 0 ? obj : i % 3 === 1 ? '4.5' : i; const r = [Math.round(v), Math.abs(v), Math.max(v, 1), Math.imul(v, 3)].map(show).join(','); if (i < 3) conv += r + ';'; }
+    log.push(conv, calls);
+    // Arguments read after the method (`CallWithMethod`): element reads and nested calls.
+    const xs = [-0, NaN, 2.5, -2.5, Infinity, -7.25, 0.5, -0.5];
+    let w = '';
+    for (let i = 0; i < 4000; i++) { const r = [Math.round(xs[i & 7]), Math.sqrt(xs[i & 7]), Math.max(xs[i & 7], Math.min(xs[(i + 1) & 7], 1)), Math.floor(xs[i & 7]), Math.clz32(xs[i & 7]), Math.abs(xs[i & 7])].map(show).join(','); if (i >= 3992) w += r + ';'; }
+    log.push(w);
+    // Math.f replaced mid-loop (then restored), at both kinds of site; a getter; a non-callable; another receiver with the same method names.
+    const orig = Math.sqrt, ofloor = Math.floor, ys = [1, 4, 9, 16.5];
+    let rs = 0, rw = 0;
+    for (let i = 0; i < 4000; i++) {
+      if (i === 1000) Math.sqrt = (v) => -v;
+      if (i === 1500) Math.sqrt = orig;
+      if (i === 2000) Object.defineProperty(Math, 'floor', { get() { rs += 0.5; return (v) => 100; }, configurable: true });
+      if (i === 2500) Object.defineProperty(Math, 'floor', { value: ofloor, writable: true, configurable: true });
+      rs += Math.sqrt(i) + Math.floor(i / 3);
+      rw += Math.sqrt(ys[i & 3]) + Math.floor(ys[i & 3] / 3);
+    }
+    log.push(rs, rw);
+    let nc = '';
+    Math.abs = 0;
+    for (let i = 0; i < 20; i++) { try { Math.abs(i); } catch (e) { if (i === 19) nc += e.constructor.name; } try { Math.abs(xs[i & 7]); } catch (e) { if (i === 19) nc += e.constructor.name; } }
+    delete Math.abs;
+    try { Math.abs(1); } catch (e) { nc += e.constructor.name; }
+    log.push(nc);
+    const fake = { max(a, b) { return 'fake' + a + b; }, sqrt(v) { return 'fs' + v; } };
+    let fk = '';
+    for (let i = 0; i < 300; i++) { const m = i % 2 ? fake : Math; const r = String(m.max(i, 2)) + String(m.sqrt(4)); if (i < 4) fk += r + ','; }
+    log.push(fk);
+    // Another realm's Math.
+    const vm = require('vm');
+    const cf = vm.runInContext("(function (n) { let s = 0; for (let i = 0; i < n; i++) s += Math.sqrt(i) + Math.max(i, 5) + Math.round(i / 2); return s; })", vm.createContext({}));
+    log.push(cf(2000), cf(3));
+    console.log(log.join('|'));
+"#;
+    let want = "145353|0 0 0 0 0 0 32 0 0|-0 0 -0 -0 -0 -0 32 -0 -0|NaN NaN NaN NaN NaN NaN 32 NaN NaN|Infinity Infinity Infinity Infinity Infinity Infinity 32 Infinity Infinity|NaN Infinity -Infinity -Infinity -Infinity -Infinity 32 -Infinity -Infinity|0.7071067811865476 0.5 0 1 0 1 32 0.5 0.5|NaN 0.5 -1 -0 -0 -0 32 -0.5 -0.5|1.224744871391589 1.5 1 2 1 2 31 1.5 1.5|1.5811388300841898 2.5 2 3 2 3 30 2.5 2.5|NaN 2.5 -3 -2 -2 -2 0 -2.5 -2.5|NaN 1.5 -2 -1 -1 -1 0 -1.5 -1.5|0.7071067811865475 0.49999999999999994 0 1 0 0 32 0.49999999999999994 0.49999999999999994|NaN 0.49999999999999994 -1 -0 -0 -0 32 -0.49999999999999994 -0.49999999999999994|67108863.99999999 4503599627370495.5 4503599627370495 4503599627370496 4503599627370495 4503599627370496 0 4503599627370495.5 4503599627370495.5|67108864 4503599627370497 4503599627370497 4503599627370497 4503599627370497 4503599627370497 31 4503599627370497 4503599627370497|NaN 4503599627370497 -4503599627370497 -4503599627370497 -4503599627370497 -4503599627370497 0 -4503599627370497 -4503599627370497|1e+150 1e+300 1e+300 1e+300 1e+300 1e+300 32 1e+300 1e+300|NaN 1e+300 -1e+300 -1e+300 -1e+300 -1e+300 32 -1e+300 -1e+300|2.2227587494850775e-162 5e-324 0 1 0 0 32 5e-324 5e-324|NaN 5e-324 -1 -0 -0 -0 32 -5e-324 -5e-324|46340.95001184158 2147483648 2147483648 2147483648 2147483648 2147483648 0 2147483648 2147483648|NaN 2147483648 -2147483648 -2147483648 -2147483648 -2147483648 0 -2147483648 -2147483648|65536.00003814697 4294967301 4294967301 4294967301 4294967301 4294967301 29 4294967301 4294967301|3037000499.97605 9223372036854776000 9223372036854776000 9223372036854776000 9223372036854776000 9223372036854776000 32 9223372036854776000 9223372036854776000|NaN 9223372036854776000 -9223372036854776000 -9223372036854776000 -9223372036854776000 -9223372036854776000 32 -9223372036854776000 -9223372036854776000|4294967296 18446744073709552000 18446744073709552000 18446744073709552000 18446744073709552000 18446744073709552000 32 18446744073709552000 18446744073709552000|1.9235384061671346 3.7 3 4 3 4 30 3.7 3.7|NaN 3.7 -4 -3 -3 -4 0 -3.7 -3.7|NaN 0.3 -1 -0 -0 -0 32 -0.3 -0.3|2.6457513110645907 7 7 7 7 7 29 7 7|0 -0 1 -0 0|0 -0 1 -0 0|-0 -0 1 -0 0|NaN NaN NaN NaN 0|NaN NaN NaN NaN 0|Infinity -Infinity Infinity -Infinity 0|4294967295 5 4294967295 3 -5|2147483648 2 2147483648 2 0|-1 -2147483648 1 -2147483648 -2147483648|987654321 123456789 987654321 3 -67153019|9223372036854776000 3 9223372036854776000 3 0|3.9 -2.9 3.9 -2.9 -6|100000000000000000000 7 100000000000000000000 3 -1250951168|NaN NaN NaN NaN 0|-Infinity Infinity 5 1 NaN|-2,2.5,1,-6;5,4.5,4.5,12;2,2,2,6;|400|-0,-0,NaN,-0,32,0;NaN,NaN,NaN,NaN,32,NaN;3,1.5811388300841898,2.5,2,30,2.5;-2,NaN,1,-3,0,2.5;Infinity,Infinity,Infinity,Infinity,32,Infinity;-7,NaN,0.5,-8,0,7.25;1,0.7071067811865476,0.5,0,32,0.5;-0,NaN,-0,-1,32,0.5;|1866395.5499142262|62866.76680202908|TypeErrorTypeErrorTypeError|22,fake12fs4,22,fake32fs4,|3058620.911765691|19.414213562373096\n";
+    same_everywhere(source, want);
+}

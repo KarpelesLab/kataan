@@ -157,6 +157,10 @@ pub(crate) struct Helpers {
     /// `jit_helper_lit_string(ctx, regs, n_regs, op, cells, index) -> 0`: a
     /// string literal's first evaluation, which fills its word.
     pub lit_string: u64,
+    /// `jit_helper_math_memo(ctx, recv, site, native) -> 0`: (re)fills an
+    /// inline `Math.f(x)` site's proof that `recv[key]` is the built-in
+    /// `native` (`MethodSite::fill_math`, which runs no code).
+    pub math_memo: u64,
 }
 
 /// The heap layout the inline property read walks (every offset from the
@@ -315,6 +319,11 @@ pub(crate) struct Sites {
     /// when `jit_method_info` found no VM closure to enter: a built-in
     /// method such as `Math.sqrt`, whose lookup would miss every time).
     pub call_skips: Vec<core::cell::UnsafeCell<u8>>,
+    /// Per `CallMethod`: how many more calls skip the inline `Math.f(x)`'s
+    /// proof (`a64_math`), set when `jit_helper_math_memo` could not make
+    /// it (the receiver's method is no such built-in: `v.min(w)` on a
+    /// user object).
+    pub math_skips: Vec<core::cell::UnsafeCell<u8>>,
     /// One word per literal site (`jit::lit_site`: a string literal, ...),
     /// in op order: the literal's cell once evaluated (`0` before), which
     /// the code loads (`crate::realm::LitCells`, GC roots while the body
@@ -374,6 +383,11 @@ impl Sites {
             .filter(|op| matches!(op, Op::CallMethod { .. }))
             .map(|_| core::cell::UnsafeCell::new(0))
             .collect();
+        let math_skips = ops
+            .iter()
+            .filter(|op| matches!(op, Op::CallMethod { .. }))
+            .map(|_| core::cell::UnsafeCell::new(0))
+            .collect();
         let calls = ops
             .iter()
             .filter(|op| call_op(op))
@@ -387,6 +401,7 @@ impl Sites {
             call_methods,
             with_methods,
             call_skips,
+            math_skips,
             closures: alloc::vec![false; ops.len()],
             globals: (0..g)
                 .map(|_| core::cell::UnsafeCell::new([0; 2]))
@@ -896,6 +911,107 @@ pub(crate) fn compile(
         a.mul(14, 14, 15);
         a.add(14, 14, 12);
     };
+    // With `x14` the arena slot of the receiver `x9` holds: its method
+    // through the method site `ms`'s chain cache (a way of its layout; for
+    // an inherited method the chain as validated at the prototype epoch
+    // the way was stamped with) in `x9`, then to `hit`. An ordinary shaped
+    // object, not host-exotic, is required (any other receiver to
+    // `other`: neither the ways nor the lookup helper serve it), with no
+    // accessors of its own (what the ways record; else to `lookup`, as a
+    // miss of every way). Clobbers `x3..x5`, `x10..x15`.
+    let chain_ways =
+        |a: &mut A64Assembler, ms: u64, (hit, other, lookup): (Label, Label, Label)| {
+            use super::props::entry_off as E;
+            a.ldrb(10, 14, i64::from(l.off_cell_tag));
+            a.cmp_imm(10, i64::from(l.cell_object_disc));
+            a.b_cond(Cond::Ne, other);
+            if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
+                a.ldrb(10, 14, i64::from(l.off_od_tag));
+                a.cmp_imm(10, i64::from(l.obj_shaped_disc));
+                a.b_cond(Cond::Ne, other);
+            }
+            a.ldrb(10, 14, i64::from(l.off_jit_flags));
+            a.tbnz(
+                10,
+                crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
+                other,
+            );
+            let no_acc = a.new_label();
+            a.ldr(10, 14, i64::from(l.off_extra));
+            a.cbz(10, no_acc);
+            a.ldr(10, 10, i64::from(l.extra_rare));
+            a.cbz(10, no_acc);
+            a.ldr(10, 10, i64::from(l.rare_acc_len));
+            a.cbnz(10, lookup);
+            a.bind(no_acc);
+            // x3 = the way, x4 = ways left, x5 = the receiver's shape.
+            let way = a.new_label();
+            let next = a.new_label();
+            let own = a.new_label();
+            a.mov_imm(3, ms + E::ENTRIES as u64);
+            a.mov_imm(4, super::props::METHOD_WAYS as u64);
+            a.ldr(5, 14, i64::from(l.off_shape));
+            a.bind(way);
+            a.ldr(10, 3, i64::from(E::SHAPE));
+            a.cmp(10, 5);
+            a.b_cond(Cond::Ne, next);
+            a.ldr_w(10, 3, i64::from(E::ACC));
+            a.cbnz(10, next);
+            a.ldr_w(10, 3, i64::from(E::DEPTH));
+            a.cbz(10, own);
+            // Inherited: the stamp still the prototype epoch, the
+            // receiver's `[[Prototype]]` the recorded one, the holder's
+            // value at its recorded address.
+            a.mov_imm(11, crate::object::proto_epoch_addr() as u64);
+            a.ldr(11, 11, 0);
+            a.ldr(12, 3, i64::from(E::STAMP));
+            a.cmp(11, 12);
+            a.b_cond(Cond::Ne, next);
+            a.ldr(11, 14, i64::from(l.off_proto));
+            a.ldr(12, 3, i64::from(E::PROTO));
+            a.cmp(11, 12);
+            a.b_cond(Cond::Ne, next);
+            a.ldr(15, 3, i64::from(E::VALUE));
+            a.cbz(15, next);
+            a.ldr(9, 15, 0);
+            a.b(hit);
+            // The receiver's own: its `slot`-th value.
+            a.bind(own);
+            {
+                let spill = a.new_label();
+                let far = a.new_label();
+                let have = a.new_label();
+                a.ldr_w(12, 3, i64::from(E::SLOT));
+                a.ldrh(13, 14, i64::from(l.off_slots_len));
+                a.cmp(12, 13);
+                a.b_cond(Cond::Hs, next);
+                a.cmp_imm(12, INLINE);
+                a.b_cond(Cond::Hs, spill);
+                a.add_shifted(15, 14, 12, Shift::Lsl, 3);
+                a.add_imm(15, 15, i64::from(l.off_inline));
+                a.b(have);
+                a.bind(spill);
+                a.ldr(15, 14, i64::from(l.off_extra));
+                a.cmp_imm(12, FAR_FROM);
+                a.b_cond(Cond::Hs, far);
+                a.add_shifted(15, 15, 12, Shift::Lsl, 3);
+                a.add_imm(15, 15, i64::from(l.extra_near) - 8 * INLINE);
+                a.b(have);
+                a.bind(far);
+                a.ldr(15, 15, i64::from(l.extra_rare));
+                a.ldr(15, 15, i64::from(l.rare_far_ptr));
+                a.add_shifted(15, 15, 12, Shift::Lsl, 3);
+                a.sub_imm(15, 15, 8 * FAR_FROM);
+                a.bind(have);
+                a.ldr(9, 15, 0);
+                a.b(hit);
+            }
+            a.bind(next);
+            a.add_imm(3, 3, i64::from(E::SIZE));
+            a.sub_imm(4, 4, 1);
+            a.cbnz(4, way);
+            a.b(lookup);
+        };
     // `x12` = the element count and `x13` = the first element's address of
     // the plain array whose slot is `x14`, else (not an array, or one with
     // side state) to `miss`. Clobbers `x10`.
@@ -1748,10 +1864,32 @@ pub(crate) fn compile(
                     a.b(check);
                     a.bind(other);
                 }
+                let ways = if matches!(op, Op::GetMethod { .. }) {
+                    a.new_label()
+                } else {
+                    miss
+                };
                 a.ldr(9, REGS, slot(obj));
-                prop_slot(&mut a, cache, false, miss);
+                prop_slot(&mut a, cache, false, ways);
                 a.ldr(0, 15, 0);
                 a.b(got);
+                if ways != miss {
+                    // A method read (`Math.min` before the arguments of
+                    // the call it is for): through the method site's chain
+                    // cache, which its helper fills, as at a `CallMethod`
+                    // site (in a hosted run, as there).
+                    let (m, _) = sites.methods.get(next_method)?;
+                    let found = a.new_label();
+                    a.bind(ways);
+                    a.ldrb(10, CTX, i64::from(l.hosted));
+                    a.cbz(10, miss);
+                    a.ldr(9, REGS, slot(obj));
+                    walk(&mut a, miss);
+                    chain_ways(&mut a, m.get() as u64, (found, miss, miss));
+                    a.bind(found);
+                    a.mov(0, 9);
+                    a.b(got);
+                }
                 a.bind(miss);
                 a.mov(0, CTX);
                 a.ldr(1, REGS, slot(obj));
@@ -1845,6 +1983,29 @@ pub(crate) fn compile(
                 let ms = sites.with_methods.get(next_wmethod)?.get() as u64;
                 next_wmethod += 1;
                 let after = a.new_label();
+                // `Math.f(xs[i])`, `Math.min(a, Math.max(b, x))`, … (the
+                // method read before the arguments): when the callee is
+                // the very built-in the call site's helper last served
+                // (its identity memo, filled only in Rust: the key,
+                // `stamp == u64::MAX` and the built-in's id + 1), computed
+                // in place (`a64_math`, as x86-64's `emit_got_math`).
+                if let Some((native, f)) = super::a64_math::of(key, args.len()) {
+                    use super::call_seq::{IDENT_KEY, IDENT_STAMP, IDENT_VALUE};
+                    let call = a.new_label();
+                    a.ldr(9, REGS, slot(callee));
+                    a.mov_wide(12, site);
+                    a.ldr(10, 12, i64::from(IDENT_KEY));
+                    a.cmp(9, 10);
+                    a.b_cond(Cond::Ne, call);
+                    a.ldr(10, 12, i64::from(IDENT_STAMP));
+                    a.cmp_imm(10, -1); // (`cmn x10, #1`: u64::MAX)
+                    a.b_cond(Cond::Ne, call);
+                    a.ldr(10, 12, i64::from(IDENT_VALUE));
+                    a.cmp_imm(10, i64::from(native) + 1);
+                    a.b_cond(Cond::Ne, call);
+                    super::a64_math::emit(&mut a, f, (args, dst), (call, after));
+                    a.bind(call);
+                }
                 // `m.get(a[i])`, `m.set(k, m.get(k) + 1)`, … (the method
                 // read before the arguments): when that method is the very
                 // built-in the site's proof found, the `CallMethod` arm's
@@ -1996,7 +2157,6 @@ pub(crate) fn compile(
                 // refills the chain cache (and answers only a VM closure);
                 // anything else is `jit_helper_call_method`, the
                 // interpreter's call, which also fills the call site.
-                use super::props::entry_off as E;
                 let site = sites.calls.get(next_call)?.get() as u64;
                 next_call += 1;
                 let ms = sites.call_methods.get(next_cmethod)?.get() as u64;
@@ -2005,6 +2165,64 @@ pub(crate) fn compile(
                 let general = a.new_label();
                 let lookup = a.new_label();
                 let after = a.new_label();
+                if let Some((native, f)) = super::a64_math::of(key, args.len()) {
+                    // `Math.f(x)` computed in place (`a64_math`) while the
+                    // site's memo (`MethodSite::fill_math`, as x86-64's
+                    // `p_math_memo_hit`) proves `recv[key]` the built-in:
+                    // this receiver, at the current prototype epoch, its
+                    // slot still holding the proved function. A miss
+                    // (re)makes the memo, unless a recent try failed;
+                    // anything else is the call below.
+                    let [m_recv, m_stamp, m_ptr, m_method] = super::MethodSite::math_offsets();
+                    let mskip = sites.math_skips.get(next_cmethod - 1)?.get() as u64;
+                    let rest = a.new_label();
+                    let proven = a.new_label();
+                    let fill = a.new_label();
+                    let failed = a.new_label();
+                    let hit = |a: &mut A64Assembler, miss: Label| {
+                        a.ldr(9, REGS, slot(recv));
+                        a.mov_wide(12, ms);
+                        a.ldr(10, 12, i64::from(m_recv));
+                        a.cmp(9, 10);
+                        a.b_cond(Cond::Ne, miss);
+                        a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+                        a.ldr(10, 10, 0);
+                        a.ldr(11, 12, i64::from(m_stamp));
+                        a.cmp(10, 11);
+                        a.b_cond(Cond::Ne, miss);
+                        a.ldr(10, 12, i64::from(m_ptr));
+                        a.ldr(10, 10, 0);
+                        a.ldr(11, 12, i64::from(m_method));
+                        a.cmp(10, 11);
+                        a.b_cond(Cond::Ne, miss);
+                    };
+                    a.ldrb(10, CTX, i64::from(l.hosted));
+                    a.cbz(10, rest);
+                    hit(&mut a, fill);
+                    a.b(proven);
+                    a.bind(fill);
+                    a.mov_wide(13, mskip);
+                    a.ldrb(10, 13, 0);
+                    let try_fill = a.new_label();
+                    a.cbz(10, try_fill);
+                    a.sub_imm(10, 10, 1);
+                    a.strb(10, 13, 0);
+                    a.b(rest);
+                    a.bind(try_fill);
+                    a.mov(0, CTX);
+                    a.ldr(1, REGS, slot(recv));
+                    a.mov_wide(2, ms);
+                    a.mov_imm(3, u64::from(native));
+                    a.call_abs(h.math_memo);
+                    hit(&mut a, failed);
+                    a.bind(proven);
+                    super::a64_math::emit(&mut a, f, (args, dst), (rest, after));
+                    a.bind(failed);
+                    a.mov_wide(13, mskip);
+                    a.mov_imm(10, u64::from(CALL_SKIP));
+                    a.strb(10, 13, 0);
+                    a.bind(rest);
+                }
                 let push = key == "push"
                     && (args.len() == 1
                         || (super::push_n_enabled()
@@ -2196,99 +2414,7 @@ pub(crate) fn compile(
                 a.cbz(10, general);
                 a.ldr(9, REGS, slot(recv));
                 walk(&mut a, other_recv);
-                // An ordinary shaped object, not host-exotic (any other
-                // receiver is the interpreter's call: neither the ways nor
-                // the lookup helper serve it), with no accessors of its
-                // own (what the ways record).
-                a.ldrb(10, 14, i64::from(l.off_cell_tag));
-                a.cmp_imm(10, i64::from(l.cell_object_disc));
-                a.b_cond(Cond::Ne, other_recv);
-                if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
-                    a.ldrb(10, 14, i64::from(l.off_od_tag));
-                    a.cmp_imm(10, i64::from(l.obj_shaped_disc));
-                    a.b_cond(Cond::Ne, other_recv);
-                }
-                a.ldrb(10, 14, i64::from(l.off_jit_flags));
-                a.tbnz(
-                    10,
-                    crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
-                    other_recv,
-                );
-                let no_acc = a.new_label();
-                a.ldr(10, 14, i64::from(l.off_extra));
-                a.cbz(10, no_acc);
-                a.ldr(10, 10, i64::from(l.extra_rare));
-                a.cbz(10, no_acc);
-                a.ldr(10, 10, i64::from(l.rare_acc_len));
-                a.cbnz(10, lookup);
-                a.bind(no_acc);
-                // x3 = the way, x4 = ways left, x5 = the receiver's shape.
-                let way = a.new_label();
-                let next = a.new_label();
-                let own = a.new_label();
-                a.mov_imm(3, ms + E::ENTRIES as u64);
-                a.mov_imm(4, super::props::METHOD_WAYS as u64);
-                a.ldr(5, 14, i64::from(l.off_shape));
-                a.bind(way);
-                a.ldr(10, 3, i64::from(E::SHAPE));
-                a.cmp(10, 5);
-                a.b_cond(Cond::Ne, next);
-                a.ldr_w(10, 3, i64::from(E::ACC));
-                a.cbnz(10, next);
-                a.ldr_w(10, 3, i64::from(E::DEPTH));
-                a.cbz(10, own);
-                // Inherited: the stamp still the prototype epoch, the
-                // receiver's `[[Prototype]]` the recorded one, the holder's
-                // value at its recorded address.
-                a.mov_imm(11, crate::object::proto_epoch_addr() as u64);
-                a.ldr(11, 11, 0);
-                a.ldr(12, 3, i64::from(E::STAMP));
-                a.cmp(11, 12);
-                a.b_cond(Cond::Ne, next);
-                a.ldr(11, 14, i64::from(l.off_proto));
-                a.ldr(12, 3, i64::from(E::PROTO));
-                a.cmp(11, 12);
-                a.b_cond(Cond::Ne, next);
-                a.ldr(15, 3, i64::from(E::VALUE));
-                a.cbz(15, next);
-                a.ldr(9, 15, 0);
-                a.b(decode);
-                // The receiver's own: its `slot`-th value.
-                a.bind(own);
-                {
-                    let spill = a.new_label();
-                    let far = a.new_label();
-                    let have = a.new_label();
-                    a.ldr_w(12, 3, i64::from(E::SLOT));
-                    a.ldrh(13, 14, i64::from(l.off_slots_len));
-                    a.cmp(12, 13);
-                    a.b_cond(Cond::Hs, next);
-                    a.cmp_imm(12, INLINE);
-                    a.b_cond(Cond::Hs, spill);
-                    a.add_shifted(15, 14, 12, Shift::Lsl, 3);
-                    a.add_imm(15, 15, i64::from(l.off_inline));
-                    a.b(have);
-                    a.bind(spill);
-                    a.ldr(15, 14, i64::from(l.off_extra));
-                    a.cmp_imm(12, FAR_FROM);
-                    a.b_cond(Cond::Hs, far);
-                    a.add_shifted(15, 15, 12, Shift::Lsl, 3);
-                    a.add_imm(15, 15, i64::from(l.extra_near) - 8 * INLINE);
-                    a.b(have);
-                    a.bind(far);
-                    a.ldr(15, 15, i64::from(l.extra_rare));
-                    a.ldr(15, 15, i64::from(l.rare_far_ptr));
-                    a.add_shifted(15, 15, 12, Shift::Lsl, 3);
-                    a.sub_imm(15, 15, 8 * FAR_FROM);
-                    a.bind(have);
-                    a.ldr(9, 15, 0);
-                    a.b(decode);
-                }
-                a.bind(next);
-                a.add_imm(3, 3, i64::from(E::SIZE));
-                a.sub_imm(4, 4, 1);
-                a.cbnz(4, way);
-                a.b(lookup);
+                chain_ways(&mut a, ms, (decode, other_recv, lookup));
                 emit_native_call(
                     &mut a,
                     l,
@@ -3702,6 +3828,7 @@ impl super::JitProto {
             coll_write: helpers.coll_write as usize as u64,
             str_call: helpers.str_call as usize as u64,
             lit_string: helpers.lit_string as usize as u64,
+            math_memo: helpers.math_memo as usize as u64,
         };
         let jl = super::compute_jit_layout();
         let (heap_ptr, heap_len) = (jl.props.heap_ptr, jl.props.heap_len);
@@ -3877,6 +4004,7 @@ mod tests {
         coll_write: 0x2_3000,
         str_call: 0x2_4000,
         lit_string: 0x2_5000,
+        math_memo: 0x2_6000,
     };
 
     const L: Layout = Layout {

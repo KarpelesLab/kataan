@@ -82,6 +82,7 @@ fn cases() -> Vec<Case> {
         case!("lsr x0, x1, #47", |a| a.lsr_imm(0, 1, 47), [0xd36ffc20]),
         case!("asr x0, x1, #63", |a| a.asr_imm(0, 1, 63), [0x937ffc20]),
         case!("sxtw x0, w1", |a| a.sxtw(0, 1), [0x93407c20]),
+        case!("clz w9, w10", |a| a.clz_w(9, 10), [0x5ac01149]),
         case!("sxtb x2, w3", |a| a.sxtb(2, 3), [0x93401c62]),
         case!("sxth x2, w3", |a| a.sxth(2, 3), [0x93403c62]),
         case!("rev x2, x3", |a| a.rev(2, 3), [0xdac00c62]),

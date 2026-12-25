@@ -666,7 +666,8 @@ struct MathMemo {
     /// The prototype epoch it was made under (`0`: never; the epoch starts
     /// at `1`).
     stamp: u64,
-    /// The address holding the method, and the method's bits.
+    /// The address holding the method, and the method's bits
+    /// (`u64::MAX`, no value's, while empty).
     ptr: u64,
     method: u64,
 }
@@ -850,7 +851,7 @@ impl MethodSite {
                 recv: super::CallSite::EMPTY,
                 stamp: 0,
                 ptr: 0,
-                method: 0,
+                method: u64::MAX,
             },
             dv: super::dataview::DvMemo::EMPTY,
             coll: super::coll::CollProof::EMPTY,
@@ -911,6 +912,7 @@ impl MethodSite {
     ) {
         self.math.recv = super::CallSite::EMPTY;
         self.math.stamp = 0;
+        self.math.method = u64::MAX;
         if realm.in_created_realm || !realm.is_ordinary_get_cell(recv) {
             return;
         }
