@@ -592,6 +592,32 @@ impl A64Assembler {
         self.emit(0x9340_7C00 | rn(n) | rd(d));
     }
 
+    /// `sxtb xd, wn`: sign-extends the low 8 bits.
+    pub(crate) fn sxtb(&mut self, d: Reg, n: Reg) {
+        self.emit(0x9340_1C00 | rn(n) | rd(d));
+    }
+
+    /// `sxth xd, wn`: sign-extends the low 16 bits.
+    pub(crate) fn sxth(&mut self, d: Reg, n: Reg) {
+        self.emit(0x9340_3C00 | rn(n) | rd(d));
+    }
+
+    /// `rev xd, xn`: the eight bytes reversed.
+    pub(crate) fn rev(&mut self, d: Reg, n: Reg) {
+        self.emit(0xDAC0_0C00 | rn(n) | rd(d));
+    }
+
+    /// `rev wd, wn`: the low four bytes reversed (the rest zeroed).
+    pub(crate) fn rev_w(&mut self, d: Reg, n: Reg) {
+        self.emit(0x5AC0_0800 | rn(n) | rd(d));
+    }
+
+    /// `rev16 wd, wn`: the bytes of each 16-bit half reversed (the upper
+    /// 32 bits zeroed).
+    pub(crate) fn rev16_w(&mut self, d: Reg, n: Reg) {
+        self.emit(0x5AC0_0400 | rn(n) | rd(d));
+    }
+
     // -------------------------------------------------- conditional select
 
     /// `cset xd, cond` (`csinc xd, xzr, xzr, !cond`): 1 when `cond`, else 0.
@@ -920,6 +946,16 @@ impl A64Assembler {
     /// `fmov xd, dn` (the bits, unconverted).
     pub(crate) fn fmov_to_x(&mut self, d: Reg, n: FReg) {
         self.emit(0x9E66_0000 | rn(n) | rd(d));
+    }
+
+    /// `fmov sd, wn` (the bits, unconverted).
+    pub(crate) fn fmov_s_from_w(&mut self, d: FReg, n: Reg) {
+        self.emit(0x1E27_0000 | rn(n) | rd(d));
+    }
+
+    /// `fmov wd, sn` (the bits, unconverted; the upper 32 bits zeroed).
+    pub(crate) fn fmov_w_from_s(&mut self, d: Reg, n: FReg) {
+        self.emit(0x1E26_0000 | rn(n) | rd(d));
     }
 
     /// `scvtf dd, xn` (signed integer to double).

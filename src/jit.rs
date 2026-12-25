@@ -46,6 +46,8 @@ use alloc::vec::Vec;
 mod a64;
 #[cfg(all(feature = "alloc", jit_native))]
 mod a64_coll;
+#[cfg(all(feature = "alloc", jit_native))]
+mod a64_dv;
 #[cfg(jit_native)]
 mod a64_generic;
 mod a64_numeric;

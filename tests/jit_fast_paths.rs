@@ -911,3 +911,109 @@ fn length_branches() {
     let want = "17100|22571400|2750|020200020220|yyyyynnnnn|1000|120000\n";
     same_everywhere(source, want);
 }
+
+/// `DataView` accessors: every Number type in both byte orders at every
+/// offset of a view with an offset, values that wrap, truncate, round or
+/// overflow (`-0`, infinities, `2 ** 63`, subnormals), `NaN`s read back as
+/// floats only (their bits are the engine's), offsets out of range,
+/// negative, fractional, non-Number and huge, `littleEndian` non-Boolean,
+/// several views at one site, length-tracking views over a resizing buffer,
+/// a shared buffer, a buffer detached mid-loop, a subclass, an accessor
+/// replaced on the prototype and shadowed on the view, the method read
+/// before computed arguments (replaced with a non-callable), and a `vm`
+/// context's views.
+#[test]
+fn dataview_accessors() {
+    let source = r#"
+    const log = [];
+    // Every accessor, both byte orders, at every offset, over a fixed buffer.
+    const ab = new ArrayBuffer(24);
+    const dv = new DataView(ab, 4, 16);
+    const kinds = ['Int8', 'Uint8', 'Int16', 'Uint16', 'Int32', 'Uint32', 'Float32', 'Float64'];
+    const vals = [0, -0, 1, -1, 127, -128, 255, 256, 65535, -32769, 2 ** 31, -(2 ** 31) - 1, 2 ** 32 + 5, 1.5, -1.5, 0.1, Infinity, -Infinity, 2 ** 63, -(2 ** 64), 1e300, 3.4e38, 1e-45];
+    function rw(k, off, v, le) { dv['set' + k](off, v, le); return dv['get' + k](off, le); }
+    function getset(off, v, le) {
+      let r = '';
+      dv.setInt8(off, v); r += dv.getInt8(off) + ',' + dv.getUint8(off) + ',';
+      dv.setUint8(off, v); r += dv.getUint8(off) + ',';
+      dv.setInt16(off, v, le); r += dv.getInt16(off, le) + ',' + dv.getUint16(off, !le) + ',';
+      dv.setUint16(off, v, le); r += dv.getUint16(off, le) + ',';
+      dv.setInt32(off, v, le); r += dv.getInt32(off, le) + ',' + dv.getUint32(off, !le) + ',';
+      dv.setUint32(off, v, le); r += dv.getUint32(off, le) + ',';
+      dv.setFloat32(off, v, le); r += Object.is(dv.getFloat32(off, le), -0) + ',' + dv.getFloat32(off, le) + ',' + dv.getUint32(off, le) + ',';
+      dv.setFloat64(off, v, le); r += Object.is(dv.getFloat64(off, le), -0) + ',' + dv.getFloat64(off, le) + ',' + dv.getFloat64(off, !le) + ',' + dv.getUint8(off);
+      return r;
+    }
+    const out = [];
+    for (let r = 0; r < 30; r++) for (let i = 0; i < vals.length; i++) { const x = getset(i % 9, vals[i], (i + r) % 3 === 0 ? true : (i % 3 === 1 ? false : undefined)); if (r === 29) out.push(x); }
+    log.push(out.join(';'));
+    // A NaN's bit pattern written through Uint32 and read back as floats; canonical NaN results.
+    let nn = '';
+    for (let r = 0; r < 200; r++) { dv.setUint32(0, 0x7fc00001); dv.setUint32(4, 0xffffffff); const a = dv.getFloat32(0), b = dv.getFloat64(0); if (r === 199) nn += Number.isNaN(a) + ',' + Number.isNaN(b) + ',' + dv.getUint32(0); }
+    log.push(nn);
+    // Offsets out of range, negative, fractional, -0, NaN, strings, huge; le non-boolean; missing values.
+    const offs = [-1, -0, 0.5, NaN, '2', 13, 15, 16, 17, 2 ** 53, Infinity, null, undefined, { valueOf() { return 1; } }];
+    let oe = [];
+    for (let r = 0; r < 60; r++) for (const o of offs) { let x; try { x = dv.getUint16(o, r % 2 ? 1 : 'yes') + '/' + dv.setInt8(o, r) + '/' + dv.getInt32(o); } catch (e) { x = e.constructor.name; } if (r === 59) oe.push(x); }
+    log.push(oe.join());
+    // NaN values (their bit patterns are the engine's to choose: only read back as floats and integers).
+    let mv = '';
+    for (let r = 0; r < 100; r++) {
+      dv.setFloat64(0); dv.setUint8(9, 'x'); dv.setFloat32(12, NaN, r % 2 === 0); dv.setInt16(10, NaN); dv.setUint32(4, -0);
+      if (r === 99) mv += Number.isNaN(dv.getFloat64(0)) + ',' + dv.getUint8(9) + ',' + Number.isNaN(dv.getFloat32(12, r % 2 === 0)) + ',' + dv.getInt16(10) + ',' + Object.is(dv.getUint32(4), 0);
+    }
+    log.push(mv);
+    // Several views at one site (each refills the memo), length-tracking views, a resizing buffer, shared buffers.
+    const rab = new ArrayBuffer(16, { maxByteLength: 32 });
+    const views = [new DataView(new ArrayBuffer(8)), new DataView(rab), new DataView(rab, 4), new DataView(new SharedArrayBuffer(8)), new DataView(new ArrayBuffer(12), 2, 8)];
+    function touch(v, i) { v.setUint16(i, i * 257, true); return v.getUint16(i, true) + v.getUint8(i + 1); }
+    let mt = '';
+    for (let r = 0; r < 400; r++) {
+      if (r === 200) rab.resize(6);
+      if (r === 300) rab.resize(32);
+      let s = 0;
+      for (const v of views) { try { s += touch(v, r % 7); } catch (e) { s += 100000; } }
+      if (r % 50 === 49) mt += s + ',';
+    }
+    log.push(mt);
+    // A detached buffer mid-loop; an immutable-looking (frozen) view object; a subclass; an accessor redefined.
+    const db = new ArrayBuffer(8);
+    const dd = new DataView(db);
+    let de = '';
+    for (let r = 0; r < 300; r++) { if (r === 150) db.transfer(); try { dd.setUint8(0, r); de = dd.getUint8(0) + ''; } catch (e) { de = e.constructor.name; } }
+    log.push(de);
+    class DV extends DataView { getUint8(i) { return 'sub' + super.getUint8(i); } }
+    const sub = new DV(new ArrayBuffer(4));
+    const plain = new DataView(new ArrayBuffer(4));
+    const og = DataView.prototype.getInt16;
+    let sr = '';
+    for (let r = 0; r < 600; r++) {
+      if (r === 200) DataView.prototype.getInt16 = function () { return 'patched'; };
+      if (r === 300) DataView.prototype.getInt16 = og;
+      if (r === 400) plain.getInt16 = () => 'own';
+      if (r === 500) delete plain.getInt16;
+      const v = r % 2 ? sub : plain;
+      const x = v.getUint8(r % 4) + '' + v.getInt16(0);
+      if (r % 100 === 1 || r % 100 === 2) sr += x + ',';
+    }
+    log.push(sr);
+    // The method read before computed arguments (CallWithMethod), and replaced with a non-callable.
+    const xs = [0, 2, 4];
+    const cw = new DataView(new ArrayBuffer(8));
+    let cs = 0;
+    const os = DataView.prototype.setInt16;
+    for (let r = 0; r < 300; r++) {
+      if (r === 250) DataView.prototype.setInt16 = 0;
+      try { cw.setInt16(xs[r % 3], xs[(r + 1) % 3] * 1000, xs[r % 2] === 0); cs += cw.getInt16(xs[r % 3], xs[r % 2] === 0) + cw.getUint8(xs[r % 3]); } catch (e) { cs += 7; }
+    }
+    DataView.prototype.setInt16 = os;
+    log.push(cs);
+    // A vm context's DataView.
+    const vm = require('vm');
+    const f = vm.runInContext("(function (n) { const d = new DataView(new ArrayBuffer(8)); let s = 0; for (let i = 0; i < n; i++) { d.setUint32(i & 3, i); s += d.getUint32(i & 3) + d.getInt8(3); } return s; })", vm.createContext({}));
+    log.push(f(1000));
+    console.log(log.join('|'));
+"#;
+    let want = "0,0,0,0,0,0,0,0,0,false,0,0,false,0,0,0;0,0,0,0,0,0,0,0,0,true,0,2147483648,true,0,6.3e-322,0;1,1,1,1,256,1,1,16777216,1,false,1,1065353216,false,1,3.03865e-319,63;-1,255,255,-1,65535,65535,-1,4294967295,4294967295,false,-1,3212836864,false,-1,3.045e-319,191;127,127,127,127,32512,127,127,2130706432,127,false,127,1123942400,false,127,6.228832e-317,0;-128,128,128,-128,33023,65408,-128,2164260863,4294967168,false,-128,3271557120,false,-128,1.2237e-319,192;-1,255,255,255,65280,255,255,4278190080,255,false,255,1132396544,false,255,7.2669863e-317,64;0,0,0,256,1,256,256,65536,256,false,256,1132462080,false,256,1.41975e-319,0;-1,255,255,-1,65535,65535,65535,4294901760,65535,false,65535,1199570688,false,65535,1.8650332446e-314,64;-1,255,255,32767,65407,32767,-32769,4286578687,4294934527,false,-32769,3338666240,false,-32769,2.652779004e-315,192;0,0,0,0,0,0,-2147483648,128,2147483648,false,2147483648,1325400064,false,2147483648,2.8364e-319,0;-1,255,255,-1,65535,65535,2147483647,4294967167,2147483647,false,-2147483648,3472883712,false,-2147483649,1.73833895480146e-310,193;5,5,5,5,1280,5,5,83886080,5,false,4294967296,1333788672,false,4294967301,4.34584738293563e-310,65;1,1,1,1,256,1,1,16777216,1,false,1.5,1069547520,false,1.5,3.13984e-319,0;-1,255,255,-1,65535,65535,-1,4294967295,4294967295,false,-1.5,3217031168,false,-1.5,3.14616e-319,191;0,0,0,0,0,0,0,0,0,false,0.10000000149011612,1036831949,false,0.1,-1.5423487136675799e-180,63;0,0,0,0,0,0,0,0,0,false,Infinity,2139095040,false,Infinity,3.0418e-319,0;0,0,0,0,0,0,0,0,0,false,-Infinity,4286578688,false,-Infinity,3.04814e-319,255;0,0,0,0,0,0,0,0,0,false,9223372036854776000,1593835520,false,9223372036854776000,2.8365e-319,67;0,0,0,0,0,0,0,0,0,false,-18446744073709552000,3749707776,false,-18446744073709552000,3.04517e-319,0;0,0,0,0,0,0,0,0,0,false,Infinity,2139095040,false,1e+300,-1.3586411504376828e-171,126;0,0,0,0,0,0,0,0,0,false,3.3999999521443642e+38,2139081118,false,3.4e+38,-9.91241469306196e-88,71;0,0,0,0,0,0,0,0,0,false,1.401298464324817e-45,1,false,1e-45,-4.039442943171463e-32,185|true,false,2143289345|RangeError,14906/undefined/993671681,14907/undefined/993671681,14907/undefined/993671681,314/undefined/989986815,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,14907/undefined/993671937,14907/undefined/993671937,15162/undefined/993722879|true,0,true,0,true|0,1290,2580,3870,104128,203870,7740,0,|TypeError|sub00,00,sub00,00,sub0patched,0patched,sub00,00,sub00,0own,sub00,00,|516570|499438\n";
+    same_everywhere(source, want);
+}

@@ -27,8 +27,9 @@
 //! on a plain string goes straight to its built-in (`a64_str`: no call at
 //! all for `charCodeAt` on an ASCII string), a string's memoized `.length`
 //! is read inline, a string literal is a load of its word in the body's
-//! `LitCells`, and a `PlainPrims` guard decides its non-string operands
-//! inline. A call whose method was read before its arguments
+//! `LitCells`, a `PlainPrims` guard decides its non-string operands
+//! inline, and a `DataView` accessor reads or writes the view its site's
+//! memo names in place (`a64_dv`). A call whose method was read before its arguments
 //! (`CallWithMethod`) takes the same `Map`/`Set` and string paths when that
 //! method is the built-in its site's proof found. Their
 //! misses and property writes call the x86-64 tier's runtime helpers (each
@@ -1867,6 +1868,16 @@ pub(crate) fn compile(
                     a.b_cond(Cond::Eq, proven);
                     a.bind(call);
                 }
+                // `view.getUint32(f(i))`, … likewise: the inline accessor
+                // for that very built-in (`a64_dv`).
+                if let (Some(t), Some(acc)) = (
+                    l.typed.as_ref(),
+                    crate::nbexec::dv_access_for(key.as_bytes()),
+                ) && let Some(o) =
+                    super::a64_dv::DvRegs::of(acc, (Some(callee), recv, args, dst))
+                {
+                    super::a64_dv::emit(&mut a, (l, t, h), acc, o, ms, after);
+                }
                 // `s.split(sep)`, … likewise: the direct string call.
                 if let (Some(s), Some(code)) =
                     (l.str.as_ref(), super::a64_str::call_code(key, args))
@@ -2028,6 +2039,16 @@ pub(crate) fn compile(
                     a.mov_imm(3, 0);
                     a.call_abs(h.str_proof);
                     a.bind(call);
+                }
+                // `view.getUint32(off, le)`, `view.setFloat64(off, v)`, …:
+                // with no call on the view the site's memo names
+                // (`a64_dv`).
+                if let (Some(t), Some(acc)) = (
+                    l.typed.as_ref(),
+                    crate::nbexec::dv_access_for(key.as_bytes()),
+                ) && let Some(o) = super::a64_dv::DvRegs::of(acc, (None, recv, args, dst))
+                {
+                    super::a64_dv::emit(&mut a, (l, t, h), acc, o, ms, after);
                 }
                 if let (Some(s), Some(code)) =
                     (l.str.as_ref(), super::a64_str::call_code(key, args))

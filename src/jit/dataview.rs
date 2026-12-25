@@ -145,7 +145,7 @@ impl MethodSite {
 
     /// The offsets, from a site, of its [`DvMemo`]'s fields: `recv`,
     /// `stamp`, `ptr`, `method`, `bytes`, `base`, `end`, `hits`.
-    fn dv_offsets() -> [i32; 8] {
+    pub(crate) fn dv_offsets() -> [i32; 8] {
         use core::mem::offset_of;
         let m = offset_of!(MethodSite, dv);
         let i = |v: usize| i32::try_from(m + v).expect("site offset fits in i32");
