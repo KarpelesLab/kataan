@@ -1007,3 +1007,35 @@ fn assert_invalid_rejects_bad_modules() {
     let add = binop_module(&[0x6a]);
     assert!(assert_invalid(&add).is_err());
 }
+
+/// A memory64 atomic access whose end overflows `u64` traps (it wrapped to
+/// a small end and passed the bounds check: a panic, or a silent 0 on a
+/// shared memory).
+#[test]
+fn memory64_atomic_end_overflow_traps() {
+    for shared in ["", " shared"] {
+        let script = format!(
+            "(module (memory i64 1 1{shared})\n\
+             (func (export \"ld\") (param i64) (result i32) (i32.atomic.load (local.get 0)))\n\
+             (func (export \"ld8\") (param i64) (result i64) (i64.atomic.load (local.get 0)))\n\
+             (func (export \"add\") (param i64) (result i32)\n\
+               (i32.atomic.rmw.add (local.get 0) (i32.const 1)))\n\
+             (func (export \"cas\") (param i64) (result i32)\n\
+               (i32.atomic.rmw.cmpxchg (local.get 0) (i32.const 0) (i32.const 1)))\n\
+             (func (export \"st\") (param i64) (i32.atomic.store (local.get 0) (i32.const 1)))\n\
+             (func (export \"notify\") (param i64) (result i32)\n\
+               (memory.atomic.notify (local.get 0) (i32.const 1)))\n\
+             (func (export \"off\") (param i64) (result i32)\n\
+               (i32.atomic.load offset=4 (local.get 0))))\n\
+             (assert_trap (invoke \"ld\" (i64.const -4)) \"out of bounds memory access\")\n\
+             (assert_trap (invoke \"ld8\" (i64.const -8)) \"out of bounds memory access\")\n\
+             (assert_trap (invoke \"add\" (i64.const -4)) \"out of bounds memory access\")\n\
+             (assert_trap (invoke \"cas\" (i64.const -4)) \"out of bounds memory access\")\n\
+             (assert_trap (invoke \"st\" (i64.const -4)) \"out of bounds memory access\")\n\
+             (assert_trap (invoke \"notify\" (i64.const -4)) \"out of bounds memory access\")\n\
+             (assert_trap (invoke \"off\" (i64.const -8)) \"out of bounds memory access\")\n\
+             (assert_return (invoke \"ld\" (i64.const 65532)) (i32.const 0))"
+        );
+        run_wast(&script).unwrap_or_else(|e| panic!("{shared}: {e}"));
+    }
+}

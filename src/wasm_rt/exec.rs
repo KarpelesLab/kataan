@@ -2550,7 +2550,11 @@ impl<M: Deref<Target = Module>> Store<M> {
                     if ea % size as u64 != 0 {
                         return trap("unaligned atomic");
                     }
-                    if ea + size as u64 > m.len() as u64 {
+                    // (`ea` saturates on memory64, so the end can overflow.)
+                    if ea
+                        .checked_add(size as u64)
+                        .is_none_or(|end| end > m.len() as u64)
+                    {
                         return trap("out of bounds memory access");
                     }
                     let a = ea as usize;
