@@ -4977,9 +4977,26 @@ array `push`/`pop` with x86-64's guards (element reads, writes and
 
 `bench/js`: richards_like −33%, array_ops −18%, nbody_like +0.5%,
 string_build +1.1%. Test: `tests/jit_fast_paths.rs` (differential against
-node). Still open on aarch64: an inline `Map`/`Set` hash probe, inline
-`NewBox`/cell writes, and ~5 instructions per call lost at string-method
-sites.
+node).
+
+**aarch64 collections and cells (2026-12-25):** `Map`/`Set`
+`get`/`has`/`set`/`add`/`delete` run inline (`src/jit/a64_coll.rs`: x86-64's
+proof checks, scan, hash probe for Number and short String keys, in-place
+update, tombstone, append), with the out-of-line helpers behind them;
+`NewBox` allocates from the free list and `CellSet` writes a box or a
+one-element cell in place behind the barrier check. Map set/has/get
+1,391 → 526 instructions per iteration; a closure over a fresh `let`
+~802 → ~489 (collector excluded); `bench/js` map_set −21%, closures −8%.
+A real GC bug fixed alongside: the aarch64 global-binding cache was
+stamped with the epoch read *after* its fill helper, so an epoch bump in
+between let a collection drop the write-log entry while compiled code kept
+writing young values through the address (x86-64 read it before); and
+`src/env.rs` now drops log entries only on a real epoch change, not on a
+realm switch back. Still open on aarch64: x86-64's frame-slot lookup memo
+and `CallWithMethod` collection sites; inline string methods
+(`charCodeAt` etc. — ~420 instructions per call go to
+`native_call::try_call` in a string-method loop); the ~16 instructions a
+skipping built-in method site still pays.
 
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
