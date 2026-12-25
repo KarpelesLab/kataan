@@ -5010,6 +5010,28 @@ Still open on aarch64: DataView accessors, multi-argument `push` at
 `s === 'o'` comparisons, and the ~16 instructions a skipping built-in
 method site still pays.
 
+**aarch64 string equality, push, length branches, DataView (2026-12-25):**
+the items left open above are done on aarch64. `v === 'lit'` (`!==`, `==`,
+`!=`) compares a string held in its node inline (`a64_str::eq_const`), and
+`a === b` decides identity-compared handles and two short strings inline;
+`a.push(x, y, …)` of up to four values appends in place at `CallMethod`
+sites and, when the method read is the proved built-in, at `CallWithMethod`
+sites; a `JumpIfFalse` right after an `ArrayLen` or a `StrEqConst` is taken
+by that op's fast path; the Number `DataView` accessors read and write the
+memo's view in place (`src/jit/a64_dv.rs`); and constants of three or four
+instructions are one load from a literal pool (`A64Assembler::mov_wide`),
+not a base register (which every prologue would pay). Fixed alongside, on
+both backends: an empty `StrProof`/`CollProof` recorded the method bits
+`0`, the Number `+0`'s, so `String.prototype.slice = 0; s.slice(xs[i])`
+ran the built-in under `KATAAN_JIT=eager`. Per iteration (qemu): `s ===
+'o'` loop 556 → 212, three-value `push` 996 → 325, `while (q.length)`
+drain 343 → 274, DataView set/get loops 3517 → 512 and 3450 → 427,
+`Math.sqrt` 420 → 412; `bench/js` 44.23G → 43.97G instructions (sort −8%,
+the rest −0.7% to +0.0%). Still open on aarch64: the inline array-method
+read (`arr_push::method_read_enabled`: `a.push` read before its arguments
+still calls `jit_helper_get_method_site`), `Math.f` computed inline, and
+`shift`.
+
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
 Four O(subject) costs on matches that should be O(1) are fixed: the scan retried
