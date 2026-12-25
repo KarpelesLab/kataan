@@ -50,6 +50,8 @@ mod a64_coll;
 mod a64_direct;
 #[cfg(all(feature = "alloc", jit_native))]
 mod a64_dv;
+#[cfg(all(feature = "alloc", jit_native))]
+mod a64_forin;
 #[cfg(jit_native)]
 mod a64_generic;
 #[cfg(all(feature = "alloc", jit_native))]

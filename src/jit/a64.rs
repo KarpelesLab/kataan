@@ -173,10 +173,10 @@ pub(crate) struct A64Assembler {
     /// Set when an operand could not be encoded (an immediate out of
     /// range): [`finish`](Self::finish) then refuses the code.
     failed: bool,
-    /// When set, every `blr` is followed by `str xzr, [fp, #disp]`: a
-    /// frame word only straight-line code may trust, emptied by any call
+    /// Every `blr` is followed by `str xzr, [fp, #disp]` for each of these:
+    /// frame words only straight-line code may trust, emptied by any call
     /// (see [`clear_after_calls`](Self::clear_after_calls)).
-    clear_after_call: Option<i64>,
+    clear_after_call: Vec<i64>,
     /// The literal pool (see [`mov_wide`](Self::mov_wide)): each distinct
     /// 64-bit value a `ldr` (literal) loads, with the label of its word,
     /// laid out after the code by [`finish`](Self::finish).
@@ -190,11 +190,14 @@ impl A64Assembler {
         Self::default()
     }
 
-    /// From now on, empties the frame word at `[fp + disp]` right after
-    /// every call (`blr`, so every [`call_abs`](Self::call_abs) too); `None`
-    /// stops it.
+    /// From now on, empties the frame word at `[fp + disp]` (too) right
+    /// after every call (`blr`, so every [`call_abs`](Self::call_abs)
+    /// too); `None` stops emptying any.
     pub(crate) fn clear_after_calls(&mut self, disp: Option<i64>) {
-        self.clear_after_call = disp;
+        match disp {
+            Some(d) => self.clear_after_call.push(d),
+            None => self.clear_after_call.clear(),
+        }
     }
 
     /// The bytes emitted so far.
@@ -856,7 +859,8 @@ impl A64Assembler {
     /// names emptied after it).
     pub(crate) fn blr(&mut self, n: Reg) {
         self.emit(0xD63F_0000 | rn(n));
-        if let Some(d) = self.clear_after_call {
+        for i in 0..self.clear_after_call.len() {
+            let d = self.clear_after_call[i];
             self.str(ZR, FP, d);
         }
     }

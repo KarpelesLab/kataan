@@ -1,6 +1,6 @@
 //! Differential tests of the generic tier's fast paths for method calls,
 //! closure creation, array `push`/`pop`/`shift`/elements/`length`, `Map`/`Set`
-//! and string methods, `Math` functions, the array higher-order and static built-ins (the aarch64 baseline body's inline paths, and the x86-64
+//! and string methods, `Math` functions, the array higher-order and static built-ins, `for-in` loops (the aarch64 baseline body's inline paths, and the x86-64
 //! tier's): each program prints what node prints, under the interpreter
 //! (`KATAAN_JIT=0`), the default tiering, an eager JIT, an eager JIT taking
 //! forced deoptimization exits, and with frequent verified collections.
@@ -1495,5 +1495,136 @@ log.push(cf(2000), cf(3), Array.isArray(vm.runInContext('[]', vm.createContext({
 console.log(log.join('|'));
 "#;
     let want = "10000100,10000100,00000000,00000000,10000100,00000000,00000000,00000000,00000000,00000000,01110010,01110010,00010000,01010010,01110010,01110010,01110010,01010010,00001001,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,10000100|11000000000000000000000000000000001100000000000000000000000000000000111111000000000000000000000000001111110000000000000000000000000011111100000000000000000000000000000000110000000000000000000000000000000011000000000000000000000000000000001111000000000000000000000000000011110000000000000000000000000000000011110000000000000000000000000000111100000000000000000000000000000000110000000000000000000000000000000011000000000000000000000000000000001111000000000000000000000000000011110000000000000000000000000000000011|1100000000000000000000000000000011000000000000000000111111000000000011111100000000001111110000001100000000000000000000000011000000000011000000000000000000000000|1600|TypeErrorTypeError|3257500|own,true,patcheda,patcheda,K,TypeError|falsetruetruefalsetrueA;falsetruetruefalsetrueQ;falsetruetruefalsetrueG;falsetruetruefalsetrueW;AIHfalseSC;AIHfalseSC;falsetruetruefalsetrueC;TypeError;TypeError;falsetruetruefalsetrueI;falsetruetruefalsetrueY;falsetruetruefalsetrueO;falsetruetruefalsetrueE;falsetruetruefalsetrueU;|TypeErrorTypeErrorTypeErrorTypeErrorTypeErrorTypeErrorTypeErrorTypeError|65:65:65535:255:256:65535:66:0:67:62976:233:|OAnFS??pATypeError|TypeError|9000|14|true\n";
+    same_everywhere(source, want);
+}
+
+/// Compiled `for-in` loops (the key read, the liveness check, `o[k]` and
+/// `o.hasOwnProperty(k)` through the loop's memo): objects of a few
+/// layouts; inherited enumerable keys, an own key shadowing one, a
+/// non-enumerable own key; the shape changing during the loop (keys deleted
+/// before and after the current one, added, rewritten), an accessor defined
+/// mid-loop by the body and a getter that deletes; `hasOwnProperty`
+/// shadowed on the object, replaced on `Object.prototype` and restored, a
+/// null-prototype object; the loop variable's object swapped for another
+/// of the same keys; the prototype's keys changing mid-loop, nested loops
+/// over one object, a key used on another object; arrays, strings, String
+/// objects, a proxy, a `Map`, primitives, a class with a getter; a large
+/// object turned into a dictionary mid-loop; a `vm` context's loop.
+#[test]
+fn for_in_loops() {
+    let source = r#"
+const log = [];
+// The plain loop: own keys, their values, hasOwnProperty, on objects of a few layouts.
+function sum(o) { let s = 0, ks = ''; for (const k in o) { if (o.hasOwnProperty(k)) { s += o[k]; ks += k; } else ks += '!' + k; } return ks + s; }
+const shapes = [{ a: 1, b: 2, c: 3 }, { x: 10, y: 20 }, { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10, k: 11, l: 12 }, {}];
+let pl = '';
+for (let r = 0; r < 600; r++) { const s = shapes.map(sum).join(','); if (r === 599) pl = s; }
+log.push(pl);
+// Inherited enumerable properties (and one shadowed by an own one), a non-enumerable own one.
+const proto = { inh: 100, shadow: 1 };
+const child = Object.create(proto);
+child.own = 5; child.shadow = 7;
+Object.defineProperty(child, 'hidden', { value: 99, enumerable: false });
+let ih = '';
+for (let r = 0; r < 300; r++) { const s = sum(child); if (r === 299) ih = s; }
+log.push(ih);
+// The shape changes during the loop: a later key deleted, a key added, an earlier key deleted, a value rewritten.
+function mut(n) {
+  let out = '';
+  for (let r = 0; r < n; r++) {
+    const o = { a: 1, b: 2, c: 3, d: 4 };
+    let s = '';
+    for (const k in o) {
+      if (k === 'a') { delete o.c; o.e = 5; }
+      if (k === 'b') { delete o.a; o.d = 40; }
+      s += k + (o.hasOwnProperty(k) ? 'y' : 'n') + o[k] + ';';
+    }
+    if (r === n - 1) out = s + Object.entries(o).join(' ');
+  }
+  return out;
+}
+log.push(mut(400));
+// An accessor added mid-loop, a getter that deletes, a getter on the prototype.
+function acc(n) {
+  let out = '';
+  for (let r = 0; r < n; r++) {
+    const o = { a: 1, b: 2, c: 3 };
+    let s = '';
+    for (const k in o) {
+      if (k === 'a') Object.defineProperty(o, 'b', { get() { delete o.c; return 'G'; }, enumerable: true, configurable: true });
+      s += k + o[k] + (o.hasOwnProperty(k) ? 1 : 0);
+    }
+    if (r === n - 1) out = s;
+  }
+  return out;
+}
+log.push(acc(300));
+// hasOwnProperty shadowed on the object, replaced on Object.prototype mid-loop, and an object with a null prototype.
+let hs = '';
+const orig = Object.prototype.hasOwnProperty;
+for (let r = 0; r < 600; r++) {
+  const o = { a: 1, b: 2 };
+  if (r === 200) o.hasOwnProperty = function (k) { return 'own:' + k; };
+  if (r === 300) Object.prototype.hasOwnProperty = function (k) { return 'patched:' + k; };
+  if (r === 400) Object.prototype.hasOwnProperty = orig;
+  let s = '';
+  for (const k in o) s += o.hasOwnProperty(k) + ',';
+  if (r === 199 || r === 200 || r === 300 || r === 599) hs += s + '|';
+}
+const np = Object.create(null); np.z = 1;
+for (const k in np) { try { np.hasOwnProperty(k); } catch (e) { hs += e.constructor.name; } }
+log.push(hs);
+// The loop's object replaced with a different-shaped object of the same key list mid-loop (the variable, not the loop's object).
+let rp = '';
+for (let r = 0; r < 300; r++) {
+  let o = { a: 1, b: 2 };
+  const other = { b: 20, a: 10 };
+  let s = '';
+  for (const k in o) { s += o[k]; o = other; s += o[k] + (o.hasOwnProperty(k) ? 'h' : '-'); }
+  if (r === 299) rp = s;
+}
+log.push(rp);
+// The prototype's enumerable keys change mid-loop; nested loops over the same object; a key used on another object.
+let ne = '';
+for (let r = 0; r < 300; r++) {
+  const p = { pa: 1 };
+  const o = Object.create(p); o.x = 1; o.y = 2;
+  const o2 = { x: 'X', q: 'Q' };
+  let s = '';
+  for (const k in o) {
+    if (k === 'x') p.pb = 2;
+    for (const k2 in o) s += k + k2 + (o.hasOwnProperty(k2) ? '1' : '0');
+    s += String(o2[k]) + o2.hasOwnProperty(k) + ';';
+  }
+  if (r === 299) ne = s;
+}
+log.push(ne);
+// Other receivers: arrays (index keys), strings, String objects, a proxy, a Map, numbers, null, a class instance with a getter.
+class G { constructor() { this.v = 1; } get g() { return 'gg'; } }
+const odd = [[1, 2], 'ab', new String('cd'), new Proxy({ p: 1, q: 2 }, {}), new Map([[1, 2]]), 5, null, undefined, new G(), Object.assign(Object.create({ i: 1 }), { o: 2 })];
+let od = '';
+for (let r = 0; r < 200; r++) {
+  let s = '';
+  for (const v of odd) { for (const k in v) s += k + String(v[k]) + (Object.prototype.hasOwnProperty.call(v, k) ? 'o' : 'i') + (typeof v === 'object' && v !== null && 'hasOwnProperty' in v ? v.hasOwnProperty(k) : '') + ','; s += '/'; }
+  if (r === 199) od = s;
+}
+log.push(od);
+// Keys that are Number-like strings, Symbols (skipped), and a huge object turned into a dictionary mid-loop.
+let dk = '';
+for (let r = 0; r < 100; r++) {
+  const o = { 2: 'two', 1: 'one', b: 'B', [Symbol('s')]: 'S' };
+  for (let i = 0; i < 40; i++) o['p' + i] = i;
+  let s = 0, t = '';
+  for (const k in o) { if (k === 'p5') { for (let i = 10; i < 30; i++) delete o['p' + i]; } if (o.hasOwnProperty(k)) { const v = o[k]; s += typeof v === 'number' ? v : v.length; t += k[0]; } }
+  if (r === 99) dk = t + s;
+}
+log.push(dk);
+// A vm context's loop.
+const vm = require('vm');
+const cf = vm.runInContext('(function (n) { let s = 0; const o = { a: 1, b: 2, c: 3 }; for (let i = 0; i < n; i++) for (const k in o) if (o.hasOwnProperty(k)) s += o[k]; return s; })', vm.createContext({}));
+log.push(cf(2000), cf(3));
+console.log(log.join('|'));
+"#;
+    let want = "abc6,xy30,abcdefghijkl78,0|ownshadow!inh12|ay1;by2;dy40;b,2 d,40 e,5|a11bG1|true,true,|own:a,own:b,own:hasOwnProperty,|patched:a,patched:b,|true,true,|TypeError|110h2020h|xx1xy1xpa0xpb0Xtrue;yx1yy1ypa0ypb0undefinedfalse;pax1pay1papa0papb0undefinedfalse;|01otrue,12otrue,/0ao,1bo,/0cotrue,1dotrue,/p1otrue,q2otrue,/////v1otrue,/o2otrue,i1ifalse,/|12bpppppppppppppppppppp397|12000|18\n";
     same_everywhere(source, want);
 }

@@ -35,8 +35,11 @@
 //! plain array under its site's proof of the built-in runs straight
 //! through `jit_helper_hof_call` (`array_hof::run`); a static built-in
 //! (`Array.isArray`, `Object.hasOwn`, `o.hasOwnProperty`, the `Number`
-//! predicates, …) its site proves is computed directly (`a64_direct`). A
-//! call whose method was read before its arguments
+//! predicates, …) its site proves is computed directly (`a64_direct`); and
+//! a `for-in` loop reads its keys from the memoized key list's table, makes
+//! its liveness check inline and serves the body's `o[k]` and
+//! `o.hasOwnProperty(k)` from that check's memo (`a64_forin`). A call
+//! whose method was read before its arguments
 //! (`CallWithMethod`) takes the same `Map`/`Set` and string paths when that
 //! method is the built-in its site's proof found, and that read itself of
 //! `push` / `pop` / `shift` on a plain array is the proved built-in with no
@@ -179,6 +182,14 @@ pub(crate) struct Helpers {
     pub direct_fill: u64,
     pub direct_call: u64,
     pub direct_has_own: u64,
+    /// `jit_helper_enum_keys(ctx, regs, n_regs, op, site, _) -> 0 | throw`,
+    /// `jit_helper_has_prop(ctx, key, obj) -> bits | undefined` and
+    /// `jit_helper_site_fill(ctx, recv, site, _) -> 0`: a compiled
+    /// `for-in`'s `EnumKeys`, its liveness check's out-of-line test and
+    /// its `hasOwnProperty`'s chain-cache refill (`a64_forin`).
+    pub enum_keys: u64,
+    pub has_prop: u64,
+    pub site_fill: u64,
 }
 
 /// The heap layout the inline property read walks (every offset from the
@@ -356,6 +367,8 @@ pub(crate) struct Sites {
     /// cell, with at most `CAPTURES_INLINE_CAP` captures; all `false` by
     /// default).
     pub closures: Vec<bool>,
+    /// The body's compiled `for-in` loops (`a64_forin`; none by default).
+    pub forin: super::a64_forin::Plan,
 }
 
 impl Sites {
@@ -425,6 +438,7 @@ impl Sites {
             call_skips,
             math_skips,
             closures: alloc::vec![false; ops.len()],
+            forin: super::a64_forin::Plan::default(),
             globals: (0..g)
                 .map(|_| core::cell::UnsafeCell::new([0; 2]))
                 .collect(),
@@ -716,9 +730,17 @@ pub(crate) fn compile(
         Vec::new()
     };
     let has_memo = !memo_plan.is_empty();
-    let frame: i32 = if has_memo { 80 } else { 48 };
+    // Then each compiled `for-in` loop's memo (`a64_forin::Memo`), its
+    // object word emptied likewise.
+    let fi_base: i32 = if has_memo { 80 } else { 48 };
+    let n_forin = sites.forin.sites.len();
+    let fi_memo = |site: usize| super::a64_forin::Memo::at(i64::from(fi_base), site);
+    let frame: i32 = fi_base + super::a64_forin::Memo::BYTES as i32 * n_forin as i32;
     if has_memo {
         a.clear_after_calls(Some(super::a64_coll::MEMO_RECV));
+    }
+    for s in 0..n_forin {
+        a.clear_after_calls(Some(fi_memo(s).obj));
     }
     // Prologue: the frame record and the four callee-saved registers.
     let prologue = |a: &mut A64Assembler| {
@@ -728,6 +750,9 @@ pub(crate) fn compile(
         a.stp(COUNT, QNAN_R, SP, 32);
         if has_memo {
             a.str(super::a64::ZR, FP, super::a64_coll::MEMO_RECV);
+        }
+        for s in 0..n_forin {
+            a.str(super::a64::ZR, FP, fi_memo(s).obj);
         }
         a.mov(CTX, 0);
         a.mov(REGS, 1);
@@ -2487,6 +2512,23 @@ pub(crate) fn compile(
                     a.call_abs(h.str_proof);
                     a.bind(other);
                 }
+                if let ("hasOwnProperty", &[k]) = (key.as_str(), &args[..])
+                    && let Some(lp) = sites.forin.key_loop(k)
+                {
+                    // `o.hasOwnProperty(k)` in a compiled `for-in` over
+                    // `o`, `k` its key: `true` when the loop's liveness
+                    // check found `k` an own data property of this very
+                    // `o` since the last call (`a64_forin`).
+                    super::a64_forin::emit_has_own(
+                        &mut a,
+                        (l, h),
+                        (dst, recv, k),
+                        (fi_memo(lp.site), ms),
+                        after,
+                        &walk,
+                        &chain_ways,
+                    );
+                }
                 if let Some(kind) = super::direct_call::kind_of(key, args.len()) {
                     // `Array.isArray(x)`, `Object.hasOwn(o, k)`,
                     // `o.hasOwnProperty(k)`, …: a static built-in (or that
@@ -2831,6 +2873,11 @@ pub(crate) fn compile(
                 // anything else is the helper.
                 let miss = a.new_label();
                 let done = a.new_label();
+                // (`o[k]` in a compiled `for-in` over `o`, `k` its key: the
+                // slot its liveness check found, `a64_forin`.)
+                if let Some(lp) = sites.forin.key_loop(key) {
+                    super::a64_forin::emit_get(&mut a, l, (dst, obj, key), fi_memo(lp.site), done);
+                }
                 let not_arr = a.new_label();
                 a.ldr(9, REGS, slot(obj));
                 walk(&mut a, miss);
@@ -3318,6 +3365,53 @@ pub(crate) fn compile(
                 a.ldrb(10, 14, i64::from(l.off_cell_tag));
                 a.cmp_imm(10, i64::from(l.cell_object_disc));
                 a.b_cond(Cond::Eq, done);
+                a.bind(slow);
+                exec_op(&mut a, pc);
+                a.bind(done);
+            }
+            // A compiled `for-in`'s `EnumKeys` (`a64_forin`): through its
+            // site, which keeps the key list's slot table.
+            Op::EnumKeys { .. } if sites.forin.site_at.get(pc).copied().flatten().is_some() => {
+                let s = sites.forin.site_at.get(pc).copied().flatten()?;
+                a.mov(0, CTX);
+                a.mov(1, REGS);
+                a.mov_imm(2, n_regs as u64);
+                a.mov_wide(3, core::ptr::from_ref(op) as u64);
+                a.mov_wide(4, sites.forin.site_addr(s)?);
+                a.mov_imm(5, 0);
+                a.call_abs(h.enum_keys);
+                a.cbnz(0, thrown);
+            }
+            // Its key read `cur = arr[i]`: the table's key `i`.
+            Op::GetElem { dst, .. } if sites.forin.read_at.get(pc).copied().flatten().is_some() => {
+                let lp = sites.forin.read_at.get(pc).copied().flatten()?;
+                let done = a.new_label();
+                super::a64_forin::emit_key_read(
+                    &mut a,
+                    (dst, sites.forin.site_addr(lp.site)?, lp),
+                    done,
+                );
+                exec_op(&mut a, pc);
+                a.bind(done);
+            }
+            // Its liveness check `cur in obj`.
+            Op::Relational {
+                dst,
+                instanceof: false,
+                a: key,
+                b: obj,
+            } if l.str.is_some() && sites.forin.key_loop(key).is_some_and(|lp| lp.obj == obj) => {
+                let lp = sites.forin.key_loop(key)?;
+                let (slow, done) = (a.new_label(), a.new_label());
+                super::a64_forin::emit_in(
+                    &mut a,
+                    (l, h),
+                    (dst, key, obj),
+                    (sites.forin.site_addr(lp.site)?, lp, fi_memo(lp.site)),
+                    (slow, done),
+                    &walk,
+                    l.str.as_ref()?.str_special,
+                );
                 a.bind(slow);
                 exec_op(&mut a, pc);
                 a.bind(done);
@@ -3996,6 +4090,9 @@ impl super::JitProto {
             direct_fill: helpers.direct_fill as usize as u64,
             direct_call: helpers.direct_call as usize as u64,
             direct_has_own: helpers.direct_has_own as usize as u64,
+            enum_keys: helpers.enum_keys as usize as u64,
+            has_prop: helpers.has_prop as usize as u64,
+            site_fill: helpers.site_fill as usize as u64,
         };
         let jl = super::compute_jit_layout();
         let (heap_ptr, heap_len) = (jl.props.heap_ptr, jl.props.heap_len);
@@ -4081,6 +4178,7 @@ impl super::JitProto {
             )),
         };
         let mut sites = alloc::boxed::Box::new(Sites::for_ops(&bytecode));
+        sites.forin = super::a64_forin::plan(&bytecode, proto.n_regs);
         // (As the x86-64 tier's `inline_closures`.)
         for (c, op) in sites.closures.iter_mut().zip(bytecode.iter()) {
             *c = matches!(op, Op::MakeClosure { func, captures, .. }
@@ -4178,6 +4276,9 @@ mod tests {
         direct_fill: 0x2_8000,
         direct_call: 0x2_9000,
         direct_has_own: 0x2_a000,
+        enum_keys: 0x2_b000,
+        has_prop: 0x2_c000,
+        site_fill: 0x2_d000,
     };
 
     const L: Layout = Layout {
