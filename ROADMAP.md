@@ -5049,8 +5049,11 @@ method bits `u64::MAX`, not the Number `+0`'s. Per iteration (qemu,
 collector excluded): read-first `push` 1,395 → 667, `Math.sqrt(i)` 412 →
 116, five `Math` calls 1,954 → 440, `Math.sqrt(xs[i & 3] * xs[i & 3])`
 1,408 → 354, `q.push(i); s += q.shift()` 705 → 219; `bench/js` 43.97G →
-38.58G instructions (−12.3%: method_calls −23%, richards_like −22%,
-nbody_like −19%, sort −9%, json −0.5%, the rest within ±0.1%). Still
+39.39G instructions (−10.4%: method_calls −23%, richards_like −22%,
+sort −9%, json −0.5%; first reported as 38.58G / −12.3% with nbody_like
+−19%, but that count's nbody_like runs were cut short by a binary
+replaced under qemu — re-measured 2026-12-26 from read-only copies,
+nbody_like is 10.02G either side). Still
 x86-64-only: the direct static built-ins (`direct_call`: `Array.isArray`,
 `Object.hasOwn`, `String.fromCharCode`, …), the array higher-order
 built-ins' direct run (`array_hof`), the `for-in` `hasOwnProperty` memo,
