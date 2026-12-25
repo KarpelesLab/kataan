@@ -2603,7 +2603,19 @@ pub(crate) fn compile(
                 a.bind(got);
                 a.scvtf(0, 12);
                 a.str_d(0, REGS, slot(dst));
-                a.b(done);
+                // `while (q.length)`: the test right after, on the length
+                // just read (falsy exactly when zero), straight to either
+                // of its successors; the helper's answer reaches the test.
+                match test_of(pc, dst) {
+                    Some(target) if super::len_branch_enabled() => {
+                        let falsy = a.new_label();
+                        a.cbz(12, falsy);
+                        branch_on(&mut a, pc + 1, true, target);
+                        a.bind(falsy);
+                        branch_on(&mut a, pc + 1, false, target);
+                    }
+                    _ => a.b(done),
+                }
                 a.bind(not_array);
                 // A string's memoized `.length` (`a64_str::len`).
                 if let Some(s) = &l.str {

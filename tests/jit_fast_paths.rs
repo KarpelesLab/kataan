@@ -861,3 +861,53 @@ fn array_push_values() {
     let want = "4200|0,0,0,0,0,0,1,2,3,9,8,7,6,5,1,-1|5|0,0,0,0,0,0,1,2,3,9,8,7,6,5|214500|22|189+s189|311376|24|TypeError,TypeError,TypeError,TypeError,201,200,200,TypeError,TypeError,TypeError|4294967295,RangeError4294967295,RangeError4294967295,RangeError4294967295,|1|1|14000|own|TypeErrorTypeError|0|33075|53952|110\n";
     same_everywhere(source, want);
 }
+
+/// Branches on a length (`while (q.length)`): arrays drained, strings sliced,
+/// typed arrays over offsets, receivers whose length is not read inline
+/// (objects, getters, array-likes, holes, functions), a view over a buffer
+/// detached mid-loop, a resizable buffer shrinking, and a `do`-`while`
+/// (a backward branch) on the length.
+#[test]
+fn length_branches() {
+    let source = r#"
+    const log = [];
+    // while (q.length) over arrays, strings, typed arrays; the length changing in the body.
+    function drain(q) { let s = 0; while (q.length) s += q.pop(); return s; }
+    let d = 0;
+    for (let r = 0; r < 300; r++) { const q = []; for (let i = 0; i < r % 20; i++) q.push(i); d += drain(q); }
+    log.push(d);
+    function chars(s) { let n = 0; while (s.length) { n += s.charCodeAt(0); s = s.slice(1); } return n; }
+    let c = 0;
+    for (let r = 0; r < 200; r++) c += chars('ab\u00e9\u{1F600}' + 'x'.repeat(r % 5));
+    log.push(c);
+    function tl(t) { let n = 0; if (t.length) n++; if (!t.length) n += 10; return n; }
+    let tt = 0;
+    const tas = [new Uint8Array(0), new Float64Array(3), new Uint8Array(new ArrayBuffer(8), 8), new Int32Array(new ArrayBuffer(16), 4)];
+    for (let r = 0; r < 500; r++) tt += tl(tas[r % 4]);
+    log.push(tt);
+    // Receivers whose length is not read inline: objects, getters, array-likes, holes, a length of NaN-like values.
+    const odd = [{ length: 0 }, { length: 2 }, { length: '' }, { length: 'x' }, { get length() { return NaN; } }, { length: -0 }, { length: null }, [, ,], Object.assign([], { length: 0 }), function (a, b) {}, 'x', ''];
+    let oo = '';
+    for (let r = 0; r < 100; r++) for (const o of odd) { let k = 0; while (o.length && k < 2) k++; if (r === 99) oo += k; }
+    log.push(oo);
+    // A detached buffer's view (length 0) and a resizable buffer shrinking.
+    const ab = new ArrayBuffer(8);
+    const u = new Uint8Array(ab);
+    let dt = '';
+    for (let r = 0; r < 300; r++) { if (r === 200) ab.transfer(); dt += u.length ? 'y' : 'n'; }
+    log.push(dt.slice(195, 205));
+    const rab = new ArrayBuffer(8, { maxByteLength: 16 });
+    const rv = new Uint8Array(rab);
+    let rs = 0;
+    for (let r = 0; r < 300; r++) { if (r === 100) rab.resize(2); if (r === 200) rab.resize(0); if (rv.length) rs += rv.length; }
+    log.push(rs);
+    // A loop whose test reads the length backward-branching (do-while), and length stored for later use.
+    function dw(a) { let n = 0, len; do { a.pop(); n++; len = a.length; } while (a.length); return n * 100 + len; }
+    let dws = 0;
+    for (let r = 0; r < 300; r++) dws += dw([1, 2, 3, r]);
+    log.push(dws);
+    console.log(log.join('|'));
+"#;
+    let want = "17100|22571400|2750|020200020220|yyyyynnnnn|1000|120000\n";
+    same_everywhere(source, want);
+}
