@@ -11665,6 +11665,18 @@ impl Realm {
         }
     }
 
+    /// Turns GC-verification mode off again (a test knob, for a test that
+    /// observes what a real sweep frees). Only before the first collection:
+    /// nothing has been recorded as swept yet.
+    #[cfg(test)]
+    pub(crate) fn disable_gc_verify(&mut self) {
+        debug_assert_eq!(
+            self.gc_cycles, 0,
+            "GC verification turned off after a collection"
+        );
+        self.heap.disable_gc_verify();
+    }
+
     /// Pins the allocation-pressure trigger at `n` objects, as
     /// `KATAAN_GC_THRESHOLD=<n>` does (a test knob).
     #[cfg(test)]

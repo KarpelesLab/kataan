@@ -4898,6 +4898,10 @@ mod tests {
         let jl = super::super::compute_jit_layout();
         let l = &jl.props;
         let mut realm = Realm::new();
+        // The pools are read below once filled by a sweep, which
+        // GC-verification mode (`KATAAN_GC_VERIFY`) never does: it keeps
+        // every swept slot, `extra` and rare parts included.
+        realm.disable_gc_verify();
         let p = realm.new_object();
         let o = realm.new_object();
         realm.set_object_proto(o, Some(p));

@@ -858,6 +858,13 @@ impl<T> Heap<T> {
         }));
     }
 
+    /// Turns GC-verification mode off (a test knob): later sweeps free what
+    /// they find unreachable again.
+    #[cfg(test)]
+    pub(crate) fn disable_gc_verify(&mut self) {
+        self.poison = None;
+    }
+
     /// How many times a swept-but-retained handle has been resolved in
     /// GC-verification mode (`0` when the mode is off). Non-zero means the
     /// collector's root set is incomplete.
