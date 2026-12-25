@@ -264,8 +264,21 @@ impl Serialized {
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let rest = bytes.strip_prefix(b"KSC1")?;
-        let mut r = Reader { b: rest, depth: 0 };
+        let mut r = Reader {
+            b: rest,
+            depth: 0,
+            objs: 0,
+            max_id: None,
+        };
         let s = r.serialized()?;
+        // Object ids index the deserializer's memory table, which is sized by
+        // the largest id: one beyond the ids the serializer can have issued
+        // (one per transfer and per object node) is malformed — and, from
+        // untrusted bytes (an IPC channel), would allocate gigabytes.
+        let issued = s.transfers.len() as u64 + r.objs;
+        if r.max_id.is_some_and(|m| u64::from(m) >= issued) {
+            return None;
+        }
         r.b.is_empty().then_some(s)
     }
 
@@ -472,6 +485,10 @@ fn put_opt_num(out: &mut Vec<u8>, n: Option<f64>) {
 struct Reader<'a> {
     b: &'a [u8],
     depth: u32,
+    /// Object nodes read so far.
+    objs: u64,
+    /// The largest object id read so far.
+    max_id: Option<u32>,
 }
 
 impl Reader<'_> {
@@ -568,6 +585,8 @@ impl Reader<'_> {
             7 => Node::Ref(self.id()?),
             8 => {
                 let id = self.id()?;
+                self.objs += 1;
+                self.max_id = Some(self.max_id.map_or(id, |m| m.max(id)));
                 Node::Obj(id, Box::new(self.obj()?))
             }
             _ => return None,
@@ -1744,5 +1763,29 @@ impl Ctx<'_> {
         obj.as_handle()
             .map(Handle::from_raw)
             .is_some_and(|h| self.interp.realm.get_property(h, UNTRANSFERABLE).is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn date_with_id(id: u32) -> Vec<u8> {
+        Serialized {
+            root: Node::Obj(id, Box::new(Obj::Date(0.0))),
+            transfers: Vec::new(),
+        }
+        .to_bytes()
+        .unwrap()
+    }
+
+    #[test]
+    fn from_bytes_rejects_object_ids_never_issued() {
+        // The id a serializer issues to a lone object is 0.
+        assert!(Serialized::from_bytes(&date_with_id(0)).is_some());
+        // An id past every issued one would size the deserializer's memory
+        // table by it (u32::MAX: a 32 GiB allocation from a few bytes).
+        assert!(Serialized::from_bytes(&date_with_id(1)).is_none());
+        assert!(Serialized::from_bytes(&date_with_id(u32::MAX)).is_none());
     }
 }
