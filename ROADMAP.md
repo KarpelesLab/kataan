@@ -5032,6 +5032,30 @@ read (`arr_push::method_read_enabled`: `a.push` read before its arguments
 still calls `jit_helper_get_method_site`), `Math.f` computed inline, and
 `shift`.
 
+**aarch64 array-method reads, `Math.f`, `shift` (2026-12-26):** the three
+items left open above are done on aarch64. The read of `a.push` / `pop` /
+`shift` before a call's arguments is the built-in the `GetMethod` site's
+proof found, with no call (an array with no side-table state and the
+running realm's default `[[Prototype]]` record, the proof's slot still
+holding the method); any other `GetMethod` reads through its site's chain
+cache, as a `CallMethod` does (the shared `chain_ways`). `Math.sqrt`,
+`abs`, `floor`, `ceil`, `trunc`, `round`, `clz32`, `imul` and `max` /
+`min` of one to four Numbers are computed in place (`src/jit/a64_math.rs`)
+under x86-64's proofs: the site's `MathMemo` at a `CallMethod` (a failed
+refill backs off for 64 calls, `Sites::math_skips`), the call site's
+identity memo at a `CallWithMethod`. `a.shift()` of an array of at most
+one element removes it in place. An empty `MathMemo` now records the
+method bits `u64::MAX`, not the Number `+0`'s. Per iteration (qemu,
+collector excluded): read-first `push` 1,395 → 667, `Math.sqrt(i)` 412 →
+116, five `Math` calls 1,954 → 440, `Math.sqrt(xs[i & 3] * xs[i & 3])`
+1,408 → 354, `q.push(i); s += q.shift()` 705 → 219; `bench/js` 43.97G →
+38.58G instructions (−12.3%: method_calls −23%, richards_like −22%,
+nbody_like −19%, sort −9%, json −0.5%, the rest within ±0.1%). Still
+x86-64-only: the direct static built-ins (`direct_call`: `Array.isArray`,
+`Object.hasOwn`, `String.fromCharCode`, …), the array higher-order
+built-ins' direct run (`array_hof`), the `for-in` `hasOwnProperty` memo,
+and the numeric tier's speculative loop versions around `Math.f`.
+
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
 Four O(subject) costs on matches that should be O(1) are fixed: the scan retried
