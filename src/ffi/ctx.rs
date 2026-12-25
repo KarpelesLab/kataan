@@ -209,7 +209,10 @@ fn pack<T>(index: usize, generation: u32) -> *mut T {
 /// Splits a token into `(index, generation)`.
 fn unpack<T>(token: *mut T) -> (usize, u32) {
     let a = token.addr();
-    (a & ((1usize << IDX_BITS) - 1), (a >> IDX_BITS) as u32 & GEN_MASK)
+    (
+        a & ((1usize << IDX_BITS) - 1),
+        (a >> IDX_BITS) as u32 & GEN_MASK,
+    )
 }
 
 /// Splits a `kt_ref` / `kt_deferred` token into the persistent slot it names
@@ -2378,7 +2381,10 @@ mod tests {
             assert_eq!(kt_ref_new(ctx, b, &mut rb), 0);
             assert_eq!(unpack_slot(ra).unwrap().0, unpack_slot(rb).unwrap().0);
             let mut v: kt_value = ptr::null_mut();
-            assert_eq!(kt_ref_get(ctx, ra, &mut v), KtStatus::InvalidHandle as c_int);
+            assert_eq!(
+                kt_ref_get(ctx, ra, &mut v),
+                KtStatus::InvalidHandle as c_int
+            );
             assert_eq!(kt_ref_delete(ctx, ra), KtStatus::InvalidHandle as c_int);
             assert_eq!(kt_ref_get(ctx, rb, &mut v), 0);
             assert_eq!(kt_ref_delete(ctx, rb), 0);
