@@ -22,7 +22,8 @@
 //! inline (`defines.cjs`), conditions on values of every kind, which it
 //! tests inline (`truthy.cjs`), and built-in functions' own properties and
 //! `f.call(…)` calls, which it makes with no helper (`fncall.cjs`), and
-//! calls whose callee a site's identity memos remember (`callmemo.cjs`). Every fixture runs interpreted
+//! calls whose callee a site's identity memos remember (`callmemo.cjs`),
+//! and inlined calls on receivers made afresh each iteration (`layouts.cjs`). Every fixture runs interpreted
 //! (`KATAAN_JIT=0`), with the default tiering, and with every function
 //! compiled on its first call (`KATAAN_JIT=eager`), which must all print
 //! Node's output.
@@ -196,6 +197,11 @@ fn builtin_reads_and_fn_calls_match_node() {
 #[test]
 fn call_memos_match_node() {
     check("callmemo.cjs");
+}
+
+#[test]
+fn fresh_receivers_match_node() {
+    check("layouts.cjs");
 }
 
 /// The hot callers of the fixtures do inline their calls (the compile log

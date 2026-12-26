@@ -1,0 +1,5 @@
+chain [ 5000, 10000, 20003 ]
+replaced [ 2000, 2500, 14996 ]
+shadowed 145864
+layoutsAndProtos 102144
+churn [ 30000, 236, 15000 ]

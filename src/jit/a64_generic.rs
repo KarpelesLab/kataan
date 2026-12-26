@@ -959,7 +959,11 @@ pub(crate) fn compile_with(
             i64::from(frame - 16)
         });
     let frame = frame;
-    for k in inl_proofs.iter().flatten().map(|p| p.key) {
+    for k in inl_proofs
+        .iter()
+        .flatten()
+        .flat_map(|p| core::iter::once(p.key).chain(p.shape))
+    {
         a.clear_after_calls(Some(k));
     }
     for &k in inl_fresh.iter().chain(&lit_fresh).flatten() {
@@ -992,7 +996,11 @@ pub(crate) fn compile_with(
         if let Some(s) = &inl_slots {
             super::a64_inline::emit_prologue(a, s);
         }
-        for k in inl_proofs.iter().flatten().map(|p| p.key) {
+        for k in inl_proofs
+            .iter()
+            .flatten()
+            .flat_map(|p| core::iter::once(p.key).chain(p.shape))
+        {
             a.str(super::a64::ZR, FP, k);
         }
         for &k in inl_fresh.iter().chain(&lit_fresh).flatten() {

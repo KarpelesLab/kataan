@@ -85,7 +85,7 @@
 #![cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 
 use super::Label;
-use super::a64::{A64Assembler, Cond, FP, IP0, IP1, SP};
+use super::a64::{A64Assembler, Cond, FP, IP0, IP1, SP, ZR};
 use super::a64_generic::{CTX, Layout, REGS, slot};
 use crate::nanbox::NanBox;
 use crate::nbvm::{FnProto, Op, Reg};
@@ -567,8 +567,10 @@ impl Plan {
                 if g.share == Some(Share::Later) {
                     return None;
                 }
+                let layout = layout_proofs_enabled();
                 let bytes = match g.src {
                     Src::Reg(_) => 16,
+                    Src::Method(..) | Src::Accessor(_) if layout => 48,
                     Src::Method(..) | Src::Accessor(_) => 32,
                     // (Its `this` is made each time: the proof covers the
                     // record's checks and the limits, `emit_guard`.)
@@ -585,6 +587,8 @@ impl Plan {
                     caps: at + 8,
                     holder: at + 16,
                     method: at + 24,
+                    shape: (bytes == 48).then_some(at + 32),
+                    proto: at + 40,
                 };
                 at += bytes;
                 Some(p)
@@ -687,6 +691,14 @@ fn proofs_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64INLPROOF").is_none_or(|v| v != "0"))
 }
 
+/// Whether a method's or accessor's guard proof also records the layout it
+/// found the method through ([`Proof::shape`]; `KATAAN_JIT_A64LAYOUTPROOF=0`
+/// turns it off; read once per process).
+fn layout_proofs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64LAYOUTPROOF").is_none_or(|v| v != "0"))
+}
+
 /// A guard's **proof** (the x86-64 tier's run-proved guards): frame words
 /// (`fp`-relative) recording what its last full identification found. The
 /// key, the bitwise NOT of the callee value's bits (a [`Src::Reg`] guard)
@@ -703,12 +715,24 @@ fn proofs_enabled() -> bool {
 /// for a method, the same receiver finds its method in the same holder
 /// slot (`holder`), whose value compiled code may store, so that value is
 /// compared with the one found (`method`).
+///
+/// A method's or an inherited accessor's proof also records the **layout**
+/// its last identification found the method through (`shape`, `proto`:
+/// the receiver's shape word and `[[Prototype]]` when the entry that hit
+/// was an inherited one, else `0`), emptied with the key and on every
+/// failed identification (x86-64's `GuardMemo`, kept in the frame): while
+/// it holds, no Rust code has run since either, so another receiver of
+/// that layout with no accessors of its own finds the method in the same
+/// holder slot too — the receiver a loop makes afresh each iteration
+/// (`v = v.add(d)`) skips the lookup and the callee's decode.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Proof {
     pub key: i64,
     pub caps: i64,
     pub holder: i64,
     pub method: i64,
+    pub shape: Option<i64>,
+    pub proto: i64,
 }
 
 /// The prologue's part: no activation materialized. Clobbers `x9`.
@@ -825,6 +849,60 @@ pub(crate) fn emit_guard(
             a.ldr(12, FP, p.caps);
             a.b(proven);
             a.bind(full);
+            if let (Some(sh), Src::Method(recv, _) | Src::Accessor(recv)) = (p.shape, g.src) {
+                // 0b. The layout proof: a receiver of the layout the last
+                //     identification found the method through (an ordinary
+                //     shaped object, not host-exotic, with no accessors of
+                //     its own), since the last call, its holder still
+                //     holding the method found.
+                let deep = a.new_label();
+                let no_acc = a.new_label();
+                a.ldr(11, FP, sh);
+                a.cbz(11, deep);
+                a.ldr(9, REGS, slot(recv));
+                (walks.walk)(a, deep);
+                a.ldrb(10, 14, i64::from(l.off_cell_tag));
+                a.cmp_imm(10, i64::from(l.cell_object_disc));
+                a.b_cond(Cond::Ne, deep);
+                if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
+                    a.ldrb(10, 14, i64::from(l.off_od_tag));
+                    a.cmp_imm(10, i64::from(l.obj_shaped_disc));
+                    a.b_cond(Cond::Ne, deep);
+                }
+                a.ldrb(10, 14, i64::from(l.off_jit_flags));
+                a.tbnz(
+                    10,
+                    crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
+                    deep,
+                );
+                a.ldr(10, 14, i64::from(l.off_shape));
+                a.ldr(11, FP, sh);
+                a.cmp(10, 11);
+                a.b_cond(Cond::Ne, deep);
+                a.ldr(10, 14, i64::from(l.off_proto));
+                a.ldr(11, FP, p.proto);
+                a.cmp(10, 11);
+                a.b_cond(Cond::Ne, deep);
+                a.ldr(10, 14, i64::from(l.off_extra));
+                a.cbz(10, no_acc);
+                a.ldr(10, 10, i64::from(l.extra_rare));
+                a.cbz(10, no_acc);
+                a.ldr(10, 10, i64::from(l.rare_acc_len));
+                a.cbnz(10, deep);
+                a.bind(no_acc);
+                a.ldr(15, FP, p.holder);
+                a.ldr(9, 15, 0);
+                a.ldr(10, FP, p.method);
+                a.cmp(9, 10);
+                a.b_cond(Cond::Ne, deep);
+                // (This receiver's identity proof from here.)
+                a.ldr(10, REGS, slot(recv));
+                a.mvn(10, 10);
+                a.str(10, FP, p.key);
+                a.ldr(12, FP, p.caps);
+                a.b(proven);
+                a.bind(deep);
+            }
         }
         // 1. The callee value, in x9 (a method's holder slot address in x8).
         match g.src {
@@ -839,6 +917,20 @@ pub(crate) fn emit_guard(
                 (walks.chain)(a, ms, (got, early, early));
                 a.bind(got);
                 a.mov(8, 15);
+                // (The layout, when the entry that hit, `x3`, is an
+                // inherited one.)
+                if let Some(sh) = proof.and_then(|p| p.shape.map(|sh| (sh, p.proto))) {
+                    use super::props::entry_off as E;
+                    let own = a.new_label();
+                    let noted = a.new_label();
+                    a.ldr_w(10, 3, i64::from(E::DEPTH));
+                    a.cbz(10, own);
+                    note_layout(a, l, sh);
+                    a.b(noted);
+                    a.bind(own);
+                    a.str(ZR, FP, sh.0);
+                    a.bind(noted);
+                }
             }
             Src::Accessor(recv) => {
                 let got = a.new_label();
@@ -849,6 +941,18 @@ pub(crate) fn emit_guard(
                 emit_accessor_lookup(a, l, (ms, g.setter), (got, early));
                 a.bind(got);
                 a.mov(8, 15);
+                // (The layout, when an entry hit: `x3` is the entry, `0`
+                // when the own-accessor memo did.)
+                if let Some(sh) = proof.and_then(|p| p.shape.map(|sh| (sh, p.proto))) {
+                    let own = a.new_label();
+                    let noted = a.new_label();
+                    a.cbz(3, own);
+                    note_layout(a, l, sh);
+                    a.b(noted);
+                    a.bind(own);
+                    a.str(ZR, FP, sh.0);
+                    a.bind(noted);
+                }
             }
             Src::Construct(_) => {}
         }
@@ -1047,11 +1151,24 @@ pub(crate) fn emit_guard(
         a.str(10, FP, ps.key);
     }
     a.bind(fail);
+    // (A failed identification proves no layout.)
+    if let Some(sh) = proof.and_then(|p| p.shape) {
+        a.str(ZR, FP, sh);
+    }
     if !fused {
         a.mov_imm(10, NanBox::boolean(false).to_bits());
         a.str(10, REGS, slot(dst));
     }
     a.b(miss);
+}
+
+/// Records the walked receiver's (`x14`) layout in a proof's layout words
+/// (`shape`, `proto`: see [`Proof`]). Clobbers `x10`.
+fn note_layout(a: &mut A64Assembler, l: &Layout, (shape, proto): (i64, i64)) {
+    a.ldr(10, 14, i64::from(l.off_shape));
+    a.str(10, FP, shape);
+    a.ldr(10, 14, i64::from(l.off_proto));
+    a.str(10, FP, proto);
 }
 
 /// With `x14` the walked receiver's slot (and `x9` its bits): its
@@ -1071,7 +1188,8 @@ pub(crate) fn emit_guard(
 /// cell's generation they carry) at the memo's key epoch (the same
 /// accessor list: every change to it bumps the epoch), whose getter or
 /// setter, read from the memo's word (its address in `x15`), goes to
-/// `got`. Clobbers `x3..x5`, `x10..x12`.
+/// `got`. At `got`, `x3` is the entry that hit, or `0` for the own-accessor
+/// memo. Clobbers `x3..x5`, `x10..x12`.
 fn emit_accessor_lookup(
     a: &mut A64Assembler,
     l: &Layout,
@@ -1117,6 +1235,8 @@ fn emit_accessor_lookup(
         a.b_cond(Cond::Ne, fail);
         a.add_imm(15, 3, i64::from(if setter { o_set } else { o_get }));
         a.ldr(9, 15, 0);
+        // (No entry: `x3` = 0.)
+        a.mov_imm(3, 0);
         a.b(got);
     } else {
         a.cbnz(10, fail);

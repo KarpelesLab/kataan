@@ -5747,6 +5747,27 @@ fixture `callmemo.cjs` (one closure again and again, fresh closures at one
 site, more functions at one site than it has ways, a callee replaced
 mid-loop, collections moving cells during the loops, recursion).
 
+**aarch64 layout proofs of inlined method guards (2026-12-26)** (§2.1): an
+inlined method call's or inherited accessor's guard proof (`a64_inline::
+Proof`) was keyed by the receiver's identity, so a receiver made afresh
+each iteration (method_calls' `v = v.add(d)`, then `v.len2`) took the full
+lookup through the chain cache and the callee's decode every time. The
+proof now also records the layout its last identification found the method
+through — the receiver's shape word and `[[Prototype]]`, when the entry
+that hit was an inherited one — emptied with its key by the prologue,
+after every call and on a failed identification (x86-64's `GuardMemo`,
+kept in the frame; `KATAAN_JIT_A64LAYOUTPROOF=0` turns it off): while it
+holds no Rust code has run since, so another receiver of that layout (an
+ordinary shaped object, not host-exotic) with no accessors of its own
+finds the method in the same holder slot, whose value is still compared
+with the one found. Per iteration (qemu, against the entry above):
+method_calls' loop 930 → 789; richards_like's scheduler step 22,065 →
+21,614. `bench/js`, on that build with and without this entry:
+method_calls −6.92%, richards_like −2.02%. New fixture `layouts.cjs`
+(fresh receivers each iteration, the method and the getter replaced on the
+prototype mid-loop, own data properties and own accessors shadowing them,
+receivers of other layouts and prototypes, two classes, collections).
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored
