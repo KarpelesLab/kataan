@@ -73,8 +73,9 @@
 //!
 //! Which sites a body inlines here ([`site_ok`], [`callee_ok`]): method
 //! calls, calls of a value, of a method read before their arguments and of
-//! a computed key's, property reads and writes of inherited getters and
-//! setters, and `new` of a base constructor, at up to three levels. Every
+//! a computed key's, property reads and writes of getters and setters
+//! (inherited, or the receiver's own), and `new` of a base constructor,
+//! at up to three levels. Every
 //! other site keeps its call. `KATAAN_JIT_A64INL=0` turns inlining off
 //! here.
 
@@ -285,6 +286,8 @@ pub(crate) struct Guard {
     pub parent: Option<u32>,
     /// How a polymorphic site's ways share one identification ([`Share`]).
     pub share: Option<Share>,
+    /// A [`Src::Accessor`] guard's call is a write (it calls a setter).
+    pub setter: bool,
 }
 
 /// A polymorphic site's ways (`Op::InlineGuard::poly`), whose guards run in
@@ -467,6 +470,10 @@ impl Plan {
                             _ if chained(ops, pc) => Some(Share::Later),
                             _ => None,
                         },
+                        setter: matches!(
+                            ops.get(call),
+                            Some(Op::SetProp { .. } | Op::SetPropStrict { .. })
+                        ),
                     });
                     open.push((g, pc + 2));
                 }
@@ -781,7 +788,7 @@ pub(crate) fn emit_guard(
                 a.cbz(10, early);
                 a.ldr(9, REGS, slot(recv));
                 (walks.walk)(a, early);
-                emit_accessor_lookup(a, l, ms, (got, early));
+                emit_accessor_lookup(a, l, (ms, g.setter), (got, early));
                 a.bind(got);
                 a.mov(8, 15);
             }
@@ -972,18 +979,30 @@ pub(crate) fn emit_guard(
     a.b(miss);
 }
 
-/// With `x14` the walked receiver's slot: its inherited accessor through
-/// the accessor site `ms` (a getter for a read's site, a setter for a
-/// write's: what its slow path records, `MethodSite::fill_get` /
-/// `fill_set`) in `x9`, the address it was read from in `x15`, then to
-/// `got`; anything else to `fail`. The receiver must be an ordinary shaped
-/// object, not host-exotic, with no accessors of its own (what the entries
-/// record), and an entry of its layout must hold an accessor (a data
-/// property is a miss) found at a prototype level as validated at the
-/// prototype epoch the entry was stamped with — its `[[Prototype]]` the
-/// recorded one, the accessor at its recorded address. Clobbers `x3..x5`,
-/// `x10..x12`.
-fn emit_accessor_lookup(a: &mut A64Assembler, l: &Layout, ms: u64, (got, fail): (Label, Label)) {
+/// With `x14` the walked receiver's slot (and `x9` its bits): its
+/// inherited accessor through the accessor site `ms` (a getter for a
+/// read's site, a setter for a write's — `setter`: what its slow path
+/// records, `MethodSite::fill_get` / `fill_set`) in `x9`, the address it
+/// was read from in `x15`, then to `got`; anything else to `fail`. The
+/// receiver must be an ordinary shaped object, not host-exotic, with no
+/// accessors of its own (what the entries record), and an entry of its
+/// layout must hold an accessor (a data property is a miss) found at a
+/// prototype level as validated at the prototype epoch the entry was
+/// stamped with — its `[[Prototype]]` the recorded one, the accessor at
+/// its recorded address. A receiver with accessors of its own is the
+/// site's **own-accessor memo**'s (`MethodSite::fill_own_acc`, as the
+/// x86-64 tier's `emit_own_acc`; `call_seq::own_acc_enabled`), or a miss:
+/// the memo's receiver (the same bits, so the same live object, whose
+/// cell's generation they carry) at the memo's key epoch (the same
+/// accessor list: every change to it bumps the epoch), whose getter or
+/// setter, read from the memo's word (its address in `x15`), goes to
+/// `got`. Clobbers `x3..x5`, `x10..x12`.
+fn emit_accessor_lookup(
+    a: &mut A64Assembler,
+    l: &Layout,
+    (ms, setter): (u64, bool),
+    (got, fail): (Label, Label),
+) {
     use super::props::entry_off as E;
     a.ldrb(10, 14, i64::from(l.off_cell_tag));
     a.cmp_imm(10, i64::from(l.cell_object_disc));
@@ -1005,7 +1024,28 @@ fn emit_accessor_lookup(a: &mut A64Assembler, l: &Layout, ms: u64, (got, fail): 
     a.ldr(10, 10, i64::from(l.extra_rare));
     a.cbz(10, no_acc);
     a.ldr(10, 10, i64::from(l.rare_acc_len));
-    a.cbnz(10, fail);
+    if super::call_seq::own_acc_enabled() {
+        // Accessors of its own: the site's memo of them, or a miss.
+        let (o_recv, o_epoch, o_get, o_set) = super::props::MethodSite::own_acc_offsets();
+        a.cbz(10, no_acc);
+        a.mov_wide(3, ms);
+        a.ldr(10, 3, i64::from(o_recv));
+        a.cmp(9, 10);
+        a.b_cond(Cond::Ne, fail);
+        a.ldr_w(
+            10,
+            14,
+            i64::from(super::compute_jit_layout().props.off_epoch),
+        );
+        a.ldr(11, 3, i64::from(o_epoch));
+        a.cmp(10, 11);
+        a.b_cond(Cond::Ne, fail);
+        a.add_imm(15, 3, i64::from(if setter { o_set } else { o_get }));
+        a.ldr(9, 15, 0);
+        a.b(got);
+    } else {
+        a.cbnz(10, fail);
+    }
     a.bind(no_acc);
     // x3 = the way, x4 = ways left, x5 = the receiver's layout.
     let way = a.new_label();

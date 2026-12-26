@@ -5313,6 +5313,22 @@ mutually, through a method, a closure, a spread, from a hot caller, and
 throwing at the bottom; recorded from the interpreter, as Node has no
 proper tail calls).
 
+**aarch64 own accessors in inlined calls (2026-12-26)** (§2.1): an inlined
+getter's or setter's guard (`a64_inline`) takes a receiver with accessors
+of its own through its site's own-accessor memo
+(`MethodSite::fill_own_acc`, which the site helpers fill; x86-64's
+`emit_own_acc`): the memo's receiver (the same bits, so the same live
+object) at the memo's key epoch (the same accessor list), its getter or
+setter read from the memo's word, which a guard's proof then compares as
+it does an inherited accessor's holder slot. Before, such a receiver
+always missed (the guard was emitted and the call made). Per iteration
+(qemu, against 5f166e91): `s += o.v` of an object literal's own getter
+1,780 → 166. New fixture `ownacc.cjs` (an object literal's getter and
+setter, `Object.defineProperty`'s, one redefined, deleted and turned into
+a data property mid-loop, two receivers taking turns at one site, an own
+accessor shadowing an inherited one, a throwing setter, an accessor on a
+function).
+
 **aarch64 numeric tier: loop regions (2026-12-26)** (§2.1): the aarch64
 baseline body gets the numeric tier's loop regions
 (`src/jit/a64_numtier.rs`). An innermost loop whose ops are all
