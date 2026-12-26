@@ -496,7 +496,8 @@ impl Realm {
     /// read in `memo` for [`regexp_read_hit`](Self::regexp_read_hit): the
     /// value. When the prototype's `exec` is the running realm's intrinsic
     /// `RegExp.prototype.exec` (an `N_REGEXP_PROTO_FN` bound native of entry
-    /// `exec`), its slot too. `None`, with `memo` left as it was (it is
+    /// `exec`) and the prototype is the running realm's own, its slot too.
+    /// `None`, with `memo` left as it was (it is
     /// checked whole at each use), for anything else.
     pub(crate) fn regexp_read_fill(
         &self,
@@ -513,9 +514,17 @@ impl Realm {
         if slot == u32::MAX {
             return None;
         }
+        // (`exec` proved only on the running realm's own prototype, as the
+        // host's `regexp_pristine` proves it.)
+        let running_proto = if self.in_created_realm {
+            self.running_regexp_default().map(|(_, p)| p)
+        } else {
+            self.regexp_default_proto
+        };
         let (exec_slot, exec) = match self.own_data_probe(proto, "exec") {
             Some((s, e))
                 if s != u32::MAX
+                    && running_proto == Some(proto)
                     && e.as_handle().map(Handle::from_raw).is_some_and(|f| {
                         self.is_running_realm_fn(f)
                             && self.bound_entry_at(f)

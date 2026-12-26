@@ -1004,7 +1004,9 @@ pub(super) fn try_call(
     // memo of the read (a plain RegExp whose prototype still holds what the
     // site last read there, `RegexpRead`), with no chain walk; called
     // straight away when that is the intrinsic the site resolved.
-    if let Some(r) = recv.as_handle().map(Handle::from_raw)
+    if let Some(site) = cache.native.as_deref()
+        && matches!(site.op, FastOp::RegExpCall(_))
+        && let Some(r) = recv.as_handle().map(Handle::from_raw)
         && let Some(v) = regexp_site_call(ctx, recv, r, regs, args, cache)
     {
         return Some(v);
@@ -1072,17 +1074,28 @@ pub(super) fn try_call(
     // plain one's lookup started at its prototype: `this_h`.)
     if matches!(op, FastOp::RegExpCall(_))
         && let Some(r) = this_h.or((!prim).then_some(h))
-        && site.rx_fills < FILL_LIMIT
     {
-        site.rx_fills += 1;
-        let v = ctx.realm.regexp_read_fill(r, key, &mut site.rx);
-        if v.map(NanBox::to_bits) != Some(method) {
-            site.rx = RegexpRead::EMPTY;
-        }
+        regexp_site_fill(&ctx.realm, site, r, key);
     }
     match this_h {
         Some(s) => run_op(ctx, funcs, op, method, recv, s, false, regs, args),
         None => run_op(ctx, funcs, op, method, recv, h, prim, regs, args),
+    }
+}
+
+/// Fills `site`'s memo of the read of `key` off the RegExp at `r`
+/// ([`NativeSite::rx`]), for [`regexp_site_call`], when that read finds the
+/// method the site resolved (at most [`FILL_LIMIT`] times).
+#[cold]
+#[inline(never)]
+fn regexp_site_fill(realm: &Realm, site: &mut NativeSite, r: Handle, key: &str) {
+    if site.rx_fills >= FILL_LIMIT {
+        return;
+    }
+    site.rx_fills += 1;
+    let v = realm.regexp_read_fill(r, key, &mut site.rx);
+    if v.map(NanBox::to_bits) != Some(site.method) {
+        site.rx = RegexpRead::EMPTY;
     }
 }
 
