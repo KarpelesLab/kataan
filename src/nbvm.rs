@@ -1700,6 +1700,23 @@ pub trait VmHost {
     /// A throw from `next`, a non-object result, a throwing `done`/`value`
     /// getter, or a host fault.
     fn iter_step(&mut self, iter: NanBox, next: NanBox) -> Result<Option<NanBox>, HostError>;
+    /// [`iter_step`](Self::iter_step) of a RegExp String Iterator `iter`
+    /// whose state the VM read from the realm's learned layout (`state`: its
+    /// matcher, subject and flag bits) and whose `next` is the running
+    /// realm's built-in one: the step's value, or `None` once done. A host
+    /// with no such step takes [`iter_step`](Self::iter_step).
+    ///
+    /// # Errors
+    /// As [`iter_step`](Self::iter_step).
+    fn rsi_step(
+        &mut self,
+        iter: NanBox,
+        next: NanBox,
+        state: [NanBox; 3],
+    ) -> Result<Option<NanBox>, HostError> {
+        let _ = state;
+        self.iter_step(iter, next)
+    }
     /// `IteratorClose` on a normal completion: calls `return`, if any.
     ///
     /// # Errors
@@ -2621,6 +2638,20 @@ fn vm_iter_step(
         return Ok(None);
     }
     let (it, nx) = (regs[iter as usize], regs[next as usize]);
+    // A RegExp String Iterator (`matchAll`) in the learned layout with the
+    // built-in `next`: the host's step of it, with no other kind tried.
+    if let Some(state) = crate::nbexec::rsi_state(&ctx.realm, it, nx) {
+        regs[done as usize] = NanBox::boolean(true);
+        return match with_host_regs(ctx, regs, |h| h.rsi_step(it, nx, state)) {
+            Some(Ok(Some(v))) => {
+                regs[done as usize] = NanBox::boolean(false);
+                Ok(Some(v))
+            }
+            Some(Ok(None)) => Ok(None),
+            Some(Err(e)) => Err(e.into()),
+            None => Err(VmError::Unsupported),
+        };
+    }
     // A built-in Map/Set (or snapshot) iterator with the shared built-in
     // `next`: its step needs only the realm, and no result object.
     if let Some(step) = crate::nbexec::realm_builtin_iter_step(&mut ctx.realm, nx, it) {

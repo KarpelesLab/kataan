@@ -3739,6 +3739,18 @@ pub(crate) fn coll_iter_step_lean(realm: &mut Realm, it: NanBox) -> Option<Optio
     }))
 }
 
+/// The state of a RegExp String Iterator `it` (`matchAll`'s) in the
+/// realm's learned layout — its matcher, subject and flag bits — when its
+/// `next` is the running realm's built-in one: what the host's step of it
+/// (`VmHost::rsi_step`) reads. `None` for anything else.
+#[inline]
+pub(crate) fn rsi_state(realm: &Realm, it: NanBox, next: NanBox) -> Option<[NanBox; 3]> {
+    let layout = realm.rsi_layout.as_ref()?;
+    let state = layout.peek(realm, Handle::from_raw(it.as_handle()?))?;
+    let nh = Handle::from_raw(next.as_handle()?);
+    (realm.native_at(nh) == Some(N_GEN_ITER_NEXT) && realm.is_running_realm_fn(nh)).then_some(state)
+}
+
 pub(crate) fn realm_builtin_iter_step(
     realm: &mut Realm,
     next: NanBox,

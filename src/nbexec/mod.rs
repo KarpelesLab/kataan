@@ -3332,7 +3332,7 @@ mod iter_plain;
 mod iterator;
 #[cfg(all(feature = "jit", jit_native))]
 pub(crate) use iterator::coll_iter_step_lean;
-pub(crate) use iterator::{realm_builtin_entry_step, realm_builtin_iter_step};
+pub(crate) use iterator::{realm_builtin_entry_step, realm_builtin_iter_step, rsi_state};
 mod dataview_fast;
 mod error_stack;
 mod json;
@@ -11049,6 +11049,25 @@ impl crate::nbvm::VmHost for Interp {
             self.realm.host_roots.vouch();
         }
         Interp::iter_step(self, it, next).map_err(exec_to_host)
+    }
+
+    fn rsi_step(
+        &mut self,
+        iter: NanBox,
+        next: NanBox,
+        state: [NanBox; 3],
+    ) -> Result<Option<NanBox>, crate::nbvm::HostError> {
+        // (The running realm's `next`, not vouched: as `iter_step`'s.)
+        if let Some(it) = iter.as_handle().map(Handle::from_raw)
+            && let Some(nh) = next.as_handle().map(Handle::from_raw)
+            && self.get_function_realm(nh) == self.cur_realm
+        {
+            let [m, s, f] = state;
+            return self
+                .regexp_string_iter_value(it, m, s, f)
+                .map_err(exec_to_host);
+        }
+        crate::nbvm::VmHost::iter_step(self, iter, next)
     }
 
     fn array_iterator_at(&mut self, arr: NanBox, index: usize) -> NanBox {

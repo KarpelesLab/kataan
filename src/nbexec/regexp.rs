@@ -1538,7 +1538,24 @@ impl Interp {
         let bits = (global as u32) | ((unicode as u32) << 1);
         self.realm
             .set_hidden_property(obj, RSI_FLAGS, NanBox::number(f64::from(bits)));
+        // (Learned from the first iterator, so that its first step too is
+        // the VM's direct one: `nbexec::rsi_state`.)
+        self.learn_rsi_layout(obj);
         Ok(NanBox::handle(obj.to_raw()))
+    }
+
+    /// Learns the layout of the RegExp String Iterator `h` (its matcher,
+    /// subject and flag bits, no done mark) for the steps that read its
+    /// state by slot, unless one is known already.
+    fn learn_rsi_layout(&mut self, h: Handle) {
+        if self.realm.rsi_layout.is_none() {
+            self.realm.rsi_layout = crate::realm::hidden_layout::HiddenLayout::learn(
+                &self.realm,
+                h,
+                [RSI_MATCHER, RSI_STR, RSI_FLAGS],
+                &[GEN_DONE, GEN_COLL, GEN_TA, GEN_ARR, GEN_STR, GEN_BUF],
+            );
+        }
     }
 
     /// `%RegExpStringIteratorPrototype%.next` (spec 22.2.9.2.1). Calls
@@ -1561,14 +1578,7 @@ impl Interp {
             .realm
             .get_property(h, RSI_FLAGS)
             .unwrap_or(NanBox::undefined());
-        if self.realm.rsi_layout.is_none() {
-            self.realm.rsi_layout = crate::realm::hidden_layout::HiddenLayout::learn(
-                &self.realm,
-                h,
-                [RSI_MATCHER, RSI_STR, RSI_FLAGS],
-                &[GEN_DONE, GEN_COLL, GEN_TA, GEN_ARR, GEN_STR, GEN_BUF],
-            );
-        }
+        self.learn_rsi_layout(h);
         self.regexp_string_iter_step(h, matcher_v, str_v, flags_v)
     }
 
@@ -1607,16 +1617,20 @@ impl Interp {
         let unicode = bits & 2 != 0;
         // `RegExpExec(matcher, S)`: over a pristine matcher (its `exec` the
         // intrinsic, read without running code) `RegExpBuiltinExec` itself.
+        // (Its result's element 0 is then the match's text, a string whose
+        // emptiness is its span's.)
+        #[cfg_attr(not(feature = "regex"), allow(unused_mut))]
+        let mut span = (0, 0);
         #[cfg(feature = "regex")]
         let lean = match matcher_v.as_handle().map(Handle::from_raw) {
             Some(mh) if self.regexp_pristine(mh, NEED_EXEC) => {
-                self.regexp_exec_lean(mh, str_v, true)
+                self.regexp_exec_lean_at(mh, str_v, true, &mut span)
             }
             _ => None,
         };
         #[cfg(not(feature = "regex"))]
-        let lean = None;
-        let lean_hit = lean.is_some();
+        let lean: Option<NanBox> = None;
+        let lean_empty = lean.map(|_| span.0 == span.1);
         let result = match lean {
             Some(v) => v,
             None => self.regexp_exec(matcher_v, str_v)?,
@@ -1634,19 +1648,7 @@ impl Interp {
         // Global: `matchStr = ToString(Get(match, "0"))`; on an empty match,
         // bump the matcher's `lastIndex` so iteration terminates.
         if let Some(rh) = result.as_handle().map(Handle::from_raw) {
-            // (A built-in match array's element 0 is its own data property,
-            // a string: read in place.)
-            let known = if lean_hit {
-                self.realm
-                    .array_elements(rh)
-                    .and_then(|e| e.first().copied())
-                    .and_then(|v| v.as_handle())
-                    .and_then(|s| self.realm.string_utf16_len(Handle::from_raw(s)))
-                    .map(|n| n == 0)
-            } else {
-                None
-            };
-            let empty = match known {
+            let empty = match lean_empty {
                 Some(e) => e,
                 None => {
                     let match0 = self.get_own_fast(rh, "0")?;

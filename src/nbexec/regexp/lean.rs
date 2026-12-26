@@ -747,7 +747,20 @@ impl Interp {
     /// failure resetting `lastIndex` to 0 and a success setting it to the
     /// match's end (both only when global or sticky), the legacy match
     /// record updated on success.
+    #[inline]
     pub(crate) fn regexp_exec_lean(&mut self, h: Handle, o: NanBox, array: bool) -> Option<NanBox> {
+        self.regexp_exec_lean_at(h, o, array, &mut (0, 0))
+    }
+
+    /// [`regexp_exec_lean`](Self::regexp_exec_lean), storing a match's
+    /// whole span in `span` (left as it was with no match).
+    pub(crate) fn regexp_exec_lean_at(
+        &mut self,
+        h: Handle,
+        o: NanBox,
+        array: bool,
+        span: &mut (usize, usize),
+    ) -> Option<NanBox> {
         let raw = o.as_handle()?;
         let sh = Handle::from_raw(raw);
         // (The RegExp's flags, `lastIndex` and program from one look at its
@@ -795,6 +808,7 @@ impl Interp {
             });
         }
         let (index, end) = spans[0].unwrap_or_default();
+        *span = (index, end);
         if stateful {
             self.realm.set_regex_last_index_slot(h, end);
         }

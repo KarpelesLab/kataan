@@ -203,3 +203,50 @@ console.log(out.slice(0, 30).join("\n"));
         "870 21189 211623608\n2\nx|r||wxrd|wxrd|r|r|ab word | wo\u{e9}rd 0|ab word wxrd wo\u{e9}rd 0|ab word wxrd wo\u{e9}rd 0\nor|||word|word|or|or|a | b|a word b|a word b\nor|||word|word|or|or|a | b|a word b|a word b\nor|||word|word|or|or|a | b|set0|set0\na|b|i|abcdefghij|abcdefghij|||x|y|xabcdefghijy|xabcdefghijy\na|b|i|abcdefghijk|abcdefghijk|k|k|x|y|xabcdefghijky|xabcdefghijky\n0\n1|||w1|w1|||| w22 w333|w1 w22 w333|w1 w22 w333\n3\n2|2||w22|w22|2|2|w1 | w333|w1 w22 w333|w1 w22 w333\n7\n3|3||w33|w33|3|3|w1 w22 |3|w1 w22 w333|w1 w22 w333\n8|||q8|q8|8|8|q9 ||q9 q8|q9 q8\n-|||-|-|-|-|u-v|w|u-v-w|u-v-w\n\u{e9}|||\u{e9}|\u{e9}|\u{e9}|\u{e9}|e|e|e\u{e9}e|e\u{e9}e\ntrue\n5\nr|||or|or|r|r|a w|d|a word|a word\nfalse\n0\nr|||or|or|r|r|a w|d|a word|a word\ntrue\n2\ntrue\n3\nfalse\n0\no|||o|o|o|o|fo||foo|foo\n2\n",
     );
 }
+
+/// `matchAll` iterators stepped by `for-of` through the host's direct step
+/// of a RegExp String Iterator: one given an own property, another realm's,
+/// one whose prototype `next` is replaced for a loop, `exec` replaced while
+/// a loop runs, a loop left by `break` and resumed by hand, and empty
+/// matches under `u`.
+#[test]
+fn match_all_steps_by_the_host() {
+    let source = r#"
+const vm = require("vm");
+const out = [];
+const s = "a1 b22 c333 d4444";
+for (let r = 0; r < 25; r++) {
+  let k = "";
+  for (const m of s.matchAll(/([a-z])(\d+)/g)) k += m[1] + m[2].length + m.index;
+  out.push(k);
+  // An iterator whose own state object gained a property: still iterates.
+  const it = s.matchAll(/\d+/g); it.extra = r; let n = 0; for (const m of it) n += m[0].length; out.push(n);
+  // A next of another realm's iterator, stepped here.
+  const other = vm.runInNewContext("'x1y2z3'.matchAll(/[a-z](\\d)/g)");
+  let o = ""; for (const m of other) o += m[1] + (m instanceof Array) + ","; out.push(o);
+  // The prototype's next replaced (and restored) between loops.
+  const P = Object.getPrototypeOf("".matchAll(/a/g));
+  const orig = P.next;
+  if (r === 7) P.next = function () { const v = orig.call(this); if (!v.done) v.value = ["<" + v.value[0] + ">"]; return v; };
+  let q = ""; for (const m of "p5q6".matchAll(/\d/g)) q += m[0]; out.push(q);
+  if (r === 7) P.next = orig;
+  // exec swapped while a loop runs.
+  const oexec = RegExp.prototype.exec;
+  let t = "", i = 0;
+  for (const m of "aaaa".matchAll(/a/g)) { t += m.index; if (++i === 2 && r % 2) RegExp.prototype.exec = function (x) { const v = oexec.call(this, x); if (v) v.index = 9; return v; }; }
+  RegExp.prototype.exec = oexec; out.push(t);
+  // break and return mid-iteration, then resume by hand.
+  const it2 = "m1m2m3".matchAll(/m(\d)/g); for (const m of it2) { out.push(m[1]); break; } out.push(JSON.stringify(it2.next()));
+  // Empty matches under u.
+  out.push([..."\u{1F600}b".matchAll(/(?:)/gu)].map(m => m.index).join());
+  out.push(RegExp.$1, RegExp.lastMatch);
+}
+let h = 0; const all = out.join("\n"); for (let i = 0; i < all.length; i++) h = (h * 31 + all.charCodeAt(i)) % 1000000007;
+console.log(out.length, all.length, h);
+console.log(out.slice(0, 13).join("\n"));
+"#;
+    same_everywhere(
+        source,
+        "250 2278 57676115\na10b23c37d412\n10\n1false,2false,3false,\n56\n0123\n1\n{\"value\":[\"m2\",\"2\"],\"done\":false}\n0,2,3\n\n\na10b23c37d412\n10\n1false,2false,3false,\n",
+    );
+}
