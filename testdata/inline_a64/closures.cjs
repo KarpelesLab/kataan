@@ -63,3 +63,12 @@ function run5() {
   return [s, shared];
 }
 console.log(run5().join(' '));
+
+// Closures called through a computed key (`fs[k](…)`).
+function run6() {
+  const fs = [(x) => x + 1, (x) => x * 3];
+  let s = 0;
+  for (let i = 0; i < N; i++) s += fs[i & 1](i);
+  return s;
+}
+console.log(run6());

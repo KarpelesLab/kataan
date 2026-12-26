@@ -128,6 +128,8 @@ fn hot_callers_inline() {
         ("poly.cjs", &["run", "vals"][..]),
         ("closures.cjs", &["run2", "run3"][..]),
         ("callers.cjs", &["gen", "af"][..]),
+        ("getters.cjs", &["rd", "wr"][..]),
+        ("closures.cjs", &["run6"][..]),
     ] {
         let (_, stderr, code) = run(name, "1", &[("KATAAN_JIT_LOG", "1")]);
         assert_eq!(code, Some(0), "{name}: {stderr}");

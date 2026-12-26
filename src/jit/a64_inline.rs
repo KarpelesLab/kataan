@@ -14,7 +14,9 @@
 //! consults (`jit_tier::wants_to_leave` never leaves at an inlined header).
 //!
 //! **The guard** identifies the callee as the call op's own sequence would
-//! — a register's value, or a method through the call op's chain cache —
+//! — a register's value, a method through the call op's chain cache, an
+//! inherited accessor through the entries the property op's slow path
+//! records (`MethodSite::fill_get` / `fill_set`) —
 //! as the VM closure of the inlined function (its key, `function id |
 //! capture count << 32`), and checks the native call sequence's limits
 //! (the depths, one realm, the native stack, this window on the register
@@ -46,8 +48,9 @@
 //! handlers are consulted.
 //!
 //! Which sites a body inlines here ([`site_ok`], [`callee_ok`]): method
-//! calls, calls of a value and calls of a method read before their
-//! arguments, of a callee whose body makes no call of its own, at one
+//! calls, calls of a value, of a method read before their arguments and of
+//! a computed key's, and property reads and writes of inherited getters
+//! and setters, of a callee whose body makes no call of its own, at one
 //! level (no inlined callee's own call sites inlined in turn). Every other
 //! site keeps its call. `KATAAN_JIT_A64INL=0` turns inlining off here.
 
@@ -70,13 +73,21 @@ pub(super) fn enabled() -> bool {
 }
 
 /// Whether a call site of this kind gets its callee inlined here: a method
-/// call, a call of a value, or a call of a method read before its
-/// arguments.
+/// call, a call of a value, a call of a method read before its arguments
+/// or of a computed key's (`recv[key](…)`, which `inline::expand` splits
+/// into the element read and the call of what it read), and a property
+/// read or write that calls an inherited getter or setter.
 #[must_use]
 pub(super) fn site_ok(op: &Op) -> bool {
     matches!(
         op,
-        Op::CallMethod { .. } | Op::CallValue { .. } | Op::CallWithMethod { .. }
+        Op::CallMethod { .. }
+            | Op::CallValue { .. }
+            | Op::CallWithMethod { .. }
+            | Op::CallKey { .. }
+            | Op::GetProp { .. }
+            | Op::SetProp { .. }
+            | Op::SetPropStrict { .. }
     )
 }
 
@@ -129,6 +140,11 @@ pub(crate) enum Src {
     /// receiver register, and the call op's index among the body's
     /// `CallMethod` ops (its `Sites::call_methods` entry).
     Method(Reg, usize),
+    /// The receiver's inherited getter (a property read) or setter (a
+    /// write) through the read's or write's accessor site (its
+    /// `Sites::accessors` entry, which its slow path fills): the receiver
+    /// register.
+    Accessor(Reg),
 }
 
 /// One inlined call's guard (an `Op::InlineGuard` of the body).
@@ -138,6 +154,8 @@ pub(crate) struct Guard {
     pub pc: usize,
     /// Its `InlineLeave`'s pc.
     pub leave: usize,
+    /// The pc of the call op it falls back to.
+    pub call: usize,
     /// Where its callee comes from.
     pub src: Src,
     /// The call's argument registers (the header's arguments).
@@ -220,6 +238,13 @@ impl Plan {
                 Op::CallMethod { recv, .. } if *recv == callee => {
                     Src::Method(callee, cmethod[call])
                 }
+                Op::GetProp { obj, .. }
+                | Op::SetProp { obj, .. }
+                | Op::SetPropStrict { obj, .. }
+                    if *obj == callee =>
+                {
+                    Src::Accessor(callee)
+                }
                 _ => return None,
             };
             let g = u32::try_from(guards.len()).ok()?;
@@ -234,6 +259,7 @@ impl Plan {
             guards.push(Guard {
                 pc,
                 leave,
+                call,
                 src,
                 args: args.clone(),
                 in_loop,
@@ -263,7 +289,7 @@ impl Plan {
             .map(|g| {
                 let bytes = match g.src {
                     Src::Reg(_) => 16,
-                    Src::Method(..) => 32,
+                    Src::Method(..) | Src::Accessor(_) => 32,
                 };
                 if !g.in_loop || n == MAX_PROOFS || at + bytes > base + budget || !proofs_enabled()
                 {
@@ -372,7 +398,8 @@ pub(crate) struct Walks<'a> {
 
 /// Emits guard `g` (`Op::InlineGuard { dst, key, caps, n_caps, .. }`): see
 /// the module docs. `ms` is the call op's method site for a
-/// [`Src::Method`] guard; `room` the argument count whose header room it
+/// [`Src::Method`] guard, the accessor site for a [`Src::Accessor`] one;
+/// `room` the argument count whose header room it
 /// checks; `proof` its proof words, if it keeps one. On a hit, `dst` =
 /// `true` and to `hit` (the inlined body); else `dst` = `false` and to
 /// `miss` (the call). With `fused` (the test of `dst` right after the
@@ -397,14 +424,14 @@ pub(crate) fn emit_guard(
     if let Some(p) = proof {
         let full = a.new_label();
         let r = match g.src {
-            Src::Reg(c) | Src::Method(c, _) => c,
+            Src::Reg(c) | Src::Method(c, _) | Src::Accessor(c) => c,
         };
         a.ldr(9, REGS, slot(r));
         a.mvn(10, 9);
         a.ldr(11, FP, p.key);
         a.cmp(10, 11);
         a.b_cond(Cond::Ne, full);
-        if let Src::Method(..) = g.src {
+        if let Src::Method(..) | Src::Accessor(_) = g.src {
             a.ldr(15, FP, p.holder);
             a.ldr(9, 15, 0);
             a.ldr(10, FP, p.method);
@@ -426,6 +453,16 @@ pub(crate) fn emit_guard(
             a.ldr(9, REGS, slot(recv));
             (walks.walk)(a, fail);
             (walks.chain)(a, ms, (got, fail, fail));
+            a.bind(got);
+            a.mov(8, 15);
+        }
+        Src::Accessor(recv) => {
+            let got = a.new_label();
+            a.ldrb(10, CTX, i64::from(l.hosted));
+            a.cbz(10, fail);
+            a.ldr(9, REGS, slot(recv));
+            (walks.walk)(a, fail);
+            emit_accessor_lookup(a, l, ms, (got, fail));
             a.bind(got);
             a.mov(8, 15);
         }
@@ -495,9 +532,9 @@ pub(crate) fn emit_guard(
     // (Proved from here until the next call.)
     if let Some(p) = proof {
         let r = match g.src {
-            Src::Reg(c) | Src::Method(c, _) => c,
+            Src::Reg(c) | Src::Method(c, _) | Src::Accessor(c) => c,
         };
-        if let Src::Method(..) = g.src {
+        if let Src::Method(..) | Src::Accessor(_) = g.src {
             a.str(8, FP, p.holder);
             a.str(9, FP, p.method);
         }
@@ -525,6 +562,75 @@ pub(crate) fn emit_guard(
         a.str(10, REGS, slot(dst));
     }
     a.b(miss);
+}
+
+/// With `x14` the walked receiver's slot: its inherited accessor through
+/// the accessor site `ms` (a getter for a read's site, a setter for a
+/// write's: what its slow path records, `MethodSite::fill_get` /
+/// `fill_set`) in `x9`, the address it was read from in `x15`, then to
+/// `got`; anything else to `fail`. The receiver must be an ordinary shaped
+/// object, not host-exotic, with no accessors of its own (what the entries
+/// record), and an entry of its layout must hold an accessor (a data
+/// property is a miss) found at a prototype level as validated at the
+/// prototype epoch the entry was stamped with — its `[[Prototype]]` the
+/// recorded one, the accessor at its recorded address. Clobbers `x3..x5`,
+/// `x10..x12`.
+fn emit_accessor_lookup(a: &mut A64Assembler, l: &Layout, ms: u64, (got, fail): (Label, Label)) {
+    use super::props::entry_off as E;
+    a.ldrb(10, 14, i64::from(l.off_cell_tag));
+    a.cmp_imm(10, i64::from(l.cell_object_disc));
+    a.b_cond(Cond::Ne, fail);
+    if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
+        a.ldrb(10, 14, i64::from(l.off_od_tag));
+        a.cmp_imm(10, i64::from(l.obj_shaped_disc));
+        a.b_cond(Cond::Ne, fail);
+    }
+    a.ldrb(10, 14, i64::from(l.off_jit_flags));
+    a.tbnz(
+        10,
+        crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
+        fail,
+    );
+    let no_acc = a.new_label();
+    a.ldr(10, 14, i64::from(l.off_extra));
+    a.cbz(10, no_acc);
+    a.ldr(10, 10, i64::from(l.extra_rare));
+    a.cbz(10, no_acc);
+    a.ldr(10, 10, i64::from(l.rare_acc_len));
+    a.cbnz(10, fail);
+    a.bind(no_acc);
+    // x3 = the way, x4 = ways left, x5 = the receiver's layout.
+    let way = a.new_label();
+    let next = a.new_label();
+    a.mov_wide(3, ms + E::ENTRIES as u64);
+    a.mov_imm(4, super::props::METHOD_WAYS as u64);
+    a.ldr(5, 14, i64::from(l.off_shape));
+    a.bind(way);
+    a.ldr(10, 3, i64::from(E::SHAPE));
+    a.cmp(10, 5);
+    a.b_cond(Cond::Ne, next);
+    a.ldr_w(10, 3, i64::from(E::ACC));
+    a.cbz(10, next);
+    a.ldr_w(10, 3, i64::from(E::DEPTH));
+    a.cbz(10, next);
+    a.mov_imm(11, crate::object::proto_epoch_addr() as u64);
+    a.ldr(11, 11, 0);
+    a.ldr(12, 3, i64::from(E::STAMP));
+    a.cmp(11, 12);
+    a.b_cond(Cond::Ne, next);
+    a.ldr(11, 14, i64::from(l.off_proto));
+    a.ldr(12, 3, i64::from(E::PROTO));
+    a.cmp(11, 12);
+    a.b_cond(Cond::Ne, next);
+    a.ldr(15, 3, i64::from(E::VALUE));
+    a.cbz(15, next);
+    a.ldr(9, 15, 0);
+    a.b(got);
+    a.bind(next);
+    a.add_imm(3, 3, i64::from(E::SIZE));
+    a.sub_imm(4, 4, 1);
+    a.cbnz(4, way);
+    a.b(fail);
 }
 
 /// Emits guard `g`'s materialization stub at `stub`: called (`bl`, by the
@@ -647,6 +753,14 @@ fn spliced<'a>(
         crate::nbvm::suspend_live::widen(&mut ops, proto.n_regs, e.n_regs);
     }
     let plan = Plan::new(&ops, e.orig_of.clone())?;
+    // (A handler's catch pc is the function's own: one whose first op the
+    // splice added, a computed-key call's read, has none.)
+    if ops
+        .iter()
+        .any(|o| matches!(o, Op::PushHandler { target, .. } if plan.own(*target) == usize::MAX))
+    {
+        return None;
+    }
     Some(Spliced {
         ops,
         n_regs: e.n_regs,

@@ -98,6 +98,12 @@ pub(crate) struct Helpers {
     pub get: u64,
     /// `jit_helper_set_prop(ctx, obj, key, key_len, cache, value)` (sloppy).
     pub set: u64,
+    /// `jit_helper_get_prop_site(ctx, obj, site, call) -> value | throw`
+    /// and `jit_helper_set_prop_site(ctx, obj, site, value, strict, call)`:
+    /// the reads and writes whose sites record the accessors they find, for
+    /// an inlined accessor's guard (`a64_inline`).
+    pub get_site: u64,
+    pub set_site: u64,
     /// [`set`](Self::set) for strict code.
     pub set_strict: u64,
     /// `jit_helper_init_prop`: a literal's property definition (as `set`).
@@ -371,6 +377,16 @@ pub(crate) struct Sites {
     pub forin: super::a64_forin::Plan,
     /// The body's numeric loop regions (`a64_numtier`; none by default).
     pub num: super::a64_numtier::Plan,
+    /// Per property read or write an inlined accessor's guard falls back
+    /// to (`a64_inline`), in op order: its method site (over its `caches`
+    /// entry), whose entries its slow path fills with the accessors it
+    /// finds, and the call site that helper fills with the accessor.
+    pub accessors: Vec<(
+        core::cell::UnsafeCell<super::MethodSite>,
+        core::cell::UnsafeCell<super::CallSite>,
+    )>,
+    /// Per op: its index in `accessors`, if it has one.
+    pub accessor_at: Vec<Option<usize>>,
 }
 
 impl Sites {
@@ -431,6 +447,43 @@ impl Sites {
             .map(|_| core::cell::UnsafeCell::new(super::CallSite::new()))
             .collect();
         let n_lits = ops.iter().filter(|op| super::lit_site(op)).count();
+        // (The reads and writes inlined accessors' guards fall back to.)
+        let fallback: Vec<bool> = {
+            let mut f = alloc::vec![false; ops.len()];
+            for op in ops {
+                if let Op::InlineGuard { call, .. } = op
+                    && let Some(x) = f.get_mut(*call)
+                {
+                    *x = true;
+                }
+            }
+            f
+        };
+        let mut accessor_at = alloc::vec![None; ops.len()];
+        let accessors = ops
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| cache_op(op))
+            .zip(caches.iter())
+            .filter_map(|((pc, op), c)| match op {
+                Op::GetProp { key, .. }
+                | Op::SetProp { key, .. }
+                | Op::SetPropStrict { key, .. }
+                    if fallback[pc] =>
+                {
+                    Some((pc, key, c))
+                }
+                _ => None,
+            })
+            .enumerate()
+            .map(|(k, (pc, key, c))| {
+                accessor_at[pc] = Some(k);
+                (
+                    core::cell::UnsafeCell::new(super::MethodSite::new(key, c.get().cast())),
+                    core::cell::UnsafeCell::new(super::CallSite::new()),
+                )
+            })
+            .collect();
         Self {
             caches,
             lits: alloc::rc::Rc::new(crate::realm::LitCells::new(n_lits)),
@@ -442,6 +495,8 @@ impl Sites {
             closures: alloc::vec![false; ops.len()],
             forin: super::a64_forin::Plan::default(),
             num: super::a64_numtier::Plan::default(),
+            accessors,
+            accessor_at,
             globals: (0..g)
                 .map(|_| core::cell::UnsafeCell::new([0; 2]))
                 .collect(),
@@ -1752,6 +1807,13 @@ pub(crate) fn compile_with(
                 debug_assert!(g.pc == pc && matches!(ops.get(g.leave), Some(Op::InlineLeave)));
                 let ms = match g.src {
                     super::a64_inline::Src::Method(_, k) => sites.call_methods.get(k)?.get() as u64,
+                    super::a64_inline::Src::Accessor(_) => {
+                        let k = sites
+                            .accessor_at
+                            .get(p.guards.get(gi)?.call)?
+                            .unwrap_or(usize::MAX);
+                        sites.accessors.get(k)?.0.get() as u64
+                    }
                     super::a64_inline::Src::Reg(_) => 0,
                 };
                 // (Fused with the test right after it, which only it
@@ -2131,6 +2193,13 @@ pub(crate) fn compile_with(
                     a.mov_imm(2, m.get() as u64);
                     a.mov_imm(3, c.get() as u64);
                     a.call_abs(h.get_method_site);
+                } else if let Some(k) = sites.accessor_at.get(pc).copied().flatten() {
+                    // (An inlined getter's read: its site learns the
+                    // getters it finds, `a64_inline`.)
+                    let (m, c) = sites.accessors.get(k)?;
+                    a.mov_wide(2, m.get() as u64);
+                    a.mov_wide(3, c.get() as u64);
+                    a.call_abs(h.get_site);
                 } else {
                     a.mov_imm(2, key.as_ptr() as u64);
                     a.mov_imm(3, key.len() as u64);
@@ -2173,11 +2242,22 @@ pub(crate) fn compile_with(
                 a.bind(miss);
                 a.mov(0, CTX);
                 a.ldr(1, REGS, slot(obj));
-                a.mov_imm(2, key.as_ptr() as u64);
-                a.mov_imm(3, key.len() as u64);
-                a.mov_wide(4, cache);
-                a.ldr(5, REGS, slot(src));
-                a.call_abs(helper);
+                if let Some(k) = sites.accessor_at.get(pc).copied().flatten() {
+                    // (An inlined setter's write: its site learns the
+                    // setters it finds, `a64_inline`.)
+                    let (m, c) = sites.accessors.get(k)?;
+                    a.mov_wide(2, m.get() as u64);
+                    a.ldr(3, REGS, slot(src));
+                    a.mov_imm(4, u64::from(matches!(op, Op::SetPropStrict { .. })));
+                    a.mov_wide(5, c.get() as u64);
+                    a.call_abs(h.set_site);
+                } else {
+                    a.mov_imm(2, key.as_ptr() as u64);
+                    a.mov_imm(3, key.len() as u64);
+                    a.mov_wide(4, cache);
+                    a.ldr(5, REGS, slot(src));
+                    a.call_abs(helper);
+                }
                 a.mov_imm(9, throw_bits);
                 a.cmp(0, 9);
                 a.b_cond(Cond::Eq, thrown);
@@ -4314,6 +4394,8 @@ impl super::JitProto {
             suspend: helpers.suspend as usize as u64,
             get: helpers.get as usize as u64,
             set: helpers.set as usize as u64,
+            get_site: helpers.get_site as usize as u64,
+            set_site: helpers.set_site as usize as u64,
             set_strict: helpers.set_strict as usize as u64,
             init_prop: helpers.init_prop as usize as u64,
             call_method: helpers.call_method as usize as u64,
@@ -4503,6 +4585,8 @@ pub(super) mod tests {
         suspend: 0x7000,
         get: 0x8000,
         set: 0x9000,
+        get_site: 0x2_e000,
+        set_site: 0x2_f000,
         set_strict: 0xa000,
         init_prop: 0xb000,
         call_method: 0xc000,
