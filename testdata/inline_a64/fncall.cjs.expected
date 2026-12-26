@@ -1,0 +1,6 @@
+hasOwn 120000
+natives 70783
+calls [ 4218000, 'object,object,number,undefined,object1,TypeError' ]
+inherit 9039000
+redefined 1620900
+throwing [ 494000, 'at 99 t; at 199 t' ]

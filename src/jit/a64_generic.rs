@@ -412,7 +412,9 @@ pub(crate) struct Sites {
         core::cell::UnsafeCell<super::MethodSite>,
         core::cell::UnsafeCell<super::CallSite>,
     )>,
-    /// Per op: its index in `accessors`, if it has one.
+    /// Per op: its index in `accessors`, if it has one (every property
+    /// write's with the inline adds, every property read's with
+    /// [`native_own_reads_enabled`]).
     pub accessor_at: Vec<Option<usize>>,
     /// Per `CallSpreadPlain`, in op order: the call site its slow path
     /// (`jit_helper_call_spread`) fills, which also publishes a plain
@@ -505,6 +507,10 @@ impl Sites {
         // (And every write, whose add cache its helper fills and its inline
         // add reads, `a64_obj`.)
         let adds = super::a64_obj::enabled();
+        // (And every read, whose slow path fills its `NativeOwn` memo of a
+        // built-in function receiver's own data property, which its inline
+        // path then reads: `Object.prototype`.)
+        let reads = native_own_reads_enabled();
         let mut accessor_at = alloc::vec![None; ops.len()];
         let accessors = ops
             .iter()
@@ -512,7 +518,7 @@ impl Sites {
             .filter(|(_, op)| cache_op(op))
             .zip(caches.iter())
             .filter_map(|((pc, op), c)| match op {
-                Op::GetProp { key, .. } if fallback[pc] => Some((pc, key, c)),
+                Op::GetProp { key, .. } if fallback[pc] || reads => Some((pc, key, c)),
                 Op::SetProp { key, .. } | Op::SetPropStrict { key, .. } if fallback[pc] || adds => {
                     Some((pc, key, c))
                 }
@@ -619,6 +625,15 @@ impl Sites {
             .filter(|(_, ts)| !ts.is_empty())
             .collect()
     }
+}
+
+/// Whether a property read whose receiver is no ordinary object reads its
+/// site's `NativeOwn` memo (a built-in function's own data property:
+/// `Object.prototype`, `Number.MAX_SAFE_INTEGER`), as on x86-64, with no
+/// call (`KATAAN_JIT_A64NATIVE=0` turns it off; read once per process).
+pub(super) fn native_own_reads_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64NATIVE").is_none_or(|v| v != "0"))
 }
 
 /// Whether `op` has a native call sequence over a [`Sites::calls`] site.
@@ -2422,7 +2437,18 @@ pub(crate) fn compile_with(
                     a.b(check);
                     a.bind(other);
                 }
-                let ways = if matches!(op, Op::GetMethod { .. }) {
+                // (A read's method site, with its `NativeOwn` memo.)
+                let read_site = match op {
+                    Op::GetProp { .. } if native_own_reads_enabled() => sites
+                        .accessor_at
+                        .get(pc)
+                        .copied()
+                        .flatten()
+                        .and_then(|k| sites.accessors.get(k))
+                        .map(|(m, _)| m.get() as u64),
+                    _ => None,
+                };
+                let ways = if matches!(op, Op::GetMethod { .. }) || read_site.is_some() {
                     a.new_label()
                 } else {
                     miss
@@ -2431,7 +2457,19 @@ pub(crate) fn compile_with(
                 prop_slot(&mut a, cache, false, ways, rc.site(pc));
                 a.ldr(0, 15, 0);
                 a.b(got);
-                if ways != miss {
+                if let Some(ms) = read_site {
+                    // A receiver the cache turns away: a built-in
+                    // function's own data property (`Object.prototype`)
+                    // from the site's `NativeOwn` memo, in one realm (as
+                    // x86-64's read); else the helper.
+                    a.bind(ways);
+                    a.ldr(11, CTX, i64::from(l.realm));
+                    a.ldrb(10, 11, i64::from(l.in_created));
+                    a.cbnz(10, miss);
+                    super::a64_direct::native_own_hit(&mut a, obj, ms, miss);
+                    a.b(got);
+                }
+                if ways != miss && read_site.is_none() {
                     // A method read (`Math.min` before the arguments of
                     // the call it is for): through the method site's chain
                     // cache, which its helper fills, as at a `CallMethod`
@@ -2471,11 +2509,39 @@ pub(crate) fn compile_with(
                     a.call_abs(h.get_method_site);
                 } else if let Some(k) = sites.accessor_at.get(pc).copied().flatten() {
                     // (An inlined getter's read: its site learns the
-                    // getters it finds, `a64_inline`.)
+                    // getters it finds, `a64_inline`. A read with a site
+                    // only for its `NativeOwn` memo, which only a function
+                    // receiver fills: any other's is the lean helper, with
+                    // none of the site's fills.)
                     let (m, c) = sites.accessors.get(k)?;
+                    let fallback = inl.is_some_and(|p| p.guards.iter().any(|g| g.call == pc));
+                    let called = a.new_label();
+                    if !fallback {
+                        let lean = a.new_label();
+                        let filling = a.new_label();
+                        a.ldr(9, REGS, slot(obj));
+                        walk(&mut a, lean);
+                        a.ldrb(10, 14, i64::from(l.off_cell_tag));
+                        a.cmp_imm(10, i64::from(l.native_disc));
+                        a.b_cond(Cond::Eq, filling);
+                        a.cmp_imm(10, i64::from(l.vmfn_disc));
+                        a.b_cond(Cond::Eq, filling);
+                        a.bind(lean);
+                        a.mov(0, CTX);
+                        a.ldr(1, REGS, slot(obj));
+                        a.mov_imm(2, key.as_ptr() as u64);
+                        a.mov_imm(3, key.len() as u64);
+                        a.mov_wide(4, cache);
+                        a.call_abs(h.get);
+                        a.b(called);
+                        a.bind(filling);
+                        a.mov(0, CTX);
+                        a.ldr(1, REGS, slot(obj));
+                    }
                     a.mov_wide(2, m.get() as u64);
                     a.mov_wide(3, c.get() as u64);
                     a.call_abs(h.get_site);
+                    a.bind(called);
                 } else {
                     a.mov_imm(2, key.as_ptr() as u64);
                     a.mov_imm(3, key.len() as u64);

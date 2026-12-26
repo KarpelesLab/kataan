@@ -5688,6 +5688,33 @@ dictionary-mode object, wrappers, functions, BigInts, symbols, proxies,
 built-ins, `while (x)` over Numbers, linked lists, class fields, a
 condition whose kind changes mid-loop).
 
+**aarch64 built-in functions' own properties (2026-12-26)** (§2.1): a
+property read whose receiver is no ordinary object — `Object.prototype`,
+`Number.MAX_SAFE_INTEGER`, `Symbol.iterator`, a built-in function's own
+data property — was `jit_helper_get_prop` on aarch64, a call that also
+emptied the loop's memos. Every property read now has a method site (as on
+x86-64; `KATAAN_JIT_A64NATIVE=0` turns this off): a function receiver's
+slow path is `jit_helper_get_prop_site`, which fills the site's
+`NativeOwn` memo (any other receiver's keeps the lean
+`jit_helper_get_prop`: the site's other fills would cost a polymorphic or
+string read ~160 more instructions a miss), and a receiver the inline
+cache turns away reads that memo (the same receiver at the memo's
+prototype epoch, in one realm: the value at the recorded address of its
+auxiliary object's slot) with no call. So the literal
+`Object.prototype.hasOwnProperty.call(o, k)` in a compiled `for-in` keeps
+the loop's memo and the `has.call` path of the entry "aarch64 `for-in` key
+lists, `hasOwnProperty.call`, receiver cache". Per iteration (qemu,
+against the entry above): that loop over four keys 8,165 → 1,462 (x86-64
+782); `Array.prototype !== null` and `Number.MAX_SAFE_INTEGER > i` 904 →
+241; `bench/js` has no such read (regex and json, with and without it on
+the build through the layout proofs below: within 0.001%). New fixture
+`fncall.cjs` (also for the next entry: `hasOwnProperty.call` in `for-in`
+loops over own and inherited keys, built-ins' own properties, two
+receivers at one site, a property added, changed and deleted on a built-in
+mid-loop, `f.call` with sloppy and strict `this`, arrows, bound functions,
+class constructors, more and fewer arguments, `Function.prototype.call`
+redefined and an own `call`, throws).
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored
