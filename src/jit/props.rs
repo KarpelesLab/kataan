@@ -554,6 +554,22 @@ pub(crate) mod entry_off {
         (offset_of!(super::MethodSite, str_proof) + offset_of!(super::StrProof, method)) as i32;
 }
 
+/// [`MethodSite`]-relative offsets of its add cache's (`AddEntry`) words,
+/// for the aarch64 baseline body's inline add (`a64_obj`): the `from` and
+/// `to` shape words (`0` while empty), the chain's `depth` (a `u32`), its
+/// `stamp` and its first level's object (the receiver's `[[Prototype]]`).
+pub(crate) mod add_off {
+    use super::{AddEntry, ChainLevel, MethodSite};
+    use core::mem::offset_of;
+    const ADD: usize = offset_of!(MethodSite, add);
+    pub(crate) const FROM: i32 = (ADD + offset_of!(AddEntry, from)) as i32;
+    pub(crate) const TO: i32 = (ADD + offset_of!(AddEntry, to)) as i32;
+    pub(crate) const DEPTH: i32 = (ADD + offset_of!(AddEntry, depth)) as i32;
+    pub(crate) const STAMP: i32 = (ADD + offset_of!(AddEntry, stamp)) as i32;
+    pub(crate) const LEVEL0: i32 =
+        (ADD + offset_of!(AddEntry, levels) + offset_of!(ChainLevel, handle)) as i32;
+}
+
 /// A property site's prototype-chain caches. For a method call, read by
 /// compiled code (see `X64Assembler::p_method_lookup`): up to
 /// `METHOD_WAYS` entries (`MethodEntry`), replaced round-robin. For a

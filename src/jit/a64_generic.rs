@@ -459,6 +459,9 @@ impl Sites {
             }
             f
         };
+        // (And every write, whose add cache its helper fills and its inline
+        // add reads, `a64_obj`.)
+        let adds = super::a64_obj::enabled();
         let mut accessor_at = alloc::vec![None; ops.len()];
         let accessors = ops
             .iter()
@@ -466,11 +469,8 @@ impl Sites {
             .filter(|(_, op)| cache_op(op))
             .zip(caches.iter())
             .filter_map(|((pc, op), c)| match op {
-                Op::GetProp { key, .. }
-                | Op::SetProp { key, .. }
-                | Op::SetPropStrict { key, .. }
-                    if fallback[pc] =>
-                {
+                Op::GetProp { key, .. } if fallback[pc] => Some((pc, key, c)),
+                Op::SetProp { key, .. } | Op::SetPropStrict { key, .. } if fallback[pc] || adds => {
                     Some((pc, key, c))
                 }
                 _ => None,
@@ -857,7 +857,15 @@ pub(crate) fn compile_with(
         p.proofs(i64::from(frame), i64::from(496 - frame))
     });
     let frame = frame + ((proof_bytes as i32 + 15) & !15);
+    // (And the inlined `new`s' fresh words, `a64_obj::emit_note_fresh`.)
+    let (inl_fresh, fresh_bytes) = inl.map_or((Vec::new(), 0), |p| {
+        p.fresh(i64::from(frame), i64::from(496 - frame))
+    });
+    let frame = frame + fresh_bytes as i32;
     for k in inl_proofs.iter().flatten().map(|p| p.key) {
+        a.clear_after_calls(Some(k));
+    }
+    for &k in inl_fresh.iter().flatten() {
         a.clear_after_calls(Some(k));
     }
     for &k in &rc_keys {
@@ -888,6 +896,9 @@ pub(crate) fn compile_with(
             super::a64_inline::emit_prologue(a, s);
         }
         for k in inl_proofs.iter().flatten().map(|p| p.key) {
+            a.str(super::a64::ZR, FP, k);
+        }
+        for &k in inl_fresh.iter().flatten() {
             a.str(super::a64::ZR, FP, k);
         }
         a.mov(CTX, 0);
@@ -1239,12 +1250,14 @@ pub(crate) fn compile_with(
     // names on the object whose handle is in `x9` (an ordinary, shaped, not
     // host-exotic object of the cached shape; for a `store`, also none of
     // the flags that keep stores out of line and no primitive wrapper),
-    // else to `miss`. `x14` = its arena slot. Clobbers `x10..x13`.
-    let prop_slot = |a: &mut A64Assembler,
-                     cache: u64,
-                     store: bool,
-                     miss: Label,
-                     way: Option<super::a64_recv::Site>| {
+    // else to `miss`. `x14` = its arena slot. Clobbers `x10..x13`. (With
+    // `shape_miss` other than `miss`: an object of another shape, walked
+    // and past the store's guards, goes there, its shape word in `x10`.)
+    let prop_slot_at = |a: &mut A64Assembler,
+                        cache: u64,
+                        store: bool,
+                        (miss, shape_miss): (Label, Label),
+                        way: Option<super::a64_recv::Site>| {
         let spill = a.new_label();
         let far = a.new_label();
         let have = a.new_label();
@@ -1280,7 +1293,7 @@ pub(crate) fn compile_with(
         a.mov_imm(11, cache);
         a.ldr(12, 11, i64::from(l.cache_shape_off));
         a.cmp(10, 12);
-        a.b_cond(Cond::Ne, miss);
+        a.b_cond(Cond::Ne, shape_miss);
         if store {
             a.ldrb(13, 10, i64::from(l.shape_brands));
             a.tbnz(13, 0, miss);
@@ -1307,6 +1320,13 @@ pub(crate) fn compile_with(
         a.add_shifted(15, 15, 12, Shift::Lsl, 3);
         a.sub_imm(15, 15, 8 * FAR_FROM);
         a.bind(have);
+    };
+    let prop_slot = |a: &mut A64Assembler,
+                     cache: u64,
+                     store: bool,
+                     miss: Label,
+                     way: Option<super::a64_recv::Site>| {
+        prop_slot_at(a, cache, store, (miss, miss), way);
     };
     // With `x14` the arena slot of the receiver the walk found and `x1`
     // the bits of an integral Number index below the length of
@@ -1825,7 +1845,11 @@ pub(crate) fn compile_with(
                 let ctor = match g.src {
                     super::a64_inline::Src::Construct(_) => {
                         let k = ops.get(..g.call)?.iter().filter(|o| call_op(o)).count();
-                        Some((sites.calls.get(k)?.get() as u64, h.construct_info))
+                        Some(super::a64_inline::Ctor {
+                            site: sites.calls.get(k)?.get() as u64,
+                            info: h.construct_info,
+                            fresh: inl_fresh.get(gi).copied().flatten(),
+                        })
                     }
                     _ => None,
                 };
@@ -2242,7 +2266,67 @@ pub(crate) fn compile_with(
                 };
                 let miss = a.new_label();
                 let done = a.new_label();
-                if !matches!(op, Op::InitProp { .. }) {
+                // (The write's method site: its add cache, `a64_obj`.)
+                let add_site = sites
+                    .accessor_at
+                    .get(pc)
+                    .copied()
+                    .flatten()
+                    .and_then(|k| sites.accessors.get(k))
+                    .map(|(m, _)| m.get() as u64)
+                    .filter(|_| super::a64_obj::enabled());
+                if let (false, Some(ms)) = (matches!(op, Op::InitProp { .. }), add_site) {
+                    // Any value into an existing writable data slot of the
+                    // cache's shape, in place: a Number needs nothing for
+                    // the write barrier and keeps the layout's record of
+                    // Number-only slots; any other value is checked for
+                    // both (`a64_obj::emit_store_any`). An object of
+                    // another shape may take the site's recorded add
+                    // (`a64_obj::emit_add`). Anything else is the helper's.
+                    let shape_miss = a.new_label();
+                    let number = a.new_label();
+                    a.ldr(8, REGS, slot(src));
+                    a.ldr(9, REGS, slot(obj));
+                    // A write to the `this` an inlined `new` around it
+                    // allocated inline, still the fresh object (its words
+                    // name it): the add without what only Rust code changes.
+                    if let Some(f) = inl.and_then(|p| {
+                        let g = p
+                            .guards
+                            .get(p.region.get(pc).copied().flatten()? as usize)?;
+                        let fresh = inl_fresh
+                            .get(p.region.get(pc).copied().flatten()? as usize)
+                            .copied()
+                            .flatten()?;
+                        match ops.get(g.pc)? {
+                            Op::InlineGuard { caps, n_caps, .. }
+                                if *n_caps > 0 && caps + n_caps - 1 == obj =>
+                            {
+                                Some(fresh)
+                            }
+                            _ => None,
+                        }
+                    }) {
+                        let regular = a.new_label();
+                        a.ldr(10, FP, f);
+                        a.mvn(11, 9);
+                        a.cmp(10, 11);
+                        a.b_cond(Cond::Ne, regular);
+                        a.ldr(14, FP, f + 8);
+                        super::a64_obj::emit_add(&mut a, l, (ms, true), (done, regular));
+                        a.bind(regular);
+                    }
+                    prop_slot_at(&mut a, cache, true, (miss, shape_miss), rc.site(pc));
+                    a.and(11, 8, QNAN_R);
+                    a.cmp(11, QNAN_R);
+                    a.b_cond(Cond::Ne, number);
+                    super::a64_obj::emit_store_any(&mut a, l, done, miss);
+                    a.bind(number);
+                    a.str(8, 15, 0);
+                    a.b(done);
+                    a.bind(shape_miss);
+                    super::a64_obj::emit_add(&mut a, l, (ms, false), (done, miss));
+                } else if !matches!(op, Op::InitProp { .. }) {
                     // A Number into an existing writable data slot of the
                     // cache's shape, in place (as the x86-64 tier's Number
                     // store: nothing for the write barrier, and the layout's
@@ -4082,6 +4166,29 @@ fn emit_native_call(
     let slow_at = if construct.is_some() { slow_free } else { slow };
     if let Some((info, _)) = construct {
         a.sub_imm(SP, SP, 16);
+        if super::a64_obj::enabled() {
+            // The site's construct record (`a64_obj`): `this` made inline
+            // (a base constructor's fresh object, a derived one's unbound
+            // sentinel) and the record's way entered, with no call.
+            let leaf = a.new_label();
+            let derived = a.new_label();
+            let made = a.new_label();
+            a.ldr(9, REGS, slot(callee));
+            super::a64_obj::emit_construct_record(a, site, None, (Some(derived), leaf));
+            super::a64_obj::emit_alloc_object(a, l, leaf);
+            a.b(made);
+            a.bind(derived);
+            a.mov_imm(0, NanBox::tdz().to_bits());
+            a.bind(made);
+            a.str(0, SP, 0);
+            super::a64_obj::emit_record_caps(a, site);
+            a.ldr(9, REGS, slot(callee));
+            a.ldr(17, 15, t_frame);
+            a.ldr(14, 15, t_hl);
+            a.ldr(15, 15, t_code);
+            a.b(hit);
+            a.bind(leaf);
+        }
         a.mov(0, CTX);
         a.ldr(1, REGS, slot(callee));
         a.mov(2, 1);

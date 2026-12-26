@@ -519,7 +519,9 @@ impl Plan {
                 let bytes = match g.src {
                     Src::Reg(_) => 16,
                     Src::Method(..) | Src::Accessor(_) => 32,
-                    // (Its `this` is made each time.)
+                    // (Its `this` is made each time: the proof covers the
+                    // record's checks and the limits, `emit_guard`.)
+                    Src::Construct(_) if super::a64_obj::enabled() => 16,
                     Src::Construct(_) => return None,
                 };
                 if !g.in_loop || n == MAX_PROOFS || at + bytes > base + budget || !proofs_enabled()
@@ -538,6 +540,32 @@ impl Plan {
             })
             .collect();
         (proofs, at - base)
+    }
+
+    /// Each inlined `new`'s **fresh** words (`a64_obj::emit_note_fresh`),
+    /// from frame offset `base` on (at most `budget` bytes, and
+    /// [`MAX_FRESH`] of them): the object its guard allocated inline, whose
+    /// adds in its body then skip what only Rust code changes of a fresh
+    /// object (`a64_obj::emit_add`). Returns them and the bytes they take.
+    #[must_use]
+    pub(crate) fn fresh(&self, base: i64, budget: i64) -> (Vec<Option<i64>>, i64) {
+        let mut at = base;
+        let fresh = self
+            .guards
+            .iter()
+            .map(|g| {
+                if !matches!(g.src, Src::Construct(_))
+                    || !super::a64_obj::enabled()
+                    || (at - base) / 16 == MAX_FRESH as i64
+                    || at + 16 > base + budget
+                {
+                    return None;
+                }
+                at += 16;
+                Some(at - 16)
+            })
+            .collect();
+        (fresh, at - base)
     }
 
     /// The function's own pc of body pc `pc` (`usize::MAX` inside an
@@ -597,6 +625,10 @@ const EMPTY: u64 = u64::MAX;
 /// At most this many guards keep a proof (each one store after every call).
 pub(crate) const MAX_PROOFS: usize = 8;
 
+/// At most this many inlined `new`s keep fresh words (each one store after
+/// every call).
+pub(crate) const MAX_FRESH: usize = 4;
+
 /// Whether guards keep proofs (`KATAAN_JIT_A64INLPROOF=0` turns them off;
 /// read once per process).
 fn proofs_enabled() -> bool {
@@ -636,6 +668,16 @@ pub(crate) fn emit_prologue(a: &mut A64Assembler, s: &Slots) {
     }
 }
 
+/// A [`Src::Construct`] guard's call site (the construct op's), its leaf
+/// (`jit_construct_info`) and its fresh words, if it keeps them
+/// (`a64_obj::emit_note_fresh`).
+#[derive(Clone, Copy)]
+pub(crate) struct Ctor {
+    pub site: u64,
+    pub info: u64,
+    pub fresh: Option<i64>,
+}
+
 /// The chain-cache walk of the body (`a64_generic`'s: with `x14` the
 /// receiver's slot, the method in `x9` and to `hit`, else to `other` or
 /// `lookup`) and its arena walk (`x14` = the slot of the handle in `x9`,
@@ -648,8 +690,7 @@ pub(crate) struct Walks<'a> {
 /// Emits guard `g` (`Op::InlineGuard { dst, key, caps, n_caps, .. }`): see
 /// the module docs. `ms` is the call op's method site for a
 /// [`Src::Method`] guard, the accessor site for a [`Src::Accessor`] one,
-/// and for a [`Src::Construct`] one `ctor` the construct op's call site and
-/// `jit_construct_info`; `room` the argument count whose header room it
+/// and for a [`Src::Construct`] one `ctor` its [`Ctor`]; `room` the argument count whose header room it
 /// checks, for `levels` activations; `proof` its proof words, if it keeps
 /// one. On a hit, `dst` =
 /// `true` and to `hit` (the inlined body); else `dst` = `false` and to
@@ -664,7 +705,7 @@ pub(crate) fn emit_guard(
     (dst, key, caps, n_caps): (Reg, u64, Reg, u16),
     (ms, room, proof): (u64, usize, Option<Proof>),
     levels: u8,
-    (ctor, poly): (Option<(u64, u64)>, Option<PolySlots>),
+    (ctor, poly): (Option<Ctor>, Option<PolySlots>),
     s: &Slots,
     walks: &Walks<'_>,
     (hit, miss, fused): (Label, Label, bool),
@@ -704,6 +745,18 @@ pub(crate) fn emit_guard(
                 a.cmp(9, 10);
                 a.b_cond(Cond::Ne, full);
             }
+            if let (Src::Construct(_), Some(Ctor { site, fresh, .. })) = (g.src, ctor) {
+                // (A construct's proof covers its record's checks, made
+                // with no Rust code run since: `this` is allocated afresh,
+                // its prototype read where compiled code may store it.)
+                a.mov_wide(13, site);
+                super::a64_obj::emit_record_proto(a, full);
+                super::a64_obj::emit_alloc_object(a, l, full);
+                if let Some(f) = fresh {
+                    super::a64_obj::emit_note_fresh(a, f);
+                }
+                a.mov(13, 0);
+            }
             a.ldr(12, FP, p.caps);
             a.b(proven);
             a.bind(full);
@@ -738,7 +791,25 @@ pub(crate) fn emit_guard(
         //    construct: the function whose body the site's construct info
         //    reports, with its captures, and the `this` it made, in x13.)
         let identified = a.new_label();
-        if let (Src::Construct(c), Some((site, info))) = (g.src, ctor) {
+        if let (Src::Construct(c), Some(Ctor { site, info, fresh })) = (g.src, ctor) {
+            if super::a64_obj::enabled() {
+                // The site's construct record, for this very constructor
+                // (its own key): `this` allocated inline (`a64_obj`), and
+                // the guard proved by the record (`x8` = 1).
+                let leaf = a.new_label();
+                a.ldr(9, REGS, slot(c));
+                super::a64_obj::emit_construct_record(a, site, Some(key), (None, leaf));
+                super::a64_obj::emit_alloc_object(a, l, leaf);
+                if let Some(f) = fresh {
+                    super::a64_obj::emit_note_fresh(a, f);
+                }
+                a.mov(13, 0);
+                super::a64_obj::emit_record_caps(a, site);
+                a.ldr(9, REGS, slot(c));
+                a.mov_imm(8, 1);
+                a.b(identified);
+                a.bind(leaf);
+            }
             a.sub_imm(SP, SP, 16);
             a.mov(0, CTX);
             a.ldr(1, REGS, slot(c));
@@ -753,6 +824,8 @@ pub(crate) fn emit_guard(
             a.b_cond(Cond::Ne, early);
             a.mov(12, 1);
             a.ldr(9, REGS, slot(c));
+            // (The leaf's `this`: no record proved the guard, `x8` = 0.)
+            a.mov_imm(8, 0);
             a.b(identified);
         }
         let caps_heap = a.new_label();
@@ -844,19 +917,26 @@ pub(crate) fn emit_guard(
             a.cmp(10, 11);
             a.b_cond(Cond::Ne, fail);
         }
-        // (Proved from here until the next call.)
+        // (Proved from here until the next call: a construct's only when
+        // its record did, `x8`.)
         if let Some(p) = proof {
             let r = match g.src {
                 Src::Reg(c) | Src::Method(c, _) | Src::Accessor(c) | Src::Construct(c) => c,
             };
-            if let Src::Method(..) | Src::Accessor(_) = g.src {
-                a.str(8, FP, p.holder);
-                a.str(9, FP, p.method);
+            let unproved = a.new_label();
+            match g.src {
+                Src::Method(..) | Src::Accessor(_) => {
+                    a.str(8, FP, p.holder);
+                    a.str(9, FP, p.method);
+                }
+                Src::Construct(_) => a.cbz(8, unproved),
+                Src::Reg(_) => {}
             }
             a.str(12, FP, p.caps);
             a.ldr(10, REGS, slot(r));
             a.mvn(10, 10);
             a.str(10, FP, p.key);
+            a.bind(unproved);
         }
     }
     // 4. Pending: the callee kept for the header, the captures in the

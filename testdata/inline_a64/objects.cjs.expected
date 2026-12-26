@@ -1,0 +1,15 @@
+pairs 53991000
+branches -2406000 abstring;banumber;banumber;abstring;banumber;banumber;
+getters 107988000
+fields 36018000 a,b,cd,x 6000
+wide 108252000 12 15 1500 
+grow 185400
+frozen 36036300 240
+defines 54000000 3000 a,b
+proto 10003000 2000 2000
+replaced 18018000
+kinds 0,997,1994,2991,2,null,10,[object Object],2,NaN,0,10,sym,1.5,str,null,undefined,true 5999 1
+returns 35978958 bad 7;bad 1007;bad 2007;bad 3007;bad 4007;bad 5007;
+bare 54009000
+lists 36006000 48 n9
+derived 90021000 x,k,y x,k

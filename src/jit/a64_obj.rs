@@ -1,0 +1,443 @@
+//! **Inline objects** in the aarch64 baseline body: the x86-64 tier's
+//! inline object allocation (`X64Assembler::p_alloc_object`), its
+//! constructor record (`call_seq::ConstructFast`, which a `new` site's
+//! leaf `jit_construct_info` fills), its add-cache hit
+//! (`X64Assembler::p_add_prop_inline`) and its in-place store of any value
+//! (`p_barrier_check`, `fieldrep`), lowered for this backend.
+//!
+//! **Allocation** ([`emit_alloc_object`]) is exactly `Heap::alloc`'s
+//! free-list path over `Object::new(root shape)` with a given
+//! `[[Prototype]]`: pop the free list, count the allocation, write the
+//! object field by field (one strong count taken on the realm's root
+//! shape), age 0 and occupied, its generation kept — when no incremental
+//! marking runs (which would need the prototype shaded) and the free list
+//! is not empty; else nothing is changed and the caller takes its helper.
+//! A fresh young object with no marking running needs nothing from the
+//! write barrier.
+//!
+//! **A `new`** ([`emit_construct_record`]) first asks its call site's
+//! `ConstructFast` record: the same constructor value (which is its own
+//! `new.target` here), at the prototype epoch the record was stamped at
+//! (both constructors' cells and auxiliary objects are watched, so any
+//! change to their own properties bumps it), a base constructor's
+//! `prototype` still the recorded object where it is checked. Then the
+//! construct is exactly "allocate an ordinary object whose `[[Prototype]]`
+//! is the record's, then run the body its way enters" — with no call.
+//!
+//! **An add** ([`emit_add`]) is the hit of its write site's add cache
+//! (`props::MethodSite`'s `AddEntry`, which `jit_helper_set_prop_site`
+//! fills and serves): an ordinary shaped object with a zero flags byte
+//! (extensible, neither sealed nor frozen, no generic-JIT flag — not even
+//! the watched one, whose layout change only the helper reports) of the
+//! entry's `from` shape, with room for one more value inline or in its
+//! near spill (an `extra` part recording no accessor, attribute mark or
+//! key-order log, or the heap's pool holding one for the first spilled
+//! value) below the dictionary threshold, whose prototype chain is the
+//! recorded one (while the prototype epoch is the entry's stamp, only the
+//! receiver's link to it needs checking; no prototype at all for an entry
+//! of none), and whose value keeps `to`'s record of its Number-only slots
+//! and needs nothing from the write barrier. Then the value goes into the
+//! next slot, the slot count and key epoch go up and the object takes
+//! `to` (one strong count moved from `from`, which `to` keeps alive as its
+//! parent) — what `MethodSite::try_add` and `Realm::jit_add_transition`
+//! do. Anything else changes nothing and goes to the helper.
+//!
+//! `KATAAN_JIT_A64OBJ=0` turns all of it off (the helpers, as before).
+
+// Only an aarch64 build runs this (the emitter is built and tested
+// everywhere).
+#![cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+
+use super::Label;
+use super::a64::{A64Assembler, Cond, Reg, Shift, ZR};
+use super::a64_generic::{CTX, Layout, QNAN_R};
+use crate::nanbox::NanBox;
+
+/// Whether the aarch64 body allocates objects and adds properties inline
+/// (`KATAAN_JIT_A64OBJ=0` turns it off; read once per process).
+pub(super) fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64OBJ").is_none_or(|v| v != "0"))
+}
+
+/// `crate::object::INLINE_SLOTS`, and where the far spill begins.
+const INLINE: i64 = crate::object::INLINE_SLOTS as i64;
+const FAR_FROM: i64 = crate::object::FAR_FROM as i64;
+
+/// The `ConstructFast` word at `field` (its offset in the record) of a
+/// call site.
+fn fast(field: usize) -> i64 {
+    (core::mem::offset_of!(super::call_seq::CallSite, fast) + field) as i64
+}
+
+/// With `x9` the constructor value of a `new` whose `new.target` it is
+/// (`new C(…)`): when the call site `site`'s construct record holds it at
+/// the current prototype epoch, with `key` (if given) its own callee key,
+/// for a base constructor whose `new.target.prototype` is still the
+/// recorded object (checked where it lives, for an ordinary function's
+/// writable `prototype`): `x1` = that prototype's raw handle, `x15` = the
+/// record's way, and on. A derived constructor's record goes to `derived`
+/// (with `x15` the way), or with `None` to `miss`; anything else to
+/// `miss`. Clobbers `x2`, `x3`, `x10`, `x11`, `x13`.
+pub(super) fn emit_construct_record(
+    a: &mut A64Assembler,
+    site: u64,
+    key: Option<u64>,
+    (derived, miss): (Option<Label>, Label),
+) {
+    use super::call_seq::ConstructFast as F;
+    use core::mem::offset_of;
+    a.mov_wide(13, site);
+    a.ldr(10, 13, fast(offset_of!(F, ctor)));
+    a.cmp(9, 10);
+    a.b_cond(Cond::Ne, miss);
+    a.ldr(10, 13, fast(offset_of!(F, nt)));
+    a.cmp(9, 10);
+    a.b_cond(Cond::Ne, miss);
+    a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+    a.ldr(10, 10, 0);
+    a.ldr(11, 13, fast(offset_of!(F, stamp)));
+    a.cmp(10, 11);
+    a.b_cond(Cond::Ne, miss);
+    if let Some(k) = key {
+        a.ldr(10, 13, fast(offset_of!(F, ident)));
+        a.mov_wide(11, k);
+        a.cmp(10, 11);
+        a.b_cond(Cond::Ne, miss);
+    }
+    a.ldr(15, 13, fast(offset_of!(F, target)));
+    a.cbz(15, miss);
+    a.ldr(10, 13, fast(offset_of!(F, derived)));
+    a.cbnz(10, derived.unwrap_or(miss));
+    emit_record_proto(a, miss);
+}
+
+/// With `x13` a call site whose construct record holds (its checks passed
+/// with no Rust code run since, or just now): `new.target.prototype`,
+/// where it may change (an ordinary function's writable `prototype`, which
+/// compiled code may store into), still the recorded object — then `x1` =
+/// its raw handle; else to `miss`. Clobbers `x10`, `x11`.
+pub(super) fn emit_record_proto(a: &mut A64Assembler, miss: Label) {
+    use super::call_seq::ConstructFast as F;
+    use core::mem::offset_of;
+    let fixed = a.new_label();
+    a.ldr(10, 13, fast(offset_of!(F, pslot)));
+    a.cbz(10, fixed);
+    a.ldr(10, 10, 0);
+    a.ldr(11, 13, fast(offset_of!(F, pbits)));
+    a.cmp(10, 11);
+    a.b_cond(Cond::Ne, miss);
+    a.bind(fixed);
+    a.ldr(1, 13, fast(offset_of!(F, proto)));
+}
+
+/// Records the object [`emit_alloc_object`] just made (`x0`, its slot in
+/// `x14`) as **fresh** in the frame words at `fresh` (`fp`-relative): the
+/// bitwise NOT of its bits, then its heap slot (see [`emit_add`]'s
+/// `fresh`). Clobbers `x10`.
+pub(super) fn emit_note_fresh(a: &mut A64Assembler, fresh: i64) {
+    a.mvn(10, 0);
+    a.str(10, super::a64::FP, fresh);
+    a.str(14, super::a64::FP, fresh + 8);
+}
+
+/// `x12` = the captures' pointer the call site `site`'s construct record
+/// holds (past [`emit_construct_record`]).
+pub(super) fn emit_record_caps(a: &mut A64Assembler, site: u64) {
+    a.mov_wide(12, site);
+    a.ldr(
+        12,
+        12,
+        fast(core::mem::offset_of!(super::call_seq::ConstructFast, caps)),
+    );
+}
+
+/// Inline `Realm::jit_new_object_with_proto` for the raw handle in `x1`
+/// (kept): see the module docs. Then `x0` = the object's handle bits and
+/// `x14` its heap slot; otherwise to `miss`, having changed nothing.
+/// Clobbers `x2`, `x10..x13`.
+pub(super) fn emit_alloc_object(a: &mut A64Assembler, l: &Layout, miss: Label) {
+    let jl = super::compute_jit_layout();
+    let p = &jl.props;
+    a.ldr(11, CTX, i64::from(l.realm));
+    a.ldrb(10, 11, i64::from(l.marking));
+    a.cbnz(10, miss);
+    // The free list's last slot: x2 = its index, x14 = it.
+    a.ldr(12, 11, i64::from(l.free_len));
+    a.cbz(12, miss);
+    a.sub_imm(12, 12, 1);
+    a.ldr(13, 11, i64::from(l.free_ptr));
+    a.add_shifted(13, 13, 12, Shift::Lsl, 2);
+    a.ldr_w(2, 13, 0);
+    a.str(12, 11, i64::from(l.free_len));
+    a.ldr(12, 11, i64::from(l.heap_allocs));
+    a.add_imm(12, 12, 1);
+    a.str(12, 11, i64::from(l.heap_allocs));
+    a.ldr(12, 11, i64::from(l.heap_ptr));
+    a.mov_imm(13, l.stride as u64);
+    a.mul(14, 2, 13);
+    a.add(14, 14, 12);
+    // `Cell::Object(Object::new(root))`, field by field: the tags, a zero
+    // flags byte, no slots, key epoch 0 (one word when the layout puts
+    // them in that order at the cell's start).
+    emit_obj_header(a, l, 0);
+    a.ldr(10, 11, i64::from(p.root_shape));
+    a.ldr(12, 10, i64::from(p.rc_strong));
+    a.add_imm(12, 12, 1);
+    a.str(12, 10, i64::from(p.rc_strong));
+    a.str(10, 14, i64::from(l.off_shape));
+    a.str(1, 14, i64::from(l.off_proto));
+    a.str(ZR, 14, i64::from(l.off_extra));
+    // (No inline value: entries past the slot count are never read or
+    // traced, `Object`'s docs.) The slot: its generation stays; age 0,
+    // occupied.
+    a.strb(ZR, 14, i64::from(l.off_slot_age));
+    a.mov_imm(10, u64::from(l.slot_occupied));
+    a.strb(10, 14, i64::from(l.off_slot_occ));
+    // x0 = NanBox::handle(generation << 32 | index).
+    a.ldrh(10, 14, i64::from(l.off_slot_gen));
+    a.mov_imm(0, NanBox::handle(0).to_bits());
+    a.orr(0, 0, 2);
+    a.add_shifted(0, 0, 10, Shift::Lsl, 32);
+}
+
+/// The header of a fresh `Cell::Object` of `n` slots and key epoch `n` in
+/// the slot at `x14` (as the x86-64 tier's `p_store_obj_header`).
+/// Clobbers `x10`.
+fn emit_obj_header(a: &mut A64Assembler, l: &Layout, n: u16) {
+    let p = &super::compute_jit_layout().props;
+    let t = l.off_cell_tag;
+    if (l.off_od_tag, l.obj_shaped_disc) == (t, l.cell_object_disc)
+        && l.off_jit_flags == t + 1
+        && l.off_slots_len == t + 2
+        && p.off_epoch == t + 4
+    {
+        let word = u64::from(l.cell_object_disc) | u64::from(n) << 16 | u64::from(n) << 32;
+        a.mov_imm(10, word);
+        a.str(10, 14, i64::from(t));
+        return;
+    }
+    a.mov_imm(10, u64::from(l.cell_object_disc));
+    a.strb(10, 14, i64::from(t));
+    a.mov_imm(10, u64::from(l.obj_shaped_disc));
+    a.strb(10, 14, i64::from(l.off_od_tag));
+    a.strb(ZR, 14, i64::from(l.off_jit_flags));
+    a.mov_imm(10, u64::from(n));
+    a.strh(10, 14, i64::from(l.off_slots_len));
+    a.str_w(10, 14, i64::from(p.off_epoch));
+}
+
+/// To `ok` when register `val` holds a Number. Clobbers `x2`.
+fn emit_if_number(a: &mut A64Assembler, val: Reg, ok: Label) {
+    a.and(2, val, QNAN_R);
+    a.cmp(2, QNAN_R);
+    a.b_cond(Cond::Ne, ok);
+}
+
+/// The representation check of a write of register `val` into slot
+/// `slot` (a register's index) of an object whose layout's shape word is
+/// in register `shape` (`fieldrep`): to `miss` when the value is not a
+/// Number and the layout still has the slot as Number-only (slots from 64
+/// on are not tracked). Clobbers `x2`.
+pub(super) fn emit_field_rep(
+    a: &mut A64Assembler,
+    (val, shape, slot): (Reg, Reg, Reg),
+    miss: Label,
+) {
+    let ok = a.new_label();
+    emit_if_number(a, val, ok);
+    a.cmp_imm(slot, 64);
+    a.b_cond(Cond::Hs, ok);
+    a.ldr(
+        2,
+        shape,
+        i64::from(super::compute_jit_layout().props.shape_any),
+    );
+    a.asr(2, 2, slot);
+    a.tbz(2, 0, miss);
+    a.bind(ok);
+}
+
+/// Whether storing register `val` into the object or array whose slot is
+/// `x14` needs nothing from the write barrier (`Realm::write_barrier`): a
+/// non-handle value, or no incremental marking running and either a young
+/// container, one whose next minor collection already rescans it whole, or
+/// an old value (the x86-64 tier's `p_barrier_check`). Otherwise to
+/// `miss`. `x5` = the realm (loaded here). Clobbers `x2..x4`.
+pub(super) fn emit_barrier_check(a: &mut A64Assembler, l: &Layout, val: Reg, miss: Label) {
+    let done = a.new_label();
+    let old = i64::from(crate::gc::OLD_AGE);
+    a.ldr(5, CTX, i64::from(l.realm));
+    a.mov_imm(2, NanBox::handle(0).to_bits());
+    a.cmp(val, 2);
+    a.b_cond(Cond::Lo, done);
+    a.ldrb(2, 5, i64::from(l.marking));
+    a.cbnz(2, miss);
+    a.ldrb(2, 14, i64::from(l.off_slot_age));
+    a.cmp_imm(2, old);
+    a.b_cond(Cond::Lo, done);
+    a.ldrb(2, 14, i64::from(l.off_slot_dirty));
+    a.mov_imm(3, u64::from(crate::heap::JIT_DIRTY_WHOLE));
+    a.tst(2, 3);
+    a.b_cond(Cond::Ne, done);
+    // The value's slot (a rooted handle: only its age is read).
+    a.ldr(2, 5, i64::from(l.heap_ptr));
+    a.ldr(3, 5, i64::from(l.heap_len));
+    a.mov_w(4, val);
+    a.cmp(4, 3);
+    a.b_cond(Cond::Hs, miss);
+    a.mov_imm(3, l.stride as u64);
+    a.mul(4, 4, 3);
+    a.add(4, 4, 2);
+    a.ldrb(2, 4, i64::from(l.off_slot_age));
+    a.cmp_imm(2, old);
+    a.b_cond(Cond::Lo, miss);
+    a.bind(done);
+}
+
+/// The in-place store of any value: with `x15` the address of slot `x12`
+/// of the object whose heap slot is `x14` and shape word `x10` (an
+/// in-place store's guards passed) and `x8` the value, the value keeps the
+/// layout's record of its Number-only slots and needs nothing from the
+/// write barrier: then it is stored and on to `done`; else to `miss`,
+/// nothing written. Clobbers `x2..x5`.
+pub(super) fn emit_store_any(a: &mut A64Assembler, l: &Layout, done: Label, miss: Label) {
+    emit_field_rep(a, (8, 10, 12), miss);
+    emit_barrier_check(a, l, 8, miss);
+    a.str(8, 15, 0);
+    a.b(done);
+}
+
+/// The add-cache hit of the write site whose method site is `ms` (see the
+/// module docs), with `x14` the heap slot of the receiver, an ordinary
+/// shaped object of no host-exotic flag (an in-place store's family
+/// checks passed), and `x8` the value: the add made, then on to `done`;
+/// else to `miss`, having changed nothing. Clobbers `x0..x6`, `x11`.
+///
+/// `fresh`: the receiver is an object an inlined `new`'s guard allocated
+/// inline ([`emit_note_fresh`]: its frame words still name it, so no Rust
+/// code has run since) — so its flags byte is still zero, its `extra`
+/// part, if an add gave it one, a pooled part with no rare part, it is
+/// young and no incremental marking runs (only Rust code changes any of
+/// that): those are not tested, nor the write barrier, which has nothing
+/// to do for a young container while no marking runs.
+pub(super) fn emit_add(
+    a: &mut A64Assembler,
+    l: &Layout,
+    (ms, fresh): (u64, bool),
+    (done, miss): (Label, Label),
+) {
+    use super::props::add_off as A;
+    let jl = super::compute_jit_layout();
+    let p = &jl.props;
+    let inline = a.new_label();
+    let room = a.new_label();
+    let plain = a.new_label();
+    let chained = a.new_label();
+    let no_proto = a.new_label();
+    let spill = a.new_label();
+    let have = a.new_label();
+    let put = a.new_label();
+    // The whole flags byte zero, the entry's `from` the object's shape.
+    if !fresh {
+        a.ldrb(2, 14, i64::from(l.off_jit_flags));
+        a.cbnz(2, miss);
+    }
+    a.mov_wide(11, ms);
+    a.ldr(2, 11, i64::from(A::FROM));
+    a.cbz(2, miss);
+    a.ldr(3, 14, i64::from(l.off_shape));
+    a.cmp(2, 3);
+    a.b_cond(Cond::Ne, miss);
+    // Room: x0 = the slot count, x1 = the `extra` part, x5 = the realm.
+    a.ldrh(0, 14, i64::from(l.off_slots_len));
+    a.ldr(5, CTX, i64::from(l.realm));
+    a.ldr(1, 14, i64::from(l.off_extra));
+    a.cbz(1, inline);
+    if !fresh {
+        a.ldr(2, 1, i64::from(l.extra_rare));
+        a.cbz(2, plain);
+        // (Each word is a length or a pointer: zero exactly when empty.)
+        a.ldr(3, 2, i64::from(p.rare_acc_len));
+        for off in core::iter::once(p.rare_key_order).chain(p.rare_marks_len) {
+            a.ldr(4, 2, i64::from(off));
+            a.orr(3, 3, 4);
+        }
+        a.cbnz(3, miss);
+    }
+    a.bind(plain);
+    a.cmp_imm(0, FAR_FROM);
+    a.b_cond(Cond::Hs, miss);
+    a.b(room);
+    a.bind(inline);
+    a.cmp_imm(0, INLINE);
+    a.b_cond(Cond::Lo, room);
+    a.b_cond(Cond::Ne, miss);
+    // The inline slots are full: the value starts the near spill, in a
+    // pooled `extra` part.
+    a.ldr(2, 5, i64::from(p.pool_len));
+    a.cbz(2, miss);
+    a.bind(room);
+    a.ldr(2, 5, i64::from(p.dict_threshold));
+    a.cmp(0, 2);
+    a.b_cond(Cond::Hs, miss);
+    // The prototype chain: while the prototype epoch is the entry's stamp,
+    // the validated one, so only the receiver's link to it is checked.
+    a.ldr(3, 14, i64::from(l.off_proto));
+    a.ldr_w(2, 11, i64::from(A::DEPTH));
+    a.cbz(2, no_proto);
+    a.mov_imm(2, crate::object::proto_epoch_addr() as u64);
+    a.ldr(2, 2, 0);
+    a.ldr(4, 11, i64::from(A::STAMP));
+    a.cmp(2, 4);
+    a.b_cond(Cond::Ne, miss);
+    a.ldr(4, 11, i64::from(A::LEVEL0));
+    a.cmp(3, 4);
+    a.b_cond(Cond::Ne, miss);
+    a.b(chained);
+    a.bind(no_proto);
+    a.cmp_imm(3, -1); // `NO_PROTO`
+    a.b_cond(Cond::Ne, miss);
+    a.bind(chained);
+    // The value: `to`'s record of its Number-only slots kept, nothing for
+    // the write barrier.
+    a.ldr(6, 11, i64::from(A::TO));
+    emit_field_rep(a, (8, 6, 0), miss);
+    if !fresh {
+        emit_barrier_check(a, l, 8, miss);
+    }
+    // Commit: the value (a first spilled one in the pool's last part, now
+    // the object's), the count, the shape, the key epoch.
+    a.cmp_imm(0, INLINE);
+    a.b_cond(Cond::Hs, spill);
+    a.add_shifted(2, 14, 0, Shift::Lsl, 3);
+    a.str(8, 2, i64::from(l.off_inline));
+    a.b(put);
+    a.bind(spill);
+    a.ldr(1, 14, i64::from(l.off_extra));
+    a.cbnz(1, have);
+    a.ldr(2, 5, i64::from(p.pool_len));
+    a.sub_imm(2, 2, 1);
+    a.str(2, 5, i64::from(p.pool_len));
+    a.ldr(3, 5, i64::from(p.pool_ptr));
+    a.ldr_idx(1, 3, 2);
+    a.str(1, 14, i64::from(l.off_extra));
+    a.bind(have);
+    a.add_shifted(2, 1, 0, Shift::Lsl, 3);
+    a.str(8, 2, i64::from(l.extra_near) - 8 * INLINE);
+    a.bind(put);
+    a.add_imm(0, 0, 1);
+    a.strh(0, 14, i64::from(l.off_slots_len));
+    a.ldr(2, 6, i64::from(p.rc_strong));
+    a.add_imm(2, 2, 1);
+    a.str(2, 6, i64::from(p.rc_strong));
+    a.ldr(3, 14, i64::from(l.off_shape));
+    a.ldr(2, 3, i64::from(p.rc_strong));
+    a.sub_imm(2, 2, 1);
+    a.str(2, 3, i64::from(p.rc_strong));
+    a.str(6, 14, i64::from(l.off_shape));
+    a.ldr_w(2, 14, i64::from(p.off_epoch));
+    a.add_imm(2, 2, 1);
+    a.str_w(2, 14, i64::from(p.off_epoch));
+    a.b(done);
+}

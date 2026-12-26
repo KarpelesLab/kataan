@@ -5240,6 +5240,52 @@ allocation or fresh adds. A strict function's `return f()` is a proper
 tail call, which keeps the aarch64 baseline from compiling the function at
 all (as before).
 
+**aarch64 inline objects (2026-12-26)** (§2.1): the aarch64 baseline body
+allocates objects and adds properties inline (`src/jit/a64_obj.rs`, the
+x86-64 tier's `p_alloc_object`, `ConstructFast` record, add-cache hit and
+in-place store of any value). A `new` — its native call sequence and an
+inlined construct's guard alike — first asks its call site's construct
+record (the constructor, its `new.target`, the prototype epoch it was
+stamped at; for an ordinary function, `new.target.prototype` checked
+where compiled code may store it): then `this` is made from the heap's
+free list (`Heap::alloc`'s path over `Object::new(root)`, when no
+incremental marking runs) and the record's way entered, with no call (a
+derived constructor's `this` the unbound sentinel); anything else is the
+leaf `jit_construct_info`, as before. Every property write site gets a
+method site, whose helper (`jit_helper_set_prop_site`) fills and serves
+its add cache: an object of another shape than the store's cache takes
+the cache's add inline (zero flags byte, the entry's `from` shape, room
+inline or in the near spill, below the dictionary threshold, the chain as
+recorded, `to`'s record of Number-only slots, nothing for the write
+barrier), and the in-place store takes any value, not only Numbers
+(`fieldrep`'s check and the barrier's). An inlined `new` in a loop keeps
+a proof of its record and limits (`a64_inline::Proof`, empty after every
+call), so a hit is one compare, the allocation and the prototype's check;
+the object it allocates is **fresh** in two frame words (also emptied by
+every call), and its constructor body's adds to `this` skip what only
+Rust code changes of a fresh object (the walk, the flags, the `extra`
+part's rare part, the write barrier). Far slots (past the near spill) and
+literal definitions (`InitProp`) keep their helpers; the pre-initialised
+`new` (x86-64's `PreInit`) is left out: it allocates in a layout compiled
+in from the interpreter's warm memos, which this body does not bake, and
+the fresh adds leave it ~15 instructions an add. Per iteration (qemu,
+collector excluded, against 5f166e91; 2,000 → 12,000 iterations, and in
+the steady state 20,000 → 60,000, past the first collection, before which
+every allocation pushes a slot and so takes the leaf): `s += new V(i).x`
+1,491 → 597 (steady 1,456 → 251), three `new V(…)` of a two-field class
+6,927 → 1,097 (6,898 → 832), a linked list's `new N2(i, l)` 2,412 → 752
+(2,378 → 383), an object literal grown by three writes 2,946 → 726 (2,912
+→ 691), method_calls' loop (`v.add(d)` returning a `new Vec`) 3,096 →
+1,298 (3,061 → 893). `KATAAN_JIT_A64OBJ=0` turns it off. New fixture
+`testdata/inline_a64/objects.cjs` (adds by branch and in two orders, a
+getter and a setter on the prototype, class fields, objects grown past the
+inline slots and the near spill, frozen, sealed and non-extensible objects
+and a frozen prototype, `Object.defineProperty` between adds, a prototype
+gaining a setter and then a read-only property mid-loop, a replaced
+`prototype`, values of every kind into Number-only fields and into an old
+object, constructors that return an object or throw, null-prototype
+receivers, collections during the loop, derived and forwarding classes).
+
 **aarch64 numeric tier: loop regions (2026-12-26)** (§2.1): the aarch64
 baseline body gets the numeric tier's loop regions
 (`src/jit/a64_numtier.rs`). An innermost loop whose ops are all
