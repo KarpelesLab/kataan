@@ -470,10 +470,12 @@ pub(crate) struct Baked {
 }
 
 /// Whether property sites compile in the layouts their warm memos settled on
-/// ([`Baked`]; `KATAAN_JIT_A64BAKE=0` turns it off; read once per process).
+/// ([`Baked`]; read once per process). Off by default: with it on,
+/// `testdata/node/net/http.js` segfaults in the default tier on aarch64
+/// (macOS CI, and every run under qemu); `KATAAN_JIT_A64BAKE=1` turns it on.
 pub(super) fn bake_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64BAKE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64BAKE").is_some_and(|v| v != "0"))
 }
 
 impl Sites {
