@@ -5098,6 +5098,72 @@ arithmetic without guards first, then promotion to `d8..d15` with flushes
 around calls, then the speculative versions and their leaves to the plain
 copy.
 
+**aarch64 `for-in` key lists, `hasOwnProperty.call`, receiver cache
+(2026-12-26):** a compiled `for-in`'s `EnumKeys` on aarch64 serves its
+loop's key table inline when it still is the object's (x86-64's
+`fi_enum_hit`: flags byte `0`, an `extra` part of spilled values only,
+the table's shape word, slot count and `[[Prototype]]` at the current
+prototype epoch), with no call to `jit_helper_enum_keys`; `f.call(o, k)`
+in such a loop is `true` with no call when the loop's memo found `k` an
+own data property of this `o` since the last call and the call site's
+`FnCallMemo` proves `%Function.prototype.call%` of the built-in
+`hasOwnProperty` (the `CallMethod` site's interpreter call now hands its
+call site to `jit_helper_call_method`, which fills that memo); and
+property and element sites keep a **receiver cache**
+(`src/jit/a64_recv.rs`): up to eight ways of two frame words (the NOT of
+the receiver's bits, its heap slot), emptied by the prologue and after
+every call, per family (an ordinary shaped non-exotic object for
+`GetProp`/`GetMethod`/`SetProp`, a plain array for `GetKey`/`SetKey`/
+`ArrayLen`), so a later site on the same object skips the arena walk and
+the family's tag checks. A site checks its way when an earlier site on
+that register may have filled it with no call between their fast paths
+(a call-free loop carries its loop-invariant receivers round the
+back-edge); `KATAAN_JIT_A64RECV=0` turns it off. Per iteration (qemu,
+collector excluded): `for (const k in o) s += o[k]` over two keys 616 →
+506, `for … if (o.hasOwnProperty(k))` over four 1,284 → 1,174,
+`has.call(o, k)` (the method in a variable) 6,526 → 1,194, three reads,
+a write and three array reads of one object and one array 446 → 371,
+`prop_access`'s inner loop 358 → 297; `bench/js` 39.388G → 38.107G
+(−3.25%: nbody_like −10.1%, prop_access −9.3%, richards_like −1.3%,
+method_calls −0.5%, the rest within +0.01%). Still x86-64-only from
+these: the literal `Object.prototype.hasOwnProperty.call(o, k)` (on
+aarch64 the `Object.prototype` read of a function is a helper call,
+which empties the loop's memo: 8,062 → 8,165 per iteration, x86-64 782); the receiver
+cache's ways that survive a call, its shape-free ways, stride
+prediction, cell and truthiness-test ways; the `f.call(this, …)` call
+sequence into a VM closure.
+
+Assessed for aarch64, not ported (x86-64 measured with a scratch build
+under callgrind):
+
+- **Inlined callees** (`InlineGuard`): `inline.rs` 2,469 lines (the
+  bytecode splice, backend-independent), ~1,400 lines of x86-64
+  emitters in `call_seq.rs` (`emit_inline_guard`, the `new` guards,
+  `emit_inline_leave*`), and ~500 lines of plumbing in `jit.rs`. On
+  x86-64 `bench/js` is 10.24G instructions with it, 16.42G without
+  (+60%): method_calls 0.57G → 6.21G (11×), closures 0.42G → 0.74G,
+  richards_like 0.38G → 0.55G, fib +10%, sort +2%. Plan: the aarch64
+  body compiles the spliced copy once it lowers `InlineGuard` (the
+  callee identified by the call site's ways, the depth checks, the
+  captures loaded) and `InlineLeave`; the pending activation is pushed
+  before any Rust code runs inside the inlined body, which on aarch64
+  means before every helper call there (a pre-call hook in
+  `A64Assembler`, as `clear_after_calls` is a post-call one); a throw
+  out of the inlined body ends the activation at the throw exit; then
+  the stack-trace and deopt maps (`Expanded::src_of`). Leaf callees of
+  method and value calls first, then `new` of a small base constructor,
+  then getters.
+- **Allocation sinking** (`sink.rs`, 1,511 lines of analysis over the
+  inlined bytecode, backend-independent, plus the `new` guard's
+  `SinkMemo` check and the exits' materialization): needs inlining
+  first. It buys `bench/js` nothing measurable on x86-64 (10.238G with
+  it, 10.235G without); on three `new V(…)` per iteration of a
+  two-field class it is 209 instructions per iteration with sinking,
+  543 without, 1,293 without inlining (aarch64 today: 7,610). Plan: once `InlineGuard` is lowered, the
+  stand-in guard (the `SinkMemo` at the prototype epoch) and the
+  materialization of virtual objects before a forced exit; the rest is
+  the shared rewrite.
+
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
 Four O(subject) costs on matches that should be O(1) are fixed: the scan retried
