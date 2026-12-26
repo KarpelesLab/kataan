@@ -9255,19 +9255,19 @@ pub(crate) fn jit_helper_get_elem(
             NanBox::from_bits(key).as_number(),
             NanBox::from_bits(recv).as_handle(),
         ) {
-            // A present element of an array whose side-table state compiled
-            // code's inline path does not tell apart (named properties, a
-            // match result's `index`/`input`/`groups`): `vm_get_elem`'s
-            // answer, which every probe before it leaves to it.
-            if let Some(v) = c.realm.plain_array_get(Handle::from_raw(h), n) {
-                return v.to_bits();
-            }
             // `s[i]` of a flat all-ASCII string primitive: the interned
             // one-unit string (what `jit_get_elem_general`'s string index
             // answers, after the probes below, which a Number key never
             // hits).
             if let Some(s) = c.realm.string_index_interned(Handle::from_raw(h), n) {
                 return NanBox::handle(s.to_raw()).to_bits();
+            }
+            // A present element of an array whose side-table state compiled
+            // code's inline path does not tell apart (named properties, a
+            // match result's `index`/`input`/`groups`): `vm_get_elem`'s
+            // answer, which every probe before it leaves to it.
+            if let Some(v) = c.realm.plain_array_get(Handle::from_raw(h), n) {
+                return v.to_bits();
             }
         }
         // A String key whose slot in the receiver's layout is memoized (what

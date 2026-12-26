@@ -238,10 +238,7 @@ impl Realm {
     /// marker of a parameter map the host keeps.
     #[must_use]
     pub fn has_argument_map_marker(&self, handle: Handle) -> bool {
-        self.args_cells_attached
-            // (An array whose side bits deny an index marker holds none.)
-            && !matches!(self.heap.get(handle), Some(Cell::Array(a)) if !a.has_host_indices())
-            && self.get_property(handle, ARGS_CELLS).is_some()
+        self.args_cells_attached && self.get_property(handle, ARGS_CELLS).is_some()
     }
 
     /// The parameter cell index `i` of the mapped `arguments` object at

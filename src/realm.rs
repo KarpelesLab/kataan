@@ -426,6 +426,9 @@ pub struct Realm {
     /// other bits, until the next collection empties the table) and the two
     /// entries a cell swap touches with it (`aux_links_clear`).
     aux_links: alloc::boxed::Box<[AuxLink; AUX_LINKS]>,
+    /// Whether `aux_links` may hold an entry (set by every link made): a
+    /// program that links no array empties nothing at its collections.
+    aux_links_used: bool,
     /// Literal source text of a user function/method/arrow/class, keyed by the
     /// callable's handle — the exact byte slice of the defining production (the
     /// `function`/`get`/`set`/`*`/`async`/`class` keyword or method key through
@@ -1792,6 +1795,7 @@ impl Realm {
             fn_ctor: alloc::collections::BTreeMap::new(),
             aux_props: handle_map::HandleKeyedMap::new_logged(),
             aux_links: alloc::boxed::Box::new([AuxLink::EMPTY; AUX_LINKS]),
+            aux_links_used: false,
             fn_source: alloc::collections::BTreeMap::new(),
             length_tracking_views: alloc::collections::BTreeSet::new(),
             shared_tracking: false,
@@ -3748,6 +3752,7 @@ impl Realm {
     /// host-exotic (a fresh one).
     #[inline]
     fn set_aux_link(&mut self, handle: Handle, aux: Handle) {
+        self.aux_links_used = true;
         self.aux_links[Self::aux_link_at(handle.to_raw())] = AuxLink {
             cell: NanBox::handle(handle.to_raw()).to_bits(),
             aux: NanBox::handle(aux.to_raw()).to_bits(),
@@ -3767,8 +3772,14 @@ impl Realm {
     /// Empties `aux_links` (before a collection), or with `cells` only the
     /// entries of those cells (a cell swap).
     fn aux_links_clear(&mut self, cells: Option<[Handle; 2]>) {
+        if !self.aux_links_used {
+            return;
+        }
         match cells {
-            None => *self.aux_links = [AuxLink::EMPTY; AUX_LINKS],
+            None => {
+                *self.aux_links = [AuxLink::EMPTY; AUX_LINKS];
+                self.aux_links_used = false;
+            }
             Some(hs) => {
                 for h in hs {
                     let e = &mut self.aux_links[Self::aux_link_at(h.to_raw())];
@@ -7503,10 +7514,19 @@ impl Realm {
         key: &str,
         cache: &mut crate::ic::PropertyCache,
     ) -> Option<NanBox> {
-        if !array_named_key(key) || self.is_host_exotic(handle) {
+        // (The cell kind first: every other kind of receiver a property
+        // helper meets leaves at once.)
+        if !matches!(self.heap.get(handle), Some(Cell::Array(_)))
+            || !array_named_key(key)
+            || self.is_host_exotic(handle)
+        {
             return None;
         }
-        self.array_named_cached_get(handle, key, cache)
+        let aux = match self.aux_link_of(handle) {
+            Some(aux) => aux,
+            None => *self.aux_props.get(&handle.to_raw())?,
+        };
+        self.heap.get(aux)?.as_object()?.cached_get(key, cache)
     }
 
     /// The `(source, flags)` of the `RegExp` at `handle` (owned), if it is one.

@@ -5831,8 +5831,8 @@ The array's side-state byte is now bits. `ARRAY_SIDE_ANY` is the sticky flag
 compiled code tests for zero. `ARRAY_SIDE_HOST_INDICES` is set by every realm
 writer that gives an array's auxiliary object such a marker
 (`Realm::note_aux_key`), by a snapshot restore, and by `mark_host_exotic`.
-`plain_array_get`, `string_object_len` and `has_argument_map_marker` test
-that bit and skip the object. An x86-64 element read that fills no
+`plain_array_get` and `string_object_len` test that bit and skip the
+object. An x86-64 element read that fills no
 receiver-cache way accepts any array without that bit (`p_array_read_plain`).
 A site with a way retries the read after its family check fails.
 
