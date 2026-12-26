@@ -5728,6 +5728,25 @@ iteration (qemu, against the entry above): `s += add.call(o, i, 1)` 1,649
 inlined is unchanged (3,453): a call from an inlined body is still the
 interpreter's on aarch64 (see "aarch64 inlined calls").
 
+**aarch64 call identity memos (2026-12-26)** (§2.1): the native call
+sequence decoded its callee value on every call (the walk, the cell tag,
+the captures, the function key) and searched the site's ways for it. As on
+x86-64, it now first asks the ways' identity memos (`call_seq::CallMemo`):
+a value one names at the current prototype epoch is that way's callee with
+the memo's captures, with no decode; a decode memoizes its value in the
+way's memo, and a site whose memos keep being replaced (16 times:
+`CallSite::fresh`, fresh closures of one function) decodes at once and
+memoizes nothing; a site that never took a callee (one serving a built-in)
+goes to its slow path at once (`KATAAN_JIT_A64CALLMEMO=0` turns it off).
+Per call (qemu, against the entry above): `fib(n - 1)` 218 → 205; the
+top-level `fs[i](r)` over a thousand closures of one function 350 → 355
+(the fresh site's test). `bench/js`, measured on the build of the entries
+through "aarch64 layout proofs" with and without this one: fib −6.10%,
+regex −0.16%, richards_like −0.06%, json −0.01%, closures +0.92%. New
+fixture `callmemo.cjs` (one closure again and again, fresh closures at one
+site, more functions at one site than it has ways, a callee replaced
+mid-loop, collections moving cells during the loops, recursion).
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored

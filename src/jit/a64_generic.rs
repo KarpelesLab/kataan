@@ -4850,7 +4850,7 @@ fn emit_native_call(
     construct: Option<(u64, u64)>,
     (method, tail, scratch): (Option<(Label, Label)>, bool, Option<i64>),
 ) -> Option<()> {
-    use super::call_seq::{CallSite, CallTarget, FRAME_HEADER, STACK_BASE, STACK_FRAMES};
+    use super::call_seq::{CallMemo, CallSite, CallTarget, FRAME_HEADER, STACK_BASE, STACK_FRAMES};
     use super::call_seq::{STACK_LIMIT, STACK_SP_LIMIT, STACK_TOP};
     let off = |v: usize| i64::try_from(v).ok();
     let t0 = off(core::mem::offset_of!(CallSite, targets))?;
@@ -4859,6 +4859,15 @@ fn emit_native_call(
     let t_code = off(core::mem::offset_of!(CallTarget, code))?;
     let t_frame = off(core::mem::offset_of!(CallTarget, frame_bytes))?;
     let t_hl = off(core::mem::offset_of!(CallTarget, hl_code))?;
+    let m0 = core::mem::offset_of!(CallSite, memo);
+    let m_size = off(core::mem::size_of::<CallMemo>())?;
+    let m_bits = off(m0 + core::mem::offset_of!(CallMemo, bits))?;
+    let m_stamp = off(m0 + core::mem::offset_of!(CallMemo, stamp))?;
+    let m_target = off(m0 + core::mem::offset_of!(CallMemo, target))?;
+    let m_caps = off(m0 + core::mem::offset_of!(CallMemo, caps))?;
+    let c_fresh = off(core::mem::offset_of!(CallSite, fresh))?;
+    let c_misses = off(core::mem::offset_of!(CallSite, fresh_misses))?;
+    const _: () = assert!(CallSite::EMPTY == u64::MAX - 1);
     // (A call from inside an inlined body is the interpreter's: the site
     // its helper notes names the inlined activations it runs in exactly,
     // where a stack capture's walk could not tell a native call's caller
@@ -4941,6 +4950,53 @@ fn emit_native_call(
         (None, Some(off)) => a.ldr(9, FP, off),
         (None, None) => a.ldr(9, REGS, slot(callee)),
     }
+    // The value a way's identity memo names (`CallMemo`, x86-64's), at the
+    // current prototype epoch: that way's callee with the memo's captures,
+    // with no walk or decode. (Way 0 tested first, the others out of the
+    // monomorphic path's way. A site of fresh closures, whose memos keep
+    // missing, `CallSite::fresh`, decodes at once.)
+    let memo = construct.is_none() && call_memo_enabled();
+    if memo {
+        let decode = a.new_label();
+        let found = a.new_label();
+        let others = a.new_label();
+        a.mov_wide(13, site);
+        a.ldrb(10, 13, c_fresh);
+        a.cbnz(10, decode);
+        a.ldr(10, 13, m_bits);
+        a.cmp(9, 10);
+        a.b_cond(Cond::Ne, others);
+        a.bind(found);
+        a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+        a.ldr(10, 10, 0);
+        a.ldr(11, 13, m_stamp);
+        a.cmp(10, 11);
+        a.b_cond(Cond::Ne, decode);
+        a.ldr(12, 13, m_caps);
+        a.ldr(10, 13, m_target);
+        a.ldr(15, 10, t_code);
+        a.ldr(17, 10, t_frame);
+        a.ldr(14, 10, t_hl);
+        a.b(hit);
+        a.bind(others);
+        // (A site that never took a callee — one serving a built-in — has
+        // no way to find it in: ways fill from the first and are never
+        // emptied.)
+        a.ldr(10, 13, t0 + t_key);
+        a.cmp_imm(10, -2); // (`CallSite::EMPTY`)
+        a.b_cond(Cond::Eq, slow);
+        for w in 1..CALL_WAYS as i64 {
+            let next = a.new_label();
+            a.ldr(10, 13, m_bits + w * m_size);
+            a.cmp(9, 10);
+            a.b_cond(Cond::Ne, next);
+            // (`x13`: way `w`'s memo, addressed as way 0's.)
+            a.add_imm(13, 13, w * m_size);
+            a.b(found);
+            a.bind(next);
+        }
+        a.bind(decode);
+    }
     a.mov_imm(10, NanBox::handle(0).to_bits());
     a.cmp(9, 10);
     a.b_cond(Cond::Lo, slow);
@@ -4983,6 +5039,36 @@ fn emit_native_call(
         // (A cross-realm way's record, for its trampoline: `x14` is free
         // from here to the call.)
         a.ldr(14, 13, t0 + w * tsz + t_hl);
+        if memo {
+            // Memoized in the way's memo: the value, the epoch, the way and
+            // the captures — but at a site of fresh closures. (Over another
+            // value: one more miss, which at `FRESH_LIMIT` marks the site
+            // one.)
+            let m = w * m_size;
+            let store = a.new_label();
+            let kept = a.new_label();
+            a.ldrb(10, 13, c_fresh);
+            a.cbnz(10, kept);
+            a.ldr(10, 13, m_bits + m);
+            a.cmp_imm(10, -2); // (`CallSite::EMPTY`)
+            a.b_cond(Cond::Eq, store);
+            a.ldr(10, 13, c_misses);
+            a.add_imm(10, 10, 1);
+            a.str(10, 13, c_misses);
+            a.cmp_imm(10, i64::from(super::call_seq::FRESH_LIMIT));
+            a.b_cond(Cond::Lo, store);
+            a.mov_imm(10, 1);
+            a.strb(10, 13, c_fresh);
+            a.bind(store);
+            a.str(9, 13, m_bits + m);
+            a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+            a.ldr(10, 10, 0);
+            a.str(10, 13, m_stamp + m);
+            a.add_imm(10, 13, t0 + w * tsz);
+            a.str(10, 13, m_target + m);
+            a.str(12, 13, m_caps + m);
+            a.bind(kept);
+        }
         a.b(hit);
         a.bind(next);
     }
@@ -5173,6 +5259,14 @@ fn emit_slow_call(
         }
     }
     a.call_abs(slow_helper);
+}
+
+/// Whether the native call sequence first asks its ways' identity memos
+/// (`call_seq::CallMemo`, x86-64's) for the callee value, skipping its
+/// decode (`KATAAN_JIT_A64CALLMEMO=0` turns it off; read once per process).
+fn call_memo_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64CALLMEMO").is_none_or(|v| v != "0"))
 }
 
 /// A proper tail call's depth test (the x86-64 tier's
