@@ -32,12 +32,15 @@
 //! `return` or `throw`, and wherever an operand is not what the region's
 //! fast path handles (a **leave**: the baseline then runs that op exactly as
 //! the interpreter would, finishes the iteration, and its back-edge enters
-//! the region again). A region that leaves [`LEAVE_LIMIT`] times with no
-//! back-edge poll in between is off for good (its entry goes straight to the
-//! baseline). Its back-edge polls as the baseline's does (the countdown in
-//! `x21`), with the registers flushed around the call; after it, the
-//! region is entered afresh (the poll may have run the collector, changed a
-//! global binding, …).
+//! the region again). An op no region emits on a path the loop does not
+//! always take is a **leave point** ([`run_ops`]): the region leaves there,
+//! and what only it leads to is the baseline's (a call in an arm the loop
+//! seldom takes). A region whose leaves (and failed entries) reach
+//! [`LEAVE_LIMIT`], each back-edge poll halving the count, is off for good
+//! (its entry goes straight to the baseline). Its back-edge polls as the
+//! baseline's does (the countdown in `x21`), with the registers flushed
+//! around the call; after it, the region is entered afresh (the poll may
+//! have run the collector, changed a global binding, …).
 //!
 //! # Types
 //!
@@ -98,8 +101,10 @@ use alloc::vec::Vec;
 const FIRST_D: FReg = 16;
 /// How many FP registers a region keeps values in.
 const N_D: usize = 16;
-/// How many leaves (an operand the fast path does not handle) a region
-/// takes with no back-edge poll in between before it is off for good.
+/// The leave count (an operand the fast path does not handle, a leave
+/// point, a failed entry: each counts one, each back-edge poll halves the
+/// count) at which a region is off for good: one that leaves on about half
+/// its iterations or more reaches it.
 const LEAVE_LIMIT: u64 = 1024;
 /// The canonical Number NaN (`nanbox::CANONICAL_NAN`).
 const CANONICAL_NAN: u64 = 0xfff8_0000_0000_0000;
@@ -300,6 +305,9 @@ pub(crate) struct Region {
     /// Per region pc: a `LoadGlobal` left out, its register only read by
     /// the hoisted array op after it.
     sunk: Vec<bool>,
+    /// Per region pc: whether the region runs the op ([`run_ops`]; a leave
+    /// point is a `PopHandler` in [`Region::body`]).
+    run: Vec<bool>,
 }
 
 /// Where an invariant array is found ([`Region::arrays`]).
@@ -803,12 +811,18 @@ fn candidates(ops: &[Op], n_regs: usize, entries: &[usize], catches: &[usize]) -
             continue;
         }
         let body = head..=end;
+        let (run, leave) = run_ops(ops, head, end);
+        let runs = |pc: usize| (head..=end).contains(&pc) && run[pc - head];
         let mut inner: Vec<(usize, usize)> = Vec::new();
-        let mut ok = body.clone().all(|pc| region_op(&ops[pc]));
+        // (The back-edge reached past no leave point.)
+        let mut ok = run[end - head];
         for pc in body.clone() {
             let Some(t) = target(&ops[pc]) else {
                 continue;
             };
+            if !runs(pc) {
+                continue;
+            }
             if pc == end || (t > pc && t <= n) {
                 continue;
             }
@@ -823,10 +837,10 @@ fn candidates(ops: &[Op], n_regs: usize, entries: &[usize], catches: &[usize]) -
             inner.push((t, pc));
         }
         ok = ok
-            && !catches.iter().any(|c| body.contains(c))
+            && !catches.iter().any(|&c| runs(c))
             && !entries
                 .iter()
-                .any(|&e| e > head && e <= end && !inner.iter().any(|&(h, _)| h == e))
+                .any(|&e| e > head && runs(e) && !inner.iter().any(|&(h, _)| h == e))
             // No branch from outside into the body past the header.
             && !ops.iter().enumerate().any(|(pc, o)| {
                 !body.contains(&pc)
@@ -839,14 +853,119 @@ fn candidates(ops: &[Op], n_regs: usize, entries: &[usize], catches: &[usize]) -
             });
         if ok {
             inner.sort_unstable();
+            if log_enabled() {
+                let leaves: Vec<&Op> = body
+                    .clone()
+                    .filter(|&pc| leave[pc - head])
+                    .map(|pc| &ops[pc])
+                    .collect();
+                if !leaves.is_empty() {
+                    std::eprintln!("[a64num] loop {head}..={end}: leaves at {leaves:?}");
+                }
+            }
             out.push((head, end, inner));
         } else if log_enabled() {
             let bad: Vec<&Op> = body
                 .clone()
+                .filter(|&pc| runs(pc) && !region_op(&ops[pc]))
                 .map(|pc| &ops[pc])
-                .filter(|o| !region_op(o))
                 .collect();
             std::eprintln!("[a64num] loop {head}..={end}: not a region: {bad:?}");
+        }
+    }
+    out
+}
+
+/// Per op of loop `head..=end`: whether a region of it runs it, and
+/// whether it is a **leave point**, where the region leaves for the
+/// baseline, which runs it and the rest of the iteration. An op is doomed
+/// when it is one no region emits, or when every way on from it (in the
+/// iteration) reaches such an op before the back-edge or an exit: the
+/// first doomed op on a path is a leave point (a call in an arm a loop
+/// seldom takes, `if (i === k) log(i)`, leaves where the arm begins, the
+/// arm's own reads and global sites the baseline's). The region runs what
+/// it reaches from the header in pc order (the body branches forward but
+/// for its loops' back-edges), a leave point going nowhere.
+fn run_ops(ops: &[Op], head: usize, end: usize) -> (Vec<bool>, Vec<bool>) {
+    let len = end - head + 1;
+    let succ = |pc: usize| -> [usize; 2] {
+        match ops[pc] {
+            Op::Jump { target } => [target, usize::MAX],
+            Op::JumpIfFalse { target, .. } => [pc + 1, target],
+            _ => [pc + 1, usize::MAX],
+        }
+    };
+    let mut doomed = alloc::vec![false; len];
+    for pc in (head..=end).rev() {
+        let op = &ops[pc];
+        doomed[pc - head] = !region_op(op)
+            || (pc != end
+                && !exit_op(op)
+                && succ(pc)
+                    .iter()
+                    .filter(|&&t| t != usize::MAX)
+                    .all(|&t| t > pc && t <= end && doomed[t - head]));
+    }
+    let mut run = alloc::vec![false; len];
+    run[0] = true;
+    for (i, op) in ops[head..=end].iter().enumerate() {
+        let pc = head + i;
+        if !run[i] || pc == end || exit_op(op) || doomed[i] {
+            continue;
+        }
+        for t in succ(pc) {
+            if t > head && t <= end {
+                run[t - head] = true;
+            }
+        }
+    }
+    let leave: Vec<bool> = run.iter().zip(&doomed).map(|(&r, &d)| r && d).collect();
+    (run, leave)
+}
+
+/// Per op of region `head..=end` (`run` and `leave` from [`run_ops`]):
+/// whether the innermost loop around it (an inner loop of `loops`, else
+/// the region's) may finish an iteration without running it — a jump the
+/// region runs, inside that loop, passes over it. What the entry or an
+/// inner loop's walks check of an op that is not (a site, an array, a
+/// `Math.f` proof) the baseline makes true by running a whole iteration of
+/// that loop after the check fails; one in an arm the loop seldom takes,
+/// it might not for a long while, so the region checks that op where it
+/// runs.
+fn bypassed(
+    ops: &[Op],
+    (head, end): (usize, usize),
+    loops: &[(usize, usize)],
+    (run, leave): (&[bool], &[bool]),
+) -> Vec<bool> {
+    let len = end - head + 1;
+    // The innermost loop around each op, as `(header, back-edge)`.
+    let inner = |pc: usize| {
+        loops
+            .iter()
+            .filter(|&&(h, e)| h <= pc && pc <= e)
+            .max_by_key(|&&(h, _)| h)
+            .copied()
+            .unwrap_or((head, end))
+    };
+    let mut out = alloc::vec![false; len];
+    for (i, op) in ops[head..=end].iter().enumerate() {
+        let u = head + i;
+        if !run[i] || leave[i] {
+            continue;
+        }
+        let Some(v) = target(op) else {
+            continue;
+        };
+        // (A jump over ops, to one the region runs, within one loop.)
+        if v <= u + 1 || v > end || !run[v - head] {
+            continue;
+        }
+        if v > inner(u).1 {
+            continue;
+        }
+        for o in &mut out[i + 1..v - head] {
+            *o = true;
         }
     }
     out
@@ -913,7 +1032,7 @@ fn region_types(
                 *x = T_NUM;
             }
             outs[i * n_regs..(i + 1) * n_regs].copy_from_slice(&s);
-            if pc == end || exit_op(op) {
+            if pc == end || exit_op(op) || !region_op(op) {
                 continue;
             }
             let succ: [usize; 2] = match *op {
@@ -956,9 +1075,9 @@ fn region_types(
 /// No branch lands inside a folded group, and the ops folded have no leave
 /// between them, so the baseline (where every exit goes) runs the ops as
 /// they were.
-fn fold(cx: &Cx, types: &[u8]) -> (Vec<Op>, Vec<usize>, Vec<usize>) {
+fn fold(cx: &Cx, unfolded: &[Op], types: &[u8]) -> (Vec<Op>, Vec<usize>, Vec<usize>) {
     let (head, end, n_regs) = (cx.head, cx.end, cx.n_regs);
-    let mut body: Vec<Op> = cx.ops[head..=end].to_vec();
+    let mut body: Vec<Op> = unfolded.to_vec();
     let mut after: Vec<usize> = (head..=end).map(|pc| pc + 1).collect();
     let mut leave_at: Vec<usize> = (head..=end).collect();
     let live = cx.is_live;
@@ -1319,26 +1438,42 @@ fn is_live_out_of_body(cx: &Cx, r: u16) -> bool {
 
 /// Plans the region `head..=end`, or `None` when it would not run.
 fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
-    let (ops, head, end, n_regs) = (cx.ops, cx.head, cx.end, cx.n_regs);
+    let (head, end, n_regs) = (cx.head, cx.end, cx.n_regs);
     let (types, is_live) = (cx.types, cx.is_live);
     let len = end - head + 1;
     let body_pcs = head..=end;
+    // The body as the region sees it: a leave point ([`run_ops`]), and
+    // what only it leads to, a `PopHandler`, which names no register and
+    // which the region does not run past (it leaves there).
+    let (run, leave) = run_ops(cx.ops, head, end);
+    let byp = bypassed(cx.ops, (head, end), cx.loops, (&run, &leave));
+    let unfolded: Vec<Op> = body_pcs
+        .clone()
+        .map(|pc| {
+            if run[pc - head] && !leave[pc - head] {
+                cx.ops[pc].clone()
+            } else {
+                Op::PopHandler
+            }
+        })
+        .collect();
+    let ops = |pc: usize| &unfolded[pc - head];
     // Every global op's site is known.
     if body_pcs.clone().any(|pc| {
-        (global_name(&ops[pc]).is_some() && ps.globals[pc].is_none())
-            || (super::a64_generic::cache_op(&ops[pc]) && ps.caches[pc].is_none())
-            || (matches!(ops[pc], Op::CallMethod { .. }) && ps.methods[pc].is_none())
+        (global_name(ops(pc)).is_some() && ps.globals[pc].is_none())
+            || (super::a64_generic::cache_op(ops(pc)) && ps.caches[pc].is_none())
+            || (matches!(ops(pc), Op::CallMethod { .. }) && ps.methods[pc].is_none())
     }) {
         return None;
     }
     // Nothing to gain: no arithmetic at all.
-    if !body_pcs.clone().any(|pc| num_reads(&ops[pc]).1 > 0) {
+    if !body_pcs.clone().any(|pc| num_reads(ops(pc)).1 > 0) {
         return None;
     }
     // The registers an arithmetic op reads (as a Number on its fast path).
     let mut num_read = alloc::vec![false; n_regs];
     for pc in body_pcs.clone() {
-        let (rs, k) = num_reads(&ops[pc]);
+        let (rs, k) = num_reads(ops(pc));
         for &r in &rs[..k] {
             if let Some(x) = num_read.get_mut(r as usize) {
                 *x = true;
@@ -1347,7 +1482,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
     }
     // (A copy of a register some arithmetic reads is read so too.)
     for pc in body_pcs.clone().rev() {
-        if let Op::Move { dst, src } = ops[pc]
+        if let Op::Move { dst, src } = *ops(pc)
             && num_read.get(dst as usize) == Some(&true)
             && let Some(x) = num_read.get_mut(src as usize)
         {
@@ -1359,14 +1494,14 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
     // region is a Number. Settled with the register types below.
     let mut names: Vec<&str> = Vec::new();
     for pc in body_pcs.clone() {
-        if let Some(name) = global_name(&ops[pc])
+        if let Some(name) = global_name(ops(pc))
             && !names.contains(&name)
         {
             names.push(name);
         }
     }
     let read_numerically = |name: &str| {
-        body_pcs.clone().any(|pc| match &ops[pc] {
+        body_pcs.clone().any(|pc| match ops(pc) {
             Op::LoadGlobal { dst, name: m, .. } if m == name => {
                 num_read.get(*dst as usize).copied().unwrap_or(false)
             }
@@ -1383,7 +1518,6 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
     let mut checks: Vec<u16> = (0..n_regs as u16)
         .filter(|&r| is_live(head, r) && types.get(head, r) != T_NUM && num_read[r as usize])
         .collect();
-    let unfolded: Vec<Op> = ops[head..=end].to_vec();
     let mut body = unfolded.clone();
     let mut after: Vec<usize> = (head..=end).map(|pc| pc + 1).collect();
     let mut leave_at: Vec<usize> = (head..=end).collect();
@@ -1395,7 +1529,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
         }
         // (What an op's fast path writes: arithmetic only ever computes
         // over Numbers, every other operand a leave.)
-        let num_out = |pc: usize| match &ops[pc] {
+        let num_out = |pc: usize| match ops(pc) {
             Op::LoadGlobal { name, .. } => num_names.contains(&name.as_str()),
             Op::GetProp { dst, .. } | Op::GetKey { dst, .. } => num_read[*dst as usize],
             Op::ArrayLen { .. }
@@ -1448,7 +1582,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
             break (rows, outs);
         }
         // The folds, by these types; then the types of the folded body.
-        (body, after, leave_at) = fold(cx, &rows);
+        (body, after, leave_at) = fold(cx, &unfolded, &rows);
         folded = true;
     };
     let ty = |pc: usize, r: u16| rows[(pc - head) * n_regs + r as usize];
@@ -1696,7 +1830,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
         {
             out.set(k);
         }
-        if exit_op(op) {
+        if exit_op(op) || !region_op(op) {
             continue;
         }
         let succ: [usize; 2] = match *op {
@@ -1743,8 +1877,16 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
             }
         })
         .collect();
-    let gsite: Vec<Option<u64>> = body_pcs.clone().map(|pc| ps.globals[pc]).collect();
-    let csite: Vec<Option<u64>> = body_pcs.clone().map(|pc| ps.caches[pc]).collect();
+    // (Only the sites of the ops the region runs.)
+    let runs = |pc: usize| !matches!(ops(pc), Op::PopHandler);
+    let gsite: Vec<Option<u64>> = body_pcs
+        .clone()
+        .map(|pc| ps.globals[pc].filter(|_| runs(pc)))
+        .collect();
+    let csite: Vec<Option<u64>> = body_pcs
+        .clone()
+        .map(|pc| ps.caches[pc].filter(|_| runs(pc)))
+        .collect();
     // Each `Math.f(…)` call's method site, and the binding its receiver is
     // read from when the region proves the built-in once, on entry: the
     // receiver register written only by reads of that binding, not live at
@@ -1754,7 +1896,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
     let msite: Vec<Option<(u64, Option<alloc::string::String>)>> = body_pcs
         .clone()
         .map(|pc| {
-            let Op::CallMethod { recv, key, .. } = &ops[pc] else {
+            let Op::CallMethod { recv, key, .. } = ops(pc) else {
                 return None;
             };
             let ms = ps.methods[pc]?;
@@ -1780,7 +1922,9 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
                 body.iter()
                     .any(|o| matches!(o, Op::StoreGlobal { name: m, .. } if m == name))
             };
-            let proof = from.filter(|&f| ok && !stored(f)).map(Into::into);
+            let proof = from
+                .filter(|&f| ok && !stored(f) && !byp[pc - head])
+                .map(Into::into);
             Some((ms, proof))
         })
         .collect();
@@ -1808,7 +1952,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
         };
         let pc = head + i;
         let promoted = promos.iter().any(|p| p.home == Home::Reg(obj));
-        if promoted || stepped.contains(&obj) || words >= MAX_SITE_WORDS {
+        if promoted || stepped.contains(&obj) || byp[i] || words >= MAX_SITE_WORDS {
             continue;
         }
         let list = if unwritten(obj, head, end) && is_live(head, obj) {
@@ -1851,7 +1995,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
             _ => continue,
         };
         let pc = head + i;
-        if promos.iter().any(|p| p.home == Home::Reg(r)) || words + 2 > MAX_SITE_WORDS {
+        if promos.iter().any(|p| p.home == Home::Reg(r)) || byp[i] || words + 2 > MAX_SITE_WORDS {
             continue;
         }
         let mut from: Option<&str> = None;
@@ -1985,6 +2129,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
         arrays,
         arr_at,
         sunk,
+        run,
     })
 }
 
@@ -2169,6 +2314,10 @@ impl Emitter<'_> {
                 }
             }
             a.bind(self.rl[i]);
+            if !r.run[i] {
+                // (Past a leave point: the baseline's.)
+                continue;
+            }
             if r.lands[i] {
                 self.recv.clear();
             }
@@ -3764,6 +3913,11 @@ impl Emitter<'_> {
                 iter,
                 next,
             } => self.array_step(a, pc, (dst, done, iter, next)),
+            // A leave point ([`run_ops`]): the baseline runs it.
+            Op::PopHandler => {
+                let l = self.leave(a, pc);
+                a.b(l);
+            }
             _ => a.fail(),
         }
     }
@@ -3858,8 +4012,12 @@ impl Emitter<'_> {
     fn poll(&mut self, a: &mut A64Assembler, flush: &Mask, header: usize) {
         self.flush(a, flush);
         self.release(a);
+        // (The count halved: a region that leaves now and then keeps it
+        // low, one that leaves on most iterations reaches the limit.)
         a.mov_wide(10, self.leaves);
-        a.str(ZR, 10, 0);
+        a.ldr(11, 10, 0);
+        a.lsr_imm(11, 11, 1);
+        a.str(11, 10, 0);
         a.mov(0, CTX);
         a.mov(1, REGS);
         a.mov_imm(2, self.env.n_regs as u64);
@@ -4139,6 +4297,73 @@ mod tests {
         assert_eq!(plan.len(), 1);
         assert!(plan.regions[0].loops.is_empty());
         assert!(encodes(&ps[1], plan, sites));
+    }
+
+    #[test]
+    fn calls_on_paths_a_loop_does_not_always_take_are_leave_points() {
+        let ps = protos(
+            "function f(n, h) { let s = 0; for (let i = 0; i < n; i++) { if (i === 1000) { console.log(h(i)); s = -s; } s += i; } return s; } f(3, Math.abs);",
+        );
+        let (plan, sites) = plan_of(&ps[1]);
+        assert_eq!(plan.len(), 1);
+        let r = &plan.regions[0];
+        let ops = &ps[1].ops;
+        // The arm leaves where it begins (its every way on reaches a call):
+        // the region runs none of it, nor do its sites count (the entry
+        // validates no `console` binding).
+        let call = (r.head..=r.end)
+            .find(|&pc| matches!(ops[pc], Op::LoadGlobal { ref name, .. } if &**name == "console"))
+            .expect("the arm");
+        assert!(r.run[call - r.head]);
+        assert!(
+            matches!(r.body[call - r.head], Op::PopHandler),
+            "{:?}",
+            r.body[call - r.head]
+        );
+        let past: Vec<usize> = (call + 1..=r.end)
+            .filter(|&pc| !r.run[pc - r.head])
+            .collect();
+        assert!(past.len() >= 5, "{past:?}");
+        assert!(r.gsite[call - r.head].is_none());
+        // The sum stays promoted past the join.
+        assert!(
+            r.promos.iter().any(|p| p.carried && p.dirty),
+            "{:?}",
+            r.promos
+        );
+        assert!(encodes(&ps[1], plan, sites));
+        // A site, an array or a `Math.f` proof the loop may pass over is
+        // checked where it runs, not on entry (a cold cache there would
+        // fail every entry); one it always runs, on entry.
+        let ps = protos(
+            "function f(o, a, n) { let s = 0; for (let i = 0; i < n; i++) { s += o.x + a[0] + Math.sqrt(i); if (i === 9) s += o.y + a.length + Math.abs(s); } return s; } f({ x: 1, y: 2 }, [1], 3);",
+        );
+        let (plan, sites) = plan_of(&ps[1]);
+        let r = &plan.regions[0];
+        assert_eq!(r.inv.len(), 1, "{:?}", r.inv);
+        assert_eq!(r.inv[0].1.len(), 1, "o.x only: {:?}", r.inv);
+        assert_eq!(
+            r.arr_at.iter().flatten().count(),
+            1,
+            "a[0] only: {:?}",
+            r.arr_at
+        );
+        assert_eq!(
+            r.msite
+                .iter()
+                .flatten()
+                .filter(|(_, p)| p.is_some())
+                .count(),
+            1,
+            "Math.sqrt only: {:?}",
+            r.msite
+        );
+        assert!(encodes(&ps[1], plan, sites));
+        // A call on every path (both arms of an `if`) keeps the loop out.
+        let ps = protos(
+            "function f(n, g, h) { let s = 0; for (let i = 0; i < n; i++) { if (i & 1) s += g(i); else s -= h(i); } return s; } f(3, Math.abs, Math.abs);",
+        );
+        assert!(plan_of(&ps[1]).0.is_empty());
     }
 
     #[test]

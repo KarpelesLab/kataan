@@ -717,3 +717,70 @@ out(gs);
 "#;
     same_everywhere(source, want);
 }
+
+/// Calls on paths a loop does not always take (leave points): rare, every other, every third and every iteration, a call that throws (caught outside the loop and inside it), calls that change a property's type or a global binding the loop reads, delete a property or grow an array the loop reads, an arm with a loop of its own, string building, `new` and a closure call in arms, a `break` and a `return` behind a call, an arm in a nest's inner loop, calls in both arms of an `if` (no region), and a top-level loop.
+#[test]
+fn rare_arms() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+let calls = 0;
+function note(i) { calls++; return i * 2; }
+function rare(n) { let s = 0; for (let i = 0; i < n; i++) { if (i % 1000 === 999) s += note(i); s += i * 0.5; } return s; }
+out(rare(10), rare(5000), calls);
+function often(n, k) { let s = 0, c = 0; for (let i = 0; i < n; i++) { if (i % k === 0) c += note(i) & 1; s = (s + i * 3) | 0; } return [s, c]; }
+out(often(5000, 2), often(5000, 10), often(5000, 1), often(5000, 3));
+function thrower(i) { throw new Error('boom ' + i); }
+function throwsOut(n) { let s = 0; try { for (let i = 0; i < n; i++) { if (i === 3333) thrower(i); s += i; } } catch (e) { return [e.message, s]; } return s; }
+out(throwsOut(100), throwsOut(5000));
+function throwsIn(n) { let s = 0, e = 0; for (let i = 0; i < n; i++) { try { if (i % 700 === 0) thrower(i); } catch (x) { e++; } s += i & 7; } return [s, e]; }
+out(throwsIn(5000));
+const o = { x: 1, y: 2 };
+function mutate(k) { if (k === 1) o.x = 'str'; else if (k === 2) { delete o.y; o.z = 5; } else o.x = 1.5; }
+function deopts(n) { let s = 0; for (let i = 0; i < n; i++) { if (i === 1000) mutate(1); if (i === 2000) mutate(3); if (i === 3000) mutate(2); s += o.x + (o.y === undefined ? 0 : o.y); } return [typeof s, String(s).slice(0, 24)]; }
+out(deopts(500), deopts(4000));
+let G = 1;
+function setG(v) { G = v; }
+function globalChange(n) { let s = 0; for (let i = 0; i < n; i++) { if (i === 1500) setG(0.25); if (i === 2500) setG('g'); s += G; } return [typeof s, String(s).slice(0, 20)]; }
+out(globalChange(4000));
+function breaks(n) { let s = 0; for (let i = 0; i < n; i++) { if (s > 1e6) { note(s); break; } s += i; } return s; }
+out(breaks(10), breaks(100000));
+function armLoop(n) { let s = 0; for (let i = 0; i < n; i++) { if (i % 2500 === 0) { for (let j = 0; j < 10; j++) s += note(j); } s += 1; } return s; }
+out(armLoop(10000));
+function both(n) { let s = 0; for (let i = 0; i < n; i++) { if (i & 1) s += note(i); else s -= note(i); } return s; }
+out(both(3000));
+function strArm(n) { let s = 0, log = ''; for (let i = 0; i < n; i++) { if (i % 1024 === 0) log += 'at' + i + ';'; s += i % 3; } return [s, log]; }
+out(strArm(5000));
+function newArm(n) { let s = 0, errs = []; for (let i = 0; i < n; i++) { if (i === 77 || i === 3500) errs.push(new RangeError('r' + i).message); s += i * i; } return [s, errs]; }
+out(newArm(4000));
+function nestArm(n) { let s = 0; for (let i = 0; i < n; i++) { for (let j = 0; j < 20; j++) { if (j === 19 && i % 100 === 0) s += note(i); s += j; } } return s; }
+out(nestArm(2000));
+function closureArm(n) { let c = 0; const bump = () => { c += 10; }; let s = 0; for (let i = 0; i < n; i++) { if (i % 999 === 0) bump(); s += i; } return [s, c]; }
+out(closureArm(5000));
+function arrArm(n) { const a = [1, 2, 3, 4]; let s = 0; for (let i = 0; i < n; i++) { if (i === 2000) a.push(5); if (i === 3000) a[1] = 'x'; s += a.length + (typeof a[i & 3] === 'number' ? 0 : 1); } return [s, a.length]; }
+out(arrArm(4000));
+function retArm(n) { for (let i = 0; i < n; i++) { if (i === n - 7) return note(i) + 0.5; } return -1; }
+out(retArm(100), retArm(9000));
+let gs = 0;
+for (let i = 0; i < 6000; i++) { if (i % 2000 === 1999) gs += note(i); gs += i & 15; }
+out(gs, calls);
+"#;
+    let want = r#"22.5 6278740 5
+[37492500,0] [37492500,0] [37492500,0] [37492500,0]
+4950 ["boom 3333",5552778]
+[17500,8]
+["number","1500"] ["string","3000str2str2str2str2str2"]
+["string","1750gggggggggggggggg"]
+45 1000405
+10360
+3000
+[4999,"at0;at1024;at2048;at3072;at4096;"]
+[21325334000,["r77","r3500"]]
+418000
+[12497500,60]
+[18250,5]
+186.5 17986.5
+68994 12738
+"#;
+    same_everywhere(source, want);
+}

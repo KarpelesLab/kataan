@@ -5546,6 +5546,27 @@ nbody_like 4.79G → 3.39G, prop_access 812M → 562M, array_ops
 1.72G → 1.67G, the rest within +0.007%: richards_like, planning).
 x86-64 output is unchanged (no shared code changed).
 
+**aarch64 numeric tier: leave points (2026-12-26)** (§2.1): an op no
+region emits (a call, a string, `new`, an allocation the compiler sank
+into an arm) no longer keeps a loop from being a region when the loop
+does not always run it: an op every way on from which reaches such an op
+before the back-edge or an exit is doomed, and the first doomed op on a
+path is a **leave point** (`a64_numtier::run_ops`), where the region
+leaves for the baseline, which runs the arm and the rest of the iteration
+and enters the region again at its back-edge (x86-64's guard diamonds,
+for any arm). What only an arm leads to is not the region's, nor are its
+sites (the entry validates no binding the arm reads: `if (rare)
+console.log(x)`). A site, array or `Math.f` proof the innermost loop
+around it may pass over (a jump the region runs inside that loop passes
+over it: `bypassed`) is checked where it runs rather than on entry, where
+a cache cold because its arm never ran would fail every entry. The leave
+count is halved at each back-edge poll instead of cleared, so a region
+that leaves on about half its iterations or more is turned off. Per
+iteration (qemu, collector excluded): a loop calling out once in 100,000
+iterations 149 → 33; `bench/js` 23.235G → 22.799G instructions (−1.9%:
+objects_alloc 509M → 72M, its object sunk into a 1-in-1,024 arm, the
+rest within +0.02%: nbody_like +0.019%, loop_arith +0.011%, planning).
+
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
 Four O(subject) costs on matches that should be O(1) are fixed: the scan retried
