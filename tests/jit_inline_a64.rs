@@ -23,7 +23,9 @@
 //! tests inline (`truthy.cjs`), and built-in functions' own properties and
 //! `f.call(…)` calls, which it makes with no helper (`fncall.cjs`), and
 //! calls whose callee a site's identity memos remember (`callmemo.cjs`),
-//! and inlined calls on receivers made afresh each iteration (`layouts.cjs`). Every fixture runs interpreted
+//! inlined calls on receivers made afresh each iteration (`layouts.cjs`),
+//! and loops recompiled once their cold call sites settle
+//! (`recompile.cjs`). Every fixture runs interpreted
 //! (`KATAAN_JIT=0`), with the default tiering, and with every function
 //! compiled on its first call (`KATAAN_JIT=eager`), which must all print
 //! Node's output.
@@ -202,6 +204,27 @@ fn call_memos_match_node() {
 #[test]
 fn fresh_receivers_match_node() {
     check("layouts.cjs");
+}
+
+#[test]
+fn recompiled_loops_match_node() {
+    check("recompile.cjs");
+}
+
+/// A loop whose call sites had no callee when its body was compiled (the
+/// later loops of `recompile.cjs`'s top level and of its `long`) is
+/// recompiled to inline them once they settle.
+#[test]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn cold_call_sites_are_recompiled() {
+    let (_, stderr, code) = run("recompile.cjs", "1", &[("KATAAN_JIT_LOG", "1")]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stderr.lines().any(|l| l.contains(" long (")
+            && l.contains("recompiled (generation")
+            && !l.contains(" 0 calls inlined")),
+        "long was not recompiled to inline its calls\n{stderr}"
+    );
 }
 
 /// The hot callers of the fixtures do inline their calls (the compile log

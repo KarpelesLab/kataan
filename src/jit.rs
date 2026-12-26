@@ -68,6 +68,8 @@ mod a64_recv;
 #[cfg(all(feature = "alloc", jit_native))]
 mod a64_str;
 #[cfg(all(feature = "alloc", jit_native))]
+mod a64_tierup;
+#[cfg(all(feature = "alloc", jit_native))]
 mod arr_push;
 #[cfg(all(feature = "alloc", jit_native))]
 mod bool_thread;
@@ -6077,6 +6079,7 @@ impl JitProto {
         if let Some(d) = self.sites.as_ref().and_then(|s| s.deopt.as_ref()) {
             d.func.set(u32::try_from(id).unwrap_or(u32::MAX));
         }
+        self.a64_note_function(id);
     }
 
     /// Whether `info` is this body's deoptimization record (`deopt`).

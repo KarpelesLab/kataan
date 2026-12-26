@@ -5768,6 +5768,28 @@ method_calls −6.92%, richards_like −2.02%. New fixture `layouts.cjs`
 prototype mid-loop, own data properties and own accessors shadowing them,
 receivers of other layouts and prototypes, two classes, collections).
 
+**aarch64 recompilation for cold call sites (2026-12-26)** (§2.1): an
+aarch64 body compiled before one of its call sites had a callee —
+top-level code's later loop, entered by on-stack replacement when its
+first loop got hot, as closures' `fs[i](r)` loop is — inlined nothing
+there and was never recompiled: the back-edge poll's
+`JitProto::wants_recompile` had no answer for an aarch64 body. It now
+keeps the call half of the x86-64 tier's state (`src/jit/a64_tierup.rs`:
+its loops, the call sites cold when it was compiled — `note_cold_calls`,
+by its own call ops' sites — its generation and its function, hooked into
+`tierup`): a cold site of the polled loop that settled on one callee an
+inliner could use, not the function itself, checked every eight polls
+while the recompilation budget lasts, makes the body leave at the header;
+the VM recompiles it with that callee inlined (a `CallKey` site now
+reports its callee, `a64_call_hints`) and goes on at the header. Per call
+(qemu, against the entry above): the top-level `total = (total + fs[i](r))
+| 0` 355 → 279 (recompiled once, the site inlined); `recompile.cjs`
+recompiles as on x86-64 (its top level three times, `long` once). New
+fixture `recompile.cjs` (computed-key calls of closures, method calls,
+plain calls, a callee that throws and its stack, a loop in a `try`, a
+callee replaced after the recompile), and a test that `long` is
+recompiled.
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored

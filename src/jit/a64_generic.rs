@@ -426,6 +426,8 @@ pub(crate) struct Sites {
     /// inlined `super(…)`'s guard reads the construct record of
     /// (`jit_construct_info` fills it). No native sequence enters its ways.
     pub supers: Vec<core::cell::UnsafeCell<super::CallSite>>,
+    /// The body's recompilation state (`a64_tierup`).
+    pub tier: super::a64_tierup::TierUp,
     /// Per `SuperCtor` and `InitFields`, in op order: the call site whose
     /// identity memo (`call_seq::IdentMemo`) its slow path
     /// (`jit_helper_ident_op`) fills: the super constructor of a function
@@ -565,6 +567,7 @@ impl Sites {
                 .map(|_| core::cell::UnsafeCell::new([0; 2]))
                 .collect(),
             methods,
+            tier: super::a64_tierup::TierUp::for_ops(ops),
         }
     }
 }

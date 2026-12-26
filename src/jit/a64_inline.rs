@@ -1512,6 +1512,7 @@ impl super::JitProto {
                 Op::CallMethod { .. }
                 | Op::CallValue { .. }
                 | Op::CallWithMethod { .. }
+                | Op::CallKey { .. }
                 | Op::Construct { .. }
                 | Op::SuperCallArgs { .. } => site_keys(pc),
                 Op::GetProp { .. } | Op::SetProp { .. } | Op::SetPropStrict { .. } => {

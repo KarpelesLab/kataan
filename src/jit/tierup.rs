@@ -486,7 +486,10 @@ impl JitProto {
     /// or a non-generic body).
     #[must_use]
     pub fn generation(&self) -> u8 {
-        self.sites.as_ref().map_or(0, |s| s.tier_up.generation)
+        // (An aarch64 baseline body keeps its own: `a64_tierup`.)
+        self.sites
+            .as_ref()
+            .map_or_else(|| self.a64_generation(), |s| s.tier_up.generation)
     }
 
     /// Records the call sites, by the function's own pc, that had no callee
@@ -496,6 +499,7 @@ impl JitProto {
     pub fn note_cold_calls(&mut self, own_pcs: &[usize]) {
         let body: Vec<usize> = own_pcs.iter().map(|&pc| self.body_pc(pc)).collect();
         let Some(s) = self.sites.as_mut() else {
+            self.a64_note_cold_calls(own_pcs);
             return;
         };
         s.tier_up.cold_calls = body
@@ -657,8 +661,9 @@ impl JitProto {
 
     /// Marks this body as the `generation`th recompilation of its function.
     pub fn set_generation(&mut self, generation: u8) {
-        if let Some(s) = self.sites.as_mut() {
-            s.tier_up.generation = generation;
+        match self.sites.as_mut() {
+            Some(s) => s.tier_up.generation = generation,
+            None => self.a64_set_generation(generation),
         }
     }
 
@@ -672,7 +677,7 @@ impl JitProto {
     #[must_use]
     pub fn wants_recompile(&self, header: usize, inlinable: &dyn Fn(u64) -> bool) -> bool {
         let Some(s) = self.sites.as_ref() else {
-            return false;
+            return self.a64_wants_recompile(header, inlinable);
         };
         let t = &s.tier_up;
         if t.generation >= MAX_GENERATION {
