@@ -434,6 +434,50 @@ out(back(5000, 2500));
     same_everywhere(source, want);
 }
 
+/// Integers kept in general registers: hash mixing with `Math.imul` and `Math.clz32`, counters crossing the int32 bounds, carried values that start as no int32 (`0.5`, `-0`, 2^40, NaN), products past 2^53, element indices, `>>>` results, comparisons with doubles, exits and `-0` products.
+#[test]
+fn ints() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+function hash(n) { let h = 0x811c9dc5 | 0, a = 1, b = 0; for (let i = 0; i < n; i++) { h = (h ^ (i & 0xff)) | 0; h = Math.imul(h, 16777619); h ^= h >>> 13; h = (h << 5) - h | 0; a = (a + (h & 0xffff)) | 0; b = (b + Math.clz32(h)) | 0; } return [h >>> 0, a, b, h]; }
+out(hash(10), hash(5000));
+function nearMax(n) { let s = 0, last = 0; for (let i = 2147483640; i < 2147483640 + n; i++) { s = (s + (i | 0)) | 0; last = i; } return [s, last, last + 1]; }
+out(nearMax(5), nearMax(20));
+function nearMin(n) { let c = 0; for (let i = -2147483640; i > -2147483640 - n; i--) c = (c ^ i) | 0; return c; }
+out(nearMin(20));
+function startsOdd(x0, n) { let x = x0, s = 0; for (let i = 0; i < n; i++) { x = (x + 3) | 0; s = (s + x) | 0; } return [x, s]; }
+out(startsOdd(0.5, 1000), startsOdd(-0, 1000), startsOdd(2 ** 40, 1000), startsOdd(NaN, 10), startsOdd(7, 3000));
+function wide(n) { let r = 0, q = 0; for (let i = 0; i < n; i++) { r = (r + i * 2654435761) | 0; q = (i * 123456789 * 987654321) | 0; } return [r, q]; }
+out(wide(1000), wide(5000));
+function idx(n) { const a = [3, 1, 4, 1, 5, 9, 2, 6]; let s = 0, k = 0; for (let i = 0; i < n; i++) { k = (k + 3) & 7; s = (s + a[k] * (k | 1)) | 0; } return [s, k]; }
+out(idx(5000));
+function mixed(n) { let s = 0, f = 0.5; for (let i = 0; i < n; i++) { if (i < 2.5) f += 1; if (i === 3) f *= 2; s = (s + (i & 1 ? -i : i)) | 0; if (!(i & 7)) f -= 0.125; } return [s, f]; }
+out(mixed(10), mixed(4000));
+function exitsInt(n) { let h = 7; for (let i = 0; i < n; i++) { h = (h * 31 + i) | 0; if (h === 0 || (h & 1023) === 77) return [i, h]; } return h; }
+out(exitsInt(100000));
+function ushr(n) { let u = 0, v = 0; for (let i = 0; i < n; i++) { u = (u + (-i >>> 0)) % 1000000007; v = (v ^ (i >>> 1)) | 0; } return [u, v]; }
+out(ushr(4000));
+function lens(n) { const a = new Array(100).fill(1); let s = 0; for (let i = 0; i < n; i++) { s = (s + a.length + (i < a.length ? a[i] : 0)) | 0; } return s; }
+out(lens(3000));
+function negZero(n) { let z = 0, w = 0; for (let i = 0; i < n; i++) { z = (i - i) * -1; w = ((i & 1) * -5) | 0; } return [Object.is(z, -0), w, Object.is(w, 0)]; }
+out(negZero(10), negZero(1001));
+"#;
+    let want = r#"[3024681203,413573,2,-1270286093] [185699116,160933408,4954,185699116]
+[2147483618,2147483644,2147483645] [30,2147483659,2147483660]
+-4
+[3000,1501500] [3000,1501500] [3000,1501500] [27,135] [9007,13525500]
+[-101394068,1633615872] [-1075130980,-690487296]
+[90625,0]
+[-5,6.625] [-2000,-55.625]
+[1000,1689863245]
+[566098479,0]
+300100
+[true,-5,false] [true,0,true]
+"#;
+    same_everywhere(source, want);
+}
+
 /// Property reads and writes, array elements and `.length` in numeric loops: shapes changing mid-loop, a property turning into a string or a getter, holes, out-of-bounds reads, frozen objects, and arrays replaced mid-loop.
 #[test]
 fn props() {

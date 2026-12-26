@@ -1044,6 +1044,18 @@ impl A64Assembler {
     pub(crate) fn ucvtf_w(&mut self, d: FReg, n: Reg) {
         self.emit(0x1E63_0000 | rn(n) | rd(d));
     }
+
+    /// `fcvtzs wd, dn` (double to signed 32-bit integer, toward zero,
+    /// saturating).
+    pub(crate) fn fcvtzs_w(&mut self, d: Reg, n: FReg) {
+        self.emit(0x1E78_0000 | rn(n) | rd(d));
+    }
+
+    /// `adds wd, wn, #imm` (`subs` for a negative `imm`): 32-bit, the
+    /// flags of the 32-bit sum.
+    pub(crate) fn adds_w_imm(&mut self, d: Reg, n: Reg, imm: i64) {
+        self.addsub_imm(0x3100_0000, d, n, imm);
+    }
 }
 
 /// The `Rd`/`Rt` field (bits 0..5).

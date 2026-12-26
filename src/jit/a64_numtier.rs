@@ -90,6 +90,8 @@ const FUSED_KEPT: u8 = 2;
 /// where its far spill begins.
 const INLINE: i64 = crate::object::INLINE_SLOTS as i64;
 const FAR_FROM: i64 = crate::object::FAR_FROM as i64;
+/// How many receivers' walks the emitter holds at once (in `x0..=x3`).
+const RECV_PAIRS: u8 = 2;
 /// The most invariant-receiver sites a region keeps frame words for.
 const MAX_SITE_WORDS: i64 = 64;
 /// The longest loop body made a region.
@@ -137,6 +139,9 @@ struct Promo {
     /// A temporary whose every write in the region is this constant: loaded
     /// on entry, its writes emit nothing.
     konst: Option<u64>,
+    /// An integer value ([`int_regs`]): `d` is then a general register
+    /// holding the integer, sign-extended.
+    int: bool,
 }
 
 /// A loop region (see the module docs).
@@ -192,6 +197,13 @@ pub(crate) struct Region {
     /// Per region pc: for a site of an invariant receiver, its frame
     /// word's offset from the native stack pointer.
     site_word: Vec<Option<i64>>,
+    /// Per region pc: where a leave from the op before it runs goes (its
+    /// own pc, or the first of the ops [`fold`] folded it with).
+    leave_at: Vec<usize>,
+    /// The callee-saved registers integers are kept in ([`INT_REGS`]), each
+    /// with the frame word its caller's value is kept in while the region
+    /// runs.
+    saves: Vec<(Reg, i64)>,
     /// The bytes the region's entry reserves below the native stack
     /// pointer for those words (`0`: none), released at every exit.
     frame: i64,
@@ -695,10 +707,11 @@ fn region_types(
 /// No branch lands inside a folded group, and the ops folded have no leave
 /// between them, so the baseline (where every exit goes) runs the ops as
 /// they were.
-fn fold(cx: &Cx, types: &[u8]) -> (Vec<Op>, Vec<usize>) {
+fn fold(cx: &Cx, types: &[u8]) -> (Vec<Op>, Vec<usize>, Vec<usize>) {
     let (head, end, n_regs) = (cx.head, cx.end, cx.n_regs);
     let mut body: Vec<Op> = cx.ops[head..=end].to_vec();
     let mut after: Vec<usize> = (head..=end).map(|pc| pc + 1).collect();
+    let mut leave_at: Vec<usize> = (head..=end).collect();
     let live = cx.is_live;
     let lands = |pc: usize| cx.landing.get(pc).copied().unwrap_or(true);
     let mut pc = head;
@@ -733,6 +746,9 @@ fn fold(cx: &Cx, types: &[u8]) -> (Vec<Op>, Vec<usize>) {
                 };
                 body[i + 2] = nop(d);
                 after[i + 1] = pc + 3;
+                // (An integer's step leaves when it leaves int32: for the
+                // baseline's `ToNumeric`, which the copy skipped.)
+                leave_at[i + 1] = pc;
                 pc += 3;
                 continue;
             }
@@ -797,7 +813,254 @@ fn fold(cx: &Cx, types: &[u8]) -> (Vec<Op>, Vec<usize>) {
             j += 1;
         }
     }
-    (body, after)
+    (body, after, leave_at)
+}
+
+/// The general registers a region keeps integer values in: `x4..=x7`
+/// (caller-saved, free past the receivers' `x0..=x3`) and `x23..=x28`
+/// (callee-saved: their values are kept in the region's frame words while
+/// it runs and put back at every exit).
+const INT_REGS: [Reg; 10] = [4, 5, 6, 7, 23, 24, 25, 26, 27, 28];
+
+/// Whether regions keep integer values in general registers
+/// (`KATAAN_JIT_A64INT=0` turns it off; read once per process).
+fn int_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64INT").is_none_or(|v| v != "0"))
+}
+
+/// The exact integer `bits` is as a Number, if it is one (not `-0`) whose
+/// magnitude is at most 2^53.
+fn int_of(bits: u64) -> Option<i64> {
+    let v = f64::from_bits(bits);
+    let i = v as i64;
+    (i as f64 == v && (i != 0 || bits == 0) && i.unsigned_abs() <= 1 << 53).then_some(i)
+}
+
+/// The registers of the region's `body` (typed `rows`) that hold an exact
+/// integer, kept sign-extended in a general register: every write of one
+/// in the body makes one — an int32 constant, a bitwise operator or shift
+/// (`>>>`: a uint32), `~`, `Math.imul` / `Math.clz32`, a plain array's
+/// `.length`, a copy of one, `++` / `--` of an int32 (a leave when it
+/// leaves int32), and `+` / `-` / `*` of two whose result's magnitude is
+/// at most 2^53 (exact as a double) — and a register live at the header
+/// is an int32 there (checked on entry) whose writes keep it one. A
+/// product is `-0` where the double one would be (`0 * -1`), so one
+/// written by `*` is only read by the bitwise operators, which see no
+/// difference. No integer is ever `-0`, NaN or an infinity.
+fn int_regs(
+    cx: &Cx,
+    body: &[Op],
+    rows: &[u8],
+    konsts: &[(u16, u64)],
+    excluded: &[u16],
+) -> Vec<u16> {
+    let (head, n_regs) = (cx.head, cx.n_regs);
+    let is_live = cx.is_live;
+    let ty = |pc: usize, r: u16| rows[(pc - head) * n_regs + r as usize];
+    const I32: u64 = 1 << 31;
+    let kint = |r: u16| {
+        konsts
+            .iter()
+            .find(|&&(k, _)| k == r)
+            .and_then(|&(_, b)| int_of(b))
+    };
+    // Candidates: registers some non-nop op writes, or carried Numbers.
+    let mut cand: Vec<u16> = Vec::new();
+    for op in body {
+        if let Some(d) = written(op)
+            && !is_nop(op)
+            && !cand.contains(&d)
+        {
+            cand.push(d);
+        }
+    }
+    // (A constant is an operand as it is: it needs no register.)
+    cand.retain(|&r| {
+        (!is_live(head, r) || ty(head, r) == T_NUM)
+            && !excluded.contains(&r)
+            && !konsts.iter().any(|&(k, _)| k == r)
+    });
+    loop {
+        // Each candidate's bound (the largest magnitude it holds), from its
+        // writes in pc order; `None`: no integer after all.
+        let mut bound: Vec<(u16, u64)> = cand
+            .iter()
+            .map(|&r| (r, if is_live(head, r) { I32 } else { 0 }))
+            .collect();
+        let mut bad: Vec<u16> = Vec::new();
+        let mut wide: Vec<u16> = Vec::new();
+        for op in body {
+            let Some(d) = written(op) else {
+                continue;
+            };
+            if is_nop(op) || !cand.contains(&d) {
+                continue;
+            }
+            let b = |r: u16, bound: &[(u16, u64)]| -> Option<u64> {
+                if let Some(k) = kint(r) {
+                    return Some(k.unsigned_abs());
+                }
+                bound
+                    .iter()
+                    .find(|&&(x, _)| x == r)
+                    .filter(|_| cand.contains(&r))
+                    .map(|&(_, v)| v)
+            };
+            let made: Option<u64> = match op {
+                Op::LoadConst { value, .. } => int_of(value.to_bits()).map(i64::unsigned_abs),
+                Op::ValueBin { op: VB_USHR, .. } => Some(1 << 32),
+                Op::ValueBin { .. } | Op::BitNot { .. } => Some(I32),
+                Op::Move { src, .. } | Op::ToNumeric { src, .. } => b(*src, &bound),
+                // (Checked to stay an int32.)
+                Op::Step { src, .. } => b(*src, &bound).filter(|&v| v <= I32).map(|_| I32),
+                Op::ArrayLen { .. } => Some(1 << 32),
+                Op::CallMethod { key, args, .. } => match math_of(key, args.len()) {
+                    Some((_, super::a64_math::MathF::Imul)) => Some(I32),
+                    Some((_, super::a64_math::MathF::Clz32)) => Some(32),
+                    _ => None,
+                },
+                Op::Add { a, b: y, .. }
+                | Op::AddValue { a, b: y, .. }
+                | Op::Sub { a, b: y, .. } => match (b(*a, &bound), b(*y, &bound)) {
+                    (Some(x), Some(y)) => Some(x.saturating_add(y)),
+                    _ => None,
+                },
+                Op::Mul { a, b: y, .. } => match (b(*a, &bound), b(*y, &bound)) {
+                    (Some(x), Some(y)) => {
+                        wide.push(d);
+                        Some(x.saturating_mul(y))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            match made {
+                Some(v) if v <= 1 << 53 && (!is_live(head, d) || v <= I32) => {
+                    if let Some(e) = bound.iter_mut().find(|e| e.0 == d) {
+                        e.1 = e.1.max(v);
+                    }
+                }
+                _ => bad.push(d),
+            }
+        }
+        // A carried integer's writes keep it an int32; one written by `*`
+        // is read only by the bitwise operators.
+        for &(r, v) in &bound {
+            if is_live(head, r) && v > I32 {
+                bad.push(r);
+            }
+        }
+        for &r in &wide {
+            let only_bitwise = body.iter().all(|o| {
+                let (rs, k) = reads(o);
+                !rs[..k].contains(&r) || matches!(o, Op::ValueBin { .. } | Op::BitNot { .. })
+            });
+            if !only_bitwise || is_live(head, r) || is_live_out_of_body(cx, r) {
+                bad.push(r);
+            }
+        }
+        if bad.is_empty() {
+            break;
+        }
+        cand.retain(|r| !bad.contains(r));
+    }
+    // Only the integers a bitwise operator (or `Math.imul` / `clz32`, or
+    // an element read as its index) reads or writes, and those whose
+    // value flows to or from one through integer arithmetic and copies,
+    // are worth a general register: any other read as a double costs a
+    // conversion.
+    let bitwise_read = |o: &Op| -> Vec<u16> {
+        match o {
+            Op::ValueBin { a, b, .. } => alloc::vec![*a, *b],
+            Op::BitNot { a, .. } => alloc::vec![*a],
+            Op::GetKey { key, .. } => alloc::vec![*key],
+            Op::CallMethod { key, args, .. }
+                if matches!(
+                    math_of(key, args.len()),
+                    Some((
+                        _,
+                        super::a64_math::MathF::Imul | super::a64_math::MathF::Clz32
+                    ))
+                ) =>
+            {
+                args.clone()
+            }
+            _ => Vec::new(),
+        }
+    };
+    let mut useful: Vec<u16> = Vec::new();
+    for o in body {
+        for r in bitwise_read(o) {
+            if cand.contains(&r) && !useful.contains(&r) {
+                useful.push(r);
+            }
+        }
+        if let Some(d) = written(o)
+            && !is_nop(o)
+            && cand.contains(&d)
+            && !bitwise_read(o).is_empty()
+            && !useful.contains(&d)
+            && !matches!(o, Op::GetKey { .. })
+        {
+            useful.push(d);
+        }
+    }
+    loop {
+        let mut grew = false;
+        for o in body {
+            let (srcs, dst): (Vec<u16>, Option<u16>) = match o {
+                Op::Add { dst, a, b }
+                | Op::AddValue { dst, a, b }
+                | Op::Sub { dst, a, b }
+                | Op::Mul { dst, a, b } => (alloc::vec![*a, *b], Some(*dst)),
+                Op::Move { dst, src } | Op::ToNumeric { dst, src } | Op::Step { dst, src, .. }
+                    if dst != src =>
+                {
+                    (alloc::vec![*src], Some(*dst))
+                }
+                _ => (Vec::new(), None),
+            };
+            let Some(d) = dst else {
+                continue;
+            };
+            if !cand.contains(&d) {
+                continue;
+            }
+            // Forward (from a useful source) and backward (into a useful
+            // destination).
+            let any_src = srcs.iter().any(|r| useful.contains(r));
+            if useful.contains(&d) {
+                for r in srcs {
+                    if cand.contains(&r) && !useful.contains(&r) {
+                        useful.push(r);
+                        grew = true;
+                    }
+                }
+            } else if any_src {
+                useful.push(d);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    cand.retain(|r| useful.contains(r));
+    cand
+}
+
+/// Whether register `r` is live where the region's exits land (outside
+/// the body), as far as the body's exits go.
+fn is_live_out_of_body(cx: &Cx, r: u16) -> bool {
+    (cx.head..=cx.end).any(|pc| match cx.ops[pc] {
+        Op::Jump { target } | Op::JumpIfFalse { target, .. }
+            if target < cx.head || target > cx.end =>
+        {
+            (cx.is_live)(target, r)
+        }
+        _ => false,
+    })
 }
 
 /// Plans the region `head..=end`, or `None` when it would not run.
@@ -869,6 +1132,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
     let unfolded: Vec<Op> = ops[head..=end].to_vec();
     let mut body = unfolded.clone();
     let mut after: Vec<usize> = (head..=end).map(|pc| pc + 1).collect();
+    let mut leave_at: Vec<usize> = (head..=end).collect();
     let mut folded = false;
     let (rows, outs) = loop {
         let mut seed: Vec<u8> = (0..n_regs as u16).map(|r| types.get(head, r)).collect();
@@ -908,6 +1172,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
             // (Typed again from the unfolded body.)
             body.clone_from(&unfolded);
             after = (head..=end).map(|pc| pc + 1).collect();
+            leave_at = (head..=end).collect();
             folded = false;
             continue;
         }
@@ -915,7 +1180,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
             break (rows, outs);
         }
         // The folds, by these types; then the types of the folded body.
-        (body, after) = fold(cx, &rows);
+        (body, after, leave_at) = fold(cx, &rows);
         folded = true;
     };
     let ty = |pc: usize, r: u16| rows[(pc - head) * n_regs + r as usize];
@@ -973,10 +1238,73 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
             }
         }
     }
+    // The integer values ([`int_regs`]), kept in general registers.
+    let mut excluded: Vec<u16> = Vec::new();
+    let interval = |r: u16, konst: bool| {
+        if is_live(head, r) || konst {
+            (head, end)
+        } else {
+            // A temporary: from its first mention to where it is last
+            // live in the body (an exit's target reads it there).
+            let e = (head..=end)
+                .rev()
+                .find(|&pc| is_live(pc, r))
+                .unwrap_or(0)
+                .max(last[r as usize]);
+            (first[r as usize], e)
+        }
+    };
+    // The integers, each in the first general register free over its
+    // interval; one left without (more than `INT_REGS` at once) is no
+    // integer, and the classification is made again without it.
+    let mut promos: Vec<Promo> = Vec::new();
+    while int_enabled() {
+        let ints = int_regs(cx, &body, &rows, &konsts, &excluded);
+        let mut icands: Vec<(u16, u32, usize, usize)> = ints
+            .iter()
+            .map(|&r| {
+                let (s, e) = interval(r, false);
+                (r, mentions[r as usize], s, e)
+            })
+            .collect();
+        icands.sort_by_key(|c| core::cmp::Reverse(c.1));
+        let mut ibusy: Vec<Vec<(usize, usize)>> = alloc::vec![Vec::new(); INT_REGS.len()];
+        let mut placed: Vec<(u16, usize, usize, usize)> = Vec::new();
+        let mut left: Vec<u16> = Vec::new();
+        for (r, _, s, e) in icands {
+            match ibusy
+                .iter()
+                .position(|iv| iv.iter().all(|&(a, b)| e < a || b < s))
+            {
+                Some(k) => {
+                    ibusy[k].push((s, e));
+                    placed.push((r, k, s, e));
+                }
+                None => left.push(r),
+            }
+        }
+        if !left.is_empty() {
+            excluded.extend(left);
+            continue;
+        }
+        for (r, k, s, e) in placed {
+            promos.push(Promo {
+                home: Home::Reg(r),
+                d: INT_REGS[k],
+                start: s,
+                end: e,
+                carried: is_live(head, r),
+                dirty: body.iter().any(|o| written(o) == Some(r) && !is_nop(o)),
+                konst: None,
+                int: true,
+            });
+        }
+        break;
+    }
     let mut cands: Vec<(Home, u32, usize, usize)> = Vec::new();
     for r in 0..n_regs as u16 {
         let m = mentions[r as usize];
-        if m == 0 || !writes_num[r as usize] {
+        if m == 0 || !writes_num[r as usize] || promos.iter().any(|p| p.home == Home::Reg(r)) {
             continue;
         }
         let carried = is_live(head, r);
@@ -988,18 +1316,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
             continue;
         }
         let konst = konsts.iter().any(|&(k, _)| k == r);
-        let (s, e) = if carried || konst {
-            (head, end)
-        } else {
-            // A temporary: from its first mention to where it is last
-            // live in the body (an exit's target reads it there).
-            let e = (head..=end)
-                .rev()
-                .find(|&pc| is_live(pc, r))
-                .unwrap_or(0)
-                .max(last[r as usize]);
-            (first[r as usize], e)
-        };
+        let (s, e) = interval(r, konst);
         cands.push((Home::Reg(r), m, s, e));
     }
     for &name in &num_names {
@@ -1009,7 +1326,6 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
     cands.sort_by_key(|c| core::cmp::Reverse(c.1));
     // Each in the first FP register free over its interval.
     let mut busy: Vec<Vec<(usize, usize)>> = alloc::vec![Vec::new(); N_D];
-    let mut promos: Vec<Promo> = Vec::new();
     for (home, _, s, e) in cands {
         let Some(k) = busy
             .iter()
@@ -1040,6 +1356,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
             carried,
             dirty,
             konst,
+            int: false,
         });
     }
     // A Number binding not promoted (more than sixteen values): its reads
@@ -1202,7 +1519,15 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
         site_word[i] = Some(8 * words);
         words += 1;
     }
-    let frame = (8 * words + 15) & !15;
+    // The callee-saved registers integers take: their values in the frame
+    // words after the sites'.
+    let mut saves: Vec<(Reg, i64)> = Vec::new();
+    for p in &promos {
+        if p.int && p.d >= 19 && !saves.iter().any(|&(x, _)| x == p.d) {
+            saves.push((p.d, 8 * (words + saves.len() as i64)));
+        }
+    }
+    let frame = (8 * (words + saves.len() as i64) + 15) & !15;
     Some(Region {
         head,
         end,
@@ -1220,6 +1545,8 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
         lands,
         inv,
         site_word,
+        leave_at,
+        saves,
         frame,
         spec,
         konsts,
@@ -1300,8 +1627,8 @@ struct Emitter<'a> {
     exits: Vec<Exit>,
     /// The receivers walked since the last place a branch lands, as
     /// `(register, k)`: its arena slot in `x{2k}`, its shape in `x{2k+1}`
-    /// (`k < 4`; valid while the register is not written: no op of a
-    /// region changes an object's layout).
+    /// (`k < RECV_PAIRS`; valid while the register is not written: no op
+    /// of a region changes an object's layout).
     recv: Vec<(u16, u8)>,
     /// The next pair to reuse once all four are taken.
     recv_next: u8,
@@ -1382,10 +1709,36 @@ impl Emitter<'_> {
         // The invariant receivers' sites.
         if r.frame != 0 {
             a.sub_imm(SP, SP, r.frame);
+            for &(x, off) in &r.saves {
+                a.str(x, SP, off);
+            }
             self.hoist_sites(a);
         }
         // The promoted values.
         for p in &r.promos {
+            if p.int {
+                let Home::Reg(reg) = p.home else {
+                    a.fail();
+                    continue;
+                };
+                if let Some(v) = p.konst.and_then(int_of) {
+                    a.mov_imm(p.d, v as u64);
+                } else if p.carried {
+                    // An int32 (not `-0`), else the entry fails.
+                    let ok = a.new_label();
+                    a.ldr_d(F0, REGS, slot(reg));
+                    a.fcvtzs_w(15, F0);
+                    a.scvtf_w(F1, 15);
+                    a.fcmp(F0, F1);
+                    a.b_cond(Cond::Ne, self.fail_frame);
+                    a.cbnz(15, ok);
+                    a.fmov_to_x(9, F0);
+                    a.tbnz(9, 63, self.fail_frame);
+                    a.bind(ok);
+                    a.sxtw(p.d, 15);
+                }
+                continue;
+            }
             match (&p.home, p.konst) {
                 (_, Some(bits)) => self.konst(a, p.d, bits),
                 (Home::Reg(reg), None) => {
@@ -1438,9 +1791,7 @@ impl Emitter<'_> {
                 a.add_imm(11, 11, 1);
                 a.str(11, 10, 0);
             }
-            if r.frame != 0 {
-                a.add_imm(SP, SP, r.frame);
-            }
+            self.release(a);
             let to = if x.to == r.head {
                 self.base
             } else {
@@ -1450,15 +1801,25 @@ impl Emitter<'_> {
         }
         // An entry whose check failed: counted as a leave.
         a.bind(self.fail_frame);
-        if r.frame != 0 {
-            a.add_imm(SP, SP, r.frame);
-        }
+        self.release(a);
         a.bind(self.fail_entry);
         a.mov_wide(10, self.leaves);
         a.ldr(11, 10, 0);
         a.add_imm(11, 11, 1);
         a.str(11, 10, 0);
         a.bind(self.base);
+    }
+
+    /// Puts back the callee-saved registers the region took and releases
+    /// its frame words (at every way out once the entry reserved them).
+    fn release(&self, a: &mut A64Assembler) {
+        let r = self.r;
+        if r.frame != 0 {
+            for &(x, off) in &r.saves {
+                a.ldr(x, SP, off);
+            }
+            a.add_imm(SP, SP, r.frame);
+        }
     }
 
     /// `d` = the Number `bits`. Clobbers `x9`.
@@ -1488,7 +1849,33 @@ impl Emitter<'_> {
             .promos
             .iter()
             .enumerate()
-            .find(|(_, p)| p.home == Home::Reg(reg))
+            .find(|(_, p)| !p.int && p.home == Home::Reg(reg))
+    }
+
+    /// Whether register `reg` is kept in a register (so holds a Number).
+    fn held(&self, reg: u16) -> bool {
+        self.d_of(reg).is_some() || self.x_of(reg).is_some()
+    }
+
+    /// The general register keeping register `reg`'s integer, if any.
+    fn x_of(&self, reg: u16) -> Option<Reg> {
+        self.r
+            .promos
+            .iter()
+            .find(|p| p.int && p.home == Home::Reg(reg))
+            .map(|p| p.d)
+    }
+
+    /// The general register holding register `reg`'s integer on entry to
+    /// op `pc`: its own, or `scratch` made from its int32 constant.
+    fn int_in(&self, a: &mut A64Assembler, reg: u16, scratch: Reg) -> Option<Reg> {
+        if let Some(x) = self.x_of(reg) {
+            return Some(x);
+        }
+        let &(_, bits) = self.r.konsts.iter().find(|&&(k, _)| k == reg)?;
+        let v = int_of(bits)?;
+        a.mov_imm(scratch, v as u64);
+        Some(scratch)
     }
 
     /// The promoted value of the global binding `name`, if any.
@@ -1555,10 +1942,12 @@ impl Emitter<'_> {
         label
     }
 
-    /// The leave from op `pc` (before it runs: the baseline runs it).
+    /// The leave from op `pc` (before it runs: the baseline runs it, from
+    /// the first of the ops folded with it).
     fn leave(&mut self, a: &mut A64Assembler, pc: usize) -> Label {
-        let f = self.flush_at(pc);
-        self.exit(a, f, None, true, pc)
+        let to = self.r.leave_at[pc - self.r.head];
+        let f = self.flush_at(to);
+        self.exit(a, f, None, true, to)
     }
 
     /// Stores the promoted values `mask` to their homes, as `NanBox`es.
@@ -1572,9 +1961,15 @@ impl Emitter<'_> {
             if mask & (1 << i) == 0 {
                 continue;
             }
-            a.fmov_to_x(9, p.d);
-            a.fcmp(p.d, p.d);
-            a.csel(9, 9, 10, Cond::Vc);
+            if p.int {
+                // (Exact: at most 2^53.)
+                a.scvtf(F0, p.d);
+                a.fmov_to_x(9, F0);
+            } else {
+                a.fmov_to_x(9, p.d);
+                a.fcmp(p.d, p.d);
+                a.csel(9, 9, 10, Cond::Vc);
+            }
             match &p.home {
                 Home::Reg(reg) => a.str(9, REGS, slot(*reg)),
                 Home::Global(name) => {
@@ -1607,6 +2002,10 @@ impl Emitter<'_> {
         if let Some((_, p)) = self.d_of(reg) {
             return p.d;
         }
+        if let Some(x) = self.x_of(reg) {
+            a.scvtf(tmp, x);
+            return tmp;
+        }
         if self.ty(pc, reg) == T_NUM {
             a.ldr_d(tmp, REGS, slot(reg));
         } else {
@@ -1634,6 +2033,12 @@ impl Emitter<'_> {
             if p.d != d {
                 a.fmov(p.d, d);
             }
+            return;
+        }
+        if self.x_of(dst).is_some() {
+            // (The planner makes integers only of what the integer paths
+            // write.)
+            a.fail();
             return;
         }
         if self.r.dead[pc - self.r.head] {
@@ -1765,17 +2170,17 @@ impl Emitter<'_> {
     /// object, not host-exotic, else a leave from `pc`. `None` for a
     /// promoted register (a Number). Clobbers `x9..x15`.
     fn receiver(&mut self, a: &mut A64Assembler, pc: usize, obj: u16) -> Option<(Reg, Reg)> {
-        if self.d_of(obj).is_some() {
+        if self.held(obj) {
             return None;
         }
         if let Some(&(_, k)) = self.recv.iter().find(|&&(o, _)| o == obj) {
             return Some((2 * k, 2 * k + 1));
         }
-        let k = match (0..4u8).find(|k| !self.recv.iter().any(|&(_, j)| j == *k)) {
+        let k = match (0..RECV_PAIRS).find(|k| !self.recv.iter().any(|&(_, j)| j == *k)) {
             Some(k) => k,
             None => {
                 let k = self.recv_next;
-                self.recv_next = (k + 1) % 4;
+                self.recv_next = (k + 1) % RECV_PAIRS;
                 self.recv.retain(|&(_, j)| j != k);
                 k
             }
@@ -1976,7 +2381,16 @@ impl Emitter<'_> {
                 a.b(l);
             }
             Op::LoadConst { dst, value } => {
-                if let Some((_, p)) = self.d_of(dst) {
+                if let Some(x) = self.x_of(dst) {
+                    let konst = r.promos.iter().any(|p| {
+                        p.int && p.d == x && p.konst.is_some() && p.home == Home::Reg(dst)
+                    });
+                    match int_of(value.to_bits()) {
+                        Some(v) if !konst => a.mov_imm(x, v as u64),
+                        Some(_) => {}
+                        None => a.fail(),
+                    }
+                } else if let Some((_, p)) = self.d_of(dst) {
                     if p.konst.is_none() {
                         let d = p.d;
                         self.konst(a, d, value.to_bits());
@@ -1987,6 +2401,20 @@ impl Emitter<'_> {
                 }
             }
             Op::Move { dst, src } if dst == src => {}
+            Op::Move { dst, src } | Op::ToNumeric { dst, src } if self.x_of(dst).is_some() => {
+                let xd = self.x_of(dst).unwrap_or(15);
+                match self.int_in(a, src, 15) {
+                    Some(xs) if xs != xd => a.mov(xd, xs),
+                    Some(_) => {}
+                    None => a.fail(),
+                }
+            }
+            Op::Move { dst, src } | Op::ToNumeric { dst, src } if self.x_of(src).is_some() => {
+                let xs = self.x_of(src).unwrap_or(15);
+                let d = self.out(dst);
+                a.scvtf(d, xs);
+                self.put(a, pc, dst, d);
+            }
             Op::Move { dst, src } | Op::ToNumeric { dst, src } => {
                 let to_num = matches!(r.body[i], Op::ToNumeric { .. });
                 match (
@@ -2015,6 +2443,25 @@ impl Emitter<'_> {
                             a.str(9, REGS, slot(dst));
                         }
                     }
+                }
+            }
+            Op::Add { dst, a: x, b: y }
+            | Op::AddValue { dst, a: x, b: y }
+            | Op::Sub { dst, a: x, b: y }
+            | Op::Mul { dst, a: x, b: y }
+                if self.x_of(dst).is_some() =>
+            {
+                // Two integers whose result stays within 2^53 (the
+                // planner's bound): exact.
+                let xd = self.x_of(dst).unwrap_or(15);
+                let (Some(xa), Some(xb)) = (self.int_in(a, x, 14), self.int_in(a, y, 15)) else {
+                    a.fail();
+                    return;
+                };
+                match r.body[i] {
+                    Op::Sub { .. } => a.sub(xd, xa, xb),
+                    Op::Mul { .. } => a.mul(xd, xa, xb),
+                    _ => a.add(xd, xa, xb),
                 }
             }
             Op::Add { dst, a: x, b: y }
@@ -2075,59 +2522,125 @@ impl Emitter<'_> {
                 a: x,
                 b: y,
             } => {
-                // ToInt32 of each (an int32 constant as it is), the 32-bit
-                // operation (a shift's count mod 32, as `ToUint32(y) & 31`),
-                // and the result as a signed int32 (`>>>`: unsigned).
+                // ToInt32 of each (an integer's low 32 bits, an int32
+                // constant as it is), the 32-bit operation (a shift's count
+                // mod 32, as `ToUint32(y) & 31`), and the result as a
+                // signed int32 (`>>>`: unsigned).
                 let (cx, cy) = (self.int_const(x), self.int_const(y));
+                let (ix, iy) = (self.x_of(x), self.x_of(y));
                 let identity = matches!(
                     (vb, cy),
                     (VB_BIT_OR | VB_BIT_XOR | VB_SHL | VB_SHR | VB_USHR, Some(0))
                         | (VB_BIT_AND, Some(-1))
                 );
                 // (Both operands first: a check clobbers `x9` and `x11`.)
-                let dx = cx.is_none().then(|| self.num(a, pc, x, F0));
-                let dy = (!identity && cy.is_none()).then(|| self.num(a, pc, y, F1));
-                match (cx, dx) {
-                    (Some(c), _) => a.mov_imm(11, i64::from(c) as u64),
-                    (None, Some(dx)) => self.int32_of(a, pc, dx, 11),
-                    (None, None) => a.fail(),
-                }
-                if !identity {
-                    match (cy, dy) {
-                        (Some(c), _) => a.mov_imm(12, i64::from(c) as u64),
-                        (None, Some(dy)) => self.int32_of(a, pc, dy, 12),
-                        (None, None) => a.fail(),
+                let dx = (ix.is_none() && cx.is_none()).then(|| self.num(a, pc, x, F0));
+                let dy =
+                    (!identity && iy.is_none() && cy.is_none()).then(|| self.num(a, pc, y, F1));
+                let ra = match (ix, cx, dx) {
+                    (Some(r), _, _) => r,
+                    (None, Some(c), _) => {
+                        a.mov_imm(11, i64::from(c) as u64);
+                        11
                     }
-                    match vb {
-                        VB_BIT_AND => a.and_w(11, 11, 12),
-                        VB_BIT_OR => a.orr_w(11, 11, 12),
-                        VB_BIT_XOR => a.eor_w(11, 11, 12),
-                        VB_SHL => a.lsl_w(11, 11, 12),
-                        VB_SHR => a.asr_w(11, 11, 12),
-                        _ => a.lsr_w(11, 11, 12),
+                    (None, None, Some(dx)) => {
+                        self.int32_of(a, pc, dx, 11);
+                        11
                     }
-                }
-                let d = self.out(dst);
-                if vb == VB_USHR {
-                    a.ucvtf_w(d, 11);
+                    _ => {
+                        a.fail();
+                        return;
+                    }
+                };
+                let xd = self.x_of(dst);
+                let res = xd.unwrap_or(11);
+                if identity {
+                    if xd.is_some() {
+                        if vb == VB_USHR {
+                            a.mov_w(res, ra);
+                        } else {
+                            a.sxtw(res, ra);
+                        }
+                    } else if res != ra {
+                        a.mov(res, ra);
+                    }
                 } else {
-                    a.scvtf_w(d, 11);
+                    let rb = match (iy, cy, dy) {
+                        (Some(r), _, _) => r,
+                        (None, Some(c), _) => {
+                            a.mov_imm(12, i64::from(c) as u64);
+                            12
+                        }
+                        (None, None, Some(dy)) => {
+                            self.int32_of(a, pc, dy, 12);
+                            12
+                        }
+                        _ => {
+                            a.fail();
+                            return;
+                        }
+                    };
+                    match vb {
+                        VB_BIT_AND => a.and_w(res, ra, rb),
+                        VB_BIT_OR => a.orr_w(res, ra, rb),
+                        VB_BIT_XOR => a.eor_w(res, ra, rb),
+                        VB_SHL => a.lsl_w(res, ra, rb),
+                        VB_SHR => a.asr_w(res, ra, rb),
+                        _ => a.lsr_w(res, ra, rb),
+                    }
+                    if xd.is_some() && vb != VB_USHR {
+                        a.sxtw(res, res);
+                    }
                 }
-                self.put(a, pc, dst, d);
+                if xd.is_none() {
+                    let d = self.out(dst);
+                    if vb == VB_USHR {
+                        a.ucvtf_w(d, res);
+                    } else {
+                        a.scvtf_w(d, res);
+                    }
+                    self.put(a, pc, dst, d);
+                }
             }
             Op::BitNot { dst, a: x } => {
-                let dx = self.num(a, pc, x, F0);
-                self.int32_of(a, pc, dx, 11);
-                a.mvn_w(11, 11);
-                let d = self.out(dst);
-                a.scvtf_w(d, 11);
-                self.put(a, pc, dst, d);
+                let ra = match self.x_of(x) {
+                    Some(r) => r,
+                    None => {
+                        let dx = self.num(a, pc, x, F0);
+                        self.int32_of(a, pc, dx, 11);
+                        11
+                    }
+                };
+                match self.x_of(dst) {
+                    Some(xd) => {
+                        a.mvn_w(xd, ra);
+                        a.sxtw(xd, xd);
+                    }
+                    None => {
+                        a.mvn_w(11, ra);
+                        let d = self.out(dst);
+                        a.scvtf_w(d, 11);
+                        self.put(a, pc, dst, d);
+                    }
+                }
             }
             Op::Neg { dst, a: x } => {
                 let dx = self.num(a, pc, x, F0);
                 let d = self.out(dst);
                 a.fneg(d, dx);
                 self.put(a, pc, dst, d);
+            }
+            Op::Step { dst, src, dec } if self.x_of(dst).is_some() => {
+                // An int32 plus or minus one, a leave when it leaves int32.
+                let xd = self.x_of(dst).unwrap_or(15);
+                let Some(xs) = self.int_in(a, src, 15) else {
+                    a.fail();
+                    return;
+                };
+                let leave = self.leave(a, pc);
+                a.adds_w_imm(15, xs, if dec { -1 } else { 1 });
+                a.b_cond(Cond::Vs, leave);
+                a.sxtw(xd, 15);
             }
             Op::Step { dst, src, dec } => {
                 let dx = self.num(a, pc, src, F0);
@@ -2146,16 +2659,34 @@ impl Emitter<'_> {
             }
             | Op::StrictEq { dst, a: x, b: y } => {
                 // (Unordered — a NaN operand — makes every one false.)
-                let cond = match r.body[i] {
-                    Op::Compare { op: 1, .. } => Cond::Gt,
-                    Op::Compare { op: 2, .. } => Cond::Ls,
-                    Op::Compare { op: 3, .. } => Cond::Ge,
-                    Op::StrictEq { .. } => Cond::Eq,
-                    _ => Cond::Mi,
+                let int = |e: &Self, r: u16| e.x_of(r).is_some() || e.int_const(r).is_some();
+                let cond = if int(self, x) && int(self, y) {
+                    // Two integers: the signed comparison.
+                    let (Some(xa), Some(xb)) = (self.int_in(a, x, 14), self.int_in(a, y, 15))
+                    else {
+                        a.fail();
+                        return;
+                    };
+                    a.cmp(xa, xb);
+                    match r.body[i] {
+                        Op::Compare { op: 1, .. } => Cond::Gt,
+                        Op::Compare { op: 2, .. } => Cond::Le,
+                        Op::Compare { op: 3, .. } => Cond::Ge,
+                        Op::StrictEq { .. } => Cond::Eq,
+                        _ => Cond::Lt,
+                    }
+                } else {
+                    let dx = self.num(a, pc, x, F0);
+                    let dy = self.num(a, pc, y, F1);
+                    a.fcmp(dx, dy);
+                    match r.body[i] {
+                        Op::Compare { op: 1, .. } => Cond::Gt,
+                        Op::Compare { op: 2, .. } => Cond::Ls,
+                        Op::Compare { op: 3, .. } => Cond::Ge,
+                        Op::StrictEq { .. } => Cond::Eq,
+                        _ => Cond::Mi,
+                    }
                 };
-                let dx = self.num(a, pc, x, F0);
-                let dy = self.num(a, pc, y, F1);
-                a.fcmp(dx, dy);
                 if r.fused[i] != 0 {
                     // The test right after branches on the flags; the
                     // boolean is stored only when read later.
@@ -2183,7 +2714,10 @@ impl Emitter<'_> {
                     return;
                 }
                 let l = self.branch_label(a, pc, target);
-                if let Some((_, p)) = self.d_of(cond) {
+                if let Some(x) = self.x_of(cond) {
+                    // An integer: false when 0.
+                    a.cbz(x, l);
+                } else if let Some((_, p)) = self.d_of(cond) {
                     // A Number: false when 0 or NaN.
                     let d = p.d;
                     a.fcmp_zero(d);
@@ -2219,7 +2753,10 @@ impl Emitter<'_> {
             Op::Not { dst, a: x } => {
                 // `!` of a boolean or a Number inline; else a leave.
                 let true_bits = NanBox::boolean(true).to_bits();
-                if let Some((_, p)) = self.d_of(x) {
+                if let Some(xi) = self.x_of(x) {
+                    a.cmp_imm(xi, 0);
+                    a.cset(11, Cond::Eq);
+                } else if let Some((_, p)) = self.d_of(x) {
                     let d = p.d;
                     a.fcmp_zero(d);
                     a.cset(11, Cond::Eq);
@@ -2313,15 +2850,19 @@ impl Emitter<'_> {
                     a.fail();
                     return;
                 };
-                match self.d_of(src) {
-                    Some((_, p)) => {
+                match (self.d_of(src), self.x_of(src)) {
+                    (Some((_, p)), _) => {
                         let d = p.d;
                         a.fmov_to_x(9, d);
                         a.mov_imm(10, CANONICAL_NAN);
                         a.fcmp(d, d);
                         a.csel(9, 9, 10, Cond::Vc);
                     }
-                    None => a.ldr(9, REGS, slot(src)),
+                    (None, Some(x)) => {
+                        a.scvtf(F0, x);
+                        a.fmov_to_x(9, F0);
+                    }
+                    (None, None) => a.ldr(9, REGS, slot(src)),
                 }
                 a.mov_wide(11, site);
                 a.ldr(13, 11, 8);
@@ -2362,6 +2903,10 @@ impl Emitter<'_> {
                 };
                 let leave = self.leave(a, pc);
                 match self.d_of(src).map(|(_, p)| p.d) {
+                    None if self.x_of(src).is_some() => {
+                        a.scvtf(F0, self.x_of(src).unwrap_or(15));
+                        a.fmov_to_x(8, F0);
+                    }
                     Some(d) => {
                         a.fmov_to_x(8, d);
                         a.mov_imm(10, CANONICAL_NAN);
@@ -2401,21 +2946,32 @@ impl Emitter<'_> {
                 // A plain array's present element at an integral index
                 // below its length; anything else a leave.
                 let leave = self.leave(a, pc);
-                if self.d_of(obj).is_some() {
+                if self.held(obj) {
                     a.b(leave);
                     return;
                 }
-                let dk = self.num(a, pc, key, F0);
+                let ik = self.x_of(key);
+                let dk = ik.is_none().then(|| self.num(a, pc, key, F0));
                 a.ldr(9, REGS, slot(obj));
                 self.walk(a, leave);
                 self.array(a, leave);
-                a.fcvtzs(11, dk);
-                a.scvtf(F1, 11);
-                a.fcmp(dk, F1);
-                a.b_cond(Cond::Ne, leave);
-                a.cmp(11, 12);
+                let k = match (ik, dk) {
+                    (Some(x), _) => x,
+                    (None, Some(dk)) => {
+                        a.fcvtzs(11, dk);
+                        a.scvtf(F1, 11);
+                        a.fcmp(dk, F1);
+                        a.b_cond(Cond::Ne, leave);
+                        11
+                    }
+                    _ => {
+                        a.fail();
+                        return;
+                    }
+                };
+                a.cmp(k, 12);
                 a.b_cond(Cond::Hs, leave); // (also a negative index)
-                a.ldr_idx(9, 13, 11);
+                a.ldr_idx(9, 13, k);
                 a.mov_imm(10, NanBox::hole().to_bits());
                 a.cmp(9, 10);
                 a.b_cond(Cond::Eq, leave);
@@ -2424,13 +2980,17 @@ impl Emitter<'_> {
             Op::ArrayLen { dst, arr } => {
                 // A plain array's length; anything else a leave.
                 let leave = self.leave(a, pc);
-                if self.d_of(arr).is_some() {
+                if self.held(arr) {
                     a.b(leave);
                     return;
                 }
                 a.ldr(9, REGS, slot(arr));
                 self.walk(a, leave);
                 self.array(a, leave);
+                if let Some(xd) = self.x_of(dst) {
+                    a.mov(xd, 12);
+                    return;
+                }
                 let d = self.out(dst);
                 a.scvtf(d, 12);
                 self.put(a, pc, dst, d);
@@ -2439,7 +2999,7 @@ impl Emitter<'_> {
                 // Nothing unless the value reads as `undefined` or `null`
                 // (`QNAN | 1, 2, 5, 6, 7`), which leaves (the baseline
                 // throws). (A promoted register holds a Number.)
-                if self.d_of(src).is_none() {
+                if !self.held(src) {
                     let leave = self.leave(a, pc);
                     let fine = a.new_label();
                     a.ldr(9, REGS, slot(src));
@@ -2471,7 +3031,7 @@ impl Emitter<'_> {
                 };
                 let leave = self.leave(a, pc);
                 if proof.is_none() {
-                    if self.d_of(recv).is_some() {
+                    if self.held(recv) {
                         a.b(leave);
                         return;
                     }
@@ -2479,6 +3039,40 @@ impl Emitter<'_> {
                     a.cbz(10, leave);
                     a.ldr(9, REGS, slot(recv));
                     self.math_hit(a, *ms, leave);
+                }
+                if let Some(xd) = self.x_of(dst) {
+                    // `imul` / `clz32` into an integer: of each argument's
+                    // ToInt32.
+                    let mut rs: Vec<Reg> = Vec::new();
+                    let ds: Vec<Option<FReg>> = args
+                        .iter()
+                        .enumerate()
+                        .map(|(k, &x)| {
+                            self.x_of(x)
+                                .is_none()
+                                .then(|| self.num(a, pc, x, k as FReg))
+                        })
+                        .collect();
+                    for (k, (&x, d)) in args.iter().zip(&ds).enumerate() {
+                        match (self.x_of(x), d) {
+                            (Some(r), _) => rs.push(r),
+                            (None, Some(d)) => {
+                                let t = 11 + k as Reg;
+                                self.int32_of(a, pc, *d, t);
+                                rs.push(t);
+                            }
+                            _ => a.fail(),
+                        }
+                    }
+                    match (f, rs.as_slice()) {
+                        (super::a64_math::MathF::Imul, &[p, q]) => {
+                            a.mul(xd, p, q);
+                            a.sxtw(xd, xd);
+                        }
+                        (super::a64_math::MathF::Clz32, &[p]) => a.clz_w(xd, p),
+                        _ => a.fail(),
+                    }
+                    return;
                 }
                 let ds: Vec<FReg> = args
                     .iter()
@@ -2511,9 +3105,7 @@ impl Emitter<'_> {
             }
         }
         self.flush(a, m);
-        if r.frame != 0 {
-            a.add_imm(SP, SP, r.frame);
-        }
+        self.release(a);
         a.mov_wide(10, self.leaves);
         a.str(ZR, 10, 0);
         a.mov(0, CTX);
@@ -2590,11 +3182,14 @@ mod tests {
         // and the counter live in FP registers.
         assert_eq!(r.checks, [0]);
         assert!(r.promos.len() >= 2, "{:?}", r.promos);
-        assert!(
-            r.promos
-                .iter()
-                .all(|p| (FIRST_D..FIRST_D + N_D as u8).contains(&p.d))
-        );
+        assert!(r.promos.iter().all(|p| if p.int {
+            INT_REGS.contains(&p.d)
+        } else {
+            (FIRST_D..FIRST_D + N_D as u8).contains(&p.d)
+        }));
+        // No value is an integer: nothing bitwise reads one, and every
+        // read of the counter as a double would cost a conversion.
+        assert!(!r.promos.iter().any(|p| p.int), "{:?}", r.promos);
         // `i++` is one step of the counter (its `ToNumeric` and the move
         // after it folded away), `s += i` one add into `s`.
         let steps: Vec<&Op> = r.body.iter().filter(|o| !is_nop(o)).collect();
@@ -2727,6 +3322,38 @@ mod tests {
         // The coordinates read are taken as Numbers.
         assert!(r.spec.iter().filter(|&&s| s).count() >= 6);
         assert!(encodes(step, plan, sites));
+    }
+
+    #[test]
+    fn bitwise_loops_keep_integers_in_general_registers() {
+        let ps = protos(
+            "function f(n) { let h = 0x9e3779b9 | 0, a = 1; \
+               for (let i = 0; i < n; i++) { h = (h ^ i) | 0; h = (h + (h << 10)) | 0; \
+                 h ^= h >> 6; a = (a + (h & 0xffff)) | 0; a = Math.imul(a, 31) ^ (i * 3); } \
+               return (h >>> 0) + a; } f(3);",
+        );
+        let (plan, sites) = plan_of(&ps[1]);
+        assert_eq!(plan.len(), 1);
+        let r = &plan.regions[0];
+        let ints: Vec<u16> = r
+            .promos
+            .iter()
+            .filter(|p| p.int)
+            .filter_map(|p| match p.home {
+                Home::Reg(x) => Some(x),
+                Home::Global(_) => None,
+            })
+            .collect();
+        // The counter, `h` and `a` at least (carried int32s), and every
+        // general register one of `INT_REGS`.
+        assert!(ints.len() >= 3, "{:?}", r.promos);
+        assert!(
+            r.promos
+                .iter()
+                .filter(|p| p.int)
+                .all(|p| INT_REGS.contains(&p.d))
+        );
+        assert!(encodes(&ps[1], plan, sites));
     }
 
     #[test]

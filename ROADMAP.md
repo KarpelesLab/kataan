@@ -5229,6 +5229,30 @@ outer loop and `for-of` stay in the baseline), `s += Math.sqrt(i)` 116 →
 (−19.5%: nbody_like 10.02G → 4.92G, prop_access 2.09G → 0.82G, array_ops
 1.86G → 1.72G, the rest within +0.002%).
 
+**aarch64 numeric tier: integers in general registers (2026-12-26)**
+(§2.1): a region keeps the exact integers its bitwise code works on in
+general registers (`x4..x7`, and `x23..x28` with their callers' values
+kept in the region's frame words), sign-extended: an int32 constant, a
+bitwise operator or shift (`>>>`: a uint32), `~`, `Math.imul` /
+`Math.clz32`, a plain array's `.length`, a copy, `++` / `--` of an int32
+(a leave when it leaves int32), and `+` / `-` / `*` of two whose result
+stays within 2^53 (so exact as a double); a value live at the header is
+checked on entry to be an int32 (not `-0`) whose writes keep it one, and
+one written by `*` (which can be `-0` where the double would be) is only
+read by the bitwise operators. Only values that a bitwise operator, an
+element read's index or `imul` / `clz32` reads or writes, or that flow to
+or from one through integer arithmetic and copies, are kept so: any read
+as a double costs a conversion. The bitwise operators then work on the
+registers with no conversion, `(a + b) | 0` is one add and a
+sign-extension, an integer index needs no check that it is integral, and
+integers compare as integers. `KATAAN_JIT_A64INT=0` keeps every value a
+double. (The receivers' walks are now held in `x0..x3`, two at once.) Per
+iteration (qemu): a shift/xor/add hash 64 → 26, an `imul` hash 78 → 38,
+loop_arith's body 19 → 20; `bench/js` 26.968G → 26.991G instructions
+(+0.08%: loop_arith 583M → 613M, whose counter, now an integer, pays an
+int32 overflow check per step and a materialized bound per comparison,
+prop_access −1.2%, the rest within ±0.06%).
+
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
 Four O(subject) costs on matches that should be O(1) are fixed: the scan retried
