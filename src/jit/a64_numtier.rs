@@ -113,6 +113,57 @@ fn log_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64NUM_LOG").is_some_and(|v| v != "0"))
 }
 
+/// A set of a region's promoted values (indices into
+/// [`Region::promos`], which has no bound: values whose intervals do not
+/// overlap share a register).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Mask(Vec<u64>);
+
+impl Mask {
+    /// No value of `n`.
+    fn empty(n: usize) -> Self {
+        Self(alloc::vec![0; n.div_ceil(64)])
+    }
+
+    /// Every value of `n`.
+    fn all(n: usize) -> Self {
+        let mut m = Self::empty(n);
+        for i in 0..n {
+            m.set(i);
+        }
+        m
+    }
+
+    fn set(&mut self, i: usize) {
+        if let Some(w) = self.0.get_mut(i / 64) {
+            *w |= 1u64 << (i % 64);
+        }
+    }
+
+    fn clear(&mut self, i: usize) {
+        if let Some(w) = self.0.get_mut(i / 64) {
+            *w &= !(1u64 << (i % 64));
+        }
+    }
+
+    fn has(&self, i: usize) -> bool {
+        self.0
+            .get(i / 64)
+            .is_some_and(|w| w & (1u64 << (i % 64)) != 0)
+    }
+
+    /// `self` ∩ `other`.
+    fn and_with(&mut self, other: &Mask) {
+        for (k, w) in self.0.iter_mut().enumerate() {
+            *w &= other.0.get(k).copied().unwrap_or(0);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
+    }
+}
+
 /// What a promoted value is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Home {
@@ -164,7 +215,7 @@ pub(crate) struct Region {
     /// Per region pc: the promoted values (a mask over [`Region::promos`])
     /// written on every path from the loop's top to that op in an
     /// iteration.
-    defs: Vec<u32>,
+    defs: Vec<Mask>,
     /// Per region pc: whether what the op writes is read by no later op
     /// (its store may be left out).
     dead: Vec<bool>,
@@ -1379,19 +1430,13 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
         .collect();
     // Must-written promoted values per pc (forward, in pc order: the body
     // only branches forward).
-    let mask_of = |r: u16| -> u32 {
-        promos
-            .iter()
-            .position(|p| p.home == Home::Reg(r))
-            .map_or(0, |i| 1u32 << i)
-    };
-    let gmask_of = |name: &str| -> u32 {
+    let index_of = |r: u16| promos.iter().position(|p| p.home == Home::Reg(r));
+    let gindex_of = |name: &str| {
         promos
             .iter()
             .position(|p| matches!(&p.home, Home::Global(n) if n == name))
-            .map_or(0, |i| 1u32 << i)
     };
-    let mut defs = alloc::vec![0u32; len];
+    let mut defs = alloc::vec![Mask::empty(promos.len()); len];
     let mut seen = alloc::vec![false; len];
     seen[0] = true;
     for pc in head..end {
@@ -1400,12 +1445,14 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
             continue;
         }
         let op = &body[i];
-        let mut out = defs[i];
-        if let Some(d) = written(op) {
-            out |= mask_of(d);
+        let mut out = defs[i].clone();
+        if let Some(k) = written(op).and_then(index_of) {
+            out.set(k);
         }
-        if let Op::StoreGlobal { name, .. } = op {
-            out |= gmask_of(name);
+        if let Op::StoreGlobal { name, .. } = op
+            && let Some(k) = gindex_of(name)
+        {
+            out.set(k);
         }
         if exit_op(op) {
             continue;
@@ -1419,9 +1466,9 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
             if t > head && t <= end {
                 let j = t - head;
                 if seen[j] {
-                    defs[j] &= out;
+                    defs[j].and_with(&out);
                 } else {
-                    defs[j] = out;
+                    defs[j] = out.clone();
                     seen[j] = true;
                 }
             }
@@ -1584,14 +1631,14 @@ pub(crate) struct Env<'a> {
 /// go to the baseline's op `to` (the region's base label for its header).
 struct Exit {
     label: Label,
-    flush: u32,
+    flush: Mask,
     store: Option<u16>,
     leave: bool,
     to: usize,
 }
 
 /// What an [`Exit`] does before its branch: `(flush, store, leave)`.
-type ExitKind = (u32, Option<u16>, bool);
+type ExitKind = (Mask, Option<u16>, bool);
 
 /// Emits the region of `plan` whose header is `pc`, if any (at the
 /// baseline's label for `pc`, before its own code for that op).
@@ -1793,22 +1840,17 @@ impl Emitter<'_> {
         // each going there with its target in `x17` (no code here
         // touches it; a large displacement's address is made in `x16`).
         let exits = core::mem::take(&mut self.exits);
+        let kind = |x: &Exit| -> ExitKind { (x.flush.clone(), x.store, x.leave) };
         let mut shared: Vec<(ExitKind, Label)> = Vec::new();
         for x in &exits {
-            let key = (x.flush, x.store, x.leave);
-            let n = exits
-                .iter()
-                .filter(|y| (y.flush, y.store, y.leave) == key)
-                .count();
+            let key = kind(x);
+            let n = exits.iter().filter(|y| kind(y) == key).count();
             if n > 1 && !shared.iter().any(|(k, _)| *k == key) {
                 shared.push((key, a.new_label()));
             }
         }
         for x in &exits {
-            let Some(&(_, s)) = shared
-                .iter()
-                .find(|(k, _)| *k == (x.flush, x.store, x.leave))
-            else {
+            let Some(&(_, s)) = shared.iter().find(|(k, _)| *k == kind(x)) else {
                 continue;
             };
             a.bind(x.label);
@@ -1820,13 +1862,13 @@ impl Emitter<'_> {
             a.adr(17, to);
             a.b(s);
         }
-        for &((flush, store, leave), s) in &shared {
-            a.bind(s);
-            if let Some(dst) = store {
+        for ((flush, store, leave), s) in &shared {
+            a.bind(*s);
+            if let Some(dst) = *store {
                 a.str(9, REGS, slot(dst));
             }
             self.flush(a, flush);
-            if leave {
+            if *leave {
                 a.mov_wide(10, self.leaves);
                 a.ldr(11, 10, 0);
                 a.add_imm(11, 11, 1);
@@ -1836,17 +1878,14 @@ impl Emitter<'_> {
             a.br(17);
         }
         for x in &exits {
-            if shared
-                .iter()
-                .any(|(k, _)| *k == (x.flush, x.store, x.leave))
-            {
+            if shared.iter().any(|(k, _)| *k == kind(x)) {
                 continue;
             }
             a.bind(x.label);
             if let Some(dst) = x.store {
                 a.str(9, REGS, slot(dst));
             }
-            self.flush(a, x.flush);
+            self.flush(a, &x.flush);
             if x.leave {
                 a.mov_wide(10, self.leaves);
                 a.ldr(11, 10, 0);
@@ -1961,17 +2000,16 @@ impl Emitter<'_> {
     /// The promoted values to flush at an exit from op `pc` (before it
     /// runs): the carried ones written in the region, and the ones written
     /// on every path to it in this iteration.
-    fn flush_at(&self, pc: usize) -> u32 {
-        let defs = self.r.defs[pc - self.r.head];
-        let mut m = 0;
+    fn flush_at(&self, pc: usize) -> Mask {
+        let defs = &self.r.defs[pc - self.r.head];
+        let mut m = Mask::empty(self.r.promos.len());
         for (i, p) in self.r.promos.iter().enumerate() {
             // (Only those written in the region: the others' homes are up
             // to date. A temporary's register is its own only over its
             // interval.)
-            let flush =
-                p.dirty && (p.carried || (defs & (1 << i) != 0 && p.start <= pc && pc <= p.end));
+            let flush = p.dirty && (p.carried || (defs.has(i) && p.start <= pc && pc <= p.end));
             if flush {
-                m |= 1 << i;
+                m.set(i);
             }
         }
         m
@@ -1981,7 +2019,7 @@ impl Emitter<'_> {
     fn exit(
         &mut self,
         a: &mut A64Assembler,
-        flush: u32,
+        flush: Mask,
         store: Option<u16>,
         leave: bool,
         to: usize,
@@ -2017,19 +2055,19 @@ impl Emitter<'_> {
     }
 
     /// The mask of every promoted value.
-    fn all_promos(&self) -> u32 {
-        (1u32 << self.r.promos.len()) - 1
+    fn all_promos(&self) -> Mask {
+        Mask::all(self.r.promos.len())
     }
 
     /// Stores the promoted values `mask` to their homes, as `NanBox`es.
     /// Clobbers `x9..x13`.
-    fn flush(&self, a: &mut A64Assembler, mask: u32) {
-        if mask == 0 {
+    fn flush(&self, a: &mut A64Assembler, mask: &Mask) {
+        if mask.is_empty() {
             return;
         }
         a.mov_imm(10, CANONICAL_NAN);
         for (i, p) in self.r.promos.iter().enumerate() {
-            if mask & (1 << i) == 0 {
+            if !mask.has(i) {
                 continue;
             }
             if p.int {
@@ -2328,7 +2366,10 @@ impl Emitter<'_> {
         let i = pc - self.r.head;
         let promoted = self.d_of(dst).map(|(k, p)| (k, p.d));
         if self.r.spec[i] || promoted.is_some() {
-            let f = self.flush_at(pc) & !promoted.map_or(0, |(k, _)| 1u32 << k);
+            let mut f = self.flush_at(pc);
+            if let Some((k, _)) = promoted {
+                f.clear(k);
+            }
             let not_num = self.exit(a, f, Some(dst), true, pc + 1);
             a.and(11, 9, QNAN_R);
             a.cmp(11, QNAN_R);
@@ -2895,7 +2936,10 @@ impl Emitter<'_> {
                 if r.spec[i] || self.d_of(dst).is_some() {
                     // Taken as a Number: a leave after the read when it is
                     // not one (the value stored, the baseline goes on).
-                    let f = self.flush_at(pc) & !self.d_of(dst).map_or(0, |(k, _)| 1u32 << k);
+                    let mut f = self.flush_at(pc);
+                    if let Some((k, _)) = self.d_of(dst) {
+                        f.clear(k);
+                    }
                     let not_num = self.exit(a, f, Some(dst), true, pc + 1);
                     a.and(11, 9, QNAN_R);
                     a.cmp(11, QNAN_R);
@@ -3171,13 +3215,13 @@ impl Emitter<'_> {
         a.cbnz(COUNT, self.top);
         // The poll: everything flushed (the helper may run the collector,
         // or ask the body to leave at the header), then the region afresh.
-        let mut m = 0u32;
+        let mut m = Mask::empty(r.promos.len());
         for (k, p) in r.promos.iter().enumerate() {
             if p.carried && p.dirty {
-                m |= 1 << k;
+                m.set(k);
             }
         }
-        self.flush(a, m);
+        self.flush(a, &m);
         self.release(a);
         a.mov_wide(10, self.leaves);
         a.str(ZR, 10, 0);
@@ -3447,6 +3491,104 @@ mod tests {
         assert_eq!(plan.len(), 1);
         assert!(!plan.regions[0].inv.is_empty(), "`o` is walked on entry");
         assert!(encodes(&ps[1], plan, sites));
+    }
+
+    #[test]
+    fn masks_hold_any_number_of_values() {
+        // (Values whose intervals do not overlap share a register: a
+        // region may promote far more than 32 or 64 of them.)
+        for n in [0usize, 1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 300] {
+            let all = Mask::all(n);
+            assert!((0..n).all(|i| all.has(i)), "{n}");
+            assert!(!all.has(n), "{n}");
+            assert_eq!(all.is_empty(), n == 0);
+            let mut m = Mask::empty(n);
+            assert!(m.is_empty());
+            for i in (0..n).step_by(3) {
+                m.set(i);
+            }
+            let mut both = all.clone();
+            both.and_with(&m);
+            assert_eq!(both, m, "{n}");
+            if n > 0 {
+                let mut cut = all.clone();
+                cut.clear(n - 1);
+                assert!(!cut.has(n - 1) && (0..n - 1).all(|i| cut.has(i)), "{n}");
+            }
+        }
+    }
+
+    /// A loop of `k` statements, each with its own temporaries and a mix
+    /// of the region's ops (bitwise, `%`, a property read, `Math.sqrt`, a
+    /// global), so that its promoted values number several times `k`.
+    fn big_loop(k: usize) -> alloc::string::String {
+        let mut body = alloc::string::String::new();
+        for j in 0..k {
+            body.push_str(&alloc::format!(
+                "t = (s * {j} + i) % 1000003; u = (h ^ (t << 3)) | 0; h = (h + u) | 0; \
+                 s = s + Math.sqrt(t) * o.x - G; "
+            ));
+        }
+        alloc::format!(
+            "let G = 0.5; function f(o, n) {{ let s = 0, h = 7, t = 0, u = 0; \
+             for (let i = 0; i < n; i++) {{ {body} if (s > 1e9) break; }} return s + h; }} \
+             f({{ x: 1 }}, 3);"
+        )
+    }
+
+    #[test]
+    fn large_bodies_plan_and_encode() {
+        // Every size from one statement up to the type table's bound, a
+        // debug build checking every shift and mask on the way.
+        let mut most = 0;
+        for k in [1usize, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56] {
+            let ps = protos(&big_loop(k));
+            let f = ps.iter().find(|p| &*p.name == "f").expect("f");
+            let (plan, sites) = plan_of(f);
+            if plan.is_empty() {
+                continue;
+            }
+            let r = &plan.regions[0];
+            let n = r.promos.len();
+            most = most.max(n);
+            let mut a = A64Assembler::new();
+            let l = a.new_label();
+            assert!(
+                r.defs
+                    .iter()
+                    .all(|d| (n..d.0.len() * 64).all(|i| !d.has(i)))
+            );
+            // The loop's exit stores every carried value it writes.
+            let e = Emitter {
+                r,
+                env: &Env {
+                    labels: &[],
+                    epilogue: l,
+                    thrown: l,
+                    n_regs: f.n_regs,
+                    ops: &f.ops,
+                    backedge: 0,
+                    layout: &super::super::a64_generic::tests::L,
+                },
+                leaves: 0,
+                entry: l,
+                top: l,
+                base: l,
+                fail_entry: l,
+                fail_frame: l,
+                rl: Vec::new(),
+                exits: Vec::new(),
+                recv: Vec::new(),
+                recv_next: 0,
+            };
+            let at_test = r.head + 1;
+            let m = e.flush_at(at_test);
+            for (i, p) in r.promos.iter().enumerate() {
+                assert_eq!(m.has(i), p.carried && p.dirty, "{k}: {p:?}");
+            }
+            assert!(encodes(f, plan, sites), "{k} statements");
+        }
+        assert!(most > 64, "promoted values: {most}");
     }
 
     #[test]

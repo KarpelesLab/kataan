@@ -5258,14 +5258,18 @@ prop_access −1.2%, the rest within ±0.06%).
 keeps in a register (one not live there is stored a Number no op reads),
 so all of a region's leaves share one flush, each reaching it with its
 target in `x17`; a branch out of the loop keeps its exact stores. Before,
-each leave had a stub of up to 26 stores: a loop of 70 `%` statements made
-a 1.1 MB region, past its branches' reach, and the function stayed in the
+each leave had its own stub of stores: a loop of 70 `%` statements made a
+1.1 MB region, past its branches' reach, and the function stayed in the
 interpreter. A bit test whose target is an exit is a `tbz` over a `b`. The
-three entries above were measured before the receiver cache landed; on top
-of it (master 8905eda0, `bench/js` 38.107G), per iteration (qemu): `s +=
-i` 66 → 7, a float recurrence 157 → 12, a shift/xor/add hash 364 → 26, an
-`imul` hash 386 → 38, `s += Math.sqrt(i)` 116 → 18, loop_arith's body 216
-→ 20, nbody_like's `step` 30,493 → 16,435; `bench/js` 38.107G → 26.786G
+masks of promoted values are bitsets: a region promotes far more than 32
+values (those whose intervals do not overlap share a register), and the
+`u32` masks before overflowed (a debug build panicked; a release one
+wrapped, and an exit could leave a live value unstored). The three entries
+above were measured before the receiver cache landed; on top of it (master
+8905eda0, `bench/js` 38.107G), per iteration (qemu): `s += i` 66 → 7, a
+float recurrence 157 → 12, a shift/xor/add hash 364 → 26, an `imul` hash
+386 → 38, `s += Math.sqrt(i)` 116 → 18, loop_arith's body 216 → 20,
+nbody_like's `step` 30,493 → 16,435; `bench/js` 38.107G → 26.786G
 instructions (−29.7%: loop_arith 6.49G → 0.61G, nbody_like 9.01G → 4.79G,
 prop_access 1.90G → 0.81G, array_ops 1.86G → 1.72G, every other program
 within +0.002%). Still open on aarch64: loop nests as one region (x86-64's
