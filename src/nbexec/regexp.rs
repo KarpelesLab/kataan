@@ -1944,21 +1944,7 @@ impl Interp {
         subject: crate::realm::LegacySubject,
         m: &[Option<(usize, usize)>],
     ) {
-        let mut groups: [Option<(usize, usize)>; 9] = [None; 9];
-        for (g, span) in groups.iter_mut().zip(m.iter().skip(1)) {
-            *g = *span;
-        }
-        let whole = m.first().copied().flatten().unwrap_or_default();
-        // `lastParen` is the last group's capture (empty when that group did
-        // not participate), not the last participating one's.
-        let last_paren = if m.len() > 1 {
-            m.last().copied().flatten()
-        } else {
-            None
-        };
-        self.realm
-            .legacy_regexp_mut()
-            .record_subject(subject, whole, groups, last_paren);
+        self.realm.legacy_regexp_mut().record_spans(subject, m);
     }
 
     /// `RegExp.prototype[@@replace](string, replaceValue)`.

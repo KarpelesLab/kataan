@@ -582,6 +582,63 @@ impl Realm {
         }
     }
 
+    /// What a one-step `RegExpBuiltinExec` reads of the RegExp at `handle`
+    /// (`nbexec`'s `regexp_exec_lean`), from one look at its cell: its `g`,
+    /// `y` and `d` flags, its `lastIndex` slot and its compiled program.
+    /// `None` when the cell is no RegExp, its program does not compile, or
+    /// its `lastIndex` has a descriptor of its own (an auxiliary object
+    /// holds it, so the slot is not the property). Until some RegExp is
+    /// given an auxiliary object, none has one (`regexp_special`).
+    #[cfg(feature = "regex")]
+    #[inline]
+    pub(crate) fn regexp_lean_state(&self, handle: Handle) -> Option<RegexpLeanState> {
+        let Some(Cell::RegExp {
+            flags,
+            last_index,
+            compiled,
+            ..
+        }) = self.heap.get_hot(handle)
+        else {
+            return None;
+        };
+        if (self.regexp_special || !rx_plain_on()) && self.regex_aux_last_index_defined(handle) {
+            return None;
+        }
+        let (mut global, mut sticky, mut indices) = (false, false, false);
+        for b in flags.bytes() {
+            match b {
+                b'g' => global = true,
+                b'y' => sticky = true,
+                b'd' => indices = true,
+                _ => {}
+            }
+        }
+        let last_index = *last_index;
+        let cached = compiled.borrow().clone();
+        let re = match cached {
+            Some(re) => re,
+            None => self.regex_compiled(handle)?,
+        };
+        Some(RegexpLeanState {
+            global,
+            sticky,
+            indices,
+            last_index,
+            re,
+        })
+    }
+
+    /// Stores `n` as the `lastIndex` slot of the RegExp at `handle` (as
+    /// [`set_regex_last_index`](Self::set_regex_last_index)), with no write
+    /// barrier: the slot holds a number, never a reference.
+    #[cfg(feature = "regex")]
+    #[inline]
+    pub(crate) fn set_regex_last_index_slot(&mut self, handle: Handle, n: usize) {
+        if let Some(Cell::RegExp { last_index, .. }) = self.heap.get_mut_precise(handle) {
+            *last_index = n;
+        }
+    }
+
     /// `CreateDataProperty(handle, key, value)` for a named key on a fresh
     /// array (or other cell whose named properties live in an auxiliary
     /// object), through `cache` as for an object literal's own properties
@@ -2262,6 +2319,21 @@ fn rx_plain_on() -> bool {
     {
         true
     }
+}
+
+/// See [`Realm::regexp_lean_state`].
+#[cfg(feature = "regex")]
+pub(crate) struct RegexpLeanState {
+    /// The `g` flag.
+    pub(crate) global: bool,
+    /// The `y` flag.
+    pub(crate) sticky: bool,
+    /// The `d` flag.
+    pub(crate) indices: bool,
+    /// The `lastIndex` slot.
+    pub(crate) last_index: usize,
+    /// The compiled program.
+    pub(crate) re: Rc<crate::regex::Regex>,
 }
 
 /// The program slot of `Realm::regexp_literal_memo`.

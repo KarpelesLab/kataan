@@ -165,3 +165,41 @@ const y = /(?<=a)x?/uy; y.lastIndex = 2; console.log(y.exec("aa").index, y.lastI
 "#;
     same_everywhere(source, "2:0 3:0\n\"1a<>a<\\ude00g>a<>a<>\" 3 1\n2 2\n");
 }
+
+/// The legacy static match record (`RegExp.$1`, `lastMatch`, `lastParen`,
+/// the contexts, `input` and its override) after the one-step `exec` /
+/// `test` (which hand their spans to the record in place) and every other
+/// matcher: global, sticky and failing matches, groups that did not
+/// participate, more than nine groups, ASCII and non-ASCII subjects.
+#[test]
+fn legacy_statics_after_one_step_matches() {
+    let source = r#"
+const st = () => [RegExp.$1, RegExp.$2, RegExp.$9, RegExp.lastMatch, RegExp["$&"], RegExp.lastParen, RegExp["$+"], RegExp.leftContext, RegExp.rightContext, RegExp.input, RegExp.$_].join("|");
+const out = [];
+for (let i = 0; i < 30; i++) {
+  const s = "ab word wxrd wo\u00e9rd " + i;
+  const re = /w(o|x)(r)?d/g;
+  let m, k = 0;
+  while ((m = re.exec(s))) k += m[1].length;
+  out.push(k, st());
+  /w(or)d/.test("a word b"); out.push(st());
+  /zz(q)/.test("nothing"); out.push(st());
+  RegExp.input = "set" + i; out.push(st());
+  /(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)?/.exec("xabcdefghijy"); out.push(st());
+  /(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)/.exec("xabcdefghijky"); out.push(st());
+  for (const x of "w1 w22 w333".matchAll(/w(\d)(\d)?/g)) out.push(x.index, st());
+  "q9 q8".replace(/q(\d)/g, "_"); out.push(st());
+  "u-v-w".split(/(-)/); out.push(st());
+  "e\u00e9e".match(/(\u00e9)/); out.push(st());
+  const y = /o(r)/y; y.lastIndex = 3; out.push(y.test("a word"), y.lastIndex, st()); y.lastIndex = 1; out.push(y.test("a word"), y.lastIndex, st());
+  const g = /(o)/g; out.push(g.test("foo"), g.lastIndex, g.test("foo"), g.lastIndex, g.test("foo"), g.lastIndex, st());
+}
+let h = 0; const all = out.join("\n"); for (let i = 0; i < all.length; i++) h = (h * 31 + all.charCodeAt(i)) % 1000000007;
+console.log(out.length, all.length, h);
+console.log(out.slice(0, 30).join("\n"));
+"#;
+    same_everywhere(
+        source,
+        "870 21189 211623608\n2\nx|r||wxrd|wxrd|r|r|ab word | wo\u{e9}rd 0|ab word wxrd wo\u{e9}rd 0|ab word wxrd wo\u{e9}rd 0\nor|||word|word|or|or|a | b|a word b|a word b\nor|||word|word|or|or|a | b|a word b|a word b\nor|||word|word|or|or|a | b|set0|set0\na|b|i|abcdefghij|abcdefghij|||x|y|xabcdefghijy|xabcdefghijy\na|b|i|abcdefghijk|abcdefghijk|k|k|x|y|xabcdefghijky|xabcdefghijky\n0\n1|||w1|w1|||| w22 w333|w1 w22 w333|w1 w22 w333\n3\n2|2||w22|w22|2|2|w1 | w333|w1 w22 w333|w1 w22 w333\n7\n3|3||w33|w33|3|3|w1 w22 |3|w1 w22 w333|w1 w22 w333\n8|||q8|q8|8|8|q9 ||q9 q8|q9 q8\n-|||-|-|-|-|u-v|w|u-v-w|u-v-w\n\u{e9}|||\u{e9}|\u{e9}|\u{e9}|\u{e9}|e|e|e\u{e9}e|e\u{e9}e\ntrue\n5\nr|||or|or|r|r|a w|d|a word|a word\nfalse\n0\nr|||or|or|r|r|a w|d|a word|a word\ntrue\n2\ntrue\n3\nfalse\n0\no|||o|o|o|o|fo||foo|foo\n2\n",
+    );
+}

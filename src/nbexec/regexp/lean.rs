@@ -418,6 +418,24 @@ impl Interp {
         }
     }
 
+    /// [`lean_record`](Self::lean_record) of one match's spans `spans`, for
+    /// a caller with no use for the subject after: the spans are swapped
+    /// into the record (`spans` comes back holding the previous match's).
+    fn lean_record_swap(
+        &mut self,
+        o: NanBox,
+        sub: Subject,
+        spans: &mut Vec<Option<(usize, usize)>>,
+    ) {
+        use crate::realm::LegacySubject;
+        let subject = match sub {
+            Subject::Ascii(rope) => LegacySubject::Ascii(rope),
+            Subject::Memo(rc) => LegacySubject::Units(rc),
+            Subject::Scratch(v) => LegacySubject::Units(self.lean_subject_rc(o, v)),
+        };
+        self.realm.legacy_regexp_mut().swap_spans(subject, spans);
+    }
+
     /// Every match `RegExpBuiltinExec` would make on the pristine RegExp `h`
     /// over `units` for one `@@replace`/`@@match`: for a global RegExp the
     /// whole collection loop (from `lastIndex` 0, which it leaves at 0), else
@@ -732,24 +750,26 @@ impl Interp {
     pub(crate) fn regexp_exec_lean(&mut self, h: Handle, o: NanBox, array: bool) -> Option<NanBox> {
         let raw = o.as_handle()?;
         let sh = Handle::from_raw(raw);
-        if !self.realm.is_string_handle(sh)
-            || !self.realm.typeof_is_string(sh)
-            || self.realm.regex_aux_last_index_defined(h)
-        {
-            return None;
-        }
-        let (global, sticky, indices) = self
-            .realm
-            .regexp_flags(h)
-            .map(|f| (f.contains('g'), f.contains('y'), f.contains('d')))?;
-        let re = self.realm.regex_compiled(h)?;
-        let stateful = global || sticky;
-        let start = if stateful {
-            self.realm.regex_last_index(h)
-        } else {
-            0
+        // (The RegExp's flags, `lastIndex` and program from one look at its
+        // cell; the subject's flat rope from one look at its.)
+        let crate::realm::builtins_fast::RegexpLeanState {
+            global,
+            sticky,
+            indices,
+            last_index,
+            re,
+        } = self.realm.regexp_lean_state(h)?;
+        let sub = match self.realm.flat_plain_string_rope(sh) {
+            Some(rope) if re.matches_bytes() && rope.is_ascii() => Subject::Ascii(rope),
+            _ => {
+                if !self.realm.typeof_is_string(sh) {
+                    return None;
+                }
+                self.lean_subject(o, &re)?
+            }
         };
-        let sub = self.lean_subject(o, &re)?;
+        let stateful = global || sticky;
+        let start = if stateful { last_index } else { 0 };
         let mut spans = core::mem::take(&mut self.lean_spans);
         spans.clear();
         let found = match &sub {
@@ -764,7 +784,7 @@ impl Interp {
         };
         if !found {
             if stateful {
-                self.realm.set_regex_last_index(h, 0);
+                self.realm.set_regex_last_index_slot(h, 0);
             }
             self.lean_subject_done(sub);
             self.lean_spans = spans;
@@ -776,7 +796,7 @@ impl Interp {
         }
         let (index, end) = spans[0].unwrap_or_default();
         if stateful {
-            self.realm.set_regex_last_index(h, end);
+            self.realm.set_regex_last_index_slot(h, end);
         }
         let result = if array {
             let (elems, groups) = match &sub {
@@ -836,7 +856,7 @@ impl Interp {
         } else {
             NanBox::boolean(true)
         };
-        self.lean_record(o, sub, &spans);
+        self.lean_record_swap(o, sub, &mut spans);
         self.lean_spans = spans;
         Some(result)
     }

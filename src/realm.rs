@@ -1282,22 +1282,20 @@ pub const GC_EXTERNAL_MIN: usize = 32 << 20;
 /// `RegExp.leftContext`/`` $` ``, `RegExp.rightContext`/`$'`, `RegExp.$1`..`$9`).
 ///
 /// The state is stored **lazily**: the subject's UTF-16 units (shared, so
-/// recording costs one refcount bump) plus the match and capture index ranges.
-/// The accessors are what materialize WTF-8 bytes, and they are almost never
-/// read — whereas *every* successful match records state, so materializing the
-/// subject, both contexts and nine groups eagerly made a global match quadratic
-/// in the subject length.
+/// recording costs one refcount bump) plus the match's spans, as the matcher
+/// left them. The accessors are what materialize WTF-8 bytes, and they are
+/// almost never read — whereas *every* successful match records state, so
+/// materializing the subject, both contexts and nine groups eagerly made a
+/// global match quadratic in the subject length.
 #[derive(Default, Clone)]
 pub struct LegacyRegExpState {
     /// The last subject matched against.
     subject: LegacySubject,
-    /// The whole match's `[start, end)` unit range within `subject`.
-    whole: (usize, usize),
-    /// `[start, end)` for capture groups 1..=9; `None` for an absent group.
-    groups: [Option<(usize, usize)>; 9],
-    /// The last capture group's span (`RegExp.lastParen` / `$+`), `None` when
-    /// there is none or it did not participate.
-    last_paren: Option<(usize, usize)>,
+    /// The last match's `[start, end)` unit ranges within `subject`: the
+    /// whole match, then each capture group (`None` for one that did not
+    /// participate). Empty before any match. A one-step `exec` hands its
+    /// buffer over in place of a copy ([`Self::swap_spans`]).
+    spans: alloc::vec::Vec<Option<(usize, usize)>>,
     /// An explicit `RegExp.input = …` assignment, which overrides the recorded
     /// subject for the `input`/`$_` accessor only.
     input_override: Option<alloc::vec::Vec<u8>>,
@@ -1332,23 +1330,34 @@ impl LegacySubject {
 }
 
 impl LegacyRegExpState {
-    /// Records a successful match: the subject (shared) and the index ranges.
-    /// O(1) — no string is built here.
-    ///
-    /// `last_paren` is the last capture group's span (`None` with no groups
-    /// or when that group did not participate).
-    pub fn record_subject(
+    /// Records a successful match: the subject (shared) and the match's
+    /// spans `m` (the whole match, then each group). O(1) in the subject —
+    /// no string is built here.
+    pub fn record_spans(&mut self, subject: LegacySubject, m: &[Option<(usize, usize)>]) {
+        self.subject = subject;
+        self.spans.clear();
+        self.spans.extend_from_slice(m);
+        self.input_override = None;
+    }
+
+    /// [`record_spans`](Self::record_spans) of the spans in `spans`, which
+    /// are swapped with the record's own buffer instead of copied: `spans`
+    /// comes back holding the previous match's (for its holder to reuse).
+    pub fn swap_spans(
         &mut self,
         subject: LegacySubject,
-        whole: (usize, usize),
-        groups: [Option<(usize, usize)>; 9],
-        last_paren: Option<(usize, usize)>,
+        spans: &mut alloc::vec::Vec<Option<(usize, usize)>>,
     ) {
         self.subject = subject;
-        self.whole = whole;
-        self.groups = groups;
-        self.last_paren = last_paren;
-        self.input_override = None;
+        core::mem::swap(&mut self.spans, spans);
+        if self.input_override.is_some() {
+            self.input_override = None;
+        }
+    }
+
+    /// The whole match's span (`(0, 0)` before any match).
+    fn whole(&self) -> (usize, usize) {
+        self.spans.first().copied().flatten().unwrap_or_default()
     }
 
     /// WTF-8 bytes for a unit range of the subject, clamped to its length.
@@ -1384,34 +1393,41 @@ impl LegacyRegExpState {
     /// `RegExp.lastMatch` / `$&`.
     #[must_use]
     pub fn last_match(&self) -> alloc::vec::Vec<u8> {
-        self.slice(self.whole.0, self.whole.1)
+        let (a, b) = self.whole();
+        self.slice(a, b)
     }
 
     /// `RegExp.lastParen` / `$+` — the last group's capture (empty when it
-    /// did not participate).
+    /// did not participate, or with no groups), not the last participating
+    /// one's.
     #[must_use]
     pub fn last_paren(&self) -> alloc::vec::Vec<u8> {
-        self.last_paren
-            .map_or_else(alloc::vec::Vec::new, |(a, b)| self.slice(a, b))
+        match self.spans.as_slice() {
+            [_, .., Some((a, b))] => self.slice(*a, *b),
+            _ => alloc::vec::Vec::new(),
+        }
     }
 
     /// `RegExp.leftContext` / `` $` `` — the subject before the match.
     #[must_use]
     pub fn left_context(&self) -> alloc::vec::Vec<u8> {
-        self.slice(0, self.whole.0)
+        self.slice(0, self.whole().0)
     }
 
     /// `RegExp.rightContext` / `$'` — the subject after the match.
     #[must_use]
     pub fn right_context(&self) -> alloc::vec::Vec<u8> {
-        self.slice(self.whole.1, self.subject.len())
+        self.slice(self.whole().1, self.subject.len())
     }
 
     /// `RegExp.$n` for `n` in 1..=9; an absent group (or out-of-range `n`) is empty.
     #[must_use]
     pub fn paren(&self, n: usize) -> alloc::vec::Vec<u8> {
-        self.groups
-            .get(n.wrapping_sub(1))
+        if !(1..=9).contains(&n) {
+            return alloc::vec::Vec::new();
+        }
+        self.spans
+            .get(n)
             .copied()
             .flatten()
             .map_or_else(alloc::vec::Vec::new, |(a, b)| self.slice(a, b))
