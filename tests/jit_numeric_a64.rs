@@ -412,10 +412,6 @@ out(mixedExit(10), mixedExit(4000));
 
 /// A `Math.f(…)` call whose receiver register switches between `Math` and another object mid-loop.
 #[test]
-#[cfg_attr(
-    target_arch = "x86_64",
-    ignore = "x86-64 numeric tier: an entry-proved `Math.f` outlives its receiver register's write in the loop"
-)]
 fn math_receiver() {
     let source = r#"
 const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
