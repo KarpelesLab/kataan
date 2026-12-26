@@ -1253,11 +1253,12 @@ fn advance_string_index<T: Unit>(units: &[T], s: usize, unicode: bool) -> usize 
     s + 1
 }
 
-/// Whether unit index `s` is the start of a character — false only for the low
-/// half of a surrogate pair. Used in `u` mode, where a match may not begin inside
-/// a pair.
+/// Whether unit index `s` is the start of a character or the end of the
+/// subject — false only for the low half of a surrogate pair. Used in `u`
+/// mode, where a match may not begin inside a pair.
 fn is_char_boundary<T: Unit>(units: &[T], s: usize) -> bool {
     s == 0
+        || s >= units.len()
         || !(0xDC00..=0xDFFF).contains(&units[s].u())
         || !(0xD800..=0xDBFF).contains(&units[s - 1].u())
 }

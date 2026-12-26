@@ -1671,3 +1671,21 @@ fn prefix_scan_word_lanes() {
         }
     }
 }
+
+/// Under `u` a lookbehind literal that ends the subject names the end as the
+/// next candidate start, a character boundary (that check indexed one past
+/// the subject and panicked).
+#[test]
+fn lookbehind_literal_ending_the_subject_under_u() {
+    let r = re("(?<=a)[^a]*", "u");
+    let units: alloc::vec::Vec<u16> = "xaa".encode_utf16().collect();
+    assert_eq!(r.find_in_u16(&units, 0), Some((2, 2)));
+    assert_eq!(r.find_in_u16(&units, 3), Some((3, 3)));
+    let units: alloc::vec::Vec<u16> = alloc::vec![0x31, 0x61, 0x61, 0xDE00, 0x67, 0x61, 0x61];
+    assert_eq!(r.find_in_u16(&units, 6), Some((6, 6)));
+    assert_eq!(r.find_in_u16(&units, 7), Some((7, 7)));
+    assert_eq!(
+        re("(?<=a)x?", "uy").find_in_u16(&units[..3], 3),
+        Some((3, 3))
+    );
+}

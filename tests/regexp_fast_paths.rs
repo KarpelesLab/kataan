@@ -152,3 +152,16 @@ console.log("w\u00e9rd w\u00e9rd".match(/w\u00e9rd/g).join('|'));
         "1,2,3,4\n4\nTypeError\n1 2\naBc,abc,ABC 2 null\n50 true abf\nw\u{e9}rd|w\u{e9}rd\n",
     );
 }
+
+/// Under `u`, a lookbehind literal that ends the subject: the next candidate
+/// is the subject's end (whose character-boundary check used to read one
+/// past the subject and abort the process from compiled code).
+#[test]
+fn lookbehind_literal_ending_the_subject() {
+    let source = r#"
+console.log([..."xaa".matchAll(/(?<=a)[^a]*/gu)].map(m => m.index + ':' + m[0].length).join(' '));
+console.log(JSON.stringify("1aa\uDE00gaa".replace(/(?<=a)[^a]*/gu, '<$&>')), /(?<=ab)c?/u.exec("zab").index, "ab".split(/(?<=b)/u).length);
+const y = /(?<=a)x?/uy; y.lastIndex = 2; console.log(y.exec("aa").index, y.lastIndex);
+"#;
+    same_everywhere(source, "2:0 3:0\n\"1a<>a<\\ude00g>a<>a<>\" 3 1\n2 2\n");
+}
