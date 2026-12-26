@@ -211,6 +211,14 @@ pub(crate) struct Helpers {
     /// fills its site and publishes a plain array's iteration
     /// (`iter_fast::can_open`) to the inline `SpreadInto`.
     pub call_spread: u64,
+    /// `jit_helper_super_call(ctx, regs, n_regs, op, site, _) -> 0 |
+    /// throw`: a `super(…)` as the interpreter makes it, which first points
+    /// its site at the super constructor (`Sites::supers`).
+    pub super_call: u64,
+    /// `jit_helper_ident_op(ctx, regs, n_regs, op, site, _) -> 0 | throw`:
+    /// a `SuperCtor` or `InitFields` as the interpreter runs it, which then
+    /// fills the site's identity memo (`Sites::idents`).
+    pub ident_op: u64,
 }
 
 /// The heap layout the inline property read walks (every offset from the
@@ -407,6 +415,17 @@ pub(crate) struct Sites {
     /// array's iteration to an inlined spread's inline test (`SpreadInto`).
     /// No native sequence enters its ways.
     pub spreads: Vec<core::cell::UnsafeCell<super::CallSite>>,
+    /// Per `SuperCallArgs`, in op order: the call site its slow path
+    /// (`jit_helper_super_call`) points at the super constructor and an
+    /// inlined `super(…)`'s guard reads the construct record of
+    /// (`jit_construct_info` fills it). No native sequence enters its ways.
+    pub supers: Vec<core::cell::UnsafeCell<super::CallSite>>,
+    /// Per `SuperCtor` and `InitFields`, in op order: the call site whose
+    /// identity memo (`call_seq::IdentMemo`) its slow path
+    /// (`jit_helper_ident_op`) fills: the super constructor of a function
+    /// value, or that a constructor's fields initializer does nothing, at a
+    /// prototype epoch.
+    pub idents: Vec<core::cell::UnsafeCell<super::CallSite>>,
 }
 
 impl Sites {
@@ -520,6 +539,16 @@ impl Sites {
             spreads: ops
                 .iter()
                 .filter(|op| matches!(op, Op::CallSpreadPlain { .. }))
+                .map(|_| core::cell::UnsafeCell::new(super::CallSite::new()))
+                .collect(),
+            supers: ops
+                .iter()
+                .filter(|op| matches!(op, Op::SuperCallArgs { .. }))
+                .map(|_| core::cell::UnsafeCell::new(super::CallSite::new()))
+                .collect(),
+            idents: ops
+                .iter()
+                .filter(|op| matches!(op, Op::SuperCtor { .. } | Op::InitFields { .. }))
                 .map(|_| core::cell::UnsafeCell::new(super::CallSite::new()))
                 .collect(),
             globals: (0..g)
@@ -1022,6 +1051,8 @@ pub(crate) fn compile_with(
     let mut next_cmethod = 0usize;
     let mut next_wmethod = 0usize;
     let mut next_spread = 0usize;
+    let mut next_super = 0usize;
+    let mut next_ident = 0usize;
     // Each literal site's word in `sites.lits`, by pc.
     let lit_word: Vec<Option<usize>> = {
         let mut k = 0;
@@ -1885,9 +1916,19 @@ pub(crate) fn compile_with(
                 // (A construct's: its op's call site, by op order.)
                 let ctor = match g.src {
                     super::a64_inline::Src::Construct(_) => {
-                        let k = ops.get(..g.call)?.iter().filter(|o| call_op(o)).count();
+                        // (A `super(…)`'s: its own, `Sites::supers`.)
+                        let before = ops.get(..g.call)?.iter();
+                        let site = if g.sup.is_some() {
+                            let k = before
+                                .filter(|o| matches!(o, Op::SuperCallArgs { .. }))
+                                .count();
+                            sites.supers.get(k)?.get() as u64
+                        } else {
+                            let k = before.filter(|o| call_op(o)).count();
+                            sites.calls.get(k)?.get() as u64
+                        };
                         Some(super::a64_inline::Ctor {
-                            site: sites.calls.get(k)?.get() as u64,
+                            site,
                             info: h.construct_info,
                             fresh: inl_fresh.get(gi).copied().flatten(),
                         })
@@ -2549,6 +2590,76 @@ pub(crate) fn compile_with(
                 a.mov_imm(10, false_bits);
                 a.str(10, REGS, slot(ok));
                 a.bind(fin);
+            }
+            // GetSuperConstructor of a function value seen before at this
+            // prototype epoch, or a constructor whose fields initializer
+            // does nothing: the site's identity memo, as on x86-64 (the
+            // value it recorded; nothing to do); else the interpreter's op
+            // through the helper that refills it.
+            Op::SuperCtor { f: key, .. } | Op::InitFields { ctor: key, .. } => {
+                use super::call_seq::{IDENT_STAMP, IDENT_VALUE};
+                let site = sites.idents.get(next_ident)?.get() as u64;
+                next_ident += 1;
+                let key_off = core::mem::offset_of!(super::call_seq::CallSite, ident)
+                    + core::mem::offset_of!(super::call_seq::IdentMemo, key);
+                let slow = a.new_label();
+                let done = a.new_label();
+                a.ldr(9, REGS, slot(key));
+                a.mov_wide(11, site);
+                a.ldr(10, 11, key_off as i64);
+                a.cmp(9, 10);
+                a.b_cond(Cond::Ne, slow);
+                a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+                a.ldr(10, 10, 0);
+                a.ldr(12, 11, i64::from(IDENT_STAMP));
+                a.cmp(10, 12);
+                a.b_cond(Cond::Ne, slow);
+                if let Op::SuperCtor { dst, .. } = *op {
+                    a.ldr(10, 11, i64::from(IDENT_VALUE));
+                    a.str(10, REGS, slot(dst));
+                }
+                a.b(done);
+                a.bind(slow);
+                a.mov(0, CTX);
+                a.mov(1, REGS);
+                a.mov_imm(2, n_regs as u64);
+                a.mov_wide(3, core::ptr::from_ref(op) as u64);
+                a.mov_wide(4, site);
+                a.mov_imm(5, 0);
+                a.call_abs(h.ident_op);
+                a.cbnz(0, thrown);
+                a.bind(done);
+            }
+            // A `super(…)` with its arguments in registers: the
+            // interpreter's, through the helper that first points its site
+            // at the super constructor (as on x86-64), whose construct
+            // record an inlined `super(…)`'s guard then reads.
+            Op::SuperCallArgs { .. } => {
+                let site = sites.supers.get(next_super)?.get() as u64;
+                next_super += 1;
+                // (Once the site holds a way, the interpreter's op alone:
+                // the helper's refill costs more than the op.)
+                let fill = a.new_label();
+                let done = a.new_label();
+                let t_key = core::mem::offset_of!(super::call_seq::CallSite, targets)
+                    + core::mem::offset_of!(super::call_seq::CallTarget, key);
+                a.mov_wide(11, site);
+                a.ldr(10, 11, t_key as i64);
+                a.mov_imm(12, super::CallSite::EMPTY);
+                a.cmp(10, 12);
+                a.b_cond(Cond::Eq, fill);
+                exec_op(&mut a, pc);
+                a.b(done);
+                a.bind(fill);
+                a.mov(0, CTX);
+                a.mov(1, REGS);
+                a.mov_imm(2, n_regs as u64);
+                a.mov_wide(3, core::ptr::from_ref(op) as u64);
+                a.mov_wide(4, site);
+                a.mov_imm(5, 0);
+                a.call_abs(h.super_call);
+                a.cbnz(0, thrown);
+                a.bind(done);
             }
             // A call with spread arguments: the interpreter's, through the
             // helper that publishes a plain array's iteration first (as on
@@ -4443,7 +4554,7 @@ fn emit_native_call(
             let derived = a.new_label();
             let made = a.new_label();
             a.ldr(9, REGS, slot(callee));
-            super::a64_obj::emit_construct_record(a, site, None, (Some(derived), leaf));
+            super::a64_obj::emit_construct_record(a, (site, None), None, (Some(derived), leaf));
             super::a64_obj::emit_alloc_object(a, l, leaf);
             a.b(made);
             a.bind(derived);
@@ -4892,6 +5003,8 @@ impl super::JitProto {
             site_fill: helpers.site_fill as usize as u64,
             tail_call: helpers.tail_call as usize as u64,
             call_spread: helpers.call_spread as usize as u64,
+            super_call: helpers.super_call as usize as u64,
+            ident_op: helpers.super_ctor as usize as u64,
         };
         let jl = super::compute_jit_layout();
         let (heap_ptr, heap_len) = (jl.props.heap_ptr, jl.props.heap_len);
@@ -5085,6 +5198,8 @@ pub(super) mod tests {
         site_fill: 0x2_d000,
         tail_call: 0x3_0000,
         call_spread: 0x3_1000,
+        super_call: 0x3_2000,
+        ident_op: 0x3_3000,
     };
 
     pub(in crate::jit) const L: Layout = Layout {

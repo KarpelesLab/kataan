@@ -74,8 +74,9 @@
 //! Which sites a body inlines here ([`site_ok`], [`callee_ok`]): method
 //! calls, calls of a value, of a method read before their arguments and of
 //! a computed key's, with spread arguments, property reads and writes of
-//! getters and setters (inherited, or the receiver's own), and `new` of a
-//! base constructor, at up to three levels. Every
+//! getters and setters (inherited, or the receiver's own), and `new` and
+//! `super(…)` of constructors (a derived class's of the one shape
+//! `inline::construct_ok` takes), at up to three levels. Every
 //! other site keeps its call. `KATAAN_JIT_A64INL=0` turns inlining off
 //! here.
 
@@ -104,8 +105,10 @@ pub(super) fn enabled() -> bool {
 /// spread arguments (`f(...a)`, which it splits into the spread into
 /// registers, `Op::SpreadInto`, and the plain call of them, its guard's
 /// fallback a `CallWithMethod`), a property read or write that calls an
-/// inherited getter or setter, and `new` of a base constructor (not a
-/// derived class's, whose `super(…)` this backend does not inline).
+/// inherited getter or setter, and `new` and `super(…)` with their
+/// arguments in registers (`Op::SuperCallArgs`) of a constructor — a
+/// derived one's of the one shape `inline::construct_ok` takes, whose
+/// `this` starts unbound and which its own `super(…)` binds.
 #[must_use]
 pub(super) fn site_ok(op: &Op) -> bool {
     matches!(
@@ -119,6 +122,7 @@ pub(super) fn site_ok(op: &Op) -> bool {
             | Op::SetProp { .. }
             | Op::SetPropStrict { .. }
             | Op::Construct { .. }
+            | Op::SuperCallArgs { .. }
     )
 }
 
@@ -144,10 +148,10 @@ pub(super) fn filter<'a>(
     if !site_ok(op) {
         return Vec::new();
     }
-    let construct = matches!(op, Op::Construct { .. });
+    let construct = matches!(op, Op::Construct { .. } | Op::SuperCallArgs { .. });
     cands
         .into_iter()
-        .filter(|c| callee_ok(c.proto) && !(construct && c.proto.derived))
+        .filter(|c| callee_ok(c.proto) && (construct || !c.proto.derived))
         .map(|mut c| {
             let proto = c.proto;
             let nested = core::mem::take(&mut c.nested);
@@ -261,9 +265,12 @@ pub(crate) enum Src {
     /// `Sites::accessors` entry, which its slow path fills): the receiver
     /// register.
     Accessor(Reg),
-    /// `new` of the constructor register's value (also its `new.target`):
-    /// the site's `jit_construct_info` reports the function whose body
-    /// runs and makes the `this` the construct starts with.
+    /// `new` of the constructor register's value (also its `new.target`),
+    /// or a `super(…)` of it (its `new.target` the op's, see
+    /// [`Guard::sup`]): the site's construct record or its
+    /// `jit_construct_info` reports the function whose body runs and makes
+    /// the `this` the construct starts with (a derived constructor's
+    /// unbound).
     Construct(Reg),
 }
 
@@ -291,6 +298,15 @@ pub(crate) struct Guard {
     pub share: Option<Share>,
     /// A [`Src::Accessor`] guard's call is a write (it calls a setter).
     pub setter: bool,
+    /// A [`Src::Construct`] guard's call is a `super(…)`
+    /// (`Op::SuperCallArgs`): its `new.target` register, and the caller's
+    /// `this` register its result binds (which must be unbound).
+    pub sup: Option<(Reg, Reg)>,
+    /// A [`Src::Construct`] guard's inlined constructor is a derived one:
+    /// its body's own `super(…)` binds the `this` the guard leaves unbound.
+    /// (Its function, `key`'s, fixes that: a record that names it says the
+    /// same.)
+    pub derived: bool,
 }
 
 /// A polymorphic site's ways (`Op::InlineGuard::poly`), whose guards run in
@@ -449,8 +465,18 @@ impl Plan {
                         {
                             Src::Accessor(callee)
                         }
-                        Op::Construct { ctor, .. } if *ctor == callee => Src::Construct(callee),
+                        Op::Construct { ctor, .. } | Op::SuperCallArgs { ctor, .. }
+                            if *ctor == callee =>
+                        {
+                            Src::Construct(callee)
+                        }
                         _ => return None,
+                    };
+                    let sup = match ops.get(call)? {
+                        Op::SuperCallArgs {
+                            new_target, this, ..
+                        } => Some((*new_target, *this)),
+                        _ => None,
                     };
                     let g = u32::try_from(guards.len()).ok()?;
                     guard_at[pc] = Some(g);
@@ -477,6 +503,8 @@ impl Plan {
                             ops.get(call),
                             Some(Op::SetProp { .. } | Op::SetPropStrict { .. })
                         ),
+                        sup,
+                        derived: false,
                     });
                     open.push((g, pc + 2));
                 }
@@ -491,6 +519,19 @@ impl Plan {
         }
         if !open.is_empty() {
             return None;
+        }
+        // (A construct whose body binds its `this` by a `super(…)` of its
+        // own is a derived constructor's.)
+        for (gi, g) in guards.iter_mut().enumerate() {
+            let this = match ops.get(g.pc) {
+                Some(Op::InlineGuard { caps, n_caps, .. }) if *n_caps > 0 => caps + n_caps - 1,
+                _ => continue,
+            };
+            g.derived = matches!(g.src, Src::Construct(_))
+                && ops.iter().enumerate().any(|(pc, o)| {
+                    region[pc] == u32::try_from(gi).ok()
+                        && matches!(o, Op::SuperCallArgs { this: t, .. } if *t == this)
+                });
         }
         let max_argc = guards.iter().map(|g| g.args.len()).max().unwrap_or(0);
         let levels = guards.iter().map(|g| g.level).max().unwrap_or(0);
@@ -531,7 +572,7 @@ impl Plan {
                     Src::Method(..) | Src::Accessor(_) => 32,
                     // (Its `this` is made each time: the proof covers the
                     // record's checks and the limits, `emit_guard`.)
-                    Src::Construct(_) if super::a64_obj::enabled() => 16,
+                    Src::Construct(_) if super::a64_obj::enabled() && g.sup.is_none() => 16,
                     Src::Construct(_) => return None,
                 };
                 if !g.in_loop || n == MAX_PROOFS || at + bytes > base + budget || !proofs_enabled()
@@ -728,6 +769,15 @@ pub(crate) fn emit_guard(
     let later = g.share == Some(Share::Later) && poly.is_some();
     let first = g.share == Some(Share::First) && poly.is_some();
     let early = if first { a.new_label() } else { fail };
+    // A `super(…)`'s `this` must be unbound (else the call op runs the
+    // super constructor and throws). (A polymorphic site's first way that
+    // misses here leaves no callee for the later ways: `early`.)
+    if let Some((_, t)) = g.sup {
+        a.ldr(10, REGS, slot(t));
+        a.mov_imm(11, NanBox::tdz().to_bits());
+        a.cmp(10, 11);
+        a.b_cond(Cond::Ne, early);
+    }
     if let (true, Some(ps)) = (later, poly) {
         a.ldr(10, FP, ps.key);
         a.mov_wide(11, key);
@@ -758,14 +808,19 @@ pub(crate) fn emit_guard(
             if let (Src::Construct(_), Some(Ctor { site, fresh, .. })) = (g.src, ctor) {
                 // (A construct's proof covers its record's checks, made
                 // with no Rust code run since: `this` is allocated afresh,
-                // its prototype read where compiled code may store it.)
-                a.mov_wide(13, site);
-                super::a64_obj::emit_record_proto(a, full);
-                super::a64_obj::emit_alloc_object(a, l, full);
-                if let Some(f) = fresh {
-                    super::a64_obj::emit_note_fresh(a, f);
+                // its prototype read where compiled code may store it — or,
+                // for a derived constructor's record, left unbound.)
+                if g.derived {
+                    a.mov_imm(13, NanBox::tdz().to_bits());
+                } else {
+                    a.mov_wide(13, site);
+                    super::a64_obj::emit_record_proto(a, full);
+                    super::a64_obj::emit_alloc_object(a, l, full);
+                    if let Some(f) = fresh {
+                        super::a64_obj::emit_note_fresh(a, f);
+                    }
+                    a.mov(13, 0);
                 }
-                a.mov(13, 0);
             }
             a.ldr(12, FP, p.caps);
             a.b(proven);
@@ -802,18 +857,32 @@ pub(crate) fn emit_guard(
         //    reports, with its captures, and the `this` it made, in x13.)
         let identified = a.new_label();
         if let (Src::Construct(c), Some(Ctor { site, info, fresh })) = (g.src, ctor) {
+            // (A `super(…)`'s `new.target` is its own register's.)
+            let nt = g.sup.map(|(nt, _)| nt);
             if super::a64_obj::enabled() {
                 // The site's construct record, for this very constructor
-                // (its own key): `this` allocated inline (`a64_obj`), and
-                // the guard proved by the record (`x8` = 1).
+                // (its own key): `this` allocated inline (`a64_obj`) — a
+                // derived constructor's left unbound — and the guard
+                // proved by the record (`x8` = 1).
                 let leaf = a.new_label();
+                let derived = a.new_label();
+                let made = a.new_label();
                 a.ldr(9, REGS, slot(c));
-                super::a64_obj::emit_construct_record(a, site, Some(key), (None, leaf));
+                super::a64_obj::emit_construct_record(
+                    a,
+                    (site, nt),
+                    Some(key),
+                    (g.derived.then_some(derived), leaf),
+                );
                 super::a64_obj::emit_alloc_object(a, l, leaf);
                 if let Some(f) = fresh {
                     super::a64_obj::emit_note_fresh(a, f);
                 }
                 a.mov(13, 0);
+                a.b(made);
+                a.bind(derived);
+                a.mov_imm(13, NanBox::tdz().to_bits());
+                a.bind(made);
                 super::a64_obj::emit_record_caps(a, site);
                 a.ldr(9, REGS, slot(c));
                 a.mov_imm(8, 1);
@@ -823,7 +892,10 @@ pub(crate) fn emit_guard(
             a.sub_imm(SP, SP, 16);
             a.mov(0, CTX);
             a.ldr(1, REGS, slot(c));
-            a.mov(2, 1);
+            match nt {
+                Some(r) => a.ldr(2, REGS, slot(r)),
+                None => a.mov(2, 1),
+            }
             a.mov_sp(3, SP);
             a.mov_wide(4, site);
             a.call_abs(info);
@@ -1126,12 +1198,12 @@ pub(crate) fn emit_stub(
     a.ldr(11, 12, i64::from(l.vm_mark));
     a.str(11, 10, 16);
     // (A construct's count carries its mark, and `new.target` follows: the
-    // constructor.)
+    // constructor, or a `super(…)`'s own.)
     match g.src {
         Src::Construct(c) => {
             a.mov_imm(11, g.args.len() as u64 | super::call_seq::HDR_CONSTRUCT);
             a.str(11, 10, 24);
-            a.ldr(11, REGS, slot(c));
+            a.ldr(11, REGS, slot(g.sup.map_or(c, |(nt, _)| nt)));
         }
         _ => {
             a.mov_imm(11, g.args.len() as u64);
@@ -1247,11 +1319,16 @@ impl super::JitProto {
         // (Each op's call site and inline cache, by op order.)
         let (mut call_at, mut cache_at) =
             (alloc::vec![None; bc.len()], alloc::vec![None; bc.len()]);
-        let (mut nc, mut nk) = (0, 0);
+        let mut super_at = alloc::vec![None; bc.len()];
+        let (mut nc, mut nk, mut ns) = (0, 0, 0);
         for (pc, op) in bc.iter().enumerate() {
             if super::a64_generic::call_op(op) {
                 call_at[pc] = Some(nc);
                 nc += 1;
+            }
+            if matches!(op, Op::SuperCallArgs { .. }) {
+                super_at[pc] = Some(ns);
+                ns += 1;
             }
             if super::a64_generic::cache_op(op) {
                 cache_at[pc] = Some(nk);
@@ -1259,11 +1336,20 @@ impl super::JitProto {
             }
         }
         let site_keys = |pc: usize| -> Vec<u64> {
+            // (A `super(…)`'s site: the ways its slow path points at the
+            // super constructor, `Sites::supers`.)
             let mut k = call_at
                 .get(pc)
                 .copied()
                 .flatten()
                 .and_then(|i| a.calls.get(i))
+                .or_else(|| {
+                    super_at
+                        .get(pc)
+                        .copied()
+                        .flatten()
+                        .and_then(|i| a.supers.get(i))
+                })
                 .map(keys)
                 .unwrap_or_default();
             if let Some((_, c)) = a
@@ -1306,7 +1392,8 @@ impl super::JitProto {
                 Op::CallMethod { .. }
                 | Op::CallValue { .. }
                 | Op::CallWithMethod { .. }
-                | Op::Construct { .. } => site_keys(pc),
+                | Op::Construct { .. }
+                | Op::SuperCallArgs { .. } => site_keys(pc),
                 Op::GetProp { .. } | Op::SetProp { .. } | Op::SetPropStrict { .. } => {
                     let mut k = site_keys(pc);
                     // (What its inline cache's slow path noted.)

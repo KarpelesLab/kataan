@@ -5367,6 +5367,34 @@ its adds, one kept in an old array while it grows, `Object.prototype`
 gaining a setter and then a read-only property for a key the literals
 add).
 
+**aarch64 inlined derived constructors (2026-12-26)** (§2.1): `new` of a
+derived class and its `super(…)` (`Op::SuperCallArgs`) are inlined on
+aarch64 as on x86-64 (`a64_inline`, of the one shape
+`inline::construct_ok` takes): the derived constructor's guard finds its
+construct record's `derived` and leaves `this` unbound; a `super(…)`'s
+guard requires its `this` unbound, identifies the super constructor by the
+record of the op's own call site (`Sites::supers`, which
+`jit_helper_super_call` points at the super constructor and
+`jit_construct_info` records with that `new.target`) and allocates `this`
+there; its materialized header carries the construct mark and the op's
+`new.target`; the splice binds the caller's `this` after its leave.
+GetSuperConstructor and a fields initializer that does nothing
+(`Op::SuperCtor`, `Op::InitFields`) are their sites' identity memos inline
+(`call_seq::IdentMemo`, filled by `jit_helper_ident_op`); a derived body's
+call sites report the super constructor to a caller inlining it
+(`JitProto::a64_call_hints`). Per iteration (qemu, against 5f166e91): `s
++= new B(i).x` of `class B extends A` (`super(x)`, one field each) 6,156 →
+1,271 (4,119 with the inline objects alone). `bench/js` after this entry
+and the five before it (qemu, against 5f166e91; on a build two small guard
+fixes before this commit; method_calls re-measured on this commit: within
+0.001%): 24.928G → 19.961G (−19.9%: method_calls 6.429G → 1.981G, −69.2%;
+richards_like 2.192G → 1.689G, −23.0%; json −0.7%; prop_access −0.2%;
+nbody_like −0.1%; the rest within +0.03%), 19.966G after the inline
+objects alone. New fixture `derived.cjs` (two and three levels of classes,
+`new.target` seen by the base, fields on the derived class, a throwing
+base, the parent swapped mid-loop, a derived constructor that returns its
+own object, collections during the loop).
+
 **aarch64 numeric tier: loop regions (2026-12-26)** (§2.1): the aarch64
 baseline body gets the numeric tier's loop regions
 (`src/jit/a64_numtier.rs`). An innermost loop whose ops are all

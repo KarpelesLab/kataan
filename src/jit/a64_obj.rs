@@ -71,8 +71,10 @@ fn fast(field: usize) -> i64 {
 }
 
 /// With `x9` the constructor value of a `new` whose `new.target` it is
-/// (`new C(…)`): when the call site `site`'s construct record holds it at
-/// the current prototype epoch, with `key` (if given) its own callee key,
+/// (`new C(…)`; or, `nt` given, of a `super(…)` whose `new.target` is that
+/// register's value): when the call site `site`'s construct record holds
+/// them at the current prototype epoch, with `key` (if given) its own
+/// callee key,
 /// for a base constructor whose `new.target.prototype` is still the
 /// recorded object (checked where it lives, for an ordinary function's
 /// writable `prototype`): `x1` = that prototype's raw handle, `x15` = the
@@ -81,7 +83,7 @@ fn fast(field: usize) -> i64 {
 /// `miss`. Clobbers `x2`, `x3`, `x10`, `x11`, `x13`.
 pub(super) fn emit_construct_record(
     a: &mut A64Assembler,
-    site: u64,
+    (site, nt): (u64, Option<crate::nbvm::Reg>),
     key: Option<u64>,
     (derived, miss): (Option<Label>, Label),
 ) {
@@ -92,7 +94,13 @@ pub(super) fn emit_construct_record(
     a.cmp(9, 10);
     a.b_cond(Cond::Ne, miss);
     a.ldr(10, 13, fast(offset_of!(F, nt)));
-    a.cmp(9, 10);
+    match nt {
+        Some(r) => {
+            a.ldr(11, super::a64_generic::REGS, super::a64_generic::slot(r));
+            a.cmp(11, 10);
+        }
+        None => a.cmp(9, 10),
+    }
     a.b_cond(Cond::Ne, miss);
     a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
     a.ldr(10, 10, 0);

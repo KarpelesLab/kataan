@@ -10,7 +10,8 @@
 //! stop holding in the middle of an inlined body, generators and async
 //! functions as callers, callees from another realm, calls inlined two
 //! and three levels deep, the objects compiled code allocates and grows
-//! inline (`objects.cjs`, `literals.cjs`), proper tail calls (`tailcalls.cjs`; and
+//! inline (`objects.cjs`, `literals.cjs`), `new` of derived classes and
+//! their `super(…)` (`derived.cjs`), proper tail calls (`tailcalls.cjs`; and
 //! `ptc.cjs`, deep enough to overflow any stack that keeps their frames,
 //! recorded from the interpreter: Node has no proper tail calls),
 //! accessors a receiver owns (`ownacc.cjs`) and calls with spread
@@ -139,6 +140,11 @@ fn inline_literals_match_node() {
 }
 
 #[test]
+fn derived_constructors_match_node() {
+    check("derived.cjs");
+}
+
+#[test]
 fn tail_calls_match_node() {
     check("tailcalls.cjs");
 }
@@ -175,6 +181,11 @@ fn hot_callers_inline() {
         ("closures.cjs", &["run6"][..]),
         ("newtarget.cjs", &["run", "protos"][..]),
         ("nested.cjs", &["vecs", "run", "outer"][..]),
+        ("objects.cjs", &["pairs", "getters", "lists"][..]),
+        ("literals.cjs", &["kinds"][..]),
+        ("derived.cjs", &["levels", "fields", "lists"][..]),
+        ("ownacc.cjs", &["literal", "defined"][..]),
+        ("spread.cjs", &["plain", "lengths"][..]),
     ] {
         let (_, stderr, code) = run(name, "1", &[("KATAAN_JIT_LOG", "1")]);
         assert_eq!(code, Some(0), "{name}: {stderr}");

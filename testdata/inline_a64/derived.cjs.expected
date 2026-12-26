@@ -1,0 +1,7 @@
+levels 75023893 xyztruetrue;xyztruetrue;xyztruetrue;xyztruetrue;xyztruetrue;
+target U0;U1000;U2000;U3000;U4000;
+fields 37522500 x,f1,f2,after 5000
+throwing 12487435 bad 13true;bad 1013true;bad 2013true;bad 3013true;bad 4013true;
+swapped p1:00;p1:10000;p1:20000;p2:25001;p2:30001;p2:40001;
+returns -2500
+lists 25018890 50
