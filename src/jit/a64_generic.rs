@@ -735,7 +735,21 @@ pub(crate) fn compile(
     let fi_base: i32 = if has_memo { 80 } else { 48 };
     let n_forin = sites.forin.sites.len();
     let fi_memo = |site: usize| super::a64_forin::Memo::at(i64::from(fi_base), site);
-    let frame: i32 = fi_base + super::a64_forin::Memo::BYTES as i32 * n_forin as i32;
+    // Then the receiver cache's ways (`a64_recv`), each key emptied
+    // likewise.
+    let rc_base = fi_base + super::a64_forin::Memo::BYTES as i32 * n_forin as i32;
+    let rc = if super::a64_recv::enabled() {
+        super::a64_recv::plan(ops, entries, i64::from(rc_base))
+    } else {
+        super::a64_recv::Plan::default()
+    };
+    let rc_keys: Vec<i64> = (0..rc.ways)
+        .map(|w| i64::from(rc_base) + 16 * w as i64)
+        .collect();
+    let frame: i32 = rc_base + 16 * rc.ways as i32;
+    for &k in &rc_keys {
+        a.clear_after_calls(Some(k));
+    }
     if has_memo {
         a.clear_after_calls(Some(super::a64_coll::MEMO_RECV));
     }
@@ -753,6 +767,9 @@ pub(crate) fn compile(
         }
         for s in 0..n_forin {
             a.str(super::a64::ZR, FP, fi_memo(s).obj);
+        }
+        for &k in &rc_keys {
+            a.str(super::a64::ZR, FP, k);
         }
         a.mov(CTX, 0);
         a.mov(REGS, 1);
@@ -1062,14 +1079,17 @@ pub(crate) fn compile(
     // `x12` = the element count and `x13` = the first element's address of
     // the plain array whose slot is `x14`, else (not an array, or one with
     // side state) to `miss`. Clobbers `x10`.
-    let array = |a: &mut A64Assembler, miss: Label| {
-        let on_heap = a.new_label();
-        let have = a.new_label();
+    let array_family = |a: &mut A64Assembler, miss: Label| {
         a.ldrb(10, 14, i64::from(l.off_cell_tag));
         a.cmp_imm(10, i64::from(l.cell_array_disc));
         a.b_cond(Cond::Ne, miss);
         a.ldrb(10, 14, i64::from(l.off_arr_side));
         a.cbnz(10, miss);
+    };
+    // (`array` past its family checks.)
+    let array_elems = |a: &mut A64Assembler| {
+        let on_heap = a.new_label();
+        let have = a.new_label();
         a.ldrb(12, 14, i64::from(l.off_arr_inline_len));
         a.cmp_imm(12, i64::from(crate::cell::ARRAY_ON_HEAP));
         a.b_cond(Cond::Eq, on_heap);
@@ -1080,35 +1100,62 @@ pub(crate) fn compile(
         a.ldr(13, 14, i64::from(l.off_arr_ptr));
         a.bind(have);
     };
+    let array = |a: &mut A64Assembler, miss: Label| {
+        array_family(a, miss);
+        array_elems(a);
+    };
+    // The walk of the receiver in `x9` and the array family's checks
+    // (else to `not_arr`, `miss` for no heap handle), through the receiver
+    // cache's way (`a64_recv`), then `array`'s element count and address.
+    let array_site = |a: &mut A64Assembler,
+                      way: Option<super::a64_recv::Site>,
+                      (miss, not_arr): (Label, Label)| {
+        super::a64_recv::emit(a, way, &mut |a: &mut A64Assembler| {
+            walk(a, miss);
+            array_family(a, not_arr);
+        });
+        array_elems(a);
+    };
     // `x15` = the address of the value slot the property cache at `cache`
     // names on the object whose handle is in `x9` (an ordinary, shaped, not
     // host-exotic object of the cached shape; for a `store`, also none of
     // the flags that keep stores out of line and no primitive wrapper),
     // else to `miss`. `x14` = its arena slot. Clobbers `x10..x13`.
-    let prop_slot = |a: &mut A64Assembler, cache: u64, store: bool, miss: Label| {
+    let prop_slot = |a: &mut A64Assembler,
+                     cache: u64,
+                     store: bool,
+                     miss: Label,
+                     way: Option<super::a64_recv::Site>| {
         let spill = a.new_label();
         let far = a.new_label();
         let have = a.new_label();
-        walk(a, miss);
-        a.ldrb(10, 14, i64::from(l.off_cell_tag));
-        a.cmp_imm(10, i64::from(l.cell_object_disc));
-        a.b_cond(Cond::Ne, miss);
-        if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
-            a.ldrb(10, 14, i64::from(l.off_od_tag));
-            a.cmp_imm(10, i64::from(l.obj_shaped_disc));
+        // (The walk and the object family's checks, or a way of the
+        // receiver cache that holds them: `a64_recv`.)
+        super::a64_recv::emit(a, way, &mut |a: &mut A64Assembler| {
+            walk(a, miss);
+            a.ldrb(10, 14, i64::from(l.off_cell_tag));
+            a.cmp_imm(10, i64::from(l.cell_object_disc));
             a.b_cond(Cond::Ne, miss);
-        }
-        a.ldrb(10, 14, i64::from(l.off_jit_flags));
-        if store {
-            a.mov_imm(11, u64::from(l.no_inline_store));
-            a.tst(10, 11);
-            a.b_cond(Cond::Ne, miss);
-        } else {
+            if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
+                a.ldrb(10, 14, i64::from(l.off_od_tag));
+                a.cmp_imm(10, i64::from(l.obj_shaped_disc));
+                a.b_cond(Cond::Ne, miss);
+            }
+            if store && way.is_none() {
+                return;
+            }
+            a.ldrb(10, 14, i64::from(l.off_jit_flags));
             a.tbnz(
                 10,
                 crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
                 miss,
             );
+        });
+        if store {
+            a.ldrb(10, 14, i64::from(l.off_jit_flags));
+            a.mov_imm(11, u64::from(l.no_inline_store));
+            a.tst(10, 11);
+            a.b_cond(Cond::Ne, miss);
         }
         a.ldr(10, 14, i64::from(l.off_shape));
         a.mov_imm(11, cache);
@@ -1917,7 +1964,7 @@ pub(crate) fn compile(
                     miss
                 };
                 a.ldr(9, REGS, slot(obj));
-                prop_slot(&mut a, cache, false, ways);
+                prop_slot(&mut a, cache, false, ways, rc.site(pc));
                 a.ldr(0, 15, 0);
                 a.b(got);
                 if ways != miss {
@@ -1993,7 +2040,7 @@ pub(crate) fn compile(
                     a.b_cond(Cond::Eq, miss);
                     a.mov(8, 9);
                     a.ldr(9, REGS, slot(obj));
-                    prop_slot(&mut a, cache, true, miss);
+                    prop_slot(&mut a, cache, true, miss, rc.site(pc));
                     a.str(8, 15, 0);
                     a.b(done);
                 }
@@ -2905,8 +2952,11 @@ pub(crate) fn compile(
                 }
                 let not_arr = a.new_label();
                 a.ldr(9, REGS, slot(obj));
-                walk(&mut a, miss);
-                array(&mut a, if l.typed.is_some() { not_arr } else { miss });
+                array_site(
+                    &mut a,
+                    rc.site(pc),
+                    (miss, if l.typed.is_some() { not_arr } else { miss }),
+                );
                 a.ldr(10, REGS, slot(key));
                 a.and(11, 10, QNAN_R);
                 a.cmp(11, QNAN_R);
@@ -2961,8 +3011,11 @@ pub(crate) fn compile(
                 let old = crate::gc::OLD_AGE;
                 let not_arr = a.new_label();
                 a.ldr(9, REGS, slot(obj));
-                walk(&mut a, miss);
-                array(&mut a, if l.typed.is_some() { not_arr } else { miss });
+                array_site(
+                    &mut a,
+                    rc.site(pc),
+                    (miss, if l.typed.is_some() { not_arr } else { miss }),
+                );
                 // The barrier (x0..x3 scratch; x12/x13/x14 kept).
                 a.ldr(8, REGS, slot(src));
                 a.mov_imm(0, NanBox::handle(0).to_bits());
@@ -3043,8 +3096,7 @@ pub(crate) fn compile(
                 let not_array = a.new_label();
                 let got = a.new_label();
                 a.ldr(9, REGS, slot(arr));
-                walk(&mut a, miss);
-                array(&mut a, not_array);
+                array_site(&mut a, rc.site(pc), (miss, not_array));
                 a.bind(got);
                 a.scvtf(0, 12);
                 a.str_d(0, REGS, slot(dst));

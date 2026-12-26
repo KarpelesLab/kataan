@@ -1,0 +1,430 @@
+//! The aarch64 baseline body's **receiver cache**, the core of the x86-64
+//! tier's (`super::recv_cache`): property and element sites that keep the
+//! heap slot address of their receiver in a frame word for a later site on
+//! the same object, so that one skips the arena walk (handle check, bounds,
+//! the stride multiply) and the receiver family's tag checks.
+//!
+//! A *way* is two frame words: the bitwise NOT of the receiver's bits (the
+//! key) and the address of its heap slot as a full walk and the family's
+//! checks proved it. The prologue and every call (`blr`,
+//! `A64Assembler::clear_after_calls`) empty every key, and only Rust code,
+//! behind a call, can allocate into the arena's growth, collect, move or
+//! free a heap slot, or change what the family checks test (an object
+//! turning into a dictionary or host-exotic one, an array gaining side-table
+//! state). So a key equal to the NOT of a register's value names the same
+//! object, walked and checked with no Rust code run since: its slot address
+//! and its family still hold. The emptied key, `0`, is the NOT of
+//! `u64::MAX`, no value's bits. A key that differs just walks again and
+//! refills the way.
+//!
+//! Soundness does not depend on the plan ([`plan`]), which only decides
+//! where a way is worth its instructions: a site *checks* its way first
+//! when an earlier site on the same register (and family) may have filled
+//! it with no call between them on their fast paths (following the op
+//! stream: a branch target ends what is known, but a loop header keeps the
+//! receivers its loop's sites walk when the loop's fast paths make no call
+//! and nothing in it writes their registers), and a site fills its way
+//! after its walk when a later site's check may read it (a checking site
+//! refills it on its own miss).
+//!
+//! The ways are per family ([`Family`]): a way filled by an object site
+//! proves an ordinary shaped object without the host-exotic flag, one
+//! filled by an element site a `Cell::Array` without side-table state, and
+//! a site only reads the ways of its own family.
+//!
+//! What x86-64's has on top (not here): ways that survive a call when the
+//! arena did not move (`recv_cache::survivors`), ways whose sites all
+//! compile in one layout and so skip the shape compare
+//! (`recv_cache::shape_ways`), the stride prediction of a walk register
+//! (`recv_cache::walk_regs`), the speculative loops' `known` sites, and the
+//! ways of binding cells, truthiness tests and inlined calls' guards.
+
+use super::a64::{A64Assembler, Cond, FP};
+use crate::nbvm::{Op, Reg};
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// Whether the aarch64 body uses the receiver cache
+/// (`KATAAN_JIT_A64RECV=0` turns it off; read once per process).
+pub(super) fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64RECV").is_none_or(|v| v != "0"))
+}
+
+/// At most this many ways per body (each one store after every call).
+pub(super) const MAX_WAYS: usize = 8;
+
+/// What a way's fill proved of its receiver beyond the walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Family {
+    /// An ordinary shaped object without the host-exotic flag (a property
+    /// site: `GetProp`, `GetMethod`, `SetProp`).
+    Obj,
+    /// A `Cell::Array` without side-table state (an element site: `GetKey`,
+    /// `SetKey`, `ArrayLen`).
+    Arr,
+}
+
+/// How one site uses the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Site {
+    /// Its way's key word (`fp`-relative); the slot address is the next
+    /// word.
+    pub(super) key: i64,
+    /// Compare the receiver with the way's key first (a hit skips the walk
+    /// and the family's checks).
+    pub(super) check: bool,
+    /// Record the walked receiver in the way (a later site checks it).
+    pub(super) fill: bool,
+}
+
+/// A body's plan: how many ways it uses and each op's site.
+#[derive(Default)]
+pub(super) struct Plan {
+    pub(super) ways: usize,
+    pub(super) sites: Vec<Option<Site>>,
+}
+
+impl Plan {
+    /// Op `pc`'s site, if it uses the cache.
+    pub(super) fn site(&self, pc: usize) -> Option<Site> {
+        self.sites.get(pc).copied().flatten()
+    }
+}
+
+/// The receiver register and family of a site whose fast path walks it.
+fn site_recv(op: &Op) -> Option<(Reg, Family)> {
+    match *op {
+        Op::GetProp { obj, .. }
+        | Op::GetMethod { obj, .. }
+        | Op::SetProp { obj, .. }
+        | Op::SetPropStrict { obj, .. } => Some((obj, Family::Obj)),
+        Op::GetKey { obj, .. } | Op::SetKey { obj, .. } | Op::SetKeyStrict { obj, .. } => {
+            Some((obj, Family::Arr))
+        }
+        Op::ArrayLen { arr, .. } => Some((arr, Family::Arr)),
+        _ => None,
+    }
+}
+
+/// Whether `op`'s fast path makes no call (its slow path may: the plan is
+/// a guess of the profit, every hit is checked).
+fn calm(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::LoadConst { .. }
+            | Op::Move { .. }
+            | Op::Jump { .. }
+            | Op::GetProp { .. }
+            | Op::GetMethod { .. }
+            | Op::SetProp { .. }
+            | Op::SetPropStrict { .. }
+            | Op::GetKey { .. }
+            | Op::SetKey { .. }
+            | Op::SetKeyStrict { .. }
+            | Op::ArrayLen { .. }
+            | Op::CellGet { .. }
+            | Op::CellSet { .. }
+            | Op::CheckTdz { .. }
+            | Op::RequireObjectCoercible { .. }
+            | Op::Lt { .. }
+            | Op::Compare { .. }
+            | Op::StrictEq { .. }
+            | Op::StrEqConst { .. }
+            | Op::Add { .. }
+            | Op::AddValue { .. }
+            | Op::Sub { .. }
+            | Op::Mul { .. }
+            | Op::Div { .. }
+            | Op::Mod { .. }
+            | Op::Neg { .. }
+            | Op::PlainPrims { .. }
+            | Op::LoadGlobal { .. }
+            | Op::StoreGlobal { .. }
+            | Op::NewBox { .. }
+            | Op::Step { .. }
+            | Op::ToNumeric { .. }
+            | Op::ValueBin { .. }
+    )
+}
+
+/// [`calm`] for op `pc` of `ops`, where a `JumpIfFalse` is calm when its
+/// condition is the boolean the op right before it made (any other value's
+/// `ToBoolean` is a helper call).
+fn calm_at(ops: &[Op], pc: usize) -> bool {
+    match ops[pc] {
+        Op::JumpIfFalse { cond, .. } => pc.checked_sub(1).is_some_and(|p| {
+            matches!(ops[p],
+                Op::Lt { dst, .. }
+                | Op::Compare { dst, .. }
+                | Op::StrictEq { dst, .. }
+                | Op::StrEqConst { dst, .. }
+                | Op::Not { dst, .. }
+                | Op::ArrayLen { dst, .. } if dst == cond)
+        }),
+        ref op => calm(op),
+    }
+}
+
+/// Whether `op` may write register `r`: the destination of the ops that
+/// write only that, nothing for a store or a test, else (conservatively)
+/// every register it names.
+fn writes(op: &Op, r: Reg) -> bool {
+    match *op {
+        Op::LoadConst { dst, .. }
+        | Op::Move { dst, .. }
+        | Op::GetProp { dst, .. }
+        | Op::GetMethod { dst, .. }
+        | Op::GetKey { dst, .. }
+        | Op::ArrayLen { dst, .. }
+        | Op::CellGet { dst, .. }
+        | Op::Lt { dst, .. }
+        | Op::Compare { dst, .. }
+        | Op::StrictEq { dst, .. }
+        | Op::StrEqConst { dst, .. }
+        | Op::Add { dst, .. }
+        | Op::AddValue { dst, .. }
+        | Op::Sub { dst, .. }
+        | Op::Mul { dst, .. }
+        | Op::Div { dst, .. }
+        | Op::Mod { dst, .. }
+        | Op::Neg { dst, .. }
+        | Op::Not { dst, .. }
+        | Op::PlainPrims { dst, .. }
+        | Op::LoadGlobal { dst, .. }
+        | Op::Step { dst, .. }
+        | Op::ToNumeric { dst, .. }
+        | Op::ValueBin { dst, .. }
+        | Op::NewBox { dst } => dst == r,
+        Op::Jump { .. }
+        | Op::JumpIfFalse { .. }
+        | Op::SetProp { .. }
+        | Op::SetPropStrict { .. }
+        | Op::SetKey { .. }
+        | Op::SetKeyStrict { .. }
+        | Op::CellSet { .. }
+        | Op::CheckTdz { .. }
+        | Op::StoreGlobal { .. }
+        | Op::RequireObjectCoercible { .. } => false,
+        _ => {
+            let hit = core::cell::Cell::new(false);
+            crate::bytecode::op_for_each_reg(op, &|x| hit.set(hit.get() || x == r));
+            hit.get()
+        }
+    }
+}
+
+/// Plans the ways of a body of `ops` whose ways start at `[fp + base]`
+/// (see the module docs); `entries` are its entries besides pc `0` and its
+/// branch targets.
+pub(super) fn plan(ops: &[Op], entries: &[usize], base: i64) -> Plan {
+    let n = ops.len();
+    let mut target = vec![false; n + 1];
+    let mut loop_end: Vec<Option<usize>> = vec![None; n + 1];
+    for (pc, op) in ops.iter().enumerate() {
+        match *op {
+            Op::Jump { target: t }
+            | Op::JumpIfFalse { target: t, .. }
+            | Op::PushHandler { target: t, .. } => {
+                if let Some(x) = target.get_mut(t) {
+                    *x = true;
+                }
+                if t <= pc && !matches!(op, Op::PushHandler { .. }) {
+                    loop_end[t] = Some(loop_end[t].map_or(pc, |e: usize| e.max(pc)));
+                }
+            }
+            _ => {}
+        }
+    }
+    for &e in entries {
+        if let Some(x) = target.get_mut(e) {
+            *x = true;
+        }
+    }
+    let mut check = vec![false; n];
+    // Whether a site's fill is some later check's (a checking site
+    // refills on its own miss path anyway).
+    let mut needed = vec![false; n];
+    // What is known: a receiver and the site that walked it (`None`: the
+    // loop's own sites, carried round its back-edge).
+    let mut known: Vec<((Reg, Family), Option<usize>)> = Vec::new();
+    for (pc, op) in ops.iter().enumerate() {
+        if target[pc] {
+            known.clear();
+            // A loop header whose loop's fast paths make no call: what its
+            // sites walk on registers the loop never writes.
+            if let Some(end) = loop_end[pc]
+                && (pc..=end).all(|q| calm_at(ops, q))
+            {
+                for o in &ops[pc..=end] {
+                    if let Some((r, f)) = site_recv(o)
+                        && !ops[pc..=end].iter().any(|w| writes(w, r))
+                        && !known.iter().any(|k| k.0 == (r, f))
+                    {
+                        known.push(((r, f), None));
+                    }
+                }
+            }
+        }
+        if let Some(rf) = site_recv(op) {
+            match known.iter().find(|k| k.0 == rf) {
+                Some(&(_, filler)) => {
+                    check[pc] = true;
+                    if let Some(p) = filler {
+                        needed[p] = true;
+                    }
+                }
+                None => known.push((rf, Some(pc))),
+            }
+        }
+        if calm_at(ops, pc) {
+            known.retain(|&((r, _), _)| !writes(op, r));
+        } else {
+            known.clear();
+        }
+    }
+    // The receivers some site checks, the most checked first.
+    let mut counts: Vec<((Reg, Family), usize)> = Vec::new();
+    for (pc, op) in ops.iter().enumerate() {
+        if let (true, Some(rf)) = (check[pc], site_recv(op)) {
+            match counts.iter_mut().find(|(x, _)| *x == rf) {
+                Some((_, c)) => *c += 1,
+                None => counts.push((rf, 1)),
+            }
+        }
+    }
+    counts.sort_by_key(|c| core::cmp::Reverse(c.1));
+    counts.truncate(MAX_WAYS);
+    let sites = ops
+        .iter()
+        .enumerate()
+        .map(|(pc, op)| {
+            let rf = site_recv(op)?;
+            let way = counts.iter().position(|(x, _)| *x == rf)?;
+            Some(Site {
+                key: base + 16 * way as i64,
+                check: check[pc],
+                fill: check[pc] || needed[pc],
+            })
+        })
+        .collect();
+    Plan {
+        ways: counts.len(),
+        sites,
+    }
+}
+
+/// With the receiver's bits in `x9`: `x14` = its heap slot, of the site's
+/// family. Through the site's way when it checks and its key is the
+/// receiver's, else by `walk_checks` (the walk and the family's checks,
+/// which leave on their own labels), after which the way is filled.
+/// Clobbers what `walk_checks` does and `x10`, `x11`.
+pub(super) fn emit(
+    a: &mut A64Assembler,
+    site: Option<Site>,
+    walk_checks: &mut dyn FnMut(&mut A64Assembler),
+) {
+    let Some(s) = site else {
+        walk_checks(a);
+        return;
+    };
+    let walked = a.new_label();
+    if s.check {
+        let walk = a.new_label();
+        a.ldr(10, FP, s.key);
+        a.mvn(11, 9);
+        a.cmp(10, 11);
+        a.b_cond(Cond::Ne, walk);
+        a.ldr(14, FP, s.key + 8);
+        a.b(walked);
+        a.bind(walk);
+    }
+    walk_checks(a);
+    if s.fill {
+        a.mvn(11, 9);
+        a.str(11, FP, s.key);
+        a.str(14, FP, s.key + 8);
+    }
+    a.bind(walked);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nanbox::NanBox;
+
+    fn get(dst: Reg, obj: Reg, key: &str) -> Op {
+        Op::GetProp {
+            dst,
+            obj,
+            key: key.into(),
+        }
+    }
+
+    #[test]
+    fn a_second_read_of_one_object_checks() {
+        let ops = [get(1, 0, "x"), get(2, 0, "y"), Op::Return { src: 2 }];
+        let p = plan(&ops, &[], 64);
+        assert_eq!(p.ways, 1);
+        assert_eq!(
+            p.site(0),
+            Some(Site {
+                key: 64,
+                check: false,
+                fill: true,
+            })
+        );
+        assert_eq!(
+            p.site(1),
+            Some(Site {
+                key: 64,
+                check: true,
+                fill: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_write_or_a_call_ends_what_is_known() {
+        let ops = [
+            get(1, 0, "x"),
+            Op::LoadConst {
+                dst: 0,
+                value: NanBox::undefined(),
+            },
+            get(2, 0, "y"),
+            Op::Return { src: 2 },
+        ];
+        let p = plan(&ops, &[], 64);
+        assert_eq!(p.ways, 0);
+        assert_eq!(p.site(2), None);
+    }
+
+    #[test]
+    fn a_calm_loop_carries_its_receivers() {
+        let ops = [
+            get(1, 0, "x"),
+            get(2, 0, "y"),
+            Op::Lt { dst: 3, a: 1, b: 2 },
+            Op::JumpIfFalse { cond: 3, target: 0 },
+            Op::Return { src: 2 },
+        ];
+        let p = plan(&ops, &[], 64);
+        assert_eq!(
+            p.site(0),
+            Some(Site {
+                key: 64,
+                check: true,
+                fill: true,
+            })
+        );
+        assert_eq!(
+            p.site(1),
+            Some(Site {
+                key: 64,
+                check: true,
+                fill: true,
+            })
+        );
+    }
+}

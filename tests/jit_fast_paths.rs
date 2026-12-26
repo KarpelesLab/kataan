@@ -2,10 +2,11 @@
 //! closure creation, array `push`/`pop`/`shift`/elements/`length`, `Map`/`Set`
 //! and string methods, `Math` functions, the array higher-order and static
 //! built-ins, `for-in` loops (their key lists, `o[k]`, `hasOwnProperty` and
-//! `hasOwnProperty.call`) (the aarch64 baseline body's inline paths, and the
-//! x86-64 tier's): each program prints what node prints, under the interpreter
-//! (`KATAAN_JIT=0`), the default tiering, an eager JIT, an eager JIT taking
-//! forced deoptimization exits, and with frequent verified collections.
+//! `hasOwnProperty.call`), the receiver cache (the aarch64 baseline body's
+//! inline paths, and the x86-64 tier's): each program prints what node
+//! prints, under the interpreter (`KATAAN_JIT=0`), the default tiering, an
+//! eager JIT, an eager JIT taking forced deoptimization exits, and with
+//! frequent verified collections.
 //! Every program warms its fast path first, then hits the cases that must
 //! leave it (polymorphic and primitive receivers, methods redefined or
 //! shadowed mid-loop, accessors, holes, out-of-bounds reads, frozen arrays,
@@ -1809,5 +1810,62 @@ log.push(ex, th);
 console.log(log.join('|'));
 "#;
     let want = "a1b1,x1inh0,p1q1r1;a1b2,x5,p1q2r3|ayYcyYpkyY|true:true,true:true,|Pa:true,Pb:true,|Pa:true,Pb:true,|true:true,true:true,||truetrue,truetrue,truetrue,CaCa,CaCa,truetrue,truetrue,ownaowna,ownaowna,truetrue,truetrue,|truefalse,truetrue,f1afalse,f1btrue,truefalse,truetrue,|b11/m11n11/011111/011111/011///|TypeErrorTypeError\n";
+    same_everywhere(source, want);
+}
+
+/// The receiver cache (a property or element site taking the heap slot an
+/// earlier site on the same object walked): one object read and written
+/// several times per call, its shape changing between calls (a key
+/// deleted, frozen, an accessor defined, a getter that writes its
+/// receiver); one register holding an object, an array, a typed array, a
+/// string, a proxy and an array with a named property; an array grown and
+/// shrunk between reads of its length and elements, then given a named
+/// property and an index accessor; objects of one key set in other
+/// layouts, a null-prototype one, the register replaced mid-iteration; a
+/// getter that changes its receiver's layout between two reads.
+#[test]
+fn receiver_cache() {
+    let source = r#"
+const log = [];
+// One object read and written several times per call, its shape changing between calls (and within one, by the body).
+function rw(o) { let s = o.x + (o.y | 0); o.x = s % 9973; s += o.x * 2 + (o.z === undefined ? 0 : o.z); return s + (o.y | 0); }
+const shapes = [{ x: 1, y: 2 }, { y: 2, x: 1 }, { x: 1, y: 2, z: 3 }, Object.create({ y: 5 }, { x: { value: 1, writable: true } })];
+let a1 = 0;
+for (let i = 0; i < 3000; i++) {
+  const o = shapes[i & 3];
+  if (i === 1000) delete shapes[0].y;
+  if (i === 1500) { shapes[1].z = 7; Object.freeze(shapes[1]); }
+  if (i === 2000) Object.defineProperty(shapes[2], 'y', { get() { return 100; } });
+  if (i === 2500) shapes[3] = { x: 1, get y() { this.x = 50; return 2; } };
+  a1 = (a1 + rw(o)) % 1000003;
+}
+log.push(a1, JSON.stringify(shapes));
+// A register that holds an object, then an array, a typed array, a string, a proxy: the property and element sites on it.
+function mix(v) { let s = ''; s += v.length; s += v[0]; s += v.length; s += v.k; s += v[1]; s += v.k; return s; }
+const vals = [[1, 2], { length: 9, 0: 'z', k: 'K' }, new Uint8Array([3, 4]), 'st', new Proxy([5, 6], {}), Object.assign([7, 8], { k: 'ak' })];
+let a2 = '';
+for (let i = 0; i < 1200; i++) { const s = mix(vals[i % 6]); if (i >= 1194) a2 += s + ','; }
+log.push(a2);
+// An array grown and shrunk between reads of its length and elements; a named property added (side state) mid-run.
+function grow(arr, n) { let s = 0; for (let i = 0; i < n; i++) { s += arr.length; arr.push(i); s += arr[arr.length - 1] + arr.length; if (arr.length > 5) { arr.pop(); arr.pop(); } s += arr[0]; } return s; }
+const ga = [1];
+let a3 = 0;
+for (let r = 0; r < 300; r++) { if (r === 150) ga.extra = 'e'; if (r === 200) Object.defineProperty(ga, 0, { get() { return 42; }, configurable: true }); a3 += grow(ga, 10); }
+log.push(a3, ga.length, ga[0]);
+// A loop over objects of one key set whose layouts differ, and an object replaced in the loop's register mid-iteration.
+function walk(list) { let s = 0; for (let i = 0; i < list.length; i++) { let o = list[i]; s += o.a + o.b; if (o.a === 3) o = { a: 100, b: 200 }; s += o.a * o.b; } return s; }
+const list = [{ a: 1, b: 2 }, { b: 2, a: 3 }, { a: 5, b: 6, c: 7 }, Object.assign(Object.create(null), { a: 8, b: 9 })];
+let a4 = 0;
+for (let r = 0; r < 500; r++) a4 += walk(list);
+log.push(a4);
+// A getter that changes its receiver's layout between two reads of the same object.
+const g = { v: 1, get w() { delete this.v; this.v = 2; this.u = 3; return 10; } };
+function gr(o) { return o.v + o.w + o.v + (o.u || 0); }
+let a5 = 0;
+for (let r = 0; r < 400; r++) { a5 += gr(r % 2 ? g : { v: 5, w: 6 }); }
+log.push(a5);
+console.log(log.join('|'));
+"#;
+    let want = "496254|[{\"x\":501},{\"y\":2,\"x\":751,\"z\":7},{\"x\":6055,\"y\":100,\"z\":3},{\"x\":50,\"y\":2}]|212undefined2undefined,9z9KundefinedK,232undefined4undefined,2s2undefinedtundefined,252undefined6undefined,272ak8ak,|87484|5|42|10070000|6599\n";
     same_everywhere(source, want);
 }
