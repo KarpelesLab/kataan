@@ -5567,6 +5567,25 @@ iterations 149 → 33; `bench/js` 23.235G → 22.799G instructions (−1.9%:
 objects_alloc 509M → 72M, its object sunk into a 1-in-1,024 arm, the
 rest within +0.02%: nbody_like +0.019%, loop_arith +0.011%, planning).
 
+**aarch64 numeric tier: `Math.f` with its method read first (2026-12-26)**
+(§2.1): `GetMethod` is a region op (its site's monomorphic hit, else an
+own data property its method site's chain cache records for the receiver's
+layout, which its helper fills for a method read so, as the baseline's
+read finds it), and a `CallWithMethod` of a `Math` function is computed in
+place (`Math.max(a.m, 0.5)`, `Math.min(a, Math.max(b, x))`,
+`Math.round(o.v)`) when the method read is the very built-in the call
+site's helper last served (its identity memo, the baseline's check) and
+every argument is a Number, anything else a leave; an `imul` / `clz32` so
+called keeps integers in general registers as the `CallMethod` form does.
+A receiver read from a global binding the region does not write (`Math`, a
+global object: every write of its register a read of that binding, not
+carried) is walked on entry as an invariant register is (`Src::Global`):
+its sites' slot addresses are frame words and its
+`RequireObjectCoercible`s emit nothing. Per iteration (qemu, collector
+excluded): `s += Math.max(o.m, 0.5) + Math.min(o.x, i)` 403 → 62;
+`bench/js` 22.799G → 22.799G instructions (within +0.006%: no loop there
+reads a `Math` method first).
+
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
 Four O(subject) costs on matches that should be O(1) are fixed: the scan retried

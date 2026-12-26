@@ -784,3 +784,50 @@ out(gs, calls);
 "#;
     same_everywhere(source, want);
 }
+
+/// `Math.f(…)` whose method is read before its arguments (`Math.max(a.m, 0.5)`, nested calls, `imul` and `clz32` of property reads): the method replaced mid-loop, a getter argument that replaces it between the read and the call, a string argument, NaN and `-0`, `Math` through another binding, a user object with methods of the same names, and a top-level loop.
+#[test]
+fn math_got() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+const pts = []; for (let i = 0; i < 64; i++) pts.push({ x: i * 0.75 - 20, y: (i * 37) % 11 - 5, m: (i % 7) * 0.25 });
+function clamp(n) { let s = 0; for (let k = 0; k < n; k++) { const p = pts[k & 63]; s += Math.max(p.m, 0.5) + Math.min(p.x, Math.max(p.y, -2)) + Math.abs(p.x - p.y); } return s; }
+out(clamp(10), clamp(5000));
+function rounds(n) { let s = 0; for (let k = 0; k < n; k++) { const p = pts[k & 63]; s += Math.round(p.x / 3) + Math.floor(p.y / 2) + Math.ceil(p.m) + Math.trunc(-p.x) + Math.sqrt(Math.abs(p.y)); } return s; }
+out(rounds(5000));
+function ints(n) { let h = 7; for (let k = 0; k < n; k++) { const p = pts[k & 63]; h = Math.imul(h ^ (p.y | 0), 16777619) + Math.clz32(p.x | 0) | 0; } return h; }
+out(ints(5000));
+function swapped(n) { const orig = Math.max; let s = 0; for (let k = 0; k < n; k++) { const p = pts[k & 63]; s += Math.max(p.m, 0.5); if (k === 2000) Math.max = (a, b) => a - b; if (k === 3000) Math.max = orig; } Math.max = orig; return s; }
+out(swapped(5000));
+function getterArg(n) { const orig = Math.min; let flips = 0; const o = { get g() { if (++flips === 1500) Math.min = (a, b) => 100; return 3; } }; let s = 0; for (let k = 0; k < n; k++) { s += Math.min(k & 7, 5) + (k === 1000 ? Math.min(o.g, 1) : 0); } const r = [s, Math.min(1, 2)]; Math.min = orig; return r; }
+out(getterArg(4000));
+function getterOnly(n) { const orig = Math.max; let calls = 0; const o = { get g() { calls++; if (calls === 1200) Math.max = () => -1; return calls & 3; } }; let s = 0; for (let k = 0; k < n; k++) s += Math.max(o.g, 1); Math.max = orig; return [s, calls]; }
+out(getterOnly(3000));
+function strArg(n) { let s = 0; const vals = [1.5, 2, '3', 4.25]; for (let k = 0; k < n; k++) s += Math.max(vals[k & 3], 0.5) * 2; return s; }
+out(strArg(4000));
+function nanArgs(n) { let s = 0, nan = 0; for (let k = 0; k < n; k++) { const v = Math.max(k % 5 === 0 ? NaN : k, -0); if (v !== v) nan++; else s += v; } return [s, nan, Object.is(Math.max(-0, 0), 0), Object.is(Math.min(0, -0), -0)]; }
+out(nanArgs(4000));
+const M = Math;
+function otherRecv(n) { let s = 0; for (let k = 0; k < n; k++) { const p = pts[k & 63]; s += M.max(p.x, p.y) + M.min(p.m, 1); } return s; }
+out(otherRecv(4000));
+function fakeMath(n) { const fm = { max: (a, b) => a * b, abs: (x) => -x }; let s = 0; for (let k = 0; k < n; k++) { const p = pts[k & 63]; const m = k < n / 2 ? Math : fm; s += m.max(p.m, 2) + m.abs(p.y); } return s; }
+out(fakeMath(4000));
+let gs = 0;
+for (let k = 0; k < 5000; k++) { const p = pts[k & 63]; gs += Math.max(p.x, p.m) - Math.min(p.y, 0); }
+out(gs);
+"#;
+    let want = r#"5.5 45963
+397.9459310679337
+-46628052
+3644.5
+[12501,1]
+[300,3000]
+21500
+[6400000,800,true,true]
+34302.25
+12447
+48183.25
+"#;
+    same_everywhere(source, want);
+}
