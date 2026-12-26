@@ -5960,6 +5960,64 @@ What is left:
   matcher (`vm_iter_step`, `jit_helper_iter_next`,
   `realm_builtin_iter_step`, `HiddenLayout::peek`: ~800), not a native call.
 
+**The host's side of a built-in call (2026-12-27).** Of the list above,
+the one-step `exec`'s bookkeeping and the `matchAll` step are cut, and the
+`Date` family no longer goes through `call_method`'s probes; the
+`aux_props` entry is as it was. Callgrind, release, x86-64, instructions
+per call or step from compiled code:
+
+| call | before | after |
+| --- | ---: | ---: |
+| `re.exec(s)`, the dense `/w(or)d/g` loop | 3,198 | 2,875 |
+| `re.exec(str)`, non-global, 12-unit subject | 3,292 | 3,000 |
+| `re.test(str)`, the same subject | 1,957 | 1,685 |
+| a `for-of` step over `s.matchAll(/(\w)\w*/g)` | 3,811 | 2,926 |
+| `new Date(0).toISOString()` (by the host) | 6,576 | 5,446 |
+
+The four suites against master (x86-64, the 46 programs): `bench/js`
+-0.25% (`regex` -3.1%), `bench/js2` -0.05% (`textpipe` -0.6%, `minilang`
+-0.1%), `bench/js3` -0.36% (`regextok` -3.9%, `dates` -3.3%), `bench/js4`
+flat; an empty program 6,027K either way.
+
+- `regexp_exec_lean` reads the RegExp's flags, `lastIndex` slot and
+  program in one look at its cell (`Realm::regexp_lean_state`: the
+  auxiliary-object `lastIndex` check only once some RegExp has an
+  auxiliary object) and a flat subject's rope in one look, and stores
+  `lastIndex` without the write barrier. The legacy static record (lazy
+  already: its accessors build the strings) keeps the match's spans as one
+  buffer, which a one-step `exec` / `test` swaps with its own instead of
+  copying nine group spans.
+- `vm_iter_step` steps a RegExp String Iterator first, by the host's
+  `VmHost::rsi_step` with the state read from the learned layout
+  (`nbexec::rsi_state`), not through the realm-only, generator,
+  iterator-helper and VM-`next` steps and then the host's `iter_step`. The
+  layout is learned when the first iterator is made, so no step reaches
+  the realm-only steps, which would remember its `next` as the
+  collections' (`coll_iter_next`, which compiled code tests first). The
+  empty-match test reads the match's span.
+- A `Date.prototype` method the host runs by its cell's entry code starts
+  at the Date methods of `call_method_body` (`call_date_method`), past
+  ~1,100 instructions of probes for receiver kinds a Date never is. A Date
+  owning `name` and `message` no longer has its `toString` taken for an
+  error's.
+
+Tried and dropped, for no gain in the suites: the same start at the string
+methods for a `String.prototype` method (`"a".localeCompare("b")` 3,698 ->
+2,407 a call, but no suite program calls such a method through the host),
+and a direct host entry for `FastOp::HostDirect` that skipped
+`call_with_this`'s cascade of cell kinds (`JSON.stringify` of a small
+object 2,845 -> 2,784, `bench/js3/dates` a further -0.2%, but `intlfmt`
++0.2%). Two other forms of the `matchAll` step (the realm-only step
+returning the iterator's state, or telling it apart where it checks a
+built-in `next`) cost ~3-15 instructions on every other built-in or
+generator step (`iterproto`, `objchurn` +0.01-0.07%).
+
+What is left: in a `matchAll` step, `regexp_pristine`'s recheck (~170: the
+prototype's `exec` slot, which only a read shows unchanged), the host
+crossing (~115) and `jit_helper_iter_next` with `vm_iter_step` (~320); in
+`exec`, the call path (~550: `try_call`, the crossing, the read memo, the
+host's dispatch) around ~350 of `regexp_exec_lean` itself.
+
 **aarch64 compiled-in layouts, shape-proved receiver ways (2026-12-27)**
 (§2.1): property reads and in-place writes on aarch64 compile in the
 layout their site settled on while interpreted (`a64_generic::Baked`,
@@ -6180,6 +6238,10 @@ The rest:
   site. Per `exec` in the dense loop, 3,636 -> ~3,450 instructions (the
   whole program 428M -> 405M). `/ab[cg]/.test(t)` of a 15-unit subject,
   120,000 times: 355M -> 283M.
+- The one-step `exec`'s bookkeeping and the `matchAll` step's plumbing
+  (§5.1, "The host's side of a built-in call"): the whole dense `exec`
+  program 405M -> 366M instructions, the `matchAll` one 464M -> 356M, and
+  120,000 `/wor/.test(str)` of a 12-unit subject 240M -> 208M.
 
 ---
 
