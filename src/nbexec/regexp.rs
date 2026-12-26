@@ -44,40 +44,58 @@ impl Interp {
             })
             .collect();
         let index = caps.groups.first().and_then(|g| *g).map_or(0, |(s, _)| s);
-        // Every result array gains the same three keys in the same order, so
-        // after the first one each is built with its layout in one step.
         let groups = self.named_groups_object(re, &elems, |i| {
             caps.groups.get(i).is_some_and(Option::is_some)
         });
-        let obj = self.realm.new_array_with_named(
-            elems,
-            &["index", "input", "groups"],
-            &[NanBox::number(index as f64), input, groups],
-            &mut self.match_array_shape,
-        );
-        if has_indices {
+        // Every result array gains the same keys in the same order (`index`,
+        // `input`, `groups`, then under `d` `indices`, whose own array has
+        // `groups`), so after the first one each is built with its layout in
+        // one step.
+        let obj = if has_indices {
             // `indices[i]` = `[start, end]` per group (undefined when absent).
-            let pair = |this: &mut Self, span: Option<(usize, usize)>| -> NanBox {
-                match span {
-                    Some((s, e)) => {
-                        let a = this.realm.new_array(alloc::vec![
-                            NanBox::number(s as f64),
-                            NanBox::number(e as f64),
-                        ]);
-                        NanBox::handle(a.to_raw())
-                    }
+            let idx_elems: Vec<NanBox> = caps
+                .groups
+                .iter()
+                .map(|g| match *g {
+                    Some((s, e)) => NanBox::handle(
+                        self.realm
+                            .new_array_from_slice(&[
+                                NanBox::number(s as f64),
+                                NanBox::number(e as f64),
+                            ])
+                            .to_raw(),
+                    ),
                     None => NanBox::undefined(),
-                }
-            };
-            let idx_elems: Vec<NanBox> = caps.groups.iter().map(|g| pair(self, *g)).collect();
-            let indices = self.realm.new_array(idx_elems.clone());
+                })
+                .collect();
             let idx_groups = self.named_groups_object(re, &idx_elems, |i| {
                 caps.groups.get(i).is_some_and(Option::is_some)
             });
-            self.realm.set_property(indices, "groups", idx_groups);
-            self.realm
-                .set_property(obj, "indices", NanBox::handle(indices.to_raw()));
-        }
+            let indices = self.realm.new_array_with_named(
+                idx_elems,
+                &["groups"],
+                &[idx_groups],
+                &mut self.indices_array_shape,
+            );
+            self.realm.new_array_with_named(
+                elems,
+                &["index", "input", "groups", "indices"],
+                &[
+                    NanBox::number(index as f64),
+                    input,
+                    groups,
+                    NanBox::handle(indices.to_raw()),
+                ],
+                &mut self.match_array_shape_d,
+            )
+        } else {
+            self.realm.new_array_with_named(
+                elems,
+                &["index", "input", "groups"],
+                &[NanBox::number(index as f64), input, groups],
+                &mut self.match_array_shape,
+            )
+        };
         NanBox::handle(obj.to_raw())
     }
 

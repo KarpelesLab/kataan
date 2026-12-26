@@ -503,38 +503,45 @@ impl Realm {
     /// of each key leaves. Once `cache` has seen the auxiliary object's
     /// layout, later arrays get theirs in one step: the object is created
     /// with that shape and its slots already filled, rather than walking the
-    /// transitions one key at a time.
+    /// transitions one key at a time, and nothing a keyed define checks is
+    /// asked of a cell that is fresh (young, watched by no cache, its side
+    /// bit set before it is stored).
     pub fn new_array_with_named(
         &mut self,
-        elems: alloc::vec::Vec<NanBox>,
+        elems: impl Into<crate::cell::ArrayElems>,
         keys: &[&str],
         values: &[NanBox],
         cache: &mut AuxShapeCache,
     ) -> Handle {
-        let arr = self.new_array(elems);
+        let mut elems: crate::cell::ArrayElems = elems.into();
         if let Some((root, shape)) = &cache.0
             && Rc::ptr_eq(root, &self.root_shape)
             && values.len() <= self.limits.object_dictionary_threshold
             && let Some(mut obj) = crate::object::Object::with_data(Rc::clone(shape), values)
         {
-            // As `new_object` would: the default `[[Prototype]]`, shaded for
-            // an incremental cycle, then each stored value through the
-            // barrier as `init_data_property_cached` would.
+            // As `new_object` would: the default `[[Prototype]]`. Both cells
+            // are young, so of the write barrier only an incremental cycle's
+            // shading applies (the prototype and each stored value, as
+            // `init_data_property_cached` would shade them).
             let proto = self.default_object_proto;
             obj.set_proto(proto);
+            elems.mark_side_state();
+            let arr = self.new_array_cell(elems);
             let aux = self.heap.alloc(Cell::Object(obj));
-            if let (Some(p), Some(marker)) = (proto, self.incremental.as_mut()) {
-                marker.mark_grey(p);
+            if let Some(marker) = self.incremental.as_mut() {
+                for h in proto.into_iter().chain(
+                    values
+                        .iter()
+                        .filter_map(|v| v.as_handle().map(Handle::from_raw)),
+                ) {
+                    marker.mark_grey(h);
+                }
             }
-            for v in values {
-                self.write_barrier(aux, *v);
-            }
-            self.cell_link_changed(arr);
             self.aux_props.insert(arr.to_raw(), aux);
-            self.mark_array_side_state(arr);
             self.set_aux_link(arr, aux);
             return arr;
         }
+        let arr = self.new_array_cell(elems);
         let mut ic = crate::ic::PropertyCache::default();
         for (k, v) in keys.iter().zip(values) {
             self.init_aux_data_cached(arr, k, *v, &mut ic);

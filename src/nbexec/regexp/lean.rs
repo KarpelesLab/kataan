@@ -803,9 +803,9 @@ impl Interp {
                     .map(|g| match *g {
                         Some((a, b)) => NanBox::handle(
                             self.realm
-                                .new_array(alloc::vec![
+                                .new_array_from_slice(&[
                                     NanBox::number(a as f64),
-                                    NanBox::number(b as f64)
+                                    NanBox::number(b as f64),
                                 ])
                                 .to_raw(),
                         ),
@@ -857,7 +857,8 @@ impl Interp {
         units: &[T],
         spans: &[Option<(usize, usize)>],
         re: &alloc::rc::Rc<crate::regex::Regex>,
-    ) -> (Vec<NanBox>, NanBox) {
+    ) -> (crate::cell::ArrayElems, NanBox) {
+        use crate::cell::{ARRAY_INLINE_CAP, ArrayElems};
         let len = units.len();
         let text = |realm: &mut Realm, g: Option<(usize, usize)>| match g {
             Some((a, b)) => {
@@ -867,7 +868,17 @@ impl Interp {
             }
             None => NanBox::undefined(),
         };
-        let elems: Vec<NanBox> = spans.iter().map(|&g| text(&mut self.realm, g)).collect();
+        // (A few groups' texts go straight into the cell: no `Vec`.)
+        let elems = if spans.len() <= ARRAY_INLINE_CAP {
+            let mut buf = [NanBox::undefined(); ARRAY_INLINE_CAP];
+            for (slot, &g) in buf.iter_mut().zip(spans) {
+                *slot = text(&mut self.realm, g);
+            }
+            ArrayElems::from_slice(&buf[..spans.len()])
+        } else {
+            let v: Vec<NanBox> = spans.iter().map(|&g| text(&mut self.realm, g)).collect();
+            ArrayElems::from(v)
+        };
         // A null-prototype object; of duplicate names (in disjoint
         // alternatives) the participating occurrence wins, keeping the
         // first occurrence's key position.

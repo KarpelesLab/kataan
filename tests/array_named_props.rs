@@ -206,3 +206,41 @@ console.log(out.join('|'));
 "#;
     same_everywhere(source, "2006000|6149|3000|2398800|1800|2711\n");
 }
+
+/// `d`-flag results, built in one step from the layouts kept for them, on
+/// both the general `RegExpBuiltinExec` (a subclass instance) and the
+/// pristine RegExp's: the keys in spec order, `indices` and its `groups`
+/// writable, enumerable and configurable data properties, a
+/// null-prototype `groups`; and a subclass's result without `d`.
+#[test]
+fn indices_results_keep_spec_order_and_attributes() {
+    let source = r#"
+const out = [];
+class R extends RegExp {}
+const rs = [new R("(?<w>a)(b)?", "dg"), /(?<w>a)(b)?/dg];
+for (const r of rs) {
+  const src = "xab a ab".repeat(30);
+  let m, s = 0, last;
+  while ((m = r.exec(src))) {
+    s += m.indices[0][0] + m.indices[0][1] + (m.indices[2] ? m.indices[2][1] : 0) + m.indices.groups.w[0];
+    last = m;
+  }
+  out.push(s, JSON.stringify(Object.keys(last)), JSON.stringify(Object.keys(last.indices)),
+    JSON.stringify(Object.getOwnPropertyDescriptor(last, 'indices')),
+    JSON.stringify(Object.getOwnPropertyDescriptor(last.indices, 'groups')), Object.getPrototypeOf(last.indices.groups));
+}
+const nd = new R("a(b)", "g").exec("zab");
+out.push(JSON.stringify(Object.keys(nd)), nd.index, nd.input, String(nd.groups));
+console.log(out.join('|'));
+"#;
+    let one = concat!(
+        "39750|[\"0\",\"1\",\"2\",\"index\",\"input\",\"groups\",\"indices\"]|",
+        "[\"0\",\"1\",\"2\",\"groups\"]|",
+        "{\"value\":[[238,240],[238,239],[239,240]],\"writable\":true,\"enumerable\":true,\"configurable\":true}|",
+        "{\"value\":{\"w\":[238,239]},\"writable\":true,\"enumerable\":true,\"configurable\":true}|"
+    );
+    same_everywhere(
+        source,
+        &format!("{one}|{one}|[\"0\",\"1\",\"index\",\"input\",\"groups\"]|1|zab|undefined\n"),
+    );
+}
