@@ -10,7 +10,7 @@
 //! stop holding in the middle of an inlined body, generators and async
 //! functions as callers, callees from another realm, calls inlined two
 //! and three levels deep, the objects compiled code allocates and grows
-//! inline (`objects.cjs`), proper tail calls (`tailcalls.cjs`; and
+//! inline (`objects.cjs`, `literals.cjs`), proper tail calls (`tailcalls.cjs`; and
 //! `ptc.cjs`, deep enough to overflow any stack that keeps their frames,
 //! recorded from the interpreter: Node has no proper tail calls),
 //! accessors a receiver owns (`ownacc.cjs`) and calls with spread
@@ -131,6 +131,11 @@ fn nested_inlining_matches_node() {
 #[test]
 fn inline_objects_match_node() {
     check("objects.cjs");
+}
+
+#[test]
+fn inline_literals_match_node() {
+    check("literals.cjs");
 }
 
 #[test]

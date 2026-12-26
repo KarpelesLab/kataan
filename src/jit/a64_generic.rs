@@ -885,10 +885,27 @@ pub(crate) fn compile_with(
         p.fresh(i64::from(frame), i64::from(496 - frame))
     });
     let frame = frame + fresh_bytes as i32;
+    // (And each empty object literal's, `Op::NewObject`, allocated inline
+    // too: per pc, its words, while the frame stays in the prologue's
+    // reach.)
+    let mut lit_fresh: Vec<Option<i64>> = alloc::vec![None; n];
+    let mut frame = frame;
+    if super::a64_obj::enabled() {
+        for (pc, op) in ops.iter().enumerate() {
+            if matches!(op, Op::NewObject { .. })
+                && frame + 16 <= 496
+                && lit_fresh.iter().flatten().count() < super::a64_inline::MAX_FRESH
+            {
+                lit_fresh[pc] = Some(i64::from(frame));
+                frame += 16;
+            }
+        }
+    }
+    let frame = frame;
     for k in inl_proofs.iter().flatten().map(|p| p.key) {
         a.clear_after_calls(Some(k));
     }
-    for &k in inl_fresh.iter().flatten() {
+    for &k in inl_fresh.iter().chain(&lit_fresh).flatten() {
         a.clear_after_calls(Some(k));
     }
     for &k in &rc_keys {
@@ -921,7 +938,7 @@ pub(crate) fn compile_with(
         for k in inl_proofs.iter().flatten().map(|p| p.key) {
             a.str(super::a64::ZR, FP, k);
         }
-        for &k in inl_fresh.iter().flatten() {
+        for &k in inl_fresh.iter().chain(&lit_fresh).flatten() {
             a.str(super::a64::ZR, FP, k);
         }
         a.mov(CTX, 0);
@@ -2312,9 +2329,12 @@ pub(crate) fn compile_with(
                     a.ldr(8, REGS, slot(src));
                     a.ldr(9, REGS, slot(obj));
                     // A write to the `this` an inlined `new` around it
-                    // allocated inline, still the fresh object (its words
-                    // name it): the add without what only Rust code changes.
-                    if let Some(f) = inl.and_then(|p| {
+                    // allocated inline, or to the object the last empty
+                    // literal into `obj` before it did, still the fresh
+                    // object (its words name it): the add without what only
+                    // Rust code changes. (Which words to compare is a
+                    // guess: words naming another object, or none, miss.)
+                    let guard_fresh = inl.and_then(|p| {
                         let g = p
                             .guards
                             .get(p.region.get(pc).copied().flatten()? as usize)?;
@@ -2330,7 +2350,12 @@ pub(crate) fn compile_with(
                             }
                             _ => None,
                         }
-                    }) {
+                    });
+                    let made_fresh = (0..pc)
+                        .rev()
+                        .find(|&q| matches!(ops[q], Op::NewObject { dst } if dst == obj))
+                        .and_then(|q| lit_fresh[q]);
+                    if let Some(f) = guard_fresh.or(made_fresh) {
                         let regular = a.new_label();
                         a.ldr(10, FP, f);
                         a.mvn(11, 9);
@@ -2388,6 +2413,82 @@ pub(crate) fn compile_with(
                 a.mov_imm(9, throw_bits);
                 a.cmp(0, 9);
                 a.b_cond(Cond::Eq, thrown);
+                a.bind(done);
+            }
+            // An empty object literal, from the heap's free list with the
+            // realm's default `[[Prototype]]` (as the x86-64 tier's), and
+            // noted fresh for the adds after it (`a64_obj::emit_note_fresh`);
+            // else the interpreter's op.
+            Op::NewObject { dst } if lit_fresh[pc].is_some() => {
+                let slow = a.new_label();
+                let done = a.new_label();
+                a.ldr(11, CTX, i64::from(l.realm));
+                a.ldr(1, 11, i64::from(l.default_proto));
+                super::a64_obj::emit_alloc_object(&mut a, l, slow);
+                if let Some(f) = lit_fresh[pc] {
+                    super::a64_obj::emit_note_fresh(&mut a, f);
+                }
+                a.str(0, REGS, slot(dst));
+                a.b(done);
+                a.bind(slow);
+                exec_op(&mut a, pc);
+                a.bind(done);
+            }
+            // An object literal with a constant key set, in its site's
+            // memoized shape (`a64_obj::emit_alloc_object_lit`); else the
+            // interpreter's op (which builds it member by member and arms
+            // the memo).
+            Op::NewObjectLit { dst, ref lit }
+                if super::a64_obj::enabled()
+                    && lit.srcs.len() <= crate::nbvm::objlit::OBJ_LIT_MAX_KEYS =>
+            {
+                let slow = a.new_label();
+                let done = a.new_label();
+                super::a64_obj::emit_alloc_object_lit(
+                    &mut a,
+                    l,
+                    core::ptr::from_ref(&lit.cache) as u64,
+                    &lit.srcs,
+                    slow,
+                );
+                a.str(0, REGS, slot(dst));
+                a.b(done);
+                a.bind(slow);
+                exec_op(&mut a, pc);
+                a.bind(done);
+            }
+            // A small array literal, its elements in the cell
+            // (`a64_obj::emit_alloc_array`), and `NewArray` of a few
+            // `undefined`s (the literal of that many copies of the
+            // destination, which first holds `undefined`: nothing reads it
+            // before the op overwrites it), as on x86-64; else the
+            // interpreter's op.
+            Op::NewArrayFrom { dst, ref elems }
+                if super::a64_obj::enabled() && elems.len() <= crate::cell::ARRAY_INLINE_CAP =>
+            {
+                let slow = a.new_label();
+                let done = a.new_label();
+                super::a64_obj::emit_alloc_array(&mut a, l, elems, slow);
+                a.str(0, REGS, slot(dst));
+                a.b(done);
+                a.bind(slow);
+                exec_op(&mut a, pc);
+                a.bind(done);
+            }
+            Op::NewArray { dst, len }
+                if super::a64_obj::enabled()
+                    && len <= crate::cell::ARRAY_INLINE_CAP
+                    && (len > 0 || super::empty_array_inline_on()) =>
+            {
+                let slow = a.new_label();
+                let done = a.new_label();
+                a.mov_imm(10, NanBox::undefined().to_bits());
+                a.str(10, REGS, slot(dst));
+                super::a64_obj::emit_alloc_array(&mut a, l, &alloc::vec![dst; len], slow);
+                a.str(0, REGS, slot(dst));
+                a.b(done);
+                a.bind(slow);
+                exec_op(&mut a, pc);
                 a.bind(done);
             }
             // An inlined `f(...xs)`'s spread (`inline::split_spread`), as on

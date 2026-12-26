@@ -5346,6 +5346,27 @@ spread, arrays shorter and longer than the parameters, holes, a string's
 and a `Set`'s spread, the array iterator replaced mid-loop, a callee
 reading `arguments`).
 
+**aarch64 inline literals (2026-12-26)** (§2.1): the aarch64 body makes
+object and array literals from the heap's free list (`a64_obj`, the x86-64
+tier's `p_alloc_object_lit` and `p_alloc_array`): an empty `{}`
+(`Op::NewObject`, the realm's default `[[Prototype]]`), noted fresh for
+the adds after it as an inlined `new`'s `this` is; a literal of constant
+keys (`Op::NewObjectLit`) in its site's memoized shape, when the memo is
+armed for this realm, every value keeps the shape's record of Number-only
+slots, the dictionary threshold is above the key count and (past the
+inline slots) the heap's pool has an `extra` part; and a small array
+literal (`Op::NewArrayFrom`, `Op::NewArray` of a few `undefined`s), its
+elements in the cell, when a new array needs no explicit `[[Prototype]]`
+record. Anything else is the interpreter's op, as before. Per iteration
+(qemu, against 5f166e91): an object grown by three writes after `{}` 2,946
+→ 662 (steady 2,912 → 480; the previous entry's adds alone, 726 / 691); `{
+a: i, b: 'x', c: [i, 1] }` stored into an array every iteration 973 → 588.
+New fixture `literals.cjs` (adds of every kind after `{}`, past the inline
+slots and the near spill, a literal frozen or given an accessor between
+its adds, one kept in an old array while it grows, `Object.prototype`
+gaining a setter and then a read-only property for a key the literals
+add).
+
 **aarch64 numeric tier: loop regions (2026-12-26)** (§2.1): the aarch64
 baseline body gets the numeric tier's loop regions
 (`src/jit/a64_numtier.rs`). An innermost loop whose ops are all

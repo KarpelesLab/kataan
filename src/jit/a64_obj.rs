@@ -201,6 +201,188 @@ pub(super) fn emit_alloc_object(a: &mut A64Assembler, l: &Layout, miss: Label) {
     a.add_shifted(0, 0, 10, Shift::Lsl, 32);
 }
 
+/// `Heap::alloc`'s free-list pop, the realm in `x11` (kept): `x2` = the
+/// slot's index and `x14` = its address, the allocation counted; else to
+/// `miss`, having changed nothing. Clobbers `x12`, `x13`.
+fn emit_pop_free_slot(a: &mut A64Assembler, l: &Layout, miss: Label) {
+    a.ldr(12, 11, i64::from(l.free_len));
+    a.cbz(12, miss);
+    a.sub_imm(12, 12, 1);
+    a.ldr(13, 11, i64::from(l.free_ptr));
+    a.add_shifted(13, 13, 12, Shift::Lsl, 2);
+    a.ldr_w(2, 13, 0);
+    a.str(12, 11, i64::from(l.free_len));
+    a.ldr(12, 11, i64::from(l.heap_allocs));
+    a.add_imm(12, 12, 1);
+    a.str(12, 11, i64::from(l.heap_allocs));
+    a.ldr(12, 11, i64::from(l.heap_ptr));
+    a.mov_imm(13, l.stride as u64);
+    a.mul(14, 2, 13);
+    a.add(14, 14, 12);
+}
+
+/// The slot at `x14` (index `x2`) young and occupied, its generation kept,
+/// and `x0` = the handle bits of the cell made there. Clobbers `x10`.
+fn emit_slot_young(a: &mut A64Assembler, l: &Layout) {
+    a.strb(ZR, 14, i64::from(l.off_slot_age));
+    a.mov_imm(10, u64::from(l.slot_occupied));
+    a.strb(10, 14, i64::from(l.off_slot_occ));
+    a.ldrh(10, 14, i64::from(l.off_slot_gen));
+    a.mov_imm(0, NanBox::handle(0).to_bits());
+    a.orr(0, 0, 2);
+    a.add_shifted(0, 0, 10, Shift::Lsl, 32);
+}
+
+/// Inline `Realm::new_object_in_shape` for an object literal
+/// (`Op::NewObjectLit`) of the registers `vals` (at most
+/// `objlit::OBJ_LIT_MAX_KEYS`: the inline slots and the near spill),
+/// through its site's memo at `cache` (`objlit::LitShapeCache`), as the
+/// x86-64 tier's `p_alloc_object_lit`: when the memo is armed for this
+/// realm's root shape, every value keeps the memo's layout's record of its
+/// Number-only slots (`fieldrep`), the dictionary threshold is above the
+/// key count, the heap has a free slot (and a literal of more values than
+/// the inline slots a pooled `extra` part) and no incremental marking runs
+/// — `Heap::alloc`'s free-list path over `Object::with_data(shape, vals)`
+/// with the realm's default `[[Prototype]]`. Then `x0` = the object's bits
+/// and `x14` its slot; otherwise to `miss`, having changed nothing.
+/// Clobbers `x1..x6`, `x10..x13`.
+pub(super) fn emit_alloc_object_lit(
+    a: &mut A64Assembler,
+    l: &Layout,
+    cache: u64,
+    vals: &[crate::nbvm::Reg],
+    miss: Label,
+) {
+    use super::a64_generic::{REGS, slot};
+    use crate::nbvm::objlit::LitShapeCache as C;
+    let p = &super::compute_jit_layout().props;
+    let n = vals.len();
+    let spill = n > INLINE as usize;
+    a.ldr(11, CTX, i64::from(l.realm));
+    a.ldrb(10, 11, i64::from(l.marking));
+    a.cbnz(10, miss);
+    // The memo, armed for this realm (its root is never null when set, and
+    // the realm's always is: equal means armed here); its shape in `x6`.
+    a.mov_wide(1, cache);
+    a.ldr(10, 1, i64::from(C::ROOT_OFF));
+    a.ldr(12, 11, i64::from(p.root_shape));
+    a.cmp(10, 12);
+    a.b_cond(Cond::Ne, miss);
+    a.ldr(6, 1, i64::from(C::SHAPE_OFF));
+    // The layout's record of its Number-only slots (`fieldrep`): all the
+    // values' slots marked (the usual case: a literal's slot that takes a
+    // non-Number is marked from its first one on), else each value a
+    // Number or its slot marked. (`x3`: the inverted record, a slot's bit
+    // clear when marked.)
+    let checked: alloc::vec::Vec<(usize, crate::nbvm::Reg)> =
+        vals.iter().copied().enumerate().take(31).collect();
+    if !checked.is_empty() {
+        let done = a.new_label();
+        let all: u64 = checked.iter().map(|&(i, _)| 1u64 << i).sum();
+        a.ldr(3, 6, i64::from(p.shape_any));
+        a.mvn(3, 3);
+        a.mov_imm(4, all);
+        a.tst(3, 4);
+        a.b_cond(Cond::Eq, done);
+        for (i, v) in checked {
+            let ok = a.new_label();
+            a.tbz(3, i as u8, ok);
+            a.ldr(5, REGS, slot(v));
+            emit_if_number(a, 5, ok);
+            a.b(miss);
+            a.bind(ok);
+        }
+        a.bind(done);
+    }
+    a.ldr(10, 11, i64::from(p.dict_threshold));
+    a.cmp_imm(10, n as i64);
+    a.b_cond(Cond::Ls, miss);
+    if spill {
+        a.ldr(10, 11, i64::from(p.pool_len));
+        a.cbz(10, miss);
+    }
+    emit_pop_free_slot(a, l, miss);
+    // `Cell::Object(Object::with_data(shape, vals))` with the default
+    // prototype, field by field.
+    emit_obj_header(a, l, n as u16);
+    a.ldr(10, 6, i64::from(p.rc_strong));
+    a.add_imm(10, 10, 1);
+    a.str(10, 6, i64::from(p.rc_strong));
+    a.str(6, 14, i64::from(l.off_shape));
+    a.ldr(10, 11, i64::from(l.default_proto));
+    a.str(10, 14, i64::from(l.off_proto));
+    if spill {
+        // The pool's last part (a fresh one), now the object's, in `x1`.
+        a.ldr(12, 11, i64::from(p.pool_len));
+        a.sub_imm(12, 12, 1);
+        a.str(12, 11, i64::from(p.pool_len));
+        a.ldr(13, 11, i64::from(p.pool_ptr));
+        a.ldr_idx(1, 13, 12);
+        a.str(1, 14, i64::from(l.off_extra));
+    } else {
+        a.str(ZR, 14, i64::from(l.off_extra));
+    }
+    for (i, &v) in vals.iter().enumerate() {
+        a.ldr(10, REGS, slot(v));
+        if (i as i64) < INLINE {
+            a.str(10, 14, i64::from(l.off_inline) + 8 * i as i64);
+        } else {
+            a.str(10, 1, i64::from(l.extra_near) + 8 * (i as i64 - INLINE));
+        }
+    }
+    // (The inline entries past the values are never read or traced.)
+    emit_slot_young(a, l);
+}
+
+/// Inline `Realm::new_array_from_slice` of the registers `elems` (at most
+/// `cell::ARRAY_INLINE_CAP`), as the x86-64 tier's `p_alloc_array`: when
+/// no incremental marking runs, a new array needs no explicit
+/// `[[Prototype]]` record (`jit_array_proto_default`) and the heap has a
+/// free slot — `Heap::alloc`'s free-list path over `ArrayElems::from_slice`
+/// (an empty `Vec`, no side state, the realm's array tag, the elements
+/// inline, the other inline slots `undefined`). Then `x0` = the array's
+/// bits; otherwise to `miss`, having changed nothing. Clobbers `x2`,
+/// `x10..x14`.
+pub(super) fn emit_alloc_array(
+    a: &mut A64Assembler,
+    l: &Layout,
+    elems: &[crate::nbvm::Reg],
+    miss: Label,
+) {
+    use super::a64_generic::{REGS, slot};
+    use crate::cell::ARRAY_INLINE_CAP;
+    let jl = super::compute_jit_layout();
+    let p = &jl.props;
+    a.ldr(11, CTX, i64::from(l.realm));
+    a.ldrb(10, 11, i64::from(l.marking));
+    a.cbnz(10, miss);
+    a.ldrb(10, 11, i64::from(p.array_proto_default));
+    a.cbz(10, miss);
+    emit_pop_free_slot(a, l, miss);
+    a.mov_imm(10, u64::from(l.cell_array_disc));
+    a.strb(10, 14, i64::from(l.off_cell_tag));
+    for (k, &w) in l.empty_vec.iter().enumerate() {
+        a.mov_imm(10, w);
+        a.str(10, 14, i64::from(jl.off_arr_vec) + 8 * k as i64);
+    }
+    a.strb(ZR, 14, i64::from(l.off_arr_side));
+    a.ldrb(10, 11, i64::from(l.array_tag));
+    a.strb(10, 14, i64::from(l.off_arr_proto_set));
+    a.mov_imm(10, elems.len() as u64);
+    a.strb(10, 14, i64::from(l.off_arr_inline_len));
+    for (i, &e) in elems.iter().enumerate() {
+        a.ldr(10, REGS, slot(e));
+        a.str(10, 14, i64::from(l.off_arr_inline) + 8 * i as i64);
+    }
+    if elems.len() < ARRAY_INLINE_CAP {
+        a.mov_imm(10, NanBox::undefined().to_bits());
+        for i in elems.len()..ARRAY_INLINE_CAP {
+            a.str(10, 14, i64::from(l.off_arr_inline) + 8 * i as i64);
+        }
+    }
+    emit_slot_young(a, l);
+}
+
 /// The header of a fresh `Cell::Object` of `n` slots and key epoch `n` in
 /// the slot at `x14` (as the x86-64 tier's `p_store_obj_header`).
 /// Clobbers `x10`.
