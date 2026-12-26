@@ -6087,6 +6087,25 @@ with a named property 592 → 273; a `matchAll` loop's `k += x.index & 1`
 3,761 → 3,581 per match; an `exec` loop's `n += m[1].length` 3,186 →
 3,068 per match (the rest is the match itself).
 
+**aarch64 fused compares, constant operands, direct way hits
+(2026-12-27)** (§2.1): a Number comparison (`<`, `>`, `<=`, `>=`, `===`)
+whose result the next op tests, when nothing else enters that test, takes
+the branch on the flags (the boolean still stored; a NaN operand fails
+every condition, whose inverse is the taken branch; `KATAAN_JIT_A64FUSE=0`
+tests the stored boolean); a bitwise operator's or `%`'s operand that the
+op right before loaded as an integral constant (`(t + x) | 0`, `v % 7`)
+is taken as that constant, with no check of it (`KATAAN_JIT_A64CONSTOP=0`);
+a property read hitting a receiver-cache way that proves its compiled-in
+layout, the slot inline, loads the value straight from the way's slot (a
+miss walks with no second compare of the way); the receiver cache's plan
+counts a call op as writing only its result, so a loop's receivers that
+are its calls' arguments or receivers are carried round it; and the
+arena walk multiplies by the 72-byte slot stride with two shifted adds.
+Per iteration (qemu, collector excluded, against the entry before the
+array reads): method_calls' loop 585 → 559, richards_like's scheduler step
+14,128 → 13,418, a `fib` call 90.1 → 86.4, closures' `fs[i](r)` call 253.3
+→ 217.3, its `counter()` loop 672 → 653.
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored

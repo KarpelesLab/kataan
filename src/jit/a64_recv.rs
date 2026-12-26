@@ -290,6 +290,13 @@ fn writes(op: &Op, r: Reg) -> bool {
         | Op::ToNumeric { dst, .. }
         | Op::ValueBin { dst, .. }
         | Op::NewBox { dst } => dst == r,
+        // (A call writes its result only: the callee's own registers are
+        // another window.)
+        Op::CallMethod { dst, .. }
+        | Op::CallValue { dst, .. }
+        | Op::CallWithMethod { dst, .. }
+        | Op::CallKey { dst, .. }
+        | Op::Construct { dst, .. } => dst == r,
         // (A guard writes its result and its callee's captures into the
         // inlined body's registers; a leave nothing.)
         Op::InlineGuard {

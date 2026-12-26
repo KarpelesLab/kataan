@@ -1439,9 +1439,15 @@ pub(crate) fn compile_with(
         a.mov_w(14, 9);
         a.cmp(14, 13);
         a.b_cond(Cond::Hs, miss);
-        a.mov_imm(15, l.stride as u64);
-        a.mul(14, 14, 15);
-        a.add(14, 14, 12);
+        if l.stride == 72 {
+            // (`x14 * 9 * 8` as two shifted adds.)
+            a.add_shifted(14, 14, 14, Shift::Lsl, 3);
+            a.add_shifted(14, 12, 14, Shift::Lsl, 3);
+        } else {
+            a.mov_imm(15, l.stride as u64);
+            a.mul(14, 14, 15);
+            a.add(14, 14, 12);
+        }
     };
     // With `x14` the arena slot of the receiver `x9` holds: its method
     // through the method site `ms`'s chain cache (a way of its layout; for
@@ -2241,6 +2247,19 @@ pub(crate) fn compile_with(
                     | Op::PushHandler { target, .. } if *target == t)
             })
     };
+    // The integral constant (within ±2^53) the op right before `pc` loaded
+    // into register `r`, when nothing else reaches `pc` (so `r` holds it
+    // there): a bitwise operator's or a `%`'s constant operand.
+    let const_int = |pc: usize, r: u16| -> Option<i64> {
+        if pc == 0 || entered(pc) || !const_operands_enabled() {
+            return None;
+        }
+        let Op::LoadConst { dst, value } = ops[pc - 1] else {
+            return None;
+        };
+        let v = value.as_number().filter(|_| dst == r)?;
+        (v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0).then_some(v as i64)
+    };
     let owed: Vec<bool> = (0..n)
         .map(|pc| {
             sites.closures.get(pc).copied().unwrap_or(false)
@@ -2683,7 +2702,26 @@ pub(crate) fn compile_with(
                 a.mov_imm(9, false_bits);
                 a.add(9, 9, 11);
                 a.str(9, REGS, slot(dst));
-                a.b(done);
+                // The test of it right after, which nothing else enters,
+                // taken on the flags (a NaN operand fails every condition,
+                // whose inverse then holds: the branch is taken as for
+                // `false`); the slow path's boolean goes through the test's
+                // own code.
+                match ops.get(pc + 1) {
+                    Some(&Op::JumpIfFalse { cond: c, target })
+                        if c == dst && !entered(pc + 1) && fused_tests_enabled() =>
+                    {
+                        let taken = a.new_label();
+                        a.b_cond(cond.invert(), taken);
+                        a.b(labels[pc + 2]);
+                        a.bind(taken);
+                        if target <= pc + 1 {
+                            poll(&mut a, target);
+                        }
+                        a.b(labels[target]);
+                    }
+                    _ => a.b(done),
+                }
                 a.bind(slow);
                 if matches!(op, Op::StrictEq { .. }) {
                     // Not both Numbers: the same bits are equal, and unless
@@ -2879,7 +2917,29 @@ pub(crate) fn compile_with(
                     a.bind(normal);
                 }
                 a.ldr(9, REGS, slot(obj));
-                prop_slot(&mut a, cache, false, ways, rc.site(pc), baked);
+                // A hit of a way that proves the compiled-in layout, its slot
+                // inline: the value straight from the receiver's slot (then
+                // the way is not compared again on the walk's path).
+                let mut way = rc.site(pc);
+                if let (Some(w), Some(b)) = (way, baked)
+                    && w.check
+                    && w.shape == Some(b.shape)
+                    && i64::from(b.slot) < INLINE
+                    && matches!(op, Op::GetProp { .. })
+                {
+                    let walk_l = a.new_label();
+                    a.ldr(10, FP, w.key);
+                    a.mvn(11, 9);
+                    a.cmp(10, 11);
+                    a.b_cond(Cond::Ne, walk_l);
+                    a.ldr(14, FP, w.key + 8);
+                    a.ldr(0, 14, i64::from(l.off_inline) + 8 * i64::from(b.slot));
+                    a.str(0, REGS, slot(dst));
+                    a.b(done);
+                    a.bind(walk_l);
+                    way = Some(super::a64_recv::Site { check: false, ..w });
+                }
+                prop_slot(&mut a, cache, false, ways, way, baked);
                 a.ldr(0, 15, 0);
                 a.b(got);
                 if let Some(ms) = read_site {
@@ -4656,12 +4716,21 @@ pub(crate) fn compile_with(
             } => {
                 // Two integral Numbers: the 32-bit operation on their ToInt32
                 // (exact below 2^63, where an integral double's low 32 bits
-                // are its ToInt32).
+                // are its ToInt32). (A constant `b` the op right before
+                // loaded, `x | 0`, is taken as it is: `const_int`.)
                 let slow = a.new_label();
                 let done = a.new_label();
+                let kb = const_int(pc, rb);
                 a.ldr(9, REGS, slot(ra));
-                a.ldr(10, REGS, slot(rb));
-                both_numbers(&mut a, slow);
+                if kb.is_some() {
+                    a.and(11, 9, QNAN_R);
+                    a.cmp(11, QNAN_R);
+                    a.b_cond(Cond::Eq, slow);
+                    a.fmov_from_x(0, 9);
+                } else {
+                    a.ldr(10, REGS, slot(rb));
+                    both_numbers(&mut a, slow);
+                }
                 a.fcvtzs(11, 0);
                 a.scvtf(2, 11);
                 a.fcmp(0, 2);
@@ -4673,17 +4742,21 @@ pub(crate) fn compile_with(
                 a.mov_imm(15, 1 << 54);
                 a.cmp(14, 15);
                 a.b_cond(Cond::Hi, slow);
-                a.fcvtzs(12, 1);
-                a.scvtf(2, 12);
-                a.fcmp(1, 2);
-                a.b_cond(Cond::Ne, slow);
-                // (Within ±2^53: `fcvtzs` saturates, and a saturated
-                // result can convert back equal, as 2^63 does.)
-                a.mov_imm(15, 1 << 53);
-                a.add(14, 12, 15);
-                a.mov_imm(15, 1 << 54);
-                a.cmp(14, 15);
-                a.b_cond(Cond::Hi, slow);
+                if let Some(k) = kb {
+                    a.mov_imm(12, k as u64);
+                } else {
+                    a.fcvtzs(12, 1);
+                    a.scvtf(2, 12);
+                    a.fcmp(1, 2);
+                    a.b_cond(Cond::Ne, slow);
+                    // (Within ±2^53: `fcvtzs` saturates, and a saturated
+                    // result can convert back equal, as 2^63 does.)
+                    a.mov_imm(15, 1 << 53);
+                    a.add(14, 12, 15);
+                    a.mov_imm(15, 1 << 54);
+                    a.cmp(14, 15);
+                    a.b_cond(Cond::Hi, slow);
+                }
                 match vb {
                     1 => a.and_w(11, 11, 12),
                     2 => a.orr_w(11, 11, 12),
@@ -4701,7 +4774,11 @@ pub(crate) fn compile_with(
                 a.bind(slow);
                 a.mov(0, CTX);
                 a.mov(1, 9);
-                a.mov(2, 10);
+                if kb.is_some() {
+                    a.ldr(2, REGS, slot(rb));
+                } else {
+                    a.mov(2, 10);
+                }
                 a.mov_imm(3, u64::from(vb));
                 {
                     note_site(&mut a, op);
@@ -4716,11 +4793,21 @@ pub(crate) fn compile_with(
             Op::Mod { dst, a: ra, b: rb } => {
                 // Integral `a >= 0`, `b > 0` below 2^53: the integer
                 // remainder (exact, and never `-0`); else the interpreter.
+                // (A positive constant `b` the op right before loaded, `x %
+                // 7`, is taken as it is: `const_int`.)
                 let slow = a.new_label();
                 let done = a.new_label();
+                let kb = const_int(pc, rb).filter(|&k| k > 0);
                 a.ldr(9, REGS, slot(ra));
-                a.ldr(10, REGS, slot(rb));
-                both_numbers(&mut a, slow);
+                if kb.is_some() {
+                    a.and(11, 9, QNAN_R);
+                    a.cmp(11, QNAN_R);
+                    a.b_cond(Cond::Eq, slow);
+                    a.fmov_from_x(0, 9);
+                } else {
+                    a.ldr(10, REGS, slot(rb));
+                    both_numbers(&mut a, slow);
+                }
                 a.fcvtzs(11, 0);
                 a.scvtf(2, 11);
                 a.fcmp(0, 2);
@@ -4732,20 +4819,25 @@ pub(crate) fn compile_with(
                 a.mov_imm(15, 1 << 54);
                 a.cmp(14, 15);
                 a.b_cond(Cond::Hi, slow);
-                a.fcvtzs(12, 1);
-                a.scvtf(2, 12);
-                a.fcmp(1, 2);
-                a.b_cond(Cond::Ne, slow);
-                // (Within ±2^53: `fcvtzs` saturates, and a saturated
-                // result can convert back equal, as 2^63 does.)
-                a.mov_imm(15, 1 << 53);
-                a.add(14, 12, 15);
-                a.mov_imm(15, 1 << 54);
-                a.cmp(14, 15);
-                a.b_cond(Cond::Hi, slow);
-                a.tbnz(11, 63, slow);
-                a.cmp_imm(12, 0);
-                a.b_cond(Cond::Le, slow);
+                if let Some(k) = kb {
+                    a.mov_imm(12, k as u64);
+                    a.tbnz(11, 63, slow);
+                } else {
+                    a.fcvtzs(12, 1);
+                    a.scvtf(2, 12);
+                    a.fcmp(1, 2);
+                    a.b_cond(Cond::Ne, slow);
+                    // (Within ±2^53: `fcvtzs` saturates, and a saturated
+                    // result can convert back equal, as 2^63 does.)
+                    a.mov_imm(15, 1 << 53);
+                    a.add(14, 12, 15);
+                    a.mov_imm(15, 1 << 54);
+                    a.cmp(14, 15);
+                    a.b_cond(Cond::Hi, slow);
+                    a.tbnz(11, 63, slow);
+                    a.cmp_imm(12, 0);
+                    a.b_cond(Cond::Le, slow);
+                }
                 // (A -0 dividend converts to 0 but its result is -0.)
                 a.tbnz(9, 63, slow);
                 a.sdiv(13, 11, 12);
@@ -4756,7 +4848,11 @@ pub(crate) fn compile_with(
                 a.bind(slow);
                 a.mov(0, CTX);
                 a.mov(1, 9);
-                a.mov(2, 10);
+                if kb.is_some() {
+                    a.ldr(2, REGS, slot(rb));
+                } else {
+                    a.mov(2, 10);
+                }
                 a.mov_imm(3, u64::from(crate::nbvm::GA_MOD));
                 {
                     note_site(&mut a, op);
@@ -6240,6 +6336,22 @@ fn side_reads_enabled() -> bool {
 fn aux_reads_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64AUX").is_none_or(|v| v != "0"))
+}
+
+/// Whether a Number comparison takes the test of its result right after it
+/// on the flags (`KATAAN_JIT_A64FUSE=0` tests the stored boolean; read once
+/// per process).
+fn fused_tests_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64FUSE").is_none_or(|v| v != "0"))
+}
+
+/// Whether a bitwise operator or `%` takes a constant operand the op right
+/// before loaded as it is (`KATAAN_JIT_A64CONSTOP=0` checks it as any
+/// register; read once per process).
+fn const_operands_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64CONSTOP").is_none_or(|v| v != "0"))
 }
 
 /// Whether the native-call entry stores `undefined` only in the registers
