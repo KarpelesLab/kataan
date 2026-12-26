@@ -199,6 +199,21 @@ impl Interp {
         it: Handle,
         next: NanBox,
     ) -> Result<Option<NanBox>, ExecError> {
+        // A RegExp String Iterator in the learned layout with the built-in
+        // `next`: its step's value, with no result object (whose `done` and
+        // `value` would be plain own data, read unobservably). (The VM's
+        // `IteratorStep` has tried the realm-only steps below already.)
+        if let Some(nh) = next.as_handle().map(Handle::from_raw)
+            && self.realm.native_at(nh) == Some(N_GEN_ITER_NEXT)
+            && let Some([m, s, f]) = self
+                .realm
+                .rsi_layout
+                .as_ref()
+                .and_then(|l| l.peek(&self.realm, it))
+            && self.get_function_realm(nh) == self.cur_realm
+        {
+            return self.regexp_string_iter_value(it, m, s, f);
+        }
         // A built-in Set/Map/string/snapshot iterator with the built-in
         // `next`: the step needs only the realm, and no result object (as
         // the VM's `IteratorStep` takes it).

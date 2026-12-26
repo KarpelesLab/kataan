@@ -1554,6 +1554,26 @@ impl Interp {
         str_v: NanBox,
         flags_v: NanBox,
     ) -> Result<NanBox, ExecError> {
+        Ok(
+            match self.regexp_string_iter_value(h, matcher_v, str_v, flags_v)? {
+                Some(v) => self.iter_result(v, false),
+                None => self.iter_result(NanBox::undefined(), true),
+            },
+        )
+    }
+
+    /// [`regexp_string_iter_step`](Self::regexp_string_iter_step) without
+    /// its iterator result object: the step's value, or `None` once done —
+    /// for `IteratorStep` over the built-in `next`, whose fresh result's
+    /// `done` and `value` are plain own data that no code can observe being
+    /// read.
+    pub(crate) fn regexp_string_iter_value(
+        &mut self,
+        h: Handle,
+        matcher_v: NanBox,
+        str_v: NanBox,
+        flags_v: NanBox,
+    ) -> Result<Option<NanBox>, ExecError> {
         let bits = flags_v.as_number().unwrap_or(0.0) as u32;
         let global = bits & 1 != 0;
         let unicode = bits & 2 != 0;
@@ -1576,12 +1596,12 @@ impl Interp {
         if matches!(result.unpack(), Unpacked::Null) {
             self.realm
                 .set_hidden_property(h, GEN_DONE, NanBox::boolean(true));
-            return Ok(self.iter_result(NanBox::undefined(), true));
+            return Ok(None);
         }
         if !global {
             self.realm
                 .set_hidden_property(h, GEN_DONE, NanBox::boolean(true));
-            return Ok(self.iter_result(result, false));
+            return Ok(Some(result));
         }
         // Global: `matchStr = ToString(Get(match, "0"))`; on an empty match,
         // bump the matcher's `lastIndex` so iteration terminates.
@@ -1616,7 +1636,7 @@ impl Interp {
                 self.set_prop_throwing(matcher, "lastIndex", NanBox::number(next as f64))?;
             }
         }
-        Ok(self.iter_result(result, false))
+        Ok(Some(result))
     }
 
     /// `AdvanceStringIndex(S, index, unicode)` over the `&str` subject. Returns the

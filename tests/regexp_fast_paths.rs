@@ -1,0 +1,154 @@
+//! RegExp builtins over the CLI's tiers: each program prints what node
+//! prints, under the interpreter (`KATAAN_JIT=0`), the default tiering, an
+//! eager JIT, and with frequent verified collections. They exercise the
+//! one-step paths of `exec`, `matchAll`'s iterator and `match` on pristine
+//! RegExps, and the cases that must leave them: `exec`, `lastIndex`,
+//! `flags` and `Symbol.species` modified by the program.
+
+use std::process::Command;
+
+fn run(source: &str, envs: &[(&str, &str)]) -> (String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_kataan"))
+        .args(["run", "-e", source])
+        .envs(envs.iter().copied())
+        .output()
+        .expect("spawn kataan");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `source` prints `want` (node's output) in every tier.
+fn same_everywhere(source: &str, want: &str) {
+    for envs in [
+        &[("KATAAN_JIT", "0")][..],
+        &[][..],
+        &[("KATAAN_JIT", "eager")][..],
+        &[
+            ("KATAAN_GC_VERIFY", "panic"),
+            ("KATAAN_GC_THRESHOLD", "256"),
+        ][..],
+        &[("KATAAN_RX_PREFIX", "0")][..],
+    ] {
+        let (got, err) = run(source, envs);
+        assert_eq!(got, want, "{envs:?}: stderr: {err}");
+    }
+}
+
+/// `exec` loops over a global and a sticky RegExp, with `lastIndex` moved
+/// mid-loop and the legacy match record read after; repeated `test`s of a
+/// long non-ASCII subject; openings next to `^` under `m` and a lookbehind.
+#[test]
+fn exec_loops_and_openings() {
+    let source = r#"
+const s = "word ".repeat(40) + "w\u00e9rd word";
+const re = /w(or)d/g; let m, n = 0; const idx = [];
+for (let k = 0; k < 3; k++) {
+  re.lastIndex = 0;
+  while ((m = re.exec(s))) { n += m[1].length; if (m.index === 25) re.lastIndex = 61; idx.push(m.index); }
+}
+console.log(n, idx.length, idx.slice(0, 8).join(','), re.lastIndex, RegExp.lastMatch, RegExp.$1);
+const y = /wor/y; y.lastIndex = 5; console.log(y.exec(s).index, y.lastIndex, y.exec(s), y.lastIndex);
+const t = /ab[cg]x/i; const big = "abd abe abf ".repeat(2000) + "ABGX" + "\u00e9";
+let c = 0; for (let i = 0; i < 50; i++) if (t.test(big)) c++; console.log(c, big.search(t), /^ab[cg]x/m.test("zz\nabcx"), /(?<= )ab[cg]/.exec(" xabc abg").index);
+"#;
+    same_everywhere(
+        source,
+        "204 102 0,5,10,15,20,25,65,70 0 word or\n5 8 null 0\n50 24000 true 6\n",
+    );
+}
+
+/// `matchAll` driven by `for-of`, spread, destructuring, `Array.from` and
+/// `next()` by hand: empty matches advancing by code point under `u`, the
+/// iterator results' own keys, and the non-global `TypeError`.
+#[test]
+fn match_all_steps() {
+    let source = r#"
+const s = "ab12cd34ef56gh";
+const out = [];
+for (let k = 0; k < 30; k++) {
+  for (const m of s.matchAll(/([a-z]+)(\d*)/g)) out.push(m.index + m[1] + m[2]);
+}
+console.log(out.length, out.slice(0, 5).join(' '));
+let k = 0; for (const x of ("word ".repeat(300)).matchAll(/(\w)\w*/g)) k += x.index & 1;
+console.log(k);
+console.log([..."\u{1F600}a\u{1F600}".matchAll(/(?:)/gu)].map(m => m.index).join(','));
+console.log([..."abc".matchAll(/(?:)/g)].map(m => m.index).join(','));
+const it = "a1b2".matchAll(/\d/g);
+console.log(JSON.stringify(it.next()), Object.keys(it.next()).join(), JSON.stringify(it.next()), JSON.stringify(it.next()));
+try { "aaa".matchAll(/a/); } catch (e) { console.log(e.constructor.name); }
+const [p, q] = "x1y2z3".matchAll(/\d/g); console.log(p[0], q[0], Array.from("x1y2".matchAll(/[a-z]/g), m => m[0]).join(''));
+"#;
+    same_everywhere(
+        source,
+        "120 0ab12 4cd34 8ef56 12gh 0ab12\n150\n0,2,3,5\n0,1,2,3\n{\"value\":[\"1\"],\"done\":false} value,done {\"done\":true} {\"done\":true}\nTypeError\n1 2 xy\n",
+    );
+}
+
+/// `RegExp.prototype.exec` replaced between two steps of a `matchAll`
+/// iteration, then restored: each step calls whichever `exec` is current.
+#[test]
+fn match_all_sees_exec_replaced_mid_iteration() {
+    let source = r#"
+// RegExp.prototype.exec replaced mid-iteration.
+const s = "ab12cd34ef56";
+const orig = RegExp.prototype.exec;
+const out = [];
+for (const m of s.matchAll(/[a-z]+/g)) {
+  out.push(m[0] + '@' + m.index);
+  if (out.length === 1) RegExp.prototype.exec = function (str) { const r = orig.call(this, str); if (r) r[0] = r[0].toUpperCase(); return r; };
+  if (out.length === 2) RegExp.prototype.exec = orig;
+}
+console.log(out.join(' '));
+"#;
+    same_everywhere(source, "ab@0 CD@4 ef@8\n");
+}
+
+/// `matchAll` builds its matcher through `Symbol.species` (a subclass's,
+/// an own `constructor`'s) with the `flags` it reads (an own `flags`), and
+/// copies `lastIndex` without sharing it afterwards.
+#[test]
+fn match_all_honours_species_flags_and_last_index() {
+    let source = r#"
+// Symbol.species and flags overrides choose the matcher.
+class R extends RegExp { static get [Symbol.species]() { return function (src, flags) { const r = new RegExp("\\d", flags); return r; }; } }
+console.log([..."a1b2".matchAll(new R("[a-z]", "g"))].map(m => m[0]).join(''));
+const re = /[a-z]/g; Object.defineProperty(re, "flags", { value: "gi" });
+console.log([..."aB1c".matchAll(re)].map(m => m[0]).join(''));
+const re2 = /./g; re2.lastIndex = 2; const it2 = "abcd".matchAll(re2); re2.lastIndex = 0;
+console.log([...it2].map(m => m[0]).join(''), re2.lastIndex);
+const re3 = /a/g; re3.constructor = { [Symbol.species]: function () { const r = /b/g; r.exec = function () { return null; }; return r; } };
+console.log([..."aab".matchAll(re3)].length);
+"#;
+    same_everywhere(source, "12\naBc\ncd 0\n0\n");
+}
+
+/// A user `exec` returning objects with a non-string `0` (the empty-match
+/// bump), an own `exec`, a non-writable and a string `lastIndex`, and
+/// `match` of literal patterns (every match the same text).
+#[test]
+fn exec_results_from_user_code_and_literal_matches() {
+    let source = r#"
+// exec returning custom objects through the iterator; empty-match bump.
+const orig = RegExp.prototype.exec;
+let n = 0;
+RegExp.prototype.exec = function (str) { if (n++ > 3) return null; this.lastIndex = 1; return { 0: { toString() { return ""; } }, index: n }; };
+const got = [];
+for (const m of "abc".matchAll(/z/g)) got.push(m.index);
+RegExp.prototype.exec = orig;
+console.log(got.join(','));
+const re = /b/g; re.exec = function (s) { return orig.call(this, s); };
+let m, c = 0; while ((m = re.exec("abab"))) c += m.index; console.log(c);
+const ro = /a/g; Object.defineProperty(ro, "lastIndex", { writable: false, value: 0 });
+try { ro.exec("aa"); console.log("no"); } catch (e) { console.log(e.constructor.name); }
+const li = /a/g; li.lastIndex = "1"; console.log(li.exec("aaa").index, li.lastIndex);
+console.log("aBc abc ABC".match(/abc/gi).join(), "abfabf".match(/abf/g).length, JSON.stringify("xyz".match(/q/g)));
+const lit = "abd abe abf ".repeat(50).match(/abf/g); console.log(lit.length, lit[0] === lit[49], lit[3]);
+console.log("w\u00e9rd w\u00e9rd".match(/w\u00e9rd/g).join('|'));
+"#;
+    same_everywhere(
+        source,
+        "1,2,3,4\n4\nTypeError\n1 2\naBc,abc,ABC 2 null\n50 true abf\nw\u{e9}rd|w\u{e9}rd\n",
+    );
+}
