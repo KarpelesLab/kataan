@@ -1,5 +1,57 @@
 use super::*;
 
+// `Array.prototype.<m>.call(arrayLike)`: a plain object with a numeric `length`
+// is treated as array-like for the common read-only methods — materialize a
+// temporary array of its indexed elements and run the method against that.
+const ARRAY_LIKE_METHODS: &[&str] = &[
+    "slice",
+    "map",
+    "filter",
+    "forEach",
+    "indexOf",
+    "lastIndexOf",
+    "includes",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "some",
+    "every",
+    "reduce",
+    "reduceRight",
+    "join",
+    "at",
+    "flat",
+    "flatMap",
+    "values",
+    "keys",
+    "entries",
+    "toLocaleString",
+    // The ES2023 immutable copies read the array-like by index and return
+    // a fresh dense array, so they work on a generic array-like receiver.
+    "with",
+    "toReversed",
+    "toSorted",
+    "toSpliced",
+];
+// The *mutating* `Array.prototype` methods are intentionally generic: on a
+// non-array array-like receiver they read `length`, then `[[Get]]`/`[[Set]]`/
+// `[[Delete]]` indices and finally `[[Set]]` the new `length`. Run them
+// directly against the original object (no materialize-into-temp, which would
+// discard the writes) when reached via `Array.prototype.<m>.call(o)` or an
+// inherited array prototype.
+const MUTATING_GENERIC: &[&str] = &[
+    "push",
+    "pop",
+    "shift",
+    "unshift",
+    "reverse",
+    "fill",
+    "copyWithin",
+    "splice",
+    "sort",
+];
+
 impl Interp {
     /// V8's message for `Function.prototype.<method>` (`call`, `apply`,
     /// `bind`) reached with the non-callable receiver `recv`: `bind`'s
@@ -1895,6 +1947,51 @@ impl Interp {
             let s = self.intl_format_checked(handle, arg(0))?;
             return Ok(Some(self.new_str(&s)));
         }
+        self.call_method_from_date(
+            recv,
+            handle,
+            method,
+            args,
+            array_proto_generic,
+            force_array_like,
+        )
+    }
+
+    /// A `Date.prototype` method (by its cell's entry code: the method a
+    /// lookup resolved) called on the Date `recv`:
+    /// [`call_method`](Self::call_method) from the Date methods on. None of
+    /// the receiver kinds [`call_method_body`](Self::call_method_body)
+    /// probes before them is a Date. Of the methods it serves by name for
+    /// any receiver, the one `Date.prototype` name is an error-like object's
+    /// `toString` (an object owning `name` and `message`): not the method
+    /// resolved here, whatever the Date owns.
+    pub(crate) fn call_date_method(
+        &mut self,
+        recv: NanBox,
+        method: &str,
+        args: &[NanBox],
+    ) -> Result<Option<NanBox>, ExecError> {
+        let Some(h) = recv.as_handle().map(Handle::from_raw) else {
+            return self.call_method(recv, method, args);
+        };
+        if self.array_proto_generic || self.realm.date_at(h).is_none() {
+            return self.call_method(recv, method, args);
+        }
+        self.call_method_from_date(recv, h, method, args, false, false)
+    }
+
+    /// The rest of [`call_method_body`](Self::call_method_body) for the
+    /// receiver `recv` (the cell `handle`), from the Date methods on.
+    fn call_method_from_date(
+        &mut self,
+        recv: NanBox,
+        handle: Handle,
+        method: &str,
+        args: &[NanBox],
+        array_proto_generic: bool,
+        force_array_like: bool,
+    ) -> Result<Option<NanBox>, ExecError> {
+        let arg = |i: usize| args.get(i).copied().unwrap_or(NanBox::undefined());
         // --- Date instance methods ---
         if let Some(ms) = self.realm.date_at(handle).filter(|_| !force_array_like) {
             let resolved = core::mem::take(&mut self.date_method_resolved);
@@ -2971,57 +3068,6 @@ impl Interp {
         }
 
         // --- array methods ---
-        // `Array.prototype.<m>.call(arrayLike)`: a plain object with a numeric `length`
-        // is treated as array-like for the common read-only methods — materialize a
-        // temporary array of its indexed elements and run the method against that.
-        const ARRAY_LIKE_METHODS: &[&str] = &[
-            "slice",
-            "map",
-            "filter",
-            "forEach",
-            "indexOf",
-            "lastIndexOf",
-            "includes",
-            "find",
-            "findIndex",
-            "findLast",
-            "findLastIndex",
-            "some",
-            "every",
-            "reduce",
-            "reduceRight",
-            "join",
-            "at",
-            "flat",
-            "flatMap",
-            "values",
-            "keys",
-            "entries",
-            "toLocaleString",
-            // The ES2023 immutable copies read the array-like by index and return
-            // a fresh dense array, so they work on a generic array-like receiver.
-            "with",
-            "toReversed",
-            "toSorted",
-            "toSpliced",
-        ];
-        // The *mutating* `Array.prototype` methods are intentionally generic: on a
-        // non-array array-like receiver they read `length`, then `[[Get]]`/`[[Set]]`/
-        // `[[Delete]]` indices and finally `[[Set]]` the new `length`. Run them
-        // directly against the original object (no materialize-into-temp, which would
-        // discard the writes) when reached via `Array.prototype.<m>.call(o)` or an
-        // inherited array prototype.
-        const MUTATING_GENERIC: &[&str] = &[
-            "push",
-            "pop",
-            "shift",
-            "unshift",
-            "reverse",
-            "fill",
-            "copyWithin",
-            "splice",
-            "sort",
-        ];
         // `Array.prototype.<m>.call(ta)` is the generic algorithm over a typed
         // array: `LengthOfArrayLike` is `Get(O, "length")` (an own or inherited
         // `length` property is honored), then `HasProperty`/`Get`/`Set` per index.

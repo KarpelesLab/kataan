@@ -7,9 +7,9 @@
 //! must leave it: a replaced, deleted or shadowing `exec` / `test`, a
 //! RegExp given own properties or another prototype, a coercion that
 //! patches the prototype while `test` runs, and a site that sees other
-//! receivers; and the other families' methods the host dispatches by the
+//! receivers; the other families' methods the host dispatches by the
 //! static name their entry codes give, with the brand-check messages that
-//! name them.
+//! name them; and the `Date` methods it runs from their own arms.
 
 use std::process::Command;
 
@@ -203,5 +203,35 @@ console.log(out.join("\n"));
     same_everywhere(
         source,
         "-1\nz\n12\n97\n1970-01-01T00:00:00.000Z\n5\nff\n1.50\ntrue\n1010\n3\ntrue\nm\nfalse\nfalse\n1,2,3\na-b-c\n3\ntrue\n3\ntrue\nobject\n2,4,6\n0\nTypeError: Method Set.prototype.add called on incompatible receiver #<Object>\nTypeError: Method Map.prototype.get called on incompatible receiver [object Array]\nTypeError: Method WeakMap.prototype.set called on incompatible receiver 1\nTypeError: Method WeakSet.prototype.add called on incompatible receiver null\nTypeError: Number.prototype.toString requires that 'this' be a Number\nTypeError: Boolean.prototype.valueOf requires that 'this' be a Boolean\nTypeError: BigInt.prototype.toString requires that 'this' be a BigInt\nTypeError: String.prototype.trim called on null or undefined\nTypeError: this is not a Date object.\nTypeError: Bind must be called on a function\nTypeError\nTypeError\nTypeError\nTypeError: String.prototype.toString requires that 'this' be a String\n",
+    );
+}
+
+/// `Date.prototype` methods the host runs from the Date methods on (by the
+/// cell's entry code, `call_date_method`): on Dates with own properties (an
+/// own `name` and `message` do not make `toString` an error's, an own
+/// `toISOString` is the one `JSON.stringify` reaches), invalid Dates, and
+/// receivers that are no Date.
+#[test]
+fn date_methods_from_the_date_arms() {
+    let source = r##"
+const P = Date.prototype, out = [];
+for (let i = 0; i < 40; i++) {
+  const d = new Date(Date.UTC(2020, i % 12, 1 + i, 3, 4, 5, 6));
+  out.push(d.toISOString(), d.toUTCString(), d.getUTCDay(), d.valueOf(), d.getTime(), d.toJSON(), d.getYear() - d.getFullYear());
+  const e = new Date(i * 1e9); e.name = "N"; e.message = "M"; out.push(String(e.toString() === e.toString()), e.toString().length > 0, P.toISOString.call(e));
+  const f = new Date(0); f.name = "Nm"; f.message = "Msg"; out.push(f.toString() === new Date(0).toString(), f.toString().includes("Nm"));
+  const g = new Date(5e11); g.toISOString = () => "own"; out.push(g.toISOString(), P.toISOString.call(g), JSON.stringify({ g }));
+  out.push(d.setUTCHours(i), d.toISOString(), d[Symbol.toPrimitive]("number"), P.getUTCDate.call(d), new Date(NaN).getTime(), String(new Date(NaN)));
+  for (const fn of [() => P.toISOString.call({}), () => new Date(NaN).toISOString(), () => P.getTime.call(1), () => P.valueOf.call(Object.create(P))]) {
+    try { fn(); out.push("no throw"); } catch (x) { out.push(x.constructor.name); }
+  }
+}
+let h = 0; const all = out.join("\n"); for (let i = 0; i < all.length; i++) h = (h * 31 + all.charCodeAt(i)) % 1000000007;
+console.log(out.length, all.length, h);
+console.log(out.slice(0, 26).join(" "));
+"##;
+    same_everywhere(
+        source,
+        "1000 12661 977488864\n2020-01-01T03:04:05.006Z Wed, 01 Jan 2020 03:04:05 GMT 3 1577847845006 1577847845006 2020-01-01T03:04:05.006Z -1900 true true 1970-01-01T00:00:00.000Z true false own 1985-11-05T00:53:20.000Z {\"g\":\"own\"} 1577837045006 2020-01-01T00:04:05.006Z 1577837045006 1 NaN Invalid Date TypeError RangeError TypeError TypeError 2020-02-02T03:04:05.006Z\n",
     );
 }

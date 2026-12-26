@@ -953,7 +953,13 @@ impl Interp {
                     return Err(self.type_error("this is not a Date object."));
                 }
                 self.date_method_resolved = true;
-                let r = self.call_method(this_val, &name, args);
+                // (A method its cell's entry code names: the Date methods
+                // straight away.)
+                let r = if entry != 0 {
+                    self.call_date_method(this_val, &name, args)
+                } else {
+                    self.call_method(this_val, &name, args)
+                };
                 self.date_method_resolved = false;
                 return Ok(r?.unwrap_or(NanBox::undefined()));
             }
