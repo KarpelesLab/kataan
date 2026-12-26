@@ -1504,9 +1504,12 @@ pub(super) struct NumGen {
 /// receiver walked and kept in the site's cache, the method looked up
 /// through the site's chain cache and proved the built-in `native`, kept
 /// too); only a call (never made there) empties those slots. Proved once
-/// at every entry, it holds for every iteration, and the call itself is the
-/// bare computation. A miss leaves for the plain copy, whose call refills
-/// what it can.
+/// at every entry, it holds for every iteration (no op of the body stores
+/// the method's key, `math_stores_key`, and a store under a computed key
+/// that would replace the proved method leaves for the copy first:
+/// [`NumGen::math_proofs_at`]), and the call itself is the bare
+/// computation. A miss leaves for the plain copy, whose call refills what
+/// it can.
 #[derive(Clone, Copy)]
 pub(super) struct MathProof {
     pc: usize,
@@ -4078,7 +4081,10 @@ impl NumGen {
     /// `sites`: the cached path's calls whose method key no op of the body
     /// stores. A call qualifies in a speculative region (with no integer
     /// version) whose receiver register the same iteration read, past the
-    /// last join, from a global binding the region never writes.
+    /// last join, from a global binding the region never writes. (A
+    /// receiver that another op writes — a local, a parameter, a property
+    /// read — is no candidate: its call checks the receiver it finds
+    /// against its cache slots every time.)
     pub(super) fn plan_math_proofs(&mut self, sites: &[MathProof]) {
         for &m in sites {
             let pc = m.pc;
@@ -4141,6 +4147,29 @@ impl NumGen {
         }
     }
 
+    /// For a store at `pc` under a computed String key that replaces an
+    /// existing data property's value in place (the generic tier's
+    /// `key_probe` path, which makes no call), emitted now in a speculative
+    /// region's fast version: the region's entry-proved calls
+    /// ([`MathProof`]), as each one's proof slot and method site (whose
+    /// `MethodSite::fill_math` memo may be what proved it instead). The key
+    /// may name such a call's method (`B[k] = f` on a receiver `{ sqrt:
+    /// Math.sqrt }`), so a store replacing the value either one holds
+    /// leaves for the copy first.
+    pub(super) fn math_proofs_at(&self, pc: usize) -> Vec<(i32, u64)> {
+        let Some(ri) = self.region_at(pc) else {
+            return Vec::new();
+        };
+        if self.copy || (self.imode.is_some() && !self.spec_int_mode()) {
+            return Vec::new();
+        }
+        self.math_proofs
+            .iter()
+            .filter(|m| m.region == ri)
+            .map(|m| (m.proof, m.site))
+            .collect()
+    }
+
     /// Whether the inline `Math.f(x)` call at `pc`, emitted now, is the
     /// fast version's and its entry check proves it ([`MathProof`]): its
     /// receiver and method checks are left out.
@@ -4199,6 +4228,10 @@ impl NumGen {
             a.p_object_not_exotic(l, copy);
             a.g_store(r::RBP, m.key, RAX);
             a.g_store(r::RBP, m.cell, r::RCX);
+            // (A new key's proof is its own: the copy's call trusts a
+            // proof stored for the receiver its key names, and a lookup
+            // below that misses leaves for the copy with no call.)
+            a.store_empty(m.proof);
             a.bind(have);
             // A chain-cache miss is filled here, from the binding's value
             // (rooted), and the lookup tried once more: the copy's call

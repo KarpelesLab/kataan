@@ -14382,9 +14382,15 @@ impl JitFunction {
                             // (no inline store or definition of it), the lookup
                             // would find that very value — only Rust code
                             // (behind a call, which empties both keys) can
-                            // otherwise change, shadow or remove it. (The key is
-                            // stored only once the lookup on this receiver found
-                            // it; a walk to another receiver looks it up again.)
+                            // otherwise change, shadow or remove it (an
+                            // in-place store under a computed String key that
+                            // replaces the proved value empties the proof:
+                            // `SetElem`). A walk to another receiver stores its
+                            // key with the proof emptied, so a proof is always
+                            // its key's own: else a walk that then leaves with
+                            // no call (a speculative loop's fast version
+                            // leaving for its copy) would pair the new
+                            // receiver with the old one's proof.
                             let crate::nbvm::Op::CallMethod { key, .. } = bytecode.get(op_idx)?
                             else {
                                 return None;
@@ -14608,6 +14614,7 @@ impl JitFunction {
                             family_checks!(recv_cache::Family::Obj, general);
                             a.g_store(call_seq::r::RBP, m_slot(mi, 0), call_seq::r::RAX);
                             a.g_store(call_seq::r::RBP, m_slot(mi, 1), call_seq::r::RCX);
+                            a.store_empty(m_slot(mi, 2));
                             a.jmp(have);
                         }
                         // A chain-cache miss: refill it from the receiver
@@ -20176,6 +20183,39 @@ impl JitFunction {
                             }
                         }
                         a.p_obj_slot_addr(&layout, R::R11, helper);
+                        // The key may be an inline `Math.f(x)` site's
+                        // method, which `math_stores_key` cannot see: a
+                        // store replacing a value some site's proof holds
+                        // empties that proof (its next call looks the
+                        // method up again), or, for a call a fast version's
+                        // entry proved, which looks nothing up, leaves for
+                        // the copy first (`NumGen::math_proofs_at`).
+                        // (A method is a heap handle: replacing any other
+                        // value, or a value with itself, changes no proof.)
+                        if !math_sites.is_empty() {
+                            let same = a.new_label();
+                            a.g_load(R::RAX, R::R11, 0);
+                            a.p_cmp_handle_floor(R::RAX);
+                            a.g_jcc(call_seq::cc::B, same);
+                            a.g_cmp(R::RAX, R::R8);
+                            a.g_jcc(call_seq::cc::E, same);
+                            let memo = props::MethodSite::math_offsets()[3];
+                            for (proof, site) in num.math_proofs_at(op_idx) {
+                                a.g_cmp_mem(R::RAX, R::RBP, proof);
+                                a.g_jcc(call_seq::cc::E, helper);
+                                a.g_movabs(R::RCX, site);
+                                a.g_cmp_mem(R::RAX, R::RCX, memo);
+                                a.g_jcc(call_seq::cc::E, helper);
+                            }
+                            for mi in 0..math_sites.len() {
+                                let kept = a.new_label();
+                                a.g_cmp_mem(R::RAX, R::RBP, m_slot(mi, 2));
+                                a.g_jcc(call_seq::cc::NE, kept);
+                                a.store_empty(m_slot(mi, 2));
+                                a.bind(kept);
+                            }
+                            a.bind(same);
+                        }
                         a.g_store(R::R11, 0, R::R8);
                         a.jmp(done);
                         // A key of the same text (the text memo): its slot.

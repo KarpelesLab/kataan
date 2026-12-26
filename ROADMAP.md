@@ -561,6 +561,34 @@ These make Kataan more than a fast interpreter. They are *engine* capabilities
 > class field's `InitProp` takes the general add (~48 instructions), and
 > the polymorphic `s.area()` guard ~35 per call.
 >
+> **Fixed (2026-12-26): numeric tier, a `Math.f(x)` receiver or method
+> changed mid-loop.** `let m = Math; for (…) { if (i === k) m = M;
+> s += m.sqrt(i); }` kept computing `Math.sqrt` on x86-64 after the switch
+> until the next back-edge poll entered a recompiled body (73 iterations
+> eager, 573 by default; first activations, before the site's `MathMemo`
+> holds). Not the entry proof (`plan_math_proofs` proves only a receiver
+> read from a global the region never writes): the per-call cached path
+> trusts its proof slot whenever its receiver key matches, and its walk to
+> a new receiver stored the key but kept the old receiver's proof, so a
+> fast version that then left for its copy (no call: nothing emptied the
+> slots) paired `M` with `Math.sqrt`'s proof. The walk, and the entry
+> check's, now empty the proof with the key they store. Same proof, second
+> hole: a computed-key store in place (`B[k] = f` through `key_probe`, no
+> call) could rewrite a site's method where no literal store names the key
+> (`math_stores_key`), past the per-call proof and an entry-proved call
+> alike; it now empties every proof holding the value it replaces, and in
+> a fast version leaves for the copy first when it replaces an entry-proved
+> call's method (`NumGen::math_proofs_at`). `tests/jit_numeric_receiver.rs`
+> covers locals, parameters, captured bindings, properties, elements,
+> `this`, inlined callees, `imul`/`clz32`/`max`/rounding and unguarded
+> arguments, `globalThis.Math = M`, `Math.sqrt = f` and its computed-key,
+> `defineProperty`, getter, `delete` and prototype forms, and sloppy
+> aliasing (mapped `arguments`, `eval`, `this`); aarch64 (qemu) already
+> printed node's output for all of them. `bench/js`–`js4` instructions
+> unchanged (callgrind, every program within ±0.01%: nbody_like 930.64M,
+> loop_arith 509.72M before and after); a loop storing `o[k] = i` beside
+> `Math.sqrt(i)` pays 3 instructions per iteration.
+>
 > **Remaining:** direct `eval` / `Env` bodies keep a function interpreted
 > (`TailCallThis` is only emitted in such bodies, after an `Env` callee
 > lookup, so it gates nothing on its own); call-heavy code is ~1.6x node
