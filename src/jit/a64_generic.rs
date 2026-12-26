@@ -848,6 +848,11 @@ pub(crate) fn compile_with(
     // reach, each key emptied as the receiver cache's.
     let inl_slots = inl.map(|p| super::a64_inline::Slots::at(i64::from(frame), p.levels));
     let frame = frame + inl_slots.map_or(0, |s| s.bytes());
+    // (A polymorphic site's shared identification, `a64_inline::Share`.)
+    let poly_slots = inl
+        .filter(|p| p.shares())
+        .map(|_| super::a64_inline::PolySlots::at(i64::from(frame)));
+    let frame = frame + poly_slots.map_or(0, |_| super::a64_inline::PolySlots::BYTES);
     let (inl_proofs, proof_bytes) = inl.map_or((Vec::new(), 0), |p| {
         p.proofs(i64::from(frame), i64::from(496 - frame))
     });
@@ -1841,7 +1846,7 @@ pub(crate) fn compile_with(
                     (dst, key, caps, n_caps),
                     (ms, p.max_argc, inl_proofs.get(gi).copied().flatten()),
                     p.levels,
-                    ctor,
+                    (ctor, poly_slots),
                     s,
                     &walks,
                     (hit, miss, fused),
@@ -4918,6 +4923,13 @@ pub(super) mod tests {
         .expect("inlined");
         let plan = super::super::a64_inline::Plan::new(&e.ops, e.orig_of.clone()).expect("plan");
         assert_eq!(plan.guards.len(), 5, "two sites of two ways, one of one");
+        // (Each two-way site's second way takes what its first found.)
+        let later = plan
+            .guards
+            .iter()
+            .filter(|g| g.share == Some(super::super::a64_inline::Share::Later))
+            .count();
+        assert!(plan.shares() && later == 2, "the later ways share");
         for g in &plan.guards {
             assert!((g.pc + 2..g.leave).all(|q| plan.region[q].is_some()));
             assert!(plan.region[g.pc].is_none() && plan.region[g.leave].is_none());

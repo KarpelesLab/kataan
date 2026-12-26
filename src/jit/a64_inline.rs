@@ -283,6 +283,77 @@ pub(crate) struct Guard {
     /// `inline::Candidate::nested`) `2` or `3`.
     pub level: u8,
     pub parent: Option<u32>,
+    /// How a polymorphic site's ways share one identification ([`Share`]).
+    pub share: Option<Share>,
+}
+
+/// A polymorphic site's ways (`Op::InlineGuard::poly`), whose guards run in
+/// a row — each later way is reached only by the miss of the one before —
+/// identify the callee once: the first way leaves the callee it found (its
+/// key, its captures' pointer and the value, or no key when it found no VM
+/// closure or the limits do not hold) in the body's [`PolySlots`], which
+/// the later ways only compare their keys with. (They are read right after
+/// they are written, by the same site's next guards: one set of words
+/// serves every site.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Share {
+    /// The first way: identifies, and leaves what it found.
+    First,
+    /// A later way: takes what the first left.
+    Later,
+}
+
+/// Whether the later-way guard at `pc` (of a polymorphic site) is reached
+/// only by the miss of the previous way's guard of the same call (the test
+/// right after it): the op before it is the previous way's closing jump,
+/// and nothing else branches to it.
+fn chained(ops: &[Op], pc: usize) -> bool {
+    let Some(Op::InlineGuard { call, poly, .. }) = ops.get(pc) else {
+        return false;
+    };
+    let Some(prev) = (0..pc).rev().find(|&g| {
+        matches!(ops[g], Op::InlineGuard { call: c, poly: p, .. } if c == *call && p + 1 == *poly)
+    }) else {
+        return false;
+    };
+    let Op::InlineGuard { dst, .. } = ops[prev] else {
+        return false;
+    };
+    matches!(ops.get(prev + 1), Some(Op::JumpIfFalse { target, cond }) if *target == pc && *cond == dst)
+        && matches!(
+            pc.checked_sub(1).and_then(|p| ops.get(p)),
+            Some(Op::Jump { .. })
+        )
+        && !ops.iter().enumerate().any(|(j, o)| {
+            j != prev + 1
+                && matches!(o, Op::Jump { target } | Op::JumpIfFalse { target, .. }
+                    | Op::PushHandler { target, .. } if *target == pc)
+        })
+}
+
+/// The frame words a polymorphic site's first way leaves its callee in
+/// ([`Share`], `fp`-relative): its key (all ones for none: no key is), its
+/// captures' pointer and its value.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PolySlots {
+    pub key: i64,
+    pub caps: i64,
+    pub callee: i64,
+}
+
+impl PolySlots {
+    /// The frame bytes they take.
+    pub(crate) const BYTES: i32 = 32;
+
+    /// At frame offset `base`.
+    #[must_use]
+    pub(crate) fn at(base: i64) -> Self {
+        Self {
+            key: base,
+            caps: base + 8,
+            callee: base + 16,
+        }
+    }
 }
 
 /// A spliced body's inlined calls, as the emitter lowers them.
@@ -348,6 +419,7 @@ impl Plan {
                     callee,
                     ref args,
                     dst,
+                    poly,
                     ..
                 } => {
                     if !matches!(ops.get(pc + 1), Some(Op::JumpIfFalse { cond, .. }) if *cond == dst)
@@ -389,6 +461,12 @@ impl Plan {
                         in_loop,
                         level: u8::try_from(open.len() + 1).ok()?,
                         parent: open.last().map(|&(p, _)| p),
+                        share: match (poly & 0xff, poly >> 8) {
+                            (_, 0 | 1) => None,
+                            (0, _) => Some(Share::First),
+                            _ if chained(ops, pc) => Some(Share::Later),
+                            _ => None,
+                        },
                     });
                     open.push((g, pc + 2));
                 }
@@ -417,6 +495,13 @@ impl Plan {
         })
     }
 
+    /// Whether a polymorphic site's ways share their identification
+    /// ([`Share`]): the body then keeps [`PolySlots`].
+    #[must_use]
+    pub(crate) fn shares(&self) -> bool {
+        self.guards.iter().any(|g| g.share == Some(Share::First))
+    }
+
     /// The guards' proofs ([`Proof`]), the words from frame offset `base`
     /// on (at most `budget` bytes, and [`MAX_PROOFS`]): those of the
     /// guards in loops. Returns them and the bytes they take.
@@ -428,6 +513,9 @@ impl Plan {
             .guards
             .iter()
             .map(|g| {
+                if g.share == Some(Share::Later) {
+                    return None;
+                }
                 let bytes = match g.src {
                     Src::Reg(_) => 16,
                     Src::Method(..) | Src::Accessor(_) => 32,
@@ -576,7 +664,7 @@ pub(crate) fn emit_guard(
     (dst, key, caps, n_caps): (Reg, u64, Reg, u16),
     (ms, room, proof): (u64, usize, Option<Proof>),
     levels: u8,
-    ctor: Option<(u64, u64)>,
+    (ctor, poly): (Option<(u64, u64)>, Option<PolySlots>),
     s: &Slots,
     walks: &Walks<'_>,
     (hit, miss, fused): (Label, Label, bool),
@@ -584,161 +672,192 @@ pub(crate) fn emit_guard(
     use super::call_seq::{FRAME_HEADER, STACK_BASE, STACK_LIMIT, STACK_SP_LIMIT, STACK_TOP};
     let fail = a.new_label();
     let proven = a.new_label();
-    // 0. The proof: the same callee value (a method: the same receiver,
-    //    whose holder still holds the method found) since the last call.
-    if let Some(p) = proof {
-        let full = a.new_label();
-        let r = match g.src {
-            Src::Reg(c) | Src::Method(c, _) | Src::Accessor(c) | Src::Construct(c) => c,
-        };
-        a.ldr(9, REGS, slot(r));
-        a.mvn(10, 9);
-        a.ldr(11, FP, p.key);
-        a.cmp(10, 11);
-        a.b_cond(Cond::Ne, full);
-        if let Src::Method(..) | Src::Accessor(_) = g.src {
-            a.ldr(15, FP, p.holder);
-            a.ldr(9, 15, 0);
-            a.ldr(10, FP, p.method);
-            a.cmp(9, 10);
-            a.b_cond(Cond::Ne, full);
-        }
-        a.ldr(12, FP, p.caps);
-        a.b(proven);
-        a.bind(full);
-    }
-    // 1. The callee value, in x9 (a method's holder slot address in x8).
-    match g.src {
-        Src::Reg(c) => a.ldr(9, REGS, slot(c)),
-        Src::Method(recv, _) => {
-            // (A hosted run's chain cache, as the call op's lookup.)
-            let got = a.new_label();
-            a.ldrb(10, CTX, i64::from(l.hosted));
-            a.cbz(10, fail);
-            a.ldr(9, REGS, slot(recv));
-            (walks.walk)(a, fail);
-            (walks.chain)(a, ms, (got, fail, fail));
-            a.bind(got);
-            a.mov(8, 15);
-        }
-        Src::Accessor(recv) => {
-            let got = a.new_label();
-            a.ldrb(10, CTX, i64::from(l.hosted));
-            a.cbz(10, fail);
-            a.ldr(9, REGS, slot(recv));
-            (walks.walk)(a, fail);
-            emit_accessor_lookup(a, l, ms, (got, fail));
-            a.bind(got);
-            a.mov(8, 15);
-        }
-        Src::Construct(_) => {}
-    }
-    // 2. The VM closure of `key`'s function: x12 = its captures. (A
-    //    construct: the function whose body the site's construct info
-    //    reports, with its captures, and the `this` it made, in x13.)
-    let identified = a.new_label();
-    if let (Src::Construct(c), Some((site, info))) = (g.src, ctor) {
-        a.sub_imm(SP, SP, 16);
-        a.mov(0, CTX);
-        a.ldr(1, REGS, slot(c));
-        a.mov(2, 1);
-        a.mov_sp(3, SP);
-        a.mov_wide(4, site);
-        a.call_abs(info);
-        a.ldr(13, SP, 0);
-        a.add_imm(SP, SP, 16);
+    // A polymorphic site's later way: the callee its first way found, the
+    // limits it checked (`Share`).
+    let later = g.share == Some(Share::Later) && poly.is_some();
+    let first = g.share == Some(Share::First) && poly.is_some();
+    let early = if first { a.new_label() } else { fail };
+    if let (true, Some(ps)) = (later, poly) {
+        a.ldr(10, FP, ps.key);
         a.mov_wide(11, key);
-        a.cmp(0, 11);
+        a.cmp(10, 11);
         a.b_cond(Cond::Ne, fail);
-        a.mov(12, 1);
-        a.ldr(9, REGS, slot(c));
-        a.b(identified);
-    }
-    let caps_heap = a.new_label();
-    let have_caps = a.new_label();
-    a.mov_imm(10, NanBox::handle(0).to_bits());
-    a.cmp(9, 10);
-    a.b_cond(Cond::Lo, fail);
-    a.ldr(11, CTX, i64::from(l.realm));
-    a.ldr(12, 11, i64::from(l.heap_ptr));
-    a.ldr(13, 11, i64::from(l.heap_len));
-    a.mov_w(14, 9);
-    a.cmp(14, 13);
-    a.b_cond(Cond::Hs, fail);
-    a.mov_imm(15, l.stride as u64);
-    a.mul(14, 14, 15);
-    a.add(14, 14, 12);
-    a.ldrb(10, 14, i64::from(l.off_cell_tag));
-    a.cmp_imm(10, i64::from(l.vmfn_disc));
-    a.b_cond(Cond::Ne, fail);
-    a.ldrb(11, 14, i64::from(l.off_vmfn_caps_inline_len));
-    a.cmp_imm(11, i64::from(crate::cell::ARRAY_ON_HEAP));
-    a.b_cond(Cond::Eq, caps_heap);
-    a.add_imm(12, 14, i64::from(l.off_vmfn_caps_inline));
-    a.b(have_caps);
-    a.bind(caps_heap);
-    a.ldr(12, 14, i64::from(l.off_vmfn_caps_ptr));
-    a.ldr(11, 14, i64::from(l.off_vmfn_caps_len));
-    a.bind(have_caps);
-    a.ldr_w(10, 14, i64::from(l.off_vmfn_func));
-    a.add_shifted(10, 10, 11, super::a64::Shift::Lsl, 32);
-    a.mov_wide(11, key);
-    a.cmp(10, 11);
-    a.b_cond(Cond::Ne, fail);
-    a.bind(identified);
-    // 3. The call sequence's limits: a nested call under both depth
-    //    limits, no realm being built, the native stack above its limit,
-    //    this window on the register stack and room for the header — for
-    //    as many activations as the body's levels (`levels`: an inner one
-    //    may find the outer ones pending, which its materialization pushes
-    //    first), so that one guard's checks are every guard's.
-    let extra = i64::from(levels.max(1) - 1);
-    let hdr_bytes = 8 * i64::from(levels.max(1)) * (FRAME_HEADER + room.max(g.args.len())) as i64;
-    a.ldr(11, CTX, i64::from(l.realm));
-    a.ldr(0, CTX, i64::from(l.call_depth));
-    a.cbz(0, fail);
-    a.ldr(1, 11, i64::from(l.max_depth));
-    if extra > 0 {
-        a.add_imm(0, 0, extra);
-    }
-    a.cmp(0, 1);
-    a.b_cond(Cond::Hs, fail);
-    a.ldr(2, 11, i64::from(l.total_depth));
-    if extra > 0 {
-        a.add_imm(2, 2, extra);
-    }
-    a.cmp(2, 1);
-    a.b_cond(Cond::Hs, fail);
-    a.ldrb(3, 11, i64::from(l.multi_realm));
-    a.cbnz(3, fail);
-    a.ldr(4, CTX, i64::from(l.stack));
-    a.ldr(5, 4, i64::from(STACK_SP_LIMIT));
-    a.mov_sp(6, SP);
-    a.cmp(6, 5);
-    a.b_cond(Cond::Lo, fail);
-    a.ldr(5, 4, i64::from(STACK_BASE));
-    a.cmp(REGS, 5);
-    a.b_cond(Cond::Lo, fail);
-    a.ldr(6, 4, i64::from(STACK_TOP));
-    a.cmp(REGS, 6);
-    a.b_cond(Cond::Hs, fail);
-    a.ldr(5, 4, i64::from(STACK_LIMIT));
-    a.add_imm(7, 6, hdr_bytes);
-    a.cmp(7, 5);
-    a.b_cond(Cond::Hi, fail);
-    // (Proved from here until the next call.)
-    if let Some(p) = proof {
-        let r = match g.src {
-            Src::Reg(c) | Src::Method(c, _) | Src::Accessor(c) | Src::Construct(c) => c,
-        };
-        if let Src::Method(..) | Src::Accessor(_) = g.src {
-            a.str(8, FP, p.holder);
-            a.str(9, FP, p.method);
+        a.ldr(12, FP, ps.caps);
+        a.ldr(9, FP, ps.callee);
+    } else {
+        // 0. The proof: the same callee value (a method: the same receiver,
+        //    whose holder still holds the method found) since the last call.
+        if let Some(p) = proof {
+            let full = a.new_label();
+            let r = match g.src {
+                Src::Reg(c) | Src::Method(c, _) | Src::Accessor(c) | Src::Construct(c) => c,
+            };
+            a.ldr(9, REGS, slot(r));
+            a.mvn(10, 9);
+            a.ldr(11, FP, p.key);
+            a.cmp(10, 11);
+            a.b_cond(Cond::Ne, full);
+            if let Src::Method(..) | Src::Accessor(_) = g.src {
+                a.ldr(15, FP, p.holder);
+                a.ldr(9, 15, 0);
+                a.ldr(10, FP, p.method);
+                a.cmp(9, 10);
+                a.b_cond(Cond::Ne, full);
+            }
+            a.ldr(12, FP, p.caps);
+            a.b(proven);
+            a.bind(full);
         }
-        a.str(12, FP, p.caps);
-        a.ldr(10, REGS, slot(r));
-        a.mvn(10, 10);
-        a.str(10, FP, p.key);
+        // 1. The callee value, in x9 (a method's holder slot address in x8).
+        match g.src {
+            Src::Reg(c) => a.ldr(9, REGS, slot(c)),
+            Src::Method(recv, _) => {
+                // (A hosted run's chain cache, as the call op's lookup.)
+                let got = a.new_label();
+                a.ldrb(10, CTX, i64::from(l.hosted));
+                a.cbz(10, early);
+                a.ldr(9, REGS, slot(recv));
+                (walks.walk)(a, early);
+                (walks.chain)(a, ms, (got, early, early));
+                a.bind(got);
+                a.mov(8, 15);
+            }
+            Src::Accessor(recv) => {
+                let got = a.new_label();
+                a.ldrb(10, CTX, i64::from(l.hosted));
+                a.cbz(10, early);
+                a.ldr(9, REGS, slot(recv));
+                (walks.walk)(a, early);
+                emit_accessor_lookup(a, l, ms, (got, early));
+                a.bind(got);
+                a.mov(8, 15);
+            }
+            Src::Construct(_) => {}
+        }
+        // 2. The VM closure of `key`'s function: x12 = its captures. (A
+        //    construct: the function whose body the site's construct info
+        //    reports, with its captures, and the `this` it made, in x13.)
+        let identified = a.new_label();
+        if let (Src::Construct(c), Some((site, info))) = (g.src, ctor) {
+            a.sub_imm(SP, SP, 16);
+            a.mov(0, CTX);
+            a.ldr(1, REGS, slot(c));
+            a.mov(2, 1);
+            a.mov_sp(3, SP);
+            a.mov_wide(4, site);
+            a.call_abs(info);
+            a.ldr(13, SP, 0);
+            a.add_imm(SP, SP, 16);
+            a.mov_wide(11, key);
+            a.cmp(0, 11);
+            a.b_cond(Cond::Ne, early);
+            a.mov(12, 1);
+            a.ldr(9, REGS, slot(c));
+            a.b(identified);
+        }
+        let caps_heap = a.new_label();
+        let have_caps = a.new_label();
+        a.mov_imm(10, NanBox::handle(0).to_bits());
+        a.cmp(9, 10);
+        a.b_cond(Cond::Lo, early);
+        a.ldr(11, CTX, i64::from(l.realm));
+        a.ldr(12, 11, i64::from(l.heap_ptr));
+        a.ldr(13, 11, i64::from(l.heap_len));
+        a.mov_w(14, 9);
+        a.cmp(14, 13);
+        a.b_cond(Cond::Hs, early);
+        a.mov_imm(15, l.stride as u64);
+        a.mul(14, 14, 15);
+        a.add(14, 14, 12);
+        a.ldrb(10, 14, i64::from(l.off_cell_tag));
+        a.cmp_imm(10, i64::from(l.vmfn_disc));
+        a.b_cond(Cond::Ne, early);
+        a.ldrb(11, 14, i64::from(l.off_vmfn_caps_inline_len));
+        a.cmp_imm(11, i64::from(crate::cell::ARRAY_ON_HEAP));
+        a.b_cond(Cond::Eq, caps_heap);
+        a.add_imm(12, 14, i64::from(l.off_vmfn_caps_inline));
+        a.b(have_caps);
+        a.bind(caps_heap);
+        a.ldr(12, 14, i64::from(l.off_vmfn_caps_ptr));
+        a.ldr(11, 14, i64::from(l.off_vmfn_caps_len));
+        a.bind(have_caps);
+        a.ldr_w(10, 14, i64::from(l.off_vmfn_func));
+        a.add_shifted(10, 10, 11, super::a64::Shift::Lsl, 32);
+        match (first, poly) {
+            // (A polymorphic site's first way: the callee for the later ways
+            // too, before its own key is compared, past the limits.)
+            (true, Some(ps)) => {
+                a.str(10, FP, ps.key);
+                a.str(12, FP, ps.caps);
+                a.str(9, FP, ps.callee);
+            }
+            _ => {
+                a.mov_wide(11, key);
+                a.cmp(10, 11);
+                a.b_cond(Cond::Ne, early);
+            }
+        }
+        a.bind(identified);
+        // 3. The call sequence's limits: a nested call under both depth
+        //    limits, no realm being built, the native stack above its limit,
+        //    this window on the register stack and room for the header — for
+        //    as many activations as the body's levels (`levels`: an inner one
+        //    may find the outer ones pending, which its materialization pushes
+        //    first), so that one guard's checks are every guard's.
+        let extra = i64::from(levels.max(1) - 1);
+        let hdr_bytes =
+            8 * i64::from(levels.max(1)) * (FRAME_HEADER + room.max(g.args.len())) as i64;
+        a.ldr(11, CTX, i64::from(l.realm));
+        a.ldr(0, CTX, i64::from(l.call_depth));
+        a.cbz(0, early);
+        a.ldr(1, 11, i64::from(l.max_depth));
+        if extra > 0 {
+            a.add_imm(0, 0, extra);
+        }
+        a.cmp(0, 1);
+        a.b_cond(Cond::Hs, early);
+        a.ldr(2, 11, i64::from(l.total_depth));
+        if extra > 0 {
+            a.add_imm(2, 2, extra);
+        }
+        a.cmp(2, 1);
+        a.b_cond(Cond::Hs, early);
+        a.ldrb(3, 11, i64::from(l.multi_realm));
+        a.cbnz(3, early);
+        a.ldr(4, CTX, i64::from(l.stack));
+        a.ldr(5, 4, i64::from(STACK_SP_LIMIT));
+        a.mov_sp(6, SP);
+        a.cmp(6, 5);
+        a.b_cond(Cond::Lo, early);
+        a.ldr(5, 4, i64::from(STACK_BASE));
+        a.cmp(REGS, 5);
+        a.b_cond(Cond::Lo, early);
+        a.ldr(6, 4, i64::from(STACK_TOP));
+        a.cmp(REGS, 6);
+        a.b_cond(Cond::Hs, early);
+        a.ldr(5, 4, i64::from(STACK_LIMIT));
+        a.add_imm(7, 6, hdr_bytes);
+        a.cmp(7, 5);
+        a.b_cond(Cond::Hi, early);
+        if first {
+            a.mov_wide(11, key);
+            a.cmp(10, 11);
+            a.b_cond(Cond::Ne, fail);
+        }
+        // (Proved from here until the next call.)
+        if let Some(p) = proof {
+            let r = match g.src {
+                Src::Reg(c) | Src::Method(c, _) | Src::Accessor(c) | Src::Construct(c) => c,
+            };
+            if let Src::Method(..) | Src::Accessor(_) = g.src {
+                a.str(8, FP, p.holder);
+                a.str(9, FP, p.method);
+            }
+            a.str(12, FP, p.caps);
+            a.ldr(10, REGS, slot(r));
+            a.mvn(10, 10);
+            a.str(10, FP, p.key);
+        }
     }
     // 4. Pending: the callee kept for the header, the captures in the
     //    inlined body's registers.
@@ -759,6 +878,12 @@ pub(crate) fn emit_guard(
         a.str(10, REGS, slot(dst));
     }
     a.b(hit);
+    if let (true, Some(ps)) = (first, poly) {
+        // (No callee for the later ways.)
+        a.bind(early);
+        a.mov_imm(10, EMPTY);
+        a.str(10, FP, ps.key);
+    }
     a.bind(fail);
     if !fused {
         a.mov_imm(10, NanBox::boolean(false).to_bits());
