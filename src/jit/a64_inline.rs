@@ -73,9 +73,9 @@
 //!
 //! Which sites a body inlines here ([`site_ok`], [`callee_ok`]): method
 //! calls, calls of a value, of a method read before their arguments and of
-//! a computed key's, property reads and writes of getters and setters
-//! (inherited, or the receiver's own), and `new` of a base constructor,
-//! at up to three levels. Every
+//! a computed key's, with spread arguments, property reads and writes of
+//! getters and setters (inherited, or the receiver's own), and `new` of a
+//! base constructor, at up to three levels. Every
 //! other site keeps its call. `KATAAN_JIT_A64INL=0` turns inlining off
 //! here.
 
@@ -100,10 +100,12 @@ pub(super) fn enabled() -> bool {
 /// Whether a call site of this kind gets its callee inlined here: a method
 /// call, a call of a value, a call of a method read before its arguments
 /// or of a computed key's (`recv[key](…)`, which `inline::expand` splits
-/// into the element read and the call of what it read), a property read
-/// or write that calls an inherited getter or setter, and `new` of a base
-/// constructor (not a derived class's, whose `super(…)` this backend does
-/// not inline).
+/// into the element read and the call of what it read), a call with
+/// spread arguments (`f(...a)`, which it splits into the spread into
+/// registers, `Op::SpreadInto`, and the plain call of them, its guard's
+/// fallback a `CallWithMethod`), a property read or write that calls an
+/// inherited getter or setter, and `new` of a base constructor (not a
+/// derived class's, whose `super(…)` this backend does not inline).
 #[must_use]
 pub(super) fn site_ok(op: &Op) -> bool {
     matches!(
@@ -112,6 +114,7 @@ pub(super) fn site_ok(op: &Op) -> bool {
             | Op::CallValue { .. }
             | Op::CallWithMethod { .. }
             | Op::CallKey { .. }
+            | Op::CallSpreadPlain { .. }
             | Op::GetProp { .. }
             | Op::SetProp { .. }
             | Op::SetPropStrict { .. }

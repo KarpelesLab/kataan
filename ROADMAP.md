@@ -5329,6 +5329,23 @@ a data property mid-loop, two receivers taking turns at one site, an own
 accessor shadowing an inherited one, a throwing setter, an accessor on a
 function).
 
+**aarch64 inlined spread calls (2026-12-26)** (§2.1): a call with spread
+arguments (`f(...xs)`, `o.m(...xs)`, `Op::CallSpreadPlain`) is inlined on
+aarch64 as on x86-64: `inline::split_spread` makes it the spread into
+registers (`Op::SpreadInto`) and the plain call of them, its guard's
+fallback a `CallWithMethod`. The spread is inline (the x86-64 tier's):
+over a plain array whose iteration the realm's published array-iteration
+open still proves the built-in one, of exactly as many elements as the
+callee's parameters, none a hole; anything else is the spread call itself.
+That call now goes through `jit_helper_call_spread`, which first publishes
+a plain array's iteration (`iter_fast::can_open`) — without it the
+interpreter's op never did, and the inline test never held. Per iteration
+(qemu, against 5f166e91): `s += add3(...arr)` 1,090 → 216. New fixture
+`spread.cjs` (a function's and a method's spread calls, items before the
+spread, arrays shorter and longer than the parameters, holes, a string's
+and a `Set`'s spread, the array iterator replaced mid-loop, a callee
+reading `arguments`).
+
 **aarch64 numeric tier: loop regions (2026-12-26)** (§2.1): the aarch64
 baseline body gets the numeric tier's loop regions
 (`src/jit/a64_numtier.rs`). An innermost loop whose ops are all

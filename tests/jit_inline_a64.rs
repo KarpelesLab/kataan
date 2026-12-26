@@ -12,11 +12,12 @@
 //! and three levels deep, the objects compiled code allocates and grows
 //! inline (`objects.cjs`), proper tail calls (`tailcalls.cjs`; and
 //! `ptc.cjs`, deep enough to overflow any stack that keeps their frames,
-//! recorded from the interpreter: Node has no proper tail calls), and
-//! accessors a receiver owns (`ownacc.cjs`). Every fixture runs
-//! interpreted (`KATAAN_JIT=0`), with the default tiering, and with every
-//! function compiled on its first call (`KATAAN_JIT=eager`), which must
-//! all print Node's output.
+//! recorded from the interpreter: Node has no proper tail calls),
+//! accessors a receiver owns (`ownacc.cjs`) and calls with spread
+//! arguments (`spread.cjs`). Every fixture runs interpreted
+//! (`KATAAN_JIT=0`), with the default tiering, and with every function
+//! compiled on its first call (`KATAAN_JIT=eager`), which must all print
+//! Node's output.
 #![cfg(feature = "cli")]
 
 use std::path::PathBuf;
@@ -147,6 +148,11 @@ fn deep_tail_calls_do_not_overflow() {
 #[test]
 fn own_accessors_match_node() {
     check("ownacc.cjs");
+}
+
+#[test]
+fn spread_calls_match_node() {
+    check("spread.cjs");
 }
 
 /// The hot callers of the fixtures do inline their calls (the compile log

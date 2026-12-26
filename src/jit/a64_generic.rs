@@ -206,6 +206,11 @@ pub(crate) struct Helpers {
     /// trampoline), and a tail call guard's (the fall-off sentinel when it
     /// declines: the call op after it runs).
     pub tail_call: u64,
+    /// `jit_helper_call_spread(ctx, regs, n_regs, op, site, _) -> 0 |
+    /// throw`: a `CallSpreadPlain` as the interpreter makes it, which first
+    /// fills its site and publishes a plain array's iteration
+    /// (`iter_fast::can_open`) to the inline `SpreadInto`.
+    pub call_spread: u64,
 }
 
 /// The heap layout the inline property read walks (every offset from the
@@ -397,6 +402,11 @@ pub(crate) struct Sites {
     )>,
     /// Per op: its index in `accessors`, if it has one.
     pub accessor_at: Vec<Option<usize>>,
+    /// Per `CallSpreadPlain`, in op order: the call site its slow path
+    /// (`jit_helper_call_spread`) fills, which also publishes a plain
+    /// array's iteration to an inlined spread's inline test (`SpreadInto`).
+    /// No native sequence enters its ways.
+    pub spreads: Vec<core::cell::UnsafeCell<super::CallSite>>,
 }
 
 impl Sites {
@@ -507,6 +517,11 @@ impl Sites {
             num: super::a64_numtier::Plan::default(),
             accessors,
             accessor_at,
+            spreads: ops
+                .iter()
+                .filter(|op| matches!(op, Op::CallSpreadPlain { .. }))
+                .map(|_| core::cell::UnsafeCell::new(super::CallSite::new()))
+                .collect(),
             globals: (0..g)
                 .map(|_| core::cell::UnsafeCell::new([0; 2]))
                 .collect(),
@@ -989,6 +1004,7 @@ pub(crate) fn compile_with(
     let mut next_call = 0usize;
     let mut next_cmethod = 0usize;
     let mut next_wmethod = 0usize;
+    let mut next_spread = 0usize;
     // Each literal site's word in `sites.lits`, by pc.
     let lit_word: Vec<Option<usize>> = {
         let mut k = 0;
@@ -2373,6 +2389,81 @@ pub(crate) fn compile_with(
                 a.cmp(0, 9);
                 a.b_cond(Cond::Eq, thrown);
                 a.bind(done);
+            }
+            // An inlined `f(...xs)`'s spread (`inline::split_spread`), as on
+            // x86-64: over a plain array whose iteration is the built-in one
+            // (the realm's published array-iteration open still holds, the
+            // array has no side-table state and the running realm's default
+            // `[[Prototype]]` record) of exactly `dsts.len()` elements, none
+            // a hole, those elements and `true` inline; anything else
+            // `false` (the site's spread call then makes the call, and
+            // publishes the iteration memo this test reads).
+            Op::SpreadInto { ok, src, ref dsts } if dsts.len() <= 32 => {
+                use crate::realm::builtins_fast::ArrayIterJit as J;
+                use core::mem::offset_of;
+                let slow = a.new_label();
+                let fin = a.new_label();
+                let jit = |f: usize| (offset_of!(crate::realm::Realm, array_iter_jit) + f) as i64;
+                a.ldr(11, CTX, i64::from(l.realm));
+                a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+                a.ldr(10, 10, 0);
+                a.ldr(12, 11, jit(offset_of!(J, stamp)));
+                a.cmp(10, 12);
+                a.b_cond(Cond::Ne, slow);
+                for (at, f) in [
+                    (offset_of!(J, iter_ptr), offset_of!(J, iter_fn)),
+                    (offset_of!(J, next_ptr), offset_of!(J, next_fn)),
+                ] {
+                    a.ldr(12, 11, jit(at));
+                    a.ldr(12, 12, 0);
+                    a.ldr(13, 11, jit(f));
+                    a.cmp(12, 13);
+                    a.b_cond(Cond::Ne, slow);
+                }
+                a.ldr(9, REGS, slot(src));
+                walk(&mut a, slow);
+                array_family(&mut a, slow);
+                a.ldr(11, CTX, i64::from(l.realm));
+                a.ldrb(10, 11, i64::from(l.array_tag));
+                a.ldrb(13, 14, i64::from(l.off_arr_proto_set));
+                a.cmp(10, 13);
+                a.b_cond(Cond::Ne, slow);
+                array_elems(&mut a);
+                a.cmp_imm(12, dsts.len() as i64);
+                a.b_cond(Cond::Ne, slow);
+                a.mov_imm(10, hole_bits);
+                for i in 0..dsts.len() {
+                    a.ldr(11, 13, 8 * i as i64);
+                    a.cmp(11, 10);
+                    a.b_cond(Cond::Eq, slow);
+                }
+                for (i, &d) in dsts.iter().enumerate() {
+                    a.ldr(11, 13, 8 * i as i64);
+                    a.str(11, REGS, slot(d));
+                }
+                a.mov_imm(10, true_bits);
+                a.str(10, REGS, slot(ok));
+                a.b(fin);
+                a.bind(slow);
+                a.mov_imm(10, false_bits);
+                a.str(10, REGS, slot(ok));
+                a.bind(fin);
+            }
+            // A call with spread arguments: the interpreter's, through the
+            // helper that publishes a plain array's iteration first (as on
+            // x86-64), so an inlined spread's inline test (`SpreadInto`)
+            // finds it.
+            Op::CallSpreadPlain { .. } => {
+                let site = sites.spreads.get(next_spread)?.get() as u64;
+                next_spread += 1;
+                a.mov(0, CTX);
+                a.mov(1, REGS);
+                a.mov_imm(2, n_regs as u64);
+                a.mov_wide(3, core::ptr::from_ref(op) as u64);
+                a.mov_wide(4, site);
+                a.mov_imm(5, 0);
+                a.call_abs(h.call_spread);
+                a.cbnz(0, thrown);
             }
             // A proper tail call (a strict `return f(…)`), as on x86-64:
             // while the realm's call depth is under half its limit, the
@@ -4699,6 +4790,7 @@ impl super::JitProto {
             has_prop: helpers.has_prop as usize as u64,
             site_fill: helpers.site_fill as usize as u64,
             tail_call: helpers.tail_call as usize as u64,
+            call_spread: helpers.call_spread as usize as u64,
         };
         let jl = super::compute_jit_layout();
         let (heap_ptr, heap_len) = (jl.props.heap_ptr, jl.props.heap_len);
@@ -4891,6 +4983,7 @@ pub(super) mod tests {
         has_prop: 0x2_c000,
         site_fill: 0x2_d000,
         tail_call: 0x3_0000,
+        call_spread: 0x3_1000,
     };
 
     pub(in crate::jit) const L: Layout = Layout {
