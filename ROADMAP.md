@@ -5790,6 +5790,34 @@ plain calls, a callee that throws and its stack, a loop in a `try`, a
 callee replaced after the recompile), and a test that `long` is
 recompiled.
 
+**aarch64 shared limits proof of inlined guards (2026-12-26)** (§2.1):
+every inlined call's guard of a body checks the same call-sequence limits
+(both depth limits, no realm being built, the native stack, the register
+window and room for the headers — for the body's largest argument count
+and deepest level), and only Rust code, behind a call, changes what they
+read. A frame word (`a64_inline::Slots::limits`) now records that one
+guard's check passed, emptied by the prologue and after every call; a
+guard whose identity proof misses — a closure of the same function with
+other captures (`fs[i](r)`), a method guard without a layout proof —
+decodes its callee and skips the check (`KATAAN_JIT_A64LIMITS=0` turns it
+off). Per iteration (qemu, against the entry above): the recompiled
+`fs[i](r)` 279 → 253 per call; richards_like's scheduler step 21,615 →
+21,092. `bench/js` (qemu) after this entry and the eight before it,
+against 8a2f1484: 19.957G → 17.991G instructions (−9.85%: closures 2.271G
+→ 0.889G, −60.8%; richards_like 1.689G → 1.283G, −24.0%; method_calls
+1.977G → 1.840G, −7.0%; fib −6.1%; nbody_like −0.17%; regex −0.16%;
+loop_arith +0.18%, the back-edge poll's recompilation question now asked
+of its aarch64 body; sort +0.07%; the rest within ±0.04%). Still open on
+aarch64, by value: a call from an inlined body is the interpreter's
+(`f.call(this, …)` in an inlined method, a callee past the inlining
+depth); property reads in inlined bodies walk their receiver each time
+(the receiver cache's shape-free ways and stride prediction); allocation
+sinking (method_calls' `new Vec` per iteration, objects_alloc 4.5×
+x86-64's); a derived class's `InitFields` with fields (the helper's, as on
+x86-64); inlined callees that make tail calls (`inline::untail`, left out
+here); the polymorphic ways' own memos (`IdentMemo`, `poly_direct`); a far
+array's growth past the pooled part's one value (the helper's).
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored

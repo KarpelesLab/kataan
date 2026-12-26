@@ -646,9 +646,23 @@ pub(crate) struct Slots {
 }
 
 impl Slots {
-    /// The frame bytes they take.
+    /// The frame bytes they take (with the limits word's).
     pub(crate) fn bytes(&self) -> i32 {
-        16 * i32::from(self.levels)
+        16 * i32::from(self.levels) + 16
+    }
+
+    /// The **limits** word: nonzero while a guard's check of the call
+    /// sequence's limits holds — set when one passes, emptied by the
+    /// prologue and after every call (`A64Assembler::clear_after_calls`).
+    /// Every guard of a body checks the same limits (for the body's largest
+    /// argument count and its deepest level, `emit_guard`), and only Rust
+    /// code, behind a call, changes what they read (the depths, the stacks,
+    /// the realm), so while the word is set a guard skips its own check — a
+    /// guard whose proof misses (a closure of the same function with other
+    /// captures, `fs[i](r)`) still decodes its callee, no more.
+    #[must_use]
+    pub(crate) fn limits(&self) -> i64 {
+        self.base + 16 * i64::from(self.levels)
     }
 
     /// At frame offset `base`, for `levels` levels.
@@ -741,6 +755,16 @@ pub(crate) fn emit_prologue(a: &mut A64Assembler, s: &Slots) {
     for level in 1..=s.levels {
         a.str(9, FP, s.hdr(level));
     }
+    if limits_proofs_enabled() {
+        a.str(ZR, FP, s.limits());
+    }
+}
+
+/// Whether a body's guards share the proof of their limits ([`Slots::limits`];
+/// `KATAAN_JIT_A64LIMITS=0` turns it off; read once per process).
+pub(crate) fn limits_proofs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64LIMITS").is_none_or(|v| v != "0"))
 }
 
 /// A [`Src::Construct`] guard's call site (the construct op's), its leaf
@@ -1066,6 +1090,13 @@ pub(crate) fn emit_guard(
         let extra = i64::from(levels.max(1) - 1);
         let hdr_bytes =
             8 * i64::from(levels.max(1)) * (FRAME_HEADER + room.max(g.args.len())) as i64;
+        // (Unless they were checked since the last call: `Slots::limits`.)
+        let limits_ok = a.new_label();
+        let shared = limits_proofs_enabled() && g.args.len() <= room;
+        if shared {
+            a.ldr(11, FP, s.limits());
+            a.cbnz(11, limits_ok);
+        }
         a.ldr(11, CTX, i64::from(l.realm));
         a.ldr(0, CTX, i64::from(l.call_depth));
         a.cbz(0, early);
@@ -1098,6 +1129,11 @@ pub(crate) fn emit_guard(
         a.add_imm(7, 6, hdr_bytes);
         a.cmp(7, 5);
         a.b_cond(Cond::Hi, early);
+        if shared {
+            a.mov_imm(11, 1);
+            a.str(11, FP, s.limits());
+            a.bind(limits_ok);
+        }
         if first {
             a.mov_wide(11, key);
             a.cmp(10, 11);

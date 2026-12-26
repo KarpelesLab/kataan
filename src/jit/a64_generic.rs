@@ -975,6 +975,12 @@ pub(crate) fn compile_with(
     for &k in &rc_keys {
         a.clear_after_calls(Some(k));
     }
+    if let Some(s) = inl_slots
+        .as_ref()
+        .filter(|_| super::a64_inline::limits_proofs_enabled())
+    {
+        a.clear_after_calls(Some(s.limits()));
+    }
     if has_memo {
         a.clear_after_calls(Some(super::a64_coll::MEMO_RECV));
     }
