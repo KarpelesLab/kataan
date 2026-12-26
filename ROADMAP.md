@@ -5253,6 +5253,30 @@ loop_arith's body 19 → 20; `bench/js` 26.968G → 26.991G instructions
 int32 overflow check per step and a materialized bound per comparison,
 prop_access −1.2%, the rest within ±0.06%).
 
+**aarch64 numeric tier: shared leaves, rebased on the receiver cache
+(2026-12-26)** (§2.1): a leave now stores back every value its region
+keeps in a register (one not live there is stored a Number no op reads),
+so all of a region's leaves share one flush, each reaching it with its
+target in `x17`; a branch out of the loop keeps its exact stores. Before,
+each leave had a stub of up to 26 stores: a loop of 70 `%` statements made
+a 1.1 MB region, past its branches' reach, and the function stayed in the
+interpreter. A bit test whose target is an exit is a `tbz` over a `b`. The
+three entries above were measured before the receiver cache landed; on top
+of it (master 8905eda0, `bench/js` 38.107G), per iteration (qemu): `s +=
+i` 66 → 7, a float recurrence 157 → 12, a shift/xor/add hash 364 → 26, an
+`imul` hash 386 → 38, `s += Math.sqrt(i)` 116 → 18, loop_arith's body 216
+→ 20, nbody_like's `step` 30,493 → 16,435; `bench/js` 38.107G → 26.786G
+instructions (−29.7%: loop_arith 6.49G → 0.61G, nbody_like 9.01G → 4.79G,
+prop_access 1.90G → 0.81G, array_ops 1.86G → 1.72G, every other program
+within +0.002%). Still open on aarch64: loop nests as one region (x86-64's
+`plan_nests`: nbody_like's outer loop and its `for-of` stay in the
+baseline), `GetMethod` + `CallWithMethod` `Math.f` (an argument read
+first: `Math.max(a.m, 0.5)`), guard diamonds (a rare arm with a call keeps
+a loop from being a region), carried fields and field facts, a double
+version below the integer one (an int32 overflow leaves for the baseline),
+and a recompile without speculation for a region that keeps leaving (it is
+turned off instead).
+
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
 Four O(subject) costs on matches that should be O(1) are fixed: the scan retried

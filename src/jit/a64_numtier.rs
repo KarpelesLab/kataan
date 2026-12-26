@@ -1553,6 +1553,15 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
     })
 }
 
+/// `tbnz xt, #bit, label` for a label maybe beyond `tbnz`'s ±32 KiB (a
+/// region's exits lie after its whole body): `tbz` over a `b`.
+fn tbnz_far(a: &mut A64Assembler, t: Reg, bit: u8, label: Label) {
+    let skip = a.new_label();
+    a.tbz(t, bit, skip);
+    a.b(label);
+    a.bind(skip);
+}
+
 /// What a region's code needs from the baseline body it is part of.
 pub(crate) struct Env<'a> {
     /// The baseline's label of every op (and of the end).
@@ -1580,6 +1589,9 @@ struct Exit {
     leave: bool,
     to: usize,
 }
+
+/// What an [`Exit`] does before its branch: `(flush, store, leave)`.
+type ExitKind = (u32, Option<u16>, bool);
 
 /// Emits the region of `plan` whose header is `pc`, if any (at the
 /// baseline's label for `pc`, before its own code for that op).
@@ -1733,7 +1745,7 @@ impl Emitter<'_> {
                     a.b_cond(Cond::Ne, self.fail_frame);
                     a.cbnz(15, ok);
                     a.fmov_to_x(9, F0);
-                    a.tbnz(9, 63, self.fail_frame);
+                    tbnz_far(a, 9, 63, self.fail_frame);
                     a.bind(ok);
                     a.sxtw(p.d, 15);
                 }
@@ -1777,9 +1789,59 @@ impl Emitter<'_> {
                 self.recv.retain(|&(o, _)| o != d);
             }
         }
-        // The exits, out of line.
+        // The exits, out of line: those that flush alike share one flush,
+        // each going there with its target in `x17` (no code here
+        // touches it; a large displacement's address is made in `x16`).
         let exits = core::mem::take(&mut self.exits);
+        let mut shared: Vec<(ExitKind, Label)> = Vec::new();
         for x in &exits {
+            let key = (x.flush, x.store, x.leave);
+            let n = exits
+                .iter()
+                .filter(|y| (y.flush, y.store, y.leave) == key)
+                .count();
+            if n > 1 && !shared.iter().any(|(k, _)| *k == key) {
+                shared.push((key, a.new_label()));
+            }
+        }
+        for x in &exits {
+            let Some(&(_, s)) = shared
+                .iter()
+                .find(|(k, _)| *k == (x.flush, x.store, x.leave))
+            else {
+                continue;
+            };
+            a.bind(x.label);
+            let to = if x.to == r.head {
+                self.base
+            } else {
+                self.env.labels[x.to]
+            };
+            a.adr(17, to);
+            a.b(s);
+        }
+        for &((flush, store, leave), s) in &shared {
+            a.bind(s);
+            if let Some(dst) = store {
+                a.str(9, REGS, slot(dst));
+            }
+            self.flush(a, flush);
+            if leave {
+                a.mov_wide(10, self.leaves);
+                a.ldr(11, 10, 0);
+                a.add_imm(11, 11, 1);
+                a.str(11, 10, 0);
+            }
+            self.release(a);
+            a.br(17);
+        }
+        for x in &exits {
+            if shared
+                .iter()
+                .any(|(k, _)| *k == (x.flush, x.store, x.leave))
+            {
+                continue;
+            }
             a.bind(x.label);
             if let Some(dst) = x.store {
                 a.str(9, REGS, slot(dst));
@@ -1946,8 +2008,17 @@ impl Emitter<'_> {
     /// the first of the ops folded with it).
     fn leave(&mut self, a: &mut A64Assembler, pc: usize) -> Label {
         let to = self.r.leave_at[pc - self.r.head];
-        let f = self.flush_at(to);
+        // Every promoted value: the ones live there hold their values, a
+        // temporary not live there is stored a Number no op reads (a
+        // register keeps only Numbers), and every leave then shares one
+        // flush ([`Emitter::run`]).
+        let f = self.all_promos();
         self.exit(a, f, None, true, to)
+    }
+
+    /// The mask of every promoted value.
+    fn all_promos(&self) -> u32 {
+        (1u32 << self.r.promos.len()) - 1
     }
 
     /// Stores the promoted values `mask` to their homes, as `NanBox`es.
@@ -2096,7 +2167,8 @@ impl Emitter<'_> {
                 a.b_cond(Cond::Ne, fail);
             }
             a.ldrb(10, 14, i64::from(l.off_jit_flags));
-            a.tbnz(
+            tbnz_far(
+                a,
                 10,
                 crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
                 fail,
@@ -2115,7 +2187,7 @@ impl Emitter<'_> {
                     a.tst(10, 11);
                     a.b_cond(Cond::Ne, fail);
                     a.ldrb(13, 1, i64::from(l.shape_brands));
-                    a.tbnz(13, 0, fail);
+                    tbnz_far(a, 13, 0, fail);
                 }
                 self.cached_slot(a, cache, (0, 1), fail);
                 a.str(15, SP, word);
@@ -2198,7 +2270,8 @@ impl Emitter<'_> {
             a.b_cond(Cond::Ne, leave);
         }
         a.ldrb(10, 14, i64::from(l.off_jit_flags));
-        a.tbnz(
+        tbnz_far(
+            a,
             10,
             crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
             leave,
@@ -2938,7 +3011,7 @@ impl Emitter<'_> {
                 a.tst(10, 11);
                 a.b_cond(Cond::Ne, leave);
                 a.ldrb(13, rs, i64::from(l.shape_brands));
-                a.tbnz(13, 0, leave);
+                tbnz_far(a, 13, 0, leave);
                 self.cached_slot(a, cache, (ra, rs), leave);
                 a.str(8, 15, 0);
             }
@@ -3353,6 +3426,26 @@ mod tests {
                 .filter(|p| p.int)
                 .all(|p| INT_REGS.contains(&p.d))
         );
+        assert!(encodes(&ps[1], plan, sites));
+    }
+
+    #[test]
+    fn a_long_body_still_encodes() {
+        // The entry's checks branch to its failure past the whole body,
+        // beyond a bit-test branch's ±32 KiB.
+        let mut body = alloc::string::String::new();
+        for k in 0..70 {
+            body.push_str(&alloc::format!(
+                "s = (((s + o.x * {k}) % 1000003 + i) % 1000033 % 999983) % 999979; "
+            ));
+        }
+        let src = alloc::format!(
+            "function f(o, n) {{ let s = 0; for (let i = 0; i < n; i++) {{ {body} }} return s; }} f({{ x: 1 }}, 3);"
+        );
+        let ps = protos(&src);
+        let (plan, sites) = plan_of(&ps[1]);
+        assert_eq!(plan.len(), 1);
+        assert!(!plan.regions[0].inv.is_empty(), "`o` is walked on entry");
         assert!(encodes(&ps[1], plan, sites));
     }
 
