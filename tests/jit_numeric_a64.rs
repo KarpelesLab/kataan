@@ -433,3 +433,81 @@ out(back(5000, 2500));
 "#;
     same_everywhere(source, want);
 }
+
+/// Property reads and writes, array elements and `.length` in numeric loops: shapes changing mid-loop, a property turning into a string or a getter, holes, out-of-bounds reads, frozen objects, and arrays replaced mid-loop.
+#[test]
+fn props() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+const bodies = [];
+for (let i = 0; i < 5; i++) bodies.push({ x: i, y: i * 0.5, z: -i, vx: 0, vy: 0, vz: 0, m: 1 + i * 0.1 });
+function step(dt) {
+  for (let i = 0; i < bodies.length; i++) { const a = bodies[i];
+    for (let j = i + 1; j < bodies.length; j++) { const b = bodies[j];
+      const dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+      const d2 = dx * dx + dy * dy + dz * dz + 0.01; const mag = dt / (d2 * Math.sqrt(d2));
+      a.vx -= dx * b.m * mag; a.vy -= dy * b.m * mag; a.vz -= dz * b.m * mag;
+      b.vx += dx * a.m * mag; b.vy += dy * a.m * mag; b.vz += dz * a.m * mag; } }
+  for (const b of bodies) { b.x += dt * b.vx; b.y += dt * b.vy; b.z += dt * b.vz; }
+}
+for (let i = 0; i < 2000; i++) step(0.01);
+out(bodies.map((b) => [b.x, b.y, b.z, b.vx, b.vy, b.vz].map((v) => v.toFixed(9)).join(',')).join(' '));
+function grow(n) { const o = { a: 1, b: 2 }; let s = 0; for (let i = 0; i < n; i++) { s += o.a * o.b; if (i === n >> 1) o.c = 3; o.a = o.a + 1; } return [s, o.a, o.c, Object.keys(o).join('')]; }
+out(grow(10), grow(3000));
+function toStr(n) { const o = { x: 1, y: 2 }; let s = 0; for (let i = 0; i < n; i++) { s += o.x + o.y; if (i === 700) o.y = 'z'; } return [typeof s, String(s).slice(0, 16), String(s).length]; }
+out(toStr(500), toStr(2000));
+function getter(n) { let k = 0; const o = { x: 1 }; const g = { get x() { k++; return 2; } }; let s = 0; for (let i = 0; i < n; i++) { const p = i < n / 2 ? o : g; s += p.x * 3; } return [s, k]; }
+out(getter(4000));
+function holes(n) { const a = [1, , 3, 4.5, , 6]; let s = 0, u = 0; for (let i = 0; i < n; i++) { const v = a[i % 8]; if (v === undefined) u++; else s += v; } return [s, u]; }
+out(holes(5000));
+function oob(n) { const a = [2, 4, 6]; let s = 0; for (let i = 0; i < n; i++) { s += a[i & 3] | 0; s += a.length; } return s; }
+out(oob(4000));
+function frozen(n) { const o = Object.freeze({ v: 1 }); const p = { v: 1 }; let s = 0; for (let i = 0; i < n; i++) { const q = i & 1 ? o : p; q.v = q.v + 1; s += q.v; } return [s, o.v, p.v]; }
+out(frozen(3000));
+function replaced(n) { let arr = [1, 2, 3, 4]; const other = [10, 20, 30, 40]; let s = 0; for (let i = 0; i < n; i++) { if (i === 1000) arr = other; s += arr[i & 3] * arr.length; } return s; }
+out(replaced(3000));
+function typed(n) { const f = new Float64Array([0.5, 1.5, 2.5, 3.5]); const p = [0.5, 1.5, 2.5, 3.5]; let s = 0; for (let i = 0; i < n; i++) { const a = i < n / 2 ? p : f; s += a[i & 3] + a.length; } return s; }
+out(typed(4000));
+function lengthSet(n) { const a = [1, 2, 3, 4, 5, 6, 7, 8]; let s = 0; for (let i = 0; i < n; i++) { s += a.length * 2 + (a[3] | 0); if (i === 2000) a.length = 2; } return s; }
+out(lengthSet(5000));
+function inherited(n) { const proto = { k: 5 }; const o = Object.create(proto); o.own = 2; let s = 0; for (let i = 0; i < n; i++) { s += o.k * o.own; if (i === 1500) proto.k = 9; } return s; }
+out(inherited(3000));
+function nanProps(n) { const o = { v: 0, w: -0 }; for (let i = 0; i < n; i++) { o.v = (o.v - o.v) + (Infinity - Infinity); o.w = o.w * 1; } return [Object.is(o.v, NaN), new Map([[o.v, 'k']]).get(NaN), Object.is(o.w, -0)]; }
+out(nanProps(3000));
+function nullMid(n) { const obj = { x: 3 }; let s = 0; try { for (let i = 0; i < n; i++) { const o = i === 1234 ? null : obj; s += o.x; } } catch (e) { return [e.constructor.name, s]; } return s; }
+out(nullMid(1000), nullMid(3000));
+function sqrtArg(n) { let s = 0; const vals = [4, 9, '16', 25]; for (let i = 0; i < n; i++) s += Math.sqrt(vals[i & 3]); return s; }
+out(sqrtArg(4000));
+function sqrtSwap(n) { let s = 0; const orig = Math.sqrt; for (let i = 0; i < n; i++) { s += Math.sqrt(i); if (i === 1500) Math.sqrt = Math.cbrt; } Math.sqrt = orig; return s.toFixed(6); }
+out(sqrtSwap(3000));
+function mathMix(n) { let s = 0; for (let i = 0; i < n; i++) { const x = i - n / 2 + 0.5; s += Math.floor(x / 3) + Math.ceil(x / 7) + Math.round(x / 2) + Math.trunc(-x / 5) + Math.abs(x) + Math.max(x, 0, -x / 2) + Math.min(x, 3) + Math.imul(i, 2654435761) + Math.clz32(i); } return s; }
+out(mathMix(4000));
+function rounds() { const vs = [-2.5, -0.5, -0.3, -0, 0, 0.3, 0.5, 2.5, 1.4999999999999998, -1.5000000000000002, NaN, Infinity, -Infinity, 4503599627370495.5, -4503599627370495.5]; const outv = []; for (const v of vs) { let r = 0; for (let i = 0; i < 300; i++) r = Math.round(v); outv.push(Object.is(r, -0) ? '-0' : String(r)); } return outv.join(','); }
+out(rounds());
+const vm = require('vm');
+const foreign = vm.runInNewContext('[{ x: 1.5, y: 2 }, { x: 2.5, y: 3 }]');
+function crossRealm(n) { let s = 0; for (let i = 0; i < n; i++) { const o = foreign[i & 1]; s += o.x * o.y; o.y = o.y + 0.001; } return s.toFixed(6); }
+out(crossRealm(3000));
+"#;
+    let want = r#""8.699158427,4.349579214,-8.699158427,0.084742003,0.042371002,-0.084742003 7.997471631,3.998735816,-7.997471631,0.148079384,0.074039692,-0.148079384 -1.622440094,-0.811220047,1.622440094,1.384979510,0.692489755,-1.384979510 -1.751221179,-0.875610590,1.751221179,-1.381062559,-0.690531279,1.381062559 -0.194901126,-0.097450563,0.194901126,-0.081588151,-0.040794075,0.081588151"
+[110,11,3,"abc"] [9003000,3001,3,"abc"]
+["number","1500",4] ["string","21031z1z1z1z1z1z",2602]
+[18000,2000]
+[9062.5,2500]
+24000
+[1128750,1,1501]
+210000
+24000
+52016
+41992
+[true,"k",true]
+3000 ["TypeError",3702]
+14000
+"58308.636774"
+-741382565.5
+"-2,-0,-0,-0,0,0,1,3,1,-2,NaN,Infinity,-Infinity,4503599627370496,-4503599627370495"
+"20247.000000"
+"#;
+    same_everywhere(source, want);
+}

@@ -5201,6 +5201,34 @@ loop (`if (i === k) m = M; s += m.sqrt(i)` keeps calling `Math.sqrt` for
 several hundred iterations after the switch);
 `tests/jit_numeric_a64.rs::math_receiver` is ignored there.
 
+**aarch64 numeric tier: property and element loops, `Math.f`
+(2026-12-26)** (§2.1): the regions above take property reads and in-place
+writes, plain-array elements and `.length`, `RequireObjectCoercible` and
+the inline `Math` functions (`sqrt`, `abs`, `floor`, `ceil`, `trunc`,
+`round`, `max` / `min`, `imul`, `clz32`). A property op serves its site's
+monomorphic hit inline, as the baseline does (the cache's shape, its slot;
+a write only of a Number, into an object no flag keeps stores out of line
+for), and leaves on anything else. A property or element read that some
+arithmetic reads is taken as a Number: a leave after the read when it is
+not one, the value stored. A receiver walked once in a straight stretch
+serves every site after it there (its arena slot and shape held in
+`x0..x7`); a receiver the loop does not write is walked once, on entry,
+where each of its sites is checked to hit and its slot's address kept in a
+native frame word reserved below the stack pointer for the region's run
+(no op of a region changes an object's layout or a cache). A repeated read
+of one property of one receiver in a straight stretch, with no store of
+that name between, is a copy of the first. `Math.f(…)` is computed in FP
+registers under the baseline's proof of the built-in (its site's
+`MathMemo`), checked once on entry when the receiver is read from a global
+binding the loop does not write and no property of the method's name is
+stored in the loop, else at each call. A failed entry now counts as a
+leave. `KATAAN_JIT_A64NUM_LOG=1` reports each loop's plan. Per iteration
+(qemu): nbody_like's `step` 33,846 → 16,837 (the inner loop a region; its
+outer loop and `for-of` stay in the baseline), `s += Math.sqrt(i)` 116 →
+18, an `imul` hash 386 → 78; `bench/js` 33.481G → 26.968G instructions
+(−19.5%: nbody_like 10.02G → 4.92G, prop_access 2.09G → 0.82G, array_ops
+1.86G → 1.72G, the rest within +0.002%).
+
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
 Four O(subject) costs on matches that should be O(1) are fixed: the scan retried

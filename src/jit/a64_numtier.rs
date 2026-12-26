@@ -65,7 +65,7 @@
 #![cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 
 use super::Label;
-use super::a64::{A64Assembler, Cond, FReg, Reg, Shift, ZR};
+use super::a64::{A64Assembler, Cond, FReg, Reg, SP, Shift, ZR};
 use super::a64_generic::{COUNT, CTX, QNAN_R, REGS, slot};
 use super::numeric::{T_ANY, T_BOOL, T_BOT, T_NUM};
 use crate::nanbox::NanBox;
@@ -86,6 +86,12 @@ const CANONICAL_NAN: u64 = 0xfff8_0000_0000_0000;
 const FUSED: u8 = 1;
 /// [`Region::fused`]: the result read past the test too.
 const FUSED_KEPT: u8 = 2;
+/// The inline slots of an object (`crate::object::INLINE_SLOTS`), and
+/// where its far spill begins.
+const INLINE: i64 = crate::object::INLINE_SLOTS as i64;
+const FAR_FROM: i64 = crate::object::FAR_FROM as i64;
+/// The most invariant-receiver sites a region keeps frame words for.
+const MAX_SITE_WORDS: i64 = 64;
 /// The longest loop body made a region.
 const MAX_OPS: usize = 2048;
 /// The largest type table (`ops × registers`) a region keeps.
@@ -96,6 +102,13 @@ const MAX_TYPES: usize = 1 << 20;
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64NUM").is_none_or(|v| v != "0"))
+}
+
+/// Whether the planner reports its regions on stderr
+/// (`KATAAN_JIT_A64NUM_LOG=1`; read once per process).
+fn log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64NUM_LOG").is_some_and(|v| v != "0"))
 }
 
 /// What a promoted value is.
@@ -158,9 +171,34 @@ pub(crate) struct Region {
     /// Per region pc: for a global binding op, its site's `[epoch,
     /// address]` pair (`a64_generic::Sites::globals`).
     gsite: Vec<Option<u64>>,
+    /// Per region pc: for a property op, its site's inline cache
+    /// (`a64_generic::Sites::caches`).
+    csite: Vec<Option<u64>>,
+    /// Per region pc: for a `Math.f(…)` call, its method site
+    /// (`a64_generic::Sites::call_methods`) and, when the region proves the
+    /// built-in once on entry, the global binding its receiver is read from.
+    msite: Vec<Option<(u64, Option<alloc::string::String>)>>,
+    /// Per region pc: whether a branch lands there (what the emitter knows
+    /// of the receivers it walked ends there).
+    lands: Vec<bool>,
+    /// The **invariant receivers**: registers the region does not write
+    /// that its property sites read or write, each with its sites' pcs.
+    /// Each is walked once, on entry, where each of its sites is checked to
+    /// hit (its cache's shape the object's, its slot the object's; for a
+    /// write, no flag keeping stores out of line) and the slot's address
+    /// kept in a native frame word ([`Region::site_word`]): no op of the
+    /// region changes an object's layout or a cache.
+    inv: Vec<(u16, Vec<usize>)>,
+    /// Per region pc: for a site of an invariant receiver, its frame
+    /// word's offset from the native stack pointer.
+    site_word: Vec<Option<i64>>,
+    /// The bytes the region's entry reserves below the native stack
+    /// pointer for those words (`0`: none), released at every exit.
+    frame: i64,
     /// Per region pc: for a `LoadGlobal` whose value the region takes as a
-    /// Number (some arithmetic reads it) without promoting the binding,
-    /// `true` (a leave after the read when it is not one).
+    /// Number (some arithmetic reads it) without promoting the binding, and
+    /// for a property or element read some arithmetic reads, `true` (a
+    /// leave after the read when it is not a Number).
     spec: Vec<bool>,
     /// The registers not live at the header whose every write in the region
     /// is one Number constant: `(register, its bits)`.
@@ -209,8 +247,16 @@ fn region_op(op: &Op) -> bool {
         | Op::JumpIfFalse { .. }
         | Op::Jump { .. }
         | Op::LoadGlobal { .. }
+        | Op::GetProp { .. }
+        | Op::SetProp { .. }
+        | Op::SetPropStrict { .. }
+        | Op::GetKey { .. }
+        | Op::ArrayLen { .. }
+        | Op::RequireObjectCoercible { .. }
         | Op::Return { .. }
         | Op::Throw { .. } => true,
+        // `Math.f(…)` of the functions computed in place (`math_of`).
+        Op::CallMethod { key, args, .. } => math_of(key, args.len()).is_some(),
         Op::ValueBin { op, .. } => (VB_BIT_AND..=VB_USHR).contains(op),
         Op::Compare { op, .. } => *op <= 3,
         // (Not a mirrored global `var`'s write, nor a strict one that
@@ -227,9 +273,43 @@ fn exit_op(op: &Op) -> bool {
     matches!(op, Op::Return { .. } | Op::Throw { .. })
 }
 
+/// The inline `Math` function a `CallMethod` of `key` with `argc`
+/// arguments is, if any (`a64_math::of`).
+fn math_of(key: &str, argc: usize) -> Option<(u16, super::a64_math::MathF)> {
+    super::a64_math::of(key, argc)
+}
+
+/// Up to six registers.
+type Regs = ([u16; 6], usize);
+
+/// `rs` as a [`Regs`] (at most six).
+fn regs_of(rs: &[u16]) -> Regs {
+    let mut out = [0u16; 6];
+    let k = rs.len().min(6);
+    out[..k].copy_from_slice(&rs[..k]);
+    (out, k)
+}
+
 /// The registers `op` reads as Numbers when its fast path runs (an
-/// arithmetic or comparison operand).
-fn num_reads(op: &Op) -> ([u16; 2], usize) {
+/// arithmetic or comparison operand, an index, a value stored in place, a
+/// `Math` function's argument).
+fn num_reads(op: &Op) -> Regs {
+    match op {
+        Op::GetKey { key, .. } => regs_of(&[*key]),
+        Op::SetProp { src, .. } | Op::SetPropStrict { src, .. } => regs_of(&[*src]),
+        Op::CallMethod { args, .. } if args.len() <= 5 => regs_of(args),
+        _ => num_reads2(op),
+    }
+}
+
+/// [`num_reads`] of the arithmetic ops.
+fn num_reads2(op: &Op) -> Regs {
+    let (rs, k) = num_reads_ab(op);
+    regs_of(&rs[..k])
+}
+
+/// The arithmetic and comparison operands of `op`.
+fn num_reads_ab(op: &Op) -> ([u16; 2], usize) {
     match *op {
         Op::Add { a, b, .. }
         | Op::AddValue { a, b, .. }
@@ -248,14 +328,24 @@ fn num_reads(op: &Op) -> ([u16; 2], usize) {
 }
 
 /// Every register a region op reads.
-fn reads(op: &Op) -> ([u16; 2], usize) {
-    match *op {
+fn reads(op: &Op) -> Regs {
+    match op {
         Op::Move { src, .. }
         | Op::StoreGlobal { src, .. }
         | Op::Return { src }
-        | Op::Throw { src } => ([src, 0], 1),
-        Op::JumpIfFalse { cond, .. } => ([cond, 0], 1),
-        Op::Not { a, .. } => ([a, 0], 1),
+        | Op::Throw { src }
+        | Op::RequireObjectCoercible { src, .. } => regs_of(&[*src]),
+        Op::JumpIfFalse { cond, .. } => regs_of(&[*cond]),
+        Op::Not { a, .. } => regs_of(&[*a]),
+        Op::GetProp { obj, .. } => regs_of(&[*obj]),
+        Op::ArrayLen { arr, .. } => regs_of(&[*arr]),
+        Op::SetProp { obj, src, .. } | Op::SetPropStrict { obj, src, .. } => regs_of(&[*obj, *src]),
+        Op::GetKey { obj, key, .. } => regs_of(&[*obj, *key]),
+        Op::CallMethod { recv, args, .. } if args.len() <= 5 => {
+            let mut v = alloc::vec![*recv];
+            v.extend_from_slice(args);
+            regs_of(&v)
+        }
         _ => num_reads(op),
     }
 }
@@ -280,7 +370,11 @@ fn written(op: &Op) -> Option<u16> {
         | Op::Compare { dst, .. }
         | Op::StrictEq { dst, .. }
         | Op::Not { dst, .. }
-        | Op::LoadGlobal { dst, .. } => Some(dst),
+        | Op::LoadGlobal { dst, .. }
+        | Op::GetProp { dst, .. }
+        | Op::GetKey { dst, .. }
+        | Op::ArrayLen { dst, .. }
+        | Op::CallMethod { dst, .. } => Some(dst),
         _ => None,
     }
 }
@@ -306,7 +400,11 @@ fn with_dst(op: &Op, to: u16) -> Op {
         | Op::Compare { dst, .. }
         | Op::StrictEq { dst, .. }
         | Op::Not { dst, .. }
-        | Op::LoadGlobal { dst, .. } => *dst = to,
+        | Op::LoadGlobal { dst, .. }
+        | Op::GetProp { dst, .. }
+        | Op::GetKey { dst, .. }
+        | Op::ArrayLen { dst, .. }
+        | Op::CallMethod { dst, .. } => *dst = to,
         _ => {}
     }
     o
@@ -354,11 +452,38 @@ fn fp_imm8(bits: u64) -> Option<u8> {
     Some((((bits >> 63) << 7) | (b << 6) | ((bits >> 48) & 0x3f)) as u8)
 }
 
+/// The addresses of a body's sites a region's code reads, in op order
+/// (`a64_generic::Sites`): each global binding op's `[epoch, address]`
+/// pair, each property op's inline cache, each `CallMethod`'s method site.
+pub(crate) struct SiteAddrs {
+    pub globals: Vec<u64>,
+    pub caches: Vec<u64>,
+    pub call_methods: Vec<u64>,
+}
+
+impl SiteAddrs {
+    /// `sites`' addresses.
+    pub(crate) fn of(sites: &super::a64_generic::Sites) -> Self {
+        Self {
+            globals: sites.globals.iter().map(|g| g.get() as u64).collect(),
+            caches: sites.caches.iter().map(|c| c.get() as u64).collect(),
+            call_methods: sites.call_methods.iter().map(|m| m.get() as u64).collect(),
+        }
+    }
+}
+
+/// Per pc: each global op's site pair, each property op's cache, each
+/// `CallMethod`'s method site ([`SiteAddrs`] by pc).
+struct PcSites {
+    globals: Vec<Option<u64>>,
+    caches: Vec<Option<u64>>,
+    methods: Vec<Option<u64>>,
+}
+
 /// Plans the numeric tier's regions of `ops` (a baseline body over
-/// `n_regs` registers whose entry points are `entries`), with `globals`
-/// its global binding ops' site pairs in op order
-/// (`a64_generic::Sites::globals`).
-pub(crate) fn plan(ops: &[Op], n_regs: usize, entries: &[usize], globals: &[u64]) -> Plan {
+/// `n_regs` registers whose entry points are `entries`, its sites at
+/// `addrs`).
+pub(crate) fn plan(ops: &[Op], n_regs: usize, entries: &[usize], addrs: &SiteAddrs) -> Plan {
     let mut out = Plan::default();
     if !enabled() || n_regs == 0 || n_regs > 0xffff {
         return out;
@@ -400,6 +525,13 @@ pub(crate) fn plan(ops: &[Op], n_regs: usize, entries: &[usize], globals: &[u64]
             });
         if ok {
             cands.push((head, end));
+        } else if log_enabled() {
+            let bad: Vec<&Op> = body
+                .clone()
+                .map(|pc| &ops[pc])
+                .filter(|o| !region_op(o))
+                .collect();
+            std::eprintln!("[a64num] loop {head}..={end}: not a region: {bad:?}");
         }
     }
     if cands.is_empty() {
@@ -414,13 +546,25 @@ pub(crate) fn plan(ops: &[Op], n_regs: usize, entries: &[usize], globals: &[u64]
             && (r as usize) < n_regs
             && live[pc * words + r as usize / 64] & (1u64 << (r % 64)) != 0
     };
-    // Each global op's site pair, by pc.
-    let mut gsites: Vec<Option<u64>> = alloc::vec![None; n];
-    let mut k = 0;
+    // Each site, by pc.
+    let mut ps = PcSites {
+        globals: alloc::vec![None; n],
+        caches: alloc::vec![None; n],
+        methods: alloc::vec![None; n],
+    };
+    let (mut kg, mut kc, mut km) = (0, 0, 0);
     for (pc, op) in ops.iter().enumerate() {
         if super::a64_generic::global_op(op) {
-            gsites[pc] = globals.get(k).copied();
-            k += 1;
+            ps.globals[pc] = addrs.globals.get(kg).copied();
+            kg += 1;
+        }
+        if super::a64_generic::cache_op(op) {
+            ps.caches[pc] = addrs.caches.get(kc).copied();
+            kc += 1;
+        }
+        if matches!(op, Op::CallMethod { .. }) {
+            ps.methods[pc] = addrs.call_methods.get(km).copied();
+            km += 1;
         }
     }
     // Where a branch lands.
@@ -442,7 +586,24 @@ pub(crate) fn plan(ops: &[Op], n_regs: usize, entries: &[usize], globals: &[u64]
             is_live: &is_live,
             landing: &landing,
         };
-        if let Some(r) = plan_region(&cx, &gsites) {
+        let r = plan_region(&cx, &ps);
+        if log_enabled() {
+            match &r {
+                Some(r) => std::eprintln!(
+                    "[a64num] region {head}..={end}: checks {:?}, promoted {:?}, Number reads at {:?}",
+                    r.checks,
+                    r.promos.iter().map(|p| (&p.home, p.d)).collect::<Vec<_>>(),
+                    r.spec
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &s)| s)
+                        .map(|(i, _)| head + i)
+                        .collect::<Vec<_>>()
+                ),
+                None => std::eprintln!("[a64num] loop {head}..={end}: no region"),
+            }
+        }
+        if let Some(r) = r {
             out.regions.push(r);
             out.leaves.push(core::cell::UnsafeCell::new(0));
         }
@@ -463,13 +624,14 @@ struct Cx<'a> {
 }
 
 /// The types of the region's `body` (see [`Region::types`]) from `seed`
-/// on entry to its header, with the `LoadGlobal`s at the pcs `num_global`
-/// says taken as Numbers; and the out-state of the op at each region pc.
+/// on entry to its header, with what the ops at the pcs `num_out` says
+/// write taken as Numbers (their fast paths write only Numbers, or check
+/// what they read); and the out-state of the op at each region pc.
 fn region_types(
     cx: &Cx,
     body: &[Op],
     seed: &[u8],
-    num_global: &dyn Fn(usize) -> bool,
+    num_out: &dyn Fn(usize) -> bool,
 ) -> (Vec<u8>, Vec<u8>) {
     let (head, end, n_regs) = (cx.head, cx.end, cx.n_regs);
     let len = end - head + 1;
@@ -487,8 +649,9 @@ fn region_types(
         let op = &body[i];
         s.copy_from_slice(&rows[i * n_regs..(i + 1) * n_regs]);
         super::numeric::transfer(op, &mut s);
-        if let Op::LoadGlobal { dst, .. } = *op
-            && num_global(pc)
+        if let Some(dst) = written(op)
+            && !is_nop(op)
+            && num_out(pc)
             && let Some(x) = s.get_mut(dst as usize)
         {
             *x = T_NUM;
@@ -581,7 +744,14 @@ fn fold(cx: &Cx, types: &[u8]) -> (Vec<Op>, Vec<usize>) {
         let Some(t) = written(&body[i]) else {
             continue;
         };
-        if is_nop(&body[i]) || matches!(body[i], Op::LoadGlobal { .. }) {
+        // (Not a read that checks its value after it: its leave stores
+        // what it read to the register it names.)
+        if is_nop(&body[i])
+            || matches!(
+                body[i],
+                Op::LoadGlobal { .. } | Op::GetProp { .. } | Op::GetKey { .. }
+            )
+        {
             continue;
         }
         let Op::Move { dst: d, src } = body[i + 1] else {
@@ -594,20 +764,54 @@ fn fold(cx: &Cx, types: &[u8]) -> (Vec<Op>, Vec<usize>) {
         body[i + 1] = nop(d);
         after[i] = after[i].max(pc + 2);
     }
+    // A property read of what an earlier read of the same receiver and
+    // key in the same straight stretch already holds (no branch lands in
+    // between, neither register written, no property of that name
+    // stored): a copy of it.
+    for pc in head..end {
+        let i = pc - head;
+        let Op::GetProp { dst, obj, ref key } = body[i] else {
+            continue;
+        };
+        let key = key.clone();
+        let mut j = i + 1;
+        while head + j < end && !lands(head + j) {
+            let op = &body[j];
+            match op {
+                Op::GetProp {
+                    dst: d2,
+                    obj: o2,
+                    key: k2,
+                } if *o2 == obj && *k2 == key => {
+                    let d2 = *d2;
+                    body[j] = Op::Move { dst: d2, src: dst };
+                    if d2 == dst || d2 == obj {
+                        break;
+                    }
+                }
+                Op::SetProp { key: k, .. } | Op::SetPropStrict { key: k, .. } if *k == key => break,
+                _ if written(op).is_some_and(|w| (w == dst || w == obj) && !is_nop(op)) => break,
+                _ if exit_op(op) => break,
+                _ => {}
+            }
+            j += 1;
+        }
+    }
     (body, after)
 }
 
 /// Plans the region `head..=end`, or `None` when it would not run.
-fn plan_region(cx: &Cx, gsites: &[Option<u64>]) -> Option<Region> {
+fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
     let (ops, head, end, n_regs) = (cx.ops, cx.head, cx.end, cx.n_regs);
     let (types, is_live) = (cx.types, cx.is_live);
     let len = end - head + 1;
     let body_pcs = head..=end;
     // Every global op's site is known.
-    if body_pcs
-        .clone()
-        .any(|pc| global_name(&ops[pc]).is_some() && gsites[pc].is_none())
-    {
+    if body_pcs.clone().any(|pc| {
+        (global_name(&ops[pc]).is_some() && ps.globals[pc].is_none())
+            || (super::a64_generic::cache_op(&ops[pc]) && ps.caches[pc].is_none())
+            || (matches!(ops[pc], Op::CallMethod { .. }) && ps.methods[pc].is_none())
+    }) {
         return None;
     }
     // Nothing to gain: no arithmetic at all.
@@ -671,8 +875,13 @@ fn plan_region(cx: &Cx, gsites: &[Option<u64>]) -> Option<Region> {
         for &r in &checks {
             seed[r as usize] = T_NUM;
         }
-        let num_global = |pc: usize| matches!(&ops[pc], Op::LoadGlobal { name, .. } if num_names.contains(&name.as_str()));
-        let (rows, outs) = region_types(cx, &body, &seed, &num_global);
+        let num_out = |pc: usize| match &ops[pc] {
+            Op::LoadGlobal { name, .. } => num_names.contains(&name.as_str()),
+            Op::GetProp { dst, .. } | Op::GetKey { dst, .. } => num_read[*dst as usize],
+            Op::ArrayLen { .. } | Op::CallMethod { .. } => true,
+            _ => false,
+        };
+        let (rows, outs) = region_types(cx, &body, &seed, &num_out);
         // A checked register must still be a Number at the back-edge; a
         // binding taken as a Number must only be written Numbers.
         let at_end = &rows[(len - 1) * n_regs..];
@@ -845,6 +1054,9 @@ fn plan_region(cx: &Cx, gsites: &[Option<u64>]) -> Option<Region> {
                         .any(|p| matches!(&p.home, Home::Global(n) if n == name))
                     && num_read.get(*dst as usize).copied().unwrap_or(false)
             }
+            // A property or element read some arithmetic reads: taken as
+            // a Number (a leave after the read when it is not one).
+            Op::GetProp { dst, .. } | Op::GetKey { dst, .. } => num_read[*dst as usize],
             _ => false,
         })
         .collect();
@@ -925,7 +1137,72 @@ fn plan_region(cx: &Cx, gsites: &[Option<u64>]) -> Option<Region> {
             }
         })
         .collect();
-    let gsite: Vec<Option<u64>> = body_pcs.clone().map(|pc| gsites[pc]).collect();
+    let gsite: Vec<Option<u64>> = body_pcs.clone().map(|pc| ps.globals[pc]).collect();
+    let csite: Vec<Option<u64>> = body_pcs.clone().map(|pc| ps.caches[pc]).collect();
+    // Each `Math.f(…)` call's method site, and the binding its receiver is
+    // read from when the region proves the built-in once, on entry: the
+    // receiver register written only by reads of that binding, not live at
+    // the header (so read from it on every path to the call), the binding
+    // not written and no property of the method's name stored in the
+    // region (so nothing there changes the method).
+    let msite: Vec<Option<(u64, Option<alloc::string::String>)>> = body_pcs
+        .clone()
+        .map(|pc| {
+            let Op::CallMethod { recv, key, .. } = &ops[pc] else {
+                return None;
+            };
+            let ms = ps.methods[pc]?;
+            let mut from: Option<&str> = None;
+            let mut ok = !is_live(head, *recv);
+            for op in &body {
+                if written(op) == Some(*recv) && !is_nop(op) {
+                    match op {
+                        Op::LoadGlobal { name, .. } if from.is_none_or(|f| f == name) => {
+                            from = Some(name);
+                        }
+                        _ => ok = false,
+                    }
+                }
+                match op {
+                    Op::SetProp { key: k, .. } | Op::SetPropStrict { key: k, .. } if k == key => {
+                        ok = false;
+                    }
+                    _ => {}
+                }
+            }
+            let stored = |name: &str| {
+                body.iter()
+                    .any(|o| matches!(o, Op::StoreGlobal { name: m, .. } if m == name))
+            };
+            let proof = from.filter(|&f| ok && !stored(f)).map(Into::into);
+            Some((ms, proof))
+        })
+        .collect();
+    let lands: Vec<bool> = body_pcs.clone().map(lands).collect();
+    // The invariant receivers and their sites' frame words.
+    let mut inv: Vec<(u16, Vec<usize>)> = Vec::new();
+    let mut site_word: Vec<Option<i64>> = alloc::vec![None; len];
+    let mut words = 0i64;
+    for (i, op) in body.iter().enumerate() {
+        let obj = match op {
+            Op::GetProp { obj, .. } | Op::SetProp { obj, .. } | Op::SetPropStrict { obj, .. } => {
+                *obj
+            }
+            _ => continue,
+        };
+        let written_here = body.iter().any(|o| written(o) == Some(obj) && !is_nop(o));
+        let promoted = promos.iter().any(|p| p.home == Home::Reg(obj));
+        if written_here || promoted || !is_live(head, obj) || words >= MAX_SITE_WORDS {
+            continue;
+        }
+        match inv.iter_mut().find(|(r, _)| *r == obj) {
+            Some((_, sites)) => sites.push(head + i),
+            None => inv.push((obj, alloc::vec![head + i])),
+        }
+        site_word[i] = Some(8 * words);
+        words += 1;
+    }
+    let frame = (8 * words + 15) & !15;
     Some(Region {
         head,
         end,
@@ -938,6 +1215,12 @@ fn plan_region(cx: &Cx, gsites: &[Option<u64>]) -> Option<Region> {
         dead,
         fused,
         gsite,
+        csite,
+        msite,
+        lands,
+        inv,
+        site_word,
+        frame,
         spec,
         konsts,
     })
@@ -956,6 +1239,8 @@ pub(crate) struct Env<'a> {
     pub ops: &'a [Op],
     /// `jit_helper_backedge`.
     pub backedge: u64,
+    /// The heap layout (the inline property and element paths').
+    pub layout: &'a super::a64_generic::Layout,
 }
 
 /// An exit of a region: flush `flush` (a mask over the promoted values),
@@ -984,8 +1269,12 @@ pub(crate) fn emit(a: &mut A64Assembler, plan: &Plan, pc: usize, env: &Env) {
         entry: a.new_label(),
         top: a.new_label(),
         base: a.new_label(),
+        fail_entry: a.new_label(),
+        fail_frame: a.new_label(),
         rl: (r.head..=r.end).map(|_| a.new_label()).collect(),
         exits: Vec::new(),
+        recv: Vec::new(),
+        recv_next: 0,
     };
     e.run(a);
 }
@@ -1002,9 +1291,20 @@ struct Emitter<'a> {
     top: Label,
     /// The baseline's own code for the header, right after the region.
     base: Label,
+    /// Where an entry whose check fails goes (counted as a leave).
+    fail_entry: Label,
+    /// The same once the entry has reserved the region's frame words.
+    fail_frame: Label,
     /// The region's label of each of its ops.
     rl: Vec<Label>,
     exits: Vec<Exit>,
+    /// The receivers walked since the last place a branch lands, as
+    /// `(register, k)`: its arena slot in `x{2k}`, its shape in `x{2k+1}`
+    /// (`k < 4`; valid while the register is not written: no op of a
+    /// region changes an object's layout).
+    recv: Vec<(u16, u8)>,
+    /// The next pair to reuse once all four are taken.
+    recv_next: u8,
 }
 
 /// Scratch FP registers.
@@ -1042,15 +1342,15 @@ impl Emitter<'_> {
             a.mov_wide(11, site);
             a.ldr(12, 11, 0);
             a.cmp(10, 12);
-            a.b_cond(Cond::Ne, self.base);
+            a.b_cond(Cond::Ne, self.fail_entry);
             a.ldr(13, 11, 8);
-            a.cbz(13, self.base);
+            a.cbz(13, self.fail_entry);
             match first_of.iter().find(|(n, _)| *n == name) {
                 Some(&(_, s)) => {
                     a.mov_wide(11, s);
                     a.ldr(12, 11, 8);
                     a.cmp(12, 13);
-                    a.b_cond(Cond::Ne, self.base);
+                    a.b_cond(Cond::Ne, self.fail_entry);
                 }
                 None => first_of.push((name, site)),
             }
@@ -1060,7 +1360,29 @@ impl Emitter<'_> {
             a.ldr(9, REGS, slot(c));
             a.and(11, 9, QNAN_R);
             a.cmp(11, QNAN_R);
-            a.b_cond(Cond::Eq, self.base);
+            a.b_cond(Cond::Eq, self.fail_entry);
+        }
+        // The `Math.f(…)` calls proved once: the receiver's binding holds
+        // the receiver its site's memo proved the built-in for.
+        for pc in r.head..=r.end {
+            let Some((ms, Some(name))) = &r.msite[pc - r.head] else {
+                continue;
+            };
+            let Some(&(_, site)) = first_of.iter().find(|(n, _)| *n == name.as_str()) else {
+                a.fail();
+                continue;
+            };
+            a.ldrb(10, CTX, i64::from(self.env.layout.hosted));
+            a.cbz(10, self.fail_entry);
+            a.mov_wide(11, site);
+            a.ldr(13, 11, 8);
+            a.ldr(9, 13, 0);
+            self.math_hit(a, *ms, self.fail_entry);
+        }
+        // The invariant receivers' sites.
+        if r.frame != 0 {
+            a.sub_imm(SP, SP, r.frame);
+            self.hoist_sites(a);
         }
         // The promoted values.
         for p in &r.promos {
@@ -1085,15 +1407,22 @@ impl Emitter<'_> {
                     a.ldr(9, 13, 0);
                     a.and(11, 9, QNAN_R);
                     a.cmp(11, QNAN_R);
-                    a.b_cond(Cond::Eq, self.base);
+                    a.b_cond(Cond::Eq, self.fail_frame);
                     a.fmov_from_x(p.d, 9);
                 }
             }
         }
         a.bind(self.top);
         for pc in r.head..=r.end {
-            a.bind(self.rl[pc - r.head]);
+            let i = pc - r.head;
+            a.bind(self.rl[i]);
+            if r.lands[i] {
+                self.recv.clear();
+            }
             self.op(a, pc);
+            if let Some(d) = written(&r.body[i]) {
+                self.recv.retain(|&(o, _)| o != d);
+            }
         }
         // The exits, out of line.
         let exits = core::mem::take(&mut self.exits);
@@ -1109,6 +1438,9 @@ impl Emitter<'_> {
                 a.add_imm(11, 11, 1);
                 a.str(11, 10, 0);
             }
+            if r.frame != 0 {
+                a.add_imm(SP, SP, r.frame);
+            }
             let to = if x.to == r.head {
                 self.base
             } else {
@@ -1116,6 +1448,16 @@ impl Emitter<'_> {
             };
             a.b(to);
         }
+        // An entry whose check failed: counted as a leave.
+        a.bind(self.fail_frame);
+        if r.frame != 0 {
+            a.add_imm(SP, SP, r.frame);
+        }
+        a.bind(self.fail_entry);
+        a.mov_wide(10, self.leaves);
+        a.ldr(11, 10, 0);
+        a.add_imm(11, 11, 1);
+        a.str(11, 10, 0);
         a.bind(self.base);
     }
 
@@ -1327,6 +1669,296 @@ impl Emitter<'_> {
         a.eor_shifted(15, x, x, Shift::Asr, 63);
         a.adds_imm(ZR, 15, 1);
         a.b_cond(Cond::Vs, leave);
+    }
+
+    /// The entry's walk of each invariant receiver ([`Region::inv`]) and
+    /// the check of each of its sites, each site's slot address stored to
+    /// its frame word; to the entry's failure otherwise. Clobbers `x0`,
+    /// `x1`, `x9..x15`.
+    fn hoist_sites(&mut self, a: &mut A64Assembler) {
+        let r = self.r;
+        let l = self.env.layout;
+        let fail = self.fail_frame;
+        for (obj, sites) in &r.inv {
+            a.ldr(9, REGS, slot(*obj));
+            self.walk(a, fail);
+            a.ldrb(10, 14, i64::from(l.off_cell_tag));
+            a.cmp_imm(10, i64::from(l.cell_object_disc));
+            a.b_cond(Cond::Ne, fail);
+            if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
+                a.ldrb(10, 14, i64::from(l.off_od_tag));
+                a.cmp_imm(10, i64::from(l.obj_shaped_disc));
+                a.b_cond(Cond::Ne, fail);
+            }
+            a.ldrb(10, 14, i64::from(l.off_jit_flags));
+            a.tbnz(
+                10,
+                crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
+                fail,
+            );
+            a.mov(0, 14);
+            a.ldr(1, 14, i64::from(l.off_shape));
+            for &pc in sites {
+                let i = pc - r.head;
+                let (Some(cache), Some(word)) = (r.csite[i], r.site_word[i]) else {
+                    a.fail();
+                    continue;
+                };
+                if matches!(r.body[i], Op::SetProp { .. } | Op::SetPropStrict { .. }) {
+                    a.ldrb(10, 0, i64::from(l.off_jit_flags));
+                    a.mov_imm(11, u64::from(l.no_inline_store));
+                    a.tst(10, 11);
+                    a.b_cond(Cond::Ne, fail);
+                    a.ldrb(13, 1, i64::from(l.shape_brands));
+                    a.tbnz(13, 0, fail);
+                }
+                self.cached_slot(a, cache, (0, 1), fail);
+                a.str(15, SP, word);
+            }
+        }
+    }
+
+    /// `x14` = the arena slot of the heap handle in `x9`, else to `miss`.
+    /// Clobbers `x10..x13`, `x15`.
+    fn walk(&self, a: &mut A64Assembler, miss: Label) {
+        let l = self.env.layout;
+        a.mov_imm(10, NanBox::handle(0).to_bits());
+        a.cmp(9, 10);
+        a.b_cond(Cond::Lo, miss);
+        a.ldr(11, CTX, i64::from(l.realm));
+        a.ldr(12, 11, i64::from(l.heap_ptr));
+        a.ldr(13, 11, i64::from(l.heap_len));
+        a.mov_w(14, 9);
+        a.cmp(14, 13);
+        a.b_cond(Cond::Hs, miss);
+        a.mov_imm(15, l.stride as u64);
+        a.mul(14, 14, 15);
+        a.add(14, 14, 12);
+    }
+
+    /// With `x14` the arena slot of a plain array (no side-table state),
+    /// `x12` = its length and `x13` = the address of its first element;
+    /// else to `miss`. Clobbers `x10`.
+    fn array(&self, a: &mut A64Assembler, miss: Label) {
+        let l = self.env.layout;
+        let on_heap = a.new_label();
+        let have = a.new_label();
+        a.ldrb(10, 14, i64::from(l.off_cell_tag));
+        a.cmp_imm(10, i64::from(l.cell_array_disc));
+        a.b_cond(Cond::Ne, miss);
+        a.ldrb(10, 14, i64::from(l.off_arr_side));
+        a.cbnz(10, miss);
+        a.ldrb(12, 14, i64::from(l.off_arr_inline_len));
+        a.cmp_imm(12, i64::from(crate::cell::ARRAY_ON_HEAP));
+        a.b_cond(Cond::Eq, on_heap);
+        a.add_imm(13, 14, i64::from(l.off_arr_inline));
+        a.b(have);
+        a.bind(on_heap);
+        a.ldr(12, 14, i64::from(l.off_arr_len));
+        a.ldr(13, 14, i64::from(l.off_arr_ptr));
+        a.bind(have);
+    }
+
+    /// The registers holding the arena slot and the shape of the object
+    /// register `obj` holds on entry to op `pc`, walked here unless the
+    /// emitter holds them already ([`Emitter::recv`]): an ordinary shaped
+    /// object, not host-exotic, else a leave from `pc`. `None` for a
+    /// promoted register (a Number). Clobbers `x9..x15`.
+    fn receiver(&mut self, a: &mut A64Assembler, pc: usize, obj: u16) -> Option<(Reg, Reg)> {
+        if self.d_of(obj).is_some() {
+            return None;
+        }
+        if let Some(&(_, k)) = self.recv.iter().find(|&&(o, _)| o == obj) {
+            return Some((2 * k, 2 * k + 1));
+        }
+        let k = match (0..4u8).find(|k| !self.recv.iter().any(|&(_, j)| j == *k)) {
+            Some(k) => k,
+            None => {
+                let k = self.recv_next;
+                self.recv_next = (k + 1) % 4;
+                self.recv.retain(|&(_, j)| j != k);
+                k
+            }
+        };
+        let leave = self.leave(a, pc);
+        let l = self.env.layout;
+        a.ldr(9, REGS, slot(obj));
+        self.walk(a, leave);
+        a.ldrb(10, 14, i64::from(l.off_cell_tag));
+        a.cmp_imm(10, i64::from(l.cell_object_disc));
+        a.b_cond(Cond::Ne, leave);
+        if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
+            a.ldrb(10, 14, i64::from(l.off_od_tag));
+            a.cmp_imm(10, i64::from(l.obj_shaped_disc));
+            a.b_cond(Cond::Ne, leave);
+        }
+        a.ldrb(10, 14, i64::from(l.off_jit_flags));
+        a.tbnz(
+            10,
+            crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
+            leave,
+        );
+        a.mov(2 * k, 14);
+        a.ldr(2 * k + 1, 14, i64::from(l.off_shape));
+        self.recv.push((obj, k));
+        Some((2 * k, 2 * k + 1))
+    }
+
+    /// `x15` = the address of the value slot the property cache at
+    /// `cache` names on the object whose arena slot is in `ra` and shape
+    /// in `rs`: of that shape, the slot within the object's; else to
+    /// `miss`. Clobbers `x11..x13`.
+    fn cached_slot(&self, a: &mut A64Assembler, cache: u64, (ra, rs): (Reg, Reg), miss: Label) {
+        let l = self.env.layout;
+        let spill = a.new_label();
+        let far = a.new_label();
+        let have = a.new_label();
+        a.mov_wide(11, cache);
+        a.ldr(12, 11, i64::from(l.cache_shape_off));
+        a.cmp(rs, 12);
+        a.b_cond(Cond::Ne, miss);
+        a.ldr_w(12, 11, i64::from(l.cache_slot_off));
+        a.ldrh(13, ra, i64::from(l.off_slots_len));
+        a.cmp(12, 13);
+        a.b_cond(Cond::Hs, miss);
+        a.cmp_imm(12, INLINE);
+        a.b_cond(Cond::Hs, spill);
+        a.add_shifted(15, ra, 12, Shift::Lsl, 3);
+        a.add_imm(15, 15, i64::from(l.off_inline));
+        a.b(have);
+        a.bind(spill);
+        a.ldr(15, ra, i64::from(l.off_extra));
+        a.cmp_imm(12, FAR_FROM);
+        a.b_cond(Cond::Hs, far);
+        a.add_shifted(15, 15, 12, Shift::Lsl, 3);
+        a.add_imm(15, 15, i64::from(l.extra_near) - 8 * INLINE);
+        a.b(have);
+        a.bind(far);
+        a.ldr(15, 15, i64::from(l.extra_rare));
+        a.ldr(15, 15, i64::from(l.rare_far_ptr));
+        a.add_shifted(15, 15, 12, Shift::Lsl, 3);
+        a.sub_imm(15, 15, 8 * FAR_FROM);
+        a.bind(have);
+    }
+
+    /// Completes a read of op `pc` that left its value in `x9` for
+    /// register `dst`: into its promoted register, or the register file
+    /// (unless no later op reads it); a value taken as a Number checked
+    /// first (a leave after the read when it is not one, the value stored
+    /// to `dst`). Clobbers `x11`.
+    fn loaded(&mut self, a: &mut A64Assembler, pc: usize, dst: u16) {
+        let i = pc - self.r.head;
+        let promoted = self.d_of(dst).map(|(k, p)| (k, p.d));
+        if self.r.spec[i] || promoted.is_some() {
+            let f = self.flush_at(pc) & !promoted.map_or(0, |(k, _)| 1u32 << k);
+            let not_num = self.exit(a, f, Some(dst), true, pc + 1);
+            a.and(11, 9, QNAN_R);
+            a.cmp(11, QNAN_R);
+            a.b_cond(Cond::Eq, not_num);
+        }
+        match promoted {
+            Some((_, d)) => a.fmov_from_x(d, 9),
+            None if !self.r.dead[i] => a.str(9, REGS, slot(dst)),
+            None => {}
+        }
+    }
+
+    /// To `miss` unless the `MathMemo` of the method site at `ms` proves
+    /// the method of the receiver in `x9` the built-in it names: that
+    /// receiver, at the current prototype epoch, the slot still holding
+    /// the proved function (`a64_math`'s proof). Clobbers `x10..x12`.
+    fn math_hit(&self, a: &mut A64Assembler, ms: u64, miss: Label) {
+        let [m_recv, m_stamp, m_ptr, m_method] = super::MethodSite::math_offsets();
+        a.mov_wide(12, ms);
+        a.ldr(10, 12, i64::from(m_recv));
+        a.cmp(9, 10);
+        a.b_cond(Cond::Ne, miss);
+        a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+        a.ldr(10, 10, 0);
+        a.ldr(11, 12, i64::from(m_stamp));
+        a.cmp(10, 11);
+        a.b_cond(Cond::Ne, miss);
+        a.ldr(10, 12, i64::from(m_ptr));
+        a.ldr(10, 10, 0);
+        a.ldr(11, 12, i64::from(m_method));
+        a.cmp(10, 11);
+        a.b_cond(Cond::Ne, miss);
+    }
+
+    /// `Math.f` of the Numbers in `ds` (op `pc`'s arguments), into `F4`
+    /// (a leave from `pc` when `imul` / `clz32` truncates beyond `i64`).
+    /// Clobbers `x9..x12`, `x15`, `d5..d7`.
+    fn math(
+        &mut self,
+        a: &mut A64Assembler,
+        pc: usize,
+        f: super::a64_math::MathF,
+        ds: &[FReg],
+    ) -> FReg {
+        use super::a64_math::MathF;
+        const R: FReg = 4;
+        let Some(&x) = ds.first() else {
+            a.fail();
+            return R;
+        };
+        match f {
+            MathF::Sqrt => a.fsqrt(R, x),
+            MathF::Floor => a.frintm(R, x),
+            MathF::Ceil => a.frintp(R, x),
+            MathF::Trunc => a.frintz(R, x),
+            MathF::Abs => a.fabs(R, x),
+            MathF::MaxMin(max) => {
+                // (NaN when either is, `+0` above `-0`, as `Math.max`.)
+                a.fmov(R, x);
+                for &m in &ds[1..] {
+                    if max {
+                        a.fmax(R, R, m);
+                    } else {
+                        a.fmin(R, R, m);
+                    }
+                }
+            }
+            MathF::Round => {
+                // The floor, plus one when the fraction it drops is at
+                // least a half (`x - floor(x)` is exact; unordered, for a
+                // NaN or an infinity, is not); a zero takes the argument's
+                // sign (`round(-0.3)` is `-0`).
+                let rounded = a.new_label();
+                let nonzero = a.new_label();
+                a.frintm(R, x);
+                a.fsub(6, x, R);
+                a.fmov_imm8(7, 0x60); // 0.5
+                a.fcmp(6, 7);
+                a.b_cond(Cond::Lt, rounded);
+                a.fmov_imm8(7, 0x70); // 1.0
+                a.fadd(R, R, 7);
+                a.bind(rounded);
+                a.fmov_to_x(9, R);
+                a.lsl_imm(10, 9, 1);
+                a.cbnz(10, nonzero);
+                a.fmov_to_x(9, x);
+                a.lsr_imm(9, 9, 63);
+                a.lsl_imm(9, 9, 63);
+                a.fmov_from_x(R, 9);
+                a.bind(nonzero);
+            }
+            MathF::Imul => {
+                let Some(&y) = ds.get(1) else {
+                    a.fail();
+                    return R;
+                };
+                self.int32_of(a, pc, x, 11);
+                self.int32_of(a, pc, y, 12);
+                a.mul(11, 11, 12);
+                a.scvtf_w(R, 11);
+            }
+            MathF::Clz32 => {
+                self.int32_of(a, pc, x, 11);
+                a.clz_w(11, 11);
+                a.scvtf_w(R, 11);
+            }
+        }
+        R
     }
 
     /// Emits region op `pc`.
@@ -1695,6 +2327,167 @@ impl Emitter<'_> {
                 a.ldr(13, 11, 8);
                 a.str(9, 13, 0);
             }
+            Op::GetProp { dst, obj, .. } => {
+                // The monomorphic hit inline (the cache's shape, its slot);
+                // anything else a leave (the baseline's read, which arms
+                // the cache).
+                let Some(cache) = r.csite[i] else {
+                    a.fail();
+                    return;
+                };
+                if let Some(word) = r.site_word[i] {
+                    // (Checked on entry.)
+                    a.ldr(15, SP, word);
+                    a.ldr(9, 15, 0);
+                    self.loaded(a, pc, dst);
+                    return;
+                }
+                let leave = self.leave(a, pc);
+                let Some(recv) = self.receiver(a, pc, obj) else {
+                    a.b(leave);
+                    return;
+                };
+                self.cached_slot(a, cache, recv, leave);
+                a.ldr(9, 15, 0);
+                self.loaded(a, pc, dst);
+            }
+            Op::SetProp { obj, src, .. } | Op::SetPropStrict { obj, src, .. } => {
+                // A Number into the cache's slot of an object of its shape,
+                // in place (nothing for the write barrier; the layout's
+                // record of Number-only slots holds either way), as the
+                // baseline's; anything else a leave. `x8` = the Number.
+                let Some(cache) = r.csite[i] else {
+                    a.fail();
+                    return;
+                };
+                let leave = self.leave(a, pc);
+                match self.d_of(src).map(|(_, p)| p.d) {
+                    Some(d) => {
+                        a.fmov_to_x(8, d);
+                        a.mov_imm(10, CANONICAL_NAN);
+                        a.fcmp(d, d);
+                        a.csel(8, 8, 10, Cond::Vc);
+                    }
+                    None => {
+                        a.ldr(8, REGS, slot(src));
+                        if self.ty(pc, src) != T_NUM {
+                            a.and(11, 8, QNAN_R);
+                            a.cmp(11, QNAN_R);
+                            a.b_cond(Cond::Eq, leave);
+                        }
+                    }
+                }
+                if let Some(word) = r.site_word[i] {
+                    // (Checked on entry.)
+                    a.ldr(15, SP, word);
+                    a.str(8, 15, 0);
+                    return;
+                }
+                let Some((ra, rs)) = self.receiver(a, pc, obj) else {
+                    a.b(leave);
+                    return;
+                };
+                let l = self.env.layout;
+                a.ldrb(10, ra, i64::from(l.off_jit_flags));
+                a.mov_imm(11, u64::from(l.no_inline_store));
+                a.tst(10, 11);
+                a.b_cond(Cond::Ne, leave);
+                a.ldrb(13, rs, i64::from(l.shape_brands));
+                a.tbnz(13, 0, leave);
+                self.cached_slot(a, cache, (ra, rs), leave);
+                a.str(8, 15, 0);
+            }
+            Op::GetKey { dst, obj, key } => {
+                // A plain array's present element at an integral index
+                // below its length; anything else a leave.
+                let leave = self.leave(a, pc);
+                if self.d_of(obj).is_some() {
+                    a.b(leave);
+                    return;
+                }
+                let dk = self.num(a, pc, key, F0);
+                a.ldr(9, REGS, slot(obj));
+                self.walk(a, leave);
+                self.array(a, leave);
+                a.fcvtzs(11, dk);
+                a.scvtf(F1, 11);
+                a.fcmp(dk, F1);
+                a.b_cond(Cond::Ne, leave);
+                a.cmp(11, 12);
+                a.b_cond(Cond::Hs, leave); // (also a negative index)
+                a.ldr_idx(9, 13, 11);
+                a.mov_imm(10, NanBox::hole().to_bits());
+                a.cmp(9, 10);
+                a.b_cond(Cond::Eq, leave);
+                self.loaded(a, pc, dst);
+            }
+            Op::ArrayLen { dst, arr } => {
+                // A plain array's length; anything else a leave.
+                let leave = self.leave(a, pc);
+                if self.d_of(arr).is_some() {
+                    a.b(leave);
+                    return;
+                }
+                a.ldr(9, REGS, slot(arr));
+                self.walk(a, leave);
+                self.array(a, leave);
+                let d = self.out(dst);
+                a.scvtf(d, 12);
+                self.put(a, pc, dst, d);
+            }
+            Op::RequireObjectCoercible { src, .. } => {
+                // Nothing unless the value reads as `undefined` or `null`
+                // (`QNAN | 1, 2, 5, 6, 7`), which leaves (the baseline
+                // throws). (A promoted register holds a Number.)
+                if self.d_of(src).is_none() {
+                    let leave = self.leave(a, pc);
+                    let fine = a.new_label();
+                    a.ldr(9, REGS, slot(src));
+                    a.mov_imm(10, 0x7ffc_0000_0000_0000);
+                    a.sub(10, 9, 10);
+                    a.cmp_imm(10, 7);
+                    a.b_cond(Cond::Hi, fine);
+                    a.cmp_imm(10, 3);
+                    a.b_cond(Cond::Eq, fine);
+                    a.cmp_imm(10, 4);
+                    a.b_cond(Cond::Eq, fine);
+                    a.b(leave);
+                    a.bind(fine);
+                }
+            }
+            Op::CallMethod {
+                dst,
+                recv,
+                ref key,
+                ref args,
+            } => {
+                // `Math.f(…)` in place while the built-in is proved: on
+                // entry (`Region::msite`), else here; and every argument a
+                // Number. Anything else a leave (the baseline's call).
+                let (Some((_, f)), Some((ms, proof))) = (math_of(key, args.len()), &r.msite[i])
+                else {
+                    a.fail();
+                    return;
+                };
+                let leave = self.leave(a, pc);
+                if proof.is_none() {
+                    if self.d_of(recv).is_some() {
+                        a.b(leave);
+                        return;
+                    }
+                    a.ldrb(10, CTX, i64::from(self.env.layout.hosted));
+                    a.cbz(10, leave);
+                    a.ldr(9, REGS, slot(recv));
+                    self.math_hit(a, *ms, leave);
+                }
+                let ds: Vec<FReg> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &x)| self.num(a, pc, x, k as FReg))
+                    .collect();
+                let d = self.math(a, pc, f, &ds);
+                self.put(a, pc, dst, d);
+            }
             Op::Return { .. } | Op::Throw { .. } => {
                 let f = self.flush_at(pc);
                 let l = self.exit(a, f, None, false, pc);
@@ -1718,6 +2511,9 @@ impl Emitter<'_> {
             }
         }
         self.flush(a, m);
+        if r.frame != 0 {
+            a.add_imm(SP, SP, r.frame);
+        }
         a.mov_wide(10, self.leaves);
         a.str(ZR, 10, 0);
         a.mov(0, CTX);
@@ -1742,6 +2538,7 @@ impl Emitter<'_> {
 /// suite's job: `tests/jit_numeric_a64.rs`).
 #[cfg(test)]
 mod tests {
+    use super::super::a64_generic::Sites;
     use super::*;
 
     fn protos(src: &str) -> Vec<crate::nbvm::FnProto> {
@@ -1751,40 +2548,33 @@ mod tests {
         table
     }
 
-    /// `proto`'s plan, with fake global site addresses.
-    fn plan_of(proto: &crate::nbvm::FnProto) -> Plan {
+    /// `proto`'s plan over a fresh set of its sites (which it points into).
+    fn plan_of(proto: &crate::nbvm::FnProto) -> (Plan, alloc::boxed::Box<Sites>) {
         let entries = super::super::a64_generic::osr_entries(&proto.ops);
-        let globals: Vec<u64> = (0..proto.ops.len() as u64)
-            .map(|k| 0x1_0000 + 16 * k)
-            .collect();
-        plan(&proto.ops, proto.n_regs, &entries, &globals)
+        let sites = alloc::boxed::Box::new(Sites::for_ops(&proto.ops));
+        let plan = plan(&proto.ops, proto.n_regs, &entries, &SiteAddrs::of(&sites));
+        (plan, sites)
     }
 
-    /// Emits every region of `proto` into a body of bare labels and
-    /// finishes it.
-    fn encodes(proto: &crate::nbvm::FnProto, plan: &Plan) -> bool {
-        let mut a = A64Assembler::new();
-        let labels: Vec<Label> = (0..=proto.ops.len()).map(|_| a.new_label()).collect();
-        let epilogue = a.new_label();
-        let thrown = a.new_label();
-        let env = Env {
-            labels: &labels,
-            epilogue,
-            thrown,
-            n_regs: proto.n_regs,
-            ops: &proto.ops,
-            backedge: 0x3000,
-        };
-        for (pc, &l) in labels.iter().enumerate().take(proto.ops.len()) {
-            a.bind(l);
-            emit(&mut a, plan, pc, &env);
-            a.nop();
-        }
-        a.bind(labels[proto.ops.len()]);
-        a.bind(epilogue);
-        a.bind(thrown);
-        a.ret();
-        a.finish().is_some()
+    /// Compiles `proto` to the baseline body with `plan`'s regions (the
+    /// fake helpers and layout of `a64_generic`'s tests).
+    fn encodes(
+        proto: &crate::nbvm::FnProto,
+        plan: Plan,
+        mut sites: alloc::boxed::Box<Sites>,
+    ) -> bool {
+        use super::super::a64_generic::tests::{H, L};
+        sites.num = plan;
+        let entries = super::super::a64_generic::osr_entries(&proto.ops);
+        super::super::a64_generic::compile(
+            &proto.ops,
+            proto.n_regs,
+            (proto.is_async, proto.is_generator),
+            &entries,
+            (&H, &L, &sites),
+            None,
+        )
+        .is_some()
     }
 
     #[test]
@@ -1793,7 +2583,7 @@ mod tests {
             "function f(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; } f(3);",
         );
         let f = &ps[1];
-        let plan = plan_of(f);
+        let (plan, sites) = plan_of(f);
         assert_eq!(plan.len(), 1);
         let r = &plan.regions[0];
         // The bound (the parameter, register 0) is checked on entry; the sum
@@ -1805,18 +2595,33 @@ mod tests {
                 .iter()
                 .all(|p| (FIRST_D..FIRST_D + N_D as u8).contains(&p.d))
         );
-        assert!(encodes(f, &plan));
+        // `i++` is one step of the counter (its `ToNumeric` and the move
+        // after it folded away), `s += i` one add into `s`.
+        let steps: Vec<&Op> = r.body.iter().filter(|o| !is_nop(o)).collect();
+        assert!(
+            steps
+                .iter()
+                .any(|o| matches!(o, Op::Step { dst, src, .. } if dst == src)),
+            "{:?}",
+            r.body
+        );
+        assert!(
+            !steps.iter().any(|o| matches!(o, Op::ToNumeric { .. })),
+            "{:?}",
+            r.body
+        );
+        assert!(encodes(f, plan, sites));
     }
 
     #[test]
-    fn loops_with_calls_or_property_ops_are_not_regions() {
+    fn loops_with_calls_or_handlers_are_not_regions() {
         for src in [
             "function f(n, g) { let s = 0; for (let i = 0; i < n; i++) s += g(i); return s; } f(3, Math.abs);",
-            "function f(o, n) { let s = 0; for (let i = 0; i < n; i++) s += o.x; return s; } f({ x: 1 }, 3);",
+            "function f(o, n) { let s = 0; for (let i = 0; i < n; i++) s += o.f(i); return s; } f({ f(x) { return x; } }, 3);",
             "function f(n) { let s = 0; for (let i = 0; i < n; i++) { try { s += i; } catch (e) {} } return s; } f(3);",
         ] {
             let ps = protos(src);
-            assert!(plan_of(&ps[1]).is_empty(), "{src}");
+            assert!(plan_of(&ps[1]).0.is_empty(), "{src}");
         }
     }
 
@@ -1825,7 +2630,7 @@ mod tests {
         let ps = protos(
             "let a = 0, b = 1.5; for (let i = 0; i < 100; i++) { a = (a + i * 3) | 0; b = b * 0.5 + 1; }",
         );
-        let plan = plan_of(&ps[0]);
+        let (plan, sites) = plan_of(&ps[0]);
         assert_eq!(plan.len(), 1);
         let r = &plan.regions[0];
         let names: Vec<&str> = r
@@ -1841,7 +2646,7 @@ mod tests {
             "{:?}",
             r.promos
         );
-        assert!(encodes(&ps[0], &plan));
+        assert!(encodes(&ps[0], plan, sites));
     }
 
     #[test]
@@ -1849,7 +2654,7 @@ mod tests {
         let ps = protos(
             "function f(n) { let s = 0; for (let i = 0; i < n; i++) { s += (i === 5 ? true : i); } return s; } f(3);",
         );
-        let plan = plan_of(&ps[1]);
+        let (plan, sites) = plan_of(&ps[1]);
         assert_eq!(plan.len(), 1);
         let r = &plan.regions[0];
         // The sum (`AddValue`'s result, and `s` it is moved to) is no
@@ -1877,11 +2682,11 @@ mod tests {
             "{:?}",
             r.promos
         );
-        assert!(encodes(&ps[1], &plan));
+        assert!(encodes(&ps[1], plan, sites));
     }
 
     #[test]
-    fn every_region_op_encodes() {
+    fn every_arithmetic_op_encodes() {
         let src = "function f(n, m) { let a = 0, b = 1, c = 0.5, d = 0, e = 0, t; \
             for (let i = 0; i < n; i++) { \
               a = (a + i * 3) | 0; b = (b ^ -i) >>> 0; c = c / 1.5 - i % 7; d = ~d + (i << 3) + (i >> 1); \
@@ -1889,8 +2694,60 @@ mod tests {
               if (i === m) break; if (c > 1e9) return c; \
             } return a + b + c + d + e; } f(3, 1);";
         let ps = protos(src);
-        let plan = plan_of(&ps[1]);
+        let (plan, sites) = plan_of(&ps[1]);
         assert_eq!(plan.len(), 1);
-        assert!(encodes(&ps[1], &plan));
+        assert!(encodes(&ps[1], plan, sites));
+    }
+
+    #[test]
+    fn property_element_and_math_loops_are_regions() {
+        // nbody's inner loop: elements of a global array, property reads
+        // and in-place writes on two objects, `Math.sqrt` proved on entry.
+        let src = "const bodies = [{ x: 1, y: 2, vx: 0, vy: 0, m: 1 }, { x: 3, y: 4, vx: 0, vy: 0, m: 2 }]; \
+            function step(dt) { for (let i = 0; i < bodies.length; i++) { const a = bodies[i]; \
+              for (let j = i + 1; j < bodies.length; j++) { const b = bodies[j]; \
+                const dx = a.x - b.x, dy = a.y - b.y, d2 = dx * dx + dy * dy + 0.01; \
+                const mag = dt / (d2 * Math.sqrt(d2)); \
+                a.vx -= dx * b.m * mag; a.vy -= dy * b.m * mag; b.vx += dx * a.m * mag; \
+                b.vy += dy * Math.max(dx, 0.5) * Math.round(mag); } } } step(0.1);";
+        let ps = protos(src);
+        let step = &ps[1];
+        let (plan, sites) = plan_of(step);
+        assert_eq!(plan.len(), 1, "the inner loop");
+        let r = &plan.regions[0];
+        // The `Math` calls are proved on entry (their receiver is the
+        // global `Math`, not written in the loop).
+        let proved = r
+            .msite
+            .iter()
+            .flatten()
+            .filter(|(_, p)| p.as_deref() == Some("Math"))
+            .count();
+        assert_eq!(proved, 3, "{:?}", r.msite);
+        // The coordinates read are taken as Numbers.
+        assert!(r.spec.iter().filter(|&&s| s).count() >= 6);
+        assert!(encodes(step, plan, sites));
+    }
+
+    #[test]
+    fn fp_immediates() {
+        for v in [1.0f64, 0.5, -2.0, 31.0, 0.125, 1.5, -0.25, 16.0] {
+            assert!(fp_imm8(v.to_bits()).is_some(), "{v}");
+        }
+        for v in [
+            0.0f64,
+            -0.0,
+            0.1,
+            33.0,
+            1e10,
+            f64::NAN,
+            f64::INFINITY,
+            0.999,
+        ] {
+            assert!(fp_imm8(v.to_bits()).is_none(), "{v}");
+        }
+        assert_eq!(fp_imm8(1.0f64.to_bits()), Some(0x70));
+        assert_eq!(fp_imm8(0.5f64.to_bits()), Some(0x60));
+        assert_eq!(fp_imm8((-2.0f64).to_bits()), Some(0x80));
     }
 }

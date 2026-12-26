@@ -525,7 +525,7 @@ pub(super) fn global_op(op: &Op) -> bool {
 }
 
 /// Whether `op` gets an inline cache of its own ([`Sites`]).
-fn cache_op(op: &Op) -> bool {
+pub(super) fn cache_op(op: &Op) -> bool {
     matches!(
         op,
         Op::GetProp { .. }
@@ -1524,6 +1524,7 @@ pub(crate) fn compile(
         n_regs,
         ops,
         backedge: h.backedge,
+        layout: l,
     };
     for (pc, op) in ops.iter().enumerate() {
         a.bind(labels[pc]);
@@ -4282,8 +4283,8 @@ impl super::JitProto {
         };
         let mut sites = alloc::boxed::Box::new(Sites::for_ops(&bytecode));
         sites.forin = super::a64_forin::plan(&bytecode, proto.n_regs);
-        let globals: Vec<u64> = sites.globals.iter().map(|g| g.get() as u64).collect();
-        sites.num = super::a64_numtier::plan(&bytecode, proto.n_regs, &entries, &globals);
+        let addrs = super::a64_numtier::SiteAddrs::of(&sites);
+        sites.num = super::a64_numtier::plan(&bytecode, proto.n_regs, &entries, &addrs);
         // (As the x86-64 tier's `inline_closures`.)
         for (c, op) in sites.closures.iter_mut().zip(bytecode.iter()) {
             *c = matches!(op, Op::MakeClosure { func, captures, .. }
@@ -4330,7 +4331,7 @@ impl super::JitProto {
 /// The emitter on any host (running the code is the aarch64 suite's job,
 /// where every lib test runs with this tier on).
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn protos(src: &str) -> Vec<crate::nbvm::FnProto> {
@@ -4338,7 +4339,7 @@ mod tests {
         crate::nbvm::compile_program(&program).expect("compile")
     }
 
-    const H: Helpers = Helpers {
+    pub(in crate::jit) const H: Helpers = Helpers {
         exec_op: 0x1000,
         truthy: 0x2000,
         backedge: 0x3000,
@@ -4386,7 +4387,7 @@ mod tests {
         site_fill: 0x2_d000,
     };
 
-    const L: Layout = Layout {
+    pub(in crate::jit) const L: Layout = Layout {
         realm: 8,
         heap_ptr: 16,
         heap_len: 24,
