@@ -55,6 +55,8 @@ mod a64_forin;
 #[cfg(jit_native)]
 mod a64_generic;
 #[cfg(all(feature = "alloc", jit_native))]
+mod a64_inline;
+#[cfg(all(feature = "alloc", jit_native))]
 mod a64_math;
 mod a64_numeric;
 #[cfg(all(feature = "alloc", jit_native))]
@@ -5252,7 +5254,8 @@ impl JitProto {
         // x86-64 emitter below never runs there.
         if cfg!(target_arch = "aarch64") {
             return if a64_generic::enabled() {
-                Self::compile_a64_baseline(proto, helpers, plain)
+                // (With the calls it inlines spliced in: `a64_inline`.)
+                Self::compile_a64_inlining(proto, helpers, warm, plain, pick)
             } else {
                 None
             };

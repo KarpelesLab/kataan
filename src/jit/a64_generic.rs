@@ -566,6 +566,16 @@ const CANONICAL_NAN: u64 = 0xfff8_0000_0000_0000;
 /// Why `ops` cannot run in the baseline body, or `None` when they can.
 #[must_use]
 pub(crate) fn refusal(ops: &[Op], is_async: bool, is_generator: bool) -> Option<&'static str> {
+    refusal_with(ops, (is_async, is_generator), false)
+}
+
+/// [`refusal`], taking inlined activations when `inline` (a spliced body,
+/// `a64_inline`).
+fn refusal_with(
+    ops: &[Op],
+    (is_async, is_generator): (bool, bool),
+    inline: bool,
+) -> Option<&'static str> {
     for op in ops {
         let why = match op {
             // The suspensions the body leaves at (`suspends`).
@@ -581,6 +591,7 @@ pub(crate) fn refusal(ops: &[Op], is_async: bool, is_generator: bool) -> Option<
             | Op::TailCallGuard { .. }
             | Op::TailSpreadGuard { .. }
             | Op::TailMethodGuard { .. } => "tail call",
+            Op::InlineGuard { .. } | Op::InlineLeave if inline => continue,
             Op::InlineGuard { .. } | Op::InlineLeave => "inlined activation",
             // (Every other environment op is handed back: see
             // `jit::generic_refuses`.)
@@ -690,17 +701,38 @@ pub(crate) struct NativeShape {
 /// register `undefined` — then makes the rest parameter's array and the
 /// `arguments` object the shape names (from every argument passed and, for
 /// the latter, the callee the header names), and runs the body from pc 0.
+#[cfg(test)]
 pub(crate) fn compile(
+    ops: &[Op],
+    n_regs: usize,
+    kind: (bool, bool),
+    entries: &[usize],
+    (h, l, sites): (&Helpers, &Layout, &Sites),
+    native: Option<NativeShape>,
+) -> Option<(Vec<u8>, Option<usize>)> {
+    compile_with(ops, n_regs, kind, entries, (h, l, sites), native, None)
+}
+
+/// [`compile`] of a spliced body, its inlined calls as `inl` plans them
+/// (`a64_inline`; `None`: no inlined call).
+pub(crate) fn compile_with(
     ops: &[Op],
     n_regs: usize,
     (is_async, is_generator): (bool, bool),
     entries: &[usize],
     (h, l, sites): (&Helpers, &Layout, &Sites),
     native: Option<NativeShape>,
+    inl: Option<&super::a64_inline::Plan>,
 ) -> Option<(Vec<u8>, Option<usize>)> {
-    if n_regs > 0xffff || !eligible(ops, is_async, is_generator) {
+    if n_regs > 0xffff
+        || refusal_with(ops, (is_async, is_generator), inl.is_some()).is_some()
+        || inl.is_some_and(|p| p.region.len() != ops.len())
+    {
         return None;
     }
+    // (The function's own pc of a body pc, where one crosses into the
+    // interpreter: a handler's catch pc, a suspension's.)
+    let own_pc = |pc: usize| inl.map_or(pc, |p| p.own(pc));
     let n = ops.len();
     let mut a = A64Assembler::new();
     // One label per op, plus the end (falling off it).
@@ -721,6 +753,12 @@ pub(crate) fn compile(
         epilogue
     } else {
         a.new_label()
+    };
+    // (A body with inlined calls first ends the activation a throw left,
+    // `a64_inline`, then goes on there.)
+    let (thrown, thrown_on) = match inl {
+        Some(_) => (a.new_label(), thrown),
+        None => (thrown, thrown),
     };
 
     // The `Map` lookup memo (`a64_coll`, as the x86-64 tier's
@@ -750,6 +788,18 @@ pub(crate) fn compile(
         .map(|w| i64::from(rc_base) + 16 * w as i64)
         .collect();
     let frame: i32 = rc_base + 16 * rc.ways as i32;
+    // Then the inlined calls' words (`a64_inline::Slots`), and their guards'
+    // proofs (`a64_inline::Proof`) while the frame stays in the prologue's
+    // reach, each key emptied as the receiver cache's.
+    let inl_slots = inl.map(|_| super::a64_inline::Slots::at(i64::from(frame)));
+    let frame = frame + inl_slots.map_or(0, |_| super::a64_inline::Slots::BYTES);
+    let (inl_proofs, proof_bytes) = inl.map_or((Vec::new(), 0), |p| {
+        p.proofs(i64::from(frame), i64::from(496 - frame))
+    });
+    let frame = frame + ((proof_bytes as i32 + 15) & !15);
+    for k in inl_proofs.iter().flatten().map(|p| p.key) {
+        a.clear_after_calls(Some(k));
+    }
     for &k in &rc_keys {
         a.clear_after_calls(Some(k));
     }
@@ -772,6 +822,12 @@ pub(crate) fn compile(
             a.str(super::a64::ZR, FP, fi_memo(s).obj);
         }
         for &k in &rc_keys {
+            a.str(super::a64::ZR, FP, k);
+        }
+        if let Some(s) = &inl_slots {
+            super::a64_inline::emit_prologue(a, s);
+        }
+        for k in inl_proofs.iter().flatten().map(|p| p.key) {
             a.str(super::a64::ZR, FP, k);
         }
         a.mov(CTX, 0);
@@ -1526,8 +1582,24 @@ pub(crate) fn compile(
         backedge: h.backedge,
         layout: l,
     };
+    // The inlined calls' materialization stubs (`a64_inline::emit_stub`),
+    // one per guard.
+    let inl_stubs: Vec<Label> = inl.map_or_else(Vec::new, |p| {
+        p.guards.iter().map(|_| a.new_label()).collect()
+    });
     for (pc, op) in ops.iter().enumerate() {
         a.bind(labels[pc]);
+        // (Inside an inlined body, every call first makes its activation
+        // concrete: `a64_inline`. A numeric region's own code at an inlined
+        // loop's header, its back-edge poll's call, too.)
+        if let (Some(p), Some(s)) = (inl, &inl_slots) {
+            a.set_pre_call(p.region[pc].and_then(|g| {
+                Some(super::a64::PreCall {
+                    hdr: s.hdr,
+                    stub: *inl_stubs.get(g as usize)?,
+                })
+            }));
+        }
         // A numeric loop region's own code (`a64_numtier`), entered first.
         super::a64_numtier::emit(&mut a, &sites.num, pc, &num_env);
         // A `switch` dispatch: one jump table on its subject's exact int32
@@ -1666,6 +1738,46 @@ pub(crate) fn compile(
                 }
                 a.bind(done);
             }
+            // An inlined call's guard and end (`a64_inline`).
+            Op::InlineGuard {
+                dst,
+                key,
+                caps,
+                n_caps,
+                ..
+            } if inl.is_some() => {
+                let (p, s) = (inl?, inl_slots.as_ref()?);
+                let gi = p.guard_at.get(pc).copied().flatten()? as usize;
+                let g = p.guards.get(gi)?;
+                debug_assert!(g.pc == pc && matches!(ops.get(g.leave), Some(Op::InlineLeave)));
+                let ms = match g.src {
+                    super::a64_inline::Src::Method(_, k) => sites.call_methods.get(k)?.get() as u64,
+                    super::a64_inline::Src::Reg(_) => 0,
+                };
+                // (Fused with the test right after it, which only it
+                // reaches: `dst` is then read by no code.)
+                let (hit, miss, fused) = match test_of(pc, dst) {
+                    Some(t) if !entered(pc + 1) => (labels[pc + 2], labels[t], true),
+                    _ => (labels[pc + 1], labels[pc + 1], false),
+                };
+                let walks = super::a64_inline::Walks {
+                    walk: &walk,
+                    chain: &chain_ways,
+                };
+                super::a64_inline::emit_guard(
+                    &mut a,
+                    l,
+                    g,
+                    (dst, key, caps, n_caps),
+                    (ms, p.max_argc, inl_proofs.get(gi).copied().flatten()),
+                    s,
+                    &walks,
+                    (hit, miss, fused),
+                );
+            }
+            Op::InlineLeave if inl.is_some() => {
+                super::a64_inline::emit_leave(&mut a, l, inl_slots.as_ref()?);
+            }
             Op::LoadConst { dst, value } => {
                 a.mov_imm(9, value.to_bits());
                 a.str(9, REGS, slot(dst));
@@ -1709,7 +1821,7 @@ pub(crate) fn compile(
             }
             Op::PushHandler { target, reg } => {
                 a.mov(0, CTX);
-                a.mov_imm(1, target as u64);
+                a.mov_imm(1, own_pc(target) as u64);
                 a.mov_imm(2, u64::from(reg));
                 a.call_abs(h.push_handler);
                 a.cbnz(0, thrown);
@@ -1727,7 +1839,7 @@ pub(crate) fn compile(
                 a.mov(1, REGS);
                 a.mov_imm(2, n_regs as u64);
                 a.mov_wide(3, core::ptr::from_ref(op) as u64);
-                a.mov_imm(4, pc as u64);
+                a.mov_imm(4, own_pc(pc) as u64);
                 a.call_abs(h.suspend);
                 a.mov_imm(9, throw_bits);
                 a.cmp(0, 9);
@@ -3524,19 +3636,29 @@ pub(crate) fn compile(
         }
     }
     // Falling off the end.
+    a.set_pre_call(None);
     a.bind(labels[n]);
     a.mov_imm(0, NanBox::jit_falloff_bits());
-    if !catches.is_empty() {
+    if !catches.is_empty() || inl.is_some() {
         a.b(epilogue);
-        // A throw: the innermost handler's catch pc (the value bound in
-        // its register), else out with the sentinel.
+    }
+    if let Some(s) = &inl_slots {
+        // A throw out of an inlined body: its activation ends here (`x0`,
+        // the sentinel, kept), then the handlers, if any.
         a.bind(thrown);
+        super::a64_inline::emit_leave(&mut a, l, s);
+    }
+    if !catches.is_empty() {
+        // A throw: the innermost handler's catch pc (the value bound in
+        // its register; the function's own pc), else out with the
+        // sentinel.
+        a.bind(thrown_on);
         a.mov(0, CTX);
         a.mov(1, REGS);
         a.mov_imm(2, n_regs as u64);
         a.call_abs(h.unwind);
         for &t in &catches {
-            a.mov_imm(9, t as u64);
+            a.mov_imm(9, own_pc(t) as u64);
             a.cmp(0, 9);
             a.b_cond(Cond::Eq, labels[t]);
         }
@@ -3616,6 +3738,12 @@ pub(crate) fn compile(
         a.b(labels[0]);
         at
     });
+    // The inlined calls' materialization stubs (called).
+    if let (Some(p), Some(s)) = (inl, &inl_slots) {
+        for (g, &stub) in p.guards.iter().zip(&inl_stubs) {
+            super::a64_inline::emit_stub(&mut a, l, g, s, stub);
+        }
+    }
     if let Some(t) = &l.typed {
         for (entry, write) in [(typed_get_sub, false), (typed_set_sub, true)] {
             let miss = a.new_label();
@@ -3909,6 +4037,9 @@ fn emit_native_call(
     }
     a.b(slow);
     a.bind(hit);
+    // (In an inlined body: its activation pushed before the sequence reads
+    // the register stack and the depths, `a64_inline`; `x17` is live.)
+    a.pre_call_hook_with(super::a64::IP0);
     // The depth limits (`call_with`'s recursion guard), no realm being
     // built, a nested call (`ctx.call_depth != 0`, as `call_compiled_with`
     // requires).
@@ -3984,7 +4115,7 @@ fn emit_native_call(
         None if construct.is_some() => a.ldr(5, SP, 16),
         None => a.mov_imm(5, NanBox::undefined().to_bits()),
     }
-    a.blr(15);
+    a.blr_unhooked(15);
     // Back: the header and window released, the depth restored.
     a.pop(6);
     a.ldr(4, CTX, i64::from(l.stack));
@@ -4138,16 +4269,38 @@ impl super::JitProto {
         helpers: &super::GenericHelpers,
         plain: &dyn Fn(u32) -> bool,
     ) -> Option<Self> {
-        if !eligible(&proto.ops, proto.is_async, proto.is_generator) {
-            return None;
-        }
+        Self::compile_a64_body(proto, helpers, plain, None)
+    }
+
+    /// [`compile_a64_baseline`](Self::compile_a64_baseline), of the
+    /// function's bytecode with calls inlined (`spliced`, see
+    /// `a64_inline`) when given.
+    pub(crate) fn compile_a64_body(
+        proto: &crate::nbvm::FnProto,
+        helpers: &super::GenericHelpers,
+        plain: &dyn Fn(u32) -> bool,
+        spliced: Option<super::a64_inline::Spliced>,
+    ) -> Option<Self> {
         // The body's own copy of the bytecode: the code points into it.
-        let bytecode: alloc::boxed::Box<[Op]> = proto.ops.to_vec().into_boxed_slice();
+        let (bytecode, n_regs, inl, pc_map) = match spliced {
+            Some(s) => (s.ops, s.n_regs, Some(s.plan), Some(s.pc_map)),
+            None => {
+                if !eligible(&proto.ops, proto.is_async, proto.is_generator) {
+                    return None;
+                }
+                let b: alloc::boxed::Box<[Op]> = proto.ops.to_vec().into_boxed_slice();
+                (b, proto.n_regs, None, None)
+            }
+        };
         // Which of its global writes mirror onto the global object (a
         // global `var`'s), on that copy (`crate::nbvm::global_mirror`).
         crate::nbvm::plan_global_mirrors(&bytecode);
         let kind = (proto.is_async, proto.is_generator);
         let mut entries = osr_entries(&bytecode);
+        // (The function's own loop headers only: see `a64_inline`.)
+        if let Some(p) = &inl {
+            entries.retain(|&e| p.own(e) != usize::MAX);
+        }
         entries.extend(resume_pcs(&bytecode, kind.0, kind.1));
         entries.sort_unstable();
         entries.dedup();
@@ -4282,22 +4435,23 @@ impl super::JitProto {
             )),
         };
         let mut sites = alloc::boxed::Box::new(Sites::for_ops(&bytecode));
-        sites.forin = super::a64_forin::plan(&bytecode, proto.n_regs);
+        sites.forin = super::a64_forin::plan(&bytecode, n_regs);
         let addrs = super::a64_numtier::SiteAddrs::of(&sites);
-        sites.num = super::a64_numtier::plan(&bytecode, proto.n_regs, &entries, &addrs);
+        sites.num = super::a64_numtier::plan(&bytecode, n_regs, &entries, &addrs);
         // (As the x86-64 tier's `inline_closures`.)
         for (c, op) in sites.closures.iter_mut().zip(bytecode.iter()) {
             *c = matches!(op, Op::MakeClosure { func, captures, .. }
                 if captures.len() <= crate::cell::CAPTURES_INLINE_CAP && plain(*func));
         }
         let native = native_shape(proto);
-        let (code, native_at) = compile(
+        let (code, native_at) = compile_with(
             &bytecode,
-            proto.n_regs,
+            n_regs,
             kind,
             &entries,
             (&h, &l, &sites),
             native,
+            inl.as_ref(),
         )?;
         let func = super::JitFunction::from_code(&code)?;
         Some(Self {
@@ -4316,11 +4470,11 @@ impl super::JitProto {
                 room: 0,
                 legacy: proto.legacy,
             }),
-            n_regs: proto.n_regs,
+            n_regs,
             osr_entries: entries,
             bytecode: Some(bytecode),
             sites: None,
-            pc_map: None,
+            pc_map,
             returns_bool: false,
             gen_resume: Vec::new(),
             a64: Some(sites),
@@ -4601,5 +4755,69 @@ pub(super) mod tests {
                 if *target <= pc && *target == entries[0])
         });
         assert!(back, "the entry is a backward branch's target");
+    }
+
+    /// A body with calls inlined (`a64_inline`) encodes: a call of a value
+    /// with two ways, a method call, in a loop inside a `try`; every
+    /// inlined op lies in its guard's region, and the entries are the
+    /// function's own loop headers only.
+    #[test]
+    fn spliced_bodies_encode() {
+        use crate::jit::inline::{Candidate, expand};
+        let funcs = protos(
+            "function leaf(x) { return x + 1; }
+             function other(x) { let t = 0; while (t < x) t = t + 2; return t; }
+             function m(a) { return a - this.k; }
+             function f(n, g, h, o) {
+               let s = 0;
+               for (let i = 0; i < n; i++) {
+                 try { s += g(i) + o.m(i) + h(i); } catch (e) { s = 0; }
+               }
+               return s;
+             }
+             f;",
+        );
+        let find = |name: &str| funcs.iter().position(|p| p.name == name).expect(name);
+        let cand = |i: usize| Candidate {
+            key: i as u64 | ((funcs[i].n_captures as u64) << 32),
+            proto: &funcs[i],
+            warm: Vec::new(),
+            nested: Vec::new(),
+            demote: Vec::new(),
+            kinds: Vec::new(),
+        };
+        let p = &funcs[find("f")];
+        let e = expand(p, &[], &|_, op| {
+            let cands = match op {
+                Op::CallValue { .. } => alloc::vec![cand(find("leaf")), cand(find("other"))],
+                Op::CallMethod { .. } => alloc::vec![cand(find("m"))],
+                _ => Vec::new(),
+            };
+            super::super::a64_inline::filter(op, cands)
+        })
+        .expect("inlined");
+        let plan = super::super::a64_inline::Plan::new(&e.ops, e.orig_of.clone()).expect("plan");
+        assert_eq!(plan.guards.len(), 5, "two sites of two ways, one of one");
+        for g in &plan.guards {
+            assert!((g.pc + 2..g.leave).all(|q| plan.region[q].is_some()));
+            assert!(plan.region[g.pc].is_none() && plan.region[g.leave].is_none());
+        }
+        let mut entries = osr_entries(&e.ops);
+        let all = entries.len();
+        entries.retain(|&t| plan.own(t) != usize::MAX);
+        assert!(
+            entries.len() == 1 && all == 3,
+            "the inlined loops are no entries"
+        );
+        let code = compile_with(
+            &e.ops,
+            e.n_regs,
+            (false, false),
+            &entries,
+            (&H, &L, &Sites::for_ops(&e.ops)),
+            native_shape(p),
+            Some(&plan),
+        );
+        assert!(code.is_some(), "the spliced body encodes");
     }
 }

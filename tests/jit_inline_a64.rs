@@ -1,0 +1,143 @@
+//! Calls a hot caller's compiled body inlines (`jit::inline`; on aarch64
+//! `jit::a64_inline`), driven through `kataan run` over the fixtures in
+//! `testdata/inline_a64/`. Each fixture's output is compared with
+//! `<fixture>.expected`, recorded from Node 22 (`node <fixture>`): callees
+//! that throw (the error's stack naming the inlined frame as Node does),
+//! that are redefined mid-loop, polymorphic receivers, recursion, callees
+//! using `arguments` and the legacy `f.caller` / `f.arguments`, callees
+//! whose ops allocate (and collect), getters and setters, `new` with
+//! `new.target`, closures and their captured variables, assumptions that
+//! stop holding in the middle of an inlined body, generators and async
+//! functions as callers, and callees from another realm. Every fixture runs
+//! interpreted (`KATAAN_JIT=0`), with the default tiering, and with every
+//! function compiled on its first call (`KATAAN_JIT=eager`), which must all
+//! print Node's output.
+#![cfg(feature = "cli")]
+
+use std::path::PathBuf;
+use std::process::Command;
+
+/// The fixture `name` (in `testdata/inline_a64/`).
+fn fixture(name: &str) -> PathBuf {
+    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    p.push("testdata");
+    p.push("inline_a64");
+    p.push(name);
+    p
+}
+
+/// Runs `kataan run <fixture>` with `KATAAN_JIT=<jit>` and the extra
+/// environment `env`: (stdout, stderr, exit code).
+fn run(name: &str, jit: &str, env: &[(&str, &str)]) -> (String, String, Option<i32>) {
+    let path = fixture(name);
+    let out = Command::new(env!("CARGO_BIN_EXE_kataan"))
+        .arg("run")
+        .arg(path.to_str().expect("utf-8 path"))
+        .env("KATAAN_JIT", jit)
+        .envs(env.iter().copied())
+        .current_dir(std::env::temp_dir())
+        .output()
+        .expect("spawn kataan");
+    (
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n"),
+        out.status.code(),
+    )
+}
+
+/// The fixture's output matches Node's, interpreted and compiled alike.
+fn check(name: &str) {
+    let want = std::fs::read_to_string(fixture(&format!("{name}.expected")))
+        .expect("expected output")
+        .replace("\r\n", "\n");
+    for jit in ["0", "1", "eager"] {
+        let (stdout, stderr, code) = run(name, jit, &[]);
+        assert_eq!(code, Some(0), "{name} (KATAAN_JIT={jit}) failed: {stderr}");
+        assert_eq!(stdout, want, "{name} (KATAAN_JIT={jit})\nstderr: {stderr}");
+    }
+}
+
+#[test]
+fn throwing_callees_match_node() {
+    check("throws.cjs");
+}
+
+#[test]
+fn redefined_callees_match_node() {
+    check("redefine.cjs");
+}
+
+#[test]
+fn polymorphic_sites_match_node() {
+    check("poly.cjs");
+}
+
+#[test]
+fn recursion_matches_node() {
+    check("recursion.cjs");
+}
+
+#[test]
+fn arguments_and_legacy_reads_match_node() {
+    check("arguments.cjs");
+}
+
+#[test]
+fn allocating_callees_match_node() {
+    check("gc.cjs");
+}
+
+#[test]
+fn accessors_match_node() {
+    check("getters.cjs");
+}
+
+#[test]
+fn constructors_match_node() {
+    check("newtarget.cjs");
+}
+
+#[test]
+fn closures_match_node() {
+    check("closures.cjs");
+}
+
+#[test]
+fn broken_assumptions_match_node() {
+    check("deopt.cjs");
+}
+
+#[test]
+fn generator_and_async_callers_match_node() {
+    check("callers.cjs");
+}
+
+#[test]
+fn foreign_realm_callees_match_node() {
+    check("realm.cjs");
+}
+
+/// The hot callers of the fixtures do inline their calls (the compile log
+/// says how many each body inlined): a regression that stopped inlining
+/// would still print Node's output.
+#[test]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn hot_callers_inline() {
+    for (name, callers) in [
+        ("throws.cjs", &["catchInLoop", "valueCall"][..]),
+        ("poly.cjs", &["run", "vals"][..]),
+        ("closures.cjs", &["run2", "run3"][..]),
+        ("callers.cjs", &["gen", "af"][..]),
+    ] {
+        let (_, stderr, code) = run(name, "1", &[("KATAAN_JIT_LOG", "1")]);
+        assert_eq!(code, Some(0), "{name}: {stderr}");
+        for c in callers {
+            assert!(
+                stderr
+                    .lines()
+                    .any(|l| l.contains(&format!(" {c} (")) && l.contains("calls inlined")),
+                "{name}: {c} inlined nothing\n{stderr}"
+            );
+        }
+    }
+}

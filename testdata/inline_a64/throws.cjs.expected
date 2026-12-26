@@ -1,0 +1,21 @@
+TypeError: Cannot read properties of null (reading 'x')
+    at P.t (<dir>/throws.cjs:17:32)
+    at catchInLoop (<dir>/throws.cjs:28:14)
+    at Object.<anonymous> (<dir>/throws.cjs:35:13)
+4498500
+TypeError: Cannot read properties of undefined (reading 'y')
+    at Object.m (<dir>/throws.cjs:21:51)
+    at noTry (<dir>/throws.cjs:37:30)
+    at outer (<dir>/throws.cjs:41:38)
+    at Object.<anonymous> (<dir>/throws.cjs:47:13)
+4495501
+TypeError: Cannot read properties of undefined (reading 'b')
+    at f (<dir>/throws.cjs:22:25)
+    at valueCall (<dir>/throws.cjs:54:12)
+    at Object.<anonymous> (<dir>/throws.cjs:61:13)
+4501499
+TypeError: Cannot read properties of undefined (reading 'w')
+    at P.u (<dir>/throws.cjs:18:24)
+    at many (<dir>/throws.cjs:68:9)
+    at Object.<anonymous> (<dir>/throws.cjs:76:13)
+429

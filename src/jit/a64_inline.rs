@@ -1,0 +1,656 @@
+//! **Inlined calls** in the aarch64 baseline body: the x86-64 tier's
+//! `Op::InlineGuard` / `Op::InlineLeave` (`super::inline`, whose splice of
+//! the callee's bytecode into the caller's is shared) lowered for this
+//! backend.
+//!
+//! The body compiles the spliced copy of its function's bytecode
+//! (`inline::expand`) exactly as it compiles any bytecode, with its pcs
+//! mapped back where they cross into the interpreter: an on-stack entry is
+//! one of the function's own loop headers (an inlined callee's loop is
+//! never one), a suspension records the function's own pc, a handler its
+//! own catch pc. The body keeps the maps (`JitProto::pc_map`), which a stack
+//! trace reads to name the inlined activations an op runs in
+//! (`JitProto::inline_chain`) and which a back-edge's exit request
+//! consults (`jit_tier::wants_to_leave` never leaves at an inlined header).
+//!
+//! **The guard** identifies the callee as the call op's own sequence would
+//! — a register's value, or a method through the call op's chain cache —
+//! as the VM closure of the inlined function (its key, `function id |
+//! capture count << 32`), and checks the native call sequence's limits
+//! (the depths, one realm, the native stack, this window on the register
+//! stack and room for the header); then the activation is **pending**: the
+//! callee value in a frame word, its captures loaded into the inlined
+//! body's registers, `dst` `true`. Anything else is `false`, nothing else
+//! changed: the call op after the guard's ways makes the call. The guard
+//! makes no call.
+//!
+//! **Materialization.** A pending activation lacks only what the call
+//! sequence would have pushed — its native-call header on the register
+//! stack and the depth counts — which only Rust code can observe. So every
+//! call emitted inside the inlined body (`blr`, through the assembler's
+//! pre-call hook, `super::a64::PreCall`) first tests the activation's
+//! header slot and, while it is empty, calls the site's stub, which pushes
+//! the header and the arguments and counts the depths exactly as
+//! `a64_generic::emit_native_call` does at its commit, preserving every
+//! register. (A native call sequence in the body runs the hook before it
+//! reads the register stack.) Nothing between the guard and that first
+//! call can change what the header would hold: the arguments are the
+//! caller's registers, which the inlined body never writes, and the stack
+//! top and the depths only move in Rust code.
+//!
+//! **The end.** `Op::InlineLeave` pops a materialized header (and restores
+//! the depths) as the call sequence does after its callee returns, and
+//! empties the slot; a pending one needs nothing. A throw out of the
+//! inlined body (only a helper call can throw, so the activation is
+//! materialized then) ends it at the body's throw exit, before the
+//! handlers are consulted.
+//!
+//! Which sites a body inlines here ([`site_ok`], [`callee_ok`]): method
+//! calls, calls of a value and calls of a method read before their
+//! arguments, of a callee whose body makes no call of its own, at one
+//! level (no inlined callee's own call sites inlined in turn). Every other
+//! site keeps its call. `KATAAN_JIT_A64INL=0` turns inlining off here.
+
+// Only an aarch64 build runs this (the emitter is built and tested
+// everywhere).
+#![cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+
+use super::Label;
+use super::a64::{A64Assembler, Cond, FP, IP0, IP1, SP};
+use super::a64_generic::{CTX, Layout, REGS, slot};
+use crate::nanbox::NanBox;
+use crate::nbvm::{FnProto, Op, Reg};
+use alloc::vec::Vec;
+
+/// Whether the aarch64 body inlines calls (`KATAAN_JIT_A64INL=0` turns it
+/// off; read once per process).
+pub(super) fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64INL").is_none_or(|v| v != "0"))
+}
+
+/// Whether a call site of this kind gets its callee inlined here: a method
+/// call, a call of a value, or a call of a method read before its
+/// arguments.
+#[must_use]
+pub(super) fn site_ok(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::CallMethod { .. } | Op::CallValue { .. } | Op::CallWithMethod { .. }
+    )
+}
+
+/// Whether `p`'s body may be inlined here: it makes no call of its own
+/// (a leaf: its spliced body's only Rust code is its ops' slow paths).
+#[must_use]
+pub(super) fn callee_ok(p: &FnProto) -> bool {
+    !p.ops.iter().any(|o| {
+        matches!(
+            o,
+            Op::CallMethod { .. }
+                | Op::CallValue { .. }
+                | Op::CallWithMethod { .. }
+                | Op::CallKey { .. }
+                | Op::CallSpreadPlain { .. }
+                | Op::Construct { .. }
+                | Op::SuperCallArgs { .. }
+                | Op::SuperCall { .. }
+                | Op::TailCallValue { .. }
+                | Op::InlineGuard { .. }
+        )
+    })
+}
+
+/// The candidates `pick` names at the call `op` that this backend inlines
+/// ([`site_ok`], [`callee_ok`]), each without inlined calls of its own.
+pub(super) fn filter<'a>(
+    op: &Op,
+    cands: Vec<super::inline::Candidate<'a>>,
+) -> Vec<super::inline::Candidate<'a>> {
+    if !site_ok(op) {
+        return Vec::new();
+    }
+    cands
+        .into_iter()
+        .filter(|c| callee_ok(c.proto))
+        .map(|mut c| {
+            c.nested = Vec::new();
+            c
+        })
+        .collect()
+}
+
+/// Where an inlined call's callee comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Src {
+    /// A register's value (`CallValue`, `CallWithMethod`).
+    Reg(Reg),
+    /// The receiver's method through the call op's chain cache: the
+    /// receiver register, and the call op's index among the body's
+    /// `CallMethod` ops (its `Sites::call_methods` entry).
+    Method(Reg, usize),
+}
+
+/// One inlined call's guard (an `Op::InlineGuard` of the body).
+#[derive(Clone, Debug)]
+pub(crate) struct Guard {
+    /// The guard's pc.
+    pub pc: usize,
+    /// Its `InlineLeave`'s pc.
+    pub leave: usize,
+    /// Where its callee comes from.
+    pub src: Src,
+    /// The call's argument registers (the header's arguments).
+    pub args: Vec<Reg>,
+    /// Whether the guard lies in a loop of the body (a backward branch's
+    /// span), where its proof ([`Proof`]) pays.
+    pub in_loop: bool,
+}
+
+/// A spliced body's inlined calls, as the emitter lowers them.
+pub(crate) struct Plan {
+    /// Per body pc (and one past the end): the function's own pc, or
+    /// `u32::MAX` inside an inlined body (`inline::Expanded::orig_of`).
+    pub orig_of: Vec<u32>,
+    /// The guards, in op order.
+    pub guards: Vec<Guard>,
+    /// Per body pc: the guard (its index in `guards`) whose inlined body
+    /// holds the op — reached only past that guard's hit, before its leave.
+    pub region: Vec<Option<u32>>,
+    /// Per body pc: the guard there, if any.
+    pub guard_at: Vec<Option<u32>>,
+    /// The most arguments any guard's call passes: every guard checks
+    /// room for that many (so a proof of one is a proof of all).
+    pub max_argc: usize,
+}
+
+impl Plan {
+    /// The plan of the spliced bytecode `ops` (`orig_of` its own pcs), or
+    /// `None` when it has a guard this backend does not lower: an inlined
+    /// body inside another, or a call kind other than [`site_ok`]'s.
+    #[must_use]
+    pub(crate) fn new(ops: &[Op], orig_of: Vec<u32>) -> Option<Self> {
+        if orig_of.len() != ops.len() + 1 {
+            return None;
+        }
+        let n = ops.len();
+        let mut guards = Vec::new();
+        let mut region = alloc::vec![None; n];
+        let mut guard_at = alloc::vec![None; n];
+        // (Each call op's index among the `CallMethod` ops.)
+        let mut cmethod = alloc::vec![usize::MAX; n];
+        let mut k = 0;
+        for (pc, op) in ops.iter().enumerate() {
+            if matches!(op, Op::CallMethod { .. }) {
+                cmethod[pc] = k;
+                k += 1;
+            }
+        }
+        let mut pc = 0;
+        while pc < n {
+            let Op::InlineGuard {
+                call,
+                callee,
+                ref args,
+                dst,
+                ..
+            } = ops[pc]
+            else {
+                if matches!(ops[pc], Op::InlineLeave) {
+                    return None; // (a leave of no guard)
+                }
+                pc += 1;
+                continue;
+            };
+            // Its leave: the next `InlineLeave`, with no guard between (one
+            // level only).
+            let leave = (pc + 1..n)
+                .find(|&q| matches!(ops[q], Op::InlineLeave | Op::InlineGuard { .. }))?;
+            if !matches!(ops[leave], Op::InlineLeave)
+                || !matches!(ops.get(pc + 1), Some(Op::JumpIfFalse { cond, .. }) if *cond == dst)
+            {
+                return None;
+            }
+            let src = match ops.get(call)? {
+                Op::CallValue { callee: c, .. } | Op::CallWithMethod { callee: c, .. }
+                    if *c == callee =>
+                {
+                    Src::Reg(callee)
+                }
+                Op::CallMethod { recv, .. } if *recv == callee => {
+                    Src::Method(callee, cmethod[call])
+                }
+                _ => return None,
+            };
+            let g = u32::try_from(guards.len()).ok()?;
+            guard_at[pc] = Some(g);
+            for r in &mut region[pc + 2..leave] {
+                *r = Some(g);
+            }
+            let in_loop = ops.iter().enumerate().any(|(b, o)| {
+                matches!(o, Op::Jump { target } | Op::JumpIfFalse { target, .. }
+                    if *target <= pc && pc <= b)
+            });
+            guards.push(Guard {
+                pc,
+                leave,
+                src,
+                args: args.clone(),
+                in_loop,
+            });
+            pc = leave + 1;
+        }
+        let max_argc = guards.iter().map(|g| g.args.len()).max().unwrap_or(0);
+        Some(Self {
+            orig_of,
+            guards,
+            region,
+            guard_at,
+            max_argc,
+        })
+    }
+
+    /// The guards' proofs ([`Proof`]), the words from frame offset `base`
+    /// on (at most `budget` bytes, and [`MAX_PROOFS`]): those of the
+    /// guards in loops. Returns them and the bytes they take.
+    #[must_use]
+    pub(crate) fn proofs(&self, base: i64, budget: i64) -> (Vec<Option<Proof>>, i64) {
+        let mut at = base;
+        let mut n = 0;
+        let proofs = self
+            .guards
+            .iter()
+            .map(|g| {
+                let bytes = match g.src {
+                    Src::Reg(_) => 16,
+                    Src::Method(..) => 32,
+                };
+                if !g.in_loop || n == MAX_PROOFS || at + bytes > base + budget || !proofs_enabled()
+                {
+                    return None;
+                }
+                n += 1;
+                let p = Proof {
+                    key: at,
+                    caps: at + 8,
+                    holder: at + 16,
+                    method: at + 24,
+                };
+                at += bytes;
+                Some(p)
+            })
+            .collect();
+        (proofs, at - base)
+    }
+
+    /// The function's own pc of body pc `pc` (`usize::MAX` inside an
+    /// inlined body).
+    #[must_use]
+    pub(crate) fn own(&self, pc: usize) -> usize {
+        match self.orig_of.get(pc) {
+            Some(&p) if p != u32::MAX => p as usize,
+            _ => usize::MAX,
+        }
+    }
+}
+
+/// The frame words of a body's inlined calls (`fp`-relative): the
+/// materialized header's address (all ones while none is: no address, and
+/// the bits of no value), and the active activation's callee value (the
+/// header's second word), written by its guard before anything reads it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Slots {
+    pub hdr: i64,
+    pub callee: i64,
+}
+
+impl Slots {
+    /// The frame bytes they take.
+    pub(crate) const BYTES: i32 = 16;
+
+    /// At frame offset `base`.
+    #[must_use]
+    pub(crate) fn at(base: i64) -> Self {
+        Self {
+            hdr: base,
+            callee: base + 8,
+        }
+    }
+}
+
+/// The empty header slot.
+const EMPTY: u64 = u64::MAX;
+
+/// At most this many guards keep a proof (each one store after every call).
+pub(crate) const MAX_PROOFS: usize = 8;
+
+/// Whether guards keep proofs (`KATAAN_JIT_A64INLPROOF=0` turns them off;
+/// read once per process).
+fn proofs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64INLPROOF").is_none_or(|v| v != "0"))
+}
+
+/// A guard's **proof** (the x86-64 tier's run-proved guards): frame words
+/// (`fp`-relative) recording what its last full identification found. The
+/// key, the bitwise NOT of the callee value's bits (a [`Src::Reg`] guard)
+/// or of the receiver's ([`Src::Method`]), is emptied by the prologue and
+/// after every call (`A64Assembler::clear_after_calls`); the emptied key,
+/// `0`, is the NOT of `u64::MAX`, no value's bits. While the key holds a
+/// value no Rust code has run since that identification, so nothing it
+/// checked can have changed but what compiled code itself changes: the
+/// depths, the stack top, the realm, the heap and every object's layout,
+/// `[[Prototype]]` and accessors move only in Rust code (this body stores
+/// only into existing data slots). So the same callee value is the same
+/// closure of `key`'s function with its captures at `caps` and the limits
+/// hold (each guard checks room for the body's largest argument count);
+/// for a method, the same receiver finds its method in the same holder
+/// slot (`holder`), whose value compiled code may store, so that value is
+/// compared with the one found (`method`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Proof {
+    pub key: i64,
+    pub caps: i64,
+    pub holder: i64,
+    pub method: i64,
+}
+
+/// The prologue's part: no activation materialized. Clobbers `x9`.
+pub(crate) fn emit_prologue(a: &mut A64Assembler, s: &Slots) {
+    a.mov_imm(9, EMPTY);
+    a.str(9, FP, s.hdr);
+}
+
+/// The chain-cache walk of the body (`a64_generic`'s: with `x14` the
+/// receiver's slot, the method in `x9` and to `hit`, else to `other` or
+/// `lookup`) and its arena walk (`x14` = the slot of the handle in `x9`,
+/// else to the label).
+pub(crate) struct Walks<'a> {
+    pub walk: &'a dyn Fn(&mut A64Assembler, Label),
+    pub chain: &'a super::a64_direct::ChainWays<'a>,
+}
+
+/// Emits guard `g` (`Op::InlineGuard { dst, key, caps, n_caps, .. }`): see
+/// the module docs. `ms` is the call op's method site for a
+/// [`Src::Method`] guard; `room` the argument count whose header room it
+/// checks; `proof` its proof words, if it keeps one. On a hit, `dst` =
+/// `true` and to `hit` (the inlined body); else `dst` = `false` and to
+/// `miss` (the call). With `fused` (the test of `dst` right after the
+/// guard is emitted as these branches, and nothing else reads it), `dst`
+/// is not written.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_guard(
+    a: &mut A64Assembler,
+    l: &Layout,
+    g: &Guard,
+    (dst, key, caps, n_caps): (Reg, u64, Reg, u16),
+    (ms, room, proof): (u64, usize, Option<Proof>),
+    s: &Slots,
+    walks: &Walks<'_>,
+    (hit, miss, fused): (Label, Label, bool),
+) {
+    use super::call_seq::{FRAME_HEADER, STACK_BASE, STACK_LIMIT, STACK_SP_LIMIT, STACK_TOP};
+    let fail = a.new_label();
+    let proven = a.new_label();
+    // 0. The proof: the same callee value (a method: the same receiver,
+    //    whose holder still holds the method found) since the last call.
+    if let Some(p) = proof {
+        let full = a.new_label();
+        let r = match g.src {
+            Src::Reg(c) | Src::Method(c, _) => c,
+        };
+        a.ldr(9, REGS, slot(r));
+        a.mvn(10, 9);
+        a.ldr(11, FP, p.key);
+        a.cmp(10, 11);
+        a.b_cond(Cond::Ne, full);
+        if let Src::Method(..) = g.src {
+            a.ldr(15, FP, p.holder);
+            a.ldr(9, 15, 0);
+            a.ldr(10, FP, p.method);
+            a.cmp(9, 10);
+            a.b_cond(Cond::Ne, full);
+        }
+        a.ldr(12, FP, p.caps);
+        a.b(proven);
+        a.bind(full);
+    }
+    // 1. The callee value, in x9 (a method's holder slot address in x8).
+    match g.src {
+        Src::Reg(c) => a.ldr(9, REGS, slot(c)),
+        Src::Method(recv, _) => {
+            // (A hosted run's chain cache, as the call op's lookup.)
+            let got = a.new_label();
+            a.ldrb(10, CTX, i64::from(l.hosted));
+            a.cbz(10, fail);
+            a.ldr(9, REGS, slot(recv));
+            (walks.walk)(a, fail);
+            (walks.chain)(a, ms, (got, fail, fail));
+            a.bind(got);
+            a.mov(8, 15);
+        }
+    }
+    // 2. The VM closure of `key`'s function: x12 = its captures.
+    let caps_heap = a.new_label();
+    let have_caps = a.new_label();
+    a.mov_imm(10, NanBox::handle(0).to_bits());
+    a.cmp(9, 10);
+    a.b_cond(Cond::Lo, fail);
+    a.ldr(11, CTX, i64::from(l.realm));
+    a.ldr(12, 11, i64::from(l.heap_ptr));
+    a.ldr(13, 11, i64::from(l.heap_len));
+    a.mov_w(14, 9);
+    a.cmp(14, 13);
+    a.b_cond(Cond::Hs, fail);
+    a.mov_imm(15, l.stride as u64);
+    a.mul(14, 14, 15);
+    a.add(14, 14, 12);
+    a.ldrb(10, 14, i64::from(l.off_cell_tag));
+    a.cmp_imm(10, i64::from(l.vmfn_disc));
+    a.b_cond(Cond::Ne, fail);
+    a.ldrb(11, 14, i64::from(l.off_vmfn_caps_inline_len));
+    a.cmp_imm(11, i64::from(crate::cell::ARRAY_ON_HEAP));
+    a.b_cond(Cond::Eq, caps_heap);
+    a.add_imm(12, 14, i64::from(l.off_vmfn_caps_inline));
+    a.b(have_caps);
+    a.bind(caps_heap);
+    a.ldr(12, 14, i64::from(l.off_vmfn_caps_ptr));
+    a.ldr(11, 14, i64::from(l.off_vmfn_caps_len));
+    a.bind(have_caps);
+    a.ldr_w(10, 14, i64::from(l.off_vmfn_func));
+    a.add_shifted(10, 10, 11, super::a64::Shift::Lsl, 32);
+    a.mov_wide(11, key);
+    a.cmp(10, 11);
+    a.b_cond(Cond::Ne, fail);
+    // 3. The call sequence's limits: a nested call under both depth
+    //    limits, no realm being built, the native stack above its limit,
+    //    this window on the register stack and room for the header.
+    let hdr_bytes = 8 * (FRAME_HEADER + room.max(g.args.len())) as i64;
+    a.ldr(11, CTX, i64::from(l.realm));
+    a.ldr(0, CTX, i64::from(l.call_depth));
+    a.cbz(0, fail);
+    a.ldr(1, 11, i64::from(l.max_depth));
+    a.cmp(0, 1);
+    a.b_cond(Cond::Hs, fail);
+    a.ldr(2, 11, i64::from(l.total_depth));
+    a.cmp(2, 1);
+    a.b_cond(Cond::Hs, fail);
+    a.ldrb(3, 11, i64::from(l.multi_realm));
+    a.cbnz(3, fail);
+    a.ldr(4, CTX, i64::from(l.stack));
+    a.ldr(5, 4, i64::from(STACK_SP_LIMIT));
+    a.mov_sp(6, SP);
+    a.cmp(6, 5);
+    a.b_cond(Cond::Lo, fail);
+    a.ldr(5, 4, i64::from(STACK_BASE));
+    a.cmp(REGS, 5);
+    a.b_cond(Cond::Lo, fail);
+    a.ldr(6, 4, i64::from(STACK_TOP));
+    a.cmp(REGS, 6);
+    a.b_cond(Cond::Hs, fail);
+    a.ldr(5, 4, i64::from(STACK_LIMIT));
+    a.add_imm(7, 6, hdr_bytes);
+    a.cmp(7, 5);
+    a.b_cond(Cond::Hi, fail);
+    // (Proved from here until the next call.)
+    if let Some(p) = proof {
+        let r = match g.src {
+            Src::Reg(c) | Src::Method(c, _) => c,
+        };
+        if let Src::Method(..) = g.src {
+            a.str(8, FP, p.holder);
+            a.str(9, FP, p.method);
+        }
+        a.str(12, FP, p.caps);
+        a.ldr(10, REGS, slot(r));
+        a.mvn(10, 10);
+        a.str(10, FP, p.key);
+    }
+    // 4. Pending: the callee kept for the header, the captures in the
+    //    inlined body's registers.
+    a.bind(proven);
+    a.str(9, FP, s.callee);
+    for i in 0..n_caps {
+        a.ldr(10, 12, 8 * i64::from(i));
+        a.str(10, REGS, slot(caps + i));
+    }
+    if !fused {
+        a.mov_imm(10, NanBox::boolean(true).to_bits());
+        a.str(10, REGS, slot(dst));
+    }
+    a.b(hit);
+    a.bind(fail);
+    if !fused {
+        a.mov_imm(10, NanBox::boolean(false).to_bits());
+        a.str(10, REGS, slot(dst));
+    }
+    a.b(miss);
+}
+
+/// Emits guard `g`'s materialization stub at `stub`: called (`bl`, by the
+/// pre-call hook) with its activation pending, it lays out the native-call
+/// header (the previous header, the callee, the realm's mark word, the
+/// count, `undefined`) and the arguments at the register stack's top and
+/// counts the depths, as `a64_generic::emit_native_call` does, records the
+/// header in its slot and returns. Preserves every register but `x30`.
+pub(crate) fn emit_stub(a: &mut A64Assembler, l: &Layout, g: &Guard, s: &Slots, stub: Label) {
+    use super::call_seq::{FRAME_HEADER, STACK_FRAMES, STACK_TOP};
+    let hdr_bytes = 8 * (FRAME_HEADER + g.args.len()) as i64;
+    a.bind(stub);
+    a.stp_pre(9, 10, SP, -16);
+    a.stp_pre(11, 12, SP, -16);
+    a.stp_pre(IP0, IP1, SP, -16);
+    a.ldr(9, CTX, i64::from(l.stack));
+    a.ldr(10, 9, i64::from(STACK_TOP)); // x10 = the header
+    a.ldr(11, 9, i64::from(STACK_FRAMES));
+    a.str(11, 10, 0);
+    a.ldr(11, FP, s.callee);
+    a.str(11, 10, 8);
+    a.ldr(12, CTX, i64::from(l.realm));
+    a.ldr(11, 12, i64::from(l.vm_mark));
+    a.str(11, 10, 16);
+    a.mov_imm(11, g.args.len() as u64);
+    a.str(11, 10, 24);
+    a.mov_imm(11, NanBox::undefined().to_bits());
+    a.str(11, 10, 32);
+    for (i, &r) in g.args.iter().enumerate() {
+        a.ldr(11, REGS, slot(r));
+        a.str(11, 10, 8 * (FRAME_HEADER + i) as i64);
+    }
+    a.str(10, 9, i64::from(STACK_FRAMES));
+    a.add_imm(11, 10, hdr_bytes);
+    a.str(11, 9, i64::from(STACK_TOP));
+    a.ldr(11, CTX, i64::from(l.call_depth));
+    a.add_imm(11, 11, 1);
+    a.str(11, CTX, i64::from(l.call_depth));
+    a.ldr(11, 12, i64::from(l.total_depth));
+    a.add_imm(11, 11, 1);
+    a.str(11, 12, i64::from(l.total_depth));
+    a.str(10, FP, s.hdr);
+    a.ldp_post(IP0, IP1, SP, 16);
+    a.ldp_post(11, 12, SP, 16);
+    a.ldp_post(9, 10, SP, 16);
+    a.ret();
+}
+
+/// Emits an inlined activation's end (`Op::InlineLeave`), or the end of one
+/// a throw left: a materialized header popped and the depths restored, as
+/// the call sequence does after its callee returns, the slot emptied;
+/// nothing for a pending one. Preserves `x0` (clobbers `x9..x12`, `x16`).
+pub(crate) fn emit_leave(a: &mut A64Assembler, l: &Layout, s: &Slots) {
+    use super::call_seq::{STACK_FRAMES, STACK_TOP};
+    let done = a.new_label();
+    a.ldr(9, FP, s.hdr);
+    a.cmp_imm(9, -1);
+    a.b_cond(Cond::Eq, done);
+    a.ldr(10, CTX, i64::from(l.stack));
+    a.str(9, 10, i64::from(STACK_TOP));
+    a.ldr(11, 9, 0);
+    a.str(11, 10, i64::from(STACK_FRAMES));
+    a.ldr(11, CTX, i64::from(l.call_depth));
+    a.sub_imm(11, 11, 1);
+    a.str(11, CTX, i64::from(l.call_depth));
+    a.ldr(12, CTX, i64::from(l.realm));
+    a.ldr(11, 12, i64::from(l.total_depth));
+    a.sub_imm(11, 11, 1);
+    a.str(11, 12, i64::from(l.total_depth));
+    a.mov_imm(11, EMPTY);
+    a.str(11, FP, s.hdr);
+    a.bind(done);
+}
+
+/// A spliced body for `JitProto::compile_a64_body`: its bytecode and
+/// register count, its plan and its pc maps (`JitProto::pc_map`).
+pub(crate) struct Spliced {
+    pub ops: alloc::boxed::Box<[Op]>,
+    pub n_regs: usize,
+    pub plan: Plan,
+    pub pc_map: alloc::boxed::Box<super::PcMap>,
+}
+
+impl super::JitProto {
+    /// The aarch64 baseline body of `proto` (`a64_generic`) with the calls
+    /// `pick` names inlined where this backend inlines them (see the
+    /// module docs), else without.
+    pub(crate) fn compile_a64_inlining<'a>(
+        proto: &FnProto,
+        helpers: &super::GenericHelpers,
+        warm: &[Option<crate::ic::WarmEntry>],
+        plain: &dyn Fn(u32) -> bool,
+        pick: &dyn Fn(usize, &Op) -> Vec<super::inline::Candidate<'a>>,
+    ) -> Option<Self> {
+        if enabled()
+            && let Some(s) = spliced(proto, warm, pick)
+            && let Some(j) = Self::compile_a64_body(proto, helpers, plain, Some(s))
+        {
+            return Some(j);
+        }
+        Self::compile_a64_baseline(proto, helpers, plain)
+    }
+}
+
+/// `proto`'s bytecode with the calls `pick` names spliced in where this
+/// backend inlines them, or `None` when none is.
+fn spliced<'a>(
+    proto: &FnProto,
+    warm: &[Option<crate::ic::WarmEntry>],
+    pick: &dyn Fn(usize, &Op) -> Vec<super::inline::Candidate<'a>>,
+) -> Option<Spliced> {
+    if !super::a64_generic::eligible(&proto.ops, proto.is_async, proto.is_generator) {
+        return None;
+    }
+    let e = super::inline::expand(proto, warm, &|pc, op| filter(op, pick(pc, op)))?;
+    let mut ops: alloc::boxed::Box<[Op]> = e.ops.into_boxed_slice();
+    // (A suspension also clears the inlined calls' sub-window, dead at
+    // every suspension: `nbvm::suspend_live::widen`.)
+    if (proto.is_async || proto.is_generator) && e.n_regs > proto.n_regs {
+        crate::nbvm::suspend_live::widen(&mut ops, proto.n_regs, e.n_regs);
+    }
+    let plan = Plan::new(&ops, e.orig_of.clone())?;
+    Some(Spliced {
+        ops,
+        n_regs: e.n_regs,
+        plan,
+        pc_map: alloc::boxed::Box::new((e.new_of, e.orig_of, e.src_of)),
+    })
+}

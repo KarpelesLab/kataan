@@ -1,0 +1,8 @@
+9000
+8997000
+TypeError: Cannot read properties of null (reading 'q')
+    at get bad (<dir>/getters.cjs:38:62)
+    at thrower (<dir>/getters.cjs:44:14)
+    at Object.<anonymous> (<dir>/getters.cjs:51:13)
+2999
+16500

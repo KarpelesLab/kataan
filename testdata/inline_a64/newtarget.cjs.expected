@@ -1,0 +1,7 @@
+18009000
+TypeError: Cannot read properties of null (reading 'z')
+    at new Bad (<dir>/newtarget.cjs:31:58)
+    at ctorThrows (<dir>/newtarget.cjs:36:12)
+    at Object.<anonymous> (<dir>/newtarget.cjs:43:13)
+4495501
+4512000

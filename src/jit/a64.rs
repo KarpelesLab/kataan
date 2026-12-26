@@ -181,6 +181,9 @@ pub(crate) struct A64Assembler {
     /// 64-bit value a `ldr` (literal) loads, with the label of its word,
     /// laid out after the code by [`finish`](Self::finish).
     lits: Vec<(u64, Label)>,
+    /// The inlined activation the code emitted now runs in, made concrete
+    /// before every call (see [`PreCall`]).
+    pre_call: Option<PreCall>,
 }
 
 impl A64Assembler {
@@ -856,8 +859,16 @@ impl A64Assembler {
     }
 
     /// `blr xn` (and the word [`clear_after_calls`](Self::clear_after_calls)
-    /// names emptied after it).
+    /// names emptied after it), after the pending inlined activation's
+    /// materialization ([`pre_call_hook`](Self::pre_call_hook)).
     pub(crate) fn blr(&mut self, n: Reg) {
+        self.pre_call_hook();
+        self.blr_unhooked(n);
+    }
+
+    /// [`blr`](Self::blr) without the pre-call hook (a call whose sequence
+    /// ran it already, before it read the register stack).
+    pub(crate) fn blr_unhooked(&mut self, n: Reg) {
         self.emit(0xD63F_0000 | rn(n));
         for i in 0..self.clear_after_call.len() {
             let d = self.clear_after_call[i];
@@ -1081,6 +1092,53 @@ fn rm(r: u8) -> u32 {
 fn tb_bit(bit: u8) -> u32 {
     let bit = u32::from(bit & 63);
     ((bit >> 5) << 31) | ((bit & 31) << 19)
+}
+
+/// The inlined activation (`super::a64_inline`) code runs in: before any
+/// Rust code runs there, its native-call header must be on the register
+/// stack, as the call it replaces would have left it. Every `blr` emitted
+/// while one is set ([`A64Assembler::set_pre_call`]) first tests the
+/// activation's header slot and, while it is still empty (all ones), calls
+/// the activation's materialization stub, which pushes the header and
+/// preserves every register but `x17` and `x30`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreCall {
+    /// The `fp`-relative slot of the materialized header's address (all
+    /// ones while none is).
+    pub hdr: i64,
+    /// The materialization stub (`bl`).
+    pub stub: Label,
+}
+
+impl A64Assembler {
+    /// Makes every later call run `p`'s materialization first (`None`: no
+    /// inlined activation).
+    pub(crate) fn set_pre_call(&mut self, p: Option<PreCall>) {
+        self.pre_call = p;
+    }
+
+    /// Before Rust code runs in an inlined activation: `ldr x17, [fp,
+    /// #hdr]; cmn x17, #1; b.ne past; bl stub` — the activation's header
+    /// pushed unless it is already. Changes `x17`, `x30` and the flags only
+    /// (so the call's own argument registers, `x16` included, survive).
+    pub(crate) fn pre_call_hook(&mut self) {
+        self.pre_call_hook_with(IP1);
+    }
+
+    /// [`pre_call_hook`](Self::pre_call_hook) testing the slot in
+    /// `scratch` instead of `x17` (a call sequence that keeps a value
+    /// there).
+    pub(crate) fn pre_call_hook_with(&mut self, scratch: Reg) {
+        let Some(p) = self.pre_call else {
+            return;
+        };
+        let past = self.new_label();
+        self.ldr(scratch, FP, p.hdr);
+        self.cmp_imm(scratch, -1);
+        self.b_cond(Cond::Ne, past);
+        self.bl(p.stub);
+        self.bind(past);
+    }
 }
 
 #[cfg(test)]
