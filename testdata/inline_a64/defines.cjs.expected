@@ -1,0 +1,15 @@
+computed [ 11266500, 'a:2999wec,b:x3wec,c:[2999]wec,k:4wec,d:{"n":2999}wec' ]
+many [ 36044000, 20, 'odd', 3999, 197 ]
+grown [ 13549500, 'p0p1p2p3p4p5q0q1q2q3q4q5q6q7q8q9q10q11q12q13' ]
+fixedFar [
+  9007544,
+  'k0:2999wec,k1:1wec,k2:2wec,k3:3wec,k4:4wec,k5:5wec,k6:6wec,k7:7wec,k8:8wec,k9:9wec,k10:10wec,k11:11wec,k12:12wec,k13:13wec,k14:14wec,k15:2999wec,k16:2999wec,k17:xwec'
+]
+fields [
+  13636500,
+  'x:1wec,y:twowec,z:[3]wec,v:2999wec',
+  15,
+  'x:1wec,y:twowec,z:[3]wec,v:2999wec,w:5wec,u:5998wec'
+]
+shadows [ 4006000, 0, 'sa:1999wec,ro:2000wec,k:0wec', 'sa:1wec,ro:2wec' ]
+churn [ 599970000, 470, 10944348 ]

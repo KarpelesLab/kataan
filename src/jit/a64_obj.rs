@@ -29,10 +29,12 @@
 //! fills and serves): an ordinary shaped object with a zero flags byte
 //! (extensible, neither sealed nor frozen, no generic-JIT flag — not even
 //! the watched one, whose layout change only the helper reports) of the
-//! entry's `from` shape, with room for one more value inline or in its
-//! near spill (an `extra` part recording no accessor, attribute mark or
+//! entry's `from` shape, with room for one more value inline, in its near
+//! spill (an `extra` part recording no accessor, attribute mark or
 //! key-order log, or the heap's pool holding one for the first spilled
-//! value) below the dictionary threshold, whose prototype chain is the
+//! value) or past it in its far spill (the rare part's far array, or the
+//! heap's rare-part pool holding one for the first far value) below the
+//! dictionary threshold, whose prototype chain is the
 //! recorded one (while the prototype epoch is the entry's stamp, only the
 //! receiver's link to it needs checking; no prototype at all for an entry
 //! of none), and whose value keeps `to`'s record of its Number-only slots
@@ -41,6 +43,12 @@
 //! `to` (one strong count moved from `from`, which `to` keeps alive as its
 //! parent) — what `MethodSite::try_add` and `Realm::jit_add_transition`
 //! do. Anything else changes nothing and goes to the helper.
+//!
+//! **A literal's definition** (`Op::InitProp`: a member of an object
+//! literal, a class field; [`emit_init`]) is the same add through its
+//! site's transition cache (`Object::init_data_cached`'s, whose cached
+//! shape is the add's result and its parent the object's shape), with no
+//! prototype chain to check: a define never consults it.
 //!
 //! `KATAAN_JIT_A64OBJ=0` turns all of it off (the helpers, as before).
 
@@ -507,10 +515,11 @@ pub(super) fn emit_store_any(a: &mut A64Assembler, l: &Layout, done: Label, miss
 /// `fresh`: the receiver is an object an inlined `new`'s guard allocated
 /// inline ([`emit_note_fresh`]: its frame words still name it, so no Rust
 /// code has run since) — so its flags byte is still zero, its `extra`
-/// part, if an add gave it one, a pooled part with no rare part, it is
-/// young and no incremental marking runs (only Rust code changes any of
-/// that): those are not tested, nor the write barrier, which has nothing
-/// to do for a young container while no marking runs.
+/// part, if an add gave it one, a pooled part whose rare part, if a far add
+/// gave it one, records nothing but far values, it is young and no
+/// incremental marking runs (only Rust code changes any of that): those
+/// are not tested, nor the write barrier, which has nothing to do for a
+/// young container while no marking runs.
 pub(super) fn emit_add(
     a: &mut A64Assembler,
     l: &Layout,
@@ -518,16 +527,8 @@ pub(super) fn emit_add(
     (done, miss): (Label, Label),
 ) {
     use super::props::add_off as A;
-    let jl = super::compute_jit_layout();
-    let p = &jl.props;
-    let inline = a.new_label();
-    let room = a.new_label();
-    let plain = a.new_label();
     let chained = a.new_label();
     let no_proto = a.new_label();
-    let spill = a.new_label();
-    let have = a.new_label();
-    let put = a.new_label();
     // The whole flags byte zero, the entry's `from` the object's shape.
     if !fresh {
         a.ldrb(2, 14, i64::from(l.off_jit_flags));
@@ -539,38 +540,7 @@ pub(super) fn emit_add(
     a.ldr(3, 14, i64::from(l.off_shape));
     a.cmp(2, 3);
     a.b_cond(Cond::Ne, miss);
-    // Room: x0 = the slot count, x1 = the `extra` part, x5 = the realm.
-    a.ldrh(0, 14, i64::from(l.off_slots_len));
-    a.ldr(5, CTX, i64::from(l.realm));
-    a.ldr(1, 14, i64::from(l.off_extra));
-    a.cbz(1, inline);
-    if !fresh {
-        a.ldr(2, 1, i64::from(l.extra_rare));
-        a.cbz(2, plain);
-        // (Each word is a length or a pointer: zero exactly when empty.)
-        a.ldr(3, 2, i64::from(p.rare_acc_len));
-        for off in core::iter::once(p.rare_key_order).chain(p.rare_marks_len) {
-            a.ldr(4, 2, i64::from(off));
-            a.orr(3, 3, 4);
-        }
-        a.cbnz(3, miss);
-    }
-    a.bind(plain);
-    a.cmp_imm(0, FAR_FROM);
-    a.b_cond(Cond::Hs, miss);
-    a.b(room);
-    a.bind(inline);
-    a.cmp_imm(0, INLINE);
-    a.b_cond(Cond::Lo, room);
-    a.b_cond(Cond::Ne, miss);
-    // The inline slots are full: the value starts the near spill, in a
-    // pooled `extra` part.
-    a.ldr(2, 5, i64::from(p.pool_len));
-    a.cbz(2, miss);
-    a.bind(room);
-    a.ldr(2, 5, i64::from(p.dict_threshold));
-    a.cmp(0, 2);
-    a.b_cond(Cond::Hs, miss);
+    emit_room(a, l, fresh, miss);
     // The prototype chain: while the prototype epoch is the entry's stamp,
     // the validated one, so only the receiver's link to it is checked.
     a.ldr(3, 14, i64::from(l.off_proto));
@@ -596,8 +566,143 @@ pub(super) fn emit_add(
     if !fresh {
         emit_barrier_check(a, l, 8, miss);
     }
-    // Commit: the value (a first spilled one in the pool's last part, now
-    // the object's), the count, the shape, the key epoch.
+    emit_commit(a, l);
+    a.b(done);
+}
+
+/// The inline hit of a literal's own definition (`Op::InitProp`) through
+/// its site's transition cache at `cache` (a `PropertyCache` armed by
+/// `Object::init_data_cached`, whose cached shape is the add's result), as
+/// the x86-64 tier's `p_init_prop_inline`: with `x14` the heap slot of an
+/// ordinary shaped object of no host-exotic flag (the walk's family checks
+/// passed) and `x8` the value, when the object's whole flags byte is zero,
+/// its shape is the cached shape's parent, it has room for one more value
+/// ([`emit_room`]) and the value keeps the cached shape's record of its
+/// Number-only slots and needs nothing from the write barrier — the add
+/// made (a define consults no prototype chain), the cache's hit counted,
+/// then on to `done`; else to `miss`, having changed nothing. `fresh` as
+/// for [`emit_add`]. Clobbers `x0..x6`, `x11`.
+pub(super) fn emit_init(
+    a: &mut A64Assembler,
+    l: &Layout,
+    (cache, fresh): (u64, bool),
+    (done, miss): (Label, Label),
+) {
+    let jl = super::compute_jit_layout();
+    if !fresh {
+        a.ldrb(2, 14, i64::from(l.off_jit_flags));
+        a.cbnz(2, miss);
+    }
+    // The cached shape (`x6`), whose parent must be the object's.
+    a.mov_wide(11, cache);
+    a.ldr(6, 11, i64::from(l.cache_shape_off));
+    a.cbz(6, miss);
+    a.ldr(2, 6, i64::from(jl.props.shape_parent));
+    a.ldr(3, 14, i64::from(l.off_shape));
+    a.cmp(2, 3);
+    a.b_cond(Cond::Ne, miss);
+    emit_room(a, l, fresh, miss);
+    emit_field_rep(a, (8, 6, 0), miss);
+    if !fresh {
+        emit_barrier_check(a, l, 8, miss);
+    }
+    emit_commit(a, l);
+    a.mov_wide(11, cache);
+    a.ldr_w(2, 11, i64::from(jl.cache_hits_off));
+    a.add_imm(2, 2, 1);
+    a.str_w(2, 11, i64::from(jl.cache_hits_off));
+    a.b(done);
+}
+
+/// The room an add needs on the object whose heap slot is `x14` (as the
+/// x86-64 tier's `p_add_room`): below the dictionary threshold, and either
+/// no `extra` part and room inline (or the inline slots just full and the
+/// heap's pool holding a part for the first spilled value), or an `extra`
+/// part recording no accessor, attribute mark or key-order log (not tested
+/// when `fresh`: see [`emit_add`]) and room in its near spill — or, past
+/// it, in its rare part's far spill (`props::far_adds_enabled`: a far
+/// array of exactly the values before this one with spare capacity, or
+/// for the first far value no rare part yet and the heap's rare-part pool
+/// holding one, every pooled part having room for one value). Then `x0` =
+/// the slot count, `x1` = the `extra` part (or `0`) and `x5` = the realm;
+/// else to `miss`. Clobbers `x2..x4`.
+fn emit_room(a: &mut A64Assembler, l: &Layout, fresh: bool, miss: Label) {
+    let jl = super::compute_jit_layout();
+    let p = &jl.props;
+    let inline = a.new_label();
+    let room = a.new_label();
+    let plain = a.new_label();
+    a.ldrh(0, 14, i64::from(l.off_slots_len));
+    a.ldr(5, CTX, i64::from(l.realm));
+    a.ldr(1, 14, i64::from(l.off_extra));
+    a.cbz(1, inline);
+    if !fresh {
+        a.ldr(2, 1, i64::from(l.extra_rare));
+        a.cbz(2, plain);
+        // (Each word is a length or a pointer: zero exactly when empty.)
+        a.ldr(3, 2, i64::from(p.rare_acc_len));
+        for off in core::iter::once(p.rare_key_order).chain(p.rare_marks_len) {
+            a.ldr(4, 2, i64::from(off));
+            a.orr(3, 3, 4);
+        }
+        a.cbnz(3, miss);
+    }
+    a.bind(plain);
+    a.cmp_imm(0, FAR_FROM);
+    if super::props::far_adds_enabled() {
+        let first = a.new_label();
+        a.b_cond(Cond::Lo, room);
+        // A far value: the far array holds exactly the values before it
+        // and has room for one more, or this is the first and the pool has
+        // a rare part to give.
+        a.ldr(2, 1, i64::from(l.extra_rare));
+        a.cbz(2, first);
+        a.ldr(3, 2, i64::from(jl.rare_far_len));
+        a.sub_imm(4, 0, FAR_FROM);
+        a.cmp(3, 4);
+        a.b_cond(Cond::Ne, miss);
+        a.ldr(3, 2, i64::from(jl.rare_far_cap));
+        a.cmp(4, 3);
+        a.b_cond(Cond::Hs, miss);
+        a.b(room);
+        a.bind(first);
+        a.cmp_imm(0, FAR_FROM);
+        a.b_cond(Cond::Ne, miss);
+        a.ldr(2, 5, i64::from(p.rare_pool_len));
+        a.cbz(2, miss);
+        a.b(room);
+    } else {
+        a.b_cond(Cond::Hs, miss);
+        a.b(room);
+    }
+    a.bind(inline);
+    a.cmp_imm(0, INLINE);
+    a.b_cond(Cond::Lo, room);
+    a.b_cond(Cond::Ne, miss);
+    // The inline slots are full: the value starts the near spill, in a
+    // pooled `extra` part.
+    a.ldr(2, 5, i64::from(p.pool_len));
+    a.cbz(2, miss);
+    a.bind(room);
+    a.ldr(2, 5, i64::from(p.dict_threshold));
+    a.cmp(0, 2);
+    a.b_cond(Cond::Hs, miss);
+}
+
+/// An add's commit past [`emit_room`] (its `x0`, `x5` kept; nothing run
+/// since but what changes no part of the object), to the shape `x6` (a
+/// child of the object's, which keeps it alive) with the value `x8` in
+/// the next slot — inline, in the near spill (a first spilled value in the
+/// pool's last part, now the object's) or in the far array (a first far
+/// value's rare part the rare-part pool's last, now the part's), whose
+/// length goes up — then the count, the shape (one strong count moved
+/// from the old to the new) and the key epoch. Clobbers `x0..x4`.
+fn emit_commit(a: &mut A64Assembler, l: &Layout) {
+    let jl = super::compute_jit_layout();
+    let p = &jl.props;
+    let spill = a.new_label();
+    let have = a.new_label();
+    let put = a.new_label();
     a.cmp_imm(0, INLINE);
     a.b_cond(Cond::Hs, spill);
     a.add_shifted(2, 14, 0, Shift::Lsl, 3);
@@ -613,8 +718,34 @@ pub(super) fn emit_add(
     a.ldr_idx(1, 3, 2);
     a.str(1, 14, i64::from(l.off_extra));
     a.bind(have);
-    a.add_shifted(2, 1, 0, Shift::Lsl, 3);
-    a.str(8, 2, i64::from(l.extra_near) - 8 * INLINE);
+    if super::props::far_adds_enabled() {
+        let far = a.new_label();
+        let have_rare = a.new_label();
+        a.cmp_imm(0, FAR_FROM);
+        a.b_cond(Cond::Hs, far);
+        a.add_shifted(2, 1, 0, Shift::Lsl, 3);
+        a.str(8, 2, i64::from(l.extra_near) - 8 * INLINE);
+        a.b(put);
+        a.bind(far);
+        a.ldr(2, 1, i64::from(l.extra_rare));
+        a.cbnz(2, have_rare);
+        a.ldr(3, 5, i64::from(p.rare_pool_len));
+        a.sub_imm(3, 3, 1);
+        a.str(3, 5, i64::from(p.rare_pool_len));
+        a.ldr(4, 5, i64::from(p.rare_pool_ptr));
+        a.ldr_idx(2, 4, 3);
+        a.str(2, 1, i64::from(l.extra_rare));
+        a.bind(have_rare);
+        // (`emit_room` saw the far array hold exactly the values before.)
+        a.ldr(3, 2, i64::from(jl.rare_far_len));
+        a.add_imm(4, 3, 1);
+        a.str(4, 2, i64::from(jl.rare_far_len));
+        a.ldr(4, 2, i64::from(l.rare_far_ptr));
+        a.str_idx(8, 4, 3);
+    } else {
+        a.add_shifted(2, 1, 0, Shift::Lsl, 3);
+        a.str(8, 2, i64::from(l.extra_near) - 8 * INLINE);
+    }
     a.bind(put);
     a.add_imm(0, 0, 1);
     a.strh(0, 14, i64::from(l.off_slots_len));
@@ -629,5 +760,4 @@ pub(super) fn emit_add(
     a.ldr_w(2, 14, i64::from(p.off_epoch));
     a.add_imm(2, 2, 1);
     a.str_w(2, 14, i64::from(p.off_epoch));
-    a.b(done);
 }

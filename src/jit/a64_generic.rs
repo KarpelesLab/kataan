@@ -1291,6 +1291,80 @@ pub(crate) fn compile_with(
             a.cbnz(4, way);
             a.b(lookup);
         };
+    // To `miss` unless the slot `x14` holds an ordinary shaped object of no
+    // host-exotic flag (the object family of the receiver cache's ways,
+    // `a64_recv::Family::Obj`). Clobbers `x10`.
+    let object_family = |a: &mut A64Assembler, miss: Label| {
+        a.ldrb(10, 14, i64::from(l.off_cell_tag));
+        a.cmp_imm(10, i64::from(l.cell_object_disc));
+        a.b_cond(Cond::Ne, miss);
+        if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
+            a.ldrb(10, 14, i64::from(l.off_od_tag));
+            a.cmp_imm(10, i64::from(l.obj_shaped_disc));
+            a.b_cond(Cond::Ne, miss);
+        }
+        a.ldrb(10, 14, i64::from(l.off_jit_flags));
+        a.tbnz(
+            10,
+            crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
+            miss,
+        );
+    };
+    // The frame words that may name the object in register `obj` at op
+    // `pc` as **fresh** (`a64_obj::emit_note_fresh`): an inlined `new`'s
+    // `this` — the guard of the inlined body holding the op when `obj` is
+    // its `this` register, or (`define`, a literal's definition: a class
+    // field's, in the field initializer the constructor's body inlined)
+    // the innermost enclosing `new`'s — or the last empty literal made into
+    // `obj` (or a register copied to it) before it (first, for a
+    // `define`). Which words to compare is a guess: words naming another
+    // object, or none, miss at run time.
+    let fresh_words = |pc: usize, obj: u16, define: bool| -> Option<i64> {
+        let guard = inl.and_then(|p| {
+            let mut g = p.region.get(pc).copied().flatten()?;
+            loop {
+                let gd = p.guards.get(g as usize)?;
+                if let Some(f) = inl_fresh.get(g as usize).copied().flatten() {
+                    let this = match ops.get(gd.pc)? {
+                        Op::InlineGuard { caps, n_caps, .. } if *n_caps > 0 => {
+                            Some(caps + n_caps - 1)
+                        }
+                        _ => None,
+                    };
+                    return (define || this == Some(obj)).then_some(f);
+                }
+                if !define {
+                    return None;
+                }
+                g = gd.parent?;
+            }
+        });
+        // (The literal's register, or one it was copied to: `const o = {}`
+        // is the literal then a `Move` into the binding. The nearest
+        // within a short reach.)
+        let made = {
+            let mut regs: Vec<u16> = alloc::vec![obj];
+            let mut found = None;
+            for q in (pc.saturating_sub(256)..pc).rev() {
+                match ops[q] {
+                    Op::NewObject { dst } if regs.contains(&dst) => {
+                        found = lit_fresh[q];
+                        break;
+                    }
+                    Op::Move { dst, src } if regs.contains(&dst) && !regs.contains(&src) => {
+                        regs.push(src);
+                    }
+                    _ => {}
+                }
+            }
+            found
+        };
+        if define {
+            made.or(guard)
+        } else {
+            guard.or(made)
+        }
+    };
     // `x12` = the element count and `x13` = the first element's address of
     // the plain array whose slot is `x14`, else (not an array, or one with
     // side state) to `miss`. Clobbers `x10`.
@@ -2386,30 +2460,8 @@ pub(crate) fn compile_with(
                     // allocated inline, or to the object the last empty
                     // literal into `obj` before it did, still the fresh
                     // object (its words name it): the add without what only
-                    // Rust code changes. (Which words to compare is a
-                    // guess: words naming another object, or none, miss.)
-                    let guard_fresh = inl.and_then(|p| {
-                        let g = p
-                            .guards
-                            .get(p.region.get(pc).copied().flatten()? as usize)?;
-                        let fresh = inl_fresh
-                            .get(p.region.get(pc).copied().flatten()? as usize)
-                            .copied()
-                            .flatten()?;
-                        match ops.get(g.pc)? {
-                            Op::InlineGuard { caps, n_caps, .. }
-                                if *n_caps > 0 && caps + n_caps - 1 == obj =>
-                            {
-                                Some(fresh)
-                            }
-                            _ => None,
-                        }
-                    });
-                    let made_fresh = (0..pc)
-                        .rev()
-                        .find(|&q| matches!(ops[q], Op::NewObject { dst } if dst == obj))
-                        .and_then(|q| lit_fresh[q]);
-                    if let Some(f) = guard_fresh.or(made_fresh) {
+                    // Rust code changes.
+                    if let Some(f) = fresh_words(pc, obj, false) {
                         let regular = a.new_label();
                         a.ldr(10, FP, f);
                         a.mvn(11, 9);
@@ -2429,7 +2481,35 @@ pub(crate) fn compile_with(
                     a.b(done);
                     a.bind(shape_miss);
                     super::a64_obj::emit_add(&mut a, l, (ms, false), (done, miss));
-                } else if !matches!(op, Op::InitProp { .. }) {
+                } else if matches!(op, Op::InitProp { .. }) {
+                    // A literal's own definition through its site's
+                    // transition cache (`a64_obj::emit_init`, the x86-64
+                    // tier's `p_init_prop_inline`): on a fresh object — an
+                    // empty literal's, an inlined `new`'s `this` (a class
+                    // field's define, its initializer inlined in the
+                    // constructor) — without what only Rust code changes;
+                    // else on the walked object. An internal key is the
+                    // helper's.
+                    if !key.starts_with('\0') && super::a64_obj::enabled() {
+                        a.ldr(8, REGS, slot(src));
+                        a.ldr(9, REGS, slot(obj));
+                        if let Some(f) = fresh_words(pc, obj, true) {
+                            let regular = a.new_label();
+                            a.ldr(10, FP, f);
+                            a.mvn(11, 9);
+                            a.cmp(10, 11);
+                            a.b_cond(Cond::Ne, regular);
+                            a.ldr(14, FP, f + 8);
+                            super::a64_obj::emit_init(&mut a, l, (cache, true), (done, regular));
+                            a.bind(regular);
+                        }
+                        super::a64_recv::emit(&mut a, rc.site(pc), &mut |a: &mut A64Assembler| {
+                            walk(a, miss);
+                            object_family(a, miss);
+                        });
+                        super::a64_obj::emit_init(&mut a, l, (cache, false), (done, miss));
+                    }
+                } else {
                     // A Number into an existing writable data slot of the
                     // cache's shape, in place (as the x86-64 tier's Number
                     // store: nothing for the write barrier, and the layout's

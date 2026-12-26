@@ -15,9 +15,11 @@
 //! `ptc.cjs`, deep enough to overflow any stack that keeps their frames,
 //! recorded from the interpreter: Node has no proper tail calls),
 //! accessors a receiver owns (`ownacc.cjs`), calls with spread
-//! arguments (`spread.cjs`) and calls of a computed key's method, which a
+//! arguments (`spread.cjs`), calls of a computed key's method, which a
 //! body not inlining them makes by the native call sequence
-//! (`callkey.cjs`). Every fixture runs interpreted
+//! (`callkey.cjs`), and literal definitions (object literals' members,
+//! class fields) and adds past the near spill, which compiled code makes
+//! inline (`defines.cjs`). Every fixture runs interpreted
 //! (`KATAAN_JIT=0`), with the default tiering, and with every function
 //! compiled on its first call (`KATAAN_JIT=eager`), which must all print
 //! Node's output.
@@ -171,6 +173,11 @@ fn spread_calls_match_node() {
 #[test]
 fn computed_key_calls_match_node() {
     check("callkey.cjs");
+}
+
+#[test]
+fn literal_definitions_and_far_adds_match_node() {
+    check("defines.cjs");
 }
 
 /// The hot callers of the fixtures do inline their calls (the compile log

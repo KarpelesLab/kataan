@@ -58,7 +58,7 @@ pub(super) const MAX_WAYS: usize = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Family {
     /// An ordinary shaped object without the host-exotic flag (a property
-    /// site: `GetProp`, `GetMethod`, `SetProp`).
+    /// site: `GetProp`, `GetMethod`, `SetProp`, `InitProp`).
     Obj,
     /// A `Cell::Array` without side-table state (an element site: `GetKey`,
     /// `SetKey`, `ArrayLen`).
@@ -98,7 +98,8 @@ fn site_recv(op: &Op) -> Option<(Reg, Family)> {
         Op::GetProp { obj, .. }
         | Op::GetMethod { obj, .. }
         | Op::SetProp { obj, .. }
-        | Op::SetPropStrict { obj, .. } => Some((obj, Family::Obj)),
+        | Op::SetPropStrict { obj, .. }
+        | Op::InitProp { obj, .. } => Some((obj, Family::Obj)),
         Op::GetKey { obj, .. } | Op::SetKey { obj, .. } | Op::SetKeyStrict { obj, .. } => {
             Some((obj, Family::Arr))
         }
@@ -119,6 +120,7 @@ fn calm(op: &Op) -> bool {
             | Op::GetMethod { .. }
             | Op::SetProp { .. }
             | Op::SetPropStrict { .. }
+            | Op::InitProp { .. }
             | Op::GetKey { .. }
             | Op::SetKey { .. }
             | Op::SetKeyStrict { .. }
@@ -200,6 +202,7 @@ fn writes(op: &Op, r: Reg) -> bool {
         | Op::JumpIfFalse { .. }
         | Op::SetProp { .. }
         | Op::SetPropStrict { .. }
+        | Op::InitProp { .. }
         | Op::SetKey { .. }
         | Op::SetKeyStrict { .. }
         | Op::CellSet { .. }

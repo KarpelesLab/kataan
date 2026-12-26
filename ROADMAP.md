@@ -5633,6 +5633,37 @@ array, methods by a computed name, `this` the receiver, holes, getters and
 non-callables, built-in methods, recursion through the site, callees
 replaced mid-loop, throws and their stacks).
 
+**aarch64 literal definitions and far adds (2026-12-26)** (§2.1): an
+object literal's members past its one-step part and class fields
+(`Op::InitProp`) were `jit_helper_init_prop` on aarch64; they now take the
+site's transition cache inline (`a64_obj::emit_init`, x86-64's
+`p_init_prop_inline`: a zero flags byte, the cached shape's parent the
+object's shape, the add's room, the record of Number-only slots and the
+write barrier; a define consults no prototype chain), on a fresh object —
+an empty literal's, or an inlined `new`'s `this`, as a class field's
+define in the field initializer the constructor inlines — without what
+only Rust code changes; `InitProp` is a receiver-cache site. Adds past the
+near spill, for writes and definitions alike, go into the far spill array
+inline (`props::far_adds_enabled`: the rare part's far array holding
+exactly the values before with spare capacity, or for the first far value
+the heap's rare-part pool's part, which has room for one). A write's fresh
+literal is now found through the `Move` into its binding too (`const o =
+{}` then `o.a = …`). Per iteration (qemu, against the entry above; 2,000 →
+12,000 iterations, steady state 20,000 → 60,000): a literal with a
+computed key, three `InitProp`s and a `DefineData`, 1,904 → 1,389 (steady
+1,655 → 1,108); a 14-key literal (12 at once, two far `InitProp`s) 1,796 →
+1,536 (1,310 → 946); an object grown to 16 properties by writes 3,605 →
+2,368 (3,462 → 1,913; its far array's growth past the pooled part's one
+value is still the helper's); three `new V(…)` of a class with two fields
+and a constructor writing both 3,642 → 2,442 (3,346 → 2,146); `new P()` of
+a class of three fields 1,748 → 1,185 (1,322 → 758); `new B(i)` of a
+derived class with a field (its `InitFields` still the helper's) 1,851 →
+1,637 (980 → 766). `bench/js` has no such loop. New fixture `defines.cjs`
+(computed-key literals, literals of 20 keys, objects grown far, frozen,
+given an accessor or a deleted key between adds, base, derived and
+many-field classes, a setter and a read-only property on
+`Object.prototype` for defined keys, collections during the loops).
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored
