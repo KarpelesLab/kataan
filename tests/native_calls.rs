@@ -7,7 +7,9 @@
 //! must leave it: a replaced, deleted or shadowing `exec` / `test`, a
 //! RegExp given own properties or another prototype, a coercion that
 //! patches the prototype while `test` runs, and a site that sees other
-//! receivers.
+//! receivers; and the other families' methods the host dispatches by the
+//! static name their entry codes give, with the brand-check messages that
+//! name them.
 
 use std::process::Command;
 
@@ -170,4 +172,36 @@ for (let i = 0; i < 200; i++) {
 console.log(t, x);
 "##;
     same_everywhere(source, "1100 100 false\n200 200\n");
+}
+
+/// The other families' methods the host dispatches by name, called through
+/// the host (directly, by `call`, and on receivers of the wrong brand,
+/// whose messages name the method): `String`, `Number`, `Boolean`,
+/// `BigInt`, `Date`, `Set`, `Map`, `WeakMap`, `WeakSet`, `Array`,
+/// `Function`, `Promise`, `Iterator` and `DataView` methods.
+#[test]
+fn host_methods_by_entry_name() {
+    let source = r##"const out = [];
+const kind = (f) => { try { return String(f()); } catch (e) { return e.constructor.name; } };
+const tryIt = (f) => { try { return String(f()); } catch (e) { return e.constructor.name + ": " + e.message; } };
+for (let i = 0; i < 30; i++) {
+  out.length = 0;
+  out.push("a".localeCompare("b"), String.prototype.at.call("xyz", -1), String.prototype.concat.call(1, 2), "ab".codePointAt(0));
+  out.push(new Date(0).toISOString(), Date.prototype.getTime.call(new Date(5)), (255).toString(16), Number.prototype.toFixed.call(1.5, 2));
+  out.push(Boolean.prototype.toString.call(true), (10n).toString(2), BigInt.prototype.valueOf.call(3n));
+  out.push(new Set([1, 2]).has(2), Map.prototype.get.call(new Map([[1, "m"]]), 1), new WeakSet().has({}), WeakMap.prototype.has.call(new WeakMap(), {}));
+  out.push([3, 1, 2].sort().join(), Array.prototype.join.call("abc", "-"), [1, [2, [3]]].flat(2).length, Array.prototype.includes.call({ length: 1, 0: "q" }, "q"));
+  out.push(Math.max.call(null, 1, 3), Function.prototype.call.call(function () { return this; }, 7) == 7, typeof Promise.prototype.then.call(Promise.resolve(1), (x) => x));
+  out.push([1, 2, 3].values().map((x) => x * 2).toArray().join(), new DataView(new ArrayBuffer(4)).getInt8(0));
+  out.push(tryIt(() => Set.prototype.add.call({}, 1)), tryIt(() => Map.prototype.get.call([], 1)), tryIt(() => WeakMap.prototype.set.call(1, {}, 1)), tryIt(() => WeakSet.prototype.add.call(null, {})));
+  out.push(tryIt(() => Number.prototype.toString.call("x")), tryIt(() => Boolean.prototype.valueOf.call(1)), tryIt(() => BigInt.prototype.toString.call(1)), tryIt(() => String.prototype.trim.call(null)));
+  out.push(tryIt(() => Date.prototype.getDay.call({})), tryIt(() => Function.prototype.bind.call(1)), kind(() => Promise.prototype.then.call(1)), kind(() => Array.prototype.map.call(null, (x) => x)));
+  out.push(kind(() => DataView.prototype.getInt8.call({}, 0)), tryIt(() => String.prototype.toString.call(1)));
+}
+console.log(out.join("\n"));
+"##;
+    same_everywhere(
+        source,
+        "-1\nz\n12\n97\n1970-01-01T00:00:00.000Z\n5\nff\n1.50\ntrue\n1010\n3\ntrue\nm\nfalse\nfalse\n1,2,3\na-b-c\n3\ntrue\n3\ntrue\nobject\n2,4,6\n0\nTypeError: Method Set.prototype.add called on incompatible receiver #<Object>\nTypeError: Method Map.prototype.get called on incompatible receiver [object Array]\nTypeError: Method WeakMap.prototype.set called on incompatible receiver 1\nTypeError: Method WeakSet.prototype.add called on incompatible receiver null\nTypeError: Number.prototype.toString requires that 'this' be a Number\nTypeError: Boolean.prototype.valueOf requires that 'this' be a Boolean\nTypeError: BigInt.prototype.toString requires that 'this' be a BigInt\nTypeError: String.prototype.trim called on null or undefined\nTypeError: this is not a Date object.\nTypeError: Bind must be called on a function\nTypeError\nTypeError\nTypeError\nTypeError: String.prototype.toString requires that 'this' be a String\n",
+    );
 }

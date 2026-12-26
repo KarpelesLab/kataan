@@ -536,6 +536,23 @@ impl Interp {
         self.call_with_this(NanBox::handle(target.to_raw()), this_val, args)
     }
 
+    /// The name of the method a bound native of family `id`, bound to its
+    /// name string `target`, was made for: its family's static name by the
+    /// cell's `entry` code (`native_entry::entry_name`), with no copy of the
+    /// string; else (no entry) the string's text.
+    #[inline]
+    fn bound_method_name(
+        &self,
+        id: u16,
+        target: Handle,
+        entry: u16,
+    ) -> alloc::borrow::Cow<'static, str> {
+        match super::native_entry::entry_name(id, entry) {
+            Some(n) => alloc::borrow::Cow::Borrowed(n),
+            None => alloc::borrow::Cow::Owned(self.realm.string_value(target).unwrap_or_default()),
+        }
+    }
+
     /// [`call_with_this`](Self::call_with_this)'s call of `callee`, once in
     /// its realm: a built-in called while VM code runs is an activation of
     /// its own in stack traces (`at Array.map (<anonymous>)`).
@@ -702,7 +719,7 @@ impl Interp {
             return self.native_call_outcome(handle, r);
         }
         // A bound native (promise resolve/reject) carries its target.
-        if let Some((id, target)) = self.realm.bound_native_at(handle) {
+        if let Some((id, target, entry)) = self.realm.bound_native_parts(handle) {
             if (N_DEC_ADD_INIT..=N_DEC_ACCESS_HAS).contains(&id) {
                 return self.decorator_native(id, target, args);
             }
@@ -755,7 +772,7 @@ impl Interp {
             // must yield a BigInt (the `this` is a BigInt or a BigInt wrapper
             // object), else a `TypeError`.
             if id == N_BIGINT_PROTO_FN {
-                let name = self.realm.string_value(target).unwrap_or_default();
+                let name = self.bound_method_name(id, target, entry);
                 let big = self.this_bigint_value(this_val);
                 let Some(big) = big else {
                     return Err(self.type_error(&alloc::format!(
@@ -772,7 +789,7 @@ impl Interp {
             // `TypeError`. The recovered primitive is then dispatched, so
             // `Number.prototype.toString.call(255, 16)` is `"ff"`.
             if id == N_NUMBER_PROTO_FN {
-                let name = self.realm.string_value(target).unwrap_or_default();
+                let name = self.bound_method_name(id, target, entry);
                 let Some(n) = self.this_number_value(this_val) else {
                     return Err(self.type_error(&alloc::format!(
                         "Number.prototype.{name} requires that 'this' be a Number"
@@ -786,7 +803,7 @@ impl Interp {
             // must yield a Boolean (a Boolean primitive or a Boolean wrapper), else
             // a `TypeError`.
             if id == N_BOOLEAN_PROTO_FN {
-                let name = self.realm.string_value(target).unwrap_or_default();
+                let name = self.bound_method_name(id, target, entry);
                 let Some(b) = self.this_boolean_value(this_val) else {
                     return Err(self.type_error(&alloc::format!(
                         "Boolean.prototype.{name} requires that 'this' be a Boolean"
@@ -800,7 +817,7 @@ impl Interp {
             // ToString the call's `this`, then dispatch on the resulting string.
             // `toString`/`valueOf` instead require an actual String value.
             if id == N_STRING_PROTO_FN {
-                let name = self.realm.string_value(target).unwrap_or_default();
+                let name = self.bound_method_name(id, target, entry);
                 if name == "toString" || name == "valueOf" {
                     // thisStringValue: a string primitive or a String wrapper's
                     // boxed string, returned as is (lone surrogates intact).
@@ -862,7 +879,7 @@ impl Interp {
                 // (`O` = RequireObjectCoercible(this), NOT ToString'd) — so a String
                 // wrapper receiver reaches the replacer as the object it is, and the
                 // searchValue's own `toString` is never called.
-                if let Some(sym_name) = match name.as_str() {
+                if let Some(sym_name) = match &*name {
                     "match" => Some("match"),
                     "matchAll" => Some("matchAll"),
                     "search" => Some("search"),
@@ -917,7 +934,7 @@ impl Interp {
                 // repeat it); the flag is consumed on the string method's entry.
                 self.string_symbol_checked =
                     matches!(
-                        name.as_str(),
+                        &*name,
                         "match" | "matchAll" | "search" | "replace" | "replaceAll" | "split"
                     ) && args.first().is_some_and(|a| self.is_object_value(*a));
                 let r = self.call_method_entry(str_recv, &name, args);
@@ -927,7 +944,7 @@ impl Interp {
             // A first-class `Date.prototype.<method>`: the call's `this` must have
             // a `[[DateValue]]` (be a Date), else a `TypeError`.
             if id == N_DATE_PROTO_FN {
-                let name = self.realm.string_value(target).unwrap_or_default();
+                let name = self.bound_method_name(id, target, entry);
                 let is_date = this_val
                     .as_handle()
                     .map(Handle::from_raw)
@@ -996,7 +1013,7 @@ impl Interp {
             // A first-class `Iterator.prototype.<helper>` (map/filter/take/…) run
             // on the call's `this` iterator.
             if id == N_ITERATOR_PROTO_FN {
-                let name = self.realm.string_value(target).unwrap_or_default();
+                let name = self.bound_method_name(id, target, entry);
                 return self.iterator_proto_helper(&name, this_val, args);
             }
             // A first-class `RegExp.prototype.<method>` (`exec`/`test`/`compile`/
@@ -1229,7 +1246,7 @@ impl Interp {
             // the `this` must have a `[[DataView]]` internal slot, else a
             // TypeError; then dispatch through `call_method`.
             if id == N_DATA_VIEW_PROTO_FN {
-                let name = self.realm.string_value(target).unwrap_or_default();
+                let name = self.bound_method_name(id, target, entry);
                 let ok = this_val
                     .as_handle()
                     .map(Handle::from_raw)
@@ -1335,7 +1352,7 @@ impl Interp {
             // non-weak Set (`[[SetData]]`), else a TypeError — so
             // `Set.prototype.add.call(new Map(), …)` / `.call({})` reject.
             if id == N_SET_PROTO_FN {
-                let name = self.realm.string_value(target).unwrap_or_default();
+                let name = self.bound_method_name(id, target, entry);
                 let ok = this_val.as_handle().map(Handle::from_raw).is_some_and(|h| {
                     self.realm.collection_is_set(h) == Some(true)
                         && !self.realm.collection_is_weak(h)
@@ -1353,7 +1370,7 @@ impl Interp {
             // A first-class `Map.prototype.<method>`: the receiver must be a
             // non-weak Map (`[[MapData]]`), else a TypeError.
             if id == N_MAP_PROTO_FN {
-                let name = self.realm.string_value(target).unwrap_or_default();
+                let name = self.bound_method_name(id, target, entry);
                 let ok = this_val.as_handle().map(Handle::from_raw).is_some_and(|h| {
                     self.realm.collection_is_set(h) == Some(false)
                         && !self.realm.collection_is_weak(h)
@@ -1371,7 +1388,7 @@ impl Interp {
             // A first-class `WeakMap.prototype.<method>`: the receiver must be a
             // WeakMap, else a TypeError.
             if id == N_WEAKMAP_PROTO_FN {
-                let name = self.realm.string_value(target).unwrap_or_default();
+                let name = self.bound_method_name(id, target, entry);
                 let ok = this_val.as_handle().map(Handle::from_raw).is_some_and(|h| {
                     self.realm.collection_is_set(h) == Some(false)
                         && self.realm.collection_is_weak(h)
@@ -1389,7 +1406,7 @@ impl Interp {
             // A first-class `WeakSet.prototype.<method>`: the receiver must be a
             // WeakSet, else a TypeError.
             if id == N_WEAKSET_PROTO_FN {
-                let name = self.realm.string_value(target).unwrap_or_default();
+                let name = self.bound_method_name(id, target, entry);
                 let ok = this_val.as_handle().map(Handle::from_raw).is_some_and(|h| {
                     self.realm.collection_is_set(h) == Some(true)
                         && self.realm.collection_is_weak(h)
@@ -1407,7 +1424,7 @@ impl Interp {
             // A first-class `Array.prototype.<method>`: run that array method on the
             // call's `this` (e.g. `Array.prototype.slice.call(arguments)`).
             if id == N_ARRAY_PROTO_FN {
-                let name = self.realm.string_value(target).unwrap_or_default();
+                let name = self.bound_method_name(id, target, entry);
                 // `Promise.prototype.{then,catch,finally}` share the generic
                 // `N_ARRAY_PROTO_FN` dispatch id, but they are Promise-specific and
                 // must see the *raw* `this` value (no `ToObject` boxing): `then` and
@@ -1418,14 +1435,13 @@ impl Interp {
                 // receiver). Routing them through the array-like boxing path silently
                 // no-ops on a number/boolean receiver. No `Array.prototype` method
                 // shares these names, so the name alone identifies the Promise method.
-                if matches!(name.as_str(), "then" | "catch" | "finally") {
+                if matches!(&*name, "then" | "catch" | "finally") {
                     return self.promise_proto_dispatch(&name, this_val, args);
                 }
                 // `Function.prototype.{call,apply,bind}` (no `Array.prototype`
                 // method shares their names) reject a non-callable `this`
                 // before any boxing: V8's message names the raw receiver.
-                if matches!(name.as_str(), "call" | "apply" | "bind")
-                    && !self.is_callable_value(this_val)
+                if matches!(&*name, "call" | "apply" | "bind") && !self.is_callable_value(this_val)
                 {
                     let m = self.fn_proto_non_callable_message(&name, this_val);
                     return Err(self.type_error(&m));

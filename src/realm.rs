@@ -7167,6 +7167,17 @@ impl Realm {
         self.heap.get(handle)?.as_bound_entry()
     }
 
+    /// The `(id, target, entry)` of a bound native at `handle` (see
+    /// [`bound_entry_at`](Self::bound_entry_at)).
+    #[must_use]
+    #[inline]
+    pub(crate) fn bound_native_parts(&self, handle: Handle) -> Option<(u16, Handle, u16)> {
+        match self.heap.get(handle)? {
+            Cell::BoundNative { id, target, entry } => Some((*id, *target, *entry)),
+            _ => None,
+        }
+    }
+
     /// The entry code of a bound native `id` bound to `target`
     /// (`crate::nbexec::native_entry::entry_of`).
     #[inline]
