@@ -8,10 +8,10 @@
 //! whose ops allocate (and collect), getters and setters, `new` with
 //! `new.target`, closures and their captured variables, assumptions that
 //! stop holding in the middle of an inlined body, generators and async
-//! functions as callers, and callees from another realm. Every fixture runs
-//! interpreted (`KATAAN_JIT=0`), with the default tiering, and with every
-//! function compiled on its first call (`KATAAN_JIT=eager`), which must all
-//! print Node's output.
+//! functions as callers, callees from another realm, and calls inlined two
+//! and three levels deep. Every fixture runs interpreted (`KATAAN_JIT=0`),
+//! with the default tiering, and with every function compiled on its first
+//! call (`KATAAN_JIT=eager`), which must all print Node's output.
 #![cfg(feature = "cli")]
 
 use std::path::PathBuf;
@@ -117,6 +117,11 @@ fn foreign_realm_callees_match_node() {
     check("realm.cjs");
 }
 
+#[test]
+fn nested_inlining_matches_node() {
+    check("nested.cjs");
+}
+
 /// The hot callers of the fixtures do inline their calls (the compile log
 /// says how many each body inlined): a regression that stopped inlining
 /// would still print Node's output.
@@ -131,6 +136,7 @@ fn hot_callers_inline() {
         ("getters.cjs", &["rd", "wr"][..]),
         ("closures.cjs", &["run6"][..]),
         ("newtarget.cjs", &["run", "protos"][..]),
+        ("nested.cjs", &["vecs", "run", "outer"][..]),
     ] {
         let (_, stderr, code) = run(name, "1", &[("KATAAN_JIT_LOG", "1")]);
         assert_eq!(code, Some(0), "{name}: {stderr}");

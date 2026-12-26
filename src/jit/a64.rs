@@ -1117,6 +1117,12 @@ impl A64Assembler {
         self.pre_call = p;
     }
 
+    /// Whether the code emitted now runs in an inlined activation.
+    #[must_use]
+    pub(crate) fn in_inlined(&self) -> bool {
+        self.pre_call.is_some()
+    }
+
     /// Before Rust code runs in an inlined activation: `ldr x17, [fp,
     /// #hdr]; cmn x17, #1; b.ne past; bl stub` — the activation's header
     /// pushed unless it is already. Changes `x17`, `x30` and the flags only

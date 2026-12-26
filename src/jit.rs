@@ -5963,6 +5963,10 @@ impl JitProto {
     #[must_use]
     pub fn call_hints(&self) -> Vec<crate::ic::CalleeHint> {
         use crate::ic::CalleeHint;
+        // (An aarch64 baseline body keeps its sites apart.)
+        if self.sites.is_none() && self.a64.is_some() {
+            return self.a64_call_hints();
+        }
         let (Some(s), Some(bc)) = (self.sites.as_ref(), self.bytecode.as_ref()) else {
             return Vec::new();
         };

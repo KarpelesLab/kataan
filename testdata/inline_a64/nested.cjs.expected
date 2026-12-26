@@ -1,0 +1,14 @@
+3000 6000 12001
+TypeError: Cannot read properties of null (reading 'boom')
+    at T.check (<dir>/nested.cjs:38:36)
+    at T.give (<dir>/nested.cjs:37:38)
+    at Sched.route (<dir>/nested.cjs:42:47)
+    at run (<dir>/nested.cjs:49:14)
+    at Object.<anonymous> (<dir>/nested.cjs:56:13)
+1499 3000 2248500 2250000
+8997000
+Error: far
+    at far (<dir>/nested.cjs:70:40)
+    at M.mid (<dir>/nested.cjs:71:27)
+    at two (<dir>/nested.cjs:78:18)
+    at Object.<anonymous> (<dir>/nested.cjs:83:1)

@@ -564,7 +564,7 @@ impl Sites {
 }
 
 /// Whether `op` has a native call sequence over a [`Sites::calls`] site.
-fn call_op(op: &Op) -> bool {
+pub(super) fn call_op(op: &Op) -> bool {
     matches!(
         op,
         Op::CallValue { .. }
@@ -846,8 +846,8 @@ pub(crate) fn compile_with(
     // Then the inlined calls' words (`a64_inline::Slots`), and their guards'
     // proofs (`a64_inline::Proof`) while the frame stays in the prologue's
     // reach, each key emptied as the receiver cache's.
-    let inl_slots = inl.map(|_| super::a64_inline::Slots::at(i64::from(frame)));
-    let frame = frame + inl_slots.map_or(0, |_| super::a64_inline::Slots::BYTES);
+    let inl_slots = inl.map(|p| super::a64_inline::Slots::at(i64::from(frame), p.levels));
+    let frame = frame + inl_slots.map_or(0, |s| s.bytes());
     let (inl_proofs, proof_bytes) = inl.map_or((Vec::new(), 0), |p| {
         p.proofs(i64::from(frame), i64::from(496 - frame))
     });
@@ -1650,7 +1650,7 @@ pub(crate) fn compile_with(
         if let (Some(p), Some(s)) = (inl, &inl_slots) {
             a.set_pre_call(p.region[pc].and_then(|g| {
                 Some(super::a64::PreCall {
-                    hdr: s.hdr,
+                    hdr: s.hdr(p.guards.get(g as usize)?.level),
                     stub: *inl_stubs.get(g as usize)?,
                 })
             }));
@@ -1840,6 +1840,7 @@ pub(crate) fn compile_with(
                     g,
                     (dst, key, caps, n_caps),
                     (ms, p.max_argc, inl_proofs.get(gi).copied().flatten()),
+                    p.levels,
                     ctor,
                     s,
                     &walks,
@@ -1847,7 +1848,11 @@ pub(crate) fn compile_with(
                 );
             }
             Op::InlineLeave if inl.is_some() => {
-                super::a64_inline::emit_leave(&mut a, l, inl_slots.as_ref()?);
+                let (p, s) = (inl?, inl_slots.as_ref()?);
+                let g = p
+                    .guards
+                    .get(p.leave_at.get(pc).copied().flatten()? as usize)?;
+                super::a64_inline::emit_leave(&mut a, l, s, g.level);
             }
             Op::LoadConst { dst, value } => {
                 a.mov_imm(9, value.to_bits());
@@ -3735,7 +3740,9 @@ pub(crate) fn compile_with(
         // A throw out of an inlined body: its activation ends here (`x0`,
         // the sentinel, kept), then the handlers, if any.
         a.bind(thrown);
-        super::a64_inline::emit_leave(&mut a, l, s);
+        for level in (1..=s.levels).rev() {
+            super::a64_inline::emit_leave(&mut a, l, s, level);
+        }
     }
     if !catches.is_empty() {
         // A throw: the innermost handler's catch pc (the value bound in
@@ -3830,7 +3837,8 @@ pub(crate) fn compile_with(
     // The inlined calls' materialization stubs (called).
     if let (Some(p), Some(s)) = (inl, &inl_slots) {
         for (g, &stub) in p.guards.iter().zip(&inl_stubs) {
-            super::a64_inline::emit_stub(&mut a, l, g, s, stub);
+            let parent = g.parent.and_then(|q| inl_stubs.get(q as usize).copied());
+            super::a64_inline::emit_stub(&mut a, l, g, s, (stub, parent));
         }
     }
     if let Some(t) = &l.typed {
@@ -4037,6 +4045,25 @@ fn emit_native_call(
     let t_code = off(core::mem::offset_of!(CallTarget, code))?;
     let t_frame = off(core::mem::offset_of!(CallTarget, frame_bytes))?;
     let t_hl = off(core::mem::offset_of!(CallTarget, hl_code))?;
+    // (A call from inside an inlined body is the interpreter's: the site
+    // its helper notes names the inlined activations it runs in exactly,
+    // where a stack capture's walk could not tell a native call's caller
+    // among the inlined copies, whose registers they share: `a64_inline`.)
+    if a.in_inlined() {
+        if let Some((at, s)) = method {
+            a.bind(at);
+            a.bind(s);
+        }
+        a.mov(0, CTX);
+        a.mov(1, REGS);
+        a.mov_imm(2, n_regs as u64);
+        a.mov_wide(3, core::ptr::from_ref(op) as u64);
+        a.mov_imm(4, slow_arg4);
+        a.mov_imm(5, site);
+        a.call_abs(slow_helper);
+        a.cbnz(0, thrown);
+        return Some(());
+    }
     let argc = args.len() as i64;
     let hdr_bytes = 8 * (FRAME_HEADER as i64 + argc);
     let slow = a.new_label();
@@ -4912,5 +4939,99 @@ pub(super) mod tests {
             Some(&plan),
         );
         assert!(code.is_some(), "the spliced body encodes");
+    }
+
+    /// Calls inlined three levels deep (`a64_inline`, `inline::Candidate::
+    /// nested`): a method whose `new` is inlined in turn, a getter whose
+    /// method call is, and that method's own call: the plan nests their
+    /// guards, and the body encodes.
+    #[test]
+    fn nested_bodies_encode() {
+        use crate::jit::inline::{Candidate, expand};
+        // (Hosted: a `new` of a function value.)
+        let hosted = |src: &str| {
+            let program = crate::parser::Parser::parse_program(src).expect("parse");
+            let mut table = Vec::new();
+            crate::nbvm::compile_program_into(&program, true, &mut table).expect("compile");
+            table
+        };
+        let funcs = hosted(
+            "function Vec(x, y) { this.x = x; this.y = y; }
+             function add(o, V) { return new V(this.x + o.x, this.y + o.y); }
+             function dot(o) { return this.x * o.x + this.sq(o.y); }
+             function sq(y) { return y * y; }
+             function f(v, d, n, V) {
+               let t = 0;
+               for (let i = 0; i < n; i++) { v = v.add(d, V); t += v.dot(d); }
+               return t;
+             }
+             f;",
+        );
+        let find = |name: &str| funcs.iter().position(|p| p.name == name).expect(name);
+        fn cand<'a>(
+            funcs: &'a [crate::nbvm::FnProto],
+            i: usize,
+            nested: Vec<(usize, Candidate<'a>)>,
+        ) -> Candidate<'a> {
+            Candidate {
+                key: i as u64 | ((funcs[i].n_captures as u64) << 32),
+                proto: &funcs[i],
+                warm: Vec::new(),
+                nested,
+                demote: Vec::new(),
+                kinds: Vec::new(),
+            }
+        }
+        let site = |f: usize, pred: &dyn Fn(&Op) -> bool| {
+            let at = funcs[f].ops.iter().position(pred);
+            at.unwrap_or_else(|| panic!("site in {:?}", funcs[f].ops))
+        };
+        let (add, dot, sq, ctor) = (find("add"), find("dot"), find("sq"), find("Vec"));
+        let p = &funcs[find("f")];
+        let e = expand(p, &[], &|_, op| {
+            let cands = match op {
+                Op::CallMethod { key, .. } | Op::CallWithMethod { key, .. } if key == "add" => {
+                    let at = site(add, &|o| matches!(o, Op::Construct { .. }));
+                    alloc::vec![cand(
+                        &funcs,
+                        add,
+                        alloc::vec![(at, cand(&funcs, ctor, Vec::new()))]
+                    )]
+                }
+                Op::CallMethod { key, .. } | Op::CallWithMethod { key, .. } if key == "dot" => {
+                    let at = site(dot, &|o| {
+                        matches!(o, Op::CallMethod { .. } | Op::CallWithMethod { .. })
+                    });
+                    alloc::vec![cand(
+                        &funcs,
+                        dot,
+                        alloc::vec![(at, cand(&funcs, sq, Vec::new()))]
+                    )]
+                }
+                _ => Vec::new(),
+            };
+            super::super::a64_inline::filter(op, cands)
+        })
+        .expect("inlined");
+        let plan = super::super::a64_inline::Plan::new(&e.ops, e.orig_of.clone()).expect("plan");
+        assert_eq!(plan.guards.len(), 4, "two sites, each with an inner one");
+        assert_eq!(plan.levels, 2);
+        for g in &plan.guards {
+            assert!((g.pc + 2..g.leave).all(|q| plan.region[q].is_some()));
+            if let Some(o) = g.parent {
+                let o = &plan.guards[o as usize];
+                assert!(o.pc < g.pc && g.leave < o.leave, "nested in its parent");
+            }
+        }
+        let code = compile_with(
+            &e.ops,
+            e.n_regs,
+            (false, false),
+            &osr_entries(&e.ops),
+            (&H, &L, &Sites::for_ops(&e.ops)),
+            native_shape(p),
+            Some(&plan),
+        );
+        assert!(code.is_some(), "the nested body encodes");
     }
 }
