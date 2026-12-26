@@ -430,17 +430,116 @@ impl Realm {
             && self.own_data_epoch_hold(*proto, *epoch, keys, need)
     }
 
-    /// `handle.exec` when the RegExp at `handle` is pristine by the mirrored
-    /// proof ([`regexp_pristine_mirrored`](Self::regexp_pristine_mirrored)
-    /// with the host's `exec` bit): the receiver owns no `exec`, so the
-    /// [[Get]] finds the proved `%RegExp.prototype%`'s data property, the
-    /// intrinsic recorded in the proof. `None` (look it up) otherwise.
+    /// `recv[key]` for the RegExp at `recv` by a site's memo `memo` of an
+    /// earlier read ([`RegexpRead`]): `recv` owns nothing but its
+    /// `lastIndex` slot and inherits from the memo's prototype, whose key
+    /// epoch (so its layout and its keys' kinds) is the memo's and whose
+    /// slot still holds the memo's value, in the realm and under the cell-swap
+    /// count it was read in. `None` (read it otherwise) else.
     #[inline]
-    pub(crate) fn regexp_pristine_exec(&self, handle: Handle) -> Option<NanBox> {
-        let (_, _, keys, _) = self.regexp_proof_mirror.as_ref()?;
-        let exec = keys[0].1;
-        self.regexp_pristine_mirrored(handle, 1)
-            .then(|| NanBox::from_bits(exec))
+    pub(crate) fn regexp_read_hit(&self, recv: Handle, memo: &RegexpRead) -> Option<NanBox> {
+        let o = self.regexp_read_proto(recv, memo)?;
+        (o.slot(memo.slot)?.to_bits() == memo.method).then(|| NanBox::from_bits(memo.method))
+    }
+
+    /// [`regexp_read_hit`](Self::regexp_read_hit), with whether `memo` also
+    /// proved the prototype's `exec` the running realm's intrinsic (see
+    /// [`regexp_read_fill`](Self::regexp_read_fill)) and the prototype still
+    /// holds it: `recv`'s `Get(R, "exec")` (`RegExpExec`) then reads that
+    /// intrinsic.
+    #[inline]
+    pub(crate) fn regexp_read_hit_exec(
+        &self,
+        recv: Handle,
+        memo: &RegexpRead,
+    ) -> Option<(NanBox, bool)> {
+        let o = self.regexp_read_proto(recv, memo)?;
+        if o.slot(memo.slot)?.to_bits() != memo.method {
+            return None;
+        }
+        let exec = memo.exec_slot != u32::MAX
+            && o.slot(memo.exec_slot)
+                .is_some_and(|v| v.to_bits() == memo.exec);
+        Some((NanBox::from_bits(memo.method), exec))
+    }
+
+    /// The prototype `memo` was read from, when its stamp holds for `recv`
+    /// (see [`regexp_read_hit`](Self::regexp_read_hit)).
+    #[inline]
+    fn regexp_read_proto(&self, recv: Handle, memo: &RegexpRead) -> Option<&crate::object::Object> {
+        if memo.realm != self.running_realm || memo.swaps != self.cell_swaps {
+            return None;
+        }
+        // (The realm's current default prototype, which a stale memo's
+        // never equals: `plain_regexp_default_proto`, its common case in
+        // line.)
+        let proto = if self.regexp_special || !self.realm_defaults.is_empty() || !rx_plain_on() {
+            self.plain_regexp_default_proto(recv)?
+        } else {
+            if !matches!(self.heap.get_hot(recv), Some(Cell::RegExp { .. })) {
+                return None;
+            }
+            self.regexp_default_proto?
+        };
+        if proto.to_raw() != memo.proto {
+            return None;
+        }
+        match self.heap.get_hot(proto) {
+            Some(Cell::Object(o)) if o.key_epoch() == memo.epoch => Some(o),
+            _ => None,
+        }
+    }
+
+    /// Reads `recv[key]` for a RegExp `recv` that owns nothing but its
+    /// `lastIndex` slot, when its default `%RegExp.prototype%` (an ordinary,
+    /// shaped object) holds `key` as an own data property, and records the
+    /// read in `memo` for [`regexp_read_hit`](Self::regexp_read_hit): the
+    /// value. When the prototype's `exec` is the running realm's intrinsic
+    /// `RegExp.prototype.exec` (an `N_REGEXP_PROTO_FN` bound native of entry
+    /// `exec`), its slot too. `None`, with `memo` left as it was (it is
+    /// checked whole at each use), for anything else.
+    pub(crate) fn regexp_read_fill(
+        &self,
+        recv: Handle,
+        key: &str,
+        memo: &mut RegexpRead,
+    ) -> Option<NanBox> {
+        if key == "lastIndex" {
+            return None;
+        }
+        let proto = self.plain_regexp_default_proto(recv)?;
+        let epoch = self.object_key_epoch(proto)?;
+        let (slot, v) = self.own_data_probe(proto, key)?;
+        if slot == u32::MAX {
+            return None;
+        }
+        let (exec_slot, exec) = match self.own_data_probe(proto, "exec") {
+            Some((s, e))
+                if s != u32::MAX
+                    && e.as_handle().map(Handle::from_raw).is_some_and(|f| {
+                        self.is_running_realm_fn(f)
+                            && self.bound_entry_at(f)
+                                == Some((
+                                    crate::nbexec::N_REGEXP_PROTO_FN,
+                                    crate::nbexec::native_entry::RxMethod::Exec as u16,
+                                ))
+                    }) =>
+            {
+                (s, e.to_bits())
+            }
+            _ => (u32::MAX, 0),
+        };
+        *memo = RegexpRead {
+            proto: proto.to_raw(),
+            epoch,
+            slot,
+            method: v.to_bits(),
+            swaps: self.cell_swaps,
+            realm: self.running_realm,
+            exec_slot,
+            exec,
+        };
+        Some(v)
     }
 
     /// Whether no match of the RegExp at `handle` can begin anywhere in the
@@ -2104,6 +2203,41 @@ pub(crate) fn str_plain_on() -> bool {
     {
         true
     }
+}
+
+/// A site's memo of a method read off a plain RegExp
+/// ([`Realm::regexp_read_fill`], [`Realm::regexp_read_hit`]): the
+/// `%RegExp.prototype%` (raw handle; `u64::MAX`, no value's bits, while
+/// empty) that held the key, that object's key epoch, the slot and the value
+/// found there, the realm's cell-swap count and the running realm then; and
+/// the slot and value of the prototype's `exec` when that was the running
+/// realm's intrinsic (`exec_slot` `u32::MAX` otherwise). Every handle in it
+/// is compared with the realm's current one before it is used, so a memo a
+/// collection or compaction left stale only misses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RegexpRead {
+    proto: u64,
+    epoch: u32,
+    slot: u32,
+    method: u64,
+    swaps: u32,
+    realm: u32,
+    exec_slot: u32,
+    exec: u64,
+}
+
+impl RegexpRead {
+    /// No read recorded.
+    pub(crate) const EMPTY: Self = Self {
+        proto: u64::MAX,
+        epoch: 0,
+        slot: u32::MAX,
+        method: u64::MAX,
+        swaps: 0,
+        realm: u32::MAX,
+        exec_slot: u32::MAX,
+        exec: u64::MAX,
+    };
 }
 
 /// Whether `Realm::plain_regexp_default_proto` may answer a RegExp cell

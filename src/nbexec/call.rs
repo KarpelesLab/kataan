@@ -583,7 +583,7 @@ impl Interp {
         if let Some((N_REGEXP_PROTO_FN, e)) = self.realm.bound_entry_at(handle)
             && let Some(method) = super::native_entry::RxMethod::of_entry(e)
         {
-            return self.regexp_proto_dispatch(Some(method), this_val, args);
+            return self.regexp_proto_dispatch(Some(method), this_val, args, false);
         }
         // A dynamically-registered host function (`register_fn`, ROADMAP §4.0):
         // invoke its Rust closure through the host boundary. (Its cell is of
@@ -1008,7 +1008,7 @@ impl Interp {
                     .realm
                     .bound_entry_at(handle)
                     .and_then(|(_, e)| super::native_entry::RxMethod::of_entry(e));
-                return self.regexp_proto_dispatch(method, this_val, args);
+                return self.regexp_proto_dispatch(method, this_val, args, false);
             }
             // A `get RegExp.prototype.<accessor>` getter (source/flags/flag getters).
             if id == N_REGEXP_ACCESSOR {

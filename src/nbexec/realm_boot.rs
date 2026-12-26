@@ -248,8 +248,6 @@ impl Interp {
                 regexp_split_memo: _,
             regexp_symbol_lookup: _,
             str_iter_site: _,
-            #[cfg(feature = "regex")]
-                exec_mirror_tries: _,
             iter_symbol_key: _,
             regexp_symbol_keys: _,
             #[cfg(feature = "regex")]

@@ -1485,6 +1485,10 @@ pub trait VmHost {
     /// [`call`](Self::call) of `method`, which a call site has proven to be
     /// the intrinsic `RegExp.prototype.exec` or `.test`, on the RegExp `this`
     /// — a host may serve it without the general call's dispatch.
+    /// `exec_proved`: the site has just proved `this` a RegExp owning nothing
+    /// but its `lastIndex` slot whose `Get(this, "exec")` reads the running
+    /// realm's intrinsic `exec` (what `test`'s `RegExpExec` would read), so
+    /// the host need not prove that again.
     ///
     /// # Errors
     /// As [`call`](Self::call).
@@ -1493,7 +1497,9 @@ pub trait VmHost {
         method: NanBox,
         this: NanBox,
         args: &[NanBox],
+        exec_proved: bool,
     ) -> Result<NanBox, HostError> {
+        let _ = exec_proved;
         self.call(method, this, args)
     }
     /// `recv.replace(search, replace)` (`all`: `replaceAll`) for a string

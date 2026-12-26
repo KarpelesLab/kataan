@@ -567,12 +567,16 @@ impl Interp {
     /// (`native_entry::RxMethod`): `exec`/`test`/`compile`/`toString`, or a
     /// well-known symbol method (`match`/`matchAll`/`replace`/`search`/
     /// `split`); `None` (no such entry) returns `undefined`. `this_val` is
-    /// the call's `this`.
+    /// the call's `this`. `exec_proved`: the caller has just proved
+    /// `this_val` a RegExp owning nothing but its `lastIndex` slot whose
+    /// `Get(R, "exec")` reads the running realm's intrinsic `exec`
+    /// (`VmHost::call_regexp_method`), which `test` need not prove again.
     pub(crate) fn regexp_proto_dispatch(
         &mut self,
         method: Option<RxMethod>,
         this_val: NanBox,
         args: &[NanBox],
+        exec_proved: bool,
     ) -> Result<NanBox, ExecError> {
         let arg = |i: usize| args.get(i).copied().unwrap_or(NanBox::undefined());
         let Some(method) = method else {
@@ -619,8 +623,9 @@ impl Interp {
                 // so `test` is `RegExpBuiltinExec` without its result array.
                 #[cfg(feature = "regex")]
                 if let Some(h) = this_val.as_handle().map(Handle::from_raw)
-                    && self.realm.regexp_flags(h).is_some()
-                    && self.regexp_pristine(h, NEED_EXEC)
+                    && (exec_proved
+                        || (self.realm.regexp_flags(h).is_some()
+                            && self.regexp_pristine(h, NEED_EXEC)))
                     && let Some(v) = self.regexp_exec_lean(h, arg(0), false)
                 {
                     return Ok(v);

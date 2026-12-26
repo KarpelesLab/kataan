@@ -48,7 +48,7 @@ use crate::nbexec::{
     N_STRING_PROTO_FN, N_WEAKMAP_PROTO_FN, N_WEAKREF_DEREF, N_WEAKSET_PROTO_FN,
 };
 use crate::realm::Realm;
-use crate::realm::builtins_fast::MethodSiteCache;
+use crate::realm::builtins_fast::{MethodSiteCache, RegexpRead};
 use crate::realm::coll_fast::CollOp;
 use alloc::boxed::Box;
 
@@ -112,9 +112,10 @@ enum FastOp {
     DateSet(crate::realm::date_fields::DateSet),
     /// `Object.prototype.hasOwnProperty`.
     ObjHasOwn,
-    /// `RegExp.prototype.test` / `exec`: the resolved function called through
-    /// the host directly (no by-name re-resolution).
-    RegExpCall,
+    /// `RegExp.prototype.exec` / (`true`) `test`: the resolved function
+    /// called through the host directly (no by-name re-resolution;
+    /// `regexp_call`).
+    RegExpCall(bool),
     /// `String.prototype.slice`.
     StrSlice,
     /// `String.prototype.substring`.
@@ -330,6 +331,13 @@ pub(crate) struct NativeSite {
     /// generator functions, each with its own `prototype`). A hit on it
     /// swaps the two, so the fields above are always the latest hit's.
     alt: Option<Box<AltWay>>,
+    /// The site's read of its method off a plain RegExp receiver, which no
+    /// chain memo serves (`try_get_regexp`, `regexp_site_call`): at a
+    /// method read or `recv.key(…)` site, of the key; at a call of a method
+    /// value read before (`try_call_got`), of `exec`, which `test` reads.
+    rx: RegexpRead,
+    /// How many times `rx` was (re)filled (at most [`FILL_LIMIT`]).
+    rx_fills: u8,
 }
 
 /// A [`NativeSite`]'s other way.
@@ -347,6 +355,8 @@ impl NativeSite {
             op: FastOp::None,
             fills: 0,
             alt: None,
+            rx: RegexpRead::EMPTY,
+            rx_fills: 0,
         }
     }
 
@@ -468,7 +478,7 @@ impl FastOp {
                 // (The running realm's RegExp protocol, proved on its own
                 // `%RegExp.prototype%` by the host, `regexp_pristine`, or
                 // mirrored for the realm that proved it.)
-                | FastOp::RegExpCall
+                | FastOp::RegExpCall(_)
                 | FastOp::StrSplit
                 | FastOp::StrReplace
                 | FastOp::StrReplaceAll
@@ -590,7 +600,8 @@ fn classify(realm: &Realm, v: NanBox) -> FastOp {
         (N_WEAKSET_PROTO_FN, b"add") => FastOp::WeakColl(CollOp::SetAdd),
         (N_WEAKSET_PROTO_FN, b"has") => FastOp::WeakColl(CollOp::SetHas),
         (N_WEAKSET_PROTO_FN, b"delete") => FastOp::WeakColl(CollOp::SetDelete),
-        (N_REGEXP_PROTO_FN, b"test" | b"exec") => FastOp::RegExpCall,
+        (N_REGEXP_PROTO_FN, b"exec") => FastOp::RegExpCall(false),
+        (N_REGEXP_PROTO_FN, b"test") => FastOp::RegExpCall(true),
         (N_STRING_PROTO_FN, b"slice") => FastOp::StrSlice,
         (N_STRING_PROTO_FN, b"substring") => FastOp::StrSubstring,
         (N_STRING_PROTO_FN, b"substr") => FastOp::StrSubstr,
@@ -989,31 +1000,14 @@ pub(super) fn try_call(
         let (op, method) = (site.op, site.method);
         return run_op(ctx, funcs, op, method, recv, r, false, regs, args);
     }
-    // `re.exec(s)` where the site called `RegExp.prototype.exec` before and
-    // the RegExp is pristine by the realm's mirror of the host's protocol
-    // proof (no own property, the proved `%RegExp.prototype%` still holding
-    // that intrinsic `exec`): the same method, with no chain walk.
-    if key == "exec"
-        && let Some(site) = cache.native.as_deref()
-        && matches!(site.op, FastOp::RegExpCall)
-        && let Some(r) = recv.as_handle().map(Handle::from_raw)
-        && ctx
-            .realm
-            .regexp_pristine_exec(r)
-            .is_some_and(|m| m.to_bits() == site.method)
+    // `re.exec(s)` / `re.test(s)` on a RegExp: its method by the site's
+    // memo of the read (a plain RegExp whose prototype still holds what the
+    // site last read there, `RegexpRead`), with no chain walk; called
+    // straight away when that is the intrinsic the site resolved.
+    if let Some(r) = recv.as_handle().map(Handle::from_raw)
+        && let Some(v) = regexp_site_call(ctx, recv, r, regs, args, cache)
     {
-        let method = site.method;
-        return run_op(
-            ctx,
-            funcs,
-            FastOp::RegExpCall,
-            method,
-            recv,
-            r,
-            false,
-            regs,
-            args,
-        );
+        return Some(v);
     }
     if cache
         .native
@@ -1074,10 +1068,110 @@ pub(super) fn try_call(
         ctx.realm.method_site_note_recv(h, &mut site.chain, objects);
     }
     let (op, method) = (site.op, site.method);
+    // (A RegExp receiver's next call takes `regexp_site_call`'s memo. A
+    // plain one's lookup started at its prototype: `this_h`.)
+    if matches!(op, FastOp::RegExpCall(_))
+        && let Some(r) = this_h.or((!prim).then_some(h))
+        && site.rx_fills < FILL_LIMIT
+    {
+        site.rx_fills += 1;
+        let v = ctx.realm.regexp_read_fill(r, key, &mut site.rx);
+        if v.map(NanBox::to_bits) != Some(method) {
+            site.rx = RegexpRead::EMPTY;
+        }
+    }
     match this_h {
         Some(s) => run_op(ctx, funcs, op, method, recv, s, false, regs, args),
         None => run_op(ctx, funcs, op, method, recv, h, prim, regs, args),
     }
+}
+
+/// `recv.key(…)` for the RegExp at `r` when the site resolved its method to
+/// the intrinsic `exec` / `test` ([`FastOp::RegExpCall`]) and its memo of
+/// the read off a plain RegExp ([`NativeSite::rx`], filled by [`try_call`]'s
+/// general path) still proves `recv[key]` is that intrinsic: the call
+/// ([`regexp_call`]), `test`'s `exec` proved too when the memo holds the
+/// prototype's intrinsic one. `None` to take the general path.
+#[inline]
+fn regexp_site_call(
+    ctx: &mut Ctx,
+    recv: NanBox,
+    r: Handle,
+    regs: &[NanBox],
+    args: &[Reg],
+    cache: &PropertyCache,
+) -> Option<Result<NanBox, VmError>> {
+    let site = cache.native.as_deref()?;
+    let FastOp::RegExpCall(test) = site.op else {
+        return None;
+    };
+    let (v, exec) = ctx.realm.regexp_read_hit_exec(r, &site.rx)?;
+    if v.to_bits() != site.method {
+        return None;
+    }
+    Some(regexp_call(
+        ctx,
+        site.method,
+        recv,
+        regs,
+        args,
+        test && exec,
+    ))
+}
+
+/// `Call(method, recv, args)` for `method` the intrinsic
+/// `RegExp.prototype.exec` / `test` and `recv` a RegExp: the host's call of
+/// it with its one argument (both read only the first), with no by-name
+/// dispatch (`VmHost::call_regexp_method`). `exec_proved`: the caller has
+/// just proved `recv` a plain RegExp whose `Get(R, "exec")` reads the
+/// running realm's intrinsic `exec` (`Realm::regexp_read_exec_hit`), which
+/// `test` then need not prove again.
+fn regexp_call(
+    ctx: &mut Ctx,
+    method: u64,
+    recv: NanBox,
+    regs: &[NanBox],
+    args: &[Reg],
+    exec_proved: bool,
+) -> Result<NanBox, VmError> {
+    let method = NanBox::from_bits(method);
+    let one = [args
+        .first()
+        .map_or(NanBox::undefined(), |r| regs[*r as usize])];
+    let argv: &[NanBox] = if args.is_empty() { &[] } else { &one };
+    with_host_regs(ctx, regs, |host| {
+        host.call_regexp_method(method, recv, argv, exec_proved)
+    })
+    .unwrap_or(Err(super::HostError::Fault))
+    .map_err(VmError::from)
+}
+
+/// `recv[key]` at a method-read site that resolved `key` to the intrinsic
+/// `exec` / `test` ([`FastOp::RegExpCall`]), for a plain RegExp `recv`: by
+/// the site's memo of the read ([`NativeSite::rx`], see
+/// `Realm::regexp_read_hit`), (re)filled on a miss up to [`FILL_LIMIT`]
+/// times — what the RegExp's prototype holds there, which no chain memo
+/// serves for a RegExp receiver. `None` for anything else.
+#[inline]
+pub(super) fn try_get_regexp(
+    ctx: &mut Ctx,
+    recv: NanBox,
+    key: &str,
+    cache: &mut PropertyCache,
+) -> Option<NanBox> {
+    let site = cache.native.as_deref_mut()?;
+    if !matches!(site.op, FastOp::RegExpCall(_)) {
+        return None;
+    }
+    let h = Handle::from_raw(recv.as_handle()?);
+    if let Some(v) = ctx.realm.regexp_read_hit(h, &site.rx) {
+        return Some(v);
+    }
+    if site.rx_fills >= FILL_LIMIT {
+        return None;
+    }
+    site.rx_fills += 1;
+    ctx.realm.regexp_read_fill(h, key, &mut site.rx)
 }
 
 /// What compiled code's inline `s.charCodeAt(i)` relies on, for `site`: the
@@ -1605,6 +1699,29 @@ pub(super) fn try_call_got(
         return None;
     }
     let (op, method) = (site.op, site.method);
+    // `re.exec(s)` / `re.test(s)` (the method value is already read):
+    // `regexp_call` straight away, `test`'s `RegExpExec` proved by the
+    // site's memo of the RegExp's `exec` (`NativeSite::rx`).
+    if let FastOp::RegExpCall(test) = op {
+        if prim {
+            return None;
+        }
+        let exec_proved = |realm: &Realm, rx: &RegexpRead| {
+            realm.regexp_read_hit_exec(h, rx).is_some_and(|(_, e)| e)
+        };
+        let mut proved = test && exec_proved(&ctx.realm, &site.rx);
+        if test && !proved && site.rx_fills < FILL_LIMIT {
+            site.rx_fills += 1;
+            ctx.realm.regexp_read_fill(h, "exec", &mut site.rx);
+            proved = exec_proved(&ctx.realm, &site.rx);
+        }
+        // (A proof holds of a RegExp only; anything else is the general
+        // path's `TypeError`.)
+        if !proved {
+            ctx.realm.regexp_flags(h)?;
+        }
+        return Some(regexp_call(ctx, method, recv, regs, args, proved));
+    }
     // A Map/Set method (the method value is already read): its lean form
     // straight away, as `run_op` ends up doing (a receiver of the wrong
     // kind is a miss, the general path's `TypeError`).
@@ -1632,6 +1749,9 @@ pub(super) fn try_get(
     cache: &mut PropertyCache,
 ) -> Option<NanBox> {
     if let Some(v) = try_get_coll(ctx, recv, cache) {
+        return Some(v);
+    }
+    if let Some(v) = try_get_regexp(ctx, recv, key, cache) {
         return Some(v);
     }
     try_get_general(ctx, recv, key, cache)
@@ -2598,17 +2718,9 @@ fn run_op(
             }
             return Some(call_vm(ctx, funcs, regs, recv, this, &argv));
         }
-        FastOp::RegExpCall => {
+        FastOp::RegExpCall(_) => {
             realm.regexp_flags(h)?;
-            let method = NanBox::from_bits(method);
-            let argv = super::ArgBuf::from_regs(regs, args);
-            return Some(
-                with_host_regs(ctx, regs, |host| {
-                    host.call_regexp_method(method, recv, &argv)
-                })
-                .unwrap_or(Err(super::HostError::Fault))
-                .map_err(VmError::from),
-            );
+            return Some(regexp_call(ctx, method, recv, regs, args, false));
         }
         FastOp::HostDirect => {
             let method = NanBox::from_bits(method);
