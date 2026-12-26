@@ -27,6 +27,7 @@
 //! tabulated for Latin-1 and called directly above it, so the two engines
 //! cannot disagree about what a character class contains.
 
+use super::prefix::Prefix;
 use super::vm::{self, Assert, ClassMember, Inst};
 use super::{Flags, Unit};
 use alloc::vec::Vec;
@@ -600,6 +601,7 @@ impl Linear {
         start: usize,
         last: usize,
         flags: Flags,
+        prefix: Option<&Prefix>,
         saves: &mut [usize],
         steps_used: &Cell<u64>,
         budget: u64,
@@ -623,6 +625,7 @@ impl Linear {
             prog,
             units,
             flags,
+            prefix,
             steps_used,
             budget,
         };
@@ -650,23 +653,27 @@ impl Linear {
         }
         let mut s = start;
         while s <= last {
-            match self.first {
-                First::Unit(u) => {
-                    if s >= end {
-                        return None;
+            if let Some(pf) = ctx.prefix {
+                s = pf.find(units, s, end, prog, flags)?;
+            } else {
+                match self.first {
+                    First::Unit(u) => {
+                        if s >= end {
+                            return None;
+                        }
+                        s += T::find(&units[s..end], u)?;
                     }
-                    s += T::find(&units[s..end], u)?;
-                }
-                First::Set(k) => {
-                    if s >= end {
-                        return None;
+                    First::Set(k) => {
+                        if s >= end {
+                            return None;
+                        }
+                        let set = &self.sets[k];
+                        s += units[s..end]
+                            .iter()
+                            .position(|&x| set.may_start(x.u(), prog, flags))?;
                     }
-                    let set = &self.sets[k];
-                    s += units[s..end]
-                        .iter()
-                        .position(|&x| set.may_start(x.u(), prog, flags))?;
+                    First::Any => {}
                 }
-                First::Any => {}
             }
             // In `u` mode a match can only begin on a character boundary.
             if U && !is_char_boundary(units, s) {
@@ -675,7 +682,11 @@ impl Linear {
             }
             // An attempt here would fail within the opening literal (whose
             // units are never surrogates, so `s` is a character boundary).
-            if !self.lead_lit.is_empty() && !starts_with_units(&units[s..], &self.lead_lit) {
+            // (The prefix's scan has checked that literal and more.)
+            if ctx.prefix.is_none()
+                && !self.lead_lit.is_empty()
+                && !starts_with_units(&units[s..], &self.lead_lit)
+            {
                 s += 1;
                 continue;
             }
@@ -1117,6 +1128,9 @@ struct Run<'a, T> {
     prog: &'a [Inst],
     units: &'a [T],
     flags: Flags,
+    /// The program's opening, to find candidate starts by (see
+    /// [`super::prefix`]); built from `prog` under `flags`.
+    prefix: Option<&'a Prefix>,
     steps_used: &'a Cell<u64>,
     budget: u64,
 }
@@ -1234,7 +1248,7 @@ fn make_set(inst: &Inst, pc: usize, flags: Flags) -> Set {
 /// mode a case-insensitive comparison never maps a non-ASCII unit onto an
 /// ASCII one, so an all-ASCII class stays all-ASCII under `i`; under `u` it
 /// can (`ſ` folds to `s`, the Kelvin sign to `k`), so nothing is assumed.
-fn high_is_empty(inst: &Inst, flags: Flags) -> bool {
+pub(super) fn high_is_empty(inst: &Inst, flags: Flags) -> bool {
     if flags.ignore_case && flags.unicode {
         return false;
     }

@@ -1,0 +1,403 @@
+//! The opening of a program: for each of the first units of a match, the
+//! set of units it can be (`/ab[cg]x/` opens with `a`, `b`, `[cg]`, `x`;
+//! `/(?:foo|bar)\d/` with `[fb]`, `[oa]`, `[or]`, `\d`), and a scan for the
+//! offsets where the subject holds all of them.
+//!
+//! The one-unit start filters of [`super::Regex`] look at a match's first
+//! unit only, so `/ab[cg]x/` started the matcher at every `a` and let it fail
+//! three units later. An opening rules those offsets out before any attempt:
+//! candidates are found by testing two of its positions (the ones whose
+//! units are least likely to occur in text) for sixteen offsets at a time,
+//! and only an offset where both hold has the whole opening checked.
+//!
+//! What a position accepts is the matcher's own predicate
+//! ([`vm::single_consume_matches`]) for each atom that can consume there,
+//! tabulated for Latin-1 and called on the atom itself above it, so the scan
+//! cannot rule out an offset the matcher would have matched from. A probe is
+//! an exact test of a position whose set is one or two units.
+
+use super::vm::{self, Inst};
+use super::{Flags, Unit};
+use alloc::vec::Vec;
+
+/// At most this many positions are tracked: enough to settle almost every
+/// candidate, and a bound on the work per candidate.
+const MAX_LEN: usize = 16;
+
+/// The offsets one block of the probe scan covers.
+const BLOCK: usize = 16;
+
+/// A program longer than this is not analysed (the walk is linear in its
+/// length per position).
+const MAX_PROG: usize = 4096;
+
+/// The opening ends at a position more atoms than this can consume at (a
+/// wide alternation): its set would admit nearly anything, and tabulating
+/// it costs a pass over Latin-1 per atom.
+const MAX_ATOMS: usize = 32;
+
+/// What a position accepts above Latin-1.
+#[derive(Clone, Copy)]
+enum High {
+    /// Nothing.
+    None,
+    /// What the atom at this program index accepts.
+    One(usize),
+    /// Anything (several atoms could consume there; a superset is enough).
+    Any,
+}
+
+/// What one position of the opening accepts.
+enum Pos {
+    /// One of two code units (the same one twice for a single unit).
+    Units(u16, u16),
+    /// The Latin-1 units of the bitmap, and above them `high`.
+    Set { latin1: [u64; 4], high: High },
+}
+
+impl Pos {
+    #[inline(always)]
+    fn has(&self, u: u16, prog: &[Inst], flags: Flags) -> bool {
+        match *self {
+            Pos::Units(x, y) => u == x || u == y,
+            Pos::Set { ref latin1, high } => {
+                if u < 256 {
+                    latin1[usize::from(u >> 6)] & (1u64 << (u & 63)) != 0
+                } else {
+                    match high {
+                        High::None => false,
+                        High::One(pc) => vm::single_consume_matches(&prog[pc], u32::from(u), flags),
+                        High::Any => true,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An exact test of a position whose set is the units `x` and `y`.
+#[derive(Clone, Copy)]
+struct Probe {
+    at: usize,
+    x: u16,
+    y: u16,
+}
+
+impl Probe {
+    #[inline(always)]
+    fn hits(self, u: u16) -> bool {
+        (u == self.x) | (u == self.y)
+    }
+}
+
+/// A program's opening; see the module docs.
+pub(crate) struct Prefix {
+    pos: Vec<Pos>,
+    /// The probe-able position whose units are rarest.
+    a: Probe,
+    /// The next rarest, at another position (`a` again when there is none).
+    b: Probe,
+}
+
+/// Whether a program's opening is used to find candidate starts
+/// (`KATAAN_RX_PREFIX=0` turns it off; read once per process).
+fn enabled() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("KATAAN_RX_PREFIX").is_none_or(|v| v != "0"))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        true
+    }
+}
+
+/// Whether the consuming instruction `inst`, under `flags`, takes exactly one
+/// code unit whenever it matches. Outside `u` mode every consume does. In `u`
+/// mode a consume reads a whole code point, so only an atom that accepts no
+/// astral one qualifies: a literal in the BMP (not a surrogate, and not under
+/// `i`, whose `u`-mode folding is not reasoned about here), or a plain class
+/// whose members all lie in the BMP.
+fn one_unit(inst: &Inst, flags: Flags) -> bool {
+    use super::parser::Shorthand;
+    use vm::ClassMember;
+    if !flags.unicode && !flags.unicode_sets {
+        return true;
+    }
+    if flags.ignore_case {
+        return false;
+    }
+    match inst {
+        Inst::Char(c) => *c <= 0xFFFF && !(0xD800..=0xDFFF).contains(c),
+        Inst::Class(class) => {
+            !class.neg
+                && class.members.iter().all(|m| match m {
+                    ClassMember::Char(c) => *c <= 0xFFFF,
+                    ClassMember::Range(_, hi) => *hi <= 0xFFFF,
+                    ClassMember::Shorthand(s) => {
+                        matches!(s, Shorthand::Digit | Shorthand::Word | Shorthand::Space)
+                    }
+                })
+        }
+        _ => false,
+    }
+}
+
+/// How often the unit `u` turns up in typical text and source, on a rough
+/// 0..=255 scale: the probes go to the positions whose units are rarest, so
+/// that fewest offsets need the whole opening checked.
+fn commonness(u: u16) -> u16 {
+    let Ok(b) = u8::try_from(u) else {
+        return 30;
+    };
+    match b {
+        b' ' => 255,
+        b'e' => 240,
+        b't' => 230,
+        b'a' => 225,
+        b'o' | b'i' | b'n' => 215,
+        b's' => 210,
+        b'r' => 205,
+        b'h' | b'l' => 190,
+        b'd' | b'c' => 180,
+        b'u' | b'\n' => 170,
+        b'm' => 165,
+        b'p' | b'.' | b',' => 160,
+        b'f' => 155,
+        b'g' | b'0'..=b'9' => 150,
+        b'w' | b'y' => 145,
+        b'b' => 140,
+        b'"' | b'\'' | b'(' | b')' | b'=' | b';' | b':' | b'/' | b'-' | b'_' | b'\t' | b'\r' => 140,
+        b'v' => 120,
+        b'k' => 115,
+        b'A'..=b'Z' => 110,
+        b'x' => 90,
+        b'j' => 80,
+        b'q' | b'z' => 70,
+        0x21..=0x7E => 100,
+        0x80..=0xFF => 40,
+        _ => 20,
+    }
+}
+
+/// The position the one-unit atoms at `pcs` (all of those that can consume
+/// at that offset, on any path) make together.
+fn union_pos(prog: &[Inst], pcs: &[usize], flags: Flags) -> Pos {
+    // Literals without `i` match their own unit alone.
+    let mut exact: Vec<u16> = Vec::new();
+    for &pc in pcs {
+        match prog[pc] {
+            Inst::Char(c) if !flags.ignore_case => {
+                let Ok(u) = u16::try_from(c) else {
+                    exact.clear();
+                    break;
+                };
+                if !exact.contains(&u) {
+                    exact.push(u);
+                }
+            }
+            _ => {
+                exact.clear();
+                break;
+            }
+        }
+    }
+    match exact.as_slice() {
+        [x] => return Pos::Units(*x, *x),
+        [x, y] => return Pos::Units(*x, *y),
+        _ => {}
+    }
+    let mut latin1 = [0u64; 4];
+    let mut high = High::None;
+    for &pc in pcs {
+        let inst = &prog[pc];
+        match *inst {
+            // (Without `i` a literal's unit alone, so its bit alone.)
+            Inst::Char(c) if !flags.ignore_case && c < 256 => {
+                latin1[(c >> 6) as usize] |= 1u64 << (c & 63);
+            }
+            _ => {
+                for u in 0u32..256 {
+                    if vm::single_consume_matches(inst, u, flags) {
+                        latin1[(u >> 6) as usize] |= 1u64 << (u & 63);
+                    }
+                }
+            }
+        }
+        if !super::linear::high_is_empty(inst, flags) {
+            high = match high {
+                High::None => High::One(pc),
+                _ => High::Any,
+            };
+        }
+    }
+    if matches!(high, High::None) {
+        let mut members =
+            (0u16..256).filter(|&u| latin1[usize::from(u >> 6)] & (1u64 << (u & 63)) != 0);
+        let count: u32 = latin1.iter().map(|w| w.count_ones()).sum();
+        if count <= 2
+            && let Some(x) = members.next()
+        {
+            return Pos::Units(x, members.next().unwrap_or(x));
+        }
+    }
+    Pos::Set { latin1, high }
+}
+
+impl Prefix {
+    /// The opening of `prog` (compiled under `flags`), or `None` when it has
+    /// no position a probe can test, or is one single unit (which the
+    /// one-unit start filters already scan for).
+    ///
+    /// Position `k` is found by following every path from the atoms that
+    /// consumed at `k - 1` (from the entry, for the first) through the
+    /// instructions that consume nothing — capture saves, jumps and splits,
+    /// assertions and lookaround, which can only narrow the matches — to the
+    /// atoms that consume next. The opening ends at the first offset where a
+    /// path can instead reach the `Match` (a match may end there), or an
+    /// instruction whose effect is not followed here (a backreference, an
+    /// inline-flag scope), or an atom that may take more than one unit. Up
+    /// to there every match takes one unit per position, each one some
+    /// atom's that the walk reached at that position, so the subject's unit
+    /// at `p + k` must be in position `k`'s set for a match from `p`.
+    pub(crate) fn build(prog: &[Inst], flags: Flags) -> Option<Prefix> {
+        if !enabled() || prog.len() > MAX_PROG {
+            return None;
+        }
+        let mut pos = Vec::new();
+        let mut frontier = alloc::vec![0usize];
+        let mut seen = alloc::vec![usize::MAX; prog.len()];
+        let mut stack = Vec::new();
+        let mut consumers = Vec::new();
+        'walk: while pos.len() < MAX_LEN {
+            let depth = pos.len();
+            stack.clear();
+            stack.extend_from_slice(&frontier);
+            consumers.clear();
+            while let Some(pc) = stack.pop() {
+                let Some(inst) = prog.get(pc) else {
+                    break 'walk;
+                };
+                if core::mem::replace(&mut seen[pc], depth) == depth {
+                    continue;
+                }
+                match inst {
+                    Inst::Save(_)
+                    | Inst::Assert(_)
+                    | Inst::Look { .. }
+                    | Inst::LookBehind { .. }
+                    | Inst::ClearCaptures { .. }
+                    | Inst::Mark
+                    | Inst::EmptyFail => stack.push(pc + 1),
+                    Inst::Jmp(t) => stack.push(*t),
+                    Inst::Split(a, b) => {
+                        stack.push(*a);
+                        stack.push(*b);
+                    }
+                    Inst::Fail => {}
+                    Inst::Char(_) | Inst::Any | Inst::Class(_) | Inst::ClassSet { .. }
+                        if one_unit(inst, flags) =>
+                    {
+                        consumers.push(pc);
+                    }
+                    _ => break 'walk,
+                }
+            }
+            if consumers.is_empty() || consumers.len() > MAX_ATOMS {
+                break;
+            }
+            pos.push(union_pos(prog, &consumers, flags));
+            frontier.clear();
+            frontier.extend(consumers.iter().map(|&pc| pc + 1));
+        }
+        let mut probes: Vec<(u16, Probe)> = pos
+            .iter()
+            .enumerate()
+            .filter_map(|(at, p)| match *p {
+                Pos::Units(x, y) => {
+                    let rank = if x == y {
+                        commonness(x)
+                    } else {
+                        commonness(x) + commonness(y)
+                    };
+                    Some((rank, Probe { at, x, y }))
+                }
+                Pos::Set { .. } => None,
+            })
+            .collect();
+        probes.sort_by_key(|&(rank, p)| (rank, p.at));
+        let (_, a) = *probes.first()?;
+        let b = probes.get(1).map_or(a, |&(_, p)| p);
+        if pos.len() == 1 && a.x == a.y {
+            return None;
+        }
+        Some(Prefix { pos, a, b })
+    }
+
+    /// The number of units the opening spans.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.pos.len()
+    }
+
+    /// Whether the units from `p` on hold the whole opening (`prog` and
+    /// `flags` as the prefix was built from).
+    #[inline]
+    fn holds<T: Unit>(&self, units: &[T], p: usize, prog: &[Inst], flags: Flags) -> bool {
+        let Some(window) = units.get(p..p + self.pos.len()) else {
+            return false;
+        };
+        window
+            .iter()
+            .zip(&self.pos)
+            .all(|(u, pos)| pos.has(u.u(), prog, flags))
+    }
+
+    /// The first offset in `from..end` where `units` hold the whole opening
+    /// (`prog` and `flags` as the prefix was built from), or `None`. No
+    /// offset is skipped from which the program could match (see
+    /// [`build`](Self::build)).
+    pub(crate) fn find<T: Unit>(
+        &self,
+        units: &[T],
+        from: usize,
+        end: usize,
+        prog: &[Inst],
+        flags: Flags,
+    ) -> Option<usize> {
+        let n = self.pos.len();
+        // One past the last offset the whole opening fits after.
+        let stop = end.min(units.len().checked_sub(n)? + 1);
+        let (a, b) = (self.a, self.b);
+        let mut p = from;
+        while p + BLOCK <= stop {
+            // `p + BLOCK - 1 + at < units.len()` for both probes, as
+            // `p + BLOCK <= stop <= units.len() - n + 1` and `at < n`.
+            let wa = &units[p + a.at..p + a.at + BLOCK];
+            let wb = &units[p + b.at..p + b.at + BLOCK];
+            let mut hits = 0u32;
+            for (i, (x, y)) in wa.iter().zip(wb).enumerate() {
+                hits |= u32::from(a.hits(x.u()) & b.hits(y.u())) << i;
+            }
+            while hits != 0 {
+                let q = p + hits.trailing_zeros() as usize;
+                if self.holds(units, q, prog, flags) {
+                    return Some(q);
+                }
+                hits &= hits - 1;
+            }
+            p += BLOCK;
+        }
+        while p < stop {
+            if a.hits(units[p + a.at].u())
+                && b.hits(units[p + b.at].u())
+                && self.holds(units, p, prog, flags)
+            {
+                return Some(p);
+            }
+            p += 1;
+        }
+        None
+    }
+}

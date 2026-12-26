@@ -1419,3 +1419,211 @@ fn capture_clear_side_stack_is_bounded() {
     assert_eq!(c.group(2), Some((3, 4)));
     assert_eq!(c.group(1), None);
 }
+
+/// Every way of finding matches the scans offer — one find from each start
+/// (plain and sticky), a `u8` subject when it is ASCII, and a global scan —
+/// over `subject`, for comparing two builds of one pattern.
+fn all_finds(r: &Regex, ry: &Regex, subject: &[u16]) -> alloc::vec::Vec<alloc::string::String> {
+    let mut out = alloc::vec::Vec::new();
+    for start in 0..=subject.len() {
+        out.push(format!("{start}: {:?}", r.captures_in_u16(subject, start)));
+        out.push(format!(
+            "{start}y: {:?}",
+            ry.captures_in_u16(subject, start)
+        ));
+    }
+    if let Some(bytes) = subject
+        .iter()
+        .map(|&u| u8::try_from(u).ok().filter(u8::is_ascii))
+        .collect::<Option<alloc::vec::Vec<u8>>>()
+    {
+        for start in 0..=bytes.len() {
+            out.push(format!("{start}b: {:?}", r.captures_in_u16(&bytes, start)));
+        }
+    }
+    let mut all = alloc::vec::Vec::new();
+    r.global_scan_into(subject, 0, r.flags().unicode, &mut all);
+    out.push(format!("global: {all:?}"));
+    out
+}
+
+/// The opening scan (`prefix`) finds exactly what the matcher alone finds,
+/// through both the linear matcher and the VM, under `i`, `u`, `y` and `m`
+/// and next to assertions and lookaround — including openings that straddle
+/// the scan's sixteen-offset blocks and end the subject.
+#[test]
+fn prefix_scan_agrees_with_the_matcher() {
+    for (pat, flags, opening) in [
+        ("ab[cg]x", "", Some(4)),
+        ("ab[cg]x", "i", Some(4)),
+        ("ab[cg]x", "u", Some(4)),
+        ("ab[cg]x", "iu", None),
+        ("abc", "", Some(3)),
+        ("abc", "y", Some(3)),
+        ("w(or)d", "g", Some(4)),
+        (r"\bfoo\d+", "", Some(4)),
+        (r"foo\b", "", Some(3)),
+        ("^ab[cg]", "m", Some(3)),
+        ("^ab[cg]", "", Some(3)),
+        ("(?<=x)ab[cg]", "", Some(3)),
+        ("(?<!x)ab[cg]", "", Some(3)),
+        ("(?=ab)a.[cg]", "", Some(3)),
+        ("a(?!bc)b.", "", Some(3)),
+        ("k[a-z]x", "i", Some(3)),
+        ("s.", "i", Some(2)),
+        ("x", "i", Some(1)),
+        ("x", "", None),
+        ("\u{e9}t\u{e9}", "", Some(3)),
+        ("\u{e9}t\u{e9}", "i", Some(3)),
+        ("\u{2603}[ab]", "", Some(2)),
+        ("\u{2603}[ab]", "u", Some(2)),
+        ("a\u{1F600}b", "", Some(4)),
+        ("a\u{1F600}b", "u", None),
+        ("a.b", "u", None),
+        (r"a[^x]b", "u", None),
+        (r"ab\s\d", "u", Some(4)),
+        ("ab(c|d)+x", "", Some(4)),
+        ("ab(?:c|g)x", "", Some(4)),
+        ("(a)b\\1", "", Some(2)),
+        ("ab*", "", None),
+        ("(?i:a)b", "", None),
+        ("a(?i:b)", "", None),
+        ("ab|cd", "", Some(2)),
+        ("[ab]c", "", Some(2)),
+        ("(?:foo|bar)\\d", "", Some(4)),
+        ("(?:abc|ab)x", "", Some(3)),
+        ("a(?:bc|b)", "", Some(2)),
+        ("(?:x+|ab)c", "", Some(2)),
+        ("(?:ab)+x", "", Some(3)),
+        ("(?:ab){2,3}", "", Some(4)),
+        ("ab[cg]{2}", "y", Some(4)),
+        ("a(?:b|\\b)c", "", Some(2)),
+    ] {
+        let fast = re(pat, flags);
+        assert_eq!(fast.prefix_len(), opening, "/{pat}/{flags}");
+        let flags_y = if flags.contains('y') {
+            flags.to_string()
+        } else {
+            format!("{flags}y")
+        };
+        let fast_y = re(pat, &flags_y);
+        let plain = re(pat, flags).without_prefix();
+        let plain_y = re(pat, &flags_y).without_prefix();
+        let vm = re(pat, flags).without_linear();
+        let vm_y = re(pat, &flags_y).without_linear();
+        let mut long = "zzab abc abg abgx Abgx ABCX ".repeat(3);
+        long.push_str("abcx");
+        for subject in [
+            "",
+            "abcx",
+            "abc",
+            "xabcx abgx",
+            "ABgX aBcx",
+            "wordword word",
+            " foo12 foo3 xfoo4",
+            "foo food foo",
+            "ab\nabc\nxabg\nabg",
+            "\u{e9}t\u{e9} \u{c9}T\u{c9} \u{e9}t",
+            "\u{2603}a \u{2603}\u{2603}b",
+            "a\u{1F600}b \u{1F600}ab a\u{E000}b",
+            "\u{E000}\u{E001}ab\u{E001}c",
+            "kAx \u{212A}ax KZX",
+            "\u{17F}s Sa",
+            "ab 1ab\t2",
+            "abccx abgx abx",
+            "aba bab abab",
+            long.as_str(),
+        ] {
+            // (U+E000 and U+E001 stand for a lone lead and a lone trail.)
+            let units: alloc::vec::Vec<u16> = subject
+                .encode_utf16()
+                .map(|u| match u {
+                    0xE000 => 0xD83D,
+                    0xE001 => 0xDE00,
+                    u => u,
+                })
+                .collect();
+            let want = all_finds(&plain, &plain_y, &units);
+            assert_eq!(
+                all_finds(&fast, &fast_y, &units),
+                want,
+                "/{pat}/{flags} on {subject:?}"
+            );
+            assert_eq!(
+                all_finds(&vm, &vm_y, &units),
+                want,
+                "VM /{pat}/{flags} on {subject:?}"
+            );
+        }
+    }
+}
+
+/// Random subjects over a small alphabet (ASCII letters in both cases, a
+/// folding pair outside ASCII, a lone and a paired surrogate) against
+/// random openings: the scan never disagrees with the matcher alone.
+#[test]
+fn prefix_scan_agrees_on_random_subjects() {
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let alphabet: [u16; 12] = [
+        0x61, 0x62, 0x63, 0x41, 0x42, 0x20, 0x6B, 0x212A, 0xD83D, 0xDE00, 0xE9, 0xC9,
+    ];
+    let atoms = [
+        "a",
+        "b",
+        "c",
+        "[ab]",
+        "[bc]",
+        ".",
+        "\\w",
+        "\\s",
+        "k",
+        "\u{e9}",
+        "[^a]",
+        "B",
+        "(?:ab|c)",
+        "(a|b)+",
+        "c?",
+        "(?<=a)",
+        "\\b",
+        "(?:ka){2}",
+    ];
+    for _ in 0..1000 {
+        let n = 1 + (next() % 4) as usize;
+        let mut pat = alloc::string::String::new();
+        for _ in 0..n {
+            pat.push_str(atoms[(next() % atoms.len() as u64) as usize]);
+        }
+        if next() % 3 == 0 {
+            pat.push('+');
+        }
+        let flags = ["", "i", "u", "g", "iy", "m"][(next() % 6) as usize];
+        let Ok(fast) = Regex::new(&pat, flags) else {
+            continue;
+        };
+        let flags_y = if flags.contains('y') {
+            flags.to_string()
+        } else {
+            format!("{flags}y")
+        };
+        let fast_y = re(&pat, &flags_y);
+        let plain = re(&pat, flags).without_prefix().without_linear();
+        let plain_y = re(&pat, &flags_y).without_prefix().without_linear();
+        for _ in 0..4 {
+            let len = (next() % 70) as usize;
+            let units: alloc::vec::Vec<u16> = (0..len)
+                .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
+                .collect();
+            assert_eq!(
+                all_finds(&fast, &fast_y, &units),
+                all_finds(&plain, &plain_y, &units),
+                "/{pat}/{flags} on {units:x?}"
+            );
+        }
+    }
+}

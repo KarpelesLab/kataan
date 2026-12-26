@@ -51,6 +51,7 @@ mod compile;
 mod fold_data;
 mod linear;
 mod parser;
+mod prefix;
 mod props;
 mod props_data;
 mod props_emoji;
@@ -200,6 +201,10 @@ pub struct Regex {
     /// The program as a straight step sequence, when it is one (see
     /// [`linear`]): the same matches as `prog`, without the recursive VM.
     linear: Option<linear::Linear>,
+    /// The sets of units the first units of every match are in, when a
+    /// scan for them rules out more offsets than the one-unit filters do
+    /// (see [`prefix`]).
+    prefix: Option<prefix::Prefix>,
     /// The code units a match must be preceded by, when the program begins
     /// with a positive lookbehind of a plain literal (see
     /// [`program_lookbehind_literal`]).
@@ -391,6 +396,7 @@ impl Regex {
             tail_run: program_tail_run(&prog, flags),
             tail_latin1: core::cell::OnceCell::new(),
             linear: linear::Linear::build(&prog, flags, 2 * (group_count + 1)),
+            prefix: prefix::Prefix::build(&prog, flags),
             prog,
             scalar_prog: core::cell::OnceCell::new(),
             atom_latin1: core::cell::OnceCell::new(),
@@ -463,6 +469,19 @@ impl Regex {
         self.linear = None;
         self.tail_run = None;
         self
+    }
+
+    /// This regex without its opening scan (to check the scan).
+    #[cfg(test)]
+    pub(crate) fn without_prefix(mut self) -> Self {
+        self.prefix = None;
+        self
+    }
+
+    /// The number of units of the opening the scan looks for, if any.
+    #[cfg(test)]
+    pub(crate) fn prefix_len(&self) -> Option<usize> {
+        self.prefix.as_ref().map(prefix::Prefix::len)
     }
 
     /// The number of capturing groups (excluding group 0).
@@ -784,7 +803,17 @@ impl Regex {
             };
             let steps = core::cell::Cell::new(0);
             if lin
-                .find(&self.prog, units, start, last, flags, saves, &steps, budget)
+                .find(
+                    &self.prog,
+                    units,
+                    start,
+                    last,
+                    flags,
+                    self.prefix.as_ref(),
+                    saves,
+                    &steps,
+                    budget,
+                )
                 .is_none()
             {
                 return;
@@ -892,6 +921,14 @@ impl Regex {
         })
     }
 
+    /// The program's opening ([`prefix`]) when `prog` is the program it was
+    /// built from and `flags` read its atoms as they were built with.
+    fn prefix_for(&self, prog: &[vm::Inst], flags: Flags) -> Option<&prefix::Prefix> {
+        self.prefix
+            .as_ref()
+            .filter(|_| core::ptr::eq(prog, self.prog.as_slice()) && flags_same(flags, self.flags))
+    }
+
     /// The scan behind [`scan_counted`](Self::scan_counted): on a match, appends
     /// its spans to `out` and returns `true`.
     fn scan_into<T: Unit>(
@@ -965,7 +1002,17 @@ impl Regex {
                 &mut heap
             };
             if lin
-                .find(prog, units, start, last, flags, saves, steps, budget)
+                .find(
+                    prog,
+                    units,
+                    start,
+                    last,
+                    flags,
+                    self.prefix_for(prog, flags),
+                    saves,
+                    steps,
+                    budget,
+                )
                 .is_none()
             {
                 return false;
@@ -1011,14 +1058,31 @@ impl Regex {
         // 10 MB subject went from one O(1) attempt to a full scan per call —
         // 4000 calls, 19 ms to 13 s.
         let candidate_end = |units: &[u16]| last.saturating_add(1).min(units.len());
+        let opening = self.prefix_for(prog, flags);
         let mut s = start;
         while s <= last {
-            // Only a position right after the lookbehind's literal can start
-            // a match: the next occurrence of the literal ending at or past
-            // `s` names the next candidate.
-            if let Some(lit) = &self.lb_literal
+            if let Some(pf) = opening {
+                // Only an offset where the subject holds the whole opening
+                // (and, after a lookbehind literal, ends that literal).
+                let Some(k) = pf.find(units, s, candidate_end(units), prog, flags) else {
+                    return false;
+                };
+                s = k;
+                if (flags.unicode && !is_char_boundary(units, s))
+                    || self
+                        .lb_literal
+                        .as_ref()
+                        .is_some_and(|lit| s < lit.len() || units[s - lit.len()..s] != lit[..])
+                {
+                    s += 1;
+                    continue;
+                }
+            } else if let Some(lit) = &self.lb_literal
                 && core::ptr::eq(prog, self.prog.as_slice())
             {
+                // Only a position right after the lookbehind's literal can
+                // start a match: the next occurrence of the literal ending at
+                // or past `s` names the next candidate.
                 let n = lit.len();
                 let end = candidate_end(units);
                 let mut from = s.saturating_sub(n);
