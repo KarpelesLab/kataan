@@ -3349,6 +3349,7 @@ pub(crate) use dataview_fast::{DvAccess, dataview_fast, dv_access_any, dv_access
 #[cfg(all(feature = "module", feature = "std"))]
 pub mod module;
 mod native_dispatch;
+pub(crate) mod native_entry;
 mod object;
 pub(crate) mod promise;
 #[cfg(feature = "std")]
@@ -10739,23 +10740,21 @@ impl crate::nbvm::VmHost for Interp {
         // A method of the running realm has no realm to enter, and the
         // general call would reach this same dispatch through its by-id
         // chain.
+        // (The method by its cell's entry code: one read of the cell.)
         if self.running_realm_settled()
-            && method
-                .as_handle()
-                .is_some_and(|m| self.realm.is_running_realm_fn(Handle::from_raw(m)))
-            && let Some(name) = method
-                .as_handle()
-                .and_then(|m| self.realm.bound_native_at(Handle::from_raw(m)))
+            && let Some(m) = method.as_handle().map(Handle::from_raw)
+            && self.realm.is_running_realm_fn(m)
+            && let Some(rx) = self
+                .realm
+                .bound_entry_at(m)
                 .filter(|&(id, _)| id == N_REGEXP_PROTO_FN)
-                .and_then(|(_, target)| {
-                    regexp::regexp_method_name(self.realm.string_leaf_bytes(target)?)
-                })
+                .and_then(|(_, e)| native_entry::RxMethod::of_entry(e))
         {
             // (Dispatched without a numbered call of its own: not vouched,
             // so the user code it runs — a host `exec`, a replacer, a
             // coercion — never collects with its matches unrooted.)
             return self
-                .regexp_proto_dispatch(name, this, args)
+                .regexp_proto_dispatch(Some(rx), this, args)
                 .map_err(exec_to_host);
         }
         self.realm.host_roots.vouch();

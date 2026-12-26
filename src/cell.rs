@@ -584,6 +584,14 @@ pub enum Cell {
         id: u16,
         /// The bound receiver (e.g. the promise to settle).
         target: Handle,
+        /// For a built-in method of a family that shares one `id` and is
+        /// told apart by its name string `target` (`RegExp.prototype.exec`,
+        /// `String.prototype.slice`, …): the method's entry code in that
+        /// family (`nbexec::native_entry`), which selects its implementation
+        /// with no string matching. `0` for none. Derived from `id` and
+        /// `target` when the cell is made or its target set, never stored
+        /// apart from them.
+        entry: u16,
     },
     /// A `Promise` (its settlement state, mutated through the heap's
     /// write-barriered `get_mut`).
@@ -1928,9 +1936,10 @@ impl Cell {
                 captures: captures.clone(),
             },
             Cell::Native(id) => Cell::Native(*id),
-            Cell::BoundNative { id, target } => Cell::BoundNative {
+            Cell::BoundNative { id, target, entry } => Cell::BoundNative {
                 id: *id,
                 target: *target,
+                entry: *entry,
             },
             Cell::Date(ms) => Cell::Date(*ms),
             Cell::TemporalData(d) => Cell::TemporalData(alloc::rc::Rc::clone(d)),
@@ -2131,7 +2140,18 @@ impl Cell {
     #[must_use]
     pub fn as_bound_native(&self) -> Option<(u16, Handle)> {
         match self {
-            Cell::BoundNative { id, target } => Some((*id, *target)),
+            Cell::BoundNative { id, target, .. } => Some((*id, *target)),
+            _ => None,
+        }
+    }
+
+    /// The `(id, entry)` if this cell is a bound native function (see the
+    /// `entry` of [`Cell::BoundNative`]).
+    #[must_use]
+    #[inline]
+    pub fn as_bound_entry(&self) -> Option<(u16, u16)> {
+        match self {
+            Cell::BoundNative { id, entry, .. } => Some((*id, *entry)),
             _ => None,
         }
     }

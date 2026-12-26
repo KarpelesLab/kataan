@@ -7158,9 +7158,26 @@ impl Realm {
         self.heap.get(handle)?.as_bound_native()
     }
 
+    /// The `(id, entry)` of a bound native at `handle`: its family id and
+    /// its method's entry code there (`crate::nbexec::native_entry`; `0`
+    /// for none), read with no look at its target.
+    #[must_use]
+    #[inline]
+    pub(crate) fn bound_entry_at(&self, handle: Handle) -> Option<(u16, u16)> {
+        self.heap.get(handle)?.as_bound_entry()
+    }
+
+    /// The entry code of a bound native `id` bound to `target`
+    /// (`crate::nbexec::native_entry::entry_of`).
+    #[inline]
+    pub(crate) fn bound_entry_of(&self, id: u16, target: Handle) -> u16 {
+        crate::nbexec::native_entry::entry_of(id, || self.string_leaf_bytes(target))
+    }
+
     /// Allocates a bound native function (e.g. a promise resolve/reject).
     pub fn new_bound_native(&mut self, id: u16, target: Handle) -> Handle {
-        self.heap.alloc(Cell::BoundNative { id, target })
+        let entry = self.bound_entry_of(id, target);
+        self.heap.alloc(Cell::BoundNative { id, target, entry })
     }
 
     /// Allocates a `Date` from a millisecond timestamp.

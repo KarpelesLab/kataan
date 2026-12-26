@@ -253,8 +253,12 @@ impl Realm {
 
     /// Rebinds the target of the bound native `h`.
     pub(crate) fn snap_set_bound_target(&mut self, h: Handle, new_target: Handle) {
-        if let Some(Cell::BoundNative { target, .. }) = self.heap.get_mut(h) {
+        let code = self
+            .bound_entry_at(h)
+            .map_or(0, |(id, _)| self.bound_entry_of(id, new_target));
+        if let Some(Cell::BoundNative { target, entry, .. }) = self.heap.get_mut(h) {
             *target = new_target;
+            *entry = code;
         }
         self.write_barrier(h, NanBox::handle(new_target.to_raw()));
     }

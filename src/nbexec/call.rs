@@ -577,6 +577,14 @@ impl Interp {
             return Err(ExecError::Throw(self.make_error(N_TYPE_ERROR, Some(m))));
         };
         let handle = Handle::from_raw(raw);
+        // A `RegExp.prototype` method, by its cell's entry code
+        // (`native_entry`): its dispatch straight away, which none of the
+        // cases below but its own would take for a bound native.
+        if let Some((N_REGEXP_PROTO_FN, e)) = self.realm.bound_entry_at(handle)
+            && let Some(method) = super::native_entry::RxMethod::of_entry(e)
+        {
+            return self.regexp_proto_dispatch(Some(method), this_val, args);
+        }
         // A dynamically-registered host function (`register_fn`, ROADMAP §4.0):
         // invoke its Rust closure through the host boundary. (Its cell is of
         // none of the kinds tested below, so it is taken first.)
@@ -994,13 +1002,13 @@ impl Interp {
             // A first-class `RegExp.prototype.<method>` (`exec`/`test`/`compile`/
             // `toString` or a `@@match`/… symbol method): brand-validation is per
             // method inside the dispatcher.
+            // (By the cell's entry code, with no look at its name.)
             if id == N_REGEXP_PROTO_FN {
-                let name = self
+                let method = self
                     .realm
-                    .string_leaf_bytes(target)
-                    .and_then(super::regexp::regexp_method_name)
-                    .unwrap_or("");
-                return self.regexp_proto_dispatch(name, this_val, args);
+                    .bound_entry_at(handle)
+                    .and_then(|(_, e)| super::native_entry::RxMethod::of_entry(e));
+                return self.regexp_proto_dispatch(method, this_val, args);
             }
             // A `get RegExp.prototype.<accessor>` getter (source/flags/flag getters).
             if id == N_REGEXP_ACCESSOR {

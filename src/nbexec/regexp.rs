@@ -1,3 +1,4 @@
+use super::native_entry::RxMethod;
 use super::*;
 
 #[cfg(feature = "regex")]
@@ -562,18 +563,23 @@ impl Interp {
     }
 
     /// Dispatch for a first-class `RegExp.prototype.<method>` (id
-    /// [`N_REGEXP_PROTO_FN`]). `name` is the method name (`exec`/`test`/`compile`/
-    /// `toString`) or a well-known symbol name (`match`/`matchAll`/`replace`/
-    /// `search`/`split`). `this_val` is the call's `this`.
+    /// [`N_REGEXP_PROTO_FN`]), by the method its cell's entry code names
+    /// (`native_entry::RxMethod`): `exec`/`test`/`compile`/`toString`, or a
+    /// well-known symbol method (`match`/`matchAll`/`replace`/`search`/
+    /// `split`); `None` (no such entry) returns `undefined`. `this_val` is
+    /// the call's `this`.
     pub(crate) fn regexp_proto_dispatch(
         &mut self,
-        name: &str,
+        method: Option<RxMethod>,
         this_val: NanBox,
         args: &[NanBox],
     ) -> Result<NanBox, ExecError> {
         let arg = |i: usize| args.get(i).copied().unwrap_or(NanBox::undefined());
-        match name {
-            "exec" => {
+        let Some(method) = method else {
+            return Ok(NanBox::undefined());
+        };
+        match method {
+            RxMethod::Exec => {
                 let Some(h) = self.this_regexp(this_val) else {
                     return Err(
                         self.type_error("RegExp.prototype.exec called on a non-RegExp object")
@@ -594,7 +600,7 @@ impl Interp {
                     Err(ExecError::Unsupported("RegExp needs the regex feature"))
                 }
             }
-            "test" => {
+            RxMethod::Test => {
                 if this_val.as_handle().map(Handle::from_raw).is_none() {
                     return Err(self.type_error("RegExp.prototype.test called on a non-object"));
                 }
@@ -629,8 +635,8 @@ impl Interp {
                 let r = self.regexp_exec_outcome(this_val, str_v)?;
                 Ok(NanBox::boolean(!matches!(r, ExecOutcome::Null)))
             }
-            "compile" => self.regexp_compile(this_val, arg(0), arg(1)),
-            "toString" => {
+            RxMethod::Compile => self.regexp_compile(this_val, arg(0), arg(1)),
+            RxMethod::ToString => {
                 // Step 1 is `If R is not an Object, throw a TypeError`. A string or
                 // symbol primitive is also a heap handle in this engine, so
                 // `as_handle` alone would let `RegExp.prototype.toString.call("")`
@@ -656,12 +662,11 @@ impl Interp {
                 out.extend_from_slice(fl_s.as_bytes());
                 Ok(self.new_str_bytes(out))
             }
-            "match" => self.regexp_symbol_match(this_val, arg(0)),
-            "matchAll" => self.regexp_symbol_match_all(this_val, arg(0)),
-            "replace" => self.regexp_symbol_replace(this_val, arg(0), arg(1)),
-            "search" => self.regexp_symbol_search(this_val, arg(0)),
-            "split" => self.regexp_symbol_split(this_val, arg(0), arg(1)),
-            _ => Ok(NanBox::undefined()),
+            RxMethod::Match => self.regexp_symbol_match(this_val, arg(0)),
+            RxMethod::MatchAll => self.regexp_symbol_match_all(this_val, arg(0)),
+            RxMethod::Replace => self.regexp_symbol_replace(this_val, arg(0), arg(1)),
+            RxMethod::Search => self.regexp_symbol_search(this_val, arg(0)),
+            RxMethod::Split => self.regexp_symbol_split(this_val, arg(0), arg(1)),
         }
     }
 
@@ -2772,23 +2777,6 @@ fn units_range(units: &[u16], st: usize, en: usize) -> &[u16] {
     let st = st.min(units.len());
     let en = en.min(units.len()).max(st);
     &units[st..en]
-}
-
-/// The `RegExp.prototype` method a [`N_REGEXP_PROTO_FN`] bound native names
-/// (its target string's bytes), as the static name its dispatch matches.
-pub(crate) fn regexp_method_name(name: &[u8]) -> Option<&'static str> {
-    Some(match name {
-        b"exec" => "exec",
-        b"test" => "test",
-        b"compile" => "compile",
-        b"toString" => "toString",
-        b"match" => "match",
-        b"matchAll" => "matchAll",
-        b"replace" => "replace",
-        b"search" => "search",
-        b"split" => "split",
-        _ => return None,
-    })
 }
 
 /// The message of the `SyntaxError` for the invalid `/pattern/flags`, as
