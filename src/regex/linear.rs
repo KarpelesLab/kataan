@@ -140,6 +140,11 @@ pub(crate) struct Linear {
     /// can ever give back what it took (see [`det_steps`]): each attempt is
     /// then one pass, with no choice stack.
     det: Option<Vec<Det>>,
+    /// When the one branch is a plain literal (exact units, with capture
+    /// boundaries among them and nothing else): its length, and each
+    /// boundary's slot and offset in it. Where the opening's scan has
+    /// matched every unit of it, that is the match.
+    literal: Option<(usize, Vec<(usize, usize)>)>,
 }
 
 /// A step of a choice-free sequence ([`Linear::det`]).
@@ -567,8 +572,31 @@ impl Linear {
             [only] => det_steps(only, &sets, prog, flags),
             _ => None,
         };
+        let literal = match branches.as_slice() {
+            [only] => {
+                let mut len = 0usize;
+                let mut at = Vec::new();
+                only.iter()
+                    .try_for_each(|st| match *st {
+                        Step::Save(n) => {
+                            at.push((n, len));
+                            Some(())
+                        }
+                        Step::Unit(_) => {
+                            len += 1;
+                            Some(())
+                        }
+                        Step::Match => Some(()),
+                        _ => None,
+                    })
+                    .filter(|()| len > 0)
+                    .map(|()| (len, at))
+            }
+            _ => None,
+        };
         Some(Linear {
             det,
+            literal,
             branches,
             sets,
             reps,
@@ -606,6 +634,18 @@ impl Linear {
         steps_used: &Cell<u64>,
         budget: u64,
     ) -> Option<()> {
+        let ctx = Run {
+            prog,
+            units,
+            flags,
+            prefix,
+            steps_used,
+            budget,
+        };
+        // A choice-free attempt takes no choice stack.
+        if !flags.unicode && self.det.is_some() {
+            return self.find_on::<false, T>(&ctx, start, last, saves, &mut []);
+        }
         // Sized to the pattern: a typical one has a choice point or two, and
         // clearing the full stack array cost more than the attempt.
         let mut tiny;
@@ -620,14 +660,6 @@ impl Linear {
         } else {
             big = alloc::vec![Choice::default(); self.reps];
             &mut big
-        };
-        let ctx = Run {
-            prog,
-            units,
-            flags,
-            prefix,
-            steps_used,
-            budget,
         };
         if flags.unicode {
             self.find_on::<true, T>(&ctx, start, last, saves, stack)
@@ -689,6 +721,17 @@ impl Linear {
             {
                 s += 1;
                 continue;
+            }
+            // A plain literal the scan has matched unit for unit: the match,
+            // its capture boundaries at their offsets.
+            if let Some((n, at)) = &self.literal
+                && ctx.prefix.and_then(Prefix::literal_len) == Some(*n)
+            {
+                saves.fill(usize::MAX);
+                for &(slot, off) in at {
+                    saves[slot] = s + off;
+                }
+                return Some(());
             }
             for steps in &self.branches {
                 match self.run_on::<U, T>(ctx, steps, s, saves, stack) {

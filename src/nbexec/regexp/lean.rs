@@ -365,6 +365,12 @@ impl Interp {
         let mut units = core::mem::take(&mut self.lean_units);
         units.clear();
         utf16_units_into(self.realm.string_leaf_bytes(h)?, &mut units);
+        // A long subject's buffer would not be kept for the next operation
+        // (see `lean_subject_done`): remember it instead, so that one on the
+        // same string (a `test` in a loop) need not convert it again.
+        if units.len() > 4096 {
+            return Some(Subject::Memo(self.lean_subject_rc(o, units)));
+        }
         Some(Subject::Scratch(units))
     }
 
@@ -949,19 +955,30 @@ enum LeanReplace {
     Plan(usize),
 }
 
-/// Each match's whole text (the first of every `stride` spans) as a new
-/// string.
-fn match_strings<T: SubjectUnits>(
+/// Each match's whole text (the first of every `stride` spans) as a
+/// string: a new one, or the previous match's when the text is the same
+/// (a string value has no identity to tell two equal ones apart, and every
+/// match of a literal pattern has the same text).
+fn match_strings<T: SubjectUnits + PartialEq>(
     realm: &mut Realm,
     units: &[T],
     spans: &[Option<(usize, usize)>],
     stride: usize,
 ) -> Vec<NanBox> {
+    let mut prev: Option<(&[T], NanBox)> = None;
     spans
         .chunks(stride)
         .map(|g| {
             let (a, b) = g[0].unwrap_or_default();
-            NanBox::handle(T::string(realm, &units[a..b]).to_raw())
+            let text = &units[a..b];
+            if let Some((t, v)) = prev
+                && t == text
+            {
+                return v;
+            }
+            let v = NanBox::handle(T::string(realm, text).to_raw());
+            prev = Some((text, v));
+            v
         })
         .collect()
 }

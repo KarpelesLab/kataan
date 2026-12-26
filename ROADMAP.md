@@ -5609,44 +5609,41 @@ without speculation for a region that keeps leaving (it is turned off
 instead: a recompile needs the aarch64 body's tier-up path,
 `nbvm::jit_tier`'s, to carry the region's veto into the next compile).
 
-### 5.2 Regex throughput — **the algorithmic gaps are closed**
+### 5.2 Regex throughput
 
-Four O(subject) costs on matches that should be O(1) are fixed: the scan retried
-every offset for a `^`-anchored pattern (ad422b64), the subject was transcoded to
-`Vec<u16>` per call in both tiers (954252dc), offsets that cannot start a match
-were not skipped (ea252b82), and every attempt allocated three working vectors
-(563db978). Against node on a 10 MB subject:
+The O(subject) costs on matches that should be O(1) are fixed (an anchored
+scan retrying every offset, a per-call transcode, unfiltered start offsets,
+per-attempt allocations). Candidate starts are found by the units a match
+opens with (`regex/prefix.rs`): for each of its first (up to 16) units the
+union of what every atom that can consume there accepts, through
+alternations and a loop's first iteration; the two positions whose units are
+rarest are tested a 64-bit word of units at a time and the whole opening only
+where both hold. A `for-of` over `matchAll` steps without iterator result
+objects, and a global `match` shares one string between equal matches.
 
-| | node | before | now |
-| --- | --- | --- | --- |
-| 4000 anchored `test` | 3 ms | >120 s | 19 ms |
-| 20 unanchored scans | 37 ms | 3306 ms | 37 ms |
+Against node 22, release build, best of 5-8 runs on a loaded shared machine
+(the instruction counts, from callgrind, are the steadier measure; whole
+process, ~6M of it start-up):
 
-What remains is **constant-factor**, not algorithmic — `split`, global `replace`
-and an `exec` loop are all linear in subject length, just 12–78× slower per unit
-of work (600 KB: split 7 ms vs 565 ms, replace 16 ms vs 201 ms, exec loop 5 ms vs
-185 ms). That is match-object construction, string allocation and interpreter
-dispatch, so it belongs to §5.1 and the JIT rather than here.
+| | kataan before | kataan now | node | instructions |
+| --- | --- | --- | --- | --- |
+| `s.split(/\s+/)`, `s = "word ".repeat(120000)` | 11 ms | 11-13 ms | 10-15 ms | |
+| `s.replace(/o/g, '0')` | 1 ms | 1 ms | 11-14 ms | |
+| `exec` loop `/w(or)d/g`, summing `m[1].length` | 27 ms | 26 ms | 6-23 ms | 535M -> 529M |
+| `for (const x of s.matchAll(/(\w)\w*/g))` | 37 ms | 30 ms | 6-10 ms | 711M -> 540M |
+| `/abc/.test(t)` x 20, `t = "abd abe abf ".repeat(100000)` | 20 ms | 3 ms | 28-37 ms | 594M -> 69M |
+| `/ab[cg]x/.test(t)` x 20 | 55 ms | 3 ms | 6-13 ms | 1,602M -> 70M |
+| `t.match(/abf/g)` | 8 ms | 4 ms | 4-6 ms | 114M -> 71M |
 
-**The start filter now covers classes** (`StartSet`, a 256-bit Latin-1 map
-unioned over the first-consuming instruction on every path, with membership
-taken from the matcher's own `single_consume_matches` so the two cannot
-disagree). On a 1 MB subject with no match, 200 scans: `/[0-9]+/` 2393 ms → 74
-ms, `/\s+/` 2455 ms → 73 ms, `/[xyz]q/` 2475 ms → 72 ms, against node's 78/70/36
-— parity on the first two.
-
-It is worth being precise about what that did *not* fix, because the obvious
-benchmark misleads: `"word ".repeat(120_000).split(/\s+/)` is unchanged at ~2.3 s
-against node's 27 ms. There a match starts every fifth offset, so the filter can
-only skip 4 in 5, and the cost is ~19 µs *per match* — match-object
-construction, capture allocation and interpreter dispatch. The start filter
-helps sparse matches; dense-match throughput is §5.1.
-
-One contained piece of matcher headroom is left:
-
-- **Widen the filter to a literal prefix.** Matching `abc` at an offset whose
-  next two units cannot continue it still starts the matcher; a short memcmp
-  first would cut that.
+What is left is the dense `exec` / `matchAll` loop, and it is per match, not
+the matcher: of ~4,400 instructions per `exec` the scan is ~540. The rest is
+the native call from compiled code (~750), the result (an array plus an
+auxiliary object for `index`/`input`/`groups`, ~530, and its strings, ~430),
+`m[1]` on that array (~670: the element read checks the auxiliary object for
+the boxed-primitive markers by name) and the collections the allocations
+bring (~390); in `matchAll`, `x.index` misses the property cache on such an
+array the same way (~480 a read). Those belong to the array/object layer and
+§5.1.
 
 ---
 

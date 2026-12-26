@@ -1627,3 +1627,47 @@ fn prefix_scan_agrees_on_random_subjects() {
         }
     }
 }
+
+/// The opening's word-at-a-time probe test flags every lane holding a probe
+/// unit, whatever its neighbours: subjects packed with units one bit away
+/// from the probes (the lanes a borrow can disturb), on both subject
+/// widths, find exactly what the matcher alone finds.
+#[test]
+fn prefix_scan_word_lanes() {
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let ascii: [u16; 7] = [0x60, 0x61, 0x62, 0x63, 0x41, 0x40, 0x00];
+    let wide: [u16; 6] = [0x60, 0x61, 0x62, 0x160, 0x161, 0x0161 ^ 0x100];
+    for (pat, flags) in [
+        ("ab", ""),
+        ("abc", ""),
+        ("a[bc]", ""),
+        ("ab", "i"),
+        ("`a", ""),
+        ("\u{161}a", ""),
+        ("\u{161}a", "i"),
+        ("a\u{160}", "g"),
+    ] {
+        let fast = re(pat, flags);
+        let fast_y = re(pat, &format!("{flags}y"));
+        let plain = re(pat, flags).without_prefix();
+        let plain_y = re(pat, &format!("{flags}y")).without_prefix();
+        for round in 0..300 {
+            let alphabet: &[u16] = if round % 2 == 0 { &ascii } else { &wide };
+            let len = (next() % 40) as usize;
+            let units: alloc::vec::Vec<u16> = (0..len)
+                .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
+                .collect();
+            assert_eq!(
+                all_finds(&fast, &fast_y, &units),
+                all_finds(&plain, &plain_y, &units),
+                "/{pat}/{flags} on {units:x?}"
+            );
+        }
+    }
+}

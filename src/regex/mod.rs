@@ -110,8 +110,14 @@ pub fn pattern_from_wtf8(bytes: &[u8], flags: &str) -> String {
 /// byte of a subject whose bytes are all ASCII (where each byte is the code
 /// unit at its index, so positions and spans are the same either way).
 pub trait Unit: Copy + 'static {
+    /// The width of a unit in bits (8 or 16): a 64-bit word packs
+    /// `64 / BITS` of them (see [`pack`](Unit::pack)).
+    const BITS: u32;
     /// The code unit.
     fn u(self) -> u16;
+    /// The `64 / BITS` units of `chunk` (exactly that many) packed into a
+    /// word, the first in the lowest bits.
+    fn pack(chunk: &[Self]) -> u64;
     /// The index of the first unit `x` in `hay`.
     fn find(hay: &[Self], x: u16) -> Option<usize>;
     /// The subject as UTF-16 code units (borrowed when it already is).
@@ -119,9 +125,14 @@ pub trait Unit: Copy + 'static {
 }
 
 impl Unit for u16 {
+    const BITS: u32 = 16;
     #[inline(always)]
     fn u(self) -> u16 {
         self
+    }
+    #[inline(always)]
+    fn pack(c: &[u16]) -> u64 {
+        u64::from(c[0]) | u64::from(c[1]) << 16 | u64::from(c[2]) << 32 | u64::from(c[3]) << 48
     }
     #[inline]
     fn find(hay: &[u16], x: u16) -> Option<usize> {
@@ -133,9 +144,16 @@ impl Unit for u16 {
 }
 
 impl Unit for u8 {
+    const BITS: u32 = 8;
     #[inline(always)]
     fn u(self) -> u16 {
         u16::from(self)
+    }
+    #[inline(always)]
+    fn pack(c: &[u8]) -> u64 {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(c);
+        u64::from_le_bytes(word)
     }
     #[inline]
     fn find(hay: &[u8], x: u16) -> Option<usize> {
@@ -955,7 +973,8 @@ impl Regex {
         } else {
             start
         };
-        if core::ptr::eq(prog, self.prog.as_slice())
+        if self.tail_run.is_some()
+            && core::ptr::eq(prog, self.prog.as_slice())
             && let Some(span) = self.tail_run_find(units, start, flags)
         {
             if let Some(span) = span {

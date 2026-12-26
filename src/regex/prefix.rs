@@ -7,8 +7,9 @@
 //! unit only, so `/ab[cg]x/` started the matcher at every `a` and let it fail
 //! three units later. An opening rules those offsets out before any attempt:
 //! candidates are found by testing two of its positions (the ones whose
-//! units are least likely to occur in text) for sixteen offsets at a time,
-//! and only an offset where both hold has the whole opening checked.
+//! units are least likely to occur in text) for a word's worth of offsets
+//! at a time (eight bytes, or four UTF-16 units), and only an offset where
+//! both hold has the whole opening checked.
 //!
 //! What a position accepts is the matcher's own predicate
 //! ([`vm::single_consume_matches`]) for each atom that can consume there,
@@ -24,12 +25,12 @@ use alloc::vec::Vec;
 /// candidate, and a bound on the work per candidate.
 const MAX_LEN: usize = 16;
 
-/// The offsets one block of the probe scan covers.
-const BLOCK: usize = 16;
-
 /// A program longer than this is not analysed (the walk is linear in its
 /// length per position).
 const MAX_PROG: usize = 4096;
+
+/// How many offsets a scan tests one by one before going a word at a time.
+const HEAD: usize = 2;
 
 /// The opening ends at a position more atoms than this can consume at (a
 /// wide alternation): its set would admit nearly anything, and tabulating
@@ -97,6 +98,8 @@ pub(crate) struct Prefix {
     a: Probe,
     /// The next rarest, at another position (`a` again when there is none).
     b: Probe,
+    /// Whether every position is one exact unit.
+    exact: bool,
 }
 
 /// Whether a program's opening is used to find candidate starts
@@ -332,13 +335,21 @@ impl Prefix {
         if pos.len() == 1 && a.x == a.y {
             return None;
         }
-        Some(Prefix { pos, a, b })
+        let exact = pos.iter().all(|p| matches!(*p, Pos::Units(x, y) if x == y));
+        Some(Prefix { pos, a, b, exact })
     }
 
     /// The number of units the opening spans.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.pos.len()
+    }
+
+    /// The opening's length when every position is one exact unit — when
+    /// [`find`](Self::find) has found a plain literal at the offset it
+    /// returns.
+    pub(crate) fn literal_len(&self) -> Option<usize> {
+        self.exact.then_some(self.pos.len())
     }
 
     /// Whether the units from `p` on hold the whole opening (`prog` and
@@ -358,6 +369,12 @@ impl Prefix {
     /// (`prog` and `flags` as the prefix was built from), or `None`. No
     /// offset is skipped from which the program could match (see
     /// [`build`](Self::build)).
+    ///
+    /// The probes are tested a word of units at a time: XORing a packed
+    /// word with a probe's unit in every lane turns each lane holding it
+    /// into zero, and `(w - ONES) & !w & HIGHS` flags every zero lane (and
+    /// at most some lanes above a zero one as well, which only costs a
+    /// check of the whole opening there).
     pub(crate) fn find<T: Unit>(
         &self,
         units: &[T],
@@ -370,34 +387,103 @@ impl Prefix {
         // One past the last offset the whole opening fits after.
         let stop = end.min(units.len().checked_sub(n)? + 1);
         let (a, b) = (self.a, self.b);
-        let mut p = from;
-        while p + BLOCK <= stop {
-            // `p + BLOCK - 1 + at < units.len()` for both probes, as
-            // `p + BLOCK <= stop <= units.len() - n + 1` and `at < n`.
-            let wa = &units[p + a.at..p + a.at + BLOCK];
-            let wb = &units[p + b.at..p + b.at + BLOCK];
-            let mut hits = 0u32;
-            for (i, (x, y)) in wa.iter().zip(wb).enumerate() {
-                hits |= u32::from(a.hits(x.u()) & b.hits(y.u())) << i;
-            }
+        let at = |p: usize| {
+            a.hits(units[p + a.at].u())
+                && b.hits(units[p + b.at].u())
+                && self.holds(units, p, prog, flags)
+        };
+        // The next match is often a few units on (a scan resuming after a
+        // match among dense ones): those offsets one by one first.
+        let head = stop.min(from.saturating_add(HEAD));
+        if let Some(q) = (from..head).find(|&q| at(q)) {
+            return Some(q);
+        }
+        let mut p = head;
+        let bits = T::BITS;
+        let lanes = (64 / bits) as usize;
+        let ones = u64::MAX / ((1u64 << bits) - 1);
+        // A probe's units in every lane (twice the same for one unit); one
+        // that is no unit of `T` (a byte subject's) can hold nowhere.
+        let splat = |x: u16| (u64::from(x) < 1u64 << bits).then(|| ones * u64::from(x));
+        let pair = |p: Probe| match (splat(p.x), splat(p.y)) {
+            (Some(x), Some(y)) => Some((x, y)),
+            (Some(x), None) | (None, Some(x)) => Some((x, x)),
+            (None, None) => None,
+        };
+        let (pa, pb) = (pair(a)?, pair(b)?);
+        // Whole words of offsets from `p`: the units at `p + at ..` for
+        // each probe, which `stop <= units.len() - n + 1` and `at < n` keep
+        // inside the subject.
+        let words = stop.saturating_sub(p) / lanes;
+        let mut wa = &units[p + a.at..p + a.at + words * lanes];
+        let mut wb = &units[p + b.at..p + b.at + words * lanes];
+        let (sa, sb) = (pa.0 == pa.1, pb.0 == pb.1);
+        while let Some((k, mut hits)) = match (sa, sb) {
+            (true, true) => word_hits::<T, true, true>(wa, wb, pa, pb),
+            (true, false) => word_hits::<T, true, false>(wa, wb, pa, pb),
+            (false, true) => word_hits::<T, false, true>(wa, wb, pa, pb),
+            (false, false) => word_hits::<T, false, false>(wa, wb, pa, pb),
+        } {
+            let base = p + k * lanes;
             while hits != 0 {
-                let q = p + hits.trailing_zeros() as usize;
+                let q = base + (hits.trailing_zeros() / bits) as usize;
                 if self.holds(units, q, prog, flags) {
                     return Some(q);
                 }
                 hits &= hits - 1;
             }
-            p += BLOCK;
+            p = base + lanes;
+            wa = &wa[(k + 1) * lanes..];
+            wb = &wb[(k + 1) * lanes..];
         }
-        while p < stop {
-            if a.hits(units[p + a.at].u())
-                && b.hits(units[p + b.at].u())
-                && self.holds(units, p, prog, flags)
-            {
-                return Some(p);
-            }
-            p += 1;
-        }
-        None
+        p += wa.len();
+        (p..stop).find(|&q| at(q))
     }
+}
+
+/// The first word of `wa`/`wb` (whole words of `64 / T::BITS` units each, as
+/// long as each other) where some lane of `wa` holds one of the units `a`
+/// (packed into every lane) and the same lane of `wb` one of `b`: its index
+/// and those lanes' high bits, or `None`. With `SA` (`SB`) the two units of
+/// `a` (`b`) are the same one, tested once.
+///
+/// A lane holding the probe's unit XORs to zero, and `(v - ONES) & !v &
+/// HIGHS` sets the high bit of every zero lane — and maybe of some lanes
+/// above one (a borrow), which only costs the caller a check there.
+#[inline]
+fn word_hits<T: Unit, const SA: bool, const SB: bool>(
+    wa: &[T],
+    wb: &[T],
+    a: (u64, u64),
+    b: (u64, u64),
+) -> Option<(usize, u64)> {
+    let lanes = (64 / T::BITS) as usize;
+    let ones = u64::MAX / ((1u64 << T::BITS) - 1);
+    let highs = ones << (T::BITS - 1);
+    let zeros = |v: u64| v.wrapping_sub(ones) & !v;
+    wa.chunks_exact(lanes)
+        .zip(wb.chunks_exact(lanes))
+        .position(|(ca, cb)| {
+            let (x, y) = (T::pack(ca), T::pack(cb));
+            let ha = if SA {
+                zeros(x ^ a.0)
+            } else {
+                zeros(x ^ a.0) | zeros(x ^ a.1)
+            };
+            let hb = if SB {
+                zeros(y ^ b.0)
+            } else {
+                zeros(y ^ b.0) | zeros(y ^ b.1)
+            };
+            ha & hb & highs != 0
+        })
+        .map(|k| {
+            let (x, y) = (
+                T::pack(&wa[k * lanes..(k + 1) * lanes]),
+                T::pack(&wb[k * lanes..(k + 1) * lanes]),
+            );
+            let ha = zeros(x ^ a.0) | zeros(x ^ a.1);
+            let hb = zeros(y ^ b.0) | zeros(y ^ b.1);
+            (k, ha & hb & highs)
+        })
 }
