@@ -561,6 +561,33 @@ pub(super) fn emit_has_own(
     a.bind(general);
 }
 
+/// To `miss` unless the call site `cs`'s `FnCallMemo` proves that the
+/// method call `f.call(…)` on the value in register `f` reaches
+/// `%Function.prototype.call%`: that very `f`, at the memo's prototype
+/// epoch, the holder's `call` slot still the intrinsic (the x86-64 tier's
+/// `call_seq::emit_fncall_check`). Leaves `x9` = `f`'s value; clobbers
+/// `x10..x12`.
+pub(super) fn emit_fncall_check(a: &mut A64Assembler, f: Reg, cs: u64, miss: Label) {
+    use super::call_seq::{CallSite, FnCallMemo};
+    let fc = core::mem::offset_of!(CallSite, fncall);
+    let at = |f: usize| i64::try_from(fc + f).unwrap_or(i64::MAX);
+    a.ldr(9, REGS, slot(f));
+    a.mov_wide(12, cs);
+    a.ldr(10, 12, at(core::mem::offset_of!(FnCallMemo, recv)));
+    a.cmp(9, 10);
+    a.b_cond(Cond::Ne, miss);
+    a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+    a.ldr(10, 10, 0);
+    a.ldr(11, 12, at(core::mem::offset_of!(FnCallMemo, stamp)));
+    a.cmp(10, 11);
+    a.b_cond(Cond::Ne, miss);
+    a.ldr(10, 12, at(core::mem::offset_of!(FnCallMemo, slot)));
+    a.ldr(10, 10, 0);
+    a.ldr(11, 12, at(core::mem::offset_of!(FnCallMemo, method)));
+    a.cmp(10, 11);
+    a.b_cond(Cond::Ne, miss);
+}
+
 /// The body's `dst = f.call(this, key)` for the memo's object (`this`)
 /// and key, at the call site `cs` (as x86-64's): `true` when the site's
 /// `FnCallMemo` proves that `f`'s `call` reaches `%Function.prototype.call%`
@@ -578,26 +605,9 @@ pub(super) fn emit_has_own_call(
     done: Label,
     walk: &dyn Fn(&mut A64Assembler, Label),
 ) {
-    use super::call_seq::{CallSite, FnCallMemo};
-    let fc = core::mem::offset_of!(CallSite, fncall);
-    let at = |f: usize| i64::try_from(fc + f).unwrap_or(i64::MAX);
     let other = a.new_label();
     memo_hit(a, m, (this, key), other);
-    a.ldr(9, REGS, slot(f));
-    a.mov_wide(12, cs);
-    a.ldr(10, 12, at(core::mem::offset_of!(FnCallMemo, recv)));
-    a.cmp(9, 10);
-    a.b_cond(Cond::Ne, other);
-    a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
-    a.ldr(10, 10, 0);
-    a.ldr(11, 12, at(core::mem::offset_of!(FnCallMemo, stamp)));
-    a.cmp(10, 11);
-    a.b_cond(Cond::Ne, other);
-    a.ldr(10, 12, at(core::mem::offset_of!(FnCallMemo, slot)));
-    a.ldr(10, 10, 0);
-    a.ldr(11, 12, at(core::mem::offset_of!(FnCallMemo, method)));
-    a.cmp(10, 11);
-    a.b_cond(Cond::Ne, other);
+    emit_fncall_check(a, f, cs, other);
     walk(a, other);
     a.ldrb(10, 14, i64::from(l.off_cell_tag));
     a.cmp_imm(10, i64::from(l.native_disc));

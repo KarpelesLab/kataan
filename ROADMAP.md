@@ -5715,6 +5715,19 @@ mid-loop, `f.call` with sloppy and strict `this`, arrows, bound functions,
 class constructors, more and fewer arguments, `Function.prototype.call`
 redefined and an own `call`, throws).
 
+**aarch64 `f.call(thisArg, …)` (2026-12-26)** (§2.1): a method call
+`f.call(thisArg, …args)` whose site's `FnCallMemo` proves that `f`'s
+`call` reaches `%Function.prototype.call%` (that very `f`, at the memo's
+prototype epoch, the holder's `call` slot still the intrinsic; filled by
+`jit_helper_call_method`, which also points the site at `f`) is the native
+call sequence of `f` itself with `this` the first argument, as on x86-64;
+its slow path the interpreter's call of the op. Before, aarch64 looked
+`call` up, found a built-in and made the interpreter's call each time. Per
+iteration (qemu, against the entry above): `s += add.call(o, i, 1)` 1,649
+→ 337. A `Base.prototype.get.call(this, d)` inside a method the caller
+inlined is unchanged (3,453): a call from an inlined body is still the
+interpreter's on aarch64 (see "aarch64 inlined calls").
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored

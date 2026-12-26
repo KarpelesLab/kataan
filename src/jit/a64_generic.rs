@@ -3529,6 +3529,32 @@ pub(crate) fn compile_with(
                         &walk,
                     );
                 }
+                if let ("call", Some((&this, rest))) = (key.as_str(), args.split_first())
+                    && !a.in_inlined()
+                {
+                    // `f.call(thisArg, …args)` that the site's memo proves
+                    // reaches `%Function.prototype.call%` on this very `f`
+                    // (`FnCallMemo`): the native call sequence calls `f`
+                    // itself with `this` the first argument (as x86-64's),
+                    // its slow path the interpreter's call of the op (which
+                    // refills the memo and points the site at `f`).
+                    // Anything else is the general path below, nothing
+                    // done yet.
+                    let general = a.new_label();
+                    super::a64_forin::emit_fncall_check(&mut a, recv, site, general);
+                    emit_native_call(
+                        &mut a,
+                        l,
+                        (op, n_regs),
+                        (dst, recv, Some(this), rest),
+                        (site, h.call_method, cache),
+                        thrown,
+                        None,
+                        (None, false, None),
+                    )?;
+                    a.b(after);
+                    a.bind(general);
+                }
                 if let Some(kind) = super::direct_call::kind_of(key, args.len()) {
                     // `Array.isArray(x)`, `Object.hasOwn(o, k)`,
                     // `o.hasOwnProperty(k)`, …: a static built-in (or that
