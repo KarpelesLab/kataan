@@ -33,7 +33,7 @@
 #![cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 
 use super::Label;
-use super::a64::{A64Assembler, Cond, FP, Shift};
+use super::a64::{A64Assembler, Cond, FP};
 use super::a64_generic::{CTX, Layout, REGS, slot};
 use crate::nanbox::NanBox;
 use crate::nbvm::Reg;
@@ -105,7 +105,7 @@ pub(super) fn emit(
     }
     a.bind(entry);
     a.mov(0, 9);
-    walk_next(a, l, normal);
+    walk_next(a, l, false, normal);
     a.mov(14, 2);
     // x7 = `undefined`'s bits, x6 = the hops left.
     a.bind(start);
@@ -117,7 +117,7 @@ pub(super) fn emit(
     a.ldr(0, 14, disp);
     a.cmp(0, 1);
     a.b_cond(Cond::Lo, value);
-    walk_next(a, l, leave);
+    walk_next(a, l, true, leave);
     // One hop: `q` = the next object.
     a.mov(9, 0);
     a.mov(14, 2);
@@ -156,35 +156,18 @@ pub(super) fn emit(
 /// With `x0` a value (`x1` the first handle's bits, `x12` / `x13` the
 /// arena and its length, `x15` the layout): `x2` = its heap slot when it is
 /// a handle in bounds of an ordinary shaped object of no host-exotic flag
-/// and of the layout, else to `fail`. Clobbers `x3`.
-fn walk_next(a: &mut A64Assembler, l: &Layout, fail: Label) {
-    a.cmp(0, 1);
-    a.b_cond(Cond::Lo, fail);
+/// and of the layout, else to `fail` (with `handle`, `x0` is known to be a
+/// handle). Clobbers `x3`.
+fn walk_next(a: &mut A64Assembler, l: &Layout, handle: bool, fail: Label) {
+    if !handle {
+        a.cmp(0, 1);
+        a.b_cond(Cond::Lo, fail);
+    }
     a.mov_w(2, 0);
     a.cmp(2, 13);
     a.b_cond(Cond::Hs, fail);
-    if l.stride == 72 {
-        a.add_shifted(2, 2, 2, Shift::Lsl, 3);
-        a.add_shifted(2, 12, 2, Shift::Lsl, 3);
-    } else {
-        a.mov_imm(3, l.stride as u64);
-        a.mul(2, 2, 3);
-        a.add(2, 2, 12);
-    }
-    a.ldrb(3, 2, i64::from(l.off_cell_tag));
-    a.cmp_imm(3, i64::from(l.cell_object_disc));
-    a.b_cond(Cond::Ne, fail);
-    if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
-        a.ldrb(3, 2, i64::from(l.off_od_tag));
-        a.cmp_imm(3, i64::from(l.obj_shaped_disc));
-        a.b_cond(Cond::Ne, fail);
-    }
-    a.ldrb(3, 2, i64::from(l.off_jit_flags));
-    a.tbnz(
-        3,
-        crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
-        fail,
-    );
+    super::a64_generic::emit_slot_addr(a, l, (2, 2, 12, 3));
+    super::a64_generic::emit_object_family_in(a, l, (2, 3), true, fail);
     a.ldr(3, 2, i64::from(l.off_shape));
     a.cmp(3, 15);
     a.b_cond(Cond::Ne, fail);

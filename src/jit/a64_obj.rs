@@ -110,7 +110,7 @@ pub(super) fn emit_construct_record(
         None => a.cmp(9, 10),
     }
     a.b_cond(Cond::Ne, miss);
-    a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+    a.mov_wide(10, crate::object::proto_epoch_addr() as u64);
     a.ldr(10, 10, 0);
     a.ldr(11, 13, fast(offset_of!(F, stamp)));
     a.cmp(10, 11);
@@ -190,9 +190,7 @@ pub(super) fn emit_alloc_object(a: &mut A64Assembler, l: &Layout, miss: Label) {
     a.add_imm(12, 12, 1);
     a.str(12, 11, i64::from(l.heap_allocs));
     a.ldr(12, 11, i64::from(l.heap_ptr));
-    a.mov_imm(13, l.stride as u64);
-    a.mul(14, 2, 13);
-    a.add(14, 14, 12);
+    emit_slot_at(a, l);
     // `Cell::Object(Object::new(root))`, field by field: the tags, a zero
     // flags byte, no slots, key epoch 0 (one word when the layout puts
     // them in that order at the cell's start).
@@ -207,9 +205,7 @@ pub(super) fn emit_alloc_object(a: &mut A64Assembler, l: &Layout, miss: Label) {
     // (No inline value: entries past the slot count are never read or
     // traced, `Object`'s docs.) The slot: its generation stays; age 0,
     // occupied.
-    a.strb(ZR, 14, i64::from(l.off_slot_age));
-    a.mov_imm(10, u64::from(l.slot_occupied));
-    a.strb(10, 14, i64::from(l.off_slot_occ));
+    emit_slot_marks(a, l);
     // x0 = NanBox::handle(generation << 32 | index).
     a.ldrh(10, 14, i64::from(l.off_slot_gen));
     a.mov_imm(0, NanBox::handle(0).to_bits());
@@ -232,17 +228,13 @@ fn emit_pop_free_slot(a: &mut A64Assembler, l: &Layout, miss: Label) {
     a.add_imm(12, 12, 1);
     a.str(12, 11, i64::from(l.heap_allocs));
     a.ldr(12, 11, i64::from(l.heap_ptr));
-    a.mov_imm(13, l.stride as u64);
-    a.mul(14, 2, 13);
-    a.add(14, 14, 12);
+    emit_slot_at(a, l);
 }
 
 /// The slot at `x14` (index `x2`) young and occupied, its generation kept,
 /// and `x0` = the handle bits of the cell made there. Clobbers `x10`.
 fn emit_slot_young(a: &mut A64Assembler, l: &Layout) {
-    a.strb(ZR, 14, i64::from(l.off_slot_age));
-    a.mov_imm(10, u64::from(l.slot_occupied));
-    a.strb(10, 14, i64::from(l.off_slot_occ));
+    emit_slot_marks(a, l);
     a.ldrh(10, 14, i64::from(l.off_slot_gen));
     a.mov_imm(0, NanBox::handle(0).to_bits());
     a.orr(0, 0, 2);
@@ -411,8 +403,12 @@ fn emit_obj_header(a: &mut A64Assembler, l: &Layout, n: u16) {
         && p.off_epoch == t + 4
     {
         let word = u64::from(l.cell_object_disc) | u64::from(n) << 16 | u64::from(n) << 32;
-        a.mov_imm(10, word);
-        a.str(10, 14, i64::from(t));
+        if word == 0 {
+            a.str(ZR, 14, i64::from(t));
+        } else {
+            a.mov_imm(10, word);
+            a.str(10, 14, i64::from(t));
+        }
         return;
     }
     a.mov_imm(10, u64::from(l.cell_object_disc));
@@ -423,6 +419,25 @@ fn emit_obj_header(a: &mut A64Assembler, l: &Layout, n: u16) {
     a.mov_imm(10, u64::from(n));
     a.strh(10, 14, i64::from(l.off_slots_len));
     a.str_w(10, 14, i64::from(p.off_epoch));
+}
+
+/// `x14` = the arena slot of index `x2`, the arena at `x12`. Clobbers
+/// `x13`.
+fn emit_slot_at(a: &mut A64Assembler, l: &Layout) {
+    super::a64_generic::emit_slot_addr(a, l, (14, 2, 12, 13));
+}
+
+/// The slot at `x14` young and occupied (its age byte `0`, its occupancy
+/// byte set; one halfword store when they are adjacent). Clobbers `x10`.
+pub(super) fn emit_slot_marks(a: &mut A64Assembler, l: &Layout) {
+    if l.off_slot_occ == l.off_slot_age + 1 {
+        a.mov_imm(10, u64::from(l.slot_occupied) << 8);
+        a.strh(10, 14, i64::from(l.off_slot_age));
+    } else {
+        a.strb(ZR, 14, i64::from(l.off_slot_age));
+        a.mov_imm(10, u64::from(l.slot_occupied));
+        a.strb(10, 14, i64::from(l.off_slot_occ));
+    }
 }
 
 /// To `ok` when register `val` holds a Number. Clobbers `x2`.
@@ -484,9 +499,7 @@ pub(super) fn emit_barrier_check(a: &mut A64Assembler, l: &Layout, val: Reg, mis
     a.mov_w(4, val);
     a.cmp(4, 3);
     a.b_cond(Cond::Hs, miss);
-    a.mov_imm(3, l.stride as u64);
-    a.mul(4, 4, 3);
-    a.add(4, 4, 2);
+    super::a64_generic::emit_slot_addr(a, l, (4, 4, 2, 3));
     a.ldrb(2, 4, i64::from(l.off_slot_age));
     a.cmp_imm(2, old);
     a.b_cond(Cond::Lo, miss);
@@ -546,7 +559,7 @@ pub(super) fn emit_add(
     a.ldr(3, 14, i64::from(l.off_proto));
     a.ldr_w(2, 11, i64::from(A::DEPTH));
     a.cbz(2, no_proto);
-    a.mov_imm(2, crate::object::proto_epoch_addr() as u64);
+    a.mov_wide(2, crate::object::proto_epoch_addr() as u64);
     a.ldr(2, 2, 0);
     a.ldr(4, 11, i64::from(A::STAMP));
     a.cmp(2, 4);
@@ -632,7 +645,7 @@ pub(super) fn emit_fresh_run(
     let proved = a.new_label();
     let validate = a.new_label();
     a.ldr(6, 14, i64::from(l.off_proto));
-    a.mov_imm(7, crate::object::proto_epoch_addr() as u64);
+    a.mov_wide(7, crate::object::proto_epoch_addr() as u64);
     a.ldr(7, 7, 0);
     a.mov_wide(11, first.ms);
     a.ldr(2, 11, i64::from(A::RUN_STAMP));

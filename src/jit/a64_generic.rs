@@ -1182,7 +1182,29 @@ pub(crate) fn compile_with(
             frame += 16;
             i64::from(frame - 16)
         });
+    // (And the activation limits proof's word, for a body that makes native
+    // calls or has inlined guards: `a64_inline::emit_limits`.)
+    let act_limits = (super::a64_inline::act_limits_enabled()
+        && frame + 16 <= 496
+        && ops.iter().any(|op| {
+            matches!(
+                op,
+                Op::CallValue { .. }
+                    | Op::CallMethod { .. }
+                    | Op::CallWithMethod { .. }
+                    | Op::CallKey { .. }
+                    | Op::Construct { .. }
+                    | Op::TailCallValue { .. }
+                    | Op::InlineGuard { .. }
+            )
+        }))
+    .then(|| {
+        frame += 16;
+        i64::from(frame - 16)
+    });
     let frame = frame;
+    let levels = inl_slots.map_or(0, |s| i64::from(s.levels));
+    a.set_act_limits(act_limits.map(|w| (w, 2 * levels)));
     for k in inl_proofs
         .iter()
         .flatten()
@@ -1210,6 +1232,7 @@ pub(crate) fn compile_with(
     }
     // Prologue: the frame record and the four callee-saved registers.
     let prologue = |a: &mut A64Assembler| {
+        a.set_base_reg(None);
         a.stp_pre(FP, LR, SP, -frame);
         a.mov_sp(FP, SP);
         a.stp(CTX, REGS, SP, 16);
@@ -1236,10 +1259,18 @@ pub(crate) fn compile_with(
         for &k in inl_fresh.iter().chain(&lit_fresh).flatten() {
             a.str(super::a64::ZR, FP, k);
         }
+        if let Some(w) = act_limits {
+            a.str(super::a64::ZR, FP, w);
+        }
         a.mov(CTX, 0);
         a.mov(REGS, 1);
         a.mov_imm(COUNT, 1); // poll at the first back-edge
         a.mov_imm(QNAN_R, QNAN);
+        // (`undefined`, the booleans and the sentinels from `QNAN_R`, each
+        // one `add`: the body's code after this keeps it.)
+        if qnan_consts_enabled() {
+            a.set_base_reg(Some((QNAN_R, QNAN)));
+        }
     };
     prologue(&mut a);
     // Entry dispatch: pc 0 or a loop header; anything else is refused with
@@ -1375,9 +1406,7 @@ pub(crate) fn compile_with(
             a.mov_w(0, 8);
             a.cmp(0, 3);
             a.b_cond(Cond::Hs, call);
-            a.mov_imm(3, l.stride as u64);
-            a.mul(0, 0, 3);
-            a.add(0, 0, 2);
+            emit_slot_addr(a, l, (0, 0, 2, 3));
             a.ldrb(2, 0, i64::from(l.off_slot_age));
             a.cmp_imm(2, i64::from(old));
             a.b_cond(Cond::Lo, call);
@@ -1439,15 +1468,7 @@ pub(crate) fn compile_with(
         a.mov_w(14, 9);
         a.cmp(14, 13);
         a.b_cond(Cond::Hs, miss);
-        if l.stride == 72 {
-            // (`x14 * 9 * 8` as two shifted adds.)
-            a.add_shifted(14, 14, 14, Shift::Lsl, 3);
-            a.add_shifted(14, 12, 14, Shift::Lsl, 3);
-        } else {
-            a.mov_imm(15, l.stride as u64);
-            a.mul(14, 14, 15);
-            a.add(14, 14, 12);
-        }
+        emit_slot_addr(a, l, (14, 14, 12, 15));
     };
     // With `x14` the arena slot of the receiver `x9` holds: its method
     // through the method site `ms`'s chain cache (a way of its layout; for
@@ -1460,20 +1481,7 @@ pub(crate) fn compile_with(
     let chain_ways =
         |a: &mut A64Assembler, ms: u64, (hit, other, lookup): (Label, Label, Label)| {
             use super::props::entry_off as E;
-            a.ldrb(10, 14, i64::from(l.off_cell_tag));
-            a.cmp_imm(10, i64::from(l.cell_object_disc));
-            a.b_cond(Cond::Ne, other);
-            if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
-                a.ldrb(10, 14, i64::from(l.off_od_tag));
-                a.cmp_imm(10, i64::from(l.obj_shaped_disc));
-                a.b_cond(Cond::Ne, other);
-            }
-            a.ldrb(10, 14, i64::from(l.off_jit_flags));
-            a.tbnz(
-                10,
-                crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
-                other,
-            );
+            emit_object_family(a, l, true, other);
             let no_acc = a.new_label();
             a.ldr(10, 14, i64::from(l.off_extra));
             a.cbz(10, no_acc);
@@ -1500,7 +1508,7 @@ pub(crate) fn compile_with(
             // Inherited: the stamp still the prototype epoch, the
             // receiver's `[[Prototype]]` the recorded one, the holder's
             // value at its recorded address.
-            a.mov_imm(11, crate::object::proto_epoch_addr() as u64);
+            a.mov_wide(11, crate::object::proto_epoch_addr() as u64);
             a.ldr(11, 11, 0);
             a.ldr(12, 3, i64::from(E::STAMP));
             a.cmp(11, 12);
@@ -1554,20 +1562,7 @@ pub(crate) fn compile_with(
     // host-exotic flag (the object family of the receiver cache's ways,
     // `a64_recv::Family::Obj`). Clobbers `x10`.
     let object_family = |a: &mut A64Assembler, miss: Label| {
-        a.ldrb(10, 14, i64::from(l.off_cell_tag));
-        a.cmp_imm(10, i64::from(l.cell_object_disc));
-        a.b_cond(Cond::Ne, miss);
-        if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
-            a.ldrb(10, 14, i64::from(l.off_od_tag));
-            a.cmp_imm(10, i64::from(l.obj_shaped_disc));
-            a.b_cond(Cond::Ne, miss);
-        }
-        a.ldrb(10, 14, i64::from(l.off_jit_flags));
-        a.tbnz(
-            10,
-            crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
-            miss,
-        );
+        emit_object_family(a, l, true, miss);
     };
     // The frame words that may name the object in register `obj` at op
     // `pc` as **fresh** (`a64_obj::emit_note_fresh`): an inlined `new`'s
@@ -1814,22 +1809,7 @@ pub(crate) fn compile_with(
             }
         };
         let family = |a: &mut A64Assembler, exotic: bool| {
-            a.ldrb(10, 14, i64::from(l.off_cell_tag));
-            a.cmp_imm(10, i64::from(l.cell_object_disc));
-            a.b_cond(Cond::Ne, miss);
-            if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
-                a.ldrb(10, 14, i64::from(l.off_od_tag));
-                a.cmp_imm(10, i64::from(l.obj_shaped_disc));
-                a.b_cond(Cond::Ne, miss);
-            }
-            if exotic {
-                a.ldrb(10, 14, i64::from(l.off_jit_flags));
-                a.tbnz(
-                    10,
-                    crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
-                    miss,
-                );
-            }
+            emit_object_family(a, l, exotic, miss);
         };
         // (A way of the receiver cache whose sites all compile in this
         // layout holds only objects of it, `a64_recv::Site::shape`: its hit
@@ -2039,7 +2019,7 @@ pub(crate) fn compile_with(
         typed_view(a, t, miss);
         a.ldr(11, CTX, i64::from(l.realm));
         a.ldr(11, 11, stamp as i64);
-        a.mov_imm(13, crate::object::proto_epoch_addr() as u64);
+        a.mov_wide(13, crate::object::proto_epoch_addr() as u64);
         a.ldr(13, 13, 0);
         a.cmp(11, 13);
         a.b_cond(Cond::Ne, miss);
@@ -2319,6 +2299,7 @@ pub(crate) fn compile_with(
                 Some(super::a64::PreCall {
                     hdr: s.hdr(p.guards.get(g as usize)?.level),
                     stub: *inl_stubs.get(g as usize)?,
+                    level: p.guards.get(g as usize)?.level,
                 })
             }));
         }
@@ -2395,9 +2376,7 @@ pub(crate) fn compile_with(
                 a.add_imm(12, 12, 1);
                 a.str(12, 11, i64::from(l.heap_allocs));
                 a.ldr(12, 11, i64::from(l.heap_ptr));
-                a.mov_imm(13, l.stride as u64);
-                a.mul(14, 2, 13);
-                a.add(14, 14, 12);
+                emit_slot_addr(&mut a, l, (14, 2, 12, 13));
                 // `Cell::VmFunction`, field by field.
                 a.mov_imm(10, u64::from(l.vmfn_disc));
                 a.strb(10, 14, i64::from(l.off_cell_tag));
@@ -2422,9 +2401,7 @@ pub(crate) fn compile_with(
                     a.str(10, 14, i64::from(l.off_vmfn_caps_inline) + 8 * k as i64);
                 }
                 // The slot: its generation stays; age 0, occupied.
-                a.strb(super::a64::ZR, 14, i64::from(l.off_slot_age));
-                a.mov_imm(10, u64::from(l.slot_occupied));
-                a.strb(10, 14, i64::from(l.off_slot_occ));
+                super::a64_obj::emit_slot_marks(&mut a, l);
                 // x0 = NanBox::handle(generation << 32 | index).
                 a.ldrh(10, 14, i64::from(l.off_slot_gen));
                 a.mov_imm(0, NanBox::handle(0).to_bits());
@@ -2868,7 +2845,7 @@ pub(crate) fn compile_with(
                     // The proof at the current prototype epoch, and its
                     // slot still holding the proved method (then in x0).
                     a.mov_wide(12, m);
-                    a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+                    a.mov_wide(10, crate::object::proto_epoch_addr() as u64);
                     a.ldr(10, 10, 0);
                     a.ldr(13, 12, i64::from(E::PROOF_STAMP));
                     a.cmp(10, 13);
@@ -3306,7 +3283,7 @@ pub(crate) fn compile_with(
                 let fin = a.new_label();
                 let jit = |f: usize| (offset_of!(crate::realm::Realm, array_iter_jit) + f) as i64;
                 a.ldr(11, CTX, i64::from(l.realm));
-                a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+                a.mov_wide(10, crate::object::proto_epoch_addr() as u64);
                 a.ldr(10, 10, 0);
                 a.ldr(12, 11, jit(offset_of!(J, stamp)));
                 a.cmp(10, 12);
@@ -3368,7 +3345,7 @@ pub(crate) fn compile_with(
                 a.ldr(10, 11, key_off as i64);
                 a.cmp(9, 10);
                 a.b_cond(Cond::Ne, slow);
-                a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+                a.mov_wide(10, crate::object::proto_epoch_addr() as u64);
                 a.ldr(10, 10, 0);
                 a.ldr(12, 11, i64::from(IDENT_STAMP));
                 a.cmp(10, 12);
@@ -3628,7 +3605,7 @@ pub(crate) fn compile_with(
                     a.ldr(10, 12, i64::from(E::PROOF_METHOD));
                     a.cmp(9, 10);
                     a.b_cond(Cond::Eq, proven);
-                    a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+                    a.mov_wide(10, crate::object::proto_epoch_addr() as u64);
                     a.ldr(10, 10, 0);
                     a.ldr(13, 12, i64::from(E::PROOF_STAMP));
                     a.cmp(10, 13);
@@ -3785,7 +3762,7 @@ pub(crate) fn compile_with(
                         a.ldr(10, 12, i64::from(m_recv));
                         a.cmp(9, 10);
                         a.b_cond(Cond::Ne, miss);
-                        a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+                        a.mov_wide(10, crate::object::proto_epoch_addr() as u64);
                         a.ldr(10, 10, 0);
                         a.ldr(11, 12, i64::from(m_stamp));
                         a.cmp(10, 11);
@@ -3855,7 +3832,7 @@ pub(crate) fn compile_with(
                     a.ldrb(10, 11, i64::from(l.tagless));
                     a.cbnz(10, call);
                     a.mov_imm(12, ms);
-                    a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+                    a.mov_wide(10, crate::object::proto_epoch_addr() as u64);
                     a.ldr(10, 10, 0);
                     a.ldr(13, 12, i64::from(E::PROOF_STAMP));
                     a.cmp(10, 13);
@@ -3988,7 +3965,7 @@ pub(crate) fn compile_with(
                     a.ldrb(10, 11, i64::from(l.tagless));
                     a.cbnz(10, other);
                     a.mov_wide(12, ms);
-                    a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+                    a.mov_wide(10, crate::object::proto_epoch_addr() as u64);
                     a.ldr(10, 10, 0);
                     a.ldr(13, 12, i64::from(E::PROOF_STAMP));
                     a.cmp(10, 13);
@@ -4562,9 +4539,7 @@ pub(crate) fn compile_with(
                 a.mov_w(0, 8);
                 a.cmp(0, 3);
                 a.b_cond(Cond::Hs, miss);
-                a.mov_imm(3, l.stride as u64);
-                a.mul(0, 0, 3);
-                a.add(0, 0, 2);
+                emit_slot_addr(&mut a, l, (0, 0, 2, 3));
                 a.ldrb(2, 0, i64::from(l.off_slot_age));
                 a.cmp_imm(2, i64::from(old));
                 a.b_cond(Cond::Lo, miss);
@@ -4696,8 +4671,7 @@ pub(crate) fn compile_with(
                         match *op {
                             Op::Neg { .. } => a.fneg(0, 0),
                             Op::Step { dec, .. } => {
-                                a.mov_imm(10, 1.0f64.to_bits());
-                                a.fmov_from_x(1, 10);
+                                a.fmov_imm8(1, 0x70); // 1.0
                                 if dec {
                                     a.fsub(0, 0, 1);
                                 } else {
@@ -4826,17 +4800,22 @@ pub(crate) fn compile_with(
                 a.scvtf(2, 11);
                 a.fcmp(0, 2);
                 a.b_cond(Cond::Ne, slow);
-                // (Within ±2^53: `fcvtzs` saturates, and a saturated
-                // result can convert back equal, as 2^63 does.)
-                a.mov_imm(15, 1 << 53);
-                a.add(14, 11, 15);
-                a.mov_imm(15, 1 << 54);
-                a.cmp(14, 15);
-                a.b_cond(Cond::Hi, slow);
                 if let Some(k) = kb {
+                    // (Within 0..2^53, which also rules out a negative
+                    // dividend, as below: `fcvtzs` saturates, and a
+                    // saturated result can convert back equal, as 2^63
+                    // does.)
+                    a.lsr_imm(14, 11, 53);
+                    a.cbnz(14, slow);
                     a.mov_imm(12, k as u64);
-                    a.tbnz(11, 63, slow);
                 } else {
+                    // (Within ±2^53: `fcvtzs` saturates, and a saturated
+                    // result can convert back equal, as 2^63 does.)
+                    a.mov_imm(15, 1 << 53);
+                    a.add(14, 11, 15);
+                    a.mov_imm(15, 1 << 54);
+                    a.cmp(14, 15);
+                    a.b_cond(Cond::Hi, slow);
                     a.fcvtzs(12, 1);
                     a.scvtf(2, 12);
                     a.fcmp(1, 2);
@@ -4901,18 +4880,14 @@ pub(crate) fn compile_with(
                 a.add_imm(12, 12, 1);
                 a.str(12, 11, i64::from(l.heap_allocs));
                 a.ldr(12, 11, i64::from(l.heap_ptr));
-                a.mov_imm(13, l.stride as u64);
-                a.mul(14, 2, 13);
-                a.add(14, 14, 12);
+                emit_slot_addr(&mut a, l, (14, 2, 12, 13));
                 // `Cell::Box(undefined)`.
                 a.mov_imm(10, u64::from(l.box_disc));
                 a.strb(10, 14, i64::from(l.off_cell_tag));
                 a.mov_imm(10, NanBox::undefined().to_bits());
                 a.str(10, 14, i64::from(l.off_box_val));
                 // The slot: its generation stays; age 0, occupied.
-                a.strb(super::a64::ZR, 14, i64::from(l.off_slot_age));
-                a.mov_imm(10, u64::from(l.slot_occupied));
-                a.strb(10, 14, i64::from(l.off_slot_occ));
+                super::a64_obj::emit_slot_marks(&mut a, l);
                 // NanBox::handle(generation << 32 | index).
                 a.ldrh(10, 14, i64::from(l.off_slot_gen));
                 a.mov_imm(0, NanBox::handle(0).to_bits());
@@ -5140,6 +5115,7 @@ pub(crate) fn compile_with(
         a.mov_imm(0, throw_bits);
     }
     a.bind(epilogue);
+    a.set_base_reg(None);
     a.ldp(COUNT, QNAN_R, SP, 32);
     a.ldp(CTX, REGS, SP, 16);
     a.ldp_post(FP, LR, SP, frame);
@@ -5523,8 +5499,8 @@ fn emit_native_call(
     construct: Option<(u64, u64)>,
     (method, tail, scratch): (Option<(Label, Label)>, bool, Option<i64>),
 ) -> Option<()> {
-    use super::call_seq::{CallMemo, CallSite, CallTarget, FRAME_HEADER, STACK_BASE, STACK_FRAMES};
-    use super::call_seq::{STACK_LIMIT, STACK_SP_LIMIT, STACK_TOP};
+    use super::call_seq::STACK_TOP;
+    use super::call_seq::{CallMemo, CallSite, CallTarget, FRAME_HEADER, STACK_FRAMES};
     let off = |v: usize| i64::try_from(v).ok();
     let t0 = off(core::mem::offset_of!(CallSite, targets))?;
     let tsz = off(core::mem::size_of::<CallTarget>())?;
@@ -5636,13 +5612,11 @@ fn emit_native_call(
         let found = a.new_label();
         let others = a.new_label();
         a.mov_wide(13, site);
-        a.ldrb(10, 13, c_fresh);
-        a.cbnz(10, decode);
         a.ldr(10, 13, m_bits);
         a.cmp(9, 10);
         a.b_cond(Cond::Ne, others);
         a.bind(found);
-        a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+        a.mov_wide(10, crate::object::proto_epoch_addr() as u64);
         a.ldr(10, 10, 0);
         a.ldr(11, 13, m_stamp);
         a.cmp(10, 11);
@@ -5654,6 +5628,10 @@ fn emit_native_call(
         a.ldr(14, 10, t_hl);
         a.b(hit);
         a.bind(others);
+        // (A memo that names the value holds at a site of fresh closures
+        // too: such a site only stops filling them.)
+        a.ldrb(10, 13, c_fresh);
+        a.cbnz(10, decode);
         // (A site that never took a callee — one serving a built-in — has
         // no way to find it in: ways fill from the first and are never
         // emptied.)
@@ -5681,9 +5659,7 @@ fn emit_native_call(
     a.mov_w(14, 9);
     a.cmp(14, 13);
     a.b_cond(Cond::Hs, slow);
-    a.mov_imm(15, l.stride as u64);
-    a.mul(14, 14, 15);
-    a.add(14, 14, 12);
+    emit_slot_addr(a, l, (14, 14, 12, 15));
     a.ldrb(10, 14, i64::from(l.off_cell_tag));
     a.cmp_imm(10, i64::from(l.vmfn_disc));
     a.b_cond(Cond::Ne, slow);
@@ -5703,7 +5679,7 @@ fn emit_native_call(
     // (not x16: a load whose displacement does not encode computes its
     // address there, and the depth checks below read `Realm` fields at
     // large offsets, which clobbered it and failed the room check).
-    a.mov_imm(13, site);
+    a.mov_wide(13, site);
     for w in 0..CALL_WAYS as i64 {
         let next = a.new_label();
         a.ldr(15, 13, t0 + w * tsz + t_key);
@@ -5736,7 +5712,7 @@ fn emit_native_call(
             a.strb(10, 13, c_fresh);
             a.bind(store);
             a.str(9, 13, m_bits + m);
-            a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+            a.mov_wide(10, crate::object::proto_epoch_addr() as u64);
             a.ldr(10, 10, 0);
             a.str(10, 13, m_stamp + m);
             a.add_imm(10, 13, t0 + w * tsz);
@@ -5754,36 +5730,13 @@ fn emit_native_call(
     a.pre_call_hook_with(super::a64::IP0);
     // The depth limits (`call_with`'s recursion guard), no realm being
     // built, a nested call (`ctx.call_depth != 0`, as `call_compiled_with`
-    // requires).
-    a.ldr(11, CTX, i64::from(l.realm));
-    a.ldr(0, CTX, i64::from(l.call_depth));
-    a.cbz(0, slow);
-    a.ldr(1, 11, i64::from(l.max_depth));
-    a.cmp(0, 1);
-    a.b_cond(Cond::Hs, slow);
-    a.ldr(2, 11, i64::from(l.total_depth));
-    a.cmp(2, 1);
-    a.b_cond(Cond::Hs, slow);
-    a.ldrb(3, 11, i64::from(l.multi_realm));
-    a.cbnz(3, slow);
-    // The native stack, and this window on the register stack.
-    a.ldr(4, CTX, i64::from(l.stack));
-    a.ldr(5, 4, i64::from(STACK_SP_LIMIT));
-    a.mov_sp(6, SP);
-    a.cmp(6, 5);
-    a.b_cond(Cond::Lo, slow);
-    a.ldr(5, 4, i64::from(STACK_BASE));
-    a.cmp(REGS, 5);
-    a.b_cond(Cond::Lo, slow);
-    a.ldr(6, 4, i64::from(STACK_TOP)); // x6 = the header
-    a.cmp(REGS, 6);
-    a.b_cond(Cond::Hs, slow);
-    // Room: header, arguments and the callee's window under the limit.
-    a.ldr(5, 4, i64::from(STACK_LIMIT));
-    a.add_imm(7, 6, hdr_bytes);
-    a.add(7, 7, 17); // x7 = one past the callee's window
-    a.cmp(7, 5);
-    a.b_cond(Cond::Hi, slow);
+    // requires), the native stack, this window on the register stack, and
+    // room for the header, the arguments and the callee's window under the
+    // limit (`x6` = the header, `x7` = one past the callee's window).
+    // (Past the pre-call hook, the context's depth counts every enclosing
+    // inlined activation.)
+    let counted = i64::from(a.inlined_level());
+    super::a64_inline::emit_limits(a, l, (0, counted), (hdr_bytes, true), slow);
     // The header and the arguments.
     a.ldr(5, 4, i64::from(STACK_FRAMES));
     a.str(5, 6, 0);
@@ -6323,9 +6276,7 @@ fn emit_aux_read(a: &mut A64Assembler, l: &Layout, (obj, ms, cache): (u16, u64, 
     a.mov_w(14, 9);
     a.cmp(14, 13);
     a.b_cond(Cond::Hs, miss);
-    a.mov_imm(15, l.stride as u64);
-    a.mul(14, 14, 15);
-    a.add(14, 14, 12);
+    emit_slot_addr(a, l, (14, 14, 12, 15));
     a.ldrb(10, 14, i64::from(l.off_slot_occ));
     a.cmp_imm(10, i64::from(l.slot_occupied));
     a.b_cond(Cond::Ne, miss);
@@ -6335,20 +6286,7 @@ fn emit_aux_read(a: &mut A64Assembler, l: &Layout, (obj, ms, cache): (u16, u64, 
     a.cmp(10, 11);
     a.b_cond(Cond::Ne, miss);
     // A plain shaped object, of the cache's layout, the slot inline.
-    a.ldrb(10, 14, i64::from(l.off_cell_tag));
-    a.cmp_imm(10, i64::from(l.cell_object_disc));
-    a.b_cond(Cond::Ne, miss);
-    if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
-        a.ldrb(10, 14, i64::from(l.off_od_tag));
-        a.cmp_imm(10, i64::from(l.obj_shaped_disc));
-        a.b_cond(Cond::Ne, miss);
-    }
-    a.ldrb(10, 14, i64::from(l.off_jit_flags));
-    a.tbnz(
-        10,
-        crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
-        miss,
-    );
+    emit_object_family(a, l, true, miss);
     a.ldr(10, 14, i64::from(l.off_shape));
     a.mov_wide(11, cache);
     a.ldr(12, 11, i64::from(l.cache_shape_off));
@@ -6405,6 +6343,87 @@ fn fused_tests_enabled() -> bool {
 fn const_operands_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64CONSTOP").is_none_or(|v| v != "0"))
+}
+
+/// `dst` = `base` + `index` × the arena's slot stride (`dst` not `base`):
+/// two shifted adds for the 72-byte slot, else a multiply through
+/// `scratch`.
+pub(super) fn emit_slot_addr(
+    a: &mut A64Assembler,
+    l: &Layout,
+    (dst, index, base, scratch): (u8, u8, u8, u8),
+) {
+    if l.stride == 72 && dst != base {
+        a.add_shifted(dst, index, index, Shift::Lsl, 3);
+        a.add_shifted(dst, base, dst, Shift::Lsl, 3);
+    } else {
+        a.mov_imm(scratch, l.stride as u64);
+        a.mul(dst, index, scratch);
+        a.add(dst, dst, base);
+    }
+}
+
+/// To `miss` unless the arena slot `x14` holds an ordinary shaped object
+/// (and, with `exotic`, one without the host-exotic flag). Clobbers `x10`.
+pub(super) fn emit_object_family(a: &mut A64Assembler, l: &Layout, exotic: bool, miss: Label) {
+    emit_object_family_in(a, l, (14, 10), exotic, miss);
+}
+
+/// [`emit_object_family`] of the arena slot in register `at`, clobbering
+/// `scratch`: the cell tag and the flags byte tested together when the
+/// layout allows (the object's tag `0`, the flags byte right after it, the
+/// flag its bit 0).
+pub(super) fn emit_object_family_in(
+    a: &mut A64Assembler,
+    l: &Layout,
+    (at, scratch): (u8, u8),
+    exotic: bool,
+    miss: Label,
+) {
+    let exotic_bit = crate::object::JIT_FLAG_EXOTIC.trailing_zeros();
+    let same_tag = (l.off_od_tag, l.obj_shaped_disc) == (l.off_cell_tag, l.cell_object_disc);
+    if same_tag && l.cell_object_disc == 0 && family_pair_enabled() {
+        if !exotic {
+            a.ldrb(scratch, at, i64::from(l.off_cell_tag));
+            a.cbnz(scratch, miss);
+            return;
+        }
+        if l.off_jit_flags == l.off_cell_tag + 1 && exotic_bit == 0 {
+            // (`ldrh`: the tag in the low byte, the flags in the high.)
+            a.ldrh(scratch, at, i64::from(l.off_cell_tag));
+            a.tst_w_low_ones(scratch, 9);
+            a.b_cond(Cond::Ne, miss);
+            return;
+        }
+    }
+    a.ldrb(scratch, at, i64::from(l.off_cell_tag));
+    a.cmp_imm(scratch, i64::from(l.cell_object_disc));
+    a.b_cond(Cond::Ne, miss);
+    if !same_tag {
+        a.ldrb(scratch, at, i64::from(l.off_od_tag));
+        a.cmp_imm(scratch, i64::from(l.obj_shaped_disc));
+        a.b_cond(Cond::Ne, miss);
+    }
+    if exotic {
+        a.ldrb(scratch, at, i64::from(l.off_jit_flags));
+        a.tbnz(scratch, exotic_bit as u8, miss);
+    }
+}
+
+/// Whether [`emit_object_family`] tests the tag and the flags with one load
+/// (`KATAAN_JIT_A64FAMPAIR=0` tests each byte; read once per process).
+fn family_pair_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64FAMPAIR").is_none_or(|v| v != "0"))
+}
+
+/// Whether the body makes the constants just above `QNAN` (`undefined`,
+/// the booleans, the sentinels) from `QNAN_R`, one `add` each
+/// (`A64Assembler::set_base_reg`; `KATAAN_JIT_A64QCONST=0` moves them in
+/// whole; read once per process).
+fn qnan_consts_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64QCONST").is_none_or(|v| v != "0"))
 }
 
 /// Whether the native-call entry stores `undefined` only in the registers

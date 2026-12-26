@@ -101,7 +101,7 @@ pub(super) fn emit(
     a.ldr(10, 12, i64::from(recv));
     a.cmp(9, 10);
     a.b_cond(Cond::Ne, fill);
-    a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+    a.mov_wide(10, crate::object::proto_epoch_addr() as u64);
     a.ldr(10, 10, 0);
     a.ldr(11, 12, i64::from(stamp));
     a.cmp(10, 11);
@@ -127,9 +127,7 @@ pub(super) fn emit(
     a.cmp(14, 13);
     a.b_cond(Cond::Hs, general);
     a.ldr(13, 11, i64::from(l.heap_ptr));
-    a.mov_imm(15, l.stride as u64);
-    a.mul(14, 14, 15);
-    a.add(14, 14, 13);
+    super::a64_generic::emit_slot_addr(a, l, (14, 14, 13, 15));
     a.ldrb(10, 14, i64::from(l.off_cell_tag));
     a.cmp_imm(10, i64::from(t.bytes_disc));
     a.b_cond(Cond::Ne, general);

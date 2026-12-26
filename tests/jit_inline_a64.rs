@@ -35,8 +35,9 @@
 //! constructor's run of writes to its fresh `this`, made at once
 //! (`runs.cjs`), writes of values of every kind through sites compiled in
 //! with a layout (`stores.cjs`), ways of such a layout kept across adds to
-//! other objects (`addways.cjs`) and captured variables through their
-//! binding cells (`cells.cjs`). Every fixture runs interpreted
+//! other objects (`addways.cjs`), captured variables through their binding
+//! cells (`cells.cjs`) and methods read before their arguments
+//! (`methods.cjs`). Every fixture runs interpreted
 //! (`KATAAN_JIT=0`), with the default tiering, and with every function
 //! compiled on its first call (`KATAAN_JIT=eager`), which must all print
 //! Node's output.
@@ -265,6 +266,13 @@ fn ways_across_adds_match_node() {
 #[test]
 fn binding_cells_match_node() {
     check("cells.cjs");
+}
+
+/// Methods read before their arguments, whose reads keep proofs
+/// (`methods.cjs`).
+#[test]
+fn method_reads_match_node() {
+    check("methods.cjs");
 }
 
 /// A recursive function compiled before its calls of itself had a callee

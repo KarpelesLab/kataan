@@ -314,7 +314,7 @@ pub(super) fn emit_enum_hit(
     a.ldr(13, 14, i64::from(l.off_proto));
     a.cmp(12, 13);
     a.b_cond(Cond::Ne, miss);
-    a.mov_imm(12, crate::object::proto_epoch_addr() as u64);
+    a.mov_wide(12, crate::object::proto_epoch_addr() as u64);
     a.ldr(12, 12, 0);
     a.ldr(13, 11, off!(KeyTable, stamp));
     a.cmp(12, 13);
@@ -361,20 +361,7 @@ fn key_slot(a: &mut A64Assembler, l: &Layout, (site, lp, key): (u64, Loop, Reg),
 /// To `miss` unless the slot in `x14` holds a shaped ordinary object
 /// without the exotic flag. Clobbers `x10`.
 fn plain_object(a: &mut A64Assembler, l: &Layout, miss: Label) {
-    a.ldrb(10, 14, i64::from(l.off_cell_tag));
-    a.cmp_imm(10, i64::from(l.cell_object_disc));
-    a.b_cond(Cond::Ne, miss);
-    if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
-        a.ldrb(10, 14, i64::from(l.off_od_tag));
-        a.cmp_imm(10, i64::from(l.obj_shaped_disc));
-        a.b_cond(Cond::Ne, miss);
-    }
-    a.ldrb(10, 14, i64::from(l.off_jit_flags));
-    a.tbnz(
-        10,
-        crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
-        miss,
-    );
+    super::a64_generic::emit_object_family(a, l, true, miss);
 }
 
 /// The loop's liveness check `dst = key in obj` (see the module docs):
@@ -576,7 +563,7 @@ pub(super) fn emit_fncall_check(a: &mut A64Assembler, f: Reg, cs: u64, miss: Lab
     a.ldr(10, 12, at(core::mem::offset_of!(FnCallMemo, recv)));
     a.cmp(9, 10);
     a.b_cond(Cond::Ne, miss);
-    a.mov_imm(10, crate::object::proto_epoch_addr() as u64);
+    a.mov_wide(10, crate::object::proto_epoch_addr() as u64);
     a.ldr(10, 10, 0);
     a.ldr(11, 12, at(core::mem::offset_of!(FnCallMemo, stamp)));
     a.cmp(10, 11);

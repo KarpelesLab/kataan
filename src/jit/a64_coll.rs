@@ -164,9 +164,7 @@ fn walk(a: &mut A64Assembler, l: &Layout, (src, dst, scratch): (u8, u8, u8), mis
     a.mov_w(dst, src);
     a.cmp(dst, HL);
     a.b_cond(Cond::Hs, miss);
-    a.mov_imm(scratch, l.stride as u64);
-    a.mul(dst, dst, scratch);
-    a.add(dst, dst, HP);
+    super::a64_generic::emit_slot_addr(a, l, (dst, dst, HP, scratch));
 }
 
 /// To `miss` unless storing the value in `v` into the cell whose slot is

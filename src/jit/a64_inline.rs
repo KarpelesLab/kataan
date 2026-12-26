@@ -795,6 +795,128 @@ pub(crate) fn emit_prologue(a: &mut A64Assembler, s: &Slots) {
     }
 }
 
+/// Whether a body keeps an activation limits proof ([`emit_limits`];
+/// `KATAAN_JIT_A64ACTLIM=0` checks every limit at every call; read once per
+/// process).
+pub(crate) fn act_limits_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64ACTLIM").is_none_or(|v| v != "0"))
+}
+
+/// Room below the stack pointer the activation limits proof asks for past
+/// the thread's limit: a `new`'s call sequence calls with the slot of its
+/// `this` (16 bytes) below the body's stack pointer.
+const ACT_SP_MARGIN: i64 = 64;
+
+/// The limits of a native call sequence (and of an inlined call's guard):
+/// a nested call (`ctx.call_depth != 0`, as `call_compiled_with` requires)
+/// under both depth limits with `extra` more activations, no realm being
+/// built, the native stack above its limit, this window on the register
+/// stack and room under the stack's limit for `room` bytes above its top
+/// (plus `x17` with `plus_x17`), else to `fail`. At most `counted` of the
+/// inlined activations enclosing the code are counted in the context's
+/// depth here (materialized). Leaves `x11` = the realm,
+/// `x0` / `x2` = the context's and the realm's depths, `x4` = the register
+/// stack, `x6` = its top and `x7` = the top plus the room; clobbers `x1`,
+/// `x3`, `x5`.
+///
+/// With the body's **activation limits proof** (`A64Assembler::act_limits`:
+/// a frame word every entry's prologue empties, which calls keep), most of
+/// that holds for the activation's whole life once one check passed with a
+/// margin. The window and the stack pointer at a call site are the
+/// activation's own (a `new`'s `this` slot aside, [`ACT_SP_MARGIN`]), the
+/// thread's stack limit is fixed while it runs, and the depths at any site
+/// are the activation's own plus its inlined activations materialized
+/// there (at most the body's levels), every call restoring them before it
+/// returns. So a check that finds the context's depth above `counted`
+/// (the activation's own, then, nonzero) and both depths the margin below
+/// the limit proves the depth limits for every later site and guard of
+/// the activation (the margin twice the body's levels: a guard counts its
+/// pending levels on top of the materialized ones); later checks then test
+/// only the realm guard (a callee may have built a realm) and the room (a
+/// collection may have pulled the stack's limit down). A check that passes
+/// without the margin still calls, proving nothing.
+pub(crate) fn emit_limits(
+    a: &mut A64Assembler,
+    l: &Layout,
+    (extra, counted): (i64, i64),
+    (room, plus_x17): (i64, bool),
+    fail: Label,
+) {
+    use super::call_seq::{STACK_BASE, STACK_LIMIT, STACK_SP_LIMIT, STACK_TOP};
+    let act = a.act_limits().filter(|_| act_limits_enabled());
+    let have_top = a.new_label();
+    let proved = a.new_label();
+    a.ldr(11, CTX, i64::from(l.realm));
+    a.ldr(0, CTX, i64::from(l.call_depth));
+    a.ldr(2, 11, i64::from(l.total_depth));
+    a.ldr(4, CTX, i64::from(l.stack));
+    if let Some((w, _)) = act {
+        a.ldr(3, FP, w);
+        a.cbnz(3, proved);
+    }
+    a.cbz(0, fail);
+    a.ldr(1, 11, i64::from(l.max_depth));
+    if extra > 0 {
+        a.add_imm(3, 0, extra);
+        a.cmp(3, 1);
+    } else {
+        a.cmp(0, 1);
+    }
+    a.b_cond(Cond::Hs, fail);
+    if extra > 0 {
+        a.add_imm(3, 2, extra);
+        a.cmp(3, 1);
+    } else {
+        a.cmp(2, 1);
+    }
+    a.b_cond(Cond::Hs, fail);
+    a.ldrb(3, 11, i64::from(l.multi_realm));
+    a.cbnz(3, fail);
+    a.ldr(5, 4, i64::from(STACK_SP_LIMIT));
+    a.mov_sp(6, SP);
+    a.cmp(6, 5);
+    a.b_cond(Cond::Lo, fail);
+    a.ldr(5, 4, i64::from(STACK_BASE));
+    a.cmp(REGS, 5);
+    a.b_cond(Cond::Lo, fail);
+    a.ldr(6, 4, i64::from(STACK_TOP));
+    a.cmp(REGS, 6);
+    a.b_cond(Cond::Hs, fail);
+    if let Some((w, margin)) = act {
+        // (The proof, when the activation's own depth is nonzero and the
+        // margin holds too.)
+        a.cmp_imm(0, counted);
+        a.b_cond(Cond::Ls, have_top);
+        a.add_imm(3, 0, margin);
+        a.cmp(3, 1);
+        a.b_cond(Cond::Hs, have_top);
+        a.add_imm(3, 2, margin);
+        a.cmp(3, 1);
+        a.b_cond(Cond::Hs, have_top);
+        a.mov_sp(3, SP);
+        a.sub_imm(3, 3, ACT_SP_MARGIN);
+        a.ldr(5, 4, i64::from(STACK_SP_LIMIT));
+        a.cmp(3, 5);
+        a.b_cond(Cond::Lo, have_top);
+        a.mov_imm(3, 1);
+        a.str(3, FP, w);
+        a.b(have_top);
+        a.bind(proved);
+        a.ldrb(3, 11, i64::from(l.multi_realm));
+        a.cbnz(3, fail);
+        a.ldr(6, 4, i64::from(STACK_TOP));
+    }
+    a.bind(have_top);
+    a.ldr(5, 4, i64::from(STACK_LIMIT));
+    a.add_imm(7, 6, room);
+    if plus_x17 {
+        a.add(7, 7, 17);
+    }
+    a.cmp(7, 5);
+    a.b_cond(Cond::Hi, fail);
+}
+
 /// Whether a body's guards share the proof of their limits ([`Slots::limits`];
 /// `KATAAN_JIT_A64LIMITS=0` turns it off; read once per process).
 pub(crate) fn limits_proofs_enabled() -> bool {
@@ -916,6 +1038,24 @@ fn fill_way(a: &mut A64Assembler, l: &Layout, way: Option<super::a64_recv::Site>
     a.bind(skip);
 }
 
+/// [`fill_way`] with the bitwise NOT of the receiver's bits in register
+/// `not` (kept). Clobbers `x11`, `x12`.
+fn fill_way_not(a: &mut A64Assembler, l: &Layout, way: Option<super::a64_recv::Site>, not: u8) {
+    let Some(w) = way.filter(|w| w.fill) else {
+        return;
+    };
+    let skip = a.new_label();
+    if let Some(shape) = w.shape {
+        a.ldr(11, 14, i64::from(l.off_shape));
+        a.mov_wide(12, shape);
+        a.cmp(11, 12);
+        a.b_cond(Cond::Ne, skip);
+    }
+    a.str(not, FP, w.key);
+    a.str(14, FP, w.key + 8);
+    a.bind(skip);
+}
+
 /// Emits guard `g` (`Op::InlineGuard { dst, key, caps, n_caps, .. }`): see
 /// the module docs. `ms` is the call op's method site for a
 /// [`Src::Method`] guard, the accessor site for a [`Src::Accessor`] one,
@@ -939,7 +1079,7 @@ pub(crate) fn emit_guard(
     walks: &Walks<'_>,
     (hit, miss, fused): (Label, Label, bool),
 ) {
-    use super::call_seq::{FRAME_HEADER, STACK_BASE, STACK_LIMIT, STACK_SP_LIMIT, STACK_TOP};
+    use super::call_seq::FRAME_HEADER;
     let fail = a.new_label();
     let proven = a.new_label();
     // A polymorphic site's later way: the callee its first way found, the
@@ -1019,28 +1159,25 @@ pub(crate) fn emit_guard(
                 a.cbz(11, deep);
                 a.ldr(9, REGS, slot(recv));
                 (walks.walk)(a, deep);
-                a.ldrb(10, 14, i64::from(l.off_cell_tag));
-                a.cmp_imm(10, i64::from(l.cell_object_disc));
-                a.b_cond(Cond::Ne, deep);
-                if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
-                    a.ldrb(10, 14, i64::from(l.off_od_tag));
-                    a.cmp_imm(10, i64::from(l.obj_shaped_disc));
+                super::a64_generic::emit_object_family(a, l, true, deep);
+                if l.off_proto == l.off_shape + 8 && p.proto == sh + 8 {
+                    // (The shape word and `[[Prototype]]` as a pair, against
+                    // the proof's pair.)
+                    a.ldp(10, 12, 14, l.off_shape);
+                    a.ldp(11, 13, FP, sh as i32);
+                    a.cmp(10, 11);
+                    a.ccmp(12, 13, 0, Cond::Eq);
+                    a.b_cond(Cond::Ne, deep);
+                } else {
+                    a.ldr(10, 14, i64::from(l.off_shape));
+                    a.ldr(11, FP, sh);
+                    a.cmp(10, 11);
+                    a.b_cond(Cond::Ne, deep);
+                    a.ldr(10, 14, i64::from(l.off_proto));
+                    a.ldr(11, FP, p.proto);
+                    a.cmp(10, 11);
                     a.b_cond(Cond::Ne, deep);
                 }
-                a.ldrb(10, 14, i64::from(l.off_jit_flags));
-                a.tbnz(
-                    10,
-                    crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
-                    deep,
-                );
-                a.ldr(10, 14, i64::from(l.off_shape));
-                a.ldr(11, FP, sh);
-                a.cmp(10, 11);
-                a.b_cond(Cond::Ne, deep);
-                a.ldr(10, 14, i64::from(l.off_proto));
-                a.ldr(11, FP, p.proto);
-                a.cmp(10, 11);
-                a.b_cond(Cond::Ne, deep);
                 a.ldr(10, 14, i64::from(l.off_extra));
                 a.cbz(10, no_acc);
                 a.ldr(10, 10, i64::from(l.extra_rare));
@@ -1048,16 +1185,15 @@ pub(crate) fn emit_guard(
                 a.ldr(10, 10, i64::from(l.rare_acc_len));
                 a.cbnz(10, deep);
                 a.bind(no_acc);
-                a.ldr(15, FP, p.holder);
+                a.ldp(15, 10, FP, p.holder as i32);
                 a.ldr(9, 15, 0);
-                a.ldr(10, FP, p.method);
                 a.cmp(9, 10);
                 a.b_cond(Cond::Ne, deep);
-                fill_way(a, l, walks.way, recv);
-                // (This receiver's identity proof from here.)
+                // (This receiver's identity proof from here, and its way.)
                 a.ldr(10, REGS, slot(recv));
                 a.mvn(10, 10);
                 a.str(10, FP, p.key);
+                fill_way_not(a, l, walks.way, 10);
                 a.ldr(12, FP, p.caps);
                 a.b(proven);
                 a.bind(deep);
@@ -1198,9 +1334,7 @@ pub(crate) fn emit_guard(
         a.mov_w(14, 9);
         a.cmp(14, 13);
         a.b_cond(Cond::Hs, early);
-        a.mov_imm(15, l.stride as u64);
-        a.mul(14, 14, 15);
-        a.add(14, 14, 12);
+        super::a64_generic::emit_slot_addr(a, l, (14, 14, 12, 15));
         a.ldrb(10, 14, i64::from(l.off_cell_tag));
         a.cmp_imm(10, i64::from(l.vmfn_disc));
         a.b_cond(Cond::Ne, early);
@@ -1261,38 +1395,15 @@ pub(crate) fn emit_guard(
             a.ldr(11, FP, s.limits());
             a.cbnz(11, limits_ok);
         }
-        a.ldr(11, CTX, i64::from(l.realm));
-        a.ldr(0, CTX, i64::from(l.call_depth));
-        a.cbz(0, early);
-        a.ldr(1, 11, i64::from(l.max_depth));
-        if extra > 0 {
-            a.add_imm(0, 0, extra);
-        }
-        a.cmp(0, 1);
-        a.b_cond(Cond::Hs, early);
-        a.ldr(2, 11, i64::from(l.total_depth));
-        if extra > 0 {
-            a.add_imm(2, 2, extra);
-        }
-        a.cmp(2, 1);
-        a.b_cond(Cond::Hs, early);
-        a.ldrb(3, 11, i64::from(l.multi_realm));
-        a.cbnz(3, early);
-        a.ldr(4, CTX, i64::from(l.stack));
-        a.ldr(5, 4, i64::from(STACK_SP_LIMIT));
-        a.mov_sp(6, SP);
-        a.cmp(6, 5);
-        a.b_cond(Cond::Lo, early);
-        a.ldr(5, 4, i64::from(STACK_BASE));
-        a.cmp(REGS, 5);
-        a.b_cond(Cond::Lo, early);
-        a.ldr(6, 4, i64::from(STACK_TOP));
-        a.cmp(REGS, 6);
-        a.b_cond(Cond::Hs, early);
-        a.ldr(5, 4, i64::from(STACK_LIMIT));
-        a.add_imm(7, 6, hdr_bytes);
-        a.cmp(7, 5);
-        a.b_cond(Cond::Hi, early);
+        // (The enclosing levels may be materialized, counted in the
+        // context's depth, or pending.)
+        emit_limits(
+            a,
+            l,
+            (extra, i64::from(g.level) - 1),
+            (hdr_bytes, false),
+            early,
+        );
         if shared {
             a.mov_imm(11, 1);
             a.str(11, FP, s.limits());
@@ -1380,20 +1491,7 @@ fn emit_poly_memos(
     use super::props::entry_off as E;
     let none = a.new_label();
     let no_acc = a.new_label();
-    a.ldrb(10, 14, i64::from(l.off_cell_tag));
-    a.cmp_imm(10, i64::from(l.cell_object_disc));
-    a.b_cond(Cond::Ne, fail);
-    if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
-        a.ldrb(10, 14, i64::from(l.off_od_tag));
-        a.cmp_imm(10, i64::from(l.obj_shaped_disc));
-        a.b_cond(Cond::Ne, fail);
-    }
-    a.ldrb(10, 14, i64::from(l.off_jit_flags));
-    a.tbnz(
-        10,
-        crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
-        fail,
-    );
+    super::a64_generic::emit_object_family(a, l, true, fail);
     a.ldr(10, 14, i64::from(l.off_extra));
     a.cbz(10, no_acc);
     a.ldr(10, 10, i64::from(l.extra_rare));
@@ -1405,7 +1503,7 @@ fn emit_poly_memos(
     // x5 = the shape, x6 = the `[[Prototype]]`, x7 = the epoch.
     a.ldr(5, 14, i64::from(l.off_shape));
     a.ldr(6, 14, i64::from(l.off_proto));
-    a.mov_imm(7, crate::object::proto_epoch_addr() as u64);
+    a.mov_wide(7, crate::object::proto_epoch_addr() as u64);
     a.ldr(7, 7, 0);
     let size = core::mem::size_of::<PolyMemo>() as i64;
     let f = |o: usize| o as i64;
@@ -1467,7 +1565,7 @@ fn fill_poly_memo(a: &mut A64Assembler, (memos, keys): (u64, &[u64])) {
     let size = core::mem::size_of::<PolyMemo>() as i64;
     a.ldr_w(4, 3, i64::from(E::DEPTH));
     a.cbz(4, done);
-    a.mov_imm(7, crate::object::proto_epoch_addr() as u64);
+    a.mov_wide(7, crate::object::proto_epoch_addr() as u64);
     a.ldr(7, 7, 0);
     for (w, &key) in keys.iter().enumerate() {
         let next = a.new_label();
@@ -1521,20 +1619,7 @@ fn emit_accessor_lookup(
     (got, fail): (Label, Label),
 ) {
     use super::props::entry_off as E;
-    a.ldrb(10, 14, i64::from(l.off_cell_tag));
-    a.cmp_imm(10, i64::from(l.cell_object_disc));
-    a.b_cond(Cond::Ne, fail);
-    if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
-        a.ldrb(10, 14, i64::from(l.off_od_tag));
-        a.cmp_imm(10, i64::from(l.obj_shaped_disc));
-        a.b_cond(Cond::Ne, fail);
-    }
-    a.ldrb(10, 14, i64::from(l.off_jit_flags));
-    a.tbnz(
-        10,
-        crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
-        fail,
-    );
+    super::a64_generic::emit_object_family(a, l, true, fail);
     let no_acc = a.new_label();
     a.ldr(10, 14, i64::from(l.off_extra));
     a.cbz(10, no_acc);
@@ -1580,7 +1665,7 @@ fn emit_accessor_lookup(
     a.cbz(10, next);
     a.ldr_w(10, 3, i64::from(E::DEPTH));
     a.cbz(10, next);
-    a.mov_imm(11, crate::object::proto_epoch_addr() as u64);
+    a.mov_wide(11, crate::object::proto_epoch_addr() as u64);
     a.ldr(11, 11, 0);
     a.ldr(12, 3, i64::from(E::STAMP));
     a.cmp(11, 12);

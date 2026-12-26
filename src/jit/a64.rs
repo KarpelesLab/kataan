@@ -187,6 +187,12 @@ pub(crate) struct A64Assembler {
     /// Frame words emptied after every inline property add
     /// ([`clear_after_adds`](Self::clear_after_adds)).
     clear_after_add: Vec<i64>,
+    /// A register known to hold a constant from here on, and that constant
+    /// ([`set_base_reg`](Self::set_base_reg)).
+    base: Option<(Reg, u64)>,
+    /// The body's activation limits proof: its frame word and the depth
+    /// margin it is made for ([`set_act_limits`](Self::set_act_limits)).
+    act_limits: Option<(i64, i64)>,
 }
 
 impl A64Assembler {
@@ -233,6 +239,28 @@ impl A64Assembler {
             self.str(ZR, FP, d);
             self.bind(kept);
         }
+    }
+
+    /// From now on, register `reg` holds `value` wherever the code emitted
+    /// next runs (`None`: no register is known to), so a constant within
+    /// 4,095 above it is one `add` from it in [`mov_imm`](Self::mov_imm)
+    /// (the generic body's `QNAN` mask: `undefined`, the booleans, the
+    /// sentinels).
+    pub(crate) fn set_base_reg(&mut self, base: Option<(Reg, u64)>) {
+        self.base = base;
+    }
+
+    /// The body's **activation limits proof** (`a64_inline::emit_limits`):
+    /// the frame word `[fp + disp]`, emptied by every entry's prologue (not
+    /// by calls), and the depth margin `margin` its full check proves.
+    pub(crate) fn set_act_limits(&mut self, at: Option<(i64, i64)>) {
+        self.act_limits = at;
+    }
+
+    /// The body's activation limits proof, if it keeps one.
+    #[must_use]
+    pub(crate) fn act_limits(&self) -> Option<(i64, i64)> {
+        self.act_limits
     }
 
     /// The bytes emitted so far.
@@ -370,6 +398,14 @@ impl A64Assembler {
     /// Loads the 64-bit constant `v` into `xd` in the fewest `movz`/`movn` +
     /// `movk` instructions (one to four).
     pub(crate) fn mov_imm(&mut self, d: Reg, v: u64) {
+        // (A value just above the base register's: one `add`.)
+        if let Some((b, base)) = self.base
+            && b != d
+            && v.wrapping_sub(base) < 4096
+        {
+            self.add_imm(d, b, v.wrapping_sub(base) as i64);
+            return;
+        }
         let half = |i: u8| ((v >> (16 * u32::from(i))) & 0xFFFF) as u16;
         let zeros = (0..4).filter(|&i| half(i) == 0).count();
         let ones = (0..4).filter(|&i| half(i) == 0xFFFF).count();
@@ -570,6 +606,23 @@ impl A64Assembler {
     /// `tst xn, xm` (`ands xzr, xn, xm`).
     pub(crate) fn tst(&mut self, n: Reg, m: Reg) {
         self.emit(0xEA00_0000 | rm(m) | rn(n) | rd(ZR));
+    }
+
+    /// `ccmp xn, xm, #nzcv, cond`: the flags of `cmp xn, xm` when `cond`
+    /// holds, else `nzcv`.
+    pub(crate) fn ccmp(&mut self, n: Reg, m: Reg, nzcv: u8, cond: Cond) {
+        self.emit(0xFA40_0000 | rm(m) | ((cond as u32) << 12) | rn(n) | u32::from(nzcv & 0xF));
+    }
+
+    /// `tst wn, #(2^ones - 1)` (`ones` in `1..=31`: the logical immediate
+    /// of that many low ones).
+    pub(crate) fn tst_w_low_ones(&mut self, n: Reg, ones: u32) {
+        if !(1..=31).contains(&ones) {
+            self.fail();
+            return;
+        }
+        // ands wzr, wn, #imm: N = 0, immr = 0, imms = ones - 1.
+        self.emit(0x7200_0000 | ((ones - 1) << 10) | rn(n) | rd(ZR));
     }
 
     /// `and wd, wn, wm`.
@@ -1140,6 +1193,9 @@ pub(crate) struct PreCall {
     pub hdr: i64,
     /// The materialization stub (`bl`).
     pub stub: Label,
+    /// The activation's inlining level (`1` the outermost): once the stub
+    /// ran, the context's call depth counts this many inlined activations.
+    pub level: u8,
 }
 
 impl A64Assembler {
@@ -1153,6 +1209,13 @@ impl A64Assembler {
     #[must_use]
     pub(crate) fn in_inlined(&self) -> bool {
         self.pre_call.is_some()
+    }
+
+    /// The inlining level of the activation the code emitted now runs in
+    /// (`0`: the body's own).
+    #[must_use]
+    pub(crate) fn inlined_level(&self) -> u8 {
+        self.pre_call.map_or(0, |p| p.level)
     }
 
     /// Before Rust code runs in an inlined activation: `ldr x17, [fp,
