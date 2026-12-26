@@ -1119,6 +1119,33 @@ fn regexp_site_call(
     ))
 }
 
+/// `Call(method, recv, args…)` of the built-in `method` (bits) through the
+/// host directly, with no by-name re-resolution; the arguments are
+/// registers `args` of `regs`, handed over in a small array for the common
+/// arities (no [`ArgBuf`](super::ArgBuf)).
+fn host_call(
+    ctx: &mut Ctx,
+    method: u64,
+    recv: NanBox,
+    regs: &[NanBox],
+    args: &[Reg],
+) -> Result<NanBox, VmError> {
+    let method = NanBox::from_bits(method);
+    let call = |ctx: &mut Ctx, argv: &[NanBox]| {
+        with_host_regs(ctx, regs, |host| host.call(method, recv, argv))
+            .unwrap_or(Err(super::HostError::Fault))
+            .map_err(VmError::from)
+    };
+    let r = |i: &Reg| regs[*i as usize];
+    match args {
+        [] => call(ctx, &[]),
+        [a] => call(ctx, &[r(a)]),
+        [a, b] => call(ctx, &[r(a), r(b)]),
+        [a, b, c] => call(ctx, &[r(a), r(b), r(c)]),
+        _ => call(ctx, &super::ArgBuf::from_regs(regs, args)),
+    }
+}
+
 /// `Call(method, recv, args)` for `method` the intrinsic
 /// `RegExp.prototype.exec` / `test` and `recv` a RegExp: the host's call of
 /// it with its one argument (both read only the first), with no by-name
@@ -2205,13 +2232,7 @@ fn run_op(
             return Some(r);
         }
         if all {
-            let method = NanBox::from_bits(method);
-            let argv = super::ArgBuf::from_regs(regs, args);
-            return Some(
-                with_host_regs(ctx, regs, |host| host.call(method, recv, &argv))
-                    .unwrap_or(Err(super::HostError::Fault))
-                    .map_err(VmError::from),
-            );
+            return Some(host_call(ctx, method, recv, regs, args));
         }
     }
     // A string matched against a RegExp the host can match in one step.
@@ -2226,13 +2247,7 @@ fn run_op(
         {
             return Some(r.map_err(VmError::from));
         }
-        let method = NanBox::from_bits(method);
-        let argv = super::ArgBuf::from_regs(regs, args);
-        return Some(
-            with_host_regs(ctx, regs, |host| host.call(method, recv, &argv))
-                .unwrap_or(Err(super::HostError::Fault))
-                .map_err(VmError::from),
-        );
+        return Some(host_call(ctx, method, recv, regs, args));
     }
     // A string searched with a RegExp whose `@@search` and `exec` are the
     // intrinsics: that `@@search`, without the general call's GetMethod and
@@ -2248,37 +2263,19 @@ fn run_op(
         {
             return Some(r.map_err(VmError::from));
         }
-        let method = NanBox::from_bits(method);
-        let argv = super::ArgBuf::from_regs(regs, args);
-        return Some(
-            with_host_regs(ctx, regs, |host| host.call(method, recv, &argv))
-                .unwrap_or(Err(super::HostError::Fault))
-                .map_err(VmError::from),
-        );
+        return Some(host_call(ctx, method, recv, regs, args));
     }
     if matches!(op, FastOp::PromiseResolve) {
         if let Some(p) = promise_resolve_fast(ctx, h, arg(0)) {
             return Some(Ok(p));
         }
-        let method = NanBox::from_bits(method);
-        let argv = super::ArgBuf::from_regs(regs, args);
-        return Some(
-            with_host_regs(ctx, regs, |host| host.call(method, recv, &argv))
-                .unwrap_or(Err(super::HostError::Fault))
-                .map_err(VmError::from),
-        );
+        return Some(host_call(ctx, method, recv, regs, args));
     }
     if matches!(op, FastOp::ObjAssign) {
         if let Some(v) = obj_assign_fast(&mut ctx.realm, regs, args) {
             return Some(Ok(v));
         }
-        let method = NanBox::from_bits(method);
-        let argv = super::ArgBuf::from_regs(regs, args);
-        return Some(
-            with_host_regs(ctx, regs, |host| host.call(method, recv, &argv))
-                .unwrap_or(Err(super::HostError::Fault))
-                .map_err(VmError::from),
-        );
+        return Some(host_call(ctx, method, recv, regs, args));
     }
     let realm = &mut ctx.realm;
     let v = match op {
@@ -2723,13 +2720,7 @@ fn run_op(
             return Some(regexp_call(ctx, method, recv, regs, args, false));
         }
         FastOp::HostDirect => {
-            let method = NanBox::from_bits(method);
-            let argv = super::ArgBuf::from_regs(regs, args);
-            return Some(
-                with_host_regs(ctx, regs, |host| host.call(method, recv, &argv))
-                    .unwrap_or(Err(super::HostError::Fault))
-                    .map_err(VmError::from),
-            );
+            return Some(host_call(ctx, method, recv, regs, args));
         }
         #[cfg(feature = "std")]
         FastOp::NumToFixed => {

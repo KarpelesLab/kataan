@@ -5941,7 +5941,6 @@ pub(crate) fn jit_helper_call_native_got(
         #[allow(unsafe_code)]
         let op = unsafe { &*op_raw };
         note_jit_site_raw(ctx_raw, regs_raw, op);
-    note_jit_site_raw(ctx_raw, regs_raw, op);
         let Op::CallWithMethod {
             dst,
             callee,
