@@ -321,6 +321,12 @@ pub(crate) struct Region {
     /// Per region pc: a `RequireObjectCoercible` of a receiver walked on
     /// entry (an object), which emits nothing.
     roc_free: Vec<bool>,
+    /// Whether this is the **double version** of the region with the same
+    /// header: planned with no integer kept in a general register, it is
+    /// emitted beneath that one, whose entries go to its entries (at the
+    /// header, at an inner loop's) when an integer they would load is no
+    /// int32.
+    is_alt: bool,
 }
 
 /// Where an invariant receiver ([`Region::inv`], [`Inner::inv`]) or array
@@ -368,14 +374,19 @@ pub(crate) struct Plan {
     /// so far, `(header, the region's label past that loop's entry walks,
     /// the baseline's own code for the header past its entry)`
     /// ([`Emitter::run_inner`]).
-    inner: core::cell::RefCell<Vec<(usize, Label, Label)>>,
+    inner: core::cell::RefCell<Vec<InnerLabels>>,
 }
+
+/// [`Plan::inner`]'s labels of an inner loop's header: `(header, the
+/// region's label past that loop's walks, the baseline's own code for the
+/// header, and the double version's label past them and its entry there)`.
+type InnerLabels = (usize, Label, Label, Option<(Label, Label)>);
 
 #[cfg(test)]
 impl Plan {
-    /// How many regions the body has.
+    /// How many regions the body has (double versions aside).
     fn len(&self) -> usize {
-        self.regions.len()
+        self.regions.iter().filter(|r| !r.is_alt).count()
     }
 
     /// Whether the body has none.
@@ -791,7 +802,7 @@ pub(crate) fn plan(ops: &[Op], n_regs: usize, entries: &[usize], addrs: &SiteAdd
         if taken.iter().any(|&(h, e)| h <= end && head <= e) {
             continue;
         }
-        let cx = Cx {
+        let mut cx = Cx {
             ops,
             head,
             end,
@@ -800,11 +811,24 @@ pub(crate) fn plan(ops: &[Op], n_regs: usize, entries: &[usize], addrs: &SiteAdd
             is_live: &is_live,
             landing: &landing,
             loops: &loops,
+            ints: true,
         };
         let r = plan_region(&cx, &ps);
         if r.is_some() {
             taken.push((head, end));
         }
+        // A region with integers gets a double version, which its entries
+        // go to when an integer they load is no int32 (an `i++` past
+        // 2^31 - 1 left for the baseline, whose back-edge enters again).
+        cx.ints = false;
+        let alt = r
+            .as_ref()
+            .filter(|r| r.promos.iter().any(|p| p.int))
+            .and_then(|_| plan_region(&cx, &ps))
+            .map(|mut a| {
+                a.is_alt = true;
+                a
+            });
         if log_enabled() {
             match &r {
                 Some(r) => std::eprintln!(
@@ -820,15 +844,22 @@ pub(crate) fn plan(ops: &[Op], n_regs: usize, entries: &[usize], addrs: &SiteAdd
                 ),
                 None => std::eprintln!("[a64num] loop {head}..={end}: no region"),
             }
+            if alt.is_some() {
+                std::eprintln!("[a64num] region {head}..={end}: and its double version");
+            }
         }
-        if let Some(r) = r {
+        for r in r.into_iter().chain(alt) {
             out.regions.push(r);
             out.leaves.push(core::cell::UnsafeCell::new(0));
         }
     }
-    // (In pc order, as the emitter meets their headers.)
+    // (In pc order, as the emitter meets their headers; a double version
+    // after its region. Each region keeps its leave counter.)
     let mut order: Vec<usize> = (0..out.regions.len()).collect();
-    order.sort_by_key(|&k| out.regions[k].head);
+    order.sort_by_key(|&k| (out.regions[k].head, out.regions[k].is_alt));
+    let mut leaves: Vec<Option<core::cell::UnsafeCell<u64>>> =
+        out.leaves.into_iter().map(Some).collect();
+    out.leaves = order.iter().filter_map(|&k| leaves[k].take()).collect();
     let mut regions: Vec<Option<Region>> = out.regions.into_iter().map(Some).collect();
     out.regions = order.iter().filter_map(|&k| regions[k].take()).collect();
     out
@@ -1034,6 +1065,9 @@ struct Cx<'a> {
     landing: &'a [bool],
     /// A nest's inner loops, as `(header, back-edge)`.
     loops: &'a [(usize, usize)],
+    /// Whether the region may keep integers in general registers (else it
+    /// is a double version, [`Region::is_alt`]).
+    ints: bool,
 }
 
 impl Cx<'_> {
@@ -1732,7 +1766,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
     // interval; one left without (more than `INT_REGS` at once) is no
     // integer, and the classification is made again without it.
     let mut promos: Vec<Promo> = Vec::new();
-    while int_enabled() {
+    while cx.ints && int_enabled() {
         let ints = int_regs(cx, &body, &rows, &konsts, &excluded);
         let mut icands: Vec<(u16, u32, usize, usize)> = ints
             .iter()
@@ -2222,6 +2256,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
         wsite,
         gmsite,
         roc_free,
+        is_alt: false,
     })
 }
 
@@ -2269,39 +2304,70 @@ type ExitKind = (Mask, Option<u16>, bool);
 /// baseline's label for `pc`, before its own code for that op), or the
 /// entry at `pc` of a region whose inner loop's header it is.
 pub(crate) fn emit(a: &mut A64Assembler, plan: &Plan, pc: usize, env: &Env) {
-    if let Some(k) = plan.regions.iter().position(|r| r.head == pc) {
+    let at = |alt: bool| {
+        plan.regions
+            .iter()
+            .position(|r| r.head == pc && r.is_alt == alt)
+    };
+    if let Some(k) = at(false) {
         let r = &plan.regions[k];
-        let rl: Vec<Label> = (r.head..=r.end).map(|_| a.new_label()).collect();
+        let ka = at(true);
+        let labels = |a: &mut A64Assembler| -> Vec<Label> {
+            (r.head..=r.end).map(|_| a.new_label()).collect()
+        };
+        let rl = labels(a);
+        let rla = ka.map(|_| labels(a));
         // Its inner loops' entries, emitted at their headers later on.
         let mut inner = plan.inner.borrow_mut();
         inner.retain(|x| x.0 < r.head || x.0 > r.end);
         for l in &r.loops {
-            inner.push((l.head, rl[l.head - r.head], a.new_label()));
+            let i = l.head - r.head;
+            let alt = rla.as_ref().map(|v| (v[i], a.new_label()));
+            inner.push((l.head, rl[i], a.new_label(), alt));
         }
-        let ibase = inner
+        let ibase: Vec<(usize, Label)> = inner
             .iter()
             .filter(|x| x.0 > r.head && x.0 <= r.end)
             .map(|x| (x.0, x.2))
             .collect();
         drop(inner);
-        let mut e = Emitter::new(a, plan, k, env, rl, ibase);
+        let base = a.new_label();
+        let mut e = Emitter::new(a, plan, k, env, rl, ibase.clone());
+        e.base = base;
+        e.int_fail = ka.map(|_| a.new_label());
         e.run(a);
+        if let (Some(ka), Some(rla), Some(entry)) = (ka, rla, e.int_fail) {
+            let mut e = Emitter::new(a, plan, ka, env, rla, ibase);
+            e.base = base;
+            e.entry = entry;
+            e.run(a);
+        }
+        a.bind(base);
         return;
     }
     let found = plan.inner.borrow().iter().find(|x| x.0 == pc).copied();
-    let Some((_, into, base)) = found else {
+    let Some((_, into, base, alt)) = found else {
         return;
     };
-    let Some(k) = plan
-        .regions
-        .iter()
-        .position(|r| r.head < pc && pc <= r.end && r.loops.iter().any(|l| l.head == pc))
-    else {
+    let inner_of = |is_alt: bool| {
+        plan.regions.iter().position(|r| {
+            r.head < pc && pc <= r.end && r.is_alt == is_alt && r.loops.iter().any(|l| l.head == pc)
+        })
+    };
+    let Some(k) = inner_of(false) else {
         return;
     };
     let mut e = Emitter::new(a, plan, k, env, Vec::new(), alloc::vec![(pc, base)]);
     e.base = base;
+    e.int_fail = alt.map(|(_, entry)| entry);
     e.run_inner(a, pc, into);
+    if let (Some((into, entry)), Some(ka)) = (alt, inner_of(true)) {
+        let mut e = Emitter::new(a, plan, ka, env, Vec::new(), alloc::vec![(pc, base)]);
+        e.base = base;
+        e.entry = entry;
+        e.run_inner(a, pc, into);
+    }
+    a.bind(base);
 }
 
 /// One region's emission.
@@ -2320,6 +2386,11 @@ struct Emitter<'a> {
     fail_entry: Label,
     /// The same once the entry has reserved the region's frame words.
     fail_frame: Label,
+    /// The double version's entry ([`Region::is_alt`]), where an entry
+    /// whose integer is no int32 goes, if there is one.
+    int_fail: Option<Label>,
+    /// Where such an entry goes once it has reserved the frame words.
+    int_frame: Label,
     /// The region's label of each of its ops.
     rl: Vec<Label>,
     /// Per inner loop header: the baseline's own code for it, past the
@@ -2372,6 +2443,8 @@ impl<'a> Emitter<'a> {
             base: a.new_label(),
             fail_entry: a.new_label(),
             fail_frame: a.new_label(),
+            int_fail: None,
+            int_frame: a.new_label(),
             rl,
             ibase,
             fill,
@@ -2487,11 +2560,16 @@ impl Emitter<'_> {
     /// An entry whose check failed, counted as a leave; then the
     /// baseline's own code for the op.
     fn failures(&self, a: &mut A64Assembler) {
+        if let Some(alt) = self.int_fail {
+            a.bind(self.int_frame);
+            self.release(a);
+            a.b(alt);
+        }
         a.bind(self.fail_frame);
         self.release(a);
         a.bind(self.fail_entry);
         self.count_leave(a);
-        a.bind(self.base);
+        a.b(self.base);
     }
 
     /// Counts a leave (or a failed entry).
@@ -2619,16 +2697,22 @@ impl Emitter<'_> {
                 if let Some(v) = p.konst.and_then(int_of) {
                     a.mov_imm(p.d, v as u64);
                 } else if live(reg) {
-                    // An int32 (not `-0`), else the entry fails.
+                    // An int32 (not `-0`), else the double version's entry
+                    // (or the entry fails).
+                    let fail = if self.int_fail.is_some() {
+                        self.int_frame
+                    } else {
+                        self.fail_frame
+                    };
                     let ok = a.new_label();
                     a.ldr_d(F0, REGS, slot(reg));
                     a.fcvtzs_w(15, F0);
                     a.scvtf_w(F1, 15);
                     a.fcmp(F0, F1);
-                    a.b_cond(Cond::Ne, self.fail_frame);
+                    a.b_cond(Cond::Ne, fail);
                     a.cbnz(15, ok);
                     a.fmov_to_x(9, F0);
-                    tbnz_far(a, 9, 63, self.fail_frame);
+                    tbnz_far(a, 9, 63, fail);
                     a.bind(ok);
                     a.sxtw(p.d, 15);
                 }
@@ -4679,6 +4763,19 @@ mod tests {
                 .filter(|p| p.int)
                 .all(|p| INT_REGS.contains(&p.d))
         );
+        // Its double version, beneath it: no integer in a general register.
+        assert_eq!(plan.regions.len(), 2);
+        let alt = &plan.regions[1];
+        assert!(!r.is_alt && alt.is_alt && (alt.head, alt.end) == (r.head, r.end));
+        assert!(alt.promos.iter().all(|p| !p.int), "{:?}", alt.promos);
+        assert!(encodes(&ps[1], plan, sites));
+        // A nest's too, with the inner loops' entries of both.
+        let ps = protos(
+            "function f(n) { let h = 0; for (let i = 0; i < n; i++) for (let j = i; j < n; j++) h = (h ^ (i << 3) ^ j) | 0; return h; } f(3);",
+        );
+        let (plan, sites) = plan_of(&ps[1]);
+        assert_eq!(plan.regions.len(), 2);
+        assert!(plan.regions.iter().all(|r| r.loops.len() == 1));
         assert!(encodes(&ps[1], plan, sites));
     }
 
@@ -4785,6 +4882,8 @@ mod tests {
                 base: l,
                 fail_entry: l,
                 fail_frame: l,
+                int_fail: None,
+                int_frame: l,
                 rl: Vec::new(),
                 ibase: Vec::new(),
                 fill: Vec::new(),

@@ -5586,6 +5586,29 @@ excluded): `s += Math.max(o.m, 0.5) + Math.min(o.x, i)` 403 → 62;
 `bench/js` 22.799G → 22.799G instructions (within +0.006%: no loop there
 reads a `Math` method first).
 
+**aarch64 numeric tier: a double version (2026-12-26)** (§2.1): a region
+that keeps integers in general registers is planned a second time with
+none (`Region::is_alt`) and emitted beneath it; when an integer its entry
+would load is no int32 (an `i++` past 2^31 − 1 left for the baseline,
+whose back-edge enters again; an inner loop's entry after such a leave
+inside it), the entry goes to the double version's instead of the
+baseline, so the loop goes on in a region, on doubles. Each version keeps
+its own leave count. Per iteration (qemu, collector excluded): a `| 0`
+hash whose counter starts 647 below 2^31 178 → 29; `bench/js` 22.799G →
+22.800G instructions (+0.007%, the second plan: objects_alloc +0.19%, the
+rest within +0.04%). Still open on aarch64: carried fields and field
+facts, and Number checks left out of reads of Number-only slots (x86-64
+compiles these from the layouts the interpreter's caches hold at compile
+time; the aarch64 baseline compiles with fresh caches, so the region knows
+a site's layout only from its cache at run time: a field no op of a loop
+stores, on an invariant receiver, could be read once per entry into an FP
+register, nbody_like's `a.x`, about 3% of its `step`; a snapshot of each
+site's cache taken on entry saves a varying receiver's site only two
+instructions while the baseline's slot-count check stays), and a recompile
+without speculation for a region that keeps leaving (it is turned off
+instead: a recompile needs the aarch64 body's tier-up path,
+`nbvm::jit_tier`'s, to carry the region's veto into the next compile).
+
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
 Four O(subject) costs on matches that should be O(1) are fixed: the scan retried

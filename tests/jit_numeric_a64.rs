@@ -831,3 +831,36 @@ out(gs);
 "#;
     same_everywhere(source, want);
 }
+
+/// Integers kept in general registers crossing int32 mid-loop (counters past 2^31 - 1 and below -2^31, a carried counter, an inner loop's, a loop entered again across the bound, shifts of a value past it, a top-level loop): the double version beneath the integer one takes over.
+#[test]
+fn int_overflow_double() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+function cross(from, n) { let h = 0; for (let i = from; i < from + n; i++) { h = (h ^ i) | 0; h = (h + (i & 255)) | 0; } return h; }
+out(cross(0, 3000), cross(2147482000, 3000), cross(-2147482000, 3000), cross(2147483600, 100));
+function down(n) { let h = 1, s = 0; for (let i = -2147483000; i > -2147483000 - n; i--) { h = Math.imul(h, 31) ^ (i & 0xff); s += i % 7; } return [h, s]; }
+out(down(2000));
+function counter(n) { let c = 2147483640, h = 0; for (let i = 0; i < n; i++) { c++; h = (h + (c & 1023)) | 0; } return [c, h]; }
+out(counter(3000));
+function nested(n) { let h = 0; for (let k = 0; k < 3; k++) { for (let i = 2147483000; i < 2147483000 + n; i++) h = (h ^ (i >>> 3)) | 0; } return h; }
+out(nested(1000));
+function reenter(n) { let h = 0, total = 0; for (let r = 0; r < 4; r++) { const start = r === 2 ? 2147483300 : r * 1000; for (let i = start; i < start + n; i++) { h = (h + (i | 0)) | 0; total++; } } return [h, total]; }
+out(reenter(800));
+function bitsPast(n) { let x = 2147483000, acc = 0; for (let i = 0; i < n; i++) { x++; acc = (acc ^ (x << 1)) | 0; } return [x, acc]; }
+out(bitsPast(2000));
+let g = 2147483000, gh = 0;
+for (let i = 0; i < 2000; i++) { g++; gh = (gh ^ (g & 0xffff)) | 0; }
+out(g, gh);
+"#;
+    let want = r#"3000 195000 262584 2404
+[779829153,-5999]
+[2147486640,1500732]
+0
+[4200000,3200]
+[2147485000,-4000]
+2147485000 63536
+"#;
+    same_everywhere(source, want);
+}
