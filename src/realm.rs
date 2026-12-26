@@ -103,6 +103,43 @@ const REGEXP_LITERAL_MEMOS: usize = 4;
 /// How many unobserved RegExp cells `Realm::regexp_lend_pool` keeps.
 const REGEXP_LEND_POOL: usize = 4;
 
+/// How many entries `Realm::aux_links` has (a power of two: an array's
+/// entry is at its slot index's low bits).
+pub(crate) const AUX_LINKS: usize = 256;
+
+/// Whether `key` names a property an array keeps among its named ones (in
+/// its auxiliary object) rather than in its element store: neither
+/// `length` nor index-like (what `nbvm::vm_get_prop` reads from the store,
+/// conservatively by its first character).
+#[inline]
+#[must_use]
+pub(crate) fn array_named_key(key: &str) -> bool {
+    key != "length"
+        && key
+            .as_bytes()
+            .first()
+            .is_some_and(|c| !c.is_ascii_digit() && *c != b'-')
+}
+
+/// An entry of `Realm::aux_links`: the array whose `NanBox` bits are `cell`
+/// has the auxiliary object whose bits are `aux` (its `aux_props` entry) and
+/// is not host-exotic. `cell` is `u64::MAX`, no value's bits, while the
+/// entry is empty. Read by compiled code (`#[repr(C)]`, at fixed offsets).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AuxLink {
+    pub(crate) cell: u64,
+    pub(crate) aux: u64,
+}
+
+impl AuxLink {
+    /// An empty entry.
+    pub(crate) const EMPTY: Self = Self {
+        cell: u64::MAX,
+        aux: u64::MAX,
+    };
+}
+
 /// `Realm::regexp_proof_mirror`'s copy of the host's RegExp-protocol proof:
 /// the prototype, its key epoch, per proved method its slot and value bits,
 /// and the cell-swap count.
@@ -379,6 +416,16 @@ pub struct Realm {
     /// and not relocated on a moving collection — sound only because collection is
     /// never driven mid-execution (see `[[latent-engine-conformance-bugs]]`).
     aux_props: handle_map::HandleKeyedMap<Handle>,
+    /// The most recently made or used array → auxiliary object links,
+    /// direct-mapped by the array's slot index ([`AuxLink`]): a cache of
+    /// `aux_props` for an array's named-property read, which compiled code
+    /// makes with no hash probe. An entry is made when an array gains its
+    /// auxiliary object or is read through it; the whole table is emptied
+    /// before every collection (so no entry outlives its array into a sweep
+    /// that may free it: the slot's next cell has another generation, so
+    /// other bits, until the next collection empties the table) and the two
+    /// entries a cell swap touches with it (`aux_links_clear`).
+    aux_links: alloc::boxed::Box<[AuxLink; AUX_LINKS]>,
     /// Literal source text of a user function/method/arrow/class, keyed by the
     /// callable's handle — the exact byte slice of the defining production (the
     /// `function`/`get`/`set`/`*`/`async`/`class` keyword or method key through
@@ -1744,6 +1791,7 @@ impl Realm {
             fn_protos: alloc::collections::BTreeMap::new(),
             fn_ctor: alloc::collections::BTreeMap::new(),
             aux_props: handle_map::HandleKeyedMap::new_logged(),
+            aux_links: alloc::boxed::Box::new([AuxLink::EMPTY; AUX_LINKS]),
             fn_source: alloc::collections::BTreeMap::new(),
             length_tracking_views: alloc::collections::BTreeSet::new(),
             shared_tracking: false,
@@ -3249,10 +3297,12 @@ impl Realm {
             self.str_str_memo = None;
         }
         self.host_exotic.insert(handle.to_raw());
-        // (An array's element reads test its side bits, not the set.)
+        // (An array's element reads test its side bits, not the set; its
+        // named ones find no link.)
         if let Some(Cell::Array(a)) = self.heap.get_mut(handle) {
             a.mark_host_indices();
         }
+        self.aux_links_clear(Some([handle, handle]));
         self.add_jit_flags(
             handle,
             crate::object::JIT_FLAG_EXOTIC | crate::object::JIT_FLAG_NO_INLINE_SET,
@@ -3675,7 +3725,67 @@ impl Realm {
         }
         self.aux_props.insert(handle.to_raw(), obj);
         self.mark_array_side_state(handle);
+        self.note_aux_link(handle, obj);
         obj
+    }
+
+    /// The `aux_links` entry of the cell whose raw handle is `raw`.
+    #[inline]
+    fn aux_link_at(raw: u64) -> usize {
+        (raw as usize) & (AUX_LINKS - 1)
+    }
+
+    /// Records in `aux_links` that `aux` is the auxiliary object of the cell
+    /// at `handle`, when that is an array that is not host-exotic.
+    #[inline]
+    pub(crate) fn note_aux_link(&mut self, handle: Handle, aux: Handle) {
+        if matches!(self.heap.get(handle), Some(Cell::Array(_))) && !self.is_host_exotic(handle) {
+            self.set_aux_link(handle, aux);
+        }
+    }
+
+    /// [`note_aux_link`](Self::note_aux_link) of an array known not to be
+    /// host-exotic (a fresh one).
+    #[inline]
+    fn set_aux_link(&mut self, handle: Handle, aux: Handle) {
+        self.aux_links[Self::aux_link_at(handle.to_raw())] = AuxLink {
+            cell: NanBox::handle(handle.to_raw()).to_bits(),
+            aux: NanBox::handle(aux.to_raw()).to_bits(),
+        };
+    }
+
+    /// The auxiliary object of the array at `handle` by its `aux_links`
+    /// entry, if the table holds one for it (else `aux_props` must be asked).
+    #[inline]
+    fn aux_link_of(&self, handle: Handle) -> Option<Handle> {
+        let e = &self.aux_links[Self::aux_link_at(handle.to_raw())];
+        (e.cell == NanBox::handle(handle.to_raw()).to_bits())
+            .then(|| NanBox::from_bits(e.aux).as_handle().map(Handle::from_raw))
+            .flatten()
+    }
+
+    /// Empties `aux_links` (before a collection), or with `cells` only the
+    /// entries of those cells (a cell swap).
+    fn aux_links_clear(&mut self, cells: Option<[Handle; 2]>) {
+        match cells {
+            None => *self.aux_links = [AuxLink::EMPTY; AUX_LINKS],
+            Some(hs) => {
+                for h in hs {
+                    let e = &mut self.aux_links[Self::aux_link_at(h.to_raw())];
+                    if e.cell == NanBox::handle(h.to_raw()).to_bits() {
+                        *e = AuxLink::EMPTY;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `Realm`-relative offset of the `aux_links` table's pointer (the
+    /// `Box`'s one word), for compiled code's named-property read of an
+    /// array (`jit::props`).
+    #[cfg(all(feature = "jit", jit_native))]
+    pub(crate) const fn jit_aux_links_offset() -> usize {
+        core::mem::offset_of!(Realm, aux_links)
     }
 
     /// Records on the array at `handle` (no-op for any other cell) that it now
@@ -7360,8 +7470,24 @@ impl Realm {
         if !matches!(self.heap.get(handle), Some(Cell::Array(_))) {
             return None;
         }
-        let aux = *self.aux_props.get(&handle.to_raw())?;
+        let aux = match self.aux_link_of(handle) {
+            Some(aux) => aux,
+            None => *self.aux_props.get(&handle.to_raw())?,
+        };
         self.heap.get(aux)?.as_object()?.cached_get(key, cache)
+    }
+
+    /// After a hit of [`array_named_data`](Self::array_named_data) on the
+    /// array at `handle`: its `aux_links` entry, made again if a collection
+    /// or another array emptied it (so compiled code's next read of it
+    /// finds it there).
+    #[inline]
+    pub(crate) fn relink_aux(&mut self, handle: Handle) {
+        if self.aux_link_of(handle).is_none()
+            && let Some(&aux) = self.aux_props.get(&handle.to_raw())
+        {
+            self.note_aux_link(handle, aux);
+        }
     }
 
     /// [`array_named_cached_get`](Self::array_named_cached_get) behind the
@@ -7377,13 +7503,7 @@ impl Realm {
         key: &str,
         cache: &mut crate::ic::PropertyCache,
     ) -> Option<NanBox> {
-        if key == "length"
-            || key
-                .as_bytes()
-                .first()
-                .is_none_or(|c| c.is_ascii_digit() || *c == b'-')
-            || self.is_host_exotic(handle)
-        {
+        if !array_named_key(key) || self.is_host_exotic(handle) {
             return None;
         }
         self.array_named_cached_get(handle, key, cache)
@@ -8248,6 +8368,7 @@ impl Realm {
         }
         self.cell_swaps = self.cell_swaps.wrapping_add(1);
         self.regexp_lend_clear();
+        self.aux_links_clear(Some([a, b]));
         // A watched object may have moved: retire every validated chain.
         crate::object::bump_proto_epoch();
         let (ka, kb) = (a.to_raw(), b.to_raw());
@@ -12065,6 +12186,7 @@ impl Realm {
         extern_prune: &mut dyn FnMut(&dyn gc::LiveSet),
     ) -> Stats {
         self.regexp_lend_clear();
+        self.aux_links_clear(None);
         let Self {
             heap,
             aux_props,
@@ -12192,6 +12314,7 @@ impl Realm {
         extern_prune: &mut dyn FnMut(&dyn gc::LiveSet),
     ) -> Stats {
         self.regexp_lend_clear();
+        self.aux_links_clear(None);
         let Self {
             heap,
             aux_props,
@@ -12389,6 +12512,7 @@ impl Realm {
     /// `roots`, updated in place — to the new locations. Returns the statistics.
     pub fn compact(&mut self, roots: &mut [Handle]) -> Stats {
         self.regexp_lend_clear();
+        self.aux_links_clear(None);
         let n = roots.len();
         // Handles move: retire every validated chain (and the watched cell
         // set, keyed by handle; a cache re-watches on its next fill).
@@ -12645,6 +12769,7 @@ impl Realm {
     /// pause be bounded / interleaved with execution.
     pub fn collect_incremental(&mut self, roots: &[Handle], step_budget: usize) -> Stats {
         self.regexp_lend_clear();
+        self.aux_links_clear(None);
         let before = self.heap.len();
         let mut marker = gc::IncrementalMarker::new(roots);
         while !marker.step(&self.heap, step_budget.max(1)) {}
@@ -12664,6 +12789,7 @@ impl Realm {
     /// [`incremental_finish`](Realm::incremental_finish).
     pub fn incremental_start(&mut self, roots: &[Handle]) {
         self.regexp_lend_clear();
+        self.aux_links_clear(None);
         self.incremental = Some(gc::IncrementalMarker::new(roots));
         self.jit_marking = true;
     }
@@ -15333,6 +15459,55 @@ mod tests {
         );
         assert_eq!(realm.plain_array_get(roots[1], 0.0), None);
         assert_eq!(realm.get_property(roots[0], "tag"), Some(one));
+    }
+
+    /// The aux-link table holds only arrays that are not host-exotic, each
+    /// linked to its own auxiliary object; a collection, a compaction and a
+    /// cell swap empty what they could make stale, and a read relinks.
+    #[test]
+    fn aux_links_follow_their_arrays() {
+        let mut realm = Realm::new();
+        let one = NanBox::number(1.0);
+        let arr = realm.new_array(alloc::vec![one]);
+        realm.set_property(arr, "k", one);
+        let aux = *realm.aux_props.get(&arr.to_raw()).expect("aux");
+        assert_eq!(realm.aux_link_of(arr), Some(aux));
+        // Only arrays: a function's or a RegExp's named properties are not.
+        let f = realm.new_native(0);
+        realm.set_property(f, "k", one);
+        assert_eq!(realm.aux_link_of(f), None);
+        let exotic = realm.new_array(alloc::vec![one]);
+        realm.mark_host_exotic(exotic);
+        realm.set_property(exotic, "k", one);
+        assert_eq!(realm.aux_link_of(exotic), None);
+        let mut ic = crate::ic::PropertyCache::default();
+        assert_eq!(realm.array_named_data(exotic, "k", &mut ic), None);
+        assert_eq!(realm.array_named_data(arr, "k", &mut ic), Some(one));
+        assert_eq!(realm.array_named_data(arr, "length", &mut ic), None);
+        assert_eq!(realm.array_named_data(arr, "0", &mut ic), None);
+        // A swap empties the two cells' entries; a read links again.
+        let other = realm.new_array(alloc::vec![]);
+        realm.swap_cell_state(arr, other);
+        assert_eq!(realm.aux_link_of(arr), None);
+        assert_eq!(realm.aux_link_of(other), None);
+        realm.relink_aux(other);
+        assert_eq!(realm.aux_link_of(other), Some(aux));
+        assert_eq!(realm.array_named_data(other, "k", &mut ic), Some(one));
+        // A collection empties the table.
+        realm.collect(&[other]);
+        assert_eq!(realm.aux_link_of(other), None);
+        realm.relink_aux(other);
+        assert_eq!(realm.aux_link_of(other), Some(aux));
+        // So does a compaction, whose moved array relinks to its moved
+        // object.
+        let _g = realm.new_string("garbage");
+        let mut roots = [other];
+        realm.compact(&mut roots);
+        assert_eq!(realm.aux_link_of(roots[0]), None);
+        realm.relink_aux(roots[0]);
+        let moved = *realm.aux_props.get(&roots[0].to_raw()).expect("aux");
+        assert_eq!(realm.aux_link_of(roots[0]), Some(moved));
+        assert_eq!(realm.array_named_data(roots[0], "k", &mut ic), Some(one));
     }
 
     #[test]

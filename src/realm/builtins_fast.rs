@@ -532,6 +532,7 @@ impl Realm {
             self.cell_link_changed(arr);
             self.aux_props.insert(arr.to_raw(), aux);
             self.mark_array_side_state(arr);
+            self.set_aux_link(arr, aux);
             return arr;
         }
         let mut ic = crate::ic::PropertyCache::default();

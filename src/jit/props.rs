@@ -1103,10 +1103,11 @@ impl MethodSite {
     ) {
         let key = self.key();
         let bits = crate::nanbox::NanBox::handle(recv.to_raw()).to_bits();
-        // (Every slow read comes here: the cell kind turns most away first.
-        // A receiver recorded before is only restamped.)
-        if !realm.aux_named_key(recv, key)
-            || (self.native_own.fills >= NATIVE_OWN_FILLS && self.native_own.recv != bits)
+        // (Every slow read comes here: the fill count turns away a site that
+        // keeps meeting new receivers (fresh match results), the cell kind
+        // most others. A receiver recorded before is only restamped.)
+        if (self.native_own.fills >= NATIVE_OWN_FILLS && self.native_own.recv != bits)
+            || !realm.aux_named_key(recv, key)
             || realm.in_created_realm
             || key.starts_with('\0')
             || key == "__proto__"
@@ -1751,6 +1752,70 @@ impl X64Assembler {
         self.g_jcc(cc::NE, miss);
         self.g_load(r::R9, r::R11, i(own + offset_of!(NativeOwn, value)));
         self.g_load(r::RAX, r::R9, 0);
+    }
+
+    /// The read of an Array receiver's named own data property (a match
+    /// result's `index`) at the property site `site`, whose key is neither
+    /// `length` nor index-like ([`crate::realm::array_named_key`]): what
+    /// `Realm::array_named_data` answers. The receiver value at
+    /// `[recv_base + recv_disp]` found in the realm's aux-link table
+    /// (`Realm::aux_links`, which links only arrays that are not
+    /// host-exotic), its auxiliary object (a checked walk: the table is a
+    /// side table) a plain shaped object of the layout the site's
+    /// `PropertyCache` last resolved the key in, and that slot an inline
+    /// one: its value in `rax`. Otherwise to `miss`.
+    ///
+    /// Only once the site's own-property memo ([`NativeOwn`]) has been
+    /// filled: until then the helper's read fills it, so a receiver the
+    /// site keeps meeting takes that memo's shorter path
+    /// ([`p_native_own_hit`](Self::p_native_own_hit)), and this path is
+    /// left to the ever new ones (fresh match results). Clobbers `rax`,
+    /// `rcx`, `rdx`, `r8`–`r11`.
+    pub(crate) fn p_array_named_hit(
+        &mut self,
+        l: &JitLayout,
+        realm_off: i32,
+        (recv_base, recv_disp): (u8, i32),
+        site: *const MethodSite,
+        miss: Label,
+    ) {
+        use core::mem::offset_of;
+        const _: () = assert!(crate::realm::AUX_LINKS == 256);
+        const _: () = assert!(core::mem::size_of::<crate::realm::AuxLink>() == 16);
+        let i = |v: usize| i32::try_from(v).expect("offset fits in i32");
+        let links = i(crate::realm::Realm::jit_aux_links_offset());
+        // SAFETY: the site is the compiled function's own, alive while it is
+        // compiled, and only Rust code on this thread writes it.
+        #[allow(unsafe_code)]
+        let cache = unsafe { (*site).cache };
+        self.g_movabs(r::R11, site as u64);
+        self.p_cmp32_imm8(
+            r::R11,
+            i(offset_of!(MethodSite, native_own) + offset_of!(NativeOwn, fills)),
+            0,
+        );
+        self.g_jcc(cc::E, miss);
+        // r9 = &links[slot index & 255]
+        self.g_load(r::R9, r::R15, realm_off);
+        self.g_load(r::R9, r::R9, links);
+        self.g_load(r::RAX, recv_base, recv_disp);
+        self.raw(&[0x0f, 0xb6, 0xc8]); // movzx ecx, al
+        self.raw(&[0x48, 0xc1, 0xe1, 0x04]); // shl rcx, 4
+        self.raw(&[0x49, 0x01, 0xc9]); // add r9, rcx
+        self.g_cmp_mem(r::RAX, r::R9, i(offset_of!(crate::realm::AuxLink, cell)));
+        self.g_jcc(cc::NE, miss);
+        // (The arena, whose load clobbers `rax` and `r11`, then the link.)
+        self.p_arena(realm_off, &l.props);
+        self.g_load(r::RAX, r::R9, i(offset_of!(crate::realm::AuxLink, aux)));
+        self.p_slot_of(l, miss);
+        self.p_object_not_exotic(l, miss);
+        self.mov_rax_at_rcx(l.off_shape);
+        self.g_movabs(r::R11, cache as u64);
+        self.cmp_rax_at_r11(l.cache_shape_off);
+        self.g_jcc(cc::NE, miss);
+        self.mov_eax_at_r11(l.cache_slot_off);
+        self.add_dword_at_r11_imm(l.cache_hits_off, 1);
+        self.p_obj_slot_load_inline(l, miss, miss);
     }
 
     /// After a [`p_method_lookup`](Self::p_method_lookup) hit (`r11` the

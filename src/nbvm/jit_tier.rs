@@ -8620,11 +8620,15 @@ pub(crate) fn jit_helper_get_prop_site(
         #[allow(unsafe_code)]
         let (realm, cache) = unsafe {
             (
-                &(*(ctx_raw as *const Ctx)).realm,
+                &mut (*(ctx_raw as *mut Ctx)).realm,
                 &mut *site.cache.cast::<crate::ic::PropertyCache>(),
             )
         };
         if let Some(v) = realm.array_named_data(h, key, cache) {
+            // (Compiled code's next read of it takes its link, or for a
+            // receiver the site keeps meeting its own-property memo.)
+            realm.relink_aux(h);
+            site.fill_native_own(realm, h);
             return v.to_bits();
         }
     }

@@ -9076,6 +9076,7 @@ pub(crate) fn jit_helper_get_prop(
     if let Some(h) = NanBox::from_bits(obj).as_handle()
         && let Some(v) = ctx.realm.array_named_data(Handle::from_raw(h), key, cache)
     {
+        ctx.realm.relink_aux(Handle::from_raw(h));
         return v.to_bits();
     }
     // (A getter it runs is called from here.)

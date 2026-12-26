@@ -167,3 +167,42 @@ console.log(out.join('|'));
 "#;
     same_everywhere(source, "748|600|700|700|c43|0,1,2,k|qy2\n");
 }
+
+/// A named-property read site over fresh arrays each given the key, over
+/// one array kept (its key rewritten, deleted, then an own accessor), over
+/// arrays and objects mixed, over match results' `index` / `input` /
+/// `groups`, and over an array whose prototype holds the key as a getter
+/// until it owns the key.
+#[test]
+fn named_reads_across_receivers() {
+    let source = r#"
+const out = [];
+function rk(r) { return r.k; }
+let s = 0;
+for (let i = 0; i < 2000; i++) { const r = [i]; r.k = i & 7; s += rk(r) + r[0]; }
+out.push(s);
+const keep = [1, 2]; keep.k = 3; s = 0;
+for (let i = 0; i < 2000; i++) s += rk(keep);
+keep.k = 4; for (let i = 0; i < 10; i++) s += rk(keep);
+delete keep.k; s += String(rk(keep)).length;
+Object.defineProperty(keep, 'k', { get() { return 100; } }); s += rk(keep);
+out.push(s);
+const mixed = [];
+for (let i = 0; i < 300; i++) {
+  const r = i % 3 === 0 ? { k: 1 } : i % 3 === 1 ? Object.assign([0], { k: 2 }) : Object.assign([0, 0], { j: 0, k: 3 });
+  mixed.push(r);
+}
+s = 0; for (let n = 0; n < 5; n++) for (let i = 0; i < 300; i++) s += rk(mixed[i]);
+out.push(s);
+const re = /(\d)(?<x>\d)?/g, src = "1 23 4 56 ".repeat(200); let m, t = 0, g = 0;
+while ((m = re.exec(src))) { t += m.index + m.input.length; if (m.groups.x !== undefined) g += +m.groups.x; }
+out.push(t, g);
+const proto = Object.create(Array.prototype); Object.defineProperty(proto, 'k', { get() { return 9; } });
+const inh = [1]; Object.setPrototypeOf(inh, proto); s = 0;
+for (let i = 0; i < 300; i++) s += rk(inh);
+inh.k = 1; s += rk(inh); Object.defineProperty(inh, 'k', { value: 2 }); s += rk(inh);
+out.push(s);
+console.log(out.join('|'));
+"#;
+    same_everywhere(source, "2006000|6149|3000|2398800|1800|2711\n");
+}

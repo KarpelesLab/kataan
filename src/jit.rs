@@ -22195,6 +22195,25 @@ impl JitFunction {
             // jit_helper_get_prop_site(ctx, obj, site, call site).
             a.bind(slow);
             a.dbg_mark("slow");
+            // An Array receiver's named own data property (a match result's
+            // `index`), through the realm's aux-link table.
+            // SAFETY: as for `saw_getter` above.
+            #[allow(unsafe_code)]
+            if !method_ptr.is_null()
+                && crate::realm::array_named_key(unsafe { (*method_ptr).key() })
+            {
+                let call = a.new_label();
+                a.p_array_named_hit(
+                    &layout,
+                    helpers.call_layout.realm,
+                    (call_seq::r::RBX, disp(obj)),
+                    method_ptr,
+                    call,
+                );
+                a.store_rax(disp(dst));
+                a.jmp(done);
+                a.bind(call);
+            }
             a.mov_rdi_r15();
             a.load_argreg(1, disp(obj));
             a.movabs_argreg(2, method_ptr as i64);

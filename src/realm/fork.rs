@@ -64,6 +64,7 @@ impl Realm {
             fn_protos: self.fn_protos.clone(),
             fn_ctor: self.fn_ctor.clone(),
             aux_props: self.aux_props.clone(),
+            aux_links: self.aux_links.clone(),
             fn_source: self.fn_source.clone(),
             frozen_arrays: self.frozen_arrays.clone(),
             sealed_arrays: self.sealed_arrays.clone(),
