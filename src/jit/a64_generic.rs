@@ -52,10 +52,13 @@
 //! `jit_tier::call_compiled_with` enters a compiled callee through. `try` regions keep their
 //! handlers on the activation's handler stack in the context (as the x86-64
 //! body does): a throw anywhere asks `jit_helper_unwind` for the catch pc
-//! and continues there. Ops whose meaning is tied
-//! to the interpreter's frame (suspensions, proper tail calls,
-//! inlined activations, direct `eval`) make the function ineligible:
-//! [`eligible`] says so before anything is emitted. A generator's or async
+//! and continues there. A strict function's proper tail calls compile as
+//! on x86-64: the ordinary call while the call depth is shallow, the tail
+//! helper's hand-back to the interpreter's trampoline once it is deep. Ops
+//! whose meaning is tied to the interpreter's frame (a tail call with an
+//! explicit `this`, inlined activations outside a spliced body, direct
+//! `eval`) make the function ineligible: [`eligible`] says so before
+//! anything is emitted. A generator's or async
 //! function's suspensions leave the body through `jit_helper_suspend`, and
 //! its resumptions re-enter at the pcs after them ([`resume_pcs`]), as on
 //! x86-64.
@@ -196,6 +199,13 @@ pub(crate) struct Helpers {
     pub enum_keys: u64,
     pub has_prop: u64,
     pub site_fill: u64,
+    /// `jit_helper_tail_call(ctx, regs, n_regs, op, site, deep) -> value |
+    /// throw | exit`: a proper tail call's slow and deep paths (the value
+    /// the activation returns; from an activation the interpreter entered,
+    /// when `deep`, the exit sentinel with the call handed to its
+    /// trampoline), and a tail call guard's (the fall-off sentinel when it
+    /// declines: the call op after it runs).
+    pub tail_call: u64,
 }
 
 /// The heap layout the inline property read walks (every offset from the
@@ -571,6 +581,7 @@ pub(super) fn call_op(op: &Op) -> bool {
             | Op::CallWithMethod { .. }
             | Op::Construct { .. }
             | Op::CallMethod { .. }
+            | Op::TailCallValue { .. }
     )
 }
 
@@ -640,12 +651,9 @@ fn refusal_with(
             | Op::GeneratorStart { .. }
             | Op::YieldDelegate { .. }
             | Op::YieldResume { .. } => "suspension",
-            Op::TailCall { .. }
-            | Op::TailCallValue { .. }
-            | Op::TailCallThis { .. }
-            | Op::TailCallGuard { .. }
-            | Op::TailSpreadGuard { .. }
-            | Op::TailMethodGuard { .. } => "tail call",
+            // (A proper tail call with an explicit `this`, as on x86-64.
+            // Every other kind compiles: see `Op::TailCallValue`'s arm.)
+            Op::TailCallThis { .. } => "tail call",
             Op::InlineGuard { .. } | Op::InlineLeave if inline => continue,
             Op::InlineGuard { .. } | Op::InlineLeave => "inlined activation",
             // (Every other environment op is handed back: see
@@ -2366,6 +2374,69 @@ pub(crate) fn compile_with(
                 a.b_cond(Cond::Eq, thrown);
                 a.bind(done);
             }
+            // A proper tail call (a strict `return f(…)`), as on x86-64:
+            // while the realm's call depth is under half its limit, the
+            // ordinary call (its native sequence, its slow path the tail
+            // helper's ordinary call), whose value the activation returns;
+            // deeper, `jit_helper_tail_call` hands the call to the
+            // trampoline when the interpreter entered the activation (the
+            // exit sentinel, `jit_tier::left_at`), else makes it through
+            // `call_with` (whose trampoline takes the callee's own tail
+            // calls) — so unbounded tail recursion runs in bounded space.
+            // (Never inside an inlined body: the splice makes its tail
+            // calls ordinary ones, `inline::untail`.)
+            Op::TailCallValue { callee, ref args } => {
+                if a.in_inlined() {
+                    return None;
+                }
+                let site = sites.calls.get(next_call)?.get() as u64;
+                next_call += 1;
+                let deep = a.new_label();
+                emit_tail_depth_check(&mut a, l, deep);
+                emit_native_call(
+                    &mut a,
+                    l,
+                    (op, n_regs),
+                    (callee, callee, None, args),
+                    (site, h.tail_call, site),
+                    thrown,
+                    None,
+                    (None, true),
+                )?;
+                a.ldr(0, REGS, slot(callee));
+                a.b(epilogue);
+                a.bind(deep);
+                emit_tail_helper(&mut a, (op, n_regs), (h.tail_call, site, true), thrown);
+                a.b(epilogue);
+            }
+            // A static one: always the helper (as on x86-64).
+            Op::TailCall { .. } => {
+                if a.in_inlined() {
+                    return None;
+                }
+                emit_tail_helper(&mut a, (op, n_regs), (h.tail_call, 0, true), thrown);
+                a.b(epilogue);
+            }
+            // A tail call guard: nothing while the call depth is shallow
+            // (the call op after it runs); deeper, the helper's tail call
+            // (or ordinary call) is the activation's value — unless it
+            // declined (a callee that is not a VM function: the fall-off
+            // sentinel), when the call op runs.
+            Op::TailCallGuard { .. } | Op::TailSpreadGuard { .. } | Op::TailMethodGuard { .. } => {
+                if a.in_inlined() {
+                    return None;
+                }
+                let deep = a.new_label();
+                let cont = labels[pc + 1];
+                emit_tail_depth_check(&mut a, l, deep);
+                a.b(cont);
+                a.bind(deep);
+                emit_tail_helper(&mut a, (op, n_regs), (h.tail_call, 0, true), thrown);
+                a.mov_imm(9, NanBox::jit_falloff_bits());
+                a.cmp(0, 9);
+                a.b_cond(Cond::Eq, cont);
+                a.b(epilogue);
+            }
             Op::CallValue {
                 dst,
                 callee,
@@ -3003,7 +3074,7 @@ pub(crate) fn compile_with(
                     (site, h.call_method, cache),
                     thrown,
                     None,
-                    Some((decode, general)),
+                    (Some((decode, general)), false),
                 )?;
                 a.b(after);
                 // The lookup's miss: the helper's, with the method (a VM
@@ -4025,7 +4096,7 @@ fn emit_call_value(
         (site, slow_helper, slow_arg4),
         thrown,
         None,
-        None,
+        (None, false),
     )
 }
 
@@ -4055,7 +4126,7 @@ fn emit_construct(
         (site, h.construct, site),
         thrown,
         Some((h.construct_info, h.construct_result)),
-        None,
+        (None, false),
     )
 }
 
@@ -4113,7 +4184,10 @@ pub(crate) fn xrealm_trampoline_code(enter: u64, leave: u64, fallback: u64) -> O
 /// a method call (`method`: `(decode, slow)`, labels the caller's inline
 /// lookup branches to — `decode` with the method's value in `x9`, which
 /// the sequence then identifies instead of reading register `callee`;
-/// `slow` the interpreter's call, bound with the sequence's own).
+/// `slow` the interpreter's call, bound with the sequence's own). With
+/// `tail`, a proper tail call's ordinary call (`Op::TailCallValue`): its
+/// slow path is `slow_helper` = `jit_helper_tail_call(.., op, site, 0)`,
+/// whose result it stores to `dst`.
 #[allow(clippy::too_many_arguments)]
 fn emit_native_call(
     a: &mut A64Assembler,
@@ -4123,7 +4197,7 @@ fn emit_native_call(
     (site, slow_helper, slow_arg4): (u64, u64, u64),
     thrown: Label,
     construct: Option<(u64, u64)>,
-    method: Option<(Label, Label)>,
+    (method, tail): (Option<(Label, Label)>, bool),
 ) -> Option<()> {
     use super::call_seq::{CallSite, CallTarget, FRAME_HEADER, STACK_BASE, STACK_FRAMES};
     use super::call_seq::{STACK_LIMIT, STACK_SP_LIMIT, STACK_TOP};
@@ -4139,6 +4213,9 @@ fn emit_native_call(
     // where a stack capture's walk could not tell a native call's caller
     // among the inlined copies, whose registers they share: `a64_inline`.)
     if a.in_inlined() {
+        if tail {
+            return None;
+        }
         if let Some((at, s)) = method {
             a.bind(at);
             a.bind(s);
@@ -4413,6 +4490,13 @@ fn emit_native_call(
     if let Some((_, s)) = method {
         a.bind(s);
     }
+    if tail {
+        // (The tail helper's ordinary call: its value, or the throw.)
+        emit_tail_helper(a, (op, n_regs), (slow_helper, site, false), thrown);
+        a.str(0, REGS, slot(dst));
+        a.bind(done);
+        return Some(());
+    }
     a.mov(0, CTX);
     a.mov(1, REGS);
     a.mov_imm(2, n_regs as u64);
@@ -4423,6 +4507,40 @@ fn emit_native_call(
     a.cbnz(0, thrown);
     a.bind(done);
     Some(())
+}
+
+/// A proper tail call's depth test (the x86-64 tier's
+/// `call_seq::emit_tail_depth_check`): to `deep` when the realm's call
+/// depth is half its limit or more (`tail_deep`, where the interpreter's
+/// guards reuse the frame). Clobbers `x9..x11`.
+fn emit_tail_depth_check(a: &mut A64Assembler, l: &Layout, deep: Label) {
+    a.ldr(11, CTX, i64::from(l.realm));
+    a.ldr(9, 11, i64::from(l.total_depth));
+    a.add(9, 9, 9);
+    a.ldr(10, 11, i64::from(l.max_depth));
+    a.cmp(9, 10);
+    a.b_cond(Cond::Hs, deep);
+}
+
+/// `x0` = `jit_helper_tail_call(ctx, regs, n_regs, op, site, deep)` (the
+/// `tail` helper; `site` the op's call site, which it fills, or `0`); a
+/// throw goes to `thrown`.
+fn emit_tail_helper(
+    a: &mut A64Assembler,
+    (op, n_regs): (&Op, usize),
+    (tail, site, deep): (u64, u64, bool),
+    thrown: Label,
+) {
+    a.mov(0, CTX);
+    a.mov(1, REGS);
+    a.mov_imm(2, n_regs as u64);
+    a.mov_wide(3, core::ptr::from_ref(op) as u64);
+    a.mov_imm(4, site);
+    a.mov_imm(5, u64::from(deep));
+    a.call_abs(tail);
+    a.mov_imm(9, NanBox::jit_throw_bits());
+    a.cmp(0, 9);
+    a.b_cond(Cond::Eq, thrown);
 }
 
 /// Whether the baseline generic tier runs on this target: aarch64, unless
@@ -4580,6 +4698,7 @@ impl super::JitProto {
             enum_keys: helpers.enum_keys as usize as u64,
             has_prop: helpers.has_prop as usize as u64,
             site_fill: helpers.site_fill as usize as u64,
+            tail_call: helpers.tail_call as usize as u64,
         };
         let jl = super::compute_jit_layout();
         let (heap_ptr, heap_len) = (jl.props.heap_ptr, jl.props.heap_len);
@@ -4771,6 +4890,7 @@ pub(super) mod tests {
         enum_keys: 0x2_b000,
         has_prop: 0x2_c000,
         site_fill: 0x2_d000,
+        tail_call: 0x3_0000,
     };
 
     pub(in crate::jit) const L: Layout = Layout {
@@ -4928,11 +5048,17 @@ pub(super) mod tests {
         assert_eq!(refusal(&start, false, false), Some("suspension"));
         assert_eq!(refusal(&start, false, true), None);
         assert_eq!(resume_pcs(&start, false, true), Vec::<usize>::new());
+        let ops = [Op::TailCallThis {
+            callee: 0,
+            this: 1,
+            args: Vec::new(),
+        }];
+        assert_eq!(refusal(&ops, false, false), Some("tail call"));
         let ops = [Op::TailCall {
             func: 0,
             args: Vec::new(),
         }];
-        assert_eq!(refusal(&ops, false, false), Some("tail call"));
+        assert_eq!(refusal(&ops, false, false), None);
         let ops = [Op::Jump { target: 2 }];
         assert_eq!(refusal(&ops, false, false), Some("branch out of range"));
         assert_eq!(refusal(&[Op::PopHandler], false, false), None);

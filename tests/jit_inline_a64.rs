@@ -9,11 +9,13 @@
 //! `new.target`, closures and their captured variables, assumptions that
 //! stop holding in the middle of an inlined body, generators and async
 //! functions as callers, callees from another realm, calls inlined two
-//! and three levels deep, and the objects compiled code allocates and
-//! grows inline (`objects.cjs`). Every fixture runs interpreted
-//! (`KATAAN_JIT=0`), with the default tiering, and with every function
-//! compiled on its first call (`KATAAN_JIT=eager`), which must all print
-//! Node's output.
+//! and three levels deep, the objects compiled code allocates and grows
+//! inline (`objects.cjs`), and proper tail calls (`tailcalls.cjs`; and
+//! `ptc.cjs`, deep enough to overflow any stack that keeps their frames,
+//! recorded from the interpreter: Node has no proper tail calls). Every
+//! fixture runs interpreted (`KATAAN_JIT=0`), with the default tiering,
+//! and with every function compiled on its first call
+//! (`KATAAN_JIT=eager`), which must all print Node's output.
 #![cfg(feature = "cli")]
 
 use std::path::PathBuf;
@@ -127,6 +129,18 @@ fn nested_inlining_matches_node() {
 #[test]
 fn inline_objects_match_node() {
     check("objects.cjs");
+}
+
+#[test]
+fn tail_calls_match_node() {
+    check("tailcalls.cjs");
+}
+
+/// Proper tail calls run in bounded space in every mode (`ptc.cjs`, whose
+/// expected output is the interpreter's: each value in closed form).
+#[test]
+fn deep_tail_calls_do_not_overflow() {
+    check("ptc.cjs");
 }
 
 /// The hot callers of the fixtures do inline their calls (the compile log

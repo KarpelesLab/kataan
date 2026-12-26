@@ -5286,6 +5286,33 @@ gaining a setter and then a read-only property mid-loop, a replaced
 object, constructors that return an object or throw, null-prototype
 receivers, collections during the loop, derived and forwarding classes).
 
+**aarch64 proper tail calls (2026-12-26)** (§2.1): a strict function's
+proper tail calls no longer keep the aarch64 baseline from compiling it
+(as on x86-64): a `return f(…)` through a value (`Op::TailCallValue`) is
+the ordinary native call sequence while the realm's call depth is under
+half its limit, whose value the activation returns (its slow path the tail
+helper's ordinary call, `jit_helper_tail_call(.., site, 0)`, which fills
+the site); deeper, the helper hands the call to the trampoline when the
+interpreter entered the activation (the exit sentinel, which
+`jit_tier::left_at` turns into `FrameExit::Tail`), else makes it through
+`call_with`, whose trampoline takes the callee's own tail calls — so
+unbounded tail recursion runs in bounded space in every mode. A static
+`Op::TailCall` is always the helper's; a tail call guard (a method's, a
+spread's, one with `this`) is a depth test, the deep path the helper's
+(the call op after it when the helper declines). `Op::TailCallThis` (a
+callee a `with` object supplied) still refuses the body, as on x86-64; an
+inlined body's tail calls are ordinary calls as before (`inline::untail`,
+its guards no-ops). Per iteration (qemu, against 5f166e91): `s += f(10,
+0)` of a self-recursive `return f(n - 1, acc + 1)`, 19,061 → 2,618 (the
+whole function was interpreted). New fixtures `tailcalls.cjs` (self and
+mutual recursion, more and fewer arguments than parameters, `arguments`
+and rest parameters, a closure's, a method's, a spread's and a built-in
+callee's tail calls, a callee redefined mid-loop, throwing tail calls
+whose stacks Node prints alike) and `ptc.cjs` (recursion a million deep,
+mutually, through a method, a closure, a spread, from a hot caller, and
+throwing at the bottom; recorded from the interpreter, as Node has no
+proper tail calls).
+
 **aarch64 numeric tier: loop regions (2026-12-26)** (§2.1): the aarch64
 baseline body gets the numeric tier's loop regions
 (`src/jit/a64_numtier.rs`). An innermost loop whose ops are all

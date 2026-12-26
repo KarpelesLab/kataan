@@ -1,0 +1,6 @@
+count 73500
+mutual 1515
+argc 7/undefined/undefined|7/8/9|2:7,y|4;1007/undefined/undefined|1007/1008/1009|2:1007,y|4;2007/undefined/undefined|2007/2008/2009|2:2007,y|4;
+kinds 13779039
+redefine 3750000
+throws deep @ thrower < thrower < thrower < thrower < mid < outer < throws < Object.<anonymous>;TypeError @ Object.fail < Object.fail < Object.fail < viaMethod < throws < Object.<anonymous>;deep @ thrower < thrower < thrower < thrower < mid < outer < throws < Object.<anonymous>;TypeError @ Object.fail < viaMethod < throws < Object.<anonymous>;deep @ thrower < thrower < thrower < thrower < mid < outer < throws < Object.<anonymous>;TypeError @ Object.fail < Object.fail < viaMethod < throws < Object.<anonymous>;

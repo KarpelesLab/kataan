@@ -1,0 +1,10 @@
+count 1000000
+mutual false true
+sum 20000100000
+fewer 300001
+more 4
+method m0
+closure 7
+spread 3
+throw RangeError bottom
+hot 995100
