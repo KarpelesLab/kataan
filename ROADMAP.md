@@ -5989,6 +5989,34 @@ accessor, deleted and redefined mid-loop, dictionary-mode receivers,
 inlined methods on receivers of two layouts, collections during the
 loops, a throw from an inlined body and its stack).
 
+**aarch64 receiver ways from inlined guards, pointer-chasing loops
+(2026-12-27)** (§2.1): an inlined method call's or accessor's guard whose
+walk of its receiver passed the object family's checks fills that
+register's receiver-cache way for the inlined body's own sites on its
+`this` (`a64_recv::guard_recv`, a fill-only site; for a way of a proved
+layout only with an object of it), and guards, leaves and truthiness tests
+(`JumpIfFalse`, `Not`, decided inline but for a string or another cell)
+no longer end what the receiver cache knows. `while (q.link) q = q.link`
+(`chase::plan`'s loops, now shared) gets x86-64's accelerator on aarch64
+(`src/jit/a64_chase.rs`): `q` an object of the layout the read compiled
+in (from its way, else walked), the hops step it along the chain while the
+next object is a plain object of that layout (so truthy, and the field
+read the same read), about 20 instructions each, then fall into the
+ordinary loop, or take the loop's exit themselves on `undefined`, `null`
+or `false`, at most `chase::MAX_HOPS` between two ordinary iterations
+(`KATAAN_JIT_A64CHASE=0` turns it off). A property site's cache hit on
+aarch64 now counts in the cache, as the interpreter's and x86-64's do:
+an aarch64 callee compiled before its sites settled reported them
+unsettled to every caller inlining it (`JitProto::a64_runtime_warm`), so
+richards_like's inlined `give` loop compiled in no layout. Per iteration
+(qemu, collector excluded, against the entry above): method_calls' loop
+670 → 650, richards_like's scheduler step 19,104 → 14,353. New fixture
+`chase.cjs` (chains ending in `null`, `undefined`, `false`, `0`, `''`, a
+Number and a string, a node of another layout or with an inherited getter
+part-way, a proxy, a frozen node, chains grown and cut between walks,
+collections during the walks, the loop in an inlined method, a throw from
+the last read and its stack).
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored

@@ -33,13 +33,16 @@
 //! a site only reads the ways of its own family.
 //!
 //! A way whose sites all compile in one layout ([`Plan::prove_shapes`], as
-//! x86-64's `recv_cache::shape_ways`) skips the shape compare too.
+//! x86-64's `recv_cache::shape_ways`) skips the shape compare too. An
+//! inlined method call's or accessor's guard that walks its receiver fills
+//! the way of that register for the inlined body's own sites on its `this`
+//! ([`guard_recv`]: a fill-only site, which for a way of a proved layout
+//! fills only with an object of it).
 //!
 //! What x86-64's has on top (not here): ways that survive a call when the
 //! arena did not move (`recv_cache::survivors`), the stride prediction of a
 //! walk register (`recv_cache::walk_regs`), the speculative loops' `known`
-//! sites, and the ways of binding cells, truthiness tests and inlined
-//! calls' guards.
+//! sites, and the ways of binding cells and truthiness tests.
 
 use super::a64::{A64Assembler, Cond, FP};
 use crate::nbvm::{Op, Reg};
@@ -121,6 +124,11 @@ impl Plan {
         let mut per: Vec<(i64, Option<Option<u64>>)> = Vec::new();
         for (pc, site) in self.sites.iter().enumerate() {
             let Some(s) = site else { continue };
+            // (A guard fills its way only with an object of the way's
+            // layout: it proves none.)
+            if guard_recv(ops, pc).is_some() {
+                continue;
+            }
             let b = match ops.get(pc).and_then(site_recv) {
                 Some((_, Family::Obj)) => baked(pc),
                 _ => None,
@@ -168,12 +176,34 @@ fn site_recv(op: &Op) -> Option<(Reg, Family)> {
     }
 }
 
+/// The receiver register of an inlined call's guard (`Op::InlineGuard`,
+/// `a64_inline`) at `pc` that identifies its callee by walking it: a
+/// method call's or an inherited accessor's, whose walk proves the object
+/// family ([`Family::Obj`]) and so fills a way for the inlined body's own
+/// sites on its `this` (a fill-only site: it never checks).
+pub(super) fn guard_recv(ops: &[Op], pc: usize) -> Option<Reg> {
+    let Some(&Op::InlineGuard { call, callee, .. }) = ops.get(pc) else {
+        return None;
+    };
+    match ops.get(call)? {
+        Op::CallMethod { recv, .. } if *recv == callee => Some(callee),
+        Op::GetProp { obj, .. } | Op::SetProp { obj, .. } | Op::SetPropStrict { obj, .. }
+            if *obj == callee =>
+        {
+            Some(callee)
+        }
+        _ => None,
+    }
+}
+
 /// Whether `op`'s fast path makes no call (its slow path may: the plan is
 /// a guess of the profit, every hit is checked).
 fn calm(op: &Op) -> bool {
     matches!(
         op,
-        Op::LoadConst { .. }
+        Op::InlineGuard { .. }
+            | Op::InlineLeave
+            | Op::LoadConst { .. }
             | Op::Move { .. }
             | Op::Jump { .. }
             | Op::GetProp { .. }
@@ -210,20 +240,13 @@ fn calm(op: &Op) -> bool {
     )
 }
 
-/// [`calm`] for op `pc` of `ops`, where a `JumpIfFalse` is calm when its
-/// condition is the boolean the op right before it made (any other value's
-/// `ToBoolean` is a helper call).
+/// [`calm`] for op `pc` of `ops`, where a `JumpIfFalse` and a `Not` are
+/// calm: `ToBoolean` of a boolean, `undefined`, `null`, a Number and an
+/// ordinary object or a function is decided inline (only a string's or
+/// another cell's is a helper call).
 fn calm_at(ops: &[Op], pc: usize) -> bool {
     match ops[pc] {
-        Op::JumpIfFalse { cond, .. } => pc.checked_sub(1).is_some_and(|p| {
-            matches!(ops[p],
-                Op::Lt { dst, .. }
-                | Op::Compare { dst, .. }
-                | Op::StrictEq { dst, .. }
-                | Op::StrEqConst { dst, .. }
-                | Op::Not { dst, .. }
-                | Op::ArrayLen { dst, .. } if dst == cond)
-        }),
+        Op::JumpIfFalse { .. } | Op::Not { .. } => true,
         ref op => calm(op),
     }
 }
@@ -258,6 +281,12 @@ fn writes(op: &Op, r: Reg) -> bool {
         | Op::ToNumeric { dst, .. }
         | Op::ValueBin { dst, .. }
         | Op::NewBox { dst } => dst == r,
+        // (A guard writes its result and its callee's captures into the
+        // inlined body's registers; a leave nothing.)
+        Op::InlineGuard {
+            dst, caps, n_caps, ..
+        } => dst == r || (caps <= r && u32::from(r) < u32::from(caps) + u32::from(n_caps)),
+        Op::InlineLeave => false,
         Op::Jump { .. }
         | Op::JumpIfFalse { .. }
         | Op::SetProp { .. }
@@ -339,6 +368,10 @@ pub(super) fn plan(ops: &[Op], entries: &[usize], base: i64) -> Plan {
                 }
                 None => known.push((rf, Some(pc))),
             }
+        } else if let Some(r) = guard_recv(ops, pc)
+            && !known.iter().any(|k| k.0 == (r, Family::Obj))
+        {
+            known.push(((r, Family::Obj), Some(pc)));
         }
         if calm_at(ops, pc) {
             known.retain(|&((r, _), _)| !writes(op, r));
@@ -362,7 +395,7 @@ pub(super) fn plan(ops: &[Op], entries: &[usize], base: i64) -> Plan {
         .iter()
         .enumerate()
         .map(|(pc, op)| {
-            let rf = site_recv(op)?;
+            let rf = site_recv(op).or_else(|| Some((guard_recv(ops, pc)?, Family::Obj)))?;
             let way = counts.iter().position(|(x, _)| *x == rf)?;
             Some(Site {
                 key: base + 16 * way as i64,

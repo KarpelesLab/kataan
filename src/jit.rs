@@ -45,6 +45,8 @@ use alloc::vec::Vec;
 /// (its encodings are checked on any host); only aarch64 runs the code.
 mod a64;
 #[cfg(all(feature = "alloc", jit_native))]
+mod a64_chase;
+#[cfg(all(feature = "alloc", jit_native))]
 mod a64_coll;
 #[cfg(all(feature = "alloc", jit_native))]
 mod a64_direct;

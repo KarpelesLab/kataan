@@ -784,6 +784,32 @@ pub(crate) struct Ctor {
 pub(crate) struct Walks<'a> {
     pub walk: &'a dyn Fn(&mut A64Assembler, Label),
     pub chain: &'a super::a64_direct::ChainWays<'a>,
+    /// The receiver cache's way the guard's walk of its receiver fills for
+    /// the inlined body's sites on it (`a64_recv::guard_recv`), if any.
+    pub way: Option<super::a64_recv::Site>,
+}
+
+/// With `x14` the slot of the receiver in register `recv`, walked and of
+/// the object family (an ordinary shaped object of no host-exotic flag):
+/// the guard's receiver-cache way filled (`Walks::way`) — for a way of a
+/// proved layout (`a64_recv::Site::shape`) only with an object of that
+/// layout. Clobbers `x10`, `x11`.
+fn fill_way(a: &mut A64Assembler, l: &Layout, way: Option<super::a64_recv::Site>, recv: Reg) {
+    let Some(w) = way.filter(|w| w.fill) else {
+        return;
+    };
+    let skip = a.new_label();
+    if let Some(shape) = w.shape {
+        a.ldr(10, 14, i64::from(l.off_shape));
+        a.mov_wide(11, shape);
+        a.cmp(10, 11);
+        a.b_cond(Cond::Ne, skip);
+    }
+    a.ldr(10, REGS, slot(recv));
+    a.mvn(10, 10);
+    a.str(10, FP, w.key);
+    a.str(14, FP, w.key + 8);
+    a.bind(skip);
 }
 
 /// Emits guard `g` (`Op::InlineGuard { dst, key, caps, n_caps, .. }`): see
@@ -919,6 +945,7 @@ pub(crate) fn emit_guard(
                 a.ldr(10, FP, p.method);
                 a.cmp(9, 10);
                 a.b_cond(Cond::Ne, deep);
+                fill_way(a, l, walks.way, recv);
                 // (This receiver's identity proof from here.)
                 a.ldr(10, REGS, slot(recv));
                 a.mvn(10, 10);
@@ -941,6 +968,7 @@ pub(crate) fn emit_guard(
                 (walks.chain)(a, ms, (got, early, early));
                 a.bind(got);
                 a.mov(8, 15);
+                fill_way(a, l, walks.way, recv);
                 // (The layout, when the entry that hit, `x3`, is an
                 // inherited one.)
                 if let Some(sh) = proof.and_then(|p| p.shape.map(|sh| (sh, p.proto))) {
@@ -965,6 +993,7 @@ pub(crate) fn emit_guard(
                 emit_accessor_lookup(a, l, (ms, g.setter), (got, early));
                 a.bind(got);
                 a.mov(8, 15);
+                fill_way(a, l, walks.way, recv);
                 // (The layout, when an entry hit: `x3` is the entry, `0`
                 // when the own-accessor memo did.)
                 if let Some(sh) = proof.and_then(|p| p.shape.map(|sh| (sh, p.proto))) {

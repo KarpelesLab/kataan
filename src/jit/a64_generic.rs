@@ -1802,6 +1802,13 @@ pub(crate) fn compile_with(
             a.ldrb(13, 10, i64::from(l.shape_brands));
             a.tbnz(13, 0, miss);
         }
+        // (The hit counted, as the interpreter's and x86-64's are: what the
+        // site reports to a caller inlining the body or its recompile,
+        // `Sites::memo_of`, says whether it settled.)
+        let hits = i64::from(super::compute_jit_layout().cache_hits_off);
+        a.ldr_w(13, 11, hits);
+        a.add_imm(13, 13, 1);
+        a.str_w(13, 11, hits);
         a.ldr_w(12, 11, i64::from(l.cache_slot_off));
         a.ldrh(13, 14, i64::from(l.off_slots_len));
         a.cmp(12, 13);
@@ -2172,6 +2179,12 @@ pub(crate) fn compile_with(
     let inl_stubs: Vec<Label> = inl.map_or_else(Vec::new, |p| {
         p.guards.iter().map(|_| a.new_label()).collect()
     });
+    // (The pointer-chasing loops, `a64_chase`.)
+    let chase_at = if super::a64_chase::enabled() {
+        super::chase::plan(ops)
+    } else {
+        Vec::new()
+    };
     let mapping = op_map_path().is_some();
     if mapping {
         OP_MAP.with(|m| m.borrow_mut().clear());
@@ -2384,6 +2397,7 @@ pub(crate) fn compile_with(
                 let walks = super::a64_inline::Walks {
                     walk: &walk,
                     chain: &chain_ways,
+                    way: rc.site(pc),
                 };
                 super::a64_inline::emit_guard(
                     &mut a,
@@ -2726,8 +2740,31 @@ pub(crate) fn compile_with(
                 } else {
                     miss
                 };
-                a.ldr(9, REGS, slot(obj));
                 let baked = sites.baked.get(pc).copied().flatten();
+                // `while (q.link) q = q.link`: while the next object has the
+                // compiled-in layout, hop straight to it (`a64_chase`).
+                if let (true, Some(b), Some(Op::JumpIfFalse { target, .. })) = (
+                    chase_at.get(pc).copied().unwrap_or(false),
+                    baked,
+                    ops.get(pc + 1),
+                ) && i64::from(b.slot) < INLINE
+                {
+                    let normal = a.new_label();
+                    let way = rc.site(pc).map(|w| super::a64_chase::Way {
+                        key: w.key,
+                        proved: w.shape == Some(b.shape),
+                    });
+                    super::a64_chase::emit(
+                        &mut a,
+                        l,
+                        (obj, dst),
+                        (b.shape, b.slot),
+                        way,
+                        (normal, labels[*target]),
+                    );
+                    a.bind(normal);
+                }
+                a.ldr(9, REGS, slot(obj));
                 prop_slot(&mut a, cache, false, ways, rc.site(pc), baked);
                 a.ldr(0, 15, 0);
                 a.b(got);

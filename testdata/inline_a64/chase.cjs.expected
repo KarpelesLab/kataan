@@ -1,0 +1,16 @@
+null end 0
+end undefined object 0
+end false object 0
+end 0 object 0
+end  object 0
+end 7 number 7
+end tail function function link() { [native code] }
+end NaN object 0
+mixed 100000
+proxied 0
+frozen 0
+grown 1960040
+queues 289900
+RangeError end of chain last
+RangeError end of chain last
+RangeError end of chain last

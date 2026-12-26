@@ -27,7 +27,9 @@
 //! and loops recompiled once their cold call sites settle
 //! (`recompile.cjs`), and property sites compiled in with the layouts
 //! they settled on while interpreted, with the receiver-cache ways that
-//! prove them (`baked.cjs`). Every fixture runs interpreted
+//! prove them (`baked.cjs`), and pointer-chasing loops, which compiled
+//! code steps along while the next object has that layout (`chase.cjs`).
+//! Every fixture runs interpreted
 //! (`KATAAN_JIT=0`), with the default tiering, and with every function
 //! compiled on its first call (`KATAAN_JIT=eager`), which must all print
 //! Node's output.
@@ -216,6 +218,11 @@ fn recompiled_loops_match_node() {
 #[test]
 fn compiled_in_layouts_match_node() {
     check("baked.cjs");
+}
+
+#[test]
+fn pointer_chasing_loops_match_node() {
+    check("chase.cjs");
 }
 
 /// A loop whose call sites had no callee when its body was compiled (the
