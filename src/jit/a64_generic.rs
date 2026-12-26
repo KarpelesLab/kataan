@@ -223,6 +223,9 @@ pub(crate) struct Helpers {
     /// a `SuperCtor` or `InitFields` as the interpreter runs it, which then
     /// fills the site's identity memo (`Sites::idents`).
     pub ident_op: u64,
+    /// `jit_helper_entry_poll(ctx, word) -> 0`: the native-call entry's
+    /// recompilation poll, its countdown run out (`a64_tierup`).
+    pub entry_poll: u64,
 }
 
 /// The heap layout the inline property read walks (every offset from the
@@ -438,6 +441,16 @@ pub(crate) struct Sites {
     /// ([`Baked`], from the interpreter's warm memo of the site: [`Sites::bake`];
     /// none by default).
     pub baked: Vec<Option<Baked>>,
+    /// The polymorphic method sites' ways' memos (`a64_inline::PolyMemo`),
+    /// one set per first way's guard that keeps them, in op order.
+    pub poly_memos: Vec<core::cell::UnsafeCell<super::a64_inline::PolyMemos>>,
+    /// Per op: its index in [`Self::poly_memos`], if it has one.
+    pub poly_memo_at: Vec<Option<usize>>,
+    /// Per op: the add a property write compiles in (`props::BakedAdd`,
+    /// from a warm add memo that settled: [`Sites::bake`]), and its result
+    /// shape (which keeps the add's `from`, its parent, alive too).
+    pub baked_add: Vec<Option<super::props::BakedAdd>>,
+    pub add_memo: Vec<Option<(alloc::rc::Rc<crate::shape::Shape>, u32)>>,
     /// Per op: the layout of [`Self::baked`] itself (keeping its shape
     /// alive while the code that compares with its address is), which the
     /// body reports as settled to a recompile or an inlining caller
@@ -562,6 +575,16 @@ impl Sites {
                 )
             })
             .collect();
+        let mut poly_memo_at = alloc::vec![None; ops.len()];
+        let mut poly_memos = Vec::new();
+        for (pc, at) in poly_memo_at.iter_mut().enumerate() {
+            if super::a64_inline::keeps_poly_memos(ops, pc) {
+                *at = Some(poly_memos.len());
+                poly_memos.push(core::cell::UnsafeCell::new(
+                    super::a64_inline::POLY_MEMOS_EMPTY,
+                ));
+            }
+        }
         Self {
             caches,
             lits: alloc::rc::Rc::new(crate::realm::LitCells::new(n_lits)),
@@ -597,6 +620,10 @@ impl Sites {
             tier: super::a64_tierup::TierUp::for_ops(ops),
             baked: alloc::vec![None; ops.len()],
             bake_memo: alloc::vec![None; ops.len()],
+            baked_add: alloc::vec![None; ops.len()],
+            add_memo: alloc::vec![None; ops.len()],
+            poly_memo_at,
+            poly_memos,
         }
     }
 
@@ -631,6 +658,19 @@ impl Sites {
                 continue;
             }
             let legacy = w.is_stable() && !(write && (w.by_add || w.shape.is_wrapper()));
+            // (A write site that settled on an add, as x86-64's: each add
+            // also counts a miss there, so its hits alone say it settled.
+            // `w.shape` is the add's result.)
+            if write
+                && w.by_add
+                && w.hits >= 4
+                && let Some(b) = super::props::BakedAdd::of(&w.shape, w.slot)
+                && let (Some(x), Some(m)) = (self.baked_add.get_mut(pc), self.add_memo.get_mut(pc))
+            {
+                *x = Some(b);
+                *m = Some((alloc::rc::Rc::clone(&w.shape), w.slot));
+                continue;
+            }
             let (primary, _) = super::poly::choose(w, key, write, legacy);
             if let Some((shape, slot)) = primary
                 && shape.lookup(key) == Some(slot)
@@ -662,9 +702,16 @@ impl Sites {
         // a call or not running (single-threaded: nothing writes it now).
         #[allow(unsafe_code)]
         let w = unsafe { (*c.get()).warm_entry() };
-        match (w, self.bake_memo.get(pc).cloned().flatten()) {
+        let compiled = self
+            .bake_memo
+            .get(pc)
+            .cloned()
+            .flatten()
+            .map(|m| (m, false))
+            .or_else(|| self.add_memo.get(pc).cloned().flatten().map(|m| (m, true)));
+        match (w, compiled) {
             (Some(w), _) if w.is_stable() => Some(w),
-            (w, Some((shape, slot))) => {
+            (w, Some(((shape, slot), by_add))) => {
                 let mut others: Vec<Seen> = Vec::new();
                 if let Some(w) = &w
                     && !alloc::rc::Rc::ptr_eq(&w.shape, &shape)
@@ -682,7 +729,7 @@ impl Sites {
                     slot,
                     hits: BAKED_HITS,
                     misses: 0,
-                    by_add: false,
+                    by_add,
                     tally: BAKED_HITS,
                     others,
                     evictions: w.map_or(0, |w| w.evictions),
@@ -1525,6 +1572,43 @@ pub(crate) fn compile_with(
     // `obj` (or a register copied to it) before it (first, for a
     // `define`). Which words to compare is a guess: words naming another
     // object, or none, miss at run time.
+    // The run of writes to the fresh object `obj` from op `pc` on whose
+    // adds are compiled in and chain, every slot inline
+    // (`a64_obj::emit_fresh_run`): consecutive writes of other values.
+    let fresh_run = |pc: usize, obj: u16| -> Vec<super::a64_obj::RunAdd> {
+        let mut run: Vec<super::a64_obj::RunAdd> = Vec::new();
+        if !super::a64_obj::fresh_runs_enabled() {
+            return run;
+        }
+        for (q, op) in ops.iter().enumerate().skip(pc) {
+            let (Op::SetProp { obj: o, src, .. } | Op::SetPropStrict { obj: o, src, .. }) = *op
+            else {
+                break;
+            };
+            let Some(b) = sites.baked_add.get(q).copied().flatten() else {
+                break;
+            };
+            let ms = sites
+                .accessor_at
+                .get(q)
+                .copied()
+                .flatten()
+                .and_then(|k| sites.accessors.get(k));
+            let (Some((ms, _)), true) = (ms, o == obj && src != obj && i64::from(b.slot) < INLINE)
+            else {
+                break;
+            };
+            if run.last().is_some_and(|r| r.add.to != b.from) {
+                break;
+            }
+            run.push(super::a64_obj::RunAdd {
+                add: b,
+                src,
+                ms: ms.get() as u64,
+            });
+        }
+        run
+    };
     let fresh_words = |pc: usize, obj: u16, define: bool| -> Option<i64> {
         let guard = inl.and_then(|p| {
             let mut g = p.region.get(pc).copied().flatten()?;
@@ -2394,10 +2478,40 @@ pub(crate) fn compile_with(
                     Some(t) if !entered(pc + 1) => (labels[pc + 2], labels[t], true),
                     _ => (labels[pc + 1], labels[pc + 1], false),
                 };
+                // (A polymorphic method site's first way: its ways' memos
+                // and keys, `a64_inline::PolyMemo`.)
+                let memo_keys: Vec<u64> = match (sites.poly_memo_at.get(pc), ops.get(pc)) {
+                    (Some(Some(_)), Some(&Op::InlineGuard { call, poly, .. })) => {
+                        let ways = poly >> 8;
+                        (0..ways)
+                            .map_while(|w| {
+                                ops.iter().find_map(|o| match *o {
+                                    Op::InlineGuard {
+                                        call: c,
+                                        poly: q,
+                                        key,
+                                        ..
+                                    } if c == call && q == (ways << 8) | w => Some(key),
+                                    _ => None,
+                                })
+                            })
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                };
+                let memos = sites
+                    .poly_memo_at
+                    .get(pc)
+                    .copied()
+                    .flatten()
+                    .and_then(|k| sites.poly_memos.get(k))
+                    .filter(|_| memo_keys.len() >= 2)
+                    .map(|m| (m.get() as u64, &memo_keys[..]));
                 let walks = super::a64_inline::Walks {
                     walk: &walk,
                     chain: &chain_ways,
                     way: rc.site(pc),
+                    memos,
                 };
                 super::a64_inline::emit_guard(
                     &mut a,
@@ -2909,6 +3023,20 @@ pub(crate) fn compile_with(
                         a.cmp(10, 11);
                         a.b_cond(Cond::Ne, regular);
                         a.ldr(14, FP, f + 8);
+                        // (The whole run of writes from here, at once, when
+                        // their adds are compiled in: `a64_obj::emit_fresh_run`.)
+                        let run = fresh_run(pc, obj);
+                        if run.len() >= 2 {
+                            let single = a.new_label();
+                            super::a64_obj::emit_fresh_run(
+                                &mut a,
+                                l,
+                                &run,
+                                (labels[pc + run.len()], single),
+                            );
+                            a.bind(single);
+                            a.ldr(8, REGS, slot(src));
+                        }
                         super::a64_obj::emit_add(&mut a, l, (ms, true), (done, regular));
                         a.bind(regular);
                     }
@@ -3843,7 +3971,7 @@ pub(crate) fn compile_with(
                     );
                 }
                 if let ("call", Some((&this, rest))) = (key.as_str(), args.split_first())
-                    && !a.in_inlined()
+                    && (!a.in_inlined() || super::a64_inline::native_calls_enabled())
                 {
                     // `f.call(thisArg, …args)` that the site's memo proves
                     // reaches `%Function.prototype.call%` on this very `f`
@@ -4847,8 +4975,24 @@ pub(crate) fn compile_with(
         if this_at < n_regs {
             a.str(5, REGS, 8 * this_at as i64);
         }
+        // (Only the registers the body may read before it writes them, as
+        // x86-64's entry: any other holds a value of the stack, which the
+        // collector roots — `prologue::entry_fill`.)
+        let fill = if entry_fill_enabled() && !is_async && !is_generator {
+            super::prologue::entry_fill(
+                ops,
+                &|_| false,
+                n_regs,
+                (this_at + 1).min(n_regs),
+                ns.new_target,
+            )
+        } else {
+            alloc::vec![true; n_regs]
+        };
         for r in (this_at + 1)..n_regs {
-            a.str(9, REGS, 8 * r as i64);
+            if fill.get(r).copied().unwrap_or(true) {
+                a.str(9, REGS, 8 * r as i64);
+            }
         }
         if let Some(nt) = ns.new_target.filter(|&nt| nt < n_regs) {
             a.ldr(10, 3, -8);
@@ -4882,6 +5026,23 @@ pub(crate) fn compile_with(
                 }
             }
             a.add_imm(SP, SP, 16);
+        }
+        // A body that may learn more while compiled callers alone call it
+        // polls for its recompilation here (`tierup::ENTRY_POLL`): its
+        // countdown (`a64_tierup::TierUp::entry_word`) run out, the helper
+        // asks the body (`JitProto::entry_poll`), and this call goes on.
+        if super::tierup::ENTRY_POLL.with(core::cell::Cell::get) {
+            let go = a.new_label();
+            let word = sites.tier.entry_word_addr();
+            a.mov_wide(9, word);
+            a.ldr(10, 9, 0);
+            a.adds_imm(10, 10, -1);
+            a.str(10, 9, 0);
+            a.b_cond(Cond::Ne, go);
+            a.mov(0, CTX);
+            a.mov(1, 9);
+            a.call_abs(h.entry_poll);
+            a.bind(go);
         }
         a.b(labels[0]);
         at
@@ -5181,11 +5342,13 @@ fn emit_native_call(
     let c_fresh = off(core::mem::offset_of!(CallSite, fresh))?;
     let c_misses = off(core::mem::offset_of!(CallSite, fresh_misses))?;
     const _: () = assert!(CallSite::EMPTY == u64::MAX - 1);
-    // (A call from inside an inlined body is the interpreter's: the site
-    // its helper notes names the inlined activations it runs in exactly,
-    // where a stack capture's walk could not tell a native call's caller
-    // among the inlined copies, whose registers they share: `a64_inline`.)
-    if a.in_inlined() {
+    // (A call from inside an inlined body is the native sequence too, after
+    // the pre-call hook made the enclosing activations concrete, as on
+    // x86-64 — a stack capture tells which inlined copy made it by the
+    // caller's registers, `jit_tier::native_path`. With
+    // `KATAAN_JIT_A64INLCALL=0` it is the interpreter's, whose helper notes
+    // the site, `a64_inline::native_calls_enabled`.)
+    if a.in_inlined() && (tail || !super::a64_inline::native_calls_enabled()) {
         if tail {
             return None;
         }
@@ -5784,6 +5947,7 @@ impl super::JitProto {
             call_spread: helpers.call_spread as usize as u64,
             super_call: helpers.super_call as usize as u64,
             ident_op: helpers.super_ctor as usize as u64,
+            entry_poll: helpers.entry_poll as usize as u64,
         };
         let jl = super::compute_jit_layout();
         let (heap_ptr, heap_len) = (jl.props.heap_ptr, jl.props.heap_len);
@@ -5918,6 +6082,14 @@ impl super::JitProto {
     }
 }
 
+/// Whether the native-call entry stores `undefined` only in the registers
+/// the body may read before it writes them (`prologue::entry_fill`;
+/// `KATAAN_JIT_A64FILL=0` fills every one; read once per process).
+fn entry_fill_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64FILL").is_none_or(|v| v != "0"))
+}
+
 /// `KATAAN_JIT_A64MAP`'s file, if set (read once per process): each
 /// compiled body's code address and its ops' offsets, appended, for a
 /// profiler that maps hot code to the ops it lowers. A debugging aid, never
@@ -6019,6 +6191,7 @@ pub(super) mod tests {
         call_spread: 0x3_1000,
         super_call: 0x3_2000,
         ident_op: 0x3_3000,
+        entry_poll: 0x3_4000,
     };
 
     pub(in crate::jit) const L: Layout = Layout {

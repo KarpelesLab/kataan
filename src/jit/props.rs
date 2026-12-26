@@ -559,7 +559,7 @@ pub(crate) mod entry_off {
 /// `to` shape words (`0` while empty), the chain's `depth` (a `u32`), its
 /// `stamp` and its first level's object (the receiver's `[[Prototype]]`).
 pub(crate) mod add_off {
-    use super::{AddEntry, ChainLevel, MethodSite};
+    use super::{AddEntry, ChainLevel, MethodSite, RunProof};
     use core::mem::offset_of;
     const ADD: usize = offset_of!(MethodSite, add);
     pub(crate) const FROM: i32 = (ADD + offset_of!(AddEntry, from)) as i32;
@@ -568,6 +568,10 @@ pub(crate) mod add_off {
     pub(crate) const STAMP: i32 = (ADD + offset_of!(AddEntry, stamp)) as i32;
     pub(crate) const LEVEL0: i32 =
         (ADD + offset_of!(AddEntry, levels) + offset_of!(ChainLevel, handle)) as i32;
+    /// The run proof's (`RunProof`) `stamp` and `proto` words.
+    const RUN: usize = offset_of!(MethodSite, run);
+    pub(crate) const RUN_STAMP: i32 = (RUN + offset_of!(RunProof, stamp)) as i32;
+    pub(crate) const RUN_PROTO: i32 = (RUN + offset_of!(RunProof, proto)) as i32;
 }
 
 /// A property site's prototype-chain caches. For a method call, read by

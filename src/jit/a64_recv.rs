@@ -56,6 +56,15 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64RECV").is_none_or(|v| v != "0"))
 }
 
+/// Whether a loop header carries the receivers its loop's sites walk on
+/// registers the loop never writes even when its fast paths make calls
+/// ([`plan`]; `KATAAN_JIT_A64RECVLOOP=0` turns it off; read once per
+/// process).
+fn loop_carry_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64RECVLOOP").is_none_or(|v| v != "0"))
+}
+
 /// At most this many ways per body (each one store after every call).
 pub(super) const MAX_WAYS: usize = 8;
 
@@ -343,10 +352,13 @@ pub(super) fn plan(ops: &[Op], entries: &[usize], base: i64) -> Plan {
     for (pc, op) in ops.iter().enumerate() {
         if target[pc] {
             known.clear();
-            // A loop header whose loop's fast paths make no call: what its
-            // sites walk on registers the loop never writes.
+            // A loop header: what its sites walk on registers the loop never
+            // writes, carried round the back-edge (when the loop made no
+            // call meanwhile: a call empties the ways, and the check then
+            // just misses and walks; `KATAAN_JIT_A64RECVLOOP=0` carries them
+            // only round a loop whose fast paths make no call).
             if let Some(end) = loop_end[pc]
-                && (pc..=end).all(|q| calm_at(ops, q))
+                && (loop_carry_enabled() || (pc..=end).all(|q| calm_at(ops, q)))
             {
                 for o in &ops[pc..=end] {
                     if let Some((r, f)) = site_recv(o)
@@ -527,5 +539,23 @@ mod tests {
                 shape: None,
             })
         );
+    }
+
+    #[test]
+    fn a_calling_loop_carries_its_invariant_receivers() {
+        let ops = [
+            get(1, 0, "x"),
+            Op::CallValue {
+                dst: 2,
+                callee: 1,
+                args: alloc::vec![],
+                name: None,
+            },
+            get(3, 0, "y"),
+            Op::Jump { target: 0 },
+        ];
+        let p = plan(&ops, &[], 64);
+        // (Its first site checks the way the last iteration filled.)
+        assert!(p.site(0).is_some_and(|s| s.check));
     }
 }

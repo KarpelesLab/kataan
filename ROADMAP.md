@@ -6017,6 +6017,54 @@ part-way, a proxy, a frozen node, chains grown and cut between walks,
 collections during the walks, the loop in an inlined method, a throw from
 the last read and its stack).
 
+**aarch64 calls from inlined bodies, entry polls, polymorphic memos,
+fresh runs (2026-12-27)** (§2.1): a call an inlined body makes is the
+native call sequence on aarch64 too, as on x86-64 (it was the
+interpreter's): its pre-call hook makes the enclosing activations concrete
+before it reads the register stack, and a stack capture tells which
+inlined copy made the call by the caller's registers at its call sites
+(`jit_tier::native_path`, as for x86-64); a site whose body makes such a
+call is no longer left out of inlining (`a64_inline::heavy_sites`;
+`KATAAN_JIT_A64INLCALL=0` restores the interpreter's call). An aarch64
+body compiled with cold call sites polls for its recompilation at its
+native-call entry, as x86-64's does (`a64_tierup`'s
+`JitProto::a64_entry_poll`, `tierup::ENTRY_POLL`): a recursive function
+compiled before its calls of itself had a callee (`fib`) is recompiled
+once with itself inlined one level, its copies' own calls native ones. A
+polymorphic method site's first way keeps its ways' memos
+(`a64_inline::PolyMemo`, in the body's sites, surviving calls: the
+chain-cache entry that last found each way's callee, the receiver's
+`[[Prototype]]`, the callee's bits, its captures and the epoch), checked
+before the chain lookup and the callee's decode
+(`KATAAN_JIT_A64POLYMEMO=0` turns them off). A constructor's straight run
+of writes to its fresh `this` whose adds settled while interpreted
+(`props::BakedAdd`, now compiled in on aarch64 and reported to inlining
+callers as settled) is made at once (`a64_obj::emit_fresh_run`, x86-64's
+`p_add_fresh_run`: the first add's `from` layout, the dictionary
+threshold, the run's prototype chain through the head site's run proof,
+the values against the last layout's record of Number-only slots, then
+the values, the count, one strong count moved and the key epoch;
+`KATAAN_JIT_A64RUN=0` turns it off). The native-call entry no longer
+stores `undefined` in the registers the body writes before it reads them
+(`prologue::entry_fill`, as x86-64's; `KATAAN_JIT_A64FILL=0`), and a loop
+header carries the receiver-cache ways of registers its loop never writes
+even when the loop's fast paths make calls (a call empties the ways, and
+the check then walks; `KATAAN_JIT_A64RECVLOOP=0`). Per iteration (qemu,
+collector excluded, against the entry above): method_calls' loop 650 →
+585, richards_like's scheduler step 14,353 → 14,128, a `fib` call 102.5 →
+90.1. New fixtures `inlcalls.cjs` (a callee inlined at two sites, each
+copy calling a function too big to inline, its stack and its throws
+naming the right copy; `fib` and a recursion throwing at the bottom;
+`Base.prototype.m.call(this, …)` and `new` of a big class from inlined
+methods; calls two levels down; a callee replaced mid-loop; collections
+during the callee; `arguments`), `polymemo.cjs` (classes taking turns, a
+method replaced, a prototype swapped, own properties and accessors
+shadowing the method, a class arriving mid-loop, a shared base's method,
+collections, a throwing method) and `runs.cjs` (values of every kind into
+Number-only fields, a setter and a read-only property appearing on the
+chain mid-loop, the prototype replaced, a field written twice, `this`
+stored in a field, collections).
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored

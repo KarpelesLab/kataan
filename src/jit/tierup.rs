@@ -997,7 +997,8 @@ impl JitProto {
     #[must_use]
     pub fn entry_poll(&self, own: u32, inlinable: &dyn Fn(u64) -> bool) -> bool {
         let Some(s) = self.sites.as_ref() else {
-            return false;
+            // (The aarch64 baseline body keeps its sites apart.)
+            return self.a64_entry_poll(own, inlinable);
         };
         let t = &s.tier_up;
         if t.generation >= MAX_GENERATION {
@@ -1045,9 +1046,10 @@ impl JitProto {
     /// ([`ENTRY_POLL`]), which the entry passes its helper.
     #[must_use]
     pub fn entry_poll_addr(&self) -> u64 {
-        self.sites
-            .as_ref()
-            .map_or(0, |s| s.persist.entry_poll_addr())
+        self.sites.as_ref().map_or_else(
+            || self.a64_entry_poll_addr(),
+            |s| s.persist.entry_poll_addr(),
+        )
     }
 
     /// Where body pc `pc`'s op came from when an inlined callee brought it:

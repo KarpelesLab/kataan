@@ -570,6 +570,130 @@ pub(super) fn emit_add(
     a.b(done);
 }
 
+/// Whether a straight run of writes to a fresh object whose adds are
+/// compiled in is made at once ([`emit_fresh_run`]; `KATAAN_JIT_A64RUN=0`
+/// turns it off; read once per process).
+pub(super) fn fresh_runs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64RUN").is_none_or(|v| v != "0"))
+}
+
+/// One add of a fresh run ([`emit_fresh_run`]): the add compiled in, the
+/// value's register and the write's method site (its add cache's chain).
+#[derive(Clone, Copy)]
+pub(super) struct RunAdd {
+    pub add: super::props::BakedAdd,
+    pub src: crate::nbvm::Reg,
+    pub ms: u64,
+}
+
+/// The adds of a straight run of writes to a fresh object (as the x86-64
+/// tier's `p_add_fresh_run`, each a compiled-in add, `props::BakedAdd`, the
+/// first's `from` the object's layout and each later one's `from` its
+/// predecessor's `to`, every slot inline) at once, with `x14` the heap
+/// slot of the object an inlined `new`'s guard allocated (its fresh words
+/// still name it, so no Rust code has run since: its flags byte is zero,
+/// it is young and no incremental marking runs, [`emit_add`]): when its
+/// shape is the first add's `from`, the dictionary threshold is above the
+/// last slot, the run's prototype chain is as validated (the head site's
+/// run proof, `props::MethodSite::run`, at the current prototype epoch for
+/// this `[[Prototype]]`, else every site's add entry, which then makes the
+/// proof) and every value keeps the last layout's record of its Number-only
+/// slots, the object goes straight to the last layout: the values, the
+/// count, one strong count moved, the key epoch — the result the run's adds
+/// make one by one (none of them can run code or throw once their checks
+/// hold), then to `done`. Otherwise to `miss`, having changed nothing, with
+/// `x14` kept. Clobbers `x2..x8`, `x11`.
+pub(super) fn emit_fresh_run(
+    a: &mut A64Assembler,
+    l: &Layout,
+    run: &[RunAdd],
+    (done, miss): (Label, Label),
+) {
+    use super::props::add_off as A;
+    use crate::nbvm::Reg;
+    let (Some(first), Some(last)) = (run.first(), run.last()) else {
+        a.b(miss);
+        return;
+    };
+    let p = &super::compute_jit_layout().props;
+    let slot = |r: Reg| 8 * i64::from(r);
+    // The layout, the room.
+    a.ldr(3, 14, i64::from(l.off_shape));
+    a.mov_wide(2, first.add.from);
+    a.cmp(2, 3);
+    a.b_cond(Cond::Ne, miss);
+    a.ldr(5, CTX, i64::from(l.realm));
+    a.ldr(2, 5, i64::from(p.dict_threshold));
+    a.cmp_imm(2, i64::from(last.add.slot));
+    a.b_cond(Cond::Ls, miss);
+    // The prototype chain: the head site's proof, else every site's entry
+    // (a chain of no object never matches: the object has a prototype).
+    let proved = a.new_label();
+    let validate = a.new_label();
+    a.ldr(6, 14, i64::from(l.off_proto));
+    a.mov_imm(7, crate::object::proto_epoch_addr() as u64);
+    a.ldr(7, 7, 0);
+    a.mov_wide(11, first.ms);
+    a.ldr(2, 11, i64::from(A::RUN_STAMP));
+    a.cmp(2, 7);
+    a.b_cond(Cond::Ne, validate);
+    a.ldr(2, 11, i64::from(A::RUN_PROTO));
+    a.cmp(2, 6);
+    a.b_cond(Cond::Eq, proved);
+    a.bind(validate);
+    for r in run {
+        a.mov_wide(11, r.ms);
+        a.ldr_w(2, 11, i64::from(A::DEPTH));
+        a.cbz(2, miss);
+        a.ldr(2, 11, i64::from(A::STAMP));
+        a.cmp(2, 7);
+        a.b_cond(Cond::Ne, miss);
+        a.ldr(2, 11, i64::from(A::LEVEL0));
+        a.cmp(2, 6);
+        a.b_cond(Cond::Ne, miss);
+    }
+    a.mov_wide(11, first.ms);
+    a.str(7, 11, i64::from(A::RUN_STAMP));
+    a.str(6, 11, i64::from(A::RUN_PROTO));
+    a.bind(proved);
+    // The values against the last layout's record of its Number-only slots.
+    for r in run {
+        let k = r.add.slot;
+        if k < 64 && last.add.num_mask & (1 << k) != 0 {
+            let ok = a.new_label();
+            a.ldr(8, super::a64_generic::REGS, slot(r.src));
+            emit_if_number(a, 8, ok);
+            a.mov_wide(3, last.add.to);
+            a.ldr(2, 3, i64::from(p.shape_any));
+            a.tbz(2, k as u8, miss);
+            a.bind(ok);
+        }
+    }
+    // The commit.
+    for r in run {
+        a.ldr(8, super::a64_generic::REGS, slot(r.src));
+        a.str(8, 14, i64::from(l.off_inline) + 8 * i64::from(r.add.slot));
+    }
+    a.mov_imm(2, u64::from(last.add.slot) + 1);
+    a.strh(2, 14, i64::from(l.off_slots_len));
+    a.mov_wide(3, last.add.to);
+    a.ldr(2, 3, i64::from(p.rc_strong));
+    a.add_imm(2, 2, 1);
+    a.str(2, 3, i64::from(p.rc_strong));
+    a.mov_wide(4, first.add.from);
+    a.ldr(2, 4, i64::from(p.rc_strong));
+    a.sub_imm(2, 2, 1);
+    a.str(2, 4, i64::from(p.rc_strong));
+    a.str(3, 14, i64::from(l.off_shape));
+    a.ldr_w(2, 14, i64::from(p.off_epoch));
+    a.add_imm(2, 2, run.len() as i64);
+    a.str_w(2, 14, i64::from(p.off_epoch));
+    // (The words naming an object of a known layout: `emit_commit`'s.)
+    a.emit_add_clears();
+    a.b(done);
+}
+
 /// The inline hit of a literal's own definition (`Op::InitProp`) through
 /// its site's transition cache at `cache` (a `PropertyCache` armed by
 /// `Object::init_data_cached`, whose cached shape is the add's result), as

@@ -14,6 +14,12 @@
 //! leaves at the loop's header and the VM compiles the function again,
 //! the site's callee (`JitProto::a64_call_hints`) to inline, and goes on
 //! at that header in the new code.
+//!
+//! A body compiled with cold call sites also polls at its native-call
+//! entry, as x86-64's does (`tierup::ENTRY_POLL`): a function that only
+//! compiled callers call never leaves at a back-edge for its own loop, and
+//! a recursive one (`fib`) has none — compiled before its calls of itself
+//! had a callee, it never inlined one ([`JitProto::a64_entry_poll`]).
 
 use super::JitProto;
 use crate::nbvm::Op;
@@ -38,6 +44,13 @@ pub(crate) struct TierUp {
     /// The function the body is (`JitProto::note_function`; `u32::MAX`
     /// until noted), which never inlines itself.
     func: core::cell::Cell<u32>,
+    /// The native-call entry's recompilation poll's countdown, which the
+    /// entry counts down (in place: the body's sites never move) when the
+    /// body was compiled with cold call sites (`tierup::ENTRY_POLL`), and
+    /// the poll's state ([`JitProto::a64_entry_poll`]).
+    entry_word: core::cell::Cell<u64>,
+    entry_seen: core::cell::Cell<u32>,
+    entry_round: core::cell::Cell<u8>,
 }
 
 impl TierUp {
@@ -61,9 +74,31 @@ impl TierUp {
             extents,
             cold: Vec::new(),
             func: core::cell::Cell::new(u32::MAX),
+            entry_word: core::cell::Cell::new(super::global_persist::ENTRY_FIRST),
+            entry_seen: core::cell::Cell::new(0),
+            entry_round: core::cell::Cell::new(0),
         }
     }
+
+    /// The address of the native-call entry poll's countdown word.
+    pub(crate) fn entry_word_addr(&self) -> u64 {
+        self.entry_word.as_ptr() as u64
+    }
 }
+
+/// [`TierUp`]'s native-call entry poll's waits (as x86-64's
+/// `tierup::ENTRY_ROUNDS`, `ENTRY_SETTLE`): how many times they double
+/// while no cold site took a callee, and how long the check that those
+/// that did are still as many waits.
+const ENTRY_ROUNDS: u8 = 10;
+const ENTRY_SETTLE: u64 = 8;
+
+/// The code size up to which a body whose cold call sites all took callees
+/// no inliner could use (a recursive function's calls of itself) is
+/// recompiled anyway, as x86-64's `tierup::ENTRY_RECOMPILE_SMALL`: its
+/// recompilation has no cold sites, so no entry poll, and may inline the
+/// function into itself (one level).
+const ENTRY_RECOMPILE_SMALL: usize = 16 * 1024;
 
 impl JitProto {
     /// [`JitProto::generation`] of an aarch64 body (`0` for any other).
@@ -112,6 +147,75 @@ impl JitProto {
         if let Some(s) = self.a64.as_mut() {
             s.tier.cold = cold;
         }
+    }
+
+    /// [`JitProto::entry_poll_addr`] of an aarch64 body (`0` for any
+    /// other).
+    pub(crate) fn a64_entry_poll_addr(&self) -> u64 {
+        self.a64.as_ref().map_or(0, |s| s.tier.entry_word_addr())
+    }
+
+    /// [`JitProto::entry_poll`] of an aarch64 body, as x86-64's: whether
+    /// function `own`'s body should be recompiled now (for its later
+    /// calls), its native-call entry's countdown run out. Yes once the cold
+    /// call sites that took a callee an inliner could use (`inlinable`, not
+    /// the function itself) are some, and as many as at the previous poll;
+    /// once every cold site took callees, none usable, a small body is
+    /// recompiled once more all the same (and polls no more). While none
+    /// has, each poll waits twice as long as the one before. All while the
+    /// recompilation budget lasts.
+    pub(crate) fn a64_entry_poll(&self, own: u32, inlinable: &dyn Fn(u64) -> bool) -> bool {
+        let Some(s) = self.a64.as_deref() else {
+            return false;
+        };
+        let t = &s.tier;
+        if t.generation >= super::tierup::MAX_GENERATION {
+            t.entry_word.set(u64::MAX);
+            return false;
+        }
+        let (mut learned, mut open) = (0u32, 0u32);
+        for &(_, site) in &t.cold {
+            let Some(c) = s.calls.get(site) else {
+                continue;
+            };
+            // SAFETY: the body that writes this site is suspended in its
+            // entry poll's call, and no other borrow of it is live.
+            #[allow(unsafe_code)]
+            let c = unsafe { &*c.get() };
+            let keys = || {
+                c.targets
+                    .iter()
+                    .map(|t| t.key)
+                    .filter(|&k| k != super::call_seq::CallSite::EMPTY)
+            };
+            let n = keys().count();
+            if n == 0 {
+                open += 1;
+            } else if n <= crate::ic::CalleeHint::POLY_MAX
+                && keys().all(|k| (k & 0xffff_ffff) as u32 != own && inlinable(k))
+            {
+                learned += 1;
+            }
+        }
+        if learned > 0 && learned == t.entry_seen.get() {
+            t.entry_word.set(u64::MAX);
+            return true;
+        }
+        if learned == 0 && open == 0 {
+            t.entry_word.set(u64::MAX);
+            return self.code_len() <= ENTRY_RECOMPILE_SMALL;
+        }
+        t.entry_seen.set(learned);
+        let first = super::global_persist::ENTRY_FIRST;
+        let next = if learned > 0 {
+            first * ENTRY_SETTLE
+        } else {
+            let round = t.entry_round.get().saturating_add(1).min(ENTRY_ROUNDS);
+            t.entry_round.set(round);
+            first << round
+        };
+        t.entry_word.set(next);
+        false
     }
 
     /// [`JitProto::wants_recompile`] of an aarch64 body (see the module

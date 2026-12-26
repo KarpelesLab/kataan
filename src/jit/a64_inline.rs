@@ -59,17 +59,22 @@
 //! the leaves and the throw exit pop them innermost first. Every guard
 //! checks the limits for as many activations as the body has levels.
 //!
-//! **Calls from an inlined body** that inlined nothing are the
-//! interpreter's (`a64_generic::emit_native_call`'s slow path): the site
-//! its helper notes names the inlined activations exactly, where a stack
-//! capture's walk of the native call headers could not tell which inlined
-//! copy made a native call (the copies share their registers). Such a call
+//! **Calls from an inlined body** that inlined nothing are the native call
+//! sequence (`a64_generic::emit_native_call`), as on x86-64: its pre-call
+//! hook makes the enclosing activations concrete before it reads the
+//! register stack, and a stack capture tells which inlined copy made the
+//! call by the caller's registers at its call sites (the copies share
+//! their registers, but each passes its own arguments:
+//! `jit_tier::native_path`). Any other call (a spread's, a `super(…)`'s)
+//! is the interpreter's, whose helper notes the site exactly; such a call
 //! costs more than the call inlining saved, so a site whose body would
 //! still make one — but for an inner guard's fallback, a built-in the body
 //! serves in line, or a call on the way to a `throw` — is left out
-//! ([`heavy_sites`]). A compiled callee's call sites tell an inlining
-//! caller what they called (`JitProto::a64_call_hints`), from which its
-//! own calls' callees are found.
+//! ([`heavy_sites`]). (`KATAAN_JIT_A64INLCALL=0`: every call from an
+//! inlined body is the interpreter's, [`native_calls_enabled`].) A
+//! compiled callee's call sites tell an inlining caller what they called
+//! (`JitProto::a64_call_hints`), from which its own calls' callees are
+//! found.
 //!
 //! Which sites a body inlines here ([`site_ok`], [`callee_ok`]): method
 //! calls, calls of a value, of a method read before their arguments and of
@@ -189,6 +194,30 @@ fn lean_call(op: &Op) -> bool {
         )
 }
 
+/// Whether a call an inlined body makes by the native call sequence is that
+/// sequence (as on x86-64), the enclosing activations made concrete first
+/// by the pre-call hook (`KATAAN_JIT_A64INLCALL=0`: the interpreter's, and
+/// a site whose body would make one is not inlined; read once per
+/// process).
+pub(super) fn native_calls_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64INLCALL").is_none_or(|v| v != "0"))
+}
+
+/// Whether call op `op` is made by the native call sequence (from an
+/// inlined body too, [`native_calls_enabled`]): a call of a value, of a
+/// method read first, of a computed key's method, a method call, a `new`.
+fn native_call(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::CallMethod { .. }
+            | Op::CallValue { .. }
+            | Op::CallWithMethod { .. }
+            | Op::CallKey { .. }
+            | Op::Construct { .. }
+    )
+}
+
 /// Whether `op` makes a call (of a value, a method, a constructor, a
 /// computed key's method or with spread arguments).
 fn is_call(op: &Op) -> bool {
@@ -209,10 +238,11 @@ fn is_call(op: &Op) -> bool {
 
 /// The function's own pcs of the inlined sites whose bodies (at any level)
 /// make a call that is none of: the fallback of an inner guard (a callee
-/// that was inlined in turn), a [`lean_call`], or one on a straight path to
-/// a `throw` (the `new RangeError(…)` of a validation). Such a call runs
-/// as the interpreter's (`a64_generic::emit_native_call` inside an inlined
-/// body), which would cost more than the call inlining saved.
+/// that was inlined in turn), a [`lean_call`], one on a straight path to a
+/// `throw` (the `new RangeError(…)` of a validation), or one the native
+/// call sequence makes ([`native_call`], [`native_calls_enabled`]). Such a
+/// call runs as the interpreter's, which would cost more than the call
+/// inlining saved.
 fn heavy_sites(ops: &[Op], plan: &Plan) -> Vec<usize> {
     let fallback = |pc: usize| plan.guards.iter().any(|g| g.call == pc);
     let throws = |pc: usize| {
@@ -234,7 +264,12 @@ fn heavy_sites(ops: &[Op], plan: &Plan) -> Vec<usize> {
         let Some(mut g) = plan.region.get(pc).copied().flatten() else {
             continue;
         };
-        if !is_call(op) || fallback(pc) || lean_call(op) || throws(pc) {
+        if !is_call(op)
+            || fallback(pc)
+            || lean_call(op)
+            || throws(pc)
+            || (native_calls_enabled() && native_call(op))
+        {
             continue;
         }
         while let Some(p) = plan.guards.get(g as usize).and_then(|x| x.parent) {
@@ -787,6 +822,75 @@ pub(crate) struct Walks<'a> {
     /// The receiver cache's way the guard's walk of its receiver fills for
     /// the inlined body's sites on it (`a64_recv::guard_recv`), if any.
     pub way: Option<super::a64_recv::Site>,
+    /// A polymorphic method site's first way: its ways' memos (the address
+    /// of its [`PolyMemos`]) and each way's callee key, in way order.
+    pub memos: Option<(u64, &'a [u64])>,
+}
+
+/// One way's memo of a polymorphic method site ([`PolyMemos`]): the
+/// method-site entry (`props::MethodEntry`) whose lookup last found the
+/// way's callee on an inherited data property (`entry`, `0` while empty),
+/// the receiver's `[[Prototype]]` then, the callee value's bits, its
+/// captures' pointer and the prototype epoch it was recorded at.
+///
+/// While the epoch is still `stamp` no heap cell moved since (every swap
+/// bumps it), so the bits still name that closure and its captures are
+/// still at `caps`. A receiver of the entry's shape (which the entry's own
+/// reference keeps alive, so its word is no other shape's) with no
+/// accessors of its own, whose `[[Prototype]]` is the entry's, at the
+/// entry's stamp, finds the method in the entry's holder slot (the
+/// chain-cache walk's reasoning, `a64_generic`'s `chain_ways`): if the
+/// slot still holds the memo's bits, the callee is identified with no
+/// lookup of the ways and no decode. Unlike a guard's proof, it survives
+/// calls: everything it relies on is checked each time.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PolyMemo {
+    pub entry: u64,
+    pub proto: u64,
+    pub bits: u64,
+    pub caps: u64,
+    pub stamp: u64,
+}
+
+impl PolyMemo {
+    const EMPTY: Self = Self {
+        entry: 0,
+        proto: 0,
+        bits: 0,
+        caps: 0,
+        stamp: 0,
+    };
+}
+
+/// A polymorphic method site's ways' memos (see [`PolyMemo`]), one per way.
+pub(crate) type PolyMemos = [PolyMemo; crate::ic::CalleeHint::POLY_MAX];
+
+/// An empty [`PolyMemos`].
+pub(crate) const POLY_MEMOS_EMPTY: PolyMemos = [PolyMemo::EMPTY; crate::ic::CalleeHint::POLY_MAX];
+
+/// Whether a polymorphic method site's first way keeps its ways' memos
+/// ([`PolyMemo`]; `KATAAN_JIT_A64POLYMEMO=0` turns them off; read once per
+/// process).
+pub(crate) fn poly_memos_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64POLYMEMO").is_none_or(|v| v != "0"))
+}
+
+/// Whether the guard `op` (at `pc` of `ops`) is a polymorphic method site's
+/// first way, which keeps its ways' memos ([`PolyMemo`]).
+pub(crate) fn keeps_poly_memos(ops: &[Op], pc: usize) -> bool {
+    let Some(&Op::InlineGuard {
+        call, callee, poly, ..
+    }) = ops.get(pc)
+    else {
+        return false;
+    };
+    let ways = usize::from(poly >> 8);
+    poly_memos_enabled()
+        && poly & 0xff == 0
+        && (2..=crate::ic::CalleeHint::POLY_MAX).contains(&ways)
+        && matches!(ops.get(call), Some(Op::CallMethod { recv, .. }) if *recv == callee)
 }
 
 /// With `x14` the slot of the receiver in register `recv`, walked and of
@@ -860,6 +964,10 @@ pub(crate) fn emit_guard(
         a.ldr(12, FP, ps.caps);
         a.ldr(9, FP, ps.callee);
     } else {
+        // (A polymorphic site's first way: where its ways' memos identified
+        // the callee, `emit_poly_memos`.)
+        let memo_hit = a.new_label();
+        let mut memo_noted: Option<(i64, i64)> = None;
         // 0. The proof: the same callee value (a method: the same receiver,
         //    whose holder still holds the method found) since the last call.
         if let Some(p) = proof {
@@ -965,10 +1073,22 @@ pub(crate) fn emit_guard(
                 a.cbz(10, early);
                 a.ldr(9, REGS, slot(recv));
                 (walks.walk)(a, early);
+                // (A polymorphic site's first way: its ways' memos first.)
+                if let (true, Some(m)) = (first, walks.memos) {
+                    emit_poly_memos(a, l, m, (memo_hit, early));
+                    if let Some(sh) = proof.and_then(|p| p.shape.map(|sh| (sh, p.proto))) {
+                        memo_noted = Some(sh);
+                    }
+                }
                 (walks.chain)(a, ms, (got, early, early));
                 a.bind(got);
                 a.mov(8, 15);
                 fill_way(a, l, walks.way, recv);
+                if let (true, Some(_)) = (first, walks.memos) {
+                    // (For the memo: the receiver's `[[Prototype]]`, and the
+                    // entry that hit, `x3`, kept.)
+                    a.ldr(6, 14, i64::from(l.off_proto));
+                }
                 // (The layout, when the entry that hit, `x3`, is an
                 // inherited one.)
                 if let Some(sh) = proof.and_then(|p| p.shape.map(|sh| (sh, p.proto))) {
@@ -1099,6 +1219,21 @@ pub(crate) fn emit_guard(
             // (A polymorphic site's first way: the callee for the later ways
             // too, before its own key is compared, past the limits.)
             (true, Some(ps)) => {
+                if let (Src::Method(..), Some(m)) = (g.src, walks.memos) {
+                    // The way whose key it has memoizes it, when the entry
+                    // that found it (`x3`) is an inherited one.
+                    fill_poly_memo(a, m);
+                    let stash = a.new_label();
+                    a.b(stash);
+                    a.bind(memo_hit);
+                    // (Its layout, for this way's layout proof; then its
+                    // key where the lookup's leaves it.)
+                    if let Some(sh) = memo_noted {
+                        note_layout(a, l, sh);
+                    }
+                    a.mov(10, 4);
+                    a.bind(stash);
+                }
                 a.str(10, FP, ps.key);
                 a.str(12, FP, ps.caps);
                 a.str(9, FP, ps.callee);
@@ -1225,6 +1360,130 @@ pub(crate) fn emit_guard(
         a.str(10, REGS, slot(dst));
     }
     a.b(miss);
+}
+
+/// A polymorphic method site's first way's look at its ways' memos
+/// (`memos`: their address and the ways' keys; see [`PolyMemo`]), with
+/// `x14` the walked receiver's slot (and `x9` its bits): the receiver must
+/// be an ordinary shaped object, not host-exotic, with no accessors of its
+/// own (else to `fail`, as the lookup would); then a way's memo whose entry
+/// still finds its callee for this receiver gives `x9` = the callee, `x4`
+/// = its key, `x12` = its captures and `x8` = the holder slot's address,
+/// to `hit`; else on (no memo holds). Clobbers `x3..x7`, `x10..x12`,
+/// `x15`.
+fn emit_poly_memos(
+    a: &mut A64Assembler,
+    l: &Layout,
+    (memos, keys): (u64, &[u64]),
+    (hit, fail): (Label, Label),
+) {
+    use super::props::entry_off as E;
+    let none = a.new_label();
+    let no_acc = a.new_label();
+    a.ldrb(10, 14, i64::from(l.off_cell_tag));
+    a.cmp_imm(10, i64::from(l.cell_object_disc));
+    a.b_cond(Cond::Ne, fail);
+    if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
+        a.ldrb(10, 14, i64::from(l.off_od_tag));
+        a.cmp_imm(10, i64::from(l.obj_shaped_disc));
+        a.b_cond(Cond::Ne, fail);
+    }
+    a.ldrb(10, 14, i64::from(l.off_jit_flags));
+    a.tbnz(
+        10,
+        crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
+        fail,
+    );
+    a.ldr(10, 14, i64::from(l.off_extra));
+    a.cbz(10, no_acc);
+    a.ldr(10, 10, i64::from(l.extra_rare));
+    a.cbz(10, no_acc);
+    a.ldr(10, 10, i64::from(l.rare_acc_len));
+    // (Accessors of its own: the lookup's to tell.)
+    a.cbnz(10, none);
+    a.bind(no_acc);
+    // x5 = the shape, x6 = the `[[Prototype]]`, x7 = the epoch.
+    a.ldr(5, 14, i64::from(l.off_shape));
+    a.ldr(6, 14, i64::from(l.off_proto));
+    a.mov_imm(7, crate::object::proto_epoch_addr() as u64);
+    a.ldr(7, 7, 0);
+    let size = core::mem::size_of::<PolyMemo>() as i64;
+    let f = |o: usize| o as i64;
+    use core::mem::offset_of;
+    for (w, &key) in keys.iter().enumerate() {
+        let next = a.new_label();
+        a.mov_wide(3, memos + (w as i64 * size) as u64);
+        a.ldr(4, 3, f(offset_of!(PolyMemo, entry)));
+        a.cbz(4, next);
+        a.ldr(10, 3, f(offset_of!(PolyMemo, proto)));
+        a.cmp(10, 6);
+        a.b_cond(Cond::Ne, next);
+        a.ldr(10, 3, f(offset_of!(PolyMemo, stamp)));
+        a.cmp(10, 7);
+        a.b_cond(Cond::Ne, next);
+        // The entry still for this layout, inherited data, validated at
+        // this epoch for this `[[Prototype]]`.
+        a.ldr(10, 4, i64::from(E::SHAPE));
+        a.cmp(10, 5);
+        a.b_cond(Cond::Ne, next);
+        a.ldr(10, 4, i64::from(E::STAMP));
+        a.cmp(10, 7);
+        a.b_cond(Cond::Ne, next);
+        a.ldr(10, 4, i64::from(E::PROTO));
+        a.cmp(10, 6);
+        a.b_cond(Cond::Ne, next);
+        a.ldr_w(10, 4, i64::from(E::DEPTH));
+        a.cbz(10, next);
+        a.ldr_w(10, 4, i64::from(E::ACC));
+        a.cbnz(10, next);
+        a.ldr(15, 4, i64::from(E::VALUE));
+        a.cbz(15, next);
+        // Its holder slot still holding the memo's callee.
+        a.ldr(11, 15, 0);
+        a.ldr(10, 3, f(offset_of!(PolyMemo, bits)));
+        a.cmp(11, 10);
+        a.b_cond(Cond::Ne, next);
+        a.mov(9, 11);
+        a.ldr(12, 3, f(offset_of!(PolyMemo, caps)));
+        a.mov(8, 15);
+        a.mov_wide(4, key);
+        a.b(hit);
+        a.bind(next);
+    }
+    a.bind(none);
+}
+
+/// After a polymorphic method site's first way identified its callee by
+/// the lookup (`x3` the entry that hit, `x6` the receiver's
+/// `[[Prototype]]`, `x9` the callee, `x10` its key, `x12` its captures):
+/// the memo of the way whose key it is records it (see [`PolyMemo`]), when
+/// the entry is an inherited data property's. Keeps `x9`, `x10`, `x12`;
+/// clobbers `x4`, `x7`, `x11`.
+fn fill_poly_memo(a: &mut A64Assembler, (memos, keys): (u64, &[u64])) {
+    use super::props::entry_off as E;
+    use core::mem::offset_of;
+    let done = a.new_label();
+    let f = |o: usize| o as i64;
+    let size = core::mem::size_of::<PolyMemo>() as i64;
+    a.ldr_w(4, 3, i64::from(E::DEPTH));
+    a.cbz(4, done);
+    a.mov_imm(7, crate::object::proto_epoch_addr() as u64);
+    a.ldr(7, 7, 0);
+    for (w, &key) in keys.iter().enumerate() {
+        let next = a.new_label();
+        a.mov_wide(11, key);
+        a.cmp(10, 11);
+        a.b_cond(Cond::Ne, next);
+        a.mov_wide(11, memos + (w as i64 * size) as u64);
+        a.str(6, 11, f(offset_of!(PolyMemo, proto)));
+        a.str(9, 11, f(offset_of!(PolyMemo, bits)));
+        a.str(12, 11, f(offset_of!(PolyMemo, caps)));
+        a.str(7, 11, f(offset_of!(PolyMemo, stamp)));
+        a.str(3, 11, f(offset_of!(PolyMemo, entry)));
+        a.b(done);
+        a.bind(next);
+    }
+    a.bind(done);
 }
 
 /// Records the walked receiver's (`x14`) layout in a proof's layout words

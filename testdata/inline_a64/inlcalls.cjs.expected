@@ -1,0 +1,16 @@
+B at big (inlcalls.cjs:12:15) | at f (inlcalls.cjs:27:27) | at copies (inlcalls.cjs:33:15)0
+A at big (inlcalls.cjs:12:15) | at f (inlcalls.cjs:27:27) | at copies (inlcalls.cjs:32:15)0
+629765
+TypeError bad 999 big < f < throwsThrough
+TypeError bad 1501 big < f < throwsThrough
+TypeError bad 1999 big < f < throwsThrough
+TypeError bad 2999 big < f < throwsThrough
+throws 629273
+fib 31940 17711
+down bottom down < down < down < down
+down 21000
+methods 3202286
+nested 630009
+replaced 2877
+collected 72192000
+args 13513500

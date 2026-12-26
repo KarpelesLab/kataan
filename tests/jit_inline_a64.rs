@@ -27,9 +27,13 @@
 //! and loops recompiled once their cold call sites settle
 //! (`recompile.cjs`), and property sites compiled in with the layouts
 //! they settled on while interpreted, with the receiver-cache ways that
-//! prove them (`baked.cjs`), and pointer-chasing loops, which compiled
-//! code steps along while the next object has that layout (`chase.cjs`).
-//! Every fixture runs interpreted
+//! prove them (`baked.cjs`), pointer-chasing loops, which compiled code
+//! steps along while the next object has that layout (`chase.cjs`), calls
+//! inlined bodies make by the native call sequence, recursive functions
+//! inlined into themselves (`inlcalls.cjs`), polymorphic method sites
+//! whose ways remember their classes' methods (`polymemo.cjs`), and a
+//! constructor's run of writes to its fresh `this`, made at once
+//! (`runs.cjs`). Every fixture runs interpreted
 //! (`KATAAN_JIT=0`), with the default tiering, and with every function
 //! compiled on its first call (`KATAAN_JIT=eager`), which must all print
 //! Node's output.
@@ -223,6 +227,37 @@ fn compiled_in_layouts_match_node() {
 #[test]
 fn pointer_chasing_loops_match_node() {
     check("chase.cjs");
+}
+
+#[test]
+fn calls_from_inlined_bodies_match_node() {
+    check("inlcalls.cjs");
+}
+
+#[test]
+fn polymorphic_memos_match_node() {
+    check("polymemo.cjs");
+}
+
+#[test]
+fn fresh_add_runs_match_node() {
+    check("runs.cjs");
+}
+
+/// A recursive function compiled before its calls of itself had a callee
+/// is recompiled at its native-call entry's poll, inlining itself (one
+/// level: the inlined copy's own calls are native calls).
+#[test]
+#[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn recursive_functions_inline_themselves() {
+    let (_, stderr, code) = run("inlcalls.cjs", "1", &[("KATAAN_JIT_LOG", "1")]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stderr.lines().any(|l| l.contains(" fib (")
+            && l.contains("recompiled (generation")
+            && l.contains("2 calls inlined")),
+        "fib was not recompiled to inline itself\n{stderr}"
+    );
 }
 
 /// A loop whose call sites had no callee when its body was compiled (the
