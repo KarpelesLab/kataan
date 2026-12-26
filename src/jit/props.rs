@@ -1211,6 +1211,14 @@ impl MethodSite {
         ]
     }
 
+    /// The offset, from a site, of its [`NativeOwn`] memo's `fills` count (a
+    /// `u32`; the aarch64 named-property read of an array, `a64_generic`).
+    pub(crate) fn native_own_fills_offset() -> i32 {
+        use core::mem::offset_of;
+        i32::try_from(offset_of!(MethodSite, native_own) + offset_of!(NativeOwn, fills))
+            .expect("site offset fits in i32")
+    }
+
     /// The offsets, from a site, of its [`NativeOwn`] memo's `direct` proof
     /// and `tries` count (`super::direct_call`).
     pub(crate) fn direct_offsets() -> (i32, i32) {

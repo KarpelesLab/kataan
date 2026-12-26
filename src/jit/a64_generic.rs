@@ -2923,6 +2923,20 @@ pub(crate) fn compile_with(
                     a.b(got);
                 }
                 a.bind(miss);
+                // An array receiver's named own data property (a match
+                // result's `index`) through the realm's aux-link table, once
+                // the site's own-property memo has recorded a receiver (its
+                // helper then keeps the receivers it meets again on that
+                // memo's shorter path): `emit_aux_read`.
+                if let (Op::GetProp { .. }, Some(ms)) = (op, read_site)
+                    && aux_reads_enabled()
+                    && crate::realm::array_named_key(key)
+                {
+                    let call = a.new_label();
+                    emit_aux_read(&mut a, l, (obj, ms, cache), call);
+                    a.b(got);
+                    a.bind(call);
+                }
                 a.mov(0, CTX);
                 a.ldr(1, REGS, slot(obj));
                 if matches!(op, Op::GetMethod { .. }) {
@@ -2951,6 +2965,13 @@ pub(crate) fn compile_with(
                         a.b_cond(Cond::Eq, filling);
                         a.cmp_imm(10, i64::from(l.vmfn_disc));
                         a.b_cond(Cond::Eq, filling);
+                        // (And an array's, for a key it keeps among its
+                        // named ones, whose memo the aux-link read is gated
+                        // on: `emit_aux_read`.)
+                        if aux_reads_enabled() && crate::realm::array_named_key(key) {
+                            a.cmp_imm(10, i64::from(l.cell_array_disc));
+                            a.b_cond(Cond::Eq, filling);
+                        }
                         a.bind(lean);
                         a.mov(0, CTX);
                         a.ldr(1, REGS, slot(obj));
@@ -4352,12 +4373,35 @@ pub(crate) fn compile_with(
                     super::a64_forin::emit_get(&mut a, l, (dst, obj, key), fi_memo(lp.site), done);
                 }
                 let not_arr = a.new_label();
+                let typed_or_miss = if l.typed.is_some() { not_arr } else { miss };
+                // An array with side-table state whose present elements are
+                // still its own plain data properties (named properties, a
+                // sparse length, an integrity mark, an explicit prototype:
+                // only the host-indices bit, `cell::ARRAY_SIDE_HOST_INDICES`,
+                // says otherwise; a queue-mode one reads as empty here, a
+                // miss) is read too, as on x86-64 (`p_array_read_plain`): by
+                // a site with no way, past its family checks; by one with a
+                // way, after them (its way proves no side state to the
+                // others, so it is not filled).
+                let way = rc.site(pc);
+                let plain = a.new_label();
+                let read = a.new_label();
+                let side_reads = side_reads_enabled();
                 a.ldr(9, REGS, slot(obj));
-                array_site(
-                    &mut a,
-                    rc.site(pc),
-                    (miss, if l.typed.is_some() { not_arr } else { miss }),
-                );
+                super::a64_recv::emit(&mut a, way, &mut |a: &mut A64Assembler| {
+                    walk(a, miss);
+                    a.ldrb(10, 14, i64::from(l.off_cell_tag));
+                    a.cmp_imm(10, i64::from(l.cell_array_disc));
+                    a.b_cond(Cond::Ne, typed_or_miss);
+                    a.ldrb(10, 14, i64::from(l.off_arr_side));
+                    match (side_reads, way) {
+                        (true, Some(_)) => a.cbnz(10, plain),
+                        (true, None) => a.tbnz(10, HOST_INDICES_BIT, miss),
+                        (false, _) => a.cbnz(10, typed_or_miss),
+                    }
+                });
+                array_elems(&mut a);
+                a.bind(read);
                 a.ldr(10, REGS, slot(key));
                 a.and(11, 10, QNAN_R);
                 a.cmp(11, QNAN_R);
@@ -4375,6 +4419,12 @@ pub(crate) fn compile_with(
                 a.b_cond(Cond::Eq, miss);
                 a.str(0, REGS, slot(dst));
                 a.b(done);
+                if side_reads && way.is_some() {
+                    a.bind(plain);
+                    a.tbnz(10, HOST_INDICES_BIT, miss);
+                    array_elems(&mut a);
+                    a.b(read);
+                }
                 a.bind(not_arr);
                 if l.typed.is_some() {
                     // A typed-array view's element (`x0` = its Number), by
@@ -6080,6 +6130,116 @@ impl super::JitProto {
             a64: Some(sites),
         })
     }
+}
+
+/// The read of an array receiver's (in register `obj`) named own data
+/// property at the property site whose method site is `ms` and inline
+/// cache `cache` (x86-64's `p_array_named_hit`, what
+/// `Realm::array_named_data` answers): the receiver found in the realm's
+/// aux-link table (`Realm::aux_links`, direct-mapped by its slot index's low
+/// byte; it links only arrays that are not host-exotic, and is emptied
+/// before every collection and per cell on a swap), its auxiliary object (a
+/// checked walk: the table is a side table) a plain shaped object of the
+/// layout the cache last resolved the key in, that slot an inline one: its
+/// value in `x0`. Only once the site's own-property memo has recorded a
+/// receiver (`NativeOwn::fills`). Else to `miss`. Clobbers `x0`, `x2`,
+/// `x3`, `x9..x15`.
+fn emit_aux_read(a: &mut A64Assembler, l: &Layout, (obj, ms, cache): (u16, u64, u64), miss: Label) {
+    const _: () = assert!(crate::realm::AUX_LINKS == 256);
+    const _: () = assert!(core::mem::size_of::<crate::realm::AuxLink>() == 16);
+    let links = i64::try_from(crate::realm::Realm::jit_aux_links_offset()).unwrap_or(-1);
+    let cell = core::mem::offset_of!(crate::realm::AuxLink, cell) as i64;
+    let aux = core::mem::offset_of!(crate::realm::AuxLink, aux) as i64;
+    a.mov_wide(11, ms);
+    a.ldr_w(
+        10,
+        11,
+        i64::from(super::MethodSite::native_own_fills_offset()),
+    );
+    a.cbz(10, miss);
+    // x2 = &links[slot index & 255], its cell the receiver's bits.
+    a.ldr(11, CTX, i64::from(l.realm));
+    a.ldr(2, 11, links);
+    a.ldr(0, REGS, slot(obj));
+    a.lsl_imm(3, 0, 56);
+    a.lsr_imm(3, 3, 52);
+    a.add(2, 2, 3);
+    a.ldr(3, 2, cell);
+    a.cmp(0, 3);
+    a.b_cond(Cond::Ne, miss);
+    // The auxiliary object's slot (x14), live with that generation.
+    a.ldr(9, 2, aux);
+    a.ldr(12, 11, i64::from(l.heap_ptr));
+    a.ldr(13, 11, i64::from(l.heap_len));
+    a.mov_w(14, 9);
+    a.cmp(14, 13);
+    a.b_cond(Cond::Hs, miss);
+    a.mov_imm(15, l.stride as u64);
+    a.mul(14, 14, 15);
+    a.add(14, 14, 12);
+    a.ldrb(10, 14, i64::from(l.off_slot_occ));
+    a.cmp_imm(10, i64::from(l.slot_occupied));
+    a.b_cond(Cond::Ne, miss);
+    a.ldrh(10, 14, i64::from(l.off_slot_gen));
+    a.lsl_imm(11, 9, 16);
+    a.lsr_imm(11, 11, 48);
+    a.cmp(10, 11);
+    a.b_cond(Cond::Ne, miss);
+    // A plain shaped object, of the cache's layout, the slot inline.
+    a.ldrb(10, 14, i64::from(l.off_cell_tag));
+    a.cmp_imm(10, i64::from(l.cell_object_disc));
+    a.b_cond(Cond::Ne, miss);
+    if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
+        a.ldrb(10, 14, i64::from(l.off_od_tag));
+        a.cmp_imm(10, i64::from(l.obj_shaped_disc));
+        a.b_cond(Cond::Ne, miss);
+    }
+    a.ldrb(10, 14, i64::from(l.off_jit_flags));
+    a.tbnz(
+        10,
+        crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
+        miss,
+    );
+    a.ldr(10, 14, i64::from(l.off_shape));
+    a.mov_wide(11, cache);
+    a.ldr(12, 11, i64::from(l.cache_shape_off));
+    a.cmp(10, 12);
+    a.b_cond(Cond::Ne, miss);
+    let hits = i64::from(super::compute_jit_layout().cache_hits_off);
+    a.ldr_w(12, 11, i64::from(l.cache_slot_off));
+    a.ldr_w(13, 11, hits);
+    a.add_imm(13, 13, 1);
+    a.str_w(13, 11, hits);
+    a.ldrh(13, 14, i64::from(l.off_slots_len));
+    a.cmp(12, 13);
+    a.b_cond(Cond::Hs, miss);
+    a.cmp_imm(12, INLINE);
+    a.b_cond(Cond::Hs, miss);
+    a.add_shifted(15, 14, 12, Shift::Lsl, 3);
+    a.ldr(0, 15, i64::from(l.off_inline));
+}
+
+/// The bit of an array's side-state byte that says its indices may be the
+/// host's (`cell::ARRAY_SIDE_HOST_INDICES`).
+const HOST_INDICES_BIT: u8 = crate::cell::ARRAY_SIDE_HOST_INDICES.trailing_zeros() as u8;
+const _: () = assert!(crate::cell::ARRAY_SIDE_HOST_INDICES.is_power_of_two());
+
+/// Whether an element read accepts an array whose side-table state leaves
+/// its present elements plain (only `cell::ARRAY_SIDE_HOST_INDICES` tested;
+/// `KATAAN_JIT_A64SIDE=0` takes any side state to the helper; read once per
+/// process).
+fn side_reads_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64SIDE").is_none_or(|v| v != "0"))
+}
+
+/// Whether a property read of a key an array keeps among its named ones
+/// reads an array receiver's auxiliary object through the realm's
+/// aux-link table (`Realm::aux_links`, x86-64's `p_array_named_hit`;
+/// `KATAAN_JIT_A64AUX=0` turns it off; read once per process).
+fn aux_reads_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64AUX").is_none_or(|v| v != "0"))
 }
 
 /// Whether the native-call entry stores `undefined` only in the registers

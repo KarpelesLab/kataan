@@ -6065,6 +6065,28 @@ Number-only fields, a setter and a read-only property appearing on the
 chain mid-loop, the prototype replaced, a field written twice, `this`
 stored in a field, collections).
 
+**aarch64 reads of arrays with named properties (2026-12-27)** (§2.1):
+the two reads "Arrays with named properties" above leaves to the
+aarch64 helpers are inline. An element read whose site fills no
+receiver-cache way accepts an array whose side state leaves its present
+elements plain, testing only `cell::ARRAY_SIDE_HOST_INDICES` of its side
+byte (x86-64's `p_array_read_plain`); one whose way's family check refuses
+the array reads it the same way past that check, without filling the way
+(`KATAAN_JIT_A64SIDE=0`: any side state is the helper's). A read of a key
+an array keeps among its named ones (`realm::array_named_key`) finds an
+array receiver in the realm's aux-link table (`a64_generic::
+emit_aux_read`, x86-64's `p_array_named_hit`: the table base at
+`Realm::jit_aux_links_offset`, the entry at the slot index's low byte
+times 16, the cell-bits compare, the checked walk of the auxiliary
+object's handle, its shape against the site's `PropertyCache`, the inline
+slot), once the site's `NativeOwn` memo has recorded a receiver — for
+which an array receiver of such a read now takes the filling site helper
+rather than the lean one (`KATAAN_JIT_A64AUX=0` turns it off). Per
+iteration (qemu, collector excluded): `s += a[1] + a.tag` over arrays
+with a named property 592 → 273; a `matchAll` loop's `k += x.index & 1`
+3,761 → 3,581 per match; an `exec` loop's `n += m[1].length` 3,186 →
+3,068 per match (the rest is the match itself).
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored
