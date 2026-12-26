@@ -114,6 +114,22 @@ pub(crate) fn entry_of<'a>(id: u16, name: impl FnOnce() -> Option<&'a [u8]>) -> 
     0
 }
 
+/// The entry code of the first method of `table` in family `id` (its other
+/// methods' codes follow in order), when `table` is one of the family's name
+/// tables: what [`entry_of`] finds for each of its names without a search
+/// (a name a table earlier in the family repeats has two codes, which name
+/// the same method). `None` otherwise.
+pub(crate) fn table_entry_base(id: u16, table: &[&str]) -> Option<u16> {
+    let mut base = 0usize;
+    for t in family(id) {
+        if *t == table {
+            return u16::try_from(base + 1).ok();
+        }
+        base += t.len();
+    }
+    None
+}
+
 /// The name of family `id`'s method of entry code `entry` (`entry_of`'s
 /// inverse): the static string its cell's target holds. `None` for no entry.
 #[inline]
@@ -158,6 +174,14 @@ mod tests {
                     assert_eq!(entry_name(id, e), Some(*name), "{id} {name}");
                 }
             }
+            for t in family(id) {
+                let base = table_entry_base(id, t).expect("a family table");
+                for (i, name) in t.iter().enumerate() {
+                    let e = base + u16::try_from(i).unwrap();
+                    assert_eq!(entry_name(id, e), Some(*name), "{id} {name}");
+                }
+            }
+            assert_eq!(table_entry_base(id, &["no such method"]), None);
             assert_eq!(entry_name(id, 0), None);
             let n: usize = family(id).iter().map(|t| t.len()).sum();
             assert_eq!(entry_name(id, u16::try_from(n + 1).unwrap()), None);

@@ -7191,6 +7191,17 @@ impl Realm {
         self.heap.alloc(Cell::BoundNative { id, target, entry })
     }
 
+    /// [`new_bound_native`](Self::new_bound_native) of a family method whose
+    /// entry code the caller knows (`native_entry::table_entry_base`): one
+    /// that names the target string's method.
+    pub(crate) fn new_bound_native_entry(&mut self, id: u16, target: Handle, entry: u16) -> Handle {
+        debug_assert_eq!(
+            crate::nbexec::native_entry::entry_name(id, entry).map(str::as_bytes),
+            self.string_leaf_bytes(target)
+        );
+        self.heap.alloc(Cell::BoundNative { id, target, entry })
+    }
+
     /// Allocates a `Date` from a millisecond timestamp.
     pub fn new_date(&mut self, ms: f64) -> Handle {
         self.heap.alloc(Cell::Date(ms))

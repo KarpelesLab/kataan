@@ -1164,7 +1164,7 @@ fn host_call(
 /// it with its one argument (both read only the first), with no by-name
 /// dispatch (`VmHost::call_regexp_method`). `exec_proved`: the caller has
 /// just proved `recv` a plain RegExp whose `Get(R, "exec")` reads the
-/// running realm's intrinsic `exec` (`Realm::regexp_read_exec_hit`), which
+/// running realm's intrinsic `exec` (`Realm::regexp_read_hit_exec`), which
 /// `test` then need not prove again.
 fn regexp_call(
     ctx: &mut Ctx,

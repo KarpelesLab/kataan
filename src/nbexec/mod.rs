@@ -3981,9 +3981,15 @@ impl Interp {
         // to the prototype in one go.)
         let mut entries = Vec::with_capacity(methods.len() + 1);
         entries.push(("constructor", NanBox::handle(ns.to_raw())));
-        for &name in methods {
+        // (Each method's entry code by its place in `methods`, with no
+        // search of its family's names.)
+        let base = native_entry::table_entry_base(native_id, methods);
+        for (i, &name) in methods.iter().enumerate() {
             let name_h = self.realm.new_string(name);
-            let f = self.realm.new_bound_native(native_id, name_h);
+            let f = match base.and_then(|b| u16::try_from(i).ok()?.checked_add(b)) {
+                Some(e) => self.realm.new_bound_native_entry(native_id, name_h, e),
+                None => self.realm.new_bound_native(native_id, name_h),
+            };
             // The method's name string doubles as its `name` value.
             self.install_fn_name_length_value(
                 f,
