@@ -5164,7 +5164,8 @@ sequence into a VM closure.
 Assessed for aarch64, not ported (x86-64 measured with a scratch build
 under callgrind):
 
-- **Inlined callees** (`InlineGuard`): `inline.rs` 2,469 lines (the
+- **Inlined callees** (`InlineGuard`; ported since, see "aarch64 inlined
+  calls" below): `inline.rs` 2,469 lines (the
   bytecode splice, backend-independent), ~1,400 lines of x86-64
   emitters in `call_seq.rs` (`emit_inline_guard`, the `new` guards,
   `emit_inline_leave*`), and ~500 lines of plumbing in `jit.rs`. On
@@ -5191,6 +5192,53 @@ under callgrind):
   stand-in guard (the `SinkMemo` at the prototype epoch) and the
   materialization of virtual objects before a forced exit; the rest is
   the shared rewrite.
+
+**aarch64 inlined calls (2026-12-26)** (§2.1): the aarch64 baseline body
+compiles the bytecode `inline::expand` splices callees into
+(`src/jit/a64_inline.rs`), its pcs mapped back where they cross into the
+interpreter (its on-stack entries are the function's own loop headers, a
+suspension records its own pc, a handler its own catch pc) and its pc maps
+kept (`JitProto::pc_map`) for the stack traces and the back-edge's exit
+requests. `InlineGuard` identifies the callee as the call op's own
+sequence would — a register's value, a method through the call op's chain
+cache, an inherited accessor through the entries its property op's slow
+path records (`MethodSite::fill_get` / `fill_set`), a `new`'s function
+through the site's `jit_construct_info` (which also makes `this`) — checks
+the native call sequence's limits (for as many activations as the body has
+levels) and makes the activation pending; a guard in a loop keeps a
+**proof** (the NOT of the callee's or the receiver's bits, emptied by the
+prologue and after every call) that makes its next hit one compare, and a
+polymorphic site's later ways compare their keys with the callee its first
+way found (`a64_inline::Share`). Every call inside an inlined body first
+runs the assembler's **pre-call hook** (`A64Assembler::set_pre_call`),
+whose stub pushes the native-call header and counts the depths as
+`emit_native_call` would have (an inner level's first materializes the
+enclosing one); `InlineLeave` pops a materialized header and the throw
+exit ends the activations innermost first. A call an inlined body still
+makes is the interpreter's, whose noted site names the inlined activations
+exactly (the walk of native headers could not tell which inlined copy, all
+sharing their registers, made a native call); a site whose body would make
+one, other than an inner guard's fallback, a built-in served in line or a
+call on the way to a `throw`, is not inlined. Sites: method calls, calls
+of a value, of a method read first and of a computed key, inherited
+getters and setters, `new` of a base constructor, three levels deep; an
+aarch64 body's call sites report their callees
+(`JitProto::a64_call_hints`) to the callers that inline it. Per iteration
+(qemu, collector excluded, against 5507fae6): `s = p.add(s)` 311 → 128, `s
+= f(s)` of a closure 229 → 108, `s += g.v` through a getter 1,070 → 123,
+`s += new V(i).x` 1,522 → 1,491, method_calls' loop (`v.add(d)` returning
+a `new Vec`, `v.len2`) 3,982 → 3,096, a richards_like scheduler step
+37,365 → 37,180; `bench/js` 26.778G → 24.928G (−6.9%: method_calls −21.5%,
+closures −3.4%, richards_like −0.3%, sort −0.3%, the rest within +0.01%).
+Still x86-64-only: derived constructors and `super(…)`, own accessors
+(`OwnAccMemo`), spread calls, sinking, the polymorphic ways' own memos
+(`IdentMemo`, `poly_direct`), the lazily pending markers, native and
+headerless calls from inlined bodies (here the interpreter's), and the
+pre-initialised `new` — what a `new` costs here is its allocation and its
+field adds, both Rust helpers, as the a64 body has no inline object
+allocation or fresh adds. A strict function's `return f()` is a proper
+tail call, which keeps the aarch64 baseline from compiling the function at
+all (as before).
 
 **aarch64 numeric tier: loop regions (2026-12-26)** (§2.1): the aarch64
 baseline body gets the numeric tier's loop regions
