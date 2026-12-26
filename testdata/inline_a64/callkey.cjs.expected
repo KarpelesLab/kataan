@@ -1,0 +1,19 @@
+t1 2610000
+t2 4002000
+t3 2257500
+1 TypeError arr[(i & 7)] is not a function
+2 TypeError arr[(i & 7)] is not a function
+4 TypeError arr[(i & 7)] is not a function
+5 TypeError arr[(i & 7)] is not a function
+6 TypeError arr[(i & 7)] is not a function
+7 TypeError arr[(i & 7)] is not a function
+t4 [ -750, 1500 ]
+t5 1500
+t6 1200
+t7 4937500
+top 990000
+boom thrower:75 callIt:77 <anonymous>:84
+1 TypeError og[(i & 3)] is not a function viaGetter:87
+3 RangeError getter get 3:86
+7 RangeError getter get 3:86
+caught 400

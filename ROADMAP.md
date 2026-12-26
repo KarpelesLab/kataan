@@ -5616,6 +5616,23 @@ bf378d07 (−10.6%: nbody_like 4.780G → 3.395G, prop_access 0.811G →
 0.561G, objects_alloc 0.509G → 0.072G, array_ops 1.718G → 1.668G, the
 other ten unchanged within 0.03%). x86-64 is about 10.24G.
 
+**aarch64 computed-key calls (2026-12-26)** (§2.1): a `recv[key](args…)`
+(`Op::CallKey`) the aarch64 body does not inline is no longer the
+interpreter's op: as on x86-64, the method is read once — a plain array's
+present element at an integer index inline, else `jit_helper_get_elem` —
+into a frame word, and the native call sequence calls that value with
+`this` the receiver, its slow path `jit_helper_call_this` (which fills the
+call site; `CallKey` now has one). A top-level loop of `fs[i](r)` over
+closures compiled before the site warmed (so not inlined), as closures'
+second loop is, was the interpreter's call each time. Per call (qemu,
+against 8a2f1484): `total = (total + fs[i](r)) | 0` at top level 941 →
+350; `bench/js` closures 2.271G → 1.097G instructions (−51.7%), the twelve
+other programs measured within ±0.001% (nbody_like, with no such call, not
+re-measured for this commit). New fixture `callkey.cjs` (closures in an
+array, methods by a computed name, `this` the receiver, holes, getters and
+non-callables, built-in methods, recursion through the site, callees
+replaced mid-loop, throws and their stacks).
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored

@@ -139,6 +139,10 @@ pub(crate) struct Helpers {
     /// `jit_helper_call_value(ctx, regs, n_regs, op, site, _) -> 0 | throw`:
     /// a `CallValue`'s slow path, which also points the site at the callee.
     pub call_value: u64,
+    /// `jit_helper_call_this(ctx, regs, n_regs, op, site, method) -> 0 |
+    /// throw`: a `CallKey`'s call half (the element read already made),
+    /// which also points the site at the callee.
+    pub call_this: u64,
     /// `jit_helper_construct(ctx, regs, n_regs, op, site, _) -> 0 | throw`.
     pub construct: u64,
     /// `jit_construct_info(ctx, ctor, new_target, out, site) -> CalleeInfo`.
@@ -622,6 +626,7 @@ pub(super) fn call_op(op: &Op) -> bool {
     matches!(
         op,
         Op::CallValue { .. }
+            | Op::CallKey { .. }
             | Op::CallWithMethod { .. }
             | Op::Construct { .. }
             | Op::CallMethod { .. }
@@ -930,6 +935,14 @@ pub(crate) fn compile_with(
             }
         }
     }
+    // (And a computed key's call's word, `Op::CallKey`: the method its
+    // element read found, which the call then makes, while the frame
+    // stays in the prologue's reach.)
+    let key_scratch = (ops.iter().any(|op| matches!(op, Op::CallKey { .. })) && frame + 16 <= 496)
+        .then(|| {
+            frame += 16;
+            i64::from(frame - 16)
+        });
     let frame = frame;
     for k in inl_proofs.iter().flatten().map(|p| p.key) {
         a.clear_after_calls(Some(k));
@@ -2704,7 +2717,7 @@ pub(crate) fn compile_with(
                     (site, h.tail_call, site),
                     thrown,
                     None,
-                    (None, true),
+                    (None, true, None),
                 )?;
                 a.ldr(0, REGS, slot(callee));
                 a.b(epilogue);
@@ -2939,6 +2952,34 @@ pub(crate) fn compile_with(
                     thrown,
                 )?;
                 a.bind(after);
+            }
+            // `recv[key](args…)`: the method read once — a plain array's
+            // present element at an integer index inline (`GetKey`'s fast
+            // path), else `jit_helper_get_elem` — into the frame's word,
+            // then the native call sequence of that value with `this` the
+            // receiver (as the x86-64 tier's), its slow path
+            // `jit_helper_call_this`, which also fills the site.
+            Op::CallKey {
+                dst,
+                recv,
+                key,
+                ref args,
+            } => {
+                let site = sites.calls.get(next_call)?.get() as u64;
+                next_call += 1;
+                match key_scratch {
+                    Some(scratch) => emit_call_key(
+                        &mut a,
+                        (l, h),
+                        (op, n_regs),
+                        (dst, recv, key, args),
+                        (site, scratch),
+                        thrown,
+                        &array_site,
+                        &note_site,
+                    )?,
+                    None => exec_op(&mut a, pc),
+                }
             }
             Op::Construct {
                 dst,
@@ -3377,7 +3418,7 @@ pub(crate) fn compile_with(
                     (site, h.call_method, cache),
                     thrown,
                     None,
-                    (Some((decode, general)), false),
+                    (Some((decode, general)), false, None),
                 )?;
                 a.b(after);
                 // The lookup's miss: the helper's, with the method (a VM
@@ -4399,7 +4440,7 @@ fn emit_call_value(
         (site, slow_helper, slow_arg4),
         thrown,
         None,
-        (None, false),
+        (None, false, None),
     )
 }
 
@@ -4429,7 +4470,75 @@ fn emit_construct(
         (site, h.construct, site),
         thrown,
         Some((h.construct_info, h.construct_result)),
-        (None, false),
+        (None, false, None),
+    )
+}
+
+/// The walk of an element site's receiver to a plain array (`x14` its slot,
+/// `x12` its length, `x13` its elements), through the site's receiver-cache
+/// way if it has one; else to the second label (or the first).
+type ArraySite<'a> = dyn Fn(&mut A64Assembler, Option<super::a64_recv::Site>, (Label, Label)) + 'a;
+
+/// `recv[key](args…)` (`Op::CallKey`) as the x86-64 tier makes it: the
+/// method read once into the frame word at `scratch` — a plain array's
+/// present element at an integer index inline (`GetKey`'s fast path:
+/// `array_site` walks the receiver, `x12` its length and `x13` its
+/// elements), else `jit_helper_get_elem` (noted at the op for a throw's
+/// stack trace) — then the native call sequence of that value with `this`
+/// the receiver, its slow path `jit_helper_call_this` (`h.call_this`),
+/// which also fills the call site `site`.
+#[allow(clippy::too_many_arguments)]
+fn emit_call_key(
+    a: &mut A64Assembler,
+    (l, h): (&Layout, &Helpers),
+    (op, n_regs): (&Op, usize),
+    (dst, recv, key, args): (u16, u16, u16, &[u16]),
+    (site, scratch): (u64, i64),
+    thrown: Label,
+    array_site: &ArraySite<'_>,
+    note_site: &dyn Fn(&mut A64Assembler, &Op),
+) -> Option<()> {
+    let read = a.new_label();
+    let have = a.new_label();
+    a.ldr(9, REGS, slot(recv));
+    array_site(a, None, (read, read));
+    a.ldr(10, REGS, slot(key));
+    a.and(11, 10, QNAN_R);
+    a.cmp(11, QNAN_R);
+    a.b_cond(Cond::Eq, read);
+    a.fmov_from_x(0, 10);
+    a.fcvtzs(11, 0);
+    a.scvtf(1, 11);
+    a.fcmp(0, 1);
+    a.b_cond(Cond::Ne, read);
+    a.cmp(11, 12);
+    a.b_cond(Cond::Hs, read); // (also a negative index)
+    a.ldr_idx(0, 13, 11);
+    a.mov_imm(10, NanBox::hole().to_bits());
+    a.cmp(0, 10);
+    a.b_cond(Cond::Eq, read);
+    a.str(0, FP, scratch);
+    a.b(have);
+    a.bind(read);
+    a.mov(0, CTX);
+    a.ldr(1, REGS, slot(recv));
+    a.ldr(2, REGS, slot(key));
+    note_site(a, op);
+    a.call_abs(h.get_elem);
+    a.mov_imm(9, NanBox::jit_throw_bits());
+    a.cmp(0, 9);
+    a.b_cond(Cond::Eq, thrown);
+    a.str(0, FP, scratch);
+    a.bind(have);
+    emit_native_call(
+        a,
+        l,
+        (op, n_regs),
+        (dst, recv, Some(recv), args),
+        (site, h.call_this, site),
+        thrown,
+        None,
+        (None, false, Some(scratch)),
     )
 }
 
@@ -4490,7 +4599,11 @@ pub(crate) fn xrealm_trampoline_code(enter: u64, leave: u64, fallback: u64) -> O
 /// `slow` the interpreter's call, bound with the sequence's own). With
 /// `tail`, a proper tail call's ordinary call (`Op::TailCallValue`): its
 /// slow path is `slow_helper` = `jit_helper_tail_call(.., op, site, 0)`,
-/// whose result it stores to `dst`.
+/// whose result it stores to `dst`. With `scratch`, a computed key's call
+/// (`Op::CallKey`): the callee is the value in the frame word at `scratch`
+/// (`fp`-relative, the element read stored it), not register `callee`,
+/// and the slow path is `slow_helper(.., op, site, callee value)`
+/// (`jit_helper_call_this`'s order), the value read once.
 #[allow(clippy::too_many_arguments)]
 fn emit_native_call(
     a: &mut A64Assembler,
@@ -4500,7 +4613,7 @@ fn emit_native_call(
     (site, slow_helper, slow_arg4): (u64, u64, u64),
     thrown: Label,
     construct: Option<(u64, u64)>,
-    (method, tail): (Option<(Label, Label)>, bool),
+    (method, tail, scratch): (Option<(Label, Label)>, bool, Option<i64>),
 ) -> Option<()> {
     use super::call_seq::{CallSite, CallTarget, FRAME_HEADER, STACK_BASE, STACK_FRAMES};
     use super::call_seq::{STACK_LIMIT, STACK_SP_LIMIT, STACK_TOP};
@@ -4523,13 +4636,7 @@ fn emit_native_call(
             a.bind(at);
             a.bind(s);
         }
-        a.mov(0, CTX);
-        a.mov(1, REGS);
-        a.mov_imm(2, n_regs as u64);
-        a.mov_wide(3, core::ptr::from_ref(op) as u64);
-        a.mov_imm(4, slow_arg4);
-        a.mov_imm(5, site);
-        a.call_abs(slow_helper);
+        emit_slow_call(a, (op, n_regs), (site, slow_helper, slow_arg4), scratch);
         a.cbnz(0, thrown);
         return Some(());
     }
@@ -4594,9 +4701,10 @@ fn emit_native_call(
         a.b(decoded);
     }
     // The callee: a VM closure's key (x10) and captures (x12).
-    match method {
-        Some((at, _)) => a.bind(at),
-        None => a.ldr(9, REGS, slot(callee)),
+    match (method, scratch) {
+        (Some((at, _)), _) => a.bind(at),
+        (None, Some(off)) => a.ldr(9, FP, off),
+        (None, None) => a.ldr(9, REGS, slot(callee)),
     }
     a.mov_imm(10, NanBox::handle(0).to_bits());
     a.cmp(9, 10);
@@ -4800,16 +4908,36 @@ fn emit_native_call(
         a.bind(done);
         return Some(());
     }
+    emit_slow_call(a, (op, n_regs), (site, slow_helper, slow_arg4), scratch);
+    a.cbnz(0, thrown);
+    a.bind(done);
+    Some(())
+}
+
+/// A call op's slow path (see [`emit_native_call`]): `x0` =
+/// `slow_helper(ctx, regs, n_regs, op, slow_arg4, site)`, or with
+/// `scratch` `slow_helper(ctx, regs, n_regs, op, site, [fp + scratch])`.
+fn emit_slow_call(
+    a: &mut A64Assembler,
+    (op, n_regs): (&Op, usize),
+    (site, slow_helper, slow_arg4): (u64, u64, u64),
+    scratch: Option<i64>,
+) {
     a.mov(0, CTX);
     a.mov(1, REGS);
     a.mov_imm(2, n_regs as u64);
     a.mov_wide(3, core::ptr::from_ref(op) as u64);
-    a.mov_imm(4, slow_arg4);
-    a.mov_imm(5, site);
+    match scratch {
+        Some(off) => {
+            a.mov_imm(4, site);
+            a.ldr(5, FP, off);
+        }
+        None => {
+            a.mov_imm(4, slow_arg4);
+            a.mov_imm(5, site);
+        }
+    }
     a.call_abs(slow_helper);
-    a.cbnz(0, thrown);
-    a.bind(done);
-    Some(())
 }
 
 /// A proper tail call's depth test (the x86-64 tier's
@@ -4969,6 +5097,7 @@ impl super::JitProto {
             init_prop: helpers.init_prop as usize as u64,
             call_method: helpers.call_method as usize as u64,
             call_value: helpers.call_value as usize as u64,
+            call_this: helpers.call_this as usize as u64,
             construct: helpers.construct as usize as u64,
             construct_info: helpers.construct_info as usize as u64,
             construct_result: helpers.construct_result as usize as u64,
@@ -5164,6 +5293,7 @@ pub(super) mod tests {
         init_prop: 0xb000,
         call_method: 0xc000,
         call_value: 0x1_7000,
+        call_this: 0x3_4000,
         construct: 0x1_8000,
         construct_info: 0x1_9000,
         construct_result: 0x1_a000,
