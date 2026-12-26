@@ -6106,6 +6106,26 @@ array reads): method_calls' loop 585 → 559, richards_like's scheduler step
 14,128 → 13,418, a `fib` call 90.1 → 86.4, closures' `fs[i](r)` call 253.3
 → 217.3, its `counter()` loop 672 → 653.
 
+`bench/js` on aarch64 after the six entries above (qemu guest
+instructions, against master 23c6ae9a; x86-64 from callgrind at
+ca9959b2): 15.846G → 14.798G (−6.6%): richards_like 1.284G → 0.825G
+(−35.8%; x86-64 0.382G), method_calls 1.840G → 1.439G (−21.8%; 0.567G),
+fib 0.539G → 0.454G (−15.8%; 0.217G), closures 0.889G → 0.836G (−6.0%;
+0.423G), string_build −2.8%, map_set −1.5%, regex −0.9%, the rest within
+±0.5%. Still open on aarch64, by value: richards_like's polymorphic
+`this.tasks[i].run(this)` guard (~100 instructions a call through its
+memos) and the method guards whose receivers are of several classes
+(`take`/`give`: the layout proof keeps one layout; a direct-mapped memo by
+`[[Prototype]]` was tried and saved nothing measurable); method_calls'
+three guards (~175 an iteration, x86-64 ~115), its arithmetic's Number
+checks (x86-64 compiles in Number-only field facts) and the class
+binding's cell read; the native call sequence itself (`fib`: ~90 a call,
+x86-64's headerless calls, lazy hidden counts and whole-activation limit
+proofs are not ported); closures' fresh-closure guard decode, box reads
+and writes and `MakeClosure`; then allocation sinking, the lazily pending
+markers, inlining callees that make tail calls, a derived class's
+`InitFields` with fields and a far array's growth past the pooled part.
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored
