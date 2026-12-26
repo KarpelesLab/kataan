@@ -1,0 +1,6 @@
+2113925024 8
+true falsy falsy falsy falsy falsy falsy 1 -1 0.5 Infinity -Infinity falsy a 0 object object object function () {} () => 0 class {} object object object object falsy 1 -1 sym object function max() { [native code] } object object object object object
+loops 21000
+linked [ 1999000, 0 ]
+fields 21000
+mix 4000

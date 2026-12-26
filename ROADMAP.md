@@ -5664,6 +5664,30 @@ given an accessor or a deleted key between adds, base, derived and
 many-field classes, a setter and a read-only property on
 `Object.prototype` for defined keys, collections during the loops).
 
+**aarch64 inline truthiness (2026-12-26)** (§2.1): a `JumpIfFalse` or a
+`Not` of anything but a boolean was `jit_helper_truthy` on aarch64 — `if
+(p)`, `while (q.link)`, `if (!this.queue)` each a call, which also emptied
+the receiver cache, the inlined guards' proofs and the fresh words.
+ToBoolean is now decided inline (x86-64's `emit_truthy_branch`):
+`undefined` and `null` (with the booleans, four consecutive words), a
+Number (falsy at `±0` and NaN), and a heap handle that is a VM function,
+an array or a shaped ordinary object without the `[[IsHTMLDDA]]` brand
+(truthy); a String, a BigInt or any other cell keeps the helper. A base
+class's field initializer, tested before its call, no longer empties the
+fresh words its inlined defines (the entry above) then use. Per iteration
+(qemu, against the entry above; steady state 20,000 → 60,000):
+richards_like's scheduler step 27,867 → 22,080 (2,000 → 6,000 steps); `new
+P()` of a class of three fields 758 → 501 (1,185 → 1,040 over 2,000 →
+12,000); three `new V(…)` of a class with two fields 2,146 → 1,403 (2,442
+→ 1,768); `bench/js` richards_like 1.689G → 1.342G instructions (−20.5%;
+against the computed-key entry, this one and the definitions' entry
+between), the twelve other programs measured within +0.002% (nbody_like,
+whose conditions are comparisons, not re-measured for this commit). New
+fixture `truthy.cjs` (values of every kind taking turns at one test, a
+dictionary-mode object, wrappers, functions, BigInts, symbols, proxies,
+built-ins, `while (x)` over Numbers, linked lists, class fields, a
+condition whose kind changes mid-loop).
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored

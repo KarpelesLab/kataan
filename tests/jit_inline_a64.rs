@@ -19,7 +19,8 @@
 //! body not inlining them makes by the native call sequence
 //! (`callkey.cjs`), and literal definitions (object literals' members,
 //! class fields) and adds past the near spill, which compiled code makes
-//! inline (`defines.cjs`). Every fixture runs interpreted
+//! inline (`defines.cjs`), and conditions on values of every kind, which it
+//! tests inline (`truthy.cjs`). Every fixture runs interpreted
 //! (`KATAAN_JIT=0`), with the default tiering, and with every function
 //! compiled on its first call (`KATAAN_JIT=eager`), which must all print
 //! Node's output.
@@ -178,6 +179,11 @@ fn computed_key_calls_match_node() {
 #[test]
 fn literal_definitions_and_far_adds_match_node() {
     check("defines.cjs");
+}
+
+#[test]
+fn truthiness_tests_match_node() {
+    check("truthy.cjs");
 }
 
 /// The hot callers of the fixtures do inline their calls (the compile log

@@ -1365,6 +1365,71 @@ pub(crate) fn compile_with(
             guard.or(made)
         }
     };
+    // ToBoolean of the value in `x1` (kept), as the x86-64 tier's
+    // `emit_truthy_branch`: `undefined`, `null`, `false`, `±0` and NaN to
+    // `no`; `true`, any other Number, a VM function, an array and a shaped
+    // ordinary object without the `[[IsHTMLDDA]]` brand to `yes`, with no
+    // call; anything else (a String, a BigInt, a built-in function, …) by
+    // `jit_helper_truthy`. Clobbers `x0`, `x9..x15`, `d0`.
+    let truthy_br = |a: &mut A64Assembler, (yes, no): (Label, Label)| {
+        const U: u64 = NanBox::undefined().to_bits();
+        const _: () = assert!(
+            NanBox::null().to_bits() == U + 1
+                && NanBox::boolean(false).to_bits() == U + 2
+                && NanBox::boolean(true).to_bits() == U + 3
+        );
+        let not_imm = a.new_label();
+        let num = a.new_label();
+        let not_obj = a.new_label();
+        let helper = a.new_label();
+        // (`undefined`, `null`, `false`, `true`: four consecutive words.)
+        a.mov_imm(9, U);
+        a.sub(10, 1, 9);
+        a.cmp_imm(10, 3);
+        a.b_cond(Cond::Hi, not_imm);
+        a.b_cond(Cond::Eq, yes);
+        a.b(no);
+        a.bind(not_imm);
+        a.and(11, 1, QNAN_R);
+        a.cmp(11, QNAN_R);
+        a.b_cond(Cond::Ne, num);
+        a.mov(9, 1);
+        walk(a, helper);
+        a.ldrb(10, 14, i64::from(l.off_cell_tag));
+        a.cmp_imm(10, i64::from(l.cell_object_disc));
+        a.b_cond(Cond::Ne, not_obj);
+        if (l.off_od_tag, l.obj_shaped_disc) != (l.off_cell_tag, l.cell_object_disc) {
+            a.ldrb(10, 14, i64::from(l.off_od_tag));
+            a.cmp_imm(10, i64::from(l.obj_shaped_disc));
+            a.b_cond(Cond::Ne, helper);
+        }
+        a.ldr(11, 14, i64::from(l.off_shape));
+        a.ldrb(10, 11, i64::from(l.shape_brands));
+        a.tbnz(
+            10,
+            crate::shape::brand_bit(crate::shape::BRAND_KEYS[1]).trailing_zeros() as u8,
+            helper,
+        );
+        a.b(yes);
+        a.bind(not_obj);
+        a.cmp_imm(10, i64::from(l.vmfn_disc));
+        a.b_cond(Cond::Eq, yes);
+        a.cmp_imm(10, i64::from(l.cell_array_disc));
+        a.b_cond(Cond::Eq, yes);
+        a.b(helper);
+        // A Number: falsy when `±0` (equal) or NaN (unordered).
+        a.bind(num);
+        a.fmov_from_x(0, 1);
+        a.fcmp_zero(0);
+        a.b_cond(Cond::Eq, no);
+        a.b_cond(Cond::Vs, no);
+        a.b(yes);
+        a.bind(helper);
+        a.mov(0, CTX);
+        a.call_abs(h.truthy);
+        a.cbnz(0, yes);
+        a.b(no);
+    };
     // `x12` = the element count and `x13` = the first element's address of
     // the plain array whose slot is `x14`, else (not an array, or one with
     // side state) to `miss`. Clobbers `x10`.
@@ -2070,7 +2135,8 @@ pub(crate) fn compile_with(
                 a.b(labels[target]);
             }
             Op::JumpIfFalse { cond, target } => {
-                // false / true inline, else ToBoolean by the helper.
+                // ToBoolean inline for a boolean, `undefined` / `null`, a
+                // Number and an object (`truthy_br`), else by the helper.
                 let taken = a.new_label();
                 let fall = labels[pc + 1];
                 a.ldr(1, REGS, slot(cond));
@@ -2080,9 +2146,7 @@ pub(crate) fn compile_with(
                 a.mov_imm(9, true_bits);
                 a.cmp(1, 9);
                 a.b_cond(Cond::Eq, fall);
-                a.mov(0, CTX);
-                a.call_abs(h.truthy);
-                a.cbnz(0, fall);
+                truthy_br(&mut a, (fall, taken));
                 a.bind(taken);
                 if target <= pc {
                     poll(&mut a, target);
@@ -3941,7 +4005,8 @@ pub(crate) fn compile_with(
                 a.bind(done);
             }
             Op::Not { dst, a: src } => {
-                // `!b` of a boolean inline, else ToBoolean by the helper.
+                // `!b` of a boolean inline, and of what `truthy_br` decides
+                // inline, else ToBoolean by the helper.
                 let to_true = a.new_label();
                 let to_false = a.new_label();
                 let store = a.new_label();
@@ -3952,9 +4017,7 @@ pub(crate) fn compile_with(
                 a.mov_imm(10, true_bits);
                 a.cmp(1, 10);
                 a.b_cond(Cond::Eq, to_false);
-                a.mov(0, CTX);
-                a.call_abs(h.truthy);
-                a.cbz(0, to_true);
+                truthy_br(&mut a, (to_false, to_true));
                 a.bind(to_false);
                 a.mov_imm(9, false_bits);
                 a.b(store);
