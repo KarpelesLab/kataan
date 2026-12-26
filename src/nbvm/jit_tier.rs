@@ -8611,11 +8611,27 @@ pub(crate) fn jit_helper_get_prop_site(
     // SAFETY: the calling `JitProto`'s site, touched only by this helper.
     #[allow(unsafe_code)]
     let site = unsafe { &mut *site };
+    let key = site.key();
+    // An Array's named own data property (a match result's `index`): the
+    // read's answer, with nothing for the site to learn.
+    if let Some(h) = NanBox::from_bits(obj).as_handle().map(Handle::from_raw) {
+        // SAFETY: as `jit_helper_get_prop`; these borrows end here. `cache`
+        // is the site's `PropertyCache`, touched only by its helpers.
+        #[allow(unsafe_code)]
+        let (realm, cache) = unsafe {
+            (
+                &(*(ctx_raw as *const Ctx)).realm,
+                &mut *site.cache.cast::<crate::ic::PropertyCache>(),
+            )
+        };
+        if let Some(v) = realm.array_named_data(h, key, cache) {
+            return v.to_bits();
+        }
+    }
     // (A getter it runs is called from here.)
     // SAFETY: as `jit_helper_get_prop`; this borrow ends here.
     #[allow(unsafe_code)]
     note_cache_site(unsafe { &mut *(ctx_raw as *mut Ctx) }, site.cache as usize);
-    let key = site.key();
     // `re.lastIndex` of a RegExp with no auxiliary object: its slot, with
     // nothing for the site to learn (`Realm::regexp_lean_last_index`).
     if key == "lastIndex"

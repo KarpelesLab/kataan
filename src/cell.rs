@@ -723,6 +723,22 @@ pub const ARRAY_PROTO_SET: u8 = 1;
 /// [`ArrayElems`]'s `inline_len` while the elements live in the `Vec`.
 pub const ARRAY_ON_HEAP: u8 = u8::MAX;
 
+/// [`ArrayElems`]' side-state bit: the array has (or once had) state in one
+/// of the realm's per-array side tables (see [`ArrayElems`]). Compiled code
+/// tests the whole byte for zero, so every other side bit comes with this
+/// one.
+pub const ARRAY_SIDE_ANY: u8 = 1;
+
+/// [`ArrayElems`]' side-state bit for an array whose indices may be the
+/// host's: its auxiliary object holds (or once held) one of the internal
+/// markers that make a cell's indices exotic — a boxed String primitive's
+/// `\0prim` or a mapped `arguments` object's `\0argsmapped` (see
+/// `Realm::note_aux_key`). While it is clear, a present dense element is
+/// the array's own plain data property whatever named properties its
+/// auxiliary object holds (an index accessor sits over a hole), so a read
+/// of one needs no look at that object. Sticky.
+pub const ARRAY_SIDE_HOST_INDICES: u8 = 2;
+
 /// A [`Cell::Array`]'s elements (it dereferences to them as a slice), plus a
 /// flag recording whether the array has ever had state in one of the realm's
 /// per-array side tables — named properties or per-index attributes (an
@@ -760,7 +776,10 @@ pub const ARRAY_ON_HEAP: u8 = u8::MAX;
 #[derive(Clone)]
 pub struct ArrayElems {
     elems: Vec<NanBox>,
-    side: bool,
+    /// The side-state bits: [`ARRAY_SIDE_ANY`] (the sticky flag compiled
+    /// code tests for zero) and [`ARRAY_SIDE_HOST_INDICES`], each set only
+    /// with the first.
+    side: u8,
     /// The array's `[[Prototype]]` record: [`ARRAY_PROTO_MAIN`] (the first
     /// realm's `%Array.prototype%`), [`ARRAY_PROTO_SET`] (set explicitly, a
     /// realm side-table entry or an explicit `null`; sticky), or a created
@@ -904,7 +923,7 @@ impl ArrayElems {
             inline[..elems.len()].copy_from_slice(elems);
             Self {
                 elems: Vec::new(),
-                side: false,
+                side: 0,
                 proto_set: ARRAY_PROTO_MAIN,
                 inline_len: elems.len() as u8,
                 head: 0,
@@ -919,7 +938,7 @@ impl ArrayElems {
     fn on_heap(elems: Vec<NanBox>) -> Self {
         Self {
             elems,
-            side: false,
+            side: 0,
             proto_set: ARRAY_PROTO_MAIN,
             inline_len: ARRAY_ON_HEAP,
             head: 0,
@@ -929,13 +948,44 @@ impl ArrayElems {
 
     /// Whether the array has (or once had) side-table state.
     #[must_use]
+    #[inline]
     pub fn has_side_state(&self) -> bool {
-        self.side
+        self.side != 0
     }
 
     /// Records that the array has side-table state.
+    #[inline]
     pub fn mark_side_state(&mut self) {
-        self.side = true;
+        self.side |= ARRAY_SIDE_ANY;
+    }
+
+    /// Whether the array's indices may be the host's
+    /// ([`ARRAY_SIDE_HOST_INDICES`]).
+    #[must_use]
+    #[inline]
+    pub fn has_host_indices(&self) -> bool {
+        self.side & ARRAY_SIDE_HOST_INDICES != 0
+    }
+
+    /// Records that the array's indices may be the host's
+    /// ([`ARRAY_SIDE_HOST_INDICES`]); side-table state too.
+    pub fn mark_host_indices(&mut self) {
+        self.side |= ARRAY_SIDE_ANY | ARRAY_SIDE_HOST_INDICES;
+    }
+
+    /// The side-state bits, for [`restore_side_bits`](Self::restore_side_bits)
+    /// after the elements are replaced.
+    #[must_use]
+    #[inline]
+    pub fn side_bits(&self) -> u8 {
+        self.side
+    }
+
+    /// Gives the array back side-state bits it had
+    /// ([`side_bits`](Self::side_bits)), keeping any it has now.
+    #[inline]
+    pub fn restore_side_bits(&mut self, bits: u8) {
+        self.side |= bits;
     }
 
     /// Whether the array's `[[Prototype]]` may be other than the first
@@ -1059,7 +1109,7 @@ impl ArrayElems {
             }
             self.inline_len = 0;
             self.head = 0;
-            self.side = true;
+            self.side |= ARRAY_SIDE_ANY;
         }
         let h = self.head as usize;
         let v = core::mem::replace(&mut self.elems[h], NanBox::undefined());
@@ -1114,7 +1164,7 @@ impl ArrayElems {
         self.inline = INLINE_FILL;
         self.inline_len = 0;
         self.head = room as u32;
-        self.side = true;
+        self.side |= ARRAY_SIDE_ANY;
     }
 
     /// Replaces the `delete` elements at `start` with `vs` (both clamped by

@@ -1885,6 +1885,9 @@ fn fill_ext(
                 }
             }
         }
+        // (Written straight into the auxiliary object: an array's side bits
+        // learn of an index marker from it.)
+        realm.refresh_array_host_indices(h);
     }
     if let Some(proto) = &ext.proto {
         let want = match proto {

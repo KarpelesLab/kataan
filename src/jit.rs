@@ -19936,7 +19936,8 @@ impl JitFunction {
                         walk_to_slot!(obj, helper);
                         a.cmp_byte_at_rcx_imm(layout.off_cell_tag, layout.cell_array_disc);
                         a.jne(walked);
-                        a.p_array_plain(&layout, helpers.call_layout.realm, false, helper);
+                        // (No way to fill: a match result's elements too.)
+                        a.p_array_read_plain(&layout, helper);
                     } else {
                         recv_slot!(op_idx, obj, not_arr, recv_cache::Family::Arr);
                     }
@@ -19983,6 +19984,23 @@ impl JitFunction {
                         if !merged {
                             a.bind(not_arr);
                             walk_to_slot!(obj, helper);
+                            // An array the way's family checks refused for
+                            // side-table state that leaves its present
+                            // elements plain (a match result's named
+                            // properties): its element, as the merged
+                            // path reads it.
+                            a.cmp_byte_at_rcx_imm(layout.off_cell_tag, layout.cell_array_disc);
+                            a.jne(walked);
+                            a.p_array_read_plain(&layout, helper);
+                            elem_index!(helper);
+                            a.p_arr_len_ptr(&layout);
+                            a.cmp_rax_r8();
+                            a.jae(helper);
+                            a.mov_rax_at_r11_rax8();
+                            a.movabs_r11(NanBox::hole().to_bits() as i64);
+                            a.cmp_rax_r11();
+                            a.je(helper);
+                            a.jmp(got_any);
                         }
                         a.bind(walked);
                         a.t_view(&layout, tl, helper);

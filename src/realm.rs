@@ -3249,6 +3249,10 @@ impl Realm {
             self.str_str_memo = None;
         }
         self.host_exotic.insert(handle.to_raw());
+        // (An array's element reads test its side bits, not the set.)
+        if let Some(Cell::Array(a)) = self.heap.get_mut(handle) {
+            a.mark_host_indices();
+        }
         self.add_jit_flags(
             handle,
             crate::object::JIT_FLAG_EXOTIC | crate::object::JIT_FLAG_NO_INLINE_SET,
@@ -7360,6 +7364,31 @@ impl Realm {
         self.heap.get(aux)?.as_object()?.cached_get(key, cache)
     }
 
+    /// [`array_named_cached_get`](Self::array_named_cached_get) behind the
+    /// checks `nbvm::vm_get_prop` makes before it reaches it for an Array:
+    /// not host-exotic, and `key` neither `length` nor index-like (the
+    /// element store's). So a hit is that read's answer — what compiled
+    /// code's property helpers take first, before their general path.
+    #[must_use]
+    #[inline]
+    pub fn array_named_data(
+        &self,
+        handle: Handle,
+        key: &str,
+        cache: &mut crate::ic::PropertyCache,
+    ) -> Option<NanBox> {
+        if key == "length"
+            || key
+                .as_bytes()
+                .first()
+                .is_none_or(|c| c.is_ascii_digit() || *c == b'-')
+            || self.is_host_exotic(handle)
+        {
+            return None;
+        }
+        self.array_named_cached_get(handle, key, cache)
+    }
+
     /// The `(source, flags)` of the `RegExp` at `handle` (owned), if it is one.
     ///
     /// The source is rendered lossily (a lone surrogate → U+FFFD) because it
@@ -9269,11 +9298,9 @@ impl Realm {
                 // explicitly set `[[Prototype]]` (a subclass instance) must
                 // stay visible to the fast paths that trust them, and a
                 // created realm's array keeps its realm's record.
-                let (side, tag) = (a.has_side_state(), a.proto_tag());
+                let (side, tag) = (a.side_bits(), a.proto_tag());
                 *a = elems.into();
-                if side {
-                    a.mark_side_state();
-                }
+                a.restore_side_bits(side);
                 a.restore_proto_tag(tag);
                 true
             }
@@ -9917,32 +9944,80 @@ impl Realm {
         let Some(Cell::Array(a)) = self.heap.get(handle) else {
             return None;
         };
-        if n.is_nan() || n < 0.0 {
+        // (An array index is below 2**32 − 1; `!(..)` also refuses NaN.)
+        if !(0.0..4_294_967_295.0).contains(&n) {
             return None;
         }
-        let i = n as usize;
-        if i as f64 != n {
+        let i = n as u32;
+        if f64::from(i) != n {
             return None;
         }
-        let v = *a.get(i)?;
-        if v.is_hole() || self.is_host_exotic(handle) {
-            return None;
-        }
+        let v = *a.get(i as usize)?;
         // Named own properties (a match result's `index`/`input`/`groups`)
         // live in an aux object and cannot shadow a present dense element (an
         // index accessor sits over a hole). Only the two internal markers that
         // make a cell's indices the host's (a boxed String primitive, a mapped
-        // arguments object) send the read to the slow path.
-        if let Some(aux) = self.aux_props.get(&handle.to_raw())
-            && self
-                .heap
-                .get(*aux)
-                .and_then(Cell::as_object)
-                .is_none_or(|o| o.get("\u{0}prim").is_some() || o.get("\u{0}argsmapped").is_some())
-        {
+        // arguments object) send the read to the slow path, and the array's
+        // side bits record whether its aux object may hold one
+        // (`note_aux_key`): no look at that object.
+        if v.is_hole() || a.has_host_indices() || self.is_host_exotic(handle) {
             return None;
         }
+        debug_assert!(
+            !self.aux_holds_index_marker(handle),
+            "an index marker the array's side bits miss"
+        );
         Some(v)
+    }
+
+    /// Whether the auxiliary object of `handle` holds one of the internal
+    /// markers that make a cell's indices the host's (the slow check the
+    /// side bit [`crate::cell::ARRAY_SIDE_HOST_INDICES`] stands for).
+    fn aux_holds_index_marker(&self, handle: Handle) -> bool {
+        self.aux_props.get(&handle.to_raw()).is_some_and(|aux| {
+            self.heap
+                .get(*aux)
+                .and_then(Cell::as_object)
+                .is_none_or(|o| {
+                    o.get(crate::shape::PRIM_WRAP_KEY).is_some() || o.get(ARGS_CELLS).is_some()
+                })
+        })
+    }
+
+    /// Notes that `key` is being given to the auxiliary object of the cell
+    /// at `handle`: for an array and one of the internal markers that make a
+    /// cell's indices the host's (`\0prim`, `\0argsmapped`), its side bit
+    /// [`crate::cell::ARRAY_SIDE_HOST_INDICES`], which the element fast
+    /// paths test instead of looking the markers up. Every path that adds a
+    /// key to an array's auxiliary object calls it (a String key cannot
+    /// spell an internal one: those are only the engine's own).
+    #[inline]
+    fn note_aux_key(&mut self, handle: Handle, key: &str) {
+        if key.as_bytes().first() == Some(&0) {
+            self.note_aux_marker(handle, key);
+        }
+    }
+
+    /// [`note_aux_key`](Self::note_aux_key) of an internal key.
+    #[inline(never)]
+    fn note_aux_marker(&mut self, handle: Handle, key: &str) {
+        if (key == crate::shape::PRIM_WRAP_KEY || key == ARGS_CELLS)
+            && let Some(Cell::Array(a)) = self.heap.get_mut(handle)
+        {
+            a.mark_host_indices();
+        }
+    }
+
+    /// Recomputes the array at `handle`'s
+    /// [`crate::cell::ARRAY_SIDE_HOST_INDICES`] bit from its auxiliary
+    /// object, for a path that filled that object by other means than the
+    /// realm's property writers (a snapshot restore).
+    pub(crate) fn refresh_array_host_indices(&mut self, handle: Handle) {
+        if self.aux_holds_index_marker(handle)
+            && let Some(Cell::Array(a)) = self.heap.get_mut(handle)
+        {
+            a.mark_host_indices();
+        }
     }
 
     /// The inline-cache fast path for a plain object's `GetProp`: reads own data
@@ -10372,6 +10447,8 @@ impl Realm {
                 None => handle,
             },
             Cell::Str(_) => handle,
+            // An array whose side bits deny an index marker boxes none.
+            Cell::Array(a) if !a.has_host_indices() => return None,
             // Any other cell (a function, an array, …) is a String object only
             // through a boxed primitive among its auxiliary properties (what
             // `get_property` reads for it: `\0prim` is no `name`/`length`).
@@ -10502,6 +10579,7 @@ impl Realm {
             return;
         }
         let aux = self.aux_object(handle);
+        self.note_aux_key(handle, key);
         if let Some(o) = self.heap.get_mut(aux).and_then(Cell::as_object_mut) {
             o.define_accessor(key, getter, setter);
         }
@@ -10651,6 +10729,7 @@ impl Realm {
         let aux_eligible = self.aux_eligible(handle);
         if aux_eligible {
             let aux = self.aux_object(handle);
+            self.note_aux_key(handle, key);
             if let Some(o) = self.heap.get_mut(aux).and_then(Cell::as_object_mut) {
                 o.maybe_convert_to_dict(key, dict_threshold);
                 o.set(key, value);
@@ -10734,6 +10813,7 @@ impl Realm {
         }
         if self.aux_eligible(handle) {
             let aux = self.aux_object(handle);
+            self.note_aux_key(handle, key);
             if let Some(o) = self.heap.get_mut(aux).and_then(Cell::as_object_mut) {
                 o.maybe_convert_to_dict(key, dict_threshold);
                 o.force_set(key, value);
@@ -10968,6 +11048,9 @@ impl Realm {
         let target = if matches!(self.heap.get(handle), Some(Cell::Object(_))) {
             Some(handle)
         } else if self.aux_eligible(handle) {
+            for &(k, _) in entries {
+                self.note_aux_key(handle, k);
+            }
             Some(self.aux_object(handle))
         } else {
             None
@@ -11007,6 +11090,7 @@ impl Realm {
         let aux_eligible = self.aux_eligible(handle);
         if aux_eligible {
             let aux = self.aux_object(handle);
+            self.note_aux_key(handle, key);
             if let Some(o) = self.heap.get_mut(aux).and_then(Cell::as_object_mut) {
                 o.maybe_convert_to_dict(key, dict_threshold);
                 o.set(key, value);
@@ -15167,6 +15251,88 @@ mod tests {
             !realm.is_frozen(arr),
             "the stale handle is no longer flagged"
         );
+    }
+
+    /// An array's element fast path reads past named properties, but not
+    /// past an index marker in its auxiliary object (`note_aux_key`): its
+    /// side bit follows every writer that adds one, survives an element
+    /// replacement and a compaction, and stays clear for keys that only
+    /// look like a marker.
+    #[test]
+    fn array_index_markers_set_the_side_bit() {
+        let mut realm = Realm::new();
+        let one = NanBox::number(1.0);
+        let named = realm.new_array(alloc::vec![one, NanBox::number(2.0)]);
+        realm.set_property(named, "tag", one);
+        realm.set_hidden_property(named, "\u{0}primtype", one);
+        realm.define_accessor(named, "acc", NanBox::undefined(), NanBox::undefined());
+        assert_eq!(realm.plain_array_get(named, 1.0), Some(NanBox::number(2.0)));
+        assert_eq!(realm.plain_array_get(named, 0.5), None);
+        assert_eq!(realm.plain_array_get(named, -1.0), None);
+        assert_eq!(realm.plain_array_get(named, f64::NAN), None);
+        assert_eq!(realm.plain_array_get(named, 4_294_967_296.0), None);
+        assert_eq!(realm.string_object_len(named), None);
+        let marked = |realm: &mut Realm, f: &dyn Fn(&mut Realm, Handle)| {
+            let a = realm.new_array(alloc::vec![one]);
+            f(realm, a);
+            a
+        };
+        let by_set = marked(&mut realm, &|r, a| {
+            r.set_property(a, crate::shape::PRIM_WRAP_KEY, NanBox::number(0.0));
+        });
+        let by_hidden = marked(&mut realm, &|r, a| {
+            r.set_hidden_property(a, ARGS_CELLS, NanBox::boolean(true));
+        });
+        let by_force = marked(&mut realm, &|r, a| {
+            r.force_set_property(a, ARGS_CELLS, NanBox::boolean(true));
+        });
+        let by_bulk = marked(&mut realm, &|r, a| {
+            r.define_hidden_data_bulk(a, &[("x", one), (crate::shape::PRIM_WRAP_KEY, one)]);
+        });
+        let by_accessor = marked(&mut realm, &|r, a| {
+            r.define_accessor(a, ARGS_CELLS, NanBox::undefined(), NanBox::undefined());
+        });
+        let by_init = marked(&mut realm, &|r, a| {
+            let mut ic = crate::ic::PropertyCache::default();
+            r.init_aux_data_cached(a, ARGS_CELLS, one, &mut ic);
+        });
+        let exotic = marked(&mut realm, &|r, a| r.mark_host_exotic(a));
+        let all = [
+            by_set,
+            by_hidden,
+            by_force,
+            by_bulk,
+            by_accessor,
+            by_init,
+            exotic,
+        ];
+        for &a in &all {
+            assert_eq!(realm.plain_array_get(a, 0.0), None, "{a:?}");
+        }
+        // The bits describe the array, not its elements.
+        realm.array_set_all(by_set, alloc::vec![one, one]);
+        assert_eq!(realm.plain_array_get(by_set, 1.0), None);
+        // A restore fills the auxiliary object directly; the refresh finds
+        // a marker (and leaves an array without one alone).
+        let restored = realm.new_array(alloc::vec![one]);
+        let aux = realm.snap_props_target(restored).expect("aux");
+        realm.snap_put_data(aux, ARGS_CELLS, one, true, false, false);
+        let unmarked = realm.new_array(alloc::vec![one]);
+        realm.set_property(unmarked, "k", one);
+        realm.refresh_array_host_indices(restored);
+        realm.refresh_array_host_indices(unmarked);
+        assert_eq!(realm.plain_array_get(restored, 0.0), None);
+        assert_eq!(realm.plain_array_get(unmarked, 0.0), Some(one));
+        // The bit moves with its cell.
+        let _g = realm.new_string("garbage");
+        let mut roots = [named, by_hidden];
+        realm.compact(&mut roots);
+        assert_eq!(
+            realm.plain_array_get(roots[0], 1.0),
+            Some(NanBox::number(2.0))
+        );
+        assert_eq!(realm.plain_array_get(roots[1], 0.0), None);
+        assert_eq!(realm.get_property(roots[0], "tag"), Some(one));
     }
 
     #[test]

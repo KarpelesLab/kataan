@@ -489,6 +489,7 @@ impl Realm {
     ) {
         if self.aux_eligible(handle) {
             let aux = self.aux_object(handle);
+            self.note_aux_key(handle, key);
             if self.init_data_property_cached(aux, key, value, cache) {
                 return;
             }
@@ -537,11 +538,14 @@ impl Realm {
         for (k, v) in keys.iter().zip(values) {
             self.init_aux_data_cached(arr, k, *v, &mut ic);
         }
+        // (Not a layout with an internal key, which the one-step build would
+        // give the array's side bits no word of: `note_aux_key`.)
         if let Some(&aux) = self.aux_props.get(&arr.to_raw())
             && let Some(Cell::Object(o)) = self.heap.get(aux)
             && o.is_plain_shaped()
             && o.len() as usize == values.len()
             && o.proto() == self.default_object_proto
+            && !keys.iter().any(|k| k.starts_with('\0'))
         {
             cache.0 = Some((Rc::clone(&self.root_shape), Rc::clone(o.shape())));
         }

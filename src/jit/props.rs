@@ -2213,6 +2213,20 @@ impl X64Assembler {
         self.jne(miss);
     }
 
+    /// For the array whose heap slot is `rcx`: to `miss` when a present
+    /// (non-hole) element of it may not be its own plain data property —
+    /// its indices may be the host's ([`crate::cell::ARRAY_SIDE_HOST_INDICES`],
+    /// what `Realm::plain_array_get` tests). Side-table state of every other
+    /// kind passes: named properties, a sparse length, an integrity mark or
+    /// an explicit prototype leave a present dense element what it is, and
+    /// a queue-mode array reads as empty by the inline rule (a miss). Only
+    /// for an element read that fills no receiver-cache way (whose hits
+    /// skip the checks: [`p_array_plain`](Self::p_array_plain) there).
+    pub(crate) fn p_array_read_plain(&mut self, l: &JitLayout, miss: Label) {
+        self.p_test_byte_imm(r::RCX, l.off_arr_side, crate::cell::ARRAY_SIDE_HOST_INDICES);
+        self.jne(miss);
+    }
+
     /// `movzx r32, byte [base+disp32]`.
     pub(crate) fn p_load8(&mut self, dst: u8, base: u8, disp: i32) {
         debug_assert!(base & 7 != 4, "no SIB form");

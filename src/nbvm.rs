@@ -9071,6 +9071,13 @@ pub(crate) fn jit_helper_get_prop(
     // other reference to it is live while the native body runs.
     #[allow(unsafe_code)]
     let cache = unsafe { &mut *(cache as *mut PropertyCache) };
+    // An Array's named own data property (a match result's `index`):
+    // `vm_get_prop`'s answer, which its earlier checks leave to it.
+    if let Some(h) = NanBox::from_bits(obj).as_handle()
+        && let Some(v) = ctx.realm.array_named_data(Handle::from_raw(h), key, cache)
+    {
+        return v.to_bits();
+    }
     // (A getter it runs is called from here.)
     jit_tier::note_cache_site(ctx, core::ptr::from_mut(cache) as usize);
     // A VM getter with a compiled body is entered directly (`jit_tier`).
@@ -9243,15 +9250,24 @@ pub(crate) fn jit_helper_get_elem(
         // SAFETY: as below; this borrow ends before it runs.
         #[allow(unsafe_code)]
         let c = unsafe { &*(ctx as *const Ctx) };
-        // `s[i]` of a flat all-ASCII string primitive: the interned one-unit
-        // string (what `jit_get_elem_general`'s string index answers, after
-        // the probes below, which a Number key never hits).
         if let (Some(n), Some(h)) = (
             NanBox::from_bits(key).as_number(),
             NanBox::from_bits(recv).as_handle(),
-        ) && let Some(s) = c.realm.string_index_interned(Handle::from_raw(h), n)
-        {
-            return NanBox::handle(s.to_raw()).to_bits();
+        ) {
+            // A present element of an array whose side-table state compiled
+            // code's inline path does not tell apart (named properties, a
+            // match result's `index`/`input`/`groups`): `vm_get_elem`'s
+            // answer, which every probe before it leaves to it.
+            if let Some(v) = c.realm.plain_array_get(Handle::from_raw(h), n) {
+                return v.to_bits();
+            }
+            // `s[i]` of a flat all-ASCII string primitive: the interned
+            // one-unit string (what `jit_get_elem_general`'s string index
+            // answers, after the probes below, which a Number key never
+            // hits).
+            if let Some(s) = c.realm.string_index_interned(Handle::from_raw(h), n) {
+                return NanBox::handle(s.to_raw()).to_bits();
+            }
         }
         // A String key whose slot in the receiver's layout is memoized (what
         // `vm_get_elem` reads through `own_data_by_string`), decided in this
