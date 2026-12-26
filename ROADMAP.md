@@ -5164,6 +5164,43 @@ under callgrind):
   materialization of virtual objects before a forced exit; the rest is
   the shared rewrite.
 
+**aarch64 numeric tier: loop regions (2026-12-26)** (§2.1): the aarch64
+baseline body gets the numeric tier's loop regions
+(`src/jit/a64_numtier.rs`). An innermost loop whose ops are all
+arithmetic, `%`, the bitwise operators and shifts, comparisons, `!`,
+constants, moves, branches and global binding reads and writes is emitted
+a second time at its header, ahead of the baseline's code for that op, so
+falling in, the baseline's back-edge and an on-stack entry all enter it.
+Its types are the function's (`numeric::infer`, the analysis the x86-64
+tier plans with; its transfer function is now shared by both backends)
+narrowed by what its entry checks: the registers live at the header that
+its arithmetic reads are Numbers, each global binding site is valid at the
+current binding epoch, and a binding the loop reads as a Number and writes
+only Numbers holds one. Arithmetic on proven or checked Numbers has no
+guard. Up to sixteen Number values (registers by their live intervals in
+the body, global bindings for the whole loop) live in `d16..d31`, the
+caller-saved half of the FP file: the fast path makes no call, and the
+back-edge poll stores them back before its call and enters the region
+afresh after it. An operand not known to be a Number is checked where it
+is read. Anything the fast path does not handle (a string operand, `%` of
+non-integers, ToInt32 beyond 2^63) **leaves**: the values the region keeps
+in registers are stored back (the ones written on every path to that op in
+the iteration; a NaN as the canonical one) and the baseline's code for
+that op runs it exactly, finishes the iteration and re-enters the region
+through its back-edge. 1,024 leaves or failed entries with no back-edge
+poll in between turn a region off. `i++` folds to one add, `op t; x = t`
+to `op x`, constants to `fmov` immediates or entry loads, int32 constant
+operands of the bitwise operators to immediates. x86-64 output is
+unchanged (callgrind over `bench/js`: every program within ±0.011%). Per
+iteration (qemu): `s += i` 66 → 7, a float recurrence 157 → 12, a
+shift/xor/add hash 364 → 64, loop_arith's body 216 → 19; `bench/js`
+39.388G → 33.481G instructions (−15.0%: loop_arith 6.49G → 0.58G, every
+other program within +0.001%). Found on x86-64 while testing: an
+entry-proved `Math.f` outlives a write of its receiver register in the
+loop (`if (i === k) m = M; s += m.sqrt(i)` keeps calling `Math.sqrt` for
+several hundred iterations after the switch);
+`tests/jit_numeric_a64.rs::math_receiver` is ignored there.
+
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
 Four O(subject) costs on matches that should be O(1) are fixed: the scan retried

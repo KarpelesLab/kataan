@@ -369,6 +369,8 @@ pub(crate) struct Sites {
     pub closures: Vec<bool>,
     /// The body's compiled `for-in` loops (`a64_forin`; none by default).
     pub forin: super::a64_forin::Plan,
+    /// The body's numeric loop regions (`a64_numtier`; none by default).
+    pub num: super::a64_numtier::Plan,
 }
 
 impl Sites {
@@ -439,6 +441,7 @@ impl Sites {
             math_skips,
             closures: alloc::vec![false; ops.len()],
             forin: super::a64_forin::Plan::default(),
+            num: super::a64_numtier::Plan::default(),
             globals: (0..g)
                 .map(|_| core::cell::UnsafeCell::new([0; 2]))
                 .collect(),
@@ -517,7 +520,7 @@ fn call_op(op: &Op) -> bool {
 }
 
 /// Whether `op` reads or writes a global binding through a [`Sites`] pair.
-fn global_op(op: &Op) -> bool {
+pub(super) fn global_op(op: &Op) -> bool {
     matches!(op, Op::LoadGlobal { .. } | Op::StoreGlobal { .. })
 }
 
@@ -549,7 +552,7 @@ pub(super) const CTX: u8 = 19;
 /// The register file.
 pub(super) const REGS: u8 = 20;
 /// The back-edge poll countdown.
-const COUNT: u8 = 21;
+pub(super) const COUNT: u8 = 21;
 /// `QNAN` (a word is a Number iff `bits & QNAN != QNAN`).
 pub(super) const QNAN_R: u8 = 22;
 
@@ -1514,8 +1517,18 @@ pub(crate) fn compile(
                 && !entered(pc + 1)
         })
         .collect();
+    let num_env = super::a64_numtier::Env {
+        labels: &labels,
+        epilogue,
+        thrown,
+        n_regs,
+        ops,
+        backedge: h.backedge,
+    };
     for (pc, op) in ops.iter().enumerate() {
         a.bind(labels[pc]);
+        // A numeric loop region's own code (`a64_numtier`), entered first.
+        super::a64_numtier::emit(&mut a, &sites.num, pc, &num_env);
         // A `switch` dispatch: one jump table on its subject's exact int32
         // (any other value, the default's). Its own ops are still emitted
         // after it, unreached (no other op enters them or reads what they
@@ -4269,6 +4282,8 @@ impl super::JitProto {
         };
         let mut sites = alloc::boxed::Box::new(Sites::for_ops(&bytecode));
         sites.forin = super::a64_forin::plan(&bytecode, proto.n_regs);
+        let globals: Vec<u64> = sites.globals.iter().map(|g| g.get() as u64).collect();
+        sites.num = super::a64_numtier::plan(&bytecode, proto.n_regs, &entries, &globals);
         // (As the x86-64 tier's `inline_closures`.)
         for (c, op) in sites.closures.iter_mut().zip(bytecode.iter()) {
             *c = matches!(op, Op::MakeClosure { func, captures, .. }

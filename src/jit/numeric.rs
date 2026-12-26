@@ -245,7 +245,7 @@ impl IntoIterator for RegList {
 }
 
 /// Applies `op`'s effect on register types to `s`.
-fn transfer(op: &Op, s: &mut [u8]) {
+pub(super) fn transfer(op: &Op, s: &mut [u8]) {
     use crate::nbvm::{VB_BIT_AND, VB_LOOSE_EQ, VB_LOOSE_NEQ, VB_SHR, VB_USHR};
     let t = |s: &[u8], r: u16| s.get(r as usize).copied().unwrap_or(T_ANY);
     // `num_if(c)`: a Number when `c`, else anything.

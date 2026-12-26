@@ -1026,6 +1026,24 @@ impl A64Assembler {
     pub(crate) fn fcvtzs(&mut self, d: Reg, n: FReg) {
         self.emit(0x9E78_0000 | rn(n) | rd(d));
     }
+
+    // (The numeric tier's, `a64_numtier`.)
+
+    /// `fmov dd, #imm`: the double whose 8-bit FP immediate is `imm8`
+    /// (sign, exponent bits, four fraction bits: `±n/16 × 2^r`).
+    pub(crate) fn fmov_imm8(&mut self, d: FReg, imm8: u8) {
+        self.emit(0x1E60_1000 | (u32::from(imm8) << 13) | rd(d));
+    }
+
+    /// `scvtf dd, wn` (signed 32-bit integer to double).
+    pub(crate) fn scvtf_w(&mut self, d: FReg, n: Reg) {
+        self.emit(0x1E62_0000 | rn(n) | rd(d));
+    }
+
+    /// `ucvtf dd, wn` (unsigned 32-bit integer to double).
+    pub(crate) fn ucvtf_w(&mut self, d: FReg, n: Reg) {
+        self.emit(0x1E63_0000 | rn(n) | rd(d));
+    }
 }
 
 /// The `Rd`/`Rt` field (bits 0..5).

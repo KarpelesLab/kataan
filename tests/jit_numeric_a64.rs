@@ -1,0 +1,435 @@
+//! Differential tests of the aarch64 numeric tier (`src/jit/a64_numtier.rs`:
+//! loop regions whose Numbers live in FP registers, entry checks, leaves to
+//! the baseline body), and of the x86-64 tier on the same programs: each
+//! prints what node prints (recorded below), under the interpreter
+//! (`KATAAN_JIT=0`), the default tiering, an eager JIT, an eager JIT taking
+//! forced deoptimization exits, and with frequent verified collections. The
+//! programs run their loops long enough to be compiled, polled and entered
+//! by on-stack replacement, and then hit what must leave a region.
+
+use std::process::Command;
+
+fn run(source: &str, envs: &[(&str, &str)]) -> (String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_kataan"))
+        .args(["run", "-e", source])
+        .envs(envs.iter().copied())
+        .output()
+        .expect("spawn kataan");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `source` prints `want` (node's output) in every tier.
+fn same_everywhere(source: &str, want: &str) {
+    for envs in [
+        &[("KATAAN_JIT", "0")][..],
+        &[][..],
+        &[("KATAAN_JIT", "eager")][..],
+        &[("KATAAN_JIT", "eager"), ("KATAAN_JIT_DEOPT_STRESS", "1")][..],
+        &[
+            ("KATAAN_GC_VERIFY", "panic"),
+            ("KATAAN_GC_THRESHOLD", "256"),
+        ][..],
+        &[
+            ("KATAAN_JIT", "eager"),
+            ("KATAAN_GC_VERIFY", "panic"),
+            ("KATAAN_GC_THRESHOLD", "256"),
+        ][..],
+    ] {
+        let (got, err) = run(source, envs);
+        assert_eq!(got, want, "{envs:?}: stderr: {err}");
+    }
+}
+
+/// `-0`, `NaN` (made by the hardware, then a `Map` key) and the infinities through promoted registers and out of the loop.
+#[test]
+fn special_values() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+function f(n) {
+  let z = -0, nan = 0, p = 1, q = 0, inf = 0, m = 1;
+  for (let i = 0; i < n; i++) {
+    z = z * 1;
+    nan = (inf - inf) + nan;
+    p = p * 1e300;
+    inf = 1 / (i - i);
+    q = q - 1 / (i - n / 2);
+    m = -m * 0;
+  }
+  const map = new Map([[nan, 'nan-key']]);
+  return [Object.is(z, -0), Object.is(nan, NaN), map.get(NaN), p, inf, q, 1 / z, Object.is(m, -0), Object.is(m, 0)];
+}
+out(f(0), f(1), f(10), f(2000));
+function g(n) { let x = 0; for (let i = 0; i < n; i++) x += Math.sqrt(-1) * 0; return [x, Object.is(x, NaN), [x].includes(NaN), new Set([x, NaN]).size]; }
+out(g(5000));
+function h(n) { let lo = Infinity, hi = -Infinity, neg = 0; for (let i = 0; i < n; i++) { const v = (i * 7919) % 1000 - 500; if (v < lo) lo = v; if (v > hi) hi = v; neg = neg - (v === 0 ? 0 : 1 / v); } return [lo, hi, neg.toFixed(12), 1 / (lo * 0), 1 / (hi * 0)]; }
+out(h(3000));
+"#;
+    let want = r#"[true,false,undefined,1,0,0,-Infinity,false,false] [true,false,undefined,1e+300,Infinity,2,-Infinity,true,false] [true,true,"nan-key",Infinity,Infinity,-Infinity,-Infinity,false,true] [true,true,"nan-key",Infinity,Infinity,-Infinity,-Infinity,false,true]
+[NaN,true,true,1]
+[-500,499,"0.006000000000",-Infinity,Infinity]
+"#;
+    same_everywhere(source, want);
+}
+
+/// Sums and products leaving int32 range: doubles, with `| 0` and `>>> 0` wrapping them.
+#[test]
+fn int32_overflow() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+function f(n) { let a = 2147483600, b = -2147483600, c = 0; for (let i = 0; i < n; i++) { a = a + 1; b = b - 1; c = c + a * a; } return [a, b, c, a | 0, b | 0, (a * 3) | 0, a >>> 0, b >>> 0]; }
+out(f(10), f(100), f(5000));
+function g(n) { let x = 1; for (let i = 0; i < n; i++) { x = x * 3; } return [x, x | 0, x >>> 0, ~x, x >> 1]; }
+out(g(19), g(20), g(21), g(40), g(100));
+function h(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i * 65599) | 0; let t = 0; for (let i = 0; i < n; i++) t = t + i * 65599; return [s, t, t | 0]; }
+out(h(100000));
+"#;
+    let want = r#"[2147483610,-2147483610,46116858358912790000,2147483610,-2147483610,2147483534,2147483610,2147483686] [2147483700,-2147483700,461168602916480600000,-2147483596,2147483596,-2147483492,2147483700,2147483596] [2147488600,-2147488600,2.305848275921383e+22,-2147478696,2147478696,-2147468792,2147488600,2147478696]
+[1162261467,1162261467,1162261467,-1162261468,581130733] [3486784401,-808182895,3486784401,808182894,-404091448] [10460353203,1870418611,1870418611,-1870418612,935209305] [12157665459056929000,689956864,689956864,-689956865,344978432] [5.153775207320113e+47,0,0,-1,0]
+[-2047443632,327991720050000,-2047443632]
+"#;
+    same_everywhere(source, want);
+}
+
+/// The bitwise operators and shifts on negative operands, ToInt32 of values beyond 2^31, 2^53, 2^63, the infinities and NaN, and constant operands beside values of no known type.
+#[test]
+fn bit_ops() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+function f(n) {
+  let h = 0, k = 0, m = 0, u = 0, s = 0, x = 0;
+  for (let i = 0; i < n; i++) {
+    h = (h ^ -i) >>> 0;
+    k = ~h;
+    m = (-i >> 3) + m | 0;
+    u = (-i >>> 28) + (u & 0xffff);
+    s = ((-i) << 30) ^ s;
+    x = (x + (i << 7) - (i >>> 1) + (~i & 0x55)) | 0;
+  }
+  return [h, k, m, u, s, x];
+}
+out(f(1), f(33), f(5000));
+function big(n) {
+  const vals = [2 ** 40 + 5, -(2 ** 35) - 3, 1e20, -1e20, Infinity, -Infinity, NaN, 2 ** 53, -(2 ** 53) + 1, 4294967295.5, -0.9, 2 ** 63, -(2 ** 63), 2 ** 31, -(2 ** 31) - 1];
+  let out = [];
+  for (const v of vals) {
+    let a = 0, b = 0, c = 0, d = 0;
+    for (let i = 0; i < n; i++) { a = v | 0; b = v >>> 0; c = (v << 1) >> 1; d = ~v ^ (v >> 31); }
+    out.push([a, b, c, d].join(','));
+  }
+  return out.join(' ');
+}
+out(big(3), big(2000));
+function shifts(n) { let r = 0; for (let i = 0; i < n; i++) { r = (r + ((1 << i) | 0) + (-1 >>> i) + (-256 >> i)) | 0; } return r; }
+out(shifts(70), shifts(1000));
+let V = 6;
+function bk(n) { let r = 0; for (let i = 0; i < n; i++) { r = (r + (7 & V) + (V | 0) + (3 << V) + (V >>> 1) + (V ^ -1) + ~V) | 0; if (i === n + 1) V = true; } return r; }
+out(bk(10), bk(3000));
+V = 2 ** 33 + 0.5; out(bk(3000));
+V = '12'; out(bk(100));
+V = -1e300; out(bk(3000));
+"#;
+    let want = r#"[0,-1,0,0,0,85] [0,-1,-80,480,0,69797] [4294962296,4999,-1564375,9449,0,1593645320]
+"5,5,5,-6 -3,4294967293,-3,-3 1661992960,1661992960,-485490688,-1661992961 -1661992960,2632974336,485490688,-1661992960 0,0,0,-1 0,0,0,-1 0,0,0,-1 0,0,0,-1 1,1,1,-2 -1,4294967295,-1,-1 0,0,0,-1 0,0,0,-1 0,0,0,-1 -2147483648,2147483648,0,-2147483648 2147483647,2147483647,-1,-2147483648" "5,5,5,-6 -3,4294967293,-3,-3 1661992960,1661992960,-485490688,-1661992961 -1661992960,2632974336,485490688,-1661992960 0,0,0,-1 0,0,0,-1 0,0,0,-1 0,0,0,-1 1,1,1,-2 -1,4294967295,-1,-1 0,0,0,-1 0,0,0,-1 0,0,0,-1 -2147483648,2147483648,0,-2147483648 2147483647,2147483647,-1,-2147483648"
+-134219313 -33572334
+1930 579000
+3000
+1228400
+3000
+"#;
+    same_everywhere(source, want);
+}
+
+/// Division by zero and `%` with negative and fractional operands, a zero divisor and a `-0` result.
+#[test]
+fn div_mod() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+function f(n) {
+  let a = 0, b = 0, c = 0, d = 0, e = 0, g = 0, z = 0;
+  for (let i = 0; i < n; i++) {
+    a = (i - 7) % 3 + a;
+    b = (7 - i) % -3 + b;
+    c = (i * 2.5) % 2 + c;
+    d = i / 0 + (-i) / 0;
+    e = (i % 5 === 0 ? -6 : 6) % 3;
+    g = (-i) % (i + 1);
+    z = i % 0;
+  }
+  return [a, b, c, d, e, Object.is(e, -0), g, Object.is(g, -0), z];
+}
+out(f(0), f(1), f(7), f(5000));
+function g(n) { let r = 0, s = 0; for (let i = 1; i < n; i++) { r = (r * 31 + i) % 1000003; s += (-r) % 97 + (2 ** 52 + i) % 10; } return [r, s]; }
+out(g(20000));
+function h(n) { let q = 0, w = 0; for (let i = -n; i < n; i++) { q += i / 4; w += (-0) % (i || 1); } return [q, w, Object.is(w, -0)]; }
+out(h(3000));
+"#;
+    let want = r#"[0,0,0,0,0,false,0,false,0] [-1,1,0,NaN,-0,true,-0,true,NaN] [-7,7,4.5,NaN,0,false,-6,false,NaN] [4985,-4985,3750,NaN,0,false,-4999,false,NaN]
+[667472,-870079]
+[-750,0,false]
+"#;
+    same_everywhere(source, want);
+}
+
+/// Speculation failures: a loop value becoming a string or an object mid-loop, a counter turned into a string, a bound that is no Number, a carried value that starts `undefined`, and global bindings doing the same.
+#[test]
+fn spec_fail() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+function strMid(n) { let s = 0; for (let i = 0; i < n; i++) { s += (i === 500 ? 'x' : i); } return s.length > 20 ? s.slice(0, 12) + '/' + s.length : s; }
+out(strMid(100), strMid(2000));
+function counterStr(n) { let c = 0; for (let i = 0; i < n; i++) { if (i === 10) i = '20'; c = c + i; } return [c, typeof c]; }
+out(counterStr(15), counterStr(50));
+function objMid(n) { let x = 0, k = 0; for (let i = 0; i < n; i++) { x = (i === 300) ? { valueOf() { k++; return 7; } } : x + 1; } return [x, k]; }
+out(objMid(200), objMid(2000));
+function paramKinds(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }
+out(paramKinds(100), paramKinds('100'), paramKinds({ valueOf() { return 10; } }), paramKinds(null), paramKinds(undefined), paramKinds(1e4));
+function laterNum(n) { let t, s = 0; for (let i = 0; i < n; i++) { if (i & 1) t = i * 2; s += t | 0; } return [s, t]; }
+out(laterNum(5000));
+function toggle(n) { let v = 1, w = 0; for (let i = 0; i < n; i++) { w = w + v; v = (i % 1000 === 999) ? 'abc' : (typeof v === 'string' ? 2 : v * 1); } return [w.length, String(w).slice(0, 10)]; }
+out(toggle(3000));
+let G = 0;
+for (let i = 0; i < 3000; i++) { G = G + 1; if (i === 1500) G = 'str'; }
+out(G.length, G.slice(0, 8));
+let H = 0;
+function setH() { for (let i = 0; i < 3000; i++) { H = H * 2 + 1; if (H > 1e6) H = 0; } return H; }
+out(setH(), H);
+"#;
+    let want = r#"4950 "124750x50150/5504"
+["4520","string"] ["45202122232425262728293031323334353637383940414243444546474849","string"]
+[200,0] [1706,1]
+4950 4950 45 0 0 49995000
+[24990002,9998]
+[2008,"1000abc222"]
+1502 "str11111"
+0 0
+"#;
+    same_everywhere(source, want);
+}
+
+/// Exceptions thrown from inside loops (a value, an `Error`, a BigInt mixed in), caught inside and outside the loop, and returns from inside it.
+#[test]
+fn throws() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+function f(n) { let s = 0; try { for (let i = 0; i < n; i++) { s += i * 3; if (i === 777) throw s; } } catch (e) { return ['caught', e, s]; } return ['done', s]; }
+out(f(100), f(5000));
+function g(n) { let s = 0; for (let i = 0; i < n; i++) { try { s = (s + i) | 0; if (i % 1000 === 999) throw new Error('e' + i); } catch (e) { s += e.message.length; } } return s; }
+out(g(5000));
+const B = 10n;
+function big(n) { let s = 0; try { for (let i = 0; i < n; i++) { s = s + (i === 2500 ? B : 1); } } catch (e) { return [e.constructor.name, s]; } return s; }
+out(big(1000), big(5000));
+function nested(n) { let total = 0; for (let k = 0; k < 4; k++) { try { let s = 0; for (let i = 0; i < n; i++) { s += i ^ k; if (s > 100000 * (k + 1)) throw s; } total += s; } catch (e) { total -= e; } } return total; }
+out(nested(3000));
+function ret(n) { for (let i = 0, s = 0; i < n; i++) { s += i * i; if (s > 123456) return [i, s]; } return 'none'; }
+out(ret(10), ret(10000));
+"#;
+    let want = r#"["done",14850] ["caught",906759,906759]
+12497524
+1000 ["TypeError",2500]
+-1000925
+"none" [72,127020]
+"#;
+    same_everywhere(source, want);
+}
+
+/// Loops with calls (functions, callbacks, `Math` functions, one replaced mid-loop, a receiver swapped mid-loop).
+#[test]
+fn calls() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+function sq(x) { return x * x; }
+function f(n) { let s = 0; for (let i = 0; i < n; i++) s += sq(i) % 7; return s; }
+out(f(5000));
+function inner(n) { let s = 0; for (let i = 0; i < n; i++) s += i & 3; return s; }
+function outer(n) { let t = 0; for (let j = 0; j < n; j++) t += inner(j) - j; return t; }
+out(outer(300));
+function mathy(n) { let s = 0; for (let i = 0; i < n; i++) { s += Math.sqrt(i) + Math.floor(i / 3) + Math.abs(-i) + Math.max(i, 50); } return s; }
+out(mathy(4000));
+function replaced(n) { let s = 0; const orig = Math.sqrt; for (let i = 0; i < n; i++) { s += Math.sqrt(i * 4); if (i === n >> 1) Math.sqrt = function (x) { return -x; }; } Math.sqrt = orig; return s; }
+out(replaced(100), replaced(5000));
+function cb(n, fn) { let s = 0; for (let i = 0; i < n; i++) s = fn(s, i); return s; }
+out(cb(5000, (a, b) => (a + b * 3) | 0), cb(5000, (a, b) => a - b / 2));
+"#;
+    let want = r#"9997
+22050
+18830564.9785383
+-14221.92839879296 -37318283.747439116
+37492500 -6248750
+"#;
+    same_everywhere(source, want);
+}
+
+/// Deep loop nests, with `break` and `continue` inside.
+#[test]
+fn nests() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+function f(n) {
+  let s = 0;
+  for (let a = 0; a < n; a++) for (let b = 0; b < n; b++) for (let c = 0; c < n; c++) for (let d = 0; d < n; d++) { s = (s + a * 1000 + b * 100 + c * 10 + d) % 1000007; }
+  return s;
+}
+out(f(3), f(12));
+function g(n) {
+  let acc = 0.5;
+  for (let i = 0; i < n; i++) { let row = 0; for (let j = 0; j < i; j++) { row += (i - j) / (j + 1); if (row > 1e3) break; } for (let k = n; k > i; k--) { acc = acc * 0.999 + row / k; if (k === i + 3) continue; acc -= 1e-9; } }
+  return acc.toFixed(9);
+}
+out(g(10), g(300));
+function tri(n) { let c = 0; for (let i = 0; i < n; i++) for (let j = i; j < n; j++) for (let k = j; k < n; k++) if ((i + j + k) % 3 === 0) c++; return c; }
+out(tri(60));
+"#;
+    let want = r#"89991 706446
+"36.618512620" "3591.032211836"
+12620
+"#;
+    same_everywhere(source, want);
+}
+
+/// Loops in generators, async functions and async generators.
+#[test]
+fn suspend() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+function* gen(n) { let s = 0; for (let i = 0; i < n; i++) { s = (s + i * i) % 1000003; } yield s; let t = 1; for (let i = 0; i < n; i++) { t = (t * 3 + i) | 0; if (i % 1000 === 0) yield t; } return s + t; }
+out([...gen(10)], [...gen(5000)]);
+async function af(n) { let s = 0; for (let i = 0; i < n; i++) s += i / 2; await null; for (let i = 0; i < n; i++) s -= i & 7; await 1; return s; }
+af(5000).then((v) => out('async', v));
+async function* ag(n) { let x = 1.5; for (let i = 0; i < n; i++) x = x * 0.9999 + 0.01; yield x.toFixed(6); for (let i = 0; i < n; i++) x -= 1e-5; yield x.toFixed(6); }
+(async () => { const vs = []; for await (const v of ag(4000)) vs.push(v); out('asyncgen', vs); })();
+"#;
+    let want = r#"[285,3] [42538,3,1509118919,-1240873333,481048655,-352351981]
+"async" 6231250
+"asyncgen" ["33.974796","33.934796"]
+"#;
+    same_everywhere(source, want);
+}
+
+/// Loops over the global bindings of `vm` contexts.
+#[test]
+fn vm_ctx() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+const vm = require('vm');
+out(vm.runInNewContext('let s = 0; for (let i = 0; i < 5000; i++) s = (s + i * 7) | 0; s', {}));
+const ctx = vm.createContext({ n: 3000, out: 0 });
+vm.runInContext('let a = 0, b = 1.5; for (let i = 0; i < n; i++) { a = (a + i * 3) | 0; b = b * 0.999 + 0.5; } out = a + b;', ctx);
+out(ctx.out.toFixed(6));
+vm.runInContext('var v = 0; for (let i = 0; i < n; i++) v = v + i % 5;', ctx);
+out(ctx.v);
+out(vm.runInNewContext('function f(k) { let t = 0; for (let i = 0; i < k; i++) t += i * 0.5; return t; } f(4000) + f(10)', {}));
+const c2 = vm.createContext({ x: 5 });
+out(vm.runInContext('let y = 0; for (let i = 0; i < 2000; i++) { y = y + x; if (i === 1000) x = "s"; } [typeof y, String(y).length]', c2));
+"#;
+    let want = r#"87482500
+"13495975.218372"
+6000
+3999022.5
+["string",1003]
+"#;
+    same_everywhere(source, want);
+}
+
+/// Top-level loops over global `let` and `var` bindings (`-0`, `NaN` and `undefined` among them).
+#[test]
+fn globals_top() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+let a = 0, b = 1.5;
+for (let i = 0; i < 100000; i++) { a = (a + i * 3) | 0; b = b * 0.999999 + 0.5; }
+out(a, b.toFixed(6), Math.round(b));
+var v = 0;
+for (let i = 0; i < 20000; i++) v = v + (i & 3);
+out(v);
+let z = -0, nz = NaN;
+for (let i = 0; i < 3000; i++) { z = z * 2; nz = nz + 1; }
+out(Object.is(z, -0), Object.is(nz, NaN), new Map([[nz, 1]]).get(NaN));
+const K = 7;
+let acc = 0;
+for (let i = 0; i < 5000; i++) acc = (acc + K * i) % 65536;
+out(acc);
+let u;
+for (let i = 0; i < 3000; i++) { if (i === 5) u = 0; if (u !== undefined) u = u + i; }
+out(u);
+"#;
+    let want = r#"2114948112 "47582.670859" 47583
+30000
+true true 1
+57476
+4498490
+"#;
+    same_everywhere(source, want);
+}
+
+/// Numbers and comparisons as conditions, `!`, `~`, unary `-`, `continue` and `break`, strict equality, bounds that are NaN or no Number, float accumulation, more temporaries than FP registers, and exits with temporaries live.
+#[test]
+fn misc() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+function f(n) { let s = 0, c = 0, nb = 0, ng = 0, last; for (let i = 0; i < n; i++) { if (i % 3) s++; if (!(i & 4)) c += 2; nb += !i; ng = -ng + ~i; last = i < n - 1; } return [s, c, nb, ng, last]; }
+out(f(1), f(10), f(5000));
+function g(n) { let s = 0; for (let i = 0; i < n; i++) { if (i === 10) continue; s += i; if (s > 1e6) break; } return s; }
+out(g(100), g(100000));
+function h(n) { let x = 0, y = 0; for (let i = n; i > 0; i--) { x += i-- * 2; y = y + (i === 7 ? 100 : 1); } return [x, y]; }
+out(h(1000));
+function eq(n) { let c = 0; for (let i = 0; i < n; i++) { if (i === 30) c += 100; if (i * 0.5 === 7) c += 1000; if ((i & 1) === 0) c++; } return c; }
+out(eq(5000));
+function cmp(n, lim) { let c = 0; for (let i = 0; i < n; i++) { if (i <= lim) c++; if (i >= lim) c += 2; if (i > lim * 2) c += 4; } return c; }
+out(cmp(1000, 300), cmp(1000, NaN), cmp(1000, '300'), cmp(50, undefined));
+function floats(n) { let a = 0.1, b = 0.2, c = 0; for (let i = 0; i < n; i++) { c += a + b; a = a * 1.0000001; b = b / 1.0000001; } return [c, a, b]; }
+out(floats(100000));
+function temps(n) { let s = 0, w = 0; for (let i = 0; i < n; i++) { const a = i * 2, b = a + 1, c = b * b, d = c - a, e = d / 3, f = e + b, g = f * 0.5, h = g - c, k = h + d, m = k * k % 1000, o = m + a, p = o - b, q = p * 3, r = q % 7, t = r + c, u = t - d, v = u * 0.25, x = v + e; s += x - f + g; if (s > 1e12) { w = x + q; break; } } return [s, w]; }
+out(temps(10), temps(5000));
+function mixedExit(n) { let acc = 0; for (let i = 0; i < n; i++) { const t = i * 3.5; const u = t - 1; if (u > n) { return [t, u, acc]; } acc += u; } return acc; }
+out(mixedExit(10), mixedExit(4000));
+"#;
+    let want = r#"[0,2,1,-1,false] [6,12,1,-5,false] [3333,5000,1,-2500,false]
+4940 1000395
+[501000,599]
+3600
+3297 0 3297 0
+[29950.500080761543,0.10100501665850371,0.19800996684768032]
+[187.49999999999727,0] [27767364531.398735,0]
+[14,13,17] [4004,4003,2287142]
+"#;
+    same_everywhere(source, want);
+}
+
+/// A `Math.f(…)` call whose receiver register switches between `Math` and another object mid-loop.
+#[test]
+#[cfg_attr(
+    target_arch = "x86_64",
+    ignore = "x86-64 numeric tier: an entry-proved `Math.f` outlives its receiver register's write in the loop"
+)]
+fn math_receiver() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+function shadow(n) { let s = 0; const M = { sqrt(x) { return x + 1; } }; let m = Math; for (let i = 0; i < n; i++) { if (i === 3000) m = M; s += m.sqrt(i); } return s; }
+out(shadow(6000));
+function shadow2(n, k) { let s = 0; const M = { sqrt(x) { return -1; } }; let m = Math; for (let i = 0; i < n; i++) { if (i === k) m = M; s += m.sqrt(4); } return s; }
+out(shadow2(6000, 3000), shadow2(100, 50));
+function back(n, k) { let s = 0; const M = { abs(x) { return 7; } }; let m = M; for (let i = 0; i < n; i++) { if (i === k) m = Math; s += m.abs(-i); } return s; }
+out(back(5000, 2500));
+"#;
+    let want = r#"13611016.918247659
+3000 50
+9391250
+"#;
+    same_everywhere(source, want);
+}

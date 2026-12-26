@@ -58,6 +58,8 @@ mod a64_generic;
 mod a64_math;
 mod a64_numeric;
 #[cfg(all(feature = "alloc", jit_native))]
+mod a64_numtier;
+#[cfg(all(feature = "alloc", jit_native))]
 mod a64_recv;
 #[cfg(all(feature = "alloc", jit_native))]
 mod a64_str;
