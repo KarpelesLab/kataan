@@ -5614,7 +5614,24 @@ of the inline objects and calls that landed before them (8a2f1484, 19.957G
 measured alongside), `bench/js` on aarch64 is 17.835G instructions at
 bf378d07 (−10.6%: nbody_like 4.780G → 3.395G, prop_access 0.811G →
 0.561G, objects_alloc 0.509G → 0.072G, array_ops 1.718G → 1.668G, the
-other ten unchanged within 0.03%). x86-64 is about 10.24G.
+other ten unchanged within 0.03%). With the call work below on top
+(ca9959b2) it is 15.876G. Per program against x86-64 at the same commit
+(aarch64 guest instructions under qemu; x86-64 under callgrind, 10.256G in
+all; across ISAs only a rough guide):
+
+| program | x86-64 | aarch64 | ratio |
+| --- | --- | --- | --- |
+| nbody_like | 0.931G | 3.386G | 3.64× |
+| method_calls | 0.567G | 1.840G | 3.24× |
+| richards_like | 0.382G | 1.284G | 3.36× |
+| closures | 0.423G | 0.889G | 2.10× |
+| fib | 0.217G | 0.539G | 2.48× |
+| prop_access | 0.304G | 0.561G | 1.85× |
+| string_build | 0.260G | 0.359G | 1.38× |
+| loop_arith | 0.510G | 0.614G | 1.21× |
+| map_set, regex, json, sort | 4.661G | 4.665G | 1.00× |
+| array_ops | 1.888G | 1.668G | 0.88× |
+| objects_alloc | 0.113G | 0.072G | 0.63× |
 
 **aarch64 computed-key calls (2026-12-26)** (§2.1): a `recv[key](args…)`
 (`Op::CallKey`) the aarch64 body does not inline is no longer the
