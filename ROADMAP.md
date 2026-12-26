@@ -5223,11 +5223,12 @@ unchanged (callgrind over `bench/js`: every program within ±0.011%). Per
 iteration (qemu): `s += i` 66 → 7, a float recurrence 157 → 12, a
 shift/xor/add hash 364 → 64, loop_arith's body 216 → 19; `bench/js`
 39.388G → 33.481G instructions (−15.0%: loop_arith 6.49G → 0.58G, every
-other program within +0.001%). Found on x86-64 while testing: an
-entry-proved `Math.f` outlives a write of its receiver register in the
-loop (`if (i === k) m = M; s += m.sqrt(i)` keeps calling `Math.sqrt` for
-several hundred iterations after the switch);
-`tests/jit_numeric_a64.rs::math_receiver` is ignored there.
+other program within +0.001%). Found on x86-64 while testing: a
+`Math.f` call whose receiver switched mid-loop (`if (i === k) m = M;
+s += m.sqrt(i)`) kept computing `Math.sqrt` for hundreds of iterations —
+fixed in ed6591a3 (the per-call cached path kept the old receiver's proof;
+not the entry proof, as first suspected), and `math_receiver` now runs on
+x86-64 too.
 
 **aarch64 numeric tier: property and element loops, `Math.f`
 (2026-12-26)** (§2.1): the regions above take property reads and in-place
