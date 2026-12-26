@@ -1110,7 +1110,8 @@ impl JitProto {
     #[must_use]
     pub fn runtime_warm(&self) -> Vec<Option<crate::ic::WarmEntry>> {
         let Some(s) = self.sites.as_ref() else {
-            return Vec::new();
+            // (The aarch64 baseline body keeps its sites apart.)
+            return self.a64_runtime_warm();
         };
         let n = s
             .tier_up

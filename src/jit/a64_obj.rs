@@ -760,4 +760,7 @@ fn emit_commit(a: &mut A64Assembler, l: &Layout) {
     a.ldr_w(2, 14, i64::from(p.off_epoch));
     a.add_imm(2, 2, 1);
     a.str_w(2, 14, i64::from(p.off_epoch));
+    // (The words naming an object of a known layout, which this one may
+    // be: `a64_recv::Plan::prove_shapes`.)
+    a.emit_add_clears();
 }

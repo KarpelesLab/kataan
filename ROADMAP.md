@@ -5960,6 +5960,35 @@ What is left:
   matcher (`vm_iter_step`, `jit_helper_iter_next`,
   `realm_builtin_iter_step`, `HiddenLayout::peek`: ~800), not a native call.
 
+**aarch64 compiled-in layouts, shape-proved receiver ways (2026-12-27)**
+(§2.1): property reads and in-place writes on aarch64 compile in the
+layout their site settled on while interpreted (`a64_generic::Baked`,
+x86-64's `Baked`: the primary layout `poly::choose` picks from the warm
+memo, its shape kept alive by the body): a receiver of that shape word
+has its slot at a fixed place, with no read of the cache, no slot-count
+check and no inline/spill branch; any other receiver takes the cache as
+before, and every site's cache starts seeded with its memo. A
+receiver-cache way whose sites all compile in one layout
+(`a64_recv::Plan::prove_shapes`, x86-64's `recv_cache::shape_ways`) holds
+only objects of it — each site fills it only past the shape compare, and
+every inline add empties it (`A64Assembler::clear_after_adds`, run by
+`a64_obj`'s commit) — so a hit there is the key compare and the load. An
+aarch64 body now also reports its sites' memos (`JitProto::
+a64_runtime_warm`, x86-64's `tierup::site_memo`: a compiled-in layout as
+settled): the interpreter's caches went out with the activation that
+compiled it, so a caller inlining an aarch64-compiled callee had no warm
+memo for any of the callee's sites. `KATAAN_JIT_A64BAKE=0` turns the
+compiled-in layouts off; `KATAAN_JIT_A64MAP=<file>` appends each aarch64
+body's code address and op offsets (a profiling aid). Per iteration (qemu,
+collector excluded, against ca9959b2): method_calls' loop 752 → 670,
+richards_like's scheduler step 21,092 → 19,104. New fixture `baked.cjs`
+(receivers of other layouts swapped in mid-loop, adds to an object a way
+holds between its reads through another name, near-spill and far slots,
+frozen, sealed and non-extensible receivers, a property turned into an
+accessor, deleted and redefined mid-loop, dictionary-mode receivers,
+inlined methods on receivers of two layouts, collections during the
+loops, a throw from an inlined body and its stack).
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored

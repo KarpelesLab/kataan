@@ -184,6 +184,9 @@ pub(crate) struct A64Assembler {
     /// The inlined activation the code emitted now runs in, made concrete
     /// before every call (see [`PreCall`]).
     pre_call: Option<PreCall>,
+    /// Frame words emptied after every inline property add
+    /// ([`clear_after_adds`](Self::clear_after_adds)).
+    clear_after_add: Vec<i64>,
 }
 
 impl A64Assembler {
@@ -200,6 +203,26 @@ impl A64Assembler {
         match disp {
             Some(d) => self.clear_after_call.push(d),
             None => self.clear_after_call.clear(),
+        }
+    }
+
+    /// From now on, [`emit_add_clears`](Self::emit_add_clears) empties the
+    /// frame word at `[fp + disp]` (too): a word naming an object of a
+    /// known layout, which an inline add (of that object, maybe) changes;
+    /// `None` stops emptying any.
+    pub(crate) fn clear_after_adds(&mut self, disp: Option<i64>) {
+        match disp {
+            Some(d) => self.clear_after_add.push(d),
+            None => self.clear_after_add.clear(),
+        }
+    }
+
+    /// `str xzr, [fp, #disp]` for each word of
+    /// [`clear_after_adds`](Self::clear_after_adds): emitted by every
+    /// inline property add once it changed an object's shape.
+    pub(crate) fn emit_add_clears(&mut self) {
+        for d in self.clear_after_add.clone() {
+            self.str(ZR, FP, d);
         }
     }
 

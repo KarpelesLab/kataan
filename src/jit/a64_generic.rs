@@ -434,6 +434,33 @@ pub(crate) struct Sites {
     /// value, or that a constructor's fields initializer does nothing, at a
     /// prototype epoch.
     pub idents: Vec<core::cell::UnsafeCell<super::CallSite>>,
+    /// Per op: the layout a property read or in-place write compiles in
+    /// ([`Baked`], from the interpreter's warm memo of the site: [`Sites::bake`];
+    /// none by default).
+    pub baked: Vec<Option<Baked>>,
+    /// Per op: the layout of [`Self::baked`] itself (keeping its shape
+    /// alive while the code that compares with its address is), which the
+    /// body reports as settled to a recompile or an inlining caller
+    /// ([`super::JitProto::a64_runtime_warm`]).
+    pub bake_memo: Vec<Option<(alloc::rc::Rc<crate::shape::Shape>, u32)>>,
+}
+
+/// A property site's layout compiled into its code (x86-64's `Baked`): a
+/// receiver whose shape word is `shape` has the site's key as a data
+/// property in slot `slot`, a fact of that immutable shape (which
+/// [`Sites::shapes`] keeps alive, so no other shape takes its address while
+/// the code compares with it). Any other receiver takes the site's cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Baked {
+    pub shape: u64,
+    pub slot: u32,
+}
+
+/// Whether property sites compile in the layouts their warm memos settled on
+/// ([`Baked`]; `KATAAN_JIT_A64BAKE=0` turns it off; read once per process).
+pub(super) fn bake_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64BAKE").is_none_or(|v| v != "0"))
 }
 
 impl Sites {
@@ -568,7 +595,145 @@ impl Sites {
                 .collect(),
             methods,
             tier: super::a64_tierup::TierUp::for_ops(ops),
+            baked: alloc::vec![None; ops.len()],
+            bake_memo: alloc::vec![None; ops.len()],
         }
+    }
+
+    /// Starts the property sites of `ops` from the interpreter's memos of
+    /// them (`warm`, by pc: the inline caches seeded, as x86-64's are) and
+    /// compiles in the layout a read or an in-place write settled on
+    /// ([`Baked`], as x86-64's `poly::choose` picks its primary layout: a
+    /// stable monomorphic memo, or the most used of a polymorphic one's).
+    pub(crate) fn bake(&mut self, ops: &[Op], warm: &[Option<crate::ic::WarmEntry>]) {
+        let on = bake_enabled();
+        let mut k = 0;
+        for (pc, op) in ops.iter().enumerate() {
+            if !cache_op(op) {
+                continue;
+            }
+            k += 1;
+            let (key, write) = match op {
+                Op::GetProp { key, .. } | Op::GetMethod { key, .. } => (key, false),
+                Op::SetProp { key, .. } | Op::SetPropStrict { key, .. } => (key, true),
+                _ => continue,
+            };
+            let (Some(Some(w)), Some(cache)) = (warm.get(pc), self.caches.get_mut(k - 1)) else {
+                continue;
+            };
+            // (A layout's keys and slots never change: the memo is checked
+            // against the shape itself.)
+            if w.shape.lookup(key) != Some(w.slot) {
+                continue;
+            }
+            cache.get_mut().seed(w);
+            if !on {
+                continue;
+            }
+            let legacy = w.is_stable() && !(write && (w.by_add || w.shape.is_wrapper()));
+            let (primary, _) = super::poly::choose(w, key, write, legacy);
+            if let Some((shape, slot)) = primary
+                && shape.lookup(key) == Some(slot)
+                && !shape.is_wrapper()
+                && !shape.has_brand(crate::shape::brand_bit(crate::shape::BRAND_KEYS[1]))
+                && let (Some(b), Some(m)) = (self.baked.get_mut(pc), self.bake_memo.get_mut(pc))
+            {
+                *b = Some(Baked {
+                    shape: super::props::shape_word(&shape),
+                    slot,
+                });
+                *m = Some((shape, slot));
+            }
+        }
+    }
+
+    /// What property op `pc`'s site learned (its cache `c`), as a warm memo
+    /// for a recompile or a caller inlining the body (x86-64's
+    /// `tierup::site_memo`): the cache's memo when it settled, else a
+    /// compiled-in layout as settled (its compare, not the cache, counts
+    /// its hits), else what the cache holds.
+    fn memo_of(
+        &self,
+        pc: usize,
+        c: &core::cell::UnsafeCell<crate::ic::PropertyCache>,
+    ) -> Option<crate::ic::WarmEntry> {
+        use crate::ic::{Seen, WarmEntry};
+        // SAFETY: a read of the site's cache while the body is suspended in
+        // a call or not running (single-threaded: nothing writes it now).
+        #[allow(unsafe_code)]
+        let w = unsafe { (*c.get()).warm_entry() };
+        match (w, self.bake_memo.get(pc).cloned().flatten()) {
+            (Some(w), _) if w.is_stable() => Some(w),
+            (w, Some((shape, slot))) => {
+                let mut others: Vec<Seen> = Vec::new();
+                if let Some(w) = &w
+                    && !alloc::rc::Rc::ptr_eq(&w.shape, &shape)
+                {
+                    others.push(Seen {
+                        shape: alloc::rc::Rc::clone(&w.shape),
+                        slot: w.slot,
+                        hits: w.tally,
+                        by_add: w.by_add,
+                    });
+                    others.extend(w.others.iter().cloned());
+                }
+                Some(WarmEntry {
+                    shape,
+                    slot,
+                    hits: BAKED_HITS,
+                    misses: 0,
+                    by_add: false,
+                    tally: BAKED_HITS,
+                    others,
+                    evictions: w.map_or(0, |w| w.evictions),
+                })
+            }
+            (w, None) => w,
+        }
+    }
+}
+
+/// The hits a compiled-in layout reports as its memo's ([`Sites::memo_of`]).
+const BAKED_HITS: u32 = 1 << 16;
+
+impl super::JitProto {
+    /// `JitProto::runtime_warm` of an aarch64 baseline body (whose sites are
+    /// [`Sites`]): its own property sites' memos ([`Sites::memo_of`]), by
+    /// the function's own pc (an inlined body's sites left out). The
+    /// interpreter's caches went out with the activation that compiled the
+    /// body, so this is what a caller inlining it, or its recompilation,
+    /// starts from.
+    #[must_use]
+    pub(crate) fn a64_runtime_warm(&self) -> Vec<Option<crate::ic::WarmEntry>> {
+        let (Some(a), Some(ops)) = (self.a64.as_ref(), self.bytecode.as_deref()) else {
+            return Vec::new();
+        };
+        let mut out: Vec<Option<crate::ic::WarmEntry>> = Vec::new();
+        let mut k = 0;
+        for (pc, op) in ops.iter().enumerate() {
+            if !cache_op(op) {
+                continue;
+            }
+            k += 1;
+            let own = self.orig_pc(pc);
+            let Some(c) = a.caches.get(k - 1).filter(|_| own != usize::MAX) else {
+                continue;
+            };
+            if !matches!(
+                op,
+                Op::GetProp { .. }
+                    | Op::GetMethod { .. }
+                    | Op::SetProp { .. }
+                    | Op::SetPropStrict { .. }
+            ) {
+                continue;
+            }
+            if out.len() <= own {
+                out.resize(own + 1, None);
+            }
+            out[own] = a.memo_of(pc, c);
+        }
+        out
     }
 }
 
@@ -909,11 +1074,20 @@ pub(crate) fn compile_with(
     // Then the receiver cache's ways (`a64_recv`), each key emptied
     // likewise.
     let rc_base = fi_base + super::a64_forin::Memo::BYTES as i32 * n_forin as i32;
-    let rc = if super::a64_recv::enabled() {
+    let mut rc = if super::a64_recv::enabled() {
         super::a64_recv::plan(ops, entries, i64::from(rc_base))
     } else {
         super::a64_recv::Plan::default()
     };
+    // (The ways whose sites all compile in one layout, emptied after every
+    // inline add: `a64_recv::Plan::prove_shapes`.)
+    let shape_ways = rc.prove_shapes(ops, &|pc| {
+        sites.baked.get(pc).copied().flatten().map(|b| b.shape)
+    });
+    for &k in &shape_ways {
+        a.clear_after_adds(Some(k));
+    }
+    let rc = rc;
     let rc_keys: Vec<i64> = (0..rc.ways)
         .map(|w| i64::from(rc_base) + 16 * w as i64)
         .collect();
@@ -1509,18 +1683,44 @@ pub(crate) fn compile_with(
     // else to `miss`. `x14` = its arena slot. Clobbers `x10..x13`. (With
     // `shape_miss` other than `miss`: an object of another shape, walked
     // and past the store's guards, goes there, its shape word in `x10`.)
+    // `x15` = the address of slot `slot` of the object whose arena slot is
+    // `x14`, a slot its shape (compared by the caller) has: inline, or in
+    // its `extra` part's near spill or far array (as long as the shape
+    // requires). Clobbers nothing else.
+    let fixed_slot = |a: &mut A64Assembler, slot: u32| {
+        let k = i64::from(slot);
+        if k < INLINE {
+            a.add_imm(15, 14, i64::from(l.off_inline) + 8 * k);
+        } else if k < FAR_FROM {
+            a.ldr(15, 14, i64::from(l.off_extra));
+            a.add_imm(15, 15, i64::from(l.extra_near) + 8 * (k - INLINE));
+        } else {
+            a.ldr(15, 14, i64::from(l.off_extra));
+            a.ldr(15, 15, i64::from(l.extra_rare));
+            a.ldr(15, 15, i64::from(l.rare_far_ptr));
+            a.add_imm(15, 15, 8 * (k - FAR_FROM));
+        }
+    };
+    // (With `baked`, a receiver of the site's compiled-in layout first: its
+    // slot at a fixed place, with no read of the cache.)
     let prop_slot_at = |a: &mut A64Assembler,
                         cache: u64,
                         store: bool,
                         (miss, shape_miss): (Label, Label),
-                        way: Option<super::a64_recv::Site>| {
+                        way: Option<super::a64_recv::Site>,
+                        baked: Option<Baked>| {
         let spill = a.new_label();
         let far = a.new_label();
         let have = a.new_label();
-        // (The walk and the object family's checks, or a way of the
-        // receiver cache that holds them: `a64_recv`.)
-        super::a64_recv::emit(a, way, &mut |a: &mut A64Assembler| {
-            walk(a, miss);
+        let store_ok = |a: &mut A64Assembler| {
+            if store {
+                a.ldrb(10, 14, i64::from(l.off_jit_flags));
+                a.mov_imm(11, u64::from(l.no_inline_store));
+                a.tst(10, 11);
+                a.b_cond(Cond::Ne, miss);
+            }
+        };
+        let family = |a: &mut A64Assembler, exotic: bool| {
             a.ldrb(10, 14, i64::from(l.off_cell_tag));
             a.cmp_imm(10, i64::from(l.cell_object_disc));
             a.b_cond(Cond::Ne, miss);
@@ -1529,24 +1729,72 @@ pub(crate) fn compile_with(
                 a.cmp_imm(10, i64::from(l.obj_shaped_disc));
                 a.b_cond(Cond::Ne, miss);
             }
-            if store && way.is_none() {
-                return;
+            if exotic {
+                a.ldrb(10, 14, i64::from(l.off_jit_flags));
+                a.tbnz(
+                    10,
+                    crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
+                    miss,
+                );
             }
-            a.ldrb(10, 14, i64::from(l.off_jit_flags));
-            a.tbnz(
-                10,
-                crate::object::JIT_FLAG_EXOTIC.trailing_zeros() as u8,
-                miss,
-            );
-        });
-        if store {
-            a.ldrb(10, 14, i64::from(l.off_jit_flags));
-            a.mov_imm(11, u64::from(l.no_inline_store));
-            a.tst(10, 11);
-            a.b_cond(Cond::Ne, miss);
+        };
+        // (A way of the receiver cache whose sites all compile in this
+        // layout holds only objects of it, `a64_recv::Site::shape`: its hit
+        // needs no compare, and a walk fills it only past the compare.)
+        let shaped = way.zip(baked).filter(|(w, b)| w.shape == Some(b.shape));
+        if let Some((w, b)) = shaped {
+            let walk_l = a.new_label();
+            let proved = a.new_label();
+            let cached = a.new_label();
+            if w.check {
+                a.ldr(10, FP, w.key);
+                a.mvn(11, 9);
+                a.cmp(10, 11);
+                a.b_cond(Cond::Ne, walk_l);
+                a.ldr(14, FP, w.key + 8);
+                a.b(proved);
+            }
+            a.bind(walk_l);
+            walk(a, miss);
+            family(a, true);
+            a.ldr(10, 14, i64::from(l.off_shape));
+            a.mov_wide(11, b.shape);
+            a.cmp(10, 11);
+            a.b_cond(Cond::Ne, cached);
+            if w.fill {
+                a.mvn(11, 9);
+                a.str(11, FP, w.key);
+                a.str(14, FP, w.key + 8);
+            }
+            a.bind(proved);
+            store_ok(a);
+            fixed_slot(a, b.slot);
+            a.b(have);
+            a.bind(cached);
+            store_ok(a);
+        } else {
+            // (The walk and the object family's checks, or a way of the
+            // receiver cache that holds them: `a64_recv`.)
+            super::a64_recv::emit(a, way, &mut |a: &mut A64Assembler| {
+                walk(a, miss);
+                family(a, !(store && way.is_none()));
+            });
+            store_ok(a);
+            if let Some(b) = baked {
+                // (Its brands are the shape's: `Sites::bake` takes no
+                // wrapper.)
+                let cached = a.new_label();
+                a.ldr(10, 14, i64::from(l.off_shape));
+                a.mov_wide(11, b.shape);
+                a.cmp(10, 11);
+                a.b_cond(Cond::Ne, cached);
+                fixed_slot(a, b.slot);
+                a.b(have);
+                a.bind(cached);
+            }
         }
         a.ldr(10, 14, i64::from(l.off_shape));
-        a.mov_imm(11, cache);
+        a.mov_wide(11, cache);
         a.ldr(12, 11, i64::from(l.cache_shape_off));
         a.cmp(10, 12);
         a.b_cond(Cond::Ne, shape_miss);
@@ -1581,8 +1829,9 @@ pub(crate) fn compile_with(
                      cache: u64,
                      store: bool,
                      miss: Label,
-                     way: Option<super::a64_recv::Site>| {
-        prop_slot_at(a, cache, store, (miss, miss), way);
+                     way: Option<super::a64_recv::Site>,
+                     baked: Option<Baked>| {
+        prop_slot_at(a, cache, store, (miss, miss), way, baked);
     };
     // With `x14` the arena slot of the receiver the walk found and `x1`
     // the bits of an integral Number index below the length of
@@ -1923,8 +2172,15 @@ pub(crate) fn compile_with(
     let inl_stubs: Vec<Label> = inl.map_or_else(Vec::new, |p| {
         p.guards.iter().map(|_| a.new_label()).collect()
     });
+    let mapping = op_map_path().is_some();
+    if mapping {
+        OP_MAP.with(|m| m.borrow_mut().clear());
+    }
     for (pc, op) in ops.iter().enumerate() {
         a.bind(labels[pc]);
+        if mapping {
+            OP_MAP.with(|m| m.borrow_mut().push(a.pos()));
+        }
         // (Inside an inlined body, every call first makes its activation
         // concrete: `a64_inline`. A numeric region's own code at an inlined
         // loop's header, its back-edge poll's call, too.)
@@ -2471,7 +2727,8 @@ pub(crate) fn compile_with(
                     miss
                 };
                 a.ldr(9, REGS, slot(obj));
-                prop_slot(&mut a, cache, false, ways, rc.site(pc));
+                let baked = sites.baked.get(pc).copied().flatten();
+                prop_slot(&mut a, cache, false, ways, rc.site(pc), baked);
                 a.ldr(0, 15, 0);
                 a.b(got);
                 if let Some(ms) = read_site {
@@ -2618,7 +2875,8 @@ pub(crate) fn compile_with(
                         super::a64_obj::emit_add(&mut a, l, (ms, true), (done, regular));
                         a.bind(regular);
                     }
-                    prop_slot_at(&mut a, cache, true, (miss, shape_miss), rc.site(pc));
+                    let baked = sites.baked.get(pc).copied().flatten();
+                    prop_slot_at(&mut a, cache, true, (miss, shape_miss), rc.site(pc), baked);
                     a.and(11, 8, QNAN_R);
                     a.cmp(11, QNAN_R);
                     a.b_cond(Cond::Ne, number);
@@ -2668,7 +2926,8 @@ pub(crate) fn compile_with(
                     a.b_cond(Cond::Eq, miss);
                     a.mov(8, 9);
                     a.ldr(9, REGS, slot(obj));
-                    prop_slot(&mut a, cache, true, miss, rc.site(pc));
+                    let baked = sites.baked.get(pc).copied().flatten();
+                    prop_slot(&mut a, cache, true, miss, rc.site(pc), baked);
                     a.str(8, 15, 0);
                     a.b(done);
                 }
@@ -5390,23 +5649,31 @@ impl super::JitProto {
     pub(crate) fn compile_a64_baseline(
         proto: &crate::nbvm::FnProto,
         helpers: &super::GenericHelpers,
+        warm: &[Option<crate::ic::WarmEntry>],
         plain: &dyn Fn(u32) -> bool,
     ) -> Option<Self> {
-        Self::compile_a64_body(proto, helpers, plain, None)
+        Self::compile_a64_body(proto, helpers, plain, None, warm)
     }
 
     /// [`compile_a64_baseline`](Self::compile_a64_baseline), of the
     /// function's bytecode with calls inlined (`spliced`, see
-    /// `a64_inline`) when given.
+    /// `a64_inline`) when given. `warm` is the interpreter's memos of the
+    /// function's property sites, by its own pc (a spliced body has its
+    /// own, by its pc).
     pub(crate) fn compile_a64_body(
         proto: &crate::nbvm::FnProto,
         helpers: &super::GenericHelpers,
         plain: &dyn Fn(u32) -> bool,
         spliced: Option<super::a64_inline::Spliced>,
+        warm: &[Option<crate::ic::WarmEntry>],
     ) -> Option<Self> {
         // The body's own copy of the bytecode: the code points into it.
+        let mut spliced_warm = Vec::new();
         let (bytecode, n_regs, inl, pc_map) = match spliced {
-            Some(s) => (s.ops, s.n_regs, Some(s.plan), Some(s.pc_map)),
+            Some(s) => {
+                spliced_warm = s.warm;
+                (s.ops, s.n_regs, Some(s.plan), Some(s.pc_map))
+            }
             None => {
                 if !eligible(&proto.ops, proto.is_async, proto.is_generator) {
                     return None;
@@ -5565,6 +5832,7 @@ impl super::JitProto {
             )),
         };
         let mut sites = alloc::boxed::Box::new(Sites::for_ops(&bytecode));
+        sites.bake(&bytecode, if inl.is_some() { &spliced_warm } else { warm });
         sites.forin = super::a64_forin::plan(&bytecode, n_regs);
         let addrs = super::a64_numtier::SiteAddrs::of(&sites);
         sites.num = super::a64_numtier::plan(&bytecode, n_regs, &entries, &addrs);
@@ -5584,6 +5852,7 @@ impl super::JitProto {
             inl.as_ref(),
         )?;
         let func = super::JitFunction::from_code(&code)?;
+        write_op_map(func.code_ptr(), code.len(), proto, &bytecode);
         Some(Self {
             func,
             n_params: proto.n_params,
@@ -5609,6 +5878,43 @@ impl super::JitProto {
             gen_resume: Vec::new(),
             a64: Some(sites),
         })
+    }
+}
+
+/// `KATAAN_JIT_A64MAP`'s file, if set (read once per process): each
+/// compiled body's code address and its ops' offsets, appended, for a
+/// profiler that maps hot code to the ops it lowers. A debugging aid, never
+/// consulted for a compile decision.
+fn op_map_path() -> Option<&'static std::ffi::OsString> {
+    static P: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::env::var_os("KATAAN_JIT_A64MAP"))
+        .as_ref()
+}
+
+std::thread_local! {
+    /// The op offsets of the body being compiled ([`op_map_path`]).
+    static OP_MAP: core::cell::RefCell<Vec<usize>> = const { core::cell::RefCell::new(Vec::new()) };
+}
+
+/// Appends the op offsets [`compile_with`] noted to [`op_map_path`]'s file
+/// (`B <code address> <length> <function name>`, then `O <pc> <offset>
+/// <op>` per op), if set. (A failed write only loses the map.)
+fn write_op_map(at: usize, len: usize, proto: &crate::nbvm::FnProto, ops: &[Op]) {
+    use std::io::Write;
+    let Some(path) = op_map_path() else {
+        return;
+    };
+    let offs = OP_MAP.with(|m| core::mem::take(&mut *m.borrow_mut()));
+    let mut out = alloc::format!("B {at:x} {len} {}\n", proto.name);
+    for (pc, (off, op)) in offs.iter().zip(ops).enumerate() {
+        out.push_str(&alloc::format!("O {pc} {off:x} {op:?}\n"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = f.write_all(out.as_bytes());
     }
 }
 

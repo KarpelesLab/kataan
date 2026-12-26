@@ -32,12 +32,14 @@
 //! filled by an element site a `Cell::Array` without side-table state, and
 //! a site only reads the ways of its own family.
 //!
+//! A way whose sites all compile in one layout ([`Plan::prove_shapes`], as
+//! x86-64's `recv_cache::shape_ways`) skips the shape compare too.
+//!
 //! What x86-64's has on top (not here): ways that survive a call when the
-//! arena did not move (`recv_cache::survivors`), ways whose sites all
-//! compile in one layout and so skip the shape compare
-//! (`recv_cache::shape_ways`), the stride prediction of a walk register
-//! (`recv_cache::walk_regs`), the speculative loops' `known` sites, and the
-//! ways of binding cells, truthiness tests and inlined calls' guards.
+//! arena did not move (`recv_cache::survivors`), the stride prediction of a
+//! walk register (`recv_cache::walk_regs`), the speculative loops' `known`
+//! sites, and the ways of binding cells, truthiness tests and inlined
+//! calls' guards.
 
 use super::a64::{A64Assembler, Cond, FP};
 use crate::nbvm::{Op, Reg};
@@ -76,6 +78,10 @@ pub(super) struct Site {
     pub(super) check: bool,
     /// Record the walked receiver in the way (a later site checks it).
     pub(super) fill: bool,
+    /// The layout every site of its way compiles in, if they all compile
+    /// in the same one ([`Plan::prove_shapes`]): the way then only ever
+    /// holds an object of that layout, so a hit needs no compare.
+    pub(super) shape: Option<u64>,
 }
 
 /// A body's plan: how many ways it uses and each op's site.
@@ -89,6 +95,60 @@ impl Plan {
     /// Op `pc`'s site, if it uses the cache.
     pub(super) fn site(&self, pc: usize) -> Option<Site> {
         self.sites.get(pc).copied().flatten()
+    }
+
+    /// Marks the ways whose sites (of `ops`) all compile in one layout
+    /// (`baked(pc)`: the shape word op `pc`'s code compares its receiver
+    /// with, x86-64's `recv_cache::shape_ways`), each site's
+    /// [`Site::shape`]. Such a way only ever holds an object of that
+    /// layout:
+    ///
+    /// - each of its sites fills it only once the receiver's shape compared
+    ///   equal (`a64_generic`'s `prop_slot_at`);
+    /// - an object's shape changes only in Rust code (behind a call, which
+    ///   empties every way) or in an inline add (`a64_obj`'s commit, after
+    ///   which the emitter empties every such way: the add may be to an
+    ///   object such a way holds, `A64Assembler::clear_after_adds`).
+    ///
+    /// So a hit on it, at a site compiling in that layout, needs no shape
+    /// compare. Returns the ways' key words (`fp`-relative).
+    pub(super) fn prove_shapes(
+        &mut self,
+        ops: &[Op],
+        baked: &dyn Fn(usize) -> Option<u64>,
+    ) -> Vec<i64> {
+        // Per key: `None` no site yet, `Some(None)` mixed, `Some(Some(s))`.
+        let mut per: Vec<(i64, Option<Option<u64>>)> = Vec::new();
+        for (pc, site) in self.sites.iter().enumerate() {
+            let Some(s) = site else { continue };
+            let b = match ops.get(pc).and_then(site_recv) {
+                Some((_, Family::Obj)) => baked(pc),
+                _ => None,
+            };
+            let at = match per.iter().position(|e| e.0 == s.key) {
+                Some(i) => i,
+                None => {
+                    per.push((s.key, None));
+                    per.len() - 1
+                }
+            };
+            per[at].1 = match (per[at].1, b) {
+                (None, b) => Some(b),
+                (Some(Some(x)), Some(b)) if x == b => Some(Some(x)),
+                _ => Some(None),
+            };
+        }
+        for s in self.sites.iter_mut().flatten() {
+            s.shape = per
+                .iter()
+                .find(|e| e.0 == s.key)
+                .and_then(|e| e.1)
+                .flatten();
+        }
+        per.iter()
+            .filter(|e| matches!(e.1, Some(Some(_))))
+            .map(|e| e.0)
+            .collect()
     }
 }
 
@@ -308,6 +368,7 @@ pub(super) fn plan(ops: &[Op], entries: &[usize], base: i64) -> Plan {
                 key: base + 16 * way as i64,
                 check: check[pc],
                 fill: check[pc] || needed[pc],
+                shape: None,
             })
         })
         .collect();
@@ -375,6 +436,7 @@ mod tests {
                 key: 64,
                 check: false,
                 fill: true,
+                shape: None,
             })
         );
         assert_eq!(
@@ -383,6 +445,7 @@ mod tests {
                 key: 64,
                 check: true,
                 fill: true,
+                shape: None,
             })
         );
     }
@@ -419,6 +482,7 @@ mod tests {
                 key: 64,
                 check: true,
                 fill: true,
+                shape: None,
             })
         );
         assert_eq!(
@@ -427,6 +491,7 @@ mod tests {
                 key: 64,
                 check: true,
                 fill: true,
+                shape: None,
             })
         );
     }

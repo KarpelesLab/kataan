@@ -1423,6 +1423,8 @@ pub(crate) struct Spliced {
     pub n_regs: usize,
     pub plan: Plan,
     pub pc_map: alloc::boxed::Box<super::PcMap>,
+    /// The warm memos of its property sites, by its pc (`inline::Expanded`).
+    pub warm: Vec<Option<crate::ic::WarmEntry>>,
 }
 
 impl super::JitProto {
@@ -1438,11 +1440,11 @@ impl super::JitProto {
     ) -> Option<Self> {
         if enabled()
             && let Some(s) = spliced(proto, warm, pick)
-            && let Some(j) = Self::compile_a64_body(proto, helpers, plain, Some(s))
+            && let Some(j) = Self::compile_a64_body(proto, helpers, plain, Some(s), warm)
         {
             return Some(j);
         }
-        Self::compile_a64_baseline(proto, helpers, plain)
+        Self::compile_a64_baseline(proto, helpers, warm, plain)
     }
 }
 
@@ -1633,5 +1635,6 @@ fn spliced<'a>(
         n_regs: e.n_regs,
         plan,
         pc_map: alloc::boxed::Box::new((e.new_of, e.orig_of, e.src_of)),
+        warm: e.warm,
     })
 }

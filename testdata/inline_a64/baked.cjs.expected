@@ -1,0 +1,19 @@
+warm 12000 12000
+other layout 30000 51000
+mixed 400 300 400
+swapped 285000
+adds between 16010572
+grown 4759500
+writes [ 2999, 3000 ]
+locked threw TypeError
+locked [ 2999, 3000 ]
+locked [ 2999, 3000 ]
+mutated 44500
+dictionary 126000
+methods 98000
+collected 37512500
+TypeError Cannot read properties of undefined (reading 'x')
+TypeError: Cannot read properties of undefined (reading 'x')
+    at R.get (baked.cjs:138:64)
+    at throwing (baked.cjs:147:14)
+throwing 73453

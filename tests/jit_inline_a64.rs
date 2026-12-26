@@ -25,7 +25,9 @@
 //! calls whose callee a site's identity memos remember (`callmemo.cjs`),
 //! inlined calls on receivers made afresh each iteration (`layouts.cjs`),
 //! and loops recompiled once their cold call sites settle
-//! (`recompile.cjs`). Every fixture runs interpreted
+//! (`recompile.cjs`), and property sites compiled in with the layouts
+//! they settled on while interpreted, with the receiver-cache ways that
+//! prove them (`baked.cjs`). Every fixture runs interpreted
 //! (`KATAAN_JIT=0`), with the default tiering, and with every function
 //! compiled on its first call (`KATAAN_JIT=eager`), which must all print
 //! Node's output.
@@ -209,6 +211,11 @@ fn fresh_receivers_match_node() {
 #[test]
 fn recompiled_loops_match_node() {
     check("recompile.cjs");
+}
+
+#[test]
+fn compiled_in_layouts_match_node() {
+    check("baked.cjs");
 }
 
 /// A loop whose call sites had no callee when its body was compiled (the
