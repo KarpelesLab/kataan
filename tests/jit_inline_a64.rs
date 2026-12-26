@@ -130,6 +130,7 @@ fn hot_callers_inline() {
         ("callers.cjs", &["gen", "af"][..]),
         ("getters.cjs", &["rd", "wr"][..]),
         ("closures.cjs", &["run6"][..]),
+        ("newtarget.cjs", &["run", "protos"][..]),
     ] {
         let (_, stderr, code) = run(name, "1", &[("KATAAN_JIT_LOG", "1")]);
         assert_eq!(code, Some(0), "{name}: {stderr}");

@@ -1814,7 +1814,15 @@ pub(crate) fn compile_with(
                             .unwrap_or(usize::MAX);
                         sites.accessors.get(k)?.0.get() as u64
                     }
-                    super::a64_inline::Src::Reg(_) => 0,
+                    super::a64_inline::Src::Reg(_) | super::a64_inline::Src::Construct(_) => 0,
+                };
+                // (A construct's: its op's call site, by op order.)
+                let ctor = match g.src {
+                    super::a64_inline::Src::Construct(_) => {
+                        let k = ops.get(..g.call)?.iter().filter(|o| call_op(o)).count();
+                        Some((sites.calls.get(k)?.get() as u64, h.construct_info))
+                    }
+                    _ => None,
                 };
                 // (Fused with the test right after it, which only it
                 // reaches: `dst` is then read by no code.)
@@ -1832,6 +1840,7 @@ pub(crate) fn compile_with(
                     g,
                     (dst, key, caps, n_caps),
                     (ms, p.max_argc, inl_proofs.get(gi).copied().flatten()),
+                    ctor,
                     s,
                     &walks,
                     (hit, miss, fused),

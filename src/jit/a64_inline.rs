@@ -16,7 +16,9 @@
 //! **The guard** identifies the callee as the call op's own sequence would
 //! — a register's value, a method through the call op's chain cache, an
 //! inherited accessor through the entries the property op's slow path
-//! records (`MethodSite::fill_get` / `fill_set`) —
+//! records (`MethodSite::fill_get` / `fill_set`), the function whose body a
+//! `new` runs as the site's `jit_construct_info` reports it (which also
+//! makes the `this` the construct starts with) —
 //! as the VM closure of the inlined function (its key, `function id |
 //! capture count << 32`), and checks the native call sequence's limits
 //! (the depths, one realm, the native stack, this window on the register
@@ -24,7 +26,8 @@
 //! callee value in a frame word, its captures loaded into the inlined
 //! body's registers, `dst` `true`. Anything else is `false`, nothing else
 //! changed: the call op after the guard's ways makes the call. The guard
-//! makes no call.
+//! makes no call (but a `new`'s, to its leaf, before the activation is
+//! pending: as the construct's own sequence, before its header).
 //!
 //! **Materialization.** A pending activation lacks only what the call
 //! sequence would have pushed — its native-call header on the register
@@ -49,10 +52,11 @@
 //!
 //! Which sites a body inlines here ([`site_ok`], [`callee_ok`]): method
 //! calls, calls of a value, of a method read before their arguments and of
-//! a computed key's, and property reads and writes of inherited getters
-//! and setters, of a callee whose body makes no call of its own, at one
-//! level (no inlined callee's own call sites inlined in turn). Every other
-//! site keeps its call. `KATAAN_JIT_A64INL=0` turns inlining off here.
+//! a computed key's, property reads and writes of inherited getters and
+//! setters, and `new` of a base constructor, of a callee whose body makes
+//! no call of its own, at one level (no inlined callee's own call sites
+//! inlined in turn). Every other site keeps its call. `KATAAN_JIT_A64INL=0`
+//! turns inlining off here.
 
 // Only an aarch64 build runs this (the emitter is built and tested
 // everywhere).
@@ -75,8 +79,10 @@ pub(super) fn enabled() -> bool {
 /// Whether a call site of this kind gets its callee inlined here: a method
 /// call, a call of a value, a call of a method read before its arguments
 /// or of a computed key's (`recv[key](…)`, which `inline::expand` splits
-/// into the element read and the call of what it read), and a property
-/// read or write that calls an inherited getter or setter.
+/// into the element read and the call of what it read), a property read
+/// or write that calls an inherited getter or setter, and `new` of a base
+/// constructor (not a derived class's, whose `super(…)` this backend does
+/// not inline).
 #[must_use]
 pub(super) fn site_ok(op: &Op) -> bool {
     matches!(
@@ -88,6 +94,7 @@ pub(super) fn site_ok(op: &Op) -> bool {
             | Op::GetProp { .. }
             | Op::SetProp { .. }
             | Op::SetPropStrict { .. }
+            | Op::Construct { .. }
     )
 }
 
@@ -121,9 +128,10 @@ pub(super) fn filter<'a>(
     if !site_ok(op) {
         return Vec::new();
     }
+    let construct = matches!(op, Op::Construct { .. });
     cands
         .into_iter()
-        .filter(|c| callee_ok(c.proto))
+        .filter(|c| callee_ok(c.proto) && !(construct && c.proto.derived))
         .map(|mut c| {
             c.nested = Vec::new();
             c
@@ -145,6 +153,10 @@ pub(crate) enum Src {
     /// `Sites::accessors` entry, which its slow path fills): the receiver
     /// register.
     Accessor(Reg),
+    /// `new` of the constructor register's value (also its `new.target`):
+    /// the site's `jit_construct_info` reports the function whose body
+    /// runs and makes the `this` the construct starts with.
+    Construct(Reg),
 }
 
 /// One inlined call's guard (an `Op::InlineGuard` of the body).
@@ -245,6 +257,7 @@ impl Plan {
                 {
                     Src::Accessor(callee)
                 }
+                Op::Construct { ctor, .. } if *ctor == callee => Src::Construct(callee),
                 _ => return None,
             };
             let g = u32::try_from(guards.len()).ok()?;
@@ -290,6 +303,8 @@ impl Plan {
                 let bytes = match g.src {
                     Src::Reg(_) => 16,
                     Src::Method(..) | Src::Accessor(_) => 32,
+                    // (Its `this` is made each time.)
+                    Src::Construct(_) => return None,
                 };
                 if !g.in_loop || n == MAX_PROOFS || at + bytes > base + budget || !proofs_enabled()
                 {
@@ -398,8 +413,9 @@ pub(crate) struct Walks<'a> {
 
 /// Emits guard `g` (`Op::InlineGuard { dst, key, caps, n_caps, .. }`): see
 /// the module docs. `ms` is the call op's method site for a
-/// [`Src::Method`] guard, the accessor site for a [`Src::Accessor`] one;
-/// `room` the argument count whose header room it
+/// [`Src::Method`] guard, the accessor site for a [`Src::Accessor`] one,
+/// and for a [`Src::Construct`] one `ctor` the construct op's call site and
+/// `jit_construct_info`; `room` the argument count whose header room it
 /// checks; `proof` its proof words, if it keeps one. On a hit, `dst` =
 /// `true` and to `hit` (the inlined body); else `dst` = `false` and to
 /// `miss` (the call). With `fused` (the test of `dst` right after the
@@ -412,6 +428,7 @@ pub(crate) fn emit_guard(
     g: &Guard,
     (dst, key, caps, n_caps): (Reg, u64, Reg, u16),
     (ms, room, proof): (u64, usize, Option<Proof>),
+    ctor: Option<(u64, u64)>,
     s: &Slots,
     walks: &Walks<'_>,
     (hit, miss, fused): (Label, Label, bool),
@@ -424,7 +441,7 @@ pub(crate) fn emit_guard(
     if let Some(p) = proof {
         let full = a.new_label();
         let r = match g.src {
-            Src::Reg(c) | Src::Method(c, _) | Src::Accessor(c) => c,
+            Src::Reg(c) | Src::Method(c, _) | Src::Accessor(c) | Src::Construct(c) => c,
         };
         a.ldr(9, REGS, slot(r));
         a.mvn(10, 9);
@@ -466,8 +483,29 @@ pub(crate) fn emit_guard(
             a.bind(got);
             a.mov(8, 15);
         }
+        Src::Construct(_) => {}
     }
-    // 2. The VM closure of `key`'s function: x12 = its captures.
+    // 2. The VM closure of `key`'s function: x12 = its captures. (A
+    //    construct: the function whose body the site's construct info
+    //    reports, with its captures, and the `this` it made, in x13.)
+    let identified = a.new_label();
+    if let (Src::Construct(c), Some((site, info))) = (g.src, ctor) {
+        a.sub_imm(SP, SP, 16);
+        a.mov(0, CTX);
+        a.ldr(1, REGS, slot(c));
+        a.mov(2, 1);
+        a.mov_sp(3, SP);
+        a.mov_wide(4, site);
+        a.call_abs(info);
+        a.ldr(13, SP, 0);
+        a.add_imm(SP, SP, 16);
+        a.mov_wide(11, key);
+        a.cmp(0, 11);
+        a.b_cond(Cond::Ne, fail);
+        a.mov(12, 1);
+        a.ldr(9, REGS, slot(c));
+        a.b(identified);
+    }
     let caps_heap = a.new_label();
     let have_caps = a.new_label();
     a.mov_imm(10, NanBox::handle(0).to_bits());
@@ -499,6 +537,7 @@ pub(crate) fn emit_guard(
     a.mov_wide(11, key);
     a.cmp(10, 11);
     a.b_cond(Cond::Ne, fail);
+    a.bind(identified);
     // 3. The call sequence's limits: a nested call under both depth
     //    limits, no realm being built, the native stack above its limit,
     //    this window on the register stack and room for the header.
@@ -532,7 +571,7 @@ pub(crate) fn emit_guard(
     // (Proved from here until the next call.)
     if let Some(p) = proof {
         let r = match g.src {
-            Src::Reg(c) | Src::Method(c, _) | Src::Accessor(c) => c,
+            Src::Reg(c) | Src::Method(c, _) | Src::Accessor(c) | Src::Construct(c) => c,
         };
         if let Src::Method(..) | Src::Accessor(_) = g.src {
             a.str(8, FP, p.holder);
@@ -547,9 +586,15 @@ pub(crate) fn emit_guard(
     //    inlined body's registers.
     a.bind(proven);
     a.str(9, FP, s.callee);
-    for i in 0..n_caps {
+    // (A construct's last one is its `this`.)
+    let construct = matches!(g.src, Src::Construct(_));
+    let n_loaded = n_caps - u16::from(construct);
+    for i in 0..n_loaded {
         a.ldr(10, 12, 8 * i64::from(i));
         a.str(10, REGS, slot(caps + i));
+    }
+    if construct {
+        a.str(13, REGS, slot(caps + n_loaded));
     }
     if !fused {
         a.mov_imm(10, NanBox::boolean(true).to_bits());
@@ -655,9 +700,20 @@ pub(crate) fn emit_stub(a: &mut A64Assembler, l: &Layout, g: &Guard, s: &Slots, 
     a.ldr(12, CTX, i64::from(l.realm));
     a.ldr(11, 12, i64::from(l.vm_mark));
     a.str(11, 10, 16);
-    a.mov_imm(11, g.args.len() as u64);
-    a.str(11, 10, 24);
-    a.mov_imm(11, NanBox::undefined().to_bits());
+    // (A construct's count carries its mark, and `new.target` follows: the
+    // constructor.)
+    match g.src {
+        Src::Construct(c) => {
+            a.mov_imm(11, g.args.len() as u64 | super::call_seq::HDR_CONSTRUCT);
+            a.str(11, 10, 24);
+            a.ldr(11, REGS, slot(c));
+        }
+        _ => {
+            a.mov_imm(11, g.args.len() as u64);
+            a.str(11, 10, 24);
+            a.mov_imm(11, NanBox::undefined().to_bits());
+        }
+    }
     a.str(11, 10, 32);
     for (i, &r) in g.args.iter().enumerate() {
         a.ldr(11, REGS, slot(r));
