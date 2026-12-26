@@ -6,13 +6,20 @@
 //!
 //! # Regions
 //!
-//! A region is an innermost loop `head..=end` (`end` the unconditional
-//! back-edge `Jump` to `head`) whose ops are all ones this module emits
+//! A region is a loop `head..=end` (`end` the unconditional back-edge
+//! `Jump` to `head`) whose ops are all ones this module emits
 //! ([`region_op`]): constants, moves, arithmetic, `%`, the bitwise operators
-//! and shifts, the comparisons, `!`, branches and global binding reads and
-//! writes through their sites' caches. No branch enters it but at its
-//! header, no catch entry or other entry point lies inside it, and nothing
-//! inside it branches backward but its back-edge.
+//! and shifts, the comparisons, `!`, branches, global binding reads and
+//! writes through their sites' caches, property and element reads and
+//! writes, `Math.f(…)` and a `for (… of …)` step over a plain array. No
+//! branch enters it but at its header, no catch entry or other entry point
+//! lies inside it, and nothing inside it branches backward but its
+//! back-edge and the back-edges of the loops it contains: a **loop nest**
+//! is one region ([`candidates`]), whose inner loops ([`Inner`]) poll at
+//! their back-edges as the region does and have an entry of their own at
+//! their headers, which the baseline takes after a leave inside them (its
+//! own back-edge of that loop), after a leave before them (falling into
+//! the header) and on an on-stack replacement there.
 //!
 //! Its code is emitted at the header, before the baseline's own code for
 //! that op, so every way into the loop (falling in, the baseline's own
@@ -35,7 +42,9 @@
 //! # Types
 //!
 //! The region's register types are the function's (`numeric::infer`, the
-//! JavaScript semantics of each op) narrowed by what the entry checks:
+//! JavaScript semantics of each op) narrowed by what the region's fast
+//! paths write (an arithmetic op computes only over Numbers, any other
+//! operand a leave, so its result is a Number) and by what the entry checks:
 //! every register live at the header that some arithmetic op of the region
 //! reads and every write in the region keeps a Number (a loop counter that
 //! started as a parameter, a bound read once) is checked to be a Number on
@@ -59,6 +68,18 @@
 //! ([`Region::defs`]: a temporary not written yet is dead there), each
 //! stored as its `NanBox` (a NaN as the canonical one). Every other
 //! register stays in the register file, as in the baseline.
+//!
+//! # Objects and arrays
+//!
+//! No op of a region changes an object's layout, an array or a cache, so
+//! what a walk of a receiver finds holds until the region is left: a
+//! receiver no op of the region writes is walked on every entry into it,
+//! its sites' slot addresses kept in native frame words ([`Region::inv`]),
+//! as are the length and elements of an array it does not write or reads
+//! from a global binding it does not write ([`Region::arrays`]); one an
+//! inner loop does not write, on every entry into that loop
+//! ([`Inner::inv`]). Any other receiver is walked once per straight stretch
+//! of the body.
 
 // Only an aarch64 build runs this tier (the emitter is built and tested
 // everywhere).
@@ -266,6 +287,53 @@ pub(crate) struct Region {
     /// The registers not live at the header whose every write in the region
     /// is one Number constant: `(register, its bits)`.
     konsts: Vec<(u16, u64)>,
+    /// A loop nest's inner loops, by header (empty for an innermost loop).
+    loops: Vec<Inner>,
+    /// The **invariant arrays**: where each is found, the first of the two
+    /// frame words its length and the address of its elements are kept in,
+    /// and the inner loop (an index into [`Region::loops`]) on every entry
+    /// into which it is walked, if not the region's.
+    arrays: Vec<(ArrSrc, i64, Option<usize>)>,
+    /// Per region pc: for an element read, `.length` or array step on an
+    /// invariant array, its index in [`Region::arrays`].
+    arr_at: Vec<Option<usize>>,
+    /// Per region pc: a `LoadGlobal` left out, its register only read by
+    /// the hoisted array op after it.
+    sunk: Vec<bool>,
+}
+
+/// Where an invariant array is found ([`Region::arrays`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ArrSrc {
+    /// In a register.
+    Reg(u16),
+    /// In a global binding.
+    Global(alloc::string::String),
+}
+
+/// An inner loop of a nest ([`Region::loops`]): its back-edge polls as the
+/// region's does, and the baseline enters the region at its header (the
+/// baseline's own back-edge of it after a leave inside it, falling into it
+/// after a leave before it, an on-stack replacement there) through an entry
+/// of its own ([`Emitter::run_inner`]).
+#[derive(Debug)]
+struct Inner {
+    head: usize,
+    end: usize,
+    /// The registers that entry checks to be Numbers (live at the header,
+    /// assumed Numbers there by the region, not proven so).
+    checks: Vec<u16>,
+    /// Whether there is that entry at all (no register live at the header
+    /// is assumed of a narrower type that is no Number).
+    entry: bool,
+    /// The registers live at the header (the promoted ones that entry
+    /// loads).
+    live: Vec<u16>,
+    /// The loop's own invariant receivers ([`Region::inv`]'s, for registers
+    /// the region writes but this loop does not): walked on every entry
+    /// into it, falling into its header in the region or entering there
+    /// from the baseline.
+    inv: Vec<(u16, Vec<usize>)>,
 }
 
 /// The numeric tier's plan for one body: its regions, and a leave counter
@@ -274,6 +342,11 @@ pub(crate) struct Region {
 pub(crate) struct Plan {
     regions: Vec<Region>,
     leaves: Vec<core::cell::UnsafeCell<u64>>,
+    /// While a body is emitted: per inner loop header of a region emitted
+    /// so far, `(header, the region's label past that loop's entry walks,
+    /// the baseline's own code for the header past its entry)`
+    /// ([`Emitter::run_inner`]).
+    inner: core::cell::RefCell<Vec<(usize, Label, Label)>>,
 }
 
 #[cfg(test)]
@@ -320,6 +393,21 @@ fn region_op(op: &Op) -> bool {
         | Op::Throw { .. } => true,
         // `Math.f(…)` of the functions computed in place (`math_of`).
         Op::CallMethod { key, args, .. } => math_of(key, args.len()).is_some(),
+        // A `for (… of …)` step, by index over a plain array (its cursor
+        // and array in a pair of registers: `nbvm::iter_fast`).
+        Op::IterNext {
+            dst,
+            done,
+            iter,
+            next,
+        } => {
+            usize::from(*next) == usize::from(*iter) + 1
+                && dst != done
+                && dst != iter
+                && dst != next
+                && done != iter
+                && done != next
+        }
         Op::ValueBin { op, .. } => (VB_BIT_AND..=VB_USHR).contains(op),
         Op::Compare { op, .. } => *op <= 3,
         // (Not a mirrored global `var`'s write, nor a strict one that
@@ -409,6 +497,9 @@ fn reads(op: &Op) -> Regs {
             v.extend_from_slice(args);
             regs_of(&v)
         }
+        Op::IterNext {
+            done, iter, next, ..
+        } => regs_of(&[*done, *iter, *next]),
         _ => num_reads(op),
     }
 }
@@ -439,6 +530,38 @@ fn written(op: &Op) -> Option<u16> {
         | Op::ArrayLen { dst, .. }
         | Op::CallMethod { dst, .. } => Some(dst),
         _ => None,
+    }
+}
+
+/// Every register `op` writes: [`written`]'s, and an array step's
+/// (`IterNext`) `done` and cursor besides its value.
+fn writes(op: &Op) -> Regs {
+    match *op {
+        Op::IterNext {
+            dst, done, iter, ..
+        } => regs_of(&[dst, done, iter]),
+        _ => written(op).map_or(([0; 6], 0), |d| regs_of(&[d])),
+    }
+}
+
+/// Whether `op` writes register `r` (a folded-away op writes nothing).
+fn writes_reg(op: &Op, r: u16) -> bool {
+    let (ws, k) = writes(op);
+    !is_nop(op) && ws[..k].contains(&r)
+}
+
+/// The registers of a by-index array step (`IterNext`): its value, its
+/// `done` flag, its cursor and its array, which the region keeps in the
+/// register file.
+fn step_regs(op: &Op) -> Regs {
+    match *op {
+        Op::IterNext {
+            dst,
+            done,
+            iter,
+            next,
+        } => regs_of(&[dst, done, iter, next]),
+        _ => ([0; 6], 0),
     }
 }
 
@@ -559,44 +682,8 @@ pub(crate) fn plan(ops: &[Op], n_regs: usize, entries: &[usize], addrs: &SiteAdd
             _ => None,
         })
         .collect();
-    // The candidate loops.
-    let mut cands: Vec<(usize, usize)> = Vec::new();
-    for (end, op) in ops.iter().enumerate() {
-        let Op::Jump { target: head } = *op else {
-            continue;
-        };
-        if head > end || end - head + 1 > MAX_OPS || (end - head + 1) * n_regs > MAX_TYPES {
-            continue;
-        }
-        let body = head..=end;
-        let ok = body.clone().all(|pc| {
-            let op = &ops[pc];
-            region_op(op)
-                // (Forward only, the back-edge aside.)
-                && target(op).is_none_or(|t| pc == end || (t > pc && t <= n))
-        }) && !catches.iter().any(|c| body.contains(c))
-            && !entries.iter().any(|&e| e > head && e <= end)
-            // No branch from outside into the body past the header.
-            && !ops.iter().enumerate().any(|(pc, o)| {
-                !body.contains(&pc)
-                    && match o {
-                        Op::Jump { target }
-                        | Op::JumpIfFalse { target, .. }
-                        | Op::PushHandler { target, .. } => *target > head && *target <= end,
-                        _ => false,
-                    }
-            });
-        if ok {
-            cands.push((head, end));
-        } else if log_enabled() {
-            let bad: Vec<&Op> = body
-                .clone()
-                .map(|pc| &ops[pc])
-                .filter(|o| !region_op(o))
-                .collect();
-            std::eprintln!("[a64num] loop {head}..={end}: not a region: {bad:?}");
-        }
-    }
+    // The candidate loops, each with its inner loops (a nest's).
+    let cands = candidates(ops, n_regs, entries, &catches);
     if cands.is_empty() {
         return out;
     }
@@ -639,7 +726,12 @@ pub(crate) fn plan(ops: &[Op], n_regs: usize, entries: &[usize], addrs: &SiteAdd
             *x = true;
         }
     }
-    for (head, end) in cands {
+    // Outermost first: a loop inside a region is part of it.
+    let mut taken: Vec<(usize, usize)> = Vec::new();
+    for (head, end, loops) in cands.into_iter().rev() {
+        if taken.iter().any(|&(h, e)| h <= end && head <= e) {
+            continue;
+        }
         let cx = Cx {
             ops,
             head,
@@ -648,8 +740,12 @@ pub(crate) fn plan(ops: &[Op], n_regs: usize, entries: &[usize], addrs: &SiteAdd
             types: &types,
             is_live: &is_live,
             landing: &landing,
+            loops: &loops,
         };
         let r = plan_region(&cx, &ps);
+        if r.is_some() {
+            taken.push((head, end));
+        }
         if log_enabled() {
             match &r {
                 Some(r) => std::eprintln!(
@@ -671,6 +767,88 @@ pub(crate) fn plan(ops: &[Op], n_regs: usize, entries: &[usize], addrs: &SiteAdd
             out.leaves.push(core::cell::UnsafeCell::new(0));
         }
     }
+    // (In pc order, as the emitter meets their headers.)
+    let mut order: Vec<usize> = (0..out.regions.len()).collect();
+    order.sort_by_key(|&k| out.regions[k].head);
+    let mut regions: Vec<Option<Region>> = out.regions.into_iter().map(Some).collect();
+    out.regions = order.iter().filter_map(|&k| regions[k].take()).collect();
+    out
+}
+
+/// A loop that may be a region ([`candidates`]): its header, its
+/// back-edge, its inner loops' headers and back-edges.
+type Cand = (usize, usize, Vec<(usize, usize)>);
+
+/// The loops of `ops` that may be regions, smallest first, each as
+/// `(header, back-edge, inner loops)`: every op one a region emits, no
+/// catch entry inside, no branch from outside into the body past the
+/// header, no entry point inside but an inner loop's header, and no
+/// backward branch inside but the back-edges of inner loops that may be
+/// regions themselves (a **loop nest**: its inner loops, at every depth,
+/// as `(header, back-edge)`).
+fn candidates(ops: &[Op], n_regs: usize, entries: &[usize], catches: &[usize]) -> Vec<Cand> {
+    let n = ops.len();
+    let mut backs: Vec<(usize, usize)> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(e, op)| match *op {
+            Op::Jump { target: h } if h <= e => Some((h, e)),
+            _ => None,
+        })
+        .collect();
+    backs.sort_by_key(|&(h, e)| (e - h, h));
+    let mut out: Vec<Cand> = Vec::new();
+    for &(head, end) in &backs {
+        if end - head + 1 > MAX_OPS || (end - head + 1) * n_regs > MAX_TYPES {
+            continue;
+        }
+        let body = head..=end;
+        let mut inner: Vec<(usize, usize)> = Vec::new();
+        let mut ok = body.clone().all(|pc| region_op(&ops[pc]));
+        for pc in body.clone() {
+            let Some(t) = target(&ops[pc]) else {
+                continue;
+            };
+            if pc == end || (t > pc && t <= n) {
+                continue;
+            }
+            // (Backward: an inner loop's back-edge, the loop a candidate.)
+            let nested = t > head
+                && matches!(ops[pc], Op::Jump { .. })
+                && out.iter().any(|&(h, e, _)| (h, e) == (t, pc));
+            if !nested {
+                ok = false;
+                break;
+            }
+            inner.push((t, pc));
+        }
+        ok = ok
+            && !catches.iter().any(|c| body.contains(c))
+            && !entries
+                .iter()
+                .any(|&e| e > head && e <= end && !inner.iter().any(|&(h, _)| h == e))
+            // No branch from outside into the body past the header.
+            && !ops.iter().enumerate().any(|(pc, o)| {
+                !body.contains(&pc)
+                    && match o {
+                        Op::Jump { target }
+                        | Op::JumpIfFalse { target, .. }
+                        | Op::PushHandler { target, .. } => *target > head && *target <= end,
+                        _ => false,
+                    }
+            });
+        if ok {
+            inner.sort_unstable();
+            out.push((head, end, inner));
+        } else if log_enabled() {
+            let bad: Vec<&Op> = body
+                .clone()
+                .map(|pc| &ops[pc])
+                .filter(|o| !region_op(o))
+                .collect();
+            std::eprintln!("[a64num] loop {head}..={end}: not a region: {bad:?}");
+        }
+    }
     out
 }
 
@@ -684,6 +862,16 @@ struct Cx<'a> {
     is_live: &'a dyn Fn(usize, u16) -> bool,
     /// Per pc: whether a branch lands there.
     landing: &'a [bool],
+    /// A nest's inner loops, as `(header, back-edge)`.
+    loops: &'a [(usize, usize)],
+}
+
+impl Cx<'_> {
+    /// Whether register `r` is live at the region's header or at an inner
+    /// loop's: its value there is carried around a loop.
+    fn carried(&self, r: u16) -> bool {
+        (self.is_live)(self.head, r) || self.loops.iter().any(|&(h, _)| (self.is_live)(h, r))
+    }
 }
 
 /// The types of the region's `body` (see [`Region::types`]) from `seed`
@@ -704,41 +892,51 @@ fn region_types(
     rows[..n_regs].copy_from_slice(seed);
     reached[0] = true;
     let mut s = alloc::vec![T_BOT; n_regs];
-    for pc in head..=end {
-        let i = pc - head;
-        if !reached[i] {
-            continue;
-        }
-        let op = &body[i];
-        s.copy_from_slice(&rows[i * n_regs..(i + 1) * n_regs]);
-        super::numeric::transfer(op, &mut s);
-        if let Some(dst) = written(op)
-            && !is_nop(op)
-            && num_out(pc)
-            && let Some(x) = s.get_mut(dst as usize)
-        {
-            *x = T_NUM;
-        }
-        outs[i * n_regs..(i + 1) * n_regs].copy_from_slice(&s);
-        if pc == end || exit_op(op) {
-            continue;
-        }
-        let succ: [usize; 2] = match *op {
-            Op::Jump { target } => [target, usize::MAX],
-            Op::JumpIfFalse { target, .. } => [pc + 1, target],
-            _ => [pc + 1, usize::MAX],
-        };
-        for t in succ {
-            if t > head && t <= end {
-                let j = t - head;
-                let row = &mut rows[j * n_regs..(j + 1) * n_regs];
-                if reached[j] {
-                    for (x, &c) in row.iter_mut().zip(&s) {
-                        *x |= c;
+    // In pc order (the body branches forward but for its inner loops'
+    // back-edges, after which it is gone over again until nothing grows).
+    let mut again = true;
+    while again {
+        again = false;
+        for pc in head..=end {
+            let i = pc - head;
+            if !reached[i] {
+                continue;
+            }
+            let op = &body[i];
+            s.copy_from_slice(&rows[i * n_regs..(i + 1) * n_regs]);
+            super::numeric::transfer(op, &mut s);
+            if let Some(dst) = written(op)
+                && !is_nop(op)
+                && num_out(pc)
+                && let Some(x) = s.get_mut(dst as usize)
+            {
+                *x = T_NUM;
+            }
+            outs[i * n_regs..(i + 1) * n_regs].copy_from_slice(&s);
+            if pc == end || exit_op(op) {
+                continue;
+            }
+            let succ: [usize; 2] = match *op {
+                Op::Jump { target } => [target, usize::MAX],
+                Op::JumpIfFalse { target, .. } => [pc + 1, target],
+                _ => [pc + 1, usize::MAX],
+            };
+            for t in succ {
+                if t > head && t <= end {
+                    let j = t - head;
+                    let row = &mut rows[j * n_regs..(j + 1) * n_regs];
+                    if reached[j] {
+                        let mut grew = false;
+                        for (x, &c) in row.iter_mut().zip(&s) {
+                            grew |= *x | c != *x;
+                            *x |= c;
+                        }
+                        again |= grew && t <= pc;
+                    } else {
+                        row.copy_from_slice(&s);
+                        reached[j] = true;
+                        again |= t <= pc;
                     }
-                } else {
-                    row.copy_from_slice(&s);
-                    reached[j] = true;
                 }
             }
         }
@@ -857,7 +1055,7 @@ fn fold(cx: &Cx, types: &[u8]) -> (Vec<Op>, Vec<usize>, Vec<usize>) {
                     }
                 }
                 Op::SetProp { key: k, .. } | Op::SetPropStrict { key: k, .. } if *k == key => break,
-                _ if written(op).is_some_and(|w| (w == dst || w == obj) && !is_nop(op)) => break,
+                _ if writes_reg(op, dst) || writes_reg(op, obj) => break,
                 _ if exit_op(op) => break,
                 _ => {}
             }
@@ -929,15 +1127,20 @@ fn int_regs(
     // (A constant is an operand as it is: it needs no register.)
     cand.retain(|&r| {
         (!is_live(head, r) || ty(head, r) == T_NUM)
+            && cx
+                .loops
+                .iter()
+                .all(|&(h, _)| !is_live(h, r) || ty(h, r) == T_NUM)
             && !excluded.contains(&r)
             && !konsts.iter().any(|&(k, _)| k == r)
     });
     loop {
         // Each candidate's bound (the largest magnitude it holds), from its
-        // writes in pc order; `None`: no integer after all.
+        // writes in pc order (one carried around a loop, the region's or
+        // an inner one's, an int32 there); `None`: no integer after all.
         let mut bound: Vec<(u16, u64)> = cand
             .iter()
-            .map(|&r| (r, if is_live(head, r) { I32 } else { 0 }))
+            .map(|&r| (r, if cx.carried(r) { I32 } else { 0 }))
             .collect();
         let mut bad: Vec<u16> = Vec::new();
         let mut wide: Vec<u16> = Vec::new();
@@ -987,7 +1190,7 @@ fn int_regs(
                 _ => None,
             };
             match made {
-                Some(v) if v <= 1 << 53 && (!is_live(head, d) || v <= I32) => {
+                Some(v) if v <= 1 << 53 && (!cx.carried(d) || v <= I32) => {
                     if let Some(e) = bound.iter_mut().find(|e| e.0 == d) {
                         e.1 = e.1.max(v);
                     }
@@ -998,7 +1201,7 @@ fn int_regs(
         // A carried integer's writes keep it an int32; one written by `*`
         // is read only by the bitwise operators.
         for &(r, v) in &bound {
-            if is_live(head, r) && v > I32 {
+            if cx.carried(r) && v > I32 {
                 bad.push(r);
             }
         }
@@ -1007,7 +1210,7 @@ fn int_regs(
                 let (rs, k) = reads(o);
                 !rs[..k].contains(&r) || matches!(o, Op::ValueBin { .. } | Op::BitNot { .. })
             });
-            if !only_bitwise || is_live(head, r) || is_live_out_of_body(cx, r) {
+            if !only_bitwise || cx.carried(r) || is_live_out_of_body(cx, r) {
                 bad.push(r);
             }
         }
@@ -1190,10 +1393,24 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
         for &r in &checks {
             seed[r as usize] = T_NUM;
         }
+        // (What an op's fast path writes: arithmetic only ever computes
+        // over Numbers, every other operand a leave.)
         let num_out = |pc: usize| match &ops[pc] {
             Op::LoadGlobal { name, .. } => num_names.contains(&name.as_str()),
             Op::GetProp { dst, .. } | Op::GetKey { dst, .. } => num_read[*dst as usize],
-            Op::ArrayLen { .. } | Op::CallMethod { .. } => true,
+            Op::ArrayLen { .. }
+            | Op::CallMethod { .. }
+            | Op::Add { .. }
+            | Op::AddValue { .. }
+            | Op::Sub { .. }
+            | Op::Mul { .. }
+            | Op::Div { .. }
+            | Op::Mod { .. }
+            | Op::ValueBin { .. }
+            | Op::BitNot { .. }
+            | Op::Neg { .. }
+            | Op::Step { .. }
+            | Op::ToNumeric { .. } => true,
             _ => false,
         };
         let (rows, outs) = region_types(cx, &body, &seed, &num_out);
@@ -1236,9 +1453,25 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
     };
     let ty = |pc: usize, r: u16| rows[(pc - head) * n_regs + r as usize];
     let ty_out = |pc: usize, r: u16| outs[(pc - head) * n_regs + r as usize];
+    // The registers of the array steps, kept in the register file; and
+    // those some op of the body writes.
+    let mut stepped: Vec<u16> = Vec::new();
+    let mut wrote = alloc::vec![false; n_regs];
+    for op in &body {
+        let (rs, k) = step_regs(op);
+        stepped.extend_from_slice(&rs[..k]);
+        if !is_nop(op) {
+            let (ws, k) = writes(op);
+            for &w in &ws[..k] {
+                if let Some(x) = wrote.get_mut(w as usize) {
+                    *x = true;
+                }
+            }
+        }
+    }
     // The constant temporaries.
     let mut konsts: Vec<(u16, u64)> = Vec::new();
-    let mut not_konst: Vec<u16> = Vec::new();
+    let mut not_konst: Vec<u16> = stepped.clone();
     for op in &body {
         let Some(d) = written(op) else {
             continue;
@@ -1290,7 +1523,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
         }
     }
     // The integer values ([`int_regs`]), kept in general registers.
-    let mut excluded: Vec<u16> = Vec::new();
+    let mut excluded: Vec<u16> = stepped.clone();
     let interval = |r: u16, konst: bool| {
         if is_live(head, r) || konst {
             (head, end)
@@ -1345,7 +1578,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
                 start: s,
                 end: e,
                 carried: is_live(head, r),
-                dirty: body.iter().any(|o| written(o) == Some(r) && !is_nop(o)),
+                dirty: wrote[r as usize],
                 konst: None,
                 int: true,
             });
@@ -1355,14 +1588,23 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
     let mut cands: Vec<(Home, u32, usize, usize)> = Vec::new();
     for r in 0..n_regs as u16 {
         let m = mentions[r as usize];
-        if m == 0 || !writes_num[r as usize] || promos.iter().any(|p| p.home == Home::Reg(r)) {
+        if m == 0
+            || !writes_num[r as usize]
+            || stepped.contains(&r)
+            || promos.iter().any(|p| p.home == Home::Reg(r))
+        {
             continue;
         }
         let carried = is_live(head, r);
-        if carried && ty(head, r) != T_NUM {
+        if carried && ty(head, r) != T_NUM
+            || cx
+                .loops
+                .iter()
+                .any(|&(h, _)| is_live(h, r) && ty(h, r) != T_NUM)
+        {
             continue;
         }
-        let written_here = body.iter().any(|o| written(o) == Some(r) && !is_nop(o));
+        let written_here = wrote[r as usize];
         if !written_here && !carried {
             continue;
         }
@@ -1389,7 +1631,7 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
             Home::Reg(r) => {
                 let r = *r;
                 let konst = konsts.iter().find(|&&(k, _)| k == r).map(|&(_, b)| b);
-                let dirty = body.iter().any(|o| written(o) == Some(r) && !is_nop(o));
+                let dirty = wrote[r as usize];
                 (is_live(head, r), dirty, konst)
             }
             Home::Global(name) => {
@@ -1517,9 +1759,9 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
             };
             let ms = ps.methods[pc]?;
             let mut from: Option<&str> = None;
-            let mut ok = !is_live(head, *recv);
+            let mut ok = !cx.carried(*recv);
             for op in &body {
-                if written(op) == Some(*recv) && !is_nop(op) {
+                if writes_reg(op, *recv) {
                     match op {
                         Op::LoadGlobal { name, .. } if from.is_none_or(|f| f == name) => {
                             from = Some(name);
@@ -1543,10 +1785,20 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
         })
         .collect();
     let lands: Vec<bool> = body_pcs.clone().map(lands).collect();
-    // The invariant receivers and their sites' frame words.
+    // The invariant receivers and their sites' frame words: a register no
+    // op of the region writes, live at its header (walked on every entry
+    // into the region), else one no op of an inner loop writes, live at
+    // that loop's header (walked on every entry into that loop: the
+    // outermost such loop around the site).
     let mut inv: Vec<(u16, Vec<usize>)> = Vec::new();
+    let mut inner_inv: Vec<Vec<(u16, Vec<usize>)>> = alloc::vec![Vec::new(); cx.loops.len()];
     let mut site_word: Vec<Option<i64>> = alloc::vec![None; len];
     let mut words = 0i64;
+    let unwritten = |r: u16, from: usize, to: usize| {
+        !body[from - head..=to - head]
+            .iter()
+            .any(|o| writes_reg(o, r))
+    };
     for (i, op) in body.iter().enumerate() {
         let obj = match op {
             Op::GetProp { obj, .. } | Op::SetProp { obj, .. } | Op::SetPropStrict { obj, .. } => {
@@ -1554,18 +1806,150 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
             }
             _ => continue,
         };
-        let written_here = body.iter().any(|o| written(o) == Some(obj) && !is_nop(o));
+        let pc = head + i;
         let promoted = promos.iter().any(|p| p.home == Home::Reg(obj));
-        if written_here || promoted || !is_live(head, obj) || words >= MAX_SITE_WORDS {
+        if promoted || stepped.contains(&obj) || words >= MAX_SITE_WORDS {
             continue;
         }
-        match inv.iter_mut().find(|(r, _)| *r == obj) {
-            Some((_, sites)) => sites.push(head + i),
-            None => inv.push((obj, alloc::vec![head + i])),
+        let list = if unwritten(obj, head, end) && is_live(head, obj) {
+            &mut inv
+        } else if let Some(k) = cx
+            .loops
+            .iter()
+            .position(|&(h, e)| h <= pc && pc <= e && unwritten(obj, h, e) && is_live(h, obj))
+        {
+            &mut inner_inv[k]
+        } else {
+            continue;
+        };
+        match list.iter_mut().find(|(r, _)| *r == obj) {
+            Some((_, sites)) => sites.push(pc),
+            None => list.push((obj, alloc::vec![pc])),
         }
         site_word[i] = Some(8 * words);
         words += 1;
     }
+    // The invariant arrays: what an element read, a `.length` or an array
+    // step reads its array from is a register no op of the region writes,
+    // live at its header, or one that only reads of a global binding the
+    // region does not write fill (read on every path to the op: not
+    // carried); else a register no op of an inner loop writes, live at its
+    // header. Each is walked, checked to be a plain array and its length
+    // and elements kept in two frame words on every entry into the region
+    // (into that inner loop): no op of a region changes an array.
+    let mut arrays: Vec<(ArrSrc, i64, Option<usize>)> = Vec::new();
+    let mut arr_at: Vec<Option<usize>> = alloc::vec![None; len];
+    let stored = |name: &str| {
+        body.iter()
+            .any(|o| matches!(o, Op::StoreGlobal { name: m, .. } if m == name))
+    };
+    for (i, op) in body.iter().enumerate() {
+        let r = match *op {
+            Op::GetKey { obj, key, .. } if obj != key => obj,
+            Op::ArrayLen { arr, .. } => arr,
+            Op::IterNext { next, .. } => next,
+            _ => continue,
+        };
+        let pc = head + i;
+        if promos.iter().any(|p| p.home == Home::Reg(r)) || words + 2 > MAX_SITE_WORDS {
+            continue;
+        }
+        let mut from: Option<&str> = None;
+        let mut by_loads = !cx.carried(r);
+        for o in &body {
+            if writes_reg(o, r) {
+                match o {
+                    Op::LoadGlobal { name, .. } if from.is_none_or(|f| f == name) => {
+                        from = Some(name);
+                    }
+                    _ => by_loads = false,
+                }
+            }
+        }
+        let global = from.filter(|&b| by_loads && !stored(b) && !num_names.contains(&b));
+        let src = if unwritten(r, head, end) && is_live(head, r) {
+            (ArrSrc::Reg(r), None)
+        } else if let Some(b) = global {
+            (ArrSrc::Global(b.into()), None)
+        } else if let Some(k) = cx
+            .loops
+            .iter()
+            .position(|&(h, e)| h <= pc && pc <= e && unwritten(r, h, e) && is_live(h, r))
+        {
+            (ArrSrc::Reg(r), Some(k))
+        } else {
+            continue;
+        };
+        let x = match arrays
+            .iter()
+            .position(|(s, _, l)| (s, l) == (&src.0, &src.1))
+        {
+            Some(x) => x,
+            None => {
+                arrays.push((src.0, 8 * words, src.1));
+                words += 2;
+                arrays.len() - 1
+            }
+        };
+        arr_at[i] = Some(x);
+    }
+    // A `LoadGlobal` whose register only the hoisted array op right after
+    // it reads is left out (**sunk**): a leave of that op runs the load
+    // first.
+    let mut sunk = alloc::vec![false; len];
+    for i in 0..len.saturating_sub(1) {
+        let (pc, Op::LoadGlobal { dst, .. }) = (head + i, &body[i]) else {
+            continue;
+        };
+        let reads_it = match body[i + 1] {
+            Op::GetKey { obj, key, .. } => obj == *dst && key != *dst,
+            Op::ArrayLen { arr, .. } => arr == *dst,
+            _ => false,
+        };
+        if reads_it
+            && arr_at[i + 1].is_some()
+            && !lands[i + 1]
+            && !is_live(pc + 2, *dst)
+            && !promos.iter().any(|p| p.home == Home::Reg(*dst))
+            && !spec[i]
+        {
+            sunk[i] = true;
+            leave_at[i + 1] = leave_at[i];
+        }
+    }
+    // The inner loops' entries from the baseline: the registers live at
+    // the header whose type the region assumes there is not what the
+    // function's analysis proves are checked to be Numbers (a type the
+    // region assumes narrower, other than a Number, makes no entry).
+    let loops: Vec<Inner> = cx
+        .loops
+        .iter()
+        .zip(inner_inv)
+        .map(|(&(h, e), inv)| {
+            let live: Vec<u16> = (0..n_regs as u16).filter(|&r| is_live(h, r)).collect();
+            let mut checks: Vec<u16> = Vec::new();
+            let mut entry = true;
+            for &r in &live {
+                let (want, have) = (ty(h, r), types.get(h, r));
+                if want & have == have {
+                    continue;
+                }
+                if want == T_NUM {
+                    checks.push(r);
+                } else {
+                    entry = false;
+                }
+            }
+            Inner {
+                head: h,
+                end: e,
+                checks,
+                entry,
+                live,
+                inv,
+            }
+        })
+        .collect();
     // The callee-saved registers integers take: their values in the frame
     // words after the sites'.
     let mut saves: Vec<(Reg, i64)> = Vec::new();
@@ -1597,6 +1981,10 @@ fn plan_region(cx: &Cx, ps: &PcSites) -> Option<Region> {
         frame,
         spec,
         konsts,
+        loops,
+        arrays,
+        arr_at,
+        sunk,
     })
 }
 
@@ -1641,28 +2029,42 @@ struct Exit {
 type ExitKind = (Mask, Option<u16>, bool);
 
 /// Emits the region of `plan` whose header is `pc`, if any (at the
-/// baseline's label for `pc`, before its own code for that op).
+/// baseline's label for `pc`, before its own code for that op), or the
+/// entry at `pc` of a region whose inner loop's header it is.
 pub(crate) fn emit(a: &mut A64Assembler, plan: &Plan, pc: usize, env: &Env) {
-    let Some(k) = plan.regions.iter().position(|r| r.head == pc) else {
+    if let Some(k) = plan.regions.iter().position(|r| r.head == pc) {
+        let r = &plan.regions[k];
+        let rl: Vec<Label> = (r.head..=r.end).map(|_| a.new_label()).collect();
+        // Its inner loops' entries, emitted at their headers later on.
+        let mut inner = plan.inner.borrow_mut();
+        inner.retain(|x| x.0 < r.head || x.0 > r.end);
+        for l in &r.loops {
+            inner.push((l.head, rl[l.head - r.head], a.new_label()));
+        }
+        let ibase = inner
+            .iter()
+            .filter(|x| x.0 > r.head && x.0 <= r.end)
+            .map(|x| (x.0, x.2))
+            .collect();
+        drop(inner);
+        let mut e = Emitter::new(a, plan, k, env, rl, ibase);
+        e.run(a);
+        return;
+    }
+    let found = plan.inner.borrow().iter().find(|x| x.0 == pc).copied();
+    let Some((_, into, base)) = found else {
         return;
     };
-    let r = &plan.regions[k];
-    let leaves = plan.leaves[k].get() as u64;
-    let mut e = Emitter {
-        r,
-        env,
-        leaves,
-        entry: a.new_label(),
-        top: a.new_label(),
-        base: a.new_label(),
-        fail_entry: a.new_label(),
-        fail_frame: a.new_label(),
-        rl: (r.head..=r.end).map(|_| a.new_label()).collect(),
-        exits: Vec::new(),
-        recv: Vec::new(),
-        recv_next: 0,
+    let Some(k) = plan
+        .regions
+        .iter()
+        .position(|r| r.head < pc && pc <= r.end && r.loops.iter().any(|l| l.head == pc))
+    else {
+        return;
     };
-    e.run(a);
+    let mut e = Emitter::new(a, plan, k, env, Vec::new(), alloc::vec![(pc, base)]);
+    e.base = base;
+    e.run_inner(a, pc, into);
 }
 
 /// One region's emission.
@@ -1683,6 +2085,13 @@ struct Emitter<'a> {
     fail_frame: Label,
     /// The region's label of each of its ops.
     rl: Vec<Label>,
+    /// Per inner loop header: the baseline's own code for it, past the
+    /// region's entry there (where an exit to that op goes).
+    ibase: Vec<(usize, Label)>,
+    /// Per region pc of an inner loop's header with receivers of its own
+    /// ([`Inner::inv`]): where falling into it walks them, before its
+    /// label in [`Emitter::rl`] (which its back-edge takes).
+    fill: Vec<Option<Label>>,
     exits: Vec<Exit>,
     /// The receivers walked since the last place a branch lands, as
     /// `(register, k)`: its arena slot in `x{2k}`, its shape in `x{2k+1}`
@@ -1691,6 +2100,49 @@ struct Emitter<'a> {
     recv: Vec<(u16, u8)>,
     /// The next pair to reuse once all four are taken.
     recv_next: u8,
+}
+
+impl<'a> Emitter<'a> {
+    /// The emitter of region `k` of `plan`, with its ops' labels `rl` and
+    /// its inner headers' baseline labels `ibase`.
+    fn new(
+        a: &mut A64Assembler,
+        plan: &'a Plan,
+        k: usize,
+        env: &'a Env<'a>,
+        rl: Vec<Label>,
+        ibase: Vec<(usize, Label)>,
+    ) -> Self {
+        let r = &plan.regions[k];
+        let fill = if rl.is_empty() {
+            Vec::new()
+        } else {
+            (r.head..=r.end)
+                .map(|pc| {
+                    let k = r.loops.iter().position(|l| l.head == pc)?;
+                    let walks =
+                        !r.loops[k].inv.is_empty() || r.arrays.iter().any(|x| x.2 == Some(k));
+                    walks.then(|| a.new_label())
+                })
+                .collect()
+        };
+        Emitter {
+            r,
+            env,
+            leaves: plan.leaves[k].get() as u64,
+            entry: a.new_label(),
+            top: a.new_label(),
+            base: a.new_label(),
+            fail_entry: a.new_label(),
+            fail_frame: a.new_label(),
+            rl,
+            ibase,
+            fill,
+            exits: Vec::new(),
+            recv: Vec::new(),
+            recv_next: 0,
+        }
+    }
 }
 
 /// Scratch FP registers.
@@ -1702,6 +2154,131 @@ impl Emitter<'_> {
     fn run(&mut self, a: &mut A64Assembler) {
         let r = self.r;
         a.bind(self.entry);
+        self.entry_code(a, r.head);
+        a.bind(self.top);
+        for pc in r.head..=r.end {
+            let i = pc - r.head;
+            if let Some(l) = self.fill.get(i).copied().flatten() {
+                // Falling into an inner loop: its own receivers walked.
+                a.bind(l);
+                self.recv.clear();
+                let leave = self.leave(a, pc);
+                if let Some(k) = r.loops.iter().position(|l| l.head == pc) {
+                    self.hoist(a, &r.loops[k].inv, leave);
+                    self.hoist_arrays(a, Some(k), leave);
+                }
+            }
+            a.bind(self.rl[i]);
+            if r.lands[i] {
+                self.recv.clear();
+            }
+            self.op(a, pc);
+            let (ws, k) = writes(&r.body[i]);
+            self.recv.retain(|&(o, _)| !ws[..k].contains(&o));
+        }
+        // The exits, out of line: those that flush alike share one flush,
+        // each going there with its target in `x17` (no code here
+        // touches it; a large displacement's address is made in `x16`).
+        let exits = core::mem::take(&mut self.exits);
+        let kind = |x: &Exit| -> ExitKind { (x.flush.clone(), x.store, x.leave) };
+        let mut shared: Vec<(ExitKind, Label)> = Vec::new();
+        for x in &exits {
+            let key = kind(x);
+            let n = exits.iter().filter(|y| kind(y) == key).count();
+            if n > 1 && !shared.iter().any(|(k, _)| *k == key) {
+                shared.push((key, a.new_label()));
+            }
+        }
+        for x in &exits {
+            let Some(&(_, s)) = shared.iter().find(|(k, _)| *k == kind(x)) else {
+                continue;
+            };
+            a.bind(x.label);
+            a.adr(17, self.to_label(x.to));
+            a.b(s);
+        }
+        for ((flush, store, leave), s) in &shared {
+            a.bind(*s);
+            if let Some(dst) = *store {
+                a.str(9, REGS, slot(dst));
+            }
+            self.flush(a, flush);
+            if *leave {
+                self.count_leave(a);
+            }
+            self.release(a);
+            a.br(17);
+        }
+        for x in &exits {
+            if shared.iter().any(|(k, _)| *k == kind(x)) {
+                continue;
+            }
+            a.bind(x.label);
+            if let Some(dst) = x.store {
+                a.str(9, REGS, slot(dst));
+            }
+            self.flush(a, &x.flush);
+            if x.leave {
+                self.count_leave(a);
+            }
+            self.release(a);
+            a.b(self.to_label(x.to));
+        }
+        self.failures(a);
+    }
+
+    /// The entry of an inner loop at its header `at` from the baseline
+    /// (see [`Inner`]): the region's entry checks and loads as there, then
+    /// into the region's code for that op (`into`, past the loop's own
+    /// walks, which the entry makes); its failure counted as a leave.
+    fn run_inner(&mut self, a: &mut A64Assembler, at: usize, into: Label) {
+        let r = self.r;
+        a.bind(self.entry);
+        if r.loops.iter().any(|l| l.head == at && l.entry) {
+            self.entry_code(a, at);
+            a.b(into);
+        } else {
+            a.b(self.base);
+        }
+        self.failures(a);
+    }
+
+    /// An entry whose check failed, counted as a leave; then the
+    /// baseline's own code for the op.
+    fn failures(&self, a: &mut A64Assembler) {
+        a.bind(self.fail_frame);
+        self.release(a);
+        a.bind(self.fail_entry);
+        self.count_leave(a);
+        a.bind(self.base);
+    }
+
+    /// Counts a leave (or a failed entry).
+    fn count_leave(&self, a: &mut A64Assembler) {
+        a.mov_wide(10, self.leaves);
+        a.ldr(11, 10, 0);
+        a.add_imm(11, 11, 1);
+        a.str(11, 10, 0);
+    }
+
+    /// Where an exit to op `to` goes: the baseline's code for it, past the
+    /// region's entry there when it has one.
+    fn to_label(&self, to: usize) -> Label {
+        if to == self.r.head {
+            return self.base;
+        }
+        match self.ibase.iter().find(|x| x.0 == to) {
+            Some(&(_, l)) => l,
+            None => self.env.labels[to],
+        }
+    }
+
+    /// The region's entry at op `at` (its header, or an inner loop's
+    /// [`Inner`]): what the region assumes checked and its values loaded,
+    /// else to the entry's failure.
+    fn entry_code(&mut self, a: &mut A64Assembler, at: usize) {
+        let r = self.r;
+        let inner = r.loops.iter().find(|l| l.head == at && at != r.head);
         // Off for good after too many leaves.
         a.mov_wide(10, self.leaves);
         a.ldr(11, 10, 0);
@@ -1742,7 +2319,7 @@ impl Emitter<'_> {
             }
         }
         // The entry checks.
-        for &c in &r.checks {
+        for &c in inner.map_or(&r.checks, |l| &l.checks) {
             a.ldr(9, REGS, slot(c));
             a.and(11, 9, QNAN_R);
             a.cmp(11, QNAN_R);
@@ -1765,15 +2342,33 @@ impl Emitter<'_> {
             a.ldr(9, 13, 0);
             self.math_hit(a, *ms, self.fail_entry);
         }
-        // The invariant receivers' sites.
+        // The invariant receivers' sites: the region's, and those of the
+        // inner loops entered here (from the outermost).
         if r.frame != 0 {
             a.sub_imm(SP, SP, r.frame);
             for &(x, off) in &r.saves {
                 a.str(x, SP, off);
             }
-            self.hoist_sites(a);
+            let fail = self.fail_frame;
+            self.hoist(a, &r.inv, fail);
+            self.hoist_arrays(a, None, fail);
+            if let Some(l) = inner {
+                for (k, o) in r.loops.iter().enumerate() {
+                    if o.head <= l.head && l.head <= o.end {
+                        self.hoist(a, &o.inv, fail);
+                        self.hoist_arrays(a, Some(k), fail);
+                    }
+                }
+            }
         }
-        // The promoted values.
+        // The promoted values (live at `at`).
+        let live = |reg: u16| match inner {
+            Some(l) => l.live.contains(&reg),
+            None => r
+                .promos
+                .iter()
+                .any(|p| p.home == Home::Reg(reg) && p.carried),
+        };
         for p in &r.promos {
             if p.int {
                 let Home::Reg(reg) = p.home else {
@@ -1782,7 +2377,7 @@ impl Emitter<'_> {
                 };
                 if let Some(v) = p.konst.and_then(int_of) {
                     a.mov_imm(p.d, v as u64);
-                } else if p.carried {
+                } else if live(reg) {
                     // An int32 (not `-0`), else the entry fails.
                     let ok = a.new_label();
                     a.ldr_d(F0, REGS, slot(reg));
@@ -1801,7 +2396,7 @@ impl Emitter<'_> {
             match (&p.home, p.konst) {
                 (_, Some(bits)) => self.konst(a, p.d, bits),
                 (Home::Reg(reg), None) => {
-                    if p.carried {
+                    if live(*reg) {
                         a.ldr_d(p.d, REGS, slot(*reg));
                     }
                 }
@@ -1824,91 +2419,6 @@ impl Emitter<'_> {
                 }
             }
         }
-        a.bind(self.top);
-        for pc in r.head..=r.end {
-            let i = pc - r.head;
-            a.bind(self.rl[i]);
-            if r.lands[i] {
-                self.recv.clear();
-            }
-            self.op(a, pc);
-            if let Some(d) = written(&r.body[i]) {
-                self.recv.retain(|&(o, _)| o != d);
-            }
-        }
-        // The exits, out of line: those that flush alike share one flush,
-        // each going there with its target in `x17` (no code here
-        // touches it; a large displacement's address is made in `x16`).
-        let exits = core::mem::take(&mut self.exits);
-        let kind = |x: &Exit| -> ExitKind { (x.flush.clone(), x.store, x.leave) };
-        let mut shared: Vec<(ExitKind, Label)> = Vec::new();
-        for x in &exits {
-            let key = kind(x);
-            let n = exits.iter().filter(|y| kind(y) == key).count();
-            if n > 1 && !shared.iter().any(|(k, _)| *k == key) {
-                shared.push((key, a.new_label()));
-            }
-        }
-        for x in &exits {
-            let Some(&(_, s)) = shared.iter().find(|(k, _)| *k == kind(x)) else {
-                continue;
-            };
-            a.bind(x.label);
-            let to = if x.to == r.head {
-                self.base
-            } else {
-                self.env.labels[x.to]
-            };
-            a.adr(17, to);
-            a.b(s);
-        }
-        for ((flush, store, leave), s) in &shared {
-            a.bind(*s);
-            if let Some(dst) = *store {
-                a.str(9, REGS, slot(dst));
-            }
-            self.flush(a, flush);
-            if *leave {
-                a.mov_wide(10, self.leaves);
-                a.ldr(11, 10, 0);
-                a.add_imm(11, 11, 1);
-                a.str(11, 10, 0);
-            }
-            self.release(a);
-            a.br(17);
-        }
-        for x in &exits {
-            if shared.iter().any(|(k, _)| *k == kind(x)) {
-                continue;
-            }
-            a.bind(x.label);
-            if let Some(dst) = x.store {
-                a.str(9, REGS, slot(dst));
-            }
-            self.flush(a, &x.flush);
-            if x.leave {
-                a.mov_wide(10, self.leaves);
-                a.ldr(11, 10, 0);
-                a.add_imm(11, 11, 1);
-                a.str(11, 10, 0);
-            }
-            self.release(a);
-            let to = if x.to == r.head {
-                self.base
-            } else {
-                self.env.labels[x.to]
-            };
-            a.b(to);
-        }
-        // An entry whose check failed: counted as a leave.
-        a.bind(self.fail_frame);
-        self.release(a);
-        a.bind(self.fail_entry);
-        a.mov_wide(10, self.leaves);
-        a.ldr(11, 10, 0);
-        a.add_imm(11, 11, 1);
-        a.str(11, 10, 0);
-        a.bind(self.base);
     }
 
     /// Puts back the callee-saved registers the region took and releases
@@ -2165,7 +2675,11 @@ impl Emitter<'_> {
     fn branch_label(&mut self, a: &mut A64Assembler, pc: usize, t: usize) -> Label {
         let r = self.r;
         if t > r.head && t <= r.end {
-            self.rl[t - r.head]
+            // (Into an inner loop from before it: through its walks.)
+            match self.fill.get(t - r.head).copied().flatten() {
+                Some(l) if pc < t => l,
+                _ => self.rl[t - r.head],
+            }
         } else {
             let f = self.flush_at(pc);
             self.exit(a, f, None, false, t)
@@ -2185,15 +2699,14 @@ impl Emitter<'_> {
         a.b_cond(Cond::Vs, leave);
     }
 
-    /// The entry's walk of each invariant receiver ([`Region::inv`]) and
-    /// the check of each of its sites, each site's slot address stored to
-    /// its frame word; to the entry's failure otherwise. Clobbers `x0`,
-    /// `x1`, `x9..x15`.
-    fn hoist_sites(&mut self, a: &mut A64Assembler) {
+    /// The walk of each invariant receiver of `inv` ([`Region::inv`],
+    /// [`Inner::inv`]) and the check of each of its sites, each site's slot
+    /// address stored to its frame word; to `fail` otherwise. Clobbers
+    /// `x0`, `x1`, `x9..x15`.
+    fn hoist(&mut self, a: &mut A64Assembler, inv: &[(u16, Vec<usize>)], fail: Label) {
         let r = self.r;
         let l = self.env.layout;
-        let fail = self.fail_frame;
-        for (obj, sites) in &r.inv {
+        for (obj, sites) in inv {
             a.ldr(9, REGS, slot(*obj));
             self.walk(a, fail);
             a.ldrb(10, 14, i64::from(l.off_cell_tag));
@@ -2231,6 +2744,47 @@ impl Emitter<'_> {
                 a.str(15, SP, word);
             }
         }
+    }
+
+    /// The walk of each invariant array of the region (`lvl` `None`) or
+    /// of its inner loop `lvl` ([`Region::arrays`]): a plain array, else to
+    /// `fail`; its length and the address of its elements into its frame
+    /// words. Clobbers `x9..x15`.
+    fn hoist_arrays(&mut self, a: &mut A64Assembler, lvl: Option<usize>, fail: Label) {
+        for (src, word, l) in &self.r.arrays {
+            if *l != lvl {
+                continue;
+            }
+            match src {
+                ArrSrc::Reg(r) => a.ldr(9, REGS, slot(*r)),
+                ArrSrc::Global(name) => {
+                    a.mov_wide(11, self.site_of(name));
+                    a.ldr(13, 11, 8);
+                    a.ldr(9, 13, 0);
+                }
+            }
+            self.walk(a, fail);
+            self.array(a, fail);
+            a.str(12, SP, *word);
+            a.str(13, SP, *word + 8);
+        }
+    }
+
+    /// `x12` = the length of the array op `pc` reads and `x13` = the
+    /// address of its elements: from its frame words when it is an
+    /// invariant array, else the array register `arr` holds walked (to
+    /// `miss` when it is no plain array). Clobbers `x9..x15`.
+    fn array_of(&mut self, a: &mut A64Assembler, pc: usize, arr: u16, miss: Label) {
+        if let Some(&(_, word, _)) =
+            self.r.arr_at[pc - self.r.head].and_then(|x| self.r.arrays.get(x))
+        {
+            a.ldr(12, SP, word);
+            a.ldr(13, SP, word + 8);
+            return;
+        }
+        a.ldr(9, REGS, slot(arr));
+        self.walk(a, miss);
+        self.array(a, miss);
     }
 
     /// `x14` = the arena slot of the heap handle in `x9`, else to `miss`.
@@ -2489,6 +3043,9 @@ impl Emitter<'_> {
             Op::Jump { target } if pc == r.end => {
                 let _ = target;
                 self.back_edge(a);
+            }
+            Op::Jump { target } if r.loops.iter().any(|l| (l.head, l.end) == (target, pc)) => {
+                self.inner_back_edge(a, target);
             }
             Op::Jump { target } => {
                 let l = self.branch_label(a, pc, target);
@@ -2912,6 +3469,7 @@ impl Emitter<'_> {
                     a.str(9, REGS, slot(dst));
                 }
             }
+            Op::LoadGlobal { .. } if r.sunk[i] => {}
             Op::LoadGlobal { dst, ref name, .. } => {
                 if let Some((_, p)) = self.g_of(name) {
                     // The binding's value is in its register.
@@ -3069,9 +3627,7 @@ impl Emitter<'_> {
                 }
                 let ik = self.x_of(key);
                 let dk = ik.is_none().then(|| self.num(a, pc, key, F0));
-                a.ldr(9, REGS, slot(obj));
-                self.walk(a, leave);
-                self.array(a, leave);
+                self.array_of(a, pc, obj, leave);
                 let k = match (ik, dk) {
                     (Some(x), _) => x,
                     (None, Some(dk)) => {
@@ -3101,9 +3657,7 @@ impl Emitter<'_> {
                     a.b(leave);
                     return;
                 }
-                a.ldr(9, REGS, slot(arr));
-                self.walk(a, leave);
-                self.array(a, leave);
+                self.array_of(a, pc, arr, leave);
                 if let Some(xd) = self.x_of(dst) {
                     a.mov(xd, 12);
                     return;
@@ -3204,8 +3758,69 @@ impl Emitter<'_> {
                 let l = self.exit(a, f, None, false, pc);
                 a.b(l);
             }
+            Op::IterNext {
+                dst,
+                done,
+                iter,
+                next,
+            } => self.array_step(a, pc, (dst, done, iter, next)),
             _ => a.fail(),
         }
+    }
+
+    /// A `for (… of …)` step at `pc` in by-index mode (`nbvm::iter_fast`:
+    /// a Number cursor in `iter`, the array in `next`), as the
+    /// interpreter's: `done` already true, `undefined`; past the array's
+    /// length, `done` latched and `undefined`; else the cursor moved on and
+    /// the present element of a plain array. Anything else (another
+    /// iterator, a string, a hole, an array with side-table state) a leave,
+    /// with nothing changed. Clobbers `x8..x15`, `d0`, `d1`.
+    fn array_step(&mut self, a: &mut A64Assembler, pc: usize, regs: (u16, u16, u16, u16)) {
+        let (dst, done, iter, next) = regs;
+        let leave = self.leave(a, pc);
+        let false_bits = NanBox::boolean(false).to_bits();
+        let undef = NanBox::undefined().to_bits();
+        let (go, ended, fin) = (a.new_label(), a.new_label(), a.new_label());
+        a.ldr(9, REGS, slot(done));
+        a.mov_imm(10, false_bits);
+        a.cmp(9, 10);
+        a.b_cond(Cond::Eq, go);
+        a.add_imm(10, 10, 1);
+        a.cmp(9, 10);
+        a.b_cond(Cond::Ne, leave);
+        a.mov_wide(9, undef);
+        a.str(9, REGS, slot(dst));
+        a.b(fin);
+        a.bind(go);
+        // The cursor: an exact integer, not negative.
+        a.ldr(9, REGS, slot(iter));
+        a.and(11, 9, QNAN_R);
+        a.cmp(11, QNAN_R);
+        a.b_cond(Cond::Eq, leave);
+        a.fmov_from_x(F0, 9);
+        a.fcvtzs(8, F0);
+        a.scvtf(F1, 8);
+        a.fcmp(F0, F1);
+        a.b_cond(Cond::Ne, leave);
+        tbnz_far(a, 8, 63, leave);
+        self.array_of(a, pc, next, leave);
+        a.cmp(8, 12);
+        a.b_cond(Cond::Hs, ended);
+        a.ldr_idx(9, 13, 8);
+        a.mov_imm(10, NanBox::hole().to_bits());
+        a.cmp(9, 10);
+        a.b_cond(Cond::Eq, leave);
+        a.str(9, REGS, slot(dst));
+        a.add_imm(8, 8, 1);
+        a.scvtf(F0, 8);
+        a.str_d(F0, REGS, slot(iter));
+        a.b(fin);
+        a.bind(ended);
+        a.mov_imm(9, NanBox::boolean(true).to_bits());
+        a.str(9, REGS, slot(done));
+        a.mov_wide(9, undef);
+        a.str(9, REGS, slot(dst));
+        a.bind(fin);
     }
 
     /// The back-edge: the poll every countdown, else on to the top.
@@ -3221,7 +3836,27 @@ impl Emitter<'_> {
                 m.set(k);
             }
         }
-        self.flush(a, &m);
+        self.poll(a, &m, r.head);
+        a.b(self.entry);
+    }
+
+    /// An inner loop's back-edge to `head`: the poll every countdown, else
+    /// on to its header (past its walks). After the poll, the region's
+    /// entry there.
+    fn inner_back_edge(&mut self, a: &mut A64Assembler, head: usize) {
+        a.sub_imm(COUNT, COUNT, 1);
+        a.cbnz(COUNT, self.rl[head - self.r.head]);
+        // (Every value stored: the ones live at the header hold theirs.)
+        let all = self.all_promos();
+        self.poll(a, &all, head);
+        a.b(self.env.labels[head]);
+    }
+
+    /// The back-edge poll at the loop `header`: the values `flush` stored,
+    /// the frame released, the leaves forgiven, the helper called (to the
+    /// body's throw or exit when it says so). Its countdown into `x21`.
+    fn poll(&mut self, a: &mut A64Assembler, flush: &Mask, header: usize) {
+        self.flush(a, flush);
         self.release(a);
         a.mov_wide(10, self.leaves);
         a.str(ZR, 10, 0);
@@ -3230,7 +3865,7 @@ impl Emitter<'_> {
         a.mov_imm(2, self.env.n_regs as u64);
         a.mov_wide(3, self.env.ops.as_ptr() as u64);
         a.mov_imm(4, self.env.ops.len() as u64);
-        a.mov_imm(5, r.head as u64);
+        a.mov_imm(5, header as u64);
         a.call_abs(self.env.backedge);
         a.mov_imm(9, NanBox::jit_throw_bits());
         a.cmp(0, 9);
@@ -3239,7 +3874,6 @@ impl Emitter<'_> {
         a.cmp(0, 9);
         a.b_cond(Cond::Eq, self.env.epilogue);
         a.mov(COUNT, 0);
-        a.b(self.entry);
     }
 }
 
@@ -3362,17 +3996,16 @@ mod tests {
     }
 
     #[test]
-    fn a_value_written_a_non_number_stays_in_the_register_file() {
+    fn arithmetic_results_are_numbers_and_other_values_stay_in_the_register_file() {
         let ps = protos(
-            "function f(n) { let s = 0; for (let i = 0; i < n; i++) { s += (i === 5 ? true : i); } return s; } f(3);",
+            "function f(n) { let s = 0, t; for (let i = 0; i < n; i++) { t = (i === 5 ? true : i); s += t; } return s; } f(3);",
         );
         let (plan, sites) = plan_of(&ps[1]);
         assert_eq!(plan.len(), 1);
         let r = &plan.regions[0];
-        // The sum (`AddValue`'s result, and `s` it is moved to) is no
-        // promoted value: one of its writes may be no Number (`s + true`
-        // is one, but the analysis does not know it).
         let ops = &ps[1].ops;
+        // The sum is promoted: its fast path adds two Numbers, an operand
+        // that is none (`true`) a leave.
         let sum = ops
             .iter()
             .find_map(|o| match *o {
@@ -3388,9 +4021,20 @@ mod tests {
             })
             .expect("its move");
         assert!(
+            r.promos.iter().any(|p| p.home == Home::Reg(s)),
+            "{:?}",
             r.promos
-                .iter()
-                .all(|p| p.home != Home::Reg(sum) && p.home != Home::Reg(s)),
+        );
+        // `t`, written `true` on one path, is not.
+        let t = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::AddValue { b, .. } => Some(b),
+                _ => None,
+            })
+            .expect("its operand");
+        assert!(
+            r.promos.iter().all(|p| p.home != Home::Reg(t)),
             "{:?}",
             r.promos
         );
@@ -3425,8 +4069,9 @@ mod tests {
         let ps = protos(src);
         let step = &ps[1];
         let (plan, sites) = plan_of(step);
-        assert_eq!(plan.len(), 1, "the inner loop");
+        assert_eq!(plan.len(), 1, "the nest");
         let r = &plan.regions[0];
+        assert_eq!(r.loops.len(), 1, "one inner loop");
         // The `Math` calls are proved on entry (their receiver is the
         // global `Math`, not written in the loop).
         let proved = r
@@ -3438,7 +4083,89 @@ mod tests {
         assert_eq!(proved, 3, "{:?}", r.msite);
         // The coordinates read are taken as Numbers.
         assert!(r.spec.iter().filter(|&&s| s).count() >= 6);
+        // `a`, which the outer loop writes and the inner one does not, is
+        // walked on every entry into the inner loop; `bodies` once per
+        // entry into the region, its every read there sunk.
+        let inner = &r.loops[0];
+        assert_eq!(inner.inv.len(), 1, "{:?}", inner.inv);
+        assert!(inner.inv[0].1.len() >= 5, "{:?}", inner.inv);
+        assert!(r.inv.is_empty(), "{:?}", r.inv);
+        assert_eq!(
+            r.arrays.iter().map(|x| (&x.0, x.2)).collect::<Vec<_>>(),
+            [(&ArrSrc::Global("bodies".into()), None)]
+        );
+        assert_eq!(r.sunk.iter().filter(|&&s| s).count(), 4, "{:?}", r.sunk);
         assert!(encodes(step, plan, sites));
+    }
+
+    #[test]
+    fn loop_nests_are_one_region() {
+        for src in [
+            // A triangle, its inner bound the outer counter.
+            "function f(n) { let s = 0; for (let i = 0; i < n; i++) for (let j = i; j < n; j++) s += i * j; return s; } f(3);",
+            // `break` and `continue` to the outer label, and a `return`.
+            "function f(n) { let s = 0; o: for (let i = 0; i < n; i++) { for (let j = 0; j < n; j++) { if (j > i) continue o; if (s > 1e9) break o; if (s < -1) return s; s += j; } s -= 1; } return s; } f(3);",
+            // Three deep, a row of arrays.
+            "function f(rows, n) { let s = 0; for (let k = 0; k < n; k++) for (let i = 0; i < rows.length; i++) { const row = rows[i]; for (let j = 0; j < row.length; j++) s = (s + row[j]) | 0; } return s; } f([[1]], 3);",
+        ] {
+            let ps = protos(src);
+            let f = &ps[1];
+            let (plan, sites) = plan_of(f);
+            assert_eq!(plan.len(), 1, "{src}");
+            let r = &plan.regions[0];
+            assert!(!r.loops.is_empty(), "{src}");
+            // Each inner loop has its entry, checking what the region
+            // assumes there.
+            assert!(r.loops.iter().all(|l| l.entry), "{src}: {:?}", r.loops);
+            assert!(encodes(f, plan, sites), "{src}");
+        }
+        // The row: an array of the inner loop.
+        let ps = protos(
+            "function f(rows, n) { let s = 0; for (let i = 0; i < rows.length; i++) { const row = rows[i]; for (let j = 0; j < row.length; j++) s += row[j]; } return s; } f([[1]], 3);",
+        );
+        let (plan, _) = plan_of(&ps[1]);
+        let r = &plan.regions[0];
+        assert!(r.arrays.iter().any(|x| x.2 == Some(0)), "{:?}", r.arrays);
+        assert!(r.arrays.iter().any(|x| x.2.is_none()), "{:?}", r.arrays);
+    }
+
+    #[test]
+    fn a_nest_with_a_call_inside_is_not_one() {
+        let ps = protos(
+            "function f(n, g) { let s = 0; for (let i = 0; i < n; i++) { for (let j = 0; j < n; j++) s += j; g(s); } return s; } f(3, Math.abs);",
+        );
+        let (plan, sites) = plan_of(&ps[1]);
+        // Only the inner loop.
+        assert_eq!(plan.len(), 1);
+        assert!(plan.regions[0].loops.is_empty());
+        assert!(encodes(&ps[1], plan, sites));
+    }
+
+    #[test]
+    fn array_steps_are_regions() {
+        let ps = protos(
+            "function f(a) { let s = 0; for (const x of a) s += x * 2; return s; } f([1, 2]);",
+        );
+        let (plan, sites) = plan_of(&ps[1]);
+        assert_eq!(plan.len(), 1);
+        let r = &plan.regions[0];
+        let step = r
+            .body
+            .iter()
+            .find(|o| matches!(o, Op::IterNext { .. }))
+            .expect("the step");
+        let (rs, k) = step_regs(step);
+        // The step's registers stay in the register file; its array is
+        // walked once per entry.
+        for &x in &rs[..k] {
+            assert!(
+                r.promos.iter().all(|p| p.home != Home::Reg(x)),
+                "{:?}",
+                r.promos
+            );
+        }
+        assert_eq!(r.arrays.len(), 1, "{:?}", r.arrays);
+        assert!(encodes(&ps[1], plan, sites));
     }
 
     #[test]
@@ -3577,6 +4304,8 @@ mod tests {
                 fail_entry: l,
                 fail_frame: l,
                 rl: Vec::new(),
+                ibase: Vec::new(),
+                fill: Vec::new(),
                 exits: Vec::new(),
                 recv: Vec::new(),
                 recv_next: 0,

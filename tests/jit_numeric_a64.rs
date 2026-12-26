@@ -575,3 +575,145 @@ out(crossRealm(3000));
 "#;
     same_everywhere(source, want);
 }
+
+/// Loop nests as one region: inner trip counts that depend on the outer loop or change mid-run (none at all, too), `break` and `continue` in the inner loop and to the outer label, `break` out of both and `return` from inside, three deep, values carried around both loops, a value turning into a string inside the inner loop and before it (the entries at the inner header check it), int32 overflow in an inner loop, an outer-loop receiver whose shape changes or loses a property, and top-level nests over global bindings (`-0` among them).
+#[test]
+fn nest_shapes() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+function tri(n) { let s = 0; for (let i = 0; i < n; i++) { for (let j = i; j < n; j++) s += (i * 31 + j) % 7; } return s; }
+out(tri(0), tri(1), tri(5), tri(400));
+function shrinking(n) { let s = 0.25, m = n; for (let i = 0; i < n; i++) { for (let j = 0; j < m; j++) s = s * 0.5 + j; m = (m * 7) % 13; } return s; }
+out(shrinking(3), shrinking(2000));
+function boundMid(n) { let lim = 3, s = 0; for (let i = 0; i < n; i++) { for (let j = 0; j < lim; j++) s += i ^ j; if (i === n >> 1) lim = 'x'.length + 40; } return s; }
+out(boundMid(10), boundMid(3000));
+function brk(n) { let s = 0; for (let i = 0; i < n; i++) { for (let j = 0; j < n; j++) { if (j * j > i) break; s += j; } s -= 1; } return s; }
+out(brk(20), brk(1500));
+function contOuter(n) { let s = 0, c = 0; outer: for (let i = 0; i < n; i++) { for (let j = 0; j < 10; j++) { if ((i + j) % 17 === 0) continue outer; if (j % 5 === 4) continue; s += j * 0.5; } c++; } return [s, c]; }
+out(contOuter(10), contOuter(3000));
+function brkOuter(n) { let s = 0; outer: for (let i = 0; i < n; i++) { for (let j = 0; j < i; j++) { s += j; if (s > 4e6) break outer; } } return s; }
+out(brkOuter(30), brkOuter(5000));
+function retInner(n) { for (let i = 0; i < n; i++) { let t = i * 0.5; for (let j = 0; j < 100; j++) { t += j; if (i > 3000 && j === 50) return [i, j, t]; } } return -1; }
+out(retInner(10), retInner(5000));
+function deep(n) { let s = 0; for (let a = 0; a < n; a++) for (let b = a; b < n; b++) { let r = 0; for (let c = b; c < n; c++) { r = (r + a * b - c) | 0; if (c - b > 9) break; } s = (s + r) % 1000003; } return s; }
+out(deep(4), deep(160));
+function carried(n) { let acc = 1, h = 7; for (let i = 0; i < n; i++) { let row = i; for (let j = 0; j < 8; j++) { row = (row * 31 + j) | 0; h = (h ^ row) >>> 0; } acc = (acc + row) % 65521; } return [acc, h]; }
+out(carried(5), carried(4000));
+function becomesStr(n) { let s = 0, t = 0; for (let i = 0; i < n; i++) { for (let j = 0; j < 10; j++) { t = t + j; } if (i === 900) t = 'z'; if (typeof t === 'string' && i === 1200) t = 0; s += t.length === undefined ? 1 : 2; } return [s, String(t).slice(0, 12)]; }
+out(becomesStr(2000));
+function innerStr(n) { let s = 0, k = 0; for (let i = 0; i < n; i++) { for (let j = 0; j < 6; j++) { s = s + (i === 700 && j === 3 ? '!' : j); } if (typeof s === 'string') { k++; s = s.length; } } return [s, k]; }
+out(innerStr(1500));
+function overflow(n) { let s = 0; for (let i = 0; i < n; i++) { let x = 2147483600 + i; for (let j = 0; j < 4; j++) { x = x + 1; s = (s + (x | 0)) | 0; } } return s; }
+out(overflow(100), overflow(3000));
+const P = [{ x: 1, y: 2 }, { x: 3, y: 4 }, { x: 5, y: 6 }];
+function recv(n) { let s = 0; for (let i = 0; i < n; i++) { const p = P[i % 3]; for (let j = 0; j < 4; j++) { s += (p.x === undefined ? 1 : p.x) * j + p.y; p.x = (p.x || 0) + 0.5; } if (i === 1500) P[1].z = 9; if (i === 2500) delete P[2].x; } return s; }
+out(recv(3000));
+function zeroTrip(n) { let s = 0, z = 0; for (let i = 0; i < n; i++) { for (let j = 0; j < z; j++) s += j; s += i; } return s; }
+out(zeroTrip(5000));
+let G = 0, H = 0.5;
+for (let i = 0; i < 300; i++) { for (let j = 0; j < 30; j++) { G = (G + i * j) | 0; H = H * 0.999 + j; } }
+out(G, H.toFixed(6));
+let gl = 0;
+for (let i = 0; i < 200; i++) { for (let j = 0; j < 20; j++) { gl += j; } if (i === 150) gl = -0; }
+out(gl);
+function negZero(n) { let z = -0, s = 0; for (let i = 0; i < n; i++) { for (let j = 0; j < 3; j++) z = z * 1; s += 1 / z; } return [s, Object.is(z, -0)]; }
+out(negZero(2000));
+"#;
+    let want = r#"0 0 44 240597
+5.001594543457031 1.1252303126676821
+3455 141655615
+80 560919
+[140,7] [28624,1239]
+4060 4000179
+-1 [3001,50,2775.5]
+-12 861305
+[-50553,3657390987] [20197,3397634055]
+[2300,"35955"]
+[11993,1]
+1600 17448000
+16430658
+12497500
+19509750 "14573.162474"
+9310
+[-Infinity,true]
+"#;
+    same_everywhere(source, want);
+}
+
+/// `for (… of …)` steps over plain arrays in numeric loops: arrays pushed to, popped, shortened and written a string mid-loop, holes made by `delete` (and one an inherited index fills), an index getter defined mid-loop, frozen arrays, the iterated binding reassigned, `break`, `continue`, `return` and `throw` inside, strings, `Set`s, typed arrays and `arguments` (other iterators), arrays of objects, nested `for-of`s in a nest, `Array.prototype[Symbol.iterator]` replaced mid-loop, and a top-level loop.
+#[test]
+fn for_of() {
+    let source = r#"
+const show = (v) => Array.isArray(v) ? '[' + v.map(show).join(',') + ']' : Object.is(v, -0) ? '-0' : typeof v === 'string' ? JSON.stringify(v) : String(v);
+const out = (...xs) => console.log(xs.map(show).join(' '));
+function sum(a) { let s = 0; for (const x of a) s += x; return s; }
+const big = []; for (let i = 0; i < 3000; i++) big.push(i * 0.5);
+out(sum([]), sum([1, 2, 3]), sum(big), sum([0.5, -0, 2]));
+function pushMid(n) { const a = [1, 2, 3]; let s = 0, k = 0; for (const x of a) { s += x; if (k++ < n) a.push(x + 1); } return [s, a.length]; }
+out(pushMid(5), pushMid(3000));
+function popMid() { const a = []; for (let i = 0; i < 4000; i++) a.push(i); let s = 0; for (const x of a) { s += x; if (x === 1000) a.length = 1500; if (x % 3 === 0) a.pop(); } return [s, a.length]; }
+out(popMid());
+function toStr() { const a = []; for (let i = 0; i < 3000; i++) a.push(i); let s = 0; for (const x of a) { s += x; if (x === 1700) a[1800] = 'q'; } return [typeof s, String(s).slice(0, 20)]; }
+out(toStr());
+function holeMid() { const a = []; for (let i = 0; i < 3000; i++) a.push(i); let s = 0, u = 0; for (const x of a) { if (x === undefined) u++; else s += x; if (x === 1000) delete a[1500]; if (x === 1200) a[2000] = undefined; } return [s, u]; }
+out(holeMid());
+function protoHole() { const a = []; for (let i = 0; i < 3000; i++) a.push(i); Array.prototype[2500] = 'p'; delete a[2500]; let s = 0, p = ''; for (const x of a) { if (typeof x === 'number') s += x; else p += x; } delete Array.prototype[2500]; return [s, p]; }
+out(protoHole());
+function getterMid() { const a = []; for (let i = 0; i < 3000; i++) a.push(i); let s = 0, g = 0; for (const x of a) { s += x; if (x === 900) Object.defineProperty(a, 1900, { get() { g++; return 7; } }); } return [s, g]; }
+out(getterMid());
+function frozen() { const a = Object.freeze(Array.from({ length: 3000 }, (_, i) => i % 7)); let s = 0; for (const x of a) s += x; return s; }
+out(frozen());
+function replaced() { let a = Array.from({ length: 3000 }, (_, i) => i); const b = [100, 200]; let s = 0, n = 0; for (const x of a) { s += x; n++; if (x === 1000) a = b; } return [s, n]; }
+out(replaced());
+function earlyExit() { const a = Array.from({ length: 5000 }, (_, i) => i); let s = 0; for (const x of a) { if (x === 3500) break; if (x % 2) continue; s += x; } return s; }
+out(earlyExit());
+function retIn() { const a = Array.from({ length: 5000 }, (_, i) => i * 3); for (const x of a) { if (x > 9000) return x; } return -1; }
+out(retIn());
+function throwIn() { const a = Array.from({ length: 5000 }, (_, i) => i); let s = 0; try { for (const x of a) { s += x; if (x === 4000) throw new Error('at ' + s); } } catch (e) { return e.message; } return s; }
+out(throwIn());
+function strs(n) { let s = 0; const str = 'abc'.repeat(n); for (const c of str) s += c.charCodeAt(0); return s; }
+out(strs(1000));
+function sets() { const st = new Set(); for (let i = 0; i < 3000; i++) st.add(i); let s = 0; for (const x of st) s += x; return s; }
+out(sets());
+function typed() { const t = new Float64Array(3000); for (let i = 0; i < t.length; i++) t[i] = i / 4; let s = 0; for (const x of t) s += x; return s; }
+out(typed());
+function args() { let s = 0; for (const x of arguments) s += x; return s; }
+out(args(...Array.from({ length: 3000 }, (_, i) => i)));
+function mixed() { const a = []; for (let i = 0; i < 3000; i++) a.push(i % 5 === 0 ? { v: i } : i); let s = 0; for (const x of a) s += typeof x === 'number' ? x : x.v * 2; return s; }
+out(mixed());
+function objs() { const a = Array.from({ length: 2000 }, (_, i) => ({ x: i, y: -i, z: i / 2 })); for (let k = 0; k < 3; k++) for (const o of a) { o.x += o.y * 0.5; o.z = o.z * 2 - o.x; } let s = 0; for (const o of a) s += o.x + o.z; return s; }
+out(objs());
+function nested() { const rows = Array.from({ length: 60 }, (_, i) => Array.from({ length: i % 9 }, (_, j) => i * j)); let s = 0; for (let r = 0; r < 20; r++) for (const row of rows) for (const v of row) s = (s + v) % 1000003; return s; }
+out(nested());
+function iterSwap() { const a = Array.from({ length: 3000 }, (_, i) => i); const saved = Array.prototype[Symbol.iterator]; let s = 0; for (const x of a) { s += x; if (x === 1500) Array.prototype[Symbol.iterator] = function* () { yield 1; }; } Array.prototype[Symbol.iterator] = saved; let t = 0; for (const x of a) t += x; return [s, t]; }
+out(iterSwap());
+let gs = 0;
+const ga = Array.from({ length: 4000 }, (_, i) => i & 255);
+for (const v of ga) gs = (gs + v * v) | 0;
+out(gs);
+"#;
+    let want = r#"0 6 2249250 2.5
+[22,8] [1507506,3003]
+[944625,1375]
+["string","1619100q180118021803"]
+[4495000,2]
+[4496000,"p"]
+[4496607,1]
+8994
+[4498500,3000]
+3060750
+9003
+"at 8002000"
+294000
+4498500
+1124625
+4498500
+5397000
+3998000
+315620
+[4498500,4498500]
+84747760
+"#;
+    same_everywhere(source, want);
+}

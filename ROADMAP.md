@@ -5513,6 +5513,39 @@ version below the integer one (an int32 overflow leaves for the baseline),
 and a recompile without speculation for a region that keeps leaving (it is
 turned off instead).
 
+**aarch64 numeric tier: loop nests, `for-of`, invariant arrays
+(2026-12-26)** (§2.1): a loop nest whose ops are all region ops is one
+region (`a64_numtier::candidates`): the outer loop's values stay in their
+registers across the inner loops, whose back-edges poll as the region's
+does, and each inner loop's header has an entry of its own
+(`Emitter::run_inner`, emitted at the baseline's code for that header:
+the baseline's back-edge of that loop takes it after a leave inside the
+loop, falling into the header after a leave before it, and an on-stack
+replacement there), which checks what the region assumes there and the
+function's types do not prove (the registers live there it takes as
+Numbers; an int32 for an integer) and loads the values live there. The
+region's types are a fixpoint over the inner back-edges, and a value
+carried around an inner loop is an int32 there as a region-carried one
+is. A receiver an inner loop does not write but the region does is
+walked on every entry into that loop (`Inner::inv`: nbody_like's `a`).
+The array of an element read, `.length` or `for-of` step that the region
+does not write, or reads from a global binding it does not write, is
+walked once per entry, its length and elements kept in two frame words
+(`Region::arrays`), and a `LoadGlobal` only such a read reads is left out.
+A `for (… of …)` step by index over a plain array (`nbvm::iter_fast`'s
+mode) is a region op: the present element and the cursor moved on,
+`done` latched past the end, anything else (another iterator, a string,
+a hole, side-table state) a leave with nothing changed. An arithmetic
+op's result is a Number in the region's types (its fast path computes
+only over Numbers), so `s += x` of a `for-of`'s `x` keeps `s` in an FP
+register. Per iteration (qemu, collector excluded): nbody_like's `step`
+16,424 → 12,083, a 64-element `for-of` sum 21,882 → 3,994, an outer
+iteration around a 4-trip inner loop 114 → 45, an 8×8 row sum
+6,234 → 3,596; `bench/js` 24.928G → 23.235G instructions (−6.8%:
+nbody_like 4.79G → 3.39G, prop_access 812M → 562M, array_ops
+1.72G → 1.67G, the rest within +0.007%: richards_like, planning).
+x86-64 output is unchanged (no shared code changed).
+
 ### 5.2 Regex throughput — **the algorithmic gaps are closed**
 
 Four O(subject) costs on matches that should be O(1) are fixed: the scan retried
