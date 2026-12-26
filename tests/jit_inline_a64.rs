@@ -31,9 +31,10 @@
 //! steps along while the next object has that layout (`chase.cjs`), calls
 //! inlined bodies make by the native call sequence, recursive functions
 //! inlined into themselves (`inlcalls.cjs`), polymorphic method sites
-//! whose ways remember their classes' methods (`polymemo.cjs`), and a
+//! whose ways remember their classes' methods (`polymemo.cjs`), a
 //! constructor's run of writes to its fresh `this`, made at once
-//! (`runs.cjs`). Every fixture runs interpreted
+//! (`runs.cjs`), and writes of values of every kind through sites compiled
+//! in with a layout (`stores.cjs`). Every fixture runs interpreted
 //! (`KATAAN_JIT=0`), with the default tiering, and with every function
 //! compiled on its first call (`KATAAN_JIT=eager`), which must all print
 //! Node's output.
@@ -242,6 +243,13 @@ fn polymorphic_memos_match_node() {
 #[test]
 fn fresh_add_runs_match_node() {
     check("runs.cjs");
+}
+
+/// Writes of values of every kind through sites compiled in with a layout,
+/// on receivers a way holds and on walked ones (`stores.cjs`).
+#[test]
+fn compiled_in_stores_match_node() {
+    check("stores.cjs");
 }
 
 /// A recursive function compiled before its calls of itself had a callee

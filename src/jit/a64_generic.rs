@@ -470,12 +470,10 @@ pub(crate) struct Baked {
 }
 
 /// Whether property sites compile in the layouts their warm memos settled on
-/// ([`Baked`]; read once per process). Off by default: with it on,
-/// `testdata/node/net/http.js` segfaults in the default tier on aarch64
-/// (macOS CI, and every run under qemu); `KATAAN_JIT_A64BAKE=1` turns it on.
+/// ([`Baked`]; `KATAAN_JIT_A64BAKE=0` turns it off; read once per process).
 pub(super) fn bake_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64BAKE").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64BAKE").is_none_or(|v| v != "0"))
 }
 
 impl Sites {
@@ -1772,9 +1770,12 @@ pub(crate) fn compile_with(
     // names on the object whose handle is in `x9` (an ordinary, shaped, not
     // host-exotic object of the cached shape; for a `store`, also none of
     // the flags that keep stores out of line and no primitive wrapper),
-    // else to `miss`. `x14` = its arena slot. Clobbers `x10..x13`. (With
-    // `shape_miss` other than `miss`: an object of another shape, walked
-    // and past the store's guards, goes there, its shape word in `x10`.)
+    // else to `miss`. `x14` = its arena slot; for a `store`, `x10` = its
+    // shape word and `x12` = the slot's index (what the in-place store of
+    // any value checks the layout's record of Number-only slots with,
+    // `a64_obj::emit_store_any`). Clobbers `x10..x13`. (With `shape_miss`
+    // other than `miss`: an object of another shape, walked and past the
+    // store's guards, goes there, its shape word in `x10`.)
     // `x15` = the address of slot `slot` of the object whose arena slot is
     // `x14`, a slot its shape (compared by the caller) has: inline, or in
     // its `extra` part's near spill or far array (as long as the shape
@@ -1861,6 +1862,12 @@ pub(crate) fn compile_with(
             a.bind(proved);
             store_ok(a);
             fixed_slot(a, b.slot);
+            if store {
+                // (The layout and the slot, for the store's checks: a hit
+                // of the way read neither.)
+                a.mov_wide(10, b.shape);
+                a.mov_imm(12, u64::from(b.slot));
+            }
             a.b(have);
             a.bind(cached);
             store_ok(a);
@@ -1881,6 +1888,11 @@ pub(crate) fn compile_with(
                 a.cmp(10, 11);
                 a.b_cond(Cond::Ne, cached);
                 fixed_slot(a, b.slot);
+                if store {
+                    // (The slot, for the store's checks; `x10` is the
+                    // layout.)
+                    a.mov_imm(12, u64::from(b.slot));
+                }
                 a.b(have);
                 a.bind(cached);
             }
