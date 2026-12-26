@@ -5818,6 +5818,45 @@ x86-64); inlined callees that make tail calls (`inline::untail`, left out
 here); the polymorphic ways' own memos (`IdentMemo`, `poly_direct`); a far
 array's growth past the pooled part's one value (the helper's).
 
+**Arrays with named properties.** An array keeps its named own properties
+(a match result's `index`/`input`/`groups`, `arr.tag = 1`) in an
+auxiliary object, which a realm finds through the `aux_props` hash map.
+Reading such an array used to pay for that object:
+
+- An element read looked the object up and probed it for the two internal
+  markers that make a cell's indices the host's (`\0prim`, `\0argsmapped`).
+- A named read missed every compiled-code cache.
+
+The array's side-state byte is now bits. `ARRAY_SIDE_ANY` is the sticky flag
+compiled code tests for zero. `ARRAY_SIDE_HOST_INDICES` is set by every realm
+writer that gives an array's auxiliary object such a marker
+(`Realm::note_aux_key`), by a snapshot restore, and by `mark_host_exotic`.
+`plain_array_get`, `string_object_len` and `has_argument_map_marker` test
+that bit and skip the object. An x86-64 element read that fills no
+receiver-cache way accepts any array without that bit (`p_array_read_plain`).
+A site with a way retries the read after its family check fails.
+
+A 256-entry table of `array -> auxiliary object` links, direct-mapped by
+slot index (`Realm::aux_links`), lets compiled code reach a named property
+without a hash probe. It is emptied before every collection and compaction,
+and per cell on a swap. It is read by `p_array_named_hit`, the miss path of
+a property read before the helper, through the site's `PropertyCache`
+shape.
+
+Callgrind, release, per read: `a[1]` on such an array 694 -> 57
+instructions. A fresh match result's `x.index` 570 -> 107. A kept array's
+`a.foo` stays at the site memo's ~40.
+
+The aarch64 JIT still sends both reads to their helpers, which answer them
+first (~200 a read). Porting them needs:
+
+- the `ARRAY_SIDE_HOST_INDICES` test in its element read;
+- `p_array_named_hit`'s sequence: the table base from the realm at
+  `Realm::jit_aux_links_offset`, the entry at the slot index's low byte times
+  16, the cell-bits compare, the checked walk of the aux handle, the shape
+  compare against the `PropertyCache` and the inline slot load. It is gated
+  on the site's `NativeOwn::fills` being nonzero.
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored
@@ -5838,21 +5877,43 @@ process, ~6M of it start-up):
 | --- | --- | --- | --- | --- |
 | `s.split(/\s+/)`, `s = "word ".repeat(120000)` | 11 ms | 11-13 ms | 10-15 ms | |
 | `s.replace(/o/g, '0')` | 1 ms | 1 ms | 11-14 ms | |
-| `exec` loop `/w(or)d/g`, summing `m[1].length` | 27 ms | 26 ms | 6-23 ms | 535M -> 529M |
-| `for (const x of s.matchAll(/(\w)\w*/g))` | 37 ms | 30 ms | 6-10 ms | 711M -> 540M |
+| `exec` loop `/w(or)d/g`, summing `m[1].length` | 27 ms | 22-25 ms | 6-23 ms | 535M -> 428M |
+| `for (const x of s.matchAll(/(\w)\w*/g))` | 37 ms | 19-20 ms | 5-10 ms | 711M -> 465M |
 | `/abc/.test(t)` x 20, `t = "abd abe abf ".repeat(100000)` | 20 ms | 3 ms | 28-37 ms | 594M -> 69M |
 | `/ab[cg]x/.test(t)` x 20 | 55 ms | 3 ms | 6-13 ms | 1,602M -> 70M |
 | `t.match(/abf/g)` | 8 ms | 4 ms | 4-6 ms | 114M -> 71M |
 
 What is left is the dense `exec` / `matchAll` loop, and it is per match, not
-the matcher: of ~4,400 instructions per `exec` the scan is ~540. The rest is
-the native call from compiled code (~750), the result (an array plus an
-auxiliary object for `index`/`input`/`groups`, ~530, and its strings, ~430),
-`m[1]` on that array (~670: the element read checks the auxiliary object for
-the boxed-primitive markers by name) and the collections the allocations
-bring (~390); in `matchAll`, `x.index` misses the property cache on such an
-array the same way (~480 a read). Those belong to the array/object layer and
-§5.1.
+the matcher. Of ~3,640 instructions per `exec` (it was ~4,400) the scan is
+~550. Reading the result is cheap now. `n += m[1].length` costs ~110 in
+compiled code, where it was ~790: an array's side bits tell its plain
+elements apart without a look at its auxiliary object (§5.1). In
+`matchAll`, `k += x.index & 1` costs ~107 through the aux-link table, where
+it was ~570. The result's array and auxiliary object take
+~360 (was ~530). They are built in one step from a layout the interpreter
+keeps (`index`, `input`, `groups`; under `d` also `indices`, whose array
+holds `groups`), with no keyed define and no barrier work a fresh young cell
+does not need. Of what remains, ~140 is the `aux_props` hash entry, made and
+then pruned by the next collection.
+
+The rest:
+
+- The capture strings cost ~465 for two. Each is one `Small` rope node (up
+  to 37 bytes inline, one allocation) and a heap cell; a one-unit capture is
+  the interned string. A `Slice` of the subject's buffer would only save the
+  copy of a capture longer than 37 bytes, and would keep the whole subject
+  alive, so it is not worth it for typical captures.
+- The collections the allocations bring cost ~440.
+- The native call from compiled code costs ~750:
+  - `re.exec`'s method lookup on a RegExp receiver (~190): the helper
+    rechecks the mirrored RegExp-protocol proof, ~120 of it;
+  - `try_call_got` and its argument copy (~200);
+  - `with_host_regs` publishing the frame (~100);
+  - the host's `call_regexp_method` and its name dispatch (~200);
+  - `jit_helper_call_native_got` (~70).
+
+  A compiled-code memo of `re.exec` on a pristine RegExp, and a direct entry
+  by native id that skips the name dispatch, are the contained next steps.
 
 ---
 
