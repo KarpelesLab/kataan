@@ -5609,6 +5609,13 @@ without speculation for a region that keeps leaving (it is turned off
 instead: a recompile needs the aarch64 body's tier-up path,
 `nbvm::jit_tier`'s, to carry the region's veto into the next compile).
 
+The four numeric-tier entries above were measured against 5f166e91. On top
+of the inline objects and calls that landed before them (8a2f1484, 19.957G
+measured alongside), `bench/js` on aarch64 is 17.835G instructions at
+bf378d07 (−10.6%: nbody_like 4.780G → 3.395G, prop_access 0.811G →
+0.561G, objects_alloc 0.509G → 0.072G, array_ops 1.718G → 1.668G, the
+other ten unchanged within 0.03%). x86-64 is about 10.24G.
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored
