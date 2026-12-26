@@ -5874,6 +5874,92 @@ first (~200 a read). Porting them needs:
   compare against the `PropertyCache` and the inline slot load. It is gated
   on the site's `NativeOwn::fills` being nonzero.
 
+**Native calls from compiled code.** A built-in that no JIT lowers inline
+is called through a helper (`jit_helper_call_method`,
+`jit_helper_call_native_got`) and `native_call::try_call` / `try_call_got`,
+whose per-site `NativeSite` memo serves most of them in the VM (`run_op`);
+the rest cross to the host (`with_host_regs`). Callgrind, release, x86-64,
+instructions per call (the loop is ~10 of it):
+
+| call | before | after |
+| --- | ---: | ---: |
+| `re.exec(s)`, the dense `/w(or)d/g` loop | 3,384 | 3,198 |
+| `re.exec(str)`, non-global, 12-unit subject | 3,479 | 3,292 |
+| `re.test(str)`, the same subject | 2,567 | 1,956 |
+| `"a".localeCompare("b")` (by the host) | 3,956 | 3,697 |
+| `new Date(0).toISOString()` (by the host) | 6,818 | 6,576 |
+| `JSON.stringify({ a, b, c })` (by the host) | 2,843 | 2,844 |
+| `str.indexOf("w")` / `str.slice(1, 4)` | 679 / 955 | 679 / 949 |
+| `"a,b,c".split(",")` / `Object.keys(o)` | 1,717 / 712 | 1,717 / 712 |
+| `arr.indexOf(5)` / `(i & 255).toString()` | 845 / 1,050 | 848 / 1,051 |
+
+Wall clock, best of 10 on a loaded machine: the dense `exec` loop 24 -> 22
+ms (node 15); 120,000 `/ab[cg]/.test(t)` 15 -> 10 ms (node 2).
+
+What a call costs before the built-in's own work, now:
+
+- An op the VM serves (`indexOf`, `slice`, `Object.keys`, …): the helper
+  (~80, with `jit_method_info`) and the site's proof of the method
+  (`site_hit`, `site_stamped_get`, `plain_recv_lookup_start`: ~150-250).
+  `str.*` calls with a code of their own go through `jit_helper_str_call`
+  (~140) instead.
+- `re.exec` / `re.test`: the helper, the RegExp read memo below (~60),
+  `regexp_call` with the host crossing (~115: the crossing's link for the
+  collector and two realm swaps through the host's vtable),
+  `call_regexp_method` (~80) and the method's arm (~60).
+- A built-in the host runs (`FastOp::HostDirect`): the same crossing, then
+  the host's `call_with_this_serial` / `call_with_this_dispatch` /
+  `call_native` cascade and its root scope (~450) before the method's
+  body; a first-class method of a family dispatched by name then matches
+  its name inside `call_method`.
+
+Three changes made those numbers:
+
+- A bound native carries an entry code (`Cell::BoundNative::entry`,
+  `nbexec::native_entry`): its method's index in the name tables its
+  family's prototype was built from, derived from the target string when
+  the cell is made or a snapshot restore rebinds it. `RegExp.prototype`'s
+  methods dispatch by it with no string matching, from the interpreter's
+  call dispatch (taken before the cascade of cell kinds) and from the VM's
+  `call_regexp_method`. The other families' host arms take the method's
+  static name by it (`bound_method_name`) instead of copying the target
+  string on every call (~250 per call).
+- A site that resolved `exec` or `test` keeps a memo of the read off a
+  plain RegExp (`RegexpRead` in its `NativeSite`; `Realm::regexp_read_hit`):
+  the prototype that held the key, its key epoch, the slot and value, the
+  cell-swap count and the running realm. No chain memo serves a RegExp
+  receiver, so `re.test` was looked up in full (~500) and `re.exec`
+  rechecked the mirrored protocol proof (~120). Its handles are compared
+  with the realm's current ones before use, so a collection or compaction
+  only makes it miss. It also records the prototype's `exec` slot when that
+  holds the running realm's intrinsic on the running realm's own prototype;
+  a `test` call that finds it still there passes the host `exec_proved`,
+  which skips the host's own recheck (~170). That is checked at the call,
+  after the arguments, and used only by the lean path, which takes a string
+  subject and so runs no coercion first. `Realm::regexp_pristine_exec` is
+  gone.
+- `run_op`'s host calls hand up to three arguments over in an array of
+  their own length (`host_call`), not an `ArgBuf`.
+
+What is left:
+
+- The match result's `aux_props` entry (~120 a result: the insert, then the
+  removal at the next minor collection) has no contained fix. `aux_links`
+  is a cache emptied at every collection. Making it the only record of a
+  fresh result's auxiliary object needs every `aux_props` reader (~140 of
+  them) and the collector's ephemeron passes to consult it. An aux handle in
+  `ArrayElems` itself is the clean form, but it changes the array layout
+  compiled code reads, which the aarch64 port of `p_array_named_hit` is
+  using now.
+- `regexp_exec_lean`'s bookkeeping per call: `lean_subject` ~115, the
+  legacy-statics record `lean_record` ~140, `regex_compiled` ~43, the
+  `lastIndex` read and write ~50.
+- A by-entry dispatch inside `call_method` for the families the host still
+  matches by name. That needs the interpreter's method bodies keyed by code.
+- `matchAll`'s step (~3,800 a match) is iterator plumbing around the same
+  matcher (`vm_iter_step`, `jit_helper_iter_next`,
+  `realm_builtin_iter_step`, `HiddenLayout::peek`: ~800), not a native call.
+
 ### 5.2 Regex throughput
 
 The O(subject) costs on matches that should be O(1) are fixed (an anchored
@@ -5894,7 +5980,7 @@ process, ~6M of it start-up):
 | --- | --- | --- | --- | --- |
 | `s.split(/\s+/)`, `s = "word ".repeat(120000)` | 11 ms | 11-13 ms | 10-15 ms | |
 | `s.replace(/o/g, '0')` | 1 ms | 1 ms | 11-14 ms | |
-| `exec` loop `/w(or)d/g`, summing `m[1].length` | 27 ms | 22-25 ms | 6-23 ms | 535M -> 428M |
+| `exec` loop `/w(or)d/g`, summing `m[1].length` | 27 ms | 22-25 ms | 6-23 ms | 535M -> 405M |
 | `for (const x of s.matchAll(/(\w)\w*/g))` | 37 ms | 19-20 ms | 5-10 ms | 711M -> 465M |
 | `/abc/.test(t)` x 20, `t = "abd abe abf ".repeat(100000)` | 20 ms | 3 ms | 28-37 ms | 594M -> 69M |
 | `/ab[cg]x/.test(t)` x 20 | 55 ms | 3 ms | 6-13 ms | 1,602M -> 70M |
@@ -5921,16 +6007,13 @@ The rest:
   copy of a capture longer than 37 bytes, and would keep the whole subject
   alive, so it is not worth it for typical captures.
 - The collections the allocations bring cost ~440.
-- The native call from compiled code costs ~750:
-  - `re.exec`'s method lookup on a RegExp receiver (~190): the helper
-    rechecks the mirrored RegExp-protocol proof, ~120 of it;
-  - `try_call_got` and its argument copy (~200);
-  - `with_host_regs` publishing the frame (~100);
-  - the host's `call_regexp_method` and its name dispatch (~200);
-  - `jit_helper_call_native_got` (~70).
-
-  A compiled-code memo of `re.exec` on a pristine RegExp, and a direct entry
-  by native id that skips the name dispatch, are the contained next steps.
+- The native call from compiled code cost ~750 and costs ~450 now (§5.1,
+  "Native calls from compiled code"): the method read is a site memo of
+  the plain RegExp's prototype slot, the host dispatches `exec` / `test`
+  by the cell's entry code, and `test`'s `RegExpExec` is proved at the call
+  site. Per `exec` in the dense loop, 3,636 -> ~3,450 instructions (the
+  whole program 428M -> 405M). `/ab[cg]/.test(t)` of a 15-unit subject,
+  120,000 times: 355M -> 283M.
 
 ---
 
